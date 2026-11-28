@@ -2274,3 +2274,249 @@ test("message_edit preserves the answer row and all versions, with no streamed c
   t.apply({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "A new decision." }], stopReason: "stop", timestamp: 7 } as never });
   expect(t.rows().filter((r) => r.kind === "text")).toHaveLength(2);
 });
+
+test("a background relay that reviews screenshots before session_send withholds <no-reply/> live and replays identically", () => {
+  const envelope = '<pipi-message from="s_child" title="Worker" agent="Pi" status="idle">\ndeploy finished\n</pipi-message>';
+  const readCall = { type: "toolCall", id: "read1", name: "read_file", arguments: { path: "screen-1.png" } };
+  const sendCall = { type: "toolCall", id: "send1", name: "session_send", arguments: { session: "s_next", message: "continue deployment" } };
+  const readResult = { role: "toolResult", toolCallId: "read1", toolName: "read_file", content: [{ type: "text", text: "screenshot reviewed" }], isError: false, timestamp: 2 };
+  const sendResult = { role: "toolResult", toolCallId: "send1", toolName: "session_send", content: [{ type: "text", text: '{"id":"s_next","title":"Deploy follower","queued":true}' }], isError: false, timestamp: 3 };
+
+  const live = new Transcript(() => "en", { persona: () => true });
+  const update = (assistantMessageEvent: object) => live.apply({ type: "message_update", assistantMessageEvent } as never);
+  live.apply({ type: "agent_start" });
+  live.apply({ type: "message_start", message: { role: "user", content: envelope, timestamp: 1 } as never });
+  live.apply({ type: "message_start", message: { role: "assistant", content: [] } as never });
+  update({ type: "toolcall_start", contentIndex: 0, id: "read1", toolName: "read_file" });
+  update({ type: "toolcall_end", contentIndex: 0, toolCall: readCall });
+  update({ type: "toolcall_start", contentIndex: 1, id: "send1", toolName: "session_send" });
+  update({ type: "toolcall_end", contentIndex: 1, toolCall: sendCall });
+  live.apply({ type: "tool_execution_start", toolCallId: "read1", toolName: "read_file", args: readCall.arguments });
+  live.apply({
+    type: "tool_execution_end",
+    toolCallId: "read1",
+    toolName: "read_file",
+    result: { content: [{ type: "text", text: "screenshot reviewed" }] },
+    isError: false,
+  });
+  live.apply({ type: "tool_execution_start", toolCallId: "send1", toolName: "session_send", args: sendCall.arguments });
+  live.apply({
+    type: "tool_execution_end",
+    toolCallId: "send1",
+    toolName: "session_send",
+    result: { content: [{ type: "text", text: '{"id":"s_next","title":"Deploy follower","queued":true}' }] },
+    isError: false,
+  });
+  live.apply({ type: "message_end", message: readResult as never });
+  live.apply({ type: "message_end", message: sendResult as never });
+  live.apply({ type: "message_end", message: { role: "assistant", content: [readCall, sendCall], stopReason: "toolUse", timestamp: 2 } as never });
+
+  // Pi continues the relay turn in a fresh assistant message after the tool result.
+  live.apply({ type: "message_start", message: { role: "assistant", content: [] } as never });
+  update({ type: "text_start", contentIndex: 0 });
+  for (const delta of ["<", "no-", "reply", "/>"]) {
+    update({ type: "text_delta", contentIndex: 0, delta });
+    expect(live.rows().some((row) => row.kind === "text")).toBe(false);
+  }
+  update({ type: "text_end", contentIndex: 0, content: "<no-reply/>" });
+  expect(live.rows().some((row) => row.kind === "text")).toBe(false);
+  const finalMessage = {
+    role: "assistant",
+    content: [{ type: "text", text: "<no-reply/>" }],
+    stopReason: "stop",
+    timestamp: 4,
+  };
+  live.apply({ type: "message_end", message: finalMessage as never });
+  live.apply({ type: "agent_settled" });
+
+  expect(live.rows().some((row) => row.kind === "text" && row.text.includes("<no-reply/>"))).toBe(false);
+  const liveTool = live.rows().find((row) => row.kind === "tool" && row.name === "read_file");
+  expect(liveTool).toMatchObject({ kind: "tool", name: "read_file", status: "done", silentOrchestration: true });
+  const liveDisplay = buildDisplayRows(live.rows(), false, {}, undefined, { persona: true });
+  expect(liveDisplay.some((row) => row.kind === "text")).toBe(false);
+  const liveSessions = liveDisplay.find((row) => row.kind === "pip-sessions");
+  expect(liveSessions).toMatchObject({ kind: "pip-sessions", pip: { lead: true, tail: true }, sessions: [{ sessionId: "s_next", title: "Deploy follower" }] });
+
+  const replayed = new Transcript(() => "en", { persona: () => true });
+  replayed.load([
+    { role: "user", content: envelope, timestamp: 1 } as never,
+    { role: "assistant", content: [readCall, sendCall], stopReason: "toolUse", timestamp: 2 } as never,
+    readResult as never,
+    sendResult as never,
+    { role: "assistant", content: [{ type: "text", text: "<no-reply/>" }], stopReason: "stop", timestamp: 4 } as never,
+  ]);
+  expect(replayed.rows().some((row) => row.kind === "text")).toBe(false);
+  expect(replayed.rows().find((row) => row.kind === "tool" && row.name === "read_file")).toMatchObject({ status: "done", silentOrchestration: true });
+  const replayDisplay = buildDisplayRows(replayed.rows(), false, {}, undefined, { persona: true });
+  expect(replayDisplay.some((row) => row.kind === "text")).toBe(false);
+  expect(replayDisplay.some((row) => row.kind === "pip-sessions")).toBe(true);
+
+  // The bridge's replay order also lists a result before the assistant message holding its call.
+  const bridged = new Transcript(() => "en", { persona: () => true });
+  bridged.load([
+    { role: "user", content: envelope, timestamp: 1 } as never,
+    readResult as never,
+    sendResult as never,
+    { role: "assistant", content: [readCall, sendCall, { type: "text", text: "<no-reply/>" }], stopReason: "stop", timestamp: 4 } as never,
+  ]);
+  expect(bridged.rows().some((row) => row.kind === "text")).toBe(false);
+  expect(bridged.rows().find((row) => row.kind === "tool" && row.name === "read_file")).toMatchObject({ status: "done", silentOrchestration: true });
+});
+
+test("<no-reply/> is never filtered in a real user turn or a background turn without a successful silent relay", () => {
+  const genuine = new Transcript(() => "en", { persona: () => true });
+  genuine.load([
+    { role: "user", content: "what does <no-reply/> mean?", timestamp: 1 } as never,
+    {
+      role: "assistant",
+      content: [
+        { type: "toolCall", id: "send1", name: "session_send", arguments: { session: "s_next", message: "continue" } },
+        { type: "text", text: "<no-reply/>" },
+      ],
+      stopReason: "stop",
+      timestamp: 2,
+    } as never,
+    { role: "toolResult", toolCallId: "send1", toolName: "session_send", content: [{ type: "text", text: '{"id":"s_next"}' }], isError: false, timestamp: 3 } as never,
+  ]);
+  expect(genuine.rows().some((row) => row.kind === "text" && row.text === "<no-reply/>")).toBe(true);
+
+  const envelope = '<pipi-message from="s_child" title="Worker" agent="Pi" status="idle">\nfinished\n</pipi-message>';
+  const sendResultSuccess = { role: "toolResult", toolCallId: "send1", toolName: "session_send", content: [{ type: "text", text: '{"id":"s_next"}' }], isError: false, timestamp: 3 };
+  // Background review alone is not a relay: without a successful orchestration
+  // action the marker remains ordinary text.
+  const noRelay = new Transcript(() => "en", { persona: () => true });
+  noRelay.load([
+    { role: "user", content: envelope, timestamp: 1 } as never,
+    {
+      role: "assistant",
+      content: [
+        { type: "toolCall", id: "read1", name: "read_file", arguments: { path: "review.png" } },
+        { type: "text", text: "<no-reply/>" },
+      ],
+      stopReason: "stop",
+      timestamp: 2,
+    } as never,
+    { role: "toolResult", toolCallId: "read1", toolName: "read_file", content: [{ type: "text", text: "image" }], isError: false, timestamp: 3 } as never,
+  ]);
+  expect(noRelay.rows().some((row) => row.kind === "text" && row.text === "<no-reply/>")).toBe(true);
+
+  // Presenting files is itself a user-facing delivery, so the protocol ending stays visible.
+  const presented = new Transcript(() => "en", { persona: () => true });
+  presented.load([
+    { role: "user", content: envelope, timestamp: 1 } as never,
+    sendResultSuccess as never,
+    {
+      role: "assistant",
+      content: [
+        { type: "toolCall", id: "send1", name: "session_send", arguments: { session: "s_next", message: "continue" } },
+        { type: "toolCall", id: "present1", name: "present_files", arguments: { files: ["report.md"] } },
+        { type: "text", text: "<no-reply/>" },
+      ],
+      stopReason: "stop",
+      timestamp: 2,
+    } as never,
+    { role: "toolResult", toolCallId: "present1", toolName: "present_files", content: [{ type: "text", text: "presented" }], isError: false, timestamp: 4 } as never,
+  ]);
+  expect(presented.rows().some((row) => row.kind === "text" && row.text === "<no-reply/>")).toBe(true);
+
+  const failed = new Transcript(() => "en", { persona: () => true });
+  failed.load([
+    { role: "user", content: envelope, timestamp: 1 } as never,
+    {
+      role: "assistant",
+      content: [
+        { type: "toolCall", id: "send1", name: "session_send", arguments: { session: "s_next", message: "continue" } },
+        { type: "text", text: "<no-reply/>" },
+      ],
+      stopReason: "stop",
+      timestamp: 2,
+    } as never,
+    { role: "toolResult", toolCallId: "send1", toolName: "session_send", content: [{ type: "text", text: "no such session" }], isError: true, timestamp: 3 } as never,
+  ]);
+  expect(failed.rows().some((row) => row.kind === "text" && row.text === "<no-reply/>")).toBe(true);
+  expect(failed.rows().some((row) => row.kind === "tool" && row.silentOrchestration)).toBe(false);
+
+  // The protocol exception is persona-scoped: a non-personal session renders even the same successful relay literally.
+  const nonPersona = new Transcript();
+  nonPersona.load([
+    { role: "user", content: envelope, timestamp: 1 } as never,
+    sendResultSuccess as never,
+    {
+      role: "assistant",
+      content: [
+        { type: "toolCall", id: "send1", name: "session_send", arguments: { session: "s_next", message: "continue" } },
+        { type: "text", text: "<no-reply/>" },
+      ],
+      stopReason: "stop",
+      timestamp: 2,
+    } as never,
+  ]);
+  expect(nonPersona.rows().some((row) => row.kind === "text" && row.text === "<no-reply/>")).toBe(true);
+
+  // Even in a qualifying relay turn, the marker is ending-scoped: followed by
+  // substantive prose it is not a silent ending and stays visible.
+  const embedded = new Transcript(() => "en", { persona: () => true });
+  embedded.load([
+    { role: "user", content: envelope, timestamp: 1 } as never,
+    sendResultSuccess as never,
+    {
+      role: "assistant",
+      content: [
+        { type: "toolCall", id: "send1", name: "session_send", arguments: { session: "s_next", message: "continue" } },
+        { type: "text", text: "<no-reply/>" },
+        { type: "text", text: "Actually, this needs a decision." },
+      ],
+      stopReason: "stop",
+      timestamp: 2,
+    } as never,
+  ]);
+  expect(embedded.rows().some((row) => row.kind === "text" && row.text === "<no-reply/>")).toBe(true);
+  expect(embedded.rows().some((row) => row.kind === "text" && row.text === "Actually, this needs a decision.")).toBe(true);
+});
+
+test("session_start chips survive a trailing delegation-only slice in one persona turn", () => {
+  const t0 = 1;
+  const t = new Transcript(() => "en", { persona: () => true });
+  t.load([
+    { role: "user", content: "dig in", timestamp: t0 } as never,
+    { role: "assistant", turnStart: true, content: [{ type: "text", text: "first" }], stopReason: "stop", timestamp: 2 } as never,
+    { role: "assistant", content: [{ type: "toolCall", id: "read1", name: "read", arguments: { path: "a" } }], stopReason: "toolUse", timestamp: 3 } as never,
+    { role: "toolResult", toolCallId: "read1", toolName: "read", content: [{ type: "text", text: "a" }], isError: false, timestamp: 4 } as never,
+    { role: "assistant", content: [{ type: "text", text: "Chart below — Codex on the numbers, Pi on the test." }], stopReason: "stop", timestamp: 5 } as never,
+    {
+      role: "assistant",
+      content: [
+        { type: "toolCall", id: "sess1", name: "session_start", arguments: { agent: "codex", title: "audit" } },
+        { type: "toolCall", id: "sess2", name: "session_start", arguments: { agent: "pi", title: "test" } },
+      ],
+      stopReason: "toolUse",
+      timestamp: 6,
+    } as never,
+    { role: "toolResult", toolCallId: "sess1", toolName: "session_start", content: [{ type: "text", text: '{"id":"s1","title":"audit"}' }], isError: false, timestamp: 7 } as never,
+    { role: "toolResult", toolCallId: "sess2", toolName: "session_start", content: [{ type: "text", text: '{"id":"s2","title":"test"}' }], isError: false, timestamp: 8 } as never,
+  ]);
+  const display = buildDisplayRows(t.rows(), false, {}, undefined, { persona: true });
+  const sessions = display.find((row) => row.kind === "pip-sessions");
+  expect(sessions).toMatchObject({ kind: "pip-sessions", sessions: [{ sessionId: "s1" }, { sessionId: "s2" }] });
+});
+
+test("a failed background relay restores a held <no-reply/> instead of filtering it", () => {
+  const envelope = '<pipi-message from="s_child" title="Worker" agent="Pi" status="idle">\nfinished\n</pipi-message>';
+  const sendCall = { type: "toolCall", id: "send1", name: "session_send", arguments: { session: "s_missing", message: "continue" } };
+  const t = new Transcript(() => "en", { persona: () => true });
+  const update = (assistantMessageEvent: object) => t.apply({ type: "message_update", assistantMessageEvent } as never);
+  t.apply({ type: "agent_start" });
+  t.apply({ type: "message_start", message: { role: "user", content: envelope, timestamp: 1 } as never });
+  t.apply({ type: "message_start", message: { role: "assistant", content: [] } as never });
+  update({ type: "toolcall_start", contentIndex: 0, id: "send1", toolName: "session_send" });
+  update({ type: "toolcall_end", contentIndex: 0, toolCall: sendCall });
+  t.apply({ type: "tool_execution_start", toolCallId: "send1", toolName: "session_send", args: sendCall.arguments });
+  t.apply({ type: "tool_execution_end", toolCallId: "send1", toolName: "session_send", result: { content: [{ type: "text", text: "no such session" }] }, isError: true });
+  t.apply({ type: "message_end", message: { role: "assistant", content: [sendCall], stopReason: "toolUse", timestamp: 2 } as never });
+  t.apply({ type: "message_start", message: { role: "assistant", content: [] } as never });
+  update({ type: "text_start", contentIndex: 0 });
+  update({ type: "text_delta", contentIndex: 0, delta: "<no-reply/>" });
+  expect(t.rows().some((row) => row.kind === "text")).toBe(false);
+  t.apply({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "<no-reply/>" }], stopReason: "stop", timestamp: 3 } as never });
+  expect(t.rows().some((row) => row.kind === "text" && row.text === "<no-reply/>")).toBe(true);
+});

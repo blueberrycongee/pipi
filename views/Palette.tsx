@@ -147,7 +147,6 @@ export function Palette() {
             },
           ]
         : []),
-      { id: "restart", label: tr(`Restart ${activeAgent().name}`, `重启 ${activeAgent().name}`), group: workspaceGroup, keywords: ["restart", "pi", "agent"], icon: "refresh", run: () => void restartPi() },
       { id: "wallpaper-random", label: tr("Random Wallpaper", "随机切换壁纸"), group: workspaceGroup, keywords: ["wallpaper", "random", "shuffle", "壁纸", "随机"], shortcut: "mod+u", icon: "shuffle", run: () => void randomWallpaper() },
       ...(DYNAMIC_WALLPAPER_ENABLED && isPausableWallpaper(wallpaper(), wallpaperEffect())
         ? [
@@ -163,6 +162,7 @@ export function Palette() {
             },
           ]
         : []),
+      { id: "restart", label: tr(`Restart ${activeAgent().name}`, `重启 ${activeAgent().name}`), group: workspaceGroup, keywords: ["restart", "pi", "agent"], icon: "refresh", run: () => void restartPi() },
       ...(DYNAMIC_WALLPAPER_ENABLED
         ? WALLPAPER_PRESETS.map(
             (preset): Action => ({

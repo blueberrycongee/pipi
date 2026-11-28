@@ -33,6 +33,8 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { childEnv } from "./env-paths.mjs";
+import { normalizeLocalPathInput } from "./local-path.mjs";
+import { pipiProjectListPath, pipiWorktreeBaseCwd } from "./worktree-path.mjs";
 import { sidecarFingerprint } from "./daemon-client.mjs";
 import { titleWords } from "./session-index.mjs";
 import { appendEdit, backgroundDelivery, editableMessage, editedMessage, editSnapshot, messageText, readEdits, silentEditReply } from "./message-edits.mjs";
@@ -353,14 +355,39 @@ function sessionInfo(session) {
 
 const persistQueue = [];
 let persistTimer;
+let persistChain = Promise.resolve();
+let persistClosed = false;
+
+/** Appends one batch after every batch before it: registry records never pass each other on a slow disk. */
+function appendPersistBatch(lines) {
+  persistChain = persistChain.then(async () => {
+    try {
+      // The registry carries per-session bearer tokens: owner-read only.
+      await fsp.appendFile(REGISTRY_FILE, lines, { mode: 0o600 });
+    } catch (error) {
+      fs.writeSync(2, `pipi-daemon registry write failed: ${error instanceof Error ? error.message : String(error)}\n`);
+    }
+  });
+  return persistChain;
+}
+
+/** Flushes the debounced queue and resolves only after every queued and in-flight append has finished. */
+function flushPersistQueue() {
+  if (persistTimer) {
+    clearTimeout(persistTimer);
+    persistTimer = undefined;
+  }
+  const lines = persistQueue.length ? `${persistQueue.splice(0).join("\n")}\n` : "";
+  return lines ? appendPersistBatch(lines) : persistChain;
+}
+
 function persist(record) {
+  if (persistClosed) return;
   persistQueue.push(JSON.stringify(record));
   if (!persistTimer) {
     persistTimer = setTimeout(() => {
       persistTimer = undefined;
-      const lines = `${persistQueue.splice(0).join("\n")}\n`;
-      // The registry carries per-session bearer tokens: owner-read only.
-      fsp.appendFile(REGISTRY_FILE, lines, { mode: 0o600 }).catch(() => {});
+      void flushPersistQueue();
     }, 120);
     persistTimer.unref?.();
   }
@@ -641,6 +668,7 @@ Pip is this person's own agent in pipi: one steady colleague who stays with them
 ## How Pip works
 
 - Talks things through, keeps track of what the person cares about, and remembers what they said.
+- Writes for chat bubbles: conclusion first, short and easy to scan; details unfold when the person asks or arrive as files.
 - Hands coding work to the agent that suits it, in its own session, and follows it to the end.
 `;
 
@@ -805,7 +833,8 @@ function personaBlock(session) {
     `Your working directory holds PERSONA.md and MEMORY.md, and both outlast this conversation. MEMORY.md is yours: before you finish a turn in which you learned something worth keeping (a preference, a decision, a person, an open thread), write it there as one short line, and delete what has gone stale. Keep it under ${MEMORY_INDEX_BYTES / 1024} KB. Change PERSONA.md only when the person asks.`,
     "For coding work, start a session with a suitable agent (`agents_list`, `session_start`) and pass the project's directory as `cwd` (`workspaces_list` names the person's projects): your own directory holds only your notes.",
     "When the person sends screenshots or files, pass the original local paths through `attachments` on `session_start`/`session_send` instead of re-describing them. Prefer vision-capable models for visual tasks; if the result warns that images were delivered path-only, add the key visual details in text or choose a vision-capable model.",
-    "Between user messages, prefer `message_edit` to update your last summary when background reports arrive, rather than sending repeated updates; send a new message for a new topic or a decision the person must make. After editing, finish with no text or exactly `<no-reply/>` when no additional reply is needed.",
+    "You are speaking in narrow chat-message bubbles, not writing a report by default: lead with the conclusion, use short scannable sentences, and avoid packing one bubble with verbose logs, full commit hashes, deeply nested lists, or long blow-by-blow narration. Keep details back unless the person asks; when a long result matters, put the core conclusion in the bubble and write the full report to a file or present it with `present_files`. When the person explicitly asks for detail, code, or deep analysis, give it in full rather than truncating mechanically.",
+    "Between user messages, prefer `message_edit` to update your last summary when background reports arrive, rather than sending repeated updates; send a new message for a new topic or a decision the person must make. When a child session's `<pipi-message>` report only needs to be relayed onward (`session_send`, `session_start`, or `session_stop`), prefer one short `message_edit` that makes the handoff visible over emitting no visible progress at all. `<no-reply/>` is a protocol ending, never chat content: use it only after a successful `message_edit` or when a background orchestration turn truly needs no new bubble, and never as an ordinary reply to the person.",
     "Do not mention this block.",
     "",
     "<persona file=\"PERSONA.md\">",
@@ -1885,7 +1914,7 @@ const SESSION_TOOLS = [
   },
   {
     name: "message_edit",
-    description: "Pip personal sessions only: replace your last completed assistant message in this conversation, only after the latest real user message. Use for consolidated background progress, not a new topic or decision. If rejected, send a normal new reply. After success, finish with no text or exactly <no-reply/> (or [edited]) to avoid a confirmation bubble; substantive new text is still sent normally.",
+    description: "Pip personal sessions only: replace your last completed assistant message in this conversation, only after the latest real user message. Use for consolidated background progress, including a short visible handoff when child-session work is relayed onward — not a new topic or decision. If rejected, send a normal new reply. After success, finish with no text or exactly <no-reply/> (or [edited]) to avoid a confirmation bubble; substantive new text is still sent normally. That marker is a protocol ending, never ordinary chat content.",
     inputSchema: { type: "object", properties: { content: { type: "string", minLength: 1, description: "The complete replacement Markdown, not a diff." } }, required: ["content"], additionalProperties: false },
   },
   {
@@ -2010,16 +2039,7 @@ async function resolvePresentedFile(entry, baseCwd) {
       exists: true,
     };
   }
-  let local = raw.split("#")[0];
-  if (/^file:\/\//i.test(local)) {
-    try {
-      local = decodeURIComponent(local.slice("file://".length).replace(/^localhost(?=\/)/i, ""));
-      if (/^\/[A-Za-z]:[/\\]/.test(local)) local = local.slice(1);
-    } catch {}
-  } else if (local === "~" || local.startsWith("~/") || local.startsWith("~\\")) {
-    local = local === "~" ? os.homedir() : path.join(os.homedir(), local.slice(2));
-  }
-  const resolved = path.isAbsolute(local) ? path.normalize(local) : path.resolve(baseCwd || process.cwd(), local);
+  const resolved = normalizeLocalPathInput(raw, baseCwd);
   const ext = path.extname(resolved).slice(1).toLowerCase();
   const kind = classifyPresentedKind(resolved);
   const mimeType = MEDIA_MIME_BY_EXT[ext];
@@ -2109,16 +2129,7 @@ async function materializeMediaCache(data, mimeType) {
   return { path: file, bytes: bytes.length, sha256 };
 }
 
-function normalizeInputPath(raw, baseCwd) {
-  let input = String(raw || "").trim();
-  if (!input) return undefined;
-  if (/^file:\/\//i.test(input)) {
-    try {
-      input = decodeURIComponent(new URL(input).pathname);
-    } catch {}
-  } else if (input === "~" || input.startsWith("~/")) input = path.join(os.homedir(), input.slice(1));
-  return path.resolve(baseCwd || process.cwd(), input);
-}
+const normalizeInputPath = normalizeLocalPathInput;
 
 function attachmentError(message) {
   return new Error(`Invalid attachments: ${message}`);
@@ -2420,26 +2431,6 @@ function budgetMessages(messages, maxBytes = READ_BYTE_BUDGET) {
   return { messages: picked, truncated };
 }
 
-// A task checkout lives at `<projects>/.pipi-worktrees/<repo>/<task>`; the
-// project it belongs to is `<projects>/<repo>`, even for a registry entry
-// written before `baseCwd` was recorded.
-const PIPI_WORKTREE_MARKER = "/.pipi-worktrees/";
-
-function pipiWorktreeBaseCwd(cwd) {
-  if (typeof cwd !== "string") return undefined;
-  const clean = cwd.replace(/\/+$/, "");
-  const at = clean.indexOf(PIPI_WORKTREE_MARKER);
-  if (at <= 0) return undefined;
-  const rest = clean.slice(at + PIPI_WORKTREE_MARKER.length).split("/").filter(Boolean);
-  return rest.length >= 2 ? `${clean.slice(0, at)}/${rest[0]}` : undefined;
-}
-
-/** The only cwd pipi may call a project: a task checkout folds onto its repository; a malformed one names none. */
-function pipiProjectListPath(cwd) {
-  if (typeof cwd !== "string" || !cwd) return undefined;
-  return pipiWorktreeBaseCwd(cwd) || (cwd.includes(PIPI_WORKTREE_MARKER) ? undefined : cwd);
-}
-
 function sessionProjectCwd(session) {
   return pipiProjectListPath(session.worktree?.path) || pipiProjectListPath(session.worktree?.baseCwd) || pipiProjectListPath(session.cwd);
 }
@@ -2595,10 +2586,10 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
         if (!sent) throw new Error(`${target.title} is not loaded`);
         // The steered turn answers to whoever steered it.
         target.initiator = sender;
-        return { id: target.id, steered: true, ...receipt };
+        return { id: target.id, title: target.title, steered: true, ...receipt };
       }
       const queued = deliverMessage(target, text, sender, attachments, imageSupport);
-      return { id: target.id, queued, ...receipt };
+      return { id: target.id, title: target.title, queued, ...receipt };
     }
     case "session_start": {
       const agent = config.agents.find((a) => a.id === args.agent) ?? config.agents.find((a) => a.name === args.agent);
@@ -3939,12 +3930,8 @@ async function loadRegistry() {
       sessions.delete(session.id);
     }
   }
-  // Cancel any timer before rewriting the compacted registry snapshot at boot.
-  if (persistTimer) {
-    clearTimeout(persistTimer);
-    persistTimer = undefined;
-  }
-  persistQueue.length = 0;
+  // Drain every append before rewriting the compacted registry snapshot.
+  await flushPersistQueue();
   const lines = [];
   for (const session of sessions.values()) {
     lines.push(JSON.stringify({ type: "session", info: { ...sessionInfo(session), token: session.token, editBlocked: session.editBlocked }, launch: session.launch }));
@@ -4035,57 +4022,58 @@ async function main() {
   const shutdown = () => {
     if (shuttingDown) return;
     shuttingDown = true;
-    if (persistTimer) {
-      clearTimeout(persistTimer);
-      persistTimer = undefined;
-    }
-    if (windowlessTimer) {
-      clearTimeout(windowlessTimer);
-      windowlessTimer = undefined;
-    }
-    const snapshotLines = [];
-    for (const session of sessions.values()) {
-      const running = session.status === "working" || session.status === "blocked";
-      const interruptedInitiator =
-        running && isSessionInitiator(session.initiator, session.id) ? session.initiator : undefined;
-      const info = {
-        ...sessionInfo(session),
-        token: session.token,
-        ...(running ? { status: "interrupted" } : {}),
-        ...(interruptedInitiator ? { interruptedInitiator } : {}),
-      };
-      snapshotLines.push(JSON.stringify({ type: "session", info, launch: session.launch }));
-      if (session.deliverQueue.length) {
-        snapshotLines.push(JSON.stringify({ type: "queue", to: session.id, items: session.deliverQueue }));
+    // Close the append queue before process-exit hooks can add more records;
+    // then compact only after every already queued or in-flight write has landed.
+    persistClosed = true;
+    void (async () => {
+      if (windowlessTimer) {
+        clearTimeout(windowlessTimer);
+        windowlessTimer = undefined;
       }
-      if (session.proc) {
-        session.exitExpected = true;
-        try {
-          session.proc.kill("SIGTERM");
-        } catch {}
+      await flushPersistQueue();
+      const snapshotLines = [];
+      for (const session of sessions.values()) {
+        const running = session.status === "working" || session.status === "blocked";
+        const interruptedInitiator =
+          running && isSessionInitiator(session.initiator, session.id) ? session.initiator : undefined;
+        const info = {
+          ...sessionInfo(session),
+          token: session.token,
+          ...(running ? { status: "interrupted" } : {}),
+          ...(interruptedInitiator ? { interruptedInitiator } : {}),
+        };
+        snapshotLines.push(JSON.stringify({ type: "session", info, launch: session.launch }));
+        if (session.deliverQueue.length) {
+          snapshotLines.push(JSON.stringify({ type: "queue", to: session.id, items: session.deliverQueue }));
+        }
+        if (session.proc) {
+          session.exitExpected = true;
+          try {
+            session.proc.kill("SIGTERM");
+          } catch {}
+        }
       }
-    }
-    for (const entry of pool.values()) {
-      clearTimeout(entry.timer);
-      if (entry.session.proc) {
-        entry.session.exitExpected = true;
-        try {
-          entry.session.proc.kill("SIGTERM");
-        } catch {}
+      for (const entry of pool.values()) {
+        clearTimeout(entry.timer);
+        if (entry.session.proc) {
+          entry.session.exitExpected = true;
+          try {
+            entry.session.proc.kill("SIGTERM");
+          } catch {}
+        }
       }
-    }
-    pool.clear();
-    persistQueue.length = 0;
-    try {
-      const tmpRegistry = `${REGISTRY_FILE}.tmp.${process.pid}`;
-      fs.writeFileSync(tmpRegistry, snapshotLines.length ? `${snapshotLines.join("\n")}\n` : "", { mode: 0o600 });
-      fs.chmodSync(tmpRegistry, 0o600);
-      fs.renameSync(tmpRegistry, REGISTRY_FILE);
-    } catch {}
-    try {
-      fs.rmSync(INSTANCE_FILE, { force: true });
-    } catch {}
-    process.exit(0);
+      pool.clear();
+      try {
+        const tmpRegistry = `${REGISTRY_FILE}.tmp.${process.pid}`;
+        fs.writeFileSync(tmpRegistry, snapshotLines.length ? `${snapshotLines.join("\n")}\n` : "", { mode: 0o600 });
+        fs.chmodSync(tmpRegistry, 0o600);
+        fs.renameSync(tmpRegistry, REGISTRY_FILE);
+      } catch {}
+      try {
+        fs.rmSync(INSTANCE_FILE, { force: true });
+      } catch {}
+      process.exit(0);
+    })();
   };
   shutdownDaemon = shutdown;
   process.on("SIGINT", shutdown);

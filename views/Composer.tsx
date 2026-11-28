@@ -1337,7 +1337,7 @@ export function Composer(props?: { store?: ComposerStore }) {
                       <>
                         <AgentPicker onOpen={dismissMenus} />
                         <View class="mx-0.5 h-3 w-[0.5px] bg-hairline-hover" />
-                        <ModelPicker onOpen={dismissMenus} />
+                        <ModelPicker agentName={s.agentName()} onOpen={dismissMenus} />
                         <ModelConfigPickers onOpen={dismissMenus} />
                         <ThinkingPicker onOpen={dismissMenus} />
                       </>

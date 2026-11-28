@@ -398,7 +398,7 @@ test("Pip restores independent engine/model/thinking preferences and keeps them 
       agentSessionChoices: { "persona:pi": { model: { provider: "openai", id: "gpt-5.1" }, thinkingLevel: "high" } },
     }),
   });
-  await app.waitFor("text:Claude Code Default");
+  await app.waitFor("text:Default");
   await app.press("id:sidebar-pip");
   await app.waitFor("text:Hey, what's up?");
   await app.waitFor("text:GPT-5.1");
@@ -420,7 +420,7 @@ test("Pip restores independent engine/model/thinking preferences and keeps them 
   expect(app.texts()).toContain("Low");
   await app.press("id:agent-chip");
   await app.press("id:agent-picker >> text:Claude Code");
-  await app.waitFor("text:Claude Code Default");
+  await app.waitFor("text:Default");
   expect(app.count("id:sidebar-pip")).toBe(1);
   await app.wait(500);
   const saved = JSON.parse(app.storage()["pipi.prefs.v1"]);
@@ -435,7 +435,7 @@ test("Pip restores independent engine/model/thinking preferences and keeps them 
   expect(app.count("id:sidebar-pip")).toBe(1);
   await app.wait(500);
   const cold = await launch({ "pipi.prefs.v1": app.storage()["pipi.prefs.v1"] });
-  await cold.waitFor("text:Claude Code Default");
+  await cold.waitFor("text:Default");
   await cold.press("id:sidebar-pip");
   await cold.waitFor("text:Hey, what's up?");
   await cold.waitFor("text:Claude Sonnet 4.5");
@@ -452,7 +452,7 @@ test("switching Pip's engine during a run preserves the visible conversation and
   await app.waitFor("id:pip-typing-bubble");
   await app.press("id:agent-chip");
   await app.press("id:agent-picker >> text:Claude Code");
-  await app.waitFor("text:Claude Code Default");
+  await app.waitFor("text:Default");
   await app.waitFor("text:Switched agent from Pi to Claude Code");
   expect(showsInChat(app, "make a plan in steps")).toBe(true);
   expect(app.count("id:sidebar-pip")).toBe(1);

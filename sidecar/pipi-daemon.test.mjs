@@ -663,6 +663,9 @@ test("1, 2 & 9: daemon owns sessions across detach/reattach, replays blocked dia
   const toolsJson = await toolsRes.json();
   const names = toolsJson.result.tools.map((tool) => tool.name);
   assert.deepEqual(names, ["agents_list", "workspaces_list", "sessions_list", "session_read", "session_send", "session_start", "session_stop", "message_edit", "present_files"]);
+  const editTool = toolsJson.result.tools.find((tool) => tool.name === "message_edit");
+  assert.ok(editTool.description.includes("short visible handoff when child-session work is relayed onward"), "message_edit teaches relay progress edits");
+  assert.ok(editTool.description.includes("protocol ending, never ordinary chat content"), "message_edit fences off <no-reply/> as protocol");
   for (const tool of toolsJson.result.tools) {
     assert.ok(tool.inputSchema && tool.inputSchema.type === "object", `${tool.name} must expose standard MCP inputSchema`);
   }
@@ -1010,6 +1013,13 @@ test("6 & 8: persistence (0600, compaction, interrupted replay on SIGTERM) and C
   await ctrl.call("send", { sessionId: parent.id, message: "spawn-child:LongTask:slow:30000:never" });
   const longChild = await ctrl.waitUntil(() => [...ctrl.sessions.values()].find((s) => s.title === "LongTask" && s.status === "working"));
 
+  // A create followed immediately by remove and shutdown must not resurrect:
+  // shutdown drains the ordered registry writes before compacting the snapshot.
+  const racingRes = await ctrl.call("start_session", { input: { title: "Racing Removal", agentId: "pi", cwd: workDir, message: "echo:racing" } });
+  const racingId = racingRes.session.id;
+  await ctrl.waitUntil(() => ctrl.sessions.get(racingId)?.status === "idle");
+  await ctrl.call("remove", { sessionId: racingId });
+
   const inst1 = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8"));
   const waitDead = async (pid) => {
     const deadline = Date.now() + 5000;
@@ -1038,6 +1048,7 @@ test("6 & 8: persistence (0600, compaction, interrupted replay on SIGTERM) and C
     } catch {}
   });
 
+  assert.equal(ctrlAfter.sessions.has(racingId), false, "a removed session must not resurrect through the shutdown registry race");
   assert.equal(ctrlAfter.sessions.get(longChild.id)?.status, "interrupted");
   await ctrlAfter.waitUntil(async () => {
     const r = await ctrlAfter.readMessages(parent.id);
@@ -1398,6 +1409,7 @@ test("a mid-run crash delivers what was queued, and session_send says queued hon
   await ctrl.waitUntil(() => ctrl.sessions.get(crashy.id)?.status === "working");
   const sendRes = await ctrl.call("tool", { name: "session_send", args: { session: crashy.id, message: "land-after-crash" } });
   assert.equal(sendRes.result.queued, true);
+  assert.equal(sendRes.result.title, "Crashy", "session_send receipts name the relay target for delegated-session cards");
   await ctrl.waitUntil(async () => {
     const r = await ctrl.readMessages(crashy.id);
     return r.lastAnswer?.includes("land-after-crash") && ctrl.sessions.get(crashy.id)?.status === "idle";
@@ -1843,6 +1855,14 @@ test("the personal agent: one per home, opens each fresh conversation with PERSO
   assert.ok(first.startsWith("echo:<pipi-persona"), "the first chat prompt opens with the persona block");
   assert.ok(first.includes("<persona file=\"PERSONA.md\">") && first.includes("<memory-index file=\"MEMORY.md\""));
   assert.ok(first.endsWith("</pipi-persona>\n\necho:hello"), "the person's words follow the block unchanged");
+  assert.ok(first.includes("narrow chat-message bubbles"), "the persona prompt names the chat-bubble medium");
+  assert.ok(first.includes("lead with the conclusion") && first.includes("short scannable sentences"), "the persona prompt asks for scannable bubble writing");
+  assert.ok(first.includes("full commit hashes") && first.includes("deeply nested lists"), "the persona prompt names the verbosity failure modes");
+  assert.ok(first.includes("write the full report to a file or present it with `present_files`"), "long output is pointed at files, not a character cap");
+  assert.ok(first.includes("explicitly asks for detail, code, or deep analysis"), "detail remains available on request");
+  assert.ok(first.includes("relayed onward (`session_send`, `session_start`, or `session_stop`)"), "the persona prompt explains background handoffs");
+  assert.ok(first.includes("`<no-reply/>` is a protocol ending, never chat content"), "the persona prompt fences off the protocol marker");
+  assert.ok(!first.includes("maximum characters") && !first.includes("hard limit"), "readability guidance carries no hard length limit");
 
   // The same conversation goes on without it; a second persona is refused.
   assert.equal(await runCli(["pip", "echo:again"]), id);

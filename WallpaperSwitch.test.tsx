@@ -218,7 +218,7 @@ async function openPalette(app: Awaited<ReturnType<typeof open>>) {
   for (let i = 0; i < 3; i++) {
     await app.keyboard.press("mod+k");
     const shown = await app
-      .waitFor("text:Random Wallpaper", { timeout: 2500 })
+      .waitFor("label:Commands", { timeout: 2500 })
       .then(() => true)
       .catch(() => false);
     if (shown) return;
@@ -239,6 +239,7 @@ test("pause exists only where something animates — palette and settings agree"
 
   // A still image under a static effect: no pause anywhere.
   await openPalette(app);
+  await app.type("label:Commands", "dynamic wallpaper");
   expect(app.texts()).not.toContain("Pause Dynamic Wallpaper");
   expect(app.texts()).not.toContain("Resume Dynamic Wallpaper");
   await app.keyboard.press("escape");
@@ -252,6 +253,7 @@ test("pause exists only where something animates — palette and settings agree"
   await app.waitUntil(() => app.count("id:settings-nav-agents") === 0);
 
   await openPalette(app);
-  expect(app.texts()).toContain("Pause Dynamic Wallpaper");
+  await app.type("label:Commands", "dynamic wallpaper");
+  await app.waitFor("text:Pause Dynamic Wallpaper");
   await app.keyboard.press("escape");
 });

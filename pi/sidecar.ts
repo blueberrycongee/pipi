@@ -21,6 +21,7 @@ import envPathsAsset from "../sidecar/env-paths.mjs?url";
 import externalAgentAsset from "../sidecar/external-agent.mjs?url";
 import launchPiAsset from "../sidecar/launch-pi.mjs?url";
 import listSessionsAsset from "../sidecar/list-sessions.mjs?url";
+import localPathAsset from "../sidecar/local-path.mjs?url";
 import messageEditsAsset from "../sidecar/message-edits.mjs?url";
 import pipiCliAsset from "../sidecar/pipi-cli.mjs?url";
 import pipiDaemonAsset from "../sidecar/pipi-daemon.mjs?url";
@@ -29,6 +30,7 @@ import pipiOrchestratorExtensionAsset from "../sidecar/pipi-orchestrator-extensi
 import probeAgentsAsset from "../sidecar/probe-agents.mjs?url";
 import sessionIndexAsset from "../sidecar/session-index.mjs?url";
 import usageStatsAsset from "../sidecar/usage-stats.mjs?url";
+import worktreePathAsset from "../sidecar/worktree-path.mjs?url";
 import worktreeAsset from "../sidecar/worktree.mjs?url";
 
 /** Every helper a sidecar tree needs, by file name, as the running bundle's `asset:/` URL. */
@@ -41,6 +43,7 @@ export const SIDECAR_ASSETS: Record<string, string> = {
   "external-agent.mjs": externalAgentAsset,
   "launch-pi.mjs": launchPiAsset,
   "list-sessions.mjs": listSessionsAsset,
+  "local-path.mjs": localPathAsset,
   "message-edits.mjs": messageEditsAsset,
   "pipi-cli.mjs": pipiCliAsset,
   "pipi-daemon.mjs": pipiDaemonAsset,
@@ -49,6 +52,7 @@ export const SIDECAR_ASSETS: Record<string, string> = {
   "probe-agents.mjs": probeAgentsAsset,
   "session-index.mjs": sessionIndexAsset,
   "usage-stats.mjs": usageStatsAsset,
+  "worktree-path.mjs": worktreePathAsset,
   "worktree.mjs": worktreeAsset,
 };
 

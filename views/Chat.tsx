@@ -461,9 +461,6 @@ function Connect() {
   return (
     <Stage title={tr("Connect a model to begin", "连接模型以开始使用")} detail={tr(`${agentName()} has no models configured yet.`, `${agentName()} 尚未配置可用模型。`)}>
       <Button label={tr(`Configure ${agentName()}`, `配置 ${agentName()}`)} variant="primary" size="lg" icon="plug" onPress={() => showAgentSettings()} />
-      <Text class={`max-w-110 text-center ${uiType("xs")} text-subtle`}>
-        {tr("Environment keys and installed CLIs are detected automatically.", "环境变量密钥与本机已安装的智能体会自动识别。")}
-      </Text>
     </Stage>
   );
 }

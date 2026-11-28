@@ -29,6 +29,18 @@ const openPipWithReply = async (app: Awaited<ReturnType<typeof launch>>) => {
 
 const near = (a: number, b: number) => Math.abs(a - b) <= 0.51;
 
+const WIDE_MENU_TEXT =
+  "GitHub Release: https://github.com/blueberrycongee/pipi/releases/tag/v0.2.46 (12 assets live, non draft / non prerelease) " +
+  "Release CI: https://github.com/blueberrycongee/pipi/actions/runs/46174787466 (macOS signed notarized / Windows / Linux / GitHub Release all green) " +
+  "Git commits and verification details fill this bubble so it becomes very wide in the conversation.";
+
+const expectMenuInsideWindow = (menu: { x: number; y: number; width: number; height: number }, width: number, height: number) => {
+  expect(menu.x).toBeGreaterThanOrEqual(12);
+  expect(menu.y).toBeGreaterThanOrEqual(12);
+  expect(menu.x + menu.width).toBeLessThanOrEqual(width - 12);
+  expect(menu.y + menu.height).toBeLessThanOrEqual(height - 12);
+};
+
 /** The actions seat must touch the bubble and reach through the visible button: no unhovered gap. */
 const expectContinuousActionStrip = (app: Awaited<ReturnType<typeof launch>>, bubbleSelector: string, side: "left" | "right") => {
   const bubble = app.layout(bubbleSelector)!;
@@ -162,6 +174,135 @@ test("hover message actions form a continuous strip beside incoming and outgoing
   expect(app.viewStyle("id:pip-sms-bubble >> id:pip-message-actions")?.effectiveOpacity).toBe(1);
   await app.press("id:pip-sms-bubble >> id:pip-message-actions");
   await app.waitFor("id:pip-message-menu");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:pip-message-menu"));
+});
+
+test("wide incoming bubble menus seat clear of the bubble and window edges, including stickers", async () => {
+  const history = JSON.stringify([
+    { role: "assistant", content: [{ type: "text", text: WIDE_MENU_TEXT }], provider: "test", model: "test", timestamp: 1, stopReason: "stop" },
+  ]);
+  const app = await launch({ "harness.scenario": "history", "harness.history": history });
+  await app.press("id:sidebar-pip");
+  await app.waitFor("id:pip-sms-bubble");
+
+  for (const width of [1180, 800]) {
+    await app.setViewport(width, 800);
+    await app.press("id:pip-sms-bubble >> id:pip-message-actions");
+    await app.waitFor("id:pip-message-menu");
+    await app.wait(180);
+    const bubble = app.layout("id:pip-sms-bubble")!;
+    const menu = app.layout("id:pip-message-menu")!;
+    expect(menu).toBeTruthy();
+    expectMenuInsideWindow(menu, width, 800);
+    expect(menu.y + menu.height <= bubble.y - 7 || menu.y >= bubble.y + bubble.height + 7).toBe(true);
+    await app.keyboard.press("escape");
+    await app.waitUntil(() => !app.shows("id:pip-message-menu"));
+  }
+
+  await app.press("id:pip-sms-bubble >> id:pip-message-actions");
+  await app.waitFor("id:pip-message-menu");
+  await app.press("id:pip-menu-stickers");
+  await app.waitFor("id:pip-sticker-panel");
+  await app.wait(180);
+  const bubble = app.layout("id:pip-sms-bubble")!;
+  const stickers = app.layout("id:pip-message-menu")!;
+  expectMenuInsideWindow(stickers, 800, 800);
+  expect(stickers.y).toBeGreaterThanOrEqual(bubble.y + bubble.height + 7);
+});
+
+test("short bubble action menus keep their side seats beside incoming and outgoing bubbles", async () => {
+  const history = JSON.stringify([
+    { role: "assistant", content: [{ type: "text", text: "short" }], provider: "test", model: "test", timestamp: 1, stopReason: "stop" },
+    { role: "user", content: "mine", timestamp: 2 },
+  ]);
+  const app = await launch({ "harness.scenario": "history", "harness.history": history });
+  await app.press("id:sidebar-pip");
+  await app.waitFor("id:pip-sms-bubble");
+  await app.waitFor("id:message-bubble");
+
+  await app.press("id:pip-sms-bubble >> id:pip-message-actions");
+  await app.waitFor("id:pip-message-menu");
+  const incomingBubble = app.layout("id:pip-sms-bubble")!;
+  const incomingMenu = app.layout("id:pip-message-menu")!;
+  expectMenuInsideWindow(incomingMenu, 1180, 1100);
+  expect(incomingMenu.x).toBeGreaterThanOrEqual(incomingBubble.x + incomingBubble.width + 7);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:pip-message-menu"));
+
+  await app.press("id:message-bubble >> id:pip-message-actions");
+  await app.waitFor("id:pip-message-menu");
+  const outgoingBubble = app.layout("id:message-bubble")!;
+  const outgoingMenu = app.layout("id:pip-message-menu")!;
+  expectMenuInsideWindow(outgoingMenu, 1180, 1100);
+  expect(outgoingMenu.x + outgoingMenu.width).toBeLessThanOrEqual(outgoingBubble.x - 7);
+});
+
+test("wide outgoing bubbles near the bottom and very tall bubbles keep the menu inside the window", async () => {
+  const tall = Array.from({ length: 12 }, (_, index) => `Paragraph ${index + 1}. ${WIDE_MENU_TEXT}`).join("\n\n");
+  const history = JSON.stringify([
+    { role: "assistant", content: [{ type: "text", text: tall }], provider: "test", model: "test", timestamp: 1, stopReason: "stop" },
+    { role: "user", content: WIDE_MENU_TEXT, timestamp: 2 },
+  ]);
+  const app = await launch({ "harness.scenario": "history", "harness.history": history });
+  await app.setViewport(900, 640);
+  await app.press("id:sidebar-pip");
+  await app.waitFor("id:message-bubble");
+
+  await app.press("id:message-bubble >> id:pip-message-actions");
+  await app.waitFor("id:pip-message-menu");
+  await app.wait(180);
+  const outgoingBubble = app.layout("id:message-bubble")!;
+  const outgoingMenu = app.layout("id:pip-message-menu")!;
+  expectMenuInsideWindow(outgoingMenu, 900, 640);
+  expect(outgoingMenu.y + outgoingMenu.height).toBeLessThanOrEqual(outgoingBubble.y - 7);
+
+  await app.press("id:pip-menu-stickers");
+  await app.waitFor("id:pip-sticker-panel");
+  await app.wait(180);
+  const stickers = app.layout("id:pip-message-menu")!;
+  expectMenuInsideWindow(stickers, 900, 640);
+  expect(stickers.y + stickers.height).toBeLessThanOrEqual(outgoingBubble.y - 7);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:pip-message-menu"));
+
+  await app.press("id:pip-sms-bubble >> id:pip-message-actions");
+  await app.waitFor("id:pip-message-menu");
+  await app.wait(180);
+  const tallMenu = app.layout("id:pip-message-menu")!;
+  expect(app.layout("id:pip-sms-bubble")!.clipped).toBe(true);
+  expectMenuInsideWindow(tallMenu, 900, 640);
+});
+
+test("press-and-hold opens only the tapback capsule; quick presses and drags never do", async () => {
+  const history = JSON.stringify([
+    { role: "assistant", content: [{ type: "text", text: "press and hold these ordinary selectable words" }], provider: "test", model: "test", timestamp: 1, stopReason: "stop" },
+    { role: "user", content: "mine", timestamp: 2 },
+  ]);
+  const app = await launch({ "harness.scenario": "history", "harness.history": history });
+  await app.press("id:sidebar-pip");
+  await app.waitFor("id:pip-sms-bubble");
+
+  await app.press("id:pip-sms-bubble");
+  await app.wait(450);
+  expect(app.shows("id:pip-message-menu")).toBe(false);
+
+  await app.drag("id:pip-sms-bubble", { x: 24, y: 0 });
+  await app.wait(450);
+  expect(app.shows("id:pip-message-menu")).toBe(false);
+
+  await app.longPress("id:pip-sms-bubble");
+  await app.waitFor("id:pip-tapback-capsule");
+  expect(app.shows("id:pip-menu-reply")).toBe(false);
+  expectMenuInsideWindow(app.layout("id:pip-message-menu")!, 1180, 1100);
+  await app.press("id:pip-tapback-👍");
+  await app.waitUntil(() => !app.shows("id:pip-message-menu"));
+  expect(app.shows("id:pip-message-tapback")).toBe(true);
+
+  await app.longPress("id:message-bubble");
+  await app.waitFor("id:pip-tapback-capsule");
+  expect(app.shows("id:pip-menu-reply")).toBe(false);
+  expectMenuInsideWindow(app.layout("id:pip-message-menu")!, 1180, 1100);
   await app.keyboard.press("escape");
   await app.waitUntil(() => !app.shows("id:pip-message-menu"));
 });

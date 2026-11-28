@@ -17,6 +17,7 @@ import {
 } from "../lib/media";
 import { hardBreakLines, roughUserLines, USER_FOLD_LINES, USER_PREFOLD_LINES } from "../lib/user-lines";
 import { pipAnchor, userAnchor } from "../lib/pip-anchors";
+import { createPipLongPress } from "../lib/pip-long-press";
 import type { ImageContent } from "../pi/protocol";
 import { type Row, type ToolRow, withoutPreamble, withoutImageNotes } from "../pi/transcript";
 import {
@@ -56,7 +57,7 @@ import {
 import { backend } from "../store/backend";
 import { docTabTitle, titleLine } from "../store/docs";
 import { openDocIfThere } from "../store/tabs";
-import { messageInteraction, openPipMessageMenu, pipReplyCoveredId } from "../store/pip-interactions";
+import { messageInteraction, openPipMessageMenu, pipMessageMenu, pipReplyCoveredId } from "../store/pip-interactions";
 import { IconButton } from "../ui/Button";
 import { Icon, type IconName } from "../ui/Icon";
 import { DURATION, EASING, isRowSeen, keepLast, Presence, useRowEntrance, useSmsBubbleEntrance } from "../ui/motion";
@@ -721,7 +722,8 @@ function UserRow(props: { row: DisplayUserRow }) {
     last: sms()?.last ?? true,
     tail: sms()?.last ?? true,
   });
-  const openPersonaMenu = (x: number, y: number) => openPipMessageMenu(messageSnapshot(), x, y);
+  const openPersonaMenu = (x: number, y: number, anchor?: { x: number; y: number; width: number; height: number }, tapbackOnly = false) =>
+    openPipMessageMenu(messageSnapshot(), x, y, anchor, tapbackOnly);
   const bubbleNode = signal<ViewRef | undefined>(undefined);
   const mediaNode = signal<ViewRef | undefined>(undefined);
   const clusterNode = signal<ViewRef | undefined>(undefined);
@@ -742,18 +744,35 @@ function UserRow(props: { row: DisplayUserRow }) {
     if (unregister) cleanup(unregister);
   });
   const flying = () => isSms() && isSmsBubbleFlying(props.row.id);
+  const openPersonaMenuAtNode = (x: number, y: number, node: ViewRef | undefined, tapbackOnly = false) => {
+    if (!node) {
+      openPersonaMenu(x, y, undefined, tapbackOnly);
+      return;
+    }
+    void node.measure().then((m) => {
+      if (!m) return openPersonaMenu(x, y, undefined, tapbackOnly);
+      openPersonaMenu(x, y, { x: m.pagePosition.x, y: m.pagePosition.y, width: m.bounds.size.width, height: m.bounds.size.height }, tapbackOnly);
+    }).catch(() => openPersonaMenu(x, y, undefined, tapbackOnly));
+  };
+  const tapbackHighlighted = () => pipMessageMenu()?.tapbackOnly === true && pipMessageMenu()?.displayId === props.row.id;
+  const tapbackPress = createPipLongPress((at) => {
+    if (!isPersonaSession() || !isSms()) return;
+    openPersonaMenuAtNode(at.x, at.y, pipMessageNode(props.row.id) ?? clusterNode() ?? bubbleNode() ?? mediaNode() ?? hostNode(), true);
+  });
+  cleanup(() => tapbackPress.dispose());
   const openPersonaActions = () => {
     const node = pipMessageNode(props.row.id) ?? clusterNode() ?? bubbleNode() ?? mediaNode() ?? hostNode();
     if (!node) return;
     void node.measure().then((m) => {
       if (!m) return;
-      openPersonaMenu(m.pagePosition.x - 4 - 248, m.pagePosition.y + m.bounds.size.height / 2 - 12);
+      const anchor = { x: m.pagePosition.x, y: m.pagePosition.y, width: m.bounds.size.width, height: m.bounds.size.height };
+      openPersonaMenu(anchor.x - 4, anchor.y + anchor.height / 2 - 12, anchor);
     }).catch(() => undefined);
   };
 
   const contextMenu = (e: { pagePosition: { x: number; y: number } }) => {
     if (isPersonaSession() && isSms()) {
-      openPersonaMenu(e.pagePosition.x, e.pagePosition.y);
+      openPersonaMenuAtNode(e.pagePosition.x, e.pagePosition.y, pipMessageNode(props.row.id) ?? clusterNode() ?? bubbleNode() ?? mediaNode() ?? hostNode());
       return;
     }
     Menu.popup(
@@ -785,7 +804,7 @@ function UserRow(props: { row: DisplayUserRow }) {
             style={{ visibility: pipReplyCoveredId() === props.row.id ? "hidden" : "visible" }}
           >
             <If when={!hasBubble() && (hasImages() || fileMedia().length > 0)}>
-              <View ref={(node: ViewRef | undefined) => mediaNode.set(node)} class="relative max-w-full" onContextMenu={contextMenu}>
+              <View ref={(node: ViewRef | undefined) => mediaNode.set(node)} class={`relative max-w-full ${tapbackHighlighted() ? "shadow-sm" : ""}`} onContextMenu={contextMenu} onPressDown={tapbackPress.down} onMouseMove={tapbackPress.move} onMouseLeave={tapbackPress.cancel} onPressUp={tapbackPress.up} onPress={tapbackPress.cancel}>
                 {isPersonaSession() && isSms() ? <PipMessageAdornments scope={personaScope()} target={messageTarget()} side="right" /> : null}
                 {isPersonaSession() && isSms() ? <PipMessageHoverActions side="right" onPress={openPersonaActions} /> : null}
                 <View class="items-end gap-1.5">
@@ -808,14 +827,17 @@ function UserRow(props: { row: DisplayUserRow }) {
               <View
                 testID="message-bubble"
                 ref={(node: ViewRef | undefined) => bubbleNode.set(node)}
-                class={
-                  isSms()
-                    ? `relative max-w-full gap-1.5 ${smsBubbleRadius()} corner-squircle bg-brand px-3.5 py-2`
-                    : "max-w-full gap-1.5 rounded-2xl rounded-br-md corner-squircle border-[0.5px] border-hairline bg-secondary px-4 py-2.5"
-                }
+                class={`${isSms()
+                  ? `relative max-w-full gap-1.5 ${smsBubbleRadius()} corner-squircle bg-brand px-3.5 py-2`
+                  : "max-w-full gap-1.5 rounded-2xl rounded-br-md corner-squircle border-[0.5px] border-hairline bg-secondary px-4 py-2.5"} ${tapbackHighlighted() ? "shadow-sm" : ""}`}
                 style={isSms() ? { opacity: flying() ? 0 : 1 } : undefined}
                 selectable
                 onContextMenu={contextMenu}
+                onPressDown={tapbackPress.down}
+                onMouseMove={tapbackPress.move}
+                onMouseLeave={tapbackPress.cancel}
+                onPressUp={tapbackPress.up}
+                onPress={tapbackPress.cancel}
               >
                 {isPersonaSession() && isSms() ? <PipMessageAdornments scope={personaScope()} target={messageTarget()} side="right" /> : null}
                 {isPersonaSession() && isSms() ? <PipMessageHoverActions side="right" onPress={openPersonaActions} /> : null}

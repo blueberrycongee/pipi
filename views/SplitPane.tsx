@@ -28,6 +28,7 @@ import { collectTranscriptImages } from "../lib/media";
 import { Pip } from "../mascot/Pip";
 import type { ExtensionUiDialog, Model, ThinkingLevel } from "../pi/protocol";
 import { providerName } from "../pi/providers";
+import { dedupeModelLabel } from "./ModelPicker";
 import type { Row, ToolRow } from "../pi/transcript";
 import { describeToolCall, elapsedSeconds, reasoningPreview } from "../pi/turns";
 import { availableAgents, currentRuntimeCeiling, daemonSessionOfId, isChatFolder, placeLabel, showAgentSettings, wallpaper } from "../store/app";
@@ -754,7 +755,7 @@ function SplitModelPicker(props: { chat: SplitChatController; onOpen?: () => voi
       popupEndingStyle={popupLeavingStyle("top", "start")}
       trigger={
         <Chip
-          label={current()?.name || current()?.id || tr("Model", "模型")}
+          label={current() ? dedupeModelLabel(current()!.name || current()!.id, props.chat.agentName()) : tr("Model", "模型")}
           tipText={tr("Switch split model", "切换分屏模型")}
           onPress={() => open.update((v) => !v)}
           class="min-w-0 max-w-36 shrink"

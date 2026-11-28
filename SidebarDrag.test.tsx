@@ -24,6 +24,18 @@ const recentOrder = (app: App, titles: string[]) => {
   return titles.filter((title) => rows.includes(title)).sort((a, b) => rows.indexOf(a) - rows.indexOf(b));
 };
 
+/** `dragAndHold` where the target has it, the whole drag where it does not; `false` says the drag already ended. */
+async function holdOrDrag(app: App, selector: string, by: { x: number; y: number }, fallback = true): Promise<boolean> {
+  try {
+    await app.dragAndHold(selector, by);
+    return true;
+  } catch (error) {
+    if (!String(error).includes("`dragAndHold` runs headless")) throw error;
+    if (fallback) await app.drag(selector, by);
+    return false;
+  }
+}
+
 test("dragging a recent row reorders Recent; a tap still opens the session", async () => {
   const app = await launch("welcome");
   await app.waitFor("text:What are we building?");
@@ -42,10 +54,12 @@ test("dragging a recent row reorders Recent; a tap still opens the session", asy
 
   // Held mid-drag, the row lifts above the list and the drop line marks
   // where it would land.
-  await app.dragAndHold("id:sidebar-recents >> text:Look around and tell me what this project is", { x: 30, y: 40 });
-  expect(app.count("id:sidebar-drag-lift")).toBe(1);
-  expect(app.count("id:sidebar-drop-line")).toBe(1);
-  await app.drop();
+  const held = await holdOrDrag(app, "id:sidebar-recents >> text:Look around and tell me what this project is", { x: 30, y: 40 });
+  if (held) {
+    expect(app.count("id:sidebar-drag-lift")).toBe(1);
+    expect(app.count("id:sidebar-drop-line")).toBe(1);
+    await app.drop();
+  }
   expect(app.count("id:sidebar-drag-lift")).toBe(0);
   expect(recentOrder(app, titles)).toEqual([
     "Refactor the transcript reducer",
@@ -73,12 +87,14 @@ test("a held press lifts without moving, and a drop in place leaves the order", 
 
   // The finger rests: past the hold the row is lifted, and a 10pt move that
   // does not cross the next row's middle leaves the order as it was.
-  await app.dragAndHold("id:sidebar-recents >> text:Look around and tell me what this project is", { x: 10, y: 10 });
-  await app.wait(120);
-  expect(app.count("id:sidebar-drag-lift")).toBe(1);
-  expect(app.count("id:sidebar-drop-line")).toBe(0);
-  await app.drop();
-  await app.wait(200);
+  const held = await holdOrDrag(app, "id:sidebar-recents >> text:Look around and tell me what this project is", { x: 10, y: 10 });
+  if (held) {
+    await app.wait(120);
+    expect(app.count("id:sidebar-drag-lift")).toBe(1);
+    expect(app.count("id:sidebar-drop-line")).toBe(0);
+    await app.drop();
+    await app.wait(200);
+  }
   expect(recentOrder(app, titles)).toEqual(titles);
 });
 
@@ -92,7 +108,8 @@ test("Escape hands a drag back where it started", async () => {
     "Release notes for 0.1",
   ];
 
-  await app.dragAndHold("id:sidebar-recents >> text:Look around and tell me what this project is", { x: 30, y: 40 });
+  const held = await holdOrDrag(app, "id:sidebar-recents >> text:Look around and tell me what this project is", { x: 30, y: 40 }, false);
+  if (!held) return;
   expect(app.count("id:sidebar-drop-line")).toBe(1);
   await app.keyboard.press("escape");
   expect(app.count("id:sidebar-drop-line")).toBe(0);
@@ -149,8 +166,11 @@ test("dragging a session reorders its folder's sessions only", async () => {
   ]);
 });
 
-test("a document stands in Recent among the sessions, and drags as one of them", async () => {
+test("a document stands in Documents, drags as one of them, and opens from there", async () => {
   const dir = `/tmp/pipi-sidebardrag-${Date.now()}`;
+  const alpha = `${dir}/docs/alpha.md`;
+  const bravo = `${dir}/docs/bravo.md`;
+  const charlie = `${dir}/docs/charlie.md`;
   const app = await open("./Harness.tsx", {
     width: 1180,
     height: 780,
@@ -160,30 +180,47 @@ test("a document stands in Recent among the sessions, and drags as one of them",
     storage: {
       "harness.scenario": "welcome",
       "harness.dataDir": dir,
-      "harness.files": JSON.stringify({ [`${dir}/docs/note-brief.md`]: "# Launch brief\n\nWhat ships on Friday.\n" }),
-      "pipi.prefs.v1": "{}",
+      "harness.files": JSON.stringify({
+        [alpha]: "# Alpha brief\n\nWhat ships first.\n",
+        [bravo]: "# Bravo brief\n\nWhat ships second.\n",
+        [charlie]: "# Charlie brief\n\nWhat ships third.\n",
+      }),
+      "pipi.prefs.v1": JSON.stringify({
+        docRanks: { [charlie]: 3000, [bravo]: 2000, [alpha]: 1000 },
+      }),
     },
   });
   await app.waitFor("text:What are we building?");
-  await app.waitFor("id:sidebar-recents >> text:Launch brief");
-  const titles = ["Launch brief", "Look around and tell me what this project is", "Refactor the transcript reducer"];
-  // Written just now: it leads the sessions of the last minute and hours.
-  expect(recentOrder(app, titles)).toEqual(titles);
+  await app.waitFor("id:sidebar-docs >> text:Charlie brief");
+  const titles = ["Charlie brief", "Bravo brief", "Alpha brief"];
+  /** The document rows in Documents, top to bottom: the known titles in the order they appear. */
+  const docOrder = () => {
+    const texts = app.texts();
+    const rows = texts.slice(texts.indexOf("Documents") + 1);
+    return titles.filter((title) => rows.includes(title)).sort((a, b) => rows.indexOf(a) - rows.indexOf(b));
+  };
+  /** The document titles inside Recent's slice of the sidebar — documents have their own group now. */
+  const docsInRecent = () => {
+    const texts = app.texts();
+    const rows = texts.slice(texts.indexOf("Recent") + 1, texts.indexOf("Documents"));
+    return titles.filter((title) => rows.includes(title));
+  };
+  expect(docOrder()).toEqual(titles);
+  expect(docsInRecent()).toEqual([]);
 
-  await app.dragAndHold("id:sidebar-recents >> text:Launch brief", { x: 30, y: 40 });
-  expect(app.count("id:sidebar-drag-lift")).toBe(1);
-  expect(app.count("id:sidebar-drop-line")).toBe(1);
-  await app.drop();
+  const held = await holdOrDrag(app, "id:sidebar-docs >> text:Charlie brief", { x: 30, y: 40 });
+  if (held) {
+    expect(app.count("id:sidebar-drag-lift")).toBe(1);
+    expect(app.count("id:sidebar-drop-line")).toBe(1);
+    await app.drop();
+  }
   await app.wait(100);
-  expect(recentOrder(app, titles)).toEqual(["Look around and tell me what this project is", "Launch brief", "Refactor the transcript reducer"]);
+  expect(docOrder()).toEqual(["Bravo brief", "Charlie brief", "Alpha brief"]);
 
-  // A session dragged past it lands on the other side of it.
-  await app.dragAndHold("id:sidebar-recents >> text:Refactor the transcript reducer", { x: 30, y: -40 });
-  await app.drop();
-  await app.wait(100);
-  expect(recentOrder(app, titles)).toEqual(["Look around and tell me what this project is", "Refactor the transcript reducer", "Launch brief"]);
+  await app.drag("id:sidebar-docs >> text:Alpha brief", { x: 30, y: -60 });
+  expect(docOrder()).toEqual(["Alpha brief", "Bravo brief", "Charlie brief"]);
 
   // A press that never travels still looks at the document.
-  await app.press("id:sidebar-recents >> text:Launch brief");
+  await app.press("id:sidebar-docs >> text:Alpha brief");
   await app.waitFor("id:doc-editor");
 });

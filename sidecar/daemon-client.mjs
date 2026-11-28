@@ -31,6 +31,8 @@ const FINGERPRINT_FILES = [
   "agent-usage.mjs",
   "env-paths.mjs",
   "session-index.mjs",
+  "local-path.mjs",
+  "worktree-path.mjs",
   "worktree.mjs",
 ];
 

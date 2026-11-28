@@ -75,15 +75,25 @@ export function ModelList(props: { onChosen: () => void; class?: string }) {
   );
 }
 
+/** The chip drops the agent's own name off the model's front — a "DeepSeek Harness Default" model on DeepSeek Harness reads "Default", not the agent's name twice over. */
+export function dedupeModelLabel(label: string, agentName: string): string {
+  if (!label.startsWith(agentName)) return label;
+  const rest = label.slice(agentName.length);
+  if (!/^[\s\-–—·:/]/.test(rest)) return label;
+  const stripped = rest.replace(/^[\s\-–—·:/]+/, "");
+  return stripped || label;
+}
+
 /** The composer's model chip: shows the model in use, opens the list to change it. */
-export function ModelPicker(props: { onOpen?: () => void }) {
+export function ModelPicker(props: { onOpen?: () => void; agentName?: string }) {
   const open = signal(false);
   let held = "";
   const label = () => {
     const model = draftModel() ?? sessionState()?.model;
     // While the agent starts (a session switch), the chip keeps its words rather than passing through "No model".
     if (!model && held && sidecarPhase().name === "starting") return held;
-    return (held = model && model.provider !== "unknown" ? model.name || model.id : tr("No model", "无模型"));
+    const raw = model && model.provider !== "unknown" ? model.name || model.id : tr("No model", "无模型");
+    return (held = dedupeModelLabel(raw, props.agentName ?? activeAgent().name));
   };
   const close = () => {
     open.set(false);

@@ -1,5 +1,4 @@
 import { computed, locale } from "nsh";
-import { builtinAgentSpec } from "../agents/catalog";
 import type { AgentHarnessStatus, RuntimeMode } from "../agents/types";
 import type { QueueMode, ThinkingLevel } from "../pi/protocol";
 import type { ComposerCommand } from "./slash";
@@ -168,11 +167,4 @@ export function formatAgentMeta(
   }
 
   return { versionBadge, statusLabel, displayPath, fullPath };
-}
-
-/** Localized description for built-in and custom agent harnesses. */
-export function agentDescription(agent: Pick<AgentHarnessStatus, "id" | "description">): string {
-  const spec = builtinAgentSpec(agent.id);
-  if (!spec) return agent.description;
-  return tr(spec.descriptionEn, spec.descriptionZh);
 }

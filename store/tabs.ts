@@ -1,6 +1,7 @@
 import * as fs from "fs/promises";
 import { batch, cleanup, computed, effect, signal, untracked } from "nsh";
 import { plainMarkdown } from "../lib/doc-wire";
+import { fileNameOfPath, parentPathOf } from "../lib/file-path";
 import { tr } from "../lib/i18n";
 import { sessionTitle } from "../pi/sessions";
 import {
@@ -419,7 +420,7 @@ export function chatTabTitle(tab: OpenTab): string {
   const ds = id ? daemonSessionOfId(id) : daemonSessionByFile(tab.ref);
   const file = id ? (ds?.file ?? tab.file) : tab.ref;
   if (file) {
-    const base = file.split("/").pop() ?? file;
+    const base = fileNameOfPath(file);
     const fallback = base && !base.endsWith(".jsonl")
       ? base
       : base.replace(/\.pipi-agent\.jsonl$|\.jsonl$/, "") || tr("Session", "会话");
@@ -695,7 +696,8 @@ export async function saveDocAs(path: string) {
   if (!dest) return;
   if (!/\.(md|markdown|mdown|txt)$/i.test(dest)) dest = `${dest}.md`;
   try {
-    await fs.mkdir(dest.split("/").slice(0, -1).join("/"), { recursive: true });
+    const parent = parentPathOf(dest);
+    if (parent) await fs.mkdir(parent, { recursive: true });
     await fs.writeFile(dest, content);
   } catch {
     toast("warning", tr("Could not save the document", "无法保存文档"));
@@ -726,7 +728,7 @@ export async function saveDocAs(path: string) {
     }
   }
   void refreshNotes();
-  toast("info", tr(`Saved as ${dest.split("/").pop() ?? dest}`, `已保存为 ${dest.split("/").pop() ?? dest}`));
+  toast("info", tr(`Saved as ${fileNameOfPath(dest)}`, `已保存为 ${fileNameOfPath(dest)}`));
 }
 
 // ── Between a document and a session ────────────────────────────────────────

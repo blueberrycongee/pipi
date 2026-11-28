@@ -6,6 +6,7 @@ import { activeLanguage, tr } from "../lib/i18n";
 import { replyExcerpt } from "../lib/doc-wire";
 import { mendSettledStrongEmphasis } from "../lib/mend";
 import { pipAnchor } from "../lib/pip-anchors";
+import { createPipLongPress } from "../lib/pip-long-press";
 import { derivePipLiveStatus, formatElapsedCompact, type PipChildStatus, type PipLiveStatus, type PipPhase } from "../lib/pip-status";
 import { Pip } from "../mascot/Pip";
 import {
@@ -42,7 +43,7 @@ import {
   transcriptRows,
   waitingCount,
 } from "../store/app";
-import { openPipMessageMenu, pipReplyCoveredId } from "../store/pip-interactions";
+import { openPipMessageMenu, pipMessageMenu, pipReplyCoveredId } from "../store/pip-interactions";
 import { IconButton } from "../ui/Button";
 import { Icon } from "../ui/Icon";
 import {
@@ -1034,19 +1035,40 @@ export function PipBubbleView(props: {
     const unregister = registerPipMessageNode(rowId, node);
     if (unregister) cleanup(unregister);
   });
-  const openPersonaMenu = (x: number, y: number) => openPipMessageMenu(messageSnapshot(), x, y);
+  const openPersonaMenu = (x: number, y: number, anchor?: { x: number; y: number; width: number; height: number }, tapbackOnly = false) =>
+    openPipMessageMenu(messageSnapshot(), x, y, anchor, tapbackOnly);
+  const openPersonaMenuAtNode = (x: number, y: number, node: ViewRef | undefined, tapbackOnly = false) => {
+    if (!node) {
+      openPersonaMenu(x, y, undefined, tapbackOnly);
+      return;
+    }
+    void node.measure().then((m) => {
+      if (!m) return openPersonaMenu(x, y, undefined, tapbackOnly);
+      openPersonaMenu(x, y, { x: m.pagePosition.x, y: m.pagePosition.y, width: m.bounds.size.width, height: m.bounds.size.height }, tapbackOnly);
+    }).catch(() => openPersonaMenu(x, y, undefined, tapbackOnly));
+  };
+  const tapbackPress = createPipLongPress((at) => {
+    if (!isPersonaSession()) return;
+    openPersonaMenuAtNode(at.x, at.y, pipMessageNode(props.row.id) ?? bubbleNode(), true);
+  });
+  cleanup(() => tapbackPress.dispose());
+  const leaveBubble = () => {
+    tapbackPress.cancel();
+    if ((props.row.versions?.length ?? 0) > 1) leaveEditHistory(historyKey(), "bridge");
+  };
   const openPersonaActions = () => {
     const node = pipMessageNode(props.row.id) ?? bubbleNode();
     if (!node) return;
     void node.measure().then((m) => {
       if (!m) return;
-      openPersonaMenu(m.pagePosition.x + m.bounds.size.width + 4, m.pagePosition.y + m.bounds.size.height / 2 - 12);
+      const anchor = { x: m.pagePosition.x, y: m.pagePosition.y, width: m.bounds.size.width, height: m.bounds.size.height };
+      openPersonaMenu(anchor.x + anchor.width + 4, anchor.y + anchor.height / 2 - 12, anchor);
     }).catch(() => undefined);
   };
 
   const contextMenu = (e: { pagePosition: { x: number; y: number } }) => {
     if (isPersonaSession()) {
-      openPersonaMenu(e.pagePosition.x, e.pagePosition.y);
+      openPersonaMenuAtNode(e.pagePosition.x, e.pagePosition.y, pipMessageNode(props.row.id) ?? bubbleNode());
       return;
     }
     const items = [
@@ -1061,6 +1083,7 @@ export function PipBubbleView(props: {
   };
 
   const bubblePad = () => (props.row.blocks.length > 1 || props.row.wide ? "px-4 py-3" : "px-3.5 py-2");
+  const tapbackHighlighted = () => pipMessageMenu()?.tapbackOnly === true && pipMessageMenu()?.displayId === props.row.id;
 
   return (
     <View class="group flex-row items-end gap-3">
@@ -1127,10 +1150,14 @@ export function PipBubbleView(props: {
               ref={(node: ViewRef | undefined) => bubbleNode.set(node)}
               selectable
               onMouseEnter={() => { if ((props.row.versions?.length ?? 0) > 1) enterEditHistoryBridge(historyKey()); }}
-              onMouseLeave={() => { if ((props.row.versions?.length ?? 0) > 1) leaveEditHistory(historyKey(), "bridge"); }}
+              onMouseLeave={leaveBubble}
               onContextMenu={contextMenu}
+              onPressDown={tapbackPress.down}
+              onMouseMove={tapbackPress.move}
+              onPressUp={tapbackPress.up}
+              onPress={tapbackPress.cancel}
               style={{ ...entrance, visibility: pipReplyCoveredId() === props.row.id ? "hidden" : "visible" }}
-              class={`relative ${props.row.wide ? "max-w-[84%]" : "max-w-[74%]"} ${bubbleRadius()} corner-squircle bg-sms-incoming ${bubblePad()}`}
+              class={`relative ${props.row.wide ? "max-w-[84%]" : "max-w-[74%]"} ${bubbleRadius()} corner-squircle bg-sms-incoming ${bubblePad()} ${tapbackHighlighted() ? "shadow-sm" : ""}`}
             >
               {isPersonaSession() ? <PipMessageAdornments scope={personaScope()} target={messageTarget()} side="left" /> : null}
               {isPersonaSession() ? <PipMessageHoverActions side="left" onPress={openPersonaActions} /> : null}
@@ -1141,7 +1168,7 @@ export function PipBubbleView(props: {
             </View>
           }
         >
-          <View testID="pip-sms-bubble" ref={(node: ViewRef | undefined) => bubbleNode.set(node)} style={{ ...entrance, visibility: pipReplyCoveredId() === props.row.id ? "hidden" : "visible" }} class="relative max-w-[74%]" onMouseEnter={() => { if ((props.row.versions?.length ?? 0) > 1) enterEditHistoryBridge(historyKey()); }} onMouseLeave={() => { if ((props.row.versions?.length ?? 0) > 1) leaveEditHistory(historyKey(), "bridge"); }} onContextMenu={contextMenu}>
+          <View testID="pip-sms-bubble" ref={(node: ViewRef | undefined) => bubbleNode.set(node)} style={{ ...entrance, visibility: pipReplyCoveredId() === props.row.id ? "hidden" : "visible" }} class={`relative max-w-[74%] ${tapbackHighlighted() ? "shadow-sm" : ""}`} onMouseEnter={() => { if ((props.row.versions?.length ?? 0) > 1) enterEditHistoryBridge(historyKey()); }} onMouseLeave={leaveBubble} onContextMenu={contextMenu} onPressDown={tapbackPress.down} onMouseMove={tapbackPress.move} onPressUp={tapbackPress.up} onPress={tapbackPress.cancel}>
             {isPersonaSession() ? <PipMessageAdornments scope={personaScope()} target={messageTarget()} side="left" /> : null}
             {isPersonaSession() ? <PipMessageHoverActions side="left" onPress={openPersonaActions} /> : null}
             <PipBubbleBlocks row={props.row} />
@@ -1167,7 +1194,7 @@ export function PipBubbleView(props: {
   );
 }
 
-/** Clean clickable cards for child sessions Pip dispatched (`session_start`), reading live daemon state. */
+/** Clean clickable cards for child sessions Pip dispatched or relayed work into, reading live daemon state. */
 export function PipSessionsView(props: { row: PipSessionsRow }) {
   return (
     <View testID="pip-delegated-sessions" class="max-w-[76%] flex-row flex-wrap gap-1.5 py-0.5">

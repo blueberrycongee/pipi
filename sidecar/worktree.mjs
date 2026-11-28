@@ -7,18 +7,9 @@
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { childEnv, execBinary, resolveBinary } from "./env-paths.mjs";
+import { pipiWorktreeBaseCwd } from "./worktree-path.mjs";
 
 const gitBin = resolveBinary("git") || "git";
-
-const PIPI_WORKTREE_MARKER = "/.pipi-worktrees/";
-
-function pipiWorktreeBaseCwd(cwd) {
-  const clean = cwd.replace(/\/+$/, "");
-  const at = clean.indexOf(PIPI_WORKTREE_MARKER);
-  if (at <= 0) return undefined;
-  const rest = clean.slice(at + PIPI_WORKTREE_MARKER.length).split("/").filter(Boolean);
-  return rest.length >= 2 ? `${clean.slice(0, at)}/${rest[0]}` : undefined;
-}
 
 async function realpath(cwd) {
   return fsp.realpath(cwd).catch(() => undefined);

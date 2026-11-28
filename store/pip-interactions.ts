@@ -222,15 +222,26 @@ export interface PipMessageSnapshot {
   footnotes?: TextViewDocument["footnotes"];
 }
 
+export interface PipMessageMenuAnchor {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface PipMessageMenuState extends PipMessageSnapshot {
   x: number;
   y: number;
+  /** The bubble's frame in window coordinates when the opening row could measure it. */
+  anchor?: PipMessageMenuAnchor;
+  /** A press-and-hold opens only the tapback capsule, not the full action menu. */
+  tapbackOnly?: boolean;
 }
 
 const menu = signal<PipMessageMenuState | undefined>(undefined);
 export const pipMessageMenu = () => menu();
-export function openPipMessageMenu(message: PipMessageSnapshot, x: number, y: number) {
-  menu.set({ ...message, x, y });
+export function openPipMessageMenu(message: PipMessageSnapshot, x: number, y: number, anchor?: PipMessageMenuAnchor, tapbackOnly = false) {
+  menu.set({ ...message, x, y, ...(anchor ? { anchor } : {}), ...(tapbackOnly ? { tapbackOnly } : {}) });
 }
 export function closePipMessageMenu() {
   menu.set(undefined);

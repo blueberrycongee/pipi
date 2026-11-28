@@ -1765,9 +1765,10 @@ function ProjectRow(props: { cwd: string; first: boolean; allProjects: readonly 
       }
     >
       <DropRow list="workspaces" id={props.cwd}>
-        <BaseButton
+        <View
+          role="button"
           onPress={() => toggleProject(props.cwd)}
-          onPressDown={() => armMouseDrag({ list: "workspaces", id: props.cwd })}
+          onPressDown={(e: PressEvent) => armMouseDrag({ list: "workspaces", id: props.cwd }, e.pagePosition.y, e.pagePosition.x)}
           onPressUp={endMouseDrag}
           accessibilityLabel={collapsed() ? tr(`Expand ${label().name}`, `展开 ${label().name}`) : tr(`Collapse ${label().name}`, `收起 ${label().name}`)}
           hitSlop={props.first ? undefined : { top: 4 }}
@@ -1794,7 +1795,7 @@ function ProjectRow(props: { cwd: string; first: boolean; allProjects: readonly 
           >
             <Icon name="chevronRight" size={12} tone="subtle" />
           </View>
-        </BaseButton>
+        </View>
         <View class={`${TRAILING_SLOT} transition-opacity group-hover:opacity-0`} style={{ top: rowTrailingTop() }}>
           <If when={startingHere()}>
             <View class="absolute inset-0 items-center justify-center">

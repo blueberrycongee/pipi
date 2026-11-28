@@ -215,7 +215,7 @@ test("Settings keeps the same sections whichever agent is active; Pi's providers
   // On another agent: the same sections, and Pi's keys still there to manage.
   await app.press("id:agent-chip");
   await app.press("id:agent-picker >> text:Claude Code");
-  await app.waitFor("text:Claude Code Default");
+  await app.waitFor("text:Default");
   await app.press("label:Settings");
   await app.waitFor("id:settings-nav-agents");
   expect(shown()).toEqual([1, 1, 1, 1, 1]);
@@ -411,7 +411,7 @@ test("switches external coding agent mid-session with portable context handoff",
 
   // Portable Context Handoff divider appears while preserving prior transcript rows, and Claude Code's models load
   await app.waitFor("text:Switched agent from Pi to Claude Code");
-  expect(app.texts()).toContain("Claude Code Default");
+  expect(app.texts()).toContain("Default");
   expect(app.texts()).toContain("Here is the plan.");
 });
 

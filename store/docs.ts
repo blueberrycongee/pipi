@@ -17,6 +17,7 @@ import {
   type RichEditorSession,
 } from "nsh/base";
 import { plainMarkdown } from "../lib/doc-wire";
+import { fileNameOfPath, isPathInside, joinPath, parentPathOf, trimTrailingPathSeparators } from "../lib/file-path";
 import { tr } from "../lib/i18n";
 import { merge3 } from "../lib/merge3";
 import { currentView, toast } from "./app";
@@ -147,14 +148,13 @@ interface DocState {
 
 const states = new Map<string, DocState>();
 
-export const defaultNotesDir = () => `${backend().dataDir().replace(/\/$/, "")}/docs`;
-export const notesDir = () => (docsFolder() || defaultNotesDir()).replace(/\/$/, "");
-export const isNote = (path: string) => path.startsWith(`${notesDir()}/`);
+export const defaultNotesDir = () => joinPath(trimTrailingPathSeparators(backend().dataDir()), "docs");
+export const notesDir = () => trimTrailingPathSeparators(docsFolder() || defaultNotesDir());
+export const isNote = (path: string) => isPathInside(path, notesDir());
 
-const fileName = (path: string) => path.split("/").pop() ?? path;
-const stem = (path: string) => fileName(path).replace(/\.(md|markdown|mdown|txt)$/i, "");
+const stem = (path: string) => fileNameOfPath(path).replace(/\.(md|markdown|mdown|txt)$/i, "");
 /** True for pipi's own date-stamped files (`note-YYYY-MM-DD.md`), not user-named Markdown files. */
-export const isGeneratedNoteName = (path: string) => fileName(path).startsWith(NOTE_PREFIX);
+export const isGeneratedNoteName = (path: string) => fileNameOfPath(path).startsWith(NOTE_PREFIX);
 
 /** A document's display name: what its first line says, else — a generated note's file name says nothing — "Untitled", or the file's name. */
 function displayTitle(path: string, firstLine: string) {
@@ -542,7 +542,8 @@ async function writeDoc(path: string, state: DocState, session: RichEditorSessio
   state.savingFlag.set(true);
   try {
     const out = state.front ? `${state.front}${state.front.endsWith("\n") ? "" : "\n"}\n${text}` : text;
-    await fs.mkdir(path.split("/").slice(0, -1).join("/"), { recursive: true });
+    const parent = parentPathOf(path);
+    if (parent) await fs.mkdir(parent, { recursive: true });
     await fs.writeFile(path, out);
     state.onDisk = true;
     state.disk = out;
@@ -900,7 +901,7 @@ export async function newDocPath(): Promise<string> {
   const day = new Date().toISOString().slice(0, 10);
   let n = 0;
   for (;;) {
-    const path = `${dir}/${NOTE_PREFIX}${day}${n ? `-${n}` : ""}.md`;
+    const path = joinPath(dir, `${NOTE_PREFIX}${day}${n ? `-${n}` : ""}.md`);
     if (!docs.has(path) && !closings.has(path) && !(await fs.exists(path).catch(() => false))) return path;
     n++;
   }
@@ -943,7 +944,8 @@ export function ensureDocOnDisk(path: string): Promise<void> {
     const text = session.getMarkdown();
     const out = state.front ? `${state.front}${state.front.endsWith("\n") ? "" : "\n"}\n${text}` : text;
     try {
-      await fs.mkdir(path.split("/").slice(0, -1).join("/"), { recursive: true });
+      const parent = parentPathOf(path);
+      if (parent) await fs.mkdir(parent, { recursive: true });
       await fs.writeFile(path, out);
       state.onDisk = true;
       state.disk = out;
@@ -1016,7 +1018,7 @@ export async function refreshNotes() {
     const names = (await fs.readdir(dir)).filter((name) => /\.(md|markdown)$/i.test(name));
     const found = await Promise.all(
       names.map(async (name): Promise<NoteSummary | undefined> => {
-        const path = `${dir}/${name}`;
+        const path = joinPath(dir, name);
         try {
           const stat = await fs.stat(path);
           const before = noteList().find((n) => n.path === path);
@@ -1087,7 +1089,7 @@ export async function revealDocsFolder() {
 export async function revealDoc(path: string) {
   await flushDoc(path);
   const exists = await fs.exists(path).catch(() => false);
-  const target = exists ? path : path.split("/").slice(0, -1).join("/") || notesDir();
+  const target = exists ? path : parentPathOf(path) || notesDir();
   if (!exists) await fs.mkdir(target, { recursive: true }).catch(() => undefined);
   await backend().revealPath?.(target).catch(() => {
     toast("warning", tr("Could not show the document in the file manager", "无法在文件管理器中显示文档"));

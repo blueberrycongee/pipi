@@ -1,6 +1,8 @@
-import { cleanup, colorScheme, createAnimatedValue, effect, Image, keymap, reduceMotion, signal, Text, untracked, View } from "nsh";
+import { cleanup, colorScheme, createAnimatedValue, effect, Image, keymap, Overlay, reduceMotion, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
 import type { ViewRef } from "nsh";
 import { tr } from "../lib/i18n";
+import { topBarHeight } from "../lib/layout";
+import { choosePipMenuPlacement, PIP_MENU_GAP, PIP_MENU_MARGIN } from "../lib/pip-menu-position";
 import { Pip } from "../mascot/Pip";
 import type { Mood } from "../mascot/geometry";
 import { copyMessage, toast } from "../store/app";
@@ -25,8 +27,11 @@ import {
 import { Icon } from "../ui/Icon";
 import { EASING } from "../ui/motion";
 import { FOCUS_RING, GLASS_REGULAR, POPUP, PRESS, PRESS_SCALE, ROW } from "../ui/styles";
+
+const TAPBACK_POPUP = POPUP.replace("rounded-xl", "rounded-full");
 import { readingType, uiType } from "../ui/typography";
 import { PipMessageAdornments, pipMessageNode } from "./PipAdornments";
+import { personaHeaderClearance } from "./PersonaHeader";
 import { BubbleTail } from "./PipPresence";
 import { PipBubbleBlocks, type PipBubbleRow } from "./Prose";
 
@@ -46,10 +51,10 @@ function MenuItem(props: { icon?: "quote" | "image" | "copy"; label: string; tes
   );
 }
 
-function TapbackRow(props: { menu: PipMessageMenuState }) {
+function TapbackRow(props: { menu: PipMessageMenuState; bare?: boolean }) {
   const current = () => messageInteraction(props.menu.scope, props.menu.target)?.tapback;
   return (
-    <View testID="pip-tapback-row" class="flex-row items-center justify-between gap-1 rounded-lg bg-background/28 px-1.5 py-1">
+    <View testID="pip-tapback-row" class={`flex-row items-center justify-between gap-1 ${props.bare ? "" : "rounded-lg bg-background/28 px-1.5 py-1"}`}>
       <Each of={TAPBACKS} key={(tapback) => tapback}>
         {(tapback) => (
           <View
@@ -73,7 +78,7 @@ function TapbackRow(props: { menu: PipMessageMenuState }) {
 const PIP_STICKER_MOODS: Mood[] = ["happy", "idle", "think", "write", "work", "sleep", "error"];
 const EMOJI_STICKERS = ["😀", "😂", "😍", "😘", "😎", "🥹", "😭", "😡", "🎉", "🔥", "✨", "👻", "💯", "🫶", "🙌", "👀"];
 
-function StickerPanel(props: { menu: PipMessageMenuState }) {
+function StickerPanel(props: { menu: PipMessageMenuState; maxHeight?: number }) {
   const attach = (sticker: MessageStickerDraft) => {
     addSticker(props.menu.scope, props.menu.target, sticker);
     closePipMessageMenu();
@@ -86,69 +91,73 @@ function StickerPanel(props: { menu: PipMessageMenuState }) {
       .catch(() => toast("warning", tr("No image picker is available on this system.", "此系统没有可用的图片选择器。")));
   };
   return (
-    <View testID="pip-sticker-panel" class="w-68 gap-2 p-2">
-      <Text class={`${uiType("2xs")} font-medium uppercase tracking-wide text-subtle`}>{tr("Pip", "Pip")}</Text>
-      <View class="flex-row flex-wrap gap-1">
-        <Each of={PIP_STICKER_MOODS} key={(mood) => mood}>
-          {(mood) => (
+    <View testID="pip-sticker-panel" class="w-68 p-2">
+      <Scroll class="w-full" style={props.maxHeight ? { maxHeight: props.maxHeight } : undefined}>
+        <View class="gap-2">
+          <Text class={`${uiType("2xs")} font-medium uppercase tracking-wide text-subtle`}>{tr("Pip", "Pip")}</Text>
+          <View class="flex-row flex-wrap gap-1">
+            <Each of={PIP_STICKER_MOODS} key={(mood) => mood}>
+              {(mood) => (
+                <View
+                  testID={`pip-sticker-mood-${mood()}`}
+                  role="button"
+                  accessibilityLabel={tr(`Add Pip ${mood()} sticker`, `添加 Pip ${mood()} 贴纸`)}
+                  onPress={() => attach({ kind: "pip", mood: mood() })}
+                  class={`size-11 select-none items-center justify-center rounded-xl corner-squircle ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:bg-accent`}
+                >
+                  <Pip size={36} mood={mood()} still />
+                </View>
+              )}
+            </Each>
+          </View>
+          <Text class={`${uiType("2xs")} font-medium uppercase tracking-wide text-subtle`}>{tr("Emoji", "表情")}</Text>
+          <View class="flex-row flex-wrap gap-0.5">
+            <Each of={EMOJI_STICKERS} key={(emoji) => emoji}>
+              {(emoji) => (
+                <View
+                  testID={`pip-sticker-emoji-${emoji()}`}
+                  role="button"
+                  accessibilityLabel={tr(`Add ${emoji()} sticker`, `添加 ${emoji()} 贴纸`)}
+                  onPress={() => attach({ kind: "emoji", emoji: emoji() })}
+                  class={`size-9 select-none items-center justify-center rounded-lg corner-squircle ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:bg-accent`}
+                >
+                  <Text style={{ fontSize: 24, lineHeight: 28 }}>{emoji()}</Text>
+                </View>
+              )}
+            </Each>
+          </View>
+          <View class="flex-row items-center justify-between gap-2 pt-0.5">
+            <Text class={`${uiType("2xs")} font-medium uppercase tracking-wide text-subtle`}>{tr("Custom", "自定义")}</Text>
             <View
-              testID={`pip-sticker-mood-${mood()}`}
+              testID="pip-sticker-add-custom"
               role="button"
-              accessibilityLabel={tr(`Add Pip ${mood()} sticker`, `添加 Pip ${mood()} 贴纸`)}
-              onPress={() => attach({ kind: "pip", mood: mood() })}
-              class={`size-11 select-none items-center justify-center rounded-xl corner-squircle ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:bg-accent`}
+              accessibilityLabel={tr("Add image sticker", "添加图片贴纸")}
+              onPress={pickCustom}
+              class={`h-7 select-none flex-row items-center gap-1 rounded-md corner-squircle px-2 ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:bg-accent`}
             >
-              <Pip size={36} mood={mood()} still />
+              <Icon name="plus" size={12} tone="muted-foreground" />
+              <Text class={`${uiType("xs")} text-muted-foreground`}>{tr("Add…", "添加…")}</Text>
             </View>
-          )}
-        </Each>
-      </View>
-      <Text class={`${uiType("2xs")} font-medium uppercase tracking-wide text-subtle`}>{tr("Emoji", "表情")}</Text>
-      <View class="flex-row flex-wrap gap-0.5">
-        <Each of={EMOJI_STICKERS} key={(emoji) => emoji}>
-          {(emoji) => (
-            <View
-              testID={`pip-sticker-emoji-${emoji()}`}
-              role="button"
-              accessibilityLabel={tr(`Add ${emoji()} sticker`, `添加 ${emoji()} 贴纸`)}
-              onPress={() => attach({ kind: "emoji", emoji: emoji() })}
-              class={`size-9 select-none items-center justify-center rounded-lg corner-squircle ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:bg-accent`}
-            >
-              <Text style={{ fontSize: 24, lineHeight: 28 }}>{emoji()}</Text>
+          </View>
+          <If when={customStickers().length > 0}>
+            <View class="flex-row flex-wrap gap-1.5">
+              <Each of={customStickers()} key={(sticker) => sticker.id}>
+                {(sticker) => (
+                  <View
+                    testID="pip-custom-sticker-choice"
+                    role="button"
+                    accessibilityLabel={sticker().name}
+                    onPress={() => attach({ kind: "image", path: sticker().path, ...(sticker().mimeType ? { mimeType: sticker().mimeType } : {}) })}
+                    class={`size-11 select-none overflow-hidden rounded-xl corner-squircle border-[0.5px] border-hairline ${PRESS} ${PRESS_SCALE} ${FOCUS_RING}`}
+                  >
+                    <Image src={sticker().path} class="size-full" style={{ objectFit: "cover" }} />
+                  </View>
+                )}
+              </Each>
             </View>
-          )}
-        </Each>
-      </View>
-      <View class="flex-row items-center justify-between gap-2 pt-0.5">
-        <Text class={`${uiType("2xs")} font-medium uppercase tracking-wide text-subtle`}>{tr("Custom", "自定义")}</Text>
-        <View
-          testID="pip-sticker-add-custom"
-          role="button"
-          accessibilityLabel={tr("Add image sticker", "添加图片贴纸")}
-          onPress={pickCustom}
-          class={`h-7 select-none flex-row items-center gap-1 rounded-md corner-squircle px-2 ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:bg-accent`}
-        >
-          <Icon name="plus" size={12} tone="muted-foreground" />
-          <Text class={`${uiType("xs")} text-muted-foreground`}>{tr("Add…", "添加…")}</Text>
+          </If>
         </View>
-      </View>
-      <If when={customStickers().length > 0}>
-        <View class="flex-row flex-wrap gap-1.5">
-          <Each of={customStickers()} key={(sticker) => sticker.id}>
-            {(sticker) => (
-              <View
-                testID="pip-custom-sticker-choice"
-                role="button"
-                accessibilityLabel={sticker().name}
-                onPress={() => attach({ kind: "image", path: sticker().path, ...(sticker().mimeType ? { mimeType: sticker().mimeType } : {}) })}
-                class={`size-11 select-none overflow-hidden rounded-xl corner-squircle border-[0.5px] border-hairline ${PRESS} ${PRESS_SCALE} ${FOCUS_RING}`}
-              >
-                <Image src={sticker().path} class="size-full" style={{ objectFit: "cover" }} />
-              </View>
-            )}
-          </Each>
-        </View>
-      </If>
+      </Scroll>
     </View>
   );
 }
@@ -160,6 +169,7 @@ export function PipMessageMenuLayer() {
   const scale = createAnimatedValue(0.96);
   const root = signal<ViewRef | undefined>(undefined);
   const frame = signal<{ x: number; y: number; width: number; height: number } | undefined>(undefined);
+  const overlayRoom = signal<number | undefined>(undefined);
   let exitTimer: ReturnType<typeof setTimeout> | undefined;
   const shown = signal<PipMessageMenuState | undefined>(undefined);
 
@@ -171,12 +181,19 @@ export function PipMessageMenuLayer() {
   };
 
   effect(() => {
+    windowSize();
+    if (!root()) return;
+    void measure();
+  });
+
+  effect(() => {
     const open = pipMessageMenu();
     untracked(() => {
       clearTimeout(exitTimer);
       if (open) {
         shown.set(open);
         panel.set("menu");
+        overlayRoom.set(undefined);
         void measure();
         void primeReplyMeasurement(open);
         void opacity.stop();
@@ -214,30 +231,70 @@ export function PipMessageMenuLayer() {
     void scale.stop();
   });
 
-  const position = () => {
+  const pane = () => frame() ?? { x: 0, y: 0, width: windowSize().width, height: windowSize().height };
+  const placement = () => {
     const menu = shown();
-    const rootFrame = frame();
-    if (!menu || !rootFrame) return { left: 0, top: 0 };
-    const width = panel() === "stickers" ? 288 : 248;
-    const height = panel() === "stickers" ? 390 : 190;
+    if (!menu) return "right" as const;
+    if (!menu.anchor) return menu.side === "right" ? ("left" as const) : ("right" as const);
+    if (menu.tapbackOnly) {
+      const height = 52;
+      const topRoom = menu.anchor.y - pane().y;
+      const bottomRoom = pane().y + pane().height - (menu.anchor.y + menu.anchor.height);
+      const topFits = menu.anchor.y - PIP_MENU_GAP - height >= pane().y + topBarHeight() + personaHeaderClearance();
+      const bottomFits = menu.anchor.y + menu.anchor.height + PIP_MENU_GAP + height <= pane().y + pane().height - PIP_MENU_MARGIN;
+      if (topFits) return "top" as const;
+      if (bottomFits) return "bottom" as const;
+      return topRoom >= bottomRoom ? ("top" as const) : ("bottom" as const);
+    }
+    return choosePipMenuPlacement({ bubble: menu.anchor, pane: pane(), side: menu.side });
+  };
+  const anchor = () => {
+    const menu = shown();
+    if (!menu) return undefined;
+    const node = pipMessageNode(menu.displayId);
+    if (node) return node;
+    if (!menu.anchor) return { x: menu.x, y: menu.y };
     return {
-      left: Math.max(8, Math.min(menu.x - rootFrame.x, rootFrame.width - width - 8)),
-      top: Math.max(8, Math.min(menu.y - rootFrame.y, rootFrame.height - height - 8)),
+      origin: { x: menu.anchor.x, y: menu.anchor.y },
+      size: { width: menu.anchor.width, height: menu.anchor.height },
     };
+  };
+  const transformOrigin = () =>
+    ({
+      top: "center bottom",
+      bottom: "center top",
+      left: "right center",
+      right: "left center",
+    })[placement()];
+  const stickerScrollHeight = () => {
+    const room = overlayRoom();
+    return room === undefined ? undefined : Math.max(32, Math.floor(room - 30));
   };
 
   return (
     <View ref={(node: ViewRef | undefined) => root.set(node)} class="pointer-events-none absolute inset-0 z-40">
       {shown() ? (
-        <View class="pointer-events-auto absolute inset-0">
-          <View testID="pip-message-menu-backdrop" class="absolute inset-0" onPress={closePipMessageMenu} />
+        <Overlay
+          anchor={anchor()}
+          placement={placement()}
+          align="center"
+          offset={PIP_MENU_GAP}
+          margin={PIP_MENU_MARGIN}
+          onPressOutside={closePipMessageMenu}
+          onCancel={closePipMessageMenu}
+          onPosition={(e) => overlayRoom.set(e.available.height)}
+        >
           <View
             testID="pip-message-menu"
-            class={`absolute ${POPUP} p-1.5`}
-            style={{ ...GLASS_REGULAR, left: position().left, top: position().top, opacity, transform: [{ scale }] }}
+            class={`pointer-events-auto ${shown()?.tapbackOnly ? `${TAPBACK_POPUP} p-1` : `${POPUP} p-1.5`}`}
+            style={{ ...GLASS_REGULAR, opacity, transform: [{ scale }], transformOrigin: transformOrigin() }}
           >
-            {panel() === "stickers" ? (
-              <StickerPanel menu={shown()!} />
+            {shown()!.tapbackOnly ? (
+              <View testID="pip-tapback-capsule">
+                <TapbackRow menu={shown()!} bare />
+              </View>
+            ) : panel() === "stickers" ? (
+              <StickerPanel menu={shown()!} maxHeight={stickerScrollHeight()} />
             ) : (
               <View class="w-60 gap-1">
                 <TapbackRow menu={shown()!} />
@@ -255,7 +312,7 @@ export function PipMessageMenuLayer() {
               </View>
             )}
           </View>
-        </View>
+        </Overlay>
       ) : null}
     </View>
   );

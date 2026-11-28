@@ -266,7 +266,7 @@ test("another agent lists its own commands, and only what pipi can do on it", as
   await app.waitFor("text:What are we building?");
   await app.press("id:agent-chip");
   await app.press("id:agent-picker >> text:Claude Code");
-  await app.waitFor("text:Claude Code Default");
+  await app.waitFor("text:Default");
   await app.type(MESSAGE, "/");
   await app.waitFor(MENU);
   // Compaction and HTML export are Pi's RPC; Pi's prompts are not this agent's. The engine reports a

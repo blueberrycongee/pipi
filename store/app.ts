@@ -20,7 +20,7 @@ import { answersTo, type ComposerCommand, parseSlashLine } from "../lib/slash";
 import { markPacersSeeded } from "../lib/stream-pacer";
 import { hardBreakLines, roughUserLines, USER_FOLD_LINES, USER_PREFOLD_LINES } from "../lib/user-lines";
 import { markVeilsSeeded, reseedVeils } from "../lib/veil";
-import { pipiWorktreeBaseCwd, projectListPath } from "../lib/worktree-path";
+import { isPipiWorktreePath, pipiWorktreeBaseCwd, projectListPath } from "../lib/worktree-path";
 import {
   chooseRandomWallpaperCandidate,
   DEFAULT_WALLPAPER_ADJUSTMENT,
@@ -914,7 +914,7 @@ export function projectCwdOf(cwd: string, session?: DaemonSession): string {
   if (declaredBase) return declaredBase;
   const layoutBase = pipiWorktreeBaseCwd(cwd);
   if (layoutBase) return layoutBase;
-  if (session?.parentId && cwd.includes("/.pipi-worktrees/")) {
+  if (session?.parentId && isPipiWorktreePath(cwd)) {
     const { byId } = daemonIndex();
     const seen = new Set<string>([session.id]);
     let cur: DaemonSession | undefined = session;
@@ -924,7 +924,7 @@ export function projectCwdOf(cwd: string, session?: DaemonSession): string {
       if (!up || up.persona) break;
       const parentBase = projectListPath(up.worktree?.path) ?? projectListPath(up.worktree?.baseCwd);
       if (parentBase) return parentBase;
-      if (!up.cwd.includes("/.pipi-worktrees/")) return up.cwd;
+      if (!isPipiWorktreePath(up.cwd)) return up.cwd;
       cur = up;
     }
   }
@@ -1200,7 +1200,7 @@ const STORE_TEARDOWN_KEY = "__pipiStoreTeardown";
 
 let client: PiClient | undefined;
 let generation = 0;
-let transcript = new Transcript(() => activeLanguage());
+let transcript = new Transcript(() => activeLanguage(), { persona: () => isPersonaSession() });
 /** The key of the conversation each transcript holds (`conversationKey`). */
 const conversationOf = new WeakMap<Transcript, number>();
 let conversationSeq = 0;
@@ -1358,7 +1358,7 @@ function stashTranscript() {
   // immediate restore. bashRunning is not stashed — a shell task has no rows
   // of its own to preserve. An empty transcript is not worth caching.
   const previous = transcript;
-  transcript = new Transcript(() => activeLanguage());
+  transcript = new Transcript(() => activeLanguage(), { persona: () => isPersonaSession() });
   shownVersion = -1;
   if (bashRunning() || !previous.rows().length) return;
   if (file) {
@@ -1454,7 +1454,7 @@ function landHistory(messages: AgentMessage[]) {
   const shown = ahead?.transcript === transcript;
   ahead = undefined;
   early = false;
-  const fresh = new Transcript(() => activeLanguage());
+  const fresh = new Transcript(() => activeLanguage(), { persona: () => isPersonaSession() });
   // A session the daemon kept working is still on its last turn: nothing in it has stopped.
   fresh.load(messages, working);
   // The conversation as it last stood on screen, when it is still held: shown ahead, or set aside under its file / daemon id.
@@ -1540,7 +1540,7 @@ function markTranscriptSeen(reseed = false) {
 function landSnapshot(file: string | undefined, daemonId: string | undefined, snap: SessionSnapshot) {
   snapshotEpoch++;
   clearLeavingGrace();
-  const fresh = new Transcript(() => activeLanguage());
+  const fresh = new Transcript(() => activeLanguage(), { persona: () => isPersonaSession() });
   const held = (file ? daemonSessionByFile(file) : undefined) ?? (daemonId ? daemonSessionOfId(daemonId) : undefined);
   const working = held?.status === "working" || held?.status === "blocked";
   fresh.load(snap.messages, working);
@@ -2540,7 +2540,7 @@ function revive(agentLabel: string, cutShort: boolean, lost: Extract<Phase, { na
       // At rest the conversation on screen is the session's own and stays as it is. A run cut short left rows
       // no file has, and a session that could not be opened again is not the one shown: then the file speaks.
       if (!ahead && (cutShort || (file !== undefined && next.sessionFile !== file))) {
-        const fresh = new Transcript(() => activeLanguage());
+        const fresh = new Transcript(() => activeLanguage(), { persona: () => isPersonaSession() });
         fresh.load(history.messages, sessionWorking);
         if (!sameVisualRows(fresh.rows(), transcript.rows())) {
           // The session opened again is the conversation on screen: the reader's folds stay on it.
@@ -4526,7 +4526,7 @@ async function stayPut() {
   if (ahead?.transcript === transcript) {
     if (ahead.file) visited.set(ahead.file, ahead.transcript);
     else if (ahead.daemonId) visitedByDaemon.set(ahead.daemonId, ahead.transcript);
-    transcript = new Transcript(() => activeLanguage());
+    transcript = new Transcript(() => activeLanguage(), { persona: () => isPersonaSession() });
     shownVersion = -1;
   }
   ahead = undefined;

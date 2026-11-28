@@ -4,7 +4,7 @@ import { AlertDialog, Button as BaseButton, Popover, Tab, Tabs } from "nsh/base"
 import type { AcpDistribution, AgentHarnessStatus, RuntimeMode } from "../agents/types";
 import manifest from "../nsh.json";
 import { basename, compactPath, money, relativeTime, tildePath } from "../lib/format";
-import { activeLanguage, agentDescription, formatAgentMeta, queueModeLabel, runtimeModeText, tr } from "../lib/i18n";
+import { activeLanguage, formatAgentMeta, queueModeLabel, runtimeModeText, tr } from "../lib/i18n";
 import {
   AVAILABLE_WALLPAPER_EFFECTS,
   DYNAMIC_WALLPAPER_ENABLED,
@@ -167,7 +167,7 @@ const SECTIONS: { id: SettingsSection; label: () => string; icon: IconName }[] =
 /** A settings page. `back` names the page it was opened from: a page inside a section leads back to it. */
 function Page(props: { title: string; lead?: string; action?: JSX.Element; back?: { label: string; onPress: () => void }; children?: JSX.Element }) {
   return (
-    <Scroll class="flex-1" contentClass="items-center px-8 pb-10 pt-6">
+    <Scroll class="mb-2.5 flex-1" contentClass="items-center px-8 pb-10 pt-6">
       <View class="w-full max-w-160 gap-6">
         <View class="flex-row items-start justify-between gap-4">
           <View class="min-w-0 flex-1 gap-1">
@@ -413,11 +413,6 @@ function AgentHarnessRow(props: { agent: AgentHarnessStatus; editing: boolean; o
   const savingKey = signal(false);
   const active = () => activeAgentId() === props.agent.id;
   const meta = () => formatAgentMeta(props.agent, backend().home());
-  const desc = () => agentDescription(props.agent);
-  const protocolLabel = () => {
-    const p = props.agent.protocol ?? (props.agent.driver === "pi" ? "rpc" : props.agent.driver === "acp" ? "acp" : "cli");
-    return p.toUpperCase();
-  };
 
   const saveOverride = async () => {
     const extraArgs = extraFlags()
@@ -453,23 +448,21 @@ function AgentHarnessRow(props: { agent: AgentHarnessStatus; editing: boolean; o
         <View class="min-w-0 flex-1 gap-0.5">
           <View class="min-w-0 flex-row items-center gap-1.5">
             <Text class={`shrink truncate ${uiType("base")} font-medium text-foreground`}>{props.agent.name}</Text>
-            <Text class={`shrink-0 rounded-sm corner-squircle bg-muted px-1.5 py-0.5 font-mono ${uiType("2xs")} text-subtle`}>{protocolLabel()}</Text>
             <If when={meta().versionBadge}>
-              {(v) => <Text class={`shrink-0 font-mono ${uiType("xs")} text-subtle`}>{v()}</Text>}
+              {(v) => <Text class={`shrink-0 font-mono ${uiType("2xs")} text-subtle`}>{v()}</Text>}
             </If>
             <If when={active()}>
-              <Text class={`shrink-0 rounded-sm corner-squircle bg-secondary px-1.5 py-0.5 ${uiType("2xs")} font-medium text-secondary-foreground`}>{tr("Active", "当前")}</Text>
-            </If>
-            <If when={props.agent.hasApiKey || storedKeySaved()}>
-              <Text class={`shrink-0 rounded-sm corner-squircle bg-muted px-1.5 py-0.5 ${uiType("2xs")} text-subtle`}>{tr("Key", "已配密钥")}</Text>
-            </If>
-            <If when={hasOverride()}>
-              <Text class={`shrink-0 rounded-sm corner-squircle bg-muted px-1.5 py-0.5 ${uiType("2xs")} text-subtle`}>{tr("Custom", "已定制")}</Text>
+              <Text class={`shrink-0 ${uiType("xs")} text-brand-text`}>{tr("Active", "当前")}</Text>
             </If>
           </View>
-          <Text class={`truncate ${uiType("xs")} text-muted-foreground`}>{desc()}</Text>
           <View class="min-w-0 flex-row items-center gap-1.5">
             <Text class={`shrink-0 ${uiType("xs")} ${props.agent.available ? "text-subtle" : "text-muted-foreground"}`}>{meta().statusLabel}</Text>
+            <If when={props.agent.hasApiKey || storedKeySaved()}>
+              <Text class={`shrink-0 ${uiType("xs")} text-subtle`}>{`· ${tr("Key", "已配密钥")}`}</Text>
+            </If>
+            <If when={hasOverride()}>
+              <Text class={`shrink-0 ${uiType("xs")} text-subtle`}>{`· ${tr("Custom", "已定制")}`}</Text>
+            </If>
             <If when={meta().displayPath}>
               {(shortPath) => (
                 <View
@@ -487,6 +480,7 @@ function AgentHarnessRow(props: { agent: AgentHarnessStatus; editing: boolean; o
           <If when={props.agent.available && enabled() && !active()}>
             <Button
               label={tr("Switch", "切换")}
+              variant="ghost"
               size="sm"
               onPress={() => {
                 showChat();
@@ -679,13 +673,7 @@ function AgentsPage(props: { focus?: string }) {
   };
 
   return (
-    <Page
-      title={tr("Agents", "智能体")}
-      lead={tr(
-        "Built-in presets for Pi, Claude Code, Codex, Devin, Cursor, Gemini, Grok, Copilot, Goose, Kimi, Qwen, and any ACP engine.",
-        "内置支持 Pi、Claude Code、Codex、Devin、Cursor、Gemini、Grok、Copilot、Goose、Kimi、Qwen 等引擎与任意 ACP 智能体。",
-      )}
-    >
+    <Page title={tr("Agents", "智能体")}>
       <SettingGroup title={tr("Coding Agent Harnesses", "编码智能体引擎")}>
         <View class="flex-row items-center gap-2 py-2.5">
           <TextField

@@ -1,6 +1,6 @@
 import type { Lang } from "../lib/i18n";
 import { type ReplyPart, splitReplyMessage } from "../lib/doc-wire";
-import { mediaRowFromProtocolBlock, type MediaItem } from "../lib/media";
+import { mediaRowFromProtocolBlock, normalizeMcpToolName, type MediaItem } from "../lib/media";
 import type {
   AgentMessage,
   AssistantMessage,
@@ -40,6 +40,8 @@ export type Row =
 /** When the turn a row belongs to started, and on the turn's first row, how long the turn took once it is over. */
 export interface TurnStamp {
   silentEdit?: boolean;
+  /** A background orchestration turn whose protocol-only ending was withheld from the chat stream. */
+  silentOrchestration?: boolean;
   t0?: number;
   turnMs?: number;
   turnStart?: boolean;
@@ -116,6 +118,8 @@ export function sameVisualRow(a: Row, b: Row): boolean {
   if (a.kind !== b.kind) return false;
   if (isTurnRow(a) && isTurnRow(b)) {
     if (Boolean(a.turnStart) !== Boolean(b.turnStart)) return false;
+    if (Boolean(a.silentEdit) !== Boolean(b.silentEdit)) return false;
+    if (Boolean(a.silentOrchestration) !== Boolean(b.silentOrchestration)) return false;
   }
   switch (a.kind) {
     case "user": {
@@ -296,6 +300,13 @@ const PIPPI_MESSAGE = /<pipi-message from="([^"]*)" title="([^"]*)" agent="([^"]
 const unattr = (text: string) =>
   text.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&");
 
+/** The exact protocol-only endings a silent orchestration/edit turn may use. */
+const SILENT_ENDING = /^(?:\[edited\]|<no-reply\s*\/>)$/i;
+/** Relay tools whose success proves that a background wake handed work onward. */
+const ORCHESTRATION_ACTION_TOOLS = new Set(["message_edit", "session_send", "session_start", "session_stop"]);
+/** A delivery tool means the turn did speak to the person, so its ending is content rather than silence. */
+const USER_DELIVERY_TOOL = "present_files";
+
 /** Splits a delivered-messages prompt into its envelopes; `undefined` when the text is a normal user message. */
 export function pippiDeliveries(text: string): { from: string; fromTitle: string; agent: string; status: string; text: string }[] | undefined {
   if (!text.includes("<pipi-message")) return undefined;
@@ -474,6 +485,12 @@ let seq = 0;
 export class Transcript {
   #editing = false;
   #editText = new Map<string, string>();
+  /** Text held back while a background orchestration turn proves whether it is a protocol-only ending. */
+  #silentText = new Map<string, string>();
+  /** Whether the current wire prompt is a `<pipi-message>` background delivery rather than a person typing. */
+  #backgroundWake = false;
+  /** The trailing turn qualified as silent background orchestration; stamped when the turn closes. */
+  #silentOrchestration = false;
   #rows: Row[] = [];
   #index = new Map<string, number>();
   /**
@@ -537,9 +554,18 @@ export class Transcript {
 
   /** Builds the rows of a session and keeps them current as events arrive. */
   #lang: () => Lang;
+  /** Whether this transcript belongs to a personal-agent session. */
+  #persona: () => boolean;
+  /** The conversation itself opened with the persona block (a fallback when the daemon session is not attached yet). */
+  #personaEvidence = false;
 
-  constructor(lang: () => Lang = () => "en") {
+  constructor(lang: () => Lang = () => "en", options: { persona?: () => boolean } = {}) {
     this.#lang = lang;
+    this.#persona = options.persona ?? (() => false);
+  }
+
+  #personaScoped() {
+    return this.#persona() || this.#personaEvidence;
   }
 
   #tr(en: string, zh: string) {
@@ -561,6 +587,10 @@ export class Transcript {
   load(messages: AgentMessage[], working = false) {
     this.#editing = false;
     this.#editText.clear();
+    this.#silentText.clear();
+    this.#backgroundWake = false;
+    this.#silentOrchestration = false;
+    this.#personaEvidence = false;
     this.#rows = [];
     this.#staged = [];
     this.#committedEchoes = [];
@@ -590,6 +620,7 @@ export class Transcript {
       if (Number.isFinite(parsedAt)) lastClock = parsedAt;
       this.#clock = lastClock;
       if (assistantStart) {
+        this.#backgroundWake = false;
         this.#turnStart = this.#now();
         this.#newTurn = true;
       }
@@ -842,6 +873,8 @@ export class Transcript {
       case "agent_start":
         this.#editing = false;
         this.#editText.clear();
+        this.#silentText.clear();
+        this.#silentOrchestration = false;
         break;
       case "message_edit": {
         const targets = this.#rows.filter((row) => row.kind === "text" && row.editKey === event.key);
@@ -858,6 +891,7 @@ export class Transcript {
           if (!event.message.turnStart && this.#staged.length) this.#commitStaged();
           this.#live = { key: `m${++seq}`, rowIds: new Map(), toolIds: new Map(), toolJson: new Map(), thinkingSince: new Map(), argsAt: new Map() };
           if (event.message.turnStart) {
+            this.#backgroundWake = false;
             this.#closeTurn();
             this.#turnStart = this.#now();
             this.#newTurn = true;
@@ -922,6 +956,7 @@ export class Transcript {
           event.toolName,
           event.toolCallId,
         );
+        this.#scrubSilentOrchestration();
         break;
       }
       case "compaction_end":
@@ -1300,13 +1335,21 @@ export class Transcript {
   seedRows(previous: readonly Row[]) {
     this.#editing = false;
     this.#editText.clear();
+    this.#silentText.clear();
+    this.#backgroundWake = false;
+    this.#silentOrchestration = false;
+    this.#personaEvidence = false;
     this.#rows = [];
     this.#staged = [];
     this.#committedEchoes = [];
     this.#index.clear();
     this.#callCounts.clear();
     this.#callRows.clear();
-    for (const row of previous) this.#push(row);
+    for (const row of previous) {
+      if (row.kind === "user" || (isTurnRow(row) && row.turnStart)) this.#backgroundWake = false;
+      else if (row.kind === "delivery") this.#backgroundWake = row.from !== "user";
+      this.#push(row);
+    }
     this.version++;
   }
 
@@ -1371,6 +1414,57 @@ export class Transcript {
     return first;
   }
 
+  /** Tool rows of the turn currently at the end of the transcript. */
+  #turnTools(): ToolRow[] {
+    const first = this.#turnHead();
+    const tools: ToolRow[] = [];
+    for (let at = first; at < this.#rows.length; at++) {
+      const row = this.#rows[at];
+      if (row.kind === "tool") tools.push(row);
+    }
+    return tools;
+  }
+
+  /**
+   * Whether the trailing turn successfully relayed a background wake onward.
+   * Reviewing child output or updating notes along the way is part of that
+   * handoff, not a reason to leak the protocol ending; `present_files` is the
+   * exception because it is already a user-facing delivery. With `requireDone`,
+   * the relay action must have succeeded — the line between a protocol ending
+   * and text the person should see.
+   */
+  #orchestrationTurn(requireDone: boolean): boolean {
+    const tools = this.#turnTools();
+    let acted = false;
+    for (const tool of tools) {
+      const name = normalizeMcpToolName(tool.name);
+      if (name === USER_DELIVERY_TOOL) return false;
+      if (ORCHESTRATION_ACTION_TOOLS.has(name) && (!requireDone || tool.status === "done")) acted = true;
+    }
+    return acted;
+  }
+
+  /**
+   * Removes exact protocol-ending rows from the trailing turn when — and only
+   * when — it is a background `<pipi-message>` wake that successfully relayed
+   * work onward. A genuine user turn, a missing or failed relay, a user-facing
+   * delivery, or substantive text leaves the words untouched.
+   */
+  #scrubSilentOrchestration(): boolean {
+    if (!this.#personaScoped() || !this.#backgroundWake || !this.#orchestrationTurn(true)) return false;
+    const first = this.#turnHead();
+    const rows = this.#rows.slice(first);
+    let lastSubstantive = -1;
+    rows.forEach((row, index) => {
+      if (row.kind === "text" && row.text.trim() && !SILENT_ENDING.test(row.text.trim())) lastSubstantive = index;
+    });
+    const targets = rows.filter((row, index): row is Extract<Row, { kind: "text" }> => index > lastSubstantive && row.kind === "text" && SILENT_ENDING.test(row.text.trim()));
+    if (!targets.length) return false;
+    for (const row of targets) this.#removeRow(row.id);
+    this.#silentOrchestration = true;
+    return true;
+  }
+
   /** Writes how long the turn at the end of the rows took on its first row; `undefined` takes it back. */
   #stampTurn(turnMs: number | undefined) {
     const first = this.#turnHead();
@@ -1390,6 +1484,8 @@ export class Transcript {
         turnMs: row.turnMs ?? before.turnMs,
         ...((row.turnStart ?? before.turnStart) ? { turnStart: true } : {}),
       };
+      if (row.silentEdit === undefined && before.silentEdit) row = { ...row, silentEdit: true };
+      if (row.silentOrchestration === undefined && before.silentOrchestration) row = { ...row, silentOrchestration: true };
       if (row.kind === "text" && before.kind === "text" && row.final === undefined && before.final) row = { ...row, final: true };
     }
     this.#rows[at] = row;
@@ -1404,6 +1500,8 @@ export class Transcript {
       this.#rows[first] = { ...row, turnMs: Math.max(0, now - row.t0) };
     }
     if (this.#editing && row && isTurnRow(row)) this.#rows[first] = { ...this.#rows[first], silentEdit: true } as Row;
+    if (this.#silentOrchestration && row && isTurnRow(row)) this.#rows[first] = { ...this.#rows[first], silentOrchestration: true } as Row;
+    this.#silentOrchestration = false;
     this.#closed = row !== undefined && isTurnRow(row);
     this.#turnStart = undefined;
     this.#newTurn = false;
@@ -1516,6 +1614,22 @@ export class Transcript {
       }
       return;
     }
+    if (!this.#editing && this.#personaScoped() && this.#backgroundWake && this.#orchestrationTurn(false) && (event.type === "text_start" || event.type === "text_delta" || event.type === "text_end")) {
+      // In a background relay turn, hold back text that is still shaped like a
+      // protocol-only ending. Success is decided only when the authoritative
+      // message lands (`#finish`): if the relay failed or the turn leaves pure
+      // orchestration, the same words are restored there rather than filtered.
+      live.rowIds.set(event.contentIndex, id);
+      const text = event.type === "text_start" ? "" : event.type === "text_end" ? event.content : (this.#silentText.get(id) ?? "") + event.delta;
+      this.#silentText.set(id, text);
+      const trimmed = text.trim().toLowerCase();
+      if (!trimmed || ["[edited]", "<no-reply/>"].some((marker) => marker.startsWith(trimmed))) {
+        this.#removeRow(id);
+      } else {
+        this.#set({ kind: "text", id, text, streaming: event.type !== "text_end" });
+      }
+      return;
+    }
     switch (event.type) {
       case "text_start":
         live.rowIds.set(event.contentIndex, id);
@@ -1602,10 +1716,12 @@ export class Transcript {
 
   /** The authoritative message replaces what was reconstructed from deltas, row by row. */
   #finish(message: AssistantMessage) {
-    if (this.#editing) message = { ...message, content: message.content.map((block) => block.type === "text" && /^(?:\[edited\]|<no-reply\s*\/>)$/i.test(block.text.trim()) ? { ...block, text: "" } : block) };
+    if (this.#editing) message = { ...message, content: message.content.map((block) => block.type === "text" && SILENT_ENDING.test(block.text.trim()) ? { ...block, text: "" } : block) };
     const live = this.#live ?? { key: `m${++seq}`, rowIds: new Map(), toolIds: new Map(), toolJson: new Map(), thinkingSince: new Map(), argsAt: new Map() };
     this.#live = undefined;
+    this.#silentText.clear();
     this.#blocks(message, live.key, true, live.toolIds, live.rowIds);
+    this.#scrubSilentOrchestration();
     // The answer is in: the turn took this long, whatever the provider still cleans up.
     // (A message that failed is no answer yet: a retry goes on in the same turn.)
     if (answeredTurn(message)) this.#closeTurn();
@@ -1819,15 +1935,19 @@ export class Transcript {
     }
     switch (message.role) {
       case "user": {
-        const split = splitUserWire(withoutImageNotes(textOf(message.content)));
+        const rawText = withoutImageNotes(textOf(message.content));
+        if (rawText.startsWith("<pipi-persona")) this.#personaEvidence = true;
+        const split = splitUserWire(rawText);
         const text = split.said;
         const images = imagesOf(message.content);
         const imageBlocks = imageBlocksOf(message.content);
         const deliveries = images ? undefined : pippiDeliveries(text);
         if (deliveries) {
+          this.#backgroundWake = !text.includes('<pipi-message from="user"');
           for (const item of deliveries) this.#push({ kind: "delivery", id: this.#id("d"), ...item });
           this.#turnStart = this.#now();
         } else if (text || images) {
+          this.#backgroundWake = false;
           const staged = this.#clock === undefined ? this.#takeStaged(text, images) : undefined;
           const committed = !staged && this.#clock === undefined ? this.#takeCommitted(text, images) : undefined;
           if (committed) {
@@ -1859,12 +1979,14 @@ export class Transcript {
             this.#turnStart = staged?.t0 ?? this.#now();
           }
         } else {
+          this.#backgroundWake = false;
           this.#turnStart = this.#now();
         }
         break;
       }
       case "assistant":
         this.#blocks(message, `m${++seq}`, false);
+        this.#scrubSilentOrchestration();
         break;
       case "toolResult": {
         // A result whose call is open joins its row — and ends it, so the id's
@@ -1879,6 +2001,7 @@ export class Transcript {
           waiting.push(message);
           this.#pendingResults.set(message.toolCallId, waiting);
         }
+        this.#scrubSilentOrchestration();
         break;
       }
       case "bashExecution":

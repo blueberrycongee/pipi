@@ -975,16 +975,18 @@ function mediaItemKey(item: MediaItem): string | undefined {
   return undefined;
 }
 
-/** Extracts delegated child sessions started via `session_start` tool calls in a turn. */
+/** Extracts child sessions a turn started (`session_start`) or relayed work into (`session_send`). */
 export function extractDelegatedSessions(tools: readonly ToolRow[]): PipDelegatedSession[] {
   const out: PipDelegatedSession[] = [];
   const seenSessions = new Set<string>();
   for (const tool of tools) {
-    if (normalizeMcpToolName(tool.name) !== "session_start") continue;
+    const toolName = normalizeMcpToolName(tool.name);
+    if (toolName !== "session_start" && toolName !== "session_send") continue;
     if (tool.status !== "done" && tool.status !== "error") continue;
     const args = tool.args ?? {};
-    const agent = pickStr(args, "agent", "agentId");
-    const rawTitle = pickStr(args, "title", "description", "task", "message");
+    const starting = toolName === "session_start";
+    const agent = starting ? pickStr(args, "agent", "agentId") : undefined;
+    const rawTitle = starting ? pickStr(args, "title", "description", "task", "message") : pickStr(args, "session", "sessionId", "id", "title");
     let sessionId: string | undefined;
     let outputTitle = "";
     if (tool.output) {
@@ -1001,7 +1003,7 @@ export function extractDelegatedSessions(tools: readonly ToolRow[]): PipDelegate
       if (seenSessions.has(sessionId)) continue;
       seenSessions.add(sessionId);
     }
-    const title = outputTitle || rawTitle || agent || "Subtask";
+    const title = outputTitle || rawTitle || agent || (starting ? "Subtask" : "Session");
     out.push({
       toolId: tool.id,
       ...(sessionId ? { sessionId } : {}),
@@ -1159,10 +1161,11 @@ export function buildDisplayRows(
         ...answer.filter((m) => !m.streaming && m.text.trim().length > 0),
       ];
       let remainingProcess = process.filter((item) => !spokenIds.has(item.id));
-      const edited = first.silentEdit || turnTools.some((tool) => normalizeMcpToolName(tool.name) === "message_edit" && tool.status === "done");
-      if (edited && messages.length === 0 && surfacedMedia.length === 0) continue;
-
       const delegated = extractDelegatedSessions(turnTools);
+      const silentCompletion =
+        first.silentEdit || first.silentOrchestration || turnTools.some((tool) => normalizeMcpToolName(tool.name) === "message_edit" && tool.status === "done");
+      if (silentCompletion && messages.length === 0 && surfacedMedia.length === 0 && delegated.length === 0) continue;
+
       const hasDetails = remainingProcess.length > 0;
       // A turn with nothing to say takes no row: a run cut short before a word
       // was written leaves no hollow seat behind.
