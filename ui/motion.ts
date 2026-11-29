@@ -138,6 +138,19 @@ interface LeanSpec<C extends LeanChannel> {
   tracks: Record<C, { offset: number; value: number }[]>;
   duration: number;
   easing: Easing;
+  /** Channels that travel on real physics rather than the curve: each springs to
+   * its last keyframe from wherever it stands, keeping its velocity when another
+   * motion interrupts it. The rest keep the keyframes and the timing above, so
+   * ink can arrive faster than mass — iMessage's bubbles read their shape at
+   * once while the shape itself is still settling. */
+  spring?: { config: SpringPhysics; channels: readonly C[] };
+}
+
+/** A spring's own numbers (`{ stiffness, damping, mass }`), as `Animated.spring`. */
+interface SpringPhysics {
+  stiffness: number;
+  damping: number;
+  mass: number;
 }
 
 function leanMotion<C extends LeanChannel>(channels: readonly C[], born?: LeanSpec<C>) {
@@ -160,14 +173,19 @@ function leanMotion<C extends LeanChannel>(channels: readonly C[], born?: LeanSp
         return;
       }
       running = Animated.parallel(
-        channels.map((c) =>
-          Animated.keyframes(values[c], {
-            keyframes: spec.tracks[c],
-            duration: spec.duration,
-            easing: spec.easing,
-            delay,
-          }),
-        ),
+        channels.map((c) => {
+          const track = spec.tracks[c];
+          const moves = spec.spring?.channels.includes(c)
+            ? Animated.spring(values[c], { toValue: track[track.length - 1].value, ...spec.spring.config })
+            : Animated.keyframes(values[c], {
+                keyframes: track,
+                duration: spec.duration,
+                easing: spec.easing,
+                delay,
+              });
+          // A spring takes no `delay` of its own: the wait is a step before it.
+          return spec.spring?.channels.includes(c) && delay > 0 ? Animated.sequence([Animated.delay(delay), moves]) : moves;
+        }),
       );
       void running.start();
     },
@@ -227,12 +245,40 @@ const USER_ENTRANCE_SPEC: LeanSpec<"opacity" | "translateY"> = {
   easing: EASING.signature,
 };
 
-/** iMessage-style outgoing SMS bubble pop-in from the bottom-right corner. */
+/** iMessage's entrances are springs, and only two things spring: the bubble's
+ * size and its place. Its width never animates — a bubble whose width moved would
+ * re-wrap its own text every frame, the classic tell of a copy that watched the
+ * motion without understanding it. Ink is the other half: opacity runs ahead of
+ * the shape on a plain curve, so the bubble reads in the act of arriving instead
+ * of fading up as something already whole.
+ *
+ * The numbers are SwiftUI's `response` / `dampingFraction`, translated:
+ * stiffness = (2π / response)², damping = 2ζ√(stiffness · mass). A sent bubble is
+ * deliberately the bouncier of the two — the message the reader threw is the one
+ * that lands with weight — and both are quiet well inside 400ms. The sent one is
+ * tuned to the figure measured off the screen rather than the fitted ratio: a
+ * bubble born at 70% must overshoot a little past half of its growth for its size
+ * to read as reaching ~104% at the peak. */
+const SMS_SENT_SPRING: SpringPhysics = { stiffness: 224, damping: 16.5, mass: 1 };
+const SMS_RECEIVED_SPRING: SpringPhysics = { stiffness: 322, damping: 28, mass: 1 };
+
+/** The springs themselves, for the tests that measure them (`Animated.sampleSpring`)
+ * rather than diff pixels: `response` in ms and the damping ratio they come from. */
+export const SMS_ENTRANCE_SPRING = {
+  sent: { ...SMS_SENT_SPRING, response: 420, dampingFraction: 0.55, peakScale: 1.038 },
+  received: { ...SMS_RECEIVED_SPRING, response: 350, dampingFraction: 0.78, peakScale: 1.005 },
+  /** Where a bubble is born, as a fraction of the size it lands at. */
+  bornScale: { sent: 0.7, received: 0.78 },
+} as const;
+
+/** Sent user bubbles: the fallback for a send that had no Throw flight to ride
+ * (`launchSmsThrow` owns the usual one). Born over the composer at 70% and thrown
+ * up into its seat, the corner it grows from staying put. */
 const SMS_OUTGOING_SPEC: LeanSpec<"opacity" | "translateX" | "translateY" | "scale"> = {
   tracks: {
     opacity: [
       { offset: 0, value: 0 },
-      { offset: 0.42, value: 0.94 },
+      { offset: 0.4, value: 0.94 },
       { offset: 1, value: 1 },
     ],
     translateX: [
@@ -244,18 +290,18 @@ const SMS_OUTGOING_SPEC: LeanSpec<"opacity" | "translateX" | "translateY" | "sca
       { offset: 1, value: 0 },
     ],
     scale: [
-      { offset: 0, value: 0.965 },
+      { offset: 0, value: SMS_ENTRANCE_SPRING.bornScale.sent },
       { offset: 1, value: 1 },
     ],
   },
-  duration: 340,
-  easing: EASING.settle,
+  duration: 150,
+  easing: EASING.entrance,
+  spring: { config: SMS_SENT_SPRING, channels: ["translateX", "translateY", "scale"] },
 };
 
-/** iMessage-style incoming SMS bubble pop-in blooming from the bottom-left corner.
- * Pip's replies land as whole thoughts rather than streamed ink, so they take the
- * heavier settle curve: less sideways dart than the outgoing send, a shorter rise,
- * and most of the opacity arriving early enough for the shape to read immediately. */
+/** Received bubbles: the same construction a size down. Pip's replies land as
+ * whole thoughts rather than streamed ink, and they come in clusters — a gentler
+ * birth keeps a three-bubble answer a cascade rather than a volley. */
 const SMS_INCOMING_SPEC: LeanSpec<"opacity" | "translateX" | "translateY" | "scale"> = {
   tracks: {
     opacity: [
@@ -272,12 +318,13 @@ const SMS_INCOMING_SPEC: LeanSpec<"opacity" | "translateX" | "translateY" | "sca
       { offset: 1, value: 0 },
     ],
     scale: [
-      { offset: 0, value: 0.975 },
+      { offset: 0, value: SMS_ENTRANCE_SPRING.bornScale.received },
       { offset: 1, value: 1 },
     ],
   },
-  duration: 300,
-  easing: EASING.settle,
+  duration: 140,
+  easing: EASING.entrance,
+  spring: { config: SMS_RECEIVED_SPRING, channels: ["translateX", "translateY", "scale"] },
 };
 
 /** The trailing avatar is part of the last bubble's arrival, not a piece of

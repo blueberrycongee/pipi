@@ -1282,6 +1282,13 @@ let snapshotEpoch = 0;
 /** Settles when the session change under way is over, however it ends. */
 let arrival: Promise<void> | undefined;
 /**
+ * The change the app is running as its one session change (`switchInto`,
+ * `changeSession`). A click that lands during one waits for it rather than
+ * being thrown away, and the latch it holds (`busy`, the screen's "a change
+ * is coming") is lifted by whoever holds it — see `waitForChange`.
+ */
+let changeUnderWay: Promise<void> | undefined;
+/**
  * When the open agent last went away on its own. One that does is started
  * again under its session (`revive`); one that will not stay up is not
  * started for ever — past `REVIVE_LIMIT` in `REVIVE_WINDOW_MS` the screen says so.
@@ -2680,7 +2687,8 @@ export async function switchAgentHarness(nextAgentId: string) {
   if (pip?.persona) {
     const daemon = await ensureDaemon();
     if (!daemon) return;
-    if (busy()) return;
+    // A switch already under way goes first: the pick is the change after it, not one thrown away.
+    if (busy()) await waitForChange();
     const previousRows = rows();
     const handoff = buildPortableHandoff({ rows: previousRows, fromAgentName: activeAgent().name, toAgentName: target.name });
     const personaId = pip.personaId ?? "default";
@@ -4558,14 +4566,82 @@ function closeActive() {
 }
 
 /**
+ * Waits out the session change already under way, then lets this click be the
+ * next one.
+ *
+ * A click is never thrown away because a change is in flight — the app is one
+ * change at a time, and the newer click is the one that goes. The wait is
+ * bounded: a change whose attach never answers is not one a click can wait for
+ * for ever, and the click that gives up on it takes over (the older change
+ * bails on its `generation` of its own accord).
+ *
+ * The latch is the last thing to trust: `busy` set with no change, no heading
+ * and no revival behind it is a change that lost its owner (an agent restart
+ * under it, `routeExit`'s) — nothing is coming, and clearing it is what makes
+ * the click work instead of dying on the belief that a switch is on its way.
+ */
+async function waitForChange(): Promise<void> {
+  for (let rounds = 0; rounds < 8; rounds++) {
+    const held = changeUnderWay;
+    if (held) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const bounded = new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, STARTUP_RPC_TIMEOUT_MS);
+      });
+      try {
+        await Promise.race([held, bounded]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+      continue;
+    }
+    if (heading()) {
+      // A destination with no change behind it (a start, a revival) is followed the way the composer follows one.
+      for (let wait = arrival; heading() && wait; wait = arrival === wait ? undefined : arrival) await wait;
+      continue;
+    }
+    if (revival) {
+      await revival;
+      continue;
+    }
+    break;
+  }
+  // Nothing is in flight: a latch still set is a change that lost its owner — nothing is coming.
+  if (!changeUnderWay && !heading() && !revival && busy()) busy.set(false);
+}
+
+/**
+ * Runs `work` as the app's one session change. A change that is superseded —
+ * by another click, or by an agent restarted under it — is over like any
+ * other: whoever still holds the latch lifts it, so nothing is ever left
+ * saying a switch is coming when none is.
+ */
+async function asChange<T>(work: () => Promise<T>): Promise<T> {
+  busy.set(true);
+  const run = work();
+  const done = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  changeUnderWay = done;
+  try {
+    return await run;
+  } finally {
+    if (changeUnderWay === done) {
+      changeUnderWay = undefined;
+      busy.set(false);
+    }
+  }
+}
+
+/**
  * Switches to another session or folder under a new attach: the open session
  * is only detached — the daemon keeps its process, run and all, and its row
  * in the sidebar keeps its working mark.
  */
 async function switchInto(cwd: string, sessionPath: string | undefined, agentId = currentAgentId(), daemonId?: string): Promise<boolean> {
-  if (busy()) return false;
-  busy.set(true);
-  try {
+  if (busy()) await waitForChange();
+  return asChange(async () => {
     closeActive();
     let started!: Promise<void>;
     batch(() => {
@@ -4578,9 +4654,7 @@ async function switchInto(cwd: string, sessionPath: string | undefined, agentId 
     await started;
     focusComposer();
     return true;
-  } finally {
-    busy.set(false);
-  }
+  });
 }
 
 /** A change that showed its destination ahead and then did not happen: the agent's own session goes back on screen. */
@@ -4608,47 +4682,47 @@ async function settle() {
 }
 
 async function changeSession(what: string, action: () => Promise<{ cancelled: boolean }>, target?: { file?: string }): Promise<boolean> {
-  if (busy()) return false;
+  // The inner call is the change itself; a change heading for a file is not one to wait behind.
   if (target) return headFor({ cwd: workspace(), file: target.file }, () => changeSession(what, action));
+  if (busy()) await waitForChange();
   const mine = generation;
-  busy.set(true);
-  try {
-    await settle();
-    if (mine !== generation) return false;
-    const { cancelled } = await action();
-    if (mine !== generation) return false;
-    if (cancelled) {
-      toast("info", tr("An extension cancelled the change.", "扩展已取消该操作。"));
+  return asChange(async () => {
+    try {
+      await settle();
+      if (mine !== generation) return false;
+      const { cancelled } = await action();
+      if (mine !== generation) return false;
+      if (cancelled) {
+        toast("info", tr("An extension cancelled the change.", "扩展已取消该操作。"));
+        await stayPut();
+        return false;
+      }
+      batch(() => {
+        setViewChat();
+        pendingHandoff.set(undefined);
+        renaming.set(false);
+        attachments.set([]);
+        running.set(false);
+        bashRunning.set(false);
+        activity.set({ kind: "idle" });
+        queue.set({ steering: [], followUp: [] });
+        dialogs.set([]);
+        statuses.set({});
+        widgets.set({});
+      });
+      bashRequestId = undefined;
+      await syncSession();
+      if (mine !== generation) return false;
+      refreshSessions();
+      focusComposer();
+      return true;
+    } catch (error) {
+      if (mine !== generation) return false;
+      toast("error", `${what}: ${message(error)}`);
       await stayPut();
       return false;
     }
-    batch(() => {
-      setViewChat();
-      pendingHandoff.set(undefined);
-      renaming.set(false);
-      attachments.set([]);
-      running.set(false);
-      bashRunning.set(false);
-      activity.set({ kind: "idle" });
-      queue.set({ steering: [], followUp: [] });
-      dialogs.set([]);
-      statuses.set({});
-      widgets.set({});
-    });
-    bashRequestId = undefined;
-    await syncSession();
-    if (mine !== generation) return false;
-    refreshSessions();
-    focusComposer();
-    return true;
-  } catch (error) {
-    if (mine !== generation) return false;
-    toast("error", `${what}: ${message(error)}`);
-    await stayPut();
-    return false;
-  } finally {
-    if (mine === generation) busy.set(false);
-  }
+  });
 }
 
 /** Starts a fresh session, then puts back the model, thinking, and initial permission mode for this agent. */

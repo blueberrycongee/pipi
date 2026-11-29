@@ -22,12 +22,12 @@ test("the send button's menu picks how a message goes into a run, and Enter foll
   expect(app.texts().filter((text) => text === "Send")).toHaveLength(1);
   await app.press("text:Queue");
   await app.waitFor("text:also update the readme");
-  await app.waitUntil(() => app.count("label:Conversation >> text:Queued") === 1);
+  await app.waitUntil(() => app.count("label:Conversation >> label:Edit queued message") === 1);
 
   // The choice holds: Enter now queues too.
   await app.type("label:Message", "and the changelog");
   await app.submit("label:Message");
-  await app.waitUntil(() => app.count("label:Conversation >> text:Queued") === 2);
+  await app.waitUntil(() => app.count("label:Conversation >> label:Edit queued message") === 2);
 
   // Interrupt & send: the message goes into the run at its next step — the run
   // is not stopped, and what was already queued keeps waiting for it.
@@ -36,7 +36,7 @@ test("the send button's menu picks how a message goes into a run, and Enter foll
   await app.waitFor("text:Interrupt & send");
   await app.press("text:Interrupt & send");
   await app.waitFor("text:do this instead", { timeout: 15000 });
-  await app.waitUntil(() => app.count("label:Conversation >> text:Queued") >= 2);
+  await app.waitUntil(() => app.count("label:Conversation >> label:Edit queued message") >= 2);
   expect(app.texts()).toContain("do this instead");
 }, 90000);
 

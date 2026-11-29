@@ -1689,7 +1689,7 @@ test("pipi_background_watch stays hidden from UI clients and keeps daemon alive 
   assert.equal(alive, false, "daemon exits once backgroundWatch clears");
 });
 
-test("connectDaemon upgrades a stale idle daemon on UI connect, preserves running ones, and ignores CLI connects", async (t) => {
+test("connectDaemon upgrades a stale daemon even mid-run, brings sessions back interrupted, and ignores CLI connects", async (t) => {
   const { connectDaemon, sidecarFingerprint } = await import("./daemon-client.mjs");
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-upgrade-"));
   const homeDir = path.join(tmp, "home");
@@ -1766,46 +1766,32 @@ test("connectDaemon upgrades a stale idle daemon on UI connect, preserves runnin
   ui.send({ type: "in", sessionId: sid, line: JSON.stringify({ id: "slow1", type: "prompt", message: "slow:1500" }) });
   await workingReady;
 
+  // 4. Spoof a stale fingerprint while the session is mid-run: the next UI
+  // connect is an app restart boundary, so the daemon is replaced anyway and
+  // the run comes back `interrupted` in the replacement's registry.
   fs.writeFileSync(instPath, JSON.stringify({ ...freshInfo, fingerprint: "older-build" }, null, 2));
   const ui2 = await connectDaemon({ home: homeDir, kind: "ui", timeoutMs: 8000 });
   const ui2Hello = await new Promise((resolve) => ui2.onLine((m) => m.type === "hello" && resolve(m)));
   assert.equal(ui2Hello.type, "hello");
   assert.equal(
     ui2Hello.sessions.find((s) => s.id === sid)?.status,
-    "working",
-    "running session was preserved without killing the daemon",
+    "interrupted",
+    "the interrupted run survived the daemon replacement in the registry",
   );
-  assert.doesNotThrow(() => process.kill(freshInfo.pid, 0), "daemon stayed alive while session was working");
-  assert.equal(ui2.staleDaemon, true, "the deferred connection is marked as older sidecar code");
+  assert.throws(() => process.kill(freshInfo.pid, 0), "the stale daemon is gone even though a session was working");
+  assert.equal(ui2.staleDaemon, undefined, "a successful upgrade leaves nothing stale");
+  const upgradedInfo = JSON.parse(fs.readFileSync(instPath, "utf8"));
+  assert.notEqual(upgradedInfo.pid, freshInfo.pid, "the replacement is another process");
+  assert.equal(upgradedInfo.fingerprint, sidecarFingerprint(), "the replacement reports the current fingerprint");
 
-  const link = spawn(process.execPath, [LINK_SCRIPT, "--home", homeDir], { stdio: ["pipe", "pipe", "pipe"] });
-  t.after(() => link.kill());
-  const linkRecords = await new Promise((resolve, reject) => {
-    const records = [];
-    let buf = "";
-    const timer = setTimeout(() => reject(new Error("daemon-link did not answer")), 3000);
-    link.stdout.setEncoding("utf8");
-    link.stdout.on("data", (chunk) => {
-      buf += chunk;
-      let at = buf.indexOf("\n");
-      while (at !== -1) {
-        const line = buf.slice(0, at);
-        buf = buf.slice(at + 1);
-        at = buf.indexOf("\n");
-        if (line.trim()) records.push(JSON.parse(line));
-      }
-      if (records.length >= 2) {
-        clearTimeout(timer);
-        resolve(records);
-      }
-    });
-    link.once("error", reject);
-  });
-  assert.equal(linkRecords[0].type, "link");
-  assert.equal(linkRecords[0].staleDaemon, true);
-  assert.equal(linkRecords[1].type, "hello");
-  link.kill();
+  // 5. Once current, a plain UI connect is a no-op: the upgrade converges
+  // instead of flip-flopping.
+  const ui3 = await connectDaemon({ home: homeDir, kind: "ui", timeoutMs: 8000 });
+  await new Promise((resolve) => ui3.onLine((m) => m.type === "hello" && resolve(m)));
+  assert.equal(JSON.parse(fs.readFileSync(instPath, "utf8")).pid, upgradedInfo.pid, "a current daemon is left alone");
+  assert.equal(ui3.staleDaemon, undefined);
 
+  ui3.close();
   ui2.close();
   ui.close();
 });

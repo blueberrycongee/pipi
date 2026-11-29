@@ -25,6 +25,42 @@ async function openPersonaConversation(app: any) {
   await app.waitFor("id:persona-header");
 }
 
+/**
+ * How the conversation runs — engine, model, thinking — stands on the
+ * identity now, not in the composer: the message bar carries only its `+`, the
+ * words and the send, and the avatar's `…` menu holds the run controls as
+ * submenus checked at the value in use.
+ */
+const RUN_TITLES: Record<"engine" | "model" | "thinking", string> = {
+  engine: "Engine",
+  model: "Model",
+  thinking: "Thinking",
+};
+
+async function openRuns(app: any) {
+  await app.waitFor("id:persona-actions-button");
+  await app.press("id:persona-actions-button");
+  await app.waitUntil(() => Boolean(app.menu()));
+}
+
+async function closeRuns(app: any) {
+  if (app.menu()) await app.closeMenu();
+}
+
+/** The value the menu checks under `title` — what the chip beside the field used to say. */
+function runValue(app: any, key: "engine" | "model" | "thinking"): string | undefined {
+  const prefix = `${RUN_TITLES[key]} > `;
+  const entry = (app.menu() ?? []).find((item: { label: string; checked?: boolean | null }) => item.label.startsWith(prefix) && item.checked);
+  return entry ? entry.label.slice(prefix.length) : undefined;
+}
+
+async function chooseRun(app: any, key: "engine" | "model" | "thinking", label: string) {
+  await openRuns(app);
+  await app.chooseMenuItem(`${RUN_TITLES[key]} > ${label}`);
+  await openRuns(app);
+  await app.waitUntil(() => runValue(app, key) === label);
+}
+
 test("creating personal agents keeps each in the top persona area and their work in projects", async () => {
   const now = Date.now();
   const app = await launch({
@@ -146,7 +182,11 @@ test("the creation panel picks a coat, preset, image and engine in one pass", as
   await app.waitFor("text:Hey, I'm Nova.");
   expect(app.texts()).toContain("A pragmatic pair programmer who knows my projects.");
   expect(app.count("id:persona-welcome-avatar >> label:Personal agent avatar")).toBe(1);
-  expect(app.texts()).toContain("Claude Code");
+  // The engine was bound before the first message; the identity is where it is read.
+  await openPersonaConversation(app);
+  await openRuns(app);
+  expect(runValue(app, "engine")).toBe("Claude Code");
+  await closeRuns(app);
 });
 
 test("the centered persona header renames inline and puts a custom avatar on every persona surface", async () => {
@@ -242,21 +282,22 @@ test("engine choices are remembered independently for each personal agent", asyn
   await app.press("id:persona-create-submit");
   await app.waitUntil(() => app.count("id:persona-create-form") === 0);
   await openPersonaConversation(app);
-  await app.press("id:agent-chip");
-  await app.waitFor("id:agent-picker");
-  await app.press("id:agent-picker >> text:Claude Code");
-  await app.waitUntil(() => app.texts().includes("Claude Code"));
+  await chooseRun(app, "engine", "Claude Code");
 
   // The default Pip still opens on Pi, while Nova returns to Claude Code.
+  await closeRuns(app);
   await app.press("id:sidebar-pip");
   await openPersonaConversation(app);
   await app.waitUntil(() => app.count("id:persona-header >> text:Pip") > 0);
-  expect(app.texts()).toContain("Pi");
-  expect(app.texts()).not.toContain("Claude Code");
+  await openRuns(app);
+  expect(runValue(app, "engine")).toBe("Pi");
+
+  await app.closeMenu();
   await app.press("id:sidebar-persona-nova");
   await openPersonaConversation(app);
   await app.waitUntil(() => app.count("id:persona-header >> text:Nova") > 0);
-  await app.waitUntil(() => app.texts().includes("Claude Code"));
+  await openRuns(app);
+  expect(runValue(app, "engine")).toBe("Claude Code");
 });
 
 
@@ -267,12 +308,9 @@ test("model and thinking choices drift independently per personal agent", async 
   // Pip chooses GPT-5.1 + High in its own scope.
   await app.press("id:sidebar-pip");
   await openPersonaConversation(app);
-  await app.press("text:Claude Sonnet 4.5");
-  await app.press("text:GPT-5.1");
-  await app.waitUntil(() => app.texts().includes("GPT-5.1"));
-  await app.press("text:Medium");
-  await app.press("text:High");
-  await app.waitUntil(() => app.texts().includes("High"));
+  await chooseRun(app, "model", "GPT-5.1");
+  await chooseRun(app, "thinking", "High");
+  await closeRuns(app);
 
   // A new persona begins in its own preference scope, then drifts independently:
   // Nova's DeepSeek pick never rewrites Pip's GPT/High.
@@ -282,25 +320,27 @@ test("model and thinking choices drift independently per personal agent", async 
   await app.press("id:persona-create-submit");
   await app.waitUntil(() => app.count("id:persona-create-form") === 0);
   await openPersonaConversation(app);
-  await app.waitUntil(() => app.texts().includes("Claude Sonnet 4.5"));
+  await openRuns(app);
+  expect(runValue(app, "model")).toBe("Claude Sonnet 4.5");
+  expect(runValue(app, "thinking")).not.toBe("High");
 
-  await app.press("text:Claude Sonnet 4.5");
-  await app.press("text:DeepSeek Chat");
-  await app.waitUntil(() => app.texts().includes("DeepSeek Chat"));
-  expect(app.texts()).not.toContain("High");
+  await chooseRun(app, "model", "DeepSeek Chat");
+  await closeRuns(app);
 
   await app.press("id:sidebar-pip");
   await openPersonaConversation(app);
   await app.waitUntil(() => app.count("id:persona-header >> text:Pip") > 0);
-  await app.waitUntil(() => app.texts().includes("GPT-5.1"));
-  expect(app.texts()).toContain("High");
-  expect(app.texts()).not.toContain("DeepSeek Chat");
+  await openRuns(app);
+  expect(runValue(app, "model")).toBe("GPT-5.1");
+  expect(runValue(app, "thinking")).toBe("High");
+  await closeRuns(app);
 
   await app.press("id:sidebar-persona-nova");
   await openPersonaConversation(app);
   await app.waitUntil(() => app.count("id:persona-header >> text:Nova") > 0);
-  await app.waitUntil(() => app.texts().includes("DeepSeek Chat"));
-  expect(app.texts()).not.toContain("GPT-5.1");
+  await openRuns(app);
+  expect(runValue(app, "model")).toBe("DeepSeek Chat");
+  expect(runValue(app, "thinking")).not.toBe("High");
 });
 
 
@@ -315,9 +355,11 @@ test("legacy Pip preferences migrate into the default persona scope unchanged", 
 
   await app.press("id:sidebar-pip");
   await openPersonaConversation(app);
-  await app.waitUntil(() => app.texts().includes("GPT-5.1"));
-  expect(app.texts()).toContain("High");
-  expect(app.texts()).not.toContain("Claude Sonnet 4.5");
+  await openRuns(app);
+  expect(runValue(app, "model")).toBe("GPT-5.1");
+  expect(runValue(app, "thinking")).toBe("High");
+  const checkedModel = (app.menu() ?? []).find((item) => item.checked && item.label.startsWith("Model > "));
+  expect(checkedModel?.label).toBe("Model > GPT-5.1");
 });
 
 test("delete is protected on the default persona and removes a confirmed custom persona", async () => {

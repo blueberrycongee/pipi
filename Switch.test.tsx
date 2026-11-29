@@ -13,6 +13,7 @@ import {
   isRunning,
   isSnapshotPending,
   openSession,
+  sessionState,
   refreshSessions,
   savedSessions,
   transcriptRows,
@@ -657,3 +658,44 @@ test("live streaming re-attach recovers #live mid-message, settles catch-up veil
   await app.waitUntil(() => app.texts().some((t) => t.includes("Everything else is as it was")), { timeout: 15000 });
   expect(shows(app, REFACTOR)).toBe(true);
 }, 120000);
+
+test("a click on another folder's session during a switch is the next change, not a dropped one", async () => {
+  // Three projects, one agent: a click lands while another session is still on
+  // its way. The app is one change at a time — the click waits out the one under
+  // way and becomes the next, rather than being thrown away by it.
+  const now = Date.now();
+  const summary = (path: string, name: string, at: number) => ({
+    path,
+    id: name,
+    name,
+    firstMessage: "",
+    messageCount: 2,
+    created: now - at,
+    modified: now - at,
+  });
+  useBackend(
+    fakeBackend({
+      sessions: [],
+      workspaceSessions: {
+        "/Users/pip/code/pipi": [summary("/sessions/a.jsonl", "Session A", 60_000)],
+        "/Users/pip/code/nsh": [summary("/sessions/b.jsonl", "Session B", 30_000)],
+        "/Users/pip/code/pi-docs": [summary("/sessions/c.jsonl", "Session C", 10_000)],
+      },
+      distinctHistories: true,
+      startDelay: 60,
+    }),
+  );
+  await boot();
+  await openSession("/sessions/a.jsonl", "/Users/pip/code/pipi");
+  expect(transcriptRows().length).toBeGreaterThan(0);
+
+  // Session B starts its attach; the click on Session C lands while it is under way.
+  const going = openSession("/sessions/b.jsonl", "/Users/pip/code/nsh");
+  const later = openSession("/sessions/c.jsonl", "/Users/pip/code/pi-docs");
+  await Promise.all([going, later]);
+
+  // The click is the change that goes: what is open is the session clicked last.
+  expect(sessionState()?.sessionFile).toBe("/sessions/c.jsonl");
+  const first = transcriptRows()[0];
+  expect(first?.kind === "user" ? first.text : "").toBe("Session C");
+});

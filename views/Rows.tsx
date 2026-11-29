@@ -937,7 +937,6 @@ function UserRow(props: { row: DisplayUserRow }) {
                 tooltip={tip(followsUp() ? tr("Follow-up: sent when the run is done", "追问：本轮结束后发送") : tr("Steering: sent at the run's next step", "引导：在本轮的下一步发送"))}
               >
                 <Icon name={followsUp() ? "queue" : "steer"} size={12} tone="subtle" />
-                <Text class={`${uiType("xs")} text-subtle`}>{tr("Queued", "排队中")}</Text>
               </View>
               <IconButton
                 icon="pencil"
@@ -1675,8 +1674,10 @@ function extractDeliveryMedia(markdown: string, cwd?: string, home?: string, row
   return out;
 }
 
+type DeliveryItem = Extract<Row, { kind: "delivery" }>;
+
 /** An answer delivered back from another session (`<pipi-message>`): one labelled divider, its text unfolds. */
-function DeliveryRow(props: { row: Extract<Row, { kind: "delivery" }> }) {
+function DeliveryRow(props: { row: DeliveryItem }) {
   const getStream = MediaStreamContext();
   const open = () => isOpen(props.row.id, false);
   const label = () =>
@@ -1752,6 +1753,107 @@ function DeliveryRow(props: { row: Extract<Row, { kind: "delivery" }> }) {
   );
 }
 
+interface DeliverySessionSummary {
+  from: string;
+  title: string;
+  agent: string;
+  count: number;
+  blocked: boolean;
+}
+
+/** The sessions inside one adjacent delivery run, deduplicated in first-arrival order. */
+function deliverySessions(items: readonly DeliveryItem[]): DeliverySessionSummary[] {
+  const byId = new Map<string, DeliverySessionSummary>();
+  for (const item of items) {
+    const existing = byId.get(item.from);
+    if (existing) {
+      existing.count++;
+      existing.title = item.fromTitle || existing.title;
+      existing.agent = item.agent || existing.agent;
+      existing.blocked ||= item.status === "blocked";
+    } else {
+      byId.set(item.from, {
+        from: item.from,
+        title: item.fromTitle || tr("Child session", "子会话"),
+        agent: item.agent,
+        count: 1,
+        blocked: item.status === "blocked",
+      });
+    }
+  }
+  return [...byId.values()];
+}
+
+/** Adjacent deliveries folded into one quiet rule; its expansion names the sessions, never a stack of cards. */
+function DeliveryGroupRowView(props: { row: Extract<DisplayRow, { kind: "delivery-group" }> }) {
+  const choiceId = () => `delivery-group:${props.row.id}`;
+  const open = () => isOpen(choiceId(), false);
+  const sessions = () => deliverySessions(props.row.items);
+  const single = () => (sessions().length === 1 ? sessions()[0] : undefined);
+  const label = () => {
+    const count = props.row.items.length;
+    const one = single();
+    if (one) return tr(`${count} replies from “${one.title}”`, `「${one.title}」的 ${count} 条回答`);
+    return tr(`${count} replies from ${sessions().length} sessions`, `收到 ${sessions().length} 个会话的 ${count} 条回答`);
+  };
+  return (
+    <Collapsible
+      open={open()}
+      reveal
+      content={
+        <View class="mx-auto mt-1 w-full max-w-120 gap-0.5">
+          {sessions().map((session) => (
+            <View
+              testID={`delivery-group-open-${session.from}`}
+              role="button"
+              onPress={() => openDaemonSession(session.from)}
+              accessibilityLabel={tr(`Open ${session.title}`, `打开「${session.title}」`)}
+              class={`${uiHeight(24)} select-none flex-row items-center gap-2 rounded-md corner-squircle px-2 ${PRESS} ${FOCUS_RING} hover:bg-accent active:bg-accent`}
+            >
+              <Icon name="agents" size={12} tone="subtle" />
+              <Text class={`min-w-0 flex-1 truncate ${uiType("xs")} text-muted-foreground`}>{session.title}</Text>
+              <If when={session.count > 1}>
+                <Text class={`shrink-0 ${uiType("2xs")} tabular-nums text-subtle`}>×{session.count}</Text>
+              </If>
+              <If when={session.blocked}>
+                <View class="size-1.5 rounded-full bg-warning" />
+              </If>
+              <Icon name="external" size={12} tone="subtle" />
+            </View>
+          ))}
+        </View>
+      }
+    >
+      <View
+        testID="delivery-group"
+        role="button"
+        onPress={() => toggle(choiceId(), false)}
+        accessibilityState={{ expanded: open() }}
+        accessibilityLabel={label()}
+        class={`${uiHeight(28)} select-none flex-row items-center gap-3 rounded-md corner-squircle ${FOCUS_RING}`}
+      >
+        <View class="h-px flex-1 bg-border" />
+        <Icon name="agents" size={14} tone="brand-text" />
+        <Text class={`max-w-96 truncate ${uiType("xs")} tabular-nums text-muted-foreground`}>{label()}</Text>
+        <View class={`shrink-0 transition-all duration-200 ease-out-quint motion-reduce:transition-none ${open() ? "rotate-90 opacity-100" : "opacity-60"}`}>
+          <Icon name="chevronRight" size={12} tone="subtle" />
+        </View>
+        <If when={single()}>
+          {(session) => (
+            <IconButton
+              icon="external"
+              size="sm"
+              label={tr(`Open ${session().title}`, `打开「${session().title}」`)}
+              onPress={() => openDaemonSession(session().from)}
+            />
+          )}
+        </If>
+        <View class="h-px flex-1 bg-border" />
+      </View>
+    </Collapsible>
+  );
+}
+
 /** A row of the chat's list: the projection's, with each reply as a row per block (or per SMS bubble in Pip mode). */
 export type ChatRow = Exclude<DisplayRow, { kind: "text" }> | ProseRow | PipBubbleRow | ReplyActionsRow;
 
@@ -1773,6 +1875,7 @@ const SPACING: Record<ChatRow["kind"], string> = {
   notice: "py-2",
   summary: "py-3",
   delivery: "py-3",
+  "delivery-group": "py-3",
 };
 
 /** One row of the transcript. */
@@ -1866,6 +1969,7 @@ export function TranscriptRow(props: { row: ChatRow; activityMaxHeight: number }
       <If when={of("notice")}>{(row) => <NoticeRow row={row()} />}</If>
       <If when={of("summary")}>{(row) => <SummaryRow row={row()} />}</If>
       <If when={of("delivery")}>{(row) => <DeliveryRow row={row()} />}</If>
+      <If when={of("delivery-group")}>{(row) => <DeliveryGroupRowView row={row()} />}</If>
     </>
   );
 

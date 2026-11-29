@@ -964,6 +964,113 @@ test("displayRowIds names every row a transcript can project", () => {
   expect(markable.has(`${answer.id}#actions`)).toBe(true);
 });
 
+const deliveryRow = (id: string, from: string, fromTitle: string, text = `${fromTitle} done`, status = "idle"): Extract<Row, { kind: "delivery" }> => ({
+  kind: "delivery",
+  id,
+  from,
+  fromTitle,
+  agent: "Pi",
+  status,
+  text,
+});
+
+test("adjacent deliveries fold into one stable group, while a lone delivery keeps its original row", () => {
+  const lone = deliveryRow("d0", "s_lone", "Lone task");
+  const single = buildDisplayRows([lone], false);
+  expect(single).toHaveLength(1);
+  expect(single[0]).toBe(lone);
+
+  const sameSession = [
+    deliveryRow("d1", "s_child", "Refactor bubbles", "First answer"),
+    deliveryRow("d2", "s_child", "Refactor bubbles", "Second answer"),
+    deliveryRow("d3", "s_child", "Refactor bubbles", "Third answer"),
+  ];
+  const grouped = buildDisplayRows(sameSession, false, {}, undefined, { persona: true, lang: "en" });
+  expect(grouped).toHaveLength(1);
+  expect(grouped[0]).toMatchObject({ kind: "delivery-group", id: "d1" });
+  expect(grouped[0].kind === "delivery-group" && grouped[0].items.map((item) => item.id)).toEqual(["d1", "d2", "d3"]);
+
+  const crossSession = [
+    deliveryRow("d4", "s_a", "Audit API"),
+    deliveryRow("d5", "s_b", "Fix tests"),
+    deliveryRow("d6", "s_a", "Audit API"),
+    deliveryRow("d7", "s_b", "Fix tests"),
+  ];
+  const crossed = buildDisplayRows(crossSession, false);
+  expect(crossed).toHaveLength(1);
+  expect(crossed[0].kind === "delivery-group" && new Set(crossed[0].items.map((item) => item.from)).size).toBe(2);
+  expect(crossed[0].kind === "delivery-group" && crossed[0].items).toHaveLength(4);
+});
+
+test("delivery groups never reach across a visible message, but do reach across a hidden silent edit turn", () => {
+  const visibleBreak: Row[] = [
+    deliveryRow("d1", "s_a", "Audit API"),
+    deliveryRow("d2", "s_b", "Fix tests"),
+    { kind: "user", id: "u1", text: "a visible note", images: 0 },
+    deliveryRow("d3", "s_a", "Audit API"),
+    deliveryRow("d4", "s_b", "Fix tests"),
+  ];
+  const broken = buildDisplayRows(visibleBreak, false, {}, undefined, { persona: true, lang: "en" });
+  expect(broken.map((row) => row.kind)).toEqual(["delivery-group", "user", "delivery-group"]);
+  expect(broken[0].kind === "delivery-group" && broken[0].items).toHaveLength(2);
+  expect(broken[2].kind === "delivery-group" && broken[2].items).toHaveLength(2);
+
+  const silentEdit: Row = { kind: "tool", id: "edit1", name: "message_edit", args: { content: "progress" }, status: "done", output: "", images: 0 };
+  const hiddenBreak: Row[] = [deliveryRow("d5", "s_a", "Audit API"), silentEdit, deliveryRow("d6", "s_a", "Audit API")];
+  const hidden = buildDisplayRows(hiddenBreak, false, {}, undefined, { persona: true, lang: "en" });
+  expect(hidden).toHaveLength(1);
+  expect(hidden[0]).toMatchObject({ kind: "delivery-group", id: "d5" });
+  expect(hidden[0].kind === "delivery-group" && hidden[0].items.map((item) => item.id)).toEqual(["d5", "d6"]);
+});
+
+test("delivery groups never reach across visible media or a delegated-session row", () => {
+  const media: Row = { kind: "media", id: "m1", title: "Shots", items: [{ id: "shot", path: "/repo/shot.png", kind: "image", title: "Shot" }] };
+  const aroundMedia = buildDisplayRows(
+    [deliveryRow("d1", "s_a", "Audit API"), media, deliveryRow("d2", "s_a", "Audit API")],
+    false,
+    {},
+    undefined,
+    { persona: true, lang: "en" },
+  );
+  expect(aroundMedia.map((row) => row.kind)).toEqual(["delivery", "media", "delivery"]);
+
+  const delegation: Row = {
+    kind: "tool",
+    id: "send1",
+    name: "session_send",
+    args: { session: "s_next", message: "continue" },
+    status: "done",
+    output: '{"id":"s_next","title":"Deploy follower"}',
+    images: 0,
+  };
+  const aroundDelegation = buildDisplayRows(
+    [deliveryRow("d3", "s_a", "Audit API"), delegation, deliveryRow("d4", "s_a", "Audit API")],
+    false,
+    {},
+    undefined,
+    { persona: true, lang: "en" },
+  );
+  expect(aroundDelegation.map((row) => row.kind)).toEqual(["delivery", "pip-sessions", "delivery"]);
+});
+
+test("an unchanged delivery group keeps its row object, and growth keeps its row id", () => {
+  const d1 = deliveryRow("d1", "s_a", "Audit API", "First answer");
+  const d2 = deliveryRow("d2", "s_a", "Audit API", "Second answer");
+  const user: Row = { kind: "user", id: "u1", text: "before", images: 0 };
+  const stabilize = stableDisplayRows();
+  const before = stabilize(buildDisplayRows([user, d1, d2], false));
+  const afterUser: Row = { ...user, text: "after" };
+  const after = stabilize(buildDisplayRows([afterUser, d1, d2], false));
+  expect(after).not.toBe(before);
+  expect(after[1]).toBe(before[1]);
+
+  const d3 = deliveryRow("d3", "s_a", "Audit API", "Third answer");
+  const grown = stabilize(buildDisplayRows([afterUser, d1, d2, d3], false));
+  expect(grown[1].id).toBe(before[1].id);
+  expect(grown[1]).not.toBe(after[1]);
+  expect(grown[1].kind === "delivery-group" && grown[1].items).toHaveLength(3);
+});
+
 test("a stopped run leaves nothing streaming or running", () => {
   const t = new Transcript();
   t.apply({ type: "message_start", message: { role: "assistant", content: [] } as never });

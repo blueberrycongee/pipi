@@ -212,6 +212,16 @@ The composer rests at 92pt: 16 above the text, a 32pt field that grows from
 the second line, 8 to the toolbar, the 28pt toolbar, 8 below. Its text and
 the first chip's content share a 16pt left edge.
 
+A personal agent's composer is a message bar, the way a phone's is: one
+capsule at rest (48pt: 8, a 32pt field, 8), a round `+` at its left making
+every attachment's door, the words in the middle, the send at its right —
+and nothing else. It carries no chips, because the engine, the model, how
+deep it thinks and the engine's own model selectors belong to the identity
+over the conversation: the avatar's `…` menu holds them as submenus, checked
+at the value in use. A draft past one line grows the capsule into a stadium
+and the `+` and the send ride down to its last line; the width never changes,
+so a message never re-wraps as its own controls arrive.
+
 With no conversation to read — the empty chat, and the wait for the agent
 before it — the composer stands in the middle of the pane and the stage is
 built around it (`HERO`, `views/Chat.tsx`): Pip and the title stand on its
@@ -233,9 +243,10 @@ itself keeps its size: only the draft grows it.
 The messages sent during a run are not listed there: each is a bubble in the
 conversation, where it was sent, and said once. A waiting bubble is dimmed
 (`opacity-60`), and the line under it is its control surface, always shown
-while it waits: an icon saying what it will do (steer, follow up), "Queued",
-a pencil that takes that one message back into the composer and an ✕ that
-drops it (`takeQueued`, `store/app.ts`). Every waiting message has its own.
+while it waits: an icon saying what it will do (steer, follow up; its tooltip
+says when), a pencil that takes that one message back into the composer and
+an ✕ that drops it (`takeQueued`, `store/app.ts`). Every waiting message has
+its own.
 
 The conversation ends 16 above the composer's top edge (`footOf`,
 `views/Chat.tsx`), and the activity line's 36pt slot is the last thing in it:
@@ -446,7 +457,8 @@ composer's glass, not underlined words: words do not stand on a picture.
 | Disclosure & flow row in / out | ~265ms spring + 150–240ms fade/glide | `Reveal` (`Collapsible reveal`, scoped) |
 | Inline indicator in / out | 150–180ms | `Presence` (opacity + 78% scale) |
 | Toast entrance | 220ms | fade up |
-| Sent message bubble in | 340ms | `settle` — lifts 12px, 96.5% scale, glides into its seat |
+| Sent message bubble in | spring ~420ms, damping ratio 0.55 | Pip's SMS: born at 70% over the composer, growing out of its own bottom corner — size and place alone spring; the ink lands on a 150ms curve, ahead of the shape |
+| Received bubble in | spring ~350ms, damping ratio 0.78 | Pip's SMS: born at 78%, rises 9px, blooms from the tail corner; a cluster staggers 58ms bubble to bubble |
 | Session change: the chat left / landing | 120ms out / 200ms in | opacity only, the pane as one |
 | Wallpaper veil: composer in the middle ↔ docked ↔ conversation | 200ms | opacity only, under the pane |
 | Composer: the middle of the pane ↔ its dock | ~480ms | a spring with no bounce (`DOCK_SPRING`), played as keyframes; the stage it leaves fades where it stood in 140ms |
@@ -464,6 +476,12 @@ An object carrying meaning — a sent message, a card, a document — never
 darts: it lifts off and settles on `settle`, whose peak velocity is half of
 `signature`'s, spread across the whole duration. A bubble that jumps into
 place reads as a control; a message should read as something that arrived.
+Pip's own conversation is the one place that spends real bounce, and it spends
+it where iMessage does (`SMS_ENTRANCE_SPRING` in `ui/motion.ts`): the sent
+bubble springs from 70% and overshoots to 104% as it lands, the received one is
+the quieter of the two, and both are still inside 400ms. What springs is the
+bubble's size and its place and nothing else — its width never animates, since
+a bubble whose width moved would re-wrap its own words on every frame.
 The breath is one clock (`ui/motion.ts`): every label still working binds the
 same value, so a header and the step under it inhale together, the cue hands
 from row to row mid-breath, and the last one settling eases the words home —

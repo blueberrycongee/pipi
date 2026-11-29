@@ -44,6 +44,22 @@ multi-agent orchestration, and settings.
   proxy — and the `pipi` CLI (`sidecar/pipi-cli.mjs`, with a blocking
   `wait`) is the same control channel for scripts and outside agents.
   Child sessions never exceed the parent's runtime mode.
+- The daemon upgrades at app restart boundaries — an applied update or the
+  user's own quit-and-relaunch, the one place cutting a run short is
+  sanctioned. A UI connect whose sidecar fingerprint mismatches the daemon's
+  replaces it unconditionally (`shutdown_now`; SIGTERM for builds that
+  predate the op): the shutdown snapshot marks running sessions
+  `interrupted`, initiators are told once the replacement is up, and idle
+  sessions come back from their files. The fingerprint (`sidecarFingerprint`
+  in `daemon-client.mjs`) hashes the sidecar's bytes, never its directory,
+  so an update that leaves the daemon's code untouched never strands it —
+  deferring to idle used to pin the daemon for days whenever something was
+  always running. Because `nsh dev` shares the installed app's data
+  directory, a development checkout connects to its own daemon home
+  (`daemonHome` in `pi/sidecar.ts` — `<dataDir>/daemon-dev` when the
+  sidecar is the checkout's own): a dev instance's probe would otherwise
+  replace the deployed daemon and interrupt sessions that were never the
+  checkout's to interrupt.
 - An agent process that goes away on its own is the app's to put back, on
   any engine: `routeExit` in `store/app.ts` starts it again under its
   session (`revive`) with the screen as it was — only a run cut short is
@@ -284,7 +300,22 @@ multi-agent orchestration, and settings.
   `"delegate"` from `useRowEntrance`'s skip callback without consuming the seen ID;
   only the inner `useSmsBubbleEntrance` claims it. Ordinary skipped rows still
   mark seen. Pip's one-shot corner glide is intentionally distinct from the
-  coding transcript's opacity-only entrances.
+  coding transcript's opacity-only entrances. It is a spring, not a curve:
+  `SMS_ENTRANCE_SPRING` (`ui/motion.ts`) carries iMessage's measured numbers —
+  born at 70%, peaking ~104% as it lands, the sent bubble the bouncier of the
+  two, both inside 400ms — and `ui/motion.test.ts` holds them by sampling the
+  curve the native driver runs (`Animated.sampleSpring`), so size, place and the
+  sent/received asymmetry are tested as physics, never guessed from a pixel
+  diff. Width is never animated on either side: a bubble whose width moved
+  re-wraps its own words every frame.
+- `nsh test MessageBarLook.test.tsx` — a personal agent's composer is a
+  message bar (`views/Composer.tsx`, `messageBar`): one capsule with a round
+  `+` at its left and the send at its right, no chips on it, the `+` and the
+  send riding down to the last line of a longer draft. Its engine, model and
+  thinking are the identity's (`views/PersonaHeader.tsx`): the avatar's `…`
+  menu holds them as submenus, checked at the value in use, and a coding
+  session's composer keeps its toolbar untouched. `--target macos` films
+  `.nsh/shots/message-bar-*.png`.
 - `nsh test PipReply.test.tsx` — persona reply-focus, tapbacks and stickers: the
   focus replica coincides with the original it veils (`visibility`, never a
   second copy), tracks the transcript's scroll by the same delta as a sibling
@@ -609,7 +640,14 @@ that is taken, set `PORT`.
   (never clear them first — that is the blank flash), the chat dims them and
   holds its screen, and `arrived` ticks once to settle the destination in. Do
   not add a second entrance on top (`landed` is not one), and do not gate the
-  composer on the agent being ready: `send` waits for the change to end.
+  composer on the agent being ready: `send` waits for the change to end. A
+  click that lands during a change is never dropped by it: `switchInto` and
+  `changeSession` run as the app's one change (`asChange`) and wait out the one
+  under way (`waitForChange`), and the latch each holds (`busy`, `isSwitching`)
+  lifts with its owner, so a change superseded by an agent restart under it
+  leaves nothing saying a switch is coming when none is — a latch with no
+  change, no heading and no revival behind it is cleared rather than waited on
+  (`Switch.test.tsx`).
 - A selection drag scrolls the conversation from the pane, not the platform
   (`lib/edge-scroll.ts`, the `selecting` block in `views/Chat.tsx`): nsh's own
   autoscroll looks for a scroll view *around* the selectable view, the list is

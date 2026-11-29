@@ -17,7 +17,7 @@ function copySidecarTree(destination) {
   }
 }
 
-test("sidecarFingerprint changes with the sidecar directory and with its contents", (t) => {
+test("sidecarFingerprint follows the sidecar contents, not the directory they sit in", (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-fingerprint-"));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const one = path.join(tmp, "one");
@@ -26,9 +26,16 @@ test("sidecarFingerprint changes with the sidecar directory and with its content
   copySidecarTree(two);
 
   const first = sidecarFingerprint(one);
-  assert.notEqual(sidecarFingerprint(two), first, "the same bytes under another directory are another runtime");
+  assert.equal(sidecarFingerprint(two), first, "the same bytes are the same runtime wherever they live — a byte-identical update never strands a daemon");
   assert.equal(sidecarFingerprint(one), first, "the fingerprint is deterministic");
 
   fs.appendFileSync(path.join(one, "pipi-daemon.mjs"), "// changed\n");
-  assert.notEqual(sidecarFingerprint(one), first, "new sidecar code changes the fingerprint");
+  assert.notEqual(sidecarFingerprint(one), first, "new daemon code changes the fingerprint");
+
+  fs.appendFileSync(path.join(two, "message-edits.mjs"), "// changed\n");
+  assert.notEqual(sidecarFingerprint(two), first, "daemon-imported helper code changes the fingerprint");
+
+  copySidecarTree(two);
+  fs.appendFileSync(path.join(two, "pipi-cli.mjs"), "// changed\n");
+  assert.equal(sidecarFingerprint(two), first, "files outside the daemon's runtime leave the fingerprint alone");
 });

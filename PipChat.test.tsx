@@ -26,6 +26,28 @@ const launch = (storage: Record<string, string> = {}) =>
   });
 
 const showsInChat = (app: App, text: string) => app.count(`label:Conversation >> text:${text}`) > 0;
+
+/** Pip's composer is a message bar: its engine, model and thinking stand on the identity's `…` menu. */
+const RUN_TITLES = { engine: "Engine", model: "Model", thinking: "Thinking" } as const;
+
+async function openRuns(app: App) {
+  await app.waitFor("id:persona-actions-button");
+  await app.press("id:persona-actions-button");
+  await app.waitUntil(() => Boolean(app.menu()));
+}
+
+function runValue(app: App, key: keyof typeof RUN_TITLES): string | undefined {
+  const prefix = `${RUN_TITLES[key]} > `;
+  const entry = (app.menu() ?? []).find((item) => item.label.startsWith(prefix) && item.checked);
+  return entry ? entry.label.slice(prefix.length) : undefined;
+}
+
+async function chooseRun(app: App, key: keyof typeof RUN_TITLES, label: string) {
+  await openRuns(app);
+  await app.chooseMenuItem(`${RUN_TITLES[key]} > ${label}`);
+  await openRuns(app);
+  await app.waitUntil(() => runValue(app, key) === label);
+}
 const textVisible = (app: App, text: string) => {
   const box = app.layout(`text:${text}`);
   return Boolean(box && !box.hidden && !box.clipped);
@@ -401,45 +423,58 @@ test("Pip restores independent engine/model/thinking preferences and keeps them 
   await app.waitFor("text:Default");
   await app.press("id:sidebar-pip");
   await app.waitFor("text:Hey, I'm Pip.");
-  await app.waitFor("text:GPT-5.1");
-  expect(app.texts()).toContain("High");
   await app.type("label:Message", "hello Pip");
   await app.submit("label:Message");
   await app.waitFor("label:Send");
-  await app.press("text:GPT-5.1");
-  await app.press("text:Claude Sonnet 4.5");
-  await app.waitUntil(() => !app.texts().includes("DeepSeek Chat"));
-  await app.press("text:High");
-  await app.press("text:Low");
-  await app.waitFor("text:Low");
+  await openRuns(app);
+  expect(runValue(app, "model")).toBe("GPT-5.1");
+  expect(runValue(app, "thinking")).toBe("High");
+  await chooseRun(app, "model", "Claude Sonnet 4.5");
+  await chooseRun(app, "thinking", "Low");
+  await app.closeMenu();
+
+  // /new starts a fresh conversation that still runs the same way.
   await app.type("label:Message", "/new");
   await app.keyboard.press("escape");
   await app.submit("label:Message");
   await app.waitFor("text:Hey, I'm Pip.");
-  expect(app.texts()).toContain("Claude Sonnet 4.5");
-  expect(app.texts()).toContain("Low");
-  await app.press("id:agent-chip");
-  await app.press("id:agent-picker >> text:Claude Code");
-  await app.waitFor("text:Default");
+  await app.type("label:Message", "still here");
+  await app.submit("label:Message");
+  await app.waitFor("label:Send");
+  await openRuns(app);
+  expect(runValue(app, "model")).toBe("Claude Sonnet 4.5");
+  expect(runValue(app, "thinking")).toBe("Low");
+
+  await chooseRun(app, "engine", "Claude Code");
+  expect(runValue(app, "model")).toBe("Default");
   expect(app.count("id:sidebar-pip")).toBe(1);
+  await app.closeMenu();
   await app.wait(500);
   const saved = JSON.parse(app.storage()["pipi.prefs.v1"]);
   expect(saved.personalAgentId).toBe("claude");
   expect(saved.defaultAgentId).toBe("claude");
   expect(saved.agentSessionChoices["persona:pi"].thinkingLevel).toBe("low");
   expect(saved.agentSessionChoices["persona:pi"].model.id).toBe("claude-sonnet-4-5");
-  await app.press("id:agent-chip");
-  await app.press("id:agent-picker >> text:Pi");
-  await app.waitFor("text:Claude Sonnet 4.5");
-  expect(app.texts()).toContain("Low");
+
+  await chooseRun(app, "engine", "Pi");
+  expect(runValue(app, "model")).toBe("Claude Sonnet 4.5");
+  expect(runValue(app, "thinking")).toBe("Low");
   expect(app.count("id:sidebar-pip")).toBe(1);
+  await app.closeMenu();
+
+  // The same choices come back after a relaunch: read from the identity that keeps them.
   await app.wait(500);
   const cold = await launch({ "pipi.prefs.v1": app.storage()["pipi.prefs.v1"] });
-  await cold.waitFor("text:Default");
+  await cold.waitFor("text:What are we building?");
   await cold.press("id:sidebar-pip");
   await cold.waitFor("text:Hey, I'm Pip.");
-  await cold.waitFor("text:Claude Sonnet 4.5");
-  expect(cold.texts()).toContain("Low");
+  await cold.type("label:Message", "back again");
+  await cold.submit("label:Message");
+  await cold.waitFor("label:Send");
+  await openRuns(cold);
+  expect(runValue(cold, "engine")).toBe("Pi");
+  expect(runValue(cold, "model")).toBe("Claude Sonnet 4.5");
+  expect(runValue(cold, "thinking")).toBe("Low");
 });
 
 test("switching Pip's engine during a run preserves the visible conversation and never creates a coding-session Pip", async () => {
@@ -450,9 +485,9 @@ test("switching Pip's engine during a run preserves the visible conversation and
   await app.type("label:Message", "make a plan in steps");
   await app.submit("label:Message");
   await app.waitFor("id:pip-typing-bubble");
-  await app.press("id:agent-chip");
-  await app.press("id:agent-picker >> text:Claude Code");
-  await app.waitFor("text:Default");
+  await chooseRun(app, "engine", "Claude Code");
+  expect(runValue(app, "model")).toBe("Default");
+  await app.closeMenu();
   await app.waitFor("text:Switched agent from Pi to Claude Code");
   expect(showsInChat(app, "make a plan in steps")).toBe(true);
   expect(app.count("id:sidebar-pip")).toBe(1);

@@ -964,6 +964,14 @@ export function Composer(props?: { store?: ComposerStore }) {
   const statusLine = () => Object.values(s.extensionStatuses?.() ?? {}).join("  ·  ");
   const shownStatus = keepLast(() => statusLine() || undefined, "");
   const showStop = () => working() && !hasText();
+  /**
+   * A personal agent's composer is a message bar, as a phone's is: one capsule
+   * with a round `+` at its left and the send at its right, its words between
+   * them. Nothing else rides in it — the engine, the model and how far it
+   * thinks are the identity's (`PersonaHeader`), chosen on the avatar over the
+   * conversation, and attachments already stand on the capsule as a tray.
+   */
+  const messageBar = () => Boolean(s.personaName?.());
   const actionScale = createAnimatedValue(1);
   const actionOpacity = createAnimatedValue(1);
   let lastShowStop = untracked(showStop);
@@ -1212,6 +1220,81 @@ export function Composer(props?: { store?: ComposerStore }) {
     if (isPrimary) registerThrowComposerInput(undefined);
   });
 
+  /**
+   * What stands to the right of the words: how much of the window is used, the
+   * permission the run carries, and the send itself. The message bar keeps all
+   * three on its one line; the full composer keeps them on its toolbar row,
+   * where the paperclip still has its own door to the file picker.
+   */
+  const fieldActions = (paperclip: boolean) => (
+    <View class="shrink-0 flex-row items-center gap-1.5">
+      <If when={ready()}>
+        <ContextMeter store={s} />
+      </If>
+      <If when={paperclip}>
+        <IconButton
+          icon="paperclip"
+          size="sm"
+          tone="subtle"
+          label={tr("Attach file", "添加文件")}
+          tipPlacement="top"
+          onPress={() => void s.pickFile()}
+        />
+      </If>
+      {s.renderPermissionPicker ? s.renderPermissionPicker(dismissMenus) : <PermissionPicker onOpen={dismissMenus} />}
+      <View style={{ opacity: actionOpacity, transform: [{ scale: actionScale }] }}>
+        <If
+          when={showStop()}
+          else={
+            <View class={`h-7 shrink-0 flex-row items-stretch rounded-full shadow-sm ${canSend() && hasText() ? "bg-primary" : "bg-muted shadow-none"}`}>
+              <BaseButton
+                testID={s.sendTestID}
+                onPress={() => {
+                  sendMenuOpen.set(false);
+                  submit();
+                }}
+                disabled={!canSend() || !hasText()}
+                accessibilityLabel={sendLabel()}
+                tooltip={tip(sendTipText(), "enter", "top")}
+                class={`w-8 items-center justify-center rounded-l-full ${PRESS} ${FOCUS_RING} hover:bg-primary/90 active:scale-92 motion-reduce:active:scale-100 disabled:hover:bg-transparent`}
+              >
+                <Icon name="arrowUp" tone={canSend() && hasText() ? "brand-foreground" : "subtle"} />
+              </BaseButton>
+              <View class={`my-1.5 w-px ${canSend() && hasText() ? "bg-brand-foreground/25" : "bg-foreground/10"}`} />
+              <BaseButton
+                onPress={() => {
+                  if (Date.now() - sendMenuClosedAt < 400) {
+                    sendMenuClosedAt = 0;
+                    return;
+                  }
+                  // The menu is the send's: the slash or mention menu behind it would take the press's send.
+                  dismissMenus();
+                  sendMenuOpen.update((v) => !v);
+                }}
+                disabled={!canSend()}
+                accessibilityLabel={tr("Send options", "发送选项")}
+                tooltip={sendMenuOpen() ? undefined : tip(tr("Send options", "发送选项"), undefined, "top")}
+                class={`w-6 items-center justify-center rounded-r-full ${PRESS} ${FOCUS_RING} hover:bg-primary/90 active:scale-92 motion-reduce:active:scale-100 disabled:hover:bg-transparent`}
+              >
+                <Icon name="chevronDown" size={12} tone={canSend() && hasText() ? "brand-foreground" : "subtle"} />
+              </BaseButton>
+            </View>
+          }
+        >
+          <BaseButton
+            testID={s.stopTestID}
+            onPress={() => void s.stop()}
+            accessibilityLabel={tr("Stop", "停止")}
+            tooltip={tip(tr("Stop", "停止"), "escape", "top")}
+            class={`size-7 shrink-0 items-center justify-center rounded-full bg-foreground ${PRESS} ${FOCUS_RING} hover:bg-foreground/85 active:scale-92 motion-reduce:active:scale-100`}
+          >
+            <View class="size-[8.5px] rounded-[2px] bg-background" />
+          </BaseButton>
+        </If>
+      </View>
+    </View>
+  );
+
   return (
     <View class="px-6 pb-5 pt-3">
       <View
@@ -1253,13 +1336,26 @@ export function Composer(props?: { store?: ComposerStore }) {
         <If when={!showFormTakeover()}>
           <AttachmentTray store={s} />
         </If>
-        <View class={`relative rounded-[22px] corner-squircle ${COMPOSER_SURFACE}`} style={GLASS_REGULAR}>
+        <View class={`relative ${messageBar() ? "rounded-full" : "rounded-[22px] corner-squircle"} ${COMPOSER_SURFACE}`} style={GLASS_REGULAR}>
           <If
             when={showFormTakeover() ? formDialog() : undefined}
             else={
               <View>
                 <ExtensionLines store={s} below={false} />
-                <View class="relative">
+                {/* The message bar's round `+` makes the tray: files, photos and documents all arrive through it. */}
+                <View class={messageBar() ? "flex-row items-end gap-1.5 py-2 pl-2 pr-2" : "relative"}>
+                <If when={messageBar()}>
+                  <BaseButton
+                    testID="composer-add"
+                    onPress={() => void s.pickFile()}
+                    accessibilityLabel={tr("Attach file", "添加文件")}
+                    tooltip={tip(tr("Attach file", "添加文件"), undefined, "top")}
+                    class={`size-7 shrink-0 items-center justify-center rounded-full text-muted-foreground ${PRESS} ${FOCUS_RING} hover:bg-accent hover:text-foreground active:bg-accent`}
+                  >
+                    <Icon name="plus" size={16} tone="muted-foreground" />
+                  </BaseButton>
+                </If>
+                <View class={messageBar() ? "relative min-w-0 flex-1" : "relative"}>
                 <Input
                   testID={s.inputTestID}
                   ref={(node) => {
@@ -1300,7 +1396,7 @@ export function Composer(props?: { store?: ComposerStore }) {
                   autoCorrect={false}
                   disabled={s.failed()}
                   accessibilityLabel={s.inputLabel ?? tr("Message", "消息")}
-                  class={`ml-4 mr-9 mt-4 ${readingType()} text-foreground caret-brand`}
+                  class={`${messageBar() ? "mr-8 py-1.5 pl-0.5" : "ml-4 mr-9 mt-4"} ${readingType()} text-foreground caret-brand`}
                   style={{ height: Math.max(height(), Math.ceil(MIN_HEIGHT * readingSize() / FONT_SIZES.reading.default)) }}
                 />
                 {/* A draft past its second line is offered room: it goes on as a document, where Return is
@@ -1323,12 +1419,17 @@ export function Composer(props?: { store?: ComposerStore }) {
                 {/* The hint is app-drawn, not the host's placeholder: host text re-rasterizes at
                     integer offsets under the dock's transform and visibly steps a frame late. */}
                 <If when={showPlaceholder()}>
-                  <View class="pointer-events-none absolute left-4 right-9 top-4">
+                  <View class={`pointer-events-none absolute right-9 ${messageBar() ? "left-0.5 top-1.5" : "left-4 top-4"}`}>
                     <Text class={`truncate ${readingType()} text-subtle`}>{placeholder()}</Text>
                   </View>
                 </If>
                 </View>
+                <If when={messageBar()}>
+                  {fieldActions(false)}
+                </If>
+                </View>
                 <ExtensionLines store={s} below />
+                <If when={!messageBar()}>
                 <View class="flex-row items-end justify-between gap-2 pb-2 pl-2.5 pr-2 pt-2">
                   <View class="min-w-0 flex-1 flex-row items-center gap-1 overflow-hidden">
                     {s.renderLeftPickers ? (
@@ -1343,71 +1444,9 @@ export function Composer(props?: { store?: ComposerStore }) {
                       </>
                     )}
                   </View>
-                  <View class="shrink-0 flex-row items-center gap-1.5">
-                    <If when={ready()}>
-                      <ContextMeter store={s} />
-                    </If>
-                    <IconButton
-                      icon="paperclip"
-                      size="sm"
-                      tone="subtle"
-                      label={tr("Attach file", "添加文件")}
-                      tipPlacement="top"
-                      onPress={() => void s.pickFile()}
-                    />
-                    {s.renderPermissionPicker ? s.renderPermissionPicker(dismissMenus) : <PermissionPicker onOpen={dismissMenus} />}
-                    <View style={{ opacity: actionOpacity, transform: [{ scale: actionScale }] }}>
-                      <If
-                        when={showStop()}
-                        else={
-                          <View class={`h-7 shrink-0 flex-row items-stretch rounded-full shadow-sm ${canSend() && hasText() ? "bg-primary" : "bg-muted shadow-none"}`}>
-                            <BaseButton
-                              testID={s.sendTestID}
-                              onPress={() => {
-                                sendMenuOpen.set(false);
-                                submit();
-                              }}
-                              disabled={!canSend() || !hasText()}
-                              accessibilityLabel={sendLabel()}
-                              tooltip={tip(sendTipText(), "enter", "top")}
-                              class={`w-8 items-center justify-center rounded-l-full ${PRESS} ${FOCUS_RING} hover:bg-primary/90 active:scale-92 motion-reduce:active:scale-100 disabled:hover:bg-transparent`}
-                            >
-                              <Icon name="arrowUp" tone={canSend() && hasText() ? "brand-foreground" : "subtle"} />
-                            </BaseButton>
-                            <View class={`my-1.5 w-px ${canSend() && hasText() ? "bg-brand-foreground/25" : "bg-foreground/10"}`} />
-                            <BaseButton
-                              onPress={() => {
-                                if (Date.now() - sendMenuClosedAt < 400) {
-                                  sendMenuClosedAt = 0;
-                                  return;
-                                }
-                                // The menu is the send's: the slash or mention menu behind it would take the press's send.
-                                dismissMenus();
-                                sendMenuOpen.update((v) => !v);
-                              }}
-                              disabled={!canSend()}
-                              accessibilityLabel={tr("Send options", "发送选项")}
-                              tooltip={sendMenuOpen() ? undefined : tip(tr("Send options", "发送选项"), undefined, "top")}
-                              class={`w-6 items-center justify-center rounded-r-full ${PRESS} ${FOCUS_RING} hover:bg-primary/90 active:scale-92 motion-reduce:active:scale-100 disabled:hover:bg-transparent`}
-                            >
-                              <Icon name="chevronDown" size={12} tone={canSend() && hasText() ? "brand-foreground" : "subtle"} />
-                            </BaseButton>
-                          </View>
-                        }
-                      >
-                        <BaseButton
-                          testID={s.stopTestID}
-                          onPress={() => void s.stop()}
-                          accessibilityLabel={tr("Stop", "停止")}
-                          tooltip={tip(tr("Stop", "停止"), "escape", "top")}
-                          class={`size-7 shrink-0 items-center justify-center rounded-full bg-foreground ${PRESS} ${FOCUS_RING} hover:bg-foreground/85 active:scale-92 motion-reduce:active:scale-100`}
-                        >
-                          <View class="size-[8.5px] rounded-[2px] bg-background" />
-                        </BaseButton>
-                      </If>
-                    </View>
-                  </View>
+                  {fieldActions(true)}
                 </View>
+                </If>
               </View>
             }
           >

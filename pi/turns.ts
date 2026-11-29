@@ -158,6 +158,13 @@ export interface MediaDisplayRow {
   pip?: PipRowSlot;
 }
 
+/** A run of directly adjacent delivered answers, folded into one quiet divider. */
+export interface DeliveryGroupRow {
+  kind: "delivery-group";
+  id: string;
+  items: Extract<Row, { kind: "delivery" }>[];
+}
+
 export type DisplayTextRow = Extract<Row, { kind: "text" }> & { pip?: PipRowSlot };
 
 export type DisplayRow =
@@ -167,6 +174,7 @@ export type DisplayRow =
   | ActivityRow
   | TurnHeaderRow
   | MediaDisplayRow
+  | DeliveryGroupRow
   | PipSessionsRow
   | PipFooterRow;
 
@@ -1051,6 +1059,32 @@ export function extractDelegatedSessions(tools: readonly ToolRow[]): PipDelegate
 }
 
 /**
+ * Folds a run of deliveries that are adjacent in the final display flow. A lone
+ * delivery keeps its original row untouched; two or more share one stable row
+ * with the first delivery's own id, so a report arriving beside them grows the row in place.
+ */
+function aggregateDeliveryRows(rows: readonly DisplayRow[]): DisplayRow[] {
+  const out: DisplayRow[] = [];
+  let i = 0;
+  while (i < rows.length) {
+    const row = rows[i];
+    if (row.kind !== "delivery") {
+      out.push(row);
+      i++;
+      continue;
+    }
+    const items: Extract<Row, { kind: "delivery" }>[] = [];
+    while (i < rows.length && rows[i].kind === "delivery") {
+      items.push(rows[i] as Extract<Row, { kind: "delivery" }>);
+      i++;
+    }
+    if (items.length === 1) out.push(items[0]);
+    else out.push({ kind: "delivery-group", id: items[0].id, items });
+  }
+  return out;
+}
+
+/**
  * Projects the transcript's flat rows into the rows the chat shows.
  *
  * A turn's process shows as the reader left it (`folds.chosen`), else by
@@ -1353,16 +1387,17 @@ export function buildDisplayRows(
       };
     }
   }
+  const display = aggregateDeliveryRows(out);
   // One looping status cue at a time: the newest row still working breathes,
   // every one still working behind it stands still.
-  for (let i = out.length - 1; i >= 0; i--) {
-    const row = out[i];
+  for (let i = display.length - 1; i >= 0; i--) {
+    const row = display[i];
     if ((row.kind === "turn" || row.kind === "activity") && row.running) {
       row.live = true;
       break;
     }
   }
-  return out;
+  return display;
 }
 
 const sameList = (a: readonly unknown[], b: readonly unknown[]) => a.length === b.length && a.every((item, at) => item === b[at]);
@@ -1411,6 +1446,10 @@ function sameDelegatedSession(a: PipDelegatedSession, b: PipDelegatedSession): b
   return a === b || (a.toolId === b.toolId && a.sessionId === b.sessionId && a.title === b.title && a.agent === b.agent && a.failed === b.failed);
 }
 
+function sameDelivery(a: Extract<Row, { kind: "delivery" }>, b: Extract<Row, { kind: "delivery" }>): boolean {
+  return a === b || (a.from === b.from && a.fromTitle === b.fromTitle && a.agent === b.agent && a.status === b.status && a.text === b.text);
+}
+
 function sameRow(a: DisplayRow, b: DisplayRow): boolean {
   if (a === b) return true;
   if (a.kind === "user" && b.kind === "user") {
@@ -1442,6 +1481,10 @@ function sameRow(a: DisplayRow, b: DisplayRow): boolean {
   }
   if (a.kind === "pip-footer" && b.kind === "pip-footer") {
     return a.text === b.text && samePipSlot(a.pip, b.pip);
+  }
+  if (a.kind === "delivery" && b.kind === "delivery") return sameDelivery(a, b);
+  if (a.kind === "delivery-group" && b.kind === "delivery-group") {
+    return a.items.length === b.items.length && a.items.every((item, at) => sameDelivery(item, b.items[at]));
   }
   if (a.kind === "activity" && b.kind === "activity") return a.live === b.live && a.mayGrow === b.mayGrow && sameList(a.steps, b.steps);
   if (a.kind === "turn" && b.kind === "turn") {

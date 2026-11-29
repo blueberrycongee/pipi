@@ -3594,6 +3594,18 @@ async function controlOp(conn, msg) {
       }
       return;
     }
+    case "shutdown_now": {
+      if (conn.kind !== "ui") {
+        respondError(conn, id, "ui client required");
+        return;
+      }
+      // An app restart boundary (update or user-chosen quit) is the one place a
+      // run may be cut short: the shutdown snapshot marks it `interrupted` and
+      // its initiator hears about it once the replacement daemon is up.
+      respond(conn, id, "ok", { shuttingDown: true });
+      setTimeout(() => shutdownDaemon(), 25).unref?.();
+      return;
+    }
     default:
       if (id) respondError(conn, id, `unknown op "${msg.type}"`);
   }

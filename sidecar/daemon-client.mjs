@@ -23,6 +23,7 @@ const DAEMON = path.join(__dirname, "pipi-daemon.mjs");
 const FINGERPRINT_FILES = [
   "pipi-daemon.mjs",
   "daemon-client.mjs",
+  "message-edits.mjs",
   "external-agent.mjs",
   "launch-pi.mjs",
   "pipi-orchestrator-extension.mjs",
@@ -37,15 +38,16 @@ const FINGERPRINT_FILES = [
 ];
 
 /**
- * Deterministic fingerprint of the sidecar runtime code and directory.
- * Lets a newly updated UI detect when an older detached `pipi-daemon` from a
- * previous install/package is still listening on `daemon.json`.
+ * Deterministic fingerprint of the sidecar runtime code — content only, never
+ * the directory it sits in. Lets a newly updated UI detect when an older
+ * detached `pipi-daemon` from a previous install/package is still listening on
+ * `daemon.json`. An update that leaves these bytes untouched leaves the
+ * fingerprint untouched too, so byte-identical generations never strand a
+ * running daemon (nor the sessions it owns) over a pure version bump.
  */
 export function sidecarFingerprint(dir = __dirname) {
   if (process.env.PIPI_DAEMON_FINGERPRINT) return String(process.env.PIPI_DAEMON_FINGERPRINT);
   const hash = crypto.createHash("sha256");
-  hash.update(path.resolve(dir));
-  hash.update("\0");
   for (const name of FINGERPRINT_FILES) {
     hash.update(name);
     hash.update("\0");
@@ -91,12 +93,14 @@ function spawnDaemon(home) {
 /**
  * Waits until a stale daemon has actually closed its control port or removed
  * its `daemon.json` entry so the replacement never races on the instance file.
+ * Answers whether it is gone; a survivor must keep its connection rather than
+ * have a second daemon spawned underneath it.
  */
 async function waitForDaemonGone(home, oldData, timeoutMs = 3000) {
   const until = Date.now() + timeoutMs;
   while (Date.now() < until) {
     const current = await readInstance(home);
-    if (!current || current.pid !== oldData.pid || current.controlPort !== oldData.controlPort) return;
+    if (!current || current.pid !== oldData.pid || current.controlPort !== oldData.controlPort) return true;
     const stillListening = await tryConnect(oldData).then(
       (probe) => {
         probe.destroy();
@@ -104,15 +108,21 @@ async function waitForDaemonGone(home, oldData, timeoutMs = 3000) {
       },
       () => false,
     );
-    if (!stillListening) return;
+    if (!stillListening) return true;
     await new Promise((resolve) => setTimeout(resolve, 60));
   }
+  return false;
 }
 
 /**
  * When a UI client connects to an older detached daemon (mismatched sidecar
- * fingerprint), gracefully replaces it if no sessions are actively running,
- * or keeps the live connection intact so running agents are never interrupted.
+ * fingerprint), replaces it — unconditionally. The mismatch only ever appears
+ * across an app restart boundary (an applied update, or the user's own
+ * quit-and-relaunch), which is the one sanctioned place to cut a run short:
+ * the daemon's shutdown snapshot marks running sessions `interrupted`, tells
+ * their initiators once the replacement is up, and every idle session comes
+ * back from its file. Deferring the upgrade instead used to strand the daemon
+ * for days whenever something was always running.
  */
 async function probeAndMaybeUpgrade(conn, data, home, kind) {
   const channel = wire(conn, data.token, kind);
@@ -148,11 +158,8 @@ async function probeAndMaybeUpgrade(conn, data, home, kind) {
   }
 
   const upgradeReqId = `u_up_${Date.now()}`;
-  const sessions = Array.isArray(hello.sessions) ? hello.sessions : [];
-  const hasRunning = sessions.some((s) => s?.loaded !== false && (s?.status === "working" || s?.status === "blocked"));
-
   const replyPromise = waitMessage((m) => m?.id === upgradeReqId, 1500);
-  channel.send({ id: upgradeReqId, type: "shutdown_if_idle" });
+  channel.send({ id: upgradeReqId, type: "shutdown_now" });
   const reply = await replyPromise;
 
   // Strip our internal probe reply so callers never see an unsolicited response.
@@ -161,23 +168,26 @@ async function probeAndMaybeUpgrade(conn, data, home, kind) {
   const replay = bufferedBeforeCaller.filter((m) => m?.id !== upgradeReqId);
 
   if (reply?.type === "ok" && reply.shuttingDown === true) {
-    channel.close();
-    await waitForDaemonGone(home, data);
-    return { upgraded: true };
-  }
-  if (reply?.type === "ok" && reply.shuttingDown === false) {
-    // New daemon reported active runs (or backgroundWatch) and deferred upgrade.
+    if (await waitForDaemonGone(home, data)) {
+      channel.close();
+      return { upgraded: true };
+    }
     return { upgraded: false, channel, replay };
   }
-  // Legacy daemon (pre-fingerprint / no `shutdown_if_idle` op): only recycle via
-  // SIGTERM when no sessions are working or blocked.
-  if (!hasRunning && Number.isInteger(data.pid) && data.pid > 0 && data.pid !== process.pid) {
-    channel.close();
+  // A daemon that cannot honor `shutdown_now` — older builds answer "unknown
+  // op", a wedged one answers nothing — gets the same graceful shutdown its
+  // SIGTERM handler runs for the op. Only a daemon with no pid to signal (or
+  // this very process), or one that survives the signal, is kept — marked stale
+  // as before rather than competed with.
+  if (Number.isInteger(data.pid) && data.pid > 0 && data.pid !== process.pid) {
     try {
       process.kill(data.pid, "SIGTERM");
     } catch {}
-    await waitForDaemonGone(home, data);
-    return { upgraded: true };
+    if (await waitForDaemonGone(home, data)) {
+      channel.close();
+      return { upgraded: true };
+    }
+    return { upgraded: false, channel, replay };
   }
   return { upgraded: false, channel, replay };
 }
@@ -185,8 +195,9 @@ async function probeAndMaybeUpgrade(conn, data, home, kind) {
 /**
  * Opens the daemon's control channel, starting the daemon detached when the
  * instance file is missing or its ports refuse a connection. When a desktop UI
- * connects to a stale daemon from an older app version and no sessions are
- * active, the stale daemon is cleanly replaced before returning.
+ * connects to a stale daemon from an older build, the stale daemon is replaced
+ * before returning — a UI connect is always an app restart boundary, the one
+ * moment interrupting runs is expected.
  */
 export async function connectDaemon({ home, kind = "ui", timeoutMs = 8000 } = {}) {
   const resolvedHome = home || defaultHome();

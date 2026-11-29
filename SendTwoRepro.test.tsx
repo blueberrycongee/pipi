@@ -4,7 +4,7 @@ import { decodeLumGridAsync, lum, type Grid } from "./dev/frames";
 // A film of a follow-up sent to Pip while Pip is still answering: the second
 // message goes in with ⌘↵, so the engine holds it until the run ends. Pip's
 // conversation shows no queue (`views/Rows.tsx`, `pi/turns.ts`): the held
-// bubble is born and stays at full ink, wears no "Queued" seat, and the run
+// bubble is born and stays at full ink, wears no queue seat, and the run
 // ending — the engine letting it go — changes nothing on screen.
 //
 // What used to go wrong: the held bubble was dimmed to 0.6 under a "Queued"
@@ -126,7 +126,7 @@ test("a message Pip's engine holds reads as sent: full ink, no queue seat, and t
   await app.keyboard.press("mod+enter");
   await app.waitFor("text:and make it shorter");
   const noQueueSeat = (when: string) => {
-    if (app.shows("text:Queued") || app.shows("label:Remove from queue")) fail(`[${when}] a queue seat showed in Pip's conversation`);
+    if (app.shows("label:Remove from queue")) fail(`[${when}] a queue seat showed in Pip's conversation`);
   };
   noQueueSeat("sent");
 

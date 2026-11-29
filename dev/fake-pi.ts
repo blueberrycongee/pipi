@@ -678,6 +678,71 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
       aborted = false;
     }
 
+    /**
+     * A background `<pipi-message>` wake the personal agent answers silently:
+     * one successful `message_edit` orchestration action, then the protocol-only
+     * ending. `delivery-chain` in the delivered text relays one more envelope
+     * from the same child after the settle, as the daemon does while a chat is open.
+     */
+    async function runSilentDelivery(
+      user: AgentMessage,
+      prompt: string,
+      step: (record: object, pauseMs?: number) => Promise<void>,
+      update: (event: object, pauseMs?: number) => Promise<void>,
+    ) {
+      isStreaming = true;
+      const base = { role: "assistant", provider: "anthropic", model: "claude-sonnet-4-5", usage, timestamp: Date.now() };
+      const callId = `call_edit_${++calls}`;
+      const editCall = { type: "toolCall", id: callId, name: "message_edit", arguments: { content: "Progress updated." } };
+      const editMessage = { ...base, content: [editCall], stopReason: "toolUse" } as unknown as AgentMessage;
+      const result: AgentMessage = {
+        role: "toolResult",
+        toolCallId: callId,
+        toolName: "message_edit",
+        content: [{ type: "text", text: "edited" }],
+        isError: false,
+        timestamp: Date.now(),
+      };
+      const silentMessage = { ...base, content: [{ type: "text", text: "<no-reply/>" }], stopReason: "stop" } as unknown as AgentMessage;
+      await step({ type: "agent_start" });
+      await step({ type: "turn_start" });
+      await step({ type: "message_start", message: user });
+      await step({ type: "message_end", message: user });
+      await step({ type: "message_start", message: { ...editMessage, content: [], stopReason: "pending" } });
+      await update({ type: "toolcall_start", contentIndex: 0, id: callId, toolName: "message_edit" });
+      await update({ type: "toolcall_end", contentIndex: 0, toolCall: editCall });
+      await step({ type: "message_end", message: editMessage });
+      await step({ type: "tool_execution_start", toolCallId: callId, toolName: "message_edit", args: editCall.arguments });
+      await step({ type: "tool_execution_end", toolCallId: callId, toolName: "message_edit", result: { content: result.content }, isError: false, durationMs: 20 });
+      await step({ type: "message_start", message: result });
+      await step({ type: "message_end", message: result });
+      await step({ type: "message_start", message: { ...silentMessage, content: [], stopReason: "pending" } });
+      await update({ type: "text_start", contentIndex: 0 });
+      await update({ type: "text_delta", contentIndex: 0, delta: "<no-reply/>" });
+      await update({ type: "text_end", contentIndex: 0, content: "<no-reply/>" });
+      await step({ type: "message_end", message: silentMessage });
+      await step({ type: "turn_end" });
+      messages = [...messages, user, editMessage, result, silentMessage];
+      if (sessionFile) sessionMessages.set(sessionFile, messages);
+      emit({ type: "agent_end", willRetry: false });
+      isStreaming = false;
+      emit({ type: "agent_settled", aborted: false });
+      if (prompt.includes("delivery-chain")) {
+        void (async () => {
+          await later(1600);
+          if (gone) return;
+          const head = /<pipi-message from="([^"]*)" title="([^"]*)" agent="([^"]*)" status="([^"]*)">/.exec(prompt);
+          if (!head) return;
+          const followText = `<pipi-message from="${head[1]}" title="${head[2]}" agent="${head[3]}" status="${head[4]}">\nFollow-up answer\n</pipi-message>`;
+          const follow: AgentMessage = { role: "user", content: [{ type: "text", text: followText }], timestamp: Date.now() };
+          emit({ type: "message_start", message: follow });
+          emit({ type: "message_end", message: follow });
+          messages = [...messages, follow];
+          if (sessionFile) sessionMessages.set(sessionFile, messages);
+        })();
+      }
+    }
+
     async function run(prompt: string, images?: ImageContent[]) {
       const pace = options.pace ?? 0;
       const needsConfirm = prompt.includes("confirm");
@@ -750,6 +815,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
       const relisted = [entry, ...listed.filter((s) => s.path !== sessionFile)];
       if (byWorkspace[cwd]) byWorkspace[cwd] = relisted;
       else sessions = relisted;
+      if (prompt.includes("<pipi-message")) return runSilentDelivery(user, prompt, step, update);
       if (prompt.includes("show media")) {
         const presentId = `call_${9 + calls++}`;
         const shotId = `call_${9 + calls++}`;

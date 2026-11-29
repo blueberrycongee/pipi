@@ -34,7 +34,7 @@ import {
   type SessionSummary,
 } from "../pi/sessions";
 import { usageStats, type UsageStats } from "../pi/usage";
-import { runHelper, spawnHelperTransport, startAgent, startPi } from "../pi/sidecar";
+import { daemonHome, runHelper, spawnHelperTransport, startAgent, startPi } from "../pi/sidecar";
 
 /**
  * Everything the store asks of the machine: the Pi & external agent processes,
@@ -151,7 +151,7 @@ const system: Backend = {
     // `${dataDir()}/daemon` keeps the app's daemon state (instance file,
     // session registry) in its sandboxed data directory; the daemon itself is
     // started detached by `daemon-link.mjs` so sessions outlive the window.
-    const transport = await spawnHelperTransport("daemon-link.mjs", ["--home", `${system.dataDir()}/daemon`]);
+    const transport = await spawnHelperTransport("daemon-link.mjs", ["--home", await daemonHome(system.dataDir())]);
     return DaemonClient.connect(transport, callbacks);
   },
   async worktreeStatus(cwd) {

@@ -83,13 +83,13 @@ test("long Pip thread stays 100% pinned at bottom on single send, 3-message burs
   await app.wait(350);
   expect(isPinnedAtBottom(app, "Got all of those — everything stayed pinned right at the bottom.")).toBe(true);
 
-  // Rapid 3-message burst (no Queued UI, stays pinned at bottom throughout)
+  // Rapid 3-message burst (no queue UI, stays pinned at bottom throughout)
   for (const msg of ["Burst alpha", "Burst beta", "Burst gamma"]) {
     await app.type("label:Message", msg);
     await app.submit("label:Message");
     await app.wait(120);
   }
-  expect(app.shows("text:Queued")).toBe(false);
+  expect(app.shows("label:Remove from queue")).toBe(false);
   await app.waitFor("text:Burst gamma");
   await app.waitUntil(() => app.count("id:pip-throw-clone") === 0, { timeout: 5000 });
   await app.wait(450);

@@ -576,7 +576,7 @@ test("shows what is sent during a run in the conversation alone, and takes each 
   expect(app.count("label:Queued messages")).toBe(0);
   expect(app.value("label:Message")).toBe("");
   // Every waiting bubble carries its own controls.
-  await app.waitUntil(() => app.count("label:Conversation >> text:Queued") === 3);
+  await app.waitUntil(() => app.count("label:Conversation >> label:Edit queued message") === 3);
   expect(app.count("label:Edit queued message")).toBe(3);
   expect(app.count("label:Remove from queue")).toBe(3);
 
@@ -584,7 +584,7 @@ test("shows what is sent during a run in the conversation alone, and takes each 
   await app.press("label:Edit queued message >> nth=1");
   await app.waitUntil(() => app.value("label:Message") === "keep the changelog in step");
   await app.waitUntil(() => app.count("label:Conversation >> text:keep the changelog in step") === 0);
-  await app.waitUntil(() => app.count("label:Conversation >> text:Queued") === 2);
+  await app.waitUntil(() => app.count("label:Conversation >> label:Edit queued message") === 2);
   expect(app.count("label:Conversation >> text:also update the readme")).toBe(1);
   expect(app.count("label:Conversation >> text:then tag the release")).toBe(1);
 
@@ -592,12 +592,12 @@ test("shows what is sent during a run in the conversation alone, and takes each 
   await app.press("label:Remove from queue >> nth=0");
   await app.waitUntil(() => app.count("label:Conversation >> text:also update the readme") === 0);
   expect(app.value("label:Message")).toBe("keep the changelog in step");
-  await app.waitUntil(() => app.count("label:Conversation >> text:Queued") === 1);
+  await app.waitUntil(() => app.count("label:Conversation >> label:Edit queued message") === 1);
   expect(app.texts().some((text) => /^Part \d+ of the plan$/.test(text))).toBe(true);
 
   // Send the edited steering message again: it waits behind the earlier follow-up on screen.
   await app.submit("label:Message");
-  await app.waitUntil(() => app.count("label:Conversation >> text:Queued") === 2);
+  await app.waitUntil(() => app.count("label:Conversation >> label:Edit queued message") === 2);
   const waitingTexts = app.texts();
   expect(waitingTexts.indexOf("then tag the release")).toBeLessThan(waitingTexts.indexOf("keep the changelog in step"));
 
@@ -606,7 +606,7 @@ test("shows what is sent during a run in the conversation alone, and takes each 
   expect(app.count("label:Conversation >> text:then tag the release")).toBe(1);
   expect(app.count("label:Conversation >> text:also update the readme")).toBe(0);
   expect(app.count("label:Conversation >> text:keep the changelog in step")).toBe(1);
-  expect(app.count("label:Conversation >> text:Queued")).toBe(0);
+  expect(app.count("label:Conversation >> label:Edit queued message")).toBe(0);
   const deliveredTexts = app.texts();
   expect(deliveredTexts.indexOf("keep the changelog in step")).toBeLessThan(deliveredTexts.indexOf("then tag the release"));
 }, 600000);
@@ -682,16 +682,16 @@ test("preserves queued steering and follow-up messages across session switches a
   await app.type("label:Message", "keep the changelog in step");
   await app.submit("label:Message");
   await app.waitFor("text:keep the changelog in step");
-  await app.waitUntil(() => app.count("label:Conversation >> text:Queued") === 2);
+  await app.waitUntil(() => app.count("label:Conversation >> label:Edit queued message") === 2);
 
   // Switch to another session while Turn 1 is still streaming and 2 messages are queued.
   await app.press("id:sidebar-workspaces >> text:Refactor the transcript reducer");
   await app.waitFor("text:Here is the plan.");
-  expect(app.count("label:Conversation >> text:Queued")).toBe(0);
+  expect(app.count("label:Conversation >> label:Edit queued message")).toBe(0);
 
   // Switch back mid-run: the daemon replays `queue_update`, and the waiting bubbles stand in the conversation again.
   await app.press("id:sidebar-workspaces >> text:make a plan");
-  await app.waitUntil(() => app.count("label:Conversation >> text:Queued") === 2, { timeout: 10000 });
+  await app.waitUntil(() => app.count("label:Conversation >> label:Edit queued message") === 2, { timeout: 10000 });
   const midTexts = app.texts();
   expect(midTexts).toContain("keep the changelog in step");
   expect(midTexts).toContain("also update the readme");
@@ -708,7 +708,7 @@ test("preserves queued steering and follow-up messages across session switches a
   await app.press("id:sidebar-workspaces >> text:make a plan");
   await app.waitFor("text:also update the readme", { timeout: 10000 });
   await app.waitFor("label:Send", { timeout: 10000 });
-  expect(app.count("label:Conversation >> text:Queued")).toBe(0);
+  expect(app.count("label:Conversation >> label:Edit queued message")).toBe(0);
   const finalTexts = app.texts();
   expect(finalTexts).toContain("make a plan");
   expect(finalTexts).toContain("keep the changelog in step");
@@ -786,7 +786,7 @@ test("shows a message sent mid-run as a bubble in the conversation at once, and 
   await app.waitFor("label:Conversation >> text:also check the tests", { timeout: 5000 });
   expect(app.count("label:Edit queued message")).toBe(1);
   // Its bubble reads as waiting in line, not said into the run yet.
-  expect(app.count("label:Conversation >> text:Queued")).toBe(1);
+  expect(app.count("label:Conversation >> label:Edit queued message")).toBe(1);
 
   // It lands after everything already said, where its echo will commit it.
   const queuedTexts = app.texts();
@@ -797,5 +797,5 @@ test("shows a message sent mid-run as a bubble in the conversation at once, and 
   await app.waitFor("label:Send", { timeout: 60000 });
   expect(app.count("label:Conversation >> text:also check the tests")).toBe(1);
   expect(app.count("label:Edit queued message")).toBe(0);
-  expect(app.count("label:Conversation >> text:Queued")).toBe(0);
+  expect(app.count("label:Conversation >> label:Edit queued message")).toBe(0);
 }, 90000);

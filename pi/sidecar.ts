@@ -285,6 +285,22 @@ async function sidecarDir(): Promise<string | undefined> {
   }
 }
 
+/**
+ * The daemon home this run connects to. A development checkout — the sidecar
+ * resolved to the app's own `<appDir>/sidecar`, neither a materialized package
+ * tree nor a bundle's `assets/sidecar` — gets a home of its own: its sessions
+ * are throwaway, nsh dev shares the app's data directory with the installed
+ * app, and a checkout meeting the deployed daemon on one home would
+ * probe-and-replace it, interrupting sessions that were never the checkout's
+ * to interrupt.
+ */
+export async function daemonHome(dataDir: string): Promise<string> {
+  const dir = await sidecarDir();
+  const mine = appDir();
+  const dev = Boolean(dir && mine && samePath(dir, joinPath(mine, "sidecar")));
+  return joinPath(trimSlashes(dataDir), dev ? "daemon-dev" : "daemon");
+}
+
 const isWindows = process.platform === "windows";
 const isMac = process.platform === "macos";
 
