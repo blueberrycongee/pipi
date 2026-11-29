@@ -268,6 +268,15 @@ multi-agent orchestration, and settings.
   into a long streaming reply, in `.nsh/shots/queue-*.png`: each a waiting
   bubble in the conversation with its own edit and remove, none over the
   composer; one taken back (`takeQueued`) leaves the others waiting
+- `nsh test ThrowLook.test.tsx --target macos` — films a Pip send's Throw +
+  Morph flight into `.nsh/shots/throw-*.png` (light and dark): the clone lifts
+  out of the composer the instant Enter lands on native springs — never a
+  first-frame stall — with the liquid vertical stretch peaking ~1.05 at the
+  rise's acceleration peak, the blue capsule wrapping the words in 90ms, the
+  tail fading in on the arc's second half, and a sub-pixel same-`batch()`
+  handoff. The flight engine (`ui/pip-throw.ts`) is fully compositor-driven:
+  no per-frame JS rAF loop and the real slot is measured exactly once — later
+  corrections are scroll-invariant arithmetic off the list's own scroll events.
 - `nsh test PipMotion.test.tsx --target macos` — native pixel regression for Pip's
   SMS entrances (outgoing, single and split incoming replies), with still frames
   on recycled/history rows. `dev/PipMotionStage.tsx` uses the real `TranscriptRow`

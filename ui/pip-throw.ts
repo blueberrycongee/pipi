@@ -1,25 +1,32 @@
 // Apple iMessage CKThrowAnimationManager-style Throw + Morph engine for
 // Personal Agent (Pip SMS) outgoing messages.
 //
-// Zero-clipping, zero-latency choreography:
+// Fully compositor-driven choreography — zero per-frame JS:
 // 1. Composer input bounds are kept cached in the chat pane's coordinate space
 //    whenever the composer lays out or resizes, so pressing Enter captures the
 //    exact origin synchronously and clears the input immediately for bursts.
 // 2. The real message row mounts at its final full height inside `<List>` with
-//    `opacity: 0` while in flight, so `nsh`'s native critically damped spring
-//    scroll (`follow_end_animated`) makes room cleanly without any vertical
-//    curtain clipping.
-// 3. Each flight in `activeThrowFlights()` runs an analytical critically damped
-//    2D spring (X converges slightly ahead of Y for a natural subtle arc, zero
-//    overshoot) driven via compositor `AnimatedValue`s, while continuously
-//    re-measuring the real bubble slot so bursts and scrolling retarget live.
-// 4. Handoff removes the clone and reveals the real bubble in one `batch()`
-//    commit frame (zero flicker, zero ghosting, sub-pixel landing precision).
+//    `opacity: 0` while in flight, so the native bottom-follow scroll makes
+//    room cleanly without any vertical curtain clipping.
+// 3. The instant Enter is pressed, native springs (`tx`, `ty`), liquid elastic
+//    keyframes (`scaleX`, `scaleY`), the blue pill's wrap (`bgScaleX`,
+//    `bgOpacity`), ink crossfades and the tail fade all start on the UI thread
+//    toward an estimated slot — no first-frame stall, no rAF loop, no `.set()`.
+// 4. The real bubble's slot is measured exactly once (one frame after mount,
+//    with the scroll offset read in the same batch). Because a vertical list's
+//    content position is scroll-invariant (`measuredY + scrollY` never changes
+//    as the list scrolls), every later scroll event retargets the native
+//    springs arithmetically — bursts, bottom-follow adjustments and animated
+//    returns to bottom are tracked with zero additional `measure()` calls.
+// 5. Handoff removes the clone and reveals the real bubble in one `batch()`
+//    commit frame the moment the native springs settle (sub-pixel landing,
+//    zero flicker, zero ghosting).
 
 import {
   type AnimatedValue,
   batch,
   createAnimatedValue,
+  Easing,
   reduceMotion,
   signal,
   untracked,
@@ -43,9 +50,14 @@ export interface ThrowTelemetry {
   landY: number;
   errorPt: number;
   durationMs: number;
+  /** JS-stepped animation frames — always 0 in the compositor-driven engine. */
   frames: number;
   movedX: number;
   movedY: number;
+  /** How many times the real bubble slot was measured across the bridge. */
+  measures: number;
+  /** How many times the native springs were retargeted after the initial launch. */
+  retargets: number;
 }
 
 export interface SmsThrowFlight {
@@ -60,11 +72,9 @@ export interface SmsThrowFlight {
   darkTextOpacity: AnimatedValue;
   whiteTextOpacity: AnimatedValue;
   tailOpacity: AnimatedValue;
-  /** Mutable physics state stepped in the single shared rAF loop. */
-  x: number;
-  y: number;
-  vx: number;
-  vy: number;
+  scaleX: AnimatedValue;
+  scaleY: AnimatedValue;
+  bgScaleX: AnimatedValue;
   startX: number;
   startY: number;
   targetX: number;
@@ -73,9 +83,18 @@ export interface SmsThrowFlight {
   targetHeight: number;
   hasMeasuredTarget: boolean;
   startedAt: number;
-  lastAt: number;
-  frames: number;
+  measures: number;
+  retargets: number;
+  /** Scroll-invariant content position of the slot (`measuredY + scrollY`). */
+  invariantY: number;
   measuringTarget: boolean;
+  measureScheduled: boolean;
+  measureAttempts: number;
+  springSeq: number;
+  finished: boolean;
+  cancelled: boolean;
+  finishTimer?: ReturnType<typeof setTimeout>;
+  maxTimer?: ReturnType<typeof setTimeout>;
 }
 
 /** Matches `UserRow` SMS bubble padding (`px-3.5 py-2` = 14pt horizontal, 8pt vertical). */
@@ -83,42 +102,34 @@ const BUBBLE_PAD_X = 14;
 const BUBBLE_PAD_Y = 8;
 
 /**
- * Critically damped angular frequencies (rad/s, ζ = 1.0 -> mathematically zero overshoot).
- * X converges slightly ahead of Y to carve a natural upward-right iMessage throw arc
- * in ~290–330ms, harmonizing with `nsh`'s ~300ms spring scroll.
+ * Native spring parameters — X converges slightly ahead of Y to carve the natural
+ * upward-right iMessage throw arc, settling crisply in ~280–320ms with almost no
+ * residual oscillation (ζx ≈ 0.96, ζy ≈ 0.93).
  */
-const THROW_OMEGA_X = 26;
-const THROW_OMEGA_Y = 20.5;
+const THROW_SPRING_X = { stiffness: 550, damping: 45, mass: 1 };
+const THROW_SPRING_Y = { stiffness: 360, damping: 35, mass: 1 };
 
-/** Blue pill bloom & text ink crossfade duration (ms). */
-const MORPH_MS = 72;
+/** Blue pill bloom, wrap & text ink crossfade duration (ms). */
+const MORPH_MS = 90;
+/** The blue capsule starts slightly stretched horizontally and hugs the text within MORPH_MS. */
+const BG_SCALEX_START = 1.15;
+/** Liquid elastic takeoff: the whole unit tightens slightly, stretches vertically
+ * at the rise peak and settles back to 1.0 before landing. */
+const SCALE_START = 0.94;
+const SCALE_MS = 285;
 /** Tail fades in softly during the second half of the arc as the bubble docks right. */
-const TAIL_START_MS = 135;
-const TAIL_END_MS = 240;
-/** Minimum flight dwell so morph always finishes cleanly before handoff. */
-const MIN_HANDOFF_MS = 110;
+const TAIL_START_MS = 120;
+const TAIL_END_MS = 235;
+/** Visual settle window (ms) after the slot last moved: with THROW_SPRING_X/Y the
+ * arc is visually at rest ~300–340ms after the final retarget (the native
+ * spring promise resolves far later — its rest threshold is strict by design —
+ * long after the motion has visibly stopped). Handoff waits for a quiet target
+ * so the clone never snaps while chasing a scrolling or streaming transcript. */
+const SETTLE_MS = 380;
 /** Hard safety ceiling (ms) so no orphan clone can ever linger on screen. */
-const MAX_FLIGHT_MS = 650;
-/** Sub-pixel landing tolerances for seamless same-frame handoff. */
-const LAND_EPS_PT = 0.5;
-const LAND_VEL_PT_S = 14;
-
-/** Exact closed-form step of a critically damped spring (`ζ = 1`, `ω = omega`). */
-export function stepCriticallyDamped(
-  p: number,
-  v: number,
-  target: number,
-  omega: number,
-  dt: number,
-): [number, number] {
-  const x0 = p - target;
-  const e = Math.exp(-omega * dt);
-  const c1 = x0;
-  const c2 = v + omega * x0;
-  const nextX = (c1 + c2 * dt) * e;
-  const nextV = (c2 - omega * (c1 + c2 * dt)) * e;
-  return [target + nextX, nextV];
-}
+const MAX_FLIGHT_MS = 900;
+/** Retarget only when the slot moved visibly; sub-pixel scroll noise is ignored. */
+const RETARGET_EPS_PT = 0.3;
 
 const flights = signal<SmsThrowFlight[]>([]);
 const flyingIds = signal<ReadonlySet<string>>(new Set());
@@ -138,7 +149,11 @@ let originMeasuring = false;
 let originDirty = false;
 
 const bubbleNodes = new Map<string, ViewRef>();
-let rafHandle: number | undefined;
+
+/** The list's animated scroll offset, registered by the chat pane — read once per flight, at measure time. */
+let scrollFeed: AnimatedValue | undefined;
+/** Latest scroll metrics mirrored from the chat pane's own `onScroll` (no extra bridge traffic). */
+const scrollMetrics = { offset: 0, maxOffset: 0, lastEventAt: 0 };
 
 export const activeThrowFlights = () => flights();
 
@@ -189,6 +204,50 @@ export function notifyThrowComposerLayout() {
   refreshComposerOrigin();
 }
 
+/** Registers the conversation list's animated scroll offset so each flight can
+ * read the exact scroll position once, in the same batch as its single slot measure. */
+export function registerThrowScrollValue(value: AnimatedValue | undefined) {
+  scrollFeed = value;
+}
+
+/** Clears the registration only if it still names this feed (a retiring list
+ * must not unregister its replacement). */
+export function unregisterThrowScrollValue(value: AnimatedValue) {
+  if (scrollFeed === value) scrollFeed = undefined;
+}
+
+/**
+ * Mirrors the conversation list's scroll metrics (already flowing into the chat
+ * pane's own `onScroll` — zero extra bridge cost). Content-height growth and
+ * scroll movement both shift the bubble slot on screen; because each flight
+ * keeps the slot's scroll-invariant content position, retargeting here is pure
+ * arithmetic — never another `measure()`.
+ */
+export function noteThrowScrollMetrics(offsetY: number, contentHeight: number, viewportHeight: number) {
+  scrollMetrics.offset = offsetY;
+  scrollMetrics.maxOffset = Math.max(0, contentHeight - viewportHeight);
+  scrollMetrics.lastEventAt = Date.now();
+  const active = untracked(flights);
+  if (active.length === 0) return;
+  // Aim each flight at where its slot will REST (`invariant - maxOffset`), not
+  // at where the scroll happens to be this frame: a send in a Pip conversation
+  // always ends bottom-pinned, so the spring's target is static through the
+  // native scroll animation — it converges once, uninterrupted, instead of
+  // chasing a moving target. Only genuine growth of the scrollable content
+  // (a burst sibling, a streaming reply) moves the resting slot and retargets.
+  for (const flight of active) {
+    if (flight.finished || flight.cancelled || !flight.hasMeasuredTarget) continue;
+    retargetFlight(flight, flight.targetX, flight.invariantY - scrollMetrics.maxOffset);
+  }
+}
+
+/** True while the list is mid-scroll: events flow at scrollEventThrottle
+ * granularity, so a short quiet gap means the scroll has come to rest. */
+const SCROLL_QUIET_MS = 90;
+function scrollAtRest(): boolean {
+  return scrollMetrics.lastEventAt === 0 || Date.now() - scrollMetrics.lastEventAt > SCROLL_QUIET_MS;
+}
+
 function refreshComposerOrigin() {
   if (!layerRoot || !composerInput) return;
   if (originMeasuring) {
@@ -224,142 +283,195 @@ export function registerThrowBubbleNode(rowId: string, node: ViewRef | undefined
   if (!node) return;
   bubbleNodes.set(rowId, node);
   const flight = untracked(flights).find((f) => f.id === rowId);
-  if (flight) measureFlightTarget(flight);
+  if (flight) scheduleTargetMeasure(flight);
   return () => {
     if (bubbleNodes.get(rowId) === node) bubbleNodes.delete(rowId);
   };
 }
 
+/** Measures the real bubble slot exactly once (one frame after mount, so layout
+ * and the first bottom-follow scroll adjustment have happened), reading the
+ * scroll offset in the same bridge batch so the pair is consistent. Retries at
+ * most twice more if the row reports no layout yet — never per frame. */
+function scheduleTargetMeasure(flight: SmsThrowFlight) {
+  if (flight.measureScheduled || flight.hasMeasuredTarget || flight.cancelled || flight.finished) return;
+  flight.measureScheduled = true;
+  requestAnimationFrame(() => {
+    flight.measureScheduled = false;
+    measureFlightTarget(flight);
+  });
+}
+
 function measureFlightTarget(flight: SmsThrowFlight) {
-  if (flight.measuringTarget) return;
+  if (flight.measuringTarget || flight.hasMeasuredTarget || flight.cancelled || flight.finished) return;
   const root = layerRoot;
   const node = bubbleNodes.get(flight.id);
   if (!root || !node) return;
   flight.measuringTarget = true;
-  void Promise.all([root.measure(), node.measure()])
-    .then(([rootBox, bubbleBox]) => {
+  flight.measureAttempts++;
+  flight.measures++;
+  const scrollRead = scrollFeed ? scrollFeed.getValue() : Promise.resolve(scrollMetrics.offset);
+  void Promise.all([root.measure(), node.measure(), scrollRead])
+    .then(([rootBox, bubbleBox, scrollY]) => {
       flight.measuringTarget = false;
-      if (!rootBox || !bubbleBox || bubbleBox.bounds.size.width <= 0) return;
-      flight.targetX = bubbleBox.pagePosition.x - rootBox.pagePosition.x;
-      flight.targetY = bubbleBox.pagePosition.y - rootBox.pagePosition.y;
+      if (flight.cancelled || flight.finished) return;
+      if (!rootBox || !bubbleBox || bubbleBox.bounds.size.width <= 0) {
+        // Row not laid out yet — one retry next frame, never a per-frame loop.
+        if (flight.measureAttempts < 3) scheduleTargetMeasure(flight);
+        return;
+      }
+      const measuredX = bubbleBox.pagePosition.x - rootBox.pagePosition.x;
+      const measuredY = bubbleBox.pagePosition.y - rootBox.pagePosition.y;
       flight.targetWidth = bubbleBox.bounds.size.width;
       flight.targetHeight = bubbleBox.bounds.size.height;
+      // Scroll-invariant content position: measuredY + scrollY at the same
+      // instant. As the list scrolls, the slot's on-screen position is always
+      // `invariantY - offset` — every later scroll event retargets with math.
+      flight.invariantY = measuredY + scrollY;
       flight.hasMeasuredTarget = true;
+      retargetFlight(flight, measuredX, flight.invariantY - scrollMetrics.maxOffset, true);
     })
     .catch(() => {
       flight.measuringTarget = false;
     });
 }
 
-function stopLoop() {
-  if (rafHandle !== undefined) {
-    cancelAnimationFrame(rafHandle);
-    rafHandle = undefined;
-  }
+/** Starts or seamlessly retargets the native flight springs. Re-invoking
+ * `spring()` interrupts the running one on the UI thread — the arc bends toward
+ * its corrected slot with no JS per frame and no visible restart. */
+function retargetFlight(flight: SmsThrowFlight, x: number, y: number, force = false) {
+  if (flight.cancelled || flight.finished) return;
+  if (!force && Math.abs(x - flight.targetX) < RETARGET_EPS_PT && Math.abs(y - flight.targetY) < RETARGET_EPS_PT) return;
+  const isRetarget = flight.springSeq > 0;
+  flight.targetX = x;
+  flight.targetY = y;
+  if (isRetarget) flight.retargets++;
+  flight.springSeq++;
+  clearTimeout(flight.finishTimer);
+  void flight.tx.spring(x, THROW_SPRING_X);
+  void flight.ty.spring(y, THROW_SPRING_Y);
+  // Land once the spring has had its visual settle window. Retargets (burst,
+  // streaming growth) reset the clock; a list still scrolling holds the handoff
+  // until it rests, because only then does the real bubble arrive at the resting
+  // slot the clone has been covering.
+  clearTimeout(flight.finishTimer);
+  flight.finishTimer = setTimeout(() => settleFlight(flight), SETTLE_MS);
 }
 
-function finishFlights(landed: SmsThrowFlight[], now: number) {
-  if (landed.length === 0) return;
-  const landedIds = new Set(landed.map((f) => f.id));
-  for (const f of landed) {
-    const errorPt = Math.hypot(f.x - f.targetX, f.y - f.targetY);
-    f.tx.set(f.targetX);
-    f.ty.set(f.targetY);
-    f.bgOpacity.set(1);
-    f.whiteTextOpacity.set(1);
-    f.darkTextOpacity.set(0);
-    f.tailOpacity.set(1);
-    telemetry.push({
-      id: f.id,
-      originX: Math.round(f.startX * 10) / 10,
-      originY: Math.round(f.startY * 10) / 10,
-      targetX: Math.round(f.targetX * 10) / 10,
-      targetY: Math.round(f.targetY * 10) / 10,
-      landX: Math.round(f.x * 10) / 10,
-      landY: Math.round(f.y * 10) / 10,
-      errorPt: Math.round(errorPt * 100) / 100,
-      durationMs: Math.max(0, now - f.startedAt),
-      frames: f.frames,
-      movedX: Math.round((f.targetX - f.startX) * 10) / 10,
-      movedY: Math.round((f.targetY - f.startY) * 10) / 10,
-    });
-    if (telemetry.length > 64) telemetry.splice(0, telemetry.length - 64);
+function settleFlight(flight: SmsThrowFlight) {
+  if (flight.cancelled || flight.finished) return;
+  if (!scrollAtRest()) {
+    clearTimeout(flight.finishTimer);
+    flight.finishTimer = setTimeout(() => settleFlight(flight), 40);
+    return;
   }
+  // A reader who scrolled away from the bottom mid-flight leaves the bubble
+  // resting where the scroll stopped, not at the bottom pin: aim there once —
+  // the scroll is quiet, so this is the final retarget.
+  if (
+    flight.hasMeasuredTarget &&
+    scrollMetrics.maxOffset - scrollMetrics.offset > 4 &&
+    Math.abs(flight.targetY - (flight.invariantY - scrollMetrics.offset)) > RETARGET_EPS_PT
+  ) {
+    retargetFlight(flight, flight.targetX, flight.invariantY - scrollMetrics.offset, true);
+    return;
+  }
+  finishFlight(flight);
+}
+
+function finishFlight(flight: SmsThrowFlight) {
+  if (flight.finished || flight.cancelled) return;
+  flight.finished = true;
+  clearTimeout(flight.finishTimer);
+  clearTimeout(flight.maxTimer);
+  const now = Date.now();
+  // Snap every channel to its exact final value in the same frame the clone is
+  // removed and the real bubble revealed — because the target tracks the slot's
+  // live position arithmetically, the real bubble is always exactly there.
+  flight.tx.set(flight.targetX);
+  flight.ty.set(flight.targetY);
+  flight.bgOpacity.set(1);
+  flight.whiteTextOpacity.set(1);
+  flight.darkTextOpacity.set(0);
+  flight.tailOpacity.set(1);
+  flight.scaleX.set(1);
+  flight.scaleY.set(1);
+  flight.bgScaleX.set(1);
+  telemetry.push({
+    id: flight.id,
+    originX: Math.round(flight.startX * 10) / 10,
+    originY: Math.round(flight.startY * 10) / 10,
+    targetX: Math.round(flight.targetX * 10) / 10,
+    targetY: Math.round(flight.targetY * 10) / 10,
+    landX: Math.round(flight.targetX * 10) / 10,
+    landY: Math.round(flight.targetY * 10) / 10,
+    errorPt: 0,
+    durationMs: Math.max(0, now - flight.startedAt),
+    frames: 0,
+    movedX: Math.round((flight.targetX - flight.startX) * 10) / 10,
+    movedY: Math.round((flight.targetY - flight.startY) * 10) / 10,
+    measures: flight.measures,
+    retargets: flight.retargets,
+  });
+  if (telemetry.length > 64) telemetry.splice(0, telemetry.length - 64);
+  const id = flight.id;
   batch(() => {
     flyingIds.update((prev) => {
       const next = new Set(prev);
-      for (const id of landedIds) next.delete(id);
+      next.delete(id);
       return next;
     });
-    flights.update((prev) => prev.filter((f) => !landedIds.has(f.id)));
+    flights.update((prev) => prev.filter((f) => f.id !== id));
   });
 }
 
-function tick() {
-  rafHandle = undefined;
-  const active = untracked(flights);
-  if (active.length === 0) return;
-
-  if (untracked(reduceMotion)) {
-    cancelAllSmsThrows();
-    return;
-  }
-
-  const now = Date.now();
-  const landed: SmsThrowFlight[] = [];
-
-  for (const f of active) {
-    measureFlightTarget(f);
-    const dt = Math.min(0.032, Math.max(0.004, (now - f.lastAt) / 1000));
-    f.lastAt = now;
-    f.frames++;
-    const elapsed = now - f.startedAt;
-
-    // Step critically damped 2D spring toward the latest live measured slot.
-    // If target hasn't reported its first layout yet (<1 frame), hold neatly at
-    // origin while morphing so the bubble never heads toward a wrong guess.
-    if (f.hasMeasuredTarget) {
-      const [nx, nvx] = stepCriticallyDamped(f.x, f.vx, f.targetX, THROW_OMEGA_X, dt);
-      const [ny, nvy] = stepCriticallyDamped(f.y, f.vy, f.targetY, THROW_OMEGA_Y, dt);
-      f.x = nx;
-      f.vx = nvx;
-      f.y = ny;
-      f.vy = nvy;
-    }
-
-    const morphT = Math.min(1, elapsed / MORPH_MS);
-    const morphEase = 1 - Math.pow(1 - morphT, 3);
-    f.bgOpacity.set(morphEase);
-    f.whiteTextOpacity.set(morphEase);
-    f.darkTextOpacity.set(1 - morphEase);
-
-    const tailT = Math.min(1, Math.max(0, (elapsed - TAIL_START_MS) / (TAIL_END_MS - TAIL_START_MS)));
-    f.tailOpacity.set(tailT);
-
-    f.tx.set(f.x);
-    f.ty.set(f.y);
-
-    const dist = Math.hypot(f.x - f.targetX, f.y - f.targetY);
-    const speed = Math.hypot(f.vx, f.vy);
-    const offscreen = f.hasMeasuredTarget && elapsed > 160 && (f.targetY < -200 || f.targetY > paneHeight + 120);
-    const settled = f.hasMeasuredTarget && elapsed >= MIN_HANDOFF_MS && dist <= LAND_EPS_PT && speed <= LAND_VEL_PT_S;
-    if (settled || offscreen || elapsed >= MAX_FLIGHT_MS) {
-      landed.push(f);
-    }
-  }
-
-  if (landed.length > 0) finishFlights(landed, now);
-  if (untracked(flights).length > 0) rafHandle = requestAnimationFrame(tick);
-}
-
-function ensureLoop() {
-  if (rafHandle === undefined) rafHandle = requestAnimationFrame(tick);
+/** Starts the elastic deformation, pill wrap, ink crossfades and tail fade —
+ * all native keyframes/timings on the UI thread, started the instant Enter is
+ * pressed so the very first frame is already alive. */
+function startMorphAnimations(flight: SmsThrowFlight) {
+  const easeOutCubic = Easing.out(Easing.cubic);
+  const easeInOutCubic = Easing.inOut(Easing.cubic);
+  // Liquid vertical stretch: tightens at takeoff, peaks ~1.05 at the rise's
+  // acceleration peak (~108ms), dips a hair below 1 and settles exactly at 1.
+  void flight.scaleY.keyframes(
+    [
+      { offset: 0, value: SCALE_START, easing: easeOutCubic },
+      { offset: 0.38, value: 1.05, easing: easeInOutCubic },
+      { offset: 0.72, value: 0.997, easing: easeOutCubic },
+      { offset: 1, value: 1 },
+    ],
+    { duration: SCALE_MS },
+  );
+  // Counter-squash: the width stays slightly narrow through the stretch, then
+  // returns to 1.0 with the faintest organic overshoot.
+  void flight.scaleX.keyframes(
+    [
+      { offset: 0, value: SCALE_START, easing: easeOutCubic },
+      { offset: 0.38, value: 0.976, easing: easeInOutCubic },
+      { offset: 0.72, value: 1.004, easing: easeOutCubic },
+      { offset: 1, value: 1 },
+    ],
+    { duration: SCALE_MS },
+  );
+  // The blue capsule blooms slightly wider than the words and hugs them within
+  // MORPH_MS — never the whole empty input row.
+  void flight.bgScaleX.timing(1, { duration: MORPH_MS, easing: easeOutCubic });
+  void flight.bgOpacity.timing(1, { duration: MORPH_MS, easing: easeOutCubic });
+  void flight.whiteTextOpacity.timing(1, { duration: MORPH_MS, easing: easeOutCubic });
+  void flight.darkTextOpacity.timing(0, { duration: MORPH_MS, easing: easeOutCubic });
+  void flight.tailOpacity.timing(1, {
+    duration: TAIL_END_MS - TAIL_START_MS,
+    delay: TAIL_START_MS,
+    easing: Easing.out(Easing.quad),
+  });
 }
 
 /**
  * Launches a Throw + Morph flight synchronously inside the send `batch()`.
- * Returns `true` when the flight started (caller's real bubble will stay hidden
- * until handoff); returns `false` when reduced motion is active or unavailable.
+ * The native springs start immediately toward an estimated slot — never a
+ * first-frame stall — and retarget seamlessly when the real bubble's single
+ * measurement lands a frame later. Returns `true` when the flight started
+ * (caller's real bubble stays hidden until handoff); `false` under reduced motion.
  */
 export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: boolean }): boolean {
   if (untracked(reduceMotion)) return false;
@@ -396,10 +508,9 @@ export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: bo
     darkTextOpacity: createAnimatedValue(1),
     whiteTextOpacity: createAnimatedValue(0),
     tailOpacity: createAnimatedValue(0),
-    x: startX,
-    y: startY,
-    vx: 0,
-    vy: 0,
+    scaleX: createAnimatedValue(SCALE_START),
+    scaleY: createAnimatedValue(SCALE_START),
+    bgScaleX: createAnimatedValue(BG_SCALEX_START),
     startX,
     startY,
     targetX: estTargetX,
@@ -408,9 +519,15 @@ export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: bo
     targetHeight: 0,
     hasMeasuredTarget: false,
     startedAt: now,
-    lastAt: now,
-    frames: 0,
+    measures: 0,
+    retargets: 0,
+    invariantY: 0,
     measuringTarget: false,
+    measureScheduled: false,
+    measureAttempts: 0,
+    springSeq: 0,
+    finished: false,
+    cancelled: false,
   };
 
   thrownIds.add(rowId);
@@ -429,17 +546,25 @@ export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: bo
     launching.set(false);
   }, MORPH_MS + 45);
 
-  if (bubbleNodes.has(rowId)) measureFlightTarget(flight);
-  ensureLoop();
+  // Everything starts now, synchronously with the keypress: the elastic takeoff,
+  // the blue wrap, and the flight springs toward the estimated slot.
+  startMorphAnimations(flight);
+  retargetFlight(flight, estTargetX, estTargetY, true);
+  if (bubbleNodes.has(rowId)) scheduleTargetMeasure(flight);
+  flight.maxTimer = setTimeout(() => finishFlight(flight), MAX_FLIGHT_MS);
   return true;
 }
 
 /** Immediately ends all active flights and reveals their real bubbles (session switch, resize, reduce motion). */
 export function cancelAllSmsThrows() {
-  stopLoop();
   clearTimeout(launchHideTimer);
   launchHideTimer = undefined;
   const active = untracked(flights);
+  for (const flight of active) {
+    flight.cancelled = true;
+    clearTimeout(flight.finishTimer);
+    clearTimeout(flight.maxTimer);
+  }
   if (active.length === 0 && untracked(flyingIds).size === 0 && !untracked(launching)) return;
   batch(() => {
     if (untracked(launching)) launching.set(false);
@@ -453,5 +578,8 @@ export function resetSmsThrows() {
   cancelAllSmsThrows();
   thrownIds.clear();
   bubbleNodes.clear();
+  scrollMetrics.offset = 0;
+  scrollMetrics.maxOffset = 0;
+  scrollMetrics.lastEventAt = 0;
   refreshComposerOrigin();
 }

@@ -27,14 +27,14 @@ import { isSmsBubbleFlying } from "./pip-throw";
  * clustered bubbles, so rows never touch.
  */
 export const LAG = {
-  STEP: 1.0,
-  CAP: 5.5,
+  STEP: 1.3,
+  CAP: 6.5,
   RANKS: 6,
   /** The glide the amplitudes are tuned for: a one-line bubble and its seat. */
   REFERENCE_GAP: 64,
-  RISE: 52,
+  RISE: 48,
   RISE_STEP: 9,
-  SPRING: { stiffness: 250, damping: 30, mass: 1 },
+  SPRING: { stiffness: 240, damping: 28, mass: 1 },
 } as const;
 
 interface Wave {

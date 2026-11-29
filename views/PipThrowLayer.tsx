@@ -35,7 +35,7 @@ function ThrowClone(props: { flight: SmsThrowFlight; smsSlot: () => SmsSlot | un
   // Report morph opacity under `f.id` for burst monotonicity checks and full
   // coordinates under `throw:${f.id}` for trajectory/handoff tests.
   traceMotion(() => f.id, { eo: f.bgOpacity });
-  traceMotion(() => `throw:${f.id}`, { x: f.tx, y: f.ty, bg: f.bgOpacity });
+  traceMotion(() => `throw:${f.id}`, { x: f.tx, y: f.ty, bg: f.bgOpacity, sx: f.scaleX, sy: f.scaleY, bgx: f.bgScaleX });
 
   return (
     <View
@@ -43,14 +43,15 @@ function ThrowClone(props: { flight: SmsThrowFlight; smsSlot: () => SmsSlot | un
       class="pointer-events-none absolute left-0 top-0"
       style={{
         maxWidth: f.maxWidth,
-        transform: [{ translateX: f.tx }, { translateY: f.ty }],
+        transformOrigin: "center center",
+        transform: [{ translateX: f.tx }, { translateY: f.ty }, { scaleX: f.scaleX }, { scaleY: f.scaleY }],
       }}
     >
       <View class={`relative max-w-full ${radius()} corner-squircle px-3.5 py-2`}>
         {/* Solid brand SMS fill blooming behind the text — no stroke, no halo. */}
         <View
           class={`pointer-events-none absolute inset-0 ${radius()} corner-squircle bg-brand`}
-          style={{ opacity: f.bgOpacity }}
+          style={{ opacity: f.bgOpacity, transformOrigin: "right center", transform: [{ scaleX: f.bgScaleX }] }}
         />
         <If when={showTail()}>
           <View class="pointer-events-none absolute inset-0" style={{ opacity: f.tailOpacity }}>

@@ -64,7 +64,7 @@ import { Icon } from "../ui/Icon";
 import { DURATION, EASING, enterStagger, keepLast, markRowsSeen, popupHiddenStyle, popupLeavingStyle, popupStyle, PATIENCE_MS, Presence, SPRING } from "../ui/motion";
 import { motionTraceOn, traceMotion } from "../ui/motion-trace";
 import { pushWave } from "../ui/bubble-lag";
-import { notifyThrowComposerLayout, resetSmsThrows, setThrowPaneSize } from "../ui/pip-throw";
+import { noteThrowScrollMetrics, notifyThrowComposerLayout, registerThrowScrollValue, resetSmsThrows, setThrowPaneSize, unregisterThrowScrollValue } from "../ui/pip-throw";
 import { RollingText } from "../ui/RollingText";
 import { tip } from "../ui/Tip";
 import { FOCUS_RING, GLASS_REGULAR, POPUP, PRESS, PRESS_SCALE } from "../ui/styles";
@@ -1179,6 +1179,7 @@ export function Chat() {
   const onScroll = (e: ScrollEvent) => {
     const y = e.offset.y;
     const max = Math.max(0, e.contentSize.height - e.size.height);
+    noteThrowScrollMetrics(y, e.contentSize.height, e.size.height);
     const distance = Math.max(0, e.contentSize.height - (y + e.size.height));
     const now = Date.now();
     const movedWithinContent = lastY !== undefined && lastY >= 0 && lastY <= lastMax + 0.5 && Math.abs(max - lastMax) <= 0.5;
@@ -1724,14 +1725,16 @@ export function Chat() {
                 const currentKey = untracked(key);
                 let mountedList: ListRef | undefined;
                 let mountedEnding: ViewRef | undefined;
-                const traceScroll = motionTraceOn() ? createAnimatedValue(0) : undefined;
-                if (traceScroll) traceMotion(() => "list", { scroll: traceScroll });
+                const scrollFeed = createAnimatedValue(0);
+                if (motionTraceOn()) traceMotion(() => "list", { scroll: scrollFeed });
+                registerThrowScrollValue(scrollFeed);
                 listKey = currentKey;
                 listReady = false;
                 queueMicrotask(() => {
                   if (listKey === currentKey) listReady = true;
                 });
                 cleanup(() => {
+                  unregisterThrowScrollValue(scrollFeed);
                   if (listKey === currentKey) {
                     listKey = -1;
                     listReady = false;
@@ -1748,7 +1751,7 @@ export function Chat() {
                     estimatedItemSize={44}
                     keyExtractor={(row) => row.id}
                     onScroll={onScroll}
-                    scrollValue={traceScroll}
+                    scrollValue={scrollFeed}
                     scrollEventThrottle={16}
                     onScrollDragStart={onDragStart}
                     onScrollDragEnd={onDragEnd}

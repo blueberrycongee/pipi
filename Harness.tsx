@@ -41,6 +41,7 @@ import { beginMeasuredPipReply } from "./views/PipMessageLayers";
 import { Shell } from "./views/Shell";
 import { clearPipReply, pipMessageMenu } from "./store/pip-interactions";
 import { enableMotionTrace, recordMotion } from "./ui/motion-trace";
+import { smsThrowTelemetry } from "./ui/pip-throw";
 
 const now = Date.now();
 const sessions = [
@@ -157,7 +158,14 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
   void boot();
   if (trace) {
     const [at, ms] = trace.split(":").map(Number);
-    setTimeout(() => void recordMotion(ms).then((samples) => Storage.setItem("harness.traceOut", JSON.stringify(samples))), at);
+    setTimeout(
+      () =>
+        void recordMotion(ms).then((samples) => {
+          void Storage.setItem("harness.traceOut", JSON.stringify(samples));
+          void Storage.setItem("harness.throwTelemetry", JSON.stringify(smsThrowTelemetry()));
+        }),
+      at,
+    );
   }
   for (const step of ((await Storage.getItem("harness.then")) ?? "").split(";").filter(Boolean)) {
     const at = step.indexOf(":");

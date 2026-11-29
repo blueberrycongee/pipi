@@ -138,7 +138,7 @@ test("Throw + Morph hides real bubble during flight, moves clone continuously fr
       "harness.history": JSON.stringify(LONG_HISTORY),
       "harness.pace": "120",
       "harness.trace": `${SEND - 200}:1400`,
-      "harness.then": `${SEND}:send:First flying bubble;${SEND + 150}:send:Second concurrent bubble`,
+      "harness.then": `${SEND}:send:First flying bubble;${SEND + 140}:send:Second concurrent bubble;${SEND + 280}:send:Third concurrent bubble`,
     },
   });
   await app.press("id:sidebar-pip");
@@ -151,15 +151,35 @@ test("Throw + Morph hides real bubble during flight, moves clone continuously fr
   const rootY = rootSamples[0].v.y;
 
   const throwIds = [...new Set(samples.filter((s) => s.id.startsWith("throw:")).map((s) => s.id))];
-  expect(throwIds.length).toBe(2);
+  expect(throwIds.length).toBe(3);
 
-  // Confirm both clones flew concurrently at some timestamp
-  const framesWithTwoClones = new Map<number, number>();
+  // Confirm all three clones flew concurrently at some timestamp
+  const framesWithClones = new Map<number, number>();
   for (const s of samples) {
-    if (s.id.startsWith("throw:")) framesWithTwoClones.set(s.t, (framesWithTwoClones.get(s.t) ?? 0) + 1);
+    if (s.id.startsWith("throw:")) framesWithClones.set(s.t, (framesWithClones.get(s.t) ?? 0) + 1);
   }
-  const maxConcurrent = Math.max(...framesWithTwoClones.values());
-  expect(maxConcurrent).toBe(2);
+  const maxConcurrent = Math.max(...framesWithClones.values());
+  expect(maxConcurrent).toBe(3);
+
+  // Compositor-driven regression evidence: each flight measured its slot across
+  // the bridge at most a couple of times total (the retired rAF engine measured
+  // every frame — ~48 times per flight), stepped zero JS animation frames, and
+  // retargeted its native springs only a handful of times.
+  const tele = JSON.parse(app.storage()["harness.throwTelemetry"] ?? "[]") as {
+    id: string;
+    measures: number;
+    retargets: number;
+    frames: number;
+    durationMs: number;
+    errorPt: number;
+  }[];
+  expect(tele.length).toBe(3);
+  for (const t of tele) {
+    console.log(`[telemetry ${t.id}] measures=${t.measures} retargets=${t.retargets} jsFrames=${t.frames} duration=${t.durationMs}ms err=${t.errorPt}pt`);
+    expect(t.measures).toBeLessThanOrEqual(2);
+    expect(t.frames).toBe(0);
+    expect(t.retargets).toBeLessThanOrEqual(8);
+  }
 
   for (const tid of throwIds) {
     const rowId = tid.slice("throw:".length);
@@ -171,9 +191,14 @@ test("Throw + Morph hides real bubble during flight, moves clone continuously fr
     // Starts in lower-left (composer input area) and moves rightward & upward toward the right-aligned bubble slot
     expect(last.v.x).toBeGreaterThan(first.v.x + 80);
     expect(last.v.y).toBeLessThan(first.v.y - 20);
-    // Blue pill morph blooms monotonically from near-0 to 1
-    expect(first.v.bg).toBeLessThan(0.35);
-    expect(last.v.bg).toBeGreaterThan(0.98);
+    // Blue pill morph blooms monotonically to 1. Native animation starts before
+    // the next display-frame sample, so the first observed value can already be mid-bloom.
+    const morph = samples.filter((s) => s.id === rowId && s.v.eo !== undefined);
+    expect(morph.length).toBeGreaterThanOrEqual(5);
+    for (let i = 1; i < morph.length; i++) {
+      expect(morph[i].v.eo + 0.002).toBeGreaterThanOrEqual(morph[i - 1].v.eo);
+    }
+    expect(morph[morph.length - 1].v.eo).toBeGreaterThan(0.98);
 
     // Compare clone's final frame position against the real bubble's exact measured coordinates at handoff
     const bubbleFrames = samples.filter((s) => s.id === rowId && s.v.x !== undefined && s.v.y !== undefined);
