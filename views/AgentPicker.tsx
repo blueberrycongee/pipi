@@ -99,7 +99,7 @@ export function AgentPicker(props: { onOpen?: () => void }) {
 }
 
 /** The composer's Runtime Permission Mode chip (`Supervised` / `Auto-edit` / `Full access`). */
-export function PermissionPicker(props: { onOpen?: () => void }) {
+export function PermissionPicker(props: { onOpen?: () => void; testID?: string }) {
   const open = signal(false);
   const mode = () => runtimeMode();
   const ceiling = () => currentRuntimeCeiling();
@@ -119,7 +119,7 @@ export function PermissionPicker(props: { onOpen?: () => void }) {
       popupStyle={popupStyle("top", "end")}
       popupStartingStyle={popupHiddenStyle("top", "end")}
       popupEndingStyle={popupLeavingStyle("top", "end")}
-      trigger={<Chip icon={runtimeModeIcon(mode())} iconOnly label={`${runtimeModeText(mode()).label} — ${runtimeModeText(mode()).hint}`} tipText={`${runtimeModeText(mode()).label} — ${runtimeModeText(mode()).hint}`} />}
+      trigger={<Chip testID={props.testID} icon={runtimeModeIcon(mode())} iconOnly label={`${runtimeModeText(mode()).label} — ${runtimeModeText(mode()).hint}`} tipText={`${runtimeModeText(mode()).label} — ${runtimeModeText(mode()).hint}`} />}
     >
       <Text class={`px-2 pb-1 pt-1.5 ${uiType("xs")} font-medium text-subtle`} role="header">
         {tr("Permissions", "运行权限")}

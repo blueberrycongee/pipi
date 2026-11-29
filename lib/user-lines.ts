@@ -191,7 +191,64 @@ export function hardBreakLines(text: string): number {
   return count;
 }
 
-function estimateParagraphLines(line: string, maxWidthPt: number): number {
+function isEmojiCluster(cluster: string): boolean {
+  const first = cluster.codePointAt(0) ?? 0;
+  if (isEmojiScalar(first)) return true;
+  if (cluster.length <= 1) return false;
+  for (const ch of cluster) {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (isEmojiScalar(cp) || cp === 0xfe0f || cp === 0x20e3) return true;
+  }
+  return false;
+}
+
+function legacyGraphemeWidth14(cluster: string): number {
+  const first = cluster.codePointAt(0) ?? 0;
+  if (first === 0x20) return 3.9;
+  if (first === 0x09) return 15.6;
+  if (isEmojiCluster(cluster)) return 16.5;
+  if (isFullwidthScalar(first)) return 14.0;
+  return isNarrowAscii(first) ? 4.1 : isWideAscii(first) ? 9.4 : 6.4;
+}
+
+function isCjkPunctuation(cp: number): boolean {
+  return (
+    (cp >= 0x3000 && cp <= 0x303f) ||
+    (cp >= 0xff01 && cp <= 0xff20) ||
+    (cp >= 0xff3b && cp <= 0xff40) ||
+    (cp >= 0xff5b && cp <= 0xff65)
+  );
+}
+
+function isVeryWideAscii(cp: number): boolean {
+  // m w M W @ % — the glyphs that approach or exceed 12pt at 14pt type.
+  return cp === 0x6d || cp === 0x77 || cp === 0x4d || cp === 0x57 || cp === 0x40 || cp === 0x25;
+}
+
+/**
+ * Conservative 14pt advance widths for the throw animation's pre-layout bubble
+ * estimate. Unlike the folding heuristic above, these widths err a few percent
+ * wide of AppKit's system-font metrics: underestimating a bubble's width is what
+ * aimed its first spring too far right and produced the visible slingshot.
+ */
+function conservativeGraphemeWidth14(cluster: string): number {
+  const first = cluster.codePointAt(0) ?? 0;
+  if (first === 0x20) return 4.2;
+  if (first === 0x09) return 16.8;
+
+  if (isEmojiCluster(cluster)) return 20.5;
+  if (first < 0x80) {
+    if (isNarrowAscii(first) || first === 0x22) return 6.8;
+    if (isVeryWideAscii(first)) return 13.9;
+    if ((first >= 0x41 && first <= 0x5a) || first === 0x26) return 11.1;
+    return 9.1;
+  }
+  if (isCjkPunctuation(first)) return 7.6;
+  if (isFullwidthScalar(first)) return 14.2;
+  return 10.4;
+}
+
+function estimateParagraphLines(line: string, maxWidthPt: number, widthAt: (cluster: string) => number = legacyGraphemeWidth14): number {
   if (!line) return 1;
   const clusters = splitGraphemes(line);
   if (clusters.length === 0) return 1;
@@ -212,37 +269,24 @@ function estimateParagraphLines(line: string, maxWidthPt: number): number {
 
   for (const cluster of clusters) {
     const first = cluster.codePointAt(0) ?? 0;
+    const chPt = widthAt(cluster);
     if (first === 0x20 || first === 0x09) {
       flushWord();
-      const spacePt = first === 0x09 ? 15.6 : 3.9;
-      if (cursorPt + spacePt <= maxWidthPt) cursorPt += spacePt;
+      if (cursorPt + chPt <= maxWidthPt) cursorPt += chPt;
       continue;
     }
 
-    let emoji = isEmojiScalar(first);
-    if (!emoji && cluster.length > 1) {
-      for (const ch of cluster) {
-        const cp = ch.codePointAt(0) ?? 0;
-        if (isEmojiScalar(cp) || cp === 0xfe0f || cp === 0x20e3) {
-          emoji = true;
-          break;
-        }
-      }
-    }
-
-    if (emoji || isFullwidthScalar(first)) {
+    if (isEmojiCluster(cluster) || isFullwidthScalar(first)) {
       flushWord();
-      const glyphPt = emoji ? 16.5 : 14.0;
-      if (cursorPt > 0 && cursorPt + glyphPt > maxWidthPt) {
+      if (cursorPt > 0 && cursorPt + chPt > maxWidthPt) {
         lines++;
-        cursorPt = glyphPt;
+        cursorPt = chPt;
       } else {
-        cursorPt += glyphPt;
+        cursorPt += chPt;
       }
       continue;
     }
 
-    const chPt = isNarrowAscii(first) ? 4.1 : isWideAscii(first) ? 9.4 : 6.4;
     if (wordPt + chPt > maxWidthPt) {
       // Single unbroken token wider than the bubble wraps mid-token.
       if (cursorPt > 0) {
@@ -270,4 +314,37 @@ export function roughUserLines(text: string, maxWidthPt = USER_BUBBLE_INNER_PT, 
     total += estimateParagraphLines(paragraph, maxWidthPt / fontScale);
   }
   return total;
+}
+
+export interface UserBubbleMetrics {
+  /** Estimated outer bubble width in points, capped at the row's maximum. */
+  width: number;
+  /** Estimated outer bubble height in points, including vertical padding and the folded chevron seat. */
+  height: number;
+  /** Estimated wrapped line count before any fold clamp. */
+  lines: number;
+}
+
+/**
+ * Estimates an SMS user bubble before native text layout exists. Width is an
+ * upper-bound estimate: once a paragraph wraps, the widest wrapped line is
+ * approximated by the available inner width, so the resulting target is biased
+ * left of the real right-aligned slot rather than past it.
+ */
+export function estimateUserBubbleMetrics(text: string, maxOuterWidthPt: number, fontScale = 1, folded = false): UserBubbleMetrics {
+  const innerMax = Math.max(40, maxOuterWidthPt - 28);
+  let widest = 0;
+  let lines = 0;
+  for (const paragraph of text.split("\n")) {
+    const unwrapped = splitGraphemes(paragraph).reduce((sum, cluster) => sum + conservativeGraphemeWidth14(cluster), 0) * fontScale;
+    widest = Math.max(widest, Math.min(innerMax, unwrapped));
+    lines += estimateParagraphLines(paragraph, innerMax / fontScale, conservativeGraphemeWidth14);
+  }
+  const shownLines = folded ? Math.min(lines, USER_FOLD_LINES) : lines;
+  const chevron = folded && lines > USER_FOLD_LINES ? 22 : 0;
+  return {
+    width: Math.min(maxOuterWidthPt, widest + 28),
+    height: shownLines * 22 * fontScale + 16 + chevron,
+    lines,
+  };
 }

@@ -27,7 +27,7 @@ test("films a Pip send: elastic takeoff, wrap, flight and handoff", async () => 
         "harness.history": JSON.stringify(LONG_HISTORY),
         "harness.pace": "400",
         "harness.reply": "Caught the whole flight — it read smoothly the whole way.",
-        "harness.then": `${SEND}:send:throw this one up there;${SEND + 170}:send:and a second right behind it`,
+        "harness.then": `${SEND}:send:这是一条三十字左右的中文消息用来检查发送动画是否自然顺畅;${SEND + 170}:send:第二条紧随其后`,
       },
     });
     await app.press("id:sidebar-pip");

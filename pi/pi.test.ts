@@ -1,5 +1,5 @@
 import { expect, test } from "nsh/test";
-import { hardBreakLines, roughUserLines, USER_FOLD_LINES, USER_PREFOLD_LINES } from "../lib/user-lines";
+import { estimateUserBubbleMetrics, hardBreakLines, roughUserLines, USER_FOLD_LINES, USER_PREFOLD_LINES } from "../lib/user-lines";
 import { type Exit, PiClient, type Transport } from "./client";
 import { DaemonClient } from "./daemon";
 import { createLineSplitter } from "./jsonl";
@@ -2191,6 +2191,28 @@ test("roughUserLines calibrates grapheme clusters for CJK, Latin, and surrogate/
 
   // Explicit >6 hard line breaks are detected directly via `hardBreakLines`.
   expect(hardBreakLines("1\n2\n3\n4\n5\n6\n7")).toBe(7);
+});
+
+test("estimateUserBubbleMetrics is close but conservative for medium Chinese, multiline, and capped long bubbles", () => {
+  const max = 518;
+  const medium = estimateUserBubbleMetrics("这是一条三十字左右的中文消息用来检查发送动画是否自然顺畅", max);
+  expect(medium.lines).toBe(1);
+  expect(medium.height).toBe(38);
+  // AppKit measured this bubble at 403.5pt; the pre-layout estimate sits a few
+  // percent wide so its fallback target is left of the real right-aligned seat.
+  expect(medium.width).toBeGreaterThan(403.5);
+  expect(medium.width).toBeLessThan(440);
+
+  const multi = estimateUserBubbleMetrics("第一行很短\n第二行是稍微长一点的中文内容用来折行\n第三行收尾", max);
+  expect(multi.lines).toBe(3);
+  expect(multi.height).toBe(82);
+  expect(multi.width).toBeGreaterThan(264.5);
+  expect(multi.width).toBeLessThan(300);
+
+  const capped = estimateUserBubbleMetrics("长".repeat(200), max);
+  expect(capped.width).toBe(max);
+  expect(capped.lines).toBeGreaterThan(1);
+  expect(capped.height).toBeGreaterThan(38);
 });
 
 test("a queue no bubble stands for gets its bubbles: the conversation is where the queue shows", () => {

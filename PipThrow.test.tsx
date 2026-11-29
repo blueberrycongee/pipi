@@ -219,6 +219,90 @@ test("Throw + Morph hides real bubble during flight, moves clone continuously fr
   expect(app.viewStyle("text:Second concurrent bubble")?.effectiveOpacity ?? 1).toBe(1);
 }, 120000);
 
+test("medium Chinese and multi-line throws glide monotonically without a horizontal slingshot", async () => {
+  const SEND = 2400;
+  const medium = "这是一条三十字左右的中文消息用来检查发送动画是否自然顺畅";
+  const multi = "第一行很短\\n第二行是稍微长一点的中文内容用来折行\\n第三行收尾";
+  const app = await open("./Harness.tsx", {
+    width: 960,
+    height: 680,
+    platform: "macos",
+    locale: "zh-Hans-CN",
+    storage: {
+      "harness.scenario": "history",
+      "harness.history": JSON.stringify(LONG_HISTORY),
+      "harness.pace": "120",
+      "harness.runDelay": "2800",
+      // A real machine often returns the first bubble layout one or two frames late.
+      "harness.throwMeasureDelay": "40",
+      "harness.trace": `${SEND - 200}:2300`,
+      "harness.then": `${SEND}:send:${medium};${SEND + 1050}:send:${multi}`,
+    },
+  });
+  await app.press("id:sidebar-pip");
+  await app.waitUntil(() => Boolean(app.storage()["harness.traceOut"]), { timeout: 30000 });
+  const samples = JSON.parse(app.storage()["harness.traceOut"]) as Sample[];
+
+  const rootSamples = samples.filter((s) => s.id === "throw-root" && s.v.x !== undefined);
+  expect(rootSamples.length).toBeGreaterThan(0);
+  const rootX = rootSamples[0].v.x;
+  const rootY = rootSamples[0].v.y;
+  const throwIds = [...new Set(samples.filter((s) => s.id.startsWith("throw:")).map((s) => s.id))];
+  expect(throwIds.length).toBe(2);
+
+  const tele = JSON.parse(app.storage()["harness.throwTelemetry"] ?? "[]") as {
+    id: string;
+    measures: number;
+    retargets: number;
+    frames: number;
+    errorPt: number;
+  }[];
+  expect(tele.length).toBe(2);
+  for (const t of tele) {
+    expect(t.measures).toBeLessThanOrEqual(2);
+    expect(t.frames).toBe(0);
+    expect(t.retargets).toBeLessThanOrEqual(8);
+  }
+
+  for (const [index, tid] of throwIds.entries()) {
+    const rowId = tid.slice("throw:".length);
+    const flight = samples.filter((s) => s.id === tid && s.v.x !== undefined && s.v.y !== undefined);
+    expect(flight.length).toBeGreaterThanOrEqual(5);
+    const first = flight[0];
+    const last = flight[flight.length - 1];
+    const bubbleFrames = samples.filter((s) => s.id === rowId && s.v.x !== undefined && s.v.y !== undefined);
+    const nearEnd = bubbleFrames.reduce((best, cur) =>
+      Math.abs(cur.t - last.t) < Math.abs(best.t - last.t) ? cur : best,
+    );
+    const targetX = nearEnd.v.x - rootX;
+    const targetY = nearEnd.v.y - rootY;
+    const landErr = Math.hypot(last.v.x - targetX, last.v.y - targetY);
+    console.log(`[medium throw ${rowId}] start=(${first.v.x},${first.v.y}) end=(${last.v.x},${last.v.y}) target=(${targetX.toFixed(1)},${targetY.toFixed(1)}) err=${landErr.toFixed(2)}pt`);
+
+    // The regression this guards: a medium-width bubble must never be flung past
+    // its right-aligned seat and snapped back. Allow only the spring's sub-pixel
+    // residual (well under the 4pt visible-overshoot ceiling); otherwise x is
+    // nondecreasing from the composer to the seat.
+    for (const sample of flight) {
+      expect(sample.v.x).toBeLessThanOrEqual(targetX + 4);
+    }
+    for (let i = 1; i < flight.length; i++) {
+      expect(flight[i].v.x + 0.75).toBeGreaterThanOrEqual(flight[i - 1].v.x);
+      expect(flight[i].v.y - 0.75).toBeLessThanOrEqual(flight[i - 1].v.y);
+    }
+    expect(landErr).toBeLessThan(1.0);
+
+    // The blue capsule's bloom is a fixed few points wider than the words, not a
+    // proportional 15% that protrudes dozens of points on a wide bubble.
+    const firstBgx = flight.find((s) => s.v.bgx !== undefined)?.v.bgx ?? 1;
+    expect(firstBgx).toBeLessThan(index === 0 ? 1.08 : 1.1);
+    expect(firstBgx).toBeGreaterThan(1.01);
+    expect(flight[flight.length - 1].v.bgx).toBeLessThanOrEqual(1.001);
+  }
+
+  await app.waitUntil(() => app.count("id:pip-throw-clone") === 0, { timeout: 5000 });
+}, 120000);
+
 test("Reduced Motion skips Throw + Morph, session switch cancels in-flight clones, and coding sessions never throw", async () => {
   // 1. Reduced Motion: zero clones, immediate full opacity
   const reducedApp = await openPip({}, { reducedMotion: true, clock: {} });

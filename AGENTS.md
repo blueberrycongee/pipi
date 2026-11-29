@@ -291,8 +291,9 @@ multi-agent orchestration, and settings.
   rise's acceleration peak, the blue capsule wrapping the words in 90ms, the
   tail fading in on the arc's second half, and a sub-pixel same-`batch()`
   handoff. The flight engine (`ui/pip-throw.ts`) is fully compositor-driven:
-  no per-frame JS rAF loop and the real slot is measured exactly once — later
-  corrections are scroll-invariant arithmetic off the list's own scroll events.
+  no per-frame JS rAF loop and the real slot is measured once, then confirmed
+  once on the next frame — later corrections are scroll-invariant arithmetic
+  off the list's own scroll events.
 - `nsh test PipMotion.test.tsx --target macos` — native pixel regression for Pip's
   SMS entrances (outgoing, single and split incoming replies), with still frames
   on recycled/history rows. `dev/PipMotionStage.tsx` uses the real `TranscriptRow`

@@ -84,6 +84,12 @@ export function readingType(token: FontToken = "md"): string {
   return `text-[${Math.round(points * ratio)}px]/[${leading}]`;
 }
 
+export function readingTypeLineHeight(token: FontToken = "md"): number {
+  const ratio = readingSize() / FONT_SIZES.reading.default;
+  const [points, leading] = scale[token];
+  return Math.round(points * ratio) * leading;
+}
+
 /**
  * Relaxed reading line height as explicit points. A point value stays fixed in
  * nested inline text (such as 0.9em inline code), where a unitless multiple

@@ -60,7 +60,7 @@ import { EASING, enter, keepLast, popupHiddenStyle, popupLeavingStyle, popupStyl
 import { isSmsThrowLaunching, notifyThrowComposerLayout, registerThrowComposerInput } from "../ui/pip-throw";
 import { COMPOSER_SURFACE, FOCUS_RING, GLASS_REGULAR, HOVER_REVEAL, POPUP, PRESS, PRESS_SCALE } from "../ui/styles";
 import { tip } from "../ui/Tip";
-import { readingType, uiHeight, uiMinHeight, uiType } from "../ui/typography";
+import { readingType, readingTypeLineHeight, uiHeight, uiMinHeight, uiType } from "../ui/typography";
 import { AgentPicker, PermissionPicker } from "./AgentPicker";
 import { openMediaZoom } from "./Media";
 import { ExtensionPrompt } from "./ExtensionDialog";
@@ -71,6 +71,7 @@ const MIN_HEIGHT = 32;
 const MAX_HEIGHT = 220;
 /** The field's height from its third line on: a draft that long is offered a document to go on in. */
 const LONG_DRAFT_HEIGHT = 66;
+const inputLineHeight = () => Math.ceil(readingTypeLineHeight());
 
 /** The image types Pi's providers take; past its bound a paste stays a path instead. */
 const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp"]);
@@ -921,7 +922,7 @@ export function Composer(props?: { store?: ComposerStore }) {
   let selection = { start: 0, end: 0 };
   const caretPos = signal(0);
   let trackedDraft = untracked(s.draft);
-  const height = signal(MIN_HEIGHT);
+  const height = signal(inputLineHeight());
   /** An input method's marked text shows in the field while `draft` is still empty; the hint stays away for it. */
   const composing = signal(false);
   /** Confirming a menu row fills it into the draft with the caret at the end so arguments or a second Enter can follow. */
@@ -972,6 +973,10 @@ export function Composer(props?: { store?: ComposerStore }) {
    * conversation, and attachments already stand on the capsule as a tray.
    */
   const messageBar = () => Boolean(s.personaName?.());
+  const inputRestHeight = () => Math.max(MIN_HEIGHT, Math.ceil((MIN_HEIGHT * readingSize()) / FONT_SIZES.reading.default));
+  const messageBarRadius = () => Math.round(inputRestHeight() / 2 + 8);
+  const inputVerticalPadding = () => (messageBar() ? Math.max(0, (inputRestHeight() - inputLineHeight()) / 2) : 0);
+  const inputFrameHeight = () => Math.max(inputRestHeight(), Math.min(MAX_HEIGHT, Math.ceil(height()) + 2 * inputVerticalPadding()));
   const actionScale = createAnimatedValue(1);
   const actionOpacity = createAnimatedValue(1);
   let lastShowStop = untracked(showStop);
@@ -1005,7 +1010,7 @@ export function Composer(props?: { store?: ComposerStore }) {
       trackedDraft = draft;
       selection = { start: draft.length, end: draft.length };
       caretPos.set(draft.length);
-      if (!draft) height.set(MIN_HEIGHT);
+      if (!draft) height.set(inputLineHeight());
     }
   });
 
@@ -1241,12 +1246,12 @@ export function Composer(props?: { store?: ComposerStore }) {
           onPress={() => void s.pickFile()}
         />
       </If>
-      {s.renderPermissionPicker ? s.renderPermissionPicker(dismissMenus) : <PermissionPicker onOpen={dismissMenus} />}
+      {s.renderPermissionPicker ? s.renderPermissionPicker(dismissMenus) : <PermissionPicker testID="composer-permission" onOpen={dismissMenus} />}
       <View style={{ opacity: actionOpacity, transform: [{ scale: actionScale }] }}>
         <If
           when={showStop()}
           else={
-            <View class={`h-7 shrink-0 flex-row items-stretch rounded-full shadow-sm ${canSend() && hasText() ? "bg-primary" : "bg-muted shadow-none"}`}>
+            <View testID={s.sendTestID ? `${s.sendTestID}-capsule` : "composer-send-capsule"} class={`h-7 shrink-0 flex-row items-stretch rounded-full shadow-sm ${canSend() && hasText() ? "bg-primary" : "bg-muted shadow-none"}`}>
               <BaseButton
                 testID={s.sendTestID}
                 onPress={() => {
@@ -1336,28 +1341,32 @@ export function Composer(props?: { store?: ComposerStore }) {
         <If when={!showFormTakeover()}>
           <AttachmentTray store={s} />
         </If>
-        <View class={`relative ${messageBar() ? "rounded-full" : "rounded-[22px] corner-squircle"} ${COMPOSER_SURFACE}`} style={GLASS_REGULAR}>
+        <View testID={messageBar() ? "composer-message-bar" : undefined} class={`relative ${messageBar() ? "" : "rounded-[22px] corner-squircle"} ${COMPOSER_SURFACE}`} style={messageBar() ? { ...GLASS_REGULAR, borderRadius: messageBarRadius() } : GLASS_REGULAR}>
           <If
             when={showFormTakeover() ? formDialog() : undefined}
             else={
               <View>
                 <ExtensionLines store={s} below={false} />
                 {/* The message bar's round `+` makes the tray: files, photos and documents all arrive through it. */}
-                <View class={messageBar() ? "flex-row items-end gap-1.5 py-2 pl-2 pr-2" : "relative"}>
+                <View class={messageBar() ? "flex-row items-stretch gap-1.5 py-2 pl-2 pr-2" : "relative"}>
                 <If when={messageBar()}>
-                  <BaseButton
-                    testID="composer-add"
-                    onPress={() => void s.pickFile()}
-                    accessibilityLabel={tr("Attach file", "添加文件")}
-                    tooltip={tip(tr("Attach file", "添加文件"), undefined, "top")}
-                    class={`size-7 shrink-0 items-center justify-center rounded-full text-muted-foreground ${PRESS} ${FOCUS_RING} hover:bg-accent hover:text-foreground active:bg-accent`}
-                  >
-                    <Icon name="plus" size={16} tone="muted-foreground" />
-                  </BaseButton>
+                  <View class="shrink-0 flex-col justify-end">
+                    <View class="flex-row items-center" style={{ height: inputRestHeight() }}>
+                      <BaseButton
+                        testID="composer-add"
+                        onPress={() => void s.pickFile()}
+                        accessibilityLabel={tr("Attach file", "添加文件")}
+                        tooltip={tip(tr("Attach file", "添加文件"), undefined, "top")}
+                        class={`size-7 shrink-0 items-center justify-center rounded-full text-muted-foreground ${PRESS} ${FOCUS_RING} hover:bg-accent hover:text-foreground active:bg-accent`}
+                      >
+                        <Icon name="plus" size={16} tone="muted-foreground" />
+                      </BaseButton>
+                    </View>
+                  </View>
                 </If>
                 <View class={messageBar() ? "relative min-w-0 flex-1" : "relative"}>
                 <Input
-                  testID={s.inputTestID}
+                  testID={s.inputTestID ?? "composer-input"}
                   ref={(node) => {
                     input = node;
                     if (isPrimary) registerThrowComposerInput(node);
@@ -1390,14 +1399,14 @@ export function Composer(props?: { store?: ComposerStore }) {
                   onCompositionChange={({ composing: now }) => composing.set(now)}
                   onPaste={paste}
                   pasteBehavior="report"
-                  onContentSizeChange={({ size }) => height.set(Math.min(MAX_HEIGHT, Math.max(MIN_HEIGHT, Math.ceil(size.height))))}
+                  onContentSizeChange={({ size }) => height.set(Math.ceil(size.height))}
                   submitBehavior="submit"
                   autoCapitalize="none"
                   autoCorrect={false}
                   disabled={s.failed()}
                   accessibilityLabel={s.inputLabel ?? tr("Message", "消息")}
-                  class={`${messageBar() ? "mr-8 py-1.5 pl-0.5" : "ml-4 mr-9 mt-4"} ${readingType()} text-foreground caret-brand`}
-                  style={{ height: Math.max(height(), Math.ceil(MIN_HEIGHT * readingSize() / FONT_SIZES.reading.default)) }}
+                  class={`${messageBar() ? "mr-8 pl-0.5" : "ml-4 mr-9 mt-4"} ${readingType()} text-foreground caret-brand`}
+                  style={{ height: inputFrameHeight(), ...(messageBar() ? { paddingTop: inputVerticalPadding(), paddingBottom: inputVerticalPadding() } : {}) }}
                 />
                 {/* A draft past its second line is offered room: it goes on as a document, where Return is
                     a new line and every word is kept. The field's right margin is the button's seat always,
@@ -1419,13 +1428,17 @@ export function Composer(props?: { store?: ComposerStore }) {
                 {/* The hint is app-drawn, not the host's placeholder: host text re-rasterizes at
                     integer offsets under the dock's transform and visibly steps a frame late. */}
                 <If when={showPlaceholder()}>
-                  <View class={`pointer-events-none absolute right-9 ${messageBar() ? "left-0.5 top-1.5" : "left-4 top-4"}`}>
-                    <Text class={`truncate ${readingType()} text-subtle`}>{placeholder()}</Text>
+                  <View class={`pointer-events-none absolute right-9 ${messageBar() ? "bottom-0 left-0.5 top-0 justify-center" : "left-4 top-4"}`}>
+                    <Text testID={messageBar() ? "composer-placeholder" : undefined} class={`truncate ${readingType()} text-subtle`}>{placeholder()}</Text>
                   </View>
                 </If>
                 </View>
                 <If when={messageBar()}>
-                  {fieldActions(false)}
+                  <View class="shrink-0 flex-col justify-end">
+                    <View class="flex-row items-center" style={{ height: inputRestHeight() }}>
+                      {fieldActions(false)}
+                    </View>
+                  </View>
                 </If>
                 </View>
                 <ExtensionLines store={s} below />

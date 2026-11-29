@@ -26,6 +26,7 @@
 // `harness.files` (JSON `{path: content}`) puts real files on disk before boot: documents and notes a test names.
 // `harness.trace` (`"<ms>:<duration>"`) records the transcript's motion once a display frame from that long
 // after boot (`ui/motion-trace.ts`) and leaves the samples, as JSON, in storage at `harness.traceOut`.
+// `harness.throwMeasureDelay` (ms) reproduces a real machine's 1–2 frame bubble-layout measurement latency.
 // `harness.update` (JSON of FakeOptions.update) has the update checker find a new version: the card, its
 // track and its sparkles. `package: true` also offers it as a signed code package — the small
 // download the check prefers over the archive.
@@ -41,7 +42,7 @@ import { beginMeasuredPipReply } from "./views/PipMessageLayers";
 import { Shell } from "./views/Shell";
 import { clearPipReply, pipMessageMenu } from "./store/pip-interactions";
 import { enableMotionTrace, recordMotion } from "./ui/motion-trace";
-import { smsThrowTelemetry } from "./ui/pip-throw";
+import { setSmsThrowMeasureDelayForHarness, smsThrowTelemetry } from "./ui/pip-throw";
 
 const now = Date.now();
 const sessions = [
@@ -65,6 +66,7 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
   const trace = await Storage.getItem("harness.trace");
   if (trace) enableMotionTrace();
   const startDelay = Number((await Storage.getItem("harness.startDelay")) ?? 0);
+  setSmsThrowMeasureDelayForHarness(Number((await Storage.getItem("harness.throwMeasureDelay")) ?? 0));
   const reply = (await Storage.getItem("harness.reply")) || undefined;
   const distinctHistories = Boolean(await Storage.getItem("harness.distinct"));
   const longHistories = Boolean(await Storage.getItem("harness.long"));

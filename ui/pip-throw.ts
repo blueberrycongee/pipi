@@ -8,16 +8,20 @@
 // 2. The real message row mounts at its final full height inside `<List>` with
 //    `opacity: 0` while in flight, so the native bottom-follow scroll makes
 //    room cleanly without any vertical curtain clipping.
-// 3. The instant Enter is pressed, native springs (`tx`, `ty`), liquid elastic
-//    keyframes (`scaleX`, `scaleY`), the blue pill's wrap (`bgScaleX`,
-//    `bgOpacity`), ink crossfades and the tail fade all start on the UI thread
-//    toward an estimated slot — no first-frame stall, no rAF loop, no `.set()`.
-// 4. The real bubble's slot is measured exactly once (one frame after mount,
-//    with the scroll offset read in the same batch). Because a vertical list's
-//    content position is scroll-invariant (`measuredY + scrollY` never changes
-//    as the list scrolls), every later scroll event retargets the native
-//    springs arithmetically — bursts, bottom-follow adjustments and animated
-//    returns to bottom are tracked with zero additional `measure()` calls.
+// 3. The instant Enter is pressed, liquid elastic keyframes (`scaleX`,
+//    `scaleY`), the blue pill's wrap (`bgScaleX`, `bgOpacity`), ink crossfades,
+//    the tail fade and a small momentum-free takeoff all start on the UI
+//    thread — no first-frame stall, no rAF loop, no `.set()`. The flight
+//    springs never launch toward a guessed width: they start from the first
+//    exact slot measurement, so a wide bubble cannot be flung right and snapped
+//    back.
+// 4. The real bubble's slot is measured once a frame after mount and confirmed
+//    once on the next frame (the first read can race bottom-follow's scroll
+//    correction). Because a vertical list's content position is
+//    scroll-invariant (`measuredY + scrollY` never changes as the list
+//    scrolls), every later scroll event retargets the native springs
+//    arithmetically — bursts, bottom-follow adjustments and animated returns
+//    to bottom are tracked with zero additional `measure()` calls.
 // 5. Handoff removes the clone and reveals the real bubble in one `batch()`
 //    commit frame the moment the native springs settle (sub-pixel landing,
 //    zero flicker, zero ghosting).
@@ -32,6 +36,8 @@ import {
   untracked,
   type ViewRef,
 } from "nsh";
+import { estimateUserBubbleMetrics } from "../lib/user-lines";
+import { FONT_SIZES, readingSize } from "../store/prefs";
 
 export interface ThrowRect {
   x: number;
@@ -90,11 +96,14 @@ export interface SmsThrowFlight {
   measuringTarget: boolean;
   measureScheduled: boolean;
   measureAttempts: number;
+  /** The first slot read can race the list's bottom-follow correction; a same-slot read one frame later confirms the scroll-invariant Y. */
+  measureConfirmed: boolean;
   springSeq: number;
   finished: boolean;
   cancelled: boolean;
   finishTimer?: ReturnType<typeof setTimeout>;
   maxTimer?: ReturnType<typeof setTimeout>;
+  fallbackTimer?: ReturnType<typeof setTimeout>;
 }
 
 /** Matches `UserRow` SMS bubble padding (`px-3.5 py-2` = 14pt horizontal, 8pt vertical). */
@@ -111,8 +120,16 @@ const THROW_SPRING_Y = { stiffness: 360, damping: 35, mass: 1 };
 
 /** Blue pill bloom, wrap & text ink crossfade duration (ms). */
 const MORPH_MS = 90;
-/** The blue capsule starts slightly stretched horizontally and hugs the text within MORPH_MS. */
-const BG_SCALEX_START = 1.15;
+/** The blue capsule blooms by a fixed visual amount, not a percentage of a wide bubble. */
+const BG_SCALEX_EXTRA_PT = 14;
+const BG_SCALEX_MAX = 1.15;
+/** Before the first slot measurement lands, the clone only breathes out of the
+ * composer: a short ease-in-out drift with no spring momentum to fling sideways. */
+const TAKEOFF_X_PT = 18;
+const TAKEOFF_LIFT_PT = 18;
+const TAKEOFF_MS = 180;
+/** If the row never reaches layout (a virtualized edge case), continue toward the conservative estimate rather than freezing mid-air. */
+const MEASURE_FALLBACK_MS = 140;
 /** Liquid elastic takeoff: the whole unit tightens slightly, stretches vertically
  * at the rise peak and settles back to 1.0 before landing. */
 const SCALE_START = 0.94;
@@ -152,6 +169,12 @@ const bubbleNodes = new Map<string, ViewRef>();
 
 /** The list's animated scroll offset, registered by the chat pane — read once per flight, at measure time. */
 let scrollFeed: AnimatedValue | undefined;
+/** Harness-only artificial slot-measure latency, so regression tests exercise the real 1–2 frame layout race. */
+let measureDelayForHarness = 0;
+
+export function setSmsThrowMeasureDelayForHarness(ms: number) {
+  measureDelayForHarness = Math.max(0, Math.min(200, ms));
+}
 /** Latest scroll metrics mirrored from the chat pane's own `onScroll` (no extra bridge traffic). */
 const scrollMetrics = { offset: 0, maxOffset: 0, lastEventAt: 0 };
 
@@ -289,21 +312,25 @@ export function registerThrowBubbleNode(rowId: string, node: ViewRef | undefined
   };
 }
 
-/** Measures the real bubble slot exactly once (one frame after mount, so layout
- * and the first bottom-follow scroll adjustment have happened), reading the
- * scroll offset in the same bridge batch so the pair is consistent. Retries at
- * most twice more if the row reports no layout yet — never per frame. */
+/** Measures the real bubble slot one frame after mount, then confirms it once
+ * on the next frame. The first read starts the exact horizontal spring at once;
+ * the confirmation catches a bottom-follow scroll correction that can race the
+ * first read and otherwise leaves `measuredY + scrollY` inconsistent. Never a
+ * per-frame loop: two reads are the ceiling a healthy row ever reaches. */
 function scheduleTargetMeasure(flight: SmsThrowFlight) {
-  if (flight.measureScheduled || flight.hasMeasuredTarget || flight.cancelled || flight.finished) return;
+  if (flight.measureScheduled || flight.measureConfirmed || flight.cancelled || flight.finished) return;
+  if (flight.hasMeasuredTarget && flight.measureAttempts >= 2) return;
   flight.measureScheduled = true;
-  requestAnimationFrame(() => {
+  const measure = () => {
     flight.measureScheduled = false;
     measureFlightTarget(flight);
-  });
+  };
+  if (measureDelayForHarness > 0 && !flight.hasMeasuredTarget) setTimeout(measure, measureDelayForHarness);
+  else requestAnimationFrame(measure);
 }
 
 function measureFlightTarget(flight: SmsThrowFlight) {
-  if (flight.measuringTarget || flight.hasMeasuredTarget || flight.cancelled || flight.finished) return;
+  if (flight.measuringTarget || flight.measureConfirmed || flight.cancelled || flight.finished) return;
   const root = layerRoot;
   const node = bubbleNodes.get(flight.id);
   if (!root || !node) return;
@@ -317,9 +344,10 @@ function measureFlightTarget(flight: SmsThrowFlight) {
       if (flight.cancelled || flight.finished) return;
       if (!rootBox || !bubbleBox || bubbleBox.bounds.size.width <= 0) {
         // Row not laid out yet — one retry next frame, never a per-frame loop.
-        if (flight.measureAttempts < 3) scheduleTargetMeasure(flight);
+        if (flight.measureAttempts < 2) scheduleTargetMeasure(flight);
         return;
       }
+      const firstMeasure = !flight.hasMeasuredTarget;
       const measuredX = bubbleBox.pagePosition.x - rootBox.pagePosition.x;
       const measuredY = bubbleBox.pagePosition.y - rootBox.pagePosition.y;
       flight.targetWidth = bubbleBox.bounds.size.width;
@@ -329,7 +357,9 @@ function measureFlightTarget(flight: SmsThrowFlight) {
       // `invariantY - offset` — every later scroll event retargets with math.
       flight.invariantY = measuredY + scrollY;
       flight.hasMeasuredTarget = true;
-      retargetFlight(flight, measuredX, flight.invariantY - scrollMetrics.maxOffset, true);
+      retargetFlight(flight, measuredX, flight.invariantY - scrollMetrics.maxOffset, firstMeasure);
+      if (firstMeasure) scheduleTargetMeasure(flight);
+      else flight.measureConfirmed = true;
     })
     .catch(() => {
       flight.measuringTarget = false;
@@ -342,6 +372,8 @@ function measureFlightTarget(flight: SmsThrowFlight) {
 function retargetFlight(flight: SmsThrowFlight, x: number, y: number, force = false) {
   if (flight.cancelled || flight.finished) return;
   if (!force && Math.abs(x - flight.targetX) < RETARGET_EPS_PT && Math.abs(y - flight.targetY) < RETARGET_EPS_PT) return;
+  clearTimeout(flight.fallbackTimer);
+  flight.fallbackTimer = undefined;
   const isRetarget = flight.springSeq > 0;
   flight.targetX = x;
   flight.targetY = y;
@@ -384,6 +416,7 @@ function finishFlight(flight: SmsThrowFlight) {
   flight.finished = true;
   clearTimeout(flight.finishTimer);
   clearTimeout(flight.maxTimer);
+  clearTimeout(flight.fallbackTimer);
   const now = Date.now();
   // Snap every channel to its exact final value in the same frame the clone is
   // removed and the real bubble revealed — because the target tracks the slot's
@@ -466,12 +499,25 @@ function startMorphAnimations(flight: SmsThrowFlight) {
   });
 }
 
+/** The visible first instant: the capsule morphs and the clone breathes a few
+ * points right/up on a slow-start curve. Crucially this is not a spring toward
+ * a guessed slot, so the first measurement cannot inherit a large sideways
+ * velocity and snap the bubble back. */
+function startTakeoff(flight: SmsThrowFlight) {
+  const easing = Easing.inOut(Easing.cubic);
+  const driftX = Math.min(TAKEOFF_X_PT, Math.max(0, flight.targetX - flight.startX));
+  const liftY = Math.min(TAKEOFF_LIFT_PT, Math.max(0, flight.startY - flight.targetY));
+  void flight.tx.timing(flight.startX + driftX, { duration: TAKEOFF_MS, easing });
+  void flight.ty.timing(flight.startY - liftY, { duration: TAKEOFF_MS, easing });
+}
+
 /**
  * Launches a Throw + Morph flight synchronously inside the send `batch()`.
- * The native springs start immediately toward an estimated slot — never a
- * first-frame stall — and retarget seamlessly when the real bubble's single
- * measurement lands a frame later. Returns `true` when the flight started
- * (caller's real bubble stays hidden until handoff); `false` under reduced motion.
+ * The morph and a small momentum-free takeoff start immediately — never a
+ * first-frame stall — then the exact slot measurement starts the native flight
+ * springs once, with no guessed-width slingshot to unwind. Returns `true` when
+ * the flight started (caller's real bubble stays hidden until handoff);
+ * `false` under reduced motion.
  */
 export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: boolean }): boolean {
   if (untracked(reduceMotion)) return false;
@@ -492,14 +538,23 @@ export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: bo
   // coincides pixel-for-pixel with the text's position inside the composer input.
   const startX = Math.max(4, origin.x - BUBBLE_PAD_X);
   const startY = Math.max(4, origin.y - BUBBLE_PAD_Y);
-  const estTargetX = Math.max(colLeft, colLeft + colW - Math.min(maxWidth, 160));
-  const estTargetY = Math.max(48, startY - 68);
+  const folded = Boolean(opts?.folded);
+  const fontScale = readingSize() / FONT_SIZES.reading.default;
+  const estimate = estimateUserBubbleMetrics(text, maxWidth, fontScale, folded);
+  // Width is padded rather than squeezed: the fallback target may sit left of
+  // the real right-aligned slot, never meaningfully past it.
+  const estimatedWidth = Math.min(maxWidth, estimate.width + 4);
+  const estTargetX = Math.max(colLeft, colLeft + colW - estimatedWidth);
+  // Height deliberately errs shallow: if the estimate is wrong the measured
+  // correction continues upward rather than folding the arc back down.
+  const estTargetY = Math.max(48, startY - estimate.height - 4);
+  const bgScaleXStart = Math.min(BG_SCALEX_MAX, 1 + BG_SCALEX_EXTRA_PT / Math.max(32, estimate.width));
 
   const now = Date.now();
   const flight: SmsThrowFlight = {
     id: rowId,
     text,
-    folded: Boolean(opts?.folded),
+    folded,
     origin,
     maxWidth,
     tx: createAnimatedValue(startX),
@@ -510,7 +565,7 @@ export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: bo
     tailOpacity: createAnimatedValue(0),
     scaleX: createAnimatedValue(SCALE_START),
     scaleY: createAnimatedValue(SCALE_START),
-    bgScaleX: createAnimatedValue(BG_SCALEX_START),
+    bgScaleX: createAnimatedValue(bgScaleXStart),
     startX,
     startY,
     targetX: estTargetX,
@@ -525,6 +580,7 @@ export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: bo
     measuringTarget: false,
     measureScheduled: false,
     measureAttempts: 0,
+    measureConfirmed: false,
     springSeq: 0,
     finished: false,
     cancelled: false,
@@ -546,10 +602,15 @@ export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: bo
     launching.set(false);
   }, MORPH_MS + 45);
 
-  // Everything starts now, synchronously with the keypress: the elastic takeoff,
-  // the blue wrap, and the flight springs toward the estimated slot.
+  // Everything starts now, synchronously with the keypress: the elastic takeoff
+  // and blue wrap are immediate, while the flight itself waits for the first
+  // exact slot read instead of springing toward a guessed width.
   startMorphAnimations(flight);
-  retargetFlight(flight, estTargetX, estTargetY, true);
+  startTakeoff(flight);
+  flight.fallbackTimer = setTimeout(() => {
+    flight.fallbackTimer = undefined;
+    if (!flight.hasMeasuredTarget) retargetFlight(flight, estTargetX, estTargetY, true);
+  }, MEASURE_FALLBACK_MS);
   if (bubbleNodes.has(rowId)) scheduleTargetMeasure(flight);
   flight.maxTimer = setTimeout(() => finishFlight(flight), MAX_FLIGHT_MS);
   return true;
@@ -564,6 +625,7 @@ export function cancelAllSmsThrows() {
     flight.cancelled = true;
     clearTimeout(flight.finishTimer);
     clearTimeout(flight.maxTimer);
+    clearTimeout(flight.fallbackTimer);
   }
   if (active.length === 0 && untracked(flyingIds).size === 0 && !untracked(launching)) return;
   batch(() => {
