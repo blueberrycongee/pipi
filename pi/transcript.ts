@@ -628,7 +628,13 @@ export class Transcript {
       if (message.role === "assistant" && message.stopReason === "pending") this.#pendingMessage(message);
       else this.#append(message);
     }
-    if (working) {
+    // A `pending` assistant snapshot is itself authoritative proof that the run is
+    // still going (external bridges include it only while the turn is live). Even
+    // a caller that does not know the daemon's working state must not settle it:
+    // settling discards the live row reconciliation table, and the final merged
+    // message would mint duplicate queued rows after the answer.
+    const stillWorking = working || messages.some((message) => message.role === "assistant" && message.stopReason === "pending");
+    if (stillWorking) {
       this.#flushResults();
     } else {
       // A call with no recorded result was interrupted; history never shows it as running.
@@ -651,6 +657,56 @@ export class Transcript {
    */
   adopt(before: readonly Row[]) {
     if (!before.length || !this.#rows.length) return;
+
+    // Reloading an unchanged, settled conversation is the common warm-switch
+    // path. Its rows pair positionally and exactly; taking the old objects
+    // wholesale avoids the signature matching a changed or still-running
+    // conversation still needs, while downstream object-identity caches survive.
+    // Live internals keep their freshly minted ids, so this fast path only
+    // applies once nothing in the load is still open.
+    if (before.length === this.#rows.length) {
+      let exact = true;
+      // Active conversations change at the tail; scanning backwards falls off
+      // this path in O(1) there instead of taxing the general matcher below.
+      for (let j = this.#rows.length - 1; j >= 0; j--) {
+        const row = this.#rows[j];
+        const old = before[j];
+        const effectiveTurnMs =
+          isTurnRow(row) && isTurnRow(old) && old.turnMs !== undefined && (row.turnMs === undefined && this.#closed)
+            ? old.turnMs
+            : isTurnRow(row)
+              ? row.turnMs
+              : undefined;
+        const effectiveDuration =
+          (row.kind === "thinking" || row.kind === "tool") && old.kind === row.kind && row.durationMs === undefined && old.durationMs !== undefined
+            ? old.durationMs
+            : row.kind === "thinking" || row.kind === "tool"
+              ? row.durationMs
+              : undefined;
+        if (
+          !sameVisualRow(old, row) ||
+          (isTurnRow(row) &&
+            isTurnRow(old) &&
+            !((old.t0 === undefined) === (row.t0 === undefined) && (old.turnMs === undefined) === (effectiveTurnMs === undefined))) ||
+          ((row.kind === "thinking" || row.kind === "tool") &&
+            (old as { durationMs?: number }).durationMs !== effectiveDuration) ||
+          (row.kind === "tool" && (old as ToolRow).callId !== row.callId)
+        ) {
+          exact = false;
+          break;
+        }
+      }
+      const settledInternals =
+        !this.#live && this.#toolSince.size === 0 && !this.#bashId && [...this.#callRows.values()].every((open) => open.ended);
+      if (exact && settledInternals) {
+        this.#rows = before.slice();
+        this.#index.clear();
+        this.#rows.forEach((row, at) => this.#index.set(row.id, at));
+        this.version++;
+        return;
+      }
+    }
+
     const beforeSigs = before.map(signature);
     const freshSigs = this.#rows.map(signature);
 

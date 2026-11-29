@@ -370,7 +370,7 @@ test("personal agent lightboxes stay inside the clicked media group", async () =
     });
     await app.waitFor("text:What are we building?");
     await app.press("id:sidebar-pip");
-    await app.waitFor("text:Hey, what's up?");
+    await app.waitFor("text:Hey, I'm Pip.");
 
     // Two Pip turns each present a two-image group plus one separate screenshot card.
     await showMedia(app, a1, a2);

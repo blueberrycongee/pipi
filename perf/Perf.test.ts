@@ -1,0 +1,204 @@
+import { expect, test } from "nsh/test";
+import { clearPacers } from "../lib/stream-pacer";
+import { clearVeils } from "../lib/veil";
+import type { AgentMessage } from "../pi/protocol";
+import { parseSessionSnapshot } from "../pi/session-file";
+import { Transcript, type Row } from "../pi/transcript";
+import { buildDisplayRows, stableDisplayRows, type DisplayRow } from "../pi/turns";
+import { clearProseState, proseRows } from "../views/Prose";
+
+const now = () => (performance as { now: () => number }).now();
+const fmt = (n: number) => Math.round(n * 100) / 100;
+const median = (xs: number[]) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)] ?? 0;
+const p95 = (xs: number[]) => [...xs].sort((a, b) => a - b)[Math.min(xs.length - 1, Math.ceil(xs.length * 0.95) - 1)] ?? 0;
+const stats = (xs: number[]) => ({ median: fmt(median(xs)), p95: fmt(p95(xs)), max: fmt(Math.max(...xs)) });
+
+function answerMarkdown(turn: number, salt: string): string {
+  return [
+    `## Result ${turn}`,
+    "",
+    `The inspected path is stable now. This answer carries enough Markdown structure to represent a real coding reply: emphasis, links, bullets, and a code block. Turn ${turn} cites \`views/Chat.tsx\` and explains the tradeoff in a few sentences so the parser has meaningful work to do.`,
+    "",
+    "- Keeps ordering and row identity stable",
+    "- Leaves folded process rows compact",
+    "- Preserves streaming semantics while rendering Markdown",
+    "",
+    "```ts",
+    "export function example(input: number) {",
+    "  const rows = project(input);",
+    "  return rows.filter((row) => row.visible);",
+    "}",
+    "```",
+    "",
+    `A closing paragraph with **bold**, *italic*, and [a link](https://example.com/${turn}) for inline parsing. ${salt}`,
+  ].join("\n");
+}
+
+function heavyHistory(turns = 160, salt = "shared"): AgentMessage[] {
+  const out: AgentMessage[] = [];
+  const usage = { input: 100, output: 80, cacheRead: 0, cacheWrite: 0, totalTokens: 180, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+  for (let t = 0; t < turns; t++) {
+    const at = 1_700_000_000_000 + t * 10_000;
+    out.push({ role: "user", content: `Investigate slice ${t} and fix the regression`, timestamp: at } as AgentMessage);
+    out.push({
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: `I need to inspect files for slice ${t}, compare behavior, then patch the narrowest cause.` },
+        { type: "text", text: `I will inspect slice ${t} first.` },
+        { type: "toolCall", id: `r${t}`, name: "read", arguments: { path: `src/feature-${t}.ts` } },
+        { type: "toolCall", id: `g${t}`, name: "grep", arguments: { pattern: "regression", path: "src" } },
+      ],
+      provider: "anthropic",
+      model: "claude-sonnet-4-5",
+      usage,
+      stopReason: "toolUse",
+      timestamp: at + 1000,
+    } as unknown as AgentMessage);
+    out.push(
+      { role: "toolResult", toolCallId: `r${t}`, toolName: "read", content: [{ type: "text", text: `export const value${t} = ${t};\n`.repeat(40) }], isError: false, timestamp: at + 1200 } as AgentMessage,
+      { role: "toolResult", toolCallId: `g${t}`, toolName: "grep", content: [{ type: "text", text: `src/feature-${t}.ts: match\n`.repeat(20) }], isError: false, timestamp: at + 1400 } as AgentMessage,
+    );
+    out.push({
+      role: "assistant",
+      content: [{ type: "text", text: answerMarkdown(t, salt) }],
+      provider: "anthropic",
+      model: "claude-sonnet-4-5",
+      usage,
+      stopReason: "stop",
+      timestamp: at + 2200,
+    } as unknown as AgentMessage);
+  }
+  return out;
+}
+
+function piJsonl(messages: AgentMessage[]): string {
+  const lines = [JSON.stringify({ type: "session", id: "perf-session", cwd: "/perf/project", timestamp: 1_700_000_000_000 })];
+  messages.forEach((message, i) => lines.push(JSON.stringify({ type: "message", id: `m${i}`, parentId: i ? `m${i - 1}` : null, message })));
+  return `${lines.join("\n")}\n`;
+}
+
+interface ExpandTiming { build: number; stable: number; prose: number }
+
+function expandForChat(rows: readonly Row[], running: boolean, stable: (next: DisplayRow[]) => DisplayRow[], timing?: ExpandTiming) {
+  const processOf = new Map<string, string>();
+  let at = now();
+  const projected = buildDisplayRows(rows, running, {}, processOf, { cwd: "/perf/project", home: "/Users/pip", persona: false, lang: "en" });
+  const built = now() - at;
+  at = now();
+  const stabilized = stable(projected);
+  const stabilizedMs = now() - at;
+  at = now();
+  const out: unknown[] = [];
+  for (const row of stabilized) {
+    if (row.kind === "text") out.push(...proseRows(row));
+    else out.push(row);
+  }
+  const proseMs = now() - at;
+  if (timing) {
+    timing.build += built;
+    timing.stable += stabilizedMs;
+    timing.prose += proseMs;
+  }
+  return out;
+}
+
+function measureLoad(raw: string, warmBefore?: Transcript) {
+  clearProseState();
+  const t0 = now();
+  const snap = parseSessionSnapshot(raw)!;
+  const t1 = now();
+  const fresh = new Transcript();
+  fresh.load(snap.messages, false);
+  const t2 = now();
+  if (warmBefore) fresh.adopt(warmBefore.rows());
+  const t3 = now();
+  const stable = stableDisplayRows();
+  const expandTiming = { build: 0, stable: 0, prose: 0 };
+  const rendered = expandForChat(fresh.rows(), false, stable, expandTiming);
+  const t4 = now();
+  return { parse: t1 - t0, transcript: t2 - t1, adopt: t3 - t2, projection: t4 - t3, projectionBuild: expandTiming.build, projectionStable: expandTiming.stable, projectionProse: expandTiming.prose, total: t4 - t0, rows: fresh.rows().length, chatRows: rendered.length };
+}
+
+async function measureStream(messages: AgentMessage[]) {
+  clearPacers();
+  clearVeils();
+  const transcript = new Transcript();
+  transcript.load(messages, false);
+  const stable = stableDisplayRows();
+  expandForChat(transcript.rows(), false, stable);
+
+  const update = (assistantMessageEvent: object) => transcript.apply({ type: "message_update", assistantMessageEvent } as never);
+  transcript.apply({ type: "message_start", message: { role: "user", content: "stream benchmark", timestamp: 1_700_000_500_000 } as AgentMessage });
+  transcript.apply({ type: "message_start", message: { role: "assistant", content: [], stopReason: "pending", timestamp: 1_700_000_500_100 } as unknown as AgentMessage });
+  update({ type: "text_start", contentIndex: 0 });
+
+  const applyTimes: number[] = [];
+  const frameTimes: number[] = [];
+  const expandTiming = { build: 0, stable: 0, prose: 0 };
+  let streamed = "";
+  for (let i = 0; i < 300; i++) {
+    const delta = `${i % 10 === 9 ? "\n\n" : "word" + (i % 7) + " "}`;
+    streamed += delta;
+    let at = now();
+    update({ type: "text_delta", contentIndex: 0, delta });
+    applyTimes.push(now() - at);
+    at = now();
+    expandForChat(transcript.rows(), true, stable, expandTiming);
+    frameTimes.push(now() - at);
+    if (i % 24 === 23) await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  return { apply: stats(applyTimes), frame: stats(frameTimes), expand: { build: fmt(expandTiming.build), stable: fmt(expandTiming.stable), prose: fmt(expandTiming.prose) }, totalFrameMs: fmt(frameTimes.reduce((a, b) => a + b, 0)), over8: frameTimes.filter((x) => x > 8).length, over16: frameTimes.filter((x) => x > 16).length, chars: streamed.length };
+}
+
+test("end-to-end performance benchmark: large history and streaming", async () => {
+  const messages = heavyHistory(300);
+  const raw = piJsonl(messages);
+  const cold = [] as ReturnType<typeof measureLoad>[];
+  for (let i = 0; i < 5; i++) cold.push(measureLoad(piJsonl(heavyHistory(300, `cold-${i}`))));
+  const seed = new Transcript();
+  seed.load(parseSessionSnapshot(raw)!.messages, false);
+  const warm = Array.from({ length: 5 }, () => measureLoad(raw, seed));
+  const warmRepeat = warm.slice(1);
+  const streamRuns = [] as Awaited<ReturnType<typeof measureStream>>[];
+  for (let i = 0; i < 3; i++) streamRuns.push(await measureStream(messages));
+  const result = {
+    records: messages.length,
+    jsonlBytes: raw.length,
+    cold: {
+      parse: stats(cold.map((x) => x.parse)),
+      transcript: stats(cold.map((x) => x.transcript)),
+      projection: stats(cold.map((x) => x.projection)),
+      projectionBuild: stats(cold.map((x) => x.projectionBuild)),
+      projectionStable: stats(cold.map((x) => x.projectionStable)),
+      projectionProse: stats(cold.map((x) => x.projectionProse)),
+      total: stats(cold.map((x) => x.total)),
+      rows: cold[0].rows,
+      chatRows: cold[0].chatRows,
+    },
+    warmSwitch: {
+      first: { projection: fmt(warm[0].projection), total: fmt(warm[0].total) },
+      parse: stats(warmRepeat.map((x) => x.parse)),
+      transcript: stats(warmRepeat.map((x) => x.transcript)),
+      adopt: stats(warmRepeat.map((x) => x.adopt)),
+      projection: stats(warmRepeat.map((x) => x.projection)),
+      projectionBuild: stats(warmRepeat.map((x) => x.projectionBuild)),
+      projectionStable: stats(warmRepeat.map((x) => x.projectionStable)),
+      projectionProse: stats(warmRepeat.map((x) => x.projectionProse)),
+      total: stats(warmRepeat.map((x) => x.total)),
+    },
+    stream: {
+      records: messages.length,
+      apply: stats(streamRuns.flatMap((x) => x.apply ? [x.apply.median] : [])),
+      frameMedianAcrossRuns: stats(streamRuns.map((x) => x.frame.median)),
+      frameP95AcrossRuns: stats(streamRuns.map((x) => x.frame.p95)),
+      frameMaxAcrossRuns: stats(streamRuns.map((x) => x.frame.max)),
+      over8Frames: streamRuns.map((x) => x.over8),
+      over16Frames: streamRuns.map((x) => x.over16),
+      detail: streamRuns[0],
+    },
+  };
+  expect(cold[0].rows).toBe(1800);
+  expect(cold[0].chatRows).toBe(2100);
+  expect(streamRuns[0].chars).toBe(1680);
+  console.log(`PERF ${JSON.stringify(result)}`);
+});

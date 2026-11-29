@@ -113,7 +113,7 @@ test("a message Pip's engine holds reads as sent: full ink, no queue seat, and t
   });
   await app.waitFor("text:What are we building?");
   await app.press("id:sidebar-pip");
-  await app.waitFor("text:Hey, what's up?");
+  await app.waitFor("text:Hey, I'm Pip.");
 
   // A long reply keeps the run live (~28s at pace 150) and rides the prompt to
   // the reading horizon — the posture the second send lands in.

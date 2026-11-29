@@ -221,6 +221,8 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
     let sessionId = (sessionFile && sessionIds.get(sessionFile)) || `session-${++sessionSeq}`;
     if (sessionFile) sessionIds.set(sessionFile, sessionId);
     let isStreaming = false;
+    /** The in-flight merged ACP assistant snapshot `get_messages` exposes while its bridge is mid-turn. */
+    let pendingAssistant: AgentMessage | undefined;
     /** Calls made so far: each has an id of its own, as an engine's do. */
     let calls = 0;
     const queued = { steering: [] as { text: string; images?: ImageContent[] }[], followUp: [] as { text: string; images?: ImageContent[] }[] };
@@ -545,40 +547,54 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
             ];
       const base = { role: "assistant", provider: "anthropic", model: "claude-sonnet-4-5", usage, timestamp: Date.now() };
       const content: Record<string, unknown>[] = plain ? [] : [{ type: "thinking", thinking }];
+      const remember = (message: AgentMessage) => {
+        messages = [...messages, message];
+        if (sessionFile) sessionMessages.set(sessionFile, messages);
+      };
+      const snapshotPending = () => {
+        pendingAssistant = { ...base, turnStart: true, content: content.map((block) => ({ ...block })), stopReason: "pending" } as unknown as AgentMessage;
+      };
       await step({ type: "agent_start" });
       await step({ type: "turn_start" });
       await step({ type: "message_start", message: user });
       await step({ type: "message_end", message: user });
-      await step({ type: "message_start", message: { ...base, content: [], stopReason: "pending" } });
+      remember(user);
+      snapshotPending();
+      await step({ type: "message_start", message: { ...base, turnStart: true, content: [], stopReason: "pending" } });
       if (!plain) {
         await update({ type: "thinking_start", contentIndex: 0 });
         await update({ type: "thinking_delta", contentIndex: 0, delta: thinking });
         await update({ type: "thinking_end", contentIndex: 0, content: thinking });
+        snapshotPending();
       }
       for (const tool of tools) {
         const at = content.length;
         const toolCall = { type: "toolCall", id: tool.id, name: tool.name, arguments: tool.args };
         content.push(toolCall);
+        snapshotPending();
         await update({ type: "toolcall_start", contentIndex: at, id: tool.id, toolName: tool.name });
         await update({ type: "toolcall_end", contentIndex: at, toolCall });
         await step({ type: "tool_execution_start", toolCallId: tool.id, toolName: tool.name, args: tool.args });
         const result = { role: "toolResult", toolCallId: tool.id, toolName: tool.name, content: [{ type: "text", text: tool.out }], isError: false, timestamp: Date.now() };
         await step({ type: "tool_execution_end", toolCallId: tool.id, toolName: tool.name, result: { content: result.content }, isError: false, durationMs: 40 });
         await step({ type: "message_end", message: result });
+        remember(result as unknown as AgentMessage);
       }
       const at = content.length;
       content.push({ type: "text", text });
+      snapshotPending();
       await update({ type: "text_start", contentIndex: at });
       const chunks = prompt.includes("whole") ? [text] : (text.match(/[\s\S]{1,24}/g) ?? []);
       for (const piece of chunks) await update({ type: "text_delta", contentIndex: at, delta: piece });
       await update({ type: "text_end", contentIndex: at, content: text });
-      const done = { ...base, content, stopReason: "stop" } as unknown as AgentMessage;
+      const done = { ...base, turnStart: true, content, stopReason: "stop" } as unknown as AgentMessage;
       await step({ type: "message_end", message: done });
+      remember(done);
+      pendingAssistant = undefined;
       // "split" settles the turn a beat after the text: the fold and the
       // final flip land on a different frame than the last delta.
       if (prompt.includes("split")) await later(400);
       await step({ type: "turn_end" });
-      if (!aborted) messages = [...messages, user, done];
       isStreaming = false;
       emit({ type: "agent_end", willRetry: false });
       emit({ type: "agent_settled", aborted });
@@ -965,7 +981,10 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
         case "get_messages": {
           // The fake Pi's compactions retain no older messages in model context.
           const boundary = agentId === "pi" ? messages.findLastIndex(m => m.role === "compactionSummary") : -1;
-          return { messages: boundary < 0 ? messages : messages.slice(boundary) };
+          const visible = boundary < 0 ? messages : messages.slice(boundary);
+          // External bridges expose the in-flight merged turn as a trailing
+          // pending assistant snapshot; it is not part of settled history.
+          return { messages: pendingAssistant ? [...visible, pendingAssistant] : visible };
         }
         case "get_available_models":
           return { models: modelsForAgent(agentId, custom) };
@@ -1019,6 +1038,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
           // no drain; the messages wait in memory for the next run's end, unless
           // someone takes them back out (`clear_queue`).
           aborted = isStreaming;
+          pendingAssistant = undefined;
           return undefined;
         case "abort_retry":
           cancelRetry?.();
@@ -1032,6 +1052,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
         }
         case "new_session":
           messages = [];
+          pendingAssistant = undefined;
           queued.steering.length = 0;
           queued.followUp.length = 0;
           sessionFile = undefined;
@@ -1041,6 +1062,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
           currentThinking = engineThinking;
           return { cancelled: false };
         case "switch_session": {
+          pendingAssistant = undefined;
           queued.steering.length = 0;
           queued.followUp.length = 0;
           sessionFile = String(command.sessionPath);
@@ -1182,6 +1204,8 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
     custom?: CustomAgentConfig;
     pendingQueue?: { steering: string[]; followUp: string[] };
     pendingDialogs?: Map<string, Record<string, unknown>>;
+    liveReplay?: string[];
+    liveReplayActive?: boolean;
     /** Held in the registry but never pushed at connect: `list`/`startSession` still see it. */
     unannounced?: boolean;
   }
@@ -1287,6 +1311,16 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
           }
           pushDaemon(s);
         }
+        if (record?.type === "agent_start") {
+          s.liveReplay = [];
+          s.liveReplayActive = true;
+        }
+        if (record?.type === "agent_settled") {
+          s.liveReplay = [];
+          s.liveReplayActive = false;
+        } else if (s.liveReplayActive && !s.viewers && record?.type && record.type !== "response") {
+          s.liveReplay = [...(s.liveReplay ?? []), line];
+        }
         for (const h of s.viewers?.out ?? []) h(`${line}\n`);
       }
     });
@@ -1298,6 +1332,8 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
       s.loaded = false;
       s.pendingQueue = { steering: [], followUp: [] };
       s.pendingDialogs?.clear();
+      s.liveReplay = [];
+      s.liveReplayActive = false;
       if (s.status === "working" || s.status === "blocked") s.status = "failed";
       if (!s.viewers && s.status === "idle") reapEmptyFakeDraft(s);
       if (daemonSessions.has(s.id)) pushDaemon(s);
@@ -1528,9 +1564,11 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
                 replayed = true;
                 const pq = s.pendingQueue;
                 const dialogs = s.pendingDialogs ? [...s.pendingDialogs.values()] : [];
-                if ((pq && (pq.steering.length > 0 || pq.followUp.length > 0)) || dialogs.length > 0) {
+                const live = s.liveReplayActive ? [...(s.liveReplay ?? [])] : [];
+                if (live.length || (pq && (pq.steering.length > 0 || pq.followUp.length > 0)) || dialogs.length > 0) {
                   queueMicrotask(() => {
                     if (ended) return;
+                    for (const line of live) h(`${line}\n`);
                     if (pq && (pq.steering.length > 0 || pq.followUp.length > 0)) {
                       h(`${JSON.stringify({ type: "queue_update", steering: pq.steering, followUp: pq.followUp })}\n`);
                     }
@@ -1597,11 +1635,12 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
             pushDaemon(s);
           }
         },
-        async updatePersona(sessionId: string, update: { name?: string; avatar?: string | null }) {
+        async updatePersona(sessionId: string, update: { name?: string; avatar?: string | null; coat?: import("../mascot/geometry").CoatId | null }) {
           const s = daemonSessions.get(sessionId);
           if (!s?.persona) throw new Error("no such personal agent");
           if (update.name?.trim()) s.title = update.name.trim();
           if (update.avatar !== undefined) s.avatar = update.avatar || undefined;
+          if (update.coat !== undefined) s.coat = update.coat || undefined;
           pushDaemon(s);
           return daemonInfo(s);
         },
@@ -1626,7 +1665,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
             id: `s_fake_${++daemonSeq}`,
             title: input.title || (input.persona ? (legacy ? "Pip" : input.personaName || held?.title || "Pip") : "New session"),
             ...(input.title || input.persona ? { titleLocked: true } : {}),
-            ...(input.persona ? { persona: true, ...(legacy ? {} : { personaId }) } : {}),
+            ...(input.persona ? { persona: true, ...(legacy ? {} : { personaId }), ...(input.personaCoat || held?.coat ? { coat: input.personaCoat ?? held?.coat } : {}), ...(input.personaDescription || held?.description ? { description: input.personaDescription ?? held?.description } : {}) } : {}),
             cwd: wt?.path ?? cwd,
             agentId: input.agentId,
             agentName: agentNameOf(input.agentId),

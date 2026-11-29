@@ -1,24 +1,28 @@
 import { cleanup, createAnimatedValue, effect, keymap, Overlay, platform, reduceMotion, signal, Text, token, View } from "nsh";
 import type { InputRef } from "nsh";
-import { AlertDialog, Button as BaseButton, Input } from "nsh/base";
+import { AlertDialog, Button as BaseButton, Input, Popover } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 import { tr } from "../lib/i18n";
+import { COAT_IDS, COATS } from "../mascot/geometry";
+import { Pip } from "../mascot/Pip";
 import { topBarHeight } from "../lib/layout";
 import {
   activePersonaSession,
   deletePersonalAgent,
+  personaCoatOf,
   newPersonaConversation,
   openLocalFile,
   renamePersonalAgent,
   resetPersonalAgentAvatar,
   setPersonalAgentAvatar,
+  setPersonalAgentCoat,
   toast,
   wallpaper,
 } from "../store/app";
 import { backend } from "../store/backend";
 import { Icon } from "../ui/Icon";
-import { EASING } from "../ui/motion";
-import { FOCUS_RING, GLASS_REGULAR, PRESS } from "../ui/styles";
+import { EASING, popupHiddenStyle, popupLeavingStyle, popupStyle } from "../ui/motion";
+import { FOCUS_RING, GLASS_REGULAR, POPUP, PRESS } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { uiHeight, uiRowHeight, uiType } from "../ui/typography";
 import { PersonaAvatar } from "./PersonaAvatar";
@@ -129,6 +133,7 @@ export function PersonaHeader(props: { reading?: boolean }) {
   const inputRef = signal<InputRef | undefined>(undefined);
   const hovered = signal(false);
   const menuOpen = signal(false);
+  const avatarOpen = signal(false);
   const hoverAmount = createAnimatedValue(0);
   const persona = () => activePersonaSession();
   const title = () => persona()?.title || "Pip";
@@ -172,6 +177,7 @@ export function PersonaHeader(props: { reading?: boolean }) {
   const chooseAvatar = async () => {
     const id = persona()?.id;
     if (!id) return;
+    avatarOpen.set(false);
     try {
       const picked = backend().pickImage
         ? await backend().pickImage!(tr("Choose avatar", "选择头像"))
@@ -190,7 +196,7 @@ export function PersonaHeader(props: { reading?: boolean }) {
     const deletable = personaId !== "default";
     return [
       { label: tr("Rename…", "重命名…"), onSelect: beginEdit },
-      { label: tr("Change Avatar…", "更换头像…"), onSelect: () => void chooseAvatar() },
+      { label: tr("Change Avatar…", "更换头像…"), onSelect: () => avatarOpen.set(true) },
       { label: tr("Reset Avatar", "恢复默认头像"), disabled: !current.avatar, onSelect: () => void resetPersonalAgentAvatar(current.id) },
       { type: "separator" },
       { label: tr("Open PERSONA.md", "打开 PERSONA.md"), onSelect: () => void openLocalFile(`${dir}/PERSONA.md`) },
@@ -219,9 +225,16 @@ export function PersonaHeader(props: { reading?: boolean }) {
     );
   };
 
-  const active = () => hovered() || editing() || menuOpen();
+  const active = () => hovered() || editing() || menuOpen() || avatarOpen();
   const mascot = () => !persona()?.avatar;
   const playful = () => hovered() && mascot();
+  const coat = () => personaCoatOf(persona());
+  const chooseCoat = (next: (typeof COAT_IDS)[number]) => {
+    const current = persona();
+    if (!current) return;
+    avatarOpen.set(false);
+    if (current.coat || coat() !== next) void setPersonalAgentCoat(current.id, next);
+  };
   const avatarLift = hoverAmount.interpolate({ inputRange: [0, 1], outputRange: [0, -1.5] });
   const avatarScale = hoverAmount.interpolate({ inputRange: [0, 1], outputRange: [1, 1.045] });
   const badgeHeight = () => AVATAR_SIZE - NAMEPLATE_OVERLAP + uiRowHeight(28);
@@ -275,32 +288,96 @@ export function PersonaHeader(props: { reading?: boolean }) {
             onMouseEnter={() => driveHover(true)}
             onMouseLeave={() => driveHover(false)}
           >
-            <BaseButton
-              testID="persona-avatar-button"
-              onPress={() => void chooseAvatar()}
-              accessibilityLabel={tr("Change avatar", "更换头像")}
-              tooltip={tip(tr("Change avatar", "更换头像"))}
-              hitSlop={4}
-              class={`size-12 items-center justify-center rounded-full ${PRESS} ${FOCUS_RING}`}
-              style={{ transform: [{ translateY: avatarLift }, { scale: avatarScale }] }}
+            <Popover
+              open={avatarOpen()}
+              onOpenChange={(e) => avatarOpen.set(e.open)}
+              placement="bottom"
+              align="center"
+              offset={22}
+              margin={12}
+              closeOnEscape
+              closeOnPressOutside
+              popupClass={`${POPUP}`}
+              popupStyle={popupStyle("bottom", "center")}
+              popupStartingStyle={popupHiddenStyle("bottom", "center")}
+              popupEndingStyle={popupLeavingStyle("bottom", "center")}
+              trigger={
+                <BaseButton
+                  testID="persona-avatar-button"
+                  accessibilityLabel={tr("Change avatar", "更换头像")}
+                  tooltip={tip(tr("Change avatar", "更换头像"))}
+                  hitSlop={4}
+                  class={`size-12 items-center justify-center rounded-full ${PRESS} ${FOCUS_RING}`}
+                  style={{ transform: [{ translateY: avatarLift }, { scale: avatarScale }] }}
+                >
+                  <View class="size-12 overflow-hidden rounded-full border-[0.5px] border-hairline bg-card shadow-raised">
+                    <PersonaAvatar
+                      avatar={() => persona()?.avatar}
+                      coat={coat}
+                      size={34}
+                      mood={playful() ? "happy" : "idle"}
+                      still={!playful()}
+                      testID="persona-header-avatar"
+                    />
+                  </View>
+                  <View
+                    testID="persona-avatar-edit-hint"
+                    class="pointer-events-none absolute -right-0.5 -top-0.5 size-4 items-center justify-center rounded-full border-[0.5px] border-hairline bg-popover shadow-raised"
+                    style={{ opacity: hoverAmount }}
+                  >
+                    <Icon name="image" size={9} tone="muted-foreground" />
+                  </View>
+                </BaseButton>
+              }
             >
-              <View class="size-12 overflow-hidden rounded-full border-[0.5px] border-hairline bg-card shadow-raised">
-                <PersonaAvatar
-                  avatar={() => persona()?.avatar}
-                  size={34}
-                  mood={playful() ? "happy" : "idle"}
-                  still={!playful()}
-                  testID="persona-header-avatar"
-                />
+              <View testID="persona-avatar-picker" class="w-68 gap-2 p-2">
+                <View class="flex-row flex-wrap justify-center gap-1">
+                  {COAT_IDS.map((id) => {
+                    const selected = () => coat() === id;
+                    const label = () => tr(COATS[id].name.en, COATS[id].name.zh);
+                    return (
+                      <BaseButton
+                        testID={`persona-coat-${id}`}
+                        role="radio"
+                        selected={selected()}
+                        accessibilityLabel={label()}
+                        tooltip={tip(label())}
+                        onPress={() => chooseCoat(id)}
+                        class={`size-11 items-center justify-center rounded-xl corner-squircle border ${PRESS} ${FOCUS_RING} ${
+                          selected() ? "border-hairline-hover bg-accent" : "border-transparent hover:bg-accent"
+                        }`}
+                      >
+                        <Pip size={30} coat={id} mood={selected() ? "happy" : "idle"} still={!selected()} />
+                      </BaseButton>
+                    );
+                  })}
+                </View>
+                <View class="h-px bg-border" />
+                <View class="flex-row items-center justify-center gap-1.5 pb-0.5">
+                  <BaseButton
+                    testID="persona-avatar-choose-image"
+                    onPress={() => void chooseAvatar()}
+                    class={`${uiHeight(28)} flex-row items-center gap-1.5 rounded-full px-3 ${PRESS} ${FOCUS_RING} hover:bg-accent active:bg-accent`}
+                  >
+                    <Icon name="image" size={12} tone="muted-foreground" />
+                    <Text class={`${uiType("sm")} text-foreground`}>{tr("Choose Image…", "选择图片…")}</Text>
+                  </BaseButton>
+                  <If when={Boolean(persona()?.avatar)}>
+                    <BaseButton
+                      testID="persona-avatar-reset"
+                      onPress={() => {
+                        const current = persona();
+                        avatarOpen.set(false);
+                        if (current) void resetPersonalAgentAvatar(current.id);
+                      }}
+                      class={`${uiHeight(28)} items-center rounded-full px-3 ${PRESS} ${FOCUS_RING} hover:bg-accent active:bg-accent`}
+                    >
+                      <Text class={`${uiType("sm")} text-muted-foreground`}>{tr("Reset", "恢复默认")}</Text>
+                    </BaseButton>
+                  </If>
+                </View>
               </View>
-              <View
-                testID="persona-avatar-edit-hint"
-                class="pointer-events-none absolute -right-0.5 -top-0.5 size-4 items-center justify-center rounded-full border-[0.5px] border-hairline bg-popover shadow-raised"
-                style={{ opacity: hoverAmount }}
-              >
-                <Icon name="image" size={9} tone="muted-foreground" />
-              </View>
-            </BaseButton>
+            </Popover>
             <View
               testID="persona-header-capsule"
               class={`pointer-events-auto -mt-2 ${uiHeight(28)} min-w-20 max-w-60 flex-row items-center px-1 ${capsuleSurface(active())}`}

@@ -190,6 +190,11 @@ multi-agent orchestration, and settings.
 - `nsh check .` — typecheck (TypeScript 7 native compiler)
 - `nsh test App.test.tsx` / `nsh test pi/pi.test.ts` — headless UI and unit
   tests (the app runs on a scripted Pi, `dev/fake-pi.ts`, via `Harness.tsx`)
+- `nsh test perf/Perf.test.ts` — synthetic 1500-record end-to-end chat
+  benchmark: JSONL parse, transcript rebuild, display projection, Markdown
+  projection, warm switching, and 300 streamed deltas (median/p95 output)
+- `nsh test perf/PerfUi.test.tsx` — 120-session multi-workspace sidebar boot
+  and switching benchmark (comparative harness timings, noisy in absolute terms)
 - `nsh test Sidebar.test.tsx` — the sidebar frame by frame through session
   switches, on a manual clock with slow agent starts (`harness.startDelay`);
   `open` and `press` run the clock ~400ms themselves, so delays must exceed that

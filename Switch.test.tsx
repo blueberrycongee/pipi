@@ -529,6 +529,48 @@ test("background-completed session invalidates stale visited cache and lands set
   expect(seen.every((f) => f.hasRefactor && f.hasFinal)).toBe(true);
 }, 120000);
 
+test("returning to a background stream replays detached deltas without a gap or flash", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+    storage: {
+      "harness.scenario": "stream",
+      "harness.startDelay": "200",
+      "harness.distinct": "1",
+    },
+  });
+  const firstStep = "I'll start by looking at how the project is laid out.";
+  const streamText = () => app.texts().filter((t) => t.includes("I'll start")).sort((a, b) => b.length - a.length)[0] ?? "";
+
+  await app.waitFor("text:What are we building?");
+  await app.press(row(REFACTOR));
+  await app.waitUntil(() => shows(app, REFACTOR));
+  await app.type("label:Message", "please do this in steps");
+  await app.submit("label:Message");
+  await app.waitUntil(() => streamText().length >= 12, { timeout: 8000 });
+  expect(firstStep.startsWith(streamText())).toBe(true);
+
+  await app.press(row(NOTES));
+  await app.waitUntil(() => shows(app, NOTES));
+  await app.wait(600);
+
+  await app.press(row(REFACTOR));
+  const bad: string[] = [];
+  let sawCatchUp = false;
+  for (let elapsed = 0; elapsed < 3600; elapsed += 16) {
+    const visible = streamText();
+    if (visible && !firstStep.startsWith(visible)) bad.push(`gap in streamed text at ${elapsed}ms: ${JSON.stringify(visible)}`);
+    if (app.texts().includes("What are we building?")) bad.push(`welcome flash at ${elapsed}ms`);
+    if (visible.length >= firstStep.length / 2) sawCatchUp = true;
+    await app.wait(16);
+  }
+  expect(sawCatchUp).toBe(true);
+  expect(bad).toEqual([]);
+}, 120000);
+
 test("live streaming re-attach recovers #live mid-message, settles catch-up veils, and aligns snapshot leaf/turnMs", async () => {
   // 1) Transcript `#update` mid-stream `#live` recovery (when Pi `get_entries` omits in-flight assistant message).
   const t = new Transcript();

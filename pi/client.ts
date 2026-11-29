@@ -47,6 +47,8 @@ export class PiError extends Error {
 export interface ClientHandlers {
   /** A session event. */
   onEvent(event: SessionEvent): void;
+  /** A command response, before any records that follow it in the same stdout chunk. */
+  onResponse?(record: ResponseRecord): void;
   /** An extension asks for interaction; dialogs are answered with `respond`. */
   onUiRequest(request: ExtensionUiRequest): void;
   /** The process ended, with the last of its stderr. */
@@ -78,8 +80,10 @@ export class PiClient {
         console.warn("pi: unparseable record", line.slice(0, 200));
         return;
       }
-      if (record.type === "response") this.#settle(record as ResponseRecord);
-      else if (record.type === "extension_ui_request") handlers.onUiRequest(record as ExtensionUiRequest);
+      if (record.type === "response") {
+        handlers.onResponse?.(record as ResponseRecord);
+        this.#settle(record as ResponseRecord);
+      } else if (record.type === "extension_ui_request") handlers.onUiRequest(record as ExtensionUiRequest);
       else if (record.type) handlers.onEvent(record as SessionEvent);
     });
     transport.onStdout((chunk) => lines.push(chunk));

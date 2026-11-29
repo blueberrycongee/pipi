@@ -32,7 +32,7 @@ for (const colorScheme of ["light", "dark"] as const) {
     });
     await app.waitFor("id:sidebar-pip");
     await app.press("id:sidebar-pip");
-    await app.waitFor("text:Hey, what's up?");
+    await app.waitFor("text:Hey, I'm Pip.");
     await app.type("label:Message", "make a plan in steps");
     await app.submit("label:Message");
     await app.waitFor("id:pip-typing-bubble");
@@ -80,7 +80,7 @@ test("Pip typing dots animate inside a fixed bubble, and Reduced Motion holds th
   const send = async (app: App) => {
     await app.waitFor("id:sidebar-pip");
     await app.press("id:sidebar-pip");
-    await app.waitFor("text:Hey, what's up?");
+    await app.waitFor("text:Hey, I'm Pip.");
     await app.type("label:Message", "hello Pip");
     await app.submit("label:Message");
   };

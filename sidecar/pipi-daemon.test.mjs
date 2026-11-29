@@ -1919,8 +1919,10 @@ test("multiple personal agents keep isolated folders, identities, avatars and de
   const homeDir = path.join(tmp, "home");
   const mockBin = writeMockAgent(tmp);
   const ctrl = await openControl(homeDir, { HOME: tmp });
+  let after;
   t.after(() => {
     ctrl.client.close();
+    after?.client.close();
     try {
       process.kill(JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid, "SIGTERM");
     } catch {}
@@ -1935,7 +1937,7 @@ test("multiple personal agents keep isolated folders, identities, avatars and de
 
   // Each custom persona is its own singleton, in its own private folder, with its own files.
   const { session: nova } = await ctrl.call("start_session", {
-    input: { persona: true, personaId: "nova", personaName: "Nova", personaDescription: "A careful researcher.", agentId: "pi" },
+    input: { persona: true, personaId: "nova", personaName: "Nova", personaDescription: "A careful researcher.", personaCoat: "shiba", agentId: "pi" },
   });
   const { session: orbit } = await ctrl.call("start_session", {
     input: { persona: true, personaId: "orbit", personaName: "Orbit", personaDescription: "A fast implementer.", agentId: "pi" },
@@ -1943,6 +1945,8 @@ test("multiple personal agents keep isolated folders, identities, avatars and de
   const novaDir = path.join(homeDir, "personas", "nova");
   const orbitDir = path.join(homeDir, "personas", "orbit");
   assert.equal(nova.cwd, novaDir);
+  assert.equal(nova.coat, "shiba");
+  assert.equal(nova.description, "A careful researcher.");
   assert.equal(orbit.cwd, orbitDir);
   assert.notEqual(nova.id, orbit.id);
   if (process.platform !== "win32") {
@@ -1974,6 +1978,12 @@ test("multiple personal agents keep isolated folders, identities, avatars and de
   await ctrl.waitUntil(() => fs.readFileSync(path.join(homeDir, "sessions.jsonl"), "utf8").includes('"title":"Nebula"'));
   const registry = fs.readFileSync(path.join(homeDir, "sessions.jsonl"), "utf8");
   assert.ok(registry.includes('"personaId":"nova"'));
+  assert.ok(registry.includes('"coat":"shiba"'));
+
+  // Coat changes are registry state; a restart hands the same visual identity back.
+  const coated = await ctrl.call("persona_update", { sessionId: nova.id, coat: "calico" });
+  assert.equal(coated.session.coat, "calico");
+  await ctrl.waitUntil(() => fs.readFileSync(path.join(homeDir, "sessions.jsonl"), "utf8").includes('"coat":"calico"'));
 
   // Avatar files are copied into the persona's folder (so the source can disappear), kept private, and reset cleanly.
   const source = path.join(tmp, "source-avatar.png");
@@ -1999,9 +2009,26 @@ test("multiple personal agents keep isolated folders, identities, avatars and de
   assert.ok(fs.existsSync(novaDir), "another persona's folder is untouched");
   assert.ok(fs.existsSync(path.join(homeDir, "persona")), "the legacy Pip folder is untouched");
 
+  const inst = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8"));
+  ctrl.client.close();
+  process.kill(inst.pid, "SIGTERM");
+  await new Promise((resolve) => {
+    const poll = setInterval(() => {
+      try {
+        process.kill(inst.pid, 0);
+      } catch {
+        clearInterval(poll);
+        resolve();
+      }
+    }, 25);
+  });
+  after = await openControl(homeDir, { HOME: tmp });
+  assert.equal(after.sessions.get(nova.id)?.coat, "calico");
+  assert.equal(after.sessions.get(nova.id)?.description, "A careful researcher.");
+
   // Personas never become workspaces, however many of them exist.
-  await ctrl.call("workspaces", { paths: [tmp] });
-  const listed = await ctrl.call("list");
+  await after.call("workspaces", { paths: [tmp] });
+  const listed = await after.call("list");
   assert.ok(listed.sessions.filter((session) => session.persona).length >= 2);
 });
 

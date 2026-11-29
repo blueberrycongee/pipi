@@ -2,7 +2,7 @@ import { platform, Text, View } from "nsh";
 import type { JSX, MouseEvent, PressEvent } from "nsh";
 import { tr } from "../lib/i18n";
 import type { DaemonSession } from "../pi/daemon";
-import { currentDaemonId, currentView, ensurePersonalAgent, isRunning, pendingSession, personalAgents } from "../store/app";
+import { currentDaemonId, currentView, ensurePersonalAgent, isRunning, pendingSession, personaCoatOf, personalAgents } from "../store/app";
 import { openDaemonSessionTab } from "../store/tabs";
 import { IconButton } from "../ui/Button";
 import { uiHeight, uiType } from "../ui/typography";
@@ -21,6 +21,7 @@ type PersonaListEntry = {
   status?: DaemonSession["status"];
   unread?: boolean;
   avatar?: string;
+  coat?: string;
 };
 
 /** The default Pip exists even before its daemon session has ever been started. */
@@ -64,7 +65,7 @@ function PersonaRowItem(props: { persona: PersonaListEntry; trailing?: JSX.Eleme
         }`}
       >
         <View class="size-5 shrink-0 items-center justify-center overflow-hidden rounded-full">
-          <PersonaAvatar avatar={() => persona().avatar} size={16} mood={working() ? "work" : "idle"} still={!working()} />
+          <PersonaAvatar avatar={() => persona().avatar} coat={() => personaCoatOf(persona())} size={16} mood={working() ? "work" : "idle"} still={!working()} />
         </View>
         <Text class={`min-w-0 flex-1 truncate ${uiType("base")} text-sidebar-foreground ${selected() ? "font-medium" : ""}`}>{title()}</Text>
         <View testID={persona().personaId === "default" ? "sidebar-pip-unread" : undefined} class={`size-1.5 rounded-full bg-brand ${unread() ? "" : "opacity-0"}`} />

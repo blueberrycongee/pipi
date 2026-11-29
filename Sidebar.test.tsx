@@ -767,7 +767,7 @@ test("Pip's delegated sessions stand beside user sessions in both groups while c
   await app.press("id:sidebar-recents >> text:Refactor the transcript reducer");
   await app.waitFor("text:Here is the plan.");
   await app.press("id:sidebar-pip");
-  await app.waitFor("text:Hey, what's up?");
+  await app.waitFor("text:Hey, I'm Pip.");
   for (const group of ["sidebar-workspaces", "sidebar-recents"]) {
     expect(app.count(`id:${group} >> text:Pip delegated job`)).toBe(1);
     expect(app.count(`id:${group} >> text:Pip`)).toBe(0);

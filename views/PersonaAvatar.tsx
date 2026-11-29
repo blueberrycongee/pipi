@@ -1,6 +1,6 @@
 import { effect, Image, signal, untracked, View } from "nsh";
 import { tr } from "../lib/i18n";
-import type { Mood } from "../mascot/geometry";
+import type { CoatId, Mood } from "../mascot/geometry";
 import { Pip } from "../mascot/Pip";
 
 /**
@@ -13,10 +13,13 @@ export function PersonaAvatar(props: {
   size: number;
   mood?: Mood;
   still?: boolean;
+  /** The persona's saved or resolved mascot coat; omitted means the app-wide Pip coat. */
+  coat?: CoatId | (() => CoatId | undefined);
   accessibilityLabel?: string;
   testID?: string;
 }) {
   const avatar = () => (typeof props.avatar === "function" ? props.avatar() : props.avatar);
+  const coat = () => (typeof props.coat === "function" ? props.coat() : props.coat);
   const failed = signal(false);
   let seen = untracked(avatar);
   effect(() => {
@@ -31,7 +34,7 @@ export function PersonaAvatar(props: {
       when={custom()}
       else={
         <View testID={props.testID} class="size-full items-center justify-center">
-          <Pip size={props.size} mood={props.mood ?? "idle"} still={props.still ?? true} />
+          <Pip size={props.size} mood={props.mood ?? "idle"} still={props.still ?? true} coat={coat()} />
         </View>
       }
     >

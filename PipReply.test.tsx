@@ -20,7 +20,7 @@ const openPipWithReply = async (app: Awaited<ReturnType<typeof launch>>) => {
   // Opening is asynchronous; a second press joins the in-flight persona start rather than duplicating it.
   await app.press("id:sidebar-pip");
   await app.press("id:sidebar-pip");
-  await app.waitFor("text:Hey, what's up?");
+  await app.waitFor("text:Hey, I'm Pip.");
   await app.type("label:Message", "first question");
   await app.submit("label:Message");
   await app.waitFor("text:Target answer.");

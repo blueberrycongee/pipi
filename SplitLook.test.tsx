@@ -1,5 +1,6 @@
 import * as fs from "fs/promises";
-import { open, test } from "nsh/test";
+import { expect, open, test } from "nsh/test";
+import type { App } from "nsh/test";
 
 // Visual verification for drag-to-split drop zones and live split chat on macOS:
 //
@@ -8,6 +9,23 @@ import { open, test } from "nsh/test";
 const REFACTOR = "Refactor the transcript reducer";
 const NOTES = "Release notes for 0.1";
 const row = (title: string) => `id:sidebar-recents >> text:${title}`;
+
+function expectSplitBelowTabBar(app: App) {
+  const bar = app.layout("id:tabbar");
+  const pane = app.layout("id:split-pane");
+  const sash = app.layout("id:split-resize-sash");
+  const hit = app.layout("id:split-resize-sash-hit");
+  expect(bar).toBeTruthy();
+  expect(pane).toBeTruthy();
+  expect(sash).toBeTruthy();
+  expect(hit).toBeTruthy();
+  const bottom = bar!.y + bar!.height;
+  for (const box of [pane!, sash!, hit!]) {
+    expect(box.y).toBeGreaterThanOrEqual(bottom - 0.5);
+    expect(box.y).toBeLessThanOrEqual(bottom + 0.5);
+  }
+  expect(hit!.height).toBeGreaterThan(100);
+}
 
 const launch = (colorScheme: "light" | "dark", extra: Record<string, string> = {}) =>
   open("./Harness.tsx", {
@@ -35,27 +53,24 @@ test("split drop zones and side-by-side chat screenshots", async () => {
   await dragShot.wait(220);
   await dragShot.screenshot(".nsh/shots/split-drop-zones.png");
 
-  // 2. Side-by-side live split chat (light).
-  const light = await launch("light");
-  await light.waitFor("text:What are we building?");
-  await light.press(row(REFACTOR));
-  await light.waitFor(`label:Conversation >> text:${REFACTOR}`);
-  await light.rightClick(row(NOTES));
-  await light.chooseMenuItem("Split Right");
-  await light.waitFor("id:split-pane");
-  await light.waitFor(`id:split-pane >> text:${NOTES}`);
-  await light.wait(220);
-  await light.screenshot(".nsh/shots/split-chat-light.png");
+  for (const colorScheme of ["light", "dark"] as const) {
+    for (const withWallpaper of [false, true]) {
+      const app = await launch(colorScheme, withWallpaper ? { "harness.wallpaper": "{}" } : {});
+      await app.waitFor("text:What are we building?");
+      await app.press(row(REFACTOR));
+      await app.waitFor(`label:Conversation >> text:${REFACTOR}`);
+      await app.rightClick(row(NOTES));
+      await app.chooseMenuItem("Split Right");
+      await app.waitFor("id:split-pane");
+      await app.waitFor(`id:split-pane >> text:${NOTES}`);
+      await app.wait(220);
+      expectSplitBelowTabBar(app);
+      await app.screenshot(`.nsh/shots/split-chat-${withWallpaper ? "wallpaper-" : ""}${colorScheme}.png`);
 
-  // 3. Side-by-side live split chat (dark).
-  const dark = await launch("dark");
-  await dark.waitFor("text:What are we building?");
-  await dark.press(row(REFACTOR));
-  await dark.waitFor(`label:Conversation >> text:${REFACTOR}`);
-  await dark.rightClick(row(NOTES));
-  await dark.chooseMenuItem("Split Right");
-  await dark.waitFor("id:split-pane");
-  await dark.waitFor(`id:split-pane >> text:${NOTES}`);
-  await dark.wait(220);
-  await dark.screenshot(".nsh/shots/split-chat-dark.png");
-});
+      await app.press("id:split-swap");
+      await app.waitFor("label:Left split pane");
+      expectSplitBelowTabBar(app);
+      await app.screenshot(`.nsh/shots/split-chat-${withWallpaper ? "wallpaper-" : ""}${colorScheme}-left.png`);
+    }
+  }
+}, 120000);

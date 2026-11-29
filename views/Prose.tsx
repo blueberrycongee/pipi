@@ -839,7 +839,57 @@ const pipBubbleEntries = new Map<string, PipBubbleEntry>();
 
 const proseEntries = new Map<string, ProseEntry>();
 
-/** Clears cached blocks, pacers and veils when switching sessions. */
+interface SettledMarkdownParse {
+  blocks: TextViewBlock[];
+  footnotes?: TextViewDocument["footnotes"];
+  shapes: string[];
+  footnotesShape?: string;
+  chars: number;
+}
+
+/**
+ * Settled Markdown parsing is pure: the same source always produces the same
+ * blocks. Keep a bounded LRU across conversation switches (whose row-scoped
+ * prose cache intentionally clears) so revisiting a large conversation does
+ * not parse every settled reply again. The cached blocks are treated as
+ * immutable, exactly as `TextView.parse` hands them out.
+ */
+const SETTLED_MARKDOWN_CACHE_ENTRIES = 800;
+const SETTLED_MARKDOWN_CACHE_CHARS = 1_000_000;
+const settledMarkdownParses = new Map<string, SettledMarkdownParse>();
+let settledMarkdownParseChars = 0;
+
+function parseSettledMarkdown(source: string): SettledMarkdownParse {
+  const hit = settledMarkdownParses.get(source);
+  if (hit) {
+    settledMarkdownParses.delete(source);
+    settledMarkdownParses.set(source, hit);
+    return hit;
+  }
+  const doc = TextView.parse(source, { streaming: false });
+  const entry: SettledMarkdownParse = {
+    blocks: doc.blocks,
+    ...(doc.footnotes ? { footnotes: doc.footnotes } : {}),
+    shapes: doc.blocks.map((block) => JSON.stringify(block)),
+    ...(doc.footnotes?.length ? { footnotesShape: JSON.stringify(doc.footnotes) } : {}),
+    chars: source.length,
+  };
+  settledMarkdownParses.set(source, entry);
+  settledMarkdownParseChars += source.length;
+  while (
+    settledMarkdownParses.size > SETTLED_MARKDOWN_CACHE_ENTRIES ||
+    (settledMarkdownParseChars > SETTLED_MARKDOWN_CACHE_CHARS && settledMarkdownParses.size > 1)
+  ) {
+    const oldest = settledMarkdownParses.keys().next().value;
+    if (oldest === undefined) break;
+    const gone = settledMarkdownParses.get(oldest);
+    settledMarkdownParses.delete(oldest);
+    settledMarkdownParseChars -= gone?.chars ?? 0;
+  }
+  return entry;
+}
+
+/** Clears row-scoped cached blocks, pacers and veils when switching sessions; the pure settled-Markdown parse cache intentionally survives. */
 export function clearProseState() {
   proseEntries.clear();
   pipBubbleEntries.clear();
@@ -1009,7 +1059,7 @@ export function pipBubbleRows(row: { id: string; text: string; pip?: PipRowSlot;
     return before.rows;
   }
 
-  const doc = TextView.parse(mendSettledStrongEmphasis(row.text), { streaming: false });
+  const doc = parseSettledMarkdown(mendSettledStrongEmphasis(row.text));
   const groups = groupPipMessageBlocks(doc.blocks, row.text.trim());
   const basePip: PipRowSlot = row.pip ?? { lead: true, tail: true, indent: true };
   const fullText = basePip.fullText || row.text;
@@ -1074,6 +1124,7 @@ export function proseRows(row: { id: string; text: string; streaming: boolean; p
 
   let blocks: TextViewBlock[];
   let footnotes: TextViewDocument["footnotes"];
+  let settledParse: SettledMarkdownParse | undefined;
   let startIndex = 0;
   let stableOffset = 0;
   let stableCount = 0;
@@ -1098,11 +1149,15 @@ export function proseRows(row: { id: string; text: string; streaming: boolean; p
       }
     }
   } else {
-    const doc = row.streaming
-      ? TextView.parse(mendStreamingMarkdown(text).source, { streaming: true })
-      : TextView.parse(text, { streaming: false });
-    blocks = doc.blocks;
-    footnotes = doc.footnotes;
+    if (row.streaming) {
+      const doc = TextView.parse(mendStreamingMarkdown(text).source, { streaming: true });
+      blocks = doc.blocks;
+      footnotes = doc.footnotes;
+    } else {
+      settledParse = parseSettledMarkdown(text);
+      blocks = settledParse.blocks;
+      footnotes = settledParse.footnotes;
+    }
 
     if (row.streaming && !hasRefDefs && text.length > 1200) {
       const nextBoundary = findIncrementalBoundary(text);
@@ -1129,7 +1184,7 @@ export function proseRows(row: { id: string; text: string; streaming: boolean; p
   for (let index = startIndex; index < blocks.length; index++) {
     const block = blocks[index];
     const tail = row.streaming && index === blocks.length - 1;
-    const shape = JSON.stringify(block);
+    const shape = settledParse?.shapes[index] ?? JSON.stringify(block);
     shapes[index] = shape;
     const old = before?.rows[index];
     const pip: PipRowSlot | undefined = row.pip
@@ -1159,7 +1214,7 @@ export function proseRows(row: { id: string; text: string; streaming: boolean; p
   }
 
   if (footnotes?.length) {
-    const shape = JSON.stringify(footnotes);
+    const shape = settledParse?.footnotesShape ?? JSON.stringify(footnotes);
     const old = before?.rows[rows.length];
     const footPip: PipRowSlot | undefined = row.pip ? { lead: false, indent: true, meta: row.pip.meta } : undefined;
     shapes.push(shape);

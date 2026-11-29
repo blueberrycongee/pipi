@@ -1,5 +1,6 @@
 import { batch } from "nsh";
 import type { CustomAgentConfig, RuntimeMode, WorktreeInfo } from "../agents/types";
+import type { CoatId } from "../mascot/geometry";
 import type { Exit, Transport } from "./client";
 import { createLineSplitter } from "./jsonl";
 import type { Model, SessionModelConfig, SlashCommand, ThinkingLevel } from "./protocol";
@@ -37,6 +38,10 @@ export interface DaemonSession {
   personaId?: string;
   /** Copied into the persona folder, so it survives the original image moving away. */
   avatar?: string;
+  /** The persona's chosen mascot coat; absent means default Pip follows the app setting and custom personas use a stable fallback. */
+  coat?: CoatId;
+  /** The concise role or personality line written when the persona was created. */
+  description?: string;
   runtimeMode: RuntimeMode;
   worktree?: WorktreeInfo;
   status: "idle" | "working" | "blocked" | "failed" | "interrupted";
@@ -472,7 +477,7 @@ export class DaemonClient {
   }
 
   /** Renames a personal agent and/or replaces (`undefined` leaves, `null` resets) its avatar. */
-  async updatePersona(sessionId: string, update: { name?: string; avatar?: string | null }): Promise<DaemonSession> {
+  async updatePersona(sessionId: string, update: { name?: string; avatar?: string | null; coat?: CoatId | null }): Promise<DaemonSession> {
     const res = await this.call<{ session: DaemonSession }>("persona_update", { sessionId, ...update });
     return res.session;
   }
@@ -495,6 +500,7 @@ export class DaemonClient {
     personaId?: string;
     personaName?: string;
     personaDescription?: string;
+    personaCoat?: CoatId;
     message?: string;
     parentId?: string;
     runtimeMode?: RuntimeMode;

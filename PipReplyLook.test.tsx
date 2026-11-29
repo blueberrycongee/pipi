@@ -16,7 +16,7 @@ for (const colorScheme of ["light", "dark"] as const) {
       storage: { "harness.scenario": "stream", "harness.reply": "Target answer." },
     });
     await app.press("id:sidebar-pip");
-    await app.waitFor("text:Hey, what's up?");
+    await app.waitFor("text:Hey, I'm Pip.");
     await app.type("label:Message", "first question");
     await app.submit("label:Message");
     await app.waitFor("text:Target answer.");

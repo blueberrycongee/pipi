@@ -37,7 +37,7 @@ test("Pip delivers completed IM messages without streaming jitter, while avatar 
 
   // Open Pip (persona: true) from its pinned sidebar row.
   await app.press("id:sidebar-pip");
-  await app.waitFor("text:Hey, what's up?");
+  await app.waitFor("text:Hey, I'm Pip.");
 
   // Send a multi-step prompt (thinking + commentary + read/grep/bash/edit tools + streaming reply).
   await app.type("label:Message", "make a plan in steps");
@@ -184,7 +184,7 @@ test("Pip hover card surfaces active child sessions and error notices never vani
 
   await app.waitFor("text:What are we building?");
   await app.press("id:sidebar-pip");
-  await app.waitFor("text:Hey, what's up?");
+  await app.waitFor("text:Hey, I'm Pip.");
 
   // Send a message that errors out ("outage") so the conversation opens and we test error delivery + waiting child session.
   await app.type("label:Message", "trigger outage");
@@ -400,7 +400,7 @@ test("Pip restores independent engine/model/thinking preferences and keeps them 
   });
   await app.waitFor("text:Default");
   await app.press("id:sidebar-pip");
-  await app.waitFor("text:Hey, what's up?");
+  await app.waitFor("text:Hey, I'm Pip.");
   await app.waitFor("text:GPT-5.1");
   expect(app.texts()).toContain("High");
   await app.type("label:Message", "hello Pip");
@@ -415,7 +415,7 @@ test("Pip restores independent engine/model/thinking preferences and keeps them 
   await app.type("label:Message", "/new");
   await app.keyboard.press("escape");
   await app.submit("label:Message");
-  await app.waitFor("text:Hey, what's up?");
+  await app.waitFor("text:Hey, I'm Pip.");
   expect(app.texts()).toContain("Claude Sonnet 4.5");
   expect(app.texts()).toContain("Low");
   await app.press("id:agent-chip");
@@ -437,7 +437,7 @@ test("Pip restores independent engine/model/thinking preferences and keeps them 
   const cold = await launch({ "pipi.prefs.v1": app.storage()["pipi.prefs.v1"] });
   await cold.waitFor("text:Default");
   await cold.press("id:sidebar-pip");
-  await cold.waitFor("text:Hey, what's up?");
+  await cold.waitFor("text:Hey, I'm Pip.");
   await cold.waitFor("text:Claude Sonnet 4.5");
   expect(cold.texts()).toContain("Low");
 });
@@ -446,7 +446,7 @@ test("switching Pip's engine during a run preserves the visible conversation and
   const app = await launch();
   await app.waitFor("text:What are we building?");
   await app.press("id:sidebar-pip");
-  await app.waitFor("text:Hey, what's up?");
+  await app.waitFor("text:Hey, I'm Pip.");
   await app.type("label:Message", "make a plan in steps");
   await app.submit("label:Message");
   await app.waitFor("id:pip-typing-bubble");
@@ -471,7 +471,7 @@ const orderOf = (app: App, parts: string[]) => {
 test("a live multi-bubble Pip reply lands whole at once, in order, without a performed reveal", async () => {
   const app = await launch({ "harness.reply": REVEAL_REPLY });
   await app.press("id:sidebar-pip");
-  await app.waitFor("text:Hey, what's up?");
+  await app.waitFor("text:Hey, I'm Pip.");
   await app.type("label:Message", "plain reveal");
   await app.submit("label:Message");
 
@@ -504,7 +504,7 @@ test("a live multi-bubble Pip reply lands whole at once, in order, without a per
 test("a steering message lands after the reply it did not shape, in causal reading order", async () => {
   const app = await launch({ "harness.reply": REVEAL_REPLY });
   await app.press("id:sidebar-pip");
-  await app.waitFor("text:Hey, what's up?");
+  await app.waitFor("text:Hey, I'm Pip.");
   await app.type("label:Message", "plain cross reveal");
   await app.submit("label:Message");
   await app.waitFor("text:wait, one more thing");
@@ -545,7 +545,7 @@ test("history and Reduced Motion render every Pip bubble at once in order", asyn
     storage: { "harness.scenario": "stream", "harness.reply": REVEAL_REPLY },
   });
   await reduced.press("id:sidebar-pip");
-  await reduced.waitFor("text:Hey, what's up?");
+  await reduced.waitFor("text:Hey, I'm Pip.");
   await reduced.type("label:Message", "plain reveal");
   await reduced.submit("label:Message");
   await reduced.waitFor("text:Alpha one.");
@@ -557,7 +557,7 @@ test("history and Reduced Motion render every Pip bubble at once in order", asyn
 test("leaving Pip and returning shows every bubble statically", async () => {
   const app = await launch({ "harness.reply": REVEAL_REPLY });
   await app.press("id:sidebar-pip");
-  await app.waitFor("text:Hey, what's up?");
+  await app.waitFor("text:Hey, I'm Pip.");
   await app.type("label:Message", "plain reveal");
   await app.submit("label:Message");
   await app.waitFor("text:Alpha one.");
@@ -576,7 +576,7 @@ test("leaving Pip and returning shows every bubble statically", async () => {
 test("a pre-echo wake burst ends in one sent bubble — the echo confirms it in place, never twins it", async () => {
   const app = await launch();
   await app.press("id:sidebar-pip");
-  await app.waitFor("text:Hey, what's up?");
+  await app.waitFor("text:Hey, I'm Pip.");
 
   // "wake" makes the scripted run breathe a Devin-style wake turn first: its
   // second assistant message carries no `turnStart`, so it lands between the

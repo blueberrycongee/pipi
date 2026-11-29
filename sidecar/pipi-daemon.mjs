@@ -341,6 +341,8 @@ function sessionInfo(session) {
           persona: true,
           personaId: session.personaId || DEFAULT_PERSONA_ID,
           ...(session.avatar ? { avatar: session.avatar } : {}),
+          ...(session.coat ? { coat: session.coat } : {}),
+          ...(session.description ? { description: session.description } : {}),
         }
       : {}),
     status: session.status,
@@ -444,6 +446,8 @@ function buildSession(spec) {
     persona: spec.persona === true || undefined,
     personaId: spec.persona === true ? spec.personaId || DEFAULT_PERSONA_ID : undefined,
     avatar: spec.persona === true ? spec.avatar : undefined,
+    coat: spec.persona === true ? spec.coat : undefined,
+    description: spec.persona === true ? spec.description : undefined,
     status: "idle",
     unread: false,
     loaded: false,
@@ -463,6 +467,9 @@ function buildSession(spec) {
     internalPending: new Map(),
     pendingDialogs: new Map(),
     pendingQueue: { steering: [], followUp: [] },
+    liveReplay: [],
+    liveReplayBytes: 0,
+    liveReplayActive: false,
     deliverQueue: [],
     lastAnswer: "",
     pendingAnswer: "",
@@ -986,6 +993,9 @@ async function startProcess(session) {
       session.backgroundWatch = false;
       session.pendingDialogs.clear();
       session.pendingQueue = { steering: [], followUp: [] };
+      session.liveReplay = [];
+      session.liveReplayBytes = 0;
+      session.liveReplayActive = false;
       const expected = session.exitExpected;
       session.exitExpected = false;
       for (const entry of session.internalPending.values()) {
@@ -1331,6 +1341,33 @@ function onSessionExit(session, code, signal, expected) {
 
 // ── Wire-level routing ───────────────────────────────────────────────────────
 
+const LIVE_REPLAY_BYTES = 1024 * 1024;
+
+function rememberLiveRecord(session, line, record) {
+  if (!record || typeof record.type !== "string" || record.type === "response") return;
+  if (record.type === "agent_start") {
+    session.liveReplay = [];
+    session.liveReplayBytes = 0;
+    session.liveReplayActive = true;
+  }
+  if (record.type === "agent_settled") {
+    session.liveReplay = [];
+    session.liveReplayBytes = 0;
+    session.liveReplayActive = false;
+    return;
+  }
+  if (!session.liveReplayActive || session.attached.size > 0) return;
+  const bytes = Buffer.byteLength(line) + 1;
+  if (session.liveReplayBytes + bytes > LIVE_REPLAY_BYTES) {
+    session.liveReplay = [];
+    session.liveReplayBytes = 0;
+    session.liveReplayActive = false;
+    return;
+  }
+  session.liveReplay.push(line);
+  session.liveReplayBytes += bytes;
+}
+
 function handleChildRecord(session, line) {
   if (session.removed) return;
   let record;
@@ -1385,7 +1422,10 @@ function handleChildRecord(session, line) {
     }
     line = JSON.stringify(record);
   }
-  if (record) observeRecord(session, record);
+  if (record) {
+    observeRecord(session, record);
+    rememberLiveRecord(session, line, record);
+  }
   for (const conn of session.attached) send(conn, { type: "out", sessionId: session.id, line });
 }
 
@@ -3112,6 +3152,9 @@ async function controlOp(conn, msg) {
       respond(conn, id, "attached", { session: sessionInfo(session) });
       // The session just opened is the best guess for the next fresh one: keep one like it up already.
       warmPoolSoon(spec);
+      if (session.liveReplayActive) {
+        for (const line of session.liveReplay) send(conn, { type: "out", sessionId: session.id, line });
+      }
       // Replay queued steering / follow-up messages so reattaching mid-run
       // puts the waiting bubbles back in the conversation at once.
       if (session.pendingQueue.steering.length > 0 || session.pendingQueue.followUp.length > 0) {
@@ -3191,6 +3234,9 @@ async function controlOp(conn, msg) {
           } else {
             session.avatar = copyPersonaAvatar(session.cwd, msg.avatar);
           }
+        }
+        if (msg.coat !== undefined) {
+          session.coat = typeof msg.coat === "string" && msg.coat ? msg.coat : undefined;
         }
         pushSession(session);
         respond(conn, id, "persona", { session: sessionInfo(session) });
@@ -3329,6 +3375,8 @@ async function controlOp(conn, msg) {
           persona: input.persona === true,
           personaId,
           avatar: input.persona === true ? detectPersonaAvatar(personaDir) : undefined,
+          coat: input.persona === true ? input.personaCoat || replacedPersona?.coat : undefined,
+          description: input.persona === true ? input.personaDescription || replacedPersona?.description : undefined,
           agentId: agent.id,
           agentName: agent.name,
           driver: agent.driver,

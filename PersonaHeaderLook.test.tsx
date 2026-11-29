@@ -195,19 +195,24 @@ test("Persona identity hover lifts the avatar, reveals the edit hint and the qui
   await app.screenshot(".nsh/shots/persona-header-hover-light.png");
 }, 120000);
 
-test("the blank persona welcome keeps one quiet identity and no duplicate hero Pip", async () => {
-  const app = await launch("light", false, "welcome");
-  await app.waitFor("id:sidebar-pip");
-  await app.press("id:sidebar-pip");
-  await app.waitFor("text:Hey, what's up?");
-  await app.waitFor("id:persona-header-capsule");
-  expect(app.count("id:persona-header-scrim")).toBe(0);
-  // The only mascot marks are the pinned sidebar row and the floating identity;
-  // the centered hero does not add a second large Pip.
-  expect(app.count("label:pipi")).toBeLessThanOrEqual(2);
-  expect(app.count("id:persona-actions-button")).toBe(1);
-  await app.screenshot(".nsh/shots/persona-header-welcome-light.png");
-}, 120000);
+for (const colorScheme of ["light", "dark"] as const) {
+  test(`the blank persona welcome owns the centered identity without a duplicate floating header ${colorScheme}`, async () => {
+    const app = await launch(colorScheme, false, "welcome");
+    await app.waitFor("id:sidebar-pip");
+    await app.press("id:sidebar-pip");
+    await app.waitFor("text:Hey, I'm Pip.");
+    await app.waitFor("id:persona-welcome-avatar");
+    expect(app.count("id:persona-header")).toBe(0);
+    expect(app.count("id:persona-starter-capsules")).toBe(1);
+    await app.screenshot(`.nsh/shots/persona-welcome-empty-${colorScheme}.png`);
+
+    // The first sent message hands identity back to the floating header without a second avatar.
+    await app.press("id:persona-starter-0");
+    await app.waitFor("id:persona-header-capsule");
+    await app.waitUntil(() => app.count("id:persona-welcome-avatar") === 0);
+    expect(app.count("id:persona-header-avatar")).toBe(1);
+  }, 120000);
+}
 
 test("mixed persona conversation keeps side bubbles crisp and clears the oldest message at the top", async () => {
   for (const [colorScheme, withWallpaper] of [

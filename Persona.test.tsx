@@ -19,6 +19,12 @@ const launch = (storage: Record<string, string> = {}) =>
 
 const weight = (app: any, selector: string) => (app.count(selector) ? app.spanStyle(selector).fontWeight : 0);
 
+/** Empty personas introduce themselves in the centered stage first; one starter sends the message that brings back the floating header. */
+async function openPersonaConversation(app: any) {
+  if (app.count("id:persona-starter-0")) await app.press("id:persona-starter-0");
+  await app.waitFor("id:persona-header");
+}
+
 test("creating personal agents keeps each in the top persona area and their work in projects", async () => {
   const now = Date.now();
   const app = await launch({
@@ -96,16 +102,51 @@ test("creating personal agents keeps each in the top persona area and their work
   await app.type("id:persona-description-input", "A careful researcher");
   await app.press("id:persona-create-submit");
   await app.waitUntil(() => app.count("id:persona-create-form") === 0);
-  await app.waitFor("id:persona-header");
+  await app.waitFor("id:persona-welcome-avatar");
+  expect(app.count("id:persona-header")).toBe(0);
+  expect(app.count("id:persona-starter-capsules")).toBe(1);
+  expect(app.texts()).toContain("Hey, I'm Nova.");
+  expect(app.texts()).toContain("A careful researcher");
+  await openPersonaConversation(app);
+  expect(app.count("id:persona-starter-capsules")).toBe(0);
   expect(app.count("id:sidebar-persona-nova >> text:Nova")).toBe(1);
   expect(app.count("id:sidebar-workspaces >> text:personas")).toBe(0);
   expect(app.count("id:sidebar-workspaces >> text:nova")).toBe(0);
 
   // Opening another persona keeps the first one intact rather than replacing it.
   await app.press("id:sidebar-persona-researcher");
+  await openPersonaConversation(app);
   await app.waitUntil(() => app.count("id:persona-header >> text:Researcher") > 0);
   expect(app.count("id:sidebar-persona-nova >> text:Nova")).toBe(1);
   expect(app.count("id:sidebar-pip >> text:Pip")).toBe(1);
+});
+
+
+test("the creation panel picks a coat, preset, image and engine in one pass", async () => {
+  const app = await launch({ "harness.pickedImage": wallpaperPicture.url });
+  await app.waitFor("text:What are we building?");
+
+  await app.press("id:sidebar-persona-add");
+  await app.waitFor("id:persona-create-form");
+  expect(app.count("id:persona-create-avatar-preview")).toBe(1);
+  expect(app.count("id:persona-create-coat-picker")).toBe(1);
+  expect(app.count("id:persona-engine-claude")).toBe(1);
+
+  await app.press("id:persona-create-coat-shiba");
+  await app.press("id:persona-preset-coding");
+  expect(app.value("id:persona-description-input")).toBe("A pragmatic pair programmer who knows my projects.");
+  await app.press("id:persona-create-upload-image");
+  await app.press("id:persona-engine-claude");
+  await app.type("id:persona-name-input", "Nova");
+  await app.press("id:persona-create-submit");
+  await app.waitUntil(() => app.count("id:persona-create-form") === 0);
+
+  // The empty stage already wears the uploaded photograph and the concise role line;
+  // the chosen engine is bound before the first message.
+  await app.waitFor("text:Hey, I'm Nova.");
+  expect(app.texts()).toContain("A pragmatic pair programmer who knows my projects.");
+  expect(app.count("id:persona-welcome-avatar >> label:Personal agent avatar")).toBe(1);
+  expect(app.texts()).toContain("Claude Code");
 });
 
 test("the centered persona header renames inline and puts a custom avatar on every persona surface", async () => {
@@ -117,7 +158,7 @@ test("the centered persona header renames inline and puts a custom avatar on eve
   await app.type("id:persona-name-input", "Nova");
   await app.press("id:persona-create-submit");
   await app.waitUntil(() => app.count("id:persona-create-form") === 0);
-  await app.waitFor("id:persona-header");
+  await openPersonaConversation(app);
   await app.waitUntil(() => app.count("id:persona-header >> text:Nova") > 0);
 
   // Rename inline from the centered identity; sidebar and tab follow the daemon title.
@@ -149,7 +190,7 @@ test("the centered persona header renames inline and puts a custom avatar on eve
   await app.waitFor("id:persona-header >> label:Personal agent name");
   await app.clear("id:persona-header >> label:Personal agent name");
   await app.type("id:persona-header >> label:Personal agent name", "Nova Prime");
-  await app.drag("text:Hey, what's up?", { x: 1, y: 0 });
+  await app.drag("text:What can you help me with?", { x: 1, y: 0 });
   await app.waitUntil(() => app.count("id:persona-header >> label:Personal agent name") === 0);
   expect(app.count("id:persona-header >> text:Nova Prime")).toBe(1);
   expect(app.count("id:sidebar-persona-nova >> text:Nova Prime")).toBe(1);
@@ -158,6 +199,8 @@ test("the centered persona header renames inline and puts a custom avatar on eve
   // in the centered header and the pinned sidebar row (the mascot itself has no such label).
   expect(app.count("label:Personal agent avatar")).toBe(0);
   await app.press("id:persona-avatar-button");
+  await app.waitFor("id:persona-avatar-picker");
+  await app.press("id:persona-avatar-choose-image");
   await app.waitUntil(() => app.count("label:Personal agent avatar") >= 2, { timeout: 5000 });
   expect(app.count("id:persona-header-avatar")).toBe(1);
 
@@ -173,10 +216,18 @@ test("the centered persona header renames inline and puts a custom avatar on eve
   await app.waitFor("id:pip-status-card");
   expect(app.count("id:pip-status-card >> label:Personal agent avatar")).toBe(1);
 
-  // Reset returns every surface to the mascot.
-  await app.hover("id:sidebar-pip");
-  await app.press("id:persona-actions-button");
-  await app.chooseMenuItem("Reset Avatar");
+  // A coat can be chosen from the quiet popover without disturbing the custom photograph.
+  await app.press("id:persona-avatar-button");
+  await app.waitFor("id:persona-avatar-picker");
+  expect(app.count("id:persona-coat-shiba")).toBe(1);
+  await app.press("id:persona-coat-shiba");
+  await app.waitUntil(() => app.count("id:persona-avatar-picker") === 0);
+  expect(app.count("label:Personal agent avatar")).toBeGreaterThanOrEqual(2);
+
+  // Reset returns every surface to the mascot coat.
+  await app.press("id:persona-avatar-button");
+  await app.waitFor("id:persona-avatar-picker");
+  await app.press("id:persona-avatar-reset");
   await app.waitUntil(() => app.count("label:Personal agent avatar") === 0);
 });
 
@@ -190,7 +241,7 @@ test("engine choices are remembered independently for each personal agent", asyn
   await app.type("id:persona-name-input", "Nova");
   await app.press("id:persona-create-submit");
   await app.waitUntil(() => app.count("id:persona-create-form") === 0);
-  await app.waitFor("id:persona-header");
+  await openPersonaConversation(app);
   await app.press("id:agent-chip");
   await app.waitFor("id:agent-picker");
   await app.press("id:agent-picker >> text:Claude Code");
@@ -198,10 +249,12 @@ test("engine choices are remembered independently for each personal agent", asyn
 
   // The default Pip still opens on Pi, while Nova returns to Claude Code.
   await app.press("id:sidebar-pip");
+  await openPersonaConversation(app);
   await app.waitUntil(() => app.count("id:persona-header >> text:Pip") > 0);
   expect(app.texts()).toContain("Pi");
   expect(app.texts()).not.toContain("Claude Code");
   await app.press("id:sidebar-persona-nova");
+  await openPersonaConversation(app);
   await app.waitUntil(() => app.count("id:persona-header >> text:Nova") > 0);
   await app.waitUntil(() => app.texts().includes("Claude Code"));
 });
@@ -213,7 +266,7 @@ test("model and thinking choices drift independently per personal agent", async 
 
   // Pip chooses GPT-5.1 + High in its own scope.
   await app.press("id:sidebar-pip");
-  await app.waitFor("id:persona-header");
+  await openPersonaConversation(app);
   await app.press("text:Claude Sonnet 4.5");
   await app.press("text:GPT-5.1");
   await app.waitUntil(() => app.texts().includes("GPT-5.1"));
@@ -228,7 +281,7 @@ test("model and thinking choices drift independently per personal agent", async 
   await app.type("id:persona-name-input", "Nova");
   await app.press("id:persona-create-submit");
   await app.waitUntil(() => app.count("id:persona-create-form") === 0);
-  await app.waitFor("id:persona-header");
+  await openPersonaConversation(app);
   await app.waitUntil(() => app.texts().includes("Claude Sonnet 4.5"));
 
   await app.press("text:Claude Sonnet 4.5");
@@ -237,12 +290,14 @@ test("model and thinking choices drift independently per personal agent", async 
   expect(app.texts()).not.toContain("High");
 
   await app.press("id:sidebar-pip");
+  await openPersonaConversation(app);
   await app.waitUntil(() => app.count("id:persona-header >> text:Pip") > 0);
   await app.waitUntil(() => app.texts().includes("GPT-5.1"));
   expect(app.texts()).toContain("High");
   expect(app.texts()).not.toContain("DeepSeek Chat");
 
   await app.press("id:sidebar-persona-nova");
+  await openPersonaConversation(app);
   await app.waitUntil(() => app.count("id:persona-header >> text:Nova") > 0);
   await app.waitUntil(() => app.texts().includes("DeepSeek Chat"));
   expect(app.texts()).not.toContain("GPT-5.1");
@@ -259,7 +314,7 @@ test("legacy Pip preferences migrate into the default persona scope unchanged", 
   await app.waitFor("text:What are we building?");
 
   await app.press("id:sidebar-pip");
-  await app.waitFor("id:persona-header");
+  await openPersonaConversation(app);
   await app.waitUntil(() => app.texts().includes("GPT-5.1"));
   expect(app.texts()).toContain("High");
   expect(app.texts()).not.toContain("Claude Sonnet 4.5");
@@ -271,7 +326,7 @@ test("delete is protected on the default persona and removes a confirmed custom 
 
   // The built-in Pip is never deletable, even though every other lightweight action remains.
   await app.press("id:sidebar-pip");
-  await app.waitFor("id:persona-header");
+  await openPersonaConversation(app);
   await app.press("id:persona-actions-button");
   let defaultDeleteOffered = false;
   try {
@@ -290,7 +345,7 @@ test("delete is protected on the default persona and removes a confirmed custom 
   await app.type("id:persona-name-input", "Nova");
   await app.press("id:persona-create-submit");
   await app.waitUntil(() => app.count("id:persona-create-form") === 0);
-  await app.waitFor("id:persona-header");
+  await openPersonaConversation(app);
   expect(app.count("id:sidebar-persona-nova")).toBe(1);
 
   app.onDialog(() => "Delete");
@@ -336,7 +391,7 @@ test("a persona the daemon already holds is adopted instead of started again", a
 
   // Pressing Pip's pinned row must adopt the held session, not start a duplicate.
   await app.press("id:sidebar-pip");
-  await app.waitFor("id:persona-header");
+  await openPersonaConversation(app);
   await app.waitUntil(() => app.count("id:persona-header >> text:Pip") > 0);
   expect(app.texts().filter((t) => t.includes("already runs as") || t.includes("启动失败"))).toEqual([]);
 
@@ -348,6 +403,7 @@ test("a persona the daemon already holds is adopted instead of started again", a
   await app.press("id:persona-create-submit");
   await app.waitUntil(() => app.count("id:persona-create-form") === 0);
   await app.waitUntil(() => app.count("id:sidebar-persona-nova") === 1);
+  await openPersonaConversation(app);
   await app.waitUntil(() => app.count("id:persona-header >> text:Nova") > 0);
   expect(app.texts().filter((t) => t.includes("already runs as") || t.includes("启动失败"))).toEqual([]);
   expect(app.count("id:sidebar-pip >> text:Pip")).toBe(1);
@@ -391,3 +447,58 @@ test("a custom persona start upgrades a deferred stale daemon instead of collidi
   expect(app.count("id:sidebar-pip >> text:Pip")).toBe(1);
   expect(app.texts().filter((t) => t.includes("already runs as") || t.includes("could not start") || t.includes("finishing an update"))).toEqual([]);
 });
+
+test("switching between personal agents never pairs one persona's rows with the other's header", async () => {
+  const now = Date.now();
+  const personaSeed = (id: string, personaId: string, title: string, cwd: string) => ({
+    id,
+    title,
+    titleLocked: true,
+    persona: true,
+    personaId,
+    cwd,
+    agentId: "pi",
+    agentName: "Pi",
+    driver: "pi",
+    runtimeMode: "full-access",
+    status: "idle",
+    unread: false,
+    loaded: true,
+    depth: 0,
+    createdAt: now - 80_000,
+    lastActive: now - 10_000,
+  });
+  const app = await launch({
+    "harness.scenario": "stream",
+    "harness.startDelay": "1200",
+    "harness.daemonSessions": JSON.stringify([
+      personaSeed("s_researcher", "researcher", "Researcher", "/Users/pip/.pipi/personas/researcher"),
+      personaSeed("s_writer", "writer", "Writer", "/Users/pip/.pipi/personas/writer"),
+    ]),
+  });
+  await app.waitFor("text:What are we building?");
+
+  await app.press("id:sidebar-persona-researcher");
+  await app.waitFor("text:Hey, I'm Researcher.");
+  await app.type("label:Message", "alpha persona note");
+  await app.submit("label:Message");
+  await app.waitFor("label:Conversation >> text:alpha persona note");
+  await app.waitUntil(() => app.count("id:persona-header >> text:Researcher") > 0, { timeout: 5000 });
+
+  await app.press("id:sidebar-persona-writer");
+  const mismatches: string[] = [];
+  let writerLanded = false;
+  for (let elapsed = 0; elapsed < 3600; elapsed += 16) {
+    const alphaRows = app.count("label:Conversation >> text:alpha persona note") > 0;
+    const researcherHeader = app.count("id:persona-header >> text:Researcher") > 0;
+    const writerHeader = app.count("id:persona-header >> text:Writer") > 0;
+    const writerWelcome = app.count("text:Hey, I'm Writer.") > 0;
+    const writerIdentity = writerHeader || writerWelcome;
+    if (alphaRows && writerIdentity) mismatches.push(`alpha rows with Writer identity at ${elapsed}ms`);
+    if (!alphaRows && researcherHeader && writerLanded) mismatches.push(`Researcher header after Writer landed at ${elapsed}ms`);
+    if (writerIdentity && !alphaRows) writerLanded = true;
+    await app.wait(16);
+  }
+  expect(writerLanded).toBe(true);
+  expect(mismatches).toEqual([]);
+}, 120000);

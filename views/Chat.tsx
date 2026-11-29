@@ -12,6 +12,9 @@ import type { Mood } from "../mascot/geometry";
 import { Pip } from "../mascot/Pip";
 import {
   activeAgent,
+  activePersonaCoat,
+  activePersonaDescription,
+  activePersonaSession,
   attachLocalPath,
   chooseWorkspace,
   composerAttachments,
@@ -33,14 +36,18 @@ import {
   newSession,
   newSessionInWorkspace,
   pendingDialog,
+  personaAvatar,
+  personaDisplayName,
   pipMood,
   placeLabel,
   restartPi,
   scrollToEndTick,
+  send,
   sendAnchorTick,
   sessionArrivedTick,
   sessionLandedTick,
   sessionState,
+  setDraft,
   showAgentSettings,
   showSettings,
   sidecarPhase,
@@ -65,6 +72,7 @@ import { uiHeight, uiMinHeight, uiType } from "../ui/typography";
 import { Composer } from "./Composer";
 import { hasFormTakeover, hasInlinePrompt } from "./ExtensionDialog";
 import { isKnownMissingPath, MediaStreamContext } from "./Media";
+import { PersonaAvatar } from "./PersonaAvatar";
 import { PersonaHeader, personaHeaderClearance } from "./PersonaHeader";
 import { PipWorkingFooter } from "./PipPresence";
 import { PipThrowLayer } from "./PipThrowLayer";
@@ -236,13 +244,23 @@ function ActivityLine(props: { anchor?: (node: ViewRef | undefined) => void; sai
  * on the composer's top edge and what follows hangs from its lower one. Both are placed from the
  * composer's own box, so the three are one figure whatever the composer grows to.
  */
-function Stage(props: { title: string | (() => string); detail?: string; size?: number; around?: boolean; mood?: () => Mood; children?: JSX.Element }) {
+function Stage(props: { title: string | (() => string); detail?: string | (() => string | undefined); size?: number; around?: boolean; mood?: () => Mood; children?: JSX.Element }) {
   const titleText = () => (typeof props.title === "function" ? props.title() : props.title);
+  const detailText = () => (typeof props.detail === "function" ? props.detail() : props.detail);
   const mood = () => (props.mood ? props.mood() : pipMood());
   const pip = (
-    <If when={!isPersonaSession()}>
+    <If
+      when={isPersonaSession()}
+      else={
+        <View style={enterStagger(0)}>
+          <Pip size={props.size ?? 96} mood={mood()} />
+        </View>
+      }
+    >
       <View style={enterStagger(0)}>
-        <Pip size={props.size ?? 96} mood={mood()} />
+        <View testID="persona-welcome-avatar" class="size-20 items-center justify-center overflow-hidden rounded-full border-[0.5px] border-hairline bg-card shadow-raised">
+          <PersonaAvatar avatar={personaAvatar} coat={activePersonaCoat} size={56} mood={mood()} />
+        </View>
       </View>
     </If>
   );
@@ -251,8 +269,8 @@ function Stage(props: { title: string | (() => string); detail?: string; size?: 
       <Text class={`text-center ${uiType("2xl")} font-semibold tracking-tight text-foreground`} role="header">
         {titleText()}
       </Text>
-      <If when={props.detail}>
-        <Text class={`text-center ${uiType("sm")} text-subtle`}>{props.detail}</Text>
+      <If when={detailText()}>
+        <Text class={`max-w-90 truncate text-center ${uiType("sm")} text-subtle`}>{detailText()}</Text>
       </If>
     </View>
   );
@@ -399,6 +417,40 @@ function WelcomeProject(props: { onActiveChange?: (active: boolean) => void }) {
   );
 }
 
+/** Two or three quiet first-message capsules under an empty persona conversation's composer. */
+function PersonaStarters() {
+  const prompts = () => {
+    const custom = (activePersonaSession()?.personaId ?? "default") !== "default";
+    return custom
+      ? [
+          tr("What can you help me with?", "介绍下你能帮我做什么"),
+          tr("Let's get to know each other", "聊聊我们如何相处"),
+          tr("What should we start with?", "我们先从什么开始"),
+        ]
+      : [
+          tr("Talk through how I work", "聊聊我的工作习惯"),
+          tr("What can you help me with?", "介绍下你能帮我做什么"),
+          tr("Help me personalize you", "更换名字与头像"),
+        ];
+  };
+  return (
+    <View testID="persona-starter-capsules" class="max-w-120 flex-row flex-wrap justify-center gap-1.5">
+      {prompts().map((prompt, index) => (
+        <BaseButton
+          testID={`persona-starter-${index}`}
+          onPress={() => {
+            setDraft(prompt);
+            void send();
+          }}
+          class={`${uiHeight(26)} items-center rounded-full border-[0.5px] border-hairline bg-card/72 px-3 ${PRESS} ${FOCUS_RING} hover:bg-card active:bg-card`}
+        >
+          <Text class={`${uiType("xs")} text-muted-foreground`}>{prompt}</Text>
+        </BaseButton>
+      ))}
+    </View>
+  );
+}
+
 /**
  * The centered hero stage shared across `"starting"` and `"welcome"` so Pip and
  * the stage wrapper stay mounted when the CLI finishes waking up instead of
@@ -429,16 +481,19 @@ function HeroStage(props: { mode: () => "welcome" | "starting"; fading?: () => b
     props.mode() === "starting"
       ? tr(`Waking ${agentName()}…`, `正在唤醒 ${agentName()}…`)
       : isPersonaSession()
-        ? tr("Hey, what's up?", "嗨，有什么想聊的？")
+        ? tr(`Hey, I'm ${personaDisplayName()}.`, `嗨，我是 ${personaDisplayName()}`)
         : isChatFolder(workspacePath())
           ? tr("What's on your mind?", "想聊点什么？")
           : tr("What are we building?", "今天要构建什么？");
   return (
-    <Stage around title={title} mood={stageMood}>
+    <Stage around title={title} detail={() => (props.mode() === "welcome" && isPersonaSession() ? activePersonaDescription() : undefined)} mood={stageMood}>
       <If when={Boolean(workspacePath()) && !isPersonaSession() && (props.mode() === "welcome" || pickerActive())}>
         <View class={props.mode() === "welcome" ? "items-center" : "pointer-events-none h-0 overflow-hidden opacity-0"}>
           <WelcomeProject onActiveChange={(on) => pickerActive.set(on)} />
         </View>
+      </If>
+      <If when={props.mode() === "welcome" && isPersonaSession()}>
+        <PersonaStarters />
       </If>
       <If when={props.mode() === "starting" && slow()}>
         <Text class={`max-w-110 text-center ${uiType("xs")} text-subtle`}>
@@ -1766,8 +1821,8 @@ export function Chat() {
       <If when={isPersonaSession()}>
         <PipReplyFocusLayer track={replyFocusTrack} />
       </If>
-      <If when={isPersonaSession()}>
-        <PersonaHeader reading={screen() === "transcript"} />
+      <If when={isPersonaSession() && screen() === "transcript" && stage() === undefined}>
+        <PersonaHeader reading />
       </If>
       <Waiting show={isLeavingSession() && !hero()} />
       <HeaderBand show={screen() === "transcript"} height={topBarHeight()} />

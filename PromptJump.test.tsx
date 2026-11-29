@@ -113,7 +113,7 @@ test("a persona conversation never floats its prompt, however far the reader scr
   const app = await launch();
   await app.waitFor("text:What are we building?");
   await app.press("id:sidebar-pip");
-  await app.waitFor("text:Hey, what's up?");
+  await app.waitFor("text:Hey, I'm Pip.");
 
   await app.type("label:Message", "make a long plan");
   await app.submit("label:Message");

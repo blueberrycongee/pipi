@@ -1112,13 +1112,15 @@ export function TabBar() {
   const parent = () => currentParentSession();
   const worktree = () => currentDaemonSession()?.worktree;
   const chatActive = () => currentView().name === "chat";
+  const chrome = () => !wallpaper() || isSplitOpen();
 
   return (
     <View
+      testID="tabbar"
       desktop={{ windowDrag: true }}
-      class={`absolute inset-x-0 top-0 z-20 flex-row items-center gap-1 pr-3 ${wallpaper() ? "" : HEADER_GLASS}`}
+      class={`absolute inset-x-0 top-0 z-20 flex-row items-center gap-1 pr-3 ${chrome() ? HEADER_GLASS : ""}`}
       style={{
-        ...(wallpaper() ? undefined : GLASS_REGULAR),
+        ...(chrome() ? GLASS_REGULAR : undefined),
         height: TITLE_BAR_HEIGHT,
         paddingLeft: sidebarOpen() ? 12 : (titleBarArea().left ? titleBarArea().left + 12 : 12),
       }}

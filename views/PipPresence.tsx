@@ -19,6 +19,7 @@ import {
 import type { MessageVersion } from "../pi/protocol";
 import {
   activeAgent,
+  activePersonaCoat,
   activePersonaId,
   copyMessage,
   currentActivity,
@@ -35,7 +36,9 @@ import {
   openDaemonSession,
   pendingDialog,
   personaAvatar,
+  personaCoatForDaemonSession,
   personaDisplayName,
+  personaOwnerOfSession,
   pipMood,
   runStart,
   sessionState,
@@ -300,6 +303,11 @@ function childStatusLabel(status: PipChildStatus["status"]): string {
 }
 
 /** Floating Liquid Glass real-time status card shown when hovering any Pip avatar or typing bubble. */
+/** The coat of the persona chain on screen, falling back to the active persona for the card's own session. */
+const presenceOwner = () => personaOwnerOfSession(headingDaemonSession() ?? currentDaemonSession());
+const presenceCoat = () => personaCoatForDaemonSession(headingDaemonSession() ?? currentDaemonSession()) ?? activePersonaCoat();
+const presenceAvatar = () => presenceOwner()?.avatar ?? personaAvatar();
+
 function PipStatusCard(props: {
   open: () => boolean;
   turnMeta?: () => PipTurnMeta | undefined;
@@ -369,7 +377,7 @@ function PipStatusCard(props: {
       {/* Header: status dot + Pip · live phase + elapsed seconds */}
       <View class="flex-row items-center gap-2">
         <View class="size-5 shrink-0 overflow-hidden rounded-full border-[0.5px] border-hairline bg-card">
-          <PersonaAvatar avatar={personaAvatar} size={20} still testID="pip-status-avatar" />
+          <PersonaAvatar avatar={presenceAvatar} coat={presenceCoat} size={20} still testID="pip-status-avatar" />
         </View>
         <View class={`size-2 shrink-0 rounded-full ${phaseDotClass(status().phase)}`} />
         <Text class={`shrink-0 ${uiType("sm")} font-medium text-foreground`}>{status().name}</Text>
@@ -607,7 +615,7 @@ export function PipAvatarBadge(props: {
           onPress={onToggle}
           class={`relative ${boxClass()} shrink-0 select-none items-center justify-center overflow-hidden rounded-full border-[0.5px] border-hairline bg-card/90 ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:border-hairline-hover hover:bg-card`}
         >
-          <PersonaAvatar avatar={personaAvatar} size={personaAvatar() ? 28 : avatarSize()} mood={props.active ? pipMood() : "idle"} still={!props.active} />
+          <PersonaAvatar avatar={presenceAvatar} coat={presenceCoat} size={personaAvatar() ? 28 : avatarSize()} mood={props.active ? pipMood() : "idle"} still={!props.active} />
         </View>
       }
     >

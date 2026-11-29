@@ -386,11 +386,11 @@ export function SplitResizeSash() {
       desktop={{ windowDrag: false }}
       accessibilityLabel={tr("Split pane width", "分屏宽度")}
       class="relative z-20 w-[1px] shrink-0 bg-border/70"
-      style={{ paddingTop: topBarHeight() }}
+      style={{ marginTop: topBarHeight() }}
     >
       <View
         testID="split-resize-sash-hit"
-        style={{ position: "absolute", top: topBarHeight(), bottom: 0, left: -4, width: 9, zIndex: 25, cursor: "col-resize" }}
+        style={{ position: "absolute", top: 0, bottom: 0, left: -4, width: 9, zIndex: 25, cursor: "col-resize" }}
         pan={{ x: panX }}
         panActivation={{ activeOffsetX: 4 }}
         onPanStart={() => {
@@ -1490,7 +1490,7 @@ export function SplitPane() {
             style={{
               width: widthPercent(),
               minWidth: SPLIT_PANE_MIN_WIDTH,
-              paddingTop: topBarHeight(),
+              marginTop: topBarHeight(),
             }}
             onPressDown={() => focusPane("split")}
           >

@@ -516,8 +516,24 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
         return undefined;
       }
       let started: PiClient | undefined;
+      let historyBuffering = loadHistory;
+      let historyResponseSeen = false;
+      let historyRequestId: string | undefined;
+      const preHistoryEvents: SessionEvent[] = [];
+      const postHistoryEvents: SessionEvent[] = [];
+      const routeEvent = (event: SessionEvent) => {
+        if (!started) return;
+        if (historyBuffering) {
+          (historyResponseSeen ? postHistoryEvents : preHistoryEvents).push(event);
+          return;
+        }
+        handleEvent(s, started, event);
+      };
       started = new PiClient(attached.transport, {
-        onEvent: (event) => started && handleEvent(s, started, event),
+        onEvent: routeEvent,
+        onResponse: (record) => {
+          if (record.id === historyRequestId) historyResponseSeen = true;
+        },
         onUiRequest: (ui) => {
           if (s.disposed || started !== s.client) return;
           if (ui.method === "confirm" || ui.method === "select" || ui.method === "input" || ui.method === "form") {
@@ -562,6 +578,69 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
       const mainModel = sameAsMain ? (untracked(draftModel) ?? untracked(sessionState)?.model) : undefined;
       const mainThinking = sameAsMain ? (untracked(draftThinkingLevel) ?? untracked(sessionState)?.thinkingLevel) : undefined;
 
+      const replayHistoryEvents = (messages?: AgentMessage[]) => {
+        if (!historyBuffering) return;
+        historyBuffering = false;
+        if (s.disposed || s.gen !== mine || started !== s.client) return;
+        const pre = preHistoryEvents.splice(0);
+        const post = postHistoryEvents.splice(0);
+        const replay = (events: SessionEvent[]) => {
+          for (const event of events) handleEvent(s, started!, event);
+        };
+        if (!messages || messages.length === 0) {
+          replay([...pre, ...post]);
+          return;
+        }
+        if (messages.some((message) => message.role === "assistant" && message.stopReason === "pending")) {
+          // A pending snapshot already contains every content event the bridge
+          // emitted before answering `get_messages`; only lifecycle state is
+          // safe to replay from before the response. Everything after the
+          // response is genuinely new, even if it arrived in the same chunk.
+          const lifecycle = new Set(["agent_start", "turn_start", "queue_update", "session_info_changed", "thinking_level_changed", "auto_retry_start", "auto_retry_end"]);
+          replay(pre.filter((event) => lifecycle.has(event.type)));
+          replay(post);
+          return;
+        }
+        // Without a pending snapshot, settled messages are complete only through
+        // the last `message_end` emitted before the response. Everything after
+        // that point — plus every post-response record — is still live catch-up,
+        // including a whole assistant message that may have finished after the
+        // snapshot but arrived before this promise continuation.
+        let afterLastPreEnd = 0;
+        for (let i = 0; i < pre.length; i++) if (pre[i].type === "message_end") afterLastPreEnd = i + 1;
+        replay([...pre.slice(afterLastPreEnd), ...post]);
+      };
+
+      let historyPromise: Promise<void> = Promise.resolve();
+      if (loadHistory) {
+        historyRequestId = started.peekId();
+        historyPromise = started
+          .request("get_messages")
+          .then((res) => {
+            if (s.disposed || s.gen !== mine || started !== s.client) return;
+            const messages = (res as { messages?: AgentMessage[] } | undefined)?.messages ?? [];
+            if (messages.length > 0) {
+              const working =
+                attached.session.status === "working" ||
+                attached.session.status === "blocked" ||
+                messages.some((message) => message.role === "assistant" && message.stopReason === "pending");
+              s.transcript.load(messages, working);
+              if (working) {
+                s.running.set(true);
+                if (!untracked(s.runStartedAt)) s.runStartedAt.set(Date.now());
+              }
+              const loaded = s.transcript.rows();
+              const ids = displayRowIds(loaded);
+              markRowsSeen(ids);
+              markVeilsSeeded(ids);
+              markPacersSeeded(ids);
+              flushNow(s);
+            }
+            replayHistoryEvents(messages);
+          })
+          .catch(() => replayHistoryEvents(undefined));
+      }
+
       await Promise.all([
         syncCatalogFromClient(s, started, attached.agentId, mine, {
           applyPreferences: !hasExisting,
@@ -571,24 +650,7 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
               : attached.preferredModel,
           preferredThinking: mainThinking ?? attached.preferredThinking,
         }),
-        loadHistory
-          ? started
-              .request("get_messages")
-              .then((res) => {
-                if (s.disposed || s.gen !== mine || started !== s.client) return;
-                const messages = (res as { messages?: AgentMessage[] } | undefined)?.messages ?? [];
-                if (messages.length > 0) {
-                  s.transcript.load(messages);
-                  const loaded = s.transcript.rows();
-                  const ids = displayRowIds(loaded);
-                  markRowsSeen(ids);
-                  markVeilsSeeded(ids);
-                  markPacersSeeded(ids);
-                  flushNow(s);
-                }
-              })
-              .catch(() => undefined)
-          : Promise.resolve(),
+        historyPromise,
       ]);
       if (s.disposed || s.gen !== mine || started !== s.client) return undefined;
       s.loading.set(false);

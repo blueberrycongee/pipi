@@ -16,6 +16,7 @@ import { activeLanguage, tr } from "../lib/i18n";
 import { composeDocMessage, composeReplyMessage, titleWords } from "../lib/doc-wire";
 import { classifyMediaKind, composeFileMessage, isMarkdownPath, mimeTypeForPath, type FileAttachment } from "../lib/media";
 import { formAnswerText } from "../lib/form-answers";
+import { resolvePersonaCoat, unusedPersonaCoat } from "../lib/persona-coat";
 import { answersTo, type ComposerCommand, parseSlashLine } from "../lib/slash";
 import { markPacersSeeded } from "../lib/stream-pacer";
 import { hardBreakLines, roughUserLines, USER_FOLD_LINES, USER_PREFOLD_LINES } from "../lib/user-lines";
@@ -39,7 +40,7 @@ import {
   type WallpaperPreset,
   type WallpaperVideoClickAction,
 } from "../lib/wallpaper";
-import type { Mood } from "../mascot/geometry";
+import type { CoatId, Mood } from "../mascot/geometry";
 import { type Exit, PiClient, PiError, type Transport } from "../pi/client";
 import type { CredentialKind } from "../pi/credentials";
 import { DaemonClient, type DaemonSession } from "../pi/daemon";
@@ -95,6 +96,7 @@ import {
   preferredPersonalAgentId,
   setPreferredPersonalAgentId,
   preferredRuntimeMode,
+  pipCoat,
   readingSize,
   recentWorkspaces,
   rememberAutoRetry,
@@ -276,6 +278,8 @@ const gitInfo = signal<{ isGitRepo: boolean; root?: string; branch?: string; dir
 const daemonSessionList = signal<DaemonSession[]>([]);
 /** The daemon session the open conversation is attached to. */
 const openDaemonId = signal<string | undefined>(undefined);
+/** The daemon session whose rows are still the visible surface while a switch is in flight. */
+let visibleSurfaceDaemonId: string | undefined;
 
 export const sidecarPhase = () => phase();
 export const workspacePath = () => workspace();
@@ -801,6 +805,43 @@ export function isPersonaDrivenSession(session: DaemonSession | undefined): bool
   return false;
 }
 
+/** The personal agent that owns a session chain, when one does. */
+export function personaOwnerOfSession(session: DaemonSession | undefined): DaemonSession | undefined {
+  if (!session) return undefined;
+  const { byId } = daemonIndex();
+  const seen = new Set<string>();
+  const visit = (cur: DaemonSession | undefined): DaemonSession | undefined => {
+    if (!cur || seen.has(cur.id)) return undefined;
+    if (cur.persona) return cur;
+    seen.add(cur.id);
+    const parent = cur.parentId ? visit(byId.get(cur.parentId)) : undefined;
+    if (parent) return parent;
+    for (const id of [cur.initiator, cur.upstreamInitiator]) {
+      if (!id || id === "user" || id === "external") continue;
+      const found = visit(byId.get(id));
+      if (found) return found;
+    }
+    return undefined;
+  };
+  return visit(session);
+}
+
+/** The coat one persona record wears everywhere; custom personas without a saved choice use a stable non-default fallback. */
+export function personaCoatOf(persona: { personaId?: string; coat?: string } | undefined): CoatId {
+  return resolvePersonaCoat(persona, pipCoat());
+}
+
+/** The coat belonging to the persona driving a session tree, when one does. */
+export function personaCoatForDaemonSession(session: DaemonSession | undefined): CoatId | undefined {
+  const owner = personaOwnerOfSession(session);
+  return owner ? personaCoatOf(owner) : undefined;
+}
+
+/** A coat not currently worn by any existing persona, for the creation panel's initial choice. */
+export function nextUnusedPersonaCoat(preference = ""): CoatId {
+  return unusedPersonaCoat(personalAgents(), pipCoat(), preference);
+}
+
 /**
  * Cycle-safe depth-first walk of every descendant session under `rootId`.
  * `listed` leaves out what the reader archived, with everything under it: the
@@ -950,7 +991,12 @@ export const headingDaemonSession = computed(() => {
 
 /** The personal-agent session currently shown (or immediately landing), if the conversation is one. */
 export const activePersonaSession = computed(() => {
-  const target = !leaving() ? heading() : undefined;
+  const holdingSurface = leaving() || snapPending();
+  if (holdingSurface && visibleSurfaceDaemonId) {
+    const shown = daemonSessionOfId(visibleSurfaceDaemonId);
+    return shown?.persona ? shown : undefined;
+  }
+  const target = !holdingSurface ? heading() : undefined;
   if (target) {
     const ds = target.daemonId ? daemonSessionOfId(target.daemonId) : daemonSessionByFile(target.file);
     if (ds?.persona) return ds;
@@ -974,6 +1020,12 @@ export const personaDisplayName = computed(() => {
 
 /** Custom avatar image of the active persona, copied inside its folder; undefined means the Pip mascot. */
 export const personaAvatar = computed(() => activePersonaSession()?.avatar);
+
+/** The active persona's mascot coat, used whenever no custom photograph takes priority. */
+export const activePersonaCoat = computed(() => personaCoatOf(activePersonaSession()));
+
+/** The concise role line the active persona was created with, when one was written. */
+export const activePersonaDescription = computed(() => activePersonaSession()?.description);
 
 /** Descendant sessions under the currently open (or landing) session, in tree order. */
 export const currentChildSessions = computed<DaemonSession[]>(() => {
@@ -1360,6 +1412,7 @@ function stashTranscript() {
   const previous = transcript;
   transcript = new Transcript(() => activeLanguage(), { persona: () => isPersonaSession() });
   shownVersion = -1;
+  if (previous.rows().length) visibleSurfaceDaemonId = did;
   if (bashRunning() || !previous.rows().length) return;
   if (file) {
     visited.delete(file);
@@ -1683,13 +1736,9 @@ function upsertDaemonSession(session: DaemonSession) {
   // The open session's rows refresh through its own stream (a settle re-lists, as before); every
   // other session reports only here — a status, title or file change re-reads its workspace list.
   const open = client !== undefined && session.id === clientDaemonId.get(client);
-  // A background session that changed status, finished unread, or progressed since stashed
-  // must not replay its stale mid-run `visited` cache on return.
-  if (
-    !open &&
-    prev &&
-    (session.status !== prev.status || session.unread || session.lastActive !== prev.lastActive)
-  ) {
+  // A background session that changed status or finished unread must not replay its stale
+  // settled `visited` cache on return; a still-running one resumes from it through the replay.
+  if (!open && prev && (session.status !== prev.status || session.unread)) {
     if (session.file) visited.delete(session.file);
     visitedByDaemon.delete(session.id);
   }
@@ -1852,7 +1901,7 @@ async function restartDaemonForUpgrade(daemon: DaemonClient): Promise<{ accepted
 }
 
 /** A persona's session id, starting it on its own preferred engine the first time it is asked for. */
-export async function ensurePersonalAgent(personaId = "default", options?: { name?: string; description?: string }): Promise<string | undefined> {
+export async function ensurePersonalAgent(personaId = "default", options?: { name?: string; description?: string; coat?: CoatId; agentId?: string }): Promise<string | undefined> {
   const heldNow = personalAgents().find((persona) => (persona.personaId ?? "default") === personaId);
   if (heldNow) {
     if (personaId === "default" && heldNow.agentId && storedPersonaChoice("default")?.agentId !== heldNow.agentId) {
@@ -1869,9 +1918,9 @@ export async function ensurePersonalAgent(personaId = "default", options?: { nam
     // first click was waiting. Re-read it rather than racing a duplicate persona.
     const held = personalAgents().find((persona) => (persona.personaId ?? "default") === personaId);
     if (held) return held.id;
-    seedPersonaChoice(personaId);
+    seedPersonaChoice(personaId, options?.agentId);
     const stored = storedPersonaChoice(personaId);
-    const agentId = stored?.agentId ?? preferredAgentId();
+    const agentId = options?.agentId ?? stored?.agentId ?? preferredAgentId();
     const choice = storedPersonaAgentChoice(personaId, agentId);
     let startDaemon = daemon;
     if (personaId !== "default" && startDaemon.needsUpgrade()) {
@@ -1895,6 +1944,7 @@ export async function ensurePersonalAgent(personaId = "default", options?: { nam
         personaId,
         personaName: options?.name,
         personaDescription: options?.description,
+        personaCoat: options?.coat,
         agentId,
         model: choice?.model && `${choice.model.provider}/${choice.model.id}`,
         thinking: choice?.thinkingLevel,
@@ -1930,7 +1980,7 @@ export async function ensurePersonalAgent(personaId = "default", options?: { nam
 }
 
 /** Creates a custom persona in its own daemon folder, then answers with its new session id. */
-export async function createPersonalAgent(name: string, description?: string): Promise<string | undefined> {
+export async function createPersonalAgent(name: string, description?: string, options?: { coat?: CoatId; agentId?: string }): Promise<string | undefined> {
   const display = name.replace(/\s+/g, " ").trim();
   if (!display) return undefined;
   const base = display.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^[-.]+|[-.]+$/g, "").slice(0, 32) || "persona";
@@ -1938,8 +1988,8 @@ export async function createPersonalAgent(name: string, description?: string): P
   const root = base === "pip" || base === "default" ? "persona" : base;
   let personaId = root;
   for (let n = 2; taken.has(personaId); n++) personaId = `${root}-${n}`.slice(0, 48);
-  seedPersonaChoice(personaId);
-  return ensurePersonalAgent(personaId, { name: display, description });
+  seedPersonaChoice(personaId, options?.agentId ?? activeAgentId());
+  return ensurePersonalAgent(personaId, { name: display, description, coat: options?.coat, agentId: options?.agentId });
 }
 
 /** Renames a persona: the daemon owns the session title and the `PERSONA.md` heading together. */
@@ -1960,6 +2010,25 @@ export async function setPersonalAgentAvatar(sessionId: string, sourcePath: stri
   const daemon = await ensureDaemon();
   if (!daemon) return false;
   const updated = await attempt(tr("Could not change the avatar", "无法更换头像"), () => daemon.updatePersona(sessionId, { avatar: sourcePath }));
+  if (!updated) return false;
+  upsertDaemonSession(updated);
+  return true;
+}
+
+/** Saves the persona's mascot coat. A custom photograph still takes visual priority until reset. */
+export async function setPersonalAgentCoat(sessionId: string, coat: CoatId): Promise<boolean> {
+  let daemon = await ensureDaemon();
+  if (!daemon) return false;
+  if (daemon.needsUpgrade()) {
+    const upgraded = await restartDaemonForUpgrade(daemon);
+    if (!upgraded.accepted) {
+      toast("warning", tr("pipi is finishing an update. Retry when running sessions finish, or restart pipi.", "pipi 正在完成更新，请等运行中的会话结束后重试，或重启 pipi。"));
+      return false;
+    }
+    daemon = upgraded.daemon;
+    if (!daemon) return false;
+  }
+  const updated = await attempt(tr("Could not change the avatar", "无法更换头像"), () => daemon!.updatePersona(sessionId, { coat }));
   if (!updated) return false;
   upsertDaemonSession(updated);
   return true;
@@ -2624,6 +2693,7 @@ export async function switchAgentHarness(nextAgentId: string) {
         persona: true,
         replacePersona: pip.id,
         personaId,
+        personaCoat: pip.coat,
         agentId: nextAgentId,
         model: choice?.model && `${choice.model.provider}/${choice.model.id}`,
         thinking: choice?.thinkingLevel,

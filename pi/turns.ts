@@ -962,12 +962,47 @@ export interface TurnFolds {
   keepMounted?: (id: string) => boolean;
 }
 
+interface MediaCacheEntry<T> {
+  cwd?: string;
+  home?: string;
+  value: T;
+}
+
 /**
- * Projects the transcript's flat rows into the rows the chat shows.
- *
- * A turn's process shows as the reader left it (`folds.chosen`), else by
- * default: open while the run is on it, folded once it is over.
+ * Media extraction is pure for an immutable transcript row, but the projection
+ * asks it of every settled row on every streaming delta. Keying it by the row
+ * object keeps repeated projections O(changed rows) without risking stale data:
+ * a row whose content changes is a different object, and workspace context is
+ * part of the cache entry.
  */
+const presentedMediaCache = new WeakMap<ToolRow, MediaCacheEntry<ReturnType<typeof extractPresentedMedia>>>();
+const toolResultMediaCache = new WeakMap<ToolRow, MediaCacheEntry<MediaItem[]>>();
+const markdownMediaCache = new WeakMap<DisplayTextRow, MediaCacheEntry<Set<string>>>();
+
+function cachedPresentedMedia(row: ToolRow, cwd?: string, home?: string) {
+  const hit = presentedMediaCache.get(row);
+  if (hit && hit.cwd === cwd && hit.home === home) return hit.value;
+  const value = extractPresentedMedia(row, cwd, home);
+  presentedMediaCache.set(row, { cwd, home, value });
+  return value;
+}
+
+function cachedToolResultMedia(row: ToolRow, cwd?: string, home?: string) {
+  const hit = toolResultMediaCache.get(row);
+  if (hit && hit.cwd === cwd && hit.home === home) return hit.value;
+  const value = extractToolResultMedia(row, cwd, home);
+  toolResultMediaCache.set(row, { cwd, home, value });
+  return value;
+}
+
+function cachedMarkdownMediaPaths(row: DisplayTextRow, cwd?: string, home?: string) {
+  const hit = markdownMediaCache.get(row);
+  if (hit && hit.cwd === cwd && hit.home === home) return hit.value;
+  const value = extractMarkdownMediaPaths(row.text, cwd, home);
+  markdownMediaCache.set(row, { cwd, home, value });
+  return value;
+}
+
 function mediaItemKey(item: MediaItem): string | undefined {
   if (item.path) return `path:${item.path}`;
   if (item.remoteUrl) return `url:${item.remoteUrl}`;
@@ -1015,6 +1050,12 @@ export function extractDelegatedSessions(tools: readonly ToolRow[]): PipDelegate
   return out;
 }
 
+/**
+ * Projects the transcript's flat rows into the rows the chat shows.
+ *
+ * A turn's process shows as the reader left it (`folds.chosen`), else by
+ * default: open while the run is on it, folded once it is over.
+ */
 export function buildDisplayRows(
   rows: readonly Row[],
   sessionRunning = false,
@@ -1026,6 +1067,23 @@ export function buildDisplayRows(
   const persona = context?.persona === true;
   const lang: Lang = context?.lang ?? "en";
   const out: DisplayRow[] = [];
+  /**
+   * Whether every row from an index to the end is a queued user bubble. The
+   * running-turn test asks this suffix question once per turn; building the
+   * suffix answer once keeps a long conversation O(rows) instead of slicing
+   * the rest of the transcript for every turn on every streaming delta.
+   */
+  let onlyQueuedUsersFrom: boolean[] | undefined;
+  if (sessionRunning) {
+    onlyQueuedUsersFrom = new Array<boolean>(rows.length + 1);
+    let onlyQueuedUsers = true;
+    onlyQueuedUsersFrom[rows.length] = true;
+    for (let at = rows.length - 1; at >= 0; at--) {
+      const rest = rows[at];
+      onlyQueuedUsers = onlyQueuedUsers && rest.kind === "user" && Boolean(rest.queued);
+      onlyQueuedUsersFrom[at] = onlyQueuedUsers;
+    }
+  }
   /** The reader folded the work the next turn carries on. */
   let hushed = false;
   let i = 0;
@@ -1081,7 +1139,7 @@ export function buildDisplayRows(
           turnTools.push(cur);
           if (cur.background && isToolActive(cur.status)) backgroundStep = cur;
           if (cur.status === "done") {
-            const presented = extractPresentedMedia(cur, context?.cwd, context?.home);
+            const presented = cachedPresentedMedia(cur, context?.cwd, context?.home);
             if (presented && presented.items.length > 0) {
               toolPresentedMedia.push({
                 kind: "media",
@@ -1090,7 +1148,7 @@ export function buildDisplayRows(
                 items: presented.items,
               });
             } else if (classifyTool(cur.name).category !== "read" && (cur.imageBlocks?.length || cur.resources?.length)) {
-              const items = extractToolResultMedia(cur, context?.cwd, context?.home);
+              const items = cachedToolResultMedia(cur, context?.cwd, context?.home);
               if (items.length > 0) {
                 autoMedia.push({ kind: "media", id: `media:${cur.id}`, items });
               }
@@ -1110,7 +1168,7 @@ export function buildDisplayRows(
     const answerPaths = new Set<string>();
     for (const ans of answer) {
       if (ans.kind !== "text") continue;
-      for (const p of extractMarkdownMediaPaths(ans.text, context?.cwd, context?.home)) answerPaths.add(p);
+      for (const p of cachedMarkdownMediaPaths(ans, context?.cwd, context?.home)) answerPaths.add(p);
     }
     const seenKeys = new Set<string>();
     const surfacedMedia: MediaDisplayRow[] = [];
@@ -1145,7 +1203,7 @@ export function buildDisplayRows(
     // though for a moment — the message sent, its row not here yet — it is still the last.
     // Bubbles the queue still holds trail the end but were not sent into the run: they
     // cut nothing short — the turn goes on until their echo lands them among the rows.
-    const running = sessionRunning && rows.slice(i).every((rest) => rest.kind === "user" && rest.queued) && !answered && !tailClosed;
+    const running = sessionRunning && onlyQueuedUsersFrom![i] && !answered && !tailClosed;
 
     if (persona) {
       // Pip (personal agent) uses non-streaming IM delivery: thinking, tool calls

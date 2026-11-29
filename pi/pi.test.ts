@@ -36,7 +36,7 @@ function pipe() {
     end: () => undefined,
     kill: () => undefined,
   };
-  return { transport, written, say: (record: object) => out(`${JSON.stringify(record)}\n`), die: () => exit({ code: 1 }) };
+  return { transport, written, say: (record: object) => out(`${JSON.stringify(record)}\n`), sayChunk: (chunk: string) => out(chunk), die: () => exit({ code: 1 }) };
 }
 
 test("correlates responses by id, out of order, and rejects failures", async () => {
@@ -55,6 +55,24 @@ test("correlates responses by id, out of order, and rejects failures", async () 
   const pending = client.request("get_messages");
   die();
   await expect(pending).rejects.toThrow("exited");
+});
+
+test("a response hook lands before events that share its stdout chunk", async () => {
+  const { transport, written, sayChunk } = pipe();
+  const order: string[] = [];
+  const client = new PiClient(transport, {
+    onEvent: () => order.push("event"),
+    onResponse: () => order.push("response"),
+    onUiRequest: () => undefined,
+    onExit: () => undefined,
+  });
+  const state = client.request("get_state");
+  const id = JSON.parse(written[0]).id;
+  sayChunk(
+    `${JSON.stringify({ id, type: "response", command: "get_state", success: true, data: { sessionId: "s" } })}\n${JSON.stringify({ type: "agent_start" })}\n`,
+  );
+  expect(order).toEqual(["response", "event"]);
+  expect((await state).sessionId).toBe("s");
 });
 
 test("rebuilds a streamed turn into rows and joins tool results to their calls", () => {
@@ -333,6 +351,69 @@ test("tool results read ahead of the merged message do not scramble its blocks o
     { role: "user", content: "next", timestamp: 4 } as never,
   ]);
   expect(t2.rows()).toMatchObject([{ kind: "user" }, { kind: "tool", id: "orphan", status: "done", output: "out orphan" }, { kind: "user" }]);
+});
+
+test("a reattached pending ACP turn reconciles the final merged message instead of appending its early steps", () => {
+  // Distilled from a real Devin session file: the bridge persists each tool
+  // result before the one assistant message that carries every content block.
+  // A split pane attaching mid-run receives those results plus a
+  // `stopReason: "pending"` assistant snapshot, then the answer keeps streaming.
+  const user = { role: "user", content: [{ type: "text", text: "redo onboarding" }], timestamp: 1 } as never;
+  const result = (id: string, toolName: string, text: string) =>
+    ({ role: "toolResult", toolCallId: id, toolName, content: [{ type: "text", text }], isError: false, timestamp: 2 }) as never;
+  const steps = [
+    { type: "thinking", thinking: "I need to perform a large coding task, starting by syncing" },
+    { type: "toolCall", id: "call_exec", name: "exec", arguments: { command: "pwd && git status --short --branch" } },
+    { type: "thinking", thinking: "I need to read the DESIGN sections from the full file" },
+    { type: "toolCall", id: "call_read", name: "read", arguments: { file_path: "DESIGN.md" } },
+  ];
+  const pendingBase = {
+    role: "assistant",
+    content: steps,
+    stopReason: "pending",
+    turnStart: true,
+    timestamp: 3,
+  };
+  const pending = pendingBase as never;
+
+  const t = new Transcript();
+  // SplitPane's load shape: no explicit `working` flag. The pending message itself
+  // is authoritative proof that the run is still going.
+  t.load([user, result("call_exec", "exec", ""), result("call_read", "read", "347 lines (truncated)"), pending]);
+  const update = (assistantMessageEvent: object) => t.apply({ type: "message_update", assistantMessageEvent } as never);
+  update({ type: "text_start", contentIndex: 4 });
+  update({ type: "text_end", contentIndex: 4, content: "Done — committed locally, not pushed." });
+  const merged = {
+    ...pendingBase,
+    content: [...steps, { type: "text", text: "Done — committed locally, not pushed." }],
+    stopReason: "stop",
+  } as never;
+  t.apply({ type: "message_end", message: merged });
+  t.apply({ type: "agent_settled" });
+
+  expect(t.rows()).toMatchObject([
+    { kind: "user" },
+    { kind: "thinking", text: "I need to perform a large coding task, starting by syncing" },
+    { kind: "tool", id: "call_exec", status: "done" },
+    { kind: "thinking", text: "I need to read the DESIGN sections from the full file" },
+    { kind: "tool", id: "call_read", status: "done", output: "347 lines (truncated)" },
+    { kind: "text", text: "Done — committed locally, not pushed.", final: true },
+  ]);
+  expect(t.rows()).toHaveLength(6);
+
+  // The same settled JSONL replay (results before the merged assistant message)
+  // is ordered and successful too.
+  const replayed = new Transcript();
+  replayed.load([user, result("call_exec", "exec", ""), result("call_read", "read", "347 lines (truncated)"), merged]);
+  expect(replayed.rows()).toMatchObject([
+    { kind: "user" },
+    { kind: "thinking" },
+    { kind: "tool", id: "call_exec", status: "done" },
+    { kind: "thinking" },
+    { kind: "tool", id: "call_read", status: "done" },
+    { kind: "text", text: "Done — committed locally, not pushed.", final: true },
+  ]);
+  expect(replayed.rows()).toHaveLength(6);
 });
 
 test("groups interleaved reasoning and tool calls between commentary boundaries into one collapsed activity row", () => {
