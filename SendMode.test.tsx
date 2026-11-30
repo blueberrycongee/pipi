@@ -3,8 +3,8 @@
 // choice holds for the button and Enter alike until changed again.
 import { expect, open, test } from "nsh/test";
 
-const launch = (scenario = "welcome") =>
-  open("./Harness.tsx", { width: 1180, height: 780, platform: "macos", locale: "en-US", storage: { "harness.scenario": scenario } });
+const launch = (scenario = "welcome", storage: Record<string, string> = {}) =>
+  open("./Harness.tsx", { width: 1180, height: 780, platform: "macos", locale: "en-US", storage: { "harness.scenario": scenario, ...storage } });
 
 test("the send button's menu picks how a message goes into a run, and Enter follows", async () => {
   const app = await launch("slow");
@@ -38,6 +38,29 @@ test("the send button's menu picks how a message goes into a run, and Enter foll
   await app.waitFor("text:do this instead", { timeout: 15000 });
   await app.waitUntil(() => app.count("label:Conversation >> label:Edit queued message") >= 2);
   expect(app.texts()).toContain("do this instead");
+}, 90000);
+
+test("a personal agent's round send has no mode menu and always steers", async () => {
+  const app = await launch("stream", { "pipi.prefs.v1": JSON.stringify({ sendMode: "queue" }) });
+  await app.waitFor("text:What are we building?");
+  await app.press("id:sidebar-pip");
+  await app.waitFor("id:composer-add");
+  expect(app.count("label:Send options")).toBe(0);
+
+  await app.type("label:Message", "make a plan in steps");
+  await app.submit("label:Message");
+  await app.waitFor("text:I'll start by looking at how the project is laid out.", { timeout: 10000 });
+
+  await app.type("label:Message", "correct the course");
+  expect(app.count("label:Send options")).toBe(0);
+  await app.press("label:Interrupt & send");
+  await app.waitFor("text:correct the course", { timeout: 10000 });
+  await app.waitFor("text:Everything else is as it was, and the tests pass.", { timeout: 20000 });
+
+  const steered = app.layout("text:correct the course")!;
+  const answer = app.layout("text:Everything else is as it was, and the tests pass.")!;
+  expect(steered.y).toBeLessThan(answer.y);
+  expect(app.count("label:Send options")).toBe(0);
 }, 90000);
 
 // The menu is anchored to an invisible column at the composer's right edge so

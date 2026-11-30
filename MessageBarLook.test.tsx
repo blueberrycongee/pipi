@@ -29,6 +29,7 @@ const launch = (
     locale?: string;
     wallpaper?: boolean;
     fontSizes?: { ui: number; reading: number; code: number };
+    pace?: number;
   } = {},
 ) =>
   open("./Harness.tsx", {
@@ -43,6 +44,7 @@ const launch = (
       "harness.history": HISTORY,
       "pipi.prefs.v1": JSON.stringify({ appearance: colorScheme, ...(options.fontSizes ? { fontSizes: options.fontSizes } : {}) }),
       ...(options.wallpaper ? { "harness.wallpaper": "{}" } : {}),
+      ...(options.pace ? { "harness.pace": String(options.pace) } : {}),
     },
   });
 
@@ -63,7 +65,7 @@ function barBoxes(app: App) {
     add: app.layout("id:composer-add")!,
     input: app.layout("id:composer-input")!,
     permission: app.layout("id:composer-permission")!,
-    send: app.layout("id:composer-send-capsule")!,
+    send: app.layout("id:composer-send")!,
   };
 }
 
@@ -81,12 +83,17 @@ async function shot(app: App, path: string): Promise<Uint8Array | undefined> {
 
 function expectSingleLineGeometry(app: App) {
   const boxes = barBoxes(app);
-  const placeholder = app.layout("id:composer-placeholder")!;
+  const placeholder = app.layout("id:composer-placeholder");
   const center = centerY(boxes.capsule);
-  for (const box of [boxes.add, boxes.input, boxes.permission, boxes.send, placeholder]) {
+  for (const box of [boxes.add, boxes.input, boxes.permission, boxes.send, ...(placeholder ? [placeholder] : [])]) {
     expect(Math.abs(centerY(box) - center)).toBeLessThanOrEqual(1);
     expect(Math.abs(topInset(boxes.capsule, box) - bottomInset(boxes.capsule, box))).toBeLessThanOrEqual(1);
   }
+  expect(boxes.send.width).toBe(28);
+  expect(boxes.send.height).toBe(28);
+  const actionInset = boxes.capsule.height / 2 - 14;
+  expect(Math.abs(boxes.add.x - boxes.capsule.x - actionInset)).toBeLessThanOrEqual(1);
+  expect(Math.abs(boxes.capsule.x + boxes.capsule.width - (boxes.send.x + boxes.send.width) - actionInset)).toBeLessThanOrEqual(1);
   return boxes;
 }
 
@@ -104,6 +111,34 @@ test("the centered message bar holds in Chinese", async () => {
   await openPersona(app);
   expectSingleLineGeometry(app);
   await shot(app, ".nsh/shots/message-bar-zh.png");
+  await app.type("id:composer-input", "你好，Pip");
+  await app.wait(80);
+  expectSingleLineGeometry(app);
+  await shot(app, ".nsh/shots/message-bar-zh-text-light.png");
+}, 120000);
+
+test("the centered message bar holds Chinese text in dark", async () => {
+  const app = await launch("dark", { locale: "zh-Hans-CN" });
+  await openPersona(app);
+  await app.type("id:composer-input", "你好，Pip");
+  await app.wait(80);
+  expectSingleLineGeometry(app);
+  await shot(app, ".nsh/shots/message-bar-zh-text-dark.png");
+}, 120000);
+
+test("the stop circle takes the send circle's exact seat", async () => {
+  const app = await launch("light", { pace: 150 });
+  await openPersona(app);
+  const send = expectSingleLineGeometry(app).send;
+  await app.type("id:composer-input", "make a plan in steps");
+  await app.submit("id:composer-input");
+  await app.waitFor("id:composer-stop", { timeout: 10000 });
+  const stop = app.layout("id:composer-stop")!;
+  expect(stop.width).toBe(28);
+  expect(stop.height).toBe(28);
+  expect(Math.abs(stop.x - send.x)).toBeLessThanOrEqual(1);
+  expect(Math.abs(stop.y - send.y)).toBeLessThanOrEqual(1);
+  await shot(app, ".nsh/shots/message-bar-stop.png");
 }, 120000);
 
 test("the centered message bar holds over a wallpaper", async () => {

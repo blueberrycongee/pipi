@@ -975,6 +975,7 @@ export function Composer(props?: { store?: ComposerStore }) {
   const messageBar = () => Boolean(s.personaName?.());
   const inputRestHeight = () => Math.max(MIN_HEIGHT, Math.ceil((MIN_HEIGHT * readingSize()) / FONT_SIZES.reading.default));
   const messageBarRadius = () => Math.round(inputRestHeight() / 2 + 8);
+  const messageBarActionInset = () => inputRestHeight() / 2 - 6;
   const inputVerticalPadding = () => (messageBar() ? Math.max(0, (inputRestHeight() - inputLineHeight()) / 2) : 0);
   const inputFrameHeight = () => Math.max(inputRestHeight(), Math.min(MAX_HEIGHT, Math.ceil(height()) + 2 * inputVerticalPadding()));
   const actionScale = createAnimatedValue(1);
@@ -1053,10 +1054,13 @@ export function Composer(props?: { store?: ComposerStore }) {
   });
 
   const sendMenuOpen = signal(false);
+  effect(() => {
+    if (messageBar()) sendMenuOpen.set(false);
+  });
   /** When a press closed the menu as an outside press, so the button it landed on doesn't reopen it on release. */
   let sendMenuClosedAt = 0;
   const questionOpen = () => s.pendingDialog()?.method === "form";
-  const wireMode = () => (questionOpen() || sendMode() === "queue" ? ("followUp" as const) : ("steer" as const));
+  const wireMode = (): "steer" | "followUp" => (questionOpen() ? "followUp" : messageBar() || sendMode() !== "queue" ? "steer" : "followUp");
   /** A send press: an explicit mode wins; otherwise the menu's choice decides. */
   const fireSend = (mode?: "steer" | "followUp") => void s.send(mode ?? wireMode());
   const chooseDocMention = (row: DocMentionRow) => {
@@ -1076,7 +1080,7 @@ export function Composer(props?: { store?: ComposerStore }) {
     keymap.bind(
       "mod+enter",
       () => {
-        if (s.isActive() && s.isFocused()) submit("followUp");
+        if (s.isActive() && s.isFocused()) submit(messageBar() ? undefined : "followUp");
       },
       { when: "always" },
     ),
@@ -1101,7 +1105,9 @@ export function Composer(props?: { store?: ComposerStore }) {
       ? tr("Queue — sends after the run finishes", "排队发送 — 本轮结束后发送")
       : s.running()
         ? tr("Interrupt & send — sent at the run's next step", "打断发送 — 在本轮的下一步发送")
-        : tr("Send — ⌘↵ queues a follow-up", "发送 — ⌘↵ 排队追问");
+        : messageBar()
+          ? tr("Send", "发送")
+          : tr("Send — ⌘↵ queues a follow-up", "发送 — ⌘↵ 排队追问");
 
   const paste = ({ text, files = [], uris = [] }: PasteEvent) => {
     const pending = (async () => {
@@ -1251,9 +1257,9 @@ export function Composer(props?: { store?: ComposerStore }) {
         <If
           when={showStop()}
           else={
-            <View testID={s.sendTestID ? `${s.sendTestID}-capsule` : "composer-send-capsule"} class={`h-7 shrink-0 flex-row items-stretch rounded-full shadow-sm ${canSend() && hasText() ? "bg-primary" : "bg-muted shadow-none"}`}>
+            messageBar() ? (
               <BaseButton
-                testID={s.sendTestID}
+                testID={s.sendTestID ?? "composer-send"}
                 onPress={() => {
                   sendMenuOpen.set(false);
                   submit();
@@ -1261,33 +1267,49 @@ export function Composer(props?: { store?: ComposerStore }) {
                 disabled={!canSend() || !hasText()}
                 accessibilityLabel={sendLabel()}
                 tooltip={tip(sendTipText(), "enter", "top")}
-                class={`w-8 items-center justify-center rounded-l-full ${PRESS} ${FOCUS_RING} hover:bg-primary/90 active:scale-92 motion-reduce:active:scale-100 disabled:hover:bg-transparent`}
+                class={`size-7 shrink-0 items-center justify-center rounded-full ${PRESS} ${FOCUS_RING} active:scale-92 motion-reduce:active:scale-100 ${canSend() && hasText() ? "bg-primary shadow-sm hover:bg-primary/90" : "bg-muted shadow-none"}`}
               >
                 <Icon name="arrowUp" tone={canSend() && hasText() ? "brand-foreground" : "subtle"} />
               </BaseButton>
-              <View class={`my-1.5 w-px ${canSend() && hasText() ? "bg-brand-foreground/25" : "bg-foreground/10"}`} />
-              <BaseButton
-                onPress={() => {
-                  if (Date.now() - sendMenuClosedAt < 400) {
-                    sendMenuClosedAt = 0;
-                    return;
-                  }
-                  // The menu is the send's: the slash or mention menu behind it would take the press's send.
-                  dismissMenus();
-                  sendMenuOpen.update((v) => !v);
-                }}
-                disabled={!canSend()}
-                accessibilityLabel={tr("Send options", "发送选项")}
-                tooltip={sendMenuOpen() ? undefined : tip(tr("Send options", "发送选项"), undefined, "top")}
-                class={`w-6 items-center justify-center rounded-r-full ${PRESS} ${FOCUS_RING} hover:bg-primary/90 active:scale-92 motion-reduce:active:scale-100 disabled:hover:bg-transparent`}
-              >
-                <Icon name="chevronDown" size={12} tone={canSend() && hasText() ? "brand-foreground" : "subtle"} />
-              </BaseButton>
-            </View>
+            ) : (
+              <View testID={s.sendTestID ? `${s.sendTestID}-capsule` : "composer-send-capsule"} class={`h-7 shrink-0 flex-row items-stretch rounded-full shadow-sm ${canSend() && hasText() ? "bg-primary" : "bg-muted shadow-none"}`}>
+                <BaseButton
+                  testID={s.sendTestID}
+                  onPress={() => {
+                    sendMenuOpen.set(false);
+                    submit();
+                  }}
+                  disabled={!canSend() || !hasText()}
+                  accessibilityLabel={sendLabel()}
+                  tooltip={tip(sendTipText(), "enter", "top")}
+                  class={`w-8 items-center justify-center rounded-l-full ${PRESS} ${FOCUS_RING} hover:bg-primary/90 active:scale-92 motion-reduce:active:scale-100 disabled:hover:bg-transparent`}
+                >
+                  <Icon name="arrowUp" tone={canSend() && hasText() ? "brand-foreground" : "subtle"} />
+                </BaseButton>
+                <View class={`my-1.5 w-px ${canSend() && hasText() ? "bg-brand-foreground/25" : "bg-foreground/10"}`} />
+                <BaseButton
+                  onPress={() => {
+                    if (Date.now() - sendMenuClosedAt < 400) {
+                      sendMenuClosedAt = 0;
+                      return;
+                    }
+                    // The menu is the send's: the slash or mention menu behind it would take the press's send.
+                    dismissMenus();
+                    sendMenuOpen.update((v) => !v);
+                  }}
+                  disabled={!canSend()}
+                  accessibilityLabel={tr("Send options", "发送选项")}
+                  tooltip={sendMenuOpen() ? undefined : tip(tr("Send options", "发送选项"), undefined, "top")}
+                  class={`w-6 items-center justify-center rounded-r-full ${PRESS} ${FOCUS_RING} hover:bg-primary/90 active:scale-92 motion-reduce:active:scale-100 disabled:hover:bg-transparent`}
+                >
+                  <Icon name="chevronDown" size={12} tone={canSend() && hasText() ? "brand-foreground" : "subtle"} />
+                </BaseButton>
+              </View>
+            )
           }
         >
           <BaseButton
-            testID={s.stopTestID}
+            testID={s.stopTestID ?? (messageBar() ? "composer-stop" : undefined)}
             onPress={() => void s.stop()}
             accessibilityLabel={tr("Stop", "停止")}
             tooltip={tip(tr("Stop", "停止"), "escape", "top")}
@@ -1348,7 +1370,10 @@ export function Composer(props?: { store?: ComposerStore }) {
               <View>
                 <ExtensionLines store={s} below={false} />
                 {/* The message bar's round `+` makes the tray: files, photos and documents all arrive through it. */}
-                <View class={messageBar() ? "flex-row items-stretch gap-1.5 py-2 pl-2 pr-2" : "relative"}>
+                <View
+                  class={messageBar() ? "flex-row items-stretch gap-1.5 py-2" : "relative"}
+                  style={messageBar() ? { paddingLeft: messageBarActionInset(), paddingRight: messageBarActionInset() } : undefined}
+                >
                 <If when={messageBar()}>
                   <View class="shrink-0 flex-col justify-end">
                     <View class="flex-row items-center" style={{ height: inputRestHeight() }}>
@@ -1498,46 +1523,48 @@ export function Composer(props?: { store?: ComposerStore }) {
             It takes no presses — they reach the send controls below — so the chevron
             press that closes it as an outside press must not reopen it on release
             (`sendMenuClosedAt`). */}
-        <Popover
-          open={sendMenuOpen()}
-          onOpenChange={(e) => {
-            if (!e.open && e.reason === "pressOutside") sendMenuClosedAt = Date.now();
-            sendMenuOpen.set(e.open);
-          }}
-          placement="top"
-          align="end"
-          offset={8}
-          margin={12}
-          class="pointer-events-none absolute bottom-0 right-0 top-0 w-10"
-          popupClass={`w-64 p-1 ${POPUP}`}
-          popupStyle={popupStyle("top", "end")}
-          popupStartingStyle={popupHiddenStyle("top", "end")}
-          popupEndingStyle={popupLeavingStyle("top", "end")}
-          trigger={<View class="pointer-events-none absolute bottom-0 right-0 top-0 w-10" />}
-        >
-          <Text class={`px-2 pb-1 pt-1.5 ${uiType("xs")} font-medium text-subtle`} role="header">
-            {tr("Send", "发送")}
-          </Text>
-          <Each of={SEND_MODES}>
-            {(mode) => {
-              const meta = () => sendModeText(mode());
-              return (
-                <BaseButton
-                  selected={mode() === sendMode()}
-                  onPress={() => pickSendMode(mode())}
-                  class={`${uiMinHeight(36)} flex-row items-center gap-2 rounded-md corner-squircle px-2 py-1 ${PRESS} hover:bg-accent focus:bg-accent active:bg-accent`}
-                >
-                  <Icon name={meta().icon} size={15} tone={mode() === sendMode() ? "foreground" : "muted-foreground"} />
-                  <View class="min-w-0 flex-1">
-                    <Text class={`truncate ${uiType("base")} text-foreground`}>{meta().label}</Text>
-                    <Text class={`truncate ${uiType("xs")} text-subtle`}>{meta().hint}</Text>
-                  </View>
-                  <View class="w-4 shrink-0 items-center">{mode() === sendMode() ? <Icon name="check" size={14} tone="brand-text" /> : null}</View>
-                </BaseButton>
-              );
+        <If when={!messageBar()}>
+          <Popover
+            open={sendMenuOpen()}
+            onOpenChange={(e) => {
+              if (!e.open && e.reason === "pressOutside") sendMenuClosedAt = Date.now();
+              sendMenuOpen.set(e.open);
             }}
-          </Each>
-        </Popover>
+            placement="top"
+            align="end"
+            offset={8}
+            margin={12}
+            class="pointer-events-none absolute bottom-0 right-0 top-0 w-10"
+            popupClass={`w-64 p-1 ${POPUP}`}
+            popupStyle={popupStyle("top", "end")}
+            popupStartingStyle={popupHiddenStyle("top", "end")}
+            popupEndingStyle={popupLeavingStyle("top", "end")}
+            trigger={<View class="pointer-events-none absolute bottom-0 right-0 top-0 w-10" />}
+          >
+            <Text class={`px-2 pb-1 pt-1.5 ${uiType("xs")} font-medium text-subtle`} role="header">
+              {tr("Send", "发送")}
+            </Text>
+            <Each of={SEND_MODES}>
+              {(mode) => {
+                const meta = () => sendModeText(mode());
+                return (
+                  <BaseButton
+                    selected={mode() === sendMode()}
+                    onPress={() => pickSendMode(mode())}
+                    class={`${uiMinHeight(36)} flex-row items-center gap-2 rounded-md corner-squircle px-2 py-1 ${PRESS} hover:bg-accent focus:bg-accent active:bg-accent`}
+                  >
+                    <Icon name={meta().icon} size={15} tone={mode() === sendMode() ? "foreground" : "muted-foreground"} />
+                    <View class="min-w-0 flex-1">
+                      <Text class={`truncate ${uiType("base")} text-foreground`}>{meta().label}</Text>
+                      <Text class={`truncate ${uiType("xs")} text-subtle`}>{meta().hint}</Text>
+                    </View>
+                    <View class="w-4 shrink-0 items-center">{mode() === sendMode() ? <Icon name="check" size={14} tone="brand-text" /> : null}</View>
+                  </BaseButton>
+                );
+              }}
+            </Each>
+          </Popover>
+        </If>
       </View>
       <Reveal open={Boolean(statusLine())}>
         <Text class={`w-full max-w-180 self-center truncate px-3 pt-2 text-center ${uiType("xs")} text-subtle`}>{shownStatus()}</Text>

@@ -98,6 +98,10 @@ export interface SmsThrowFlight {
   measureAttempts: number;
   /** The first slot read can race the list's bottom-follow correction; a same-slot read one frame later confirms the scroll-invariant Y. */
   measureConfirmed: boolean;
+  /** A row landed or grew above this flight's slot after a measurement already started: its scroll-invariant Y is not trustworthy until measured again. */
+  targetShifted: boolean;
+  /** The measurement now crossing the bridge may predate that insertion, so one more read is owed after it returns. */
+  remeasureAfterInflight: boolean;
   springSeq: number;
   finished: boolean;
   cancelled: boolean;
@@ -254,7 +258,7 @@ export function noteThrowScrollMetrics(offsetY: number, contentHeight: number, v
   // chasing a moving target. Only genuine growth of the scrollable content
   // (a burst sibling, a streaming reply) moves the resting slot and retargets.
   for (const flight of active) {
-    if (flight.finished || flight.cancelled || !flight.hasMeasuredTarget) continue;
+    if (flight.finished || flight.cancelled || !flight.hasMeasuredTarget || flight.targetShifted) continue;
     retargetFlight(flight, flight.targetX, flight.invariantY - scrollMetrics.maxOffset);
   }
 }
@@ -307,6 +311,25 @@ export function registerThrowBubbleNode(rowId: string, node: ViewRef | undefined
   };
 }
 
+/**
+ * A row landed or grew above this flight's real slot. Scrolling alone never
+ * changes the slot's content-coordinate `invariantY`, but insertion above it
+ * does — so the flight gets one lightweight re-measure and its native springs
+ * bend onto the pushed-down seat instead of landing on the inserted row.
+ * Ordinary flights keep their two-measure ceiling: this is armed only by an
+ * actual transcript change before the target row.
+ */
+export function invalidateSmsThrowTarget(rowId: string) {
+  const flight = untracked(flights).find((f) => f.id === rowId);
+  if (!flight || flight.finished || flight.cancelled) return;
+  if (!flight.hasMeasuredTarget && !flight.measuringTarget) return;
+  flight.targetShifted = true;
+  flight.measureConfirmed = false;
+  flight.measureAttempts = Math.min(flight.measureAttempts, 1);
+  if (flight.measuringTarget) flight.remeasureAfterInflight = true;
+  else scheduleTargetMeasure(flight);
+}
+
 /** Measures the real bubble slot one frame after mount, then confirms it once
  * on the next frame. The first read bends the already-running estimate spring
  * onto the exact slot with its velocity intact; the confirmation catches a
@@ -344,8 +367,21 @@ function measureFlightTarget(flight: SmsThrowFlight) {
         return;
       }
       const firstMeasure = !flight.hasMeasuredTarget;
+      const mayPredateShift = flight.remeasureAfterInflight;
+      flight.remeasureAfterInflight = false;
+      if (mayPredateShift) {
+        // This read crossed the bridge beside the insertion and may still name
+        // the slot where it was before it. Do not let it become the invariant:
+        // the next read is the first one known to be after the push-down.
+        flight.measureConfirmed = false;
+        flight.measureAttempts = Math.min(flight.measureAttempts, 1);
+        scheduleTargetMeasure(flight);
+        return;
+      }
       const measuredX = bubbleBox.pagePosition.x - rootBox.pagePosition.x;
       const measuredY = bubbleBox.pagePosition.y - rootBox.pagePosition.y;
+      const wasShifted = flight.targetShifted;
+      flight.targetShifted = false;
       flight.targetWidth = bubbleBox.bounds.size.width;
       flight.targetHeight = bubbleBox.bounds.size.height;
       // Scroll-invariant content position: measuredY + scrollY at the same
@@ -353,7 +389,7 @@ function measureFlightTarget(flight: SmsThrowFlight) {
       // `invariantY - offset` — every later scroll event retargets with math.
       flight.invariantY = measuredY + scrollY;
       flight.hasMeasuredTarget = true;
-      retargetFlight(flight, measuredX, flight.invariantY - scrollMetrics.maxOffset, firstMeasure);
+      retargetFlight(flight, measuredX, flight.invariantY - scrollMetrics.maxOffset, firstMeasure || wasShifted);
       if (firstMeasure) scheduleTargetMeasure(flight);
       else flight.measureConfirmed = true;
     })
@@ -388,7 +424,7 @@ function retargetFlight(flight: SmsThrowFlight, x: number, y: number, force = fa
 
 function settleFlight(flight: SmsThrowFlight) {
   if (flight.cancelled || flight.finished) return;
-  if (!scrollAtRest()) {
+  if (flight.targetShifted || flight.measuringTarget || flight.measureScheduled || !scrollAtRest()) {
     clearTimeout(flight.finishTimer);
     flight.finishTimer = setTimeout(() => settleFlight(flight), 40);
     return;
@@ -565,6 +601,8 @@ export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: bo
     measureScheduled: false,
     measureAttempts: 0,
     measureConfirmed: false,
+    targetShifted: false,
+    remeasureAfterInflight: false,
     springSeq: 0,
     finished: false,
     cancelled: false,

@@ -64,7 +64,8 @@ import { Icon } from "../ui/Icon";
 import { DURATION, EASING, enterStagger, keepLast, markRowsSeen, popupHiddenStyle, popupLeavingStyle, popupStyle, PATIENCE_MS, Presence, SPRING } from "../ui/motion";
 import { motionTraceOn, traceMotion } from "../ui/motion-trace";
 import { pushWave } from "../ui/bubble-lag";
-import { noteThrowScrollMetrics, notifyThrowComposerLayout, registerThrowScrollValue, resetSmsThrows, setThrowPaneSize, unregisterThrowScrollValue } from "../ui/pip-throw";
+import { activeThrowFlights, invalidateSmsThrowTarget, noteThrowScrollMetrics, notifyThrowComposerLayout, registerThrowScrollValue, resetSmsThrows, setThrowPaneSize, unregisterThrowScrollValue } from "../ui/pip-throw";
+import { isSmsWaveRow, pipFollowChange } from "../lib/pip-follow";
 import { RollingText } from "../ui/RollingText";
 import { tip } from "../ui/Tip";
 import { FOCUS_RING, GLASS_REGULAR, POPUP, PRESS, PRESS_SCALE } from "../ui/styles";
@@ -1423,49 +1424,73 @@ export function Chat() {
   // small-step path is an unanimated jump), then let the platform's animated
   // end scroll carry the new row. The pin follows later measurements, so the
   // row's real height never snaps the column either.
-  let lastGlide = "";
-  const glideEndIntoPlace = (rowId: string) => {
+  // Coalesce the send cue and the row-diff pass when both name the same
+  // insertion in one JS turn, but never dedupe across later commits: an edit
+  // or a second concurrent insertion under the same row still needs its own
+  // end-pin. Once the command is issued, the list's pin retargets itself as
+  // measurements arrive; the pin — not `maintainVisibleContentPosition`'s
+  // small-step path — carries the insertion smoothly.
+  let glideInTurn = false;
+  const glideEndIntoPlace = () => {
     const targetList = list;
     if (!targetList || listKey !== untracked(conversationKey) || !listReady || reduceMotion()) return;
     suppressFollowForGlide();
-    const mine = `${listKey}:${rowId}`;
-    if (mine === lastGlide) return;
-    lastGlide = mine;
+    if (glideInTurn) return;
+    glideInTurn = true;
+    queueMicrotask(() => {
+      glideInTurn = false;
+    });
     targetList.scrollToEnd({ animated: true });
   };
 
-  // Subtle iMessage elastic lag wave for settled bubbles above a newly appended
-  // persona tail message when the conversation is scrollable and following the end.
+  // A persona conversation's tail is a keyed sequence, not just its last row.
+  // A concurrent Pip reply can be committed above a just-sent staged bubble,
+  // and an edit/media/delegation row can replace or join the sequence under it.
+  // Any of those moves the end; while the reader follows it, one animated
+  // end-pin carries the change. Rows that arrive while the reader is away are
+  // folded into the snapshot instead, so they never pull a free reading position.
   let lagTrackedKey = -1;
-  let lagSeenIds = new Set<string>();
+  let lagRows: readonly ChatRow[] = [];
   effect(() => {
     const key = conversationKey();
     const rows = displayRows();
     untracked(() => {
       if (key !== lagTrackedKey) {
         lagTrackedKey = key;
-        lagSeenIds = new Set(rows.map((r) => r.id));
+        lagRows = rows;
         return;
       }
       if (!isPersonaSession() || !bottomFollowing()) {
-        for (const r of rows) lagSeenIds.add(r.id);
+        lagRows = rows;
         return;
       }
-      const last = rows[rows.length - 1];
-      const isNewSmsTail =
-        last &&
-        !lagSeenIds.has(last.id) &&
-        ((last.kind === "user" && Boolean(last.sms)) || (last.kind === "pip-bubble" && !last.edited));
-      for (const r of rows) lagSeenIds.add(r.id);
-      if (isNewSmsTail) {
-        glideEndIntoPlace(last.id);
-        if (!reduceMotion() && lastMax > 4 && rows.length > 1) {
-          const above = rows
-            .slice(Math.max(0, rows.length - 25), rows.length - 1)
-            .map((row) => row.id)
-            .reverse();
-          pushWave(above, last.kind === "user" ? 56 : 64);
+      const change = pipFollowChange(lagRows, rows);
+      lagRows = rows;
+      if (change.firstIndex < 0) return;
+
+      // The reader's own drag always wins. The row snapshot above still moves
+      // on, and the throw target below is still corrected; only the competing
+      // end-pin waits for the drag to end.
+      if (!isDragging) glideEndIntoPlace();
+
+      // A throw's target is scroll-invariant, not insertion-invariant. When
+      // this change stands before a bubble still in flight, its content Y has
+      // moved down by the inserted/grown rows: measure that slot once more.
+      const flying = activeThrowFlights();
+      if (flying.length > 0) {
+        for (const flight of flying) {
+          const targetIndex = rows.findIndex((row) => row.id === flight.id);
+          if (targetIndex > change.firstIndex) invalidateSmsThrowTarget(flight.id);
         }
+      }
+
+      const wave = [...change.added].reverse().find(({ row }) => isSmsWaveRow(row));
+      if (wave && !reduceMotion() && lastMax > 4 && wave.index > 0) {
+        const above = rows
+          .slice(Math.max(0, wave.index - 25), wave.index)
+          .map((row) => row.id)
+          .reverse();
+        pushWave(above, wave.row.kind === "user" ? 56 : 64);
       }
     });
   });
@@ -1518,7 +1543,7 @@ export function Chat() {
       if (list && listKey === conversationKey() && listReady) {
         if (isPersonaSession()) {
           if (reduceMotion()) list.scrollToEnd({ animated: false });
-          else glideEndIntoPlace(cue.rowId);
+          else glideEndIntoPlace();
         } else if (!wasFollowing || wasAway) {
           list.scrollToEnd({ animated: !reduceMotion() });
         }

@@ -81,7 +81,11 @@ function entersOnce(samples: Sample[]) {
   expect(ids.length).toBe(3);
   for (const id of ids) {
     const s = series(samples, id).filter((x) => x.v.eo !== undefined);
-    expect(s[0].v.eo).toBeLessThan(0.2);
+    // The entrance is alive from the keypress frame, so the first display-frame
+    // sample can already be one frame into the ~90ms easeOutCubic rise — 0.25 at
+    // 120Hz, 0.46 at 60Hz. Born-invisible is the monotonic rise below plus a
+    // first sample still inside its opening frame, never a frame at full ink.
+    expect(s[0].v.eo).toBeLessThan(0.5);
     let peak = 0;
     for (const x of s) {
       expect(x.v.dim ?? 1).toBe(1);
