@@ -130,22 +130,28 @@ test("a burst of three sends under a full conversation glides the column — no 
   print(samples, /^(footer|list|u\d+#row|user:u\d+)$/);
   entersOnce(samples);
   oneSeat(samples);
-  // Every row of the column, frame to frame: a glide moves a few points a frame; a snap moved 65–77.
-  let worst = { d: 0, id: "", t: 0 };
+  // Every row of the column, frame to frame: a glide moves a few points in a
+  // 120Hz frame; a snap moved 65–77. Normalize the rare longer display-frame
+  // gap back to that frame (capped at two, so a real snap cannot hide in it):
+  // on a 60Hz frame the same velocity covers twice the distance.
+  const frameScale = (dt: number) => Math.min(2, Math.max(1, dt / 8.33));
+  let worst = { d: 0, raw: 0, id: "", t: 0 };
   for (const id of new Set(samples.filter((s) => /^(user|pip-bubble|pip-footer):/.test(s.id)).map((s) => s.id))) {
     const s = series(samples, id).filter((x) => x.v.y !== undefined);
     for (let i = 1; i < s.length; i++) {
-      const d = Math.abs(s[i].v.y + (s[i].v.lag ?? 0) - (s[i - 1].v.y + (s[i - 1].v.lag ?? 0)));
-      if (d > worst.d) worst = { d, id, t: s[i].t };
+      const raw = Math.abs(s[i].v.y + (s[i].v.lag ?? 0) - (s[i - 1].v.y + (s[i - 1].v.lag ?? 0)));
+      const d = raw / frameScale(s[i].t - s[i - 1].t);
+      if (d > worst.d) worst = { d, raw, id, t: s[i].t };
     }
   }
-  console.log(`[worst frame-to-frame move] ${worst.d.toFixed(1)}pt ${worst.id} @${worst.t}ms`);
+  console.log(`[worst frame-to-frame move] ${worst.d.toFixed(1)}pt (${worst.raw.toFixed(1)} raw) ${worst.id} @${worst.t}ms`);
   expect(worst.d).toBeLessThan(12);
   // The list scrolls only forward through the burst, and only by gliding.
-  const scroll = series(samples, "list").map((s) => s.v.scroll);
+  const scrollSeries = series(samples, "list");
+  const scroll = scrollSeries.map((s) => s.v.scroll);
   for (let i = 1; i < scroll.length; i++) {
     expect(scroll[i]).toBeGreaterThanOrEqual(scroll[i - 1] - 0.5);
-    expect(scroll[i] - scroll[i - 1]).toBeLessThan(12);
+    expect((scroll[i] - scroll[i - 1]) / frameScale(scrollSeries[i].t - scrollSeries[i - 1].t)).toBeLessThan(12);
   }
   expect(scroll[scroll.length - 1] - scroll[0]).toBeGreaterThan(100);
   // The springy lag: the rows above each arrival trail the glide, a few points at most, and come home.

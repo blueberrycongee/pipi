@@ -750,6 +750,17 @@ export function Chat() {
    */
   const scrollMode = signal<ScrollMode>("tail");
   const bottomFollowing = computed(() => scrollMode() === "tail" || scrollMode() === "horizon");
+  const followSuppressed = signal(false);
+  let followRestoreFrame: number | undefined;
+  const suppressFollowForGlide = () => {
+    followSuppressed.set(true);
+    cancelAnimationFrame(followRestoreFrame);
+    followRestoreFrame = requestAnimationFrame(() => {
+      followRestoreFrame = undefined;
+      followSuppressed.set(false);
+    });
+  };
+  cleanup(() => cancelAnimationFrame(followRestoreFrame));
   const distanceFromEnd = signal(0);
   // Bumped on scroll, row growth, and resize: the reply-focus replica re-measures off this.
   const replyFocusTrack = signal(0);
@@ -1407,6 +1418,22 @@ export function Chat() {
     });
   };
 
+  // A discrete tail insertion in a persona conversation is one native motion:
+  // hold back `maintainVisibleContentPosition` for the insertion commit (its
+  // small-step path is an unanimated jump), then let the platform's animated
+  // end scroll carry the new row. The pin follows later measurements, so the
+  // row's real height never snaps the column either.
+  let lastGlide = "";
+  const glideEndIntoPlace = (rowId: string) => {
+    const targetList = list;
+    if (!targetList || listKey !== untracked(conversationKey) || !listReady || reduceMotion()) return;
+    suppressFollowForGlide();
+    const mine = `${listKey}:${rowId}`;
+    if (mine === lastGlide) return;
+    lastGlide = mine;
+    targetList.scrollToEnd({ animated: true });
+  };
+
   // Subtle iMessage elastic lag wave for settled bubbles above a newly appended
   // persona tail message when the conversation is scrollable and following the end.
   let lagTrackedKey = -1;
@@ -1420,7 +1447,7 @@ export function Chat() {
         lagSeenIds = new Set(rows.map((r) => r.id));
         return;
       }
-      if (!isPersonaSession() || reduceMotion() || !bottomFollowing() || lastMax <= 4) {
+      if (!isPersonaSession() || !bottomFollowing()) {
         for (const r of rows) lagSeenIds.add(r.id);
         return;
       }
@@ -1430,12 +1457,15 @@ export function Chat() {
         !lagSeenIds.has(last.id) &&
         ((last.kind === "user" && Boolean(last.sms)) || (last.kind === "pip-bubble" && !last.edited));
       for (const r of rows) lagSeenIds.add(r.id);
-      if (isNewSmsTail && rows.length > 1) {
-        const above = rows
-          .slice(Math.max(0, rows.length - 25), rows.length - 1)
-          .map((row) => row.id)
-          .reverse();
-        pushWave(above, last.kind === "user" ? 56 : 64);
+      if (isNewSmsTail) {
+        glideEndIntoPlace(last.id);
+        if (!reduceMotion() && lastMax > 4 && rows.length > 1) {
+          const above = rows
+            .slice(Math.max(0, rows.length - 25), rows.length - 1)
+            .map((row) => row.id)
+            .reverse();
+          pushWave(above, last.kind === "user" ? 56 : 64);
+        }
       }
     });
   });
@@ -1483,12 +1513,15 @@ export function Chat() {
       wheelDirection = 0;
       if (hasHistoryAbove) scrollMode.set("horizon");
       else if (isPersonaSession() || !wasFollowing || scrollMode() !== "horizon") scrollMode.set("tail");
-      // When already following at the bottom, `maintainVisibleContentPosition` with
-      // `animated: !reduceMotion()` handles the discrete tail append natively with
-      // velocity-preserving critically damped spring scrolling. Only call imperative
-      // `scrollToEnd` when returning from off-bottom.
-      if (list && listKey === conversationKey() && listReady && (!wasFollowing || wasAway)) {
-        list.scrollToEnd({ animated: !reduceMotion() });
+      // A persona send is Messages' one motion: the tail-insertion glide below.
+      // Other conversations only need an imperative return when the reader was away.
+      if (list && listKey === conversationKey() && listReady) {
+        if (isPersonaSession()) {
+          if (reduceMotion()) list.scrollToEnd({ animated: false });
+          else glideEndIntoPlace(cue.rowId);
+        } else if (!wasFollowing || wasAway) {
+          list.scrollToEnd({ animated: !reduceMotion() });
+        }
       }
     });
   });
@@ -1767,7 +1800,7 @@ export function Chat() {
                       bottomRow.set(last);
                       if (first >= 0 && last >= first) viewSpan = last - first;
                     }}
-                    maintainVisibleContentPosition={bottomFollowing() ? followEndConfig(!reduceMotion()) : undefined}
+                    maintainVisibleContentPosition={bottomFollowing() && !followSuppressed() ? followEndConfig(!reduceMotion()) : undefined}
                     class="flex-1"
                     contentStyle={{
                       paddingHorizontal: 24,

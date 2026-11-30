@@ -588,7 +588,12 @@ that is taken, set `PORT`.
   immediately enters `free` with zero tug-of-war or snap-back jitter; long replies
   pause cleanly once the sent prompt reaches `horizonInset()` (`horizon-held`)
   without injecting fake runway or yanking to the end on settle. Do not scroll
-  per delta: `scrollToEnd` passes through offset 0 on its way.
+  per delta: `scrollToEnd` passes through offset 0 on its way. A discrete
+  persona tail insertion is never left to `maintainVisibleContentPosition`'s
+  small-step path (an unanimated jump below nsh's animated-follow threshold):
+  `views/Chat.tsx` holds the pin back for that insertion commit and lets one
+  native animated `scrollToEnd` carry the row, with later measurements
+  retargeting the same pin; Reduced Motion still lands immediately.
 - The conversation's foot is measured from the composer's figure (`footOf`,
   `figure` in `views/Chat.tsx`), never a constant: whatever stands on the
   composer — attachments, a long draft, an inline prompt —
