@@ -18,6 +18,7 @@ const ICONS = {
   chevronsUpDown: { stroke: "M5 6.25L8 3.5l3 2.75M5 9.75L8 12.5l3-2.75" },
   arrowUp: { stroke: "M8 12.75V3.5M4 7.25L8 3.25l4 4" },
   arrowLeft: { stroke: "M12.75 8H3.5M7.25 4L3.25 8l4 4" },
+  arrowRight: { stroke: "M3.25 8h9.25M8.75 4l4 4-4 4" },
   stop: { fill: "M5.5 4.5h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-5a1 1 0 0 1-1-1v-5a1 1 0 0 1 1-1z" },
   search: { stroke: "M7.25 11.75a4.5 4.5 0 1 0 0-9 4.5 4.5 0 0 0 0 9zM10.5 10.5l3 3" },
   folder: { stroke: "M2.5 4.75a1 1 0 0 1 1-1h2.6l1.4 1.5h5a1 1 0 0 1 1 1v5.5a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1z" },

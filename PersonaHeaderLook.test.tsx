@@ -1,3 +1,5 @@
+import * as fs from "fs/promises";
+import zlib from "zlib";
 import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
 import { decodeLumGrid, pixelDiff, type Grid } from "./dev/frames";
@@ -23,7 +25,7 @@ const PERSONA_HISTORY = JSON.stringify([
 
 const FIRST_USER_TEXT = "Let's check the top of a longer persona chat with both incoming and outgoing bubbles.";
 const LAST_REPLY_TEXT =
-  "Response 5 spans across the reading column so words pass directly behind Pip's avatar and frosted nameplate while the left and right edges remain crisp and readable right up to the title bar.";
+  "Response 5 spans across the reading column so words pass directly beneath Pip's slim glass identity pill while the left and right edges remain crisp and readable right up to the title bar.";
 
 const MIXED_CONVERSATION_HISTORY = JSON.stringify([
   {
@@ -36,7 +38,7 @@ const MIXED_CONVERSATION_HISTORY = JSON.stringify([
     content: [
       {
         type: "text",
-        text: "First reply near the very top of the conversation: when you scroll all the way up, this oldest message should land cleanly below the floating identity badge.",
+        text: "First reply near the very top of the conversation: when you scroll all the way up, this oldest message should land cleanly below the floating identity pill.",
       },
     ],
     provider: "test",
@@ -47,7 +49,7 @@ const MIXED_CONVERSATION_HISTORY = JSON.stringify([
   ...Array.from({ length: 5 }, (_, i) => [
     {
       role: "user",
-      content: `Round ${i + 1}: keep the side bubbles and text razor sharp outside the floating badge's tight localized halo.`,
+      content: `Round ${i + 1}: keep the side bubbles and text razor sharp outside the floating pill's own edge.`,
       timestamp: 10 + i * 2,
     },
     {
@@ -58,7 +60,7 @@ const MIXED_CONVERSATION_HISTORY = JSON.stringify([
           text:
             i === 4
               ? LAST_REPLY_TEXT
-              : `Response ${i + 1} spans across the reading column so words pass directly behind Pip's avatar and frosted nameplate while the left and right edges remain crisp and readable right up to the title bar.`,
+              : `Response ${i + 1} spans across the reading column so words pass directly beneath Pip's slim glass identity pill while the left and right edges remain crisp and readable right up to the title bar.`,
         },
       ],
       provider: "test",
@@ -91,55 +93,55 @@ const launch = (
   });
 
 const centerX = (box: { x: number; width: number }) => box.x + box.width / 2;
+const centerY = (box: { y: number; height: number }) => box.y + box.height / 2;
 
-function badgeFrame(app: App) {
-  const avatar = app.layout("id:persona-avatar-button")!;
+function pillFrame(app: App) {
   const capsule = app.layout("id:persona-header-capsule")!;
-  const x = Math.min(avatar.x, capsule.x);
-  const right = Math.max(avatar.x + avatar.width, capsule.x + capsule.width);
-  const bottom = Math.max(avatar.y + avatar.height, capsule.y + capsule.height);
-  return { x, y: avatar.y, width: right - x, height: bottom - avatar.y, avatar, capsule };
+  const avatar = app.layout("id:persona-avatar-button")!;
+  const actions = app.layout("id:persona-actions-button")!;
+  return { capsule, avatar, actions, x: capsule.x, y: capsule.y, width: capsule.width, height: capsule.height };
 }
 
-function transcriptProbeBoxes(badge: { x: number; y: number; width: number; height: number }, grid: Grid) {
-  const y0 = Math.max(0, Math.floor(badge.y - 2));
-  const y1 = Math.min(grid.height, Math.ceil(badge.y + badge.height + 18));
+function transcriptProbeBoxes(pill: { x: number; y: number; width: number; height: number }, grid: Grid) {
+  const y0 = Math.max(0, Math.floor(pill.y - 2));
+  const y1 = Math.min(grid.height, Math.ceil(pill.y + pill.height + 8));
   const reach = 220;
   const gap = 10;
   const left = {
-    x0: Math.max(0, Math.floor(badge.x - reach)),
-    x1: Math.max(0, Math.floor(badge.x - gap)),
+    x0: Math.max(0, Math.floor(pill.x - reach)),
+    x1: Math.max(0, Math.floor(pill.x - gap)),
     y0,
     y1,
   };
   const right = {
-    x0: Math.min(grid.width, Math.ceil(badge.x + badge.width + gap)),
-    x1: Math.min(grid.width, Math.ceil(badge.x + badge.width + reach)),
+    x0: Math.min(grid.width, Math.ceil(pill.x + pill.width + gap)),
+    x1: Math.min(grid.width, Math.ceil(pill.x + pill.width + reach)),
     y0,
     y1,
   };
   return [left, right].filter((box) => box.x1 > box.x0 && box.y1 > box.y0);
 }
 
-async function expectFloatingBadgeOverTranscript(app: App) {
-  const frame = badgeFrame(app);
-  const { avatar, capsule } = frame;
-  expect(avatar.width).toBe(48);
-  expect(avatar.height).toBe(48);
-  expect(capsule.height).toBeLessThanOrEqual(32);
+async function expectFloatingPillOverTranscript(app: App, withWallpaper: boolean) {
+  const frame = pillFrame(app);
+  const { avatar, capsule, actions } = frame;
+  expect(avatar.width).toBe(28);
+  expect(avatar.height).toBe(28);
+  expect(actions.width).toBe(24);
+  expect(actions.height).toBe(24);
+  expect(capsule.height).toBe(36);
   expect(capsule.width).toBeLessThan(180);
-  expect(capsule.width).toBeGreaterThan(56);
-  expect(Math.abs(centerX(avatar) - centerX(capsule))).toBeLessThanOrEqual(1);
-  expect(capsule.y).toBeLessThan(avatar.y + avatar.height);
-  expect(capsule.y).toBeGreaterThanOrEqual(avatar.y + avatar.height - 10);
-  expect(app.count("id:persona-header-scrim")).toBe(1);
-  const scrim = app.layout("id:persona-header-scrim")!;
-  // The cushion hugs the floating identity locally instead of spanning the full pane width.
-  expect(scrim.width).toBeLessThanOrEqual(frame.width + 80);
-  expect(scrim.width).toBeGreaterThan(frame.width);
-  expect(Math.abs(centerX(scrim) - centerX(frame))).toBeLessThanOrEqual(1);
-  expect(scrim.height).toBeLessThanOrEqual(frame.height + 52);
+  expect(capsule.width).toBeGreaterThan(70);
+  expect(Math.abs(centerY(avatar) - centerY(capsule))).toBeLessThanOrEqual(1);
+  expect(Math.abs(centerY(actions) - centerY(capsule))).toBeLessThanOrEqual(1);
+  expect(Math.abs(avatar.x - capsule.x - 4)).toBeLessThanOrEqual(1);
+  expect(Math.abs(capsule.x + capsule.width - (actions.x + actions.width) - 6)).toBeLessThanOrEqual(1);
+  expect(capsule.y).toBeGreaterThanOrEqual(50);
+  expect(capsule.y).toBeLessThanOrEqual(withWallpaper ? 56 : 62);
+  expect(app.count("id:persona-header-scrim")).toBe(0);
 
+  const beforeAvatar = { ...avatar };
+  const beforeCapsule = { ...capsule };
   const firstShot = await app.screenshot();
   if (firstShot.length === 0) return;
   const before = decodeLumGrid(firstShot, 2);
@@ -150,8 +152,8 @@ async function expectFloatingBadgeOverTranscript(app: App) {
   for (const delta of [-420, -360, -300]) {
     await app.scroll("label:Conversation", delta);
     await app.wait(120);
-    expect(app.layout("id:persona-avatar-button")).toEqual(avatar);
-    expect(app.layout("id:persona-header-capsule")).toEqual(capsule);
+    expect(app.layout("id:persona-avatar-button")).toEqual(beforeAvatar);
+    expect(app.layout("id:persona-header-capsule")).toEqual(beforeCapsule);
     const shot = await app.screenshot();
     if (shot.length === 0) return;
     const frameNow = decodeLumGrid(shot, 2);
@@ -164,29 +166,34 @@ async function expectFloatingBadgeOverTranscript(app: App) {
 
 for (const colorScheme of ["light", "dark"] as const) {
   for (const withWallpaper of [false, true]) {
-    test(`Persona identity floats as a layered avatar and material nameplate over the transcript ${colorScheme} ${withWallpaper ? "wallpaper" : "plain"}`, async () => {
+    test(`Persona identity floats as one slim glass pill over the transcript ${colorScheme} ${withWallpaper ? "wallpaper" : "plain"}`, async () => {
       const app = await launch(colorScheme, withWallpaper);
       await app.waitFor("id:sidebar-pip");
       await app.press("id:sidebar-pip");
       await app.waitFor("text:Part 22");
       await app.waitFor("id:persona-header-capsule");
       await app.screenshot(`.nsh/shots/persona-header-rest-${withWallpaper ? "wallpaper" : "plain"}-${colorScheme}.png`);
-      await expectFloatingBadgeOverTranscript(app);
+      await expectFloatingPillOverTranscript(app, withWallpaper);
     }, 120000);
   }
 }
 
-test("Persona identity hover lifts the avatar, reveals the edit hint and the quiet overflow action", async () => {
+test("Persona identity hover lifts the pill, keeps its width, and brightens the quiet overflow action", async () => {
   const app = await launch("light", false);
   await app.waitFor("id:sidebar-pip");
   await app.press("id:sidebar-pip");
   await app.waitFor("text:Part 22");
   await app.waitFor("id:persona-header-hitarea");
   const rest = decodeLumGrid(await app.screenshot(), 2);
+  const before = app.layout("id:persona-header-capsule")!;
   await app.hover("id:persona-header-hitarea");
   await app.wait(220);
   const hovering = decodeLumGrid(await app.screenshot(), 2);
-  const capsule = app.layout("id:persona-header-capsule")!;
+  const after = app.layout("id:persona-header-capsule")!;
+  expect(after.x).toBe(before.x);
+  expect(after.width).toBe(before.width);
+  expect(after.height).toBe(before.height);
+  const capsule = after;
   const x0 = Math.max(0, Math.floor(capsule.x + capsule.width - 28));
   const x1 = Math.min(rest.width, Math.ceil(capsule.x + capsule.width - 4));
   const y0 = Math.max(0, Math.floor(capsule.y + 4));
@@ -214,6 +221,146 @@ for (const colorScheme of ["light", "dark"] as const) {
   }, 120000);
 }
 
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(bytes: Uint8Array): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type: string, data: Uint8Array): Uint8Array {
+  const out = new Uint8Array(12 + data.length);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, data.length);
+  for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+  out.set(data, 8);
+  view.setUint32(8 + data.length, crc32(out.subarray(4, 8 + data.length)));
+  return out;
+}
+
+function makeCardPng(width: number, height: number, bg: [number, number, number], accent: [number, number, number]): Uint8Array {
+  const rowLen = 1 + width * 4;
+  const raw = Buffer.alloc(rowLen * height);
+  for (let y = 0; y < height; y++) {
+    const base = y * rowLen;
+    raw[base] = 0;
+    for (let x = 0; x < width; x++) {
+      const px = base + 1 + x * 4;
+      const border = x < 16 || x >= width - 16 || y < 16 || y >= height - 16;
+      const header = y >= 16 && y < 96 && x >= 16 && x < width - 16;
+      const sidebar = x >= 16 && x < Math.round(width * 0.22) && y >= 96 && y < height - 16;
+      const card = x >= Math.round(width * 0.28) && x < Math.round(width * 0.92) && y >= 140 && y < height - 120;
+      const pill = x >= Math.round(width * 0.56) && x < Math.round(width * 0.88) && y >= 190 && y < 250;
+      let r = bg[0];
+      let g = bg[1];
+      let b = bg[2];
+      if (border) {
+        r = Math.max(0, bg[0] - 18);
+        g = Math.max(0, bg[1] - 18);
+        b = Math.max(0, bg[2] - 18);
+      } else if (header || sidebar) {
+        r = Math.max(0, bg[0] - 10);
+        g = Math.max(0, bg[1] - 10);
+        b = Math.max(0, bg[2] - 10);
+      } else if (pill) {
+        r = accent[0];
+        g = accent[1];
+        b = accent[2];
+      } else if (card) {
+        r = Math.min(255, bg[0] + 10);
+        g = Math.min(255, bg[1] + 10);
+        b = Math.min(255, bg[2] + 10);
+      }
+      raw[px] = r;
+      raw[px + 1] = g;
+      raw[px + 2] = b;
+      raw[px + 3] = 255;
+    }
+  }
+  const compressed = zlib.deflateSync(raw);
+  const ihdr = new Uint8Array(13);
+  const iView = new DataView(ihdr.buffer);
+  iView.setUint32(0, width);
+  iView.setUint32(4, height);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  const sig = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+  const c1 = pngChunk("IHDR", ihdr);
+  const c2 = pngChunk("IDAT", new Uint8Array(compressed.buffer, compressed.byteOffset, compressed.byteLength));
+  const c3 = pngChunk("IEND", new Uint8Array(0));
+  const out = new Uint8Array(sig.length + c1.length + c2.length + c3.length);
+  out.set(sig, 0);
+  out.set(c1, sig.length);
+  out.set(c2, sig.length + c1.length);
+  out.set(c3, sig.length + c1.length + c2.length);
+  return out;
+}
+
+function mediaHistory(imagePath: string, label: string) {
+  const cards = Array.from({ length: 3 }, (_, i) => `![${label} ${i + 1}](${imagePath})`).join("\n\n");
+  return JSON.stringify([
+    { role: "user", content: `Show the ${label.toLowerCase()} contrast probe`, timestamp: 1 },
+    {
+      role: "assistant",
+      content: [{ type: "text", text: cards }],
+      provider: "test",
+      model: "test",
+      timestamp: 2,
+      stopReason: "stop",
+    },
+  ]);
+}
+
+test("dark and bright media cards pass directly beneath the glass pill without any exterior fog", async () => {
+  const tmpDir = `/tmp/pipi-persona-header-cards-${Date.now()}`;
+  await fs.mkdir(tmpDir, { recursive: true });
+  const darkCard = `${tmpDir}/dark-card.png`;
+  const brightCard = `${tmpDir}/bright-card.png`;
+  await fs.writeFile(darkCard, makeCardPng(1200, 840, [34, 36, 44], [99, 102, 241]));
+  await fs.writeFile(brightCard, makeCardPng(1200, 840, [242, 245, 248], [46, 178, 172]));
+
+  try {
+    for (const [colorScheme, imagePath, label, shotName] of [
+      ["light", darkCard, "Dark interface card", "persona-header-dark-under-light.png"],
+      ["dark", brightCard, "Bright interface card", "persona-header-light-under-dark.png"],
+    ] as const) {
+      const app = await launch(colorScheme, false, "history", mediaHistory(imagePath, label));
+      await app.waitFor("id:sidebar-pip");
+      await app.press("id:sidebar-pip");
+      await app.waitFor("id:persona-header-capsule");
+      await app.waitUntil(() => app.count("id:media-image-card") === 3, { timeout: 8000 });
+      await app.wait(250);
+      expect(app.count("id:persona-header-scrim")).toBe(0);
+      const capsule = app.layout("id:persona-header-capsule")!;
+      const cards = Array.from({ length: app.count("id:media-image-card") }, (_, index) =>
+        app.layout(`id:media-image-card >> nth=${index}`),
+      ).filter((box): box is NonNullable<typeof box> => Boolean(box));
+      const overlapping = cards.find(
+        (box) =>
+          box.y < capsule.y + capsule.height &&
+          box.y + box.height > capsule.y &&
+          box.x < capsule.x + capsule.width &&
+          box.x + box.width > capsule.x,
+      );
+      expect(overlapping).toBeTruthy();
+      await app.screenshot(`.nsh/shots/${shotName}`);
+    }
+  } finally {
+    await fs.unlink(darkCard).catch(() => undefined);
+    await fs.unlink(brightCard).catch(() => undefined);
+    await fs.rmdir(tmpDir).catch(() => undefined);
+  }
+}, 180000);
+
 test("mixed persona conversation keeps side bubbles crisp and clears the oldest message at the top", async () => {
   for (const [colorScheme, withWallpaper] of [
     ["light", false],
@@ -231,7 +378,7 @@ test("mixed persona conversation keeps side bubbles crisp and clears the oldest 
     await app.screenshot(`.nsh/shots/persona-header-mixed-${withWallpaper ? "wallpaper" : "plain"}-${colorScheme}.png`);
 
     if (colorScheme === "light" && !withWallpaper) {
-      // Scroll all the way to the top: the very first message must clear the floating badge.
+      // Scroll all the way to the top: the very first message must clear the floating pill.
       await app.scroll("label:Conversation", -4000);
       await app.wait(300);
       await app.scroll("label:Conversation", -4000);
@@ -240,18 +387,18 @@ test("mixed persona conversation keeps side bubbles crisp and clears the oldest 
       const topShot = await app.screenshot(".nsh/shots/persona-header-top-light.png");
       expect(app.shows(`text:${FIRST_USER_TEXT}`)).toBe(true);
       if (topShot.length > 0) {
-        // Verify visually on macOS that the band beside the avatar is clean page background
-        // (no oldest-message bubble clipped behind the badge) while the first bubble sits below it.
+        // Verify visually on macOS that the band beside the pill is clean page background
+        // (no oldest-message bubble clipped behind the pill) while the first bubble sits below it.
         const grid = decodeLumGrid(topShot, 2);
-        const frame = badgeFrame(app);
+        const frame = pillFrame(app);
         const besideX0 = Math.min(grid.width - 1, Math.ceil(frame.x + frame.width + 24));
         const besideX1 = Math.min(grid.width, Math.ceil(frame.x + frame.width + 180));
-        const avatarBandY0 = Math.max(0, Math.floor(frame.y + 4));
-        const avatarBandY1 = Math.min(grid.height, Math.ceil(frame.y + frame.height - 4));
+        const pillBandY0 = Math.max(0, Math.floor(frame.y + 4));
+        const pillBandY1 = Math.min(grid.height, Math.ceil(frame.y + frame.height - 4));
         const belowBandY0 = Math.min(grid.height - 1, Math.ceil(frame.y + frame.height + 16));
         const belowBandY1 = Math.min(grid.height, Math.ceil(frame.y + frame.height + 84));
         let minBesideLum = 255;
-        for (let y = avatarBandY0; y < avatarBandY1; y++) {
+        for (let y = pillBandY0; y < pillBandY1; y++) {
           for (let x = besideX0; x < besideX1; x++) {
             minBesideLum = Math.min(minBesideLum, grid.data[y * grid.width + x]);
           }

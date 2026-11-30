@@ -12,12 +12,14 @@ import {
   currentParentSession,
   currentTitle,
   currentView,
+  drivingPersonaOf,
   isSwitching,
   isPersonaSession,
   isCurrentSessionArchived,
   isRenaming,
   openDaemonSession,
   openWorkspace,
+  personaCoatOf,
   renameSession,
   sessionState,
   sidecarPhase,
@@ -67,6 +69,7 @@ import { DURATION, EASING, Presence } from "../ui/motion";
 import { FIELD_SURFACE, GLASS_REGULAR, HEADER_GLASS, PRESS } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { uiHeight, uiIconSize, uiScale, uiType } from "../ui/typography";
+import { PersonaRunningAvatar } from "./PersonaAvatar";
 
 /** How fast the pills take a new width — a new tab's squeeze, a freed strip's growth. */
 const W_TWEEN_MS = 180;
@@ -125,15 +128,25 @@ interface PillAnim {
 function StatusMark(props: { session: () => DaemonSession | undefined }) {
   const status = () => props.session()?.status;
   const unread = () => props.session()?.unread === true;
-  const working = () => status() === "working" || status() === "blocked";
+  const working = () => status() === "working" || status() === "blocked" || props.session()?.starting === true || props.session()?.stopping === true;
   const blocked = () => status() === "blocked";
   const failed = () => status() === "failed" || status() === "interrupted";
   const hasAny = () => working() || failed() || unread();
+  const persona = () => drivingPersonaOf(props.session());
   return (
     <If when={hasAny()}>
       <View class="relative mr-0.5 size-3.5 shrink-0 items-center justify-center">
         <Presence show={working() && !blocked()} accessibilityLabel={tr("Running in the background", "后台运行中")}>
-          <Pip size={14} mood="work" />
+          <If when={persona()} else={<Pip size={14} mood="work" />}>
+            {(owner) => (
+              <PersonaRunningAvatar
+                avatar={() => owner().avatar}
+                coat={() => personaCoatOf(owner())}
+                size={14}
+                testID={`tab-running-persona-${owner().personaId ?? "default"}`}
+              />
+            )}
+          </If>
         </Presence>
         <Presence
           show={blocked()}

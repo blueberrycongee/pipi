@@ -45,8 +45,16 @@ export interface DaemonSession {
   runtimeMode: RuntimeMode;
   worktree?: WorktreeInfo;
   status: "idle" | "working" | "blocked" | "failed" | "interrupted";
+  /** A user stop is being gracefully enforced; pressing stop again must escalate to force. */
+  stopping?: boolean;
+  /** The last user stop is durable until new work starts: an exit belonging to it is never revived. */
+  stopRequested?: boolean;
+  /** The daemon is still starting or reopening this session's process. */
+  starting?: boolean;
   error?: string;
   unread: boolean;
+  /** Numeric form of the unread notice; absent only in records from older daemons. */
+  unreadCount?: number;
   loaded: boolean;
   depth: number;
   createdAt: number;
@@ -55,6 +63,8 @@ export interface DaemonSession {
 
 export interface DaemonAttachSpec {
   id?: string;
+  /** Client-owned correlation for the daemon's early attach_start push while the process is still starting. */
+  attachTag?: string;
   file?: string;
   /** Reuse the record but start a new conversation rather than reopening its last file. */
   fresh?: boolean;
@@ -68,6 +78,8 @@ export interface DaemonAttachSpec {
   extraArgs?: string[];
   customAgent?: CustomAgentConfig;
   initialChoice?: { model?: { provider: string; id: string }; thinkingLevel?: ThinkingLevel };
+  /** Inline surfaces can attach while hidden; omitted means the attach itself is a visible view. */
+  viewing?: boolean;
 }
 
 export interface DaemonCallbacks {
@@ -109,6 +121,7 @@ export class DaemonClient {
   private pendingAttaches = new Set<string>();
   private streams = new Map<string, Set<VirtualStream>>();
   private sessions = new Map<string, DaemonSession>();
+  private attachStarts = new Map<string, DaemonSession>();
   private staleDaemon = false;
   private restartExpected = false;
 
@@ -182,6 +195,15 @@ export class DaemonClient {
       case "catalog": {
         if (typeof msg.agentId === "string" && msg.catalog && typeof msg.catalog === "object") {
           this.callbacks.onCatalog?.(msg.agentId, msg.catalog as AgentCatalog);
+        }
+        return;
+      }
+      case "attach_start": {
+        const session = msg.session as DaemonSession;
+        if (session?.id) {
+          this.sessions.set(session.id, session);
+          if (typeof msg.attachTag === "string") this.attachStarts.set(msg.attachTag, session);
+          this.callbacks.onSession(session);
         }
         return;
       }
@@ -358,13 +380,24 @@ export class DaemonClient {
     return res.sessions;
   }
 
+  /** The early session record for an attach still starting, keyed by the caller's attachTag. */
+  attachStart(tag: string | undefined): DaemonSession | undefined {
+    return tag ? this.attachStarts.get(tag) : undefined;
+  }
+
   /**
    * Joins a daemon session — spawning its process on first attach, adopting it
    * live when it is already loaded — and returns the virtual transport to
    * drive it with plus the session record.
    */
   async attach(spec: DaemonAttachSpec): Promise<{ transport: VirtualTransport; session: DaemonSession }> {
-    const { session, stream } = await this.call<{ session: DaemonSession; stream: VirtualStream }>("attach", { session: spec }, true);
+    let attached: { session: DaemonSession; stream: VirtualStream };
+    try {
+      attached = await this.call<{ session: DaemonSession; stream: VirtualStream }>("attach", { session: spec }, true);
+    } finally {
+      if (spec.attachTag) this.attachStarts.delete(spec.attachTag);
+    }
+    const { session, stream } = attached;
     const client = this;
     let writeBuf = "";
     const detachStream = () => {
@@ -453,8 +486,8 @@ export class DaemonClient {
   }
 
   /** Aborts the session's current turn and every run under it. */
-  async stopTree(sessionId: string): Promise<void> {
-    await this.call("stop", { sessionId });
+  async stopTree(sessionId: string, options?: { force?: boolean }): Promise<void> {
+    await this.call("stop", { sessionId, ...(options?.force ? { force: true } : {}) });
   }
 
   /** Aborts every running session tree in the daemon. */
@@ -464,6 +497,11 @@ export class DaemonClient {
 
   markRead(sessionId: string) {
     this.notify("mark_read", { sessionId });
+  }
+
+  /** Whether this client is actively looking at a session it keeps attached (primary chat or a visible split/inline pane). */
+  setSessionViewing(sessionId: string, viewing: boolean) {
+    this.notify("viewing", { sessionId, viewing });
   }
 
   /** The session chip's pick — the daemon stores it as this session's ceiling. */

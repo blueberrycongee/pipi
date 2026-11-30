@@ -6,7 +6,7 @@
 //   pipi send <id> "message"           message a session (queues while it works)
 //   pipi read <id>                     a session's state and last answer
 //   pipi pip ["message"]               talk to your personal agent (started on first use)
-//   pipi stop <id>                     abort its run (and its children's)
+//   pipi stop [--force] <id>           abort its run (and its children's); --force kills at once
 //   pipi wait <id>                     block until the session settles; print the answer
 //   pipi mcp-config                    print an MCP server config for agents not launched by pipi
 //   pipi install                       install `pipi` itself into ~/.local/bin
@@ -27,7 +27,7 @@ const USAGE = `usage:
   pipi send <session> <message>
   pipi read <session>
   pipi pip [--agent <id>] [<message>]
-  pipi stop <session>
+  pipi stop [--force] <session>
   pipi wait <session>
   pipi mcp-config
   pipi install
@@ -42,6 +42,7 @@ function flags(args) {
     const arg = args[i];
     if (arg === "--worktree") out.worktree = true;
     else if (arg === "--no-worktree") out.worktree = false;
+    else if (arg === "--force") out.force = true;
     else if (arg.startsWith("--")) {
       out[arg.slice(2)] = args[++i];
     } else {
@@ -160,7 +161,7 @@ async function main() {
       break;
     }
     case "stop": {
-      await call("stop", { sessionId: f._[0] });
+      await call("stop", { sessionId: f._[0], force: f.force === true });
       print("stopped");
       break;
     }

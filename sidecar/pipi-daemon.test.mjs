@@ -203,12 +203,58 @@ async function runSingleTurn(promptText, promptImages = []) {
     await new Promise(() => {});
   }
 
+  if (cmdText.startsWith("tree:")) {
+    const { spawn } = await import("node:child_process");
+    const child = spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    fs.writeFileSync(path.join(SESSION_DIR, "tree-child.pid"), String(child.pid));
+    child.unref();
+    await new Promise(() => {});
+  }
+
   if (cmdText.startsWith("die:")) {
     // Crash mid-run on its own: agent_start went out, then the process exits —
     // an exit the daemon never asked for.
     const ms = Number(cmdText.slice(4)) || 300;
     setTimeout(() => process.exit(1), ms);
     await new Promise(() => {});
+  }
+
+  if (cmdText.startsWith("abort-visible:")) {
+    const [, msStr, ...rest] = cmdText.split(":");
+    const ms = Number(msStr) || 5000;
+    const visibleText = rest.join(":") || "partially visible before abort";
+    const toolCallId = \`tool_\${++seq}\`;
+    const asst = {
+      role: "assistant",
+      content: [
+        { type: "text", text: visibleText },
+        { type: "toolCall", id: toolCallId, name: "bash", arguments: { command: "sleep 30" } },
+      ],
+      stopReason: "toolUse",
+      timestamp: Date.now(),
+    };
+    messages.push(asst);
+    saveMessages();
+    emit({ type: "message_start", message: asst });
+    emit({ type: "message_end", message: asst });
+    emit({ type: "tool_execution_start", toolCallId, toolName: "bash", args: { command: "sleep 30" } });
+    await new Promise((resolve) => {
+      const t = setTimeout(resolve, ms);
+      cancelWait = () => {
+        clearTimeout(t);
+        resolve();
+      };
+    });
+    if (aborted) {
+      emit({ type: "tool_execution_end", toolCallId, toolName: "bash", result: { content: [{ type: "text", text: "aborted" }] }, isError: true, durationMs: 1 });
+      emit({ type: "turn_end" });
+      emit({ type: "agent_end", willRetry: false });
+      return true;
+    }
+    emit({ type: "tool_execution_end", toolCallId, toolName: "bash", result: { content: [{ type: "text", text: "done" }] }, isError: false, durationMs: 1 });
+    emit({ type: "turn_end" });
+    emit({ type: "agent_end", willRetry: false });
+    return false;
   }
 
   if (cmdText.startsWith("slow:")) {
@@ -237,7 +283,69 @@ async function runSingleTurn(promptText, promptImages = []) {
     return false;
   }
 
+  if (cmdText === "media-only") {
+    const asst = {
+      role: "assistant",
+      content: [{ type: "presented_media", title: "Generated image", items: [{ path: "preview.png", kind: "image", title: "preview.png" }] }],
+      stopReason: "stop",
+      timestamp: Date.now(),
+    };
+    messages.push(asst);
+    saveMessages();
+    emit({ type: "message_start", message: asst });
+    emit({ type: "message_end", message: asst });
+    emit({ type: "turn_end" });
+    emit({ type: "agent_end", willRetry: false });
+    return false;
+  }
+
+  if (cmdText === "present-media-only" || cmdText === "present-media-args-only" || cmdText === "present-media-error") {
+    const toolCallId = \`present_\${++seq}\`;
+    const args = { title: "Generated image", files: [{ path: "preview.png", kind: "image", title: "preview.png" }] };
+    const callMsg = {
+      role: "assistant",
+      content: [{ type: "toolCall", id: toolCallId, name: "present_files", arguments: args }],
+      stopReason: "toolUse",
+      timestamp: Date.now(),
+    };
+    const details = { pipiMedia: true, title: "Generated image", items: [{ path: "preview.png", kind: "image", title: "preview.png" }] };
+    const isError = cmdText === "present-media-error";
+    const result = cmdText === "present-media-args-only"
+      ? { content: [{ type: "text", text: "presented" }] }
+      : { content: [{ type: "text", text: JSON.stringify(details) }], details };
+    const toolMsg = {
+      role: "toolResult",
+      toolCallId,
+      toolName: "present_files",
+      content: result.content,
+      ...(result.details ? { details: result.details } : {}),
+      isError,
+      timestamp: Date.now(),
+    };
+    messages.push(callMsg, toolMsg);
+    saveMessages();
+    emit({ type: "message_start", message: callMsg });
+    emit({ type: "message_end", message: callMsg });
+    emit({ type: "tool_execution_start", toolCallId, toolName: "present_files", args });
+    emit({ type: "tool_execution_end", toolCallId, toolName: "present_files", result, isError, durationMs: 1 });
+    emit({ type: "message_start", message: toolMsg });
+    emit({ type: "message_end", message: toolMsg });
+    emit({ type: "turn_end" });
+    emit({ type: "agent_end", willRetry: false });
+    return false;
+  }
+
   let reply = \`echo:\${promptText}\`;
+  if (cmdText === "no-reply") {
+    reply = "<no-reply/>";
+  } else if (cmdText.startsWith("edit-silent:") || cmdText.startsWith("edit-visible:")) {
+    const visible = cmdText.startsWith("edit-visible:");
+    const rest = cmdText.slice((visible ? "edit-visible:" : "edit-silent:").length);
+    const [editContent, ...replyParts] = rest.split("|");
+    const editRes = await callMcp("message_edit", { content: editContent || "edited in the background" });
+    if (editRes?.result?.isError) reply = \`edit-error:\${editRes?.result?.content?.[0]?.text || "failed"}\`;
+    else reply = visible ? (replyParts.join("|") || "visible after edit") : "<no-reply/>";
+  }
   if (promptText === "inspect-env") {
     reply = JSON.stringify({
       pid: process.pid,
@@ -254,6 +362,8 @@ async function runSingleTurn(promptText, promptImages = []) {
     const [, title, ...rest] = promptText.split(":");
     const mcpRes = await callMcp("session_start", { agent: "pi", title, message: rest.join(":"), worktree: false });
     reply = mcpRes?.result?.content?.[0]?.text || JSON.stringify(mcpRes);
+  } else if (cmdText === "silent-background") {
+    reply = "<no-reply/>";
   } else if (cmdText === "forward-latest-image") {
     const read = mcpPayload(await callMcp("session_read", { session: process.env.PIPI_SESSION_ID, verbose: true }));
     const row = [...(read.messages || [])].reverse().find((m) => m.role === "user" && (m.attachments || []).some((a) => a.kind === "image"));
@@ -477,7 +587,7 @@ async function openControl(homeDir, envOverrides) {
       helloReady(msg);
       return;
     }
-    if (msg.type === "session" && msg.session && !msg.id) {
+    if ((msg.type === "session" || msg.type === "attach_start") && msg.session && !msg.id) {
       sessions.set(msg.session.id, msg.session);
       return;
     }
@@ -1383,6 +1493,249 @@ test("stop puts down a bridge that answers abort but never settles its run", asy
   assert.equal(read.messages.at(-1).text, "echo:back from the dead");
 });
 
+test("graceful stop waits for the run to settle and keeps a responsive process loaded", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-graceful-stop-"));
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const mockBin = writeMockAgent(tmp);
+
+  const ctrl = await openControl(homeDir, { HOME: tmp, PIPI_DAEMON_POOL: "0" });
+  t.after(async () => {
+    ctrl.client.close();
+    try {
+      const inst = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8"));
+      process.kill(inst.pid, "SIGTERM");
+    } catch {}
+  });
+  await configureMockAgents(ctrl, mockBin);
+
+  const attached = await ctrl.call("attach", {
+    session: { cwd: workDir, agentId: "pi", agentName: "Pi", driver: "pi", runtimeMode: "full-access" },
+  });
+  const sid = attached.session.id;
+  ctrl.client.send({ type: "in", sessionId: sid, line: JSON.stringify({ id: "env-before", type: "prompt", message: "inspect-env" }) });
+  await ctrl.waitUntil(() => ctrl.events.some((e) => e.type === "out" && e.line?.includes("agent_settled")));
+  const first = JSON.parse((await ctrl.readMessages(sid)).messages.at(-1).text);
+
+  ctrl.client.send({ type: "in", sessionId: sid, line: JSON.stringify({ id: "slow-grace", type: "prompt", message: "slow:1500:graceful" }) });
+  await ctrl.waitUntil(() => ctrl.sessions.get(sid)?.status === "working");
+  await ctrl.call("stop", { sessionId: sid });
+
+  assert.equal(ctrl.sessions.get(sid)?.status, "idle");
+  assert.equal(ctrl.sessions.get(sid)?.stopping, undefined);
+  assert.equal(ctrl.sessions.get(sid)?.loaded, true, "a run that yields to abort keeps its live process");
+
+  ctrl.events.length = 0;
+  ctrl.client.send({ type: "in", sessionId: sid, line: JSON.stringify({ id: "env-after", type: "prompt", message: "inspect-env" }) });
+  await ctrl.waitUntil(() => ctrl.events.some((e) => e.type === "out" && e.line?.includes("agent_settled")));
+  const second = JSON.parse((await ctrl.readMessages(sid)).messages.at(-1).text);
+  assert.equal(second.pid, first.pid, "graceful stop must not recycle the responsive process");
+});
+
+test("force stop is immediate, durable in the registry, and never reports or resurrects the stopped run", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-force-stop-"));
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const mockBin = writeMockAgent(tmp);
+
+  const ctrl = await openControl(homeDir, { HOME: tmp });
+  t.after(async () => {
+    ctrl.client.close();
+    try {
+      const inst = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8"));
+      process.kill(inst.pid, "SIGTERM");
+    } catch {}
+  });
+  await configureMockAgents(ctrl, mockBin);
+
+  const attached = await ctrl.call("attach", {
+    session: { cwd: workDir, agentId: "pi", agentName: "Pi", driver: "pi", runtimeMode: "full-access" },
+  });
+  const sid = attached.session.id;
+  ctrl.client.send({ type: "in", sessionId: sid, line: JSON.stringify({ id: "w-force", type: "prompt", message: "wedge:force" }) });
+  await ctrl.waitUntil(() => ctrl.sessions.get(sid)?.status === "working");
+
+  const began = Date.now();
+  await ctrl.call("stop", { sessionId: sid, force: true });
+  assert.ok(Date.now() - began < 500, `force stop answered in ${Date.now() - began}ms`);
+  const stopped = ctrl.sessions.get(sid);
+  assert.equal(stopped?.status, "idle", "force stop unlocks the session immediately");
+  assert.equal(stopped?.loaded, false, "force stop exposes the process as gone immediately");
+  assert.equal(stopped?.stopping, undefined, "force stop is not left in a stopping state");
+  assert.equal(stopped?.stopRequested, true, "the intentional stop is explicit to clients");
+
+  await ctrl.waitUntil(() => fs.readFileSync(path.join(homeDir, "sessions.jsonl"), "utf8").includes('"stopRequested":true'));
+  const registry = fs.readFileSync(path.join(homeDir, "sessions.jsonl"), "utf8");
+  assert.ok(!registry.includes('"stopping"'), "transient stopping state is not durable registry state");
+
+  // Restarting the daemon keeps the intentional stop intentional: recovery does
+  // not turn it into an interruption or forget why the process is gone.
+  await ctrl.call("shutdown_now");
+  await ctrl.waitUntil(() => !fs.existsSync(path.join(homeDir, "daemon.json")));
+  ctrl.client.close();
+  const restarted = await openControl(homeDir, { HOME: tmp });
+  t.after(() => restarted.client.close());
+  const restored = restarted.sessions.get(sid);
+  assert.equal(restored?.status, "idle");
+  assert.equal(restored?.loaded, false);
+  assert.equal(restored?.stopRequested, true, "the durable stop marker survives daemon restart");
+
+  // A new explicit prompt is new work: it clears the durable stop marker and answers normally.
+  await restarted.call("send", { sessionId: sid, message: "after force" });
+  await restarted.waitUntil(async () => {
+    const got = await restarted.readMessages(sid);
+    return got.messages.at(-1)?.text === "echo:after force" ? got : undefined;
+  });
+  await restarted.waitUntil(() => fs.readFileSync(path.join(homeDir, "sessions.jsonl"), "utf8").includes('"stopRequested":false'));
+});
+
+test("force stop kills the agent process tree, not just the front process", async (t) => {
+  if (process.platform === "win32") return;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-tree-stop-"));
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const mockBin = writeMockAgent(tmp);
+  const pidFile = path.join(tmp, "sessions", "tree-child.pid");
+
+  const ctrl = await openControl(homeDir, { HOME: tmp });
+  t.after(async () => {
+    ctrl.client.close();
+    try {
+      const pid = Number(fs.readFileSync(pidFile, "utf8"));
+      if (pid) process.kill(pid, "SIGKILL");
+    } catch {}
+    try {
+      const inst = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8"));
+      process.kill(inst.pid, "SIGTERM");
+    } catch {}
+  });
+  await configureMockAgents(ctrl, mockBin);
+
+  const attached = await ctrl.call("attach", {
+    session: { cwd: workDir, agentId: "pi", agentName: "Pi", driver: "pi", runtimeMode: "full-access" },
+  });
+  const sid = attached.session.id;
+  ctrl.client.send({ type: "in", sessionId: sid, line: JSON.stringify({ id: "tree1", type: "prompt", message: "tree:wedge" }) });
+  await ctrl.waitUntil(() => ctrl.sessions.get(sid)?.status === "working");
+  await ctrl.waitUntil(() => fs.existsSync(pidFile));
+  const childPid = Number(fs.readFileSync(pidFile, "utf8"));
+  assert.ok(childPid > 0);
+
+  await ctrl.call("stop", { sessionId: sid, force: true });
+  await ctrl.waitUntil(() => {
+    try {
+      process.kill(childPid, 0);
+      return false;
+    } catch {
+      return true;
+    }
+  }, 3000);
+});
+
+test("daemon shutdown reaps a process tree that ignores SIGTERM", async (t) => {
+  if (process.platform === "win32") return;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-shutdown-tree-"));
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const mockBin = writeMockAgent(tmp);
+  const pidFile = path.join(tmp, "sessions", "tree-child.pid");
+
+  const ctrl = await openControl(homeDir, { HOME: tmp });
+  t.after(async () => {
+    ctrl.client.close();
+    try {
+      const pid = Number(fs.readFileSync(pidFile, "utf8"));
+      if (pid) process.kill(pid, "SIGKILL");
+    } catch {}
+    try {
+      const inst = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8"));
+      process.kill(inst.pid, "SIGTERM");
+    } catch {}
+  });
+  await configureMockAgents(ctrl, mockBin);
+
+  const attached = await ctrl.call("attach", {
+    session: { cwd: workDir, agentId: "pi", agentName: "Pi", driver: "pi", runtimeMode: "full-access" },
+  });
+  const sid = attached.session.id;
+  ctrl.client.send({ type: "in", sessionId: sid, line: JSON.stringify({ id: "tree-shutdown", type: "prompt", message: "tree:wedge" }) });
+  await ctrl.waitUntil(() => ctrl.sessions.get(sid)?.status === "working");
+  await ctrl.waitUntil(() => fs.existsSync(pidFile));
+  const childPid = Number(fs.readFileSync(pidFile, "utf8"));
+  assert.ok(childPid > 0);
+
+  await ctrl.call("shutdown_now");
+  await ctrl.waitUntil(() => !fs.existsSync(path.join(homeDir, "daemon.json")), 5000);
+  await ctrl.waitUntil(() => {
+    try {
+      process.kill(childPid, 0);
+      return false;
+    } catch {
+      return true;
+    }
+  }, 3000);
+});
+
+test("stop cancels a stuck session-start handshake instead of waiting it out", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-start-stop-"));
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const agentPath = path.join(tmp, "hang-switch.mjs");
+  fs.writeFileSync(
+    agentPath,
+    `#!/usr/bin/env node
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buf += chunk;
+  let at = buf.indexOf("\\n");
+  while (at !== -1) {
+    const line = buf.slice(0, at);
+    buf = buf.slice(at + 1);
+    at = buf.indexOf("\\n");
+    if (!line) continue;
+    const cmd = JSON.parse(line);
+    if (cmd.type === "switch_session") continue; // the wedged startup handshake
+    process.stdout.write(JSON.stringify({ id: cmd.id, type: "response", command: cmd.type, success: true, data: {} }) + "\\n");
+  }
+});
+`,
+    { mode: 0o755 },
+  );
+
+  const ctrl = await openControl(homeDir, { HOME: tmp });
+  t.after(async () => {
+    ctrl.client.close();
+    try {
+      const inst = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8"));
+      process.kill(inst.pid, "SIGTERM");
+    } catch {}
+  });
+  await configureMockAgents(ctrl, agentPath);
+
+  const file = path.join(workDir, "saved.jsonl");
+  fs.writeFileSync(file, "");
+  const attachPromise = ctrl.call("attach", {
+    session: { cwd: workDir, file, agentId: "pi", agentName: "Pi", driver: "pi", runtimeMode: "full-access", attachTag: "startup-stop-test" },
+  });
+  const attachRejected = assert.rejects(attachPromise, /SIGTERM|could not start|detached|stopped/i);
+  const startedRecord = await ctrl.waitUntil(() => ctrl.events.find((event) => event.type === "attach_start" && event.attachTag === "startup-stop-test")?.session);
+  const sid = startedRecord.id;
+  await ctrl.waitUntil(() => ctrl.sessions.get(sid)?.starting === true || ctrl.sessions.get(sid)?.loaded === true);
+
+  const began = Date.now();
+  await ctrl.call("stop", { sessionId: sid });
+  const elapsed = Date.now() - began;
+  assert.ok(elapsed < 2_500, `startup stop took ${elapsed}ms`);
+  await ctrl.waitUntil(() => ctrl.sessions.get(sid)?.status === "idle" && ctrl.sessions.get(sid)?.loaded === false, 3000);
+  await attachRejected;
+});
+
 test("a mid-run crash delivers what was queued, and session_send says queued honestly", async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-crash-"));
   const homeDir = path.join(tmp, "home");
@@ -1900,6 +2253,64 @@ test("the personal agent: one per home, opens each fresh conversation with PERSO
   assert.match(await runCli(["pip"]), new RegExp(`^${id}\\t`));
 });
 
+test("a silent <no-reply/> background wake on the personal agent does not mark unread", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-silent-ack-"));
+  const homeDir = path.join(tmp, "home");
+  const mockBin = writeMockAgent(tmp);
+  const ctrl = await openControl(homeDir, { HOME: tmp });
+  let after;
+  t.after(() => {
+    ctrl.client.close();
+    after?.client.close();
+    try {
+      process.kill(JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid, "SIGTERM");
+    } catch {}
+  });
+  await configureMockAgents(ctrl, mockBin);
+
+  const { session: pip } = await ctrl.call("start_session", { input: { persona: true, agentId: "pi", message: "hello" } });
+  await ctrl.waitUntil(async () => (await ctrl.readMessages(pip.id)).lastAnswer?.includes("hello"));
+  await ctrl.call("mark_read", { sessionId: pip.id });
+  assert.equal(ctrl.sessions.get(pip.id)?.unread, false);
+
+  // The child must be started by Pip's own MCP call: a control-channel
+  // `start_session` is user-initiated even when `parentId` is set, so it would
+  // never deliver its answer back into Pip as a background wake.
+  await ctrl.call("send", { sessionId: pip.id, message: "spawn-child:SilentSync:slow:1200:silent-background" });
+  await ctrl.waitUntil(async () => {
+    const answer = (await ctrl.readMessages(pip.id)).lastAnswer || "";
+    return answer.includes('"id"') ? answer : undefined;
+  });
+  const child = [...ctrl.sessions.values()].find((session) => session.title === "SilentSync");
+  assert.equal(child?.parentId, pip.id);
+  await ctrl.waitUntil(() => ctrl.sessions.get(pip.id)?.unread === true);
+  await ctrl.call("mark_read", { sessionId: pip.id });
+  assert.equal(ctrl.sessions.get(pip.id)?.unread, false);
+  await ctrl.waitUntil(async () => {
+    const read = await ctrl.readMessages(pip.id);
+    return read.status === "idle" && read.lastAnswer === "<no-reply/>" ? read : undefined;
+  });
+  assert.equal(ctrl.sessions.get(pip.id)?.unread, false, "the silent ack leaves no unread mark");
+
+  // Boot replay keeps the same unread state: nothing visible arrived before the
+  // restart, so the restored registry must not invent a mark either.
+  const inst = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8"));
+  ctrl.client.close();
+  process.kill(inst.pid, "SIGTERM");
+  await new Promise((resolve) => {
+    const poll = setInterval(() => {
+      try {
+        process.kill(inst.pid, 0);
+      } catch {
+        clearInterval(poll);
+        resolve();
+      }
+    }, 25);
+  });
+  after = await openControl(homeDir, { HOME: tmp });
+  assert.equal(after.sessions.get(pip.id)?.unread, false);
+});
+
 test("multiple personal agents keep isolated folders, identities, avatars and deletion protection", async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-personas-"));
   const homeDir = path.join(tmp, "home");
@@ -2016,6 +2427,283 @@ test("multiple personal agents keep isolated folders, identities, avatars and de
   await after.call("workspaces", { paths: [tmp] });
   const listed = await after.call("list");
   assert.ok(listed.sessions.filter((session) => session.persona).length >= 2);
+});
+
+test("personal agent unread counts visible turns, edits, viewing state, failures, and persistence", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-unread-count-"));
+  const homeDir = path.join(tmp, "home");
+  const mockBin = writeMockAgent(tmp);
+  const ctrl = await openControl(homeDir, { HOME: tmp });
+  let after;
+  t.after(() => {
+    ctrl.client.close();
+    after?.client.close();
+    try {
+      process.kill(JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid, "SIGTERM");
+    } catch {}
+  });
+  await configureMockAgents(ctrl, mockBin);
+
+  const { session: started } = await ctrl.call("start_session", { input: { persona: true, agentId: "pi", message: "first-visible" } });
+  const id = started.id;
+  const unreadState = () => ctrl.sessions.get(id) ?? after?.sessions.get(id);
+  const waitCount = async (count) => {
+    await ctrl.waitUntil(() => unreadState()?.unreadCount === count && unreadState()?.unread === (count > 0));
+  };
+  const lastAnswer = async () => (await ctrl.readMessages(id)).lastAnswer ?? "";
+  const sendVisible = async (token, expectedCount) => {
+    await ctrl.call("send", { sessionId: id, message: token });
+    await ctrl.waitUntil(async () => (await lastAnswer()).includes(token));
+    await waitCount(expectedCount);
+  };
+  const sendAndSettle = async (message) => {
+    const before = unreadState()?.lastActive ?? 0;
+    await ctrl.call("send", { sessionId: id, message });
+    await ctrl.waitUntil(() => (unreadState()?.lastActive ?? 0) > before && unreadState()?.status !== "working" && unreadState()?.status !== "blocked");
+  };
+  const sendBackgroundAndSettle = (message) =>
+    sendAndSettle(`<pipi-message from="s_background" title="Background" agent="Pi" status="idle">\n${message}\n</pipi-message>`);
+
+  // Ordinary visible replies accumulate one count per completed background turn.
+  await ctrl.waitUntil(async () => (await lastAnswer()).includes("first-visible"));
+  await waitCount(1);
+  await sendVisible("second-visible", 2);
+
+  // Editing an already-unread message keeps the same honest count; the silent
+  // protocol ending does not count as another bubble.
+  await sendBackgroundAndSettle("edit-silent:Polished background summary");
+  assert.equal(unreadState()?.unreadCount, 2);
+
+  // Reading clears both forms together. Editing after the person read the
+  // previous reply raises exactly one notice, even though the turn itself is silent.
+  await ctrl.call("mark_read", { sessionId: id });
+  await ctrl.waitUntil(() => unreadState()?.unreadCount === 0 && unreadState()?.unread === false);
+  await sendBackgroundAndSettle("edit-silent:Edited after read");
+  assert.equal(unreadState()?.unreadCount, 1);
+
+  // A visible reply in the same turn as an edit is a second visible update:
+  // the edit notices the rewrite, the settle counts the new reply.
+  await ctrl.call("mark_read", { sessionId: id });
+  await sendBackgroundAndSettle("edit-visible:Progress so far|A fresh visible answer");
+  assert.equal(unreadState()?.unreadCount, 2);
+
+  // A bare protocol no-reply is silent and never inflates the count.
+  await sendAndSettle("no-reply");
+  assert.equal(unreadState()?.unreadCount, 2);
+
+  // A media-only assistant update is still a visible reply even without prose.
+  await sendAndSettle("media-only");
+  assert.equal(unreadState()?.unreadCount, 3);
+
+  // Media surfaced through a successful present_files tool result is visible in
+  // Pip's chat even when the model adds no final prose. Both the structured
+  // payload and the args-only fallback count exactly once; an errored call does not.
+  await sendAndSettle("present-media-only");
+  assert.equal(unreadState()?.unreadCount, 4);
+  await sendAndSettle("present-media-args-only");
+  assert.equal(unreadState()?.unreadCount, 5);
+  await sendAndSettle("present-media-error");
+  assert.equal(unreadState()?.unreadCount, 5);
+
+  // An aborted turn contributes nothing.
+  await ctrl.call("send", { sessionId: id, message: "slow:500:late" });
+  await ctrl.waitUntil(() => unreadState()?.status === "working");
+  await ctrl.call("stop", { sessionId: id });
+  await ctrl.waitUntil(() => unreadState()?.status === "idle");
+  assert.equal(unreadState()?.unreadCount, 5);
+
+  // A visible partial reply inside the abort-cut turn itself contributes nothing either.
+  await ctrl.call("send", { sessionId: id, message: "abort-visible:3000:partially visible before stop" });
+  await ctrl.waitUntil(async () => JSON.stringify(await ctrl.readMessages(id)).includes("partially visible before stop"));
+  await ctrl.call("stop", { sessionId: id });
+  await ctrl.waitUntil(() => unreadState()?.status === "idle");
+  assert.equal(unreadState()?.unreadCount, 5);
+
+  // A failure does not multiply notices the person has not read yet; once read,
+  // the next failed background turn raises exactly one notice again.
+  await ctrl.call("send", { sessionId: id, message: "fail:broken" });
+  await ctrl.waitUntil(() => unreadState()?.status === "failed");
+  assert.equal(unreadState()?.unreadCount, 5);
+  await ctrl.call("mark_read", { sessionId: id });
+  await ctrl.call("send", { sessionId: id, message: "fail:broken-again" });
+  await ctrl.waitUntil(() => unreadState()?.status === "failed" && unreadState()?.unreadCount === 1);
+
+  // Attaching is a visible surface: visible replies do not count while it is
+  // actively viewed. Declaring the attached surface hidden (a document in front)
+  // makes the same attachment count background replies again; re-viewing clears.
+  await ctrl.call("mark_read", { sessionId: id });
+  await ctrl.call("attach", { session: { id } });
+  await ctrl.call("send", { sessionId: id, message: "seen-live" });
+  await ctrl.waitUntil(async () => (await lastAnswer()).includes("seen-live"));
+  assert.equal(unreadState()?.unreadCount, 0);
+  await ctrl.call("viewing", { sessionId: id, viewing: false });
+  await sendVisible("hidden-but-attached", 1);
+  await ctrl.call("viewing", { sessionId: id, viewing: true });
+  await ctrl.waitUntil(() => unreadState()?.unreadCount === 0 && unreadState()?.unread === false);
+  await ctrl.call("detach", { sessionId: id });
+
+  // A hidden inline attach (a collapsed assistant or closed split) is not a
+  // read: it neither clears nor suppresses background replies. Declaring it
+  // visible again is what clears the count.
+  await ctrl.call("mark_read", { sessionId: id });
+  await sendVisible("before-hidden-attach", 1);
+  await ctrl.call("attach", { session: { id, viewing: false } });
+  assert.equal(unreadState()?.unreadCount, 1);
+  await sendVisible("hidden-inline-attach", 2);
+  await ctrl.call("viewing", { sessionId: id, viewing: true });
+  await ctrl.waitUntil(() => unreadState()?.unreadCount === 0 && unreadState()?.unread === false);
+  await ctrl.call("detach", { sessionId: id });
+
+  // Visibility belongs to the moment each reply completes, not to the final
+  // settle: a first reply seen live stays read when the person leaves mid-run,
+  // while only the later hidden reply becomes unread.
+  await ctrl.call("mark_read", { sessionId: id });
+  await ctrl.call("attach", { session: { id } });
+  const turnEndsBefore = ctrl.events.filter((event) => event.type === "out" && event.sessionId === id && String(event.line || "").includes('"type":"turn_end"')).length;
+  await ctrl.call("send", { sessionId: id, message: "slow:200:first-seen-live" });
+  await ctrl.waitUntil(() => unreadState()?.status === "working");
+  ctrl.client.send({ type: "in", sessionId: id, line: JSON.stringify({ id: "manual-follow-up-hidden", type: "follow_up", message: "slow:350:second-hidden-after-leaving" }) });
+  await ctrl.waitUntil(() => ctrl.events.filter((event) => event.type === "out" && event.sessionId === id && String(event.line || "").includes('"type":"turn_end"')).length > turnEndsBefore);
+  assert.equal(unreadState()?.unreadCount, 0);
+  await ctrl.call("viewing", { sessionId: id, viewing: false });
+  await ctrl.waitUntil(async () => (await lastAnswer()).includes("second-hidden-after-leaving"));
+  await waitCount(1);
+  await ctrl.call("viewing", { sessionId: id, viewing: true });
+  await ctrl.waitUntil(() => unreadState()?.unreadCount === 0 && unreadState()?.unread === false);
+  await ctrl.call("detach", { sessionId: id });
+
+  // Two visible turns inside one settled agent run count as two replies, not one.
+  await ctrl.call("mark_read", { sessionId: id });
+  await ctrl.call("send", { sessionId: id, message: "slow:250:first-queued" });
+  await ctrl.waitUntil(() => unreadState()?.status === "working");
+  ctrl.client.send({ type: "in", sessionId: id, line: JSON.stringify({ id: "manual-follow-up", type: "follow_up", message: "second-queued" }) });
+  await ctrl.waitUntil(async () => (await lastAnswer()).includes("second-queued"));
+  await waitCount(2);
+
+  // Count and compatibility boolean survive the daemon's compacted registry snapshot.
+  const inst1 = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8"));
+  ctrl.client.close();
+  process.kill(inst1.pid, "SIGTERM");
+  await new Promise((resolve) => {
+    const poll = setInterval(() => {
+      try {
+        process.kill(inst1.pid, 0);
+      } catch {
+        clearInterval(poll);
+        resolve();
+      }
+    }, 25);
+  });
+  after = await openControl(homeDir, { HOME: tmp });
+  assert.equal(after.sessions.get(id)?.unreadCount, 2);
+  assert.equal(after.sessions.get(id)?.unread, true);
+});
+
+test("a mid-run process exit does not leak completed turn counters into the revived run", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-unread-crash-"));
+  const homeDir = path.join(tmp, "home");
+  const mockBin = writeMockAgent(tmp);
+  const ctrl = await openControl(homeDir, { HOME: tmp });
+  t.after(() => {
+    ctrl.client.close();
+    try {
+      process.kill(JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid, "SIGTERM");
+    } catch {}
+  });
+  await configureMockAgents(ctrl, mockBin);
+
+  const { session: started } = await ctrl.call("start_session", { input: { agentId: "pi", message: "slow:80:before-crash" } });
+  const id = started.id;
+  const state = () => ctrl.sessions.get(id);
+  await ctrl.waitUntil(() => state()?.status === "working");
+  ctrl.client.send({ type: "in", sessionId: id, line: JSON.stringify({ id: "crash-follow-up", type: "follow_up", message: "die:30" }) });
+  await ctrl.waitUntil(() => state()?.status === "failed");
+  assert.equal(state()?.unreadCount, 1);
+
+  await ctrl.call("mark_read", { sessionId: id });
+  await ctrl.call("send", { sessionId: id, message: "after-crash" });
+  await ctrl.waitUntil(async () => ((await ctrl.readMessages(id)).lastAnswer || "").includes("after-crash"));
+  await ctrl.waitUntil(() => state()?.unreadCount === 1 && state()?.unread === true);
+});
+
+test("an unclean daemon restart raises one unread notice for an interrupted user-facing run", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-unread-daemon-crash-"));
+  const homeDir = path.join(tmp, "home");
+  const mockBin = writeMockAgent(tmp);
+  const ctrl = await openControl(homeDir, { HOME: tmp });
+  let after;
+  t.after(() => {
+    ctrl.client.close();
+    after?.client.close();
+    try {
+      process.kill(JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid, "SIGTERM");
+    } catch {}
+  });
+  await configureMockAgents(ctrl, mockBin);
+
+  const { session: started } = await ctrl.call("start_session", { input: { persona: true, agentId: "pi", message: "warm up the persona" } });
+  const id = started.id;
+  await ctrl.waitUntil(() => ctrl.sessions.get(id)?.status === "idle");
+  await ctrl.call("mark_read", { sessionId: id });
+  await ctrl.call("send", { sessionId: id, message: "abort-visible:5000:visible before daemon crash" });
+  await ctrl.waitUntil(async () => JSON.stringify(await ctrl.readMessages(id)).includes("visible before daemon crash"));
+  assert.equal(ctrl.sessions.get(id)?.unreadCount ?? 0, 0);
+
+  const inst = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8"));
+  process.kill(inst.pid, "SIGKILL");
+  await ctrl.waitUntil(() => {
+    try {
+      process.kill(inst.pid, 0);
+      return false;
+    } catch {
+      return true;
+    }
+  });
+  ctrl.client.close();
+
+  after = await openControl(homeDir, { HOME: tmp });
+  assert.equal(after.sessions.get(id)?.status, "interrupted");
+  assert.equal(after.sessions.get(id)?.unreadCount, 1);
+  assert.equal(after.sessions.get(id)?.unread, true);
+});
+
+test("legacy registry unread booleans hydrate as numeric counts", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-unread-legacy-"));
+  const homeDir = path.join(tmp, "home");
+  fs.mkdirSync(homeDir, { recursive: true });
+  const base = {
+    title: "Pip",
+    cwd: tmp,
+    agentId: "pi",
+    agentName: "Pi",
+    driver: "pi",
+    runtimeMode: "full-access",
+    status: "idle",
+    loaded: false,
+    depth: 0,
+    createdAt: 1,
+    lastActive: 1,
+    persona: true,
+  };
+  fs.writeFileSync(
+    path.join(homeDir, "sessions.jsonl"),
+    [
+      JSON.stringify({ type: "session", info: { ...base, id: "s_legacy", token: "legacy-token", unread: true }, launch: {} }),
+      JSON.stringify({ type: "session", info: { ...base, id: "s_counted", token: "counted-token", unread: false, unreadCount: 3 }, launch: {} }),
+    ].join("\n") + "\n",
+    { mode: 0o600 },
+  );
+  const ctrl = await openControl(homeDir, { HOME: tmp });
+  t.after(() => {
+    ctrl.client.close();
+    try {
+      process.kill(JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid, "SIGTERM");
+    } catch {}
+  });
+  assert.equal(ctrl.sessions.get("s_legacy")?.unreadCount, 1);
+  assert.equal(ctrl.sessions.get("s_legacy")?.unread, true);
+  assert.equal(ctrl.sessions.get("s_counted")?.unreadCount, 3);
+  assert.equal(ctrl.sessions.get("s_counted")?.unread, true);
 });
 
 test("workspaces_list names the app's open projects and the folders sessions ran in, never the personal agent's notes", async (t) => {

@@ -230,7 +230,7 @@ test("a running session shows its mark on every row it has unless both its folde
   expect(app.count("id:sidebar-project-running")).toBe(1);
 });
 
-test("running marks distinguish persona-driven sessions from user-started sessions in both groups", async () => {
+test("running marks wear the owning persona's coat and distinguish user-started sessions in both groups", async () => {
   const now = Date.now();
   const base = {
     cwd: "/Users/pip/code/pipi",
@@ -243,6 +243,18 @@ test("running marks distinguish persona-driven sessions from user-started sessio
     createdAt: now,
     lastActive: now,
   };
+  const persona = (id: string, personaId: string, title: string, coat: string) => ({
+    ...base,
+    id,
+    persona: true,
+    personaId,
+    coat,
+    title,
+    titleLocked: true,
+    cwd: `/Users/pip/.pipi/personas/${personaId}`,
+    status: "idle",
+    depth: 0,
+  });
   const app = await open("./Harness.tsx", {
     width: 1180,
     height: 900,
@@ -252,27 +264,38 @@ test("running marks distinguish persona-driven sessions from user-started sessio
     storage: {
       "harness.scenario": "multi",
       "harness.daemonSessions": JSON.stringify([
-        { ...base, id: "s_pip", persona: true, title: "Pip", titleLocked: true, cwd: "/Users/pip/.pipi/persona", status: "idle", depth: 0 },
+        persona("s_ginger", "ginger", "Ginger", "ginger"),
+        persona("s_cow", "cow", "Cow", "cow"),
         {
           ...base,
-          id: "s_persona_work",
+          id: "s_ginger_work",
           title: "Refactor the transcript reducer",
           file: "/sessions/two.jsonl",
-          parentId: "s_pip",
-          initiator: "s_pip",
-          upstreamInitiator: "s_pip",
+          parentId: "s_ginger",
+          initiator: "s_ginger",
+          upstreamInitiator: "s_ginger",
           status: "working",
           depth: 1,
         },
         {
           ...base,
-          id: "s_persona_grandchild",
+          id: "s_ginger_grandchild",
           title: "Nested persona repair",
-          parentId: "s_persona_work",
-          initiator: "s_persona_work",
-          upstreamInitiator: "s_persona_work",
+          parentId: "s_ginger_work",
+          initiator: "s_ginger_work",
+          upstreamInitiator: "s_ginger_work",
           status: "working",
           depth: 2,
+        },
+        {
+          ...base,
+          id: "s_cow_work",
+          title: "Why does the build fail on Linux?",
+          file: "/sessions/three.jsonl",
+          initiator: "s_cow",
+          upstreamInitiator: "s_cow",
+          status: "working",
+          depth: 1,
         },
         {
           ...base,
@@ -294,7 +317,7 @@ test("running marks distinguish persona-driven sessions from user-started sessio
     return Array.from({ length: count }, (_, i) => app.layout(`${selector} >> nth=${i}`)).filter((box) => box !== null);
   };
   const center = (box: { y: number; height: number }) => box.y + box.height / 2;
-  const nearestMarkDelta = (group: string, title: string, mark: "sidebar-running-pip" | "sidebar-running-spinner") => {
+  const nearestMarkDelta = (group: string, title: string, mark: string) => {
     const text = app.layout(`id:${group} >> text:${title}`);
     if (!text) return Number.POSITIVE_INFINITY;
     const deltas = layouts(`id:${group} >> id:${mark}`).map((box) => Math.abs(center(box) - center(text)));
@@ -302,13 +325,106 @@ test("running marks distinguish persona-driven sessions from user-started sessio
   };
 
   for (const group of ["sidebar-workspaces", "sidebar-recents"]) {
-    expect(app.count(`id:${group} >> id:sidebar-running-pip`)).toBe(2);
+    expect(app.count(`id:${group} >> id:sidebar-running-pip`)).toBe(3);
+    expect(app.count(`id:${group} >> id:sidebar-running-persona-ginger`)).toBe(2);
+    expect(app.count(`id:${group} >> id:sidebar-running-persona-cow`)).toBe(1);
     expect(app.count(`id:${group} >> id:sidebar-running-spinner`)).toBe(1);
-    expect(nearestMarkDelta(group, "Refactor the transcript reducer", "sidebar-running-pip")).toBeLessThan(10);
-    expect(nearestMarkDelta(group, "Nested persona repair", "sidebar-running-pip")).toBeLessThan(10);
+    expect(nearestMarkDelta(group, "Refactor the transcript reducer", "sidebar-running-persona-ginger")).toBeLessThan(10);
+    expect(nearestMarkDelta(group, "Nested persona repair", "sidebar-running-persona-ginger")).toBeLessThan(10);
+    expect(nearestMarkDelta(group, "Why does the build fail on Linux?", "sidebar-running-persona-cow")).toBeLessThan(10);
     expect(nearestMarkDelta(group, "Look around and tell me what this project is", "sidebar-running-spinner")).toBeLessThan(10);
     expect(nearestMarkDelta(group, "Look around and tell me what this project is", "sidebar-running-pip")).toBeGreaterThan(10);
   }
+});
+
+test("a collapsed project's running mark follows one owner, stays neutral for user work, and generalizes across owners", async () => {
+  const now = Date.now();
+  const base = {
+    cwd: "/Users/pip/code/pipi",
+    agentId: "pi",
+    agentName: "Pi",
+    driver: "pi",
+    runtimeMode: "full-access",
+    unread: false,
+    loaded: true,
+    createdAt: now,
+    lastActive: now,
+  };
+  const persona = (id: string, personaId: string, coat: string) => ({
+    ...base,
+    id,
+    persona: true,
+    personaId,
+    coat,
+    title: personaId,
+    titleLocked: true,
+    cwd: `/Users/pip/.pipi/personas/${personaId}`,
+    status: "idle",
+    depth: 0,
+  });
+  const child = (id: string, parentId: string) => ({
+    ...base,
+    id,
+    title: id,
+    parentId,
+    initiator: parentId,
+    upstreamInitiator: parentId,
+    status: "working",
+    depth: 1,
+  });
+  const userWork = {
+    ...base,
+    id: "s_user_collapsed",
+    title: "User work",
+    initiator: "user",
+    upstreamInitiator: "user",
+    status: "working",
+    depth: 0,
+  };
+  const collapsedPrefs = JSON.stringify({ collapsedWorkspaces: ["/Users/pip/code/pipi"], collapsedGroups: ["archived", "recents"] });
+  const launchCollapsed = async (sessions: unknown[]) => {
+    const app = await open("./Harness.tsx", {
+      width: 1180,
+      height: 900,
+      platform: "macos",
+      locale: "en-US",
+      reducedMotion: true,
+      storage: {
+        "harness.scenario": "multi",
+        "harness.daemonSessions": JSON.stringify(sessions),
+        "pipi.prefs.v1": collapsedPrefs,
+      },
+    });
+    await app.waitFor("text:What are we building?");
+    if (app.count("label:Collapse pipi")) await app.press("label:Collapse pipi");
+    if (app.count("label:Collapse Recent")) await app.press("label:Collapse Recent");
+    return app;
+  };
+
+  const single = await launchCollapsed([persona("s_ginger", "ginger", "ginger"), child("s_ginger_child", "s_ginger")]);
+  await single.waitFor("text:What are we building?");
+  expect(single.count("id:sidebar-workspaces >> id:sidebar-running-persona-ginger")).toBe(1);
+  expect(single.count("id:sidebar-workspaces >> id:sidebar-running-spinner")).toBe(0);
+
+  const mixedUser = await launchCollapsed([
+    persona("s_ginger", "ginger", "ginger"),
+    child("s_ginger_child", "s_ginger"),
+    userWork,
+  ]);
+  await mixedUser.waitFor("text:What are we building?");
+  expect(mixedUser.count("id:sidebar-workspaces >> id:sidebar-running-spinner")).toBe(1);
+  expect(mixedUser.count("id:sidebar-workspaces >> id:sidebar-running-pip")).toBe(0);
+
+  const mixedPersonas = await launchCollapsed([
+    persona("s_ginger", "ginger", "ginger"),
+    persona("s_cow", "cow", "cow"),
+    child("s_ginger_child", "s_ginger"),
+    child("s_cow_child", "s_cow"),
+  ]);
+  await mixedPersonas.waitFor("text:What are we building?");
+  expect(mixedPersonas.count("id:sidebar-workspaces >> id:sidebar-running-pip")).toBe(1);
+  expect(mixedPersonas.count("id:sidebar-workspaces >> id:sidebar-running-persona-ginger")).toBe(0);
+  expect(mixedPersonas.count("id:sidebar-workspaces >> id:sidebar-running-persona-cow")).toBe(0);
 });
 
 test("a run parked by a session switch keeps its mark on every row the session has", async () => {

@@ -13,6 +13,7 @@ import {
   isWorkspaceCollapsed,
   lastActiveWorkspace,
   loadPrefs,
+  personaOrder,
   recentRankOverrides,
   recentWorkspaces,
   rememberWorkspace,
@@ -21,6 +22,7 @@ import {
   setDocsFolderPref,
   setGroupCollapsed,
   setOpenTabs,
+  setPersonaOrder,
   setSessionArchived,
   setWorkspaceCollapsed,
   storedOpenTabs,
@@ -151,6 +153,36 @@ test("collapse, archive, and docs prefs only notify their own subscribers", () =
   docs.reset();
   setDocsFolderPref("/tmp/custom-docs/");
   expect(docs.runs).toBe(0);
+});
+
+test("personaOrder hydrates cleanly, dedupes writes, and isolates unrelated pref slices", async () => {
+  await Storage.setItem(
+    "pipi.prefs.v1",
+    JSON.stringify({ personaOrder: ["writer", "", "writer", "default", 7, null, "researcher"] }),
+  );
+  await loadPrefs();
+  expect(personaOrder()).toEqual(["writer", "default", "researcher"]);
+
+  const order = track(() => personaOrder());
+  const tabs = track(() => storedOpenTabs());
+  order.reset();
+  tabs.reset();
+
+  // Exact rewrites are no-ops; malformed duplicate entries are stripped before comparing.
+  setPersonaOrder(["writer", "default", "researcher"]);
+  expect(order.runs).toBe(0);
+  setPersonaOrder(["writer", "default", "default", "researcher"]);
+  expect(order.runs).toBe(0);
+
+  // A real reorder notifies the order's subscribers, and only them.
+  setPersonaOrder(["default", "writer", "researcher"]);
+  expect(personaOrder()).toEqual(["default", "writer", "researcher"]);
+  expect(order.runs).toBe(1);
+  expect(tabs.runs).toBe(0);
+
+  order.reset();
+  setOpenTabs([{ kind: "chat", ref: "/sessions/persona-order-isolation.jsonl", file: "/sessions/persona-order-isolation.jsonl" }]);
+  expect(order.runs).toBe(0);
 });
 
 test("a pipi task worktree is remembered as its owning repository, never as a project", () => {

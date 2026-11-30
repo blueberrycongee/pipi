@@ -1,4 +1,4 @@
-import { batch, Clipboard, computed, signal } from "nsh";
+import { batch, Clipboard, computed, effect, signal, untracked } from "nsh";
 import { Window } from "nsh/desktop";
 import * as fs from "fs/promises";
 import { defaultAgentStatuses, runtimeModeRank } from "../agents/catalog";
@@ -11,9 +11,10 @@ import type {
   WorkspaceIsolation,
   WorktreeInfo,
 } from "../agents/types";
+import { BurstCoalescer, joinBurstTexts } from "../lib/burst-coalesce";
 import { basename, tildePath } from "../lib/format";
 import { activeLanguage, tr } from "../lib/i18n";
-import { composeDocMessage, composeReplyMessage, titleWords } from "../lib/doc-wire";
+import { composeDocMessage, composeReplyMessage, titleWords, type ReplyPart } from "../lib/doc-wire";
 import { classifyMediaKind, composeFileMessage, isMarkdownPath, mimeTypeForPath, type FileAttachment } from "../lib/media";
 import { formAnswerText } from "../lib/form-answers";
 import { resolvePersonaCoat, unusedPersonaCoat } from "../lib/persona-coat";
@@ -96,6 +97,7 @@ import {
   preferredPersonalAgentId,
   setPreferredPersonalAgentId,
   preferredRuntimeMode,
+  personaOrder,
   pipCoat,
   readingSize,
   recentWorkspaces,
@@ -111,6 +113,7 @@ import {
   setGroupCollapsed,
   setPreferredAgentId,
   setPreferredRuntimeMode,
+  setPersonaOrder,
   sessionTreeDepth,
   sessionTreeMax,
   setSessionArchived,
@@ -278,6 +281,8 @@ const gitInfo = signal<{ isGitRepo: boolean; root?: string; branch?: string; dir
 const daemonSessionList = signal<DaemonSession[]>([]);
 /** The daemon session the open conversation is attached to. */
 const openDaemonId = signal<string | undefined>(undefined);
+/** Sessions the user just asked to stop, before the daemon's own `stopping` push lands. */
+const localStoppingIds = signal<string[]>([]);
 /** The daemon session whose rows are still the visible surface while a switch is in flight. */
 let visibleSurfaceDaemonId: string | undefined;
 
@@ -707,7 +712,7 @@ async function headFor<T>(goal: Heading, work: () => Promise<T>): Promise<T> {
 /** Whether a session is working, on screen or in the background (the daemon says so, not the screen). */
 export function isSessionRunning(path: string) {
   const known = daemonSessionByFile(path);
-  const daemonBusy = known?.status === "working" || known?.status === "blocked";
+  const daemonBusy = known?.status === "working" || known?.status === "blocked" || known?.starting === true || known?.stopping === true;
   if (path === activeSessionFile()) return hasActiveOrQueuedWork() || daemonBusy;
   return daemonBusy;
 }
@@ -750,8 +755,58 @@ const daemonIndex = computed(() => {
   return { byId, byFile, byParent };
 });
 
-/** Every personal agent the daemon keeps, stable in creation order. */
-export const personalAgents = computed(() => daemonSessionList().filter((s) => s.persona).sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id)));
+/** Personal agents in their natural creation order, before the user's pinned order is laid over them. */
+const naturalPersonalAgents = computed(() => daemonSessionList().filter((s) => s.persona).sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id)));
+
+type PersonaOrderable = { personaId?: string; createdAt?: number; id?: string };
+
+/**
+ * Lays `personaOrder` over a persona list: every id the user placed leads in
+ * that order, while a persona it does not know yet keeps its natural place
+ * after them. Stale ids in the pref simply have no row to move.
+ */
+function orderPersonaEntries<T extends PersonaOrderable>(entries: readonly T[]): T[] {
+  const rank = new Map(personaOrder().map((id, index) => [id, index]));
+  return entries
+    .map((entry, index) => ({ entry, index }))
+    .sort((a, b) => {
+      const aId = a.entry.personaId ?? "default";
+      const bId = b.entry.personaId ?? "default";
+      const aRank = rank.get(aId);
+      const bRank = rank.get(bId);
+      if (aRank !== undefined && bRank !== undefined) return aRank - bRank;
+      if (aRank !== undefined) return -1;
+      if (bRank !== undefined) return 1;
+      const aCreated = typeof a.entry.createdAt === "number" ? a.entry.createdAt : Number.NEGATIVE_INFINITY;
+      const bCreated = typeof b.entry.createdAt === "number" ? b.entry.createdAt : Number.NEGATIVE_INFINITY;
+      if (aCreated !== bCreated) return aCreated - bCreated;
+      const byId = (a.entry.id ?? aId).localeCompare(b.entry.id ?? bId);
+      return byId || a.index - b.index;
+    })
+    .map(({ entry }) => entry);
+}
+
+/** Every personal agent the daemon keeps, in the order the pinned rows show them. */
+export const personalAgents = computed(() => orderPersonaEntries(naturalPersonalAgents()));
+
+/** The pinned rows' persona ids, including the zero-configuration Pip even before its daemon session exists. */
+export const personalAgentIds = computed(() => {
+  const entries: { personaId: string; createdAt?: number; id?: string }[] = naturalPersonalAgents().map((persona) => ({ personaId: persona.personaId ?? "default", createdAt: persona.createdAt, id: persona.id }));
+  if (!entries.some((persona) => persona.personaId === "default")) entries.unshift({ personaId: "default" });
+  return orderPersonaEntries(entries).map((persona) => persona.personaId);
+});
+
+/** A sidebar drop's persona order, pruned to rows that exist and extended with any row the drop did not know. */
+export function reorderPersonalAgents(orderedPersonaIds: readonly string[]) {
+  const current = personalAgentIds();
+  const known = new Set(current);
+  const next: string[] = [];
+  for (const id of orderedPersonaIds) {
+    if (known.has(id) && !next.includes(id)) next.push(id);
+  }
+  for (const id of current) if (!next.includes(id)) next.push(id);
+  setPersonaOrder(next);
+}
 
 /** The legacy default personal agent (Pip), kept as the zero-configuration entry. */
 export const personalAgent = computed(() => personalAgents().find((s) => (s.personaId ?? "default") === "default") ?? personalAgents()[0]);
@@ -776,37 +831,13 @@ export function daemonSessionByFile(path: string | undefined) {
   return path ? daemonIndex().byFile.get(path) : undefined;
 }
 
-/** Whether `start` or any session above it in the daemon's ownership tree is a personal agent. */
-function chainReachesPersona(start: DaemonSession, byId: ReadonlyMap<string, DaemonSession>): boolean {
-  const seen = new Set<string>();
-  let cur: DaemonSession | undefined = start;
-  while (cur && !seen.has(cur.id)) {
-    if (cur.persona) return true;
-    seen.add(cur.id);
-    cur = cur.parentId ? byId.get(cur.parentId) : undefined;
-  }
-  return false;
-}
-
 /**
- * Whether a session is persona-driven: started under a personal agent, or handed
- * to one upstream (`initiator` is the live turn's caller, `upstreamInitiator`
- * the chain the daemon keeps after the turn settles). User/external starts are not.
+ * The personal agent driving a session chain, when one does: the nearest persona
+ * above it in the daemon's ownership tree, or one reached through the live/upstream
+ * caller chain. The walk is cycle-safe across `parentId`, `initiator`, and
+ * `upstreamInitiator`, so a persona's child and grandchild resolve to the same owner.
  */
-export function isPersonaDrivenSession(session: DaemonSession | undefined): boolean {
-  if (!session) return false;
-  const { byId } = daemonIndex();
-  if (chainReachesPersona(session, byId)) return true;
-  for (const id of [session.initiator, session.upstreamInitiator]) {
-    if (!id || id === "user" || id === "external") continue;
-    const source = byId.get(id);
-    if (source && chainReachesPersona(source, byId)) return true;
-  }
-  return false;
-}
-
-/** The personal agent that owns a session chain, when one does. */
-export function personaOwnerOfSession(session: DaemonSession | undefined): DaemonSession | undefined {
+export function drivingPersonaOf(session: DaemonSession | undefined): DaemonSession | undefined {
   if (!session) return undefined;
   const { byId } = daemonIndex();
   const seen = new Set<string>();
@@ -826,6 +857,20 @@ export function personaOwnerOfSession(session: DaemonSession | undefined): Daemo
   return visit(session);
 }
 
+/**
+ * Whether a session is persona-driven: started under a personal agent, or handed
+ * to one upstream (`initiator` is the live turn's caller, `upstreamInitiator`
+ * the chain the daemon keeps after the turn settles). User/external starts are not.
+ */
+export function isPersonaDrivenSession(session: DaemonSession | undefined): boolean {
+  return drivingPersonaOf(session) !== undefined;
+}
+
+/** The personal agent that owns a session chain, when one does. */
+export function personaOwnerOfSession(session: DaemonSession | undefined): DaemonSession | undefined {
+  return drivingPersonaOf(session);
+}
+
 /** The coat one persona record wears everywhere; custom personas without a saved choice use a stable non-default fallback. */
 export function personaCoatOf(persona: { personaId?: string; coat?: string } | undefined): CoatId {
   return resolvePersonaCoat(persona, pipCoat());
@@ -833,7 +878,7 @@ export function personaCoatOf(persona: { personaId?: string; coat?: string } | u
 
 /** The coat belonging to the persona driving a session tree, when one does. */
 export function personaCoatForDaemonSession(session: DaemonSession | undefined): CoatId | undefined {
-  const owner = personaOwnerOfSession(session);
+  const owner = drivingPersonaOf(session);
   return owner ? personaCoatOf(owner) : undefined;
 }
 
@@ -989,6 +1034,61 @@ export const headingDaemonSession = computed(() => {
   return target.daemonId ? daemonSessionOfId(target.daemonId) : daemonSessionByFile(target.file);
 });
 
+let generation = 0;
+const pendingAttachTags = new Map<number, { daemon: DaemonClient; tag: string }>();
+
+function markLocalStopping(id: string) {
+  if (!localStoppingIds().includes(id)) localStoppingIds.update((list) => [...list, id]);
+}
+
+function clearLocalStopping(id: string) {
+  if (localStoppingIds().includes(id)) localStoppingIds.update((list) => list.filter((known) => known !== id));
+}
+
+function stopTargetDaemonId(): string | undefined {
+  const target = heading();
+  if (target) {
+    const id = target.daemonId ?? daemonSessionByFile(target.file)?.id;
+    if (id) return id;
+  }
+  if (openDaemonId()) return openDaemonId();
+  const pending = pendingAttachTags.get(generation);
+  return pending?.daemon.attachStart?.(pending.tag)?.id;
+}
+
+/** A stop the daemon has not finished yet — the next press is the force press. */
+export const isStopping = computed(() => {
+  const target = headingDaemonSession() ?? currentDaemonSession();
+  const pending = pendingAttachTags.get(generation);
+  const early = !target ? pending?.daemon.attachStart?.(pending.tag) : undefined;
+  const id = target?.id ?? early?.id;
+  if (!id) return false;
+  const held = daemonSessionOfId(id);
+  const descendants = held ? descendantSessionsOf(held.id) : [];
+  return Boolean(
+    localStoppingIds().includes(id) ||
+      held?.stopping ||
+      early?.stopping ||
+      descendants.some((child) => child.stopping || localStoppingIds().includes(child.id)),
+  );
+});
+
+function watchCancelledLifecycleAttach(mine: number) {
+  const pending = pendingAttachTags.get(mine);
+  if (!pending) return;
+  void (async () => {
+    for (let attempt = 0; attempt < 120; attempt++) {
+      if (!cancelledLifecycleGenerations.has(mine)) return;
+      const started = pending.daemon.attachStart?.(pending.tag);
+      if (started) {
+        void pending.daemon.stopTree(started.id, { force: true }).catch(() => undefined);
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  })();
+}
+
 /** The personal-agent session currently shown (or immediately landing), if the conversation is one. */
 export const activePersonaSession = computed(() => {
   const holdingSurface = leaving() || snapPending();
@@ -1030,7 +1130,8 @@ export const activePersonaDescription = computed(() => activePersonaSession()?.d
 /** Descendant sessions under the currently open (or landing) session, in tree order. */
 export const currentChildSessions = computed<DaemonSession[]>(() => {
   const target = !leaving() ? heading() : undefined;
-  const id = target ? (target.daemonId ?? daemonSessionByFile(target.file)?.id) : openDaemonId();
+  // A draft heading carries no daemon reference of its own; the attached surface beneath it does.
+  const id = (target ? (target.daemonId ?? daemonSessionByFile(target.file)?.id) : undefined) ?? openDaemonId();
   return descendantSessionsOf(id, true);
 });
 
@@ -1069,13 +1170,14 @@ export const currentParentSession = computed((): { id: string; file?: string; cw
  */
 export const waitingCount = computed(() => {
   const target = !leaving() ? heading() : undefined;
-  const id = target ? (target.daemonId ?? daemonSessionByFile(target.file)?.id) : openDaemonId();
-  return descendantSessionsOf(id).filter((session) => session.status === "working" || session.status === "blocked").length;
+  // A draft heading carries no daemon reference of its own; the attached surface beneath it does.
+  const id = (target ? (target.daemonId ?? daemonSessionByFile(target.file)?.id) : undefined) ?? openDaemonId();
+  return descendantSessionsOf(id).filter((session) => session.status === "working" || session.status === "blocked" || session.starting === true || session.stopping === true).length;
 });
 
 /** Count of all daemon sessions currently running or waiting on confirmation across the machine. */
 export const activeDaemonSessionCount = computed(
-  () => daemonSessionList().filter((session) => session.status === "working" || session.status === "blocked").length,
+  () => daemonSessionList().filter((session) => session.status === "working" || session.status === "blocked" || session.starting === true || session.stopping === true).length,
 );
 
 /** The highest runtime permission mode the open session is allowed to hold (clamped by all ancestors). */
@@ -1251,7 +1353,8 @@ export const pipMood = computed<Mood>(() => {
 const STORE_TEARDOWN_KEY = "__pipiStoreTeardown";
 
 let client: PiClient | undefined;
-let generation = 0;
+/** Startup/revival generations the user cancelled with Stop before their attach resolved. */
+const cancelledLifecycleGenerations = new Set<number>();
 let transcript = new Transcript(() => activeLanguage(), { persona: () => isPersonaSession() });
 /** The key of the conversation each transcript holds (`conversationKey`). */
 const conversationOf = new WeakMap<Transcript, number>();
@@ -1300,6 +1403,8 @@ const REVIVE_WINDOW_MS = 60_000;
 let reopening: Promise<void> | undefined;
 /** Settles once that agent is as the reader left it, model and all: a message waits on it. */
 let revival: Promise<void> | undefined;
+/** Reactive mirror of `revival`, so Stop appears the moment an agent restart is in flight. */
+const reviving = signal(false);
 /**
  * One shared session daemon for the whole app: it owns every agent process —
  * the open session's included — so leaving a session only detaches the app's
@@ -1337,6 +1442,104 @@ interface QueuedSend {
   handoff?: { fromAgent: string; toAgent: string; context: string };
 }
 const queuedSends = new Map<string, QueuedSend>();
+
+/** One visible bubble of a personal-agent burst, already staged but not yet the model's. */
+interface BurstItem {
+  held: Transcript;
+  rowId: string;
+  burstKey: string;
+  text: string;
+  images: ImageContent[];
+  mode: "steer" | "followUp";
+}
+
+let burstSeq = 0;
+let burstComposing = false;
+/** The batch key every bubble of one waiting burst shares, so dispatch never has to rewrite their rows. */
+const activeBurstKeys = new Map<string, string>();
+
+/** The daemon session owns the buffer key: personas can never share or cross a batch. */
+function burstSessionKey(): string {
+  return openDaemonId() ?? state()?.sessionFile ?? state()?.sessionId ?? `persona:${activePersonaId() ?? "default"}`;
+}
+
+/** Whether the composer's typing state currently holds the open persona batch. */
+function noteBurstTyping() {
+  if (!isPersonaSession()) return;
+  burstCoalescer.noteTyping(burstSessionKey(), burstComposing || draft().length > 0);
+}
+
+/** IME marked text is typing even while it has not become draft text yet. */
+export function noteComposerComposition(composing: boolean) {
+  burstComposing = composing;
+  noteBurstTyping();
+}
+
+/** Puts every buffered bubble of the open persona session on the wire now. */
+export function flushBufferedPersonaSends() {
+  if (isPersonaSession()) burstCoalescer.flushSession(burstSessionKey());
+  else burstCoalescer.flushAll();
+}
+
+function flushBurstBatch(session: string, items: BurstItem[]) {
+  activeBurstKeys.delete(session);
+  // A batch is flushed before leaving its session; if a stale timer outlived that
+  // guard, it is never allowed to speak into another persona or a coding session.
+  // The transcript itself is proof too: a persona not fully attached yet can see
+  // its daemon/file key arrive during the hold without becoming another session.
+  const sameConversation = items[0]?.held === transcript;
+  if (!items.length || !isPersonaSession() || (!sameConversation && session !== burstSessionKey())) return;
+  const text = joinBurstTexts(items.map((item) => item.text));
+  const images = items.flatMap((item) => item.images);
+  const mode = items.some((item) => item.mode === "followUp") ? "followUp" : "steer";
+  const first = items[0];
+  rememberBurstMemory(session, items);
+  void dispatchPrompt(text, images, mode, false, [], {
+    transcript: first.held,
+    id: first.rowId,
+    ids: items.map((item) => item.rowId),
+    burstKey: first.burstKey,
+  });
+}
+
+const burstCoalescer = new BurstCoalescer<BurstItem>({ flush: flushBurstBatch });
+
+interface BurstMemory {
+  key: string;
+  file?: string;
+  parts: { text: string; images: number; imageBlocks?: ImageContent[]; reply?: ReplyPart }[];
+}
+
+/** Warm in-memory knowledge of which joined wire message stood for which bubbles, by conversation. */
+const burstMemories = new Map<string, BurstMemory[]>();
+
+function rememberBurstMemory(session: string, items: BurstItem[]) {
+  const held = items[0]?.held;
+  if (!held) return;
+  const rows = held.rows();
+  const parts = items
+    .map((item) => rows.find((row) => row.kind === "user" && row.id === item.rowId))
+    .filter((row): row is Extract<Row, { kind: "user" }> => row?.kind === "user")
+    .map((row) => ({ text: row.text, images: row.images, ...(row.imageBlocks?.length ? { imageBlocks: row.imageBlocks } : {}), ...(row.reply ? { reply: row.reply } : {}) }));
+  if (parts.length !== items.length || parts.length < 2) return;
+  const file = state()?.sessionFile ?? currentDaemonSession()?.file;
+  const memory: BurstMemory = { key: items[0].burstKey, ...(file ? { file } : {}), parts };
+  for (const key of new Set([session, openDaemonId(), file].filter((key): key is string => Boolean(key)))) {
+    const list = [...(burstMemories.get(key) ?? []), memory].slice(-12);
+    burstMemories.set(key, list);
+  }
+}
+
+function restoreBurstMemories(target: Transcript, file: string | undefined, daemonId: string | undefined) {
+  const found = new Map<string, BurstMemory>();
+  for (const key of [file, daemonId].filter((key): key is string => Boolean(key))) {
+    for (const memory of burstMemories.get(key) ?? []) {
+      if (!memory.file || memory.file === file) found.set(memory.key, memory);
+    }
+  }
+  if (found.size) target.restoreBursts([...found.values()]);
+}
+
 /** One queue edit at a time: each clears the queue and puts the rest back. */
 let queueEditTail: Promise<void> = Promise.resolve();
 let queueEditing = false;
@@ -1405,6 +1608,7 @@ function flush() {
  * while the re-attached event stream catches up.
  */
 function stashTranscript() {
+  flushBufferedPersonaSends();
   const shownAhead = ahead?.transcript === transcript ? ahead : undefined;
   ahead = undefined;
   const file = shownAhead
@@ -1517,6 +1721,7 @@ function landHistory(messages: AgentMessage[]) {
   const fresh = new Transcript(() => activeLanguage(), { persona: () => isPersonaSession() });
   // A session the daemon kept working is still on its last turn: nothing in it has stopped.
   fresh.load(messages, working);
+  restoreBurstMemories(fresh, file, did);
   // The conversation as it last stood on screen, when it is still held: shown ahead, or set aside under its file / daemon id.
   const before = shown
     ? transcript
@@ -1604,6 +1809,7 @@ function landSnapshot(file: string | undefined, daemonId: string | undefined, sn
   const held = (file ? daemonSessionByFile(file) : undefined) ?? (daemonId ? daemonSessionOfId(daemonId) : undefined);
   const working = held?.status === "working" || held?.status === "blocked";
   fresh.load(snap.messages, working);
+  restoreBurstMemories(fresh, file, daemonId);
   transcript = fresh;
   ahead = { transcript: fresh, file, daemonId };
   early = true;
@@ -1699,6 +1905,7 @@ function removeDaemonSessionLocal(sessionId: string) {
   daemonSessionList.update((list) => (list.some((s) => s.id === sessionId) ? list.filter((s) => s.id !== sessionId) : list));
   visitedByDaemon.delete(sessionId);
   recoveredZombieIds.delete(sessionId);
+  clearLocalStopping(sessionId);
 }
 
 function retireDaemonSession(sessionId: string) {
@@ -1715,8 +1922,20 @@ function retireDaemonSession(sessionId: string) {
  * screen reports: a settle, a stop or a question is said once, and its sidebar rows re-read their
  * workspace list (a file first appearing is how a fresh session gets a row at all).
  */
+/** Registry pushes already in flight when the user opens a session must not repaint the badge they just cleared. */
+const pendingDaemonReadClears = new Set<string>();
+
 function upsertDaemonSession(session: DaemonSession) {
+  if (pendingDaemonReadClears.has(session.id)) {
+    if (session.unread || (session.unreadCount ?? 0) > 0) {
+      session = { ...session, unread: false, unreadCount: 0 };
+    } else {
+      pendingDaemonReadClears.delete(session.id);
+    }
+  }
   if (dismissedDaemonIds.has(session.id)) return;
+  if (session.stopping) markLocalStopping(session.id);
+  else clearLocalStopping(session.id);
   if (session.file || (session.title && session.title !== "New session")) recoveredZombieIds.delete(session.id);
   const prev = daemonSessionList().find((known) => known.id === session.id);
   daemonSessionList.update((list) => {
@@ -1743,6 +1962,15 @@ function upsertDaemonSession(session: DaemonSession) {
   // The open session's rows refresh through its own stream (a settle re-lists, as before); every
   // other session reports only here — a status, title or file change re-reads its workspace list.
   const open = client !== undefined && session.id === clientDaemonId.get(client);
+  if (open && session.stopRequested === true && session.status === "idle" && session.stopping !== true) {
+    batch(() => {
+      running.set(false);
+      bashRunning.set(false);
+      activity.set({ kind: "idle" });
+      const known = state();
+      if (known) state.set({ ...known, isStreaming: false, isCompacting: false });
+    });
+  }
   // A background session that changed status or finished unread must not replay its stale
   // settled `visited` cache on return; a still-running one resumes from it through the replay.
   if (!open && prev && (session.status !== prev.status || session.unread)) {
@@ -1774,14 +2002,67 @@ function upsertDaemonSession(session: DaemonSession) {
 
 /** Inline surfaces (such as a document's floating AI assistant) watching a daemon session live. */
 const inlineDaemonWatchers = new Map<string, () => boolean>();
+const inlineDaemonWatcherVersion = signal(0);
+const daemonVisibilitySent = new WeakMap<DaemonClient, Map<string, boolean>>();
 const teardownListeners = new Set<() => void>();
+
+/** Clears a daemon session's unread notice in the local registry snapshot before the daemon's own push lands. */
+function clearDaemonUnreadLocal(sessionId: string) {
+  const list = untracked(daemonSessionList);
+  const at = list.findIndex((session) => session.id === sessionId);
+  if (at < 0) return;
+  const held = list[at];
+  if (!held.unread && (held.unreadCount ?? 0) <= 0) return;
+  pendingDaemonReadClears.add(sessionId);
+  const next = list.slice();
+  next[at] = { ...held, unread: false, unreadCount: 0 };
+  daemonSessionList.set(next);
+}
+
+/**
+ * Visibility is narrower than attachment: a chat can stay attached behind a
+ * document/settings surface, and a split pane can make a non-primary session
+ * visible. The daemon counts background replies only when no attached client
+ * is actively looking at that session.
+ */
+effect(() => {
+  inlineDaemonWatcherVersion();
+  const inFlight = heading();
+  const attachedPrimaryId = openDaemonId();
+  const inFlightId = inFlight?.daemonId ?? (inFlight?.file ? daemonSessionByFile(inFlight.file)?.id : undefined);
+  const primaryId = view().name === "chat" ? (inFlight ? inFlightId : attachedPrimaryId) : undefined;
+  const inlineVisible = new Set<string>();
+  for (const [id, isFront] of inlineDaemonWatchers) {
+    if (isFront() === true) inlineVisible.add(id);
+  }
+  const client = daemonClient;
+  if (!client) return;
+  let sent = daemonVisibilitySent.get(client);
+  if (!sent) {
+    sent = new Map();
+    daemonVisibilitySent.set(client, sent);
+  }
+  const ids = new Set<string>([...sent.keys(), ...inlineDaemonWatchers.keys(), ...inlineVisible]);
+  if (attachedPrimaryId) ids.add(attachedPrimaryId);
+  if (inFlightId) ids.add(inFlightId);
+  if (primaryId) ids.add(primaryId);
+  for (const id of ids) {
+    const viewing = id === primaryId || inlineVisible.has(id);
+    if (sent.get(id) === viewing) continue;
+    sent.set(id, viewing);
+    client.setSessionViewing(id, viewing);
+    if (viewing) clearDaemonUnreadLocal(id);
+  }
+});
 
 export function registerInlineDaemon(id: string, isFront: () => boolean) {
   inlineDaemonWatchers.set(id, isFront);
+  inlineDaemonWatcherVersion.update((version) => version + 1);
 }
 
 export function unregisterInlineDaemon(id: string) {
   inlineDaemonWatchers.delete(id);
+  inlineDaemonWatcherVersion.update((version) => version + 1);
 }
 
 export function onStoreTeardown(listener: () => void): () => void {
@@ -1805,6 +2086,7 @@ export async function attachInlineSession(options: {
   agentId?: string;
   title?: string;
   runtimeMode?: RuntimeMode;
+  viewing?: boolean;
 }): Promise<{
   transport: Transport;
   session: DaemonSession;
@@ -1835,6 +2117,7 @@ export async function attachInlineSession(options: {
     binaryPath: override?.binaryPath,
     extraArgs: override?.extraArgs,
     customAgent: customCfg,
+    viewing: options.viewing,
   });
   const choice = storedSessionChoice(effectiveId);
   return {
@@ -1882,9 +2165,15 @@ async function ensureDaemon(): Promise<DaemonClient | undefined> {
           },
           onExit: () => {
             if (daemonClient === started) daemonClient = undefined;
+            pendingDaemonReadClears.clear();
+            inlineDaemonWatcherVersion.update((version) => version + 1);
+            // A dead daemon cannot report the end of a stop it was enforcing; its
+            // replacement republishes live stopping state if any truly remains.
+            localStoppingIds.set([]);
           },
         });
         daemonClient = started;
+        inlineDaemonWatcherVersion.update((version) => version + 1);
         pushDaemonConfig();
         pushWorkspaces();
         return started;
@@ -2129,7 +2418,9 @@ function reportSessionFile() {
   const did = openDaemonId();
   if (!did) return;
   daemonClient?.reportFile(did, state()?.sessionFile);
-  daemonClient?.markRead(did);
+  // File reports can arrive while the attached conversation is sitting behind
+  // a document; only an actually visible primary chat is read just by reporting.
+  if (view().name === "chat" && openDaemonId() === did) daemonClient?.markRead(did);
 }
 
 /** The MCP snippet an agent pipi did not start can use to join this machine's session daemon (`Settings → Sessions`). */
@@ -2161,6 +2452,9 @@ function teardownStore() {
   flushFrame = undefined;
   clearLeavingGrace();
   clearPendingAttach();
+  burstCoalescer.clear();
+  activeBurstKeys.clear();
+  burstMemories.clear();
   prevWorkspaceSessions = {};
   const active = client;
   client = undefined;
@@ -2511,24 +2805,37 @@ async function connect(cwd: string, agentId: string, mine: number, reopen?: stri
       (!priorHeld.title || priorHeld.title === "New session") &&
       (priorHeld.status === "failed" || priorHeld.status === "interrupted"),
   );
-  const { transport, session } = await daemon.attach({
-    id: targetId,
-    file: reopen,
-    fresh: freshDaemonRecord,
-    title: known ? sessionDisplayTitle(known, "") : undefined,
-    cwd,
-    agentId,
-    agentName: spec?.name ?? agentId,
-    driver,
-    runtimeMode: currentRuntimeMode(),
-    binaryPath: override?.binaryPath,
-    extraArgs: override?.extraArgs,
-    customAgent: customCfg,
-    initialChoice: !reopen && !targetId ? storedSessionChoice(agentId) : undefined,
-  });
+  const attachTag = `ui-${mine}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  pendingAttachTags.set(mine, { daemon, tag: attachTag });
+  if (cancelledLifecycleGenerations.has(mine)) watchCancelledLifecycleAttach(mine);
+  let attached: Awaited<ReturnType<DaemonClient["attach"]>>;
+  try {
+    attached = await daemon.attach({
+      id: targetId,
+      file: reopen,
+      fresh: freshDaemonRecord,
+      attachTag,
+      title: known ? sessionDisplayTitle(known, "") : undefined,
+      cwd,
+      agentId,
+      agentName: spec?.name ?? agentId,
+      driver,
+      runtimeMode: currentRuntimeMode(),
+      binaryPath: override?.binaryPath,
+      extraArgs: override?.extraArgs,
+      customAgent: customCfg,
+      initialChoice: !reopen && !targetId ? storedSessionChoice(agentId) : undefined,
+    });
+  } finally {
+    pendingAttachTags.delete(mine);
+  }
+  const { transport, session } = attached;
 
   if (mine !== generation) {
     transport.kill();
+    if (cancelledLifecycleGenerations.delete(mine)) {
+      void daemon.stopTree(session.id, { force: true }).catch(() => undefined);
+    }
     return undefined;
   }
   if (wasFailedUntitledZombie) recoveredZombieIds.add(session.id);
@@ -2661,9 +2968,13 @@ function revive(agentLabel: string, cutShort: boolean, lost: Extract<Phase, { na
     }
   })();
   const whole = work.finally(() => {
-    if (revival === whole) revival = undefined;
+    if (revival === whole) {
+      revival = undefined;
+      reviving.set(false);
+    }
   });
   revival = whole;
+  reviving.set(true);
   return whole;
 }
 
@@ -3387,6 +3698,7 @@ function onEvent(event: SessionEvent, source?: PiClient) {
       toast("warning", tr("The run ended before the queued messages were sent; they are back in the composer.", "运行结束前排队消息未能发出，已放回输入框。"));
     }
     if (wasRunning && !event.aborted && !stopAsked) celebrate();
+    if (openDaemonId()) clearLocalStopping(openDaemonId()!);
     stopAsked = false;
     refreshState().catch(() => undefined);
     refreshStats();
@@ -3565,11 +3877,14 @@ function routeUiRequest(source: PiClient | undefined, ui: ExtensionUiRequest) {
 
 function routeExit(source: PiClient | undefined, exit: Exit, stderr: string, agentLabel: string) {
   if (!source) return;
+  const sourceDaemonId = clientDaemonId.get(source);
+  const sourceDaemon = sourceDaemonId ? daemonSessionOfId(sourceDaemonId) : undefined;
+  const intentional = exit.expected || Boolean(sourceDaemon?.stopRequested && sourceDaemon.loaded === false);
   clientDaemonId.delete(source);
   // Only the open session's process ending is news: a detached one is a detach the store asked for.
   if (source !== client) return;
   client = undefined;
-  if (exit.expected) {
+  if (intentional) {
     // The daemon asked for this exit — a stop that had to kill, an idle unload, a
     // shutdown. It is not a death to put back: the screen stays as it is and the
     // next send re-attaches, instead of reviving what was stopped.
@@ -3743,6 +4058,7 @@ async function attempt<T>(what: string, action: () => Promise<T>): Promise<T | u
 
 export function setDraft(text: string) {
   draft.set(text);
+  noteBurstTyping();
 }
 
 export function focusComposer() {
@@ -4145,12 +4461,52 @@ export async function send(mode: "steer" | "followUp" = "steer") {
     const line = parseSlashLine(text);
     if (line && appCommands().some((own) => answersTo(own, line.name))) {
       finishSendCount();
+      if (isPersonaSession()) flushBufferedPersonaSends();
       await runAppCommand(text);
       return;
     }
     const outgoing = encodeReply(text);
     const throwText = !withDocs && !images.length && !text.startsWith("!") && !parseSlashLine(text) ? text : undefined;
+    // A personal-agent bubble is visible the moment Enter lands; only the model
+    // dispatch waits for the burst heuristic. Slash and bash lines bypass it entirely.
+    const burstable =
+      isPersonaSession() &&
+      !text.startsWith("!") &&
+      !line &&
+      phase().name === "ready" &&
+      hasModel() &&
+      Boolean(client);
+    if (burstable) {
+      const sessionKey = burstSessionKey();
+      let burstKey = burstCoalescer.has(sessionKey) ? activeBurstKeys.get(sessionKey) : undefined;
+      if (!burstKey) {
+        burstKey = `burst-${++burstSeq}`;
+        activeBurstKeys.set(sessionKey, burstKey);
+      }
+      enableLiveRowEntrance();
+      const preStagedId = transcript.stageUser(outgoing, images, false, burstKey);
+      batch(() => {
+        draft.set("");
+        attachments.set([]);
+        if (preStagedId && throwText) {
+          const scale = readingSize() / FONT_SIZES.reading.default;
+          const folded = hardBreakLines(throwText) > USER_FOLD_LINES || roughUserLines(throwText, undefined, scale) >= USER_PREFOLD_LINES;
+          launchSmsThrow(preStagedId, throwText, { folded });
+        }
+        flush();
+        if (preStagedId) sendAnchor.set({ rowId: preStagedId, queued: false });
+      });
+      clearUsedReply();
+      if (preStagedId) {
+        burstCoalescer.add(sessionKey, { held: transcript, rowId: preStagedId, burstKey, text: outgoing, images, mode });
+        noteBurstTyping();
+      }
+      return;
+    }
     clearUsedReply();
+    // A slash command never joins prose, but prose already visible must keep its
+    // order before the command's immediate dispatch.
+    if (line && isPersonaSession()) flushBufferedPersonaSends();
     await dispatchPrompt(outgoing, images, mode, true, [], undefined, throwText);
     // Not sent (no agent ready, no model): the words and the documents are on the composer as they were.
     if (withDocs && draft() === withDocs.message) {
@@ -4172,7 +4528,7 @@ async function dispatchPrompt(
   mode: "steer" | "followUp",
   clearComposer: boolean,
   unsentAttachments: Attachment[] = [],
-  preStaged?: { transcript: Transcript; id: string },
+  preStaged?: { transcript: Transcript; id: string; ids?: string[]; burstKey?: string },
   throwText?: string,
 ) {
   const restoreUnsent = () => {
@@ -4238,6 +4594,11 @@ async function dispatchPrompt(
 
   const runTranscript = transcript;
   const queued = running() || Boolean(state()?.isStreaming);
+  const stagedIds = preStaged?.ids ?? (preStaged ? [preStaged.id] : []);
+  if (preStaged?.burstKey && stagedIds.length) {
+    const burst = runTranscript.coalesceStaged(stagedIds, text, images, preStaged.burstKey);
+    if (burst) runTranscript.markBurstDispatched(burst);
+  }
   enableLiveRowEntrance();
   let stagedId: string | undefined;
   batch(() => {
@@ -4283,16 +4644,16 @@ async function dispatchPrompt(
     if (stagedId && disposition !== "queued") queuedSends.delete(stagedId);
     // The user may have switched sessions while the agent was answering: that run is the daemon's now, not this screen's.
     if (client !== activeClient) {
-      if (disposition === "queued") runTranscript.markStagedQueued(stagedId);
-      else if (disposition === "handled") runTranscript.dropStagedUser(stagedId);
-      else if (queued && disposition === "started") runTranscript.markStagedStarted(stagedId);
+      if (disposition === "queued") for (const id of stagedIds.length ? stagedIds : [stagedId]) runTranscript.markStagedQueued(id);
+      else if (disposition === "handled") for (const id of stagedIds.length ? stagedIds : [stagedId]) runTranscript.dropStagedUser(id);
+      else if (queued && disposition === "started") for (const id of stagedIds.length ? stagedIds : [stagedId]) runTranscript.markStagedStarted(id);
       return;
     }
     if (disposition === "handled" || disposition === "queued" || (queued && disposition === "started")) {
       batch(() => {
-        if (disposition === "queued") runTranscript.markStagedQueued(stagedId);
-        else if (disposition === "handled") runTranscript.dropStagedUser(stagedId);
-        else runTranscript.markStagedStarted(stagedId);
+        if (disposition === "queued") for (const id of stagedIds.length ? stagedIds : [stagedId]) runTranscript.markStagedQueued(id);
+        else if (disposition === "handled") for (const id of stagedIds.length ? stagedIds : [stagedId]) runTranscript.dropStagedUser(id);
+        else for (const id of stagedIds.length ? stagedIds : [stagedId]) runTranscript.markStagedStarted(id);
         if (runTranscript === transcript) flush();
         if (!queued && disposition === "handled") {
           running.set(false);
@@ -4310,11 +4671,11 @@ async function dispatchPrompt(
     // after the `in` frame already went out to the daemon.
     if (client !== activeClient && activeClient.closed) return;
     if (client !== activeClient) {
-      runTranscript.dropStagedUser(stagedId);
+      for (const id of stagedIds.length ? stagedIds : [stagedId]) runTranscript.dropStagedUser(id);
       return;
     }
     batch(() => {
-      runTranscript.dropStagedUser(stagedId);
+      for (const id of stagedIds.length ? stagedIds : [stagedId]) runTranscript.dropStagedUser(id);
       if (runTranscript === transcript) flush();
       if (!queued) {
         running.set(false);
@@ -4347,36 +4708,140 @@ async function runBash(command: string, excludeFromContext: boolean) {
     if (client === activeClient) {
       bashRequestId = undefined;
       bashRunning.set(false);
+      const did = openDaemonId();
+      if (did) clearLocalStopping(did);
     }
     if (runTranscript === transcript) flush();
   }
 }
 
+/** Whether stop owns the current surface: a run, a shell command, child work, startup, or a stop in progress. */
+export const canStop = computed(() => {
+  const target = headingDaemonSession() ?? currentDaemonSession();
+  return Boolean(
+    isRunning() ||
+      isBashRunning() ||
+      waitingCount() > 0 ||
+      isStopping() ||
+      target?.starting ||
+      phase().name === "starting" ||
+      reviving(),
+  );
+});
+
+
 /** Stops the open run, and every session still working under it (the daemon aborts the tree). */
 export async function stop() {
-  if (bashRunning()) return void request("abort_bash").catch(() => undefined);
-  if (running() || state()?.isCompacting) {
-    stopAsked = true;
-    if (activity().kind === "retrying") request("abort_retry").catch(() => undefined);
-    try {
-      const cleared = await request("clear_queue");
-      transcript.dropQueuedMatching([...cleared.steering, ...cleared.followUp]);
-      flushSoon();
-      const waiting = [...cleared.steering, ...cleared.followUp].join("\n\n");
-      if (waiting) draft.set(draft() ? `${draft()}\n\n${waiting}` : waiting);
-    } catch {}
-    // The app's own abort is the graceful end, not a gate: an agent that never
-    // answers must not hold the daemon's stop (which kills it) — or quit, which
-    // goes through this on its way out.
-    void attempt(tr("Could not stop", "无法停止"), () => request("abort"));
+  const did = stopTargetDaemonId();
+  const alreadyStopping = isStopping() || Boolean(did && daemonSessionOfId(did)?.stopping);
+  const force = alreadyStopping;
+  const lifecycleGeneration = generation;
+  const startupInFlight = phase().name === "starting" || Boolean(revival);
+  if (did) markLocalStopping(did);
+
+  // A buffered burst was never the run's: Stop takes it back rather than letting
+  // a steer fire after Stop. It never went through `clear_queue`, so restoring it
+  // here cannot duplicate the wire queue recovery below.
+  const sessionKey = burstSessionKey();
+  const cancelledBurst = burstCoalescer.cancel(sessionKey);
+  activeBurstKeys.delete(sessionKey);
+  if (cancelledBurst.length) {
+    const held = cancelledBurst[0].held;
+    for (const item of cancelledBurst) held.dropStagedUser(item.rowId);
+    const waiting = joinBurstTexts(cancelledBurst.map((item) => item.text));
+    if (waiting) draft.set(draft() ? `${draft()}\n\n${waiting}` : waiting);
+    if (held === transcript) flushSoon();
   }
-  const did = openDaemonId();
-  if (did) void daemonClient?.stopTree(did).catch(() => undefined);
+
+  const activeClient = client;
+  const queuedWire = [...queue().steering, ...queue().followUp];
+  const agentWork = running() || state()?.isCompacting || state()?.isStreaming || queuedWire.length > 0 || waitingCount() > 0;
+  const bashOnly = bashRunning() && !agentWork;
+  if (bashRunning()) {
+    void activeClient
+      ?.request("abort_bash")
+      .catch(() => undefined)
+      .finally(() => {
+        if (did && !bashRunning()) clearLocalStopping(did);
+      });
+  }
+  if (running() || state()?.isCompacting || state()?.isStreaming || queuedWire.length) {
+    stopAsked = true;
+    if (activity().kind === "retrying") void activeClient?.request("abort_retry").catch(() => undefined);
+    // Queued words are the user's drafts, not hostages of a possibly hung RPC.
+    // `clear_queue` is normally instantaneous and names exactly what was still
+    // unsent; give it a brief beat so an item already taken by the run is not
+    // duplicated into the composer. Past that beat the local queue snapshot is
+    // the best truth there is, and abort/force never waits on the RPC.
+    if (queuedWire.length) {
+      const restore = (wires: readonly string[]) => {
+        const said = (wire: string) => withoutPreamble(withoutImageNotes(wire));
+        const waiting = wires.map(said).filter(Boolean).join("\n\n");
+        batch(() => {
+          transcript.dropQueuedMatching(wires);
+          queue.set({ steering: [], followUp: [] });
+          transcript.reconcileQueue([], []);
+          if (waiting) draft.set(draft() ? `${draft()}\n\n${waiting}` : waiting);
+          flush();
+        });
+      };
+      if (activeClient && !activeClient.closed) {
+        const clearing = activeClient.request("clear_queue").catch(() => undefined);
+        void Promise.race([clearing, new Promise<undefined>((resolve) => setTimeout(resolve, 250))]).then((cleared) => {
+          restore(cleared ? [...cleared.steering, ...cleared.followUp] : queuedWire);
+        });
+      } else {
+        restore(queuedWire);
+      }
+    }
+    if (activeClient && !activeClient.closed) {
+      void activeClient.request("abort").catch(() => undefined);
+    }
+  }
+
+  if (startupInFlight) {
+    cancelledLifecycleGenerations.add(lifecycleGeneration);
+    generation++;
+    closeActive();
+    watchCancelledLifecycleAttach(lifecycleGeneration);
+    // Cancelling startup/revival is itself the landing: the surface unlocks now,
+    // while the daemon finishing the kill is its own affair. The next send
+    // re-attaches the same daemon session (`openDaemonId` is intentionally kept).
+    batch(() => {
+      running.set(false);
+      bashRunning.set(false);
+      activity.set({ kind: "idle" });
+      queue.set({ steering: [], followUp: [] });
+      dialogs.set([]);
+      statuses.set({});
+      widgets.set({});
+      const known = state();
+      if (known) state.set({ ...known, isStreaming: false, isCompacting: false });
+      if (phase().name === "starting") phase.set({ name: "ready" });
+    });
+  }
+
+  // A shell command is not the agent's run: the first press is `abort_bash`
+  // alone, so an idle loaded session is not put through a stop that would end
+  // the escalation before force can mean anything. Its second press is the kill.
+  if (did && daemonClient && (!bashOnly || force)) {
+    void daemonClient.stopTree(did, { force }).catch((error) => {
+      clearLocalStopping(did);
+      toast("error", `${tr("Could not stop", "无法停止")}: ${message(error)}`);
+    });
+  }
 }
 
 /** Stops a nested daemon session (and its children) from the sidebar's child row. */
 export async function stopDaemonSession(sessionId: string) {
-  await attempt(tr("Could not stop", "无法停止"), () => daemonClient?.stopTree(sessionId) ?? Promise.resolve());
+  const force = daemonSessionOfId(sessionId)?.stopping === true || localStoppingIds().includes(sessionId);
+  markLocalStopping(sessionId);
+  try {
+    await (daemonClient?.stopTree(sessionId, { force }) ?? Promise.resolve());
+  } catch (error) {
+    clearLocalStopping(sessionId);
+    toast("error", `${tr("Could not stop", "无法停止")}: ${message(error)}`);
+  }
 }
 
 /** Stops every working or blocked daemon session across all trees (e.g. "Stop All & Quit"). */
@@ -4391,6 +4856,8 @@ export async function stopAllDaemonSessions() {
 export function openDaemonSession(sessionId: string) {
   const session = daemonSessionOfId(sessionId);
   if (!session) return;
+  clearDaemonUnreadLocal(session.id);
+  daemonClient?.markRead(session.id);
   if (session.id === openDaemonId() && phase().name === "ready" && !isSwitching()) {
     setViewChat();
     focusComposer();
@@ -4400,7 +4867,6 @@ export function openDaemonSession(sessionId: string) {
     if (session.file) visited.delete(session.file);
     visitedByDaemon.delete(session.id);
   }
-  daemonClient?.markRead(session.id);
   if (session.file) {
     void openSession(session.file, projectCwdOf(session.cwd, session));
     return;
@@ -4516,7 +4982,7 @@ function mustDetachOnSwitch(): boolean {
   if (hasActiveOrQueuedWork()) return true;
   if (hasConversationContent()) return true;
   const held = currentDaemonSession();
-  if (held?.status === "working" || held?.status === "blocked") return true;
+  if (held?.status === "working" || held?.status === "blocked" || held?.starting === true || held?.stopping === true) return true;
   if (held?.parentId || held?.initiator === "external") return true;
   if (held && descendantSessionsOf(held.id).length > 0) return true;
   return false;
@@ -4528,6 +4994,7 @@ function mustDetachOnSwitch(): boolean {
  * (a detach) the store asked for is not one to recover from (`routeExit`).
  */
 function closeActive() {
+  flushBufferedPersonaSends();
   const current = client;
   const hadWork = hasActiveOrQueuedWork();
   const leavingSession = currentDaemonSession();
@@ -4688,6 +5155,7 @@ async function changeSession(what: string, action: () => Promise<{ cancelled: bo
   const mine = generation;
   return asChange(async () => {
     try {
+      flushBufferedPersonaSends();
       await settle();
       if (mine !== generation) return false;
       const { cancelled } = await action();
@@ -4947,7 +5415,7 @@ export async function archiveDaemonSession(sessionId: string, options?: { force?
   const session = daemonSessionOfId(sessionId);
   if (!session) return;
   const force = options?.force === true;
-  const working = session.status === "working" || session.status === "blocked" || (session.id === openDaemonId() && isRunning());
+  const working = session.status === "working" || session.status === "blocked" || session.starting === true || session.stopping === true || (session.id === openDaemonId() && isRunning());
   if (!force && working) {
     toast("warning", tr("This conversation is still running. Archive it after it finishes.", "对话仍在运行，结束后再归档。"), {
       durationMs: 7000,

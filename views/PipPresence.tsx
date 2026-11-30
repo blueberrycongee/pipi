@@ -33,6 +33,7 @@ import {
   isLeavingSession,
   isPersonaSession,
   isRunning,
+  isStopping,
   openDaemonSession,
   pendingDialog,
   personaAvatar,
@@ -259,6 +260,7 @@ export const pipLiveStatus = computed<PipLiveStatus>(() => {
     lang: activeLanguage(),
     rows: transcriptRows(),
     running: isRunning(),
+    stopping: isStopping(),
     activity: currentActivity(),
     runStartedAt: runStart(),
     pendingDialog: dialog ? { method: dialog.method, title: dialog.title } : undefined,
@@ -277,6 +279,7 @@ function phaseDotClass(phase: PipPhase): string {
     case "waiting_sessions":
     case "compacting":
       return "bg-brand";
+    case "stopping":
     case "waiting_user":
     case "retrying":
       return "bg-warning";
@@ -812,17 +815,19 @@ function TypingBubbleHandoff(props: { show: () => boolean; onMountedChange?: (mo
  * shifts the scroll content height.
  */
 export function PipWorkingFooter(props: { anchor?: (node: ViewRef | undefined) => void }) {
-  const isChatActive = () => isRunning() || waitingCount() > 0;
+  const isChatActive = () => isRunning() || waitingCount() > 0 || isStopping();
   const alreadyWorking = untracked(() => isChatActive() && transcriptRows().length > 0);
   const shown = signal(alreadyWorking);
   const cardOpen = signal(false);
   const opacity = createAnimatedValue(alreadyWorking ? 1 : 0);
   const label = signal("");
   const composing = () => {
+    if (isStopping()) return false;
     const live = pipLiveStatus();
     return live.textStreaming || (live.phase === "writing" && !live.textLanded);
   };
   const handoffQuiet = () => {
+    if (isStopping()) return false;
     const live = pipLiveStatus();
     return live.textLanded && !composing() && (live.phase === "writing" || live.phase === "thinking" || live.phase === "idle");
   };

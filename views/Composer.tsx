@@ -27,10 +27,12 @@ import {
   extensionWidgets,
   focusComposer,
   hasModel,
-  isBashRunning,
+  canStop,
   isDraftAhead,
   isPersonaSession,
   isRunning,
+  isStopping,
+  noteComposerComposition,
   openLocalFile,
   pendingDialog,
   personaDisplayName,
@@ -47,7 +49,6 @@ import {
   toast,
   trackAttachmentRead,
   transcriptRows,
-  waitingCount,
 } from "../store/app";
 import { docAt } from "../store/docs";
 import { clearPipReply, pipReplyTarget, type PipReplyTarget } from "../store/pip-interactions";
@@ -152,6 +153,8 @@ export interface ComposerStore {
   visionSupported: () => boolean;
   running: () => boolean;
   working: () => boolean;
+  /** A graceful stop is in flight; the next press is force. */
+  stopping?: () => boolean;
   agentName: () => string;
   personaName?: () => string | undefined;
   slashCommands: () => ComposerCommand[];
@@ -204,7 +207,8 @@ const primaryComposerStore: ComposerStore = {
   hasModel,
   visionSupported: () => Boolean(sessionState()?.model?.input?.includes("image")),
   running: isRunning,
-  working: () => isRunning() || isBashRunning() || waitingCount() > 0,
+  working: () => canStop(),
+  stopping: isStopping,
   agentName: () => activeAgent().name,
   personaName: () => (isPersonaSession() ? personaDisplayName() : undefined),
   slashCommands,
@@ -964,7 +968,7 @@ export function Composer(props?: { store?: ComposerStore }) {
   );
   const statusLine = () => Object.values(s.extensionStatuses?.() ?? {}).join("  ·  ");
   const shownStatus = keepLast(() => statusLine() || undefined, "");
-  const showStop = () => working() && !hasText();
+  const showStop = () => working() && (!hasText() || s.stopping?.() === true);
   /**
    * A personal agent's composer is a message bar, as a phone's is: one capsule
    * with a round `+` at its left and the send at its right, its words between
@@ -1311,11 +1315,13 @@ export function Composer(props?: { store?: ComposerStore }) {
           <BaseButton
             testID={s.stopTestID ?? (messageBar() ? "composer-stop" : undefined)}
             onPress={() => void s.stop()}
-            accessibilityLabel={tr("Stop", "停止")}
-            tooltip={tip(tr("Stop", "停止"), "escape", "top")}
-            class={`size-7 shrink-0 items-center justify-center rounded-full bg-foreground ${PRESS} ${FOCUS_RING} hover:bg-foreground/85 active:scale-92 motion-reduce:active:scale-100`}
+            accessibilityLabel={s.stopping?.() ? tr("Force stop", "强制终止") : tr("Stop", "停止")}
+            tooltip={s.stopping?.() ? tip(tr("Force stop", "再次点击强制终止"), "escape", "top") : tip(tr("Stop", "停止"), "escape", "top")}
+            class={`size-7 shrink-0 items-center justify-center rounded-full transition-colors duration-150 ease-out-quint motion-reduce:transition-none ${
+              s.stopping?.() ? "bg-destructive hover:bg-destructive/85" : "bg-foreground hover:bg-foreground/85"
+            } ${PRESS} ${FOCUS_RING} active:scale-92 motion-reduce:active:scale-100`}
           >
-            <View class="size-[8.5px] rounded-[2px] bg-background" />
+            <View class={`size-[8.5px] rounded-[2px] ${s.stopping?.() ? "bg-destructive-foreground" : "bg-background"}`} />
           </BaseButton>
         </If>
       </View>
@@ -1420,8 +1426,14 @@ export function Composer(props?: { store?: ComposerStore }) {
                     caretPos.set(end);
                   }}
                   onSubmit={() => submit()}
-                  onBlur={() => composing.set(false)}
-                  onCompositionChange={({ composing: now }) => composing.set(now)}
+                  onBlur={() => {
+                    composing.set(false);
+                    if (isPrimary) noteComposerComposition(false);
+                  }}
+                  onCompositionChange={({ composing: now }) => {
+                    composing.set(now);
+                    if (isPrimary) noteComposerComposition(now);
+                  }}
                   onPaste={paste}
                   pasteBehavior="report"
                   onContentSizeChange={({ size }) => height.set(Math.ceil(size.height))}

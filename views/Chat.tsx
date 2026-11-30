@@ -31,6 +31,7 @@ import {
   isLeavingSession,
   isPersonaSession,
   isRunning,
+  isStopping,
   isSnapshotPending,
   isSwitching,
   newSession,
@@ -75,7 +76,7 @@ import { hasFormTakeover, hasInlinePrompt } from "./ExtensionDialog";
 import { isKnownMissingPath, MediaStreamContext } from "./Media";
 import { PersonaAvatar } from "./PersonaAvatar";
 import { PersonaHeader, personaHeaderClearance } from "./PersonaHeader";
-import { PipWorkingFooter } from "./PipPresence";
+import { pipLiveStatus, PipWorkingFooter } from "./PipPresence";
 import { PipThrowLayer } from "./PipThrowLayer";
 import { pipBubbleRows, proseRows } from "./Prose";
 import {
@@ -106,7 +107,7 @@ import { FIGURE_REST, FOLLOW_THRESHOLD, footOf, HORIZON_GAP, INPUT_WINDOW_MS, RE
 
 /** Whether the displayed conversation is actively running. */
 function isChatActive() {
-  return isRunning() || waitingCount() > 0;
+  return isRunning() || waitingCount() > 0 || isStopping();
 }
 
 /**
@@ -122,6 +123,7 @@ function isChatActive() {
  * retry, and the moment before the run's first row.
  */
 function activityLabel(said: boolean) {
+  if (isStopping()) return tr("Stopping…", "正在停止…");
   const dialog = pendingDialog();
   if (dialog?.method === "form") return hasFormTakeover() ? "" : tr("Waiting for your answer", "等待你的回答");
   if (dialog) return tr("Waiting for confirmation", "等待确认");
@@ -495,6 +497,9 @@ function HeroStage(props: { mode: () => "welcome" | "starting"; fading?: () => b
       </If>
       <If when={props.mode() === "welcome" && isPersonaSession()}>
         <PersonaStarters />
+        <If when={pipLiveStatus().active}>
+          <Text class={`text-center ${uiType("xs")} text-muted-foreground`}>{pipLiveStatus().headline}</Text>
+        </If>
       </If>
       <If when={props.mode() === "starting" && slow()}>
         <Text class={`max-w-110 text-center ${uiType("xs")} text-subtle`}>

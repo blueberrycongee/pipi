@@ -213,7 +213,9 @@ multi-agent orchestration, and settings.
   and switching benchmark (comparative harness timings, noisy in absolute terms)
 - `nsh test Sidebar.test.tsx` — the sidebar frame by frame through session
   switches, on a manual clock with slow agent starts (`harness.startDelay`);
-  `open` and `press` run the clock ~400ms themselves, so delays must exceed that
+  `open` and `press` run the clock ~400ms themselves, so delays must exceed that.
+  The `multi` scenario resets persisted `collapsedWorkspaces`, so tests that need
+  a folded project collapse it through the row control rather than seeding prefs
 - `nsh test Slash.test.tsx` — the composer's slash menu: what `/` lists on
   each agent, Enter and Tab confirm into the draft (a second Enter sends),
   Escape closes; `nsh test store/slash.test.ts` — what a command puts on
@@ -221,6 +223,9 @@ multi-agent orchestration, and settings.
 - `nsh test Recover.test.tsx` — an agent process lost at rest, under a run,
   or again and again (`harness.dies`, or a prompt containing "crash"): what
   stays on screen, what is said, and when the app stops starting it again
+- `nsh test Stop.test.tsx` — Stop across the lifecycle: a responsive run's
+  graceful stop, a wedged run's second-press force kill, and cancelling a
+  stuck start without a dead-agent screen or resurrection
 - `nsh test Flow.test.tsx` — a run as the conversation says it, every 16ms on a
   manual clock: said once (Pip's line never restates the row above it), each
   step said whole (no placeholder line a delta rewrites), and the turn ending on

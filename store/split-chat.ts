@@ -24,7 +24,7 @@ import type {
   ThinkingLevel,
 } from "../pi/protocol";
 import { sessionTitle } from "../pi/sessions";
-import { Transcript, type Row } from "../pi/transcript";
+import { Transcript, withoutImageNotes, withoutPreamble, type Row } from "../pi/transcript";
 import { displayRowIds } from "../pi/turns";
 import { markRowsSeen } from "../ui/motion";
 import {
@@ -39,6 +39,7 @@ import {
   cachedModelsForAgent,
   cachedThinkingLevelsForAgent,
   currentRuntimeCeiling,
+  currentView,
   daemonSessionByFile,
   daemonSessionOfId,
   daemonSessionTitle,
@@ -51,6 +52,7 @@ import {
   runtimeMode as appRuntimeMode,
   sessionState,
   setInlineDaemonRuntimeMode,
+  stopDaemonSession,
   thinkingLevels as appThinkingLevels,
   toast,
   unregisterInlineDaemon,
@@ -81,6 +83,8 @@ export interface SplitChatController {
   rows: () => Row[];
   loading: () => boolean;
   running: () => boolean;
+  /** A graceful stop is in flight; the next press is force. */
+  stopping: () => boolean;
   runStartedAt: () => number;
   activity: () => SplitChatActivity;
   mood: () => Mood;
@@ -153,6 +157,7 @@ interface SplitChatInternal {
   daemonId: Signal<string | undefined>;
   sessionFile: Signal<string | undefined>;
   stagedUser: Signal<{ id: string } | undefined>;
+  queue: Signal<{ steering: string[]; followUp: string[] }>;
   dialogs: Signal<ExtensionUiDialog[]>;
   error: Signal<string | undefined>;
   client: PiClient | undefined;
@@ -349,6 +354,10 @@ function handleEvent(s: SplitChatInternal, source: PiClient, event: SessionEvent
 
   s.transcript.apply(event);
 
+  if (event.type === "queue_update") {
+    s.queue.set({ steering: event.steering ?? [], followUp: event.followUp ?? [] });
+  }
+
   switch (event.type) {
     case "agent_start":
       batch(() => {
@@ -477,6 +486,7 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
     daemonId: signal<string | undefined>(held?.id ?? target.daemonId),
     sessionFile: signal<string | undefined>(held?.file ?? target.file),
     stagedUser: signal<{ id: string } | undefined>(undefined, { equals: false }),
+    queue: signal({ steering: [], followUp: [] }),
     dialogs: signal<ExtensionUiDialog[]>([]),
     error: signal<string | undefined>(undefined),
     client: undefined,
@@ -510,6 +520,7 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
         agentId: wantedAgentId,
         title: untracked(s.title) || undefined,
         runtimeMode: wantedMode,
+        viewing: isSplitOpen() && currentView().name !== "settings",
       });
       if (s.disposed || s.gen !== mine) {
         attached.transport.end();
@@ -571,7 +582,7 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
         s.attachedAgentName.set(attached.agentName);
         s.error.set(undefined);
       });
-      registerInlineDaemon(attached.session.id, () => isSplitOpen());
+      registerInlineDaemon(attached.session.id, () => isSplitOpen() && currentView().name !== "settings");
 
       const hasExisting = Boolean(file || id);
       const sameAsMain = attached.agentId === activeAgentId();
@@ -896,10 +907,32 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
   async function stop() {
     if (s.disposed) return;
     const client = s.client;
-    if (!client || client.closed) return;
-    try {
-      await client.request("abort");
-    } catch {}
+    const queuedWire = [...untracked(s.queue).steering, ...untracked(s.queue).followUp];
+    if (queuedWire.length) {
+      const restore = (wires: readonly string[]) => {
+        const waiting = wires.map((wire) => withoutPreamble(withoutImageNotes(wire))).filter(Boolean).join("\n\n");
+        batch(() => {
+          s.transcript.dropQueuedMatching(wires);
+          s.queue.set({ steering: [], followUp: [] });
+          s.transcript.reconcileQueue([], []);
+          if (waiting) s.draft.set(untracked(s.draft) ? `${untracked(s.draft)}\n\n${waiting}` : waiting);
+        });
+        flushNow(s);
+      };
+      if (client && !client.closed) {
+        const clearing = client.request("clear_queue").catch(() => undefined);
+        void Promise.race([clearing, new Promise<undefined>((resolve) => setTimeout(resolve, 250))]).then((cleared) => {
+          restore(cleared ? [...cleared.steering, ...cleared.followUp] : queuedWire);
+        });
+      } else {
+        restore(queuedWire);
+      }
+    }
+    if (client && !client.closed) {
+      void client.request("abort").catch(() => undefined);
+    }
+    const id = untracked(s.daemonId);
+    if (id) await stopDaemonSession(id);
   }
 
   async function chooseAgent(agentId: string) {
@@ -980,6 +1013,7 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
     rows: () => s.rows(),
     loading: () => s.loading(),
     running: () => s.running(),
+    stopping: () => Boolean(s.daemonId() && daemonSessionOfId(s.daemonId()!)?.stopping),
     runStartedAt: () => s.runStartedAt(),
     activity: () => s.activity(),
     mood: () => mood(),

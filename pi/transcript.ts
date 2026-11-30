@@ -26,7 +26,7 @@ import type {
  */
 export type Row =
   /** `queued`: staged behind the agent's queue — on screen, but not sent into the run yet. */
-  | { kind: "user"; id: string; text: string; images: number; imageBlocks?: ImageContent[]; queued?: boolean; reply?: ReplyPart }
+  | { kind: "user"; id: string; text: string; images: number; imageBlocks?: ImageContent[]; queued?: boolean; reply?: ReplyPart; /** The coalesced burst this bubble was shown as part of; never a visual difference of its own. */ burst?: string }
   | ({ kind: "text"; id: string; text: string; streaming: boolean; editKey?: string; versions?: MessageVersion[]; /** The prose of a message that called no tools: the turn's answer. Known once the message ended. */ final?: boolean } & TurnStamp)
   | ({ kind: "thinking"; id: string; text: string; streaming: boolean; redacted: boolean; durationMs?: number } & TurnStamp)
   | ({ kind: "media"; id: string; title?: string; items: MediaItem[] } & TurnStamp)
@@ -359,6 +359,17 @@ interface StagedUserEntry {
   queued?: boolean;
   queueAcked?: boolean;
   dropAt?: number;
+  /** The burst batch this bubble belongs to; undispatched batches are not the run's yet. */
+  burst?: string;
+}
+
+/** A set of separately shown user bubbles whose wire prompt is one coalesced message. */
+interface BurstGroup {
+  key: string;
+  text: string;
+  images: number;
+  ids: string[];
+  dispatched: boolean;
 }
 
 /** A staged row `#commitStaged` promoted early; its echo is still owed. */
@@ -510,6 +521,8 @@ export class Transcript {
    * entrance under a fresh id.
    */
   #committedEchoes: CommittedEcho[] = [];
+  /** Coalesced user batches by their burst key, waiting for their one echoed wire message. */
+  #bursts = new Map<string, BurstGroup>();
   /** The assistant message being streamed: its key, and what its tool calls have of their arguments. */
   #live: { key: string; rowIds: Map<number, string>; toolIds: Map<number, string>; toolJson: Map<number, string>; thinkingSince: Map<number, number>; argsAt: Map<number, number> } | undefined;
   /** Start timestamps for running tool executions so external engines without `durationMs` still measure elapsed time. */
@@ -594,6 +607,7 @@ export class Transcript {
     this.#rows = [];
     this.#staged = [];
     this.#committedEchoes = [];
+    this.#bursts.clear();
     this.#index.clear();
     this.#live = undefined;
     this.#toolSince.clear();
@@ -655,8 +669,70 @@ export class Transcript {
    * streaming pairs with the one that begins as it did. A row with no pair
    * keeps its new id, so the worst a mismatch costs is that row's default look.
    */
+  /** Re-expands coalesced wire messages the app still knows the bubbles for (a warm reload after detach). */
+  restoreBursts(groups: readonly { key: string; parts: readonly { text: string; images: number; imageBlocks?: ImageContent[]; reply?: ReplyPart }[] }[]) {
+    let changed = false;
+    for (const group of groups) {
+      if (group.parts.length < 2) continue;
+      const text = group.parts.map((part) => part.text).filter(Boolean).join("\n\n");
+      const images = group.parts.reduce((n, part) => n + part.images, 0);
+      const at = this.#rows.findIndex((row) => row.kind === "user" && !row.burst && row.text === text && row.images === images);
+      if (at < 0) continue;
+      const parts = group.parts.map((part) => ({
+        kind: "user" as const,
+        id: this.#id("u"),
+        text: part.text,
+        images: part.images,
+        ...(part.imageBlocks?.length ? { imageBlocks: part.imageBlocks } : {}),
+        ...(part.reply ? { reply: part.reply } : {}),
+        burst: group.key,
+      }));
+      this.#rows.splice(at, 1, ...parts);
+      changed = true;
+    }
+    if (!changed) return;
+    this.#index.clear();
+    this.#rows.forEach((row, at) => this.#index.set(row.id, at));
+    this.version++;
+  }
+
+  /**
+   * A warm reload only knows the burst's one wire message. Where the rows last
+   * on screen prove which bubbles it stood for, expand it back into those very
+   * rows before pairing: the switch neither twins nor collapses the burst.
+   */
+  #expandBurstRows(before: readonly Row[]) {
+    const groups: Extract<Row, { kind: "user" }>[][] = [];
+    for (let at = 0; at < before.length; at++) {
+      const row = before[at];
+      if (row.kind !== "user" || !row.burst) continue;
+      const group = [row];
+      while (at + 1 < before.length) {
+        const next = before[at + 1];
+        if (next.kind !== "user" || next.burst !== row.burst) break;
+        group.push(next);
+        at++;
+      }
+      if (group.length > 1) groups.push(group);
+    }
+    if (!groups.length) return;
+    let changed = false;
+    for (const group of groups) {
+      const text = group.map((row) => row.text).filter(Boolean).join("\n\n");
+      const images = group.reduce((n, row) => n + row.images, 0);
+      const at = this.#rows.findIndex((row) => row.kind === "user" && !row.burst && row.text === text && row.images === images);
+      if (at < 0) continue;
+      this.#rows.splice(at, 1, ...group);
+      changed = true;
+    }
+    if (!changed) return;
+    this.#index.clear();
+    this.#rows.forEach((row, at) => this.#index.set(row.id, at));
+  }
+
   adopt(before: readonly Row[]) {
     if (!before.length || !this.#rows.length) return;
+    this.#expandBurstRows(before);
 
     // Reloading an unchanged, settled conversation is the common warm-switch
     // path. Its rows pair positionally and exactly; taking the old objects
@@ -1094,7 +1170,7 @@ export class Transcript {
   }
 
   /** Stages an outgoing user message so its bubble appears on send, ahead of the agent's echo. */
-  stageUser(rawText: string, images: number | readonly ImageContent[] = 0, queued = false): string | undefined {
+  stageUser(rawText: string, images: number | readonly ImageContent[] = 0, queued = false, burst?: string): string | undefined {
     const split = splitUserWire(withoutImageNotes(rawText));
     const text = split.said;
     const imageCount = typeof images === "number" ? images : images.length;
@@ -1113,12 +1189,54 @@ export class Transcript {
         ...(imageBlocks.length ? { imageBlocks } : {}),
         ...(split.reply ? { reply: split.reply } : {}),
         ...(queued ? { queued } : {}),
+        ...(burst ? { burst } : {}),
       },
       t0: Date.now(),
       queued,
+      ...(burst ? { burst } : {}),
     });
     this.version++;
     return id;
+  }
+
+  /**
+   * Marks separately staged bubbles as one wire prompt. The rows stay exactly
+   * as they appeared; the echo of the joined text confirms them together rather
+   * than minting a combined twin (`#takeBurst`).
+   */
+  coalesceStaged(ids: readonly string[], rawText: string, images: number | readonly ImageContent[] = 0, key?: string): string | undefined {
+    if (!ids.length) return undefined;
+    const burst = key ?? `b${++seq}`;
+    const split = splitUserWire(withoutImageNotes(rawText));
+    const imageCount = typeof images === "number" ? images : images.length;
+    const entries: StagedUserEntry[] = [];
+    for (const id of ids) {
+      const item = this.#staged.find((entry) => entry.row.id === id);
+      if (!item) return undefined;
+      entries.push(item);
+    }
+    for (const item of entries) {
+      item.burst = burst;
+      if (item.row.burst !== burst) item.row = { ...item.row, burst };
+    }
+    this.#bursts.set(burst, { key: burst, text: split.said, images: imageCount, ids: [...ids], dispatched: false });
+    this.version++;
+    return burst;
+  }
+
+  /** The coalesced prompt is on the wire: its echo is now the one these bubbles wait for. */
+  markBurstDispatched(key: string | undefined) {
+    const group = key ? this.#bursts.get(key) : undefined;
+    if (!group || group.dispatched) return;
+    group.dispatched = true;
+  }
+
+  /** Burst matching survives only while every bubble it would confirm is still here. */
+  #pruneBursts() {
+    for (const [key, group] of this.#bursts) {
+      const present = group.ids.every((id) => this.#staged.some((item) => item.row.id === id) || this.#committedEchoes.some((item) => item.row.id === id));
+      if (!present) this.#bursts.delete(key);
+    }
   }
 
   /** Withdraws an unconfirmed staged user message (e.g. a refused or extension-handled prompt). */
@@ -1127,6 +1245,7 @@ export class Transcript {
     const at = this.#staged.findIndex((item) => item.row.id === id);
     if (at < 0) return false;
     this.#staged.splice(at, 1);
+    this.#pruneBursts();
     this.version++;
     return true;
   }
@@ -1177,6 +1296,25 @@ export class Transcript {
     const cover = this.#queueCover(wireItems);
     const now = Date.now();
     let changed = false;
+    // A coalesced burst is one wire entry but several bubbles. Its joined text
+    // covers every staged row in the group, so the queue neither twins it nor
+    // mistakes the individual bubbles for unrelated messages.
+    for (const group of this.#bursts.values()) {
+      const left = cover.get(group.text) ?? 0;
+      if (!group.dispatched || left <= 0) continue;
+      cover.set(group.text, left - 1);
+      for (const id of group.ids) {
+        const item = this.#staged.find((entry) => entry.row.id === id);
+        if (!item) continue;
+        item.queued = true;
+        item.queueAcked = true;
+        item.dropAt = undefined;
+        if (!item.row.queued) {
+          item.row = { ...item.row, queued: true };
+          changed = true;
+        }
+      }
+    }
     const unmatched: StagedUserEntry[] = [];
     // The queue delivers oldest-first, so when identical texts thin out the cover
     // goes to the newest bubbles: the oldest copy is the one being delivered, and
@@ -1244,6 +1382,15 @@ export class Transcript {
   dropQueuedMatching(cleared: readonly string[]) {
     const cover = this.#queueCover([...cleared]);
     const exactDropped = new Set<StagedUserEntry>();
+    for (const group of this.#bursts.values()) {
+      const left = cover.get(group.text) ?? 0;
+      if (!group.dispatched || left <= 0) continue;
+      cover.set(group.text, left - 1);
+      for (const id of group.ids) {
+        const item = this.#staged.find((entry) => entry.row.id === id);
+        if (item?.queued) exactDropped.add(item);
+      }
+    }
     for (const item of this.#staged) {
       if (!item.queued) continue;
       const left = cover.get(item.row.text) ?? 0;
@@ -1265,6 +1412,7 @@ export class Transcript {
     });
     if (kept.length === this.#staged.length) return;
     this.#staged = kept;
+    this.#pruneBursts();
     this.version++;
   }
 
@@ -1286,7 +1434,13 @@ export class Transcript {
    * error or abort can bring while the queue still holds it), not a stale one.
    */
   hasPendingUser(): boolean {
-    return this.#staged.some((item) => item.dropAt === undefined && !(item.queued && item.queueAcked));
+    return this.#staged.some((item) => {
+      if (item.dropAt !== undefined || (item.queued && item.queueAcked)) return false;
+      // A burst still held by the composer heuristic is not the agent's yet: a
+      // settle of the run already under way must not be mistaken for its echo.
+      if (item.burst && !this.#bursts.get(item.burst)?.dispatched) return false;
+      return true;
+    });
   }
 
   /** The soonest a staged bubble may withdraw, for the store to wake a flush at. */
@@ -1304,6 +1458,7 @@ export class Transcript {
     const kept = this.#staged.filter((item) => item.dropAt === undefined || item.dropAt > now);
     if (kept.length === this.#staged.length) return false;
     this.#staged = kept;
+    this.#pruneBursts();
     this.version++;
     return true;
   }
@@ -1332,16 +1487,25 @@ export class Transcript {
     // confirmed by the load itself, and its echo can never arrive twice.
     for (const item of this.#committedEchoes) {
       const echoed = next.rows().some((row) => row.id === item.row.id || (row.kind === "user" && row.text === item.row.text && (row.images ?? 0) === item.row.images));
-      if (!echoed) next.#staged.push({ row: item.row, t0: item.t0, dropAt: now + QUEUE_ECHO_GRACE_MS });
+      if (!echoed) next.#staged.push({ row: item.row, t0: item.t0, dropAt: now + QUEUE_ECHO_GRACE_MS, ...(item.row.burst ? { burst: item.row.burst } : {}) });
+    }
+    // The one wire echo of a coalesced batch may still be in flight across the
+    // swap. Carry the batch's matching rule with every member that made the trip;
+    // without it the late echo would mint a combined bubble beside them.
+    for (const group of this.#bursts.values()) {
+      if (next.#bursts.has(group.key)) continue;
+      if (!group.ids.every((id) => next.#staged.some((item) => item.row.id === id))) continue;
+      next.#bursts.set(group.key, { ...group, ids: [...group.ids] });
     }
   }
 
   #commitStaged() {
     // A queued bubble commits only on its own echo: promoting it here would leave
     // the echo to mint a second row for the same message.
-    const ready = this.#staged.filter((item) => !item.queued);
+    const ready = this.#staged.filter((item) => !item.queued && (!item.burst || this.#bursts.get(item.burst)?.dispatched === true));
     if (!ready.length) return;
-    this.#staged = this.#staged.filter((item) => item.queued);
+    const promoted = new Set(ready);
+    this.#staged = this.#staged.filter((item) => !promoted.has(item));
     for (const { row, t0 } of ready) {
       this.#closeTurn();
       this.#reportFailure();
@@ -1360,6 +1524,36 @@ export class Transcript {
       cover.set(text, (cover.get(text) ?? 0) + 1);
     }
     return cover;
+  }
+
+  /**
+   * The coalesced batch an echoed joined prompt confirms. Its bubbles are the
+   * rows the person saw; the wire message itself never becomes a fourth bubble.
+   */
+  #takeBurst(text: string, images: number) {
+    let found: BurstGroup | undefined;
+    for (const group of this.#bursts.values()) {
+      if (group.dispatched && group.text === text && group.images === images) {
+        found = group;
+        break;
+      }
+    }
+    if (!found) return undefined;
+    const entries: { row: Extract<Row, { kind: "user" }>; t0: number }[] = [];
+    const stagedAts: number[] = [];
+    const committedAts: number[] = [];
+    for (const id of found.ids) {
+      const stagedAt = this.#staged.findIndex((item) => item.row.id === id);
+      const committedAt = stagedAt < 0 ? this.#committedEchoes.findIndex((item) => item.row.id === id) : -1;
+      if (stagedAt < 0 && committedAt < 0) return undefined;
+      entries.push((stagedAt >= 0 ? this.#staged[stagedAt] : this.#committedEchoes[committedAt]));
+      stagedAts.push(stagedAt);
+      committedAts.push(committedAt);
+    }
+    this.#bursts.delete(found.key);
+    for (const at of [...stagedAts].filter((at) => at >= 0).sort((a, b) => b - a)) this.#staged.splice(at, 1);
+    for (const at of [...committedAts].filter((at) => at >= 0).sort((a, b) => b - a)) this.#committedEchoes.splice(at, 1);
+    return entries;
   }
 
   /**
@@ -1398,6 +1592,7 @@ export class Transcript {
     this.#rows = [];
     this.#staged = [];
     this.#committedEchoes = [];
+    this.#bursts.clear();
     this.#index.clear();
     this.#callCounts.clear();
     this.#callRows.clear();
@@ -1482,29 +1677,36 @@ export class Transcript {
   }
 
   /**
-   * Whether the trailing turn successfully relayed a background wake onward.
-   * Reviewing child output or updating notes along the way is part of that
-   * handoff, not a reason to leak the protocol ending; `present_files` is the
-   * exception because it is already a user-facing delivery. With `requireDone`,
-   * the relay action must have succeeded — the line between a protocol ending
-   * and text the person should see.
+   * Whether the trailing turn may end a background wake silently. A pure no-op
+   * ack calls no relay tool at all; a relayed wake needs one relay action to
+   * have succeeded. Reviewing child output or updating notes along the way is
+   * part of that handoff, not a reason to leak the protocol ending;
+   * `present_files` is the exception because it is already a user-facing
+   * delivery. With `requireDone`, an attempted relay action must have
+   * succeeded — the line between a protocol ending and text the person should
+   * see.
    */
   #orchestrationTurn(requireDone: boolean): boolean {
     const tools = this.#turnTools();
+    let attempted = false;
     let acted = false;
     for (const tool of tools) {
       const name = normalizeMcpToolName(tool.name);
       if (name === USER_DELIVERY_TOOL) return false;
-      if (ORCHESTRATION_ACTION_TOOLS.has(name) && (!requireDone || tool.status === "done")) acted = true;
+      if (ORCHESTRATION_ACTION_TOOLS.has(name)) {
+        attempted = true;
+        if (!requireDone || tool.status === "done") acted = true;
+      }
     }
-    return acted;
+    return attempted ? acted : true;
   }
 
   /**
    * Removes exact protocol-ending rows from the trailing turn when — and only
-   * when — it is a background `<pipi-message>` wake that successfully relayed
-   * work onward. A genuine user turn, a missing or failed relay, a user-facing
-   * delivery, or substantive text leaves the words untouched.
+   * when — it is a background `<pipi-message>` wake that either needed no
+   * relay at all or successfully relayed work onward. A genuine user turn, a
+   * failed relay, a user-facing delivery, or substantive text leaves the
+   * words untouched.
    */
   #scrubSilentOrchestration(): boolean {
     if (!this.#personaScoped() || !this.#backgroundWake || !this.#orchestrationTurn(true)) return false;
@@ -1670,10 +1872,12 @@ export class Transcript {
       }
       return;
     }
-    if (!this.#editing && this.#personaScoped() && this.#backgroundWake && this.#orchestrationTurn(false) && (event.type === "text_start" || event.type === "text_delta" || event.type === "text_end")) {
-      // In a background relay turn, hold back text that is still shaped like a
-      // protocol-only ending. Success is decided only when the authoritative
-      // message lands (`#finish`): if the relay failed or the turn leaves pure
+    const textEvent = event.type === "text_start" || event.type === "text_delta" || event.type === "text_end";
+    if (!this.#editing && this.#personaScoped() && this.#backgroundWake && textEvent && (this.#silentText.has(id) || this.#orchestrationTurn(false))) {
+      // In a background wake, hold back text that is still shaped like a
+      // protocol-only ending — even before the turn proves whether it needs a
+      // relay at all. Eligibility is decided only when the authoritative
+      // message lands (`#finish`): if a relay failed or the turn leaves pure
       // orchestration, the same words are restored there rather than filtered.
       live.rowIds.set(event.contentIndex, id);
       const text = event.type === "text_start" ? "" : event.type === "text_end" ? event.content : (this.#silentText.get(id) ?? "") + event.delta;
@@ -2004,14 +2208,24 @@ export class Transcript {
           this.#turnStart = this.#now();
         } else if (text || images) {
           this.#backgroundWake = false;
-          const staged = this.#clock === undefined ? this.#takeStaged(text, images) : undefined;
-          const committed = !staged && this.#clock === undefined ? this.#takeCommitted(text, images) : undefined;
+          const burst = this.#clock === undefined ? this.#takeBurst(text, images) : undefined;
+          if (burst) {
+            for (const item of burst) {
+              const confirmed = item.row.queued ? (({ queued: _queued, ...row }) => row)(item.row) : item.row;
+              const existing = this.#get(item.row.id);
+              if (existing?.kind === "user") this.#set(confirmed);
+              else this.#push(confirmed);
+            }
+            this.#turnStart = burst[0]?.t0 ?? this.#now();
+          }
+          const staged = !burst && this.#clock === undefined ? this.#takeStaged(text, images) : undefined;
+          const committed = !burst && !staged && this.#clock === undefined ? this.#takeCommitted(text, images) : undefined;
           if (committed) {
             // Its row already sits in `#rows` — the echo only confirms it, in
             // place. Appending here would show the same bubble twice.
             const row = this.#get(committed.row.id);
             if (row?.kind === "user" && split.reply && !sameJsonValue(row.reply, split.reply)) this.#set({ ...row, reply: split.reply });
-          } else {
+          } else if (!burst) {
             const keptImages = imageBlocks.length ? imageBlocks : staged?.row.imageBlocks;
             const sameStagedImages = (staged?.row.imageBlocks?.length ?? 0) === (keptImages?.length ?? 0);
             const keepsStaged = staged && staged.row.text === text && staged.row.images === images && sameStagedImages && !staged.row.queued;

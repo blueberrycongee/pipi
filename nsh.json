@@ -1,8 +1,8 @@
 {
   "name": "pipi",
   "id": "dev.pipi.app",
-  "version": "0.2.54",
-  "build": 39,
+  "version": "0.2.55",
+  "build": 40,
   "icon": "icon.png",
   "theme": "theme.json",
   "updater": {
@@ -99,7 +99,7 @@
         "GOOGLE_APPLICATION_CREDENTIALS",
         "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
         "http_proxy", "https_proxy", "all_proxy", "no_proxy",
-        "SHELL", "USER", "TERM"
+        "SHELL", "USER", "USERNAME", "LOGNAME", "TERM"
       ]
     },
     "fs": {

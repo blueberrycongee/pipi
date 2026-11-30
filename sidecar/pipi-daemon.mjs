@@ -346,13 +346,198 @@ function sessionInfo(session) {
         }
       : {}),
     status: session.status,
+    ...(session.stopping ? { stopping: true } : {}),
+    stopRequested: session.stopRequested === true,
+    ...(session.starting ? { starting: true } : {}),
     ...(session.lastError && (session.status === "failed" || session.status === "interrupted") ? { error: session.lastError } : {}),
-    unread: session.unread,
+    unread: unreadCountOf(session) > 0,
+    unreadCount: unreadCountOf(session),
     loaded: session.loaded,
     depth: session.depth,
     createdAt: session.createdAt,
     lastActive: session.lastActive,
   };
+}
+
+function unreadCountOf(session) {
+  if (typeof session.unreadCount === "number" && Number.isFinite(session.unreadCount)) {
+    return Math.max(0, Math.floor(session.unreadCount));
+  }
+  return session.unread === true ? 1 : 0;
+}
+
+/** Keeps the boolean compatibility flag exact: it is true precisely when the count is non-zero. */
+function syncUnreadState(session) {
+  session.unreadCount = unreadCountOf(session);
+  session.unread = session.unreadCount > 0;
+  return session.unreadCount;
+}
+
+function clearUnread(session) {
+  const had = unreadCountOf(session) > 0 || session.unread === true;
+  session.unread = false;
+  session.unreadCount = 0;
+  return had;
+}
+
+/** Ensures at least one unread notice; true when this transitioned a read session 0 → 1. */
+function ensureUnread(session) {
+  const count = syncUnreadState(session);
+  if (count === 0) {
+    session.unreadCount = 1;
+    session.unread = true;
+    return true;
+  }
+  session.unread = true;
+  return false;
+}
+
+function incrementUnread(session, count = 1) {
+  syncUnreadState(session);
+  session.unreadCount += Math.max(1, Math.floor(count));
+  session.unread = true;
+}
+
+function resetTurnCounting(session) {
+  session.turnUnseenReply = false;
+  session.unseenTurns = 0;
+  session.turnsCompleted = 0;
+  session.turnCountingActive = false;
+  session.toolCallArgs?.clear();
+}
+
+function visibleAssistantReply(message) {
+  const text = messageText(message);
+  if (text.trim() && !silentEditReply(text)) return true;
+  const content = message?.content;
+  if (!Array.isArray(content)) return false;
+  return content.some((block) => visibleMediaBlock(block));
+}
+
+function presentedEntryHasTarget(entry) {
+  if (typeof entry === "string") return entry.trim().length > 0;
+  if (!entry || typeof entry !== "object") return false;
+  return [entry.path, entry.url, entry.uri, entry.remoteUrl].some((value) => typeof value === "string" && value.trim());
+}
+
+function visibleMediaBlock(block) {
+  if (!block || typeof block !== "object") return false;
+  if (block.type === "image" || block.type === "audio") return typeof block.data === "string" && block.data.length > 0;
+  if (block.type === "resource") {
+    const uri = typeof block.uri === "string" ? block.uri : typeof block.resource?.uri === "string" ? block.resource.uri : "";
+    return Boolean(uri.trim()) || (typeof block.data === "string" && block.data.length > 0);
+  }
+  return block.type === "presented_media" && Array.isArray(block.items) && block.items.some((entry) => presentedEntryHasTarget(entry));
+}
+
+const ACP_TOOL_VERB_PREFIX = /^(?:running|run|calling|call|using|use|invoking|invoke|executing|execute|tool)\s*:?\s+/i;
+const READ_TOOL_NAMES = new Set(["read", "read_file", "read_files", "view_file", "cat", "open_file"]);
+
+/** Mirrors the UI's MCP/display-name normalization closely enough for presentation tools. */
+function normalizeToolName(rawName) {
+  const trimmed = String(rawName || "").trim();
+  if (!trimmed) return "";
+  const withoutVerb = trimmed.replace(ACP_TOOL_VERB_PREFIX, "").trim();
+  const stripNamespace = (value) => {
+    const lower = value.toLowerCase();
+    let match = /^mcp__[^_]+__(.+)$/.exec(lower);
+    if (match) return match[1];
+    match = /^mcp[:/.][^:/.]+[:/.](.+)$/.exec(lower);
+    if (match) return match[1];
+    match = /^mcp_(?:pipi|t3[-_]code)_(.+)$/.exec(lower);
+    if (match) return match[1];
+    match = /^(?:pipi|t3[-_]code)(?:__|[:/.]|_)(.+)$/.exec(lower);
+    if (match) return match[1];
+    return undefined;
+  };
+  const stripped = stripNamespace(trimmed) ?? stripNamespace(withoutVerb);
+  if (stripped) return stripped.replace(/[\s-]+/g, "_");
+  return trimmed.toLowerCase().replace(/[\s-]+/g, "_");
+}
+
+function isPresentFilesTool(rawName) {
+  if (normalizeToolName(rawName) === "present_files") return true;
+  const bare = String(rawName || "")
+    .trim()
+    .replace(ACP_TOOL_VERB_PREFIX, "")
+    .trim()
+    .replace(/\?+$/, "")
+    .trim()
+    .toLowerCase();
+  if (!bare) return false;
+  if (bare.replace(/[\s-]+/g, "_") === "present_files") return true;
+  return /^(?:mcp_[a-z0-9-]+_|[a-z0-9._-]+(?:__|:))present[-_\s]files$/.test(bare);
+}
+
+function presentedPayloadHasItems(obj, requireMarker) {
+  if (!obj || typeof obj !== "object") return false;
+  if (requireMarker && obj.pipiMedia !== true) return false;
+  const list = Array.isArray(obj.items) ? obj.items : Array.isArray(obj.files) ? obj.files : undefined;
+  return Array.isArray(list) && list.some((entry) => presentedEntryHasTarget(entry));
+}
+
+function toolOutputText(result) {
+  const content = result?.content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .filter((block) => block?.type === "text" && typeof block.text === "string")
+    .map((block) => block.text)
+    .join("\n")
+    .trim();
+}
+
+function presentedArgsHaveFiles(args) {
+  const list = Array.isArray(args?.files) ? args.files : typeof args?.path === "string" ? [args.path] : undefined;
+  return Array.isArray(list) && list.some((entry) => presentedEntryHasTarget(entry));
+}
+
+/** True when a completed tool result surfaces media in the conversation the way the UI projects it. */
+function visibleToolMedia(toolName, result, isError, args) {
+  if (isError) return false;
+  const byName = isPresentFilesTool(toolName);
+  if (presentedPayloadHasItems(result?.details, !byName)) return true;
+  const output = toolOutputText(result);
+  if (output && (byName || output.includes('"pipiMedia"'))) {
+    try {
+      if (presentedPayloadHasItems(JSON.parse(output), !byName)) return true;
+    } catch {}
+  }
+  if (byName) return presentedArgsHaveFiles(args);
+  if (READ_TOOL_NAMES.has(normalizeToolName(toolName))) return false;
+  const content = result?.content;
+  return Array.isArray(content) && content.some((block) => visibleMediaBlock(block));
+}
+
+/** A session is seen only through an attached control client currently declaring it visible. */
+function sessionHasViewer(session) {
+  for (const conn of session.attached) {
+    if (!conn.viewingSessions || conn.viewingSessions.has(session.id)) return true;
+  }
+  return false;
+}
+
+function sessionUnseen(session) {
+  return !sessionHasViewer(session);
+}
+
+/** Marks output in the active turn as visible; if nobody is looking now, it is a candidate unread reply. */
+function noteVisibleTurnOutput(session) {
+  if (sessionUnseen(session)) session.turnUnseenReply = true;
+}
+
+/** Viewing or explicitly reading the session settles every not-yet-committed reply in the active run. */
+function markTurnOutputSeen(session) {
+  session.turnUnseenReply = false;
+  session.unseenTurns = 0;
+}
+
+function persistedSessionInfo(session) {
+  const info = sessionInfo(session);
+  // Runtime-only stop/start progress is for live clients; the durable registry
+  // carries the intentional-stop fact (`stopRequested`), never a transient phase.
+  delete info.stopping;
+  delete info.starting;
+  return info;
 }
 
 const persistQueue = [];
@@ -414,7 +599,7 @@ function pushSession(session) {
   // A pooled standby is not a session yet: nothing outside may hear of it until an attach takes it.
   if (session.pooled) return;
   const info = sessionInfo(session);
-  persist({ type: "session_update", id: session.id, info });
+  persist({ type: "session_update", id: session.id, info: persistedSessionInfo(session) });
   for (const conn of controlClients) send(conn, { type: "session", session: info });
 }
 
@@ -450,6 +635,7 @@ function buildSession(spec) {
     description: spec.persona === true ? spec.description : undefined,
     status: "idle",
     unread: false,
+    unreadCount: 0,
     loaded: false,
     depth: parent ? parent.depth + 1 : 0,
     createdAt: now(),
@@ -466,6 +652,7 @@ function buildSession(spec) {
     discoveringFile: undefined,
     internalPending: new Map(),
     pendingDialogs: new Map(),
+    pendingPrompts: new Set(),
     pendingQueue: { steering: [], followUp: [] },
     liveReplay: [],
     liveReplayBytes: 0,
@@ -473,9 +660,19 @@ function buildSession(spec) {
     deliverQueue: [],
     lastAnswer: "",
     pendingAnswer: "",
+    turnRelaySeen: false,
+    turnPresentedFiles: false,
+    turnUnseenReply: false,
+    unseenTurns: 0,
+    turnsCompleted: 0,
+    turnCountingActive: false,
+    toolCallArgs: new Map(),
     blockedNotified: false,
     suppressStopDelivery: false,
     exitExpected: false,
+    stopGeneration: 0,
+    stopping: false,
+    stopRequested: false,
     backgroundWatch: false,
     waiters: [],
   };
@@ -486,7 +683,7 @@ function buildSession(spec) {
 function registerSession(session) {
   sessions.set(session.id, session);
   if (session.file) sessionsByFile.set(session.file, session.id);
-  persist({ type: "session", info: { ...sessionInfo(session), token: session.token, titleLocked: session.titleLocked || undefined }, launch: session.launch });
+  persist({ type: "session", info: { ...persistedSessionInfo(session), token: session.token, titleLocked: session.titleLocked || undefined }, launch: session.launch });
   pushSession(session);
 }
 
@@ -532,13 +729,55 @@ function resolveWaiters(session) {
 
 // ── Process hosting ──────────────────────────────────────────────────────────
 
+function configuredLaunch(session) {
+  const agentCfg = config.agents.find((a) => a.id === session.agentId);
+  return {
+    binaryPath: config.overrides?.[session.agentId]?.binaryPath ?? agentCfg?.binaryPath,
+    extraArgs: config.overrides?.[session.agentId]?.extraArgs ?? agentCfg?.extraArgs,
+    customAgent: config.customAgents?.find((c) => c.id === session.agentId) ?? agentCfg?.customAgent,
+  };
+}
+
+/**
+ * The daemon's roster is client-supplied after connect, while recovery can need a
+ * process before any client has spoken. Keep the last launch shape that actually
+ * started the session as a fallback — below the session's explicit launch and
+ * below the current roster, so a changed setting still wins when it is present.
+ */
+function resolveLaunch(session) {
+  const configured = configuredLaunch(session);
+  return {
+    binaryPath: session.launch.binaryPath ?? configured.binaryPath ?? session.launch.lastBinaryPath,
+    extraArgs: session.launch.extraArgs ?? configured.extraArgs ?? session.launch.lastExtraArgs,
+    customAgent: session.launch.customAgent ?? configured.customAgent ?? session.launch.lastCustomAgent,
+    configured,
+  };
+}
+
+function rememberEffectiveLaunch(session, resolved) {
+  const additions = {};
+  if (!session.launch.binaryPath && resolved.configured.binaryPath && resolved.configured.binaryPath !== session.launch.lastBinaryPath) {
+    additions.lastBinaryPath = resolved.configured.binaryPath;
+  }
+  if (!session.launch.extraArgs && resolved.configured.extraArgs && JSON.stringify(resolved.configured.extraArgs) !== JSON.stringify(session.launch.lastExtraArgs)) {
+    additions.lastExtraArgs = resolved.configured.extraArgs;
+  }
+  if (!session.launch.customAgent && resolved.configured.customAgent && JSON.stringify(resolved.configured.customAgent) !== JSON.stringify(session.launch.lastCustomAgent)) {
+    additions.lastCustomAgent = resolved.configured.customAgent;
+  }
+  if (!Object.keys(additions).length) return;
+  session.launch = { ...session.launch, ...additions };
+  persist({ type: "session_update", id: session.id, info: {}, launch: session.launch });
+}
+
 function launchArgs(session) {
   const mcpUrl = `http://127.0.0.1:${mcpPort}/mcp`;
   const tools = config.allowAgentTools && supportsTools(session.driver) ? { orchestratorUrl: mcpUrl, orchestratorToken: session.token } : {};
-  const agentCfg = config.agents.find((a) => a.id === session.agentId);
-  const binaryPath = session.launch.binaryPath ?? config.overrides?.[session.agentId]?.binaryPath ?? agentCfg?.binaryPath;
-  const extraArgs = session.launch.extraArgs ?? config.overrides?.[session.agentId]?.extraArgs ?? agentCfg?.extraArgs;
-  const customAgent = session.launch.customAgent ?? config.customAgents?.find((c) => c.id === session.agentId) ?? agentCfg?.customAgent;
+  const resolved = resolveLaunch(session);
+  rememberEffectiveLaunch(session, resolved);
+  const binaryPath = resolved.binaryPath;
+  const extraArgs = resolved.extraArgs;
+  const customAgent = resolved.customAgent;
   if (session.driver === "pi") {
     return {
       command: process.execPath,
@@ -913,10 +1152,18 @@ function blockMessageEdit(session, text) {
 
 function writePrompt(session, text, initiator, images = []) {
   if (initiator === "user" && !backgroundDelivery({ content: text }) && !session.editBlocked) blockMessageEdit(session, text);
+  // New work is the user's explicit word that the old intentional stop is over:
+  // a later unexpected exit is a crash again, never the stop still playing out.
+  if (session.stopRequested) {
+    session.stopRequested = false;
+    pushSession(session);
+  }
   session.initiator = initiator;
   session.turnAnswer = "";
   session.lastPromptText = text;
   session.turnFailed = false;
+  session.turnRelaySeen = false;
+  session.turnPresentedFiles = false;
   const sent = writeLine(
     session,
     JSON.stringify({
@@ -933,8 +1180,9 @@ function writePrompt(session, text, initiator, images = []) {
 /** Spawns (or revives) the session's agent process (single-flight across concurrent callers). */
 async function startProcess(session) {
   if (session.removed) return false;
-  if (session.proc && !session.proc.killed) return true;
+  if (session.proc && !session.proc.killed && !session.exitExpected) return true;
   if (session.starting) return session.starting;
+  const startGeneration = session.stopGeneration || 0;
   const p = (async () => {
     const spec = launchArgs(session);
     const env = { ...childEnv(), PIPI_SESSION_ID: session.id };
@@ -948,6 +1196,9 @@ async function startProcess(session) {
         cwd: spec.cwd,
         env,
         stdio: ["pipe", "pipe", "pipe"],
+        // One process group per agent: Stop reaches the CLI's own children too,
+        // not just the front process holding our stdio pipes.
+        detached: process.platform !== "win32",
       });
     } catch (error) {
       failSession(session, `could not start ${session.agentName}: ${error.message}`);
@@ -988,10 +1239,16 @@ async function startProcess(session) {
       session.lastError = error.message;
     });
     child.on("exit", (code, signal) => {
-      if (session.proc === child) session.proc = undefined;
+      // A force-stopped process may leave its exit frame landing after a new
+      // process has already taken the session over. That old frame owns nothing
+      // now — applying it would blank the live process's state and resurrect or
+      // fail a run it never belonged to.
+      if (session.proc !== child) return;
+      session.proc = undefined;
       session.loaded = false;
       session.backgroundWatch = false;
       session.pendingDialogs.clear();
+      session.pendingPrompts?.clear();
       session.pendingQueue = { steering: [], followUp: [] };
       session.liveReplay = [];
       session.liveReplayBytes = 0;
@@ -1014,15 +1271,27 @@ async function startProcess(session) {
     if (session.file) {
       await daemonCommand(session, "switch_session", { sessionPath: session.file });
     }
+    if ((session.stopGeneration || 0) !== startGeneration) {
+      // Stop pressed anywhere in startup owns the outcome: no file discovery, no
+      // queued delivery flush, and no later flip back to working.
+      killProcess(session, { force: true });
+      return false;
+    }
     if (!session.proc || session.proc.killed) return false;
     void discoverFile(session);
     return true;
   })();
   session.starting = p;
+  // Starting is a stoppable lifecycle state of its own: clients must see it
+  // before the reopen handshake answers, not only infer it from a missing attach.
+  pushSession(session);
   try {
     return await p;
   } finally {
-    if (session.starting === p) session.starting = undefined;
+    if (session.starting === p) {
+      session.starting = undefined;
+      pushSession(session);
+    }
   }
 }
 
@@ -1048,18 +1317,95 @@ function discoverFile(session) {
   return p;
 }
 
-function killProcess(session) {
+function signalProcessTree(proc, signal) {
+  if (!proc) return;
+  if (process.platform === "win32") {
+    try {
+      proc.kill(signal);
+    } catch {}
+    return;
+  }
+  try {
+    if (proc.pid) process.kill(-proc.pid, signal);
+    else proc.kill(signal);
+  } catch {
+    try {
+      proc.kill(signal);
+    } catch {}
+  }
+  // `process.kill(-pid)` does not mark Node's child handle as signalled, and a
+  // revive must never mistake this dying front for a process it can reuse.
+  try {
+    proc.kill(signal);
+  } catch {}
+}
+
+function killProcessTreeHard(proc) {
+  if (process.platform === "win32" && proc?.pid) {
+    try {
+      const taskkill = spawn("taskkill", ["/pid", String(proc.pid), "/T", "/F"], { stdio: "ignore" });
+      taskkill.on("error", () => {});
+      taskkill.unref();
+    } catch {}
+  }
+  signalProcessTree(proc, "SIGKILL");
+}
+
+function killProcess(session, options = {}) {
   const proc = session.proc;
   if (!proc) return;
   session.exitExpected = true;
   try {
     proc.stdin.end();
   } catch {}
+  const force = options.force === true;
+  if (force) {
+    killProcessTreeHard(proc);
+    return;
+  }
+  signalProcessTree(proc, "SIGTERM");
   setTimeout(() => {
-    try {
-      proc.kill("SIGKILL");
-    } catch {}
-  }, 1500).unref?.();
+    // The front may have honored SIGTERM while its children ignored it. The
+    // hard pass belongs to the process group, not merely to the live child
+    // handle, so it must still fire after that front exit frame lands.
+    killProcessTreeHard(proc);
+  }, 700).unref?.();
+}
+
+function processExited(proc) {
+  return !proc || proc.exitCode !== null || proc.signalCode !== null;
+}
+
+function waitForProcessExit(proc, timeoutMs) {
+  return new Promise((resolve) => {
+    if (processExited(proc)) {
+      resolve(true);
+      return;
+    }
+    const timer = setTimeout(() => {
+      proc.off("exit", done);
+      resolve(false);
+    }, timeoutMs);
+    const done = () => {
+      clearTimeout(timer);
+      resolve(true);
+    };
+    proc.once("exit", done);
+  });
+}
+
+/**
+ * Shutdown is allowed to cut runs short, never to leak them. The first signal is
+ * graceful; because the daemon itself is leaving, it stays alive just long enough
+ * to enforce the hard kill instead of depending on a timer that would die with it.
+ */
+async function reapShutdownProcesses(procs) {
+  const unique = [...new Set(procs.filter(Boolean))];
+  await Promise.all(unique.map((proc) => waitForProcessExit(proc, 780)));
+  // Even a front that honored SIGTERM can leave a group behind it; the hard pass
+  // is for the group, and a cleanly empty group makes it a no-op.
+  for (const proc of unique) killProcessTreeHard(proc);
+  await Promise.all(unique.map((proc) => waitForProcessExit(proc, 150)));
 }
 
 // ── Warm pool ────────────────────────────────────────────────────────────────
@@ -1283,14 +1629,20 @@ function reapEmptyDraft(session) {
   return removeSessionRecord(session);
 }
 
+function setStopping(session, stopping) {
+  if (session.stopping === stopping) return;
+  session.stopping = stopping;
+  pushSession(session);
+}
+
 function failSession(session, reason) {
   session.lastError = reason;
   const suppress = session.suppressStopDelivery;
   session.suppressStopDelivery = false;
   if (isSessionInitiator(session.initiator, session.id)) {
     if (!suppress) deliverToInitiator(session, `${session.title} (${session.agentName}) failed: ${clip(reason, 300)}`, "failed");
-  } else if (session.attached.size === 0) {
-    session.unread = true;
+  } else if (sessionUnseen(session)) {
+    ensureUnread(session);
   }
   setStatus(session, "failed");
   pushSession(session);
@@ -1298,6 +1650,7 @@ function failSession(session, reason) {
 
 function onSessionExit(session, code, signal, expected) {
   if (session.removed) return;
+  setStopping(session, false);
   dropPooled(session);
   session.loaded = false;
   if (session.status === "working" || session.status === "blocked") {
@@ -1315,16 +1668,19 @@ function onSessionExit(session, code, signal, expected) {
     } else {
       if (isSessionInitiator(initiator, session.id)) {
         if (!suppress) deliverToInitiator(session, `${session.title} (${session.agentName}) stopped mid-run: ${clip(why, 300)}`, "failed", initiator);
-      } else if (session.attached.size === 0) {
-        session.unread = true;
+      } else if (sessionUnseen(session)) {
+        ensureUnread(session);
       }
       session.status = "failed";
     }
     pushSession(session);
+    resetTurnCounting(session);
     resolveWaiters(session);
     checkWindowlessExit();
-    // Queued deliveries still own a wake-up: put the process back for them.
-    if (!expected && session.deliverQueue.length > 0) void revive(session);
+    // Queued deliveries still own a wake-up: put the process back for them. The
+    // stop's own queue was cleared before this, so anything still here arrived
+    // after the stop was asked for and is new work.
+    if (session.deliverQueue.length > 0) void revive(session);
     return;
   }
   session.suppressStopDelivery = false;
@@ -1336,7 +1692,7 @@ function onSessionExit(session, code, signal, expected) {
   }
   resolveWaiters(session);
   checkWindowlessExit();
-  if (!expected && session.deliverQueue.length > 0 && sessions.has(session.id)) void revive(session);
+  if (session.deliverQueue.length > 0 && sessions.has(session.id)) void revive(session);
 }
 
 // ── Wire-level routing ───────────────────────────────────────────────────────
@@ -1386,6 +1742,9 @@ function handleChildRecord(session, line) {
     }
     return; // daemon-internal chatter never reaches clients
   }
+  if (record?.type === "response" && typeof record.id === "string") {
+    session.pendingPrompts?.delete(record.id);
+  }
   if (record?.type === "pipi_session_file") {
     if (typeof record.file === "string" && record.file) setFile(session, record.file);
     return;
@@ -1433,13 +1792,47 @@ function observeRecord(session, record) {
   touch(session);
   switch (record.type) {
     case "agent_start":
+      session.pendingPrompts?.clear();
       session.turnAnswer = "";
       session.pendingAnswer = "";
       session.turnFailed = false;
+      session.turnRelaySeen = false;
+      session.turnPresentedFiles = false;
+      if (!session.turnCountingActive) {
+        session.unseenTurns = 0;
+        session.turnsCompleted = 0;
+        (session.toolCallArgs ??= new Map()).clear();
+      }
+      session.toolCallArgs ??= new Map();
+      session.turnCountingActive = true;
+      session.turnUnseenReply = false;
       session.pendingDialogs.clear();
       setStatus(session, "working");
       if (!session.file) void discoverFile(session);
       break;
+    case "turn_start":
+      if (session.turnUnseenReply) session.unseenTurns = (session.unseenTurns || 0) + 1;
+      session.turnUnseenReply = false;
+      break;
+    case "turn_end":
+      session.turnsCompleted = (session.turnsCompleted || 0) + 1;
+      if (session.turnUnseenReply) session.unseenTurns = (session.unseenTurns || 0) + 1;
+      session.turnUnseenReply = false;
+      break;
+    case "tool_execution_start":
+      if (typeof record.toolCallId === "string") (session.toolCallArgs ??= new Map()).set(record.toolCallId, record.args && typeof record.args === "object" ? record.args : {});
+      break;
+    case "tool_execution_end": {
+      // The wire outcome includes relay calls blocked before they ever reached
+      // pipi's MCP endpoint; those failures must keep the turn visible just as
+      // the transcript keeps them visible.
+      if (ORCHESTRATION_ACTION_TOOLS.has(normalizeToolName(record.toolName))) {
+        session.turnRelaySeen = true;
+      }
+      if (isPresentFilesTool(record.toolName)) session.turnPresentedFiles = true;
+      if (visibleToolMedia(record.toolName, record.result, record.isError === true, session.toolCallArgs.get(record.toolCallId))) noteVisibleTurnOutput(session);
+      break;
+    }
     case "message_end": {
       const message = record.message;
       if (message?.role === "user") {
@@ -1454,20 +1847,19 @@ function observeRecord(session, record) {
           session.pendingAnswer = message.errorMessage.trim();
         }
       }
-      if (message?.role === "assistant" && message.stopReason === "stop") {
-        const text = Array.isArray(message.content)
-          ? message.content
-              .filter((block) => block?.type === "text" && typeof block.text === "string")
-              .map((block) => block.text)
-              .join("\n")
-          : "";
-        if (text.trim()) {
+      if (message?.role === "assistant") {
+        const text = messageText(message);
+        if (visibleAssistantReply(message)) noteVisibleTurnOutput(session);
+        if (message.stopReason === "stop" && text.trim()) {
           session.pendingAnswer = text;
           if (session.editUserEchoed && session.editBlocked) {
             session.editBlocked = false;
             if (session.persona) persist({ type: "session_update", id: session.id, info: { editBlocked: false } });
           }
         }
+      }
+      if (message?.role === "toolResult" && visibleToolMedia(message.toolName, message, message.isError === true, session.toolCallArgs.get(message.toolCallId))) {
+        noteVisibleTurnOutput(session);
       }
       break;
     }
@@ -1669,12 +2061,19 @@ function observeWrite(session, line) {
     return;
   }
   if (record.type === "prompt" || record.type === "steer" || record.type === "follow_up") {
+    // New work ends the durable intentional-stop marker, whoever wrote it.
+    if (session.stopRequested) {
+      session.stopRequested = false;
+      pushSession(session);
+    }
+    if (typeof record.id === "string") session.pendingPrompts?.add(record.id);
     // A prompt written by an attached client (the UI) or the daemon itself.
     if (!String(record.id ?? "").startsWith(INTERNAL_PREFIX)) {
       blockMessageEdit(session, record.message);
       session.initiator = "user";
       session.upstreamInitiator = "user";
       session.turnAnswer = "";
+      session.lastPromptText = typeof record.message === "string" ? record.message : "";
       pairCounts.forEach((_, key) => {
         if (key.endsWith(`->${session.id}`) || key.startsWith(`${session.id}->`)) pairCounts.delete(key);
       });
@@ -1682,7 +2081,24 @@ function observeWrite(session, line) {
   }
 }
 
+/** Relay tools whose use leaves a visible orchestration surface. */
+const ORCHESTRATION_ACTION_TOOLS = new Set(["message_edit", "session_send", "session_start", "session_stop"]);
+
+/**
+ * A persona background wake whose whole answer is a protocol-only ending has no
+ * bubble to unread — provided it neither presented files nor called a relay.
+ * Those turns leave a visible delivery or delegation surface in the transcript,
+ * so the sidebar's unread state agrees with what the conversation shows.
+ */
+function silentBackgroundAck(session, answer) {
+  if (!session.persona || !silentEditReply(answer)) return false;
+  if (!backgroundDelivery({ content: session.lastPromptText || "" })) return false;
+  if (session.turnPresentedFiles) return false;
+  return !session.turnRelaySeen;
+}
+
 function onSettled(session, record) {
+  setStopping(session, false);
   session.pendingDialogs.clear();
   session.pendingQueue = { steering: [], followUp: [] };
   const aborted = record.aborted === true || record.outcome === "aborted";
@@ -1696,6 +2112,9 @@ function onSettled(session, record) {
   if (!session.file) void discoverFile(session);
   const initiator = session.initiator ?? session.upstreamInitiator;
   session.initiator = undefined;
+  const unseenVisibleTurns = (session.unseenTurns || 0) + (session.turnUnseenReply === true ? 1 : 0);
+  const turnsCompleted = Math.max(1, session.turnsCompleted || 0);
+  resetTurnCounting(session);
   if (aborted) {
     setStatus(session, "idle");
     // A run stopped on purpose tells the session that asked for it — unless that ancestor was stopped too.
@@ -1708,8 +2127,8 @@ function onSettled(session, record) {
   if (failed) {
     setStatus(session, "failed");
     if (!isSessionInitiator(initiator, session.id)) {
-      if (initiator !== session.id && session.attached.size === 0) {
-        session.unread = true;
+      if (initiator !== session.id && sessionUnseen(session)) {
+        ensureUnread(session);
         pushSession(session);
       }
     } else {
@@ -1719,10 +2138,20 @@ function onSettled(session, record) {
     return;
   }
   setStatus(session, "idle");
+  const silentAck = silentBackgroundAck(session, answer);
+  const silentBackgroundWake = session.persona && silentEditReply(answer) && backgroundDelivery({ content: session.lastPromptText || "" });
   if (!isSessionInitiator(initiator, session.id)) {
-    if (initiator !== session.id && session.attached.size === 0) {
-      session.unread = true;
-      pushSession(session);
+    if (initiator !== session.id && sessionUnseen(session)) {
+      // Personal agents count visible conversational turns. A silent edit-only
+      // turn never inflates the count beyond the edit notice itself, and a pure
+      // protocol-only background acknowledgement has no visible turn to count.
+      // A non-pure silent wake (a relay or user-facing file delivery) still has
+      // an orchestration surface; ensure one notice without double-counting the
+      // edit that already raised it.
+      if (!session.persona) incrementUnread(session, turnsCompleted);
+      else if (unseenVisibleTurns > 0) incrementUnread(session, unseenVisibleTurns);
+      else if (silentBackgroundWake && !silentAck) ensureUnread(session);
+      if (session.unread) pushSession(session);
     }
   } else {
     deliverToInitiator(session, answer || "(finished without a reply)", "idle", initiator);
@@ -1758,8 +2187,9 @@ function returnInitiatorFor(target, fromId) {
 function deliverToInitiator(from, text, status, explicitTarget) {
   const targetId = explicitTarget ?? from.initiator;
   if (!targetId || targetId === "user" || targetId === "external") {
-    if (!explicitTarget) {
-      from.unread = true;
+    if (!explicitTarget && sessionUnseen(from)) {
+      if (text.trim()) incrementUnread(from);
+      else ensureUnread(from);
       pushSession(from);
     }
     return;
@@ -1774,7 +2204,7 @@ function deliverToInitiator(from, text, status, explicitTarget) {
   if (depth > MAX_PAIR_DEPTH) {
     // Ping-pong guard: hand the exchange to the person at the tree's root.
     const root = rootOf(from);
-    root.unread = true;
+    ensureUnread(root);
     pushSession(root);
     return;
   }
@@ -1814,9 +2244,11 @@ function deliverMessage(target, text, initiator, attachments, imageSupport) {
 }
 
 async function revive(session) {
+  const generationAtStart = session.stopGeneration || 0;
   const ok = await startProcess(session);
-  if (!ok) {
-    // Keep the queue — the next delivery or a restart hands it over.
+  if (!ok || (session.stopGeneration || 0) !== generationAtStart) {
+    // Keep the queue — the next delivery or a restart hands it over. A stop that
+    // landed during startup is never a reason to flush it into the new process.
     resolveWaiters(session);
     return;
   }
@@ -1845,8 +2277,8 @@ function notifyBlocked(session, method) {
   const initiator = session.initiator;
   if (!initiator || initiator === "user" || initiator === session.id) {
     // Blocked turns for the user surface on the session row itself when unattached.
-    if (session.attached.size === 0) {
-      session.unread = true;
+    if (sessionUnseen(session)) {
+      ensureUnread(session);
       pushSession(session);
     }
     return;
@@ -1950,7 +2382,14 @@ const SESSION_TOOLS = [
   {
     name: "session_stop",
     description: "Abort a session's current run, along with every session still working under it.",
-    inputSchema: { type: "object", properties: { session: { type: "string", description: "Session id (yours or a descendant's)." } }, required: ["session"] },
+    inputSchema: {
+      type: "object",
+      properties: {
+        session: { type: "string", description: "Session id (yours or a descendant's)." },
+        force: { type: "boolean", description: "Kill the process tree immediately instead of waiting for a graceful abort." },
+      },
+      required: ["session"],
+    },
   },
   {
     name: "message_edit",
@@ -2602,7 +3041,7 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
         pairCounts.set(key, depth);
         if (depth > MAX_PAIR_DEPTH) {
           const root = rootOf(caller);
-          root.unread = true;
+          ensureUnread(root);
           pushSession(root);
           throw new Error("exchange limit reached between these two sessions — ask the user to continue");
         }
@@ -2731,7 +3170,7 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
       if (caller && target.id !== caller.id && !isDescendant(target, caller.id)) {
         throw new Error("session_stop only reaches your own subtree");
       }
-      await stopTree(target);
+      await stopTree(target, { force: args.force === true });
       return { id: target.id, stopped: true };
     }
     case "message_edit": {
@@ -2749,7 +3188,7 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
       caller.editingMessage = true;
       caller.pendingAnswer = args.content;
       caller.lastAnswer = args.content;
-      if (!caller.attached.size) caller.unread = true;
+      if (sessionUnseen(caller)) ensureUnread(caller);
       touch(caller);
       pushSession(caller);
       const updated = editedMessage(message, readEdits(file));
@@ -2784,46 +3223,113 @@ function sessionsInTree(caller) {
   return [root, ...descendantsOf(root)];
 }
 
-async function stopTree(session) {
+function stopSettled(target) {
+  return target.status !== "working" && target.status !== "blocked" && !target.starting && !(target.pendingPrompts?.size > 0);
+}
+
+/** Waits for the run itself — not merely the abort command's acknowledgement — to yield. */
+async function waitForStopSettle(target, timeoutMs) {
+  const deadline = now() + timeoutMs;
+  while (!stopSettled(target) && now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  return stopSettled(target);
+}
+
+function finishUnownedStop(target) {
+  const suppress = target.suppressStopDelivery;
+  target.suppressStopDelivery = false;
+  const initiator = target.initiator;
+  target.initiator = undefined;
+  setStopping(target, false);
+  setStatus(target, "idle");
+  if (!suppress && isSessionInitiator(initiator, target.id)) {
+    deliverToInitiator(target, `${target.title} (${target.agentName}) was stopped.`, "failed", initiator);
+  }
+}
+
+function hardStopTarget(target) {
+  // Force stop is the user's final word, not a negotiation: the record unlocks
+  // before the kernel has reaped the process, and no stop report is routed from
+  // this death to any initiator.
+  target.initiator = undefined;
+  target.suppressStopDelivery = true;
+  target.pendingDialogs.clear();
+  target.pendingQueue = { steering: [], followUp: [] };
+  target.backgroundWatch = false;
+  target.loaded = false;
+  setStopping(target, false);
+  setStatus(target, "idle");
+  pushSession(target);
+  resolveWaiters(target);
+  killProcess(target, { force: true });
+}
+
+async function stopTree(session, options = {}) {
   const targets = [session, ...descendantsOf(session)];
   const targetIds = new Set(targets.map((t) => t.id));
+  // A second stop while the first is still owed is itself the force press.
+  const force = options.force === true || targets.some((target) => target.stopping);
   for (const target of targets) {
+    target.stopGeneration = (target.stopGeneration || 0) + 1;
+    target.stopRequested = true;
     if (target.deliverQueue.length) {
       target.deliverQueue.length = 0;
+      persistDeliveries(target);
+    } else {
       persistDeliveries(target);
     }
     if (target.initiator && targetIds.has(target.initiator)) {
       // Stopping a tree together must not wake an ancestor in that same stopped tree.
       target.suppressStopDelivery = true;
     }
+    for (const dialogId of [...target.pendingDialogs.keys()]) {
+      writeLine(target, JSON.stringify({ type: "extension_ui_response", id: dialogId, cancelled: true }));
+    }
+    target.pendingDialogs.clear();
+    target.pendingQueue = { steering: [], followUp: [] };
+    setStopping(target, true);
   }
   await Promise.all(
     targets.map(async (target) => {
-      if (target.status !== "working" && target.status !== "blocked") return;
-      if (!target.proc || target.proc.killed) {
-        const suppress = target.suppressStopDelivery;
-        target.suppressStopDelivery = false;
-        const initiator = target.initiator;
-        target.initiator = undefined;
-        setStatus(target, "idle");
-        if (!suppress && isSessionInitiator(initiator, target.id)) {
-          deliverToInitiator(target, `${target.title} (${target.agentName}) was stopped.`, "failed", initiator);
-        }
+      if (force) {
+        hardStopTarget(target);
         return;
       }
-      for (const dialogId of [...target.pendingDialogs.keys()]) {
-        writeLine(target, JSON.stringify({ type: "extension_ui_response", id: dialogId, cancelled: true }));
+      const stoppable =
+        target.status === "working" ||
+        target.status === "blocked" ||
+        Boolean(target.starting) ||
+        (target.pendingPrompts?.size ?? 0) > 0 ||
+        Boolean(target.proc && !target.proc.killed);
+      if (!stoppable) {
+        finishUnownedStop(target);
+        return;
       }
-      target.pendingDialogs.clear();
-      if (target.pendingQueue.steering.length > 0 || target.pendingQueue.followUp.length > 0) {
-        target.pendingQueue = { steering: [], followUp: [] };
-        await daemonCommand(target, "clear_queue", {});
+      if (!target.proc || target.proc.killed) {
+        finishUnownedStop(target);
+        return;
       }
-      await daemonCommand(target, "abort", {}, 15_000);
-      // Stop means stopped: a bridge that cannot settle its run within the
-      // abort's own window is dead weight — the exit flips the session instead
-      // of leaving it "working" behind a run that never answers.
-      if ((target.status === "working" || target.status === "blocked") && target.proc && !target.proc.killed) killProcess(target);
+      // The queue clear is best-effort and never gates abort. A wedged bridge
+      // gets half a second to answer it, in parallel with the real interrupt.
+      void daemonCommand(target, "clear_queue", {}, 500);
+      const gracefulMs = target.starting ? 800 : 3_000;
+      // An abort acknowledgement is only the command crossing the pipe, never the
+      // run having yielded. Stop's grace budget belongs to the run's own settle.
+      void daemonCommand(target, "abort", {}, gracefulMs + 500);
+      await waitForStopSettle(target, gracefulMs);
+      // A force press may have finished the stop while the graceful abort was in flight.
+      if (!target.stopping) return;
+      // Stop means stopped: a bridge that cannot settle its run within this
+      // tight window is dead weight — the exit flips the session instead of
+      // leaving it working behind a run that never answers. One that did yield
+      // is finished even when its at-rest process stays loaded (the common case
+      // for an idle parent whose child was the actual work).
+      if (!stopSettled(target) && target.proc && !target.proc.killed) {
+        killProcess(target);
+      } else {
+        finishUnownedStop(target);
+      }
     }),
   );
 }
@@ -3117,18 +3623,25 @@ async function controlOp(conn, msg) {
           metaChanged = true;
         }
       }
-      if (session.unread) {
-        session.unread = false;
+      const attachViewing = (conn.viewingPrefs?.get(session.id) ?? spec.viewing) !== false;
+      if (attachViewing && clearUnread(session)) {
         metaChanged = true;
       }
-      persist({ type: "session_update", id: session.id, info: sessionInfo(session), launch: session.launch });
+      persist({ type: "session_update", id: session.id, info: persistedSessionInfo(session), launch: session.launch });
       if (metaChanged) pushSession(session);
+      // Name the session to this client before the possibly slow process startup:
+      // Stop remains targetable even while an engine's reopen handshake is stuck.
+      if (typeof spec.attachTag === "string" && spec.attachTag) {
+        send(conn, { type: "attach_start", session: sessionInfo(session), attachTag: spec.attachTag });
+      }
       const fresh = !session.loaded;
       (conn.attaching ??= new Set()).add(session.id);
       if (fresh) {
         const ok = await startProcess(session);
         if (!ok) {
           conn.attaching.delete(session.id);
+          conn.viewingSessions.delete(session.id);
+          conn.viewingPrefs?.delete(session.id);
           respondError(conn, id, session.lastError || `${session.agentName} could not start`);
           return;
         }
@@ -3144,11 +3657,15 @@ async function controlOp(conn, msg) {
       if (session.status === "failed" || session.status === "interrupted") {
         session.status = "idle";
         session.lastError = "";
-        persist({ type: "session_update", id: session.id, info: sessionInfo(session) });
+        persist({ type: "session_update", id: session.id, info: persistedSessionInfo(session) });
         pushSession(session);
       }
       session.attached.add(conn);
       conn.attachedSessions.add(session.id);
+      if (attachViewing) {
+        conn.viewingSessions.add(session.id);
+        markTurnOutputSeen(session);
+      }
       respond(conn, id, "attached", { session: sessionInfo(session) });
       // The session just opened is the best guess for the next fresh one: keep one like it up already.
       warmPoolSoon(spec);
@@ -3181,6 +3698,8 @@ async function controlOp(conn, msg) {
       if (session) {
         session.attached.delete(conn);
         conn.attachedSessions.delete(session.id);
+        conn.viewingSessions?.delete(session.id);
+        conn.viewingPrefs?.delete(session.id);
         send(conn, { type: "detached", sessionId: session.id });
         reapEmptyDraft(session);
       }
@@ -3209,10 +3728,28 @@ async function controlOp(conn, msg) {
       if (id) respond(conn, id, "ok", {});
       return;
     }
+    case "viewing": {
+      const session = sessions.get(msg.sessionId);
+      if (session) {
+        conn.viewingPrefs.set(session.id, msg.viewing === true);
+        if (msg.viewing === true) {
+          conn.viewingSessions.add(session.id);
+          if (session.attached.has(conn)) {
+            markTurnOutputSeen(session);
+            if (clearUnread(session)) pushSession(session);
+          }
+        } else {
+          conn.viewingSessions.delete(session.id);
+        }
+      }
+      if (id) respond(conn, id, "ok", {});
+      return;
+    }
     case "mark_read": {
       const session = sessions.get(msg.sessionId);
       if (session) {
-        session.unread = false;
+        markTurnOutputSeen(session);
+        clearUnread(session);
         pushSession(session);
       }
       if (id) respond(conn, id, "ok", {});
@@ -3282,7 +3819,7 @@ async function controlOp(conn, msg) {
     }
     case "stop": {
       const session = sessions.get(msg.sessionId);
-      if (session) await stopTree(session);
+      if (session) await stopTree(session, { force: msg.force === true });
       respond(conn, id, "ok", {});
       return;
     }
@@ -3664,6 +4201,8 @@ async function controlConnection(conn) {
   let buf = "";
   let greeted = false;
   conn.attachedSessions = new Set();
+  conn.viewingSessions = new Set();
+  conn.viewingPrefs = new Map();
   conn.waiters = new Set();
   conn.on("data", (chunk) => {
     buf += chunk;
@@ -3840,11 +4379,15 @@ async function mcpHandle(req, res) {
       } else if (msg.method === "tools/list") {
         reply({ result: { tools: config.allowAgentTools ? SESSION_TOOLS : [] } });
       } else if (msg.method === "tools/call") {
+        const name = msg.params?.name;
+        const owner = caller.session ?? undefined;
+        const relayTool = ORCHESTRATION_ACTION_TOOLS.has(name);
+        if (owner && name === "present_files") owner.turnPresentedFiles = true;
         try {
-          const name = msg.params?.name;
           if (!config.allowAgentTools) throw new Error("session tools are disabled in Settings → Sessions");
           // Identity comes strictly from the bearer token, never from request arguments.
-          const result = await callSessionTool(caller.session ?? undefined, name, msg.params?.arguments ?? {}, { external: Boolean(caller.external) });
+          const result = await callSessionTool(owner, name, msg.params?.arguments ?? {}, { external: Boolean(caller.external) });
+          if (owner && relayTool) owner.turnRelaySeen = true;
           reply({
             result: {
               content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
@@ -3852,6 +4395,7 @@ async function mcpHandle(req, res) {
             },
           });
         } catch (toolError) {
+          if (owner && relayTool) owner.turnRelaySeen = true;
           reply({
             result: {
               content: [{ type: "text", text: toolError instanceof Error ? toolError.message : String(toolError) }],
@@ -3893,13 +4437,24 @@ async function loadRegistry() {
           discoveringFile: undefined,
           internalPending: new Map(),
           pendingDialogs: new Map(),
+          pendingPrompts: new Set(),
           pendingQueue: { steering: [], followUp: [] },
           deliverQueue: [],
           lastAnswer: "",
           pendingAnswer: "",
+          turnRelaySeen: false,
+          turnPresentedFiles: false,
+          turnUnseenReply: false,
+          unseenTurns: 0,
+          turnsCompleted: 0,
+          turnCountingActive: false,
+          toolCallArgs: new Map(),
           blockedNotified: false,
           suppressStopDelivery: false,
           exitExpected: false,
+          stopGeneration: 0,
+          stopping: false,
+          stopRequested: info.stopRequested === true,
           backgroundWatch: false,
           waiters: [],
           loaded: false,
@@ -3951,6 +4506,9 @@ async function loadRegistry() {
       }
     }
   }
+  // Registries written before numeric badges carry only `unread`; one unread
+  // legacy notice hydrates as count 1, while explicit numeric state wins.
+  for (const session of sessions.values()) syncUnreadState(session);
   seq = Math.max(seq, sessions.size);
   // Everything the registry says was running (or interrupted during daemon shutdown) has no process now;
   // an agent-started session's initiator hears about the interruption once the daemon is ready.
@@ -3970,6 +4528,11 @@ async function loadRegistry() {
             initiator: returnInitiatorFor(target, session.id),
           });
         }
+      } else if (wasRunning) {
+        // A registry still saying working/blocked means the daemon itself died
+        // uncleanly (a clean shutdown already snapshots the run as interrupted).
+        // The interruption is a failure notice the person has not seen yet.
+        ensureUnread(session);
       }
     }
   }
@@ -3994,7 +4557,7 @@ async function loadRegistry() {
   await flushPersistQueue();
   const lines = [];
   for (const session of sessions.values()) {
-    lines.push(JSON.stringify({ type: "session", info: { ...sessionInfo(session), token: session.token, editBlocked: session.editBlocked }, launch: session.launch }));
+    lines.push(JSON.stringify({ type: "session", info: { ...persistedSessionInfo(session), token: session.token, editBlocked: session.editBlocked }, launch: session.launch }));
     if (session.deliverQueue.length) {
       lines.push(JSON.stringify({ type: "queue", to: session.id, items: session.deliverQueue }));
     }
@@ -4092,14 +4655,16 @@ async function main() {
       }
       await flushPersistQueue();
       const snapshotLines = [];
+      const shutdownProcs = [];
       for (const session of sessions.values()) {
         const running = session.status === "working" || session.status === "blocked";
+        const intentionallyStopped = running && session.stopRequested === true;
         const interruptedInitiator =
-          running && isSessionInitiator(session.initiator, session.id) ? session.initiator : undefined;
+          running && !intentionallyStopped && isSessionInitiator(session.initiator, session.id) ? session.initiator : undefined;
         const info = {
-          ...sessionInfo(session),
+          ...persistedSessionInfo(session),
           token: session.token,
-          ...(running ? { status: "interrupted" } : {}),
+          ...(running ? { status: intentionallyStopped ? "idle" : "interrupted" } : {}),
           ...(interruptedInitiator ? { interruptedInitiator } : {}),
         };
         snapshotLines.push(JSON.stringify({ type: "session", info, launch: session.launch }));
@@ -4107,19 +4672,15 @@ async function main() {
           snapshotLines.push(JSON.stringify({ type: "queue", to: session.id, items: session.deliverQueue }));
         }
         if (session.proc) {
-          session.exitExpected = true;
-          try {
-            session.proc.kill("SIGTERM");
-          } catch {}
+          shutdownProcs.push(session.proc);
+          killProcess(session);
         }
       }
       for (const entry of pool.values()) {
         clearTimeout(entry.timer);
         if (entry.session.proc) {
-          entry.session.exitExpected = true;
-          try {
-            entry.session.proc.kill("SIGTERM");
-          } catch {}
+          shutdownProcs.push(entry.session.proc);
+          killProcess(entry.session);
         }
       }
       pool.clear();
@@ -4129,6 +4690,7 @@ async function main() {
         fs.chmodSync(tmpRegistry, 0o600);
         fs.renameSync(tmpRegistry, REGISTRY_FILE);
       } catch {}
+      await reapShutdownProcesses(shutdownProcs);
       try {
         fs.rmSync(INSTANCE_FILE, { force: true });
       } catch {}

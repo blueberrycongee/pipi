@@ -121,6 +121,8 @@ interface Prefs {
   /** Which coat Pip wears: the same mascot in a different coat (`mascot/geometry.ts` → `COATS`). */
   pipCoat: CoatId;
   language: Language;
+  /** Whether the first-run welcome guide has been completed or dismissed. */
+  onboardingCompleted: boolean;
   sidebarOpen: boolean;
   /** The sidebar's width in points, kept between launches. */
   sidebarWidth: number;
@@ -153,6 +155,8 @@ interface Prefs {
   agentSessionChoices: Record<string, AgentSessionChoice>;
   /** Per-persona engine + model + thinking picks (`"default"` is the legacy Pip). */
   personaSessionChoices: Record<string, PersonaSessionChoice>;
+  /** Personal agents in the sidebar's pinned order (`"default"` is Pip); ids not currently present are ignored. */
+  personaOrder: string[];
   /** The wallpaper laid under the whole window. */
   wallpaper: WallpaperConfig | null;
   /** Visual shader effect the wallpaper is drawn through. */
@@ -202,6 +206,7 @@ const DEFAULTS: Prefs = {
   fontSizes: { ui: FONT_SIZES.ui.default, reading: FONT_SIZES.reading.default, code: FONT_SIZES.code.default },
   pipCoat: "ghost",
   language: "system",
+  onboardingCompleted: false,
   sidebarOpen: true,
   sidebarWidth: SIDEBAR_DEFAULT_WIDTH,
   defaultAgentId: "pi",
@@ -217,6 +222,7 @@ const DEFAULTS: Prefs = {
   customAgents: [],
   agentSessionChoices: {},
   personaSessionChoices: {},
+  personaOrder: [],
   wallpaper: null,
   wallpaperEffect: "none",
   wallpaperHistory: [],
@@ -342,6 +348,16 @@ function normalizeOpenTabs(raw: unknown): StoredOpenTab[] {
   return out;
 }
 
+function normalizePersonaOrder(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string" || !item || out.includes(item)) continue;
+    out.push(item);
+  }
+  return out;
+}
+
 function normalizePersonaSessionChoices(raw: unknown): Record<string, PersonaSessionChoice> {
   if (!raw || typeof raw !== "object") return {};
   const out: Record<string, PersonaSessionChoice> = {};
@@ -438,6 +454,7 @@ export async function loadPrefs() {
         activeWorkspace: normalizeWorkspacePath(parsed.activeWorkspace),
         agentSessionChoices: agentChoices,
         personaSessionChoices: personaChoices,
+        personaOrder: normalizePersonaOrder(parsed.personaOrder),
         collapsedWorkspaces: normalizeWorkspacePaths(parsed.collapsedWorkspaces),
         recentRanks: normalizeRanks(parsed.recentRanks),
         sessionRanks: normalizeRankMap(parsed.sessionRanks),
@@ -446,6 +463,9 @@ export async function loadPrefs() {
         docsFolder: typeof parsed.docsFolder === "string" && parsed.docsFolder.trim() ? parsed.docsFolder.trim().replace(/\/+$/, "") : undefined,
         archivedSessions: normalizeArchivedSessions(parsed.archivedSessions),
         openTabs: normalizeOpenTabs(parsed.openTabs),
+        // Existing installs predate the guide: absence in a stored prefs object
+        // means "already at home", while a truly fresh install has no object at all.
+        onboardingCompleted: typeof parsed.onboardingCompleted === "boolean" ? parsed.onboardingCompleted : true,
         autoArchiveDays: AUTO_ARCHIVE_DAYS.includes(parsed.autoArchiveDays as AutoArchiveDays)
           ? (parsed.autoArchiveDays as AutoArchiveDays)
           : 0,
@@ -582,6 +602,7 @@ export function resetFontSizes() {
 export const appearance = computed(() => prefs().appearance);
 export const pipCoat = computed<CoatId>(() => (isCoat(prefs().pipCoat) ? prefs().pipCoat : "ghost"));
 export const language = computed(() => prefs().language);
+export const onboardingCompleted = computed(() => prefs().onboardingCompleted);
 export const sidebarOpen = computed(() => prefs().sidebarOpen);
 export const sidebarWidth = computed(() => prefs().sidebarWidth);
 export const autoRetryChoice = computed(() => prefs().autoRetry);
@@ -604,6 +625,16 @@ export function setPreferredPersonalAgentId(agentId: string) {
   change({ personalAgentId: agentId });
 }
 export const storedPersonaChoice = (personaId: string): PersonaSessionChoice | undefined => prefs().personaSessionChoices[personaId || "default"];
+export const personaOrder = computed(() => prefs().personaOrder);
+
+/** Remembers the pinned personal-agent order; identical writes are no-ops so unrelated pref slices never re-render. */
+export function setPersonaOrder(order: readonly string[]) {
+  const next: string[] = [];
+  for (const id of order) if (id && !next.includes(id)) next.push(id);
+  const current = prefs().personaOrder;
+  if (next.length === current.length && next.every((id, i) => id === current[i])) return;
+  change({ personaOrder: next });
+}
 
 /** The persona-scoped model/thinking pick for one engine: top-level legacy fields first, per-engine picks winning. */
 export function storedPersonaAgentChoice(personaId: string, agentId: string): AgentSessionChoice | undefined {
@@ -656,6 +687,10 @@ export function setPipCoat(next: CoatId) {
 
 export function setLanguage(next: Language) {
   change({ language: next });
+}
+
+export function setOnboardingCompleted(completed: boolean) {
+  change({ onboardingCompleted: completed });
 }
 
 export function setSidebarOpen(open: boolean) {

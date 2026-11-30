@@ -2485,6 +2485,54 @@ test("message_edit preserves the answer row and all versions, with no streamed c
   expect(t.rows().filter((r) => r.kind === "text")).toHaveLength(2);
 });
 
+test("a pure no-op background wake withholds <no-reply/> live and replays without an empty turn", () => {
+  const envelope = '<pipi-message from="s_child" title="Worker" agent="Pi" status="idle">\nstatus synced\n</pipi-message>';
+  const finalMessage = {
+    role: "assistant",
+    content: [{ type: "text", text: "<no-reply/>" }],
+    stopReason: "stop",
+    timestamp: 2,
+  };
+
+  const live = new Transcript(() => "en", { persona: () => true });
+  const update = (assistantMessageEvent: object) => live.apply({ type: "message_update", assistantMessageEvent } as never);
+  live.apply({ type: "agent_start" });
+  live.apply({ type: "message_start", message: { role: "user", content: envelope, timestamp: 1 } as never });
+  live.apply({ type: "message_start", message: { role: "assistant", content: [] } as never });
+  update({ type: "text_start", contentIndex: 0 });
+  for (const delta of ["<", "no-", "reply", "/>"]) {
+    update({ type: "text_delta", contentIndex: 0, delta });
+    expect(live.rows()).toHaveLength(1);
+    expect(live.rows()[0].kind).toBe("delivery");
+  }
+  update({ type: "text_end", contentIndex: 0, content: "<no-reply/>" });
+  expect(live.rows().some((row) => row.kind === "text")).toBe(false);
+  live.apply({ type: "message_end", message: finalMessage as never });
+  live.apply({ type: "agent_settled" });
+
+  expect(live.rows()).toHaveLength(1);
+  expect(live.rows()[0].kind).toBe("delivery");
+  expect(live.rows().some((row) => row.kind === "text" || row.kind === "tool" || row.kind === "thinking" || row.kind === "media")).toBe(false);
+  const liveDisplay = buildDisplayRows(live.rows(), false, {}, undefined, { persona: true });
+  expect(liveDisplay).toHaveLength(1);
+  expect(liveDisplay[0].kind).toBe("delivery");
+
+  const replayed = new Transcript(() => "en", { persona: () => true });
+  replayed.load([{ role: "user", content: envelope, timestamp: 1 } as never, finalMessage as never]);
+  expect(sameVisualRows(replayed.rows(), live.rows())).toBe(true);
+  const replayDisplay = buildDisplayRows(replayed.rows(), false, {}, undefined, { persona: true });
+  expect(replayDisplay).toHaveLength(1);
+  expect(replayDisplay[0].kind).toBe("delivery");
+
+  const edited = new Transcript(() => "en", { persona: () => true });
+  edited.load([
+    { role: "user", content: envelope, timestamp: 1 } as never,
+    { role: "assistant", content: [{ type: "text", text: "[edited]" }], stopReason: "stop", timestamp: 2 } as never,
+  ]);
+  expect(edited.rows()).toHaveLength(1);
+  expect(edited.rows()[0].kind).toBe("delivery");
+});
+
 test("a background relay that reviews screenshots before session_send withholds <no-reply/> live and replays identically", () => {
   const envelope = '<pipi-message from="s_child" title="Worker" agent="Pi" status="idle">\ndeploy finished\n</pipi-message>';
   const readCall = { type: "toolCall", id: "read1", name: "read_file", arguments: { path: "screen-1.png" } };
@@ -2573,7 +2621,7 @@ test("a background relay that reviews screenshots before session_send withholds 
   expect(bridged.rows().find((row) => row.kind === "tool" && row.name === "read_file")).toMatchObject({ status: "done", silentOrchestration: true });
 });
 
-test("<no-reply/> is never filtered in a real user turn or a background turn without a successful silent relay", () => {
+test("<no-reply/> survives in user, non-persona, file-delivery, and substantive-prose turns", () => {
   const genuine = new Transcript(() => "en", { persona: () => true });
   genuine.load([
     { role: "user", content: "what does <no-reply/> mean?", timestamp: 1 } as never,
@@ -2592,8 +2640,9 @@ test("<no-reply/> is never filtered in a real user turn or a background turn wit
 
   const envelope = '<pipi-message from="s_child" title="Worker" agent="Pi" status="idle">\nfinished\n</pipi-message>';
   const sendResultSuccess = { role: "toolResult", toolCallId: "send1", toolName: "session_send", content: [{ type: "text", text: '{"id":"s_next"}' }], isError: false, timestamp: 3 };
-  // Background review alone is not a relay: without a successful orchestration
-  // action the marker remains ordinary text.
+  // Background review alone is a pure no-op ack when no relay tool was called:
+  // the review step leaves no chat prose, and the protocol marker is not a
+  // bubble.
   const noRelay = new Transcript(() => "en", { persona: () => true });
   noRelay.load([
     { role: "user", content: envelope, timestamp: 1 } as never,
@@ -2608,7 +2657,8 @@ test("<no-reply/> is never filtered in a real user turn or a background turn wit
     } as never,
     { role: "toolResult", toolCallId: "read1", toolName: "read_file", content: [{ type: "text", text: "image" }], isError: false, timestamp: 3 } as never,
   ]);
-  expect(noRelay.rows().some((row) => row.kind === "text" && row.text === "<no-reply/>")).toBe(true);
+  expect(noRelay.rows().some((row) => row.kind === "text" && row.text === "<no-reply/>")).toBe(false);
+  expect(noRelay.rows().find((row) => row.kind === "tool" && row.name === "read_file")).toMatchObject({ status: "done", silentOrchestration: true });
 
   // Presenting files is itself a user-facing delivery, so the protocol ending stays visible.
   const presented = new Transcript(() => "en", { persona: () => true });
@@ -2682,6 +2732,15 @@ test("<no-reply/> is never filtered in a real user turn or a background turn wit
   ]);
   expect(embedded.rows().some((row) => row.kind === "text" && row.text === "<no-reply/>")).toBe(true);
   expect(embedded.rows().some((row) => row.kind === "text" && row.text === "Actually, this needs a decision.")).toBe(true);
+
+  // Inline in substantive prose the characters are part of what was said, not a
+  // pure protocol-ending row: they are never cut out of the middle of a bubble.
+  const inline = new Transcript(() => "en", { persona: () => true });
+  inline.load([
+    { role: "user", content: envelope, timestamp: 1 } as never,
+    { role: "assistant", content: [{ type: "text", text: "Done <no-reply/>" }], stopReason: "stop", timestamp: 2 } as never,
+  ]);
+  expect(inline.rows().some((row) => row.kind === "text" && row.text === "Done <no-reply/>")).toBe(true);
 });
 
 test("session_start chips survive a trailing delegation-only slice in one persona turn", () => {
@@ -2729,4 +2788,78 @@ test("a failed background relay restores a held <no-reply/> instead of filtering
   expect(t.rows().some((row) => row.kind === "text")).toBe(false);
   t.apply({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "<no-reply/>" }], stopReason: "stop", timestamp: 3 } as never });
   expect(t.rows().some((row) => row.kind === "text" && row.text === "<no-reply/>")).toBe(true);
+});
+
+test("a coalesced burst echo confirms its separate bubbles without a combined twin", () => {
+  const t = new Transcript();
+  const first = t.stageUser("第一句", 0, false, "burst-test")!;
+  const second = t.stageUser("第二句", 0, false, "burst-test")!;
+  const before = t.rows();
+  const key = t.coalesceStaged([first, second], "第一句\n\n第二句", 0, "burst-test");
+  expect(key).toBe("burst-test");
+  expect(t.hasPendingUser()).toBe(false);
+
+  t.markBurstDispatched(key);
+  expect(t.hasPendingUser()).toBe(true);
+  t.apply({ type: "message_start", message: { role: "user", content: "第一句\n\n第二句", timestamp: 20 } as never });
+
+  const users = t.rows().filter((row) => row.kind === "user");
+  expect(users.map((row) => row.id)).toEqual([first, second]);
+  expect(users[0]).toBe(before[0]);
+  expect(users[1]).toBe(before[1]);
+  expect(users.some((row) => row.kind === "user" && row.text === "第一句\n\n第二句")).toBe(false);
+});
+
+test("committing one staged send does not strand an undispatched burst", () => {
+  const t = new Transcript();
+  const plain = t.stageUser("plain", 0)!;
+  const first = t.stageUser("burst one", 0)!;
+  const second = t.stageUser("burst two", 0)!;
+  t.coalesceStaged([first, second], "burst one\n\nburst two", 0, "held-burst");
+
+  t.commitStagedUsers();
+  expect(t.hasStagedId(plain)).toBe(false);
+  expect(t.hasStagedId(first)).toBe(true);
+  expect(t.hasStagedId(second)).toBe(true);
+  expect(t.rows().filter((row) => row.kind === "user").map((row) => row.id)).toEqual([plain, first, second]);
+});
+
+test("a coalesced burst survives a transcript swap before its echo", () => {
+  const t = new Transcript();
+  const first = t.stageUser("one part", 0, false, "swap-burst")!;
+  const second = t.stageUser("two part", 0, false, "swap-burst")!;
+  const key = t.coalesceStaged([first, second], "one part\n\ntwo part", 0, "swap-burst");
+  t.markBurstDispatched(key);
+
+  const next = new Transcript();
+  next.load([]);
+  t.carryStagedTo(next);
+  expect(next.hasStagedId(first)).toBe(true);
+  expect(next.hasStagedId(second)).toBe(true);
+
+  next.apply({ type: "message_start", message: { role: "user", content: "one part\n\ntwo part", timestamp: 30 } as never });
+  const users = next.rows().filter((row) => row.kind === "user");
+  expect(users.map((row) => row.id)).toEqual([first, second]);
+  expect(users.some((row) => row.kind === "user" && row.text === "one part\n\ntwo part")).toBe(false);
+});
+
+test("a warm reload expands a coalesced wire message back into the bubbles it stood for", () => {
+  const live = new Transcript();
+  const first = live.stageUser("warm one", 0, false, "warm-burst")!;
+  const second = live.stageUser("warm two", 0, false, "warm-burst")!;
+  const key = live.coalesceStaged([first, second], "warm one\n\nwarm two", 0, "warm-burst");
+  live.markBurstDispatched(key);
+  live.apply({ type: "message_start", message: { role: "user", content: "warm one\n\nwarm two", timestamp: 20 } as never });
+
+  const fresh = new Transcript();
+  fresh.load([{ role: "user", content: "warm one\n\nwarm two", timestamp: 20 } as never]);
+  fresh.adopt(live.rows());
+  const users = fresh.rows().filter((row) => row.kind === "user");
+  expect(users.map((row) => row.id)).toEqual([first, second]);
+  expect(users.map((row) => (row.kind === "user" ? row.text : ""))).toEqual(["warm one", "warm two"]);
+
+  const detached = new Transcript();
+  detached.load([{ role: "user", content: "warm one\n\nwarm two", timestamp: 20 } as never]);
+  detached.restoreBursts([{ key: key!, parts: [{ text: "warm one", images: 0 }, { text: "warm two", images: 0 }] }]);
+  expect(detached.rows().filter((row) => row.kind === "user").map((row) => (row.kind === "user" ? row.text : ""))).toEqual(["warm one", "warm two"]);
 });

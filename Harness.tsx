@@ -64,6 +64,11 @@ const workspaceSessions = {
 };
 
 Storage.getItem("harness.scenario").then(async (scenario) => {
+  const wantsOnboarding = Boolean(await Storage.getItem("harness.onboarding"));
+  if (!wantsOnboarding) {
+    const stored = JSON.parse((await Storage.getItem("pipi.prefs.v1")) ?? "{}") as Record<string, unknown>;
+    await Storage.setItem("pipi.prefs.v1", JSON.stringify({ ...stored, onboardingCompleted: true }));
+  }
   const trace = await Storage.getItem("harness.trace");
   if (trace) enableMotionTrace();
   const startDelay = Number((await Storage.getItem("harness.startDelay")) ?? 0);
@@ -131,8 +136,7 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
     scenario === "multi" || scenario === "multi-slow"
       ? { ...workspaceSessions, "/Users/pip/code/pipi": listedSessions }
       : undefined;
-  useBackend(
-    fakeBackend({
+  const scriptedBackend = fakeBackend({
       noModels: scenario === "connect",
       failStart: scenario === "failed",
       history: scenario === "history" ? (JSON.parse((await Storage.getItem("harness.history")) ?? "null") ?? sampleHistory()) : [],
@@ -155,9 +159,18 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
       reply,
       dies,
       starts: startsAllowed ? Number(startsAllowed) : undefined,
+      availableAgentIds: JSON.parse((await Storage.getItem("harness.agents")) ?? "null") ?? undefined,
       update: JSON.parse((await Storage.getItem("harness.update")) ?? "null") ?? undefined,
-    }),
-  );
+  });
+  useBackend(scriptedBackend);
+  // Tests that ask for it read the exact wire prompts through storage: one object
+  // per `prompt` command, across every daemon-owned fake process.
+  if (await Storage.getItem("harness.promptLog")) {
+    setInterval(() => {
+      const prompts = scriptedBackend.sent.filter((command) => command.type === "prompt").map((command) => command.message);
+      void Storage.setItem("harness.prompts", JSON.stringify(prompts));
+    }, 20);
+  }
   void boot();
   if (trace) {
     const [at, ms] = trace.split(":").map(Number);

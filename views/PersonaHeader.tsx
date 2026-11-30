@@ -1,5 +1,5 @@
-import { cleanup, createAnimatedValue, effect, keymap, Overlay, platform, reduceMotion, signal, Text, token, View } from "nsh";
-import type { InputRef } from "nsh";
+import { cleanup, createAnimatedValue, effect, keymap, Overlay, platform, reduceMotion, signal, Text, View } from "nsh";
+import type { InputRef, ViewRef } from "nsh";
 import { AlertDialog, Button as BaseButton, Input, Popover } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 import { thinkingText, tr } from "../lib/i18n";
@@ -30,7 +30,6 @@ import {
   switchAgentHarness,
   thinkingLevels,
   toast,
-  wallpaper,
 } from "../store/app";
 import { backend } from "../store/backend";
 import { Icon } from "../ui/Icon";
@@ -41,80 +40,32 @@ import { uiHeight, uiRowHeight, uiType } from "../ui/typography";
 import { dedupeModelLabel } from "./ModelPicker";
 import { PersonaAvatar } from "./PersonaAvatar";
 
-const AVATAR_SIZE = 48;
-const NAMEPLATE_OVERLAP = 8;
-const HEADER_TOP = 6;
-const HEADER_BOTTOM_GAP = 16;
+const PILL_HEIGHT = 36;
+const AVATAR_SIZE = 28;
+const HEADER_TOP = 8;
+const HEADER_BOTTOM_GAP = 14;
 
 /** Room a persona conversation leaves under the title bar for the floating identity. */
 export function personaHeaderClearance() {
-  return HEADER_TOP + AVATAR_SIZE - NAMEPLATE_OVERLAP + uiRowHeight(28) + HEADER_BOTTOM_GAP;
+  return HEADER_TOP + uiRowHeight(PILL_HEIGHT) + HEADER_BOTTOM_GAP;
 }
 
-/** Local cushion padding around the centered avatar + nameplate silhouette. */
-const HALO_PAD_X = 36;
-const HALO_PAD_TOP = 20;
-const HALO_PAD_BOTTOM = 28;
-const HALO_DEFAULT_WIDTH = 88;
-const HALO_STEPS = 12;
-/**
- * `radial-gradient` maps 100% to the box's farthest corner, so the nearest
- * straight edge sits at 1/sqrt(2) (~70.7%). Reaching exact alpha 0 by 66%
- * guarantees zero rectangular clipping on every edge and corner.
- */
-const HALO_EDGE = 0.66;
-/** `maskImage` (which also feathers `backdropFilter` without system tint) is supported on macOS. */
-const SUPPORTS_RADIAL_BLUR_MASK = platform.os === "macos";
-
-const smoothstep = (t: number) => t * t * (3 - 2 * t);
-const alphaHex = (alpha: number) =>
-  Math.round(Math.max(0, Math.min(1, alpha)) * 255)
-    .toString(16)
-    .padStart(2, "0");
-
-/**
- * Eased radial falloff from `peak` inside `core` down to exact 0 at `edge`
- * (strictly inside `1/sqrt(2)` so the cushion dissolves before any box edge).
- */
-function radialStops(baseHex: string, peak: number, core: number, edge: number): string {
-  const stops = [`${baseHex}${alphaHex(peak)} 0%`, `${baseHex}${alphaHex(peak)} ${Math.round(core * 1000) / 10}%`];
-  for (let i = 1; i <= HALO_STEPS; i++) {
-    const t = i / HALO_STEPS;
-    const pos = Math.round((core + (edge - core) * t) * 1000) / 10;
-    const falloff = 1 - smoothstep(t);
-    const alpha = peak * falloff * Math.pow(falloff, 0.5);
-    stops.push(`${baseHex}${alphaHex(alpha)} ${pos}%`);
-  }
-  stops.push(`${baseHex}00 100%`);
-  return stops.join(", ");
-}
-
-/** Gentle inner page-colored mist tucked behind the avatar + nameplate core. */
-function personaHaloWash(overWallpaper: boolean, badgeWidth: number): string {
-  const base = String(token("background")).slice(0, 7);
-  const haloWidth = badgeWidth + HALO_PAD_X * 2;
-  const edge = SUPPORTS_RADIAL_BLUR_MASK ? 0.58 : HALO_EDGE;
-  const core = Math.min(edge - 0.2, Math.max(0.16, ((badgeWidth - 28) / haloWidth) * Math.SQRT1_2));
-  const peak = overWallpaper
-    ? SUPPORTS_RADIAL_BLUR_MASK
-      ? 0.24
-      : 0.52
-    : SUPPORTS_RADIAL_BLUR_MASK
-      ? 0.4
-      : 0.88;
-  return `radial-gradient(ellipse at 50% 52%, ${radialStops(base, peak, core, edge)})`;
-}
-
-/** Radial alpha mask feathering the localized backdrop blur smoothly to zero inside its bounds. */
-function personaHaloBlurMask(badgeWidth: number): string {
-  const haloWidth = badgeWidth + HALO_PAD_X * 2;
-  const core = Math.min(0.44, Math.max(0.22, ((badgeWidth - 16) / haloWidth) * Math.SQRT1_2));
-  return `radial-gradient(ellipse at 50% 52%, ${radialStops("#000000", 1, core, HALO_EDGE)})`;
-}
+/** Native Liquid Glass on macOS, a frosted fallback on Windows, and a solid surface on Linux. */
+const PILL_GLASS =
+  platform.os === "macos" ? GLASS_REGULAR : platform.os === "windows" ? { backdropFilter: "blur(24px) saturate(170%)" } : undefined;
 
 function capsuleSurface(active: boolean) {
-  const tint = platform.os === "linux" ? "bg-popover" : active ? "bg-popover/96 dark:bg-popover/90" : "bg-popover/84 dark:bg-popover/78";
-  return `rounded-full border-[0.5px] ${active ? "border-hairline-hover" : "border-hairline"} shadow-popover transition-colors duration-200 ease-out-quint motion-reduce:transition-none ${tint}`;
+  const tint =
+    platform.os === "linux"
+      ? "bg-popover"
+      : platform.os === "windows"
+        ? active
+          ? "bg-popover/88 dark:bg-popover/84"
+          : "bg-popover/76 dark:bg-popover/72"
+        : active
+          ? "bg-popover/82 dark:bg-popover/78"
+          : "bg-popover/66 dark:bg-popover/64";
+  return `rounded-full border-[0.5px] ${active ? "border-hairline-hover" : "border-hairline"} shadow-field transition-all duration-200 ease-out-quint motion-reduce:transition-none dark:shadow-field-dark ${tint}`;
 }
 
 async function confirmDeletePersona(sessionId: string, title: string) {
@@ -133,18 +84,18 @@ async function confirmDeletePersona(sessionId: string, title: string) {
 }
 
 /**
- * The personal agent's identity floating over its conversation: a prominent
- * circular avatar with a small frosted nameplate tucked onto its lower edge.
- * The avatar chooses a picture; the name edits inline. At rest the badge is
- * just those two shapes — its `…` arrives with the pointer, keyboard focus, or
- * its own open menu.
+ * The personal agent's identity floating over its conversation: one slim,
+ * concentric Liquid Glass pill. The avatar chooses a picture or coat, the name
+ * edits inline, and the quiet `…` holds how the conversation runs — brightening
+ * with the pointer, keyboard focus, or its own open menu without ever moving
+ * the pill's geometry.
  */
 export function PersonaHeader(props: { reading?: boolean }) {
   const editing = signal(false);
   const name = signal("");
   const nameWidth = signal(0);
-  const badgeWidth = signal(HALO_DEFAULT_WIDTH);
   const inputRef = signal<InputRef | undefined>(undefined);
+  const actionsRef = signal<ViewRef | undefined>(undefined);
   const hovered = signal(false);
   const menuOpen = signal(false);
   const avatarOpen = signal(false);
@@ -230,13 +181,33 @@ export function PersonaHeader(props: { reading?: boolean }) {
   const openActions = () => {
     const ticket = ++menuTicket;
     menuOpen.set(true);
-    void Menu.popup(menuItems()).then(
-      () => {
-        if (ticket === menuTicket) menuOpen.set(false);
+    const show = (at?: { x: number; y: number }) => {
+      void Menu.popup(menuItems(), at).then(
+        () => {
+          if (ticket === menuTicket) menuOpen.set(false);
+        },
+        () => {
+          if (ticket === menuTicket) menuOpen.set(false);
+        },
+      );
+    };
+    const button = actionsRef();
+    if (!button) {
+      show();
+      return;
+    }
+    void button.measure().then(
+      (placement) => {
+        if (!placement) {
+          show();
+          return;
+        }
+        show({
+          x: placement.pagePosition.x + placement.bounds.size.width / 2 - 12,
+          y: placement.pagePosition.y + placement.bounds.size.height + 6,
+        });
       },
-      () => {
-        if (ticket === menuTicket) menuOpen.set(false);
-      },
+      () => show(),
     );
   };
 
@@ -296,65 +267,35 @@ export function PersonaHeader(props: { reading?: boolean }) {
     ...(thinkingLevels().length > 1 ? [{ label: tr("Thinking", "思考深度"), submenu: thinkingMenuItems() }] : []),
     ...(sessionState()?.modelConfigs ?? []).map((config) => ({ label: config.name, submenu: configMenuItems(config) })),
   ];
-  const avatarLift = hoverAmount.interpolate({ inputRange: [0, 1], outputRange: [0, -1.5] });
-  const avatarScale = hoverAmount.interpolate({ inputRange: [0, 1], outputRange: [1, 1.045] });
-  const badgeHeight = () => AVATAR_SIZE - NAMEPLATE_OVERLAP + uiRowHeight(28);
-  const haloWidth = () => Math.max(HALO_DEFAULT_WIDTH, badgeWidth()) + HALO_PAD_X * 2;
-  const haloHeight = () => badgeHeight() + HALO_PAD_TOP + HALO_PAD_BOTTOM;
-  const overWallpaper = () => Boolean(wallpaper());
+  const capsuleLift = hoverAmount.interpolate({ inputRange: [0, 1], outputRange: [0, -0.75] });
+  const avatarLift = hoverAmount.interpolate({ inputRange: [0, 1], outputRange: [0, -0.75] });
+  const avatarScale = hoverAmount.interpolate({ inputRange: [0, 1], outputRange: [1, 1.04] });
+  const actionOpacity = hoverAmount.interpolate({ inputRange: [0, 1], outputRange: [0.35, 1] });
 
   return (
-    <>
-      <If when={Boolean(persona()) && props.reading}>
+    <If when={Boolean(persona()) && props.reading !== false}>
+      <View
+        testID="persona-header"
+        class="pointer-events-none absolute inset-x-0 z-20 items-center"
+        style={{ top: topBarHeight() + HEADER_TOP }}
+      >
         <View
-          class="pointer-events-none absolute inset-x-0 z-10 items-center"
-          style={{ top: Math.max(0, topBarHeight() + HEADER_TOP - HALO_PAD_TOP) }}
+          testID="persona-header-hitarea"
+          class="group pointer-events-auto rounded-full"
+          onMouseEnter={() => driveHover(true)}
+          onMouseLeave={() => driveHover(false)}
         >
           <View
-            testID="persona-header-scrim"
-            class="pointer-events-none relative"
-            style={{ width: haloWidth(), height: haloHeight() }}
-          >
-            <If when={SUPPORTS_RADIAL_BLUR_MASK}>
-              <View
-                class="pointer-events-none absolute inset-0"
-                style={{
-                  backdropFilter: "blur(16px) saturate(130%)",
-                  maskImage: personaHaloBlurMask(Math.max(HALO_DEFAULT_WIDTH, badgeWidth())),
-                }}
-              />
-            </If>
-            <View
-              class="pointer-events-none absolute inset-0"
-              style={{
-                backgroundImage: personaHaloWash(overWallpaper(), Math.max(HALO_DEFAULT_WIDTH, badgeWidth())),
-              }}
-            />
-          </View>
-        </View>
-      </If>
-      <If when={Boolean(persona())}>
-        <View
-          testID="persona-header"
-          class="pointer-events-none absolute inset-x-0 z-20 items-center"
-          style={{ top: topBarHeight() + HEADER_TOP }}
-        >
-          <View
-            testID="persona-header-hitarea"
-            class="group pointer-events-auto items-center"
-            onLayout={(e) => {
-              const width = Math.ceil(e.bounds.size.width);
-              if (width > 0 && width !== badgeWidth()) badgeWidth.set(width);
-            }}
-            onMouseEnter={() => driveHover(true)}
-            onMouseLeave={() => driveHover(false)}
+            testID="persona-header-capsule"
+            class={`pointer-events-auto ${uiHeight(PILL_HEIGHT)} max-w-72 flex-row items-center pl-1 pr-1.5 ${capsuleSurface(active())}`}
+            style={{ ...(PILL_GLASS ?? {}), transform: [{ translateY: capsuleLift }] }}
           >
             <Popover
               open={avatarOpen()}
               onOpenChange={(e) => avatarOpen.set(e.open)}
               placement="bottom"
               align="center"
-              offset={22}
+              offset={10}
               margin={12}
               closeOnEscape
               closeOnPressOutside
@@ -368,25 +309,18 @@ export function PersonaHeader(props: { reading?: boolean }) {
                   accessibilityLabel={tr("Change avatar", "更换头像")}
                   tooltip={tip(tr("Change avatar", "更换头像"))}
                   hitSlop={4}
-                  class={`size-12 items-center justify-center rounded-full ${PRESS} ${FOCUS_RING}`}
+                  class={`relative size-7 shrink-0 items-center justify-center rounded-full ${PRESS} ${FOCUS_RING}`}
                   style={{ transform: [{ translateY: avatarLift }, { scale: avatarScale }] }}
                 >
-                  <View class="size-12 overflow-hidden rounded-full border-[0.5px] border-hairline bg-card shadow-raised">
+                  <View class="size-7 overflow-hidden rounded-full border-[0.5px] border-hairline/70 bg-card/80 dark:bg-card/72">
                     <PersonaAvatar
                       avatar={() => persona()?.avatar}
                       coat={coat}
-                      size={34}
+                      size={persona()?.avatar ? AVATAR_SIZE : 22}
                       mood={playful() ? "happy" : "idle"}
                       still={!playful()}
                       testID="persona-header-avatar"
                     />
-                  </View>
-                  <View
-                    testID="persona-avatar-edit-hint"
-                    class="pointer-events-none absolute -right-0.5 -top-0.5 size-4 items-center justify-center rounded-full border-[0.5px] border-hairline bg-popover shadow-raised"
-                    style={{ opacity: hoverAmount }}
-                  >
-                    <Icon name="image" size={9} tone="muted-foreground" />
                   </View>
                 </BaseButton>
               }
@@ -439,66 +373,60 @@ export function PersonaHeader(props: { reading?: boolean }) {
                 </View>
               </View>
             </Popover>
-            <View
-              testID="persona-header-capsule"
-              class={`pointer-events-auto -mt-2 ${uiHeight(28)} min-w-20 max-w-60 flex-row items-center px-1 ${capsuleSurface(active())}`}
-              style={GLASS_REGULAR}
-            >
-              <View class="w-5 shrink-0" />
-              {editing() ? (
-                <>
-                  <Input
-                    ref={(ref) => {
-                      if (ref) inputRef.set(ref);
-                    }}
-                    autoFocus
-                    value={name()}
-                    onChange={({ value }) => name.set(value)}
-                    onSubmit={commitEdit}
-                    onBlur={commitEdit}
-                    scrollbar={false}
-                    accessibilityLabel={tr("Personal agent name", "个人智能体名字")}
-                    testID="persona-name-input"
-                    class={`${uiHeight(24)} rounded-full px-1 text-center ${uiType("sm")} font-medium text-foreground caret-brand`}
-                    style={{ width: Math.max(72, nameWidth() + 8) }}
-                  />
-                  <If when={inputRef()}>
-                    {(field) => <Overlay anchor={field()} onPressOutside={commitEdit} onCancel={cancelEdit} />}
-                  </If>
-                </>
-              ) : (
-                <BaseButton
-                  testID="persona-name-button"
-                  onPress={beginEdit}
-                  onLayout={(e) => {
-                    const width = Math.ceil(e.bounds.size.width);
-                    if (!editing() && width > 0 && width !== nameWidth()) nameWidth.set(width);
+            {editing() ? (
+              <>
+                <Input
+                  ref={(ref) => {
+                    if (ref) inputRef.set(ref);
                   }}
-                  accessibilityLabel={tr("Rename personal agent", "重命名个人智能体")}
-                  tooltip={tip(tr("Rename", "重命名"))}
-                  class={`${uiHeight(24)} max-w-44 items-center justify-center rounded-full px-1 ${PRESS} ${FOCUS_RING}`}
-                >
-                  <Text class={`truncate text-center ${uiType("sm")} font-medium text-foreground`}>{title()}</Text>
-                </BaseButton>
-              )}
-              <View class="w-5 shrink-0 items-center justify-center">
-                <BaseButton
-                  testID="persona-actions-button"
-                  onPress={openActions}
-                  accessibilityLabel={tr("Personal agent actions", "个人智能体操作")}
-                  tooltip={tip(tr("Personal agent actions", "个人智能体操作"))}
-                  hitSlop={4}
-                  class={`size-5 items-center justify-center rounded-full ${PRESS} ${FOCUS_RING} hover:bg-accent active:bg-accent transition-opacity duration-200 ease-out-quint motion-reduce:transition-none`}
-                  style={{ opacity: editing() || menuOpen() ? 1 : hoverAmount }}
-                  focusVisibleStyle={{ opacity: 1 }}
-                >
-                  <Icon name="more" size={12} tone="muted-foreground" />
-                </BaseButton>
-              </View>
-            </View>
+                  autoFocus
+                  value={name()}
+                  onChange={({ value }) => name.set(value)}
+                  onSubmit={commitEdit}
+                  onBlur={commitEdit}
+                  scrollbar={false}
+                  accessibilityLabel={tr("Personal agent name", "个人智能体名字")}
+                  testID="persona-name-input"
+                  class={`${uiHeight(28)} rounded-full px-2 text-center ${uiType("sm")} font-medium text-foreground caret-brand`}
+                  style={{ width: Math.max(72, nameWidth() + 8) }}
+                />
+                <If when={inputRef()}>
+                  {(field) => <Overlay anchor={field()} onPressOutside={commitEdit} onCancel={cancelEdit} />}
+                </If>
+              </>
+            ) : (
+              <BaseButton
+                testID="persona-name-button"
+                onPress={beginEdit}
+                onLayout={(e) => {
+                  const width = Math.ceil(e.bounds.size.width);
+                  if (!editing() && width > 0 && width !== nameWidth()) nameWidth.set(width);
+                }}
+                accessibilityLabel={tr("Rename personal agent", "重命名个人智能体")}
+                tooltip={tip(tr("Rename", "重命名"))}
+                class={`${uiHeight(28)} max-w-44 items-center justify-center rounded-full pl-2 pr-2.5 ${PRESS} ${FOCUS_RING}`}
+              >
+                <Text class={`truncate text-center ${uiType("sm")} font-medium text-foreground`}>{title()}</Text>
+              </BaseButton>
+            )}
+            <BaseButton
+              ref={(ref) => {
+                if (ref) actionsRef.set(ref);
+              }}
+              testID="persona-actions-button"
+              onPress={openActions}
+              accessibilityLabel={tr("Personal agent actions", "个人智能体操作")}
+              tooltip={tip(tr("Personal agent actions", "个人智能体操作"))}
+              hitSlop={4}
+              class={`size-6 shrink-0 items-center justify-center rounded-full ${PRESS} ${FOCUS_RING} hover:bg-accent active:bg-accent transition-opacity duration-200 ease-out-quint motion-reduce:transition-none`}
+              style={{ opacity: editing() || menuOpen() || avatarOpen() ? 1 : actionOpacity }}
+              focusVisibleStyle={{ opacity: 1 }}
+            >
+              <Icon name="more" size={12} tone="muted-foreground" />
+            </BaseButton>
           </View>
         </View>
-      </If>
-    </>
+      </View>
+    </If>
   );
 }

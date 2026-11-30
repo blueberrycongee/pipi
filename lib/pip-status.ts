@@ -9,6 +9,7 @@ export type PipPhase =
   | "tool"
   | "writing"
   | "waiting_sessions"
+  | "stopping"
   | "waiting_user"
   | "compacting"
   | "retrying"
@@ -60,6 +61,7 @@ export interface PipStatusInput {
   lang: Lang;
   rows: readonly Row[];
   running: boolean;
+  stopping?: boolean;
   activity: PipActivityInput;
   runStartedAt?: number;
   pendingDialog?: { method: string; title?: string };
@@ -145,7 +147,7 @@ export function derivePipLiveStatus(input: PipStatusInput): PipLiveStatus {
   const zh = input.lang === "zh";
   const t = (en: string, cn: string) => (zh ? cn : en);
   const activeChildren = input.childSessions
-    .filter((s) => s.status === "working" || s.status === "blocked")
+    .filter((s) => s.status === "working" || s.status === "blocked" || s.starting === true || s.stopping === true)
     .map(toChildStatus);
   const turnRows = input.running ? activeTurnRows(input.rows) : [];
   const turnSteps = turnRows.filter((r): r is ProcessStep => r.kind === "thinking" || r.kind === "tool");
@@ -174,6 +176,17 @@ export function derivePipLiveStatus(input: PipStatusInput): PipLiveStatus {
     activeChildren,
     ...(input.engineLabel ? { engineLabel: input.engineLabel } : {}),
   };
+
+  // 0. Stop owns the surface while it is being enforced — even over a dialog or child wait.
+  if (input.stopping) {
+    return {
+      ...base,
+      phase: "stopping",
+      active: true,
+      headline: t("Stopping…", "正在停止…"),
+      ...(startedAt !== undefined ? { startedAt } : {}),
+    };
+  }
 
   // 1. Waiting on user confirmation or form answer.
   if (input.pendingDialog) {

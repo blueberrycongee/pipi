@@ -1,5 +1,4 @@
 import {
-  batch,
   Clipboard,
   cleanup,
   computed,
@@ -15,9 +14,8 @@ import {
   untracked,
   View,
 } from "nsh";
-import type { AnimatedValue, ContextMenuEvent, GestureResponderEvent, JSX, MouseEvent, PressEvent, ScrollRef, ViewRef } from "nsh";
+import type { ContextMenuEvent, JSX, MouseEvent, PressEvent } from "nsh";
 import { AlertDialog, Button as BaseButton, Collapsible } from "nsh/base";
-import { Haptics, isAvailable as hapticsAvailable } from "nsh/mobile";
 import { Menu, type MenuItem } from "nsh/desktop";
 import { SHEET_INSET, TITLE_BAR_HEIGHT, titleBarArea } from "../lib/layout";
 import { basename, tildePath } from "../lib/format";
@@ -52,6 +50,7 @@ import {
   daemonTreePlace,
   sidebarSessionParent,
   sidebarSessionDepth,
+  drivingPersonaOf,
   isChatFolder,
   isDaemonTaskSession,
   isDraftAhead,
@@ -63,10 +62,13 @@ import {
   leaveSettings,
   openWorkspace,
   pendingSession,
+  personaCoatOf,
+  personalAgentIds,
   placeLabel,
   projectCwdOf,
   removeDaemonSession,
   removeSession,
+  reorderPersonalAgents,
   savedSessions,
   sessionDisplayTitle,
   sessionsReady,
@@ -97,7 +99,7 @@ import {
   pickDocTab,
   saveDocAs,
 } from "../store/tabs";
-import { endSplitDrag, isPointInWorkspace, moveSplitDrag, openSplit, splitDrag, startSplitDrag, type SplitTarget } from "../store/split";
+import { openSplit, type SplitTarget } from "../store/split";
 import {
   docRankOverrides,
   isGroupCollapsed,
@@ -123,7 +125,26 @@ import { animateNextLayout, delayedFade, EASING, Presence, Reveal } from "../ui/
 import { FOCUS_RING, HOVER_REVEAL, PRESS, WALLPAPER_FROST } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { uiHeight, uiIconSize, uiRowHeight, uiType } from "../ui/typography";
+import { PersonaRunningAvatar } from "./PersonaAvatar";
 import { PipRow } from "./PipRow";
+import {
+  armMouseDrag,
+  clearRowDragPress,
+  configureSidebarDrag,
+  disarmMouseDrag,
+  DropRow,
+  endMouseDrag,
+  finishDrag,
+  hoverGroup,
+  pointerResting,
+  registerDropList,
+  registerSidebarDragScroll,
+  rowDrag,
+  sidebarDragMove,
+  sidebarDragScrolled,
+} from "./sidebar-drag";
+
+export { notifySidebarPointerMove, notifySidebarPointerUp } from "./sidebar-drag";
 
 /** A row inside an expanded workspace folder: a saved session. */
 type FolderItem = { id: string; session?: SessionSummary; child?: DaemonSession };
@@ -185,16 +206,6 @@ const activeDocId = computed(() => {
   return v.name === "doc" ? v.docId : undefined;
 });
 const ROW_PRESS = `${PRESS} ${FOCUS_RING} hover:bg-sidebar-accent group-hover:bg-sidebar-accent active:bg-sidebar-accent`;
-/**
- * The pointer rests while rows slide under it — a draft row opening or closing
- * shifts every row below as a session changes. A hover is the pointer's doing,
- * not the list's: until it moves again, the rows passing under it stay quiet
- * instead of lighting up one after the other (and one of them for good, beside
- * the row just opened).
- */
-const pointerResting = signal(false);
-/** A row's wrapper: `group` carries its hover looks, which a resting pointer does not earn. */
-const hoverGroup = () => (pointerResting() ? "relative" : "group relative");
 /** A pressable's own hover background, dropped the same way. */
 const calm = (classes: string) => (pointerResting() ? classes.replace(" hover:bg-sidebar-accent", "") : classes);
 /** A row's hover action is inert under a resting pointer too: never shown, it cannot be pressed blind. */
@@ -321,558 +332,9 @@ function animateSidebarList() {
   if (!isRunning()) animateNextLayout(220);
 }
 
-// ── Drag to reorder ─────────────────────────────────────────────────────────
-//
-// Three lists accept a drag: 工作区's project rows (list `"workspaces"`, row id
-// = folder path), each folder's session rows (`"ws:<cwd>"`, id = session path),
-// and 最近's root rows (`"recents"`, id = session path or `daemon:<id>`).
-//
-// A drag lifts the row under the pointer: it grows a little, throws a shadow and
-// rises above the list while the rows it passes flow to the slots it would
-// leave them in. Every row owns its slot offset as a native spring, retargeted
-// from wherever it is, so a reorder mid-flow bends into the next slot instead of
-// restarting; the lifted row follows the pointer with no spring at all (a
-// transform set on each move). Release commits the order at once and rebases
-// each row's offset by the slot the commit gives it, so the commit itself
-// cannot jump; the springs then land on the new layout (see `finishDrag`).
-//
-// Two input paths run the same machinery: a mouse press that travels past
-// `DRAG_ARM_DISTANCE`, or rests past `DRAG_HOLD_MS`, lifts the row (the
-// sidebar's container sees moves over every row), and a touch drag is claimed
-// sideways-first by the row's pan recognizer (`panActivation`), so a plain
-// vertical swipe stays the scroll view's.
-
-/** Payload carried when dragging a sidebar row horizontally into the workspace to split. */
-type SplitDragInfo = { target: SplitTarget; title: string; agentId?: string };
-/** Which list a draggable row belongs to and the id its order is kept under. */
-type DragSpec = { list: string; id: string; split?: SplitDragInfo };
-
-/** Points of travel before a held row becomes a drag. */
-const DRAG_ARM_DISTANCE = 6;
-/** How long a press stays still before it lifts the row (a mouse, or a touch that does not scroll). */
-const DRAG_HOLD_MS = 150;
-/** Sideways travel that lets a row claim a touch drag from the scroll view around it. */
-const DRAG_CLAIM_X = 12;
-/** How far past the sidebar's scroll viewport a drag may wander before it is called off. */
-const DRAG_ESCAPE_MARGIN = 96;
-/** How near the scroll viewport's edge a dragged row starts to scroll it, and how fast at the edge. */
-const DRAG_EDGE = 40;
-const DRAG_EDGE_SPEED = 200;
-/** How far apart two dropped rows' ranks stand; interpolations halve the gap between drops. */
-const RANK_STEP = 1000;
-
-/**
- * The lift and the drop, and the flow of the other rows. Written as React
- * Native's physical spring (mass 1): `damping = ratio × 2√(stiffness)` — the
- * brief's `{ stiffness: 300, damping: 0.7 }`, `{ 280, 0.75 }`, `{ 350, 0.8 }`.
- */
-const LIFT_SPRING = { stiffness: 300, damping: 24, mass: 1 } as const;
-const FLOW_SPRING = { stiffness: 280, damping: 25, mass: 1 } as const;
-const DROP_SPRING = { stiffness: 350, damping: 30, mass: 1 } as const;
-
-/** A row's place in the dragged list, in the scroll content's coordinates (scroll offsets cancel). */
-type DragFrame = { id: string; top: number; height: number };
-
-/** The drag in flight and where its drop would land (`before` a row's id; `null` = past the last). */
-const rowDrag = signal<DragSpec | null>(null);
-const dropTarget = signal<{ list: string; before: string | null } | null>(null);
-/** The rows measured when the drag lifted, and the slot offset each row takes for the current target. */
-const dragFrames = signal<DragFrame[]>([]);
-const dragShifts = signal<Record<string, number>>({});
-/** Targets kept through a drop's settle: the offsets are rebased on the commit, these finish the springs. */
-const settleState = signal<{ list: string; targets: Record<string, number> } | null>(null);
-/** The content top the lifted row takes if released now (`null`: the order would not change). */
-let dragDropTop: number | null = null;
-/** The insertion the current drop line shows (`dragTargetSet` says there is one). */
-let dragTargetSet = false;
-let dragTargetBefore: string | null = null;
-/** A drop's settle; a newer drag supersedes the callbacks of an older one. */
-let settleGeneration = 0;
-
-/** A left-button press on a draggable row, not yet moved far enough (or held long enough) to lift it. */
-let mouseArm: { spec: DragSpec; x: number; y: number } | null = null;
-let holdTimer: ReturnType<typeof setTimeout> | undefined;
-/** The drag's input path: the pointer that lifted it, or the row's pan after a touch claimed it. */
-let dragVia: "pointer" | "pan" = "pointer";
-/** A finger is down on a row, so its press-up is a pan cancellation rather than a release. */
-let touchHeld = false;
-let dragStarting = false;
-/** The pointer (page Y), where it lifted, and the scroll offset it lifted at. */
-let lastPointerY = Number.NaN;
-let dragStartPointerY = Number.NaN;
-let dragStartScrollY = 0;
-/** The scroll viewport (page coordinates) and the dragged list's box (content coordinates). */
-let dragViewport: { top: number; bottom: number } | null = null;
-let dragViewportTop = 0;
-let dragViewportHeight = 0;
-let dragListBounds: { top: number; bottom: number } | null = null;
-/** The scroll's offset, and the furthest it needs to go for this list (content coordinates). */
-let dragScrollY = 0;
-let dragScrollMax = 0;
-
-/** Each droppable list's rows (`list` → row `id` → ref), for hit-testing a drag's pointer. */
-const dropRows = new Map<string, Map<string, ViewRef>>();
-/** Each droppable list's container ref. */
-const dropLists = new Map<string, ViewRef>();
-/** The sidebar's one scroll view: the drag's edge scroll asks it. */
-let sidebarScroll: ScrollRef | null = null;
-
-/** One row's animated channels: its slot offset, the lifted row's follow, and its lift (grow, fade, plate). */
-type RowAnim = {
-  list: string;
-  id: string;
-  shift: AnimatedValue;
-  dragY: AnimatedValue;
-  lift: AnimatedValue;
-  setLifted: (lifted: boolean) => void;
-  shiftTarget: number;
-  shiftRun: Promise<{ finished: boolean }>;
-  liftTarget: number;
-  liftRun: Promise<{ finished: boolean }>;
-};
-
-const rowAnims = new Map<string, RowAnim>();
-const animKey = (list: string, id: string) => `${list}\n${id}`;
-
-function springTo(value: AnimatedValue, to: number, spring: { stiffness: number; damping: number; mass: number }) {
-  if (reduceMotion()) {
-    value.set(to);
-    return Promise.resolve({ finished: true });
-  }
-  return value.spring(to, spring);
-}
-
-function rowSpring(row: RowAnim, target: number) {
-  if (row.shiftTarget === target) return row.shiftRun;
-  row.shiftTarget = target;
-  row.shiftRun = springTo(row.shift, target, FLOW_SPRING);
-  return row.shiftRun;
-}
-
-function rowLift(row: RowAnim, target: number) {
-  if (row.liftTarget === target) return row.liftRun;
-  row.liftTarget = target;
-  row.liftRun = springTo(row.lift, target, target ? LIFT_SPRING : DROP_SPRING);
-  return row.liftRun;
-}
-
-/** Folds offsets a previous drop left (or a settle still finishing) into their values, at rest. */
-function normalizeRow(row: RowAnim) {
-  void row.shift.stop();
-  void row.dragY.stop();
-  row.shift.flattenOffset();
-  row.dragY.flattenOffset();
-  row.shiftTarget = 0;
-  row.shiftRun = springTo(row.shift, 0, FLOW_SPRING);
-}
-
-function registerRowAnim(row: RowAnim) {
-  rowAnims.set(animKey(row.list, row.id), row);
-}
-
-function unregisterRowAnim(list: string, id: string) {
-  rowAnims.delete(animKey(list, id));
-}
-
-function registerDropRow(list: string, id: string, ref: ViewRef | null) {
-  if (ref) {
-    let rows = dropRows.get(list);
-    if (!rows) dropRows.set(list, (rows = new Map()));
-    rows.set(id, ref);
-    return;
-  }
-  const rows = dropRows.get(list);
-  if (rows) {
-    rows.delete(id);
-    if (!rows.size) dropRows.delete(list);
-  }
-}
-
-function registerDropList(list: string, ref: ViewRef | null) {
-  if (ref) dropLists.set(list, ref);
-  else dropLists.delete(list);
-}
-
-/** A press went down on a draggable row; a still press lifts it after `DRAG_HOLD_MS`. */
-function armMouseDrag(spec: DragSpec, y = Number.NaN, x = Number.NaN) {
-  if (Number.isFinite(y)) lastPointerY = y;
-  if (mouseArm && mouseArm.spec.list === spec.list && mouseArm.spec.id === spec.id) {
-    if (!Number.isFinite(mouseArm.y) && Number.isFinite(y)) mouseArm.y = y;
-    if (!Number.isFinite(mouseArm.x) && Number.isFinite(x)) mouseArm.x = x;
-    return;
-  }
-  disarmMouseDrag();
-  mouseArm = { spec, x, y };
-  if (spec.list === "__split__") return;
-  holdTimer = setTimeout(() => {
-    holdTimer = undefined;
-    const arm = mouseArm;
-    if (!arm || rowDrag() || dragStarting) return;
-    void beginDrag(arm.spec, "pointer");
-  }, DRAG_HOLD_MS);
-}
-
-function disarmMouseDrag() {
-  if (holdTimer !== undefined) clearTimeout(holdTimer);
-  holdTimer = undefined;
-  mouseArm = null;
-}
-
-/** Hands an active or armed sidebar row drag off to the workspace's split drop overlay. */
-function handoffSidebarToSplit(split: SplitDragInfo, x: number, y: number) {
-  disarmMouseDrag();
-  if (rowDrag()) finishDrag(false);
-  startSplitDrag(
-    {
-      source: "sidebar",
-      target: split.target,
-      title: split.title,
-      agentId: split.agentId,
-      x,
-      y,
-    },
-    () => pointerResting.set(false),
-  );
-}
-
-/** Called from `Shell`'s window-level mouse move so dragging a sidebar row into the workspace hands off cleanly. */
-export function notifySidebarPointerMove(x: number, y: number, pressed: boolean) {
-  if (splitDrag()) return;
-  if (!pressed) {
-    if (rowDrag() && dragVia === "pointer") finishDrag(true);
-    else if (!rowDrag()) disarmMouseDrag();
-    return;
-  }
-  const active = rowDrag();
-  if (active && dragVia === "pointer") {
-    if (active.split && isPointInWorkspace(x, y)) {
-      handoffSidebarToSplit(active.split, x, y);
-    }
-    return;
-  }
-  const arm = mouseArm;
-  if (arm?.spec.split && isPointInWorkspace(x, y)) {
-    handoffSidebarToSplit(arm.spec.split, x, y);
-  }
-}
-
-/** Called from `Shell`'s window-level mouse up so a sidebar drag released outside the sidebar never lingers. */
-export function notifySidebarPointerUp() {
-  if (splitDrag()) {
-    disarmMouseDrag();
-    return;
-  }
-  endMouseDrag();
-}
-
-/** Measures the list once and lifts the row; a release before the measure lands is dropped. */
-async function beginDrag(spec: DragSpec, via: "pointer" | "pan") {
-  if (rowDrag() || dragStarting) return;
-  dragStarting = true;
-  dragVia = via;
-  const armY = mouseArm?.y ?? Number.NaN;
-  disarmMouseDrag();
-  settleGeneration++;
-  settleState.set(null);
-  for (const row of rowAnims.values()) if (row.list === spec.list) normalizeRow(row);
-  dragShifts.set({});
-  dragFrames.set([]);
-  dragTargetSet = false;
-  dragDropTop = null;
-  dropTarget.set(null);
-  rowDrag.set(spec);
-  pointerResting.set(true);
-  if (hapticsAvailable) Haptics.impact("medium");
-  const rows = [...(dropRows.get(spec.list) ?? [])];
-  const [listBox, viewBox, ...measured] = await Promise.all([
-    dropLists.get(spec.list)?.measure().catch(() => null),
-    sidebarScroll?.measure().catch(() => null),
-    ...rows.map(async ([id, ref]) => {
-      const m = await ref.measure().catch(() => null);
-      return m ? { id, pageTop: m.pagePosition.y, height: m.bounds.size.height } : null;
-    }),
-  ]);
-  dragStarting = false;
-  const d = rowDrag();
-  if (d?.list !== spec.list || d.id !== spec.id) return;
-  dragViewportTop = viewBox ? viewBox.pagePosition.y : 0;
-  dragViewportHeight = viewBox ? viewBox.bounds.size.height : 0;
-  dragViewport = viewBox ? { top: viewBox.pagePosition.y, bottom: viewBox.pagePosition.y + viewBox.bounds.size.height } : null;
-  dragStartScrollY = dragScrollY;
-  const frame = measured.find((m): m is { id: string; pageTop: number; height: number } => m !== null && m.id === spec.id);
-  const frames = measured
-    .filter((m): m is { id: string; pageTop: number; height: number } => m !== null)
-    .map((m) => ({ id: m.id, top: m.pageTop - dragViewportTop + dragStartScrollY, height: m.height }))
-    .sort((a, b) => a.top - b.top);
-  if (!frame || !frames.some((f) => f.id === spec.id)) {
-    finishDrag(false);
-    return;
-  }
-  dragFrames.set(frames);
-  dragListBounds = listBox
-    ? {
-        top: listBox.pagePosition.y - dragViewportTop + dragStartScrollY,
-        bottom: listBox.pagePosition.y + listBox.bounds.size.height - dragViewportTop + dragStartScrollY,
-      }
-    : null;
-  // Edge scrolling stops once the list's last row reaches the bottom: there is
-  // nothing more of this list to reveal past it.
-  const last = frames[frames.length - 1];
-  dragScrollMax = Math.max(0, last.top + last.height + 24 - dragViewportHeight);
-  dragStartPointerY = Number.isFinite(lastPointerY)
-    ? lastPointerY
-    : Number.isFinite(armY)
-      ? armY
-      : frame.pageTop + frame.height / 2;
-  syncDragPosition();
-  updateDragTarget(dragStartPointerY);
-  startEdgeScroll();
-}
-
-/** The lifted row follows the pointer: its own move plus the content scrolled under it. */
-function syncDragPosition() {
-  const d = rowDrag();
-  if (!d || !Number.isFinite(lastPointerY) || !Number.isFinite(dragStartPointerY)) return;
-  const row = rowAnims.get(animKey(d.list, d.id));
-  if (!row) return;
-  row.dragY.set(lastPointerY - dragStartPointerY + (dragScrollY - dragStartScrollY));
-}
-
-/** Where `pageY` would drop the row: the midpoint of each measured row cuts it in two. */
-function updateDragTarget(pageY: number) {
-  const d = rowDrag();
-  const frames = dragFrames();
-  if (!d || !frames.length || !Number.isFinite(pageY)) return;
-  const contentY = pageY - dragViewportTop + dragScrollY;
-  if (
-    dragListBounds &&
-    (contentY < dragListBounds.top - DRAG_ARM_DISTANCE || contentY > dragListBounds.bottom + DRAG_ARM_DISTANCE)
-  )
-    return;
-  const others = frames.filter((f) => f.id !== d.id);
-  let insertion = others.length;
-  for (let i = 0; i < others.length; i++) {
-    if (contentY < others[i].top + others[i].height / 2) {
-      insertion = i;
-      break;
-    }
-  }
-  const before = others[insertion]?.id ?? null;
-  if (dragTargetSet && dragTargetBefore === before) return;
-  const order = others.map((f) => f.id);
-  order.splice(insertion, 0, d.id);
-  const current = frames.map((f) => f.id);
-  if (order.every((id, i) => id === current[i])) {
-    dragTargetSet = false;
-    dragTargetBefore = null;
-    dragDropTop = null;
-    dragShifts.set({});
-    dropTarget.set(null);
-    return;
-  }
-  // Lay the new order on the slots the list has now: each slot keeps the gap
-  // that follows it in the real layout, so rows of different heights land
-  // without overlapping (a project section's `pt-1` belongs to its position).
-  const heightOf = new Map(frames.map((f) => [f.id, f.height]));
-  const tops = new Map<string, number>();
-  let top = frames[0].top;
-  for (let p = 0; p < order.length; p++) {
-    const id = order[p];
-    tops.set(id, top);
-    const gap = frames[p + 1] ? Math.max(0, frames[p + 1].top - (frames[p].top + frames[p].height)) : 0;
-    top += (heightOf.get(id) ?? frames[p].height) + gap;
-  }
-  dragTargetSet = true;
-  dragTargetBefore = before;
-  dragDropTop = tops.get(d.id) ?? null;
-  const shifts: Record<string, number> = {};
-  for (const f of others) shifts[f.id] = (tops.get(f.id) ?? f.top) - f.top;
-  dragShifts.set(shifts);
-  dropTarget.set({ list: d.list, before });
-}
-
-/**
- * Ends the drag: a committed drop applies the order the drop line last showed.
- * Every row is rebased by the slot the commit gives it before the order lands,
- * so the natural layout jumps under offsets that cancel it; the springs finish
- * toward the targets the drag had them at, then fold the offsets away in place.
- */
-function finishDrag(commit: boolean) {
-  const d = untracked(rowDrag);
-  const target = untracked(dropTarget);
-  const frames = untracked(dragFrames);
-  const shifts = untracked(dragShifts);
-  const targetTop = dragDropTop;
-  stopEdgeScroll();
-  if (!d) {
-    batch(() => {
-      settleState.set(null);
-      dragFrames.set([]);
-      dragShifts.set({});
-      dragTargetSet = false;
-      dragDropTop = null;
-      dropTarget.set(null);
-    });
-    disarmMouseDrag();
-    return;
-  }
-  const gen = ++settleGeneration;
-  let ids: string[] | null = null;
-  let delta = 0;
-  const dragged = rowAnims.get(animKey(d.list, d.id));
-  const draggedFrame = frames.find((f) => f.id === d.id);
-  if (commit && target?.list === d.list && targetTop !== null && dragged && draggedFrame) {
-    const others = frames.filter((f) => f.id !== d.id).map((f) => f.id);
-    const at = target.before === null ? others.length : others.indexOf(target.before);
-    if (at >= 0) {
-      ids = [...others];
-      ids.splice(at, 0, d.id);
-      delta = targetTop - draggedFrame.top;
-      const current = orderedIds(d.list);
-      if (ids.length === current.length && ids.every((id, i) => id === current[i])) ids = null;
-    }
-  }
-  if (ids && dragged) {
-    for (const f of frames) {
-      const row = rowAnims.get(animKey(d.list, f.id));
-      if (!row) continue;
-      if (f.id === d.id) row.dragY.setOffset(-delta);
-      else row.shift.setOffset(-(shifts[f.id] ?? 0));
-    }
-    const settle = { list: d.list, targets: { ...shifts } };
-    batch(() => {
-      settleState.set(settle);
-      dragFrames.set([]);
-      dragShifts.set({});
-      dragTargetSet = false;
-      dragTargetBefore = null;
-      dragDropTop = null;
-      dropTarget.set(null);
-      writeOrder(d.list, d.id, ids!);
-      rowDrag.set(null);
-    });
-    finishLift(dragged, delta, gen);
-    const jobs: Promise<unknown>[] = [];
-    for (const f of frames) {
-      if (f.id === d.id) continue;
-      const row = rowAnims.get(animKey(d.list, f.id));
-      if (!row) continue;
-      jobs.push(
-        rowSpring(row, shifts[f.id] ?? 0).then(() => {
-          if (gen !== settleGeneration) return;
-          row.shift.flattenOffset();
-          row.shiftTarget = 0;
-        }),
-      );
-    }
-    void Promise.all(jobs).then(() => {
-      if (gen !== settleGeneration) return;
-      settleState.set(null);
-    });
-    return;
-  }
-  // A cancelled drag, or a drop that changes nothing: every row flows home.
-  const homeTargets: Record<string, number> = {};
-  for (const f of frames) if (f.id !== d.id) homeTargets[f.id] = 0;
-  batch(() => {
-    settleState.set(frames.some((f) => f.id !== d.id) ? { list: d.list, targets: homeTargets } : null);
-    dragFrames.set([]);
-    dragShifts.set({});
-    dragTargetSet = false;
-    dragTargetBefore = null;
-    dragDropTop = null;
-    dropTarget.set(null);
-    rowDrag.set(null);
-  });
-  if (dragged) finishLift(dragged, 0, gen);
-  const homeJobs: Promise<unknown>[] = [];
-  for (const f of frames) {
-    if (f.id === d.id) continue;
-    const row = rowAnims.get(animKey(d.list, f.id));
-    if (!row) continue;
-    homeJobs.push(
-      rowSpring(row, 0).then(() => {
-        if (gen !== settleGeneration) return;
-        row.shift.flattenOffset();
-        row.shiftTarget = 0;
-      }),
-    );
-  }
-  if (homeJobs.length) {
-    void Promise.all(homeJobs).then(() => {
-      if (gen !== settleGeneration) return;
-      settleState.set(null);
-    });
-  }
-}
-
-/** Lands the lifted row: the drop's spring and the lift's fade, then its offsets fold away in place. */
-function finishLift(row: RowAnim, delta: number, gen: number) {
-  const liftDone = rowLift(row, 0);
-  if (reduceMotion()) {
-    row.dragY.setOffset(0);
-    row.dragY.set(0);
-    void liftDone.then(() => {
-      if (gen === settleGeneration) row.setLifted(false);
-    });
-    return;
-  }
-  void Promise.all([row.dragY.spring(delta, DROP_SPRING), liftDone]).then(() => {
-    if (gen !== settleGeneration) return;
-    row.dragY.flattenOffset();
-    row.setLifted(false);
-  });
-}
-
-/** A mouse release anywhere in the sidebar ends a pointer drag (or disarms one that never lifted). */
-function endMouseDrag() {
-  // A touch's press-up is the pan telling the row it took the gesture, not the finger letting go.
-  if (touchHeld) return;
-  if (rowDrag() && dragVia === "pointer") finishDrag(true);
-  else if (!rowDrag()) disarmMouseDrag();
-}
-
-/** A mouse move over the sidebar tree: arms a held row past the threshold, then tracks the drop. */
-function sidebarDragMove(e: MouseEvent) {
-  lastPointerY = e.pagePosition.y;
-  if (splitDrag()) return;
-  if (e.pressedButton === "left") {
-    const arm = mouseArm;
-    if (!rowDrag() && arm) {
-      if (arm.spec.split && isPointInWorkspace(e.pagePosition.x, e.pagePosition.y)) {
-        handoffSidebarToSplit(arm.spec.split, e.pagePosition.x, e.pagePosition.y);
-        return;
-      }
-      if (arm.spec.list !== "__split__") {
-        if (!Number.isFinite(arm.y)) arm.y = e.pagePosition.y;
-        else if (Math.abs(e.pagePosition.y - arm.y) > DRAG_ARM_DISTANCE) void beginDrag(arm.spec, "pointer");
-      }
-    }
-    if (rowDrag() && dragVia === "pointer") {
-      if (rowDrag()?.split && isPointInWorkspace(e.pagePosition.x, e.pagePosition.y)) {
-        handoffSidebarToSplit(rowDrag()!.split!, e.pagePosition.x, e.pagePosition.y);
-        return;
-      }
-      if (
-        dragViewport &&
-        (lastPointerY < dragViewport.top - DRAG_ESCAPE_MARGIN || lastPointerY > dragViewport.bottom + DRAG_ESCAPE_MARGIN)
-      ) {
-        finishDrag(false);
-        return;
-      }
-      syncDragPosition();
-      updateDragTarget(lastPointerY);
-      startEdgeScroll();
-    }
-  } else if (e.pressedButton === null) {
-    // The button let go where no release was heard (a drag released off window).
-    if (rowDrag() && dragVia === "pointer") finishDrag(true);
-    else if (!rowDrag()) disarmMouseDrag();
-  }
-}
-
 /** The row ids of `list` in display order — what a drop writes back. */
 function orderedIds(list: string): string[] {
+  if (list === "personas") return personalAgentIds();
   if (list === "workspaces") return [...projects()];
   if (list === "recents") {
     return recents()
@@ -908,6 +370,9 @@ function standingOfId(list: string, id: string): number {
   return ranks[id] ?? sessionsOf(cwd).find((s) => s.path === id)?.modified ?? 0;
 }
 
+/** How far apart two dropped rows' ranks stand; interpolations halve the gap between drops. */
+const RANK_STEP = 1000;
+
 /** Where a dropped row lands between its new neighbors; `moved`'s rank is the only write unless stands collide. */
 function nextRanks(ordered: string[], moved: string, list: string, ranks: Record<string, number>): Record<string, number> {
   const i = ordered.indexOf(moved);
@@ -933,7 +398,9 @@ function nextRanks(ordered: string[], moved: string, list: string, ranks: Record
 }
 
 function writeOrder(list: string, moved: string, ordered: string[]) {
-  if (list === "workspaces") {
+  if (list === "personas") {
+    reorderPersonalAgents(ordered);
+  } else if (list === "workspaces") {
     reorderWorkspaces(ordered);
   } else if (list === "recents") {
     setRecentRankOverrides(nextRanks(ordered, moved, list, recentRankOverrides()));
@@ -949,221 +416,7 @@ function writeOrder(list: string, moved: string, ordered: string[]) {
   }
 }
 
-/** One edge-scroll frame; stops when the pointer leaves the edges or the list has no more to show. */
-let edgeFrame: number | undefined;
-let edgeAt = 0;
-
-function stopEdgeScroll() {
-  cancelAnimationFrame(edgeFrame);
-  edgeFrame = undefined;
-  edgeAt = 0;
-}
-
-function startEdgeScroll() {
-  if (edgeFrame !== undefined || !rowDrag()) return;
-  edgeAt = 0;
-  edgeFrame = requestAnimationFrame(edgeTick);
-}
-
-function edgeTick() {
-  edgeFrame = undefined;
-  if (!rowDrag() || !dragViewport || !Number.isFinite(lastPointerY) || dragViewportHeight <= 0) return;
-  const fromTop = lastPointerY - dragViewport.top;
-  const fromBottom = dragViewport.bottom - lastPointerY;
-  const closeness = (distance: number) => Math.min(1, Math.max(0, (DRAG_EDGE - distance) / DRAG_EDGE));
-  let speed = 0;
-  if (fromTop < DRAG_EDGE) speed = -DRAG_EDGE_SPEED * closeness(Math.max(0, fromTop));
-  else if (fromBottom < DRAG_EDGE) speed = DRAG_EDGE_SPEED * closeness(Math.max(0, fromBottom));
-  if (!speed) {
-    edgeAt = 0;
-    return;
-  }
-  const now = Date.now();
-  const dt = edgeAt ? Math.min(64, now - edgeAt) : 16;
-  edgeAt = now;
-  const max = Math.max(dragScrollY, dragScrollMax);
-  const next = Math.min(max, Math.max(0, dragScrollY + (speed * dt) / 1000));
-  if (Math.abs(next - dragScrollY) < 0.25) return;
-  dragScrollY = next;
-  sidebarScroll?.scrollTo({ y: next, animated: false });
-  syncDragPosition();
-  updateDragTarget(lastPointerY);
-  edgeFrame = requestAnimationFrame(edgeTick);
-}
-
-/**
- * A sidebar row the user can drag into a new place: a `View` wrapper that
- * registers its box for hit-testing, arms a mouse drag on press (touch drags
- * are claimed sideways-first by `panActivation`, so vertical swipes stay the
- * scroll view's), follows the pointer once lifted, and draws the drop line
- * where it would land. `list`/`id` match `orderedIds`' view of the row.
- */
-function DropRow(props: {
-  list: string;
-  id: string;
-  split?: () => SplitDragInfo;
-  onContextMenu?: (e: ContextMenuEvent) => void;
-  children?: JSX.Element;
-}) {
-  const spec = (): DragSpec => ({ list: props.list, id: props.id, ...(props.split ? { split: props.split() } : {}) });
-  const dragging = () => rowDrag()?.list === props.list && rowDrag()?.id === props.id;
-  const lineAbove = () => dropTarget()?.list === props.list && dropTarget()?.before === props.id;
-  const lineBelow = () => {
-    const t = dropTarget();
-    if (t?.list !== props.list || t.before !== null) return false;
-    const ids = orderedIds(props.list).filter((id) => id !== rowDrag()?.id);
-    return ids[ids.length - 1] === props.id;
-  };
-  const shift = createAnimatedValue(0);
-  const dragY = createAnimatedValue(0);
-  const lift = createAnimatedValue(0);
-  const lifted = signal(false);
-  const row: RowAnim = {
-    list: props.list,
-    id: props.id,
-    shift,
-    dragY,
-    lift,
-    setLifted: (on) => lifted.set(on),
-    shiftTarget: 0,
-    shiftRun: Promise.resolve({ finished: true }),
-    liftTarget: 0,
-    liftRun: Promise.resolve({ finished: true }),
-  };
-  registerRowAnim(row);
-  cleanup(() => {
-    unregisterRowAnim(props.list, props.id);
-    void shift.stop();
-    void dragY.stop();
-    void lift.stop();
-  });
-  const liftScale = lift.interpolate({ inputRange: [0, 1], outputRange: [1, 1.03] });
-  const liftOpacity = lift.interpolate({ inputRange: [0, 1], outputRange: [1, 0.95] });
-  /** Whether this row has anything moving: the drag's list, a drop settling, or its own flight home. */
-  const live = () => rowDrag()?.list === props.list || settleState()?.list === props.list || lifted();
-  const liveStyle = () => {
-    if (!live()) return undefined;
-    return {
-      zIndex: lifted() ? 30 : undefined,
-      transform: [{ translateY: shift }, { translateY: dragY }, { scale: liftScale }],
-      opacity: liftOpacity,
-    };
-  };
-  const targetShift = () => {
-    const settle = settleState();
-    if (settle?.list === props.list) {
-      const at = settle.targets[props.id];
-      if (at !== undefined) return at;
-    }
-    return dragShifts()[props.id] ?? 0;
-  };
-  effect(() => {
-    const target = targetShift();
-    untracked(() => void rowSpring(row, target));
-  });
-  effect(() => {
-    const on = dragging();
-    untracked(() => {
-      if (on) {
-        lifted.set(true);
-        void rowLift(row, 1);
-      } else if (lifted()) {
-        void rowLift(row, 0);
-      }
-    });
-  });
-  // The row follows the finger once its pan claims the gesture (sideways first:
-  // `panActivation` keeps a vertical swipe the scroll view's), then lands where
-  // the drop puts it.
-  const panX = createAnimatedValue(0);
-  const panY = createAnimatedValue(0);
-  let panActive = false;
-  return (
-    <View
-      ref={(ref) => registerDropRow(props.list, props.id, ref)}
-      class={hoverGroup()}
-      style={liveStyle()}
-      onContextMenu={props.onContextMenu}
-      onPressDown={(e) => armMouseDrag(spec(), e.pagePosition.y, e.pagePosition.x)}
-      onPressUp={endMouseDrag}
-      pan={{ x: panX, y: panY }}
-      panActivation={{ activeOffsetX: DRAG_CLAIM_X, failOffsetY: DRAG_CLAIM_X }}
-      onPanStart={() => {
-        panActive = true;
-        if (splitDrag()) return;
-        if (rowDrag()?.list === props.list && rowDrag()?.id === props.id) dragVia = "pan";
-        else void beginDrag(spec(), "pan");
-        startEdgeScroll();
-      }}
-      onPanEnd={(e) => {
-        panActive = false;
-        panX.set(0);
-        panY.set(0);
-        if (splitDrag()) {
-          endSplitDrag(!e.cancelled);
-          return;
-        }
-        if (rowDrag()?.list === props.list && rowDrag()?.id === props.id) finishDrag(!e.cancelled);
-      }}
-      onTouchStart={(e: GestureResponderEvent) => {
-        touchHeld = true;
-        lastPointerY = e.pageY;
-      }}
-      onTouchMove={(e: GestureResponderEvent) => {
-        lastPointerY = e.pageY;
-        if (splitDrag()) {
-          moveSplitDrag(e.pageX, e.pageY);
-          return;
-        }
-        const splitInfo = props.split?.();
-        if (splitInfo && isPointInWorkspace(e.pageX, e.pageY)) {
-          handoffSidebarToSplit(splitInfo, e.pageX, e.pageY);
-          return;
-        }
-        const d = rowDrag();
-        if (!d || d.list !== props.list || d.id !== props.id) return;
-        if (panActive) dragVia = "pan";
-        syncDragPosition();
-        updateDragTarget(e.pageY);
-        startEdgeScroll();
-      }}
-      onTouchEnd={() => {
-        touchHeld = false;
-        if (splitDrag()) {
-          endSplitDrag(true);
-          return;
-        }
-        if (!panActive && rowDrag()?.list === props.list && rowDrag()?.id === props.id) finishDrag(true);
-        else if (!rowDrag()) disarmMouseDrag();
-      }}
-      onTouchCancel={() => {
-        touchHeld = false;
-        if (splitDrag()) {
-          endSplitDrag(false);
-          return;
-        }
-        if (!panActive && rowDrag()?.list === props.list && rowDrag()?.id === props.id) finishDrag(false);
-        else if (!rowDrag()) disarmMouseDrag();
-      }}
-    >
-      {/* The lifted row's own surface: its shadow rides in with the lift, under the row. */}
-      <If when={live()}>
-        <View
-          testID={dragging() ? "sidebar-drag-lift" : undefined}
-          class="pointer-events-none absolute inset-0 rounded-md corner-squircle bg-sidebar-accent shadow-raised"
-          style={{ opacity: lift }}
-        />
-      </If>
-      {props.children}
-      <If when={lineAbove()}>
-        <View testID="sidebar-drop-line" class="pointer-events-none absolute -top-px left-2 right-2 h-0.5 rounded-full bg-brand" />
-      </If>
-      <If when={lineBelow()}>
-        <View testID="sidebar-drop-line" class="pointer-events-none absolute -bottom-px left-2 right-2 h-0.5 rounded-full bg-brand" />
-      </If>
-    </View>
-  );
-}
+configureSidebarDrag({ orderedIds, writeOrder });
 
 /**
  * Where each session stands in 最近: its last activity as of the first time
@@ -1416,30 +669,36 @@ function engineOf(id: string | undefined) {
 /**
  * A folded project is one aggregate mark. Pip is reserved for the unambiguous
  * case — every hidden run inside is persona-driven; any user-started run makes
- * the aggregate neutral rather than borrowing Pip's identity.
+ * the aggregate neutral rather than borrowing a persona's identity. One driving
+ * persona owns the mark as itself; two or more fall back to the generic Pip.
  */
-function projectMarkIsPersonaOnly(
+function projectRunningMark(
   cwd: string,
   rows: readonly SessionSummary[],
   hiddenSession: (path: string | undefined) => boolean,
   hiddenDaemon: (session: DaemonSession) => boolean,
   activeHidden: boolean,
-): boolean {
-  let persona = false;
+): { personaDriven: boolean; persona?: DaemonSession } {
   let user = false;
-  const mark = (driven: boolean) => {
-    if (driven) persona = true;
-    else user = true;
+  const owners: DaemonSession[] = [];
+  const mark = (session: DaemonSession | undefined) => {
+    const owner = drivingPersonaOf(session);
+    if (!owner) {
+      user = true;
+      return;
+    }
+    const key = owner.personaId ?? owner.id;
+    if (!owners.some((known) => (known.personaId ?? known.id) === key)) owners.push(owner);
   };
   for (const row of rows) {
-    if (isSessionRunning(row.path) && hiddenSession(row.path)) mark(isPersonaDrivenSession(daemonSessionByFile(row.path)));
+    if (isSessionRunning(row.path) && hiddenSession(row.path)) mark(daemonSessionByFile(row.path));
   }
   for (const ds of daemonSessions()) {
     if (projectCwdOf(ds.cwd, ds) !== cwd || (ds.status !== "working" && ds.status !== "blocked") || !hiddenDaemon(ds)) continue;
-    mark(isPersonaDrivenSession(ds));
+    mark(ds);
   }
-  if (activeHidden && isRunning()) mark(isPersonaDrivenSession(currentDaemonSession()));
-  return persona && !user;
+  if (activeHidden && isRunning()) mark(currentDaemonSession());
+  return { personaDriven: owners.length > 0 && !user, persona: owners.length === 1 && !user ? owners[0] : undefined };
 }
 
 async function confirmDelete(session: SessionSummary, cwd: string) {
@@ -1701,14 +960,14 @@ function ProjectRow(props: { cwd: string; first: boolean; allProjects: readonly 
     daemonSessions().some(
       (ds) =>
         projectCwdOf(ds.cwd, ds) === props.cwd &&
-        (ds.status === "working" || ds.status === "blocked") &&
+        (ds.status === "working" || ds.status === "blocked" || ds.starting === true || ds.stopping === true) &&
         !daemonShownInRecents(ds),
     );
   const collapsedRunning = computed(
     () => collapsed() && (hiddenRunningInside() || (active() && isRunning() && !activeShownInRecents())),
   );
-  const collapsedPersonaDriven = computed(() =>
-    projectMarkIsPersonaOnly(
+  const collapsedRunningMark = computed(() =>
+    projectRunningMark(
       props.cwd,
       sessions(),
       (path) => !shownInRecents(path),
@@ -1810,7 +1069,7 @@ function ProjectRow(props: { cwd: string; first: boolean; allProjects: readonly 
             accessibilityLabel={tr("Running in the background", "后台运行中")}
             class="absolute inset-0 items-center justify-center"
           >
-            <RunningCue personaDriven={collapsedPersonaDriven()} />
+            <RunningCue personaDriven={collapsedRunningMark().personaDriven} persona={() => collapsedRunningMark().persona} />
           </Presence>
           <Presence
             show={collapsedUnread()}
@@ -1865,14 +1124,14 @@ function ChatWorkspaceRow(props: { first: boolean }) {
     daemonSessions().some(
       (ds) =>
         projectCwdOf(ds.cwd, ds) === cwd() &&
-        (ds.status === "working" || ds.status === "blocked") &&
+        (ds.status === "working" || ds.status === "blocked" || ds.starting === true || ds.stopping === true) &&
         !daemonShownInRecents(ds),
     );
   const collapsedRunning = computed(
     () => collapsed() && (hiddenRunningInside() || (active() && isRunning() && !activeShownInRecents())),
   );
-  const collapsedPersonaDriven = computed(() =>
-    projectMarkIsPersonaOnly(
+  const collapsedRunningMark = computed(() =>
+    projectRunningMark(
       cwd(),
       sessions(),
       (path) => !shownInRecents(path),
@@ -1983,7 +1242,7 @@ function ChatWorkspaceRow(props: { first: boolean }) {
             accessibilityLabel={tr("Running in the background", "后台运行中")}
             class="absolute inset-0 items-center justify-center"
           >
-            <RunningCue personaDriven={collapsedPersonaDriven()} />
+            <RunningCue personaDriven={collapsedRunningMark().personaDriven} persona={() => collapsedRunningMark().persona} />
           </Presence>
           <Presence
             show={collapsedUnread()}
@@ -2042,12 +1301,22 @@ function FadeIn(props: { children: JSX.Element }) {
   return <View style={{ opacity: delayedFade() }}>{props.children}</View>;
 }
 
-/** The running mark: Pip where a personal agent drives the work, the neutral dot-matrix loader where the user started it. */
-function RunningCue(props: { personaDriven: boolean; size?: number }) {
+/** The running mark: the driving persona where one owns the work, the neutral dot-matrix loader where the user started it. */
+function RunningCue(props: { personaDriven: boolean; persona?: () => DaemonSession | undefined; size?: number }) {
   const size = props.size ?? 16;
+  const persona = () => props.persona?.();
   return props.personaDriven ? (
     <View testID="sidebar-running-pip" class="items-center justify-center">
-      <Pip size={size} mood="work" />
+      <If when={persona()} else={<Pip size={size} mood="work" />}>
+        {(owner) => (
+          <PersonaRunningAvatar
+            avatar={() => owner().avatar}
+            coat={() => personaCoatOf(owner())}
+            size={size}
+            testID={`sidebar-running-persona-${owner().personaId ?? "default"}`}
+          />
+        )}
+      </If>
     </View>
   ) : (
     <View testID="sidebar-running-spinner" class="items-center justify-center">
@@ -2082,7 +1351,7 @@ function DraftSessionRow(props: { cwd: string; group: GroupId; indent?: boolean 
   const resolvedCwd = computed(() => props.cwd || activeProjectPath());
   const active = computed(() => Boolean(resolvedCwd()) && resolvedCwd() === activeProjectPath() && isDraftSession());
   const primary = computed(() => active() && ownsDraftSession(props.group, resolvedCwd()));
-  const running = computed(() => active() && (isRunning() || openDaemon()?.status === "working" || openDaemon()?.status === "blocked"));
+  const running = computed(() => active() && (isRunning() || openDaemon()?.status === "working" || openDaemon()?.status === "blocked" || openDaemon()?.starting === true || openDaemon()?.stopping === true));
   const selected = computed(() => primary() && activeViewName() === "chat");
   const shownTitle = signal(untracked(() => (isDraftSession() ? currentTitle() : tr("New session", "新会话"))));
   const shownAgentId = signal(untracked(activeAgentId));
@@ -2142,10 +1411,20 @@ function SessionRow(props: { session: SessionSummary; cwd: string; group: GroupI
   );
   const owns = computed(() => ownsActiveSession(props.group, path(), props.cwd));
   const primary = computed(() => active() && owns());
-  const runningChildren = computed(() => childSessionsOf(path()).filter((c) => c.status === "working" || c.status === "blocked"));
+  const runningChildren = computed(() => childSessionsOf(path()).filter((c) => c.status === "working" || c.status === "blocked" || c.starting === true || c.stopping === true));
   const waitingHere = computed(() => runningChildren().length > 0);
   const daemonRunning = computed(() => isSessionRunning(path()) || waitingHere());
-  /** The mark follows the work the row represents: a persona-driven session or descendant gets Pip; user-started work gets the dot matrix. */
+  /** The mark follows the work the row represents: the session's own driving persona first, then one agreed upon by its running children. */
+  const persona = computed(() => {
+    const own = drivingPersonaOf(daemon());
+    if (own) return own;
+    const owners: DaemonSession[] = [];
+    for (const child of runningChildren()) {
+      const owner = drivingPersonaOf(child);
+      if (owner && !owners.some((known) => (known.personaId ?? known.id) === (owner.personaId ?? owner.id))) owners.push(owner);
+    }
+    return owners.length === 1 ? owners[0] : undefined;
+  });
   const personaDriven = computed(() => isPersonaDrivenSession(daemon()) || runningChildren().some((child) => isPersonaDrivenSession(child)));
   /** A run kept going off screen marks every row the session has — whichever group the reader is looking at. */
   const backgroundRunning = computed(() => !active() && daemonRunning());
@@ -2170,8 +1449,7 @@ function SessionRow(props: { session: SessionSummary; cwd: string; group: GroupI
   const dropList = () =>
     props.group === "workspaces" ? `ws:${props.cwd}` : props.group === "recents" ? "recents" : undefined;
   const openRow = (newTab: boolean) => {
-    touchHeld = false;
-    disarmMouseDrag();
+    clearRowDragPress();
     const p = path();
     if (chosenGroups()[p] !== props.group) chosenGroups.update((all) => ({ ...all, [p]: props.group }));
     void openSessionTab(p, props.cwd, { newTab });
@@ -2216,7 +1494,7 @@ function SessionRow(props: { session: SessionSummary; cwd: string; group: GroupI
           accessibilityLabel={backgroundRunning() ? tr("Running in the background", "后台运行中") : undefined}
           class="items-center justify-center"
         >
-          <RunningCue personaDriven={personaDriven()} />
+          <RunningCue personaDriven={personaDriven()} persona={persona} />
         </Presence>
         <Presence
           show={blocked()}
@@ -2291,7 +1569,7 @@ function DaemonSessionRow(props: { session: DaemonSession; group: GroupId; neste
     () => session().id === openDaemonId() || (file() !== undefined && file() === openFile() && !isDraftSession()),
   );
   const engine = computed(() => engineOf(session().agentId), { equals: sameEngine });
-  const working = computed(() => (active() && isRunning()) || session().status === "working" || session().status === "blocked");
+  const working = computed(() => (active() && isRunning()) || session().status === "working" || session().status === "blocked" || session().starting === true || session().stopping === true);
   const blocked = computed(() => !active() && session().status === "blocked");
   const failed = computed(() => !active() && (session().status === "failed" || session().status === "interrupted"));
   const unread = computed(() => session().unread && !active() && !failed() && !working());
@@ -2313,14 +1591,13 @@ function DaemonSessionRow(props: { session: DaemonSession; group: GroupId; neste
   const tooltipText = computed(
     () =>
       `${engine().name} · ${placeLabel(session().cwd)}${session().worktree?.branch ? ` · ${session().worktree!.branch}` : ""}${
-        file() ? "" : ` · ${statusLabel(session().status)}`
+        file() ? "" : ` · ${statusLabel(session().status, session().stopping, session().starting)}`
       }`,
   );
   /** Only 最近's root rows drag: a nested row's place is its tree's, a 工作区 row's is the daemon's order. */
   const dropList = () => (props.group === "recents" && !nested() ? "recents" : undefined);
   const openDaemonRow = (newTab: boolean) => {
-    touchHeld = false;
-    disarmMouseDrag();
+    clearRowDragPress();
     const s = session();
     const key = `daemon:${s.id}`;
     if (chosenGroups()[key] !== props.group) chosenGroups.update((all) => ({ ...all, [key]: props.group }));
@@ -2379,7 +1656,7 @@ function DaemonSessionRow(props: { session: DaemonSession; group: GroupId; neste
           accessibilityLabel={tr("Running in the background", "后台运行中")}
           class="items-center justify-center"
         >
-          <RunningCue personaDriven={isPersonaDrivenSession(session())} />
+          <RunningCue personaDriven={isPersonaDrivenSession(session())} persona={() => drivingPersonaOf(session())} />
         </Presence>
         <Presence
           show={blocked()}
@@ -2451,7 +1728,9 @@ function DaemonSessionRow(props: { session: DaemonSession; group: GroupId; neste
 }
 
 /** The status words a child row carries when it has no transcript to open. */
-function statusLabel(status: DaemonSession["status"]) {
+function statusLabel(status: DaemonSession["status"], stopping = false, starting = false) {
+  if (stopping) return tr("stopping", "正在停止");
+  if (starting) return tr("starting", "正在启动");
   switch (status) {
     case "working":
       return tr("running", "运行中");
@@ -2468,7 +1747,7 @@ function statusLabel(status: DaemonSession["status"]) {
 
 /** A daemon session's right-click: open it, stop it outright, archive it, or delete it. */
 function childMenuItems(session: DaemonSession): MenuItem[] {
-  const working = session.status === "working" || session.status === "blocked";
+  const working = session.status === "working" || session.status === "blocked" || session.stopping === true || session.starting === true;
   const splitTarget = daemonSplitTarget(session);
   return [
     { label: tr("Open", "打开"), onSelect: () => openDaemonSessionTab(session.id) },
@@ -2477,7 +1756,7 @@ function childMenuItems(session: DaemonSession): MenuItem[] {
     { label: tr("Split Left", "向左分屏"), onSelect: () => openSplit(splitTarget, "left") },
     { type: "separator" },
     {
-      label: tr("Stop session", "停止会话"),
+      label: session.stopping ? tr("Force stop session", "强制终止会话") : tr("Stop session", "停止会话"),
       disabled: !working,
       onSelect: () => void stopDaemonSession(session.id),
     },
@@ -2714,8 +1993,7 @@ function NoteRow(props: { note: NoteSummary }) {
     );
   };
   const openRow = (newTab: boolean) => {
-    touchHeld = false;
-    disarmMouseDrag();
+    clearRowDragPress();
     openDocTab(props.note.path, { newTab });
   };
   return (
@@ -2791,6 +2069,7 @@ function SidebarTree() {
   const rowSignature = computed(() =>
     [
       projects().join(";"),
+      personalAgentIds().join(";"),
       allRecents()
         .map((item) => item.id)
         .join(";"),
@@ -2836,20 +2115,14 @@ function SidebarTree() {
     >
       <PipRow />
       <Scroll
-        ref={(ref) => {
-          sidebarScroll = ref;
-        }}
+        ref={(ref) => registerSidebarDragScroll(ref)}
         class="flex-1"
         contentClass="px-2 pb-2"
         accessibilityLabel={tr("Workspaces and sessions", "工作区与会话")}
         onScroll={(e) => {
           // The list moved under the drag's measured rows: the pointer's place
           // in the content changed with it, so the follow and the target do too.
-          dragScrollY = e.offset.y;
-          if (rowDrag()) {
-            syncDragPosition();
-            updateDragTarget(lastPointerY);
-          }
+          sidebarDragScrolled(e.offset.y);
         }}
       >
         <FunctionalGroup

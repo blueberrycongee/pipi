@@ -21,6 +21,7 @@ import { bindWindow, SHEET_INSET, TITLE_BAR_HEIGHT, titleBarArea, trafficLightsO
 import { DYNAMIC_WALLPAPER_ENABLED } from "../lib/wallpaper";
 import {
   activeDaemonSessionCount,
+  flushBufferedPersonaSends,
   canArchiveCurrentSession,
   cancelPendingDialog,
   cancelRenaming,
@@ -29,12 +30,13 @@ import {
   currentView,
   exportHtml,
   focusComposer,
-  isBashRunning,
   isCurrentSessionArchived,
   isCompareOpen,
   isPaletteOpen,
   isRenaming,
+  canStop,
   isRunning,
+  isStopping,
   leaveSettings,
   pendingDialog,
   randomWallpaper,
@@ -46,9 +48,9 @@ import {
   stop,
   stopAllDaemonSessions,
   toggleArchiveCurrentSession,
-  waitingCount,
   wallpaper,
 } from "../store/app";
+import { isOnboardingOpen } from "../store/onboarding";
 import { pipMessageMenu, pipReplyTarget } from "../store/pip-interactions";
 import {
   runInBackground,
@@ -80,6 +82,7 @@ import { EASING } from "../ui/motion";
 import { SIDEBAR_GLASS, WALLPAPER_FROST } from "../ui/styles";
 import { isZoomOpen, ZoomLayer } from "../ui/Zoom";
 import { CompareDialog } from "./AgentPicker";
+import { Onboarding } from "./Onboarding";
 import { Chat } from "./Chat";
 import { DocDeck, notifyDocPointerUp } from "./DocEditor";
 import { ExtensionDialog, hasInlinePrompt } from "./ExtensionDialog";
@@ -138,11 +141,12 @@ const toggleSidebar = () => setSidebarOpen(!sidebarOpen());
 const toggleSettings = () => (currentView().name === "settings" ? leaveSettings() : showSettings());
 
 setEditHistoryEscapeBlocker(() => Boolean(
-  splitDrag() || isPaletteOpen() || isCompareOpen() || isZoomOpen() || isWallpaperAdjustOpen() || pendingDialog() || isRenaming() || currentView().name === "settings" || pipMessageMenu() || pipReplyTarget(),
+  splitDrag() || isOnboardingOpen() || isPaletteOpen() || isCompareOpen() || isZoomOpen() || isWallpaperAdjustOpen() || pendingDialog() || isRenaming() || currentView().name === "settings" || pipMessageMenu() || pipReplyTarget(),
 ));
 
 /** Escape leaves what is on top: a dialog or inline prompt closes itself; then settings or sub-agent inspection; then the run stops. */
 function escape() {
+  if (isOnboardingOpen()) return;
   if (splitDrag()) return cancelSplitDrag();
   if (isPaletteOpen() || isCompareOpen() || isZoomOpen() || isWallpaperAdjustOpen()) return;
   if (pendingDialog()) {
@@ -153,7 +157,7 @@ function escape() {
   if (currentView().name === "settings") return leaveSettings();
   if (pipMessageMenu() || pipReplyTarget()) return;
   if (closeAnyEditHistory()) return;
-  if (currentView().name === "chat" && (isRunning() || isBashRunning() || waitingCount() > 0)) void stop();
+  if (currentView().name === "chat" && canStop()) void stop();
 }
 
 let mainWindow: WindowRef | null = null;
@@ -189,6 +193,7 @@ async function flushDocsSafely() {
  *   same running-session confirmation as Quit before closing.
  */
 async function handleWindowClose() {
+  flushBufferedPersonaSends();
   if (platform.os === "macos") {
     await flushDocsSafely();
     activeMainWindow()?.hide();
@@ -198,6 +203,7 @@ async function handleWindowClose() {
 }
 
 async function confirmExit(how: "quit" | "close") {
+  flushBufferedPersonaSends();
   if (exitPrompting) {
     showMainWindow();
     return;
@@ -405,7 +411,7 @@ function applicationMenu() {
             setCompareOpen(!isCompareOpen());
           },
         },
-        { label: tr("Stop", "停止"), shortcut: "mod+.", disabled: !isRunning() && !isBashRunning() && waitingCount() === 0, onSelect: () => void stop() },
+        { label: isStopping() ? tr("Force stop", "强制终止") : tr("Stop", "停止"), shortcut: "mod+.", disabled: !canStop(), onSelect: () => void stop() },
         { type: "separator" },
         {
           label: isCurrentSessionArchived() ? tr("Unarchive Session", "取消归档会话") : tr("Archive Session", "归档会话"),
@@ -813,7 +819,10 @@ export function Shell() {
     });
     const offReopen = Application.on("reopen", showMainWindow);
     const offQuitRequest = Application.on("quitRequest", () => void confirmExit("quit"));
-    const offQuit = Application.on("quit", () => flushDocsSafely());
+    const offQuit = Application.on("quit", () => {
+      flushBufferedPersonaSends();
+      void flushDocsSafely();
+    });
     cleanup(() => {
       offReopen();
       offQuitRequest();
@@ -842,7 +851,7 @@ export function Shell() {
       "mod+l": () => (showChat(), focusComposer()),
     });
   }
-  keymap.bind("escape", escape);
+  keymap.bind("escape", escape, { when: "always" });
   effect(() => {
     if (!splitDrag()) return;
     cleanup(keymap.bind("escape", () => cancelSplitDrag(), { when: "always" }));
@@ -894,7 +903,8 @@ export function Shell() {
           !isPaletteOpen() &&
           !isCompareOpen() &&
           !pendingDialog() &&
-          !isWallpaperAdjustOpen()
+          !isWallpaperAdjustOpen() &&
+          !isOnboardingOpen()
         ) {
           notifyWallpaperClick(e.pagePosition.x, e.pagePosition.y);
         }
@@ -929,6 +939,7 @@ export function Shell() {
       <ZoomLayer />
       <ExtensionDialog />
       <UpdateCard />
+      <Onboarding />
       <Toasts />
     </View>
   );

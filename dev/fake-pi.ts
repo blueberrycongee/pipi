@@ -60,6 +60,8 @@ export interface FakeOptions {
   dies?: { after: number; times: number };
   /** Only this many agent processes can start; one asked for after that fails as `failStart` does. */
   starts?: number;
+  /** Harness control for agent probing: ids reported as installed (omitted means the standard Pi/Claude/Codex fixture). */
+  availableAgentIds?: string[];
   /**
    * An app update for the checker to find: the card comes up on its own.
    * `rate` is the download's speed in bytes per ms; `unknownSize` streams
@@ -900,6 +902,19 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
         return;
       }
       if (prompt.includes("flaky") || prompt.includes("outage")) return runRetries(user, prompt, step, update);
+      // "never settle": a wedged agent — the run starts and answers commands,
+      // but no abort ever ends it. Only killing the process can stop it.
+      if (prompt.includes("never settle")) {
+        isStreaming = true;
+        await step({ type: "agent_start" });
+        await step({ type: "turn_start" });
+        await step({ type: "message_start", message: user });
+        await step({ type: "message_end", message: user });
+        messages = [...messages, user];
+        if (sessionFile) sessionMessages.set(sessionFile, messages);
+        await new Promise<void>(() => undefined);
+        return;
+      }
       // "crash": the process dies under the run. Pi has the message on file by then, as it writes one when it is sent.
       if (prompt.includes("crash")) {
         await step({ type: "agent_start" });
@@ -1099,6 +1114,18 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
           void run(msgText, command.images as ImageContent[] | undefined);
           return { disposition: "started" };
         }
+        case "steer":
+        case "follow_up": {
+          const msgText = String(command.message);
+          const bucket = command.type === "steer" ? queued.steering : queued.followUp;
+          if (isStreaming) {
+            bucket.push({ text: msgText, images: command.images as ImageContent[] | undefined });
+            emit({ type: "queue_update", ...queueTexts() });
+            return { disposition: "queued" };
+          }
+          void run(msgText, command.images as ImageContent[] | undefined);
+          return { disposition: "handled" };
+        }
         case "abort":
           // As Pi does: an abort strands the queue in place — no `queue_update`,
           // no drain; the messages wait in memory for the next run's end, unless
@@ -1269,9 +1296,17 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
     };
     custom?: CustomAgentConfig;
     pendingQueue?: { steering: string[]; followUp: string[] };
+    promptPending?: boolean;
     pendingDialogs?: Map<string, Record<string, unknown>>;
     liveReplay?: string[];
     liveReplayActive?: boolean;
+    /** Whether the sole attached fake viewer is actively looking at the session. */
+    viewing?: boolean;
+    turnUnseenReply?: boolean;
+    unseenTurns?: number;
+    turnsCompleted?: number;
+    turnCountingActive?: boolean;
+    toolCallArgs?: Map<string, Record<string, unknown>>;
     /** Held in the registry but never pushed at connect: `list`/`startSession` still see it. */
     unannounced?: boolean;
   }
@@ -1280,16 +1315,57 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
     [
       ...(options.daemonSessions ?? []),
       ...(options.unannouncedDaemonSessions ?? []).map((seed) => ({ ...seed, unannounced: true })),
-    ].map((seed) => [seed.id, { ...seed }]),
+    ].map((seed) => {
+      const unreadCount = seed.unreadCount ?? (seed.unread ? 1 : 0);
+      return [seed.id, { ...seed, unreadCount, unread: unreadCount > 0 }];
+    }),
   );
   let daemonCallbacks: DaemonCallbacks | undefined;
+  const attachStarts = new Map<string, DaemonSession>();
 
   const daemonInfo = (s: FakeDaemonSession): DaemonSession => {
-    const { inner: _inner, viewers: _viewers, custom: _custom, pendingQueue: _pendingQueue, pendingDialogs: _pendingDialogs, unannounced: _unannounced, ...rest } = s;
+    const { inner: _inner, viewers: _viewers, custom: _custom, pendingQueue: _pendingQueue, promptPending: _promptPending, pendingDialogs: _pendingDialogs, liveReplay: _liveReplay, liveReplayActive: _liveReplayActive, viewing: _viewing, turnUnseenReply: _turnUnseenReply, unseenTurns: _unseenTurns, turnsCompleted: _turnsCompleted, turnCountingActive: _turnCountingActive, toolCallArgs: _toolCallArgs, unannounced: _unannounced, ...rest } = s;
     return { ...rest };
   };
 
   const pushDaemon = (s: FakeDaemonSession) => daemonCallbacks?.onSession(daemonInfo(s));
+  const fakeSessionUnseen = (s: FakeDaemonSession) => !s.viewers || s.viewing === false;
+  const bumpFakeUnread = (s: FakeDaemonSession, count = 1) => {
+    s.unreadCount = Math.max(0, Math.floor(s.unreadCount ?? (s.unread ? 1 : 0))) + Math.max(1, Math.floor(count));
+    s.unread = true;
+  };
+  const clearFakeUnread = (s: FakeDaemonSession) => {
+    s.unread = false;
+    s.unreadCount = 0;
+  };
+  const resetFakeTurnCounting = (s: FakeDaemonSession) => {
+    s.turnUnseenReply = false;
+    s.unseenTurns = 0;
+    s.turnsCompleted = 0;
+    s.turnCountingActive = false;
+    s.toolCallArgs?.clear();
+  };
+  const noteFakeVisibleTurnOutput = (s: FakeDaemonSession) => {
+    if (fakeSessionUnseen(s)) s.turnUnseenReply = true;
+  };
+  const fakeMediaBlock = (block: unknown) => {
+    const rec = block as { type?: string; items?: unknown[] } | undefined;
+    if (!rec) return false;
+    if (rec.type === "image" || rec.type === "audio" || rec.type === "resource" || rec.type === "resource_link") return true;
+    return rec.type === "presented_media" && Array.isArray(rec.items) && rec.items.length > 0;
+  };
+  const fakeVisibleToolMedia = (toolName: unknown, result: { content?: unknown; details?: unknown } | undefined, isError: boolean, args: Record<string, unknown> | undefined) => {
+    if (isError) return false;
+    const details = result?.details as { pipiMedia?: boolean; items?: unknown[]; files?: unknown[] } | undefined;
+    if (details && Array.isArray(details.items ?? details.files) && (details.items ?? details.files)!.length > 0) return true;
+    const content = result?.content;
+    if (Array.isArray(content) && content.some(fakeMediaBlock)) return true;
+    if (String(toolName || "") === "present_files") {
+      const files = Array.isArray(args?.files) ? args.files : typeof args?.path === "string" ? [args.path] : [];
+      return files.length > 0;
+    }
+    return false;
+  };
 
   const removeFakeDaemon = (s: FakeDaemonSession) => {
     if (!daemonSessions.has(s.id)) return;
@@ -1332,6 +1408,15 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
           continue;
         }
         if (record?.type === "agent_start") {
+          if (!s.turnCountingActive) {
+            s.unseenTurns = 0;
+            s.turnsCompleted = 0;
+            s.toolCallArgs?.clear();
+          }
+          s.toolCallArgs ??= new Map();
+          s.turnCountingActive = true;
+          s.turnUnseenReply = false;
+          s.promptPending = false;
           s.status = "working";
           s.lastActive = Date.now();
           // A run writes the session file as it starts: the daemon asks the process which one.
@@ -1341,9 +1426,32 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
             } catch {}
           }
           pushDaemon(s);
+        } else if (record?.type === "turn_start") {
+          if (s.turnUnseenReply) s.unseenTurns = (s.unseenTurns ?? 0) + 1;
+          s.turnUnseenReply = false;
+        } else if (record?.type === "turn_end") {
+          s.turnsCompleted = (s.turnsCompleted ?? 0) + 1;
+          if (s.turnUnseenReply) s.unseenTurns = (s.unseenTurns ?? 0) + 1;
+          s.turnUnseenReply = false;
+        } else if (record?.type === "tool_execution_start") {
+          const tool = record as { toolCallId?: unknown; args?: unknown };
+          if (typeof tool.toolCallId === "string") (s.toolCallArgs ??= new Map()).set(tool.toolCallId, tool.args && typeof tool.args === "object" ? tool.args as Record<string, unknown> : {});
+        } else if (record?.type === "tool_execution_end") {
+          const tool = record as { toolCallId?: unknown; toolName?: unknown; result?: { content?: unknown; details?: unknown }; isError?: unknown };
+          if (fakeVisibleToolMedia(tool.toolName, tool.result, tool.isError === true, s.toolCallArgs?.get(String(tool.toolCallId)))) noteFakeVisibleTurnOutput(s);
         } else if (record?.type === "message_end") {
-          const msg = (record as { message?: { role?: string; content?: unknown } }).message;
+          const msg = (record as { message?: { role?: string; content?: unknown; stopReason?: string; toolName?: string; toolCallId?: string; details?: unknown; isError?: boolean } }).message;
           // As the real daemon does: an unnamed session takes its title from its first user message.
+          if (msg?.role === "assistant") {
+            const text = Array.isArray(msg.content)
+              ? msg.content.filter((b): b is { type: string; text: string } => (b as { type?: string }).type === "text" && typeof (b as { text?: unknown }).text === "string").map((b) => b.text).join("\n")
+              : "";
+            const visibleMedia = Array.isArray(msg.content) && msg.content.some(fakeMediaBlock);
+            if ((text.trim() && !/^(?:\[edited\]|<no-reply\s*\/>)$/i.test(text.trim())) || visibleMedia) noteFakeVisibleTurnOutput(s);
+          }
+          if (msg?.role === "toolResult" && fakeVisibleToolMedia(msg.toolName, msg as never, msg.isError === true, s.toolCallArgs?.get(String(msg.toolCallId)))) {
+            noteFakeVisibleTurnOutput(s);
+          }
           if (msg?.role === "user" && (!s.title || s.title === "New session")) {
             const text = Array.isArray(msg.content)
               ? msg.content.filter((b): b is { type: string; text: string } => (b as { type?: string }).type === "text" && typeof (b as { text?: unknown }).text === "string").map((b) => b.text).join(" ")
@@ -1362,11 +1470,21 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
           };
         } else if (record?.type === "agent_settled") {
           s.status = "idle";
+          s.stopping = false;
           s.lastActive = Date.now();
           s.pendingQueue = { steering: [], followUp: [] };
           s.pendingDialogs?.clear();
+          const unseenVisibleTurns = (s.unseenTurns ?? 0) + (s.turnUnseenReply === true ? 1 : 0);
+          const turnsCompleted = Math.max(1, s.turnsCompleted ?? 0);
+          resetFakeTurnCounting(s);
           // An aborted turn reports nothing: it stopped because it was told to.
-          if (!s.viewers && !record.aborted) s.unread = true;
+          if (fakeSessionUnseen(s) && !record.aborted) {
+            if (s.persona) {
+              if (unseenVisibleTurns > 0) bumpFakeUnread(s, unseenVisibleTurns);
+            } else {
+              bumpFakeUnread(s, turnsCompleted);
+            }
+          }
           pushDaemon(s);
         } else if (record?.type === "extension_ui_request") {
           s.status = "blocked";
@@ -1401,6 +1519,8 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
       s.liveReplay = [];
       s.liveReplayActive = false;
       if (s.status === "working" || s.status === "blocked") s.status = "failed";
+      resetFakeTurnCounting(s);
+      s.stopping = false;
       if (!s.viewers && s.status === "idle") reapEmptyFakeDraft(s);
       if (daemonSessions.has(s.id)) pushDaemon(s);
       for (const h of s.viewers?.exit ?? []) h({ code: e.code ?? null, signal: e.signal ?? undefined });
@@ -1430,6 +1550,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
 
   /** What the daemon sends one of its sessions (`d_` ids keep its responses off the app's screen). */
   const daemonWrite = (s: FakeDaemonSession, record: Record<string, unknown>) => {
+    if (record.type === "prompt" || record.type === "steer" || record.type === "follow_up") s.stopRequested = false;
     try {
       s.inner?.write(`${JSON.stringify({ id: `d_${++daemonCmdSeq}`, ...record })}\n`);
     } catch {}
@@ -1441,7 +1562,9 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
     dataDir: () => dataDir,
     async probeAgents(probeOpts) {
       const defaults = defaultAgentStatuses(probeOpts?.customAgents);
+      const allowed = options.availableAgentIds;
       return defaults.map((a): AgentHarnessStatus => {
+        if (allowed && !allowed.includes(a.id)) return { ...a, available: false, binaryPath: undefined, version: undefined, statusText: "Not installed" };
         if (a.id === "pi")
           return {
             ...a,
@@ -1525,6 +1648,9 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
           legacyPersonaDaemon = false;
           return true;
         },
+        attachStart(tag?: string) {
+          return tag ? attachStarts.get(tag) : undefined;
+        },
         async attach(spec: DaemonAttachSpec) {
           let s = (spec.id ? daemonSessions.get(spec.id) : undefined) ?? (spec.file ? [...daemonSessions.values()].find((k) => k.file === spec.file) : undefined);
           if (!s) {
@@ -1541,6 +1667,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
               worktree: fakeWorktrees.find((w) => spec.cwd === w.path),
               status: "idle",
               unread: false,
+              unreadCount: 0,
               loaded: false,
               depth: 0,
               createdAt: Date.now(),
@@ -1559,6 +1686,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
             s.custom = spec.customAgent;
           }
           const file = spec.file ?? s.file;
+          if (spec.attachTag) attachStarts.set(spec.attachTag, daemonInfo(s));
           if (!s.inner) {
             const inner = await spawnDaemonProcess(s);
             s.inner = inner;
@@ -1570,7 +1698,13 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
           }
           if (file) s.file = file;
           s.loaded = true;
-          s.unread = false;
+          if (spec.viewing !== undefined) s.viewing = spec.viewing !== false;
+          else if (s.viewing === undefined) s.viewing = true;
+          if (s.viewing) {
+            s.turnUnseenReply = false;
+            s.unseenTurns = 0;
+            clearFakeUnread(s);
+          }
           if (s.status === "failed" || s.status === "interrupted") s.status = "idle";
           pushDaemon(s);
           const viewers = { out: [] as Array<(chunk: string) => void>, err: [] as Array<(chunk: string) => void>, exit: [] as Array<(e: Exit) => void> };
@@ -1580,7 +1714,10 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
           const detach = () => {
             if (ended) return;
             ended = true;
-            if (s.viewers === viewers) s.viewers = undefined;
+            if (s.viewers === viewers) {
+              s.viewers = undefined;
+              s.viewing = undefined;
+            }
             reapEmptyFakeDraft(s);
             for (const h of viewers.exit.splice(0)) h({ code: 0 });
           };
@@ -1604,6 +1741,9 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
                     s.status = "working";
                     pushDaemon(s);
                   }
+                } else if (record?.type === "prompt" || record?.type === "steer" || record?.type === "follow_up") {
+                  s.stopRequested = false;
+                  s.promptPending = true;
                 } else if (record?.type === "clear_queue") {
                   s.pendingQueue = { steering: [], followUp: [] };
                 } else if (record?.type === "new_session") {
@@ -1650,6 +1790,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
             end: detach,
             kill: detach,
           };
+          if (spec.attachTag) attachStarts.delete(spec.attachTag);
           return { transport: virtual as unknown as Transport, session: daemonInfo(s) };
         },
         async killSession(sessionId: string) {
@@ -1662,14 +1803,36 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
           const targets = [own, ...daemonTree(sessionId).filter((d) => !d.file)];
           for (const target of targets) removeFakeDaemon(target);
         },
-        async stopTree(sessionId: string) {
+        async stopTree(sessionId: string, opts?: { force?: boolean }) {
           const own = daemonSessions.get(sessionId);
           for (const s of [own, ...daemonTree(sessionId)]) {
-            if (s) {
-              s.pendingQueue = { steering: [], followUp: [] };
-              daemonWrite(s, { type: "clear_queue" });
-              daemonWrite(s, { type: "abort" });
+            if (!s) continue;
+            s.pendingQueue = { steering: [], followUp: [] };
+            s.pendingDialogs?.clear();
+            s.stopRequested = true;
+            if (opts?.force || s.stopping) {
+              // Force is the daemon's answer, not the process's: the UI unlocks
+              // before the process is gone, and its exit is an expected one.
+              s.stopping = false;
+              s.status = "idle";
+              s.loaded = false;
+              pushDaemon(s);
+              s.inner?.kill();
+              continue;
             }
+            // An idle at-rest session has no run to enforce against: as the real
+            // daemon does, its stop finishes at once while a working child may
+            // still be wedged behind it.
+            if (s.status !== "working" && s.status !== "blocked" && !s.starting && !s.promptPending) {
+              s.stopping = false;
+              s.status = "idle";
+              pushDaemon(s);
+              continue;
+            }
+            s.stopping = true;
+            pushDaemon(s);
+            daemonWrite(s, { type: "clear_queue" });
+            daemonWrite(s, { type: "abort" });
           }
         },
         async stopAll() {
@@ -1681,9 +1844,26 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
         },
         markRead(sessionId: string) {
           const s = daemonSessions.get(sessionId);
-          if (s && s.unread) {
-            s.unread = false;
-            pushDaemon(s);
+          if (s) {
+            s.turnUnseenReply = false;
+            s.unseenTurns = 0;
+            if (s.unread || (s.unreadCount ?? 0) > 0) {
+              clearFakeUnread(s);
+              pushDaemon(s);
+            }
+          }
+        },
+        setSessionViewing(sessionId: string, viewing: boolean) {
+          const s = daemonSessions.get(sessionId);
+          if (!s) return;
+          s.viewing = viewing;
+          if (viewing) {
+            s.turnUnseenReply = false;
+            s.unseenTurns = 0;
+            if (s.unread || (s.unreadCount ?? 0) > 0) {
+              clearFakeUnread(s);
+              pushDaemon(s);
+            }
           }
         },
         setRuntimeMode(sessionId: string, mode: RuntimeMode) {
@@ -1742,6 +1922,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
             worktree: wt ?? fakeWorktrees.find((w) => cwd === w.path),
             status: input.message ? "working" : "idle",
             unread: false,
+            unreadCount: 0,
             loaded: false,
             depth: parent ? parent.depth + 1 : 0,
             createdAt: Date.now(),

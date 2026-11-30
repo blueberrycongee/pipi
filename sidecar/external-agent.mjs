@@ -4540,7 +4540,10 @@ async function handleCommand(cmd) {
         queuedFollowUp = [];
         emit({ type: "queue_update", steering: [], followUp: [] });
       }
-      await settleActiveTurn(10_000);
+      // Stop has a tight graceful budget. Whatever ignores cancel past it is
+      // dropped/killed by `settleActiveTurn`'s stall path; the daemon escalates
+      // immediately behind us rather than waiting on a hung bridge.
+      await settleActiveTurn(2_500);
       return undefined;
     case "clear_queue": {
       const cleared = { steering: queuedSteering.map((q) => q.text), followUp: queuedFollowUp.map((q) => q.text) };

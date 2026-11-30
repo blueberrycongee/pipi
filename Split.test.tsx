@@ -230,6 +230,35 @@ test("the split jump pill rides the composer as the composer grows", async () =>
   expect(app.layout(pill)!.y).toBeLessThan(before - 20);
 }, 90000);
 
+
+test("a document assistant visible in the split pane stays read while it replies", async () => {
+  const dir = `/tmp/pipi-split-doc-assistant-${Date.now()}`;
+  const app = await launch("welcome", {
+    "harness.dataDir": dir,
+    "harness.files": JSON.stringify({
+      [`${dir}/docs/brief.md`]: "# Split Brief\n\nSide-by-side writing.\n",
+    }),
+  });
+  await app.waitFor("id:sidebar-docs >> text:Split Brief");
+  await app.rightClick("id:sidebar-docs >> text:Split Brief");
+  await app.chooseMenuItem("Split Right");
+  await app.waitFor("id:split-pane");
+  await app.waitFor("id:split-pane >> id:doc-orb");
+
+  await app.press("id:split-pane >> id:doc-orb-trigger");
+  await app.waitFor("id:split-pane >> id:doc-orb-input");
+  await app.type("id:split-pane >> id:doc-orb-input", "Give me a plan");
+  await app.submit("id:split-pane >> id:doc-orb-input");
+  await app.waitFor("id:split-pane >> id:doc-orb-copy", { timeout: 10_000 });
+
+  // The reply was produced while its document was genuinely on screen in the
+  // split pane: collapsing the drawer and input must not reveal an unread pearl.
+  await app.press("id:split-pane >> id:doc-orb-collapse");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:split-pane >> id:doc-orb-input") === 0, { timeout: 3000 });
+  expect(app.count("id:split-pane >> id:doc-orb-unread")).toBe(0);
+});
+
 test("context menu, toolbar toggle, and ⌘\\ split documents and chats", async () => {
   const dir = `/tmp/pipi-split-docs-${Date.now()}`;
   const app = await launch("welcome", {

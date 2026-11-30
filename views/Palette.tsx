@@ -54,6 +54,7 @@ import {
   workspaceSessions,
 } from "../store/app";
 import { backend } from "../store/backend";
+import { openOnboarding } from "../store/onboarding";
 import { docTabTitle, notes, revealDocsFolder } from "../store/docs";
 import { recentWorkspaces } from "../store/prefs";
 import { newDocTab, openDaemonSessionTab, openDocTab, openNewSessionTab, openSessionTab, pickDocTab, saveDocAs } from "../store/tabs";
@@ -81,6 +82,17 @@ export function Palette() {
       { id: "new-tab", label: tr("New Tab", "新建标签页"), group: sessionGroup, keywords: ["new tab", "标签页"], shortcut: "mod+t", icon: "plus", run: () => void openNewSessionTab({ newTab: true }) },
       { id: "new", label: tr("New Session", "新建会话"), group: sessionGroup, keywords: ["new session"], shortcut: "mod+n", icon: "pencil", run: () => void openNewSessionTab({ newTab: false }) },
       { id: "new-doc", label: tr("New Document", "新建文档"), group: sessionGroup, keywords: ["new document", "note", "write", "文档", "笔记"], shortcut: "mod+shift+n", icon: "filePlus", run: () => void newDocTab() },
+      {
+        id: "welcome-guide",
+        label: tr("Replay welcome guide", "重新查看首次引导"),
+        group: sessionGroup,
+        keywords: ["welcome", "onboarding", "guide", "setup", "首次引导", "欢迎"],
+        icon: "sparkle",
+        run: () => {
+          setPaletteOpen(false);
+          openOnboarding();
+        },
+      },
       { id: "rename", label: tr("Rename Session…", "重命名会话…"), group: sessionGroup, keywords: ["rename session"], icon: "pencil", run: startRenaming },
       { id: "duplicate", label: tr("Duplicate Session", "复制会话"), group: sessionGroup, keywords: ["duplicate session"], icon: "copy", run: () => void duplicateSession() },
       ...(canArchiveCurrentSession()

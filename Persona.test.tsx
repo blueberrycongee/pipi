@@ -1,5 +1,6 @@
 import { expect, open, test } from "nsh/test";
 import wallpaperPicture from "./assets/brand/dmg-background@2x.png";
+import personaAvatarFixture from "./dev/persona-avatar-fixture.png";
 
 // Multiple personal agents: sidebar creation, persona boundaries, the centered
 // chat identity, rename propagation, custom avatar surfaces, and per-persona
@@ -271,6 +272,60 @@ test("the centered persona header renames inline and puts a custom avatar on eve
   await app.waitUntil(() => app.count("label:Personal agent avatar") === 0);
 });
 
+test("a custom persona avatar is the running cue in the sidebar and the tab strip", async () => {
+  const now = Date.now();
+  const base = {
+    cwd: "/Users/pip/code/pipi",
+    agentId: "pi",
+    agentName: "Pi",
+    driver: "pi",
+    runtimeMode: "full-access",
+    unread: false,
+    loaded: true,
+    createdAt: now,
+    lastActive: now,
+  };
+  const app = await launch({
+    "harness.daemonSessions": JSON.stringify([
+      {
+        ...base,
+        id: "s_nebula",
+        persona: true,
+        personaId: "nebula",
+        coat: "shiba",
+        avatar: personaAvatarFixture.url,
+        title: "Nebula",
+        titleLocked: true,
+        cwd: "/Users/pip/.pipi/personas/nebula",
+        status: "idle",
+        depth: 0,
+      },
+      {
+        ...base,
+        id: "s_nebula_work",
+        title: "Refactor the transcript reducer",
+        file: "/sessions/two.jsonl",
+        parentId: "s_nebula",
+        initiator: "s_nebula",
+        upstreamInitiator: "s_nebula",
+        status: "working",
+        depth: 1,
+      },
+    ]),
+  });
+  await app.waitFor("text:What are we building?");
+
+  for (const group of ["sidebar-workspaces", "sidebar-recents"]) {
+    expect(app.count(`id:${group} >> id:sidebar-running-persona-nebula`)).toBe(1);
+    expect(app.count(`id:${group} >> id:sidebar-running-persona-nebula >> label:Personal agent avatar`)).toBe(1);
+  }
+
+  await app.press("id:sidebar-recents >> text:Refactor the transcript reducer");
+  await app.waitFor("label:Refactor the transcript reducer");
+  expect(app.count("id:tab-0 >> id:tab-running-persona-nebula")).toBe(1);
+  expect(app.count("id:tab-0 >> id:tab-running-persona-nebula >> label:Personal agent avatar")).toBe(1);
+});
+
 test("engine choices are remembered independently for each personal agent", async () => {
   const app = await launch();
   await app.waitFor("text:What are we building?");
@@ -488,6 +543,257 @@ test("a custom persona start upgrades a deferred stale daemon instead of collidi
   expect(app.count("id:sidebar-persona-nsh >> text:nsh")).toBe(1);
   expect(app.count("id:sidebar-pip >> text:Pip")).toBe(1);
   expect(app.texts().filter((t) => t.includes("already runs as") || t.includes("could not start") || t.includes("finishing an update"))).toEqual([]);
+});
+
+
+test("a Pip attach finishing behind Settings still counts its background reply", async () => {
+  const now = Date.now();
+  const app = await launch({
+    "harness.startDelay": "1200",
+    "harness.pace": "90",
+    "harness.reply": "hidden attach reply",
+    "harness.then": "5000:send:hidden attach",
+    "harness.daemonSessions": JSON.stringify([
+      {
+        id: "s_pip",
+        title: "Pip",
+        titleLocked: true,
+        persona: true,
+        personaId: "default",
+        cwd: "/Users/pip/.pipi/persona",
+        file: "/sessions/pip.jsonl",
+        agentId: "pi",
+        agentName: "Pi",
+        driver: "pi",
+        runtimeMode: "full-access",
+        status: "idle",
+        unread: false,
+        unreadCount: 0,
+        loaded: false,
+        depth: 0,
+        createdAt: now - 80_000,
+        lastActive: now - 1_000,
+      },
+    ]),
+  });
+
+  await app.waitFor("id:sidebar-pip");
+  await app.press("id:sidebar-pip");
+  await app.press("label:Settings");
+  await app.waitFor("id:settings-nav-general");
+  await app.waitUntil(() => app.count("id:sidebar-pip-unread >> text:1") === 1, { timeout: 12_000 });
+}, 90000);
+
+test("an attached Pip hidden behind Settings counts a settling reply, then reading it clears", async () => {
+  const now = Date.now();
+  const app = await launch({
+    "harness.pace": "90",
+    "harness.reply": "Pip background reply",
+    "harness.daemonSessions": JSON.stringify([
+      {
+        id: "s_pip",
+        title: "Pip",
+        titleLocked: true,
+        persona: true,
+        personaId: "default",
+        cwd: "/Users/pip/.pipi/persona",
+        agentId: "pi",
+        agentName: "Pi",
+        driver: "pi",
+        runtimeMode: "full-access",
+        status: "idle",
+        unread: false,
+        unreadCount: 0,
+        loaded: true,
+        depth: 0,
+        createdAt: now - 80_000,
+        lastActive: now - 1_000,
+      },
+    ]),
+  });
+  await app.waitFor("id:sidebar-pip");
+  await app.press("id:sidebar-pip");
+  await app.waitFor("label:Message");
+
+  // Settling in the conversation being viewed is read already: no numeric badge.
+  await app.type("label:Message", "first visible check");
+  await app.submit("label:Message");
+  await app.waitUntil(() => app.texts().includes("Pip background reply"), { timeout: 12_000 });
+  expect(app.count("id:sidebar-pip-unread")).toBe(0);
+
+  // Settings keeps the same chat attached but covers it. The daemon is told the
+  // session is no longer visible, so a reply settling underneath counts.
+  await app.type("label:Message", "second hidden check");
+  await app.submit("label:Message");
+  await app.press("label:Settings");
+  await app.waitFor("id:settings-nav-general");
+  await app.waitUntil(() => app.count("id:sidebar-pip-unread >> text:1") === 1, { timeout: 12_000 });
+
+  // Returning to the visible conversation reads it both optimistically and in the daemon.
+  await app.press("label:Settings");
+  await app.waitUntil(() => app.count("id:settings-nav-general") === 0);
+  await app.waitUntil(() => app.count("id:sidebar-pip-unread") === 0);
+});
+
+test("personal agent rows show numeric unread badges while coding sessions keep quiet dots", async () => {
+  const now = Date.now();
+  const base = {
+    titleLocked: true,
+    agentId: "pi",
+    agentName: "Pi",
+    driver: "pi",
+    runtimeMode: "full-access",
+    loaded: true,
+    depth: 0,
+  };
+  const app = await launch({
+    "harness.daemonSessions": JSON.stringify([
+      {
+        ...base,
+        id: "s_pip",
+        title: "Pip",
+        persona: true,
+        personaId: "default",
+        cwd: "/Users/pip/.pipi/persona",
+        status: "working",
+        unread: true,
+        unreadCount: 2,
+        createdAt: now - 80_000,
+        lastActive: now - 1_000,
+      },
+      {
+        ...base,
+        id: "s_researcher",
+        title: "Researcher",
+        persona: true,
+        personaId: "researcher",
+        cwd: "/Users/pip/.pipi/personas/researcher",
+        status: "idle",
+        unread: true,
+        unreadCount: 120,
+        createdAt: now - 70_000,
+        lastActive: now - 900,
+      },
+      {
+        ...base,
+        id: "s_legacy",
+        title: "Legacy",
+        persona: true,
+        personaId: "legacy",
+        cwd: "/Users/pip/.pipi/personas/legacy",
+        status: "idle",
+        unread: true,
+        createdAt: now - 65_000,
+        lastActive: now - 850,
+      },
+      {
+        ...base,
+        id: "s_coding",
+        title: "Look around and tell me what this project is",
+        cwd: "/Users/pip/code/pipi",
+        file: "/sessions/one.jsonl",
+        status: "idle",
+        unread: true,
+        unreadCount: 5,
+        createdAt: now - 60_000,
+        lastActive: now - 800,
+      },
+    ]),
+  });
+  await app.waitFor("id:sidebar-pip");
+
+  // Personal agents count in numbers, even while the left avatar is working;
+  // ordinary coding sessions still carry only the quiet dot, never a number.
+  expect(app.count("id:sidebar-pip-unread >> text:2")).toBe(1);
+  expect(app.count("label:2 unread messages")).toBe(1);
+  expect(app.count("id:sidebar-persona-researcher-unread >> text:99+")).toBe(1);
+  expect(app.count("label:120 unread messages")).toBe(1);
+  expect(app.count("id:sidebar-persona-legacy-unread >> text:1")).toBe(1);
+  expect(app.count("id:sidebar-session-unread")).toBeGreaterThanOrEqual(1);
+  expect(app.count("id:sidebar-session-unread >> text:5")).toBe(0);
+
+  const pipBadge = app.layout("id:sidebar-pip-unread")!;
+  const cappedBadge = app.layout("id:sidebar-persona-researcher-unread")!;
+  expect(Math.round(pipBadge.height)).toBe(18);
+  expect(Math.round(pipBadge.width)).toBe(18);
+  expect(cappedBadge.width).toBeGreaterThan(pipBadge.width);
+  expect(cappedBadge.height).toBeLessThanOrEqual(app.layout("id:sidebar-persona-researcher")!.height);
+
+  // Opening the person agent clears optimistically; the outgoing badge does not linger.
+  await app.press("id:sidebar-persona-researcher");
+  await app.waitUntil(() => app.count("id:sidebar-persona-researcher-unread") === 0);
+});
+
+test("the unread capsule scales with interface type without clipping", async () => {
+  const now = Date.now();
+  const app = await launch({
+    "pipi.prefs.v1": JSON.stringify({ fontSizes: { ui: 16, reading: 100, code: 0 } }),
+    "harness.daemonSessions": JSON.stringify([
+      {
+        id: "s_pip",
+        title: "Pip",
+        titleLocked: true,
+        persona: true,
+        personaId: "default",
+        cwd: "/Users/pip/.pipi/persona",
+        agentId: "pi",
+        agentName: "Pi",
+        driver: "pi",
+        runtimeMode: "full-access",
+        status: "idle",
+        unread: true,
+        unreadCount: 8,
+        loaded: true,
+        depth: 0,
+        createdAt: now - 80_000,
+        lastActive: now - 1_000,
+      },
+    ]),
+  });
+  await app.waitFor("id:sidebar-pip-unread");
+  const badge = app.layout("id:sidebar-pip-unread")!;
+  const row = app.layout("id:sidebar-pip")!;
+  expect(Math.round(badge.height)).toBe(21);
+  expect(Math.round(badge.width)).toBe(21);
+  expect(badge.height).toBeLessThan(row.height);
+  expect(app.spanStyle("id:sidebar-pip-unread >> text:8").fontSize).toBe(12);
+});
+
+test("the single-persona unread capsule stays clear of the hover plus button", async () => {
+  const now = Date.now();
+  const app = await launch({
+    "harness.daemonSessions": JSON.stringify([
+      {
+        id: "s_pip",
+        title: "Pip",
+        titleLocked: true,
+        persona: true,
+        personaId: "default",
+        cwd: "/Users/pip/.pipi/persona",
+        agentId: "pi",
+        agentName: "Pi",
+        driver: "pi",
+        runtimeMode: "full-access",
+        status: "idle",
+        unread: true,
+        unreadCount: 12,
+        loaded: true,
+        depth: 0,
+        createdAt: now - 80_000,
+        lastActive: now - 1_000,
+      },
+    ]),
+  });
+  await app.waitFor("id:sidebar-pip-unread");
+  expect(app.count("id:sidebar-pip-unread >> text:12")).toBe(1);
+
+  const before = app.layout("id:sidebar-pip-unread")!;
+  await app.hover("id:sidebar-pip");
+  const badge = app.layout("id:sidebar-pip-unread")!;
+  const plus = app.layout("id:sidebar-persona-add")!;
+  expect(badge).toEqual(before);
+  expect(badge.x + badge.width).toBeLessThanOrEqual(plus.x + 0.5);
+  expect(app.count("id:sidebar-pip-unread >> text:12")).toBe(1);
 });
 
 test("switching between personal agents never pairs one persona's rows with the other's header", async () => {

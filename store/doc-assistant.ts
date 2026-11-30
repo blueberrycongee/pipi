@@ -38,6 +38,7 @@ import {
 } from "./app";
 import { docAt, docText, ensureDocOnDisk, flushDoc, onDocClosed, setDiskUpdateToastSuppressor, syncDoc } from "./docs";
 import { storedSessionChoice } from "./prefs";
+import { isSplitOpen, splitTarget } from "./split";
 
 export type DocActivity =
   | { kind: "idle" }
@@ -264,7 +265,12 @@ function triggerErrorFlash(s: AssistantState) {
 
 function isDocFront(path: string) {
   const v = currentView();
-  return v.name === "doc" && v.docId === path;
+  if (v.name === "doc" && v.docId === path) return true;
+  // Settings covers the whole workspace, including a split document; otherwise a
+  // document open in the split pane is as visible as the primary document.
+  if (v.name === "settings") return false;
+  const target = splitTarget();
+  return isSplitOpen() && target?.kind === "doc" && target.path === path;
 }
 
 /** Syncs the live client's models, thinking levels, and current model/thinking state. */
@@ -484,6 +490,7 @@ async function ensureClient(s: AssistantState): Promise<PiClient | undefined> {
       id: untracked(s.daemonId),
       agentId: wantedAgentId,
       runtimeMode: wantedMode,
+      viewing: isDocFront(s.path) && untracked(s.replyOpen),
     });
     if (s.disposed || s.gen !== mine) {
       attached.transport.end();
@@ -530,7 +537,7 @@ async function ensureClient(s: AssistantState): Promise<PiClient | undefined> {
       s.selectedAgentId.set(attached.agentId);
       s.attachedAgentName.set(attached.agentName);
     });
-    registerInlineDaemon(attached.session.id, () => isDocFront(s.path) && untracked(s.replyOpen));
+    registerInlineDaemon(attached.session.id, () => isDocFront(s.path) && s.replyOpen());
 
     const sameAsMain = attached.agentId === activeAgentId();
     const mainModel = sameAsMain ? (untracked(draftModel) ?? untracked(sessionState)?.model) : undefined;

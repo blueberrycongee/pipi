@@ -106,9 +106,9 @@ never does.
 | App icon (`icon.png`) | 620 of 1024 | idle (`ghost`) |
 | Welcome / waking / failure stage (`views/Chat.tsx`) | 96 (welcome) / 80 (waking, failure) | from `pipMood` |
 | Activity line under the transcript (`views/Chat.tsx`) | 22 | from `pipMood`; alone once the run has rows of its own, with words only for what no row says |
-| Persona-driven running session, child session, or all-persona collapsed running project in the sidebar (`views/Sidebar.tsx`) | 16 | work |
+| Persona-driven running session, child session, or single-persona collapsed running project in the sidebar (`views/Sidebar.tsx`) | 16 | the owning personal agent's avatar or mascot coat, work; two or more owners fall back to generic Pip |
 | User-started running session, draft, child session, or mixed collapsed running project in the sidebar (`ui/DotMatrixSpinner.tsx`) | 14 | neutral dot matrix, 8×90ms steps; one static frame under reduced motion |
-| Running session in the tab strip (`views/TabBar.tsx`) | 14 | work |
+| Running session in the tab strip (`views/TabBar.tsx`) | 14 | the owning personal agent's avatar or mascot coat, work; generic Pip when no persona owns it |
 | Pip's own row, pinned above the sidebar's lists (`views/PipRow.tsx`) | 16, still | idle; work while it runs |
 | Empty single-folder sidebar (`views/Sidebar.tsx`) | 40, still | sleep |
 | Update card (`views/UpdateCard.tsx`) | 22 | `idle` / `work` / `happy` along the track |
@@ -568,10 +568,12 @@ need it.
   `pi-blue`, `pi-yellow`).
 - **Session row**: single-line (`h-7`, 28pt), leading with the engine's
   `AgentLogo` at 14, then the session title, and a trailing status slot
-  (working Pip at 16 — a run kept going off screen marks every row the session
-  has, in the workspaces tree and Recent alike — blocked `clock`, failed
-  `alert`, or unread `brand` dot). Hover tooltips carry the engine name and
-  workspace/branch; a row whose engine is gone greys the mark.
+  (the owning personal agent's circular avatar or working mascot at 16, an
+  image breathing gently in place while the mascot bobs — a run kept going off
+  screen marks every row the session has, in the workspaces tree and Recent
+  alike — blocked `clock`, failed `alert`, or unread `brand` dot).
+  Hover tooltips carry the engine name and workspace/branch; a row whose
+  engine is gone greys the mark.
 - **tip()**: the tooltip.
 - **Zoom layer** (`ui/Zoom.tsx`): the window's one preview surface — what wants
   more room than its place in the transcript gives it. Tables keep the roomy
