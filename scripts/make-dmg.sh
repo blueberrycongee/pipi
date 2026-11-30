@@ -45,7 +45,21 @@ ln -s /Applications "$OUT/dmg-staging/Applications"
 tiffutil -cathidpicheck assets/brand/dmg-background.png assets/brand/dmg-background@2x.png \
   -out "$OUT/dmg-staging/.background/background.tiff" >/dev/null
 
-hdiutil create -volname pipi -srcfolder "$OUT/dmg-staging" -ov -format UDRW "$RW_DMG"
+sync
+created=""
+for attempt in 1 2 3 4 5; do
+  if [ -d /Volumes/pipi ]; then
+    hdiutil detach /Volumes/pipi -force >/dev/null 2>&1 || true
+  fi
+  rm -f "$RW_DMG"
+  if hdiutil create -volname pipi -srcfolder "$OUT/dmg-staging" -ov -format UDRW "$RW_DMG"; then
+    created=1
+    break
+  fi
+  echo "make-dmg: hdiutil create failed (attempt $attempt/5), retrying..." >&2
+  sleep $((attempt * 2))
+done
+[ -n "$created" ]
 rm -rf "$OUT/dmg-staging"
 
 MOUNT_DIR=$(hdiutil attach -readwrite -noverify -noautoopen "$RW_DMG" | awk '/\/Volumes\// {print substr($0, index($0, "/Volumes/"))}')
@@ -88,5 +102,15 @@ for _ in 1 2 3 4 5; do
 done
 [ -n "$detached" ]
 MOUNT_DIR=""
-hdiutil convert "$RW_DMG" -format UDZO -imagekey zlib-level=9 -ov -o "$DMG"
+converted=""
+for attempt in 1 2 3 4 5; do
+  rm -f "$DMG"
+  if hdiutil convert "$RW_DMG" -format UDZO -imagekey zlib-level=9 -ov -o "$DMG"; then
+    converted=1
+    break
+  fi
+  echo "make-dmg: hdiutil convert failed (attempt $attempt/5), retrying..." >&2
+  sleep $((attempt * 2))
+done
+[ -n "$converted" ]
 rm -f "$RW_DMG"
