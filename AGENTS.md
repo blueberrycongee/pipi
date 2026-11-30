@@ -291,9 +291,14 @@ multi-agent orchestration, and settings.
   rise's acceleration peak, the blue capsule wrapping the words in 90ms, the
   tail fading in on the arc's second half, and a sub-pixel same-`batch()`
   handoff. The flight engine (`ui/pip-throw.ts`) is fully compositor-driven:
-  no per-frame JS rAF loop and the real slot is measured once, then confirmed
-  once on the next frame — later corrections are scroll-invariant arithmetic
-  off the list's own scroll events.
+  no per-frame JS rAF loop. The first translation spring starts immediately
+  toward a conservative same-direction estimate; the real slot is measured once,
+  then confirmed once on the next frame, each a velocity-preserving retarget —
+  later corrections are scroll-invariant arithmetic off the list's own scroll
+  events. `nsh test ThrowContinuity.test.tsx --target macos` is the strict
+  continuity gate: translation starts with the first visible morph frame
+  (`timeTo400=0`, no parked ease-in), no mid-arc stillness or x/y foldback,
+  corner angle under 8°, and no bottom-follow scroll snap.
 - `nsh test PipMotion.test.tsx --target macos` — native pixel regression for Pip's
   SMS entrances (outgoing, single and split incoming replies), with still frames
   on recycled/history rows. `dev/PipMotionStage.tsx` uses the real `TranscriptRow`

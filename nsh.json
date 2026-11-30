@@ -1,8 +1,8 @@
 {
   "name": "pipi",
   "id": "dev.pipi.app",
-  "version": "0.2.52",
-  "build": 37,
+  "version": "0.2.53",
+  "build": 38,
   "icon": "icon.png",
   "theme": "theme.json",
   "updater": {

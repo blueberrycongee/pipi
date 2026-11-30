@@ -38,8 +38,8 @@ export function traceMotion(id: () => string, values: Record<string, AnimatedVal
   cleanup(() => probes.delete(probe));
 }
 
-/** Records every probe once a display frame for `ms`; a probe's channels and frame merge into one sample per row per frame. */
-export function recordMotion(ms: number): Promise<MotionSample[]> {
+/** Records probes once a display frame for `ms`; a probe's channels and frame merge into one sample per row per frame. `filter` keeps a measurement light when a test only needs one motion system. */
+export function recordMotion(ms: number, filter?: RegExp): Promise<MotionSample[]> {
   const out = new Map<string, MotionSample>();
   const pending: Promise<void>[] = [];
   const start = Date.now();
@@ -48,7 +48,7 @@ export function recordMotion(ms: number): Promise<MotionSample[]> {
       const t = Date.now() - start;
       for (const probe of probes) {
         const id = probe.id();
-        if (!id) continue;
+        if (!id || (filter && !filter.test(id))) continue;
         const names = Object.keys(probe.values);
         const node = probe.node?.();
         pending.push(

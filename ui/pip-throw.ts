@@ -123,11 +123,6 @@ const MORPH_MS = 90;
 /** The blue capsule blooms by a fixed visual amount, not a percentage of a wide bubble. */
 const BG_SCALEX_EXTRA_PT = 14;
 const BG_SCALEX_MAX = 1.15;
-/** Before the first slot measurement lands, the clone only breathes out of the
- * composer: a short ease-in-out drift with no spring momentum to fling sideways. */
-const TAKEOFF_X_PT = 18;
-const TAKEOFF_LIFT_PT = 18;
-const TAKEOFF_MS = 180;
 /** If the row never reaches layout (a virtualized edge case), continue toward the conservative estimate rather than freezing mid-air. */
 const MEASURE_FALLBACK_MS = 140;
 /** Liquid elastic takeoff: the whole unit tightens slightly, stretches vertically
@@ -313,10 +308,11 @@ export function registerThrowBubbleNode(rowId: string, node: ViewRef | undefined
 }
 
 /** Measures the real bubble slot one frame after mount, then confirms it once
- * on the next frame. The first read starts the exact horizontal spring at once;
- * the confirmation catches a bottom-follow scroll correction that can race the
- * first read and otherwise leaves `measuredY + scrollY` inconsistent. Never a
- * per-frame loop: two reads are the ceiling a healthy row ever reaches. */
+ * on the next frame. The first read bends the already-running estimate spring
+ * onto the exact slot with its velocity intact; the confirmation catches a
+ * bottom-follow scroll correction that can race the first read and otherwise
+ * leaves `measuredY + scrollY` inconsistent. Never a per-frame loop: two reads
+ * are the ceiling a healthy row ever reaches. */
 function scheduleTargetMeasure(flight: SmsThrowFlight) {
   if (flight.measureScheduled || flight.measureConfirmed || flight.cancelled || flight.finished) return;
   if (flight.hasMeasuredTarget && flight.measureAttempts >= 2) return;
@@ -499,25 +495,13 @@ function startMorphAnimations(flight: SmsThrowFlight) {
   });
 }
 
-/** The visible first instant: the capsule morphs and the clone breathes a few
- * points right/up on a slow-start curve. Crucially this is not a spring toward
- * a guessed slot, so the first measurement cannot inherit a large sideways
- * velocity and snap the bubble back. */
-function startTakeoff(flight: SmsThrowFlight) {
-  const easing = Easing.inOut(Easing.cubic);
-  const driftX = Math.min(TAKEOFF_X_PT, Math.max(0, flight.targetX - flight.startX));
-  const liftY = Math.min(TAKEOFF_LIFT_PT, Math.max(0, flight.startY - flight.targetY));
-  void flight.tx.timing(flight.startX + driftX, { duration: TAKEOFF_MS, easing });
-  void flight.ty.timing(flight.startY - liftY, { duration: TAKEOFF_MS, easing });
-}
-
 /**
  * Launches a Throw + Morph flight synchronously inside the send `batch()`.
- * The morph and a small momentum-free takeoff start immediately — never a
- * first-frame stall — then the exact slot measurement starts the native flight
- * springs once, with no guessed-width slingshot to unwind. Returns `true` when
- * the flight started (caller's real bubble stays hidden until handoff);
- * `false` under reduced motion.
+ * The morph and the native flight springs start immediately — never a
+ * first-frame stall or a parked takeoff — toward a conservative same-direction
+ * estimate; the exact slot measurement then bends the in-flight springs with
+ * their velocity intact. Returns `true` when the flight started (caller's real
+ * bubble stays hidden until handoff); `false` under reduced motion.
  */
 export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: boolean }): boolean {
   if (untracked(reduceMotion)) return false;
@@ -586,6 +570,18 @@ export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: bo
     cancelled: false,
   };
 
+  // Start the native animations before publishing the clone: when its view
+  // mounts, its channels are already in motion instead of sitting one commit
+  // at their initial values. The estimate is deliberately conservative in the
+  // direction of travel (left of the right-aligned seat, below its final rise),
+  // so the exact measurement keeps bending the arc forward rather than pulling
+  // it back. Do not arm the settle clock yet: a row that never lays out gets
+  // the fallback below first.
+  startMorphAnimations(flight);
+  retargetFlight(flight, estTargetX, estTargetY, true);
+  clearTimeout(flight.finishTimer);
+  flight.finishTimer = undefined;
+
   thrownIds.add(rowId);
   clearTimeout(launchHideTimer);
   batch(() => {
@@ -602,11 +598,6 @@ export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: bo
     launching.set(false);
   }, MORPH_MS + 45);
 
-  // Everything starts now, synchronously with the keypress: the elastic takeoff
-  // and blue wrap are immediate, while the flight itself waits for the first
-  // exact slot read instead of springing toward a guessed width.
-  startMorphAnimations(flight);
-  startTakeoff(flight);
   flight.fallbackTimer = setTimeout(() => {
     flight.fallbackTimer = undefined;
     if (!flight.hasMeasuredTarget) retargetFlight(flight, estTargetX, estTargetY, true);

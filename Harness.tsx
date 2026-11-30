@@ -25,7 +25,8 @@
 // `harness.dataDir` names the app's data folder (notes are files in its `docs/`): a real one, for the tests that save.
 // `harness.files` (JSON `{path: content}`) puts real files on disk before boot: documents and notes a test names.
 // `harness.trace` (`"<ms>:<duration>"`) records the transcript's motion once a display frame from that long
-// after boot (`ui/motion-trace.ts`) and leaves the samples, as JSON, in storage at `harness.traceOut`.
+// after boot (`ui/motion-trace.ts`) and leaves the samples, as JSON, in storage at `harness.traceOut`;
+// `harness.traceFilter` is an optional regex limiting which probes it reads.
 // `harness.throwMeasureDelay` (ms) reproduces a real machine's 1–2 frame bubble-layout measurement latency.
 // `harness.update` (JSON of FakeOptions.update) has the update checker find a new version: the card, its
 // track and its sparkles. `package: true` also offers it as a signed code package — the small
@@ -160,9 +161,11 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
   void boot();
   if (trace) {
     const [at, ms] = trace.split(":").map(Number);
+    const traceFilter = await Storage.getItem("harness.traceFilter");
+    const filter = traceFilter ? new RegExp(traceFilter) : undefined;
     setTimeout(
       () =>
-        void recordMotion(ms).then((samples) => {
+        void recordMotion(ms, filter).then((samples) => {
           void Storage.setItem("harness.traceOut", JSON.stringify(samples));
           void Storage.setItem("harness.throwTelemetry", JSON.stringify(smsThrowTelemetry()));
         }),
