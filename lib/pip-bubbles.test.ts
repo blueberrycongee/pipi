@@ -67,6 +67,47 @@ test("long multi-paragraph templates (>5 paragraphs) stay in one bubble", () => 
   expect(groups[0].blocks.length).toBe(6);
 });
 
+test("a horizontal rule separates conversational bubbles without becoming one", () => {
+  const md = ["先到这，说结论。", "", "---", "", "细节我整理成文档发你。"].join("\n");
+  const groups = groupMarkdown(md);
+  expect(groups.length).toBe(2);
+  expect(groups[0].blocks.length).toBe(1);
+  expect(groups[0].blocks[0].type).toBe("paragraph");
+  expect(groups[1].blocks.length).toBe(1);
+  expect(groups[1].blocks[0].type).toBe("paragraph");
+  expect(groups[1].copyText).toContain("文档");
+});
+
+test("a >5-block template with rules falls back to one bubble keeping the rules", () => {
+  const md = ["P1", "---", "P2", "---", "P3", "---", "P4", "---", "P5", "---", "P6"].join("\n\n");
+  const groups = groupMarkdown(md);
+  expect(groups.length).toBe(1);
+  expect(groups[0].blocks.length).toBe(11);
+  expect(groups[0].blocks.some((b) => b.type === "rule")).toBe(true);
+  expect(groups[0].copyText).toContain("---");
+});
+
+test("colon lead-in binds only the single structured block right after it", () => {
+  const md = ["试试这个：", "", "- 第一步", "- 第二步", "", "```sh", "npm test", "```"].join("\n");
+  const groups = groupMarkdown(md);
+  expect(groups.length).toBe(2);
+  expect(groups[0].blocks.length).toBe(2);
+  expect(groups[0].blocks[0].type).toBe("paragraph");
+  expect(groups[0].blocks[1].type).toBe("list");
+  expect(groups[1].blocks.length).toBe(1);
+  expect(groups[1].blocks[0].type).toBe("codeBlock");
+});
+
+test("consecutive structural blocks each get their own bubble", () => {
+  const md = ["- 甲", "- 乙", "", "```sh", "npm test", "```"].join("\n");
+  const groups = groupMarkdown(md);
+  expect(groups.length).toBe(2);
+  expect(groups[0].blocks.length).toBe(1);
+  expect(groups[0].blocks[0].type).toBe("list");
+  expect(groups[1].blocks.length).toBe(1);
+  expect(groups[1].blocks[0].type).toBe("codeBlock");
+});
+
 test("bubbles containing code blocks mark themselves wide", () => {
   const md = [
     "Run this command:",

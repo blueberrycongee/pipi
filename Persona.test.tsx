@@ -1031,3 +1031,99 @@ test("Dynamic Island stays visible and expandable even when only one engine is i
   await app.waitFor("id:persona-model-list");
   expect(app.count("id:persona-model-claude-sonnet-4-5")).toBe(1);
 }, 120000);
+
+test("empty personal agent welcome exposes an engine, model, thinking and config menu before the first message", async () => {
+  const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  const claudeModels = [
+    {
+      id: "claude-opus-4-6",
+      name: "Claude Opus 4.6",
+      api: "claude-code",
+      provider: "claude-code",
+      reasoning: true,
+      input: ["text", "image"],
+      cost: zeroCost,
+      effortLevels: ["low", "medium", "high", "max"],
+    },
+    {
+      id: "claude-sonnet-4-6",
+      name: "Claude Sonnet 4.6",
+      api: "claude-code",
+      provider: "claude-code",
+      reasoning: true,
+      input: ["text", "image"],
+      cost: zeroCost,
+      effortLevels: ["low", "medium", "high"],
+    },
+  ];
+  const app = await launch({
+    "harness.agents": JSON.stringify(["pi", "claude"]),
+    "harness.catalogs": JSON.stringify({
+      claude: {
+        models: claudeModels,
+        thinkingLevels: ["off", "low", "medium", "high", "max"],
+        modelConfigs: [
+          {
+            id: "speed",
+            name: "Speed",
+            type: "select",
+            currentValue: "standard",
+            options: [
+              { value: "standard", name: "Standard" },
+              { value: "fast", name: "Fast" },
+            ],
+          },
+        ],
+      },
+    }),
+  });
+  await app.waitFor("text:What are we building?");
+
+  await app.press("id:sidebar-pip");
+  await app.waitFor("text:Hey, I'm Pip.");
+  await app.waitFor("id:persona-welcome-engine");
+  expect(app.count("id:persona-header")).toBe(0);
+  expect(app.count("id:persona-welcome-engine >> text:Pi · Claude Sonnet 4.5 · Medium")).toBe(1);
+
+  // Switch model and thinking directly on the empty welcome stage before sending any message.
+  await app.press("id:persona-welcome-engine");
+  await app.waitUntil(() => Boolean(app.menu()));
+  expect(runValue(app, "engine")).toBe("Pi");
+  expect(runValue(app, "model")).toBe("Claude Sonnet 4.5");
+  expect(runValue(app, "thinking")).toBe("Medium");
+  await app.chooseMenuItem("Model > GPT-5.1");
+  await app.waitUntil(() => app.count("id:persona-welcome-engine >> text:Pi · GPT-5.1 · Medium") === 1);
+
+  await app.press("id:persona-welcome-engine");
+  await app.waitUntil(() => Boolean(app.menu()));
+  await app.chooseMenuItem("Thinking > High");
+  await app.waitUntil(() => app.count("id:persona-welcome-engine >> text:Pi · GPT-5.1 · High") === 1);
+
+  // Turning thinking off drops the thinking segment quietly from the capsule summary.
+  await app.press("id:persona-welcome-engine");
+  await app.waitUntil(() => Boolean(app.menu()));
+  await app.chooseMenuItem("Thinking > Off");
+  await app.waitUntil(() => app.count("id:persona-welcome-engine >> text:Pi · GPT-5.1") === 1);
+
+  // Switching engine updates the empty welcome stage in place and exposes engine-specific modelConfigs.
+  await app.press("id:persona-welcome-engine");
+  await app.waitUntil(() => Boolean(app.menu()));
+  await app.chooseMenuItem("Engine > Claude Code");
+  await app.waitUntil(() => app.count("id:persona-welcome-engine >> text:Claude Code · Claude Opus 4.6 · Medium · Standard") === 1);
+  expect(app.count("id:persona-header")).toBe(0);
+
+  await app.press("id:persona-welcome-engine");
+  await app.waitUntil(() => Boolean(app.menu()));
+  await app.chooseMenuItem("Speed > Fast");
+  await app.waitUntil(() => app.count("id:persona-welcome-engine >> text:Claude Code · Claude Opus 4.6 · Medium · Fast") === 1);
+
+  // Sending the first message hands identity to PersonaHeader with the chosen run config intact.
+  await openPersonaConversation(app);
+  await app.waitUntil(() => app.count("id:persona-welcome-engine") === 0);
+  await openRuns(app);
+  expect(runValue(app, "engine")).toBe("Claude Code");
+  expect(runValue(app, "model")).toBe("Claude Opus 4.6");
+  const checkedSpeed = (app.menu() ?? []).find((item) => item.checked && item.label.startsWith("Speed > "));
+  expect(checkedSpeed?.label).toBe("Speed > Fast");
+  await closeRuns(app);
+}, 120000);

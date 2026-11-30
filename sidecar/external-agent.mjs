@@ -597,7 +597,7 @@ You are running inside pipi with session tools (via the \`pipi\` MCP server when
 - Call \`session_start\` to open a child session on a task — it runs on its own and its answer is delivered back to you when it finishes. Never wait on the answer.
 - Call \`sessions_list\`, \`session_read\`, \`session_send\`, and \`session_stop\` to inspect, message, or stop sessions in your tree.
 - \`session_start\` and \`session_send\` accept \`attachments\` as local file paths for original screenshots/files. A \`<pipi-message from="...">\` names the session that wrote to you; use \`session_read\` with that id and \`verbose: true\` when you need exact original words or readable attachment/image paths.
-- When you create or want to show the user images, videos, audio, PDFs, or other deliverable files, call \`present_files\` (or link them with Markdown \`![alt](path)\` / \`[name](path)\`) so pipi renders native previews directly in the conversation.
+- When you create or want to show the user Markdown reports/docs (.md), images, videos, audio, PDFs, or other deliverable files, call \`present_files\` (or link them with Markdown \`![alt](path)\` / \`[name](path)\`) so pipi renders native previews directly in the conversation.
 `.trim();
 
 // ── Streaming Turn Execution per Driver ─────────────────────────────────────
@@ -4689,14 +4689,8 @@ async function handleCommand(cmd) {
  * session persistence) with full daemon-resolved metadata, completely decoupled
  * from how any external engine formats or drops MCP tool calls.
  */
-function handlePresentedMedia(payload) {
-  if (!payload || typeof payload !== "object" || !Array.isArray(payload.items) || payload.items.length === 0) return;
-  const title = typeof payload.title === "string" && payload.title.trim() ? payload.title.trim() : undefined;
-  const block = {
-    type: "presented_media",
-    ...(title ? { title } : {}),
-    items: payload.items,
-  };
+function injectDaemonMediaBlock(block) {
+  if (!block || typeof block !== "object") return;
   if (!liveTurnStream && driver === "acp" && acpSessionId) {
     ensureAcpWakeTurn();
   }
@@ -4726,6 +4720,22 @@ function handlePresentedMedia(payload) {
   emit({ type: "message_end", message: assistantMsg });
 }
 
+function handlePresentedMedia(payload) {
+  if (!payload || typeof payload !== "object" || !Array.isArray(payload.items) || payload.items.length === 0) return;
+  const title = typeof payload.title === "string" && payload.title.trim() ? payload.title.trim() : undefined;
+  injectDaemonMediaBlock({
+    type: "presented_media",
+    ...(title ? { title } : {}),
+    items: payload.items,
+  });
+}
+
+function handlePresentedPersona(payload) {
+  if (!payload || typeof payload !== "object" || typeof payload.sessionId !== "string" || !payload.sessionId) return;
+  const { pipiPersona, ...fields } = payload;
+  injectDaemonMediaBlock({ type: "created_persona", ...fields });
+}
+
 let stdinBuf = "";
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (chunk) => {
@@ -4741,6 +4751,8 @@ process.stdin.on("data", (chunk) => {
           finishAcpDialog(parsed.id, parsed);
         } else if (parsed.type === "present_media" && parsed.payload) {
           handlePresentedMedia(parsed.payload);
+        } else if (parsed.type === "present_persona" && parsed.payload) {
+          handlePresentedPersona(parsed.payload);
         } else {
           Promise.resolve(handleCommand(parsed))
             .then((data) => emit({ id: parsed.id, type: "response", command: parsed.type, success: true, data }))

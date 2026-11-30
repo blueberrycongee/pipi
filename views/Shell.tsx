@@ -86,6 +86,7 @@ import { Onboarding } from "./Onboarding";
 import { Chat } from "./Chat";
 import { DocDeck, notifyDocPointerUp } from "./DocEditor";
 import { ExtensionDialog, hasInlinePrompt } from "./ExtensionDialog";
+import { PersonaBirthLayer } from "./PersonaBirthLayer";
 import { PersonaCreateDialog } from "./PersonaCreateDialog";
 import { Palette } from "./Palette";
 import { closeAnyEditHistory, setEditHistoryEscapeBlocker } from "./pip-edit-history";
@@ -931,6 +932,7 @@ export function Shell() {
         <TabBar />
         <SplitDropOverlay />
       </SidebarSplit>
+      <PersonaBirthLayer />
       <Palette />
       <CompareDialog />
       <Settings />

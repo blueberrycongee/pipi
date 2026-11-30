@@ -879,6 +879,7 @@ export function mediaRowFromProtocolBlock(
     const title = typeof block.title === "string" && block.title.trim() ? block.title.trim() : undefined;
     return { ...(title ? { title } : {}), items };
   }
+  if (block.type === "created_persona") return undefined;
   const item = mediaItemFromProtocolBlock(block, id, cwd, home);
   return item ? { items: [item] } : undefined;
 }

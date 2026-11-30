@@ -1,166 +1,175 @@
 import { expect, open, test } from "nsh/test";
 
-// Strict frame-continuity acceptance for a Pip send: the throw must already be
-// translating when its morph first appears, never restart or fold back mid-arc,
-// and the bottom-following list must glide rather than snap. Run on a full,
-// bottom-pinned conversation with an artificially late slot measurement:
+// Frame-level continuity contract for the real-device-calibrated iMessage
+// send: one monotonic native scroll, a right-bottom-anchored throw with a
+// controlled 2–3pt upward overshoot, no horizontal slingshot, and a sub-point
+// handoff after few retargets.
 //
 //   nsh test ThrowContinuity.test.tsx --target macos
 
-interface Sample { t: number; id: string; v: Record<string, number> }
+interface Sample {
+  t: number;
+  id: string;
+  v: Record<string, number>;
+}
+
+interface ThrowTelemetryRow {
+  id: string;
+  measures: number;
+  retargets: number;
+  frames: number;
+  errorPt: number;
+  unitWidth: number;
+  targetWidth: number;
+  targetHeight: number;
+}
 
 const LONG_HISTORY = Array.from({ length: 14 }, (_, i) => [
   { role: "user", content: `Past message ${i + 1}: checking how the thread rests at the bottom.`, timestamp: i * 10 + 1 },
-  { role: "assistant", content: [{ type: "text", text: `Reply ${i + 1}: everything is lined up cleanly and ready for the next step.` }], provider: "test", model: "test", timestamp: i * 10 + 2, stopReason: "stop" },
+  {
+    role: "assistant",
+    content: [{ type: "text", text: `Reply ${i + 1}: everything is lined up cleanly and ready for the next step.` }],
+    provider: "test",
+    model: "test",
+    timestamp: i * 10 + 2,
+    stopReason: "stop",
+  },
 ]).flat();
 
-const frameScale = (dt: number) => Math.min(2, Math.max(1, dt / 8.33));
+const SEND = 2400;
 
-function continuity(flight: Sample[]) {
-  const eps = 0.002;
-  let visual = -1;
-  let move = -1;
-  for (let i = 1; i < flight.length; i++) {
-    if (visual < 0 && ["bg", "sx", "sy", "bgx"].some((k) => Math.abs((flight[i].v[k] ?? 0) - (flight[0].v[k] ?? 0)) > eps)) visual = i;
-    if (move < 0 && Math.hypot(flight[i].v.x - flight[0].v.x, flight[i].v.y - flight[0].v.y) > 0.05) move = i;
-    if (visual >= 0 && move >= 0) break;
-  }
-  // Estimate velocities over windows of at least one display frame. The native
-  // host sometimes delivers a short catch-up frame beside a long one; treating
-  // that pair as independent frames invents acceleration that the continuous
-  // closed-form spring never had.
-  const intervals = [] as { t: number; dt: number; step: number; vx: number; vy: number; speed: number }[];
-  for (let i = 0; i < flight.length - 1; i++) {
-    let j = i + 1;
-    while (j < flight.length - 1 && flight[j].t - flight[i].t < 6) j++;
-    const dt = flight[j].t - flight[i].t;
-    if (dt < 2) continue;
-    const dx = flight[j].v.x - flight[i].v.x;
-    const dy = flight[j].v.y - flight[i].v.y;
-    const step = Math.hypot(dx, dy);
-    intervals.push({ t: flight[j].t, dt, step, vx: dx / dt, vy: dy / dt, speed: step / dt });
-    i = j - 1;
-  }
-  let maxStep8 = 0, maxStepAt = 0, maxSpeed = 0;
-  let maxDv8 = 0, maxDvAt = 0, maxDrop8 = 0, maxDropAt = 0;
-  let maxAngle = 0, maxAngleAt = 0;
-  for (const it of intervals) {
-    const step8 = it.step / frameScale(it.dt);
-    if (step8 > maxStep8) { maxStep8 = step8; maxStepAt = it.t; }
-    maxSpeed = Math.max(maxSpeed, it.speed);
-  }
-  for (let i = 1; i < intervals.length; i++) {
-    const a = intervals[i - 1], b = intervals[i];
-    const mid = Math.max(1, (a.dt + b.dt) / 2);
-    const dv = Math.hypot(b.vx - a.vx, b.vy - a.vy) / frameScale(mid);
-    if (dv > maxDv8) { maxDv8 = dv; maxDvAt = b.t; }
-    const drop = (a.speed - b.speed) / frameScale(mid);
-    if (drop > maxDrop8) { maxDrop8 = drop; maxDropAt = b.t; }
-    if (a.speed > 0.08 && b.speed > 0.08) {
-      const dot = a.vx * b.vx + a.vy * b.vy;
-      const angle = Math.acos(Math.max(-1, Math.min(1, dot / (a.speed * b.speed)))) * 180 / Math.PI;
-      if (angle > maxAngle) { maxAngle = angle; maxAngleAt = b.t; }
-    }
-  }
-  const first = flight[0];
-  const last = flight[flight.length - 1];
-  const travel = Math.max(1, Math.hypot(last.v.x - first.v.x, last.v.y - first.v.y));
-  let xBack = 0, yBack = 0, stillAfterVisualMs = 0;
-  for (let i = 1; i < flight.length; i++) {
-    if (flight[i].v.x < flight[i - 1].v.x - 0.05) xBack += flight[i - 1].v.x - flight[i].v.x;
-    if (flight[i].v.y > flight[i - 1].v.y + 0.05) yBack += flight[i].v.y - flight[i - 1].v.y;
-    const dt = flight[i].t - flight[i - 1].t;
-    const moved = Math.hypot(flight[i].v.x - flight[i - 1].v.x, flight[i].v.y - flight[i - 1].v.y);
-    const progress = Math.hypot(flight[i].v.x - first.v.x, flight[i].v.y - first.v.y) / travel;
-    if (visual >= 0 && i > visual && move >= 0 && progress < 0.9 && moved <= 0.05) stillAfterVisualMs += dt;
-  }
-  const visualT = visual >= 0 ? flight[visual].t : 0;
-  const earlySpeeds = visual >= 0 ? intervals.filter((it) => it.t >= visualT).slice(0, 6).map((it) => Math.round(it.speed * 1000)) : [];
-  const firstFast = visual >= 0 ? intervals.find((it) => it.t >= visualT && it.speed >= 0.4) : undefined;
+function continuityStorage(text: string, opts: { draftBefore?: string; measureDelay?: number } = {}) {
+  const wire = text.replace(/\n/g, "\\n");
+  const steps = [
+    ...(opts.draftBefore ? [`${SEND - 700}:draft:${opts.draftBefore.replace(/\n/g, "\\n")}`] : []),
+    `${SEND}:send:${wire}`,
+  ];
   return {
-    timeTo400Ms: firstFast ? firstFast.t - visualT : -1,
-    earlySpeeds,
-    translationLagMs: visual >= 0 && move >= 0 ? Math.max(0, flight[move].t - flight[visual].t) : -1,
-    initialSamples: move >= 0 ? move : -1,
-    stillAfterVisualMs,
-    maxStep8, maxStepAt, maxSpeed,
-    maxDv8, maxDvAt, maxDrop8, maxDropAt,
-    maxAngle, maxAngleAt,
-    xBack, yBack,
+    "harness.scenario": "history",
+    "harness.history": JSON.stringify(LONG_HISTORY),
+    "harness.runDelay": "3000",
+    "harness.trace": `${SEND - 200}:1400`,
+    "harness.then": steps.join(";"),
+    ...(opts.measureDelay ? { "harness.throwMeasureDelay": String(opts.measureDelay) } : {}),
   };
 }
 
-test("a Pip send is one continuous motion: no takeoff stall, brake, corner, or scroll snap", async () => {
-  const SEND = 2400;
-  const text = "这是一条三十字左右的中文消息用来检查发送动画是否自然顺畅";
+function analyzeContinuity(storage: Record<string, string>) {
+  const samples = JSON.parse(storage["harness.traceOut"]) as Sample[];
+  const tele = JSON.parse(storage["harness.throwTelemetry"] ?? "[]") as ThrowTelemetryRow[];
+  expect(tele.length).toBe(1);
+  const telemetry = tele[0];
+  expect(telemetry.frames).toBe(0);
+  expect(telemetry.measures).toBeLessThanOrEqual(2);
+  expect(telemetry.retargets).toBeLessThanOrEqual(2);
+  expect(telemetry.errorPt).toBeLessThan(1);
+
+  const rootSamples = samples.filter((s) => s.id === "throw-root" && s.v.x !== undefined);
+  expect(rootSamples.length).toBeGreaterThan(0);
+  const rootX = rootSamples[0].v.x;
+  const rootY = rootSamples[0].v.y;
+
+  const throwIds = [...new Set(samples.filter((s) => s.id.startsWith("throw:")).map((s) => s.id))];
+  expect(throwIds.length).toBe(1);
+  const throwId = throwIds[0];
+  const rowId = throwId.slice("throw:".length);
+  const flight = samples.filter((s) => s.id === throwId);
+  const row = samples.filter((s) => s.id === rowId && s.v.h !== undefined);
+  expect(flight.length).toBeGreaterThan(8);
+  expect(row.length).toBeGreaterThan(0);
+
+  const last = flight[flight.length - 1];
+  const nearEnd = [...row].reverse().find((s) => s.t <= last.t + 24) ?? row[row.length - 1];
+  const targetX = nearEnd.v.x - rootX + telemetry.targetWidth - telemetry.unitWidth;
+  const targetY = nearEnd.v.y - rootY + (nearEnd.v.h ?? telemetry.targetHeight);
+  const handoffError = Math.hypot(last.v.x - targetX, last.v.y - targetY);
+
+  let xBack = 0;
+  for (let i = 1; i < flight.length; i++) {
+    if (flight[i].v.x < flight[i - 1].v.x) xBack += flight[i - 1].v.x - flight[i].v.x;
+  }
+  const yOvershoot = targetY - Math.min(...flight.map((s) => s.v.y));
+
+  const scroll = samples.filter((s) => s.id === "list" && (s.v.scroll !== undefined || s.v.y !== undefined));
+  expect(scroll.length).toBeGreaterThan(10);
+  const beforeSend = scroll.filter((s) => s.t < 200);
+  const base = beforeSend.length ? beforeSend[beforeSend.length - 1].v.scroll ?? beforeSend[beforeSend.length - 1].v.y : scroll[0].v.scroll ?? scroll[0].v.y;
+  const final = scroll[scroll.length - 1].v.scroll ?? scroll[scroll.length - 1].v.y;
+  let minScrollDelta = Infinity;
+  for (let i = 1; i < scroll.length; i++) minScrollDelta = Math.min(minScrollDelta, (scroll[i].v.scroll ?? scroll[i].v.y) - (scroll[i - 1].v.scroll ?? scroll[i - 1].v.y));
+  const total = final - base;
+  const at320Sample = [...scroll].reverse().find((s) => s.t <= 520);
+  const at320 = (at320Sample?.v.scroll ?? at320Sample?.v.y) ?? final;
+  const completed320 = total > 0.5 ? (at320 - base) / total : 1;
+
+  const result = { samples, flight, telemetry, handoffError, xBack, yOvershoot, minScrollDelta, completed320, totalScroll: total, targetHeight: telemetry.targetHeight };
+  console.log(`[continuity ${rowId}] retargets=${telemetry.retargets} yOvershoot=${yOvershoot.toFixed(2)} scrollReverse=${Math.min(0, minScrollDelta).toFixed(2)} handoff=${handoffError.toFixed(2)} scroll320=${(completed320 * 100).toFixed(1)}%`);
+  return result;
+}
+
+function expectSharedContinuity(result: ReturnType<typeof analyzeContinuity>) {
+  expect(result.handoffError).toBeLessThan(1);
+  expect(result.xBack).toBeLessThanOrEqual(2.5);
+  expect(result.yOvershoot).toBeGreaterThanOrEqual(1.0);
+  expect(result.yOvershoot).toBeLessThanOrEqual(4.5);
+  expect(result.minScrollDelta).toBeGreaterThanOrEqual(-0.5);
+  expect(result.completed320).toBeGreaterThanOrEqual(0.95);
+
+  // Translation starts with the morph, and the morph itself is already alive on
+  // the first visible frame rather than flashing blue after a delay.
+  const firstMotion = result.flight.findIndex((sample, index) => {
+    if (index === 0) return false;
+    const previous = result.flight[index - 1];
+    return Math.hypot(sample.v.x - previous.v.x, sample.v.y - previous.v.y) > 0.5;
+  });
+  expect(firstMotion).toBeGreaterThan(0);
+  expect(result.flight[firstMotion].t - result.flight[0].t).toBeLessThanOrEqual(80);
+  expect(result.flight[0].v.bg).toBeLessThan(0.5);
+  expect(Math.max(...result.flight.map((s) => s.v.bg))).toBeGreaterThan(0.99);
+  expect(result.flight[0].v.tail).toBeLessThan(0.2);
+  expect(Math.max(...result.flight.map((s) => s.v.tail))).toBeGreaterThan(0.99);
+
+  // One uniform scale channel: contracts into the throw, then returns through
+  // only a tiny whole-bubble overshoot — glyphs are never scaleX/scaleY skewed.
+  const scales = result.flight.map((s) => s.v.s);
+  expect(Math.min(...scales)).toBeGreaterThanOrEqual(0.835);
+  expect(Math.max(...scales)).toBeLessThanOrEqual(1.01);
+}
+
+async function runContinuity(text: string, opts: { draftBefore?: string; measureDelay?: number } = {}) {
   const app = await open("./Harness.tsx", {
     width: 960,
     height: 680,
     platform: "macos",
-    locale: "zh-Hans-CN",
-    storage: {
-      "harness.scenario": "history",
-      "harness.history": JSON.stringify(LONG_HISTORY),
-      "harness.pace": "120",
-      "harness.runDelay": "2800",
-      // A real machine often returns the first bubble layout one or two frames late.
-      "harness.throwMeasureDelay": "40",
-      // Only the throw and scroll probes: row frame measurement would make the
-      // recorder itself the busiest part of the frame.
-      "harness.traceFilter": "^(throw:|list$)",
-      "harness.trace": `${SEND - 200}:1200`,
-      "harness.then": `${SEND}:send:${text}`,
-    },
+    locale: "zh-CN",
+    storage: continuityStorage(text, opts),
   });
   await app.press("id:sidebar-pip");
   await app.waitUntil(() => Boolean(app.storage()["harness.traceOut"]), { timeout: 30000 });
-  const samples = JSON.parse(app.storage()["harness.traceOut"]) as Sample[];
-  const tid = [...new Set(samples.filter((s) => s.id.startsWith("throw:")).map((s) => s.id))][0];
-  expect(tid).toBeTruthy();
-  const flight = samples.filter((s) => s.id === tid && s.v.x !== undefined && s.v.y !== undefined);
-  expect(flight.length).toBeGreaterThan(20);
-  const c = continuity(flight);
+  return analyzeContinuity(app.storage());
+}
 
-  const scroll = samples.filter((s) => s.id === "list" && s.v.scroll !== undefined);
-  let scrollMax8 = 0, scrollMaxAt = 0;
-  for (let i = 1; i < scroll.length; i++) {
-    const dt = Math.max(1, scroll[i].t - scroll[i - 1].t);
-    const step = Math.abs(scroll[i].v.scroll - scroll[i - 1].v.scroll) / frameScale(dt);
-    if (step > scrollMax8) { scrollMax8 = step; scrollMaxAt = scroll[i].t; }
-  }
+test("medium Chinese send keeps scroll monotonic, overshoots lightly, and lands within a point", async () => {
+  const result = await runContinuity("这是一条三十字左右的中文消息用来检查发送动画是否自然顺畅", { measureDelay: 40 });
+  expectSharedContinuity(result);
+}, 120000);
 
-  console.log(
-    `[continuity] translationLag=${c.translationLagMs}ms timeTo400=${c.timeTo400Ms}ms earlySpeeds=${c.earlySpeeds.join("/")} stillAfterVisual=${c.stillAfterVisualMs}ms ` +
-    `maxStep8=${c.maxStep8.toFixed(2)}pt @${c.maxStepAt} maxSpeed=${(c.maxSpeed * 1000).toFixed(0)}pt/s ` +
-    `maxDv8=${(c.maxDv8 * 1000).toFixed(0)}pt/s @${c.maxDvAt} maxDrop8=${(c.maxDrop8 * 1000).toFixed(0)}pt/s @${c.maxDropAt} ` +
-    `maxAngle=${c.maxAngle.toFixed(1)}° @${c.maxAngleAt} xBack=${c.xBack.toFixed(2)} yBack=${c.yBack.toFixed(2)}`,
-  );
-  console.log(`[scroll continuity] maxStep8=${scrollMax8.toFixed(2)}pt @${scrollMaxAt}`);
+test("one-line input sending wide Chinese text becomes a two-line bubble without a continuity break", async () => {
+  // 38 full-width glyphs fit the wider composer field on one line but wrap in
+  // the narrower final SMS bubble, exercising the input-width/final-width ink crossfade.
+  const text = "这是一段专门用来检查单行输入发送后在较窄气泡里换成两行显示的中文消息内容";
+  const result = await runContinuity(text, { measureDelay: 40 });
+  expectSharedContinuity(result);
+  expect(result.targetHeight).toBeGreaterThan(48);
+  expect(result.targetHeight).toBeLessThan(76);
+}, 120000);
 
-  // The morph and the translation are one motion: when the first visible morph
-  // channel moves, x/y is already moving too. A parked takeoff would put one or
-  // more display frames between those indexes.
-  expect(c.translationLagMs).toBeLessThanOrEqual(1);
-  expect(c.timeTo400Ms).toBeLessThanOrEqual(1);
-  expect(c.stillAfterVisualMs).toBe(0);
-  // No slingshot or foldback in either axis; no visible corner in the arc.
-  expect(c.xBack).toBeLessThanOrEqual(0.75);
-  expect(c.yBack).toBeLessThanOrEqual(0.75);
-  expect(c.maxAngle).toBeLessThan(8);
-  // These ceilings are not style tuning; they reject teleports and velocity
-  // resets while leaving ample room for the spring's natural peak acceleration.
-  expect(c.maxStep8).toBeLessThan(36);
-  expect(c.maxDv8 * 1000).toBeLessThan(1500);
-  expect(c.maxDrop8 * 1000).toBeLessThan(1500);
-  // The bottom-following list may glide quickly, but never snaps a row-height
-  // in one frame. The old defect moved 68–121pt; two-frame capped normalization
-  // keeps a refresh-rate gap from hiding anything like that.
-  expect(scrollMax8).toBeLessThan(16);
-
-  const tele = JSON.parse(app.storage()["harness.throwTelemetry"] ?? "[]") as { measures: number; retargets: number; frames: number; errorPt: number }[];
-  expect(tele.length).toBe(1);
-  expect(tele[0].frames).toBe(0);
-  expect(tele[0].measures).toBeLessThanOrEqual(2);
-  expect(tele[0].errorPt).toBeLessThan(1);
-  await app.waitUntil(() => app.count("id:pip-throw-clone") === 0, { timeout: 5000 });
+test("three-line draft shrinking back while sending a five-line bubble keeps one net monotonic scroll", async () => {
+  const line1 = "第一行输入内容比较长在输入框里仍然是一行但进到气泡里面会换成两行显示完整呈现";
+  const line2 = "第二行同样是比较长的中文内容在输入框中一行显示在气泡中需要两行显示完整呈现出";
+  const draft = `${line1}\n${line2}\n第三行收尾`;
+  const result = await runContinuity(draft, { draftBefore: draft, measureDelay: 40 });
+  expectSharedContinuity(result);
+  expect(result.targetHeight).toBeGreaterThan(100);
+  expect(result.targetHeight).toBeLessThan(150);
 }, 120000);

@@ -135,16 +135,19 @@ export function clearPacers(): void {
   seededIds.clear();
 }
 
-/** Returns the display-ready prefix for a streaming reply row. */
-export function pacedStreamText(id: string, text: string, streaming: boolean, reduced = false): string {
+/** Returns the display-ready prefix for a streaming reply row.
+ * When `seed` is true (e.g. during attach hydration/replay), adopts `text` whole
+ * as the baseline so subsequent live deltas pace smoothly from its end. */
+export function pacedStreamText(id: string, text: string, streaming: boolean, reduced = false, seed = false): string {
   if (!streaming || reduced) {
     entries.delete(id);
     seededIds.delete(id);
     return text;
   }
 
-  if (seededIds.delete(id)) {
-    entries.set(id, { raw: text, shownLen: text.length, tick: signal(0) });
+  if (seededIds.delete(id) || seed) {
+    const prev = entries.get(id);
+    entries.set(id, { raw: text, shownLen: text.length, tick: prev?.tick ?? signal(0) });
     return text;
   }
 

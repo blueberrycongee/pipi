@@ -140,7 +140,7 @@ test("a burst of three sends under a full conversation glides the column — no 
   // on a 60Hz frame the same velocity covers twice the distance.
   const frameScale = (dt: number) => Math.min(2, Math.max(1, dt / 8.33));
   let worst = { d: 0, raw: 0, id: "", t: 0 };
-  for (const id of new Set(samples.filter((s) => /^(user|pip-bubble|pip-footer):/.test(s.id)).map((s) => s.id))) {
+  for (const id of new Set(samples.filter((s) => /^(user|pip-bubble):/.test(s.id)).map((s) => s.id))) {
     const s = series(samples, id).filter((x) => x.v.y !== undefined);
     for (let i = 1; i < s.length; i++) {
       const raw = Math.abs(s[i].v.y + (s[i].v.lag ?? 0) - (s[i - 1].v.y + (s[i - 1].v.lag ?? 0)));
@@ -163,7 +163,7 @@ test("a burst of three sends under a full conversation glides the column — no 
   const most = Math.max(...lags);
   console.log(`[lag] peak ${most.toFixed(2)}pt`);
   expect(most).toBeGreaterThan(0.5);
-  expect(most).toBeLessThanOrEqual(6.01);
+  expect(most).toBeLessThanOrEqual(2.41);
   expect(Math.min(...lags)).toBeGreaterThan(-0.5);
 }, 600000);
 

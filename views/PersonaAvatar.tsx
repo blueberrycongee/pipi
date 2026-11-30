@@ -54,7 +54,7 @@ export function PersonaAvatar(props: {
       <View
         testID={props.testID}
         accessibilityLabel={props.accessibilityLabel ?? tr("Personal agent avatar", "个人智能体头像")}
-        class={`overflow-hidden rounded-full bg-muted ${props.framed ? "" : "size-full"}`}
+        class={`overflow-hidden rounded-full bg-card ${props.framed ? "" : "size-full"}`}
         style={{ ...(props.framed ? { width: props.size, height: props.size } : {}), transform: [{ scale: workPulse }] }}
       >
         <Image src={avatar()!} class="size-full" style={{ objectFit: "cover" }} onError={() => failed.set(true)} />

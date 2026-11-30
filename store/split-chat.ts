@@ -9,6 +9,7 @@ import { classifyMediaKind, composeFileMessage, mimeTypeForPath, type FileAttach
 import type { ComposerCommand } from "../lib/slash";
 import { markPacersSeeded } from "../lib/stream-pacer";
 import { markVeilsSeeded } from "../lib/veil";
+import { derivePipLiveStatus, type PipLiveStatus } from "../lib/pip-status";
 import type { Mood } from "../mascot/geometry";
 import { PiClient } from "../pi/client";
 import type {
@@ -37,6 +38,7 @@ import {
   cacheAgentModels,
   cacheAgentThinkingLevels,
   cachedModelsForAgent,
+  childSessionsOfDaemon,
   cachedThinkingLevelsForAgent,
   currentRuntimeCeiling,
   currentView,
@@ -46,8 +48,11 @@ import {
   docRefText,
   draftModel,
   draftThinkingLevel,
+  ensurePersonalAgent,
   findKnownSessionSummary,
   onStoreTeardown,
+  personaCoatOf,
+  personalAgents,
   registerInlineDaemon,
   runtimeMode as appRuntimeMode,
   sessionState,
@@ -114,6 +119,15 @@ export interface SplitChatController {
   runtimeMode: () => RuntimeMode;
   daemonId: () => string | undefined;
   sessionFile: () => string | undefined;
+  /** Whether this pane's own session is a personal-agent conversation. */
+  isPersona: () => boolean;
+  personaId: () => string | undefined;
+  personaName: () => string;
+  personaAvatar: () => string | undefined;
+  personaCoat: () => ReturnType<typeof personaCoatOf>;
+  personaDescription: () => string | undefined;
+  /** Live persona status derived from this pane's own transcript and run state. */
+  liveStatus: () => PipLiveStatus;
   /** The user row staged by the latest send from this surface, as soon as it appears. */
   stagedUser: () => { id: string } | undefined;
   pendingDialog: () => ExtensionUiDialog | undefined;
@@ -457,9 +471,19 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
     (summary ? sessionTitle(summary, "") : "") ||
     "";
 
+  const daemonIdSignal = signal<string | undefined>(held?.id ?? target.daemonId);
+  const sessionFileSignal = signal<string | undefined>(held?.file ?? target.file);
+  const personaForPane = () => {
+    const attached = daemonSessionOfId(daemonIdSignal());
+    if (attached?.persona) return attached;
+    if (target.personaId) return personalAgents().find((persona) => (persona.personaId ?? "default") === target.personaId);
+    return undefined;
+  };
+  const personaPane = () => target.personaId !== undefined || daemonSessionOfId(daemonIdSignal())?.persona === true;
+
   const s: SplitChatInternal = {
     key: target.file || target.ref,
-    transcript: new Transcript(() => activeLanguage()),
+    transcript: new Transcript(() => activeLanguage(), { persona: personaPane }),
     rows: signal<Row[]>([]),
     loading: signal(Boolean(target.file || target.daemonId)),
     running: signal(false),
@@ -483,8 +507,8 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
     thinkingLevels: signal<ThinkingLevel[] | undefined>(undefined),
     thinkingLevel: signal<ThinkingLevel | undefined>(undefined),
     runtimeMode: signal<RuntimeMode | undefined>(held?.runtimeMode),
-    daemonId: signal<string | undefined>(held?.id ?? target.daemonId),
-    sessionFile: signal<string | undefined>(held?.file ?? target.file),
+    daemonId: daemonIdSignal,
+    sessionFile: sessionFileSignal,
     stagedUser: signal<{ id: string } | undefined>(undefined, { equals: false }),
     queue: signal({ steering: [], followUp: [] }),
     dialogs: signal<ExtensionUiDialog[]>([]),
@@ -511,8 +535,21 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
     const work = (async (): Promise<PiClient | undefined> => {
       const wantedAgentId = untracked(s.selectedAgentId);
       const wantedMode = untracked(effectiveRuntimeMode);
-      const file = untracked(s.sessionFile);
-      const id = untracked(s.daemonId);
+      let file = untracked(s.sessionFile);
+      let id = untracked(s.daemonId);
+      if (!id && !file && target.personaId) {
+        id = await ensurePersonalAgent(target.personaId).catch(() => undefined);
+        if (id) {
+          const started = daemonSessionOfId(id);
+          s.daemonId.set(id);
+          if (started?.file) {
+            file = started.file;
+            s.sessionFile.set(started.file);
+          }
+          if (started?.cwd) s.cwd.set(started.cwd);
+          if (started?.agentId) s.selectedAgentId.set(started.agentId);
+        }
+      }
       const attached = await attachInlineSession({
         id,
         file,
@@ -1043,6 +1080,26 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
     runtimeMode: () => effectiveRuntimeMode(),
     daemonId: () => s.daemonId(),
     sessionFile: () => s.sessionFile(),
+    isPersona: () => personaPane(),
+    personaId: () => target.personaId ?? (personaForPane()?.personaId ?? (personaPane() ? "default" : undefined)),
+    personaName: () => personaForPane()?.title || s.title() || "Pip",
+    personaAvatar: () => personaForPane()?.avatar,
+    personaCoat: () => personaCoatOf(personaForPane()),
+    personaDescription: () => personaForPane()?.description,
+    liveStatus: () =>
+      derivePipLiveStatus({
+        name: personaForPane()?.title || s.title() || "Pip",
+        lang: activeLanguage(),
+        rows: s.rows(),
+        running: s.running(),
+        stopping: Boolean(s.daemonId() && daemonSessionOfId(s.daemonId()!)?.stopping),
+        activity: s.activity(),
+        runStartedAt: s.runStartedAt(),
+        daemonSession: daemonSessionOfId(s.daemonId() ?? ""),
+        childSessions: childSessionsOfDaemon(s.daemonId()),
+        sidecarFailed: false,
+        engineLabel: [s.attachedAgentName() ?? resolveAgent(s.selectedAgentId()).name, s.model()?.name || s.model()?.id || ""].filter(Boolean).join(" · "),
+      }),
     stagedUser: () => s.stagedUser(),
     pendingDialog: () => s.dialogs()[0],
     error: () => s.error(),

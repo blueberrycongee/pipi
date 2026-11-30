@@ -63,16 +63,17 @@ import { Icon, type IconName } from "../ui/Icon";
 import { DURATION, EASING, isRowSeen, keepLast, Presence, useRowEntrance, useSmsBubbleEntrance } from "../ui/motion";
 import { traceMotion } from "../ui/motion-trace";
 import { useBubbleLag } from "../ui/bubble-lag";
-import { isSmsBubbleFlying, registerThrowBubbleNode, wasSmsBubbleThrown } from "../ui/pip-throw";
+import { currentSmsBubbleInnerWidth, isSmsBubbleFlying, registerThrowBubbleNode, wasSmsBubbleThrown } from "../ui/pip-throw";
 import { RollingText } from "../ui/RollingText";
 import { FOCUS_RING, HOVER_REVEAL, PRESS, PRESS_SCALE } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { readingType, codeType, uiHeight, uiType } from "../ui/typography";
 import { readingSize, FONT_SIZES } from "../store/prefs";
 import { MediaGallery, MediaStreamContext, mediaZoomOptions, openMediaZoom } from "./Media";
-import { PipMessageAdornments, PipMessageHoverActions, PipQuotePreview, pipMessageNode, registerPipMessageNode } from "./PipAdornments";
-import { BubbleTail, PipAvatarBadge, PipBubbleView, PipFooterView } from "./PipPresence";
-import { clearProseState, proseClasses, ProseBlock, proseVeilUntil, type PipBubbleRow, type ProseRow } from "./Prose";
+import { PersonaCreatedCard } from "./PersonaCreatedCard";
+import { PipMessageAdornments, PipMessageHoverActions, PipQuotePreview, pipMenuNode, pipMessageNode, registerPipMenuNode, registerPipMessageNode, SurfaceActiveContext } from "./PipAdornments";
+import { BubbleTail, PipAvatarBadge, PipBubbleView, type PipPresenceScope } from "./PipPresence";
+import { evictProseConversation, proseClasses, ProseBlock, proseVeilUntil, switchProseConversation, type PipBubbleRow, type ProseRow } from "./Prose";
 
 /**
  * The rows of the chat. `List` recycles its cells, so every row reads its
@@ -479,7 +480,12 @@ export function enterConversation(key: number) {
 
   replyActionRows.clear();
   heldActionRows.clear();
-  clearProseState();
+  switchProseConversation(key);
+}
+
+/** Releases row-scoped prose/bubble caches once a conversation's Keep-Alive surface is evicted. */
+export function evictConversation(key: number) {
+  evictProseConversation(key);
 }
 
 /**
@@ -504,6 +510,7 @@ function UserImages(props: {
   missing: number;
   onContextMenu: (e: { pagePosition: { x: number; y: number } }) => void;
 }) {
+  const surfaceActive = SurfaceActiveContext().active;
   const getStream = MediaStreamContext();
   const totalCount = () => props.images.length + props.missing;
   const mediaItems = (): MediaItem[] =>
@@ -524,7 +531,7 @@ function UserImages(props: {
       when={props.images.length > 0}
       else={
         <View
-          testID="message-image-fallback"
+          testID={surfaceActive() ? "message-image-fallback" : undefined}
           onContextMenu={props.onContextMenu}
           class="select-none flex-row items-center gap-1.5 rounded-xl corner-squircle border-[0.5px] border-hairline bg-secondary/70 px-2.5 py-1.5"
         >
@@ -539,7 +546,7 @@ function UserImages(props: {
         <Each of={props.images} key="index">
           {(image, index) => (
             <View
-              testID="message-image"
+              testID={surfaceActive() ? "message-image" : undefined}
               role="button"
               onPress={() => {
                 const local = mediaItems();
@@ -623,10 +630,27 @@ function UserRow(props: { row: DisplayUserRow }) {
   const said = () => parts().said;
   const fileMedia = () => parts().files.map((file, idx) => fileAttachmentToMedia(file, `${props.row.id}:att:${idx}`));
   const measureKey = () => `${userTextSig(said())}:${readingSize()}`;
+  let deferredMeasuredLines: number | undefined;
+  const applyMeasuredLines = (n: number) => {
+    const key = measureKey();
+    if (n === userLineCounts()[key]) return;
+    userLineCounts.update((all) => {
+      const keys = Object.keys(all);
+      if (keys.length >= USER_LINE_COUNTS_LIMIT) {
+        const trimmed: Record<string, number> = {};
+        for (let i = keys.length - Math.floor(USER_LINE_COUNTS_LIMIT / 2); i < keys.length; i++) {
+          trimmed[keys[i]] = all[keys[i]];
+        }
+        trimmed[key] = n;
+        return trimmed;
+      }
+      return { ...all, [key]: n };
+    });
+  };
   const foldable = () => {
     const measured = userLineCounts()[measureKey()];
     if (measured !== undefined) return measured > USER_FOLD_LINES;
-    return hardBreakLines(said()) > USER_FOLD_LINES || roughUserLines(said(), undefined, readingSize() / FONT_SIZES.reading.default) >= USER_PREFOLD_LINES;
+    return hardBreakLines(said()) > USER_FOLD_LINES || roughUserLines(said(), currentSmsBubbleInnerWidth(), readingSize() / FONT_SIZES.reading.default) >= USER_PREFOLD_LINES;
   };
   const folded = () => foldable() && !open();
   const fold = () => toggle(props.row.id, false);
@@ -729,14 +753,28 @@ function UserRow(props: { row: DisplayUserRow }) {
   const clusterNode = signal<ViewRef | undefined>(undefined);
   traceMotion(() => props.row.id, { dim: bubbleOpacity }, () => untracked(bubbleNode));
   traceMotion(() => `${props.row.id}#row`, {}, () => untracked(hostNode));
+  const surface = SurfaceActiveContext();
+  const surfaceActive = surface.active;
   effect(() => {
+    if (!surfaceActive()) return;
     const rowId = props.row.id;
     const node = clusterNode() ?? bubbleNode() ?? (!hasBubble() && (hasImages() || fileMedia().length > 0) ? mediaNode() ?? hostNode() : undefined);
     if (!node) return;
-    const unregister = registerPipMessageNode(rowId, node);
+    const unregister = registerPipMessageNode(rowId, node, surface.key);
+    if (unregister) cleanup(unregister);
+  });
+  // Menus measure the bubble alone, so a popover on an image-plus-text message
+  // seats beside the words instead of flying above the pictures.
+  effect(() => {
+    if (!surfaceActive()) return;
+    const rowId = props.row.id;
+    const node = bubbleNode() ?? mediaNode() ?? clusterNode();
+    if (!node) return;
+    const unregister = registerPipMenuNode(rowId, node, surface.key);
     if (unregister) cleanup(unregister);
   });
   effect(() => {
+    if (!surfaceActive()) return;
     const rowId = props.row.id;
     const node = bubbleNode();
     if (!isSms() || !node) return;
@@ -744,6 +782,15 @@ function UserRow(props: { row: DisplayUserRow }) {
     if (unregister) cleanup(unregister);
   });
   const flying = () => isSms() && isSmsBubbleFlying(props.row.id);
+  effect(() => {
+    const inFlight = flying();
+    untracked(() => {
+      if (inFlight || deferredMeasuredLines === undefined) return;
+      const n = deferredMeasuredLines;
+      deferredMeasuredLines = undefined;
+      applyMeasuredLines(n);
+    });
+  });
   const openPersonaMenuAtNode = (x: number, y: number, node: ViewRef | undefined, tapbackOnly = false) => {
     if (!node) {
       openPersonaMenu(x, y, undefined, tapbackOnly);
@@ -757,11 +804,11 @@ function UserRow(props: { row: DisplayUserRow }) {
   const tapbackHighlighted = () => pipMessageMenu()?.tapbackOnly === true && pipMessageMenu()?.displayId === props.row.id;
   const tapbackPress = createPipLongPress((at) => {
     if (!isPersonaSession() || !isSms()) return;
-    openPersonaMenuAtNode(at.x, at.y, pipMessageNode(props.row.id) ?? clusterNode() ?? bubbleNode() ?? mediaNode() ?? hostNode(), true);
+    openPersonaMenuAtNode(at.x, at.y, pipMenuNode(props.row.id) ?? pipMessageNode(props.row.id) ?? bubbleNode() ?? mediaNode() ?? clusterNode() ?? hostNode(), true);
   });
   cleanup(() => tapbackPress.dispose());
   const openPersonaActions = () => {
-    const node = pipMessageNode(props.row.id) ?? clusterNode() ?? bubbleNode() ?? mediaNode() ?? hostNode();
+    const node = pipMenuNode(props.row.id) ?? pipMessageNode(props.row.id) ?? bubbleNode() ?? mediaNode() ?? clusterNode() ?? hostNode();
     if (!node) return;
     void node.measure().then((m) => {
       if (!m) return;
@@ -772,7 +819,7 @@ function UserRow(props: { row: DisplayUserRow }) {
 
   const contextMenu = (e: { pagePosition: { x: number; y: number } }) => {
     if (isPersonaSession() && isSms()) {
-      openPersonaMenuAtNode(e.pagePosition.x, e.pagePosition.y, pipMessageNode(props.row.id) ?? clusterNode() ?? bubbleNode() ?? mediaNode() ?? hostNode());
+      openPersonaMenuAtNode(e.pagePosition.x, e.pagePosition.y, pipMenuNode(props.row.id) ?? pipMessageNode(props.row.id) ?? bubbleNode() ?? mediaNode() ?? clusterNode() ?? hostNode());
       return;
     }
     Menu.popup(
@@ -825,7 +872,7 @@ function UserRow(props: { row: DisplayUserRow }) {
             </If>
             <If when={hasBubble()}>
               <View
-                testID="message-bubble"
+                testID={surfaceActive() ? "message-bubble" : undefined}
                 ref={(node: ViewRef | undefined) => bubbleNode.set(node)}
                 class={`${isSms()
                   ? `relative max-w-full gap-1.5 ${smsBubbleRadius()} corner-squircle bg-brand px-3.5 py-2`
@@ -859,21 +906,8 @@ function UserRow(props: { row: DisplayUserRow }) {
                         // Fewer lines than the text's own breaks (or a zero-height headless stub box) is not a real layout pass.
                         if (n < hardBreakLines(said()) || (n === 1 && (e.lines[0]?.bounds.size.height ?? 0) === 0)) return;
                         if (folded() && n >= USER_FOLD_LINES) return;
-                        const key = measureKey();
-                        if (n !== userLineCounts()[key]) {
-                          userLineCounts.update((all) => {
-                            const keys = Object.keys(all);
-                            if (keys.length >= USER_LINE_COUNTS_LIMIT) {
-                              const trimmed: Record<string, number> = {};
-                              for (let i = keys.length - Math.floor(USER_LINE_COUNTS_LIMIT / 2); i < keys.length; i++) {
-                                trimmed[keys[i]] = all[keys[i]];
-                              }
-                              trimmed[key] = n;
-                              return trimmed;
-                            }
-                            return { ...all, [key]: n };
-                          });
-                        }
+                        if (flying()) deferredMeasuredLines = n;
+                        else applyMeasuredLines(n);
                       }}
                     >
                       {said()}
@@ -1867,7 +1901,7 @@ const SPACING: Record<ChatRow["kind"], string> = {
   "pip-bubble": "py-[1.5px]",
   actions: "pb-1",
   media: "py-2",
-  "pip-footer": "pt-0.5 pb-1",
+  "persona-card": "py-2",
   thinking: "py-0.5",
   activity: "py-0.5",
   bash: "py-0.5",
@@ -1877,8 +1911,18 @@ const SPACING: Record<ChatRow["kind"], string> = {
   "delivery-group": "py-3",
 };
 
-/** One row of the transcript. */
-export function TranscriptRow(props: { row: ChatRow; activityMaxHeight: number }) {
+const ALWAYS_ACTIVE = () => true;
+
+/** One row of the transcript, wrapped in `SurfaceActiveContext` so hidden Keep-Alive cells suppress active-only testIDs and node anchors. */
+export function TranscriptRow(props: { row: ChatRow; activityMaxHeight: number; surfaceKey?: number; active?: () => boolean; presence?: PipPresenceScope }) {
+  return (
+    <SurfaceActiveContext.Provider value={{ key: props.surfaceKey ?? 0, active: props.active ?? ALWAYS_ACTIVE }}>
+      <TranscriptRowInner row={props.row} activityMaxHeight={props.activityMaxHeight} presence={props.presence} />
+    </SurfaceActiveContext.Provider>
+  );
+}
+
+function TranscriptRowInner(props: { row: ChatRow; activityMaxHeight: number; presence?: PipPresenceScope }) {
   const pipSlot = (): PipRowSlot | undefined => ("pip" in props.row ? props.row.pip : undefined);
   const isPipProcess = () => isPersonaSession() && processTurns.has(props.row.id);
   const isStreamingRow = () =>
@@ -1928,6 +1972,7 @@ export function TranscriptRow(props: { row: ChatRow; activityMaxHeight: number }
         {(row) => (
           <PipBubbleView
             row={row()}
+            presence={props.presence}
             processOpen={() => {
               const turnId = row().pip.meta?.turnId;
               return turnId ? (chosen(turnId) ?? false) : false;
@@ -1936,18 +1981,12 @@ export function TranscriptRow(props: { row: ChatRow; activityMaxHeight: number }
               const turnId = row().pip.meta?.turnId;
               if (turnId) toggleTurn(turnId, chosen(turnId) ?? false, false);
             }}
-          />
-        )}
-      </If>
-      <If when={of("media")}>{(row) => <MediaGallery title={row().title} items={row().items} />}</If>
-      <If when={of("pip-footer")}>
-        {(row) => (
-          <PipFooterView
-            row={row()}
             renderCopy={(id, text, cls) => <CopyButton id={id} text={text} label={tr("Copy reply", "复制回复")} class={cls} />}
           />
         )}
       </If>
+      <If when={of("media")}>{(row) => <MediaGallery title={row().title} items={row().items} />}</If>
+      <If when={of("persona-card")}>{(row) => <PersonaCreatedCard card={row().card} />}</If>
       <If when={of("actions")}>{(row) => <ReplyActionsView row={row()} />}</If>
       <If when={of("thinking")}>{(row) => <ThinkingRow row={row()} />}</If>
       <If when={of("bash")}>{(row) => <BashRow row={row()} />}</If>
@@ -1998,6 +2037,7 @@ export function TranscriptRow(props: { row: ChatRow; activityMaxHeight: number }
           <View class="flex-row items-end gap-3">
             <View class="w-7 shrink-0 pb-0.5">
               <PipAvatarBadge
+                presence={props.presence}
                 rowId={() => props.row.id}
                 turnMeta={() => pipSlot()?.meta}
                 processOpen={() => {

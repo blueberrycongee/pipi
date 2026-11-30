@@ -216,15 +216,18 @@ export function derivePipLiveStatus(input: PipStatusInput): PipLiveStatus {
         ...(startedAt !== undefined ? { startedAt } : {}),
       };
     }
-    if (input.activity.kind === "tool" && input.activity.name) {
-      const synthetic: ToolRow = { kind: "tool", id: "_", name: input.activity.name, args: {}, status: "running", output: "", images: 0 };
-      const isAgentTool = classifyTool(input.activity.name).category === "agent";
+    if (input.activity.kind === "tool") {
+      const name = input.activity.name;
+      const synthetic: ToolRow | undefined = name
+        ? { kind: "tool", id: "_", name, args: {}, status: "running", output: "", images: 0 }
+        : undefined;
+      const isAgentTool = name ? classifyTool(name).category === "agent" : false;
       return {
         ...base,
         phase: "tool",
         active: true,
         headline: isAgentTool ? t("Coordinating", "正在协调子会话") : t("Working", "正在处理"),
-        detail: describePipActiveStep(synthetic, input.lang),
+        ...(synthetic ? { detail: describePipActiveStep(synthetic, input.lang) } : {}),
         ...(startedAt !== undefined ? { startedAt } : {}),
       };
     }

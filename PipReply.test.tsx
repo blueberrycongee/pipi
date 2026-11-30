@@ -174,8 +174,11 @@ test("hover message actions form a continuous strip beside incoming and outgoing
   expectContinuousActionStrip(app, "id:pip-sms-bubble", "left");
   expectContinuousActionStrip(app, "id:message-bubble", "right");
 
+  expect(app.count("id:pip-sms-bubble >> label:Copy reply")).toBe(1);
+  expect(app.viewStyle("id:pip-sms-bubble >> label:Copy reply")?.effectiveOpacity).toBe(0);
   await app.hover("id:pip-sms-bubble");
   expect(app.viewStyle("id:pip-sms-bubble >> id:pip-message-actions")?.effectiveOpacity).toBe(1);
+  expect(app.viewStyle("id:pip-sms-bubble >> label:Copy reply")?.effectiveOpacity).toBe(1);
   await app.hover("id:pip-sms-bubble >> id:pip-message-actions");
   expect(app.viewStyle("id:pip-sms-bubble >> id:pip-message-actions")?.effectiveOpacity).toBe(1);
   await app.press("id:pip-sms-bubble >> id:pip-message-actions");
@@ -410,6 +413,81 @@ test("pure image user messages expose persona actions and focus without an empty
 });
 
 
+test("menus on an image-plus-text user message anchor to the text bubble while reply lifts the whole cluster", async () => {
+  const image = { type: "image", data: PNG_1X1, mimeType: "image/png" };
+  const history = JSON.stringify([
+    { role: "assistant", content: [{ type: "text", text: "Send me anything." }], provider: "test", model: "test", timestamp: 1, stopReason: "stop" },
+    { role: "user", content: [{ type: "text", text: "look at this screenshot" }, image], timestamp: 2 },
+    { role: "assistant", content: [{ type: "text", text: "Got it." }], provider: "test", model: "test", timestamp: 3, stopReason: "stop" },
+  ]);
+  const app = await launch({ "harness.scenario": "history", "harness.history": history });
+  await app.press("id:sidebar-pip");
+  await app.waitFor("id:message-image");
+  await app.waitFor("id:message-bubble");
+  const imageBox = app.layout("id:message-image")!;
+  const bubble = app.layout("id:message-bubble")!;
+  expect(imageBox.y + imageBox.height).toBeLessThanOrEqual(bubble.y);
+
+  // The tapback capsule seats just above the text bubble — never above the images.
+  await app.longPress("id:message-bubble");
+  await app.waitFor("id:pip-tapback-capsule");
+  let menu = app.layout("id:pip-message-menu")!;
+  expect(menu.y + menu.height).toBeLessThanOrEqual(bubble.y - 7);
+  expect(menu.y).toBeGreaterThan(imageBox.y);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:pip-message-menu"));
+
+  // The ... menu keeps its side seat beside the bubble, centered on the bubble.
+  await app.press("id:message-bubble >> id:pip-message-actions");
+  await app.waitFor("id:pip-message-menu");
+  menu = app.layout("id:pip-message-menu")!;
+  expectMenuInsideWindow(menu, 1180, 1100);
+  expect(menu.x + menu.width).toBeLessThanOrEqual(bubble.x - 7);
+  expect(near(menu.y + menu.height / 2, bubble.y + bubble.height / 2)).toBe(true);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:pip-message-menu"));
+
+  // Reply focus still measures the whole cluster: images and bubble veil, and
+  // the lift lands where the cluster stood.
+  await app.rightClick("id:message-bubble");
+  await app.waitFor("id:pip-message-menu");
+  await app.press("id:pip-menu-reply");
+  await app.waitFor("id:pip-reply-focus-layer");
+  expect(app.count("id:message-image")).toBe(0);
+  expect(app.count("id:message-bubble")).toBe(0);
+  const focus = app.layout("id:pip-reply-focus-bubble")!;
+  expect(near(focus.y, imageBox.y)).toBe(true);
+  expect(focus.y + focus.height).toBeGreaterThanOrEqual(bubble.y + bubble.height - 1);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:pip-reply-focus-layer"));
+  expect(app.count("id:message-bubble")).toBe(1);
+  expect(app.count("id:message-image")).toBe(1);
+});
+
+test("menus on an image-only user message anchor to the media block", async () => {
+  const image = { type: "image", data: PNG_1X1, mimeType: "image/png" };
+  const history = JSON.stringify([
+    { role: "assistant", content: [{ type: "text", text: "Send me anything." }], provider: "test", model: "test", timestamp: 1, stopReason: "stop" },
+    { role: "user", content: [image], timestamp: 2 },
+    { role: "assistant", content: [{ type: "text", text: "Got it." }], provider: "test", model: "test", timestamp: 3, stopReason: "stop" },
+  ]);
+  const app = await launch({ "harness.scenario": "history", "harness.history": history });
+  await app.press("id:sidebar-pip");
+  await app.waitFor("id:message-image");
+  expect(app.count("id:message-bubble")).toBe(0);
+  const imageBox = app.layout("id:message-image")!;
+
+  // With no text bubble the media node is the anchor: the menu seats beside it.
+  await app.rightClick("id:message-image");
+  await app.waitFor("id:pip-message-menu");
+  const menu = app.layout("id:pip-message-menu")!;
+  expectMenuInsideWindow(menu, 1180, 1100);
+  expect(menu.x + menu.width).toBeLessThanOrEqual(imageBox.x - 7);
+  expect(near(menu.y + menu.height / 2, imageBox.y + imageBox.height / 2)).toBe(true);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:pip-message-menu"));
+});
+
 test("file-only user messages never quote or focus their attachment wire markup", async () => {
   const attachment = '<attachment path="/tmp/review.png" kind="image" mime="image/png" size="12" />';
   const history = JSON.stringify([{ role: "user", content: attachment, timestamp: 1 }]);
@@ -607,15 +685,15 @@ test("the focus replica tracks the conversation when it scrolls", async () => {
 
   // The replica moves with the scrolled conversation by the same delta as a sibling row.
   const copyBefore = app.layout("id:pip-reply-focus-bubble")!;
-  const refBefore = (app.layout("text:filler answer 15") ?? app.layout("text:filler question 15"))!;
+  const refBefore = app.layout("text:filler answer 18")!;
   expect(refBefore).toBeTruthy();
-  await app.scroll("label:Conversation", -160);
+  await app.scroll("label:Conversation", -60);
   await app.waitUntil(() => {
-    const moved = app.layout("text:filler answer 15") ?? app.layout("text:filler question 15");
+    const moved = app.layout("text:filler answer 18");
     return Boolean(moved && refBefore && Math.abs(moved.y - refBefore.y) > 40);
   });
   const copyAfter = app.layout("id:pip-reply-focus-bubble")!;
-  const refAfter = (app.layout("text:filler answer 15") ?? app.layout("text:filler question 15"))!;
+  const refAfter = app.layout("text:filler answer 18")!;
   const copyDelta = copyAfter.y - copyBefore.y;
   const refDelta = refAfter.y - refBefore.y;
   expect(Math.abs(copyDelta)).toBeGreaterThan(40);

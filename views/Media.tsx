@@ -435,6 +435,9 @@ export function InlineFileCard(props: { item: MediaItem; compact?: boolean; stat
         </View>
         <View class="min-w-0 flex-1">
           <Text class={`truncate ${uiType("sm")} font-medium text-foreground`}>{props.item.title}</Text>
+          <If when={props.item.caption}>
+            {(c) => <Text class={`truncate ${uiType("xs")} text-muted-foreground`}>{c()}</Text>}
+          </If>
           <Text class={`truncate ${uiType("xs")} tabular-nums ${isMissing() ? "text-destructive" : "text-subtle"}`}>{metaText()}</Text>
         </View>
       </BaseButton>

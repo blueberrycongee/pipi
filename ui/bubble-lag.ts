@@ -22,19 +22,19 @@ import { isSmsBubbleFlying } from "./pip-throw";
  * the arrival falls `min(rank, RANKS) * STEP` points behind the scroll (scaled
  * by how far the column moves, never past `CAP`), reaching it over
  * `RISE + rank * RISE_STEP` ms as the list pulls away, then springs home on a
- * near-critically damped spring (ζ ≈ 0.93: no oscillation, a 0.1pt overshoot
- * at most). Neighbours differ by `STEP` at most, well under the 3pt between
+ * firmly damped spring (ζ ≈ 0.92) that gathers home inside the scroll's own
+ * settle window. Neighbours differ by `STEP` at most, well under the 3pt between
  * clustered bubbles, so rows never touch.
  */
 export const LAG = {
-  STEP: 1.3,
-  CAP: 6.5,
+  STEP: 0.6,
+  CAP: 2.4,
   RANKS: 6,
   /** The glide the amplitudes are tuned for: a one-line bubble and its seat. */
   REFERENCE_GAP: 64,
-  RISE: 48,
-  RISE_STEP: 9,
-  SPRING: { stiffness: 240, damping: 28, mass: 1 },
+  RISE: 28,
+  RISE_STEP: 4,
+  SPRING: { stiffness: 420, damping: 38, mass: 1 },
 } as const;
 
 interface Wave {

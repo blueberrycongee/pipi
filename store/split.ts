@@ -10,6 +10,7 @@ import {
   findKnownSessionSummary,
   isChatFolder,
   lastProject,
+  newSession,
   onStoreTeardown,
   sessionState,
   workspacePath,
@@ -49,6 +50,8 @@ export type SplitTarget =
       ref: string;
       file?: string;
       daemonId?: string;
+      /** Personal-agent identity when the chat is one (`"default"` is Pip). */
+      personaId?: string;
       cwd?: string;
       agentId?: string;
       title?: string;
@@ -165,6 +168,7 @@ export function splitTargetFromTab(tab: OpenTab): SplitTarget {
     ref: file || tab.ref,
     file,
     daemonId,
+    ...(ds?.persona ? { personaId: ds.personaId ?? "default" } : {}),
     cwd: ds?.cwd ?? (untracked(activeProjectPath) || untracked(workspacePath)),
     agentId: ds?.agentId ?? summary?.agentId,
     title: chatTabTitle(tab),
@@ -200,8 +204,8 @@ export function isTabInSplit(tab: OpenTab): boolean {
  * If `target` is already the primary pane's active surface:
  * - when another tab is open on the strip, the primary pane switches to that
  *   neighbour so the dragged surface moves cleanly into the requested split;
- * - when it is the only open surface, a fresh split chat opens beside it so
- *   dragging even a single tab still gives an immediate side-by-side chat.
+ * - when it is the only open surface, the primary pane starts a fresh session
+ *   so the dragged surface itself still opens in the requested split.
  */
 export function openSplit(target: SplitTarget, side: SplitSide = "right") {
   let effective = target;
@@ -210,8 +214,12 @@ export function openSplit(target: SplitTarget, side: SplitSide = "right") {
     const others = untracked(openTabs).filter((t) => tabId(t) !== active);
     if (others.length > 0) {
       selectTab(others[0]);
+    } else if (target.kind === "chat") {
+      // The dragged surface itself is the split's content. With no neighbour
+      // tab to land on, the primary pane starts a fresh session instead.
+      void newSession();
     } else {
-      effective = newChatSplitTarget(target.kind === "chat" ? target.cwd : undefined);
+      effective = newChatSplitTarget(undefined);
     }
   }
   if (effective.kind === "doc") ensureDoc(effective.path);

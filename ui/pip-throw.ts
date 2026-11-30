@@ -7,32 +7,35 @@
 //    exact origin synchronously and clears the input immediately for bursts.
 // 2. The real message row mounts at its final full height inside `<List>` with
 //    `opacity: 0` while in flight, so the native bottom-follow scroll makes
-//    room cleanly without any vertical curtain clipping.
-// 3. The instant Enter is pressed, liquid elastic keyframes (`scaleX`,
-//    `scaleY`), the blue pill's wrap (`bgScaleX`, `bgOpacity`), ink crossfades,
-//    the tail fade and a small momentum-free takeoff all start on the UI
-//    thread — no first-frame stall, no rAF loop, no `.set()`. The flight
-//    springs never launch toward a guessed width: they start from the first
-//    exact slot measurement, so a wide bubble cannot be flung right and snapped
-//    back.
+//    room cleanly without any vertical curtain clipping. The composer's own
+//    multiline shrink is predicted in the same commit, so the list performs one
+//    net scroll rather than jumping down and back up.
+// 3. The instant Enter is pressed, the uniform scale, blue capsule opacity,
+//    ink crossfades, tail fade and the position springs all start on the UI
+//    thread — no first-frame stall, no rAF loop. The clone is anchored by its
+//    right-bottom corner, exactly as the settled bubble is; its width morph is
+//    a native `clip-path` transition, so glyphs are never non-uniformly
+//    stretched or re-wrapped during flight.
 // 4. The real bubble's slot is measured once a frame after mount and confirmed
 //    once on the next frame (the first read can race bottom-follow's scroll
 //    correction). Because a vertical list's content position is
-//    scroll-invariant (`measuredY + scrollY` never changes as the list
+//    scroll-invariant (`measuredBottom + scrollY` never changes as the list
 //    scrolls), every later scroll event retargets the native springs
 //    arithmetically — bursts, bottom-follow adjustments and animated returns
 //    to bottom are tracked with zero additional `measure()` calls.
 // 5. Handoff removes the clone and reveals the real bubble in one `batch()`
-//    commit frame the moment the native springs settle (sub-pixel landing,
-//    zero flicker, zero ghosting).
+//    commit frame once the arc's controlled overshoot has played out and the
+//    target has been quiet (sub-pixel landing, zero flicker, zero ghosting).
 
 import {
+  Animated,
   type AnimatedValue,
   batch,
   createAnimatedValue,
   Easing,
   reduceMotion,
   signal,
+  type Signal,
   untracked,
   type ViewRef,
 } from "nsh";
@@ -60,6 +63,11 @@ export interface ThrowTelemetry {
   frames: number;
   movedX: number;
   movedY: number;
+  /** Fixed width of the positioning unit, for converting its right edge back to the bubble's. */
+  unitWidth: number;
+  /** Measured final bubble size. */
+  targetWidth: number;
+  targetHeight: number;
   /** How many times the real bubble slot was measured across the bridge. */
   measures: number;
   /** How many times the native springs were retargeted after the initial launch. */
@@ -72,26 +80,37 @@ export interface SmsThrowFlight {
   folded: boolean;
   origin: ThrowRect;
   maxWidth: number;
+  /** Fixed unscaled width of the throw unit. Its visual capsule is clipped narrower from the left; the right edge never moves within it. */
+  unitWidth: number;
+  /** The capsule width at lift-off: input text width plus bubble padding on both sides. */
+  inputCapsuleWidth: number;
+  /** Current left inset of the capsule clip in the unit's unscaled coordinates. */
+  clipInset: Signal<number>;
   tx: AnimatedValue;
   ty: AnimatedValue;
   bgOpacity: AnimatedValue;
   darkTextOpacity: AnimatedValue;
   whiteTextOpacity: AnimatedValue;
   tailOpacity: AnimatedValue;
-  scaleX: AnimatedValue;
-  scaleY: AnimatedValue;
-  bgScaleX: AnimatedValue;
+  scale: AnimatedValue;
+  /** Translation of the zero-height positioning unit; `ty` is its right-bottom anchor line. */
   startX: number;
   startY: number;
   targetX: number;
   targetY: number;
   targetWidth: number;
   targetHeight: number;
+  estimatedWidth: number;
+  estimatedHeight: number;
+  /** How much the composer input will collapse when the draft clears, predicted synchronously at send. */
+  composerShrink: number;
+  /** Estimated net list displacement after that collapse, used by the elastic lag wave. */
+  netDisplacement: number;
   hasMeasuredTarget: boolean;
   startedAt: number;
   measures: number;
   retargets: number;
-  /** Scroll-invariant content position of the slot (`measuredY + scrollY`). */
+  /** Scroll-invariant content position of the slot's bottom (`measuredBottom + scrollY`). */
   invariantY: number;
   measuringTarget: boolean;
   measureScheduled: boolean;
@@ -105,6 +124,7 @@ export interface SmsThrowFlight {
   springSeq: number;
   finished: boolean;
   cancelled: boolean;
+  clipStartFrame?: number;
   finishTimer?: ReturnType<typeof setTimeout>;
   maxTimer?: ReturnType<typeof setTimeout>;
   fallbackTimer?: ReturnType<typeof setTimeout>;
@@ -115,37 +135,48 @@ const BUBBLE_PAD_X = 14;
 const BUBBLE_PAD_Y = 8;
 
 /**
- * Native spring parameters — X converges slightly ahead of Y to carve the natural
- * upward-right iMessage throw arc, settling crisply in ~280–320ms with almost no
- * residual oscillation (ζx ≈ 0.96, ζy ≈ 0.93).
+ * Native spring parameters measured frame-by-frame from macOS iMessage. X is
+ * the tauter of the two so the right edge reaches its rail first; Y is allowed
+ * a light 2–3pt upward overshoot before it falls back into the seat.
  */
-const THROW_SPRING_X = { stiffness: 550, damping: 45, mass: 1 };
-const THROW_SPRING_Y = { stiffness: 360, damping: 35, mass: 1 };
+const THROW_SPRING_X = { stiffness: 300, damping: 30, mass: 1 };
+const THROW_SPRING_Y = { stiffness: 155, damping: 18.5, mass: 1 };
 
-/** Blue pill bloom, wrap & text ink crossfade duration (ms). */
-const MORPH_MS = 90;
-/** The blue capsule blooms by a fixed visual amount, not a percentage of a wide bubble. */
-const BG_SCALEX_EXTRA_PT = 14;
-const BG_SCALEX_MAX = 1.15;
+/** Uniform whole-bubble scale, anchored at the right-bottom corner. */
+const SCALE_START = 0.98;
+const SCALE_CONTRACT = 0.84;
+const SCALE_CONTRACT_MS = 150;
+const SCALE_SPRING = { stiffness: 190, damping: 21, mass: 1 };
+
+/** Morph channel timing (ms), all measured from the real-device send films. */
+const WIDTH_MORPH_MS = 170;
+const BG_OPACITY_MS = 170;
+const DARK_TEXT_OUT_MS = 130;
+const WHITE_TEXT_IN_DELAY_MS = 30;
+const WHITE_TEXT_IN_END_MS = 170;
+const TAIL_IN_MS = 140;
+/** CSS easeOutCubic, used by the native clip-path width transition. */
+const EASE_OUT_CUBIC_CSS = "cubic-bezier(0.33, 1, 0.68, 1)";
+
 /** If the row never reaches layout (a virtualized edge case), continue toward the conservative estimate rather than freezing mid-air. */
 const MEASURE_FALLBACK_MS = 140;
-/** Liquid elastic takeoff: the whole unit tightens slightly, stretches vertically
- * at the rise peak and settles back to 1.0 before landing. */
-const SCALE_START = 0.94;
-const SCALE_MS = 285;
-/** Tail fades in softly during the second half of the arc as the bubble docks right. */
-const TAIL_START_MS = 120;
-const TAIL_END_MS = 235;
-/** Visual settle window (ms) after the slot last moved: with THROW_SPRING_X/Y the
- * arc is visually at rest ~300–340ms after the final retarget (the native
- * spring promise resolves far later — its rest threshold is strict by design —
- * long after the motion has visibly stopped). Handoff waits for a quiet target
- * so the clone never snaps while chasing a scrolling or streaming transcript. */
-const SETTLE_MS = 380;
+/** Visual settle window after the slot last moved. With the measured springs
+ * this lets the small upward overshoot fall back fully before handoff. */
+const SETTLE_MS = 460;
 /** Hard safety ceiling (ms) so no orphan clone can ever linger on screen. */
-const MAX_FLIGHT_MS = 900;
-/** Retarget only when the slot moved visibly; sub-pixel scroll noise is ignored. */
+const MAX_FLIGHT_MS = 850;
+/** Retarget only when the slot moved visibly; early layout noise gets a wider deadband. */
 const RETARGET_EPS_PT = 0.3;
+const RETARGET_EARLY_EPS_PT = 1.5;
+const RETARGET_EARLY_MS = 120;
+/** The composer placeholder may return once the clone's left edge has cleared the field. */
+const LAUNCH_HIDE_MS = 120;
+
+/** The footer slot a send reserves (`36pt` while Throw hands off to the run) and the bottom padding inside an SMS row. */
+const PIP_THROW_RESERVED_FOOTER_HEIGHT = 36;
+const SMS_ROW_BOTTOM_PAD = 1.5;
+/** A cluster-leading bubble's top padding; used only for the conservative short-content estimate. */
+const SMS_ROW_LEAD_PAD = 14;
 
 const flights = signal<SmsThrowFlight[]>([]);
 const flyingIds = signal<ReadonlySet<string>>(new Set());
@@ -175,7 +206,16 @@ export function setSmsThrowMeasureDelayForHarness(ms: number) {
   measureDelayForHarness = Math.max(0, Math.min(200, ms));
 }
 /** Latest scroll metrics mirrored from the chat pane's own `onScroll` (no extra bridge traffic). */
-const scrollMetrics = { offset: 0, maxOffset: 0, lastEventAt: 0 };
+const scrollMetrics = { offset: 0, maxOffset: 0, contentHeight: 0, viewportHeight: 0, lastEventAt: 0 };
+
+/** Composer geometry mirrored while the primary message bar is mounted. */
+const composerInputMetrics = { frameHeight: 0, restHeight: 0 };
+let pendingSendInputSnapshot: { frameHeight: number; restHeight: number } | undefined;
+/** The list's current bottom padding (`foot().end`), mirrored by the chat pane. */
+let throwFootEnd = 0;
+/** The active persona surface's currently laid-out working-footer slot: 0 at rest, 36 while reserved. */
+let throwWorkingFooterHeight = 0;
+let composerShrinkListener: ((shrink: number) => void) | undefined;
 
 export const activeThrowFlights = () => flights();
 
@@ -197,6 +237,56 @@ export function smsThrowTelemetry(): readonly ThrowTelemetry[] {
 
 export function clearSmsThrowTelemetry() {
   telemetry.length = 0;
+}
+
+function smsColumnWidth() {
+  return Math.min(Math.max(200, paneWidth - 48), 720);
+}
+
+/** The single width basis shared by throw estimation and `UserRow`'s pre-layout fold decision. */
+export function currentSmsBubbleInnerWidth() {
+  return Math.max(40, Math.floor(smsColumnWidth() * 0.72) - 2 * BUBBLE_PAD_X);
+}
+
+/** The net upward displacement estimated for one in-flight user bubble, after the composer collapse. */
+export function smsThrowNetDisplacement(rowId: string): number | undefined {
+  return untracked(flights).find((flight) => flight.id === rowId)?.netDisplacement;
+}
+
+/** Mirrors the message bar input's current and resting frame heights. */
+export function noteSmsComposerInputMetrics(frameHeight: number, restHeight: number) {
+  composerInputMetrics.frameHeight = Math.max(0, frameHeight);
+  composerInputMetrics.restHeight = Math.max(0, restHeight);
+}
+
+/**
+ * Captures the input height in the send press's own turn, before the cleared
+ * draft can resize it. Harnesses and direct `send()` calls fall back to the
+ * continuously mirrored metrics above.
+ */
+export function captureSmsComposerSendSnapshot(frameHeight: number, restHeight: number) {
+  const snapshot = { frameHeight: Math.max(0, frameHeight), restHeight: Math.max(0, restHeight) };
+  pendingSendInputSnapshot = snapshot;
+  queueMicrotask(() => {
+    if (pendingSendInputSnapshot === snapshot) pendingSendInputSnapshot = undefined;
+  });
+}
+
+/** Mirrors the conversation list's composer-dependent bottom padding. */
+export function noteThrowFootEnd(end: number) {
+  throwFootEnd = Math.max(0, end);
+}
+
+export function noteThrowWorkingFooterHeight(height: number) {
+  throwWorkingFooterHeight = Math.max(0, height);
+}
+
+/** The chat pane's one listener for a synchronous composer-collapse prediction. */
+export function registerSmsThrowComposerShrinkListener(listener: ((shrink: number) => void) | undefined) {
+  composerShrinkListener = listener;
+  return () => {
+    if (composerShrinkListener === listener) composerShrinkListener = undefined;
+  };
 }
 
 export function setThrowPaneSize(width: number, height: number) {
@@ -242,11 +332,13 @@ export function unregisterThrowScrollValue(value: AnimatedValue) {
  * Mirrors the conversation list's scroll metrics (already flowing into the chat
  * pane's own `onScroll` — zero extra bridge cost). Content-height growth and
  * scroll movement both shift the bubble slot on screen; because each flight
- * keeps the slot's scroll-invariant content position, retargeting here is pure
- * arithmetic — never another `measure()`.
+ * keeps the slot's scroll-invariant bottom content position, retargeting here
+ * is pure arithmetic — never another `measure()`.
  */
 export function noteThrowScrollMetrics(offsetY: number, contentHeight: number, viewportHeight: number) {
   scrollMetrics.offset = offsetY;
+  scrollMetrics.contentHeight = contentHeight;
+  scrollMetrics.viewportHeight = viewportHeight;
   scrollMetrics.maxOffset = Math.max(0, contentHeight - viewportHeight);
   scrollMetrics.lastEventAt = Date.now();
   const active = untracked(flights);
@@ -334,8 +426,8 @@ export function invalidateSmsThrowTarget(rowId: string) {
  * on the next frame. The first read bends the already-running estimate spring
  * onto the exact slot with its velocity intact; the confirmation catches a
  * bottom-follow scroll correction that can race the first read and otherwise
- * leaves `measuredY + scrollY` inconsistent. Never a per-frame loop: two reads
- * are the ceiling a healthy row ever reaches. */
+ * leaves `measuredBottom + scrollY` inconsistent. Never a per-frame loop: two
+ * reads are the ceiling a healthy row ever reaches. */
 function scheduleTargetMeasure(flight: SmsThrowFlight) {
   if (flight.measureScheduled || flight.measureConfirmed || flight.cancelled || flight.finished) return;
   if (flight.hasMeasuredTarget && flight.measureAttempts >= 2) return;
@@ -384,12 +476,14 @@ function measureFlightTarget(flight: SmsThrowFlight) {
       flight.targetShifted = false;
       flight.targetWidth = bubbleBox.bounds.size.width;
       flight.targetHeight = bubbleBox.bounds.size.height;
-      // Scroll-invariant content position: measuredY + scrollY at the same
-      // instant. As the list scrolls, the slot's on-screen position is always
-      // `invariantY - offset` — every later scroll event retargets with math.
-      flight.invariantY = measuredY + scrollY;
+      flight.clipInset.set(Math.max(0, flight.unitWidth - flight.targetWidth));
+      // Scroll-invariant content bottom: measuredBottom + scrollY at the same
+      // instant. As the list scrolls, the slot bottom's on-screen position is
+      // always `invariantY - offset` — every later scroll event retargets with math.
+      const measuredBottom = measuredY + flight.targetHeight;
+      flight.invariantY = measuredBottom + scrollY;
       flight.hasMeasuredTarget = true;
-      retargetFlight(flight, measuredX, flight.invariantY - scrollMetrics.maxOffset, firstMeasure || wasShifted);
+      retargetFlight(flight, measuredX + flight.targetWidth - flight.unitWidth, flight.invariantY - scrollMetrics.maxOffset, firstMeasure || wasShifted);
       if (firstMeasure) scheduleTargetMeasure(flight);
       else flight.measureConfirmed = true;
     })
@@ -398,12 +492,23 @@ function measureFlightTarget(flight: SmsThrowFlight) {
     });
 }
 
+function armSettleClock(flight: SmsThrowFlight) {
+  clearTimeout(flight.finishTimer);
+  flight.finishTimer = setTimeout(() => settleFlight(flight), SETTLE_MS);
+}
+
 /** Starts or seamlessly retargets the native flight springs. Re-invoking
  * `spring()` interrupts the running one on the UI thread — the arc bends toward
- * its corrected slot with no JS per frame and no visible restart. */
+ * its corrected slot with its velocity intact, never a per-frame JS loop. */
 function retargetFlight(flight: SmsThrowFlight, x: number, y: number, force = false) {
   if (flight.cancelled || flight.finished) return;
-  if (!force && Math.abs(x - flight.targetX) < RETARGET_EPS_PT && Math.abs(y - flight.targetY) < RETARGET_EPS_PT) return;
+  const eps = Date.now() - flight.startedAt < RETARGET_EARLY_MS ? RETARGET_EARLY_EPS_PT : RETARGET_EPS_PT;
+  if (Math.abs(x - flight.targetX) < eps && Math.abs(y - flight.targetY) < eps) {
+    // A measurement that confirms the estimate still has to start the settle
+    // clock: the launch's own clock is deliberately left unarmed until then.
+    if (force) armSettleClock(flight);
+    return;
+  }
   clearTimeout(flight.fallbackTimer);
   flight.fallbackTimer = undefined;
   const isRetarget = flight.springSeq > 0;
@@ -411,15 +516,13 @@ function retargetFlight(flight: SmsThrowFlight, x: number, y: number, force = fa
   flight.targetY = y;
   if (isRetarget) flight.retargets++;
   flight.springSeq++;
-  clearTimeout(flight.finishTimer);
   void flight.tx.spring(x, THROW_SPRING_X);
   void flight.ty.spring(y, THROW_SPRING_Y);
   // Land once the spring has had its visual settle window. Retargets (burst,
   // streaming growth) reset the clock; a list still scrolling holds the handoff
   // until it rests, because only then does the real bubble arrive at the resting
   // slot the clone has been covering.
-  clearTimeout(flight.finishTimer);
-  flight.finishTimer = setTimeout(() => settleFlight(flight), SETTLE_MS);
+  armSettleClock(flight);
 }
 
 function settleFlight(flight: SmsThrowFlight) {
@@ -440,7 +543,21 @@ function settleFlight(flight: SmsThrowFlight) {
     retargetFlight(flight, flight.targetX, flight.invariantY - scrollMetrics.offset, true);
     return;
   }
-  finishFlight(flight);
+  // The quiet-target window is a minimum, not a license to cut the controlled
+  // fallback short. Read the compositor position once at handoff; if the last
+  // fraction of the spring is still in flight, check again shortly rather than
+  // visibly snapping the bubble down into its seat.
+  void Promise.all([flight.tx.getValue(), flight.ty.getValue()])
+    .then(([x, y]) => {
+      if (flight.cancelled || flight.finished) return;
+      if (Math.hypot(x - flight.targetX, y - flight.targetY) > 0.3) {
+        clearTimeout(flight.finishTimer);
+        flight.finishTimer = setTimeout(() => settleFlight(flight), 32);
+        return;
+      }
+      finishFlight(flight);
+    })
+    .catch(() => finishFlight(flight));
 }
 
 function finishFlight(flight: SmsThrowFlight) {
@@ -449,6 +566,8 @@ function finishFlight(flight: SmsThrowFlight) {
   clearTimeout(flight.finishTimer);
   clearTimeout(flight.maxTimer);
   clearTimeout(flight.fallbackTimer);
+  cancelAnimationFrame(flight.clipStartFrame);
+  flight.clipStartFrame = undefined;
   const now = Date.now();
   // Snap every channel to its exact final value in the same frame the clone is
   // removed and the real bubble revealed — because the target tracks the slot's
@@ -459,9 +578,8 @@ function finishFlight(flight: SmsThrowFlight) {
   flight.whiteTextOpacity.set(1);
   flight.darkTextOpacity.set(0);
   flight.tailOpacity.set(1);
-  flight.scaleX.set(1);
-  flight.scaleY.set(1);
-  flight.bgScaleX.set(1);
+  flight.scale.set(1);
+  if (flight.targetWidth > 0) flight.clipInset.set(Math.max(0, flight.unitWidth - flight.targetWidth));
   telemetry.push({
     id: flight.id,
     originX: Math.round(flight.startX * 10) / 10,
@@ -475,6 +593,9 @@ function finishFlight(flight: SmsThrowFlight) {
     frames: 0,
     movedX: Math.round((flight.targetX - flight.startX) * 10) / 10,
     movedY: Math.round((flight.targetY - flight.startY) * 10) / 10,
+    unitWidth: Math.round(flight.unitWidth * 10) / 10,
+    targetWidth: Math.round(flight.targetWidth * 10) / 10,
+    targetHeight: Math.round(flight.targetHeight * 10) / 10,
     measures: flight.measures,
     retargets: flight.retargets,
   });
@@ -490,45 +611,41 @@ function finishFlight(flight: SmsThrowFlight) {
   });
 }
 
-/** Starts the elastic deformation, pill wrap, ink crossfades and tail fade —
+/** Starts the uniform scale, capsule opacity, ink crossfades and tail fade —
  * all native keyframes/timings on the UI thread, started the instant Enter is
  * pressed so the very first frame is already alive. */
 function startMorphAnimations(flight: SmsThrowFlight) {
   const easeOutCubic = Easing.out(Easing.cubic);
-  const easeInOutCubic = Easing.inOut(Easing.cubic);
-  // Liquid vertical stretch: tightens at takeoff, peaks ~1.05 at the rise's
-  // acceleration peak (~108ms), dips a hair below 1 and settles exactly at 1.
-  void flight.scaleY.keyframes(
-    [
-      { offset: 0, value: SCALE_START, easing: easeOutCubic },
-      { offset: 0.38, value: 1.05, easing: easeInOutCubic },
-      { offset: 0.72, value: 0.997, easing: easeOutCubic },
-      { offset: 1, value: 1 },
-    ],
-    { duration: SCALE_MS },
-  );
-  // Counter-squash: the width stays slightly narrow through the stretch, then
-  // returns to 1.0 with the faintest organic overshoot.
-  void flight.scaleX.keyframes(
-    [
-      { offset: 0, value: SCALE_START, easing: easeOutCubic },
-      { offset: 0.38, value: 0.976, easing: easeInOutCubic },
-      { offset: 0.72, value: 1.004, easing: easeOutCubic },
-      { offset: 1, value: 1 },
-    ],
-    { duration: SCALE_MS },
-  );
-  // The blue capsule blooms slightly wider than the words and hugs them within
-  // MORPH_MS — never the whole empty input row.
-  void flight.bgScaleX.timing(1, { duration: MORPH_MS, easing: easeOutCubic });
-  void flight.bgOpacity.timing(1, { duration: MORPH_MS, easing: easeOutCubic });
-  void flight.whiteTextOpacity.timing(1, { duration: MORPH_MS, easing: easeOutCubic });
-  void flight.darkTextOpacity.timing(0, { duration: MORPH_MS, easing: easeOutCubic });
-  void flight.tailOpacity.timing(1, {
-    duration: TAIL_END_MS - TAIL_START_MS,
-    delay: TAIL_START_MS,
-    easing: Easing.out(Easing.quad),
+  const easeOutQuad = Easing.out(Easing.quad);
+  // 0.98 → 0.84 as the throw gathers itself, then one uniform spring home.
+  // There is deliberately no scaleX/scaleY split: glyphs keep their shapes.
+  void Animated.sequence([
+    Animated.timing(flight.scale, { toValue: SCALE_CONTRACT, duration: SCALE_CONTRACT_MS, easing: easeOutCubic }),
+    Animated.spring(flight.scale, { toValue: 1, ...SCALE_SPRING }),
+  ]).start();
+  void flight.bgOpacity.timing(1, { duration: BG_OPACITY_MS, easing: easeOutQuad });
+  void flight.darkTextOpacity.timing(0, { duration: DARK_TEXT_OUT_MS, easing: easeOutCubic });
+  void flight.whiteTextOpacity.timing(1, {
+    duration: WHITE_TEXT_IN_END_MS - WHITE_TEXT_IN_DELAY_MS,
+    delay: WHITE_TEXT_IN_DELAY_MS,
+    easing: easeOutCubic,
   });
+  void flight.tailOpacity.timing(1, { duration: TAIL_IN_MS, easing: easeOutQuad });
+}
+
+/** The conservative resting bottom of the new bubble before its row has laid out. */
+function estimateRestingBubbleBottom(estimatedHeight: number, composerShrink: number) {
+  const viewport = scrollMetrics.viewportHeight || paneHeight;
+  const footAfter = Math.max(0, throwFootEnd - composerShrink);
+  const pinnedBottom = viewport - footAfter - PIP_THROW_RESERVED_FOOTER_HEIGHT - SMS_ROW_BOTTOM_PAD;
+  if (scrollMetrics.contentHeight <= 0) return Math.max(48, pinnedBottom);
+  // In a short, unpinned conversation the padding under the list does not push
+  // the rows: estimate the slot from the footer's current content position
+  // instead. When the content does fill the viewport, the pinned bottom is the
+  // higher of the two and correctly wins the min.
+  const footerTop = scrollMetrics.contentHeight - Math.max(throwFootEnd, footAfter) - throwWorkingFooterHeight;
+  const flowingBottom = footerTop + estimatedHeight + SMS_ROW_LEAD_PAD;
+  return Math.max(48, Math.min(pinnedBottom, flowingBottom));
 }
 
 /**
@@ -543,7 +660,7 @@ export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: bo
   if (untracked(reduceMotion)) return false;
   if (!text.trim() || !layerRoot) return false;
 
-  const colW = Math.min(Math.max(200, paneWidth - 48), 720);
+  const colW = smsColumnWidth();
   const colLeft = Math.max(24, (paneWidth - colW) / 2);
   const maxWidth = Math.floor(colW * 0.72);
 
@@ -554,21 +671,38 @@ export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: bo
     height: 32,
   };
 
-  // Place the clone so its text top-left (`x + BUBBLE_PAD_X`, `y + BUBBLE_PAD_Y`)
-  // coincides pixel-for-pixel with the text's position inside the composer input.
-  const startX = Math.max(4, origin.x - BUBBLE_PAD_X);
-  const startY = Math.max(4, origin.y - BUBBLE_PAD_Y);
+  const snapshot = pendingSendInputSnapshot;
+  pendingSendInputSnapshot = undefined;
+  const inputFrameHeight = snapshot?.frameHeight || composerInputMetrics.frameHeight || origin.height;
+  const inputRestHeight = snapshot?.restHeight || composerInputMetrics.restHeight || inputFrameHeight;
+  const composerShrink = Math.max(0, inputFrameHeight - inputRestHeight);
+  // The composer bottom is stable as a multiline field grows and shrinks in the
+  // docked bar, so the cached bottom remains the right lift-off line even when
+  // the clear happens in this same commit.
+  const originRight = origin.x + origin.width + BUBBLE_PAD_X;
+  const originBottom = origin.y + origin.height;
+
+  // Let the list shrink its composer padding in the caller's same batch. This
+  // is what turns insertion-plus-collapse into one net scroll rather than a
+  // down-then-up double jump.
+  if (composerShrink > 0.5) composerShrinkListener?.(composerShrink);
+
   const folded = Boolean(opts?.folded);
   const fontScale = readingSize() / FONT_SIZES.reading.default;
   const estimate = estimateUserBubbleMetrics(text, maxWidth, fontScale, folded);
-  // Width is padded rather than squeezed: the fallback target may sit left of
-  // the real right-aligned slot, never meaningfully past it.
-  const estimatedWidth = Math.min(maxWidth, estimate.width + 4);
-  const estTargetX = Math.max(colLeft, colLeft + colW - estimatedWidth);
-  // Height deliberately errs shallow: if the estimate is wrong the measured
-  // correction continues upward rather than folding the arc back down.
-  const estTargetY = Math.max(48, startY - estimate.height - 4);
-  const bgScaleXStart = Math.min(BG_SCALEX_MAX, 1 + BG_SCALEX_EXTRA_PT / Math.max(32, estimate.width));
+  const estimatedWidth = Math.min(maxWidth, estimate.width);
+  const inputCapsuleWidth = Math.max(32, origin.width + 2 * BUBBLE_PAD_X);
+  const unitWidth = Math.max(inputCapsuleWidth, maxWidth);
+  const initialInset = Math.max(0, unitWidth - inputCapsuleWidth);
+  const netDisplacement = Math.max(0, estimate.height - composerShrink);
+
+  // The throw unit is zero-height: `ty` is the right-bottom anchor itself, so
+  // no pre-layout height error can move the lift-off or landing bottom edge.
+  const startX = originRight - unitWidth;
+  const startY = originBottom;
+  const rightRail = colLeft + colW;
+  const estTargetX = rightRail - unitWidth;
+  const estTargetY = estimateRestingBubbleBottom(estimate.height, composerShrink);
 
   const now = Date.now();
   const flight: SmsThrowFlight = {
@@ -577,21 +711,26 @@ export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: bo
     folded,
     origin,
     maxWidth,
+    unitWidth,
+    inputCapsuleWidth,
+    clipInset: signal(initialInset),
     tx: createAnimatedValue(startX),
     ty: createAnimatedValue(startY),
     bgOpacity: createAnimatedValue(0),
     darkTextOpacity: createAnimatedValue(1),
     whiteTextOpacity: createAnimatedValue(0),
     tailOpacity: createAnimatedValue(0),
-    scaleX: createAnimatedValue(SCALE_START),
-    scaleY: createAnimatedValue(SCALE_START),
-    bgScaleX: createAnimatedValue(bgScaleXStart),
+    scale: createAnimatedValue(SCALE_START),
     startX,
     startY,
     targetX: estTargetX,
     targetY: estTargetY,
     targetWidth: 0,
     targetHeight: 0,
+    estimatedWidth,
+    estimatedHeight: estimate.height,
+    composerShrink,
+    netDisplacement,
     hasMeasuredTarget: false,
     startedAt: now,
     measures: 0,
@@ -610,11 +749,9 @@ export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: bo
 
   // Start the native animations before publishing the clone: when its view
   // mounts, its channels are already in motion instead of sitting one commit
-  // at their initial values. The estimate is deliberately conservative in the
-  // direction of travel (left of the right-aligned seat, below its final rise),
-  // so the exact measurement keeps bending the arc forward rather than pulling
-  // it back. Do not arm the settle clock yet: a row that never lays out gets
-  // the fallback below first.
+  // at their initial values. The width morph itself is a native clip-path
+  // transition; it is armed one frame after mount so the transition has an
+  // initial clip to leave from.
   startMorphAnimations(flight);
   retargetFlight(flight, estTargetX, estTargetY, true);
   clearTimeout(flight.finishTimer);
@@ -631,10 +768,14 @@ export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: bo
     });
     flights.update((prev) => [...prev.filter((item) => item.id !== rowId), flight]);
   });
+  flight.clipStartFrame = requestAnimationFrame(() => {
+    flight.clipStartFrame = undefined;
+    if (!flight.cancelled && !flight.finished) flight.clipInset.set(Math.max(0, flight.unitWidth - flight.estimatedWidth));
+  });
   launchHideTimer = setTimeout(() => {
     launchHideTimer = undefined;
     launching.set(false);
-  }, MORPH_MS + 45);
+  }, LAUNCH_HIDE_MS);
 
   flight.fallbackTimer = setTimeout(() => {
     flight.fallbackTimer = undefined;
@@ -655,6 +796,8 @@ export function cancelAllSmsThrows() {
     clearTimeout(flight.finishTimer);
     clearTimeout(flight.maxTimer);
     clearTimeout(flight.fallbackTimer);
+    cancelAnimationFrame(flight.clipStartFrame);
+    flight.clipStartFrame = undefined;
   }
   if (active.length === 0 && untracked(flyingIds).size === 0 && !untracked(launching)) return;
   batch(() => {
@@ -671,6 +814,23 @@ export function resetSmsThrows() {
   bubbleNodes.clear();
   scrollMetrics.offset = 0;
   scrollMetrics.maxOffset = 0;
+  scrollMetrics.contentHeight = 0;
+  scrollMetrics.viewportHeight = 0;
   scrollMetrics.lastEventAt = 0;
   refreshComposerOrigin();
 }
+
+/** The CSS radius sequence used by the capsule clip, in top-left/top-right/bottom-right/bottom-left order. */
+export function smsThrowClipRadii(slot?: { first: boolean; last: boolean }): string {
+  if (!slot || (slot.first && slot.last)) return "18px 18px 5px 18px";
+  if (slot.first) return "18px 18px 6px 18px";
+  if (slot.last) return "18px 6px 5px 18px";
+  return "18px 6px 6px 18px";
+}
+
+/** The native transition applied to the capsule clip's width. */
+export const smsThrowClipTransition = {
+  transitionProperty: "clip-path",
+  transitionDuration: WIDTH_MORPH_MS,
+  transitionTimingFunction: EASE_OUT_CUBIC_CSS,
+} as const;

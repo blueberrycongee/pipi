@@ -9,8 +9,8 @@ import { pipAnchor } from "../lib/pip-anchors";
 import { createPipLongPress } from "../lib/pip-long-press";
 import { derivePipLiveStatus, formatElapsedCompact, type PipLiveStatus, type PipPhase } from "../lib/pip-status";
 import { Pip } from "../mascot/Pip";
+import type { CoatId, Mood } from "../mascot/geometry";
 import {
-  type PipFooterRow,
   type PipTurnMeta,
   spokenDuration,
 } from "../pi/turns";
@@ -57,10 +57,11 @@ import {
   useSmsCompanionEntrance,
 } from "../ui/motion";
 import { traceMotion } from "../ui/motion-trace";
+import { activeThrowFlights, noteThrowWorkingFooterHeight } from "../ui/pip-throw";
 import { FOCUS_RING, HOVER_REVEAL, POPUP, PRESS, PRESS_SCALE } from "../ui/styles";
 import { uiType } from "../ui/typography";
 import { PersonaAvatar } from "./PersonaAvatar";
-import { PipMessageAdornments, PipMessageHoverActions, pipMessageNode, registerPipMessageNode } from "./PipAdornments";
+import { PipMessageAdornments, PipMessageHoverActions, pipMessageNode, registerPipMessageNode, SurfaceActiveContext } from "./PipAdornments";
 import { PipBubbleBlocks, type PipBubbleRow } from "./Prose";
 import { closeEditHistory, editHistoryEscapeBlocked, editHistoryState, enterEditHistory, enterEditHistoryBridge, leaveEditHistory, toggleEditHistoryPin } from "./pip-edit-history";
 
@@ -292,15 +293,34 @@ const presenceOwner = () => personaOwnerOfSession(headingDaemonSession() ?? curr
 const presenceCoat = () => personaCoatForDaemonSession(headingDaemonSession() ?? currentDaemonSession()) ?? activePersonaCoat();
 const presenceAvatar = () => presenceOwner()?.avatar ?? personaAvatar();
 
+export interface PipPresenceScope {
+  status?: () => PipLiveStatus;
+  avatar?: () => string | undefined;
+  coat?: () => CoatId | undefined;
+  mood?: () => Mood;
+  active?: () => boolean;
+  leaving?: () => boolean;
+  /** Whether this pane's conversation already has rows (a split pane does not read the primary transcript). */
+  hasRows?: () => boolean;
+  /** Whether persona message interactions should use the primary pane's global menu/scope. */
+  interactive?: () => boolean;
+}
+
+const scopedStatus = (scope: PipPresenceScope | undefined) => () => scope?.status?.() ?? pipLiveStatus();
+const scopedAvatar = (scope: PipPresenceScope | undefined) => () => scope?.avatar?.() ?? presenceAvatar();
+const scopedCoat = (scope: PipPresenceScope | undefined) => () => scope?.coat?.() ?? presenceCoat();
+const scopedMood = (scope: PipPresenceScope | undefined) => () => scope?.mood?.() ?? pipMood();
+
 function PipStatusCard(props: {
   open: () => boolean;
+  presence?: PipPresenceScope;
   turnMeta?: () => PipTurnMeta | undefined;
   /** Whether the clicked turn's process is unfolded in the stream. */
   processOpen?: () => boolean;
   /** Folds or unfolds the clicked turn's process into the stream. The card stays open. */
   onToggleProcess?: () => void;
 }) {
-  const status = pipLiveStatus;
+  const status = scopedStatus(props.presence);
   const now = signal(Date.now());
 
   // Tick the elapsed counter only while the card is open and Pip has an active start timestamp.
@@ -353,7 +373,7 @@ function PipStatusCard(props: {
       {/* Header: avatar + Pip, with phase and elapsed seconds only while work is live. */}
       <View class="flex-row items-center gap-2">
         <View class="size-5 shrink-0 overflow-hidden rounded-full border-[0.5px] border-hairline bg-card">
-          <PersonaAvatar avatar={presenceAvatar} coat={presenceCoat} size={20} still testID="pip-status-avatar" />
+          <PersonaAvatar avatar={scopedAvatar(props.presence)} coat={scopedCoat(props.presence)} size={20} still testID="pip-status-avatar" />
         </View>
         <If when={status().active}>
           <View class={`size-2 shrink-0 rounded-full ${phaseDotClass(status().phase)}`} />
@@ -437,6 +457,7 @@ function PipStatusCard(props: {
 export function PipAvatarBadge(props: {
   /** Active working indicator at the bottom (`true`) vs delivered message avatar (`false`). */
   active?: boolean;
+  presence?: PipPresenceScope;
   /** Stable id for recycled List cells so switching cells closes any stray popover. */
   rowId?: () => string;
   /** Optional metadata for a delivered turn (shown when clicked at rest). */
@@ -466,7 +487,7 @@ export function PipAvatarBadge(props: {
     }
   });
 
-  const status = pipLiveStatus;
+  const status = scopedStatus(props.presence);
   const isBusy = () => Boolean(props.active) && status().active;
   const avatarSize = () => (props.active ? 19 : 18);
 
@@ -498,13 +519,13 @@ export function PipAvatarBadge(props: {
           <View
             class={`size-7 shrink-0 select-none items-center justify-center overflow-hidden rounded-full border-[0.5px] border-hairline bg-card/90 ${PRESS} ${PRESS_SCALE} hover:border-hairline-hover hover:bg-card`}
           >
-            <PersonaAvatar avatar={presenceAvatar} coat={presenceCoat} size={personaAvatar() ? 28 : avatarSize()} mood={props.active ? pipMood() : "idle"} still={!props.active} />
+            <PersonaAvatar avatar={scopedAvatar(props.presence)} coat={scopedCoat(props.presence)} size={(props.presence?.avatar?.() ?? personaAvatar()) ? 28 : avatarSize()} mood={props.active ? scopedMood(props.presence)() : "idle"} still={!props.active} />
           </View>
           {props.children}
         </View>
       }
     >
-      <PipStatusCard open={open} turnMeta={props.turnMeta} processOpen={props.processOpen} onToggleProcess={props.onToggleProcess} />
+      <PipStatusCard open={open} presence={props.presence} turnMeta={props.turnMeta} processOpen={props.processOpen} onToggleProcess={props.onToggleProcess} />
     </Popover>
   );
 }
@@ -680,44 +701,82 @@ function TypingBubbleHandoff(props: { show: () => boolean; onMountedChange?: (mo
 
 /**
  * Quiet working row for Pip conversations; the avatar and label share a click-open live status card.
- * Reserves a constant 48pt (`h-12`) slot so starting and settling a run never
- * shifts the scroll content height.
+ * The outer node always stays mounted for the transcript's end measurement, while its working
+ * slot collapses to 0pt at rest and opens to 36pt (8pt over the 28pt row) as a send —
+ * already during Throw + Morph — or the run itself asks for it.
  */
-export function PipWorkingFooter(props: { anchor?: (node: ViewRef | undefined) => void }) {
-  const isChatActive = () => isRunning() || waitingCount() > 0 || isStopping();
-  const alreadyWorking = untracked(() => isChatActive() && transcriptRows().length > 0);
+export function PipWorkingFooter(props: { anchor?: (node: ViewRef | undefined) => void; active?: () => boolean; onSpaceOpenChange?: (open: boolean) => void; presence?: PipPresenceScope }) {
+  const isSurfaceActive = () => (props.active ? props.active() : true);
+  const isChatActive = () => isSurfaceActive() && (props.presence?.active?.() ?? (isRunning() || waitingCount() > 0 || isStopping()));
+  const conversationHasRows = () => props.presence?.hasRows?.() ?? transcriptRows().length > 0;
+  const liveStatus = () => props.presence?.status?.() ?? pipLiveStatus();
+  const leavingSurface = () => props.presence?.leaving?.() ?? isLeavingSession();
+  const stoppingNow = () => (props.presence?.status ? props.presence.status().phase === "stopping" : isStopping());
+  const alreadyWorking = untracked(() => isChatActive() && conversationHasRows());
   const shown = signal(alreadyWorking);
+  const spaceOpen = signal(untracked(() => (isChatActive() || (isSurfaceActive() && activeThrowFlights().length > 0)) && conversationHasRows()));
+  const throwBridge = signal(untracked(() => isSurfaceActive() && activeThrowFlights().length > 0));
+  let bridgeTimer: ReturnType<typeof setTimeout> | undefined;
   const cardOpen = signal(false);
   const opacity = createAnimatedValue(alreadyWorking ? 1 : 0);
-  const label = signal("");
+  const label = signal(untracked(() => (alreadyWorking ? liveStatus().headline : "")));
   const composing = () => {
-    if (isStopping()) return false;
-    const live = pipLiveStatus();
+    if (!isSurfaceActive() || stoppingNow()) return false;
+    const live = liveStatus();
     return live.textStreaming || (live.phase === "writing" && !live.textLanded);
   };
   const handoffQuiet = () => {
-    if (isStopping()) return false;
-    const live = pipLiveStatus();
+    if (!isSurfaceActive() || stoppingNow()) return false;
+    const live = liveStatus();
     return live.textLanded && !composing() && (live.phase === "writing" || live.phase === "thinking" || live.phase === "idle");
   };
   const typing = signal(untracked(() => isChatActive() && composing()));
   const typingBubbleMounted = signal(untracked(() => isChatActive() && composing()));
   let exitTimer: ReturnType<typeof setTimeout> | undefined;
+  let wasSurfaceActive = untracked(isSurfaceActive);
 
   effect(() => {
-    if (isLeavingSession()) return;
+    const surfaceActive = isSurfaceActive();
+    if (!surfaceActive || leavingSurface()) {
+      wasSurfaceActive = surfaceActive;
+      return;
+    }
+    const returning = !wasSurfaceActive;
+    wasSurfaceActive = true;
     const active = isChatActive();
+    const flying = activeThrowFlights().length > 0;
+    const bridging = throwBridge();
+    const reserve = active || flying || bridging;
     const reduced = reduceMotion();
     untracked(() => {
       clearTimeout(exitTimer);
       void opacity.stop();
+      if (flying) {
+        clearTimeout(bridgeTimer);
+        bridgeTimer = undefined;
+        throwBridge.set(true);
+      } else if (bridging && !active && !bridgeTimer) {
+        // Burst dispatch can still be waiting when the handoff lands; hold the slot
+        // across that handoff instead of closing and reopening it a frame later.
+        bridgeTimer = setTimeout(() => {
+          bridgeTimer = undefined;
+          throwBridge.set(false);
+        }, 650);
+      }
+      noteThrowWorkingFooterHeight(reserve ? 36 : 0);
+      if (reserve !== spaceOpen()) {
+        spaceOpen.set(reserve);
+        props.onSpaceOpenChange?.(reserve);
+      }
       if (active) {
         shown.set(true);
-        if (reduced) opacity.set(1);
+        label.set(liveStatus().headline);
+        typing.set(composing());
+        if (reduced || returning) opacity.set(1);
         else void opacity.timing(1, { duration: 160, easing: EASING.entrance });
       } else if (shown()) {
         cardOpen.set(false);
-        if (reduced) {
+        if (reduced || returning) {
           opacity.set(0);
           shown.set(false);
         } else {
@@ -730,40 +789,45 @@ export function PipWorkingFooter(props: { anchor?: (node: ViewRef | undefined) =
 
   cleanup(() => {
     clearTimeout(exitTimer);
+    clearTimeout(bridgeTimer);
     void opacity.stop();
   });
 
   let footNode: ViewRef | undefined;
   traceMotion(() => "footer", { fo: opacity }, () => footNode);
 
-  const status = pipLiveStatus;
+  const status = liveStatus;
   effect(() => {
-    if (isChatActive() && !isLeavingSession()) {
+    if (isChatActive() && !leavingSurface()) {
       label.set(status().headline);
       typing.set(composing());
     }
   });
 
   return (
-    <View ref={(node: ViewRef) => { footNode = node; props.anchor?.(node); }} class="h-12 w-full max-w-180 select-none justify-end self-center pb-1">
-      <If when={shown()}>
-        <View testID="pip-working-row" class="h-7 w-full flex-row items-center gap-3.5" style={{ opacity }}>
-          <PipAvatarBadge active testID="pip-active-avatar" externalOpen={cardOpen} onExternalOpenChange={(open) => cardOpen.set(open)}>
-            <View
-              testID="pip-working-label"
-              class="relative h-7 min-w-0 max-w-full justify-center items-start rounded-sm"
-              style={{ minWidth: typingBubbleMounted() ? 56 : 0 }}
-            >
-              <View class="absolute bottom-0 left-0">
-                <TypingBubbleHandoff show={typing} onMountedChange={(mounted) => typingBubbleMounted.set(mounted)} />
-              </View>
-              <If when={!typing() && !handoffQuiet()}>
-                <Text testID="pip-waiting-label" class={`truncate ${uiType("xs")} text-muted-foreground`}>{label()}</Text>
-              </If>
+    <View ref={(node: ViewRef) => { footNode = node; props.anchor?.(node); }} testID="pip-working-footer" class="w-full max-w-180 select-none self-center">
+      <View class="overflow-hidden" style={{ height: spaceOpen() ? 36 : 0 }}>
+        <View class="h-9 w-full pt-2">
+          <If when={shown()}>
+            <View testID="pip-working-row" class="h-7 w-full flex-row items-center gap-3.5" style={{ opacity }}>
+              <PipAvatarBadge active presence={props.presence} testID="pip-active-avatar" externalOpen={cardOpen} onExternalOpenChange={(open) => cardOpen.set(open)}>
+                <View
+                  testID="pip-working-label"
+                  class="relative h-7 min-w-0 max-w-full justify-center items-start rounded-sm"
+                  style={{ minWidth: typingBubbleMounted() ? 56 : 0 }}
+                >
+                  <View class="absolute bottom-0 left-0">
+                    <TypingBubbleHandoff show={typing} onMountedChange={(mounted) => typingBubbleMounted.set(mounted)} />
+                  </View>
+                  <If when={!typing() && !handoffQuiet()}>
+                    <Text testID="pip-waiting-label" class={`truncate ${uiType("xs")} text-muted-foreground`}>{label()}</Text>
+                  </If>
+                </View>
+              </PipAvatarBadge>
             </View>
-          </PipAvatarBadge>
+          </If>
         </View>
-      </If>
+      </View>
     </View>
   );
 }
@@ -777,8 +841,10 @@ export function PipWorkingFooter(props: { anchor?: (node: ViewRef | undefined) =
  */
 export function PipBubbleView(props: {
   row: PipBubbleRow;
+  presence?: PipPresenceScope;
   processOpen?: () => boolean;
   onToggleProcess?: () => void;
+  renderCopy?: (id: string, text: string, cls?: string) => JSX.Element;
 }) {
   const historyKey = () => `${conversationKey()}:${props.row.id}`;
   const editVersions = computed(() => visibleEditVersions(props.row.versions));
@@ -841,6 +907,7 @@ export function PipBubbleView(props: {
     return "rounded-[18px] rounded-l-[6px]";
   };
 
+  const personaInteractive = () => props.presence?.interactive?.() ?? isPersonaSession();
   const personaScope = () => `${activePersonaId() ?? "default"}:${currentDaemonSession()?.id ?? "unattached"}`;
   const messageTarget = () => pipAnchor(transcriptRows(), props.row.rowId, props.row.bubbleIndex) ?? props.row.id;
   const messageSnapshot = () => ({
@@ -863,13 +930,16 @@ export function PipBubbleView(props: {
     tail: props.row.pip.tail,
     ...(props.row.footnotes?.length ? { footnotes: props.row.footnotes } : {}),
   });
+  const surface = SurfaceActiveContext();
+  const surfaceActive = surface.active;
   const bubbleNode = signal<ViewRef | undefined>(undefined);
   traceMotion(() => props.row.id, {}, () => untracked(bubbleNode));
   effect(() => {
+    if (!surfaceActive()) return;
     const rowId = props.row.id;
     const node = bubbleNode();
     if (!node) return;
-    const unregister = registerPipMessageNode(rowId, node);
+    const unregister = registerPipMessageNode(rowId, node, surface.key);
     if (unregister) cleanup(unregister);
   });
   const openPersonaMenu = (x: number, y: number, anchor?: { x: number; y: number; width: number; height: number }, tapbackOnly = false) =>
@@ -885,7 +955,7 @@ export function PipBubbleView(props: {
     }).catch(() => openPersonaMenu(x, y, undefined, tapbackOnly));
   };
   const tapbackPress = createPipLongPress((at) => {
-    if (!isPersonaSession()) return;
+    if (!personaInteractive()) return;
     openPersonaMenuAtNode(at.x, at.y, pipMessageNode(props.row.id) ?? bubbleNode(), true);
   });
   cleanup(() => tapbackPress.dispose());
@@ -904,7 +974,7 @@ export function PipBubbleView(props: {
   };
 
   const contextMenu = (e: { pagePosition: { x: number; y: number } }) => {
-    if (isPersonaSession()) {
+    if (personaInteractive()) {
       openPersonaMenuAtNode(e.pagePosition.x, e.pagePosition.y, pipMessageNode(props.row.id) ?? bubbleNode());
       return;
     }
@@ -922,11 +992,25 @@ export function PipBubbleView(props: {
   const bubblePad = () => (props.row.blocks.length > 1 || props.row.wide ? "px-4 py-3" : "px-3.5 py-2");
   const tapbackHighlighted = () => pipMessageMenu()?.tapbackOnly === true && pipMessageMenu()?.displayId === props.row.id;
 
+  /**
+   * The full reply's Copy rides the tail bubble's hover strip, continuing just past the
+   * message-actions button. It is absolute so the transcript carries no footer row's height.
+   */
+  const copyReplyAction = () => {
+    if (!props.row.pip.tail || !props.row.fullText || !props.renderCopy) return null;
+    return (
+      <View class="absolute -right-16 bottom-0 top-0 z-30 w-8 flex-row items-center justify-start" style={{ pointerEvents: "box-none" }}>
+        {props.renderCopy(`${props.row.id}#reply`, props.row.fullText, `transition-opacity duration-150 motion-reduce:transition-none ${HOVER_REVEAL}`)}
+      </View>
+    );
+  };
+
   return (
     <View class="group flex-row items-end gap-3">
       <View class="w-7 shrink-0 pb-0.5" style={avatarEntrance}>
         <If when={props.row.pip.tail}>
           <PipAvatarBadge
+            presence={props.presence}
             rowId={() => props.row.id}
             turnMeta={() => props.row.pip.meta}
             processOpen={props.processOpen}
@@ -937,7 +1021,7 @@ export function PipBubbleView(props: {
       <View class="min-w-0 flex-1 items-start">
         <If when={editVersions().length > 1}>
           <View
-            testID="pip-edit-history-region"
+            testID={surfaceActive() ? "pip-edit-history-region" : undefined}
             selectable
             onMouseEnter={() => enterEditHistory(historyKey(), "history")}
             onMouseLeave={() => leaveEditHistory(historyKey(), "history")}
@@ -959,7 +1043,7 @@ export function PipBubbleView(props: {
             >
               <Scroll
                 ref={(ref) => { historyScroll = ref; }}
-                testID="pip-edit-history"
+                testID={surfaceActive() ? "pip-edit-history" : undefined}
                 class="w-full"
                 style={{ maxHeight: 288 }}
                 scrollEventThrottle={16}
@@ -983,7 +1067,7 @@ export function PipBubbleView(props: {
           when={props.row.mediaOnly}
           else={
             <View
-              testID="pip-sms-bubble"
+              testID={surfaceActive() ? "pip-sms-bubble" : undefined}
               ref={(node: ViewRef | undefined) => bubbleNode.set(node)}
               selectable
               onMouseEnter={() => { if (editVersions().length > 1) enterEditHistoryBridge(historyKey()); }}
@@ -996,8 +1080,9 @@ export function PipBubbleView(props: {
               style={{ ...entrance, visibility: pipReplyCoveredId() === props.row.id ? "hidden" : "visible" }}
               class={`relative ${props.row.wide ? "max-w-[84%]" : "max-w-[74%]"} ${bubbleRadius()} corner-squircle bg-sms-incoming ${bubblePad()} ${tapbackHighlighted() ? "shadow-sm" : ""}`}
             >
-              {isPersonaSession() ? <PipMessageAdornments scope={personaScope()} target={messageTarget()} side="left" /> : null}
-              {isPersonaSession() ? <PipMessageHoverActions side="left" onPress={openPersonaActions} /> : null}
+              {personaInteractive() ? <PipMessageAdornments scope={personaScope()} target={messageTarget()} side="left" /> : null}
+              {personaInteractive() ? <PipMessageHoverActions side="left" onPress={openPersonaActions} /> : null}
+              {copyReplyAction()}
               <If when={props.row.pip.tail}>
                 <BubbleTail side="left" tone="sms-incoming" />
               </If>
@@ -1005,15 +1090,16 @@ export function PipBubbleView(props: {
             </View>
           }
         >
-          <View testID="pip-sms-bubble" ref={(node: ViewRef | undefined) => bubbleNode.set(node)} style={{ ...entrance, visibility: pipReplyCoveredId() === props.row.id ? "hidden" : "visible" }} class={`relative max-w-[74%] ${tapbackHighlighted() ? "shadow-sm" : ""}`} onMouseEnter={() => { if (editVersions().length > 1) enterEditHistoryBridge(historyKey()); }} onMouseLeave={leaveBubble} onContextMenu={contextMenu} onPressDown={tapbackPress.down} onMouseMove={tapbackPress.move} onPressUp={tapbackPress.up} onPress={tapbackPress.cancel}>
-            {isPersonaSession() ? <PipMessageAdornments scope={personaScope()} target={messageTarget()} side="left" /> : null}
-            {isPersonaSession() ? <PipMessageHoverActions side="left" onPress={openPersonaActions} /> : null}
+          <View testID={surfaceActive() ? "pip-sms-bubble" : undefined} ref={(node: ViewRef | undefined) => bubbleNode.set(node)} style={{ ...entrance, visibility: pipReplyCoveredId() === props.row.id ? "hidden" : "visible" }} class={`relative max-w-[74%] ${tapbackHighlighted() ? "shadow-sm" : ""}`} onMouseEnter={() => { if (editVersions().length > 1) enterEditHistoryBridge(historyKey()); }} onMouseLeave={leaveBubble} onContextMenu={contextMenu} onPressDown={tapbackPress.down} onMouseMove={tapbackPress.move} onPressUp={tapbackPress.up} onPress={tapbackPress.cancel}>
+            {personaInteractive() ? <PipMessageAdornments scope={personaScope()} target={messageTarget()} side="left" /> : null}
+            {personaInteractive() ? <PipMessageHoverActions side="left" onPress={openPersonaActions} /> : null}
+            {copyReplyAction()}
             <PipBubbleBlocks row={props.row} />
           </View>
         </If>
         <If when={editVersions().length > 1}>
           <View
-            testID="pip-message-edited"
+            testID={surfaceActive() ? "pip-message-edited" : undefined}
             role="button"
             accessibilityLabel={tr("Edited", "已编辑")}
             accessibilityState={{ expanded: historyOpen() }}
@@ -1026,20 +1112,6 @@ export function PipBubbleView(props: {
             <Text class={`${uiType("2xs")} text-subtle`}>{tr("Edited", "已编辑")}</Text>
           </View>
         </If>
-      </View>
-    </View>
-  );
-}
-
-/** Quiet SMS message footer: hover-revealed Copy action, nothing else. A turn's process is the avatar card's to show. */
-export function PipFooterView(props: {
-  row: PipFooterRow;
-  renderCopy: (id: string, text: string, cls?: string) => JSX.Element;
-}) {
-  return (
-    <View class="group h-5 select-none flex-row items-center gap-2">
-      <View class="-ml-1">
-        {props.renderCopy(props.row.id, props.row.text, `transition-opacity duration-150 motion-reduce:transition-none ${HOVER_REVEAL}`)}
       </View>
     </View>
   );

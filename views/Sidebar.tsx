@@ -768,6 +768,7 @@ function daemonSplitTarget(session: DaemonSession): SplitTarget {
     ref: session.file ?? `daemon:${session.id}`,
     file: session.file,
     daemonId: session.id,
+    ...(session.persona ? { personaId: session.personaId ?? "default" } : {}),
     cwd: session.cwd,
     agentId: session.agentId,
     title: daemonSessionTitle(session),

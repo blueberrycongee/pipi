@@ -421,24 +421,39 @@ test("edit history expansion stays keyed to its own row across recycled list cel
     { role: "assistant", content: [{ type: "text", text: secondLatest }], provider: "test", model: "test", timestamp: 301, stopReason: "stop", editKey: "second", versions: editVersions("Second", secondLatest) },
   ];
   const app = await launch({ "harness.scenario": "history", "harness.history": JSON.stringify(history) });
+  const editedNear = (text: string) => {
+    const target = app.layout(`text:${text}`)!;
+    let best = 0;
+    let distance = Number.POSITIVE_INFINITY;
+    for (let index = 0; index < app.count("id:pip-message-edited"); index++) {
+      const box = app.layout(`id:pip-message-edited >> nth=${index}`);
+      if (!box) continue;
+      const d = Math.abs(box.y - target.y);
+      if (d < distance) {
+        distance = d;
+        best = index;
+      }
+    }
+    return `id:pip-message-edited >> nth=${best}`;
+  };
   await app.press("id:sidebar-pip");
   await app.waitFor("text:second edited question");
   await app.waitFor("id:pip-message-edited");
-  await app.press("id:pip-message-edited");
+  await app.press(editedNear(secondLatest));
   await app.waitFor("text:Second first text.");
   await app.wait(320);
 
   for (let i = 0; i < 5; i++) await app.scroll("label:Conversation", -1200).catch(() => undefined);
   await app.waitFor("text:first edited question", { timeout: 5000 });
   expect(textVisible(app, "First first text.")).toBe(false);
-  await app.press("id:pip-message-edited");
+  await app.press(editedNear(firstLatest));
   await app.waitUntil(() => textVisible(app, "First first text."), { timeout: 3000 });
   expect(textVisible(app, "Second first text.")).toBe(false);
 
   for (let i = 0; i < 5; i++) await app.scroll("label:Conversation", 1200).catch(() => undefined);
   await app.waitFor("text:second edited question", { timeout: 5000 });
   expect(textVisible(app, "Second first text.")).toBe(true);
-  await app.press("id:pip-message-edited");
+  await app.press(editedNear(secondLatest));
 });
 
 test("Pip restores independent engine/model/thinking preferences and keeps them across /new and engine handoff", async () => {
@@ -563,6 +578,39 @@ test("a live multi-bubble Pip reply lands whole at once, in order, without a per
   expect(sawWaitingLabel).toBe(false);
   await app.waitFor("label:Copy reply");
   await app.waitUntil(() => !app.shows("id:pip-typing-bubble"));
+});
+
+test("a settled Pip tail rests on the compact bottom gap while the working footer folds away", async () => {
+  const history = Array.from({ length: 20 }, (_, i) => [
+    { role: "user", content: `bottom question ${i}`, timestamp: i * 10 + 1 },
+    { role: "assistant", content: [{ type: "text", text: `bottom answer ${i}` }], provider: "test", model: "test", timestamp: i * 10 + 2, stopReason: "stop" },
+  ]).flat();
+  const app = await launch({
+    "harness.scenario": "history",
+    "harness.history": JSON.stringify(history),
+    "harness.pace": "150",
+    "harness.reply": "Bottom probe answer.",
+  });
+  await app.press("id:sidebar-pip");
+  await app.waitFor("text:bottom answer 19");
+  await app.wait(500);
+
+  const count = app.count("id:pip-sms-bubble");
+  const bubble = app.layout(`id:pip-sms-bubble >> nth=${count - 1}`)!;
+  const composer = app.layout("id:composer-docked")!;
+  const visibleGap = composer.y + 12 - (bubble.y + bubble.height);
+  console.log(`[pip bottom gap] visible=${visibleGap.toFixed(2)}pt bubbleBottom=${(bubble.y + bubble.height).toFixed(2)} composerTop=${(composer.y + 12).toFixed(2)}`);
+  expect(visibleGap).toBeGreaterThanOrEqual(14);
+  expect(visibleGap).toBeLessThanOrEqual(16.5);
+  expect(app.layout("id:pip-working-footer")?.height ?? 0).toBeLessThanOrEqual(0.5);
+
+  await app.type("label:Message", "bottom probe");
+  await app.submit("label:Message");
+  await app.waitFor("id:pip-working-row", { timeout: 10_000 });
+  await app.waitUntil(() => (app.layout("id:pip-working-footer")?.height ?? 0) === 36, { timeout: 3000 });
+  await app.waitFor("text:Bottom probe answer.");
+  await app.waitUntil(() => !app.shows("id:pip-typing-bubble"));
+  await app.waitUntil(() => (app.layout("id:pip-working-footer")?.height ?? 0) <= 0.5, { timeout: 5000 });
 });
 
 test("a steering message lands after the reply it did not shape, in causal reading order", async () => {

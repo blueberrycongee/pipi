@@ -15,9 +15,8 @@ import {
   untracked,
   View,
 } from "nsh";
-import { Button as BaseButton, Input } from "nsh/base";
+import { Button as BaseButton } from "nsh/base";
 import type { AgentHarnessStatus, RuntimeMode } from "../agents/types";
-import { basename, tildePath } from "../lib/format";
 import { activeLanguage, formatAgentMeta, runtimeModeIcon, runtimeModeText, tr } from "../lib/i18n";
 import { SHEET_INSET, TITLE_BAR_HEIGHT, titleBarArea } from "../lib/layout";
 import { userDisplayName } from "../lib/user-name";
@@ -34,12 +33,8 @@ import { Pip } from "../mascot/Pip";
 import type { Mood } from "../mascot/Pip";
 import {
   availableAgents,
-  ensurePersonalAgent,
   openWorkspace,
-  personalAgents,
   removeWallpaper,
-  renamePersonalAgent,
-  setPersonalAgentCoat,
   setWallpaperPreset,
   toast,
   updatePreferredRuntimeMode,
@@ -53,7 +48,6 @@ import {
   preferredAgentId,
   preferredRuntimeMode,
   onboardingCompleted,
-  rememberPersonaChoice,
   setAppearance,
   setLanguage,
   setPipCoat,
@@ -67,7 +61,13 @@ import { Icon } from "../ui/Icon";
 import { EASING } from "../ui/motion";
 import { FOCUS_RING, PRESS } from "../ui/styles";
 import { uiHeight, uiType } from "../ui/typography";
-import { PersonaAvatar } from "./PersonaAvatar";
+import {
+  finishOnboardingPersona,
+  OnboardingPersonaStep,
+  onboardingPersonaValue,
+  resetOnboardingPersonaValue,
+} from "./OnboardingPersonaStep";
+import type { PersonaFormValue } from "./PersonaForm";
 import { WallpaperUnderlay } from "./Wallpaper";
 import themeJson from "../theme.json";
 
@@ -86,14 +86,6 @@ const LANGUAGE_CATALOG: readonly LanguageChoice[] = [
   { id: "en", nativeLabel: () => "English" },
   { id: "zh", nativeLabel: () => "简体中文" },
 ];
-
-const ROLE_PRESETS = [
-  { id: "general", label: () => tr("General", "全能"), description: () => tr("A warm all-round assistant who knows how I work.", "温暖全能的助手，懂我的工作方式。") },
-  { id: "coding", label: () => tr("Coding", "编码"), description: () => tr("A pragmatic pair programmer who knows my projects.", "务实的结对程序员，熟悉我的项目。") },
-  { id: "design", label: () => tr("Design", "设计"), description: () => tr("A restrained design critic with a sharp eye.", "克制敏锐的设计伙伴，注重细节。") },
-  { id: "writing", label: () => tr("Writing", "写作"), description: () => tr("A careful writing companion for clear ideas.", "细心的写作伙伴，帮我表达清楚。") },
-  { id: "research", label: () => tr("Research", "调研"), description: () => tr("A patient researcher who gathers and synthesizes.", "耐心的调研助手，擅长收集和归纳。") },
-] as const;
 
 type SchemeName = "light" | "dark";
 type SchemeToken = "background" | "foreground" | "card" | "sidebar" | "muted" | "hairline";
@@ -172,16 +164,23 @@ function Rule() {
   return <View class="h-px bg-border" />;
 }
 
+function chunkRows<T>(items: readonly T[], columns: number): T[][] {
+  const rows: T[][] = [];
+  for (let i = 0; i < items.length; i += columns) {
+    rows.push(items.slice(i, i + columns));
+  }
+  return rows;
+}
+
 /** The first-run guide: a full, opaque surface over the shell, never dependent on backdrop blur. */
 export function Onboarding() {
   const step = signal(0);
   const inputFocused = signal(false);
   const workspaceFolder = signal<string | undefined>(undefined);
-  const personaName = signal("Pip");
-  const personaDescription = signal("");
-  const personaEngineOverride = signal<string | undefined>(undefined);
+  const personaPick = signal<PersonaFormValue | undefined>(undefined);
+  const stepCoatPick = signal<CoatId | undefined>(undefined);
+  const stepEnginePick = signal<string | undefined>(undefined);
   const agentChoiceTouched = signal(false);
-  const personaEngine = () => personaEngineOverride() ?? preferredAgentId();
   const probePatient = signal(false);
   const finishing = signal(false);
   const greetingIndex = signal(0);
@@ -207,14 +206,14 @@ export function Onboarding() {
         finishing.set(false);
         inputFocused.set(false);
         workspaceFolder.set(undefined);
-        personaEngineOverride.set(undefined);
+        personaPick.set(undefined);
+        stepCoatPick.set(undefined);
+        stepEnginePick.set(undefined);
+        resetOnboardingPersonaValue();
         agentChoiceTouched.set(false);
         greetingIndex.set(0);
         greetingOpacity.set(1);
         welcomeMood.set(reduceMotion() ? "idle" : "sleep");
-        const existing = personalAgents().find((persona) => (persona.personaId ?? "default") === "default");
-        personaName.set(existing?.title || "Pip");
-        personaDescription.set(existing?.description ?? "");
         if (!mounted()) {
           overlayOpacity.set(reduceMotion() ? 1 : 0);
           mounted.set(true);
@@ -290,40 +289,28 @@ export function Onboarding() {
     if (finishing()) return;
     finishing.set(true);
     const folder = workspaceFolder();
-    const name = personaName().replace(/\s+/g, " ").trim() || "Pip";
-    const description = personaDescription().trim();
-    const engine = personaEngine() || preferredAgentId();
+    const picked = personaPick() ?? onboardingPersonaValue();
     completeOnboarding();
     if (setupPersonalAgent) {
-      rememberPersonaChoice("default", { agentId: engine });
       // The daemon may be absent or still connecting; the guide never waits on it.
-      void ensurePersonalAgent("default", {
-        name,
-        description: description || undefined,
-        coat: pipCoat(),
-        agentId: engine,
-      })
-        .then((sessionId) => {
-          if (!sessionId) return;
-          // Boot can have auto-started the default Pip while the guide was open:
-          // adopt that same session (never a duplicate) and bring its editable identity along.
-          const held = personalAgents().find((persona) => persona.id === sessionId);
-          if (held?.title !== name) void renamePersonalAgent(sessionId, name);
-          if (held && held.coat !== pipCoat()) void setPersonalAgentCoat(sessionId, pipCoat());
-        })
-        .catch(() => undefined);
+      void finishOnboardingPersona(picked).catch(() => undefined);
     }
     if (folder) void openWorkspace(folder).catch(() => undefined);
   };
 
   const advance = () => {
     if (finishing()) return;
-    if (step() < STEP_COUNT - 1) step.update((n) => n + 1);
-    else finish(true);
+    if (step() < STEP_COUNT - 1) {
+      inputFocused.set(false);
+      step.update((n) => n + 1);
+    } else finish(true);
   };
 
   const back = () => {
-    if (step() > 0) step.update((n) => n - 1);
+    if (step() > 0) {
+      inputFocused.set(false);
+      step.update((n) => n - 1);
+    }
   };
 
   effect(() => {
@@ -353,15 +340,6 @@ export function Onboarding() {
   };
   const fallbackInstallAgent = () => agentTiles().find((agent) => agent.installCommand) ?? availableAgents().find((agent) => agent.installCommand);
 
-  const chooseWorkspaceFolder = async () => {
-    try {
-      const picked = await backend().pickFolder(tr("Choose a folder to work in", "选择工作文件夹"));
-      if (picked) workspaceFolder.set(picked);
-    } catch {
-      // Headless Linux and cancelled native panels both answer nothing; the row stays optional.
-    }
-  };
-
   const welcomeText = () => {
     const name = userDisplayName();
     return name ? tr(`Welcome, ${name}`, `欢迎，${name}`) : tr("Welcome", "欢迎");
@@ -372,7 +350,7 @@ export function Onboarding() {
     const sheetInset = wallpaper() ? 0 : SHEET_INSET;
     return (
       <View
-        class="shrink-0"
+        class="relative shrink-0"
         style={{
           height: TITLE_BAR_HEIGHT + sheetInset,
           paddingTop: sheetInset,
@@ -380,17 +358,10 @@ export function Onboarding() {
           paddingRight: Math.max(16, area.right + 12),
         }}
       >
-        <View class="relative flex-row items-center justify-between" style={{ height: TITLE_BAR_HEIGHT }}>
+        <View class="flex-row items-center justify-between" style={{ height: TITLE_BAR_HEIGHT }}>
           <View class="h-7 max-w-64 flex-row items-center gap-1.5 rounded-full border-[0.5px] border-hairline bg-card px-2.5">
             <Pip size={15} still />
             <Text testID="onboarding-welcome" class={`shrink truncate ${uiType("sm")} text-muted-foreground`}>{welcomeText()}</Text>
-          </View>
-          <View class="pointer-events-none absolute inset-x-0 items-center">
-            <View class="flex-row items-center gap-1.5">
-              {Array.from({ length: STEP_COUNT }, (_, index) => (
-                <View class={`h-1.5 rounded-full ${index === step() ? "w-4 bg-primary" : "w-1.5 bg-foreground/15"}`} />
-              ))}
-            </View>
           </View>
           <BaseButton
             testID="onboarding-skip"
@@ -399,6 +370,17 @@ export function Onboarding() {
           >
             <Text class={`${uiType("sm")} text-muted-foreground`}>{tr("Skip", "跳过")}</Text>
           </BaseButton>
+        </View>
+        <View
+          testID="onboarding-steps"
+          class="pointer-events-none absolute inset-x-0 bottom-0 items-center justify-center"
+          style={{ height: TITLE_BAR_HEIGHT }}
+        >
+          <View class="flex-row items-center gap-1.5">
+            {Array.from({ length: STEP_COUNT }, (_, index) => (
+              <View class={`h-1.5 rounded-full ${index === step() ? "w-4 bg-primary" : "w-1.5 bg-foreground/15"}`} />
+            ))}
+          </View>
         </View>
       </View>
     );
@@ -471,8 +453,11 @@ export function Onboarding() {
         role="radio"
         selected={selected()}
         accessibilityLabel={label()}
-        onPress={() => setPipCoat(id)}
-        class={`w-[78px] items-center justify-center gap-1 rounded-lg corner-squircle border px-1 py-1.5 ${PRESS} ${FOCUS_RING} ${
+        onPress={() => {
+          setPipCoat(id);
+          stepCoatPick.set(id);
+        }}
+        class={`min-w-0 flex-1 items-center justify-center gap-1 rounded-lg corner-squircle border px-1 py-1.5 ${PRESS} ${FOCUS_RING} ${
           selected() ? "border-primary bg-card shadow-sidebar-row dark:shadow-sidebar-row-dark" : "border-hairline bg-card hover:border-hairline-hover"
         }`}
       >
@@ -564,8 +549,12 @@ export function Onboarding() {
         <Rule />
         <View class="gap-4 px-5 py-5">
           <Text class={`${uiType("sm")} font-medium text-foreground`}>Pip</Text>
-          <View class="flex-row flex-wrap justify-center gap-1.5">
-            {COAT_IDS.map(coatTile)}
+          <View class="w-full gap-1.5">
+            {chunkRows(COAT_IDS, 7).map((row) => (
+              <View class="w-full flex-row gap-1.5">
+                {row.map(coatTile)}
+              </View>
+            ))}
           </View>
         </View>
       </Card>
@@ -586,10 +575,11 @@ export function Onboarding() {
           if (agent.available) {
             agentChoiceTouched.set(true);
             setPreferredAgentId(agent.id);
+            stepEnginePick.set(agent.id);
           }
           else copyInstallCommand(agent);
         }}
-        class={`w-32 items-center justify-center gap-1 rounded-xl corner-squircle border px-2 py-3 ${PRESS} ${FOCUS_RING} ${
+        class={`min-w-0 flex-1 items-center justify-center gap-1 rounded-xl corner-squircle border px-3 py-3 ${PRESS} ${FOCUS_RING} ${
           selected() ? "border-primary bg-card shadow-sidebar-row dark:shadow-sidebar-row-dark" : "border-hairline bg-card hover:border-hairline-hover"
         } ${agent.available ? "" : "opacity-55"}`}
       >
@@ -610,12 +600,14 @@ export function Onboarding() {
         selected={selected()}
         accessibilityLabel={copy.label}
         onPress={() => updatePreferredRuntimeMode(mode)}
-        class={`min-w-0 flex-1 flex-row items-center justify-center gap-1.5 rounded-lg corner-squircle border py-2 ${PRESS} ${FOCUS_RING} ${
-          selected() ? "border-primary bg-card shadow-sidebar-row dark:shadow-sidebar-row-dark" : "border-transparent hover:bg-card"
+        class={`${uiHeight(32)} min-w-0 flex-1 flex-row items-center justify-center gap-1.5 rounded-md corner-squircle border-[0.5px] px-2 ${PRESS} ${FOCUS_RING} ${
+          selected()
+            ? "border-primary/45 bg-card shadow-field dark:border-primary/50 dark:bg-card dark:shadow-field-dark"
+            : "border-transparent hover:bg-accent/70"
         }`}
       >
         <Icon name={runtimeModeIcon(mode)} size={14} tone={selected() ? "brand-text" : "muted-foreground"} />
-        <Text class={`${uiType("sm")} ${selected() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{copy.label}</Text>
+        <Text class={`truncate ${uiType("sm")} ${selected() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{copy.label}</Text>
       </BaseButton>
     );
   };
@@ -627,8 +619,15 @@ export function Onboarding() {
         <StepTitle title={tr("Your coding agents", "你的编码智能体")} lead={tr("pipi drives the tools you already have.", "pipi 会驱动你已经安装的工具。")} />
         <Card class="mt-7">
           <View class="gap-4 px-5 py-5">
-            <View class="flex-row flex-wrap justify-center gap-2">
-              {agentTiles().map(agentTile)}
+            <View class="w-full gap-2">
+              {chunkRows(agentTiles(), 3).map((row) => (
+                <View class="w-full flex-row gap-2">
+                  {row.map(agentTile)}
+                  {Array.from({ length: 3 - row.length }, () => (
+                    <View class="min-w-0 flex-1" />
+                  ))}
+                </View>
+              ))}
             </View>
             <If when={agentTiles().some((agent) => !agent.available) && installedCount() > 0}>
               <Text class={`text-center ${uiType("xs")} text-subtle`}>
@@ -660,7 +659,10 @@ export function Onboarding() {
           <Rule />
           <View class="gap-3 px-5 py-4">
             <Text class={`${uiType("sm")} font-medium text-foreground`}>{tr("Permission mode", "运行权限")}</Text>
-            <View class="flex-row gap-2">
+            <View
+              testID="onboarding-mode-segmented"
+              class="w-full flex-row items-center gap-0.5 rounded-lg corner-squircle border-[0.5px] border-hairline bg-background/70 p-0.5 dark:bg-background/40"
+            >
               {RUNTIME_MODES.map(permissionTile)}
             </View>
             <Text class={`${uiType("sm")} text-subtle`}>{runtimeModeText(preferredRuntimeMode()).hint}</Text>
@@ -670,143 +672,29 @@ export function Onboarding() {
     );
   };
 
-  const roleChip = (preset: (typeof ROLE_PRESETS)[number]) => {
-    const selected = () => personaDescription() === preset.description();
-    return (
-      <BaseButton
-        testID={`onboarding-role-${preset.id}`}
-        onPress={() => personaDescription.set(preset.description())}
-        class={`${uiHeight(24)} shrink-0 items-center justify-center rounded-full border-[0.5px] px-2.5 ${PRESS} ${FOCUS_RING} ${
-          selected() ? "border-primary bg-card shadow-sidebar-row dark:shadow-sidebar-row-dark" : "border-hairline bg-card hover:border-hairline-hover"
-        }`}
-      >
-        <Text class={`${uiType("xs")} ${selected() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{preset.label()}</Text>
-      </BaseButton>
-    );
-  };
-
-  const engineChip = (agent: AgentHarnessStatus) => {
-    const selected = () => personaEngine() === agent.id;
-    return (
-      <BaseButton
-        testID={`onboarding-engine-${agent.id}`}
-        role="radio"
-        selected={selected()}
-        accessibilityLabel={agent.name}
-        onPress={() => {
-          personaEngineOverride.set(agent.id);
-        }}
-        class={`${uiHeight(26)} shrink-0 flex-row items-center justify-center gap-1.5 rounded-full border-[0.5px] px-2.5 ${PRESS} ${FOCUS_RING} ${
-          selected() ? "border-primary bg-card shadow-sidebar-row dark:shadow-sidebar-row-dark" : "border-hairline bg-card hover:border-hairline-hover"
-        }`}
-      >
-        <AgentLogo id={agent.id} size={13} />
-        <Text class={`${uiType("xs")} ${selected() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{agent.name}</Text>
-      </BaseButton>
-    );
-  };
-
-  const stepPersona = () => {
-    const engines = availableAgents().filter((agent) => agent.available);
-    return (
-      <StepFrame>
-        <StepTitle
-          title={tr("Meet your personal agent", "认识你的个人智能体")}
-          lead={tr("Stays with you across projects and coordinates coding sessions.", "跨项目陪你协作，并替你协调各个编码会话。")}
+  const stepPersona = () => (
+    <StepFrame>
+      <StepTitle
+        title={tr("Meet your personal agent", "认识你的个人智能体")}
+        lead={tr("Stays with you across projects and coordinates coding sessions.", "跨项目陪你协作，并替你协调各个编码会话。")}
+      />
+      <View class="mt-5 w-full items-center">
+        <OnboardingPersonaStep
+          active={() => isOnboardingOpen()}
+          folder={() => workspaceFolder()}
+          onFolderChange={(folder) => workspaceFolder.set(folder)}
+          seedCoat={() => stepCoatPick()}
+          seedEngine={() => stepEnginePick()}
+          onChange={(value) => {
+            personaPick.set(value);
+            if (stepCoatPick() && value.coat !== stepCoatPick()) stepCoatPick.set(undefined);
+            if (stepEnginePick() && value.agentId !== stepEnginePick()) stepEnginePick.set(undefined);
+          }}
+          onInputFocusChange={(focused) => inputFocused.set(focused)}
         />
-        <Card class="mt-7">
-          <View class="px-5 py-5">
-            <View class="flex-row gap-4">
-              <View class="size-18 shrink-0 items-center justify-center overflow-hidden rounded-full border-[0.5px] border-hairline bg-card">
-                <PersonaAvatar size={54} coat={() => pipCoat()} mood="idle" testID="onboarding-persona-avatar" />
-              </View>
-              <View class="min-w-0 flex-1 gap-3">
-                <View class="gap-1">
-                  <Text class={`${uiType("xs")} text-muted-foreground`}>{tr("Name", "名字")}</Text>
-                  <Input
-                    testID="onboarding-name-input"
-                    value={personaName()}
-                    placeholder="Pip"
-                    accessibilityLabel={tr("Personal agent name", "个人智能体名字")}
-                    onChange={({ value }) => personaName.set(value)}
-                    onFocus={() => inputFocused.set(true)}
-                    onBlur={() => inputFocused.set(false)}
-                    class={`${uiHeight(32)} w-full rounded-lg corner-squircle border-[0.5px] border-hairline bg-card px-2.5 ${uiType("base")} text-foreground caret-brand placeholder:text-subtle`}
-                  />
-                </View>
-                <View class="gap-1.5">
-                  <Text class={`${uiType("xs")} text-muted-foreground`}>{tr("Role", "角色")}</Text>
-                  <View class="flex-row flex-wrap gap-1.5">
-                    {ROLE_PRESETS.map(roleChip)}
-                  </View>
-                  <Input
-                    testID="onboarding-description-input"
-                    value={personaDescription()}
-                    placeholder={tr("A steady companion (optional)", "沉稳的伙伴（可选）")}
-                    accessibilityLabel={tr("Personal agent description", "个人智能体描述")}
-                    onChange={({ value }) => personaDescription.set(value)}
-                    onFocus={() => inputFocused.set(true)}
-                    onBlur={() => inputFocused.set(false)}
-                    class={`${uiHeight(32)} w-full rounded-lg corner-squircle border-[0.5px] border-hairline bg-card px-2.5 ${uiType("base")} text-foreground caret-brand placeholder:text-subtle`}
-                  />
-                </View>
-              </View>
-            </View>
-          </View>
-          <Rule />
-          <View class="flex-row items-center gap-4 px-5 py-4">
-            <Text class={`w-24 shrink-0 ${uiType("sm")} font-medium text-foreground`}>{tr("Engine", "引擎")}</Text>
-            <If
-              when={engines.length > 0}
-              else={
-                <Text class={`min-w-0 flex-1 ${uiType("sm")} text-subtle`}>
-                  {tr("No engine detected yet — Pip will use Pi once it is installed.", "还没有检测到引擎，安装 Pi 后 Pip 即可使用。")}
-                </Text>
-              }
-            >
-              <Scroll horizontal class="min-w-0 flex-1" contentClass="flex-row gap-1.5">
-                {engines.map(engineChip)}
-              </Scroll>
-            </If>
-          </View>
-          <Rule />
-          <View class="flex-row items-center justify-between gap-4 px-5 py-4">
-            <View class="min-w-0 flex-1 gap-0.5">
-              <Text class={`${uiType("sm")} font-medium text-foreground`}>{tr("Workspace folder", "工作文件夹")}</Text>
-              <Text class={`${uiType("sm")} text-subtle`}>
-                {workspaceFolder() ? tildePath(workspaceFolder()!, backend().home()) : tr("Optional. You can start clean.", "可选，也可以直接开始。")}
-              </Text>
-            </View>
-            <View class="flex-row items-center gap-2">
-              <If when={workspaceFolder()}>
-                {(folder) => (
-                  <View class="max-w-44 flex-row items-center gap-1 rounded-full border-[0.5px] border-hairline bg-card py-1 pl-2.5 pr-1">
-                    <Text class={`shrink truncate ${uiType("xs")} text-foreground`}>{basename(folder())}</Text>
-                    <BaseButton
-                      testID="onboarding-workspace-clear"
-                      accessibilityLabel={tr("Clear workspace folder", "清除工作文件夹")}
-                      onPress={() => workspaceFolder.set(undefined)}
-                      class={`size-5 items-center justify-center rounded-full ${PRESS} ${FOCUS_RING} hover:bg-accent`}
-                    >
-                      <Icon name="x" size={10} tone="muted-foreground" />
-                    </BaseButton>
-                  </View>
-                )}
-              </If>
-              <BaseButton
-                testID="onboarding-workspace-choose"
-                onPress={() => void chooseWorkspaceFolder()}
-                class={`${uiHeight(28)} flex-row items-center justify-center gap-1.5 rounded-full border-[0.5px] border-hairline bg-card px-3 ${PRESS} ${FOCUS_RING} hover:border-hairline-hover`}
-              >
-                <Icon name="folder" size={13} tone="muted-foreground" />
-                <Text class={`${uiType("sm")} text-foreground`}>{workspaceFolder() ? tr("Change", "更换") : tr("Choose a folder…", "选择文件夹…")}</Text>
-              </BaseButton>
-            </View>
-          </View>
-        </Card>
-      </StepFrame>
-    );
-  };
+      </View>
+    </StepFrame>
+  );
 
   const stepBody = () => {
     if (step() === 0) return stepWelcome();
@@ -816,42 +704,30 @@ export function Onboarding() {
   };
 
   const bottomBar = () => (
-    <View class="relative h-20 shrink-0 px-8">
-      <View class="absolute inset-x-0 top-0 bottom-0 flex-row items-center justify-center gap-3">
-        <View class="size-9 items-center justify-center">
-          <If when={step() > 0}>
-            <BaseButton
-              testID="onboarding-back"
-              accessibilityLabel={tr("Back", "返回")}
-              onPress={back}
-              class={`size-9 items-center justify-center rounded-full border-[0.5px] border-hairline bg-card ${PRESS} ${FOCUS_RING} hover:bg-accent active:bg-accent`}
-            >
-              <Icon name="arrowLeft" size={15} tone="muted-foreground" />
-            </BaseButton>
-          </If>
-        </View>
-        <BaseButton
-          testID="onboarding-continue"
-          onPress={advance}
-          class={`${uiHeight(36)} flex-row items-center justify-center gap-2 rounded-full bg-primary px-5 ${PRESS} ${FOCUS_RING} hover:bg-primary/90 active:bg-primary/80`}
-        >
-          <Text class={`${uiType("base")} font-medium text-primary-foreground`}>
-            {step() === STEP_COUNT - 1 ? tr("Start using pipi", "开始使用 pipi") : tr("Continue", "继续")}
-          </Text>
-          <Icon name="arrowRight" size={14} tone="brand-foreground" />
-        </BaseButton>
-      </View>
-      <If when={step() === STEP_COUNT - 1}>
-        <View class="absolute right-8 top-0 bottom-0 items-center justify-center">
+    <View class="h-20 shrink-0 flex-row items-center justify-center gap-3 px-8">
+      <View class="size-9 shrink-0 items-center justify-center">
+        <If when={step() > 0}>
           <BaseButton
-            testID="onboarding-skip-persona"
-            onPress={() => finish(false)}
-            class={`${uiHeight(32)} items-center justify-center rounded-full px-3 ${PRESS} ${FOCUS_RING} hover:bg-accent active:bg-accent`}
+            testID="onboarding-back"
+            accessibilityLabel={tr("Back", "返回")}
+            onPress={back}
+            class={`size-9 items-center justify-center rounded-full border-[0.5px] border-hairline bg-card ${PRESS} ${FOCUS_RING} hover:bg-accent active:bg-accent`}
           >
-            <Text class={`${uiType("sm")} text-subtle`}>{tr("Skip for now", "暂时跳过")}</Text>
+            <Icon name="arrowLeft" size={15} tone="muted-foreground" />
           </BaseButton>
-        </View>
-      </If>
+        </If>
+      </View>
+      <BaseButton
+        testID="onboarding-continue"
+        onPress={advance}
+        class={`${uiHeight(36)} flex-row items-center justify-center gap-2 rounded-full bg-primary px-5 ${PRESS} ${FOCUS_RING} hover:bg-primary/90 active:bg-primary/80`}
+      >
+        <Text class={`${uiType("base")} font-medium text-primary-foreground`}>
+          {step() === STEP_COUNT - 1 ? tr("Start using pipi", "开始使用 pipi") : tr("Continue", "继续")}
+        </Text>
+        <Icon name="arrowRight" size={14} tone="brand-foreground" />
+      </BaseButton>
+      <View class="size-9 shrink-0" />
     </View>
   );
 
@@ -866,8 +742,8 @@ export function Onboarding() {
         <View class="flex-1">
           {topBar()}
           <View class="min-h-0 flex-1">
-            <Scroll class="flex-1" contentClass="min-h-full w-full items-center justify-center px-8 py-4">
-              <View class="w-full max-w-160 items-center py-4">{stepBody()}</View>
+            <Scroll class="flex-1" contentClass={`min-h-full w-full items-center justify-center px-8 ${step() === STEP_COUNT - 1 ? "py-2" : "py-4"}`}>
+              <View class={`w-full items-center ${step() === STEP_COUNT - 1 ? "max-w-192 py-2" : "max-w-160 py-4"}`}>{stepBody()}</View>
             </Scroll>
           </View>
           {bottomBar()}

@@ -26,6 +26,30 @@ const SPLIT_LONG_REPLY = Array.from(
   (_, i) => `### Part ${i + 1} of the plan\n\nSection ${i + 1} explains a step of the work in a few lines, so the reply grows past the viewport while it streams.`,
 ).join("\n\n");
 
+
+
+const PERSONA_RESEARCHER = {
+  id: "s_researcher",
+  title: "Researcher",
+  titleLocked: true,
+  persona: true,
+  personaId: "researcher",
+  cwd: "/Users/pip/.pipi/personas/researcher",
+  agentId: "pi",
+  agentName: "Pi",
+  driver: "pi",
+  runtimeMode: "full-access",
+  status: "idle",
+  unread: false,
+  loaded: true,
+  depth: 0,
+  createdAt: Date.now() - 70_000,
+  lastActive: Date.now() - 5_000,
+};
+
+const personaStorage = () => ({ "harness.daemonSessions": JSON.stringify([PERSONA_RESEARCHER]) });
+
+
 test("dragging a sidebar session into the right drop zone opens a live split chat", async () => {
   const app = await launch();
   await app.waitFor("text:What are we building?");
@@ -284,4 +308,107 @@ test("context menu, toolbar toggle, and ⌘\\ split documents and chats", async 
   await app.waitFor("id:split-composer-input");
   await app.keyboard.press("mod+\\");
   await app.waitUntil(() => app.count("id:split-pane") === 0);
+});
+
+
+test("a personal-agent tab dragged into split keeps iMessage rendering through side and focus changes", async () => {
+  const app = await launch("stream", personaStorage());
+  await app.waitFor("text:What are we building?");
+  await app.press("id:sidebar-pip");
+  await app.waitFor("text:Hey, I'm Pip.");
+  await app.type("label:Message", "hello Pip");
+  await app.submit("label:Message");
+  await app.waitFor("label:Conversation >> text:hello Pip");
+  await app.waitFor("label:Conversation >> text:Here is the plan.");
+
+  await app.dragAndHold("id:tab-0", { x: 540, y: 260 });
+  await app.waitFor("id:split-drop-right");
+  await app.drop();
+  await app.waitFor("id:split-pane");
+
+  // The split's own transcript, identity, presence and composer are the persona's,
+  // while the replacement primary pane remains an ordinary coding surface.
+  expect(app.count("id:split-pane >> id:pip-sms-bubble")).toBeGreaterThan(0);
+  expect(app.count("id:split-pane >> id:persona-header >> text:Pip")).toBe(1);
+  expect(app.count("id:split-pane >> id:composer-message-bar")).toBe(1);
+  expect(app.count("id:split-pane >> text:Here is the plan.")).toBeGreaterThan(0);
+  expect(app.count("id:composer-message-bar")).toBe(1);
+
+  // Moving the pane to the left does not change its rendering mode.
+  await app.press("id:split-swap");
+  await app.waitFor("label:Left split pane");
+  expect(app.count("id:split-pane >> id:pip-sms-bubble")).toBeGreaterThan(0);
+  expect(app.count("id:split-pane >> id:persona-header >> text:Pip")).toBe(1);
+  expect(app.count("id:split-pane >> id:composer-message-bar")).toBe(1);
+
+  // Focus moving between panes is irrelevant to the pane-local persona predicate.
+  await app.type("id:composer-input", "ordinary primary draft");
+  await app.type("id:split-composer-input", "persona split draft");
+  expect(app.count("id:split-pane >> id:pip-sms-bubble")).toBeGreaterThan(0);
+  expect(app.count("id:split-pane >> id:composer-message-bar")).toBe(1);
+
+  // Opening another personal agent in the primary pane makes both panes personal,
+  // but each keeps its own identity rather than sharing the active pane's persona.
+  await app.press("id:sidebar-persona-researcher");
+  await app.waitFor("text:Hey, I'm Researcher.");
+  expect(app.count("id:split-pane >> id:persona-header >> text:Pip")).toBe(1);
+  expect(app.count("id:split-pane >> id:pip-sms-bubble")).toBeGreaterThan(0);
+  expect(app.count("id:split-pane >> text:Researcher")).toBe(0);
+});
+
+test("dragging an unstarted personal agent from the sidebar starts it in split as a message conversation", async () => {
+  const app = await launch("stream");
+  await app.waitFor("text:What are we building?");
+  expect(app.count("id:sidebar-pip")).toBe(1);
+
+  await app.dragAndHold("id:sidebar-pip", { x: 860, y: 160 });
+  await app.waitFor("id:split-drop-right");
+  await app.drop();
+  await app.waitFor("id:split-pane");
+  await app.waitFor("id:split-pane >> id:composer-message-bar");
+  await app.waitFor("id:split-pane >> text:Hey, I'm Pip.");
+
+  await app.type("id:split-composer-input", "hello from the sidebar drag");
+  await app.press("id:split-send");
+  await app.waitFor("id:split-pane >> text:hello from the sidebar drag");
+  await app.waitFor("id:split-pane >> text:Here is the plan.");
+  expect(app.count("id:split-pane >> id:pip-sms-bubble")).toBeGreaterThan(0);
+  expect(app.count("id:split-pane >> id:persona-header >> text:Pip")).toBe(1);
+
+  // The ordinary primary surface did not inherit persona presentation.
+  expect(app.count("id:composer-message-bar")).toBe(1);
+
+  // Once that same personal agent is open as a primary tab, dragging its sidebar
+  // row out again moves the existing conversation cleanly back into the split.
+  await app.press("id:split-close");
+  await app.waitUntil(() => app.count("id:split-pane") === 0);
+  await app.press("id:sidebar-pip");
+  await app.waitFor("label:Conversation >> text:Here is the plan.");
+  await app.dragAndHold("id:sidebar-pip", { x: 860, y: 160 });
+  await app.waitFor("id:split-drop-right");
+  await app.drop();
+  await app.waitFor("id:split-pane >> id:composer-message-bar");
+  expect(app.count("id:split-pane >> id:pip-sms-bubble")).toBeGreaterThan(0);
+  expect(app.count("id:split-pane >> id:persona-header >> text:Pip")).toBe(1);
+});
+
+test("a coding session split beside a personal agent stays in the coding transcript style", async () => {
+  const app = await launch("stream");
+  await app.waitFor("text:What are we building?");
+  await app.press("id:sidebar-pip");
+  await app.waitFor("text:Hey, I'm Pip.");
+  await app.type("label:Message", "hello Pip");
+  await app.submit("label:Message");
+  await app.waitFor("label:Conversation >> text:Here is the plan.");
+
+  await app.rightClick(row(LOOK));
+  await app.chooseMenuItem("Split Right");
+  await app.waitFor("id:split-pane");
+  await app.waitFor(`id:split-pane >> text:${LOOK}`);
+
+  expect(app.count("id:split-pane >> id:pip-sms-bubble")).toBe(0);
+  expect(app.count("id:split-pane >> id:persona-header")).toBe(0);
+  expect(app.count("id:split-pane >> id:composer-message-bar")).toBe(0);
+  expect(app.count("id:split-pane >> label:Attach file")).toBe(1);
+  expect(app.count("label:Conversation >> id:pip-sms-bubble")).toBeGreaterThan(0);
 });

@@ -1485,6 +1485,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
           s.turnUnseenReply = false;
           s.promptPending = false;
           s.status = "working";
+          s.activity = "thinking";
           s.lastActive = Date.now();
           // A run writes the session file as it starts: the daemon asks the process which one.
           if (!s.file) {
@@ -1496,6 +1497,24 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
         } else if (record?.type === "turn_start") {
           if (s.turnUnseenReply) s.unseenTurns = (s.unseenTurns ?? 0) + 1;
           s.turnUnseenReply = false;
+          if (s.status === "working" && s.activity !== "thinking") {
+            s.activity = "thinking";
+            pushDaemon(s);
+          }
+        } else if (record?.type === "message_update") {
+          const kind = (record as { assistantMessageEvent?: { type?: string } }).assistantMessageEvent?.type;
+          const next =
+            kind === "text_start" || kind === "text_delta"
+              ? "writing"
+              : kind === "thinking_start" || kind === "thinking_delta"
+                ? "thinking"
+                : kind === "toolcall_start"
+                  ? "tool"
+                  : undefined;
+          if (next && (s.status === "working" || s.status === "blocked") && s.activity !== next) {
+            s.activity = next;
+            pushDaemon(s);
+          }
         } else if (record?.type === "turn_end") {
           s.turnsCompleted = (s.turnsCompleted ?? 0) + 1;
           if (s.turnUnseenReply) s.unseenTurns = (s.unseenTurns ?? 0) + 1;
@@ -1503,6 +1522,10 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
         } else if (record?.type === "tool_execution_start") {
           const tool = record as { toolCallId?: unknown; args?: unknown };
           if (typeof tool.toolCallId === "string") (s.toolCallArgs ??= new Map()).set(tool.toolCallId, tool.args && typeof tool.args === "object" ? tool.args as Record<string, unknown> : {});
+          if ((s.status === "working" || s.status === "blocked") && s.activity !== "tool") {
+            s.activity = "tool";
+            pushDaemon(s);
+          }
         } else if (record?.type === "tool_execution_end") {
           const tool = record as { toolCallId?: unknown; toolName?: unknown; result?: { content?: unknown; details?: unknown }; isError?: unknown };
           if (fakeVisibleToolMedia(tool.toolName, tool.result, tool.isError === true, s.toolCallArgs?.get(String(tool.toolCallId)))) noteFakeVisibleTurnOutput(s);
@@ -1537,6 +1560,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
           };
         } else if (record?.type === "agent_settled") {
           s.status = "idle";
+          s.activity = undefined;
           s.stopping = false;
           s.lastActive = Date.now();
           s.pendingQueue = { steering: [], followUp: [] };
@@ -1569,7 +1593,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
         if (record?.type === "agent_settled") {
           s.liveReplay = [];
           s.liveReplayActive = false;
-        } else if (s.liveReplayActive && !s.viewers && record?.type && record.type !== "response") {
+        } else if (s.liveReplayActive && record?.type && record.type !== "response" && record.type !== "queue_update" && record.type !== "extension_ui_request") {
           s.liveReplay = [...(s.liveReplay ?? []), line];
         }
         for (const h of s.viewers?.out ?? []) h(`${line}\n`);
@@ -1585,6 +1609,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
       s.pendingDialogs?.clear();
       s.liveReplay = [];
       s.liveReplayActive = false;
+      s.activity = undefined;
       if (s.status === "working" || s.status === "blocked") s.status = "failed";
       resetFakeTurnCounting(s);
       s.stopping = false;

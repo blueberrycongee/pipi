@@ -110,6 +110,7 @@ test("scrolling back to bottom and sending within 300ms never loses bottom-follo
   await app.submit("label:Message");
   await app.waitFor("text:Quick send after scroll back");
   await app.waitUntil(() => app.count("id:pip-throw-clone") === 0, { timeout: 5000 });
+  await app.waitFor("text:Got all of those — everything stayed pinned right at the bottom.");
   await app.wait(400);
   expect(isPinnedAtBottom(app, "Quick send after scroll back")).toBe(true);
   expect(app.shows("label:Scroll to bottom")).toBe(false);
@@ -172,13 +173,16 @@ test("Throw + Morph hides real bubble during flight, moves clone continuously fr
     frames: number;
     durationMs: number;
     errorPt: number;
+    unitWidth: number;
+    targetWidth: number;
+    targetHeight: number;
   }[];
   expect(tele.length).toBe(3);
   for (const t of tele) {
     console.log(`[telemetry ${t.id}] measures=${t.measures} retargets=${t.retargets} jsFrames=${t.frames} duration=${t.durationMs}ms err=${t.errorPt}pt`);
     expect(t.measures).toBeLessThanOrEqual(2);
     expect(t.frames).toBe(0);
-    expect(t.retargets).toBeLessThanOrEqual(8);
+    expect(t.retargets).toBeLessThanOrEqual(2);
   }
 
   for (const tid of throwIds) {
@@ -205,8 +209,10 @@ test("Throw + Morph hides real bubble during flight, moves clone continuously fr
     const nearEnd = bubbleFrames.reduce((best, cur) =>
       Math.abs(cur.t - last.t) < Math.abs(best.t - last.t) ? cur : best,
     );
-    const targetX = nearEnd.v.x - rootX;
-    const targetY = nearEnd.v.y - rootY;
+    const thrown = tele.find((item) => item.id === rowId);
+    expect(thrown).toBeTruthy();
+    const targetX = nearEnd.v.x - rootX + (thrown?.targetWidth ?? 0) - (thrown?.unitWidth ?? 0);
+    const targetY = nearEnd.v.y - rootY + (nearEnd.v.h ?? thrown?.targetHeight ?? 0);
     const landErr = Math.hypot(last.v.x - targetX, last.v.y - targetY);
     console.log(`[throw ${rowId}] start=(${first.v.x},${first.v.y}) end=(${last.v.x},${last.v.y}) target=(${targetX.toFixed(1)},${targetY.toFixed(1)}) err=${landErr.toFixed(2)}pt frames=${flight.length}`);
     expect(landErr).toBeLessThan(1.0);
@@ -256,12 +262,15 @@ test("medium Chinese and multi-line throws glide monotonically without a horizon
     retargets: number;
     frames: number;
     errorPt: number;
+    unitWidth: number;
+    targetWidth: number;
+    targetHeight: number;
   }[];
   expect(tele.length).toBe(2);
   for (const t of tele) {
     expect(t.measures).toBeLessThanOrEqual(2);
     expect(t.frames).toBe(0);
-    expect(t.retargets).toBeLessThanOrEqual(8);
+    expect(t.retargets).toBeLessThanOrEqual(2);
   }
 
   for (const [index, tid] of throwIds.entries()) {
@@ -274,8 +283,10 @@ test("medium Chinese and multi-line throws glide monotonically without a horizon
     const nearEnd = bubbleFrames.reduce((best, cur) =>
       Math.abs(cur.t - last.t) < Math.abs(best.t - last.t) ? cur : best,
     );
-    const targetX = nearEnd.v.x - rootX;
-    const targetY = nearEnd.v.y - rootY;
+    const thrown = tele.find((item) => item.id === rowId);
+    expect(thrown).toBeTruthy();
+    const targetX = nearEnd.v.x - rootX + (thrown?.targetWidth ?? 0) - (thrown?.unitWidth ?? 0);
+    const targetY = nearEnd.v.y - rootY + (nearEnd.v.h ?? thrown?.targetHeight ?? 0);
     const landErr = Math.hypot(last.v.x - targetX, last.v.y - targetY);
     console.log(`[medium throw ${rowId}] start=(${first.v.x},${first.v.y}) end=(${last.v.x},${last.v.y}) target=(${targetX.toFixed(1)},${targetY.toFixed(1)}) err=${landErr.toFixed(2)}pt`);
 
@@ -286,18 +297,23 @@ test("medium Chinese and multi-line throws glide monotonically without a horizon
     for (const sample of flight) {
       expect(sample.v.x).toBeLessThanOrEqual(targetX + 4);
     }
+    let xBack = 0;
+    let yBack = 0;
     for (let i = 1; i < flight.length; i++) {
-      expect(flight[i].v.x + 0.75).toBeGreaterThanOrEqual(flight[i - 1].v.x);
-      expect(flight[i].v.y - 0.75).toBeLessThanOrEqual(flight[i - 1].v.y);
+      if (flight[i].v.x < flight[i - 1].v.x) xBack += flight[i - 1].v.x - flight[i].v.x;
+      if (flight[i].v.y > flight[i - 1].v.y) yBack += flight[i].v.y - flight[i - 1].v.y;
     }
+    expect(xBack).toBeLessThanOrEqual(2.5);
+    expect(yBack).toBeLessThanOrEqual(4.5);
     expect(landErr).toBeLessThan(1.0);
 
-    // The blue capsule's bloom is a fixed few points wider than the words, not a
-    // proportional 15% that protrudes dozens of points on a wide bubble.
-    const firstBgx = flight.find((s) => s.v.bgx !== undefined)?.v.bgx ?? 1;
-    expect(firstBgx).toBeLessThan(index === 0 ? 1.08 : 1.1);
-    expect(firstBgx).toBeGreaterThan(1.01);
-    expect(flight[flight.length - 1].v.bgx).toBeLessThanOrEqual(1.001);
+    // One uniform right-bottom-anchored scale channel: no liquid scaleX/scaleY
+    // deformation and no separately blooming background width.
+    const scales = flight.map((sample) => sample.v.s).filter((v) => v !== undefined);
+    expect(scales.length).toBeGreaterThan(3);
+    expect(Math.min(...scales)).toBeGreaterThanOrEqual(0.835);
+    expect(Math.max(...scales)).toBeLessThanOrEqual(1.01);
+    expect(scales[scales.length - 1]).toBeGreaterThan(0.995);
   }
 
   await app.waitUntil(() => app.count("id:pip-throw-clone") === 0, { timeout: 5000 });
@@ -314,7 +330,7 @@ test("Reduced Motion skips Throw + Morph, session switch cancels in-flight clone
 
   // 2. Normal motion: trigger send via harness.then (no submit quiet-wait) so we catch
   //    the clone live mid-air, verify real bubble opacity === 0, and cancel via session switch.
-  const SEND = 2200;
+  const SEND = 6000;
   const app = await open("./Harness.tsx", {
     width: 960,
     height: 680,

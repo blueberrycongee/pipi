@@ -2934,7 +2934,7 @@ test("session_start calls in a trailing delegation-only slice add no visible per
     { role: "toolResult", toolCallId: "sess2", toolName: "session_start", content: [{ type: "text", text: '{"id":"s2","title":"test"}' }], isError: false, timestamp: 8 } as never,
   ]);
   const display = buildDisplayRows(t.rows(), false, {}, undefined, { persona: true });
-  expect(display.map((row) => row.kind)).toEqual(["user", "text", "text", "pip-footer"]);
+  expect(display.map((row) => row.kind)).toEqual(["user", "text", "text"]);
   expect(display.some((row) => row.kind === "text" && row.text === "first")).toBe(true);
   expect(display.some((row) => row.kind === "text" && row.text === "Chart below — Codex on the numbers, Pi on the test.")).toBe(true);
 });

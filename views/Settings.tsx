@@ -144,7 +144,6 @@ import {
   storedAgentOverrides,
   worktreeIsolationDefault,
 } from "../store/prefs";
-import { openOnboarding } from "../store/onboarding";
 import { AgentLogo } from "../ui/AgentLogo";
 import { Button, Chip, IconButton, Kbd } from "../ui/Button";
 import { Rule, Segmented, SettingGroup, SettingRow, Switch, TextField } from "../ui/Controls";
@@ -1069,11 +1068,6 @@ function General() {
         <Rule />
         <SettingRow title={tr("Language", "语言")}>
           <Segmented label={tr("Language", "语言")} value={language()} options={LANGUAGE_VALUES.map((value) => ({ value, label: languageOptionLabel(value) }))} onChange={setLanguage} />
-        </SettingRow>
-      </SettingGroup>
-      <SettingGroup title={tr("Welcome guide", "首次引导")}>
-        <SettingRow title={tr("Welcome guide", "首次引导")} description={tr("Replay the first-run setup anytime.", "随时重新查看首次设置。")}>
-          <Button testID="settings-open-onboarding" label={tr("Open", "重新查看")} size="sm" onPress={openOnboarding} />
         </SettingRow>
       </SettingGroup>
       <SettingGroup title={tr("Font size", "字号")}>

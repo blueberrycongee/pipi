@@ -58,7 +58,7 @@ import { attachDocToCurrentComposer, draftToDoc, mentionableDocs, openDocTab } f
 import { IconButton } from "../ui/Button";
 import { Icon, type IconName } from "../ui/Icon";
 import { EASING, enter, keepLast, popupHiddenStyle, popupLeavingStyle, popupStyle, Presence, Reveal, SPRING } from "../ui/motion";
-import { isSmsThrowLaunching, notifyThrowComposerLayout, registerThrowComposerInput } from "../ui/pip-throw";
+import { captureSmsComposerSendSnapshot, isSmsThrowLaunching, noteSmsComposerInputMetrics, notifyThrowComposerLayout, registerThrowComposerInput } from "../ui/pip-throw";
 import { COMPOSER_SURFACE, FOCUS_RING, GLASS_REGULAR, HOVER_REVEAL, POPUP, PRESS, PRESS_SCALE } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { readingType, readingTypeLineHeight, uiHeight, uiMinHeight, uiType } from "../ui/typography";
@@ -1119,7 +1119,10 @@ export function Composer(props?: { store?: ComposerStore }) {
   const questionOpen = () => s.pendingDialog()?.method === "form";
   const wireMode = (): "steer" | "followUp" => (questionOpen() ? "followUp" : messageBar() || sendMode() !== "queue" ? "steer" : "followUp");
   /** A send press: an explicit mode wins; otherwise the menu's choice decides. */
-  const fireSend = (mode?: "steer" | "followUp") => void s.send(mode ?? wireMode());
+  const fireSend = (mode?: "steer" | "followUp") => {
+    if (isPrimary && messageBar()) captureSmsComposerSendSnapshot(inputFrameHeight(), inputRestHeight());
+    void s.send(mode ?? wireMode());
+  };
   const chooseDocMention = (row: DocMentionRow) => {
     const mention = docMention.input();
     if (mention) applyDocMention(row, mention);
@@ -1276,6 +1279,10 @@ export function Composer(props?: { store?: ComposerStore }) {
   };
 
   const isPrimary = s === primaryComposerStore;
+  effect(() => {
+    if (!isPrimary) return;
+    noteSmsComposerInputMetrics(inputFrameHeight(), inputRestHeight());
+  });
   effect(() => {
     if (!isPrimary) return;
     height();

@@ -1,6 +1,7 @@
 import type { Lang } from "../lib/i18n";
 import { type ReplyPart, splitReplyMessage } from "../lib/doc-wire";
 import { mediaRowFromProtocolBlock, normalizeMcpToolName, type MediaItem } from "../lib/media";
+import { personaCardFromProtocolBlock, type CreatedPersonaCard } from "../lib/persona-card";
 import type {
   AgentMessage,
   AssistantMessage,
@@ -30,6 +31,7 @@ export type Row =
   | ({ kind: "text"; id: string; text: string; streaming: boolean; editKey?: string; versions?: MessageVersion[]; /** The prose of a message that called no tools: the turn's answer. Known once the message ended. */ final?: boolean } & TurnStamp)
   | ({ kind: "thinking"; id: string; text: string; streaming: boolean; redacted: boolean; durationMs?: number } & TurnStamp)
   | ({ kind: "media"; id: string; title?: string; items: MediaItem[] } & TurnStamp)
+  | ({ kind: "persona-card"; id: string; card: CreatedPersonaCard } & TurnStamp)
   | ToolRow
   | { kind: "bash"; id: string; command: string; output: string; running: boolean; exitCode?: number; cancelled: boolean; truncated: boolean }
   | { kind: "notice"; id: string; tone: "info" | "warning" | "error"; title: string; text: string }
@@ -47,8 +49,8 @@ export interface TurnStamp {
   turnStart?: boolean;
 }
 
-const isTurnRow = (row: Row): row is Extract<Row, { kind: "text" | "thinking" | "tool" | "media" }> =>
-  row.kind === "text" || row.kind === "thinking" || row.kind === "tool" || row.kind === "media";
+const isTurnRow = (row: Row): row is Extract<Row, { kind: "text" | "thinking" | "tool" | "media" | "persona-card" }> =>
+  row.kind === "text" || row.kind === "thinking" || row.kind === "tool" || row.kind === "media" || row.kind === "persona-card";
 
 function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
@@ -144,6 +146,10 @@ export function sameVisualRow(a: Row, b: Row): boolean {
       const bm = b as Extract<Row, { kind: "media" }>;
       return a.title === bm.title && sameJsonValue(a.items, bm.items);
     }
+    case "persona-card": {
+      const bc = b as Extract<Row, { kind: "persona-card" }>;
+      return sameJsonValue(a.card, bc.card);
+    }
     case "tool": {
       const btool = b as ToolRow;
       return (
@@ -223,6 +229,8 @@ const signature = (row: Row): string => {
       return `${row.kind}\n${row.text}`;
     case "media":
       return `media\n${row.title ?? ""}\n${canonicalJson(row.items)}`;
+    case "persona-card":
+      return `persona-card\n${row.card.eventId}\n${row.card.sessionId}`;
     case "tool":
       return `tool\n${row.callId ?? row.id}\n${row.name}\n${canonicalJson(row.args)}`;
     case "bash":
@@ -360,7 +368,7 @@ function silentStreamWithheld(text: string): boolean {
 /** Relay tools whose success proves that a background wake handed work onward. */
 const ORCHESTRATION_ACTION_TOOLS = new Set(["message_edit", "session_send", "session_start", "session_stop"]);
 /** A delivery tool means the turn did speak to the person, so its ending is content rather than silence. */
-const USER_DELIVERY_TOOL = "present_files";
+const USER_DELIVERY_TOOLS = new Set(["present_files", "persona_create"]);
 
 /** Splits a delivered-messages prompt into its envelopes; `undefined` when the text is a normal user message. */
 export function pippiDeliveries(text: string): { from: string; fromTitle: string; agent: string; status: string; text: string }[] | undefined {
@@ -1756,7 +1764,7 @@ export class Transcript {
     let acted = false;
     for (const tool of tools) {
       const name = normalizeMcpToolName(tool.name);
-      if (name === USER_DELIVERY_TOOL) return false;
+      if (USER_DELIVERY_TOOLS.has(name)) return false;
       if (ORCHESTRATION_ACTION_TOOLS.has(name)) {
         attempted = true;
         if (!requireDone || tool.status === "done") acted = true;
@@ -2034,6 +2042,12 @@ export class Transcript {
         break;
       }
       case "media_block": {
+        const card = personaCardFromProtocolBlock(event.block);
+        if (card) {
+          live.rowIds.set(event.contentIndex, id);
+          this.#set({ kind: "persona-card", id, card });
+          break;
+        }
         const media = mediaRowFromProtocolBlock(event.block, id);
         if (media) {
           live.rowIds.set(event.contentIndex, id);
@@ -2089,6 +2103,12 @@ export class Transcript {
           this.#set({ kind: "thinking", id, text: block.thinking, streaming: false, redacted: !!block.redacted, durationMs: before?.kind === "thinking" ? before.durationMs : undefined });
         } else {
           this.#removeRow(id);
+        }
+      } else if (block.type === "created_persona") {
+        const card = personaCardFromProtocolBlock(block);
+        if (card) {
+          this.#runawaySilentEnding = false;
+          this.#set({ kind: "persona-card", id, card });
         }
       } else if (block.type === "image" || block.type === "audio" || block.type === "resource" || block.type === "presented_media") {
         const media = mediaRowFromProtocolBlock(block, id);
@@ -2215,6 +2235,12 @@ export class Transcript {
           live.rowIds.set(index, id);
           if (block.streaming === true) live.thinkingSince.set(index, Date.now());
           this.#set({ kind: "thinking", id, text: block.thinking, streaming: block.streaming === true, redacted: !!block.redacted });
+        }
+      } else if (block.type === "created_persona") {
+        const card = personaCardFromProtocolBlock(block);
+        if (card) {
+          live.rowIds.set(index, id);
+          this.#set({ kind: "persona-card", id, card });
         }
       } else if (block.type === "image" || block.type === "audio" || block.type === "resource" || block.type === "presented_media") {
         const media = mediaRowFromProtocolBlock(block, id);

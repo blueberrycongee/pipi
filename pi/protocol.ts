@@ -64,7 +64,25 @@ export interface PresentedMediaContent {
   items: PresentedMediaEntry[];
 }
 
-export type ProtocolMediaBlock = ImageContent | AudioContent | MediaResourceContent | PresentedMediaContent;
+/** First-class persona creation card pushed by pipi's daemon side-channel for `persona_create`. */
+export interface CreatedPersonaContent {
+  type: "created_persona";
+  eventId: string;
+  sessionId: string;
+  personaId: string;
+  name: string;
+  description?: string;
+  coat?: string;
+  avatar?: string;
+  agentId: string;
+  agentName: string;
+  model?: { provider: string; id: string };
+  thinkingLevel?: string;
+  modelConfigs?: Record<string, string | boolean>;
+  createdAt: number;
+}
+
+export type ProtocolMediaBlock = ImageContent | AudioContent | MediaResourceContent | PresentedMediaContent | CreatedPersonaContent;
 
 export type ToolResultBlock = TextContent | ImageContent | AudioContent | MediaResourceContent;
 

@@ -44,9 +44,10 @@ test("first run walks all four steps, applies choices live, and completes", asyn
   await app.press("id:onboarding-continue");
 
   await app.waitFor("text:Meet your personal agent");
+  await app.waitFor("id:onboarding-persona-step");
   await app.clear("id:onboarding-name-input");
   await app.type("id:onboarding-name-input", "Nova");
-  await app.press("id:onboarding-role-coding");
+  await app.press("id:onboarding-preset-coding");
   await app.press("id:onboarding-engine-codex");
   expect(await app.value("id:onboarding-name-input")).toBe("Nova");
   await app.press("id:onboarding-continue");
@@ -54,6 +55,7 @@ test("first run walks all four steps, applies choices live, and completes", asyn
   await app.waitUntil(() => app.count("id:onboarding-root") === 0);
   prefs = JSON.parse(app.storage()["pipi.prefs.v1"]);
   expect(prefs.onboardingCompleted).toBe(true);
+  expect(prefs.pipCoat).toBe("ginger");
   expect(prefs.personaSessionChoices?.default?.agentId).toBe("codex");
 });
 
@@ -86,7 +88,8 @@ test("zero detected agents show a copyable install path and never block continue
   expect(await app.count("id:onboarding-copy-install")).toBe(1);
   await app.press("id:onboarding-continue");
   await app.waitFor("text:Meet your personal agent");
-  await app.press("id:onboarding-skip-persona");
+  expect(await app.count("id:onboarding-skip-persona")).toBe(0);
+  await app.press("id:onboarding-skip");
   await app.waitUntil(() => app.count("id:onboarding-root") === 0);
   expect(JSON.parse(app.storage()["pipi.prefs.v1"]).onboardingCompleted).toBe(true);
 });
@@ -104,7 +107,7 @@ test("Enter advances the guide, but not while a text field is focused", async ()
   await app.type("id:onboarding-name-input", "!");
   await app.keyboard.press("enter");
   expect(await app.count("text:Meet your personal agent")).toBe(1);
-  await app.press("id:onboarding-skip-persona");
+  await app.press("id:onboarding-skip");
   await app.waitUntil(() => app.count("id:onboarding-root") === 0);
 });
 
@@ -121,11 +124,11 @@ test("the workspace picker is optional and stores only the chosen path until fin
   await app.waitUntil(() => app.count("text:pipi-onboarding-workspace") === 0);
   await app.press("id:onboarding-workspace-choose");
   await app.waitFor("text:pipi-onboarding-workspace");
-  await app.press("id:onboarding-skip-persona");
+  await app.press("id:onboarding-skip");
   await app.waitUntil(() => app.count("id:onboarding-root") === 0);
 });
 
-test("Settings and the command palette can replay the guide", async () => {
+test("the command palette can replay the guide (and General Settings omits the replay block)", async () => {
   const settingsApp = await open("./Harness.tsx", {
     width: 1180,
     height: 780,
@@ -135,11 +138,8 @@ test("Settings and the command palette can replay the guide", async () => {
   });
   await settingsApp.waitFor("text:What are we building?");
   await settingsApp.press("label:Settings");
-  await settingsApp.waitFor("id:settings-open-onboarding");
-  await settingsApp.press("id:settings-open-onboarding");
-  await settingsApp.waitFor("id:onboarding-root");
-  await settingsApp.press("id:onboarding-skip");
-  await settingsApp.waitUntil(() => settingsApp.count("id:onboarding-root") === 0);
+  await settingsApp.waitFor("text:Font size");
+  expect(await settingsApp.count("id:settings-open-onboarding")).toBe(0);
 
   const paletteApp = await open("./Harness.tsx", {
     width: 1180,
@@ -154,6 +154,8 @@ test("Settings and the command palette can replay the guide", async () => {
   await paletteApp.waitFor("text:Replay welcome guide");
   await paletteApp.press("text:Replay welcome guide");
   await paletteApp.waitFor("id:onboarding-root");
+  await paletteApp.press("id:onboarding-skip");
+  await paletteApp.waitUntil(() => paletteApp.count("id:onboarding-root") === 0);
 });
 
 test("reduced motion keeps the welcome greeting frozen and available", async () => {

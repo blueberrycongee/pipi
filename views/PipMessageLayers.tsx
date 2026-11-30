@@ -30,7 +30,7 @@ import { FOCUS_RING, GLASS_REGULAR, POPUP, PRESS, PRESS_SCALE, ROW } from "../ui
 
 const TAPBACK_POPUP = POPUP.replace("rounded-xl", "rounded-full");
 import { readingType, uiType } from "../ui/typography";
-import { PipMessageAdornments, pipMessageNode } from "./PipAdornments";
+import { PipMessageAdornments, pipMenuNode, pipMessageNode } from "./PipAdornments";
 import { personaHeaderClearance } from "./PersonaHeader";
 import { BubbleTail } from "./PipPresence";
 import { PipBubbleBlocks, type PipBubbleRow } from "./Prose";
@@ -251,7 +251,7 @@ export function PipMessageMenuLayer() {
   const anchor = () => {
     const menu = shown();
     if (!menu) return undefined;
-    const node = pipMessageNode(menu.displayId);
+    const node = pipMenuNode(menu.displayId) ?? pipMessageNode(menu.displayId);
     if (node) return node;
     if (!menu.anchor) return { x: menu.x, y: menu.y };
     return {

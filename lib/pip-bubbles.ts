@@ -96,7 +96,7 @@ const isStructuredBlock = (block: TextViewBlock): boolean =>
 
 const isWideBlock = (block: TextViewBlock): boolean => block.type === "codeBlock" || block.type === "table";
 
-const isDocumentBlock = (block: TextViewBlock): boolean => block.type === "heading" || block.type === "rule";
+const isDocumentBlock = (block: TextViewBlock): boolean => block.type === "heading";
 
 function endsWithIntroColon(block: TextViewBlock): boolean {
   if (block.type !== "paragraph") return false;
@@ -117,9 +117,11 @@ function makeGroup(blocks: TextViewBlock[], fallbackText?: string): PipBubbleGro
  * Groups parsed Markdown blocks from a Pip reply into natural iMessage-style SMS bubbles:
  * - Conversational paragraphs split into crisp consecutive bubbles (like texting),
  *   so short thoughts stack cleanly with a tight intra-cluster gap and staggered pop-in.
- * - A lead-in paragraph ending in `:` / `：` stays attached to the immediately following
- *   list, code block, quote, or table so structured steps never detach from their intro.
- * - Long structured documents (headings, dividers, or >5 natural bubbles such as an email
+ * - A lead-in paragraph ending in `:` / `：` stays attached to the single list, code
+ *   block, quote, or table right after it so structured steps never detach from their intro.
+ * - A horizontal rule is a decorative divider: it marks a bubble boundary but never
+ *   becomes a bubble of its own.
+ * - Long structured documents (headings, or >5 natural bubbles such as an email
  *   draft or report) stay cohesive inside a single rich bubble rather than exploding into
  *   too many fragments.
  */
@@ -127,7 +129,7 @@ export function groupPipMessageBlocks(blocks: readonly TextViewBlock[], fallback
   if (blocks.length === 0) return [];
   if (blocks.length === 1) return [makeGroup([blocks[0]], fallbackText)];
 
-  // Document-like replies (headings or horizontal rules) read best as one cohesive bubble.
+  // Document-like replies (with headings) read best as one cohesive bubble.
   if (blocks.some(isDocumentBlock)) {
     return [makeGroup([...blocks], fallbackText)];
   }
@@ -138,31 +140,20 @@ export function groupPipMessageBlocks(blocks: readonly TextViewBlock[], fallback
     const cur = blocks[i];
     const next = blocks[i + 1];
 
-    // Attach a colon lead-in paragraph to its immediately following structured block(s).
+    // A horizontal rule only separates bubbles; it never becomes one itself.
+    if (cur.type === "rule") {
+      i++;
+      continue;
+    }
+
+    // Attach a colon lead-in paragraph to the single structured block right after it.
     if (endsWithIntroColon(cur) && next && isStructuredBlock(next)) {
-      const bundle: TextViewBlock[] = [cur];
-      i++;
-      while (i < blocks.length && isStructuredBlock(blocks[i])) {
-        bundle.push(blocks[i]);
-        i++;
-      }
-      groups.push(bundle);
+      groups.push([cur, next]);
+      i += 2;
       continue;
     }
 
-    // Group consecutive structured blocks (e.g. a list followed by a code snippet) together.
-    if (isStructuredBlock(cur)) {
-      const bundle: TextViewBlock[] = [cur];
-      i++;
-      while (i < blocks.length && isStructuredBlock(blocks[i])) {
-        bundle.push(blocks[i]);
-        i++;
-      }
-      groups.push(bundle);
-      continue;
-    }
-
-    // Standalone conversational paragraph -> its own crisp SMS bubble.
+    // Standalone paragraph or structured block -> its own crisp SMS bubble.
     groups.push([cur]);
     i++;
   }

@@ -67,6 +67,7 @@ import { AgentLogo } from "../ui/AgentLogo";
 import { Chip, IconButton } from "../ui/Button";
 import { Icon } from "../ui/Icon";
 import { DURATION, EASING, Presence } from "../ui/motion";
+import { collapsedBirthPersonaIds, registerPersonaBirthSidebarToggle } from "../ui/persona-birth";
 import { FIELD_SURFACE, GLASS_REGULAR, HEADER_GLASS, PRESS } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { uiHeight, uiIconSize, uiScale, uiType } from "../ui/typography";
@@ -1182,7 +1183,16 @@ export function TabBar() {
       }}
     >
       <Presence show={!sidebarOpen()} scaleFrom={0.92} class="shrink-0 flex-row items-center gap-1">
-        <IconButton icon="sidebar" label={tr("Show sidebar", "显示侧边栏")} shortcut="mod+b" onPress={() => setSidebarOpen(true)} />
+        <View
+          ref={(node: ViewRef | undefined) => registerPersonaBirthSidebarToggle(node)}
+          testID="sidebar-toggle-birth-target"
+          class="relative"
+        >
+          <IconButton icon="sidebar" label={tr("Show sidebar", "显示侧边栏")} shortcut="mod+b" onPress={() => setSidebarOpen(true)} />
+          <If when={collapsedBirthPersonaIds().size > 0}>
+            <View testID="sidebar-toggle-birth-dot" class="pointer-events-none absolute -right-0.5 -top-0.5 size-[5.5px] rounded-full bg-brand" />
+          </If>
+        </View>
         <IconButton icon="pencil" label={tr("New session", "新建会话")} shortcut="mod+n" onPress={() => void openNewSessionTab({ newTab: false })} />
       </Presence>
       <Scroll

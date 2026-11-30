@@ -31,16 +31,19 @@ export type ScrollMode = "tail" | "horizon" | "horizon-held" | "free";
  * attachments, a long draft, an inline prompt — and 12 over that. At rest that is 124 (a 92pt composer), its
  * top edge at 112; the edge is wherever the figure puts it, and what meets it is placed from it, so the three
  * move together and nothing the composer grows by covers the reply:
- * - `end`: the conversation ends 16 above the edge, a container's pad. The activity line's slot is the last
+ * - `end`: the conversation ends 14 above the edge, a container's pad. The activity line's slot is the last
  *   thing in it, so a reply at rest stands clear of the composer.
  * - "Jump to latest" stands on that same line.
  * - `edge`: rows fade out as they pass under that edge where the pane masks them.
  */
 export const FIGURE_REST = 124;
+/** Resting figure height of a personal agent's single-row message bar (no bottom picker toolbar). */
+export const FIGURE_REST_PERSONA = 80;
 
-export function footOf(figure: number) {
-  const edge = (figure || FIGURE_REST) - 12;
-  return { edge, end: edge + 16 };
+export function footOf(figure: number, persona = false) {
+  const rest = persona ? FIGURE_REST_PERSONA : FIGURE_REST;
+  const edge = (figure || rest) - 12;
+  return { edge, end: edge + 14 };
 }
 
 /** Floating pill shown when the reader scrolls up past the follow threshold,

@@ -214,7 +214,7 @@ test("buildDisplayRows in persona mode hides in-flight streaming/tools and deliv
   expect(codingRunning.some((r) => r.kind === "activity")).toBe(true);
   expect(codingRunning.some((r) => r.kind === "text" && r.text === "Halfway through typing...")).toBe(true);
 
-  // Once the turn finishes in Pip persona mode: final message lands whole with Pip avatar slot + quiet collapsed footer.
+  // Once the turn finishes in Pip persona mode: final messages land whole with Pip avatar slots and no footer row.
   const settledRows: Row[] = [
     { kind: "user", id: "u1", text: "Look at the repo", images: 0 },
     { kind: "thinking", id: "th1", text: "Let me check", streaming: false, redacted: false, t0: 1000, turnMs: 4200 },
@@ -231,20 +231,19 @@ test("buildDisplayRows in persona mode hides in-flight streaming/tools and deliv
   ];
 
   const pipSettled = buildDisplayRows(settledRows, false, {}, undefined, { persona: true, lang: "en" });
-  expect(pipSettled.map((r) => r.kind)).toEqual(["user", "text", "text", "pip-footer"]);
+  expect(pipSettled.map((r) => r.kind)).toEqual(["user", "text", "text"]);
   const reply = pipSettled[1];
   expect(reply.kind === "text" && reply.pip?.lead).toBe(true);
   const finalReply = pipSettled[2];
   expect(finalReply.kind === "text" && finalReply.pip?.lead).toBe(false);
   expect(finalReply.kind === "text" && finalReply.pip?.tail).toBe(true);
-  const footer = pipSettled[3];
-  expect(footer.kind === "pip-footer" && footer.text).toBe("Checking package.json first.\n\nAll set! I started a session to fix the login tests.");
+  expect(finalReply.kind === "text" && finalReply.pip?.fullText).toBe("Checking package.json first.\n\nAll set! I started a session to fix the login tests.");
   // The turn's metadata rides on the avatar's slot: the status card reads it, the stream carries no pill of it.
-  expect(footer.kind === "pip-footer" && footer.pip?.meta?.hasDetails).toBe(true);
-  expect(footer.kind === "pip-footer" && footer.pip?.meta?.durationMs).toBe(4200);
+  expect(finalReply.kind === "text" && finalReply.pip?.meta?.hasDetails).toBe(true);
+  expect(finalReply.kind === "text" && finalReply.pip?.meta?.durationMs).toBe(4200);
 
   // Explicitly opening the turn's process details reveals the underlying steps cleanly.
-  const turnId = footer.kind === "pip-footer" ? (footer.pip?.meta?.turnId ?? "") : "";
+  const turnId = finalReply.kind === "text" ? (finalReply.pip?.meta?.turnId ?? "") : "";
   const processOf = new Map<string, string>();
   const pipExpanded = buildDisplayRows(
     settledRows,

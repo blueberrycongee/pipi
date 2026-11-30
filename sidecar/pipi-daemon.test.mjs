@@ -670,7 +670,7 @@ async function configureMockAgents(ctrl, mockBin, extra = {}) {
   });
 }
 
-test("1, 2 & 9: daemon owns sessions across detach/reattach, replays blocked dialogs, enforces strict MCP auth + 6 tools, and excludes non-MCP drivers", async (t) => {
+test("1, 2 & 9: daemon owns sessions across detach/reattach, replays blocked dialogs, enforces strict MCP auth + the session tools, and excludes non-MCP drivers", async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-test-1-"));
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
@@ -756,7 +756,7 @@ test("1, 2 & 9: daemon owns sessions across detach/reattach, replays blocked dia
   });
   assert.equal(badAuth.status, 401);
 
-  // Valid token: notifications return 202 empty body, tools/list returns all 8 tools with standard inputSchema
+  // Valid token: notifications return 202 empty body, tools/list returns the session tools with standard inputSchema
   const notifRes = await fetch(extMcp.url, {
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${extMcp.token}` },
@@ -772,7 +772,7 @@ test("1, 2 & 9: daemon owns sessions across detach/reattach, replays blocked dia
   assert.equal(toolsRes.status, 200);
   const toolsJson = await toolsRes.json();
   const names = toolsJson.result.tools.map((tool) => tool.name);
-  assert.deepEqual(names, ["agents_list", "workspaces_list", "sessions_list", "session_read", "session_send", "session_start", "session_stop", "message_edit", "present_files"]);
+  assert.deepEqual(names, ["agents_list", "workspaces_list", "sessions_list", "session_read", "session_send", "session_start", "session_stop", "message_edit", "persona_create", "present_files"]);
   const editTool = toolsJson.result.tools.find((tool) => tool.name === "message_edit");
   assert.ok(editTool.description.includes("short visible handoff when child-session work is relayed onward"), "message_edit teaches relay progress edits");
   assert.ok(editTool.description.includes("protocol ending, never ordinary chat content"), "message_edit fences off <no-reply/> as protocol");
@@ -846,7 +846,7 @@ test("1, 2 & 9: daemon owns sessions across detach/reattach, replays blocked dia
   const agentsPayload = JSON.parse(proxyLine.result.content[0].text);
   assert.ok(Array.isArray(agentsPayload.agents) && agentsPayload.agents.some((a) => a.id === "pi"));
 
-  // Pi extension mirrors all 8 tools and wires `/pipi-runtime-mode`
+  // Pi extension mirrors the session tools and wires `/pipi-runtime-mode`
   const registeredTools = [];
   const registeredCommands = new Map();
   process.env.PIPI_ORCHESTRATOR_URL = extMcp.url;
@@ -867,7 +867,7 @@ test("1, 2 & 9: daemon owns sessions across detach/reattach, replays blocked dia
     delete process.env.PIPI_ORCHESTRATOR_URL;
     delete process.env.PIPI_ORCHESTRATOR_TOKEN;
   }
-  assert.equal(registeredTools.length, 9);
+  assert.equal(registeredTools.length, 10);
   assert.ok(registeredCommands.has("pipi-runtime-mode"));
 
   // Focus 9: engines without MCP bridge (`opencode`) must NOT receive orchestrator credentials
@@ -2197,10 +2197,13 @@ test("the personal agent: one per home, opens each fresh conversation with PERSO
   assert.ok(first.includes("<persona file=\"PERSONA.md\">") && first.includes("<memory-index file=\"MEMORY.md\""));
   assert.ok(first.endsWith("</pipi-persona>\n\necho:hello"), "the person's words follow the block unchanged");
   assert.ok(first.includes("narrow chat-message bubbles"), "the persona prompt names the chat-bubble medium");
-  assert.ok(first.includes("lead with the conclusion") && first.includes("short scannable sentences"), "the persona prompt asks for scannable bubble writing");
+  assert.ok(first.includes("Texts in a natural rhythm"), "PERSONA.md asks for 1–4 short bubbles with the conclusion first");
+  assert.ok(first.includes("blank-line-separated paragraphs become separate short bubbles") && first.includes("collapse into one heavy bubble"), "the persona prompt explains how Markdown maps onto bubbles");
+  assert.ok(first.includes("leading with the conclusion") && first.includes("one thought per paragraph"), "the persona prompt asks for a natural texting rhythm");
   assert.ok(first.includes("full commit hashes") && first.includes("deeply nested lists"), "the persona prompt names the verbosity failure modes");
-  assert.ok(first.includes("write the full report to a file or present it with `present_files`"), "long output is pointed at files, not a character cap");
-  assert.ok(first.includes("explicitly asks for detail, code, or deep analysis"), "detail remains available on request");
+  assert.ok(first.includes("write a clean Markdown file") && first.includes("show it with `present_files`"), "long output is pointed at presented .md files, not a character cap");
+  assert.ok(first.includes("pipi opens `.md` files natively"), "the persona prompt names the document-tab destination");
+  assert.ok(first.includes("explicitly asks to read it inline"), "detail remains available on request");
   assert.ok(first.includes("relayed onward (`session_send`, `session_start`, or `session_stop`)"), "the persona prompt explains background handoffs");
   assert.ok(first.includes("`<no-reply/>` is a protocol ending, never chat content"), "the persona prompt fences off the protocol marker");
   assert.ok(!first.includes("maximum characters") && !first.includes("hard limit"), "readability guidance carries no hard length limit");
@@ -3605,4 +3608,48 @@ test("applyLaunchChoices gracefully skips unsupported modelConfigs and thinking 
   const answer = JSON.parse((await ctrl.readMessages(adaptivePersona.id)).lastAnswer);
   assert.equal(answer.model, "adaptive");
   assert.notEqual(answer.speed, "fast");
+});
+
+test("daemon records liveReplay across the full turn even while attached and syncs coarse activity phase", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-livereplay-"));
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const mockBin = writeMockAgent(tmp);
+
+  const ctrl1 = await openControl(homeDir, { HOME: tmp });
+  t.after(async () => {
+    ctrl1.client.close();
+    try {
+      const inst = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8"));
+      process.kill(inst.pid, "SIGTERM");
+    } catch {}
+  });
+  await configureMockAgents(ctrl1, mockBin);
+
+  const attached = await ctrl1.call("attach", {
+    session: { cwd: workDir, agentId: "pi", agentName: "Pi", driver: "pi", runtimeMode: "full-access" },
+  });
+  const sid = attached.session.id;
+
+  // Start a slow turn WHILE attached (attached.size > 0), then detach mid-turn.
+  ctrl1.client.send({ type: "in", sessionId: sid, line: JSON.stringify({ id: "lr1", type: "prompt", message: "slow:600:full-replay" }) });
+  await ctrl1.waitUntil(() => ctrl1.sessions.get(sid)?.status === "working");
+  assert.ok(["thinking", "tool", "writing"].includes(ctrl1.sessions.get(sid)?.activity), "working session exposes coarse activity phase");
+
+  await ctrl1.call("detach", { sessionId: sid });
+
+  // Reattach on a second client mid-turn: daemon must replay events recorded from agent_start
+  // even though ctrl1 was attached when the turn began.
+  const ctrl2 = await openControl(homeDir, { HOME: tmp });
+  t.after(() => ctrl2.client.close());
+  await ctrl2.call("attach", { session: { id: sid, cwd: workDir, agentId: "pi", driver: "pi" } });
+  const replayedStart = await ctrl2.waitUntil(() =>
+    ctrl2.events.find((e) => e.type === "out" && e.sessionId === sid && (e.line.includes('"agent_start"') || e.line.includes('"turn_start"'))),
+  );
+  assert.ok(replayedStart, "reattached client receives liveReplay recorded while original client was attached");
+
+  // Once the run settles, coarse activity clears.
+  await ctrl1.waitUntil(() => ctrl1.sessions.get(sid)?.status === "idle");
+  assert.equal(ctrl1.sessions.get(sid)?.activity, undefined);
 });

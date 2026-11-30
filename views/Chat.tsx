@@ -1,6 +1,7 @@
 import { Animated, cleanup, computed, createAnimatedValue, effect, List, reduceMotion, Scroll, signal, Text, untracked, View } from "nsh";
-import type { JSX, ListRef, MouseEvent, ScrollEvent, ViewRef, WheelEvent } from "nsh";
+import type { AnimatedValue, JSX, ListRef, MouseEvent, ScrollEvent, ViewRef, WheelEvent } from "nsh";
 import { Button as BaseButton, Popover } from "nsh/base";
+import { Menu } from "nsh/desktop";
 import { edgeStep, edgeTarget } from "../lib/edge-scroll";
 import { topBarHeight } from "../lib/layout";
 import { basename, tildePath } from "../lib/format";
@@ -28,6 +29,7 @@ import {
   hasModel,
   isChatFolder,
   isDraftAhead,
+  isHydratingTranscript,
   isLeavingSession,
   isPersonaSession,
   isRunning,
@@ -52,6 +54,7 @@ import {
   showAgentSettings,
   showSettings,
   sidecarPhase,
+  transcriptReconcileTick,
   transcriptRows,
   waitingCount,
   wallpaper,
@@ -60,12 +63,25 @@ import {
 import { backend } from "../store/backend";
 import { recentWorkspaces } from "../store/prefs";
 import { openNewChatTab } from "../store/tabs";
+import { AgentLogo } from "../ui/AgentLogo";
 import { Button } from "../ui/Button";
 import { Icon } from "../ui/Icon";
 import { DURATION, EASING, enterStagger, keepLast, markRowsSeen, popupHiddenStyle, popupLeavingStyle, popupStyle, PATIENCE_MS, Presence, SPRING } from "../ui/motion";
 import { motionTraceOn, traceMotion } from "../ui/motion-trace";
 import { pushWave } from "../ui/bubble-lag";
-import { activeThrowFlights, invalidateSmsThrowTarget, noteThrowScrollMetrics, notifyThrowComposerLayout, registerThrowScrollValue, resetSmsThrows, setThrowPaneSize, unregisterThrowScrollValue } from "../ui/pip-throw";
+import {
+  activeThrowFlights,
+  invalidateSmsThrowTarget,
+  noteThrowFootEnd,
+  noteThrowScrollMetrics,
+  notifyThrowComposerLayout,
+  registerSmsThrowComposerShrinkListener,
+  registerThrowScrollValue,
+  resetSmsThrows,
+  setThrowPaneSize,
+  smsThrowNetDisplacement,
+  unregisterThrowScrollValue,
+} from "../ui/pip-throw";
 import { isSmsWaveRow, pipFollowChange } from "../lib/pip-follow";
 import { RollingText } from "../ui/RollingText";
 import { tip } from "../ui/Tip";
@@ -75,13 +91,14 @@ import { Composer } from "./Composer";
 import { hasFormTakeover, hasInlinePrompt } from "./ExtensionDialog";
 import { isKnownMissingPath, MediaStreamContext } from "./Media";
 import { PersonaAvatar } from "./PersonaAvatar";
-import { PersonaHeader, personaHeaderClearance } from "./PersonaHeader";
+import { PersonaHeader, personaHeaderClearance, personaRunMenuItems, personaRunSummary } from "./PersonaHeader";
 import { pipLiveStatus, PipWorkingFooter } from "./PipPresence";
 import { PipThrowLayer } from "./PipThrowLayer";
 import { pipBubbleRows, proseRows } from "./Prose";
 import {
   type ChatRow,
   enterConversation,
+  evictConversation,
   heldActions,
   isTurnClosing,
   onFoldSettled,
@@ -102,8 +119,9 @@ import { buildDisplayRows, displayRowIds, stableDisplayRows } from "../pi/turns"
 import { resolveAnchor } from "../lib/pip-anchors";
 import { pipReplyLocate, resetPipInteractionChrome } from "../store/pip-interactions";
 import { PipMessageMenuLayer, PipReplyFocusLayer } from "./PipMessageLayers";
+import { SurfaceActiveContext } from "./PipAdornments";
 import { resetEditHistories } from "./pip-edit-history";
-import { FIGURE_REST, FOLLOW_THRESHOLD, footOf, HORIZON_GAP, INPUT_WINDOW_MS, RELEASE_SETTLE_MS, ScrollToBottomPill, type ScrollMode, UPWARD_GUARD_MS } from "./chat-scroll";
+import { FIGURE_REST, FIGURE_REST_PERSONA, FOLLOW_THRESHOLD, footOf, HORIZON_GAP, INPUT_WINDOW_MS, RELEASE_SETTLE_MS, ScrollToBottomPill, type ScrollMode, UPWARD_GUARD_MS } from "./chat-scroll";
 
 /** Whether the displayed conversation is actively running. */
 function isChatActive() {
@@ -147,7 +165,7 @@ function activityLabel(said: boolean) {
     case "tool": {
       if (said) return "";
       const oneLine = activity.name.replace(/\s*\n\s*/g, " ; ").replace(/\s+/g, " ").trim();
-      return tr(`Running ${oneLine}`, `正在执行 ${oneLine}`);
+      return oneLine ? tr(`Running ${oneLine}`, `正在执行 ${oneLine}`) : tr("Working", "正在处理");
     }
     default:
       return said ? "" : tr("Thinking", "正在思考");
@@ -158,24 +176,32 @@ function activityLabel(said: boolean) {
  * Reserves a constant 36pt (`h-9`) slot so starting, finishing or celebrating a run never
  * shifts the scroll content height or causes a layout jump at the end of a stream.
  * It is the last thing in the list, so where it stands is where the conversation ends (`anchor`). */
-function ActivityLine(props: { anchor?: (node: ViewRef | undefined) => void; said: () => boolean; hostedByTurn: () => boolean }) {
+function ActivityLine(props: { anchor?: (node: ViewRef | undefined) => void; said: () => boolean; hostedByTurn: () => boolean; active?: () => boolean }) {
+  const isSurfaceActive = () => (props.active ? props.active() : true);
   const reason = () => {
     const activity = currentActivity();
     return activity.kind === "retrying" ? activity.reason : "";
   };
-  const label = () => (isChatActive() ? activityLabel(props.said()) : "");
+  const label = () => (isSurfaceActive() && isChatActive() ? activityLabel(props.said()) : "");
   // When a live TurnHeaderView already anchors Pip on screen and there is no
   // extra status label to announce, keep this foot slot quietly empty so Pip
   // is never duplicated underneath the running turn.
-  const activeHere = () => (isChatActive() && (!props.hostedByTurn() || label() !== "")) || pipMood() === "happy";
+  const activeHere = () => isSurfaceActive() && ((isChatActive() && (!props.hostedByTurn() || label() !== "")) || pipMood() === "happy");
   const alreadyWorking = untracked(() => activeHere() && transcriptRows().some((row) => row.kind !== "user"));
   const shown = signal(alreadyWorking);
   const opacity = createAnimatedValue(alreadyWorking ? 1 : 0);
   const translateY = createAnimatedValue(alreadyWorking ? 0 : 4);
   let exitTimer: ReturnType<typeof setTimeout> | undefined;
+  let wasSurfaceActive = untracked(isSurfaceActive);
 
   effect(() => {
-    if (isLeavingSession()) return;
+    const surfaceActive = isSurfaceActive();
+    if (!surfaceActive || isLeavingSession()) {
+      wasSurfaceActive = surfaceActive;
+      return;
+    }
+    const returning = !wasSurfaceActive;
+    wasSurfaceActive = true;
     const active = activeHere();
     const reduced = reduceMotion();
     untracked(() => {
@@ -183,7 +209,7 @@ function ActivityLine(props: { anchor?: (node: ViewRef | undefined) => void; sai
       if (active) {
         const entering = !shown();
         shown.set(true);
-        if (reduced) {
+        if (reduced || returning) {
           opacity.set(1);
           translateY.set(0);
         } else if (entering) {
@@ -195,7 +221,7 @@ function ActivityLine(props: { anchor?: (node: ViewRef | undefined) => void; sai
           void translateY.spring(0, SPRING.snappy);
         }
       } else if (shown()) {
-        if (reduced) {
+        if (reduced || returning) {
           opacity.set(0);
           shown.set(false);
         } else {
@@ -247,20 +273,21 @@ function ActivityLine(props: { anchor?: (node: ViewRef | undefined) => void; sai
  * on the composer's top edge and what follows hangs from its lower one. Both are placed from the
  * composer's own box, so the three are one figure whatever the composer grows to.
  */
-function Stage(props: { title: string | (() => string); detail?: string | (() => string | undefined); size?: number; around?: boolean; mood?: () => Mood; children?: JSX.Element }) {
+function Stage(props: { title: string | (() => string); detail?: string | (() => string | undefined); size?: number; around?: boolean; instant?: boolean; mood?: () => Mood; children?: JSX.Element }) {
   const titleText = () => (typeof props.title === "function" ? props.title() : props.title);
   const detailText = () => (typeof props.detail === "function" ? props.detail() : props.detail);
   const mood = () => (props.mood ? props.mood() : pipMood());
+  const stagger = (step: number) => (untracked(() => props.instant) ? undefined : enterStagger(step));
   const pip = (
     <If
       when={isPersonaSession()}
       else={
-        <View style={enterStagger(0)}>
+        <View style={stagger(0)}>
           <Pip size={props.size ?? 96} mood={mood()} />
         </View>
       }
     >
-      <View style={enterStagger(0)}>
+      <View style={stagger(0)}>
         <View testID="persona-welcome-avatar" class="size-20 items-center justify-center overflow-hidden rounded-full border-[0.5px] border-hairline bg-card shadow-raised">
           <PersonaAvatar avatar={personaAvatar} coat={activePersonaCoat} size={56} mood={mood()} />
         </View>
@@ -268,7 +295,7 @@ function Stage(props: { title: string | (() => string); detail?: string | (() =>
     </If>
   );
   const words = (
-    <View class="max-w-110 items-center gap-1.5" style={enterStagger(1)}>
+    <View class="max-w-110 items-center gap-1.5" style={stagger(1)}>
       <Text class={`text-center ${uiType("2xl")} font-semibold tracking-tight text-foreground`} role="header">
         {titleText()}
       </Text>
@@ -287,7 +314,7 @@ function Stage(props: { title: string | (() => string); detail?: string | (() =>
         </View>
         <If when={props.children}>
           {/* The composer keeps 20 under its surface: 12 of it is left. */}
-          <View class="absolute inset-x-0 top-full -mt-2 items-center px-8" style={enterStagger(2)}>
+          <View class="absolute inset-x-0 top-full -mt-2 items-center px-8" style={stagger(2)}>
             <View class="pointer-events-auto items-center gap-6">{props.children}</View>
           </View>
         </If>
@@ -299,7 +326,7 @@ function Stage(props: { title: string | (() => string); detail?: string | (() =>
       {pip}
       {words}
       <If when={props.children}>
-        <View class="w-full items-center gap-6" style={enterStagger(2)}>
+        <View class="w-full items-center gap-6" style={stagger(2)}>
           {props.children}
         </View>
       </If>
@@ -454,12 +481,77 @@ function PersonaStarters() {
   );
 }
 
+/** Quiet engine / model / thinking selector on an empty persona's welcome stage, matching `WelcomeProject`'s visual grammar. */
+function PersonaWelcomeEngine() {
+  const triggerRef = signal<ViewRef | undefined>(undefined);
+  const menuOpen = signal(false);
+  let menuTicket = 0;
+  cleanup(() => {
+    menuTicket++;
+  });
+
+  const openMenu = () => {
+    const ticket = ++menuTicket;
+    menuOpen.set(true);
+    const show = (at?: { x: number; y: number }) => {
+      void Menu.popup(personaRunMenuItems(), at).then(
+        () => {
+          if (ticket === menuTicket) menuOpen.set(false);
+        },
+        () => {
+          if (ticket === menuTicket) menuOpen.set(false);
+        },
+      );
+    };
+    const button = triggerRef();
+    if (!button) {
+      show();
+      return;
+    }
+    void button.measure().then(
+      (placement) => {
+        if (!placement) {
+          show();
+          return;
+        }
+        show({
+          x: placement.pagePosition.x,
+          y: placement.pagePosition.y + placement.bounds.size.height + 6,
+        });
+      },
+      () => show(),
+    );
+  };
+
+  return (
+    <BaseButton
+      ref={(node) => {
+        if (node) triggerRef.set(node);
+      }}
+      testID="persona-welcome-engine"
+      accessibilityLabel={tr("Engine, model and thinking settings", "引擎、模型与思考深度")}
+      tooltip={menuOpen() ? undefined : tip(tr("Choose engine, model and thinking", "切换引擎、模型与思考深度"))}
+      onPress={openMenu}
+      class={`${uiHeight(26)} max-w-100 flex-row items-center gap-1.5 rounded-full ${PRESS} ${FOCUS_RING} ${
+        wallpaper()
+          ? `border-[0.5px] border-hairline pl-2.5 pr-2 ${menuOpen() ? "bg-card/85 dark:bg-card/75" : "bg-card/65 hover:bg-card/85 dark:bg-card/58 dark:hover:bg-card/75"}`
+          : `pl-2.5 pr-2 ${menuOpen() ? "bg-accent" : "hover:bg-accent active:bg-accent"}`
+      }`}
+      style={wallpaper() ? GLASS_REGULAR : undefined}
+    >
+      <AgentLogo id={activeAgent().id} size={12} tone="subtle" />
+      <Text class={`min-w-0 shrink truncate ${uiType("xs")} text-muted-foreground`}>{personaRunSummary()}</Text>
+      <Icon name="chevronDown" size={11} tone="subtle" />
+    </BaseButton>
+  );
+}
+
 /**
  * The centered hero stage shared across `"starting"` and `"welcome"` so Pip and
  * the stage wrapper stay mounted when the CLI finishes waking up instead of
  * unmounting and replaying `enterStagger` (which flickers the whole center).
  */
-function HeroStage(props: { mode: () => "welcome" | "starting"; fading?: () => boolean }) {
+function HeroStage(props: { mode: () => "welcome" | "starting"; fading?: () => boolean; instant?: boolean }) {
   const agentName = () => activeAgent().name;
   const slow = signal(false);
   const pickerActive = signal(false);
@@ -489,14 +581,17 @@ function HeroStage(props: { mode: () => "welcome" | "starting"; fading?: () => b
           ? tr("What's on your mind?", "想聊点什么？")
           : tr("What are we building?", "今天要构建什么？");
   return (
-    <Stage around title={title} detail={() => (props.mode() === "welcome" && isPersonaSession() ? activePersonaDescription() : undefined)} mood={stageMood}>
+    <Stage around instant={props.instant} title={title} detail={() => (props.mode() === "welcome" && isPersonaSession() ? activePersonaDescription() : undefined)} mood={stageMood}>
       <If when={Boolean(workspacePath()) && !isPersonaSession() && (props.mode() === "welcome" || pickerActive())}>
         <View class={props.mode() === "welcome" ? "items-center" : "pointer-events-none h-0 overflow-hidden opacity-0"}>
           <WelcomeProject onActiveChange={(on) => pickerActive.set(on)} />
         </View>
       </If>
       <If when={props.mode() === "welcome" && isPersonaSession()}>
-        <PersonaStarters />
+        <View class="items-center gap-3">
+          <PersonaStarters />
+          <PersonaWelcomeEngine />
+        </View>
         <If when={pipLiveStatus().active}>
           <Text class={`text-center ${uiType("xs")} text-muted-foreground`}>{pipLiveStatus().headline}</Text>
         </If>
@@ -553,7 +648,13 @@ function Waking(props: { around?: boolean }) {
 
 /** How long (ms) the conversation being left takes to dim, and its successor to settle in. */
 const LEAVE_MS = 120;
-const ARRIVE_MS = 200;
+const ARRIVE_MS = 130;
+/** Keep-Alive surface pool capacities: coding conversations are LRU-bounded; personal agents stay warm. */
+const KEEP_ALIVE_CODING_LIMIT = 5;
+const KEEP_ALIVE_PERSONA_LIMIT = 12;
+/** Cold-switch off-stage settle ceiling (ms) before revealing with the unified fade-in. */
+const COLD_SETTLE_MAX_MS = 80;
+const COLD_REVEAL_MS = 130;
 
 /**
  * What a session change shows once it has outlasted patience: a destination
@@ -648,8 +749,8 @@ function transcriptMask(height: number, top: number, edge: number, overWallpaper
   const headEnd = overWallpaper ? top + HEAD_FADE : top;
   const stops = maskRamp(0, 1, headStart, headEnd);
   if (height > headEnd + edge + 24) {
-    const footStart = height - (edge + 20);
-    const footEnd = height - Math.max(16, edge);
+    const footStart = height - (edge + 10);
+    const footEnd = height - (edge - 4);
     stops.push(...maskRamp(1, 0, footStart, Math.max(footStart + 1, footEnd)));
   }
   return `linear-gradient(to bottom, ${stops.join(", ")})`;
@@ -740,9 +841,37 @@ function followEndConfig(animated: boolean) {
   return { autoscrollToBottomThreshold: FOLLOW_THRESHOLD, animated };
 }
 
+interface KeepAliveSurface {
+  key: number;
+  persona: boolean;
+  settled: ReturnType<typeof signal<boolean>>;
+  settleDone: boolean;
+  opacity: AnimatedValue;
+  scrollFeed: AnimatedValue;
+  frozenRows: ChatRow[];
+  lastFootEnd: number;
+  scrollMode: ScrollMode;
+  distanceFromEnd: number;
+  lastY: number | undefined;
+  lastDistance: number;
+  lastMax: number;
+  topRow: number;
+  bottomRow: number;
+  viewSpan: number;
+  list?: ListRef;
+  ending?: ViewRef;
+  settleFrame?: number;
+  settleFrame2?: number;
+  settleTimer?: ReturnType<typeof setTimeout>;
+}
+
 /** The main pane: the conversation, or what stands in for it, over the composer. */
 export function Chat() {
   let list: ListRef | undefined;
+  const surfaceMap = new Map<number, KeepAliveSurface>();
+  const surfaceLru: number[] = [];
+  const surfaceKeys = signal<number[]>([]);
+  let activeSurfaceKey = -1;
   /**
    * Natural Reading Physics (`ScrollMode`):
    * - `"tail"`: pins cleanly to the end via `maintainVisibleContentPosition`.
@@ -757,16 +886,24 @@ export function Chat() {
   const scrollMode = signal<ScrollMode>("tail");
   const bottomFollowing = computed(() => scrollMode() === "tail" || scrollMode() === "horizon");
   const followSuppressed = signal(false);
-  let followRestoreFrame: number | undefined;
+  let followRestoreTimer: ReturnType<typeof setTimeout> | undefined;
+  const releaseFollowSuppression = () => {
+    clearTimeout(followRestoreTimer);
+    followRestoreTimer = undefined;
+    if (untracked(followSuppressed)) followSuppressed.set(false);
+  };
+  // Keep the small-step position maintainer out of the whole animated end
+  // glide, not just its first commit frame; each fresh insertion re-arms the
+  // quiet window, while a gesture of the reader's immediately hands control back.
   const suppressFollowForGlide = () => {
     followSuppressed.set(true);
-    cancelAnimationFrame(followRestoreFrame);
-    followRestoreFrame = requestAnimationFrame(() => {
-      followRestoreFrame = undefined;
+    clearTimeout(followRestoreTimer);
+    followRestoreTimer = setTimeout(() => {
+      followRestoreTimer = undefined;
       followSuppressed.set(false);
-    });
+    }, 300);
   };
-  cleanup(() => cancelAnimationFrame(followRestoreFrame));
+  cleanup(() => clearTimeout(followRestoreTimer));
   const distanceFromEnd = signal(0);
   // Bumped on scroll, row growth, and resize: the reply-focus replica re-measures off this.
   const replyFocusTrack = signal(0);
@@ -921,9 +1058,15 @@ export function Chat() {
     }
     setProcessTurns(folded);
     // The same rows are the same list: an event that changed nothing on screen reaches the list as nothing.
-    if (key === shownKey && watching && visibleRows.length === shown.length && visibleRows.every((row, at) => row === shown[at])) return shown;
+    if (key === shownKey && watching && visibleRows.length === shown.length && visibleRows.every((row, at) => row === shown[at])) {
+      const liveSurface = surfaceMap.get(key);
+      if (liveSurface) liveSurface.frozenRows = shown;
+      return shown;
+    }
     shownKey = key;
     shown = visibleRows;
+    const liveSurface = surfaceMap.get(key);
+    if (liveSurface) liveSurface.frozenRows = visibleRows;
     return visibleRows;
   });
 
@@ -1031,10 +1174,18 @@ export function Chat() {
   const stageFade = createAnimatedValue(1);
   /** The stage around the composer: the screen's while it stands in the middle, and that one still while it fades. */
   const stage = signal<Screen | undefined>(untracked(hero) ? untracked(screen) : undefined);
+  /** Suppresses `Stage` enter-stagger when switching directly into an empty session or persona. */
+  const heroInstant = signal(false);
   let paneHeight = 0;
   const viewHeight = signal(0);
-  /** The composer's figure as laid out: the composer and what stands on it. The conversation's foot is placed from it (`footOf`). */
-  const figure = signal(0);
+  /** Remembered composer figure height per mode (`coding` vs `persona`), so switching predicts the exact foot on Frame 0. */
+  const figureCoding = signal(0);
+  const figurePersona = signal(0);
+  const figure = () => (isPersonaSession() ? figurePersona() : figureCoding());
+  cleanup(registerSmsThrowComposerShrinkListener((shrink) => {
+    if (!untracked(isPersonaSession) || shrink <= 0) return;
+    figurePersona.update((current) => Math.max(0, current - shrink));
+  }));
   let heroFigure = 0;
   /** How far the pane goes on under the composer in the middle, as laid out: the way down to the dock. */
   let drop = 0;
@@ -1061,16 +1212,18 @@ export function Chat() {
       wasLeaving = leaving;
       if (middle) {
         clearTimeout(stageTimer);
+        if (!wasHero) heroInstant.set(isSwitching());
         stage.set(on);
       }
       if (middle === wasHero) return;
       wasHero = middle;
-      const instant = reduceMotion() || (!middle && isSwitching());
+      const instant = reduceMotion() || isSwitching();
       const way = middle ? dropAhead() : drop || dropAhead();
       const from = slideNow() + (middle ? way : -way);
       // Sending a multi-line draft or attachment from Welcome clears the composer in the same frame it docks:
       // compensate `stand` by the composer's height drop so `bottom-full` hero content stays pinned while fading out.
-      const shrink = !middle && heroFigure > FIGURE_REST && !composerDraft() && !composerAttachments().length && !composerDocs().length && !composerFiles().length ? heroFigure - FIGURE_REST : 0;
+      const restFigure = isPersonaSession() ? FIGURE_REST_PERSONA : FIGURE_REST;
+      const shrink = !middle && heroFigure > restFigure && !composerDraft() && !composerAttachments().length && !composerDocs().length && !composerFiles().length ? heroFigure - restFigure : 0;
       travel = undefined;
       // Up: the stage is where it will be, and the composer comes to it. Down: it stays where it was.
       stand.set(middle ? 0 : -(way + shrink));
@@ -1158,6 +1311,7 @@ export function Chat() {
   };
 
   const onWheel = (e: WheelEvent) => {
+    releaseFollowSuppression();
     inputAt = Date.now();
     wheelDirection = Math.sign(e.delta.y);
     if (e.delta.y < -0.1) {
@@ -1170,8 +1324,12 @@ export function Chat() {
   };
 
   const onDragStart = () => {
+    releaseFollowSuppression();
     isDragging = true;
     wheelDirection = 0;
+    // A drag is the reader taking the transcript, even before its first point
+    // of movement proves a direction; the pin can reattach when they come back.
+    disengageFollow(false);
     inputAt = Date.now();
     endSettleEpoch++;
     endSettlePasses = 0;
@@ -1338,7 +1496,10 @@ export function Chat() {
   };
   cleanup(endSelecting);
 
-  const foot = computed(() => footOf(figure()), { equals: (a, b) => a.end === b.end });
+  const foot = computed(() => footOf(figure(), isPersonaSession()), { equals: (a, b) => a.end === b.end });
+  effect(() => {
+    noteThrowFootEnd(foot().end);
+  });
   const activityMaxHeight = computed(() => Math.min(320, Math.max(0, (viewHeight() - topBarHeight() - foot().end) / 2)));
 
   // A released view holds its offset, so the list reports no scroll while the
@@ -1455,13 +1616,16 @@ export function Chat() {
   // end-pin carries the change. Rows that arrive while the reader is away are
   // folded into the snapshot instead, so they never pull a free reading position.
   let lagTrackedKey = -1;
+  let lagReconcile = untracked(transcriptReconcileTick);
   let lagRows: readonly ChatRow[] = [];
   effect(() => {
     const key = conversationKey();
+    const reconcile = transcriptReconcileTick();
     const rows = displayRows();
     untracked(() => {
-      if (key !== lagTrackedKey) {
+      if (key !== lagTrackedKey || reconcile !== lagReconcile || isHydratingTranscript()) {
         lagTrackedKey = key;
+        lagReconcile = reconcile;
         lagRows = rows;
         return;
       }
@@ -1495,7 +1659,8 @@ export function Chat() {
           .slice(Math.max(0, wave.index - 25), wave.index)
           .map((row) => row.id)
           .reverse();
-        pushWave(above, wave.row.kind === "user" ? 56 : 64);
+        const netThrowGap = wave.row.kind === "user" ? smsThrowNetDisplacement(wave.row.id) : undefined;
+        pushWave(above, netThrowGap ?? (wave.row.kind === "user" ? 56 : 64));
       }
     });
   });
@@ -1577,31 +1742,18 @@ export function Chat() {
     });
   });
 
-  // That reaches a list on screen only. A conversation can land while none is —
-  // the empty chat held, dimmed, until its successor is whole — and the list
-  // made for it then would open at its start, with the scroll to the end already
-  // spent. So a list made anew opens at its end (`initialScrollAtEnd`, before its
-  // first frame) and follows from there, whatever the one before it was left doing.
-  let listed = false;
-  effect(() => {
-    const was = listed;
-    listed = screen() === "transcript";
-    if (!listed || was) return;
-    untracked(() => {
-      inputAt = 0;
-      lastUpwardInputAt = 0;
-      isDragging = false;
-      lastY = undefined;
-      if (scrollMode() !== "horizon") scrollMode.set("tail");
-    });
-  });
   // The foot rising moves the end up with it — attachments, a draft growing, an inline prompt — and the list
   // does not go along by itself (it loses its place, and paints blank): a view that follows is sent to the end again,
-  // while one held at the reading horizon or released stays steady.
+  // while one held at the reading horizon or released stays steady. Mode switches between coding and persona
+  // conversations are ignored because each mode predicts its own resting height.
   let footEnd = untracked(foot).end;
+  let footKey = untracked(conversationKey);
   effect(() => {
     const end = foot().end;
-    const rose = end > footEnd;
+    const key = untracked(conversationKey);
+    const sameConversation = key === footKey;
+    footKey = key;
+    const rose = sameConversation && end > footEnd;
     footEnd = end;
     if (!rose || !untracked(bottomFollowing) || isDragging || Date.now() - inputAt <= INPUT_WINDOW_MS) return;
     if ((untracked(hasInlinePrompt) || untracked(hasFormTakeover)) && !untracked(reduceMotion)) list?.scrollToEnd({ animated: true });
@@ -1644,21 +1796,137 @@ export function Chat() {
       return;
     }
     untracked(() => {
-      pokeRepaint();
-      if (bottomFollowing() && !isDragging && Date.now() - inputAt > INPUT_WINDOW_MS && list && listKey === conversationKey() && listReady) {
+      const key = conversationKey();
+      const hot = surfaceMap.get(key)?.settleDone === true;
+      if (!hot) pokeRepaint();
+      if (bottomFollowing() && !isDragging && Date.now() - inputAt > INPUT_WINDOW_MS && list && listKey === key && listReady) {
         scheduleEndSettle(2);
       }
     });
   });
 
+  const disposeSurface = (surface: KeepAliveSurface) => {
+    cancelAnimationFrame(surface.settleFrame);
+    cancelAnimationFrame(surface.settleFrame2);
+    if (surface.settleTimer !== undefined) clearTimeout(surface.settleTimer);
+    surface.settleFrame = undefined;
+    surface.settleFrame2 = undefined;
+    surface.settleTimer = undefined;
+    void surface.opacity.stop();
+    unregisterThrowScrollValue(surface.scrollFeed);
+  };
+
+  const revealColdSurface = (surface: KeepAliveSurface) => {
+    if (surface.settleDone) return;
+    surface.settleDone = true;
+    cancelAnimationFrame(surface.settleFrame);
+    cancelAnimationFrame(surface.settleFrame2);
+    if (surface.settleTimer !== undefined) clearTimeout(surface.settleTimer);
+    surface.settleFrame = undefined;
+    surface.settleFrame2 = undefined;
+    surface.settleTimer = undefined;
+    surface.settled.set(true);
+    if (untracked(reduceMotion)) {
+      surface.opacity.set(1);
+      return;
+    }
+    void surface.opacity.timing(1, { duration: COLD_REVEAL_MS, easing: EASING.entrance });
+  };
+
+  const beginColdSettle = (surface: KeepAliveSurface) => {
+    if (surface.settleDone) return;
+    if (untracked(reduceMotion)) {
+      revealColdSurface(surface);
+      return;
+    }
+    if (surface.settleTimer !== undefined) return;
+    surface.settleTimer = setTimeout(() => revealColdSurface(surface), COLD_SETTLE_MAX_MS);
+    surface.settleFrame = requestAnimationFrame(() => {
+      surface.settleFrame = undefined;
+      if (surface.settleDone) return;
+      surface.settleFrame2 = requestAnimationFrame(() => {
+        surface.settleFrame2 = undefined;
+        if (surface.settleDone) return;
+        const targetList = surface.list;
+        if (!targetList) {
+          revealColdSurface(surface);
+          return;
+        }
+        void Promise.all([targetList.measure(), surface.ending?.measure()]).then(([frame, end]) => {
+          if (surface.settleDone) return;
+          if (frame && end && frame.bounds.size.height > 0 && surface.key === activeSurfaceKey && untracked(bottomFollowing)) {
+            const pad = untracked(foot).end;
+            const gap = end.pagePosition.y + end.bounds.size.height + pad - (frame.pagePosition.y + frame.bounds.size.height);
+            if (gap > 1) {
+              if (lastY !== undefined) targetList.scrollTo({ y: Math.max(0, lastY + gap), animated: false });
+              else targetList.scrollToEnd({ animated: false });
+            }
+          }
+          revealColdSurface(surface);
+        });
+      });
+    });
+  };
+
+  const saveSurfaceScroll = (key: number) => {
+    const prev = surfaceMap.get(key);
+    if (!prev) return;
+    prev.scrollMode = untracked(scrollMode);
+    prev.distanceFromEnd = untracked(distanceFromEnd);
+    prev.lastY = lastY;
+    prev.lastDistance = lastDistance;
+    prev.lastMax = lastMax;
+    prev.topRow = untracked(topRow);
+    prev.bottomRow = untracked(bottomRow);
+    prev.viewSpan = viewSpan;
+    prev.lastFootEnd = untracked(foot).end;
+    unregisterThrowScrollValue(prev.scrollFeed);
+  };
+
+  const touchSurfaceLru = (key: number) => {
+    const idx = surfaceLru.indexOf(key);
+    if (idx >= 0) surfaceLru.splice(idx, 1);
+    surfaceLru.push(key);
+  };
+
+  const evictSurfacesIfNeeded = (protectKey: number): number[] => {
+    const evicted: number[] = [];
+    const pruneKind = (persona: boolean, limit: number) => {
+      let count = 0;
+      for (const s of surfaceMap.values()) if (s.persona === persona) count++;
+      if (count <= limit) return;
+      for (let i = 0; i < surfaceLru.length && count > limit; ) {
+        const candidateKey = surfaceLru[i];
+        const candidate = surfaceMap.get(candidateKey);
+        if (!candidate || candidate.persona !== persona || candidateKey === protectKey) {
+          i++;
+          continue;
+        }
+        surfaceLru.splice(i, 1);
+        surfaceMap.delete(candidateKey);
+        disposeSurface(candidate);
+        evictConversation(candidateKey);
+        evicted.push(candidateKey);
+        count--;
+      }
+    };
+    pruneKind(false, KEEP_ALIVE_CODING_LIMIT);
+    pruneKind(true, KEEP_ALIVE_PERSONA_LIMIT);
+    return evicted;
+  };
+
+  cleanup(() => {
+    for (const surface of surfaceMap.values()) disposeSurface(surface);
+    surfaceMap.clear();
+    surfaceLru.length = 0;
+  });
+
   /**
    * A session change is one motion, whatever it costs behind the screen. The
-   * click is answered at once: a destination that can be shown (a conversation
-   * seen before, a fresh session's empty chat) is, and settles in; otherwise
-   * what is on screen dims out while the title bar and the sidebar already
-   * name the destination, which settles in the same way as it lands. A quick
-   * landing interrupts the dim-out, so it reads as a dip rather than a blank;
-   * a slow one is waited for on an empty pane, then with Pip (`Waiting`).
+   * click is answered at once: a destination that can be shown (a Keep-Alive
+   * surface, a fresh session's empty chat) switches atomically at 0ms; a slow
+   * switch dims out while waiting, and a brand-new cold surface settles layout
+   * and scroll off-stage before one crisp unified fade-in.
    */
   const pane = createAnimatedValue(1);
   let dimmed = false;
@@ -1677,37 +1945,59 @@ export function Chat() {
     untracked(() => {
       if (tick === arrivedAt) return;
       arrivedAt = tick;
-      if (reduceMotion()) pane.set(1);
-      else {
-        // Only snap to 0 and fade in when the pane was actually dimmed by a
-        // leaving animation. For sessions shown immediately (visited cache or
-        // welcome), the pane is already at 1 — snapping it to 0 first causes
-        // a visible flash/flicker before fading back in.
-        if (dimmed) {
-          void pane.timing(1, { duration: ARRIVE_MS, easing: EASING.entrance });
-        } else {
-          pane.set(1);
-        }
+      const targetSurface = screen() === "transcript" ? surfaceMap.get(conversationKey()) : undefined;
+      if (reduceMotion()) {
+        pane.set(1);
+      } else if (targetSurface && !targetSurface.settleDone) {
+        // Cold surface owns the single unified settle-before-reveal fade-in; avoid double-fading `pane`.
+        pane.set(1);
+      } else if (dimmed) {
+        void pane.timing(1, { duration: ARRIVE_MS, easing: EASING.entrance });
+      } else {
+        pane.set(1);
       }
       dimmed = false;
     });
   });
   cleanup(() => void pane.stop());
 
-  // Another conversation's rows are other rows: what was in motion there is not
-  // here, and the rows landing were already on screen, so none of them enters again.
-  // The key is the rows' own (`conversationKey`), not the agent's session: it changes
-  // with the rows, and not when the same conversation is only loaded again.
-  // Only the conversation changing runs this. What it reads on the way — the
-  // rows — is not what it waits for: tracked, every delta of a reply would
-  // follow again and take the view back from a reader who scrolled up.
+  // Keeps the LRU pool of native `<List>` surfaces in sync with the active conversation:
+  // - Hot switch into a pooled surface restores its exact scroll state (`tail` vs scrolled-up `free`)
+  //   and native `<List>` at 0ms with zero re-measure or `pokeRepaint`.
+  // - Cold switch mounts a fresh `<List>` off-stage (`opacity: 0`) until layout + initial scroll anchor settle.
+  // - Leaving `"transcript"` (e.g. Welcome / empty PA) saves the outgoing surface's scroll state without unmounting it.
+  let lastEnteredSurfaceKey = -1;
   effect(() => {
+    const on = screen();
     const key = conversationKey();
     untracked(() => {
+      const keyChanged = key !== lastEnteredSurfaceKey;
+      if (keyChanged) {
+        lastEnteredSurfaceKey = key;
+        resetSmsThrows();
+        resetPipInteractionChrome();
+        resetEditHistories();
+        ensureEntered(key);
+      }
+      if (on !== "transcript") {
+        if (activeSurfaceKey !== -1) {
+          saveSurfaceScroll(activeSurfaceKey);
+          activeSurfaceKey = -1;
+          list = undefined;
+          ending = undefined;
+          listKey = -1;
+          listReady = false;
+        }
+        return;
+      }
+      if (activeSurfaceKey === key && surfaceMap.has(key)) return;
+      if (activeSurfaceKey !== -1 && activeSurfaceKey !== key) {
+        saveSurfaceScroll(activeSurfaceKey);
+      }
+
       inputAt = 0;
       lastUpwardInputAt = 0;
       isDragging = false;
-      lastY = undefined;
       lastScrollDir = 0;
       selected = "";
       endSettleEpoch++;
@@ -1716,16 +2006,85 @@ export function Chat() {
       activePromptId.set(undefined);
       horizonNode = undefined;
       checkingHorizon = false;
+
+      const persona = isPersonaSession();
+      const existing = surfaceMap.get(key);
+      if (existing && existing.persona === persona) {
+        touchSurfaceLru(key);
+        activeSurfaceKey = key;
+        list = existing.list;
+        ending = existing.ending;
+        listKey = key;
+        listReady = Boolean(existing.list);
+        registerThrowScrollValue(existing.scrollFeed);
+        scrollMode.set(existing.scrollMode);
+        distanceFromEnd.set(existing.distanceFromEnd);
+        lastY = existing.lastY;
+        lastDistance = existing.lastDistance;
+        lastMax = existing.lastMax;
+        topRow.set(existing.topRow);
+        bottomRow.set(existing.bottomRow);
+        viewSpan = existing.viewSpan;
+        if (existing.settleDone) {
+          void existing.opacity.stop();
+          existing.opacity.set(1);
+        }
+        return;
+      }
+
+      if (existing) {
+        surfaceMap.delete(key);
+        const lruIdx = surfaceLru.indexOf(key);
+        if (lruIdx >= 0) surfaceLru.splice(lruIdx, 1);
+        disposeSurface(existing);
+        evictConversation(key);
+      }
+
+      const reduced = reduceMotion();
+      // Cold-switch settle-before-reveal applies when loading a conversation's history
+      // (a switch or multi-row history), never when sending the very first live message
+      // from an empty Welcome screen (whose single staged bubble lands immediately at opacity 1).
+      const instantMount = reduced || (!isSwitching() && transcriptRows().length <= 1);
+      const fresh: KeepAliveSurface = {
+        key,
+        persona,
+        settled: signal(instantMount),
+        settleDone: instantMount,
+        opacity: createAnimatedValue(instantMount ? 1 : 0),
+        scrollFeed: createAnimatedValue(0),
+        frozenRows: shownKey === key ? shown : [],
+        lastFootEnd: foot().end,
+        scrollMode: "tail",
+        distanceFromEnd: 0,
+        lastY: undefined,
+        lastDistance: 0,
+        lastMax: 0,
+        topRow: -1,
+        bottomRow: -1,
+        viewSpan: -1,
+      };
+      surfaceMap.set(key, fresh);
+      touchSurfaceLru(key);
+      const evicted = evictSurfacesIfNeeded(key);
+      activeSurfaceKey = key;
+      list = undefined;
+      ending = undefined;
+      listKey = key;
+      listReady = false;
+      registerThrowScrollValue(fresh.scrollFeed);
       scrollMode.set("tail");
       distanceFromEnd.set(0);
+      lastY = undefined;
+      lastDistance = 0;
+      lastMax = 0;
       topRow.set(-1);
       bottomRow.set(-1);
       viewSpan = -1;
-      resetSmsThrows();
-      ensureEntered(key);
-      resetPipInteractionChrome();
-      resetEditHistories();
-      pokeRepaint();
+      surfaceKeys.update((prev) => {
+        const kept = evicted.length ? prev.filter((k) => !evicted.includes(k)) : prev;
+        return kept.includes(key) ? kept : [...kept, key];
+      });
+      if (!instantMount) pokeRepaint();
     });
   });
 
@@ -1756,7 +2115,7 @@ export function Chat() {
     >
       <PaneVeil docked={!hero()} reading={screen() === "transcript"} />
       <View class={`relative flex-1 ${isLeavingSession() ? "pointer-events-none" : ""}`} style={{ opacity: pane }}>
-        <If when={screen() === "transcript"}>
+        <If when={surfaceKeys().length > 0}>
           <MediaStreamContext.Provider
             value={{
               images: () =>
@@ -1768,97 +2127,152 @@ export function Chat() {
               isolateGroups: () => isPersonaSession(),
             }}
           >
-          <View
-            selectable
-            onSelectionChange={onSelection}
-            class="flex-1"
-            style={{ maskImage: transcriptMask(viewHeight(), topBarHeight(), foot().edge, Boolean(wallpaper()) && !HEADER_BAND) }}
-          >
-            <Each of={[conversationKey()]} key={(k) => k}>
-              {(key) => {
-                const currentKey = untracked(key);
-                let mountedList: ListRef | undefined;
-                let mountedEnding: ViewRef | undefined;
-                const scrollFeed = createAnimatedValue(0);
-                if (motionTraceOn()) traceMotion(() => "list", { scroll: scrollFeed });
-                registerThrowScrollValue(scrollFeed);
-                listKey = currentKey;
-                listReady = false;
-                queueMicrotask(() => {
-                  if (listKey === currentKey) listReady = true;
-                });
-                cleanup(() => {
-                  unregisterThrowScrollValue(scrollFeed);
-                  if (listKey === currentKey) {
-                    listKey = -1;
-                    listReady = false;
-                  }
-                });
-                return (
-                  <List
-                    ref={(node) => {
-                      if (node) list = mountedList = node;
-                      else if (list === mountedList) list = undefined;
-                    }}
-                    each={displayRows()}
-                    initialScrollAtEnd
-                    estimatedItemSize={44}
-                    keyExtractor={(row) => row.id}
-                    onScroll={onScroll}
-                    scrollValue={scrollFeed}
-                    scrollEventThrottle={16}
-                    onScrollDragStart={onDragStart}
-                    onScrollDragEnd={onDragEnd}
-                    onMomentumStart={onInput}
-                    onWheel={onWheel}
-                    onViewableItemsChange={(info) => {
-                      // The visible range only feeds `promptAway`, which a persona conversation never shows.
-                      if (isPersonaSession()) return;
-                      const items = info.viewableItems;
-                      const first = items[0]?.index ?? -1;
-                      const last = items[items.length - 1]?.index ?? -1;
-                      topRow.set(first);
-                      bottomRow.set(last);
-                      if (first >= 0 && last >= first) viewSpan = last - first;
-                    }}
-                    maintainVisibleContentPosition={bottomFollowing() && !followSuppressed() ? followEndConfig(!reduceMotion()) : undefined}
-                    class="flex-1"
-                    contentStyle={{
-                      paddingHorizontal: 24,
-                      paddingTop: topBarHeight() + (isPersonaSession() ? personaHeaderClearance() : wallpaper() && !HEADER_BAND ? HEAD_FADE : 12),
-                      paddingBottom: foot().end,
-                    }}
-                    accessibilityLabel={tr("Conversation", "对话")}
-                    footer={
-                      <If
-                        when={isPersonaSession()}
-                        else={
-                          <ActivityLine
-                            said={liveRowShown}
-                            hostedByTurn={hasRunningTurn}
-                            anchor={(node) => {
-                              if (node) ending = mountedEnding = node;
-                              else if (ending === mountedEnding) ending = undefined;
-                            }}
-                          />
-                        }
-                      >
-                        <PipWorkingFooter
-                          anchor={(node) => {
-                            if (node) ending = mountedEnding = node;
-                            else if (ending === mountedEnding) ending = undefined;
-                          }}
-                        />
-                      </If>
+            <View
+              selectable
+              onSelectionChange={onSelection}
+              class="flex-1"
+              style={
+                screen() === "transcript"
+                  ? { maskImage: transcriptMask(viewHeight(), topBarHeight(), foot().edge, Boolean(wallpaper()) && !HEADER_BAND) }
+                  : { display: "none" }
+              }
+            >
+              <Each of={surfaceKeys()} key={(k) => k}>
+                {(key) => {
+                  const currentKey = untracked(key);
+                  const surface = surfaceMap.get(currentKey)!;
+                  const isActive = () => screen() === "transcript" && conversationKey() === currentKey;
+                  let mountedList: ListRef | undefined;
+                  let mountedEnding: ViewRef | undefined;
+                  if (motionTraceOn()) traceMotion(() => "list", { scroll: surface.scrollFeed });
+                  cleanup(() => {
+                    surface.list = undefined;
+                    surface.ending = undefined;
+                    if (list === mountedList) list = undefined;
+                    if (ending === mountedEnding) ending = undefined;
+                    if (listKey === currentKey) {
+                      listKey = -1;
+                      listReady = false;
                     }
-                  >
-                    {(row) => <TranscriptRow row={row()} activityMaxHeight={activityMaxHeight()} />}
-                  </List>
-                );
-              }}
-            </Each>
-          </View>
+                  });
+                  return (
+                    <SurfaceActiveContext.Provider value={{ key: currentKey, active: isActive }}>
+                      <View
+                        class="flex-1"
+                        accessibilityElementsHidden={!isActive() || !surface.settled()}
+                        style={isActive() ? { opacity: surface.opacity } : { display: "none" }}
+                      >
+                        <List
+                          ref={(node) => {
+                            if (node) {
+                              surface.list = mountedList = node;
+                              if (activeSurfaceKey === currentKey) {
+                                list = node;
+                                listKey = currentKey;
+                                queueMicrotask(() => {
+                                  if (listKey === currentKey && surface.list === node) listReady = true;
+                                });
+                              }
+                              if (!surface.settleDone) beginColdSettle(surface);
+                            } else {
+                              if (surface.list === mountedList) surface.list = undefined;
+                              if (list === mountedList) list = undefined;
+                            }
+                          }}
+                          each={isActive() ? displayRows() : surface.frozenRows}
+                          initialScrollAtEnd
+                          estimatedItemSize={44}
+                          keyExtractor={(row) => row.id}
+                          onScroll={(e) => {
+                            if (untracked(isActive)) onScroll(e);
+                          }}
+                          scrollValue={surface.scrollFeed}
+                          scrollEventThrottle={16}
+                          onScrollDragStart={() => {
+                            if (untracked(isActive)) onDragStart();
+                          }}
+                          onScrollDragEnd={() => {
+                            if (untracked(isActive)) onDragEnd();
+                          }}
+                          onMomentumStart={() => {
+                            if (untracked(isActive)) onInput();
+                          }}
+                          onWheel={(e) => {
+                            if (untracked(isActive)) onWheel(e);
+                          }}
+                          onViewableItemsChange={(info) => {
+                            // The visible range only feeds `promptAway`, which a persona conversation never shows.
+                            if (!untracked(isActive) || surface.persona) return;
+                            const items = info.viewableItems;
+                            const first = items[0]?.index ?? -1;
+                            const last = items[items.length - 1]?.index ?? -1;
+                            topRow.set(first);
+                            bottomRow.set(last);
+                            if (first >= 0 && last >= first) viewSpan = last - first;
+                          }}
+                          maintainVisibleContentPosition={
+                            isActive() && bottomFollowing() && !followSuppressed() ? followEndConfig(Boolean(surface.settled()) && !reduceMotion()) : undefined
+                          }
+                          class="flex-1"
+                          contentStyle={{
+                            paddingHorizontal: 24,
+                            paddingTop: topBarHeight() + (surface.persona ? personaHeaderClearance() : wallpaper() && !HEADER_BAND ? HEAD_FADE : 12),
+                            paddingBottom: isActive() ? foot().end : surface.lastFootEnd,
+                          }}
+                          accessibilityLabel={isActive() ? tr("Conversation", "对话") : undefined}
+                          footer={
+                            <If
+                              when={surface.persona}
+                              else={
+                                <ActivityLine
+                                  active={isActive}
+                                  said={liveRowShown}
+                                  hostedByTurn={hasRunningTurn}
+                                  anchor={(node) => {
+                                    if (node) {
+                                      surface.ending = mountedEnding = node;
+                                      if (activeSurfaceKey === currentKey) ending = node;
+                                    } else {
+                                      if (surface.ending === mountedEnding) surface.ending = undefined;
+                                      if (ending === mountedEnding) ending = undefined;
+                                    }
+                                  }}
+                                />
+                              }
+                            >
+                              <PipWorkingFooter
+                                active={isActive}
+                                anchor={(node) => {
+                                  if (node) {
+                                    surface.ending = mountedEnding = node;
+                                    if (activeSurfaceKey === currentKey) ending = node;
+                                  } else {
+                                    if (surface.ending === mountedEnding) surface.ending = undefined;
+                                    if (ending === mountedEnding) ending = undefined;
+                                  }
+                                }}
+                                onSpaceOpenChange={() => {
+                                  // The send's row insertion often starts its end-pin in this same turn;
+                                  // let that coalescing microtask pass so the footer slot's final height is pinned too.
+                                  queueMicrotask(() => {
+                                    if (untracked(isActive) && bottomFollowing() && !isDragging) glideEndIntoPlace();
+                                  });
+                                }}
+                              />
+                            </If>
+                          }
+                        >
+                          {(row) => <TranscriptRow row={row()} activityMaxHeight={activityMaxHeight()} surfaceKey={currentKey} active={isActive} />}
+                        </List>
+                      </View>
+                    </SurfaceActiveContext.Provider>
+                  );
+                }}
+              </Each>
+            </View>
           </MediaStreamContext.Provider>
+        </If>
+        <If when={screen() === "transcript"}>
           <ScrollToBottomPill
             visible={!bottomFollowing() && distanceFromEnd() > FOLLOW_THRESHOLD}
             bottom={foot().end}
@@ -1900,7 +2314,8 @@ export function Chat() {
           style={{ transform: [{ translateY: slide }] }}
           onLayout={(e) => {
             const h = Math.round(e.bounds.size.height);
-            figure.set(h);
+            if (untracked(isPersonaSession)) figurePersona.set(h);
+            else figureCoding.set(h);
             if (untracked(hero)) heroFigure = h;
             notifyThrowComposerLayout();
           }}
@@ -1910,7 +2325,7 @@ export function Chat() {
               {/* The stage is the pane's content: it dims and lands with it, and fades on its own once the composer has left it. */}
               <View class="absolute inset-0" style={{ opacity: hero() ? pane : stageFade }}>
                 <If when={stage() === "welcome" || stage() === "starting"}>
-                  <HeroStage mode={() => (stage() === "starting" ? "starting" : "welcome")} fading={() => !hero()} />
+                  <HeroStage mode={() => (stage() === "starting" ? "starting" : "welcome")} fading={() => !hero()} instant={heroInstant()} />
                 </If>
               </View>
             </If>

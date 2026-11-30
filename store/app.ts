@@ -70,7 +70,8 @@ import { type Row, sameVisualRows, Transcript, withoutPreamble, withoutImageNote
 import { displayRowIds } from "../pi/turns";
 import type { IconName } from "../ui/Icon";
 import { enableLiveRowEntrance, markRowsSeen } from "../ui/motion";
-import { launchSmsThrow } from "../ui/pip-throw";
+import { currentSmsBubbleInnerWidth, launchSmsThrow } from "../ui/pip-throw";
+import { clearCollapsedPersonaBirth, markPersonaBirthRowsSeen, reservePersonaBirth } from "../ui/persona-birth";
 import { backend, NoPickerError } from "./backend";
 import { clearPipReply, loadPipInteractions, pipReplyTarget, replyWirePart } from "./pip-interactions";
 import { startAppUpdateChecks, stopAppUpdateChecks } from "./update";
@@ -260,7 +261,7 @@ const heading = signal<Heading | undefined>(undefined);
 const leaving = signal(false);
 /** A fast disk-snapshot read is in flight inside its brief grace window before dimming. */
 const snapPending = signal(false);
-const LEAVING_GRACE_MS = 70;
+const LEAVING_GRACE_MS = 180;
 let leavingGraceTimer: ReturnType<typeof setTimeout> | undefined;
 function clearLeavingGrace() {
   if (leavingGraceTimer !== undefined) {
@@ -270,6 +271,17 @@ function clearLeavingGrace() {
 }
 /** Ticks when a session change puts its destination on screen: with the click when it can, else as it lands. */
 const arrived = signal(0);
+/** Ticks whenever history/snapshot reconciliation or attach live-replay syncs rows without live arrivals. */
+const reconcileTick = signal(0);
+let hydratingDepth = 0;
+function withHydration<T>(fn: () => T): T {
+  hydratingDepth++;
+  try {
+    return fn();
+  } finally {
+    hydratingDepth--;
+  }
+}
 /** Session files whose background run settled (or a new answer landed) since the user last opened them. */
 const unreadSessions = signal<string[]>([]);
 
@@ -493,6 +505,10 @@ export const isLeavingSession = () => leaving();
 export const isSnapshotPending = () => snapPending();
 /** Ticks each time a session change shows its destination, so the chat settles it in once. */
 export const sessionArrivedTick = () => arrived();
+/** Ticks on history/snapshot/replay reconciliation so views never treat hydrated rows as live arrivals. */
+export const transcriptReconcileTick = () => reconcileTick();
+/** True while `landHistory`, `landSnapshot`, or `replayPendingAttachEvents` is synchronously syncing rows. */
+export const isHydratingTranscript = () => hydratingDepth > 0;
 /** The change under way is heading for a fresh session, whose empty chat is already on screen. */
 export const isDraftAhead = () => heading()?.welcome === true;
 
@@ -571,6 +587,23 @@ function agentHasModel(agentId: string): boolean {
   return Boolean(spec && spec.available && spec.models.length > 0);
 }
 
+function daemonActivityOf(session: DaemonSession | undefined, list?: readonly Row[]): Activity {
+  if (!session || (session.status !== "working" && session.status !== "blocked")) return { kind: "idle" };
+  if (list) {
+    for (let i = list.length - 1; i >= 0; i--) {
+      const row = list[i];
+      if (row.kind === "tool" && (row.status === "call" || row.status === "queued" || row.status === "running")) {
+        return { kind: "tool", name: row.name };
+      }
+      if (row.kind === "text" && row.streaming) return { kind: "writing" };
+      if (row.kind === "thinking" && row.streaming) return { kind: "thinking" };
+    }
+  }
+  if (session.activity === "writing") return { kind: "writing" };
+  if (session.activity === "tool") return { kind: "tool", name: "" };
+  return { kind: "thinking" };
+}
+
 function hasLiveRow(list: readonly Row[]): boolean {
   return list.some(
     (row) =>
@@ -612,17 +645,34 @@ async function headFor<T>(goal: Heading, work: () => Promise<T>): Promise<T> {
     const welcome = !goal.file && (!goal.daemonId || emptyDaemon) && warm && agentHasModel(goal.agentId ?? currentAgentId());
     stashTranscript();
     const seenWorking = Boolean(seenDaemon && (seenDaemon.status === "working" || seenDaemon.status === "blocked"));
+    const targetPersona = Boolean(seenDaemon?.persona);
     let seen = (seenFile ? visited.get(seenFile) : undefined) ?? (seenDaemonId ? visitedByDaemon.get(seenDaemonId) : undefined);
-    // Invalidate stale cached transcripts: a session that became unread/finished in background
-    // or still carries streaming/running rows while the daemon says idle must read fresh from disk.
-    if (seen && ((seenFile && isSessionUnread(seenFile)) || seenDaemon?.unread || (!seenWorking && hasLiveRow(seen.rows())))) {
-      if (seenFile) visited.delete(seenFile);
-      if (seenDaemonId) visitedByDaemon.delete(seenDaemonId);
+    if (seen && personaOf.get(seen) !== undefined && personaOf.get(seen) !== targetPersona) {
+      seen = undefined;
+    }
+    const seenDirty = Boolean(
+      seen &&
+        ((seenFile && (dirtyVisitedFiles.has(seenFile) || isSessionUnread(seenFile))) ||
+          (seenDaemonId && dirtyVisitedDaemons.has(seenDaemonId)) ||
+          seenDaemon?.unread ||
+          (!seenWorking && hasLiveRow(seen.rows()))),
+    );
+    // A dirty cached transcript that has since settled in the background must not show stale
+    // rows on Frame 0, nor discard its warm baseline: leave it in `visited` so `landSnapshot` /
+    // `landHistory` adopts its `conversationKey` and Keep-Alive `<List>` via `succeed`.
+    // A still-working dirty session shows its warm baseline immediately while live replay catches up.
+    if (seen && seenDirty && !seenWorking) {
       seen = undefined;
     }
     if (seen) {
-      if (seenFile) visited.delete(seenFile);
-      if (seenDaemonId) visitedByDaemon.delete(seenDaemonId);
+      if (seenFile) {
+        visited.delete(seenFile);
+        dirtyVisitedFiles.delete(seenFile);
+      }
+      if (seenDaemonId) {
+        visitedByDaemon.delete(seenDaemonId);
+        dirtyVisitedDaemons.delete(seenDaemonId);
+      }
       transcript = seen;
       ahead = { transcript: seen, file: seenFile, daemonId: seenDaemonId };
       shown = true;
@@ -651,14 +701,14 @@ async function headFor<T>(goal: Heading, work: () => Promise<T>): Promise<T> {
         if (seenWorking && !running()) runStartedAt.set(Date.now());
         running.set(seenWorking);
         bashRunning.set(false);
-        activity.set(seenWorking ? { kind: "thinking" } : { kind: "idle" });
+        activity.set(seenWorking ? daemonActivityOf(seenDaemon, seen?.rows()) : { kind: "idle" });
         queue.set({ steering: [], followUp: [] });
         dialogs.set([]);
         statuses.set({});
         widgets.set({});
         flush();
         landed.update((n) => n + 1);
-        scrollToEnd.set(0);
+        if (!seen) scrollToEnd.set(0);
         arrived.update((n) => n + 1);
       }
       run = work();
@@ -678,8 +728,12 @@ async function headFor<T>(goal: Heading, work: () => Promise<T>): Promise<T> {
           });
         }, LEAVING_GRACE_MS);
       }
-      void backend()
-        .readSessionSnapshot(snapFile, { keepBackgroundTools: Boolean(snapHeld?.loaded) })
+      const prefetched = prefetchedSnapshots.get(snapFile);
+      if (prefetched) prefetchedSnapshots.delete(snapFile);
+      const snapPromise = prefetched
+        ? Promise.resolve(prefetched)
+        : backend().readSessionSnapshot(snapFile, { keepBackgroundTools: Boolean(snapHeld?.loaded) });
+      void snapPromise
         .then((snap) => {
           if (snapshotEpoch !== epoch || heading() !== target || ahead) return;
           if (!snap?.messages.length) {
@@ -744,14 +798,14 @@ export function isSessionUnread(path: string) {
 }
 
 function markSessionUnread(path: string) {
-  visited.delete(path);
+  dirtyVisitedFiles.add(path);
   if (!unreadSessions().includes(path)) unreadSessions.set([...unreadSessions(), path]);
 }
 
 function markSessionRead(path: string | undefined) {
   if (!path) return;
   const wasUnread = unreadSessions().includes(path) || daemonSessionByFile(path)?.unread === true;
-  if (wasUnread) visited.delete(path);
+  if (wasUnread) dirtyVisitedFiles.add(path);
   if (unreadSessions().includes(path)) unreadSessions.set(unreadSessions().filter((p) => p !== path));
 }
 
@@ -1379,6 +1433,8 @@ const cancelledLifecycleGenerations = new Set<number>();
 let transcript = new Transcript(() => activeLanguage(), { persona: () => isPersonaSession() });
 /** The key of the conversation each transcript holds (`conversationKey`). */
 const conversationOf = new WeakMap<Transcript, number>();
+/** Whether each transcript was built for a personal agent; a persona session never adopts a coding transcript's key. */
+const personaOf = new WeakMap<Transcript, boolean>();
 let conversationSeq = 0;
 function keyOf(held: Transcript) {
   let key = conversationOf.get(held);
@@ -1396,7 +1452,20 @@ function succeed(before: Transcript, next: Transcript) {
  */
 const visited = new Map<string, Transcript>();
 const visitedByDaemon = new Map<string, Transcript>();
-const VISITED_LIMIT = 8;
+/** Cached conversations whose background state moved on: kept for `succeed` key/row reuse, refreshed before display when idle. */
+const dirtyVisitedFiles = new Set<string>();
+const dirtyVisitedDaemons = new Set<string>();
+/** One-shot snapshot handoff from `openSessionFile` agent detection to `headFor` to avoid reading disk twice. */
+const prefetchedSnapshots = new Map<string, SessionSnapshot>();
+const VISITED_LIMIT = 32;
+function pruneVisitedMap(map: Map<string, Transcript>, isPersonaKey: (key: string) => boolean) {
+  if (map.size <= VISITED_LIMIT) return;
+  for (const key of map.keys()) {
+    if (map.size <= VISITED_LIMIT) break;
+    if (isPersonaKey(key)) continue;
+    map.delete(key);
+  }
+}
 /** The conversation shown from `visited`, until the agent's own history confirms or replaces it. */
 let ahead: { transcript: Transcript; file?: string; daemonId?: string } | undefined;
 /** The change under way showed its destination before the agent got there: a change that fails puts the agent's session back. */
@@ -1434,6 +1503,7 @@ const reviving = signal(false);
  */
 let daemonClient: DaemonClient | undefined;
 let daemonStarting: Promise<DaemonClient | undefined> | undefined;
+let daemonHydrated = false;
 const clientDaemonId = new Map<PiClient, string>();
 let flushFrame: number | undefined;
 let shownVersion = -1;
@@ -1642,6 +1712,8 @@ function stashTranscript() {
   // immediate restore. bashRunning is not stashed — a shell task has no rows
   // of its own to preserve. An empty transcript is not worth caching.
   const previous = transcript;
+  const previousPersona = Boolean(did ? daemonSessionOfId(did)?.persona : file ? daemonSessionByFile(file)?.persona : isPersonaSession());
+  if (personaOf.get(previous) === undefined) personaOf.set(previous, previousPersona);
   transcript = new Transcript(() => activeLanguage(), { persona: () => isPersonaSession() });
   shownVersion = -1;
   if (previous.rows().length) visibleSurfaceDaemonId = did;
@@ -1649,18 +1721,12 @@ function stashTranscript() {
   if (file) {
     visited.delete(file);
     visited.set(file, previous);
-    for (const oldest of visited.keys()) {
-      if (visited.size <= VISITED_LIMIT) break;
-      visited.delete(oldest);
-    }
+    pruneVisitedMap(visited, (k) => Boolean(daemonSessionByFile(k)?.persona));
     if (did) visitedByDaemon.delete(did);
   } else if (did) {
     visitedByDaemon.delete(did);
     visitedByDaemon.set(did, previous);
-    for (const oldest of visitedByDaemon.keys()) {
-      if (visitedByDaemon.size <= VISITED_LIMIT) break;
-      visitedByDaemon.delete(oldest);
-    }
+    pruneVisitedMap(visitedByDaemon, (k) => Boolean(daemonSessionOfId(k)?.persona));
   }
 }
 
@@ -1696,114 +1762,131 @@ function replayPendingAttachEvents(messages: readonly AgentMessage[]) {
   clearPendingAttach();
   if (!buffered.length || !active || active !== source) return;
   const hadPendingAssistant = messages.some((m) => m.role === "assistant" && m.stopReason === "pending");
-  if (hadPendingAssistant) {
-    // External bridges include the in-flight pending turn in `get_messages`; only replay
-    // session/lifecycle events that may have raced with `get_state`.
-    for (const event of buffered) {
-      if (
-        event.type === "agent_settled" ||
-        event.type === "queue_update" ||
-        event.type === "session_info_changed" ||
-        event.type === "thinking_level_changed"
-      ) {
-        onEvent(event);
+  withHydration(() => {
+    batch(() => {
+      if (hadPendingAssistant) {
+        // External bridges include the in-flight pending turn in `get_messages`; only replay
+        // session/lifecycle events that may have raced with `get_state`.
+        for (const event of buffered) {
+          if (
+            event.type === "agent_settled" ||
+            event.type === "queue_update" ||
+            event.type === "session_info_changed" ||
+            event.type === "thinking_level_changed"
+          ) {
+            onEvent(event);
+          }
+        }
+      } else {
+        // Native Pi `get_entries` persists on `message_end`, omitting any in-flight assistant deltas:
+        // skip events up through the last `message_end` (already in `messages`), and replay everything after.
+        let startAt = 0;
+        for (let i = buffered.length - 1; i >= 0; i--) {
+          if (buffered[i].type === "message_end") {
+            startAt = i + 1;
+            break;
+          }
+        }
+        for (let i = startAt; i < buffered.length; i++) {
+          const event = buffered[i];
+          if (event.type === "message_start" && event.message.role === "user") continue;
+          onEvent(event);
+        }
       }
-    }
-    return;
-  }
-  // Native Pi `get_entries` persists on `message_end`, omitting any in-flight assistant deltas:
-  // skip events up through the last `message_end` (already in `messages`), and replay everything after.
-  let startAt = 0;
-  for (let i = buffered.length - 1; i >= 0; i--) {
-    if (buffered[i].type === "message_end") {
-      startAt = i + 1;
-      break;
-    }
-  }
-  for (let i = startAt; i < buffered.length; i++) {
-    const event = buffered[i];
-    if (event.type === "message_start" && event.message.role === "user") continue;
-    onEvent(event);
-  }
+      markTranscriptSeen(true);
+      flush();
+      reconcileTick.update((n) => n + 1);
+    });
+  });
 }
 
 function landHistory(messages: AgentMessage[]) {
-  snapshotEpoch++;
-  clearLeavingGrace();
-  const known = state();
-  const heldSession = currentDaemonSession();
-  const file = known?.sessionFile ?? heldSession?.file;
-  const did = openDaemonId();
-  const held = heldSession ?? (did ? daemonSessionOfId(did) : undefined) ?? (file ? daemonSessionByFile(file) : undefined);
-  const working = Boolean(known?.isStreaming) || held?.status === "working" || held?.status === "blocked";
-  const shown = ahead?.transcript === transcript;
-  ahead = undefined;
-  early = false;
-  const fresh = new Transcript(() => activeLanguage(), { persona: () => isPersonaSession() });
-  // A session the daemon kept working is still on its last turn: nothing in it has stopped.
-  fresh.load(messages, working);
-  restoreBurstMemories(fresh, file, did);
-  // The conversation as it last stood on screen, when it is still held: shown ahead, or set aside under its file / daemon id.
-  const before = shown
-    ? transcript
-    : (file ? visited.get(file) : undefined) ?? (did ? visitedByDaemon.get(did) : undefined);
-  if (before && !shown) {
-    if (file) visited.delete(file);
-    if (did) visitedByDaemon.delete(did);
-  }
-  if (
-    messages.length === 0 &&
-    transcript.rows().length === 0 &&
-    rows().length === 0 &&
-    shownVersion === transcript.version &&
-    !leaving() &&
-    !snapPending() &&
-    !before &&
-    !queue().steering.length &&
-    !queue().followUp.length
-  ) {
-    return;
-  }
-  const countUsers = (list: readonly Row[]) => list.reduce((n, r) => (r.kind === "user" ? n + 1 : n), 0);
-  if (
-    before &&
-    (sameVisualRows(fresh.rows(), before.rows()) ||
-      (working &&
-        fresh.rows().length < before.rows().length &&
-        sameVisualRows(fresh.rows(), before.rows().slice(0, fresh.rows().length))))
-  ) {
-    // The same rows, or the agent's history is an exact prefix of the stashed view: an in-progress
-    // run has not yet written its streaming message to the session file. Keep
-    // showing the stash so the thinking rows stay on screen while the stream catches up.
-    if (before.hasStagedUser() && countUsers(fresh.rows()) >= countUsers(before.rows())) {
-      before.commitStagedUsers();
+  withHydration(() => {
+    snapshotEpoch++;
+    clearLeavingGrace();
+    const known = state();
+    const heldSession = currentDaemonSession();
+    const file = known?.sessionFile ?? heldSession?.file;
+    const did = openDaemonId();
+    const held = heldSession ?? (did ? daemonSessionOfId(did) : undefined) ?? (file ? daemonSessionByFile(file) : undefined);
+    const working = Boolean(known?.isStreaming) || held?.status === "working" || held?.status === "blocked";
+    const shown = ahead?.transcript === transcript;
+    ahead = undefined;
+    early = false;
+    const targetPersona = held ? Boolean(held.persona) : isPersonaSession();
+    const fresh = new Transcript(() => activeLanguage(), { persona: () => (held ? Boolean(held.persona) : targetPersona) });
+    personaOf.set(fresh, targetPersona);
+    // A session the daemon kept working is still on its last turn: nothing in it has stopped.
+    fresh.load(messages, working);
+    restoreBurstMemories(fresh, file, did);
+    // The conversation as it last stood on screen, when it is still held: shown ahead, or set aside under its file / daemon id.
+    let before = shown
+      ? transcript
+      : (file ? visited.get(file) : undefined) ?? (did ? visitedByDaemon.get(did) : undefined);
+    if (before && personaOf.get(before) !== undefined && personaOf.get(before) !== targetPersona) {
+      before = undefined;
     }
-    if (shown) {
-      if (snapPending()) snapPending.set(false);
+    if (before && !shown) {
+      if (file) visited.delete(file);
+      if (did) visitedByDaemon.delete(did);
+    }
+    if (file) dirtyVisitedFiles.delete(file);
+    if (did) dirtyVisitedDaemons.delete(did);
+    if (
+      messages.length === 0 &&
+      transcript.rows().length === 0 &&
+      rows().length === 0 &&
+      shownVersion === transcript.version &&
+      !leaving() &&
+      !snapPending() &&
+      !before &&
+      !queue().steering.length &&
+      !queue().followUp.length
+    ) {
       return;
     }
-    transcript = before;
-  } else {
-    if (before) {
-      succeed(before, fresh);
-      before.carryStagedTo(fresh);
+    const countUsers = (list: readonly Row[]) => list.reduce((n, r) => (r.kind === "user" ? n + 1 : n), 0);
+    if (
+      before &&
+      (sameVisualRows(fresh.rows(), before.rows()) ||
+        (working &&
+          fresh.rows().length < before.rows().length &&
+          sameVisualRows(fresh.rows(), before.rows().slice(0, fresh.rows().length))))
+    ) {
+      // The same rows, or the agent's history is an exact prefix of the stashed view: an in-progress
+      // run has not yet written its streaming message to the session file. Keep
+      // showing the stash so the thinking rows stay on screen while the stream catches up.
+      if (before.hasStagedUser() && countUsers(fresh.rows()) >= countUsers(before.rows())) {
+        before.commitStagedUsers();
+      }
+      if (shown) {
+        if (snapPending()) snapPending.set(false);
+        return;
+      }
+      transcript = before;
+    } else {
+      if (before) {
+        succeed(before, fresh);
+        before.carryStagedTo(fresh);
+      }
+      transcript = fresh;
     }
-    transcript = fresh;
-  }
-  // The queue is shown in the conversation alone: one that landed before its history stands in it all the same.
-  const waiting = queue();
-  if (waiting.steering.length || waiting.followUp.length) transcript.reconcileQueue(waiting.steering, waiting.followUp);
-  shownVersion = -1;
-  markTranscriptSeen(true);
-  batch(() => {
-    flush();
-    if (snapPending()) snapPending.set(false);
-    if (leaving()) {
-      leaving.set(false);
-      arrived.update((n) => n + 1);
-    }
-    landed.update((n) => n + 1);
-    if (!shown) scrollToEnd.set(0);
+    // The queue is shown in the conversation alone: one that landed before its history stands in it all the same.
+    const waiting = queue();
+    if (waiting.steering.length || waiting.followUp.length) transcript.reconcileQueue(waiting.steering, waiting.followUp);
+    shownVersion = -1;
+    markTranscriptSeen(true);
+    batch(() => {
+      flush();
+      reconcileTick.update((n) => n + 1);
+      if (snapPending()) snapPending.set(false);
+      if (leaving()) {
+        leaving.set(false);
+        arrived.update((n) => n + 1);
+      }
+      landed.update((n) => n + 1);
+      if (!shown && !before) scrollToEnd.set(0);
+    });
   });
 }
 
@@ -1811,6 +1894,7 @@ function landHistory(messages: AgentMessage[]) {
 function markTranscriptSeen(reseed = false) {
   const ids = displayRowIds(transcript.rows());
   markRowsSeen(ids);
+  markPersonaBirthRowsSeen(transcript.rows());
   markPacersSeeded(ids);
   if (reseed) reseedVeils(ids);
   else markVeilsSeeded(ids);
@@ -1824,34 +1908,50 @@ function markTranscriptSeen(reseed = false) {
  * going on there: the file may lag it, so its turn stays open.
  */
 function landSnapshot(file: string | undefined, daemonId: string | undefined, snap: SessionSnapshot) {
-  snapshotEpoch++;
-  clearLeavingGrace();
-  const fresh = new Transcript(() => activeLanguage(), { persona: () => isPersonaSession() });
-  const held = (file ? daemonSessionByFile(file) : undefined) ?? (daemonId ? daemonSessionOfId(daemonId) : undefined);
-  const working = held?.status === "working" || held?.status === "blocked";
-  fresh.load(snap.messages, working);
-  restoreBurstMemories(fresh, file, daemonId);
-  transcript = fresh;
-  ahead = { transcript: fresh, file, daemonId };
-  early = true;
-  shownVersion = -1;
-  markTranscriptSeen();
-  batch(() => {
-    if (working && !running()) runStartedAt.set(Date.now());
-    running.set(working);
-    bashRunning.set(false);
-    activity.set(working ? { kind: "thinking" } : { kind: "idle" });
-    queue.set({ steering: [], followUp: [] });
-    dialogs.set([]);
-    statuses.set({});
-    widgets.set({});
-    flush();
-    landed.update((n) => n + 1);
-    scrollToEnd.set(0);
-    // The destination is on screen: the grace wait or leaving dim is over.
-    if (snapPending()) snapPending.set(false);
-    if (leaving()) leaving.set(false);
-    arrived.update((n) => n + 1);
+  withHydration(() => {
+    snapshotEpoch++;
+    clearLeavingGrace();
+    const held = (file ? daemonSessionByFile(file) : undefined) ?? (daemonId ? daemonSessionOfId(daemonId) : undefined);
+    const targetPersona = Boolean(held?.persona);
+    const fresh = new Transcript(() => activeLanguage(), { persona: () => targetPersona });
+    personaOf.set(fresh, targetPersona);
+    const working = held?.status === "working" || held?.status === "blocked";
+    fresh.load(snap.messages, working);
+    restoreBurstMemories(fresh, file, daemonId);
+    let prior = (file ? visited.get(file) : undefined) ?? (daemonId ? visitedByDaemon.get(daemonId) : undefined);
+    if (prior && personaOf.get(prior) !== undefined && personaOf.get(prior) !== targetPersona) {
+      prior = undefined;
+    }
+    if (prior) {
+      if (file) visited.delete(file);
+      if (daemonId) visitedByDaemon.delete(daemonId);
+      succeed(prior, fresh);
+    }
+    if (file) dirtyVisitedFiles.delete(file);
+    if (daemonId) dirtyVisitedDaemons.delete(daemonId);
+    transcript = fresh;
+    ahead = { transcript: fresh, file, daemonId };
+    early = true;
+    shownVersion = -1;
+    markTranscriptSeen(true);
+    batch(() => {
+      if (working && !running()) runStartedAt.set(Date.now());
+      running.set(working);
+      bashRunning.set(false);
+      activity.set(working ? daemonActivityOf(held, fresh.rows()) : { kind: "idle" });
+      queue.set({ steering: [], followUp: [] });
+      dialogs.set([]);
+      statuses.set({});
+      widgets.set({});
+      flush();
+      reconcileTick.update((n) => n + 1);
+      landed.update((n) => n + 1);
+      if (!prior) scrollToEnd.set(0);
+      // The destination is on screen: the grace wait or leaving dim is over.
+      if (snapPending()) snapPending.set(false);
+      if (leaving()) leaving.set(false);
+      arrived.update((n) => n + 1);
+    });
   });
 }
 
@@ -1959,6 +2059,14 @@ function upsertDaemonSession(session: DaemonSession) {
   else clearLocalStopping(session.id);
   if (session.file || (session.title && session.title !== "New session")) recoveredZombieIds.delete(session.id);
   const prev = daemonSessionList().find((known) => known.id === session.id);
+  if (session.persona === true && session.agentId && !storedPersonaChoice(session.personaId ?? "default")) {
+    rememberPersonaChoice(session.personaId ?? "default", {
+      agentId: session.agentId,
+      ...(session.choice ?? {}),
+      ...(session.choice ? { agents: { [session.agentId]: session.choice } } : {}),
+    });
+  }
+  if (!prev && session.persona === true && daemonHydrated && session.createdBy) reservePersonaBirth(session);
   daemonSessionList.update((list) => {
     const at = list.findIndex((known) => known.id === session.id);
     if (at < 0) return [...list, session];
@@ -1972,12 +2080,10 @@ function upsertDaemonSession(session: DaemonSession) {
   if (session.file && visitedByDaemon.has(session.id)) {
     const stashed = visitedByDaemon.get(session.id)!;
     visitedByDaemon.delete(session.id);
+    if (dirtyVisitedDaemons.delete(session.id)) dirtyVisitedFiles.add(session.file);
     if (!visited.has(session.file)) {
       visited.set(session.file, stashed);
-      for (const oldest of visited.keys()) {
-        if (visited.size <= VISITED_LIMIT) break;
-        visited.delete(oldest);
-      }
+      pruneVisitedMap(visited, (k) => Boolean(daemonSessionByFile(k)?.persona));
     }
   }
   // The open session's rows refresh through its own stream (a settle re-lists, as before); every
@@ -1992,11 +2098,11 @@ function upsertDaemonSession(session: DaemonSession) {
       if (known) state.set({ ...known, isStreaming: false, isCompacting: false });
     });
   }
-  // A background session that changed status or finished unread must not replay its stale
-  // settled `visited` cache on return; a still-running one resumes from it through the replay.
+  // Mark a background session whose status moved on or became unread as dirty rather than
+  // deleting its warm `visited` baseline, so return reconciles onto the same `conversationKey`.
   if (!open && prev && (session.status !== prev.status || session.unread)) {
-    if (session.file) visited.delete(session.file);
-    visitedByDaemon.delete(session.id);
+    if (session.file) dirtyVisitedFiles.add(session.file);
+    dirtyVisitedDaemons.add(session.id);
   }
   if (
     prev
@@ -2168,6 +2274,7 @@ async function ensureDaemon(): Promise<DaemonClient | undefined> {
   if (!daemonStarting) {
     daemonStarting = (async () => {
       try {
+        daemonHydrated = false;
         const connect = backend().connectDaemon;
         if (!connect) return undefined;
         const started = await connect({
@@ -2195,6 +2302,7 @@ async function ensureDaemon(): Promise<DaemonClient | undefined> {
           },
         });
         daemonClient = started;
+        daemonHydrated = true;
         inlineDaemonWatcherVersion.update((version) => version + 1);
         pushDaemonConfig();
         pushWorkspaces();
@@ -2218,8 +2326,36 @@ async function restartDaemonForUpgrade(daemon: DaemonClient): Promise<{ accepted
   return { accepted: true, daemon: await ensureDaemon() };
 }
 
+/** The model/thinking/modelConfigs subset of persona start options, cleaned for storage. */
+function explicitPersonaChoice(options?: {
+  model?: { provider: string; id: string };
+  thinkingLevel?: ThinkingLevel;
+  modelConfigs?: Record<string, string | boolean>;
+}): AgentSessionChoice | undefined {
+  if (!options || (options.model === undefined && options.thinkingLevel === undefined && options.modelConfigs === undefined)) return undefined;
+  const cleanConfigs = Object.fromEntries(
+    Object.entries(options.modelConfigs ?? {}).filter(([, v]) => typeof v === "string" || typeof v === "boolean"),
+  );
+  return {
+    ...(options.model ? { model: options.model } : {}),
+    ...(options.thinkingLevel ? { thinkingLevel: options.thinkingLevel } : {}),
+    ...(Object.keys(cleanConfigs).length ? { modelConfigs: cleanConfigs } : {}),
+  };
+}
+
 /** A persona's session id, starting it on its own preferred engine the first time it is asked for. */
-export async function ensurePersonalAgent(personaId = "default", options?: { name?: string; description?: string; coat?: CoatId; agentId?: string }): Promise<string | undefined> {
+export async function ensurePersonalAgent(
+  personaId = "default",
+  options?: {
+    name?: string;
+    description?: string;
+    coat?: CoatId;
+    agentId?: string;
+    model?: { provider: string; id: string };
+    thinkingLevel?: ThinkingLevel;
+    modelConfigs?: Record<string, string | boolean>;
+  },
+): Promise<string | undefined> {
   const heldNow = personalAgents().find((persona) => (persona.personaId ?? "default") === personaId);
   if (heldNow) {
     if (personaId === "default" && heldNow.agentId && storedPersonaChoice("default")?.agentId !== heldNow.agentId) {
@@ -2236,9 +2372,21 @@ export async function ensurePersonalAgent(personaId = "default", options?: { nam
     // first click was waiting. Re-read it rather than racing a duplicate persona.
     const held = personalAgents().find((persona) => (persona.personaId ?? "default") === personaId);
     if (held) return held.id;
-    seedPersonaChoice(personaId, options?.agentId);
-    const stored = storedPersonaChoice(personaId);
-    const agentId = options?.agentId ?? stored?.agentId ?? preferredAgentId();
+    const agentId = options?.agentId ?? storedPersonaChoice(personaId)?.agentId ?? preferredAgentId();
+    // An explicit run pick is remembered per-persona — the same shape the
+    // creation dialog writes — so this start and every later one restore it;
+    // a bare agentId still seeds from the coding-session defaults.
+    const explicit = explicitPersonaChoice(options);
+    if (explicit) {
+      rememberPersonaChoice(personaId, {
+        agentId,
+        ...explicit,
+        agents: { [agentId]: explicit },
+      });
+    } else {
+      seedPersonaChoice(personaId, agentId);
+      if (options?.agentId) rememberPersonaChoice(personaId, { agentId });
+    }
     const choice = storedPersonaAgentChoice(personaId, agentId);
     let startDaemon = daemon;
     if (personaId !== "default" && startDaemon.needsUpgrade()) {
@@ -2316,27 +2464,15 @@ export async function createPersonalAgent(
   const root = base === "pip" || base === "default" ? "persona" : base;
   let personaId = root;
   for (let n = 2; taken.has(personaId); n++) personaId = `${root}-${n}`.slice(0, 48);
-  const agentId = options?.agentId ?? activeAgentId();
-  const hasExplicitChoice =
-    options?.model !== undefined || options?.thinkingLevel !== undefined || options?.modelConfigs !== undefined;
-  if (hasExplicitChoice) {
-    const cleanConfigs = Object.fromEntries(
-      Object.entries(options?.modelConfigs ?? {}).filter(([, v]) => typeof v === "string" || typeof v === "boolean"),
-    );
-    const explicit: AgentSessionChoice = {
-      ...(options?.model ? { model: options.model } : {}),
-      ...(options?.thinkingLevel ? { thinkingLevel: options.thinkingLevel } : {}),
-      ...(Object.keys(cleanConfigs).length ? { modelConfigs: cleanConfigs } : {}),
-    };
-    rememberPersonaChoice(personaId, {
-      agentId,
-      ...explicit,
-      agents: { [agentId]: explicit },
-    });
-  } else {
-    seedPersonaChoice(personaId, agentId);
-  }
-  return ensurePersonalAgent(personaId, { name: display, description, coat: options?.coat, agentId });
+  return ensurePersonalAgent(personaId, {
+    name: display,
+    description,
+    coat: options?.coat,
+    agentId: options?.agentId ?? activeAgentId(),
+    model: options?.model,
+    thinkingLevel: options?.thinkingLevel,
+    modelConfigs: options?.modelConfigs,
+  });
 }
 
 /** Renames a persona: the daemon owns the session title and the `PERSONA.md` heading together. */
@@ -2531,6 +2667,11 @@ function teardownStore() {
   recoveredZombieIds.clear();
   visited.clear();
   visitedByDaemon.clear();
+  dirtyVisitedFiles.clear();
+  dirtyVisitedDaemons.clear();
+  prefetchedSnapshots.clear();
+  hydratingDepth = 0;
+  reconcileTick.set(0);
   active?.close(0);
   daemonClient?.close();
   daemonClient = undefined;
@@ -2723,33 +2864,37 @@ async function launch(
         if (mine !== generation) return;
         const resolved = await applyThinkingChoice(chosen, false);
         if (mine !== generation) return;
-        batch(() => {
-          state.set(resolved ?? base);
-          running.set(false);
-          activity.set({ kind: "idle" });
-          phase.set({ name: "ready" });
-          landHistory(history.messages);
+        withHydration(() => {
+          batch(() => {
+            state.set(resolved ?? base);
+            running.set(false);
+            activity.set({ kind: "idle" });
+            phase.set({ name: "ready" });
+            landHistory(history.messages);
+            replayPendingAttachEvents(history.messages);
+          });
         });
-        replayPendingAttachEvents(history.messages);
         if ((resolved ?? base)?.sessionFile) reportSessionFile();
         const listCwd = projectCwdOf(cwd, currentDaemonSession());
         void Promise.all([refreshCommands(), refreshSessions(listCwd), refreshCredentials(), refreshGitWorkspace(cwd), refreshStats()]).catch(failLaunch);
         return;
       }
-      batch(() => {
-        if (!state()) state.set(first);
-        if (activeRun) {
-          if (!running()) runStartedAt.set(Date.now());
-          running.set(true);
-          if (activity().kind === "idle") activity.set({ kind: "thinking" });
-        } else if (running()) {
-          running.set(false);
-          activity.set({ kind: "idle" });
-        }
-        phase.set({ name: "ready" });
-        landHistory(history.messages);
+      withHydration(() => {
+        batch(() => {
+          if (!state()) state.set(first);
+          if (activeRun) {
+            if (!running()) runStartedAt.set(Date.now());
+            running.set(true);
+            if (activity().kind === "idle") activity.set(daemonActivityOf(currentDaemonSession()));
+          } else if (running()) {
+            running.set(false);
+            activity.set({ kind: "idle" });
+          }
+          phase.set({ name: "ready" });
+          landHistory(history.messages);
+          replayPendingAttachEvents(history.messages);
+        });
       });
-      replayPendingAttachEvents(history.messages);
       if ((state() ?? first).sessionFile) reportSessionFile();
       // The conversation is on screen: the session change is over, its pickers fill in behind it.
       void finishLaunch().catch(failLaunch);
@@ -2791,17 +2936,19 @@ async function launch(
     if (mine !== generation) return;
     const resolved = await applyThinkingChoice(chosen, false);
     if (mine !== generation) return;
-    batch(() => {
-      state.set(resolved);
-      phase.set({ name: "ready" });
-      if (preserveRows) {
-        scrollToEnd.set(0);
-      } else if (history) {
-        landHistory(history.messages);
-      }
+    withHydration(() => {
+      batch(() => {
+        state.set(resolved);
+        phase.set({ name: "ready" });
+        if (preserveRows) {
+          scrollToEnd.set(0);
+        } else if (history) {
+          landHistory(history.messages);
+          replayPendingAttachEvents(history.messages);
+        }
+      });
     });
-    if (history) replayPendingAttachEvents(history.messages);
-    else clearPendingAttach();
+    if (!history) clearPendingAttach();
     reportSessionFile();
     requestPrewarm(cwd, effectiveAgentId);
     void refreshStats();
@@ -2978,28 +3125,35 @@ function revive(agentLabel: string, cutShort: boolean, lost: Extract<Phase, { na
       if (sessionWorking && !running()) {
         runStartedAt.set(Date.now());
         running.set(true);
-        if (activity().kind === "idle") activity.set({ kind: "thinking" });
+        if (activity().kind === "idle") activity.set(daemonActivityOf(currentDaemonSession()));
       }
       // At rest the conversation on screen is the session's own and stays as it is. A run cut short left rows
       // no file has, and a session that could not be opened again is not the one shown: then the file speaks.
-      if (!ahead && (cutShort || (file !== undefined && next.sessionFile !== file))) {
-        const fresh = new Transcript(() => activeLanguage(), { persona: () => isPersonaSession() });
-        fresh.load(history.messages, sessionWorking);
-        if (!sameVisualRows(fresh.rows(), transcript.rows())) {
-          // The session opened again is the conversation on screen: the reader's folds stay on it.
-          if (next.sessionFile === file) {
-            succeed(transcript, fresh);
-            transcript.carryStagedTo(fresh);
+      withHydration(() => {
+        batch(() => {
+          if (!ahead && (cutShort || (file !== undefined && next.sessionFile !== file))) {
+            const held = currentDaemonSession();
+            const targetPersona = held ? Boolean(held.persona) : isPersonaSession();
+            const fresh = new Transcript(() => activeLanguage(), { persona: () => (held ? Boolean(held.persona) : targetPersona) });
+            fresh.load(history.messages, sessionWorking);
+            if (!sameVisualRows(fresh.rows(), transcript.rows())) {
+              // The session opened again is the conversation on screen: the reader's folds stay on it.
+              if (next.sessionFile === file) {
+                succeed(transcript, fresh);
+                transcript.carryStagedTo(fresh);
+              }
+              transcript = fresh;
+              shownVersion = -1;
+              markTranscriptSeen(true);
+              flush();
+              reconcileTick.update((n) => n + 1);
+              landed.update((n) => n + 1);
+              scrollToEnd.set(0);
+            }
           }
-          transcript = fresh;
-          shownVersion = -1;
-          markTranscriptSeen(true);
-          flush();
-          landed.update((n) => n + 1);
-          scrollToEnd.set(0);
-        }
-      }
-      replayPendingAttachEvents(history.messages);
+          replayPendingAttachEvents(history.messages);
+        });
+      });
       open();
       if (cutShort) {
         toast(
@@ -4492,7 +4646,7 @@ export async function send(mode: "steer" | "followUp" = "steer") {
           enableLiveRowEntrance();
           if (isPersonaSession() && throwText && stageIn === transcript) {
             const scale = readingSize() / FONT_SIZES.reading.default;
-            const folded = hardBreakLines(throwText) > USER_FOLD_LINES || roughUserLines(throwText, undefined, scale) >= USER_PREFOLD_LINES;
+            const folded = hardBreakLines(throwText) > USER_FOLD_LINES || roughUserLines(throwText, currentSmsBubbleInnerWidth(), scale) >= USER_PREFOLD_LINES;
             launchSmsThrow(preStagedId, throwText, { folded });
           }
           flush();
@@ -4503,6 +4657,42 @@ export async function send(mode: "steer" | "followUp" = "steer") {
         for (let wait = arrival; heading() && wait; wait = arrival === wait ? undefined : arrival) await wait;
         while (revival) await revival;
         clearUsedReply();
+        const burstable =
+          isPersonaSession() &&
+          !text.startsWith("!") &&
+          !line &&
+          phase().name === "ready" &&
+          hasModel() &&
+          Boolean(client);
+        if (burstable) {
+          const sessionKey = burstSessionKey();
+          let burstKey = burstCoalescer.has(sessionKey) ? activeBurstKeys.get(sessionKey) : undefined;
+          if (!burstKey) {
+            burstKey = `burst-${++burstSeq}`;
+            activeBurstKeys.set(sessionKey, burstKey);
+          }
+          enableLiveRowEntrance();
+          const stagedId =
+            stageIn === transcript && preStagedId
+              ? preStagedId
+              : transcript.stageUser(outgoing, images, false, burstKey);
+          if (stagedId && stagedId !== preStagedId) {
+            batch(() => {
+              if (throwText) {
+                const scale = readingSize() / FONT_SIZES.reading.default;
+                const folded = hardBreakLines(throwText) > USER_FOLD_LINES || roughUserLines(throwText, undefined, scale) >= USER_PREFOLD_LINES;
+                launchSmsThrow(stagedId, throwText, { folded });
+              }
+              flush();
+              sendAnchor.set({ rowId: stagedId, queued: false });
+            });
+          }
+          if (stagedId) {
+            burstCoalescer.add(sessionKey, { held: transcript, rowId: stagedId, burstKey, text: outgoing, images, mode });
+            noteBurstTyping();
+            return;
+          }
+        }
         await dispatchPrompt(
           outgoing,
           images,
@@ -4553,7 +4743,7 @@ export async function send(mode: "steer" | "followUp" = "steer") {
         attachments.set([]);
         if (preStagedId && throwText) {
           const scale = readingSize() / FONT_SIZES.reading.default;
-          const folded = hardBreakLines(throwText) > USER_FOLD_LINES || roughUserLines(throwText, undefined, scale) >= USER_PREFOLD_LINES;
+          const folded = hardBreakLines(throwText) > USER_FOLD_LINES || roughUserLines(throwText, currentSmsBubbleInnerWidth(), scale) >= USER_PREFOLD_LINES;
           launchSmsThrow(preStagedId, throwText, { folded });
         }
         flush();
@@ -4686,7 +4876,7 @@ async function dispatchPrompt(
     if (stagedId) queuedSends.set(stagedId, { held: runTranscript, wire: wirePrompt, images, mode, ...(handoff ? { handoff } : {}) });
     if (stagedId && isPersonaSession() && runTranscript === transcript && throwText && !preStaged) {
       const scale = readingSize() / FONT_SIZES.reading.default;
-      const folded = hardBreakLines(throwText) > USER_FOLD_LINES || roughUserLines(throwText, undefined, scale) >= USER_PREFOLD_LINES;
+      const folded = hardBreakLines(throwText) > USER_FOLD_LINES || roughUserLines(throwText, currentSmsBubbleInnerWidth(), scale) >= USER_PREFOLD_LINES;
       launchSmsThrow(stagedId, throwText, { folded });
     }
     if (runTranscript === transcript) flush();
@@ -4919,16 +5109,22 @@ export async function stopAllDaemonSessions() {
 export function openDaemonSession(sessionId: string) {
   const session = daemonSessionOfId(sessionId);
   if (!session) return;
+  if (session.persona) clearCollapsedPersonaBirth(session.personaId ?? "default");
+  const wasUnread = Boolean(session.unread || (session.file && unreadSessions().includes(session.file)));
   clearDaemonUnreadLocal(session.id);
   daemonClient?.markRead(session.id);
-  if (session.id === openDaemonId() && phase().name === "ready" && !isSwitching()) {
+  if (
+    (session.id === openDaemonId() && phase().name === "ready" && !isSwitching()) ||
+    heading()?.daemonId === session.id ||
+    (session.file && heading()?.file === session.file)
+  ) {
     setViewChat();
     focusComposer();
     return;
   }
-  if (session.unread) {
-    if (session.file) visited.delete(session.file);
-    visitedByDaemon.delete(session.id);
+  if (wasUnread) {
+    if (session.file) dirtyVisitedFiles.add(session.file);
+    dirtyVisitedDaemons.add(session.id);
   }
   if (session.file) {
     void openSession(session.file, projectCwdOf(session.cwd, session));
@@ -5147,8 +5343,11 @@ async function waitForChange(): Promise<void> {
  * saying a switch is coming when none is.
  */
 async function asChange<T>(work: () => Promise<T>): Promise<T> {
-  busy.set(true);
-  const run = work();
+  let run!: Promise<T>;
+  batch(() => {
+    busy.set(true);
+    run = work();
+  });
   const done = run.then(
     () => undefined,
     () => undefined,
@@ -5167,22 +5366,24 @@ async function asChange<T>(work: () => Promise<T>): Promise<T> {
 /**
  * Switches to another session or folder under a new attach: the open session
  * is only detached — the daemon keeps its process, run and all, and its row
- * in the sidebar keeps its working mark.
+ * in the sidebar keeps its working mark. A rapid newer click preempts an
+ * in-flight attach directly via `generation` instead of flashing the old target.
  */
 async function switchInto(cwd: string, sessionPath: string | undefined, agentId = currentAgentId(), daemonId?: string): Promise<boolean> {
-  if (busy()) await waitForChange();
   return asChange(async () => {
     closeActive();
     let started!: Promise<void>;
+    let mine = generation;
     batch(() => {
       setViewChat();
       pendingHandoff.set(undefined);
       renaming.set(false);
       attachments.set([]);
       started = start(cwd, sessionPath, agentId, undefined, daemonId);
+      mine = generation;
     });
     await started;
-    focusComposer();
+    if (mine === generation) focusComposer();
     return true;
   });
 }
@@ -5317,7 +5518,9 @@ async function openSessionFile(path: string, ownerAgentId?: string) {
     ownerAgentId ||
     (path.endsWith(".pipi-agent.jsonl") ? findKnownSessionSummary(path)?.agentId : "pi");
   if (!neededAgent && path.endsWith(".pipi-agent.jsonl")) {
-    neededAgent = (await backend().readSessionSnapshot(path).catch(() => undefined))?.agentId;
+    const snap = await backend().readSessionSnapshot(path).catch(() => undefined);
+    if (snap) prefetchedSnapshots.set(path, snap);
+    neededAgent = snap?.agentId;
   }
   neededAgent ||= currentAgentId();
   const targetSpec = agents().find((a) => a.id === neededAgent);
@@ -5352,7 +5555,7 @@ export function openSession(path: string, cwd?: string, ownerAgentId?: string) {
     const summary = (sessionsByWorkspace()[effectiveCwd] ?? []).find((s) => s.path === path) ?? findKnownSessionSummary(path);
     return openWorkspace(held?.cwd ?? effectiveCwd, path, ownerAgentId ?? held?.agentId ?? summary?.agentId);
   }
-  if (path === state()?.sessionFile && phase().name === "ready" && !isSwitching()) {
+  if ((path === state()?.sessionFile && phase().name === "ready" && !isSwitching()) || heading()?.file === path) {
     setViewChat();
     focusComposer();
     return;

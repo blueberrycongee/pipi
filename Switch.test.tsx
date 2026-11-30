@@ -699,3 +699,186 @@ test("a click on another folder's session during a switch is the next change, no
   const first = transcriptRows()[0];
   expect(first?.kind === "user" ? first.text : "").toBe("Session C");
 });
+
+test("hot-switch keeps Keep-Alive scroll position across sessions and preserves prose caches", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.distinct": "1",
+      "harness.long": "1",
+      "harness.startDelay": "100",
+    },
+  });
+  await app.waitFor("text:What are we building?");
+
+  // Open long Session A and scroll up into its history so it enters free-reading mode.
+  await app.press(row(REFACTOR));
+  await app.waitUntil(() => app.shows("text:Part 24 of the plan"));
+  await app.scroll("label:Conversation", -4000);
+  await app.waitFor("label:Scroll to bottom");
+  await app.waitFor(`label:Conversation >> text:${REFACTOR}`);
+
+  // Switch to Session B (cold), then return hot to Session A.
+  await app.press(row(NOTES));
+  await app.waitUntil(() => app.shows("text:Part 24 of the plan"));
+  await app.waitUntil(() => !app.shows("label:Scroll to bottom"));
+
+  // Hot return to Session A restores its Keep-Alive surface & scrolled-up reading position at 0ms.
+  await app.press(row(REFACTOR));
+  expect(app.shows("label:Scroll to bottom")).toBe(true);
+  expect(shows(app, REFACTOR)).toBe(true);
+});
+
+test("background-completed session keeps warm conversationKey via succeed without cold rebuild or stale rows", async () => {
+  const now = Date.now();
+  const summary = (path: string, name: string, at: number) => ({
+    path,
+    id: name,
+    name,
+    firstMessage: "",
+    messageCount: 2,
+    created: now - at,
+    modified: now - at,
+  });
+  useBackend(
+    fakeBackend({
+      sessions: [
+        summary("/sessions/a.jsonl", "Session A", 60_000),
+        summary("/sessions/b.jsonl", "Session B", 30_000),
+      ],
+      distinctHistories: true,
+      startDelay: 40,
+      pace: 20,
+    }),
+  );
+  await boot();
+  await openSession("/sessions/a.jsonl");
+  const keyA = conversationKey();
+  enterConversation(keyA);
+  const proseBefore = proseRows({ id: "t-a", text: "Stable markdown paragraph.", streaming: false });
+
+  // Switch to B, enter B's conversation bucket, then return to A.
+  await openSession("/sessions/b.jsonl");
+  const keyB = conversationKey();
+  expect(keyB).not.toBe(keyA);
+  enterConversation(keyB);
+
+  // Return to A: visited baseline preserves conversationKey & prose object identity across hot switches.
+  await openSession("/sessions/a.jsonl");
+  expect(conversationKey()).toBe(keyA);
+  enterConversation(keyA);
+  const proseAfter = proseRows({ id: "t-a", text: "Stable markdown paragraph.", streaming: false });
+  expect(proseAfter).toBe(proseBefore);
+});
+
+test("coding to personal agent and back preserves persona identity and skips hero fly-up on empty PA", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+    storage: {
+      "harness.scenario": "stream",
+      "harness.distinct": "1",
+      "harness.startDelay": "200",
+    },
+  });
+  await app.waitFor("text:What are we building?");
+  await app.press(row(REFACTOR));
+  await app.waitUntil(() => shows(app, REFACTOR));
+  expect(app.shows("id:composer-docked")).toBe(true);
+
+  // Switch from a populated coding transcript to an empty Personal Agent:
+  // lands immediately on centered Welcome without a 550ms fly-up or coding prose leakage.
+  await app.press("id:sidebar-pip");
+  await app.waitFor("text:Hey, I'm Pip.");
+  expect(app.shows("id:composer-hero")).toBe(true);
+  expect(app.shows("id:persona-welcome-avatar")).toBe(true);
+
+  // Send a message to Pip so Pip becomes a populated persona conversation, then toggle Coding ↔ Pip.
+  await app.type("label:Message", "hello pip");
+  await app.submit("label:Message");
+  await app.waitFor("id:pip-sms-bubble");
+  expect(app.count("id:pip-sms-bubble")).toBeGreaterThan(0);
+
+  await app.press(row(REFACTOR));
+  await app.waitUntil(() => shows(app, REFACTOR));
+  expect(app.count("id:pip-sms-bubble")).toBe(0);
+
+  // Return to Pip: renders as SMS bubbles immediately with zero identity mismatch.
+  await app.press("id:sidebar-pip");
+  await app.waitFor("id:pip-sms-bubble");
+  expect(app.count("id:pip-sms-bubble")).toBeGreaterThan(0);
+  expect(app.shows("text:hello pip")).toBe(true);
+});
+
+test("rapid multi-click switching preempts intermediate target without flashing it", async () => {
+  const now = Date.now();
+  const summary = (path: string, name: string, at: number) => ({
+    path,
+    id: name,
+    name,
+    firstMessage: "",
+    messageCount: 2,
+    created: now - at,
+    modified: now - at,
+  });
+  useBackend(
+    fakeBackend({
+      sessions: [],
+      workspaceSessions: {
+        "/Users/pip/code/pipi": [summary("/sessions/a.jsonl", "Session A", 60_000)],
+        "/Users/pip/code/nsh": [summary("/sessions/b.jsonl", "Session B", 30_000)],
+        "/Users/pip/code/pi-docs": [summary("/sessions/c.jsonl", "Session C", 10_000)],
+      },
+      distinctHistories: true,
+      startDelay: 120,
+    }),
+  );
+  await boot();
+  await openSession("/sessions/a.jsonl", "/Users/pip/code/pipi");
+
+  const observedAfterC: string[] = [];
+  let watching = false;
+  effect(() => {
+    const first = transcriptRows()[0];
+    if (watching && first?.kind === "user") observedAfterC.push(first.text);
+  });
+
+  const goingB = openSession("/sessions/b.jsonl", "/Users/pip/code/nsh");
+  watching = true;
+  const goingC = openSession("/sessions/c.jsonl", "/Users/pip/code/pi-docs");
+  await Promise.all([goingB, goingC]);
+  watching = false;
+
+  expect(sessionState()?.sessionFile).toBe("/sessions/c.jsonl");
+  expect(observedAfterC.includes("Session B")).toBe(false);
+  expect(observedAfterC.at(-1)).toBe("Session C");
+});
+
+test("cold switch into a long saved session settles off-stage at bottom without exposing top-of-list frames", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.distinct": "1",
+      "harness.long": "1",
+      "harness.startDelay": "200",
+    },
+  });
+  await app.waitFor("text:What are we building?");
+  await app.press(row(REFACTOR));
+  await app.waitFor("label:Conversation");
+  await app.waitUntil(() => app.shows("text:Part 24 of the plan"));
+  expect(app.shows("label:Scroll to bottom")).toBe(false);
+});

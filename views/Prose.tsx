@@ -39,7 +39,7 @@ import {
   type RowVeil,
   type VeilChunk,
 } from "../lib/veil";
-import { openLocalFile, workspacePath } from "../store/app";
+import { isHydratingTranscript, openLocalFile, workspacePath } from "../store/app";
 import type { PipRowSlot } from "../pi/turns";
 import type { MessageVersion } from "../pi/protocol";
 import { backend } from "../store/backend";
@@ -835,9 +835,33 @@ interface PipBubbleEntry {
   rows: PipBubbleRow[];
 }
 
-const pipBubbleEntries = new Map<string, PipBubbleEntry>();
+const pipBubbleByConversation = new Map<number, Map<string, PipBubbleEntry>>();
+const proseByConversation = new Map<number, Map<string, ProseEntry>>();
+let activeProseConversation = 0;
 
-const proseEntries = new Map<string, ProseEntry>();
+function activePipBubbleEntries(): Map<string, PipBubbleEntry> {
+  let map = pipBubbleByConversation.get(activeProseConversation);
+  if (!map) pipBubbleByConversation.set(activeProseConversation, (map = new Map()));
+  return map;
+}
+
+function activeProseEntries(): Map<string, ProseEntry> {
+  let map = proseByConversation.get(activeProseConversation);
+  if (!map) proseByConversation.set(activeProseConversation, (map = new Map()));
+  return map;
+}
+
+/** Switches the active row-scoped prose/bubble cache bucket without discarding Keep-Alive conversations. */
+export function switchProseConversation(key: number) {
+  activeProseConversation = key;
+  veilUntil = 0;
+}
+
+/** Evicts a conversation's cached prose/bubble rows once its Keep-Alive surface is evicted. */
+export function evictProseConversation(key: number) {
+  proseByConversation.delete(key);
+  pipBubbleByConversation.delete(key);
+}
 
 interface SettledMarkdownParse {
   blocks: TextViewBlock[];
@@ -889,10 +913,10 @@ function parseSettledMarkdown(source: string): SettledMarkdownParse {
   return entry;
 }
 
-/** Clears row-scoped cached blocks, pacers and veils when switching sessions; the pure settled-Markdown parse cache intentionally survives. */
+/** Clears all row-scoped cached blocks, pacers and veils; the pure settled-Markdown parse cache intentionally survives. */
 export function clearProseState() {
-  proseEntries.clear();
-  pipBubbleEntries.clear();
+  proseByConversation.clear();
+  pipBubbleByConversation.clear();
   clearPacers();
   clearVeils();
   veilUntil = 0;
@@ -981,6 +1005,10 @@ function advanceDocVeil(
     veil.seenBlocks = Math.max(veil.seenBlocks, blocks.length);
     return new Map();
   }
+  if (isHydratingTranscript()) {
+    veil.seeding = true;
+    for (const el of veil.elems.values()) el.chunks.length = 0;
+  }
   const now = Date.now();
   if (!veil.initialized) {
     beginVeilPass(veil, measureDocChars(blocks), streaming);
@@ -1053,6 +1081,7 @@ const EMPTY_CHUNKS: ReadonlyMap<string, VeilChunk[]> = new Map();
  * cached per transcript row id so unchanged bubbles keep exact object identity.
  */
 export function pipBubbleRows(row: { id: string; text: string; pip?: PipRowSlot; versions?: MessageVersion[] }): PipBubbleRow[] {
+  const pipBubbleEntries = activePipBubbleEntries();
   const pipKey = `${pipSlotKey(row.pip)}:${row.versions?.length ?? 0}`;
   const before = pipBubbleEntries.get(row.id);
   if (before && before.text === row.text && before.pipKey === pipKey) {
@@ -1099,13 +1128,15 @@ export function pipBubbleRows(row: { id: string; text: string; pip?: PipRowSlot;
     };
   });
 
-  pipBubbleEntries.set(row.id, { text: row.text, pipKey, rows });
+  activePipBubbleEntries().set(row.id, { text: row.text, pipKey, rows });
   return rows;
 }
 
 export function proseRows(row: { id: string; text: string; streaming: boolean; pip?: PipRowSlot }): ProseRow[] {
+  const proseEntries = activeProseEntries();
   const reduced = reduceMotion();
-  const text = pacedStreamText(row.id, row.text, row.streaming, reduced);
+  const hydrating = isHydratingTranscript();
+  const text = pacedStreamText(row.id, row.text, row.streaming, reduced, hydrating);
   const pipKey = pipSlotKey(row.pip);
   const before = proseEntries.get(row.id);
   if (before && before.text === text && before.streaming === row.streaming && before.reduced === reduced && before.pipKey === pipKey) {

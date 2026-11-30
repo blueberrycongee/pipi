@@ -8,6 +8,7 @@ import {
   normalizeMcpToolName,
   type MediaItem,
 } from "../lib/media";
+import { extractCreatedPersona, isPersonaCreateTool, type CreatedPersonaCard } from "../lib/persona-card";
 import type { IconName } from "../ui/Icon";
 import type { Row, ToolRow } from "./transcript";
 
@@ -128,18 +129,18 @@ export interface UserSmsSlot {
 
 export type DisplayUserRow = Extract<Row, { kind: "user" }> & { sms?: UserSmsSlot };
 
-export interface PipFooterRow {
-  kind: "pip-footer";
-  id: string;
-  text: string;
-  pip?: PipRowSlot;
-}
-
 export interface MediaDisplayRow {
   kind: "media";
   id: string;
   title?: string;
   items: MediaItem[];
+  pip?: PipRowSlot;
+}
+
+export interface PersonaCardDisplayRow {
+  kind: "persona-card";
+  id: string;
+  card: CreatedPersonaCard;
   pip?: PipRowSlot;
 }
 
@@ -153,14 +154,14 @@ export interface DeliveryGroupRow {
 export type DisplayTextRow = Extract<Row, { kind: "text" }> & { pip?: PipRowSlot };
 
 export type DisplayRow =
-  | Exclude<Row, ToolRow | { kind: "media" | "text" | "user" }>
+  | Exclude<Row, ToolRow | { kind: "media" | "text" | "user" | "persona-card" }>
   | DisplayUserRow
   | DisplayTextRow
   | ActivityRow
   | TurnHeaderRow
   | MediaDisplayRow
-  | DeliveryGroupRow
-  | PipFooterRow;
+  | PersonaCardDisplayRow
+  | DeliveryGroupRow;
 
 // ── Tool Classification & Copywriting ────────────────────────────────────────
 
@@ -202,6 +203,9 @@ const isUnnamedCall = (step: ProcessStep) => {
 /** Normalizes tool names across Pi, Claude Code, Codex, Devin, OpenCode, Cursor, Gemini & ACP servers. */
 export function classifyTool(rawName: string): { category: ToolCategory; subkind?: "find" | "fetch"; icon: IconName } {
   const lower = normalizeMcpToolName(rawName);
+  if (isPersonaCreateTool(rawName)) {
+    return { category: "present", icon: "sparkle" };
+  }
   if (isPresentFilesTool(rawName)) {
     return { category: "present", icon: "image" };
   }
@@ -941,9 +945,9 @@ export function describePipActiveStep(step: NonNullable<TurnHeaderRow["activeSte
 
 // ── Projection ───────────────────────────────────────────────────────────────
 
-type TurnRow = Extract<Row, { kind: "thinking" | "text" | "media" }> | ToolRow;
+type TurnRow = Extract<Row, { kind: "thinking" | "text" | "media" | "persona-card" }> | ToolRow;
 
-const isTurnRow = (row: Row): row is TurnRow => row.kind === "thinking" || row.kind === "tool" || row.kind === "text" || row.kind === "media";
+const isTurnRow = (row: Row): row is TurnRow => row.kind === "thinking" || row.kind === "tool" || row.kind === "text" || row.kind === "media" || row.kind === "persona-card";
 
 function activityOf(steps: ProcessStep[]): ActivityRow {
   const tools = steps.filter((step): step is ToolRow => step.kind === "tool");
@@ -1099,6 +1103,8 @@ export function buildDisplayRows(
     const directMedia: MediaDisplayRow[] = [];
     const toolPresentedMedia: MediaDisplayRow[] = [];
     const autoMedia: MediaDisplayRow[] = [];
+    const directPersonaCards: PersonaCardDisplayRow[] = [];
+    const toolPersonaCards: PersonaCardDisplayRow[] = [];
     const turnTools: ToolRow[] = [];
     const turnSteps: ProcessStep[] = [];
     let steps: ProcessStep[] = [];
@@ -1130,6 +1136,10 @@ export function buildDisplayRows(
         }
         continue;
       }
+      if (cur.kind === "persona-card") {
+        directPersonaCards.push({ kind: "persona-card", id: cur.id, card: cur.card });
+        continue;
+      }
       if (cur.kind === "tool" || cur.kind === "thinking") {
         steps.push(cur);
         turnSteps.push(cur);
@@ -1137,6 +1147,8 @@ export function buildDisplayRows(
           turnTools.push(cur);
           if (cur.background && isToolActive(cur.status)) backgroundStep = cur;
           if (cur.status === "done") {
+            const personaCard = extractCreatedPersona(cur);
+            if (personaCard) toolPersonaCards.push({ kind: "persona-card", id: `persona:${cur.id}`, card: personaCard });
             const presented = cachedPresentedMedia(cur, context?.cwd, context?.home);
             if (presented && presented.items.length > 0) {
               toolPresentedMedia.push({
@@ -1193,6 +1205,13 @@ export function buildDisplayRows(
       });
       if (items.length > 0) surfacedMedia.push({ ...group, items });
     }
+    const surfacedPersonaCards: PersonaCardDisplayRow[] = [];
+    const seenPersonaEvents = new Set<string>();
+    for (const cardRow of [...directPersonaCards, ...toolPersonaCards]) {
+      if (seenPersonaEvents.has(cardRow.card.eventId)) continue;
+      seenPersonaEvents.add(cardRow.card.eventId);
+      surfacedPersonaCards.push(cardRow);
+    }
 
     const answered = answer.length > 0;
     const durationMs = tailClosed ? totalTurnMs : undefined;
@@ -1221,7 +1240,7 @@ export function buildDisplayRows(
       const hasDetails = remainingProcess.length > 0;
       // A turn with nothing to say takes no row: a run cut short before a word
       // was written leaves no hollow seat behind.
-      if (messages.length === 0 && surfacedMedia.length === 0) continue;
+      if (messages.length === 0 && surfacedMedia.length === 0 && surfacedPersonaCards.length === 0) continue;
 
       const summary = turnTools.length > 0 ? describeToolsSummary(turnTools, lang) : undefined;
       const turnMeta: PipTurnMeta = {
@@ -1247,24 +1266,16 @@ export function buildDisplayRows(
       for (const media of surfacedMedia) {
         out.push({ ...media, pip: claimSlot() });
       }
+      for (const card of surfacedPersonaCards) {
+        out.push({ ...card, pip: claimSlot() });
+      }
       // Anchor Pip's bottom-left avatar + bubble tail on the last text/media bubble of this turn.
-      let tailPlaced = false;
       for (let k = out.length - 1; k >= contentStart; k--) {
         const item = out[k];
-        if (item.kind === "text" || item.kind === "media") {
+        if (item.kind === "text" || item.kind === "media" || item.kind === "persona-card") {
           item.pip = { ...item.pip, tail: true };
-          tailPlaced = true;
           break;
         }
-      }
-
-      if (!running && copyText) {
-        out.push({
-          kind: "pip-footer",
-          id: `pipfoot:${first.id}`,
-          text: copyText,
-          pip: { lead: false, tail: !tailPlaced, indent: true, fullText: copyText, meta: turnMeta },
-        });
       }
 
       if (hasDetails && (open || folds.keepMounted?.(id))) {
@@ -1306,7 +1317,7 @@ export function buildDisplayRows(
       out.push(...process);
       if (processOf) for (const row of process) processOf.set(row.id, id);
     }
-    out.push(...answer, ...surfacedMedia);
+    out.push(...answer, ...surfacedMedia, ...surfacedPersonaCards);
   }
   // In Pip SMS mode, tag consecutive user bubbles with cluster boundaries and
   // show a quiet delivery/read receipt under the trailing user message before Pip replies.
@@ -1413,9 +1424,7 @@ function sameRow(a: DisplayRow, b: DisplayRow): boolean {
       a.items.every((item, at) => sameMediaItem(item, b.items[at]))
     );
   }
-  if (a.kind === "pip-footer" && b.kind === "pip-footer") {
-    return a.text === b.text && samePipSlot(a.pip, b.pip);
-  }
+  if (a.kind === "persona-card" && b.kind === "persona-card") return a.card === b.card && samePipSlot(a.pip, b.pip);
   if (a.kind === "delivery" && b.kind === "delivery") return sameDelivery(a, b);
   if (a.kind === "delivery-group" && b.kind === "delivery-group") {
     return a.items.length === b.items.length && a.items.every((item, at) => sameDelivery(item, b.items[at]));
@@ -1450,11 +1459,11 @@ export function displayRowIds(rows: readonly Row[]): string[] {
     ids.push(row.id);
     if (!isTurnRow(row)) continue;
     ids.push(`turn:${row.id}`);
-    ids.push(`pipfoot:${row.id}`);
     if (row.kind === "text") ids.push(`${row.id}#actions`);
     else if (row.kind === "tool") {
       ids.push(`act:${row.id}`);
       ids.push(`media:${row.id}`);
+      ids.push(`persona:${row.id}`);
     } else ids.push(`act:${row.id}`);
   }
   return ids;

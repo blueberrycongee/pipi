@@ -1,18 +1,20 @@
-import { platform, Text, View } from "nsh";
-import type { JSX, MouseEvent, PressEvent } from "nsh";
+import { cleanup, createAnimatedValue, effect, platform, reduceMotion, signal, Text, untracked, View } from "nsh";
+import type { JSX, MouseEvent, PressEvent, ViewRef } from "nsh";
 import { tr } from "../lib/i18n";
 import type { DaemonSession } from "../pi/daemon";
 import { currentDaemonId, currentView, ensurePersonalAgent, isRunning, pendingSession, personaCoatOf, personalAgentIds, personalAgents } from "../store/app";
 import { openDaemonSessionTab } from "../store/tabs";
-import { splitTarget } from "../store/split";
+import { splitTarget, type SplitTarget } from "../store/split";
 import { IconButton } from "../ui/Button";
+import { EASING } from "../ui/motion";
+import { incomingPersonaIds, landingPersonaIds, registerPersonaBirthRow } from "../ui/persona-birth";
 import { uiHeight, uiScale, uiType } from "../ui/typography";
 import { FOCUS_RING, HOVER_REVEAL, PRESS } from "../ui/styles";
 import { tip } from "../ui/Tip";
-import { Presence, keepLast } from "../ui/Reveal";
+import { Presence, Reveal, keepLast } from "../ui/Reveal";
 import { PersonaAvatar } from "./PersonaAvatar";
 import { openPersonaCreate } from "./PersonaCreateDialog";
-import { armMouseDrag, clearRowDragPress, DropRow, endMouseDrag, registerDropList } from "./sidebar-drag";
+import { armMouseDrag, clearRowDragPress, DropRow, endMouseDrag, registerDropList, type SplitDragInfo } from "./sidebar-drag";
 
 const isModPress = (e?: { modifiers?: { platform?: boolean; control?: boolean } }) =>
   Boolean(platform.os === "macos" ? e?.modifiers?.platform : e?.modifiers?.control);
@@ -27,6 +29,8 @@ type PersonaListEntry = {
   unreadCount?: number;
   avatar?: string;
   coat?: string;
+  cwd?: string;
+  agentId?: string;
 };
 
 /** The default Pip exists even before its daemon session has ever been started. */
@@ -54,6 +58,51 @@ async function openPersonalAgent(personaId: string, newTab: boolean) {
 // reading `many` or the item once would freeze the first single Pip row without its drag wrapper.
 function PersonaRowItem(props: { persona: () => PersonaListEntry; draggable: () => boolean; trailing?: () => JSX.Element }) {
   const persona = () => props.persona();
+  const birthIncoming = () => incomingPersonaIds().has(persona().personaId);
+  const birthLanding = () => landingPersonaIds().has(persona().personaId);
+  const initialIncoming = untracked(incomingPersonaIds).has(persona().personaId);
+  const birthOpen = signal(!initialIncoming);
+  const birthOpacity = createAnimatedValue(initialIncoming ? 0 : 1);
+  const avatarBirthScale = createAnimatedValue(1);
+  const birthSweepX = createAnimatedValue(-44);
+  const birthSweepOpacity = createAnimatedValue(0);
+  const rowNode = signal<ViewRef | undefined>(undefined);
+  effect(() => {
+    const node = rowNode();
+    if (!node) return;
+    const unregister = registerPersonaBirthRow(persona().personaId, node);
+    if (unregister) cleanup(unregister);
+  });
+  effect(() => {
+    if (birthIncoming() && !birthOpen()) {
+      requestAnimationFrame(() => {
+        if (birthIncoming()) birthOpen.set(true);
+      });
+    }
+    if (!birthIncoming() && !birthLanding()) birthOpacity.set(1);
+    if (birthLanding()) {
+      void birthOpacity.timing(1, { duration: reduceMotion() ? 0 : 140, easing: EASING.signature });
+      avatarBirthScale.set(0.86);
+      void avatarBirthScale.spring(1, { stiffness: 420, damping: 22, mass: 0.9 });
+      if (!reduceMotion()) {
+        birthSweepX.set(-44);
+        birthSweepOpacity.set(0);
+        void birthSweepX.timing(300, { duration: 420, easing: EASING.signature });
+        void birthSweepOpacity.keyframes(
+          [
+            { offset: 0, value: 0 },
+            { offset: 0.18, value: 0.85 },
+            { offset: 1, value: 0 },
+          ],
+          { duration: 420, easing: EASING.signature },
+        );
+      }
+    } else if (!birthIncoming()) {
+      avatarBirthScale.set(1);
+      birthSweepOpacity.set(0);
+      birthSweepX.set(-44);
+    }
+  });
   const open = () => {
     const id = persona().id;
     if (id === undefined) return false;
@@ -87,6 +136,25 @@ function PersonaRowItem(props: { persona: () => PersonaListEntry; draggable: () 
       : tr(`${badgeCount()} unread messages`, `${badgeCount()} 条未读消息`);
   const badgeSize = () => Math.max(15, Math.min(21, Math.round(18 * uiScale())));
   const title = () => persona().title || "Pip";
+  const splitInfo = (): SplitDragInfo => {
+    const current = persona();
+    const target: Extract<SplitTarget, { kind: "chat" }> = {
+      kind: "chat",
+      ref: current.file ?? (current.id ? `daemon:${current.id}` : `persona:${current.personaId}`),
+      ...(current.file ? { file: current.file } : {}),
+      ...(current.id ? { daemonId: current.id } : {}),
+      personaId: current.personaId,
+      ...(current.cwd ? { cwd: current.cwd } : {}),
+      ...(current.agentId ? { agentId: current.agentId } : {}),
+      title: title(),
+    };
+    return { target, title: title(), ...(current.agentId ? { agentId: current.agentId } : {}) };
+  };
+  const dragSpec = () => ({
+    list: props.draggable() ? "personas" : "__split__",
+    id: persona().personaId,
+    split: splitInfo(),
+  });
   const trailing = () => props.trailing?.();
   const openRow = (newTab: boolean) => {
     clearRowDragPress();
@@ -101,7 +169,7 @@ function PersonaRowItem(props: { persona: () => PersonaListEntry; draggable: () 
         accessibilityState={{ selected: selected() }}
         onPress={(e: PressEvent) => openRow(isModPress(e))}
         onPressDown={(e: PressEvent) => {
-          if (props.draggable() && !isModPress(e)) armMouseDrag({ list: "personas", id: persona().personaId }, e.pagePosition.y, e.pagePosition.x);
+          if (!isModPress(e)) armMouseDrag(dragSpec(), e.pagePosition.y, e.pagePosition.x);
         }}
         onPressUp={endMouseDrag}
         onMouseUp={(e: MouseEvent) => {
@@ -110,9 +178,9 @@ function PersonaRowItem(props: { persona: () => PersonaListEntry; draggable: () 
         tooltip={tip(tr(`${title()}, your personal agent`, `${title()}，你的私人助理`), undefined, "right")}
         class={`${uiHeight(32)} flex-row items-center gap-1.5 rounded-lg corner-squircle border-[0.5px] px-2.5 ${trailing() ? "pr-8" : ""} ${PRESS} ${FOCUS_RING} hover:bg-sidebar-accent active:bg-sidebar-accent ${
           selected() ? "border-hairline bg-card shadow-sidebar-row dark:shadow-sidebar-row-dark" : "border-transparent"
-        }`}
+        } ${birthLanding() ? "bg-brand-soft" : ""}`}
       >
-        <View class="size-5 shrink-0 items-center justify-center overflow-hidden rounded-full">
+        <View class="size-5 shrink-0 items-center justify-center overflow-hidden rounded-full" style={{ transform: [{ scale: avatarBirthScale }] }}>
           <PersonaAvatar avatar={() => persona().avatar} coat={() => personaCoatOf(persona())} size={16} mood={working() ? "work" : "idle"} still={!working()} />
         </View>
         <Text class={`min-w-0 flex-1 truncate ${uiType("base")} text-sidebar-foreground ${selected() ? "font-medium" : ""}`}>{title()}</Text>
@@ -129,10 +197,36 @@ function PersonaRowItem(props: { persona: () => PersonaListEntry; draggable: () 
       {trailing()}
     </View>
   );
+  const birthRow = (
+    <View class="relative flex-1">
+      <View ref={(node: ViewRef | undefined) => rowNode.set(node)} class="pointer-events-none absolute left-0 top-0 h-8 w-full opacity-0" />
+      <Reveal open={birthOpen()}>
+        <View class="flex-1" style={{ opacity: birthOpacity }}>
+          {row}
+        </View>
+      </Reveal>
+      <If when={birthLanding()}>
+        <View class="pointer-events-none absolute inset-0 overflow-hidden rounded-lg">
+          <View
+            testID="persona-birth-sweep"
+            class="absolute inset-y-1 w-10 rounded-full bg-brand/10"
+            style={{ transform: [{ translateX: birthSweepX }], opacity: birthSweepOpacity }}
+          />
+        </View>
+      </If>
+    </View>
+  );
   return (
-    <If when={props.draggable()} else={row}>
-      <DropRow list="personas" id={persona().personaId}>
-        {row}
+    <If
+      when={props.draggable()}
+      else={
+        <DropRow list="__split__" id={persona().personaId} split={splitInfo}>
+          {birthRow}
+        </DropRow>
+      }
+    >
+      <DropRow list="personas" id={persona().personaId} split={splitInfo}>
+        {birthRow}
       </DropRow>
     </If>
   );

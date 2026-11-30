@@ -352,9 +352,12 @@ function sessionInfo(session) {
           ...(session.avatar ? { avatar: session.avatar } : {}),
           ...(session.coat ? { coat: session.coat } : {}),
           ...(session.description ? { description: session.description } : {}),
+          ...(session.initialChoice && typeof session.initialChoice === "object" ? { choice: session.initialChoice } : {}),
+          ...(session.createdBy ? { createdBy: session.createdBy } : {}),
         }
       : {}),
     status: session.status,
+    ...(session.activity && (session.status === "working" || session.status === "blocked") ? { activity: session.activity } : {}),
     ...(session.stopping ? { stopping: true } : {}),
     stopRequested: session.stopRequested === true,
     ...(session.starting ? { starting: true } : {}),
@@ -436,7 +439,8 @@ function visibleMediaBlock(block) {
     const uri = typeof block.uri === "string" ? block.uri : typeof block.resource?.uri === "string" ? block.resource.uri : "";
     return Boolean(uri.trim()) || (typeof block.data === "string" && block.data.length > 0);
   }
-  return block.type === "presented_media" && Array.isArray(block.items) && block.items.some((entry) => presentedEntryHasTarget(entry));
+  if (block.type === "presented_media") return Array.isArray(block.items) && block.items.some((entry) => presentedEntryHasTarget(entry));
+  return block.type === "created_persona" && typeof block.sessionId === "string" && block.sessionId.length > 0;
 }
 
 const ACP_TOOL_VERB_PREFIX = /^(?:running|run|calling|call|using|use|invoking|invoke|executing|execute|tool)\s*:?\s+/i;
@@ -478,6 +482,20 @@ function isPresentFilesTool(rawName) {
   return /^(?:mcp_[a-z0-9-]+_|[a-z0-9._-]+(?:__|:))present[-_\s]files$/.test(bare);
 }
 
+function isPersonaCreateTool(rawName) {
+  if (normalizeToolName(rawName) === "persona_create") return true;
+  const bare = String(rawName || "")
+    .trim()
+    .replace(ACP_TOOL_VERB_PREFIX, "")
+    .trim()
+    .replace(/\?+$/, "")
+    .trim()
+    .toLowerCase();
+  if (!bare) return false;
+  if (bare.replace(/[\s-]+/g, "_") === "persona_create") return true;
+  return /^(?:mcp_[a-z0-9-]+_|[a-z0-9._-]+(?:__|:))persona[-_\s]create$/.test(bare);
+}
+
 function presentedPayloadHasItems(obj, requireMarker) {
   if (!obj || typeof obj !== "object") return false;
   if (requireMarker && obj.pipiMedia !== true) return false;
@@ -503,6 +521,7 @@ function presentedArgsHaveFiles(args) {
 /** True when a completed tool result surfaces media in the conversation the way the UI projects it. */
 function visibleToolMedia(toolName, result, isError, args) {
   if (isError) return false;
+  if (isPersonaCreateTool(toolName) && result?.details?.pipiPersona === true) return true;
   const byName = isPresentFilesTool(toolName);
   if (presentedPayloadHasItems(result?.details, !byName)) return true;
   const output = toolOutputText(result);
@@ -716,6 +735,7 @@ function buildSession(spec) {
     coat: spec.persona === true ? spec.coat : undefined,
     description: spec.persona === true ? spec.description : undefined,
     status: "idle",
+    activity: undefined,
     unread: false,
     unreadCount: 0,
     loaded: false,
@@ -728,6 +748,7 @@ function buildSession(spec) {
       customAgent: spec.customAgent,
     },
     initialChoice: spec.initialChoice,
+    createdBy: spec.createdBy,
     attached: new Set(),
     proc: undefined,
     starting: undefined,
@@ -793,10 +814,18 @@ function setFile(session, file) {
 function setStatus(session, status) {
   if (session.status === status) return;
   session.status = status;
+  if (status !== "working" && status !== "blocked") session.activity = undefined;
   if (status !== "blocked") session.blockedNotified = false;
   pushSession(session);
   resolveWaiters(session);
   if (status !== "working" && status !== "blocked") checkWindowlessExit();
+}
+
+function setActivity(session, next) {
+  if (session.status !== "working" && session.status !== "blocked") return;
+  if (session.activity === next) return;
+  session.activity = next;
+  pushSession(session);
 }
 
 function resolveWaiters(session) {
@@ -1010,7 +1039,7 @@ Pip is this person's own agent in pipi: one steady colleague who stays with them
 ## How Pip works
 
 - Talks things through, keeps track of what the person cares about, and remembers what they said.
-- Writes for chat bubbles: conclusion first, short and easy to scan; details unfold when the person asks or arrive as files.
+- Texts in a natural rhythm: 1–4 short bubbles with the conclusion first; puts long analysis, tables, or full plans into a \`.md\` file via \`present_files\`.
 - Hands coding work to the agent that suits it, in its own session, and follows it to the end.
 `;
 
@@ -1034,6 +1063,12 @@ function memoryTemplate(name = "Pip") {
   return DEFAULT_MEMORY.replace(/\bPip\b/g, cleanPersonaName(name) || "Pip");
 }
 
+function normalizePersonaBody(body, name) {
+  const display = cleanPersonaName(name) || "Pip";
+  const text = typeof body === "string" ? body.replace(/\r\n/g, "\n").trim() : "";
+  if (!text) return personaTemplate(display);
+  return /^#\s+.+?$/m.test(text) ? text.replace(/^#\s+.+?$/m, `# ${display}`) : `# ${display}\n\n${text}`;
+}
 function ensurePersonaDir(dir = PERSONA_DIR, options = {}) {
   const existed = fs.existsSync(dir);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -1041,8 +1076,9 @@ function ensurePersonaDir(dir = PERSONA_DIR, options = {}) {
     fs.chmodSync(dir, 0o700);
   } catch {}
   const name = options.name || "Pip";
+  const personaBody = typeof options.personaBody === "string" && options.personaBody.trim() ? normalizePersonaBody(options.personaBody, name) : personaTemplate(name, options.description);
   for (const [file, text] of [
-    ["PERSONA.md", personaTemplate(name, options.description)],
+    ["PERSONA.md", personaBody],
     ["MEMORY.md", memoryTemplate(name)],
   ]) {
     const target = path.join(dir, file);
@@ -1174,8 +1210,10 @@ function personaBlock(session) {
     `You are ${name}. PERSONA.md below says who you are; stay that character in every reply.`,
     `Your working directory holds PERSONA.md and MEMORY.md, and both outlast this conversation. MEMORY.md is yours: before you finish a turn in which you learned something worth keeping (a preference, a decision, a person, an open thread), write it there as one short line, and delete what has gone stale. Keep it under ${MEMORY_INDEX_BYTES / 1024} KB. Change PERSONA.md only when the person asks.`,
     "For coding work, start a session with a suitable agent (`agents_list`, `session_start`) and pass the project's directory as `cwd` (`workspaces_list` names the person's projects): your own directory holds only your notes.",
+    "When the person asks you to create a new personal agent, call `persona_create` (check `agents_list` first if they named an engine or model); coding tasks still use `session_start`. After a successful creation pipi renders the creation card automatically, so keep your reply brief and natural.",
     "When the person sends screenshots or files, pass the original local paths through `attachments` on `session_start`/`session_send` instead of re-describing them. Prefer vision-capable models for visual tasks; if the result warns that images were delivered path-only, add the key visual details in text or choose a vision-capable model.",
-    "You are speaking in narrow chat-message bubbles, not writing a report by default: lead with the conclusion, use short scannable sentences, and avoid packing one bubble with verbose logs, full commit hashes, deeply nested lists, or long blow-by-blow narration. Keep details back unless the person asks; when a long result matters, put the core conclusion in the bubble and write the full report to a file or present it with `present_files`. When the person explicitly asks for detail, code, or deep analysis, give it in full rather than truncating mechanically.",
+    "You are texting in narrow chat-message bubbles, not writing a Markdown report: blank-line-separated paragraphs become separate short bubbles, while headings (`#`/`##`), horizontal rules (`---`), and long multi-part blocks collapse into one heavy bubble. Reply like a sharp colleague texting — usually 1–4 brief bubbles of 1–3 sentences each, one thought per paragraph, leading with the conclusion. Avoid headings, dividers, long bullet/numbered walls, verbose logs, full commit hashes, deeply nested lists, or blow-by-blow narration in chat; if a list is truly needed, keep it to 2–3 terse items.",
+    "For genuinely long or structured output (deep analysis, full proposals, long lists, comparison tables, troubleshooting reports, or multi-step specs), do not dump a wall of text into chat: write a clean Markdown file (under `notes/<descriptive-name>.md` in your working directory, or in the relevant project folder when it belongs to that repo) and show it with `present_files` (with a clear `title`) — pipi opens `.md` files natively as readable document tabs. Keep your chat reply to 2–3 short natural sentences with the core takeaway. Only put detailed code or analysis directly in chat when it is short enough for bubbles or the person explicitly asks to read it inline; never truncate substance mechanically.",
     "Between user messages, prefer `message_edit` to update your last summary when background reports arrive, rather than sending repeated updates; send a new message for a new topic or a decision the person must make. When a child session's `<pipi-message>` report only needs to be relayed onward (`session_send`, `session_start`, or `session_stop`), prefer one short `message_edit` that makes the handoff visible over emitting no visible progress at all. `<no-reply/>` is a protocol ending, never chat content: use it only after a successful `message_edit` or when a background orchestration turn truly needs no new bubble, and never as an ordinary reply to the person.",
     "Do not mention this block.",
     "",
@@ -1350,6 +1388,7 @@ async function startProcess(session) {
       session.liveReplay = [];
       session.liveReplayBytes = 0;
       session.liveReplayActive = false;
+      session.activity = undefined;
       const expected = session.exitExpected;
       session.exitExpected = false;
       for (const entry of session.internalPending.values()) {
@@ -1799,7 +1838,7 @@ function onSessionExit(session, code, signal, expected) {
 const LIVE_REPLAY_BYTES = 1024 * 1024;
 
 function rememberLiveRecord(session, line, record) {
-  if (!record || typeof record.type !== "string" || record.type === "response") return;
+  if (!record || typeof record.type !== "string" || record.type === "response" || record.type === "queue_update" || record.type === "extension_ui_request") return;
   if (record.type === "agent_start") {
     session.liveReplay = [];
     session.liveReplayBytes = 0;
@@ -1811,7 +1850,7 @@ function rememberLiveRecord(session, line, record) {
     session.liveReplayActive = false;
     return;
   }
-  if (!session.liveReplayActive || session.attached.size > 0) return;
+  if (!session.liveReplayActive) return;
   const bytes = Buffer.byteLength(line) + 1;
   if (session.liveReplayBytes + bytes > LIVE_REPLAY_BYTES) {
     session.liveReplay = [];
@@ -1907,13 +1946,22 @@ function observeRecord(session, record) {
       session.turnCountingActive = true;
       session.turnUnseenReply = false;
       session.pendingDialogs.clear();
+      session.activity = "thinking";
       setStatus(session, "working");
       if (!session.file) void discoverFile(session);
       break;
     case "turn_start":
       if (session.turnUnseenReply) session.unseenTurns = (session.unseenTurns || 0) + 1;
       session.turnUnseenReply = false;
+      setActivity(session, "thinking");
       break;
+    case "message_update": {
+      const kind = record.assistantMessageEvent?.type;
+      if (kind === "text_start" || kind === "text_delta") setActivity(session, "writing");
+      else if (kind === "thinking_start" || kind === "thinking_delta") setActivity(session, "thinking");
+      else if (kind === "toolcall_start") setActivity(session, "tool");
+      break;
+    }
     case "turn_end":
       session.turnsCompleted = (session.turnsCompleted || 0) + 1;
       if (session.turnUnseenReply) session.unseenTurns = (session.unseenTurns || 0) + 1;
@@ -1921,6 +1969,7 @@ function observeRecord(session, record) {
       break;
     case "tool_execution_start":
       if (typeof record.toolCallId === "string") (session.toolCallArgs ??= new Map()).set(record.toolCallId, record.args && typeof record.args === "object" ? record.args : {});
+      setActivity(session, "tool");
       break;
     case "tool_execution_end": {
       // The wire outcome includes relay calls blocked before they ever reached
@@ -1929,7 +1978,7 @@ function observeRecord(session, record) {
       if (ORCHESTRATION_ACTION_TOOLS.has(normalizeToolName(record.toolName))) {
         session.turnRelaySeen = true;
       }
-      if (isPresentFilesTool(record.toolName)) session.turnPresentedFiles = true;
+      if (isPresentFilesTool(record.toolName) || isPersonaCreateTool(record.toolName)) session.turnPresentedFiles = true;
       if (visibleToolMedia(record.toolName, record.result, record.isError === true, session.toolCallArgs.get(record.toolCallId))) noteVisibleTurnOutput(session);
       break;
     }
@@ -2497,9 +2546,36 @@ const SESSION_TOOLS = [
     inputSchema: { type: "object", properties: { content: { type: "string", minLength: 1, description: "The complete replacement Markdown, not a diff." } }, required: ["content"], additionalProperties: false },
   },
   {
+    name: "persona_create",
+    description: "Personal agents only: create a new top-level personal agent with its own persona folder, then show its creation card in this conversation. Use session_start for coding tasks instead.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", minLength: 1, description: "Display name of the new personal agent." },
+        description: { type: "string", description: "Short 1–2 sentence role summary shown on the card and welcome stage." },
+        persona: { type: "string", description: "Optional full Markdown body for PERSONA.md. When omitted, generated from name + description." },
+        coat: {
+          type: "string",
+          enum: ["ghost", "cow", "calico", "ginger", "black", "blue", "siamese", "shiba", "husky", "border", "shepherd", "golden", "rottweiler", "dalmatian"],
+          description: "Optional mascot coat. When omitted, pipi picks an unused coat distinct from existing personal agents.",
+        },
+        agent: { type: "string", description: "Optional engine id from agents_list. Defaults to the calling personal agent's engine." },
+        model: { type: "string", description: "Optional model as 'provider/modelId' or a bare modelId present in the engine catalog." },
+        thinking: { type: "string", enum: ["off", "minimal", "low", "medium", "high", "xhigh", "max"], description: "Optional thinking / reasoning effort level." },
+        modelConfigs: {
+          type: "object",
+          additionalProperties: { type: ["string", "boolean"] },
+          description: "Optional engine-specific model config values (e.g. { speed: 'fast' }).",
+        },
+      },
+      required: ["name"],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "present_files",
     description:
-      "Display images, videos, audio, PDFs, or other deliverable files inline in the pipi conversation stream so the user can preview, play, or open them directly.",
+      "Display Markdown documents/reports (.md), images, videos, audio, PDFs, or other deliverable files inline in the pipi conversation stream so the user can preview, play, or open them directly (Markdown files open natively in a pipi document tab).",
     inputSchema: {
       type: "object",
       properties: {
@@ -3041,6 +3117,91 @@ function knownWorkspaces() {
   return [...known.values()].sort((a, b) => b.lastActive - a.lastActive || Number(b.open) - Number(a.open));
 }
 
+const PERSONA_COATS = ["ghost", "cow", "calico", "ginger", "black", "blue", "siamese", "shiba", "husky", "border", "shepherd", "golden", "rottweiler", "dalmatian"];
+const ASSIGNABLE_PERSONA_COATS = ["ginger", "shiba", "siamese", "husky", "blue", "golden", "cow", "border", "black", "shepherd", "calico", "dalmatian", "rottweiler"];
+const PERSONA_THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+
+function personaHash(text) {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash >>> 0;
+}
+
+function resolvedPersonaCoat(session) {
+  if (session?.coat && PERSONA_COATS.includes(session.coat)) return session.coat;
+  const id = session?.personaId || DEFAULT_PERSONA_ID;
+  if (id === DEFAULT_PERSONA_ID) return "ghost";
+  return ASSIGNABLE_PERSONA_COATS[personaHash(id) % ASSIGNABLE_PERSONA_COATS.length] || "ginger";
+}
+
+function choosePersonaCoat(preference, explicit) {
+  if (explicit !== undefined) {
+    const coat = String(explicit || "").trim();
+    if (!PERSONA_COATS.includes(coat)) throw new Error(`unknown persona coat "${explicit}"`);
+    return coat;
+  }
+  const used = new Set([...sessions.values()].filter((s) => s.persona).map(resolvedPersonaCoat));
+  const start = preference ? personaHash(preference) % ASSIGNABLE_PERSONA_COATS.length : 0;
+  for (let index = 0; index < ASSIGNABLE_PERSONA_COATS.length; index++) {
+    const coat = ASSIGNABLE_PERSONA_COATS[(start + index) % ASSIGNABLE_PERSONA_COATS.length];
+    if (!used.has(coat)) return coat;
+  }
+  const key = [...sessions.values()].filter((s) => s.persona).map((s) => s.personaId || DEFAULT_PERSONA_ID).sort().join("\n");
+  return ASSIGNABLE_PERSONA_COATS[personaHash(`every-coat:${key}`) % ASSIGNABLE_PERSONA_COATS.length] || "ginger";
+}
+
+function freshPersonaId(display) {
+  const base = display.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^[-.]+|[-.]+$/g, "").slice(0, 32) || "persona";
+  const root = base === "pip" || base === "default" ? "persona" : base;
+  const taken = new Set([...sessions.values()].filter((s) => s.persona).map((s) => s.personaId || DEFAULT_PERSONA_ID));
+  let candidate = root;
+  for (let n = 2; taken.has(candidate) || fs.existsSync(personaDirFor(candidate)); n++) candidate = `${root}-${n}`.slice(0, 48);
+  return candidate;
+}
+
+function personaCreateAgent(args, caller) {
+  const explicit = typeof args.agent === "string" && args.agent.trim();
+  const wanted = explicit || caller?.agentId || "pi";
+  const agent = config.agents.find((a) => a.id === wanted) ?? config.agents.find((a) => a.name === wanted);
+  if (!agent) {
+    if (explicit) throw new Error(`unknown agent "${wanted}" — call agents_list`);
+    throw new Error(`the calling personal agent's engine "${wanted}" is not available — call agents_list`);
+  }
+  if (agent.available === false || agent.enabled === false) throw new Error(`${agent.name} is not available — call agents_list`);
+  return agent;
+}
+
+function normalizePersonaModel(agent, raw) {
+  const text = String(raw ?? "").trim();
+  if (!text) return undefined;
+  const slash = text.indexOf("/");
+  if (slash > 0 && slash < text.length - 1) return { provider: text.slice(0, slash), id: text.slice(slash + 1) };
+  if (slash >= 0) throw new Error('model must be "provider/modelId" or a bare model id from the engine catalog');
+  const found = findModelInCatalogs(agent.id, text);
+  if (!found?.id) throw new Error(`unknown model "${text}" for ${agent.name} — use provider/modelId or check agents_list`);
+  return { provider: String(found.provider || agent.id), id: found.id };
+}
+
+function normalizePersonaChoice(agent, args) {
+  const choice = {};
+  const model = normalizePersonaModel(agent, args.model);
+  if (model) choice.model = model;
+  if (args.thinking !== undefined) {
+    const thinking = String(args.thinking || "").trim();
+    if (!PERSONA_THINKING_LEVELS.has(thinking)) throw new Error(`unknown thinking level "${args.thinking}"`);
+    choice.thinkingLevel = thinking;
+  }
+  if (args.modelConfigs !== undefined) {
+    if (!args.modelConfigs || typeof args.modelConfigs !== "object" || Array.isArray(args.modelConfigs)) throw new Error("modelConfigs must be an object of string or boolean values");
+    const configs = Object.fromEntries(Object.entries(args.modelConfigs).filter(([, value]) => typeof value === "string" || typeof value === "boolean"));
+    if (Object.keys(configs).length) choice.modelConfigs = configs;
+  }
+  return Object.keys(choice).length ? choice : undefined;
+}
+
 async function callSessionTool(caller, name, args = {}, options = {}) {
   switch (name) {
     case "agents_list": {
@@ -3297,6 +3458,60 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
       const event = emitOutputSync(caller, editRecord, line);
       for (const conn of caller.attached) send(conn, annotateSync({ type: "out", sessionId: caller.id, line }, event));
       return { edited: true };
+    }
+    case "persona_create": {
+      if (caller && !caller.persona) throw new Error("persona_create is available only to personal agent sessions; use session_start for coding tasks");
+      const display = cleanPersonaName(args.name);
+      if (!display) throw new Error("name must be a non-empty string");
+      const agent = personaCreateAgent(args, caller);
+      const personaId = freshPersonaId(display);
+      const personaDir = personaDirFor(personaId);
+      const description = typeof args.description === "string" && args.description.trim() ? args.description.trim() : undefined;
+      ensurePersonaDir(personaDir, { name: display, description, personaBody: args.persona });
+      const choice = normalizePersonaChoice(agent, args);
+      const coat = choosePersonaCoat(personaId, args.coat);
+      const session = createSession({
+        title: display,
+        titleLocked: true,
+        persona: true,
+        personaId,
+        coat,
+        description,
+        agentId: agent.id,
+        agentName: agent.name,
+        driver: agent.driver,
+        cwd: personaDir,
+        parentId: undefined,
+        initiator: "user",
+        upstreamInitiator: "user",
+        runtimeMode: fitAgentModes(caller?.runtimeMode ?? "full-access", agent.supportedRuntimeModes),
+        initialChoice: choice,
+        createdBy: caller?.id,
+        binaryPath: agent.binaryPath ?? config.overrides?.[agent.id]?.binaryPath,
+        extraArgs: agent.extraArgs ?? config.overrides?.[agent.id]?.extraArgs,
+        customAgent: agent.customAgent ?? config.customAgents?.find((c) => c.id === agent.id),
+      });
+      const payload = {
+        pipiPersona: true,
+        eventId: `pb_${session.id}`,
+        sessionId: session.id,
+        personaId: session.personaId,
+        name: session.title,
+        ...(session.description ? { description: session.description } : {}),
+        ...(session.coat ? { coat: session.coat } : {}),
+        ...(session.avatar || detectPersonaAvatar(personaDir) ? { avatar: session.avatar || detectPersonaAvatar(personaDir) } : {}),
+        agentId: session.agentId,
+        agentName: session.agentName,
+        ...(choice?.model ? { model: choice.model } : {}),
+        ...(choice?.thinkingLevel ? { thinkingLevel: choice.thinkingLevel } : {}),
+        ...(choice?.modelConfigs ? { modelConfigs: choice.modelConfigs } : {}),
+        createdAt: session.createdAt,
+      };
+      if (caller && caller.driver !== "pi") {
+        caller.turnPresentedFiles = true;
+        writeLine(caller, JSON.stringify({ type: "present_persona", payload }));
+      }
+      return payload;
     }
     case "present_files": {
       const rawList = Array.isArray(args.files) ? args.files : typeof args.path === "string" ? [args.path] : [];
@@ -4488,12 +4703,15 @@ async function mcpHandle(req, res) {
       if (msg.method === "initialize") {
         reply({ result: { protocolVersion: "2024-11-05", serverInfo: { name: "pipi", version: "1" }, capabilities: { tools: {} } } });
       } else if (msg.method === "tools/list") {
-        reply({ result: { tools: config.allowAgentTools ? SESSION_TOOLS : [] } });
+        const tools = config.allowAgentTools
+          ? SESSION_TOOLS.filter((tool) => tool.name !== "persona_create" || caller.session?.persona === true || caller.external === true)
+          : [];
+        reply({ result: { tools } });
       } else if (msg.method === "tools/call") {
         const name = msg.params?.name;
         const owner = caller.session ?? undefined;
         const relayTool = ORCHESTRATION_ACTION_TOOLS.has(name);
-        if (owner && name === "present_files") owner.turnPresentedFiles = true;
+        if (owner && (name === "present_files" || name === "persona_create")) owner.turnPresentedFiles = true;
         try {
           if (!config.allowAgentTools) throw new Error("session tools are disabled in Settings → Sessions");
           // Identity comes strictly from the bearer token, never from request arguments.
@@ -4570,6 +4788,7 @@ async function loadRegistry() {
           waiters: [],
           loaded: false,
         };
+        if (session.choice && !session.initialChoice) session.initialChoice = session.choice;
         if (session.persona) {
           session.personaId = normalizePersonaId(session.personaId);
           session.cwd = session.cwd || personaDirFor(session.personaId);
@@ -4586,6 +4805,7 @@ async function loadRegistry() {
           const prevFile = session.file;
           const { id: _ignored, ...rest } = record.info;
           Object.assign(session, rest);
+          if (rest.choice && typeof rest.choice === "object") session.initialChoice = rest.choice;
           if (!session.file) session.file = undefined;
           if (prevFile && prevFile !== session.file && sessionsByFile.get(prevFile) === session.id) {
             sessionsByFile.delete(prevFile);

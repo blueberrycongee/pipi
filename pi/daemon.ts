@@ -42,9 +42,15 @@ export interface DaemonSession {
   coat?: CoatId;
   /** The concise role or personality line written when the persona was created. */
   description?: string;
+  /** The engine/model/thinking choices the persona was created with (persona sessions only). */
+  choice?: { model?: { provider: string; id: string }; thinkingLevel?: ThinkingLevel; modelConfigs?: Record<string, string | boolean> };
+  /** The session that created this persona through `persona_create`, when one did. */
+  createdBy?: string;
   runtimeMode: RuntimeMode;
   worktree?: WorktreeInfo;
   status: "idle" | "working" | "blocked" | "failed" | "interrupted";
+  /** Coarse live activity phase while the session is working, so returning to a running chat starts on the right cue immediately. */
+  activity?: "thinking" | "tool" | "writing";
   /** A user stop is being gracefully enforced; pressing stop again must escalate to force. */
   stopping?: boolean;
   /** The last user stop is durable until new work starts: an exit belonging to it is never revived. */
@@ -77,7 +83,7 @@ export interface DaemonAttachSpec {
   binaryPath?: string;
   extraArgs?: string[];
   customAgent?: CustomAgentConfig;
-  initialChoice?: { model?: { provider: string; id: string }; thinkingLevel?: ThinkingLevel };
+  initialChoice?: { model?: { provider: string; id: string }; thinkingLevel?: ThinkingLevel; modelConfigs?: Record<string, string | boolean> };
   /** Inline surfaces can attach while hidden; omitted means the attach itself is a visible view. */
   viewing?: boolean;
 }

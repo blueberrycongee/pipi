@@ -6,6 +6,7 @@ import { thinkingText, tr } from "../lib/i18n";
 import { COAT_IDS, COATS } from "../mascot/geometry";
 import { Pip } from "../mascot/Pip";
 import { topBarHeight } from "../lib/layout";
+import type { DaemonSession } from "../pi/daemon";
 import type { SessionModelConfig } from "../pi/protocol";
 import {
   activeAgent,
@@ -65,7 +66,93 @@ function capsuleSurface(active: boolean) {
         : active
           ? "bg-popover/82 dark:bg-popover/78"
           : "bg-popover/66 dark:bg-popover/64";
-  return `rounded-full border-[0.5px] ${active ? "border-hairline-hover" : "border-hairline"} shadow-field transition-all duration-200 ease-out-quint motion-reduce:transition-none dark:shadow-field-dark ${tint}`;
+  return `rounded-full border-[0.5px] ${active ? "border-hairline-hover" : "border-hairline"} shadow-field transition-colors duration-200 ease-out-quint motion-reduce:transition-none dark:shadow-field-dark ${tint}`;
+}
+
+function runModel() {
+  return draftModel() ?? sessionState()?.model;
+}
+
+function modelKey() {
+  const model = runModel();
+  return model ? `${model.provider}/${model.id}` : "";
+}
+
+function engineMenuItems(): MenuItem[] {
+  return availableAgents()
+    .filter((agent) => agent.id === activeAgentId() || (agent.enabled !== false && agent.available))
+    .map((agent) => ({ label: agent.name, checked: agent.id === activeAgentId(), onSelect: () => void switchAgentHarness(agent.id) }));
+}
+
+function modelMenuItems(): MenuItem[] {
+  const agentName = activeAgent().name;
+  const current = modelKey();
+  return availableModels().map((model) => ({
+    label: dedupeModelLabel(model.name || model.id, agentName),
+    checked: `${model.provider}/${model.id}` === current,
+    onSelect: () => void chooseModel(model),
+  }));
+}
+
+function thinkingMenuItems(): MenuItem[] {
+  const level = draftThinkingLevel() ?? sessionState()?.thinkingLevel;
+  return thinkingLevels().map((option) => ({
+    label: thinkingText(option).label,
+    checked: option === level,
+    onSelect: () => void chooseThinkingLevel(option),
+  }));
+}
+
+function configChoices(config: SessionModelConfig) {
+  return config.type === "boolean"
+    ? [{ value: true, name: tr("On", "开启") }, { value: false, name: tr("Off", "关闭") }]
+    : (config.options ?? []);
+}
+
+function configMenuItems(config: SessionModelConfig): MenuItem[] {
+  return configChoices(config).map((choice) => ({
+    label: choice.name,
+    checked: choice.value === config.currentValue,
+    onSelect: () => void chooseModelConfig(config.id, choice.value),
+  }));
+}
+
+/**
+ * How the conversation runs — the engine, the model, how deep it thinks, and
+ * whatever model-adjacent selector that engine reports — as native submenus
+ * checked at the value in use. Shared between `PersonaHeader` and the empty
+ * persona welcome stage.
+ */
+export function personaRunMenuItems(): MenuItem[] {
+  return [
+    { label: tr("Engine", "引擎"), submenu: engineMenuItems() },
+    { label: tr("Model", "模型"), submenu: modelMenuItems() },
+    ...(thinkingLevels().length > 1 ? [{ label: tr("Thinking", "思考深度"), submenu: thinkingMenuItems() }] : []),
+    ...(sessionState()?.modelConfigs ?? []).map((config) => ({ label: config.name, submenu: configMenuItems(config) })),
+  ];
+}
+
+/** Compact summary of the active personal agent's engine, model, thinking depth, and model configs. */
+export function personaRunSummary(): string {
+  const agentName = activeAgent().name;
+  const parts = [agentName];
+  const model = runModel();
+  if (model && model.provider !== "unknown") {
+    parts.push(dedupeModelLabel(model.name || model.id, agentName));
+  }
+  const level = draftThinkingLevel() ?? sessionState()?.thinkingLevel;
+  if (thinkingLevels().length > 1 && level && level !== "off") {
+    parts.push(thinkingText(level).label);
+  }
+  for (const config of sessionState()?.modelConfigs ?? []) {
+    if (config.type === "boolean") {
+      if (config.currentValue) parts.push(config.name);
+    } else {
+      const choice = configChoices(config).find((item) => item.value === config.currentValue);
+      if (choice?.name) parts.push(choice.name);
+    }
+  }
+  return parts.join(" · ");
 }
 
 async function confirmDeletePersona(sessionId: string, title: string) {
@@ -90,7 +177,9 @@ async function confirmDeletePersona(sessionId: string, title: string) {
  * with the pointer, keyboard focus, or its own open menu without ever moving
  * the pill's geometry.
  */
-export function PersonaHeader(props: { reading?: boolean }) {
+type PersonaHeaderSession = Pick<DaemonSession, "id" | "title" | "cwd" | "persona" | "personaId" | "avatar" | "coat" | "description">;
+
+export function PersonaHeader(props: { reading?: boolean; persona?: () => PersonaHeaderSession | undefined; topInset?: number; runMenuItems?: () => MenuItem[]; showNewConversation?: boolean }) {
   const editing = signal(false);
   const name = signal("");
   const nameWidth = signal(0);
@@ -100,7 +189,7 @@ export function PersonaHeader(props: { reading?: boolean }) {
   const menuOpen = signal(false);
   const avatarOpen = signal(false);
   const hoverAmount = createAnimatedValue(0);
-  const persona = () => activePersonaSession();
+  const persona = () => props.persona?.() ?? activePersonaSession();
   const title = () => persona()?.title || "Pip";
 
   const driveHover = (on: boolean) => {
@@ -163,12 +252,13 @@ export function PersonaHeader(props: { reading?: boolean }) {
       { label: tr("Rename…", "重命名…"), onSelect: beginEdit },
       { label: tr("Change Avatar…", "更换头像…"), onSelect: () => avatarOpen.set(true) },
       { label: tr("Reset Avatar", "恢复默认头像"), disabled: !current.avatar, onSelect: () => void resetPersonalAgentAvatar(current.id) },
-      ...runMenuItems(),
+      { type: "separator" },
+      ...(props.runMenuItems?.() ?? personaRunMenuItems()),
       { type: "separator" },
       { label: tr("Open PERSONA.md", "打开 PERSONA.md"), onSelect: () => void openLocalFile(`${dir}/PERSONA.md`) },
       { label: tr("Open MEMORY.md", "打开 MEMORY.md"), onSelect: () => void openLocalFile(`${dir}/MEMORY.md`) },
       { type: "separator" },
-      { label: tr("New Conversation", "新建对话"), onSelect: () => void newPersonaConversation() },
+      ...(props.showNewConversation === false ? [] : [{ label: tr("New Conversation", "新建对话"), onSelect: () => void newPersonaConversation() }]),
       ...(deletable
         ? [
             { type: "separator" } as MenuItem,
@@ -221,52 +311,6 @@ export function PersonaHeader(props: { reading?: boolean }) {
     avatarOpen.set(false);
     if (current.coat || coat() !== next) void setPersonalAgentCoat(current.id, next);
   };
-  /**
-   * How the conversation runs — the engine, the model, how deep it thinks, and
-   * whatever model-adjacent selector that engine reports — lives on the
-   * identity. These were chips on the composer's toolbar; a personal agent's
-   * composer is now a message bar with no toolbar, so the avatar, the one
-   * thing on screen that already says who this conversation is with, is where
-   * they are chosen. Each one opens the platform's own menu, checked at the
-   * value in use.
-   */
-  const runModel = () => draftModel() ?? sessionState()?.model;
-  const modelKey = () => {
-    const model = runModel();
-    return model ? `${model.provider}/${model.id}` : "";
-  };
-  const engineMenuItems = (): MenuItem[] =>
-    availableAgents()
-      .filter((agent) => agent.id === activeAgentId() || (agent.enabled !== false && agent.available))
-      .map((agent) => ({ label: agent.name, checked: agent.id === activeAgentId(), onSelect: () => void switchAgentHarness(agent.id) }));
-  const modelMenuItems = (): MenuItem[] =>
-    availableModels().map((model) => ({
-      label: dedupeModelLabel(model.name || model.id, activeAgent().name),
-      checked: `${model.provider}/${model.id}` === modelKey(),
-      onSelect: () => void chooseModel(model),
-    }));
-  const thinkingMenuItems = (): MenuItem[] => {
-    const level = draftThinkingLevel() ?? sessionState()?.thinkingLevel;
-    return thinkingLevels().map((option) => ({ label: thinkingText(option).label, checked: option === level, onSelect: () => void chooseThinkingLevel(option) }));
-  };
-  const configChoices = (config: SessionModelConfig) =>
-    config.type === "boolean"
-      ? [{ value: true, name: tr("On", "开启") }, { value: false, name: tr("Off", "关闭") }]
-      : (config.options ?? []);
-  const configMenuItems = (config: SessionModelConfig): MenuItem[] =>
-    configChoices(config).map((choice) => ({
-      label: choice.name,
-      checked: choice.value === config.currentValue,
-      onSelect: () => void chooseModelConfig(config.id, choice.value),
-    }));
-  /** The run controls as the identity's own menu rows, each a submenu checked at the value in use. */
-  const runMenuItems = (): MenuItem[] => [
-    { type: "separator" },
-    { label: tr("Engine", "引擎"), submenu: engineMenuItems() },
-    { label: tr("Model", "模型"), submenu: modelMenuItems() },
-    ...(thinkingLevels().length > 1 ? [{ label: tr("Thinking", "思考深度"), submenu: thinkingMenuItems() }] : []),
-    ...(sessionState()?.modelConfigs ?? []).map((config) => ({ label: config.name, submenu: configMenuItems(config) })),
-  ];
   const capsuleLift = hoverAmount.interpolate({ inputRange: [0, 1], outputRange: [0, -0.75] });
   const avatarLift = hoverAmount.interpolate({ inputRange: [0, 1], outputRange: [0, -0.75] });
   const avatarScale = hoverAmount.interpolate({ inputRange: [0, 1], outputRange: [1, 1.04] });
@@ -277,7 +321,7 @@ export function PersonaHeader(props: { reading?: boolean }) {
       <View
         testID="persona-header"
         class="pointer-events-none absolute inset-x-0 z-20 items-center"
-        style={{ top: topBarHeight() + HEADER_TOP }}
+        style={{ top: (props.topInset ?? topBarHeight()) + HEADER_TOP }}
       >
         <View
           testID="persona-header-hitarea"

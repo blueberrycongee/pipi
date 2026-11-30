@@ -1,29 +1,65 @@
-import { Image, Text, View } from "nsh";
+import { context, Image, Text, untracked, View } from "nsh";
 import type { ViewRef } from "nsh";
 import type { ReplyPart } from "../lib/doc-wire";
 import { tr } from "../lib/i18n";
 import { Pip } from "../mascot/Pip";
+import { conversationKey } from "../store/app";
 import { IconButton } from "../ui/Button";
 import { locatePipReply, messageInteraction, removeSticker, type MessageSticker } from "../store/pip-interactions";
 import { HOVER_REVEAL } from "../ui/styles";
 import { uiType } from "../ui/typography";
 
-/** Bubble nodes by display-row id, for measuring the crisp foreground bubble of reply focus. */
+/** Identity and visibility of the enclosing Keep-Alive conversation surface. */
+export interface SurfaceScope {
+  key: number;
+  active: () => boolean;
+}
+const DEFAULT_SURFACE: SurfaceScope = { key: 0, active: () => true };
+export const SurfaceActiveContext = context<SurfaceScope>(DEFAULT_SURFACE);
+
+function scopedNodeKey(surfaceKey: number, id: string) {
+  return `${surfaceKey}:${id}`;
+}
+
+/** Bubble nodes by surface + display-row id, for measuring the crisp foreground bubble of reply focus. */
 const nodes = new Map<string, ViewRef>();
 
-export function registerPipMessageNode(id: string, node: ViewRef | undefined) {
+export function registerPipMessageNode(id: string, node: ViewRef | undefined, surfaceKey = 0) {
   if (!node) return;
-  nodes.set(id, node);
+  const key = scopedNodeKey(surfaceKey, id);
+  nodes.set(key, node);
   return () => {
-    if (nodes.get(id) === node) nodes.delete(id);
+    if (nodes.get(key) === node) nodes.delete(key);
   };
 }
 
-export function pipMessageNode(id: string): ViewRef | undefined {
-  return nodes.get(id);
+export function pipMessageNode(id: string, surfaceKey = untracked(conversationKey)): ViewRef | undefined {
+  return nodes.get(scopedNodeKey(surfaceKey, id)) ?? nodes.get(scopedNodeKey(0, id));
+}
+
+/**
+ * Menu-anchor nodes by surface + display-row id: what the tapback pill, the `...` menu,
+ * and right-clicks measure against. For a user message carrying images this is
+ * the text bubble alone, so a popover seats beside the bubble rather than
+ * above the pictures; `nodes` keeps the whole cluster for reply focus.
+ */
+const menuNodes = new Map<string, ViewRef>();
+
+export function registerPipMenuNode(id: string, node: ViewRef | undefined, surfaceKey = 0) {
+  if (!node) return;
+  const key = scopedNodeKey(surfaceKey, id);
+  menuNodes.set(key, node);
+  return () => {
+    if (menuNodes.get(key) === node) menuNodes.delete(key);
+  };
+}
+
+export function pipMenuNode(id: string, surfaceKey = untracked(conversationKey)): ViewRef | undefined {
+  return menuNodes.get(scopedNodeKey(surfaceKey, id)) ?? menuNodes.get(scopedNodeKey(0, id));
 }
 
 function StickerView(props: { scope: string; target: string; sticker: MessageSticker; index: number; side: "left" | "right" }) {
+  const surfaceActive = SurfaceActiveContext().active;
   const remove = () => removeSticker(props.scope, props.target, props.sticker.id);
   const outer = props.side === "right" ? "-left-11" : "-right-11";
   const outward = props.side === "right" ? -1 : 1;
@@ -31,7 +67,7 @@ function StickerView(props: { scope: string; target: string; sticker: MessageSti
   const offsetY = props.index % 2 === 0 ? 0 : -2;
   return (
     <View
-      testID="pip-message-sticker"
+      testID={surfaceActive() ? "pip-message-sticker" : undefined}
       role="button"
       accessibilityLabel={tr("Remove sticker", "移除贴纸")}
       onPress={remove}
@@ -58,16 +94,17 @@ function StickerView(props: { scope: string; target: string; sticker: MessageSti
  * button keeps the outer 24pt of the strip and their original z-order.
  */
 export function PipMessageHoverActions(props: { side: "left" | "right"; onPress: () => void }) {
+  const surfaceActive = SurfaceActiveContext().active;
   const outgoing = props.side === "right";
   const outward = outgoing ? "-left-8" : "-right-8";
   return (
     <>
-      <View testID="pip-message-actions-bridge" class={`absolute top-0 bottom-0 z-10 w-8 ${outward}`} />
+      <View testID={surfaceActive() ? "pip-message-actions-bridge" : undefined} class={`absolute top-0 bottom-0 z-10 w-8 ${outward}`} />
       <View
         class={`absolute top-0 bottom-0 z-30 w-8 flex-row items-center ${outward} ${outgoing ? "justify-start" : "justify-end"} ${HOVER_REVEAL}`}
         style={{ pointerEvents: "box-none" }}
       >
-        <IconButton testID="pip-message-actions" icon="more" tone="subtle" size="sm" label={tr("Message actions", "消息操作")} onPress={props.onPress} />
+        <IconButton testID={surfaceActive() ? "pip-message-actions" : undefined} icon="more" tone="subtle" size="sm" label={tr("Message actions", "消息操作")} onPress={props.onPress} />
       </View>
     </>
   );
@@ -75,13 +112,14 @@ export function PipMessageHoverActions(props: { side: "left" | "right"; onPress:
 
 /** Tapback and stickers attached to one bubble, all purely local adornments. */
 export function PipMessageAdornments(props: { scope: string; target: string; side: "left" | "right" }) {
+  const surfaceActive = SurfaceActiveContext().active;
   const interaction = () => messageInteraction(props.scope, props.target);
   const tapbackSide = props.side === "right" ? "-left-3" : "-right-3";
   return (
     <View class="pointer-events-none absolute inset-0 z-20">
       {interaction()?.tapback ? (
         <View
-          testID="pip-message-tapback"
+          testID={surfaceActive() ? "pip-message-tapback" : undefined}
           class={`absolute -top-3 ${tapbackSide} h-6 min-w-7 items-center justify-center rounded-full border-[0.5px] border-hairline bg-sms-incoming px-1.5 shadow-sm`}
         >
           <Text style={{ fontSize: 13, lineHeight: 16 }}>{interaction()?.tapback}</Text>
@@ -96,6 +134,7 @@ export function PipMessageAdornments(props: { scope: string; target: string; sid
 
 /** The quiet quote card riding immediately above a replied user bubble. */
 export function PipQuotePreview(props: { reply: ReplyPart; side: "left" | "right" }) {
+  const surfaceActive = SurfaceActiveContext().active;
   const author = () => (props.reply.author === "You" ? tr("You", "你") : props.reply.author);
   const excerpt = () => {
     const text = props.reply.excerpt.trim();
@@ -105,7 +144,7 @@ export function PipQuotePreview(props: { reply: ReplyPart; side: "left" | "right
   };
   return (
     <View
-      testID="pip-quote-preview"
+      testID={surfaceActive() ? "pip-quote-preview" : undefined}
       role="button"
       accessibilityLabel={tr("Jump to quoted message", "跳转到引用的消息")}
       onPress={() => locatePipReply(props.reply.target)}
