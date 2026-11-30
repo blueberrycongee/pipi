@@ -56,6 +56,7 @@ import type {
   Model,
   QueueMode,
   SessionEvent,
+  SessionModelConfig,
   SessionState,
   SessionStats,
   SlashCommand,
@@ -75,6 +76,7 @@ import { clearPipReply, loadPipInteractions, pipReplyTarget, replyWirePart } fro
 import { startAppUpdateChecks, stopAppUpdateChecks } from "./update";
 import {
   addCustomAgentPref,
+  type AgentSessionChoice,
   agentSendScope,
   agentSessionTools,
   archivedSessions,
@@ -504,9 +506,10 @@ type Heading = {
   welcome?: boolean;
 };
 
-/** Cached models and thinking levels per agent id so fresh/inline sessions know ahead what an engine offers. */
+/** Cached models, thinking levels, and model configs per agent id so fresh/inline sessions know ahead what an engine offers. */
 const modelsByAgent = new Map<string, Model[]>();
 const levelsByAgent = new Map<string, ThinkingLevel[]>();
+const modelConfigsByAgent = new Map<string, SessionModelConfig[]>();
 const catalogCacheVersion = signal(0);
 
 export function cachedModelsForAgent(agentId: string): Model[] {
@@ -539,6 +542,24 @@ export function cacheAgentThinkingLevels(agentId: string, list: ThinkingLevel[])
   if (!agentId) return;
   if (list.length) levelsByAgent.set(agentId, list);
   else levelsByAgent.delete(agentId);
+  catalogCacheVersion.update((n) => n + 1);
+}
+
+export function cachedModelConfigsForAgent(agentId: string): SessionModelConfig[] {
+  catalogCacheVersion();
+  const cached = modelConfigsByAgent.get(agentId);
+  if (cached && cached.length > 0) return cached;
+  if (agentId === currentAgentId()) {
+    const live = state()?.modelConfigs;
+    if (live && live.length > 0) return live;
+  }
+  return [];
+}
+
+export function cacheAgentModelConfigs(agentId: string, list: SessionModelConfig[]) {
+  if (!agentId) return;
+  if (list.length) modelConfigsByAgent.set(agentId, list);
+  else modelConfigsByAgent.delete(agentId);
   catalogCacheVersion.update((n) => n + 1);
 }
 
@@ -2155,6 +2176,7 @@ async function ensureDaemon(): Promise<DaemonClient | undefined> {
           onCatalog: (agentId, catalog) => {
             if (catalog.models?.length) cacheAgentModels(agentId, catalog.models);
             if (catalog.thinkingLevels?.length) cacheAgentThinkingLevels(agentId, catalog.thinkingLevels);
+            if (Array.isArray(catalog.modelConfigs)) cacheAgentModelConfigs(agentId, catalog.modelConfigs);
             if (agentId === currentAgentId() && phase().name === "starting") {
               batch(() => {
                 if (catalog.models?.length && models().length === 0) models.set(catalog.models);
@@ -2276,7 +2298,17 @@ export async function ensurePersonalAgent(personaId = "default", options?: { nam
 }
 
 /** Creates a custom persona in its own daemon folder, then answers with its new session id. */
-export async function createPersonalAgent(name: string, description?: string, options?: { coat?: CoatId; agentId?: string }): Promise<string | undefined> {
+export async function createPersonalAgent(
+  name: string,
+  description?: string,
+  options?: {
+    coat?: CoatId;
+    agentId?: string;
+    model?: { provider: string; id: string };
+    thinkingLevel?: ThinkingLevel;
+    modelConfigs?: Record<string, string | boolean>;
+  },
+): Promise<string | undefined> {
   const display = name.replace(/\s+/g, " ").trim();
   if (!display) return undefined;
   const base = display.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^[-.]+|[-.]+$/g, "").slice(0, 32) || "persona";
@@ -2284,8 +2316,27 @@ export async function createPersonalAgent(name: string, description?: string, op
   const root = base === "pip" || base === "default" ? "persona" : base;
   let personaId = root;
   for (let n = 2; taken.has(personaId); n++) personaId = `${root}-${n}`.slice(0, 48);
-  seedPersonaChoice(personaId, options?.agentId ?? activeAgentId());
-  return ensurePersonalAgent(personaId, { name: display, description, coat: options?.coat, agentId: options?.agentId });
+  const agentId = options?.agentId ?? activeAgentId();
+  const hasExplicitChoice =
+    options?.model !== undefined || options?.thinkingLevel !== undefined || options?.modelConfigs !== undefined;
+  if (hasExplicitChoice) {
+    const cleanConfigs = Object.fromEntries(
+      Object.entries(options?.modelConfigs ?? {}).filter(([, v]) => typeof v === "string" || typeof v === "boolean"),
+    );
+    const explicit: AgentSessionChoice = {
+      ...(options?.model ? { model: options.model } : {}),
+      ...(options?.thinkingLevel ? { thinkingLevel: options.thinkingLevel } : {}),
+      ...(Object.keys(cleanConfigs).length ? { modelConfigs: cleanConfigs } : {}),
+    };
+    rememberPersonaChoice(personaId, {
+      agentId,
+      ...explicit,
+      agents: { [agentId]: explicit },
+    });
+  } else {
+    seedPersonaChoice(personaId, agentId);
+  }
+  return ensurePersonalAgent(personaId, { name: display, description, coat: options?.coat, agentId });
 }
 
 /** Renames a persona: the daemon owns the session title and the `PERSONA.md` heading together. */
@@ -2411,6 +2462,15 @@ function requestPrewarm(cwd: string, agentId: string) {
     customAgent: customCfg,
     initialChoice: storedSessionChoice(effectiveId),
   });
+}
+
+/** Quietly triggers a daemon standby prewarm so cold-cached local engines populate their model catalog. */
+export async function prewarmAgentCatalog(agentId: string): Promise<void> {
+  if (!agentId) return;
+  const daemon = await ensureDaemon();
+  if (!daemon) return;
+  const cwd = workspace() || lastProject() || chatFolder();
+  requestPrewarm(cwd, agentId);
 }
 
 /** Tells the daemon which session file the open process is on, and that the user is looking at it. */
@@ -3344,6 +3404,9 @@ export async function removeAgentApiKey(agentId: string) {
 async function refreshState() {
   const next = await request("get_state");
   state.set(next);
+  if (Array.isArray(next.modelConfigs) && next.modelConfigs.length > 0) {
+    cacheAgentModelConfigs(currentAgentId(), next.modelConfigs);
+  }
   if (next.sessionFile) reportSessionFile();
   // A session the daemon kept working — reopened or revived — says so through its state, not an `agent_start` the attach missed.
   const heldStatus = currentDaemonSession()?.status;

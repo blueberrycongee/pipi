@@ -138,6 +138,11 @@ if (process.argv[2]) {
 const overrides = input.overrides || {};
 const customAgents = Array.isArray(input.customAgents) ? input.customAgents : [];
 
+/** The install snippet this machine's native shell can run. */
+function platformInstallCommand(spec) {
+  return process.platform === "win32" ? spec.installCommandWindows || spec.installCommand : spec.installCommand;
+}
+
 const SPECS = [
   {
     id: "pi",
@@ -197,6 +202,7 @@ const SPECS = [
     supportedRuntimeModes: ["approval-required", "auto-accept-edits", "full-access"],
     envVar: "DEVIN_API_KEY",
     installCommand: "curl -fsSL https://cli.devin.ai/install.sh | sh",
+    installCommandWindows: "irm https://static.devin.ai/cli/setup.ps1 | iex",
     docsUrl: "https://docs.devin.ai/cli",
     category: "featured",
     authFn: checkDevinAuth,
@@ -212,6 +218,7 @@ const SPECS = [
     supportedRuntimeModes: ["approval-required", "full-access"],
     envVar: "CURSOR_API_KEY",
     installCommand: "curl https://cursor.com/install -fsS | bash",
+    installCommandWindows: "irm 'https://cursor.com/install?win32=true' | iex",
     docsUrl: "https://cursor.com/docs/cli/acp",
     category: "featured",
     authFn: checkGenericAuth("cursor", "CURSOR_API_KEY", path.join(os.homedir(), ".cursor")),
@@ -286,6 +293,7 @@ const SPECS = [
     models: defaultModelEntry("goose", "Goose"),
     supportedRuntimeModes: ["approval-required", "auto-accept-edits", "full-access"],
     installCommand: "brew install block-goose-cli",
+    installCommandWindows: "Invoke-WebRequest -Uri \"https://raw.githubusercontent.com/aaif-goose/goose/main/download_cli.ps1\" -OutFile \"download_cli.ps1\"; .\\download_cli.ps1",
     docsUrl: "https://block.github.io/goose/docs/quickstart",
     category: "acp",
     authFn: checkGenericAuth("goose", undefined, path.join(os.homedir(), ".config", "goose")),
@@ -389,6 +397,7 @@ const SPECS = [
     supportedRuntimeModes: ["approval-required", "auto-accept-edits", "full-access"],
     envVar: "FACTORY_API_KEY",
     installCommand: "curl -fsSL https://app.factory.ai/cli | sh",
+    installCommandWindows: "irm https://app.factory.ai/cli/windows | iex",
     docsUrl: "https://docs.factory.ai/cli",
     category: "acp",
     authFn: checkGenericAuth("droid", "FACTORY_API_KEY", path.join(os.homedir(), ".factory")),
@@ -441,7 +450,7 @@ async function probeBuiltin(spec) {
       supportsResume: !!spec.supportsResume,
       envVar: spec.envVar,
       hasApiKey,
-      installCommand: spec.installCommand,
+      installCommand: platformInstallCommand(spec),
       docsUrl: spec.docsUrl,
       category: spec.category,
     };
@@ -467,7 +476,7 @@ async function probeBuiltin(spec) {
     supportsResume: !!spec.supportsResume,
     envVar: spec.envVar,
     hasApiKey,
-    installCommand: spec.installCommand,
+    installCommand: platformInstallCommand(spec),
     docsUrl: spec.docsUrl,
     category: spec.category,
   };

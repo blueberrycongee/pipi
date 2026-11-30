@@ -102,21 +102,30 @@ export class NoPickerError extends Error {
   }
 }
 
-/** Tries each `[command, args]` picker in order, returning its chosen path or `""`. */
-async function runDesktopPicker(candidates: Array<[string, string[]]>): Promise<string> {
-  let launched = false;
+export type DesktopPickerRunner = (command: string, args: string[], options: { timeoutMs: number }) => Promise<{ code?: number | null; stdout: string }>;
+
+/**
+ * Tries each `[command, args]` picker in order, returning its chosen path or `""`.
+ * Only an `ENOENT` launch failure means "that binary is absent" and moves on to
+ * the next picker. Once a picker starts, its empty/nonzero exit is the user's
+ * cancel (or that picker's own failure), never a reason to open a second panel.
+ */
+export async function runDesktopPicker(
+  candidates: Array<[string, string[]]>,
+  run: DesktopPickerRunner = (command, args, options) => process.run(command, args, options),
+): Promise<string> {
   for (const [command, args] of candidates) {
     try {
-      const { code, stdout } = await process.run(command, args, { timeoutMs: 600_000 });
-      launched = true;
+      const { code, stdout } = await run(command, args, { timeoutMs: 600_000 });
       const path = stdout.trim().split(/\r?\n/).pop()?.trim() ?? "";
-      if (code === 0 && path) return path;
-    } catch {
-      // Picker binary not installed — try the next one.
+      return code === 0 && path ? path : "";
+    } catch (error) {
+      const launchError = error as { code?: unknown; message?: unknown };
+      if (launchError?.code === "ENOENT" || (typeof launchError?.message === "string" && /\bENOENT\b/.test(launchError.message))) continue;
+      throw error;
     }
   }
-  if (!launched) throw new NoPickerError();
-  return "";
+  throw new NoPickerError();
 }
 
 const system: Backend = {

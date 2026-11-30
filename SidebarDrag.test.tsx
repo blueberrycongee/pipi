@@ -327,6 +327,40 @@ test("dragging a project row reorders the workspaces", async () => {
   expect(order()).toEqual(["nsh", "pipi", "pi-docs"]);
 });
 
+test("dragging inside the folded workspace prefix keeps the hidden suffix in order", async () => {
+  const paths = Array.from({ length: 8 }, (_, i) => `/Users/pip/code/ws-${i + 1}`);
+  const names = paths.map((path) => path.split("/").pop()!);
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+    storage: {
+      "harness.scenario": "welcome",
+      "pipi.prefs.v1": JSON.stringify({
+        workspaces: paths,
+        activeWorkspace: paths[0],
+        collapsedWorkspaces: paths,
+        sidebarOpen: true,
+      }),
+    },
+  });
+  await app.waitFor("text:What are we building?");
+  const order = () => {
+    const texts = app.texts();
+    const rows = texts.slice(texts.indexOf("Workspaces") + 1, texts.indexOf("Recent"));
+    return names.filter((name) => rows.includes(name)).sort((a, b) => rows.indexOf(a) - rows.indexOf(b));
+  };
+  expect(order()).toEqual(names.slice(0, 6));
+
+  await app.drag("id:sidebar-workspaces >> text:ws-2", { x: 30, y: -40 });
+  const reorderedNames = [names[1], names[0], ...names.slice(2)];
+  const reorderedPaths = [paths[1], paths[0], ...paths.slice(2)];
+  expect(order()).toEqual(reorderedNames.slice(0, 6));
+  await app.waitUntil(() => JSON.stringify(JSON.parse(app.storage()["pipi.prefs.v1"] ?? "{}").workspaces) === JSON.stringify(reorderedPaths));
+});
+
 test("dragging a session reorders its folder's sessions only", async () => {
   const app = await launch("multi");
   await app.waitFor("text:What are we building?");

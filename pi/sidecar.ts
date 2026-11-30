@@ -15,6 +15,7 @@ import { stdinWriter } from "./stdin";
 // every `sidecar/*.mjs` file inside `Contents/Resources/nsh/assets/sidecar/`.
 import acpFormAsset from "../sidecar/acp-form.mjs?url";
 import agentUsageAsset from "../sidecar/agent-usage.mjs?url";
+import cliInstallAsset from "../sidecar/cli-install.mjs?url";
 import daemonClientAsset from "../sidecar/daemon-client.mjs?url";
 import daemonLinkAsset from "../sidecar/daemon-link.mjs?url";
 import envPathsAsset from "../sidecar/env-paths.mjs?url";
@@ -28,7 +29,9 @@ import pipiDaemonAsset from "../sidecar/pipi-daemon.mjs?url";
 import pipiMcpStdioAsset from "../sidecar/pipi-mcp-stdio.mjs?url";
 import pipiOrchestratorExtensionAsset from "../sidecar/pipi-orchestrator-extension.mjs?url";
 import probeAgentsAsset from "../sidecar/probe-agents.mjs?url";
+import remoteScopeAsset from "../sidecar/remote-scope.mjs?url";
 import sessionIndexAsset from "../sidecar/session-index.mjs?url";
+import syncLogAsset from "../sidecar/sync-log.mjs?url";
 import usageStatsAsset from "../sidecar/usage-stats.mjs?url";
 import worktreePathAsset from "../sidecar/worktree-path.mjs?url";
 import worktreeAsset from "../sidecar/worktree.mjs?url";
@@ -37,6 +40,7 @@ import worktreeAsset from "../sidecar/worktree.mjs?url";
 export const SIDECAR_ASSETS: Record<string, string> = {
   "acp-form.mjs": acpFormAsset,
   "agent-usage.mjs": agentUsageAsset,
+  "cli-install.mjs": cliInstallAsset,
   "daemon-client.mjs": daemonClientAsset,
   "daemon-link.mjs": daemonLinkAsset,
   "env-paths.mjs": envPathsAsset,
@@ -50,7 +54,9 @@ export const SIDECAR_ASSETS: Record<string, string> = {
   "pipi-mcp-stdio.mjs": pipiMcpStdioAsset,
   "pipi-orchestrator-extension.mjs": pipiOrchestratorExtensionAsset,
   "probe-agents.mjs": probeAgentsAsset,
+  "remote-scope.mjs": remoteScopeAsset,
   "session-index.mjs": sessionIndexAsset,
+  "sync-log.mjs": syncLogAsset,
   "usage-stats.mjs": usageStatsAsset,
   "worktree-path.mjs": worktreePathAsset,
   "worktree.mjs": worktreeAsset,

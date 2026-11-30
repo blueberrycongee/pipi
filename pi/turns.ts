@@ -113,7 +113,7 @@ export interface PipRowSlot {
   indent?: boolean;
   /** Full text of the turn's reply, for "Copy full reply" from any bubble in the cluster. */
   fullText?: string;
-  /** Concise metadata for this turn, shown when hovering the message's Pip avatar at rest. */
+  /** Concise metadata for this turn, shown when the message's Pip avatar is clicked at rest. */
   meta?: PipTurnMeta;
 }
 
@@ -127,21 +127,6 @@ export interface UserSmsSlot {
 }
 
 export type DisplayUserRow = Extract<Row, { kind: "user" }> & { sms?: UserSmsSlot };
-
-export interface PipDelegatedSession {
-  toolId: string;
-  sessionId?: string;
-  title: string;
-  agent?: string;
-  failed?: boolean;
-}
-
-export interface PipSessionsRow {
-  kind: "pip-sessions";
-  id: string;
-  sessions: PipDelegatedSession[];
-  pip?: PipRowSlot;
-}
 
 export interface PipFooterRow {
   kind: "pip-footer";
@@ -175,7 +160,6 @@ export type DisplayRow =
   | TurnHeaderRow
   | MediaDisplayRow
   | DeliveryGroupRow
-  | PipSessionsRow
   | PipFooterRow;
 
 // ── Tool Classification & Copywriting ────────────────────────────────────────
@@ -396,8 +380,12 @@ function humanizeToolName(name: string): string {
     .trim();
 }
 
+function oneLineCommand(cmd: string): string {
+  return cmd.replace(/\s*\n\s*/g, " ; ").replace(/\s+/g, " ").trim();
+}
+
 function compactCommand(cmd: string): string {
-  const oneLine = cmd.replace(/\s*\n\s*/g, " ; ").replace(/\s+/g, " ").trim();
+  const oneLine = oneLineCommand(cmd);
   return oneLine.length > 88 ? `${oneLine.slice(0, 85)}…` : oneLine;
 }
 
@@ -935,6 +923,22 @@ export function describeActiveStep(step: NonNullable<TurnHeaderRow["activeStep"]
   return toolLine(step, isToolActive(step.status), lang === "zh");
 }
 
+/** The step Pip names in its compact status card: long shell scripts reduce to the program being run. */
+export function describePipActiveStep(step: NonNullable<TurnHeaderRow["activeStep"]>, lang: Lang): string {
+  if (step.kind === "tool" && isToolActive(step.status) && classifyTool(step.name).category === "command") {
+    const command = pickStr(step.args ?? {}, "command", "cmd", "CommandLine", "script");
+    if (command) {
+      const zh = lang === "zh";
+      const oneLine = oneLineCommand(command);
+      const verb = verbOf("command", true, zh);
+      if (oneLine.length <= 40) return `${verb} ${oneLine}`;
+      const program = commandProgram(command);
+      if (program) return `${verb} ${program}`;
+    }
+  }
+  return describeActiveStep(step, lang);
+}
+
 // ── Projection ───────────────────────────────────────────────────────────────
 
 type TurnRow = Extract<Row, { kind: "thinking" | "text" | "media" }> | ToolRow;
@@ -1016,46 +1020,6 @@ function mediaItemKey(item: MediaItem): string | undefined {
   if (item.remoteUrl) return `url:${item.remoteUrl}`;
   if (item.data) return `data:${item.mimeType ?? ""}:${item.data.slice(0, 64)}:${item.data.length}`;
   return undefined;
-}
-
-/** Extracts child sessions a turn started (`session_start`) or relayed work into (`session_send`). */
-export function extractDelegatedSessions(tools: readonly ToolRow[]): PipDelegatedSession[] {
-  const out: PipDelegatedSession[] = [];
-  const seenSessions = new Set<string>();
-  for (const tool of tools) {
-    const toolName = normalizeMcpToolName(tool.name);
-    if (toolName !== "session_start" && toolName !== "session_send") continue;
-    if (tool.status !== "done" && tool.status !== "error") continue;
-    const args = tool.args ?? {};
-    const starting = toolName === "session_start";
-    const agent = starting ? pickStr(args, "agent", "agentId") : undefined;
-    const rawTitle = starting ? pickStr(args, "title", "description", "task", "message") : pickStr(args, "session", "sessionId", "id", "title");
-    let sessionId: string | undefined;
-    let outputTitle = "";
-    if (tool.output) {
-      try {
-        const parsed = JSON.parse(tool.output) as { id?: unknown; title?: unknown };
-        if (typeof parsed?.id === "string" && parsed.id) sessionId = parsed.id;
-        if (typeof parsed?.title === "string" && parsed.title.trim()) outputTitle = parsed.title.trim();
-      } catch {
-        const match = /"id"\s*:\s*"([^"]+)"/.exec(tool.output);
-        if (match?.[1]) sessionId = match[1];
-      }
-    }
-    if (sessionId) {
-      if (seenSessions.has(sessionId)) continue;
-      seenSessions.add(sessionId);
-    }
-    const title = outputTitle || rawTitle || agent || (starting ? "Subtask" : "Session");
-    out.push({
-      toolId: tool.id,
-      ...(sessionId ? { sessionId } : {}),
-      title: truncate(title, 64),
-      ...(agent ? { agent } : {}),
-      ...(tool.status === "error" ? { failed: true } : {}),
-    });
-  }
-  return out;
 }
 
 /**
@@ -1242,7 +1206,7 @@ export function buildDisplayRows(
     if (persona) {
       // Pip (personal agent) uses non-streaming IM delivery: thinking, tool calls
       // and half-written prose stay off the main stream and surface through the
-      // bottom active Pip avatar + hover status card, while each prose block lands
+      // bottom active Pip avatar + click-open status card, while each prose block lands
       // as an SMS bubble once the block itself is complete — never held back until
       // the whole turn ends.
       const id = `turn:${first.id}`;
@@ -1253,15 +1217,11 @@ export function buildDisplayRows(
         ...answer.filter((m) => !m.streaming && m.text.trim().length > 0),
       ];
       let remainingProcess = process.filter((item) => !spokenIds.has(item.id));
-      const delegated = extractDelegatedSessions(turnTools);
-      const silentCompletion =
-        first.silentEdit || first.silentOrchestration || turnTools.some((tool) => normalizeMcpToolName(tool.name) === "message_edit" && tool.status === "done");
-      if (silentCompletion && messages.length === 0 && surfacedMedia.length === 0 && delegated.length === 0) continue;
 
       const hasDetails = remainingProcess.length > 0;
       // A turn with nothing to say takes no row: a run cut short before a word
       // was written leaves no hollow seat behind.
-      if (messages.length === 0 && surfacedMedia.length === 0 && delegated.length === 0) continue;
+      if (messages.length === 0 && surfacedMedia.length === 0) continue;
 
       const summary = turnTools.length > 0 ? describeToolsSummary(turnTools, lang) : undefined;
       const turnMeta: PipTurnMeta = {
@@ -1287,8 +1247,7 @@ export function buildDisplayRows(
       for (const media of surfacedMedia) {
         out.push({ ...media, pip: claimSlot() });
       }
-      // Anchor Pip's bottom-left avatar + bubble tail on the last text/media bubble of this turn
-      // (or on the delegated sessions card / footer if the turn has no text/media bubbles).
+      // Anchor Pip's bottom-left avatar + bubble tail on the last text/media bubble of this turn.
       let tailPlaced = false;
       for (let k = out.length - 1; k >= contentStart; k--) {
         const item = out[k];
@@ -1297,20 +1256,6 @@ export function buildDisplayRows(
           tailPlaced = true;
           break;
         }
-      }
-
-      if (delegated.length > 0) {
-        const slot = claimSlot();
-        if (!tailPlaced) {
-          slot.tail = true;
-          tailPlaced = true;
-        }
-        out.push({
-          kind: "pip-sessions",
-          id: `pipsess:${first.id}`,
-          sessions: delegated,
-          pip: slot,
-        });
       }
 
       if (!running && copyText) {
@@ -1442,10 +1387,6 @@ function sameUserSmsSlot(a?: UserSmsSlot, b?: UserSmsSlot): boolean {
   return a.first === b.first && a.last === b.last && a.receipt === b.receipt;
 }
 
-function sameDelegatedSession(a: PipDelegatedSession, b: PipDelegatedSession): boolean {
-  return a === b || (a.toolId === b.toolId && a.sessionId === b.sessionId && a.title === b.title && a.agent === b.agent && a.failed === b.failed);
-}
-
 function sameDelivery(a: Extract<Row, { kind: "delivery" }>, b: Extract<Row, { kind: "delivery" }>): boolean {
   return a === b || (a.from === b.from && a.fromTitle === b.fromTitle && a.agent === b.agent && a.status === b.status && a.text === b.text);
 }
@@ -1470,13 +1411,6 @@ function sameRow(a: DisplayRow, b: DisplayRow): boolean {
       samePipSlot(a.pip, b.pip) &&
       a.items.length === b.items.length &&
       a.items.every((item, at) => sameMediaItem(item, b.items[at]))
-    );
-  }
-  if (a.kind === "pip-sessions" && b.kind === "pip-sessions") {
-    return (
-      samePipSlot(a.pip, b.pip) &&
-      a.sessions.length === b.sessions.length &&
-      a.sessions.every((s, at) => sameDelegatedSession(s, b.sessions[at]))
     );
   }
   if (a.kind === "pip-footer" && b.kind === "pip-footer") {
@@ -1516,7 +1450,6 @@ export function displayRowIds(rows: readonly Row[]): string[] {
     ids.push(row.id);
     if (!isTurnRow(row)) continue;
     ids.push(`turn:${row.id}`);
-    ids.push(`pipsess:${row.id}`);
     ids.push(`pipfoot:${row.id}`);
     if (row.kind === "text") ids.push(`${row.id}#actions`);
     else if (row.kind === "tool") {

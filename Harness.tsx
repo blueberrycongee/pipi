@@ -160,6 +160,8 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
       dies,
       starts: startsAllowed ? Number(startsAllowed) : undefined,
       availableAgentIds: JSON.parse((await Storage.getItem("harness.agents")) ?? "null") ?? undefined,
+      catalogs: JSON.parse((await Storage.getItem("harness.catalogs")) ?? "null") ?? undefined,
+      prewarmCatalogs: JSON.parse((await Storage.getItem("harness.prewarmCatalogs")) ?? "null") ?? undefined,
       update: JSON.parse((await Storage.getItem("harness.update")) ?? "null") ?? undefined,
   });
   useBackend(scriptedBackend);

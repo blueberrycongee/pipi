@@ -1,5 +1,5 @@
 import { batch, cleanup, computed, context, createAnimatedValue, effect, Overlay, reduceMotion, signal, untracked, View } from "nsh";
-import type { JSX } from "nsh";
+import type { JSX, ViewStyle } from "nsh";
 import { Button as BaseButton, Collapsible } from "nsh/base";
 import { DURATION, EASING } from "./motion";
 import { GLASS_REGULAR, POPUP, SCRIM } from "./styles";
@@ -251,6 +251,8 @@ export function FloatingLayer(props: {
   /** The full-window frame's classes, replacing `items-center justify-center
    * p-6`: where the panel stands and the padding that keeps it off the edges. */
   frameClass?: string;
+  /** Inline frame layout values (notably platform-safe padding) classes cannot compute. */
+  frameStyle?: ViewStyle;
   panelClass?: string;
   testID?: string;
   children: JSX.Element;
@@ -338,6 +340,7 @@ export function FloatingLayer(props: {
       <View
         testID={props.testID}
         class={`absolute inset-0 z-40 ${props.frameClass ?? "items-center justify-center p-6"}${props.open ? "" : " pointer-events-none"}`}
+        style={props.frameStyle}
       >
         <View class={`pointer-events-none absolute inset-0 ${SCRIM}`} style={{ opacity: scrimOpacity }} />
         <If when={props.open}>

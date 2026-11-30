@@ -1,6 +1,7 @@
 import { platform, Scroll, signal, Text, View } from "nsh";
-import type { JSX } from "nsh";
+import type { JSX, ViewStyle } from "nsh";
 import { tr } from "../lib/i18n";
+import { titleBarArea, titleBarRightPadding, titleBarTopPadding } from "../lib/layout";
 import { IconButton } from "./Button";
 import { FloatingLayer, keepLast } from "./Reveal";
 import { uiType } from "./typography";
@@ -59,21 +60,35 @@ export function ZoomLayer() {
   const title = () => readZoomText(shown()?.title);
   const subtitle = () => readZoomText(shown()?.subtitle);
 
-  const stageFrameClass = platform.os === "macos" ? "items-center justify-center px-3 pb-3 pt-11" : "items-center justify-center p-3";
+  const frameInset = () => (isStage() ? 12 : 24);
+  const frameStyle = (): ViewStyle => {
+    const inset = frameInset();
+    // macOS reports an inflated height after the app recentres its traffic
+    // lights; the stage's long-standing 44pt top inset is the correct one there.
+    const ownTop = platform.os === "macos" && isStage() ? 44 : inset;
+    return {
+      paddingTop: platform.os === "macos" ? ownTop : titleBarTopPadding(titleBarArea().height, ownTop),
+      paddingRight: inset,
+      paddingBottom: inset,
+      paddingLeft: inset,
+    };
+  };
+  const actionsRightPadding = () => titleBarRightPadding(titleBarArea().right, 10, frameInset());
 
   return (
     <FloatingLayer
       open={zoomed() !== undefined}
       onClose={closeZoom}
       closeLabel={tr("Close preview", "关闭预览")}
-      frameClass={isStage() ? stageFrameClass : undefined}
+      frameClass="items-center justify-center"
+      frameStyle={frameStyle()}
       panelClass={isStage() ? `h-full w-full min-h-0 ${shown()?.panelClass ?? ""}` : `w-full max-w-240 min-h-0 ${shown()?.panelClass ?? ""}`}
     >
       <If
         when={isStage()}
         else={
           <View class="min-h-0 w-full">
-            <View class="flex-row items-center justify-end gap-2 pl-4 pr-2.5 pt-2.5">
+            <View class="flex-row items-center justify-end gap-2 pl-4 pr-2.5 pt-2.5" style={{ paddingRight: actionsRightPadding() }}>
               <If when={badge() || title() || subtitle()}>
                 <View class="min-w-0 flex-1 flex-row items-baseline gap-2">
                   <If when={title()}>
@@ -94,7 +109,7 @@ export function ZoomLayer() {
         }
       >
         <View class="min-h-0 size-full">
-          <View class="h-11 shrink-0 flex-row items-center justify-end gap-2 border-b-[0.5px] border-hairline pl-3.5 pr-2.5">
+          <View class="h-11 shrink-0 flex-row items-center justify-end gap-2 border-b-[0.5px] border-hairline pl-3.5 pr-2.5" style={{ paddingRight: actionsRightPadding() }}>
             <If when={badge() || title() || subtitle()}>
               <View class="min-w-0 flex-1 flex-row items-center gap-2">
                 <If when={badge()}>

@@ -29,23 +29,23 @@ test("an edit replacing a row under the same id is a follow-relevant change", ()
 });
 
 test("unchanged rows keep identity and produce no follow work", () => {
-  const rows = [row("a"), row("b", "media"), row("c", "pip-sessions")];
+  const rows = [row("a"), row("b", "media"), row("c", "pip-footer")];
   const change = pipFollowChange(rows, [...rows]);
   expect(change.firstIndex).toBe(-1);
   expect(change.added).toEqual([]);
   expect(change.changed).toEqual([]);
 });
 
-test("media and delegation rows landing inside the transcript are additions", () => {
+test("media and footer rows landing inside the transcript are additions", () => {
   const oldA = row("a");
   const user = row("u", "user");
   const media = row("m", "media");
-  const sessions = row("s", "pip-sessions");
-  const change = pipFollowChange([oldA, user], [oldA, media, sessions, user]);
+  const footer = row("s", "pip-footer");
+  const change = pipFollowChange([oldA, user], [oldA, media, footer, user]);
 
   expect(change.firstIndex).toBe(1);
   expect(change.added).toEqual([
     { index: 1, row: media },
-    { index: 2, row: sessions },
+    { index: 2, row: footer },
   ]);
 });

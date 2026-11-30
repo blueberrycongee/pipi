@@ -16,7 +16,7 @@ import {
   type MediaItem,
 } from "../lib/media";
 import { hardBreakLines, roughUserLines, USER_FOLD_LINES, USER_PREFOLD_LINES } from "../lib/user-lines";
-import { pipAnchor, userAnchor } from "../lib/pip-anchors";
+import { userAnchor } from "../lib/pip-anchors";
 import { createPipLongPress } from "../lib/pip-long-press";
 import type { ImageContent } from "../pi/protocol";
 import { type Row, type ToolRow, withoutPreamble, withoutImageNotes } from "../pi/transcript";
@@ -57,7 +57,7 @@ import {
 import { backend } from "../store/backend";
 import { docTabTitle, titleLine } from "../store/docs";
 import { openDocIfThere } from "../store/tabs";
-import { messageInteraction, openPipMessageMenu, pipMessageMenu, pipReplyCoveredId } from "../store/pip-interactions";
+import { openPipMessageMenu, pipMessageMenu, pipReplyCoveredId } from "../store/pip-interactions";
 import { IconButton } from "../ui/Button";
 import { Icon, type IconName } from "../ui/Icon";
 import { DURATION, EASING, isRowSeen, keepLast, Presence, useRowEntrance, useSmsBubbleEntrance } from "../ui/motion";
@@ -71,7 +71,7 @@ import { readingType, codeType, uiHeight, uiType } from "../ui/typography";
 import { readingSize, FONT_SIZES } from "../store/prefs";
 import { MediaGallery, MediaStreamContext, mediaZoomOptions, openMediaZoom } from "./Media";
 import { PipMessageAdornments, PipMessageHoverActions, PipQuotePreview, pipMessageNode, registerPipMessageNode } from "./PipAdornments";
-import { BubbleTail, PipAvatarBadge, PipBubbleView, PipFooterView, PipSessionsView } from "./PipPresence";
+import { BubbleTail, PipAvatarBadge, PipBubbleView, PipFooterView } from "./PipPresence";
 import { clearProseState, proseClasses, ProseBlock, proseVeilUntil, type PipBubbleRow, type ProseRow } from "./Prose";
 
 /**
@@ -1867,7 +1867,6 @@ const SPACING: Record<ChatRow["kind"], string> = {
   "pip-bubble": "py-[1.5px]",
   actions: "pb-1",
   media: "py-2",
-  "pip-sessions": "pt-1.5 pb-0.5",
   "pip-footer": "pt-0.5 pb-1",
   thinking: "py-0.5",
   activity: "py-0.5",
@@ -1907,27 +1906,14 @@ export function TranscriptRow(props: { row: ChatRow; activityMaxHeight: number }
     () => props.row.kind === "user" || Boolean(pipSlot()),
   );
   const of = <K extends ChatRow["kind"]>(kind: K) => (props.row.kind === kind ? (props.row as Extract<ChatRow, { kind: K }>) : undefined);
-  const hasTapback = () => {
-    if (!isPersonaSession()) return false;
-    const scope = `${activePersonaId() ?? "default"}:${currentDaemonSession()?.id ?? "unattached"}`;
-    if (props.row.kind === "user" && props.row.sms) {
-      const target = userAnchor(transcriptRows(), props.row.id) ?? props.row.id;
-      return Boolean(messageInteraction(scope, target)?.tapback);
-    }
-    if (props.row.kind === "pip-bubble") {
-      const target = pipAnchor(transcriptRows(), props.row.rowId, props.row.bubbleIndex) ?? props.row.id;
-      return Boolean(messageInteraction(scope, target)?.tapback);
-    }
-    return false;
-  };
   const spacing = () => {
     if (props.row.kind === "user" && props.row.sms) {
       if (props.row.sms.first) return "pt-3.5 pb-[1.5px]";
-      return hasTapback() ? "pt-3 pb-[1.5px]" : "py-[1.5px]";
+      return "py-[1.5px]";
     }
     if (props.row.kind === "pip-bubble") {
       if (props.row.pip.lead) return "pt-3.5 pb-[1.5px]";
-      return hasTapback() ? "pt-3 pb-[1.5px]" : "py-[1.5px]";
+      return "py-[1.5px]";
     }
     if (pipSlot()?.lead) return "pt-3.5 pb-0.5";
     return SPACING[props.row.kind];
@@ -1954,7 +1940,6 @@ export function TranscriptRow(props: { row: ChatRow; activityMaxHeight: number }
         )}
       </If>
       <If when={of("media")}>{(row) => <MediaGallery title={row().title} items={row().items} />}</If>
-      <If when={of("pip-sessions")}>{(row) => <PipSessionsView row={row()} />}</If>
       <If when={of("pip-footer")}>
         {(row) => (
           <PipFooterView
@@ -1974,7 +1959,7 @@ export function TranscriptRow(props: { row: ChatRow; activityMaxHeight: number }
   );
 
   // `pip-bubble` owns its own bottom-left avatar gutter; other Pip rows (media,
-  // delegated session cards, footer) align cleanly to the same 40pt bubble edge.
+  // footer) align cleanly to the same 40pt bubble edge.
   const needsOuterPipAvatar = () => props.row.kind !== "pip-bubble" && Boolean(pipSlot()?.tail);
   const needsOuterPipIndent = () => props.row.kind !== "pip-bubble" && Boolean(pipSlot()?.indent);
 

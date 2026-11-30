@@ -3,8 +3,8 @@ import { acpDefaultModel, builtinAgentSpec, defaultAgentStatuses } from "../agen
 import type { AgentHarnessStatus, CustomAgentConfig, RuntimeMode, WorktreeInfo } from "../agents/types";
 import { splitDocMessage, titleWords } from "../lib/doc-wire";
 import type { Exit, Transport } from "../pi/client";
-import type { DaemonAttachSpec, DaemonCallbacks, DaemonClient, DaemonSession } from "../pi/daemon";
-import type { AgentMessage, ExtensionUiForm, ImageContent, Model, SessionState } from "../pi/protocol";
+import type { AgentCatalog, DaemonAttachSpec, DaemonCallbacks, DaemonClient, DaemonSession } from "../pi/daemon";
+import type { AgentMessage, ExtensionUiForm, ImageContent, Model, SessionModelConfig, SessionState } from "../pi/protocol";
 import type { SessionSummary } from "../pi/sessions";
 import type { UsageStats } from "../pi/usage";
 import type { Backend } from "../store/backend";
@@ -62,6 +62,10 @@ export interface FakeOptions {
   starts?: number;
   /** Harness control for agent probing: ids reported as installed (omitted means the standard Pi/Claude/Codex fixture). */
   availableAgentIds?: string[];
+  /** Seeded per-agent daemon catalogs pushed on `connectDaemon` (models, thinkingLevels, modelConfigs). */
+  catalogs?: Record<string, AgentCatalog>;
+  /** Delayed catalogs pushed when `daemon.prewarm()` is requested for an agent (simulates cold-cache local probe). */
+  prewarmCatalogs?: Record<string, { delayMs?: number; catalog: AgentCatalog }>;
   /**
    * An app update for the checker to find: the card comes up on its own.
    * `rate` is the download's speed in bytes per ms; `unknownSize` streams
@@ -215,6 +219,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
     const engineThinking: SessionState["thinkingLevel"] = engineModel.reasoning ? (agentId === "pi" ? defaultThinking : "medium") : "off";
     let currentModel = engineModel;
     let currentThinking = engineThinking;
+    let currentModelConfigs: SessionModelConfig[] | undefined = liveCatalogs[agentId]?.modelConfigs?.map((c) => ({ ...c }));
     let currentRuntimeMode: RuntimeMode = "full-access";
     let messages = initial;
     let sessionFile: string | undefined = initial.length ? "/sessions/one.jsonl" : undefined;
@@ -243,6 +248,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
       autoCompactionEnabled,
       messageCount: messages.length,
       pendingMessageCount: queued.steering.length + queued.followUp.length,
+      ...(currentModelConfigs?.length ? { modelConfigs: currentModelConfigs } : {}),
     });
     let out: (chunk: string) => void = () => undefined;
     let exit: (exit: Exit) => void = () => undefined;
@@ -510,6 +516,56 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
       await update({ type: "text_delta", contentIndex: 0, delta: commentary }, 16);
       await update({ type: "text_end", contentIndex: 0, content: commentary }, 400);
       await step({ type: "message_end", message: { ...base, content: [{ type: "text", text: commentary }], stopReason: "stop" } }, 16);
+      emit({ type: "agent_end", willRetry: false });
+      isStreaming = false;
+      emit({ type: "agent_settled", aborted: false });
+    }
+
+    /** A long inline shell script held open mid-run, for the compact live-status card. */
+    async function runLongCommand(user: AgentMessage, step: (record: object, pauseMs?: number) => Promise<void>, update: (event: object, pauseMs?: number) => Promise<void>) {
+      isStreaming = true;
+      const command =
+        "node -e 'const data = JSON.parse(require(\"fs\").readFileSync(\"/Users/pip/.gemini/antigravity-cli/brain/session-output.json\", \"utf8\"));\nconsole.log(data.sessions.filter((session) => session.persona).map((session) => ({ id: session.id, title: session.title }))))'";
+      const callId = `call_long_${++calls}`;
+      const base = { role: "assistant", provider: "anthropic", model: "claude-sonnet-4-5", usage, timestamp: Date.now() };
+      const toolCall = { type: "toolCall", id: callId, name: "bash", arguments: { command } };
+      const first = {
+        ...base,
+        content: [toolCall],
+        stopReason: "toolUse",
+      } as unknown as AgentMessage;
+      const resultContent = [{ type: "text", text: "[]" }];
+      const result = {
+        role: "toolResult",
+        toolCallId: callId,
+        toolName: "bash",
+        content: resultContent,
+        isError: false,
+        timestamp: Date.now(),
+      } as unknown as AgentMessage;
+      const answer = { ...base, content: [{ type: "text", text: "The command finished." }], stopReason: "stop" } as unknown as AgentMessage;
+      await step({ type: "agent_start" }, 0);
+      await step({ type: "turn_start" }, 0);
+      await step({ type: "message_start", message: user }, 0);
+      await step({ type: "message_end", message: user }, 0);
+      await step({ type: "message_start", message: { ...first, content: [], stopReason: "pending" } }, 0);
+      await update({ type: "toolcall_start", contentIndex: 0, id: callId, toolName: "bash" }, 0);
+      await update({ type: "toolcall_delta", contentIndex: 0, delta: JSON.stringify({ command }) }, 0);
+      await update({ type: "toolcall_end", contentIndex: 0, toolCall }, 0);
+      await step({ type: "message_end", message: first }, 0);
+      await step({ type: "tool_execution_start", toolCallId: callId, toolName: "bash", args: { command } }, 0);
+      messages = [...messages, user, first];
+      if (sessionFile) sessionMessages.set(sessionFile, messages);
+      await later(10_000);
+      if (aborted) return;
+      await step({ type: "tool_execution_end", toolCallId: callId, toolName: "bash", result: { content: resultContent }, isError: false, durationMs: 10_000 }, 0);
+      await step({ type: "message_start", message: result }, 0);
+      await step({ type: "message_end", message: result }, 0);
+      await step({ type: "message_start", message: answer }, 0);
+      await step({ type: "message_end", message: answer }, 0);
+      await step({ type: "turn_end" }, 0);
+      messages = [...messages, result, answer];
+      if (sessionFile) sessionMessages.set(sessionFile, messages);
       emit({ type: "agent_end", willRetry: false });
       isStreaming = false;
       emit({ type: "agent_settled", aborted: false });
@@ -801,6 +857,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
       // "recite <path>": the reply is what that file holds now — how a test reads the disk.
       const recited = /^recite (\S+)/.exec(prompt)?.[1];
       if (recited) reply = `\`\`\`\n${await fs.readFile(recited, "utf8").catch(() => "(no file)")}\n\`\`\``;
+      if (prompt.includes("long-command")) return runLongCommand(user, step, update);
       if (prompt.includes("burst")) return runBurst(user, step, update);
       if (prompt.includes("steps")) return runSteps(user, prompt, step, update);
       if (prompt.includes("acp")) return runAcp(user, prompt, step, update);
@@ -1176,6 +1233,13 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
         case "set_thinking_level":
           currentThinking = command.level as SessionState["thinkingLevel"];
           return undefined;
+        case "set_model_config":
+          if (currentModelConfigs) {
+            currentModelConfigs = currentModelConfigs.map((cfg) =>
+              cfg.id === command.configId ? { ...cfg, currentValue: command.value as string | boolean } : cfg,
+            );
+          }
+          return undefined;
         case "set_runtime_mode": {
           const next = String(command.mode ?? "");
           if (next === "approval-required" || next === "auto-accept-edits" || next === "full-access") {
@@ -1267,9 +1331,12 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
   const fakePersonaDir = (personaId = "default") => (personaId === "default" ? FAKE_PERSONA_DIR : `${FAKE_PERSONAS_ROOT}/${personaId}`);
   let daemonCmdSeq = 0;
   const fakeWorktrees: WorktreeInfo[] = [];
+  const liveCatalogs: Record<string, AgentCatalog> = { ...(options.catalogs ?? {}) };
 
   const modelsForAgent = (agentId: string, custom?: { id: string; name: string; defaultModel?: string }): Model[] => {
     if (options.noModels) return [];
+    const seeded = liveCatalogs[agentId]?.models;
+    if (seeded && seeded.length > 0) return seeded;
     if (custom) return [acpDefaultModel(custom as Parameters<typeof acpDefaultModel>[0])];
     const spec = builtinAgentSpec(agentId);
     if (spec) return spec.defaultModels.length ? spec.defaultModels : MODELS;
@@ -1575,6 +1642,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
           };
         if (a.id === "claude") return { ...a, available: true, binaryPath: "/Users/pip/.nvm/versions/node/v24.13.0/bin/claude", version: "2.1.302 (Claude Code)", statusText: "CLI ready · 2.1.302 (Claude Code)" };
         if (a.id === "codex") return { ...a, available: true, binaryPath: "/Users/pip/.nvm/versions/node/v24.13.0/bin/codex", version: "codex-cli 0.166.0", statusText: "Signed in (~/.codex/auth.json) · codex-cli 0.166.0" };
+        if (allowed && allowed.includes(a.id)) return { ...a, available: true, binaryPath: `/usr/local/bin/${a.id}`, statusText: "CLI ready" };
         if (a.isCustom) return { ...a, available: true, statusText: `${a.binaryPath ?? "acp"} · Custom ACP` };
         return { ...a, available: false, statusText: "Not installed" };
       });
@@ -1943,12 +2011,22 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
             const slash = input.model.indexOf("/");
             daemonWrite(s, { type: "set_model", provider: input.model.slice(0, slash), modelId: input.model.slice(slash + 1) });
           }
+          for (const [configId, value] of Object.entries(input.modelConfigs ?? {})) {
+            daemonWrite(s, { type: "set_model_config", configId, value });
+          }
           if (input.thinking) daemonWrite(s, { type: "set_thinking_level", level: input.thinking });
           if (input.message) daemonWrite(s, { type: "prompt", message: input.message });
           return daemonInfo(s);
         },
         configure() {},
-        prewarm() {},
+        prewarm(spec: DaemonAttachSpec) {
+          const scripted = options.prewarmCatalogs?.[spec.agentId];
+          if (!scripted) return;
+          setTimeout(() => {
+            liveCatalogs[spec.agentId] = scripted.catalog;
+            daemonCallbacks?.onCatalog?.(spec.agentId, scripted.catalog);
+          }, scripted.delayMs ?? 0);
+        },
         clearCatalog() {},
         setWorkspaces() {},
         async externalMcp() {
@@ -1961,6 +2039,11 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
       };
       for (const s of daemonSessions.values()) {
         if (!s.unannounced) pushDaemon(s);
+      }
+      if (options.catalogs) {
+        for (const [agentId, catalog] of Object.entries(options.catalogs)) {
+          callbacks.onCatalog?.(agentId, catalog);
+        }
       }
       return client as unknown as DaemonClient;
     },

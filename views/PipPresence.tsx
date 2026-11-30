@@ -7,16 +7,15 @@ import { replyExcerpt } from "../lib/doc-wire";
 import { mendSettledStrongEmphasis } from "../lib/mend";
 import { pipAnchor } from "../lib/pip-anchors";
 import { createPipLongPress } from "../lib/pip-long-press";
-import { derivePipLiveStatus, formatElapsedCompact, type PipChildStatus, type PipLiveStatus, type PipPhase } from "../lib/pip-status";
+import { derivePipLiveStatus, formatElapsedCompact, type PipLiveStatus, type PipPhase } from "../lib/pip-status";
 import { Pip } from "../mascot/Pip";
 import {
-  type PipDelegatedSession,
   type PipFooterRow,
-  type PipSessionsRow,
   type PipTurnMeta,
   spokenDuration,
 } from "../pi/turns";
 import type { MessageVersion } from "../pi/protocol";
+import { stripRunawayProtocolShell, visibleEditVersions } from "../pi/transcript";
 import {
   activeAgent,
   activePersonaCoat,
@@ -26,8 +25,6 @@ import {
   currentChildSessions,
   currentDaemonSession,
   conversationKey,
-  daemonSessionOfId,
-  daemonSessionTitle,
   draftModel,
   headingDaemonSession,
   isLeavingSession,
@@ -61,14 +58,12 @@ import {
 } from "../ui/motion";
 import { traceMotion } from "../ui/motion-trace";
 import { FOCUS_RING, HOVER_REVEAL, POPUP, PRESS, PRESS_SCALE } from "../ui/styles";
-import { uiHeight, uiType } from "../ui/typography";
+import { uiType } from "../ui/typography";
 import { PersonaAvatar } from "./PersonaAvatar";
 import { PipMessageAdornments, PipMessageHoverActions, pipMessageNode, registerPipMessageNode } from "./PipAdornments";
 import { PipBubbleBlocks, type PipBubbleRow } from "./Prose";
 import { closeEditHistory, editHistoryEscapeBlocked, editHistoryState, enterEditHistory, enterEditHistoryBridge, leaveEditHistory, toggleEditHistoryPin } from "./pip-edit-history";
 
-const HOVER_OPEN_MS = 100;
-const HOVER_CLOSE_MS = 160;
 const EDIT_HISTORY_SPRING_STIFFNESS = 170;
 const EDIT_HISTORY_SPRING_DAMPING = 26;
 
@@ -197,13 +192,14 @@ function useEditHistoryReveal(rowId: () => string, open: () => boolean) {
 }
 
 function PipEditHistoryVersion(props: { row: PipBubbleRow; version: MessageVersion; index: number }) {
-  const doc = computed(() => TextView.parse(mendSettledStrongEmphasis(props.version.content), { streaming: false }));
+  const content = computed(() => stripRunawayProtocolShell(props.version.content));
+  const doc = computed(() => TextView.parse(mendSettledStrongEmphasis(content()), { streaming: false }));
   const historyRow = computed<PipBubbleRow>(() => ({
     ...props.row,
     id: `${props.row.id}#edit-${props.index}`,
     blocks: doc().blocks,
     ...(doc().footnotes?.length ? { footnotes: doc().footnotes } : { footnotes: undefined }),
-    copyText: props.version.content,
+    copyText: content(),
     versions: undefined,
     edited: false,
     mediaOnly: false,
@@ -290,22 +286,7 @@ function phaseDotClass(phase: PipPhase): string {
   }
 }
 
-function childStatusLabel(status: PipChildStatus["status"]): string {
-  switch (status) {
-    case "working":
-      return tr("Working", "运行中");
-    case "blocked":
-      return tr("Needs confirmation", "待确认");
-    case "failed":
-      return tr("Failed", "失败");
-    case "interrupted":
-      return tr("Stopped", "已停止");
-    default:
-      return tr("Done", "已完成");
-  }
-}
-
-/** Floating Liquid Glass real-time status card shown when hovering any Pip avatar or typing bubble. */
+/** Floating Liquid Glass real-time status card opened on demand from a Pip avatar or the working label. */
 /** The coat of the persona chain on screen, falling back to the active persona for the card's own session. */
 const presenceOwner = () => personaOwnerOfSession(headingDaemonSession() ?? currentDaemonSession());
 const presenceCoat = () => personaCoatForDaemonSession(headingDaemonSession() ?? currentDaemonSession()) ?? activePersonaCoat();
@@ -314,19 +295,15 @@ const presenceAvatar = () => presenceOwner()?.avatar ?? personaAvatar();
 function PipStatusCard(props: {
   open: () => boolean;
   turnMeta?: () => PipTurnMeta | undefined;
-  onPointerEnter: () => void;
-  onPointerLeave: () => void;
-  onOpenSession: (id: string) => void;
-  /** Whether the hovered turn's process is unfolded in the stream. */
+  /** Whether the clicked turn's process is unfolded in the stream. */
   processOpen?: () => boolean;
-  /** Folds or unfolds the hovered turn's process into the stream. The card stays open:
-   * closing it under the pointer lands the pointer back on the avatar, which is a hover loop. */
+  /** Folds or unfolds the clicked turn's process into the stream. The card stays open. */
   onToggleProcess?: () => void;
 }) {
   const status = pipLiveStatus;
   const now = signal(Date.now());
 
-  // Tick the elapsed counter only while the hover card is open and Pip has an active start timestamp.
+  // Tick the elapsed counter only while the card is open and Pip has an active start timestamp.
   effect(() => {
     if (!props.open()) return;
     const startedAt = status().startedAt;
@@ -369,23 +346,25 @@ function PipStatusCard(props: {
 
   /** The one door to a settled turn's process lives here, on the avatar's card: the stream itself stays clean. */
   const showProcessToggle = () => !status().active && props.turnMeta?.()?.hasDetails === true && props.onToggleProcess !== undefined;
+  const detailLine = () => status().detail?.replace(/\s+/g, " ").trim();
 
   return (
-    <View
-      testID="pip-status-card"
-      onMouseEnter={props.onPointerEnter}
-      onMouseLeave={props.onPointerLeave}
-      class="w-68 select-none gap-2 p-3"
-    >
-      {/* Header: status dot + Pip · live phase + elapsed seconds */}
+    <View testID="pip-status-card" class="w-60 select-none gap-1.5 p-2.5">
+      {/* Header: avatar + Pip, with phase and elapsed seconds only while work is live. */}
       <View class="flex-row items-center gap-2">
         <View class="size-5 shrink-0 overflow-hidden rounded-full border-[0.5px] border-hairline bg-card">
           <PersonaAvatar avatar={presenceAvatar} coat={presenceCoat} size={20} still testID="pip-status-avatar" />
         </View>
-        <View class={`size-2 shrink-0 rounded-full ${phaseDotClass(status().phase)}`} />
+        <If when={status().active}>
+          <View class={`size-2 shrink-0 rounded-full ${phaseDotClass(status().phase)}`} />
+        </If>
         <Text class={`shrink-0 ${uiType("sm")} font-medium text-foreground`}>{status().name}</Text>
-        <Text class={`shrink-0 ${uiType("xs")} text-subtle`}>·</Text>
-        <Text class={`min-w-0 flex-1 truncate ${uiType("xs")} text-muted-foreground`}>{status().headline}</Text>
+        <If when={status().active}>
+          <>
+            <Text class={`shrink-0 ${uiType("xs")} text-subtle`}>·</Text>
+            <Text class={`min-w-0 flex-1 truncate ${uiType("xs")} text-muted-foreground`}>{status().headline}</Text>
+          </>
+        </If>
         <If when={elapsed()}>
           <Text testID="pip-status-elapsed" class={`shrink-0 ${uiType("xs")} tabular-nums text-subtle`}>
             {elapsed()}
@@ -393,10 +372,10 @@ function PipStatusCard(props: {
         </If>
       </View>
 
-      {/* Current active step / detail (active tool call, retry reason, dialog title, error) */}
-      <If when={status().detail}>
+      {/* The current action, never more than one ellipsized line. */}
+      <If when={status().active ? detailLine() : ""}>
         {(detail) => (
-          <View class="flex-row items-center gap-2 rounded-md corner-squircle bg-muted/55 px-2 py-1.5">
+          <View class="flex-row items-center gap-1.5">
             <If
               when={status().phase === "tool"}
               else={
@@ -409,193 +388,94 @@ function PipStatusCard(props: {
             >
               <View class="size-2.5 shrink-0 rounded-full border-[1.5px] border-input border-t-brand motion-safe:animate-spin" />
             </If>
-            <Text class={`min-w-0 flex-1 ${uiType("xs")} text-foreground`}>{detail()}</Text>
+            <Text testID="pip-status-detail" class={`min-w-0 flex-1 truncate ${uiType("xs")} text-foreground`}>
+              {detail()}
+            </Text>
           </View>
         )}
       </If>
 
-      {/* Recent completed steps inside the current in-flight turn */}
-      <If when={status().active && status().recentSteps.length > 0}>
-        <View class="gap-1 border-t border-hairline pt-2">
-          <Each of={status().recentSteps} key="index">
-            {(step) => (
-              <View class="flex-row items-center gap-1.5">
-                <Icon name="check" size={11} tone="subtle" />
-                <Text class={`min-w-0 flex-1 truncate ${uiType("xs")} text-subtle`}>{step()}</Text>
-              </View>
-            )}
-          </Each>
-        </View>
+      {/* Idle turn metadata: how long it took and what it did. */}
+      <If when={idleTurnLine()}>
+        <Text testID="pip-status-turn-summary" class={`truncate ${uiType("xs")} text-muted-foreground`}>
+          {idleTurnLine()}
+        </Text>
       </If>
 
-      {/* Running / blocked child sessions: clickable to jump straight in */}
-      <If when={status().activeChildren.length > 0}>
-        <View class="gap-1 border-t border-hairline pt-2">
-          <Text class={`${uiType("2xs")} font-medium text-subtle`}>{tr("Active sessions", "进行中的子会话")}</Text>
-          <Each of={status().activeChildren} key={(child) => child.id}>
-            {(child) => (
-              <BaseButton
-                testID={`pip-status-child-${child().id}`}
-                onPress={() => props.onOpenSession(child().id)}
-                class={`flex-row items-center gap-2 rounded-md corner-squircle px-2 py-1 ${PRESS} ${FOCUS_RING} hover:bg-accent active:bg-accent`}
-              >
-                <If
-                  when={child().status === "blocked"}
-                  else={<View class="size-2.5 shrink-0 rounded-full border-[1.5px] border-input border-t-brand motion-safe:animate-spin" />}
-                >
-                  <View class="size-2 shrink-0 rounded-full bg-warning" />
-                </If>
-                <Text class={`min-w-0 flex-1 truncate ${uiType("xs")} font-medium text-foreground`}>{child().title}</Text>
-                <Text class={`shrink-0 ${uiType("2xs")} text-subtle`}>
-                  {child().status === "blocked" ? childStatusLabel("blocked") : child().agentName}
-                </Text>
-                <Icon name="external" size={11} tone="subtle" />
-              </BaseButton>
-            )}
-          </Each>
-        </View>
+      <If when={showProcessToggle()}>
+        <BaseButton
+          testID="pip-process-toggle"
+          onPress={() => props.onToggleProcess?.()}
+          accessibilityLabel={(props.processOpen?.() ?? false) ? tr("Hide process", "收起过程") : tr("Show process", "查看过程")}
+          class={`-ml-1.5 self-start flex-row items-center gap-1 rounded-md corner-squircle px-1.5 py-0.5 ${PRESS} ${FOCUS_RING} hover:bg-accent active:bg-accent`}
+        >
+          <View
+            class={`transition-transform duration-200 ease-out-quint motion-reduce:transition-none ${
+              (props.processOpen?.() ?? false) ? "rotate-90" : ""
+            }`}
+          >
+            <Icon name="chevronRight" size={11} tone="subtle" />
+          </View>
+          <Text class={`${uiType("xs")} text-muted-foreground`}>
+            {(props.processOpen?.() ?? false) ? tr("Hide process", "收起过程") : tr("Show process", "查看过程")}
+          </Text>
+        </BaseButton>
       </If>
 
-      {/* Idle turn metadata (when hovering a delivered message's Pip avatar while Pip is at rest):
-          how long it took and what it did, plus the one door to its process in the stream. */}
-      <If when={idleTurnLine() || showProcessToggle()}>
-        <View class="gap-1 border-t border-hairline pt-2">
-          <If when={idleTurnLine()}>
-            <Text class={`${uiType("xs")} text-muted-foreground`}>{idleTurnLine()}</Text>
-          </If>
-          <If when={showProcessToggle()}>
-            <BaseButton
-              testID="pip-process-toggle"
-              onPress={() => props.onToggleProcess?.()}
-              accessibilityLabel={
-                (props.processOpen?.() ?? false) ? tr("Hide process", "收起过程") : tr("Show process", "查看过程")
-              }
-              class={`-ml-1.5 self-start flex-row items-center gap-1 rounded-md corner-squircle px-1.5 py-0.5 ${PRESS} ${FOCUS_RING} hover:bg-accent active:bg-accent`}
-            >
-              <View
-                class={`transition-transform duration-200 ease-out-quint motion-reduce:transition-none ${
-                  (props.processOpen?.() ?? false) ? "rotate-90" : ""
-                }`}
-              >
-                <Icon name="chevronRight" size={11} tone="subtle" />
-              </View>
-              <Text class={`${uiType("xs")} text-muted-foreground`}>
-                {(props.processOpen?.() ?? false) ? tr("Hide process", "收起过程") : tr("Show process", "查看过程")}
-              </Text>
-            </BaseButton>
-          </If>
-        </View>
-      </If>
-
-      {/* Quiet engine/model caption when idle */}
+      {/* Quiet engine/model caption when idle. */}
       <If when={!status().active && status().engineLabel}>
-        <Text class={`${uiType("2xs")} text-subtle`}>{status().engineLabel}</Text>
+        <Text class={`truncate ${uiType("2xs")} text-subtle`}>{status().engineLabel}</Text>
       </If>
     </View>
   );
 }
 
 /**
- * Reusable hoverable Pip avatar with a floating real-time status card.
+ * Reusable clickable Pip avatar with a floating real-time status card.
  * Anchors at the bottom-left of both the typing indicator and each delivered Pip bubble cluster.
  */
 export function PipAvatarBadge(props: {
   /** Active working indicator at the bottom (`true`) vs delivered message avatar (`false`). */
   active?: boolean;
-  /** Stable id for recycled List cells so switching cells closes any stray hover popover. */
+  /** Stable id for recycled List cells so switching cells closes any stray popover. */
   rowId?: () => string;
-  /** Optional metadata for a delivered turn (shown when hovering at rest). */
+  /** Optional metadata for a delivered turn (shown when clicked at rest). */
   turnMeta?: () => PipTurnMeta | undefined;
   /** Whether this turn's process is unfolded in the stream (the card's toggle reads it). */
   processOpen?: () => boolean;
   /** Folds or unfolds this turn's process into the stream. */
   onToggleProcess?: () => void;
-  /** Optional external hover/toggle controller so hovering the adjacent typing bubble shares the same card. */
+  /** Optional external open state, for the working footer's lifetime. */
   externalOpen?: () => boolean;
-  onExternalHover?: (hovering: boolean) => void;
-  onExternalToggle?: () => void;
+  onExternalOpenChange?: (open: boolean) => void;
   testID?: string;
+  /** Extra trigger content (the working label): one press target, never an outside press. */
+  children?: JSX.Element;
 }) {
   const localOpen = signal(false);
-  let openTimer: ReturnType<typeof setTimeout> | undefined;
-  let closeTimer: ReturnType<typeof setTimeout> | undefined;
-
   const isControlled = Boolean(props.externalOpen);
   const open = () => (props.externalOpen ? props.externalOpen() : localOpen());
 
-  const clearTimers = () => {
-    clearTimeout(openTimer);
-    clearTimeout(closeTimer);
-    openTimer = undefined;
-    closeTimer = undefined;
-  };
-
-  // Recycled list cells reset their hover state when bound to another row.
+  // Recycled list cells reset their open state when bound to another row.
   let boundId = untracked(() => props.rowId?.() ?? "");
   effect(() => {
     const nextId = props.rowId?.() ?? "";
     if (nextId !== boundId) {
       boundId = nextId;
-      clearTimers();
       localOpen.set(false);
     }
   });
 
-  cleanup(clearTimers);
-
-  const onEnter = () => {
-    if (props.onExternalHover) {
-      props.onExternalHover(true);
-      return;
-    }
-    clearTimeout(closeTimer);
-    closeTimer = undefined;
-    if (untracked(localOpen)) return;
-    clearTimeout(openTimer);
-    openTimer = setTimeout(() => {
-      openTimer = undefined;
-      localOpen.set(true);
-    }, HOVER_OPEN_MS);
-  };
-
-  const onLeave = () => {
-    if (props.onExternalHover) {
-      props.onExternalHover(false);
-      return;
-    }
-    clearTimeout(openTimer);
-    openTimer = undefined;
-    clearTimeout(closeTimer);
-    closeTimer = setTimeout(() => {
-      closeTimer = undefined;
-      localOpen.set(false);
-    }, HOVER_CLOSE_MS);
-  };
-
-  const onToggle = () => {
-    if (props.onExternalToggle) {
-      props.onExternalToggle();
-      return;
-    }
-    clearTimers();
-    localOpen.set(!untracked(localOpen));
-  };
-
   const status = pipLiveStatus;
   const isBusy = () => Boolean(props.active) && status().active;
   const avatarSize = () => (props.active ? 19 : 18);
-  const boxClass = () => "size-7";
 
   return (
     <Popover
       open={open()}
       onOpenChange={(e) => {
-        clearTimers();
-        if (isControlled) {
-          if (!e.open) props.onExternalHover?.(false);
-        } else {
-          localOpen.set(e.open);
-        }
+        if (isControlled) props.onExternalOpenChange?.(e.open);
+        else localOpen.set(e.open);
       }}
       placement="top"
       align="start"
@@ -613,29 +493,18 @@ export function PipAvatarBadge(props: {
           testID={props.testID ?? (props.active ? "pip-active-avatar" : "pip-message-avatar")}
           accessibilityLabel={`${status().name}: ${status().headline}`}
           accessibilityState={{ busy: isBusy(), expanded: open() }}
-          onMouseEnter={onEnter}
-          onMouseLeave={onLeave}
-          onPress={onToggle}
-          class={`relative ${boxClass()} shrink-0 select-none items-center justify-center overflow-hidden rounded-full border-[0.5px] border-hairline bg-card/90 ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:border-hairline-hover hover:bg-card`}
+          class={`shrink-0 flex-row items-center gap-3.5 rounded-full ${FOCUS_RING}`}
         >
-          <PersonaAvatar avatar={presenceAvatar} coat={presenceCoat} size={personaAvatar() ? 28 : avatarSize()} mood={props.active ? pipMood() : "idle"} still={!props.active} />
+          <View
+            class={`size-7 shrink-0 select-none items-center justify-center overflow-hidden rounded-full border-[0.5px] border-hairline bg-card/90 ${PRESS} ${PRESS_SCALE} hover:border-hairline-hover hover:bg-card`}
+          >
+            <PersonaAvatar avatar={presenceAvatar} coat={presenceCoat} size={personaAvatar() ? 28 : avatarSize()} mood={props.active ? pipMood() : "idle"} still={!props.active} />
+          </View>
+          {props.children}
         </View>
       }
     >
-      <PipStatusCard
-        open={open}
-        turnMeta={props.turnMeta}
-        onPointerEnter={onEnter}
-        onPointerLeave={onLeave}
-        onOpenSession={(id) => {
-          clearTimers();
-          if (isControlled) props.onExternalHover?.(false);
-          else localOpen.set(false);
-          void openDaemonSession(id);
-        }}
-        processOpen={props.processOpen}
-        onToggleProcess={props.onToggleProcess}
-      />
+      <PipStatusCard open={open} turnMeta={props.turnMeta} processOpen={props.processOpen} onToggleProcess={props.onToggleProcess} />
     </Popover>
   );
 }
@@ -810,7 +679,7 @@ function TypingBubbleHandoff(props: { show: () => boolean; onMountedChange?: (mo
 }
 
 /**
- * Quiet working row for Pip conversations; the avatar and label share a live status card.
+ * Quiet working row for Pip conversations; the avatar and label share a click-open live status card.
  * Reserves a constant 48pt (`h-12`) slot so starting and settling a run never
  * shifts the scroll content height.
  */
@@ -834,39 +703,6 @@ export function PipWorkingFooter(props: { anchor?: (node: ViewRef | undefined) =
   const typing = signal(untracked(() => isChatActive() && composing()));
   const typingBubbleMounted = signal(untracked(() => isChatActive() && composing()));
   let exitTimer: ReturnType<typeof setTimeout> | undefined;
-  let openTimer: ReturnType<typeof setTimeout> | undefined;
-  let closeTimer: ReturnType<typeof setTimeout> | undefined;
-
-  const clearHoverTimers = () => {
-    clearTimeout(openTimer);
-    clearTimeout(closeTimer);
-    openTimer = undefined;
-    closeTimer = undefined;
-  };
-
-  const handleHover = (hovering: boolean) => {
-    clearTimeout(openTimer);
-    clearTimeout(closeTimer);
-    openTimer = undefined;
-    closeTimer = undefined;
-    if (hovering) {
-      if (untracked(cardOpen)) return;
-      openTimer = setTimeout(() => {
-        openTimer = undefined;
-        cardOpen.set(true);
-      }, HOVER_OPEN_MS);
-    } else {
-      closeTimer = setTimeout(() => {
-        closeTimer = undefined;
-        cardOpen.set(false);
-      }, HOVER_CLOSE_MS);
-    }
-  };
-
-  const handleToggle = () => {
-    clearHoverTimers();
-    cardOpen.set(!untracked(cardOpen));
-  };
 
   effect(() => {
     if (isLeavingSession()) return;
@@ -880,7 +716,6 @@ export function PipWorkingFooter(props: { anchor?: (node: ViewRef | undefined) =
         if (reduced) opacity.set(1);
         else void opacity.timing(1, { duration: 160, easing: EASING.entrance });
       } else if (shown()) {
-        clearHoverTimers();
         cardOpen.set(false);
         if (reduced) {
           opacity.set(0);
@@ -895,7 +730,6 @@ export function PipWorkingFooter(props: { anchor?: (node: ViewRef | undefined) =
 
   cleanup(() => {
     clearTimeout(exitTimer);
-    clearHoverTimers();
     void opacity.stop();
   });
 
@@ -914,31 +748,20 @@ export function PipWorkingFooter(props: { anchor?: (node: ViewRef | undefined) =
     <View ref={(node: ViewRef) => { footNode = node; props.anchor?.(node); }} class="h-12 w-full max-w-180 select-none justify-end self-center pb-1">
       <If when={shown()}>
         <View testID="pip-working-row" class="h-7 w-full flex-row items-center gap-3.5" style={{ opacity }}>
-          <PipAvatarBadge
-            active
-            testID="pip-active-avatar"
-            externalOpen={cardOpen}
-            onExternalHover={handleHover}
-            onExternalToggle={handleToggle}
-          />
-          <View
-            testID="pip-working-label"
-            role="button"
-            accessibilityLabel={`${status().name}: ${status().headline}`}
-            accessibilityState={{ busy: isChatActive() }}
-            onMouseEnter={() => handleHover(true)}
-            onMouseLeave={() => handleHover(false)}
-            onPress={handleToggle}
-            class={`relative h-7 min-w-0 max-w-full justify-center items-start rounded-sm ${FOCUS_RING}`}
-            style={{ minWidth: typingBubbleMounted() ? 56 : 0 }}
-          >
-            <View class="absolute bottom-0 left-0">
-              <TypingBubbleHandoff show={typing} onMountedChange={(mounted) => typingBubbleMounted.set(mounted)} />
+          <PipAvatarBadge active testID="pip-active-avatar" externalOpen={cardOpen} onExternalOpenChange={(open) => cardOpen.set(open)}>
+            <View
+              testID="pip-working-label"
+              class="relative h-7 min-w-0 max-w-full justify-center items-start rounded-sm"
+              style={{ minWidth: typingBubbleMounted() ? 56 : 0 }}
+            >
+              <View class="absolute bottom-0 left-0">
+                <TypingBubbleHandoff show={typing} onMountedChange={(mounted) => typingBubbleMounted.set(mounted)} />
+              </View>
+              <If when={!typing() && !handoffQuiet()}>
+                <Text testID="pip-waiting-label" class={`truncate ${uiType("xs")} text-muted-foreground`}>{label()}</Text>
+              </If>
             </View>
-            <If when={!typing() && !handoffQuiet()}>
-              <Text testID="pip-waiting-label" class={`truncate ${uiType("xs")} text-muted-foreground`}>{label()}</Text>
-            </If>
-          </View>
+          </PipAvatarBadge>
         </View>
       </If>
     </View>
@@ -949,7 +772,7 @@ export function PipWorkingFooter(props: { anchor?: (node: ViewRef | undefined) =
  * One iMessage-style incoming SMS bubble from Pip:
  * - Soft neutral gray bubble (`bg-sms-incoming`) with cluster-aware corner radii
  *   and a crisp curved bottom-left tail on the last bubble of the cluster.
- * - Pip's hoverable avatar sits cleanly at the bottom-left beside the final bubble's tail.
+ * - Pip's clickable avatar sits cleanly at the bottom-left beside the final bubble's tail.
  * - New live bubbles pop out from `left bottom` as the reveal queue mounts them.
  */
 export function PipBubbleView(props: {
@@ -958,6 +781,7 @@ export function PipBubbleView(props: {
   onToggleProcess?: () => void;
 }) {
   const historyKey = () => `${conversationKey()}:${props.row.id}`;
+  const editVersions = computed(() => visibleEditVersions(props.row.versions));
   const historyOpen = () => editHistoryState(historyKey()).open;
   const historyReveal = useEditHistoryReveal(historyKey, historyOpen);
   let historyScroll: ScrollRef | null = null;
@@ -1067,7 +891,7 @@ export function PipBubbleView(props: {
   cleanup(() => tapbackPress.dispose());
   const leaveBubble = () => {
     tapbackPress.cancel();
-    if ((props.row.versions?.length ?? 0) > 1) leaveEditHistory(historyKey(), "bridge");
+    if (editVersions().length > 1) leaveEditHistory(historyKey(), "bridge");
   };
   const openPersonaActions = () => {
     const node = pipMessageNode(props.row.id) ?? bubbleNode();
@@ -1111,7 +935,7 @@ export function PipBubbleView(props: {
         </If>
       </View>
       <View class="min-w-0 flex-1 items-start">
-        <If when={(props.row.versions?.length ?? 0) > 1}>
+        <If when={editVersions().length > 1}>
           <View
             testID="pip-edit-history-region"
             selectable
@@ -1124,7 +948,7 @@ export function PipBubbleView(props: {
               class="pb-1.5"
               onLayout={(e) => {
                 historyReveal.measure(e.bounds.size.height);
-                const scrollKey = `${props.row.id}:${props.row.versions?.length ?? 0}:${e.bounds.size.height}`;
+                const scrollKey = `${props.row.id}:${editVersions().length}:${e.bounds.size.height}`;
                 if (historyScroll && historyScrolledKey !== scrollKey) {
                   historyScrolledKey = scrollKey;
                   clearTimeout(historyScrollTimer);
@@ -1147,7 +971,7 @@ export function PipBubbleView(props: {
                   onLayout={(e) => { historyContentHeight = e.bounds.size.height; syncHistoryScrollable(); }}
                   onWheel={historyScrollable() ? historyWheel : undefined}
                 >
-                  <Each of={props.row.versions?.slice(0, -1) ?? []} key={(version, index) => `${props.row.id}:${index}:${version.at}:${version.content.length}`}>
+                  <Each of={editVersions().slice(0, -1)} key={(version, index) => `${props.row.id}:${index}:${version.at}:${version.content.length}`}>
                     {(version, index) => <PipEditHistoryVersion row={props.row} version={version()} index={index()} />}
                   </Each>
                 </View>
@@ -1162,7 +986,7 @@ export function PipBubbleView(props: {
               testID="pip-sms-bubble"
               ref={(node: ViewRef | undefined) => bubbleNode.set(node)}
               selectable
-              onMouseEnter={() => { if ((props.row.versions?.length ?? 0) > 1) enterEditHistoryBridge(historyKey()); }}
+              onMouseEnter={() => { if (editVersions().length > 1) enterEditHistoryBridge(historyKey()); }}
               onMouseLeave={leaveBubble}
               onContextMenu={contextMenu}
               onPressDown={tapbackPress.down}
@@ -1181,13 +1005,13 @@ export function PipBubbleView(props: {
             </View>
           }
         >
-          <View testID="pip-sms-bubble" ref={(node: ViewRef | undefined) => bubbleNode.set(node)} style={{ ...entrance, visibility: pipReplyCoveredId() === props.row.id ? "hidden" : "visible" }} class={`relative max-w-[74%] ${tapbackHighlighted() ? "shadow-sm" : ""}`} onMouseEnter={() => { if ((props.row.versions?.length ?? 0) > 1) enterEditHistoryBridge(historyKey()); }} onMouseLeave={leaveBubble} onContextMenu={contextMenu} onPressDown={tapbackPress.down} onMouseMove={tapbackPress.move} onPressUp={tapbackPress.up} onPress={tapbackPress.cancel}>
+          <View testID="pip-sms-bubble" ref={(node: ViewRef | undefined) => bubbleNode.set(node)} style={{ ...entrance, visibility: pipReplyCoveredId() === props.row.id ? "hidden" : "visible" }} class={`relative max-w-[74%] ${tapbackHighlighted() ? "shadow-sm" : ""}`} onMouseEnter={() => { if (editVersions().length > 1) enterEditHistoryBridge(historyKey()); }} onMouseLeave={leaveBubble} onContextMenu={contextMenu} onPressDown={tapbackPress.down} onMouseMove={tapbackPress.move} onPressUp={tapbackPress.up} onPress={tapbackPress.cancel}>
             {isPersonaSession() ? <PipMessageAdornments scope={personaScope()} target={messageTarget()} side="left" /> : null}
             {isPersonaSession() ? <PipMessageHoverActions side="left" onPress={openPersonaActions} /> : null}
             <PipBubbleBlocks row={props.row} />
           </View>
         </If>
-        <If when={(props.row.versions?.length ?? 0) > 1}>
+        <If when={editVersions().length > 1}>
           <View
             testID="pip-message-edited"
             role="button"
@@ -1204,90 +1028,6 @@ export function PipBubbleView(props: {
         </If>
       </View>
     </View>
-  );
-}
-
-/** Clean clickable cards for child sessions Pip dispatched or relayed work into, reading live daemon state. */
-export function PipSessionsView(props: { row: PipSessionsRow }) {
-  return (
-    <View testID="pip-delegated-sessions" class="max-w-[76%] flex-row flex-wrap gap-1.5 py-0.5">
-      <Each of={props.row.sessions} key={(s) => s.toolId}>
-        {(ref) => <PipSessionChip session={ref()} />}
-      </Each>
-    </View>
-  );
-}
-
-function PipSessionChip(props: { session: PipDelegatedSession }) {
-  const live = () => (props.session.sessionId ? daemonSessionOfId(props.session.sessionId) : undefined);
-  const title = () => {
-    const ds = live();
-    return (ds ? daemonSessionTitle(ds, "") : "") || props.session.title;
-  };
-  const agent = () => live()?.agentName ?? props.session.agent;
-  const status = () => (props.session.failed ? "failed" : live()?.status ?? "idle");
-  const clickable = () => Boolean(props.session.sessionId && live());
-
-  const chipBody = () => (
-    <>
-      <If
-        when={status() === "working"}
-        else={
-          <If
-            when={status() === "blocked"}
-            else={
-              <If
-                when={status() === "failed" || status() === "interrupted"}
-                else={<Icon name="check" size={12} tone="subtle" />}
-              >
-                <Icon name="x" size={12} tone="destructive" />
-              </If>
-            }
-          >
-            <View class="size-2 shrink-0 rounded-full bg-warning" />
-          </If>
-        }
-      >
-        <View class="size-2.5 shrink-0 rounded-full border-[1.5px] border-input border-t-brand motion-safe:animate-spin" />
-      </If>
-      <Text class={`max-w-56 truncate ${uiType("xs")} font-medium text-foreground`}>{title()}</Text>
-      <If when={agent()}>
-        <Text class={`shrink-0 ${uiType("2xs")} text-subtle`}>{agent()}</Text>
-      </If>
-      <If when={status() === "working" || status() === "blocked"}>
-        <Text class={`shrink-0 ${uiType("2xs")} ${status() === "blocked" ? "text-warning" : "text-brand-text"}`}>
-          {childStatusLabel(status())}
-        </Text>
-      </If>
-      <If when={clickable()}>
-        <Icon name="external" size={11} tone="subtle" />
-      </If>
-    </>
-  );
-
-  return (
-    <If
-      when={clickable()}
-      else={
-        <View
-          testID="pip-session-chip"
-          class={`${uiHeight(28)} select-none flex-row items-center gap-1.5 rounded-[14px] corner-squircle border-[0.5px] border-hairline bg-card/80 px-3`}
-        >
-          {chipBody()}
-        </View>
-      }
-    >
-      <BaseButton
-        testID="pip-session-chip"
-        onPress={() => {
-          if (props.session.sessionId) void openDaemonSession(props.session.sessionId);
-        }}
-        accessibilityLabel={tr(`Open session ${title()}`, `打开会话「${title()}」`)}
-        class={`${uiHeight(28)} select-none flex-row items-center gap-1.5 rounded-[14px] corner-squircle border-[0.5px] border-hairline bg-card/85 px-3 ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:border-hairline-hover hover:bg-accent active:bg-accent`}
-      >
-        {chipBody()}
-      </BaseButton>
-    </If>
   );
 }
 

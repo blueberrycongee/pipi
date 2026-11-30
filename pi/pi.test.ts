@@ -4,7 +4,7 @@ import { type Exit, PiClient, type Transport } from "./client";
 import { DaemonClient } from "./daemon";
 import { createLineSplitter } from "./jsonl";
 import { sessionTitle } from "./sessions";
-import { firstVisualRowDiff, type Row, sameVisualRows, Transcript, toolSummary, withoutPreamble, withoutImageNotes } from "./transcript";
+import { firstVisualRowDiff, type Row, sameVisualRows, stripRunawayProtocolShell, Transcript, toolSummary, visibleEditVersions, withoutPreamble, withoutImageNotes } from "./transcript";
 import { type ActivityRow, buildDisplayRows, classifyTool, describeActivity, describeToolCall, describeToolsSummary, displayRowIds, elapsedSeconds, spokenDuration, stableDisplayRows, type TurnHeaderRow } from "./turns";
 
 
@@ -1023,7 +1023,7 @@ test("delivery groups never reach across a visible message, but do reach across 
   expect(hidden[0].kind === "delivery-group" && hidden[0].items.map((item) => item.id)).toEqual(["d5", "d6"]);
 });
 
-test("delivery groups never reach across visible media or a delegated-session row", () => {
+test("delivery groups never reach across visible media, while hidden session orchestration adds no row", () => {
   const media: Row = { kind: "media", id: "m1", title: "Shots", items: [{ id: "shot", path: "/repo/shot.png", kind: "image", title: "Shot" }] };
   const aroundMedia = buildDisplayRows(
     [deliveryRow("d1", "s_a", "Audit API"), media, deliveryRow("d2", "s_a", "Audit API")],
@@ -1050,7 +1050,41 @@ test("delivery groups never reach across visible media or a delegated-session ro
     undefined,
     { persona: true, lang: "en" },
   );
-  expect(aroundDelegation.map((row) => row.kind)).toEqual(["delivery", "pip-sessions", "delivery"]);
+  expect(aroundDelegation.map((row) => row.kind)).toEqual(["delivery-group"]);
+  expect(aroundDelegation[0].kind === "delivery-group" && aroundDelegation[0].items.map((item) => item.id)).toEqual(["d3", "d4"]);
+});
+
+test("session_start, session_send, and session_stop alone leave no visible persona rows", () => {
+  const orchestration: Row[] = [
+    {
+      kind: "tool",
+      id: "start1",
+      name: "session_start",
+      args: { agent: "codex", title: "audit" },
+      status: "done",
+      output: '{"id":"s1","title":"audit"}',
+      images: 0,
+    },
+    {
+      kind: "tool",
+      id: "send1",
+      name: "session_send",
+      args: { session: "s1", message: "continue" },
+      status: "done",
+      output: '{"id":"s1","queued":true}',
+      images: 0,
+    },
+    {
+      kind: "tool",
+      id: "stop1",
+      name: "session_stop",
+      args: { session: "s1" },
+      status: "done",
+      output: '{"id":"s1","stopped":true}',
+      images: 0,
+    },
+  ];
+  expect(buildDisplayRows(orchestration, false, {}, undefined, { persona: true, lang: "en" })).toEqual([]);
 });
 
 test("an unchanged delivery group keeps its row object, and growth keeps its row id", () => {
@@ -2485,6 +2519,90 @@ test("message_edit preserves the answer row and all versions, with no streamed c
   expect(t.rows().filter((r) => r.kind === "text")).toHaveLength(2);
 });
 
+const runawayPromptShell = `<no-reply/>
+user
+<USER_REQUEST>
+<pipi-message from="s_fe4b962a" title="pipi" agent="Antigravity" status="idle">
+修复「已编辑」历史气泡中出现协议尾巴的问题
+</pipi-message>
+</USER_REQUEST>
+<ADDITIONAL_METADATA>
+The current local time is: 2026-11-29T01:10:02+08:00.
+</ADDITIONAL_METADATA>`;
+const bareRunawayPromptShell = runawayPromptShell.replace(/^<no-reply\/>\nuser\n/, "");
+
+test("a runaway prompt shell after <no-reply/> never becomes an edit confirmation bubble", () => {
+  const t = new Transcript();
+  t.load([{ role: "user", content: "hi", timestamp: 1 }, { role: "assistant", content: [{ type: "text", text: "original" }], timestamp: 2, editKey: "answer", stopReason: "stop" } as never]);
+  t.apply({ type: "agent_start" });
+  t.apply({ type: "message_edit", key: "answer", versions: [{ content: "original", at: 2 }, { content: "latest", at: 5 }] });
+  t.apply({ type: "message_start", message: { role: "assistant", content: [], turnStart: true } as never });
+  t.apply({ type: "message_update", assistantMessageEvent: { type: "text_start", contentIndex: 0 } });
+  const chunks = [
+    "<no-reply/>",
+    "\nuser",
+    "\n<USER_REQUEST>",
+    '\n<pipi-message from="s_fe4b962a" title="pipi" agent="Antigravity" status="idle">',
+    "\n修复「已编辑」历史气泡中出现协议尾巴的问题",
+    "\n</pipi-message>\n</USER_REQUEST>",
+    "\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-11-29T01:10:02+08:00.\n</ADDITIONAL_METADATA>",
+  ];
+  let streamed = "";
+  for (const delta of chunks) {
+    streamed += delta;
+    t.apply({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta } });
+    expect(t.rows().filter((row) => row.kind === "text")).toHaveLength(1);
+  }
+  expect(streamed).toBe(runawayPromptShell);
+  t.apply({ type: "message_update", assistantMessageEvent: { type: "text_end", contentIndex: 0, content: runawayPromptShell } });
+  t.apply({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: runawayPromptShell }], stopReason: "stop", timestamp: 6 } as never });
+  t.apply({ type: "agent_settled" });
+  const rows = t.rows().filter((row) => row.kind === "text");
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toMatchObject({ text: "latest" });
+});
+
+test("runaway protocol shells strip from replayed answers and edit versions", () => {
+  const originalPolluted = `first answer\n\n${bareRunawayPromptShell}`;
+  const latestPolluted = `latest answer\n\n${bareRunawayPromptShell}`;
+  const versions = [
+    { content: originalPolluted, at: 1 },
+    { content: bareRunawayPromptShell, at: 2 },
+    { content: "latest answer", at: 3 },
+  ];
+  expect(visibleEditVersions(versions)).toEqual([
+    { content: "first answer", at: 1 },
+    { content: "latest answer", at: 3 },
+  ]);
+  expect(visibleEditVersions([{ content: runawayPromptShell.replace("<no-reply/>", "[edited]"), at: 4 }])).toEqual([]);
+
+  const t = new Transcript();
+  t.load([
+    { role: "user", content: "hi", timestamp: 1 } as never,
+    { role: "assistant", content: [{ type: "text", text: latestPolluted }], timestamp: 2, editKey: "answer", versions, stopReason: "stop" } as never,
+  ]);
+  const row = t.rows().find((entry) => entry.kind === "text");
+  expect(row).toMatchObject({ text: "latest answer" });
+  expect(row?.kind === "text" ? row.versions : undefined).toEqual([
+    { content: "first answer", at: 1 },
+    { content: "latest answer", at: 3 },
+  ]);
+  t.apply({ type: "message_edit", key: "answer", versions: [{ content: bareRunawayPromptShell, at: 4 }, { content: "rewritten answer", at: 5 }] });
+  const updated = t.rows().find((entry) => entry.kind === "text");
+  expect(updated).toMatchObject({ text: "rewritten answer" });
+  expect(updated?.kind === "text" ? updated.versions : undefined).toEqual([{ content: "rewritten answer", at: 5 }]);
+
+  const xmlDiscussion = "Discuss `<USER_REQUEST>` and `</pipi-message>` without the full shell, plus <div>HTML</div>.";
+  const incompleteShell = "<USER_REQUEST>\n<pipi-message>discussion only";
+  const xmlCode = "```xml\n<USER_REQUEST>example</USER_REQUEST>\n```";
+  const fencedShell = `\`\`\`xml\n${bareRunawayPromptShell}\n\`\`\``;
+  expect(stripRunawayProtocolShell(`tell the user\n${bareRunawayPromptShell}`)).toBe("tell the user");
+  expect(stripRunawayProtocolShell(xmlDiscussion)).toBe(xmlDiscussion);
+  expect(stripRunawayProtocolShell(incompleteShell)).toBe(incompleteShell);
+  expect(stripRunawayProtocolShell(xmlCode)).toBe(xmlCode);
+  expect(stripRunawayProtocolShell(fencedShell)).toBe(fencedShell);
+});
+
 test("a pure no-op background wake withholds <no-reply/> live and replays without an empty turn", () => {
   const envelope = '<pipi-message from="s_child" title="Worker" agent="Pi" status="idle">\nstatus synced\n</pipi-message>';
   const finalMessage = {
@@ -2592,8 +2710,7 @@ test("a background relay that reviews screenshots before session_send withholds 
   expect(liveTool).toMatchObject({ kind: "tool", name: "read_file", status: "done", silentOrchestration: true });
   const liveDisplay = buildDisplayRows(live.rows(), false, {}, undefined, { persona: true });
   expect(liveDisplay.some((row) => row.kind === "text")).toBe(false);
-  const liveSessions = liveDisplay.find((row) => row.kind === "pip-sessions");
-  expect(liveSessions).toMatchObject({ kind: "pip-sessions", pip: { lead: true, tail: true }, sessions: [{ sessionId: "s_next", title: "Deploy follower" }] });
+  expect(liveDisplay.map((row) => row.kind)).toEqual(["delivery"]);
 
   const replayed = new Transcript(() => "en", { persona: () => true });
   replayed.load([
@@ -2607,7 +2724,7 @@ test("a background relay that reviews screenshots before session_send withholds 
   expect(replayed.rows().find((row) => row.kind === "tool" && row.name === "read_file")).toMatchObject({ status: "done", silentOrchestration: true });
   const replayDisplay = buildDisplayRows(replayed.rows(), false, {}, undefined, { persona: true });
   expect(replayDisplay.some((row) => row.kind === "text")).toBe(false);
-  expect(replayDisplay.some((row) => row.kind === "pip-sessions")).toBe(true);
+  expect(replayDisplay.map((row) => row.kind)).toEqual(["delivery"]);
 
   // The bridge's replay order also lists a result before the assistant message holding its call.
   const bridged = new Transcript(() => "en", { persona: () => true });
@@ -2619,6 +2736,58 @@ test("a background relay that reviews screenshots before session_send withholds 
   ]);
   expect(bridged.rows().some((row) => row.kind === "text")).toBe(false);
   expect(bridged.rows().find((row) => row.kind === "tool" && row.name === "read_file")).toMatchObject({ status: "done", silentOrchestration: true });
+});
+
+test("a runaway prompt shell in a background relay is scrubbed without losing orchestration state", () => {
+  const envelope = '<pipi-message from="s_child" title="Worker" agent="Pi" status="idle">\nfinished\n</pipi-message>';
+  const sendCall = { type: "toolCall", id: "send1", name: "session_send", arguments: { session: "s_next", message: "continue" } };
+
+  const live = new Transcript(() => "en", { persona: () => true });
+  const update = (assistantMessageEvent: object) => live.apply({ type: "message_update", assistantMessageEvent } as never);
+  live.apply({ type: "agent_start" });
+  live.apply({ type: "message_start", message: { role: "user", content: envelope, timestamp: 1 } as never });
+  live.apply({ type: "message_start", message: { role: "assistant", content: [] } as never });
+  update({ type: "toolcall_start", contentIndex: 0, id: "send1", toolName: "session_send" });
+  update({ type: "toolcall_end", contentIndex: 0, toolCall: sendCall });
+  live.apply({ type: "tool_execution_start", toolCallId: "send1", toolName: "session_send", args: sendCall.arguments });
+  live.apply({
+    type: "tool_execution_end",
+    toolCallId: "send1",
+    toolName: "session_send",
+    result: { content: [{ type: "text", text: '{"id":"s_next"}' }] },
+    isError: false,
+  });
+  live.apply({ type: "message_end", message: { role: "assistant", content: [sendCall], stopReason: "toolUse", timestamp: 2 } as never });
+  live.apply({ type: "message_start", message: { role: "assistant", content: [] } as never });
+  update({ type: "text_start", contentIndex: 0 });
+  for (const delta of ["<no-reply/>", "\nuser\n<USER_REQUEST>", runawayPromptShell.slice("<no-reply/>\nuser\n<USER_REQUEST>".length)]) {
+    update({ type: "text_delta", contentIndex: 0, delta });
+    expect(live.rows().some((row) => row.kind === "text")).toBe(false);
+  }
+  update({ type: "text_end", contentIndex: 0, content: runawayPromptShell });
+  live.apply({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: runawayPromptShell }], stopReason: "stop", timestamp: 3 } as never });
+  expect(live.rows().some((row) => row.kind === "text")).toBe(false);
+  live.apply({ type: "agent_settled" });
+  expect(live.rows().some((row) => row.kind === "text")).toBe(false);
+  expect(live.rows().find((row) => row.kind === "tool" && row.name === "session_send")).toMatchObject({ status: "done", silentOrchestration: true });
+
+  const replay = (isError: boolean) => {
+    const t = new Transcript(() => "en", { persona: () => true });
+    t.load([
+      { role: "user", content: envelope, timestamp: 1 } as never,
+      { role: "assistant", content: [sendCall, { type: "text", text: runawayPromptShell }], stopReason: "stop", timestamp: 2 } as never,
+      { role: "toolResult", toolCallId: "send1", toolName: "session_send", content: [{ type: "text", text: isError ? "no such session" : '{"id":"s_next"}' }], isError, timestamp: 3 } as never,
+    ]);
+    return t;
+  };
+
+  const success = replay(false);
+  expect(success.rows().some((row) => row.kind === "text")).toBe(false);
+  expect(success.rows().find((row) => row.kind === "tool" && row.name === "session_send")).toMatchObject({ status: "done", silentOrchestration: true });
+
+  const failed = replay(true);
+  expect(failed.rows().some((row) => row.kind === "text" && row.text.includes("USER_REQUEST"))).toBe(false);
+  expect(failed.rows().some((row) => row.kind === "tool" && row.silentOrchestration)).toBe(false);
 });
 
 test("<no-reply/> survives in user, non-persona, file-delivery, and substantive-prose turns", () => {
@@ -2743,7 +2912,7 @@ test("<no-reply/> survives in user, non-persona, file-delivery, and substantive-
   expect(inline.rows().some((row) => row.kind === "text" && row.text === "Done <no-reply/>")).toBe(true);
 });
 
-test("session_start chips survive a trailing delegation-only slice in one persona turn", () => {
+test("session_start calls in a trailing delegation-only slice add no visible persona rows", () => {
   const t0 = 1;
   const t = new Transcript(() => "en", { persona: () => true });
   t.load([
@@ -2765,8 +2934,9 @@ test("session_start chips survive a trailing delegation-only slice in one person
     { role: "toolResult", toolCallId: "sess2", toolName: "session_start", content: [{ type: "text", text: '{"id":"s2","title":"test"}' }], isError: false, timestamp: 8 } as never,
   ]);
   const display = buildDisplayRows(t.rows(), false, {}, undefined, { persona: true });
-  const sessions = display.find((row) => row.kind === "pip-sessions");
-  expect(sessions).toMatchObject({ kind: "pip-sessions", sessions: [{ sessionId: "s1" }, { sessionId: "s2" }] });
+  expect(display.map((row) => row.kind)).toEqual(["user", "text", "text", "pip-footer"]);
+  expect(display.some((row) => row.kind === "text" && row.text === "first")).toBe(true);
+  expect(display.some((row) => row.kind === "text" && row.text === "Chart below — Codex on the numbers, Pi on the test.")).toBe(true);
 });
 
 test("a failed background relay restores a held <no-reply/> instead of filtering it", () => {

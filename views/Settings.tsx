@@ -1,4 +1,4 @@
-import { computed, effect, openUrl, platform, Scroll, signal, Text, untracked, View } from "nsh";
+import { computed, effect, keymap, openUrl, platform, Scroll, signal, Text, untracked, View } from "nsh";
 import type { JSX } from "nsh";
 import { AlertDialog, Button as BaseButton, Popover, Tab, Tabs } from "nsh/base";
 import type { AcpDistribution, AgentHarnessStatus, RuntimeMode } from "../agents/types";
@@ -1204,12 +1204,12 @@ function General() {
             wallpaperFolder()
               ? `${tildePath(wallpaperFolder()!, backend().home())} · ${
                   DYNAMIC_WALLPAPER_ENABLED
-                    ? tr("⌘U rotates images, videos & Wallpaper Engine folders.", "按 ⌘U 随机切换图片、视频或 Wallpaper Engine 文件夹。")
-                    : tr("⌘U picks a random image from this folder.", "按 ⌘U 从此文件夹随机切换壁纸。")
+                    ? tr(`${keymap.label("mod+u")} rotates images, videos & Wallpaper Engine folders.`, `按 ${keymap.label("mod+u")} 随机切换图片、视频或 Wallpaper Engine 文件夹。`)
+                    : tr(`${keymap.label("mod+u")} picks a random image from this folder.`, `按 ${keymap.label("mod+u")} 从此文件夹随机切换壁纸。`)
                 }`
               : DYNAMIC_WALLPAPER_ENABLED
-                ? tr("Choose a folder (or Wallpaper Engine Workshop folder) so ⌘U can rotate wallpapers.", "选择壁纸或 Wallpaper Engine 创意工坊目录，随时按 ⌘U 随机切换。")
-                : tr("Choose a folder so ⌘U can rotate random wallpapers.", "选择一个壁纸文件夹，随时按 ⌘U 随机切换背景。")
+                ? tr(`Choose a folder (or Wallpaper Engine Workshop folder) so ${keymap.label("mod+u")} can rotate wallpapers.`, `选择壁纸或 Wallpaper Engine 创意工坊目录，随时按 ${keymap.label("mod+u")} 随机切换。`)
+                : tr(`Choose a folder so ${keymap.label("mod+u")} can rotate random wallpapers.`, `选择一个壁纸文件夹，随时按 ${keymap.label("mod+u")} 随机切换背景。`)
           }
         >
           <View class="flex-row items-center gap-2">
@@ -1477,7 +1477,7 @@ function ArchivePage() {
     const { action } = await AlertDialog.show({
       title: tr("Delete this archived session?", "删除此归档会话？"),
       description: tr(
-        `“${title}” will be permanently removed from this Mac. This cannot be undone.`,
+        `“${title}” will be permanently removed from this device. This cannot be undone.`,
         `「${title}」将从此设备永久删除，此操作无法撤销。`,
       ),
       actions: [

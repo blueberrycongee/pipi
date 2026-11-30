@@ -74,20 +74,26 @@ const expectMediaActionStrip = (app: Awaited<ReturnType<typeof launch>>, mediaSe
   expect(near(action.y + action.height / 2, bridge.y + bridge.height / 2)).toBe(true);
 };
 
-const reactAndExpectRoom = async (app: Awaited<ReturnType<typeof launch>>, first: string, second: string) => {
+const reactAndExpectCompactCluster = async (app: Awaited<ReturnType<typeof launch>>, first: string, second: string) => {
+  const firstBefore = app.layout(first);
   const before = app.layout(second);
+  expect(firstBefore).toBeTruthy();
   expect(before).toBeTruthy();
   await app.rightClick(second);
   await app.waitFor("id:pip-message-menu");
   await app.press("id:pip-tapback-❤️");
   await app.waitFor("id:pip-message-tapback");
-  await app.waitUntil(() => {
-    const box = app.layout(second);
-    return Boolean(before && box && box.y - before.y > 8);
-  });
-  const firstBox = app.layout(first)!;
+  await app.wait(120);
+  const firstAfter = app.layout(first)!;
+  const after = app.layout(second)!;
+  expect(near(after.y, before!.y)).toBe(true);
+  expect(near(firstAfter.y, firstBefore!.y)).toBe(true);
+  const gapBefore = before!.y - (firstBefore!.y + firstBefore!.height);
+  const gapAfter = after.y - (firstAfter.y + firstAfter.height);
+  expect(near(gapAfter, gapBefore)).toBe(true);
   const tapback = app.layout("id:pip-message-tapback")!;
-  expect(tapback.y).toBeGreaterThanOrEqual(firstBox.y + firstBox.height);
+  expect(tapback.clipped).toBe(false);
+  expect(near(tapback.y, after.y - 12)).toBe(true);
   return before!;
 };
 
@@ -446,7 +452,7 @@ test("stored tapbacks and stickers are restored when a persona conversation is o
   expect(app.shows("id:pip-message-sticker")).toBe(true);
 });
 
-test("a tapback opening on a clustered bubble makes enough vertical room and removing it restores the cluster", async () => {
+test("a tapback on a clustered bubble keeps the cluster compact, and removing it changes nothing", async () => {
   const history = JSON.stringify([
     {
       role: "assistant",
@@ -462,19 +468,18 @@ test("a tapback opening on a clustered bubble makes enough vertical room and rem
   await app.waitFor("text:Third bubble.");
   const first = "id:pip-sms-bubble >> nth=0";
   const second = "id:pip-sms-bubble >> nth=1";
-  const before = await reactAndExpectRoom(app, first, second);
+  const before = await reactAndExpectCompactCluster(app, first, second);
 
   await app.rightClick(second);
   await app.waitFor("id:pip-message-menu");
   await app.press("id:pip-tapback-❤️");
   await app.waitUntil(() => !app.shows("id:pip-message-tapback"));
-  await app.waitUntil(() => {
-    const box = app.layout(second);
-    return Boolean(before && box && Math.abs(box.y - before.y) < 1);
-  });
+  await app.wait(120);
+  const box = app.layout(second)!;
+  expect(Math.abs(box.y - before.y)).toBeLessThan(1);
 });
 
-test("a tapback opening on a consecutive outgoing bubble makes enough vertical room", async () => {
+test("a tapback on a consecutive outgoing bubble keeps the cluster compact", async () => {
   const history = JSON.stringify([
     { role: "user", content: "First outgoing.", timestamp: 1 },
     { role: "user", content: "Second outgoing.", timestamp: 2 },
@@ -483,10 +488,10 @@ test("a tapback opening on a consecutive outgoing bubble makes enough vertical r
   await app.press("id:sidebar-pip");
   await app.waitFor("text:Second outgoing.");
   const second = "id:message-bubble >> nth=1";
-  await reactAndExpectRoom(app, "id:message-bubble >> nth=0", second);
+  await reactAndExpectCompactCluster(app, "id:message-bubble >> nth=0", second);
 });
 
-test("a tapback opening on a consecutive media bubble makes enough vertical room", async () => {
+test("a tapback on a consecutive media bubble keeps the cluster compact", async () => {
   const png = PNG_1X1;
   const image = (alt: string) => `![${alt}](data:image/png;base64,${png})`;
   const history = JSON.stringify([
@@ -504,10 +509,10 @@ test("a tapback opening on a consecutive media bubble makes enough vertical room
   await app.waitUntil(() => app.count("id:pip-sms-bubble") >= 2);
   const first = "id:pip-sms-bubble >> nth=0";
   const second = "id:pip-sms-bubble >> nth=1";
-  await reactAndExpectRoom(app, first, second);
+  await reactAndExpectCompactCluster(app, first, second);
 });
 
-test("a tapback opening on a consecutive outgoing media bubble makes enough vertical room", async () => {
+test("a tapback on a consecutive outgoing media bubble keeps the cluster compact", async () => {
   const image = { type: "image", data: PNG_1X1, mimeType: "image/png" };
   const history = JSON.stringify([
     { role: "user", content: [image], timestamp: 1 },
@@ -518,7 +523,7 @@ test("a tapback opening on a consecutive outgoing media bubble makes enough vert
   await app.waitUntil(() => app.count("id:message-image") >= 2);
   const first = "id:message-image >> nth=0";
   const second = "id:message-image >> nth=1";
-  await reactAndExpectRoom(app, first, second);
+  await reactAndExpectCompactCluster(app, first, second);
 });
 
 test("clicking a quote preview scrolls the anchored original message back into view", async () => {

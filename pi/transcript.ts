@@ -302,6 +302,61 @@ const unattr = (text: string) =>
 
 /** The exact protocol-only endings a silent orchestration/edit turn may use. */
 const SILENT_ENDING = /^(?:\[edited\]|<no-reply\s*\/>)$/i;
+const RUNAWAY_SILENT_START = /^(?:\[edited\]|<no-reply\s*\/>)[ \t]*(?:\r?\n[ \t]*)+(?:user[ \t]*(?:\r?\n[ \t]*)+)?<USER_REQUEST>/i;
+const RUNAWAY_PROTOCOL_SHELL = /(?:(?:^(?:\[edited\]|<no-reply\s*\/>)[ \t]*(?:\r?\n[ \t]*)+|^user[ \t]*(?:\r?\n[ \t]*)+)?<USER_REQUEST>\s*<pipi-message\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>[\s\S]*?<\/pipi-message>\s*<\/USER_REQUEST>(?:\s*<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>)?)/gim;
+
+const silentEditEnding = (text: string): boolean => {
+  const trimmed = text.trim();
+  return SILENT_ENDING.test(trimmed) || RUNAWAY_SILENT_START.test(trimmed);
+};
+
+const insideFence = (text: string, offset: number): boolean => {
+  let fence: { char: string; length: number } | undefined;
+  for (const line of text.slice(0, offset).split(/\r?\n/)) {
+    const match = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (!match) continue;
+    const [, marks, rest] = match;
+    if (!fence) fence = { char: marks[0], length: marks.length };
+    else if (marks[0] === fence.char && marks.length >= fence.length && rest.trim() === "") fence = undefined;
+  }
+  return fence !== undefined;
+};
+
+export function stripRunawayProtocolShell(text: string): string {
+  const token = "\u0000pipi-runaway-shell\u0000";
+  const marked = text.replace(RUNAWAY_PROTOCOL_SHELL, (match, offset, whole) => (
+    insideFence(whole, offset) ? match : token
+  ));
+  if (marked === text) return text;
+  return marked.replace(/\s*\u0000pipi-runaway-shell\u0000\s*/g, (match, offset, whole) => {
+    const before = whole.slice(0, offset);
+    const after = whole.slice(offset + match.length);
+    if (!before || !after) return "";
+    if (!match.includes("\n")) return " ";
+    return (match.match(/\r\n|\n|\r/g) ?? []).length > 2 ? "\n\n" : "\n";
+  });
+}
+
+export function visibleEditVersions(versions: readonly MessageVersion[] | undefined): MessageVersion[] {
+  return (versions ?? []).flatMap((version) => {
+    const content = stripRunawayProtocolShell(version.content);
+    return content.trim() && !silentEditEnding(content) ? [{ ...version, content }] : [];
+  });
+}
+
+function silentStreamWithheld(text: string): boolean {
+  const trimmed = text.trim().toLowerCase();
+  if (!trimmed) return true;
+  if (["[edited]", "<no-reply/>"].some((marker) => marker.startsWith(trimmed))) return true;
+  if (RUNAWAY_SILENT_START.test(trimmed)) return true;
+  const marker = /^(?:\[edited\]|<no-reply\s*\/>)/.exec(trimmed);
+  if (!marker) return false;
+  const rest = trimmed.slice(marker[0].length);
+  if (!/^[ \t]*\r?\n/.test(rest)) return false;
+  const tail = rest.replace(/\r\n/g, "\n").replace(/^[ \t]*\n[ \t\n]*/, "");
+  return ["user\n<user_request>", "<user_request>"].some((prefix) => prefix.startsWith(tail) || tail.startsWith(prefix));
+}
+
 /** Relay tools whose success proves that a background wake handed work onward. */
 const ORCHESTRATION_ACTION_TOOLS = new Set(["message_edit", "session_send", "session_start", "session_stop"]);
 /** A delivery tool means the turn did speak to the person, so its ending is content rather than silence. */
@@ -502,6 +557,8 @@ export class Transcript {
   #backgroundWake = false;
   /** The trailing turn qualified as silent background orchestration; stamped when the turn closes. */
   #silentOrchestration = false;
+  /** A final background reply held back because it is a corrupted runaway silent marker. */
+  #runawaySilentEnding = false;
   #rows: Row[] = [];
   #index = new Map<string, number>();
   /**
@@ -603,6 +660,7 @@ export class Transcript {
     this.#silentText.clear();
     this.#backgroundWake = false;
     this.#silentOrchestration = false;
+    this.#runawaySilentEnding = false;
     this.#personaEvidence = false;
     this.#rows = [];
     this.#staged = [];
@@ -635,6 +693,7 @@ export class Transcript {
       this.#clock = lastClock;
       if (assistantStart) {
         this.#backgroundWake = false;
+        this.#runawaySilentEnding = false;
         this.#turnStart = this.#now();
         this.#newTurn = true;
       }
@@ -1007,12 +1066,15 @@ export class Transcript {
         this.#editText.clear();
         this.#silentText.clear();
         this.#silentOrchestration = false;
+        this.#runawaySilentEnding = false;
         break;
       case "message_edit": {
         const targets = this.#rows.filter((row) => row.kind === "text" && row.editKey === event.key);
         const first = targets[0];
-        if (first?.kind === "text" && event.versions.length > 1) {
-          this.#set({ ...first, text: event.versions.at(-1)!.content, versions: event.versions, streaming: false });
+        if (first?.kind === "text") {
+          const versions = visibleEditVersions(event.versions);
+          if (versions.length) this.#set({ ...first, text: versions.at(-1)!.content, versions, streaming: false });
+          else this.#removeRow(first.id);
           for (const row of targets.slice(1)) this.#removeRow(row.id);
         }
         this.#editing = true;
@@ -1024,6 +1086,7 @@ export class Transcript {
           this.#live = { key: `m${++seq}`, rowIds: new Map(), toolIds: new Map(), toolJson: new Map(), thinkingSince: new Map(), argsAt: new Map() };
           if (event.message.turnStart) {
             this.#backgroundWake = false;
+            this.#runawaySilentEnding = false;
             this.#closeTurn();
             this.#turnStart = this.#now();
             this.#newTurn = true;
@@ -1588,6 +1651,7 @@ export class Transcript {
     this.#silentText.clear();
     this.#backgroundWake = false;
     this.#silentOrchestration = false;
+    this.#runawaySilentEnding = false;
     this.#personaEvidence = false;
     this.#rows = [];
     this.#staged = [];
@@ -1709,17 +1773,25 @@ export class Transcript {
    * words untouched.
    */
   #scrubSilentOrchestration(): boolean {
-    if (!this.#personaScoped() || !this.#backgroundWake || !this.#orchestrationTurn(true)) return false;
+    if (!this.#personaScoped() || !this.#backgroundWake) return false;
     const first = this.#turnHead();
     const rows = this.#rows.slice(first);
     let lastSubstantive = -1;
     rows.forEach((row, index) => {
-      if (row.kind === "text" && row.text.trim() && !SILENT_ENDING.test(row.text.trim())) lastSubstantive = index;
+      if (row.kind === "text" && row.text.trim() && !silentEditEnding(row.text.trim())) lastSubstantive = index;
     });
-    const targets = rows.filter((row, index): row is Extract<Row, { kind: "text" }> => index > lastSubstantive && row.kind === "text" && SILENT_ENDING.test(row.text.trim()));
-    if (!targets.length) return false;
+    const orchestrated = this.#orchestrationTurn(true);
+    const relayFailed = this.#turnTools().some((tool) => ORCHESTRATION_ACTION_TOOLS.has(normalizeMcpToolName(tool.name)) && tool.status === "error");
+    if (!orchestrated && !relayFailed) return false;
+    const targets = rows.filter((row, index): row is Extract<Row, { kind: "text" }> =>
+      index > lastSubstantive && row.kind === "text" && (orchestrated ? silentEditEnding(row.text.trim()) : RUNAWAY_SILENT_START.test(row.text.trim())));
+    if (!targets.length) {
+      if (!orchestrated || !this.#runawaySilentEnding) return false;
+      this.#silentOrchestration = true;
+      return true;
+    }
     for (const row of targets) this.#removeRow(row.id);
-    this.#silentOrchestration = true;
+    if (orchestrated) this.#silentOrchestration = true;
     return true;
   }
 
@@ -1864,8 +1936,7 @@ export class Transcript {
       live.rowIds.set(event.contentIndex, id);
       const text = event.type === "text_start" ? "" : event.type === "text_end" ? event.content : (this.#editText.get(id) ?? "") + event.delta;
       this.#editText.set(id, text);
-      const trimmed = text.trim().toLowerCase();
-      if (!trimmed || ["[edited]", "<no-reply/>"].some((marker) => marker.startsWith(trimmed))) {
+      if (silentStreamWithheld(text)) {
         this.#removeRow(id);
       } else {
         this.#set({ kind: "text", id, text, streaming: event.type !== "text_end" });
@@ -1882,8 +1953,7 @@ export class Transcript {
       live.rowIds.set(event.contentIndex, id);
       const text = event.type === "text_start" ? "" : event.type === "text_end" ? event.content : (this.#silentText.get(id) ?? "") + event.delta;
       this.#silentText.set(id, text);
-      const trimmed = text.trim().toLowerCase();
-      if (!trimmed || ["[edited]", "<no-reply/>"].some((marker) => marker.startsWith(trimmed))) {
+      if (silentStreamWithheld(text)) {
         this.#removeRow(id);
       } else {
         this.#set({ kind: "text", id, text, streaming: event.type !== "text_end" });
@@ -1976,7 +2046,7 @@ export class Transcript {
 
   /** The authoritative message replaces what was reconstructed from deltas, row by row. */
   #finish(message: AssistantMessage) {
-    if (this.#editing) message = { ...message, content: message.content.map((block) => block.type === "text" && SILENT_ENDING.test(block.text.trim()) ? { ...block, text: "" } : block) };
+    if (this.#editing) message = { ...message, content: message.content.map((block) => block.type === "text" && silentEditEnding(block.text.trim()) ? { ...block, text: "" } : block) };
     const live = this.#live ?? { key: `m${++seq}`, rowIds: new Map(), toolIds: new Map(), toolJson: new Map(), thinkingSince: new Map(), argsAt: new Map() };
     this.#live = undefined;
     this.#silentText.clear();
@@ -1999,10 +2069,19 @@ export class Transcript {
     const hasTools = message.content.some((block) => block.type === "toolCall");
     const lastStep = message.content.reduce((at, block, index) => (isProcessBlock(block) ? index : at), -1);
     const final = (index: number) => !failed && (hasTools ? message.stopReason !== "toolUse" && index > lastStep : true);
+    const versions = visibleEditVersions(message.versions);
     message.content.forEach((block, index) => {
       const id = rowIds?.get(index) ?? `${key}.${index}`;
       if (block.type === "text") {
-        if (block.text.trim()) this.#set({ kind: "text", id, text: block.text, streaming: false, final: final(index), ...(index > lastStep ? { editKey: message.editKey, versions: message.versions } : {}) });
+        const runaway = RUNAWAY_SILENT_START.test(block.text.trim());
+        let text = "";
+        if (runaway) {
+          if (this.#personaScoped() && this.#backgroundWake && message.stopReason !== "toolUse") this.#runawaySilentEnding = true;
+        } else {
+          text = stripRunawayProtocolShell(block.text);
+          if (text.trim() && !silentEditEnding(text)) this.#runawaySilentEnding = false;
+        }
+        if (text.trim()) this.#set({ kind: "text", id, text, streaming: false, final: final(index), ...(index > lastStep ? { editKey: message.editKey, ...(versions.length ? { versions } : {}) } : {}) });
         else this.#removeRow(id);
       } else if (block.type === "thinking") {
         const before = this.#get(id);
@@ -2013,7 +2092,10 @@ export class Transcript {
         }
       } else if (block.type === "image" || block.type === "audio" || block.type === "resource" || block.type === "presented_media") {
         const media = mediaRowFromProtocolBlock(block, id);
-        if (media) this.#set({ kind: "media", id, ...(media.title ? { title: media.title } : {}), items: media.items });
+        if (media) {
+          this.#runawaySilentEnding = false;
+          this.#set({ kind: "media", id, ...(media.title ? { title: media.title } : {}), items: media.items });
+        }
       } else if (block.type === "toolCall") {
         // The block's own call is the one streamed at its content index, if
         // there was one; anything else — history, a call never streamed — is
@@ -2123,9 +2205,10 @@ export class Transcript {
     message.content.forEach((block, index) => {
       const id = `${live.key}.${index}`;
       if (block.type === "text") {
-        if (block.streaming === true || block.text.trim()) {
+        const text = RUNAWAY_SILENT_START.test(block.text.trim()) ? "" : stripRunawayProtocolShell(block.text);
+        if (block.streaming === true || text.trim()) {
           live.rowIds.set(index, id);
-          this.#set({ kind: "text", id, text: block.text, streaming: block.streaming === true });
+          this.#set({ kind: "text", id, text, streaming: block.streaming === true });
         }
       } else if (block.type === "thinking") {
         if (block.streaming === true || block.thinking.trim() || block.redacted) {
@@ -2195,6 +2278,7 @@ export class Transcript {
     }
     switch (message.role) {
       case "user": {
+        this.#runawaySilentEnding = false;
         const rawText = withoutImageNotes(textOf(message.content));
         if (rawText.startsWith("<pipi-persona")) this.#personaEvidence = true;
         const split = splitUserWire(rawText);
@@ -2330,6 +2414,7 @@ export class Transcript {
       const row = this.#get(open.id);
       if (!row || row.kind !== "tool" || !(!aborted && row.background && row.status === "running")) open.ended = true;
     }
+    this.#scrubSilentOrchestration();
     this.#closeTurn();
     this.#reportFailure();
   }

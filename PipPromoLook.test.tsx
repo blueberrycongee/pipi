@@ -4,9 +4,9 @@
 //   python3 scripts/render-promo.py                  # frames them into assets/promo/
 //
 // Scene 1 (`promo-pip*`): a seeded Pip conversation with real shape — iMessage
-// bubbles over two turns, an edited answer, a `present_files` chart, two
-// delegated session chips (one still running), and Pip's quiet "waiting on 1
-// session" footer over the composer.
+// bubbles over two turns, an edited answer, a `present_files` chart, live child
+// sessions in the sidebar, and Pip's quiet "waiting on 1 session" footer over
+// the composer.
 // Scene 2 (`promo-docs*`): a release-notes document with the DocOrb
 // mini-composer bloomed — one instruction sent, the rewritten document's
 // update pill and the reply settled.
@@ -66,7 +66,7 @@ const history = (zh: boolean) => {
     items: [{ path: PROMO_CHART_DATA_URI, kind: "image", title: s.mediaTitle, caption: s.mediaCaption, width: PROMO_CHART_WIDTH, height: PROMO_CHART_HEIGHT }],
   };
   // One turn, as a loaded conversation reads it: the edited analysis bubble,
-  // hidden tool work, the chart + delegation line, then the session chips.
+  // hidden tool work, and the chart; the delegation itself stays out of the stream.
   return [
     { role: "user", content: s.user1, timestamp: t0 },
     {
@@ -162,7 +162,7 @@ Status: draft
 ## Highlights
 
 - offset 提交等 rejoin 完成再走，rebalance 期间不再重复消费（draft）
-- 委派会话有实时状态卡片，点一下直达会话
+- 委派会话在侧栏实时更新，点一下直达会话
 - 文档里 DocOrb 就地改写，一键可撤
 
 ## Fixes
@@ -181,7 +181,7 @@ Status: draft
 ## Highlights
 
 - Offset commits now wait for rejoin to finish — no replayed batches during rebalance (draft)
-- Delegated sessions get live status chips that jump straight to the session
+- Delegated sessions update live in the sidebar and jump straight to the session
 - Documents get inline rewrites from the orb, with one-click undo
 
 ## Fixes
@@ -229,7 +229,7 @@ test("promo pip conversation", async () => {
     });
     await app.waitFor("id:sidebar-pip");
     await app.press("id:sidebar-pip");
-    await app.waitFor("id:pip-delegated-sessions", { timeout: 20_000 });
+    await app.waitFor("id:media-gallery", { timeout: 20_000 });
     await app.wait(1600);
     await app.screenshot(`.nsh/shots/promo-pip${variant.suffix}.png`);
   }

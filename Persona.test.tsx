@@ -246,14 +246,14 @@ test("the centered persona header renames inline and puts a custom avatar on eve
   expect(app.count("id:persona-header-avatar")).toBe(1);
 
   // The same image backs the working footer, each delivered message avatar, and
-  // the hover status card — never only the centered header.
+  // the click-open status card — never only the centered header.
   await app.type("label:Message", "make a plan in steps");
   await app.submit("label:Message");
   await app.waitFor("id:pip-active-avatar");
   expect(app.count("label:Personal agent avatar")).toBeGreaterThanOrEqual(3);
   await app.waitUntil(() => app.count("id:pip-message-avatar") > 0, { timeout: 20_000 });
   expect(app.count("label:Personal agent avatar")).toBeGreaterThanOrEqual(3);
-  await app.hover("id:pip-message-avatar");
+  await app.press("id:pip-message-avatar");
   await app.waitFor("id:pip-status-card");
   expect(app.count("id:pip-status-card >> label:Personal agent avatar")).toBe(1);
 
@@ -849,4 +849,185 @@ test("switching between personal agents never pairs one persona's rows with the 
   }
   expect(writerLanded).toBe(true);
   expect(mismatches).toEqual([]);
+}, 120000);
+
+test("Dynamic Island creation dialog handles folded summary, single engine, direct pills, effort/config, many-model search, cold skeleton prewarm, and isolated persona prefs", async () => {
+  const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  const mkModel = (provider: string, id: string, name: string, extra: Record<string, unknown> = {}) => ({
+    id,
+    name,
+    api: provider,
+    provider,
+    reasoning: true,
+    input: ["text", "image"],
+    cost: zeroCost,
+    ...extra,
+  });
+
+  const manyPiModels = [
+    mkModel("anthropic", "claude-sonnet-4-5", "Claude Sonnet 4.5"),
+    mkModel("anthropic", "claude-opus-4-5", "Claude Opus 4.5"),
+    mkModel("anthropic", "claude-haiku-4-5", "Claude Haiku 4.5"),
+    mkModel("openai", "gpt-5.1", "GPT-5.1"),
+    mkModel("openai", "gpt-5.1-mini", "GPT-5.1 Mini"),
+    mkModel("openai", "o4-mini", "o4-mini"),
+    mkModel("google", "gemini-2.5-pro", "Gemini 2.5 Pro"),
+    mkModel("google", "gemini-2.5-flash", "Gemini 2.5 Flash"),
+    mkModel("deepseek", "deepseek-chat", "DeepSeek Chat", { reasoning: false }),
+    mkModel("deepseek", "deepseek-reasoner", "DeepSeek R1"),
+  ];
+
+  const claudeModels = [
+    mkModel("claude-code", "claude-opus-4-6", "Claude Opus 4.6", { effortLevels: ["low", "medium", "high", "max"] }),
+    mkModel("claude-code", "claude-sonnet-4-6", "Claude Sonnet 4.6", { effortLevels: ["low", "medium", "high"] }),
+    mkModel("claude-code", "claude-haiku-4-5", "Claude Haiku 4.5", { reasoning: false }),
+  ];
+
+  const agyModels = [
+    mkModel("antigravity", "gemini-4-neon", "Gemini 4 Neon", { effortLevels: ["low", "medium", "high"] }),
+    mkModel("antigravity", "claude-opus-4-6", "Claude Opus 4.6", { effortLevels: ["medium", "high"] }),
+  ];
+
+  const app = await launch({
+    "harness.agents": JSON.stringify(["pi", "claude", "devin", "antigravity"]),
+    "harness.catalogs": JSON.stringify({
+      pi: {
+        models: manyPiModels,
+        thinkingLevels: ["off", "low", "medium", "high", "xhigh"],
+      },
+      claude: {
+        models: claudeModels,
+        thinkingLevels: ["off", "low", "medium", "high", "max"],
+        modelConfigs: [
+          {
+            id: "speed",
+            name: "Speed",
+            type: "select",
+            currentValue: "standard",
+            options: [
+              { value: "standard", name: "Standard" },
+              { value: "fast", name: "Fast" },
+            ],
+          },
+        ],
+      },
+    }),
+    "harness.prewarmCatalogs": JSON.stringify({
+      antigravity: {
+        delayMs: 320,
+        catalog: {
+          models: agyModels,
+          thinkingLevels: ["low", "medium", "high"],
+        },
+      },
+    }),
+    "pipi.prefs.v1": JSON.stringify({
+      onboardingCompleted: true,
+      agentSessionChoices: {
+        claude: {
+          model: { provider: "claude-code", id: "claude-opus-4-6" },
+          thinkingLevel: "max",
+          modelConfigs: { speed: "standard" },
+        },
+      },
+    }),
+  });
+  await app.waitFor("text:What are we building?");
+
+  await app.press("id:sidebar-persona-add");
+  await app.waitFor("id:persona-create-form");
+
+  // 1. Folded by default (single wing) with compact summary line.
+  expect(app.count("id:persona-engine-island")).toBe(1);
+  expect(app.count("id:persona-engine-summary")).toBe(1);
+  expect(app.count("id:persona-engine-wing")).toBe(0);
+
+  // 2. Clicking current engine (Pi) unfolds the right wing horizontally with inline search + vertical grouped list.
+  await app.press("id:persona-engine-pi");
+  await app.waitFor("id:persona-engine-wing");
+  expect(app.count("id:persona-model-search")).toBe(1);
+  expect(app.count("id:persona-model-list")).toBe(1);
+  expect(app.count("id:persona-thinking-segmented")).toBe(1);
+
+  // Inline search filters the model list live without any secondary popover.
+  await app.type("id:persona-model-search", "o4");
+  await app.waitUntil(() => app.count("id:persona-model-o4-mini") === 1 && app.count("id:persona-model-gpt-5.1") === 0);
+  await app.press("id:persona-model-search-clear");
+  await app.waitFor("id:persona-model-gpt-5.1");
+
+  // Clicking the wing close button (or current engine again) smoothly folds back to single-wing mode.
+  await app.press("id:persona-wing-close");
+  await app.waitUntil(() => app.count("id:persona-engine-wing") === 0);
+
+  // 3. Clicking Devin (cold cloud engine) unfolds straight to quiet fallback hint — never skeleton, never blocks Create.
+  await app.press("id:persona-engine-devin");
+  await app.waitFor("id:persona-model-fallback");
+  expect(app.count("id:persona-model-skeleton")).toBe(0);
+  await app.type("id:persona-name-input", "Cloudy");
+  expect(app.enabled("id:persona-create-submit")).toBe(true);
+
+  // 4. Clicking Antigravity (cold local engine) shows equal-height skeleton rows, then hydrates real rows via prewarm!
+  await app.press("id:persona-engine-antigravity");
+  await app.waitFor("id:persona-model-skeleton");
+  await app.waitFor("id:persona-model-gemini-4-neon", { timeout: 3000 });
+  expect(app.count("id:persona-model-skeleton")).toBe(0);
+
+  // 5. Clicking Claude Code (≤8 cached models + speed modelConfig) shows clean list without search bar, prefilled with stored prefs.
+  await app.press("id:persona-engine-claude");
+  await app.waitFor("id:persona-model-list");
+  expect(app.count("id:persona-model-search")).toBe(0);
+  expect(app.count("id:persona-thinking-max")).toBe(1);
+  expect(app.count("id:persona-config-speed-fast")).toBe(1);
+
+  // Switching to Sonnet 4.6 (only supports low/medium/high) reconciles `max` down to a valid level (`medium`).
+  await app.press("id:persona-model-claude-sonnet-4-6");
+  await app.waitUntil(() => app.count("id:persona-thinking-max") === 0);
+  expect(app.count("id:persona-thinking-high")).toBe(1);
+
+  // Switching to Haiku (reasoning: false) hides the thinking control completely.
+  await app.press("id:persona-model-claude-haiku-4-5");
+  await app.waitUntil(() => app.count("id:persona-thinking-segmented") === 0);
+
+  // Switch back to Sonnet 4.6, explicitly pick `High` + `Fast`, and create persona.
+  await app.press("id:persona-model-claude-sonnet-4-6");
+  await app.waitFor("id:persona-thinking-high");
+  await app.press("id:persona-thinking-high");
+  await app.press("id:persona-config-speed-fast");
+
+  await app.clear("id:persona-name-input");
+  await app.type("id:persona-name-input", "Sora");
+  await app.press("id:persona-create-submit");
+  await app.waitUntil(() => app.count("id:persona-create-form") === 0);
+  await app.waitFor("text:Hey, I'm Sora.");
+
+  // Verify personaSessionChoices stored Sora's exact choices WITHOUT polluting global agentSessionChoices["claude"]!
+  const storedRaw = app.storage()["pipi.prefs.v1"];
+  const stored = JSON.parse(storedRaw ?? "{}");
+  expect(stored.personaSessionChoices?.sora?.agentId).toBe("claude");
+  expect(stored.personaSessionChoices?.sora?.agents?.claude?.model).toEqual({
+    provider: "claude-code",
+    id: "claude-sonnet-4-6",
+  });
+  expect(stored.personaSessionChoices?.sora?.agents?.claude?.thinkingLevel).toBe("high");
+  expect(stored.personaSessionChoices?.sora?.agents?.claude?.modelConfigs).toEqual({ speed: "fast" });
+  expect(stored.agentSessionChoices?.claude).toEqual({
+    model: { provider: "claude-code", id: "claude-opus-4-6" },
+    thinkingLevel: "max",
+    modelConfigs: { speed: "standard" },
+  });
+}, 120000);
+
+test("Dynamic Island stays visible and expandable even when only one engine is installed", async () => {
+  const app = await launch({
+    "harness.agents": JSON.stringify(["pi"]),
+  });
+  await app.waitFor("text:What are we building?");
+
+  await app.press("id:sidebar-persona-add");
+  await app.waitFor("id:persona-create-form");
+  expect(app.count("id:persona-engine-island")).toBe(1);
+  expect(app.count("id:persona-engine-pi")).toBe(1);
+  await app.press("id:persona-engine-summary");
+  await app.waitFor("id:persona-model-list");
+  expect(app.count("id:persona-model-claude-sonnet-4-5")).toBe(1);
 }, 120000);

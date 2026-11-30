@@ -1,3 +1,4 @@
+import { platform } from "nsh";
 import type { Model } from "../pi/protocol";
 import type {
   AgentDriver,
@@ -26,11 +27,21 @@ export interface BuiltinAgentSpec {
   defaultModels: Model[];
   /** Primary API key environment variable (also injectable via `<agent-dir>/auth.json`). */
   envVar?: string;
-  /** One-click shell install snippet shown when the CLI is not yet installed. */
+  /** One-click shell install snippet shown when the CLI is not yet installed (macOS/Linux, or every OS when no Windows variant is needed). */
   installCommand?: string;
+  /** PowerShell install snippet shown on Windows when `installCommand` is POSIX-only. */
+  installCommandWindows?: string;
   /** Official CLI / ACP documentation URL. */
   docsUrl?: string;
   category: "featured" | "acp";
+}
+
+/** The install snippet a platform can paste into its native shell. */
+export function installCommandFor(
+  spec: Pick<BuiltinAgentSpec, "installCommand" | "installCommandWindows">,
+  os: string = platform.os,
+): string | undefined {
+  return os === "windows" ? spec.installCommandWindows ?? spec.installCommand : spec.installCommand;
 }
 
 const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
@@ -121,6 +132,7 @@ export const BUILTIN_AGENTS: readonly BuiltinAgentSpec[] = [
     defaultModels: defaultEngineModels("devin", "Devin"),
     envVar: "DEVIN_API_KEY",
     installCommand: "curl -fsSL https://cli.devin.ai/install.sh | sh",
+    installCommandWindows: "irm https://static.devin.ai/cli/setup.ps1 | iex",
     docsUrl: "https://docs.devin.ai/cli",
     category: "featured",
   },
@@ -136,6 +148,7 @@ export const BUILTIN_AGENTS: readonly BuiltinAgentSpec[] = [
     defaultModels: defaultEngineModels("cursor", "Cursor"),
     envVar: "CURSOR_API_KEY",
     installCommand: "curl https://cursor.com/install -fsS | bash",
+    installCommandWindows: "irm 'https://cursor.com/install?win32=true' | iex",
     docsUrl: "https://cursor.com/docs/cli/acp",
     category: "featured",
   },
@@ -214,6 +227,7 @@ export const BUILTIN_AGENTS: readonly BuiltinAgentSpec[] = [
     supportedRuntimeModes: ["approval-required", "auto-accept-edits", "full-access"],
     defaultModels: defaultEngineModels("goose", "Goose"),
     installCommand: "brew install block-goose-cli",
+    installCommandWindows: "Invoke-WebRequest -Uri \"https://raw.githubusercontent.com/aaif-goose/goose/main/download_cli.ps1\" -OutFile \"download_cli.ps1\"; .\\download_cli.ps1",
     docsUrl: "https://block.github.io/goose/docs/quickstart",
     category: "acp",
   },
@@ -324,6 +338,7 @@ export const BUILTIN_AGENTS: readonly BuiltinAgentSpec[] = [
     defaultModels: defaultEngineModels("droid", "Factory Droid"),
     envVar: "FACTORY_API_KEY",
     installCommand: "curl -fsSL https://app.factory.ai/cli | sh",
+    installCommandWindows: "irm https://app.factory.ai/cli/windows | iex",
     docsUrl: "https://docs.factory.ai/cli",
     category: "acp",
   },
@@ -383,7 +398,7 @@ export function defaultAgentStatuses(
     supportsWorktree: true,
     supportsResume: !!spec.supportsResume,
     envVar: spec.envVar,
-    installCommand: spec.installCommand,
+    installCommand: installCommandFor(spec),
     docsUrl: spec.docsUrl,
     category: spec.category,
   }));

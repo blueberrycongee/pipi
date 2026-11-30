@@ -33,11 +33,14 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { childEnv } from "./env-paths.mjs";
+import { installPipiCli } from "./cli-install.mjs";
 import { normalizeLocalPathInput } from "./local-path.mjs";
 import { pipiProjectListPath, pipiWorktreeBaseCwd } from "./worktree-path.mjs";
 import { sidecarFingerprint } from "./daemon-client.mjs";
 import { titleWords } from "./session-index.mjs";
 import { appendEdit, backgroundDelivery, editableMessage, editedMessage, editSnapshot, messageText, readEdits, silentEditReply } from "./message-edits.mjs";
+import { SyncLog, SYNC_LOG_CAPACITY as DEFAULT_SYNC_LOG_CAPACITY } from "./sync-log.mjs";
+import { CLIENT_SCOPE_FULL_CONTROL, controlOpAllowed, controlScopeErrorMessage, parseClientScope } from "./remote-scope.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DAEMON_FINGERPRINT = sidecarFingerprint(__dirname);
@@ -185,7 +188,8 @@ function updateCatalog(agentId, patch) {
   catalogCache.set(agentId, next);
   scheduleSaveCatalogCache();
   if (!sameData) {
-    for (const conn of controlClients) send(conn, { type: "catalog", agentId, catalog: next });
+    const event = emitSync("catalog", { agentId, catalog: next });
+    for (const conn of controlClients) send(conn, annotateSync({ type: "catalog", agentId, catalog: next }, event));
   }
 }
 
@@ -249,6 +253,11 @@ let seq = 0;
 const sessions = new Map();
 const sessionsByFile = new Map(); // file path -> session id
 const pairCounts = new Map(); // "from->to" -> delivered messages since last user turn
+
+const configuredSyncCapacity = Number(process.env.PIPI_SYNC_LOG_CAPACITY);
+const syncLog = new SyncLog({
+  capacity: Number.isSafeInteger(configuredSyncCapacity) && configuredSyncCapacity > 0 ? configuredSyncCapacity : DEFAULT_SYNC_LOG_CAPACITY,
+});
 
 const newToken = () => crypto.randomBytes(16).toString("hex");
 const now = () => Date.now();
@@ -594,13 +603,86 @@ function persistDeliveries(session) {
   });
 }
 
+// ── Sync horizon event journal ───────────────────────────────────────────────
+
+const SYNC_LINE_BYTES = 4096;
+const SYNC_OUTPUT_KINDS = new Map([
+  ["agent_start", "agent"],
+  ["agent_end", "agent"],
+  ["agent_settled", "agent"],
+  ["turn_start", "agent"],
+  ["turn_end", "agent"],
+  ["compaction_start", "agent"],
+  ["compaction_end", "agent"],
+  ["auto_retry_start", "agent"],
+  ["auto_retry_end", "agent"],
+  ["extension_error", "agent"],
+  ["session_info_changed", "agent"],
+  ["thinking_level_changed", "agent"],
+  ["message_start", "message"],
+  ["message_end", "message"],
+  ["message_edit", "edit"],
+  ["tool_execution_start", "tool"],
+  ["tool_execution_end", "tool"],
+  ["queue_update", "queue"],
+  ["extension_ui_request", "dialog"],
+]);
+
+function emitSync(kind, payload = {}, meta = {}) {
+  const event = syncLog.append(kind, payload, meta);
+  for (const conn of controlClients) {
+    if (conn.wantsSyncEvents) send(conn, { type: "sync_event", event });
+  }
+  return event;
+}
+
+function annotateSync(frame, event) {
+  if (!event) return frame;
+  return { ...frame, epoch: event.epoch, seq: event.seq, eventId: event.id };
+}
+
+function syncLinePayload(session, record, line) {
+  const bytes = Buffer.byteLength(String(line ?? ""), "utf8");
+  const payload = {
+    sessionId: session.id,
+    recordType: record?.type,
+    ...(typeof record?.id === "string" ? { recordId: record.id } : {}),
+    bytes,
+  };
+  if (bytes <= SYNC_LINE_BYTES) return { ...payload, line };
+  const preview = truncateUtf8(String(line), SYNC_LINE_BYTES);
+  return { ...payload, truncated: true, preview: preview.text };
+}
+
+function emitOutputSync(session, record, line) {
+  const kind = SYNC_OUTPUT_KINDS.get(record?.type);
+  if (!kind) return undefined;
+  return emitSync(kind, syncLinePayload(session, record, line), { sessionId: session.id });
+}
+
+function emitInputSync(session, line) {
+  let record;
+  try {
+    record = JSON.parse(line);
+  } catch {
+    return undefined;
+  }
+  if (record?.type !== "extension_ui_response" || typeof record.id !== "string") return undefined;
+  return emitSync(
+    "dialog",
+    { ...syncLinePayload(session, record, line), action: "response", dialogId: record.id },
+    { sessionId: session.id },
+  );
+}
+
 function pushSession(session) {
   if (session.removed) return;
   // A pooled standby is not a session yet: nothing outside may hear of it until an attach takes it.
   if (session.pooled) return;
   const info = sessionInfo(session);
   persist({ type: "session_update", id: session.id, info: persistedSessionInfo(session) });
-  for (const conn of controlClients) send(conn, { type: "session", session: info });
+  const event = emitSync("session", { session: info }, { sessionId: session.id });
+  for (const conn of controlClients) send(conn, annotateSync({ type: "session", session: info }, event));
 }
 
 function touch(session) {
@@ -823,15 +905,29 @@ async function applyLaunchChoices(session, input) {
       const model = await daemonCommand(session, "set_model", { provider: input.model.slice(0, slash), modelId: input.model.slice(slash + 1) }, 60_000, true);
       if (model && typeof model === "object") session.model = model;
     }
-    for (const [configId, value] of Object.entries(input.modelConfigs ?? {})) {
-      await daemonCommand(session, "set_model_config", { configId, value }, 60_000, true);
-    }
-    if (input.thinking) await daemonCommand(session, "set_thinking_level", { level: input.thinking }, 60_000, true);
-    return !session.removed;
   } catch (error) {
     if (!session.removed) failSession(session, `could not apply session choices: ${error.message}`);
     return false;
   }
+  for (const [configId, value] of Object.entries(input.modelConfigs ?? {})) {
+    if (session.removed) return false;
+    try {
+      await daemonCommand(session, "set_model_config", { configId, value }, 60_000, true);
+    } catch (error) {
+      if (session.removed || !session.proc || session.proc.killed) return false;
+      process.stderr.write(`[pipi-daemon] skipping unsupported model config ${configId} for ${session.agentId} (${session.id}): ${error.message}\n`);
+    }
+  }
+  if (input.thinking) {
+    if (session.removed) return false;
+    try {
+      await daemonCommand(session, "set_thinking_level", { level: input.thinking }, 60_000, true);
+    } catch (error) {
+      if (session.removed || !session.proc || session.proc.killed) return false;
+      process.stderr.write(`[pipi-daemon] skipping unsupported thinking level ${input.thinking} for ${session.agentId} (${session.id}): ${error.message}\n`);
+    }
+  }
+  return !session.removed;
 }
 
 let internalSeq = 0;
@@ -1135,6 +1231,7 @@ function writeLine(session, rawLine) {
   const line = withPersona(session, clampModeLine(session, rawLine));
   try {
     proc.stdin.write(`${line}\n`);
+    emitInputSync(session, line);
     return true;
   } catch {
     return false;
@@ -1264,7 +1361,8 @@ async function startProcess(session) {
       // session as open when its status changes, so a death reports once — through the
       // exit — never again as a "stopped in the background" push.
       onSessionExit(session, code, signal, expected);
-      for (const conn of session.attached) send(conn, { type: "exit", sessionId: session.id, code, signal, expected });
+      const event = emitSync("exit", { sessionId: session.id, code, signal, expected: expected === true }, { sessionId: session.id });
+      for (const conn of session.attached) send(conn, annotateSync({ type: "exit", sessionId: session.id, code, signal, expected }, event));
     });
 
     // Reopen the session's file before it answers its first commands.
@@ -1619,7 +1717,8 @@ function removeSessionRecord(session) {
   }
   session.attached.clear();
   persist({ type: "session_remove", id: session.id });
-  for (const conn of controlClients) send(conn, { type: "session_removed", sessionId: session.id });
+  const event = emitSync("session_removed", { sessionId: session.id }, { sessionId: session.id });
+  for (const conn of controlClients) send(conn, annotateSync({ type: "session_removed", sessionId: session.id }, event));
   checkWindowlessExit();
   return true;
 }
@@ -1781,11 +1880,12 @@ function handleChildRecord(session, line) {
     }
     line = JSON.stringify(record);
   }
+  const syncEvent = record ? emitOutputSync(session, record, line) : undefined;
   if (record) {
     observeRecord(session, record);
     rememberLiveRecord(session, line, record);
   }
-  for (const conn of session.attached) send(conn, { type: "out", sessionId: session.id, line });
+  for (const conn of session.attached) send(conn, annotateSync({ type: "out", sessionId: session.id, line }, syncEvent));
 }
 
 function observeRecord(session, record) {
@@ -3192,8 +3292,10 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
       touch(caller);
       pushSession(caller);
       const updated = editedMessage(message, readEdits(file));
-      const line = JSON.stringify({ type: "message_edit", key: entry.key, versions: updated.versions });
-      for (const conn of caller.attached) send(conn, { type: "out", sessionId: caller.id, line });
+      const editRecord = { type: "message_edit", key: entry.key, versions: updated.versions ?? [] };
+      const line = JSON.stringify(editRecord);
+      const event = emitOutputSync(caller, editRecord, line);
+      for (const conn of caller.attached) send(conn, annotateSync({ type: "out", sessionId: caller.id, line }, event));
       return { edited: true };
     }
     case "present_files": {
@@ -3566,6 +3668,10 @@ function respondError(conn, id, message) {
 
 async function controlOp(conn, msg) {
   const id = msg.id;
+  if (!controlOpAllowed(conn.clientScope || CLIENT_SCOPE_FULL_CONTROL, msg)) {
+    respondError(conn, id, controlScopeErrorMessage(msg));
+    return;
+  }
   switch (msg.type) {
     case "attach": {
       const spec = msg.session ?? {};
@@ -4096,8 +4202,8 @@ async function controlOp(conn, msg) {
     }
     case "install_cli": {
       try {
-        const target = await installCli();
-        respond(conn, id, "installed", { path: target });
+        const installed = await installCli();
+        respond(conn, id, "installed", installed);
       } catch (error) {
         respondError(conn, id, error.message);
       }
@@ -4110,6 +4216,18 @@ async function controlOp(conn, msg) {
         respond(conn, id, "tool_result", { result });
       } catch (error) {
         respondError(conn, id, error.message);
+      }
+      return;
+    }
+    case "sync_resume": {
+      try {
+        const resumed = syncLog.resume({ epoch: msg.epoch, lastSeq: msg.lastSeq, heldIds: msg.heldIds, limit: msg.limit });
+        respond(conn, id, "sync_resume", {
+          ...resumed,
+          ...(msg.generation !== undefined ? { generation: msg.generation } : {}),
+        });
+      } catch (error) {
+        respondError(conn, id, error instanceof Error ? error.message : error);
       }
       return;
     }
@@ -4224,8 +4342,16 @@ async function controlConnection(conn) {
           conn.destroy();
           return;
         }
+        const clientScope = parseClientScope(msg.clientScope);
+        if (clientScope === undefined) {
+          send(conn, { type: "error", error: `unknown clientScope "${String(msg.clientScope)}"` });
+          conn.destroy();
+          return;
+        }
         greeted = true;
         conn.kind = msg.kind === "cli" ? "cli" : "ui";
+        conn.clientScope = clientScope;
+        conn.wantsSyncEvents = msg.syncEvents === true;
         if (conn.kind === "ui") sawUiClient = true;
         controlClients.add(conn);
         checkWindowlessExit();
@@ -4234,6 +4360,8 @@ async function controlConnection(conn) {
           sessions: [...sessions.values()].map(sessionInfo),
           config: publicConfig(),
           catalogs: publicCatalogs(),
+          clientScope,
+          sync: { epoch: syncLog.epoch, cursor: syncLog.cursor(), capacity: syncLog.capacity },
         });
         continue;
       }
@@ -4302,25 +4430,8 @@ async function externalToken() {
 }
 
 async function installCli() {
-  const homeDir = process.env.HOME || process.env.USERPROFILE || home;
-  const binDir = path.join(homeDir, ".local", "bin");
   // The shim names THIS daemon's home: `pipi` talks to the same registry the app does.
-  if (process.platform === "win32") {
-    // A `pipi` file with no extension is not executable on Windows — the shim is
-    // a .cmd, and it runs the CLI on the daemon's own node (`process.execPath`)
-    // so it does not depend on `node` being on PATH.
-    const target = path.join(binDir, "pipi.cmd");
-    const script = `@echo off\r\n"${process.execPath}" "${PIPI_CLI}" --home "${home}" %*\r\nexit /b %ERRORLEVEL%\r\n`;
-    await fsp.mkdir(binDir, { recursive: true });
-    await fsp.writeFile(target, script);
-    return target;
-  }
-  const target = path.join(binDir, "pipi");
-  const script = `#!/bin/sh\nexec node ${JSON.stringify(PIPI_CLI)} --home ${JSON.stringify(home)} "$@"\n`;
-  await fsp.mkdir(binDir, { recursive: true });
-  await fsp.writeFile(target, script, { mode: 0o755 });
-  await fsp.chmod(target, 0o755).catch(() => {});
-  return target;
+  return installPipiCli({ home, cliPath: PIPI_CLI });
 }
 
 // ── MCP endpoint ─────────────────────────────────────────────────────────────

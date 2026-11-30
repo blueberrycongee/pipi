@@ -193,6 +193,7 @@ async function main() {
     case "install": {
       const res = await call("install_cli");
       print(`installed: ${res.path}`);
+      if (res.pathHint && !res.onPath) print(res.pathHint);
       break;
     }
     default:

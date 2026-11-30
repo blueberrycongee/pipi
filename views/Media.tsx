@@ -469,6 +469,8 @@ export function InlineImageCard(props: {
   gallery?: boolean;
   compact?: boolean;
   siblings?: readonly MediaItem[];
+  fallback?: boolean;
+  onError?: () => void;
 }) {
   const stream = MediaStreamContext();
   const zoomOptions = (): MediaZoomOptions => mediaZoomOptions(stream, props.siblings);
@@ -515,7 +517,14 @@ export function InlineImageCard(props: {
   };
 
   return (
-    <If when={canRenderNative()} else={<InlineFileCard item={props.item} compact={props.compact} statusNote={errored() ? tr("Cannot preview", "无法预览") : undefined} />}>
+    <If
+      when={canRenderNative()}
+      else={
+        props.fallback === false ? undefined : (
+          <InlineFileCard item={props.item} compact={props.compact} statusNote={errored() ? tr("Cannot preview", "无法预览") : undefined} />
+        )
+      }
+    >
       <View
         testID="media-image-card"
         class="group relative self-start overflow-hidden rounded-xl corner-squircle bg-sunken"
@@ -536,7 +545,10 @@ export function InlineImageCard(props: {
             onLoad={(e) => {
               if (e.size.width > 0 && e.size.height > 0) loadedDims.set({ width: e.size.width, height: e.size.height });
             }}
-            onError={() => errored.set(true)}
+            onError={() => {
+              errored.set(true);
+              props.onError?.();
+            }}
           />
         </BaseButton>
         <View class="pointer-events-none absolute inset-0 rounded-xl corner-squircle border-[0.5px] border-hairline-hover" />
@@ -990,21 +1002,59 @@ export function MediaGallery(props: {
   const files = () => props.items.filter((item) => item.kind !== "image" && item.kind !== "video" && item.kind !== "audio");
   const alignClass = () => (props.align === "end" ? "items-end" : "items-start");
   const rowJustify = () => (props.align === "end" ? "justify-end" : "justify-start");
+  const imageErrors = signal<Record<string, true>>({});
+  const markImageError = (id: string) => {
+    if (imageErrors()[id]) return;
+    imageErrors.update((all) => ({ ...all, [id]: true }));
+  };
+  const imageFallsBack = (item: MediaItem) => !isPreviewableImage(item, isKnownMissingPath) || !mediaImageSrc(item);
+  const previewImages = () => {
+    probeTick();
+    const errors = imageErrors();
+    return images().filter((item) => !imageFallsBack(item) && !errors[item.id]);
+  };
+  const fallbackImages = () => {
+    probeTick();
+    const errors = imageErrors();
+    return images().filter((item) => imageFallsBack(item) || errors[item.id]);
+  };
 
   return (
     <View testID="media-gallery" class={`gap-2 ${alignClass()} ${props.class ?? ""}`}>
       <If when={props.title}>
         {(t) => <Text class={`${uiType("xs")} font-medium text-subtle`}>{t()}</Text>}
       </If>
-      <If when={images().length > 0}>
+      <If when={previewImages().length > 0}>
         <View class={`max-w-full flex-row flex-wrap gap-2 ${rowJustify()}`}>
-          <Each of={images()} key={(item) => item.id}>
-            {(item) => <InlineImageCard item={item()} gallery={images().length > 1} compact={props.compact} siblings={images()} />}
+          <Each of={previewImages()} key={(item) => item.id}>
+            {(item) => (
+              <InlineImageCard
+                item={item()}
+                gallery={images().length > 1}
+                compact={props.compact}
+                siblings={images()}
+                fallback={false}
+                onError={() => markImageError(item().id)}
+              />
+            )}
+          </Each>
+        </View>
+      </If>
+      <If when={fallbackImages().length > 0}>
+        <View class={`w-full gap-1.5 ${alignClass()}`}>
+          <Each of={fallbackImages()} key={(item) => item.id}>
+            {(item) => (
+              <InlineFileCard
+                item={item()}
+                compact={props.compact}
+                statusNote={imageErrors()[item().id] ? tr("Cannot preview", "无法预览") : undefined}
+              />
+            )}
           </Each>
         </View>
       </If>
       <If when={videos().length > 0}>
-        <View class={`max-w-full gap-2 ${alignClass()}`}>
+        <View class={`w-full gap-2 ${alignClass()}`}>
           <Each of={videos()} key={(item) => item.id}>
             {(item) => <InlineVideoCard item={item()} compact={props.compact} />}
           </Each>

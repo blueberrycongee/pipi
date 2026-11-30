@@ -1,6 +1,51 @@
 import fs from "node:fs";
 
-export const silentEditReply = (text) => /^(?:\[edited\]|<no-reply\s*\/>)?$/i.test(text.trim());
+const runawaySilentStart = /^(?:\[edited\]|<no-reply\s*\/>)[ \t]*(?:\r?\n[ \t]*)+(?:user[ \t]*(?:\r?\n[ \t]*)+)?<USER_REQUEST>/i;
+const runawayProtocolShell = /(?:(?:^(?:\[edited\]|<no-reply\s*\/>)[ \t]*(?:\r?\n[ \t]*)+|^user[ \t]*(?:\r?\n[ \t]*)+)?<USER_REQUEST>\s*<pipi-message\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>[\s\S]*?<\/pipi-message>\s*<\/USER_REQUEST>(?:\s*<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>)?)/gim;
+
+const insideFence = (text, offset) => {
+  let fence;
+  for (const line of text.slice(0, offset).split(/\r?\n/)) {
+    const match = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (!match) continue;
+    const [, marks, rest] = match;
+    if (!fence) fence = { char: marks[0], length: marks.length };
+    else if (marks[0] === fence.char && marks.length >= fence.length && rest.trim() === "") fence = undefined;
+  }
+  return fence !== undefined;
+};
+
+export const stripRunawayProtocolShell = (text) => {
+  if (typeof text !== "string") return text;
+  const token = "\u0000pipi-runaway-shell\u0000";
+  const marked = text.replace(runawayProtocolShell, (match, offset, whole) => (
+    insideFence(whole, offset) ? match : token
+  ));
+  if (marked === text) return text;
+  return marked.replace(/\s*\u0000pipi-runaway-shell\u0000\s*/g, (match, offset, whole) => {
+    const before = whole.slice(0, offset);
+    const after = whole.slice(offset + match.length);
+    if (!before || !after) return "";
+    if (!match.includes("\n")) return " ";
+    return (match.match(/\r\n|\n|\r/g) ?? []).length > 2 ? "\n\n" : "\n";
+  });
+};
+
+export const silentEditReply = (text) => {
+  const trimmed = text.trim();
+  return /^(?:\[edited\]|<no-reply\s*\/>)?$/i.test(trimmed) || runawaySilentStart.test(trimmed);
+};
+
+export const visibleEditVersions = (versions) => (versions ?? []).flatMap((version) => {
+  if (!version || typeof version.content !== "string") return [];
+  const content = stripRunawayProtocolShell(version.content);
+  return content.trim() && !silentEditReply(content) ? [{ ...version, content }] : [];
+});
+
+const cleanTextBlocks = (content) => Array.isArray(content)
+  ? content.map((block) => block?.type === "text" && typeof block.text === "string" ? { ...block, text: runawaySilentStart.test(block.text.trim()) ? "" : stripRunawayProtocolShell(block.text) } : block)
+  : content;
+
 export const messageText = (message) => typeof message?.content === "string" ? message.content : (Array.isArray(message?.content) ? message.content : []).filter((b) => b.type === "text").map((b) => b.text).join("\n");
 const deliveryMessage = (message) => /^(?:<pipi-message from="[^"]+" title="[^"]*" agent="[^"]*" status="[^"]*">[\s\S]*?<\/pipi-message>\s*)+$/.test(messageText(message).replace(/^<pipi-persona\b[^>]*>[\s\S]*?<\/pipi-persona>\s*/, "").trim());
 export const backgroundDelivery = (message) => deliveryMessage(message) && !messageText(message).includes('<pipi-message from="user"');
@@ -46,18 +91,20 @@ export function appendEdit(file, message, content, at = Date.now(), turnAt, user
 export function editedMessage(message, edits) {
   if (message?.role !== "assistant") return message;
   const key = messageKey(message);
+  const cleanedMessage = { ...message, content: cleanTextBlocks(message.content) };
   const history = edits.filter((edit) => edit.key === key);
-  if (!history.length) return { ...message, editKey: key };
-  const versions = [{ content: history[0].original, at: history[0].originalAt }, ...history.map((edit) => ({ content: edit.content, at: edit.at }))];
+  if (!history.length) return { ...cleanedMessage, editKey: key };
+  const versions = visibleEditVersions([{ content: history[0].original, at: history[0].originalAt }, ...history.map((edit) => ({ content: edit.content, at: edit.at }))]);
+  if (!versions.length) return { ...cleanedMessage, editKey: key };
   let first = true;
-  const step = lastStep(message);
-  const content = message.content.flatMap((block, index) => {
+  const step = lastStep(cleanedMessage);
+  const content = cleanedMessage.content.flatMap((block, index) => {
     if (block.type !== "text" || index <= step) return [block];
     if (!first) return [];
     first = false;
     return [{ ...block, text: versions.at(-1).content }];
   });
-  return { ...message, content, editKey: key, versions };
+  return { ...cleanedMessage, content, editKey: key, versions };
 }
 
 export function editSnapshot(messages, edits) {

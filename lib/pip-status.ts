@@ -1,7 +1,7 @@
 import type { Lang } from "./i18n";
 import type { DaemonSession } from "../pi/daemon";
 import type { Row, ToolRow } from "../pi/transcript";
-import { classifyTool, describeActiveStep, elapsedSeconds, type ProcessStep, selectActiveStep } from "../pi/turns";
+import { classifyTool, describePipActiveStep, elapsedSeconds, type ProcessStep, selectActiveStep } from "../pi/turns";
 
 export type PipPhase =
   | "idle"
@@ -15,14 +15,6 @@ export type PipPhase =
   | "retrying"
   | "error";
 
-export interface PipChildStatus {
-  id: string;
-  title: string;
-  agentName: string;
-  status: DaemonSession["status"];
-  unread: boolean;
-}
-
 export interface PipLiveStatus {
   /** Persona display name (e.g. "Pip"). */
   name: string;
@@ -34,16 +26,12 @@ export interface PipLiveStatus {
   headline: string;
   /** Specific live detail when available ("Reading MEMORY.md", retry reason, error message). */
   detail?: string;
-  /** Up to 3 recently completed tool steps in the current active turn, oldest to newest. */
-  recentSteps: string[];
   /** Start timestamp (ms epoch) of the active run/turn for the live elapsed timer. */
   startedAt?: number;
   /** A prose row in the trailing run is still streaming. */
   textStreaming: boolean;
   /** A complete prose row in the trailing run has already landed on screen. */
   textLanded: boolean;
-  /** Descendant sessions currently working or waiting for user confirmation. */
-  activeChildren: PipChildStatus[];
   /** Engine/model label shown quietly when idle. */
   engineLabel?: string;
 }
@@ -128,27 +116,16 @@ function trailingTextState(rows: readonly Row[]): { streaming: boolean; landed: 
   return { streaming, landed };
 }
 
-function toChildStatus(session: DaemonSession): PipChildStatus {
-  const title = session.title && session.title !== "New session" ? session.title : session.agentName || session.agentId;
-  return {
-    id: session.id,
-    title,
-    agentName: session.agentName || session.agentId,
-    status: session.status,
-    unread: session.unread,
-  };
-}
-
 /**
  * Derives Pip's live status card model directly from real store/transcript state.
- * Pure and deterministic so hover cards stay accurate across every engine and edge case.
+ * Pure and deterministic so click-open cards stay accurate across every engine and edge case.
  */
 export function derivePipLiveStatus(input: PipStatusInput): PipLiveStatus {
   const zh = input.lang === "zh";
   const t = (en: string, cn: string) => (zh ? cn : en);
-  const activeChildren = input.childSessions
-    .filter((s) => s.status === "working" || s.status === "blocked" || s.starting === true || s.stopping === true)
-    .map(toChildStatus);
+  const activeChildSessions = input.childSessions.filter(
+    (s) => s.status === "working" || s.status === "blocked" || s.starting === true || s.stopping === true,
+  );
   const turnRows = input.running ? activeTurnRows(input.rows) : [];
   const turnSteps = turnRows.filter((r): r is ProcessStep => r.kind === "thinking" || r.kind === "tool");
   const activeStep = selectActiveStep(turnSteps);
@@ -157,23 +134,10 @@ export function derivePipLiveStatus(input: PipStatusInput): PipLiveStatus {
   const landedText = trailingText.landed;
   const startedAt = turnRows[0]?.t0 ?? (input.running ? input.runStartedAt : undefined);
 
-  // Recent completed tool steps in the active turn (last 3 unique descriptions), giving clear momentum.
-  const recentSteps: string[] = [];
-  if (input.running) {
-    for (const step of turnSteps) {
-      if (step.kind !== "tool" || step.status !== "done") continue;
-      const line = describeActiveStep(step, input.lang);
-      if (line && recentSteps[recentSteps.length - 1] !== line) recentSteps.push(line);
-    }
-  }
-  const tailSteps = recentSteps.slice(-3);
-
   const base = {
     name: input.name || "Pip",
-    recentSteps: tailSteps,
     textStreaming: streamingText,
     textLanded: landedText,
-    activeChildren,
     ...(input.engineLabel ? { engineLabel: input.engineLabel } : {}),
   };
 
@@ -239,7 +203,7 @@ export function derivePipLiveStatus(input: PipStatusInput): PipLiveStatus {
         phase: "tool",
         active: true,
         headline: isAgentTool ? t("Coordinating", "正在协调子会话") : t("Working", "正在处理"),
-        detail: describeActiveStep(activeStep, input.lang),
+        detail: describePipActiveStep(activeStep, input.lang),
         ...(startedAt !== undefined ? { startedAt } : {}),
       };
     }
@@ -260,7 +224,7 @@ export function derivePipLiveStatus(input: PipStatusInput): PipLiveStatus {
         phase: "tool",
         active: true,
         headline: isAgentTool ? t("Coordinating", "正在协调子会话") : t("Working", "正在处理"),
-        detail: describeActiveStep(synthetic, input.lang),
+        detail: describePipActiveStep(synthetic, input.lang),
         ...(startedAt !== undefined ? { startedAt } : {}),
       };
     }
@@ -274,9 +238,9 @@ export function derivePipLiveStatus(input: PipStatusInput): PipLiveStatus {
   }
 
   // 3. Pip itself is idle, but descendant sessions are still working or blocked.
-  if (activeChildren.length > 0) {
-    const blocked = activeChildren.some((c) => c.status === "blocked");
-    const count = activeChildren.length;
+  if (activeChildSessions.length > 0) {
+    const blocked = activeChildSessions.some((c) => c.status === "blocked");
+    const count = activeChildSessions.length;
     return {
       ...base,
       phase: "waiting_sessions",

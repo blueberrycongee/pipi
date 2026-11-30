@@ -30,6 +30,21 @@ export function titleBarArea(win?: WindowRef | null): TitleBarArea {
 }
 
 /**
+ * Right padding that keeps content clear of native caption buttons `right`
+ * points wide at the window's edge. `frameInset` is how far the content's
+ * containing panel already sits in from that edge; `base` is the padding the
+ * layout wants when there are no buttons there.
+ */
+export function titleBarRightPadding(right: number, base = 12, frameInset = 0): number {
+  return base + Math.max(0, right - frameInset);
+}
+
+/** Top padding that keeps a full-window layer below the hidden title bar, never less than its own inset. */
+export function titleBarTopPadding(height: number, base: number): number {
+  return Math.max(base, height);
+}
+
+/**
  * Under this width the sidebar stops taking a slice of the window and floats
  * over the pane as a drawer — a phone's width, or a desktop window dragged
  * that narrow.

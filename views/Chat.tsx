@@ -5,7 +5,7 @@ import { edgeStep, edgeTarget } from "../lib/edge-scroll";
 import { topBarHeight } from "../lib/layout";
 import { basename, tildePath } from "../lib/format";
 import { activeLanguage, tr } from "../lib/i18n";
-import { collectTranscriptImages } from "../lib/media";
+import { collectTranscriptImages, fileUriToPath } from "../lib/media";
 import { markPacersSeeded } from "../lib/stream-pacer";
 import { markVeilsSeeded } from "../lib/veil";
 import type { Mood } from "../mascot/geometry";
@@ -1741,16 +1741,7 @@ export function Chat() {
   const onDroppedFiles = (uris: readonly string[]) => {
     for (const raw of uris) {
       const s = raw.trim();
-      let decoded = s;
-      if (s.startsWith("file://")) {
-        const stripped = s.replace(/^file:\/\/localhost/i, "").replace(/^file:\/\//i, "");
-        try {
-          decoded = decodeURIComponent(stripped);
-        } catch {
-          decoded = stripped;
-        }
-        if (/^\/[A-Za-z]:\//.test(decoded)) decoded = decoded.slice(1);
-      }
+      const decoded = fileUriToPath(s) ?? (/^file:/i.test(s) ? undefined : s);
       if (decoded) void attachLocalPath(decoded);
     }
   };

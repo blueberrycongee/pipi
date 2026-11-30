@@ -2,8 +2,9 @@ import { batch, Clipboard, cleanup, createAnimatedValue, effect, keymap, Overlay
 import type { AnimatedValue, ContextMenuEvent, GestureResponderEvent, InputRef, MouseEvent, ScrollRef, ViewRef } from "nsh";
 import { Button as BaseButton, Input } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
-import { TITLE_BAR_HEIGHT, titleBarArea } from "../lib/layout";
+import { TITLE_BAR_HEIGHT, titleBarArea, titleBarRightPadding } from "../lib/layout";
 import { tr } from "../lib/i18n";
+import { fileUriToPath } from "../lib/media";
 import { Pip } from "../mascot/Pip";
 import type { DaemonSession } from "../pi/daemon";
 import {
@@ -1131,11 +1132,12 @@ export function TabBar() {
     <View
       testID="tabbar"
       desktop={{ windowDrag: true }}
-      class={`absolute inset-x-0 top-0 z-20 flex-row items-center gap-1 pr-3 ${chrome() ? HEADER_GLASS : ""}`}
+      class={`absolute inset-x-0 top-0 z-20 flex-row items-center gap-1 ${chrome() ? HEADER_GLASS : ""}`}
       style={{
         ...(chrome() ? GLASS_REGULAR : undefined),
         height: TITLE_BAR_HEIGHT,
         paddingLeft: sidebarOpen() ? 12 : (titleBarArea().left ? titleBarArea().left + 12 : 12),
+        paddingRight: titleBarRightPadding(titleBarArea().right),
       }}
       onMouseMove={(e: MouseEvent) => {
         lastPageX = e.pagePosition.x;
@@ -1174,8 +1176,8 @@ export function TabBar() {
       onMouseUp={endPointerDrag}
       onFileDrop={(e) => {
         for (const uri of e.uris) {
-          const path = uri.replace(/^file:\/\//, "");
-          if (/\.(md|markdown|mdown|txt)$/i.test(path)) openDocTab(decodeURIComponent(path), { newTab: true });
+          const path = fileUriToPath(uri) ?? (/^file:/i.test(uri) ? undefined : uri);
+          if (path && /\.(md|markdown|mdown|txt)$/i.test(path)) openDocTab(path, { newTab: true });
         }
       }}
     >

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { appendEdit, editableMessage, editedMessage, editSnapshot, messageKey, readEdits } from "./message-edits.mjs";
+import { appendEdit, editableMessage, editedMessage, editSnapshot, messageKey, readEdits, silentEditReply, stripRunawayProtocolShell, visibleEditVersions } from "./message-edits.mjs";
 
 const answer = (text, timestamp = 2) => ({ role: "assistant", content: [{ type: "text", text }], timestamp, stopReason: "stop" });
 const user = (content, timestamp = 1) => ({ role: "user", content, timestamp });
@@ -66,4 +66,75 @@ test("a torn journal tail does not consume the next acknowledged edit", () => {
   appendEdit(file, original, "second", 4);
   assert.equal(readEdits(file).length, 2);
   assert.equal(editedMessage(original, readEdits(file)).versions.length, 3);
+});
+
+const runawayShell = `<no-reply/>
+user
+<USER_REQUEST>
+<pipi-message from="s_fe4b962a" title="pipi" agent="Antigravity" status="idle">
+修复「已编辑」历史气泡中出现协议尾巴的问题
+</pipi-message>
+</USER_REQUEST>
+<ADDITIONAL_METADATA>
+The current local time is: 2026-11-29T01:10:02+08:00.
+</ADDITIONAL_METADATA>`;
+const bareRunawayShell = runawayShell.replace(/^<no-reply\/>\nuser\n/, "");
+
+test("a silent marker followed by a runaway USER_REQUEST shell stays a silent edit reply", () => {
+  assert.equal(silentEditReply(runawayShell), true);
+  assert.equal(silentEditReply(runawayShell.replace("<no-reply/>", "[edited]")), true);
+  assert.equal(silentEditReply(runawayShell.replace("user\n", "")), true);
+  assert.equal(silentEditReply("<no-reply/>\nuser\n<USER_REQUEST>unfinished"), true);
+
+  const original = answer("summary", 2);
+  const corrupted = answer(runawayShell, 5);
+  assert.equal(editableMessage([user("hi"), original, corrupted]), original);
+
+  const edits = [{ type: "message_edit", key: messageKey(original), original: "summary", originalAt: 2, content: "updated", at: 6, turnAt: 5, userAt: 1 }];
+  const replay = editSnapshot([user("hi"), original, corrupted], edits);
+  assert.equal(replay[2].content[0].text, "");
+  assert.equal(replay[2].silentEdit, true);
+});
+
+test("protocol shell pollution strips from messages and garbage versions drop out of edit history", () => {
+  const original = answer(runawayShell);
+  const edits = [
+    { type: "message_edit", key: messageKey(original), original: runawayShell, originalAt: 2, content: "first clean version", at: 5 },
+    { type: "message_edit", key: messageKey(original), original: runawayShell, originalAt: 2, content: "latest clean version", at: 6 },
+  ];
+  const updated = editedMessage(original, edits);
+  assert.equal(updated.content[0].text, "latest clean version");
+  assert.deepEqual(updated.versions, [
+    { content: "first clean version", at: 5 },
+    { content: "latest clean version", at: 6 },
+  ]);
+  const allGarbage = editedMessage(original, [{ type: "message_edit", key: messageKey(original), original: runawayShell, originalAt: 2, content: bareRunawayShell, at: 5 }]);
+  assert.equal(allGarbage.versions, undefined);
+  assert.equal(allGarbage.content[0].text, "");
+
+  const polluted = `useful answer\n\n${bareRunawayShell}`;
+  assert.equal(stripRunawayProtocolShell(polluted), "useful answer");
+  assert.equal(stripRunawayProtocolShell(`tell the user\n${bareRunawayShell}`), "tell the user");
+  assert.equal(stripRunawayProtocolShell(`before\n${bareRunawayShell}\nafter`), "before\nafter");
+  assert.equal(stripRunawayProtocolShell(`before\n\n${bareRunawayShell}\n\nafter`), "before\n\nafter");
+  assert.deepEqual(visibleEditVersions([
+    { content: polluted, at: 1 },
+    { content: bareRunawayShell, at: 2 },
+    { content: "next clean version", at: 3 },
+  ]), [
+    { content: "useful answer", at: 1 },
+    { content: "next clean version", at: 3 },
+  ]);
+
+  const snapshot = editSnapshot([user("hi"), answer(polluted, 2)], []);
+  assert.equal(snapshot[1].content[0].text, "useful answer");
+
+  const xmlDiscussion = "Discuss `<USER_REQUEST>` and `</pipi-message>` without the full shell, plus <div>HTML</div>.";
+  const incompleteShell = "<USER_REQUEST>\n<pipi-message>discussion only";
+  const xmlCode = "```xml\n<USER_REQUEST>example</USER_REQUEST>\n```";
+  const fencedShell = `\`\`\`xml\n${bareRunawayShell}\n\`\`\``;
+  assert.equal(stripRunawayProtocolShell(xmlDiscussion), xmlDiscussion);
+  assert.equal(stripRunawayProtocolShell(incompleteShell), incompleteShell);
+  assert.equal(stripRunawayProtocolShell(xmlCode), xmlCode);
+  assert.equal(stripRunawayProtocolShell(fencedShell), fencedShell);
 });

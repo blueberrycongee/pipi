@@ -31,7 +31,7 @@ import {
   toUsage,
   ZERO_USAGE,
 } from "./agent-usage.mjs";
-import { agentAuthEnv, childEnv, ensureDir, externalSessionsDir, resolveAgentApiKey, resolveBinary, shellForCommand, spawnBinary } from "./env-paths.mjs";
+import { agentAuthEnv, childEnv, ensureDir, externalSessionsDir, killProcessTree, resolveAgentApiKey, resolveBinary, shellForCommand, spawnBinary } from "./env-paths.mjs";
 import { titleWords } from "./session-index.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -678,20 +678,13 @@ function isImageUnsupportedError(err) {
   return /image|vision|multimodal/.test(text) && /unsupported|not supported|does not support|invalid|cannot/.test(text);
 }
 
-// Signals the agent's whole process group (spawned `detached`): a CLI's own
-// children — an in-flight build, a tool call — hold the stdio pipes open after
-// the parent dies, and `close` would wait on them and stall the interrupt.
+// Stops the agent's whole process tree: a CLI's own children — an in-flight
+// build, a tool call — hold the stdio pipes open after the parent dies, and
+// `close` would wait on them and stall the interrupt.
 function signalAgent(signal) {
   const child = driver === "acp" ? acpChild : activeChild;
   if (!child) return;
-  try {
-    if (process.platform === "win32") child.kill(signal);
-    else process.kill(-child.pid, signal);
-  } catch {
-    try {
-      child.kill(signal);
-    } catch {}
-  }
+  killProcessTree(child, signal);
 }
 
 function interruptActiveTurn() {
@@ -3776,16 +3769,7 @@ function dropAcpPeer(reason = "ACP agent reset") {
   }
   acpPending.clear();
   cancelAcpDialogs(false);
-  if (child) {
-    try {
-      if (process.platform === "win32") child.kill();
-      else process.kill(-child.pid, "SIGKILL");
-    } catch {
-      try {
-        child.kill();
-      } catch {}
-    }
-  }
+  if (child) killProcessTree(child, "SIGKILL");
 }
 
 /**
@@ -4819,12 +4803,8 @@ if (driver === "claude") void ensureClaudeCatalog();
 
 function shutdownBridge() {
   clearSwarmWatchTimer();
-  try {
-    acpChild?.kill();
-  } catch {}
-  try {
-    activeChild?.kill();
-  } catch {}
+  if (acpChild) killProcessTree(acpChild, "SIGKILL");
+  if (activeChild) killProcessTree(activeChild, "SIGKILL");
 }
 
 // Report the cause before dying: the app's dead-agent screen surfaces this

@@ -188,9 +188,22 @@ const EXT_FROM_MIME: Record<string, string> = {
   "application/zip": "ZIP",
 };
 
+/** Query and fragment suffixes are URL syntax, never part of a local file's name. */
+function withoutUriSuffix(pathOrName: string): string {
+  if (!/^[A-Za-z][A-Za-z0-9+.-]+:\/\//.test(pathOrName)) return pathOrName;
+  const suffix = pathOrName.search(/[?#]/);
+  return suffix >= 0 ? pathOrName.slice(0, suffix) : pathOrName;
+}
+
+/** A URL's fragment never reaches the media fetch; its query can be the fetch itself. */
+function withoutUriFragment(uri: string): string {
+  const hash = uri.indexOf("#");
+  return hash >= 0 ? uri.slice(0, hash) : uri;
+}
+
 export function fileExtension(pathOrName?: string): string {
   if (!pathOrName) return "";
-  const clean = pathOrName.split(/[?#]/)[0].replace(/\\/g, "/");
+  const clean = withoutUriSuffix(pathOrName).replace(/\\/g, "/");
   const name = clean.slice(clean.lastIndexOf("/") + 1);
   const dot = name.lastIndexOf(".");
   if (dot <= 0 || dot === name.length - 1) return "";
@@ -271,29 +284,61 @@ export function formatMediaDuration(seconds?: number): string {
 
 function normalizePosixOrWin(rawPath: string): string {
   const winDrive = /^([A-Za-z]:)[/\\](.*)$/.exec(rawPath);
-  const prefix = winDrive ? `${winDrive[1].toUpperCase()}/` : rawPath.startsWith("/") ? "/" : "";
-  const rest = (winDrive ? winDrive[2] : rawPath.startsWith("/") ? rawPath.slice(1) : rawPath).replace(/\\/g, "/");
+  const unc = winDrive ? null : /^[/\\]{2}([^/\\]+)[/\\]+([^/\\]+)(?:[/\\]+(.*))?$/.exec(rawPath);
+  const root = winDrive ? `${winDrive[1].toUpperCase()}/` : unc ? `//${unc[1]}/${unc[2]}` : rawPath.startsWith("/") ? "/" : "";
+  const rest = (winDrive ? winDrive[2] : unc ? (unc[3] ?? "") : rawPath.startsWith("/") ? rawPath.slice(1) : rawPath).replace(/\\/g, "/");
   const out: string[] = [];
   for (const part of rest.split("/")) {
     if (!part || part === ".") continue;
     if (part === "..") {
       if (out.length && out[out.length - 1] !== "..") out.pop();
-      else if (!prefix) out.push("..");
+      else if (!root) out.push("..");
       continue;
     }
     out.push(part);
   }
-  const joined = `${prefix}${out.join("/")}`;
-  return joined || prefix || ".";
+  const body = out.join("/");
+  if (!body) return root || ".";
+  if (!root) return body;
+  return root.endsWith("/") ? `${root}${body}` : `${root}/${body}`;
 }
 
 function isAbsoluteFilePath(value: string): boolean {
   return value.startsWith("/") || /^[A-Za-z]:[/\\]/.test(value) || value.startsWith("\\\\");
 }
 
-function stripFragment(raw: string): string {
-  const hash = raw.indexOf("#");
-  return hash >= 0 ? raw.slice(0, hash) : raw;
+/**
+ * The local path a `file:` URI names, in the app's normalized forward-slash
+ * spelling. The URI's authority is a UNC host (`file://server/share` →
+ * `//server/share`), except `localhost`; a Windows drive loses the extra
+ * leading slash (`file:///C:/…` → `C:/…`). Query/fragment suffixes are URI
+ * syntax and are stripped before percent-decoding, so an encoded `%23` in a
+ * file name survives as `#` while an unencoded `#` still starts the fragment.
+ */
+export function fileUriToPath(uri: string): string | undefined {
+  const trimmed = uri.trim();
+  if (!/^file:\/\//i.test(trimmed)) return undefined;
+  let rest = trimmed.slice("file://".length);
+  const suffix = rest.search(/[?#]/);
+  if (suffix >= 0) rest = rest.slice(0, suffix);
+  const slash = rest.indexOf("/");
+  if (slash < 0) return undefined;
+  const authority = rest.slice(0, slash);
+  const pathPart = rest.slice(slash);
+  if (!pathPart) return undefined;
+  try {
+    const decodedAuthority = decodeURIComponent(authority);
+    const decodedPath = decodeURIComponent(pathPart);
+    let local = decodedAuthority && decodedAuthority.toLowerCase() !== "localhost" ? `//${decodedAuthority}${decodedPath}` : decodedPath;
+    if (/^\/[A-Za-z]:(?:[/\\]|$)/.test(local)) {
+      const drive = local[1].toUpperCase();
+      const tail = local.slice(3).replace(/^[/\\]+/, "");
+      local = local.length === 3 ? `${drive}:/` : `${drive}:/${tail}`;
+    }
+    return normalizePosixOrWin(local);
+  } catch {
+    return undefined;
+  }
 }
 
 export function isLocalTarget(raw: string): boolean {
@@ -334,20 +379,16 @@ export function resolveMediaTarget(raw: string, cwd?: string, home?: string): Re
     return {
       kind,
       title: tail && tail !== "/" ? tail : fallbackHost,
-      remoteUrl: trimmed,
+      remoteUrl: withoutUriFragment(trimmed),
       mimeType: mimeTypeForPath(cleanUrl),
     };
   }
 
-  let local = stripFragment(trimmed);
+  let local = trimmed;
   if (/^file:\/\//i.test(local)) {
-    try {
-      let parsed = decodeURIComponent(local.slice("file://".length).replace(/^localhost(?=\/)/i, ""));
-      if (/^\/[A-Za-z]:[/\\]/.test(parsed)) parsed = parsed.slice(1);
-      local = parsed;
-    } catch {
-      return undefined;
-    }
+    const parsed = fileUriToPath(local);
+    if (!parsed) return undefined;
+    local = parsed;
   } else if (home && (local === "~" || local.startsWith("~/") || local.startsWith("~\\"))) {
     const baseHome = home.replace(/[/\\]+$/, "");
     local = local === "~" ? baseHome : `${baseHome}/${local.slice(2)}`;

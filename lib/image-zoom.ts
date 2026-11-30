@@ -64,14 +64,16 @@ export function clampZoom(z: number, maxZ: number): number {
 
 /**
  * The scale a wheel event asks for. Positive `deltaY` scrolls down and zooms
- * out, as a map does. Mouse notches (`lines`) step in quarters of a power;
- * a touchpad's points stream continuously, gentle enough that the momentum
- * tail after the fingers lift reads as the gesture gliding out, not a runaway.
+ * out, as a map does. Mouse wheel units arrive in lines, three of them to a
+ * notch by the platforms' usual setting, so one notch is one quarter-power
+ * step wherever the wheel runs; a touchpad's points stream continuously,
+ * gentle enough that the momentum tail after the fingers lift reads as the
+ * gesture gliding out, not a runaway.
  */
 export function wheelScale(deltaY: number, deltaMode: "points" | "lines"): number {
   if (deltaMode === "lines") {
-    const step = Math.max(-3, Math.min(3, deltaY));
-    return Math.pow(1.25, -step);
+    const lines = Math.max(-9, Math.min(9, deltaY));
+    return Math.pow(1.25, -lines / 3);
   }
   const points = Math.max(-100, Math.min(100, deltaY));
   return Math.exp(-points * 0.0035);

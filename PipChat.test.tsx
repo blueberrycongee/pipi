@@ -1,7 +1,7 @@
 import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
 
-// Pip (Personal Agent, persona: true) non-streaming IM interaction + avatar hover live status:
+// Pip (Personal Agent, persona: true) non-streaming IM interaction + avatar click-open live status:
 //
 //   nsh test PipChat.test.tsx
 //
@@ -9,10 +9,10 @@ import type { App } from "nsh/test";
 // 1. While Pip is thinking, calling tools, and streaming text, the main conversation stays clean
 //    (no streaming half-sentences, no "Working" header, no tool log wall); each prose block lands
 //    as a complete SMS bubble as soon as the block itself finishes.
-// 2. A quiet active Pip avatar appears at the bottom; hovering it reveals a real-time status card
-//    describing what Pip is doing right now (and any active child sessions).
+// 2. A quiet active Pip avatar appears at the bottom; clicking it — never hovering — reveals a
+//    compact real-time status card describing what Pip is doing right now.
 // 3. When Pip finishes a turn, the complete messages stand as IM messages with Pip's avatar
-//    (which shares the same hover status card) and a quiet collapsed process disclosure.
+//    (which shares the same click-open status card) and a quiet collapsed process disclosure.
 // 4. Normal coding sessions remain 100% unchanged (streaming + live process rows).
 
 const launch = (storage: Record<string, string> = {}) =>
@@ -53,7 +53,7 @@ const textVisible = (app: App, text: string) => {
   return Boolean(box && !box.hidden && !box.clipped);
 };
 
-test("Pip delivers completed IM messages without streaming jitter, while avatar hover reveals live status", async () => {
+test("Pip delivers completed IM messages without streaming jitter, while avatar click reveals live status", async () => {
   const app = await launch();
   await app.waitFor("text:What are we building?");
 
@@ -69,7 +69,7 @@ test("Pip delivers completed IM messages without streaming jitter, while avatar 
   // While Pip is working: the quiet status label carries thinking/tool phases, and the iMessage
   // typing bubble appears only once Pip is writing. Sample frames through the whole run.
   await app.waitFor("id:pip-active-avatar");
-  let hoveredDuringRun = false;
+  let probedClickDuringRun = false;
   let sawLiveCard = false;
   let sawLivePhase = false;
   let sawThinkingLabelDuringRun = false;
@@ -98,9 +98,12 @@ test("Pip delivers completed IM messages without streaming jitter, while avatar 
       if (showsInChat(app, "The list follows by hand. Let me check the tests before changing it.")) {
         sawCommentaryDuringRun = true;
       }
-      if (!hoveredDuringRun && elapsed >= 600 && app.shows("id:pip-active-avatar")) {
-        hoveredDuringRun = true;
+      if (!probedClickDuringRun && elapsed >= 600 && app.shows("id:pip-active-avatar")) {
+        probedClickDuringRun = true;
         await app.hover("id:pip-active-avatar");
+        await app.wait(300);
+        expect(app.shows("id:pip-status-card")).toBe(false);
+        await app.press("id:pip-active-avatar");
       }
       if (app.shows("id:pip-status-card")) {
         sawLiveCard = true;
@@ -129,13 +132,9 @@ test("Pip delivers completed IM messages without streaming jitter, while avatar 
   expect(sawToolWallDuringRun).toBe(false);
   expect(sawCommentaryDuringRun).toBe(true);
 
-  // Hovering the active Pip avatar surfaced the live status card with real-time state.
+  // Clicking the active Pip avatar surfaced the live status card with real-time state; hovering did not.
   expect(sawLiveCard).toBe(true);
   expect(sawLivePhase).toBe(true);
-
-  // Move pointer away so the working hover card dismisses cleanly.
-  await app.hover("id:sidebar-pip");
-  await app.wait(300);
 
   // Once settled, the typing bubble disappears and every completed block stands as iMessage SMS
   // bubbles alongside Pip's avatar. The stream itself carries no process pill: steps stay hidden
@@ -150,11 +149,16 @@ test("Pip delivers completed IM messages without streaming jitter, while avatar 
   expect(app.count("id:pip-process-toggle")).toBe(0);
   expect(showsInChat(app, "The list follows by hand. Let me check the tests before changing it.")).toBe(true);
 
-  // Hovering the delivered message's Pip avatar opens the consistent status card (idle + turn summary),
-  // which carries the one door to the turn's process.
+  // Hovering the delivered message's Pip avatar opens nothing; clicking it opens the compact
+  // card (turn summary + the one door to the turn's process), with no noisy status restatement.
   await app.hover("id:pip-message-avatar");
+  await app.wait(300);
+  expect(app.shows("id:pip-status-card")).toBe(false);
+  await app.press("id:pip-message-avatar");
   await app.waitFor("id:pip-status-card");
-  expect(app.count("id:pip-status-card >> text:Ready")).toBeGreaterThan(0);
+  expect(app.count("id:pip-status-card >> text:Ready")).toBe(0);
+  expect(app.count("id:pip-status-turn-summary")).toBe(1);
+  expect(app.count("id:pip-status-card >> text:Pi · Claude Sonnet 4.5")).toBe(1);
 
   // Pressing it unfolds the process into the stream while the card stays open; pressing it again folds it back.
   await app.press("id:pip-process-toggle");
@@ -163,7 +167,7 @@ test("Pip delivers completed IM messages without streaming jitter, while avatar 
   await app.waitUntil(() => !showsInChat(app, "View reasoning"));
 });
 
-test("Pip hover card surfaces active child sessions and error notices never vanish; normal coding sessions keep streaming", async () => {
+test("Pip click card stays free of duplicate child session chips and error notices never vanish; normal coding sessions keep streaming", async () => {
   const now = Date.now();
   const app = await launch({
     "harness.daemonSessions": JSON.stringify([
@@ -230,14 +234,14 @@ test("Pip hover card surfaces active child sessions and error notices never vani
     expect(app.viewStyle("id:pip-working-row")?.opacity).toBe(1);
   }
   await app.hover("id:pip-working-label");
+  await app.wait(300);
+  expect(app.shows("id:pip-status-card")).toBe(false);
+  await app.press("id:pip-working-label");
   await app.waitFor("id:pip-status-card");
   expect(app.count("id:pip-status-card >> text:Waiting on 1 session")).toBeGreaterThan(0);
-  expect(app.count("id:pip-status-card >> text:Refactor login module")).toBeGreaterThan(0);
-  await app.hover("id:sidebar-pip");
-  await app.wait(300);
+  expect(app.count("id:pip-status-card >> text:Refactor login module")).toBe(0);
+  expect(app.count("id:pip-status-child-s_child_live")).toBe(0);
   await app.press("id:pip-working-label");
-  await app.waitFor("id:pip-status-child-s_child_live");
-  await app.press("id:pip-status-child-s_child_live");
   await app.waitUntil(() => !app.shows("id:pip-status-card"));
 
   // Switch back to a normal coding session and verify full streaming + process header remain unchanged.
@@ -247,6 +251,31 @@ test("Pip hover card surfaces active child sessions and error notices never vani
   await app.submit("label:Message");
   await app.waitFor("text:Working");
   await app.waitUntil(() => showsInChat(app, "Reading package.json"), { timeout: 15_000 });
+});
+
+test("Pip status card keeps a long command concise, truncated, and click-only", async () => {
+  const app = await launch({ "harness.pace": "0" });
+  await app.waitFor("text:What are we building?");
+  await app.press("id:sidebar-pip");
+  await app.waitFor("text:Hey, I'm Pip.");
+
+  await app.type("label:Message", "run long-command");
+  await app.submit("label:Message");
+  await app.waitFor("id:pip-active-avatar");
+
+  await app.hover("id:pip-active-avatar");
+  await app.wait(300);
+  expect(app.shows("id:pip-status-card")).toBe(false);
+
+  await app.press("id:pip-active-avatar");
+  await app.waitFor("id:pip-status-card");
+  expect(app.count("id:pip-status-card >> text:Running node")).toBe(1);
+  expect(app.count("id:pip-status-card >> text:JSON.parse")).toBe(0);
+
+  const card = app.layout("id:pip-status-card")!;
+  const detail = app.layout("id:pip-status-detail")!;
+  expect(card.width).toBeLessThanOrEqual(240);
+  expect(detail.height).toBeLessThanOrEqual(18);
 });
 
 test("Pip SMS bubbles display malformed strong emphasis edge whitespace as bold text", async () => {

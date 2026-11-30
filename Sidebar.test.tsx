@@ -33,6 +33,70 @@ const DRAFT = "id:sidebar-workspaces >> text:New session";
 const RECENT_DRAFT = "id:sidebar-recents >> text:New session";
 const weight = (app: App, selector: string) => (app.count(selector) ? app.spanStyle(selector).fontWeight : 0);
 
+test("expanding workspaces appends hidden folders without reordering the visible ones", async () => {
+  const paths = Array.from({ length: 8 }, (_, i) => `/Users/pip/code/ws-${i + 1}`);
+  const names = paths.map((path) => path.split("/").pop()!);
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: {
+      "harness.scenario": "welcome",
+      "pipi.prefs.v1": JSON.stringify({
+        workspaces: paths,
+        activeWorkspace: paths[6],
+        collapsedWorkspaces: paths,
+        sidebarOpen: true,
+      }),
+    },
+  });
+  await app.waitFor("text:What are we building?");
+
+  const labels = [...names, "Show more…", "Show less", "Chat"];
+  const rowOrder = () => {
+    const texts = app.texts();
+    const rows = texts.slice(texts.indexOf("Workspaces") + 1, texts.indexOf("Recent"));
+    return labels.filter((label) => rows.includes(label)).sort((a, b) => rows.indexOf(a) - rows.indexOf(b));
+  };
+  const collapsed = rowOrder();
+  expect(collapsed).toEqual([...names.slice(0, 7), "Show more…", "Chat"]);
+
+  await app.press("id:sidebar-workspaces-more");
+  const expanded = rowOrder();
+  expect(expanded).toEqual([...names, "Show less", "Chat"]);
+  const collapsedItems = collapsed.filter((label) => label !== "Show more…");
+  expect(expanded.filter((label) => collapsedItems.includes(label))).toEqual(collapsedItems);
+
+  await app.press("id:sidebar-workspaces-more");
+  expect(rowOrder()).toEqual(collapsed);
+});
+
+test("the workspace fold control hides when the active last workspace already completes the list", async () => {
+  const paths = Array.from({ length: 7 }, (_, i) => `/Users/pip/code/ws-${i + 1}`);
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: {
+      "harness.scenario": "welcome",
+      "pipi.prefs.v1": JSON.stringify({
+        workspaces: paths,
+        activeWorkspace: paths[6],
+        collapsedWorkspaces: paths,
+        sidebarOpen: true,
+      }),
+    },
+  });
+  await app.waitFor("text:What are we building?");
+
+  expect(app.count("id:sidebar-workspaces >> text:ws-7")).toBe(1);
+  expect(app.count("id:sidebar-workspaces-more")).toBe(0);
+});
+
 test("switching the engine keeps the open draft's row in place", async () => {
   const app = await launch("welcome");
   await app.waitFor("text:What are we building?");

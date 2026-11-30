@@ -43,10 +43,13 @@ for (const colorScheme of ["light", "dark"] as const) {
     await app.wait(200);
     await app.screenshot(`.nsh/shots/pip-waiting-${colorScheme}.png`);
     await app.hover("id:pip-working-label");
+    await app.wait(300);
+    expect(app.shows("id:pip-status-card")).toBe(false);
+    await app.press("id:pip-working-label");
     await app.waitFor("id:pip-status-card");
     await app.wait(200);
     await app.screenshot(`.nsh/shots/pip-status-${colorScheme}.png`);
-    expect(app.count("id:pip-status-child-s_child_1")).toBe(1);
+    expect(app.count("id:pip-status-child-s_child_1")).toBe(0);
   });
 }
 

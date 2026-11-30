@@ -285,6 +285,130 @@ export function parseScutilProxy(output) {
   return env;
 }
 
+function parseGvariantString(raw) {
+  const text = `${raw ?? ""}`.trim();
+  if (!text.startsWith("'") || !text.endsWith("'")) return text;
+  const body = text.slice(1, -1);
+  let out = "";
+  for (let i = 0; i < body.length; i++) {
+    if (body[i] === "\\" && i + 1 < body.length) out += body[++i];
+    else out += body[i];
+  }
+  return out;
+}
+
+function parseGvariantStringArray(raw) {
+  const text = `${raw ?? ""}`.trim();
+  if (!text.startsWith("[") || !text.endsWith("]")) return [];
+  return text
+    .slice(1, -1)
+    .split(",")
+    .map((item) => parseGvariantString(item))
+    .filter(Boolean);
+}
+
+function proxyEnvFromParts({ http, https, socks, noProxyItems = [] }) {
+  if (!http && !https && !socks) return {};
+  const noProxySet = new Set(["127.0.0.1", "localhost", "::1"]);
+  for (const item of noProxyItems) {
+    const trimmed = `${item}`.trim();
+    if (trimmed) noProxySet.add(trimmed.startsWith("*.") ? trimmed.slice(1) : trimmed);
+  }
+  const noProxy = [...noProxySet].join(",");
+  const env = { NO_PROXY: noProxy, no_proxy: noProxy };
+  if (http) {
+    env.HTTP_PROXY = http;
+    env.http_proxy = http;
+  }
+  if (https) {
+    env.HTTPS_PROXY = https;
+    env.https_proxy = https;
+  }
+  if (socks) {
+    env.ALL_PROXY = socks;
+    env.all_proxy = socks;
+  }
+  return env;
+}
+
+/** Parses one bounded `gsettings list-recursively org.gnome.system.proxy` output. */
+export function parseGsettingsProxy(output) {
+  if (typeof output !== "string" || !output) return {};
+  const entries = {};
+  for (const line of output.split(/\r?\n/)) {
+    const match = /^org\.gnome\.system\.proxy(?:\.([a-z-]+))?\s+([a-z-]+)\s+(.+?)\s*$/i.exec(line.trim());
+    if (!match) continue;
+    entries[`${match[1] ? `${match[1]}.` : ""}${match[2]}`] = match[3];
+  }
+  if (parseGvariantString(entries.mode).toLowerCase() !== "manual") return {};
+  const text = (key) => parseGvariantString(entries[key] || "");
+  const integer = (key) => Number.parseInt(`${entries[key] ?? ""}`.replace(/^[a-z0-9]+\s+/i, ""), 10) || 0;
+  const urlFor = (proto) => {
+    const host = text(`${proto}.host`);
+    const port = integer(`${proto}.port`);
+    return host && port ? `http://${host}:${port}` : "";
+  };
+  const http = urlFor("http");
+  const same = `${entries["use-same-proxy"] ?? ""}`.trim() === "true";
+  const https = urlFor("https") || (same ? http : "");
+  const socksHost = text("socks.host");
+  const socksPort = integer("socks.port");
+  const socks = socksHost && socksPort ? `socks5://${socksHost}:${socksPort}` : "";
+  return proxyEnvFromParts({ http, https, socks, noProxyItems: parseGvariantStringArray(entries["ignore-hosts"]) });
+}
+
+function normalizeKdeProxyUrl(raw, scheme) {
+  let value = `${raw ?? ""}`.trim();
+  if (!value) return "";
+  const spacedPort = /\s+(\d+)\s*$/.exec(value);
+  if (spacedPort) value = `${value.slice(0, spacedPort.index)}:${spacedPort[1]}`;
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) value = `${scheme}://${value}`;
+  return value;
+}
+
+/** Parses the manual proxy section of KDE's `kioslaverc`. */
+export function parseKdeProxyConfig(text) {
+  if (typeof text !== "string" || !text) return {};
+  let inProxySettings = false;
+  const entries = {};
+  for (const line of text.split(/\r?\n/)) {
+    const group = /^\s*\[(.+)\]\s*$/.exec(line);
+    if (group) {
+      inProxySettings = group[1] === "Proxy Settings";
+      continue;
+    }
+    if (!inProxySettings) continue;
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    entries[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
+  }
+  if (entries.ProxyType !== "1") return {};
+  const http = normalizeKdeProxyUrl(entries.httpProxy, "http");
+  const https = normalizeKdeProxyUrl(entries.httpsProxy, "http");
+  const socks = normalizeKdeProxyUrl(entries.socksProxy, "socks5");
+  return proxyEnvFromParts({ http, https, socks, noProxyItems: `${entries.NoProxyFor ?? ""}`.split(",") });
+}
+
+function readLinuxSystemProxy() {
+  try {
+    const raw = execFileSync("gsettings", ["list-recursively", "org.gnome.system.proxy"], {
+      encoding: "utf8",
+      timeout: 800,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const parsed = parseGsettingsProxy(raw);
+    if (Object.keys(parsed).length) return parsed;
+  } catch {}
+  const configHome = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
+  for (const file of [path.join(configHome, "kioslaverc"), path.join(os.homedir(), ".kde", "share", "config", "kioslaverc")]) {
+    try {
+      const parsed = parseKdeProxyConfig(fs.readFileSync(file, "utf8"));
+      if (Object.keys(parsed).length) return parsed;
+    } catch {}
+  }
+  return {};
+}
+
 export function systemProxyEnv() {
   if (process.platform === "darwin") {
     const now = Date.now();
@@ -305,6 +429,12 @@ export function systemProxyEnv() {
     const now = Date.now();
     if (!cachedSystemProxy || now - cachedSystemProxyAt > SYSTEM_PROXY_TTL_MS) {
       cachedSystemProxy = readWindowsSystemProxy();
+      cachedSystemProxyAt = now;
+    }
+  } else if (process.platform === "linux") {
+    const now = Date.now();
+    if (!cachedSystemProxy || now - cachedSystemProxyAt > SYSTEM_PROXY_TTL_MS) {
+      cachedSystemProxy = readLinuxSystemProxy();
       cachedSystemProxyAt = now;
     }
   } else {
@@ -402,10 +532,102 @@ export function needsCmdShim(file) {
   return process.platform === "win32" && /\.(cmd|bat)$/i.test(file);
 }
 
+// cmd.exe metacharacters, as escaped by cross-spawn.
+const CMD_META_CHARS = /([()\][%!^"`<>&|;, *?])/g;
+
+/** Escapes the batch file itself for a `cmd /d /s /c` command line. */
+export function escapeWindowsCmdCommand(value) {
+  return `${value}`.replace(CMD_META_CHARS, "^$1");
+}
+
+/**
+ * Escapes one argv item for a `cmd /d /s /c` command line. `doubleEscapeMetaChars`
+ * is needed when a batch shim reinserts `%*`/`%1` into another command line:
+ * the first parse must leave one caret for the batch file's second parse.
+ */
+export function escapeWindowsCmdArgument(value, doubleEscapeMetaChars = false) {
+  let arg = `${value}`;
+  // qntm.org/cmd: double backslashes before quotes/end, then quote the whole argument.
+  arg = arg.replace(/(?=(\\+?)?)\1"/g, "$1$1\\\"");
+  arg = arg.replace(/(?=(\\+?)?)\1$/, "$1$1");
+  arg = `"${arg}"`;
+  arg = arg.replace(CMD_META_CHARS, "^$1");
+  if (doubleEscapeMetaChars) arg = arg.replace(CMD_META_CHARS, "^$1");
+  return arg;
+}
+
+const normalizeWindowsCommandPath = (file) => `${file}`.replace(/\//g, "\\");
+
+/**
+ * The already-escaped argv for running a batch file through cmd.exe. Node must
+ * receive this verbatim; its own `shell: true` joins argv without quoting and is
+ * never safe for paths or user-controlled arguments.
+ */
+export function windowsCmdSpawnPlan(file, args = [], { doubleEscapeMetaChars = false, comspec } = {}) {
+  const command = escapeWindowsCmdCommand(normalizeWindowsCommandPath(file));
+  const escaped = args.map((arg) => escapeWindowsCmdArgument(arg, doubleEscapeMetaChars));
+  const shellCommand = [command, ...escaped].join(" ");
+  return {
+    file: comspec || process.env.ComSpec || process.env.comspec || "cmd.exe",
+    args: ["/d", "/s", "/c", `"${shellCommand}"`],
+  };
+}
+
+function readCmdShim(file) {
+  try {
+    const stat = fs.statSync(file);
+    if (!stat.isFile() || stat.size > 256 * 1024) return "";
+    return fs.readFileSync(file, "utf8");
+  } catch {
+    return "";
+  }
+}
+
+function unquoteCmdToken(token) {
+  return token.length >= 2 && token.startsWith('"') && token.endsWith('"') ? token.slice(1, -1) : token;
+}
+
+function expandCmdShimTarget(token, shimDir) {
+  const unquoted = unquoteCmdToken(token);
+  const dirWithSep = shimDir.endsWith("/") || shimDir.endsWith("\\") ? shimDir : `${shimDir}${path.sep}`;
+  let expanded = unquoted.replace(/%~dp0/gi, dirWithSep).replace(/%dp0%/gi, dirWithSep);
+  if (expanded.includes("%")) return undefined;
+  // `.cmd` paths use `\` even though these helpers are unit-tested off Windows.
+  expanded = expanded.replace(/\\/g, "/");
+  if (!path.isAbsolute(expanded) && !/^[a-zA-Z]:\//.test(expanded)) expanded = path.join(shimDir, expanded);
+  return path.normalize(expanded);
+}
+
+// npm cmd-shim's complete output shape (cmd-shim v4–v9). Matching the whole
+// file, not just the final invocation, is what makes bypassing cmd.exe safe:
+// a shim edited to set environment or run setup no longer matches and falls
+// back to the explicitly quoted batch path below.
+const NPM_NODE_CMD_SHIM =
+  /^@ECHO off\r?\nGOTO start\r?\n:find_dp0\r?\nSET dp0=%~dp0\r?\nEXIT \/b\r?\n:start\r?\nSETLOCAL\r?\nCALL :find_dp0\r?\n(?:\r?\n)?IF EXIST "%dp0%\\node\.exe" \(\r?\n  SET "_prog=%dp0%\\node\.exe"\r?\n\) ELSE \(\r?\n  SET "_prog=node"\r?\n(?:  SET PATHEXT=%PATHEXT:;\.JS;=;%\r?\n)?\)\r?\n\r?\nendLocal & goto #_undefined_# 2>NUL \|\| title %COMSPEC% & (?:set PATHEXT=%PATHEXT:;\.JS;=;% & )?"%_prog%" +("%dp0%\\[^"\r\n]+") %\*\r?\n?$/i;
+
+/** Resolves the JavaScript entry point of a byte-shape-valid npm Node `.cmd` shim. */
+export function resolveNodeCmdShimTarget(file, content = readCmdShim(file)) {
+  if (!content) return undefined;
+  const invocation = NPM_NODE_CMD_SHIM.exec(content);
+  if (!invocation) return undefined;
+  const target = expandCmdShimTarget(invocation[1], path.dirname(file));
+  if (!target) return undefined;
+  try {
+    if (!fs.statSync(target).isFile()) return undefined;
+  } catch {
+    return undefined;
+  }
+  return target;
+}
+
+const batchReinsertsArguments = (content) => /%(?:~?[1-9]\b|\*)/.test(content);
+const isNodeModulesBinShim = (file) => /node_modules[\\/]\.bin[\\/][^\\/]+\.cmd$/i.test(file);
+
 /**
  * Spawns a resolved binary, routing `.cmd`/`.bat` shims through `cmd.exe` and
- * `.ps1` scripts through PowerShell on Windows. Use this instead of a bare
- * `spawn(bin, ...)`, which fails there with EINVAL.
+ * `.ps1` scripts through PowerShell on Windows. npm's Node shims are unwrapped
+ * and launched directly when recognizable; generic batch files use explicit
+ * cmd quoting with `windowsVerbatimArguments`, never Node's lossy `shell: true`.
  */
 export function spawnBinary(bin, args = [], options = {}) {
   if (process.platform === "win32") {
@@ -414,10 +636,62 @@ export function spawnBinary(bin, args = [], options = {}) {
       return spawn(shell, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", bin, ...args], options);
     }
     if (needsCmdShim(bin)) {
-      return spawn(bin, args, { ...options, shell: true });
+      const content = readCmdShim(bin);
+      const nodeTarget = resolveNodeCmdShimTarget(bin, content);
+      if (nodeTarget) return spawn(process.execPath, [nodeTarget, ...args], options);
+      const plan = windowsCmdSpawnPlan(bin, args, {
+        doubleEscapeMetaChars: isNodeModulesBinShim(bin) || batchReinsertsArguments(content),
+      });
+      return spawn(plan.file, plan.args, { ...options, windowsVerbatimArguments: true });
     }
   }
   return spawn(bin, args, options);
+}
+
+/**
+ * Terminates a child process tree. POSIX children are spawned detached so their
+ * process group can be signalled; Windows has no signal/tree-kill primitive in
+ * Node, so use taskkill's tree mode and fall back to the front process.
+ */
+export function killProcessTree(child, signal = "SIGKILL", { platform = process.platform, runTaskkill, killProcess } = {}) {
+  const pid = child?.pid;
+  if (!pid || pid <= 0) return false;
+  if (platform === "win32") {
+    try {
+      (runTaskkill ||
+        ((target) => {
+          const args = ["/pid", String(target), "/T", "/F"];
+          const options = { timeout: 1500, stdio: ["ignore", "ignore", "ignore"], windowsHide: true };
+          const systemRoot = process.env.SystemRoot || process.env.windir;
+          const absolute = systemRoot ? path.win32.join(systemRoot, "System32", "taskkill.exe") : "taskkill.exe";
+          try {
+            execFileSync(absolute, args, options);
+          } catch (error) {
+            if (absolute === "taskkill.exe") throw error;
+            execFileSync("taskkill.exe", args, options);
+          }
+        }))(pid);
+      return true;
+    } catch {
+      try {
+        child.kill(signal);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+  }
+  try {
+    (killProcess || ((target, sig) => process.kill(target, sig)))(-pid, signal);
+    return true;
+  } catch {
+    try {
+      child.kill(signal);
+      return true;
+    } catch {
+      return false;
+    }
+  }
 }
 
 /**
@@ -445,9 +719,7 @@ export function execBinary(bin, args = [], options = {}) {
     child.stderr.on("data", (d) => (stderr += d));
     const timer = options.timeout
       ? setTimeout(() => {
-          try {
-            child.kill();
-          } catch {}
+          killProcessTree(child, "SIGKILL");
         }, options.timeout)
       : undefined;
     child.on("error", reject);
@@ -458,12 +730,19 @@ export function execBinary(bin, args = [], options = {}) {
   });
 }
 
-/** The shell used for user-facing `bash` command execution: `$SHELL -lc` on POSIX, `cmd /c` on Windows. */
+/** Picks a POSIX shell for commands documented as bash, independent of the login shell. */
+export function posixShellForCommand(command, executableExists = isExecutable) {
+  const bash = ["/bin/bash", "/usr/bin/bash"].find((candidate) => executableExists(candidate));
+  if (bash) return { file: bash, args: ["-lc", command] };
+  return { file: "/bin/sh", args: ["-c", command] };
+}
+
+/** The shell used for user-facing `bash` command execution: bash on POSIX, `cmd /c` on Windows. */
 export function shellForCommand(command) {
   if (process.platform === "win32") {
-    return { file: process.env.ComSpec || "cmd.exe", args: ["/d", "/s", "/c", command] };
+    return { file: process.env.ComSpec || process.env.comspec || "cmd.exe", args: ["/d", "/s", "/c", command] };
   }
-  return { file: process.env.SHELL || "/bin/sh", args: ["-lc", command] };
+  return posixShellForCommand(command);
 }
 
 /** Reads the Windows system proxy (HKCU Internet Settings) into standard proxy env vars. */

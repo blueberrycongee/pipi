@@ -24,6 +24,8 @@ const FINGERPRINT_FILES = [
   "pipi-daemon.mjs",
   "daemon-client.mjs",
   "message-edits.mjs",
+  "sync-log.mjs",
+  "remote-scope.mjs",
   "external-agent.mjs",
   "launch-pi.mjs",
   "pipi-orchestrator-extension.mjs",
@@ -31,6 +33,7 @@ const FINGERPRINT_FILES = [
   "acp-form.mjs",
   "agent-usage.mjs",
   "env-paths.mjs",
+  "cli-install.mjs",
   "session-index.mjs",
   "local-path.mjs",
   "worktree-path.mjs",
@@ -124,8 +127,8 @@ async function waitForDaemonGone(home, oldData, timeoutMs = 3000) {
  * back from its file. Deferring the upgrade instead used to strand the daemon
  * for days whenever something was always running.
  */
-async function probeAndMaybeUpgrade(conn, data, home, kind) {
-  const channel = wire(conn, data.token, kind);
+async function probeAndMaybeUpgrade(conn, data, home, kind, helloExtras) {
+  const channel = wire(conn, data.token, kind, helloExtras);
   const bufferedBeforeCaller = [];
   const waitMessage = (pred, ms) =>
     new Promise((resolve) => {
@@ -199,10 +202,14 @@ async function probeAndMaybeUpgrade(conn, data, home, kind) {
  * before returning — a UI connect is always an app restart boundary, the one
  * moment interrupting runs is expected.
  */
-export async function connectDaemon({ home, kind = "ui", timeoutMs = 8000 } = {}) {
+export async function connectDaemon({ home, kind = "ui", timeoutMs = 8000, clientScope, syncEvents } = {}) {
   const resolvedHome = home || defaultHome();
-  const expectedFingerprint = kind === "ui" ? sidecarFingerprint(__dirname) : undefined;
+  const expectedFingerprint = kind === "ui" && clientScope !== "read-only" ? sidecarFingerprint(__dirname) : undefined;
   const deadline = Date.now() + timeoutMs;
+  const helloExtras = {
+    ...(clientScope !== undefined ? { clientScope } : {}),
+    ...(syncEvents !== undefined ? { syncEvents } : {}),
+  };
   let data = await readInstance(resolvedHome);
   let spawned = false;
   let upgradedOnce = false;
@@ -212,7 +219,7 @@ export async function connectDaemon({ home, kind = "ui", timeoutMs = 8000 } = {}
         const conn = await tryConnect(data);
         if (expectedFingerprint && !upgradedOnce && data.fingerprint !== expectedFingerprint) {
           upgradedOnce = true;
-          const res = await probeAndMaybeUpgrade(conn, data, resolvedHome, kind);
+          const res = await probeAndMaybeUpgrade(conn, data, resolvedHome, kind, helloExtras);
           if (res.upgraded) {
             data = await readInstance(resolvedHome);
             if (!data || data.fingerprint !== expectedFingerprint) {
@@ -223,7 +230,7 @@ export async function connectDaemon({ home, kind = "ui", timeoutMs = 8000 } = {}
           }
           return markStaleDaemon(attachReplayBuffer(res.channel, res.replay), data, expectedFingerprint);
         }
-        return wire(conn, data.token, kind);
+        return wire(conn, data.token, kind, helloExtras);
       } catch {
         data = undefined; // stale instance file — the daemon is gone
       }
@@ -258,7 +265,7 @@ function attachReplayBuffer(channel, replay) {
   return channel;
 }
 
-function wire(conn, token, kind) {
+function wire(conn, token, kind, helloExtras = {}) {
   conn.setEncoding("utf8");
   conn.on("error", () => {});
   const buffered = [];
@@ -283,7 +290,7 @@ function wire(conn, token, kind) {
       }
     },
   };
-  conn.write(`${JSON.stringify({ type: "hello", token, kind })}\n`);
+  conn.write(`${JSON.stringify({ type: "hello", token, kind, ...helloExtras })}\n`);
   let buf = "";
   conn.on("data", (chunk) => {
     buf += chunk;

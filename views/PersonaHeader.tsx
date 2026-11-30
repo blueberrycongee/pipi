@@ -72,7 +72,7 @@ async function confirmDeletePersona(sessionId: string, title: string) {
   const { action } = await AlertDialog.show({
     title: tr("Delete this personal agent?", "删除此个人智能体？"),
     description: tr(
-      `“${title}”, its PERSONA.md, MEMORY.md and avatar will be removed from this Mac. Sessions it started are kept. This cannot be undone.`,
+      `“${title}”, its PERSONA.md, MEMORY.md and avatar will be removed from this device. Sessions it started are kept. This cannot be undone.`,
       `“${title}”及其 PERSONA.md、MEMORY.md 和头像将从此设备移除；它发起的编码会话会保留。该操作无法撤销。`,
     ),
     actions: [

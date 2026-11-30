@@ -1,7 +1,7 @@
 import { expect, test } from "nsh/test";
 import type { DaemonSession } from "../pi/daemon";
 import type { Row, ToolRow } from "../pi/transcript";
-import { buildDisplayRows, extractDelegatedSessions } from "../pi/turns";
+import { buildDisplayRows } from "../pi/turns";
 import { derivePipLiveStatus, formatElapsedCompact } from "./pip-status";
 
 function makeDaemon(overrides: Partial<DaemonSession> = {}): DaemonSession {
@@ -36,7 +36,7 @@ function makeTool(overrides: Partial<ToolRow> = {}): ToolRow {
   };
 }
 
-test("derivePipLiveStatus reflects thinking, active tools, recent steps, and writing phases", () => {
+test("derivePipLiveStatus reflects thinking, concise active tools, and writing phases", () => {
   const t0 = 10_000;
   // 1. Thinking phase
   const thinking = derivePipLiveStatus({
@@ -55,7 +55,7 @@ test("derivePipLiveStatus reflects thinking, active tools, recent steps, and wri
   expect(thinking.headline).toBe("Thinking");
   expect(thinking.startedAt).toBe(t0);
 
-  // 2. Active tool call + recent completed tool steps (with a queued user message trailing)
+  // 2. Active tool call (with a queued user message trailing)
   const working = derivePipLiveStatus({
     name: "Pip",
     lang: "zh",
@@ -73,7 +73,6 @@ test("derivePipLiveStatus reflects thinking, active tools, recent steps, and wri
   expect(working.active).toBe(true);
   expect(working.headline).toBe("正在协调子会话");
   expect(working.detail).toBe("正在启动子会话 重构登录模块");
-  expect(working.recentSteps).toEqual(["已读取 MEMORY.md"]);
   expect(working.startedAt).toBe(t0);
 
   // 3. Writing reply phase
@@ -92,7 +91,29 @@ test("derivePipLiveStatus reflects thinking, active tools, recent steps, and wri
   expect(writing.phase).toBe("writing");
   expect(writing.headline).toBe("正在整理回复");
   expect(writing.detail).toBeUndefined();
-  expect(writing.recentSteps).toEqual(["已读取 MEMORY.md"]);
+
+  // 4. A long inline shell script is named by the program being run, never by a slab of source code.
+  const longCommand = derivePipLiveStatus({
+    name: "Pip",
+    lang: "en",
+    rows: [
+      { kind: "user", id: "u1", text: "Inspect sessions", images: 0 },
+      makeTool({
+        id: "t1",
+        name: "bash",
+        args: {
+          command:
+            "node -e 'const data = JSON.parse(require(\"fs\").readFileSync(\"/very/long/path/to/session-output.json\", \"utf8\"));\\nconsole.log(data.sessions.filter((session) => session.persona).map((session) => session.title)))'",
+        },
+        status: "running",
+        t0,
+      }),
+    ],
+    running: true,
+    activity: { kind: "tool", name: "bash" },
+    childSessions: [],
+  });
+  expect(longCommand.detail).toBe("Running node");
 });
 
 test("derivePipLiveStatus handles child sessions, confirmations, retries, errors, and idle", () => {
@@ -112,7 +133,6 @@ test("derivePipLiveStatus handles child sessions, confirmations, retries, errors
   expect(waiting.phase).toBe("waiting_sessions");
   expect(waiting.active).toBe(true);
   expect(waiting.headline).toBe("Waiting on 1 session");
-  expect(waiting.activeChildren.map((c) => c.id)).toEqual(["s_1"]);
 
   // Blocked child takes priority in headline
   const waitingBlocked = derivePipLiveStatus({
@@ -125,7 +145,6 @@ test("derivePipLiveStatus handles child sessions, confirmations, retries, errors
   });
   expect(waitingBlocked.phase).toBe("waiting_sessions");
   expect(waitingBlocked.headline).toBe("有子会话等待确认");
-  expect(waitingBlocked.activeChildren.map((c) => c.id)).toEqual(["s_1", "s_2"]);
 
   // Direct pending confirmation dialog
   const confirm = derivePipLiveStatus({
@@ -168,7 +187,6 @@ test("derivePipLiveStatus handles child sessions, confirmations, retries, errors
   expect(idle.active).toBe(false);
   expect(idle.headline).toBe("Ready");
   expect(idle.engineLabel).toBe("Pi · Claude Sonnet 4.5");
-  expect(idle.activeChildren).toEqual([]);
 
   expect(formatElapsedCompact(8400)).toBe("8s");
   expect(formatElapsedCompact(74_000)).toBe("1m 14s");
@@ -213,17 +231,13 @@ test("buildDisplayRows in persona mode hides in-flight streaming/tools and deliv
   ];
 
   const pipSettled = buildDisplayRows(settledRows, false, {}, undefined, { persona: true, lang: "en" });
-  expect(pipSettled.map((r) => r.kind)).toEqual(["user", "text", "text", "pip-sessions", "pip-footer"]);
+  expect(pipSettled.map((r) => r.kind)).toEqual(["user", "text", "text", "pip-footer"]);
   const reply = pipSettled[1];
   expect(reply.kind === "text" && reply.pip?.lead).toBe(true);
   const finalReply = pipSettled[2];
   expect(finalReply.kind === "text" && finalReply.pip?.lead).toBe(false);
   expect(finalReply.kind === "text" && finalReply.pip?.tail).toBe(true);
-  const sessionsRow = pipSettled[3];
-  expect(sessionsRow.kind === "pip-sessions" && sessionsRow.sessions[0].sessionId).toBe("s_child_9");
-  expect(sessionsRow.kind === "pip-sessions" && sessionsRow.pip?.lead).toBe(false);
-  expect(sessionsRow.kind === "pip-sessions" && sessionsRow.pip?.indent).toBe(true);
-  const footer = pipSettled[4];
+  const footer = pipSettled[3];
   expect(footer.kind === "pip-footer" && footer.text).toBe("Checking package.json first.\n\nAll set! I started a session to fix the login tests.");
   // The turn's metadata rides on the avatar's slot: the status card reads it, the stream carries no pill of it.
   expect(footer.kind === "pip-footer" && footer.pip?.meta?.hasDetails).toBe(true);
@@ -258,10 +272,4 @@ test("buildDisplayRows in persona mode never drops interrupted fallback text, no
   expect(projected.some((r) => r.kind === "text" && r.text === "I kicked off the build check.")).toBe(true);
   expect(projected.some((r) => r.kind === "notice" && r.text === "529 overloaded")).toBe(true);
   expect(projected.some((r) => r.kind === "delivery" && r.from === "s_child_1")).toBe(true);
-
-  const delegated = extractDelegatedSessions([
-    makeTool({ id: "t_a", name: "mcp__pipi__session_start", args: { title: "Audit API", agent: "codex" }, status: "done", output: '{"id":"s_42"}' }),
-    makeTool({ id: "t_b", name: "session_start", args: { title: "Audit API", agent: "codex" }, status: "done", output: '{"id":"s_42"}' }),
-  ]);
-  expect(delegated).toEqual([{ toolId: "t_a", sessionId: "s_42", title: "Audit API", agent: "codex" }]);
 });

@@ -1,11 +1,11 @@
 import { readFile } from "fs/promises";
 import { Canvas, cleanup, Clipboard, computed, createAnimatedValue, effect, Image, keymap, Overlay, reduceMotion, Scroll, signal, Text, token, untracked, View } from "nsh";
-import type { InputRef, JSX, PasteEvent, ScrollRef, ViewRef } from "nsh";
+import type { Bounds, InputRef, JSX, PasteEvent, ScrollRef, ViewRef } from "nsh";
 import { Button as BaseButton, Input, Popover } from "nsh/base";
 import { money } from "../lib/format";
 import { matchDocMentions, readDocMention, removeDocMention, type DocMentionInput } from "../lib/doc-mention";
 import { commandSourceLabel, tr } from "../lib/i18n";
-import { extensionLabel, formatBytes, isRichPasteFile, type FileAttachment } from "../lib/media";
+import { extensionLabel, fileUriToPath, formatBytes, isRichPasteFile, type FileAttachment } from "../lib/media";
 import { matchCommands, matchOptions, readSlashInput, type ComposerCommand } from "../lib/slash";
 import type { ExtensionUiAnswer, ExtensionUiDialog, SessionStats } from "../pi/protocol";
 import { compactNumber } from "../pi/transcript";
@@ -89,14 +89,7 @@ const sniffImageType = (bytes: Uint8Array): string | undefined => {
 };
 
 /** A local file copied in a file manager arrives as a `file:` URL, not pasted bytes. */
-const fileUriPath = (uri: string): string | undefined => {
-  if (!uri.startsWith("file://")) return undefined;
-  try {
-    return decodeURIComponent(uri.slice("file://".length).replace(/^localhost/, ""));
-  } catch {
-    return undefined;
-  }
-};
+const fileUriPath = fileUriToPath;
 
 /** One line of the slash menu: a command, or a value for a command's first argument. */
 interface SlashRow {
@@ -910,11 +903,12 @@ function ContextMeter(props: { store: ComposerStore }) {
  * chevron menu. The choice is remembered (a preference), and holds for the
  * button and Enter alike until changed again:
  * - `steer`: the default — the message goes into the run at its next step.
- * - `queue`: the message waits for the run to finish, as ⌘↵ sends it.
+ * - `queue`: the message waits for the run to finish, as the follow-up shortcut sends it.
  */
 const sendModeText = (mode: SendMode): { icon: IconName; label: string; hint: string } => {
+  const keys = keymap.label("mod+enter");
   if (mode === "queue") {
-    return { icon: "queue", label: tr("Queue", "排队发送"), hint: tr("⌘↵ — send after the run finishes", "⌘↵ — 本轮结束后再发送") };
+    return { icon: "queue", label: tr("Queue", "排队发送"), hint: tr(`${keys} — send after the run finishes`, `${keys} — 本轮结束后再发送`) };
   }
   return { icon: "steer", label: tr("Interrupt & send", "打断发送"), hint: tr("Sent at the run's next step", "在本轮的下一步发送") };
 };
@@ -925,6 +919,9 @@ export function Composer(props?: { store?: ComposerStore }) {
   let input: InputRef | undefined;
   let selection = { start: 0, end: 0 };
   const caretPos = signal(0);
+  const selectionCollapsed = signal(true);
+  const inputFocused = signal(Boolean((s.autoFocus ?? true) && s.isActive() && s.isFocused() && !s.failed()));
+  const caretBounds = signal<Bounds | undefined>(undefined);
   let trackedDraft = untracked(s.draft);
   const height = signal(inputLineHeight());
   /** An input method's marked text shows in the field while `draft` is still empty; the hint stays away for it. */
@@ -935,6 +932,7 @@ export function Composer(props?: { store?: ComposerStore }) {
     composing.set(false);
     trackedDraft = next;
     selection = { start: next.length, end: next.length };
+    selectionCollapsed.set(true);
     caretPos.set(next.length);
     s.setDraft(next);
     input?.setSelection(next.length, next.length);
@@ -945,6 +943,7 @@ export function Composer(props?: { store?: ComposerStore }) {
     const next = removeDocMention(s.draft(), mention);
     trackedDraft = next.text;
     selection = { start: next.caret, end: next.caret };
+    selectionCollapsed.set(true);
     caretPos.set(next.caret);
     s.setDraft(next.text);
     input?.setSelection(next.caret, next.caret);
@@ -1009,13 +1008,67 @@ export function Composer(props?: { store?: ComposerStore }) {
     void actionOpacity.stop();
   });
 
+  const showMessageCaret = computed(() => {
+    const bounds = caretBounds();
+    return (
+      messageBar() &&
+      inputFocused() &&
+      s.isActive() &&
+      s.isFocused() &&
+      !s.failed() &&
+      selectionCollapsed() &&
+      (s.draft().length === 0 || (bounds !== undefined && bounds.size.height > 0))
+    );
+  });
+  const messageCaretRect = computed(() => {
+    if (!showMessageCaret()) return undefined;
+    const bounds = caretBounds();
+    const caretHeight = Math.min(readingSize(), inputLineHeight());
+    if (!bounds) {
+      return {
+        left: 2,
+        top: inputVerticalPadding() + (inputLineHeight() - caretHeight) / 2,
+        width: 1,
+        height: caretHeight,
+      };
+    }
+    const top = bounds.origin.y + (bounds.size.height - caretHeight) / 2;
+    const clippedTop = Math.max(0, top);
+    const clippedHeight = Math.min(inputFrameHeight(), top + caretHeight) - clippedTop;
+    if (clippedHeight <= 0) return undefined;
+    return {
+      left: bounds.origin.x,
+      top: clippedTop,
+      width: Math.max(1, bounds.size.width),
+      height: clippedHeight,
+    };
+  });
+  const caretOpacity = createAnimatedValue(1);
+  effect(() => {
+    const show = showMessageCaret();
+    caretBounds();
+    caretPos();
+    s.draft();
+    inputFocused();
+    composing();
+    void caretOpacity.stop();
+    caretOpacity.set(1);
+    if (!show || reduceMotion()) return;
+    void caretOpacity.keyframes([1, 1, 0, 0], { duration: 1060, delay: 530, easing: "linear", iterations: "infinite" });
+  });
+  cleanup(() => void caretOpacity.stop());
+
   effect(() => {
     const draft = s.draft();
     if (draft !== trackedDraft) {
       trackedDraft = draft;
       selection = { start: draft.length, end: draft.length };
+      selectionCollapsed.set(true);
       caretPos.set(draft.length);
-      if (!draft) height.set(inputLineHeight());
+      if (!draft) {
+        height.set(inputLineHeight());
+        caretBounds.set(undefined);
+      }
     }
   });
 
@@ -1111,7 +1164,7 @@ export function Composer(props?: { store?: ComposerStore }) {
         ? tr("Interrupt & send — sent at the run's next step", "打断发送 — 在本轮的下一步发送")
         : messageBar()
           ? tr("Send", "发送")
-          : tr("Send — ⌘↵ queues a follow-up", "发送 — ⌘↵ 排队追问");
+          : tr(`Send — ${keymap.label("mod+enter")} queues a follow-up`, `发送 — ${keymap.label("mod+enter")} 排队追问`);
 
   const paste = ({ text, files = [], uris = [] }: PasteEvent) => {
     const pending = (async () => {
@@ -1199,6 +1252,7 @@ export function Composer(props?: { store?: ComposerStore }) {
         const caret = start + insertion.length;
         trackedDraft = next;
         selection = { start: caret, end: caret };
+        selectionCollapsed.set(true);
         s.setDraft(next);
         input?.setSelection(caret, caret);
       }
@@ -1409,7 +1463,10 @@ export function Composer(props?: { store?: ComposerStore }) {
                   autoFocus={s.autoFocus ?? true}
                   scrollbar={false}
                   value={s.draft()}
-                  onFocus={() => s.onFocusPane?.()}
+                  onFocus={() => {
+                    inputFocused.set(true);
+                    s.onFocusPane?.();
+                  }}
                   onChange={({ value }) => {
                     const before = trackedDraft.length;
                     const start = Math.max(0, Math.min(selection.start, before));
@@ -1418,15 +1475,19 @@ export function Composer(props?: { store?: ComposerStore }) {
                     const caret = Math.max(0, Math.min(value.length, start + inserted));
                     trackedDraft = value;
                     selection = { start: caret, end: caret };
+                    selectionCollapsed.set(true);
                     caretPos.set(caret);
                     s.setDraft(value);
                   }}
                   onSelectionChange={({ start, end }) => {
                     selection = { start, end };
+                    selectionCollapsed.set(start === end);
                     caretPos.set(end);
                   }}
+                  onCaretMove={({ bounds }) => caretBounds.set(bounds)}
                   onSubmit={() => submit()}
                   onBlur={() => {
+                    inputFocused.set(false);
                     composing.set(false);
                     if (isPrimary) noteComposerComposition(false);
                   }}
@@ -1442,9 +1503,13 @@ export function Composer(props?: { store?: ComposerStore }) {
                   autoCorrect={false}
                   disabled={s.failed()}
                   accessibilityLabel={s.inputLabel ?? tr("Message", "消息")}
+                  caret={!messageBar()}
                   class={`${messageBar() ? "mr-8 pl-0.5" : "ml-4 mr-9 mt-4"} ${readingType()} text-foreground caret-brand`}
                   style={{ height: inputFrameHeight(), ...(messageBar() ? { paddingTop: inputVerticalPadding(), paddingBottom: inputVerticalPadding() } : {}) }}
                 />
+                {/* The host's insertion-point rect is already in the scrolled input's space;
+                    center a glyph-height caret in it and clip the result to the input frame. */}
+                <If when={messageCaretRect()}>{(rect) => <View testID="composer-caret" class="pointer-events-none absolute rounded-full bg-brand" style={{ ...rect(), opacity: caretOpacity }} />}</If>
                 {/* A draft past its second line is offered room: it goes on as a document, where Return is
                     a new line and every word is kept. The field's right margin is the button's seat always,
                     so its arrival never re-wraps what is written. */}

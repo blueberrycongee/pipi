@@ -12,6 +12,7 @@ import {
   extractMarkdownMediaPaths,
   extractPresentedMedia,
   extractToolResultMedia,
+  fileUriToPath,
   findMediaImageIndex,
   formatBytes,
   formatMediaDuration,
@@ -51,7 +52,7 @@ test("resolves relative, tilde, file://, data:, and https:// media targets safel
   expect(resolveMediaTarget("#section", "/work")).toBeUndefined();
   expect(resolveMediaTarget("javascript:alert(1)", "/work")).toBeUndefined();
 
-  const rel = resolveMediaTarget("./out/../shots/ui.png#L2", "/Users/pip/proj");
+  const rel = resolveMediaTarget("./out/../shots/ui.png", "/Users/pip/proj");
   expect(rel).toMatchObject({ kind: "image", path: "/Users/pip/proj/shots/ui.png", src: "/Users/pip/proj/shots/ui.png", title: "ui.png" });
 
   const tilde = resolveMediaTarget("~/Movies/demo.mp4", "/Users/pip/proj", "/Users/pip");
@@ -66,6 +67,40 @@ test("resolves relative, tilde, file://, data:, and https:// media targets safel
   const remote = resolveMediaTarget("https://example.com/assets/demo.mp4?token=1");
   expect(remote).toMatchObject({ kind: "video", remoteUrl: "https://example.com/assets/demo.mp4?token=1", title: "demo.mp4" });
   expect(remote?.path).toBeUndefined();
+
+  const remoteFragment = resolveMediaTarget("https://example.com/assets/demo.mp4?token=1#player");
+  expect(remoteFragment?.remoteUrl).toBe("https://example.com/assets/demo.mp4?token=1");
+});
+
+test("file URIs become local paths across POSIX, Windows drives, localhost, and UNC shares", () => {
+  expect(fileUriToPath("file:///Users/pip/My%20Video.mov")).toBe("/Users/pip/My Video.mov");
+  expect(fileUriToPath("file:///C:/Users/A/My%20File.png")).toBe("C:/Users/A/My File.png");
+  expect(fileUriToPath("file:///c:/Users/A/a.png")).toBe("C:/Users/A/a.png");
+  expect(fileUriToPath("file://localhost/C:/Users/A/a.png")).toBe("C:/Users/A/a.png");
+  expect(fileUriToPath("file://localhost/Users/pip/a%20b.png")).toBe("/Users/pip/a b.png");
+  expect(fileUriToPath("file://server/share/dir/design%20%232.png")).toBe("//server/share/dir/design #2.png");
+  // URI fragments are stripped before decoding; an encoded %23 is the file's own '#'.
+  expect(fileUriToPath("file:///C:/dir/shot%20%231.png#fragment")).toBe("C:/dir/shot #1.png");
+  expect(fileUriToPath("file:///C:/dir/shot.png#fragment")).toBe("C:/dir/shot.png");
+  expect(fileUriToPath("file:///C:/dir/shot.png?x=1")).toBe("C:/dir/shot.png");
+  expect(fileUriToPath("file:///bad/%ZZ.png")).toBeUndefined();
+  expect(fileUriToPath("/Users/pip/a.png")).toBeUndefined();
+});
+
+test("local paths keep '#' as a file-name character and UNC roots survive normalization", () => {
+  const hash = resolveMediaTarget("design #2.png", "/repo");
+  expect(hash).toMatchObject({ kind: "image", path: "/repo/design #2.png", title: "design #2.png" });
+
+  const winHash = resolveMediaTarget("C:\\dir\\shot #1.png", "/repo");
+  expect(winHash).toMatchObject({ kind: "image", path: "C:/dir/shot #1.png", title: "shot #1.png" });
+
+  const uncSlash = resolveMediaTarget("//server/share/dir/shot.png", "/repo");
+  expect(uncSlash?.path).toBe("//server/share/dir/shot.png");
+  const uncBack = resolveMediaTarget("\\\\server\\share\\dir\\shot #1.png", "/repo");
+  expect(uncBack).toMatchObject({ kind: "image", path: "//server/share/dir/shot #1.png", title: "shot #1.png" });
+
+  const uncUri = resolveMediaTarget("file://server/share/dir/pic%20%233.png", "/repo");
+  expect(uncUri).toMatchObject({ kind: "image", path: "//server/share/dir/pic #3.png" });
 });
 
 test("serializes and parses trailing attachment blocks without touching mid-sentence text", () => {

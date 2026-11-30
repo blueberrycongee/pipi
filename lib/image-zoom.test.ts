@@ -58,10 +58,14 @@ test("the wheel zooms out scrolling down and in scrolling up, either mode", () =
   expect(wheelScale(-1, "lines")).toBeGreaterThan(1);
   expect(wheelScale(40, "points")).toBeLessThan(1);
   expect(wheelScale(-40, "points")).toBeGreaterThan(1);
-  // One notch is a small step, not a leap.
-  expect(Math.abs(wheelScale(-1, "lines") - 1.25)).toBeLessThan(0.0001);
+  // Three lines is the platforms' usual notch, so a Windows notch is one
+  // quarter-power step rather than the three it would be without the conversion.
+  expect(Math.abs(wheelScale(-3, "lines") - 1.25)).toBeLessThan(0.0001);
+  // A partial notch is the matching fraction of the step.
+  expect(Math.abs(wheelScale(-1, "lines") - Math.pow(1.25, 1 / 3))).toBeLessThan(0.0001);
   // A huge single event is capped.
   expect(wheelScale(-10000, "points")).toBeLessThan(2);
+  expect(wheelScale(-10000, "lines")).toBeLessThan(2);
 });
 
 test("zoom never passes the floor or the ceiling", () => {

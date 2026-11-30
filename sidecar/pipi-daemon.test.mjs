@@ -1102,10 +1102,12 @@ test("6 & 8: persistence (0600, compaction, interrupted replay on SIGTERM) and C
   // Verify CLI `install` writes `<HOME>/.local/bin/pipi` embedding `--home <homeDir>`
   const installOut = await runCli(["install"]);
   assert.match(installOut, /^installed: /);
-  const shimPath = installOut.slice("installed: ".length).trim();
+  const installedLine = installOut.split("\n")[0];
+  const shimPath = installedLine.slice("installed: ".length).trim();
   assert.ok(shimPath.startsWith(tmp), `shim path ${shimPath} must stay inside isolated HOME`);
   const shimContent = fs.readFileSync(shimPath, "utf8");
   assert.ok(shimContent.includes("--home") && shimContent.includes(homeDir), `shim (${shimPath}) must embed --home`);
+  assert.ok(!shimContent.includes("exec node "), `shim (${shimPath}) must not depend on bare node`);
 
   // Check sessions.jsonl mode is 0600
   const registryPath = path.join(homeDir, "sessions.jsonl");
@@ -1762,7 +1764,7 @@ test("a mid-run crash delivers what was queued, and session_send says queued hon
   await ctrl.waitUntil(() => ctrl.sessions.get(crashy.id)?.status === "working");
   const sendRes = await ctrl.call("tool", { name: "session_send", args: { session: crashy.id, message: "land-after-crash" } });
   assert.equal(sendRes.result.queued, true);
-  assert.equal(sendRes.result.title, "Crashy", "session_send receipts name the relay target for delegated-session cards");
+  assert.equal(sendRes.result.title, "Crashy", "session_send receipts name the relay target for orchestrating agents");
   await ctrl.waitUntil(async () => {
     const r = await ctrl.readMessages(crashy.id);
     return r.lastAnswer?.includes("land-after-crash") && ctrl.sessions.get(crashy.id)?.status === "idle";
@@ -3570,4 +3572,37 @@ test("queued attachment deliveries keep bytes out of the registry and remain del
     .filter((entry) => entry.message?.role === "user")
     .map((entry) => entry.message);
   assert.equal(users.at(-1).content.find((block) => block.type === "image")?.data, pngBytes.toString("base64"));
+});
+
+test("applyLaunchChoices gracefully skips unsupported modelConfigs and thinking levels without failing a new persona", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-launch-fallback-"));
+  const home = path.join(tmp, "home");
+  const ctrl = await openControl(home, { HOME: tmp, FAKE_DEVIN_DEFAULT_MODEL: "gpt-6-sol-medium" });
+  t.after(() => {
+    ctrl.client.close();
+    try { process.kill(JSON.parse(fs.readFileSync(path.join(home, "daemon.json"), "utf8")).pid, "SIGTERM"); } catch {}
+  });
+  const fakeDevin = { id: "devin", name: "Devin", command: process.execPath, args: [path.join(__dirname, "..", "dev", "fake-devin-acp.mjs")] };
+  await ctrl.call("config", { agents: [{ id: "devin", name: "Devin", driver: "acp", customAgent: fakeDevin }] });
+
+  // `devin/adaptive` does not advertise `speed` or reasoning efforts: stale `modelConfigs`/`thinking` must degrade
+  // gracefully instead of failing the newly created personal agent.
+  const { session: adaptivePersona } = await ctrl.call("start_session", {
+    input: {
+      persona: true,
+      personaId: "adaptive-agent",
+      personaName: "Adaptive",
+      agentId: "devin",
+      model: "devin/adaptive",
+      modelConfigs: { speed: "fast" },
+      thinking: "high",
+      message: "verify graceful degradation",
+    },
+  });
+  await ctrl.waitUntil(async () => (await ctrl.readMessages(adaptivePersona.id)).lastAnswer?.includes('"model":"adaptive"'), 8000);
+  const live = ctrl.sessions.get(adaptivePersona.id);
+  assert.notEqual(live?.status, "failed");
+  const answer = JSON.parse((await ctrl.readMessages(adaptivePersona.id)).lastAnswer);
+  assert.equal(answer.model, "adaptive");
+  assert.notEqual(answer.speed, "fast");
 });

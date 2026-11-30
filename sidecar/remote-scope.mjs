@@ -1,0 +1,51 @@
+// Control-client permission scopes (`sidecar/remote-scope.mjs`):
+//
+// The existing local desktop/CLI channel is full-control by default. A client
+// that declares `read-only` may subscribe and inspect state, but every control
+// operation is checked per RPC before it can mutate a session, answer an
+// approval, reconfigure the daemon, or shut it down. Unknown future operations
+// fail closed for read-only clients.
+export const CLIENT_SCOPE_FULL_CONTROL = "full-control";
+export const CLIENT_SCOPE_READ_ONLY = "read-only";
+export const CLIENT_SCOPES = Object.freeze([CLIENT_SCOPE_FULL_CONTROL, CLIENT_SCOPE_READ_ONLY]);
+
+/** Absence means the legacy local desktop behavior; an explicit unknown value is invalid, never silently widened. */
+export function parseClientScope(value) {
+  if (value === undefined || value === null || value === "") return CLIENT_SCOPE_FULL_CONTROL;
+  return CLIENT_SCOPES.includes(value) ? value : undefined;
+}
+
+const READ_ONLY_CONTROL_OPS = new Set([
+  // Registry/state reads.
+  "list",
+  "list_agents",
+  "read",
+  // Long-poll/subscription-style reads plus the sync cursor itself.
+  "wait",
+  "sync_resume",
+  // Connection-local lifecycle and liveness.
+  "detach",
+  "ping",
+]);
+
+const READ_ONLY_SESSION_TOOLS = new Set(["agents_list", "workspaces_list", "sessions_list", "session_read"]);
+
+/** The minimum scope one control operation needs. `msg` may be the whole frame so wrapper RPCs stay narrow. */
+export function requiredControlScope(msg) {
+  const type = typeof msg === "string" ? msg : msg?.type;
+  if (type === "tool") {
+    return READ_ONLY_SESSION_TOOLS.has(msg?.name) ? CLIENT_SCOPE_READ_ONLY : CLIENT_SCOPE_FULL_CONTROL;
+  }
+  return READ_ONLY_CONTROL_OPS.has(type) ? CLIENT_SCOPE_READ_ONLY : CLIENT_SCOPE_FULL_CONTROL;
+}
+
+export function controlOpAllowed(clientScope, msg) {
+  if (clientScope === CLIENT_SCOPE_FULL_CONTROL) return true;
+  return requiredControlScope(msg) === CLIENT_SCOPE_READ_ONLY;
+}
+
+export function controlScopeErrorMessage(msg) {
+  const type = typeof msg === "string" ? msg : msg?.type;
+  const required = requiredControlScope(msg);
+  return `control op "${type || "unknown"}" requires ${required}`;
+}

@@ -239,16 +239,17 @@ const revealWorkspaceBatch = (cwd: string) =>
 const ensureWorkspaceBatches = (cwd: string, batches: number) => {
   if (batches > workspaceBatchCount(cwd)) workspaceSessionBatches.update((all) => ({ ...all, [cwd]: batches }));
 };
+const collapsedLimit = computed(() => {
+  const all = projects();
+  const active = activeProjectPath();
+  const activeIndex = active && !isChatFolder(active) ? all.indexOf(active) : -1;
+  return Math.max(WORKSPACE_LIMIT, activeIndex + 1);
+});
 const shownProjects = computed(
   () => {
     const all = projects();
-    if (workspacesExpanded() || all.length <= WORKSPACE_LIMIT) return all;
-    const head = all.slice(0, WORKSPACE_LIMIT);
-    const active = activeProjectPath();
-    if (active && !isChatFolder(active) && all.includes(active) && !head.includes(active)) {
-      return [active, ...head.slice(0, WORKSPACE_LIMIT - 1)];
-    }
-    return head;
+    if (workspacesExpanded()) return all;
+    return all.slice(0, collapsedLimit());
   },
   { equals: sameItems },
 );
@@ -335,7 +336,7 @@ function animateSidebarList() {
 /** The row ids of `list` in display order — what a drop writes back. */
 function orderedIds(list: string): string[] {
   if (list === "personas") return personalAgentIds();
-  if (list === "workspaces") return [...projects()];
+  if (list === "workspaces") return [...shownProjects()];
   if (list === "recents") {
     return recents()
       .filter((item) => !item.id.startsWith("recent-child:"))
@@ -705,7 +706,7 @@ async function confirmDelete(session: SessionSummary, cwd: string) {
   const name = titleOf(session);
   const { action } = await AlertDialog.show({
     title: tr("Delete this session?", "删除此会话？"),
-    description: tr(`“${name}” will be removed from this Mac. This cannot be undone.`, `“${name}”将从此设备移除，该操作无法撤销。`),
+    description: tr(`“${name}” will be removed from this device. This cannot be undone.`, `“${name}”将从此设备移除，该操作无法撤销。`),
     actions: [
       { label: tr("Cancel", "取消"), role: "cancel", id: "cancel" },
       { label: tr("Delete", "删除"), role: "destructive", id: "delete" },
@@ -721,7 +722,7 @@ async function confirmDeleteDaemon(session: DaemonSession) {
   const name = daemonSessionTitle(session);
   const { action } = await AlertDialog.show({
     title: tr("Delete this session?", "删除此会话？"),
-    description: tr(`“${name}” will be removed from this Mac. This cannot be undone.`, `“${name}”将从此设备移除，该操作无法撤销。`),
+    description: tr(`“${name}” will be removed from this device. This cannot be undone.`, `“${name}”将从此设备移除，该操作无法撤销。`),
     actions: [
       { label: tr("Cancel", "取消"), role: "cancel", id: "cancel" },
       { label: tr("Delete", "删除"), role: "destructive", id: "delete" },
@@ -1939,7 +1940,7 @@ async function confirmDeleteNote(note: NoteSummary) {
   const name = docTabTitle(note.path);
   const { action } = await AlertDialog.show({
     title: tr("Delete this document?", "删除这篇文档？"),
-    description: tr(`“${name}” will be removed from this Mac. This cannot be undone.`, `“${name}”将从此设备移除，该操作无法撤销。`),
+    description: tr(`“${name}” will be removed from this device. This cannot be undone.`, `“${name}”将从此设备移除，该操作无法撤销。`),
     actions: [
       { label: tr("Cancel", "取消"), role: "cancel", id: "cancel" },
       { label: tr("Delete", "删除"), role: "destructive", id: "delete" },
@@ -2144,8 +2145,7 @@ function SidebarTree() {
             <Each of={shownProjects()} key={(cwd) => cwd}>
               {(cwd, index) => <ProjectSection cwd={cwd()} first={index() === 0} allProjects={projects()} />}
             </Each>
-            <ProjectSection cwd={chatFolder()} first={shownProjects().length === 0} allProjects={projects()} chat />
-            <If when={projects().length > WORKSPACE_LIMIT}>
+            <If when={projects().length > collapsedLimit()}>
               <BaseButton
                 testID="sidebar-workspaces-more"
                 onPress={() => {
@@ -2160,6 +2160,7 @@ function SidebarTree() {
                 </Text>
               </BaseButton>
             </If>
+            <ProjectSection cwd={chatFolder()} first={shownProjects().length === 0} allProjects={projects()} chat />
           </View>
         </FunctionalGroup>
         <Reveal open={showRecents()}>
