@@ -5,7 +5,7 @@
 //   pipi start --agent claude --title "T" --cwd . "task"   start a session (prints its id)
 //   pipi send <id> "message"           message a session (queues while it works)
 //   pipi read <id>                     a session's state and last answer
-//   pipi pip ["message"]               talk to your personal agent (started on first use)
+//   pipi pip ["message"]               talk to your Super Agent (started on first use)
 //   pipi stop [--force] <id>           abort its run (and its children's); --force kills at once
 //   pipi wait <id>                     block until the session settles; print the answer
 //   pipi mcp-config                    print an MCP server config for agents not launched by pipi

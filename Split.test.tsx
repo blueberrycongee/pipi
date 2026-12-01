@@ -432,14 +432,18 @@ test("a split personal agent uses its own engine panel without touching the prim
   await app.waitUntil(() => app.count("id:split-persona-welcome-engine >> text:Claude Code · Default") === 1, { timeout: 5000 });
   expect(app.count("id:agent-chip >> text:Pi")).toBe(1);
 
-  // Once the split conversation exists, switching back through its header preserves rows locally.
+  // Once the split conversation exists, the same unified header panel opens inside
+  // the narrower pane without being clipped, and switching back preserves rows locally.
   await app.type("id:split-composer-input", "hello split persona");
   await app.press("id:split-send");
   await app.waitFor("id:split-pane >> text:Here is the plan.");
-  await app.press("id:split-pane >> id:persona-actions-button");
-  await app.waitUntil(() => Boolean(app.menu()));
-  await app.chooseMenuItem("Engine & Model…");
+  await app.press("id:split-pane >> id:persona-header-capsule");
   await app.waitFor("id:split-persona-run-engine-panel");
+  const panelLayout = app.layout("id:persona-panel")!;
+  const splitLayout = app.layout("id:split-pane")!;
+  expect(panelLayout.width).toBeLessThanOrEqual(splitLayout.width);
+  expect(panelLayout.x).toBeGreaterThanOrEqual(0);
+  expect(panelLayout.x + panelLayout.width).toBeLessThanOrEqual(1220);
   await app.press("id:split-persona-run-engine-pi");
   await app.waitFor("id:split-persona-run-apply");
   await app.press("id:split-persona-run-apply");

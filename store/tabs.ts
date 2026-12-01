@@ -28,6 +28,7 @@ import {
   lastProject,
   newSession,
   newSessionInWorkspace,
+  onPersonalAgentCleanup,
   openDaemonSession,
   openSession,
   pendingSession,
@@ -597,6 +598,19 @@ export function closeTab(id: string) {
   });
   if (tab.kind === "doc") letDocGo(tab.ref);
 }
+
+onPersonalAgentCleanup(({ sessionId, personaId, file }) => {
+  const owns = (tab: OpenTab) => {
+    if (tab.kind !== "chat" || isDraftRef(tab.ref)) return false;
+    if (tab.ref === `daemon:${sessionId}` || (file !== undefined && (tab.ref === file || tab.file === file))) return true;
+    const id = daemonRefId(tab.ref);
+    const ds = id ? daemonSessionOfId(id) : daemonSessionByFile(tab.file ?? tab.ref);
+    return Boolean(ds?.persona && (ds.personaId ?? "default") === personaId);
+  };
+  for (const tab of [...tabs()]) {
+    if (owns(tab)) closeTab(tabId(tab));
+  }
+});
 
 /**
  * A new document tab: the file is made by its first words (one nobody wrote in

@@ -2471,7 +2471,7 @@ test("multiple personal agents keep isolated folders, identities, avatars and de
   await assert.rejects(ctrl.call("persona_update", { sessionId: nova.id, avatar: path.join(tmp, "avatar.exe") }), /png, jpg, jpeg, webp,? or gif/);
 
   // The default persona is protected. A custom one deletes only its own folder and registry record.
-  await assert.rejects(ctrl.call("persona_delete", { sessionId: pip.id }), /default personal agent/);
+  await assert.rejects(ctrl.call("persona_delete", { sessionId: pip.id }), /default Super Agent/);
   assert.ok(fs.existsSync(path.join(homeDir, "persona")));
   await ctrl.call("persona_delete", { sessionId: orbit.id });
   await ctrl.waitUntil(() => !ctrl.sessions.has(orbit.id));
@@ -3724,4 +3724,41 @@ test("daemon records liveReplay across the full turn even while attached and syn
   // Once the run settles, coarse activity clears.
   await ctrl1.waitUntil(() => ctrl1.sessions.get(sid)?.status === "idle");
   assert.equal(ctrl1.sessions.get(sid)?.activity, undefined);
+});
+
+test("session_start worktree default degrades outside git while an explicit worktree request fails clearly", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-worktree-default-"));
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const mockBin = writeMockAgent(tmp);
+  const ctrl = await openControl(homeDir, { HOME: tmp });
+  t.after(() => {
+    ctrl.client.close();
+    try {
+      process.kill(JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid, "SIGTERM");
+    } catch {}
+  });
+  await configureMockAgents(ctrl, mockBin, { worktreeDefault: true });
+
+  const inherited = (
+    await ctrl.call("tool", {
+      name: "session_start",
+      args: { title: "inherited default", agent: "pi", cwd: workDir, message: "echo:shared cwd" },
+    })
+  ).result;
+  await ctrl.waitUntil(async () => (await ctrl.readMessages(inherited.id)).lastAnswer?.includes("echo:"));
+  const inheritedSession = ctrl.sessions.get(inherited.id);
+  assert.equal(fs.realpathSync(inheritedSession.cwd), fs.realpathSync(workDir));
+  assert.equal(inheritedSession.worktree, undefined);
+  assert.notEqual(inheritedSession.status, "failed");
+
+  const explicit = (
+    await ctrl.call("tool", {
+      name: "session_start",
+      args: { title: "explicit worktree", agent: "pi", cwd: workDir, worktree: true, message: "echo:nope" },
+    })
+  ).result;
+  await ctrl.waitUntil(() => ctrl.sessions.get(explicit.id)?.status === "failed");
+  assert.match(ctrl.sessions.get(explicit.id)?.error || "", /could not create a worktree:.*not a git repository/);
 });

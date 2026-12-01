@@ -179,7 +179,7 @@ test("persona_create is persona-only, validates inputs, dedupes disk+memory ids,
   const forbidden = readLog(logFile).find((row) => row.prompt === "try-create");
   assert.equal(forbidden.tools.includes("persona_create"), false);
   assert.equal(forbidden.create, null);
-  assert.match(forbidden.errorText, /available only to personal agent sessions/);
+  assert.match(forbidden.errorText, /available only to Super Agent sessions/);
 
   const pip = (
     await ctrl.call("start_session", {

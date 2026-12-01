@@ -12,6 +12,7 @@ import {
   Text,
   untracked,
   View,
+  windowSize,
   type ListRef,
   type ScrollEvent,
   type ScrollRef,
@@ -986,6 +987,8 @@ function SplitPersonaWelcomeEngine(props: { chat: SplitChatController; adapter: 
 
 function SplitChatView(props: { chat: SplitChatController }) {
   const engineAdapter = splitPersonaEngineAdapter(props.chat);
+  const personaPanelWidth = () =>
+    Math.max(SPLIT_PANE_MIN_WIDTH, Math.floor((workspaceBounds()?.width ?? windowSize().width) * splitRatio()) - 2);
   let list: ListRef | undefined;
   let ending: ViewRef | undefined;
   const scrollMode = signal<ScrollMode>("tail");
@@ -1540,7 +1543,7 @@ function SplitChatView(props: { chat: SplitChatController }) {
       />
 
       <If when={persona() && hasRows()}>
-        <PersonaHeader reading persona={() => personaRecord() ?? (persona() ? ({ id: props.chat.daemonId() ?? "", title: props.chat.personaName(), persona: true, personaId: props.chat.personaId(), cwd: props.chat.cwd(), avatar: props.chat.personaAvatar(), coat: props.chat.personaCoat(), description: props.chat.personaDescription() }) : undefined)} topInset={0} engineAdapter={engineAdapter} engineTestIDPrefix="split-persona-run" showNewConversation={false} />
+        <PersonaHeader reading persona={() => personaRecord() ?? (persona() ? ({ id: props.chat.daemonId() ?? "", title: props.chat.personaName(), persona: true, personaId: props.chat.personaId(), cwd: props.chat.cwd(), avatar: props.chat.personaAvatar(), coat: props.chat.personaCoat(), description: props.chat.personaDescription() }) : undefined)} topInset={0} engineAdapter={engineAdapter} engineTestIDPrefix="split-persona-run" showNewConversation={false} availableWidth={personaPanelWidth} />
       </If>
 
       {/* Unified Composer — exact same component & capabilities as the primary pane, docked over the transcript's measured foot. */}

@@ -492,7 +492,7 @@ export function PersonaForm(props: {
         }}
       >
         <If when={!props.hideTitle}>
-          <Text class={`${uiType("base")} font-medium text-foreground`}>{tr("New personal agent", "新建个人智能体")}</Text>
+          <Text class={`${uiType("base")} font-medium text-foreground`}>{tr("New Super Agent", "新建 Super Agent")}</Text>
         </If>
 
         <View class={`${props.hideTitle ? "" : "mt-3"} size-18 items-center justify-center overflow-hidden rounded-full border-[0.5px] border-hairline bg-card shadow-raised`}>
@@ -526,7 +526,7 @@ export function PersonaForm(props: {
           autoFocus={props.autoFocus ?? true}
           value={name()}
           placeholder={tr("Name", "名字")}
-          accessibilityLabel={tr("Personal agent name", "个人智能体名字")}
+          accessibilityLabel={tr("Super Agent name", "Super Agent 名称")}
           testID={`${tid}-name-input`}
           onChange={({ value }) => name.set(value)}
           onSubmit={requestSubmit}
@@ -555,7 +555,7 @@ export function PersonaForm(props: {
         <Input
           value={description()}
           placeholder={tr("Role or personality (optional)", "角色或性格（可选）")}
-          accessibilityLabel={tr("Personal agent description", "个人智能体描述")}
+          accessibilityLabel={tr("Super Agent description", "Super Agent 描述")}
           testID={`${tid}-description-input`}
           onChange={({ value }) => description.set(value)}
           onSubmit={requestSubmit}

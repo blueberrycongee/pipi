@@ -11,6 +11,7 @@ import {
   isChatFolder,
   lastProject,
   newSession,
+  onPersonalAgentCleanup,
   onStoreTeardown,
   sessionState,
   workspacePath,
@@ -378,6 +379,17 @@ export function endSplitDrag(commit: boolean): boolean {
 export function cancelSplitDrag() {
   endSplitDrag(false);
 }
+
+onPersonalAgentCleanup(({ sessionId, personaId, file }) => {
+  const target = untracked(split)?.target;
+  if (!target || target.kind !== "chat") return;
+  const same =
+    target.personaId === personaId ||
+    target.daemonId === sessionId ||
+    target.ref === `daemon:${sessionId}` ||
+    (file !== undefined && (target.file === file || target.ref === file));
+  if (same) closeSplit();
+});
 
 onStoreTeardown(() => {
   split.set(null);

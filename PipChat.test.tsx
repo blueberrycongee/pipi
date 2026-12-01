@@ -28,9 +28,9 @@ const launch = (storage: Record<string, string> = {}) =>
 const showsInChat = (app: App, text: string) => app.count(`label:Conversation >> text:${text}`) > 0;
 
 /**
- * How the conversation runs — engine, model, thinking — now lives in one shared
- * panel behind the identity menu's `Engine & Model…` item. Headless checks read
- * the selected row's medium type weight rather than native submenu checkmarks.
+ * How the conversation runs — engine, model, thinking — lives in the unified
+ * identity panel behind the capsule. Headless checks read the selected row's
+ * medium type weight rather than native submenu checkmarks.
  */
 const RUN_PANEL = "persona-run-engine-panel";
 const ENGINE_IDS: Record<string, string> = { Pi: "pi", "Claude Code": "claude", Codex: "codex" };
@@ -53,10 +53,8 @@ function pickedWeight(app: App, selector: string): boolean {
 
 async function openRuns(app: App) {
   if (app.count(`id:${RUN_PANEL}`)) return;
-  await app.waitFor("id:persona-actions-button");
-  await app.press("id:persona-actions-button");
-  await app.waitUntil(() => Boolean(app.menu()));
-  await app.chooseMenuItem("Engine & Model…");
+  await app.waitFor("id:persona-header-capsule");
+  await app.press("id:persona-header-capsule");
   await app.waitFor(`id:${RUN_PANEL}`);
 }
 
@@ -299,6 +297,7 @@ test("Pip click card stays free of duplicate child session chips and error notic
   await app.type("label:Message", "trigger outage");
   await app.submit("label:Message");
   await app.waitUntil(() => showsInChat(app, "The model returned an error"), { timeout: 20_000 });
+  await app.press("text:The model returned an error");
   expect(showsInChat(app, "529 overloaded")).toBe(true);
 
   // Even after Pip's turn settled, the active child session keeps Pip's active avatar alive at the bottom.

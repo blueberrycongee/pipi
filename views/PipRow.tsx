@@ -1,10 +1,12 @@
-import { cleanup, createAnimatedValue, effect, platform, reduceMotion, signal, Text, untracked, View } from "nsh";
-import type { JSX, MouseEvent, PressEvent, ViewRef } from "nsh";
+import { cleanup, createAnimatedValue, effect, keymap, Overlay, platform, reduceMotion, signal, Text, untracked, View } from "nsh";
+import type { ContextMenuEvent, InputRef, JSX, MouseEvent, PressEvent, ViewRef } from "nsh";
+import { Input } from "nsh/base";
+import { Menu, type MenuItem } from "nsh/desktop";
 import { tr } from "../lib/i18n";
 import type { DaemonSession } from "../pi/daemon";
-import { currentDaemonId, currentView, ensurePersonalAgent, isRunning, pendingSession, personaCoatOf, personalAgentIds, personalAgents } from "../store/app";
+import { currentDaemonId, currentView, ensurePersonalAgent, isRunning, pendingSession, personaCoatOf, personalAgentIds, personalAgents, renamePersonalAgent } from "../store/app";
 import { openDaemonSessionTab } from "../store/tabs";
-import { splitTarget, type SplitTarget } from "../store/split";
+import { openSplit, splitTarget, type SplitTarget } from "../store/split";
 import { IconButton } from "../ui/Button";
 import { EASING } from "../ui/motion";
 import { incomingPersonaIds, landingPersonaIds, registerPersonaBirthRow } from "../ui/persona-birth";
@@ -14,6 +16,7 @@ import { tip } from "../ui/Tip";
 import { Presence, Reveal, keepLast } from "../ui/Reveal";
 import { PersonaAvatar } from "./PersonaAvatar";
 import { openPersonaCreate } from "./PersonaCreateDialog";
+import { confirmDeletePersonalAgent } from "./PersonaDelete";
 import { armMouseDrag, clearRowDragPress, DropRow, endMouseDrag, registerDropList, type SplitDragInfo } from "./sidebar-drag";
 
 const isModPress = (e?: { modifiers?: { platform?: boolean; control?: boolean } }) =>
@@ -67,6 +70,10 @@ function PersonaRowItem(props: { persona: () => PersonaListEntry; draggable: () 
   const birthSweepX = createAnimatedValue(-44);
   const birthSweepOpacity = createAnimatedValue(0);
   const rowNode = signal<ViewRef | undefined>(undefined);
+  const editing = signal(false);
+  const name = signal("");
+  const inputRef = signal<InputRef | undefined>(undefined);
+  const actionsRef = signal<ViewRef | undefined>(undefined);
   effect(() => {
     const node = rowNode();
     if (!node) return;
@@ -136,6 +143,29 @@ function PersonaRowItem(props: { persona: () => PersonaListEntry; draggable: () 
       : tr(`${badgeCount()} unread messages`, `${badgeCount()} 条未读消息`);
   const badgeSize = () => Math.max(15, Math.min(21, Math.round(18 * uiScale())));
   const title = () => persona().title || "Pip";
+  const beginEdit = () => {
+    clearRowDragPress();
+    name.set(title());
+    editing.set(true);
+  };
+  const cancelEdit = () => {
+    name.set(title());
+    editing.set(false);
+  };
+  const commitEdit = () => {
+    if (!editing()) return;
+    const next = name().replace(/\s+/g, " ").trim();
+    editing.set(false);
+    if (!next || next === title()) return;
+    void (async () => {
+      const id = persona().id ?? (await ensurePersonalAgent(persona().personaId));
+      if (id) await renamePersonalAgent(id, next);
+    })();
+  };
+  effect(() => {
+    if (!editing()) return;
+    cleanup(keymap.bind("escape", cancelEdit, { when: "always" }));
+  });
   const splitInfo = (): SplitDragInfo => {
     const current = persona();
     const target: Extract<SplitTarget, { kind: "chat" }> = {
@@ -160,6 +190,52 @@ function PersonaRowItem(props: { persona: () => PersonaListEntry; draggable: () 
     clearRowDragPress();
     void openPersonalAgent(persona().personaId, newTab);
   };
+  const menuItems = (): MenuItem[] => {
+    const current = persona();
+    const target = splitInfo().target;
+    const deletable = current.personaId !== "default";
+    return [
+      { label: tr("Open", "打开"), onSelect: () => openRow(false) },
+      { label: tr("Open in New Tab", "在新标签页中打开"), onSelect: () => openRow(true) },
+      { label: tr("Split Right", "向右分屏"), onSelect: () => openSplit(target, "right") },
+      { label: tr("Split Left", "向左分屏"), onSelect: () => openSplit(target, "left") },
+      { type: "separator" },
+      { label: tr("Rename…", "重命名…"), onSelect: beginEdit },
+      ...(deletable
+        ? [
+            { type: "separator" } as MenuItem,
+            {
+              label: tr("Delete Super Agent…", "删除 Super Agent…"),
+              disabled: !current.id,
+              onSelect: () => {
+                if (current.id) void confirmDeletePersonalAgent(current.id, title());
+              },
+            },
+          ]
+        : []),
+    ];
+  };
+  const openActions = () => {
+    const show = (at?: { x: number; y: number }) => void Menu.popup(menuItems(), at);
+    const button = actionsRef();
+    if (!button) {
+      show();
+      return;
+    }
+    void button.measure().then(
+      (placement) => {
+        if (!placement) {
+          show();
+          return;
+        }
+        show({
+          x: placement.pagePosition.x + placement.bounds.size.width / 2 - 12,
+          y: placement.pagePosition.y + placement.bounds.size.height + 6,
+        });
+      },
+      () => show(),
+    );
+  };
   const row = (
     <View class="group relative flex-1">
       <View
@@ -167,25 +243,49 @@ function PersonaRowItem(props: { persona: () => PersonaListEntry; draggable: () 
         testID={persona().personaId === "default" ? "sidebar-pip" : `sidebar-persona-${persona().personaId}`}
         accessibilityLabel={title()}
         accessibilityState={{ selected: selected() }}
-        onPress={(e: PressEvent) => openRow(isModPress(e))}
+        onPress={(e: PressEvent) => {
+          if (!editing()) openRow(isModPress(e));
+        }}
         onPressDown={(e: PressEvent) => {
-          if (!isModPress(e)) armMouseDrag(dragSpec(), e.pagePosition.y, e.pagePosition.x);
+          if (!editing() && !isModPress(e)) armMouseDrag(dragSpec(), e.pagePosition.y, e.pagePosition.x);
         }}
         onPressUp={endMouseDrag}
         onMouseUp={(e: MouseEvent) => {
-          if (e.button === "middle") openRow(true);
+          if (!editing() && e.button === "middle") openRow(true);
         }}
-        tooltip={tip(tr(`${title()}, your personal agent`, `${title()}，你的私人助理`), undefined, "right")}
-        class={`${uiHeight(32)} flex-row items-center gap-1.5 rounded-lg corner-squircle border-[0.5px] px-2.5 ${trailing() ? "pr-8" : ""} ${PRESS} ${FOCUS_RING} hover:bg-sidebar-accent active:bg-sidebar-accent ${
+        tooltip={tip(tr(`${title()}, your Super Agent`, `${title()}，你的 Super Agent`), undefined, "right")}
+        class={`${uiHeight(32)} flex-row items-center gap-1.5 rounded-lg corner-squircle border-[0.5px] px-2.5 ${trailing() ? "pr-14" : "pr-8"} ${PRESS} ${FOCUS_RING} hover:bg-sidebar-accent active:bg-sidebar-accent ${
           selected() ? "border-hairline bg-card shadow-sidebar-row dark:shadow-sidebar-row-dark" : "border-transparent"
         } ${birthLanding() ? "bg-brand-soft" : ""}`}
       >
         <View class="size-5 shrink-0 items-center justify-center overflow-hidden rounded-full" style={{ transform: [{ scale: avatarBirthScale }] }}>
           <PersonaAvatar avatar={() => persona().avatar} coat={() => personaCoatOf(persona())} size={16} mood={working() ? "work" : "idle"} still={!working()} />
         </View>
-        <Text class={`min-w-0 flex-1 truncate ${uiType("base")} text-sidebar-foreground ${selected() ? "font-medium" : ""}`}>{title()}</Text>
+        {editing() ? (
+          <>
+            <Input
+              ref={(ref) => {
+                if (ref) inputRef.set(ref);
+              }}
+              autoFocus
+              value={name()}
+              onChange={({ value }) => name.set(value)}
+              onSubmit={commitEdit}
+              onBlur={commitEdit}
+              scrollbar={false}
+              accessibilityLabel={tr("Super Agent name", "Super Agent 名称")}
+              testID={`sidebar-persona-rename-${persona().personaId}`}
+              class={`${uiHeight(24)} min-w-0 flex-1 rounded-md px-1.5 ${uiType("base")} text-sidebar-foreground caret-brand`}
+            />
+            <If when={inputRef()}>
+              {(field) => <Overlay anchor={field()} onPressOutside={commitEdit} onCancel={cancelEdit} />}
+            </If>
+          </>
+        ) : (
+          <Text class={`min-w-0 flex-1 truncate ${uiType("base")} text-sidebar-foreground ${selected() ? "font-medium" : ""}`}>{title()}</Text>
+        )}
         <Presence
-          show={showUnread()}
+          show={showUnread() && !editing()}
           duration={160}
           testID={persona().personaId === "default" ? "sidebar-pip-unread" : `sidebar-persona-${persona().personaId}-unread`}
           accessibilityLabel={unreadLabel()}
@@ -195,6 +295,22 @@ function PersonaRowItem(props: { persona: () => PersonaListEntry; draggable: () 
         </Presence>
       </View>
       {trailing()}
+      <View
+        ref={(ref) => {
+          if (ref) actionsRef.set(ref);
+        }}
+        class={`absolute right-1 top-1/2 -translate-y-1/2 ${HOVER_REVEAL} focus-within:opacity-100`}
+      >
+        <IconButton
+          icon="more"
+          size="sm"
+          label={tr("Super Agent actions", "Super Agent 操作")}
+          testID={persona().personaId === "default" ? "sidebar-pip-actions" : `sidebar-persona-actions-${persona().personaId}`}
+          tipPlacement="right"
+          hitSlop={{ top: 2, bottom: 2 }}
+          onPress={openActions}
+        />
+      </View>
     </View>
   );
   const birthRow = (
@@ -220,12 +336,12 @@ function PersonaRowItem(props: { persona: () => PersonaListEntry; draggable: () 
     <If
       when={props.draggable()}
       else={
-        <DropRow list="__split__" id={persona().personaId} split={splitInfo}>
+        <DropRow list="__split__" id={persona().personaId} split={splitInfo} onContextMenu={(e: ContextMenuEvent) => Menu.popup(menuItems(), e.pagePosition)}>
           {birthRow}
         </DropRow>
       }
     >
-      <DropRow list="personas" id={persona().personaId} split={splitInfo}>
+      <DropRow list="personas" id={persona().personaId} split={splitInfo} onContextMenu={(e: ContextMenuEvent) => Menu.popup(menuItems(), e.pagePosition)}>
         {birthRow}
       </DropRow>
     </If>
@@ -245,7 +361,7 @@ export function PipRow() {
     <IconButton
       icon="plus"
       size="sm"
-      label={tr("New personal agent", "新建个人智能体")}
+      label={tr("New Super Agent", "新建 Super Agent")}
       testID="sidebar-persona-add"
       class={className}
       onPress={() => {
@@ -261,9 +377,9 @@ export function PipRow() {
       class="shrink-0 px-2 pb-1"
     >
       {many() ? (
-        <View class="flex-row items-center justify-between pl-2.5 pr-1 pt-1">
-          <Text class={`${uiType("2xs")} font-medium tracking-wide text-subtle`}>{tr("Personal", "个人智能体")}</Text>
-          {addButton()}
+        <View class={`relative ${uiHeight(24)} flex-row items-center pl-2.5 pr-8`}>
+          <Text class={`shrink-0 truncate ${uiType("sm")} text-subtle`}>{tr("Super Agents", "Super Agent")}</Text>
+          <View class="absolute right-1 top-1/2 -translate-y-1/2">{addButton()}</View>
         </View>
       ) : null}
       <Each of={entries()} key={(persona) => persona.personaId}>
@@ -273,7 +389,7 @@ export function PipRow() {
             draggable={many}
             trailing={() =>
               !many() && index() === 0 ? (
-                <View class={`absolute right-1 top-1/2 -translate-y-1/2 ${HOVER_REVEAL}`}>{addButton()}</View>
+                <View class={`absolute right-7 top-1/2 -translate-y-1/2 ${HOVER_REVEAL} focus-within:opacity-100`}>{addButton()}</View>
               ) : undefined
             }
           />

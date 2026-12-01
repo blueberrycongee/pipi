@@ -1270,7 +1270,7 @@ function copyPersonaAvatar(dir, source) {
 /** Rewrites only the persona document's first Markdown heading, preserving everything else. */
 function renamePersonaFile(dir, name) {
   const display = cleanPersonaName(name);
-  if (!display) throw new Error("the personal agent needs a name");
+  if (!display) throw new Error("the Super Agent needs a name");
   ensurePersonaDir(dir);
   const file = path.join(dir, "PERSONA.md");
   const current = readPersonaFile("PERSONA.md", dir) || personaTemplate(display);
@@ -1296,7 +1296,7 @@ function personaBlock(session) {
     `You are ${name}. PERSONA.md below says who you are; stay that character in every reply.`,
     `Your working directory holds PERSONA.md and MEMORY.md, and both outlast this conversation. MEMORY.md is yours: before you finish a turn in which you learned something worth keeping (a preference, a decision, a person, an open thread), write it there as one short line, and delete what has gone stale. Keep it under ${MEMORY_INDEX_BYTES / 1024} KB. Change PERSONA.md only when the person asks.`,
     "For coding work, start a session with a suitable agent (`agents_list`, `session_start`) and pass the project's directory as `cwd` (`workspaces_list` names the person's projects): your own directory holds only your notes.",
-    "When the person asks you to create a new personal agent, call `persona_create` (check `agents_list` first if they named an engine or model); coding tasks still use `session_start`. After a successful creation pipi renders the creation card automatically, so keep your reply brief and natural.",
+    "When the person asks you to create a new Super Agent, call `persona_create` (check `agents_list` first if they named an engine or model); coding tasks still use `session_start`. After a successful creation pipi renders the creation card automatically, so keep your reply brief and natural.",
     "When the person sends screenshots or files, pass the original local paths through `attachments` on `session_start`/`session_send` instead of re-describing them. Prefer vision-capable models for visual tasks; if the result warns that images were delivered path-only, add the key visual details in text or choose a vision-capable model.",
     "You are texting in narrow chat-message bubbles, not writing a Markdown report: blank-line-separated paragraphs become separate short bubbles, while headings (`#`/`##`), horizontal rules (`---`), and long multi-part blocks collapse into one heavy bubble. Reply like a sharp colleague texting — usually 1–4 brief bubbles of 1–3 sentences each, one thought per paragraph, leading with the conclusion. Avoid headings, dividers, long bullet/numbered walls, verbose logs, full commit hashes, deeply nested lists, or blow-by-blow narration in chat; if a list is truly needed, keep it to 2–3 terse items.",
     "For genuinely long or structured output (deep analysis, full proposals, long lists, comparison tables, troubleshooting reports, or multi-step specs), do not dump a wall of text into chat: write a clean Markdown file (under `notes/<descriptive-name>.md` in your working directory, or in the relevant project folder when it belongs to that repo) and show it with `present_files` (with a clear `title`) — pipi opens `.md` files natively as readable document tabs. Keep your chat reply to 2–3 short natural sentences with the core takeaway. Only put detailed code or analysis directly in chat when it is short enough for bubbles or the person explicitly asks to read it inline; never truncate substance mechanically.",
@@ -2074,8 +2074,19 @@ function observeRecord(session, record) {
     case "message_end": {
       const message = record.message;
       if (message?.role === "user") {
-        const said = messageText(message).replace(/^<pipi-persona\b[^>]*>[\s\S]*?<\/pipi-persona>\s*/, "");
-        if (typeof session.editUserText === "string" && session.editUserText && said.includes(session.editUserText)) session.editUserEchoed = true;
+        // Echo comparison must see through the daemon's persona prefix, a portable-handoff
+        // preamble, and insignificant whitespace folding. The raw substring check used to
+        // miss exactly those wrapped echoes and left message editing blocked forever.
+        const echoCanonical = (text) => {
+          let out = String(text ?? "");
+          out = out.replace(/^<pipi-persona\b[^>]*>[\s\S]*?<\/pipi-persona>\s*/, "");
+          const userMarker = out.lastIndexOf("\nUser message:\n");
+          if (userMarker >= 0) out = out.slice(userMarker + "\nUser message:\n".length);
+          return out.replace(/\s+/g, " ").trim();
+        };
+        const said = echoCanonical(messageText(message));
+        const expected = echoCanonical(session.editUserText);
+        if (expected && said && (said.includes(expected) || expected.includes(said))) session.editUserEchoed = true;
         learnTitle(session, message);
         if (!session.file) void discoverFile(session);
       }
@@ -2405,7 +2416,7 @@ const envelope = (session, text, status) => {
     text.length > ANSWER_BUDGET
       ? `${clip(text, ANSWER_BUDGET)}\n\n… (truncated — read the full reply with session_read, session "${session.id}")`
       : text;
-  return `<pipi-message from="${session.id}" title="${xml(session.title)}" agent="${xml(session.agentName)}" status="${status}">\n${body}\n</pipi-message>`;
+  return `<pipi-message from="${session.id}" title="${xml(session.title)}" agent="${xml(session.agentName)}" status="${status}" at="${now()}">\n${body}\n</pipi-message>`;
 };
 const xml = (text) => String(text).replace(/[<>&"']/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;", "'": "&apos;" })[c]);
 
@@ -2631,24 +2642,24 @@ const SESSION_TOOLS = [
   },
   {
     name: "message_edit",
-    description: "Pip personal sessions only: replace your last completed assistant message in this conversation, only after the latest real user message. Use for consolidated background progress, including a short visible handoff when child-session work is relayed onward — not a new topic or decision. If rejected, send a normal new reply. After success, finish with no text or exactly <no-reply/> (or [edited]) to avoid a confirmation bubble; substantive new text is still sent normally. That marker is a protocol ending, never ordinary chat content: never emit it in response to a direct user message or after a rejected/failed edit — those turns require ordinary visible text.",
+    description: "Super Agent sessions only: replace your last completed assistant message in this conversation, only after the latest real user message. Use for consolidated background progress, including a short visible handoff when child-session work is relayed onward — not a new topic or decision. If rejected, send a normal new reply. After success, finish with no text or exactly <no-reply/> (or [edited]) to avoid a confirmation bubble; substantive new text is still sent normally. That marker is a protocol ending, never ordinary chat content: never emit it in response to a direct user message or after a rejected/failed edit — those turns require ordinary visible text.",
     inputSchema: { type: "object", properties: { content: { type: "string", minLength: 1, description: "The complete replacement Markdown, not a diff." } }, required: ["content"], additionalProperties: false },
   },
   {
     name: "persona_create",
-    description: "Personal agents only: create a new top-level personal agent with its own persona folder, then show its creation card in this conversation. Use session_start for coding tasks instead.",
+    description: "Super Agents only: create a new top-level Super Agent with its own persona folder, then show its creation card in this conversation. Use session_start for coding tasks instead.",
     inputSchema: {
       type: "object",
       properties: {
-        name: { type: "string", minLength: 1, description: "Display name of the new personal agent." },
+        name: { type: "string", minLength: 1, description: "Display name of the new Super Agent." },
         description: { type: "string", description: "Short 1–2 sentence role summary shown on the card and welcome stage." },
         persona: { type: "string", description: "Optional full Markdown body for PERSONA.md. When omitted, generated from name + description." },
         coat: {
           type: "string",
           enum: ["ghost", "cow", "calico", "ginger", "black", "blue", "siamese", "shiba", "husky", "border", "shepherd", "golden", "rottweiler", "dalmatian"],
-          description: "Optional mascot coat. When omitted, pipi picks an unused coat distinct from existing personal agents.",
+          description: "Optional mascot coat. When omitted, pipi picks an unused coat distinct from existing Super Agents.",
         },
-        agent: { type: "string", description: "Optional engine id from agents_list. Defaults to the calling personal agent's engine." },
+        agent: { type: "string", description: "Optional engine id from agents_list. Defaults to the calling Super Agent's engine." },
         model: { type: "string", description: "Optional model as 'provider/modelId' or a bare modelId present in the engine catalog." },
         thinking: { type: "string", enum: ["off", "minimal", "low", "medium", "high", "xhigh", "max"], description: "Optional thinking / reasoning effort level." },
         modelConfigs: {
@@ -3257,7 +3268,7 @@ function personaCreateAgent(args, caller) {
   const agent = config.agents.find((a) => a.id === wanted) ?? config.agents.find((a) => a.name === wanted);
   if (!agent) {
     if (explicit) throw new Error(`unknown agent "${wanted}" — call agents_list`);
-    throw new Error(`the calling personal agent's engine "${wanted}" is not available — call agents_list`);
+    throw new Error(`the calling Super Agent's engine "${wanted}" is not available — call agents_list`);
   }
   if (agent.available === false || agent.enabled === false) throw new Error(`${agent.name} is not available — call agents_list`);
   return agent;
@@ -3476,7 +3487,8 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
         resolve(attachmentReceipt(attachments, support));
       };
       const launchFlow = (async () => {
-        if (wantWorktree) {
+        const useWorktree = wantWorktree && (args.worktree === true || (await isGitRepository(cwd)));
+        if (useWorktree) {
           try {
             const worktree = await createWorktree(cwd, args.title);
             session.cwd = worktree.path;
@@ -3549,7 +3561,7 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
       return { edited: true };
     }
     case "persona_create": {
-      if (caller && !caller.persona) throw new Error("persona_create is available only to personal agent sessions; use session_start for coding tasks");
+      if (caller && !caller.persona) throw new Error("persona_create is available only to Super Agent sessions; use session_start for coding tasks");
       const display = cleanPersonaName(args.name);
       if (!display) throw new Error("name must be a non-empty string");
       const agent = personaCreateAgent(args, caller);
@@ -3939,15 +3951,25 @@ async function worktreeDiff(wtPath) {
   );
 }
 
-async function createWorktree(cwd, label) {
+async function runWorktreeTool(args) {
   const { execFile } = await import("node:child_process");
-  const run = (args) =>
-    new Promise((resolve, reject) =>
-      execFile(pipiNodeExecutable(), [path.join(__dirname, "worktree.mjs"), ...args], { env: childEnv() }, (err, stdout, stderr) =>
-        err ? reject(new Error(stderr.trim() || err.message)) : resolve(JSON.parse(stdout)),
-      ),
-    );
-  return run(["create", cwd, label]);
+  return new Promise((resolve, reject) =>
+    execFile(pipiNodeExecutable(), [path.join(__dirname, "worktree.mjs"), ...args], { env: childEnv() }, (err, stdout, stderr) =>
+      err ? reject(new Error(stderr.trim() || err.message)) : resolve(JSON.parse(stdout)),
+    ),
+  );
+}
+
+async function createWorktree(cwd, label) {
+  return runWorktreeTool(["create", cwd, label]);
+}
+
+async function isGitRepository(cwd) {
+  try {
+    return (await runWorktreeTool(["status", cwd])).isGitRepo === true;
+  } catch {
+    return false;
+  }
 }
 
 // ── Control channel (TCP NDJSON) ─────────────────────────────────────────────
@@ -4168,7 +4190,7 @@ async function controlOp(conn, msg) {
     case "persona_update": {
       try {
         const session = sessions.get(msg.sessionId);
-        if (!session?.persona) throw new Error("no such personal agent");
+        if (!session?.persona) throw new Error("no such Super Agent");
         if (typeof msg.name === "string") {
           const name = renamePersonaFile(session.cwd, msg.name);
           session.title = name;
@@ -4195,12 +4217,12 @@ async function controlOp(conn, msg) {
     case "persona_delete": {
       try {
         const session = sessions.get(msg.sessionId);
-        if (!session?.persona) throw new Error("no such personal agent");
+        if (!session?.persona) throw new Error("no such Super Agent");
         const personaId = session.personaId || DEFAULT_PERSONA_ID;
-        if (personaId === DEFAULT_PERSONA_ID) throw new Error("the default personal agent cannot be deleted");
+        if (personaId === DEFAULT_PERSONA_ID) throw new Error("the default Super Agent cannot be deleted");
         const personas = [...sessions.values()].filter((s) => s.persona);
         const count = personas.length + (personas.some((s) => (s.personaId || DEFAULT_PERSONA_ID) === DEFAULT_PERSONA_ID) ? 0 : 1);
-        if (count <= 1) throw new Error("the last personal agent cannot be deleted");
+        if (count <= 1) throw new Error("the last Super Agent cannot be deleted");
         killProcess(session);
         const dir = session.cwd;
         removeSessionRecord(session);
@@ -4297,11 +4319,11 @@ async function controlOp(conn, msg) {
         const personaId = input.persona === true ? normalizePersonaId(input.personaId) : undefined;
         const personaDir = personaId ? personaDirFor(personaId) : undefined;
         if (input.persona === true) {
-          if (parent) throw new Error("a personal agent answers to the user, not to a session");
+          if (parent) throw new Error("a Super Agent answers to the user, not to a session");
           const held = [...sessions.values()].find((s) => s.persona && (s.personaId || DEFAULT_PERSONA_ID) === personaId);
-          if (held && input.replacePersona !== held.id) throw new Error(`this personal agent already runs as ${held.id}`);
-          if (input.replacePersona && !held) throw new Error("the personal agent changed; refresh before switching");
-          if (input.worktree) throw new Error("the personal agent cannot use a worktree");
+          if (held && input.replacePersona !== held.id) throw new Error(`this Super Agent already runs as ${held.id}`);
+          if (input.replacePersona && !held) throw new Error("the Super Agent changed; refresh before switching");
+          if (input.worktree) throw new Error("the Super Agent cannot use a worktree");
           ensurePersonaDir(personaDir, { name: input.personaName, description: input.personaDescription });
           replacedPersona = held;
           if (held) removeSessionRecord(held);

@@ -678,7 +678,7 @@ export function Onboarding() {
   const stepPersona = () => (
     <StepFrame>
       <StepTitle
-        title={tr("Meet your personal agent", "认识你的个人智能体")}
+        title={tr("Meet your Super Agent", "认识你的 Super Agent")}
         lead={tr("Stays with you across projects and coordinates coding sessions.", "跨项目陪你协作，并替你协调各个编码会话。")}
       />
       <View class="mt-5 w-full items-center">

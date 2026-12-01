@@ -228,6 +228,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
     let sessionId = (sessionFile && sessionIds.get(sessionFile)) || `session-${++sessionSeq}`;
     if (sessionFile) sessionIds.set(sessionFile, sessionId);
     let isStreaming = false;
+    let refusedOnce = false;
     /** The in-flight merged ACP assistant snapshot `get_messages` exposes while its bridge is mid-turn. */
     let pendingAssistant: AgentMessage | undefined;
     /** Calls made so far: each has an id of its own, as an engine's do. */
@@ -1161,7 +1162,13 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
           }
           if (options.noModels) throw new Error("No API key found for the selected model.");
           // "refuse": Pi turns the prompt down before any run starts (a key gone missing, a model that left).
-          if (msgText.includes("refuse")) throw new Error("No API key found for the selected model.");
+          // "refuse once" fails only the first wire attempt, letting a retry exercise success.
+          if (msgText.includes("refuse once")) {
+            if (!refusedOnce) {
+              refusedOnce = true;
+              throw new Error("No API key found for the selected model.");
+            }
+          } else if (msgText.includes("refuse")) throw new Error("No API key found for the selected model.");
           if (isStreaming) {
             const bucket = command.streamingBehavior === "steer" ? queued.steering : queued.followUp;
             bucket.push({ text: msgText, images: command.images as ImageContent[] | undefined });
@@ -1976,7 +1983,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
         },
         async updatePersona(sessionId: string, update: { name?: string; avatar?: string | null; coat?: import("../mascot/geometry").CoatId | null }) {
           const s = daemonSessions.get(sessionId);
-          if (!s?.persona) throw new Error("no such personal agent");
+          if (!s?.persona) throw new Error("no such Super Agent");
           if (update.name?.trim()) s.title = update.name.trim();
           if (update.avatar !== undefined) s.avatar = update.avatar || undefined;
           if (update.coat !== undefined) s.coat = update.coat || undefined;
@@ -1985,8 +1992,8 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
         },
         async deletePersona(sessionId: string) {
           const s = daemonSessions.get(sessionId);
-          if (!s?.persona) throw new Error("no such personal agent");
-          if ((s.personaId ?? "default") === "default") throw new Error("the default personal agent cannot be deleted");
+          if (!s?.persona) throw new Error("no such Super Agent");
+          if ((s.personaId ?? "default") === "default") throw new Error("the default Super Agent cannot be deleted");
           removeFakeDaemon(s);
         },
         async startSession(input: Parameters<DaemonClient["startSession"]>[0]) {
@@ -1995,8 +2002,8 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
           const held = input.persona
             ? [...daemonSessions.values()].find((known) => known.persona && (legacy || (known.personaId ?? "default") === personaId))
             : undefined;
-          if (held && input.replacePersona !== held.id) throw new Error(`${legacy ? "the" : "this"} personal agent already runs as ${held.id}`);
-          if (input.replacePersona && !held) throw new Error("the personal agent changed; refresh before switching");
+          if (held && input.replacePersona !== held.id) throw new Error(`${legacy ? "the" : "this"} Super Agent already runs as ${held.id}`);
+          if (input.replacePersona && !held) throw new Error("the Super Agent changed; refresh before switching");
           if (held) removeFakeDaemon(held);
           const cwd = input.persona ? fakePersonaDir(personaId) : (input.cwd ?? "");
           const wt = input.worktree && api.createWorktree ? await api.createWorktree(cwd, input.agentId) : undefined;

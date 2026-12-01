@@ -124,7 +124,7 @@ export interface UserSmsSlot {
   /** Last user bubble in a consecutive user cluster (carries the outgoing curved tail). */
   last: boolean;
   /** Quiet iMessage-style delivery/read receipt under the trailing user message before Pip replies. */
-  receipt?: "delivered" | "read";
+  receipt?: "delivered" | "read" | "failed";
 }
 
 export type DisplayUserRow = Extract<Row, { kind: "user" }> & { sms?: UserSmsSlot };
@@ -1392,7 +1392,7 @@ function finishDisplayRows(out: DisplayRow[], persona: boolean, sessionRunning: 
       const prevIsUser = k > 0 && out[k - 1].kind === "user";
       const nextIsUser = k + 1 < out.length && out[k + 1].kind === "user";
       const receipt: UserSmsSlot["receipt"] =
-        k === lastUserIdx ? (sessionRunning ? "read" : "delivered") : undefined;
+        r.deliveryState === "failed" ? "failed" : k === lastUserIdx ? (sessionRunning ? "read" : "delivered") : undefined;
       out[k] = {
         ...r,
         sms: {

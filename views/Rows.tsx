@@ -50,6 +50,7 @@ import {
   openDaemonSession,
   openLocalFile,
   pipMood,
+  retryFailedMessage,
   takeQueued,
   transcriptRows,
   workspacePath,
@@ -605,6 +606,130 @@ function fileAttachmentToMedia(file: FileAttachment, id: string): MediaItem {
   };
 }
 
+/** The fixed-slot retry control at an iMessage bubble's left: red failure badge ↔ spinning resend indicator, never layout-affecting. */
+function UserDeliveryRetry(props: { row: DisplayUserRow }) {
+  const state = () => props.row.deliveryState;
+  const count = () => props.row.failCount ?? 0;
+  const badgeOpacity = createAnimatedValue(0);
+  const badgeScale = createAnimatedValue(0.5);
+  const badgeX = createAnimatedValue(0);
+  const spinnerOpacity = createAnimatedValue(0);
+  const spinnerScale = createAnimatedValue(0.5);
+  let trackedId = untracked(() => props.row.id);
+  let shakenFailure: string | undefined;
+
+  effect(() => {
+    const id = props.row.id;
+    const st = state();
+    const failures = count();
+    const reduced = reduceMotion();
+    untracked(() => {
+      if (id !== trackedId) {
+        trackedId = id;
+        shakenFailure = undefined;
+        void badgeOpacity.stop();
+        void badgeScale.stop();
+        void badgeX.stop();
+        void spinnerOpacity.stop();
+        void spinnerScale.stop();
+        badgeOpacity.set(0);
+        badgeScale.set(0.5);
+        badgeX.set(0);
+        spinnerOpacity.set(0);
+        spinnerScale.set(0.5);
+        return;
+      }
+      if (st === "failed") {
+        void spinnerOpacity.stop();
+        void spinnerScale.stop();
+        void spinnerOpacity.timing(0, { duration: reduced ? 0 : 120, easing: EASING.exit });
+        void spinnerScale.timing(0.5, { duration: reduced ? 0 : 120, easing: EASING.exit });
+        const failureKey = `${id}:${failures}`;
+        if (reduced) {
+          badgeOpacity.set(1);
+          badgeScale.set(1);
+          badgeX.set(0);
+          shakenFailure = failureKey;
+        } else if (shakenFailure !== failureKey) {
+          shakenFailure = failureKey;
+          void badgeOpacity.stop();
+          void badgeScale.stop();
+          void badgeX.stop();
+          badgeOpacity.set(0);
+          badgeScale.set(0.55);
+          badgeX.set(0);
+          void badgeOpacity.timing(1, { duration: 200, easing: EASING.entrance });
+          void badgeScale.keyframes([0.55, 1.06, 1], { duration: 200, easing: EASING.entrance });
+          void badgeX.keyframes([0, -3, 2.5, -1.5, 0.8, 0], { duration: 240, delay: 190, easing: EASING.inOut });
+        } else {
+          badgeOpacity.set(1);
+          badgeScale.set(1);
+        }
+      } else if (st === "retrying") {
+        shakenFailure = undefined;
+        void badgeOpacity.stop();
+        void badgeScale.stop();
+        void spinnerOpacity.stop();
+        void spinnerScale.stop();
+        if (reduced) {
+          badgeOpacity.set(0);
+          spinnerOpacity.set(1);
+          spinnerScale.set(1);
+        } else {
+          void badgeOpacity.timing(0, { duration: 150, easing: EASING.exit });
+          void badgeScale.timing(0.5, { duration: 150, easing: EASING.exit });
+          void spinnerOpacity.timing(1, { duration: 150, easing: EASING.entrance });
+          void spinnerScale.timing(1, { duration: 150, easing: EASING.entrance });
+        }
+      } else {
+        shakenFailure = undefined;
+        void badgeOpacity.stop();
+        void spinnerOpacity.stop();
+        void spinnerScale.stop();
+        if (reduced) {
+          badgeOpacity.set(0);
+          spinnerOpacity.set(0);
+        } else {
+          void badgeOpacity.timing(0, { duration: 140, easing: EASING.exit });
+          void spinnerOpacity.timing(0, { duration: 180, easing: EASING.exit });
+          void spinnerScale.timing(0.5, { duration: 180, easing: EASING.exit });
+        }
+      }
+    });
+  });
+  cleanup(() => {
+    void badgeOpacity.stop();
+    void badgeScale.stop();
+    void badgeX.stop();
+    void spinnerOpacity.stop();
+    void spinnerScale.stop();
+  });
+
+  const active = () => state() === "failed" || state() === "retrying";
+  const reason = () => props.row.deliveryError || tr("Message was not delivered", "消息未送达");
+  return (
+    <View
+      testID={active() ? "message-retry" : undefined}
+      role={state() === "failed" ? "button" : undefined}
+      accessibilityLabel={state() === "failed" ? tr("Retry message", "重发消息") : undefined}
+      tooltip={state() === "failed" ? tip(`${reason()} · ${tr("Click to retry", "点击重发")}`) : undefined}
+      onPress={state() === "failed" ? () => void retryFailedMessage(props.row.id) : undefined}
+      class={`absolute -left-[30px] top-1/2 size-[22px] -translate-y-1/2 select-none items-center justify-center transition-transform duration-120 ease-out motion-reduce:transition-none ${
+        state() === "failed" ? "hover:scale-[1.08] active:scale-[0.90]" : ""
+      } ${active() ? "" : "pointer-events-none"}`}
+    >
+      <If when={active()}>
+        <View class="absolute size-5 items-center justify-center rounded-full bg-destructive" style={{ opacity: badgeOpacity, transform: [{ translateX: badgeX }, { scale: badgeScale }] }}>
+          <Text class={`${uiType("2xs")} font-bold text-destructive-foreground`}>!</Text>
+        </View>
+      </If>
+      <View class="absolute size-[18px] items-center justify-center" style={{ opacity: spinnerOpacity, transform: [{ scale: spinnerScale }] }}>
+        <View class="size-[18px] rounded-full border-[1.5px] border-input border-t-brand motion-safe:animate-spin" />
+      </View>
+    </View>
+  );
+}
+
 function UserRow(props: { row: DisplayUserRow }) {
   // The fork command names a message by its place among the user's messages on screen.
   const ordinal = () =>
@@ -664,34 +789,46 @@ function UserRow(props: { row: DisplayUserRow }) {
   };
   /** The queue's dim: a coding transcript's waiting bubble. An SMS bubble is sent the moment it is sent, queue or not. */
   const dimmed = () => queued() && !isSms();
-  const bubbleOpacity = createAnimatedValue(untracked(dimmed) ? 0.6 : 1);
+  const bubbleTargetOpacity = () => (dimmed() ? 0.6 : props.row.deliveryState === "failed" ? 0.86 : 1);
+  const bubbleOpacity = createAnimatedValue(untracked(bubbleTargetOpacity));
+  const deliveryLift = createAnimatedValue(0);
   let trackedBubbleId = untracked(() => props.row.id);
-  let wasQueued = untracked(dimmed);
+  let wasOpacity = untracked(bubbleTargetOpacity);
+  let liftedRetryId: string | undefined;
   effect(() => {
     const id = props.row.id;
-    const isQueued = dimmed();
+    const targetOpacity = bubbleTargetOpacity();
+    const deliveryState = props.row.deliveryState;
     const reduced = reduceMotion();
     untracked(() => {
       if (id !== trackedBubbleId) {
         trackedBubbleId = id;
-        wasQueued = isQueued;
+        wasOpacity = targetOpacity;
+        liftedRetryId = undefined;
         void bubbleOpacity.stop();
-        bubbleOpacity.set(isQueued ? 0.6 : 1);
+        void deliveryLift.stop();
+        bubbleOpacity.set(targetOpacity);
+        deliveryLift.set(0);
         return;
       }
-      if (isQueued === wasQueued) return;
-      wasQueued = isQueued;
-      void bubbleOpacity.stop();
-      if (reduced) {
-        bubbleOpacity.set(isQueued ? 0.6 : 1);
-      } else {
-        // Delivery is a state flip, not an entrance: a quick symmetric fade
-        // reads as "sent", a long entrance-eased one as a second pop-in.
-        void bubbleOpacity.timing(isQueued ? 0.6 : 1, { duration: DURATION.instant, easing: EASING.inOut });
+      if (targetOpacity !== wasOpacity) {
+        wasOpacity = targetOpacity;
+        void bubbleOpacity.stop();
+        if (reduced) bubbleOpacity.set(targetOpacity);
+        else void bubbleOpacity.timing(targetOpacity, { duration: 180, easing: EASING.inOut });
       }
+      if (deliveryState === "retrying" && liftedRetryId !== id) {
+        liftedRetryId = id;
+        void deliveryLift.stop();
+        deliveryLift.set(0);
+        if (!reduced) void deliveryLift.keyframes([0, -2.5, 0], { duration: 240, easing: EASING.inOut });
+      } else if (deliveryState !== "retrying") liftedRetryId = undefined;
     });
   });
-  cleanup(() => void bubbleOpacity.stop());
+  cleanup(() => {
+    void bubbleOpacity.stop();
+    void deliveryLift.stop();
+  });
 
   const smsEntrance = useSmsBubbleEntrance(
     () => props.row.id,
@@ -843,7 +980,7 @@ function UserRow(props: { row: DisplayUserRow }) {
         class={`${isSms() ? "max-w-[72%]" : "max-w-[70%]"} items-end`}
         style={isSms() ? smsEntrance : undefined}
       >
-        <View class="max-w-full items-end gap-1.5" style={{ opacity: bubbleOpacity }}>
+        <View class="max-w-full items-end gap-1.5" style={{ opacity: bubbleOpacity, transform: [{ translateY: deliveryLift }] }}>
           {isPersonaSession() && props.row.reply ? <PipQuotePreview reply={props.row.reply} side="right" /> : null}
           <View
             ref={(node: ViewRef | undefined) => clusterNode.set(node)}
@@ -888,6 +1025,7 @@ function UserRow(props: { row: DisplayUserRow }) {
               >
                 {isPersonaSession() && isSms() ? <PipMessageAdornments scope={personaScope()} target={messageTarget()} side="right" /> : null}
                 {isPersonaSession() && isSms() ? <PipMessageHoverActions side="right" onPress={openPersonaActions} /> : null}
+                {isSms() ? <UserDeliveryRetry row={props.row} /> : null}
                 <If when={sms()?.last}>
                   <BubbleTail side="right" tone="brand" />
                 </If>
@@ -1005,8 +1143,8 @@ function UserRow(props: { row: DisplayUserRow }) {
          * (`pi/turns.ts`), so the queue letting go changes nothing on screen. */}
         <If when={sms()?.receipt}>
           <View class="h-6 select-none flex-row items-center gap-1.5 pt-0.5" style={{ opacity: flying() ? 0 : 1 }}>
-            <Text testID="sms-receipt" class={`pr-1 ${uiType("2xs")} font-medium text-subtle`}>
-              {sms()?.receipt === "read" ? tr("Read", "已读") : tr("Delivered", "已送达")}
+            <Text testID="sms-receipt" class={`pr-1 ${uiType("2xs")} font-medium ${sms()?.receipt === "failed" ? "text-destructive/85" : "text-subtle"}`}>
+              {sms()?.receipt === "read" ? tr("Read", "已读") : sms()?.receipt === "failed" ? tr("Not Delivered · Tap to retry", "未送达 · 点左侧重发") : tr("Delivered", "已送达")}
             </Text>
           </View>
         </If>
@@ -1647,6 +1785,44 @@ function BashRow(props: { row: Extract<Row, { kind: "bash" }> }) {
 
 function NoticeRow(props: { row: Extract<Row, { kind: "notice" }> }) {
   const tone = () => (props.row.tone === "error" ? "destructive" : props.row.tone === "warning" ? "warning" : "muted-foreground");
+  if (isPersonaSession()) {
+    const detailId = () => `notice-detail:${props.row.id}`;
+    const open = () => isOpen(detailId(), false);
+    const error = () => props.row.tone === "error";
+    return (
+      <View class="max-w-[82%] self-center">
+        <View selectable class={`items-center rounded-2xl corner-squircle px-3 py-1.5 ${error() ? "bg-destructive/8" : "bg-muted/70"}`}>
+          <View
+            role={props.row.text ? "button" : undefined}
+            onPress={props.row.text ? () => toggle(detailId(), false) : undefined}
+            accessibilityState={props.row.text ? { expanded: open() } : undefined}
+            class="max-w-full select-none flex-row items-center gap-1.5"
+          >
+            <Icon name={props.row.tone === "info" ? "info" : "alert"} size={12} tone={error() ? "destructive" : "subtle"} />
+            <Text class={`shrink truncate ${uiType("xs")} ${error() ? "text-destructive" : "text-subtle"}`}>{props.row.title}</Text>
+            <If when={props.row.text}>
+              <View class={`transition-transform duration-180 ease-out-quint motion-reduce:transition-none ${open() ? "rotate-90" : ""}`}>
+                <Icon name="chevronRight" size={10} tone={error() ? "destructive" : "subtle"} />
+              </View>
+            </If>
+          </View>
+          <If when={props.row.text}>
+            <Collapsible
+              open={open()}
+              reveal
+              content={
+                <View class="mt-1 max-w-full">
+                  <Text class={`${uiType("xs")} ${error() ? "text-destructive/85" : "text-subtle"}`}>{props.row.text}</Text>
+                </View>
+              }
+            >
+              <View class="size-0" />
+            </Collapsible>
+          </If>
+        </View>
+      </View>
+    );
+  }
   return (
     <View selectable class={`flex-row gap-2.5 rounded-lg corner-squircle border px-3 py-2.5 ${props.row.tone === "error" ? "border-destructive/30 bg-destructive/5" : "border-border bg-card"}`}>
       <View class="pt-px">

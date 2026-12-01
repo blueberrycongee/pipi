@@ -27,7 +27,23 @@ import type {
  */
 export type Row =
   /** `queued`: staged behind the agent's queue — on screen, but not sent into the run yet. */
-  | { kind: "user"; id: string; text: string; images: number; imageBlocks?: ImageContent[]; queued?: boolean; reply?: ReplyPart; /** The coalesced burst this bubble was shown as part of; never a visual difference of its own. */ burst?: string }
+  | {
+      kind: "user";
+      id: string;
+      text: string;
+      images: number;
+      imageBlocks?: ImageContent[];
+      queued?: boolean;
+      reply?: ReplyPart;
+      /** The coalesced burst this bubble was shown as part of; never a visual difference of its own. */
+      burst?: string;
+      /** Local delivery lifecycle of an optimistically staged message; absent once the agent's echo confirms it. */
+      deliveryState?: "sending" | "failed" | "retrying";
+      deliveryError?: string;
+      failCount?: number;
+      /** Exactly what a one-click retry puts back on the wire. */
+      deliveryPayload?: { text: string; wire: string; images: ImageContent[]; mode: "steer" | "followUp"; ids?: string[]; burstKey?: string };
+    }
   | ({ kind: "text"; id: string; text: string; streaming: boolean; editKey?: string; versions?: MessageVersion[]; /** The prose of a message that called no tools: the turn's answer. Known once the message ended. */ final?: boolean } & TurnStamp)
   | ({ kind: "thinking"; id: string; text: string; streaming: boolean; redacted: boolean; durationMs?: number } & TurnStamp)
   | ({ kind: "media"; id: string; title?: string; items: MediaItem[] } & TurnStamp)
@@ -37,7 +53,7 @@ export type Row =
   | { kind: "notice"; id: string; tone: "info" | "warning" | "error"; title: string; text: string }
   | { kind: "summary"; id: string; title: string; text: string }
   /** An answer another session delivered back (`<pipi-message>` envelope), shown as a from-session row. */
-  | { kind: "delivery"; id: string; from: string; fromTitle: string; agent: string; status: string; text: string };
+  | { kind: "delivery"; id: string; from: string; fromTitle: string; agent: string; status: string; text: string; at?: number };
 
 /** When the turn a row belongs to started, and on the turn's first row, how long the turn took once it is over. */
 export interface TurnStamp {
@@ -131,6 +147,9 @@ export function sameVisualRow(a: Row, b: Row): boolean {
         a.images === bu.images &&
         (a.imageBlocks?.length ?? 0) === (bu.imageBlocks?.length ?? 0) &&
         Boolean(a.queued) === Boolean(bu.queued) &&
+        a.deliveryState === bu.deliveryState &&
+        a.deliveryError === bu.deliveryError &&
+        (a.failCount ?? 0) === (bu.failCount ?? 0) &&
         sameJsonValue(a.reply, bu.reply)
       );
     }
@@ -304,7 +323,7 @@ const resourcesOf = (content: string | ToolResultBlock[] | undefined): (AudioCon
       );
 
 /** One `<pipi-message from="s_x" title="…" agent="…" status="…">…</pipi-message>` envelope the daemon delivers. */
-const PIPPI_MESSAGE = /<pipi-message from="([^"]*)" title="([^"]*)" agent="([^"]*)" status="([^"]*)">([\s\S]*?)<\/pipi-message>/g;
+const PIPPI_MESSAGE = /<pipi-message from="([^"]*)" title="([^"]*)" agent="([^"]*)" status="([^"]*)"(?: at="(\d+)")?>([\s\S]*?)<\/pipi-message>/g;
 const unattr = (text: string) =>
   text.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&");
 
@@ -407,9 +426,9 @@ const ORCHESTRATION_ACTION_TOOLS = new Set(["message_edit", "session_send", "ses
 const USER_DELIVERY_TOOLS = new Set(["present_files", "persona_create"]);
 
 /** Splits a delivered-messages prompt into its envelopes; `undefined` when the text is a normal user message. */
-export function pippiDeliveries(text: string): { from: string; fromTitle: string; agent: string; status: string; text: string }[] | undefined {
+export function pippiDeliveries(text: string): { from: string; fromTitle: string; agent: string; status: string; text: string; at?: number }[] | undefined {
   if (!text.includes("<pipi-message")) return undefined;
-  const out: { from: string; fromTitle: string; agent: string; status: string; text: string }[] = [];
+  const out: { from: string; fromTitle: string; agent: string; status: string; text: string; at?: number }[] = [];
   let matched = false;
   for (const hit of text.matchAll(PIPPI_MESSAGE)) {
     matched = true;
@@ -418,7 +437,8 @@ export function pippiDeliveries(text: string): { from: string; fromTitle: string
       fromTitle: unattr(hit[2]),
       agent: unattr(hit[3]),
       status: hit[4],
-      text: hit[5].replace(/^\n+|\n+$/g, ""),
+      ...(hit[5] ? { at: Number(hit[5]) } : {}),
+      text: hit[6].replace(/^\n+|\n+$/g, ""),
     });
   }
   return matched ? out : undefined;
@@ -706,6 +726,11 @@ export class Transcript {
     this.#silentOrchestration = false;
     this.#silentProtocolEnding = false;
     this.#personaEvidence = false;
+    // A persona reload must never make an unechoed outgoing bubble evaporate:
+    // remember what was still only optimistic before the authoritative history
+    // replaces the rows, then re-seat below what the history did not confirm.
+    const orphanedStaged = this.#personaScoped() ? this.#staged.map((item) => ({ ...item, row: { ...item.row } })) : [];
+    const orphanedEchoes = this.#personaScoped() ? this.#committedEchoes.map((item) => ({ ...item, row: { ...item.row } })) : [];
     this.#rows = [];
     this.#staged = [];
     this.#committedEchoes = [];
@@ -757,6 +782,23 @@ export class Transcript {
       // A call with no recorded result was interrupted; history never shows it as running.
       this.#settle(false);
       this.#turnStart = undefined;
+    }
+    for (const orphan of [...orphanedStaged, ...orphanedEchoes]) {
+      const echoed = this.#rows.some((row) => row.kind === "user" && row.text === orphan.row.text && (row.images ?? 0) === orphan.row.images);
+      if (echoed) continue;
+      const { queued: _queued, ...base } = orphan.row;
+      this.#seatFailedEntry({
+        ...orphan,
+        queued: false,
+        queueAcked: false,
+        dropAt: undefined,
+        row: {
+          ...base,
+          deliveryState: "failed",
+          deliveryError: this.#tr("Process restarted before delivery.", "进程重启，消息未送达。"),
+          failCount: (base.failCount ?? 0) + 1,
+        },
+      });
     }
     this.#clock = undefined;
     this.version++;
@@ -1357,6 +1399,73 @@ export class Transcript {
     return true;
   }
 
+  /** Whether this transcript is a personal-agent conversation. */
+  isPersonaTranscript(): boolean {
+    return this.#personaScoped();
+  }
+
+  /** Seats a terminally failed outgoing bubble in the committed timeline while still expecting no echo; a retry's echo confirms it in place. */
+  #seatFailedEntry(entry: StagedUserEntry) {
+    this.#closeTurn();
+    this.#reportFailure();
+    this.#flushResults();
+    if (!this.#get(entry.row.id)) this.#push(entry.row);
+    this.#committedEchoes.push({ row: entry.row, t0: entry.t0 });
+    this.#turnStart = entry.t0;
+  }
+
+  #rewriteUserRow(id: string | undefined, change: (row: Extract<Row, { kind: "user" }>) => Extract<Row, { kind: "user" }>): boolean {
+    if (!id) return false;
+    const stagedAt = this.#staged.findIndex((item) => item.row.id === id);
+    if (stagedAt >= 0) {
+      const staged = this.#staged[stagedAt];
+      staged.row = change(staged.row);
+      if (staged.row.deliveryState === "failed") {
+        this.#staged.splice(stagedAt, 1);
+        this.#seatFailedEntry(staged);
+      }
+      this.version++;
+      return true;
+    }
+    const row = this.#get(id);
+    if (row?.kind !== "user") return false;
+    this.#set(change(row));
+    this.version++;
+    return true;
+  }
+
+  /** Saves the exact payload a failed staged bubble can be retried with. */
+  setDeliveryPayload(id: string | undefined, payload: NonNullable<Extract<Row, { kind: "user" }>["deliveryPayload"]>): boolean {
+    return this.#rewriteUserRow(id, (row) => ({ ...row, deliveryPayload: payload, deliveryState: row.deliveryState ?? "sending" }));
+  }
+
+  /** Reads the payload a failed bubble can retry with, whether still staged or already promoted. */
+  deliveryPayload(id: string | undefined): Extract<Row, { kind: "user" }>["deliveryPayload"] | undefined {
+    if (!id) return undefined;
+    const staged = this.#staged.find((item) => item.row.id === id);
+    if (staged) return staged.row.deliveryPayload;
+    const row = this.#get(id);
+    return row?.kind === "user" ? row.deliveryPayload : undefined;
+  }
+
+  /** Marks an unconfirmed bubble failed in place; its text and position never move. */
+  failDelivery(id: string | undefined, error: string): boolean {
+    return this.#rewriteUserRow(id, (row) => {
+      const { queued: _queued, ...base } = row;
+      return { ...base, deliveryState: "failed", deliveryError: error, failCount: (row.failCount ?? 0) + 1 };
+    });
+  }
+
+  /** Flips a failed bubble to retrying in place — no deletion, no re-staged twin, no vertical jump. */
+  beginDeliveryRetry(id: string | undefined): boolean {
+    return this.#rewriteUserRow(id, (row) => ({ ...row, deliveryState: "retrying", deliveryError: undefined }));
+  }
+
+  /** Marks a retrying/sending staged bubble queued behind the run without losing its retry payload. */
+  markDeliverySending(id: string | undefined): boolean {
+    return this.#rewriteUserRow(id, (row) => ({ ...row, deliveryState: "sending", deliveryError: undefined }));
+  }
+
   /** A staged bubble's send is live again after waiting out a switch: the withdrawal clock its carry armed stands down. */
   keepStaged(id: string | undefined) {
     const item = this.#staged.find((entry) => entry.row.id === id);
@@ -1523,6 +1632,56 @@ export class Transcript {
     this.version++;
   }
 
+  /**
+   * Marks the queued bubbles a dead/settled run will never echo as failed in place.
+   * Matching follows `dropQueuedMatching`; only the outcome differs.
+   */
+  failQueuedMatching(cleared: readonly string[], error: string) {
+    const cover = this.#queueCover([...cleared]);
+    const exact = new Set<StagedUserEntry>();
+    for (const group of this.#bursts.values()) {
+      const left = cover.get(group.text) ?? 0;
+      if (!group.dispatched || left <= 0) continue;
+      cover.set(group.text, left - 1);
+      for (const id of group.ids) {
+        const item = this.#staged.find((entry) => entry.row.id === id);
+        if (item?.queued) exact.add(item);
+      }
+    }
+    for (const item of this.#staged) {
+      if (!item.queued) continue;
+      const left = cover.get(item.row.text) ?? 0;
+      if (left > 0) {
+        cover.set(item.row.text, left - 1);
+        exact.add(item);
+      }
+    }
+    let unmatchedCleared = 0;
+    for (const count of cover.values()) unmatchedCleared += count;
+    let changed = false;
+    const failedNow: StagedUserEntry[] = [];
+    for (const item of this.#staged) {
+      if (!item.queued) continue;
+      if (!exact.has(item)) {
+        if (unmatchedCleared <= 0) continue;
+        unmatchedCleared--;
+      }
+      const { queued: _queued, ...base } = item.row;
+      item.queued = false;
+      item.queueAcked = false;
+      item.dropAt = undefined;
+      item.row = { ...base, deliveryState: "failed", deliveryError: error, failCount: (base.failCount ?? 0) + 1 };
+      failedNow.push(item);
+      changed = true;
+    }
+    if (failedNow.length) {
+      const seated = new Set(failedNow);
+      this.#staged = this.#staged.filter((item) => !seated.has(item));
+      for (const item of failedNow) this.#seatFailedEntry(item);
+    }
+    if (changed) this.version++;
+  }
+
   /** Whether a sent user message is still waiting for its `message_start` echo. */
   hasStagedUser(): boolean {
     return this.#staged.length > 0;
@@ -1542,7 +1701,7 @@ export class Transcript {
    */
   hasPendingUser(): boolean {
     return this.#staged.some((item) => {
-      if (item.dropAt !== undefined || (item.queued && item.queueAcked)) return false;
+      if (item.row.deliveryState === "failed" || item.dropAt !== undefined || (item.queued && item.queueAcked)) return false;
       // A burst still held by the composer heuristic is not the agent's yet: a
       // settle of the run already under way must not be mistaken for its echo.
       if (item.burst && !this.#bursts.get(item.burst)?.dispatched) return false;
@@ -1562,8 +1721,32 @@ export class Transcript {
   /** Withdraws staged bubbles past their `dropAt`; true when rows changed. */
   sweepDrops(): boolean {
     const now = Date.now();
-    const kept = this.#staged.filter((item) => item.dropAt === undefined || item.dropAt > now);
-    if (kept.length === this.#staged.length) return false;
+    let changed = false;
+    const kept: StagedUserEntry[] = [];
+    for (const item of this.#staged) {
+      if (item.dropAt === undefined || item.dropAt > now) {
+        kept.push(item);
+        continue;
+      }
+      if (this.#personaScoped()) {
+        const { queued: _queued, ...base } = item.row;
+        item.queued = false;
+        item.queueAcked = false;
+        item.dropAt = undefined;
+        item.row = {
+          ...base,
+          deliveryState: "failed",
+          deliveryError: this.#tr("Disconnected before entering context.", "连接中断，消息未进入上下文。"),
+          failCount: (base.failCount ?? 0) + 1,
+        };
+        this.#seatFailedEntry(item);
+      } else {
+        changed = true;
+        continue;
+      }
+      changed = true;
+    }
+    if (!changed) return false;
     this.#staged = kept;
     this.#pruneBursts();
     this.version++;
@@ -1585,16 +1768,36 @@ export class Transcript {
    * matches on text), one that never comes withdraws it honestly instead of the
    * send vanishing between frames or committing phantom later.
    */
-  carryStagedTo(next: Transcript, now = Date.now()) {
+  carryStagedTo(next: Transcript, now = Date.now(), options?: { failureReason?: string }) {
+    const failed = (row: Extract<Row, { kind: "user" }>): Extract<Row, { kind: "user" }> => {
+      const { queued: _queued, ...base } = row;
+      return {
+        ...base,
+        deliveryState: "failed" as const,
+        deliveryError: options?.failureReason ?? this.#tr("Process restarted before delivery.", "进程重启，消息未送达。"),
+        failCount: (row.failCount ?? 0) + 1,
+      };
+    };
+    const undelivered = options?.failureReason !== undefined;
     for (const item of this.#staged) {
       const echoed = next.rows().some((row) => row.kind === "user" && row.text === item.row.text && (row.images ?? 0) === item.row.images);
-      if (!echoed) next.#staged.push({ ...item, dropAt: item.dropAt ?? now + QUEUE_ECHO_GRACE_MS });
+      if (!echoed) {
+        if (undelivered) {
+          next.#seatFailedEntry({ ...item, queued: false, queueAcked: false, dropAt: undefined, row: failed(item.row) });
+        } else next.#staged.push({ ...item, dropAt: item.dropAt ?? now + QUEUE_ECHO_GRACE_MS });
+      }
     }
     // A promoted row the file has not echoed re-waits staged; one it has was
     // confirmed by the load itself, and its echo can never arrive twice.
     for (const item of this.#committedEchoes) {
       const echoed = next.rows().some((row) => row.id === item.row.id || (row.kind === "user" && row.text === item.row.text && (row.images ?? 0) === item.row.images));
-      if (!echoed) next.#staged.push({ row: item.row, t0: item.t0, dropAt: now + QUEUE_ECHO_GRACE_MS, ...(item.row.burst ? { burst: item.row.burst } : {}) });
+      if (!echoed) {
+        if (undelivered) {
+          next.#seatFailedEntry({ row: failed(item.row), t0: item.t0, queued: false, queueAcked: false, dropAt: undefined, ...(item.row.burst ? { burst: item.row.burst } : {}) });
+        } else {
+          next.#staged.push({ row: item.row, t0: item.t0, dropAt: now + QUEUE_ECHO_GRACE_MS, ...(item.row.burst ? { burst: item.row.burst } : {}) });
+        }
+      }
     }
     // The one wire echo of a coalesced batch may still be in flight across the
     // swap. Carry the batch's matching rule with every member that made the trip;
@@ -1609,7 +1812,7 @@ export class Transcript {
   #commitStaged() {
     // A queued bubble commits only on its own echo: promoting it here would leave
     // the echo to mint a second row for the same message.
-    const ready = this.#staged.filter((item) => !item.queued && (!item.burst || this.#bursts.get(item.burst)?.dispatched === true));
+    const ready = this.#staged.filter((item) => item.row.deliveryState !== "failed" && !item.queued && (!item.burst || this.#bursts.get(item.burst)?.dispatched === true));
     if (!ready.length) return;
     const promoted = new Set(ready);
     this.#staged = this.#staged.filter((item) => !promoted.has(item));
@@ -2332,6 +2535,13 @@ export class Transcript {
     this.#pendingResults.clear();
   }
 
+  /** The confirmed form of an optimistic user row: local delivery bookkeeping never becomes part of the visible bubble. */
+  #confirmedUserRow(row: Extract<Row, { kind: "user" }>): Extract<Row, { kind: "user" }> {
+    if (!row.queued && row.deliveryState === undefined && row.deliveryError === undefined && row.failCount === undefined && row.deliveryPayload === undefined) return row;
+    const { queued: _queued, deliveryState: _ds, deliveryError: _de, failCount: _fc, deliveryPayload: _dp, ...confirmed } = row;
+    return confirmed;
+  }
+
   /** A whole message: from history, or one that arrives complete (a user's, a tool's result). */
   #append(message: AgentMessage) {
     // The conversation moves on from a failure nothing took the place of: it is said before what follows.
@@ -2351,14 +2561,20 @@ export class Transcript {
         const deliveries = images ? undefined : pippiDeliveries(text);
         if (deliveries) {
           this.#backgroundWake = !text.includes('<pipi-message from="user"');
-          for (const item of deliveries) this.#push({ kind: "delivery", id: this.#id("d"), ...item });
+          const fallbackAt = typeof message.timestamp === "number" ? message.timestamp : this.#clock ?? undefined;
+          const stamped = deliveries.map((item, order) => ({ ...item, at: item.at ?? fallbackAt, order }));
+          stamped.sort((a, b) => (a.at ?? 0) - (b.at ?? 0) || a.order - b.order);
+          for (const item of stamped) {
+            const { order: _order, ...delivery } = item;
+            this.#push({ kind: "delivery", id: this.#id("d"), ...delivery });
+          }
           this.#turnStart = this.#now();
         } else if (text || images) {
           this.#backgroundWake = false;
           const burst = this.#clock === undefined ? this.#takeBurst(text, images) : undefined;
           if (burst) {
             for (const item of burst) {
-              const confirmed = item.row.queued ? (({ queued: _queued, ...row }) => row)(item.row) : item.row;
+              const confirmed = this.#confirmedUserRow(item.row);
               const existing = this.#get(item.row.id);
               if (existing?.kind === "user") this.#set(confirmed);
               else this.#push(confirmed);
@@ -2371,7 +2587,10 @@ export class Transcript {
             // Its row already sits in `#rows` — the echo only confirms it, in
             // place. Appending here would show the same bubble twice.
             const row = this.#get(committed.row.id);
-            if (row?.kind === "user" && split.reply && !sameJsonValue(row.reply, split.reply)) this.#set({ ...row, reply: split.reply });
+            if (row?.kind === "user") {
+              const confirmed = this.#confirmedUserRow(row);
+              this.#set(split.reply && !sameJsonValue(confirmed.reply, split.reply) ? { ...confirmed, reply: split.reply } : confirmed);
+            }
           } else if (!burst) {
             const keptImages = imageBlocks.length ? imageBlocks : staged?.row.imageBlocks;
             const sameStagedImages = (staged?.row.imageBlocks?.length ?? 0) === (keptImages?.length ?? 0);
@@ -2379,8 +2598,8 @@ export class Transcript {
             const stagedRow =
               staged && keepsStaged
                 ? split.reply && !sameJsonValue(staged.row.reply, split.reply)
-                  ? { ...staged.row, reply: split.reply }
-                  : staged.row
+                  ? { ...this.#confirmedUserRow(staged.row), reply: split.reply }
+                  : this.#confirmedUserRow(staged.row)
                 : undefined;
             const row: Row =
               stagedRow

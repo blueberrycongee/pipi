@@ -5,8 +5,8 @@ import { expect, open, test } from "nsh/test";
 //
 //   nsh test Delivery.test.tsx
 
-const envelope = (from: string, title: string, text: string, status = "idle") =>
-  `<pipi-message from="${from}" title="${title}" agent="Pi" status="${status}">\n${text}\n</pipi-message>`;
+const envelope = (from: string, title: string, text: string, status = "idle", at?: number) =>
+  `<pipi-message from="${from}" title="${title}" agent="Pi" status="${status}"${at === undefined ? "" : ` at="${at}"`}>\n${text}\n</pipi-message>`;
 
 const daemonSeeds = (children: { id: string; title: string }[]) => {
   const now = Date.now();
@@ -101,6 +101,14 @@ test("a live adjacent delivery grows the aggregate in place, with no blank frame
   const app = await launch([], [child]);
   await openPip(app);
   await app.waitFor("text:Hey, I'm Pip.");
+  await app.waitFor("label:Message");
+
+  // Warm the persona session all the way into its attached process first. The welcome
+  // itself is an ahead-of-attach surface; sending the delivery before the landing would
+  // only test the switching hold, not live delivery aggregation.
+  await app.type("label:Message", "warm up");
+  await app.submit("label:Message");
+  await app.waitFor("text:Here is the plan.", { timeout: 10_000 });
 
   await app.paste("label:Message", { text: first });
   await app.submit("label:Message");
@@ -125,6 +133,25 @@ test("a live adjacent delivery grows the aggregate in place, with no blank frame
   expect(Math.abs((groupedBox?.y ?? 0) - singleBox.y)).toBeLessThanOrEqual(1);
   expect(app.count("text:<no-reply/>")).toBe(0);
   expect(app.count("text:Progress updated.")).toBe(0);
+});
+
+
+test("one delivery wake orders its session summaries strictly by timestamp on reload", async () => {
+  const slow = { id: "s_child_slow", title: "Slow task" };
+  const fast = { id: "s_child_fast", title: "Fast task" };
+  const body = [
+    envelope(slow.id, slow.title, "slow later answer", "idle", 30),
+    envelope(fast.id, fast.title, "fast first answer", "idle", 10),
+    envelope(slow.id, slow.title, "slow middle answer", "idle", 20),
+  ].join("\n");
+  const app = await launch([{ role: "user", content: body, timestamp: 1 }], [slow, fast]);
+  await openPip(app);
+  await app.waitFor("text:3 replies from 2 sessions");
+  await app.press("id:delivery-group");
+  await app.waitFor(`id:delivery-group-open-${fast.id}`);
+  const fastBox = app.layout(`id:delivery-group-open-${fast.id}`)!;
+  const slowBox = app.layout(`id:delivery-group-open-${slow.id}`)!;
+  expect(fastBox.y).toBeLessThan(slowBox.y);
 });
 
 test("deliveries separated by a visible bubble stay single and never aggregate across it", async () => {

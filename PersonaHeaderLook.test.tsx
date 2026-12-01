@@ -97,9 +97,9 @@ const centerY = (box: { y: number; height: number }) => box.y + box.height / 2;
 
 function pillFrame(app: App) {
   const capsule = app.layout("id:persona-header-capsule")!;
-  const avatar = app.layout("id:persona-avatar-button")!;
-  const actions = app.layout("id:persona-actions-button")!;
-  return { capsule, avatar, actions, x: capsule.x, y: capsule.y, width: capsule.width, height: capsule.height };
+  const avatar = app.layout("id:persona-header-avatar-frame")!;
+  const chevron = app.layout("id:persona-header-chevron")!;
+  return { capsule, avatar, chevron, x: capsule.x, y: capsule.y, width: capsule.width, height: capsule.height };
 }
 
 function transcriptProbeBoxes(pill: { x: number; y: number; width: number; height: number }, grid: Grid) {
@@ -124,18 +124,18 @@ function transcriptProbeBoxes(pill: { x: number; y: number; width: number; heigh
 
 async function expectFloatingPillOverTranscript(app: App, withWallpaper: boolean) {
   const frame = pillFrame(app);
-  const { avatar, capsule, actions } = frame;
+  const { avatar, capsule, chevron } = frame;
   expect(avatar.width).toBe(28);
   expect(avatar.height).toBe(28);
-  expect(actions.width).toBe(24);
-  expect(actions.height).toBe(24);
+  expect(chevron.width).toBe(16);
+  expect(chevron.height).toBe(16);
   expect(capsule.height).toBe(36);
   expect(capsule.width).toBeLessThan(180);
   expect(capsule.width).toBeGreaterThan(70);
   expect(Math.abs(centerY(avatar) - centerY(capsule))).toBeLessThanOrEqual(1);
-  expect(Math.abs(centerY(actions) - centerY(capsule))).toBeLessThanOrEqual(1);
+  expect(Math.abs(centerY(chevron) - centerY(capsule))).toBeLessThanOrEqual(1);
   expect(Math.abs(avatar.x - capsule.x - 4)).toBeLessThanOrEqual(1);
-  expect(Math.abs(capsule.x + capsule.width - (actions.x + actions.width) - 6)).toBeLessThanOrEqual(1);
+  expect(Math.abs(capsule.x + capsule.width - (chevron.x + chevron.width) - 6)).toBeLessThanOrEqual(1);
   expect(capsule.y).toBeGreaterThanOrEqual(50);
   expect(capsule.y).toBeLessThanOrEqual(withWallpaper ? 56 : 62);
   expect(app.count("id:persona-header-scrim")).toBe(0);
@@ -152,7 +152,7 @@ async function expectFloatingPillOverTranscript(app: App, withWallpaper: boolean
   for (const delta of [-420, -360, -300]) {
     await app.scroll("label:Conversation", delta);
     await app.wait(120);
-    expect(app.layout("id:persona-avatar-button")).toEqual(beforeAvatar);
+    expect(app.layout("id:persona-header-avatar-frame")).toEqual(beforeAvatar);
     expect(app.layout("id:persona-header-capsule")).toEqual(beforeCapsule);
     const shot = await app.screenshot();
     if (shot.length === 0) return;
@@ -178,7 +178,7 @@ for (const colorScheme of ["light", "dark"] as const) {
   }
 }
 
-test("Persona identity hover lifts the pill, keeps its width, and brightens the quiet overflow action", async () => {
+test("Persona identity hover lifts the pill and keeps its width while the chevron stays quiet", async () => {
   const app = await launch("light", false);
   await app.waitFor("id:sidebar-pip");
   await app.press("id:sidebar-pip");
@@ -425,9 +425,7 @@ for (const colorScheme of ["light", "dark"] as const) {
     await app.press("id:sidebar-pip");
     await app.waitFor("text:Part 22");
     await app.waitFor("id:persona-header-capsule");
-    await app.press("id:persona-actions-button");
-    await app.waitUntil(() => Boolean(app.menu()));
-    await app.chooseMenuItem("Engine & Model…");
+    await app.press("id:persona-header-capsule");
     await app.waitFor("id:persona-run-engine-panel");
     await app.waitFor("id:persona-run-model-claude-sonnet-4-5");
     expect(app.count("id:persona-run-engine-pi")).toBe(1);

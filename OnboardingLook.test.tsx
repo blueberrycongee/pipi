@@ -71,7 +71,7 @@ for (const colorScheme of ["light", "dark"] as const) {
     await app.screenshot(`.nsh/shots/onboarding-step2-${colorScheme}.png`);
 
     await app.press("id:onboarding-continue");
-    await app.waitFor("text:Meet your personal agent");
+    await app.waitFor("text:Meet your Super Agent");
     await app.waitFor("id:onboarding-persona-step");
     expect(app.count("id:onboarding-engine-wing")).toBe(0);
     await app.screenshot(`.nsh/shots/onboarding-step3-${colorScheme}.png`);

@@ -3530,3 +3530,53 @@ test("DisplayProjector cache hits still evaluate stateful default folds exactly 
     ["turn:th-fold-count", true, true],
   ]);
 });
+
+test("a persona reload preserves an unechoed outgoing bubble as failed with its retry payload", () => {
+  const t = new Transcript(undefined, { persona: () => true });
+  const id = t.stageUser("still unsent", 0);
+  expect(id).toBeDefined();
+  t.setDeliveryPayload(id, { text: "still unsent", wire: "still unsent", images: [], mode: "steer", ids: [id!] });
+  t.load([]);
+  const row = t.rows().find((item) => item.kind === "user" && item.id === id) as Extract<Row, { kind: "user" }> | undefined;
+  expect(row).toMatchObject({ deliveryState: "failed", failCount: 1, deliveryError: "Process restarted before delivery." });
+  expect(row?.deliveryPayload?.wire).toBe("still unsent");
+});
+
+test("a queued message a settled run never took becomes failed in place, not swept away", () => {
+  const t = new Transcript(undefined, { persona: () => true });
+  const id = t.stageUser("queued words", 0, true);
+  t.failQueuedMatching(["queued words"], "Disconnected before entering context.");
+  const row = t.rows().find((item) => item.kind === "user" && item.id === id) as Extract<Row, { kind: "user" }> | undefined;
+  expect(row).toMatchObject({ deliveryState: "failed", failCount: 1, deliveryError: "Disconnected before entering context." });
+  expect(row?.queued).toBeUndefined();
+  expect(t.hasPendingUser()).toBe(false);
+});
+
+test("a retry echo confirms the same bubble and repeated failures increment failCount", () => {
+  const t = new Transcript(undefined, { persona: () => true });
+  const id = t.stageUser("try again", 0)!;
+  t.setDeliveryPayload(id, { text: "try again", wire: "try again", images: [], mode: "steer", ids: [id] });
+  t.failDelivery(id, "first failure");
+  t.failDelivery(id, "second failure");
+  expect(t.rows().find((row) => row.kind === "user" && row.id === id)).toMatchObject({ deliveryState: "failed", failCount: 2 });
+  t.beginDeliveryRetry(id);
+  expect(t.rows().find((row) => row.kind === "user" && row.id === id)).toMatchObject({ deliveryState: "retrying" });
+  t.apply({ type: "message_start", message: { role: "user", content: "try again", timestamp: 1 } });
+  const confirmed = t.rows().find((row) => row.kind === "user" && row.id === id) as Extract<Row, { kind: "user" }> | undefined;
+  expect(confirmed).toMatchObject({ kind: "user", text: "try again" });
+  expect(confirmed?.deliveryState).toBeUndefined();
+  expect(confirmed?.deliveryPayload).toBeUndefined();
+});
+
+test("deliveries in one wake sort strictly by timestamp with stable ties, live and reloaded alike", () => {
+  const envelope = (at: number, text: string) => `<pipi-message from="s_child" title="Child" agent="Pi" status="idle" at="${at}">\n${text}\n</pipi-message>`;
+  const body = [envelope(30, "third"), envelope(10, "first"), envelope(20, "second"), envelope(20, "tie after")].join("\n");
+  const user = { role: "user", content: body, timestamp: 99 } as never;
+  const live = new Transcript();
+  live.apply({ type: "message_start", message: user });
+  const reload = new Transcript();
+  reload.load([user]);
+  const texts = (t: Transcript) => t.rows().filter((row) => row.kind === "delivery").map((row) => row.text);
+  expect(texts(live)).toEqual(["first", "second", "tie after", "third"]);
+  expect(texts(reload)).toEqual(["first", "second", "tie after", "third"]);
+});

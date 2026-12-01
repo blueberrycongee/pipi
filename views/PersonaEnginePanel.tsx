@@ -52,6 +52,8 @@ const SKELETON_ROWS = [
 type Read<T> = T | (() => T);
 const readProp = <T,>(value: Read<T> | undefined, fallback: T): T =>
   typeof value === "function" ? (value as () => T)() : value ?? fallback;
+const readOptional = <T,>(value: Read<T | undefined>): T | undefined =>
+  typeof value === "function" ? (value as () => T | undefined)() : value;
 
 export const modelKey = (model: { provider: string; id: string }) => `${model.provider}/${model.id}`;
 
@@ -247,6 +249,10 @@ export function PersonaEnginePanel(props: {
   onCollapse?: () => void;
   onInputFocusChange?: (focused: boolean) => void;
   footerSlot?: JSX.Element;
+  /** Host-controlled exact width for anchored dual-wing panels; omitted keeps the popup's window-derived measure. */
+  panelWidth?: Read<number | undefined>;
+  /** Host-controlled cap on the model list's height for vertically stacked narrow panels. */
+  listMaxHeight?: Read<number | undefined>;
   testIDPrefix?: string;
 }) {
   const tid = props.testIDPrefix ?? "persona";
@@ -346,8 +352,8 @@ export function PersonaEnginePanel(props: {
   const compact = props.headerMode === "compact";
   const tabs = props.headerMode === "tabs";
   const rootClass = compact || tabs ? "w-full" : "min-h-0 flex-1 w-full";
-  const tabsWidth = () => Math.max(240, Math.min(300, windowSize().width - 24));
-  const tabsListHeight = () => Math.max(132, Math.min(272, windowSize().height - 260));
+  const tabsWidth = () => readOptional(props.panelWidth) ?? Math.max(240, Math.min(300, windowSize().width - 24));
+  const tabsListHeight = () => readOptional(props.listMaxHeight) ?? Math.max(132, Math.min(272, windowSize().height - 260));
   const fallbackText = () =>
     readProp(props.fallbackText, undefined as string | undefined) ??
     tr("Starts with the default model. Switch anytime from the top menu.", "默认模型启动，创建后可在顶部菜单切换");
@@ -629,6 +635,8 @@ export function PersonaRunPanel(props: {
   active?: Read<boolean>;
   onClose?: () => void;
   footerSlot?: JSX.Element;
+  panelWidth?: Read<number | undefined>;
+  listMaxHeight?: Read<number | undefined>;
   testIDPrefix?: string;
 }) {
   const tid = props.testIDPrefix ?? "persona-run";
@@ -814,6 +822,8 @@ export function PersonaRunPanel(props: {
           {confirmation}
         </View>
       }
+      panelWidth={props.panelWidth}
+      listMaxHeight={props.listMaxHeight}
       testIDPrefix={tid}
     />
   );

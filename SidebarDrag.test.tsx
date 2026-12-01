@@ -82,7 +82,7 @@ const launchPersonas = (prefs: Record<string, unknown> = {}, reducedMotion = fal
 /** The pinned personal-agent rows, top to bottom: the known titles in the order they appear. */
 const personaRowOrder = (app: App, titles = ["Pip", "Researcher", "Writer", "Nova"]) => {
   const texts = app.texts();
-  const rows = texts.slice(texts.indexOf("Personal") + 1, texts.indexOf("Workspaces"));
+  const rows = texts.slice(texts.indexOf("Super Agents") + 1, texts.indexOf("Workspaces"));
   return titles.filter((title) => rows.includes(title)).sort((a, b) => rows.indexOf(a) - rows.indexOf(b));
 };
 
@@ -183,14 +183,14 @@ test("a new personal agent appends after the saved order, and the next drop prun
 test("a row that began as the only personal agent becomes draggable when a second arrives", async () => {
   const app = await launch("welcome");
   await app.waitFor("id:sidebar-pip");
-  expect(app.count("text:Personal")).toBe(0);
+  expect(app.count("text:Super Agents")).toBe(0);
 
   await app.press("id:sidebar-persona-add");
   await app.waitFor("id:persona-create-form");
   await app.type("id:persona-name-input", "Nova");
   await app.press("id:persona-create-submit");
   await app.waitFor("id:sidebar-persona-nova");
-  expect(app.count("text:Personal")).toBe(1);
+  expect(app.count("text:Super Agents")).toBe(1);
   expect(personaRowOrder(app)).toEqual(["Pip", "Nova"]);
 
   const held = await holdOrDrag(app, "id:sidebar-personas >> text:Pip", { x: 30, y: 40 });
@@ -207,7 +207,7 @@ test("a row that began as the only personal agent becomes draggable when a secon
 test("a single personal agent does not drag, and its row and add button stay undisturbed", async () => {
   const app = await launch("welcome");
   await app.waitFor("id:sidebar-pip");
-  expect(app.count("text:Personal")).toBe(0);
+  expect(app.count("text:Super Agents")).toBe(0);
   expect(app.count("id:sidebar-persona-add")).toBe(1);
   expect(app.viewStyle("id:sidebar-persona-add")?.effectiveOpacity).toBe(0);
   await app.hover("id:sidebar-pip");

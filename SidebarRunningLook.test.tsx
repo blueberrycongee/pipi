@@ -97,7 +97,7 @@ test("persona and user running marks in the sidebar", async () => {
     expect(changed).toBeGreaterThan(0);
     expect(app.count("id:sidebar-workspaces >> id:sidebar-running-persona-ginger")).toBeGreaterThan(0);
     expect(app.count("id:sidebar-workspaces >> id:sidebar-running-persona-cow")).toBeGreaterThan(0);
-    expect(app.count("id:sidebar-workspaces >> id:sidebar-running-persona-nebula >> label:Personal agent avatar")).toBeGreaterThan(0);
+    expect(app.count("id:sidebar-workspaces >> id:sidebar-running-persona-nebula >> label:Super Agent avatar")).toBeGreaterThan(0);
     await app.screenshot(`.nsh/shots/sidebar-running-${colorScheme}.png`);
   }
 }, 60000);

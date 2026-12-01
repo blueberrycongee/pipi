@@ -86,7 +86,7 @@ const cleanTextBlocks = (content, stripProtocol = true) => Array.isArray(content
   : content;
 
 export const messageText = (message) => typeof message?.content === "string" ? message.content : (Array.isArray(message?.content) ? message.content : []).filter((b) => b.type === "text").map((b) => b.text).join("\n");
-const deliveryMessage = (message) => /^(?:<pipi-message from="[^"]+" title="[^"]*" agent="[^"]*" status="[^"]*">[\s\S]*?<\/pipi-message>\s*)+$/.test(messageText(message).replace(/^<pipi-persona\b[^>]*>[\s\S]*?<\/pipi-persona>\s*/, "").trim());
+const deliveryMessage = (message) => /^(?:<pipi-message\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/pipi-message>\s*)+$/.test(messageText(message).replace(/^<pipi-persona\b[^>]*>[\s\S]*?<\/pipi-persona>\s*/, "").trim());
 export const backgroundDelivery = (message) => deliveryMessage(message) && !messageText(message).includes('<pipi-message from="user"');
 export const messageKey = (message) => JSON.stringify([message.timestamp, messageText(message)]);
 const lastStep = (message) => message.content.findLastIndex((block) => block.type === "toolCall" || block.type === "thinking");

@@ -43,7 +43,7 @@ test("first run walks all four steps, applies choices live, and completes", asyn
   expect(prefs.runtimeMode).toBe("approval-required");
   await app.press("id:onboarding-continue");
 
-  await app.waitFor("text:Meet your personal agent");
+  await app.waitFor("text:Meet your Super Agent");
   await app.waitFor("id:onboarding-persona-step");
   await app.clear("id:onboarding-name-input");
   await app.type("id:onboarding-name-input", "Nova");
@@ -99,7 +99,7 @@ test("zero detected agents show a copyable install path and never block continue
   await app.waitFor("text:No coding agent found yet. Install one now, or continue and set it up later.");
   expect(await app.count("id:onboarding-copy-install")).toBe(1);
   await app.press("id:onboarding-continue");
-  await app.waitFor("text:Meet your personal agent");
+  await app.waitFor("text:Meet your Super Agent");
   expect(await app.count("id:onboarding-skip-persona")).toBe(0);
   await app.press("id:onboarding-skip");
   await app.waitUntil(() => app.count("id:onboarding-root") === 0);
@@ -114,11 +114,11 @@ test("Enter advances the guide, but not while a text field is focused", async ()
   await app.keyboard.press("space");
   await app.waitFor("text:Your coding agents");
   await app.keyboard.press("enter");
-  await app.waitFor("text:Meet your personal agent");
+  await app.waitFor("text:Meet your Super Agent");
 
   await app.type("id:onboarding-name-input", "!");
   await app.keyboard.press("enter");
-  expect(await app.count("text:Meet your personal agent")).toBe(1);
+  expect(await app.count("text:Meet your Super Agent")).toBe(1);
   await app.press("id:onboarding-skip");
   await app.waitUntil(() => app.count("id:onboarding-root") === 0);
 });

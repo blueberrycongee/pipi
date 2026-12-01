@@ -66,7 +66,7 @@ import { piHistoryMessages } from "../pi/session-file";
 import { type SessionSnapshot, type SessionSummary, sessionTitle } from "../pi/sessions";
 import { EMPTY_USAGE, type UsageStats } from "../pi/usage";
 import { killAllSidecars, SidecarError } from "../pi/sidecar";
-import { type Row, sameVisualRows, Transcript, withoutPreamble, withoutImageNotes } from "../pi/transcript";
+import { type Row, pippiDeliveries, sameVisualRows, Transcript, withoutPreamble, withoutImageNotes } from "../pi/transcript";
 import { displayRowIds } from "../pi/turns";
 import type { IconName } from "../ui/Icon";
 import { enableLiveRowEntrance, markRowsSeen } from "../ui/motion";
@@ -866,6 +866,14 @@ function orderPersonaEntries<T extends PersonaOrderable>(entries: readonly T[]):
 /** Every personal agent the daemon keeps, in the order the pinned rows show them. */
 export const personalAgents = computed(() => orderPersonaEntries(naturalPersonalAgents()));
 
+type PersonalAgentCleanup = (persona: { sessionId: string; personaId: string; file?: string }) => void;
+const personalAgentCleanups = new Set<PersonalAgentCleanup>();
+
+export function onPersonalAgentCleanup(listener: PersonalAgentCleanup): () => void {
+  personalAgentCleanups.add(listener);
+  return () => personalAgentCleanups.delete(listener);
+}
+
 /** The pinned rows' persona ids, including the zero-configuration Pip even before its daemon session exists. */
 export const personalAgentIds = computed(() => {
   const entries: { personaId: string; createdAt?: number; id?: string }[] = naturalPersonalAgents().map((persona) => ({ personaId: persona.personaId ?? "default", createdAt: persona.createdAt, id: persona.id }));
@@ -1446,6 +1454,10 @@ let transcript = new Transcript(() => activeLanguage(), { persona: () => isPerso
 const conversationOf = new WeakMap<Transcript, number>();
 /** Whether each transcript was built for a personal agent; a persona session never adopts a coding transcript's key. */
 const personaOf = new WeakMap<Transcript, boolean>();
+/** The conversation's own persona truth, stable after the reader switches away mid-send. */
+function transcriptIsPersona(held: Transcript): boolean {
+  return personaOf.get(held) ?? (held === transcript && isPersonaSession());
+}
 let conversationSeq = 0;
 function keyOf(held: Transcript) {
   let key = conversationOf.get(held);
@@ -2463,7 +2475,7 @@ export async function ensurePersonalAgent(
         upsertDaemonSession(heldRemotely);
         return heldRemotely.id;
       }
-      const label = options?.name?.trim() || (personaId === "default" ? "Pip" : tr("the personal agent", "个人智能体"));
+      const label = options?.name?.trim() || (personaId === "default" ? "Pip" : tr("the Super Agent", "Super Agent"));
       toast("warning", `${tr(`${label} could not start`, `${label} 启动失败`)}: ${message(error)}`);
       return undefined;
     }
@@ -2512,7 +2524,7 @@ export async function renamePersonalAgent(sessionId: string, name: string): Prom
   if (!display) return false;
   const daemon = await ensureDaemon();
   if (!daemon) return false;
-  const updated = await attempt(tr("Could not rename the personal agent", "无法重命名个人智能体"), () => daemon.updatePersona(sessionId, { name: display }));
+  const updated = await attempt(tr("Could not rename the Super Agent", "无法重命名 Super Agent"), () => daemon.updatePersona(sessionId, { name: display }));
   if (!updated) return false;
   upsertDaemonSession(updated);
   if (openDaemonId() === sessionId) state.update((s) => s && { ...s, sessionName: updated.title });
@@ -2564,12 +2576,12 @@ export async function deletePersonalAgent(sessionId: string): Promise<boolean> {
   if (!persona?.persona) return false;
   const personaId = persona.personaId ?? "default";
   if (personaId === "default") {
-    toast("warning", tr("The default personal agent cannot be deleted.", "默认个人智能体不能删除。"));
+    toast("warning", tr("The default Super Agent cannot be deleted.", "默认 Super Agent 不能删除。"));
     return false;
   }
   const personaCount = personalAgents().length + (personalAgents().some((s) => (s.personaId ?? "default") === "default") ? 0 : 1);
   if (personaCount <= 1) {
-    toast("warning", tr("The last personal agent cannot be deleted.", "最后一个个人智能体不能删除。"));
+    toast("warning", tr("The last Super Agent cannot be deleted.", "最后一个 Super Agent 不能删除。"));
     return false;
   }
   const daemon = await ensureDaemon();
@@ -2578,11 +2590,13 @@ export async function deletePersonalAgent(sessionId: string): Promise<boolean> {
     const left = await switchInto(lastProject(), undefined, preferredAgentId());
     if (!left) return false;
   }
-  const gone = await attempt(tr("Could not delete the personal agent", "无法删除个人智能体"), async () => {
+  const gone = await attempt(tr("Could not delete the Super Agent", "无法删除 Super Agent"), async () => {
     await daemon.deletePersona(sessionId);
     return true;
   });
   if (!gone) return false;
+  for (const cleanup of personalAgentCleanups) cleanup({ sessionId, personaId, ...(persona.file ? { file: persona.file } : {}) });
+  if (personaOrder().includes(personaId)) setPersonaOrder(personaOrder().filter((id) => id !== personaId));
   removeDaemonSessionLocal(sessionId);
   toast("success", tr(`“${daemonSessionTitle(persona)}” deleted.`, `「${daemonSessionTitle(persona)}」已删除。`));
   return true;
@@ -3171,7 +3185,9 @@ function revive(agentLabel: string, cutShort: boolean, lost: Extract<Phase, { na
               // The session opened again is the conversation on screen: the reader's folds stay on it.
               if (next.sessionFile === file) {
                 succeed(transcript, fresh);
-                transcript.carryStagedTo(fresh);
+                transcript.carryStagedTo(fresh, Date.now(), {
+                  failureReason: tr("Process restarted before delivery.", "进程重启，消息未送达。"),
+                });
               }
               transcript = fresh;
               shownVersion = -1;
@@ -4037,16 +4053,22 @@ function onEvent(event: SessionEvent, source?: PiClient) {
       // A settle empties the queue too: whatever it still held never echoes.
       transcript.reconcileQueue([], []);
       if (strandedWire.length) {
-        transcript.dropQueuedMatching(strandedWire);
-        const said = (wire: string) => withoutPreamble(withoutImageNotes(wire));
-        const waiting = strandedWire.map(said).filter(Boolean).join("\n\n");
-        if (waiting) draft.set(draft() ? `${draft()}\n\n${waiting}` : waiting);
+        if (transcriptIsPersona(transcript)) {
+          transcript.failQueuedMatching(strandedWire, tr("Disconnected before entering context.", "连接中断，消息未进入上下文。"));
+        } else {
+          transcript.dropQueuedMatching(strandedWire);
+          const said = (wire: string) => withoutPreamble(withoutImageNotes(wire));
+          const waiting = strandedWire.map(said).filter(Boolean).join("\n\n");
+          if (waiting) draft.set(draft() ? `${draft()}\n\n${waiting}` : waiting);
+        }
       }
       flush();
     });
     if (strandedWire.length) {
       if (source && !source.closed) void source.request("clear_queue").catch(() => undefined);
-      toast("warning", tr("The run ended before the queued messages were sent; they are back in the composer.", "运行结束前排队消息未能发出，已放回输入框。"));
+      if (!transcriptIsPersona(transcript)) {
+        toast("warning", tr("The run ended before the queued messages were sent; they are back in the composer.", "运行结束前排队消息未能发出，已放回输入框。"));
+      }
     }
     if (wasRunning && !event.aborted && !stopAsked) celebrate();
     if (openDaemonId()) clearLocalStopping(openDaemonId()!);
@@ -4795,6 +4817,7 @@ export async function send(mode: "steer" | "followUp" = "steer") {
           isPersonaSession() &&
           !text.startsWith("!") &&
           !line &&
+          !pippiDeliveries(text) &&
           phase().name === "ready" &&
           hasModel() &&
           Boolean(client);
@@ -4860,6 +4883,7 @@ export async function send(mode: "steer" | "followUp" = "steer") {
       isPersonaSession() &&
       !text.startsWith("!") &&
       !line &&
+      !pippiDeliveries(text) &&
       phase().name === "ready" &&
       hasModel() &&
       Boolean(client);
@@ -5008,6 +5032,11 @@ async function dispatchPrompt(
       stagedId = runTranscript.stageUser(text, images, queued);
     }
     if (stagedId) queuedSends.set(stagedId, { held: runTranscript, wire: wirePrompt, images, mode, ...(handoff ? { handoff } : {}) });
+    if (personaOf.get(runTranscript) === undefined) personaOf.set(runTranscript, isPersonaSession());
+    const deliveryIds = stagedIds.length ? stagedIds : stagedId ? [stagedId] : [];
+    for (const id of deliveryIds) {
+      runTranscript.setDeliveryPayload(id, { text, wire: wirePrompt, images, mode, ids: deliveryIds, ...(preStaged?.burstKey ? { burstKey: preStaged.burstKey } : {}) });
+    }
     if (stagedId && isPersonaSession() && runTranscript === transcript && throwText && !preStaged) {
       const scale = readingSize() / FONT_SIZES.reading.default;
       const folded = hardBreakLines(throwText) > USER_FOLD_LINES || roughUserLines(throwText, currentSmsBubbleInnerWidth(), scale) >= USER_PREFOLD_LINES;
@@ -5029,18 +5058,31 @@ async function dispatchPrompt(
       ...(queued ? { streamingBehavior: mode } : {}),
     });
     if (stagedId && disposition !== "queued") queuedSends.delete(stagedId);
+    const sentIds = stagedIds.length ? stagedIds : stagedId ? [stagedId] : [];
+    const slashCommand = text.trim().startsWith("/");
+    const settleHandled = () => {
+      for (const id of sentIds) {
+        if (slashCommand) runTranscript.dropStagedUser(id);
+        else if (transcriptIsPersona(runTranscript)) {
+          runTranscript.failDelivery(id, tr("The agent handled this message without adding it to the conversation.", "代理处理了这条消息，但它没有进入对话。"));
+        } else runTranscript.dropStagedUser(id);
+      }
+      if (!slashCommand && !transcriptIsPersona(runTranscript)) {
+        toast("warning", tr("The agent handled this message without adding it to the conversation.", "代理处理了这条消息，但它没有进入对话。"));
+      }
+    };
     // The user may have switched sessions while the agent was answering: that run is the daemon's now, not this screen's.
     if (client !== activeClient) {
-      if (disposition === "queued") for (const id of stagedIds.length ? stagedIds : [stagedId]) runTranscript.markStagedQueued(id);
-      else if (disposition === "handled") for (const id of stagedIds.length ? stagedIds : [stagedId]) runTranscript.dropStagedUser(id);
-      else if (queued && disposition === "started") for (const id of stagedIds.length ? stagedIds : [stagedId]) runTranscript.markStagedStarted(id);
+      if (disposition === "queued") for (const id of sentIds) runTranscript.markStagedQueued(id);
+      else if (disposition === "handled") settleHandled();
+      else if (queued && disposition === "started") for (const id of sentIds) runTranscript.markStagedStarted(id);
       return;
     }
     if (disposition === "handled" || disposition === "queued" || (queued && disposition === "started")) {
       batch(() => {
-        if (disposition === "queued") for (const id of stagedIds.length ? stagedIds : [stagedId]) runTranscript.markStagedQueued(id);
-        else if (disposition === "handled") for (const id of stagedIds.length ? stagedIds : [stagedId]) runTranscript.dropStagedUser(id);
-        else for (const id of stagedIds.length ? stagedIds : [stagedId]) runTranscript.markStagedStarted(id);
+        if (disposition === "queued") for (const id of sentIds) runTranscript.markStagedQueued(id);
+        else if (disposition === "handled") settleHandled();
+        else for (const id of sentIds) runTranscript.markStagedStarted(id);
         if (runTranscript === transcript) flush();
         if (!queued && disposition === "handled") {
           running.set(false);
@@ -5057,12 +5099,25 @@ async function dispatchPrompt(
     // Detaching closes the virtual transport (`activeClient.closed`), rejecting local response waiters
     // after the `in` frame already went out to the daemon.
     if (client !== activeClient && activeClient.closed) return;
+    const failedIds = stagedIds.length ? stagedIds : stagedId ? [stagedId] : [];
     if (client !== activeClient) {
-      for (const id of stagedIds.length ? stagedIds : [stagedId]) runTranscript.dropStagedUser(id);
+      if (transcriptIsPersona(runTranscript)) for (const id of failedIds) runTranscript.failDelivery(id, message(error));
+      else for (const id of failedIds) runTranscript.dropStagedUser(id);
+      return;
+    }
+    if (transcriptIsPersona(runTranscript)) {
+      batch(() => {
+        for (const id of failedIds) runTranscript.failDelivery(id, message(error));
+        if (runTranscript === transcript) flush();
+        if (!queued) {
+          running.set(false);
+          activity.set({ kind: "idle" });
+        }
+      });
       return;
     }
     batch(() => {
-      for (const id of stagedIds.length ? stagedIds : [stagedId]) runTranscript.dropStagedUser(id);
+      for (const id of failedIds) runTranscript.dropStagedUser(id);
       if (runTranscript === transcript) flush();
       if (!queued) {
         running.set(false);
@@ -5074,6 +5129,60 @@ async function dispatchPrompt(
     // Said once, as every app error is: a toast. The message is back in the composer, and the conversation
     // keeps no note of it — one no history has, there until the session was next opened and then gone.
     toast("error", `${tr("The message was not sent", "消息未能发送")}: ${message(error)}`);
+  }
+}
+
+/**
+ * Resends the exact payload of a failed optimistic bubble, in its own place.
+ * The row never leaves the transcript: it only moves failed → retrying → confirmed,
+ * or back to failed with its count incremented.
+ */
+export async function retryFailedMessage(messageId: string) {
+  const held = transcript;
+  const payload = held.deliveryPayload(messageId);
+  const row = held.rows().find((item) => item.kind === "user" && item.id === messageId);
+  if (!payload || row?.kind !== "user" || row.deliveryState !== "failed") return;
+  const ids = payload.ids?.length ? payload.ids : [messageId];
+  batch(() => {
+    for (const id of ids) held.beginDeliveryRetry(id);
+    flush();
+  });
+  const activeClient = client;
+  if (!activeClient || activeClient.closed) {
+    batch(() => {
+      for (const id of ids) held.failDelivery(id, tr("The agent is not connected.", "代理尚未连接。"));
+      flush();
+    });
+    return;
+  }
+  try {
+    const queued = running() || Boolean(state()?.isStreaming);
+    const { disposition } = await activeClient.request("prompt", {
+      message: payload.wire,
+      ...(payload.images.length ? { images: payload.images } : {}),
+      ...(queued ? { streamingBehavior: payload.mode } : {}),
+    });
+    if (disposition === "queued") {
+      batch(() => {
+        for (const id of ids) held.markStagedQueued(id);
+        flush();
+      });
+    } else if (disposition === "handled" && !payload.text.trim().startsWith("/")) {
+      batch(() => {
+        for (const id of ids) held.failDelivery(id, tr("The agent handled this message without adding it to the conversation.", "代理处理了这条消息，但它没有进入对话。"));
+        flush();
+      });
+    } else if (disposition === "handled") {
+      batch(() => {
+        for (const id of ids) held.dropStagedUser(id);
+        flush();
+      });
+    }
+  } catch (error) {
+    batch(() => {
+      for (const id of ids) held.failDelivery(id, message(error));
+      flush();
+    });
   }
 }
 

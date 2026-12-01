@@ -88,7 +88,7 @@ test("the embedded dual-wing form reports the full selection and finishing persi
 
   // Embedded mode: the dialog's chrome is gone, its own ids never appear.
   expect(app.count("id:persona-create-form")).toBe(0);
-  expect(app.count("text:New personal agent")).toBe(0);
+  expect(app.count("text:New Super Agent")).toBe(0);
   expect(app.count("id:onboarding-create-submit")).toBe(0);
   expect(app.count("id:onboarding-create-cancel")).toBe(0);
 
