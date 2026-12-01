@@ -11,6 +11,26 @@ import crypto from "node:crypto";
 let cachedLoginShellDirs;
 let cachedWindowsRegistryDirs;
 
+/** Reads an environment variable case-insensitively, as Windows treats its environment block. */
+export function environmentVariable(env, name) {
+  if (!env) return undefined;
+  if (env[name] !== undefined) return env[name];
+  const upper = name.toUpperCase();
+  const key = Object.keys(env).find((candidate) => candidate.toUpperCase() === upper);
+  return key === undefined ? undefined : env[key];
+}
+
+/** Keeps one PATH spelling on Windows, where `Path`, `path` and `PATH` are one variable. */
+export function setEnvironmentPath(env, value, windows = process.platform === "win32") {
+  if (windows) {
+    for (const key of Object.keys(env)) {
+      if (key.toUpperCase() === "PATH") delete env[key];
+    }
+  }
+  env.PATH = value;
+  return env;
+}
+
 /** Expands `%NAME%` Windows environment variables; unknown names are left as written. */
 export function expandWindowsEnvVars(value, env = process.env) {
   const byUpperName = new Map(Object.keys(env).map((name) => [name.toUpperCase(), name]));
@@ -266,7 +286,8 @@ function loginShellPathDirs() {
 
 export function expandedPathEnv() {
   const home = os.homedir();
-  const existing = [...loginShellPathDirs(), ...(process.env.PATH || "").split(path.delimiter)].filter(Boolean);
+  const inheritedPath = environmentVariable(process.env, "PATH") || "";
+  const existing = [...loginShellPathDirs(), ...inheritedPath.split(path.delimiter)].filter(Boolean);
   const extra = [];
 
   if (process.platform === "win32") {
@@ -635,26 +656,37 @@ export function systemProxyEnv() {
 }
 
 export function childEnv(extra = {}) {
-  return {
+  const env = {
     ...process.env,
     ...systemProxyEnv(),
     HOME: process.env.HOME || os.homedir(),
     ...(process.platform === "win32" ? { USERPROFILE: process.env.USERPROFILE || os.homedir() } : {}),
-    PATH: expandedPathEnv(),
     ...extra,
   };
+  const windows = process.platform === "win32";
+  const override = Object.keys(extra).find((key) => (windows ? key.toUpperCase() === "PATH" : key === "PATH"));
+  setEnvironmentPath(env, override === undefined ? expandedPathEnv() : env[override], windows);
+  return env;
 }
 
 /** File extensions Windows treats as runnable when a bare name resolves on PATH. */
-const WINDOWS_EXTS = [".exe", ".cmd", ".bat", ".ps1", ""];
+const WINDOWS_EXTS = [".exe", ".cmd", ".bat", ".ps1"];
 
-function windowsExtensions() {
-  const pathext = (process.env.PATHEXT || "").split(";").filter(Boolean);
-  const merged = [...WINDOWS_EXTS];
-  for (const ext of pathext) {
-    const lower = ext.toLowerCase();
-    if (!merged.includes(lower)) merged.push(lower);
-  }
+/**
+ * Extension candidates in the order the machine's PATHEXT asks for them, with
+ * the common executable/script forms kept as fallbacks. The empty candidate is
+ * first: an explicit extensionless executable still wins when one exists.
+ */
+export function windowsExtensions(env = process.env) {
+  const merged = [""];
+  const add = (ext) => {
+    const lower = `${ext}`.trim().toLowerCase();
+    if (!lower) return;
+    const normalized = lower.startsWith(".") ? lower : `.${lower}`;
+    if (!merged.includes(normalized)) merged.push(normalized);
+  };
+  for (const ext of (environmentVariable(env, "PATHEXT") || "").split(";")) add(ext);
+  for (const ext of WINDOWS_EXTS) add(ext);
   return merged;
 }
 
@@ -797,22 +829,24 @@ const isNodeModulesBinShim = (file) => /node_modules[\\/]\.bin[\\/][^\\/]+\.cmd$
  * cmd quoting with `windowsVerbatimArguments`, never Node's lossy `shell: true`.
  */
 export function spawnBinary(bin, args = [], options = {}) {
+  const spawnOptions =
+    process.platform === "win32" && options.windowsHide === undefined ? { ...options, windowsHide: true } : options;
   if (process.platform === "win32") {
     if (/\.ps1$/i.test(bin)) {
       const shell = resolveBinary("pwsh") || "powershell.exe";
-      return spawn(shell, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", bin, ...args], options);
+      return spawn(shell, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", bin, ...args], spawnOptions);
     }
     if (needsCmdShim(bin)) {
       const content = readCmdShim(bin);
       const nodeTarget = resolveNodeCmdShimTarget(bin, content);
-      if (nodeTarget) return spawn(pipiNodeExecutable(), [nodeTarget, ...args], options);
+      if (nodeTarget) return spawn(pipiNodeExecutable(), [nodeTarget, ...args], spawnOptions);
       const plan = windowsCmdSpawnPlan(bin, args, {
         doubleEscapeMetaChars: isNodeModulesBinShim(bin) || batchReinsertsArguments(content),
       });
-      return spawn(plan.file, plan.args, { ...options, windowsVerbatimArguments: true });
+      return spawn(plan.file, plan.args, { ...spawnOptions, windowsVerbatimArguments: true });
     }
   }
-  return spawn(bin, args, options);
+  return spawn(bin, args, spawnOptions);
 }
 
 /**

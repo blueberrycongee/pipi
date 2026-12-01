@@ -345,14 +345,41 @@ export function preferredNodeLauncher({
 
 const SHELL_EXEC_SCRIPT = 'node="$1"; shift; exec "$node" "$@"';
 
+const BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/** UTF-16LE base64, the encoding PowerShell's `-EncodedCommand` expects. */
+export function utf16LeBase64(text: string): string {
+  const bytes: number[] = [];
+  for (let index = 0; index < text.length; index++) {
+    const code = text.charCodeAt(index);
+    bytes.push(code & 0xff, code >> 8);
+  }
+  let output = "";
+  for (let index = 0; index < bytes.length; index += 3) {
+    const a = bytes[index];
+    const b = index + 1 < bytes.length ? bytes[index + 1] : undefined;
+    const c = index + 2 < bytes.length ? bytes[index + 2] : undefined;
+    output += BASE64[a >> 2];
+    output += BASE64[((a & 3) << 4) | ((b ?? 0) >> 4)];
+    output += b === undefined ? "=" : BASE64[((b & 15) << 2) | ((c ?? 0) >> 6)];
+    output += c === undefined ? "=" : BASE64[c & 63];
+  }
+  return output;
+}
+
+const powerShellLiteral = (value: string) => `'${value.replace(/'/g, "''")}'`;
+
 /**
- * `cmd /d /s /c` argv for a discovered absolute executable path. The outer quotes are
- * stripped by `/s`; each argument is quoted, with inner `"` doubled so Node's argv
- * parser reads them back as literal quotes (the JSON payload contains quotes).
+ * argv for launching an absolute executable through PowerShell. The whole
+ * command is UTF-16LE base64, so spaces, quotes, dollar signs and JSON payloads
+ * survive exactly — unlike a nested `cmd /s /c` command line, whose second
+ * parse can rewrite them.
  */
-function windowsCmdArgv(executable: string, args: string[]): string[] {
-  const quote = (value: string) => `"${value.replace(/"/g, '""')}"`;
-  return ["/d", "/s", "/c", `"${[executable, ...args].map(quote).join(" ")}"`];
+export function windowsPowerShellArgv(executable: string, args: string[]): string[] {
+  const invocation = [executable, ...args].map(powerShellLiteral).join(" ");
+  const script = `& ${invocation}
+exit $LASTEXITCODE`;
+  return ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", utf16LeBase64(script)];
 }
 
 /** Why the sidecar could not start, in words for the person at the screen. */
@@ -440,19 +467,19 @@ async function readRuntimeMetadata(dir: string): Promise<RuntimeMetadata | undef
   }
 }
 
-async function executableFile(file: string): Promise<boolean> {
+async function executableFile(file: string, windows = isWindows): Promise<boolean> {
   const stat = await fs.stat(file).catch(() => undefined);
   if (!stat?.isFile()) return false;
   // Windows has no executable mode bit; POSIX keeps the official binary's 0755 mode.
-  return isWindows || (stat.mode & 0o111) !== 0;
+  return windows || (stat.mode & 0o111) !== 0;
 }
 
-async function validRuntimeTree(dir: string, target: string): Promise<RuntimeTree | undefined> {
+export async function validRuntimeTree(dir: string, target: string, { windows = isWindows }: { windows?: boolean } = {}): Promise<RuntimeTree | undefined> {
   const metadata = await readRuntimeMetadata(dir);
   if (!metadata || metadata.target !== target) return undefined;
-  const file = metadata.file || (isWindows ? "node.exe" : "node");
+  const file = metadata.file || (windows ? "node.exe" : "node");
   const binary = joinPath(dir, file);
-  if (!(await executableFile(binary))) return undefined;
+  if (!(await executableFile(binary, windows))) return undefined;
   if (typeof metadata.size === "number" && metadata.size > 0) {
     const stat = await fs.stat(binary).catch(() => undefined);
     if (stat?.size !== metadata.size) return undefined;
@@ -460,12 +487,21 @@ async function validRuntimeTree(dir: string, target: string): Promise<RuntimeTre
   return { dir, binary, metadataFile: joinPath(dir, "node-runtime.json"), metadata };
 }
 
+/**
+ * Layouts that can hold the private runtime, in precedence order. In a packaged
+ * app `dir` is already nsh's resource directory (`<install>/nsh` or
+ * `Contents/Resources/nsh`), so the installer runtime is its direct `runtime/`
+ * child; development checkouts stage it under `.node-runtime/`.
+ */
+export function stagedRuntimeCandidates(dir: string, target: string): string[] {
+  return [joinPath(dir, "runtime"), joinPath(joinPath(dir, ".node-runtime"), target)];
+}
+
 /** The runtime shipped in this full app/development checkout, absent inside `.nshpkg` OTA payloads. */
 async function stagedRuntimeTree(target: string): Promise<RuntimeTree | undefined> {
   const dir = appDir();
   if (!dir) return undefined;
-  const candidates = [joinPath(dir, "runtime"), joinPath(joinPath(dir, ".node-runtime"), target)];
-  for (const candidate of candidates) {
+  for (const candidate of stagedRuntimeCandidates(dir, target)) {
     const tree = await validRuntimeTree(candidate, target);
     if (tree) return tree;
   }
@@ -755,10 +791,10 @@ function spawnWithLauncher(
   }
   // Only bare executable names are granted on every platform (absolute paths are
   // platform-specific), so a discovered absolute node path goes through the host
-  // shell — `sh -c exec` on POSIX, `cmd /c` on Windows — the same way it does on
-  // macOS today.
+  // shell — `sh -c exec` on POSIX, encoded PowerShell on Windows — the same
+  // way it does on macOS today.
   if (isWindows) {
-    return process.spawn("cmd", windowsCmdArgv(launcher.path, args), options);
+    return process.spawn("powershell", windowsPowerShellArgv(launcher.path, args), options);
   }
   return process.spawn("sh", ["-c", SHELL_EXEC_SCRIPT, "sh", launcher.path, ...args], options);
 }
@@ -772,7 +808,7 @@ function runWithLauncher(
     return process.run(launcher.command, args, options);
   }
   if (isWindows) {
-    return process.run("cmd", windowsCmdArgv(launcher.path, args), options);
+    return process.run("powershell", windowsPowerShellArgv(launcher.path, args), options);
   }
   return process.run("sh", ["-c", SHELL_EXEC_SCRIPT, "sh", launcher.path, ...args], options);
 }

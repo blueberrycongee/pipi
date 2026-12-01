@@ -13,6 +13,9 @@ import {
   preferredNodeLauncher,
   runtimeLeafName,
   runtimeTargetForPlatform,
+  stagedRuntimeCandidates,
+  validRuntimeTree,
+  windowsPowerShellArgv,
   sidecarMaterialKey,
   startError,
 } from "./sidecar";
@@ -146,6 +149,50 @@ test("embedded Node runtime target and versioned data-directory leaf names are s
   expect(runtimeTargetForPlatform("linux", "aarch64")).toBe(undefined);
   expect(runtimeLeafName({ version: "22.23.5", target: "darwin-arm64" })).toBe("node-v22.23.5-darwin-arm64");
   expect(runtimeLeafName({ version: "v22.23.5", target: "win-x64" })).toBe("node-v22.23.5-win-x64");
+});
+
+
+test("Windows full-install runtime layout is found exactly where the installer places it", async () => {
+  const dataDir = tmpdir("windows-install");
+  try {
+    const resourceDir = `${dataDir}/Program Files/pipi/nsh`;
+    const runtime = `${resourceDir}/runtime`;
+    await fs.mkdir(runtime, { recursive: true });
+    // Freshly written files on POSIX have no executable bit, just as a Windows
+    // node.exe carries no POSIX mode; accepting it is explicitly Windows-only.
+    const binary = `${runtime}/node.exe`;
+    await fs.writeFile(binary, "not a real windows binary");
+    const size = (await fs.stat(binary)).size;
+    await fs.writeFile(
+      `${runtime}/node-runtime.json`,
+      JSON.stringify({ version: "22.23.5", target: "win-x64", file: "node.exe", size }),
+    );
+
+    expect(stagedRuntimeCandidates(resourceDir, "win-x64")[0]).toBe(`${resourceDir}/runtime`);
+    const tree = await validRuntimeTree(runtime, "win-x64", { windows: true });
+    expect(tree?.binary).toBe(binary);
+    expect(await validRuntimeTree(runtime, "win-x64", { windows: false })).toBe(undefined);
+  } finally {
+    await removeTree(dataDir);
+  }
+});
+
+test("Windows runtime candidate spellings keep installer backslashes usable", () => {
+  const candidates = stagedRuntimeCandidates(String.raw`C:\Program Files\pipi\nsh`, "win-x64");
+  expect(candidates[0]).toBe(String.raw`C:\Program Files\pipi\nsh/runtime`);
+  expect(candidates[0].replaceAll("/", "\\")).toBe(String.raw`C:\Program Files\pipi\nsh\runtime`);
+});
+
+
+
+
+test("the Windows absolute-node launcher is encoded PowerShell, not nested cmd quoting", () => {
+  const executable = String.raw`C:\Program Files\pipi\runtime\node.exe`;
+  const argv = windowsPowerShellArgv(executable, ["-e", 'console.log("a b")', String.raw`C:\Users\Jane O'Neil\x`]);
+  expect(argv.slice(0, 5)).toEqual(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand"]);
+  expect(argv[5]).toBe(
+    "JgAgACcAQwA6AFwAUAByAG8AZwByAGEAbQAgAEYAaQBsAGUAcwBcAHAAaQBwAGkAXAByAHUAbgB0AGkAbQBlAFwAbgBvAGQAZQAuAGUAeABlACcAIAAnAC0AZQAnACAAJwBjAG8AbgBzAG8AbABlAC4AbABvAGcAKAAiAGEAIABiACIAKQAnACAAJwBDADoAXABVAHMAZQByAHMAXABKAGEAbgBlACAATwAnACcATgBlAGkAbABcAHgAJwAKAGUAeABpAHQAIAAkAEwAQQBTAFQARQBYAEkAVABDAE8ARABFAA==",
+  );
 });
 
 test("the embedded runtime launcher outranks a remembered user/system Node", () => {

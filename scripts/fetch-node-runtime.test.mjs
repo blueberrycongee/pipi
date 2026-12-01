@@ -14,7 +14,7 @@ import {
   sha256Hex,
   verifySha256,
 } from "./fetch-node-runtime.mjs";
-import { archiveRuntimeEntry, installNodeRuntime, packageRootForResourceDir } from "./install-node-runtime.mjs";
+import { archiveRuntimeEntry, innoCompilerArgs, installNodeRuntime, packageRootForResourceDir, rebuildWindowsInstaller } from "./install-node-runtime.mjs";
 
 test("Node 22 LTS runtime version is pinned and normalized", () => {
   assert.equal(NODE_LTS_VERSION, "22.23.5");
@@ -66,6 +66,36 @@ test("package resource/archive layout names the embedded runtime without changin
   );
   assert.equal(archiveRuntimeEntry({ target: "win-x64", packageRoot: "C:/out/pipi" }), "pipi/nsh/runtime/node.exe");
   assert.equal(archiveRuntimeEntry({ target: "linux-x64", packageRoot: "/out/pipi" }), "pipi/nsh/runtime/node");
+});
+
+
+test("Windows installer rebuild forces ISCC output into an empty directory and replaces the stale setup", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-inno-rebuild-test-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const setup = path.join(tmp, "pipi-setup.exe");
+  const script = path.join(tmp, "pipi.iss");
+  fs.writeFileSync(setup, "stale pre-injection installer");
+  fs.writeFileSync(script, "[Setup]\nAppName=pipi\n");
+
+  const calls = [];
+  const rebuilt = rebuildWindowsInstaller({
+    outDir: tmp,
+    appName: "pipi",
+    compile(compiler, args) {
+      calls.push([compiler, args]);
+      const outputDir = args[0].slice("--output-dir=".length);
+      assert.notEqual(path.basename(outputDir), "Output");
+      assert.ok(outputDir.startsWith(tmp), "forced output stays in the package output directory");
+      assert.equal(args[1], script);
+      fs.writeFileSync(path.join(outputDir, "pipi-setup.exe"), "installer rebuilt after embedding node.exe");
+    },
+  });
+
+  assert.equal(rebuilt, setup);
+  assert.equal(fs.readFileSync(setup, "utf8"), "installer rebuilt after embedding node.exe");
+  assert.equal(calls.length, 1);
+  assert.match(calls[0][1][0], /^--output-dir=/);
+  assert.deepEqual(innoCompilerArgs("/out/dir", "/out/dir/pipi.iss"), ["--output-dir=/out/dir", "/out/dir/pipi.iss"]);
 });
 
 test("installNodeRuntime embeds the staged binary and rebuilds/verifies simple and update archives", (t) => {

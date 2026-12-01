@@ -86,8 +86,18 @@ function innoCompilerCandidates() {
   ].filter(Boolean);
 }
 
-/** Rebuilds a setup executable nsh compiled before the runtime was injected. */
-export function rebuildWindowsInstaller({ outDir, appName, log = () => {} }) {
+/** ISCC argv that forces its output into `outputDir`, never the script's default `Output/` subdirectory. */
+export function innoCompilerArgs(outputDir, script) {
+  return [`--output-dir=${outputDir}`, script];
+}
+
+/**
+ * Rebuilds a setup executable nsh compiled before the runtime was injected.
+ * Inno Setup otherwise writes `<script-dir>/Output/pipi-setup.exe`, leaving the
+ * pre-injection installer in place — exactly the stale artifact release used to
+ * publish. Compile into an empty directory and copy only a file proven to be new.
+ */
+export function rebuildWindowsInstaller({ outDir, appName, log = () => {}, compile = run }) {
   const setup = path.join(outDir, `${appName}-setup.exe`);
   const script = path.join(outDir, `${appName}.iss`);
   if (!fs.existsSync(setup)) return undefined;
@@ -95,13 +105,18 @@ export function rebuildWindowsInstaller({ outDir, appName, log = () => {} }) {
   const errors = [];
   for (const compiler of innoCompilerCandidates()) {
     if (compiler.includes("\\") && !fs.existsSync(compiler)) continue;
+    const outputDir = fs.mkdtempSync(path.join(outDir, ".iscc-output-"));
     try {
-      run(compiler, [script], { stdio: ["ignore", "pipe", "inherit"] });
-      if (!fs.existsSync(setup)) throw new Error(`ISCC did not rebuild ${setup}`);
+      compile(compiler, innoCompilerArgs(outputDir, script), { stdio: ["ignore", "pipe", "inherit"] });
+      const built = path.join(outputDir, path.basename(setup));
+      if (!fs.existsSync(built)) throw new Error(`ISCC did not write ${built}`);
+      fs.copyFileSync(built, setup);
       log(`rebuilt ${setup} with the embedded Node runtime`);
       return setup;
     } catch (error) {
       errors.push(`${compiler}: ${error?.message || error}`);
+    } finally {
+      fs.rmSync(outputDir, { recursive: true, force: true });
     }
   }
   throw new Error(`${setup} was built before embedding Node, but Inno Setup 6 ISCC.exe could not rebuild it\n${errors.join("\n")}`);

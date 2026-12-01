@@ -90,6 +90,7 @@ function spawnDaemon(home) {
     detached: true,
     stdio: "ignore",
     env: process.env,
+    windowsHide: true,
   });
   child.unref();
 }

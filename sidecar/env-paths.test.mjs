@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  environmentVariable,
   escapeWindowsCmdArgument,
   escapeWindowsCmdCommand,
   killProcessTree,
@@ -13,7 +14,9 @@ import {
   parseWindowsRegistryPath,
   posixShellForCommand,
   resolveNodeCmdShimTarget,
+  setEnvironmentPath,
   windowsCmdSpawnPlan,
+  windowsExtensions,
   windowsPathEntries,
   windowsPathExtras,
   windowsVersionedDirs,
@@ -178,6 +181,24 @@ test("KDE kioslaverc manual proxy settings parse, including the legacy space bef
     },
   );
   assert.deepEqual(parseKdeProxyConfig("[Proxy Settings]\nProxyType=0\nhttpProxy=http://proxy.local 8080\n"), {});
+});
+
+
+test("Windows environment lookup and PATH writes are case-insensitive with one surviving spelling", () => {
+  const env = { Path: String.raw`C:\Windows\System32;C:\Users\Jane\AppData\Roaming\npm`, PATHEXT: ".COM;.EXE;.CMD" };
+  assert.equal(environmentVariable(env, "PATH"), env.Path);
+  assert.equal(environmentVariable(env, "pathext"), ".COM;.EXE;.CMD");
+
+  setEnvironmentPath(env, String.raw`C:\Windows\System32;C:\Program Files\nodejs`, true);
+  assert.equal(env.Path, undefined);
+  assert.equal(env.PATH, String.raw`C:\Windows\System32;C:\Program Files\nodejs`);
+  assert.equal(Object.keys(env).filter((key) => key.toUpperCase() === "PATH").length, 1);
+});
+
+test("Windows executable lookup honors PATHEXT order and casing before built-in fallbacks", () => {
+  assert.deepEqual(windowsExtensions({ PATHEXT: ".CMD;.EXE;.BAT" }), ["", ".cmd", ".exe", ".bat", ".ps1"]);
+  assert.deepEqual(windowsExtensions({ pathext: ".EXE;.cmd" }), ["", ".exe", ".cmd", ".bat", ".ps1"]);
+  assert.deepEqual(windowsExtensions({}), ["", ".exe", ".cmd", ".bat", ".ps1"]);
 });
 
 test("Windows registry Path output parses and expands machine and user entries", () => {

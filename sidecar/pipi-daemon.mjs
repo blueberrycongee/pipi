@@ -1417,6 +1417,7 @@ async function startProcess(session) {
         cwd: spec.cwd,
         env,
         stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
         // One process group per agent: Stop reaches the CLI's own children too,
         // not just the front process holding our stdio pipes.
         detached: process.platform !== "win32",
@@ -1566,7 +1567,9 @@ function signalProcessTree(proc, signal) {
 function killProcessTreeHard(proc) {
   if (process.platform === "win32" && proc?.pid) {
     try {
-      const taskkill = spawn("taskkill", ["/pid", String(proc.pid), "/T", "/F"], { stdio: "ignore" });
+      const systemRoot = process.env.SystemRoot || process.env.SYSTEMROOT || process.env.windir;
+      const taskkillCommand = systemRoot ? path.win32.join(systemRoot, "System32", "taskkill.exe") : "taskkill.exe";
+      const taskkill = spawn(taskkillCommand, ["/pid", String(proc.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
       taskkill.on("error", () => {});
       taskkill.unref();
     } catch {}
