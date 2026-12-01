@@ -674,11 +674,13 @@ const WINDOWS_EXTS = [".exe", ".cmd", ".bat", ".ps1"];
 
 /**
  * Extension candidates in the order the machine's PATHEXT asks for them, with
- * the common executable/script forms kept as fallbacks. The empty candidate is
- * first: an explicit extensionless executable still wins when one exists.
+ * the common executable/script forms kept as fallbacks. The extensionless
+ * candidate is deliberately last: npm installs a POSIX shell shim named exactly
+ * `pi` beside `pi.cmd`, and Windows itself never resolves that extensionless
+ * shim for a bare command — picking it first makes every npm CLI unstartable.
  */
 export function windowsExtensions(env = process.env) {
-  const merged = [""];
+  const merged = [];
   const add = (ext) => {
     const lower = `${ext}`.trim().toLowerCase();
     if (!lower) return;
@@ -687,6 +689,7 @@ export function windowsExtensions(env = process.env) {
   };
   for (const ext of (environmentVariable(env, "PATHEXT") || "").split(";")) add(ext);
   for (const ext of WINDOWS_EXTS) add(ext);
+  merged.push("");
   return merged;
 }
 

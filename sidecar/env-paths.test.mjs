@@ -196,9 +196,15 @@ test("Windows environment lookup and PATH writes are case-insensitive with one s
 });
 
 test("Windows executable lookup honors PATHEXT order and casing before built-in fallbacks", () => {
-  assert.deepEqual(windowsExtensions({ PATHEXT: ".CMD;.EXE;.BAT" }), ["", ".cmd", ".exe", ".bat", ".ps1"]);
-  assert.deepEqual(windowsExtensions({ pathext: ".EXE;.cmd" }), ["", ".exe", ".cmd", ".bat", ".ps1"]);
-  assert.deepEqual(windowsExtensions({}), ["", ".exe", ".cmd", ".bat", ".ps1"]);
+  assert.deepEqual(windowsExtensions({ PATHEXT: ".CMD;.EXE;.BAT" }), [".cmd", ".exe", ".bat", ".ps1", ""]);
+  assert.deepEqual(windowsExtensions({ pathext: ".EXE;.cmd" }), [".exe", ".cmd", ".bat", ".ps1", ""]);
+  assert.deepEqual(windowsExtensions({}), [".exe", ".cmd", ".bat", ".ps1", ""]);
+});
+
+test("Windows bare npm CLI names resolve their cmd shim before npm's extensionless POSIX shim", () => {
+  const extensions = windowsExtensions({ PATHEXT: ".COM;.EXE;.BAT;.CMD" });
+  assert.ok(extensions.indexOf(".cmd") !== -1, "cmd shims are candidates");
+  assert.ok(extensions.indexOf(".cmd") < extensions.indexOf(""), "pi.cmd wins over npm's extensionless pi shell script");
 });
 
 test("Windows registry Path output parses and expands machine and user entries", () => {
