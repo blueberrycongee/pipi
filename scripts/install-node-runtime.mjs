@@ -86,9 +86,14 @@ function innoCompilerCandidates() {
   ].filter(Boolean);
 }
 
-/** ISCC argv that forces its output into `outputDir`, never the script's default `Output/` subdirectory. */
+/**
+ * ISCC argv that forces its output into `outputDir`, never the script's default
+ * `Output/` subdirectory. Use the short `/O<path>` form: GitHub's Inno Setup 6
+ * accepts it across the versions in the runner images, while older ISCC 6 builds
+ * reject the newer `--output-dir=` spelling as an unknown option.
+ */
 export function innoCompilerArgs(outputDir, script) {
-  return [`--output-dir=${outputDir}`, script];
+  return [`/O${outputDir}`, script];
 }
 
 /**

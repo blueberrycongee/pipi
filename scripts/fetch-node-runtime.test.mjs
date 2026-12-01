@@ -83,7 +83,7 @@ test("Windows installer rebuild forces ISCC output into an empty directory and r
     appName: "pipi",
     compile(compiler, args) {
       calls.push([compiler, args]);
-      const outputDir = args[0].slice("--output-dir=".length);
+      const outputDir = args[0].slice("/O".length);
       assert.notEqual(path.basename(outputDir), "Output");
       assert.ok(outputDir.startsWith(tmp), "forced output stays in the package output directory");
       assert.equal(args[1], script);
@@ -94,8 +94,8 @@ test("Windows installer rebuild forces ISCC output into an empty directory and r
   assert.equal(rebuilt, setup);
   assert.equal(fs.readFileSync(setup, "utf8"), "installer rebuilt after embedding node.exe");
   assert.equal(calls.length, 1);
-  assert.match(calls[0][1][0], /^--output-dir=/);
-  assert.deepEqual(innoCompilerArgs("/out/dir", "/out/dir/pipi.iss"), ["--output-dir=/out/dir", "/out/dir/pipi.iss"]);
+  assert.match(calls[0][1][0], /^\/O/);
+  assert.deepEqual(innoCompilerArgs("/out/dir", "/out/dir/pipi.iss"), ["/O/out/dir", "/out/dir/pipi.iss"]);
 });
 
 test("installNodeRuntime embeds the staged binary and rebuilds/verifies simple and update archives", (t) => {
