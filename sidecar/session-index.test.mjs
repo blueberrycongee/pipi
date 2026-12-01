@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { scanSessionFile, titleWords } from "./session-index.mjs";
+import { indexEntry, loadIndex, scanSessionFile, titleWords } from "./session-index.mjs";
 
 const writePiSession = (firstText) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-session-index-"));
@@ -94,4 +94,220 @@ test("persona-wrapped quote replies index by their visible reply words", async (
 test("an ordinary first message is unchanged", async () => {
   const entry = await scanPi("Please refactor the sidebar");
   assert.equal(entry.firstMessage, "Please refactor the sidebar");
+});
+
+const bumpMtime = (file, extra = 25) => {
+  const stat = fs.statSync(file);
+  fs.utimesSync(file, stat.atime, new Date(stat.mtimeMs + extra));
+};
+
+const writeLines = (file, rows) => {
+  fs.writeFileSync(file, `${rows.map((row) => (typeof row === "string" ? row : JSON.stringify(row))).join("\n")}\n`);
+};
+
+const appendLines = (file, rows, trailingNewline = true) => {
+  fs.appendFileSync(file, rows.map((row) => (typeof row === "string" ? row : JSON.stringify(row))).join("\n") + (trailingNewline ? "\n" : ""));
+  bumpMtime(file);
+};
+
+const piFixture = (file) => {
+  writeLines(file, [
+    { type: "session", id: "s_incremental", timestamp: "2025-01-01T00:00:00.000Z" },
+    {
+      type: "message",
+      timestamp: "2025-01-01T00:00:01.000Z",
+      message: { role: "user", content: "initial task", timestamp: 1 },
+    },
+  ]);
+};
+
+const fullScan = async (file) => scanSessionFile(file, fs.statSync(file));
+
+test("append-only growth merges into the exact full-scan entry", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-session-index-inc-"));
+  const file = path.join(dir, "session.jsonl");
+  piFixture(file);
+  const index = { files: {}, dirty: false };
+  const first = await indexEntry(index, file);
+  assert.equal(first?.messageCount, 1);
+
+  appendLines(file, [
+    { type: "session_info", name: "Renamed incremental" },
+    {
+      type: "message",
+      timestamp: "2025-01-01T00:00:02.000Z",
+      message: {
+        role: "assistant",
+        content: [{ type: "toolCall", name: "read" }],
+        timestamp: 2,
+        provider: "anthropic",
+        model: "claude",
+        usage: {
+          input: 10,
+          output: 5,
+          cacheRead: 2,
+          cacheWrite: 1,
+          totalTokens: 18,
+          cost: { total: 0.02 },
+          models: [{ model: "claude", input: 10, output: 5, totalTokens: 15, cost: 0.02 }],
+        },
+      },
+    },
+    { type: "usage", timestamp: "2025-01-01T00:00:03.000Z", provider: "openai", model: "gpt", usage: { input: 2, output: 3, totalTokens: 5, cost: { total: 0.01 } } },
+  ]);
+
+  const merged = await indexEntry(index, file);
+  const full = await fullScan(file);
+  assert.deepEqual(merged, full);
+  assert.equal(merged?.name, "Renamed incremental");
+  assert.equal(merged?.messageCount, 2);
+  assert.equal(merged?.toolCalls, 1);
+  assert.equal(merged?.tokens.total, 23);
+  assert.equal(merged?.scannedSize, fs.statSync(file).size);
+});
+
+test("external append growth matches a full scan, including per-model usage", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-session-index-ext-"));
+  const file = path.join(dir, "external.pipi-agent.jsonl");
+  writeLines(file, [
+    { type: "pipi_external_session", version: 2, id: "external", agentId: "fake", created: 1, modified: 1, firstMessage: "external task" },
+    { type: "message", message: { role: "user", timestamp: 2, content: "external task" } },
+  ]);
+  const index = { files: {}, dirty: false };
+  await indexEntry(index, file);
+  appendLines(file, [
+    {
+      type: "message",
+      message: {
+        role: "assistant",
+        timestamp: 3,
+        content: "answer",
+        provider: "openai",
+        model: "gpt",
+        usage: { input: 4, output: 6, totalTokens: 10, cost: { total: 0.03 }, models: [{ model: "gpt", input: 4, output: 6, totalTokens: 10, cost: 0.03 }] },
+      },
+    },
+  ]);
+  const merged = await indexEntry(index, file);
+  assert.deepEqual(merged, await fullScan(file));
+  assert.equal(merged?.messageCount, 2);
+  assert.equal(merged?.tokens.total, 10);
+});
+
+test("truncation falls back to the exact full scan", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-session-index-truncate-"));
+  const file = path.join(dir, "session.jsonl");
+  piFixture(file);
+  const index = { files: {}, dirty: false };
+  await indexEntry(index, file);
+  writeLines(file, [{ type: "session", id: "s_incremental", timestamp: "2025-01-01T00:00:00.000Z" }]);
+  bumpMtime(file);
+  const rescanned = await indexEntry(index, file);
+  assert.deepEqual(rescanned, await fullScan(file));
+  assert.equal(rescanned?.messageCount, 0);
+});
+
+test("a rewritten header falls back instead of merging onto another session", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-session-index-rewrite-"));
+  const file = path.join(dir, "session.jsonl");
+  piFixture(file);
+  const index = { files: {}, dirty: false };
+  await indexEntry(index, file);
+  writeLines(file, [
+    { type: "session", id: "s_rewritten", timestamp: "2025-01-01T00:00:00.000Z" },
+    { type: "message", timestamp: "2025-01-01T00:00:01.000Z", message: { role: "user", content: "rewritten task", timestamp: 1 } },
+    { type: "message", timestamp: "2025-01-01T00:00:02.000Z", message: { role: "assistant", content: "answer", timestamp: 2 } },
+  ]);
+  bumpMtime(file);
+  const rescanned = await indexEntry(index, file);
+  assert.deepEqual(rescanned, await fullScan(file));
+  assert.equal(rescanned?.id, "s_rewritten");
+  assert.equal(rescanned?.firstMessage, "rewritten task");
+});
+
+test("a bad appended JSONL line is safe and external line counts stay exact", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-session-index-badline-"));
+  const file = path.join(dir, "external.pipi-agent.jsonl");
+  writeLines(file, [
+    { type: "pipi_external_session", version: 2, id: "external", agentId: "fake", created: 1, modified: 1, firstMessage: "external task" },
+    { type: "message", message: { role: "user", timestamp: 2, content: "external task" } },
+  ]);
+  const index = { files: {}, dirty: false };
+  await indexEntry(index, file);
+  appendLines(file, ['{"type":"message","message":', { type: "message", message: { role: "assistant", timestamp: 3, content: "answer" } }]);
+  const rescanned = await indexEntry(index, file);
+  assert.deepEqual(rescanned, await fullScan(file));
+  assert.equal(rescanned?.messageCount, 3);
+});
+
+test("cache entries without scanner metadata fall back to a full scan", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-session-index-legacy-"));
+  const file = path.join(dir, "session.jsonl");
+  piFixture(file);
+  const index = { files: {}, dirty: false };
+  await indexEntry(index, file);
+  for (const key of ["scanFormat", "scannedSize", "scanLineEnd", "headerBytes", "headerHash", "scanModified", "scanUsageUnread", "scanVolatileModified"]) {
+    delete index.files[file][key];
+  }
+  appendLines(file, [{ type: "message", timestamp: "2025-01-01T00:00:02.000Z", message: { role: "assistant", content: "answer", timestamp: 2 } }]);
+  const rescanned = await indexEntry(index, file);
+  assert.deepEqual(rescanned, await fullScan(file));
+  assert.equal(rescanned?.messageCount, 2);
+});
+
+test("an unterminated appended line falls back and remains exact", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-session-index-partial-"));
+  const file = path.join(dir, "session.jsonl");
+  piFixture(file);
+  const index = { files: {}, dirty: false };
+  await indexEntry(index, file);
+  appendLines(file, ['{"type":"message","timestamp":"2025-01-01T00:00:02.000Z"'], false);
+  const rescanned = await indexEntry(index, file);
+  assert.deepEqual(rescanned, await fullScan(file));
+  assert.equal(rescanned?.scanLineEnd, false);
+});
+
+test("concurrent incremental index reads are stable", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-session-index-concurrent-"));
+  const file = path.join(dir, "session.jsonl");
+  piFixture(file);
+  const index = { files: {}, dirty: false };
+  await indexEntry(index, file);
+  appendLines(file, [{ type: "message", timestamp: "2025-01-01T00:00:02.000Z", message: { role: "assistant", content: "answer", timestamp: 2 } }]);
+  const [a, b, c] = await Promise.all([indexEntry(index, file), indexEntry(index, file), indexEntry(index, file)]);
+  const full = await fullScan(file);
+  assert.deepEqual(a, full);
+  assert.deepEqual(b, full);
+  assert.deepEqual(c, full);
+});
+
+test("an old on-disk index version is rejected wholesale", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-session-index-version-"));
+  const agentDir = path.join(dir, "agent");
+  fs.mkdirSync(agentDir, { recursive: true });
+  fs.writeFileSync(path.join(agentDir, "pipi-session-index.json"), JSON.stringify({ version: 2, files: { stale: { size: 1 } } }));
+  const before = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  try {
+    assert.deepEqual((await loadIndex()).files, {});
+  } finally {
+    if (before === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = before;
+  }
+});
+
+test("legacy external usage stays ignored across an incremental append", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-session-index-legacy-usage-"));
+  const file = path.join(dir, "external.pipi-agent.jsonl");
+  writeLines(file, [
+    { type: "pipi_external_session", version: 1, id: "external", agentId: "fake", created: 1, modified: 1, firstMessage: "external task" },
+    { type: "message", message: { role: "assistant", timestamp: 2, content: "old total", usage: { input: 10, output: 10, totalTokens: 20, cost: { total: 1 } } } },
+  ]);
+  const index = { files: {}, dirty: false };
+  await indexEntry(index, file);
+  appendLines(file, [{ type: "usage", timestamp: 3, usage: { input: 5, output: 5, totalTokens: 10, cost: { total: 0.5 } } }]);
+  const rescanned = await indexEntry(index, file);
+  assert.deepEqual(rescanned, await fullScan(file));
+  assert.equal(rescanned?.tokens.total, 0);
+  assert.equal(rescanned?.cost, 0);
 });

@@ -333,7 +333,7 @@ function shortFileTarget(rawPath: string): string {
 }
 
 /** Extracts `+added / -removed` line counts from a tool's unified diff or old/new text arguments. */
-export function extractDiffStats(row: ToolRow): DiffStats | undefined {
+function computeDiffStats(row: ToolRow): DiffStats | undefined {
   const details = row.details as { diff?: unknown; added?: unknown; removed?: unknown } | undefined;
   if (typeof details?.added === "number" && typeof details?.removed === "number") {
     if (details.added > 0 || details.removed > 0) return { added: details.added, removed: details.removed };
@@ -356,6 +356,16 @@ export function extractDiffStats(row: ToolRow): DiffStats | undefined {
     if (oldLines > 0 || newLines > 0) return { added: newLines, removed: oldLines };
   }
   return undefined;
+}
+
+const diffStatsCache = new WeakMap<ToolRow, DiffStats | undefined>();
+
+/** Extracts `+added / -removed` line counts from a tool's unified diff or old/new text arguments. */
+export function extractDiffStats(row: ToolRow): DiffStats | undefined {
+  if (diffStatsCache.has(row)) return diffStatsCache.get(row);
+  const value = computeDiffStats(row);
+  diffStatsCache.set(row, value);
+  return value;
 }
 
 function sumDiffStats(tools: readonly ToolRow[]): DiffStats | undefined {
@@ -949,6 +959,24 @@ type TurnRow = Extract<Row, { kind: "thinking" | "text" | "media" | "persona-car
 
 const isTurnRow = (row: Row): row is TurnRow => row.kind === "thinking" || row.kind === "tool" || row.kind === "text" || row.kind === "media" || row.kind === "persona-card";
 
+type MediaSurfaceSource = "direct" | "tool" | "auto";
+type PersonaCardSurfaceSource = "direct" | "tool";
+
+interface MediaSurfaceCandidate {
+  row: MediaDisplayRow;
+  source: MediaSurfaceSource;
+}
+
+interface PersonaCardSurfaceCandidate {
+  row: PersonaCardDisplayRow;
+  source: PersonaCardSurfaceSource;
+}
+
+type PersonaTimelineItem =
+  | { kind: "text"; row: DisplayTextRow }
+  | { kind: "media"; candidate: MediaSurfaceCandidate }
+  | { kind: "persona-card"; candidate: PersonaCardSurfaceCandidate };
+
 function activityOf(steps: ProcessStep[]): ActivityRow {
   const tools = steps.filter((step): step is ToolRow => step.kind === "tool");
   let durationMs: number | undefined;
@@ -1065,6 +1093,7 @@ export function buildDisplayRows(
   /** Filled with the turn each shown process row belongs to, by row id, when given. */
   processOf?: Map<string, string>,
   context?: { cwd?: string; home?: string; persona?: boolean; lang?: Lang },
+  projection?: { initialHushed?: boolean; skipPostprocess?: boolean },
 ): DisplayRow[] {
   const persona = context?.persona === true;
   const lang: Lang = context?.lang ?? "en";
@@ -1087,7 +1116,7 @@ export function buildDisplayRows(
     }
   }
   /** The reader folded the work the next turn carries on. */
-  let hushed = false;
+  let hushed = projection?.initialHushed === true;
   let i = 0;
   while (i < rows.length) {
     const row = rows[i];
@@ -1100,11 +1129,9 @@ export function buildDisplayRows(
     const first = row;
     const process: DisplayRow[] = [];
     const answer: DisplayTextRow[] = [];
-    const directMedia: MediaDisplayRow[] = [];
-    const toolPresentedMedia: MediaDisplayRow[] = [];
-    const autoMedia: MediaDisplayRow[] = [];
-    const directPersonaCards: PersonaCardDisplayRow[] = [];
-    const toolPersonaCards: PersonaCardDisplayRow[] = [];
+    const mediaCandidates: MediaSurfaceCandidate[] = [];
+    const personaCardCandidates: PersonaCardSurfaceCandidate[] = [];
+    const personaTimeline: PersonaTimelineItem[] = [];
     const turnTools: ToolRow[] = [];
     const turnSteps: ProcessStep[] = [];
     let steps: ProcessStep[] = [];
@@ -1132,12 +1159,18 @@ export function buildDisplayRows(
       }
       if (cur.kind === "media") {
         if (cur.items.length > 0) {
-          directMedia.push({ kind: "media", id: cur.id, ...(cur.title ? { title: cur.title } : {}), items: cur.items });
+          const mediaRow: MediaDisplayRow = { kind: "media", id: cur.id, ...(cur.title ? { title: cur.title } : {}), items: cur.items };
+          const candidate: MediaSurfaceCandidate = { row: mediaRow, source: "direct" };
+          mediaCandidates.push(candidate);
+          personaTimeline.push({ kind: "media", candidate });
         }
         continue;
       }
       if (cur.kind === "persona-card") {
-        directPersonaCards.push({ kind: "persona-card", id: cur.id, card: cur.card });
+        const cardRow: PersonaCardDisplayRow = { kind: "persona-card", id: cur.id, card: cur.card };
+        const candidate: PersonaCardSurfaceCandidate = { row: cardRow, source: "direct" };
+        personaCardCandidates.push(candidate);
+        personaTimeline.push({ kind: "persona-card", candidate });
         continue;
       }
       if (cur.kind === "tool" || cur.kind === "thinking") {
@@ -1148,19 +1181,30 @@ export function buildDisplayRows(
           if (cur.background && isToolActive(cur.status)) backgroundStep = cur;
           if (cur.status === "done") {
             const personaCard = extractCreatedPersona(cur);
-            if (personaCard) toolPersonaCards.push({ kind: "persona-card", id: `persona:${cur.id}`, card: personaCard });
+            if (personaCard) {
+              const cardRow: PersonaCardDisplayRow = { kind: "persona-card", id: `persona:${cur.id}`, card: personaCard };
+              const candidate: PersonaCardSurfaceCandidate = { row: cardRow, source: "tool" };
+              personaCardCandidates.push(candidate);
+              personaTimeline.push({ kind: "persona-card", candidate });
+            }
             const presented = cachedPresentedMedia(cur, context?.cwd, context?.home);
             if (presented && presented.items.length > 0) {
-              toolPresentedMedia.push({
+              const mediaRow: MediaDisplayRow = {
                 kind: "media",
                 id: `media:${cur.id}`,
                 ...(presented.title ? { title: presented.title } : {}),
                 items: presented.items,
-              });
+              };
+              const candidate: MediaSurfaceCandidate = { row: mediaRow, source: "tool" };
+              mediaCandidates.push(candidate);
+              personaTimeline.push({ kind: "media", candidate });
             } else if (classifyTool(cur.name).category !== "read" && (cur.imageBlocks?.length || cur.resources?.length)) {
               const items = cachedToolResultMedia(cur, context?.cwd, context?.home);
               if (items.length > 0) {
-                autoMedia.push({ kind: "media", id: `media:${cur.id}`, items });
+                const mediaRow: MediaDisplayRow = { kind: "media", id: `media:${cur.id}`, items };
+                const candidate: MediaSurfaceCandidate = { row: mediaRow, source: "auto" };
+                mediaCandidates.push(candidate);
+                personaTimeline.push({ kind: "media", candidate });
               }
             }
           }
@@ -1170,6 +1214,7 @@ export function buildDisplayRows(
       // Prose with nothing to read yet (a provider's placeholder) takes no row and breaks no run of steps.
       if (!cur.text.trim()) continue;
       flushSteps();
+      if (!cur.streaming) personaTimeline.push({ kind: "text", row: cur });
       if (cur.final) answer.push(cur);
       else process.push(cur);
     }
@@ -1181,36 +1226,42 @@ export function buildDisplayRows(
       for (const p of cachedMarkdownMediaPaths(ans, context?.cwd, context?.home)) answerPaths.add(p);
     }
     const seenKeys = new Set<string>();
-    const surfacedMedia: MediaDisplayRow[] = [];
+    const surfacedMedia: { candidate: MediaSurfaceCandidate; row: MediaDisplayRow }[] = [];
+    const surfacedMediaByCandidate = new Map<MediaSurfaceCandidate, MediaDisplayRow>();
     // First-class daemon side-channel `media` rows take priority over tool-echo fallbacks so rich
     // metadata (dimensions/size/exists) wins and duplicate engine echoes are cleanly deduplicated.
-    for (const group of [...directMedia, ...toolPresentedMedia]) {
-      const items = group.items.filter((item) => {
+    const prioritizedMedia = [
+      ...mediaCandidates.filter((candidate) => candidate.source === "direct"),
+      ...mediaCandidates.filter((candidate) => candidate.source === "tool"),
+      ...mediaCandidates.filter((candidate) => candidate.source === "auto"),
+    ];
+    for (const candidate of prioritizedMedia) {
+      const items = candidate.row.items.filter((item) => {
+        if (candidate.source === "auto" && item.path && answerPaths.has(item.path)) return false;
         const key = mediaItemKey(item);
         if (!key) return true;
         if (seenKeys.has(key)) return false;
         seenKeys.add(key);
         return true;
       });
-      if (items.length > 0) surfacedMedia.push({ ...group, items });
+      if (items.length === 0) continue;
+      const row: MediaDisplayRow = { ...candidate.row, items };
+      surfacedMedia.push({ candidate, row });
+      surfacedMediaByCandidate.set(candidate, row);
     }
-    for (const group of autoMedia) {
-      const items = group.items.filter((item) => {
-        if (item.path && answerPaths.has(item.path)) return false;
-        const key = mediaItemKey(item);
-        if (!key) return true;
-        if (seenKeys.has(key)) return false;
-        seenKeys.add(key);
-        return true;
-      });
-      if (items.length > 0) surfacedMedia.push({ ...group, items });
-    }
-    const surfacedPersonaCards: PersonaCardDisplayRow[] = [];
+    const surfacedPersonaCards: { candidate: PersonaCardSurfaceCandidate; row: PersonaCardDisplayRow }[] = [];
+    const surfacedPersonaCardsByCandidate = new Map<PersonaCardSurfaceCandidate, PersonaCardDisplayRow>();
     const seenPersonaEvents = new Set<string>();
-    for (const cardRow of [...directPersonaCards, ...toolPersonaCards]) {
-      if (seenPersonaEvents.has(cardRow.card.eventId)) continue;
-      seenPersonaEvents.add(cardRow.card.eventId);
-      surfacedPersonaCards.push(cardRow);
+    const prioritizedPersonaCards = [
+      ...personaCardCandidates.filter((candidate) => candidate.source === "direct"),
+      ...personaCardCandidates.filter((candidate) => candidate.source === "tool"),
+    ];
+    for (const candidate of prioritizedPersonaCards) {
+      const key = candidate.row.card.eventId || candidate.row.card.sessionId;
+      if (seenPersonaEvents.has(key)) continue;
+      seenPersonaEvents.add(key);
+      surfacedPersonaCards.push({ candidate, row: candidate.row });
+      surfacedPersonaCardsByCandidate.set(candidate, candidate.row);
     }
 
     const answered = answer.length > 0;
@@ -1229,18 +1280,26 @@ export function buildDisplayRows(
       // as an SMS bubble once the block itself is complete — never held back until
       // the whole turn ends.
       const id = `turn:${first.id}`;
+      const visibleTimeline: (DisplayTextRow | MediaDisplayRow | PersonaCardDisplayRow)[] = [];
+      for (const item of personaTimeline) {
+        if (item.kind === "text") visibleTimeline.push(item.row);
+        else if (item.kind === "media") {
+          const surfaced = surfacedMediaByCandidate.get(item.candidate);
+          if (surfaced) visibleTimeline.push(surfaced);
+        } else {
+          const surfaced = surfacedPersonaCardsByCandidate.get(item.candidate);
+          if (surfaced) visibleTimeline.push(surfaced);
+        }
+      }
+      const messages = visibleTimeline.filter((item): item is DisplayTextRow => item.kind === "text");
       const spoken = process.filter((item): item is DisplayTextRow => item.kind === "text" && !item.streaming && item.text.trim().length > 0);
       const spokenIds = new Set(spoken.map((row) => row.id));
-      let messages: DisplayTextRow[] = [
-        ...spoken.map((row) => ({ ...row, streaming: false, final: true })),
-        ...answer.filter((m) => !m.streaming && m.text.trim().length > 0),
-      ];
-      let remainingProcess = process.filter((item) => !spokenIds.has(item.id));
+      const remainingProcess = process.filter((item) => !spokenIds.has(item.id));
 
       const hasDetails = remainingProcess.length > 0;
       // A turn with nothing to say takes no row: a run cut short before a word
       // was written leaves no hollow seat behind.
-      if (messages.length === 0 && surfacedMedia.length === 0 && surfacedPersonaCards.length === 0) continue;
+      if (visibleTimeline.length === 0) continue;
 
       const summary = turnTools.length > 0 ? describeToolsSummary(turnTools, lang) : undefined;
       const turnMeta: PipTurnMeta = {
@@ -1260,14 +1319,9 @@ export function buildDisplayRows(
         return { lead, tail: false, indent: true, ...(copyText ? { fullText: copyText } : {}), meta: turnMeta };
       };
 
-      for (const msg of messages) {
-        out.push({ ...msg, streaming: false, final: true, pip: claimSlot() });
-      }
-      for (const media of surfacedMedia) {
-        out.push({ ...media, pip: claimSlot() });
-      }
-      for (const card of surfacedPersonaCards) {
-        out.push({ ...card, pip: claimSlot() });
+      for (const item of visibleTimeline) {
+        if (item.kind === "text") out.push({ ...item, streaming: false, final: true, pip: claimSlot() });
+        else out.push({ ...item, pip: claimSlot() });
       }
       // Anchor Pip's bottom-left avatar + bubble tail on the last text/media bubble of this turn.
       for (let k = out.length - 1; k >= contentStart; k--) {
@@ -1317,8 +1371,14 @@ export function buildDisplayRows(
       out.push(...process);
       if (processOf) for (const row of process) processOf.set(row.id, id);
     }
-    out.push(...answer, ...surfacedMedia, ...surfacedPersonaCards);
+    out.push(...answer, ...surfacedMedia.map((entry) => entry.row), ...surfacedPersonaCards.map((entry) => entry.row));
   }
+  if (projection?.skipPostprocess) return out;
+  return finishDisplayRows(out, persona, sessionRunning);
+}
+
+
+function finishDisplayRows(out: DisplayRow[], persona: boolean, sessionRunning: boolean): DisplayRow[] {
   // In Pip SMS mode, tag consecutive user bubbles with cluster boundaries and
   // show a quiet delivery/read receipt under the trailing user message before Pip replies.
   // Pip shows no queue: a message the engine holds is as sent as any, so the
@@ -1349,11 +1409,167 @@ export function buildDisplayRows(
   for (let i = display.length - 1; i >= 0; i--) {
     const row = display[i];
     if ((row.kind === "turn" || row.kind === "activity") && row.running) {
-      row.live = true;
+      display[i] = { ...row, live: true };
       break;
     }
   }
   return display;
+}
+
+type ProjectionUnit =
+  | { kind: "raw"; row: Row }
+  | { kind: "turn"; rows: TurnRow[]; end: number };
+
+const isAnswerTextRow = (row: TurnRow) => row.kind === "text" && row.final === true && row.text.trim().length > 0;
+
+function projectionUnits(rows: readonly Row[]): ProjectionUnit[] {
+  const units: ProjectionUnit[] = [];
+  let i = 0;
+  while (i < rows.length) {
+    if (!isTurnRow(rows[i])) {
+      units.push({ kind: "raw", row: rows[i] });
+      i++;
+      continue;
+    }
+    let answered = false;
+    const slice: TurnRow[] = [];
+    while (i < rows.length && isTurnRow(rows[i])) {
+      const cur = rows[i] as TurnRow;
+      if (slice.length > 0 && cur.turnStart && answered) break;
+      slice.push(cur);
+      if (isAnswerTextRow(cur)) answered = true;
+      i++;
+    }
+    units.push({ kind: "turn", rows: slice, end: i });
+  }
+  return units;
+}
+
+function turnTailClosed(rows: readonly TurnRow[]): boolean {
+  let closed = rows[0]?.turnMs !== undefined;
+  for (let i = 1; i < rows.length; i++) {
+    const row = rows[i];
+    if (row.turnStart) closed = row.turnMs !== undefined;
+  }
+  return closed;
+}
+
+function turnHasDetails(rows: readonly TurnRow[], persona: boolean): boolean {
+  for (const row of rows) {
+    if (row.kind === "tool" || row.kind === "thinking") {
+      if (!isUnnamedCall(row)) return true;
+      continue;
+    }
+    if (row.kind === "text" && row.text.trim() && !row.final && (!persona || row.streaming)) return true;
+  }
+  return false;
+}
+
+const boolKey = (value: boolean | undefined) => (value === true ? "1" : value === false ? "0" : "-");
+const contextKey = (context?: { cwd?: string; home?: string; persona?: boolean; lang?: Lang }) =>
+  `${context?.cwd ?? ""}\u0000${context?.home ?? ""}\u0000${context?.persona === true ? "1" : "0"}\u0000${context?.lang ?? ""}`;
+
+interface ProjectedTurn {
+  rows: DisplayRow[];
+  processEntries: [string, string][];
+}
+
+export class DisplayProjector {
+  #rowIds = new WeakMap<Row, number>();
+  #nextRowId = 1;
+  #turns = new Map<string, ProjectedTurn>();
+
+  #rowKey(row: Row): number {
+    let id = this.#rowIds.get(row);
+    if (id === undefined) {
+      id = this.#nextRowId++;
+      this.#rowIds.set(row, id);
+    }
+    return id;
+  }
+
+  project(
+    rows: readonly Row[],
+    sessionRunning = false,
+    folds: TurnFolds = {},
+    processOf?: Map<string, string>,
+    context?: { cwd?: string; home?: string; persona?: boolean; lang?: Lang },
+  ): DisplayRow[] {
+    const persona = context?.persona === true;
+    const units = projectionUnits(rows);
+    let onlyQueuedUsersFrom: boolean[] | undefined;
+    if (sessionRunning) {
+      onlyQueuedUsersFrom = new Array<boolean>(rows.length + 1);
+      let onlyQueuedUsers = true;
+      onlyQueuedUsersFrom[rows.length] = true;
+      for (let at = rows.length - 1; at >= 0; at--) {
+        const rest = rows[at];
+        onlyQueuedUsers = onlyQueuedUsers && rest.kind === "user" && Boolean(rest.queued);
+        onlyQueuedUsersFrom[at] = onlyQueuedUsers;
+      }
+    }
+
+    const out: DisplayRow[] = [];
+    const active = new Set<string>();
+    const contextPart = contextKey(context);
+    let hushed = false;
+    for (const unit of units) {
+      if (unit.kind === "raw") {
+        out.push(unit.row as DisplayRow);
+        continue;
+      }
+
+      const first = unit.rows[0];
+      const turnId = `turn:${first.id}`;
+      const answered = unit.rows.some(isAnswerTextRow);
+      const tailClosed = turnTailClosed(unit.rows);
+      const runningInput = sessionRunning && onlyQueuedUsersFrom![unit.end];
+      const running = runningInput && !answered && !tailClosed;
+      const working = running && !hushed;
+      const hasDetails = turnHasDetails(unit.rows, persona);
+      const chosen = folds.chosen?.(turnId);
+      const defaultOpen = persona || chosen !== undefined ? undefined : folds.byDefault ? folds.byDefault(turnId, working, hasDetails) : working;
+      const open = persona ? (chosen ?? false) : (chosen ?? defaultOpen ?? working);
+      const keepMounted = hasDetails && !open ? folds.keepMounted?.(turnId) : undefined;
+      const said = persona ? undefined : folds.said?.(turnId);
+      const rowPart = unit.rows.map((row) => this.#rowKey(row)).join(",");
+      const key = [
+        contextPart,
+        rowPart,
+        boolKey(runningInput),
+        boolKey(hushed),
+        boolKey(chosen),
+        boolKey(said),
+        boolKey(keepMounted),
+        boolKey(defaultOpen),
+      ].join("\u0001");
+      active.add(key);
+
+      let projected = this.#turns.get(key);
+      if (!projected) {
+        const localProcessOf = new Map<string, string>();
+        const replayFolds: TurnFolds = {
+          chosen: () => chosen,
+          said: () => said,
+          byDefault: () => defaultOpen ?? false,
+          keepMounted: () => keepMounted ?? false,
+        };
+        const built = buildDisplayRows(unit.rows, runningInput, replayFolds, localProcessOf, context, {
+          initialHushed: hushed,
+          skipPostprocess: true,
+        });
+        projected = { rows: built, processEntries: Array.from(localProcessOf.entries()) };
+        this.#turns.set(key, projected);
+      }
+      out.push(...projected.rows);
+      if (processOf) for (const [rowId, owner] of projected.processEntries) processOf.set(rowId, owner);
+
+      if (!persona) hushed = !answered && (said === undefined ? hushed : !said);
+    }
+
+    for (const key of this.#turns.keys()) if (!active.has(key)) this.#turns.delete(key);
+    return finishDisplayRows(out, persona, sessionRunning);
+  }
 }
 
 const sameList = (a: readonly unknown[], b: readonly unknown[]) => a.length === b.length && a.every((item, at) => item === b[at]);

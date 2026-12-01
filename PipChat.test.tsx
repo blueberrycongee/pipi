@@ -27,27 +27,80 @@ const launch = (storage: Record<string, string> = {}) =>
 
 const showsInChat = (app: App, text: string) => app.count(`label:Conversation >> text:${text}`) > 0;
 
-/** Pip's composer is a message bar: its engine, model and thinking stand on the identity's `…` menu. */
-const RUN_TITLES = { engine: "Engine", model: "Model", thinking: "Thinking" } as const;
+/**
+ * How the conversation runs — engine, model, thinking — now lives in one shared
+ * panel behind the identity menu's `Engine & Model…` item. Headless checks read
+ * the selected row's medium type weight rather than native submenu checkmarks.
+ */
+const RUN_PANEL = "persona-run-engine-panel";
+const ENGINE_IDS: Record<string, string> = { Pi: "pi", "Claude Code": "claude", Codex: "codex" };
+const MODEL_IDS: Record<string, string> = {
+  Default: "default",
+  "Claude Sonnet 4.5": "claude-sonnet-4-5",
+  "Claude Haiku 4.5": "claude-haiku-4-5",
+  "GPT-5.1": "gpt-5.1",
+  "DeepSeek Chat": "deepseek-chat",
+  "Claude Opus 4.6": "claude-opus-4-6",
+  "Claude Sonnet 4.6": "claude-sonnet-4-6",
+  "Claude Haiku 4.6": "claude-haiku-4-6",
+};
+const THINKING_LABELS = ["Off", "Minimal", "Low", "Medium", "High", "Max"];
+
+function pickedWeight(app: App, selector: string): boolean {
+  if (!app.count(selector)) return false;
+  return Number(app.spanStyle(selector).fontWeight ?? 0) >= 500;
+}
 
 async function openRuns(app: App) {
+  if (app.count(`id:${RUN_PANEL}`)) return;
   await app.waitFor("id:persona-actions-button");
   await app.press("id:persona-actions-button");
   await app.waitUntil(() => Boolean(app.menu()));
+  await app.chooseMenuItem("Engine & Model…");
+  await app.waitFor(`id:${RUN_PANEL}`);
 }
 
-function runValue(app: App, key: keyof typeof RUN_TITLES): string | undefined {
-  const prefix = `${RUN_TITLES[key]} > `;
-  const entry = (app.menu() ?? []).find((item) => item.label.startsWith(prefix) && item.checked);
-  return entry ? entry.label.slice(prefix.length) : undefined;
+async function closeRuns(app: App) {
+  if (!app.count(`id:${RUN_PANEL}`)) return;
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count(`id:${RUN_PANEL}`) === 0, { timeout: 1500 }).catch(() => undefined);
 }
 
-async function chooseRun(app: App, key: keyof typeof RUN_TITLES, label: string) {
+/** The value checked in the shared engine panel: selected rows use the medium weight. */
+function runValue(app: App, key: "engine" | "model" | "thinking"): string | undefined {
+  if (key === "engine") {
+    for (const [label, id] of Object.entries(ENGINE_IDS)) {
+      if (pickedWeight(app, `id:persona-run-engine-${id} >> text:${label}`)) return label;
+    }
+    return undefined;
+  }
+  if (key === "model") {
+    for (const [label, id] of Object.entries(MODEL_IDS)) {
+      if (pickedWeight(app, `id:persona-run-model-${id} >> text:${label}`)) return label;
+    }
+    return undefined;
+  }
+  for (const label of THINKING_LABELS) {
+    if (pickedWeight(app, `id:persona-run-thinking-${label.toLowerCase()} >> text:${label}`)) return label;
+  }
+  return undefined;
+}
+
+async function chooseRun(app: App, key: "engine" | "model" | "thinking", label: string) {
   await openRuns(app);
-  await app.chooseMenuItem(`${RUN_TITLES[key]} > ${label}`);
-  await openRuns(app);
+  if (key === "engine") {
+    await app.press(`id:persona-run-engine-${ENGINE_IDS[label]}`);
+    await app.waitFor("id:persona-run-apply");
+    await app.press("id:persona-run-apply");
+    await openRuns(app);
+  } else if (key === "model") {
+    await app.press(`id:persona-run-model-${MODEL_IDS[label]}`);
+  } else {
+    await app.press(`id:persona-run-thinking-${label.toLowerCase()}`);
+  }
   await app.waitUntil(() => runValue(app, key) === label);
 }
+
 const textVisible = (app: App, text: string) => {
   const box = app.layout(`text:${text}`);
   return Boolean(box && !box.hidden && !box.clipped);
@@ -165,6 +218,36 @@ test("Pip delivers completed IM messages without streaming jitter, while avatar 
   await app.waitUntil(() => showsInChat(app, "View reasoning"));
   await app.press("id:pip-process-toggle");
   await app.waitUntil(() => !showsInChat(app, "View reasoning"));
+});
+
+test("a mistaken bare protocol ending after real Pip messages never renders or reaches the sidebar", async () => {
+  const app = await launch({ "harness.reply": "<no-reply/>" });
+  await app.waitFor("text:What are we building?");
+  await app.press("id:sidebar-pip");
+  await app.waitFor("text:Hey, I'm Pip.");
+
+  for (const prompt of ["使用 Devinswe2.1 记得是 2.1", "这是免费的"]) {
+    await app.type("label:Message", prompt);
+    await app.submit("label:Message");
+    await app.waitFor(`text:${prompt}`);
+    await app.waitUntil(() => app.shows("label:Send"), { timeout: 10_000 });
+  }
+
+  expect(showsInChat(app, "使用 Devinswe2.1 记得是 2.1")).toBe(true);
+  expect(showsInChat(app, "这是免费的")).toBe(true);
+  expect(app.count("id:pip-sms-bubble")).toBe(0);
+  expect(app.texts().some((text) => text.includes("<no-reply"))).toBe(false);
+  expect(app.count("id:sidebar-pip >> text:<no-reply/>")).toBe(0);
+
+  // Switching away and back reloads the settled history rather than the live stream:
+  // the replay path is clean too, so neither the conversation nor the shelf picks it up.
+  await app.press("id:sidebar-recents >> text:Refactor the transcript reducer");
+  await app.waitFor("label:Conversation");
+  await app.press("id:sidebar-pip");
+  await app.waitFor("text:这是免费的");
+  expect(app.count("id:pip-sms-bubble")).toBe(0);
+  expect(app.texts().some((text) => text.includes("<no-reply"))).toBe(false);
+  expect(app.count("id:sidebar-pip >> text:<no-reply/>")).toBe(0);
 });
 
 test("Pip click card stays free of duplicate child session chips and error notices never vanish; normal coding sessions keep streaming", async () => {
@@ -475,7 +558,7 @@ test("Pip restores independent engine/model/thinking preferences and keeps them 
   expect(runValue(app, "thinking")).toBe("High");
   await chooseRun(app, "model", "Claude Sonnet 4.5");
   await chooseRun(app, "thinking", "Low");
-  await app.closeMenu();
+  await closeRuns(app);
 
   // /new starts a fresh conversation that still runs the same way.
   await app.type("label:Message", "/new");
@@ -492,7 +575,7 @@ test("Pip restores independent engine/model/thinking preferences and keeps them 
   await chooseRun(app, "engine", "Claude Code");
   expect(runValue(app, "model")).toBe("Default");
   expect(app.count("id:sidebar-pip")).toBe(1);
-  await app.closeMenu();
+  await closeRuns(app);
   await app.wait(500);
   const saved = JSON.parse(app.storage()["pipi.prefs.v1"]);
   expect(saved.personalAgentId).toBe("claude");
@@ -504,7 +587,7 @@ test("Pip restores independent engine/model/thinking preferences and keeps them 
   expect(runValue(app, "model")).toBe("Claude Sonnet 4.5");
   expect(runValue(app, "thinking")).toBe("Low");
   expect(app.count("id:sidebar-pip")).toBe(1);
-  await app.closeMenu();
+  await closeRuns(app);
 
   // The same choices come back after a relaunch: read from the identity that keeps them.
   await app.wait(500);
@@ -531,7 +614,7 @@ test("switching Pip's engine during a run preserves the visible conversation and
   await app.waitFor("id:pip-typing-bubble");
   await chooseRun(app, "engine", "Claude Code");
   expect(runValue(app, "model")).toBe("Default");
-  await app.closeMenu();
+  await closeRuns(app);
   await app.waitFor("text:Switched agent from Pi to Claude Code");
   expect(showsInChat(app, "make a plan in steps")).toBe(true);
   expect(app.count("id:sidebar-pip")).toBe(1);

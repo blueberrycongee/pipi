@@ -250,11 +250,12 @@ test("the identity, not the message bar, carries the engine and the model", asyn
   await app.waitFor("id:persona-actions-button");
   await app.press("id:persona-actions-button");
   await app.waitUntil(() => Boolean(app.menu()));
-  expect(app.menu()?.map((item: { label: string }) => item.label)).toContain("Model > Claude Sonnet 4.5");
-  await app.chooseMenuItem("Model > GPT-5.1");
-  await app.press("id:persona-actions-button");
-  await app.waitUntil(() => Boolean(app.menu()?.some((item: { label: string; checked?: boolean | null }) => item.label === "Model > GPT-5.1" && item.checked)));
-  await app.closeMenu();
+  expect(app.menu()?.map((item: { label: string }) => item.label)).toContain("Engine & Model…");
+  await app.chooseMenuItem("Engine & Model…");
+  await app.waitFor("id:persona-run-engine-panel");
+  await app.press("id:persona-run-model-gpt-5.1");
+  await app.waitUntil(() => app.count("id:persona-run-model-gpt-5.1") === 1);
+  await app.keyboard.press("escape");
 
   // Not one chip is left on the composer.
   expect(app.shows("id:agent-chip")).toBe(false);

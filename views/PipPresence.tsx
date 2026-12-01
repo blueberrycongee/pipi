@@ -294,6 +294,11 @@ const presenceCoat = () => personaCoatForDaemonSession(headingDaemonSession() ??
 const presenceAvatar = () => presenceOwner()?.avatar ?? personaAvatar();
 
 export interface PipPresenceScope {
+  /** Stable persona identity of the surface this scope belongs to. */
+  personaId?: () => string | undefined;
+  daemonId?: () => string | undefined;
+  isPersona?: () => boolean;
+  personaName?: () => string;
   status?: () => PipLiveStatus;
   avatar?: () => string | undefined;
   coat?: () => CoatId | undefined;
@@ -766,7 +771,7 @@ export function PipWorkingFooter(props: { anchor?: (node: ViewRef | undefined) =
       noteThrowWorkingFooterHeight(reserve ? 36 : 0);
       if (reserve !== spaceOpen()) {
         spaceOpen.set(reserve);
-        props.onSpaceOpenChange?.(reserve);
+        if (!returning) props.onSpaceOpenChange?.(reserve);
       }
       if (active) {
         shown.set(true);
@@ -907,8 +912,8 @@ export function PipBubbleView(props: {
     return "rounded-[18px] rounded-l-[6px]";
   };
 
-  const personaInteractive = () => props.presence?.interactive?.() ?? isPersonaSession();
-  const personaScope = () => `${activePersonaId() ?? "default"}:${currentDaemonSession()?.id ?? "unattached"}`;
+  const personaInteractive = () => props.presence?.interactive?.() ?? props.presence?.isPersona?.() ?? isPersonaSession();
+  const personaScope = () => `${props.presence?.personaId?.() ?? activePersonaId() ?? "default"}:${props.presence?.daemonId?.() ?? currentDaemonSession()?.id ?? "unattached"}`;
   const messageTarget = () => pipAnchor(transcriptRows(), props.row.rowId, props.row.bubbleIndex) ?? props.row.id;
   const messageSnapshot = () => ({
     scope: personaScope(),
@@ -916,7 +921,7 @@ export function PipBubbleView(props: {
     rowId: props.row.rowId,
     displayId: props.row.id,
     side: "left" as const,
-    author: personaDisplayName(),
+    author: props.presence?.personaName?.() ?? personaDisplayName(),
     excerpt: replyExcerpt(props.row.copyText || props.row.fullText || ""),
     images: 0,
     text: props.row.copyText,

@@ -338,6 +338,9 @@ async function runSingleTurn(promptText, promptImages = []) {
   let reply = \`echo:\${promptText}\`;
   if (cmdText === "no-reply") {
     reply = "<no-reply/>";
+  } else if (cmdText === "edit-fail-silent") {
+    const editRes = await callMcp("message_edit", { content: "should not land" });
+    reply = editRes?.result?.isError ? "<no-reply/>" : "unexpected-edit-success";
   } else if (cmdText.startsWith("edit-silent:") || cmdText.startsWith("edit-visible:")) {
     const visible = cmdText.startsWith("edit-visible:");
     const rest = cmdText.slice((visible ? "edit-visible:" : "edit-silent:").length);
@@ -630,6 +633,13 @@ async function openControl(homeDir, envOverrides) {
   return { client, call, readMessages, events, sessions, waitUntil };
 }
 
+const hasAssistantProtocolMarker = (messages) => (messages ?? []).some((message) => message.role === "assistant" && Array.isArray(message.content) && message.content.some((block) => {
+  if (block?.type !== "text" || typeof block.text !== "string") return false;
+  const trimmed = block.text.trim();
+  const unwrapped = trimmed.replace(/^`+/, "").replace(/`+$/, "").trim();
+  return /^(?:\[edited\]|<no-reply\s*\/>)$/i.test(unwrapped);
+}));
+
 async function configureMockAgents(ctrl, mockBin, extra = {}) {
   await ctrl.call("config", {
     agents: [
@@ -776,6 +786,7 @@ test("1, 2 & 9: daemon owns sessions across detach/reattach, replays blocked dia
   const editTool = toolsJson.result.tools.find((tool) => tool.name === "message_edit");
   assert.ok(editTool.description.includes("short visible handoff when child-session work is relayed onward"), "message_edit teaches relay progress edits");
   assert.ok(editTool.description.includes("protocol ending, never ordinary chat content"), "message_edit fences off <no-reply/> as protocol");
+  assert.ok(editTool.description.includes("never emit it in response to a direct user message"), "message_edit forbids the marker after direct user messages");
   for (const tool of toolsJson.result.tools) {
     assert.ok(tool.inputSchema && tool.inputSchema.type === "object", `${tool.name} must expose standard MCP inputSchema`);
   }
@@ -2206,6 +2217,7 @@ test("the personal agent: one per home, opens each fresh conversation with PERSO
   assert.ok(first.includes("explicitly asks to read it inline"), "detail remains available on request");
   assert.ok(first.includes("relayed onward (`session_send`, `session_start`, or `session_stop`)"), "the persona prompt explains background handoffs");
   assert.ok(first.includes("`<no-reply/>` is a protocol ending, never chat content"), "the persona prompt fences off the protocol marker");
+  assert.ok(first.includes("never answer it with only `<no-reply/>` or `[edited]`"), "the persona prompt forbids protocol-only direct replies");
   assert.ok(!first.includes("maximum characters") && !first.includes("hard limit"), "readability guidance carries no hard length limit");
 
   // The same conversation goes on without it; a second persona is refused.
@@ -2291,10 +2303,14 @@ test("a silent <no-reply/> background wake on the personal agent does not mark u
   await ctrl.waitUntil(() => ctrl.sessions.get(pip.id)?.unread === true);
   await ctrl.call("mark_read", { sessionId: pip.id });
   assert.equal(ctrl.sessions.get(pip.id)?.unread, false);
-  await ctrl.waitUntil(async () => {
+  const wakeBefore = ctrl.sessions.get(pip.id)?.lastActive ?? 0;
+  const settled = await ctrl.waitUntil(async () => {
     const read = await ctrl.readMessages(pip.id);
-    return read.status === "idle" && read.lastAnswer === "<no-reply/>" ? read : undefined;
+    const state = ctrl.sessions.get(pip.id);
+    return (state?.lastActive ?? 0) > wakeBefore && read.status === "idle" ? read : undefined;
   });
+  assert.notEqual(settled.lastAnswer, "<no-reply/>");
+  assert.ok(!hasAssistantProtocolMarker(settled.messages), "session_read never exposes the protocol marker");
   assert.equal(ctrl.sessions.get(pip.id)?.unread, false, "the silent ack leaves no unread mark");
 
   // Boot replay keeps the same unread state: nothing visible arrived before the
@@ -2314,6 +2330,58 @@ test("a silent <no-reply/> background wake on the personal agent does not mark u
   });
   after = await openControl(homeDir, { HOME: tmp });
   assert.equal(after.sessions.get(pip.id)?.unread, false);
+});
+
+test("a bare protocol reply after a real user message is stripped from the daemon wire and session read", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-direct-no-reply-"));
+  const homeDir = path.join(tmp, "home");
+  const mockBin = writeMockAgent(tmp);
+  const ctrl = await openControl(homeDir, { HOME: tmp });
+  t.after(() => {
+    ctrl.client.close();
+    try {
+      process.kill(JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid, "SIGTERM");
+    } catch {}
+  });
+  await configureMockAgents(ctrl, mockBin);
+
+  const { session: pip } = await ctrl.call("start_session", { input: { persona: true, agentId: "pi", message: "hello" } });
+  await ctrl.waitUntil(async () => (await ctrl.readMessages(pip.id)).lastAnswer?.includes("hello"));
+  await ctrl.call("attach", { session: { id: pip.id } });
+
+  ctrl.events.length = 0;
+  ctrl.client.send({ type: "in", sessionId: pip.id, line: JSON.stringify({ id: "direct-no-reply", type: "prompt", message: "no-reply" }) });
+  await ctrl.waitUntil(() => ctrl.events.some((event) => event.type === "out" && event.sessionId === pip.id && event.line?.includes('"type":"agent_settled"')));
+  const records = () => ctrl.events.filter((event) => event.type === "out" && event.sessionId === pip.id).map((event) => JSON.parse(event.line));
+  const assistantEnd = records().filter((record) => record.type === "message_end" && record.message?.role === "assistant").at(-1);
+  assert.equal(assistantEnd.message.content[0].text, "");
+  assert.ok(!hasAssistantProtocolMarker([assistantEnd.message]), "the daemon wire never exposes the protocol marker as chat text");
+
+  ctrl.client.send({ type: "in", sessionId: pip.id, line: JSON.stringify({ id: "snapshot-no-reply", type: "get_messages" }) });
+  await ctrl.waitUntil(() => records().some((record) => record.id === "snapshot-no-reply"));
+  const snapshot = records().find((record) => record.id === "snapshot-no-reply").data.messages;
+  assert.ok(!hasAssistantProtocolMarker(snapshot), "get_messages never exposes the protocol marker");
+
+  const read = await ctrl.readMessages(pip.id);
+  assert.notEqual(read.lastAnswer, "<no-reply/>");
+  assert.ok(!hasAssistantProtocolMarker(read.messages), "session_read never exposes the protocol marker");
+
+  // A rejected message_edit is not an excuse either: the model's habitual marker
+  // after that failure is stripped on the wire, in snapshots, and in reads.
+  ctrl.events.length = 0;
+  ctrl.client.send({ type: "in", sessionId: pip.id, line: JSON.stringify({ id: "edit-fail-no-reply", type: "prompt", message: "edit-fail-silent" }) });
+  await ctrl.waitUntil(() => ctrl.events.some((event) => event.type === "out" && event.sessionId === pip.id && event.line?.includes('"type":"agent_settled"')));
+  const failedEditEnd = records().filter((record) => record.type === "message_end" && record.message?.role === "assistant").at(-1);
+  assert.equal(failedEditEnd.message.content[0].text, "");
+  assert.ok(!hasAssistantProtocolMarker([failedEditEnd.message]), "a failed edit never exposes the protocol marker as chat text");
+  const failedRead = await ctrl.readMessages(pip.id);
+  assert.notEqual(failedRead.lastAnswer, "<no-reply/>");
+  assert.ok(!hasAssistantProtocolMarker(failedRead.messages), "session_read stays clean after a failed edit");
+
+  // Outside the persona protocol the same characters are ordinary model text:
+  // the read path must not over-strip a non-personal session.
+  const ordinary = await ctrl.call("start_session", { input: { agentId: "pi", cwd: tmp, message: "no-reply" } });
+  await ctrl.waitUntil(async () => (await ctrl.readMessages(ordinary.session.id)).lastAnswer === "<no-reply/>");
 });
 
 test("multiple personal agents keep isolated folders, identities, avatars and deletion protection", async (t) => {
@@ -2492,9 +2560,13 @@ test("personal agent unread counts visible turns, edits, viewing state, failures
   await sendBackgroundAndSettle("edit-visible:Progress so far|A fresh visible answer");
   assert.equal(unreadState()?.unreadCount, 2);
 
-  // A bare protocol no-reply is silent and never inflates the count.
+  // A bare protocol no-reply is silent and never inflates the count; neither the
+  // answer summary nor the verbose message history exposes it as chat content.
   await sendAndSettle("no-reply");
   assert.equal(unreadState()?.unreadCount, 2);
+  const protocolRead = await ctrl.readMessages(id);
+  assert.notEqual(protocolRead.lastAnswer, "<no-reply/>");
+  assert.ok(!hasAssistantProtocolMarker(protocolRead.messages));
 
   // A media-only assistant update is still a visible reply even without prose.
   await sendAndSettle("media-only");

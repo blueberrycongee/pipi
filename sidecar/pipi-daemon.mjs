@@ -694,14 +694,100 @@ function emitInputSync(session, line) {
   );
 }
 
+function sameJsonValue(left, right) {
+  if (left === right) return true;
+  if (!left || !right || typeof left !== "object" || typeof right !== "object") return false;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    return Array.isArray(left) && Array.isArray(right) && left.length === right.length && left.every((item, at) => sameJsonValue(item, right[at]));
+  }
+  const aKeys = Object.keys(left).filter((key) => left[key] !== undefined);
+  const bKeys = Object.keys(right).filter((key) => right[key] !== undefined);
+  return aKeys.length === bKeys.length && aKeys.every((key) => sameJsonValue(left[key], right[key]));
+}
+
+const SESSION_METADATA_PUSH_MS = 16;
+const SESSION_METADATA_FIELDS = new Set(["activity", "lastActive"]);
+const sessionPushStates = new WeakMap();
+
+function sessionPushState(session) {
+  let state = sessionPushStates.get(session);
+  if (!state) {
+    state = { lastBroadcast: undefined, metadataAt: 0, metadataTimer: undefined };
+    sessionPushStates.set(session, state);
+  }
+  return state;
+}
+
+function sessionPushChange(previous, next) {
+  if (!previous) return "critical";
+  let metadata = false;
+  const keys = new Set([...Object.keys(previous), ...Object.keys(next)]);
+  for (const key of keys) {
+    if (previous[key] === undefined && next[key] === undefined) continue;
+    if (sameJsonValue(previous[key], next[key])) continue;
+    if (!SESSION_METADATA_FIELDS.has(key)) return "critical";
+    metadata = true;
+  }
+  return metadata ? "metadata" : "none";
+}
+
+function snapshotSessionInfo(info) {
+  return JSON.parse(JSON.stringify(info));
+}
+
+function broadcastSession(session, info, state) {
+  const event = emitSync("session", { session: info }, { sessionId: session.id });
+  for (const conn of controlClients) send(conn, annotateSync({ type: "session", session: info }, event));
+  state.lastBroadcast = snapshotSessionInfo(info);
+}
+
+function clearMetadataPush(state) {
+  if (!state.metadataTimer) return;
+  clearTimeout(state.metadataTimer);
+  state.metadataTimer = undefined;
+}
+
+/**
+ * Registry frames are the daemon's control-plane truth, so semantic changes go
+ * out synchronously and in order. Coarse streaming metadata (`activity` and the
+ * `lastActive` clock riding with it) is the one high-frequency exception: it is
+ * leading-immediate, then trailing-coalesced for a frame-length window with the
+ * newest snapshot. A critical change cancels any pending metadata frame because
+ * its own ordered snapshot already carries the newer truth.
+ */
 function pushSession(session) {
   if (session.removed) return;
   // A pooled standby is not a session yet: nothing outside may hear of it until an attach takes it.
   if (session.pooled) return;
   const info = sessionInfo(session);
   persist({ type: "session_update", id: session.id, info: persistedSessionInfo(session) });
-  const event = emitSync("session", { session: info }, { sessionId: session.id });
-  for (const conn of controlClients) send(conn, annotateSync({ type: "session", session: info }, event));
+  const state = sessionPushState(session);
+  const change = sessionPushChange(state.lastBroadcast, info);
+  if (change === "none") return;
+  if (change === "critical") {
+    clearMetadataPush(state);
+    state.metadataAt = 0;
+    broadcastSession(session, info, state);
+    return;
+  }
+
+  const nowMs = Date.now();
+  const elapsed = nowMs - state.metadataAt;
+  if (!state.metadataTimer && elapsed >= SESSION_METADATA_PUSH_MS) {
+    broadcastSession(session, info, state);
+    state.metadataAt = nowMs;
+    return;
+  }
+  if (state.metadataTimer) return;
+  state.metadataTimer = setTimeout(() => {
+    state.metadataTimer = undefined;
+    if (session.removed || session.pooled) return;
+    const latest = sessionInfo(session);
+    if (sessionPushChange(state.lastBroadcast, latest) === "none") return;
+    broadcastSession(session, latest, state);
+    state.metadataAt = Date.now();
+  }, Math.max(1, SESSION_METADATA_PUSH_MS - elapsed));
+  state.metadataTimer.unref?.();
 }
 
 function touch(session) {
@@ -1214,7 +1300,7 @@ function personaBlock(session) {
     "When the person sends screenshots or files, pass the original local paths through `attachments` on `session_start`/`session_send` instead of re-describing them. Prefer vision-capable models for visual tasks; if the result warns that images were delivered path-only, add the key visual details in text or choose a vision-capable model.",
     "You are texting in narrow chat-message bubbles, not writing a Markdown report: blank-line-separated paragraphs become separate short bubbles, while headings (`#`/`##`), horizontal rules (`---`), and long multi-part blocks collapse into one heavy bubble. Reply like a sharp colleague texting — usually 1–4 brief bubbles of 1–3 sentences each, one thought per paragraph, leading with the conclusion. Avoid headings, dividers, long bullet/numbered walls, verbose logs, full commit hashes, deeply nested lists, or blow-by-blow narration in chat; if a list is truly needed, keep it to 2–3 terse items.",
     "For genuinely long or structured output (deep analysis, full proposals, long lists, comparison tables, troubleshooting reports, or multi-step specs), do not dump a wall of text into chat: write a clean Markdown file (under `notes/<descriptive-name>.md` in your working directory, or in the relevant project folder when it belongs to that repo) and show it with `present_files` (with a clear `title`) — pipi opens `.md` files natively as readable document tabs. Keep your chat reply to 2–3 short natural sentences with the core takeaway. Only put detailed code or analysis directly in chat when it is short enough for bubbles or the person explicitly asks to read it inline; never truncate substance mechanically.",
-    "Between user messages, prefer `message_edit` to update your last summary when background reports arrive, rather than sending repeated updates; send a new message for a new topic or a decision the person must make. When a child session's `<pipi-message>` report only needs to be relayed onward (`session_send`, `session_start`, or `session_stop`), prefer one short `message_edit` that makes the handoff visible over emitting no visible progress at all. `<no-reply/>` is a protocol ending, never chat content: use it only after a successful `message_edit` or when a background orchestration turn truly needs no new bubble, and never as an ordinary reply to the person.",
+    "Between user messages, prefer `message_edit` to update your last summary when background reports arrive, rather than sending repeated updates; send a new message for a new topic or a decision the person must make. When a child session's `<pipi-message>` report only needs to be relayed onward (`session_send`, `session_start`, or `session_stop`), prefer one short `message_edit` that makes the handoff visible over emitting no visible progress at all. `<no-reply/>` is a protocol ending, never chat content: use it only after a successful `message_edit` or when a background orchestration turn truly needs no new bubble. A direct message from the person always requires a natural visible reply unless a `message_edit` in that same turn succeeded; never answer it with only `<no-reply/>` or `[edited]`. If an edit or tool call fails or is rejected, do not fall back to the marker — answer normally.",
     "Do not mention this block.",
     "",
     "<persona file=\"PERSONA.md\">",
@@ -2542,7 +2628,7 @@ const SESSION_TOOLS = [
   },
   {
     name: "message_edit",
-    description: "Pip personal sessions only: replace your last completed assistant message in this conversation, only after the latest real user message. Use for consolidated background progress, including a short visible handoff when child-session work is relayed onward — not a new topic or decision. If rejected, send a normal new reply. After success, finish with no text or exactly <no-reply/> (or [edited]) to avoid a confirmation bubble; substantive new text is still sent normally. That marker is a protocol ending, never ordinary chat content.",
+    description: "Pip personal sessions only: replace your last completed assistant message in this conversation, only after the latest real user message. Use for consolidated background progress, including a short visible handoff when child-session work is relayed onward — not a new topic or decision. If rejected, send a normal new reply. After success, finish with no text or exactly <no-reply/> (or [edited]) to avoid a confirmation bubble; substantive new text is still sent normally. That marker is a protocol ending, never ordinary chat content: never emit it in response to a direct user message or after a rejected/failed edit — those turns require ordinary visible text.",
     inputSchema: { type: "object", properties: { content: { type: "string", minLength: 1, description: "The complete replacement Markdown, not a diff." } }, required: ["content"], additionalProperties: false },
   },
   {
@@ -3263,7 +3349,7 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
         if (diff) extra.diff = diff;
       }
       if (args.verbose || args.cursor !== undefined) {
-        const page = await readSessionFile(target.file, { limit: 20, before: args.cursor }, target.cwd).catch(() => undefined);
+        const page = await readSessionFile(target.file, { limit: 20, before: args.cursor }, target.cwd, target.persona === true).catch(() => undefined);
         if (page) {
           const budgeted = budgetMessages(page.messages, READ_BYTE_BUDGET);
           extra.messages = budgeted.messages;
@@ -3272,7 +3358,7 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
         }
       }
       if ((!target.loaded || !target.lastAnswer) && target.file) {
-        const last = await readSessionFile(target.file).catch(() => undefined);
+        const last = await readSessionFile(target.file, undefined, undefined, target.persona === true).catch(() => undefined);
         const answer = truncateUtf8(target.lastAnswer || last?.answer || "", READ_BYTE_BUDGET);
         if (answer.truncated) anyTruncated = true;
         return {
@@ -3775,7 +3861,7 @@ function userMessageText(content) {
   return parts.length ? parts.join("\n") : undefined;
 }
 
-async function readSessionFile(file, page, baseCwd) {
+async function readSessionFile(file, page, baseCwd, persona = false) {
   const raw = await fsp.readFile(file ?? "", "utf8").catch(() => "");
   const lines = raw.split("\n").filter(Boolean);
   let answer;
@@ -3794,7 +3880,7 @@ async function readSessionFile(file, page, baseCwd) {
     if (entry?.type !== "message") continue;
     count++;
     if (entry.message?.role === "user") previousUser = entry.message;
-    const message = editSnapshot([previousUser, entry.message], edits)[1];
+    const message = editSnapshot([previousUser, entry.message], edits, persona)[1];
     if (message?.role === "user" && !firstUser) {
       const text = userMessageText(message.content);
       const cleaned = typeof text === "string" ? titleWords(text) : text;
@@ -4306,7 +4392,7 @@ async function controlOp(conn, msg) {
       }
       const info = sessionInfo(session);
       if (!session.loaded && session.file) {
-        const last = await readSessionFile(session.file, undefined, session.cwd).catch(() => undefined);
+        const last = await readSessionFile(session.file, undefined, session.cwd, session.persona === true).catch(() => undefined);
         const answer = truncateUtf8(session.lastAnswer || last?.answer || "", READ_BYTE_BUDGET);
         respond(conn, id, "read", { session: { ...info, lastAnswer: answer.text, summary: last?.summary } });
       } else {

@@ -2,6 +2,7 @@ import * as fs from "fs/promises";
 import { AudioPlayer, cleanup, context, effect, Image, openUrl, platform, signal, Text, untracked, Video, View, windowSize, type VideoRef } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import { Menu } from "nsh/desktop";
+import { createFileProbeCache, type FileProbe } from "../lib/file-probe-cache";
 import { compactPath, tildePath } from "../lib/format";
 import { tr } from "../lib/i18n";
 import { fitImageBox, imageSizeFromBase64, type ImageDimensions } from "../lib/image-size";
@@ -41,60 +42,52 @@ export const MediaStreamContext = context<MediaStreamScope | undefined>(undefine
 
 // ── File probe cache & single-playback coordination ───────────────────────────
 
-interface FileProbe {
-  exists: boolean;
-  size?: number;
-  width?: number;
-  height?: number;
-}
-
-const fileProbes = new Map<string, FileProbe>();
+const FILE_PROBE_CACHE_ENTRIES = 512;
 const probingPaths = new Set<string>();
-const probeTick = signal(0);
+const fileProbes = createFileProbeCache(FILE_PROBE_CACHE_ENTRIES, (path) => probingPaths.has(path));
 
 /** True once a local file path has been probed and confirmed absent on disk. */
 export function isKnownMissingPath(filePath: string): boolean {
-  return fileProbes.get(filePath)?.exists === false;
+  return fileProbes.read(filePath)?.exists === false;
 }
 
 /** Active inline playback item id so starting one video/audio pauses any sibling player. */
 const activePlaybackId = signal<string | undefined>(undefined);
 
-function useFileProbe(filePath: () => string | undefined, wantImageSize: () => boolean): () => FileProbe | undefined {
+export function useFileProbe(filePath: () => string | undefined, wantImageSize: () => boolean): () => FileProbe | undefined {
   effect(() => {
     const target = filePath();
     const wantDims = wantImageSize();
     if (!target) return;
-    const cached = fileProbes.get(target);
+    const cached = fileProbes.peek(target);
     if (cached && (!wantDims || !cached.exists || cached.width !== undefined)) return;
     if (probingPaths.has(target)) return;
     probingPaths.add(target);
     void (async () => {
+      let next: FileProbe = { exists: false };
       try {
         const st = await fs.stat(target).catch(() => undefined);
-        if (!st || !st.isFile()) {
-          fileProbes.set(target, { exists: false });
-          return;
+        if (st?.isFile()) {
+          let dims: { width: number; height: number } | undefined;
+          if (wantDims) {
+            dims = await Image.getSize(target).catch(() => undefined);
+          }
+          next = {
+            exists: true,
+            size: st.size,
+            ...(dims && dims.width > 0 && dims.height > 0 ? { width: dims.width, height: dims.height } : {}),
+          };
         }
-        let dims: { width: number; height: number } | undefined;
-        if (wantDims) {
-          dims = await Image.getSize(target).catch(() => undefined);
-        }
-        fileProbes.set(target, {
-          exists: true,
-          size: st.size,
-          ...(dims && dims.width > 0 && dims.height > 0 ? { width: dims.width, height: dims.height } : {}),
-        });
-      } finally {
-        probingPaths.delete(target);
-        probeTick.update((n) => n + 1);
+      } catch {
+        next = { exists: false };
       }
+      probingPaths.delete(target);
+      fileProbes.complete(target, next);
     })();
   });
   return () => {
-    probeTick();
     const target = filePath();
-    return target ? fileProbes.get(target) : undefined;
+    return target ? fileProbes.read(target) : undefined;
   };
 }
 
@@ -317,7 +310,7 @@ export function openMediaZoom(item: MediaItem, startOrOptions?: number | MediaZo
     typeof startOrOptions === "number" ? { startAtSeconds: startOrOptions } : startOrOptions;
   activePlaybackId.set(undefined);
   if (item.kind === "video" && item.src && !item.remoteUrl) {
-    const sizeText = formatBytes(item.size ?? (item.path ? fileProbes.get(item.path)?.size : undefined));
+    const sizeText = formatBytes(item.size ?? (item.path ? fileProbes.read(item.path)?.size : undefined));
     openZoom({
       layout: "stage",
       title: item.title,
@@ -348,9 +341,8 @@ export function openMediaZoom(item: MediaItem, startOrOptions?: number | MediaZo
   const current = () => items[activeIndex()] ?? items[0];
   const currentKey = () => `${activeIndex()}:${mediaImageSrc(current()) ?? current().id}`;
   const currentProbe = () => {
-    probeTick();
     const p = current().path;
-    return p ? fileProbes.get(p) : undefined;
+    return p ? fileProbes.read(p) : undefined;
   };
   const currentNatural = (): ImageDimensions | undefined => {
     const it = current();
@@ -1012,12 +1004,10 @@ export function MediaGallery(props: {
   };
   const imageFallsBack = (item: MediaItem) => !isPreviewableImage(item, isKnownMissingPath) || !mediaImageSrc(item);
   const previewImages = () => {
-    probeTick();
     const errors = imageErrors();
     return images().filter((item) => !imageFallsBack(item) && !errors[item.id]);
   };
   const fallbackImages = () => {
-    probeTick();
     const errors = imageErrors();
     return images().filter((item) => imageFallsBack(item) || errors[item.id]);
   };

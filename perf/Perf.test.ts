@@ -4,7 +4,7 @@ import { clearVeils } from "../lib/veil";
 import type { AgentMessage } from "../pi/protocol";
 import { parseSessionSnapshot } from "../pi/session-file";
 import { Transcript, type Row } from "../pi/transcript";
-import { buildDisplayRows, stableDisplayRows, type DisplayRow } from "../pi/turns";
+import { buildDisplayRows, DisplayProjector, stableDisplayRows, type DisplayRow } from "../pi/turns";
 import { clearProseState, proseRows } from "../views/Prose";
 
 const now = () => (performance as { now: () => number }).now();
@@ -79,10 +79,11 @@ function piJsonl(messages: AgentMessage[]): string {
 
 interface ExpandTiming { build: number; stable: number; prose: number }
 
-function expandForChat(rows: readonly Row[], running: boolean, stable: (next: DisplayRow[]) => DisplayRow[], timing?: ExpandTiming) {
+function expandForChat(rows: readonly Row[], running: boolean, stable: (next: DisplayRow[]) => DisplayRow[], timing?: ExpandTiming, projector?: DisplayProjector) {
   const processOf = new Map<string, string>();
   let at = now();
-  const projected = buildDisplayRows(rows, running, {}, processOf, { cwd: "/perf/project", home: "/Users/pip", persona: false, lang: "en" });
+  const context = { cwd: "/perf/project", home: "/Users/pip", persona: false, lang: "en" as const };
+  const projected = projector ? projector.project(rows, running, {}, processOf, context) : buildDisplayRows(rows, running, {}, processOf, context);
   const built = now() - at;
   at = now();
   const stabilized = stable(projected);
@@ -125,7 +126,8 @@ async function measureStream(messages: AgentMessage[]) {
   const transcript = new Transcript();
   transcript.load(messages, false);
   const stable = stableDisplayRows();
-  expandForChat(transcript.rows(), false, stable);
+  const projector = new DisplayProjector();
+  expandForChat(transcript.rows(), false, stable, undefined, projector);
 
   const update = (assistantMessageEvent: object) => transcript.apply({ type: "message_update", assistantMessageEvent } as never);
   transcript.apply({ type: "message_start", message: { role: "user", content: "stream benchmark", timestamp: 1_700_000_500_000 } as AgentMessage });
@@ -143,7 +145,7 @@ async function measureStream(messages: AgentMessage[]) {
     update({ type: "text_delta", contentIndex: 0, delta });
     applyTimes.push(now() - at);
     at = now();
-    expandForChat(transcript.rows(), true, stable, expandTiming);
+    expandForChat(transcript.rows(), true, stable, expandTiming, projector);
     frameTimes.push(now() - at);
     if (i % 24 === 23) await new Promise((resolve) => setTimeout(resolve, 0));
   }

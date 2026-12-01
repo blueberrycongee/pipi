@@ -392,6 +392,60 @@ test("dragging an unstarted personal agent from the sidebar starts it in split a
   expect(app.count("id:split-pane >> id:persona-header >> text:Pip")).toBe(1);
 });
 
+test("a split personal agent uses its own engine panel without touching the primary pane", async () => {
+  const app = await launch("stream");
+  await app.waitFor("text:What are we building?");
+
+  await app.dragAndHold("id:sidebar-pip", { x: 860, y: 160 });
+  await app.waitFor("id:split-drop-right");
+  await app.drop();
+  await app.waitFor("id:split-pane");
+  await app.waitFor("id:split-pane >> text:Hey, I'm Pip.");
+  await app.waitFor("id:split-persona-welcome-engine");
+  expect(app.count("id:agent-chip >> text:Pi")).toBe(1);
+
+  // Same-engine picks in the split apply immediately and stay pane-local.
+  await app.press("id:split-persona-welcome-engine");
+  await app.waitFor("id:split-persona-run-engine-panel");
+  await app.press("id:split-persona-run-model-gpt-5.1");
+  await app.waitUntil(() => app.count("id:split-persona-welcome-engine >> text:Pi · GPT-5.1 · Medium") === 1);
+  await app.press("id:split-persona-run-thinking-high");
+  await app.waitUntil(() => app.count("id:split-persona-welcome-engine >> text:Pi · GPT-5.1 · High") === 1);
+  expect(app.count("id:agent-chip >> text:Pi")).toBe(1);
+
+  // A cross-engine preview can still be cancelled with zero side effects.
+  await app.press("id:split-persona-run-engine-claude");
+  await app.waitFor("id:split-persona-run-apply");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:split-persona-run-engine-panel") === 0, { timeout: 1500 }).catch(() => undefined);
+  expect(app.count("id:split-persona-welcome-engine >> text:Pi · GPT-5.1 · High")).toBe(1);
+
+  // Applying the preview is the split pane's own atomic engine switch.
+  await app.press("id:split-persona-welcome-engine");
+  await app.waitFor("id:split-persona-run-engine-panel");
+  await app.press("id:split-persona-run-engine-claude");
+  await app.waitFor("id:split-persona-run-apply");
+  await app.press("id:split-persona-run-apply");
+  await app.waitUntil(() => app.count("id:split-persona-welcome-engine >> text:Claude Code · Default") === 1, { timeout: 5000 });
+  expect(app.count("id:agent-chip >> text:Pi")).toBe(1);
+
+  // Once the split conversation exists, switching back through its header preserves rows locally.
+  await app.type("id:split-composer-input", "hello split persona");
+  await app.press("id:split-send");
+  await app.waitFor("id:split-pane >> text:Here is the plan.");
+  await app.press("id:split-pane >> id:persona-actions-button");
+  await app.waitUntil(() => Boolean(app.menu()));
+  await app.chooseMenuItem("Engine & Model…");
+  await app.waitFor("id:split-persona-run-engine-panel");
+  await app.press("id:split-persona-run-engine-pi");
+  await app.waitFor("id:split-persona-run-apply");
+  await app.press("id:split-persona-run-apply");
+  await app.waitFor("id:split-pane >> text:Switched agent from Claude Code to Pi");
+  expect(app.count("id:split-pane >> text:hello split persona")).toBeGreaterThan(0);
+  expect(app.count("label:Conversation >> text:Switched agent from Claude Code to Pi")).toBe(0);
+  expect(app.count("id:agent-chip >> text:Pi")).toBe(1);
+}, 120000);
+
 test("a coding session split beside a personal agent stays in the coding transcript style", async () => {
   const app = await launch("stream");
   await app.waitFor("text:What are we building?");

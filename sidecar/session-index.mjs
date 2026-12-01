@@ -10,12 +10,14 @@
 // (size, mtimeMs) — append or rewrite re-scans, untouched files are free.
 // The index lives at `<agent-dir>/pipi-session-index.json` next to the
 // external-session store pipi already owns there.
+import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { agentDirPath } from "./env-paths.mjs";
 
-const INDEX_VERSION = 2;
+const INDEX_VERSION = 3;
+const SCAN_FORMAT = 1;
 
 export function indexPath() {
   return path.join(agentDirPath(), "pipi-session-index.json");
@@ -179,6 +181,103 @@ function blankEntry() {
   };
 }
 
+function hashBytes(bytes) {
+  return crypto.createHash("sha256").update(bytes).digest("hex");
+}
+
+/** Byte-boundary facts an append-only rescan needs; anything missing or mismatched means a full scan. */
+function stampScan(entry, raw, stat) {
+  const firstBreak = raw.indexOf(0x0a);
+  const header = firstBreak < 0 ? raw : raw.subarray(0, firstBreak);
+  entry.scanFormat = SCAN_FORMAT;
+  entry.scannedSize = raw.length;
+  entry.scanLineEnd = raw.length === 0 || raw[raw.length - 1] === 0x0a;
+  entry.headerBytes = header.length;
+  entry.headerHash = hashBytes(header);
+  entry.dev = stat.dev;
+  entry.ino = stat.ino;
+}
+
+function cloneEntry(entry) {
+  return {
+    ...entry,
+    tokens: { ...(entry.tokens ?? ZERO()) },
+    models: Object.fromEntries(
+      Object.entries(entry.models ?? {}).map(([key, part]) => [key, { ...part, tokens: { ...(part.tokens ?? ZERO()) } }]),
+    ),
+    daily: Object.fromEntries(Object.entries(entry.daily ?? {}).map(([day, part]) => [day, { ...part }])),
+  };
+}
+
+function touchUsage(entry, usage, provider, model, unread, day) {
+  if (!usage || typeof usage !== "object" || unread) return;
+  entry.counted = true;
+  const cost = addUsage(entry.tokens, usage);
+  entry.cost += cost;
+  entry.unpriced += usage.unpriced ? totalOf(usage) : 0;
+  const named = Array.isArray(usage.models) ? usage.models.filter((part) => part && typeof part.model === "string" && part.model) : [];
+  const parts = named.length
+    ? named.map((part) => ({ model: part.model, usage: { ...part, cost: { total: Number(part.cost) || 0 } } }))
+    : [{ model, usage }];
+  for (const part of parts) {
+    if (!totalOf(part.usage) && !part.usage.cost?.total) continue;
+    const key = provider && part.model ? `${provider}·${part.model}` : "·unknown";
+    const bucket = entry.models[key] ?? { provider: provider || "", model: part.model || "", tokens: ZERO(), cost: 0, unpriced: 0, messages: 0 };
+    entry.models[key] = bucket;
+    bucket.cost += addUsage(bucket.tokens, part.usage);
+    if (usage.unpriced) bucket.unpriced += totalOf(part.usage);
+    bucket.messages++;
+  }
+  if (day) {
+    const d = entry.daily[day] ?? { tokens: 0, cost: 0 };
+    entry.daily[day] = d;
+    d.tokens += totalOf(usage);
+    d.cost += cost;
+  }
+}
+
+/** Folds one parsed non-header record into `entry`, exactly as a full scan does. */
+function foldRecord(entry, record, isPi, unread) {
+  // The list view: name, first message, message count, and the conversation's
+  // last-message time (`modified` — not the file's mtime, which non-message
+  // rewrites also advance).
+  if (isPi) {
+    if (record.type === "session_info" && record.name) entry.name = record.name;
+    if (record.type === "message") {
+      entry.messageCount++;
+      if (!entry.firstMessage && record.message?.role === "user") entry.firstMessage = clip(messageText(record.message));
+      const at = Date.parse(record.timestamp || "");
+      if (at > entry.modified) entry.modified = at;
+    }
+  } else {
+    const at = record?.type === "message" ? record.message?.timestamp : undefined;
+    if (typeof at === "number" && at > entry.modified) entry.modified = at;
+  }
+  // The usage view, exactly `usage-stats.mjs`'s fold.
+  const day = dayKey(entryMs(record));
+  switch (record.type) {
+    case "message": {
+      const message = record.message;
+      if (message?.role === "user") {
+        entry.user++;
+        entry.counted = true;
+      } else if (message?.role === "assistant") {
+        entry.assistant++;
+        touchUsage(entry, message.usage, message.provider, message.model, unread, day);
+        entry.toolCalls += Array.isArray(message.content) ? message.content.filter((b) => b?.type === "toolCall").length : 0;
+      } else if (message?.role === "toolResult" && message.usage) {
+        touchUsage(entry, message.usage, message.provider, message.model, unread, day);
+      }
+      break;
+    }
+    case "usage":
+    case "compaction":
+    case "branch_summary":
+      touchUsage(entry, record.usage, record.provider, record.model, unread, day);
+      break;
+  }
+}
+
 /**
  * Reads one `*.jsonl` into the shared entry: `kind` `"pi"` / `"external"` /
  * `"other"`. The usage fields fold the file's own lines only — the caller
@@ -186,15 +285,17 @@ function blankEntry() {
  * at all (not cached — a transient failure re-tries next run).
  */
 export async function scanSessionFile(full, stat) {
-  let raw;
+  let bytes;
   try {
-    raw = await fsp.readFile(full, "utf8");
+    bytes = await fsp.readFile(full);
   } catch {
     return undefined;
   }
   const entry = blankEntry();
   entry.size = stat.size;
   entry.mtimeMs = stat.mtimeMs;
+  stampScan(entry, bytes, stat);
+  const raw = bytes.toString("utf8");
   const lines = raw.split("\n").filter(Boolean);
   if (!lines.length) return entry;
   let header;
@@ -212,6 +313,7 @@ export async function scanSessionFile(full, stat) {
   entry.id = header.id || path.basename(full, ".jsonl").replace(/\.pipi-agent$/, "");
   // Before version 2 an external session's messages carried a running total, not their own usage.
   const unread = isExternal && (typeof header.version === "number" ? header.version : 1) < 2;
+  entry.scanUsageUnread = unread;
 
   if (isPi) {
     entry.created = Date.parse(header.timestamp || "") || stat.birthtimeMs || Date.now();
@@ -231,76 +333,84 @@ export async function scanSessionFile(full, stat) {
     } catch {
       continue;
     }
-    // The list view: name, first message, message count, and the conversation's
-    // last-message time (`modified` — not the file's mtime, which non-message
-    // rewrites also advance).
-    if (isPi) {
-      if (record.type === "session_info" && record.name) entry.name = record.name;
-      if (record.type === "message") {
-        entry.messageCount++;
-        if (!entry.firstMessage && record.message?.role === "user") entry.firstMessage = clip(messageText(record.message));
-        const at = Date.parse(record.timestamp || "");
-        if (at > entry.modified) entry.modified = at;
-      }
-    } else {
-      const at = record?.type === "message" ? record.message?.timestamp : undefined;
-      if (typeof at === "number" && at > entry.modified) entry.modified = at;
-    }
-    // The usage view, exactly `usage-stats.mjs`'s fold.
-    const day = dayKey(entryMs(record));
-    const touchRecord = (usage, provider, model) => {
-      if (!usage || typeof usage !== "object" || unread) return;
-      entry.counted = true;
-      const cost = addUsage(entry.tokens, usage);
-      entry.cost += cost;
-      entry.unpriced += usage.unpriced ? totalOf(usage) : 0;
-      const named = Array.isArray(usage.models) ? usage.models.filter((part) => part && typeof part.model === "string" && part.model) : [];
-      const parts = named.length
-        ? named.map((part) => ({ model: part.model, usage: { ...part, cost: { total: Number(part.cost) || 0 } } }))
-        : [{ model, usage }];
-      for (const part of parts) {
-        if (!totalOf(part.usage) && !part.usage.cost?.total) continue;
-        const key = provider && part.model ? `${provider}·${part.model}` : "·unknown";
-        const bucket = entry.models[key] ?? { provider: provider || "", model: part.model || "", tokens: ZERO(), cost: 0, unpriced: 0, messages: 0 };
-        entry.models[key] = bucket;
-        bucket.cost += addUsage(bucket.tokens, part.usage);
-        if (usage.unpriced) bucket.unpriced += totalOf(part.usage);
-        bucket.messages++;
-      }
-      if (day) {
-        const d = entry.daily[day] ?? { tokens: 0, cost: 0 };
-        entry.daily[day] = d;
-        d.tokens += totalOf(usage);
-        d.cost += cost;
-      }
-    };
-    switch (record.type) {
-      case "message": {
-        const message = record.message;
-        if (message?.role === "user") {
-          entry.user++;
-          entry.counted = true;
-        } else if (message?.role === "assistant") {
-          entry.assistant++;
-          touchRecord(message.usage, message.provider, message.model);
-          entry.toolCalls += Array.isArray(message.content) ? message.content.filter((b) => b?.type === "toolCall").length : 0;
-        } else if (message?.role === "toolResult" && message.usage) {
-          touchRecord(message.usage, message.provider, message.model);
-        }
-        break;
-      }
-      case "usage":
-      case "compaction":
-      case "branch_summary":
-        touchRecord(record.usage, record.provider, record.model);
-        break;
-    }
+    foldRecord(entry, record, isPi, unread);
   }
 
   if (isExternal) entry.messageCount = Math.max(0, lines.length - 1);
+  entry.scanModified = entry.modified;
+  entry.scanVolatileModified = isPi ? !Date.parse(header.timestamp || "") && !stat.birthtimeMs : !header.modified && !header.created;
   if (isPi) entry.modified = Math.round(entry.modified) || entry.created;
   else entry.modified = Math.round(entry.modified) || header.modified || header.created || Date.now();
   return entry;
+}
+
+async function readBytesAt(handle, length, position) {
+  const bytes = Buffer.alloc(length);
+  const { bytesRead } = await handle.read(bytes, 0, length, position);
+  return bytesRead === length ? bytes : undefined;
+}
+
+/**
+ * Tries the append-only fast path for a cached session: validate the immutable
+ * header and the byte boundary at the previous EOF, then fold only complete
+ * lines in `(prior.scannedSize, stat.size]`. Any doubt returns `undefined` and
+ * the caller falls back to a full scan, so a rewritten or partially written
+ * file never produces a merged approximation.
+ */
+async function scanAppendedSessionFile(full, stat, prior) {
+  if (prior?.kind !== "pi" && prior?.kind !== "external") return undefined;
+  if (prior.scanFormat !== SCAN_FORMAT) return undefined;
+  if (!Number.isSafeInteger(prior.scannedSize) || prior.scannedSize <= 0 || stat.size <= prior.scannedSize) return undefined;
+  if (prior.scanLineEnd !== true || prior.scanVolatileModified === true) return undefined;
+  if (!Number.isSafeInteger(prior.headerBytes) || prior.headerBytes < 0 || typeof prior.headerHash !== "string" || !prior.headerHash) return undefined;
+  if (prior.scannedSize < prior.headerBytes + 1) return undefined;
+  if (prior.ino && stat.ino && prior.ino !== stat.ino) return undefined;
+  if (prior.dev && stat.dev && prior.dev !== stat.dev) return undefined;
+
+  const handle = await fsp.open(full, "r").catch(() => undefined);
+  if (!handle) return undefined;
+  try {
+    const previous = await readBytesAt(handle, 1, prior.scannedSize - 1);
+    if (!previous || previous[0] !== 0x0a) return undefined;
+
+    const headerProbe = await readBytesAt(handle, prior.headerBytes + 1, 0);
+    if (!headerProbe || headerProbe[prior.headerBytes] !== 0x0a) return undefined;
+    if (hashBytes(headerProbe.subarray(0, prior.headerBytes)) !== prior.headerHash) return undefined;
+
+    const tailLength = stat.size - prior.scannedSize;
+    const tail = await readBytesAt(handle, tailLength, prior.scannedSize);
+    if (!tail || tail.length === 0 || tail[tail.length - 1] !== 0x0a) return undefined;
+
+    const lines = tail.toString("utf8").split("\n").filter(Boolean);
+    const isPi = prior.kind === "pi";
+    const entry = cloneEntry(prior);
+    const fallbackModified = entry.modified;
+    entry.modified = Number.isFinite(prior.scanModified) ? prior.scanModified : 0;
+    for (const line of lines) {
+      let record;
+      try {
+        record = JSON.parse(line);
+      } catch {
+        return undefined;
+      }
+      foldRecord(entry, record, isPi, prior.scanUsageUnread === true);
+    }
+    if (!isPi) entry.messageCount = Math.max(0, Number(entry.messageCount) || 0) + lines.length;
+
+    entry.size = stat.size;
+    entry.mtimeMs = stat.mtimeMs;
+    entry.scannedSize = stat.size;
+    entry.scanLineEnd = true;
+    entry.dev = stat.dev;
+    entry.ino = stat.ino;
+    entry.scanModified = entry.modified;
+    entry.modified = Math.round(entry.modified) || fallbackModified;
+    return entry;
+  } catch {
+    return undefined;
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
 }
 
 /** The index on disk: `{version, files: {path: entry}}`. */
@@ -323,7 +433,9 @@ export async function indexEntry(index, full) {
   if (!stat || !stat.isFile()) return undefined;
   const hit = index.files[full];
   if (hit && hit.size === stat.size && hit.mtimeMs === stat.mtimeMs) return hit;
-  const entry = await scanSessionFile(full, stat);
+  const appended =
+    hit && stat.size > hit.scannedSize && stat.mtimeMs !== hit.mtimeMs ? await scanAppendedSessionFile(full, stat, hit) : undefined;
+  const entry = appended ?? (await scanSessionFile(full, stat));
   if (!entry) return undefined;
   index.files[full] = entry;
   index.dirty = true;

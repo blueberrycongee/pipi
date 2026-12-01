@@ -377,13 +377,14 @@ function userRadius(target: PipReplyTarget) {
 }
 
 /** The deepening contact shadow is the lift's mass cue; its opacity is the shared lift clock. */
-function FocusLiftShadow(props: { radius: string; tone: "brand" | "sms-incoming"; lift: ReturnType<typeof createAnimatedValue> }) {
+function FocusLiftShadow(props: { radius: string; tone: "brand" | "sms-incoming"; lift: ReturnType<typeof createAnimatedValue>; testID?: string }) {
   const shadow = () =>
     colorScheme() === "dark"
       ? "0 14px 34px rgb(0 0 0 / 0.52), 0 3px 10px rgb(0 0 0 / 0.34)"
       : "0 12px 30px rgb(0 0 0 / 0.18), 0 3px 9px rgb(0 0 0 / 0.10)";
   return (
     <View
+      testID={props.testID}
       class={`pointer-events-none absolute inset-0 ${props.radius} corner-squircle ${props.tone === "brand" ? "bg-brand" : "bg-sms-incoming"}`}
       style={{ opacity: props.lift, boxShadow: shadow() }}
     />
@@ -394,7 +395,7 @@ function FocusPipBubble(props: { target: PipReplyTarget; lift: ReturnType<typeof
   const row = focusPipRow(props.target);
   if (props.target.mediaOnly) {
     return (
-      <View class="relative w-full">
+      <View testID="pip-reply-focus-bubble" class="relative max-w-[74%]">
         <PipMessageAdornments scope={props.target.scope} target={props.target.target} side="left" />
         <PipBubbleBlocks row={row} />
       </View>
@@ -403,8 +404,8 @@ function FocusPipBubble(props: { target: PipReplyTarget; lift: ReturnType<typeof
   const radius = pipRadius(props.target);
   const pad = (props.target.blocks?.length ?? 0) > 1 || props.target.wide ? "px-4 py-3" : "px-3.5 py-2";
   return (
-    <View testID="pip-reply-focus-text-bubble" class={`relative w-full ${radius} corner-squircle bg-sms-incoming ${pad}`}>
-      <FocusLiftShadow radius={radius} tone="sms-incoming" lift={props.lift} />
+    <View testID="pip-reply-focus-bubble" class={`relative ${props.target.wide ? "max-w-[84%]" : "max-w-[74%]"} ${radius} corner-squircle bg-sms-incoming ${pad}`}>
+      <FocusLiftShadow testID="pip-reply-focus-text-bubble" radius={radius} tone="sms-incoming" lift={props.lift} />
       <PipMessageAdornments scope={props.target.scope} target={props.target.target} side="left" />
       {(props.target.tail ?? props.target.last ?? true) ? <BubbleTail side="left" tone="sms-incoming" /> : null}
       <PipBubbleBlocks row={row} />
@@ -415,16 +416,50 @@ function FocusPipBubble(props: { target: PipReplyTarget; lift: ReturnType<typeof
 function FocusUserBubble(props: { target: PipReplyTarget; lift: ReturnType<typeof createAnimatedValue> }) {
   const radius = userRadius(props.target);
   return (
-    <View class="w-full items-end gap-1.5">
+    <View testID="pip-reply-focus-bubble" class="max-w-full items-end gap-1.5">
       <FocusUserImages target={props.target} />
       {props.target.text ? (
         <View testID="pip-reply-focus-text-bubble" class={`relative max-w-full gap-1.5 ${radius} corner-squircle bg-brand px-3.5 py-2`}>
           <FocusLiftShadow radius={radius} tone="brand" lift={props.lift} />
           <PipMessageAdornments scope={props.target.scope} target={props.target.target} side="right" />
           {(props.target.tail ?? props.target.last ?? true) ? <BubbleTail side="right" tone="brand" /> : null}
-          <Text class={`${readingType()} text-brand-foreground`}>{props.target.text}</Text>
+          <View>
+            <Text class={`${readingType()} text-brand-foreground`}>{props.target.text}</Text>
+          </View>
         </View>
       ) : null}
+    </View>
+  );
+}
+
+function FocusReplyLayout(props: { target: PipReplyTarget; lift: ReturnType<typeof createAnimatedValue> }) {
+  if (props.target.side === "left") {
+    return (
+      <View class="px-6">
+        <View class="w-full max-w-180 self-center">
+          <View class="flex-row items-start gap-3">
+            <View class="w-7 shrink-0" />
+            <View class="min-w-0 flex-1 items-start">
+              <FocusPipBubble target={props.target} lift={props.lift} />
+            </View>
+          </View>
+        </View>
+      </View>
+    );
+  }
+  return (
+    <View class="px-6">
+      <View class="w-full max-w-180 self-center">
+        <View>
+          <View class="items-end">
+            <View class="max-w-[72%] items-end">
+              <View class="max-w-full items-end gap-1.5">
+                <FocusUserBubble target={props.target} lift={props.lift} />
+              </View>
+            </View>
+          </View>
+        </View>
+      </View>
     </View>
   );
 }
@@ -434,6 +469,7 @@ interface ReplyFrame {
   y: number;
   width: number;
   height: number;
+  paneWidth: number;
 }
 
 let focusRoot: ViewRef | undefined;
@@ -452,6 +488,7 @@ async function measureReplyFrame(target: PipReplyTarget): Promise<ReplyFrame | u
     y: bubbleBox.pagePosition.y - rootBox.pagePosition.y,
     width: bubbleBox.bounds.size.width,
     height: bubbleBox.bounds.size.height,
+    paneWidth: rootBox.bounds.size.width,
   };
 }
 
@@ -587,12 +624,11 @@ export function PipReplyFocusLayer(props: { track?: () => number }) {
     if (!current || !box) return { opacity: 0 };
     return {
       position: "absolute" as const,
-      left: box.x,
+      left: 0,
       top: box.y,
-      width: box.width,
-      minHeight: box.height,
+      width: box.paneWidth,
       zIndex: 2,
-      transformOrigin: "center center",
+      transformOrigin: [box.x + box.width / 2, box.height / 2],
       transform: [{ scale }],
     };
   };
@@ -613,8 +649,8 @@ export function PipReplyFocusLayer(props: { track?: () => number }) {
             style={{ backdropFilter: "blur(22px) saturate(165%)", opacity: frost }}
             onPress={clearPipReply}
           />
-          <View testID="pip-reply-focus-bubble" style={bubbleStyle()}>
-            {target()!.side === "right" ? <FocusUserBubble target={target()!} lift={lift} /> : <FocusPipBubble target={target()!} lift={lift} />}
+          <View style={bubbleStyle()}>
+            <FocusReplyLayout target={target()!} lift={lift} />
           </View>
         </View>
       ) : null}

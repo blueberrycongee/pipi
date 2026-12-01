@@ -252,6 +252,7 @@ export interface PipReplyFocusFrame {
   y: number;
   width: number;
   height: number;
+  paneWidth: number;
 }
 
 export interface PipReplyTarget extends PipMessageSnapshot {

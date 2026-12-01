@@ -2,34 +2,22 @@ import { cleanup, createAnimatedValue, effect, keymap, Overlay, platform, reduce
 import type { InputRef, ViewRef } from "nsh";
 import { AlertDialog, Button as BaseButton, Input, Popover } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
-import { thinkingText, tr } from "../lib/i18n";
+import { tr } from "../lib/i18n";
 import { COAT_IDS, COATS } from "../mascot/geometry";
 import { Pip } from "../mascot/Pip";
 import { topBarHeight } from "../lib/layout";
 import type { DaemonSession } from "../pi/daemon";
-import type { SessionModelConfig } from "../pi/protocol";
+
 import {
-  activeAgent,
-  activeAgentId,
   activePersonaSession,
-  availableAgents,
-  availableModels,
-  chooseModel,
-  chooseModelConfig,
-  chooseThinkingLevel,
   deletePersonalAgent,
-  draftModel,
-  draftThinkingLevel,
   personaCoatOf,
   newPersonaConversation,
   openLocalFile,
   renamePersonalAgent,
   resetPersonalAgentAvatar,
-  sessionState,
   setPersonalAgentAvatar,
   setPersonalAgentCoat,
-  switchAgentHarness,
-  thinkingLevels,
   toast,
 } from "../store/app";
 import { backend } from "../store/backend";
@@ -38,8 +26,9 @@ import { EASING, popupHiddenStyle, popupLeavingStyle, popupStyle } from "../ui/m
 import { FOCUS_RING, GLASS_REGULAR, POPUP, PRESS } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { uiHeight, uiRowHeight, uiType } from "../ui/typography";
-import { dedupeModelLabel } from "./ModelPicker";
+
 import { PersonaAvatar } from "./PersonaAvatar";
+import { defaultPersonaEngineAdapter, personaAdapterRunSummary, PersonaRunPanel, type PersonaEngineAdapter } from "./PersonaEnginePanel";
 
 const PILL_HEIGHT = 36;
 const AVATAR_SIZE = 28;
@@ -69,90 +58,9 @@ function capsuleSurface(active: boolean) {
   return `rounded-full border-[0.5px] ${active ? "border-hairline-hover" : "border-hairline"} shadow-field transition-colors duration-200 ease-out-quint motion-reduce:transition-none dark:shadow-field-dark ${tint}`;
 }
 
-function runModel() {
-  return draftModel() ?? sessionState()?.model;
-}
-
-function modelKey() {
-  const model = runModel();
-  return model ? `${model.provider}/${model.id}` : "";
-}
-
-function engineMenuItems(): MenuItem[] {
-  return availableAgents()
-    .filter((agent) => agent.id === activeAgentId() || (agent.enabled !== false && agent.available))
-    .map((agent) => ({ label: agent.name, checked: agent.id === activeAgentId(), onSelect: () => void switchAgentHarness(agent.id) }));
-}
-
-function modelMenuItems(): MenuItem[] {
-  const agentName = activeAgent().name;
-  const current = modelKey();
-  return availableModels().map((model) => ({
-    label: dedupeModelLabel(model.name || model.id, agentName),
-    checked: `${model.provider}/${model.id}` === current,
-    onSelect: () => void chooseModel(model),
-  }));
-}
-
-function thinkingMenuItems(): MenuItem[] {
-  const level = draftThinkingLevel() ?? sessionState()?.thinkingLevel;
-  return thinkingLevels().map((option) => ({
-    label: thinkingText(option).label,
-    checked: option === level,
-    onSelect: () => void chooseThinkingLevel(option),
-  }));
-}
-
-function configChoices(config: SessionModelConfig) {
-  return config.type === "boolean"
-    ? [{ value: true, name: tr("On", "开启") }, { value: false, name: tr("Off", "关闭") }]
-    : (config.options ?? []);
-}
-
-function configMenuItems(config: SessionModelConfig): MenuItem[] {
-  return configChoices(config).map((choice) => ({
-    label: choice.name,
-    checked: choice.value === config.currentValue,
-    onSelect: () => void chooseModelConfig(config.id, choice.value),
-  }));
-}
-
-/**
- * How the conversation runs — the engine, the model, how deep it thinks, and
- * whatever model-adjacent selector that engine reports — as native submenus
- * checked at the value in use. Shared between `PersonaHeader` and the empty
- * persona welcome stage.
- */
-export function personaRunMenuItems(): MenuItem[] {
-  return [
-    { label: tr("Engine", "引擎"), submenu: engineMenuItems() },
-    { label: tr("Model", "模型"), submenu: modelMenuItems() },
-    ...(thinkingLevels().length > 1 ? [{ label: tr("Thinking", "思考深度"), submenu: thinkingMenuItems() }] : []),
-    ...(sessionState()?.modelConfigs ?? []).map((config) => ({ label: config.name, submenu: configMenuItems(config) })),
-  ];
-}
-
 /** Compact summary of the active personal agent's engine, model, thinking depth, and model configs. */
 export function personaRunSummary(): string {
-  const agentName = activeAgent().name;
-  const parts = [agentName];
-  const model = runModel();
-  if (model && model.provider !== "unknown") {
-    parts.push(dedupeModelLabel(model.name || model.id, agentName));
-  }
-  const level = draftThinkingLevel() ?? sessionState()?.thinkingLevel;
-  if (thinkingLevels().length > 1 && level && level !== "off") {
-    parts.push(thinkingText(level).label);
-  }
-  for (const config of sessionState()?.modelConfigs ?? []) {
-    if (config.type === "boolean") {
-      if (config.currentValue) parts.push(config.name);
-    } else {
-      const choice = configChoices(config).find((item) => item.value === config.currentValue);
-      if (choice?.name) parts.push(choice.name);
-    }
-  }
-  return parts.join(" · ");
+  return personaAdapterRunSummary(defaultPersonaEngineAdapter());
 }
 
 async function confirmDeletePersona(sessionId: string, title: string) {
@@ -179,7 +87,7 @@ async function confirmDeletePersona(sessionId: string, title: string) {
  */
 type PersonaHeaderSession = Pick<DaemonSession, "id" | "title" | "cwd" | "persona" | "personaId" | "avatar" | "coat" | "description">;
 
-export function PersonaHeader(props: { reading?: boolean; persona?: () => PersonaHeaderSession | undefined; topInset?: number; runMenuItems?: () => MenuItem[]; showNewConversation?: boolean }) {
+export function PersonaHeader(props: { reading?: boolean; persona?: () => PersonaHeaderSession | undefined; topInset?: number; engineAdapter?: PersonaEngineAdapter | null; engineTestIDPrefix?: string; showNewConversation?: boolean }) {
   const editing = signal(false);
   const name = signal("");
   const nameWidth = signal(0);
@@ -188,9 +96,13 @@ export function PersonaHeader(props: { reading?: boolean; persona?: () => Person
   const hovered = signal(false);
   const menuOpen = signal(false);
   const avatarOpen = signal(false);
+  const engineOpen = signal(false);
+  const capsuleRef = signal<ViewRef | undefined>(undefined);
   const hoverAmount = createAnimatedValue(0);
   const persona = () => props.persona?.() ?? activePersonaSession();
   const title = () => persona()?.title || "Pip";
+  const engineAdapter = () => (props.engineAdapter === undefined ? defaultPersonaEngineAdapter() : props.engineAdapter);
+  const engineAnchor = () => (engineOpen() && engineAdapter() ? capsuleRef() : undefined);
 
   const driveHover = (on: boolean) => {
     if (hovered() === on) return;
@@ -253,7 +165,9 @@ export function PersonaHeader(props: { reading?: boolean; persona?: () => Person
       { label: tr("Change Avatar…", "更换头像…"), onSelect: () => avatarOpen.set(true) },
       { label: tr("Reset Avatar", "恢复默认头像"), disabled: !current.avatar, onSelect: () => void resetPersonalAgentAvatar(current.id) },
       { type: "separator" },
-      ...(props.runMenuItems?.() ?? personaRunMenuItems()),
+      ...(engineAdapter()
+        ? [{ label: tr("Engine & Model…", "引擎与模型…"), onSelect: () => engineOpen.set(true) }]
+        : []),
       { type: "separator" },
       { label: tr("Open PERSONA.md", "打开 PERSONA.md"), onSelect: () => void openLocalFile(`${dir}/PERSONA.md`) },
       { label: tr("Open MEMORY.md", "打开 MEMORY.md"), onSelect: () => void openLocalFile(`${dir}/MEMORY.md`) },
@@ -301,7 +215,7 @@ export function PersonaHeader(props: { reading?: boolean; persona?: () => Person
     );
   };
 
-  const active = () => hovered() || editing() || menuOpen() || avatarOpen();
+  const active = () => hovered() || editing() || menuOpen() || avatarOpen() || engineOpen();
   const mascot = () => !persona()?.avatar;
   const playful = () => hovered() && mascot();
   const coat = () => personaCoatOf(persona());
@@ -330,6 +244,9 @@ export function PersonaHeader(props: { reading?: boolean; persona?: () => Person
           onMouseLeave={() => driveHover(false)}
         >
           <View
+            ref={(ref) => {
+              if (ref) capsuleRef.set(ref);
+            }}
             testID="persona-header-capsule"
             class={`pointer-events-auto ${uiHeight(PILL_HEIGHT)} max-w-72 flex-row items-center pl-1 pr-1.5 ${capsuleSurface(active())}`}
             style={{ ...(PILL_GLASS ?? {}), transform: [{ translateY: capsuleLift }] }}
@@ -469,6 +386,28 @@ export function PersonaHeader(props: { reading?: boolean; persona?: () => Person
               <Icon name="more" size={12} tone="muted-foreground" />
             </BaseButton>
           </View>
+          <If when={engineAnchor()}>
+            {(anchor) => (
+              <Overlay
+                anchor={anchor()}
+                placement="bottom"
+                align="center"
+                offset={10}
+                margin={12}
+                onPressOutside={() => engineOpen.set(false)}
+                onCancel={() => engineOpen.set(false)}
+              >
+                <View testID="persona-run-popup" class={`overflow-hidden ${POPUP}`} style={{ ...GLASS_REGULAR, ...popupStyle("bottom", "center") }}>
+                  <PersonaRunPanel
+                    testIDPrefix={props.engineTestIDPrefix ?? "persona-run"}
+                    adapter={engineAdapter()!}
+                    active={() => engineOpen()}
+                    onClose={() => engineOpen.set(false)}
+                  />
+                </View>
+              </Overlay>
+            )}
+          </If>
         </View>
       </View>
     </If>

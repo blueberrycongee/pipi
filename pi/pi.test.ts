@@ -4,8 +4,8 @@ import { type Exit, PiClient, type Transport } from "./client";
 import { DaemonClient } from "./daemon";
 import { createLineSplitter } from "./jsonl";
 import { sessionTitle } from "./sessions";
-import { firstVisualRowDiff, type Row, sameVisualRows, stripRunawayProtocolShell, Transcript, toolSummary, visibleEditVersions, withoutPreamble, withoutImageNotes } from "./transcript";
-import { type ActivityRow, buildDisplayRows, classifyTool, describeActivity, describeToolCall, describeToolsSummary, displayRowIds, elapsedSeconds, spokenDuration, stableDisplayRows, type TurnHeaderRow } from "./turns";
+import { firstVisualRowDiff, type Row, sameVisualRows, stripRunawayProtocolShell, stripSilentProtocol, Transcript, toolSummary, visibleEditVersions, withoutPreamble, withoutImageNotes } from "./transcript";
+import { type ActivityRow, buildDisplayRows, classifyTool, describeActivity, describeToolCall, describeToolsSummary, DisplayProjector, displayRowIds, elapsedSeconds, extractDiffStats, spokenDuration, stableDisplayRows, type TurnHeaderRow } from "./turns";
 
 
 test("session titles unwrap delegated-task envelopes into readable words", () => {
@@ -2497,6 +2497,272 @@ test("first-class presented_media blocks stream live, survive pending/reload, ke
   });
 });
 
+const personaCardFixture = {
+  eventId: "pb_s_nova",
+  sessionId: "s_nova",
+  personaId: "nova",
+  name: "Nova",
+  description: "Research companion",
+  coat: "shiba",
+  agentId: "pi",
+  agentName: "Pi",
+  model: { provider: "mock", id: "mock-1" },
+  thinkingLevel: "high",
+  createdAt: 1_700_000_000_000,
+};
+const personaPayloadFixture = { pipiPersona: true, ...personaCardFixture };
+
+const beginPersonaAssistantTurn = (t: Transcript) => {
+  t.apply({ type: "message_start", message: { role: "user", content: "go", timestamp: 1 } });
+  t.apply({ type: "message_start", message: { role: "assistant", content: [] } as never });
+};
+
+const personaAssistantUpdate = (t: Transcript, assistantMessageEvent: object) => {
+  t.apply({ type: "message_update", assistantMessageEvent } as never);
+};
+
+const personaVisibleRows = (t: Transcript) =>
+  buildDisplayRows(t.rows(), true, {}, undefined, { persona: true, cwd: "/repo" }).filter(
+    (row) => row.kind === "text" || row.kind === "media" || row.kind === "persona-card",
+  );
+
+const personaVisibleShape = (t: Transcript) =>
+  personaVisibleRows(t).map((row) => (row.kind === "text" ? `text:${row.text}` : row.kind));
+
+const finishPersonaToolEcho = (t: Transcript, toolCallId: string, toolName: string, details?: unknown) => {
+  const text = details ? JSON.stringify(details) : "";
+  const result = { content: [{ type: "text", text }], ...(details ? { details } : {}) };
+  t.apply({ type: "tool_execution_end", toolCallId, toolName, result, isError: false } as never);
+  t.apply({
+    type: "message_end",
+    message: { role: "toolResult", toolCallId, toolName, content: result.content, ...(details ? { details } : {}), isError: false, timestamp: 3 } as never,
+  });
+};
+
+test("persona timeline keeps a persona_create card between the bubbles that bracket it", () => {
+  const t = new Transcript();
+  beginPersonaAssistantTurn(t);
+  personaAssistantUpdate(t, { type: "text_start", contentIndex: 0 });
+  personaAssistantUpdate(t, { type: "text_end", contentIndex: 0, content: "B1" });
+  personaAssistantUpdate(t, { type: "toolcall_start", contentIndex: 1, id: "create1", toolName: "persona_create" });
+  personaAssistantUpdate(t, {
+    type: "toolcall_end",
+    contentIndex: 1,
+    toolCall: { type: "toolCall", id: "create1", name: "persona_create", arguments: { name: "Nova" } },
+  });
+  finishPersonaToolEcho(t, "create1", "persona_create", personaPayloadFixture);
+
+  expect(personaVisibleShape(t)).toEqual(["text:B1", "persona-card"]);
+
+  personaAssistantUpdate(t, { type: "text_start", contentIndex: 2 });
+  personaAssistantUpdate(t, { type: "text_end", contentIndex: 2, content: "B2" });
+  expect(personaVisibleShape(t)).toEqual(["text:B1", "persona-card", "text:B2"]);
+});
+
+test("persona timeline keeps presented media between the bubbles that bracket it", () => {
+  const t = new Transcript();
+  beginPersonaAssistantTurn(t);
+  personaAssistantUpdate(t, { type: "text_start", contentIndex: 0 });
+  personaAssistantUpdate(t, { type: "text_end", contentIndex: 0, content: "B1" });
+  const args = { title: "Gallery", files: [{ path: "/repo/a.png", title: "A" }] };
+  personaAssistantUpdate(t, { type: "toolcall_start", contentIndex: 1, id: "present1", toolName: "present_files" });
+  personaAssistantUpdate(t, {
+    type: "toolcall_end",
+    contentIndex: 1,
+    toolCall: { type: "toolCall", id: "present1", name: "present_files", arguments: args },
+  });
+  t.apply({ type: "tool_execution_start", toolCallId: "present1", toolName: "present_files", args } as never);
+  finishPersonaToolEcho(t, "present1", "present_files");
+
+  expect(personaVisibleShape(t)).toEqual(["text:B1", "media"]);
+
+  personaAssistantUpdate(t, { type: "text_start", contentIndex: 2 });
+  personaAssistantUpdate(t, { type: "text_end", contentIndex: 2, content: "B2" });
+  const visible = personaVisibleRows(t);
+  expect(visible.map((row) => (row.kind === "text" ? `text:${row.text}` : row.kind))).toEqual(["text:B1", "media", "text:B2"]);
+  expect(visible[1].kind === "media" && visible[1].items[0]?.path).toBe("/repo/a.png");
+});
+
+test("persona side-channel cards survive later tool echoes in place without duplicates", () => {
+  const t = new Transcript();
+  beginPersonaAssistantTurn(t);
+  personaAssistantUpdate(t, { type: "text_start", contentIndex: 0 });
+  personaAssistantUpdate(t, { type: "text_end", contentIndex: 0, content: "B1" });
+  personaAssistantUpdate(t, { type: "toolcall_start", contentIndex: 1, id: "create1", toolName: "persona_create" });
+  personaAssistantUpdate(t, {
+    type: "toolcall_end",
+    contentIndex: 1,
+    toolCall: { type: "toolCall", id: "create1", name: "persona_create", arguments: { name: "Nova" } },
+  });
+  personaAssistantUpdate(t, { type: "media_block", contentIndex: 2, block: { type: "created_persona", ...personaCardFixture } });
+
+  const beforeEcho = personaVisibleRows(t);
+  expect(beforeEcho.map((row) => row.kind)).toEqual(["text", "persona-card"]);
+  const cardId = beforeEcho[1].id;
+
+  finishPersonaToolEcho(t, "create1", "persona_create", personaPayloadFixture);
+  const afterEcho = personaVisibleRows(t);
+  expect(afterEcho.map((row) => row.kind)).toEqual(["text", "persona-card"]);
+  expect(afterEcho[1].id).toBe(cardId);
+
+  personaAssistantUpdate(t, { type: "text_start", contentIndex: 3 });
+  personaAssistantUpdate(t, { type: "text_end", contentIndex: 3, content: "B2" });
+  const afterB2 = personaVisibleRows(t);
+  expect(afterB2.map((row) => (row.kind === "text" ? `text:${row.text}` : row.kind))).toEqual(["text:B1", "persona-card", "text:B2"]);
+  expect(afterB2.filter((row) => row.kind === "persona-card")).toHaveLength(1);
+  expect(afterB2[1].id).toBe(cardId);
+});
+
+test("persona side-channel media survives later tool echoes in place without duplicates", () => {
+  const t = new Transcript();
+  beginPersonaAssistantTurn(t);
+  personaAssistantUpdate(t, { type: "text_start", contentIndex: 0 });
+  personaAssistantUpdate(t, { type: "text_end", contentIndex: 0, content: "B1" });
+  const args = { title: "Echo", files: [{ path: "/repo/a.png", title: "A" }] };
+  personaAssistantUpdate(t, { type: "toolcall_start", contentIndex: 1, id: "present1", toolName: "present_files" });
+  personaAssistantUpdate(t, {
+    type: "toolcall_end",
+    contentIndex: 1,
+    toolCall: { type: "toolCall", id: "present1", name: "present_files", arguments: args },
+  });
+  personaAssistantUpdate(t, {
+    type: "media_block",
+    contentIndex: 2,
+    block: {
+      type: "presented_media",
+      title: "Side-channel",
+      items: [{ path: "/repo/a.png", kind: "image", title: "A", width: 640, height: 480, size: 2048, exists: true }],
+    },
+  });
+
+  const beforeEcho = personaVisibleRows(t);
+  expect(beforeEcho.map((row) => row.kind)).toEqual(["text", "media"]);
+  const mediaId = beforeEcho[1].id;
+
+  finishPersonaToolEcho(t, "present1", "present_files", { pipiMedia: true, title: "Echo", items: [{ path: "/repo/a.png", title: "A" }] });
+  const afterEcho = personaVisibleRows(t);
+  expect(afterEcho.map((row) => row.kind)).toEqual(["text", "media"]);
+  expect(afterEcho[1].id).toBe(mediaId);
+
+  personaAssistantUpdate(t, { type: "text_start", contentIndex: 3 });
+  personaAssistantUpdate(t, { type: "text_end", contentIndex: 3, content: "B2" });
+  const afterB2 = personaVisibleRows(t);
+  expect(afterB2.map((row) => (row.kind === "text" ? `text:${row.text}` : row.kind))).toEqual(["text:B1", "media", "text:B2"]);
+  expect(afterB2.filter((row) => row.kind === "media")).toHaveLength(1);
+  expect(afterB2[1].id).toBe(mediaId);
+  expect(afterB2[1].kind === "media" && afterB2[1].items[0]?.width).toBe(640);
+});
+
+test("persona avatar tail moves forward only as later bubbles append", () => {
+  const t = new Transcript();
+  beginPersonaAssistantTurn(t);
+  personaAssistantUpdate(t, { type: "text_start", contentIndex: 0 });
+  personaAssistantUpdate(t, { type: "text_end", contentIndex: 0, content: "B1" });
+  personaAssistantUpdate(t, { type: "media_block", contentIndex: 1, block: { type: "created_persona", ...personaCardFixture } });
+
+  let visible = personaVisibleRows(t);
+  expect(visible.map((row) => row.kind)).toEqual(["text", "persona-card"]);
+  expect(visible[0].kind === "text" && visible[0].pip?.tail).toBe(false);
+  expect(visible[1].kind === "persona-card" && visible[1].pip?.tail).toBe(true);
+
+  personaAssistantUpdate(t, { type: "text_start", contentIndex: 2 });
+  personaAssistantUpdate(t, { type: "text_end", contentIndex: 2, content: "B2" });
+  visible = personaVisibleRows(t);
+  expect(visible.map((row) => row.kind)).toEqual(["text", "persona-card", "text"]);
+  expect(visible[1].kind === "persona-card" && visible[1].pip?.tail).toBe(false);
+  expect(visible[2].kind === "text" && visible[2].pip?.tail).toBe(true);
+});
+
+test("persona live and reloaded timelines order cards and media identically", () => {
+  const assistantContent = [
+    { type: "text", text: "B1" },
+    { type: "toolCall", id: "create1", name: "persona_create", arguments: { name: "Nova" } },
+    { type: "created_persona", ...personaCardFixture },
+    { type: "text", text: "B2" },
+  ];
+  const live = new Transcript();
+  beginPersonaAssistantTurn(live);
+  personaAssistantUpdate(live, { type: "text_start", contentIndex: 0 });
+  personaAssistantUpdate(live, { type: "text_end", contentIndex: 0, content: "B1" });
+  personaAssistantUpdate(live, { type: "toolcall_start", contentIndex: 1, id: "create1", toolName: "persona_create" });
+  personaAssistantUpdate(live, {
+    type: "toolcall_end",
+    contentIndex: 1,
+    toolCall: { type: "toolCall", id: "create1", name: "persona_create", arguments: { name: "Nova" } },
+  });
+  personaAssistantUpdate(live, { type: "media_block", contentIndex: 2, block: { type: "created_persona", ...personaCardFixture } });
+  personaAssistantUpdate(live, { type: "text_start", contentIndex: 3 });
+  personaAssistantUpdate(live, { type: "text_end", contentIndex: 3, content: "B2" });
+  finishPersonaToolEcho(live, "create1", "persona_create", personaPayloadFixture);
+  live.apply({ type: "message_end", message: { role: "assistant", content: assistantContent, stopReason: "stop", timestamp: 4 } as never });
+
+  const reloaded = new Transcript();
+  reloaded.load(
+    [
+      { role: "user", content: "go", timestamp: 1 } as never,
+      {
+        role: "toolResult",
+        toolCallId: "create1",
+        toolName: "persona_create",
+        content: [{ type: "text", text: JSON.stringify(personaPayloadFixture) }],
+        details: personaPayloadFixture,
+        isError: false,
+        timestamp: 3,
+      } as never,
+      { role: "assistant", content: assistantContent, stopReason: "stop", timestamp: 4 } as never,
+    ],
+    false,
+  );
+  expect(personaVisibleShape(live)).toEqual(["text:B1", "persona-card", "text:B2"]);
+  expect(personaVisibleShape(reloaded)).toEqual(personaVisibleShape(live));
+
+  const mediaContent = [
+    { type: "text", text: "B1" },
+    { type: "toolCall", id: "present1", name: "present_files", arguments: { title: "Echo", files: [{ path: "/repo/a.png", title: "A" }] } },
+    {
+      type: "presented_media",
+      title: "Side-channel",
+      items: [{ path: "/repo/a.png", kind: "image", title: "A", width: 640, height: 480, size: 2048, exists: true }],
+    },
+    { type: "text", text: "B2" },
+  ];
+  const mediaLive = new Transcript();
+  beginPersonaAssistantTurn(mediaLive);
+  personaAssistantUpdate(mediaLive, { type: "text_start", contentIndex: 0 });
+  personaAssistantUpdate(mediaLive, { type: "text_end", contentIndex: 0, content: "B1" });
+  personaAssistantUpdate(mediaLive, { type: "toolcall_start", contentIndex: 1, id: "present1", toolName: "present_files" });
+  personaAssistantUpdate(mediaLive, {
+    type: "toolcall_end",
+    contentIndex: 1,
+    toolCall: { type: "toolCall", id: "present1", name: "present_files", arguments: { title: "Echo", files: [{ path: "/repo/a.png", title: "A" }] } },
+  });
+  personaAssistantUpdate(mediaLive, { type: "media_block", contentIndex: 2, block: mediaContent[2] });
+  personaAssistantUpdate(mediaLive, { type: "text_start", contentIndex: 3 });
+  personaAssistantUpdate(mediaLive, { type: "text_end", contentIndex: 3, content: "B2" });
+  finishPersonaToolEcho(mediaLive, "present1", "present_files", { pipiMedia: true, title: "Echo", items: [{ path: "/repo/a.png", title: "A" }] });
+  mediaLive.apply({ type: "message_end", message: { role: "assistant", content: mediaContent, stopReason: "stop", timestamp: 4 } as never });
+
+  const mediaReloaded = new Transcript();
+  mediaReloaded.load(
+    [
+      { role: "user", content: "go", timestamp: 1 } as never,
+      {
+        role: "toolResult",
+        toolCallId: "present1",
+        toolName: "present_files",
+        content: [{ type: "text", text: "" }],
+        details: { pipiMedia: true, title: "Echo", items: [{ path: "/repo/a.png", title: "A" }] },
+        isError: false,
+        timestamp: 3,
+      } as never,
+      { role: "assistant", content: mediaContent, stopReason: "stop", timestamp: 4 } as never,
+    ],
+    false,
+  );
+  expect(personaVisibleShape(mediaLive)).toEqual(["text:B1", "media", "text:B2"]);
+  expect(personaVisibleShape(mediaReloaded)).toEqual(personaVisibleShape(mediaLive));
+});
+
 test("message_edit preserves the answer row and all versions, with no streamed confirmation bubble", () => {
   const t = new Transcript();
   t.load([{ role: "user", content: "hi", timestamp: 1 }, { role: "assistant", content: [{ type: "text", text: "original" }], timestamp: 2, editKey: "answer", stopReason: "stop" } as never]);
@@ -2651,6 +2917,57 @@ test("a pure no-op background wake withholds <no-reply/> live and replays withou
   expect(edited.rows()[0].kind).toBe("delivery");
 });
 
+test("stripSilentProtocol removes standalone protocol endings without touching inline or fenced discussion", () => {
+  expect(stripSilentProtocol("<no-reply/>")).toBe("");
+  expect(stripSilentProtocol("  <no-reply />  ")).toBe("");
+  expect(stripSilentProtocol("<no-reply\n/>")).toBe("");
+  expect(stripSilentProtocol("`<no-reply/>`")).toBe("");
+  expect(stripSilentProtocol("``<no-reply/>``")).toBe("");
+  expect(stripSilentProtocol("[edited]")).toBe("");
+  expect(stripSilentProtocol("<no-reply/>\n\n<no-reply />")).toBe("");
+  expect(stripSilentProtocol("记住了。\n\n<no-reply/>\n")).toBe("记住了。");
+  expect(stripSilentProtocol("第一段\n<no-reply/>\n\n第二段")).toBe("第一段\n\n第二段");
+  expect(stripSilentProtocol("Done <no-reply/>")).toBe("Done <no-reply/>");
+  const fenced = "```xml\n<no-reply/>\n```";
+  expect(stripSilentProtocol(fenced)).toBe(fenced);
+});
+
+test("a real user message followed by a bare protocol ending never gets an assistant bubble", () => {
+  const prompt = "使用 Devinswe2.1 记得是 2.1";
+  const live = new Transcript(() => "en", { persona: () => true });
+  const update = (assistantMessageEvent: object) => live.apply({ type: "message_update", assistantMessageEvent } as never);
+  live.apply({ type: "agent_start" });
+  live.apply({ type: "message_start", message: { role: "user", content: prompt, timestamp: 1 } as never });
+  live.apply({ type: "message_start", message: { role: "assistant", content: [] } as never });
+  update({ type: "text_start", contentIndex: 0 });
+  for (const delta of [" ", "<no-reply", " />", "\n"]) {
+    update({ type: "text_delta", contentIndex: 0, delta });
+    expect(live.rows().some((row) => row.kind === "text")).toBe(false);
+  }
+  update({ type: "text_end", contentIndex: 0, content: " <no-reply /> \n" });
+  live.apply({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: " <no-reply /> \n" }], stopReason: "stop", timestamp: 2 } as never });
+  live.apply({ type: "agent_settled" });
+  expect(live.rows().map((row) => row.kind)).toEqual(["user"]);
+  expect(buildDisplayRows(live.rows(), false, {}, undefined, { persona: true }).map((row) => row.kind)).toEqual(["user"]);
+
+  for (const ending of ["<no-reply/>", "  <no-reply />  ", "`<no-reply/>`", "[edited]"]) {
+    const replayed = new Transcript(() => "en", { persona: () => true });
+    replayed.load([
+      { role: "user", content: prompt, timestamp: 1 } as never,
+      { role: "assistant", content: [{ type: "text", text: ending }], stopReason: "stop", timestamp: 2 } as never,
+    ]);
+    expect(replayed.rows().map((row) => row.kind)).toEqual(["user"]);
+  }
+
+  const substantive = new Transcript(() => "en", { persona: () => true });
+  substantive.load([
+    { role: "user", content: prompt, timestamp: 1 } as never,
+    { role: "assistant", content: [{ type: "text", text: "记住了。\n\n<no-reply/>" }], stopReason: "stop", timestamp: 2 } as never,
+  ]);
+  expect(substantive.rows().some((row) => row.kind === "text" && row.text === "记住了。")).toBe(true);
+  expect(substantive.rows().some((row) => row.kind === "text" && row.text.includes("<no-reply"))).toBe(false);
+});
+
 test("a background relay that reviews screenshots before session_send withholds <no-reply/> live and replays identically", () => {
   const envelope = '<pipi-message from="s_child" title="Worker" agent="Pi" status="idle">\ndeploy finished\n</pipi-message>';
   const readCall = { type: "toolCall", id: "read1", name: "read_file", arguments: { path: "screen-1.png" } };
@@ -2790,7 +3107,7 @@ test("a runaway prompt shell in a background relay is scrubbed without losing or
   expect(failed.rows().some((row) => row.kind === "tool" && row.silentOrchestration)).toBe(false);
 });
 
-test("<no-reply/> survives in user, non-persona, file-delivery, and substantive-prose turns", () => {
+test("<no-reply/> is stripped in persona turns but survives in user, non-persona, and inline prose", () => {
   const genuine = new Transcript(() => "en", { persona: () => true });
   genuine.load([
     { role: "user", content: "what does <no-reply/> mean?", timestamp: 1 } as never,
@@ -2805,7 +3122,8 @@ test("<no-reply/> survives in user, non-persona, file-delivery, and substantive-
     } as never,
     { role: "toolResult", toolCallId: "send1", toolName: "session_send", content: [{ type: "text", text: '{"id":"s_next"}' }], isError: false, timestamp: 3 } as never,
   ]);
-  expect(genuine.rows().some((row) => row.kind === "text" && row.text === "<no-reply/>")).toBe(true);
+  expect(genuine.rows().some((row) => row.kind === "text" && row.text === "<no-reply/>")).toBe(false);
+  expect(genuine.rows().some((row) => row.kind === "tool" && row.name === "session_send")).toBe(true);
 
   const envelope = '<pipi-message from="s_child" title="Worker" agent="Pi" status="idle">\nfinished\n</pipi-message>';
   const sendResultSuccess = { role: "toolResult", toolCallId: "send1", toolName: "session_send", content: [{ type: "text", text: '{"id":"s_next"}' }], isError: false, timestamp: 3 };
@@ -2829,7 +3147,7 @@ test("<no-reply/> survives in user, non-persona, file-delivery, and substantive-
   expect(noRelay.rows().some((row) => row.kind === "text" && row.text === "<no-reply/>")).toBe(false);
   expect(noRelay.rows().find((row) => row.kind === "tool" && row.name === "read_file")).toMatchObject({ status: "done", silentOrchestration: true });
 
-  // Presenting files is itself a user-facing delivery, so the protocol ending stays visible.
+  // Presenting files is itself a user-facing delivery; the delivery stays while the raw protocol ending does not.
   const presented = new Transcript(() => "en", { persona: () => true });
   presented.load([
     { role: "user", content: envelope, timestamp: 1 } as never,
@@ -2846,7 +3164,8 @@ test("<no-reply/> survives in user, non-persona, file-delivery, and substantive-
     } as never,
     { role: "toolResult", toolCallId: "present1", toolName: "present_files", content: [{ type: "text", text: "presented" }], isError: false, timestamp: 4 } as never,
   ]);
-  expect(presented.rows().some((row) => row.kind === "text" && row.text === "<no-reply/>")).toBe(true);
+  expect(presented.rows().some((row) => row.kind === "text" && row.text === "<no-reply/>")).toBe(false);
+  expect(presented.rows().some((row) => row.kind === "tool" && row.name === "present_files")).toBe(true);
 
   const failed = new Transcript(() => "en", { persona: () => true });
   failed.load([
@@ -2862,7 +3181,7 @@ test("<no-reply/> survives in user, non-persona, file-delivery, and substantive-
     } as never,
     { role: "toolResult", toolCallId: "send1", toolName: "session_send", content: [{ type: "text", text: "no such session" }], isError: true, timestamp: 3 } as never,
   ]);
-  expect(failed.rows().some((row) => row.kind === "text" && row.text === "<no-reply/>")).toBe(true);
+  expect(failed.rows().some((row) => row.kind === "text" && row.text === "<no-reply/>")).toBe(false);
   expect(failed.rows().some((row) => row.kind === "tool" && row.silentOrchestration)).toBe(false);
 
   // The protocol exception is persona-scoped: a non-personal session renders even the same successful relay literally.
@@ -2882,8 +3201,8 @@ test("<no-reply/> survives in user, non-persona, file-delivery, and substantive-
   ]);
   expect(nonPersona.rows().some((row) => row.kind === "text" && row.text === "<no-reply/>")).toBe(true);
 
-  // Even in a qualifying relay turn, the marker is ending-scoped: followed by
-  // substantive prose it is not a silent ending and stays visible.
+  // A standalone marker block is protocol noise even when a later block carries
+  // the substantive answer; the answer survives without the noise.
   const embedded = new Transcript(() => "en", { persona: () => true });
   embedded.load([
     { role: "user", content: envelope, timestamp: 1 } as never,
@@ -2899,7 +3218,7 @@ test("<no-reply/> survives in user, non-persona, file-delivery, and substantive-
       timestamp: 2,
     } as never,
   ]);
-  expect(embedded.rows().some((row) => row.kind === "text" && row.text === "<no-reply/>")).toBe(true);
+  expect(embedded.rows().some((row) => row.kind === "text" && row.text === "<no-reply/>")).toBe(false);
   expect(embedded.rows().some((row) => row.kind === "text" && row.text === "Actually, this needs a decision.")).toBe(true);
 
   // Inline in substantive prose the characters are part of what was said, not a
@@ -2939,7 +3258,7 @@ test("session_start calls in a trailing delegation-only slice add no visible per
   expect(display.some((row) => row.kind === "text" && row.text === "Chart below — Codex on the numbers, Pi on the test.")).toBe(true);
 });
 
-test("a failed background relay restores a held <no-reply/> instead of filtering it", () => {
+test("a failed background relay still never exposes a held <no-reply/>", () => {
   const envelope = '<pipi-message from="s_child" title="Worker" agent="Pi" status="idle">\nfinished\n</pipi-message>';
   const sendCall = { type: "toolCall", id: "send1", name: "session_send", arguments: { session: "s_missing", message: "continue" } };
   const t = new Transcript(() => "en", { persona: () => true });
@@ -2957,7 +3276,8 @@ test("a failed background relay restores a held <no-reply/> instead of filtering
   update({ type: "text_delta", contentIndex: 0, delta: "<no-reply/>" });
   expect(t.rows().some((row) => row.kind === "text")).toBe(false);
   t.apply({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "<no-reply/>" }], stopReason: "stop", timestamp: 3 } as never });
-  expect(t.rows().some((row) => row.kind === "text" && row.text === "<no-reply/>")).toBe(true);
+  expect(t.rows().some((row) => row.kind === "text" && row.text === "<no-reply/>")).toBe(false);
+  expect(t.rows().some((row) => row.kind === "tool" && row.name === "session_send")).toBe(true);
 });
 
 test("a coalesced burst echo confirms its separate bubbles without a combined twin", () => {
@@ -3032,4 +3352,181 @@ test("a warm reload expands a coalesced wire message back into the bubbles it st
   detached.load([{ role: "user", content: "warm one\n\nwarm two", timestamp: 20 } as never]);
   detached.restoreBursts([{ key: key!, parts: [{ text: "warm one", images: 0 }, { text: "warm two", images: 0 }] }]);
   expect(detached.rows().filter((row) => row.kind === "user").map((row) => (row.kind === "user" ? row.text : ""))).toEqual(["warm one", "warm two"]);
+});
+
+
+function expectProjectorMatches(
+  rows: readonly Row[],
+  running: boolean,
+  folds: Parameters<typeof buildDisplayRows>[2] = {},
+  context?: { cwd?: string; home?: string; persona?: boolean; lang?: "en" | "zh" },
+  projector = new DisplayProjector(),
+) {
+  const fullProcessOf = new Map<string, string>();
+  const incrementalProcessOf = new Map<string, string>();
+  const full = buildDisplayRows(rows, running, folds, fullProcessOf, context);
+  const incremental = projector.project(rows, running, folds, incrementalProcessOf, context);
+  expect(incremental).toEqual(full);
+  expect(Array.from(incrementalProcessOf.entries())).toEqual(Array.from(fullProcessOf.entries()));
+  return { full, incremental, projector };
+}
+
+test("extractDiffStats caches unified diff, explicit counts, and old/new text by immutable tool row", () => {
+  const unified: Row = {
+    kind: "tool",
+    id: "diff-tool",
+    name: "edit",
+    args: { path: "a.ts" },
+    status: "done",
+    output: "",
+    images: 0,
+    details: { diff: "--- a/a.ts\n+++ b/a.ts\n@@\n-old\n+new\n+more" },
+  };
+  expect(extractDiffStats(unified as never)).toEqual({ added: 2, removed: 1 });
+  expect(extractDiffStats(unified as never)).toBe(extractDiffStats(unified as never));
+
+  const explicit: Row = { kind: "tool", id: "counts-tool", name: "edit", args: {}, status: "done", output: "", images: 0, details: { added: 4, removed: 2 } };
+  expect(extractDiffStats(explicit as never)).toEqual({ added: 4, removed: 2 });
+  expect(extractDiffStats(explicit as never)).toBe(extractDiffStats(explicit as never));
+
+  const replacement: Row = {
+    kind: "tool",
+    id: "replacement-tool",
+    name: "edit",
+    args: { old_string: "one\ntwo", new_string: "one\ntwo\nthree" },
+    status: "done",
+    output: "",
+    images: 0,
+  };
+  expect(extractDiffStats(replacement as never)).toEqual({ added: 3, removed: 2 });
+  expect(extractDiffStats(replacement as never)).toBe(extractDiffStats(replacement as never));
+});
+
+test("DisplayProjector exactly matches full projection for coding rows, folds, queued suffixes, and turnStart wakes", () => {
+  const rows: Row[] = [
+    { kind: "user", id: "u1", text: "fix it", images: 0 },
+    { kind: "thinking", id: "th1", text: "inspect", streaming: false, redacted: false, durationMs: 4, turnMs: 20 },
+    {
+      kind: "tool",
+      id: "edit1",
+      name: "edit",
+      args: { path: "a.ts" },
+      status: "done",
+      output: "",
+      images: 0,
+      details: { diff: "--- a/a.ts\n+++ b/a.ts\n@@\n-old\n+new" },
+    },
+    { kind: "text", id: "answer1", text: "Done", streaming: false, final: true },
+    { kind: "user", id: "u2", text: "continue", images: 0 },
+    { kind: "thinking", id: "wake1", text: "wake", streaming: false, redacted: false, turnStart: true, turnMs: 7 },
+    { kind: "tool", id: "wake-tool", name: "read", args: { path: "b.ts" }, status: "running", output: "", images: 0, turnStart: true },
+    { kind: "text", id: "live-commentary", text: "checking", streaming: true },
+  ];
+  const chosen = new Map<string, boolean>();
+  const said = new Map<string, boolean>();
+  const folds = {
+    chosen: (id: string) => chosen.get(id),
+    said: (id: string) => said.get(id),
+    byDefault: (_id: string, working: boolean) => working,
+    keepMounted: () => true,
+  };
+  const projector = new DisplayProjector();
+  for (const running of [true, false]) expectProjectorMatches(rows, running, folds, { cwd: "/repo", home: "/home/me", lang: "en" }, projector);
+
+  const queuedSuffix: Row[] = [...rows, { kind: "user", id: "queued", text: "queued", images: 0, queued: true }];
+  expectProjectorMatches(queuedSuffix, true, folds, { cwd: "/repo", home: "/home/me", lang: "en" }, projector);
+
+  chosen.set("turn:wake1", true);
+  said.set("turn:wake1", true);
+  expectProjectorMatches(rows, true, folds, { cwd: "/repo", home: "/home/me", lang: "en" }, projector);
+  chosen.set("turn:wake1", false);
+  said.set("turn:wake1", false);
+  expectProjectorMatches(rows, true, folds, { cwd: "/repo", home: "/home/me", lang: "en" }, projector);
+});
+
+test("DisplayProjector matches full projection through live streaming deltas and reuses settled turn rows", () => {
+  const t = new Transcript();
+  t.load([
+    { role: "user", content: "initial", timestamp: 1 } as never,
+    {
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: "inspect first" },
+        { type: "text", text: "Initial answer" },
+      ],
+      stopReason: "stop",
+      timestamp: 2,
+    } as never,
+  ]);
+  t.apply({ type: "message_start", message: { role: "user", content: "stream now", timestamp: 3 } as never });
+  t.apply({ type: "message_start", message: { role: "assistant", content: [], stopReason: "pending", timestamp: 4 } as never });
+  const update = (assistantMessageEvent: object) => t.apply({ type: "message_update", assistantMessageEvent } as never);
+  update({ type: "text_start", contentIndex: 0 });
+
+  const projector = new DisplayProjector();
+  const compare = (running: boolean) => expectProjectorMatches(t.rows(), running, {}, { lang: "en" }, projector).incremental;
+  const initial = compare(true);
+  const settledHeader = initial.find((row) => row.kind === "turn");
+  expect(settledHeader).toBeDefined();
+
+  for (const delta of ["hello", " world", "\n\n", "next paragraph"]) {
+    update({ type: "text_delta", contentIndex: 0, delta });
+    const projected = compare(true);
+    expect(projected.find((row) => row.kind === "turn" && row.id === settledHeader!.id)).toBe(settledHeader);
+  }
+  update({ type: "text_end", contentIndex: 0, content: "hello world\n\nnext paragraph" });
+  t.apply({
+    type: "message_end",
+    message: { role: "assistant", content: [{ type: "text", text: "hello world\n\nnext paragraph" }], stopReason: "stop", timestamp: 5 } as never,
+  });
+  t.apply({ type: "agent_settled", aborted: false });
+  compare(false);
+});
+
+test("DisplayProjector exactly matches full persona projection for SMS users, cards, media, receipts, and delivery grouping", () => {
+  const card = {
+    eventId: "e1",
+    sessionId: "s1",
+    personaId: "pip",
+    name: "Pip",
+    agentId: "pi",
+    agentName: "Pi",
+    createdAt: 1,
+  };
+  const rows: Row[] = [
+    { kind: "user", id: "u1", text: "hello", images: 0 },
+    { kind: "user", id: "u2", text: "are you there", images: 0 },
+    { kind: "persona-card", id: "card1", card },
+    { kind: "text", id: "bubble1", text: "Yes", streaming: false, final: true },
+    { kind: "media", id: "media1", title: "Shot", items: [{ id: "m1", path: "/repo/shot.png", kind: "image", title: "Shot" }] },
+    { kind: "text", id: "bubble2", text: "Here is the shot", streaming: false, final: true },
+    deliveryRow("pd1", "s_child", "Child", "one"),
+    deliveryRow("pd2", "s_child", "Child", "two"),
+  ];
+  const projector = new DisplayProjector();
+  for (const running of [true, false]) {
+    expectProjectorMatches(rows, running, { chosen: () => true, keepMounted: () => true }, { persona: true, lang: "en" }, projector);
+  }
+});
+
+
+test("DisplayProjector cache hits still evaluate stateful default folds exactly once per projection", () => {
+  const rows: Row[] = [
+    { kind: "user", id: "u-fold-count", text: "go", images: 0 },
+    { kind: "thinking", id: "th-fold-count", text: "working", streaming: true, redacted: false },
+  ];
+  const calls: [string, boolean, boolean][] = [];
+  const folds = {
+    byDefault: (id: string, working: boolean, hasDetails: boolean) => {
+      calls.push([id, working, hasDetails]);
+      return working;
+    },
+  };
+  const projector = new DisplayProjector();
+  projector.project(rows, true, folds);
+  projector.project(rows, true, folds);
+  expect(calls).toEqual([
+    ["turn:th-fold-count", true, true],
+    ["turn:th-fold-count", true, true],
+  ]);
 });

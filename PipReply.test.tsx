@@ -631,6 +631,50 @@ test("clicking a quote preview scrolls the anchored original message back into v
   });
 });
 
+test("focus keeps rich markdown and wrap-boundary incoming bubbles on the same box", async () => {
+  const rich = [
+    "**Release checklist** with `inline code` and enough prose to make the first paragraph wrap close to the bubble boundary in the transcript.",
+    "",
+    "1. Verify the **signed** macOS build and the `notarization` ticket.",
+    "2. Compare every returned width and height before the reply lift.",
+    "3. Keep the same line breaks, padding, radius, and typography in the lifted copy.",
+  ].join("\n");
+  const boundary = "汉".repeat(432);
+
+  const check = async (text: string, boundaryCanary = false) => {
+    const history = JSON.stringify([
+      { role: "assistant", content: [{ type: "text", text }], provider: "test", model: "test", timestamp: 1, stopReason: "stop" },
+    ]);
+    const app = await launch({ "harness.scenario": "history", "harness.history": history });
+    await app.press("id:sidebar-pip");
+    await app.waitFor("id:pip-sms-bubble");
+    const count = app.count("id:pip-sms-bubble");
+    const selector = count === 1 ? "id:pip-sms-bubble" : `id:pip-sms-bubble >> nth=${count - 1}`;
+    const before = app.layout(selector)!;
+    expect(before).toBeTruthy();
+    if (boundaryCanary) {
+      expect(before.width).toBe(503);
+      expect(before.height).toBe(176);
+    }
+
+    await app.rightClick(selector);
+    await app.waitFor("id:pip-message-menu");
+    await app.press("id:pip-menu-reply");
+    await app.waitFor("id:pip-reply-focus-layer");
+    const copy = app.layout("id:pip-reply-focus-bubble")!;
+    const textCopy = app.layout("id:pip-reply-focus-text-bubble")!;
+    for (const box of [copy, textCopy]) {
+      expect(Math.abs(box.x - before.x)).toBeLessThanOrEqual(1);
+      expect(Math.abs(box.y - before.y)).toBeLessThanOrEqual(1);
+      expect(Math.abs(box.width - before.width)).toBeLessThanOrEqual(1);
+      expect(Math.abs(box.height - before.height)).toBeLessThanOrEqual(1);
+    }
+  };
+
+  await check(rich);
+  await check(boundary, true);
+});
+
 test("focus veils the original, coincides with it exactly, and restores it on exit", async () => {
   const app = await launch();
   await openPipWithReply(app);

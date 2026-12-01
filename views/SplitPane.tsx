@@ -80,6 +80,7 @@ import { pipBubbleRows, ProseBlock, proseRows, type ProseRow } from "./Prose";
 import { TranscriptRow, type ChatRow } from "./Rows";
 import { PersonaHeader, personaHeaderClearance } from "./PersonaHeader";
 import { PersonaAvatar } from "./PersonaAvatar";
+import { personaAdapterRunSummary, PersonaRunPanel, type PersonaEngineAdapter } from "./PersonaEnginePanel";
 import { PipWorkingFooter, type PipPresenceScope } from "./PipPresence";
 
 const RUNTIME_MODES: readonly RuntimeMode[] = ["approval-required", "auto-accept-edits", "full-access"];
@@ -924,9 +925,67 @@ function SplitPermissionPicker(props: { chat: SplitChatController; onOpen?: () =
   );
 }
 
+function splitPersonaEngineAdapter(chat: SplitChatController): PersonaEngineAdapter {
+  return {
+    activeAgentId: () => chat.agentId(),
+    personaId: () => chat.personaId() ?? "default",
+    models: () => chat.availableModels(),
+    currentModel: () => chat.currentModel(),
+    thinkingLevels: () => chat.thinkingLevels(),
+    currentThinkingLevel: () => chat.thinkingLevel(),
+    modelConfigs: () => chat.modelConfigs(),
+    chooseModel: (model) => chat.chooseModel(model),
+    chooseThinkingLevel: (level) => chat.chooseThinkingLevel(level),
+    chooseModelConfig: (configId, value) => chat.chooseModelConfig(configId, value),
+    switchEngine: (nextAgentId, explicitChoice) => chat.chooseAgent(nextAgentId, explicitChoice),
+  };
+}
+
+function SplitPersonaWelcomeEngine(props: { chat: SplitChatController; adapter: PersonaEngineAdapter }) {
+  const open = signal(false);
+  return (
+    <Popover
+      open={open()}
+      onOpenChange={(e) => open.set(e.open)}
+      placement="bottom"
+      align="center"
+      offset={8}
+      margin={12}
+      closeOnEscape
+      closeOnPressOutside
+      popupClass={`overflow-hidden ${POPUP}`}
+      popupStyle={popupStyle("bottom", "center")}
+      popupStartingStyle={popupHiddenStyle("bottom", "center")}
+      popupEndingStyle={popupLeavingStyle("bottom", "center")}
+      trigger={
+        <BaseButton
+          testID="split-persona-welcome-engine"
+          accessibilityLabel={tr("Engine, model and thinking settings", "引擎、模型与思考深度")}
+          tooltip={open() ? undefined : tip(tr("Choose engine, model and thinking", "切换引擎、模型与思考深度"))}
+          class={`${uiHeight(26)} max-w-100 flex-row items-center gap-1.5 rounded-full pl-2.5 pr-2 ${PRESS} ${FOCUS_RING} ${
+            open() ? "bg-accent" : "hover:bg-accent active:bg-accent"
+          }`}
+        >
+          <AgentLogo id={props.chat.agentId()} size={12} tone="subtle" />
+          <Text class={`min-w-0 shrink truncate ${uiType("xs")} text-muted-foreground`}>{personaAdapterRunSummary(props.adapter)}</Text>
+          <Icon name="chevronDown" size={11} tone="subtle" />
+        </BaseButton>
+      }
+    >
+      <PersonaRunPanel
+        testIDPrefix="split-persona-run"
+        adapter={props.adapter}
+        active={() => open()}
+        onClose={() => open.set(false)}
+      />
+    </Popover>
+  );
+}
+
 // ── Live split chat view ────────────────────────────────────────────────────
 
 function SplitChatView(props: { chat: SplitChatController }) {
+  const engineAdapter = splitPersonaEngineAdapter(props.chat);
   let list: ListRef | undefined;
   let ending: ViewRef | undefined;
   const scrollMode = signal<ScrollMode>("tail");
@@ -1244,6 +1303,10 @@ function SplitChatView(props: { chat: SplitChatController }) {
   const persona = () => props.chat.isPersona();
   const personaRecord = () => (persona() ? daemonSessionOfId(props.chat.daemonId()) : undefined);
   const presence: PipPresenceScope = {
+    personaId: () => personaRecord()?.personaId ?? (persona() ? "default" : undefined),
+    daemonId: () => props.chat.daemonId(),
+    isPersona: persona,
+    personaName: () => personaRecord()?.title ?? props.chat.title(),
     status: props.chat.liveStatus,
     avatar: props.chat.personaAvatar,
     coat: props.chat.personaCoat,
@@ -1381,6 +1444,9 @@ function SplitChatView(props: { chat: SplitChatController }) {
                 <Text class={`max-w-72 text-center ${uiType("xs")} text-destructive`}>{err()}</Text>
               )}
             </If>
+            <If when={persona()}>
+              <SplitPersonaWelcomeEngine chat={props.chat} adapter={engineAdapter} />
+            </If>
           </View>
         }
       >
@@ -1474,7 +1540,7 @@ function SplitChatView(props: { chat: SplitChatController }) {
       />
 
       <If when={persona() && hasRows()}>
-        <PersonaHeader reading persona={() => personaRecord() ?? (persona() ? ({ id: props.chat.daemonId() ?? "", title: props.chat.personaName(), persona: true, personaId: props.chat.personaId(), cwd: props.chat.cwd(), avatar: props.chat.personaAvatar(), coat: props.chat.personaCoat(), description: props.chat.personaDescription() }) : undefined)} topInset={0} runMenuItems={() => []} showNewConversation={false} />
+        <PersonaHeader reading persona={() => personaRecord() ?? (persona() ? ({ id: props.chat.daemonId() ?? "", title: props.chat.personaName(), persona: true, personaId: props.chat.personaId(), cwd: props.chat.cwd(), avatar: props.chat.personaAvatar(), coat: props.chat.personaCoat(), description: props.chat.personaDescription() }) : undefined)} topInset={0} engineAdapter={engineAdapter} engineTestIDPrefix="split-persona-run" showNewConversation={false} />
       </If>
 
       {/* Unified Composer — exact same component & capabilities as the primary pane, docked over the transcript's measured foot. */}

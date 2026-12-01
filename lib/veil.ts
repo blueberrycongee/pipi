@@ -154,6 +154,11 @@ export function rowVeil(id: string): RowVeil {
   return v;
 }
 
+/** Returns the `RowVeil` for row `id` only when one already exists. */
+export function peekRowVeil(id: string): RowVeil | undefined {
+  return rowVeils.get(id);
+}
+
 /** Begins a document pass on `v`, determining whether initial elements should seed without fading. */
 export function beginVeilPass(v: RowVeil, totalChars: number, streaming: boolean): void {
   if (!v.initialized) {
@@ -351,8 +356,35 @@ export function sliceChunks(chunks: readonly VeilChunk[], start: number, end: nu
   return out;
 }
 
+function disposeRowVeil(v: RowVeil): void {
+  for (const node of v.blockNodes.values()) {
+    const stop = (node as { stop?: () => unknown } | null | undefined)?.stop;
+    if (typeof stop === "function") void stop.call(node);
+  }
+  v.blockNodes.clear();
+  v.elems.clear();
+}
+
+/** Evicts the veil state of rows whose conversation surface is being released. */
+export function evictVeilRows(ids: Iterable<string>): void {
+  for (const id of ids) {
+    const v = rowVeils.get(id);
+    if (v) {
+      disposeRowVeil(v);
+      rowVeils.delete(id);
+    }
+    seededVeilIds.delete(id);
+    seededVeilIds.delete(`turn:${id}`);
+    seededVeilIds.delete(`act:${id}`);
+    seededVeilIds.delete(`media:${id}`);
+    seededVeilIds.delete(`persona:${id}`);
+    seededVeilIds.delete(`${id}#actions`);
+  }
+}
+
 /** Clears all veil states across session switches. */
 export function clearVeils(): void {
+  for (const v of rowVeils.values()) disposeRowVeil(v);
   rowVeils.clear();
   seededVeilIds.clear();
 }

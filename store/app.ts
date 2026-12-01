@@ -298,7 +298,9 @@ const openDaemonId = signal<string | undefined>(undefined);
 /** Sessions the user just asked to stop, before the daemon's own `stopping` push lands. */
 const localStoppingIds = signal<string[]>([]);
 /** The daemon session whose rows are still the visible surface while a switch is in flight. */
-let visibleSurfaceDaemonId: string | undefined;
+const visibleSurfaceDaemonId = signal<string | undefined>(undefined);
+/** Every visible-surface read of a switch in flight agrees on the same hold window. */
+const isHoldingSurface = computed(() => leaving() || snapPending());
 
 export const sidecarPhase = () => phase();
 export const workspacePath = () => workspace();
@@ -967,7 +969,7 @@ export function nextUnusedPersonaCoat(preference = ""): CoatId {
  * `listed` leaves out what the reader archived, with everything under it: the
  * tree as the sidebar shows it. Work is counted on the whole tree.
  */
-function descendantSessionsOf(rootId: string | undefined, listed = false): DaemonSession[] {
+export function descendantSessionsOf(rootId: string | undefined, listed = false): DaemonSession[] {
   if (!rootId) return [];
   const { byParent } = daemonIndex();
   const out: DaemonSession[] = [];
@@ -1166,9 +1168,10 @@ function watchCancelledLifecycleAttach(mine: number) {
 
 /** The personal-agent session currently shown (or immediately landing), if the conversation is one. */
 export const activePersonaSession = computed(() => {
-  const holdingSurface = leaving() || snapPending();
-  if (holdingSurface && visibleSurfaceDaemonId) {
-    const shown = daemonSessionOfId(visibleSurfaceDaemonId);
+  const holdingSurface = isHoldingSurface();
+  const visibleDaemonId = visibleSurfaceDaemonId();
+  if (holdingSurface && visibleDaemonId) {
+    const shown = daemonSessionOfId(visibleDaemonId);
     return shown?.persona ? shown : undefined;
   }
   const target = !holdingSurface ? heading() : undefined;
@@ -1204,9 +1207,13 @@ export const activePersonaDescription = computed(() => activePersonaSession()?.d
 
 /** Descendant sessions under the currently open (or landing) session, in tree order. */
 export const currentChildSessions = computed<DaemonSession[]>(() => {
-  const target = !leaving() ? heading() : undefined;
-  // A draft heading carries no daemon reference of its own; the attached surface beneath it does.
-  const id = (target ? (target.daemonId ?? daemonSessionByFile(target.file)?.id) : undefined) ?? openDaemonId();
+  const holdingSurface = isHoldingSurface();
+  const target = !holdingSurface ? heading() : undefined;
+  // A draft heading carries no daemon reference of its own; while a switch is holding, the
+  // still-visible surface does.
+  const id = holdingSurface
+    ? visibleSurfaceDaemonId()
+    : ((target ? (target.daemonId ?? daemonSessionByFile(target.file)?.id) : undefined) ?? openDaemonId());
   return descendantSessionsOf(id, true);
 });
 
@@ -1244,9 +1251,13 @@ export const currentParentSession = computed((): { id: string; file?: string; cw
  * this is the "waiting on N sessions" the activity line and the Stop affordance use.
  */
 export const waitingCount = computed(() => {
-  const target = !leaving() ? heading() : undefined;
-  // A draft heading carries no daemon reference of its own; the attached surface beneath it does.
-  const id = (target ? (target.daemonId ?? daemonSessionByFile(target.file)?.id) : undefined) ?? openDaemonId();
+  const holdingSurface = isHoldingSurface();
+  const target = !holdingSurface ? heading() : undefined;
+  // A draft heading carries no daemon reference of its own; while a switch is holding, the
+  // still-visible surface does.
+  const id = holdingSurface
+    ? visibleSurfaceDaemonId()
+    : ((target ? (target.daemonId ?? daemonSessionByFile(target.file)?.id) : undefined) ?? openDaemonId());
   return descendantSessionsOf(id).filter((session) => session.status === "working" || session.status === "blocked" || session.starting === true || session.stopping === true).length;
 });
 
@@ -1366,7 +1377,7 @@ export const draftModel = computed<Model | undefined>(() => {
   const id = currentAgentId();
   const cached = modelsByAgent.get(id);
   const list = cached && cached.length ? cached : (agents().find((a) => a.id === id)?.models ?? models());
-  const wanted = storedSessionChoice(id)?.model;
+  const wanted = currentSessionChoice()?.model ?? storedSessionChoice(id)?.model;
   if (wanted) {
     const picked = list.find((m) => m.id === wanted.id && m.provider === wanted.provider) ?? list.find((m) => m.id === wanted.id);
     if (picked) return picked;
@@ -1716,7 +1727,7 @@ function stashTranscript() {
   if (personaOf.get(previous) === undefined) personaOf.set(previous, previousPersona);
   transcript = new Transcript(() => activeLanguage(), { persona: () => isPersonaSession() });
   shownVersion = -1;
-  if (previous.rows().length) visibleSurfaceDaemonId = did;
+  visibleSurfaceDaemonId.set(previous.rows().length ? did : undefined);
   if (bashRunning() || !previous.rows().length) return;
   if (file) {
     visited.delete(file);
@@ -2046,7 +2057,23 @@ function retireDaemonSession(sessionId: string) {
 /** Registry pushes already in flight when the user opens a session must not repaint the badge they just cleared. */
 const pendingDaemonReadClears = new Set<string>();
 
-function upsertDaemonSession(session: DaemonSession) {
+/** Structural equality for the small JSON-shaped values in a daemon registry record (`undefined` keys mean absent). */
+function sameSemanticValue(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (!left || !right || typeof left !== "object" || typeof right !== "object") return false;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    return Array.isArray(left) && Array.isArray(right) && left.length === right.length && left.every((item, at) => sameSemanticValue(item, right[at]));
+  }
+  const a = left as Record<string, unknown>;
+  const b = right as Record<string, unknown>;
+  const aKeys = Object.keys(a).filter((key) => a[key] !== undefined);
+  const bKeys = Object.keys(b).filter((key) => b[key] !== undefined);
+  return aKeys.length === bKeys.length && aKeys.every((key) => sameSemanticValue(a[key], b[key]));
+}
+
+const sameDaemonSession = (left: DaemonSession, right: DaemonSession) => sameSemanticValue(left, right);
+
+export function upsertDaemonSession(session: DaemonSession) {
   if (pendingDaemonReadClears.has(session.id)) {
     if (session.unread || (session.unreadCount ?? 0) > 0) {
       session = { ...session, unread: false, unreadCount: 0 };
@@ -2059,6 +2086,8 @@ function upsertDaemonSession(session: DaemonSession) {
   else clearLocalStopping(session.id);
   if (session.file || (session.title && session.title !== "New session")) recoveredZombieIds.delete(session.id);
   const prev = daemonSessionList().find((known) => known.id === session.id);
+  const unchanged = prev !== undefined && sameDaemonSession(prev, session);
+  if (unchanged && prev) session = prev;
   if (session.persona === true && session.agentId && !storedPersonaChoice(session.personaId ?? "default")) {
     rememberPersonaChoice(session.personaId ?? "default", {
       agentId: session.agentId,
@@ -2067,13 +2096,15 @@ function upsertDaemonSession(session: DaemonSession) {
     });
   }
   if (!prev && session.persona === true && daemonHydrated && session.createdBy) reservePersonaBirth(session);
-  daemonSessionList.update((list) => {
-    const at = list.findIndex((known) => known.id === session.id);
-    if (at < 0) return [...list, session];
-    const next = list.slice();
-    next[at] = session;
-    return next;
-  });
+  if (!unchanged) {
+    daemonSessionList.update((list) => {
+      const at = list.findIndex((known) => known.id === session.id);
+      if (at < 0) return [...list, session];
+      const next = list.slice();
+      next[at] = session;
+      return next;
+    });
+  }
   if (!prev && session.parentId && !sidebarSessionParent(session) && !isSessionArchived(session.file)) {
     rememberProject(projectCwdOf(session.cwd, session));
   }
@@ -3193,12 +3224,54 @@ function revive(agentLabel: string, cutShort: boolean, lost: Extract<Phase, { na
 }
 
 /**
+ * Replaces one daemon-owned personal-agent session with a fresh session on
+ * another engine. Explicit choices are remembered before launch and ride on
+ * the replacement request, so engine + model + thinking + modelConfigs are
+ * applied as one atomic restart. Returns the replacement and the Portable
+ * Handoff context the caller should prepend to its next outgoing prompt.
+ */
+export async function replacePersonalAgentSession(options: {
+  pip: DaemonSession;
+  nextAgentId: string;
+  explicitChoice?: { model?: { provider: string; id: string }; thinkingLevel?: ThinkingLevel; modelConfigs?: Record<string, string | boolean> };
+  previousRows: Row[];
+  fromAgentName: string;
+  toAgentName: string;
+}): Promise<{ session: DaemonSession; handoff?: { fromAgent: string; toAgent: string; context: string } } | undefined> {
+  const daemon = await ensureDaemon();
+  if (!daemon) return undefined;
+  const { pip, nextAgentId, explicitChoice, previousRows, fromAgentName, toAgentName } = options;
+  const personaId = pip.personaId ?? "default";
+  if (explicitChoice) rememberPersonaAgentChoice(personaId, nextAgentId, explicitChoice);
+  const choice = storedPersonaAgentChoice(personaId, nextAgentId);
+  const handoff = buildPortableHandoff({ rows: previousRows, fromAgentName, toAgentName });
+  const session = await attempt(tr("Could not switch Pip's engine", "无法切换 Pip 引擎"), () => daemon.startSession({
+    persona: true,
+    replacePersona: pip.id,
+    personaId,
+    personaCoat: pip.coat,
+    agentId: nextAgentId,
+    model: choice?.model && `${choice.model.provider}/${choice.model.id}`,
+    thinking: choice?.thinkingLevel,
+    modelConfigs: choice?.modelConfigs,
+    runtimeMode: pip.runtimeMode,
+  }));
+  if (!session) return undefined;
+  rememberPersonaChoice(personaId, { agentId: nextAgentId });
+  upsertDaemonSession(session);
+  return {
+    session,
+    handoff: handoff.formattedContext ? { fromAgent: fromAgentName, toAgent: toAgentName, context: handoff.formattedContext } : undefined,
+  };
+}
+
+/**
  * Switches the active coding agent harness (e.g. `Pi` → `Claude Code` or `Codex`).
  * When the current conversation already has messages, builds a token-budgeted
  * Portable Context Handoff (`agents/handoff.ts`) so the new agent seamlessly
  * continues the conversation with intact context!
  */
-export async function switchAgentHarness(nextAgentId: string) {
+export async function switchAgentHarness(nextAgentId: string, explicitChoice?: { model?: { provider: string; id: string }; thinkingLevel?: ThinkingLevel; modelConfigs?: Record<string, string | boolean> }) {
   if (nextAgentId === currentAgentId() && phase().name === "ready") return;
   const target = agents().find((a) => a.id === nextAgentId);
   if (!target) return;
@@ -3210,36 +3283,27 @@ export async function switchAgentHarness(nextAgentId: string) {
 
   const pip = currentDaemonSession();
   if (pip?.persona) {
-    const daemon = await ensureDaemon();
-    if (!daemon) return;
     // A switch already under way goes first: the pick is the change after it, not one thrown away.
     if (busy()) await waitForChange();
     const previousRows = rows();
-    const handoff = buildPortableHandoff({ rows: previousRows, fromAgentName: activeAgent().name, toAgentName: target.name });
-    const personaId = pip.personaId ?? "default";
-    const choice = storedPersonaAgentChoice(personaId, nextAgentId);
     const previousName = activeAgent().name;
     busy.set(true);
     try {
       closeActive();
-      const session = await attempt(tr("Could not switch Pip's engine", "无法切换 Pip 引擎"), () => daemon.startSession({
-        persona: true,
-        replacePersona: pip.id,
-        personaId,
-        personaCoat: pip.coat,
-        agentId: nextAgentId,
-        model: choice?.model && `${choice.model.provider}/${choice.model.id}`,
-        thinking: choice?.thinkingLevel,
-        modelConfigs: choice?.modelConfigs,
-        runtimeMode: pip.runtimeMode,
-      }));
-      if (!session) {
+      const replacement = await replacePersonalAgentSession({
+        pip,
+        nextAgentId,
+        explicitChoice,
+        previousRows,
+        fromAgentName: previousName,
+        toAgentName: target.name,
+      });
+      if (!replacement) {
         await start(pip.cwd, pip.file, pip.agentId, undefined, pip.id);
         return;
       }
-      rememberPersonaChoice(personaId, { agentId: nextAgentId });
-      upsertDaemonSession(session);
-      pendingHandoff.set(handoff.formattedContext ? { fromAgent: previousName, toAgent: target.name, context: handoff.formattedContext } : undefined);
+      const session = replacement.session;
+      pendingHandoff.set(replacement.handoff);
       await start(session.cwd, undefined, nextAgentId, previousRows.length ? {
         previousRows,
         handoffTitle: tr(`Switched agent from ${previousName} to ${target.name}`, `已从 ${previousName} 切换至 ${target.name}`),
@@ -3657,9 +3721,8 @@ export function updateAutoArchiveDays(days: AutoArchiveDays) {
   if (days > 0) applyAutoArchive();
 }
 
-/** Reads the saved sessions of `cwd` (defaults to the active workspace). */
-export async function refreshSessions(cwd = activeProjectPath()) {
-  if (!cwd) return;
+/** Reads the saved sessions of `cwd` once; `refreshSessions` owns coalescing callers above this. */
+async function readSessions(cwd: string) {
   try {
     const found = await backend().listSessions(cwd);
     const prev = sessionsByWorkspace()[cwd];
@@ -3689,6 +3752,77 @@ export async function refreshSessions(cwd = activeProjectPath()) {
   } finally {
     if (cwd === workspace() || cwd === activeProjectPath()) sessionsLoaded.set(true);
   }
+}
+
+const SESSION_REFRESH_TRAILING_MS = 150;
+
+type SessionRefreshTrailing = {
+  promise: Promise<void>;
+  resolve: () => void;
+  timer?: ReturnType<typeof setTimeout>;
+  ready: boolean;
+};
+
+type SessionRefreshLane = {
+  running?: Promise<void>;
+  trailing?: SessionRefreshTrailing;
+};
+
+/** One scan lane per workspace: concurrent calls never spawn concurrent helpers, and calls that land during a scan get one trailing scan. */
+const sessionRefreshLanes = new Map<string, SessionRefreshLane>();
+
+function startSessionRefreshRun(cwd: string, lane: SessionRefreshLane): Promise<void> {
+  const run = readSessions(cwd).then(
+    () => undefined,
+    () => undefined,
+  );
+  lane.running = run;
+  void run.then(() => {
+    if (lane.running === run) lane.running = undefined;
+    const trailing = lane.trailing;
+    if (trailing?.ready) startTrailingSessionRefresh(cwd, lane, trailing);
+    if (!lane.running && !lane.trailing) sessionRefreshLanes.delete(cwd);
+  });
+  return run;
+}
+
+function startTrailingSessionRefresh(cwd: string, lane: SessionRefreshLane, trailing: SessionRefreshTrailing) {
+  if (trailing.timer) {
+    clearTimeout(trailing.timer);
+    trailing.timer = undefined;
+  }
+  if (lane.trailing === trailing) lane.trailing = undefined;
+  const run = startSessionRefreshRun(cwd, lane);
+  void run.then(() => trailing.resolve());
+}
+
+function enqueueTrailingSessionRefresh(cwd: string, lane: SessionRefreshLane): Promise<void> {
+  if (lane.trailing) return lane.trailing.promise;
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  const trailing: SessionRefreshTrailing = { promise, resolve, ready: false };
+  lane.trailing = trailing;
+  trailing.timer = setTimeout(() => {
+    trailing.timer = undefined;
+    trailing.ready = true;
+    if (!lane.running) startTrailingSessionRefresh(cwd, lane, trailing);
+  }, SESSION_REFRESH_TRAILING_MS);
+  return promise;
+}
+
+/** Reads the saved sessions of `cwd` (defaults to the active workspace), coalesced per workspace. */
+export function refreshSessions(cwd = activeProjectPath()): Promise<void> {
+  if (!cwd) return Promise.resolve();
+  let lane = sessionRefreshLanes.get(cwd);
+  if (!lane) {
+    lane = {};
+    sessionRefreshLanes.set(cwd, lane);
+  }
+  if (lane.running) return enqueueTrailingSessionRefresh(cwd, lane);
+  if (lane.trailing) return lane.trailing.promise;
+  return enqueueTrailingSessionRefresh(cwd, lane);
 }
 
 /** Reads saved sessions across all open sidebar project folders (plus folders with archived sessions). */
@@ -5900,14 +6034,19 @@ export async function chooseThinkingLevel(level: ThinkingLevel) {
 
 /** Changes an engine-reported model-adjacent selector (ACP `model_config`, typically Devin's speed). */
 export async function chooseModelConfig(configId: string, value: string | boolean) {
+  const remember = () => {
+    if (isPersonaSession()) rememberCurrentSessionChoice({ modelConfigs: { ...currentSessionChoice()?.modelConfigs, [configId]: value } });
+  };
+  if (phase().name === "starting" || isSwitching() || !client) {
+    remember();
+    return;
+  }
   const applied = await attempt(tr("Could not change model setting", "无法更改模型设置"), async () => {
     await request("set_model_config", { configId, value });
     return true;
   });
   if (!applied) return;
-  if (isPersonaSession()) {
-    rememberCurrentSessionChoice({ modelConfigs: { ...currentSessionChoice()?.modelConfigs, [configId]: value } });
-  }
+  remember();
   await refreshState().catch(() => undefined);
 }
 

@@ -30,7 +30,9 @@ import {
   beginVeilPass,
   chunkAlpha,
   clearVeils,
+  evictVeilRows,
   finishVeilPass,
+  peekRowVeil,
   pruneSettledChunks,
   rowVeil,
   settleVeil,
@@ -859,8 +861,19 @@ export function switchProseConversation(key: number) {
 
 /** Evicts a conversation's cached prose/bubble rows once its Keep-Alive surface is evicted. */
 export function evictProseConversation(key: number) {
+  const prose = proseByConversation.get(key);
+  const bubbles = pipBubbleByConversation.get(key);
+  const evictedRowIds = new Set<string>([...(prose?.keys() ?? []), ...(bubbles?.keys() ?? [])]);
   proseByConversation.delete(key);
   pipBubbleByConversation.delete(key);
+  if (evictedRowIds.size === 0) return;
+  for (const entries of proseByConversation.values()) {
+    for (const id of entries.keys()) evictedRowIds.delete(id);
+  }
+  for (const entries of pipBubbleByConversation.values()) {
+    for (const id of entries.keys()) evictedRowIds.delete(id);
+  }
+  if (evictedRowIds.size > 0) evictVeilRows(evictedRowIds);
 }
 
 interface SettledMarkdownParse {
@@ -1279,7 +1292,7 @@ export function ProseBlock(props: { row: ProseRow; inBubble?: boolean }) {
   const chunksMap = () => props.row.chunks;
 
   const fadeStyle = () => {
-    const node = rowVeil(props.row.rowId).blockNodes.get(index()) as AnimatedValue | undefined;
+    const node = peekRowVeil(props.row.rowId)?.blockNodes.get(index()) as AnimatedValue | undefined;
     return node ? { opacity: node } : undefined;
   };
 

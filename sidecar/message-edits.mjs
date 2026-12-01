@@ -31,19 +31,58 @@ export const stripRunawayProtocolShell = (text) => {
   });
 };
 
+const silentMarkerLine = (line) => {
+  const trimmed = line.trim();
+  const unwrapped = trimmed.replace(/^`+/, "").replace(/`+$/, "").trim();
+  return /^(?:\[edited\]|<no-reply\s*\/>)$/i.test(unwrapped);
+};
+
+const stripSilentMarkerLines = (text) => {
+  const lines = text.split(/\r?\n/);
+  const kept = [];
+  let fence;
+  let removed = false;
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index];
+    const inside = fence !== undefined;
+    const match = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (!inside && silentMarkerLine(line)) {
+      removed = true;
+      if (kept.at(-1) === "" && lines[index + 1] === "") index++;
+      continue;
+    }
+    kept.push(line);
+    if (match) {
+      const [, marks, rest] = match;
+      if (!fence) fence = { char: marks[0], length: marks.length };
+      else if (marks[0] === fence.char && marks.length >= fence.length && rest.trim() === "") fence = undefined;
+    }
+  }
+  if (!removed) return text;
+  const joined = kept.join("\n");
+  return joined.trim() ? joined.replace(/^\n+/, "").replace(/\n+$/, "") : "";
+};
+
+/** Removes protocol-only endings without cutting inline prose that merely discusses them. */
+export const stripSilentProtocol = (text) => {
+  if (typeof text !== "string") return text;
+  if (runawaySilentStart.test(text.trim()) || silentMarkerLine(text)) return "";
+  return stripSilentMarkerLines(stripRunawayProtocolShell(text));
+};
+
 export const silentEditReply = (text) => {
   const trimmed = text.trim();
-  return /^(?:\[edited\]|<no-reply\s*\/>)?$/i.test(trimmed) || runawaySilentStart.test(trimmed);
+  return !trimmed || runawaySilentStart.test(trimmed) || !stripSilentProtocol(text).trim();
 };
 
 export const visibleEditVersions = (versions) => (versions ?? []).flatMap((version) => {
   if (!version || typeof version.content !== "string") return [];
-  const content = stripRunawayProtocolShell(version.content);
+  const content = stripSilentProtocol(version.content);
   return content.trim() && !silentEditReply(content) ? [{ ...version, content }] : [];
 });
 
-const cleanTextBlocks = (content) => Array.isArray(content)
-  ? content.map((block) => block?.type === "text" && typeof block.text === "string" ? { ...block, text: runawaySilentStart.test(block.text.trim()) ? "" : stripRunawayProtocolShell(block.text) } : block)
+const cleanTextBlocks = (content, stripProtocol = true) => Array.isArray(content)
+  ? content.map((block) => block?.type === "text" && typeof block.text === "string" ? { ...block, text: stripProtocol ? stripSilentProtocol(block.text) : stripRunawayProtocolShell(block.text) } : block)
   : content;
 
 export const messageText = (message) => typeof message?.content === "string" ? message.content : (Array.isArray(message?.content) ? message.content : []).filter((b) => b.type === "text").map((b) => b.text).join("\n");
@@ -88,10 +127,10 @@ export function appendEdit(file, message, content, at = Date.now(), turnAt, user
   return entry;
 }
 
-export function editedMessage(message, edits) {
+export function editedMessage(message, edits, stripProtocol = true) {
   if (message?.role !== "assistant") return message;
   const key = messageKey(message);
-  const cleanedMessage = { ...message, content: cleanTextBlocks(message.content) };
+  const cleanedMessage = { ...message, content: cleanTextBlocks(message.content, stripProtocol) };
   const history = edits.filter((edit) => edit.key === key);
   if (!history.length) return { ...cleanedMessage, editKey: key };
   const versions = visibleEditVersions([{ content: history[0].original, at: history[0].originalAt }, ...history.map((edit) => ({ content: edit.content, at: edit.at }))]);
@@ -107,13 +146,13 @@ export function editedMessage(message, edits) {
   return { ...cleanedMessage, content, editKey: key, versions };
 }
 
-export function editSnapshot(messages, edits) {
+export function editSnapshot(messages, edits, stripProtocol = true) {
   let userAt;
   return messages.map((message) => {
     if (message?.role === "user") userAt = message.timestamp;
     if (message?.role !== "assistant") return message;
     const editTurn = edits.some((edit) => edit.userAt === userAt && edit.turnAt !== undefined && message.timestamp >= edit.turnAt);
-    const updated = editedMessage(message, edits);
+    const updated = editedMessage(message, edits, stripProtocol);
     if (!editTurn) return updated;
     return { ...updated, silentEdit: true, content: updated.content.map((block) => block.type === "text" && silentEditReply(block.text) ? { ...block, text: "" } : block) };
   });

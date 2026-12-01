@@ -4,7 +4,9 @@ import {
   chunkAlpha,
   clearVeils,
   commonPrefix,
+  evictVeilRows,
   markVeilsSeeded,
+  peekRowVeil,
   rowVeil,
   settleVeil,
   sliceChunks,
@@ -126,6 +128,29 @@ test("rowVeil: a row first seen non-streaming seeds; a live row's first chunk fa
   const delta = advanceVeil(landed, "short baseline + live delta", 40);
   expect(delta).toHaveLength(1);
   expect(delta[0].start).toBe("short baseline".length);
+  clearVeils();
+});
+
+test("evictVeilRows removes only named rows, stops block animations, and drops their seeded marks", () => {
+  clearVeils();
+  const kept = rowVeil("kept-row");
+  const gone = rowVeil("gone-row");
+  let stopped = 0;
+  gone.blockNodes.set(0, {
+    stop: () => {
+      stopped++;
+    },
+  });
+  markVeilsSeeded(["seeded-gone", "turn:seeded-gone", "act:seeded-gone", "seeded-gone#actions"]);
+
+  evictVeilRows(["gone-row", "seeded-gone"]);
+
+  expect(peekRowVeil("gone-row")).toBeUndefined();
+  expect(peekRowVeil("kept-row")).toBe(kept);
+  expect(stopped).toBe(1);
+  expect(gone.blockNodes.size).toBe(0);
+  expect(gone.elems.size).toBe(0);
+  expect(rowVeil("seeded-gone").seeding).toBe(false);
   clearVeils();
 });
 

@@ -19,6 +19,7 @@ import type {
   ImageContent,
   Model,
   SessionEvent,
+  SessionModelConfig,
   SessionState,
   SessionStats,
   SlashCommand,
@@ -27,6 +28,7 @@ import type {
 import { sessionTitle } from "../pi/sessions";
 import { Transcript, withoutImageNotes, withoutPreamble, type Row } from "../pi/transcript";
 import { displayRowIds } from "../pi/turns";
+import { prependHandoffToPrompt } from "../agents/handoff";
 import { markRowsSeen } from "../ui/motion";
 import {
   activeAgent,
@@ -36,7 +38,9 @@ import {
   availableAgents,
   availableModels as appAvailableModels,
   cacheAgentModels,
+  cacheAgentModelConfigs,
   cacheAgentThinkingLevels,
+  cachedModelConfigsForAgent,
   cachedModelsForAgent,
   childSessionsOfDaemon,
   cachedThinkingLevelsForAgent,
@@ -54,6 +58,7 @@ import {
   personaCoatOf,
   personalAgents,
   registerInlineDaemon,
+  replacePersonalAgentSession,
   runtimeMode as appRuntimeMode,
   sessionState,
   setInlineDaemonRuntimeMode,
@@ -67,7 +72,7 @@ import {
 } from "./app";
 import { backend, NoPickerError } from "./backend";
 import { docAt, docTabTitle, docText, flushDoc } from "./docs";
-import { sendMode, storedSessionChoice } from "./prefs";
+import { rememberPersonaAgentChoice, rememberSessionChoice, sendMode, storedPersonaAgentChoice, storedSessionChoice, type AgentSessionChoice } from "./prefs";
 import { isSplitOpen, type SplitTarget } from "./split";
 
 const IMAGE_WIRE_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
@@ -116,6 +121,7 @@ export interface SplitChatController {
   currentModel: () => Model | undefined;
   thinkingLevels: () => ThinkingLevel[];
   thinkingLevel: () => ThinkingLevel;
+  modelConfigs: () => SessionModelConfig[];
   runtimeMode: () => RuntimeMode;
   daemonId: () => string | undefined;
   sessionFile: () => string | undefined;
@@ -134,9 +140,10 @@ export interface SplitChatController {
   error: () => string | undefined;
   send: (modeOrText?: "steer" | "followUp", textOverride?: string) => Promise<void>;
   stop: () => Promise<void>;
-  chooseAgent: (agentId: string) => Promise<void>;
+  chooseAgent: (agentId: string, explicitChoice?: AgentSessionChoice) => Promise<void>;
   chooseModel: (model: Model) => Promise<void>;
   chooseThinkingLevel: (level: ThinkingLevel) => Promise<void>;
+  chooseModelConfig: (configId: string, value: string | boolean) => Promise<void>;
   chooseRuntimeMode: (mode: RuntimeMode) => Promise<void>;
   answerDialog: (id: string, answer: ExtensionUiAnswer) => void;
   dispose: () => void;
@@ -167,6 +174,8 @@ interface SplitChatInternal {
   model: Signal<Model | undefined>;
   thinkingLevels: Signal<ThinkingLevel[] | undefined>;
   thinkingLevel: Signal<ThinkingLevel | undefined>;
+  modelConfigs: Signal<SessionModelConfig[] | undefined>;
+  pendingHandoff: Signal<{ fromAgent: string; toAgent: string; context: string } | undefined>;
   runtimeMode: Signal<RuntimeMode | undefined>;
   daemonId: Signal<string | undefined>;
   sessionFile: Signal<string | undefined>;
@@ -274,7 +283,7 @@ async function syncCatalogFromClient(
   client: PiClient,
   agentId: string,
   mine: number,
-  options: { applyPreferences: boolean; preferredModel?: { provider: string; id: string }; preferredThinking?: ThinkingLevel },
+  options: { applyPreferences: boolean; preferredModel?: { provider: string; id: string }; preferredThinking?: ThinkingLevel; preferredConfigs?: Record<string, string | boolean> },
 ) {
   const [st, modelsRes, levelsRes, commandsRes, statsRes] = await Promise.all([
     client.request("get_state").catch(() => undefined) as Promise<SessionState | undefined>,
@@ -289,6 +298,7 @@ async function syncCatalogFromClient(
   let levels: ThinkingLevel[] = levelsRes?.levels?.length ? levelsRes.levels : ["off"];
   if (list.length > 0) cacheAgentModels(agentId, list);
   cacheAgentThinkingLevels(agentId, levels);
+  if (st?.modelConfigs?.length) cacheAgentModelConfigs(agentId, st.modelConfigs);
   if (commandsRes?.commands) s.commands.set(commandsRes.commands);
   if (statsRes) s.stats.set(statsRes);
 
@@ -320,6 +330,12 @@ async function syncCatalogFromClient(
         }
       }
     }
+    for (const [configId, value] of Object.entries(options.preferredConfigs ?? {})) {
+      const needs = st?.modelConfigs?.some((cfg) => cfg.id === configId && cfg.currentValue !== value);
+      if (!needs) continue;
+      await client.request("set_model_config", { configId, value }).catch(() => undefined);
+      if (s.disposed || s.gen !== mine || client !== s.client) return;
+    }
     if (options.preferredThinking && levels.includes(options.preferredThinking) && currentThinking !== options.preferredThinking) {
       const ok = await client
         .request("set_thinking_level", { level: options.preferredThinking })
@@ -340,6 +356,7 @@ async function syncCatalogFromClient(
     }
     s.models.set(list);
     s.thinkingLevels.set(levels);
+    if (st?.modelConfigs) s.modelConfigs.set(st.modelConfigs);
     if (currentModel && currentModel.provider !== "unknown") s.model.set(currentModel);
     else if (list.length === 0) s.model.set(undefined);
     if (currentThinking) s.thinkingLevel.set(currentThinking);
@@ -353,7 +370,8 @@ function handleEvent(s: SplitChatInternal, source: PiClient, event: SessionEvent
     const mine = s.gen;
     const agentId = untracked(s.selectedAgentId);
     const idleEmpty = !untracked(s.running) && untracked(s.rows).length === 0;
-    const choice = storedSessionChoice(agentId);
+    const attached = daemonSessionOfId(untracked(s.daemonId));
+    const choice = attached?.persona ? storedPersonaAgentChoice(attached.personaId ?? "default", agentId) : storedSessionChoice(agentId);
     void syncCatalogFromClient(s, source, agentId, mine, {
       applyPreferences: idleEmpty,
       preferredModel: choice?.model,
@@ -506,6 +524,8 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
     model: signal<Model | undefined>(undefined),
     thinkingLevels: signal<ThinkingLevel[] | undefined>(undefined),
     thinkingLevel: signal<ThinkingLevel | undefined>(undefined),
+    modelConfigs: signal<SessionModelConfig[] | undefined>(undefined),
+    pendingHandoff: signal<{ fromAgent: string; toAgent: string; context: string } | undefined>(undefined),
     runtimeMode: signal<RuntimeMode | undefined>(held?.runtimeMode),
     daemonId: daemonIdSignal,
     sessionFile: sessionFileSignal,
@@ -526,6 +546,16 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
   const effectiveRuntimeMode = () => {
     const ag = resolveAgent(s.selectedAgentId());
     return clampModeForAgent(s.runtimeMode() ?? appRuntimeMode(), ag);
+  };
+
+  const choiceFor = (agentId: string) =>
+    personaPane()
+      ? storedPersonaAgentChoice(personaForPane()?.personaId ?? target.personaId ?? "default", agentId)
+      : storedSessionChoice(agentId);
+  const rememberChoice = (patch: AgentSessionChoice) => {
+    const agentId = untracked(s.selectedAgentId);
+    if (personaPane()) rememberPersonaAgentChoice(personaForPane()?.personaId ?? target.personaId ?? "default", agentId, patch);
+    else rememberSessionChoice(agentId, patch);
   };
 
   async function ensureClient(loadHistory: boolean): Promise<PiClient | undefined> {
@@ -622,9 +652,10 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
       registerInlineDaemon(attached.session.id, () => isSplitOpen() && currentView().name !== "settings");
 
       const hasExisting = Boolean(file || id);
+      const personaChoice = personaPane() ? storedPersonaAgentChoice(personaForPane()?.personaId ?? target.personaId ?? "default", attached.agentId) : undefined;
       const sameAsMain = attached.agentId === activeAgentId();
-      const mainModel = sameAsMain ? (untracked(draftModel) ?? untracked(sessionState)?.model) : undefined;
-      const mainThinking = sameAsMain ? (untracked(draftThinkingLevel) ?? untracked(sessionState)?.thinkingLevel) : undefined;
+      const mainModel = personaChoice?.model ?? (sameAsMain ? (untracked(draftModel) ?? untracked(sessionState)?.model) : undefined);
+      const mainThinking = personaChoice?.thinkingLevel ?? (sameAsMain ? (untracked(draftThinkingLevel) ?? untracked(sessionState)?.thinkingLevel) : undefined);
 
       const replayHistoryEvents = (messages?: AgentMessage[]) => {
         if (!historyBuffering) return;
@@ -697,6 +728,7 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
               ? { provider: mainModel.provider, id: mainModel.id }
               : attached.preferredModel,
           preferredThinking: mainThinking ?? attached.preferredThinking,
+          preferredConfigs: personaPane() ? personaChoice?.modelConfigs : undefined,
         }),
         historyPromise,
       ]);
@@ -739,7 +771,7 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
     const own = s.model();
     if (own && own.provider !== "unknown") return own;
     const list = modelsList();
-    const choice = storedSessionChoice(s.selectedAgentId())?.model;
+    const choice = choiceFor(s.selectedAgentId())?.model;
     if (choice) {
       const found = list.find((m) => m.id === choice.id && m.provider === choice.provider) ?? list.find((m) => m.id === choice.id);
       if (found) return found;
@@ -762,7 +794,7 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
     const own = s.thinkingLevel();
     if (own) return own;
     const levels = levelsList();
-    const choice = storedSessionChoice(s.selectedAgentId())?.thinkingLevel;
+    const choice = choiceFor(s.selectedAgentId())?.thinkingLevel;
     if (choice && levels.includes(choice)) return choice;
     return currentModel()?.reasoning ? (levels.includes("medium") ? "medium" : levels[0] ?? "off") : "off";
   });
@@ -891,7 +923,9 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
       excerpt: ref.excerpt,
     }));
     const withDocs = docParts.length > 0 ? composeDocMessage(raw, docParts) : raw;
-    const wire = heldFiles.length > 0 ? composeFileMessage(withDocs, heldFiles) : withDocs;
+    const visibleWire = heldFiles.length > 0 ? composeFileMessage(withDocs, heldFiles) : withDocs;
+    const handoff = untracked(s.pendingHandoff);
+    const wire = handoff ? prependHandoffToPrompt(handoff.context, visibleWire) : visibleWire;
     const images: ImageContent[] = heldImages.map(({ type, data, mimeType }) => ({ type, data, mimeType }));
 
     if (!untracked(s.title)) {
@@ -917,7 +951,7 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
         if (mode === "steer") await client.request("steer", { message: wire, ...(images.length ? { images } : {}) });
         else await client.request("follow_up", { message: wire, ...(images.length ? { images } : {}) });
       } else {
-        const stagedId = s.transcript.stageUser(wire, images);
+        const stagedId = s.transcript.stageUser(visibleWire, images);
         if (stagedId) s.stagedUser.set({ id: stagedId });
         flushNow(s);
         batch(() => {
@@ -927,6 +961,7 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
         });
         await client.request("prompt", { message: wire, ...(images.length ? { images } : {}) });
       }
+      if (handoff) s.pendingHandoff.set(undefined);
     } catch (error) {
       if (s.disposed || s.gen !== mine) return;
       const detail = errorMessage(error);
@@ -972,23 +1007,72 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
     if (id) await stopDaemonSession(id);
   }
 
-  async function chooseAgent(agentId: string) {
+  async function chooseAgent(agentId: string, explicitChoice?: AgentSessionChoice) {
     if (s.disposed || agentId === untracked(s.selectedAgentId)) return;
+    const targetAgent = resolveAgent(agentId);
+    if (personaPane()) {
+      const pip = daemonSessionOfId(untracked(s.daemonId));
+      const personaRecord = personaForPane();
+      const shell = pip ?? (personaRecord?.id ? daemonSessionOfId(personaRecord.id) : undefined);
+      if (!shell) return;
+      const previousRows = untracked(s.rows);
+      const previousName = untracked(agentName);
+      s.gen++;
+      detachClient(s);
+      const replacement = await replacePersonalAgentSession({
+        pip: shell,
+        nextAgentId: agentId,
+        explicitChoice,
+        previousRows,
+        fromAgentName: previousName,
+        toAgentName: targetAgent.name,
+      });
+      if (!replacement || s.disposed) {
+        if (!s.disposed) await ensureClient(false);
+        return;
+      }
+      batch(() => {
+        s.selectedAgentId.set(agentId);
+        s.attachedAgentName.set(targetAgent.name);
+        s.daemonId.set(replacement.session.id);
+        if (replacement.session.file) s.sessionFile.set(replacement.session.file);
+        s.cwd.set(replacement.session.cwd);
+        s.models.set(undefined);
+        s.model.set(undefined);
+        s.thinkingLevels.set(undefined);
+        s.thinkingLevel.set(undefined);
+        s.modelConfigs.set(undefined);
+        s.running.set(false);
+        s.activity.set({ kind: "idle" });
+        s.dialogs.set([]);
+        s.loading.set(true);
+        s.pendingHandoff.set(replacement.handoff);
+      });
+      if (previousRows.length) {
+        s.transcript.seedRows(previousRows);
+        s.transcript.summary(tr(`Switched agent from ${previousName} to ${targetAgent.name}`, `已从 ${previousName} 切换至 ${targetAgent.name}`), "");
+        flushNow(s);
+      }
+      await ensureClient(false);
+      return;
+    }
     s.gen++;
     detachClient(s);
     batch(() => {
       s.selectedAgentId.set(agentId);
-      s.attachedAgentName.set(resolveAgent(agentId).name);
+      s.attachedAgentName.set(targetAgent.name);
       s.daemonId.set(undefined);
       s.sessionFile.set(undefined);
       s.models.set(undefined);
       s.model.set(undefined);
       s.thinkingLevels.set(undefined);
       s.thinkingLevel.set(undefined);
+      s.modelConfigs.set(undefined);
       s.running.set(false);
       s.activity.set({ kind: "idle" });
       s.dialogs.set([]);
       s.loading.set(false);
+      s.pendingHandoff.set(undefined);
     });
     await ensureClient(false);
   }
@@ -996,6 +1080,7 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
   async function chooseModel(model: Model) {
     if (s.disposed) return;
     s.model.set(model);
+    rememberChoice({ model: { provider: model.provider, id: model.id } });
     const client = await ensureClient(false);
     if (!client || s.disposed) return;
     try {
@@ -1011,10 +1096,26 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
   async function chooseThinkingLevel(level: ThinkingLevel) {
     if (s.disposed) return;
     s.thinkingLevel.set(level);
+    rememberChoice({ thinkingLevel: level });
     const client = await ensureClient(false);
     if (!client || s.disposed) return;
     try {
       await client.request("set_thinking_level", { level });
+    } catch (error) {
+      toast("warning", errorMessage(error));
+    }
+  }
+
+  async function chooseModelConfig(configId: string, value: string | boolean) {
+    if (s.disposed) return;
+    rememberChoice({ modelConfigs: { ...choiceFor(untracked(s.selectedAgentId))?.modelConfigs, [configId]: value } });
+    s.modelConfigs.update((list) => list?.map((cfg) => (cfg.id === configId ? { ...cfg, currentValue: value } : cfg)));
+    const client = await ensureClient(false);
+    if (!client || s.disposed) return;
+    try {
+      await client.request("set_model_config", { configId, value });
+      const refreshed = await client.request("get_state").catch(() => undefined);
+      if (refreshed?.modelConfigs) s.modelConfigs.set(refreshed.modelConfigs);
     } catch (error) {
       toast("warning", errorMessage(error));
     }
@@ -1077,6 +1178,7 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
     currentModel: () => currentModel(),
     thinkingLevels: () => levelsList(),
     thinkingLevel: () => currentThinking(),
+    modelConfigs: () => s.modelConfigs() ?? cachedModelConfigsForAgent(s.selectedAgentId()),
     runtimeMode: () => effectiveRuntimeMode(),
     daemonId: () => s.daemonId(),
     sessionFile: () => s.sessionFile(),
@@ -1108,6 +1210,7 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
     chooseAgent,
     chooseModel,
     chooseThinkingLevel,
+    chooseModelConfig,
     chooseRuntimeMode,
     answerDialog,
     dispose,

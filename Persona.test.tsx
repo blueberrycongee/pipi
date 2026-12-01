@@ -27,38 +27,76 @@ async function openPersonaConversation(app: any) {
 }
 
 /**
- * How the conversation runs — engine, model, thinking — stands on the
- * identity now, not in the composer: the message bar carries only its `+`, the
- * words and the send, and the avatar's `…` menu holds the run controls as
- * submenus checked at the value in use.
+ * How the conversation runs — engine, model, thinking — now lives in one shared
+ * panel behind the identity menu's `Engine & Model…` item. Headless checks read
+ * the selected row's medium type weight rather than native submenu checkmarks.
  */
-const RUN_TITLES: Record<"engine" | "model" | "thinking", string> = {
-  engine: "Engine",
-  model: "Model",
-  thinking: "Thinking",
+const RUN_PANEL = "persona-run-engine-panel";
+const ENGINE_IDS: Record<string, string> = { Pi: "pi", "Claude Code": "claude", Codex: "codex" };
+const MODEL_IDS: Record<string, string> = {
+  Default: "default",
+  "Claude Sonnet 4.5": "claude-sonnet-4-5",
+  "Claude Haiku 4.5": "claude-haiku-4-5",
+  "GPT-5.1": "gpt-5.1",
+  "DeepSeek Chat": "deepseek-chat",
+  "Claude Opus 4.6": "claude-opus-4-6",
+  "Claude Sonnet 4.6": "claude-sonnet-4-6",
+  "Claude Haiku 4.6": "claude-haiku-4-6",
 };
+const THINKING_LABELS = ["Off", "Minimal", "Low", "Medium", "High", "Max"];
+
+function pickedWeight(app: any, selector: string): boolean {
+  if (!app.count(selector)) return false;
+  return Number(app.spanStyle(selector).fontWeight ?? 0) >= 500;
+}
 
 async function openRuns(app: any) {
+  if (app.count(`id:${RUN_PANEL}`)) return;
   await app.waitFor("id:persona-actions-button");
   await app.press("id:persona-actions-button");
   await app.waitUntil(() => Boolean(app.menu()));
+  await app.chooseMenuItem("Engine & Model…");
+  await app.waitFor(`id:${RUN_PANEL}`);
 }
 
 async function closeRuns(app: any) {
-  if (app.menu()) await app.closeMenu();
+  if (!app.count(`id:${RUN_PANEL}`)) return;
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count(`id:${RUN_PANEL}`) === 0, { timeout: 1500 }).catch(() => undefined);
 }
 
-/** The value the menu checks under `title` — what the chip beside the field used to say. */
+/** The value checked in the shared engine panel: selected rows use the medium weight. */
 function runValue(app: any, key: "engine" | "model" | "thinking"): string | undefined {
-  const prefix = `${RUN_TITLES[key]} > `;
-  const entry = (app.menu() ?? []).find((item: { label: string; checked?: boolean | null }) => item.label.startsWith(prefix) && item.checked);
-  return entry ? entry.label.slice(prefix.length) : undefined;
+  if (key === "engine") {
+    for (const [label, id] of Object.entries(ENGINE_IDS)) {
+      if (pickedWeight(app, `id:persona-run-engine-${id} >> text:${label}`)) return label;
+    }
+    return undefined;
+  }
+  if (key === "model") {
+    for (const [label, id] of Object.entries(MODEL_IDS)) {
+      if (pickedWeight(app, `id:persona-run-model-${id} >> text:${label}`)) return label;
+    }
+    return undefined;
+  }
+  for (const label of THINKING_LABELS) {
+    if (pickedWeight(app, `id:persona-run-thinking-${label.toLowerCase()} >> text:${label}`)) return label;
+  }
+  return undefined;
 }
 
 async function chooseRun(app: any, key: "engine" | "model" | "thinking", label: string) {
   await openRuns(app);
-  await app.chooseMenuItem(`${RUN_TITLES[key]} > ${label}`);
-  await openRuns(app);
+  if (key === "engine") {
+    await app.press(`id:persona-run-engine-${ENGINE_IDS[label]}`);
+    await app.waitFor("id:persona-run-apply");
+    await app.press("id:persona-run-apply");
+    await openRuns(app);
+  } else if (key === "model") {
+    await app.press(`id:persona-run-model-${MODEL_IDS[label]}`);
+  } else {
+    await app.press(`id:persona-run-thinking-${label.toLowerCase()}`);
+  }
   await app.waitUntil(() => runValue(app, key) === label);
 }
 
@@ -347,7 +385,7 @@ test("engine choices are remembered independently for each personal agent", asyn
   await openRuns(app);
   expect(runValue(app, "engine")).toBe("Pi");
 
-  await app.closeMenu();
+  await closeRuns(app);
   await app.press("id:sidebar-persona-nova");
   await openPersonaConversation(app);
   await app.waitUntil(() => app.count("id:persona-header >> text:Nova") > 0);
@@ -413,8 +451,6 @@ test("legacy Pip preferences migrate into the default persona scope unchanged", 
   await openRuns(app);
   expect(runValue(app, "model")).toBe("GPT-5.1");
   expect(runValue(app, "thinking")).toBe("High");
-  const checkedModel = (app.menu() ?? []).find((item) => item.checked && item.label.startsWith("Model > "));
-  expect(checkedModel?.label).toBe("Model > GPT-5.1");
 });
 
 test("delete is protected on the default persona and removes a confirmed custom persona", async () => {
@@ -851,6 +887,38 @@ test("switching between personal agents never pairs one persona's rows with the 
   expect(mismatches).toEqual([]);
 }, 120000);
 
+test("cross-engine preview cancels cleanly with the original capsule or Escape", async () => {
+  const app = await launch();
+  await app.waitFor("text:What are we building?");
+  await app.press("id:sidebar-pip");
+  await app.waitFor("text:Hey, I'm Pip.");
+  await app.type("label:Message", "stay on Pi");
+  await app.submit("label:Message");
+  await app.waitFor("label:Send");
+
+  await openRuns(app);
+  expect(runValue(app, "engine")).toBe("Pi");
+  await app.press("id:persona-run-engine-claude");
+  await app.waitFor("id:persona-run-apply");
+
+  // Clicking the live engine's capsule is the explicit zero-side-effect cancel.
+  await app.press("id:persona-run-engine-pi");
+  await app.waitUntil(() => app.count("id:persona-run-apply") === 0);
+  expect(app.count("text:Switched agent from Pi to Claude Code")).toBe(0);
+  expect(runValue(app, "engine")).toBe("Pi");
+
+  // Escape after browsing cross-engine likewise commits nothing and inserts no handoff divider.
+  await app.press("id:persona-run-engine-claude");
+  await app.waitFor("id:persona-run-apply");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count(`id:${RUN_PANEL}`) === 0, { timeout: 1500 }).catch(() => undefined);
+  expect(app.count("text:Switched agent from Pi to Claude Code")).toBe(0);
+
+  await openRuns(app);
+  expect(runValue(app, "engine")).toBe("Pi");
+  await closeRuns(app);
+});
+
 test("Dynamic Island creation dialog handles folded summary, single engine, direct pills, effort/config, many-model search, cold skeleton prewarm, and isolated persona prefs", async () => {
   const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
   const mkModel = (provider: string, id: string, name: string, extra: Record<string, unknown> = {}) => ({
@@ -1032,7 +1100,7 @@ test("Dynamic Island stays visible and expandable even when only one engine is i
   expect(app.count("id:persona-model-claude-sonnet-4-5")).toBe(1);
 }, 120000);
 
-test("empty personal agent welcome exposes an engine, model, thinking and config menu before the first message", async () => {
+test("empty personal agent welcome exposes the shared engine panel before the first message", async () => {
   const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
   const claudeModels = [
     {
@@ -1085,36 +1153,33 @@ test("empty personal agent welcome exposes an engine, model, thinking and config
   expect(app.count("id:persona-header")).toBe(0);
   expect(app.count("id:persona-welcome-engine >> text:Pi · Claude Sonnet 4.5 · Medium")).toBe(1);
 
-  // Switch model and thinking directly on the empty welcome stage before sending any message.
+  // Same-engine model and thinking picks apply immediately while the panel stays open.
   await app.press("id:persona-welcome-engine");
-  await app.waitUntil(() => Boolean(app.menu()));
+  await app.waitFor(`id:${RUN_PANEL}`);
   expect(runValue(app, "engine")).toBe("Pi");
   expect(runValue(app, "model")).toBe("Claude Sonnet 4.5");
   expect(runValue(app, "thinking")).toBe("Medium");
-  await app.chooseMenuItem("Model > GPT-5.1");
+  await app.press("id:persona-run-model-gpt-5.1");
   await app.waitUntil(() => app.count("id:persona-welcome-engine >> text:Pi · GPT-5.1 · Medium") === 1);
+  expect(app.count(`id:${RUN_PANEL}`)).toBe(1);
 
-  await app.press("id:persona-welcome-engine");
-  await app.waitUntil(() => Boolean(app.menu()));
-  await app.chooseMenuItem("Thinking > High");
+  await app.press("id:persona-run-thinking-high");
   await app.waitUntil(() => app.count("id:persona-welcome-engine >> text:Pi · GPT-5.1 · High") === 1);
-
-  // Turning thinking off drops the thinking segment quietly from the capsule summary.
-  await app.press("id:persona-welcome-engine");
-  await app.waitUntil(() => Boolean(app.menu()));
-  await app.chooseMenuItem("Thinking > Off");
+  await app.press("id:persona-run-thinking-off");
   await app.waitUntil(() => app.count("id:persona-welcome-engine >> text:Pi · GPT-5.1") === 1);
 
-  // Switching engine updates the empty welcome stage in place and exposes engine-specific modelConfigs.
-  await app.press("id:persona-welcome-engine");
-  await app.waitUntil(() => Boolean(app.menu()));
-  await app.chooseMenuItem("Engine > Claude Code");
+  // Browsing Claude is only a draft: the atomic commit happens from the bottom bar.
+  await app.press("id:persona-run-engine-claude");
+  await app.waitFor("id:persona-run-apply");
+  await app.press("id:persona-run-model-claude-opus-4-6");
+  await app.press("id:persona-run-thinking-medium");
+  await app.press("id:persona-run-apply");
   await app.waitUntil(() => app.count("id:persona-welcome-engine >> text:Claude Code · Claude Opus 4.6 · Medium · Standard") === 1);
   expect(app.count("id:persona-header")).toBe(0);
 
   await app.press("id:persona-welcome-engine");
-  await app.waitUntil(() => Boolean(app.menu()));
-  await app.chooseMenuItem("Speed > Fast");
+  await app.waitFor("id:persona-run-config-speed-fast");
+  await app.press("id:persona-run-config-speed-fast");
   await app.waitUntil(() => app.count("id:persona-welcome-engine >> text:Claude Code · Claude Opus 4.6 · Medium · Fast") === 1);
 
   // Sending the first message hands identity to PersonaHeader with the chosen run config intact.
@@ -1123,7 +1188,6 @@ test("empty personal agent welcome exposes an engine, model, thinking and config
   await openRuns(app);
   expect(runValue(app, "engine")).toBe("Claude Code");
   expect(runValue(app, "model")).toBe("Claude Opus 4.6");
-  const checkedSpeed = (app.menu() ?? []).find((item) => item.checked && item.label.startsWith("Speed > "));
-  expect(checkedSpeed?.label).toBe("Speed > Fast");
+  expect(pickedWeight(app, "id:persona-run-config-speed-fast >> text:Fast")).toBe(true);
   await closeRuns(app);
 }, 120000);

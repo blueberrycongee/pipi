@@ -417,3 +417,22 @@ test("mixed persona conversation keeps side bubbles crisp and clears the oldest 
     }
   }
 }, 180000);
+
+for (const colorScheme of ["light", "dark"] as const) {
+  test(`Persona engine panel opens from the identity in ${colorScheme}`, async () => {
+    const app = await launch(colorScheme, false);
+    await app.waitFor("id:sidebar-pip");
+    await app.press("id:sidebar-pip");
+    await app.waitFor("text:Part 22");
+    await app.waitFor("id:persona-header-capsule");
+    await app.press("id:persona-actions-button");
+    await app.waitUntil(() => Boolean(app.menu()));
+    await app.chooseMenuItem("Engine & Model…");
+    await app.waitFor("id:persona-run-engine-panel");
+    await app.waitFor("id:persona-run-model-claude-sonnet-4-5");
+    expect(app.count("id:persona-run-engine-pi")).toBe(1);
+    expect(app.count("id:persona-run-thinking-medium")).toBe(1);
+    await app.screenshot(`.nsh/shots/persona-engine-panel-${colorScheme}.png`);
+    await app.screenshot(`/tmp/pipi-engine-panel-${colorScheme}.png`);
+  }, 120000);
+}

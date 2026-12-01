@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { appendEdit, editableMessage, editedMessage, editSnapshot, messageKey, readEdits, silentEditReply, stripRunawayProtocolShell, visibleEditVersions } from "./message-edits.mjs";
+import { appendEdit, editableMessage, editedMessage, editSnapshot, messageKey, readEdits, silentEditReply, stripRunawayProtocolShell, stripSilentProtocol, visibleEditVersions } from "./message-edits.mjs";
 
 const answer = (text, timestamp = 2) => ({ role: "assistant", content: [{ type: "text", text }], timestamp, stopReason: "stop" });
 const user = (content, timestamp = 1) => ({ role: "user", content, timestamp });
@@ -35,7 +35,7 @@ test("only the last completed answer after a real user is editable, deliveries d
   assert.equal(editableMessage([user("hi"), a, answer("new answer", 4)]).timestamp, 4);
 });
 
-test("silent edit turns replay without confirmation text; substantive replies and later user turns survive", () => {
+test("silent edit turns replay without confirmation text; protocol markers never survive later user turns", () => {
   const a = answer("old");
   const edits = [{ type: "message_edit", key: messageKey(a), original: "old", originalAt: 2, content: "new", at: 6, turnAt: 5, userAt: 4 }];
   const messages = [user("hi"), a, user('<pipi-message from="child" title="Worker" agent="ACP" status="idle">done</pipi-message>', 4), answer("[edited]", 5), answer("extra", 7), user("next", 8), answer("[edited]", 9)];
@@ -44,7 +44,7 @@ test("silent edit turns replay without confirmation text; substantive replies an
   assert.equal(replay[3].content[0].text, "");
   assert.equal(replay[3].silentEdit, true);
   assert.equal(replay[4].content[0].text, "extra");
-  assert.equal(replay[6].content[0].text, "[edited]");
+  assert.equal(replay[6].content[0].text, "");
 });
 
 test("merged engine messages retain process text, and a silent tool turn is never the editable answer", () => {
@@ -94,6 +94,32 @@ test("a silent marker followed by a runaway USER_REQUEST shell stays a silent ed
   const replay = editSnapshot([user("hi"), original, corrupted], edits);
   assert.equal(replay[2].content[0].text, "");
   assert.equal(replay[2].silentEdit, true);
+});
+
+test("standalone protocol endings strip in every persona replay position, while inline and fenced mentions survive", () => {
+  assert.equal(stripSilentProtocol("<no-reply/>"), "");
+  assert.equal(stripSilentProtocol("  <no-reply />  "), "");
+  assert.equal(stripSilentProtocol("<no-reply\n/>"), "");
+  assert.equal(stripSilentProtocol("`<no-reply/>`"), "");
+  assert.equal(stripSilentProtocol("``<no-reply/>``"), "");
+  assert.equal(stripSilentProtocol("[edited]"), "");
+  assert.equal(stripSilentProtocol("<no-reply/>\n\n<no-reply />"), "");
+  assert.equal(stripSilentProtocol("记住了。\n\n<no-reply/>\n"), "记住了。");
+  assert.equal(stripSilentProtocol("第一段\n<no-reply/>\n\n第二段"), "第一段\n\n第二段");
+  assert.equal(stripSilentProtocol("Done <no-reply/>"), "Done <no-reply/>");
+  assert.equal(silentEditReply("<no-reply />"), true);
+  assert.equal(silentEditReply("`<no-reply/>`"), true);
+  assert.equal(silentEditReply("Done <no-reply/>"), false);
+  const fenced = "```xml\n<no-reply/>\n```";
+  assert.equal(stripSilentProtocol(fenced), fenced);
+
+  const replay = editSnapshot([user("hi"), answer("`<no-reply/>`", 2)], []);
+  assert.equal(replay[1].content[0].text, "");
+
+  // Outside a persona the characters have no protocol meaning: file reads that
+  // opt out of protocol stripping keep them exactly as the engine said them.
+  const nonPersona = editSnapshot([user("hi"), answer("<no-reply/>", 2)], [], false);
+  assert.equal(nonPersona[1].content[0].text, "<no-reply/>");
 });
 
 test("protocol shell pollution strips from messages and garbage versions drop out of edit history", () => {

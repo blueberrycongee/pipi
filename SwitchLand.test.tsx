@@ -171,3 +171,69 @@ test("switching back to a longer session after a live run lands settled on the f
   expect(pixelDiff(f0, settled, x0, x1, 2, y1)).toBeLessThan(0.02);
   expect(pixelDiff(f1, settled, x0, x1, 2, y1)).toBeLessThan(0.02);
 }, 120000);
+
+// High-fidelity frame audit for the Keep-Alive presentation state machine. These
+// are written for the centralized macOS validation pass; do not run them in the
+// ordinary headless regression (`--target macos` opens real windows).
+test("a cold session switch has at most one atomic content flip and no blank middle frame", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    storage: { "harness.scenario": "welcome", "harness.distinct": "1", "harness.startDelay": "1500" },
+  });
+  await app.waitFor("text:What are we building?", { timeout: 20000 });
+  await app.press("id:sidebar-recents >> text:Refactor the transcript reducer");
+  await app.waitFor("label:Conversation >> text:Refactor the transcript reducer", { timeout: 20000 });
+  await app.wait(500);
+
+  let previous = decodeLumGrid(await app.screenshot(`${OUT}-coldhold-before.png`), 8);
+  await app.press("id:sidebar-recents >> text:Release notes for 0.1");
+  let largeFlips = 0;
+  let largestJump = 0;
+  for (let frame = 0; frame < 90; frame++) {
+    await app.wait(32);
+    const current = decodeLumGrid(await app.screenshot(`${OUT}-coldhold-f${String(frame).padStart(3, "0")}.png`), 8);
+    const x0 = Math.round(current.width * 0.3);
+    const x1 = current.width - 4;
+    const y1 = Math.round(current.height * 0.8);
+    const jump = pixelDiff(previous, current, x0, x1, 2, y1);
+    largestJump = Math.max(largestJump, jump);
+    if (jump > 0.18) largeFlips++;
+    previous = current;
+  }
+
+  // A blank intermediate would cost two large content jumps (old→blank, blank→new).
+  // The hold-previous-then-reveal state machine may have only the one atomic flip.
+  expect(largeFlips).toBeLessThanOrEqual(1);
+  expect(largestJump).toBeGreaterThan(0);
+}, 120000);
+
+test("a hot Keep-Alive return lands on the same pixels without an end-scroll jump", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    storage: { "harness.scenario": "welcome", "harness.distinct": "1", "harness.long": "1", "harness.startDelay": "120" },
+  });
+  await app.waitFor("text:What are we building?", { timeout: 20000 });
+  await app.press("id:sidebar-recents >> text:Refactor the transcript reducer");
+  await app.waitFor("text:Part 24 of the plan", { timeout: 20000 });
+  await app.press("id:sidebar-recents >> text:Release notes for 0.1");
+  await app.waitFor("text:Part 24 of the plan", { timeout: 20000 });
+  await app.wait(500);
+
+  await app.press("id:sidebar-recents >> text:Refactor the transcript reducer");
+  const first = decodeLumGrid(await app.screenshot(`${OUT}-hotreturn-first.png`), 8);
+  await app.wait(120);
+  const next = decodeLumGrid(await app.screenshot(`${OUT}-hotreturn-next.png`), 8);
+  await app.wait(600);
+  const settled = decodeLumGrid(await app.screenshot(`${OUT}-hotreturn-settled.png`), 8);
+  const x0 = Math.round(settled.width * 0.3);
+  const x1 = settled.width - 4;
+  const y1 = Math.round(settled.height * 0.8);
+  expect(pixelDiff(first, settled, x0, x1, 2, y1)).toBeLessThan(0.02);
+  expect(pixelDiff(next, settled, x0, x1, 2, y1)).toBeLessThan(0.02);
+}, 120000);

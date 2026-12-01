@@ -74,6 +74,16 @@ const MAX_HEIGHT = 220;
 const LONG_DRAFT_HEIGHT = 66;
 const inputLineHeight = () => Math.ceil(readingTypeLineHeight());
 
+/** Width of the app-drawn message caret: always a hairline, never the width TextKit reports for a marked/line-end rect. */
+export const COMPOSER_CARET_WIDTH = 1.5;
+
+/** Horizontal caret position from TextKit's caret rect; wide IME/line-end rects locate their right edge, clamped inside the visible input. */
+export function composerCaretLeft(bounds: Bounds, inputWidth: number) {
+  const raw = bounds.size.width > 4 ? bounds.origin.x + bounds.size.width : bounds.origin.x;
+  if (inputWidth <= 0) return Math.max(0, raw);
+  return Math.min(Math.max(0, raw), Math.max(0, inputWidth - COMPOSER_CARET_WIDTH));
+}
+
 /** The image types Pi's providers take; past its bound a paste stays a path instead. */
 const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp"]);
 const IMAGE_EXTENSIONS: Record<string, string> = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp" };
@@ -914,8 +924,9 @@ const sendModeText = (mode: SendMode): { icon: IconName; label: string; hint: st
 };
 
 /** Where the user writes to the active agent: shared across the primary chat and every split pane. */
-export function Composer(props?: { store?: ComposerStore }) {
+export function Composer(props?: { store?: ComposerStore; personaName?: () => string | undefined }) {
   const s = props?.store ?? primaryComposerStore;
+  const personaName = () => (props?.personaName ? props.personaName() : s.personaName?.());
   let input: InputRef | undefined;
   let selection = { start: 0, end: 0 };
   const caretPos = signal(0);
@@ -924,6 +935,7 @@ export function Composer(props?: { store?: ComposerStore }) {
   const caretBounds = signal<Bounds | undefined>(undefined);
   let trackedDraft = untracked(s.draft);
   const height = signal(inputLineHeight());
+  const inputWidth = signal(0);
   /** An input method's marked text shows in the field while `draft` is still empty; the hint stays away for it. */
   const composing = signal(false);
   /** Confirming a menu row fills it into the draft with the caret at the end so arguments or a second Enter can follow. */
@@ -975,7 +987,7 @@ export function Composer(props?: { store?: ComposerStore }) {
    * thinks are the identity's (`PersonaHeader`), chosen on the avatar over the
    * conversation, and attachments already stand on the capsule as a tray.
    */
-  const messageBar = () => Boolean(s.personaName?.());
+  const messageBar = () => Boolean(personaName());
   const inputRestHeight = () => Math.max(MIN_HEIGHT, Math.ceil((MIN_HEIGHT * readingSize()) / FONT_SIZES.reading.default));
   const messageBarRadius = () => Math.round(inputRestHeight() / 2 + 8);
   const messageBarActionInset = () => inputRestHeight() / 2 - 6;
@@ -1028,7 +1040,7 @@ export function Composer(props?: { store?: ComposerStore }) {
       return {
         left: 2,
         top: inputVerticalPadding() + (inputLineHeight() - caretHeight) / 2,
-        width: 1,
+        width: COMPOSER_CARET_WIDTH,
         height: caretHeight,
       };
     }
@@ -1037,9 +1049,9 @@ export function Composer(props?: { store?: ComposerStore }) {
     const clippedHeight = Math.min(inputFrameHeight(), top + caretHeight) - clippedTop;
     if (clippedHeight <= 0) return undefined;
     return {
-      left: bounds.origin.x,
+      left: composerCaretLeft(bounds, inputWidth()),
       top: clippedTop,
-      width: Math.max(1, bounds.size.width),
+      width: COMPOSER_CARET_WIDTH,
       height: clippedHeight,
     };
   });
@@ -1272,7 +1284,7 @@ export function Composer(props?: { store?: ComposerStore }) {
     if (s.docs().length) return tr("Say what to do with it, or just send", "说说要怎么处理，或直接发送");
     if (questionOpen()) return tr("Queue a follow-up…", "排队发送后续消息…");
     if (replyTarget()) return tr("Reply…", "回复…");
-    const persona = s.personaName?.();
+    const persona = personaName();
     if (persona) return tr(`Message ${persona}…`, `给 ${persona} 发消息…`);
     if (s.running()) return tr(`Steer ${name}…`, `引导 ${name}…`);
     return tr(`Ask ${name}…`, `问问 ${name}…`);
@@ -1463,7 +1475,8 @@ export function Composer(props?: { store?: ComposerStore }) {
                     input = node;
                     if (isPrimary) registerThrowComposerInput(node);
                   }}
-                  onLayout={() => {
+                  onLayout={(e) => {
+                    inputWidth.set(e.bounds.size.width);
                     if (isPrimary) notifyThrowComposerLayout();
                   }}
                   multiline

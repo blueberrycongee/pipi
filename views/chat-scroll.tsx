@@ -1,6 +1,7 @@
 import { cleanup, createAnimatedValue, effect, reduceMotion, signal, Text, untracked, View } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import { tr } from "../lib/i18n";
+import { FONT_SIZES } from "../store/prefs";
 import { Icon } from "../ui/Icon";
 import { EASING, SPRING } from "../ui/motion";
 import { FOCUS_RING, GLASS_REGULAR, POPUP, PRESS, PRESS_SCALE } from "../ui/styles";
@@ -36,9 +37,15 @@ export type ScrollMode = "tail" | "horizon" | "horizon-held" | "free";
  * - "Jump to latest" stands on that same line.
  * - `edge`: rows fade out as they pass under that edge where the pane masks them.
  */
-export const FIGURE_REST = 124;
+export const FIGURE_REST = restFigureOf(false, FONT_SIZES.reading.default);
 /** Resting figure height of a personal agent's single-row message bar (no bottom picker toolbar). */
-export const FIGURE_REST_PERSONA = 80;
+export const FIGURE_REST_PERSONA = restFigureOf(true, FONT_SIZES.reading.default);
+
+/** Exact one-line composer figure for a mode at the current reading size, before drafts or attachments grow it. */
+export function restFigureOf(persona: boolean, readingPoints: number) {
+  const inputRest = Math.max(32, Math.ceil((32 * readingPoints) / FONT_SIZES.reading.default));
+  return inputRest + (persona ? 48 : 92);
+}
 
 export function footOf(figure: number, persona = false) {
   const rest = persona ? FIGURE_REST_PERSONA : FIGURE_REST;

@@ -882,3 +882,121 @@ test("cold switch into a long saved session settles off-stage at bottom without 
   await app.waitUntil(() => app.shows("text:Part 24 of the plan"));
   expect(app.shows("label:Scroll to bottom")).toBe(false);
 });
+
+test("a cold switch holds the old surface and never exposes a blank transcript frame", async () => {
+  const app = await launch("welcome");
+  await app.waitFor("text:What are we building?");
+  await app.press(row(REFACTOR));
+  await app.waitUntil(() => shows(app, REFACTOR));
+
+  await app.press(row(NOTES));
+  const seen = await frames(app, () => ({
+    old: shows(app, REFACTOR),
+    target: shows(app, NOTES),
+  }));
+
+  expect(seen.every((frame) => frame.old || frame.target)).toBe(true);
+  expect(seen.some((frame) => frame.target)).toBe(true);
+  const firstTarget = seen.findIndex((frame) => frame.target);
+  expect(seen.slice(0, firstTarget).every((frame) => frame.old)).toBe(true);
+  expect(seen.slice(firstTarget).every((frame) => !frame.old)).toBe(true);
+}, 120000);
+
+test("an empty coding Welcome never leaks the previous personal agent's composer identity", async () => {
+  const app = await launch("stream");
+  await app.waitFor("text:What are we building?");
+  await app.press("id:sidebar-pip");
+  await app.waitFor("text:Hey, I'm Pip.");
+  expect(app.shows("text:Message Pip…")).toBe(true);
+
+  await app.press("id:sidebar-new-session");
+  const seen = await frames(app, () => ({
+    coding: app.shows("text:Ask Pi…"),
+    leakedPersona: app.shows("text:Message Pip…") || app.shows("text:Hey, I'm Pip."),
+  }));
+
+  expect(seen.some((frame) => frame.coding)).toBe(true);
+  expect(seen.every((frame) => !frame.leakedPersona)).toBe(true);
+}, 120000);
+
+test("switching to a personal agent with working children never opens the old agent's footer early", async () => {
+  const now = Date.now();
+  const personaSeed = (id: string, personaId: string, title: string) => ({
+    id,
+    title,
+    titleLocked: true,
+    persona: true,
+    personaId,
+    cwd: `/Users/pip/.pipi/personas/${personaId}`,
+    agentId: "pi",
+    agentName: "Pi",
+    driver: "pi",
+    runtimeMode: "full-access",
+    status: "idle",
+    unread: false,
+    loaded: true,
+    depth: 0,
+    createdAt: now - 80_000,
+    lastActive: now - 10_000,
+  });
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+    storage: {
+      "harness.scenario": "stream",
+      "harness.distinct": "1",
+      "harness.startDelay": "1200",
+      "harness.daemonSessions": JSON.stringify([
+        personaSeed("s_researcher", "researcher", "Researcher"),
+        personaSeed("s_writer", "writer", "Writer"),
+        {
+          id: "s_writer_child",
+          title: "Draft the release",
+          titleLocked: true,
+          parentId: "s_writer",
+          cwd: "/Users/pip/code/pipi",
+          agentId: "claude",
+          agentName: "Claude Code",
+          driver: "claude",
+          runtimeMode: "full-access",
+          status: "working",
+          unread: false,
+          loaded: true,
+          depth: 1,
+          createdAt: now - 30_000,
+          lastActive: now - 1_000,
+        },
+      ]),
+    },
+  });
+  await app.waitFor("text:What are we building?");
+
+  await app.press("id:sidebar-persona-writer");
+  await app.waitFor("text:Hey, I'm Writer.");
+  await app.type("label:Message", "writer note");
+  await app.submit("label:Message");
+  await app.waitFor("label:Conversation >> text:writer note");
+
+  await app.press("id:sidebar-persona-researcher");
+  await app.waitFor("text:Hey, I'm Researcher.");
+  await app.type("label:Message", "researcher note");
+  await app.submit("label:Message");
+  await app.waitFor("label:Conversation >> text:researcher note");
+
+  await app.press("id:sidebar-persona-writer");
+  let leakedFooter = false;
+  let writerVisible = false;
+  for (let elapsed = 0; elapsed < 2800; elapsed += 16) {
+    const writerRows = app.count("label:Conversation >> text:writer note") > 0;
+    if (!writerRows && app.count("id:pip-working-row") > 0) leakedFooter = true;
+    if (writerRows) writerVisible = true;
+    await app.wait(16);
+  }
+
+  expect(leakedFooter).toBe(false);
+  expect(writerVisible).toBe(true);
+  expect(app.count("id:pip-working-label >> text:Waiting on 1 session")).toBeGreaterThan(0);
+}, 120000);
