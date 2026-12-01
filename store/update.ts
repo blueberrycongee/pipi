@@ -10,7 +10,8 @@ import { toast } from "./app";
  * of the app's code — the incremental download, a `.nshpkg` of kilobytes
  * instead of the whole installer — which a shell trusting the package roots
  * runs from its next start, and the full app archives for when the runtime
- * itself must change. The check asks for the package first; a shell too old
+ * itself must change — including a packaged install whose embedded Node
+ * runtime never made it onto disk. The check asks for the package first; a shell too old
  * for it (or a release without one) falls back to the archive. Everything
  * surfaces through `views/UpdateCard.tsx` — a found update shows the card, a
  * failure goes to a toast, like every app error. In development and headless
@@ -67,14 +68,16 @@ const errorMessage = (error: unknown) => (error instanceof Error ? error.message
  * the shell runs packages and one's newer than the running build, else the
  * app archive — skipping a `shell: true` archive, which means the running
  * code package is already at that version or later and only the outer app
- * shell is behind. A package check that errors falls back to the archive
+ * shell is behind, unless this packaged install lacks its embedded Node
+ * runtime: only the archive can put it back. A package check that errors falls back to the archive
  * check — but when the archive check finds nothing while the package check
  * failed, the release meant this run to have something it could not fetch:
  * that error is the one to report.
  */
 async function findUpdate(b: Backend): Promise<FoundUpdate | null> {
+  const runtimeMissing = b.hasBundledNodeRuntime ? !(await b.hasBundledNodeRuntime()) : false;
   let packageError: unknown;
-  if (b.checkAppPackage) {
+  if (!runtimeMissing && b.checkAppPackage) {
     try {
       const pkg = await b.checkAppPackage();
       if (pkg) {
@@ -85,7 +88,7 @@ async function findUpdate(b: Backend): Promise<FoundUpdate | null> {
     }
   }
   const app = b.checkAppUpdate ? await b.checkAppUpdate() : null;
-  if (app && !app.shell) {
+  if (app && (!app.shell || runtimeMissing)) {
     return { version: app.version, notes: app.notes, kind: "app", url: app.url, canInstall: app.canInstall };
   }
   if (packageError) throw packageError;

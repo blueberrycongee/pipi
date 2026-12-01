@@ -7,6 +7,7 @@ import { PROVIDERS } from "./providers";
 import {
   COPY_RUNTIME_SCRIPT,
   DIRECT_NODE_COMMANDS,
+  fileUrlToLocalPath,
   SIDECAR_ASSETS,
   SidecarError,
   materializeSidecarFiles,
@@ -185,6 +186,50 @@ test("Windows runtime candidate spellings keep installer backslashes usable", ()
 
 
 
+
+test("file URLs decode Windows drive, Unicode, malformed escapes and UNC paths", () => {
+  const appDirAt = (moduleUrl: string, platform: string) => fileUrlToLocalPath(new URL("..", moduleUrl), platform);
+  expect(appDirAt("file:///C:/Program%20Files/pipi/nsh/pi/sidecar.ts", "windows")).toBe(String.raw`C:\Program Files\pipi\nsh`);
+  expect(appDirAt("file:///C:/Users/%E5%BC%A0%E4%B8%89/AppData/Local/Programs/pipi/nsh/pi/sidecar.ts", "windows")).toBe(
+    String.raw`C:\Users\张三\AppData\Local\Programs\pipi\nsh`,
+  );
+  expect(fileUrlToLocalPath("file:///C:/a+b/%25/(x)/%ZZ", "windows")).toBe(String.raw`C:\a+b\%\(x)\%ZZ`);
+  expect(fileUrlToLocalPath("file://server/share/Program%20Files/pipi/", "windows")).toBe(String.raw`\\server\share\Program Files\pipi`);
+  expect(fileUrlToLocalPath("file:///Applications/pipi%20%E4%B8%AD/nsh/", "macos")).toBe("/Applications/pipi 中/nsh");
+});
+
+const base64Bytes = (text: string) => {
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const bytes: number[] = [];
+  let bits = 0;
+  let value = 0;
+  for (const ch of text.replace(/=+$/, "")) {
+    value = (value << 6) | alphabet.indexOf(ch);
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes.push((value >> bits) & 0xff);
+    }
+  }
+  return bytes;
+};
+
+const utf16LeText = (base64: string) => {
+  const bytes = base64Bytes(base64);
+  let out = "";
+  for (let index = 0; index + 1 < bytes.length; index += 2) out += String.fromCharCode(bytes[index] | (bytes[index + 1] << 8));
+  return out;
+};
+
+test("PowerShell encoded commands round-trip Chinese, spaces, apostrophes, dollars and parentheses", () => {
+  const executable = String.raw`C:\Program Files\pipi\runtime\node.exe`;
+  const scriptArg = 'console.log("张 三")';
+  const dataPath = String.raw`C:\Users\张 三's PC\AppData\Roaming\dev.pipi.app\runtime`;
+  const payload = JSON.stringify({ dir: dataPath, dollar: "$HOME", paren: "(x)" });
+  const argv = windowsPowerShellArgv(executable, ["-e", scriptArg, payload]);
+  const quote = (value: string) => `'${value.replace(/'/g, "''")}'`;
+  expect(utf16LeText(argv[5])).toBe(`& ${[executable, "-e", scriptArg, payload].map(quote).join(" ")}\nexit $LASTEXITCODE`);
+});
 
 test("the Windows absolute-node launcher is encoded PowerShell, not nested cmd quoting", () => {
   const executable = String.raw`C:\Program Files\pipi\runtime\node.exe`;

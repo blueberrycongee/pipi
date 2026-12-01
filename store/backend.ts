@@ -34,7 +34,7 @@ import {
   type SessionSummary,
 } from "../pi/sessions";
 import { usageStats, type UsageStats } from "../pi/usage";
-import { daemonHome, runHelper, spawnHelperTransport, startAgent, startPi } from "../pi/sidecar";
+import { daemonHome, hasBundledNodeRuntime, runHelper, spawnHelperTransport, startAgent, startPi } from "../pi/sidecar";
 
 /**
  * Everything the store asks of the machine: the Pi & external agent processes,
@@ -88,6 +88,8 @@ export interface Backend {
   downloadAppPackage?(onProgress?: (progress: UpdateProgress) => void): Promise<void>;
   /** Restarts the app into the downloaded package; settles only on failure. */
   restartToPackage?(): Promise<void>;
+  /** Whether the embedded Node runtime is present (or not applicable outside a packaged install). */
+  hasBundledNodeRuntime?(): Promise<boolean>;
 }
 
 /**
@@ -377,6 +379,7 @@ const system: Backend = {
   checkAppPackage: () => checkForPackage(),
   downloadAppPackage: (onProgress) => downloadPackage(onProgress),
   restartToPackage: () => restartToPackage(),
+  hasBundledNodeRuntime,
 };
 
 let current = system;

@@ -3,8 +3,7 @@ import fs from "fs/promises";
 import os from "os";
 import process from "process";
 import type { ChildProcess, CommandOutput } from "process";
-import { fileURLToPath } from "url";
-import { runningPackage } from "nsh/updater";
+import { runningPackage, shellInfo } from "nsh/updater";
 import type { StartAgentOptions } from "../agents/types";
 import { env } from "../lib/env";
 import { tr } from "../lib/i18n";
@@ -74,18 +73,121 @@ const SIDECAR_NAMES = Object.keys(SIDECAR_ASSETS);
  *   same LF-delimited JSONL RPC protocol back to `PiClient`.
  */
 
+const HEX = "0123456789abcdef";
+
+function decodeUtf8Bytes(bytes: number[]): string {
+  let out = "";
+  for (let index = 0; index < bytes.length;) {
+    const first = bytes[index];
+    if (first < 0x80) {
+      out += String.fromCharCode(first);
+      index += 1;
+      continue;
+    }
+    let continuation = 0;
+    let code = 0;
+    let minimum = 0;
+    if ((first & 0xe0) === 0xc0) {
+      continuation = 1;
+      code = first & 0x1f;
+      minimum = 0x80;
+    } else if ((first & 0xf0) === 0xe0) {
+      continuation = 2;
+      code = first & 0x0f;
+      minimum = 0x800;
+    } else if ((first & 0xf8) === 0xf0) {
+      continuation = 3;
+      code = first & 0x07;
+      minimum = 0x10000;
+    }
+    let valid = continuation > 0 && index + continuation < bytes.length;
+    if (valid) {
+      for (let part = 1; part <= continuation; part += 1) {
+        const byte = bytes[index + part];
+        if ((byte & 0xc0) !== 0x80) {
+          valid = false;
+          break;
+        }
+        code = (code << 6) | (byte & 0x3f);
+      }
+    }
+    if (valid && code >= minimum && code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff)) {
+      out += String.fromCodePoint(code);
+      index += continuation + 1;
+    } else {
+      out += "�";
+      index += 1;
+    }
+  }
+  return out;
+}
+
+/**
+ * Percent-decodes the bytes valid `%XX` escapes name, without turning a
+ * literal `+` into a space and without throwing on malformed escapes. Every
+ * other character stays exactly as written; the escaped bytes decode as UTF-8,
+ * malformed byte sequences as U+FFFD.
+ */
+export function percentDecodeFileUrlText(text: string): string {
+  let out = "";
+  const bytes: number[] = [];
+  const flush = () => {
+    if (!bytes.length) return;
+    out += decodeUtf8Bytes(bytes);
+    bytes.length = 0;
+  };
+  for (let index = 0; index < text.length; index += 1) {
+    if (
+      text[index] === "%" &&
+      index + 2 < text.length &&
+      HEX.includes(text[index + 1].toLowerCase()) &&
+      HEX.includes(text[index + 2].toLowerCase())
+    ) {
+      bytes.push(Number.parseInt(text.slice(index + 1, index + 3), 16));
+      index += 2;
+      continue;
+    }
+    flush();
+    out += text[index];
+  }
+  flush();
+  return out;
+}
+
+function trimLocalTrailingSeparators(path: string, windows: boolean): string {
+  const trimmed = path.replace(/[\\/]+$/, "");
+  if (windows && /^[A-Za-z]:$/.test(trimmed)) return `${trimmed}\\`;
+  return trimmed || (windows ? path : "/");
+}
+
+/**
+ * The local path a `file:` URL names on `platformOs`, independent of the
+ * host's own `fileURLToPath`. LLRT's Windows conversion strips the scheme
+ * without decoding its escapes, which breaks installed paths containing
+ * spaces or non-ASCII names; this conversion is deliberate instead.
+ */
+export function fileUrlToLocalPath(input: URL | string, platformOs = process.platform): string {
+  const url = typeof input === "string" ? new URL(input) : input;
+  if (url.protocol !== "file:") throw new Error(`not a file URL: ${url.href}`);
+  const host = percentDecodeFileUrlText(url.host || "");
+  const pathname = percentDecodeFileUrlText(url.pathname || "");
+  const windows = platformOs === "windows" || platformOs === "win32";
+  if (!windows) {
+    if (host && host.toLowerCase() !== "localhost") throw new Error(`file URL host must be localhost: ${url.href}`);
+    return trimLocalTrailingSeparators(pathname, false);
+  }
+  const slashes = pathname.replace(/\//g, "\\");
+  if (host && host.toLowerCase() !== "localhost") return trimLocalTrailingSeparators(`\\\\${host}${slashes}`, true);
+  if (/^\/[A-Za-z]:/.test(pathname)) return trimLocalTrailingSeparators(slashes.slice(1), true);
+  return trimLocalTrailingSeparators(slashes, true);
+}
+
 /** The app's directory on disk, or `undefined` where modules are not files (headless tests, phones, the web). */
 export function appDir(): string | undefined {
   try {
     const url = new URL("..", import.meta.url);
     if (url.protocol !== "file:") return undefined;
-    let dir = fileURLToPath(url).replace(/[\\/]+$/, "");
-    // nsh's fileURLToPath leaves a POSIX-style `/C:/...` on Windows; the fs
-    // capability grants compare against the native `C:\...` form.
-    if (process.platform === "windows" && /^\/[A-Za-z]:/.test(dir)) {
-      dir = dir.slice(1).replace(/\//g, "\\");
-    }
-    return dir;
+    return fileUrlToLocalPath(url);
   } catch {
     return undefined;
   }
@@ -220,7 +322,7 @@ export async function materializeSidecarFiles(dataDir: string, key: string, file
 }
 
 async function assetBytes(url: string): Promise<Uint8Array> {
-  if (url.startsWith("file:")) return new Uint8Array(await fs.readFile(fileURLToPath(url)));
+  if (url.startsWith("file:")) return new Uint8Array(await fs.readFile(fileUrlToLocalPath(url)));
   if (!url.startsWith("asset:")) return new Uint8Array(await fs.readFile(url));
   const response = await fetch(url);
   if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
@@ -352,7 +454,7 @@ export function utf16LeBase64(text: string): string {
   const bytes: number[] = [];
   for (let index = 0; index < text.length; index++) {
     const code = text.charCodeAt(index);
-    bytes.push(code & 0xff, code >> 8);
+    bytes.push(code & 0xff, (code >> 8) & 0xff);
   }
   let output = "";
   for (let index = 0; index < bytes.length; index += 3) {
@@ -529,6 +631,30 @@ async function copiedRuntimeTree(dataDir: string, target: string, preferredLeaf?
     if (tree) return tree;
   }
   return undefined;
+}
+
+function packagedShell(): boolean {
+  try {
+    const info = shellInfo();
+    return Boolean(info.version || typeof info.build === "number");
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether this packaged installation carries its embedded Node runtime,
+ * staged in the full install or already copied into its data directory. A
+ * development/web run has no installer runtime to repair and reports true;
+ * a Node found on PATH never counts, because only the full archive can put
+ * the embedded runtime back.
+ */
+export async function hasBundledNodeRuntime(): Promise<boolean> {
+  const target = runtimeTargetForPlatform();
+  if (!target || !packagedShell()) return true;
+  if (await stagedRuntimeTree(target)) return true;
+  const dataDir = appDataDir();
+  return Boolean(dataDir && (await copiedRuntimeTree(dataDir, target)));
 }
 
 // Runs in the staged Node itself. QuickJS fs.writeFile is limited to 8MiB, far

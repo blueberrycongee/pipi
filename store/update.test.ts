@@ -24,6 +24,9 @@ function useUpdateBackend(offered: OfferedPackage) {
     downloaded: [] as string[],
     checkError: undefined as Error | undefined,
     failNextDownload: false,
+    runtimePresent: true,
+    appChecks: 0,
+    appOffer: null as null | { version: string; notes?: string; url: string; canInstall: boolean; shell: boolean },
   };
   const base = fakeBackend();
   const backend: Backend = {
@@ -43,7 +46,11 @@ function useUpdateBackend(offered: OfferedPackage) {
       };
     },
     async checkAppUpdate() {
-      return null;
+      api.appChecks++;
+      return api.appOffer;
+    },
+    async hasBundledNodeRuntime() {
+      return api.runtimePresent;
     },
     async downloadAppPackage() {
       api.downloads++;
@@ -127,4 +134,34 @@ test("a failed preflight keeps the existing offer and does not download it", asy
   expect(api.downloads).toBe(0);
   expect(appUpdate().phase).toBe("available");
   expect(version()).toBe("0.2.34");
+});
+
+
+test("a packaged install with its embedded runtime keeps the small package update preferred", async () => {
+  const api = useUpdateBackend({ version: "0.2.62", build: 47 });
+  api.appOffer = { version: "0.2.62", url: "https://example.invalid/pipi.zip", canInstall: true, shell: false };
+
+  await checkForAppUpdate();
+
+  const s = appUpdate();
+  expect(s.phase).toBe("available");
+  expect(s.phase === "available" ? s.update.kind : undefined).toBe("package");
+  expect(api.checks).toBe(1);
+  expect(api.appChecks).toBe(0);
+});
+
+test("a packaged install missing its embedded runtime skips packages and accepts even a shell archive update", async () => {
+  const api = useUpdateBackend({ version: "0.2.62", build: 47 });
+  api.runtimePresent = false;
+  api.appOffer = { version: "0.2.62", url: "https://example.invalid/pipi.zip", canInstall: true, shell: true };
+
+  await checkForAppUpdate();
+
+  const s = appUpdate();
+  expect(s.phase).toBe("available");
+  if (s.phase !== "available") throw new Error("expected an available update");
+  expect(s.update.kind).toBe("app");
+  expect(s.update.version).toBe("0.2.62");
+  expect(api.checks).toBe(0);
+  expect(api.appChecks).toBe(1);
 });
