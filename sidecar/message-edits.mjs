@@ -37,6 +37,16 @@ const silentMarkerLine = (line) => {
   return /^(?:\[edited\]|<no-reply\s*\/>)$/i.test(unwrapped);
 };
 
+/** A message opening on the silence protocol is silent however much noise follows the marker. */
+const silentProtocolOpening = (text) => {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  const firstLine = trimmed.split(/\r?\n/, 1)[0];
+  if (/^ {0,3}(?:`{3,}|~{3,})/.test(firstLine)) return false;
+  const unwrapped = trimmed.replace(/^`+/, "").trimStart();
+  return /^(?:\[edited\]|<no-reply\s*\/>)/i.test(unwrapped);
+};
+
 const stripSilentMarkerLines = (text) => {
   const lines = text.split(/\r?\n/);
   const kept = [];
@@ -66,7 +76,7 @@ const stripSilentMarkerLines = (text) => {
 /** Removes protocol-only endings without cutting inline prose that merely discusses them. */
 export const stripSilentProtocol = (text) => {
   if (typeof text !== "string") return text;
-  if (runawaySilentStart.test(text.trim()) || silentMarkerLine(text)) return "";
+  if (runawaySilentStart.test(text.trim()) || silentProtocolOpening(text)) return "";
   return stripSilentMarkerLines(stripRunawayProtocolShell(text));
 };
 

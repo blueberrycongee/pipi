@@ -5,8 +5,9 @@ import { Menu } from "nsh/desktop";
 import { edgeStep, edgeTarget } from "../lib/edge-scroll";
 import { topBarHeight } from "../lib/layout";
 import { basename, tildePath } from "../lib/format";
-import { activeLanguage, tr } from "../lib/i18n";
+import { activeLanguage, tr, tf, tp } from "../lib/i18n";
 import { collectTranscriptImages, fileUriToPath } from "../lib/media";
+import { glassDuringResize } from "../lib/resize";
 import { markPacersSeeded } from "../lib/stream-pacer";
 import { markVeilsSeeded } from "../lib/veil";
 import type { Mood } from "../mascot/geometry";
@@ -17,6 +18,7 @@ import {
   activePersonaDescription,
   activePersonaId,
   activePersonaSession,
+  answerDialog,
   attachLocalPath,
   chooseWorkspace,
   composerAttachments,
@@ -67,6 +69,7 @@ import {
 } from "../store/app";
 import { backend } from "../store/backend";
 import { readingSize, recentWorkspaces } from "../store/prefs";
+import { focusedPane } from "../store/split";
 import { openNewChatTab } from "../store/tabs";
 import { AgentLogo } from "../ui/AgentLogo";
 import { Button } from "../ui/Button";
@@ -97,6 +100,7 @@ import { hasFormTakeover, hasInlinePrompt } from "./ExtensionDialog";
 import { isKnownMissingPath, MediaStreamContext } from "./Media";
 import { PersonaAvatar } from "./PersonaAvatar";
 import { PersonaHeader, personaHeaderClearance, personaRunSummary } from "./PersonaHeader";
+import { PersonaQuestionBubble } from "./PersonaQuestion";
 import { defaultPersonaEngineAdapter, PersonaRunPanel } from "./PersonaEnginePanel";
 import { pipLiveStatus, PipWorkingFooter, type PipPresenceScope } from "./PipPresence";
 import { PipThrowLayer } from "./PipThrowLayer";
@@ -134,6 +138,12 @@ function isChatActive() {
   return isRunning() || waitingCount() > 0 || isStopping();
 }
 
+/** The active personal-agent elicitation carried inside the conversation stream rather than the composer. */
+const personaStreamForm = () => {
+  const dialog = pendingDialog();
+  return dialog?.method === "form" && isPersonaSession() ? dialog : undefined;
+};
+
 /**
  * What the run is doing, in a word or two — when no row says it.
  *
@@ -156,7 +166,7 @@ function activityLabel(said: boolean) {
   if ((headingDaemonSession() ?? currentDaemonSession())?.status === "blocked") return tr("Waiting for confirmation", "等待确认");
   if (!isRunning()) {
     const waiting = waitingCount();
-    if (waiting > 0) return tr(`Waiting on ${waiting} ${waiting === 1 ? "session" : "sessions"}`, `等待 ${waiting} 个会话`);
+    if (waiting > 0) return tp(waiting, "Waiting on {count} session", "Waiting on {count} sessions", "等待 {count} 个会话");
   }
   const activity = currentActivity();
   switch (activity.kind) {
@@ -164,14 +174,14 @@ function activityLabel(said: boolean) {
       return tr("Compacting context", "正在压缩上下文");
     case "retrying":
       return activity.maxAttempts > 0
-        ? tr(`Retrying (${activity.attempt} of ${activity.maxAttempts})`, `正在重试（${activity.attempt}/${activity.maxAttempts}）`)
-        : tr(`Retrying (attempt ${activity.attempt})`, `正在重试（第 ${activity.attempt} 次）`);
+        ? tf("Retrying ({attempt} of {maxAttempts})", "正在重试（{attempt}/{maxAttempts}）", {"attempt": activity.attempt, "maxAttempts": activity.maxAttempts})
+        : tf("Retrying (attempt {attempt})", "正在重试（第 {attempt} 次）", {"attempt": activity.attempt});
     case "writing":
       return said ? "" : tr("Writing", "正在回复");
     case "tool": {
       if (said) return "";
       const oneLine = activity.name.replace(/\s*\n\s*/g, " ; ").replace(/\s+/g, " ").trim();
-      return oneLine ? tr(`Running ${oneLine}`, `正在执行 ${oneLine}`) : tr("Working", "正在处理");
+      return oneLine ? tf("Running {oneLine}", "正在执行 {oneLine}", {"oneLine": oneLine}) : tr("Working", "正在处理");
     }
     default:
       return said ? "" : tr("Thinking", "正在思考");
@@ -404,7 +414,7 @@ function WelcomeProject(props: { onActiveChange?: (active: boolean) => void }) {
             // Over a wallpaper the words cannot stand on the picture: they get the composer's glass, as a capsule.
             wallpaper() ? "rounded-full border-[0.5px] border-hairline bg-card/65 pl-3 pr-2.5 hover:bg-card/85 dark:bg-card/58 dark:hover:bg-card/75" : "rounded-md corner-squircle px-2 hover:bg-accent"
           }`}
-          style={wallpaper() ? GLASS_REGULAR : undefined}
+          style={wallpaper() ? glassDuringResize(GLASS_REGULAR) : undefined}
         >
           <Icon name={isChatFolder(current()) ? "message" : "folder"} size={12.5} tone="subtle" />
           <Text class={`max-w-80 truncate ${uiType("sm")} text-muted-foreground`}>{`${activeAgent().name} · ${placeLabel(current())}`}</Text>
@@ -516,7 +526,7 @@ function PersonaWelcomeEngine() {
               ? `border-[0.5px] border-hairline pl-2.5 pr-2 ${open() ? "bg-card/85 dark:bg-card/75" : "bg-card/65 hover:bg-card/85 dark:bg-card/58 dark:hover:bg-card/75"}`
               : `pl-2.5 pr-2 ${open() ? "bg-accent" : "hover:bg-accent active:bg-accent"}`
           }`}
-          style={wallpaper() ? GLASS_REGULAR : undefined}
+          style={wallpaper() ? glassDuringResize(GLASS_REGULAR) : undefined}
         >
           <AgentLogo id={activeAgent().id} size={12} tone="subtle" />
           <Text class={`min-w-0 shrink truncate ${uiType("xs")} text-muted-foreground`}>{personaRunSummary()}</Text>
@@ -562,9 +572,9 @@ function HeroStage(props: { mode: () => "welcome" | "starting"; fading?: () => b
   cleanup(() => clearTimeout(timer));
   const title = () =>
     props.mode() === "starting"
-      ? tr(`Waking ${agentName()}…`, `正在唤醒 ${agentName()}…`)
+      ? tf("Waking {agentName}…", "正在唤醒 {agentName}…", {"agentName": agentName()})
       : isPersonaSession()
-        ? tr(`Hey, I'm ${personaDisplayName()}.`, `嗨，我是 ${personaDisplayName()}`)
+        ? tf("Hey, I'm {personaDisplayName}.", "嗨，我是 {personaDisplayName}", {"personaDisplayName": personaDisplayName()})
         : isChatFolder(workspacePath())
           ? tr("What's on your mind?", "想聊点什么？")
           : tr("What are we building?", "今天要构建什么？");
@@ -592,7 +602,7 @@ function HeroStage(props: { mode: () => "welcome" | "starting"; fading?: () => b
           )}
         </Text>
         <View class="flex-row flex-wrap justify-center gap-2">
-          <Button label={tr(`Restart ${agentName()}`, `重启 ${agentName()}`)} variant="primary" size="lg" icon="refresh" onPress={() => void restartPi()} />
+          <Button label={tf("Restart {agentName}", "重启 {agentName}", {"agentName": agentName()})} variant="primary" size="lg" icon="refresh" onPress={() => void restartPi()} />
           <Button label={tr("New session", "新会话")} size="lg" icon="plus" onPress={() => void newSession()} />
         </View>
       </If>
@@ -603,8 +613,8 @@ function HeroStage(props: { mode: () => "welcome" | "starting"; fading?: () => b
 function Connect() {
   const agentName = () => activeAgent().name;
   return (
-    <Stage title={tr("Connect a model to begin", "连接模型以开始使用")} detail={tr(`${agentName()} has no models configured yet.`, `${agentName()} 尚未配置可用模型。`)}>
-      <Button label={tr(`Configure ${agentName()}`, `配置 ${agentName()}`)} variant="primary" size="lg" icon="plug" onPress={() => showAgentSettings()} />
+    <Stage title={tr("Connect a model to begin", "连接模型以开始使用")} detail={tf("{agentName} has no models configured yet.", "{agentName} 尚未配置可用模型。", {"agentName": agentName()})}>
+      <Button label={tf("Configure {agentName}", "配置 {agentName}", {"agentName": agentName()})} variant="primary" size="lg" icon="plug" onPress={() => showAgentSettings()} />
     </Stage>
   );
 }
@@ -617,7 +627,7 @@ function Waking(props: { around?: boolean }) {
   const timer = setTimeout(() => slow.set(true), SLOW_WAKE_MS);
   cleanup(() => clearTimeout(timer));
   return (
-    <Stage around={props.around} title={tr(`Waking ${agentName()}…`, `正在唤醒 ${agentName()}…`)} size={80}>
+    <Stage around={props.around} title={tf("Waking {agentName}…", "正在唤醒 {agentName}…", {"agentName": agentName()})} size={80}>
       <If when={slow()}>
         <Text class={`max-w-110 text-center ${uiType("xs")} text-subtle`}>
           {tr(
@@ -626,7 +636,7 @@ function Waking(props: { around?: boolean }) {
           )}
         </Text>
         <View class="flex-row flex-wrap justify-center gap-2">
-          <Button label={tr(`Restart ${agentName()}`, `重启 ${agentName()}`)} variant="primary" size="lg" icon="refresh" onPress={() => void restartPi()} />
+          <Button label={tf("Restart {agentName}", "重启 {agentName}", {"agentName": agentName()})} variant="primary" size="lg" icon="refresh" onPress={() => void restartPi()} />
           <Button label={tr("New session", "新会话")} size="lg" icon="plus" onPress={() => void newSession()} />
         </View>
       </If>
@@ -638,10 +648,12 @@ function Waking(props: { around?: boolean }) {
 const LEAVE_MS = 120;
 const ARRIVE_MS = 130;
 /** Keep-Alive surface pool capacities: coding conversations are LRU-bounded; personal agents stay warm. */
-const KEEP_ALIVE_CODING_LIMIT = 5;
-const KEEP_ALIVE_PERSONA_LIMIT = 12;
+const KEEP_ALIVE_CODING_LIMIT = 3;
+const KEEP_ALIVE_PERSONA_LIMIT = 4;
 /** Cold-switch off-stage settle ceiling (ms) before revealing with the unified fade-in. */
 const COLD_SETTLE_MAX_MS = 80;
+/** Far enough outside the window that a parked surface is ignored by every geometry fast path. */
+const HIDDEN_SURFACE_LEFT = -100000;
 
 /**
  * What a session change shows once it has outlasted patience: a destination
@@ -692,7 +704,7 @@ function Failure(props: { title: string; detail: string }) {
         <Text class={`font-mono ${uiType("xs")} leading-relaxed text-muted-foreground`}>{props.detail}</Text>
       </View>
       <View class="flex-row flex-wrap justify-center gap-2">
-        <Button label={tr(`Restart ${agentName()}`, `重启 ${agentName()}`)} variant="primary" size="lg" icon="refresh" onPress={() => void restartPi()} />
+        <Button label={tf("Restart {agentName}", "重启 {agentName}", {"agentName": agentName()})} variant="primary" size="lg" icon="refresh" onPress={() => void restartPi()} />
         <Button label={tr("Configure Agents…", "配置智能体…")} size="lg" icon="agents" onPress={() => showSettings("agents")} />
       </View>
     </Stage>
@@ -721,6 +733,9 @@ function maskRamp(from: number, to: number, start: number, end: number): string[
 }
 
 
+/** How many masks the transcript has built, exported for headless resize tests. */
+export const transcriptMaskMetrics = { builds: 0 };
+
 /**
  * One top-to-bottom mask (`maskImage` takes a single gradient) fading rows out
  * at both ends of what can be read:
@@ -732,6 +747,7 @@ function maskRamp(from: number, to: number, start: number, end: number): string[
  * - Below: rows fade out as they pass under the composer's top `edge`.
  */
 function transcriptMask(height: number, top: number, edge: number, overWallpaper: boolean): string {
+  transcriptMaskMetrics.builds++;
   const headStart = overWallpaper ? Math.max(0, top - 4) : Math.max(0, top - HEAD_FADE);
   const headEnd = overWallpaper ? top + HEAD_FADE : top;
   const stops = maskRamp(0, 1, headStart, headEnd);
@@ -805,7 +821,7 @@ function PromptJumpPill(props: {
           accessibilityLabel={below() ? tr("Forward to the last prompt", "前往最后一条提问") : tr("Back to the prompt", "回到上一条提问")}
           tooltip={tip(tr("Back to the prompt that produced this", "回到产生此内容的提问"), undefined, "left")}
           class={`pointer-events-auto ${uiHeight(28)} max-w-44 flex-row items-center gap-1.5 rounded-2xl rounded-br-md px-3 ${POPUP} ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:bg-muted/80 active:bg-muted`}
-          style={GLASS_REGULAR}
+          style={glassDuringResize(GLASS_REGULAR)}
         >
           <View class={below() ? "rotate-180" : undefined}>
             <Icon name="arrowUp" size={12} tone="muted-foreground" />
@@ -815,7 +831,7 @@ function PromptJumpPill(props: {
           </If>
           <If when={!text() && images() > 0}>
             <Icon name="image" size={12} tone="muted-foreground" />
-            <Text class={`${uiType("xs")} text-foreground`}>{tr(images() === 1 ? "1 image" : `${images()} images`, `${images()} 张图片`)}</Text>
+            <Text class={`${uiType("xs")} text-foreground`}>{tp(images(), "{count} image", "{count} images", "{count} 张图片")}</Text>
           </If>
         </BaseButton>
       </Presence>
@@ -828,6 +844,21 @@ function followEndConfig(animated: boolean) {
   return { autoscrollToBottomThreshold: FOLLOW_THRESHOLD, animated };
 }
 
+/** The logical parking box of each Keep-Alive surface, exported for headless resize tests. */
+export interface ChatSurfaceParking {
+  live: boolean;
+  hidden: boolean;
+  left: number;
+  width: number;
+  height: number;
+  measuredLeft: number;
+  measuredWidth: number;
+  measuredHeight: number;
+}
+
+/** Logical surface geometry: hidden native views are intentionally outside the test engine's visible tree. */
+export const chatSurfaceParking = new Map<number, ChatSurfaceParking>();
+
 interface KeepAliveSurface {
   key: number;
   persona: boolean;
@@ -836,6 +867,8 @@ interface KeepAliveSurface {
   opacity: AnimatedValue;
   scrollFeed: AnimatedValue;
   frozenRows: ChatRow[];
+  lockedWidth: number;
+  lockedHeight: number;
   lastFootEnd: number;
   scrollMode: Signal<ScrollMode>;
   presence: PipPresenceScope;
@@ -1223,6 +1256,7 @@ export function Chat() {
   const stage = signal<Screen | undefined>(untracked(hero) ? untracked(screen) : undefined);
   /** Suppresses `Stage` enter-stagger when switching directly into an empty session or persona. */
   const heroInstant = signal(false);
+  let paneWidth = 0;
   let paneHeight = 0;
   const viewHeight = signal(0);
   /** Remembered resting composer figure height per mode, so switching predicts the exact foot on Frame 0. */
@@ -1557,6 +1591,9 @@ export function Chat() {
 
   const foot = computed(() => footOf(figure(), isPersonaSession()), { equals: (a, b) => a.end === b.end });
   const visualFoot = computed(() => footOf(visualFigure(), visualPersona()), { equals: (a, b) => a.end === b.end });
+  const maskTop = computed(() => topBarHeight());
+  const maskOverWallpaper = computed(() => Boolean(wallpaper()) && !HEADER_BAND);
+  const transcriptMaskImage = computed(() => transcriptMask(viewHeight(), maskTop(), visualFoot().edge, maskOverWallpaper()));
   effect(() => {
     noteThrowFootEnd(foot().end);
   });
@@ -1668,6 +1705,23 @@ export function Chat() {
     });
     targetList.scrollToEnd({ animated: true });
   };
+
+  // A persona question arriving at a followed tail glides into view like a new bubble;
+  // a reader away in history keeps their place and finds it waiting at the end.
+  let streamFormSeen = untracked(() => personaStreamForm()?.id ?? "");
+  effect(() => {
+    const id = personaStreamForm()?.id ?? "";
+    if (id === streamFormSeen) return;
+    streamFormSeen = id;
+    if (!id) return;
+    untracked(() => {
+      if (!bottomFollowing() || isDragging) return;
+      inputAt = 0;
+      lastUpwardInputAt = 0;
+      if (reduceMotion()) scheduleEndSettle(2);
+      else glideEndIntoPlace();
+    });
+  });
 
   // A persona conversation's tail is a keyed sequence, not just its last row.
   // A concurrent Pip reply can be committed above a just-sent staged bubble,
@@ -2127,6 +2181,19 @@ export function Chat() {
         topRow.set(existing.topRow);
         bottomRow.set(existing.bottomRow);
         viewSpan = existing.viewSpan;
+        const liveWidth = Math.round(paneWidth);
+        const liveHeight = Math.round(paneHeight);
+        if (
+          existing.settleDone &&
+          liveWidth > 0 &&
+          liveHeight > 0 &&
+          (existing.lockedWidth !== liveWidth || existing.lockedHeight !== liveHeight)
+        ) {
+          existing.settleDone = false;
+          existing.settled.set(false);
+          void existing.opacity.stop();
+          existing.opacity.set(0);
+        }
         if (existing.settleDone) {
           void existing.opacity.stop();
           existing.opacity.set(1);
@@ -2167,6 +2234,8 @@ export function Chat() {
         opacity: createAnimatedValue(instantMount ? 1 : 0),
         scrollFeed: createAnimatedValue(0),
         frozenRows: shownKey === key ? shown : [],
+        lockedWidth: paneWidth,
+        lockedHeight: paneHeight,
         lastFootEnd: foot().end,
         scrollMode: signal("tail"),
         distanceFromEnd: 0,
@@ -2257,7 +2326,7 @@ export function Chat() {
               style={{
                 visibility: transcriptLayerVisible() ? "visible" : "hidden",
                 pointerEvents: visualScreen() === "transcript" ? "auto" : "none",
-                maskImage: transcriptMask(viewHeight(), topBarHeight(), visualFoot().edge, Boolean(wallpaper()) && !HEADER_BAND),
+                maskImage: transcriptMaskImage(),
               }}
             >
               <Each of={surfaceKeys()} key={(k) => k}>
@@ -2267,10 +2336,41 @@ export function Chat() {
                   const isActive = () => screen() === "transcript" && conversationKey() === currentKey;
                   const isPresented = () => visualScreen() === "transcript" && presentedSurfaceKey() === currentKey;
                   const isPreparing = () => isActive() && !surface.settled();
+                  const live = () => isPresented() || isPreparing();
+                  const lockedWidth = () => Math.max(1, surface.lockedWidth || paneWidth || 1);
+                  const lockedHeight = () => Math.max(1, surface.lockedHeight || paneHeight || 1);
+                  const streamForm = () => {
+                    if (!surface.persona || !isActive()) return undefined;
+                    return personaStreamForm();
+                  };
                   let mountedList: ListRef | undefined;
                   let mountedEnding: ViewRef | undefined;
                   if (motionTraceOn()) traceMotion(() => "list", { scroll: surface.scrollFeed });
+                  effect(() => {
+                    const isLive = live();
+                    if (!isLive) {
+                      if (!surface.lockedWidth) surface.lockedWidth = Math.max(1, Math.round(paneWidth || 1));
+                      if (!surface.lockedHeight) surface.lockedHeight = Math.max(1, Math.round(paneHeight || 1));
+                    }
+                    const entry = chatSurfaceParking.get(currentKey) ?? {
+                      live: isLive,
+                      hidden: !isLive,
+                      left: 0,
+                      width: 0,
+                      height: 0,
+                      measuredLeft: 0,
+                      measuredWidth: 0,
+                      measuredHeight: 0,
+                    };
+                    entry.live = isLive;
+                    entry.hidden = !isLive;
+                    entry.left = isLive ? 0 : HIDDEN_SURFACE_LEFT;
+                    entry.width = isLive ? 0 : lockedWidth();
+                    entry.height = isLive ? 0 : lockedHeight();
+                    chatSurfaceParking.set(currentKey, entry);
+                  });
                   cleanup(() => {
+                    chatSurfaceParking.delete(currentKey);
                     surface.list = undefined;
                     surface.ending = undefined;
                     if (list === mountedList) list = undefined;
@@ -2283,9 +2383,31 @@ export function Chat() {
                   return (
                     <SurfaceActiveContext.Provider value={{ key: currentKey, active: isPresented }}>
                       <View
-                        class="absolute inset-0"
+                        testID={`chat-surface-${currentKey}`}
+                        accessibilityElementsHidden={!isPresented()}
+                        class="absolute"
+                        onLayout={(e) => {
+                          const width = Math.round(e.bounds.size.width);
+                          const height = Math.round(e.bounds.size.height);
+                          const entry = chatSurfaceParking.get(currentKey);
+                          if (entry) {
+                            entry.measuredLeft = Math.round(e.bounds.origin.x);
+                            entry.measuredWidth = width;
+                            entry.measuredHeight = height;
+                          }
+                          if (width > 0 && height > 0 && live()) {
+                            surface.lockedWidth = width;
+                            surface.lockedHeight = height;
+                          }
+                        }}
                         style={{
-                          visibility: isPresented() || isPreparing() ? "visible" : "hidden",
+                          left: live() ? 0 : HIDDEN_SURFACE_LEFT,
+                          right: live() ? 0 : "auto",
+                          top: 0,
+                          bottom: live() ? 0 : "auto",
+                          width: live() ? "auto" : lockedWidth(),
+                          height: live() ? "auto" : lockedHeight(),
+                          visibility: live() ? "visible" : "hidden",
                           pointerEvents: isPresented() ? "auto" : "none",
                           opacity: surface.opacity,
                           zIndex: isPresented() ? 2 : 1,
@@ -2353,13 +2475,33 @@ export function Chat() {
                           }}
                           accessibilityLabel={isPresented() ? tr("Conversation", "对话") : undefined}
                           footer={
-                            <If
-                              when={surface.persona}
-                              else={
-                                <ActivityLine
+                            <View class="w-full">
+                              <If when={streamForm()}>
+                                {(dialog) => <PersonaQuestionBubble request={dialog()} onAnswer={answerDialog} presence={surface.presence} shortcuts={isActive() && focusedPane() === "primary"} />}
+                              </If>
+                              <If
+                                when={surface.persona}
+                                else={
+                                  <ActivityLine
+                                    active={isActive}
+                                    said={liveRowShown}
+                                    hostedByTurn={hasRunningTurn}
+                                    anchor={(node) => {
+                                      if (node) {
+                                        surface.ending = mountedEnding = node;
+                                        if (activeSurfaceKey === currentKey) ending = node;
+                                      } else {
+                                        if (surface.ending === mountedEnding) surface.ending = undefined;
+                                        if (ending === mountedEnding) ending = undefined;
+                                      }
+                                    }}
+                                  />
+                                }
+                              >
+                                <PipWorkingFooter
                                   active={isActive}
-                                  said={liveRowShown}
-                                  hostedByTurn={hasRunningTurn}
+                                  suppressed={() => streamForm() !== undefined}
+                                  presence={surface.presence}
                                   anchor={(node) => {
                                     if (node) {
                                       surface.ending = mountedEnding = node;
@@ -2369,30 +2511,16 @@ export function Chat() {
                                       if (ending === mountedEnding) ending = undefined;
                                     }
                                   }}
+                                  onSpaceOpenChange={() => {
+                                    // The send's row insertion often starts its end-pin in this same turn;
+                                    // let that coalescing microtask pass so the footer slot's final height is pinned too.
+                                    queueMicrotask(() => {
+                                      if (untracked(isActive) && bottomFollowing() && !isDragging) glideEndIntoPlace();
+                                    });
+                                  }}
                                 />
-                              }
-                            >
-                              <PipWorkingFooter
-                                active={isActive}
-                                presence={surface.presence}
-                                anchor={(node) => {
-                                  if (node) {
-                                    surface.ending = mountedEnding = node;
-                                    if (activeSurfaceKey === currentKey) ending = node;
-                                  } else {
-                                    if (surface.ending === mountedEnding) surface.ending = undefined;
-                                    if (ending === mountedEnding) ending = undefined;
-                                  }
-                                }}
-                                onSpaceOpenChange={() => {
-                                  // The send's row insertion often starts its end-pin in this same turn;
-                                  // let that coalescing microtask pass so the footer slot's final height is pinned too.
-                                  queueMicrotask(() => {
-                                    if (untracked(isActive) && bottomFollowing() && !isDragging) glideEndIntoPlace();
-                                  });
-                                }}
-                              />
-                            </If>
+                              </If>
+                            </View>
                           }
                         >
                           {(row) => <TranscriptRow row={row()} activityMaxHeight={activityMaxHeight()} surfaceKey={currentKey} active={isActive} presence={surface.presence} />}
@@ -2434,6 +2562,7 @@ export function Chat() {
       <View
         class="pointer-events-none absolute inset-0 z-10"
         onLayout={(e) => {
+          paneWidth = e.bounds.size.width;
           paneHeight = e.bounds.size.height;
           viewHeight.set(Math.round(e.bounds.size.height));
           setThrowPaneSize(e.bounds.size.width, e.bounds.size.height);

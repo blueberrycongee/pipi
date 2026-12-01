@@ -155,18 +155,22 @@ export class DaemonClient {
       for (const [, w] of client.pending) w.reject(new Error("daemon link stopped"));
       client.pending.clear();
       client.pendingAttaches.clear();
-      for (const set of client.streams.values()) {
-        for (const stream of set) {
-          if (stream.readyExit) {
-            for (const h of stream.exit.splice(0)) h(streamExit);
-          } else {
-            stream.bufExit = streamExit;
+      client._hello?.reject(new Error(client.lastError || `daemon link exited (${exit.code ?? exit.signal})`));
+      client._hello = undefined;
+      try {
+        callbacks.onExit?.();
+      } finally {
+        for (const set of client.streams.values()) {
+          for (const stream of set) {
+            if (stream.readyExit) {
+              for (const h of stream.exit.splice(0)) h(streamExit);
+            } else {
+              stream.bufExit = streamExit;
+            }
           }
         }
+        client.streams.clear();
       }
-      client.streams.clear();
-      client._hello?.reject(new Error(client.lastError || `daemon link exited (${exit.code ?? exit.signal})`));
-      callbacks.onExit?.();
     });
     // The link sends the daemon's `hello` first thing; nothing to write.
     await ready;

@@ -1,23 +1,9 @@
-import {
-  Animated,
-  cleanup,
-  type CompositeAnimation,
-  createAnimatedValue,
-  effect,
-  type JSX,
-  keymap,
-  LayoutAnimation,
-  platform,
-  reduceMotion,
-  signal,
-  untracked,
-  View,
-  type ViewRef,
-} from "nsh";
+import { Animated, cleanup, type CompositeAnimation, createAnimatedValue, effect, type JSX, keymap, LayoutAnimation, platform, reduceMotion, signal, untracked, View, type ViewRef } from "nsh";
 import { AlertDialog } from "nsh/base";
 import { Application, currentWindow, isAvailable, Menu, Window, type WindowRef } from "nsh/desktop";
-import { tr } from "../lib/i18n";
+import { tr, tf } from "../lib/i18n";
 import { bindWindow, SHEET_INSET, TITLE_BAR_HEIGHT, titleBarArea, trafficLightsOffset } from "../lib/layout";
+import { glassDuringResize, observeWindowResizeBursts } from "../lib/resize";
 import { DYNAMIC_WALLPAPER_ENABLED } from "../lib/wallpaper";
 import {
   activeDaemonSessionCount,
@@ -226,7 +212,7 @@ async function confirmExit(how: "quit" | "close") {
       title:
         count === 1
           ? tr("1 session is still running.", "仍有 1 个会话正在运行。")
-          : tr(`${count} sessions are still running.`, `仍有 ${count} 个会话正在运行。`),
+          : tf("{count} sessions are still running.", "仍有 {count} 个会话正在运行。", {"count": count}),
       description: tr(
         "Keep them running in the background so you can come back later, or stop them now.",
         "让它们在后台继续运行以便稍后回来查看，或立即全部停止。",
@@ -639,7 +625,7 @@ function SidebarSplit(props: { children: JSX.Element }) {
             width: currentWidth(),
             opacity: drawerOpacity,
             transform: [{ translateX: drawerSlideX }],
-            ...(WALLPAPER_FROST && wallpaper() ? SIDEBAR_GLASS : undefined),
+            ...(WALLPAPER_FROST && wallpaper() ? glassDuringResize(SIDEBAR_GLASS) : undefined),
           }}
         >
           <If when={sidebarMounted()}>
@@ -796,6 +782,7 @@ function SidebarSplit(props: { children: JSX.Element }) {
 
 /** The window: sidebar, title bar, and the pane the view names; overlays above them all. */
 export function Shell() {
+  observeWindowResizeBursts();
   if (isAvailable) {
     const win = currentWindow();
     mainWindow = win;

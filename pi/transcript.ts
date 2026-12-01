@@ -1,6 +1,6 @@
-import type { Lang } from "../lib/i18n";
+import { trFor, tfFor, type Lang } from "../lib/i18n";
 import { type ReplyPart, splitReplyMessage } from "../lib/doc-wire";
-import { mediaRowFromProtocolBlock, normalizeMcpToolName, type MediaItem } from "../lib/media";
+import { mediaRowFromProtocolBlock, normalizeMcpToolName, splitFileMessage, type FileAttachment, type MediaItem } from "../lib/media";
 import { personaCardFromProtocolBlock, type CreatedPersonaCard } from "../lib/persona-card";
 import type {
   AgentMessage,
@@ -53,7 +53,7 @@ export type Row =
   | { kind: "notice"; id: string; tone: "info" | "warning" | "error"; title: string; text: string }
   | { kind: "summary"; id: string; title: string; text: string }
   /** An answer another session delivered back (`<pipi-message>` envelope), shown as a from-session row. */
-  | { kind: "delivery"; id: string; from: string; fromTitle: string; agent: string; status: string; text: string; at?: number };
+  | { kind: "delivery"; id: string; from: string; fromTitle: string; agent: string; status: string; text: string; at?: number; attachments?: FileAttachment[] };
 
 /** When the turn a row belongs to started, and on the turn's first row, how long the turn took once it is over. */
 export interface TurnStamp {
@@ -209,7 +209,8 @@ export function sameVisualRow(a: Row, b: Row): boolean {
         a.fromTitle === bd.fromTitle &&
         a.agent === bd.agent &&
         a.status === bd.status &&
-        a.text === bd.text
+        a.text === bd.text &&
+        sameJsonValue(a.attachments, bd.attachments)
       );
     }
   }
@@ -259,7 +260,7 @@ const signature = (row: Row): string => {
     case "summary":
       return `summary\n${normalizeSummaryTitle(row.title)}\n${row.text}`;
     case "delivery":
-      return `delivery\n${row.from}\n${row.text}`;
+      return `delivery\n${row.from}\n${row.text}\n${canonicalJson(row.attachments)}`;
   }
 };
 
@@ -322,10 +323,35 @@ const resourcesOf = (content: string | ToolResultBlock[] | undefined): (AudioCon
           (block.type === "resource" && (typeof block.uri === "string" || typeof block.data === "string")),
       );
 
-/** One `<pipi-message from="s_x" title="…" agent="…" status="…">…</pipi-message>` envelope the daemon delivers. */
-const PIPPI_MESSAGE = /<pipi-message from="([^"]*)" title="([^"]*)" agent="([^"]*)" status="([^"]*)"(?: at="(\d+)")?>([\s\S]*?)<\/pipi-message>/g;
+/** One `<pipi-message …>…</pipi-message>` envelope the daemon delivers. Attribute order is not protocol. */
+const PIPPI_MESSAGE = /<pipi-message\b((?:[^>"']|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/pipi-message>/g;
+const PIPPI_ATTR = /([^\s=]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
 const unattr = (text: string) =>
   text.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&");
+
+export interface PippiDelivery {
+  from: string;
+  fromTitle: string;
+  agent: string;
+  status: string;
+  text: string;
+  at?: number;
+  attachments?: FileAttachment[];
+}
+
+function pipiAttributes(raw: string): Record<string, string> {
+  const attrs: Record<string, string> = {};
+  for (const pair of raw.matchAll(PIPPI_ATTR)) {
+    const key = pair[1];
+    if (attrs[key] === undefined) attrs[key] = unattr(pair[2] ?? pair[3] ?? "");
+  }
+  return attrs;
+}
+
+function deliveryTrailerAttachments(trailer: string): FileAttachment[] {
+  const notes = /(?:\r?\n(?:\[Image: [^\r\n]*\]|\[Image omitted: [^\r\n]*\]))+$/;
+  return splitFileMessage(trailer.trim().replace(notes, "").trim()).files;
+}
 
 /** The exact protocol-only endings a silent orchestration/edit turn may use. */
 const SILENT_ENDING = /^(?:\[edited\]|<no-reply\s*\/>)$/i;
@@ -365,6 +391,16 @@ const silentMarkerLine = (line: string): boolean => {
   return SILENT_ENDING.test(unwrapped);
 };
 
+/** A message opening on the silence protocol is silent however much noise follows the marker. */
+const silentProtocolOpening = (text: string): boolean => {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  const firstLine = trimmed.split(/\r?\n/, 1)[0];
+  if (/^ {0,3}(?:`{3,}|~{3,})/.test(firstLine)) return false;
+  const unwrapped = trimmed.replace(/^`+/, "").trimStart();
+  return /^(?:\[edited\]|<no-reply\s*\/>)/i.test(unwrapped);
+};
+
 const stripSilentMarkerLines = (text: string): string => {
   const lines = text.split(/\r?\n/);
   const kept: string[] = [];
@@ -393,7 +429,7 @@ const stripSilentMarkerLines = (text: string): string => {
 
 /** Removes protocol-only endings without cutting inline prose that merely discusses them. */
 export function stripSilentProtocol(text: string): string {
-  if (RUNAWAY_SILENT_START.test(text.trim()) || silentMarkerLine(text)) return "";
+  if (RUNAWAY_SILENT_START.test(text.trim()) || silentProtocolOpening(text)) return "";
   return stripSilentMarkerLines(stripRunawayProtocolShell(text));
 }
 
@@ -406,18 +442,46 @@ export function visibleEditVersions(versions: readonly MessageVersion[] | undefi
   });
 }
 
+const simpleSilentOpeningPrefix = (text: string, marker: string): boolean => {
+  const lower = text.toLowerCase();
+  return marker.startsWith(lower) || lower.startsWith(marker);
+};
+
+/** Incremental form of the no-reply marker: hides every prefix without ever joining a fenced block's lines together. */
+const noReplySilentOpeningPrefix = (text: string): boolean => {
+  const lower = text.toLowerCase();
+  const literal = "<no-reply";
+  const shared = Math.min(lower.length, literal.length);
+  for (let index = 0; index < shared; index++) {
+    if (lower[index] !== literal[index]) return false;
+  }
+  if (lower.length <= literal.length) return true;
+  let index = literal.length;
+  while (index < lower.length && /\s/.test(lower[index])) index++;
+  if (index === lower.length) return true;
+  if (lower[index] !== "/") return false;
+  if (index + 1 === lower.length) return true;
+  return lower[index + 1] === ">";
+};
+
+/** Whether the stream so far can still open on a silence marker; three or more opening backticks are a fence instead. */
+const silentOpeningPrefix = (text: string): boolean => {
+  let rest = text.replace(/^\s+/, "");
+  if (!rest) return true;
+  if (/^~{3,}/.test(rest)) return false;
+  const backticks = rest.match(/^`+/)?.[0].length ?? 0;
+  if (backticks >= 3) return false;
+  if (backticks) {
+    rest = rest.slice(backticks).replace(/^\s+/, "");
+    if (!rest) return true;
+  }
+  return simpleSilentOpeningPrefix(rest, "[edited]") || noReplySilentOpeningPrefix(rest);
+};
+
 function silentStreamWithheld(text: string): boolean {
-  const trimmed = text.trim().toLowerCase();
-  if (!trimmed) return true;
-  const compressed = trimmed.replace(/\s+/g, "");
-  if (["[edited]", "<no-reply/>", "`[edited]`", "`<no-reply/>`"].some((marker) => marker.startsWith(compressed))) return true;
+  if (!text.trim()) return true;
   if (silentEditEnding(text)) return true;
-  const marker = /^(?:\[edited\]|<no-reply\s*\/>)/.exec(trimmed);
-  if (!marker) return false;
-  const rest = trimmed.slice(marker[0].length);
-  if (!/^[ \t]*\r?\n/.test(rest)) return false;
-  const tail = rest.replace(/\r\n/g, "\n").replace(/^[ \t]*\n[ \t\n]*/, "");
-  return ["user\n<user_request>", "<user_request>"].some((prefix) => prefix.startsWith(tail) || tail.startsWith(prefix));
+  return silentOpeningPrefix(text);
 }
 
 /** Relay tools whose success proves that a background wake handed work onward. */
@@ -426,22 +490,29 @@ const ORCHESTRATION_ACTION_TOOLS = new Set(["message_edit", "session_send", "ses
 const USER_DELIVERY_TOOLS = new Set(["present_files", "persona_create"]);
 
 /** Splits a delivered-messages prompt into its envelopes; `undefined` when the text is a normal user message. */
-export function pippiDeliveries(text: string): { from: string; fromTitle: string; agent: string; status: string; text: string; at?: number }[] | undefined {
+export function pippiDeliveries(text: string): PippiDelivery[] | undefined {
   if (!text.includes("<pipi-message")) return undefined;
-  const out: { from: string; fromTitle: string; agent: string; status: string; text: string; at?: number }[] = [];
-  let matched = false;
-  for (const hit of text.matchAll(PIPPI_MESSAGE)) {
-    matched = true;
+  const hits = [...text.matchAll(PIPPI_MESSAGE)]
+    .map((hit) => ({ hit, attrs: pipiAttributes(hit[1]) }))
+    .filter(({ attrs }) => attrs.from !== undefined && attrs.title !== undefined && attrs.agent !== undefined && attrs.status !== undefined);
+  if (!hits.length) return undefined;
+  const out: PippiDelivery[] = [];
+  for (let index = 0; index < hits.length; index++) {
+    const { hit, attrs } = hits[index];
+    const end = (hit.index ?? 0) + hit[0].length;
+    const next = index + 1 < hits.length ? (hits[index + 1].hit.index ?? text.length) : text.length;
+    const attachments = deliveryTrailerAttachments(text.slice(end, next));
     out.push({
-      from: hit[1],
-      fromTitle: unattr(hit[2]),
-      agent: unattr(hit[3]),
-      status: hit[4],
-      ...(hit[5] ? { at: Number(hit[5]) } : {}),
-      text: hit[6].replace(/^\n+|\n+$/g, ""),
+      from: attrs.from ?? "",
+      fromTitle: attrs.title ?? "",
+      agent: attrs.agent ?? "",
+      status: attrs.status ?? "",
+      ...(attrs.at && /^\d+$/.test(attrs.at) ? { at: Number(attrs.at) } : {}),
+      text: hit[2].replace(/^\n+|\n+$/g, ""),
+      ...(attachments.length ? { attachments } : {}),
     });
   }
-  return matched ? out : undefined;
+  return out;
 }
 
 /** What Pi tells the model about a prompt's image: how it was scaled, what it was converted from. */
@@ -703,7 +774,11 @@ export class Transcript {
   }
 
   #tr(en: string, zh: string) {
-    return this.#lang() === "zh" ? zh : en;
+    return trFor(this.#lang(), en, zh);
+  }
+
+  #tf(en: string, zh: string, params: Record<string, string | number>) {
+    return tfFor(this.#lang(), en, zh, params);
   }
 
   /** The rows, in order: a new array each time they changed. */
@@ -1246,11 +1321,11 @@ export class Transcript {
         else this.#reportFailure();
         if (event.result) {
           const { tokensBefore, estimatedTokensAfter } = event.result;
-          const after = estimatedTokensAfter ? this.#tr(` to about ${compactNumber(estimatedTokensAfter)}`, `，压缩至约 ${compactNumber(estimatedTokensAfter)}`) : "";
+          const after = estimatedTokensAfter ? this.#tf(" to about {estimatedTokensAfter}", "，压缩至约 {estimatedTokensAfter}", {"estimatedTokensAfter": compactNumber(estimatedTokensAfter)}) : "";
           this.#push({
             kind: "summary",
             id: this.#id("compaction"),
-            title: this.#tr(`Context compacted from ${compactNumber(tokensBefore)}${after} tokens`, `上下文已从 ${compactNumber(tokensBefore)} tokens 压缩${after}`),
+            title: this.#tf("Context compacted from {tokensBefore}{after} tokens", "上下文已从 {tokensBefore} tokens 压缩{after}", {"tokensBefore": compactNumber(tokensBefore), "after": after}),
             text: event.result.summary,
           });
         } else if (!event.aborted && event.errorMessage) {
@@ -1264,7 +1339,7 @@ export class Transcript {
         this.#failure = undefined;
         return;
       case "extension_error":
-        this.#push({ kind: "notice", id: this.#id("notice"), tone: "warning", title: this.#tr(`Extension error in ${event.event}`, `扩展在 ${event.event} 中出错`), text: `${event.error}\n${event.extensionPath}` });
+        this.#push({ kind: "notice", id: this.#id("notice"), tone: "warning", title: this.#tf("Extension error in {event}", "扩展在 {event} 中出错", {"event": event.event}), text: `${event.error}\n${event.extensionPath}` });
         break;
       case "agent_settled":
         this.#settle(!!event.aborted);
@@ -1327,7 +1402,7 @@ export class Transcript {
       typeof images === "number"
         ? []
         : images.filter((block): block is ImageContent => block.type === "image" && typeof block.data === "string" && block.data.length > 0);
-    if ((!text && !imageCount) || (!imageCount && pippiDeliveries(text))) return undefined;
+    if ((!text && !imageCount) || pippiDeliveries(text)) return undefined;
     const id = this.#id("u");
     this.#staged.push({
       row: {
@@ -2558,9 +2633,9 @@ export class Transcript {
         const text = split.said;
         const images = imagesOf(message.content);
         const imageBlocks = imageBlocksOf(message.content);
-        const deliveries = images ? undefined : pippiDeliveries(text);
+        const deliveries = pippiDeliveries(text);
         if (deliveries) {
-          this.#backgroundWake = !text.includes('<pipi-message from="user"');
+          this.#backgroundWake = !deliveries.some((item) => item.from === "user");
           const fallbackAt = typeof message.timestamp === "number" ? message.timestamp : this.#clock ?? undefined;
           const stamped = deliveries.map((item, order) => ({ ...item, at: item.at ?? fallbackAt, order }));
           stamped.sort((a, b) => (a.at ?? 0) - (b.at ?? 0) || a.order - b.order);
@@ -2659,7 +2734,7 @@ export class Transcript {
         this.#push({
           kind: "summary",
           id: this.#id("compaction"),
-          title: this.#tr(`Context compacted from ${compactNumber(message.tokensBefore)} tokens`, `上下文已从 ${compactNumber(message.tokensBefore)} tokens 压缩`),
+          title: this.#tf("Context compacted from {tokensBefore} tokens", "上下文已从 {tokensBefore} tokens 压缩", {"tokensBefore": compactNumber(message.tokensBefore)}),
           text: message.summary,
         });
         break;
@@ -2718,7 +2793,7 @@ export function toolSummary(name: string, args: Record<string, unknown>, lang: L
     }
     return "";
   };
-  const within = (place: string) => (lang === "zh" ? `  于 ${place}` : `  in ${place}`);
+  const within = (place: string) => tfFor(lang, "  in {place}", "  于 {place}", { place });
   switch (name) {
     case "bash":
       return pick("command");
@@ -2749,9 +2824,9 @@ export function toolSummary(name: string, args: Record<string, unknown>, lang: L
     case "session_stop":
       return pick("session", "sessionId", "id");
     case "sessions_list":
-      return lang === "zh" ? "会话树" : "the session tree";
+      return trFor(lang, "the session tree", "会话树");
     case "agents_list":
-      return lang === "zh" ? "可用智能体与模型" : "available agents & models";
+      return trFor(lang, "available agents & models", "可用智能体与模型");
     default: {
       const first = pick("path", "file_path", "command", "query", "pattern", "url", "name", "prompt", "description");
       if (first) return first;

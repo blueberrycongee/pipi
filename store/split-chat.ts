@@ -4,7 +4,7 @@ import { runtimeModeRank } from "../agents/catalog";
 import type { AgentHarnessStatus, RuntimeMode } from "../agents/types";
 import { composeDocMessage, plainMarkdown } from "../lib/doc-wire";
 import { basename } from "../lib/format";
-import { activeLanguage, tr } from "../lib/i18n";
+import { activeLanguage, tr, tf } from "../lib/i18n";
 import { classifyMediaKind, composeFileMessage, mimeTypeForPath, type FileAttachment } from "../lib/media";
 import type { ComposerCommand } from "../lib/slash";
 import { markPacersSeeded } from "../lib/stream-pacer";
@@ -1050,7 +1050,7 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
       });
       if (previousRows.length) {
         s.transcript.seedRows(previousRows);
-        s.transcript.summary(tr(`Switched agent from ${previousName} to ${targetAgent.name}`, `已从 ${previousName} 切换至 ${targetAgent.name}`), "");
+        s.transcript.summary(tf("Switched agent from {previousName} to {name}", "已从 {previousName} 切换至 {name}", {"previousName": previousName, "name": targetAgent.name}), "");
         flushNow(s);
       }
       await ensureClient(false);

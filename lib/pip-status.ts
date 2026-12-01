@@ -1,4 +1,4 @@
-import type { Lang } from "./i18n";
+import { trFor, type Lang } from "./i18n";
 import type { DaemonSession } from "../pi/daemon";
 import type { Row, ToolRow } from "../pi/transcript";
 import { classifyTool, describePipActiveStep, elapsedSeconds, type ProcessStep, selectActiveStep } from "../pi/turns";
@@ -121,8 +121,7 @@ function trailingTextState(rows: readonly Row[]): { streaming: boolean; landed: 
  * Pure and deterministic so click-open cards stay accurate across every engine and edge case.
  */
 export function derivePipLiveStatus(input: PipStatusInput): PipLiveStatus {
-  const zh = input.lang === "zh";
-  const t = (en: string, cn: string) => (zh ? cn : en);
+  const t = (en: string, cn: string) => trFor(input.lang, en, cn);
   const activeChildSessions = input.childSessions.filter(
     (s) => s.status === "working" || s.status === "blocked" || s.starting === true || s.stopping === true,
   );

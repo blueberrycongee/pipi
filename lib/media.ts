@@ -1038,9 +1038,25 @@ export function collectTranscriptImages(
     }
 
     if (row.kind === "delivery") {
-      for (const img of extractMarkdownImages(row.text, cwd, home, row.id)) {
+      const markdownImages = extractMarkdownImages(row.text, cwd, home, row.id);
+      for (const img of markdownImages) {
         if (isPreviewableImage(img, isMissingPath)) out.push(img);
       }
+      const markdownPaths = new Set(markdownImages.map((img) => img.path).filter(Boolean));
+      (row.attachments ?? []).forEach((file, idx) => {
+        if (file.kind !== "image") return;
+        const resolved = resolveMediaTarget(file.path, cwd, home);
+        const item: MediaItem = {
+          id: `${row.id}:att:${idx}`,
+          kind: "image",
+          title: file.name,
+          path: resolved?.path ?? file.path,
+          ...(resolved?.src ? { src: resolved.src } : {}),
+          ...(file.mimeType ? { mimeType: file.mimeType } : resolved?.mimeType ? { mimeType: resolved.mimeType } : {}),
+          ...(typeof file.size === "number" ? { size: file.size } : {}),
+        };
+        if (isPreviewableImage(item, isMissingPath) && !markdownPaths.has(item.path)) out.push(item);
+      });
       i++;
       continue;
     }

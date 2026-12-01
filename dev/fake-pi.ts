@@ -66,6 +66,7 @@ export interface FakeOptions {
   catalogs?: Record<string, AgentCatalog>;
   /** Delayed catalogs pushed when `daemon.prewarm()` is requested for an agent (simulates cold-cache local probe). */
   prewarmCatalogs?: Record<string, { delayMs?: number; catalog: AgentCatalog }>;
+  deliveryEchoImages?: number;
   /**
    * An app update for the checker to find: the card comes up on its own.
    * `rate` is the download's speed in bytes per ms; `unknownSize` streams
@@ -90,6 +91,7 @@ const dayKey = (back: number) => {
   return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}`;
 };
 const tokens = (input: number, output: number, cacheRead: number, cacheWrite: number) => ({ input, output, cacheRead, cacheWrite, total: input + output + cacheRead + cacheWrite });
+const DELIVERY_ECHO_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
 
 /**
  * Usage as the scanner reports it from a machine with each kind of agent: Pi and
@@ -813,7 +815,12 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
         if (pauseMs) await later(pauseMs);
       };
       const update = (event: object, pauseMs = pace) => step({ type: "message_update", usage, assistantMessageEvent: event }, pauseMs);
-      const user: AgentMessage = { role: "user", content: [{ type: "text", text: prompt }, ...(images ?? [])], timestamp: Date.now() };
+      const echoImages =
+        images ??
+        (options.deliveryEchoImages && prompt.includes("<pipi-message")
+          ? Array.from({ length: options.deliveryEchoImages }, () => ({ type: "image" as const, data: DELIVERY_ECHO_PNG, mimeType: "image/png" }))
+          : undefined);
+      const user: AgentMessage = { role: "user", content: [{ type: "text", text: prompt }, ...(echoImages ?? [])], timestamp: Date.now() };
       const toolName = needsConfirm ? "bash" : "read";
       const toolArgs = needsConfirm ? { command: bashCmd } : { path: "package.json" };
       const callId = `call_${9 + calls++}`;
@@ -1088,6 +1095,21 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
       });
       isStreaming = false;
       emit({ type: "agent_settled", aborted });
+      const editAfter = /edit-after=([^|\n]+)\|([^|\n]+)\|([^|\n]+)/.exec(prompt);
+      if (editAfter) {
+        void (async () => {
+          await later(700);
+          if (gone) return;
+          emit({
+            type: "message_edit",
+            key: editAfter[1],
+            versions: [
+              { content: editAfter[2], at: 1 },
+              { content: editAfter[3], at: Date.now() },
+            ],
+          });
+        })();
+      }
       // "cross": another client writes into the settled session a beat later, as the daemon can relay it.
       if (prompt.includes("cross")) {
         void (async () => {

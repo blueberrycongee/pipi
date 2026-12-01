@@ -1,8 +1,8 @@
 {
   "name": "pipi",
   "id": "dev.pipi.app",
-  "version": "0.2.63",
-  "build": 48,
+  "version": "0.2.64",
+  "build": 49,
   "icon": "icon.png",
   "theme": "theme.json",
   "updater": {
@@ -62,7 +62,7 @@
         "zenity", "kdialog",
         "pi", "claude", "codex", "devin", "opencode", "cursor-agent",
         "gemini", "copilot", "grok", "goose", "kimi", "qwen", "dsh",
-        "agy_acp_server", "agy", "hermes", "kiro-cli", "kiro", "droid", "amp", "amp-acp",
+        "agy_acp_server", "agy", "hermes", "kiro-cli", "kiro", "droid", "amp", "amp-acp", "qodercli", "qoder",
         "npx", "uvx", "uv", "bun", "osascript", "chmod"
       ],
       "env": [
@@ -75,7 +75,7 @@
         "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "SNAP",
         "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR", "PI_OFFLINE",
         "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_HOME", "ANTIGRAVITY_CLI_HOME", "CURSOR_API_KEY",
-        "DEVIN_API_KEY", "DASHSCOPE_API_KEY", "FACTORY_API_KEY", "AMP_API_KEY",
+        "DEVIN_API_KEY", "DASHSCOPE_API_KEY", "FACTORY_API_KEY", "AMP_API_KEY", "QODER_PERSONAL_ACCESS_TOKEN", "QODER_CONFIG_DIR",
         "GOOGLE_API_KEY", "GOOSE_PROVIDER", "GOOSE_MODEL",
         "GITHUB_TOKEN", "GH_TOKEN",
         "PIPI_ORCHESTRATOR_URL", "PIPI_ORCHESTRATOR_TOKEN", "PIPI_RUNTIME_MODE",

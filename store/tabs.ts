@@ -2,7 +2,7 @@ import * as fs from "fs/promises";
 import { batch, cleanup, computed, effect, signal, untracked } from "nsh";
 import { plainMarkdown } from "../lib/doc-wire";
 import { fileNameOfPath, parentPathOf } from "../lib/file-path";
-import { tr } from "../lib/i18n";
+import { tr, tf } from "../lib/i18n";
 import { sessionTitle } from "../pi/sessions";
 import {
   activeDaemonSessionCount,
@@ -742,7 +742,7 @@ export async function saveDocAs(path: string) {
     }
   }
   void refreshNotes();
-  toast("info", tr(`Saved as ${fileNameOfPath(dest)}`, `已保存为 ${fileNameOfPath(dest)}`));
+  toast("info", tf("Saved as {dest}", "已保存为 {dest}", {"dest": fileNameOfPath(dest)}));
 }
 
 // ── Between a document and a session ────────────────────────────────────────

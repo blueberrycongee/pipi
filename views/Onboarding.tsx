@@ -1,23 +1,8 @@
 import type { JSX } from "nsh";
-import {
-  cleanup,
-  Clipboard,
-  colorScheme,
-  createAnimatedValue,
-  createMotion,
-  effect,
-  keymap,
-  reduceMotion,
-  Scroll,
-  Shader,
-  signal,
-  Text,
-  untracked,
-  View,
-} from "nsh";
+import { cleanup, Clipboard, colorScheme, createAnimatedValue, createMotion, effect, keymap, reduceMotion, Scroll, Shader, signal, Text, untracked, View } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import type { AgentHarnessStatus, RuntimeMode } from "../agents/types";
-import { activeLanguage, formatAgentMeta, runtimeModeIcon, runtimeModeText, tr } from "../lib/i18n";
+import { activeLanguage, formatAgentMeta, getLangMeta, runtimeModeIcon, runtimeModeText, SUPPORTED_LANGUAGES, tr, tf } from "../lib/i18n";
 import { SHEET_INSET, TITLE_BAR_HEIGHT, titleBarArea } from "../lib/layout";
 import { userDisplayName } from "../lib/user-name";
 import {
@@ -72,20 +57,9 @@ import { WallpaperUnderlay } from "./Wallpaper";
 import themeJson from "../theme.json";
 
 const STEP_COUNT = 4;
-const GREETINGS = ["Hello", "你好", "こんにちは", "Bonjour", "Hallo", "안녕하세요"] as const;
+const GREETINGS = SUPPORTED_LANGUAGES.map((item) => item.greeting);
 const RUNTIME_MODES: RuntimeMode[] = ["approval-required", "auto-accept-edits", "full-access"];
 
-interface LanguageChoice {
-  id: Language;
-  nativeLabel: () => string;
-}
-
-/** The catalog is deliberately data-driven: a future language is one entry, not a new control. */
-const LANGUAGE_CATALOG: readonly LanguageChoice[] = [
-  { id: "system", nativeLabel: () => tr("System", "跟随系统") },
-  { id: "en", nativeLabel: () => "English" },
-  { id: "zh", nativeLabel: () => "简体中文" },
-];
 
 type SchemeName = "light" | "dark";
 type SchemeToken = "background" | "foreground" | "card" | "sidebar" | "muted" | "hairline";
@@ -184,6 +158,7 @@ export function Onboarding() {
   const probePatient = signal(false);
   const finishing = signal(false);
   const greetingIndex = signal(0);
+  const pinnedGreeting = signal<string | undefined>(undefined);
   const greetingOpacity = createAnimatedValue(1);
   const welcomeMood = signal<Mood>("sleep");
 
@@ -212,6 +187,7 @@ export function Onboarding() {
         resetOnboardingPersonaValue();
         agentChoiceTouched.set(false);
         greetingIndex.set(0);
+        pinnedGreeting.set(undefined);
         greetingOpacity.set(1);
         welcomeMood.set(reduceMotion() ? "idle" : "sleep");
         if (!mounted()) {
@@ -249,7 +225,7 @@ export function Onboarding() {
 
   // The greeting cycle is a cross-fade driven by two cheap timeouts; reduced motion freezes it.
   effect(() => {
-    if (!isOnboardingOpen() || step() !== 0 || reduceMotion()) return;
+    if (!isOnboardingOpen() || step() !== 0 || reduceMotion() || language() !== "system") return;
     let swapTimer: ReturnType<typeof setTimeout> | undefined;
     let restTimer: ReturnType<typeof setTimeout> | undefined;
     const cycle = () => {
@@ -265,6 +241,27 @@ export function Onboarding() {
       clearTimeout(swapTimer);
       clearTimeout(restTimer);
     });
+  });
+
+  // Picking a language pins the large greeting to that language; System resumes the carousel.
+  effect(() => {
+    if (!isOnboardingOpen() || step() !== 0) return;
+    const pref = language();
+    const target = pref === "system" ? undefined : getLangMeta(pref).greeting;
+    if (target === untracked(pinnedGreeting)) return;
+    if (reduceMotion()) {
+      pinnedGreeting.set(target);
+      greetingOpacity.set(1);
+      return;
+    }
+    let swapTimer: ReturnType<typeof setTimeout> | undefined;
+    void greetingOpacity.stop();
+    void greetingOpacity.timing(0, { duration: 130, easing: EASING.exit });
+    swapTimer = setTimeout(() => {
+      pinnedGreeting.set(target);
+      void greetingOpacity.timing(1, { duration: 160, easing: EASING.entrance });
+    }, 135);
+    cleanup(() => clearTimeout(swapTimer));
   });
 
   effect(() => {
@@ -326,7 +323,7 @@ export function Onboarding() {
     const command = agent.installCommand;
     if (!command) return;
     void Clipboard.writeText(command).then(
-      () => toast("success", tr(`${agent.name} install command copied.`, `${agent.name} 安装命令已复制。`)),
+      () => toast("success", tf("{name} install command copied.", "{name} 安装命令已复制。", {"name": agent.name})),
       () => toast("warning", tr("Could not copy the install command.", "无法复制安装命令。")),
     );
   };
@@ -342,7 +339,7 @@ export function Onboarding() {
 
   const welcomeText = () => {
     const name = userDisplayName();
-    return name ? tr(`Welcome, ${name}`, `欢迎，${name}`) : tr("Welcome", "欢迎");
+    return name ? tf("Welcome, {name}", "欢迎，{name}", {"name": name}) : tr("Welcome", "欢迎");
   };
 
   const topBar = () => {
@@ -389,40 +386,60 @@ export function Onboarding() {
     );
   };
 
-  const languageButton = (choice: LanguageChoice) => {
-    const selected = () => language() === choice.id;
-    const systemDetail = () => (activeLanguage() === "zh" ? "简体中文" : "English");
+  const systemLanguageButton = () => {
+    const selected = () => language() === "system";
     return (
       <BaseButton
-        testID={`onboarding-language-${choice.id}`}
+        testID="onboarding-language-system"
         role="radio"
         selected={selected()}
-        accessibilityLabel={choice.nativeLabel()}
-        onPress={() => setLanguage(choice.id)}
-        class={`min-h-14 w-31 items-center justify-center gap-0.5 rounded-xl corner-squircle border px-3 ${PRESS} ${FOCUS_RING} ${
+        accessibilityLabel={tr("System", "跟随系统")}
+        onPress={() => setLanguage("system")}
+        class={`h-11 flex-row items-center justify-between rounded-xl corner-squircle border px-4 ${PRESS} ${FOCUS_RING} ${
           selected() ? "border-primary bg-card shadow-sidebar-row dark:shadow-sidebar-row-dark" : "border-hairline bg-card hover:border-hairline-hover"
         }`}
       >
-        <Text class={`${uiType("base")} ${selected() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{choice.nativeLabel()}</Text>
-        <If when={choice.id === "system"}>
-          <Text class={`${uiType("2xs")} text-subtle`}>{tr("Auto", "自动")} · {systemDetail()}</Text>
-        </If>
+        <Text class={`${uiType("base")} ${selected() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{tr("System", "跟随系统")}</Text>
+        <Text class={`${uiType("xs")} text-subtle`}>
+          {tf("Auto · {lang}", "自动 · {lang}", { lang: getLangMeta(activeLanguage()).nativeName })}
+        </Text>
+      </BaseButton>
+    );
+  };
+
+  const languageButton = (item: (typeof SUPPORTED_LANGUAGES)[number]) => {
+    const selected = () => language() === item.id;
+    return (
+      <BaseButton
+        testID={`onboarding-language-${item.id}`}
+        role="radio"
+        selected={selected()}
+        accessibilityLabel={item.nativeName}
+        onPress={() => setLanguage(item.id)}
+        class={`min-h-12 w-31 items-center justify-center rounded-xl corner-squircle border px-2 ${PRESS} ${FOCUS_RING} ${
+          selected() ? "border-primary bg-card shadow-sidebar-row dark:shadow-sidebar-row-dark" : "border-hairline bg-card hover:border-hairline-hover"
+        }`}
+      >
+        <Text class={`max-w-full truncate text-center ${uiType("base")} ${selected() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{item.nativeName}</Text>
       </BaseButton>
     );
   };
 
   const stepWelcome = () => (
     <StepFrame>
-      <View class="items-center pt-4">
-        <Pip size={92} mood={welcomeMood()} still={reduceMotion()} />
-        <View class="mt-7 min-h-10 items-center justify-center" style={{ opacity: greetingOpacity }}>
+      <View class="items-center pt-3">
+        <Pip size={88} mood={welcomeMood()} still={reduceMotion()} />
+        <View class="mt-5 min-h-10 items-center justify-center" style={{ opacity: greetingOpacity }}>
           <Text testID="onboarding-greeting" class={`${uiType("3xl")} font-semibold tracking-[-0.02em] text-foreground`}>
-            {GREETINGS[greetingIndex()]}
+            {pinnedGreeting() ?? GREETINGS[greetingIndex()]}
           </Text>
         </View>
-        <Text class={`mt-3 ${uiType("md")} text-muted-foreground`}>{tr("Choose your language", "选择你的语言")}</Text>
-        <View class="mt-8 flex-row justify-center gap-2">
-          {LANGUAGE_CATALOG.map(languageButton)}
+        <Text class={`mt-2.5 ${uiType("md")} text-muted-foreground`}>{tr("Choose your language", "选择你的语言")}</Text>
+        <View class="mt-6 w-full max-w-130 gap-2">
+          {systemLanguageButton()}
+          <View class="flex-row flex-wrap justify-center gap-2">
+            {SUPPORTED_LANGUAGES.map(languageButton)}
+          </View>
         </View>
       </View>
     </StepFrame>

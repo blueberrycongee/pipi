@@ -1,6 +1,6 @@
 import { cleanup, colorScheme, createAnimatedValue, effect, Image, keymap, Overlay, reduceMotion, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
 import type { ViewRef } from "nsh";
-import { tr } from "../lib/i18n";
+import { tr, tf } from "../lib/i18n";
 import { topBarHeight } from "../lib/layout";
 import { choosePipMenuPlacement, PIP_MENU_GAP, PIP_MENU_MARGIN } from "../lib/pip-menu-position";
 import { Pip } from "../mascot/Pip";
@@ -60,7 +60,7 @@ function TapbackRow(props: { menu: PipMessageMenuState; bare?: boolean }) {
           <View
             testID={`pip-tapback-${tapback()}`}
             role="button"
-            accessibilityLabel={tr(`React ${tapback()}`, `用 ${tapback()} 回应`)}
+            accessibilityLabel={tf("React {tapback}", "用 {tapback} 回应", {"tapback": tapback()})}
             onPress={() => {
               toggleTapback(props.menu.scope, props.menu.target, tapback());
               closePipMessageMenu();
@@ -101,7 +101,7 @@ function StickerPanel(props: { menu: PipMessageMenuState; maxHeight?: number }) 
                 <View
                   testID={`pip-sticker-mood-${mood()}`}
                   role="button"
-                  accessibilityLabel={tr(`Add Pip ${mood()} sticker`, `添加 Pip ${mood()} 贴纸`)}
+                  accessibilityLabel={tf("Add Pip {mood} sticker", "添加 Pip {mood} 贴纸", {"mood": mood()})}
                   onPress={() => attach({ kind: "pip", mood: mood() })}
                   class={`size-11 select-none items-center justify-center rounded-xl corner-squircle ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:bg-accent`}
                 >
@@ -117,7 +117,7 @@ function StickerPanel(props: { menu: PipMessageMenuState; maxHeight?: number }) 
                 <View
                   testID={`pip-sticker-emoji-${emoji()}`}
                   role="button"
-                  accessibilityLabel={tr(`Add ${emoji()} sticker`, `添加 ${emoji()} 贴纸`)}
+                  accessibilityLabel={tf("Add {emoji} sticker", "添加 {emoji} 贴纸", {"emoji": emoji()})}
                   onPress={() => attach({ kind: "emoji", emoji: emoji() })}
                   class={`size-9 select-none items-center justify-center rounded-lg corner-squircle ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:bg-accent`}
                 >

@@ -1,25 +1,10 @@
-import {
-  Clipboard,
-  cleanup,
-  computed,
-  createAnimatedValue,
-  effect,
-  keymap,
-  openUrl,
-  platform,
-  reduceMotion,
-  Scroll,
-  signal,
-  Text,
-  untracked,
-  View,
-} from "nsh";
+import { Clipboard, cleanup, computed, createAnimatedValue, effect, keymap, openUrl, platform, reduceMotion, Scroll, signal, Text, untracked, View } from "nsh";
 import type { ContextMenuEvent, JSX, MouseEvent, PressEvent } from "nsh";
 import { AlertDialog, Button as BaseButton, Collapsible } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 import { SHEET_INSET, TITLE_BAR_HEIGHT, titleBarArea } from "../lib/layout";
 import { basename, tildePath } from "../lib/format";
-import { tr } from "../lib/i18n";
+import { tr, tf } from "../lib/i18n";
 import { Pip } from "../mascot/Pip";
 import type { DaemonSession } from "../pi/daemon";
 import type { SessionSummary } from "../pi/sessions";
@@ -706,7 +691,7 @@ async function confirmDelete(session: SessionSummary, cwd: string) {
   const name = titleOf(session);
   const { action } = await AlertDialog.show({
     title: tr("Delete this session?", "删除此会话？"),
-    description: tr(`“${name}” will be removed from this device. This cannot be undone.`, `“${name}”将从此设备移除，该操作无法撤销。`),
+    description: tf("“{name}” will be removed from this device. This cannot be undone.", "“{name}”将从此设备移除，该操作无法撤销。", {"name": name}),
     actions: [
       { label: tr("Cancel", "取消"), role: "cancel", id: "cancel" },
       { label: tr("Delete", "删除"), role: "destructive", id: "delete" },
@@ -722,7 +707,7 @@ async function confirmDeleteDaemon(session: DaemonSession) {
   const name = daemonSessionTitle(session);
   const { action } = await AlertDialog.show({
     title: tr("Delete this session?", "删除此会话？"),
-    description: tr(`“${name}” will be removed from this device. This cannot be undone.`, `“${name}”将从此设备移除，该操作无法撤销。`),
+    description: tf("“{name}” will be removed from this device. This cannot be undone.", "“{name}”将从此设备移除，该操作无法撤销。", {"name": name}),
     actions: [
       { label: tr("Cancel", "取消"), role: "cancel", id: "cancel" },
       { label: tr("Delete", "删除"), role: "destructive", id: "delete" },
@@ -880,8 +865,8 @@ function GroupHeading(props: {
           props.count === 0
             ? (props.action?.label ?? props.label)
             : collapsed()
-              ? tr(`Expand ${props.label}`, `展开 ${props.label}`)
-              : tr(`Collapse ${props.label}`, `收起 ${props.label}`)
+              ? tf("Expand {label}", "展开 {label}", {"label": props.label})
+              : tf("Collapse {label}", "收起 {label}", {"label": props.label})
         }
         hitSlop={{ bottom: 6 }}
         class={`${uiHeight(24)} w-full min-w-0 flex-row items-center gap-1 rounded-md corner-squircle pl-2.5 ${props.action ? "pr-8" : "pr-2.5"} ${calm(ROW_PRESS)}`}
@@ -1031,7 +1016,7 @@ function ProjectRow(props: { cwd: string; first: boolean; allProjects: readonly 
           onPress={() => toggleProject(props.cwd)}
           onPressDown={(e: PressEvent) => armMouseDrag({ list: "workspaces", id: props.cwd }, e.pagePosition.y, e.pagePosition.x)}
           onPressUp={endMouseDrag}
-          accessibilityLabel={collapsed() ? tr(`Expand ${label().name}`, `展开 ${label().name}`) : tr(`Collapse ${label().name}`, `收起 ${label().name}`)}
+          accessibilityLabel={collapsed() ? tf("Expand {name}", "展开 {name}", {"name": label().name}) : tf("Collapse {name}", "收起 {name}", {"name": label().name})}
           hitSlop={props.first ? undefined : { top: 4 }}
           tooltip={tip(tooltipText(), undefined, "right")}
           class={`${uiHeight(28)} w-full min-w-0 flex-row items-center gap-1.5 rounded-md corner-squircle pl-2.5 pr-8 ${calm(ROW_PRESS)}`}
@@ -1085,7 +1070,7 @@ function ProjectRow(props: { cwd: string; first: boolean; allProjects: readonly 
         <IconButton
           icon="plus"
           size="sm"
-          label={tr(`New session in ${label().name}`, `在 ${label().name} 中新建会话`)}
+          label={tf("New session in {name}", "在 {name} 中新建会话", {"name": label().name})}
           tipPlacement="right"
           hitSlop={{ top: 2, bottom: 2 }}
           onPress={() => startNewSessionIn(props.cwd)}
@@ -1941,7 +1926,7 @@ async function confirmDeleteNote(note: NoteSummary) {
   const name = docTabTitle(note.path);
   const { action } = await AlertDialog.show({
     title: tr("Delete this document?", "删除这篇文档？"),
-    description: tr(`“${name}” will be removed from this device. This cannot be undone.`, `“${name}”将从此设备移除，该操作无法撤销。`),
+    description: tf("“{name}” will be removed from this device. This cannot be undone.", "“{name}”将从此设备移除，该操作无法撤销。", {"name": name}),
     actions: [
       { label: tr("Cancel", "取消"), role: "cancel", id: "cancel" },
       { label: tr("Delete", "删除"), role: "destructive", id: "delete" },
@@ -1966,7 +1951,7 @@ function NoteRow(props: { note: NoteSummary }) {
   const menu = (e: ContextMenuEvent) => {
     const targets = docChatTargets();
     const sessionItems: MenuItem[] = targets.sessions.map((s) => ({
-      label: tr(`Add to “${s.title}”`, `添加到「${s.title}」`),
+      label: tf("Add to “{title}”", "添加到「{title}」", {"title": s.title}),
       onSelect: () => void addDocToTab(props.note.path, s.tab, { selection: false }),
     }));
     return Menu.popup(

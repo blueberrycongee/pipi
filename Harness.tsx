@@ -40,7 +40,9 @@ import { useBackend } from "./store/backend";
 import { closeTab, openTabs, selectTab, tabId } from "./store/tabs";
 import { startSplitDrag, workspaceBounds } from "./store/split";
 import { beginMeasuredPipReply } from "./views/PipMessageLayers";
+import { resizeBurstActive } from "./lib/resize";
 import { Shell } from "./views/Shell";
+import { chatSurfaceParking, transcriptMaskMetrics } from "./views/Chat";
 import { clearPipReply, pipMessageMenu } from "./store/pip-interactions";
 import { enableMotionTrace, recordMotion } from "./ui/motion-trace";
 import { setSmsThrowMeasureDelayForHarness, smsThrowTelemetry } from "./ui/pip-throw";
@@ -153,6 +155,7 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
       pace: Number((await Storage.getItem("harness.pace")) ?? (scenario === "slow" ? 400 : scenario === "stream" || scenario === "multi-slow" ? 150 : 0)),
       startDelay,
       runDelay: Number((await Storage.getItem("harness.runDelay")) ?? 0) || undefined,
+      deliveryEchoImages: Number((await Storage.getItem("harness.deliveryEchoImages")) ?? 0) || undefined,
       distinctHistories,
       longHistories,
       cutHistories,
@@ -171,6 +174,13 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
     setInterval(() => {
       const prompts = scriptedBackend.sent.filter((command) => command.type === "prompt").map((command) => command.message);
       void Storage.setItem("harness.prompts", JSON.stringify(prompts));
+    }, 20);
+  }
+  if (await Storage.getItem("harness.resizeDebug")) {
+    setInterval(() => {
+      void Storage.setItem("harness.surfaceParking", JSON.stringify(Object.fromEntries(chatSurfaceParking)));
+      void Storage.setItem("harness.resizeBurst", resizeBurstActive() ? "1" : "");
+      void Storage.setItem("harness.transcriptMaskBuilds", String(transcriptMaskMetrics.builds));
     }, 20);
   }
   void boot();

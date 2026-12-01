@@ -1,0 +1,232 @@
+import { expect, open, test } from "nsh/test";
+import type { App, ViewLayout } from "nsh/test";
+
+// Window and split resizing must spend its layout work on the transcript the
+// reader is looking at. A parked Keep-Alive surface keeps its last non-zero
+// size far offscreen instead of reflowing with every viewport pixel, and the
+// split pane keeps its own single live transcript rather than growing another
+// hidden pool.
+//
+//   nsh test Resize.test.tsx
+
+const launch = (scenario = "welcome", extra: Record<string, string> = {}) =>
+  open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    storage: { "harness.scenario": scenario, "harness.distinct": "1", "harness.resizeDebug": "1", ...extra },
+  });
+
+const REFACTOR = "Refactor the transcript reducer";
+const NOTES = "Release notes for 0.1";
+const LOOK = "Look around and tell me what this project is";
+const WHY = "Why does the build fail on Linux?";
+const row = (title: string) => `id:sidebar-recents >> text:${title}`;
+
+type Parking = {
+  live: boolean;
+  hidden: boolean;
+  left: number;
+  width: number;
+  height: number;
+  measuredLeft: number;
+  measuredWidth: number;
+  measuredHeight: number;
+};
+
+function surfaces(app: App): Map<number, ViewLayout> {
+  const found = new Map<number, ViewLayout>();
+  for (let key = 1; key <= 40; key++) {
+    const layout = app.layout(`id:chat-surface-${key}`);
+    if (layout) found.set(key, layout);
+  }
+  return found;
+}
+
+
+function parkingEntries(app: App): Array<[string, Parking]> {
+  return Object.entries(JSON.parse(app.storage()["harness.surfaceParking"] ?? "{}") as Record<string, Parking>);
+}
+
+function parking(app: App, key: number): Parking {
+  const all = JSON.parse(app.storage()["harness.surfaceParking"] ?? "{}") as Record<string, Parking>;
+  const entry = all[String(key)];
+  expect(entry).not.toBe(undefined);
+  return entry;
+}
+
+function visibleSurfaceKey(app: App): number {
+  for (const [key, layout] of surfaces(app)) {
+    if (!layout.hidden && layout.x > -1000) return key;
+  }
+  return -1;
+}
+
+test("a parked Keep-Alive surface keeps its locked size offscreen while the visible transcript follows resize", async () => {
+  const app = await launch();
+  await app.waitFor("text:What are we building?");
+
+  await app.press(row(REFACTOR));
+  await app.waitFor(`label:Conversation >> text:${REFACTOR}`);
+  await app.wait(120);
+  const firstKey = visibleSurfaceKey(app);
+  expect(firstKey).toBeGreaterThan(0);
+  const firstLive = app.layout(`id:chat-surface-${firstKey}`)!;
+  expect(firstLive.hidden).toBe(false);
+  expect(firstLive.width).toBeGreaterThan(500);
+  expect(firstLive.x).toBeGreaterThan(-1000);
+
+  await app.press(row(NOTES));
+  await app.waitFor(`label:Conversation >> text:${NOTES}`);
+  await app.wait(160);
+  const secondKey = visibleSurfaceKey(app);
+  expect(secondKey).toBeGreaterThan(0);
+  expect(secondKey).not.toBe(firstKey);
+
+  const parkedBefore = parking(app, firstKey);
+  expect(parkedBefore.hidden).toBe(true);
+  expect(parkedBefore.width).toBe(firstLive.width);
+  expect(parkedBefore.height).toBe(firstLive.height);
+  expect(parkedBefore.left).toBeLessThan(-50000);
+  expect(parkedBefore.measuredLeft).toBeLessThan(-50000);
+  expect(parkedBefore.measuredWidth).toBe(firstLive.width);
+  expect(parkedBefore.measuredHeight).toBe(firstLive.height);
+
+  const liveBeforeResize = app.layout(`id:chat-surface-${secondKey}`)!;
+  await app.setViewport(920, 780);
+  const liveAfterResize = app.layout(`id:chat-surface-${secondKey}`)!;
+  const parkedAfterResize = parking(app, firstKey);
+
+  expect(liveAfterResize.hidden).toBe(false);
+  expect(liveAfterResize.x).toBeGreaterThan(-1000);
+  expect(liveBeforeResize.width - liveAfterResize.width).toBeGreaterThan(200);
+  expect(parkedAfterResize.hidden).toBe(true);
+  expect(parkedAfterResize.width).toBe(firstLive.width);
+  expect(parkedAfterResize.height).toBe(firstLive.height);
+  expect(parkedAfterResize.left).toBeLessThan(-50000);
+  expect(parkedAfterResize.measuredLeft).toBeLessThan(-50000);
+  expect(parkedAfterResize.measuredWidth).toBe(firstLive.width);
+  expect(parkedAfterResize.measuredHeight).toBe(firstLive.height);
+
+  // Coming back restores full-width live layout at the new viewport size.
+  await app.press(row(REFACTOR));
+  await app.waitFor(`label:Conversation >> text:${REFACTOR}`);
+  await app.wait(120);
+  const returned = app.layout(`id:chat-surface-${firstKey}`)!;
+  expect(returned.hidden).toBe(false);
+  expect(returned.x).toBeGreaterThan(-1000);
+  expect(Math.abs(returned.width - liveAfterResize.width)).toBeLessThanOrEqual(2);
+  expect(Math.abs(returned.height - liveAfterResize.height)).toBeLessThanOrEqual(2);
+}, 60000);
+
+test("resizing then returning to a parked conversation shows it without a blank frame", async () => {
+  const app = await launch();
+  await app.waitFor("text:What are we building?");
+  await app.press(row(REFACTOR));
+  await app.waitFor(`label:Conversation >> text:${REFACTOR}`);
+  await app.press(row(NOTES));
+  await app.waitFor(`label:Conversation >> text:${NOTES}`);
+  await app.wait(160);
+  await app.setViewport(960, 760);
+
+  await app.press(row(REFACTOR));
+  const frames: boolean[] = [];
+  for (let elapsed = 0; elapsed < 480; elapsed += 16) {
+    frames.push(app.count(`label:Conversation >> text:${REFACTOR}`) > 0 || app.count(`label:Conversation >> text:${NOTES}`) > 0);
+    await app.wait(16);
+  }
+  expect(frames.every(Boolean)).toBe(true);
+  expect(app.count(`label:Conversation >> text:${REFACTOR}`)).toBeGreaterThan(0);
+}, 60000);
+
+test("split chats do not mount or accumulate main Keep-Alive surfaces", async () => {
+  const app = await launch();
+  await app.waitFor("text:What are we building?");
+  await app.press(row(REFACTOR));
+  await app.waitFor(`label:Conversation >> text:${REFACTOR}`);
+  await app.wait(120);
+  const primaryCount = parkingEntries(app).length;
+  expect(primaryCount).toBeGreaterThan(0);
+
+  const splitSurfaceCount = () => {
+    let total = 0;
+    for (let key = 1; key <= 40; key++) total += app.count(`id:split-pane >> id:chat-surface-${key}`);
+    return total;
+  };
+
+  await app.rightClick(row(NOTES));
+  await app.chooseMenuItem("Split Right");
+  await app.waitFor("id:split-pane");
+  await app.waitFor(`id:split-pane >> text:${NOTES}`);
+  expect(parkingEntries(app).length).toBe(primaryCount);
+  expect(splitSurfaceCount()).toBe(0);
+
+  await app.rightClick(row(LOOK));
+  await app.chooseMenuItem("Split Right");
+  await app.waitFor(`id:split-pane >> text:${LOOK}`);
+  expect(parkingEntries(app).length).toBe(primaryCount);
+  expect(splitSurfaceCount()).toBe(0);
+}, 60000);
+
+test("the main Keep-Alive pool is bounded while sessions cycle through it", async () => {
+  const app = await launch();
+  await app.waitFor("text:What are we building?");
+
+  for (const title of [LOOK, REFACTOR, WHY, NOTES]) {
+    await app.press(row(title));
+    await app.waitFor(`label:Conversation >> text:${title}`);
+    await app.wait(80);
+  }
+
+  const entries = parkingEntries(app);
+  expect(entries.length).toBe(3);
+  expect(entries.filter(([, entry]) => entry.live).length).toBe(1);
+  expect(entries.filter(([, entry]) => entry.hidden).length).toBe(2);
+}, 60000);
+
+test("a window resize raises one short burst signal and then settles it", async () => {
+  const app = await launch();
+  await app.waitFor("text:What are we building?");
+  await app.wait(80);
+  expect(app.storage()["harness.resizeBurst"] ?? "").not.toBe("1");
+
+  await app.setViewport(1010, 760);
+  await app.waitUntil(() => (app.storage()["harness.resizeBurst"] ?? "") === "1", { timeout: 1000 });
+  await app.waitUntil(() => (app.storage()["harness.resizeBurst"] ?? "") !== "1", { timeout: 1000 });
+}, 30000);
+
+test("a width-only window resize never rebuilds the transcript mask", async () => {
+  const app = await launch();
+  await app.waitFor("text:What are we building?");
+  await app.press(row(REFACTOR));
+  await app.waitFor(`label:Conversation >> text:${REFACTOR}`);
+  await app.wait(140);
+
+  const builds = () => Number(app.storage()["harness.transcriptMaskBuilds"] ?? 0);
+  const before = builds();
+  expect(before).toBeGreaterThan(0);
+  await app.setViewport(980, 780);
+  await app.wait(140);
+  expect(builds()).toBe(before);
+
+  await app.setViewport(980, 720);
+  await app.waitUntil(() => builds() > before, { timeout: 1000 });
+}, 30000);
+
+test("a split sash drag raises the resize burst while it is active", async () => {
+  const app = await launch();
+  await app.waitFor("text:What are we building?");
+  await app.press(row(REFACTOR));
+  await app.waitFor(`label:Conversation >> text:${REFACTOR}`);
+  await app.rightClick(row(NOTES));
+  await app.chooseMenuItem("Split Right");
+  await app.waitFor("id:split-pane");
+  await app.wait(180);
+  expect(app.storage()["harness.resizeBurst"] ?? "").not.toBe("1");
+
+  await app.dragAndHold("id:split-resize-sash-hit", { x: -40 });
+  await app.waitUntil(() => (app.storage()["harness.resizeBurst"] ?? "") === "1", { timeout: 1000 });
+  await app.drop();
+  await app.waitUntil(() => (app.storage()["harness.resizeBurst"] ?? "") !== "1", { timeout: 1000 });
+}, 30000);

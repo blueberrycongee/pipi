@@ -296,12 +296,21 @@ test("follows a Chinese system locale and switches language live in Settings", a
   await app.waitFor("text:Language");
   expect(app.texts()).toContain("Wallpaper");
   expect(app.texts()).toContain("Wallpaper folder");
-  await app.press("text:中文");
+  await app.press("id:settings-language-trigger");
+  await app.waitFor("id:settings-language-menu");
+  await app.press("id:settings-language-zh");
   await app.waitFor("text:语言");
   expect(app.texts()).toContain("主题");
   expect(app.texts()).toContain("壁纸");
   expect(app.texts()).toContain("壁纸文件夹");
   expect(app.texts()).toContain("智能体");
+  await app.press("id:settings-language-trigger");
+  await app.press("id:settings-language-de");
+  await app.waitFor("text:Sprache");
+  expect(app.texts()).toContain("Design");
+  await app.press("id:settings-language-trigger");
+  await app.press("id:settings-language-zh");
+  await app.waitFor("text:语言");
   await app.keyboard.press("escape");
   await app.waitFor("text:今天要构建什么？");
 });
@@ -508,6 +517,10 @@ test("answers an Antigravity form in place, stepping cleanly while preserving th
   await app.submit("label:Message");
   await app.waitFor("id:question-form");
   await app.waitFor("text:Which fruit should we use for the recipe?");
+  // A normal coding session keeps the card in the composer's own bottom surface, never in the stream.
+  expect(app.count("id:composer-docked >> id:question-form")).toBe(1);
+  expect(app.count("label:Conversation >> id:question-form")).toBe(0);
+  expect(app.count("id:persona-question-bubble")).toBe(0);
   // Boilerplate count-only message is suppressed and step 2 stays hidden until step 1 advances.
   expect(app.texts()).not.toContain("The agent has 2 questions.");
   expect(app.texts()).not.toContain("Which toppings do you want?");

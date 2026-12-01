@@ -812,10 +812,20 @@ test("personal agent rows show numeric unread badges while coding sessions keep 
 
   const pipBadge = app.layout("id:sidebar-pip-unread")!;
   const cappedBadge = app.layout("id:sidebar-persona-researcher-unread")!;
+  const legacyBadge = app.layout("id:sidebar-persona-legacy-unread")!;
+  const axis = (() => {
+    const plus = app.layout("id:sidebar-persona-add")!;
+    return plus.x + plus.width;
+  })();
   expect(Math.round(pipBadge.height)).toBe(18);
   expect(Math.round(pipBadge.width)).toBe(18);
   expect(cappedBadge.width).toBeGreaterThan(pipBadge.width);
   expect(cappedBadge.height).toBeLessThanOrEqual(app.layout("id:sidebar-persona-researcher")!.height);
+  for (const badge of [pipBadge, cappedBadge, legacyBadge]) {
+    expect(Math.abs(badge.x + badge.width - axis)).toBeLessThanOrEqual(1);
+  }
+  const recentStatus = app.layout("id:sidebar-recents >> id:sidebar-session-unread")!;
+  expect(Math.abs(recentStatus.x + recentStatus.width - axis)).toBeLessThanOrEqual(1);
 
   // Opening the person agent clears optimistically; the outgoing badge does not linger.
   await app.press("id:sidebar-persona-researcher");
@@ -857,7 +867,7 @@ test("the unread capsule scales with interface type without clipping", async () 
   expect(app.spanStyle("id:sidebar-pip-unread >> text:8").fontSize).toBe(12);
 });
 
-test("the single-persona unread capsule stays clear of the hover plus button", async () => {
+test("the unread capsule shares the section's trailing axis and swaps with the row actions", async () => {
   const now = Date.now();
   const app = await launch({
     "harness.daemonSessions": JSON.stringify([
@@ -884,14 +894,29 @@ test("the single-persona unread capsule stays clear of the hover plus button", a
   });
   await app.waitFor("id:sidebar-pip-unread");
   expect(app.count("id:sidebar-pip-unread >> text:12")).toBe(1);
+  expect(app.count("text:Super Agents")).toBe(1);
 
-  const before = app.layout("id:sidebar-pip-unread")!;
-  await app.hover("id:sidebar-pip");
-  const badge = app.layout("id:sidebar-pip-unread")!;
+  const badgeBefore = app.layout("id:sidebar-pip-unread")!;
+  const rowBefore = app.layout("id:sidebar-pip")!;
   const plus = app.layout("id:sidebar-persona-add")!;
-  expect(badge).toEqual(before);
-  expect(badge.x + badge.width).toBeLessThanOrEqual(plus.x + 0.5);
-  expect(app.count("id:sidebar-pip-unread >> text:12")).toBe(1);
+  const axis = plus.x + plus.width;
+  expect(Math.abs(badgeBefore.x + badgeBefore.width - axis)).toBeLessThanOrEqual(1);
+  expect(app.viewStyle("id:sidebar-pip-actions")?.effectiveOpacity).toBe(0);
+
+  await app.hover("id:sidebar-pip");
+  const actions = app.layout("id:sidebar-pip-actions")!;
+  expect(Math.abs(actions.x + actions.width - axis)).toBeLessThanOrEqual(1);
+  expect(app.viewStyle("id:sidebar-pip-actions")?.effectiveOpacity).toBe(1);
+  expect(app.viewStyle("id:sidebar-pip-unread")?.effectiveOpacity).toBe(0);
+  expect(app.layout("id:sidebar-pip")).toEqual(rowBefore);
+
+  await app.press("id:sidebar-pip-actions");
+  await app.waitUntil(() => Boolean(app.menu()));
+  expect(app.menu()?.some((item) => item.label === "Rename…")).toBe(true);
+  await app.hover("text:Workspaces");
+  expect(app.viewStyle("id:sidebar-pip-actions")?.effectiveOpacity).toBe(1);
+  expect(app.viewStyle("id:sidebar-pip-unread")?.effectiveOpacity).toBe(0);
+  await app.closeMenu();
 });
 
 test("switching between personal agents never pairs one persona's rows with the other's header", async () => {

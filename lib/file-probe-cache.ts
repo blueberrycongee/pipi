@@ -16,6 +16,7 @@ export interface FileProbeCache {
   read(path: string): FileProbe | undefined;
   peek(path: string): FileProbe | undefined;
   complete(path: string, probe: FileProbe): void;
+  merge(path: string, patch: Partial<FileProbe>): void;
   size(): number;
 }
 
@@ -66,6 +67,11 @@ export function createFileProbeCache(limit: number, isPinned: (path: string) => 
     complete(path, probe) {
       const cell = ensure(path);
       cell.probe = probe;
+      cell.tick.update((n) => n + 1);
+    },
+    merge(path, patch) {
+      const cell = ensure(path);
+      cell.probe = { exists: false, ...cell.probe, ...patch };
       cell.tick.update((n) => n + 1);
     },
     size() {

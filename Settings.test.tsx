@@ -43,6 +43,11 @@ test("Settings switches sections and subpages without remounting or leaking hidd
   expect(app.texts()).not.toContain("Codex");
 
   await app.clear("label:Search coding agents");
+  await app.type("label:Search coding agents", "qoder");
+  expect(app.texts()).toContain("Qoder CLI");
+  expect(app.texts()).not.toContain("Claude Code");
+
+  await app.clear("label:Search coding agents");
   await app.press("text:ACP");
   await app.waitUntil(() => app.texts().includes("Devin") && !app.texts().includes("Claude Code"));
   await app.press("text:/^All \\(/");

@@ -1,7 +1,7 @@
 import * as fs from "fs/promises";
 import { effect } from "nsh";
 import { expect, test } from "nsh/test";
-import { useFileProbe } from "./views/Media";
+import { inlineVideoFrameBox, inlineVideoNaturalDims, rememberInlineVideoDimensions, scaleInlineVideoBox, useFileProbe } from "./views/Media";
 
 async function until(pass: () => boolean, timeoutMs = 2000): Promise<boolean> {
   const start = Date.now();
@@ -44,6 +44,53 @@ test("useFileProbe completion notifies only subscribers of that path", async () 
   } finally {
     await fs.unlink(pathA).catch(() => undefined);
     await fs.unlink(pathB).catch(() => undefined);
+    await fs.rmdir(dir).catch(() => undefined);
+  }
+}, 10000);
+
+test("inline video widescreen fallback matches loaded 16:9 frames exactly in full and narrow widths", () => {
+  const cold = inlineVideoFrameBox(undefined);
+  expect(cold).toEqual({ width: 520, height: 293 });
+
+  for (const natural of [
+    { width: 1920, height: 1080 },
+    { width: 1280, height: 720 },
+    { width: 3840, height: 2160 },
+  ]) {
+    const loaded = inlineVideoFrameBox(natural);
+    expect(loaded.width - cold.width).toBe(0);
+    expect(loaded.height - cold.height).toBe(0);
+    for (const measured of [0, cold.width, 360]) {
+      const coldBox = scaleInlineVideoBox(cold, measured);
+      const loadedBox = scaleInlineVideoBox(loaded, measured);
+      expect(loadedBox.width - coldBox.width).toBe(0);
+      expect(loadedBox.height - coldBox.height).toBe(0);
+    }
+  }
+});
+
+test("video load dimensions merge into file probes so a remount starts at the real portrait size", async () => {
+  const dir = `/tmp/pipi-video-probe-cache-${Date.now()}`;
+  const path = `${dir}/portrait.mp4`;
+  await fs.mkdir(dir, { recursive: true });
+  await fs.writeFile(path, "portrait video fixture");
+
+  try {
+    const probe = useFileProbe(() => path, () => false);
+    rememberInlineVideoDimensions(path, 1080, 1920);
+
+    expect(await until(() => probe()?.size !== undefined)).toBe(true);
+    expect(probe()?.exists).toBe(true);
+    expect(probe()?.size).toBeGreaterThan(0);
+    expect(probe()?.width).toBe(1080);
+    expect(probe()?.height).toBe(1920);
+
+    const firstFrameDims = inlineVideoNaturalDims({ path });
+    expect(firstFrameDims).toEqual({ width: 1080, height: 1920 });
+    expect(inlineVideoFrameBox(firstFrameDims)).toEqual(inlineVideoFrameBox({ width: 1080, height: 1920 }));
+    expect(inlineVideoFrameBox(firstFrameDims)).not.toEqual(inlineVideoFrameBox(undefined));
+  } finally {
+    await fs.unlink(path).catch(() => undefined);
     await fs.rmdir(dir).catch(() => undefined);
   }
 }, 10000);

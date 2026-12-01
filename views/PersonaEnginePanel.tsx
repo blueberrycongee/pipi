@@ -2,7 +2,7 @@ import { Animated, cleanup, colorScheme, computed, createAnimatedValue, effect, 
 import type { JSX } from "nsh";
 import { Button as BaseButton, Input } from "nsh/base";
 import type { AgentHarnessStatus } from "../agents/types";
-import { thinkingText, tr } from "../lib/i18n";
+import { thinkingText, tr, tf } from "../lib/i18n";
 import type { Model, SessionModelConfig, ThinkingLevel } from "../pi/protocol";
 import { providerName } from "../pi/providers";
 import {
@@ -462,7 +462,7 @@ export function PersonaEnginePanel(props: {
           <If when={groupedModels().length === 0}>
             <View class="items-center px-4 py-8">
               <Text class={`text-center ${uiType("xs")} text-muted-foreground`}>
-                {tr(`No models match “${modelQuery()}”.`, `没有与“${modelQuery()}”匹配的模型。`)}
+                {tf("No models match “{modelQuery}”.", "没有与“{modelQuery}”匹配的模型。", {"modelQuery": modelQuery()})}
               </Text>
             </View>
           </If>
@@ -761,7 +761,7 @@ export function PersonaRunPanel(props: {
   const fallbackText = () => {
     const agent = browsingAgent();
     if (agent && CLOUD_NO_PREWARM_AGENTS.has(agent.id) && isPlaceholderCatalog(panelModels())) {
-      return tr(`Models load once you switch to ${agent.name}.`, `切换到 ${agent.name} 后将自动加载可用模型`);
+      return tf("Models load once you switch to {name}.", "切换到 {name} 后将自动加载可用模型", {"name": agent.name});
     }
     return tr("Starts with the default model. Switch anytime after the engine starts.", "默认模型启动，切换引擎后可继续调整");
   };
@@ -786,11 +786,11 @@ export function PersonaRunPanel(props: {
           <BaseButton
             testID={`${tid}-apply`}
             onPress={apply}
-            accessibilityLabel={tr(`Switch to ${browsingAgent()?.name ?? ""}`, `切换到 ${browsingAgent()?.name ?? ""}`)}
+            accessibilityLabel={tf("Switch to {name}", "切换到 {name}", {"name": browsingAgent()?.name ?? ""})}
             class={`${uiHeight(30)} w-full items-center justify-center rounded-full bg-primary ${PRESS} ${FOCUS_RING}`}
           >
             <Text class={`${uiType("sm")} font-medium text-primary-foreground`}>
-              {tr(`Switch to ${browsingAgent()?.name ?? ""}`, `切换到 ${browsingAgent()?.name ?? ""}`)}
+              {tf("Switch to {name}", "切换到 {name}", {"name": browsingAgent()?.name ?? ""})}
             </Text>
           </BaseButton>
         </View>

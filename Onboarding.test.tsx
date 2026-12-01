@@ -22,6 +22,12 @@ test("first run walks all four steps, applies choices live, and completes", asyn
   await app.waitFor("text:选择你的语言");
   await app.press("id:onboarding-language-en");
   await app.waitFor("text:Choose your language");
+  await app.press("id:onboarding-language-fr");
+  await app.waitFor("text:Bonjour");
+  await app.waitFor("text:Choisir votre langue");
+  await app.press("id:onboarding-language-system");
+  await app.waitFor("text:Choose your language");
+  await app.press("id:onboarding-language-en");
   await app.press("id:onboarding-continue");
 
   await app.waitFor("text:Make pipi yours");

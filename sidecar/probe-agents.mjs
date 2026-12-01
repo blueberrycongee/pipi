@@ -108,6 +108,18 @@ function checkDevinAuth() {
   return "ACP ready";
 }
 
+function checkQoderAuth() {
+  const key = resolveAgentApiKey("qoder", "QODER_PERSONAL_ACCESS_TOKEN");
+  if (key) return key.source === "auth" ? "Personal access token saved" : "QODER_PERSONAL_ACCESS_TOKEN in env";
+  const dir = process.env.QODER_CONFIG_DIR || path.join(os.homedir(), ".qoder");
+  const authDir = path.join(dir, ".auth");
+  try {
+    if (fs.existsSync(authDir) && fs.readdirSync(authDir).some((name) => !name.startsWith(".credential-transaction") && name !== "machine_id")) return "Signed in";
+  } catch {}
+  if (fs.existsSync(dir)) return "CLI ready (run `qodercli login` to sign in)";
+  return "Installed (run `qodercli login` to sign in)";
+}
+
 function checkAntigravityAuth() {
   const key = resolveAgentApiKey("antigravity", "GEMINI_API_KEY") || resolveAgentApiKey("antigravity", "GOOGLE_API_KEY");
   if (key) return key.source === "auth" ? "API key saved" : "API key in env";
@@ -327,6 +339,24 @@ const SPECS = [
     docsUrl: "https://github.com/QwenLM/qwen-code",
     category: "acp",
     authFn: checkGenericAuth("qwen", "DASHSCOPE_API_KEY", path.join(os.homedir(), ".qwen")),
+  },
+  {
+    id: "qoder",
+    name: "Qoder CLI",
+    driver: "acp",
+    protocol: "acp",
+    binary: "qodercli",
+    fallbackBinaries: ["qoder"],
+    description: "Qoder CLI coding agent (`qodercli --acp`, or `qoder --acp`).",
+    models: defaultModelEntry("qoder", "Qoder CLI"),
+    supportedRuntimeModes: ["approval-required", "auto-accept-edits", "full-access"],
+    supportsResume: true,
+    envVar: "QODER_PERSONAL_ACCESS_TOKEN",
+    installCommand: "curl -fsSL https://qoder.com/install | bash",
+    installCommandWindows: "irm https://qoder.com/install.ps1 | iex",
+    docsUrl: "https://docs.qoder.com/cli/acp",
+    category: "acp",
+    authFn: checkQoderAuth,
   },
   {
     id: "dsh",

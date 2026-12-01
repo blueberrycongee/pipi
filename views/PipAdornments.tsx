@@ -1,7 +1,7 @@
 import { context, Image, Text, untracked, View } from "nsh";
 import type { ViewRef } from "nsh";
 import type { ReplyPart } from "../lib/doc-wire";
-import { tr } from "../lib/i18n";
+import { tr, tf } from "../lib/i18n";
 import { Pip } from "../mascot/Pip";
 import { conversationKey } from "../store/app";
 import { IconButton } from "../ui/Button";
@@ -140,7 +140,7 @@ export function PipQuotePreview(props: { reply: ReplyPart; side: "left" | "right
     const text = props.reply.excerpt.trim();
     if (text) return text;
     const images = props.reply.images ?? 0;
-    return images > 0 ? (images === 1 ? tr("[Image]", "[图片]") : tr(`[${images} images]`, `[${images} 张图片]`)) : "";
+    return images > 0 ? (images === 1 ? tr("[Image]", "[图片]") : tf("[{images} images]", "[{images} 张图片]", {"images": images})) : "";
   };
   return (
     <View

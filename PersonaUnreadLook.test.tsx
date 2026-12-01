@@ -1,7 +1,7 @@
 import { expect, open, test } from "nsh/test";
 
 // macOS visual acceptance for numeric unread badges on personal-agent rows:
-// single-digit/multi-digit capsules, the single-persona hover `+`, light/dark contrast.
+// single-digit/multi-digit capsules, their trailing-axis alignment and hover action swap, light/dark contrast.
 //
 //   nsh test PersonaUnreadLook.test.tsx --target macos
 
@@ -57,14 +57,21 @@ for (const colorScheme of ["light", "dark"] as const) {
     await app.screenshot(`.nsh/shots/persona-unread-multi-${colorScheme}.png`);
   }, 120000);
 
-  test(`single personal agent unread capsule clears the hover plus ${colorScheme}`, async () => {
+  test(`single personal agent unread capsule holds the trailing axis through the action swap ${colorScheme}`, async () => {
     const app = await launch(colorScheme, [personaSeed("s_pip", "default", "Pip", 12)]);
     await app.waitFor("id:sidebar-pip-unread >> text:12");
-    await app.hover("id:sidebar-pip");
-    await app.wait(220);
     const badge = app.layout("id:sidebar-pip-unread")!;
     const plus = app.layout("id:sidebar-persona-add")!;
-    expect(badge.x + badge.width).toBeLessThanOrEqual(plus.x + 0.5);
+    const axis = plus.x + plus.width;
+    expect(Math.abs(badge.x + badge.width - axis)).toBeLessThanOrEqual(1);
+    await app.screenshot(`.nsh/shots/persona-unread-axis-${colorScheme}.png`);
+
+    await app.hover("id:sidebar-pip");
+    await app.wait(220);
+    const actions = app.layout("id:sidebar-pip-actions")!;
+    expect(Math.abs(actions.x + actions.width - axis)).toBeLessThanOrEqual(1);
+    expect(app.viewStyle("id:sidebar-pip-unread")?.effectiveOpacity).toBe(0);
+    expect(app.viewStyle("id:sidebar-pip-actions")?.effectiveOpacity).toBe(1);
     await app.screenshot(`.nsh/shots/persona-unread-hover-${colorScheme}.png`);
   }, 120000);
 }

@@ -7,6 +7,7 @@ import * as fs from "fs/promises";
 import zlib from "zlib";
 import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
+import wideVideoUrl from "./dev/media-fixture-wide.mp4";
 
 let drawn = true;
 async function shot(app: App, name: string) {
@@ -289,6 +290,42 @@ test("inline media renders Markdown galleries, audio/PDF cards, remote link safe
     await fs.unlink(bannerTmp).catch(() => undefined);
     await fs.unlink(wavPath).catch(() => undefined);
     await fs.unlink(pdfPath).catch(() => undefined);
+    await fs.rmdir(tmpDir).catch(() => undefined);
+  }
+}, 120000);
+
+test("inline video reserves the unified widescreen frame in a main pane", async () => {
+  const tmpDir = `/tmp/pipi-media-video-${Date.now()}`;
+  await fs.mkdir(tmpDir, { recursive: true });
+  const videoPath = `${tmpDir}/wide-cut.mp4`;
+  await fs.writeFile(videoPath, new Uint8Array(await (await fetch(wideVideoUrl)).arrayBuffer()));
+
+  try {
+    const app = await open("./Harness.tsx", {
+      width: 1120,
+      height: 820,
+      platform: "macos",
+      locale: "en-US",
+      colorScheme: "dark",
+      storage: {
+        "harness.scenario": "welcome",
+        "harness.reply": `Here is the final cut: [wide-cut.mp4](${videoPath})`,
+      },
+    });
+    await app.waitFor("text:What are we building?");
+    await app.type("label:Message", "show the video");
+    await app.submit("label:Message");
+    await app.waitFor("id:media-video-card", { timeout: 10_000 });
+    await app.wait(100);
+
+    const card = app.layout("id:media-video-card")!;
+    const frame = app.layout("id:media-video-frame")!;
+    expect(card.width).toBe(520);
+    expect(frame.height).toBe(293);
+    expect(frame.height / frame.width).toBeGreaterThan(0.54);
+    expect(frame.height / frame.width).toBeLessThan(0.59);
+  } finally {
+    await fs.unlink(videoPath).catch(() => undefined);
     await fs.rmdir(tmpDir).catch(() => undefined);
   }
 }, 120000);

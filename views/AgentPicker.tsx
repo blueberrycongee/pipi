@@ -2,7 +2,7 @@ import { computed, Scroll, signal, Text, View } from "nsh";
 import { Button as BaseButton, Input, Popover } from "nsh/base";
 import { runtimeModeRank } from "../agents/catalog";
 import type { RuntimeMode, WorkspaceIsolation } from "../agents/types";
-import { formatAgentMeta, runtimeModeIcon, runtimeModeText, tr } from "../lib/i18n";
+import { formatAgentMeta, runtimeModeIcon, runtimeModeText, tr, tf } from "../lib/i18n";
 import {
   activeAgent,
   activeAgentId,
@@ -231,7 +231,7 @@ export function CompareDialog() {
             <View class="pointer-events-none absolute left-3 right-3 top-3">
               <Text class={`${uiType("base")} text-subtle`}>
                 {composerDraft().trim()
-                  ? tr(`Using composer draft: "${composerDraft().trim().slice(0, 56)}…"`, `将使用输入框草稿：「${composerDraft().trim().slice(0, 48)}…」`)
+                  ? tf("Using composer draft: \"{trim}…\"", "将使用输入框草稿：「{trim}…」", {"trim": composerDraft().trim().slice(0, 56)})
                   : tr("Describe the task, files, and goal…", "描述要交给智能体执行的任务、目标与约束…")}
               </Text>
             </View>

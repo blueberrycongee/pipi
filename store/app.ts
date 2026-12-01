@@ -13,7 +13,7 @@ import type {
 } from "../agents/types";
 import { BurstCoalescer, joinBurstTexts } from "../lib/burst-coalesce";
 import { basename, tildePath } from "../lib/format";
-import { activeLanguage, tr } from "../lib/i18n";
+import { activeLanguage, tr, tf, tp } from "../lib/i18n";
 import { composeDocMessage, composeReplyMessage, titleWords, type ReplyPart } from "../lib/doc-wire";
 import { classifyMediaKind, composeFileMessage, isMarkdownPath, mimeTypeForPath, type FileAttachment } from "../lib/media";
 import { formAnswerText } from "../lib/form-answers";
@@ -1985,7 +1985,7 @@ const STARTUP_RPC_TIMEOUT_MS = 20_000;
 function withStartupTimeout<T>(promise: Promise<T>, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
-      reject(new Error(tr(`Timed out waiting for ${label}`, `等待 ${label} 响应超时`)));
+      reject(new Error(tf("Timed out waiting for {label}", "等待 {label} 响应超时", {"label": label})));
     }, STARTUP_RPC_TIMEOUT_MS);
     promise.then(
       (value) => {
@@ -2162,11 +2162,11 @@ export function upsertDaemonSession(session: DaemonSession) {
   if (quietSessions.delete(session.id)) return;
   const title = daemonSessionTitle(session);
   if (session.status === "idle" && wasLive && session.unread) {
-    toast("success", tr(`${title} finished in the background.`, `${title} 已在后台完成。`));
+    toast("success", tf("{title} finished in the background.", "{title} 已在后台完成。", {"title": title}));
   } else if (session.status === "failed" && wasLive) {
-    toast("warning", tr(`${title} stopped in the background.`, `${title} 已在后台停止。`));
+    toast("warning", tf("{title} stopped in the background.", "{title} 已在后台停止。", {"title": title}));
   } else if (session.status === "blocked" && prev.status !== "blocked") {
-    toast("info", tr(`${title} is waiting for you.`, `${title} 正在等待你的确认。`));
+    toast("info", tf("{title} is waiting for you.", "{title} 正在等待你的确认。", {"title": title}));
   }
 }
 
@@ -2476,7 +2476,7 @@ export async function ensurePersonalAgent(
         return heldRemotely.id;
       }
       const label = options?.name?.trim() || (personaId === "default" ? "Pip" : tr("the Super Agent", "Super Agent"));
-      toast("warning", `${tr(`${label} could not start`, `${label} 启动失败`)}: ${message(error)}`);
+      toast("warning", `${tf("{label} could not start", "{label} 启动失败", {"label": label})}: ${message(error)}`);
       return undefined;
     }
   })();
@@ -2598,7 +2598,7 @@ export async function deletePersonalAgent(sessionId: string): Promise<boolean> {
   for (const cleanup of personalAgentCleanups) cleanup({ sessionId, personaId, ...(persona.file ? { file: persona.file } : {}) });
   if (personaOrder().includes(personaId)) setPersonaOrder(personaOrder().filter((id) => id !== personaId));
   removeDaemonSessionLocal(sessionId);
-  toast("success", tr(`“${daemonSessionTitle(persona)}” deleted.`, `「${daemonSessionTitle(persona)}」已删除。`));
+  toast("success", tf("“{persona}” deleted.", "「{persona}」已删除。", {"persona": daemonSessionTitle(persona)}));
   return true;
 }
 
@@ -3019,7 +3019,7 @@ async function launch(
     // A process that ended while starting has said why already (`routeExit`): once is enough.
     if (phase().name === "failed") return;
     const agentTitle = spec?.name ?? "Pi";
-    const title = error instanceof SidecarError ? error.message : tr(`${agentTitle} could not start`, `${agentTitle} 无法启动`);
+    const title = error instanceof SidecarError ? error.message : tf("{agentTitle} could not start", "{agentTitle} 无法启动", {"agentTitle": agentTitle});
     const detail = error instanceof SidecarError ? error.hint : message(error);
     phase.set({ name: "failed", title, detail });
     toast("error", detail ? `${title} — ${detail}` : title);
@@ -3205,7 +3205,7 @@ function revive(agentLabel: string, cutShort: boolean, lost: Extract<Phase, { na
       if (cutShort) {
         toast(
           "warning",
-          tr(`${agentLabel} stopped mid-run and was restarted. The run was cut short.`, `${agentLabel} 在运行中途退出，已自动重启。本次运行被中断。`),
+          tf("{agentLabel} stopped mid-run and was restarted. The run was cut short.", "{agentLabel} 在运行中途退出，已自动重启。本次运行被中断。", {"agentLabel": agentLabel}),
         );
       }
       await Promise.all([refreshModels(), refreshCommands(), refreshLevels(), refreshStats()]);
@@ -3292,7 +3292,7 @@ export async function switchAgentHarness(nextAgentId: string, explicitChoice?: {
   const target = agents().find((a) => a.id === nextAgentId);
   if (!target) return;
   if (!target.available) {
-    toast("warning", tr(`${target.name} is not installed yet. Configure it in Settings → Agents.`, `${target.name} 尚未安装，请在「设置 → 智能体」中查看配置。`));
+    toast("warning", tf("{name} is not installed yet. Configure it in Settings → Agents.", "{name} 尚未安装，请在「设置 → 智能体」中查看配置。", {"name": target.name}));
     showSettings("agents");
     return;
   }
@@ -3322,7 +3322,7 @@ export async function switchAgentHarness(nextAgentId: string, explicitChoice?: {
       pendingHandoff.set(replacement.handoff);
       await start(session.cwd, undefined, nextAgentId, previousRows.length ? {
         previousRows,
-        handoffTitle: tr(`Switched agent from ${previousName} to ${target.name}`, `已从 ${previousName} 切换至 ${target.name}`),
+        handoffTitle: tf("Switched agent from {previousName} to {name}", "已从 {previousName} 切换至 {name}", {"previousName": previousName, "name": target.name}),
         handoffDetail: "",
       } : undefined, session.id);
       focusComposer();
@@ -3341,7 +3341,7 @@ export async function switchAgentHarness(nextAgentId: string, explicitChoice?: {
     pendingHandoff.set(handoff.formattedContext ? { fromAgent: prevName, toAgent: target.name, context: handoff.formattedContext } : undefined);
     preserve = {
       previousRows: currentRows,
-      handoffTitle: tr(`Switched agent from ${prevName} to ${target.name}`, `已从 ${prevName} 切换至 ${target.name}`),
+      handoffTitle: tf("Switched agent from {prevName} to {name}", "已从 {prevName} 切换至 {name}", {"prevName": prevName, "name": target.name}),
       handoffDetail: "",
     };
   } else {
@@ -3481,7 +3481,7 @@ export async function createAndOpenWorktree(label = "session") {
   if (!createFn) return void toast("warning", tr("Worktrees are not available here.", "当前环境不支持 Git 工作树。"));
   const wt = await attempt(tr("Could not create worktree", "无法创建 Git 工作树"), () => createFn(workspace(), label));
   if (!wt) return;
-  toast("success", tr(`Switched to isolated worktree ${wt.branch}`, `已切换至独立工作树分支 ${wt.branch}`));
+  toast("success", tf("Switched to isolated worktree {branch}", "已切换至独立工作树分支 {branch}", {"branch": wt.branch}));
   await openWorkspace(wt.path);
 }
 
@@ -3549,7 +3549,7 @@ export async function launchCompareSessions(options: {
 
   await Promise.all(
     options.agentIds.map((agentId) =>
-      attempt(tr(`Failed on ${agentId}`, `${agentId} 启动失败`), async () => {
+      attempt(tf("Failed on {agentId}", "{agentId} 启动失败", {"agentId": agentId}), async () => {
         const spec = agents().find((a) => a.id === agentId);
         await daemon.startSession({
           title: `${spec?.name ?? agentId} · ${promptText.slice(0, 40)}`,
@@ -3570,7 +3570,7 @@ export async function launchCompareSessions(options: {
 export async function saveCustomAgent(config: CustomAgentConfig) {
   addCustomAgentPref(config);
   await refreshAgents();
-  toast("success", tr(`Added custom agent "${config.name}".`, `已添加自定义智能体「${config.name}」。`));
+  toast("success", tf("Added custom agent \"{name}\".", "已添加自定义智能体「{name}」。", {"name": config.name}));
 }
 
 export async function deleteCustomAgent(agentId: string) {
@@ -3614,7 +3614,7 @@ export async function saveAgentApiKey(agentId: string, key: string) {
     await restartPi();
   }
   const label = agents().find((a) => a.id === agentId)?.name ?? agentId;
-  toast("success", tr(`Saved API key for ${label}.`, `已保存 ${label} 的 API 密钥。`));
+  toast("success", tf("Saved API key for {label}.", "已保存 {label} 的 API 密钥。", {"label": label}));
   return true;
 }
 
@@ -4277,16 +4277,16 @@ function routeExit(source: PiClient | undefined, exit: Exit, stderr: string, age
     return;
   }
   const how = exit.signal
-    ? tr(`signal ${exit.signal}`, `信号 ${exit.signal}`)
-    : tr(`code ${exit.code ?? "unknown"}`, `退出码 ${exit.code ?? "未知"}`);
+    ? tf("signal {signal}", "信号 {signal}", {"signal": exit.signal})
+    : tf("code {unknown}", "退出码 {unknown}", {"unknown": exit.code ?? "unknown"});
   const starting = phase().name === "starting";
   const title = starting
-    ? tr(`${agentLabel} could not start`, `${agentLabel} 无法启动`)
-    : tr(`${agentLabel} stopped unexpectedly`, `${agentLabel} 意外退出`);
+    ? tf("{agentLabel} could not start", "{agentLabel} 无法启动", {"agentLabel": agentLabel})
+    : tf("{agentLabel} stopped unexpectedly", "{agentLabel} 意外退出", {"agentLabel": agentLabel});
   const lost = {
     name: "failed" as const,
     title,
-    detail: stderr || exit.error || tr(`The process exited with ${how}.`, `进程已退出（${how}）。`),
+    detail: stderr || exit.error || tf("The process exited with {how}.", "进程已退出（{how}）。", {"how": how}),
   };
   const now = Date.now();
   lostAt = [...lostAt.filter((at) => now - at < REVIVE_WINDOW_MS), now];
@@ -4981,7 +4981,7 @@ async function dispatchPrompt(
     const label = activeAgent().name;
     await revive(label, false, {
       name: "failed",
-      title: tr(`${label} could not start`, `${label} 无法启动`),
+      title: tf("{label} could not start", "{label} 无法启动", {"label": label}),
       detail: tr("The agent process is not running.", "智能体进程未在运行。"),
     });
     activeClient = client;
@@ -5894,7 +5894,7 @@ export async function archiveSession(path: string, cwd = workspace(), options?: 
     }
     if (openId) quietKill(openId);
   }
-  toast("info", tr(`“${title}” archived.`, `「${title}」已归档。`), {
+  toast("info", tf("“{title}” archived.", "「{title}」已归档。", {"title": title}), {
     icon: "archive",
     action: {
       label: tr("View archive", "查看归档"),
@@ -5957,7 +5957,7 @@ export async function archiveDaemonSession(sessionId: string, options?: { force?
   if (wasOpen) {
     await start(cwd, undefined, currentAgentId());
   }
-  toast("info", tr(`“${title}” archived.`, `「${title}」已归档。`), { icon: "archive" });
+  toast("info", tf("“{title}” archived.", "「{title}」已归档。", {"title": title}), { icon: "archive" });
 }
 
 /** Permanently deletes a daemon session (and its transcript file when present). */
@@ -6032,9 +6032,9 @@ export async function deleteAllArchivedSessions() {
   for (const cwd of affectedCwds) void refreshSessions(cwd);
   void refreshUsageStats();
   if (failed > 0) {
-    toast("warning", tr(`Deleted ${deleted} archived sessions; ${failed} could not be deleted.`, `已删除 ${deleted} 个归档会话，${failed} 个未能删除。`));
+    toast("warning", tf("Deleted {deleted} archived sessions; {failed} could not be deleted.", "已删除 {deleted} 个归档会话，{failed} 个未能删除。", {"deleted": deleted, "failed": failed}));
   } else if (deleted > 0) {
-    toast("info", tr(`Deleted ${deleted} archived session${deleted === 1 ? "" : "s"}.`, `已删除 ${deleted} 个归档会话。`));
+    toast("info", tp(deleted, "Deleted {count} archived session.", "Deleted {count} archived sessions.", "已删除 {count} 个归档会话。"));
   }
 }
 
@@ -6086,7 +6086,7 @@ export async function compactNow(instructions?: string) {
 
 export async function exportHtml() {
   const result = await attempt(tr("Export failed", "导出失败"), () => request("export_html"));
-  if (result) toast("success", tr(`Exported to ${result.path}`, `已导出至 ${result.path}`));
+  if (result) toast("success", tf("Exported to {path}", "已导出至 {path}", {"path": result.path}));
 }
 
 export async function copyLastReply() {
@@ -6202,7 +6202,7 @@ export async function saveProviderKey(provider: string, key: string) {
     connected ? "success" : "warning",
     connected
       ? tr("Key saved. The provider's models are ready.", "密钥已保存，该服务商的模型已就绪。")
-      : tr(`Key saved, but ${activeAgent().name} lists no models for this provider yet.`, `密钥已保存，但 ${activeAgent().name} 尚未列出该服务商的模型。`),
+      : tf("Key saved, but {name} lists no models for this provider yet.", "密钥已保存，但 {name} 尚未列出该服务商的模型。", {"name": activeAgent().name}),
   );
   return true;
 }

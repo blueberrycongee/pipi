@@ -4,7 +4,7 @@ import { AlertDialog, Button as BaseButton, Popover, Tab, Tabs } from "nsh/base"
 import type { AcpDistribution, AgentHarnessStatus, RuntimeMode } from "../agents/types";
 import manifest from "../nsh.json";
 import { basename, compactPath, money, relativeTime, tildePath } from "../lib/format";
-import { activeLanguage, formatAgentMeta, queueModeLabel, runtimeModeText, tr } from "../lib/i18n";
+import { activeLanguage, formatAgentMeta, getLangMeta, queueModeLabel, runtimeModeText, SUPPORTED_LANGUAGES, tr, tf, tp } from "../lib/i18n";
 import {
   AVAILABLE_WALLPAPER_EFFECTS,
   DYNAMIC_WALLPAPER_ENABLED,
@@ -254,7 +254,7 @@ function ProviderRow(props: { provider: ProviderInfo; agentName: string; live: b
         <View class="min-w-0 flex-1 gap-0.5">
           <Text class={`truncate ${uiType("base")} text-foreground`}>{props.provider.name}</Text>
           <Text class={`truncate ${uiType("xs")} text-subtle`}>
-            {link().connected ? (props.live ? `${link().via} · ${tr(`${count()} ${count() === 1 ? "model" : "models"}`, `${count()} 个模型`)}` : link().via) : link().via || props.provider.env}
+            {link().connected ? (props.live ? `${link().via} · ${tp(count(), "{count} model", "{count} models", "{count} 个模型")}` : link().via) : link().via || props.provider.env}
           </Text>
         </View>
         <Presence show={!props.editing} class="shrink-0 flex-row items-center gap-1.5">
@@ -273,8 +273,8 @@ function ProviderRow(props: { provider: ProviderInfo; agentName: string; live: b
               value={key()}
               onChange={(value) => key.set(value)}
               onSubmit={() => void save()}
-              placeholder={tr(`Paste your ${props.provider.name} API key`, `粘贴你的 ${props.provider.name} API 密钥`)}
-              label={tr(`${props.provider.name} API key`, `${props.provider.name} API 密钥`)}
+              placeholder={tf("Paste your {name} API key", "粘贴你的 {name} API 密钥", {"name": props.provider.name})}
+              label={tf("{name} API key", "{name} API 密钥", {"name": props.provider.name})}
               masked
               mono
               autoFocus
@@ -286,8 +286,8 @@ function ProviderRow(props: { provider: ProviderInfo; agentName: string; live: b
           <View class="flex-row items-center gap-3">
             <Text class={`min-w-0 flex-1 ${uiType("xs")} text-subtle`}>
               {props.live
-                ? tr(`Stored in ${store()}. ${props.agentName} restarts to load the new key.`, `保存在 ${store()}，保存后 ${props.agentName} 将重启加载。`)
-                : tr(`Stored in ${store()}. ${props.agentName} loads it the next time it starts.`, `保存在 ${store()}，${props.agentName} 下次启动时加载。`)}
+                ? tf("Stored in {store}. {agentName} restarts to load the new key.", "保存在 {store}，保存后 {agentName} 将重启加载。", {"store": store(), "agentName": props.agentName})
+                : tf("Stored in {store}. {agentName} loads it the next time it starts.", "保存在 {store}，{agentName} 下次启动时加载。", {"store": store(), "agentName": props.agentName})}
             </Text>
             <If when={props.provider.keysUrl}>
               {(url) => (
@@ -328,7 +328,7 @@ function AgentProvidersPage(props: { agent: AgentHarnessStatus }) {
   return (
     <Page
       title={name()}
-      lead={tr(`The model providers ${name()} can call, and how its runs behave.`, `${name()} 可调用的模型服务商，以及它的运行方式。`)}
+      lead={tf("The model providers {name} can call, and how its runs behave.", "{name} 可调用的模型服务商，以及它的运行方式。", {"name": name()})}
       back={{ label: tr("Agents", "智能体"), onPress: () => showSettings("agents") }}
     >
       <SettingGroup title={tr("Providers", "服务商")}>
@@ -349,7 +349,7 @@ function AgentProvidersPage(props: { agent: AgentHarnessStatus }) {
           description={tr("Sign in to Claude or ChatGPT plans in a terminal: run pi, then /login. Restart afterwards.", "在终端运行 pi 并输入 /login 登录订阅账号，完成后在此重启。")}
         >
           <If when={live()}>
-            <Button label={tr(`Restart ${name()}`, `重启 ${name()}`)} icon="refresh" onPress={() => void restartPi()} />
+            <Button label={tf("Restart {name}", "重启 {name}", {"name": name()})} icon="refresh" onPress={() => void restartPi()} />
           </If>
         </SettingRow>
         <Rule />
@@ -364,10 +364,10 @@ function AgentProvidersPage(props: { agent: AgentHarnessStatus }) {
         <SettingGroup title={tr("While working", "运行期间")}>
           <SettingRow
             title={tr("Run behavior", "运行方式")}
-            description={tr(`Steering, follow-ups, compaction and retry are set on a running ${name()} session.`, `引导、追问、自动压缩与重试需在 ${name()} 会话运行时设置。`)}
+            description={tf("Steering, follow-ups, compaction and retry are set on a running {name} session.", "引导、追问、自动压缩与重试需在 {name} 会话运行时设置。", {"name": name()})}
           >
             <If when={props.agent.available}>
-              <Button label={tr(`Switch to ${name()}`, `切换到 ${name()}`)} onPress={() => void switchAgentHarness(props.agent.id)} />
+              <Button label={tf("Switch to {name}", "切换到 {name}", {"name": name()})} onPress={() => void switchAgentHarness(props.agent.id)} />
             </If>
           </SettingRow>
         </SettingGroup>
@@ -493,7 +493,7 @@ function AgentHarnessRow(props: { agent: AgentHarnessStatus; editing: boolean; o
           </If>
           <IconButton
             icon="sliders"
-            label={tr(`Configure ${props.agent.name}`, `配置 ${props.agent.name}`)}
+            label={tf("Configure {name}", "配置 {name}", {"name": props.agent.name})}
             onPress={() => {
               binPath.set(override()?.binaryPath ?? "");
               extraFlags.set((override()?.extraArgs ?? []).join(" "));
@@ -503,7 +503,7 @@ function AgentHarnessRow(props: { agent: AgentHarnessStatus; editing: boolean; o
           />
           <If when={props.agent.id !== "pi" && !props.agent.isCustom}>
             <Switch
-              label={tr(`Show ${props.agent.name} in picker`, `在选择器中启用 ${props.agent.name}`)}
+              label={tf("Show {name} in picker", "在选择器中启用 {name}", {"name": props.agent.name})}
               checked={enabled()}
               onChange={(on) => void updateAgentOverride(props.agent.id, { enabled: on })}
             />
@@ -534,8 +534,8 @@ function AgentHarnessRow(props: { agent: AgentHarnessStatus; editing: boolean; o
                     onSubmit={() => void submitKey()}
                     placeholder={
                       storedKeySaved()
-                        ? tr(`Replace saved ${envName()} key`, `替换已保存的 ${envName()} 密钥`)
-                        : tr(`Paste ${envName()} (stored in auth.json)`, `粘贴 ${envName()}（加密保存在 auth.json）`)
+                        ? tf("Replace saved {envName} key", "替换已保存的 {envName} 密钥", {"envName": envName()})
+                        : tf("Paste {envName} (stored in auth.json)", "粘贴 {envName}（加密保存在 auth.json）", {"envName": envName()})
                     }
                     label={`${props.agent.name} API key (${envName()})`}
                     masked
@@ -561,7 +561,7 @@ function AgentHarnessRow(props: { agent: AgentHarnessStatus; editing: boolean; o
               value={binPath()}
               onChange={(v) => binPath.set(v)}
               placeholder={tr("Custom binary path (empty for auto-detect)", "自定义可执行路径（留空则自动探测）")}
-              label={tr(`${props.agent.name} binary path`, `${props.agent.name} 可执行路径`)}
+              label={tf("{name} binary path", "{name} 可执行路径", {"name": props.agent.name})}
               mono
             />
           </If>
@@ -687,8 +687,8 @@ function AgentsPage(props: { focus?: string }) {
             label={tr("Filter agents", "筛选智能体")}
             value={filter()}
             options={[
-              { value: "all" as const, label: tr(`All (${availableAgents().length})`, `全部 (${availableAgents().length})`) },
-              { value: "ready" as const, label: tr(`Ready (${readyCount()})`, `已就绪 (${readyCount()})`) },
+              { value: "all" as const, label: tf("All ({availableAgents})", "全部 ({availableAgents})", {"availableAgents": availableAgents().length}) },
+              { value: "ready" as const, label: tf("Ready ({readyCount})", "已就绪 ({readyCount})", {"readyCount": readyCount()}) },
               { value: "acp" as const, label: "ACP" },
             ]}
             onChange={(v) => filter.set(v)}
@@ -798,7 +798,7 @@ function SessionsPage() {
     try {
       const path = await installPipiCli();
       cliInstalled.set(path);
-      toast("success", tr(`pipi installed to ${path}`, `pipi 已安装到 ${path}`));
+      toast("success", tf("pipi installed to {path}", "pipi 已安装到 {path}", {"path": path}));
     } catch {
       toast("error", tr("Could not install the pipi command", "pipi 命令安装失败"));
     } finally {
@@ -925,7 +925,7 @@ function SessionsPage() {
           title={tr("Command line tool", "命令行工具")}
           description={
             cliInstalled()
-              ? tr(`Installed at ${cliInstalled()}`, `已安装到 ${cliInstalled()}`)
+              ? tf("Installed at {cliInstalled}", "已安装到 {cliInstalled}", {"cliInstalled": cliInstalled() ?? ""})
               : tr("Install the `pipi` command — drive sessions from scripts and other agents.", "安装 `pipi` 命令——从脚本和其他智能体驱动会话。")
           }
         >
@@ -953,7 +953,6 @@ function SessionsPage() {
 
 const QUEUE_MODE_VALUES: readonly QueueMode[] = ["one-at-a-time", "all"];
 const APPEARANCE_VALUES: readonly Appearance[] = ["system", "light", "dark"];
-const LANGUAGE_VALUES: readonly Language[] = ["system", "en", "zh"];
 
 function appearanceLabel(value: Appearance) {
   switch (value) {
@@ -967,14 +966,66 @@ function appearanceLabel(value: Appearance) {
 }
 
 function languageOptionLabel(value: Language) {
-  switch (value) {
-    case "system":
-      return tr("System", "跟随系统");
-    case "en":
-      return "English";
-    case "zh":
-      return "中文";
-  }
+  if (value === "system") return tr("System", "跟随系统");
+  return getLangMeta(value).nativeName;
+}
+
+/** The language picker: a compact native popup because nine choices no longer fit a segmented control. */
+function LanguageSelect() {
+  const open = signal(false);
+  const currentLabel = () =>
+    language() === "system"
+      ? tf("System ({lang})", "跟随系统（{lang}）", { lang: getLangMeta(activeLanguage()).nativeName })
+      : getLangMeta(language() as Exclude<Language, "system">).nativeName;
+  const row = (id: Language, label: () => string, detail?: () => string) => {
+    const selected = () => language() === id;
+    return (
+      <BaseButton
+        testID={`settings-language-${id}`}
+        role="radio"
+        selected={selected()}
+        onPress={() => {
+          setLanguage(id);
+          open.set(false);
+        }}
+        class={`${uiMinHeight(34)} flex-row items-center gap-2 rounded-md corner-squircle px-2 py-1 ${PRESS} hover:bg-accent focus:bg-accent active:bg-accent`}
+      >
+        <View class="min-w-0 flex-1 flex-row items-baseline gap-2">
+          <Text class={`shrink truncate ${uiType("base")} ${selected() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{label()}</Text>
+          {detail ? <Text class={`min-w-0 flex-1 truncate ${uiType("xs")} text-subtle`}>{detail()}</Text> : null}
+        </View>
+        <View class="w-4 shrink-0 items-center">{selected() ? <Icon name="check" size={14} tone="brand-text" /> : null}</View>
+      </BaseButton>
+    );
+  };
+  return (
+    <Popover
+      open={open()}
+      onOpenChange={(event) => open.set(event.open)}
+      placement="bottom"
+      align="end"
+      offset={6}
+      margin={12}
+      popupClass={`w-64 p-1 ${POPUP}`}
+      popupStyle={popupStyle("bottom", "end")}
+      popupStartingStyle={popupHiddenStyle("bottom", "end")}
+      popupEndingStyle={popupLeavingStyle("bottom", "end")}
+      trigger={
+        <BaseButton
+          testID="settings-language-trigger"
+          class={`${uiHeight(30)} max-w-64 flex-row items-center gap-1.5 rounded-md corner-squircle border-[0.5px] border-hairline bg-input px-2.5 ${PRESS} ${FOCUS_RING} hover:border-hairline-hover`}
+        >
+          <Text class={`shrink truncate ${uiType("sm")} text-foreground`}>{currentLabel()}</Text>
+          <Icon name="chevronDown" size={12} tone="muted-foreground" />
+        </BaseButton>
+      }
+    >
+      <Scroll class="max-h-80" testID="settings-language-menu">
+        {row("system", () => tr("System", "跟随系统"), () => tf("Auto · {lang}", "自动 · {lang}", { lang: getLangMeta(activeLanguage()).nativeName }))}
+        {SUPPORTED_LANGUAGES.map((item) => row(item.id, () => item.nativeName))}
+      </Scroll>
+    </Popover>
+  );
 }
 
 function wallpaperEffectLabel(effect: WallpaperEffect) {
@@ -1047,10 +1098,10 @@ function FontSizeRow(props: { role: FontRole; title: string; description: string
   return (
     <SettingRow title={props.title} description={props.description}>
       <View class="flex-row items-center rounded-lg corner-squircle bg-card p-0.5">
-        <IconButton icon="minus" size="sm" label={tr(`Decrease ${props.title.toLowerCase()} size`, `减小${props.title}字号`)}
+        <IconButton icon="minus" size="sm" label={tf("Decrease {toLowerCase} size", "减小{toLowerCase}字号", {"toLowerCase": props.title.toLowerCase()})}
           disabled={size() <= limits.min} onPress={() => setFontSize(props.role, size() - 1)} />
         <Text class={`min-w-12 text-center ${uiType("sm")} tabular-nums text-foreground`}>{`${size()} pt`}</Text>
-        <IconButton icon="plus" size="sm" label={tr(`Increase ${props.title.toLowerCase()} size`, `增大${props.title}字号`)}
+        <IconButton icon="plus" size="sm" label={tf("Increase {toLowerCase} size", "增大{toLowerCase}字号", {"toLowerCase": props.title.toLowerCase()})}
           disabled={size() >= limits.max} onPress={() => setFontSize(props.role, size() + 1)} />
       </View>
     </SettingRow>
@@ -1067,7 +1118,7 @@ function General() {
         </SettingRow>
         <Rule />
         <SettingRow title={tr("Language", "语言")}>
-          <Segmented label={tr("Language", "语言")} value={language()} options={LANGUAGE_VALUES.map((value) => ({ value, label: languageOptionLabel(value) }))} onChange={setLanguage} />
+          <LanguageSelect />
         </SettingRow>
       </SettingGroup>
       <SettingGroup title={tr("Font size", "字号")}>
@@ -1198,12 +1249,12 @@ function General() {
             wallpaperFolder()
               ? `${tildePath(wallpaperFolder()!, backend().home())} · ${
                   DYNAMIC_WALLPAPER_ENABLED
-                    ? tr(`${keymap.label("mod+u")} rotates images, videos & Wallpaper Engine folders.`, `按 ${keymap.label("mod+u")} 随机切换图片、视频或 Wallpaper Engine 文件夹。`)
-                    : tr(`${keymap.label("mod+u")} picks a random image from this folder.`, `按 ${keymap.label("mod+u")} 从此文件夹随机切换壁纸。`)
+                    ? tf("{u} rotates images, videos & Wallpaper Engine folders.", "按 {u} 随机切换图片、视频或 Wallpaper Engine 文件夹。", {"u": keymap.label("mod+u")})
+                    : tf("{u} picks a random image from this folder.", "按 {u} 从此文件夹随机切换壁纸。", {"u": keymap.label("mod+u")})
                 }`
               : DYNAMIC_WALLPAPER_ENABLED
-                ? tr(`Choose a folder (or Wallpaper Engine Workshop folder) so ${keymap.label("mod+u")} can rotate wallpapers.`, `选择壁纸或 Wallpaper Engine 创意工坊目录，随时按 ${keymap.label("mod+u")} 随机切换。`)
-                : tr(`Choose a folder so ${keymap.label("mod+u")} can rotate random wallpapers.`, `选择一个壁纸文件夹，随时按 ${keymap.label("mod+u")} 随机切换背景。`)
+                ? tf("Choose a folder (or Wallpaper Engine Workshop folder) so {u} can rotate wallpapers.", "选择壁纸或 Wallpaper Engine 创意工坊目录，随时按 {u} 随机切换。", {"u": keymap.label("mod+u")})
+                : tf("Choose a folder so {u} can rotate random wallpapers.", "选择一个壁纸文件夹，随时按 {u} 随机切换背景。", {"u": keymap.label("mod+u")})
           }
         >
           <View class="flex-row items-center gap-2">
@@ -1415,7 +1466,7 @@ function General() {
 // ── Archive ─────────────────────────────────────────────────────────────────
 
 function autoArchiveLabel(days: AutoArchiveDays) {
-  return days === 0 ? tr("Off", "关闭") : tr(`After ${days} days`, `${days} 天后`);
+  return days === 0 ? tr("Off", "关闭") : tf("After {days} days", "{days} 天后", {"days": days});
 }
 
 function archiveProjectLabel(cwd: string, allCwds: readonly string[]) {
@@ -1470,10 +1521,7 @@ function ArchivePage() {
     const title = sessionDisplayTitle(session, tr("New session", "新会话"));
     const { action } = await AlertDialog.show({
       title: tr("Delete this archived session?", "删除此归档会话？"),
-      description: tr(
-        `“${title}” will be permanently removed from this device. This cannot be undone.`,
-        `「${title}」将从此设备永久删除，此操作无法撤销。`,
-      ),
+      description: tf("“{title}” will be permanently removed from this device. This cannot be undone.", "「{title}」将从此设备永久删除，此操作无法撤销。", {"title": title}),
       actions: [
         { label: tr("Cancel", "取消"), role: "cancel", id: "cancel" },
         { label: tr("Delete", "删除"), role: "destructive", id: "delete" },
@@ -1488,10 +1536,7 @@ function ArchivePage() {
     const count = allItems().length;
     if (count === 0 || deletingAll()) return;
     const { action } = await AlertDialog.show({
-      title: tr(
-        `Delete ${count} archived conversation${count === 1 ? "" : "s"}?`,
-        `删除 ${count} 个归档会话？`,
-      ),
+      title: tp(count, "Delete {count} archived conversation?", "Delete {count} archived conversations?", "删除 {count} 个归档会话？"),
       description: tr(
         "This permanently deletes these conversations and their history across all workspaces, including items hidden by filters. This cannot be undone. Unarchived conversations are kept.",
         "这将永久删除所有工作区中的这些会话及其历史记录，包括被筛选条件隐藏的内容。此操作无法撤销，未归档的会话将被保留。",
@@ -1499,7 +1544,7 @@ function ArchivePage() {
       actions: [
         { label: tr("Cancel", "取消"), role: "cancel", id: "cancel" },
         {
-          label: tr(`Delete ${count} Conversation${count === 1 ? "" : "s"}`, `删除 ${count} 个会话`),
+          label: tp(count, "Delete {count} Conversation", "Delete {count} Conversations", "删除 {count} 个会话"),
           role: "destructive",
           id: "delete",
         },
@@ -1707,7 +1752,7 @@ function ArchivePage() {
                               <IconButton
                                 icon="trash"
                                 size="sm"
-                                label={tr(`Delete ${title()}`, `删除 ${title()}`)}
+                                label={tf("Delete {title}", "删除 {title}", {"title": title()})}
                                 disabled={deletingAll()}
                                 onPress={() => void confirmDeleteOne(entry().session, entry().cwd)}
                               />
@@ -1787,11 +1832,8 @@ function Usage() {
         <View class="gap-6">
           <SettingGroup title={tr("Total", "总计")}>
             <SettingRow
-              title="Tokens"
-              description={tr(
-                `${compactNumber(totals().input)} in · ${compactNumber(totals().output)} out · ${compactNumber(totals().cacheRead + totals().cacheWrite)} cached`,
-                `输入 ${compactNumber(totals().input)} · 输出 ${compactNumber(totals().output)} · 缓存 ${compactNumber(totals().cacheRead + totals().cacheWrite)}`,
-              )}
+              title={tr("Tokens", "Tokens")}
+              description={tf("{input} in · {output} out · {cacheWrite} cached", "输入 {input} · 输出 {output} · 缓存 {cacheWrite}", {"input": compactNumber(totals().input), "output": compactNumber(totals().output), "cacheWrite": compactNumber(totals().cacheRead + totals().cacheWrite)})}
             >
               <Value text={compactNumber(totals().total)} />
             </SettingRow>
@@ -1800,10 +1842,7 @@ function Usage() {
               title={tr("Cost", "费用")}
               description={
                 totals().unpriced > 0
-                  ? tr(
-                      `${compactNumber(totals().unpriced)} tokens came with no cost from their agent and are not in this figure`,
-                      `另有 ${compactNumber(totals().unpriced)} tokens 所属智能体未上报费用，不含在内`,
-                    )
+                  ? tf("{unpriced} tokens came with no cost from their agent and are not in this figure", "另有 {unpriced} tokens 所属智能体未上报费用，不含在内", {"unpriced": compactNumber(totals().unpriced)})
                   : undefined
               }
             >
@@ -1812,10 +1851,7 @@ function Usage() {
             <Rule />
             <SettingRow
               title={tr("Sessions", "会话")}
-              description={tr(
-                `${totals().userMessages + totals().assistantMessages} messages · ${totals().toolCalls} tool calls`,
-                `${totals().userMessages + totals().assistantMessages} 条消息 · ${totals().toolCalls} 次工具调用`,
-              )}
+              description={tf("{assistantMessages} messages · {toolCalls} tool calls", "{assistantMessages} 条消息 · {toolCalls} 次工具调用", {"assistantMessages": totals().userMessages + totals().assistantMessages, "toolCalls": totals().toolCalls})}
             >
               <Value text={String(totals().sessions)} />
             </SettingRow>
@@ -1828,7 +1864,7 @@ function Usage() {
                     <View
                       class={`min-w-0 flex-1 rounded-sm corner-squircle ${day().tokens ? "bg-primary" : "bg-input"}`}
                       style={{ height: day().tokens ? `${Math.max(4, Math.round((day().tokens / maxDay()) * 100))}%` : 3 }}
-                      tooltip={tip(`${day().day} · ${compactNumber(day().tokens)} tokens${day().cost > 0 ? ` · ${money(day().cost)}` : ""}`)}
+                      tooltip={tip(tf("Tokens: {tokens}", "{tokens} tokens", { tokens: compactNumber(day().tokens) }) + (day().cost > 0 ? ` · ${money(day().cost)}` : ""))}
                     />
                   )}
                 </Each>
@@ -1858,7 +1894,7 @@ function Usage() {
                       <AgentLogo id={agent().agentId} size={16} tone="muted-foreground" />
                       <Text class={`${uiType("base")} text-foreground`}>{agentName(agent().agentId)}</Text>
                       <Text class={`shrink truncate ${uiType("sm")} text-muted-foreground`}>
-                        {tr(`${agent().sessions} sessions · ${agent().messages} messages`, `${agent().sessions} 个会话 · ${agent().messages} 条消息`)}
+                        {tf("{sessions} sessions · {messages} messages", "{sessions} 个会话 · {messages} 条消息", {"sessions": agent().sessions, "messages": agent().messages})}
                       </Text>
                     </View>
                     <Value text={figures(agent())} />
@@ -1874,10 +1910,7 @@ function Usage() {
       </If>
       <If when={silent().length > 0}>
         <Text class={`${uiType("sm")} text-subtle`}>
-          {tr(
-            `Not counted: ${silentSessions()} sessions from ${silentNames()}. The agent reported no usage for them, or they were saved before pipi recorded it.`,
-            `未计入：${silentNames()} 的 ${silentSessions()} 个会话。智能体没有为它们上报用量，或保存于 pipi 开始记录用量之前。`,
-          )}
+          {tf("Not counted: {silentSessions} sessions from {silentNames}. The agent reported no usage for them, or they were saved before pipi recorded it.", "未计入：{silentSessions} 的 {silentNames} 个会话。智能体没有为它们上报用量，或保存于 pipi 开始记录用量之前。", {"silentSessions": silentSessions(), "silentNames": silentNames()})}
         </Text>
       </If>
       <If when={data().models.length > 0}>
@@ -1890,7 +1923,7 @@ function Usage() {
                 </If>
                 <SettingRow
                   title={model().model === "default" ? tr("Default model", "默认模型") : model().model || tr("Unattributed", "未归属")}
-                  description={model().provider ? `${sourceName(model().provider)} · ${tr(`${model().messages} calls`, `${model().messages} 次调用`)}` : undefined}
+                  description={model().provider ? `${sourceName(model().provider)} · ${tf("{messages} calls", "{messages} 次调用", {"messages": model().messages})}` : undefined}
                 >
                   <Value text={figures(model())} />
                 </SettingRow>
@@ -2044,11 +2077,11 @@ function updateStatus() {
     case "checking":
       return tr("Checking…", "检查中…");
     case "available":
-      return tr(`Version ${s.update.version} is available`, `发现新版本 ${s.update.version}`);
+      return tf("Version {version} is available", "发现新版本 {version}", {"version": s.update.version});
     case "downloading":
       return tr("Downloading…", "下载中…");
     case "ready":
-      return tr(`Version ${s.update.version} is ready to install`, `版本 ${s.update.version} 已就绪`);
+      return tf("Version {version} is ready to install", "版本 {version} 已就绪", {"version": s.update.version});
     case "installing":
       return tr("Installing…", "安装中…");
     default:
@@ -2075,7 +2108,7 @@ function About() {
         <Pip size={88} />
         <View class="items-center gap-1">
           <Text class={`${uiType("xl")} font-semibold tracking-tight text-foreground`}>pipi</Text>
-          <Text class={`${uiType("sm")} text-muted-foreground`}>{tr(`Version ${manifest.version}`, `版本 ${manifest.version}`)}</Text>
+          <Text class={`${uiType("sm")} text-muted-foreground`}>{tf("Version {version}", "版本 {version}", {"version": manifest.version})}</Text>
         </View>
         <Text class={`max-w-100 text-center ${uiType("sm")} text-muted-foreground`}>
           {tr(
@@ -2109,7 +2142,7 @@ function About() {
 /** The section nav inside the settings panel: the same sections whichever agent is active. */
 function SettingsNav(props: { section: SettingsSection }) {
   return (
-    <View class={`${uiSize() >= 15 ? "w-48" : "w-44"} shrink-0 border-r border-border`}>
+    <View class={`${uiSize() >= 15 ? "w-52" : "w-48"} shrink-0 border-r border-border`}>
       <View class="min-h-0 flex-1 gap-0.5 p-2">
         <Text class={`px-2.5 pb-2 pt-2 ${uiType("xs")} font-medium text-subtle`} role="header">
           {tr("Settings", "设置")}
@@ -2179,7 +2212,7 @@ export function Settings() {
       open={open()}
       onClose={showChat}
       closeLabel={tr("Close settings", "关闭设置")}
-      panelClass="h-full max-h-160 w-full max-w-220 min-h-0 flex-row"
+      panelClass="h-full max-h-160 w-full max-w-228 min-h-0 flex-row"
     >
       <SettingsNav section={section()} />
       <ViewDeck active={activePane()} panes={panes} />

@@ -18,7 +18,7 @@ import {
 } from "nsh/base";
 import { plainMarkdown } from "../lib/doc-wire";
 import { fileNameOfPath, isPathInside, joinPath, parentPathOf, trimTrailingPathSeparators } from "../lib/file-path";
-import { tr } from "../lib/i18n";
+import { tr, tf } from "../lib/i18n";
 import { merge3 } from "../lib/merge3";
 import { currentView, toast } from "./app";
 import { backend, NoPickerError } from "./backend";
@@ -493,7 +493,7 @@ function sayChanged(path: string, state: DocState) {
     state.changedUnseen = false;
     if (!suppressDiskToast?.(path)) {
       const undo = keymap.label("mod+z");
-      toast("info", tr(`This document was updated from its file — ${undo} takes it back`, `文档已随文件的改动更新，${undo} 可撤回`));
+      toast("info", tf("This document was updated from its file — {undo} takes it back", "文档已随文件的改动更新，{undo} 可撤回", {"undo": undo}));
     }
   }
   if (state.pendingUpdate) {

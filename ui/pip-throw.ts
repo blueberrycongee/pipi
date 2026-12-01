@@ -178,57 +178,104 @@ const SMS_ROW_BOTTOM_PAD = 1.5;
 /** A cluster-leading bubble's top padding; used only for the conservative short-content estimate. */
 const SMS_ROW_LEAD_PAD = 14;
 
-const flights = signal<SmsThrowFlight[]>([]);
-const flyingIds = signal<ReadonlySet<string>>(new Set());
-/** True briefly right after a flight launches so the composer placeholder does not collide with the lifting text. */
-const launching = signal(false);
-let launchHideTimer: ReturnType<typeof setTimeout> | undefined;
-/** Rows that launched via Throw + Morph in this conversation so `useSmsBubbleEntrance` skips them. */
-const thrownIds = new Set<string>();
+/** Identity token of one isolated persona surface's Throw + Morph state. */
+export interface SmsThrowSurface {
+  readonly label: string;
+}
+
+/** The primary workspace persona surface. Split panes receive tokens of their own. */
+export const primarySmsThrowSurface: SmsThrowSurface = { label: "primary" };
+
+export function createSmsThrowSurface(label: string): SmsThrowSurface {
+  return { label };
+}
+
+interface SmsThrowSurfaceState {
+  flights: Signal<SmsThrowFlight[]>;
+  flyingIds: Signal<ReadonlySet<string>>;
+  /** True briefly right after a flight launches so the composer placeholder does not collide with the lifting text. */
+  launching: Signal<boolean>;
+  launchHideTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Rows that launched via Throw + Morph in this conversation so `useSmsBubbleEntrance` skips them. */
+  thrownIds: Set<string>;
+  layerRoot: ViewRef | undefined;
+  composerInput: ViewRef | undefined;
+  paneWidth: number;
+  paneHeight: number;
+  cachedOrigin: ThrowRect | undefined;
+  originMeasuring: boolean;
+  originDirty: boolean;
+  bubbleNodes: Map<string, ViewRef>;
+  /** The list's animated scroll offset, registered by this surface — read once per flight, at measure time. */
+  scrollFeed: AnimatedValue | undefined;
+  scrollMetrics: { offset: number; maxOffset: number; contentHeight: number; viewportHeight: number; lastEventAt: number };
+  composerInputMetrics: { frameHeight: number; restHeight: number };
+  pendingSendInputSnapshot: { frameHeight: number; restHeight: number } | undefined;
+  /** This list's current bottom padding (`foot().end`), mirrored by its chat pane. */
+  throwFootEnd: number;
+  /** This persona surface's currently laid-out working-footer slot: 0 at rest, 36 while reserved. */
+  throwWorkingFooterHeight: number;
+  composerShrinkListener: ((shrink: number) => void) | undefined;
+}
+
+function createSmsThrowSurfaceState(): SmsThrowSurfaceState {
+  return {
+    flights: signal<SmsThrowFlight[]>([]),
+    flyingIds: signal<ReadonlySet<string>>(new Set()),
+    launching: signal(false),
+    launchHideTimer: undefined,
+    thrownIds: new Set<string>(),
+    layerRoot: undefined,
+    composerInput: undefined,
+    paneWidth: 760,
+    paneHeight: 560,
+    cachedOrigin: undefined,
+    originMeasuring: false,
+    originDirty: false,
+    bubbleNodes: new Map<string, ViewRef>(),
+    scrollFeed: undefined,
+    scrollMetrics: { offset: 0, maxOffset: 0, contentHeight: 0, viewportHeight: 0, lastEventAt: 0 },
+    composerInputMetrics: { frameHeight: 0, restHeight: 0 },
+    pendingSendInputSnapshot: undefined,
+    throwFootEnd: 0,
+    throwWorkingFooterHeight: 0,
+    composerShrinkListener: undefined,
+  };
+}
+
+/** State lives behind a WeakMap: a closed split pane's token can be collected with its view. */
+const surfaceStates = new WeakMap<SmsThrowSurface, SmsThrowSurfaceState>();
+
+function surfaceState(surface: SmsThrowSurface = primarySmsThrowSurface): SmsThrowSurfaceState {
+  let state = surfaceStates.get(surface);
+  if (!state) {
+    state = createSmsThrowSurfaceState();
+    surfaceStates.set(surface, state);
+  }
+  return state;
+}
+
 const telemetry: ThrowTelemetry[] = [];
 
-let layerRoot: ViewRef | undefined;
-let composerInput: ViewRef | undefined;
-let paneWidth = 760;
-let paneHeight = 560;
-let cachedOrigin: ThrowRect | undefined;
-let originMeasuring = false;
-let originDirty = false;
-
-const bubbleNodes = new Map<string, ViewRef>();
-
-/** The list's animated scroll offset, registered by the chat pane — read once per flight, at measure time. */
-let scrollFeed: AnimatedValue | undefined;
 /** Harness-only artificial slot-measure latency, so regression tests exercise the real 1–2 frame layout race. */
 let measureDelayForHarness = 0;
 
 export function setSmsThrowMeasureDelayForHarness(ms: number) {
   measureDelayForHarness = Math.max(0, Math.min(200, ms));
 }
-/** Latest scroll metrics mirrored from the chat pane's own `onScroll` (no extra bridge traffic). */
-const scrollMetrics = { offset: 0, maxOffset: 0, contentHeight: 0, viewportHeight: 0, lastEventAt: 0 };
 
-/** Composer geometry mirrored while the primary message bar is mounted. */
-const composerInputMetrics = { frameHeight: 0, restHeight: 0 };
-let pendingSendInputSnapshot: { frameHeight: number; restHeight: number } | undefined;
-/** The list's current bottom padding (`foot().end`), mirrored by the chat pane. */
-let throwFootEnd = 0;
-/** The active persona surface's currently laid-out working-footer slot: 0 at rest, 36 while reserved. */
-let throwWorkingFooterHeight = 0;
-let composerShrinkListener: ((shrink: number) => void) | undefined;
+export const activeThrowFlights = (surface?: SmsThrowSurface) => surfaceState(surface).flights();
 
-export const activeThrowFlights = () => flights();
-
-export function isSmsThrowLaunching(): boolean {
-  return launching();
+export function isSmsThrowLaunching(surface?: SmsThrowSurface): boolean {
+  return surfaceState(surface).launching();
 }
 
-export function isSmsBubbleFlying(rowId: string): boolean {
-  return flyingIds().has(rowId);
+export function isSmsBubbleFlying(rowId: string, surface?: SmsThrowSurface): boolean {
+  return surfaceState(surface).flyingIds().has(rowId);
 }
 
-export function wasSmsBubbleThrown(rowId: string): boolean {
-  return thrownIds.has(rowId);
+export function wasSmsBubbleThrown(rowId: string, surface?: SmsThrowSurface): boolean {
+  return surfaceState(surface).thrownIds.has(rowId);
 }
 
 export function smsThrowTelemetry(): readonly ThrowTelemetry[] {
@@ -239,24 +286,25 @@ export function clearSmsThrowTelemetry() {
   telemetry.length = 0;
 }
 
-function smsColumnWidth() {
-  return Math.min(Math.max(200, paneWidth - 48), 720);
+function smsColumnWidth(state: SmsThrowSurfaceState) {
+  return Math.min(Math.max(200, state.paneWidth - 48), 720);
 }
 
 /** The single width basis shared by throw estimation and `UserRow`'s pre-layout fold decision. */
-export function currentSmsBubbleInnerWidth() {
-  return Math.max(40, Math.floor(smsColumnWidth() * 0.72) - 2 * BUBBLE_PAD_X);
+export function currentSmsBubbleInnerWidth(surface?: SmsThrowSurface) {
+  return Math.max(40, Math.floor(smsColumnWidth(surfaceState(surface)) * 0.72) - 2 * BUBBLE_PAD_X);
 }
 
 /** The net upward displacement estimated for one in-flight user bubble, after the composer collapse. */
-export function smsThrowNetDisplacement(rowId: string): number | undefined {
-  return untracked(flights).find((flight) => flight.id === rowId)?.netDisplacement;
+export function smsThrowNetDisplacement(rowId: string, surface?: SmsThrowSurface): number | undefined {
+  return untracked(surfaceState(surface).flights).find((flight) => flight.id === rowId)?.netDisplacement;
 }
 
 /** Mirrors the message bar input's current and resting frame heights. */
-export function noteSmsComposerInputMetrics(frameHeight: number, restHeight: number) {
-  composerInputMetrics.frameHeight = Math.max(0, frameHeight);
-  composerInputMetrics.restHeight = Math.max(0, restHeight);
+export function noteSmsComposerInputMetrics(frameHeight: number, restHeight: number, surface?: SmsThrowSurface) {
+  const state = surfaceState(surface);
+  state.composerInputMetrics.frameHeight = Math.max(0, frameHeight);
+  state.composerInputMetrics.restHeight = Math.max(0, restHeight);
 }
 
 /**
@@ -264,68 +312,74 @@ export function noteSmsComposerInputMetrics(frameHeight: number, restHeight: num
  * draft can resize it. Harnesses and direct `send()` calls fall back to the
  * continuously mirrored metrics above.
  */
-export function captureSmsComposerSendSnapshot(frameHeight: number, restHeight: number) {
+export function captureSmsComposerSendSnapshot(frameHeight: number, restHeight: number, surface?: SmsThrowSurface) {
+  const state = surfaceState(surface);
   const snapshot = { frameHeight: Math.max(0, frameHeight), restHeight: Math.max(0, restHeight) };
-  pendingSendInputSnapshot = snapshot;
+  state.pendingSendInputSnapshot = snapshot;
   queueMicrotask(() => {
-    if (pendingSendInputSnapshot === snapshot) pendingSendInputSnapshot = undefined;
+    if (state.pendingSendInputSnapshot === snapshot) state.pendingSendInputSnapshot = undefined;
   });
 }
 
 /** Mirrors the conversation list's composer-dependent bottom padding. */
-export function noteThrowFootEnd(end: number) {
-  throwFootEnd = Math.max(0, end);
+export function noteThrowFootEnd(end: number, surface?: SmsThrowSurface) {
+  surfaceState(surface).throwFootEnd = Math.max(0, end);
 }
 
-export function noteThrowWorkingFooterHeight(height: number) {
-  throwWorkingFooterHeight = Math.max(0, height);
+export function noteThrowWorkingFooterHeight(height: number, surface?: SmsThrowSurface) {
+  surfaceState(surface).throwWorkingFooterHeight = Math.max(0, height);
 }
 
 /** The chat pane's one listener for a synchronous composer-collapse prediction. */
-export function registerSmsThrowComposerShrinkListener(listener: ((shrink: number) => void) | undefined) {
-  composerShrinkListener = listener;
+export function registerSmsThrowComposerShrinkListener(listener: ((shrink: number) => void) | undefined, surface?: SmsThrowSurface) {
+  const state = surfaceState(surface);
+  state.composerShrinkListener = listener;
   return () => {
-    if (composerShrinkListener === listener) composerShrinkListener = undefined;
+    if (state.composerShrinkListener === listener) state.composerShrinkListener = undefined;
   };
 }
 
-export function setThrowPaneSize(width: number, height: number) {
-  const widthChanged = paneWidth > 0 && width > 0 && Math.abs(width - paneWidth) > 2;
-  if (width > 0) paneWidth = width;
-  if (height > 0) paneHeight = height;
-  if (widthChanged && untracked(flights).length > 0) {
+export function setThrowPaneSize(width: number, height: number, surface?: SmsThrowSurface) {
+  const state = surfaceState(surface);
+  const widthChanged = state.paneWidth > 0 && width > 0 && Math.abs(width - state.paneWidth) > 2;
+  if (width > 0) state.paneWidth = width;
+  if (height > 0) state.paneHeight = height;
+  if (widthChanged && untracked(state.flights).length > 0) {
     // Window width changed mid-flight (line wraps could shift): finish cleanly.
-    cancelAllSmsThrows();
+    cancelAllSmsThrows(surface);
   }
-  refreshComposerOrigin();
+  refreshComposerOrigin(state);
 }
 
-export function registerThrowLayerRoot(node: ViewRef | undefined) {
-  layerRoot = node;
-  if (node) refreshComposerOrigin();
-  else cancelAllSmsThrows();
+export function registerThrowLayerRoot(node: ViewRef | undefined, surface?: SmsThrowSurface) {
+  const state = surfaceState(surface);
+  state.layerRoot = node;
+  if (node) refreshComposerOrigin(state);
+  else cancelAllSmsThrows(surface);
 }
 
-export function registerThrowComposerInput(node: ViewRef | undefined) {
-  composerInput = node;
-  if (node) refreshComposerOrigin();
-  else cachedOrigin = undefined;
+export function registerThrowComposerInput(node: ViewRef | undefined, surface?: SmsThrowSurface) {
+  const state = surfaceState(surface);
+  state.composerInput = node;
+  if (node) refreshComposerOrigin(state);
+  else state.cachedOrigin = undefined;
 }
 
-export function notifyThrowComposerLayout() {
-  refreshComposerOrigin();
+export function notifyThrowComposerLayout(surface?: SmsThrowSurface) {
+  refreshComposerOrigin(surfaceState(surface));
 }
 
 /** Registers the conversation list's animated scroll offset so each flight can
  * read the exact scroll position once, in the same batch as its single slot measure. */
-export function registerThrowScrollValue(value: AnimatedValue | undefined) {
-  scrollFeed = value;
+export function registerThrowScrollValue(value: AnimatedValue | undefined, surface?: SmsThrowSurface) {
+  surfaceState(surface).scrollFeed = value;
 }
 
 /** Clears the registration only if it still names this feed (a retiring list
  * must not unregister its replacement). */
-export function unregisterThrowScrollValue(value: AnimatedValue) {
-  if (scrollFeed === value) scrollFeed = undefined;
+export function unregisterThrowScrollValue(value: AnimatedValue, surface?: SmsThrowSurface) {
+  const state = surfaceState(surface);
+  if (state.scrollFeed === value) state.scrollFeed = undefined;
 }
 
 /**
@@ -335,13 +389,15 @@ export function unregisterThrowScrollValue(value: AnimatedValue) {
  * keeps the slot's scroll-invariant bottom content position, retargeting here
  * is pure arithmetic — never another `measure()`.
  */
-export function noteThrowScrollMetrics(offsetY: number, contentHeight: number, viewportHeight: number) {
+export function noteThrowScrollMetrics(offsetY: number, contentHeight: number, viewportHeight: number, surface?: SmsThrowSurface) {
+  const state = surfaceState(surface);
+  const scrollMetrics = state.scrollMetrics;
   scrollMetrics.offset = offsetY;
   scrollMetrics.contentHeight = contentHeight;
   scrollMetrics.viewportHeight = viewportHeight;
   scrollMetrics.maxOffset = Math.max(0, contentHeight - viewportHeight);
   scrollMetrics.lastEventAt = Date.now();
-  const active = untracked(flights);
+  const active = untracked(state.flights);
   if (active.length === 0) return;
   // Aim each flight at where its slot will REST (`invariant - maxOffset`), not
   // at where the scroll happens to be this frame: a send in a Pip conversation
@@ -351,55 +407,57 @@ export function noteThrowScrollMetrics(offsetY: number, contentHeight: number, v
   // (a burst sibling, a streaming reply) moves the resting slot and retargets.
   for (const flight of active) {
     if (flight.finished || flight.cancelled || !flight.hasMeasuredTarget || flight.targetShifted) continue;
-    retargetFlight(flight, flight.targetX, flight.invariantY - scrollMetrics.maxOffset);
+    retargetFlight(state, flight, flight.targetX, flight.invariantY - scrollMetrics.maxOffset);
   }
 }
 
 /** True while the list is mid-scroll: events flow at scrollEventThrottle
  * granularity, so a short quiet gap means the scroll has come to rest. */
 const SCROLL_QUIET_MS = 90;
-function scrollAtRest(): boolean {
+function scrollAtRest(state: SmsThrowSurfaceState): boolean {
+  const scrollMetrics = state.scrollMetrics;
   return scrollMetrics.lastEventAt === 0 || Date.now() - scrollMetrics.lastEventAt > SCROLL_QUIET_MS;
 }
 
-function refreshComposerOrigin() {
-  if (!layerRoot || !composerInput) return;
-  if (originMeasuring) {
-    originDirty = true;
+function refreshComposerOrigin(state: SmsThrowSurfaceState) {
+  if (!state.layerRoot || !state.composerInput) return;
+  if (state.originMeasuring) {
+    state.originDirty = true;
     return;
   }
-  const root = layerRoot;
-  const input = composerInput;
-  originMeasuring = true;
+  const root = state.layerRoot;
+  const input = state.composerInput;
+  state.originMeasuring = true;
   void Promise.all([root.measure(), input.measure()])
     .then(([rootBox, inputBox]) => {
-      originMeasuring = false;
-      if (root === layerRoot && input === composerInput && rootBox && inputBox && inputBox.bounds.size.width > 0) {
-        cachedOrigin = {
+      state.originMeasuring = false;
+      if (root === state.layerRoot && input === state.composerInput && rootBox && inputBox && inputBox.bounds.size.width > 0) {
+        state.cachedOrigin = {
           x: inputBox.pagePosition.x - rootBox.pagePosition.x,
           y: inputBox.pagePosition.y - rootBox.pagePosition.y,
           width: inputBox.bounds.size.width,
           height: inputBox.bounds.size.height,
         };
       }
-      if (originDirty) {
-        originDirty = false;
-        refreshComposerOrigin();
+      if (state.originDirty) {
+        state.originDirty = false;
+        refreshComposerOrigin(state);
       }
     })
     .catch(() => {
-      originMeasuring = false;
-      originDirty = false;
+      state.originMeasuring = false;
+      state.originDirty = false;
     });
 }
 
-export function registerThrowBubbleNode(rowId: string, node: ViewRef | undefined) {
+export function registerThrowBubbleNode(rowId: string, node: ViewRef | undefined, surface?: SmsThrowSurface) {
   if (!node) return;
-  bubbleNodes.set(rowId, node);
-  const flight = untracked(flights).find((f) => f.id === rowId);
-  if (flight) scheduleTargetMeasure(flight);
+  const state = surfaceState(surface);
+  state.bubbleNodes.set(rowId, node);
+  const flight = untracked(state.flights).find((f) => f.id === rowId);
+  if (flight) scheduleTargetMeasure(state, flight);
   return () => {
-    if (bubbleNodes.get(rowId) === node) bubbleNodes.delete(rowId);
+    if (state.bubbleNodes.get(rowId) === node) state.bubbleNodes.delete(rowId);
   };
 }
 
@@ -411,15 +469,16 @@ export function registerThrowBubbleNode(rowId: string, node: ViewRef | undefined
  * Ordinary flights keep their two-measure ceiling: this is armed only by an
  * actual transcript change before the target row.
  */
-export function invalidateSmsThrowTarget(rowId: string) {
-  const flight = untracked(flights).find((f) => f.id === rowId);
+export function invalidateSmsThrowTarget(rowId: string, surface?: SmsThrowSurface) {
+  const state = surfaceState(surface);
+  const flight = untracked(state.flights).find((f) => f.id === rowId);
   if (!flight || flight.finished || flight.cancelled) return;
   if (!flight.hasMeasuredTarget && !flight.measuringTarget) return;
   flight.targetShifted = true;
   flight.measureConfirmed = false;
   flight.measureAttempts = Math.min(flight.measureAttempts, 1);
   if (flight.measuringTarget) flight.remeasureAfterInflight = true;
-  else scheduleTargetMeasure(flight);
+  else scheduleTargetMeasure(state, flight);
 }
 
 /** Measures the real bubble slot one frame after mount, then confirms it once
@@ -428,34 +487,35 @@ export function invalidateSmsThrowTarget(rowId: string) {
  * bottom-follow scroll correction that can race the first read and otherwise
  * leaves `measuredBottom + scrollY` inconsistent. Never a per-frame loop: two
  * reads are the ceiling a healthy row ever reaches. */
-function scheduleTargetMeasure(flight: SmsThrowFlight) {
+function scheduleTargetMeasure(state: SmsThrowSurfaceState, flight: SmsThrowFlight) {
   if (flight.measureScheduled || flight.measureConfirmed || flight.cancelled || flight.finished) return;
   if (flight.hasMeasuredTarget && flight.measureAttempts >= 2) return;
   flight.measureScheduled = true;
   const measure = () => {
     flight.measureScheduled = false;
-    measureFlightTarget(flight);
+    measureFlightTarget(state, flight);
   };
   if (measureDelayForHarness > 0 && !flight.hasMeasuredTarget) setTimeout(measure, measureDelayForHarness);
   else requestAnimationFrame(measure);
 }
 
-function measureFlightTarget(flight: SmsThrowFlight) {
+function measureFlightTarget(state: SmsThrowSurfaceState, flight: SmsThrowFlight) {
   if (flight.measuringTarget || flight.measureConfirmed || flight.cancelled || flight.finished) return;
-  const root = layerRoot;
-  const node = bubbleNodes.get(flight.id);
+  const root = state.layerRoot;
+  const node = state.bubbleNodes.get(flight.id);
   if (!root || !node) return;
   flight.measuringTarget = true;
   flight.measureAttempts++;
   flight.measures++;
-  const scrollRead = scrollFeed ? scrollFeed.getValue() : Promise.resolve(scrollMetrics.offset);
+  const scrollMetrics = state.scrollMetrics;
+  const scrollRead = state.scrollFeed ? state.scrollFeed.getValue() : Promise.resolve(scrollMetrics.offset);
   void Promise.all([root.measure(), node.measure(), scrollRead])
     .then(([rootBox, bubbleBox, scrollY]) => {
       flight.measuringTarget = false;
       if (flight.cancelled || flight.finished) return;
       if (!rootBox || !bubbleBox || bubbleBox.bounds.size.width <= 0) {
         // Row not laid out yet — one retry next frame, never a per-frame loop.
-        if (flight.measureAttempts < 2) scheduleTargetMeasure(flight);
+        if (flight.measureAttempts < 2) scheduleTargetMeasure(state, flight);
         return;
       }
       const firstMeasure = !flight.hasMeasuredTarget;
@@ -467,7 +527,7 @@ function measureFlightTarget(flight: SmsThrowFlight) {
         // the next read is the first one known to be after the push-down.
         flight.measureConfirmed = false;
         flight.measureAttempts = Math.min(flight.measureAttempts, 1);
-        scheduleTargetMeasure(flight);
+        scheduleTargetMeasure(state, flight);
         return;
       }
       const measuredX = bubbleBox.pagePosition.x - rootBox.pagePosition.x;
@@ -483,8 +543,8 @@ function measureFlightTarget(flight: SmsThrowFlight) {
       const measuredBottom = measuredY + flight.targetHeight;
       flight.invariantY = measuredBottom + scrollY;
       flight.hasMeasuredTarget = true;
-      retargetFlight(flight, measuredX + flight.targetWidth - flight.unitWidth, flight.invariantY - scrollMetrics.maxOffset, firstMeasure || wasShifted);
-      if (firstMeasure) scheduleTargetMeasure(flight);
+      retargetFlight(state, flight, measuredX + flight.targetWidth - flight.unitWidth, flight.invariantY - scrollMetrics.maxOffset, firstMeasure || wasShifted);
+      if (firstMeasure) scheduleTargetMeasure(state, flight);
       else flight.measureConfirmed = true;
     })
     .catch(() => {
@@ -492,21 +552,21 @@ function measureFlightTarget(flight: SmsThrowFlight) {
     });
 }
 
-function armSettleClock(flight: SmsThrowFlight) {
+function armSettleClock(state: SmsThrowSurfaceState, flight: SmsThrowFlight) {
   clearTimeout(flight.finishTimer);
-  flight.finishTimer = setTimeout(() => settleFlight(flight), SETTLE_MS);
+  flight.finishTimer = setTimeout(() => settleFlight(state, flight), SETTLE_MS);
 }
 
 /** Starts or seamlessly retargets the native flight springs. Re-invoking
  * `spring()` interrupts the running one on the UI thread — the arc bends toward
  * its corrected slot with its velocity intact, never a per-frame JS loop. */
-function retargetFlight(flight: SmsThrowFlight, x: number, y: number, force = false) {
+function retargetFlight(state: SmsThrowSurfaceState, flight: SmsThrowFlight, x: number, y: number, force = false) {
   if (flight.cancelled || flight.finished) return;
   const eps = Date.now() - flight.startedAt < RETARGET_EARLY_MS ? RETARGET_EARLY_EPS_PT : RETARGET_EPS_PT;
   if (Math.abs(x - flight.targetX) < eps && Math.abs(y - flight.targetY) < eps) {
     // A measurement that confirms the estimate still has to start the settle
     // clock: the launch's own clock is deliberately left unarmed until then.
-    if (force) armSettleClock(flight);
+    if (force) armSettleClock(state, flight);
     return;
   }
   clearTimeout(flight.fallbackTimer);
@@ -522,25 +582,26 @@ function retargetFlight(flight: SmsThrowFlight, x: number, y: number, force = fa
   // streaming growth) reset the clock; a list still scrolling holds the handoff
   // until it rests, because only then does the real bubble arrive at the resting
   // slot the clone has been covering.
-  armSettleClock(flight);
+  armSettleClock(state, flight);
 }
 
-function settleFlight(flight: SmsThrowFlight) {
+function settleFlight(state: SmsThrowSurfaceState, flight: SmsThrowFlight) {
   if (flight.cancelled || flight.finished) return;
-  if (flight.targetShifted || flight.measuringTarget || flight.measureScheduled || !scrollAtRest()) {
+  if (flight.targetShifted || flight.measuringTarget || flight.measureScheduled || !scrollAtRest(state)) {
     clearTimeout(flight.finishTimer);
-    flight.finishTimer = setTimeout(() => settleFlight(flight), 40);
+    flight.finishTimer = setTimeout(() => settleFlight(state, flight), 40);
     return;
   }
   // A reader who scrolled away from the bottom mid-flight leaves the bubble
   // resting where the scroll stopped, not at the bottom pin: aim there once —
   // the scroll is quiet, so this is the final retarget.
+  const scrollMetrics = state.scrollMetrics;
   if (
     flight.hasMeasuredTarget &&
     scrollMetrics.maxOffset - scrollMetrics.offset > 4 &&
     Math.abs(flight.targetY - (flight.invariantY - scrollMetrics.offset)) > RETARGET_EPS_PT
   ) {
-    retargetFlight(flight, flight.targetX, flight.invariantY - scrollMetrics.offset, true);
+    retargetFlight(state, flight, flight.targetX, flight.invariantY - scrollMetrics.offset, true);
     return;
   }
   // The quiet-target window is a minimum, not a license to cut the controlled
@@ -552,15 +613,15 @@ function settleFlight(flight: SmsThrowFlight) {
       if (flight.cancelled || flight.finished) return;
       if (Math.hypot(x - flight.targetX, y - flight.targetY) > 0.3) {
         clearTimeout(flight.finishTimer);
-        flight.finishTimer = setTimeout(() => settleFlight(flight), 32);
+        flight.finishTimer = setTimeout(() => settleFlight(state, flight), 32);
         return;
       }
-      finishFlight(flight);
+      finishFlight(state, flight);
     })
-    .catch(() => finishFlight(flight));
+    .catch(() => finishFlight(state, flight));
 }
 
-function finishFlight(flight: SmsThrowFlight) {
+function finishFlight(state: SmsThrowSurfaceState, flight: SmsThrowFlight) {
   if (flight.finished || flight.cancelled) return;
   flight.finished = true;
   clearTimeout(flight.finishTimer);
@@ -602,12 +663,12 @@ function finishFlight(flight: SmsThrowFlight) {
   if (telemetry.length > 64) telemetry.splice(0, telemetry.length - 64);
   const id = flight.id;
   batch(() => {
-    flyingIds.update((prev) => {
+    state.flyingIds.update((prev) => {
       const next = new Set(prev);
       next.delete(id);
       return next;
     });
-    flights.update((prev) => prev.filter((f) => f.id !== id));
+    state.flights.update((prev) => prev.filter((f) => f.id !== id));
   });
 }
 
@@ -634,16 +695,17 @@ function startMorphAnimations(flight: SmsThrowFlight) {
 }
 
 /** The conservative resting bottom of the new bubble before its row has laid out. */
-function estimateRestingBubbleBottom(estimatedHeight: number, composerShrink: number) {
-  const viewport = scrollMetrics.viewportHeight || paneHeight;
-  const footAfter = Math.max(0, throwFootEnd - composerShrink);
+function estimateRestingBubbleBottom(state: SmsThrowSurfaceState, estimatedHeight: number, composerShrink: number) {
+  const scrollMetrics = state.scrollMetrics;
+  const viewport = scrollMetrics.viewportHeight || state.paneHeight;
+  const footAfter = Math.max(0, state.throwFootEnd - composerShrink);
   const pinnedBottom = viewport - footAfter - PIP_THROW_RESERVED_FOOTER_HEIGHT - SMS_ROW_BOTTOM_PAD;
   if (scrollMetrics.contentHeight <= 0) return Math.max(48, pinnedBottom);
   // In a short, unpinned conversation the padding under the list does not push
   // the rows: estimate the slot from the footer's current content position
   // instead. When the content does fill the viewport, the pinned bottom is the
   // higher of the two and correctly wins the min.
-  const footerTop = scrollMetrics.contentHeight - Math.max(throwFootEnd, footAfter) - throwWorkingFooterHeight;
+  const footerTop = scrollMetrics.contentHeight - Math.max(state.throwFootEnd, footAfter) - state.throwWorkingFooterHeight;
   const flowingBottom = footerTop + estimatedHeight + SMS_ROW_LEAD_PAD;
   return Math.max(48, Math.min(pinnedBottom, flowingBottom));
 }
@@ -656,25 +718,26 @@ function estimateRestingBubbleBottom(estimatedHeight: number, composerShrink: nu
  * their velocity intact. Returns `true` when the flight started (caller's real
  * bubble stays hidden until handoff); `false` under reduced motion.
  */
-export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: boolean }): boolean {
+export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: boolean; surface?: SmsThrowSurface }): boolean {
   if (untracked(reduceMotion)) return false;
-  if (!text.trim() || !layerRoot) return false;
+  const state = surfaceState(opts?.surface);
+  if (!text.trim() || !state.layerRoot) return false;
 
-  const colW = smsColumnWidth();
-  const colLeft = Math.max(24, (paneWidth - colW) / 2);
+  const colW = smsColumnWidth(state);
+  const colLeft = Math.max(24, (state.paneWidth - colW) / 2);
   const maxWidth = Math.floor(colW * 0.72);
 
-  const origin: ThrowRect = cachedOrigin ?? {
+  const origin: ThrowRect = state.cachedOrigin ?? {
     x: colLeft + 16,
-    y: Math.max(48, paneHeight - 104),
+    y: Math.max(48, state.paneHeight - 104),
     width: Math.max(120, colW - 52),
     height: 32,
   };
 
-  const snapshot = pendingSendInputSnapshot;
-  pendingSendInputSnapshot = undefined;
-  const inputFrameHeight = snapshot?.frameHeight || composerInputMetrics.frameHeight || origin.height;
-  const inputRestHeight = snapshot?.restHeight || composerInputMetrics.restHeight || inputFrameHeight;
+  const snapshot = state.pendingSendInputSnapshot;
+  state.pendingSendInputSnapshot = undefined;
+  const inputFrameHeight = snapshot?.frameHeight || state.composerInputMetrics.frameHeight || origin.height;
+  const inputRestHeight = snapshot?.restHeight || state.composerInputMetrics.restHeight || inputFrameHeight;
   const composerShrink = Math.max(0, inputFrameHeight - inputRestHeight);
   // The composer bottom is stable as a multiline field grows and shrinks in the
   // docked bar, so the cached bottom remains the right lift-off line even when
@@ -685,7 +748,7 @@ export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: bo
   // Let the list shrink its composer padding in the caller's same batch. This
   // is what turns insertion-plus-collapse into one net scroll rather than a
   // down-then-up double jump.
-  if (composerShrink > 0.5) composerShrinkListener?.(composerShrink);
+  if (composerShrink > 0.5) state.composerShrinkListener?.(composerShrink);
 
   const folded = Boolean(opts?.folded);
   const fontScale = readingSize() / FONT_SIZES.reading.default;
@@ -702,7 +765,7 @@ export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: bo
   const startY = originBottom;
   const rightRail = colLeft + colW;
   const estTargetX = rightRail - unitWidth;
-  const estTargetY = estimateRestingBubbleBottom(estimate.height, composerShrink);
+  const estTargetY = estimateRestingBubbleBottom(state, estimate.height, composerShrink);
 
   const now = Date.now();
   const flight: SmsThrowFlight = {
@@ -753,44 +816,45 @@ export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: bo
   // transition; it is armed one frame after mount so the transition has an
   // initial clip to leave from.
   startMorphAnimations(flight);
-  retargetFlight(flight, estTargetX, estTargetY, true);
+  retargetFlight(state, flight, estTargetX, estTargetY, true);
   clearTimeout(flight.finishTimer);
   flight.finishTimer = undefined;
 
-  thrownIds.add(rowId);
-  clearTimeout(launchHideTimer);
+  state.thrownIds.add(rowId);
+  clearTimeout(state.launchHideTimer);
   batch(() => {
-    launching.set(true);
-    flyingIds.update((prev) => {
+    state.launching.set(true);
+    state.flyingIds.update((prev) => {
       const next = new Set(prev);
       next.add(rowId);
       return next;
     });
-    flights.update((prev) => [...prev.filter((item) => item.id !== rowId), flight]);
+    state.flights.update((prev) => [...prev.filter((item) => item.id !== rowId), flight]);
   });
   flight.clipStartFrame = requestAnimationFrame(() => {
     flight.clipStartFrame = undefined;
     if (!flight.cancelled && !flight.finished) flight.clipInset.set(Math.max(0, flight.unitWidth - flight.estimatedWidth));
   });
-  launchHideTimer = setTimeout(() => {
-    launchHideTimer = undefined;
-    launching.set(false);
+  state.launchHideTimer = setTimeout(() => {
+    state.launchHideTimer = undefined;
+    state.launching.set(false);
   }, LAUNCH_HIDE_MS);
 
   flight.fallbackTimer = setTimeout(() => {
     flight.fallbackTimer = undefined;
-    if (!flight.hasMeasuredTarget) retargetFlight(flight, estTargetX, estTargetY, true);
+    if (!flight.hasMeasuredTarget) retargetFlight(state, flight, estTargetX, estTargetY, true);
   }, MEASURE_FALLBACK_MS);
-  if (bubbleNodes.has(rowId)) scheduleTargetMeasure(flight);
-  flight.maxTimer = setTimeout(() => finishFlight(flight), MAX_FLIGHT_MS);
+  if (state.bubbleNodes.has(rowId)) scheduleTargetMeasure(state, flight);
+  flight.maxTimer = setTimeout(() => finishFlight(state, flight), MAX_FLIGHT_MS);
   return true;
 }
 
 /** Immediately ends all active flights and reveals their real bubbles (session switch, resize, reduce motion). */
-export function cancelAllSmsThrows() {
-  clearTimeout(launchHideTimer);
-  launchHideTimer = undefined;
-  const active = untracked(flights);
+export function cancelAllSmsThrows(surface?: SmsThrowSurface) {
+  const state = surfaceState(surface);
+  clearTimeout(state.launchHideTimer);
+  state.launchHideTimer = undefined;
+  const active = untracked(state.flights);
   for (const flight of active) {
     flight.cancelled = true;
     clearTimeout(flight.finishTimer);
@@ -799,25 +863,27 @@ export function cancelAllSmsThrows() {
     cancelAnimationFrame(flight.clipStartFrame);
     flight.clipStartFrame = undefined;
   }
-  if (active.length === 0 && untracked(flyingIds).size === 0 && !untracked(launching)) return;
+  if (active.length === 0 && untracked(state.flyingIds).size === 0 && !untracked(state.launching)) return;
   batch(() => {
-    if (untracked(launching)) launching.set(false);
-    if (untracked(flyingIds).size > 0) flyingIds.set(new Set());
-    if (untracked(flights).length > 0) flights.set([]);
+    if (untracked(state.launching)) state.launching.set(false);
+    if (untracked(state.flyingIds).size > 0) state.flyingIds.set(new Set());
+    if (untracked(state.flights).length > 0) state.flights.set([]);
   });
 }
 
 /** Resets per-conversation throw tracking when switching conversations. */
-export function resetSmsThrows() {
-  cancelAllSmsThrows();
-  thrownIds.clear();
-  bubbleNodes.clear();
-  scrollMetrics.offset = 0;
-  scrollMetrics.maxOffset = 0;
-  scrollMetrics.contentHeight = 0;
-  scrollMetrics.viewportHeight = 0;
-  scrollMetrics.lastEventAt = 0;
-  refreshComposerOrigin();
+export function resetSmsThrows(surface?: SmsThrowSurface) {
+  const state = surfaceState(surface);
+  cancelAllSmsThrows(surface);
+  state.thrownIds.clear();
+  state.bubbleNodes.clear();
+  state.scrollMetrics.offset = 0;
+  state.scrollMetrics.maxOffset = 0;
+  state.scrollMetrics.contentHeight = 0;
+  state.scrollMetrics.viewportHeight = 0;
+  state.scrollMetrics.lastEventAt = 0;
+  state.throwWorkingFooterHeight = 0;
+  refreshComposerOrigin(state);
 }
 
 /** The CSS radius sequence used by the capsule clip, in top-left/top-right/bottom-right/bottom-left order. */

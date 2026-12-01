@@ -45,6 +45,7 @@ test("POSIX-only install commands gain native PowerShell spellings on Windows", 
   expect(installCommandFor(spec("devin"), "windows")).toBe("irm https://static.devin.ai/cli/setup.ps1 | iex");
   expect(installCommandFor(spec("cursor"), "windows")).toBe("irm 'https://cursor.com/install?win32=true' | iex");
   expect(installCommandFor(spec("droid"), "windows")).toBe("irm https://app.factory.ai/cli/windows | iex");
+  expect(installCommandFor(spec("qoder"), "windows")).toBe("irm https://qoder.com/install.ps1 | iex");
   expect(installCommandFor(spec("goose"), "windows")).toBe(
     "Invoke-WebRequest -Uri \"https://raw.githubusercontent.com/aaif-goose/goose/main/download_cli.ps1\" -OutFile \"download_cli.ps1\"; .\\download_cli.ps1",
   );
@@ -52,6 +53,7 @@ test("POSIX-only install commands gain native PowerShell spellings on Windows", 
   // macOS/Linux keep the upstream shell spellings, and cross-platform npm commands need no variant.
   expect(installCommandFor(spec("devin"), "linux")).toBe("curl -fsSL https://cli.devin.ai/install.sh | sh");
   expect(installCommandFor(spec("cursor"), "macos")).toBe("curl https://cursor.com/install -fsS | bash");
+  expect(installCommandFor(spec("qoder"), "linux")).toBe("curl -fsSL https://qoder.com/install | bash");
   expect(installCommandFor(spec("claude"), "windows")).toBe("npm install -g @anthropic-ai/claude-code");
 });
 

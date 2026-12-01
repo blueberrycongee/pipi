@@ -1,7 +1,7 @@
 import { cleanup, createAnimatedValue, effect, Image, platform, reduceMotion, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
 import type { KeyEvent, PinchEvent, PressEvent, ViewRef, WheelEvent } from "nsh";
 import { Button as BaseButton } from "nsh/base";
-import { tr } from "../lib/i18n";
+import { tr, tf } from "../lib/i18n";
 import { fitImageBox, type ImageDimensions } from "../lib/image-size";
 import { clampPan, clampZoom, maxZoom, sampleBezier, stepZoom, toggleZoom, wheelScale, zoomAtPoint, zoomPercent } from "../lib/image-zoom";
 import { IconButton } from "../ui/Button";
@@ -601,8 +601,8 @@ export function ZoomImage(props: {
                       props.onSelectIndex?.(i());
                       focusViewport();
                     }}
-                    accessibilityLabel={item().title || tr(`Image ${i() + 1}`, `第 ${i() + 1} 张图片`)}
-                    tooltip={active() ? undefined : tip(item().title || tr(`Image ${i() + 1}`, `第 ${i() + 1} 张图片`), undefined, "top")}
+                    accessibilityLabel={item().title || tf("Image {i}", "第 {i} 张图片", {"i": i() + 1})}
+                    tooltip={active() ? undefined : tip(item().title || tf("Image {i}", "第 {i} 张图片", {"i": i() + 1}), undefined, "top")}
                     class={`relative h-9 w-12 shrink-0 overflow-hidden rounded-md corner-squircle bg-sunken ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} ${
                       active() ? "opacity-100 ring-2 ring-foreground/70" : "border-[0.5px] border-hairline opacity-55 hover:opacity-90"
                     }`}

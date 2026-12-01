@@ -1,6 +1,6 @@
 import { computed, effect, signal, Text, untracked, View } from "nsh";
 import { Button as BaseButton, Command, type CommandItem, Popover } from "nsh/base";
-import { thinkingText, tr } from "../lib/i18n";
+import { thinkingText, tr, tf } from "../lib/i18n";
 import type { SessionModelConfig, ThinkingLevel } from "../pi/protocol";
 import { providerName } from "../pi/providers";
 import { activeAgent, availableModels, chooseModel, chooseModelConfig, chooseThinkingLevel, draftModel, draftThinkingLevel, focusComposer, modelPickerTick, sessionState, showAgentSettings, sidecarPhase, thinkingLevels } from "../store/app";
@@ -54,11 +54,11 @@ export function ModelList(props: { onChosen: () => void; class?: string }) {
       empty={
         <View class="items-center gap-3 px-6 py-8">
           <Text class={`text-center ${uiType("sm")} text-muted-foreground`}>{availableModels().length
-            ? tr(`No models match “${query()}”.`, `没有与“${query()}”匹配的模型。`)
+            ? tf("No models match “{query}”.", "没有与“{query}”匹配的模型。", {"query": query()})
             : tr("Connect a provider to see its models here.", "连接服务商后即可在此查看其模型。")}</Text>
           <If when={!availableModels().length}>
             <BaseButton onPress={() => (props.onChosen(), showAgentSettings())} class={`${uiHeight(28)} justify-center rounded-md corner-squircle bg-secondary px-2.5 ${PRESS} hover:bg-secondary/80`}>
-              <Text class={`${uiType("base")} font-medium text-secondary-foreground`}>{tr(`Configure ${activeAgent().name}`, `配置 ${activeAgent().name}`)}</Text>
+              <Text class={`${uiType("base")} font-medium text-secondary-foreground`}>{tf("Configure {name}", "配置 {name}", {"name": activeAgent().name})}</Text>
             </BaseButton>
           </If>
         </View>

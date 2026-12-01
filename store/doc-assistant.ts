@@ -4,7 +4,7 @@ import { buildPortableHandoff } from "../agents/handoff";
 import type { AgentHarnessStatus, RuntimeMode } from "../agents/types";
 import { composeDocMessage } from "../lib/doc-wire";
 import { formAnswerText } from "../lib/form-answers";
-import { activeLanguage, tr } from "../lib/i18n";
+import { activeLanguage, tr, tf } from "../lib/i18n";
 import type { Mood } from "../mascot/geometry";
 import { PiClient } from "../pi/client";
 import type { ExtensionUiAnswer, ExtensionUiDialog, Model, SessionEvent, SessionState, ThinkingLevel } from "../pi/protocol";
@@ -748,10 +748,7 @@ export function ensureDocAssistant(path: string): DocAssistant {
       if (!target.available) {
         toast(
           "warning",
-          tr(
-            `${target.name} is not installed yet. Configure it in Settings → Agents.`,
-            `${target.name} 尚未安装，请在「设置 → 智能体」中查看配置。`,
-          ),
+          tf("{name} is not installed yet. Configure it in Settings → Agents.", "{name} 尚未安装，请在「设置 → 智能体」中查看配置。", {"name": target.name}),
         );
         showSettings("agents");
         return;
@@ -782,7 +779,7 @@ export function ensureDocAssistant(path: string): DocAssistant {
           : undefined;
         s.transcript.note(
           "info",
-          tr(`Switched to ${target.name}`, `已切换至 ${target.name}`),
+          tf("Switched to {name}", "已切换至 {name}", {"name": target.name}),
           handoff.items.length
             ? tr("Previous context carries over on your next message.", "上下文将在下一次发送时自动交接。")
             : undefined,

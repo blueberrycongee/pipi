@@ -4,7 +4,7 @@ import { type Exit, PiClient, type Transport } from "./client";
 import { DaemonClient } from "./daemon";
 import { createLineSplitter } from "./jsonl";
 import { sessionTitle } from "./sessions";
-import { firstVisualRowDiff, type Row, sameVisualRows, stripRunawayProtocolShell, stripSilentProtocol, Transcript, toolSummary, visibleEditVersions, withoutPreamble, withoutImageNotes } from "./transcript";
+import { firstVisualRowDiff, type Row, sameVisualRows, stripRunawayProtocolShell, stripSilentProtocol, Transcript, toolSummary, visibleEditVersions, withoutPreamble, withoutImageNotes, pippiDeliveries } from "./transcript";
 import { type ActivityRow, buildDisplayRows, classifyTool, describeActivity, describeToolCall, describeToolsSummary, DisplayProjector, displayRowIds, elapsedSeconds, extractDiffStats, spokenDuration, stableDisplayRows, type TurnHeaderRow } from "./turns";
 
 
@@ -2796,6 +2796,7 @@ user
 The current local time is: 2026-11-29T01:10:02+08:00.
 </ADDITIONAL_METADATA>`;
 const bareRunawayPromptShell = runawayPromptShell.replace(/^<no-reply\/>\nuser\n/, "");
+const noisySilentOpening = "<no-reply/> Хочу\nthought\n(Wait — keep response strictly empty/protocol marker on future turns; this turn is done.)\n";
 
 test("a runaway prompt shell after <no-reply/> never becomes an edit confirmation bubble", () => {
   const t = new Transcript();
@@ -2930,6 +2931,71 @@ test("stripSilentProtocol removes standalone protocol endings without touching i
   expect(stripSilentProtocol("Done <no-reply/>")).toBe("Done <no-reply/>");
   const fenced = "```xml\n<no-reply/>\n```";
   expect(stripSilentProtocol(fenced)).toBe(fenced);
+});
+
+test("a noisy protocol opening stays silent live and on replay, without touching fenced or inline mentions", () => {
+  expect(stripSilentProtocol(noisySilentOpening)).toBe("");
+  expect(visibleEditVersions([{ content: noisySilentOpening, at: 3 }])).toEqual([]);
+
+  const editedNoise = noisySilentOpening.replace("<no-reply/>", "[edited]");
+  expect(stripSilentProtocol(editedNoise)).toBe("");
+  expect(visibleEditVersions([{ content: editedNoise, at: 4 }])).toEqual([]);
+
+  const live = new Transcript(() => "en", { persona: () => true });
+  const update = (assistantMessageEvent: object) => live.apply({ type: "message_update", assistantMessageEvent } as never);
+  live.apply({ type: "agent_start" });
+  live.apply({ type: "message_start", message: { role: "user", content: "edit it quietly", timestamp: 1 } as never });
+  live.apply({ type: "message_start", message: { role: "assistant", content: [] } as never });
+  update({ type: "text_start", contentIndex: 0 });
+  const chunks = [
+    "<",
+    "no-re",
+    "ply",
+    "/>",
+    " Хо",
+    "чу\nthought",
+    "\n(Wait — keep response strictly empty/protocol marker on future turns; this turn is done.)\n",
+  ];
+  let streamed = "";
+  for (const delta of chunks) {
+    streamed += delta;
+    update({ type: "text_delta", contentIndex: 0, delta });
+    expect(live.rows().some((row) => row.kind === "text")).toBe(false);
+  }
+  expect(streamed).toBe(noisySilentOpening);
+  update({ type: "text_end", contentIndex: 0, content: noisySilentOpening });
+  live.apply({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: noisySilentOpening }], stopReason: "stop", timestamp: 2 } as never });
+  live.apply({ type: "agent_settled" });
+  expect(live.rows().map((row) => row.kind)).toEqual(["user"]);
+
+  const replay = new Transcript(() => "en", { persona: () => true });
+  replay.load([
+    { role: "user", content: "edit it quietly", timestamp: 1 } as never,
+    { role: "assistant", content: [{ type: "text", text: noisySilentOpening }], stopReason: "stop", timestamp: 2 } as never,
+  ]);
+  expect(replay.rows().map((row) => row.kind)).toEqual(["user"]);
+
+  const fenced = "```xml\n<no-reply/>\n```";
+  const bareFenced = "```\n<no-reply/>\n```";
+  expect(stripSilentProtocol(fenced)).toBe(fenced);
+  expect(stripSilentProtocol(bareFenced)).toBe(bareFenced);
+
+  const fencedLive = new Transcript(() => "en", { persona: () => true });
+  const fencedUpdate = (assistantMessageEvent: object) => fencedLive.apply({ type: "message_update", assistantMessageEvent } as never);
+  fencedLive.apply({ type: "agent_start" });
+  fencedLive.apply({ type: "message_start", message: { role: "assistant", content: [] } as never });
+  fencedUpdate({ type: "text_start", contentIndex: 0 });
+  for (const delta of ["`", "`", "`", "xml\n<no-reply", "/>\n", "```"]) {
+    fencedUpdate({ type: "text_delta", contentIndex: 0, delta });
+  }
+  fencedUpdate({ type: "text_end", contentIndex: 0, content: fenced });
+  fencedLive.apply({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: fenced }], stopReason: "stop", timestamp: 3 } as never });
+  expect(fencedLive.rows().some((row) => row.kind === "text" && row.text === fenced)).toBe(true);
+
+  const inline = "正文中间提到 <no-reply/> 只是讨论它。";
+  const inlineTranscript = new Transcript(() => "en", { persona: () => true });
+  inlineTranscript.load([{ role: "assistant", content: [{ type: "text", text: `第一段。\n\n${inline}\n\n第二段。` }], stopReason: "stop", timestamp: 4 } as never]);
+  expect(inlineTranscript.rows().some((row) => row.kind === "text" && row.text.includes(inline))).toBe(true);
 });
 
 test("a real user message followed by a bare protocol ending never gets an assistant bubble", () => {
@@ -3579,4 +3645,133 @@ test("deliveries in one wake sort strictly by timestamp with stable ties, live a
   const texts = (t: Transcript) => t.rows().filter((row) => row.kind === "delivery").map((row) => row.text);
   expect(texts(live)).toEqual(["first", "second", "tie after", "third"]);
   expect(texts(reload)).toEqual(["first", "second", "tie after", "third"]);
+});
+
+
+const deliveryPng = (data: string) => ({ type: "image" as const, data, mimeType: "image/png" });
+const deliveryAttachmentNoise = (files: readonly { path: string; kind: "image" | "file"; mime: string; size: number; line: string }[]) =>
+  [
+    "Attachments supplied with this message. These exact local paths are authoritative; read them directly when visual or file details matter.",
+    ...files.map((file) => file.line),
+    "",
+    ...files.map((file) => `<attachment path="${file.path}" kind="${file.kind}" mime="${file.mime}" size="${file.size}" />`),
+  ].join("\n");
+
+const musicDeliveryFiles = [
+  {
+    path: "/tmp/pipi-delivery/cover-a.png",
+    kind: "image" as const,
+    mime: "image/png",
+    size: 1234,
+    line: '- image: "/tmp/pipi-delivery/cover-a.png" (image/png, 640x360, 1234 bytes) — also attached inline as image input',
+  },
+  {
+    path: "/tmp/pipi-delivery/cover-b.png",
+    kind: "image" as const,
+    mime: "image/png",
+    size: 2234,
+    line: '- image: "/tmp/pipi-delivery/cover-b.png" (image/png, 640x360, 2234 bytes) — also attached inline as image input',
+  },
+  {
+    path: "/tmp/pipi-delivery/kinetic-showreel.mp4",
+    kind: "file" as const,
+    mime: "video/mp4",
+    size: 998877,
+    line: '- file: "/tmp/pipi-delivery/kinetic-showreel.mp4" (video/mp4, 998877 bytes)',
+  },
+];
+
+const musicDeliveryBody = "嘿，这边是音乐动画鉴赏大师来同步一个刚做完的新作品，用户让我跟你说一声！";
+const musicDeliveryWire = [
+  '<pipi-message from="s_2a58f8a3" title="音乐动画鉴赏大师" agent="Antigravity" status="working" at="1796141630318">',
+  musicDeliveryBody,
+  "</pipi-message>",
+  "",
+  deliveryAttachmentNoise(musicDeliveryFiles),
+].join("\n");
+
+test("an attachment-bearing <pipi-message> with inline images is a delivery, never a user bubble, live and reloaded", () => {
+  const user = {
+    role: "user",
+    content: [{ type: "text", text: musicDeliveryWire }, deliveryPng("cover-a"), deliveryPng("cover-b")],
+    timestamp: 1,
+  } as never;
+
+  const live = new Transcript();
+  live.apply({ type: "message_start", message: user });
+  const reloaded = new Transcript();
+  reloaded.load([user]);
+
+  for (const transcript of [live, reloaded]) {
+    expect(transcript.rows().filter((row) => row.kind === "user")).toHaveLength(0);
+    expect(transcript.rows()).toHaveLength(1);
+    expect(transcript.rows()[0]).toMatchObject({
+      kind: "delivery",
+      from: "s_2a58f8a3",
+      fromTitle: "音乐动画鉴赏大师",
+      agent: "Antigravity",
+      status: "working",
+      at: 1796141630318,
+      text: musicDeliveryBody,
+    });
+    const delivery = transcript.rows()[0] as Extract<Row, { kind: "delivery" }>;
+    expect(delivery.attachments).toEqual([
+      { path: "/tmp/pipi-delivery/cover-a.png", name: "cover-a.png", kind: "image", mimeType: "image/png", size: 1234 },
+      { path: "/tmp/pipi-delivery/cover-b.png", name: "cover-b.png", kind: "image", mimeType: "image/png", size: 2234 },
+      { path: "/tmp/pipi-delivery/kinetic-showreel.mp4", name: "kinetic-showreel.mp4", kind: "file", mimeType: "video/mp4", size: 998877 },
+    ]);
+    expect(delivery.text).not.toContain("Attachments supplied with this message");
+    expect(delivery.text).not.toContain("<attachment");
+    expect(delivery.text).not.toContain("<pipi-message");
+  }
+  expect(sameVisualRows(reloaded.rows(), live.rows())).toBe(true);
+
+  const staged = new Transcript();
+  expect(staged.stageUser(musicDeliveryWire, [deliveryPng("cover-a")])).toBeUndefined();
+  expect(staged.rows().some((row) => row.kind === "user" && row.text.includes("<pipi-message"))).toBe(false);
+});
+
+test("delivery envelopes parse legal attribute order and keep each attachment block with its own envelope", () => {
+  const firstFiles = [
+    {
+      path: "/tmp/pipi-delivery/first.png",
+      kind: "image" as const,
+      mime: "image/png",
+      size: 11,
+      line: '- image: "/tmp/pipi-delivery/first.png" (image/png, 1x1, 11 bytes) — also attached inline as image input',
+    },
+  ];
+  const secondFiles = [
+    {
+      path: "/tmp/pipi-delivery/second.mp4",
+      kind: "file" as const,
+      mime: "video/mp4",
+      size: 22,
+      line: '- file: "/tmp/pipi-delivery/second.mp4" (video/mp4, 22 bytes)',
+    },
+  ];
+  const wire = [
+    '<pipi-message at="20" status="working" agent="Antigravity" title="First &amp; One" from="s_first" extra="ignored">',
+    "first answer",
+    "</pipi-message>",
+    "",
+    deliveryAttachmentNoise(firstFiles),
+    "",
+    "<pipi-message title='Second' from='s_second' agent='Pi' status='idle' at='10'>",
+    "second answer",
+    "</pipi-message>",
+    "",
+    deliveryAttachmentNoise(secondFiles),
+    "",
+    "[Image omitted: too large even after resizing to 2000x2000 (5.2MB). The model did not receive this image.]",
+  ].join("\n");
+
+  const deliveries = pippiDeliveries(wire);
+  expect(deliveries).toHaveLength(2);
+  expect(deliveries?.[0]).toMatchObject({ from: "s_first", fromTitle: "First & One", agent: "Antigravity", status: "working", at: 20, text: "first answer" });
+  expect(deliveries?.[0].attachments?.map((file) => file.path)).toEqual(["/tmp/pipi-delivery/first.png"]);
+  expect(deliveries?.[1]).toMatchObject({ from: "s_second", fromTitle: "Second", agent: "Pi", status: "idle", at: 10, text: "second answer" });
+  expect(deliveries?.[1].attachments?.map((file) => file.path)).toEqual(["/tmp/pipi-delivery/second.mp4"]);
+  expect(pippiDeliveries("<pipi-message>not a daemon envelope</pipi-message>")).toBeUndefined();
+  expect(pippiDeliveries('<pipi-message from="s_child" status="idle">missing fields</pipi-message>')).toBeUndefined();
 });

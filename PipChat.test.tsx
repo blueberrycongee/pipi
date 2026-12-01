@@ -1,5 +1,8 @@
+import * as fs from "fs/promises";
 import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
+import wideImagePicture from "./dev/media-fixture-wide.png";
+import wideVideoUrl from "./dev/media-fixture-wide.mp4";
 
 // Pip (Personal Agent, persona: true) non-streaming IM interaction + avatar click-open live status:
 //
@@ -360,6 +363,76 @@ test("Pip status card keeps a long command concise, truncated, and click-only", 
   expect(detail.height).toBeLessThanOrEqual(18);
 });
 
+test("a persona question arrives in the message stream while the composer stays usable", async () => {
+  const app = await launch();
+  await app.waitFor("text:What are we building?");
+  await app.press("id:sidebar-pip");
+  await app.waitFor("text:Hey, I'm Pip.");
+
+  await app.type("label:Message", "ask a question");
+  await app.submit("label:Message");
+  await app.waitFor("id:question-form");
+  await app.wait(220);
+
+  // The card is a left-aligned conversation bubble, not a composer takeover, and it carries no engine nameplate.
+  expect(app.count("label:Conversation >> id:question-form")).toBe(1);
+  expect(app.count("id:composer-docked >> id:question-form")).toBe(0);
+  expect(app.count("id:persona-question-bubble")).toBe(1);
+  expect(app.count("id:persona-question-bubble >> text:Antigravity")).toBe(0);
+  expect(app.count("id:question-to-draft")).toBe(0);
+  expect(app.count("id:persona-question-bubble >> text:1 / 2")).toBe(1);
+
+  // At the followed tail it is fully in view above a still-visible message bar.
+  const card = app.layout("id:persona-question-bubble");
+  const bar = app.layout("id:composer-message-bar");
+  expect(card).toBeTruthy();
+  expect(bar).toBeTruthy();
+  expect(card!.clipped).toBe(false);
+  expect(bar!.clipped).toBe(false);
+  expect(card!.y + card!.height).toBeLessThanOrEqual(bar!.y + 1);
+
+  // While the composer owns keyboard focus, plain digits type into it instead of picking answers.
+  await app.keyboard.press("1");
+  expect(app.value("label:Message")).toBe("1");
+  await app.wait(180);
+  expect(app.texts()).not.toContain("Which toppings do you want?");
+  await app.keyboard.press("backspace");
+  expect(app.value("label:Message")).toBe("");
+
+  // The stepped pager moves freely between questions.
+  await app.press("label:Next question");
+  await app.waitFor("text:Which toppings do you want?");
+  await app.press("label:Previous question");
+  await app.waitFor("text:Which fruit should we use for the recipe?");
+
+  // Options, Other…, step advance and submission all work from the bubble.
+  await app.press("text:Other…");
+  await app.type("label:Custom answer for Which fruit should we use for the recipe?", "Mango");
+  await app.press("id:question-next");
+  await app.waitFor("text:Which toppings do you want?");
+  await app.press("text:Honey");
+
+  // Enter in the focused composer remains the composer's key; it does not submit the form early.
+  await app.type("id:composer-input", "");
+  await app.keyboard.press("enter");
+  expect(app.shows("id:question-form")).toBe(true);
+
+  await app.press("id:question-submit");
+  await app.waitFor('text:Answers received: {"q1_other":"Mango","q2":["1"]}');
+  expect(app.texts()).toContain("Which fruit should we use for the recipe?: Mango\nWhich toppings do you want?: Honey");
+  await app.waitUntil(() => !app.shows("id:question-form"));
+  expect(app.count("id:persona-question-bubble")).toBe(0);
+
+  // Skipping is the same clean end: no modal, no takeover residue, just the agent's reply.
+  await app.type("label:Message", "ask a question");
+  await app.submit("label:Message");
+  await app.waitFor("id:question-form");
+  await app.press("id:question-skip");
+  await app.waitFor("text:Question declined.");
+  await app.waitUntil(() => !app.shows("id:question-form"));
+  expect(app.count("id:persona-question-bubble")).toBe(0);
+}, 30000);
+
 test("Pip SMS bubbles display malformed strong emphasis edge whitespace as bold text", async () => {
   const reply = [
     "Here are the directions:",
@@ -384,6 +457,151 @@ test("Pip SMS bubbles display malformed strong emphasis edge whitespace as bold 
   expect(showsInChat(app, "prototype 方向")).toBe(true);
   expect(showsInChat(app, "release 计划")).toBe(true);
   expect(showsInChat(app, "final 验收")).toBe(true);
+});
+
+test("inline media cards stay inside their Pip bubbles in the main pane and a narrow split", async () => {
+  const tmpDir = `/tmp/pipi-pip-video-${Date.now()}`;
+  await fs.mkdir(tmpDir, { recursive: true });
+  const videoPath = `${tmpDir}/skybreaker-final.mp4`;
+  const imagePath = `${tmpDir}/wide-diagram.png`;
+  const audioPath = `${tmpDir}/voice-note.wav`;
+  await fs.writeFile(videoPath, new Uint8Array(await (await fetch(wideVideoUrl)).arrayBuffer()));
+  await fs.writeFile(imagePath, new Uint8Array(await (await fetch(wideImagePicture.url)).arrayBuffer()));
+  await fs.writeFile(audioPath, "voice note fixture");
+  const reply = [
+    `Here is the final cut: [skybreaker-final.mp4](${videoPath})`,
+    `Here is the wide shot: ![Wide diagram](${imagePath})`,
+    `Here is the voice note: [voice-note.wav](${audioPath})`,
+  ].join("\n\n");
+
+  try {
+    const app = await launch({ "harness.reply": reply });
+    await app.press("id:sidebar-pip");
+    await app.waitFor("text:Hey, I'm Pip.");
+    await app.type("label:Message", "show inline media");
+    await app.submit("label:Message");
+    for (const card of ["media-video-card", "media-image-card", "media-audio-card"]) {
+      await app.waitFor(`id:${card}`, { timeout: 10_000 });
+    }
+    await app.wait(100);
+
+    const expectInsideBubble = (target: App, scope: string, card: string) => {
+      const mediaSelector = `${scope}id:${card}`;
+      const bubbleSelector = `${scope}id:pip-sms-bubble`;
+      const media = target.layout(mediaSelector)!;
+      expect(media).toBeTruthy();
+      const bubbleCount = target.count(bubbleSelector);
+      const bubbles = Array.from({ length: bubbleCount }, (_, index) => target.layout(`${bubbleSelector} >> nth=${index}`)).filter((box) => box !== null);
+      const bubble = bubbles
+        .filter((box) => media.y >= box.y - 0.5 && media.y + media.height <= box.y + box.height + 0.5)
+        .sort((a, b) => a.height - b.height)[0];
+      expect(bubble).toBeTruthy();
+      expect(media.x).toBeGreaterThanOrEqual(bubble!.x + 13.5);
+      expect(media.x + media.width).toBeLessThanOrEqual(bubble!.x + bubble!.width - 13.5);
+    };
+
+    const expectVideoControlsInside = (target: App, scope: string) => {
+      const media = target.layout(`${scope}id:media-video-card`)!;
+      const frame = target.layout(`${scope}id:media-video-frame`)!;
+      expect(frame).toBeTruthy();
+      expect(Math.abs(frame.width - media.width)).toBeLessThanOrEqual(2.5);
+      expect(media.width).toBeLessThanOrEqual(520);
+      expect(media.width).toBeGreaterThan(0);
+      const ratio = frame.height / frame.width;
+      expect(ratio).toBeGreaterThan(0.54);
+      expect(ratio).toBeLessThan(0.59);
+      for (const selector of ["label:Play", "label:Seek video", "label:Mute", "label:Expand", "label:Show in Finder"]) {
+        const control = target.layout(`${scope}id:media-video-card >> ${selector}`);
+        expect(control).toBeTruthy();
+        expect(control!.x).toBeGreaterThanOrEqual(media.x - 0.5);
+        expect(control!.x + control!.width).toBeLessThanOrEqual(media.x + media.width + 0.5);
+      }
+    };
+
+    const expectAllCards = (target: App, scope: string) => {
+      for (const card of ["media-video-card", "media-image-card", "media-audio-card"]) {
+        expectInsideBubble(target, scope, card);
+      }
+      expectVideoControlsInside(target, scope);
+    };
+
+    expectAllCards(app, "");
+
+    const splitApp = await launch({ "harness.reply": reply });
+    await splitApp.waitFor("text:What are we building?");
+    await splitApp.dragAndHold("id:sidebar-pip", { x: 860, y: 160 });
+    await splitApp.waitFor("id:split-drop-right");
+    await splitApp.drop();
+    await splitApp.waitFor("id:split-pane");
+    await splitApp.waitFor("id:split-pane >> text:Hey, I'm Pip.");
+    await splitApp.type("id:split-composer-input", "show inline media");
+    await splitApp.press("id:split-send");
+    for (const card of ["media-video-card", "media-image-card", "media-audio-card"]) {
+      await splitApp.waitFor(`id:split-pane >> id:${card}`, { timeout: 10_000 });
+    }
+    await splitApp.wait(100);
+    expectAllCards(splitApp, "id:split-pane >> ");
+  } finally {
+    await fs.unlink(videoPath).catch(() => undefined);
+    await fs.rmdir(tmpDir).catch(() => undefined);
+  }
+}, 120000);
+
+test("a live edited badge appears inline without moving the bubble or the next row", async () => {
+  const history = [
+    ...Array.from({ length: 13 }, (_, i) => [
+      { role: "user", content: `edit jump question ${i}`, timestamp: i * 10 + 1 },
+      { role: "assistant", content: [{ type: "text", text: `edit jump answer ${i}` }], provider: "test", model: "test", timestamp: i * 10 + 2, stopReason: "stop" },
+    ]).flat(),
+    { role: "user", content: "keep this answer current", timestamp: 200 },
+    { role: "assistant", content: [{ type: "text", text: "Original" }], provider: "test", model: "test", timestamp: 201, stopReason: "stop", editKey: "live-edit" },
+  ];
+  const app = await launch({
+    "harness.scenario": "history",
+    "harness.history": JSON.stringify(history),
+  });
+  await app.press("id:sidebar-pip");
+  await app.waitFor("text:Original");
+  await app.wait(300);
+
+  const prompt = "trigger edit-after=live-edit|Original|Updated";
+  await app.type("label:Message", prompt);
+  await app.submit("label:Message");
+  await app.waitFor("text:Here is the plan.", { timeout: 10_000 });
+  await app.waitUntil(() => app.shows("label:Send"), { timeout: 10_000 });
+  await app.wait(500);
+  expect(app.count("id:pip-message-edited")).toBe(0);
+
+  const targetBeforeEdit = app.layout("text:Original")!;
+  const nextBeforeEdit = app.layout(`text:${prompt}`)!;
+  const bubbleCountBeforeEdit = app.count("id:pip-sms-bubble");
+  let blankFrames = 0;
+  let countChanged = false;
+  let sawEdited = false;
+  for (let elapsed = 0; elapsed < 2_000; elapsed += 16) {
+    if (app.count("id:pip-sms-bubble") !== bubbleCountBeforeEdit) countChanged = true;
+    if (app.count("text:Original") + app.count("text:Updated") === 0) blankFrames++;
+    if (app.count("id:pip-message-edited") > 0) {
+      sawEdited = true;
+      break;
+    }
+    await app.wait(16);
+  }
+  expect(sawEdited).toBe(true);
+  expect(blankFrames).toBe(0);
+  expect(countChanged).toBe(false);
+  await app.wait(100);
+
+  const targetAfterEdit = app.layout("text:Updated")!;
+  const nextAfterEdit = app.layout(`text:${prompt}`)!;
+  const edited = app.layout("id:pip-message-edited")!;
+  expect(targetAfterEdit.height).toBe(targetBeforeEdit.height);
+  expect(Math.abs(targetAfterEdit.y - targetBeforeEdit.y)).toBeLessThanOrEqual(0.5);
+  expect(Math.abs(nextAfterEdit.y - nextBeforeEdit.y)).toBeLessThanOrEqual(0.5);
+  expect(edited.height).toBe(14);
+  const targetTextBottom = targetAfterEdit.y + targetAfterEdit.height;
+  expect(edited.y - targetTextBottom).toBeGreaterThanOrEqual(8);
+  expect(edited.y - targetTextBottom).toBeLessThanOrEqual(10.5);
 });
 
 test("edited Pip messages expand older versions inline above the latest bubble without moving Edited", async () => {

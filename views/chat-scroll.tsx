@@ -1,6 +1,7 @@
 import { cleanup, createAnimatedValue, effect, reduceMotion, signal, Text, untracked, View } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import { tr } from "../lib/i18n";
+import { glassDuringResize } from "../lib/resize";
 import { FONT_SIZES } from "../store/prefs";
 import { Icon } from "../ui/Icon";
 import { EASING, SPRING } from "../ui/motion";
@@ -109,7 +110,7 @@ export function ScrollToBottomPill(props: { visible: boolean; bottom: number; on
           onPress={props.onPress}
           accessibilityLabel={tr("Scroll to bottom", "滚动到底部")}
           class={`pointer-events-auto ${uiHeight(28)} flex-row items-center gap-1.5 rounded-full px-3 ${POPUP} ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:bg-muted/80 active:bg-muted`}
-          style={GLASS_REGULAR}
+          style={glassDuringResize(GLASS_REGULAR)}
         >
           <Text class={`${uiType("xs")} font-medium text-foreground`}>{tr("Jump to latest", "回到最新")}</Text>
           <View class="rotate-180">

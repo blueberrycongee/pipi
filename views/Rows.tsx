@@ -3,7 +3,7 @@ import type { JSX, ScrollEvent, ViewRef } from "nsh";
 import { Collapsible, TextView } from "nsh/base";
 import { Menu } from "nsh/desktop";
 import { clip } from "../lib/format";
-import { activeLanguage, tr } from "../lib/i18n";
+import { activeLanguage, tr, tf, tp } from "../lib/i18n";
 import { type DocPart, replyExcerpt, splitDocMessage } from "../lib/doc-wire";
 import { edgeFadeMask } from "../lib/scroll-mask";
 import {
@@ -520,7 +520,7 @@ function UserImages(props: {
       kind: "image",
       title:
         totalCount() > 1
-          ? tr(`Image ${idx + 1} of ${totalCount()}`, `图片 ${idx + 1} / ${totalCount()}`)
+          ? tf("Image {idx} of {totalCount}", "图片 {idx} / {totalCount}", {"idx": idx + 1, "totalCount": totalCount()})
           : tr("Image", "图片"),
       src: `data:${img.mimeType};base64,${img.data}`,
       mimeType: img.mimeType,
@@ -538,7 +538,7 @@ function UserImages(props: {
         >
           <Icon name="image" size={14} tone="muted-foreground" />
           <Text class={`${uiType("xs")} text-muted-foreground`}>
-            {tr(props.missing === 1 ? "1 image" : `${props.missing} images`, `${props.missing} 张图片`)}
+            {tp(props.missing, "{count} image", "{count} images", "{count} 张图片")}
           </Text>
         </View>
       }
@@ -557,7 +557,7 @@ function UserImages(props: {
               onContextMenu={props.onContextMenu}
               accessibilityLabel={
                 totalCount() > 1
-                  ? tr(`Preview image ${index() + 1}`, `预览第 ${index() + 1} 张图片`)
+                  ? tf("Preview image {index}", "预览第 {index} 张图片", {"index": index() + 1})
                   : tr("Preview image", "预览图片")
               }
               tooltip={tip(tr("Preview image", "预览图片"))}
@@ -569,7 +569,7 @@ function UserImages(props: {
                 style={{ objectFit: "cover" }}
                 accessibilityLabel={
                   totalCount() > 1
-                    ? tr(`Sent image ${index() + 1}`, `已发送的图片 ${index() + 1}`)
+                    ? tf("Sent image {index}", "已发送的图片 {index}", {"index": index() + 1})
                     : tr("Sent image", "已发送的图片")
                 }
               />
@@ -730,7 +730,7 @@ function UserDeliveryRetry(props: { row: DisplayUserRow }) {
   );
 }
 
-function UserRow(props: { row: DisplayUserRow }) {
+function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
   // The fork command names a message by its place among the user's messages on screen.
   const ordinal = () =>
     transcriptRows()
@@ -775,7 +775,7 @@ function UserRow(props: { row: DisplayUserRow }) {
   const foldable = () => {
     const measured = userLineCounts()[measureKey()];
     if (measured !== undefined) return measured > USER_FOLD_LINES;
-    return hardBreakLines(said()) > USER_FOLD_LINES || roughUserLines(said(), currentSmsBubbleInnerWidth(), readingSize() / FONT_SIZES.reading.default) >= USER_PREFOLD_LINES;
+    return hardBreakLines(said()) > USER_FOLD_LINES || roughUserLines(said(), currentSmsBubbleInnerWidth(props.presence?.throwSurface), readingSize() / FONT_SIZES.reading.default) >= USER_PREFOLD_LINES;
   };
   const folded = () => foldable() && !open();
   const fold = () => toggle(props.row.id, false);
@@ -835,8 +835,8 @@ function UserRow(props: { row: DisplayUserRow }) {
     () => "right",
     {
       enabled: isSms,
-      skip: () => isSms() && wasSmsBubbleThrown(props.row.id),
-      traceHidden: () => isSms() && isSmsBubbleFlying(props.row.id),
+      skip: () => isSms() && wasSmsBubbleThrown(props.row.id, props.presence?.throwSurface),
+      traceHidden: () => isSms() && isSmsBubbleFlying(props.row.id, props.presence?.throwSurface),
     },
   );
 
@@ -915,10 +915,10 @@ function UserRow(props: { row: DisplayUserRow }) {
     const rowId = props.row.id;
     const node = bubbleNode();
     if (!isSms() || !node) return;
-    const unregister = registerThrowBubbleNode(rowId, node);
+    const unregister = registerThrowBubbleNode(rowId, node, props.presence?.throwSurface);
     if (unregister) cleanup(unregister);
   });
-  const flying = () => isSms() && isSmsBubbleFlying(props.row.id);
+  const flying = () => isSms() && isSmsBubbleFlying(props.row.id, props.presence?.throwSurface);
   effect(() => {
     const inFlight = flying();
     untracked(() => {
@@ -1420,7 +1420,7 @@ function Output(props: { text: string; command?: string; tone?: "error"; insetCl
         </Text>
       </If>
       <If when={shown().hidden > 0}>
-        <Text class={`pt-2 ${uiType("xs")} text-subtle`}>{tr(`${shown().hidden} more lines not shown`, `另有 ${shown().hidden} 行未显示`)}</Text>
+        <Text class={`pt-2 ${uiType("xs")} text-subtle`}>{tf("{hidden} more lines not shown", "另有 {hidden} 行未显示", {"hidden": shown().hidden})}</Text>
       </If>
     </View>
   );
@@ -1448,7 +1448,7 @@ function ToolDetail(props: { row: ToolRow; insetClass?: string }) {
     if (props.row.output) return props.row.output;
     if (props.row.status === "call") return tr("Writing tool arguments…", "正在生成调用参数…");
     if (props.row.status === "queued" || props.row.status === "running") return tr("Running…", "正在运行…");
-    if (props.row.images) return media().length > 0 ? "" : tr(`${props.row.images} image${props.row.images === 1 ? "" : "s"} returned.`, `返回了 ${props.row.images} 张图片。`);
+    if (props.row.images) return media().length > 0 ? "" : tp(props.row.images, "{count} image returned.", "{count} images returned.", "返回了 {count} 张图片。");
     if (command()) return "";
     const rawArgs = JSON.stringify(props.row.args ?? {}, null, 2);
     return rawArgs && rawArgs !== "{}" ? rawArgs : tr("Completed with no output.", "已完成，无额外输出。");
@@ -1761,7 +1761,7 @@ function BashRow(props: { row: Extract<Row, { kind: "bash" }> }) {
     props.row.cancelled
       ? tr("cancelled", "已取消")
       : props.row.exitCode
-        ? tr(`exit ${props.row.exitCode}`, `退出码 ${props.row.exitCode}`)
+        ? tf("exit {exitCode}", "退出码 {exitCode}", {"exitCode": props.row.exitCode})
         : props.row.truncated
           ? tr("truncated", "已截断")
           : "";
@@ -1892,11 +1892,23 @@ function DeliveryRow(props: { row: DeliveryItem }) {
   const open = () => isOpen(props.row.id, false);
   const label = () =>
     props.row.status === "blocked"
-      ? tr(`${props.row.fromTitle} is waiting on you`, `「${props.row.fromTitle}」在等待你确认`)
+      ? tf("{fromTitle} is waiting on you", "「{fromTitle}」在等待你确认", {"fromTitle": props.row.fromTitle})
       : props.row.status === "failed"
-        ? tr(`${props.row.fromTitle} stopped`, `「${props.row.fromTitle}」已停止`)
-        : tr(`Answer from ${props.row.fromTitle}`, `「${props.row.fromTitle}」的回答`);
-  const media = () => extractDeliveryMedia(props.row.text, workspacePath(), backend().home(), props.row.id);
+        ? tf("{fromTitle} stopped", "「{fromTitle}」已停止", {"fromTitle": props.row.fromTitle})
+        : tf("Answer from {fromTitle}", "「{fromTitle}」的回答", {"fromTitle": props.row.fromTitle});
+  const media = () => {
+    const items = [
+      ...extractDeliveryMedia(props.row.text, workspacePath(), backend().home(), props.row.id),
+      ...(props.row.attachments ?? []).map((file, index) => fileAttachmentToMedia(file, `${props.row.id}:att:${index}`)),
+    ];
+    const seen = new Set<string>();
+    return items.filter((item) => {
+      const key = item.path ? `path:${item.path}` : item.src ? `src:${item.src}` : item.remoteUrl ? `url:${item.remoteUrl}` : `id:${item.id}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  };
   return (
     <Collapsible
       open={open()}
@@ -1939,6 +1951,7 @@ function DeliveryRow(props: { row: DeliveryItem }) {
       }
     >
       <View
+        testID="delivery-row"
         role="button"
         onPress={() => toggle(props.row.id, false)}
         accessibilityState={{ expanded: open() }}
@@ -1954,7 +1967,7 @@ function DeliveryRow(props: { row: DeliveryItem }) {
         <IconButton
           icon="external"
           size="sm"
-          label={tr(`Open ${props.row.fromTitle}`, `打开「${props.row.fromTitle}」`)}
+          label={tf("Open {fromTitle}", "打开「{fromTitle}」", {"fromTitle": props.row.fromTitle})}
           onPress={() => openDaemonSession(props.row.from)}
         />
         <View class="h-px flex-1 bg-border" />
@@ -1996,15 +2009,15 @@ function deliverySessions(items: readonly DeliveryItem[]): DeliverySessionSummar
 
 /** Adjacent deliveries folded into one quiet rule; its expansion names the sessions, never a stack of cards. */
 function DeliveryGroupRowView(props: { row: Extract<DisplayRow, { kind: "delivery-group" }> }) {
-  const choiceId = () => `delivery-group:${props.row.id}`;
+  const choiceId = () => props.row.id;
   const open = () => isOpen(choiceId(), false);
   const sessions = () => deliverySessions(props.row.items);
   const single = () => (sessions().length === 1 ? sessions()[0] : undefined);
   const label = () => {
     const count = props.row.items.length;
     const one = single();
-    if (one) return tr(`${count} replies from “${one.title}”`, `「${one.title}」的 ${count} 条回答`);
-    return tr(`${count} replies from ${sessions().length} sessions`, `收到 ${sessions().length} 个会话的 ${count} 条回答`);
+    if (one) return tf("{count} replies from “{title}”", "「{title}」的 {count} 条回答", {"count": count, "title": one.title});
+    return tf("{count} replies from {sessions} sessions", "收到 {count} 个会话的 {sessions} 条回答", {"count": count, "sessions": sessions().length});
   };
   return (
     <Collapsible
@@ -2017,7 +2030,7 @@ function DeliveryGroupRowView(props: { row: Extract<DisplayRow, { kind: "deliver
               testID={`delivery-group-open-${session.from}`}
               role="button"
               onPress={() => openDaemonSession(session.from)}
-              accessibilityLabel={tr(`Open ${session.title}`, `打开「${session.title}」`)}
+              accessibilityLabel={tf("Open {title}", "打开「{title}」", {"title": session.title})}
               class={`${uiHeight(24)} select-none flex-row items-center gap-2 rounded-md corner-squircle px-2 ${PRESS} ${FOCUS_RING} hover:bg-accent active:bg-accent`}
             >
               <Icon name="agents" size={12} tone="subtle" />
@@ -2053,7 +2066,7 @@ function DeliveryGroupRowView(props: { row: Extract<DisplayRow, { kind: "deliver
             <IconButton
               icon="external"
               size="sm"
-              label={tr(`Open ${session().title}`, `打开「${session().title}」`)}
+              label={tf("Open {title}", "打开「{title}」", {"title": session().title})}
               onPress={() => openDaemonSession(session().from)}
             />
           )}
@@ -2140,7 +2153,7 @@ function TranscriptRowInner(props: { row: ChatRow; activityMaxHeight: number; pr
   };
   const renderBody = () => (
     <>
-      <If when={of("user")}>{(row) => <UserRow row={row()} />}</If>
+      <If when={of("user")}>{(row) => <UserRow row={row()} presence={props.presence} />}</If>
       <If when={of("turn")}>{(row) => <TurnHeaderView row={row()} />}</If>
       <If when={of("activity")}>{(row) => <ActivityView row={row()} maxHeight={props.activityMaxHeight} />}</If>
       <If when={of("prose")}>{(row) => <ProseBlock row={row()} />}</If>
@@ -2178,7 +2191,7 @@ function TranscriptRowInner(props: { row: ChatRow; activityMaxHeight: number; pr
   const needsOuterPipAvatar = () => props.row.kind !== "pip-bubble" && Boolean(pipSlot()?.tail);
   const needsOuterPipIndent = () => props.row.kind !== "pip-bubble" && Boolean(pipSlot()?.indent);
 
-  const lag = useBubbleLag(() => props.row.id);
+  const lag = useBubbleLag(() => props.row.id, props.presence?.throwSurface);
   let cellNode: ViewRef | undefined;
   traceMotion(() => `${props.row.kind}:${props.row.id}`, { lag }, () => cellNode);
   const rowStyle = { opacity: entrance.opacity, transform: [{ translateY: Animated.add(entrance.transform[0].translateY, lag) }] };

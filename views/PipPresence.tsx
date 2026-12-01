@@ -2,7 +2,7 @@ import { Animated, Canvas, cleanup, computed, createAnimatedValue, effect, keyma
 import type { CanvasRenderingContext2D, CompositeAnimation, JSX, ScrollRef, ViewRef } from "nsh";
 import { Button as BaseButton, Popover, TextView } from "nsh/base";
 import { Menu } from "nsh/desktop";
-import { activeLanguage, tr } from "../lib/i18n";
+import { activeLanguage, tf, tr } from "../lib/i18n";
 import { replyExcerpt } from "../lib/doc-wire";
 import { mendSettledStrongEmphasis } from "../lib/mend";
 import { pipAnchor } from "../lib/pip-anchors";
@@ -15,7 +15,7 @@ import {
   spokenDuration,
 } from "../pi/turns";
 import type { MessageVersion } from "../pi/protocol";
-import { stripRunawayProtocolShell, visibleEditVersions } from "../pi/transcript";
+import { stripRunawayProtocolShell, stripSilentProtocol, visibleEditVersions } from "../pi/transcript";
 import {
   activeAgent,
   activePersonaCoat,
@@ -57,7 +57,7 @@ import {
   useSmsCompanionEntrance,
 } from "../ui/motion";
 import { traceMotion } from "../ui/motion-trace";
-import { activeThrowFlights, noteThrowWorkingFooterHeight } from "../ui/pip-throw";
+import { activeThrowFlights, noteThrowWorkingFooterHeight, type SmsThrowSurface } from "../ui/pip-throw";
 import { FOCUS_RING, HOVER_REVEAL, POPUP, PRESS, PRESS_SCALE } from "../ui/styles";
 import { uiType } from "../ui/typography";
 import { PersonaAvatar } from "./PersonaAvatar";
@@ -309,6 +309,8 @@ export interface PipPresenceScope {
   hasRows?: () => boolean;
   /** Whether persona message interactions should use the primary pane's global menu/scope. */
   interactive?: () => boolean;
+  /** Isolated Throw + Morph/footer state owned by this persona surface. */
+  throwSurface?: SmsThrowSurface;
 }
 
 const scopedStatus = (scope: PipPresenceScope | undefined) => () => scope?.status?.() ?? pipLiveStatus();
@@ -354,15 +356,12 @@ function PipStatusCard(props: {
   const idleTurnLine = () => {
     const meta = props.turnMeta?.();
     if (!meta || status().active) return "";
-    const zh = activeLanguage() === "zh";
     const parts: string[] = [];
     if (meta.durationMs !== undefined) {
       parts.push(
         meta.durationMs < 1000
           ? tr("Under 1s", "不到 1 秒")
-          : zh
-            ? `用时 ${spokenDuration(meta.durationMs, true)}`
-            : `Finished in ${spokenDuration(meta.durationMs, false)}`,
+          : tf("Finished in {duration}", "用时 {duration}", { duration: spokenDuration(meta.durationMs, activeLanguage()) }),
       );
     }
     if (meta.summary) parts.push(meta.summary);
@@ -710,17 +709,34 @@ function TypingBubbleHandoff(props: { show: () => boolean; onMountedChange?: (mo
  * slot collapses to 0pt at rest and opens to 36pt (8pt over the 28pt row) as a send —
  * already during Throw + Morph — or the run itself asks for it.
  */
-export function PipWorkingFooter(props: { anchor?: (node: ViewRef | undefined) => void; active?: () => boolean; onSpaceOpenChange?: (open: boolean) => void; presence?: PipPresenceScope }) {
+export function PipWorkingFooter(props: { anchor?: (node: ViewRef | undefined) => void; active?: () => boolean; suppressed?: () => boolean; onSpaceOpenChange?: (open: boolean) => void; presence?: PipPresenceScope }) {
   const isSurfaceActive = () => (props.active ? props.active() : true);
-  const isChatActive = () => isSurfaceActive() && (props.presence?.active?.() ?? (isRunning() || waitingCount() > 0 || isStopping()));
   const conversationHasRows = () => props.presence?.hasRows?.() ?? transcriptRows().length > 0;
   const liveStatus = () => props.presence?.status?.() ?? pipLiveStatus();
+  const quietBackgroundWake = () => {
+    if (!isSurfaceActive() || !isRunning()) return false;
+    const phase = liveStatus().phase;
+    if (phase !== "thinking" && phase !== "tool" && phase !== "writing") return false;
+    const rows = transcriptRows();
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const row = rows[i];
+      if (row.kind === "text") {
+        if (stripSilentProtocol(row.text).trim()) return false;
+        continue;
+      }
+      if (row.kind === "thinking" || row.kind === "tool") continue;
+      if (row.kind === "delivery") return true;
+      return false;
+    }
+    return false;
+  };
+  const isChatActive = () => isSurfaceActive() && !quietBackgroundWake() && !(props.suppressed?.() ?? false) && (props.presence?.active?.() ?? (isRunning() || waitingCount() > 0 || isStopping()));
   const leavingSurface = () => props.presence?.leaving?.() ?? isLeavingSession();
   const stoppingNow = () => (props.presence?.status ? props.presence.status().phase === "stopping" : isStopping());
   const alreadyWorking = untracked(() => isChatActive() && conversationHasRows());
   const shown = signal(alreadyWorking);
-  const spaceOpen = signal(untracked(() => (isChatActive() || (isSurfaceActive() && activeThrowFlights().length > 0)) && conversationHasRows()));
-  const throwBridge = signal(untracked(() => isSurfaceActive() && activeThrowFlights().length > 0));
+  const spaceOpen = signal(untracked(() => (isChatActive() || (isSurfaceActive() && activeThrowFlights(props.presence?.throwSurface).length > 0)) && conversationHasRows()));
+  const throwBridge = signal(untracked(() => isSurfaceActive() && activeThrowFlights(props.presence?.throwSurface).length > 0));
   let bridgeTimer: ReturnType<typeof setTimeout> | undefined;
   const cardOpen = signal(false);
   const opacity = createAnimatedValue(alreadyWorking ? 1 : 0);
@@ -749,7 +765,7 @@ export function PipWorkingFooter(props: { anchor?: (node: ViewRef | undefined) =
     const returning = !wasSurfaceActive;
     wasSurfaceActive = true;
     const active = isChatActive();
-    const flying = activeThrowFlights().length > 0;
+    const flying = activeThrowFlights(props.presence?.throwSurface).length > 0;
     const bridging = throwBridge();
     const reserve = active || flying || bridging;
     const reduced = reduceMotion();
@@ -768,7 +784,7 @@ export function PipWorkingFooter(props: { anchor?: (node: ViewRef | undefined) =
           throwBridge.set(false);
         }, 650);
       }
-      noteThrowWorkingFooterHeight(reserve ? 36 : 0);
+      noteThrowWorkingFooterHeight(reserve ? 36 : 0, props.presence?.throwSurface);
       if (reserve !== spaceOpen()) {
         spaceOpen.set(reserve);
         if (!returning) props.onSpaceOpenChange?.(reserve);
@@ -1103,18 +1119,20 @@ export function PipBubbleView(props: {
           </View>
         </If>
         <If when={editVersions().length > 1}>
-          <View
-            testID={surfaceActive() ? "pip-message-edited" : undefined}
-            role="button"
-            accessibilityLabel={tr("Edited", "已编辑")}
-            accessibilityState={{ expanded: historyOpen() }}
-            onMouseEnter={() => enterEditHistory(historyKey(), "trigger")}
-            onMouseLeave={() => leaveEditHistory(historyKey(), "trigger")}
-            onPress={() => toggleEditHistoryPin(historyKey())}
-            onKeyDown={(e) => { if ((e.key === "Escape" || e.key === "escape") && !editHistoryEscapeBlocked()) closeEditHistory(historyKey()); }}
-            class={`self-start px-1 py-1 hover:opacity-80 ${FOCUS_RING}`}
-          >
-            <Text class={`${uiType("2xs")} text-subtle`}>{tr("Edited", "已编辑")}</Text>
+          <View class="relative h-0 w-full overflow-visible" style={{ pointerEvents: "box-none" }}>
+            <View
+              testID={surfaceActive() ? "pip-message-edited" : undefined}
+              role="button"
+              accessibilityLabel={tr("Edited", "已编辑")}
+              accessibilityState={{ expanded: historyOpen() }}
+              onMouseEnter={() => enterEditHistory(historyKey(), "trigger")}
+              onMouseLeave={() => leaveEditHistory(historyKey(), "trigger")}
+              onPress={() => toggleEditHistoryPin(historyKey())}
+              onKeyDown={(e) => { if ((e.key === "Escape" || e.key === "escape") && !editHistoryEscapeBlocked()) closeEditHistory(historyKey()); }}
+              class={`absolute left-0 top-px h-3.5 flex-row items-center px-1 hover:opacity-80 ${FOCUS_RING}`}
+            >
+              <Text class={`${uiType("2xs")} text-subtle`}>{tr("Edited", "已编辑")}</Text>
+            </View>
           </View>
         </If>
       </View>

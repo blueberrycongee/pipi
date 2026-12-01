@@ -1,5 +1,5 @@
 import { basename } from "../lib/format";
-import type { Lang } from "../lib/i18n";
+import { tfFor, tpFor, trFor, type Lang } from "../lib/i18n";
 import {
   extractMarkdownMediaPaths,
   extractPresentedMedia,
@@ -423,12 +423,12 @@ export function describeToolCall(row: ToolRow, lang: Lang): ToolPresentation {
       } else if (offset !== undefined) {
         range = `L${offset}+`;
       }
-      const verb = active ? (zh ? "正在读取" : "Reading") : failed ? (zh ? "读取失败" : "Failed to read") : zh ? "读取" : "Read";
+      const verb = active ? (trFor(lang, "Reading", "正在读取")) : failed ? (trFor(lang, "Failed to read", "读取失败")) : trFor(lang, "Read", "读取");
       return {
         category,
         icon,
         verb,
-        target: shortFileTarget(rawPath) || (zh ? "文件" : "file"),
+        target: shortFileTarget(rawPath) || (trFor(lang, "file", "文件")),
         meta: range,
         monoTarget: Boolean(rawPath),
       };
@@ -436,12 +436,12 @@ export function describeToolCall(row: ToolRow, lang: Lang): ToolPresentation {
 
     case "edit": {
       const rawPath = pickStr(args, "path", "Path", "file_path", "filePath", "file", "target_file");
-      const verb = active ? (zh ? "正在更新" : "Updating") : failed ? (zh ? "更新失败" : "Failed to update") : zh ? "更新" : "Updated";
+      const verb = active ? (trFor(lang, "Updating", "正在更新")) : failed ? (trFor(lang, "Failed to update", "更新失败")) : trFor(lang, "Updated", "更新");
       return {
         category,
         icon,
         verb,
-        target: shortFileTarget(rawPath) || (zh ? "文件" : "file"),
+        target: shortFileTarget(rawPath) || (trFor(lang, "file", "文件")),
         meta: "",
         monoTarget: Boolean(rawPath),
         diffStats: extractDiffStats(row),
@@ -450,12 +450,12 @@ export function describeToolCall(row: ToolRow, lang: Lang): ToolPresentation {
 
     case "create": {
       const rawPath = pickStr(args, "path", "Path", "file_path", "filePath", "file", "target_file");
-      const verb = active ? (zh ? "正在写入" : "Writing") : failed ? (zh ? "写入失败" : "Failed to write") : zh ? "写入" : "Wrote";
+      const verb = active ? (trFor(lang, "Writing", "正在写入")) : failed ? (trFor(lang, "Failed to write", "写入失败")) : trFor(lang, "Wrote", "写入");
       return {
         category,
         icon,
         verb,
-        target: shortFileTarget(rawPath) || (zh ? "新文件" : "file"),
+        target: shortFileTarget(rawPath) || (trFor(lang, "file", "新文件")),
         meta: "",
         monoTarget: Boolean(rawPath),
         diffStats: extractDiffStats(row),
@@ -468,29 +468,29 @@ export function describeToolCall(row: ToolRow, lang: Lang): ToolPresentation {
       const isFind = subkind === "find";
       const verb = isFind
         ? active
-          ? zh ? "正在查找文件" : "Finding files"
-          : zh ? "查找文件" : "Found files"
+          ? trFor(lang, "Finding files", "正在查找文件")
+          : trFor(lang, "Found files", "查找文件")
         : active
-          ? zh ? "正在搜索" : "Searching"
-          : zh ? "搜索" : "Searched";
+          ? trFor(lang, "Searching", "正在搜索")
+          : trFor(lang, "Searched", "搜索");
       return {
         category,
         icon,
         verb,
-        target: pattern || (isFind ? (zh ? "文件" : "files") : zh ? "内容" : "code"),
-        meta: scope && scope !== pattern ? (zh ? `于 ${scope}` : `in ${scope}`) : "",
+        target: pattern || (isFind ? (trFor(lang, "files", "文件")) : trFor(lang, "code", "内容")),
+        meta: scope && scope !== pattern ? (tfFor(lang, "in {scope}", "于 {scope}", {"scope": scope})) : "",
         monoTarget: Boolean(pattern),
       };
     }
 
     case "list": {
       const dir = shortFileTarget(pickStr(args, "path", "Path", "DirectoryPath", "dir", "directory"));
-      const verb = active ? (zh ? "正在查看目录" : "Listing") : zh ? "查看目录" : "Listed";
+      const verb = active ? (trFor(lang, "Listing", "正在查看目录")) : trFor(lang, "Listed", "查看目录");
       return {
         category,
         icon,
         verb,
-        target: dir || (zh ? "当前目录" : "workspace"),
+        target: dir || (trFor(lang, "workspace", "当前目录")),
         meta: "",
         monoTarget: Boolean(dir),
       };
@@ -499,12 +499,12 @@ export function describeToolCall(row: ToolRow, lang: Lang): ToolPresentation {
     case "command": {
       const cmd = compactCommand(pickStr(args, "command", "cmd", "CommandLine", "script"));
       const desc = pickStr(args, "description", "toolSummary");
-      const verb = active ? (zh ? "正在运行" : "Running") : failed ? (zh ? "命令失败" : "Command failed") : zh ? "运行" : "Ran";
+      const verb = active ? (trFor(lang, "Running", "正在运行")) : failed ? (trFor(lang, "Command failed", "命令失败")) : trFor(lang, "Ran", "运行");
       return {
         category,
         icon,
         verb,
-        target: cmd || desc || (zh ? "终端命令" : "command"),
+        target: cmd || desc || (trFor(lang, "command", "终端命令")),
         meta: cmd && desc ? desc : "",
         monoTarget: Boolean(cmd),
       };
@@ -516,8 +516,8 @@ export function describeToolCall(row: ToolRow, lang: Lang): ToolPresentation {
         return {
           category,
           icon,
-          verb: active ? (zh ? "正在查看会话" : "Reading sessions") : zh ? "已查看会话" : "Read sessions",
-          target: lower === "agents_list" ? (zh ? "可用智能体与模型" : "available agents") : pickStr(args, "session", "sessionId", "id") || (zh ? "会话树" : "the session tree"),
+          verb: active ? (trFor(lang, "Reading sessions", "正在查看会话")) : trFor(lang, "Read sessions", "已查看会话"),
+          target: lower === "agents_list" ? (trFor(lang, "available agents", "可用智能体与模型")) : pickStr(args, "session", "sessionId", "id") || (trFor(lang, "the session tree", "会话树")),
           meta: "",
           monoTarget: false,
         };
@@ -526,8 +526,8 @@ export function describeToolCall(row: ToolRow, lang: Lang): ToolPresentation {
         return {
           category,
           icon,
-          verb: active ? (zh ? "正在发送消息" : "Messaging session") : failed ? (zh ? "发送失败" : "Message failed") : zh ? "已发送至会话" : "Messaged session",
-          target: pickStr(args, "session", "sessionId", "id") || (zh ? "会话" : "session"),
+          verb: active ? (trFor(lang, "Messaging session", "正在发送消息")) : failed ? (trFor(lang, "Message failed", "发送失败")) : trFor(lang, "Messaged session", "已发送至会话"),
+          target: pickStr(args, "session", "sessionId", "id") || (trFor(lang, "session", "会话")),
           meta: "",
           monoTarget: true,
         };
@@ -536,8 +536,8 @@ export function describeToolCall(row: ToolRow, lang: Lang): ToolPresentation {
         return {
           category,
           icon,
-          verb: active ? (zh ? "正在停止会话" : "Stopping session") : failed ? (zh ? "停止失败" : "Stop failed") : zh ? "已停止会话" : "Stopped session",
-          target: pickStr(args, "session", "sessionId", "id") || (zh ? "会话" : "session"),
+          verb: active ? (trFor(lang, "Stopping session", "正在停止会话")) : failed ? (trFor(lang, "Stop failed", "停止失败")) : trFor(lang, "Stopped session", "已停止会话"),
+          target: pickStr(args, "session", "sessionId", "id") || (trFor(lang, "session", "会话")),
           meta: "",
           monoTarget: true,
         };
@@ -547,20 +547,20 @@ export function describeToolCall(row: ToolRow, lang: Lang): ToolPresentation {
       const isStart = lower === "session_start";
       const verb = isStart
         ? active
-          ? zh ? "正在启动子会话" : "Starting session"
+          ? trFor(lang, "Starting session", "正在启动子会话")
           : failed
-            ? zh ? "子会话启动失败" : "Session failed"
-            : zh ? "已启动子会话" : "Started session"
+            ? trFor(lang, "Session failed", "子会话启动失败")
+            : trFor(lang, "Started session", "已启动子会话")
         : active
-          ? zh ? "正在委派子任务" : "Running subtask"
+          ? trFor(lang, "Running subtask", "正在委派子任务")
           : failed
-            ? zh ? "子任务失败" : "Subtask failed"
-            : zh ? "完成子任务" : "Subtask";
+            ? trFor(lang, "Subtask failed", "子任务失败")
+            : trFor(lang, "Subtask", "完成子任务");
       return {
         category,
         icon,
         verb,
-        target: title || agent || (zh ? "协同智能体" : "sub-agent"),
+        target: title || agent || (trFor(lang, "sub-agent", "协同智能体")),
         meta: title && agent ? agent : "",
         monoTarget: false,
       };
@@ -571,23 +571,23 @@ export function describeToolCall(row: ToolRow, lang: Lang): ToolPresentation {
       const isFetch = subkind === "fetch";
       const verb = isFetch
         ? active
-          ? zh ? "正在读取网页" : "Reading page"
-          : zh ? "读取网页" : "Read page"
+          ? trFor(lang, "Reading page", "正在读取网页")
+          : trFor(lang, "Read page", "读取网页")
         : active
-          ? zh ? "正在搜索网页" : "Searching web"
-          : zh ? "搜索网页" : "Searched web";
+          ? trFor(lang, "Searching web", "正在搜索网页")
+          : trFor(lang, "Searched web", "搜索网页");
       return {
         category,
         icon,
         verb,
-        target: query || (zh ? "网页内容" : "web"),
+        target: query || (trFor(lang, "web", "网页内容")),
         meta: "",
         monoTarget: isFetch && query.startsWith("http"),
       };
     }
 
     case "todo": {
-      const verb = active ? (zh ? "正在更新计划" : "Updating plan") : zh ? "更新计划" : "Updated plan";
+      const verb = active ? (trFor(lang, "Updating plan", "正在更新计划")) : trFor(lang, "Updated plan", "更新计划");
       return {
         category,
         icon,
@@ -610,11 +610,11 @@ export function describeToolCall(row: ToolRow, lang: Lang): ToolPresentation {
       const count = files.length;
       const target =
         count > 1
-          ? zh ? `${count} 个文件` : `${count} files`
+          ? tfFor(lang, "{count} files", "{count} 个文件", {"count": count})
           : firstPath
             ? shortFileTarget(firstPath)
-            : zh ? "文件" : "files";
-      const verb = active ? (zh ? "正在展示" : "Presenting") : failed ? (zh ? "展示失败" : "Present failed") : zh ? "已展示" : "Presented";
+            : trFor(lang, "files", "文件");
+      const verb = active ? (trFor(lang, "Presenting", "正在展示")) : failed ? (trFor(lang, "Present failed", "展示失败")) : trFor(lang, "Presented", "已展示");
       return {
         category,
         icon,
@@ -632,19 +632,19 @@ export function describeToolCall(row: ToolRow, lang: Lang): ToolPresentation {
       // its name when the arguments do not.
       const titled = /^(?:asked|asking)\s+user\s+/i.exec(row.name.trim());
       const target = firstQ || pickStr(args, "question", "prompt", "message", "title") || (titled ? row.name.trim().slice(titled[0].length).trim() : "");
-      const verb = active ? (zh ? "正在提问" : "Asking") : failed ? (zh ? "提问已跳过" : "Skipped question") : zh ? "已提问" : "Asked";
+      const verb = active ? (trFor(lang, "Asking", "正在提问")) : failed ? (trFor(lang, "Skipped question", "提问已跳过")) : trFor(lang, "Asked", "已提问");
       return {
         category,
         icon,
         verb,
         target: target ? compactCommand(target) : "",
-        meta: questions.length > 1 ? (zh ? `${questions.length} 个问题` : `${questions.length} questions`) : "",
+        meta: questions.length > 1 ? (tfFor(lang, "{questions} questions", "{questions} 个问题", {"questions": questions.length})) : "",
         monoTarget: false,
       };
     }
 
     default: {
-      const label = humanizeToolName(row.name) || (zh ? "工具" : "tool");
+      const label = humanizeToolName(row.name) || (trFor(lang, "tool", "工具"));
       const target = pickStr(args, "path", "file_path", "command", "query", "pattern", "url", "title", "name", "description");
       const shown = target ? (target.includes("/") ? shortFileTarget(target) : compactCommand(target)) : "";
       // An ACP harness names a call by its title ("Search for 'veil|fold'"): the
@@ -653,13 +653,13 @@ export function describeToolCall(row: ToolRow, lang: Lang): ToolPresentation {
         return {
           category,
           icon,
-          verb: active ? (zh ? "正在调用" : "Calling") : failed ? (zh ? "调用失败" : "Failed") : zh ? "调用" : "Used",
+          verb: active ? (trFor(lang, "Calling", "正在调用")) : failed ? (trFor(lang, "Failed", "调用失败")) : trFor(lang, "Used", "调用"),
           target: row.name.trim(),
           meta: shown && shown !== "." && !row.name.includes(target) ? shown : "",
           monoTarget: false,
         };
       }
-      const verb = active ? (zh ? `正在调用 ${label}` : `Calling ${label}`) : failed ? (zh ? `${label} 失败` : `${label} failed`) : zh ? `调用 ${label}` : `Used ${label}`;
+      const verb = active ? (tfFor(lang, "Calling {label}", "正在调用 {label}", {"label": label})) : failed ? (tfFor(lang, "{label} failed", "{label} 失败", {"label": label})) : tfFor(lang, "Used {label}", "调用 {label}", {"label": label});
       return {
         category,
         icon,
@@ -692,10 +692,11 @@ const VERBS: Partial<Record<SegmentKey, { running: [string, string]; done: [stri
   command: { running: ["Running", "正在运行"], done: ["Ran", "已运行"] },
 };
 
-const verbOf = (key: SegmentKey, running: boolean, zh: boolean) => {
+const verbOf = (key: SegmentKey, running: boolean, lang: Lang) => {
   const verbs = VERBS[key];
   if (!verbs) return "";
-  return (running ? verbs.running : verbs.done)[zh ? 1 : 0];
+  const [en, zh] = running ? verbs.running : verbs.done;
+  return trFor(lang, en, zh);
 };
 
 const truncate = (text: string, max: number) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
@@ -721,20 +722,21 @@ function searchTarget(tool: ToolRow): string {
 }
 
 /** One tool call in a line: the verb and what it touched. */
-function toolLine(tool: ToolRow, running: boolean, zh: boolean): string {
+function toolLine(tool: ToolRow, running: boolean, lang: Lang): string {
+  const zh = lang === "zh";
   const { category } = classifyTool(tool.name);
   const key = segmentKey(category);
-  const verb = verbOf(key, running, zh);
+  const verb = verbOf(key, running, lang);
   const args = tool.args ?? {};
   switch (key) {
     case "read":
     case "edit": {
       const path = toolPath(tool);
-      return `${verb} ${path ? basename(path) : zh ? "文件" : "file"}`;
+      return `${verb} ${path ? basename(path) : trFor(lang, "file", "文件")}`;
     }
     case "list": {
       const dir = pickStr(args, "path", "Path", "DirectoryPath", "dir", "directory");
-      return `${verb} ${dir && dir !== "." ? basename(dir) : zh ? "当前目录" : "current directory"}`;
+      return `${verb} ${dir && dir !== "." ? basename(dir) : trFor(lang, "current directory", "当前目录")}`;
     }
     case "search": {
       const target = searchTarget(tool);
@@ -742,35 +744,35 @@ function toolLine(tool: ToolRow, running: boolean, zh: boolean): string {
     }
     case "command": {
       const command = pickStr(args, "command", "cmd", "CommandLine", "script");
-      if (!command) return zh ? (running ? "正在运行命令" : "已运行命令") : running ? "Running a command" : "Ran a command";
+      if (!command) return running ? trFor(lang, "Running a command", "正在运行命令") : trFor(lang, "Ran a command", "已运行命令");
       return `${verb} ${running ? compactCommand(command) : commandProgram(command) || compactCommand(command)}`;
     }
     case "agent": {
       const lower = tool.name.replace(/^mcp__[^_]+__/i, "").toLowerCase();
       if (lower === "agents_list" || lower === "sessions_list" || lower === "session_read") {
-        return running ? (zh ? "正在查看会话" : "Reading sessions") : zh ? "已查看会话" : "Read sessions";
+        return running ? (trFor(lang, "Reading sessions", "正在查看会话")) : trFor(lang, "Read sessions", "已查看会话");
       }
       if (lower === "session_send") {
         const target = pickStr(args, "session", "sessionId", "id");
         return running
-          ? zh ? `正在向 ${target || "会话"} 发送消息` : `Messaging ${target || "session"}`
-          : zh ? `已向 ${target || "会话"} 发送消息` : `Messaged ${target || "session"}`;
+          ? tfFor(lang, "Messaging {session}", "正在向 {session} 发送消息", {"session": target || trFor(lang, "session", "会话")})
+          : tfFor(lang, "Messaged {session}", "已向 {session} 发送消息", {"session": target || trFor(lang, "session", "会话")});
       }
       if (lower === "session_stop") {
         const target = pickStr(args, "session", "sessionId", "id");
         return running
-          ? zh ? `正在停止 ${target || "会话"}` : `Stopping ${target || "session"}`
-          : zh ? `已停止 ${target || "会话"}` : `Stopped ${target || "session"}`;
+          ? tfFor(lang, "Stopping {session}", "正在停止 {session}", {"session": target || trFor(lang, "session", "会话")})
+          : tfFor(lang, "Stopped {session}", "已停止 {session}", {"session": target || trFor(lang, "session", "会话")});
       }
       const title = pickStr(args, "title", "description", "Role", "name", "task", "message", "agent", "agentId", "subagent_type");
       if (lower === "session_start") {
         const suffix = title ? ` ${truncate(title, 48)}` : "";
-        return running ? (zh ? `正在启动子会话${suffix}` : `Starting session${suffix}`) : zh ? `已启动子会话${suffix}` : `Started session${suffix}`;
+        return running ? (tfFor(lang, "Starting session{suffix}", "正在启动子会话{suffix}", {"suffix": suffix})) : tfFor(lang, "Started session{suffix}", "已启动子会话{suffix}", {"suffix": suffix});
       }
-      return title ? (zh ? `子任务 ${truncate(title, 48)}` : `Subtask ${truncate(title, 48)}`) : zh ? "子任务" : "Subtask";
+      return title ? (tfFor(lang, "Subtask {title}", "子任务 {title}", {"title": truncate(title, 48)})) : trFor(lang, "Subtask", "子任务");
     }
     case "todo":
-      return zh ? (running ? "正在更新计划" : "已更新计划") : running ? "Updating plan" : "Updated plan";
+      return running ? trFor(lang, "Updating plan", "正在更新计划") : trFor(lang, "Updated plan", "已更新计划");
     case "present": {
       const files = Array.isArray(args.files) ? args.files : [];
       const firstEntry = files[0];
@@ -780,60 +782,61 @@ function toolLine(tool: ToolRow, running: boolean, zh: boolean): string {
           : firstEntry && typeof firstEntry === "object"
             ? pickStr(firstEntry as Record<string, unknown>, "title", "path")
             : pickStr(args, "title", "path");
-      const verb = running ? (zh ? "正在展示" : "Presenting") : zh ? "已展示" : "Presented";
-      if (files.length > 1) return zh ? `${verb} ${files.length} 个文件` : `${verb} ${files.length} files`;
-      return firstPath ? `${verb} ${basename(firstPath)}` : zh ? `${verb}文件` : `${verb} files`;
+      const verb = running ? (trFor(lang, "Presenting", "正在展示")) : trFor(lang, "Presented", "已展示");
+      if (files.length > 1) return tfFor(lang, "{verb} {files} files", "{verb} {files} 个文件", {"verb": verb, "files": files.length});
+      return firstPath ? `${verb} ${basename(firstPath)}` : tfFor(lang, "{verb} files", "{verb}文件", {"verb": verb});
     }
     case "ask":
-      return zh ? (running ? "正在提问" : "已提问") : running ? "Asking a question" : "Asked a question";
+      return running ? trFor(lang, "Asking a question", "正在提问") : trFor(lang, "Asked a question", "已提问");
 
     default: {
-      const name = humanizeToolName(tool.name) || (zh ? "工具" : "tool");
+      const name = humanizeToolName(tool.name) || (trFor(lang, "tool", "工具"));
       const label = /\s/.test(tool.name.trim()) ? name : name[0].toUpperCase() + name.slice(1);
-      return running ? (zh ? `正在运行 ${label}` : `Running ${label}`) : label;
+      return running ? (tfFor(lang, "Running {label}", "正在运行 {label}", {"label": label})) : label;
     }
   }
 }
 
 /** A kind of step the run took, settled: the call itself when there was one, else how many. */
-function segmentLine(key: SegmentKey, tools: ToolRow[], zh: boolean): string {
-  const verb = verbOf(key, false, zh);
+function segmentLine(key: SegmentKey, tools: ToolRow[], lang: Lang): string {
+  const zh = lang === "zh";
+  const verb = verbOf(key, false, lang);
   const unique = (values: string[]) => [...new Set(values.filter(Boolean))];
   switch (key) {
     case "read":
     case "edit": {
       const paths = unique(tools.map(toolPath));
       const count = paths.length || tools.length;
-      if (count === 1) return toolLine(tools[0], false, zh);
-      return zh ? `${verb} ${count} 个文件` : `${verb} ${count} files`;
+      if (count === 1) return toolLine(tools[0], false, lang);
+      return tfFor(lang, "{verb} {count} files", "{verb} {count} 个文件", {"verb": verb, "count": count});
     }
     case "list": {
-      if (tools.length === 1) return toolLine(tools[0], false, zh);
-      return zh ? `${verb} ${tools.length} 个目录` : `${verb} ${tools.length} directories`;
+      if (tools.length === 1) return toolLine(tools[0], false, lang);
+      return tfFor(lang, "{verb} {tools} directories", "{verb} {tools} 个目录", {"verb": verb, "tools": tools.length});
     }
     case "search":
-      if (tools.length === 1) return toolLine(tools[0], false, zh);
-      return zh ? `${verb} ${tools.length} 次` : `${verb} ${tools.length} times`;
+      if (tools.length === 1) return toolLine(tools[0], false, lang);
+      return tfFor(lang, "{verb} {tools} times", "{verb} {tools} 次", {"verb": verb, "tools": tools.length});
     case "command": {
-      if (tools.length === 1) return toolLine(tools[0], false, zh);
-      return zh ? `${verb} ${tools.length} 条命令` : `${verb} ${tools.length} commands`;
+      if (tools.length === 1) return toolLine(tools[0], false, lang);
+      return tfFor(lang, "{verb} {tools} commands", "{verb} {tools} 条命令", {"verb": verb, "tools": tools.length});
     }
     case "agent":
-      if (tools.length === 1) return toolLine(tools[0], false, zh);
-      return zh ? `已完成 ${tools.length} 个子任务` : `Ran ${tools.length} subtasks`;
+      if (tools.length === 1) return toolLine(tools[0], false, lang);
+      return tfFor(lang, "Ran {tools} subtasks", "已完成 {tools} 个子任务", {"tools": tools.length});
     case "todo":
-      return toolLine(tools[0], false, zh);
+      return toolLine(tools[0], false, lang);
     case "present": {
-      if (tools.length === 1) return toolLine(tools[0], false, zh);
-      return zh ? `已展示 ${tools.length} 组文件` : `Presented ${tools.length} sets`;
+      if (tools.length === 1) return toolLine(tools[0], false, lang);
+      return tfFor(lang, "Presented {tools} sets", "已展示 {tools} 组文件", {"tools": tools.length});
     }
     case "ask":
-      return toolLine(tools[0], false, zh);
+      return toolLine(tools[0], false, lang);
 
     default: {
       const names = unique(tools.map((tool) => humanizeToolName(tool.name)));
-      if (names.length <= 1) return toolLine(tools[0], false, zh);
-      return zh ? `已调用 ${names.length} 项工具` : `Used ${names.length} tools`;
+      if (names.length <= 1) return toolLine(tools[0], false, lang);
+      return tfFor(lang, "Used {names} tools", "已调用 {names} 项工具", {"names": names.length});
     }
   }
 }
@@ -858,10 +861,11 @@ export function selectActiveStep(all: readonly ProcessStep[]): ProcessStep | und
 }
 
 /** The step a running group is on: the active foreground call, reasoning under way, or the last call. */
-function currentLine(all: readonly ProcessStep[], zh: boolean): string {
+function currentLine(all: readonly ProcessStep[], lang: Lang): string {
+  const zh = lang === "zh";
   const step = selectActiveStep(all);
-  if (!step || step.kind === "thinking") return zh ? "正在思考" : "Thinking";
-  return toolLine(step, isToolActive(step.status), zh);
+  if (!step || step.kind === "thinking") return trFor(lang, "Thinking", "正在思考");
+  return toolLine(step, isToolActive(step.status), lang);
 }
 
 /** Compact summary of settled tool calls by kind, in first-seen order ("Ran git, Read 3 files"). */
@@ -873,14 +877,14 @@ export function describeToolsSummary(tools: readonly ToolRow[], lang: Lang): str
     const key = segmentKey(classifyTool(tool.name).category);
     groups.set(key, [...(groups.get(key) ?? []), tool]);
   }
-  return [...groups].map(([key, list]) => segmentLine(key, list, zh)).join(zh ? "，" : ", ");
+  return [...groups].map(([key, list]) => segmentLine(key, list, lang)).join(trFor(lang, ", ", "，"));
 }
 
 /** The line of a grouped process run: the step under way while it works, what it did by kind once settled. */
 export function describeActivity(row: ActivityRow, lang: Lang): string {
   const zh = lang === "zh";
-  if (row.running) return currentLine(row.steps, zh);
-  if (row.tools.length === 0) return zh ? "查看思考过程" : "View reasoning";
+  if (row.running) return currentLine(row.steps, lang);
+  if (row.tools.length === 0) return trFor(lang, "View reasoning", "查看思考过程");
   return describeToolsSummary(row.tools, lang);
 }
 
@@ -897,18 +901,17 @@ export function reasoningPreview(text: string, maxLen = 76): string {
 /** Label for an individual Thinking row: never empty! */
 export function thinkingLabel(row: Extract<Row, { kind: "thinking" }>, lang: Lang): string {
   const zh = lang === "zh";
-  if (row.streaming) return zh ? "正在思考" : "Thinking";
-  if (row.redacted && !row.text.trim()) return zh ? "加密思考过程" : "Redacted reasoning";
-  return zh ? "查看思考过程" : "View reasoning";
+  if (row.streaming) return trFor(lang, "Thinking", "正在思考");
+  if (row.redacted && !row.text.trim()) return trFor(lang, "Redacted reasoning", "加密思考过程");
+  return trFor(lang, "View reasoning", "查看思考过程");
 }
 
 /** What a turn's header says: that it works, or how long it took. */
 export function describeTurn(row: TurnHeaderRow, lang: Lang): string {
-  const zh = lang === "zh";
-  if (row.running) return zh ? "正在处理" : "Working";
-  if (row.durationMs === undefined) return zh ? "过程记录" : "Activity log";
-  if (row.durationMs < 1000) return zh ? "用时不到 1 秒" : "Finished in under 1 second";
-  return zh ? `用时 ${spokenDuration(row.durationMs, zh)}` : `Finished in ${spokenDuration(row.durationMs, zh)}`;
+  if (row.running) return trFor(lang, "Working", "正在处理");
+  if (row.durationMs === undefined) return trFor(lang, "Activity log", "过程记录");
+  if (row.durationMs < 1000) return trFor(lang, "Finished in under 1 second", "用时不到 1 秒");
+  return tfFor(lang, "Finished in {duration}", "用时 {duration}", { duration: spokenDuration(row.durationMs, lang) });
 }
 
 /**
@@ -916,15 +919,16 @@ export function describeTurn(row: TurnHeaderRow, lang: Lang): string {
  * Whole seconds gone, as the live timer counts them (`elapsedSeconds`): a turn
  * that read "Working 13s" ends "Finished in 13 seconds", never a second more.
  */
-export function spokenDuration(ms: number, zh: boolean): string {
+export function spokenDuration(ms: number, lang: Lang | boolean): string {
+  const code: Lang = typeof lang === "boolean" ? (lang ? "zh" : "en") : lang;
   const total = Math.max(1, elapsedSeconds(ms));
   const hours = Math.floor(total / 3600);
   const minutes = Math.floor((total % 3600) / 60);
   const seconds = total % 60;
-  const unit = (n: number, en: string, cn: string) => (zh ? `${n} ${cn}` : `${n} ${en}${n === 1 ? "" : "s"}`);
+  const unit = (n: number, one: string, other: string, zh: string) => tpFor(code, n, one, other, zh);
   const parts = hours > 0
-    ? [unit(hours, "hour", "小时"), minutes > 0 ? unit(minutes, "minute", "分") : ""]
-    : [minutes > 0 ? unit(minutes, "minute", "分") : "", seconds > 0 || minutes === 0 ? unit(seconds, "second", "秒") : ""];
+    ? [unit(hours, "{count} hour", "{count} hours", "{count} 小时"), minutes > 0 ? unit(minutes, "{count} minute", "{count} minutes", "{count} 分") : ""]
+    : [minutes > 0 ? unit(minutes, "{count} minute", "{count} minutes", "{count} 分") : "", seconds > 0 || minutes === 0 ? unit(seconds, "{count} second", "{count} seconds", "{count} 秒") : ""];
   return parts.filter(Boolean).join(" ");
 }
 
@@ -934,7 +938,7 @@ export const elapsedSeconds = (ms: number) => Math.floor(Math.max(0, ms) / 1000)
 /** The step a folded running turn is on, in a line. */
 export function describeActiveStep(step: NonNullable<TurnHeaderRow["activeStep"]>, lang: Lang): string {
   if (step.kind === "thinking") return thinkingLabel(step, lang);
-  return toolLine(step, isToolActive(step.status), lang === "zh");
+  return toolLine(step, isToolActive(step.status), lang);
 }
 
 /** The step Pip names in its compact status card: long shell scripts reduce to the program being run. */
@@ -944,7 +948,7 @@ export function describePipActiveStep(step: NonNullable<TurnHeaderRow["activeSte
     if (command) {
       const zh = lang === "zh";
       const oneLine = oneLineCommand(command);
-      const verb = verbOf("command", true, zh);
+      const verb = verbOf("command", true, lang);
       if (oneLine.length <= 40) return `${verb} ${oneLine}`;
       const program = commandProgram(command);
       if (program) return `${verb} ${program}`;
@@ -1614,8 +1618,17 @@ function sameUserSmsSlot(a?: UserSmsSlot, b?: UserSmsSlot): boolean {
   return a.first === b.first && a.last === b.last && a.receipt === b.receipt;
 }
 
+function sameDeliveryAttachments(a: Extract<Row, { kind: "delivery" }>["attachments"], b: Extract<Row, { kind: "delivery" }>["attachments"]): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  return a.every((file, index) => {
+    const other = b[index];
+    return file.path === other.path && file.name === other.name && file.kind === other.kind && file.mimeType === other.mimeType && file.size === other.size;
+  });
+}
+
 function sameDelivery(a: Extract<Row, { kind: "delivery" }>, b: Extract<Row, { kind: "delivery" }>): boolean {
-  return a === b || (a.from === b.from && a.fromTitle === b.fromTitle && a.agent === b.agent && a.status === b.status && a.text === b.text);
+  return a === b || (a.from === b.from && a.fromTitle === b.fromTitle && a.agent === b.agent && a.status === b.status && a.text === b.text && sameDeliveryAttachments(a.attachments, b.attachments));
 }
 
 function sameRow(a: DisplayRow, b: DisplayRow): boolean {

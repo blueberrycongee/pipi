@@ -6,7 +6,7 @@ import type { ChildProcess, CommandOutput } from "process";
 import { runningPackage, shellInfo } from "nsh/updater";
 import type { StartAgentOptions } from "../agents/types";
 import { env } from "../lib/env";
-import { tr } from "../lib/i18n";
+import { tr, tf } from "../lib/i18n";
 import type { Exit, Transport } from "./client";
 import { stdinWriter } from "./stdin";
 
@@ -511,7 +511,7 @@ export function startError(error: unknown, agent: string): SidecarError {
       tr("This folder is outside what pipi may open", "此文件夹超出 pipi 可打开的范围"),
       tr("pipi can work in folders under your home directory.", "pipi 可以在主目录下的文件夹中工作。"),
     );
-  return new SidecarError(tr(`${agent} could not start`, `${agent} 无法启动`), message ?? String(error));
+  return new SidecarError(tf("{agent} could not start", "{agent} 无法启动", {"agent": agent}), message ?? String(error));
 }
 
 function desktopOnlyError(): SidecarError {

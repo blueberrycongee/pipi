@@ -4,8 +4,9 @@ import type { Bounds, InputRef, JSX, PasteEvent, ScrollRef, ViewRef } from "nsh"
 import { Button as BaseButton, Input, Popover } from "nsh/base";
 import { money } from "../lib/format";
 import { matchDocMentions, readDocMention, removeDocMention, type DocMentionInput } from "../lib/doc-mention";
-import { commandSourceLabel, tr } from "../lib/i18n";
+import { commandSourceLabel, tr, tf } from "../lib/i18n";
 import { extensionLabel, fileUriToPath, formatBytes, isRichPasteFile, type FileAttachment } from "../lib/media";
+import { glassDuringResize } from "../lib/resize";
 import { matchCommands, matchOptions, readSlashInput, type ComposerCommand } from "../lib/slash";
 import type { ExtensionUiAnswer, ExtensionUiDialog, SessionStats } from "../pi/protocol";
 import { compactNumber } from "../pi/transcript";
@@ -163,6 +164,8 @@ export interface ComposerStore {
   slashCommands: () => ComposerCommand[];
   pendingDialog: () => ExtensionUiDialog | undefined;
   answerDialog: (id: string, answer: ExtensionUiAnswer) => void;
+  /** A persona session carries its form in the conversation stream instead of surrendering this composer to it. */
+  formInStream?: () => boolean;
   extensionStatuses?: () => Record<string, string>;
   extensionWidgets?: () => Record<string, { lines: string[]; below: boolean }>;
   contextUsage?: () => { stats: SessionStats | undefined; hasRows: boolean };
@@ -217,6 +220,7 @@ const primaryComposerStore: ComposerStore = {
   slashCommands,
   pendingDialog,
   answerDialog,
+  formInStream: isPersonaSession,
   extensionStatuses,
   extensionWidgets,
   contextUsage: () => ({ stats: sessionStats(), hasRows: transcriptRows().length > 0 }),
@@ -417,10 +421,7 @@ function SlashMenu(props: {
           <If when={shown()?.unmatched === true}>
             <View class={`${uiHeight(32)} flex-row items-center px-2`}>
               <Text class={`min-w-0 flex-1 truncate ${uiType("sm")} text-muted-foreground`}>
-                {tr(
-                  `No command by that name. Enter sends it to ${props.agentName()} as written.`,
-                  `没有这个命令，回车将原样发给 ${props.agentName()}。`,
-                )}
+                {tf("No command by that name. Enter sends it to {agentName} as written.", "没有这个命令，回车将原样发给 {agentName}。", {"agentName": props.agentName()})}
               </Text>
             </View>
           </If>
@@ -869,17 +870,14 @@ function ContextMeter(props: { store: ComposerStore }) {
     const used = context.tokens === null ? "—" : compactNumber(context.tokens);
     const tokens =
       context.contextWindow === null
-        ? tr(`${used} tokens in context`, `上下文已用 ${used} tokens`)
-        : tr(
-            `${used} of ${compactNumber(context.contextWindow)} tokens in context`,
-            `上下文已用 ${used} / ${compactNumber(context.contextWindow)} tokens`,
-          );
+        ? tf("{used} tokens in context", "上下文已用 {used} tokens", {"used": used})
+        : tf("{used} of {contextWindow} tokens in context", "上下文已用 {used} / {contextWindow} tokens", {"used": used, "contextWindow": compactNumber(context.contextWindow)});
     // An engine that names no cost gets none: the tokens it did report, instead.
     if (stats.costReported === false) {
       const spent = compactNumber(stats.tokens.total);
-      return `${tokens} · ${tr(`${spent} tokens this session`, `本会话 ${spent} tokens`)}`;
+      return `${tokens} · ${tf("{spent} tokens this session", "本会话 {spent} tokens", {"spent": spent})}`;
     }
-    return `${tokens} · ${tr(`${money(stats.cost)} this session`, `本会话 ${money(stats.cost)}`)}`;
+    return `${tokens} · ${tf("{cost} this session", "本会话 {cost}", {"cost": money(stats.cost)})}`;
   };
   return (
     <Presence show={visible()} scaleFrom={0.85}>
@@ -918,7 +916,7 @@ function ContextMeter(props: { store: ComposerStore }) {
 const sendModeText = (mode: SendMode): { icon: IconName; label: string; hint: string } => {
   const keys = keymap.label("mod+enter");
   if (mode === "queue") {
-    return { icon: "queue", label: tr("Queue", "排队发送"), hint: tr(`${keys} — send after the run finishes`, `${keys} — 本轮结束后再发送`) };
+    return { icon: "queue", label: tr("Queue", "排队发送"), hint: tf("{keys} — send after the run finishes", "{keys} — 本轮结束后再发送", {"keys": keys}) };
   }
   return { icon: "steer", label: tr("Interrupt & send", "打断发送"), hint: tr("Sent at the run's next step", "在本轮的下一步发送") };
 };
@@ -1090,8 +1088,9 @@ export function Composer(props?: { store?: ComposerStore; personaName?: () => st
     const dialog = s.pendingDialog();
     return dialog?.method === "form" && s.isActive() ? dialog : undefined;
   };
-  const showFormTakeover = () => Boolean(formDialog()) && composeDuringForm() !== formDialog()?.id;
-  const showFormResume = () => Boolean(formDialog()) && composeDuringForm() === formDialog()?.id;
+  const formInStream = () => Boolean(formDialog()) && (s.formInStream?.() ?? false);
+  const showFormTakeover = () => Boolean(formDialog()) && !formInStream() && composeDuringForm() !== formDialog()?.id;
+  const showFormResume = () => Boolean(formDialog()) && !formInStream() && composeDuringForm() === formDialog()?.id;
 
   effect(() => {
     const id = formDialog()?.id;
@@ -1179,7 +1178,7 @@ export function Composer(props?: { store?: ComposerStore; personaName?: () => st
         ? tr("Interrupt & send — sent at the run's next step", "打断发送 — 在本轮的下一步发送")
         : messageBar()
           ? tr("Send", "发送")
-          : tr(`Send — ${keymap.label("mod+enter")} queues a follow-up`, `发送 — ${keymap.label("mod+enter")} 排队追问`);
+          : tf("Send — {enter} queues a follow-up", "发送 — {enter} 排队追问", {"enter": keymap.label("mod+enter")});
 
   const paste = ({ text, files = [], uris = [] }: PasteEvent) => {
     const pending = (async () => {
@@ -1278,16 +1277,16 @@ export function Composer(props?: { store?: ComposerStore; personaName?: () => st
   const placeholder = () => {
     const name = s.agentName();
     // While the agent starts (a session switch), the field keeps its usual words rather than passing through others.
-    if (s.failed()) return tr(`${name} is not running`, `${name} 未运行`);
+    if (s.failed()) return tf("{name} is not running", "{name} 未运行", {"name": name});
     if (ready() && !s.hasModel()) return tr("Connect a model provider to start", "连接模型服务商以开始使用");
     // A document rides on the message: words are what to do with it, and none sends it as it is.
     if (s.docs().length) return tr("Say what to do with it, or just send", "说说要怎么处理，或直接发送");
     if (questionOpen()) return tr("Queue a follow-up…", "排队发送后续消息…");
     if (replyTarget()) return tr("Reply…", "回复…");
     const persona = personaName();
-    if (persona) return tr(`Message ${persona}…`, `给 ${persona} 发消息…`);
-    if (s.running()) return tr(`Steer ${name}…`, `引导 ${name}…`);
-    return tr(`Ask ${name}…`, `问问 ${name}…`);
+    if (persona) return tf("Message {persona}…", "给 {persona} 发消息…", {"persona": persona});
+    if (s.running()) return tf("Steer {name}…", "引导 {name}…", {"name": name});
+    return tf("Ask {name}…", "问问 {name}…", {"name": name});
   };
 
   const isPrimary = s === primaryComposerStore;
@@ -1422,8 +1421,8 @@ export function Composer(props?: { store?: ComposerStore; personaName?: () => st
                   <Icon name="message" size={14} tone="brand-text" />
                   <Text class={`truncate ${uiType("sm")} text-muted-foreground`}>
                     {dialog().fields.length > 1
-                      ? tr(`${dialog().agent} is waiting on ${dialog().fields.length} questions`, `${dialog().agent} 正在等待回答 ${dialog().fields.length} 个问题`)
-                      : tr(`${dialog().agent} is waiting for your answer`, `${dialog().agent} 正在等待你的回答`)}
+                      ? tf("{agent} is waiting on {fields} questions", "{agent} 正在等待回答 {fields} 个问题", {"agent": dialog().agent, "fields": dialog().fields.length})
+                      : tf("{agent} is waiting for your answer", "{agent} 正在等待你的回答", {"agent": dialog().agent})}
                   </Text>
                 </View>
                 <BaseButton
@@ -1442,7 +1441,7 @@ export function Composer(props?: { store?: ComposerStore; personaName?: () => st
         <If when={!showFormTakeover()}>
           <AttachmentTray store={s} />
         </If>
-        <View testID={messageBar() ? "composer-message-bar" : undefined} class={`relative ${messageBar() ? "" : "rounded-[22px] corner-squircle"} ${COMPOSER_SURFACE}`} style={messageBar() ? { ...GLASS_REGULAR, borderRadius: messageBarRadius() } : GLASS_REGULAR}>
+        <View testID={messageBar() ? "composer-message-bar" : undefined} class={`relative ${messageBar() ? "" : "rounded-[22px] corner-squircle"} ${COMPOSER_SURFACE}`} style={messageBar() ? { ...glassDuringResize(GLASS_REGULAR), borderRadius: messageBarRadius() } : glassDuringResize(GLASS_REGULAR)}>
           <If
             when={showFormTakeover() ? formDialog() : undefined}
             else={

@@ -1,20 +1,4 @@
-import {
-  batch,
-  cleanup,
-  colorScheme,
-  computed,
-  createAnimatedValue,
-  effect,
-  keymap,
-  platform,
-  reduceMotion,
-  signal,
-  Text,
-  token,
-  untracked,
-  View,
-  type Signal,
-} from "nsh";
+import { batch, cleanup, colorScheme, computed, createAnimatedValue, effect, keymap, platform, reduceMotion, signal, Text, token, untracked, View, type Signal } from "nsh";
 import type { JSX } from "nsh";
 import {
   Button as BaseButton,
@@ -34,7 +18,7 @@ import {
 import { Menu, type MenuItem } from "nsh/desktop";
 import { compactPath, tildePath } from "../lib/format";
 import { DOC_COLUMN, topBarHeight } from "../lib/layout";
-import { activeLanguage, tr } from "../lib/i18n";
+import { activeLanguage, getLangMeta, tr, tf, tp } from "../lib/i18n";
 import { currentView, showChat, wallpaper } from "../store/app";
 import { backend } from "../store/backend";
 import { ensureDoc, isNote, revealDoc, SLASH_KEYS, syncDoc, type MarkdownDoc } from "../store/docs";
@@ -799,8 +783,13 @@ function Editor(props: {
 
 /** How much is written, as the language counts it: words, where a CJK character is one. */
 function wordsLabel(count: number) {
-  const n = count.toLocaleString(activeLanguage() === "zh" ? "zh-CN" : "en-US");
-  return tr(count === 1 ? "1 word" : `${n} words`, `${n} 字`);
+  let n = String(count);
+  try {
+    n = count.toLocaleString(getLangMeta(activeLanguage()).bcp47);
+  } catch {
+    n = count.toLocaleString("en-US");
+  }
+  return tp(count, "{count} word", "{count} words", "{count} 字", { count: n });
 }
 
 /** Native destination menu for a selected passage in the bubble menu. */
@@ -820,7 +809,7 @@ function openSelectionMenu(path: string) {
       ? [
           { type: "separator" as const },
           ...targets.sessions.map((s) => ({
-            label: tr(`Add to “${s.title}”`, `添加到「${s.title}」`),
+            label: tf("Add to “{title}”", "添加到「{title}」", {"title": s.title}),
             onSelect: () => void addDocToTab(path, s.tab),
           })),
         ]
@@ -866,12 +855,12 @@ function DocFoot(props: { doc: MarkdownDoc; picked: () => boolean; pickedWords: 
     if (external()) {
       const loc = compactPath(fullPath(), 36);
       if (count === 0) return loc;
-      if (props.picked() && sel > 0) return `${tr(`${wordsLabel(sel)} selected`, `已选 ${wordsLabel(sel)}`)} · ${loc}`;
+      if (props.picked() && sel > 0) return `${tf("{sel} selected", "已选 {sel}", {"sel": wordsLabel(sel)})} · ${loc}`;
       return `${loc} · ${wordsLabel(count)}`;
     }
     if (count === 0) return "";
     if (props.picked() && sel > 0) {
-      return `${tr(`${wordsLabel(sel)} selected`, `已选 ${wordsLabel(sel)}`)} · ${wordsLabel(count)} · ${tr("Saved automatically", "自动保存")}`;
+      return `${tf("{sel} selected", "已选 {sel}", {"sel": wordsLabel(sel)})} · ${wordsLabel(count)} · ${tr("Saved automatically", "自动保存")}`;
     }
     return `${wordsLabel(count)} · ${tr("Saved automatically", "自动保存")}`;
   };
@@ -908,7 +897,7 @@ function DocFoot(props: { doc: MarkdownDoc; picked: () => boolean; pickedWords: 
             >
               <Icon name="arrowLeft" size={13} tone="foreground" />
               <Text class={`max-w-52 truncate ${uiType("sm")} font-medium text-secondary-foreground`}>
-                {src().isBlankDraft ? tr("Back to Composer", "回到输入框") : tr(`Back to “${src().label}”`, `回到「${src().label}」`)}
+                {src().isBlankDraft ? tr("Back to Composer", "回到输入框") : tf("Back to “{label}”", "回到「{label}」", {"label": src().label})}
               </Text>
             </BaseButton>
           )}

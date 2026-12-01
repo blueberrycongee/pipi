@@ -1,8 +1,8 @@
 import { effect, Scroll, signal, Text, View } from "nsh";
 import { Button as BaseButton, Input } from "nsh/base";
 import { clip } from "../lib/format";
-import { tr } from "../lib/i18n";
-import { answerDialog, cancelPendingDialog, currentView, pendingDialog, pendingDialogCount } from "../store/app";
+import { tr, tf } from "../lib/i18n";
+import { answerDialog, cancelPendingDialog, currentView, isPersonaSession, pendingDialog, pendingDialogCount } from "../store/app";
 import { Button } from "../ui/Button";
 import { TextField } from "../ui/Controls";
 import { Icon, type IconName } from "../ui/Icon";
@@ -98,7 +98,7 @@ function describeConfirm(title: string, message: string): ConfirmPresentation {
           ? tr("Allow writing file?", "允许写入文件？")
           : lower === "edit"
             ? tr("Allow editing file?", "允许修改文件？")
-            : tr(`Allow ${tool}?`, `允许调用 ${tool}？`);
+            : tf("Allow {tool}?", "允许调用 {tool}？", {"tool": tool});
     return {
       icon: TOOL_ICONS[lower] ?? "shield",
       heading,
@@ -188,7 +188,13 @@ function ConfirmBody(props: { detail?: ConfirmDetail }) {
 /** Whether an active question form is rendered directly inside the Composer surface. */
 export function hasFormTakeover() {
   const dialog = pendingDialog();
-  return dialog?.method === "form" && currentView().name === "chat";
+  return dialog?.method === "form" && currentView().name === "chat" && !isPersonaSession();
+}
+
+/** Whether an active personal-agent question form lives in the conversation stream. */
+export function hasStreamForm() {
+  const dialog = pendingDialog();
+  return dialog?.method === "form" && currentView().name === "chat" && isPersonaSession();
 }
 
 /** Whether the active extension prompt is shown as a compact tray above the composer rather than a modal or full takeover. */
@@ -354,7 +360,7 @@ export function ExtensionDialog() {
     const dialog = pendingDialog();
     if (dialog) answerDialog(dialog.id, { value: text() });
   };
-  const modalOpen = () => !!pendingDialog() && !hasInlinePrompt() && !hasFormTakeover();
+  const modalOpen = () => !!pendingDialog() && !hasInlinePrompt() && !hasFormTakeover() && !hasStreamForm();
   const of = <M extends "select" | "confirm" | "input" | "editor" | "form">(method: M) => {
     if (!modalOpen()) return undefined;
     const dialog = pendingDialog();

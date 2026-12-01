@@ -1,4 +1,4 @@
-import type { Lang } from "./i18n";
+import { getLangMeta, tfFor, trFor, type Lang } from "./i18n";
 
 /** Small formatters shared by the screens. Pure functions: no signals, no I/O. */
 
@@ -44,22 +44,26 @@ export function compactPath(path: string, maxChars = 36) {
 /** How long ago, briefly: "now", "5m", "3h", "2d", then a date. */
 export function relativeTime(then: number, now = Date.now(), lang: Lang = "en") {
   const minutes = Math.floor((now - then) / 60_000);
-  if (minutes < 1) return lang === "zh" ? "刚刚" : "now";
-  if (minutes < 60) return lang === "zh" ? `${minutes}分钟` : `${minutes}m`;
+  if (minutes < 1) return trFor(lang, "now", "刚刚");
+  if (minutes < 60) return tfFor(lang, "{count}m", "{count}分钟", { count: minutes });
   const hours = Math.floor(minutes / 60);
-  if (hours < 24) return lang === "zh" ? `${hours}小时` : `${hours}h`;
+  if (hours < 24) return tfFor(lang, "{count}h", "{count}小时", { count: hours });
   const days = Math.floor(hours / 24);
-  if (days < 7) return lang === "zh" ? `${days}天` : `${days}d`;
-  return new Date(then).toLocaleDateString(lang === "zh" ? "zh-CN" : "en-US", { month: "short", day: "numeric" });
+  if (days < 7) return tfFor(lang, "{count}d", "{count}天", { count: days });
+  try {
+    return new Date(then).toLocaleDateString(getLangMeta(lang).bcp47, { month: "short", day: "numeric" });
+  } catch {
+    return new Date(then).toLocaleDateString("en-US", { month: "short", day: "numeric" });
+  }
 }
 
 /** The day a time falls in, relative to today, for grouping a list. */
 export function dayGroup(then: number, now = Date.now(), lang: Lang = "en"): string {
   const startOfToday = new Date(now).setHours(0, 0, 0, 0);
-  if (then >= startOfToday) return lang === "zh" ? "今天" : "Today";
-  if (then >= startOfToday - 86_400_000) return lang === "zh" ? "昨天" : "Yesterday";
-  if (then >= startOfToday - 7 * 86_400_000) return lang === "zh" ? "过去 7 天" : "Previous 7 days";
-  return lang === "zh" ? "更早" : "Older";
+  if (then >= startOfToday) return trFor(lang, "Today", "今天");
+  if (then >= startOfToday - 86_400_000) return trFor(lang, "Yesterday", "昨天");
+  if (then >= startOfToday - 7 * 86_400_000) return trFor(lang, "Previous 7 days", "过去 7 天");
+  return trFor(lang, "Older", "更早");
 }
 
 /** A duration for people: "320ms", "4.2s", "1m 12s". */

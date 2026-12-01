@@ -1,3 +1,4 @@
+import * as fs from "fs/promises";
 import { expect, open, test } from "nsh/test";
 
 // Adjacent child-session deliveries: one quiet aggregate divider, expansion,
@@ -26,7 +27,7 @@ const daemonSeeds = (children: { id: string; title: string }[]) => {
   ];
 };
 
-const launch = (history: object[], children: { id: string; title: string }[], locale = "en-US") =>
+const launch = (history: object[], children: { id: string; title: string }[], locale = "en-US", extraStorage: Record<string, string> = {}) =>
   open("./Harness.tsx", {
     width: 1180,
     height: 780,
@@ -38,6 +39,7 @@ const launch = (history: object[], children: { id: string; title: string }[], lo
       "harness.scenario": "history",
       "harness.history": JSON.stringify(history),
       "harness.daemonSessions": JSON.stringify(daemonSeeds(children)),
+      ...extraStorage,
     },
   });
 
@@ -110,14 +112,25 @@ test("a live adjacent delivery grows the aggregate in place, with no blank frame
   await app.submit("label:Message");
   await app.waitFor("text:Here is the plan.", { timeout: 10_000 });
 
+  const bubbleCount = app.count("id:pip-sms-bubble");
+  const bubbleBefore = app.layout(`id:pip-sms-bubble >> nth=${bubbleCount - 1}`)!;
+  expect(app.layout("id:pip-working-footer")?.height ?? 0).toBeLessThanOrEqual(0.5);
+
   await app.paste("label:Message", { text: first });
   await app.submit("label:Message");
   await app.waitFor(`text:Answer from ${title}`, { timeout: 10_000 });
   const singleBox = app.layout(`text:Answer from ${title}`)!;
+  const singleRow = app.layout("id:delivery-row")!;
+  expect(singleRow.height).toBe(28);
 
   let blankFrames = 0;
+  let maxRise = 0;
+  let maxFooterHeight = 0;
   let groupedBox: ReturnType<typeof app.layout> | undefined;
   for (let elapsed = 0; elapsed < 5_000; elapsed += 16) {
+    const bubbleNow = app.layout(`id:pip-sms-bubble >> nth=${bubbleCount - 1}`);
+    if (bubbleNow) maxRise = Math.max(maxRise, bubbleBefore.y - bubbleNow.y);
+    maxFooterHeight = Math.max(maxFooterHeight, app.layout("id:pip-working-footer")?.height ?? 0);
     const singleVisible = app.count(`text:Answer from ${title}`) > 0;
     const groupVisible = app.count(`text:2 replies from “${title}”`) > 0;
     if (!singleVisible && !groupVisible) blankFrames++;
@@ -131,8 +144,32 @@ test("a live adjacent delivery grows the aggregate in place, with no blank frame
   expect(groupedBox).toBeDefined();
   expect(blankFrames).toBe(0);
   expect(Math.abs((groupedBox?.y ?? 0) - singleBox.y)).toBeLessThanOrEqual(1);
+  const groupRow = app.layout("id:delivery-group")!;
+  expect(groupRow.height).toBe(28);
+  expect(Math.abs(groupRow.y - singleRow.y)).toBeLessThanOrEqual(1);
+  expect(maxRise).toBeLessThanOrEqual(52.5);
+  expect(maxFooterHeight).toBeLessThanOrEqual(0.5);
   expect(app.count("text:<no-reply/>")).toBe(0);
   expect(app.count("text:Progress updated.")).toBe(0);
+});
+
+test("an expanded single delivery stays expanded when it becomes an aggregate", async () => {
+  const title = "Expanded chain task";
+  const child = { id: "s_child_expanded_chain", title };
+  const first = envelope(child.id, title, "First answer\n\ndelivery-chain");
+  const app = await launch([], [child]);
+  await openPip(app);
+  await app.waitFor("label:Message");
+
+  await app.paste("label:Message", { text: first });
+  await app.submit("label:Message");
+  await app.waitFor("id:delivery-row", { timeout: 10_000 });
+  await app.press("id:delivery-row");
+  await app.waitFor("text:First answer");
+
+  await app.waitFor("id:delivery-group", { timeout: 10_000 });
+  await app.waitFor(`id:delivery-group-open-${child.id}`);
+  expect(app.count("text:×2")).toBe(1);
 });
 
 
@@ -189,3 +226,103 @@ test("aggregate delivery copy localizes the same-session and cross-session count
   await openPip(cross);
   await cross.waitFor("text:收到 2 个会话的 2 条回答");
 });
+
+
+const DELIVERY_PIXEL_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+const deliveryImageBlock = () => ({ type: "image" as const, data: DELIVERY_PIXEL_PNG, mimeType: "image/png" });
+
+const realAttachmentWire = (input: {
+  from: string;
+  title: string;
+  body: string;
+  images: readonly { path: string; bytes: number }[];
+  file: { path: string; bytes: number };
+}) =>
+  [
+    `<pipi-message from="${input.from}" title="${input.title}" agent="Antigravity" status="working" at="1796141630318">`,
+    input.body,
+    "</pipi-message>",
+    "",
+    "Attachments supplied with this message. These exact local paths are authoritative; read them directly when visual or file details matter.",
+    ...input.images.map(
+      (image) => `- image: ${JSON.stringify(image.path)} (image/png, 1x1, ${image.bytes} bytes) — also attached inline as image input`,
+    ),
+    `- file: ${JSON.stringify(input.file.path)} (video/mp4, ${input.file.bytes} bytes)`,
+    "",
+    ...input.images.map((image) => `<attachment path="${image.path}" kind="image" mime="image/png" size="${image.bytes}" />`),
+    `<attachment path="${input.file.path}" kind="file" mime="video/mp4" size="${input.file.bytes}" />`,
+  ].join("\n");
+
+async function expectCleanAttachmentDelivery(app: Awaited<ReturnType<typeof launch>>, title: string, body: string, videoName: string) {
+  await app.waitFor(`text:Answer from ${title}`, { timeout: 10_000 });
+  expect(app.count("id:delivery-row")).toBe(1);
+  expect(app.texts().some((text) => text.includes("<pipi-message"))).toBe(false);
+  expect(app.texts().some((text) => text.includes("Attachments supplied with this message"))).toBe(false);
+  expect(app.texts().some((text) => text.includes("<attachment"))).toBe(false);
+
+  await app.press("id:delivery-row");
+  await app.waitFor(`text:${body}`);
+  await app.waitUntil(() => app.count("id:media-image-card") === 2);
+  expect(app.count("id:media-file-card")).toBe(1);
+  await app.waitFor(`text:${videoName}`);
+  expect(app.texts().some((text) => text.includes("<pipi-message"))).toBe(false);
+  expect(app.texts().some((text) => text.includes("Attachments supplied with this message"))).toBe(false);
+  expect(app.texts().some((text) => text.includes("<attachment"))).toBe(false);
+}
+
+test("a session_send delivery with two images and an mp4 is clean and identical live and reloaded", async () => {
+  const tmp = `/tmp/pipi-delivery-ui-${Date.now()}`;
+  await fs.mkdir(tmp, { recursive: true });
+  const imageA = `${tmp}/cover-a.png`;
+  const imageB = `${tmp}/cover-b.png`;
+  const video = `${tmp}/kinetic-showreel.mp4`;
+  const png = Buffer.from(DELIVERY_PIXEL_PNG, "base64");
+  await fs.writeFile(imageA, png);
+  await fs.writeFile(imageB, png);
+  await fs.writeFile(video, Buffer.from("pipi delivery video fixture"));
+
+  const child = { id: "s_music_master", title: "音乐动画鉴赏大师" };
+  const body = "嘿，这边是音乐动画鉴赏大师来同步一个刚做完的新作品，用户让我跟你说一声！";
+  const wire = realAttachmentWire({
+    from: child.id,
+    title: child.title,
+    body,
+    images: [
+      { path: imageA, bytes: png.length },
+      { path: imageB, bytes: png.length },
+    ],
+    file: { path: video, bytes: Buffer.byteLength("pipi delivery video fixture") },
+  });
+
+  try {
+    const reloaded = await launch(
+      [
+        {
+          role: "user",
+          content: [{ type: "text", text: wire }, deliveryImageBlock(), deliveryImageBlock()],
+          timestamp: 1,
+        },
+      ],
+      [child],
+    );
+    await openPip(reloaded);
+    await expectCleanAttachmentDelivery(reloaded, child.title, body, "kinetic-showreel.mp4");
+
+    const live = await launch([], [child], "en-US", { "harness.deliveryEchoImages": "2" });
+    await openPip(live);
+    await live.waitFor("text:Hey, I'm Pip.");
+    await live.waitFor("label:Message");
+    await live.type("label:Message", "warm up");
+    await live.submit("label:Message");
+    await live.waitFor("text:Here is the plan.", { timeout: 10_000 });
+
+    await live.paste("label:Message", { text: wire });
+    await live.submit("label:Message");
+    await expectCleanAttachmentDelivery(live, child.title, body, "kinetic-showreel.mp4");
+  } finally {
+    await fs.unlink(imageA).catch(() => undefined);
+    await fs.unlink(imageB).catch(() => undefined);
+    await fs.unlink(video).catch(() => undefined);
+    await fs.rmdir(tmp).catch(() => undefined);
+  }
+}, 60000);

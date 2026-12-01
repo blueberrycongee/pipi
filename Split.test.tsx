@@ -473,3 +473,79 @@ test("a coding session split beside a personal agent stays in the coding transcr
   expect(app.count("id:split-pane >> label:Attach file")).toBe(1);
   expect(app.count("label:Conversation >> id:pip-sms-bubble")).toBeGreaterThan(0);
 });
+
+test("a primary persona send never moves the split persona transcript", async () => {
+  const app = await launch("stream", personaStorage());
+  await app.waitFor("text:What are we building?");
+
+  // Primary (left) is one personal agent; the split (right) is another.
+  await app.press("id:sidebar-persona-researcher");
+  await app.waitFor("text:Hey, I'm Researcher.");
+  await app.dragAndHold("id:sidebar-pip", { x: 860, y: 160 });
+  await app.waitFor("id:split-drop-right");
+  await app.drop();
+  await app.waitFor("id:split-pane");
+  await app.waitFor("id:split-pane >> text:Hey, I'm Pip.");
+
+  // Give the right-hand persona a settled, visible transcript before the probe.
+  await app.type("id:split-composer-input", "right pane seed");
+  await app.press("id:split-send");
+  await app.waitFor("id:split-pane >> text:right pane seed");
+  await app.waitFor("id:split-pane >> text:Here is the plan.");
+  await app.waitUntil(() => (app.layout("id:split-pane >> id:pip-working-footer")?.height ?? 0) <= 0.5, { timeout: 5000 });
+  await app.wait(300);
+
+  type Box = { x: number; y: number; width: number; height: number };
+  const box = (value: { x: number; y: number; width: number; height: number } | null | undefined): Box | undefined =>
+    value ? { x: value.x, y: value.y, width: value.width, height: value.height } : undefined;
+  const userBubbles = "id:split-pane >> id:message-bubble";
+  const pipBubbles = "id:split-pane >> id:pip-sms-bubble";
+  const capture = () => ({
+    pane: box(app.layout("id:split-pane")),
+    list: box(app.layout("label:Split conversation")),
+    footer: box(app.layout("id:split-pane >> id:pip-working-footer")),
+    user: Array.from({ length: app.count(userBubbles) }, (_, index) => box(app.layout(`${userBubbles} >> nth=${index}`))),
+    pip: Array.from({ length: app.count(pipBubbles) }, (_, index) => box(app.layout(`${pipBubbles} >> nth=${index}`))),
+  });
+  const deltaBox = (before: Box | undefined, after: Box | undefined) => {
+    if (!before || !after) return before === after ? 0 : Number.POSITIVE_INFINITY;
+    return Math.max(
+      Math.abs(after.x - before.x),
+      Math.abs(after.y - before.y),
+      Math.abs(after.width - before.width),
+      Math.abs(after.height - before.height),
+    );
+  };
+  const deltaSnapshot = (before: ReturnType<typeof capture>, after: ReturnType<typeof capture>) =>
+    Math.max(
+      deltaBox(before.pane, after.pane),
+      deltaBox(before.list, after.list),
+      deltaBox(before.footer, after.footer),
+      ...before.user.map((item, index) => deltaBox(item, after.user[index])),
+      ...before.pip.map((item, index) => deltaBox(item, after.pip[index])),
+      Math.abs(before.user.length - after.user.length) === 0 ? 0 : Number.POSITIVE_INFINITY,
+      Math.abs(before.pip.length - after.pip.length) === 0 ? 0 : Number.POSITIVE_INFINITY,
+    );
+
+  const before = capture();
+  expect(before.user.length).toBeGreaterThan(0);
+  expect(before.pip.length).toBeGreaterThan(0);
+  expect(before.pane?.width ?? 0).toBeGreaterThan(0);
+
+  // Even the composer's growth while the left draft is typed is the left pane's alone.
+  const probe = "left pane probe\nwith a second line\nand a third line";
+  await app.type("id:composer-input", probe);
+  let maxDelta = deltaSnapshot(before, capture());
+
+  // Sample through the whole Throw + Morph/reserved-footer window, not just after it settles.
+  await app.press("id:composer-send");
+  for (let elapsed = 0; elapsed < 1500; elapsed += 16) {
+    maxDelta = Math.max(maxDelta, deltaSnapshot(before, capture()));
+    await app.wait(16);
+  }
+  await app.wait(300);
+  maxDelta = Math.max(maxDelta, deltaSnapshot(before, capture()));
+
+  console.log(`[split isolation] max right-pane geometry delta=${maxDelta.toFixed(3)}pt`);
+  expect(maxDelta).toBeLessThanOrEqual(0.01);
+}, 60000);

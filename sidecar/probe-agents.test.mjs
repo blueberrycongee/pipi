@@ -15,7 +15,7 @@ const execFileAsync = promisify(execFile);
 const probeUrl = new URL("./probe-agents.mjs", import.meta.url).href;
 const builtinIds = [
   "pi", "claude", "codex", "devin", "cursor", "opencode", "gemini", "copilot", "grok",
-  "goose", "kimi", "qwen", "dsh", "antigravity", "hermes", "kiro", "droid", "amp",
+  "goose", "kimi", "qwen", "qoder", "dsh", "antigravity", "hermes", "kiro", "droid", "amp",
 ];
 // Missing override paths keep the probe off the host's real CLI installs: the
 // test reads only the catalog metadata, never however this machine is set up.
@@ -44,6 +44,7 @@ test("probe reports native PowerShell install commands on Windows", async () => 
   assert.equal(byId.get("devin")?.installCommand, "irm https://static.devin.ai/cli/setup.ps1 | iex");
   assert.equal(byId.get("cursor")?.installCommand, "irm 'https://cursor.com/install?win32=true' | iex");
   assert.equal(byId.get("droid")?.installCommand, "irm https://app.factory.ai/cli/windows | iex");
+  assert.equal(byId.get("qoder")?.installCommand, "irm https://qoder.com/install.ps1 | iex");
   assert.equal(
     byId.get("goose")?.installCommand,
     'Invoke-WebRequest -Uri "https://raw.githubusercontent.com/aaif-goose/goose/main/download_cli.ps1" -OutFile "download_cli.ps1"; .\\download_cli.ps1',
@@ -58,5 +59,6 @@ test("probe keeps POSIX shell install commands off Windows", async () => {
   assert.equal(byId.get("devin")?.installCommand, "curl -fsSL https://cli.devin.ai/install.sh | sh");
   assert.equal(byId.get("cursor")?.installCommand, "curl https://cursor.com/install -fsS | bash");
   assert.equal(byId.get("droid")?.installCommand, "curl -fsSL https://app.factory.ai/cli | sh");
+  assert.equal(byId.get("qoder")?.installCommand, "curl -fsSL https://qoder.com/install | bash");
   assert.equal(byId.get("goose")?.installCommand, "brew install block-goose-cli");
 });

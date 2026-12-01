@@ -3,8 +3,9 @@ import type { AnimatedValue, ContextMenuEvent, GestureResponderEvent, InputRef, 
 import { Button as BaseButton, Input } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 import { TITLE_BAR_HEIGHT, titleBarArea, titleBarRightPadding } from "../lib/layout";
-import { tr } from "../lib/i18n";
+import { tr, tf } from "../lib/i18n";
 import { fileUriToPath } from "../lib/media";
+import { glassDuringResize } from "../lib/resize";
 import { Pip } from "../mascot/Pip";
 import type { DaemonSession } from "../pi/daemon";
 import {
@@ -841,7 +842,7 @@ export function TabBar() {
       });
       for (const s of targets.sessions) {
         items.push({
-          label: tr(`Add to “${s.title}”`, `添加到「${s.title}」`),
+          label: tf("Add to “{title}”", "添加到「{title}」", {"title": s.title}),
           onSelect: () => void addDocToTab(tab.ref, s.tab, { selection: false }),
         });
       }
@@ -1134,7 +1135,7 @@ export function TabBar() {
       desktop={{ windowDrag: true }}
       class={`absolute inset-x-0 top-0 z-20 flex-row items-center gap-1 ${chrome() ? HEADER_GLASS : ""}`}
       style={{
-        ...(chrome() ? GLASS_REGULAR : undefined),
+        ...(chrome() ? glassDuringResize(GLASS_REGULAR) : undefined),
         height: TITLE_BAR_HEIGHT,
         paddingLeft: sidebarOpen() ? 12 : (titleBarArea().left ? titleBarArea().left + 12 : 12),
         paddingRight: titleBarRightPadding(titleBarArea().right),
@@ -1250,7 +1251,7 @@ export function TabBar() {
               {(up) => (
                 <BaseButton
                   onPress={() => openDaemonSession(up().id)}
-                  tooltip={tip(tr(`Back to ${up().title}`, `回到 ${up().title}`))}
+                  tooltip={tip(tf("Back to {title}", "回到 {title}", {"title": up().title}))}
                   class={`${uiHeight(24, { max: 30 })} max-w-44 shrink-0 flex-row items-center gap-1 rounded-md corner-squircle bg-muted px-1.5 ${PRESS} hover:bg-accent`}
                 >
                   <Icon name="arrowLeft" size={12} tone="subtle" />
@@ -1274,7 +1275,7 @@ export function TabBar() {
               {(wt) => (
                 <BaseButton
                   onPress={() => void openWorkspace(wt().path)}
-                  tooltip={tip(tr(`Open worktree ${wt().path}`, `打开工作树目录 ${wt().path}`))}
+                  tooltip={tip(tf("Open worktree {path}", "打开工作树目录 {path}", {"path": wt().path}))}
                   class={`${uiHeight(24, { max: 30 })} max-w-36 shrink-0 flex-row items-center gap-1 rounded-md corner-squircle bg-muted px-1.5 ${PRESS} hover:bg-accent`}
                 >
                   <Icon name="fork" size={11} tone="subtle" />

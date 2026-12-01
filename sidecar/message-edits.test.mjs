@@ -79,6 +79,7 @@ user
 The current local time is: 2026-11-29T01:10:02+08:00.
 </ADDITIONAL_METADATA>`;
 const bareRunawayShell = runawayShell.replace(/^<no-reply\/>\nuser\n/, "");
+const noisySilentOpening = "<no-reply/> Хочу\nthought\n(Wait — keep response strictly empty/protocol marker on future turns; this turn is done.)\n";
 
 test("a silent marker followed by a runaway USER_REQUEST shell stays a silent edit reply", () => {
   assert.equal(silentEditReply(runawayShell), true);
@@ -94,6 +95,36 @@ test("a silent marker followed by a runaway USER_REQUEST shell stays a silent ed
   const replay = editSnapshot([user("hi"), original, corrupted], edits);
   assert.equal(replay[2].content[0].text, "");
   assert.equal(replay[2].silentEdit, true);
+});
+
+test("a noisy protocol opening is silent as a whole while fenced and mid-prose mentions survive", () => {
+  assert.equal(stripSilentProtocol(noisySilentOpening), "");
+  assert.equal(silentEditReply(noisySilentOpening), true);
+  assert.deepEqual(visibleEditVersions([{ content: noisySilentOpening, at: 3 }]), []);
+
+  const editedNoise = noisySilentOpening.replace("<no-reply/>", "[edited]");
+  assert.equal(stripSilentProtocol(editedNoise), "");
+  assert.equal(silentEditReply(editedNoise), true);
+
+  const replay = editSnapshot([user("hi"), answer(noisySilentOpening, 2)], []);
+  assert.equal(replay[1].content[0].text, "");
+
+  const inline = "正文中间提到 <no-reply/> 只是讨论它。";
+  assert.equal(stripSilentProtocol(inline), inline);
+  const midMessage = `第一段。
+
+${inline}
+
+第二段。`;
+  assert.equal(stripSilentProtocol(midMessage), midMessage);
+
+  const fenced = "```xml\n<no-reply/>\n```";
+  const noisyFenced = `\`\`\`xml
+${noisySilentOpening}\`\`\``;
+  const bareFenced = "```\n<no-reply/>\n```";
+  assert.equal(stripSilentProtocol(fenced), fenced);
+  assert.equal(stripSilentProtocol(noisyFenced), noisyFenced);
+  assert.equal(stripSilentProtocol(bareFenced), bareFenced);
 });
 
 test("standalone protocol endings strip in every persona replay position, while inline and fenced mentions survive", () => {

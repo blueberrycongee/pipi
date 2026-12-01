@@ -1,8 +1,8 @@
 import { cleanup, createAnimatedValue, effect, keymap, Overlay, platform, reduceMotion, signal, Text, untracked, View } from "nsh";
-import type { ContextMenuEvent, InputRef, JSX, MouseEvent, PressEvent, ViewRef } from "nsh";
+import type { ContextMenuEvent, InputRef, MouseEvent, PressEvent, ViewRef } from "nsh";
 import { Input } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
-import { tr } from "../lib/i18n";
+import { tr, tf } from "../lib/i18n";
 import type { DaemonSession } from "../pi/daemon";
 import { currentDaemonId, currentView, ensurePersonalAgent, isRunning, pendingSession, personaCoatOf, personalAgentIds, personalAgents, renamePersonalAgent } from "../store/app";
 import { openDaemonSessionTab } from "../store/tabs";
@@ -59,7 +59,7 @@ async function openPersonalAgent(personaId: string, newTab: boolean) {
 
 // `<Each>` keeps a row by persona id, so every changing input stays an accessor:
 // reading `many` or the item once would freeze the first single Pip row without its drag wrapper.
-function PersonaRowItem(props: { persona: () => PersonaListEntry; draggable: () => boolean; trailing?: () => JSX.Element }) {
+function PersonaRowItem(props: { persona: () => PersonaListEntry; draggable: () => boolean }) {
   const persona = () => props.persona();
   const birthIncoming = () => incomingPersonaIds().has(persona().personaId);
   const birthLanding = () => landingPersonaIds().has(persona().personaId);
@@ -74,6 +74,8 @@ function PersonaRowItem(props: { persona: () => PersonaListEntry; draggable: () 
   const name = signal("");
   const inputRef = signal<InputRef | undefined>(undefined);
   const actionsRef = signal<ViewRef | undefined>(undefined);
+  const menuOpen = signal(false);
+  let menuSeq = 0;
   effect(() => {
     const node = rowNode();
     if (!node) return;
@@ -140,7 +142,7 @@ function PersonaRowItem(props: { persona: () => PersonaListEntry; draggable: () 
   const unreadLabel = () =>
     badgeCount() === 1
       ? tr("1 unread message", "1 条未读消息")
-      : tr(`${badgeCount()} unread messages`, `${badgeCount()} 条未读消息`);
+      : tf("{badgeCount} unread messages", "{badgeCount} 条未读消息", {"badgeCount": badgeCount()});
   const badgeSize = () => Math.max(15, Math.min(21, Math.round(18 * uiScale())));
   const title = () => persona().title || "Pip";
   const beginEdit = () => {
@@ -185,7 +187,6 @@ function PersonaRowItem(props: { persona: () => PersonaListEntry; draggable: () 
     id: persona().personaId,
     split: splitInfo(),
   });
-  const trailing = () => props.trailing?.();
   const openRow = (newTab: boolean) => {
     clearRowDragPress();
     void openPersonalAgent(persona().personaId, newTab);
@@ -215,27 +216,34 @@ function PersonaRowItem(props: { persona: () => PersonaListEntry; draggable: () 
         : []),
     ];
   };
+  const openMenu = (at?: { x: number; y: number }) => {
+    const seq = ++menuSeq;
+    menuOpen.set(true);
+    void Menu.popup(menuItems(), at).finally(() => {
+      if (seq === menuSeq) menuOpen.set(false);
+    });
+  };
   const openActions = () => {
-    const show = (at?: { x: number; y: number }) => void Menu.popup(menuItems(), at);
     const button = actionsRef();
     if (!button) {
-      show();
+      openMenu();
       return;
     }
     void button.measure().then(
       (placement) => {
         if (!placement) {
-          show();
+          openMenu();
           return;
         }
-        show({
+        openMenu({
           x: placement.pagePosition.x + placement.bounds.size.width / 2 - 12,
           y: placement.pagePosition.y + placement.bounds.size.height + 6,
         });
       },
-      () => show(),
+      () => openMenu(),
     );
   };
+  const rowPadding = () => (editing() || showUnread() ? "pr-10" : "pr-2.5");
   const row = (
     <View class="group relative flex-1">
       <View
@@ -253,8 +261,8 @@ function PersonaRowItem(props: { persona: () => PersonaListEntry; draggable: () 
         onMouseUp={(e: MouseEvent) => {
           if (!editing() && e.button === "middle") openRow(true);
         }}
-        tooltip={tip(tr(`${title()}, your Super Agent`, `${title()}，你的 Super Agent`), undefined, "right")}
-        class={`${uiHeight(32)} flex-row items-center gap-1.5 rounded-lg corner-squircle border-[0.5px] px-2.5 ${trailing() ? "pr-14" : "pr-8"} ${PRESS} ${FOCUS_RING} hover:bg-sidebar-accent active:bg-sidebar-accent ${
+        tooltip={tip(tf("{title}, your Super Agent", "{title}，你的 Super Agent", {"title": title()}), undefined, "right")}
+        class={`${uiHeight(32)} flex-row items-center gap-1.5 rounded-lg corner-squircle border-[0.5px] pl-2.5 ${rowPadding()} ${PRESS} ${FOCUS_RING} hover:bg-sidebar-accent active:bg-sidebar-accent ${
           selected() ? "border-hairline bg-card shadow-sidebar-row dark:shadow-sidebar-row-dark" : "border-transparent"
         } ${birthLanding() ? "bg-brand-soft" : ""}`}
       >
@@ -284,6 +292,12 @@ function PersonaRowItem(props: { persona: () => PersonaListEntry; draggable: () 
         ) : (
           <Text class={`min-w-0 flex-1 truncate ${uiType("base")} text-sidebar-foreground ${selected() ? "font-medium" : ""}`}>{title()}</Text>
         )}
+      </View>
+      <View
+        class={`pointer-events-none absolute right-1 top-1/2 min-w-6 -translate-y-1/2 flex-row items-center justify-end transition-opacity ${
+          menuOpen() ? "opacity-0" : "group-hover:opacity-0"
+        }`}
+      >
         <Presence
           show={showUnread() && !editing()}
           duration={160}
@@ -294,12 +308,11 @@ function PersonaRowItem(props: { persona: () => PersonaListEntry; draggable: () 
           <Text class={`${uiType("2xs")} font-semibold tabular-nums text-brand-foreground`}>{unreadText()}</Text>
         </Presence>
       </View>
-      {trailing()}
       <View
         ref={(ref) => {
           if (ref) actionsRef.set(ref);
         }}
-        class={`absolute right-1 top-1/2 -translate-y-1/2 ${HOVER_REVEAL} focus-within:opacity-100`}
+        class={`absolute right-1 top-1/2 -translate-y-1/2 transition-opacity ${menuOpen() ? "opacity-100" : HOVER_REVEAL} focus-within:opacity-100`}
       >
         <IconButton
           icon="more"
@@ -336,12 +349,12 @@ function PersonaRowItem(props: { persona: () => PersonaListEntry; draggable: () 
     <If
       when={props.draggable()}
       else={
-        <DropRow list="__split__" id={persona().personaId} split={splitInfo} onContextMenu={(e: ContextMenuEvent) => Menu.popup(menuItems(), e.pagePosition)}>
+        <DropRow list="__split__" id={persona().personaId} split={splitInfo} onContextMenu={(e: ContextMenuEvent) => openMenu(e.pagePosition)}>
           {birthRow}
         </DropRow>
       }
     >
-      <DropRow list="personas" id={persona().personaId} split={splitInfo} onContextMenu={(e: ContextMenuEvent) => Menu.popup(menuItems(), e.pagePosition)}>
+      <DropRow list="personas" id={persona().personaId} split={splitInfo} onContextMenu={(e: ContextMenuEvent) => openMenu(e.pagePosition)}>
         {birthRow}
       </DropRow>
     </If>
@@ -349,9 +362,9 @@ function PersonaRowItem(props: { persona: () => PersonaListEntry; draggable: () 
 }
 
 /**
- * The personal agents pinned above the sidebar's lists. One persona stays a
- * single compact row; more get a quiet section heading. The `+` opens a small
- * floating creation surface and the new persona opens straight into conversation.
+ * The personal agents pinned above the sidebar's lists under one quiet section
+ * heading. The `+` opens a small floating creation surface and the new persona
+ * opens straight into conversation.
  */
 export function PipRow() {
   const entries = () => personaEntries();
@@ -376,24 +389,12 @@ export function PipRow() {
       ref={(ref) => registerDropList("personas", ref, { fixed: true })}
       class="shrink-0 px-2 pb-1"
     >
-      {many() ? (
-        <View class={`relative ${uiHeight(24)} flex-row items-center pl-2.5 pr-8`}>
-          <Text class={`shrink-0 truncate ${uiType("sm")} text-subtle`}>{tr("Super Agents", "Super Agent")}</Text>
-          <View class="absolute right-1 top-1/2 -translate-y-1/2">{addButton()}</View>
-        </View>
-      ) : null}
+      <View class={`relative ${uiHeight(24)} flex-row items-center pl-2.5 pr-8`}>
+        <Text class={`shrink-0 truncate ${uiType("sm")} text-subtle`}>{tr("Super Agents", "Super Agent")}</Text>
+        <View class="absolute right-1 top-1/2 -translate-y-1/2">{addButton()}</View>
+      </View>
       <Each of={entries()} key={(persona) => persona.personaId}>
-        {(persona, index) => (
-          <PersonaRowItem
-            persona={persona}
-            draggable={many}
-            trailing={() =>
-              !many() && index() === 0 ? (
-                <View class={`absolute right-7 top-1/2 -translate-y-1/2 ${HOVER_REVEAL} focus-within:opacity-100`}>{addButton()}</View>
-              ) : undefined
-            }
-          />
-        )}
+        {(persona) => <PersonaRowItem persona={persona} draggable={many} />}
       </Each>
     </View>
   );

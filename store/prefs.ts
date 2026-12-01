@@ -23,6 +23,7 @@ import {
   type WallpaperVideoClickAction,
 } from "../lib/wallpaper";
 import { isPipiWorktreePath, projectListPath } from "../lib/worktree-path";
+import { isLanguage, type Language } from "../lib/language";
 
 /** What pipi remembers between launches, kept in the app's own storage. */
 export type Appearance = "system" | "light" | "dark";
@@ -37,7 +38,7 @@ function normalizeSize(role: FontRole, value: unknown): number {
   return typeof value === "number" && Number.isFinite(value)
     ? Math.max(limits.min, Math.min(limits.max, Math.round(value))) : limits.default;
 }
-export type Language = "system" | "en" | "zh";
+export type { Language } from "../lib/language";
 export const AUTO_ARCHIVE_DAYS = [0, 7, 14, 30, 90] as const;
 export type AutoArchiveDays = (typeof AUTO_ARCHIVE_DAYS)[number];
 export type AgentSendScope = "all" | "children";
@@ -463,6 +464,7 @@ export async function loadPrefs() {
         docsFolder: typeof parsed.docsFolder === "string" && parsed.docsFolder.trim() ? parsed.docsFolder.trim().replace(/\/+$/, "") : undefined,
         archivedSessions: normalizeArchivedSessions(parsed.archivedSessions),
         openTabs: normalizeOpenTabs(parsed.openTabs),
+        language: isLanguage(parsed.language) ? parsed.language : "system",
         // Existing installs predate the guide: absence in a stored prefs object
         // means "already at home", while a truly fresh install has no object at all.
         onboardingCompleted: typeof parsed.onboardingCompleted === "boolean" ? parsed.onboardingCompleted : true,

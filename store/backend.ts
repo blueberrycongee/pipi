@@ -22,6 +22,7 @@ import type {
 } from "../agents/types";
 import type { Transport } from "../pi/client";
 import { DYNAMIC_WALLPAPER_ENABLED, SUPPORTED_WALLPAPER_EXTENSIONS } from "../lib/wallpaper";
+import { tr } from "../lib/i18n";
 import { type CredentialKind, removeCredential, saveApiKey, storedCredentials } from "../pi/credentials";
 import { DaemonClient, type DaemonCallbacks } from "../pi/daemon";
 import {
@@ -237,12 +238,12 @@ const system: Backend = {
       if (process.platform === "windows") {
         const patterns = SUPPORTED_WALLPAPER_EXTENSIONS.map((ext) => `*.${ext}`);
         if (DYNAMIC_WALLPAPER_ENABLED) patterns.push("project.json");
-        const label = DYNAMIC_WALLPAPER_ENABLED ? "Wallpapers" : "Images";
+        const label = DYNAMIC_WALLPAPER_ENABLED ? tr("Wallpapers", "壁纸") : tr("Images", "图片");
         const script = [
           "Add-Type -AssemblyName System.Windows.Forms",
           `$d = New-Object System.Windows.Forms.OpenFileDialog`,
           `$d.Title = ${JSON.stringify(prompt)}`,
-          `$d.Filter = '${label}|${patterns.join(";")}|All files|*.*'`,
+          `$d.Filter = '${label}|${patterns.join(";")}|${tr("All files", "所有文件")}|*.*'`,
           `if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }`,
         ].join("; ");
         const { code, stdout } = await process.run("powershell.exe", ["-NoProfile", "-NonInteractive", "-STA", "-Command", script], { timeoutMs: 600_000 });
@@ -251,9 +252,9 @@ const system: Backend = {
       }
       if (process.platform === "linux") {
         const patterns = [...SUPPORTED_WALLPAPER_EXTENSIONS.map((ext) => `*.${ext}`), ...(DYNAMIC_WALLPAPER_ENABLED ? ["project.json"] : [])].join(" ");
-        const label = DYNAMIC_WALLPAPER_ENABLED ? "Wallpapers" : "Images";
+        const label = DYNAMIC_WALLPAPER_ENABLED ? tr("Wallpapers", "壁纸") : tr("Images", "图片");
         const out = await runDesktopPicker([
-          ["zenity", ["--file-selection", `--title=${prompt}`, `--file-filter=${label} | ${patterns}`, "--file-filter=All files | *"]],
+          ["zenity", ["--file-selection", `--title=${prompt}`, `--file-filter=${label} | ${patterns}`, `--file-filter=${tr("All files", "所有文件")} | *`]],
           ["kdialog", ["--getopenfilename", ".", `${patterns}|${label}`, "--title", prompt]],
         ]);
         return out || undefined;
@@ -281,7 +282,7 @@ const system: Backend = {
           "Add-Type -AssemblyName System.Windows.Forms",
           `$d = New-Object System.Windows.Forms.OpenFileDialog`,
           `$d.Title = ${JSON.stringify(prompt)}`,
-          `$d.Filter = 'Files|${patterns}|All files|*.*'`,
+          `$d.Filter = '${tr("Files", "文件")}|${patterns}|${tr("All files", "所有文件")}|*.*'`,
           `if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }`,
         ].join("; ");
         const { code, stdout } = await process.run("powershell.exe", ["-NoProfile", "-NonInteractive", "-STA", "-Command", script], { timeoutMs: 600_000 });
@@ -291,8 +292,8 @@ const system: Backend = {
       if (process.platform === "linux") {
         const patterns = extensions.map((ext) => `*.${ext}`).join(" ");
         const out = await runDesktopPicker([
-          ["zenity", ["--file-selection", `--title=${prompt}`, ...(patterns ? [`--file-filter=Files | ${patterns}`, "--file-filter=All files | *"] : [])]],
-          ["kdialog", ["--getopenfilename", ".", `${patterns || "*"}|Files`, "--title", prompt]],
+          ["zenity", ["--file-selection", `--title=${prompt}`, ...(patterns ? [`--file-filter=${tr("Files", "文件")} | ${patterns}`, `--file-filter=${tr("All files", "所有文件")} | *`] : [])]],
+          ["kdialog", ["--getopenfilename", ".", `${patterns || "*"}|${tr("Files", "文件")}`, "--title", prompt]],
         ]);
         return out || undefined;
       }
@@ -319,7 +320,7 @@ const system: Backend = {
           `$d.Title = ${JSON.stringify(prompt)}`,
           `$d.FileName = ${JSON.stringify(defaultName)}`,
           ...(defaultDir ? [`$d.InitialDirectory = ${JSON.stringify(defaultDir)}`] : []),
-          `$d.Filter = 'Markdown|*.md;*.markdown|All files|*.*'`,
+          `$d.Filter = '${tr("Markdown", "Markdown")}|*.md;*.markdown|${tr("All files", "所有文件")}|*.*'`,
           `if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }`,
         ].join("; ");
         const { code, stdout } = await process.run("powershell.exe", ["-NoProfile", "-NonInteractive", "-STA", "-Command", script], { timeoutMs: 600_000 });
@@ -329,8 +330,8 @@ const system: Backend = {
       if (process.platform === "linux") {
         const seed = defaultDir ? `${defaultDir.replace(/\/+$/, "")}/${defaultName}` : defaultName;
         const out = await runDesktopPicker([
-          ["zenity", ["--file-selection", "--save", "--confirm-overwrite", `--title=${prompt}`, `--filename=${seed}`, "--file-filter=Markdown | *.md *.markdown", "--file-filter=All files | *"]],
-          ["kdialog", ["--getsavefilename", seed, "*.md *.markdown|Markdown", "--title", prompt]],
+          ["zenity", ["--file-selection", "--save", "--confirm-overwrite", `--title=${prompt}`, `--filename=${seed}`, `--file-filter=${tr("Markdown", "Markdown")} | *.md *.markdown`, `--file-filter=${tr("All files", "所有文件")} | *`]],
+          ["kdialog", ["--getsavefilename", seed, `*.md *.markdown|${tr("Markdown", "Markdown")}`, "--title", prompt]],
         ]);
         return out || undefined;
       }

@@ -64,3 +64,19 @@ test("probe cache keeps in-flight entries while evicting completed ones", () => 
   expect(inFlightRuns).toBe(1);
   expect(cache.peek("/tmp/probe-in-flight")?.size).toBe(8);
 });
+
+test("probe cache merge preserves stat fields while adding dimensions", () => {
+  const cache = createFileProbeCache(4);
+  cache.complete("/tmp/probe-video", { exists: true, size: 128 });
+  let runs = 0;
+  effect(() => {
+    cache.read("/tmp/probe-video");
+    runs++;
+  });
+  runs = 0;
+
+  cache.merge("/tmp/probe-video", { width: 1080, height: 1920 });
+
+  expect(runs).toBe(1);
+  expect(cache.peek("/tmp/probe-video")).toEqual({ exists: true, size: 128, width: 1080, height: 1920 });
+});

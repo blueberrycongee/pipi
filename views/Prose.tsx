@@ -1503,7 +1503,7 @@ export function ProseBlock(props: { row: ProseRow; inBubble?: boolean }) {
 /** Renders the Markdown blocks of a single settled Pip SMS bubble using bubble-tuned styling. */
 export function PipBubbleBlocks(props: { row: PipBubbleRow }) {
   return (
-    <View class="gap-2">
+    <View class="min-w-0 max-w-full gap-2">
       <Each of={props.row.blocks} key="index">
         {(block, i) => (
           <ProseBlock

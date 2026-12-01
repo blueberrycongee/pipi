@@ -5,13 +5,27 @@ import type { ComposerCommand } from "./slash";
 import { language } from "../store/prefs";
 import type { IconName } from "../ui/Icon";
 import { compactPath, tildePath } from "./format";
+import { CATALOGS } from "./locales";
+import { getLangMeta, isLang, isLanguage, SUPPORTED_LANGUAGES, type Language } from "./language";
 
-/** The languages pipi speaks. */
-export type Lang = "en" | "zh";
+export type { Lang, Language, LangMeta } from "./language";
+export { getLangMeta, isLang, isLanguage, SUPPORTED_LANGUAGES } from "./language";
+import type { Lang } from "./language";
 
 /** Resolves a BCP 47 tag (`"zh-Hans-CN"`, `"en-US"`) to one of the app's languages. */
 export function resolveLang(tag: string): Lang {
-  return /^zh\b/i.test(tag.trim()) ? "zh" : "en";
+  const normalized = tag.trim().replace(/_/g, "-").toLowerCase();
+  const [base, ...subtags] = normalized.split("-");
+  if (base === "zh") {
+    if (subtags.some((part) => part === "hant" || part === "tw" || part === "hk" || part === "mo" || part === "cht")) return "zh-Hant";
+    return "zh";
+  }
+  if (base === "ja") return "ja";
+  if (base === "ko") return "ko";
+  if (base === "fr") return "fr";
+  if (base === "de") return "de";
+  if (base === "es") return "es";
+  return "en";
 }
 
 /** The active UI language: the user's choice, else the system's locale. */
@@ -20,9 +34,58 @@ export const activeLanguage = computed<Lang>(() => {
   return pref === "system" ? resolveLang(locale()) : pref;
 });
 
-/** Picks the English or Chinese value for the active language (reactive). */
+/** Picks the translated value for an explicit language. Non-English strings consult the language catalog and fall back safely to English. */
+export function trFor<T>(lang: Lang, en: T, zh: T): T {
+  if (lang === "en") return en;
+  if (lang === "zh") return zh;
+  if (typeof en === "string") {
+    const translated = CATALOGS[lang]?.[en];
+    if (translated) return translated as T;
+  }
+  return en;
+}
+
+/** Picks the English or Chinese value for the active language, consulting the active catalog for the other languages (reactive). */
 export function tr<T>(en: T, zh: T): T {
-  return activeLanguage() === "zh" ? zh : en;
+  return trFor(activeLanguage(), en, zh);
+}
+
+/** Fills `{name}` holes in a message template, leaving unknown holes intact. */
+export function interpolate(template: string, params: Record<string, string | number>): string {
+  return template.replace(/\{([A-Za-z_$][\w$]*)\}/g, (hole, name: string) => (name in params ? String(params[name]) : hole));
+}
+
+/** Translates a parameterized template for an explicit language, then fills its holes. */
+export function tfFor(lang: Lang, en: string, zh: string, params: Record<string, string | number>): string {
+  return interpolate(trFor(lang, en, zh), params);
+}
+
+/** Translates a parameterized template for the active language, then fills its holes. */
+export function tf(en: string, zh: string, params: Record<string, string | number>): string {
+  return tfFor(activeLanguage(), en, zh, params);
+}
+
+/** The count forms pipi needs for its languages: French treats zero and one as singular; CJK languages do not pluralize. */
+export function isSingular(lang: Lang, count: number): boolean {
+  const abs = Math.abs(count);
+  if (lang === "fr") return abs === 0 || abs === 1;
+  if (lang === "en" || lang === "de" || lang === "es") return count === 1;
+  return false;
+}
+
+/** Chooses and translates a count-sensitive template for an explicit language. */
+export function tpFor(lang: Lang, count: number, enOne: string, enOther: string, zh: string, params: Record<string, string | number> = {}): string {
+  let template: string;
+  if (lang === "en") template = count === 1 ? enOne : enOther;
+  else if (lang === "zh") template = zh;
+  else if (isSingular(lang, count)) template = CATALOGS[lang]?.[enOne] || CATALOGS[lang]?.[enOther] || enOne;
+  else template = CATALOGS[lang]?.[enOther] || enOther;
+  return interpolate(template, { count, ...params });
+}
+
+/** Chooses and translates a count-sensitive template for the active language. */
+export function tp(count: number, enOne: string, enOther: string, zh: string, params: Record<string, string | number> = {}): string {
+  return tpFor(activeLanguage(), count, enOne, enOther, zh, params);
 }
 
 /** Thinking level names stay English in every locale (they are the harness's own terms); hints localize. */

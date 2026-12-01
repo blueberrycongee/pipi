@@ -1,30 +1,9 @@
-import {
-  Animated,
-  batch,
-  cleanup,
-  Clipboard,
-  colorScheme,
-  computed,
-  createAnimatedValue,
-  effect,
-  keymap,
-  platform,
-  reduceMotion,
-  Scroll,
-  signal,
-  Text,
-  token,
-  untracked,
-  View,
-  type CompositeAnimation,
-  type InputRef,
-  type ScrollRef,
-} from "nsh";
+import { Animated, batch, cleanup, Clipboard, colorScheme, computed, createAnimatedValue, effect, keymap, platform, reduceMotion, Scroll, signal, Text, token, untracked, View, type CompositeAnimation, type InputRef, type ScrollRef } from "nsh";
 import { Button as BaseButton, Command, type CommandItem, Input, Popover } from "nsh/base";
 import { runtimeModeRank } from "../agents/catalog";
 import type { RuntimeMode } from "../agents/types";
 import { splitDocMessage } from "../lib/doc-wire";
-import { activeLanguage, formatAgentMeta, runtimeModeIcon, runtimeModeText, thinkingText, tr } from "../lib/i18n";
+import { activeLanguage, formatAgentMeta, runtimeModeIcon, runtimeModeText, thinkingText, tr, tf, tp } from "../lib/i18n";
 import { DOC_COLUMN, topBarHeight } from "../lib/layout";
 import { Pip } from "../mascot/Pip";
 import type { ExtensionUiAnswer, ExtensionUiDialog, ExtensionUiForm, Model } from "../pi/protocol";
@@ -620,8 +599,8 @@ export function DocUpdatePill(props: { doc: MarkdownDoc }) {
             : tr("Document updated", "文档已更新");
     if (ev.deltaWords === 0) return base;
     const sign = ev.deltaWords > 0 ? "+" : "";
-    const unit = tr(Math.abs(ev.deltaWords) === 1 ? "word" : "words", "字");
-    return `${base} · ${sign}${ev.deltaWords} ${unit}`;
+    const change = tp(Math.abs(ev.deltaWords), "{sign}{count} word", "{sign}{count} words", "{sign}{count} 字", { sign, count: ev.deltaWords });
+    return tf("{base} · {change}", "{base} · {change}", { base, change });
   };
 
   return (
@@ -712,7 +691,7 @@ function TurnProcessPill(props: {
         props.running && props.thinking.some((t) => t.streaming)
           ? tr("Thinking…", "思考中…")
           : sec > 0
-            ? tr(`Thought ${sec}s`, `思考 ${sec}s`)
+            ? tf("Thought {sec}s", "思考 {sec}s", {"sec": sec})
             : tr("Thought", "已思考"),
       );
     }
@@ -723,7 +702,7 @@ function TurnProcessPill(props: {
         parts.push(desc.target ? `${desc.verb} ${desc.target}` : desc.verb);
       } else {
         const n = props.tools.length;
-        parts.push(tr(n === 1 ? "1 tool" : `${n} tools`, `${n} 个工具`));
+        parts.push(tp(n, "{count} tool", "{count} tools", "{count} 个工具"));
       }
     }
     return parts.join(" · ");
@@ -1075,7 +1054,7 @@ function DocReplyCard(props: {
       return desc.target ? `${desc.verb} ${desc.target}` : desc.verb;
     }
     if (act.kind === "writing") return tr("Writing…", "正在回复…");
-    if (act.kind === "retrying") return tr(`Retrying (${act.attempt}/${act.maxAttempts})…`, `重试中 (${act.attempt}/${act.maxAttempts})…`);
+    if (act.kind === "retrying") return tf("Retrying ({attempt}/{maxAttempts})…", "重试中 ({attempt}/{maxAttempts})…", {"attempt": act.attempt, "maxAttempts": act.maxAttempts});
     if (act.kind === "compacting") return tr("Compacting context…", "正在压缩上下文…");
     return tr("Thinking…", "正在思考…");
   };
@@ -1451,7 +1430,7 @@ function DocModelPicker(props: {
                 {props.assistant.loadingCatalog()
                   ? tr("Loading models…", "正在加载模型…")
                   : props.assistant.availableModels().length
-                    ? tr(`No models match “${query()}”.`, `没有与“${query()}”匹配的模型。`)
+                    ? tf("No models match “{query}”.", "没有与“{query}”匹配的模型。", {"query": query()})
                     : tr("Connect a provider to see its models here.", "连接服务商后即可在此查看其模型。")}
               </Text>
               <If when={!props.assistant.loadingCatalog() && !props.assistant.availableModels().length}>
@@ -1463,7 +1442,7 @@ function DocModelPicker(props: {
                   class={`${uiHeight(28)} justify-center rounded-md corner-squircle bg-secondary px-2.5 ${PRESS} hover:bg-secondary/80`}
                 >
                   <Text class={`${uiType("base")} font-medium text-secondary-foreground`}>
-                    {tr(`Configure ${props.assistant.agentName()}`, `配置 ${props.assistant.agentName()}`)}
+                    {tf("Configure {agentName}", "配置 {agentName}", {"agentName": props.assistant.agentName()})}
                   </Text>
                 </BaseButton>
               </If>
@@ -2170,10 +2149,7 @@ export function DocFloatingOrb(props: {
                       >
                         <Icon name="sparkle" size={11} tone="brand-text" />
                         <Text class={`${uiType("2xs")} font-medium text-brand-text`}>
-                          {tr(
-                            `${activeSelection()!.words} ${activeSelection()!.words === 1 ? "word" : "words"} selected`,
-                            `已选 ${activeSelection()!.words} 字`,
-                          )}
+                          {tp(activeSelection()!.words, "{count} word selected", "{count} words selected", "已选 {count} 字")}
                         </Text>
                         <BaseButton
                           testID="doc-orb-clear-selection"

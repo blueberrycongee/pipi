@@ -183,7 +183,7 @@ test("a new personal agent appends after the saved order, and the next drop prun
 test("a row that began as the only personal agent becomes draggable when a second arrives", async () => {
   const app = await launch("welcome");
   await app.waitFor("id:sidebar-pip");
-  expect(app.count("text:Super Agents")).toBe(0);
+  expect(app.count("text:Super Agents")).toBe(1);
 
   await app.press("id:sidebar-persona-add");
   await app.waitFor("id:persona-create-form");
@@ -204,12 +204,12 @@ test("a row that began as the only personal agent becomes draggable when a secon
   await app.waitUntil(() => JSON.stringify(storedPersonaOrder(app)) === JSON.stringify(["nova", "default"]));
 });
 
-test("a single personal agent does not drag, and its row and add button stay undisturbed", async () => {
+test("a single personal agent does not drag, and the fixed section add button stays undisturbed", async () => {
   const app = await launch("welcome");
   await app.waitFor("id:sidebar-pip");
-  expect(app.count("text:Super Agents")).toBe(0);
+  expect(app.count("text:Super Agents")).toBe(1);
   expect(app.count("id:sidebar-persona-add")).toBe(1);
-  expect(app.viewStyle("id:sidebar-persona-add")?.effectiveOpacity).toBe(0);
+  expect(app.viewStyle("id:sidebar-persona-add")?.effectiveOpacity).toBe(1);
   await app.hover("id:sidebar-pip");
   expect(app.viewStyle("id:sidebar-persona-add")?.effectiveOpacity).toBe(1);
 

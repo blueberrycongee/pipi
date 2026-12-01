@@ -3,6 +3,7 @@ import { Button as BaseButton, Input, Popover } from "nsh/base";
 import { tr } from "../lib/i18n";
 import { COAT_IDS, COATS } from "../mascot/geometry";
 import { topBarHeight } from "../lib/layout";
+import { glassDuringResize } from "../lib/resize";
 import type { DaemonSession } from "../pi/daemon";
 
 import {
@@ -372,7 +373,7 @@ export function PersonaHeader(props: {
                 accessibilityLabel={tr("Edit Super Agent", "编辑 Super Agent")}
                 tooltip={panelOpen() ? undefined : tip(tr("Edit Super Agent", "编辑 Super Agent"))}
                 class={`pointer-events-auto ${uiHeight(PILL_HEIGHT)} max-w-72 flex-row items-center pl-1 pr-1.5 ${capsuleSurface(active())}`}
-                style={{ ...(PILL_GLASS ?? {}), transform: [{ translateY: capsuleLift }] }}
+                style={{ ...(glassDuringResize(PILL_GLASS) ?? {}), transform: [{ translateY: capsuleLift }] }}
               >
                 <View
                   testID="persona-header-avatar-frame"

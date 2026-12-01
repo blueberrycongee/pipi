@@ -22,6 +22,7 @@ import {
 } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import { tr } from "../lib/i18n";
+import { glassDuringResize } from "../lib/resize";
 import {
   clampAdjustment,
   DEFAULT_WALLPAPER_ADJUSTMENT,
@@ -635,7 +636,7 @@ export function PaneVeil(props: { docked: boolean; reading: boolean }) {
         >
           <View
             class="pointer-events-none absolute inset-0"
-            style={{ ...PAGE_GLASS, backgroundImage: wash(READING_WASH), opacity: read.amount }}
+            style={{ ...glassDuringResize(PAGE_GLASS), backgroundImage: wash(READING_WASH), opacity: read.amount }}
           />
         </If>
       </If>
@@ -653,7 +654,7 @@ export function HeaderBand(props: { show: boolean; height: number }) {
     <If when={HEADER_BAND && props.show && wallpaper()}>
       <View
         class={`pointer-events-none absolute inset-x-0 top-0 ${WALLPAPER_FROST ? HEADER_GLASS : "border-b-[0.5px] border-border bg-background"}`}
-        style={{ ...(WALLPAPER_FROST ? GLASS_REGULAR : undefined), height: props.height }}
+        style={{ ...(WALLPAPER_FROST ? glassDuringResize(GLASS_REGULAR) : undefined), height: props.height }}
       />
     </If>
   );

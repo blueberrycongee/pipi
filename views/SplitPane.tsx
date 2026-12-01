@@ -1,31 +1,12 @@
-import {
-  batch,
-  cleanup,
-  computed,
-  createAnimatedValue,
-  effect,
-  List,
-  platform,
-  reduceMotion,
-  Scroll,
-  signal,
-  Text,
-  untracked,
-  View,
-  windowSize,
-  type ListRef,
-  type ScrollEvent,
-  type ScrollRef,
-  type ViewRef,
-  type WheelEvent,
-} from "nsh";
+import { batch, cleanup, computed, createAnimatedValue, effect, List, platform, reduceMotion, Scroll, signal, Text, untracked, View, windowSize, type ListRef, type ScrollEvent, type ScrollRef, type ViewRef, type WheelEvent } from "nsh";
 import { Button as BaseButton, Command, type CommandItem, Input, Popover } from "nsh/base";
 import { runtimeModeRank } from "../agents/catalog";
 import type { RuntimeMode } from "../agents/types";
 import { basename, clip } from "../lib/format";
-import { activeLanguage, formatAgentMeta, runtimeModeIcon, runtimeModeText, thinkingText, tr } from "../lib/i18n";
+import { activeLanguage, formatAgentMeta, runtimeModeIcon, runtimeModeText, thinkingText, tr, tf } from "../lib/i18n";
 import { topBarHeight } from "../lib/layout";
 import { collectTranscriptImages } from "../lib/media";
+import { setSplitSashResizing } from "../lib/resize";
 import { Pip } from "../mascot/Pip";
 import type { ExtensionUiDialog, Model, ThinkingLevel } from "../pi/protocol";
 import { providerName } from "../pi/providers";
@@ -80,9 +61,11 @@ import { isKnownMissingPath, MediaStreamContext } from "./Media";
 import { pipBubbleRows, ProseBlock, proseRows, type ProseRow } from "./Prose";
 import { TranscriptRow, type ChatRow } from "./Rows";
 import { PersonaHeader, personaHeaderClearance } from "./PersonaHeader";
+import { PersonaQuestionBubble } from "./PersonaQuestion";
 import { PersonaAvatar } from "./PersonaAvatar";
 import { personaAdapterRunSummary, PersonaRunPanel, type PersonaEngineAdapter } from "./PersonaEnginePanel";
 import { PipWorkingFooter, type PipPresenceScope } from "./PipPresence";
+import { createSmsThrowSurface, setThrowPaneSize } from "../ui/pip-throw";
 
 const RUNTIME_MODES: readonly RuntimeMode[] = ["approval-required", "auto-accept-edits", "full-access"];
 const modelKey = (model: { provider: string; id: string }) => `${model.provider}/${model.id}`;
@@ -326,6 +309,12 @@ let sashDragMoved = false;
 
 export const isSplitSashDragging = () => sashDragging();
 
+function setSashDragging(active: boolean) {
+  if (untracked(sashDragging) === active) return;
+  sashDragging.set(active);
+  setSplitSashResizing(active);
+}
+
 function clampSplitSashRatio(ratio: number, width: number) {
   const minRatio = Math.min(SPLIT_RATIO_MAX, Math.max(SPLIT_RATIO_MIN, SPLIT_PANE_MIN_WIDTH / width));
   return Math.min(SPLIT_RATIO_MAX, Math.max(minRatio, ratio));
@@ -345,7 +334,7 @@ function updateSplitSashDrag(deltaX: number) {
 function finishSplitSashDrag(deltaX = sashLastDeltaX) {
   if (!untracked(sashDragging)) return;
   updateSplitSashDrag(deltaX);
-  sashDragging.set(false);
+  setSashDragging(false);
   sashPanActive = false;
 }
 
@@ -380,7 +369,7 @@ export function SplitResizeSash() {
   };
   cleanup(() => {
     clearHover();
-    sashDragging.set(false);
+    setSashDragging(false);
     sashPanActive = false;
   });
 
@@ -431,7 +420,7 @@ export function SplitResizeSash() {
           sashDragMoved = false;
           sashPanActive = false;
           panX.set(0);
-          sashDragging.set(true);
+          setSashDragging(true);
         }}
         onPressUp={() => {
           if (!sashPanActive) {
@@ -509,7 +498,7 @@ function SplitThinkingRow(props: { text: string; streaming: boolean; durationMs?
   const label = () => {
     if (props.streaming) return tr("Thinking…", "正在思考…");
     const s = secs();
-    return s > 0 ? tr(`Thought for ${s}s`, `思考了 ${s} 秒`) : tr("Thought", "已思考");
+    return s > 0 ? tf("Thought for {s}s", "思考了 {s} 秒", {"s": s}) : tr("Thought", "已思考");
   };
   const preview = () => reasoningPreview(props.text);
 
@@ -986,6 +975,7 @@ function SplitPersonaWelcomeEngine(props: { chat: SplitChatController; adapter: 
 // ── Live split chat view ────────────────────────────────────────────────────
 
 function SplitChatView(props: { chat: SplitChatController }) {
+  const throwSurface = createSmsThrowSurface(`split:${props.chat.key}`);
   const engineAdapter = splitPersonaEngineAdapter(props.chat);
   const personaPanelWidth = () =>
     Math.max(SPLIT_PANE_MIN_WIDTH, Math.floor((workspaceBounds()?.width ?? windowSize().width) * splitRatio()) - 2);
@@ -1031,11 +1021,11 @@ function SplitChatView(props: { chat: SplitChatController }) {
       case "compacting":
         return tr("Compacting context", "正在压缩上下文");
       case "retrying":
-        return tr(`Retrying (${act.attempt})`, `正在重试（第 ${act.attempt} 次）`);
+        return tf("Retrying ({attempt})", "正在重试（第 {attempt} 次）", {"attempt": act.attempt});
       case "writing":
         return tr("Writing", "正在回复");
       case "tool":
-        return tr(`Running ${act.name}`, `正在执行 ${act.name}`);
+        return tf("Running {name}", "正在执行 {name}", {"name": act.name});
       case "thinking":
         return tr("Thinking", "正在思考");
       default:
@@ -1318,7 +1308,30 @@ function SplitChatView(props: { chat: SplitChatController }) {
     leaving: () => false,
     hasRows: () => props.chat.rows().length > 0,
     interactive: () => false,
+    throwSurface,
   };
+
+  const streamForm = () => {
+    const dialog = props.chat.pendingDialog();
+    return persona() && dialog?.method === "form" ? dialog : undefined;
+  };
+
+  // A question arriving at a followed tail is part of the conversation: glide it into view,
+  // but never pull a reader who stepped away in history.
+  let streamFormSeen = "";
+  effect(() => {
+    const id = streamForm()?.id ?? "";
+    if (id === streamFormSeen) return;
+    streamFormSeen = id;
+    if (!id) return;
+    untracked(() => {
+      if (!bottomFollowing() || isDragging) return;
+      inputAt = 0;
+      lastUpwardInputAt = 0;
+      if (reduceMotion()) scheduleEndSettle(2);
+      else scheduleEndGlide();
+    });
+  });
 
   // Persona panes use the same display projection as the primary chat —
   // per this pane's own session, never the global active-session predicate.
@@ -1384,6 +1397,7 @@ function SplitChatView(props: { chat: SplitChatController }) {
     slashCommands: props.chat.slashCommands,
     pendingDialog: props.chat.pendingDialog,
     answerDialog: props.chat.answerDialog,
+    formInStream: persona,
     contextUsage: () => ({ stats: props.chat.sessionStats(), hasRows: props.chat.rows().length > 0 }),
     send: async (mode) => {
       inputAt = 0;
@@ -1418,6 +1432,7 @@ function SplitChatView(props: { chat: SplitChatController }) {
   return (
     <View
       class="relative min-h-0 flex-1"
+      onLayout={(e) => setThrowPaneSize(e.bounds.size.width, e.bounds.size.height, throwSurface)}
       onFileDrop={(e) => {
         for (const uri of e.uris) {
           const path = decodeURIComponent(uri.replace(/^file:\/\//, ""));
@@ -1489,30 +1504,36 @@ function SplitChatView(props: { chat: SplitChatController }) {
               paddingBottom: foot().end,
             }}
             footer={
-              persona() ? (
-                <PipWorkingFooter
-                  presence={presence}
-                  anchor={(node) => {
-                    ending = node;
-                  }}
-                />
-              ) : (
-                <View
-                  ref={(node: ViewRef) => {
-                    ending = node;
-                  }}
-                  class="mx-auto h-9 w-full max-w-180 justify-center"
-                >
-                  <Presence show={props.chat.running() || props.chat.mood() === "happy"} scaleFrom={0.96} duration={150}>
-                    <View class="flex-row items-center gap-2 pt-1">
-                      <Pip size={20} mood={props.chat.mood()} />
-                      <If when={activityText()}>
-                        <RollingText text={activityText} class={`${uiType("xs")} text-muted-foreground`} />
-                      </If>
-                    </View>
-                  </Presence>
-                </View>
-              )
+              <View class="w-full">
+                <If when={streamForm()}>
+                  {(dialog) => <PersonaQuestionBubble request={dialog()} onAnswer={props.chat.answerDialog} presence={presence} shortcuts={focusedPane() === "split"} />}
+                </If>
+                {persona() ? (
+                  <PipWorkingFooter
+                    presence={presence}
+                    suppressed={() => streamForm() !== undefined}
+                    anchor={(node) => {
+                      ending = node;
+                    }}
+                  />
+                ) : (
+                  <View
+                    ref={(node: ViewRef) => {
+                      ending = node;
+                    }}
+                    class="mx-auto h-9 w-full max-w-180 justify-center"
+                  >
+                    <Presence show={props.chat.running() || props.chat.mood() === "happy"} scaleFrom={0.96} duration={150}>
+                      <View class="flex-row items-center gap-2 pt-1">
+                        <Pip size={20} mood={props.chat.mood()} />
+                        <If when={activityText()}>
+                          <RollingText text={activityText} class={`${uiType("xs")} text-muted-foreground`} />
+                        </If>
+                      </View>
+                    </Presence>
+                  </View>
+                )}
+              </View>
             }
           >
             {(row) =>

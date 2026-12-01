@@ -2,7 +2,7 @@ import { cleanup, computed, effect, keymap, reduceMotion, Scroll, signal, Text, 
 import type { JSX } from "nsh";
 import { Button as BaseButton, Input } from "nsh/base";
 import { formOptionLabel } from "../lib/form-answers";
-import { tr } from "../lib/i18n";
+import { tr, tf } from "../lib/i18n";
 import type { ExtensionUiAnswer, ExtensionUiForm, FormField, FormValue, FormValues } from "../pi/protocol";
 import { formContent, meaningfulFormMessage } from "../sidecar/acp-form.mjs";
 import { AgentLogo, type AgentLogoId } from "../ui/AgentLogo";
@@ -25,6 +25,7 @@ const AGENT_LOGO_PATTERNS: readonly [RegExp, AgentLogoId][] = [
   [/goose/i, "goose"],
   [/kimi/i, "kimi"],
   [/qwen/i, "qwen"],
+  [/qoder/i, "qoder"],
   [/deepseek|\bdsh\b/i, "dsh"],
   [/hermes/i, "hermes"],
   [/kiro/i, "kiro"],
@@ -64,6 +65,8 @@ export function QuestionForm(props: {
   shortcuts?: boolean;
   /** Tighter spacing for narrow surfaces such as the document floating drawer. */
   compact?: boolean;
+  /** Render inside a personal-agent message bubble: the persona's avatar is the identity, so the engine chrome stays away. */
+  persona?: boolean;
   /** Optional control rendered on the left side of the footer (e.g. a switch back to draft). */
   footerLeft?: JSX.Element;
 }) {
@@ -346,62 +349,67 @@ export function QuestionForm(props: {
 
   return (
     <View testID="question-form" class={props.compact ? "gap-2.5" : "gap-3"}>
-      {/* Quiet top meta bar: engine identity left, stepped progress right when multi-question */}
-      <View class="min-w-0 flex-row items-center justify-between gap-2">
-        <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
-          <AgentMark agent={props.request.agent} />
-          <Text class={`shrink-0 ${uiType("xs")} font-medium text-muted-foreground`}>{props.request.agent}</Text>
-          <If when={headerSub()}>
-            <Text class={`min-w-0 flex-1 truncate ${uiType("xs")} text-subtle`}>{`· ${headerSub()}`}</Text>
+      {/* Quiet top meta bar: engine identity left, stepped progress right when multi-question.
+          Inside a persona bubble the avatar is already the identity, so only the clean stepper remains. */}
+      <If when={!props.persona || total() > 1}>
+        <View class="min-w-0 flex-row items-center justify-between gap-2">
+          <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
+            <If when={!props.persona}>
+              <AgentMark agent={props.request.agent} />
+              <Text class={`shrink-0 ${uiType("xs")} font-medium text-muted-foreground`}>{props.request.agent}</Text>
+              <If when={headerSub()}>
+                <Text class={`min-w-0 flex-1 truncate ${uiType("xs")} text-subtle`}>{`· ${headerSub()}`}</Text>
+              </If>
+            </If>
+          </View>
+          <If when={total() > 1}>
+            <View class="shrink-0 flex-row items-center gap-1.5">
+              <View class="flex-row items-center gap-1 pr-0.5">
+                <Each of={props.request.fields} key={(field) => field.id}>
+                  {(field, idx) => {
+                    const active = () => idx() === stepIndex();
+                    const done = () => fieldAnswered(field());
+                    return (
+                      <BaseButton
+                        onPress={() => setStep(idx())}
+                        accessibilityLabel={tf("Question {idx} of {total}", "第 {idx} 题，共 {total} 题", {"idx": idx() + 1, "total": total()})}
+                        class={`h-3 items-center justify-center rounded-full px-0.5 ${FOCUS_RING}`}
+                      >
+                        <View
+                          class={`h-1.5 rounded-full transition-all duration-150 ${
+                            active()
+                              ? "w-4 bg-brand"
+                              : done()
+                                ? "w-1.5 bg-foreground/50"
+                                : "w-1.5 bg-muted-foreground/25"
+                          }`}
+                        />
+                      </BaseButton>
+                    );
+                  }}
+                </Each>
+              </View>
+              <IconButton
+                icon="chevronLeft"
+                size="sm"
+                tone="subtle"
+                label={tr("Previous question", "上一题")}
+                disabled={stepIndex() <= 0}
+                onPress={() => setStep(stepIndex() - 1)}
+              />
+              <Text class={`tabular-nums ${uiType("xs")} text-subtle`}>{`${stepIndex() + 1} / ${total()}`}</Text>
+              <IconButton
+                icon="chevronRight"
+                size="sm"
+                tone="subtle"
+                label={tr("Next question", "下一题")}
+                disabled={stepIndex() >= total() - 1}
+                onPress={() => setStep(stepIndex() + 1)}
+              />
+            </View>
           </If>
         </View>
-        <If when={total() > 1}>
-          <View class="shrink-0 flex-row items-center gap-1.5">
-            <View class="flex-row items-center gap-1 pr-0.5">
-              <Each of={props.request.fields} key={(field) => field.id}>
-                {(field, idx) => {
-                  const active = () => idx() === stepIndex();
-                  const done = () => fieldAnswered(field());
-                  return (
-                    <BaseButton
-                      onPress={() => setStep(idx())}
-                      accessibilityLabel={tr(`Question ${idx() + 1} of ${total()}`, `第 ${idx() + 1} 题，共 ${total()} 题`)}
-                      class={`h-3 items-center justify-center rounded-full px-0.5 ${FOCUS_RING}`}
-                    >
-                      <View
-                        class={`h-1.5 rounded-full transition-all duration-150 ${
-                          active()
-                            ? "w-4 bg-brand"
-                            : done()
-                              ? "w-1.5 bg-foreground/50"
-                              : "w-1.5 bg-muted-foreground/25"
-                        }`}
-                      />
-                    </BaseButton>
-                  );
-                }}
-              </Each>
-            </View>
-            <IconButton
-              icon="chevronLeft"
-              size="sm"
-              tone="subtle"
-              label={tr("Previous question", "上一题")}
-              disabled={stepIndex() <= 0}
-              onPress={() => setStep(stepIndex() - 1)}
-            />
-            <Text class={`tabular-nums ${uiType("xs")} text-subtle`}>{`${stepIndex() + 1} / ${total()}`}</Text>
-            <IconButton
-              icon="chevronRight"
-              size="sm"
-              tone="subtle"
-              label={tr("Next question", "下一题")}
-              disabled={stepIndex() >= total() - 1}
-              onPress={() => setStep(stepIndex() + 1)}
-            />
-          </View>
-        </If>
-      </View>
+      </If>
 
       {/* Optional contextual intro (only when the agent sent real context, never "The agent has N questions.") */}
       <If when={intro()}>
@@ -428,8 +436,8 @@ export function QuestionForm(props: {
           const multiHint = () => {
             const entry = field();
             if (entry.kind !== "multiChoice") return "";
-            if ((entry.minItems ?? 0) > 1) return tr(`Pick at least ${entry.minItems}`, `至少选 ${entry.minItems} 项`);
-            if ((entry.maxItems ?? Infinity) < entry.options.length) return tr(`Pick up to ${entry.maxItems}`, `最多选 ${entry.maxItems} 项`);
+            if ((entry.minItems ?? 0) > 1) return tf("Pick at least {minItems}", "至少选 {minItems} 项", {"minItems": entry.minItems ?? 0});
+            if ((entry.maxItems ?? Infinity) < entry.options.length) return tf("Pick up to {maxItems}", "最多选 {maxItems} 项", {"maxItems": entry.maxItems ?? 0});
             return tr("Multi-select", "可多选");
           };
           const needsScroll = () => options().length + (other() ? 1 : 0) > 6;
@@ -497,7 +505,7 @@ export function QuestionForm(props: {
                       else={
                         <BaseButton
                           onPress={() => openOtherField(field())}
-                          accessibilityLabel={tr(`Custom answer for ${field().label}`, `${field().label} 的自填答案`)}
+                          accessibilityLabel={tf("Custom answer for {label}", "{label} 的自填答案", {"label": field().label})}
                           class={`group ${uiMinHeight(props.compact ? 32 : 36)} flex-row items-center gap-2.5 rounded-xl corner-squircle border-[0.5px] px-2 py-1.5 ${PRESS} ${FOCUS_RING} ${
                             isFocused()
                               ? "border-transparent bg-accent"
@@ -528,7 +536,7 @@ export function QuestionForm(props: {
                           autoFocus
                           value={val()}
                           placeholder={tr("Type your own answer…", "输入你的回答…")}
-                          accessibilityLabel={tr(`Custom answer for ${field().label}`, `${field().label} 的自填答案`)}
+                          accessibilityLabel={tf("Custom answer for {label}", "{label} 的自填答案", {"label": field().label})}
                           onChange={({ value }) => handleOtherInput(field(), value)}
                           onSubmit={advanceOrSubmit}
                           class={`min-w-0 flex-1 ${uiType("base")} text-foreground caret-brand`}
@@ -628,7 +636,7 @@ export function QuestionForm(props: {
             >
               <Button
                 testID="question-submit"
-                label={tr("Reply", "回复")}
+                label={props.persona ? tr("Submit", "提交") : tr("Reply", "回复")}
                 variant="primary"
                 size="sm"
                 disabled={!complete()}

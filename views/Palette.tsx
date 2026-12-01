@@ -60,7 +60,7 @@ import { recentWorkspaces } from "../store/prefs";
 import { newDocTab, openDaemonSessionTab, openDocTab, openNewSessionTab, openSessionTab, pickDocTab, saveDocAs } from "../store/tabs";
 import { Icon, type IconName } from "../ui/Icon";
 import { FloatingLayer } from "../ui/motion";
-import { runtimeModeIcon, runtimeModeText, thinkingText, tr } from "../lib/i18n";
+import { runtimeModeIcon, runtimeModeText, thinkingText, tr, tf } from "../lib/i18n";
 import { PRESS } from "../ui/styles";
 import { uiHeight, uiIconSize, uiType } from "../ui/typography";
 
@@ -125,7 +125,7 @@ export function Palette() {
         .map(
           (a): Action => ({
             id: `agent:${a.id}`,
-            label: tr(`Agent: ${a.name}`, `智能体：${a.name}`),
+            label: tf("Agent: {name}", "智能体：{name}", {"name": a.name}),
             group: agentsGroup,
             keywords: [a.id, a.name, "agent", "harness", "switch", "切换智能体"],
             icon: "agents",
@@ -138,7 +138,7 @@ export function Palette() {
         .map(
           (m): Action => ({
             id: `permission:${m}`,
-            label: tr(`Permissions: ${runtimeModeText(m).label}`, `权限：${runtimeModeText(m).label}`),
+            label: tf("Permissions: {label}", "权限：{label}", {"label": runtimeModeText(m).label}),
             group: agentsGroup,
             keywords: ["permission", "approval", "sandbox", "mode", m, "权限"],
             icon: runtimeModeIcon(m),
@@ -174,15 +174,12 @@ export function Palette() {
             },
           ]
         : []),
-      { id: "restart", label: tr(`Restart ${activeAgent().name}`, `重启 ${activeAgent().name}`), group: workspaceGroup, keywords: ["restart", "pi", "agent"], icon: "refresh", run: () => void restartPi() },
+      { id: "restart", label: tf("Restart {name}", "重启 {name}", {"name": activeAgent().name}), group: workspaceGroup, keywords: ["restart", "pi", "agent"], icon: "refresh", run: () => void restartPi() },
       ...(DYNAMIC_WALLPAPER_ENABLED
         ? WALLPAPER_PRESETS.map(
             (preset): Action => ({
               id: `wallpaper-preset:${preset}`,
-              label: tr(
-                `Live Wallpaper: ${WALLPAPER_PRESET_META[preset].name}`,
-                `动态壁纸：${WALLPAPER_PRESET_META[preset].name}`,
-              ),
+              label: tf("Live Wallpaper: {name}", "动态壁纸：{name}", {"name": WALLPAPER_PRESET_META[preset].name}),
               group: workspaceGroup,
               keywords: ["wallpaper", "live", "dynamic", "shader", preset, WALLPAPER_PRESET_META[preset].name, "动态壁纸"],
               icon: "image",
@@ -207,7 +204,7 @@ export function Palette() {
       ...thinkingLevels().map(
         (level): Action => ({
           id: `thinking:${level}`,
-          label: tr(`Thinking: ${thinkingText(level).label}`, `思考深度：${thinkingText(level).label}`),
+          label: tf("Thinking: {label}", "思考深度：{label}", {"label": thinkingText(level).label}),
           group: tr("Thinking", "思考深度"),
           keywords: ["thinking", level],
           icon: "bolt",

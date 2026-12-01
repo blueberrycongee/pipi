@@ -5,12 +5,18 @@ import { formatAgentMeta, resolveLang } from "./i18n";
 import { setLanguage } from "../store/prefs";
 import { toolSummary, Transcript } from "../pi/transcript";
 
-test("resolves BCP 47 locale tags to English or Chinese", () => {
+test("resolves BCP 47 locale tags to pipi's eight languages", () => {
   expect(resolveLang("en-US")).toBe("en");
-  expect(resolveLang("fr-FR")).toBe("en");
+  expect(resolveLang("fr-FR")).toBe("fr");
   expect(resolveLang("zh")).toBe("zh");
   expect(resolveLang("zh-Hans-CN")).toBe("zh");
-  expect(resolveLang("zh-Hant-TW")).toBe("zh");
+  expect(resolveLang("zh-Hant-TW")).toBe("zh-Hant");
+  expect(resolveLang("zh-HK")).toBe("zh-Hant");
+  expect(resolveLang("zh_MO")).toBe("zh-Hant");
+  expect(resolveLang("ja-JP")).toBe("ja");
+  expect(resolveLang("ko_KR")).toBe("ko");
+  expect(resolveLang("de-DE")).toBe("de");
+  expect(resolveLang("es-ES")).toBe("es");
 });
 
 test("formats relative times and day groups in English and Chinese", () => {

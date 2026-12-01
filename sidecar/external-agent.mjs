@@ -59,6 +59,7 @@ const BUILTIN_ACP_PRESETS = {
   goose: { binary: "goose", args: ["acp"] },
   kimi: { binary: "kimi", args: ["acp"], envVar: "MOONSHOT_API_KEY" },
   qwen: { binary: "qwen", args: ["--acp"], envVar: "DASHSCOPE_API_KEY" },
+  qoder: { binary: "qodercli", fallbackBinaries: ["qoder"], args: ["--acp"], envVar: "QODER_PERSONAL_ACCESS_TOKEN" },
   dsh: { binary: "dsh", args: ["--profile", "acp"], envVar: "DEEPSEEK_API_KEY" },
   // Plain `acp`: --process-per-session wedged requests when the front exited and
   // a session worker inherited its pipes, and pipi already gives each session
@@ -117,6 +118,7 @@ const AGENT_NAMES = {
   goose: "Goose",
   kimi: "Kimi CLI",
   qwen: "Qwen Code",
+  qoder: "Qoder CLI",
   dsh: "DeepSeek Harness",
   antigravity: "Antigravity",
   hermes: "Hermes",
@@ -3288,8 +3290,8 @@ async function pushAcpModelConfig(configId, value) {
 // than prompting): leave the engine's own mode and rely on pipi's permission
 // interception for whatever the agent does request.
 const ACP_MODE_PREFERENCE = {
-  "full-access": ["bypass", "full-access", "yolo", "bypassPermissions", "auto"],
-  "auto-accept-edits": ["accept-edits", "acceptEdits", "auto-accept-edits", "smart"],
+  "full-access": ["bypass", "full-access", "yolo", "bypassPermissions", "bypass_permissions", "auto"],
+  "auto-accept-edits": ["accept-edits", "acceptEdits", "accept_edits", "auto-edit", "auto-accept-edits", "smart"],
   "approval-required": ["approval-required", "default", "prompt", "manual"],
 };
 

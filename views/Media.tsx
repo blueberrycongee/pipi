@@ -1,5 +1,5 @@
 import * as fs from "fs/promises";
-import { AudioPlayer, cleanup, context, effect, Image, openUrl, platform, signal, Text, untracked, Video, View, windowSize, type VideoRef } from "nsh";
+import { AudioPlayer, cleanup, context, createAnimatedValue, effect, Image, openUrl, platform, reduceMotion, signal, Text, untracked, Video, View, windowSize, type VideoRef } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import { Menu } from "nsh/desktop";
 import { createFileProbeCache, type FileProbe } from "../lib/file-probe-cache";
@@ -20,6 +20,7 @@ import { copyText, openLocalFile, revealLocalFile, transcriptRows, workspacePath
 import { backend } from "../store/backend";
 import { IconButton } from "../ui/Button";
 import { Icon, type IconName } from "../ui/Icon";
+import { EASING } from "../ui/motion";
 import { FOCUS_RING, GLASS_REGULAR, HOVER_REVEAL, PRESS, PRESS_SCALE } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { uiType } from "../ui/typography";
@@ -60,7 +61,11 @@ export function useFileProbe(filePath: () => string | undefined, wantImageSize: 
     const wantDims = wantImageSize();
     if (!target) return;
     const cached = fileProbes.peek(target);
-    if (cached && (!wantDims || !cached.exists || cached.width !== undefined)) return;
+    if (cached) {
+      const dimsReady = !wantDims || !cached.exists || cached.width !== undefined;
+      const statReady = !cached.exists || cached.size !== undefined;
+      if (dimsReady && statReady) return;
+    }
     if (probingPaths.has(target)) return;
     probingPaths.add(target);
     void (async () => {
@@ -82,7 +87,8 @@ export function useFileProbe(filePath: () => string | undefined, wantImageSize: 
         next = { exists: false };
       }
       probingPaths.delete(target);
-      fileProbes.complete(target, next);
+      if (next.exists) fileProbes.merge(target, next);
+      else fileProbes.complete(target, next);
     })();
   });
   return () => {
@@ -476,6 +482,7 @@ export function InlineImageCard(props: {
   );
   const loadedDims = signal<ImageDimensions | undefined>(undefined);
   const errored = signal(false);
+  const measuredWidth = signal(0);
   let trackedSrc = untracked(src);
 
   effect(() => {
@@ -511,6 +518,14 @@ export function InlineImageCard(props: {
     });
   };
 
+  const displayBox = (): ImageDimensions => {
+    const base = box();
+    const measured = measuredWidth();
+    if (measured <= 0 || measured >= base.width) return base;
+    const scale = measured / base.width;
+    return { width: measured, height: Math.max(1, Math.round(base.height * scale)) };
+  };
+
   return (
     <If
       when={canRenderNative()}
@@ -522,8 +537,12 @@ export function InlineImageCard(props: {
     >
       <View
         testID="media-image-card"
-        class="group relative self-start overflow-hidden rounded-xl corner-squircle bg-sunken"
-        style={{ width: box().width, height: box().height }}
+        class="group relative min-w-0 max-w-full self-start overflow-hidden rounded-xl corner-squircle bg-sunken"
+        style={{ width: box().width, height: displayBox().height }}
+        onLayout={(e) => {
+          const width = e.bounds.size.width;
+          if (width > 0 && Math.abs(width - measuredWidth()) > 0.5) measuredWidth.set(width);
+        }}
         onContextMenu={(e: { pagePosition: { x: number; y: number } }) => showMediaPopup(props.item, e.pagePosition, true, zoomOptions())}
       >
         <BaseButton
@@ -574,6 +593,36 @@ export function InlineImageCard(props: {
 
 // ── Inline Video Card & Player ────────────────────────────────────────────────
 
+export function inlineVideoNaturalDims(item: Pick<MediaItem, "path" | "width" | "height">): ImageDimensions | undefined {
+  if (item.width && item.height) return { width: item.width, height: item.height };
+  const probe = item.path ? fileProbes.peek(item.path) : undefined;
+  if (probe?.width && probe?.height) return { width: probe.width, height: probe.height };
+  return undefined;
+}
+
+export function rememberInlineVideoDimensions(filePath: string | undefined, width: number, height: number) {
+  if (!filePath || width <= 0 || height <= 0) return;
+  fileProbes.merge(filePath, { exists: true, width, height });
+}
+
+export function inlineVideoFrameBox(natural: ImageDimensions | undefined, compact = false): ImageDimensions {
+  if (compact) return { width: 224, height: 126 };
+  return fitImageBox(natural, {
+    maxWidth: 520,
+    maxHeight: 320,
+    minWidth: 260,
+    minHeight: 156,
+    fallback: { width: 520, height: 293 },
+    upscale: false,
+  });
+}
+
+export function scaleInlineVideoBox(base: ImageDimensions, measuredWidth: number): ImageDimensions {
+  if (measuredWidth <= 0 || measuredWidth >= base.width) return base;
+  const scale = measuredWidth / base.width;
+  return { width: measuredWidth, height: Math.max(1, Math.round(base.height * scale)) };
+}
+
 export function InlineVideoCard(props: { item: MediaItem; compact?: boolean }) {
   const src = () => props.item.src;
   const probe = useFileProbe(() => props.item.path, () => false);
@@ -581,13 +630,32 @@ export function InlineVideoCard(props: { item: MediaItem; compact?: boolean }) {
   const muted = signal(false);
   const duration = signal(0);
   const currentTime = signal(0);
-  const videoDims = signal<ImageDimensions | undefined>(
-    props.item.width && props.item.height ? { width: props.item.width, height: props.item.height } : undefined,
-  );
+  const videoDims = signal<ImageDimensions | undefined>(inlineVideoNaturalDims(props.item));
   const errored = signal(false);
   const scrubWidth = signal(0);
+  const measuredWidth = signal(0);
+  const videoOpacity = createAnimatedValue(0);
   let videoRef: VideoRef | undefined;
   let trackedSrc = untracked(src);
+
+  const resetVideoReveal = () => {
+    void videoOpacity.stop();
+    videoOpacity.set(0);
+  };
+  const revealVideo = () => {
+    void videoOpacity.stop();
+    if (reduceMotion()) videoOpacity.set(1);
+    else void videoOpacity.timing(1, { duration: 140, easing: EASING.out });
+  };
+  const handleVideoLoad = (e: { duration: number; size: ImageDimensions }) => {
+    if (e.duration > 0) duration.set(e.duration);
+    if (e.size.width > 0 && e.size.height > 0) {
+      const dims = { width: e.size.width, height: e.size.height };
+      videoDims.set(dims);
+      rememberInlineVideoDimensions(props.item.path, dims.width, dims.height);
+    }
+    revealVideo();
+  };
 
   effect(() => {
     const nextSrc = src();
@@ -598,8 +666,9 @@ export function InlineVideoCard(props: { item: MediaItem; compact?: boolean }) {
         paused.set(true);
         duration.set(0);
         currentTime.set(0);
-        videoDims.set(props.item.width && props.item.height ? { width: props.item.width, height: props.item.height } : undefined);
+        videoDims.set(inlineVideoNaturalDims(props.item));
         errored.set(false);
+        resetVideoReveal();
         videoRef = undefined;
       });
     }
@@ -615,22 +684,20 @@ export function InlineVideoCard(props: { item: MediaItem; compact?: boolean }) {
 
   cleanup(() => {
     if (untracked(activePlaybackId) === props.item.id) activePlaybackId.set(undefined);
+    void videoOpacity.stop();
   });
 
   const isMissing = () => props.item.missing === true || (props.item.path !== undefined && probe()?.exists === false);
   const canRenderNative = () => Boolean(src()) && !props.item.remoteUrl && !isMissing() && !errored();
 
-  const frameBox = () =>
-    props.compact
-      ? { width: 224, height: 126 }
-      : fitImageBox(videoDims(), {
-          maxWidth: 520,
-          maxHeight: 320,
-          minWidth: 260,
-          minHeight: 156,
-          fallback: { width: 440, height: 248 },
-          upscale: false,
-        });
+  const frameBox = () => inlineVideoFrameBox(videoDims(), props.compact);
+
+  const mediaBox = (): ImageDimensions => scaleInlineVideoBox(frameBox(), measuredWidth());
+
+  const measureCard = (e: { bounds: { size: { width: number } } }) => {
+    const width = e.bounds.size.width;
+    if (width > 0 && Math.abs(width - measuredWidth()) > 0.5) measuredWidth.set(width);
+  };
 
   const togglePlay = () => {
     if (paused()) {
@@ -650,16 +717,18 @@ export function InlineVideoCard(props: { item: MediaItem; compact?: boolean }) {
       <If when={canRenderNative()} else={<InlineFileCard item={props.item} compact statusNote={errored() ? tr("Cannot play", "无法播放") : undefined} />}>
         <View
           testID="media-video-card"
-          class="group overflow-hidden rounded-xl corner-squircle border border-border bg-card"
+          class="group min-w-0 max-w-full overflow-hidden rounded-xl corner-squircle border border-border bg-card"
           style={{ width: frameBox().width }}
+          onLayout={measureCard}
           onContextMenu={(e: { pagePosition: { x: number; y: number } }) => showMediaPopup(props.item, e.pagePosition, true)}
         >
           <BaseButton
+            testID="media-video-frame"
             onPress={() => openMediaZoom(props.item)}
             accessibilityLabel={props.item.title}
             tooltip={tip(tr("Play video", "播放视频"))}
             class={`relative w-full bg-sunken ${PRESS} ${FOCUS_RING}`}
-            style={{ height: frameBox().height }}
+            style={{ height: mediaBox().height }}
           >
             <Each of={[src()!]} key={(s) => s}>
               {(videoSrc) => (
@@ -667,7 +736,8 @@ export function InlineVideoCard(props: { item: MediaItem; compact?: boolean }) {
                   src={videoSrc()}
                   paused
                   muted
-                  style={{ width: frameBox().width, height: frameBox().height }}
+                  style={{ width: mediaBox().width, height: mediaBox().height, opacity: videoOpacity }}
+                  onLoad={handleVideoLoad}
                   onError={() => errored.set(true)}
                 />
               )}
@@ -694,11 +764,12 @@ export function InlineVideoCard(props: { item: MediaItem; compact?: boolean }) {
     <If when={canRenderNative()} else={<InlineFileCard item={props.item} statusNote={errored() ? tr("Cannot play", "无法播放") : undefined} />}>
       <View
         testID="media-video-card"
-        class="group overflow-hidden rounded-xl corner-squircle border border-border bg-card"
+        class="group min-w-0 max-w-full overflow-hidden rounded-xl corner-squircle border border-border bg-card"
         style={{ width: frameBox().width }}
+        onLayout={measureCard}
         onContextMenu={(e: { pagePosition: { x: number; y: number } }) => showMediaPopup(props.item, e.pagePosition, true)}
       >
-        <View class="relative w-full bg-sunken" style={{ height: frameBox().height }}>
+        <View testID="media-video-frame" class="relative w-full bg-sunken" style={{ height: mediaBox().height }}>
           <Each of={[src()!]} key={(s) => s}>
             {(videoSrc) => (
               <Video
@@ -710,15 +781,12 @@ export function InlineVideoCard(props: { item: MediaItem; compact?: boolean }) {
                 muted={muted()}
                 progressUpdateInterval={200}
                 audioSession="playback"
-                style={{ width: frameBox().width, height: frameBox().height }}
+                style={{ width: mediaBox().width, height: mediaBox().height, opacity: videoOpacity }}
                 onLoadStart={() => {
                   duration.set(0);
                   currentTime.set(0);
                 }}
-                onLoad={(e) => {
-                  if (e.duration > 0) duration.set(e.duration);
-                  if (e.size.width > 0 && e.size.height > 0) videoDims.set({ width: e.size.width, height: e.size.height });
-                }}
+                onLoad={handleVideoLoad}
                 onProgress={(e) => {
                   currentTime.set(e.currentTime);
                   if (e.duration > 0) duration.set(e.duration);
@@ -747,7 +815,7 @@ export function InlineVideoCard(props: { item: MediaItem; compact?: boolean }) {
         </View>
         {/* Quiet sunken control bar beneath the video frame so controls never cover video pixels. */}
         <View class="gap-1.5 border-t border-border bg-sunken/70 px-2.5 py-2">
-          <View class="flex-row items-center gap-2">
+          <View class="min-w-0 flex-row flex-wrap items-center gap-2">
             <IconButton
               icon={paused() ? "play" : "pause"}
               size="sm"
@@ -770,7 +838,7 @@ export function InlineVideoCard(props: { item: MediaItem; compact?: boolean }) {
                 videoRef?.seek(nextSec);
               }}
               accessibilityLabel={tr("Seek video", "调整播放进度")}
-              class="h-4 flex-1 justify-center"
+              class="h-4 min-w-0 flex-1 justify-center"
             >
               <View class="h-1.5 w-full overflow-hidden rounded-full bg-input">
                 <View class="h-full rounded-full bg-brand" style={{ width: `${Math.round(progress() * 1000) / 10}%` }} />
@@ -926,7 +994,7 @@ export function InlineAudioCard(props: { item: MediaItem; compact?: boolean }) {
     <If when={canPlay()} else={<InlineFileCard item={props.item} compact={props.compact} statusNote={failed() ? tr("Open externally", "使用外部应用打开") : undefined} />}>
       <View
         testID="media-audio-card"
-        class={`flex-row items-center gap-2.5 rounded-xl corner-squircle border border-border bg-card px-3 py-2.5 ${
+        class={`min-w-0 flex-row items-center gap-2.5 rounded-xl corner-squircle border border-border bg-card px-3 py-2.5 ${
           props.compact ? "max-w-88" : "w-full max-w-110"
         }`}
         onContextMenu={(e: { pagePosition: { x: number; y: number } }) => showMediaPopup(props.item, e.pagePosition)}

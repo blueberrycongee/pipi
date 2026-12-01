@@ -1,6 +1,6 @@
 import { cleanup, computed, createAnimatedValue, createMotion, effect, openUrl, reduceMotion, signal, Text, untracked, View } from "nsh";
 import { TextView } from "nsh/base";
-import { tr } from "../lib/i18n";
+import { tr, tf } from "../lib/i18n";
 import { mendStreamingMarkdown } from "../lib/mend";
 import { Pip } from "../mascot/Pip";
 import { appUpdate, appUpdateVisible, beginAppUpdate, dismissAppUpdate, installAppUpdate } from "../store/update";
@@ -214,13 +214,13 @@ export function UpdateCard() {
     const v = update()?.version ?? "";
     switch (phase()) {
       case "downloading":
-        return tr(`Downloading pipi ${v}`, `正在下载 pipi ${v}`);
+        return tf("Downloading pipi {v}", "正在下载 pipi {v}", {"v": v});
       case "ready":
-        return tr(`pipi ${v} is ready`, `pipi ${v} 已就绪`);
+        return tf("pipi {v} is ready", "pipi {v} 已就绪", {"v": v});
       case "installing":
-        return tr(`Restarting pipi ${v}`, `正在重启 pipi ${v}`);
+        return tf("Restarting pipi {v}", "正在重启 pipi {v}", {"v": v});
       default:
-        return tr(`pipi ${v} is available`, `pipi ${v} 已发布`);
+        return tf("pipi {v} is available", "pipi {v} 已发布", {"v": v});
     }
   };
 

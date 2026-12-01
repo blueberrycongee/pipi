@@ -15,7 +15,7 @@ import {
   signal,
   untracked,
 } from "nsh";
-import { isSmsBubbleFlying } from "./pip-throw";
+import { isSmsBubbleFlying, primarySmsThrowSurface, type SmsThrowSurface } from "./pip-throw";
 
 /**
  * The lag's physics, in points and milliseconds. A row `rank` bubbles above
@@ -43,31 +43,41 @@ interface Wave {
   ranks: ReadonlyMap<string, number>;
 }
 
-const wave = signal<Wave | undefined>(undefined);
+const waves = new WeakMap<SmsThrowSurface, ReturnType<typeof signal<Wave | undefined>>>();
 let waveSeq = 0;
+
+function waveState(surface: SmsThrowSurface = primarySmsThrowSurface) {
+  let wave = waves.get(surface);
+  if (!wave) {
+    wave = signal<Wave | undefined>(undefined);
+    waves.set(surface, wave);
+  }
+  return wave;
+}
 
 /**
  * Sends the wave up the column: `above` is the conversation's settled rows
  * above the arrival, nearest first; `gap` how far the column moves (positive:
  * upward scroll).
  */
-export function pushWave(above: readonly string[], gap: number) {
+export function pushWave(above: readonly string[], gap: number, surface?: SmsThrowSurface) {
   if (untracked(reduceMotion) || Math.abs(gap) < 4) return;
   const ranks = new Map<string, number>();
   let rank = 0;
   for (const id of above) {
-    if (isSmsBubbleFlying(id)) continue;
+    if (isSmsBubbleFlying(id, surface)) continue;
     ranks.set(id, ++rank);
     if (rank >= LAG.RANKS * 2) break;
   }
   if (ranks.size === 0) return;
-  wave.set({ seq: ++waveSeq, gap, ranks });
+  waveState(surface).set({ seq: ++waveSeq, gap, ranks });
 }
 
 /** The lag of one row: bind it as a `translateY` (added to whatever else moves the row). */
-export function useBubbleLag(id: () => string): AnimatedValue {
+export function useBubbleLag(id: () => string, surface?: SmsThrowSurface): AnimatedValue {
   const lag = createAnimatedValue(0);
   let running: CompositeAnimation | undefined;
+  const wave = waveState(surface);
   let played = untracked(wave)?.seq ?? 0;
   let bound = "";
   const stop = () => {
@@ -86,7 +96,7 @@ export function useBubbleLag(id: () => string): AnimatedValue {
       }
       if (!current || current.seq === played) return;
       played = current.seq;
-      if (isSmsBubbleFlying(rowId)) {
+      if (isSmsBubbleFlying(rowId, surface)) {
         stop();
         lag.set(0);
         return;
