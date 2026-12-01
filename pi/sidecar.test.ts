@@ -5,10 +5,14 @@ import { BUILTIN_AGENTS } from "../agents/catalog";
 import manifest from "../nsh.json";
 import { PROVIDERS } from "./providers";
 import {
+  COPY_RUNTIME_SCRIPT,
   DIRECT_NODE_COMMANDS,
   SIDECAR_ASSETS,
   SidecarError,
   materializeSidecarFiles,
+  preferredNodeLauncher,
+  runtimeLeafName,
+  runtimeTargetForPlatform,
   sidecarMaterialKey,
   startError,
 } from "./sidecar";
@@ -133,4 +137,28 @@ test("the sidecar asset manifest maps each helper to its own bundled asset URL",
   ]) {
     expect(Object.keys(SIDECAR_ASSETS)).toContain(name);
   }
+});
+
+test("embedded Node runtime target and versioned data-directory leaf names are stable", () => {
+  expect(runtimeTargetForPlatform("macos", "aarch64")).toBe("darwin-arm64");
+  expect(runtimeTargetForPlatform("windows", "x86_64")).toBe("win-x64");
+  expect(runtimeTargetForPlatform("linux", "x86_64")).toBe("linux-x64");
+  expect(runtimeTargetForPlatform("linux", "aarch64")).toBe(undefined);
+  expect(runtimeLeafName({ version: "22.23.5", target: "darwin-arm64" })).toBe("node-v22.23.5-darwin-arm64");
+  expect(runtimeLeafName({ version: "v22.23.5", target: "win-x64" })).toBe("node-v22.23.5-win-x64");
+});
+
+test("the embedded runtime launcher outranks a remembered user/system Node", () => {
+  const cached = { kind: "shell" as const, path: "/usr/local/bin/node" };
+  expect(preferredNodeLauncher({ bundled: "/data/runtime/node-v22.23.5-darwin-arm64/node", cached })).toEqual({
+    kind: "shell",
+    path: "/data/runtime/node-v22.23.5-darwin-arm64/node",
+  });
+  expect(preferredNodeLauncher({ cached })).toEqual(cached);
+  expect(preferredNodeLauncher({})).toBe(undefined);
+});
+
+test("the runtime copy helper remains one valid node -e script", () => {
+  expect(COPY_RUNTIME_SCRIPT).not.toContain("\n");
+  expect(COPY_RUNTIME_SCRIPT).toContain("'\\n'");
 });

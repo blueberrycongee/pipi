@@ -1,13 +1,13 @@
 {
   "name": "pipi",
-  "version": "0.2.59",
+  "version": "0.2.60",
   "private": true,
   "description": "A native desktop control surface for coding agents, built with Native Shell (nsh)",
   "type": "module",
   "scripts": {
     "package:macos": "./scripts/package-mac.sh",
-    "package:windows": "nsh package . --target windows",
-    "package:linux": "nsh package . --target linux",
+    "package:windows": "node scripts/fetch-node-runtime.mjs --target win-x64 && nsh package . --target windows && node scripts/install-node-runtime.mjs --target win-x64 --required",
+    "package:linux": "node scripts/fetch-node-runtime.mjs --target linux-x64 && nsh package . --target linux && node scripts/install-node-runtime.mjs --target linux-x64 --required",
     "release:macos": "node scripts/release-macos.mjs"
   }
 }

@@ -9,9 +9,14 @@ import {
   killProcessTree,
   parseGsettingsProxy,
   parseKdeProxyConfig,
+  expandWindowsEnvVars,
+  parseWindowsRegistryPath,
   posixShellForCommand,
   resolveNodeCmdShimTarget,
   windowsCmdSpawnPlan,
+  windowsPathEntries,
+  windowsPathExtras,
+  windowsVersionedDirs,
 } from "./env-paths.mjs";
 
 function npmCmdShim(entry, { version = 8 } = {}) {
@@ -173,4 +178,89 @@ test("KDE kioslaverc manual proxy settings parse, including the legacy space bef
     },
   );
   assert.deepEqual(parseKdeProxyConfig("[Proxy Settings]\nProxyType=0\nhttpProxy=http://proxy.local 8080\n"), {});
+});
+
+test("Windows registry Path output parses and expands machine and user entries", () => {
+  const output = String.raw`
+HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment
+    Path    REG_EXPAND_SZ    C:\Windows\System32;%USERPROFILE%\bin;C:\Program Files\nodejs\
+`;
+  assert.equal(parseWindowsRegistryPath(output), "C:\\Windows\\System32;%USERPROFILE%\\bin;C:\\Program Files\\nodejs\\");
+  assert.deepEqual(
+    windowsPathEntries(parseWindowsRegistryPath(output), { USERPROFILE: String.raw`C:\Users\Jane` }),
+    [String.raw`C:\Windows\System32`, String.raw`C:\Users\Jane\bin`, "C:\\Program Files\\nodejs\\"],
+  );
+  assert.equal(expandWindowsEnvVars(String.raw`%APPDATA%\npm;%UNKNOWN%\x`, { APPDATA: String.raw`C:\Users\Jane\AppData\Roaming` }), String.raw`C:\Users\Jane\AppData\Roaming\npm;%UNKNOWN%\x`);
+  assert.equal(expandWindowsEnvVars("%programfiles%\\nodejs", { ProgramFiles: String.raw`C:\Program Files` }), String.raw`C:\Program Files\nodejs`);
+});
+
+test("Windows versioned directories sort semver installs newest first and apply layout suffixes", () => {
+  const root = String.raw`C:\Users\Jane\AppData\Roaming\fnm\node-versions`;
+  const dirs = new Set([
+    String.raw`C:\Users\Jane\AppData\Roaming\fnm\node-versions\v22.10.0\installation`,
+    String.raw`C:\Users\Jane\AppData\Roaming\fnm\node-versions\v22.20.0\installation`,
+  ]);
+  assert.deepEqual(
+    windowsVersionedDirs(root, {
+      suffix: "installation",
+      exists: (dir) => dir === root || dirs.has(dir),
+      readdir: (dir) => {
+        assert.equal(dir, root);
+        return ["v22.10.0", "v22.20.0", "not-node"];
+      },
+    }),
+    [
+      String.raw`C:\Users\Jane\AppData\Roaming\fnm\node-versions\v22.20.0\installation`,
+      String.raw`C:\Users\Jane\AppData\Roaming\fnm\node-versions\v22.10.0\installation`,
+    ],
+  );
+});
+
+test("Windows PATH extras scan nvm/fnm/volta/scoop/mise/npm/Git only when present and dedupe case-insensitively", () => {
+  const home = String.raw`C:\Users\Jane`;
+  const env = {
+    APPDATA: String.raw`C:\Users\Jane\AppData\Roaming`,
+    LOCALAPPDATA: String.raw`C:\Users\Jane\AppData\Local`,
+    ProgramFiles: String.raw`C:\Program Files`,
+    "ProgramFiles(x86)": String.raw`C:\Program Files (x86)`,
+    NVM_SYMLINK: String.raw`C:\nvm4w\nodejs`,
+  };
+  const present = new Set([
+    String.raw`C:\nvm4w\nodejs`,
+    String.raw`C:\Users\Jane\AppData\Roaming\nvm`,
+    String.raw`C:\Users\Jane\AppData\Roaming\nvm\v22.20.0`,
+    String.raw`C:\Users\Jane\AppData\Local\fnm_multishells`,
+    String.raw`C:\Users\Jane\AppData\Local\fnm_multishells\1234_999`,
+    String.raw`C:\Users\Jane\AppData\Local\Volta\bin`,
+    String.raw`C:\Users\Jane\AppData\Local\mise\shims`,
+    String.raw`C:\Users\Jane\scoop\shims`,
+    String.raw`C:\Users\Jane\scoop\apps`,
+    String.raw`C:\Users\Jane\scoop\apps\nodejs\current`,
+    String.raw`C:\Users\Jane\AppData\Roaming\npm`,
+    String.raw`C:\Program Files\nodejs`,
+    String.raw`C:\Program Files\Git\cmd`,
+  ].map((dir) => dir.toLowerCase()));
+  const readdir = (dir) => {
+    if (dir === String.raw`C:\Users\Jane\AppData\Roaming\nvm`) return ["v22.20.0"];
+    if (dir === String.raw`C:\Users\Jane\AppData\Local\fnm_multishells`) return ["1234_999"];
+    if (dir === String.raw`C:\Users\Jane\scoop\apps`) return ["nodejs"];
+    throw new Error(`unexpected readdir ${dir}`);
+  };
+  const dirs = windowsPathExtras({ env, home, exists: (dir) => present.has(dir.toLowerCase()), readdir });
+  const has = (dir) => dirs.map((entry) => entry.toLowerCase()).includes(dir.toLowerCase());
+  for (const dir of [
+    String.raw`C:\nvm4w\nodejs`,
+    String.raw`C:\Users\Jane\AppData\Roaming\nvm\v22.20.0`,
+    String.raw`C:\Users\Jane\AppData\Local\fnm_multishells\1234_999`,
+    String.raw`C:\Users\Jane\AppData\Local\Volta\bin`,
+    String.raw`C:\Users\Jane\AppData\Local\mise\shims`,
+    String.raw`C:\Users\Jane\scoop\shims`,
+    String.raw`C:\Users\Jane\scoop\apps\nodejs\current`,
+    String.raw`C:\Users\Jane\AppData\Roaming\npm`,
+    String.raw`C:\Program Files\nodejs`,
+    String.raw`C:\Program Files\Git\cmd`,
+  ]) assert.ok(has(dir), `missing ${dir}`);
+  assert.ok(!has(String.raw`C:\Users\Jane\.bun\bin`), "absent directories are not added");
+  assert.equal(new Set(dirs.map((dir) => dir.toLowerCase())).size, dirs.length);
+  assert.ok(dirs.findIndex((dir) => dir.toLowerCase().endsWith(String.raw`\nvm\v22.20.0`)) < dirs.findIndex((dir) => dir === String.raw`C:\Program Files\nodejs`));
 });

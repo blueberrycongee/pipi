@@ -182,6 +182,33 @@ test("sidebar documents open in the current tab by default and in a new tab when
   expect(app.count("label:Alpha Note")).toBe(0);
 });
 
+
+test("the Windows title strip keeps explicit drag regions without crowding caption controls", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "windows",
+    locale: "en-US",
+    storage: { "harness.scenario": "welcome", "harness.distinct": "1", "pipi.prefs.v1": "{}" },
+  });
+  await app.waitFor("text:What are we building?");
+
+  // The non-wallpaper sheet floats 7pt below the window top: that strip is an
+  // explicit drag region on Windows, which has no hidden-title-bar fallback.
+  const edge = app.layout("id:window-drag-top-edge");
+  expect(edge?.y).toBe(0);
+  expect(edge?.height).toBe(7);
+  expect(edge?.width).toBe(1180);
+
+  // The strip itself remains draggable, its scroll viewport included, while
+  // interactive pills and buttons keep their own presses. The old split button
+  // at the right end is gone so Windows' min/max/close controls own that edge.
+  const bar = app.layout("id:tabbar");
+  expect(bar?.height).toBe(44);
+  expect(app.count("id:tab-new")).toBe(1);
+  expect(app.count("id:tabbar-split-toggle")).toBe(0);
+});
+
 test("closing the front tab opens its neighbour", async () => {
   const app = await launch();
   await twoTabs(app);

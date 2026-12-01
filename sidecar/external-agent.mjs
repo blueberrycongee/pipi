@@ -31,7 +31,7 @@ import {
   toUsage,
   ZERO_USAGE,
 } from "./agent-usage.mjs";
-import { agentAuthEnv, childEnv, ensureDir, externalSessionsDir, killProcessTree, resolveAgentApiKey, resolveBinary, shellForCommand, spawnBinary } from "./env-paths.mjs";
+import { agentAuthEnv, childEnv, ensureDir, externalSessionsDir, killProcessTree, resolveAgentApiKey, resolveBinary, shellForCommand, spawnBinary, pipiNodeExecutable } from "./env-paths.mjs";
 import { titleWords } from "./session-index.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1578,7 +1578,7 @@ async function runClaudeTurn(bin, promptText, images = [], turnEpoch = sessionEp
     const mcpJson = JSON.stringify({
       mcpServers: {
         pipi: {
-          command: process.execPath,
+          command: pipiNodeExecutable(),
           args: [mcpStdioScript],
           env: { PIPI_ORCHESTRATOR_URL: orchestratorUrl, PIPI_ORCHESTRATOR_TOKEN: orchestratorToken },
         },
@@ -1675,7 +1675,7 @@ async function runCodexTurn(bin, promptText, turnEpoch = sessionEpoch) {
   if (!isSubagent && orchestratorUrl && orchestratorToken && fs.existsSync(mcpStdioScript)) {
     args.push(
       "-c",
-      `mcp_servers.pipi.command=${JSON.stringify(process.execPath)}`,
+      `mcp_servers.pipi.command=${JSON.stringify(pipiNodeExecutable())}`,
       "-c",
       `mcp_servers.pipi.args=${JSON.stringify([mcpStdioScript])}`,
       "-c",
@@ -2926,7 +2926,7 @@ function acpMcpServers() {
     ? [
         {
           name: "pipi",
-          command: process.execPath,
+          command: pipiNodeExecutable(),
           args: [mcpStdioScript],
           env: [
             { name: "PIPI_ORCHESTRATOR_URL", value: orchestratorUrl },

@@ -19,6 +19,8 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
+import { fetchNodeRuntime } from "./fetch-node-runtime.mjs";
+import { installNodeRuntime, verifyArchiveContainsRuntime } from "./install-node-runtime.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const manifest = JSON.parse(readFileSync(join(root, "nsh.json"), "utf8"));
@@ -65,10 +67,39 @@ function checkIdentity(id) {
   if (!found) throw new Error("The pinned Developer ID Application identity is not in the keychain");
 }
 
+function keychainArgs() {
+  return env.PIPI_RELEASE_KEYCHAIN ? ["--keychain", env.PIPI_RELEASE_KEYCHAIN] : [];
+}
+
+function signBundledRuntime(id) {
+  const node = join(app, "Contents/Resources/nsh/runtime/node");
+  if (!existsSync(node)) throw new Error("bundled Node runtime is missing from pipi.app");
+  const entitlements = join(root, "scripts/node-runtime.entitlements");
+  run("codesign", ["--force", "--sign", id, "--options", "runtime", "--timestamp", "--entitlements", entitlements, ...keychainArgs(), node]);
+  run("codesign", ["--verify", "--strict", "--verbose=2", node]);
+  const info = probe("codesign", ["-dv", "--verbose=2", node]);
+  if (!info.includes(`TeamIdentifier=${env.PIPI_RELEASE_TEAM_ID}`)) {
+    throw new Error("Signed Node runtime carries the wrong team identifier");
+  }
+  if (!/flags=0x[0-9a-f]+\(runtime\)/i.test(info) && !info.includes("runtime")) {
+    throw new Error("Signed Node runtime does not have the hardened runtime flag");
+  }
+  const ent = probe("codesign", ["-d", "--entitlements", "-", node]);
+  if (/get-task-allow/.test(ent)) throw new Error("Node runtime must not carry get-task-allow: Apple notarization rejects it");
+  for (const key of [
+    "com.apple.security.cs.allow-jit",
+    "com.apple.security.cs.allow-unsigned-executable-memory",
+    "com.apple.security.cs.disable-library-validation",
+  ]) {
+    if (!ent.includes(key)) throw new Error(`Signed Node runtime is missing entitlement ${key}`);
+  }
+}
+
 function signApp(id) {
-  const args = ["--force", "--deep", "--sign", id, "--options", "runtime", "--timestamp"];
-  if (env.PIPI_RELEASE_KEYCHAIN) args.push("--keychain", env.PIPI_RELEASE_KEYCHAIN);
-  args.push(app);
+  // Inside-out, never a final --deep re-sign: --deep would replace Node's
+  // signature and strip its JIT entitlements. The bundle's own signature is last.
+  signBundledRuntime(id);
+  const args = ["--force", "--sign", id, "--options", "runtime", "--timestamp", ...keychainArgs(), app];
   run("codesign", args);
   run("codesign", ["--verify", "--deep", "--strict", "--verbose=2", app]);
   const info = probe("codesign", ["-dv", "--verbose=2", app]);
@@ -195,9 +226,12 @@ if (tag && tag !== `v${version}`) {
   throw new Error(`Release tag ${tag} does not match nsh.json version v${version}`);
 }
 
+console.log(`Fetching embedded Node 22 LTS runtime`);
+await fetchNodeRuntime({ target: "darwin-arm64", log: (line) => console.log(line) });
 console.log(`Packaging pipi ${version} (nsh package --target macos)`);
 run("nsh", ["package", "--target", "macos", root], { stdio: "inherit" });
 if (!existsSync(app)) throw new Error(`nsh package did not produce ${app}`);
+installNodeRuntime({ target: "darwin-arm64", required: true, log: (line) => console.log(line) });
 run(join(root, "scripts/stamp-macos-sdk.sh"), [app], { stdio: "inherit" });
 
 console.log("Signing with the pinned Developer ID (hardened runtime, timestamp)");
@@ -219,6 +253,7 @@ await stapler("validate", app);
 console.log("Writing the signed update archive");
 const updateArchive = join(releaseDir, `pipi-${version}-macos-aarch64.tar.gz`);
 run("tar", ["-czf", updateArchive, "-C", dirname(app), basename(app)]);
+console.log(`Verified signed update archive contains ${verifyArchiveContainsRuntime({ archive: updateArchive, target: "darwin-arm64", packageRoot: app })}`);
 
 console.log(`Building ${archiveName}`);
 const uploadArchive = join(releaseDir, "submission.dmg");

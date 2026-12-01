@@ -16,6 +16,7 @@ import net from "node:net";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { pipiNodeExecutable } from "./env-paths.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DAEMON = path.join(__dirname, "pipi-daemon.mjs");
@@ -85,7 +86,7 @@ function tryConnect(data) {
 }
 
 function spawnDaemon(home) {
-  const child = spawn(process.execPath, [DAEMON, "--home", home], {
+  const child = spawn(pipiNodeExecutable(), [DAEMON, "--home", home], {
     detached: true,
     stdio: "ignore",
     env: process.env,

@@ -9,3 +9,6 @@ keys/
 *.p8
 .commit/
 .DS_Store
+
+# Downloaded embedded Node.js runtimes (CI/local build artifacts)
+.node-runtime/

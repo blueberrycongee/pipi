@@ -283,7 +283,7 @@ test("a document assistant visible in the split pane stays read while it replies
   expect(app.count("id:split-pane >> id:doc-orb-unread")).toBe(0);
 });
 
-test("context menu, toolbar toggle, and ⌘\\ split documents and chats", async () => {
+test("context menu and ⌘\\ split documents and chats", async () => {
   const dir = `/tmp/pipi-split-docs-${Date.now()}`;
   const app = await launch("welcome", {
     "harness.dataDir": dir,
@@ -300,8 +300,11 @@ test("context menu, toolbar toggle, and ⌘\\ split documents and chats", async 
   await app.waitFor("id:split-pane");
   await app.waitFor("id:split-pane >> text:Split Brief");
 
-  // TabBar split toggle closes it, and ⌘\ opens a fresh split chat.
-  await app.press("id:tabbar-split-toggle");
+  // There is no top-strip split button (it would crowd Windows' caption
+  // controls); the pane's own close button closes the document split, while
+  // ⌘\ opens and closes a fresh split chat.
+  expect(app.count("id:tabbar-split-toggle")).toBe(0);
+  await app.press("id:split-close");
   await app.waitUntil(() => app.count("id:split-pane") === 0);
   await app.keyboard.press("mod+\\");
   await app.waitFor("id:split-pane");

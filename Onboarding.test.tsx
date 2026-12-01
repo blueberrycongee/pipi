@@ -71,6 +71,18 @@ test("a fresh install defaults to the first available coding agent without overr
   expect(JSON.parse(app.storage()["pipi.prefs.v1"]).defaultAgentId).toBe("codex");
 });
 
+
+test("the onboarding title strip is a window drag region with controls still clickable", async () => {
+  const app = await launch();
+  await app.waitFor("id:onboarding-root");
+  const bar = app.layout("id:onboarding-titlebar");
+  expect(bar?.y).toBe(0);
+  expect(bar?.height).toBe(51);
+  expect(app.count("id:onboarding-skip")).toBe(1);
+  await app.press("id:onboarding-skip");
+  await app.waitUntil(() => app.count("id:onboarding-root") === 0);
+});
+
 test("skip completes onboarding without blocking on setup", async () => {
   const app = await launch();
   await app.waitFor("id:onboarding-root");

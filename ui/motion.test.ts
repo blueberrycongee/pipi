@@ -4,6 +4,7 @@ import {
   DURATION,
   isRowSeen,
   markRowsSeen,
+  popupBlur,
   popupStyle,
   SMS_ENTRANCE_SPRING,
   useRowEntrance,
@@ -96,4 +97,12 @@ test("popup entry uses the shared 120ms duration for every anchor", () => {
     }
   }
   expect(popupStyle().transitionDuration).toBe(120);
+});
+
+test("popup blur stays Apple-only so non-Apple backdrops never unmount", () => {
+  expect(popupBlur("macos")).toBe("blur(2px)");
+  expect(popupBlur("ios")).toBe("blur(2px)");
+  expect(popupBlur("windows")).toBeUndefined();
+  expect(popupBlur("linux")).toBeUndefined();
+  expect(popupBlur("web")).toBeUndefined();
 });

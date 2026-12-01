@@ -9,6 +9,205 @@ import path from "node:path";
 import crypto from "node:crypto";
 
 let cachedLoginShellDirs;
+let cachedWindowsRegistryDirs;
+
+/** Expands `%NAME%` Windows environment variables; unknown names are left as written. */
+export function expandWindowsEnvVars(value, env = process.env) {
+  const byUpperName = new Map(Object.keys(env).map((name) => [name.toUpperCase(), name]));
+  return `${value ?? ""}`.replace(/%([^%]+)%/g, (whole, name) => {
+    const key = byUpperName.get(name.toUpperCase());
+    return key ? env[key] : whole;
+  });
+}
+
+/** One `reg.exe query` output's Path value, or an empty string when the value is absent. */
+export function parseWindowsRegistryPath(output) {
+  if (typeof output !== "string" || !output) return "";
+  for (const line of output.split(/\r?\n/)) {
+    const match = /^\s*Path\s+REG(?:_EXPAND)?_SZ\s+(.+?)\s*$/i.exec(line);
+    if (match) return match[1].trim();
+  }
+  return "";
+}
+
+/** Splits a Windows PATH value, expanding environment variables and trimming optional quotes. */
+export function windowsPathEntries(value, env = process.env) {
+  const home = env.USERPROFILE || env.HOME || "";
+  const defaults = home
+    ? {
+        USERPROFILE: home,
+        APPDATA: path.win32.join(home, "AppData", "Roaming"),
+        LOCALAPPDATA: path.win32.join(home, "AppData", "Local"),
+        ProgramFiles: "C:\\Program Files",
+        "ProgramFiles(x86)": "C:\\Program Files (x86)",
+        SystemDrive: "C:",
+      }
+    : { ProgramFiles: "C:\\Program Files", "ProgramFiles(x86)": "C:\\Program Files (x86)", SystemDrive: "C:" };
+  const expandedEnv = { ...defaults, ...env };
+  const out = [];
+  for (const piece of `${value ?? ""}`.split(";")) {
+    let dir = expandWindowsEnvVars(piece, expandedEnv).trim();
+    if (dir.length >= 2 && dir.startsWith('"') && dir.endsWith('"')) dir = dir.slice(1, -1);
+    if (dir) out.push(dir);
+  }
+  return out;
+}
+
+/**
+ * The machine and user `Path` values Windows keeps in the registry. GUI apps often
+ * inherit a snapshot taken at login; these keys carry the current values. Bounded,
+ * quiet, and cached — a missing `reg.exe` or a slow query simply yields no entries.
+ */
+function readWindowsRegistryPathDirs() {
+  if (cachedWindowsRegistryDirs) return cachedWindowsRegistryDirs;
+  cachedWindowsRegistryDirs = [];
+  if (process.platform !== "win32") return cachedWindowsRegistryDirs;
+  const keys = [
+    "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment",
+    "HKCU\\Environment",
+  ];
+  const seen = new Set();
+  for (const key of keys) {
+    try {
+      const raw = execFileSync("reg.exe", ["query", key, "/v", "Path"], {
+        encoding: "utf8",
+        timeout: 900,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      for (const dir of windowsPathEntries(parseWindowsRegistryPath(raw))) {
+        const id = dir.toLowerCase();
+        if (seen.has(id)) continue;
+        seen.add(id);
+        cachedWindowsRegistryDirs.push(dir);
+      }
+    } catch {}
+  }
+  return cachedWindowsRegistryDirs;
+}
+
+function compareVersionNamesDesc(a, b) {
+  const parse = (name) => {
+    const match = /^v?(\d+)\.(\d+)\.(\d+)/i.exec(name);
+    return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : undefined;
+  };
+  const va = parse(a);
+  const vb = parse(b);
+  if (va && vb) {
+    if (vb[0] !== va[0]) return vb[0] - va[0];
+    if (vb[1] !== va[1]) return vb[1] - va[1];
+    return vb[2] - va[2];
+  }
+  if (va) return -1;
+  if (vb) return 1;
+  return b.localeCompare(a);
+}
+
+/**
+ * Existing version directories under `root`, newest first, each with `suffix`
+ * appended (fnm's `installation`, Scoop's `current`). Dependency-injected so
+ * Windows layouts are testable off Windows.
+ */
+export function windowsVersionedDirs(root, { suffix = "", exists = fs.existsSync, readdir = fs.readdirSync } = {}) {
+  try {
+    if (!root || !exists(root)) return [];
+    const dirs = readdir(root).filter((name) => /^v?\d+\.\d+/.test(name) || /^nodejs/i.test(name) || /^\d+_/.test(name));
+    dirs.sort(compareVersionNamesDesc);
+    const out = [];
+    for (const name of dirs) {
+      const dir = suffix ? path.win32.join(root, name, suffix) : path.win32.join(root, name);
+      if (exists(dir)) out.push(dir);
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Windows install locations a GUI launch does not reliably inherit: Node itself,
+ * version managers, package-manager shims, agent CLIs and Git. Only directories
+ * that exist are returned; order is stable and duplicates are removed ignoring case.
+ */
+export function windowsPathExtras({
+  env = process.env,
+  home = os.homedir(),
+  exists = fs.existsSync,
+  readdir = fs.readdirSync,
+} = {}) {
+  const win = path.win32;
+  const appData = env.APPDATA || win.join(home, "AppData", "Roaming");
+  const localAppData = env.LOCALAPPDATA || win.join(home, "AppData", "Local");
+  const programFiles = env.ProgramFiles || "C:\\Program Files";
+  const programFilesX86 = env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
+  const systemDrive = env.SystemDrive || env.SYSTEMDRIVE || "C:";
+  const out = [];
+  const seen = new Set();
+  const add = (dir) => {
+    if (!dir) return;
+    let expanded = expandWindowsEnvVars(dir, env).trim();
+    if (!expanded) return;
+    expanded = expanded.replace(/[\\/]+$/, "");
+    const id = expanded.toLowerCase();
+    if (seen.has(id) || !exists(expanded)) return;
+    seen.add(id);
+    out.push(expanded);
+  };
+  const addTree = (root, suffix = "") => {
+    for (const dir of windowsVersionedDirs(root, { suffix, exists, readdir })) add(dir);
+  };
+
+  // Version managers first: they are the install the user most recently chose.
+  add(env.NVM_SYMLINK);
+  add(env.NVM_SYMLINK && win.join(env.NVM_SYMLINK, "nodejs"));
+  add(env.NVM_HOME);
+  add(env.NVM_HOME && win.join(env.NVM_HOME, "nodejs"));
+  addTree(win.join(appData, "nvm"));
+  addTree(win.join(localAppData, "fnm_multishells"));
+  addTree(win.join(appData, "fnm", "node-versions"), "installation");
+  addTree(win.join(localAppData, "fnm", "node-versions"), "installation");
+  addTree(win.join(localAppData, "mise", "installs", "node"));
+  add(win.join(localAppData, "mise", "shims"));
+  add(win.join(localAppData, "Volta", "bin"));
+  add(win.join(home, ".volta", "bin"));
+  add(win.join(localAppData, "nvs", "default"));
+  add(win.join(home, ".asdf", "shims"));
+
+  // System-wide and package-manager installs.
+  add(win.join(programFiles, "nodejs"));
+  add(win.join(programFilesX86, "nodejs"));
+  add(win.join(localAppData, "Programs", "nodejs"));
+  add(win.join(home, "scoop", "shims"));
+  try {
+    const scoopApps = win.join(home, "scoop", "apps");
+    if (exists(scoopApps)) {
+      for (const name of readdir(scoopApps).filter((entry) => /^nodejs/i.test(entry)).sort().reverse()) {
+        add(win.join(scoopApps, name, "current"));
+      }
+    }
+  } catch {}
+  add(win.join(appData, "npm"));
+  add(win.join(localAppData, "pnpm"));
+  add(win.join(home, ".bun", "bin"));
+  add(win.join(home, ".local", "bin"));
+  add(win.join(home, ".cargo", "bin"));
+
+  // Coding-agent CLIs and the Git for Windows tools shell scripts often need.
+  for (const dir of [
+    win.join(home, ".opencode", "bin"),
+    win.join(home, ".cursor", "bin"),
+    win.join(home, ".devin", "bin"),
+    win.join(home, ".grok", "bin"),
+    win.join(home, ".hermes", "bin"),
+    win.join(home, ".kiro", "bin"),
+    win.join(home, ".amp", "bin"),
+    win.join(home, ".factory", "bin"),
+    win.join(programFiles, "Git", "cmd"),
+    win.join(programFiles, "Git", "bin"),
+    win.join(systemDrive, "Program Files", "Git", "cmd"),
+    win.join(localAppData, "Programs", "Antigravity", "bin"),
+  ]) add(dir);
+  return out;
+}
 
 /**
  * Login shells to ask, in order: the session's `$SHELL`, the account's shell
@@ -68,61 +267,14 @@ function loginShellPathDirs() {
 export function expandedPathEnv() {
   const home = os.homedir();
   const existing = [...loginShellPathDirs(), ...(process.env.PATH || "").split(path.delimiter)].filter(Boolean);
-  const extra = [path.dirname(process.execPath)];
+  const extra = [];
 
   if (process.platform === "win32") {
-    const appData = process.env.APPDATA || path.join(home, "AppData", "Roaming");
-    const localAppData = process.env.LOCALAPPDATA || path.join(home, "AppData", "Local");
-    const programFiles = process.env.ProgramFiles || "C:\\Program Files";
-    const programFilesX86 = process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
-    extra.push(
-      path.join(programFiles, "nodejs"),
-      path.join(programFilesX86, "nodejs"),
-      path.join(localAppData, "Programs", "nodejs"),
-      path.join(appData, "npm"),
-      path.join(localAppData, "pnpm"),
-      path.join(home, "scoop", "shims"),
-      path.join(home, ".bun", "bin"),
-      path.join(home, ".local", "bin"),
-      path.join(home, ".cargo", "bin"),
-      path.join(home, ".opencode", "bin"),
-      path.join(home, ".cursor", "bin"),
-      path.join(home, ".devin", "bin"),
-      path.join(home, ".grok", "bin"),
-      path.join(home, ".hermes", "bin"),
-      path.join(home, ".kiro", "bin"),
-      path.join(home, ".amp", "bin"),
-      path.join(home, ".factory", "bin"),
-      path.join(home, ".volta", "bin"),
-      path.join(localAppData, "Volta", "bin"),
-      path.join(localAppData, "fnm_multishells"),
-      path.join(localAppData, "mise", "shims"),
-      path.join(home, ".asdf", "shims"),
-      path.join(localAppData, "nvs", "default"),
-      path.join(programFiles, "Git", "cmd"),
-      path.join(programFiles, "Git", "bin"),
-      path.join(localAppData, "Programs", "Antigravity", "bin"),
-    );
-    // nvm-windows symlinks its active Node into `NVM_SYMLINK` (usually C:\nvm4w\nodejs).
-    for (const dir of [process.env.NVM_SYMLINK, process.env.NVM_HOME && path.join(process.env.NVM_HOME, "nodejs")]) {
-      if (dir) extra.unshift(dir);
-    }
-    // fnm on Windows materializes the active install under `fnm_multishells/<pid>_<ts>`.
-    try {
-      const fnmRoot = path.join(localAppData, "fnm_multishells");
-      if (fs.existsSync(fnmRoot)) {
-        const dirs = fs.readdirSync(fnmRoot).sort().reverse();
-        for (const d of dirs) extra.unshift(path.join(fnmRoot, d));
-      }
-    } catch {}
-    // mise on Windows installs Node under `%LOCALAPPDATA%\mise\installs\node\<ver>`.
-    try {
-      const miseNode = path.join(localAppData, "mise", "installs", "node");
-      if (fs.existsSync(miseNode)) {
-        const dirs = fs.readdirSync(miseNode).sort().reverse();
-        for (const d of dirs) extra.unshift(path.join(miseNode, d));
-      }
-    } catch {}
+    // GUI launches often receive the PATH snapshot from login. The registry keys
+    // are the machine/user values installers update now; append them before the
+    // well-known locations, keeping whatever the process already had first.
+    existing.push(...readWindowsRegistryPathDirs());
+    extra.push(...windowsPathExtras({ env: process.env, home }));
   } else {
     extra.push(
       "/opt/homebrew/bin",
@@ -166,13 +318,28 @@ export function expandedPathEnv() {
 
   const seen = new Set();
   const merged = [];
-  for (const dir of [...existing, ...extra]) {
-    if (dir && !seen.has(dir)) {
-      seen.add(dir);
-      merged.push(dir);
-    }
-  }
+  const push = (dir) => {
+    if (!dir) return;
+    const key = process.platform === "win32" ? dir.toLowerCase() : dir;
+    if (seen.has(key)) return;
+    seen.add(key);
+    merged.push(dir);
+  };
+  for (const dir of [...existing, ...extra]) push(dir);
+  // pipi's own Node is only a last-resort host for JavaScript CLIs, never an
+  // override for the user's installed Node or version manager.
+  push(path.dirname(process.execPath));
   return merged.join(path.delimiter);
+}
+
+/**
+ * The runtime the first pipi sidecar was launched with. Node resolution happens
+ * once in the nsh/QuickJS host (bundled runtime first, user Node as development
+ * fallback); every Node-side child must reuse this executable rather than asking
+ * PATH for a different `node`.
+ */
+export function pipiNodeExecutable() {
+  return process.execPath;
 }
 
 export function agentDirPath() {
@@ -638,7 +805,7 @@ export function spawnBinary(bin, args = [], options = {}) {
     if (needsCmdShim(bin)) {
       const content = readCmdShim(bin);
       const nodeTarget = resolveNodeCmdShimTarget(bin, content);
-      if (nodeTarget) return spawn(process.execPath, [nodeTarget, ...args], options);
+      if (nodeTarget) return spawn(pipiNodeExecutable(), [nodeTarget, ...args], options);
       const plan = windowsCmdSpawnPlan(bin, args, {
         doubleEscapeMetaChars: isNodeModulesBinShim(bin) || batchReinsertsArguments(content),
       });

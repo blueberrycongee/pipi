@@ -32,7 +32,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { childEnv } from "./env-paths.mjs";
+import { childEnv, pipiNodeExecutable } from "./env-paths.mjs";
 import { installPipiCli } from "./cli-install.mjs";
 import { normalizeLocalPathInput } from "./local-path.mjs";
 import { pipiProjectListPath, pipiWorktreeBaseCwd } from "./worktree-path.mjs";
@@ -977,7 +977,7 @@ function launchArgs(session) {
   const customAgent = resolved.customAgent;
   if (session.driver === "pi") {
     return {
-      command: process.execPath,
+      command: pipiNodeExecutable(),
       args: [
         LAUNCH_PI,
         JSON.stringify({
@@ -992,7 +992,7 @@ function launchArgs(session) {
   }
   flushCatalogCacheSync();
   return {
-    command: process.execPath,
+    command: pipiNodeExecutable(),
     args: [
       EXTERNAL_AGENT,
       JSON.stringify({
@@ -3923,7 +3923,7 @@ async function readSessionFile(file, page, baseCwd, persona = false) {
 async function worktreeDiff(wtPath) {
   const { execFile } = await import("node:child_process");
   return new Promise((resolve) =>
-    execFile(process.execPath, [path.join(__dirname, "worktree.mjs"), "diff", wtPath], { env: childEnv() }, (err, stdout) => {
+    execFile(pipiNodeExecutable(), [path.join(__dirname, "worktree.mjs"), "diff", wtPath], { env: childEnv() }, (err, stdout) => {
       if (err) resolve(undefined);
       else {
         try {
@@ -3940,7 +3940,7 @@ async function createWorktree(cwd, label) {
   const { execFile } = await import("node:child_process");
   const run = (args) =>
     new Promise((resolve, reject) =>
-      execFile("node", [path.join(__dirname, "worktree.mjs"), ...args], { env: childEnv() }, (err, stdout, stderr) =>
+      execFile(pipiNodeExecutable(), [path.join(__dirname, "worktree.mjs"), ...args], { env: childEnv() }, (err, stdout, stderr) =>
         err ? reject(new Error(stderr.trim() || err.message)) : resolve(JSON.parse(stdout)),
       ),
     );
@@ -4732,7 +4732,7 @@ async function externalToken() {
 
 async function installCli() {
   // The shim names THIS daemon's home: `pipi` talks to the same registry the app does.
-  return installPipiCli({ home, cliPath: PIPI_CLI });
+  return installPipiCli({ home, cliPath: PIPI_CLI, execPath: pipiNodeExecutable() });
 }
 
 // ── MCP endpoint ─────────────────────────────────────────────────────────────

@@ -74,8 +74,12 @@ jobs:
           irm https://nsh.dev/install.ps1 | iex
           "$env:LOCALAPPDATA\nsh\bin" >> $env:GITHUB_PATH
       - run: nsh check .
+      - name: Fetch embedded Node runtime
+        run: node scripts/fetch-node-runtime.mjs --target win-x64
       - name: Package
         run: nsh package . --target windows
+      - name: Embed Node runtime and verify archive
+        run: node scripts/install-node-runtime.mjs --target win-x64 --required
       - name: Stage artifacts
         shell: pwsh
         run: |
@@ -108,8 +112,12 @@ jobs:
           curl -fsSL https://nsh.dev/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - run: nsh check .
+      - name: Fetch embedded Node runtime
+        run: node scripts/fetch-node-runtime.mjs --target linux-x64
       - name: Package
         run: nsh package . --target linux
+      - name: Embed Node runtime and verify archive
+        run: node scripts/install-node-runtime.mjs --target linux-x64 --required
       - name: Stage artifacts
         run: |
           v=$(node -p 'require("./nsh.json").version')

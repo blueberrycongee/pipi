@@ -152,14 +152,19 @@ multi-agent orchestration, and settings.
   read-only — shown, never rewritten. The editor lays blocks out as a
   flow with no gap of its own: the page's rhythm is each block's margins
   (`editorClasses`).
-- Nothing is bundled: `agents/catalog.ts` lists the built-in harnesses
-  and the user's custom ACP configs, `sidecar/probe-agents.mjs` finds
-  them on PATH (never triggering OAuth popups or project hooks), and each
-  launches as the user's own install — extensions, auth and session
+- Nothing agent-related is bundled: `agents/catalog.ts` lists the built-in
+  harnesses and the user's custom ACP configs, `sidecar/probe-agents.mjs`
+  finds them on PATH (never triggering OAuth popups or project hooks), and
+  each launches as the user's own install — extensions, auth and session
   history included. Pi keeps its own launcher (`sidecar/launch-pi.mjs`,
   `stdio: "inherit"`) because its SDK needs a Node/Bun host this QuickJS
   app is not; driving it as a sidecar isolates the agent process the same
-  way the external-agent bridge does.
+  way the external-agent bridge does. The packages do carry one private
+  Node 22 LTS executable, staged by `scripts/fetch-node-runtime.mjs`,
+  injected by `scripts/install-node-runtime.mjs`, copied from resources to
+  `<dataDir>/runtime/` before daemons use it, and appended to agent PATH
+  only as the last-resort host for JavaScript CLIs; it never outranks a
+  user's own Node or agents.
 - Pip's `message_edit` is daemon-owned and persona-only: it edits the last completed
   answer after the latest real user message. The engine's log stays untouched;
   `<sessionFile>.pipi-edits.jsonl` is its append-only, owner-private companion

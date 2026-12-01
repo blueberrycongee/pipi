@@ -331,6 +331,18 @@ const FIRST_EXECUTABLE_SCRIPT = 'for p in "$@"; do if [ -x "$p" ]; then printf "
 
 type NodeLauncher = { kind: "direct"; command: string } | { kind: "shell"; path: string };
 
+/** Bundled runtime outranks any remembered user/system Node launcher. */
+export function preferredNodeLauncher({
+  bundled,
+  cached,
+}: {
+  bundled?: string;
+  cached?: NodeLauncher;
+}): NodeLauncher | undefined {
+  if (bundled) return { kind: "shell", path: bundled };
+  return cached;
+}
+
 const SHELL_EXEC_SCRIPT = 'node="$1"; shift; exec "$node" "$@"';
 
 /**
@@ -384,10 +396,172 @@ function nodeMissingError(): SidecarError {
   return new SidecarError(
     tr("Node.js was not found", "未找到 Node.js"),
     tr(
-      "pipi requires Node.js 22.19 or newer installed on this machine.",
-      "pipi 需要安装 Node.js 22.19 或更高版本。",
+      "This build's embedded Node runtime is missing, and no Node.js 22.19+ install was found for development fallback.",
+      "此版本内置的 Node 运行时缺失，且未找到可用于开发回退的 Node.js 22.19+。",
     ),
   );
+}
+
+interface RuntimeMetadata {
+  version?: string;
+  target?: string;
+  file?: string;
+  size?: number;
+}
+
+interface RuntimeTree {
+  dir: string;
+  binary: string;
+  metadataFile: string;
+  metadata: RuntimeMetadata;
+}
+
+/** The Node distribution target for this host, using nsh's platform/arch names. */
+export function runtimeTargetForPlatform(platform = process.platform, arch = process.arch): string | undefined {
+  if (platform === "macos" && arch === "aarch64") return "darwin-arm64";
+  if (platform === "windows" && arch === "x86_64") return "win-x64";
+  if (platform === "linux" && arch === "x86_64") return "linux-x64";
+  return undefined;
+}
+
+/** Versioned data-directory leaf for a copied runtime; never overwritten while a daemon may have it open. */
+export function runtimeLeafName(metadata: RuntimeMetadata): string {
+  const version = `${metadata.version || "unknown"}`.replace(/^v/, "").replace(/[^A-Za-z0-9._-]/g, "-");
+  const target = `${metadata.target || "unknown"}`.replace(/[^A-Za-z0-9._-]/g, "-");
+  return `node-v${version}-${target}`;
+}
+
+async function readRuntimeMetadata(dir: string): Promise<RuntimeMetadata | undefined> {
+  try {
+    const parsed: unknown = JSON.parse(await fs.readFile(joinPath(dir, "node-runtime.json"), "utf8"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as RuntimeMetadata) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function executableFile(file: string): Promise<boolean> {
+  const stat = await fs.stat(file).catch(() => undefined);
+  if (!stat?.isFile()) return false;
+  // Windows has no executable mode bit; POSIX keeps the official binary's 0755 mode.
+  return isWindows || (stat.mode & 0o111) !== 0;
+}
+
+async function validRuntimeTree(dir: string, target: string): Promise<RuntimeTree | undefined> {
+  const metadata = await readRuntimeMetadata(dir);
+  if (!metadata || metadata.target !== target) return undefined;
+  const file = metadata.file || (isWindows ? "node.exe" : "node");
+  const binary = joinPath(dir, file);
+  if (!(await executableFile(binary))) return undefined;
+  if (typeof metadata.size === "number" && metadata.size > 0) {
+    const stat = await fs.stat(binary).catch(() => undefined);
+    if (stat?.size !== metadata.size) return undefined;
+  }
+  return { dir, binary, metadataFile: joinPath(dir, "node-runtime.json"), metadata };
+}
+
+/** The runtime shipped in this full app/development checkout, absent inside `.nshpkg` OTA payloads. */
+async function stagedRuntimeTree(target: string): Promise<RuntimeTree | undefined> {
+  const dir = appDir();
+  if (!dir) return undefined;
+  const candidates = [joinPath(dir, "runtime"), joinPath(joinPath(dir, ".node-runtime"), target)];
+  for (const candidate of candidates) {
+    const tree = await validRuntimeTree(candidate, target);
+    if (tree) return tree;
+  }
+  return undefined;
+}
+
+async function copiedRuntimeTree(dataDir: string, target: string, preferredLeaf?: string): Promise<RuntimeTree | undefined> {
+  const root = joinPath(dataDir, "runtime");
+  const candidates: string[] = [];
+  const addLeaf = (leaf: unknown) => {
+    if (typeof leaf !== "string" || !leaf || /[\/\\]/.test(leaf)) return;
+    if (!candidates.includes(leaf)) candidates.push(leaf);
+  };
+  if (preferredLeaf) addLeaf(preferredLeaf);
+  try {
+    const current: unknown = JSON.parse(await fs.readFile(joinPath(root, "current.json"), "utf8"));
+    addLeaf((current as { dir?: unknown }).dir);
+  } catch {}
+  try {
+    const names = await fs.readdir(root);
+    names.filter((name) => /^node-v/.test(name)).sort().reverse().forEach(addLeaf);
+  } catch {}
+  for (const leaf of candidates) {
+    const tree = await validRuntimeTree(joinPath(root, leaf), target);
+    if (tree) return tree;
+  }
+  return undefined;
+}
+
+// Runs in the staged Node itself. QuickJS fs.writeFile is limited to 8MiB, far
+// below Node's binary size; a short-lived copy process avoids that limit and,
+// because the long-lived daemon uses the data-directory copy, never locks the
+// installation's `node.exe` against Windows installers or updaters.
+export const COPY_RUNTIME_SCRIPT = "const fs=require('node:fs'),path=require('node:path');const [src,dst,ms,md,cur,leaf]=process.argv.slice(1);const copy=(s,d,mode)=>{if(!s||!fs.existsSync(s))return;const size=fs.statSync(s).size;let need=true;try{need=!fs.statSync(d).isFile()||fs.statSync(d).size!==size}catch{}if(!need)return;const tmp=d+'.tmp-'+process.pid;fs.copyFileSync(s,tmp);if(mode)try{fs.chmodSync(tmp,mode)}catch{}try{fs.renameSync(tmp,d)}catch(e){fs.copyFileSync(tmp,d);fs.rmSync(tmp,{force:true})}};fs.mkdirSync(leaf,{recursive:true});copy(src,dst,493);copy(ms,md,0);const text=JSON.stringify({dir:path.basename(leaf)})+'\\n',tmpcur=cur+'.tmp-'+process.pid;fs.writeFileSync(tmpcur,text);try{fs.renameSync(tmpcur,cur)}catch(e){fs.writeFileSync(cur,text);fs.rmSync(tmpcur,{force:true})}";
+
+async function copyRuntimeTree(tree: RuntimeTree, dataDir: string, target: string): Promise<RuntimeTree | undefined> {
+  const leaf = runtimeLeafName(tree.metadata);
+  const leafDir = joinPath(joinPath(dataDir, "runtime"), leaf);
+  const existing = await validRuntimeTree(leafDir, target);
+  if (existing) return existing;
+  const file = tree.metadata.file || (isWindows ? "node.exe" : "node");
+  const destination = joinPath(leafDir, file);
+  const destinationMetadata = joinPath(leafDir, "node-runtime.json");
+  const currentFile = joinPath(joinPath(dataDir, "runtime"), "current.json");
+  await runWithLauncher({ kind: "shell", path: tree.binary }, [
+    "-e",
+    COPY_RUNTIME_SCRIPT,
+    tree.binary,
+    destination,
+    tree.metadataFile,
+    destinationMetadata,
+    currentFile,
+    leafDir,
+  ], { timeoutMs: 20_000 });
+  return validRuntimeTree(leafDir, target);
+}
+
+const BUNDLED_NODE_PROMISE_KEY = "__pipiBundledNodePromise";
+
+async function resolveBundledNodePath(): Promise<string | undefined> {
+  const target = runtimeTargetForPlatform();
+  if (!target) return undefined;
+  const dataDir = appDataDir();
+  const staged = await stagedRuntimeTree(target);
+  if (staged) {
+    if (dataDir) {
+      try {
+        const copied = await copyRuntimeTree(staged, dataDir, target);
+        if (copied) return copied.binary;
+      } catch {}
+    }
+    // Copying is what avoids install-time file locks. If the data directory is
+    // unavailable, the staged executable is still a better fallback than no Node.
+    return staged.binary;
+  }
+  // `.nshpkg` payloads carry no 30-120MB runtime: they rely on the copy the full
+  // installer/bootstrap already made in the app's data directory.
+  if (dataDir) return (await copiedRuntimeTree(dataDir, target))?.binary;
+  return undefined;
+}
+
+/** Bundled Node, copied into the app's data directory. Resolution result is cached process-wide. */
+export async function bundledNodePath(): Promise<string | undefined> {
+  const g = globalThis as Record<string, unknown>;
+  const inFlight = g[BUNDLED_NODE_PROMISE_KEY] as Promise<string | undefined> | undefined;
+  if (inFlight) return inFlight;
+  const resolving = resolveBundledNodePath();
+  g[BUNDLED_NODE_PROMISE_KEY] = resolving;
+  try {
+    const value = await resolving;
+    if (g[BUNDLED_NODE_PROMISE_KEY] === resolving) g[BUNDLED_NODE_PROMISE_KEY] = Promise.resolve(value);
+    return value;
+  } catch (error) {
+    if (g[BUNDLED_NODE_PROMISE_KEY] === resolving) delete g[BUNDLED_NODE_PROMISE_KEY];
+    throw error;
+  }
 }
 
 function parseSemver(tag: string): [number, number, number] | undefined {
@@ -436,6 +610,32 @@ async function firstExecutable(paths: string[]): Promise<string | undefined> {
   }
 }
 
+/** Node executables named by the live machine/user registry PATH, rather than the GUI process's login-time snapshot. */
+async function windowsRegistryNodePaths(): Promise<string[]> {
+  if (!isWindows) return [];
+  const script = "$paths=@([Environment]::GetEnvironmentVariable('Path','Machine'),[Environment]::GetEnvironmentVariable('Path','User')); foreach($p in $paths){foreach($d in $p -split ';'){if($d){[Environment]::ExpandEnvironmentVariables($d).TrimEnd('\\')}}}";
+  try {
+    const out = await process.run("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], { timeoutMs: 4000 });
+    if (out.code !== 0) return [];
+    const found: string[] = [];
+    const seen = new Set<string>();
+    for (const line of out.stdout.split(/\r?\n/)) {
+      const dir = line.trim().replace(/^"|"$/g, "");
+      if (!dir) continue;
+      const candidate = `${dir}\\node.exe`;
+      const key = candidate.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      try {
+        if (await fs.exists(candidate)) found.push(candidate);
+      } catch {}
+    }
+    return found;
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Discovers user-space Node.js installations (NVM, Volta, fnm, mise, asdf, Scoop, login
  * shell) when the OS launches pipi with a minimal PATH (Finder/Dock on macOS, the Start
@@ -454,9 +654,13 @@ async function discoverUserNodePath(): Promise<string | undefined> {
     const nvmSymlink = env("NVM_SYMLINK") || "C:\\nvm4w\\nodejs";
     const miseBins = await sortedVersionBins(`${localAppData}\\mise\\installs\\node`);
     const fnmShells = await sortedVersionBins(`${localAppData}\\fnm_multishells`);
+    const nvmBins = await sortedVersionBins(`${appData}\\nvm`);
+    const fnmVersionBins = await sortedVersionBins(`${appData}\\fnm\\node-versions`, "installation\\node.exe");
     const candidates = [
       ...fnmShells,
       ...miseBins,
+      ...nvmBins,
+      ...fnmVersionBins,
       `${nvmSymlink}\\node.exe`,
       `${localAppData}\\Programs\\nodejs\\node.exe`,
       "C:\\Program Files\\nodejs\\node.exe",
@@ -471,6 +675,7 @@ async function discoverUserNodePath(): Promise<string | undefined> {
       `${appData}\\npm\\node.exe`,
       `${home}\\.local\\bin\\node.exe`,
     ];
+    candidates.push(...(await windowsRegistryNodePaths()));
     for (const candidate of candidates) {
       try {
         if (await fs.exists(candidate)) return candidate;
@@ -638,10 +843,12 @@ const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, 
 async function spawnNode(args: string[], options: { cwd?: string; stdin?: "pipe" | "null" }): Promise<ChildProcess> {
   for (let attempt = 0; ; attempt++) {
     try {
-      const cached = cachedLauncher();
-      if (cached) {
+      const preferred = preferredNodeLauncher({ bundled: await bundledNodePath(), cached: cachedLauncher() });
+      if (preferred) {
         try {
-          return spawnWithLauncher(cached, args, options);
+          const child = spawnWithLauncher(preferred, args, options);
+          setCachedLauncher(preferred);
+          return child;
         } catch (error) {
           if ((error as Coded).code !== "ENOENT") throw error;
           setCachedLauncher(undefined);
@@ -678,10 +885,12 @@ async function spawnNode(args: string[], options: { cwd?: string; stdin?: "pipe"
 
 /** Runs `node` to completion with `args`, using the same direct + user-space Node discovery as `spawnNode`. */
 async function runNode(args: string[], options: { cwd?: string; timeoutMs?: number }): Promise<CommandOutput> {
-  const cached = cachedLauncher();
-  if (cached) {
+  const preferred = preferredNodeLauncher({ bundled: await bundledNodePath(), cached: cachedLauncher() });
+  if (preferred) {
     try {
-      return await runWithLauncher(cached, args, options);
+      const out = await runWithLauncher(preferred, args, options);
+      setCachedLauncher(preferred);
+      return out;
     } catch (error) {
       if ((error as Coded).code !== "ENOENT") throw error;
       setCachedLauncher(undefined);

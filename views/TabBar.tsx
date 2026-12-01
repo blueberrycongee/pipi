@@ -61,7 +61,6 @@ import {
   splitDrag,
   splitTargetFromTab,
   startSplitDrag,
-  toggleSplitView,
 } from "../store/split";
 import { AgentLogo } from "../ui/AgentLogo";
 import { Chip, IconButton } from "../ui/Button";
@@ -1201,6 +1200,7 @@ export function TabBar() {
         }}
         horizontal
         role="tablist"
+        desktop={{ windowDrag: true }}
         class="min-w-0 flex-1"
         contentClass="flex-row items-center gap-1 px-1"
         onLayout={(e) => stripW.set(e.bounds.size.width)}
@@ -1285,15 +1285,6 @@ export function TabBar() {
           </Presence>
         </View>
       </If>
-      <IconButton
-        testID="tabbar-split-toggle"
-        icon="split"
-        size="sm"
-        label={isSplitOpen() ? tr("Close split view", "关闭分屏") : tr("Split view", "分屏对话")}
-        shortcut={"mod+\\"}
-        onPress={() => toggleSplitView("right")}
-        class={`shrink-0 ${isSplitOpen() ? "bg-accent" : ""}`}
-      />
     </View>
   );
 }

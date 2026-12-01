@@ -18,6 +18,7 @@ import {
   type MotionName,
   type MotionOptions,
   type MotionSpec,
+  platform,
   reduceMotion,
   signal,
   untracked,
@@ -666,6 +667,12 @@ function popupOrigin(placement: "top" | "bottom" | "left" | "right", align: "sta
   return vertical ? `${along} ${edge}` : `${edge} ${along}`;
 }
 
+/** The popup blur morph is Apple-only: elsewhere a filtered layer takes the
+ * window's own backdrop offline for the transition. */
+export function popupBlur(os: string = platform.os): "blur(2px)" | undefined {
+  return os === "macos" || os === "ios" ? "blur(2px)" : undefined;
+}
+
 function popupHiddenState(placement: "top" | "bottom" | "left" | "right", align: "start" | "center" | "end"): ViewStyle {
   const d = 6;
   const slide = {
@@ -674,11 +681,12 @@ function popupHiddenState(placement: "top" | "bottom" | "left" | "right", align:
     left: `translateX(${d}px)`,
     right: `translateX(${-d}px)`,
   }[placement];
+  const blur = popupBlur();
   return {
     opacity: 0,
     transform: `${slide} scale(0.96)`,
     transformOrigin: popupOrigin(placement, align),
-    filter: "blur(2px)",
+    ...(blur ? { filter: blur } : {}),
   };
 }
 
@@ -691,7 +699,7 @@ export function popupStyle(placement: "top" | "bottom" | "left" | "right" = "bot
   return {
     ...glass,
     transformOrigin: popupOrigin(placement, align),
-    transitionProperty: "opacity, transform, filter",
+    transitionProperty: popupBlur() ? "opacity, transform, filter" : "opacity, transform",
     transitionDuration: DURATION.instant,
     transitionTimingFunction: POPUP_EASE.open,
   };

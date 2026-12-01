@@ -685,6 +685,18 @@ function SidebarSplit(props: { children: JSX.Element }) {
         </View>
       </View>
 
+      {/* Windows has no hidden-title-bar fallback drag: the sheet's top inset is
+          otherwise a dead strip above the tab bar. Keep this above the tray but
+          below the resize sash and the interactive strips that start beneath it. */}
+      <If when={platform.desktop && !wallpaper()}>
+        <View
+          testID="window-drag-top-edge"
+          desktop={{ windowDrag: true }}
+          class="absolute inset-x-0 top-0 z-10"
+          style={{ height: SHEET_INSET }}
+        />
+      </If>
+
       <If when={(sidebarOpen() && !transitioning()) || dragging()}>
         <View
           role="adjustable"

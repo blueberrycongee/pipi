@@ -350,6 +350,8 @@ export function Onboarding() {
     const sheetInset = wallpaper() ? 0 : SHEET_INSET;
     return (
       <View
+        testID="onboarding-titlebar"
+        desktop={{ windowDrag: true }}
         class="relative shrink-0"
         style={{
           height: TITLE_BAR_HEIGHT + sheetInset,
@@ -358,6 +360,7 @@ export function Onboarding() {
           paddingRight: Math.max(16, area.right + 12),
         }}
       >
+        <View desktop={{ windowDrag: true }} class="absolute inset-x-0 top-0" style={{ height: sheetInset }} />
         <View class="flex-row items-center justify-between" style={{ height: TITLE_BAR_HEIGHT }}>
           <View class="h-7 max-w-64 flex-row items-center gap-1.5 rounded-full border-[0.5px] border-hairline bg-card px-2.5">
             <Pip size={15} still />
