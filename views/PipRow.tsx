@@ -34,7 +34,6 @@ import { openPersonaCreate } from "./PersonaCreateDialog";
 import { confirmDeletePersonalAgent } from "./PersonaDelete";
 import {
   BOARD_LAYOUT_SPRING,
-  LIFT_TILE,
   TILE_HEIGHT,
   boardAct,
   boardArrives,
@@ -54,17 +53,19 @@ import {
   previewLift,
   previewMorph,
   previewPresence,
+  previewTileHeight,
+  previewTileWidth,
   previewX,
   previewY,
   receivingSlot,
   registerBoard,
+  registerPreviewTile,
   rowGrabY,
   rowTops,
   setBoardWidth,
   tileGrabX,
   tileGrabY,
   tileRect,
-  tileStretch,
 } from "./persona-board";
 import { armMouseDrag, clearRowDragPress, endMouseDrag, pointerResting, zoneDragTouches, type SplitDragInfo } from "./sidebar-drag";
 
@@ -111,6 +112,24 @@ async function openPersonalAgent(personaId: string, newTab: boolean) {
   if (id) openDaemonSessionTab(id, { newTab });
 }
 
+/** Whether this entry's own conversation is the one attached now. */
+function personaEntryOpen(entry: PersonaListEntry) {
+  const daemonId = entry.id;
+  if (daemonId === undefined) return false;
+  const heading = pendingSession();
+  return (heading ? heading.daemonId : currentDaemonId()) === daemonId;
+}
+
+/** The resting selected state a tile wears in the conversation view. */
+function personaEntrySelected(entry: PersonaListEntry) {
+  return personaEntryOpen(entry) && currentView().name === "chat";
+}
+
+/** Whether the entry's session or its attached conversation is at work. */
+function personaEntryWorking(entry: PersonaListEntry) {
+  return (personaEntryOpen(entry) && isRunning()) || entry.status === "working" || entry.status === "blocked";
+}
+
 /**
  * What a Super Agent is in the sidebar whichever way it is shown — a tile on the
  * grid or a row in the list under it: its standing, its rename, its menu, and
@@ -124,14 +143,9 @@ function usePersona(persona: () => PersonaListEntry) {
   const inputRef = signal<InputRef | undefined>(undefined);
   const menuOpen = signal(false);
   let menuSeq = 0;
-  const open = () => {
-    const daemonId = persona().id;
-    if (daemonId === undefined) return false;
-    const heading = pendingSession();
-    return (heading ? heading.daemonId : currentDaemonId()) === daemonId;
-  };
-  const selected = () => open() && currentView().name === "chat";
-  const working = () => (open() && isRunning()) || persona().status === "working" || persona().status === "blocked";
+  const open = () => personaEntryOpen(persona());
+  const selected = () => personaEntrySelected(persona());
+  const working = () => personaEntryWorking(persona());
   const unreadCount = () => {
     const raw = persona().unreadCount;
     const count = typeof raw === "number" && Number.isFinite(raw) ? Math.floor(raw) : persona().unread ? 1 : 0;
@@ -328,9 +342,10 @@ function PersonaTile(props: { persona: () => PersonaListEntry }) {
   effect(() => {
     const at = rect();
     const width = boardWidth();
+    const hidden = boardHides(id);
     untracked(() => {
-      // A sidebar being resized is not a tile moving: it lands with its layout.
-      const animate = width === laidWidth && boardMoves();
+      // A sidebar being resized is not a tile moving: it lands with its layout. A hidden dragged tile is the preview's responsibility, so its own springs settle at once for the handover.
+      const animate = width === laidWidth && boardMoves() && !hidden;
       laidWidth = width;
       x.update(at.x + at.width / 2, at.x + at.width / 2, animate);
       y.update(at.y + at.height / 2, at.y + at.height / 2, animate);
@@ -471,8 +486,9 @@ function PersonaRowItem(props: { persona: () => PersonaListEntry }) {
   cleanup(flow.stop);
   effect(() => {
     const tops = rowTops(id);
+    const hidden = boardHides(id);
     if (!tops) return;
-    untracked(() => flow.update(tops.natural, tops.shown, boardMoves()));
+    untracked(() => flow.update(tops.natural, tops.shown, boardMoves() && !hidden));
   });
   effect(() => {
     const node = rowNode();
@@ -630,7 +646,6 @@ function BoardPreview() {
   };
   const rowHeight = () => uiRowHeight(32);
   const rowFace = previewMorph.interpolate({ inputRange: [0, 1], outputRange: [1, 0] });
-  const tileScale = previewMorph.interpolate({ inputRange: [0, 1], outputRange: [0.7, 1] });
   const rowY = previewY.add(rowGrabY);
   const tileX = previewX.add(tileGrabX);
   const tileY = previewY.add(tileGrabY);
@@ -655,23 +670,34 @@ function BoardPreview() {
             </View>
           </View>
           <View
+            ref={(ref: ViewRef | undefined) => registerPreviewTile(ref)}
+            testID="sidebar-drag-tile-face"
             class="absolute items-center justify-center"
             style={{
-              left: -LIFT_TILE / 2,
-              top: -LIFT_TILE / 2,
-              width: LIFT_TILE,
-              height: LIFT_TILE,
+              left: -previewTileWidth() / 2,
+              top: -previewTileHeight() / 2,
+              width: previewTileWidth(),
+              height: previewTileHeight(),
               opacity: previewMorph,
-              transform: [{ translateX: tileX }, { translateY: tileY }, { scale: tileScale }],
+              transform: [{ translateX: tileX }, { translateY: tileY }],
             }}
           >
-            <View class="absolute inset-0 rounded-xl corner-squircle bg-sidebar-accent" style={{ transform: [{ scaleX: tileStretch }] }} />
             <View
-              class="absolute inset-0 rounded-xl corner-squircle bg-sidebar-accent shadow-raised"
-              style={{ opacity: previewLift, transform: [{ scaleX: tileStretch }] }}
+              class={`absolute inset-0 rounded-xl corner-squircle border-[0.5px] transition-colors ${
+                personaEntrySelected(persona())
+                  ? "border-hairline bg-card shadow-sidebar-row dark:shadow-sidebar-row-dark"
+                  : "border-transparent bg-sidebar-accent/50"
+              }`}
             />
+            <View class="absolute inset-0 rounded-xl corner-squircle bg-sidebar-accent shadow-raised" style={{ opacity: previewLift }} />
             <View class="size-7 items-center justify-center overflow-hidden rounded-full">
-              <PersonaAvatar avatar={() => persona().avatar} coat={() => personaCoatOf(persona())} size={24} still />
+              <PersonaAvatar
+                avatar={() => persona().avatar}
+                coat={() => personaCoatOf(persona())}
+                size={24}
+                mood={personaEntryWorking(persona()) ? "work" : "idle"}
+                still={!personaEntryWorking(persona())}
+              />
             </View>
           </View>
         </View>
@@ -749,15 +775,17 @@ export function PipRow() {
           class="absolute left-0 right-0 top-0"
           style={{ height: boardGridBox() }}
         >
-          <Presence
-            show={receivingSlot() !== null}
-            duration={140}
-            scaleFrom={0.94}
-            testID="sidebar-persona-slot"
-            class={`pointer-events-none absolute left-[${px(slot().x)}] top-[${px(slot().y)}] h-[${px(slot().height)}] w-[${px(slot().width)}]`}
-          >
-            <View class="absolute inset-0 rounded-xl corner-squircle border border-brand/40 bg-brand/5" style={{ borderStyle: "dashed" }} />
-          </Presence>
+          <If when={boardDrag() !== null}>
+            <Presence
+              show={receivingSlot() !== null}
+              duration={140}
+              scaleFrom={0.94}
+              testID="sidebar-persona-slot"
+              class={`pointer-events-none absolute left-[${px(slot().x)}] top-[${px(slot().y)}] h-[${px(slot().height)}] w-[${px(slot().width)}]`}
+            >
+              <View class="absolute inset-0 rounded-xl corner-squircle border border-brand/40 bg-brand/5" style={{ borderStyle: "dashed" }} />
+            </Presence>
+          </If>
           <Each of={pinned()} key={(persona) => persona.personaId}>
             {(persona) => <PersonaTile persona={persona} />}
           </Each>

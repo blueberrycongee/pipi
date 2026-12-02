@@ -25,6 +25,14 @@ const TOOL_ICONS: Record<string, IconName> = {
   session_send: "message",
   session_read: "file",
   session_stop: "stop",
+  automations: "eye",
+  event_emit: "eye",
+  triggers_list: "eye",
+  events_recent: "eye",
+  trigger_create: "eye",
+  trigger_update: "eye",
+  trigger_delete: "eye",
+  trigger_test: "eye",
 };
 
 type ConfirmDetail =

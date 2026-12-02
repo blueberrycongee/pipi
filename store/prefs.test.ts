@@ -219,10 +219,10 @@ test("the external editor is kept as an id, dropped when it is not one, and writ
   expect(editor.runs).toBe(2);
 });
 
-test("pinned Super Agents default to Pip alone, and an emptied grid is remembered as empty", async () => {
+test("pinned Super Agents default to none, and an emptied grid is remembered as empty", async () => {
   await Storage.setItem("pipi.prefs.v1", JSON.stringify({}));
   await loadPrefs();
-  expect(storedPinnedPersonalAgentIds()).toEqual(["default"]);
+  expect(storedPinnedPersonalAgentIds()).toEqual([]);
 
   // Malformed and repeated entries are stripped; anything but a list is "never set".
   await Storage.setItem(
@@ -233,7 +233,7 @@ test("pinned Super Agents default to Pip alone, and an emptied grid is remembere
   expect(storedPinnedPersonalAgentIds()).toEqual(["writer", "default"]);
   await Storage.setItem("pipi.prefs.v1", JSON.stringify({ pinnedPersonalAgentIds: "default" }));
   await loadPrefs();
-  expect(storedPinnedPersonalAgentIds()).toEqual(["default"]);
+  expect(storedPinnedPersonalAgentIds()).toEqual([]);
 
   const pinned = track(() => storedPinnedPersonalAgentIds());
   const order = track(() => personaOrder());

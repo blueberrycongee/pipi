@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { connectDaemon } from "./daemon-client.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -324,4 +325,208 @@ rl.on("line", (line) => {
   const messages = await request("get_messages");
   const assistant = messages.data.messages.find((message) => message.role === "assistant" && Array.isArray(message.content));
   assert.ok(assistant.content.some((block) => block.type === "created_persona" && block.sessionId === "s_x"));
+});
+
+
+test("persona_update is persona-scoped, updates identity and avatars end to end, rejects bad images, and survives restart", async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-persona-update-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const logFile = path.join(home, "probe-log.jsonl");
+  const mockBin = writeProbeAgent(home, logFile);
+  let ctrl = await openControl(home);
+  const stopDaemon = async () => {
+    try {
+      const inst = JSON.parse(fs.readFileSync(path.join(home, "daemon.json"), "utf8"));
+      process.kill(inst.pid, "SIGTERM");
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        try {
+          process.kill(inst.pid, 0);
+        } catch {
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+    } catch {}
+  };
+  t.after(() => {
+    ctrl.client.close();
+    void stopDaemon();
+  });
+
+  await ctrl.call("config", {
+    agents: [
+      {
+        id: "pi",
+        name: "Pi",
+        driver: "pi",
+        available: true,
+        enabled: true,
+        binaryPath: mockBin,
+        models: [{ id: "mock-1", name: "Mock 1", provider: "mock", input: ["text"] }],
+        supportedRuntimeModes: ["approval-required", "auto-accept-edits", "full-access"],
+      },
+    ],
+    overrides: { pi: { binaryPath: mockBin } },
+    allowAgentTools: true,
+    sendScope: "all",
+    maxDepth: 2,
+    maxRunning: 8,
+    worktreeDefault: false,
+    linger: true,
+  });
+
+  const ordinary = (await ctrl.call("start_session", { input: { agentId: "pi", title: "Ordinary", cwd: home } })).session;
+  const pip = (await ctrl.call("start_session", { input: { agentId: "pi", persona: true, personaId: "default", personaName: "Pip" } })).session;
+  await ctrl.waitUntil(() => ctrl.sessions.get(ordinary.id)?.loaded === true && ctrl.sessions.get(pip.id)?.loaded === true);
+
+  const tokenFor = (sessionId) => {
+    const text = fs.existsSync(path.join(home, "sessions.jsonl")) ? fs.readFileSync(path.join(home, "sessions.jsonl"), "utf8") : "";
+    for (const line of text.split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        const record = JSON.parse(line);
+        if (record.type === "session" && record.info?.id === sessionId) return record.info.token;
+      } catch {}
+    }
+    return undefined;
+  };
+  const instance = () => JSON.parse(fs.readFileSync(path.join(home, "daemon.json"), "utf8"));
+  const mcp = async (token, method, params) => {
+    const res = await fetch(`http://127.0.0.1:${instance().mcpPort}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, ...(params ? { params } : {}) }),
+    });
+    return res.json();
+  };
+  const callTool = async (token, name, args) => (await mcp(token, "tools/call", { name, arguments: args }))?.result ?? {};
+  const ordinaryToken = await ctrl.waitUntil(() => tokenFor(ordinary.id));
+  const pipToken = await ctrl.waitUntil(() => tokenFor(pip.id));
+
+  const ordinaryTools = (await mcp(ordinaryToken, "tools/list"))?.result?.tools ?? [];
+  assert.equal(ordinaryTools.some((tool) => tool.name === "persona_update"), false);
+  const denied = await callTool(ordinaryToken, "persona_update", { name: "Forbidden" });
+  assert.equal(denied.isError, true);
+  assert.match(denied.content?.[0]?.text ?? "", /available only to Super Agent sessions/);
+
+  const pipTools = (await mcp(pipToken, "tools/list"))?.result?.tools ?? [];
+  const updateTool = pipTools.find((tool) => tool.name === "persona_update");
+  assert.ok(updateTool, "persona sessions see persona_update");
+  for (const key of ["personaId", "name", "avatar", "clearAvatar", "coat", "description", "persona"]) assert.ok(updateTool.inputSchema.properties[key], key);
+
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
+  const localA = path.join(home, "local-a.png");
+  const localB = path.join(home, "local-b.png");
+  fs.writeFileSync(localA, png);
+  fs.writeFileSync(localB, png);
+
+  const personaDir = pip.cwd;
+  const memoryBefore = fs.readFileSync(path.join(personaDir, "MEMORY.md"), "utf8");
+  const body = "# Mochi\n\nMochi is calm.\n";
+  const firstResult = await callTool(pipToken, "persona_update", {
+    name: "Mochi",
+    avatar: localA,
+    description: "A calm companion.",
+    coat: "calico",
+    persona: body,
+  });
+  assert.equal(firstResult.isError, undefined, firstResult.content?.[0]?.text);
+  const first = firstResult.structuredContent;
+  assert.equal(first.name, "Mochi");
+  assert.equal(first.session.title, "Mochi");
+  assert.equal(first.description, "A calm companion.");
+  assert.equal(first.coat, "calico");
+  assert.equal(path.dirname(first.avatar), personaDir);
+  assert.match(path.basename(first.avatar), /^avatar-\d+\.png$/);
+  assert.deepEqual(fs.readFileSync(first.avatar), png);
+  assert.equal(fs.readFileSync(path.join(personaDir, "PERSONA.md"), "utf8"), body);
+  assert.equal(fs.readFileSync(path.join(personaDir, "MEMORY.md"), "utf8"), memoryBefore);
+  await ctrl.waitUntil(() => ctrl.sessions.get(pip.id)?.title === "Mochi" && ctrl.sessions.get(pip.id)?.avatar === first.avatar);
+  await ctrl.waitUntil(() => fs.readFileSync(path.join(home, "sessions.jsonl"), "utf8").includes('"title":"Mochi"'));
+
+  const secondResult = await callTool(pipToken, "persona_update", { avatar: pathToFileURL(localB).href });
+  const second = secondResult.structuredContent;
+  assert.ok(second.avatar, "file:// avatar accepted");
+  assert.notEqual(second.avatar, first.avatar);
+  assert.match(path.basename(second.avatar), /^avatar-\d+\.png$/);
+  assert.equal(fs.existsSync(first.avatar), false, "the replaced avatar file is cleaned up");
+  assert.deepEqual(fs.readFileSync(second.avatar), png);
+
+  const big = Buffer.alloc(10 * 1024 * 1024 + 1, 1);
+  const server = http.createServer((req, res) => {
+    if (req.url === "/image.png") {
+      res.writeHead(200, { "content-type": "image/png", "content-length": png.length });
+      res.end(png);
+    } else if (req.url === "/big.png") {
+      res.writeHead(200, { "content-type": "image/png", "content-length": big.length });
+      res.end(big);
+    } else {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end("<html>not an image</html>");
+    }
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  const remoteResult = await callTool(pipToken, "persona_update", { avatar: `${base}/image.png` });
+  assert.equal(remoteResult.isError, undefined, remoteResult.content?.[0]?.text);
+  const remote = remoteResult.structuredContent;
+  assert.match(path.basename(remote.avatar), /^avatar-\d+\.png$/);
+  assert.deepEqual(fs.readFileSync(remote.avatar), png);
+  assert.notEqual(remote.avatar, second.avatar);
+  assert.equal(fs.existsSync(second.avatar), false);
+
+  for (const [url, pattern] of [
+    [`${base}/html`, /not return a real png|returned text\/html/],
+    [`${base}/big.png`, /10 MB/],
+  ]) {
+    const rejected = await callTool(pipToken, "persona_update", { avatar: url });
+    assert.equal(rejected.isError, true);
+    assert.match(rejected.content?.[0]?.text ?? "", pattern);
+    assert.equal(ctrl.sessions.get(pip.id)?.avatar, remote.avatar, "a rejected download leaves the current avatar alone");
+    assert.equal(fs.existsSync(remote.avatar), true);
+  }
+
+  const clearedResult = await callTool(pipToken, "persona_update", { clearAvatar: true, coat: "shiba" });
+  const cleared = clearedResult.structuredContent;
+  assert.equal(cleared.avatar, undefined);
+  assert.equal(cleared.coat, "shiba");
+  assert.equal(fs.readdirSync(personaDir).some((name) => /^avatar(?:-.+)?\./.test(name)), false);
+
+  const newBody = "# Solo\n\nA new personality.\n";
+  const revisedResult = await callTool(pipToken, "persona_update", { description: "A careful researcher.", persona: newBody });
+  const revised = revisedResult.structuredContent;
+  assert.equal(revised.name, "Solo");
+  assert.equal(revised.description, "A careful researcher.");
+  assert.equal(fs.readFileSync(path.join(personaDir, "PERSONA.md"), "utf8"), newBody);
+  assert.equal(fs.readFileSync(path.join(personaDir, "MEMORY.md"), "utf8"), memoryBefore);
+
+  const orbit = (await ctrl.call("start_session", { input: { agentId: "pi", persona: true, personaId: "orbit", personaName: "Orbit" } })).session;
+  const otherResult = await callTool(pipToken, "persona_update", { personaId: "orbit", name: "Orbitron" });
+  assert.equal(otherResult.structuredContent.session.id, orbit.id);
+  assert.equal(otherResult.structuredContent.session.title, "Orbitron");
+  await ctrl.waitUntil(() => ctrl.sessions.get(orbit.id)?.title === "Orbitron");
+
+  const createdResult = await callTool(pipToken, "persona_create", { name: "Scout", avatar: `${base}/image.png` });
+  assert.equal(createdResult.isError, undefined, createdResult.content?.[0]?.text);
+  const created = createdResult.structuredContent;
+  assert.equal(created.name, "Scout");
+  assert.match(path.basename(created.avatar), /^avatar-\d+\.png$/);
+  assert.deepEqual(fs.readFileSync(created.avatar), png);
+
+  const finalAvatarResult = await callTool(pipToken, "persona_update", { avatar: `${base}/image.png` });
+  const finalAvatar = finalAvatarResult.structuredContent.avatar;
+  ctrl.client.close();
+  await stopDaemon();
+  ctrl = await openControl(home);
+  const restored = ctrl.sessions.get(pip.id);
+  assert.equal(restored?.title, "Solo");
+  assert.equal(restored?.description, "A careful researcher.");
+  assert.equal(restored?.avatar, finalAvatar);
+  assert.ok(fs.existsSync(finalAvatar));
+  const scout = [...ctrl.sessions.values()].find((session) => session.personaId === "scout");
+  assert.equal(scout?.avatar, created.avatar);
+  assert.ok(fs.existsSync(created.avatar));
 });

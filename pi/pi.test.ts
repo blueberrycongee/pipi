@@ -2382,6 +2382,39 @@ test("the personal agent's persona block never shows in the person's bubble, liv
   expect(reloaded.rows().map((r) => ("text" in r ? r.text : r.kind))).toEqual(["<pipi-persona> is what I typed"]);
 });
 
+test("a persona opening carrying a session delivery is a delivery, never the person's bubble", () => {
+  const body = "please review the release";
+  const wire = [
+    '<pipi-persona name="Pip" dir="/home/me/.pipi/persona">',
+    "You are Pip.",
+    "</pipi-persona>",
+    "",
+    '<pipi-message from="s_caller" title="Release Watcher" agent="Pi" status="working" at="1796240000000">',
+    body,
+    "</pipi-message>",
+  ].join("\n");
+  const user = { role: "user", content: wire, timestamp: 1 } as never;
+
+  const live = new Transcript();
+  live.apply({ type: "message_start", message: user });
+  const reloaded = new Transcript();
+  reloaded.load([user]);
+
+  for (const transcript of [live, reloaded]) {
+    expect(transcript.rows().filter((row) => row.kind === "user")).toHaveLength(0);
+    expect(transcript.rows()).toHaveLength(1);
+    expect(transcript.rows()[0]).toMatchObject({
+      kind: "delivery",
+      from: "s_caller",
+      fromTitle: "Release Watcher",
+      agent: "Pi",
+      status: "working",
+      at: 1796240000000,
+      text: body,
+    });
+  }
+});
+
 test("a persona quote reply keeps its metadata but never shows its wire prefix, live or reloaded", () => {
   const reply = { target: "a:1#b0", author: "Pip", excerpt: "Target answer.", side: "left" as const };
   const wire = `<pipi-persona name="Pip">persona</pipi-persona>\n\n<pipi-reply target="a:1#b0" author="Pip" side="left">Target answer.</pipi-reply>\n\nvisible reply words`;
@@ -2402,6 +2435,8 @@ test("Antigravity ACP Run mcp_pipi_present_files and renamed pipiMedia results s
   expect(classifyTool("Run mcp_pipi_present_files")).toEqual({ category: "present", icon: "image" });
   expect(classifyTool("Run mcp_pipi_workspaces_list")).toEqual({ category: "agent", icon: "folder" });
   expect(classifyTool("Run mcp_pipi_sessions_list")).toEqual({ category: "agent", icon: "clock" });
+  expect(classifyTool("Run mcp_pipi_automations")).toEqual({ category: "agent", icon: "eye" });
+  expect(classifyTool("Run mcp_pipi_trigger_create")).toEqual({ category: "agent", icon: "eye" });
 
   // Historical Antigravity ACP session shape: toolResult precedes the merged assistant message,
   // toolName is "Run mcp_pipi_present_files", and toolResult has empty text + no details.

@@ -64,8 +64,54 @@ export function sidecarFingerprint(dir = __dirname) {
   return hash.digest("hex").slice(0, 16);
 }
 
-const defaultHome = () => path.join(process.env.HOME || process.env.USERPROFILE || ".", ".pipi");
+const pathApi = (platform) => (platform === "win32" ? path.win32 : path.posix);
+const envHomeDir = (env) => env.HOME || env.USERPROFILE || ".";
+const defaultHome = (env = process.env, platform = process.platform) => pathApi(platform).join(envHomeDir(env), ".pipi");
+
+/**
+ * The desktop app's daemon home for a platform. Keeping this resolution in one
+ * place lets the CLI find the already-running app daemon instead of booting a
+ * second, contextless daemon under `~/.pipi`.
+ */
+export function desktopAppDaemonHome(platform = process.platform, env = process.env) {
+  const api = pathApi(platform);
+  const homeDir = envHomeDir(env);
+  if (platform === "darwin") return api.join(homeDir, "Library", "Application Support", "dev.pipi.app", "daemon");
+  if (platform === "win32") return api.join(env.APPDATA || api.join(homeDir, "AppData", "Roaming"), "dev.pipi.app", "daemon");
+  return api.join(env.XDG_DATA_HOME || api.join(homeDir, ".local", "share"), "dev.pipi.app", "daemon");
+}
+
 const instanceFile = (home) => path.join(home || defaultHome(), "daemon.json");
+
+function pathExists(fsLike, file) {
+  try {
+    return fsLike.existsSync(file) === true;
+  } catch {
+    return false;
+  }
+}
+
+function normalizeHomeForCompare(home, platform) {
+  const api = pathApi(platform);
+  let normalized = api.normalize(String(home || ""));
+  while (normalized.length > 1 && (normalized.endsWith("/") || normalized.endsWith("\\"))) normalized = normalized.slice(0, -1);
+  return platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+
+/** The well-known daemon homes, most specific first, with duplicates removed. */
+export function daemonHomeCandidates({ env = process.env, platform = process.platform } = {}) {
+  const out = [];
+  for (const candidate of [desktopAppDaemonHome(platform, env), defaultHome(env, platform)]) {
+    if (!out.some((known) => normalizeHomeForCompare(known, platform) === normalizeHomeForCompare(candidate, platform))) out.push(candidate);
+  }
+  return out;
+}
+
+/** Well-known daemon homes other than the one this client resolved, for multi-home warnings. */
+export function alternateDaemonHomes(resolvedHome, { env = process.env, platform = process.platform } = {}) {
+  const resolved = normalizeHomeForCompare(resolvedHome, platform);
+  return daemonHomeCandidates({ env, platform }).filter((candidate) => normalizeHomeForCompare(candidate, platform) !== resolved);
+}
 
 async function readInstance(home) {
   try {
@@ -206,7 +252,7 @@ async function probeAndMaybeUpgrade(conn, data, home, kind, helloExtras) {
  * moment interrupting runs is expected.
  */
 export async function connectDaemon({ home, kind = "ui", timeoutMs = 8000, clientScope, syncEvents } = {}) {
-  const resolvedHome = home || defaultHome();
+  const resolvedHome = daemonHome(home);
   const expectedFingerprint = kind === "ui" && clientScope !== "read-only" ? sidecarFingerprint(__dirname) : undefined;
   const deadline = Date.now() + timeoutMs;
   const helloExtras = {
@@ -323,6 +369,16 @@ function wire(conn, token, kind, helloExtras = {}) {
   return channel;
 }
 
-export function daemonHome(home) {
-  return home || defaultHome();
+/**
+ * Resolves the daemon home a client should talk to:
+ * explicit `--home`, then `PIPI_HOME`, then the desktop app's home when it has
+ * daemon state, and finally the legacy CLI-only `~/.pipi` fallback.
+ */
+export function daemonHome(home, { env = process.env, platform = process.platform, fs: fsLike = fs } = {}) {
+  if (home) return home;
+  if (typeof env.PIPI_HOME === "string" && env.PIPI_HOME.trim()) return env.PIPI_HOME;
+  const api = pathApi(platform);
+  const desktop = desktopAppDaemonHome(platform, env);
+  if (pathExists(fsLike, api.join(desktop, "daemon.json")) || pathExists(fsLike, api.join(desktop, "sessions.jsonl"))) return desktop;
+  return defaultHome(env, platform);
 }

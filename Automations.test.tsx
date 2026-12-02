@@ -46,7 +46,7 @@ test("a page watch is made from the first preset, read once for its baseline, te
   await app.press("id:automation-new");
   await app.waitFor("id:automation-preset-http");
   const offered = app.texts();
-  const titles = ["Watch URL / RSS / API", "Watch a folder", "Webhook", "pipi emit topic", "Script watcher", "Schedule", "Session event"];
+  const titles = ["Watch URL / RSS / API", "Watch a folder", "Webhook", "pipi emit topic", "Script watcher", "Recurring wake", "One-shot reminder", "Session event"];
   for (const title of titles) expect(offered).toContain(title);
   expect(offered.indexOf("Watch URL / RSS / API")).toBeLessThan(offered.indexOf("Watch a folder"));
 
@@ -131,6 +131,65 @@ test("a page watch is made from the first preset, read once for its baseline, te
   expect(app.count(`id:automation-row-${id}`)).toBe(0);
 });
 
+test("recurring wake and one-shot reminder presets expose interval, cron, busy and missed-wake choices", async () => {
+  const app = await launch();
+  await openAutomations(app);
+
+  // A recurring patrol: custom minutes, busy skipping visible, and catch-up policy selectable.
+  await app.press("id:automation-new");
+  await app.waitFor("id:automation-preset-schedule");
+  await app.press("id:automation-preset-schedule");
+  await app.waitFor("id:automation-form");
+  expect(said(app, "Recurring wake")).toBe(true);
+  expect(said(app, "Skip while target is busy")).toBe(true);
+  expect(app.enabled("id:automation-save")).toBe(true);
+  await app.press("id:automation-every");
+  await app.waitFor("id:automation-every-custom");
+  await app.press("id:automation-every-custom");
+  await app.waitFor("label:Custom interval in minutes");
+  expect(app.enabled("id:automation-save")).toBe(false);
+  expect(said(app, "Enter a whole interval from 5 to 10080 minutes")).toBe(true);
+  await app.type("label:Custom interval in minutes", "45");
+  await app.press("id:automation-missed");
+  await app.waitFor("id:automation-missed-fire-once");
+  await app.press("id:automation-missed-fire-once");
+  await app.type("label:Instruction for the agent", "Check whether the deploy is still healthy.");
+  await app.type("label:Automation name", "Deploy patrol");
+  await app.waitUntil(() => app.enabled("id:automation-save"));
+  await app.press("id:automation-save");
+  await app.waitFor("id:automation-row-t_fake_1");
+  expect(said(app, "Every 45 minutes → Pip")).toBe(true);
+  expect(app.texts().some((text) => text.includes("Next run "))).toBe(true);
+
+  // The cron mode asks for exactly five fields and names the readable schedule on the row.
+  await app.press("id:automation-edit-t_fake_1");
+  await app.waitFor("id:automation-form");
+  await app.press("text:Cron");
+  await app.waitFor("label:Five-field cron expression in local time");
+  await app.clear("label:Five-field cron expression in local time");
+  await app.type("label:Five-field cron expression in local time", "0 9 * *");
+  expect(app.enabled("id:automation-save")).toBe(false);
+  expect(said(app, "Enter a five-field cron expression")).toBe(true);
+  await app.type("label:Five-field cron expression in local time", " 1-5");
+  await app.waitUntil(() => app.enabled("id:automation-save"));
+  await app.press("id:automation-save");
+  await app.waitUntil(() => app.count("id:automation-form") === 0);
+  expect(said(app, "Weekdays at 09:00 → Pip")).toBe(true);
+
+  // A reminder is explicitly one-shot: it defaults to catch-up-once and does not skip a busy target.
+  await app.press("id:automation-new");
+  await app.press("id:automation-preset-schedule-reminder");
+  await app.waitFor("id:automation-form");
+  expect(said(app, "One-shot reminder")).toBe(true);
+  expect(app.enabled("id:automation-save")).toBe(false);
+  await app.type("label:Reminder date and time", "2099-01-01T09:00");
+  await app.type("label:Automation name", "Launch reminder");
+  await app.waitUntil(() => app.enabled("id:automation-save"));
+  await app.press("id:automation-save");
+  await app.waitFor("id:automation-row-t_fake_2");
+  expect(app.texts().some((text) => text.startsWith("Once · ") && text.endsWith(" → Pip"))).toBe(true);
+});
+
 test("what the daemon lists is shown as it stands: a finished one-time watch, a webhook's curl on the fixed port, and an event that opens the session it woke", async () => {
   const now = Date.now();
   const hook = trigger({ id: "t_hook", name: "Deploy hook", source: { type: "webhook", secret: "whsec_abc123", secretHint: "whsec_…c123" }, webhook: { url: "http://127.0.0.1:49999/hooks/t_hook", ephemeral: true } });
@@ -151,6 +210,8 @@ test("what the daemon lists is shown as it stands: a finished one-time watch, a 
     { id: "e_1", triggerId: "t_price", triggerName: "Price drop", source: "http", at: now - 120_000, outcome: "fired", summary: "129 → 89", targetSessionId: "s_pip" },
     { id: "e_2", triggerId: "t_hook", triggerName: "Deploy hook", source: "webhook", at: now - 60_000, outcome: "deduped", reason: "same event within 60s" },
     { id: "e_3", triggerId: "t_feed", triggerName: "Blog feed", source: "http", at: now - 30_000, outcome: "fired", noop: true, summary: "1 new item", targetSessionId: "s_pip" },
+    { id: "e_4", triggerId: "t_mail", triggerName: "New mail", source: "topic", at: now - 20_000, outcome: "skipped_busy", reason: "target session is working" },
+    { id: "e_5", triggerId: "t_mail", triggerName: "New mail", source: "topic", at: now - 10_000, outcome: "skipped_missed", reason: "the daemon was asleep" },
   ];
   const seeded: Partial<TriggersSnapshot> = { triggers: [hook, done, failing, topic], events };
   const pip = {
@@ -173,7 +234,7 @@ test("what the daemon lists is shown as it stands: a finished one-time watch, a 
   expect(app.count("id:automation-empty")).toBe(0);
 
   // The ledger says what became of each event.
-  for (const line of ["· Fired", "129 → 89", "· Duplicate", "same event within 60s", "· Fired · nothing to report", "1 new item"]) expect(said(app, line)).toBe(true);
+  for (const line of ["· Fired", "129 → 89", "· Duplicate", "same event within 60s", "· Fired · nothing to report", "1 new item", "· Skipped · target busy", "target session is working", "· Missed while asleep", "the daemon was asleep"]) expect(said(app, line)).toBe(true);
 
   // A webhook's row copies a curl carrying its address and secret; a topic's, the emit that sets it off.
   await app.press("id:automation-copy-t_hook");

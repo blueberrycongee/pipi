@@ -20,6 +20,10 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import nodeHttp from "node:http";
+import nodeHttps from "node:https";
+import nodeTls from "node:tls";
+import zlib from "node:zlib";
 
 export const TRIGGERS_VERSION = 1;
 export const LEDGER_LIMIT = 500;
@@ -35,6 +39,11 @@ export const MIN_COMMAND_INTERVAL_SECONDS = 15;
 export const COMMAND_TIMEOUT_MS = 30_000;
 export const DEFAULT_SETTLE_MS = 800;
 export const ERROR_STREAK_LIMIT = 5;
+export const MIN_SCHEDULE_INTERVAL_MINUTES = 5;
+export const MAX_SCHEDULE_INTERVAL_MINUTES = 10_080;
+export const ONE_SHOT_SCHEDULE_GRACE_MS = 24 * 3600 * 1000;
+export const RATE_LIMIT_BACKOFF_MS = 3600 * 1000;
+export const MISSED_POLICIES = ["skip", "fire-once"];
 export const HTTP_EXTRACTS = ["text", "json", "rss", "regex"];
 export const HTTP_CONDITIONS = ["changed", "new-items", "contains", "regex", "lt", "lte", "gt", "gte", "eq"];
 export const HTTP_METHODS = ["GET", "POST"];
@@ -52,6 +61,8 @@ const PAYLOAD_BUDGET = 8000;
 const SUMMARY_BUDGET = 160;
 const COMMAND_OUTPUT_LIMIT = 256 * 1024;
 const SCHEDULE_HOP_MS = 30 * 60 * 1000;
+const SCHEDULE_LATE_GRACE_MS = 90_000;
+const MISSED_SCAN_LIMIT = 10_000;
 const FS_RETRY_MS = 30_000;
 const TOPIC_NAME = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$/;
 const TOPIC_PATTERN = /^(?:\*|[A-Za-z0-9][A-Za-z0-9._:-]{0,119}(?:\.\*)?)$/;
@@ -208,6 +219,34 @@ export function nextCronTime(cron, after) {
     }
   }
   return undefined;
+}
+
+// ── Schedule shape ───────────────────────────────────────────────────────────
+
+/** A recurring wake (`cron` or `everyMinutes`) rather than a one-shot reminder (`at`). */
+export const recurringSchedule = (source) => source?.type === "schedule" && Boolean(source.cron || source.everyMinutes);
+
+/** The missed-wake policy a trigger runs under, whether or not it was written down explicitly. */
+export function effectiveMissedPolicy(trigger) {
+  return trigger.missedPolicy ?? (recurringSchedule(trigger.source) ? "skip" : "fire-once");
+}
+
+/** Whether a wake is skipped while its target is already working or blocked. */
+export function effectiveSkipIfBusy(trigger) {
+  return trigger.skipIfBusy ?? recurringSchedule(trigger.source) === true;
+}
+
+/** A compact English description of a schedule, for probes and agent-facing answers. */
+export function describeSchedule(source) {
+  if (source?.type !== "schedule") return "not a schedule";
+  if (source.everyMinutes) {
+    const minutes = source.everyMinutes;
+    if (minutes % 1440 === 0) return `every ${minutes / 1440} day${minutes === 1440 ? "" : "s"}`;
+    if (minutes % 60 === 0) return `every ${minutes / 60} hour${minutes === 60 ? "" : "s"}`;
+    return `every ${minutes} minutes`;
+  }
+  if (source.cron) return `cron "${source.cron}" (local time)`;
+  return `once at ${source.at}`;
 }
 
 // ── Matching ─────────────────────────────────────────────────────────────────
@@ -588,6 +627,7 @@ export function renderEnvelope(trigger, event) {
     `at="${event.at}"`,
     summary ? `summary="${xml(summary)}"` : "",
     event.count > 1 ? `count="${event.count}"` : "",
+    event.missed ? 'missed="true"' : "",
     event.test ? 'test="true"' : "",
   ].filter(Boolean);
   return `<pipi-event ${attrs.join(" ")}>\n${sanitizeEventText(renderPrompt(trigger.prompt, trigger, event))}\n</pipi-event>`;
@@ -619,7 +659,7 @@ const stringList = (value, what) => {
   return list.length ? list : undefined;
 };
 
-function normalizeSource(input, previous) {
+function normalizeSource(input, previous, { minScheduleIntervalMinutes = MIN_SCHEDULE_INTERVAL_MINUTES } = {}) {
   if (!isObject(input)) throw new Error("source is required");
   const type = input.type;
   if (!SOURCE_TYPES.includes(type)) throw new Error(`source.type must be one of ${SOURCE_TYPES.join(", ")}`);
@@ -734,15 +774,24 @@ function normalizeSource(input, previous) {
         ...(cwd ? { cwd: path.resolve(expandHome(cwd)) } : {}),
         intervalSeconds: wholeNumber(input.intervalSeconds, "source.intervalSeconds", MIN_COMMAND_INTERVAL_SECONDS, 86_400, 60),
         mode,
+        ...(input.includeStderr === true ? { includeStderr: true } : {}),
       };
     }
     case "schedule": {
       const cron = optionalText(input.cron, "source.cron", 120);
       const at = optionalText(input.at, "source.at", 64);
-      if (Boolean(cron) === Boolean(at)) throw new Error("a schedule needs either source.cron or source.at");
+      const every = input.everyMinutes === undefined || input.everyMinutes === null || input.everyMinutes === "" ? undefined : Number(input.everyMinutes);
+      const kinds = [cron !== undefined, every !== undefined, at !== undefined].filter(Boolean).length;
+      if (kinds !== 1) throw new Error("a schedule needs either source.cron, source.everyMinutes or source.at (exactly one)");
       if (cron) {
         parseCron(cron);
         return { type, cron: cron.split(/\s+/).join(" ") };
+      }
+      if (every !== undefined) {
+        if (!Number.isInteger(every) || every < minScheduleIntervalMinutes || every > MAX_SCHEDULE_INTERVAL_MINUTES) {
+          throw new Error(`source.everyMinutes must be an integer from ${minScheduleIntervalMinutes} to ${MAX_SCHEDULE_INTERVAL_MINUTES} minutes`);
+        }
+        return { type, everyMinutes: every };
       }
       const when = Date.parse(at);
       if (!Number.isFinite(when)) throw new Error("source.at must be an ISO date and time");
@@ -850,15 +899,24 @@ const guardInput = (input) => {
  * the input is a patch: fields left out keep their value, a webhook keeps its
  * secret, and the runtime state stays unless the source itself changed.
  */
-export function normalizeTrigger(input, previous, at = Date.now()) {
+export function normalizeTrigger(input, previous, at = Date.now(), scheduleLimits = {}) {
   if (!isObject(input)) throw new Error("a trigger is an object");
-  const sourceInput =
+  let sourceInput =
     input.source === undefined
       ? previous?.source
       : previous && isObject(input.source) && (input.source.type ?? previous.source.type) === previous.source.type
         ? { ...previous.source, ...input.source }
         : input.source;
-  const source = normalizeSource(sourceInput, previous?.source);
+  // cron, everyMinutes and at are mutually exclusive: naming one in a schedule patch retires the others.
+  if (previous?.source.type === "schedule" && isObject(input.source) && (input.source.type ?? "schedule") === "schedule" && isObject(sourceInput)) {
+    const keys = ["cron", "everyMinutes", "at"];
+    const named = keys.filter((key) => input.source[key] !== undefined && input.source[key] !== null && input.source[key] !== "");
+    if (named.length) {
+      sourceInput = { ...sourceInput };
+      for (const key of keys) if (!named.includes(key)) delete sourceInput[key];
+    }
+  }
+  const source = normalizeSource(sourceInput, previous?.source, scheduleLimits);
   const targetInput =
     input.target === undefined
       ? previous?.target
@@ -870,7 +928,12 @@ export function normalizeTrigger(input, previous, at = Date.now()) {
   const guard = normalizeGuard(guardInput(input), source.type, previous?.source.type === source.type ? previous.guard : undefined);
   const prompt = input.prompt === undefined ? (previous?.prompt ?? "") : String(input.prompt ?? "");
   if (prompt.length > 20_000) throw new Error("prompt is too long");
+  const missedPolicy = input.missedPolicy === undefined ? previous?.missedPolicy : input.missedPolicy;
+  if (missedPolicy !== undefined && !MISSED_POLICIES.includes(missedPolicy)) throw new Error(`missedPolicy must be one of ${MISSED_POLICIES.join(", ")}`);
+  const skipIfBusy = input.skipIfBusy === undefined ? previous?.skipIfBusy : input.skipIfBusy;
+  if (skipIfBusy !== undefined && typeof skipIfBusy !== "boolean") throw new Error("skipIfBusy must be a boolean");
   const sourceChanged = !previous || stableJson({ ...previous.source, secret: undefined }) !== stableJson({ ...source, secret: undefined });
+  const once = source.type === "schedule" && source.at ? true : input.once === undefined ? previous?.once === true : input.once === true;
   const trigger = {
     id: previous?.id ?? randomId("trg_", 5),
     name: input.name === undefined && previous ? previous.name : clip(text(input.name, "name", 200), 80),
@@ -880,12 +943,14 @@ export function normalizeTrigger(input, previous, at = Date.now()) {
     guard,
     target,
     prompt,
-    ...((input.once === undefined ? previous?.once === true : input.once === true) ? { once: true } : {}),
+    ...(once ? { once: true } : {}),
+    ...(missedPolicy ? { missedPolicy } : {}),
+    ...(skipIfBusy !== undefined ? { skipIfBusy } : {}),
     createdAt: previous?.createdAt ?? at,
     updatedAt: at,
     createdBy: previous?.createdBy ?? (typeof input.createdBy === "string" ? input.createdBy : "user"),
     ceiling: lowerMode(previous?.ceiling, RUNTIME_MODES.includes(input.ceiling) ? input.ceiling : undefined) ?? "full-access",
-    state: sourceChanged ? { fireCount: previous?.state?.fireCount ?? 0, lastFiredAt: previous?.state?.lastFiredAt } : { ...previous.state },
+    state: sourceChanged || input.resetState === true ? { fireCount: previous?.state?.fireCount ?? 0, lastFiredAt: previous?.state?.lastFiredAt } : { ...previous.state },
   };
   const spentSchedule = source.type === "schedule" && source.at && trigger.state.completedAt && !sourceChanged;
   // Re-enabling by hand clears a breaker trip and re-arms a finished watch; a fired one-shot time needs a new time.
@@ -907,11 +972,308 @@ function lowerMode(a, b) {
 
 const secretHint = (secret) => `${secret.slice(0, 10)}…${secret.slice(-4)}`;
 
+// ── Proxied HTTP transport ──────────────────────────────────────────────────
+// Node's own proxy-aware fetch is opt-in at process startup (`NODE_USE_ENV_PROXY`),
+// while a daemon usually starts from a GUI shell. This small transport covers the
+// common HTTP/HTTPS proxy case itself; SOCKS entries are ignored rather than half-used.
+
+const envValue = (env, name) => env?.[name] ?? env?.[name.toUpperCase()];
+const stripIpv6Brackets = (host) => host.replace(/^\[(.*)\]$/, "$1");
+const hostForAuthority = (host) => (host.includes(":") ? `[${host}]` : host);
+
+function ipv4InCidr(host, cidr) {
+  const [base, bitsText] = cidr.split("/");
+  const bits = Number(bitsText);
+  if (!Number.isInteger(bits) || bits < 0 || bits > 32) return false;
+  const parse = (value) => {
+    const parts = value.split(".").map(Number);
+    return parts.length === 4 && parts.every((part) => Number.isInteger(part) && part >= 0 && part <= 255)
+      ? parts.reduce((acc, part) => ((acc << 8) | part) >>> 0, 0)
+      : undefined;
+  };
+  const ip = parse(host);
+  const network = parse(base);
+  if (ip === undefined || network === undefined) return false;
+  const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0;
+  return (ip & mask) === (network & mask);
+}
+
+function bypassesProxy(target, noProxy) {
+  if (!noProxy) return false;
+  const host = stripIpv6Brackets(target.hostname).toLowerCase();
+  const port = target.port || (target.protocol === "https:" ? "443" : "80");
+  for (const piece of String(noProxy).split(/[\s,]+/)) {
+    let entry = piece.trim().toLowerCase();
+    if (!entry) continue;
+    if (entry === "*") return true;
+    let entryPort;
+    const portMatch = /^(.*):(\d+)$/.exec(entry);
+    if (portMatch && !entry.startsWith("[")) {
+      entry = portMatch[1];
+      entryPort = portMatch[2];
+    } else if (/^\[(.+)\]:(\d+)$/.test(entry)) {
+      const match = /^\[(.+)\]:(\d+)$/.exec(entry);
+      entry = match[1];
+      entryPort = match[2];
+    }
+    if (entryPort && entryPort !== port) continue;
+    entry = entry.replace(/^\*\./, ".").replace(/^\[/, "").replace(/\]$/, "");
+    if (entry.includes("/") && ipv4InCidr(host, entry)) return true;
+    if (entry.startsWith(".")) {
+      const suffix = entry.slice(1);
+      if (host === suffix || host.endsWith(entry)) return true;
+    } else if (host === entry || host.endsWith(`.${entry}`)) return true;
+  }
+  return false;
+}
+
+function proxyForUrl(target, env) {
+  if (bypassesProxy(target, envValue(env, "no_proxy"))) return undefined;
+  const httpProxy = envValue(env, "http_proxy");
+  const raw =
+    target.protocol === "https:"
+      ? envValue(env, "https_proxy") || httpProxy || envValue(env, "all_proxy")
+      : httpProxy || envValue(env, "all_proxy");
+  if (!raw) return undefined;
+  try {
+    const proxy = new URL(raw);
+    return proxy.protocol === "http:" || proxy.protocol === "https:" ? proxy : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+const flattenHeaders = (headers) => {
+  const out = {};
+  if (!headers) return out;
+  if (Array.isArray(headers)) {
+    for (const [name, value] of headers) out[String(name).toLowerCase()] = String(value);
+  } else if (typeof headers.forEach === "function") {
+    headers.forEach((value, name) => (out[String(name).toLowerCase()] = String(value)));
+  } else {
+    for (const [name, value] of Object.entries(headers)) out[String(name).toLowerCase()] = String(value);
+  }
+  return out;
+};
+
+const decodeBody = (buffer, encoding) => {
+  try {
+    if (encoding === "gzip" || encoding === "x-gzip") return zlib.gunzipSync(buffer);
+    if (encoding === "br") return zlib.brotliDecompressSync(buffer);
+    if (encoding === "deflate") return zlib.inflateSync(buffer);
+  } catch {}
+  return buffer;
+};
+
+const bufferedResponse = (status, headers, body) => {
+  const decoded = decodeBody(body, String(headers["content-encoding"] ?? "").toLowerCase());
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (name) => headers[String(name).toLowerCase()] ?? null },
+    body: { cancel: async () => {} },
+    text: async () => decoded.toString("utf8"),
+  };
+};
+
+function sendSimpleRequest(request, body, signal, redirectsLeft, follow) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => signal?.removeEventListener?.("abort", onAbort);
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      fn(value);
+    };
+    const onAbort = () => {
+      const error = new Error("the request was aborted");
+      error.name = "AbortError";
+      request.destroy(error);
+      finish(reject, error);
+    };
+    if (signal?.aborted) return onAbort();
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+    request.once("error", (error) => finish(reject, error));
+    request.once("response", (response) => {
+      const status = response.statusCode ?? 0;
+      const location = response.headers.location;
+      if (location && redirectsLeft > 0 && [301, 302, 303, 307, 308].includes(status)) {
+        response.resume();
+        try {
+          finish(resolve, follow(new URL(location, request._pipiUrl), redirectsLeft - 1));
+        } catch (error) {
+          finish(reject, error);
+        }
+        return;
+      }
+      const chunks = [];
+      let size = 0;
+      let overflowed = false;
+      response.on("data", (chunk) => {
+        if (size < HTTP_BODY_LIMIT + 65_536) {
+          chunks.push(chunk);
+          size += chunk.length;
+        }
+        if (!overflowed && size >= HTTP_BODY_LIMIT + 65_536) {
+          overflowed = true;
+          response.destroy();
+          finish(resolve, bufferedResponse(status, response.headers, Buffer.concat(chunks).subarray(0, HTTP_BODY_LIMIT + 65_536)));
+        }
+      });
+      response.once("end", () => finish(resolve, bufferedResponse(status, response.headers, Buffer.concat(chunks))));
+      response.once("error", (error) => finish(reject, error));
+    });
+    request.end(body);
+  });
+}
+
+
+function curlProxiedRequest(target, init, proxy) {
+  return new Promise((resolve, reject) => {
+    const id = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const bodyFile = path.join(os.tmpdir(), `pipi-curl-${id}.body`);
+    const headerFile = path.join(os.tmpdir(), `pipi-curl-${id}.headers`);
+    const args = ["-sS", "--compressed", "-L", "--max-redirs", "5", "--proxy", proxy.href, "-D", headerFile, "-o", bodyFile, "-w", "%{http_code}", "-X", String(init.method ?? "GET").toUpperCase()];
+    for (const [name, value] of Object.entries(flattenHeaders(init.headers))) args.push("-H", `${name}: ${value}`);
+    if (init.body !== undefined) args.push("--data-binary", String(init.body));
+    args.push(target.href);
+    const child = spawn("curl", args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    let statusText = "", errText = "";
+    const onAbort = () => child.kill("SIGKILL");
+    if (init.signal?.aborted) onAbort(); else init.signal?.addEventListener?.("abort", onAbort, { once: true });
+    child.stdout.on("data", c => statusText += c);
+    child.stderr.on("data", c => errText += c);
+    child.once("error", reject);
+    child.once("close", async (code) => {
+      init.signal?.removeEventListener?.("abort", onAbort);
+      try {
+        if (init.signal?.aborted) throw Object.assign(new Error("the request was aborted"), { name: "AbortError" });
+        if (code !== 0) throw new Error(errText.trim() || `curl exited ${code}`);
+        const rawHeaders = await fsp.readFile(headerFile, "utf8").catch(() => "");
+        const last = rawHeaders.trim().split(/\r?\n\r?\n/).filter(Boolean).at(-1) ?? "";
+        const headers = {};
+        for (const line of last.split(/\r?\n/).slice(1)) {
+          const at = line.indexOf(":"); if (at > 0) headers[line.slice(0, at).trim().toLowerCase()] = line.slice(at + 1).trim();
+        }
+        const body = await fsp.readFile(bodyFile).catch(() => Buffer.alloc(0));
+        resolve(bufferedResponse(Number(statusText) || 0, headers, body));
+      } catch (error) { reject(error); }
+      finally { fs.rmSync(bodyFile, { force: true }); fs.rmSync(headerFile, { force: true }); }
+    });
+  });
+}
+
+function proxiedRequestOnce(target, init, proxy, redirectsLeft, follow) {
+  return curlProxiedRequest(target, init, proxy);
+  const method = String(init.method ?? "GET").toUpperCase();
+  const body = init.body === undefined ? undefined : String(init.body);
+  const headers = flattenHeaders(init.headers);
+  const signal = init.signal;
+  const proxyHost = stripIpv6Brackets(proxy.hostname);
+  const proxyPort = proxy.port || (proxy.protocol === "https:" ? 443 : 80);
+  const auth = proxy.username || proxy.password ? { "proxy-authorization": `Basic ${Buffer.from(`${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`).toString("base64")}` } : {};
+  const proxyModule = proxy.protocol === "https:" ? nodeHttps : nodeHttp;
+
+  if (target.protocol === "http:") {
+    const request = proxyModule.request({
+      protocol: proxy.protocol,
+      hostname: proxyHost,
+      port: proxyPort,
+      method,
+      path: target.href,
+      agent: false,
+      headers: { host: target.host, ...headers, ...auth },
+    });
+    request._pipiUrl = target;
+    return sendSimpleRequest(request, body, signal, redirectsLeft, follow);
+  }
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let tunnelSocket;
+    let innerRequest;
+    const cleanup = () => signal?.removeEventListener?.("abort", onAbort);
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      fn(value);
+    };
+    const onAbort = () => {
+      const error = new Error("the request was aborted");
+      error.name = "AbortError";
+      connectRequest.destroy(error);
+      tunnelSocket?.destroy();
+      innerRequest?.destroy(error);
+      finish(reject, error);
+    };
+    if (signal?.aborted) return onAbort();
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+    const targetPort = target.port || 443;
+    const authority = `${hostForAuthority(stripIpv6Brackets(target.hostname))}:${targetPort}`;
+    const connectRequest = proxyModule.request({
+      protocol: proxy.protocol,
+      hostname: proxyHost,
+      port: proxyPort,
+      method: "CONNECT",
+      path: authority,
+      agent: false,
+      headers: { host: authority, ...auth },
+    });
+    connectRequest.once("error", (error) => finish(reject, error));
+    connectRequest.once("connect", (connectResponse, socket) => {
+      tunnelSocket = socket;
+      if ((connectResponse.statusCode ?? 0) !== 200) {
+        socket.destroy();
+        finish(reject, new Error(`the proxy answered CONNECT with HTTP ${connectResponse.statusCode ?? 0}`));
+        return;
+      }
+      const secure = nodeTls.connect({ socket, servername: stripIpv6Brackets(target.hostname) });
+      tunnelSocket = secure;
+      secure.once("error", (error) => finish(reject, error));
+      secure.once("secureConnect", () => {
+        innerRequest = nodeHttps.request({
+          protocol: "https:",
+          hostname: stripIpv6Brackets(target.hostname),
+          port: targetPort,
+          method,
+          path: `${target.pathname}${target.search}`,
+          agent: false,
+          createConnection: () => secure,
+          headers: { host: target.host, ...headers },
+        });
+        innerRequest._pipiUrl = target;
+        sendSimpleRequest(innerRequest, body, signal, redirectsLeft, follow).then(
+          (response) => finish(resolve, response),
+          (error) => finish(reject, error),
+        );
+      });
+    });
+    connectRequest.end();
+  });
+}
+
+function proxiedFetch(env) {
+  const followOnce = (target, init, redirectsLeft) => {
+    const proxy = proxyForUrl(target, env);
+    if (!proxy) return globalThis.fetch(target, init);
+    return proxiedRequestOnce(target, init, proxy, redirectsLeft, (nextTarget, left) => {
+      const statusRedirect = [301, 302, 303].includes(init._pipiStatus) ? init : init;
+      void statusRedirect;
+      return followOnce(nextTarget, init, left);
+    });
+  };
+  return (input, init = {}) => followOnce(new URL(input), { ...init }, 5);
+}
+
 // ── Command runner ───────────────────────────────────────────────────────────
+
 
 function defaultRunCommand(command, { cwd, timeoutMs, env }) {
   return new Promise((resolve) => {
     let stdout = "";
+    let stderr = "";
     let done = false;
     let timedOut = false;
     let child;
@@ -937,20 +1299,23 @@ function defaultRunCommand(command, { cwd, timeoutMs, env }) {
         shell: true,
         cwd,
         env,
-        stdio: ["ignore", "pipe", "ignore"],
+        stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
         detached: process.platform !== "win32",
       });
     } catch (error) {
-      finish({ stdout: "", code: -1, error: error.message });
+      finish({ stdout: "", stderr: "", code: -1, error: error.message });
       return;
     }
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => {
       if (stdout.length < COMMAND_OUTPUT_LIMIT) stdout += chunk;
     });
-    child.on("error", (error) => finish({ stdout: "", code: -1, error: error.message }));
-    child.on("close", (code) => finish({ stdout: stdout.slice(0, COMMAND_OUTPUT_LIMIT), code: code ?? -1, timedOut }));
+    child.stderr.on("data", (chunk) => {
+      if (stderr.length < COMMAND_OUTPUT_LIMIT) stderr += chunk;
+    });
+    child.on("error", (error) => finish({ stdout: "", stderr: "", code: -1, error: error.message }));
+    child.on("close", (code) => finish({ stdout: stdout.slice(0, COMMAND_OUTPUT_LIMIT), stderr: stderr.slice(0, COMMAND_OUTPUT_LIMIT), code: code ?? -1, timedOut }));
   });
 }
 
@@ -987,7 +1352,9 @@ export function createTriggerEngine(options) {
   const deliver = options.deliver;
   const onChange = options.onChange ?? (() => {});
   const minInterval = options.minIntervalSeconds ?? MIN_COMMAND_INTERVAL_SECONDS;
-  const fetchImpl = options.fetch ?? ((...args) => globalThis.fetch(...args));
+  const fetchImpl = options.fetch ?? ((...args) => proxiedFetch(commandEnv())(...args));
+  const scheduleLimits = { minScheduleIntervalMinutes: options.minScheduleIntervalMinutes ?? MIN_SCHEDULE_INTERVAL_MINUTES };
+  const isTargetBusy = options.isTargetBusy;
 
   let state = { version: TRIGGERS_VERSION, pausedAll: false, triggers: [] };
   let ledger = [];
@@ -1116,7 +1483,11 @@ export function createTriggerEngine(options) {
       ...(last ? { lastEvent: { at: last.at, outcome: last.outcome, reason: last.reason, summary: last.summary, targetSessionId: last.targetSessionId, ...(last.noop ? { noop: true } : {}) } } : {}),
       ...(runtimeState?.sourceError ? { sourceError: runtimeState.sourceError } : {}),
       ...(runtimeState?.disabledReason ? { disabledReason: runtimeState.disabledReason } : {}),
-      ...(source.type === "schedule" && trigger.enabled && !state.pausedAll ? { nextAt: nextScheduleTime(trigger) } : {}),
+      skipIfBusy: effectiveSkipIfBusy(trigger),
+      ...(source.type === "schedule" ? { missedPolicy: effectiveMissedPolicy(trigger) } : {}),
+      ...(runtimeState?.backoffUntil ? { backoffUntil: runtimeState.backoffUntil } : {}),
+      ...(runtimeState?.expiredAt ? { expiredAt: runtimeState.expiredAt } : {}),
+      ...(source.type === "schedule" && trigger.enabled ? { nextAt: nextScheduleTime(trigger) } : {}),
     };
   }
 
@@ -1301,8 +1672,10 @@ export function createTriggerEngine(options) {
     const source = trigger.source;
     const result = await runCommand(source.command, { cwd: source.cwd, timeoutMs: options.commandTimeoutMs ?? COMMAND_TIMEOUT_MS, env: commandEnv() });
     if (result.error || result.timedOut) throw new Error(result.timedOut ? "the command timed out" : `the command could not run: ${result.error}`);
-    const output = normalizeOutput(result.stdout);
-    return { output, hash: sha256(output), code: result.code };
+    const stdout = normalizeOutput(result.stdout);
+    const stderr = normalizeOutput(result.stderr);
+    const output = source.includeStderr ? [stdout, stderr].filter(Boolean).join("\n") : stdout;
+    return { output, stdout, stderr, hash: sha256(output), code: result.code };
   }
 
   async function pollCommand(trigger, rt, closed = () => false) {
@@ -1316,7 +1689,7 @@ export function createTriggerEngine(options) {
     }
     if (closed()) return;
     sourceRecovered(trigger, rt);
-    const { output, hash, code } = reading;
+    const { output, stdout, stderr, hash, code } = reading;
     const previous = trigger.state.command;
     if (!previous || previous.hash !== hash || previous.code !== code) {
       trigger.state.command = { hash, code, value: clip(output, SNAPSHOT_BUDGET) };
@@ -1328,11 +1701,12 @@ export function createTriggerEngine(options) {
     else topic = previous && previous.hash !== hash ? "command.changed" : undefined;
     if (!topic) return;
     const firstLine = output.split("\n").find((line) => line.trim());
+    const stderrLine = stderr.split("\n").find((line) => line.trim());
     await ingest(trigger, {
       topic,
-      summary: topic === "command.failed" ? `Command exited ${code}${firstLine ? `: ${firstLine}` : ""}` : firstLine || "Command output changed (now empty)",
+      summary: topic === "command.failed" ? `Command exited ${code}${firstLine ? `: ${firstLine}` : ""}${stderrLine ? ` (stderr: ${clip(stderrLine, 100)})` : ""}` : firstLine || "Command output changed (now empty)",
       text: output,
-      payload: { command: source.command, exitCode: code },
+      payload: { command: source.command, exitCode: code, stdout: clip(stdout, PAYLOAD_BUDGET), ...(stderr ? { stderr: clip(stderr, PAYLOAD_BUDGET) } : {}) },
     });
   }
 
@@ -1377,8 +1751,21 @@ export function createTriggerEngine(options) {
       const current = extractWatched(source, { body, contentType: response.headers.get("content-type") ?? "" });
       return { status: response.status, current, etag: response.headers.get("etag") ?? undefined, lastModified: response.headers.get("last-modified") ?? undefined };
     } catch (error) {
-      if (controller.signal.aborted) throw new Error("the request timed out");
-      throw error instanceof Error && /^the /.test(error.message) ? error : new Error(`the request failed: ${error?.cause?.code ?? error?.message ?? error}`);
+      const timeoutMs = options.httpTimeoutMs ?? HTTP_TIMEOUT_MS;
+      if (controller.signal.aborted) throw new Error(`the request timed out after ${timeoutMs}ms`);
+      if (error instanceof Error && /^the /.test(error.message)) throw error;
+      const causes = [];
+      const visit = (cause, depth = 0) => {
+        if (!cause || depth > 3) return;
+        const code = typeof cause.code === "string" ? cause.code : undefined;
+        const message = typeof cause.message === "string" && cause.message ? cause.message : undefined;
+        if (code || message) causes.push([code, message].filter(Boolean).join(": "));
+        for (const nested of cause.errors ?? []) visit(nested, depth + 1);
+        visit(cause.cause, depth + 1);
+      };
+      visit(error?.cause);
+      const detail = [...new Set(causes)].filter(Boolean).join("; ");
+      throw new Error(`the request failed: ${error?.message ?? error}${detail ? ` (${detail})` : ""}`);
     } finally {
       clearTimeout(timer);
     }
@@ -1472,7 +1859,7 @@ export function createTriggerEngine(options) {
         }
         rt.checkedAt = now();
         onChange();
-        return { ...base, ok: true, exitCode: reading.code, currentValue: clip(reading.output, VALUE_BUDGET), watchMode: source.mode, intervalSeconds: source.intervalSeconds };
+        return { ...base, ok: true, exitCode: reading.code, currentValue: clip(reading.output, VALUE_BUDGET), watchMode: source.mode, intervalSeconds: source.intervalSeconds, ...(reading.stderr ? { stderr: clip(reading.stderr, VALUE_BUDGET) } : {}), ...(!reading.stdout && reading.stderr && !source.includeStderr ? { warning: "stdout is empty while stderr produced output — set includeStderr: true or append 2>&1", hint: "set includeStderr: true or append 2>&1" } : {}) };
       }
       case "fs": {
         let stat;
@@ -1492,7 +1879,14 @@ export function createTriggerEngine(options) {
         return { ...base, ok: true, ...(options.webhookUrls?.(trigger) ?? {}) };
       case "schedule": {
         const due = nextScheduleTime(trigger);
-        return { ...base, ok: due !== undefined, ...(due !== undefined ? { nextAt: new Date(due).toISOString() } : { error: "this schedule has no time left to run" }) };
+        return {
+          ...base,
+          ok: due !== undefined,
+          schedule: describeSchedule(source),
+          missedPolicy: effectiveMissedPolicy(trigger),
+          skipIfBusy: effectiveSkipIfBusy(trigger),
+          ...(due !== undefined ? { nextAt: new Date(due).toISOString(), nextAtMs: due } : { error: "this schedule has no time left to run" }),
+        };
       }
       case "topic":
         return { ...base, ok: true, topic: source.topic };
@@ -1501,61 +1895,265 @@ export function createTriggerEngine(options) {
     }
   }
 
+  const timeValue = (value) => (Number.isFinite(value) ? value : undefined);
+
+  /** The next occurrence strictly after `after`, keeping an `everyMinutes` cadence anchored across restarts. */
+  function nextRecurringAfter(trigger, after, anchor) {
+    const source = trigger.source;
+    if (source.cron) {
+      try {
+        return nextCronTime(parseCron(source.cron), after);
+      } catch {
+        return undefined;
+      }
+    }
+    const minutes = Number(source.everyMinutes);
+    if (!Number.isInteger(minutes) || minutes < 1) return undefined;
+    const interval = minutes * 60_000;
+    const base = timeValue(anchor);
+    if (base === undefined) return after + interval;
+    if (base > after) return base;
+    return base + (Math.floor((after - base) / interval) + 1) * interval;
+  }
+
+  const scheduleAnchor = (trigger) => timeValue(trigger.state.nextScheduledAt) ?? timeValue(trigger.state.lastScheduledFor);
+  const nextRecurringTime = (trigger, after = now()) => nextRecurringAfter(trigger, after, scheduleAnchor(trigger));
+
+  /** The next fire a snapshot may promise: strictly in the future for recurring schedules, within grace for a one-shot. */
   function nextScheduleTime(trigger) {
     const source = trigger.source;
-    if (source.at) return trigger.state.completedAt ? undefined : Date.parse(source.at);
-    try {
-      return nextCronTime(parseCron(source.cron), now());
-    } catch {
-      return undefined;
+    if (source.at) {
+      if (trigger.state.completedAt || trigger.state.expiredAt) return undefined;
+      const due = Date.parse(source.at);
+      if (!Number.isFinite(due) || now() - due > ONE_SHOT_SCHEDULE_GRACE_MS) return undefined;
+      return due;
     }
+    return nextRecurringTime(trigger);
+  }
+
+  function noteNextScheduled(trigger, due) {
+    if (due === undefined) {
+      if (trigger.state.nextScheduledAt === undefined) return;
+      delete trigger.state.nextScheduledAt;
+    } else {
+      if (trigger.state.nextScheduledAt === due) return;
+      trigger.state.nextScheduledAt = due;
+    }
+    save();
+  }
+
+  /** Every occurrence from the first missed one through `at` (exact for everyMinutes, capped only for pathological cron gaps). */
+  function missedOccurrences(trigger, firstDue, at) {
+    const source = trigger.source;
+    if (source.everyMinutes) {
+      const interval = source.everyMinutes * 60_000;
+      const count = Math.max(1, Math.floor((at - firstDue) / interval) + 1);
+      return { count, last: firstDue + (count - 1) * interval, truncated: false };
+    }
+    let count = 0;
+    let last;
+    let cursor = firstDue;
+    while (cursor !== undefined && cursor <= at && count < MISSED_SCAN_LIMIT) {
+      count++;
+      last = cursor;
+      cursor = nextRecurringAfter(trigger, cursor, cursor);
+    }
+    return { count, last: last ?? firstDue, truncated: cursor !== undefined && cursor <= at };
+  }
+
+  /** The default for a recurring wake: say that sleep or a restart was missed, once, and never replay a pile of stale turns. */
+  function skipMissedWakes(trigger, firstDue) {
+    const at = now();
+    const missed = missedOccurrences(trigger, firstDue, at);
+    const next = nextRecurringAfter(trigger, at, missed.last);
+    trigger.state.lastScheduledFor = missed.last;
+    noteNextScheduled(trigger, next);
+    save();
+    const countText = `${missed.count}${missed.truncated ? "+" : ""}`;
+    record(
+      trigger,
+      makeEvent(trigger, {
+        topic: "schedule.missed",
+        summary: `Missed ${countText} scheduled wake${missed.count === 1 && !missed.truncated ? "" : "s"}; skipping to the next one`,
+        payload: {
+          scheduledFor: new Date(firstDue).toISOString(),
+          lastMissedFor: new Date(missed.last).toISOString(),
+          missed: true,
+          missedCount: missed.count,
+          ...(missed.truncated ? { truncated: true } : {}),
+          ...(trigger.source.cron ? { cron: trigger.source.cron } : {}),
+          ...(trigger.source.everyMinutes ? { everyMinutes: trigger.source.everyMinutes } : {}),
+        },
+        missed: true,
+      }),
+      "skipped_missed",
+      `pipi was asleep or restarted for ${countText} scheduled wake${missed.count === 1 && !missed.truncated ? "" : "s"}`,
+    );
+    return next;
+  }
+
+  /** A one-shot whose grace period is over is expired, not a surprise reminder weeks later. */
+  function expireOneShot(trigger, due) {
+    if (trigger.state.expiredAt) return;
+    const at = now();
+    trigger.enabled = false;
+    trigger.state.completedAt = at;
+    trigger.state.expiredAt = at;
+    trigger.state.lastScheduledFor = due;
+    delete trigger.state.nextScheduledAt;
+    trigger.state.disabledReason = "one-shot reminder expired before it could fire";
+    save();
+    record(
+      trigger,
+      makeEvent(trigger, {
+        topic: "schedule.expired",
+        summary: `One-shot reminder expired (was due ${new Date(due).toISOString()})`,
+        payload: { scheduledFor: new Date(due).toISOString(), expired: true },
+      }),
+      "expired",
+      "the scheduled time passed more than 24 hours ago",
+    );
+    stopSource(trigger.id);
+  }
+
+  /** Moves a recurring schedule past the occurrence being handled, before any delivery is attempted. */
+  function advanceRecurring(trigger, due) {
+    const anchor = timeValue(trigger.state.nextScheduledAt) ?? due;
+    trigger.state.lastScheduledFor = due;
+    noteNextScheduled(trigger, nextRecurringAfter(trigger, now(), anchor));
+    save();
+    onChange();
+  }
+
+  /** A one-shot explicitly asked to skip misses is spent quietly once its moment is well past. */
+  function skipOneShot(trigger, due) {
+    const at = now();
+    trigger.enabled = false;
+    trigger.state.completedAt = at;
+    trigger.state.lastScheduledFor = due;
+    delete trigger.state.nextScheduledAt;
+    save();
+    record(
+      trigger,
+      makeEvent(trigger, {
+        topic: "schedule.missed",
+        summary: `One-shot reminder missed (was due ${new Date(due).toISOString()}); skipping`,
+        payload: { scheduledFor: new Date(due).toISOString(), missed: true },
+        missed: true,
+      }),
+      "skipped_missed",
+      "pipi was asleep or restarted when the reminder came due",
+    );
+    stopSource(trigger.id);
+  }
+
+  /** One scheduled wake, annotated honestly when it is the single late catch-up a policy allowed. */
+  async function fireScheduled(trigger, due, { missed = false } = {}) {
+    const source = trigger.source;
+    const recurring = recurringSchedule(source);
+    if (recurring) advanceRecurring(trigger, due);
+    else {
+      trigger.state.lastScheduledFor = due;
+      delete trigger.state.nextScheduledAt;
+      save();
+    }
+    const label = source.at ? "Scheduled time reached" : source.everyMinutes ? `Every ${source.everyMinutes} minutes` : `Schedule ${source.cron}`;
+    const firing = ingest(trigger, {
+      topic: source.at ? "schedule.at" : source.everyMinutes ? "schedule.every" : "schedule.cron",
+      summary: `${label}${missed ? " (missed/late)" : ""}`,
+      payload: {
+        scheduledFor: new Date(due).toISOString(),
+        ...(source.cron ? { cron: source.cron } : {}),
+        ...(source.everyMinutes ? { everyMinutes: source.everyMinutes } : {}),
+        ...(missed ? { missed: true } : {}),
+      },
+      dedupKey: `schedule:${due}`,
+      ...(missed ? { missed: true } : {}),
+    });
+    if (source.at) {
+      // A one-shot is spent whatever the guards decided.
+      trigger.state.completedAt = now();
+      trigger.enabled = false;
+      save();
+      stopSource(trigger.id);
+      onChange();
+    }
+    await firing;
   }
 
   function startSchedule(trigger, rt) {
     const source = trigger.source;
     let timer;
     let closed = false;
-    const arm = () => {
-      if (closed) return;
-      const due = nextScheduleTime(trigger);
-      if (due === undefined) return;
-      const hop = () => {
-        if (closed) return;
-        const wait = due - now();
-        if (wait > 0) {
-          timer = timers.setTimeout(hop, Math.min(wait, SCHEDULE_HOP_MS));
+    let running = false;
+    const arm = (delay) => {
+      if (!closed) timer = timers.setTimeout(tick, delay);
+    };
+    const tick = () => {
+      if (closed || running || state.pausedAll || !trigger.enabled || !state.triggers.includes(trigger)) return;
+      const at = now();
+      if (source.at) {
+        if (trigger.state.completedAt || trigger.state.expiredAt) return;
+        const due = Date.parse(source.at);
+        if (!Number.isFinite(due)) return;
+        if (at - due > ONE_SHOT_SCHEDULE_GRACE_MS) {
+          expireOneShot(trigger, due);
           return;
         }
+        if (at - due >= SCHEDULE_LATE_GRACE_MS && effectiveMissedPolicy(trigger) === "skip") {
+          skipOneShot(trigger, due);
+          return;
+        }
+        noteNextScheduled(trigger, due);
+        const wait = due - at;
+        if (wait > 0) {
+          arm(Math.min(wait, SCHEDULE_HOP_MS));
+          return;
+        }
+        running = true;
         track(
           (async () => {
-            const late = now() - due > 90_000;
-            const label = source.at ? "Scheduled time reached" : `Schedule ${source.cron}`;
-            const firing = ingest(trigger, {
-              topic: source.at ? "schedule.at" : "schedule.cron",
-              summary: `${label}${late ? ` (due ${new Date(due).toISOString()})` : ""}`,
-              payload: { scheduledFor: new Date(due).toISOString(), ...(source.cron ? { cron: source.cron } : {}) },
-              dedupKey: `schedule:${due}`,
-            });
-            if (source.at) {
-              // A one-shot is spent whatever the guards decided.
-              trigger.state.completedAt = now();
-              trigger.enabled = false;
-              save();
-              stopSource(trigger.id);
-              onChange();
-            }
-            await firing;
-          })(),
+            await fireScheduled(trigger, due, { missed: at - due > 1000 });
+          })().finally(() => {
+            running = false;
+          }),
         );
-        if (!source.at) arm();
-      };
-      hop();
+        return;
+      }
+
+      let due = timeValue(trigger.state.nextScheduledAt);
+      let missed = false;
+      if (due === undefined) {
+        due = nextRecurringTime(trigger, at);
+        if (due !== undefined) noteNextScheduled(trigger, due);
+      } else if (at - due >= SCHEDULE_LATE_GRACE_MS) {
+        if (effectiveMissedPolicy(trigger) === "skip") {
+          due = skipMissedWakes(trigger, due);
+        } else {
+          missed = true;
+        }
+      }
+      if (due === undefined) return;
+      const wait = due - now();
+      if (wait > 0) {
+        arm(Math.min(wait, SCHEDULE_HOP_MS));
+        return;
+      }
+      running = true;
+      track(
+        (async () => {
+          await fireScheduled(trigger, due, { missed });
+        })().finally(() => {
+          running = false;
+          if (!closed && !state.pausedAll && trigger.enabled && state.triggers.includes(trigger)) tick();
+        }),
+      );
     };
     rt.closers.push(() => {
       closed = true;
       timers.clearTimeout(timer);
     });
-    arm();
+    tick();
   }
 
   // ── Guard pipeline ─────────────────────────────────────────────────────────
@@ -1576,6 +2174,7 @@ export function createTriggerEngine(options) {
       attach: [...new Set((raw.attach ?? []).filter((file) => typeof file === "string" && file))],
       dedupKey: typeof raw.dedupKey === "string" && raw.dedupKey ? raw.dedupKey : undefined,
       count: 1,
+      ...(raw.missed ? { missed: true } : {}),
       ...(raw.test ? { test: true } : {}),
     };
   }
@@ -1593,6 +2192,7 @@ export function createTriggerEngine(options) {
       summary: event.summary,
       ...(targetSessionId ? { targetSessionId } : {}),
       ...(event.count > 1 ? { count: event.count } : {}),
+      ...(event.missed ? { missed: true } : {}),
       ...(event.test ? { test: true } : {}),
     };
     appendLedger(entry);
@@ -1619,20 +2219,72 @@ export function createTriggerEngine(options) {
     };
   }
 
+  const targetGone = (error) => error?.code === "TARGET_GONE" || error?.targetGone === true;
+  const rateLimitWords = (message) => /rate.?limit|usage.?limit|429|quota/i.test(String(message ?? ""));
+  const resetTime = (value) => {
+    if (value === undefined || value === null || value === "") return undefined;
+    const numeric = Number(value);
+    const at = Number.isFinite(numeric) ? numeric : Date.parse(String(value));
+    return Number.isFinite(at) && at > now() ? at : undefined;
+  };
+
+  /** A target that is gone is permanent, not a streak: switch the automation off with a reason a person can act on. */
+  function disableForGoneTarget(trigger, reason) {
+    const readable = oneLine(reason) || "Target session no longer exists";
+    trigger.enabled = false;
+    trigger.state.disabledReason = readable;
+    delete trigger.state.backoffUntil;
+    save();
+    stopSource(trigger.id);
+    return readable;
+  }
+
+  /** `isTargetBusy` may answer boolean busy, or `{ busy, gone, reason }`; anything else means available. */
+  async function targetAvailability(trigger) {
+    if (!isTargetBusy) return {};
+    const verdict = await isTargetBusy(trigger);
+    if (isObject(verdict)) return { busy: verdict.busy === true, gone: verdict.gone === true, reason: typeof verdict.reason === "string" ? verdict.reason : undefined };
+    return { busy: verdict === true };
+  }
+
+  /** Time still silenced by a provider's own rate limit; an expired backoff clears itself on the first wake after it. */
+  function backoffRemaining(trigger) {
+    const until = timeValue(trigger.state.backoffUntil);
+    if (until === undefined) return 0;
+    if (until <= now()) {
+      delete trigger.state.backoffUntil;
+      save();
+      return 0;
+    }
+    return until - now();
+  }
+
   async function fire(trigger, event) {
     const rt = runtimeFor(trigger);
-    const firedAt = now();
-    if (!event.test) {
-      rt.fires.push(firedAt);
-      trigger.state.lastFiredAt = firedAt;
-    }
     let envelope;
     try {
+      if (!event.test) {
+        const availability = await targetAvailability(trigger);
+        if (availability.gone) {
+          const reason = disableForGoneTarget(trigger, availability.reason || "Target session no longer exists");
+          return record(trigger, event, "error", reason);
+        }
+        if (availability.busy && effectiveSkipIfBusy(trigger)) {
+          // A periodic wake is news only when someone can hear it; skipping is not failure and never trips the breaker.
+          return record(trigger, event, "skipped_busy", availability.reason || "target is busy");
+        }
+        const backingOff = backoffRemaining(trigger);
+        if (backingOff > 0) {
+          const until = new Date(now() + backingOff).toISOString();
+          return record(trigger, event, "rate_limited", `backing off after a provider rate limit until ${until}`);
+        }
+        rt.fires.push(now());
+        trigger.state.lastFiredAt = now();
+      }
       envelope = renderEnvelope(trigger, event);
       const result = await deliver(trigger, event, envelope);
       if (!event.test) {
         trigger.state.fireCount = (trigger.state.fireCount ?? 0) + 1;
-        trigger.state.errorStreak = 0;
         if (trigger.once && state.triggers.includes(trigger)) {
           // Watched until it happened: it has, so the watch is over.
           trigger.enabled = false;
@@ -1645,6 +2297,15 @@ export function createTriggerEngine(options) {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (!event.test) {
+        if (targetGone(error)) {
+          const reason = disableForGoneTarget(trigger, message || "Target session no longer exists");
+          return record(trigger, event, "error", reason);
+        }
+        if (error?.rateLimited === true || rateLimitWords(message)) {
+          trigger.state.backoffUntil = resetTime(error?.resetAt) ?? now() + RATE_LIMIT_BACKOFF_MS;
+          save();
+          return record(trigger, event, "error", message);
+        }
         trigger.state.errorStreak = (trigger.state.errorStreak ?? 0) + 1;
         if (trigger.state.errorStreak >= ERROR_STREAK_LIMIT && state.triggers.includes(trigger)) {
           // Circuit breaker: a target that keeps failing stops being fed.
@@ -1827,7 +2488,7 @@ export function createTriggerEngine(options) {
   // ── Management ─────────────────────────────────────────────────────────────
 
   function create(input) {
-    const trigger = normalizeTrigger(input, undefined, now());
+    const trigger = normalizeTrigger(input, undefined, now(), scheduleLimits);
     if (state.triggers.length >= 200) throw new Error("too many triggers");
     state.triggers.push(trigger);
     save();
@@ -1839,7 +2500,7 @@ export function createTriggerEngine(options) {
   function update(ref, patch) {
     const previous = find(ref);
     if (!previous) throw new Error("no such trigger");
-    const next = normalizeTrigger(patch, previous, now());
+    const next = normalizeTrigger(patch, previous, now(), scheduleLimits);
     state.triggers[state.triggers.indexOf(previous)] = next;
     save();
     startSource(next);
@@ -1878,6 +2539,52 @@ export function createTriggerEngine(options) {
     }
     save();
     onChange();
+  }
+
+  /**
+   * How a turn that one or more delivered events woke ended. A successful turn
+   * clears the trigger's failure streak; ordinary failures build it toward the
+   * same breaker as failed deliveries, while a provider rate limit silences the
+   * trigger until the provider's reset time (or one hour) instead of failing noisily
+   * on every schedule.
+   */
+  function reportTurnOutcome(eventIds, { failed = false, rateLimited = false, resetAt, reason } = {}) {
+    const ids = new Set((Array.isArray(eventIds) ? eventIds : []).filter((id) => typeof id === "string" && id));
+    if (!ids.size) return { triggers: 0 };
+    const affected = new Set();
+    for (const entry of ledger) {
+      if (!ids.has(entry.id) || entry.outcome !== "fired") continue;
+      const trigger = state.triggers.find((item) => item.id === entry.triggerId);
+      if (trigger) affected.add(trigger);
+    }
+    let changed = false;
+    for (const trigger of affected) {
+      if (!failed) {
+        if ((trigger.state.errorStreak ?? 0) !== 0 || trigger.state.backoffUntil !== undefined) {
+          trigger.state.errorStreak = 0;
+          delete trigger.state.backoffUntil;
+          changed = true;
+        }
+        continue;
+      }
+      if (rateLimited) {
+        trigger.state.backoffUntil = resetTime(resetAt) ?? now() + RATE_LIMIT_BACKOFF_MS;
+        changed = true;
+        continue;
+      }
+      trigger.state.errorStreak = (trigger.state.errorStreak ?? 0) + 1;
+      changed = true;
+      if (trigger.state.errorStreak >= ERROR_STREAK_LIMIT && state.triggers.includes(trigger)) {
+        trigger.enabled = false;
+        trigger.state.disabledReason = `turned off after ${ERROR_STREAK_LIMIT} failed runs: ${clip(oneLine(reason || "the woken turn failed"), 160)}`;
+        stopSource(trigger.id);
+      }
+    }
+    if (changed) {
+      save();
+      onChange();
+    }
+    return { triggers: affected.size, ...(rateLimited ? { rateLimited: true } : {}) };
   }
 
   /** An agent answered these events with `<pipi-noop/>`: delivered, and nothing in it for the person. */
@@ -1922,6 +2629,7 @@ export function createTriggerEngine(options) {
     test,
     probe,
     markNoop,
+    reportTurnOutcome,
     emitTopic,
     emitSession,
     handleWebhook,

@@ -27,8 +27,8 @@ export type TriggerSource =
   | { type: "fs"; path: string; recursive?: boolean; glob?: string[]; extensions?: string[]; events?: Array<"add" | "change">; settleMs?: number; attachFiles?: boolean }
   | { type: "webhook"; secret?: string; secretHint?: string; rotateSecret?: boolean }
   | { type: "topic"; topic: string }
-  | { type: "command"; command: string; cwd?: string; intervalSeconds?: number; mode?: CommandMode }
-  | { type: "schedule"; cron?: string; at?: string }
+  | { type: "command"; command: string; cwd?: string; intervalSeconds?: number; mode?: CommandMode; includeStderr?: boolean }
+  | { type: "schedule"; cron?: string; everyMinutes?: number; at?: string }
   | { type: "session"; events?: SessionEventKind[]; agentId?: string; cwd?: string; personaId?: string; parentId?: string };
 
 export type TriggerTarget =
@@ -50,7 +50,7 @@ export interface TriggerGuard {
   maxPerHour: number;
 }
 
-export type TriggerOutcome = "fired" | "filtered" | "deduped" | "rate_limited" | "paused" | "error";
+export type TriggerOutcome = "fired" | "filtered" | "deduped" | "rate_limited" | "paused" | "error" | "skipped_busy" | "skipped_missed" | "expired";
 
 /** One line of the daemon's event ledger: what came in and what the guards made of it. */
 export interface TriggerEvent {
@@ -65,6 +65,7 @@ export interface TriggerEvent {
   summary?: string;
   targetSessionId?: string;
   count?: number;
+  missed?: boolean;
   test?: boolean;
   /** The agent answered `<pipi-noop/>`: delivered, and nothing in it for the person. */
   noop?: boolean;
@@ -81,6 +82,10 @@ export interface Trigger {
   target: TriggerTarget;
   prompt: string;
   once?: boolean;
+  missedPolicy?: "skip" | "fire-once";
+  skipIfBusy?: boolean;
+  backoffUntil?: number;
+  expiredAt?: number;
   createdAt: number;
   updatedAt: number;
   createdBy: string;
@@ -117,6 +122,10 @@ export interface TriggerInput {
   target?: TriggerTarget;
   prompt?: string;
   once?: boolean;
+  missedPolicy?: "skip" | "fire-once";
+  skipIfBusy?: boolean;
+  /** Explicitly discard the stored baseline and rebuild it on the next read. */
+  resetState?: boolean;
 }
 
 export type TriggerTestMode = "baseline" | "dry-run" | "fire";
@@ -133,6 +142,14 @@ export interface TriggerTestResult {
   pendingChange?: string;
   matchingFilesNow?: number;
   exitCode?: number;
+  stderr?: string;
+  warning?: string;
+  hint?: string;
+  schedule?: string;
+  missedPolicy?: "skip" | "fire-once";
+  skipIfBusy?: boolean;
+  nextAt?: string;
+  nextAtMs?: number;
   dryRun?: boolean;
   wouldFire?: boolean;
   envelope?: string;

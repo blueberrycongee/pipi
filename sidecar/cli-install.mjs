@@ -16,6 +16,11 @@ export function windowsBatchQuote(value) {
   return `"${`${value}`.replace(/%/g, "%%")}"`;
 }
 
+/** A literal value inside a batch file, where `%` must be doubled to survive expansion. */
+function windowsBatchLiteral(value) {
+  return `${value}`.replace(/%/g, "%%");
+}
+
 function normalizeForPathCompare(value, platform) {
   const api = pathApi(platform);
   let normalized = api.normalize(`${value}`);
@@ -89,7 +94,7 @@ export async function installPipiCli({
 /** The exact shim body, exported so Windows quoting is testable off Windows. */
 export function cliShimScript({ nodePath, cliPath, home, platform = process.platform }) {
   if (platform === "win32") {
-    return `@echo off\r\n${windowsBatchQuote(nodePath)} ${windowsBatchQuote(cliPath)} --home ${windowsBatchQuote(home)} %*\r\nexit /b %ERRORLEVEL%\r\n`;
+    return `@echo off\r\nif not defined PIPI_HOME set "PIPI_HOME=${windowsBatchLiteral(home)}"\r\n${windowsBatchQuote(nodePath)} ${windowsBatchQuote(cliPath)} %*\r\nexit /b %ERRORLEVEL%\r\n`;
   }
-  return `#!/bin/sh\nexec ${posixShellQuote(nodePath)} ${posixShellQuote(cliPath)} --home ${posixShellQuote(home)} "$@"\n`;
+  return `#!/bin/sh\nif [ -z "\${PIPI_HOME:-}" ]; then\n  PIPI_HOME=${posixShellQuote(home)}\n  export PIPI_HOME\nfi\nexec ${posixShellQuote(nodePath)} ${posixShellQuote(cliPath)} "$@"\n`;
 }

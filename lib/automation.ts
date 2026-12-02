@@ -14,7 +14,7 @@ import type {
 } from "../pi/triggers";
 import type { IconName } from "../ui/Icon";
 import { compactPath, relativeTime, tildePath } from "./format";
-import { activeLanguage, tf, tr } from "./i18n";
+import { activeLanguage, tf, tp, tr } from "./i18n";
 
 /**
  * How an automation reads in Settings → Automations: what it watches, where it
@@ -22,11 +22,16 @@ import { activeLanguage, tf, tr } from "./i18n";
  * here is said from what the daemon lists (`pi/triggers.ts`); nothing is kept.
  */
 
-/** The order a new automation is offered in: watching something comes first. */
-export const PRESET_ORDER: readonly TriggerSourceType[] = ["http", "fs", "webhook", "topic", "command", "schedule", "session"];
+/** A preset is usually one source type; schedules get two doors because a reminder and a patrol are different jobs. */
+export type AutomationPreset = TriggerSourceType | "schedule-reminder";
+export type ScheduleMode = "every" | "cron" | "at";
 
-export function sourceIcon(type: TriggerSourceType): IconName {
-  switch (type) {
+/** The order a new automation is offered in: watching something comes first. */
+export const PRESET_ORDER: readonly AutomationPreset[] = ["http", "fs", "webhook", "topic", "command", "schedule", "schedule-reminder", "session"];
+export const presetSourceType = (preset: AutomationPreset): TriggerSourceType => (preset === "schedule-reminder" ? "schedule" : preset);
+
+export function sourceIcon(type: AutomationPreset): IconName {
+  switch (presetSourceType(type)) {
     case "http":
       return "eye";
     case "fs":
@@ -44,7 +49,13 @@ export function sourceIcon(type: TriggerSourceType): IconName {
   }
 }
 
-export function presetText(type: TriggerSourceType): { title: string; hint: string } {
+export function presetText(type: AutomationPreset): { title: string; hint: string } {
+  if (type === "schedule-reminder") {
+    return {
+      title: tr("One-shot reminder", "一次性提醒"),
+      hint: tr("Wakes an agent at one date and time, then completes.", "在某个具体时间唤醒一次智能体，随后完成。"),
+    };
+  }
   switch (type) {
     case "http":
       return {
@@ -73,8 +84,8 @@ export function presetText(type: TriggerSourceType): { title: string; hint: stri
       };
     case "schedule":
       return {
-        title: tr("Schedule", "定时"),
-        hint: tr("A cron expression, or one date and time.", "一条 cron 表达式，或某个具体时间。"),
+        title: tr("Recurring wake", "定时巡检"),
+        hint: tr("A heartbeat every N minutes, or a cron schedule, with missed wakes never piling up.", "每 N 分钟或按 cron 周期巡检；休眠错过绝不堆积补发。"),
       };
     default:
       return {
@@ -102,6 +113,38 @@ function sessionEventsText(events: readonly SessionEventKind[] | undefined): str
   return tf("A session {events}", "会话{events}", { events: names.join(tr(" / ", "／")) });
 }
 
+export function intervalText(minutes: number): string {
+  if (minutes === 1440) return tr("Every day", "每天");
+  if (minutes % 1440 === 0) return tp(minutes / 1440, "Every {count} day", "Every {count} days", "每 {count} 天");
+  if (minutes === 60) return tr("Every hour", "每小时");
+  if (minutes % 60 === 0) return tp(minutes / 60, "Every {count} hour", "Every {count} hours", "每 {count} 小时");
+  if (minutes === 1) return tr("Every minute", "每分钟");
+  return tp(minutes, "Every {count} minute", "Every {count} minutes", "每 {count} 分钟");
+}
+
+function clockTime(minute: string, hour: string): string {
+  return `${hour.padStart(2, "0")}:${minute.padStart(2, "0")}`;
+}
+
+/** The common cron shapes as words; anything richer keeps its exact expression. */
+export function cronText(cron: string): string {
+  const parts = cron.trim().split(/\s+/);
+  if (parts.length === 5 && /^\d+$/.test(parts[0]) && /^\d+$/.test(parts[1]) && parts[2] === "*" && parts[3] === "*") {
+    const time = clockTime(parts[0], parts[1]);
+    if (parts[4] === "*") return tf("Every day at {time}", "每天 {time}", { time });
+    if (parts[4] === "1-5") return tf("Weekdays at {time}", "工作日 {time}", { time });
+  }
+  return tf("Cron {expression}", "Cron {expression}", { expression: cron });
+}
+
+/** What a schedule trigger does, in a few words. */
+export function scheduleText(source: Extract<TriggerSource, { type: "schedule" }>): string {
+  if (source.everyMinutes) return intervalText(source.everyMinutes);
+  if (source.cron) return cronText(source.cron);
+  if (source.at) return tf("Once · {when}", "一次性 · {when}", { when: new Date(source.at).toLocaleString() });
+  return tr("Schedule", "定时");
+}
+
 /** What a trigger listens to, in a few words. */
 export function sourceSummary(source: TriggerSource, home: string): string {
   switch (source.type) {
@@ -116,7 +159,7 @@ export function sourceSummary(source: TriggerSource, home: string): string {
     case "command":
       return clip(source.command.replace(/\s+/g, " "), 44);
     case "schedule":
-      return source.cron ?? (source.at ? new Date(source.at).toLocaleString() : tr("Schedule", "定时"));
+      return scheduleText(source);
     default:
       return sessionEventsText(source.events);
   }
@@ -180,10 +223,13 @@ export function statusLine(trigger: Trigger, pausedAll: boolean, now = Date.now(
     parts.push(tr("Watching", "盯守中"));
     parts.push(trigger.watch?.checkedAt ? tf("checked {when}", "{when}检查", { when: ago(trigger.watch.checkedAt, now) }) : tr("first check pending", "等待首次检查"));
   } else if (trigger.source.type === "schedule") {
-    parts.push(trigger.nextAt ? tf("Next {when}", "下次 {when}", { when: new Date(trigger.nextAt).toLocaleString() }) : tr("Scheduled", "已排程"));
+    parts.push(trigger.nextAt ? tf("Next run {when}", "下次运行 {when}", { when: new Date(trigger.nextAt).toLocaleString() }) : tr("Scheduled", "已排程"));
   } else {
     parts.push(tr("Listening", "监听中"));
   }
+  if (trigger.backoffUntil && trigger.backoffUntil > now) parts.push(tf("backing off until {when}", "限流退避至 {when}", { when: new Date(trigger.backoffUntil).toLocaleString() }));
+  // A skipped or quiet last wake is part of how the trigger is doing; ordinary fires are already said by their time below.
+  if (trigger.lastEvent && (trigger.lastEvent.outcome !== "fired" || trigger.lastEvent.noop)) parts.push(outcomeText(trigger.lastEvent));
   parts.push(trigger.lastFiredAt ? tf("fired {when}", "{when}触发", { when: ago(trigger.lastFiredAt, now) }) : tr("never fired", "尚未触发"));
   return parts.join(" · ");
 }
@@ -205,6 +251,12 @@ export function outcomeText(event: Pick<TriggerEvent, "outcome" | "noop">): stri
       return tr("Duplicate", "重复事件");
     case "rate_limited":
       return tr("Rate limited", "已限流");
+    case "skipped_busy":
+      return tr("Skipped · target busy", "已跳过 · 目标忙碌");
+    case "skipped_missed":
+      return tr("Missed while asleep", "休眠错过");
+    case "expired":
+      return tr("Expired", "已过期");
     case "paused":
       return tr("Paused", "已暂停");
     default:
@@ -266,7 +318,12 @@ export interface TriggerDraft {
   topic: string;
   command: string;
   commandMode: CommandMode;
+  scheduleMode: ScheduleMode;
+  everyMinutes: string;
   cron: string;
+  at: string;
+  missedPolicy: "skip" | "fire-once";
+  skipIfBusy: boolean;
   sessionEvent: SessionEventKind;
   target: TargetKind;
   personaId?: string;
@@ -304,7 +361,12 @@ export function draftForPreset(type: TriggerSourceType, defaults: DraftDefaults)
     topic: "",
     command: "",
     commandMode: "on-change",
+    scheduleMode: "every",
+    everyMinutes: "30",
     cron: "0 9 * * *",
+    at: "",
+    missedPolicy: "skip",
+    skipIfBusy: true,
     sessionEvent: "failed",
     target: "persona",
     sessionId: "",
@@ -323,6 +385,8 @@ export function draftOf(trigger: Trigger, defaults: DraftDefaults): TriggerDraft
   draft.name = trigger.name;
   draft.prompt = trigger.prompt;
   draft.once = trigger.once === true;
+  if (trigger.missedPolicy) draft.missedPolicy = trigger.missedPolicy;
+  if (trigger.skipIfBusy !== undefined) draft.skipIfBusy = trigger.skipIfBusy;
   const source = trigger.source;
   switch (source.type) {
     case "http":
@@ -349,7 +413,12 @@ export function draftOf(trigger: Trigger, defaults: DraftDefaults): TriggerDraft
       draft.intervalSeconds = String(source.intervalSeconds ?? 60);
       break;
     case "schedule":
-      draft.cron = source.cron ?? source.at ?? "";
+      draft.scheduleMode = source.everyMinutes ? "every" : source.cron ? "cron" : "at";
+      draft.everyMinutes = source.everyMinutes ? String(source.everyMinutes) : "30";
+      draft.cron = source.cron ?? "0 9 * * *";
+      draft.at = source.at ?? "";
+      draft.missedPolicy = trigger.missedPolicy ?? (draft.scheduleMode === "at" ? "fire-once" : "skip");
+      draft.skipIfBusy = trigger.skipIfBusy ?? draft.scheduleMode !== "at";
       break;
     case "session":
       draft.sessionEvent = source.events?.[0] ?? "idle";
@@ -429,7 +498,14 @@ export function draftProblem(draft: TriggerDraft): string | undefined {
       if (!draft.command.trim()) return tr("Enter the command to run", "请填写要运行的命令");
       break;
     case "schedule":
-      if (!draft.cron.trim()) return tr("Enter a cron expression or a date and time", "请填写 cron 表达式或具体时间");
+      if (draft.scheduleMode === "every") {
+        const minutes = Number(draft.everyMinutes);
+        if (!Number.isInteger(minutes) || minutes < 5 || minutes > 10080) return tr("Enter a whole interval from 5 to 10080 minutes", "请填写 5 到 10080 分钟之间的整数间隔");
+      } else if (draft.scheduleMode === "cron") {
+        if (draft.cron.trim().split(/\s+/).length !== 5) return tr("Enter a five-field cron expression", "请填写五段 cron 表达式");
+      } else if (!Number.isFinite(Date.parse(draft.at.trim()))) {
+        return tr("Enter the reminder date and time", "请填写提醒的具体时间");
+      }
       break;
   }
   if (draft.target === "session" && !draft.sessionId) return tr("Choose the session to wake", "请选择要唤醒的会话");
@@ -451,7 +527,9 @@ export function defaultName(draft: TriggerDraft, home: string): string {
     case "command":
       return clip(draft.command.trim().replace(/\s+/g, " "), 40);
     case "schedule":
-      return tf("Schedule {when}", "定时 {when}", { when: draft.cron.trim() });
+      if (draft.scheduleMode === "every") return intervalText(Number(draft.everyMinutes) || 30);
+      if (draft.scheduleMode === "cron") return cronText(draft.cron.trim());
+      return tf("Reminder {when}", "提醒 {when}", { when: draft.at.trim() });
     default:
       return sessionEventsText([draft.sessionEvent]);
   }
@@ -490,11 +568,10 @@ function sourceOf(draft: TriggerDraft): TriggerSource {
       return { type: "topic", topic: draft.topic.trim() };
     case "command":
       return { type: "command", command: draft.command.trim(), intervalSeconds: seconds(draft.intervalSeconds, 60), mode: draft.commandMode };
-    case "schedule": {
-      const when = draft.cron.trim();
-      // Five space-separated fields is a cron line; anything else is read as one date and time.
-      return when.split(/\s+/).length === 5 ? { type: "schedule", cron: when } : { type: "schedule", at: when };
-    }
+    case "schedule":
+      if (draft.scheduleMode === "every") return { type: "schedule", everyMinutes: Math.round(Number(draft.everyMinutes)) };
+      if (draft.scheduleMode === "cron") return { type: "schedule", cron: draft.cron.trim().split(/\s+/).join(" ") };
+      return { type: "schedule", at: new Date(Date.parse(draft.at.trim())).toISOString() };
     default:
       return { type: "session", events: [draft.sessionEvent] };
   }
@@ -514,5 +591,6 @@ export function inputOf(draft: TriggerDraft, home: string): TriggerInput {
     target: targetOf(draft),
     prompt: draft.prompt.trim(),
     once: draft.once,
+    ...(draft.type === "schedule" ? { missedPolicy: draft.missedPolicy, skipIfBusy: draft.skipIfBusy } : {}),
   };
 }

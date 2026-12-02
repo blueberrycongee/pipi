@@ -37,7 +37,7 @@
 import * as fs from "fs/promises";
 import { mount, Storage } from "nsh";
 import wallpaperPicture from "./assets/brand/dmg-background@2x.png";
-import { fakeBackend, sampleHistory } from "./dev/fake-pi";
+import { fakeBackend, fakeDaemonHarness, sampleHistory } from "./dev/fake-pi";
 import { boot, newSession, openSession, send, setDraft, showSettings, type SettingsSection } from "./store/app";
 import { useBackend } from "./store/backend";
 import { closeTab, openTabs, selectTab, tabId } from "./store/tabs";
@@ -247,6 +247,18 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
           } else setTimeout(tryFocus, 20);
         };
         tryFocus();
+      } else if (target.startsWith("persona:")) {
+        // A daemon registry push as the real control channel delivers it: merge the
+        // encoded patch into the whole session record and feed the same upsert callback.
+        const rest = target.slice(8);
+        const sep = rest.indexOf(":");
+        const id = rest.slice(0, sep);
+        const patch = JSON.parse(decodeURIComponent(rest.slice(sep + 1)));
+        const started = Date.now();
+        const apply = () => {
+          if (!fakeDaemonHarness.updateSession?.(id, patch) && Date.now() - started < 3000) setTimeout(apply, 50);
+        };
+        apply();
       } else if (target.startsWith("splitdrag:")) {
         const side = target.slice(10) === "left" ? "left" : "right";
         const rect = workspaceBounds() ?? { left: 264, top: 7, width: 949, height: 766 };

@@ -32,12 +32,16 @@ const READ_ONLY_CONTROL_OPS = new Set([
 ]);
 
 const READ_ONLY_SESSION_TOOLS = new Set(["agents_list", "workspaces_list", "sessions_list", "session_read", "triggers_list", "events_recent"]);
+const READ_ONLY_AUTOMATION_ACTIONS = new Set(["list", "events", "help"]);
+// Everything else — including persona_create/persona_update — mutates state and therefore requires full control.
 
 /** The minimum scope one control operation needs. `msg` may be the whole frame so wrapper RPCs stay narrow. */
 export function requiredControlScope(msg) {
   const type = typeof msg === "string" ? msg : msg?.type;
   if (type === "tool") {
-    return READ_ONLY_SESSION_TOOLS.has(msg?.name) ? CLIENT_SCOPE_READ_ONLY : CLIENT_SCOPE_FULL_CONTROL;
+    if (READ_ONLY_SESSION_TOOLS.has(msg?.name)) return CLIENT_SCOPE_READ_ONLY;
+    if (msg?.name === "automations" && READ_ONLY_AUTOMATION_ACTIONS.has(msg?.args?.action)) return CLIENT_SCOPE_READ_ONLY;
+    return CLIENT_SCOPE_FULL_CONTROL;
   }
   return READ_ONLY_CONTROL_OPS.has(type) ? CLIENT_SCOPE_READ_ONLY : CLIENT_SCOPE_FULL_CONTROL;
 }

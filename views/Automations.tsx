@@ -22,6 +22,9 @@ import {
   type TargetKind,
   type TriggerDraft,
   triggerSnippet,
+  presetSourceType,
+  type AutomationPreset,
+  type ScheduleMode,
 } from "../lib/automation";
 import { relativeTime } from "../lib/format";
 import { activeLanguage, runtimeModeText, tf, tr } from "../lib/i18n";
@@ -190,7 +193,7 @@ function TriggerForm(props: { draft: TriggerDraft; saving: boolean; onChange: (d
     <View testID="automation-form" class="gap-3 py-3">
       <View class="flex-row items-center gap-2">
         <Icon name={sourceIcon(d().type)} size={uiIconSize(16)} tone="foreground" />
-        <Text class={`${uiType("base")} font-medium text-foreground`}>{presetText(d().type).title}</Text>
+        <Text class={`${uiType("base")} font-medium text-foreground`}>{presetText(d().type === "schedule" && d().scheduleMode === "at" ? "schedule-reminder" : d().type).title}</Text>
       </View>
 
       <If when={d().type === "http"}>
@@ -287,9 +290,87 @@ function TriggerForm(props: { draft: TriggerDraft; saving: boolean; onChange: (d
       </If>
 
       <If when={d().type === "schedule"}>
-        <Field label={tr("When", "时间")}>
-          <TextField value={d().cron} onChange={(value) => set("cron", value)} placeholder={tr("Cron (0 9 * * 1-5) or a date and time (2027-01-01T09:00)", "cron（0 9 * * 1-5）或具体时间（2027-01-01T09:00）")} label={tr("Cron expression or date", "cron 表达式或日期")} mono autoFocus />
-        </Field>
+        <View class="gap-3">
+          <Field label={tr("Schedule type", "调度方式")}>
+            <Segmented<ScheduleMode>
+              label={tr("How this automation is scheduled", "这个自动化如何调度")}
+              fullWidth
+              value={d().scheduleMode}
+              options={[
+                { value: "every", label: tr("Interval", "固定间隔") },
+                { value: "cron", label: tr("Cron", "Cron") },
+                { value: "at", label: tr("One time", "一次性") },
+              ]}
+              onChange={(value) => {
+                const next: TriggerDraft = { ...d(), scheduleMode: value };
+                if (value === "at") {
+                  next.once = true;
+                  next.missedPolicy = "fire-once";
+                  next.skipIfBusy = false;
+                } else {
+                  // Recurring wakes start from their safe defaults; the controls below can still opt out.
+                  next.missedPolicy = "skip";
+                  next.skipIfBusy = true;
+                }
+                props.onChange(next);
+              }}
+            />
+          </Field>
+          <If when={d().scheduleMode === "every"}>
+            <View class="flex-row items-end gap-2">
+              <Field label={tr("Repeat every", "重复间隔")}>
+                <Select
+                  testID="automation-every"
+                  label={tr("Repeat interval", "重复间隔")}
+                  class="w-44"
+                  value={["15", "30", "60", "120", "360"].includes(d().everyMinutes) ? d().everyMinutes : "custom"}
+                  options={[
+                    { value: "15", label: tr("15 minutes", "15 分钟") },
+                    { value: "30", label: tr("30 minutes", "30 分钟") },
+                    { value: "60", label: tr("1 hour", "1 小时") },
+                    { value: "120", label: tr("2 hours", "2 小时") },
+                    { value: "360", label: tr("6 hours", "6 小时") },
+                    { value: "custom", label: tr("Custom minutes", "自定义分钟") },
+                  ]}
+                  onChange={(value) => set("everyMinutes", value === "custom" ? (["15", "30", "60", "120", "360"].includes(d().everyMinutes) ? "" : d().everyMinutes) : value)}
+                />
+              </Field>
+              <If when={!["15", "30", "60", "120", "360"].includes(d().everyMinutes)}>
+                <TextField value={d().everyMinutes} onChange={(value) => set("everyMinutes", value.replace(/[^0-9]/g, "").slice(0, 5))} placeholder={tr("Minutes", "分钟")} label={tr("Custom interval in minutes", "自定义间隔分钟数")} mono class="w-28" />
+              </If>
+            </View>
+          </If>
+          <If when={d().scheduleMode === "cron"}>
+            <Field label={tr("Cron expression", "Cron 表达式")}>
+              <TextField value={d().cron} onChange={(value) => set("cron", value)} placeholder="0 9 * * 1-5" label={tr("Five-field cron expression in local time", "本地时间五段 cron 表达式")} mono autoFocus />
+            </Field>
+          </If>
+          <If when={d().scheduleMode === "at"}>
+            <Field label={tr("Date and time", "日期和时间")}>
+              <TextField value={d().at} onChange={(value) => set("at", value)} placeholder="2027-01-01T09:00" label={tr("Reminder date and time", "提醒日期和时间")} mono autoFocus />
+            </Field>
+          </If>
+          <View class="flex-row flex-wrap items-center gap-x-5 gap-y-2">
+            <Toggle label={tr("Skip while target is busy", "目标忙碌时跳过")} checked={d().skipIfBusy} onChange={(value) => set("skipIfBusy", value)} />
+            <View class="flex-row items-center gap-2">
+              <Text class={`shrink ${uiType("sm")} text-muted-foreground`}>{tr("After sleep", "休眠错过")}</Text>
+              <Select
+                testID="automation-missed"
+                label={tr("What to do after missed sleep or restart", "休眠或重启错过后如何处理")}
+                class="w-40"
+                value={d().missedPolicy}
+                options={[
+                  { value: "skip", label: tr("Skip them", "直接跳过") },
+                  { value: "fire-once", label: tr("Catch up once", "只补发一次") },
+                ]}
+                onChange={(value) => set("missedPolicy", value)}
+              />
+            </View>
+          </View>
+          <Text class={`${uiType("xs")} leading-relaxed text-subtle`}>
+            {tr("Recurring wakes never pile up after sleep. A one-shot reminder can catch up once within 24 hours; older ones expire.", "周期唤醒在休眠后绝不堆积。一次性提醒可在 24 小时内补发一次，更久以前则自动过期。")}
+          </Text>
+        </View>
       </If>
 
       <If when={d().type === "session"}>
@@ -483,9 +564,16 @@ export function Automations() {
   const shownPort = () => portText() ?? (webhookPort() ? String(webhookPort()) : "");
   const portChanged = () => portText() !== undefined && portText() !== (webhookPort() ? String(webhookPort()) : "");
 
-  const pick = (type: TriggerSourceType) => {
+  const pick = (preset: AutomationPreset) => {
     choosing.set(false);
-    draft.set(draftForPreset(type, draftDefaults()));
+    const form = draftForPreset(presetSourceType(preset), draftDefaults());
+    if (preset === "schedule-reminder") {
+      form.scheduleMode = "at";
+      form.once = true;
+      form.missedPolicy = "fire-once";
+      form.skipIfBusy = false;
+    }
+    draft.set(form);
   };
   const save = async () => {
     const form = draft();

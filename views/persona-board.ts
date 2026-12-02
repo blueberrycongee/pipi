@@ -161,10 +161,11 @@ export function createFlow() {
       const moved = natural === undefined ? 0 : nextNatural - natural;
       natural = nextNatural;
       const nextTarget = shown - nextNatural;
-      if (!first && !moved && nextTarget === target) return;
+      const settle = first || !animate || reduceMotion();
+      if (!first && !moved && nextTarget === target && !settle) return;
       target = nextTarget;
       const mine = ++run;
-      if (first || !animate || reduceMotion()) {
+      if (settle) {
         void value.stop();
         offset = 0;
         value.setOffset(0);
@@ -194,7 +195,13 @@ export function createStretch() {
     update(next: number, animate = true) {
       const before = width;
       width = next;
-      if (before === undefined || before === next) return;
+      if (before === undefined || before === next) {
+        if (!animate || reduceMotion()) {
+          void value.stop();
+          value.set(1);
+        }
+        return;
+      }
       void value.stop();
       if (!animate || reduceMotion() || next <= 0) {
         value.set(1);
@@ -223,10 +230,26 @@ export const previewMorph = createAnimatedValue(0);
 export const previewLift = createAnimatedValue(0);
 /** The preview itself: there from the lift, faded off what it lands on. */
 export const previewPresence = createAnimatedValue(0);
-/** The carried tile's plate, as wide as the slot it left or lands in (in `LIFT_TILE`s). */
-export const tileStretch = createAnimatedValue(1);
+/** The carried tile face's real layout box: the slot it is landing in, never a scaled imitation of one. */
+export const previewTileWidth = signal(LIFT_TILE);
+export const previewTileHeight = signal(LIFT_TILE);
 
-const previewValues = [previewX, previewY, tileGrabX, tileGrabY, rowGrabY, previewMorph, previewLift, previewPresence, tileStretch];
+const previewValues = [previewX, previewY, tileGrabX, tileGrabY, rowGrabY, previewMorph, previewLift, previewPresence];
+
+let previewTile: ViewRef | null = null;
+export function registerPreviewTile(ref: ViewRef | null | undefined) {
+  previewTile = ref ?? null;
+}
+
+/** Resizes the preview's tile face as layout, so its squircle corners are true at every size. */
+function sizeTilePreview(width: number, height: number, animate = true) {
+  if (previewTileWidth() === width && previewTileHeight() === height) return;
+  if (animate && !reduceMotion()) previewTile?.animateLayout(BOARD_LAYOUT_SPRING);
+  batch(() => {
+    previewTileWidth.set(width);
+    previewTileHeight.set(height);
+  });
+}
 
 type Origin = { x: number; y: number };
 let board: ViewRef | null = null;
@@ -291,7 +314,7 @@ function faceTo(next: BoardZone) {
   void spring(previewMorph, next === "grid" ? 1 : 0, FLOW_SPRING);
 }
 
-type Place = { zone: BoardZone; index: number; x: number; y: number; width: number };
+type Place = { zone: BoardZone; index: number; x: number; y: number; width: number; height: number };
 
 /** Where the dragged one lies now: its zone, its place there, and its center in the board's coordinates. */
 function homeOf(id: string): Place | null {
@@ -300,7 +323,7 @@ function homeOf(id: string): Place | null {
   const at = pinned.indexOf(id);
   if (at >= 0) {
     const slot = gridSlots(pinned.length, geometry)[at];
-    return { zone: "grid", index: at, x: slot.x + slot.width / 2, y: slot.y + slot.height / 2, width: slot.width };
+    return { zone: "grid", index: at, x: slot.x + slot.width / 2, y: slot.y + slot.height / 2, width: slot.width, height: slot.height };
   }
   const row = untracked(listedPersonalAgentIds).indexOf(id);
   if (row < 0) return null;
@@ -310,6 +333,7 @@ function homeOf(id: string): Place | null {
     x: geometry.width / 2,
     y: boardGridHeight(pinned.length, geometry) + (row + 0.5) * geometry.rowHeight,
     width: geometry.width,
+    height: geometry.rowHeight,
   };
 }
 
@@ -319,13 +343,14 @@ function placeOf(id: string, target: BoardTarget): Place {
   const next = placePersona(untracked(pinnedPersonalAgentIds), untracked(listedPersonalAgentIds), id, target);
   if (target.zone === "grid") {
     const slot = gridSlots(next.pinned.length, geometry)[next.pinned.indexOf(id)];
-    return { ...target, x: slot.x + slot.width / 2, y: slot.y + slot.height / 2, width: slot.width };
+    return { ...target, x: slot.x + slot.width / 2, y: slot.y + slot.height / 2, width: slot.width, height: slot.height };
   }
   return {
     ...target,
     x: geometry.width / 2,
     y: boardGridHeight(next.pinned.length, geometry) + (next.listed.indexOf(id) + 0.5) * geometry.rowHeight,
     width: geometry.width,
+    height: geometry.rowHeight,
   };
 }
 
@@ -343,7 +368,7 @@ function lift(id: string, at: Origin): boolean {
   tileGrabY.set(home.zone === "grid" ? home.y - py : 0);
   rowGrabY.set(home.zone === "list" ? home.y - py : 0);
   previewMorph.set(home.zone === "grid" ? 1 : 0);
-  tileStretch.set(home.zone === "grid" ? home.width / LIFT_TILE : 1);
+  sizeTilePreview(home.zone === "grid" ? home.width : LIFT_TILE, home.zone === "grid" ? home.height : LIFT_TILE, false);
   previewLift.set(0);
   previewPresence.set(1);
   batch(() => {
@@ -354,7 +379,6 @@ function lift(id: string, at: Origin): boolean {
   void spring(previewLift, 1, LIFT_SPRING);
   void spring(tileGrabX, 0, LIFT_SPRING);
   void spring(tileGrabY, 0, LIFT_SPRING);
-  void spring(tileStretch, 1, LIFT_SPRING);
   move(pointer.x, pointer.y);
   return true;
 }
@@ -407,6 +431,10 @@ function move(x: number, y: number) {
     current: face,
     geometry: boardGeometry(),
   });
+  if (target?.zone === "grid") {
+    const slot = placeOf(drag.id, target);
+    sizeTilePreview(slot.width, slot.height, face === "grid");
+  }
   if (target?.zone === drag.target?.zone && target?.index === drag.target?.index) return;
   const next = target ? target.zone : drag.from;
   if (next !== face) {
@@ -452,12 +480,13 @@ function end(commit: boolean, handoff: boolean) {
     clearPreview();
     return;
   }
+  if (at.zone === "grid") sizeTilePreview(at.width, at.height, false);
   batch(() => {
     landing.set(drag.id);
     if (moves && target) placePersonalAgent(drag.id, target);
     boardDrag.set(null);
   });
-  if (at.zone !== face) faceTo(at.zone);
+  face = at.zone;
   void Promise.all([
     previewX.spring(at.x, DROP_SPRING),
     previewY.spring(at.y, DROP_SPRING),
@@ -465,7 +494,7 @@ function end(commit: boolean, handoff: boolean) {
     tileGrabY.spring(0, DROP_SPRING),
     rowGrabY.spring(0, DROP_SPRING),
     previewLift.spring(0, DROP_SPRING),
-    tileStretch.spring(at.zone === "grid" ? at.width / LIFT_TILE : 1, DROP_SPRING),
+    spring(previewMorph, at.zone === "grid" ? 1 : 0, DROP_SPRING),
   ]).then(() => {
     if (mine !== generation) return;
     // The tile or row comes back under the preview, which then fades off it.

@@ -264,7 +264,15 @@ export function classifyTool(rawName: string): { category: ToolCategory; subkind
     lower === "session_read" ||
     lower === "sessions_list" ||
     lower === "workspaces_list" ||
-    lower === "agents_list"
+    lower === "agents_list" ||
+    lower === "automations" ||
+    lower === "event_emit" ||
+    lower === "triggers_list" ||
+    lower === "events_recent" ||
+    lower === "trigger_create" ||
+    lower === "trigger_update" ||
+    lower === "trigger_delete" ||
+    lower === "trigger_test"
   ) {
     return {
       category: "agent",
@@ -273,9 +281,11 @@ export function classifyTool(rawName: string): { category: ToolCategory; subkind
           ? "stop"
           : lower === "workspaces_list"
             ? "folder"
-            : lower === "session_read" || lower === "sessions_list" || lower === "agents_list"
-              ? "clock"
-              : "agents",
+            : lower === "automations" || lower.startsWith("trigger_") || lower === "triggers_list" || lower === "events_recent" || lower === "event_emit"
+              ? "eye"
+              : lower === "session_read" || lower === "sessions_list" || lower === "agents_list"
+                ? "clock"
+                : "agents",
     };
   }
   if (lower === "web_search" || lower === "websearch" || lower === "search_web" || lower === "google_search") {

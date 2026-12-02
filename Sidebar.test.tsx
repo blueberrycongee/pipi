@@ -968,13 +968,16 @@ test("Pip's delegated sessions stand beside user sessions in both groups while c
   expect(app.count("id:sidebar-recents >> text:Nested coding task")).toBe(1);
 });
 
-test("Pip's pinned tile opens the one personal agent, whose folder of notes never joins the projects", async () => {
+test("Pip's ordinary row opens the one personal agent, whose folder of notes never joins the projects", async () => {
   const app = await launch("multi");
   await app.waitFor("text:What are we building?");
-  // Pip is pinned to the grid: a tile that is its avatar, named by its label.
+  // Nothing is pinned by default: Pip is a named row in the list, not a tile.
   const pipSelected = () => app.accessibility("id:sidebar-pip")?.selected === true;
   expect(app.accessibility("id:sidebar-pip")?.label).toBe("Pip");
-  expect(app.count("id:sidebar-persona-grid >> id:sidebar-pip")).toBe(1);
+  expect(app.count("id:sidebar-persona-grid >> id:sidebar-pip")).toBe(0);
+  expect(app.count("id:sidebar-persona-list >> id:sidebar-pip")).toBe(1);
+  expect(app.count("id:sidebar-persona-list >> text:Pip")).toBe(1);
+  expect(app.layout("id:sidebar-persona-grid")?.height ?? 0).toBe(0);
   expect(pipSelected()).toBe(false);
 
   await app.press("id:sidebar-pip");

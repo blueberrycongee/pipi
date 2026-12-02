@@ -353,6 +353,7 @@ async function runSingleTurn(promptText, promptImages = []) {
     reply = JSON.stringify({
       pid: process.pid,
       sessionId: process.env.PIPI_SESSION_ID,
+      home: process.env.PIPI_HOME,
       hasUrl: Boolean(process.env.PIPI_ORCHESTRATOR_URL),
       hasToken: Boolean(process.env.PIPI_ORCHESTRATOR_TOKEN),
       runtimeMode,
@@ -406,6 +407,18 @@ async function runSingleTurn(promptText, promptImages = []) {
       setTimeout(() => emit({ type: "pipi_background_watch", active: false }), clearMs).unref?.();
     }
     reply = \`watch:\${clearMs}\`;
+  }
+
+  if (promptText.includes("<pipi-event ") && promptText.includes("fail-event:")) {
+    const reason = /fail-event:([^\\n<]+)/.exec(promptText)?.[1]?.trim() || "event turn failed";
+    const asst = { role: "assistant", content: [], stopReason: "error", errorMessage: reason, timestamp: Date.now() };
+    messages.push(asst);
+    saveMessages();
+    emit({ type: "message_start", message: asst });
+    emit({ type: "message_end", message: asst });
+    emit({ type: "turn_end" });
+    emit({ type: "agent_end", willRetry: false });
+    return false;
   }
 
   if (promptText.includes("<pipi-event ") && promptText.includes("nothing-to-say")) {
@@ -648,7 +661,7 @@ const hasAssistantProtocolMarker = (messages) => (messages ?? []).some((message)
   return /^(?:\[edited\]|<no-reply\s*\/>)$/i.test(unwrapped);
 }));
 
-async function configureMockAgents(ctrl, mockBin, extra = {}) {
+async function configureMockAgents(ctrl, mockBin, extra = {}, extraAgents = []) {
   await ctrl.call("config", {
     agents: [
       {
@@ -673,6 +686,7 @@ async function configureMockAgents(ctrl, mockBin, extra = {}) {
         supportedRuntimeModes: ["full-access"],
         supportsWorktree: true,
       },
+      ...extraAgents,
     ],
     overrides: {
       pi: { binaryPath: mockBin },
@@ -704,7 +718,7 @@ test("1, 2 & 9: daemon owns sessions across detach/reattach, replays blocked dia
     } catch {}
   });
 
-  await configureMockAgents(ctrl1, mockBin);
+  await configureMockAgents(ctrl1, mockBin, {}, [{ id: "missing", name: "Missing", driver: "pi", available: false, enabled: true, models: [], supportedRuntimeModes: ["full-access"] }]);
 
   // Attach session -> inspect pid -> detach -> reattach -> same pid!
   const attached1 = await ctrl1.call("attach", {
@@ -724,6 +738,8 @@ test("1, 2 & 9: daemon owns sessions across detach/reattach, replays blocked dia
   const env1 = JSON.parse(read1.messages.at(-1).text);
   assert.equal(env1.hasUrl, true);
   assert.equal(env1.hasToken, true);
+  assert.equal(env1.sessionId, sid);
+  assert.equal(env1.home, homeDir, "agent processes inherit the daemon home so their CLI calls hit the same daemon");
 
   // Detach does NOT kill process; re-attach reuses exact same PID
   await ctrl1.call("detach", { sessionId: sid });
@@ -760,6 +776,26 @@ test("1, 2 & 9: daemon owns sessions across detach/reattach, replays blocked dia
 
   // Strict MCP token checks: missing bearer -> 401, invalid bearer -> 401 (never degrades to user)
   const extMcp = await ctrl1.call("external_token");
+  const tokenFor = (sessionId) => {
+    const registry = fs.readFileSync(path.join(homeDir, "sessions.jsonl"), "utf8");
+    for (const line of registry.split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        const record = JSON.parse(line);
+        if (record.type === "session" && record.info?.id === sessionId) return record.info.token;
+      } catch {}
+    }
+    return undefined;
+  };
+  const mcp = async (method, params = {}, token = extMcp.token) => {
+    const res = await fetch(extMcp.url, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: Math.floor(Math.random() * 1e9), method, params }),
+    });
+    return { status: res.status, body: await res.json() };
+  };
+  const mcpTool = async (name, args = {}, token = extMcp.token) => (await mcp("tools/call", { name, arguments: args }, token)).body.result;
   const noAuth = await fetch(extMcp.url, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -790,14 +826,47 @@ test("1, 2 & 9: daemon owns sessions across detach/reattach, replays blocked dia
   assert.equal(toolsRes.status, 200);
   const toolsJson = await toolsRes.json();
   const names = toolsJson.result.tools.map((tool) => tool.name);
-  assert.deepEqual(names, ["agents_list", "workspaces_list", "sessions_list", "session_read", "session_send", "session_start", "session_stop", "message_edit", "persona_create", "present_files", "triggers_list", "events_recent", "trigger_create", "trigger_update", "trigger_delete", "trigger_test", "event_emit"]);
-  const editTool = toolsJson.result.tools.find((tool) => tool.name === "message_edit");
-  assert.ok(editTool.description.includes("short visible handoff when child-session work is relayed onward"), "message_edit teaches relay progress edits");
-  assert.ok(editTool.description.includes("protocol ending, never ordinary chat content"), "message_edit fences off <no-reply/> as protocol");
-  assert.ok(editTool.description.includes("never emit it in response to a direct user message"), "message_edit forbids the marker after direct user messages");
+  assert.deepEqual(names, ["agents_list", "workspaces_list", "sessions_list", "session_read", "session_send", "session_start", "session_stop", "present_files", "persona_create", "persona_update", "automations", "event_emit"]);
+  const automationTool = toolsJson.result.tools.find((tool) => tool.name === "automations");
+  assert.ok(automationTool, "full-power external clients see the consolidated automations tool");
+  for (const property of ["skipIfBusy", "resetState", "missedPolicy", "source", "target"]) assert.ok(automationTool.inputSchema.properties[property], `automations schema exposes ${property}`);
+  assert.ok(!names.some((name) => /^triggers?_/.test(name) || name === "events_recent"), "legacy trigger names are hidden from tools/list");
   for (const tool of toolsJson.result.tools) {
     assert.ok(tool.inputSchema && tool.inputSchema.type === "object", `${tool.name} must expose standard MCP inputSchema`);
+    assert.deepEqual(Object.keys(tool.annotations ?? {}).sort(), ["destructiveHint", "idempotentHint", "openWorldHint", "readOnlyHint"], `${tool.name} carries complete MCP annotations`);
+    for (const value of Object.values(tool.annotations)) assert.equal(typeof value, "boolean", `${tool.name} annotations are booleans`);
   }
+  assert.deepEqual(toolsJson.result.tools.find((tool) => tool.name === "session_stop").annotations, { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false });
+
+  // Role-scoped surfaces: this ordinary coding session sees only the nine core tools;
+  // a Super Agent additionally sees identity editing and full automation management.
+  const ordinaryToken = await ctrl1.waitUntil(() => tokenFor(sid));
+  const codingNames = (await mcp("tools/list", {}, ordinaryToken)).body.result.tools.map((tool) => tool.name);
+  assert.deepEqual(codingNames, ["agents_list", "workspaces_list", "sessions_list", "session_read", "session_send", "session_start", "session_stop", "present_files", "event_emit"]);
+  assert.ok(codingNames.length <= 9);
+  const personaStart = await ctrl1.call("start_session", { input: { agentId: "pi", persona: true, personaId: "default", title: "Persona role probe", cwd: workDir } });
+  const personaToken = await ctrl1.waitUntil(() => tokenFor(personaStart.session.id));
+  const personaNames = (await mcp("tools/list", {}, personaToken)).body.result.tools.map((tool) => tool.name);
+  assert.deepEqual(personaNames, ["agents_list", "workspaces_list", "sessions_list", "session_read", "session_send", "session_start", "session_stop", "present_files", "message_edit", "persona_create", "persona_update", "automations", "event_emit"]);
+  assert.ok(personaNames.includes("automations"));
+  assert.ok(!personaNames.some((name) => /^triggers?_/.test(name) || name === "events_recent"));
+  await ctrl1.call("stop", { sessionId: personaStart.session.id, force: true }).catch(() => {});
+
+  // MCP 2025 resources: advertised in initialize, listable, readable, and shared with automations help.
+  const init = await mcp("initialize", { protocolVersion: "2024-11-05" });
+  assert.ok(init.body.result.capabilities.resources, "initialize advertises MCP resources");
+  const resources = (await mcp("resources/list")).body.result.resources;
+  assert.ok(resources.some((resource) => resource.uri === "pipi://docs/automations"));
+  assert.ok(resources.some((resource) => resource.uri === "pipi://docs/orchestration"));
+  const automationDoc = (await mcp("resources/read", { uri: "pipi://docs/automations" })).body.result.contents[0];
+  assert.equal(automationDoc.mimeType, "text/markdown");
+  assert.ok(automationDoc.text.includes("everyMinutes") && automationDoc.text.includes("missedPolicy") && automationDoc.text.includes("skipIfBusy"));
+  assert.ok(automationDoc.text.includes("includeStderr") && automationDoc.text.includes("resetState: true") && automationDoc.text.includes("ego-browser nodejs -e"));
+  assert.ok(automationDoc.text.includes("while sleep") && automationDoc.text.includes("launchd"));
+  const orchestrationDoc = (await mcp("resources/read", { uri: "pipi://docs/orchestration" })).body.result.contents[0];
+  assert.ok(orchestrationDoc.text.includes("<pipi-message") && orchestrationDoc.text.includes("<pipi-event"));
+  const help = (await mcpTool("automations", { action: "help" }, personaToken)).structuredContent;
+  assert.equal(help.help, automationDoc.text, "automations help and the MCP resource share one source");
 
   // present_files resolves paths (both absolute on external token and relative against session caller cwd), reads PNG size/dimensions, and reports missing files cleanly
   const pngPath = path.join(workDir, "preview.png");
@@ -865,6 +934,40 @@ test("1, 2 & 9: daemon owns sessions across detach/reattach, replays blocked dia
   const agentsPayload = JSON.parse(proxyLine.result.content[0].text);
   assert.ok(Array.isArray(agentsPayload.agents) && agentsPayload.agents.some((a) => a.id === "pi"));
 
+  const resourceProxy = spawn(process.execPath, [MCP_STDIO_SCRIPT], {
+    env: { ...process.env, PIPI_ORCHESTRATOR_URL: extMcp.url, PIPI_ORCHESTRATOR_TOKEN: extMcp.token },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  t.after(() => resourceProxy.kill());
+  const resourceProxyLine = await new Promise((resolve) => {
+    let b = "";
+    resourceProxy.stdout.setEncoding("utf8");
+    resourceProxy.stdout.on("data", (c) => {
+      b += c;
+      if (b.includes("\n")) resolve(JSON.parse(b.split("\n")[0]));
+    });
+    resourceProxy.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 10, method: "resources/read", params: { uri: "pipi://docs/orchestration" } })}\n`);
+  });
+  resourceProxy.stdin.end();
+  assert.ok(resourceProxyLine.result.contents[0].text.includes("<pipi-message"), "the stdio proxy transparently forwards resources/read");
+  assert.ok(!agentsPayload.agents.some((agent) => agent.id === "missing"), "agents_list defaults to usable engines only");
+  assert.equal(agentsPayload.unavailableCount, 1);
+  assert.deepEqual(agentsPayload.unavailableIds, ["missing"]);
+  assert.equal(agentsPayload.agents.find((agent) => agent.id === "pi").canOrchestrate, true);
+  const fullAgents = (await mcpTool("agents_list", { includeUnavailable: true })).structuredContent;
+  assert.ok(fullAgents.agents.some((agent) => agent.id === "missing"), "includeUnavailable preserves the complete roster");
+
+  const pageOne = (await mcpTool("sessions_list", { scope: "all", limit: 1 })).structuredContent;
+  assert.equal(pageOne.limit, 1);
+  assert.equal(pageOne.sessions.length, 1);
+  assert.ok(pageOne.total >= 2);
+  assert.equal(pageOne.hasMore, true);
+  for (const key of ["id", "title", "status", "agentId", "agentName", "cwd", "unread", "lastActive"]) assert.ok(key in pageOne.sessions[0], `compact session keeps ${key}`);
+  const pageTwo = (await mcpTool("sessions_list", { scope: "all", limit: 1, offset: 1 })).structuredContent;
+  assert.notEqual(pageTwo.sessions[0]?.id, pageOne.sessions[0]?.id);
+  const verbosePage = (await mcpTool("sessions_list", { scope: "all", limit: 1, verbose: true })).structuredContent;
+  assert.ok("file" in verbosePage.sessions[0] || "worktree" in verbosePage.sessions[0] || "initiator" in verbosePage.sessions[0], "verbose retains the full session record shape");
+
   // Pi extension mirrors the session tools and wires `/pipi-runtime-mode`
   const registeredTools = [];
   const registeredCommands = new Map();
@@ -886,8 +989,9 @@ test("1, 2 & 9: daemon owns sessions across detach/reattach, replays blocked dia
     delete process.env.PIPI_ORCHESTRATOR_URL;
     delete process.env.PIPI_ORCHESTRATOR_TOKEN;
   }
-  assert.equal(registeredTools.length, 17);
-  assert.ok(registeredTools.some((tool) => tool.name === "trigger_create"), "the extension mirrors the daemon's automation tools");
+  assert.equal(registeredTools.length, 12);
+  assert.ok(registeredTools.some((tool) => tool.name === "automations"), "the extension mirrors the daemon's consolidated automation tool");
+  assert.ok(!registeredTools.some((tool) => /^triggers?_/.test(tool.name) || tool.name === "events_recent"), "legacy trigger tools stay hidden");
   assert.ok(registeredCommands.has("pipi-runtime-mode"));
 
   // Focus 9: engines without MCP bridge (`opencode`) must NOT receive orchestrator credentials
@@ -1091,7 +1195,7 @@ test("6 & 8: persistence (0600, compaction, interrupted replay on SIGTERM) and C
   // CLI: agents, start, wait, sessions, read, send, stop, mcp-config, install
   const runCli = async (args) => {
     const { stdout } = await execFileAsync(process.execPath, [CLI_SCRIPT, "--home", homeDir, ...args], {
-      env: { ...process.env, HOME: tmp, PATH: `${binDir}:${process.env.PATH}` },
+      env: { ...process.env, HOME: tmp, PATH: `${binDir}:${process.env.PATH}`, PIPI_SESSION_ID: "" },
     });
     return stdout.trim();
   };
@@ -1111,7 +1215,7 @@ test("6 & 8: persistence (0600, compaction, interrupted replay on SIGTERM) and C
   const readOut = JSON.parse(await runCli(["read", startedId]));
   assert.ok(readOut.lastAnswer.includes("from-cli"));
 
-  assert.equal(await runCli(["send", startedId, "slow:10000:cli-slow"]), "sent");
+  assert.equal(await runCli(["send", startedId, "slow:10000:cli-slow"]), `delivered to ${startedId} (idle)`);
   await ctrl.waitUntil(() => ctrl.sessions.get(startedId)?.status === "working");
   assert.equal(await runCli(["stop", startedId]), "stopped");
   await ctrl.waitUntil(() => ctrl.sessions.get(startedId)?.status === "idle");
@@ -1126,7 +1230,8 @@ test("6 & 8: persistence (0600, compaction, interrupted replay on SIGTERM) and C
   const shimPath = installedLine.slice("installed: ".length).trim();
   assert.ok(shimPath.startsWith(tmp), `shim path ${shimPath} must stay inside isolated HOME`);
   const shimContent = fs.readFileSync(shimPath, "utf8");
-  assert.ok(shimContent.includes("--home") && shimContent.includes(homeDir), `shim (${shimPath}) must embed --home`);
+  assert.ok(shimContent.includes("PIPI_HOME") && shimContent.includes(homeDir), `shim (${shimPath}) must default PIPI_HOME to this daemon`);
+  assert.ok(!shimContent.includes("--home"), `shim (${shimPath}) must not pin an unoverridable positional --home`);
   assert.ok(!shimContent.includes("exec node "), `shim (${shimPath}) must not depend on bare node`);
 
   // Check sessions.jsonl mode is 0600
@@ -1186,6 +1291,199 @@ test("6 & 8: persistence (0600, compaction, interrupted replay on SIGTERM) and C
     const r = await ctrlAfter.readMessages(parent.id);
     return r.lastAnswer?.includes('status="failed"') && r.lastAnswer?.includes("daemon restarted");
   }, 10_000);
+});
+
+test("CLI sender attribution, daemon home parsing, and honest send receipts", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-cli-attribution-"));
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const mockBin = writeMockAgent(tmp);
+  const ctrl = await openControl(homeDir, { HOME: tmp });
+  t.after(async () => {
+    ctrl.client.close();
+    try {
+      process.kill(JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid, "SIGTERM");
+    } catch {}
+  });
+  await configureMockAgents(ctrl, mockBin);
+
+  const runCli = async (args, env = {}) =>
+    execFileAsync(process.execPath, [CLI_SCRIPT, "--home", homeDir, ...args], {
+      env: { ...process.env, HOME: tmp, PIPI_SESSION_ID: "", ...env },
+    });
+  const runCliRaw = async (args, env = {}) =>
+    execFileAsync(process.execPath, [CLI_SCRIPT, ...args], {
+      env: { ...process.env, HOME: tmp, PIPI_SESSION_ID: "", ...env },
+    });
+  const startAndSettle = async (title, message = "echo:ready") => {
+    const res = await ctrl.call("start_session", { input: { title, agentId: "pi", cwd: workDir, message } });
+    await ctrl.waitUntil(() => ctrl.sessions.get(res.session.id)?.status === "idle");
+    return res.session;
+  };
+  const lastUserText = async (sessionId) => {
+    const rows = await ctrl.readMessages(sessionId);
+    return [...(rows.messages || [])].reverse().find((m) => m.role === "user")?.text || "";
+  };
+  const rawTranscript = (sessionId) => {
+    const file = ctrl.sessions.get(sessionId)?.file;
+    if (!file || !fs.existsSync(file)) return "";
+    return fs
+      .readFileSync(file, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => {
+        try {
+          const entry = JSON.parse(line);
+          const content = entry?.type === "message" ? entry.message?.content : undefined;
+          if (typeof content === "string") return content;
+          if (Array.isArray(content)) return content.filter((block) => block?.type === "text").map((block) => block.text).join("\n");
+        } catch {}
+        return "";
+      })
+      .filter(Boolean)
+      .join("\n");
+  };
+
+  const caller = await startAndSettle("CLI Caller");
+  const target = await startAndSettle("CLI Target");
+
+  // A CLI invoked inside an agent is attributed to that agent: the wire text is
+  // a standard delivery envelope, never a raw user bubble.
+  const asCaller = await runCli(["send", target.id, "hello-from-caller"], { PIPI_SESSION_ID: caller.id });
+  assert.equal(asCaller.stdout.trim(), `delivered to ${target.id} (idle)`);
+  await ctrl.waitUntil(async () => (await ctrl.readMessages(target.id)).lastAnswer?.includes("hello-from-caller"));
+  const attributedRows = await ctrl.readMessages(target.id);
+  const attributedRaw = rawTranscript(target.id);
+  assert.ok(attributedRaw.includes(`<pipi-message from="${caller.id}"`), attributedRaw);
+  assert.ok(attributedRaw.includes('title=\"CLI Caller\"') || attributedRaw.includes('title="CLI Caller"'), attributedRaw);
+  assert.ok(attributedRaw.includes('agent=\"Pi\"') || attributedRaw.includes('agent="Pi"'), attributedRaw);
+  assert.ok(attributedRaw.includes("hello-from-caller"), attributedRaw);
+  assert.equal(attributedRows.upstreamInitiator, caller.id);
+  assert.equal(
+    attributedRows.messages.some((m) => m.role === "user" && String(m.text || "").startsWith("<pipi-message")),
+    false,
+    "an attributed delivery must not surface as a user bubble row",
+  );
+
+  // An explicitly labelled external script is a CLI/external delivery, also not a user.
+  const external = await runCli(["send", "--from", "ci-watcher", target.id, "hello-external"]);
+  assert.equal(external.stdout.trim(), `delivered to ${target.id} (idle)`);
+  await ctrl.waitUntil(async () => (await ctrl.readMessages(target.id)).lastAnswer?.includes("hello-external"));
+  const externalRows = await ctrl.readMessages(target.id);
+  const externalRaw = rawTranscript(target.id);
+  assert.match(externalRaw, /<pipi-message from="external" title="ci-watcher" agent="cli" status="idle" at="\d+">/);
+  assert.ok(externalRaw.includes("hello-external"));
+  assert.equal(externalRows.upstreamInitiator, "external");
+  assert.equal(
+    externalRows.messages.some((m) => m.role === "user" && String(m.text || "").startsWith("<pipi-message")),
+    false,
+    "an external labelled delivery must not surface as a user bubble row",
+  );
+
+  // A person at a terminal still sends their own words exactly as before.
+  await ctrl.call("send", { sessionId: target.id, message: "hello-human" });
+  await ctrl.waitUntil(async () => (await ctrl.readMessages(target.id)).lastAnswer?.includes("hello-human"));
+  assert.equal(await lastUserText(target.id), "hello-human");
+
+  // Attributed CLI sends share session_send's directed ping-pong guard and do
+  // not reset it; a real user message still resets it, exactly as before.
+  for (let i = 0; i < 8; i++) {
+    const receipt = await ctrl.call("send", { sessionId: target.id, message: `pair-${i}`, fromSessionId: caller.id });
+    assert.equal(receipt.attributedFrom, caller.id);
+  }
+  await assert.rejects(
+    ctrl.call("send", { sessionId: target.id, message: "pair-once-too-many", fromSessionId: caller.id }),
+    /exchange limit reached between these two sessions/,
+  );
+  await ctrl.call("send", { sessionId: target.id, message: "human reset" });
+  const afterReset = await ctrl.call("send", { sessionId: target.id, message: "pair-after-user-reset", fromSessionId: caller.id });
+  assert.equal(afterReset.attributedFrom, caller.id);
+
+  // The caller's scope ceiling applies to control-channel sends too.
+  await ctrl.call("config", { sendScope: "children" });
+  try {
+    await assert.rejects(
+      ctrl.call("send", { sessionId: target.id, message: "out-of-scope", fromSessionId: caller.id }),
+      /limited to sessions you started/,
+    );
+  } finally {
+    await ctrl.call("config", { sendScope: "all" });
+  }
+
+  // A stale or made-up session id is an error, never a silent downgrade to user.
+  await assert.rejects(
+    ctrl.call("send", { sessionId: target.id, message: "impersonate", fromSessionId: "s_missing" }),
+    /refusing to send as the user/,
+  );
+
+  // CLI --home parsing: the last occurrence wins, in both spellings, and the
+  // losing home is not even probed long enough to spawn a ghost daemon.
+  const oldHome = path.join(tmp, "old-home");
+  const spaced = await runCliRaw(["--home", oldHome, "sessions", "--home", homeDir]);
+  assert.ok(spaced.stdout.includes(caller.id));
+  const equals = await runCliRaw(["--home", oldHome, `--home=${homeDir}`, "sessions"]);
+  assert.ok(equals.stdout.includes(caller.id));
+  assert.equal(fs.existsSync(path.join(oldHome, "daemon.json")), false, "the overridden home must not spawn a ghost daemon");
+  const envHome = await runCliRaw(["sessions"], { PIPI_HOME: homeDir });
+  assert.ok(envHome.stdout.includes(caller.id), "PIPI_HOME alone reaches the same daemon");
+
+  // Busy targets are honestly queued; failed or cold targets are honestly reviving.
+  const busy = (await ctrl.call("start_session", { input: { title: "Busy", agentId: "pi", cwd: workDir, message: "slow:5000:busy" } })).session;
+  await ctrl.waitUntil(() => ctrl.sessions.get(busy.id)?.status === "working");
+  const busyOut = await runCli(["send", busy.id, "echo:queued-while-working"]);
+  assert.equal(busyOut.stdout.trim(), `queued for ${busy.id} (working)`);
+
+  const failed = (await ctrl.call("start_session", { input: { title: "Failed", agentId: "pi", cwd: workDir, message: "fail:provider down" } })).session;
+  await ctrl.waitUntil(() => ctrl.sessions.get(failed.id)?.status === "failed");
+  const failedOut = await runCli(["send", failed.id, "echo:after-failure"]);
+  assert.equal(failedOut.stdout.trim(), `reviving and queued for ${failed.id} (failed)`);
+  assert.match(failedOut.stderr, /warning: target session was failed/);
+  assert.match(failedOut.stderr, /— reviving/);
+
+  // `pipi pip` carries the same attribution both when it starts the persona and
+  // when it messages the already-running one.
+  const pipFirst = await runCli(["pip", "echo:pip-first"], { PIPI_SESSION_ID: caller.id });
+  const pipId = pipFirst.stdout.trim();
+  assert.match(pipId, /^s_/);
+  await ctrl.waitUntil(async () => (await ctrl.readMessages(pipId)).lastAnswer?.includes("pip-first"), 10_000);
+  const pipFirstRaw = rawTranscript(pipId);
+  assert.ok(pipFirstRaw.includes(`<pipi-message from="${caller.id}"`), pipFirstRaw);
+  assert.ok(pipFirstRaw.includes("CLI Caller") && pipFirstRaw.includes("echo:pip-first"), pipFirstRaw);
+
+  const pipSecond = await runCli(["pip", "echo:pip-second"], { PIPI_SESSION_ID: caller.id });
+  assert.equal(pipSecond.stdout.trim(), pipId);
+  await ctrl.waitUntil(async () => (await ctrl.readMessages(pipId)).lastAnswer?.includes("pip-second"), 10_000);
+  const pipSecondRows = await ctrl.readMessages(pipId);
+  const pipSecondRaw = rawTranscript(pipId);
+  assert.ok(pipSecondRaw.includes(`<pipi-message from="${caller.id}"`), pipSecondRaw);
+  assert.equal(
+    pipSecondRows.messages.some((m) => m.role === "user" && String(m.text || "").startsWith("<pipi-message")),
+    false,
+    "a pip CLI delivery must not surface as a user bubble row",
+  );
+
+  // A failed persona is never silently trusted: `pipi pip` names the persona,
+  // its last error, and the revive-and-deliver action on stderr.
+  await ctrl.call("send", { sessionId: pipId, message: "fail:persona provider down" });
+  await ctrl.waitUntil(() => ctrl.sessions.get(pipId)?.status === "failed");
+  const pipFailed = await runCli(["pip", "echo:pip-after-failure"], { PIPI_SESSION_ID: caller.id });
+  assert.equal(pipFailed.stdout.trim(), pipId);
+  assert.match(pipFailed.stderr, new RegExp(`warning: persona ${pipId} \\(.+\\) was failed( \\(.+\\))? — reviving and delivering`));
+
+  // A stale instance file in another well-known home is a gentle stderr note,
+  // never noise in the machine-readable stdout.
+  const desktopHome = path.join(tmp, "Library", "Application Support", "dev.pipi.app", "daemon");
+  const legacyHome = path.join(tmp, ".pipi");
+  for (const other of [desktopHome, legacyHome]) {
+    fs.mkdirSync(other, { recursive: true });
+    fs.writeFileSync(path.join(other, "daemon.json"), JSON.stringify({ stale: true }));
+  }
+  const multi = await runCli(["sessions"]);
+  assert.ok(multi.stdout.includes(caller.id));
+  assert.ok(multi.stderr.includes(`multiple pipi daemon homes detected; using ${homeDir};`), multi.stderr);
+  assert.match(multi.stderr, /other daemon state exists at .*dev\.pipi\.app\/daemon/);
+  assert.match(multi.stderr, /other daemon state exists at .*\.pipi/);
 });
 
 test("external-agent bridge saves sessionFile up front and drains queued steering/follow-up turns before a single agent_settled", async (t) => {
@@ -2187,7 +2485,7 @@ test("the personal agent: one per home, opens each fresh conversation with PERSO
   });
   await configureMockAgents(ctrl, mockBin);
   const runCli = async (args) => {
-    const { stdout } = await execFileAsync(process.execPath, [CLI_SCRIPT, "--home", homeDir, ...args], { env: { ...process.env, HOME: tmp } });
+    const { stdout } = await execFileAsync(process.execPath, [CLI_SCRIPT, "--home", homeDir, ...args], { env: { ...process.env, HOME: tmp, PIPI_SESSION_ID: "" } });
     return stdout.trim();
   };
   const lastAnswer = async (id) => (await ctrl.readMessages(id)).lastAnswer ?? "";
@@ -2469,14 +2767,15 @@ test("multiple personal agents keep isolated folders, identities, avatars and de
   const bytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
   fs.writeFileSync(source, bytes);
   const withAvatar = await ctrl.call("persona_update", { sessionId: nova.id, avatar: source });
-  assert.equal(withAvatar.session.avatar, path.join(novaDir, "avatar.png"));
+  assert.equal(path.dirname(withAvatar.session.avatar), novaDir);
+  assert.match(path.basename(withAvatar.session.avatar), /^avatar-\d+\.png$/);
   assert.deepEqual(fs.readFileSync(withAvatar.session.avatar), bytes);
   fs.unlinkSync(source);
   assert.ok(fs.existsSync(withAvatar.session.avatar), "the copied avatar survives the source image being removed");
   if (process.platform !== "win32") assert.equal(fs.statSync(withAvatar.session.avatar).mode & 0o777, 0o600);
   const reset = await ctrl.call("persona_update", { sessionId: nova.id, avatar: null });
   assert.equal(reset.session.avatar, undefined);
-  assert.ok(!fs.existsSync(path.join(novaDir, "avatar.png")));
+  assert.ok(!fs.readdirSync(novaDir).some((name) => /^avatar(?:-.+)?\./.test(name)));
   await assert.rejects(ctrl.call("persona_update", { sessionId: nova.id, avatar: path.join(tmp, "avatar.exe") }), /png, jpg, jpeg, webp,? or gif/);
 
   // The default persona is protected. A custom one deletes only its own folder and registry record.
@@ -3837,15 +4136,75 @@ test("triggers: MCP tools set them up, `pipi emit` wakes the target with a <pipi
   });
   await configureMockAgents(ctrl, mockBin);
   const cli = async (...args) => {
-    const { stdout } = await execFileAsync(process.execPath, [CLI_SCRIPT, "--home", homeDir, ...args], { env: { ...process.env, HOME: tmp } });
+    const { stdout } = await execFileAsync(process.execPath, [CLI_SCRIPT, "--home", homeDir, ...args], { env: { ...process.env, HOME: tmp, PIPI_SESSION_ID: "" } });
     return stdout;
   };
   const tool = async (name, args = {}) => (await ctrl.call("tool", { name, args })).result;
   const ledger = async (trigger) => (await ctrl.call("recent_events", { trigger, limit: 20 })).events;
+  const storedTrigger = (id) => JSON.parse(fs.readFileSync(path.join(homeDir, "triggers.json"), "utf8")).triggers.find((trigger) => trigger.id === id);
 
   const hello = ctrl.events.find((e) => e.type === "hello");
   assert.deepEqual(hello.triggers.triggers, [], "the hello carries the automations, none yet");
   assert.equal(hello.triggers.pausedAll, false);
+
+  // The consolidated automations tool covers every action end to end, while hidden legacy aliases keep old callers working.
+  const auto = await tool("automations", { action: "create", name: "Auto", source: { type: "topic", topic: "suite.auto" }, prompt: "Inspect it.", once: true, cooldownMs: 10, debounceMs: 5, dedupWindowMs: 1000, maxPerHour: 20, skipIfBusy: true });
+  assert.equal(auto.trigger.name, "Auto");
+  assert.ok((await tool("automations", { action: "list" })).triggers.some((trigger) => trigger.id === auto.trigger.id));
+  const autoHelp = await tool("automations", { action: "help" });
+  assert.ok(autoHelp.help.includes("everyMinutes") && autoHelp.help.includes("cron") && autoHelp.help.includes("webhook") && autoHelp.help.includes("{{event.summary}}"));
+  const dryRun = await tool("automations", { action: "test", trigger: auto.trigger.id, mode: "dry-run", text: "sample", payload: { n: 1 } });
+  assert.equal(dryRun.dryRun, true);
+  assert.equal(dryRun.wouldFire, true);
+  const updatedAuto = await tool("automations", { action: "update", trigger: auto.trigger.id, enabled: false, name: "Auto updated" });
+  assert.equal(updatedAuto.trigger.name, "Auto updated");
+  assert.equal(updatedAuto.trigger.enabled, false);
+  assert.ok(Array.isArray((await tool("automations", { action: "events", trigger: auto.trigger.id, limit: 5 })).events));
+  assert.equal((await tool("automations", { action: "delete", trigger: auto.trigger.id })).deleted, auto.trigger.id);
+
+  // The scheduled-wake fields are not lost in consolidation: creation carries everyMinutes
+  // and skipIfBusy through the daemon, and update resetState really clears the persisted
+  // schedule state before the next read rebuilds it.
+  const scheduled = await tool("automations", {
+    action: "create",
+    name: "Consolidated patrol",
+    source: { type: "schedule", everyMinutes: 5 },
+    prompt: "Patrol the deployment.",
+    skipIfBusy: false,
+    missedPolicy: "fire-once",
+  });
+  assert.equal(scheduled.trigger.source.everyMinutes, 5);
+  assert.equal(scheduled.trigger.skipIfBusy, false);
+  assert.equal(scheduled.trigger.missedPolicy, "fire-once");
+  await ctrl.waitUntil(() => storedTrigger(scheduled.trigger.id)?.state?.nextScheduledAt > Date.now());
+  const reset = await tool("automations", { action: "update", trigger: scheduled.trigger.id, resetState: true, enabled: false });
+  assert.equal(reset.trigger.enabled, false);
+  assert.equal(reset.trigger.source.everyMinutes, 5);
+  assert.equal(reset.trigger.skipIfBusy, false);
+  const resetStored = storedTrigger(scheduled.trigger.id);
+  assert.equal(resetStored.state.fireCount, 0);
+  assert.equal(resetStored.state.nextScheduledAt, undefined, "resetState discards the stored schedule baseline");
+  const rearmed = await tool("automations", { action: "update", trigger: scheduled.trigger.id, enabled: true });
+  assert.ok(rearmed.trigger.nextAt > Date.now(), "the schedule rebuilds its next run after the reset");
+  assert.equal((await tool("automations", { action: "delete", trigger: scheduled.trigger.id })).deleted, scheduled.trigger.id);
+
+  const legacy = await tool("trigger_create", { name: "Legacy", source: { type: "topic", topic: "suite.legacy" }, prompt: "Inspect it." });
+  assert.equal((await tool("trigger_update", { trigger: legacy.trigger.id, enabled: false })).trigger.enabled, false);
+  assert.equal((await tool("trigger_test", { trigger: legacy.trigger.id, mode: "dry-run" })).dryRun, true);
+  assert.ok(Array.isArray((await tool("events_recent", { trigger: legacy.trigger.id })).events));
+  assert.ok((await tool("triggers_list")).triggers.some((trigger) => trigger.id === legacy.trigger.id));
+  assert.equal((await tool("trigger_delete", { trigger: legacy.trigger.id })).deleted, legacy.trigger.id);
+
+  // The hidden compatibility aliases pass the same scheduled-wake fields through unchanged.
+  const legacySchedule = await tool("trigger_create", { name: "Legacy patrol", source: { type: "schedule", everyMinutes: 5 }, prompt: "Patrol compatibly.", skipIfBusy: false });
+  assert.equal(legacySchedule.trigger.source.everyMinutes, 5);
+  assert.equal(legacySchedule.trigger.skipIfBusy, false);
+  await ctrl.waitUntil(() => storedTrigger(legacySchedule.trigger.id)?.state?.nextScheduledAt > Date.now());
+  const legacyReset = await tool("trigger_update", { trigger: legacySchedule.trigger.id, resetState: true, enabled: false });
+  assert.equal(legacyReset.trigger.enabled, false);
+  assert.equal(legacyReset.trigger.skipIfBusy, false);
+  assert.equal(storedTrigger(legacySchedule.trigger.id).state.nextScheduledAt, undefined);
+  assert.equal((await tool("trigger_delete", { trigger: legacySchedule.trigger.id })).deleted, legacySchedule.trigger.id);
 
   const { session: pip } = await ctrl.call("start_session", { input: { persona: true, agentId: "pi", message: "hello" } });
   await ctrl.waitUntil(async () => (await ctrl.readMessages(pip.id)).lastAnswer?.includes("hello"));
@@ -3894,6 +4253,45 @@ test("triggers: MCP tools set them up, `pipi emit` wakes the target with a <pipi
   assert.equal(afterNoop.status, "idle");
   assert.equal(ctrl.sessions.get(pip.id)?.unread, false, "a noop turn leaves no unread mark");
   assert.ok(!afterNoop.messages.some((m) => m.role === "assistant" && m.text.includes("<pipi-noop")), "the marker never reaches the conversation");
+
+  // skipIfBusy is daemon knowledge: a working session target is skipped without penalty, and the wake is in the ledger.
+  const { session: busyTarget } = await ctrl.call("start_session", { input: { agentId: "pi", cwd: workDir, title: "Busy target", message: "slow:900:occupied" } });
+  await ctrl.waitUntil(() => ctrl.sessions.get(busyTarget.id)?.status === "working");
+  const busyWake = await tool("trigger_create", { name: "Busy wake", source: { type: "topic", topic: "busy.ping" }, target: { type: "session", sessionId: busyTarget.id }, prompt: "Check the busy target.", skipIfBusy: true });
+  assert.match(await cli("emit", "busy.ping"), /^skipped_busy	Busy wake/);
+  const busyEntry = (await ledger(busyWake.trigger.id))[0];
+  assert.equal(busyEntry.outcome, "skipped_busy");
+  assert.match(busyEntry.reason, /working|blocked/);
+  await ctrl.waitUntil(async () => (await ctrl.readMessages(busyTarget.id)).status === "idle");
+  assert.ok(!(await ctrl.readMessages(busyTarget.id)).messages.some((m) => m.role === "user" && String(m.text ?? m.content).includes("<pipi-event")), "a skipped busy wake is not queued behind the run");
+
+  // A session target that is gone permanently pauses the trigger instead of spinning on every event.
+  const goneWake = await tool("trigger_create", { name: "Gone target", source: { type: "topic", topic: "gone.ping" }, target: { type: "session", sessionId: "s_missing" }, prompt: "This cannot land." });
+  assert.match(await cli("emit", "gone.ping"), /^error	Gone target/);
+  const goneNow = await ctrl.waitUntil(async () => (await ctrl.call("list_triggers")).triggers.find((trigger) => trigger.id === goneWake.trigger.id && !trigger.enabled));
+  assert.equal(goneNow.disabledReason, "Target session no longer exists");
+
+  // A failed event turn reporting a provider limit backs the trigger off; the next event is muted before delivery.
+  const limited = await tool("trigger_create", { name: "Limited", source: { type: "topic", topic: "limited.ping" }, prompt: "fail-event:provider usage_limit exceeded (429)" });
+  assert.match(await cli("emit", "limited.ping"), /^fired	Limited/);
+  const backedOff = await ctrl.waitUntil(async () => (await ctrl.call("list_triggers")).triggers.find((trigger) => trigger.id === limited.trigger.id && trigger.backoffUntil > Date.now()));
+  assert.ok(backedOff.backoffUntil > Date.now());
+  assert.match(await cli("emit", "limited.ping"), /^rate_limited	Limited/);
+  const limitedEvents = await ledger(limited.trigger.id);
+  assert.deepEqual(limitedEvents.map((entry) => entry.outcome), ["rate_limited", "fired"]);
+
+  // The CLI creates a recurring wake without hand-writing JSON, and baseline testing explains it.
+  const createdOut = await cli("triggers", "create", "--name", "Patrol", "--every", "15", "--prompt", "Check the deployment.", "--persona", "default", "--missed", "fire-once");
+  const patrolId = createdOut.trim().split("\t")[0];
+  assert.match(createdOut, /^trg_[0-9a-f]+\ton\tPatrol\tnext /);
+  const patrol = (await ctrl.call("list_triggers")).triggers.find((trigger) => trigger.id === patrolId);
+  assert.equal(patrol.source.everyMinutes, 15);
+  assert.equal(patrol.missedPolicy, "fire-once");
+  assert.equal(patrol.skipIfBusy, true);
+  const baseline = JSON.parse(await cli("triggers", "test", patrolId, "--mode", "baseline"));
+  assert.equal(baseline.schedule, "every 15 minutes");
+  assert.equal(baseline.nextAtMs, patrol.nextAt);
+  assert.match(await cli("triggers", "rm", patrolId), new RegExp(`removed ${patrolId}`));
 
   // A webhook: the secret is shown to the person, never to an agent's listing; the wrong one is refused.
   const hook = (await ctrl.call("create_trigger", { trigger: { name: "Deploys", source: { type: "webhook" }, target: { type: "persona" }, prompt: "A deploy finished." } })).trigger;
@@ -4004,6 +4402,6 @@ test("an enabled trigger keeps the daemon up with no window, survives a restart,
   assert.equal(alive(pid), true, "the restored trigger holds the new daemon too");
 
   // Paused from the CLI — never a window — the daemon has nothing left to wait for.
-  await execFileAsync(process.execPath, [CLI_SCRIPT, "--home", homeDir, "triggers", "pause-all"], { env: { ...process.env, ...env } });
+  await execFileAsync(process.execPath, [CLI_SCRIPT, "--home", homeDir, "triggers", "pause-all"], { env: { ...process.env, ...env, PIPI_SESSION_ID: "" } });
   assert.equal(await gone(pid), true, "the daemon exits once nothing is watching");
 });

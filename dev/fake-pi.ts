@@ -16,6 +16,9 @@ import type { Backend } from "../store/backend";
  * transport answers RPC commands from memory and plays a short run when
  * prompted, in the record shapes of `docs/pi/json.md`. No process, no disk.
  */
+/** Test-only handle into the scripted daemon registry, so harness steps can imitate an outside daemon push. */
+export const fakeDaemonHarness: { updateSession?: (id: string, patch: Partial<DaemonSession>) => boolean } = {};
+
 export interface FakeOptions {
   /** No provider is connected: no models, as a fresh install. */
   noModels?: boolean;
@@ -1461,10 +1464,20 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
       webhook: { url: webhookUrl(trigger.id), ...(triggerState.webhookPort ? {} : { ephemeral: true }) },
     };
   };
+  const fakeScheduleNextAt = (source: TriggerInput["source"], at: number): number | undefined => {
+    if (source?.type !== "schedule") return undefined;
+    if (source.everyMinutes) return at + source.everyMinutes * 60_000;
+    if (source.at) {
+      const when = Date.parse(source.at);
+      return Number.isFinite(when) && when > at ? when : undefined;
+    }
+    return at + 60_000;
+  };
   const createFakeTrigger = (input: TriggerInput): Trigger => {
     if (!input.source) throw new Error("A trigger needs a source");
     if (!input.target) throw new Error("A trigger needs a target");
     const at = Date.now();
+    const recurring = input.source.type === "schedule" && Boolean(input.source.cron || input.source.everyMinutes);
     const trigger = withAddress({
       id: `t_fake_${++triggerSeq}`,
       name: input.name || "Untitled",
@@ -1474,7 +1487,14 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
       guard: { dedupWindowMs: 60_000, debounceMs: input.source.type === "fs" ? 1500 : 0, cooldownMs: 0, maxPerHour: 30, ...input.guard },
       target: input.target,
       prompt: input.prompt ?? "",
-      ...(input.once ? { once: true } : {}),
+      ...(input.once || (input.source.type === "schedule" && input.source.at) ? { once: true } : {}),
+      ...(input.source.type === "schedule"
+        ? {
+            missedPolicy: input.missedPolicy ?? (recurring ? "skip" : "fire-once"),
+            skipIfBusy: input.skipIfBusy ?? recurring,
+            ...(fakeScheduleNextAt(input.source, at) ? { nextAt: fakeScheduleNextAt(input.source, at) } : {}),
+          }
+        : {}),
       createdAt: at,
       updatedAt: at,
       createdBy: "user",
@@ -1508,7 +1528,13 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
       const polled = trigger.source.type === "http" || trigger.source.type === "command";
       if (polled) replaceTrigger({ ...trigger, watch: { checkedAt: at, value: SAMPLE_READING, matched: false } });
       pushTriggers();
-      return polled ? { mode: "baseline", ok: true, currentValue: SAMPLE_READING, conditionMet: false } : { mode: "baseline", ok: true };
+      if (polled) return { mode: "baseline", ok: true, currentValue: SAMPLE_READING, conditionMet: false };
+      if (trigger.source.type === "schedule") {
+        const source = trigger.source;
+        const schedule = source.everyMinutes ? `every ${source.everyMinutes} minutes` : source.cron ? `cron \`${source.cron}\`` : "one-shot reminder";
+        return { mode: "baseline", ok: true, schedule, nextAt: trigger.nextAt ? new Date(trigger.nextAt).toISOString() : undefined, nextAtMs: trigger.nextAt, missedPolicy: trigger.missedPolicy, skipIfBusy: trigger.skipIfBusy };
+      }
+      return { mode: "baseline", ok: true };
     }
     const summary = `Test event for ${trigger.name}`;
     const envelope = `<pipi-event id="e_fake" trigger="${trigger.id}" name="${trigger.name}" source="${trigger.source.type}" at="${at}" summary="${summary}" test="true">\n${trigger.prompt}\n</pipi-event>`;
@@ -1548,6 +1574,13 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
   };
 
   const pushDaemon = (s: FakeDaemonSession) => daemonCallbacks?.onSession(daemonInfo(s));
+  fakeDaemonHarness.updateSession = (id, patch) => {
+    const session = [...daemonSessions.values()].find((known) => known.id === id || known.personaId === id);
+    if (!session) return false;
+    Object.assign(session, patch);
+    pushDaemon(session);
+    return true;
+  };
   const fakeSessionUnseen = (s: FakeDaemonSession) => !s.viewers || s.viewing === false;
   const bumpFakeUnread = (s: FakeDaemonSession, count = 1) => {
     s.unreadCount = Math.max(0, Math.floor(s.unreadCount ?? (s.unread ? 1 : 0))) + Math.max(1, Math.floor(count));
@@ -2127,12 +2160,14 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
             pushDaemon(s);
           }
         },
-        async updatePersona(sessionId: string, update: { name?: string; avatar?: string | null; coat?: import("../mascot/geometry").CoatId | null }) {
+        async updatePersona(sessionId: string, update: { name?: string; avatar?: string | null; clearAvatar?: boolean; coat?: import("../mascot/geometry").CoatId | null; description?: string; persona?: string }) {
           const s = daemonSessions.get(sessionId);
           if (!s?.persona) throw new Error("no such Super Agent");
           if (update.name?.trim()) s.title = update.name.trim();
-          if (update.avatar !== undefined) s.avatar = update.avatar || undefined;
+          if (update.clearAvatar === true || update.avatar === null || update.avatar === "") s.avatar = undefined;
+          else if (update.avatar !== undefined) s.avatar = update.avatar;
           if (update.coat !== undefined) s.coat = update.coat || undefined;
+          if (update.description !== undefined) s.description = update.description.trim() || undefined;
           pushDaemon(s);
           return daemonInfo(s);
         },

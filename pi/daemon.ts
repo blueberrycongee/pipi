@@ -555,8 +555,11 @@ export class DaemonClient {
     this.notify("file", { sessionId, file: file ?? null });
   }
 
-  /** Renames a personal agent and/or replaces (`undefined` leaves, `null` resets) its avatar. */
-  async updatePersona(sessionId: string, update: { name?: string; avatar?: string | null; coat?: CoatId | null }): Promise<DaemonSession> {
+  /** Updates a personal agent's identity (`undefined` leaves each field unchanged; `null`/empty avatar resets it). */
+  async updatePersona(
+    sessionId: string,
+    update: { name?: string; avatar?: string | null; clearAvatar?: boolean; coat?: CoatId | null; description?: string; persona?: string },
+  ): Promise<DaemonSession> {
     const res = await this.call<{ session: DaemonSession }>("persona_update", { sessionId, ...update });
     return res.session;
   }

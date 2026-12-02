@@ -44,7 +44,7 @@ test("Windows CLI bin falls back to a conventional per-user Programs directory",
   assert.equal(windowsCliBinDir(String.raw`C:\Users\Jane`, env), String.raw`C:\Users\Jane\AppData\Local\Programs\pipi`);
 });
 
-test("Windows pipi.cmd embeds the real node, CLI and home with batch-safe quoting", () => {
+test("Windows pipi.cmd embeds the real node and CLI, with home only as a PIPI_HOME fallback", () => {
   const script = cliShimScript({
     nodePath: String.raw`C:\Node 22%\node.exe`,
     cliPath: String.raw`C:\Program Files\pipi\pipi-cli.mjs`,
@@ -55,11 +55,14 @@ test("Windows pipi.cmd embeds the real node, CLI and home with batch-safe quotin
     script,
     String.raw`@echo off` +
       "\r\n" +
-      String.raw`"C:\Node 22%%\node.exe" "C:\Program Files\pipi\pipi-cli.mjs" --home "D:\pipi home%%" %*` +
+      String.raw`if not defined PIPI_HOME set "PIPI_HOME=D:\pipi home%%"` +
+      "\r\n" +
+      String.raw`"C:\Node 22%%\node.exe" "C:\Program Files\pipi\pipi-cli.mjs" %*` +
       "\r\n" +
       String.raw`exit /b %ERRORLEVEL%` +
       "\r\n",
   );
+  assert.ok(!script.includes("--home"), "the shim must not pin an unoverridable positional --home");
 });
 
 test("POSIX pipi shim embeds the resolved node executable and survives hostile home paths", async (t) => {
@@ -69,7 +72,7 @@ test("POSIX pipi shim embeds the resolved node executable and survives hostile h
   const home = path.join(tmp, "home dir $x 'q'");
   fs.mkdirSync(home, { recursive: true });
   const cliPath = path.join(tmp, "fake cli.js");
-  fs.writeFileSync(cliPath, `process.stdout.write(JSON.stringify(process.argv.slice(2)))\n`);
+  fs.writeFileSync(cliPath, `process.stdout.write(JSON.stringify({ args: process.argv.slice(2), home: process.env.PIPI_HOME || null }))\n`);
 
   const installed = await installPipiCli({
     home,
@@ -83,8 +86,14 @@ test("POSIX pipi shim embeds the resolved node executable and survives hostile h
 
   const shim = fs.readFileSync(installed.path, "utf8");
   assert.ok(!shim.includes("exec node "), "the shim must not depend on a bare node lookup");
+  assert.ok(!shim.includes("--home"), "the shim must not pin an unoverridable positional --home");
   assert.ok(fs.statSync(installed.path).mode & 0o111, "the shim is executable");
 
-  const { stdout } = await execFileAsync(installed.path, ["hello world"]);
-  assert.deepEqual(JSON.parse(stdout), ["--home", home, "hello world"]);
+  const run = async (args, env = {}) => {
+    const { stdout } = await execFileAsync(installed.path, args, { env: { ...process.env, ...env } });
+    return JSON.parse(stdout);
+  };
+  assert.deepEqual(await run(["hello world"], { PIPI_HOME: "" }), { args: ["hello world"], home }, "the install-time home is only the fallback");
+  assert.deepEqual(await run(["hello world"], { PIPI_HOME: "/tmp/inherited-home" }), { args: ["hello world"], home: "/tmp/inherited-home" }, "an inherited PIPI_HOME wins over the shim default");
+  assert.deepEqual(await run(["--home", "/tmp/manual-home", "hello world"], { PIPI_HOME: "" }), { args: ["--home", "/tmp/manual-home", "hello world"], home }, "an explicit --home passes through untouched for the CLI's last-wins parser");
 });

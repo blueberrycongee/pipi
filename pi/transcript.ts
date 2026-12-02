@@ -2947,6 +2947,22 @@ export function toolSummary(name: string, args: Record<string, unknown>, lang: L
       return trFor(lang, "the session tree", "会话树");
     case "agents_list":
       return trFor(lang, "available agents & models", "可用智能体与模型");
+    case "automations": {
+      const action = pick("action");
+      const target = pick("name", "trigger");
+      return [action, target].filter(Boolean).join(" · ");
+    }
+    case "event_emit":
+      return pick("topic");
+    case "triggers_list":
+      return trFor(lang, "list automations", "列出自动化");
+    case "events_recent":
+      return trFor(lang, "automation events", "自动化事件");
+    case "trigger_create":
+    case "trigger_update":
+    case "trigger_delete":
+    case "trigger_test":
+      return pick("name", "trigger");
     default: {
       const first = pick("path", "file_path", "command", "query", "pattern", "url", "name", "prompt", "description");
       if (first) return first;

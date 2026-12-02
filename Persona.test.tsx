@@ -159,7 +159,7 @@ test("creating personal agents keeps each in the top persona area and their work
   });
   await app.waitFor("text:What are we building?");
 
-  // Existing personas are all pinned at the top; their folders never become projects.
+  // Existing personas stand in the Super Agents list; their folders never become projects.
   expect(app.accessibility("id:sidebar-pip")?.label).toBe("Pip");
   expect(app.count("id:sidebar-persona-researcher >> text:Researcher")).toBe(1);
   expect(app.count("id:sidebar-workspaces >> text:persona")).toBe(0);
@@ -361,6 +361,55 @@ test("a custom persona avatar is the running cue in the sidebar and the tab stri
   await app.waitFor("label:Refactor the transcript reducer");
   expect(app.count("id:tab-0 >> id:tab-running-persona-nebula")).toBe(1);
   expect(app.count("id:tab-0 >> id:tab-running-persona-nebula >> label:Super Agent avatar")).toBe(1);
+});
+
+
+test("a daemon-pushed persona rename and avatar refresh the sidebar, header and tab live", async () => {
+  const now = Date.now();
+  const patch = encodeURIComponent(
+    JSON.stringify({
+      title: "Nova Prime",
+      avatar: personaAvatarFixture.url,
+      description: "A researcher with a new face.",
+    }),
+  );
+  const app = await launch({
+    "harness.then": `900:persona:s_nova:${patch}`,
+    "harness.daemonSessions": JSON.stringify([
+      {
+        id: "s_nova",
+        title: "Nova",
+        titleLocked: true,
+        persona: true,
+        personaId: "nova",
+        coat: "calico",
+        cwd: "/Users/pip/.pipi/personas/nova",
+        agentId: "pi",
+        agentName: "Pi",
+        driver: "pi",
+        runtimeMode: "full-access",
+        status: "idle",
+        unread: false,
+        loaded: true,
+        depth: 0,
+        createdAt: now - 10_000,
+        lastActive: now - 1_000,
+      },
+    ]),
+  });
+  await app.waitFor("text:What are we building?");
+  expect(app.count("id:sidebar-persona-nova >> text:Nova")).toBe(1);
+
+  await app.waitUntil(() => app.count("id:sidebar-persona-nova >> text:Nova Prime") === 1, { timeout: 5000 });
+  expect(app.count("id:sidebar-persona-nova >> text:Nova")).toBe(0);
+  await app.waitUntil(() => app.count("id:sidebar-persona-nova >> label:Super Agent avatar") === 1, { timeout: 5000 });
+
+  await app.press("id:sidebar-persona-nova");
+  await openPersonaConversation(app);
+  await app.waitUntil(() => app.count("id:persona-header >> text:Nova Prime") > 0);
+  expect(app.count("id:persona-header >> text:Nova")).toBe(0);
+  expect(app.accessibility("id:persona-header-avatar")?.label).toBe("Super Agent avatar");
+  expect(app.count("id:tab-0 >> text:Nova Prime")).toBe(1);
 });
 
 test("engine choices are remembered independently for each personal agent", async () => {

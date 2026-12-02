@@ -41,7 +41,14 @@ test("read-only allows only genuinely read-only session tools through the tool w
   for (const name of ["agents_list", "workspaces_list", "sessions_list", "session_read", "triggers_list", "events_recent"]) {
     assert.equal(controlOpAllowed(CLIENT_SCOPE_READ_ONLY, { type: "tool", name }), true, name);
   }
-  for (const name of ["session_send", "session_start", "session_stop", "message_edit", "present_files", "trigger_create", "trigger_update", "trigger_delete", "trigger_test", "event_emit", "unknown_tool"]) {
+  for (const action of ["list", "events", "help"]) {
+    assert.equal(controlOpAllowed(CLIENT_SCOPE_READ_ONLY, { type: "tool", name: "automations", args: { action } }), true, `automations ${action}`);
+  }
+  for (const action of ["create", "update", "delete", "test"]) {
+    assert.equal(controlOpAllowed(CLIENT_SCOPE_READ_ONLY, { type: "tool", name: "automations", args: { action } }), false, `automations ${action}`);
+  }
+  assert.equal(controlOpAllowed(CLIENT_SCOPE_READ_ONLY, { type: "tool", name: "automations" }), false, "automations without a known read action");
+  for (const name of ["session_send", "session_start", "session_stop", "message_edit", "persona_create", "persona_update", "present_files", "trigger_create", "trigger_update", "trigger_delete", "trigger_test", "event_emit", "unknown_tool"]) {
     assert.equal(controlOpAllowed(CLIENT_SCOPE_READ_ONLY, { type: "tool", name }), false, name);
   }
 });

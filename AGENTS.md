@@ -35,12 +35,14 @@ multi-agent orchestration, and settings.
   virtual `Transport` so `PiClient` speaks the same protocol while the
   daemon owns the processes — detach never kills, and a session blocked on
   an approval replays its dialog to whoever attaches next. Agents inside
-  sessions get the same nine tools (`agents_list`, `workspaces_list`,
-  `sessions_list`, `session_read`, `session_send`, `session_start`,
-  `session_stop`, `message_edit`, `present_files`) over a
-  per-session-token HTTP MCP endpoint — Pi through
+  sessions get a role-scoped MCP surface over a per-session-token HTTP
+  endpoint — ordinary coding sessions see the nine core tools
+  (`agents_list`, `workspaces_list`, `sessions_list`, `session_read`,
+  `session_send`, `session_start`, `session_stop`, `present_files`,
+  `event_emit`), while Super Agents additionally see `message_edit`,
+  `persona_create`, `persona_update`, and `automations`. Pi uses
   `sidecar/pipi-orchestrator-extension.mjs` (which mirrors the daemon's
-  tool list), Claude/Codex/ACP through the `sidecar/pipi-mcp-stdio.mjs`
+  tool list), Claude/Codex/ACP use the `sidecar/pipi-mcp-stdio.mjs`
   proxy — and the `pipi` CLI (`sidecar/pipi-cli.mjs`, with a blocking
   `wait`) is the same control channel for scripts and outside agents.
   Child sessions never exceed the parent's runtime mode.
@@ -145,17 +147,24 @@ multi-agent orchestration, and settings.
   pinned ones are tiles — an avatar alone, the name its label and tooltip —
   on a grid that balances itself (1, 2 or 3 across; four are 2×2; then three
   columns, nine at most), the rest are rows under it. `pinnedPersonalAgentIds`
-  in prefs is the grid's order (`null`: Pip alone; `[]` is remembered as
-  empty) and `personaOrder` stays the whole order, pinned first
-  (`placePersonalAgent`). A drag is the sidebar's own (`registerZoneDrag`,
-  `zoneDragTouches` in `views/sidebar-drag.tsx`), and what it shows is the
-  layout a release leaves (`boardOrder`): tiles are absolute in their slots
-  and spring there on transforms, rows wear their offset as a transform, and
-  only the grid's and the list's heights go through a scoped
-  `animateLayout` — never `animateNextLayout`, which a running chat would
-  wear. The carried one is a preview over the board that cross-fades between
-  a row's face and a tile's as it crosses the grid's foot; the tile or row it
-  came from is hidden until the preview has landed on it.
+  in prefs is the grid's order (`null`: nothing pinned, so Pip is an ordinary
+  row; `[]` is remembered as empty) and `personaOrder` stays the whole order,
+  pinned first (`placePersonalAgent`). A drag is the sidebar's own
+  (`registerZoneDrag`, `zoneDragTouches` in `views/sidebar-drag.tsx`), and
+  what it shows is the layout a release leaves (`boardOrder`): tiles are
+  absolute in their slots and spring there on transforms, rows wear their
+  offset as a transform, and only the grid's and the list's heights go
+  through a scoped `animateLayout` — never `animateNextLayout`, which a
+  running chat would wear. The carried one is a preview over the board that
+  cross-fades between a row's face and a tile's as it crosses the grid's
+  foot; once the tile face is on the grid it uses the receiving slot's real
+  width and height as layout (never a scaleX-stretched squircle), the resting
+  tile's own quiet plate under the lift shadow, and the same 24pt avatar. A
+  committed release retires the dashed receiving slot at once, the hidden
+  real tile or row settles its own flow/stretch springs immediately, and the
+  preview's morph, lift, position and size all finish before the 120ms
+  handover fade — so the tile underneath is geometrically identical when it
+  is revealed.
 - A chat needs no project. 闲聊 lives as a special built-in workspace inside
   工作区 (and in the welcome folder picker) — never crowding 新会话 at the
   sidebar's top — starting a session in `<dataDir>/chat/` (`chatFolder` in
@@ -345,11 +354,12 @@ multi-agent orchestration, and settings.
   shown with the click, and that nothing passes through while the agent loads;
   `nsh test SwitchFilm.test.tsx --target macos` films the changes into
   `.nsh/shots/switch-*.png` (compare frames: the fades do not show in `texts()`)
-- `nsh test PersonaGrid.test.tsx` — the Super Agents board: Pip alone pinned
-  by default, the menu's pin and unpin and the grid's balance as it fills, a
-  tile dragged along the grid, down into the list and a row up onto it, the
-  empty grid's receiving slot, Escape, reduced motion, a tile's unread and
-  running marks, and a tile dragged out as a split;
+- `nsh test PersonaGrid.test.tsx` — the Super Agents board: nothing pinned by
+  default, the menu's pin and unpin from zero and the grid's balance as it
+  fills, a tile dragged along the grid, down into the list and a row up onto
+  it, the empty grid's receiving slot and the preview-to-tile geometry at
+  handoff, Escape, reduced motion, a tile's unread and running marks, and a
+  tile dragged out as a split;
   `nsh test lib/persona-grid.test.ts` — the geometry and where a drop lands
 - `nsh test Tabs.test.tsx` — the strip: sidebar clicks navigating in the
   current tab, `+`/⌘T/⌘-click/"Open in New Tab" opening new tabs, no preview

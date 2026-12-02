@@ -1,9 +1,11 @@
 // Stdio-to-HTTP MCP proxy (`sidecar/pipi-mcp-stdio.mjs`):
 //
 // Injected into external coordinator agents (`Claude Code`, `Codex`, `ACP`) so they
-// receive the same seven session tools (`agents_list`, `workspaces_list`, `sessions_list`,
-// `session_read`, `session_send`, `session_start`, `session_stop`) as Pi — the daemon resolves the
-// calling session from this proxy's injected bearer token.
+// receive the daemon's role-scoped MCP surface (the core session tools, `present_files`,
+// `event_emit`, and for Super Agents `message_edit`/`persona_*`/`automations`) as Pi.
+// It is a transparent JSON-RPC stdio ↔ HTTP proxy, so role-scoped `tools/list`,
+// hidden compatibility aliases in `tools/call`, and `resources/list`/`resources/read`
+// all flow through unchanged; the daemon resolves the caller from the injected bearer token.
 const endpoint = process.env.PIPI_ORCHESTRATOR_URL || "";
 const token = process.env.PIPI_ORCHESTRATOR_TOKEN || "";
 

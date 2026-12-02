@@ -327,6 +327,65 @@ test("command modes: non-empty output and a non-zero exit fire on the edge, and 
   assert.match(errors[0].reason, /could not run/);
 });
 
+test("command stderr is diagnosable, opt-in as watched output, and nonzero failures carry a stderr preview", async (t) => {
+  let result = { stdout: "", stderr: "browser ready on stderr\n", code: 0 };
+  const { make, fired, clock } = setup(t, { runCommand: async () => result });
+  const engine = make();
+  const quietStdout = engine.create({ name: "Ego probe", source: { type: "command", command: "ego-browser nodejs -e true", intervalSeconds: 15 }, target: { type: "persona" } });
+  const baseline = await engine.test(quietStdout.id, { mode: "baseline" });
+  assert.equal(baseline.exitCode, 0);
+  assert.equal(baseline.currentValue, "");
+  assert.equal(baseline.stderr, "browser ready on stderr");
+  assert.match(baseline.warning, /stdout is empty while stderr produced output/);
+  assert.match(baseline.hint, /includeStderr: true/);
+
+  const merged = engine.create({ name: "Ego watch", source: { type: "command", command: "ego-browser nodejs -e true", includeStderr: true, intervalSeconds: 15 }, target: { type: "persona" } });
+  await clock.advance(0);
+  assert.equal(fired.length, 0, "the first merged reading is only the baseline");
+  assert.equal(engine.find(merged.id).state.command.value, "browser ready on stderr");
+  result = { stdout: "", stderr: "browser ready on stderr\nnew diagnostic\n", code: 0 };
+  await clock.advance(15_000);
+  assert.equal(fired.length, 1);
+  assert.equal(fired[0].event.topic, "command.changed");
+  assert.match(fired[0].event.text, /new diagnostic/);
+
+  const failing = engine.create({ name: "Failing command", source: { type: "command", command: "healthcheck", mode: "on-exit-nonzero", intervalSeconds: 15 }, target: { type: "persona" } });
+  result = { stdout: "", stderr: "connection refused by upstream\n", code: 7 };
+  await clock.advance(15_000);
+  const failure = fired.find((item) => item.trigger === failing.id);
+  assert.equal(failure.event.topic, "command.failed");
+  assert.match(failure.event.summary, /stderr: connection refused by upstream/);
+  assert.equal(failure.event.payload.stderr, "connection refused by upstream");
+});
+
+test("changing a command source rebuilds its baseline, and resetState explicitly rebases an unchanged source", async (t) => {
+  let result = { stdout: "", stderr: "", code: 0 };
+  const { make, fired, clock } = setup(t, { runCommand: async () => result });
+  const engine = make();
+  const trigger = engine.create({ name: "CI", source: { type: "command", command: "old-command", intervalSeconds: 15 }, target: { type: "persona" } });
+  await clock.advance(0);
+  assert.equal(engine.find(trigger.id).state.command.value, "");
+
+  // The new command prints something on its first run, but that reading is its own baseline — not a change from the old command.
+  result = { stdout: "fresh output\n", stderr: "", code: 0 };
+  engine.update(trigger.id, { source: { type: "command", command: "new-command", intervalSeconds: 15 } });
+  assert.equal(engine.find(trigger.id).state.command, undefined, "a material source edit drops the old baseline immediately");
+  await clock.advance(15_000);
+  assert.equal(fired.length, 0);
+  assert.equal(engine.find(trigger.id).state.command.value, "fresh output");
+  result = { stdout: "fresh output v2\n", stderr: "", code: 0 };
+  await clock.advance(15_000);
+  assert.equal(fired.length, 1, "only movement after the new baseline fires");
+
+  // Explicit resetState rebuilds the baseline even when the source text is unchanged.
+  result = { stdout: "fresh output v3\n", stderr: "", code: 0 };
+  engine.update(trigger.id, { resetState: true });
+  assert.equal(engine.find(trigger.id).state.command, undefined);
+  await clock.advance(15_000);
+  assert.equal(fired.length, 1, "the reset reading is a baseline, not a phantom change");
+  assert.equal(engine.find(trigger.id).state.command.value, "fresh output v3");
+});
+
 test("cron: five fields in local time, with lists, ranges, steps, names and the day-of-month/day-of-week rule", () => {
   const at = (y, mo, d, h, mi) => new Date(y, mo - 1, d, h, mi, 0).getTime();
   const next = (expr, from) => new Date(nextCronTime(parseCron(expr), from));
@@ -378,6 +437,258 @@ test("a cron schedule fires on its minute; a one-shot fires once and turns itsel
   const again = engine.update(once.id, { enabled: true, source: { at: new Date(2026, 2, 4, 12, 0, 0).toISOString() } });
   assert.equal(again.enabled, true);
   assert.throws(() => engine.create({ name: "Both", source: { type: "schedule", cron: "* * * * *", at: "2026-03-04T00:00:00Z" }, target: { type: "persona" } }), /either/);
+});
+
+test("everyMinutes is validated, advances on a fixed cadence, persists its schedule, and describes its next run", async (t) => {
+  const ctx = setup(t);
+  const strict = ctx.make();
+  const makeEvery = (everyMinutes) => () => strict.create({ name: "Heartbeat", source: { type: "schedule", everyMinutes }, target: { type: "session", sessionId: "s_1" } });
+  assert.throws(makeEvery(4), /source\.everyMinutes must be an integer from 5 to 10080/);
+  assert.throws(makeEvery(10081), /source\.everyMinutes/);
+  assert.throws(makeEvery(2.5), /integer/);
+  strict.stop();
+
+  const engine = ctx.make({ minScheduleIntervalMinutes: 1 });
+  const start = clockTime(ctx.clock);
+  const wake = engine.create({ name: "Heartbeat", source: { type: "schedule", everyMinutes: 2 }, target: { type: "session", sessionId: "s_1" }, prompt: "Check in." });
+  const firstDue = start + 2 * 60_000;
+  assert.equal(engine.view(wake).nextAt, firstDue);
+  assert.equal(engine.view(wake).skipIfBusy, true, "recurring wakes skip a busy target by default");
+  assert.equal(engine.view(wake).missedPolicy, "skip");
+  assert.equal(engine.find(wake.id).state.nextScheduledAt, firstDue);
+
+  const baseline = await engine.test(wake.id, { mode: "baseline" });
+  assert.deepEqual(
+    { ok: baseline.ok, schedule: baseline.schedule, nextAtMs: baseline.nextAtMs, missedPolicy: baseline.missedPolicy, skipIfBusy: baseline.skipIfBusy },
+    { ok: true, schedule: "every 2 minutes", nextAtMs: firstDue, missedPolicy: "skip", skipIfBusy: true },
+  );
+
+  await ctx.clock.advance(2 * 60_000);
+  assert.equal(ctx.fired.length, 1);
+  assert.equal(ctx.fired[0].event.topic, "schedule.every");
+  assert.equal(ctx.fired[0].event.payload.scheduledFor, new Date(firstDue).toISOString());
+  assert.equal(engine.find(wake.id).state.lastScheduledFor, firstDue);
+  assert.equal(engine.find(wake.id).state.nextScheduledAt, firstDue + 2 * 60_000);
+  await ctx.clock.advance(2 * 60_000);
+  assert.equal(ctx.fired.length, 2);
+  assert.equal(ctx.fired[1].event.payload.scheduledFor, new Date(firstDue + 2 * 60_000).toISOString());
+  assert.equal(engine.view(wake).nextAt, firstDue + 4 * 60_000, "the cadence does not drift by delivery time");
+});
+
+function clockTime(clock) {
+  return clock.now();
+}
+
+test("a missed recurring wake defaults to skip: one ledger entry, no pile-up, then the next future slot", async (t) => {
+  const ctx = setup(t);
+  let engine = ctx.make({ minScheduleIntervalMinutes: 1 });
+  const wake = engine.create({ name: "Heartbeat", source: { type: "schedule", everyMinutes: 1 }, target: { type: "persona" } });
+  const firstDue = engine.find(wake.id).state.nextScheduledAt;
+  engine.stop();
+  await ctx.clock.advance(10 * 60_000);
+
+  engine = ctx.make({ minScheduleIntervalMinutes: 1 });
+  engine.load();
+  await ctx.clock.advance(0);
+  assert.equal(ctx.fired.length, 0, "ten stale wakes are not replayed");
+  const entry = engine.recentEvents({ trigger: wake.id })[0];
+  assert.equal(entry.outcome, "skipped_missed");
+  assert.match(entry.reason, /asleep or restarted/);
+  assert.match(entry.summary, /Missed 10 scheduled wakes/);
+  const restored = engine.find(wake.id);
+  assert.equal(restored.state.lastScheduledFor, firstDue + 9 * 60_000);
+  assert.equal(restored.state.nextScheduledAt, firstDue + 10 * 60_000);
+  assert.equal(engine.view(wake).nextAt, firstDue + 10 * 60_000);
+
+  await ctx.clock.advance(60_000);
+  assert.equal(ctx.fired.length, 1, "the next future slot still fires");
+  assert.equal(ctx.fired[0].event.payload.scheduledFor, new Date(firstDue + 10 * 60_000).toISOString());
+  assert.equal(ctx.fired[0].event.payload.missed, undefined);
+});
+
+test('missedPolicy "fire-once" replays exactly one stale wake with missed: true, then moves forward', async (t) => {
+  const ctx = setup(t);
+  let engine = ctx.make({ minScheduleIntervalMinutes: 1 });
+  const wake = engine.create({ name: "Heartbeat", source: { type: "schedule", everyMinutes: 1 }, missedPolicy: "fire-once", target: { type: "persona" } });
+  const firstDue = engine.find(wake.id).state.nextScheduledAt;
+  engine.stop();
+  await ctx.clock.advance(10 * 60_000);
+
+  engine = ctx.make({ minScheduleIntervalMinutes: 1 });
+  engine.load();
+  await ctx.clock.advance(0);
+  assert.equal(ctx.fired.length, 1, "only one catch-up fires");
+  assert.equal(ctx.fired[0].event.payload.scheduledFor, new Date(firstDue).toISOString());
+  assert.equal(ctx.fired[0].event.payload.missed, true);
+  assert.match(ctx.fired[0].event.summary, /\(missed\/late\)/);
+  assert.match(ctx.fired[0].envelope, /missed="true"/);
+  assert.equal(engine.find(wake.id).state.nextScheduledAt, firstDue + 10 * 60_000);
+  assert.equal(engine.recentEvents({ trigger: wake.id })[0].missed, true);
+
+  await ctx.clock.advance(60_000);
+  assert.equal(ctx.fired.length, 2, "the schedule resumes at the next future slot");
+  assert.equal(ctx.fired[1].event.payload.missed, undefined);
+});
+
+test("a late one-shot fires once inside its grace period; beyond it the reminder expires instead of resurfacing", async (t) => {
+  const ctx = setup(t);
+  const start = clockTime(ctx.clock);
+  const at = new Date(start + 60_000).toISOString();
+  let engine = ctx.make();
+  const reminder = engine.create({ name: "Call mum", source: { type: "schedule", at }, target: { type: "persona" } });
+  assert.equal(engine.find(reminder.id).once, true, "an at schedule is one-shot by default");
+  engine.stop();
+  await ctx.clock.advance(5 * 60_000);
+
+  engine = ctx.make();
+  engine.load();
+  await ctx.clock.advance(0);
+  assert.equal(ctx.fired.length, 1);
+  assert.match(ctx.fired[0].event.summary, /\(missed\/late\)/);
+  assert.equal(ctx.fired[0].event.payload.missed, true);
+  assert.equal(engine.find(reminder.id).enabled, false);
+  assert.ok(engine.find(reminder.id).state.completedAt);
+
+  const old = engine.create({ name: "Ancient", source: { type: "schedule", at: new Date(clockTime(ctx.clock) + 60_000).toISOString() }, target: { type: "persona" } });
+  engine.stop();
+  await ctx.clock.advance(25 * 3600 * 1000);
+  const again = ctx.make();
+  again.load();
+  await ctx.clock.advance(0);
+  assert.equal(ctx.fired.length, 1, "the ancient reminder never wakes anyone");
+  const expired = again.find(old.id);
+  assert.equal(expired.enabled, false);
+  assert.ok(expired.state.expiredAt);
+  assert.match(expired.state.disabledReason, /expired/);
+  assert.equal(again.recentEvents({ trigger: old.id })[0].outcome, "expired");
+  assert.equal(again.view(old).nextAt, undefined);
+});
+
+test('a one-shot with missedPolicy "skip" is spent quietly after a restart instead of firing late', async (t) => {
+  const ctx = setup(t);
+  const at = new Date(clockTime(ctx.clock) + 60_000).toISOString();
+  let engine = ctx.make();
+  const reminder = engine.create({ name: "Do not catch up", source: { type: "schedule", at }, missedPolicy: "skip", target: { type: "persona" } });
+  engine.stop();
+  await ctx.clock.advance(5 * 60_000);
+
+  engine = ctx.make();
+  engine.load();
+  await ctx.clock.advance(0);
+  assert.equal(ctx.fired.length, 0);
+  assert.equal(engine.find(reminder.id).enabled, false);
+  assert.ok(engine.find(reminder.id).state.completedAt);
+  const entry = engine.recentEvents({ trigger: reminder.id })[0];
+  assert.equal(entry.outcome, "skipped_missed");
+  assert.equal(entry.missed, true);
+  assert.match(entry.summary, /One-shot reminder missed/);
+});
+
+test("skipIfBusy skips a working target without failure, and a gone target pauses the trigger instead of spinning", async (t) => {
+  const ctx = setup(t);
+  let busy = true;
+  let gone = false;
+  const engine = ctx.make({
+    minScheduleIntervalMinutes: 1,
+    isTargetBusy: () => ({ busy, gone, ...(gone ? { reason: "Target session no longer exists" } : {}) }),
+  });
+  const wake = engine.create({ name: "Heartbeat", source: { type: "schedule", everyMinutes: 1 }, target: { type: "session", sessionId: "s_busy" } });
+
+  await ctx.clock.advance(60_000);
+  assert.equal(ctx.fired.length, 0);
+  const skipped = engine.recentEvents({ trigger: wake.id })[0];
+  assert.equal(skipped.outcome, "skipped_busy");
+  assert.equal(engine.find(wake.id).state.errorStreak ?? 0, 0, "busy skips never feed the breaker");
+  assert.ok(engine.find(wake.id).state.nextScheduledAt > ctx.clock.now(), "the cadence still moved on");
+
+  engine.update(wake.id, { skipIfBusy: false });
+  await ctx.clock.advance(60_000);
+  assert.equal(ctx.fired.length, 1, "an explicit skipIfBusy:false still queues behind the busy target");
+
+  gone = true;
+  await ctx.clock.advance(60_000);
+  const stopped = engine.find(wake.id);
+  assert.equal(stopped.enabled, false);
+  assert.equal(stopped.state.disabledReason, "Target session no longer exists");
+  const outcomes = engine.recentEvents({ trigger: wake.id, limit: 5 }).map((entry) => entry.outcome);
+  assert.deepEqual(outcomes, ["error", "fired", "skipped_busy"]);
+  const before = ctx.fired.length;
+  await ctx.clock.advance(3 * 60_000);
+  assert.equal(ctx.fired.length, before, "a gone target does not keep spinning");
+});
+
+test("reportTurnOutcome backs off rate limits and ordinary failed runs trip the breaker", async (t) => {
+  const ctx = setup(t);
+  const engine = ctx.make();
+  const trigger = engine.create(topicTrigger());
+
+  const first = (await engine.emitTopic({ topic: "mail.new", text: "one" })).results[0];
+  assert.equal(first.outcome, "fired");
+  const resetAt = ctx.clock.now() + 10 * 60_000;
+  engine.reportTurnOutcome([first.eventId], { failed: true, rateLimited: true, resetAt, reason: "usage_limit" });
+  assert.equal(engine.find(trigger.id).state.backoffUntil, resetAt);
+  assert.equal(engine.view(trigger).backoffUntil, resetAt);
+
+  const muted = (await engine.emitTopic({ topic: "mail.new", text: "two" })).results[0];
+  assert.equal(muted.outcome, "rate_limited");
+  assert.match(muted.reason, /backing off/);
+  assert.equal(ctx.fired.length, 1, "the rate-limited window is quiet");
+  assert.equal(engine.find(trigger.id).state.errorStreak ?? 0, 0);
+
+  await ctx.clock.advance(10 * 60_000);
+  const again = (await engine.emitTopic({ topic: "mail.new", text: "three" })).results[0];
+  assert.equal(again.outcome, "fired");
+  assert.equal(ctx.fired.length, 2);
+  engine.reportTurnOutcome([again.eventId], { failed: false });
+  assert.equal(engine.find(trigger.id).state.backoffUntil, undefined);
+
+  for (let i = 0; i < 5; i++) {
+    const result = (await engine.emitTopic({ topic: "mail.new", text: `failure ${i}` })).results[0];
+    assert.equal(result.outcome, "fired");
+    engine.reportTurnOutcome([result.eventId], { failed: true, reason: "the agent crashed" });
+  }
+  const tripped = engine.find(trigger.id);
+  assert.equal(tripped.enabled, false);
+  assert.match(tripped.state.disabledReason, /turned off after 5 failed runs: the agent crashed/);
+});
+
+test("a delivery reporting 429 or usage_limit backs off instead of building a failure streak", async (t) => {
+  let calls = 0;
+  const ctx = setup(t);
+  const engine = ctx.make({
+    deliver: async () => {
+      calls++;
+      throw new Error("provider usage_limit exceeded (429)");
+    },
+  });
+  const trigger = engine.create(topicTrigger());
+  const failed = (await engine.emitTopic({ topic: "mail.new", text: "limited" })).results[0];
+  assert.equal(failed.outcome, "error");
+  assert.equal(calls, 1);
+  assert.ok(engine.find(trigger.id).state.backoffUntil > ctx.clock.now());
+  assert.equal(engine.find(trigger.id).state.errorStreak ?? 0, 0);
+
+  const muted = (await engine.emitTopic({ topic: "mail.new", text: "limited again" })).results[0];
+  assert.equal(muted.outcome, "rate_limited");
+  assert.equal(calls, 1, "later wakes are muted until the backoff expires");
+});
+
+test("a delivery with TARGET_GONE pauses its trigger immediately", async (t) => {
+  const ctx = setup(t);
+  const engine = ctx.make({
+    deliver: async () => {
+      const error = new Error("Target session no longer exists");
+      error.code = "TARGET_GONE";
+      throw error;
+    },
+  });
+  const trigger = engine.create(topicTrigger());
+  const result = (await engine.emitTopic({ topic: "mail.new", text: "gone" })).results[0];
+  assert.equal(result.outcome, "error");
+  const stopped = engine.find(trigger.id);
+  assert.equal(stopped.enabled, false);
+  assert.equal(stopped.state.disabledReason, "Target session no longer exists");
+  assert.equal(stopped.state.errorStreak ?? 0, 0, "permanent target loss is not a transient failure streak");
 });
 
 test("the guards: dedup, filters, cooldown, the hourly limit and the global pause each stop an event without a delivery", async (t) => {
@@ -659,6 +970,41 @@ const httpTrigger = (url, source = {}, extra = {}) => ({
 const page = (words, footer = "") => `<!doctype html><html><head><title>Shop</title><style>p{color:red}</style>
 <script>window.session = "${Math.random()}";</script></head>
 <body><h1>Blue Widget</h1><p>${words}</p><script>track("${Math.random()}")</script><footer>${footer}</footer></body></html>`;
+
+test("http watches use an environment HTTP proxy and surface the real network cause", async (t) => {
+  const seen = [];
+  const proxy = http.createServer((req, res) => {
+    seen.push({ url: req.url, host: req.headers.host });
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ price: 42 }));
+  });
+  await new Promise((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => proxy.close(resolve)));
+  const proxyUrl = `http://127.0.0.1:${proxy.address().port}`;
+  const { make } = setup(t, { commandEnv: () => ({ http_proxy: proxyUrl, HTTP_PROXY: proxyUrl, no_proxy: "", NO_PROXY: "" }) });
+  const engine = make();
+  const trigger = engine.create(httpTrigger("http://market.example/api", { extract: "json", jsonPath: "price", condition: "changed" }));
+  const baseline = await engine.test(trigger.id, { mode: "baseline" });
+  assert.equal(baseline.ok, true);
+  assert.equal(baseline.currentValue, "42");
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].url, "http://market.example/api");
+  assert.equal(seen[0].host, "market.example");
+
+  const cause = new Error("connect ETIMEDOUT 203.0.113.1:443");
+  cause.code = "ETIMEDOUT";
+  const failing = make({ fetch: async () => { throw new Error("fetch failed", { cause }); } });
+  const down = failing.create(httpTrigger("https://market.example/api"));
+  const result = await failing.test(down.id, { mode: "baseline" });
+  assert.equal(result.ok, false);
+  assert.match(result.error, /fetch failed/);
+  assert.match(result.error, /ETIMEDOUT/);
+  assert.match(result.error, /connect ETIMEDOUT/);
+
+  const quick = make({ fetch: (url, init) => new Promise((resolve, reject) => init.signal.addEventListener("abort", () => reject(new Error("aborted")))), httpTimeoutMs: 25 });
+  const slow = quick.create(httpTrigger("https://slow.example/api"));
+  const timed = await quick.test(slow.id, { mode: "baseline" });
+  assert.match(timed.error, /timed out after 25ms/);
+});
 
 test("an http watch costs nothing while the page holds: 304s are skipped, a first reading is only a baseline, and a change fires once with the lines that differ", async (t) => {
   const ctx = setup(t);
