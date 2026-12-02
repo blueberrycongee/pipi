@@ -75,6 +75,7 @@ import { clearCollapsedPersonaBirth, markPersonaBirthRowsSeen, reservePersonaBir
 import { backend, NoPickerError } from "./backend";
 import { clearPipReply, loadPipInteractions, pipReplyTarget, replyWirePart } from "./pip-interactions";
 import { startAppUpdateChecks, stopAppUpdateChecks } from "./update";
+import { loadAutomations, receiveTriggers } from "./triggers";
 import {
   addCustomAgentPref,
   type AgentSessionChoice,
@@ -197,7 +198,7 @@ export interface Attachment extends ImageContent {
 
 /** Settings on `section`; `agent` names the agent whose configuration is open inside Agents. A `doc` names the open document's file. */
 export type View = { name: "chat" } | { name: "doc"; docId: string } | { name: "settings"; section: SettingsSection; agent?: string };
-export type SettingsSection = "general" | "agents" | "sessions" | "archive" | "usage" | "shortcuts" | "about";
+export type SettingsSection = "general" | "agents" | "sessions" | "automations" | "archive" | "usage" | "shortcuts" | "about";
 
 const phase = signal<Phase>({ name: "starting" });
 const workspace = signal("");
@@ -2335,6 +2336,7 @@ async function ensureDaemon(): Promise<DaemonClient | undefined> {
               });
             }
           },
+          onTriggers: receiveTriggers,
           onExit: () => {
             if (daemonClient === started) daemonClient = undefined;
             pendingDaemonReadClears.clear();
@@ -2670,6 +2672,13 @@ export async function externalMcpConfig(): Promise<string> {
   if (!daemon) throw new Error(tr("The session daemon is not running", "会话守护进程未运行"));
   const { url, token } = await daemon.externalMcp();
   return JSON.stringify({ mcpServers: { pipi: { type: "http", url, headers: { Authorization: `Bearer ${token}` } } } }, null, 2);
+}
+
+/** The daemon, for the automations it runs (`store/triggers.ts`): connected on demand, as a session's attach would. */
+export async function automationDaemon(): Promise<DaemonClient> {
+  const daemon = await ensureDaemon();
+  if (!daemon) throw new Error(tr("The session daemon is not running", "会话守护进程未运行"));
+  return daemon;
 }
 
 /** Installs the `pipi` command line tool (sessions from a terminal or script), resolving to where it landed. */
@@ -6245,6 +6254,7 @@ export function showSettings(section: SettingsSection = "general") {
     view.set({ name: "settings", section });
   }
   if (section === "usage" || !usageLoaded()) void refreshUsageStats();
+  if (section === "automations") void loadAutomations();
 }
 
 /** Opens Settings on one agent's configuration (the active agent's by default): every agent is set up under Agents. */

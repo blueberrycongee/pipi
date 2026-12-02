@@ -152,12 +152,14 @@ import { animateNextLayout, delayedFade, FloatingLayer, keepLast, popupHiddenSty
 import { FOCUS_RING, POPUP, PRESS } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { readingType, codeType, uiHeight, uiIconSize, uiMinHeight, uiType } from "../ui/typography";
+import { Automations } from "./Automations";
 import { CroppedWallpaperSurface, openWallpaperAdjust } from "./Wallpaper";
 
 const SECTIONS: { id: SettingsSection; label: () => string; icon: IconName }[] = [
   { id: "general", label: () => tr("General", "常规"), icon: "sliders" },
   { id: "agents", label: () => tr("Agents", "智能体"), icon: "agents" },
   { id: "sessions", label: () => tr("Sessions", "会话"), icon: "layers" },
+  { id: "automations", label: () => tr("Automations", "自动化"), icon: "eye" },
   { id: "archive", label: () => tr("Archive", "归档"), icon: "archive" },
   { id: "usage", label: () => tr("Usage", "用量"), icon: "bolt" },
   { id: "shortcuts", label: () => tr("Shortcuts", "快捷键"), icon: "command" },
@@ -788,6 +790,21 @@ const SESSION_DEPTH_VALUES: readonly SessionTreeDepth[] = [...SESSION_TREE_DEPTH
 const SESSION_MAX_VALUES: readonly SessionTreeMax[] = [...SESSION_TREE_MAX];
 
 /** How sessions run and how agents collaborate inside them — every row maps to a rule the session daemon enforces. */
+/** Settings → Automations: the triggers the daemon runs, under the page's own heading. */
+function AutomationsPage() {
+  return (
+    <Page
+      title={tr("Automations", "自动化")}
+      lead={tr(
+        "Wake an agent when something happens: a page changes, a file lands, a webhook arrives. Watching costs no tokens — only a real event reaches a model.",
+        "有事发生时叫醒智能体：网页变了、文件到了、Webhook 来了。盯守本身不消耗 token，只有真实事件才会送到模型。",
+      )}
+    >
+      <Automations />
+    </Page>
+  );
+}
+
 function SessionsPage() {
   const cliInstalled = signal<string | undefined>(undefined);
   const cliInstalling = signal(false);
@@ -2201,6 +2218,7 @@ export function Settings() {
       render: () => <If when={heldAgent()}>{(agent) => <AgentProvidersPage agent={agent()} />}</If>,
     },
     { id: "sessions", render: () => <SessionsPage /> },
+    { id: "automations", render: () => <AutomationsPage /> },
     { id: "archive", render: () => <ArchivePage /> },
     { id: "usage", render: () => <Usage /> },
     { id: "shortcuts", render: () => <ShortcutsPage /> },

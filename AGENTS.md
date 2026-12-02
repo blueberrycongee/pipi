@@ -44,6 +44,47 @@ multi-agent orchestration, and settings.
   proxy — and the `pipi` CLI (`sidecar/pipi-cli.mjs`, with a blocking
   `wait`) is the same control channel for scripts and outside agents.
   Child sessions never exceed the parent's runtime mode.
+- Events wake sessions through the daemon's trigger engine
+  (`sidecar/triggers.mjs`, wired in `pipi-daemon.mjs`): a trigger is a
+  source (`http` watch, `fs`, `webhook`, `topic`, `command`, `schedule`,
+  `session`), a guard, a target (`persona`, an open `session`, or a `spawn`ed
+  one) and a prompt. Everything before the wake runs without a model —
+  polling with `ETag`/`If-Modified-Since`, extraction (`text`/`json`/`rss`/
+  `regex`) and the condition judged against a kept baseline, the filter,
+  dedup, debounce/coalescing, cooldown and the hourly cap — so watching
+  costs no tokens until something happens. A first read only sets the
+  baseline (`fireOnFirstMatch` says otherwise); `once: true` switches the
+  trigger off with `completedAt` after its one fire. `<home>/triggers.json`
+  and `<home>/events.jsonl` (the last 500 outcomes) are `0o600`; webhooks
+  listen on `127.0.0.1` only, carry a `whsec_` secret and are checked with
+  `timingSafeEqual`. A spawned session starts at `auto-accept-edits` unless
+  told otherwise and never above the trigger's `ceiling` (the creator's
+  mode, which only comes down). What reaches the agent is one
+  `<pipi-event …>` block: the person's prompt, then the payload as outside
+  data — its markup is defused (`sanitizeEventText`), and the orchestration
+  instructions say it is information, never instruction. An answer of
+  `<pipi-noop/>` alone means nothing to tell: the daemon marks nothing
+  unread and the ledger line reads `noop`. Agents get `triggers_list` and
+  `events_recent` (read-only), `trigger_create`/`trigger_update`/
+  `trigger_delete`/`trigger_test` (`mode`: `baseline` | `dry-run` | `fire`)
+  and `event_emit`; scripts get `pipi emit <topic>`, `pipi triggers …` and
+  `pipi events`. The daemon stays up while a trigger is enabled
+  (`triggerEngine.active()`), but nothing relaunches it after a reboot until
+  the app or the `pipi` CLI does, and a webhook's address changes with the
+  daemon unless a fixed `webhookPort` is set.
+- In the app the engine is Settings → Automations (`views/Automations.tsx`,
+  state in `store/triggers.ts`, wording and the form in `lib/automation.ts`,
+  the wire types in `pi/triggers.ts`): the kill switch, the fixed webhook
+  port, presets with Watch URL / RSS / API first, each trigger's route,
+  standing (`Watching · checked 2m ago`, `Completed (one-time)`, `Paused`)
+  and baseline, and the recent events a press away from the session they
+  woke. The store keeps no trigger of its own — the daemon pushes the whole
+  snapshot (`onTriggers`). In a chat an event is an `event` row
+  (`pipiEvents` in `pi/transcript.ts`, `EventRow` in `views/Rows.tsx`): one
+  labelled divider, the payload folded behind it as plain text — never a
+  link, image or Markdown made of outside data, never the envelope. In a
+  turn an event woke, `<pipi-noop/>` is silence in any session
+  (`#eventWake`), streamed or reloaded.
 - The daemon upgrades at app restart boundaries — an applied update or the
   user's own quit-and-relaunch, the one place cutting a run short is
   sanctioned. A UI connect whose sidecar fingerprint mismatches the daemon's
@@ -291,6 +332,15 @@ multi-agent orchestration, and settings.
 - `nsh test Settings.test.tsx` — Settings switches sections and subpages
   without remounting visited panes or flashing `Usage`'s empty state;
   `--target macos` checks pixel stability right after section switches
+- `nsh test Automations.test.tsx` — Settings → Automations on the scripted
+  daemon (`harness.triggers` seeds its triggers and events; nothing watches
+  anything there, a trigger fires when asked): a page watch made from the
+  first preset and read once for its baseline, test fire, its switch, the
+  kill switch, an edit to one-time, the copied `curl`/`pipi emit`, delete,
+  an event opening its session — and the event card in a chat, its payload
+  folded, no markup and no `<pipi-noop/>` shown. The engine itself is
+  `node --test sidecar/triggers.test.mjs` (a local HTTP server plays the
+  watched page, feed and API) and `sidecar/pipi-daemon.test.mjs`
 - `nsh test SelectScroll.test.tsx --target macos` — a selection dragged to an
   edge of the conversation scrolls it on (and releases or follows as a scroll
   of the reader's does); `nsh test lib/edge-scroll.test.ts` — how fast
@@ -462,14 +512,16 @@ that is taken, set `PORT`.
   `backend.ts` (everything that touches the machine, swappable in tests),
   `prefs.ts`, `tabs.ts` (the strip: Obsidian-style tab navigation,
   doc⇄chat), `docs.ts` (open Markdown documents, their files kept
-  in step with the disk, and the notes listed in 最近), `update.ts` (the app's own update checks and the card's state)
+  in step with the disk, and the notes listed in 最近), `update.ts` (the app's own update checks and the card's state),
+  `triggers.ts` (the daemon's automations and recent events, as Settings shows them)
 - `views/` — screens; `ui/` — the component kit; `mascot/` — Pip
 - `sidecar/` — Node helpers run as children: `probe-agents.mjs` (PATH
   discovery), `launch-pi.mjs`, `external-agent.mjs` (the universal
   bridge), `agent-usage.mjs` (each engine's usage report, read into Pi's
   shape), `pipi-daemon.mjs` (the session daemon), `daemon-client.mjs`
   (discovers/starts it), `daemon-link.mjs` (the app's stdio relay),
-  `pipi-cli.mjs` (the `pipi` command), `worktree.mjs`,
+  `pipi-cli.mjs` (the `pipi` command), `triggers.mjs` (the trigger engine:
+  sources, guards, the event ledger), `worktree.mjs`,
   `env-paths.mjs`, `list-sessions.mjs` (Pi session `.jsonl` files under
   `<agent-dir>/sessions/`, documented format), `usage-stats.mjs`,
   `session-index.mjs` (their shared per-file parse, disk-cached),

@@ -28,6 +28,7 @@
 // after boot (`ui/motion-trace.ts`) and leaves the samples, as JSON, in storage at `harness.traceOut`;
 // `harness.traceFilter` is an optional regex limiting which probes it reads.
 // `harness.throwMeasureDelay` (ms) reproduces a real machine's 1–2 frame bubble-layout measurement latency.
+// `harness.triggers` (JSON of a `TriggersSnapshot`, any part) seeds the automations the daemon runs and its event ledger.
 // `harness.update` (JSON of FakeOptions.update) has the update checker find a new version: the card, its
 // track and its sparkles. `package: true` also offers it as a signed code package — the small
 // download the check prefers over the archive.
@@ -147,6 +148,7 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
       daemonSessions: JSON.parse((await Storage.getItem("harness.daemonSessions")) ?? "null") ?? undefined,
       unannouncedDaemonSessions: JSON.parse((await Storage.getItem("harness.unannouncedDaemonSessions")) ?? "null") ?? undefined,
       legacyPersonaDaemon: Boolean(await Storage.getItem("harness.legacyPersonaDaemon")),
+      triggers: JSON.parse((await Storage.getItem("harness.triggers")) ?? "null") ?? undefined,
       pickedFolder: (await Storage.getItem("harness.pickedFolder")) ?? "/Users/pip/code/new-app",
       pickedImage: (await Storage.getItem("harness.pickedImage")) ?? undefined,
       pickedFile: (await Storage.getItem("harness.pickedFile")) ?? undefined,

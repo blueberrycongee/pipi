@@ -81,6 +81,10 @@ const PIPI_MESSAGE_WRAPPER = /<pipi-message\b[^>]*>([\s\S]*?)<\/pipi-message>/g;
 const PIPI_MESSAGE_OPEN = /^\s*<pipi-message\b[^>]*>\s*/;
 const PIPI_MESSAGE_CLOSE = /\s*<\/pipi-message>\s*$/;
 const PIPI_MESSAGE_TRUNCATED = /^\s*<pipi-message\b[^>]*$/;
+const PIPI_EVENT_WRAPPER = /<pipi-event\b[^>]*>([\s\S]*?)<\/pipi-event>/g;
+const PIPI_EVENT_OPEN = /^\s*<pipi-event\b[^>]*>\s*/;
+const PIPI_EVENT_CLOSE = /\s*<\/pipi-event>\s*$/;
+const PIPI_EVENT_TRUNCATED = /^\s*<pipi-event\b[^>]*$/;
 const DOC_EDITOR_CONTEXT = /^<doc_editor_context\b[^>]*>[\s\S]*?<\/doc_editor_context>\s*/;
 const DOC_EDITOR_CONTEXT_TRAILING = /\s*<doc_editor_context\b[^>]*>[\s\S]*?<\/doc_editor_context>\s*$/;
 const PIPI_REPLY_WRAPPER = /^\s*<pipi-reply\b[^>]*>[\s\S]*?<\/pipi-reply>\s*/;
@@ -93,6 +97,10 @@ function withoutProtocolShells(text) {
     out = out.replace(HANDOFF_WRAPPER, "");
     out = out.replace(PIPI_REPLY_WRAPPER, "");
     out = out.replace(PIPI_MESSAGE_WRAPPER, (_tag, body) => body.trim());
+    // An automation's event (`renderEnvelope` in `triggers.mjs`) is titled by what it asks, not its tag.
+    out = out.replace(PIPI_EVENT_WRAPPER, (_tag, body) => body.trim());
+    out = out.replace(PIPI_EVENT_OPEN, "").replace(PIPI_EVENT_CLOSE, "");
+    if (PIPI_EVENT_TRUNCATED.test(out)) out = "";
     // An old index or external header may already have clipped the envelope
     // before its closing tag: still drop the protocol head and keep what body
     // survived rather than titling the session `<pipi-message from="…"`.

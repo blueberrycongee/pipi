@@ -2,7 +2,8 @@ import { Animated, cleanup, createAnimatedValue, effect, Image, openUrl, reduceM
 import type { JSX, ScrollEvent, ViewRef } from "nsh";
 import { Collapsible, TextView } from "nsh/base";
 import { Menu } from "nsh/desktop";
-import { clip } from "../lib/format";
+import { sourceIcon } from "../lib/automation";
+import { clip, clockTime } from "../lib/format";
 import { activeLanguage, tr, tf, tp } from "../lib/i18n";
 import { type DocPart, replyExcerpt, splitDocMessage } from "../lib/doc-wire";
 import { edgeFadeMask } from "../lib/scroll-mask";
@@ -20,6 +21,7 @@ import { userAnchor } from "../lib/pip-anchors";
 import { createPipLongPress } from "../lib/pip-long-press";
 import type { ImageContent } from "../pi/protocol";
 import { type Row, type ToolRow, withoutPreamble, withoutImageNotes } from "../pi/transcript";
+import type { TriggerSourceType } from "../pi/triggers";
 import {
   type ActivityRow,
   describeActiveStep,
@@ -1935,6 +1937,65 @@ function DeliveryRow(props: { row: DeliveryItem }) {
   );
 }
 
+type EventItem = Extract<Row, { kind: "event" }>;
+
+/**
+ * What a trigger saw and woke this session with (`<pipi-event>`): one labelled
+ * divider — where it came from, the trigger's name, when — and what it carried
+ * unfolds. The envelope is never shown; what it carried is from outside, so it
+ * reads as plain text: no link, image or markup of its own is made of it.
+ */
+function EventRow(props: { row: EventItem }) {
+  const open = () => isOpen(props.row.id, false);
+  const title = () => (props.row.test ? tf("{name} (test)", "{name}（测试）", { name: props.row.name }) : props.row.name);
+  const when = () => (props.row.at ? clockTime(props.row.at, Date.now(), activeLanguage()) : "");
+  const label = () => [title(), props.row.summary, when()].filter(Boolean).join(" · ");
+  const media = () => (props.row.attachments ?? []).map((file, index) => fileAttachmentToMedia(file, `${props.row.id}:att:${index}`));
+  return (
+    <Collapsible
+      open={open()}
+      reveal
+      content={
+        <View testID="event-payload" selectable class="mt-2 gap-2 rounded-lg corner-squircle border border-border bg-card px-3 py-2.5">
+          <Text class={`font-mono ${codeType()} leading-relaxed text-muted-foreground`}>
+            {clip(props.row.text, 80).text}
+          </Text>
+          <If when={media().length > 0}>
+            <MediaGallery items={media()} compact />
+          </If>
+        </View>
+      }
+    >
+      <View
+        testID="event-row"
+        role="button"
+        onPress={() => toggle(props.row.id, false)}
+        accessibilityState={{ expanded: open() }}
+        accessibilityLabel={label()}
+        class={`${uiHeight(28)} select-none flex-row items-center gap-3 rounded-md corner-squircle ${FOCUS_RING}`}
+      >
+        <View class="h-px flex-1 bg-border" />
+        <Icon name={sourceIcon(props.row.source as TriggerSourceType)} size={14} tone="brand-text" />
+        <Text testID="event-name" class={`max-w-56 shrink-0 truncate ${uiType("xs")} font-medium text-muted-foreground`}>
+          {title()}
+        </Text>
+        <If when={props.row.summary}>
+          <Text testID="event-summary" class={`min-w-0 max-w-80 shrink truncate ${uiType("xs")} text-muted-foreground`}>
+            {props.row.summary}
+          </Text>
+        </If>
+        <If when={when()}>
+          <Text class={`shrink-0 ${uiType("2xs")} tabular-nums text-subtle`}>{when()}</Text>
+        </If>
+        <View class={`shrink-0 transition-all duration-200 ease-out-quint motion-reduce:transition-none ${open() ? "rotate-90 opacity-100" : "opacity-60"}`}>
+          <Icon name="chevronRight" size={12} tone="subtle" />
+        </View>
+        <View class="h-px flex-1 bg-border" />
+      </View>
+    </Collapsible>
+  );
+}
+
 interface DeliverySessionSummary {
   from: string;
   title: string;
@@ -2057,6 +2118,7 @@ const SPACING: Record<ChatRow["kind"], string> = {
   summary: "py-3",
   delivery: "py-3",
   "delivery-group": "py-3",
+  event: "py-3",
 };
 
 const ALWAYS_ACTIVE = () => true;
@@ -2141,6 +2203,7 @@ function TranscriptRowInner(props: { row: ChatRow; activityMaxHeight: number; pr
       <If when={of("notice")}>{(row) => <NoticeRow row={row()} />}</If>
       <If when={of("summary")}>{(row) => <SummaryRow row={row()} />}</If>
       <If when={of("delivery")}>{(row) => <DeliveryRow row={row()} />}</If>
+      <If when={of("event")}>{(row) => <EventRow row={row()} />}</If>
       <If when={of("delivery-group")}>{(row) => <DeliveryGroupRowView row={row()} />}</If>
     </>
   );

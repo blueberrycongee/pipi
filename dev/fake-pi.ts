@@ -6,6 +6,7 @@ import type { Exit, Transport } from "../pi/client";
 import type { AgentCatalog, DaemonAttachSpec, DaemonCallbacks, DaemonClient, DaemonSession } from "../pi/daemon";
 import type { AgentMessage, ExtensionUiForm, ImageContent, Model, SessionModelConfig, SessionState } from "../pi/protocol";
 import type { SessionSummary } from "../pi/sessions";
+import type { Trigger, TriggerEvent, TriggerInput, TriggersSnapshot, TriggerTestMode, TriggerTestResult } from "../pi/triggers";
 import type { UsageStats } from "../pi/usage";
 import type { Backend } from "../store/backend";
 
@@ -29,6 +30,8 @@ export interface FakeOptions {
   /** Daemon sessions the registry holds but never pushes at connect: the UI's mirror must catch up by other means. */
   unannouncedDaemonSessions?: DaemonSession[];
   legacyPersonaDaemon?: boolean;
+  /** The automations the daemon already runs, and the events its ledger holds (`pausedAll`, `webhookPort` too). */
+  triggers?: Partial<TriggersSnapshot>;
   /** Folder path returned when `pickFolder` is called. */
   pickedFolder?: string;
   /** Image path returned when `pickImage` is called. */
@@ -1419,6 +1422,118 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
   let daemonCallbacks: DaemonCallbacks | undefined;
   const attachStarts = new Map<string, DaemonSession>();
 
+  // The daemon's trigger engine in miniature: the same control calls, answered from memory.
+  // Nothing watches anything here — a trigger fires when a test asks it to.
+  const triggerState: TriggersSnapshot = {
+    pausedAll: options.triggers?.pausedAll ?? false,
+    webhookPort: options.triggers?.webhookPort,
+    triggers: [...(options.triggers?.triggers ?? [])],
+    events: [...(options.triggers?.events ?? [])],
+  };
+  let triggerSeq = 0;
+  const triggersSnapshot = (): TriggersSnapshot => ({ ...triggerState, triggers: [...triggerState.triggers], events: [...triggerState.events] });
+  const pushTriggers = () => daemonCallbacks?.onTriggers?.(triggersSnapshot());
+  const triggerOf = (id: string) => {
+    const trigger = triggerState.triggers.find((t) => t.id === id);
+    if (!trigger) throw new Error(`No trigger ${id}`);
+    return trigger;
+  };
+  const replaceTrigger = (next: Trigger) => {
+    triggerState.triggers = triggerState.triggers.map((t) => (t.id === next.id ? next : t));
+    return next;
+  };
+  const webhookUrl = (id: string) => `http://127.0.0.1:${triggerState.webhookPort ?? 49999}/hooks/${id}`;
+  /** A source as the daemon lists it: a webhook comes back with its secret and its address. */
+  const withAddress = (trigger: Trigger): Trigger => {
+    if (trigger.source.type !== "webhook") return { ...trigger, webhook: undefined };
+    const secret = trigger.source.secret ?? `whsec_fake${trigger.id}`;
+    return {
+      ...trigger,
+      source: { type: "webhook", secret, secretHint: `whsec_…${secret.slice(-4)}` },
+      webhook: { url: webhookUrl(trigger.id), ...(triggerState.webhookPort ? {} : { ephemeral: true }) },
+    };
+  };
+  const createFakeTrigger = (input: TriggerInput): Trigger => {
+    if (!input.source) throw new Error("A trigger needs a source");
+    if (!input.target) throw new Error("A trigger needs a target");
+    const at = Date.now();
+    const trigger = withAddress({
+      id: `t_fake_${++triggerSeq}`,
+      name: input.name || "Untitled",
+      enabled: input.enabled ?? true,
+      source: input.source,
+      ...(input.filter ? { filter: input.filter } : {}),
+      guard: { dedupWindowMs: 60_000, debounceMs: input.source.type === "fs" ? 1500 : 0, cooldownMs: 0, maxPerHour: 30, ...input.guard },
+      target: input.target,
+      prompt: input.prompt ?? "",
+      ...(input.once ? { once: true } : {}),
+      createdAt: at,
+      updatedAt: at,
+      createdBy: "user",
+      ceiling: "full-access",
+      fireCount: 0,
+    });
+    triggerState.triggers = [...triggerState.triggers, trigger];
+    pushTriggers();
+    return trigger;
+  };
+  const updateFakeTrigger = (id: string, patch: TriggerInput): Trigger => {
+    const before = triggerOf(id);
+    const { filter, guard, ...rest } = patch;
+    const next: Trigger = { ...before, ...rest, guard: { ...before.guard, ...guard }, updatedAt: Date.now() };
+    if (filter === null) delete next.filter;
+    else if (filter) next.filter = filter;
+    // Turning one back on is a fresh start, as the daemon has it: a one-time trigger watches again.
+    if (patch.enabled === true && !before.enabled) {
+      delete next.completedAt;
+      delete next.disabledReason;
+    }
+    const updated = replaceTrigger(withAddress(next));
+    pushTriggers();
+    return updated;
+  };
+  const SAMPLE_READING = "v2.4.1";
+  const testFakeTrigger = (id: string, mode: TriggerTestMode): TriggerTestResult => {
+    const trigger = triggerOf(id);
+    const at = Date.now();
+    if (mode === "baseline") {
+      const polled = trigger.source.type === "http" || trigger.source.type === "command";
+      if (polled) replaceTrigger({ ...trigger, watch: { checkedAt: at, value: SAMPLE_READING, matched: false } });
+      pushTriggers();
+      return polled ? { mode: "baseline", ok: true, currentValue: SAMPLE_READING, conditionMet: false } : { mode: "baseline", ok: true };
+    }
+    const summary = `Test event for ${trigger.name}`;
+    const envelope = `<pipi-event id="e_fake" trigger="${trigger.id}" name="${trigger.name}" source="${trigger.source.type}" at="${at}" summary="${summary}" test="true">\n${trigger.prompt}\n</pipi-event>`;
+    if (mode === "dry-run") return { dryRun: true, wouldFire: !triggerState.pausedAll, envelope };
+    const target = trigger.target;
+    const targetSessionId =
+      target.type === "session" ? target.sessionId : target.type === "persona" ? [...daemonSessions.values()].find((k) => k.persona)?.id : undefined;
+    const outcome = triggerState.pausedAll ? "paused" : "fired";
+    const event: TriggerEvent = {
+      id: `e_fake_${++triggerSeq}`,
+      triggerId: trigger.id,
+      triggerName: trigger.name,
+      source: trigger.source.type,
+      ...(trigger.source.type === "topic" ? { topic: trigger.source.topic } : {}),
+      at,
+      outcome,
+      ...(outcome === "paused" ? { reason: "all automations are paused" } : {}),
+      summary,
+      ...(targetSessionId ? { targetSessionId } : {}),
+      test: true,
+    };
+    triggerState.events = [...triggerState.events, event].slice(-50);
+    const fired = outcome === "fired";
+    replaceTrigger({
+      ...trigger,
+      lastEvent: { at, outcome, summary, ...(targetSessionId ? { targetSessionId } : {}) },
+      ...(fired ? { lastFiredAt: at, fireCount: trigger.fireCount + 1 } : {}),
+      ...(fired && trigger.once ? { enabled: false, completedAt: at } : {}),
+    });
+    pushTriggers();
+    return { eventId: event.id, outcome, ...(event.reason ? { reason: event.reason } : {}), ...(targetSessionId ? { sessionId: targetSessionId } : {}) };
+  };
+
   const daemonInfo = (s: FakeDaemonSession): DaemonSession => {
     const { inner: _inner, viewers: _viewers, custom: _custom, pendingQueue: _pendingQueue, promptPending: _promptPending, pendingDialogs: _pendingDialogs, liveReplay: _liveReplay, liveReplayActive: _liveReplayActive, viewing: _viewing, turnUnseenReply: _turnUnseenReply, unseenTurns: _unseenTurns, turnsCompleted: _turnsCompleted, turnCountingActive: _turnCountingActive, toolCallArgs: _toolCallArgs, unannounced: _unannounced, ...rest } = s;
     return { ...rest };
@@ -2083,6 +2198,37 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
         },
         clearCatalog() {},
         setWorkspaces() {},
+        async listTriggers() {
+          return triggersSnapshot();
+        },
+        async createTrigger(input: TriggerInput) {
+          return createFakeTrigger(input);
+        },
+        async updateTrigger(triggerId: string, patch: TriggerInput) {
+          return updateFakeTrigger(triggerId, patch);
+        },
+        async deleteTrigger(triggerId: string) {
+          triggerOf(triggerId);
+          triggerState.triggers = triggerState.triggers.filter((t) => t.id !== triggerId);
+          pushTriggers();
+        },
+        async testTrigger(triggerId: string, mode: TriggerTestMode) {
+          return testFakeTrigger(triggerId, mode);
+        },
+        async setTriggersPaused(paused: boolean) {
+          triggerState.pausedAll = paused;
+          pushTriggers();
+          return paused;
+        },
+        async setWebhookPort(port: number | undefined) {
+          triggerState.webhookPort = port;
+          triggerState.triggers = triggerState.triggers.map(withAddress);
+          pushTriggers();
+          return port;
+        },
+        async recentEvents(limit = 50) {
+          return triggerState.events.slice(-limit);
+        },
         async externalMcp() {
           return { url: "http://127.0.0.1:49999/mcp", token: "fake" };
         },
@@ -2099,6 +2245,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
           callbacks.onCatalog?.(agentId, catalog);
         }
       }
+      pushTriggers();
       return client as unknown as DaemonClient;
     },
     listSessions: async (cwd) => byWorkspace[cwd] ?? sessions,

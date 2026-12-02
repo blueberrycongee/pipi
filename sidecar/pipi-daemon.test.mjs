@@ -408,6 +408,14 @@ async function runSingleTurn(promptText, promptImages = []) {
     reply = \`watch:\${clearMs}\`;
   }
 
+  if (promptText.includes("<pipi-event ") && promptText.includes("nothing-to-say")) {
+    reply = "<pipi-noop/>";
+  } else if (cmdText.startsWith("mcp:")) {
+    const at = cmdText.indexOf(":", 4);
+    const mcpRes = await callMcp(cmdText.slice(4, at), JSON.parse(cmdText.slice(at + 1)));
+    reply = JSON.stringify({ isError: Boolean(mcpRes?.result?.isError), text: mcpRes?.result?.content?.[0]?.text || "" });
+  }
+
   const asst = { role: "assistant", content: [{ type: "text", text: reply }], stopReason: "stop", timestamp: Date.now() };
   messages.push(asst);
   saveMessages();
@@ -782,7 +790,7 @@ test("1, 2 & 9: daemon owns sessions across detach/reattach, replays blocked dia
   assert.equal(toolsRes.status, 200);
   const toolsJson = await toolsRes.json();
   const names = toolsJson.result.tools.map((tool) => tool.name);
-  assert.deepEqual(names, ["agents_list", "workspaces_list", "sessions_list", "session_read", "session_send", "session_start", "session_stop", "message_edit", "persona_create", "present_files"]);
+  assert.deepEqual(names, ["agents_list", "workspaces_list", "sessions_list", "session_read", "session_send", "session_start", "session_stop", "message_edit", "persona_create", "present_files", "triggers_list", "events_recent", "trigger_create", "trigger_update", "trigger_delete", "trigger_test", "event_emit"]);
   const editTool = toolsJson.result.tools.find((tool) => tool.name === "message_edit");
   assert.ok(editTool.description.includes("short visible handoff when child-session work is relayed onward"), "message_edit teaches relay progress edits");
   assert.ok(editTool.description.includes("protocol ending, never ordinary chat content"), "message_edit fences off <no-reply/> as protocol");
@@ -878,7 +886,8 @@ test("1, 2 & 9: daemon owns sessions across detach/reattach, replays blocked dia
     delete process.env.PIPI_ORCHESTRATOR_URL;
     delete process.env.PIPI_ORCHESTRATOR_TOKEN;
   }
-  assert.equal(registeredTools.length, 10);
+  assert.equal(registeredTools.length, 17);
+  assert.ok(registeredTools.some((tool) => tool.name === "trigger_create"), "the extension mirrors the daemon's automation tools");
   assert.ok(registeredCommands.has("pipi-runtime-mode"));
 
   // Focus 9: engines without MCP bridge (`opencode`) must NOT receive orchestrator credentials
@@ -3811,4 +3820,190 @@ test("session_start worktree default degrades outside git while an explicit work
   ).result;
   await ctrl.waitUntil(() => ctrl.sessions.get(explicit.id)?.status === "failed");
   assert.match(ctrl.sessions.get(explicit.id)?.error || "", /could not create a worktree:.*not a git repository/);
+});
+
+test("triggers: MCP tools set them up, `pipi emit` wakes the target with a <pipi-event>, guards and <pipi-noop/> stay silent, and an agent's ceiling binds what it creates", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-triggers-"));
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const mockBin = writeMockAgent(tmp);
+  const ctrl = await openControl(homeDir, { HOME: tmp, PIPI_DAEMON_POOL: "0" });
+  t.after(() => {
+    ctrl.client.close();
+    try {
+      process.kill(JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid, "SIGTERM");
+    } catch {}
+  });
+  await configureMockAgents(ctrl, mockBin);
+  const cli = async (...args) => {
+    const { stdout } = await execFileAsync(process.execPath, [CLI_SCRIPT, "--home", homeDir, ...args], { env: { ...process.env, HOME: tmp } });
+    return stdout;
+  };
+  const tool = async (name, args = {}) => (await ctrl.call("tool", { name, args })).result;
+  const ledger = async (trigger) => (await ctrl.call("recent_events", { trigger, limit: 20 })).events;
+
+  const hello = ctrl.events.find((e) => e.type === "hello");
+  assert.deepEqual(hello.triggers.triggers, [], "the hello carries the automations, none yet");
+  assert.equal(hello.triggers.pausedAll, false);
+
+  const { session: pip } = await ctrl.call("start_session", { input: { persona: true, agentId: "pi", message: "hello" } });
+  await ctrl.waitUntil(async () => (await ctrl.readMessages(pip.id)).lastAnswer?.includes("hello"));
+  await ctrl.call("mark_read", { sessionId: pip.id });
+
+  // With the person's authority and no target named, a trigger wakes the Super Agent.
+  const made = await tool("trigger_create", { name: "Mail", source: { type: "topic", topic: "mail.*" }, prompt: "Summarize this mail for me." });
+  assert.equal(made.trigger.target.type, "persona");
+  assert.equal(made.trigger.ceiling, "full-access");
+  assert.equal(made.trigger.createdBy, "user");
+  const mailId = made.trigger.id;
+  assert.equal(fs.statSync(path.join(homeDir, "triggers.json")).mode & 0o777, 0o600, "triggers.json is owner-only");
+  await ctrl.waitUntil(() => ctrl.events.some((e) => e.type === "triggers" && e.triggers.some((trigger) => trigger.id === mailId)));
+
+  // `pipi emit` end to end: the CLI publishes, the guards pass, Pip wakes on a <pipi-event>.
+  const fired = await cli("emit", "mail.new", "--text", "From Ann: lunch on Friday?", "--dedup", "m-1");
+  assert.match(fired, /^fired\tMail\t→ /);
+  const woken = await ctrl.waitUntil(async () => {
+    const read = await ctrl.readMessages(pip.id);
+    return read.status === "idle" && read.lastAnswer?.includes("lunch on Friday") ? read : undefined;
+  });
+  const eventPrompt = woken.messages.findLast((m) => m.role === "user");
+  const promptText = eventPrompt.text;
+  assert.match(promptText, new RegExp(`^<pipi-event id="evt_[0-9a-f]+" trigger="${mailId}" name="Mail" source="topic" topic="mail.new" at="\\d+"`));
+  assert.ok(promptText.includes("Summarize this mail for me."), "the person's own instruction opens the event");
+  assert.ok(promptText.trimEnd().endsWith("</pipi-event>"));
+  await ctrl.waitUntil(() => ctrl.sessions.get(pip.id)?.unread === true);
+  await ctrl.call("mark_read", { sessionId: pip.id });
+  assert.equal(fs.statSync(path.join(homeDir, "events.jsonl")).mode & 0o777, 0o600, "the ledger is owner-only");
+
+  // The same event again costs nothing: the dedup guard answers before any model does.
+  assert.match(await cli("emit", "mail.new", "--text", "From Ann: lunch on Friday?", "--dedup", "m-1"), /^deduped\tMail/);
+  assert.match(await cli("emit", "weather.rain"), /no trigger listens to weather\.rain/);
+  const mailEvents = await ledger(mailId);
+  assert.deepEqual(mailEvents.map((e) => e.outcome), ["deduped", "fired"]);
+  assert.equal(mailEvents[1].targetSessionId, pip.id);
+  const listed = await cli("triggers");
+  assert.match(listed, new RegExp(`${mailId}\\ton\\ttopic\\tMail\\t→ persona:default`));
+  assert.match(await cli("events", "--trigger", mailId), /\tdeduped\tMail\t/);
+
+  // <pipi-noop/>: the agent looked and had nothing for the person — no unread mark, and the ledger says so.
+  const quiet = await tool("trigger_create", { name: "Quiet", source: { type: "topic", topic: "quiet.ping" }, prompt: "nothing-to-say" });
+  assert.match(await cli("emit", "quiet.ping"), /^fired\tQuiet/);
+  await ctrl.waitUntil(async () => (await ledger(quiet.trigger.id))[0]?.noop === true);
+  const afterNoop = await ctrl.readMessages(pip.id);
+  assert.equal(afterNoop.status, "idle");
+  assert.equal(ctrl.sessions.get(pip.id)?.unread, false, "a noop turn leaves no unread mark");
+  assert.ok(!afterNoop.messages.some((m) => m.role === "assistant" && m.text.includes("<pipi-noop")), "the marker never reaches the conversation");
+
+  // A webhook: the secret is shown to the person, never to an agent's listing; the wrong one is refused.
+  const hook = (await ctrl.call("create_trigger", { trigger: { name: "Deploys", source: { type: "webhook" }, target: { type: "persona" }, prompt: "A deploy finished." } })).trigger;
+  assert.match(hook.source.secret, /^whsec_[A-Za-z0-9+/=]{43,}$/);
+  assert.match(hook.webhook.url, new RegExp(`^http://127\\.0\\.0\\.1:\\d+/hooks/${hook.id}$`));
+  const agentView = (await tool("triggers_list")).triggers.find((trigger) => trigger.id === hook.id);
+  assert.equal(agentView.source.secret, undefined);
+  assert.ok(!JSON.stringify(agentView).includes(hook.source.secret));
+  const refused = await fetch(hook.webhook.url, { method: "POST", headers: { authorization: "Bearer whsec_wrong" }, body: "{}" });
+  assert.equal(refused.status, 401);
+  assert.equal((await fetch(hook.webhook.url)).status, 405);
+  const accepted = await fetch(hook.webhook.url, { method: "POST", headers: { authorization: `Bearer ${hook.source.secret}`, "content-type": "application/json" }, body: JSON.stringify({ summary: "api deployed to prod" }) });
+  assert.equal(accepted.status, 202);
+  await ctrl.waitUntil(async () => (await ctrl.readMessages(pip.id)).lastAnswer?.includes("api deployed to prod"));
+  await ctrl.waitUntil(async () => (await ctrl.readMessages(pip.id)).status === "idle");
+
+  // An agent never grants a trigger more than it holds: no unattended shell below full access,
+  // and what its trigger starts runs under its own ceiling whatever the target asks for.
+  const { session: coder } = await ctrl.call("start_session", {
+    input: {
+      agentId: "pi",
+      cwd: workDir,
+      title: "Coder",
+      runtimeMode: "approval-required",
+      message: `mcp:trigger_create:${JSON.stringify({ name: "Cmd", source: { type: "command", command: "echo hi" }, prompt: "x" })}`,
+    },
+  });
+  const denied = await ctrl.waitUntil(async () => {
+    const read = await ctrl.readMessages(coder.id);
+    return read.status === "idle" && read.lastAnswer?.includes("isError") ? JSON.parse(read.lastAnswer) : undefined;
+  });
+  assert.equal(denied.isError, true);
+  assert.match(denied.text, /only a full-access session/);
+  await ctrl.call("send", {
+    sessionId: coder.id,
+    message: `mcp:trigger_create:${JSON.stringify({ name: "Job", source: { type: "topic", topic: "job.run" }, target: { type: "spawn", agent: "pi", cwd: workDir, runtimeMode: "full-access" }, prompt: "Run the job." })}`,
+  });
+  const job = await ctrl.waitUntil(async () => (await ctrl.call("list_triggers")).triggers.find((trigger) => trigger.name === "Job"));
+  assert.equal(job.ceiling, "approval-required");
+  assert.equal(job.createdBy, coder.id);
+  assert.match(await cli("emit", "job.run", "--json", JSON.stringify({ build: 7 })), /^fired\tJob\t→ s_/);
+  const spawned = await ctrl.waitUntil(() => [...ctrl.sessions.values()].find((s) => s.triggerId === job.id));
+  assert.equal(spawned.title, "Job");
+  assert.equal(spawned.runtimeMode, "approval-required", "a spawned session never exceeds its trigger's ceiling");
+  assert.equal(spawned.parentId, undefined, "an event's session is the person's, not a child of whoever set the trigger");
+  const ran = await ctrl.waitUntil(async () => {
+    const read = await ctrl.readMessages(spawned.id);
+    return read.status === "idle" && read.lastAnswer?.includes("Run the job.") ? read : undefined;
+  });
+  assert.ok(ran.lastAnswer.includes('"build": 7') || ran.lastAnswer.includes('"build":7'), "the payload rides in the event");
+
+  // The kill switch: paused, nothing wakes and the ledger says why.
+  assert.match(await cli("triggers", "pause-all"), /all automations paused/);
+  assert.match(await cli("emit", "mail.new", "--text", "another"), /^paused\tMail/);
+  assert.match(await cli("triggers", "resume-all"), /automations resumed/);
+  assert.match(await cli("triggers", "disable", mailId), new RegExp(`${mailId}\\toff\\tMail`));
+  assert.match(await cli("emit", "mail.new", "--text", "another"), /no trigger listens/);
+  assert.match(await cli("triggers", "rm", mailId), new RegExp(`removed ${mailId}`));
+  assert.equal((await ctrl.call("list_triggers")).triggers.some((trigger) => trigger.id === mailId), false);
+});
+
+test("an enabled trigger keeps the daemon up with no window, survives a restart, and pausing lets the daemon go", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-trigger-linger-"));
+  const homeDir = path.join(tmp, "home");
+  const mockBin = writeMockAgent(tmp);
+  const env = { HOME: tmp, PIPI_DAEMON_POOL: "0", PIPI_DAEMON_IDLE_EXIT_MS: "250" };
+  const ctrl = await openControl(homeDir, env);
+  const pidOf = () => JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid;
+  const alive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const gone = async (pid, timeoutMs = 5000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline && alive(pid)) await new Promise((r) => setTimeout(r, 25));
+    return !alive(pid);
+  };
+  let pid = pidOf();
+  t.after(() => {
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch {}
+  });
+  await configureMockAgents(ctrl, mockBin);
+  await ctrl.call("config", { linger: false });
+  const { trigger } = await ctrl.call("create_trigger", { trigger: { name: "New year", source: { type: "schedule", cron: "0 0 1 1 *" }, target: { type: "persona" }, prompt: "Happy new year." } });
+  assert.ok(trigger.nextAt > Date.now(), "a schedule says when it fires next");
+
+  // No window, no run, linger off: only the trigger holds the daemon.
+  ctrl.client.close();
+  await new Promise((r) => setTimeout(r, 700));
+  assert.equal(alive(pid), true, "the daemon stays up to watch");
+
+  // A restart (an update, a reboot) brings the trigger back from triggers.json.
+  process.kill(pid, "SIGTERM");
+  assert.equal(await gone(pid), true);
+  const again = await openControl(homeDir, env);
+  pid = pidOf();
+  const restored = again.events.find((e) => e.type === "hello").triggers.triggers;
+  assert.deepEqual(restored.map((item) => [item.id, item.name, item.enabled]), [[trigger.id, "New year", true]]);
+  await again.call("config", { linger: false });
+  again.client.close();
+  await new Promise((r) => setTimeout(r, 700));
+  assert.equal(alive(pid), true, "the restored trigger holds the new daemon too");
+
+  // Paused from the CLI — never a window — the daemon has nothing left to wait for.
+  await execFileAsync(process.execPath, [CLI_SCRIPT, "--home", homeDir, "triggers", "pause-all"], { env: { ...process.env, ...env } });
+  assert.equal(await gone(pid), true, "the daemon exits once nothing is watching");
 });

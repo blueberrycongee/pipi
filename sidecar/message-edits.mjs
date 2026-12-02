@@ -1,7 +1,7 @@
 import fs from "node:fs";
 
-const runawaySilentStart = /^(?:\[edited\]|<no-reply\s*\/>)[ \t]*(?:\r?\n[ \t]*)+(?:user[ \t]*(?:\r?\n[ \t]*)+)?<USER_REQUEST>/i;
-const runawayProtocolShell = /(?:(?:^(?:\[edited\]|<no-reply\s*\/>)[ \t]*(?:\r?\n[ \t]*)+|^user[ \t]*(?:\r?\n[ \t]*)+)?<USER_REQUEST>\s*<pipi-message\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>[\s\S]*?<\/pipi-message>\s*<\/USER_REQUEST>(?:\s*<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>)?)/gim;
+const runawaySilentStart = /^(?:\[edited\]|<no-reply\s*\/>|<pipi-noop\s*\/>)[ \t]*(?:\r?\n[ \t]*)+(?:user[ \t]*(?:\r?\n[ \t]*)+)?<USER_REQUEST>/i;
+const runawayProtocolShell = /(?:(?:^(?:\[edited\]|<no-reply\s*\/>|<pipi-noop\s*\/>)[ \t]*(?:\r?\n[ \t]*)+|^user[ \t]*(?:\r?\n[ \t]*)+)?<USER_REQUEST>\s*<pipi-message\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>[\s\S]*?<\/pipi-message>\s*<\/USER_REQUEST>(?:\s*<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>)?)/gim;
 
 const insideFence = (text, offset) => {
   let fence;
@@ -34,7 +34,7 @@ export const stripRunawayProtocolShell = (text) => {
 const silentMarkerLine = (line) => {
   const trimmed = line.trim();
   const unwrapped = trimmed.replace(/^`+/, "").replace(/`+$/, "").trim();
-  return /^(?:\[edited\]|<no-reply\s*\/>)$/i.test(unwrapped);
+  return /^(?:\[edited\]|<no-reply\s*\/>|<pipi-noop\s*\/>)$/i.test(unwrapped);
 };
 
 /** A message opening on the silence protocol is silent however much noise follows the marker. */
@@ -44,7 +44,7 @@ const silentProtocolOpening = (text) => {
   const firstLine = trimmed.split(/\r?\n/, 1)[0];
   if (/^ {0,3}(?:`{3,}|~{3,})/.test(firstLine)) return false;
   const unwrapped = trimmed.replace(/^`+/, "").trimStart();
-  return /^(?:\[edited\]|<no-reply\s*\/>)/i.test(unwrapped);
+  return /^(?:\[edited\]|<no-reply\s*\/>|<pipi-noop\s*\/>)/i.test(unwrapped);
 };
 
 const stripSilentMarkerLines = (text) => {
@@ -96,7 +96,7 @@ const cleanTextBlocks = (content, stripProtocol = true) => Array.isArray(content
   : content;
 
 export const messageText = (message) => typeof message?.content === "string" ? message.content : (Array.isArray(message?.content) ? message.content : []).filter((b) => b.type === "text").map((b) => b.text).join("\n");
-const deliveryMessage = (message) => /^(?:<pipi-message\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/pipi-message>\s*)+$/.test(messageText(message).replace(/^<pipi-persona\b[^>]*>[\s\S]*?<\/pipi-persona>\s*/, "").trim());
+const deliveryMessage = (message) => /^(?:<pipi-(message|event)\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/pipi-\1>\s*)+$/.test(messageText(message).replace(/^<pipi-persona\b[^>]*>[\s\S]*?<\/pipi-persona>\s*/, "").trim());
 export const backgroundDelivery = (message) => deliveryMessage(message) && !messageText(message).includes('<pipi-message from="user"');
 export const messageKey = (message) => JSON.stringify([message.timestamp, messageText(message)]);
 const lastStep = (message) => message.content.findLastIndex((block) => block.type === "toolCall" || block.type === "thinking");

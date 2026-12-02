@@ -31,6 +31,7 @@ import probeAgentsAsset from "../sidecar/probe-agents.mjs?url";
 import remoteScopeAsset from "../sidecar/remote-scope.mjs?url";
 import sessionIndexAsset from "../sidecar/session-index.mjs?url";
 import syncLogAsset from "../sidecar/sync-log.mjs?url";
+import triggersAsset from "../sidecar/triggers.mjs?url";
 import usageStatsAsset from "../sidecar/usage-stats.mjs?url";
 import worktreePathAsset from "../sidecar/worktree-path.mjs?url";
 import worktreeAsset from "../sidecar/worktree.mjs?url";
@@ -56,6 +57,7 @@ export const SIDECAR_ASSETS: Record<string, string> = {
   "remote-scope.mjs": remoteScopeAsset,
   "session-index.mjs": sessionIndexAsset,
   "sync-log.mjs": syncLogAsset,
+  "triggers.mjs": triggersAsset,
   "usage-stats.mjs": usageStatsAsset,
   "worktree-path.mjs": worktreePathAsset,
   "worktree.mjs": worktreeAsset,

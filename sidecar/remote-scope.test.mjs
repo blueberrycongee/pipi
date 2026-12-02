@@ -31,17 +31,17 @@ test("full-control may run every current and future control operation", () => {
 });
 
 test("read-only allows subscription, state reads, liveness, and cursor resume", () => {
-  for (const type of ["list", "list_agents", "read", "wait", "sync_resume", "detach", "ping"]) {
+  for (const type of ["list", "list_agents", "read", "list_triggers", "recent_events", "wait", "sync_resume", "detach", "ping"]) {
     assert.equal(requiredControlScope({ type }), CLIENT_SCOPE_READ_ONLY, type);
     assert.equal(controlOpAllowed(CLIENT_SCOPE_READ_ONLY, { type }), true, type);
   }
 });
 
 test("read-only allows only genuinely read-only session tools through the tool wrapper", () => {
-  for (const name of ["agents_list", "workspaces_list", "sessions_list", "session_read"]) {
+  for (const name of ["agents_list", "workspaces_list", "sessions_list", "session_read", "triggers_list", "events_recent"]) {
     assert.equal(controlOpAllowed(CLIENT_SCOPE_READ_ONLY, { type: "tool", name }), true, name);
   }
-  for (const name of ["session_send", "session_start", "session_stop", "message_edit", "present_files", "unknown_tool"]) {
+  for (const name of ["session_send", "session_start", "session_stop", "message_edit", "present_files", "trigger_create", "trigger_update", "trigger_delete", "trigger_test", "event_emit", "unknown_tool"]) {
     assert.equal(controlOpAllowed(CLIENT_SCOPE_READ_ONLY, { type: "tool", name }), false, name);
   }
 });
@@ -71,6 +71,13 @@ test("read-only rejects session writes, approvals, runtime/config changes, lifec
     "install_cli",
     "shutdown_if_idle",
     "shutdown_now",
+    "create_trigger",
+    "update_trigger",
+    "delete_trigger",
+    "test_trigger",
+    "set_triggers_paused",
+    "set_webhook_port",
+    "emit_event",
     "future_unknown_op",
   ];
   for (const type of denied) {

@@ -57,6 +57,18 @@ export function relativeTime(then: number, now = Date.now(), lang: Lang = "en") 
   }
 }
 
+/** A moment by the clock: "14:05" today, the date before it on any other day. */
+export function clockTime(then: number, now = Date.now(), lang: Lang = "en") {
+  const at = new Date(then);
+  const clock = `${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")}`;
+  if (new Date(now).setHours(0, 0, 0, 0) === new Date(then).setHours(0, 0, 0, 0)) return clock;
+  try {
+    return `${at.toLocaleDateString(getLangMeta(lang).bcp47, { month: "short", day: "numeric" })} ${clock}`;
+  } catch {
+    return `${at.toLocaleDateString("en-US", { month: "short", day: "numeric" })} ${clock}`;
+  }
+}
+
 /** The day a time falls in, relative to today, for grouping a list. */
 export function dayGroup(then: number, now = Date.now(), lang: Lang = "en"): string {
   const startOfToday = new Date(now).setHours(0, 0, 0, 0);

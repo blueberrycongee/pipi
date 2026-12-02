@@ -8,6 +8,9 @@
 //   pipi pip ["message"]               talk to your Super Agent (started on first use)
 //   pipi stop [--force] <id>           abort its run (and its children's); --force kills at once
 //   pipi wait <id>                     block until the session settles; print the answer
+//   pipi emit <topic> [--text ..]      publish an event; matching topic triggers wake their targets
+//   pipi triggers [list|enable|…]      list and manage automations
+//   pipi events                        what the triggers saw lately, and what became of it
 //   pipi mcp-config                    print an MCP server config for agents not launched by pipi
 //   pipi install                       install `pipi` itself into ~/.local/bin
 //
@@ -29,6 +32,9 @@ const USAGE = `usage:
   pipi pip [--agent <id>] [<message>]
   pipi stop [--force] <session>
   pipi wait <session>
+  pipi emit <topic> [--text <msg>] [--json <json>] [--file <path>...] [--dedup <key>]
+  pipi triggers [list | enable <id> | disable <id> | test <id> [--mode baseline|dry-run|fire] | rm <id> | pause-all | resume-all]
+  pipi events [--trigger <id>] [--limit 20]
   pipi mcp-config
   pipi install
 
@@ -43,6 +49,7 @@ function flags(args) {
     if (arg === "--worktree") out.worktree = true;
     else if (arg === "--no-worktree") out.worktree = false;
     else if (arg === "--force") out.force = true;
+    else if (arg === "--file") (out.files ??= []).push(args[++i]);
     else if (arg.startsWith("--")) {
       out[arg.slice(2)] = args[++i];
     } else {
@@ -169,6 +176,79 @@ async function main() {
       const res = await call("wait", { sessionId: f._[0] });
       if (res.status !== "idle") print(`status: ${res.status}`);
       print(res.answer ?? "");
+      break;
+    }
+    case "emit": {
+      const [topic, ...words] = f._;
+      if (!topic) fail(new Error("usage: pipi emit <topic> [--text <msg>] [--json <json>] [--file <path>...] [--dedup <key>]"));
+      let payload;
+      if (f.json !== undefined) {
+        try {
+          payload = JSON.parse(f.json);
+        } catch (error) {
+          fail(new Error(`--json is not valid JSON: ${error.message}`));
+        }
+      }
+      const text = f.text ?? (words.length ? words.join(" ") : undefined);
+      const res = await call("emit_event", {
+        topic,
+        ...(text !== undefined ? { text } : {}),
+        ...(payload !== undefined ? { payload } : {}),
+        ...(f.files?.length ? { files: f.files.filter(Boolean).map((file) => path.resolve(file)) } : {}),
+        ...(f.dedup ? { dedupKey: f.dedup } : {}),
+      });
+      if (!res.matched) print(`no trigger listens to ${topic}`);
+      else print(res.results.map((r) => `${r.outcome}\t${r.name ?? r.triggerId ?? ""}${r.reason ? `\t${r.reason}` : ""}${r.sessionId ? `\t→ ${r.sessionId}` : ""}`).join("\n"));
+      break;
+    }
+    case "triggers": {
+      const [action = "list", ref] = f._;
+      const need = () => ref || fail(new Error(`usage: pipi triggers ${action} <id>`));
+      switch (action) {
+        case "list": {
+          const res = await call("list_triggers");
+          const state = (t) => (res.pausedAll ? "paused" : t.completedAt ? "done" : t.enabled ? "on" : "off");
+          const where = (t) => (t.target.type === "persona" ? `persona:${t.target.personaId ?? "default"}` : t.target.type === "session" ? t.target.sessionId : `spawn:${t.target.agent}`);
+          if (res.pausedAll) print("(all automations are paused)");
+          print(res.triggers.map((t) => `${t.id}\t${state(t)}\t${t.source.type}\t${t.name}\t→ ${where(t)}${t.lastFiredAt ? `\tlast ${new Date(t.lastFiredAt).toISOString()}` : ""}`).join("\n") || "(none)");
+          break;
+        }
+        case "enable":
+        case "disable": {
+          const res = await call("update_trigger", { triggerId: need(), patch: { enabled: action === "enable" } });
+          print(`${res.trigger.id}\t${res.trigger.enabled ? "on" : "off"}\t${res.trigger.name}`);
+          break;
+        }
+        case "test": {
+          const res = await call("test_trigger", { triggerId: need(), ...(f.mode ? { mode: f.mode } : {}), ...(f.text ? { text: f.text } : {}) });
+          print(res.result);
+          break;
+        }
+        case "rm":
+        case "remove":
+        case "delete": {
+          const res = await call("delete_trigger", { triggerId: need() });
+          print(`removed ${res.deleted}`);
+          break;
+        }
+        case "pause-all":
+        case "resume-all": {
+          const res = await call("set_triggers_paused", { paused: action === "pause-all" });
+          print(res.pausedAll ? "all automations paused" : "automations resumed");
+          break;
+        }
+        default:
+          fail(new Error("usage: pipi triggers [list | enable <id> | disable <id> | test <id> | rm <id> | pause-all | resume-all]"));
+      }
+      break;
+    }
+    case "events": {
+      const res = await call("recent_events", { ...(f.trigger ? { trigger: f.trigger } : {}), limit: Number(f.limit) > 0 ? Number(f.limit) : 20 });
+      print(
+        res.events
+          .map((e) => `${new Date(e.at).toISOString()}\t${e.outcome}${e.noop ? " (noop)" : ""}\t${e.triggerName}\t${e.summary ?? ""}${e.reason ? `\t(${e.reason})` : ""}${e.targetSessionId ? `\t→ ${e.targetSessionId}` : ""}`)
+          .join("\n") || "(none)",
+      );
       break;
     }
     case "mcp-config": {

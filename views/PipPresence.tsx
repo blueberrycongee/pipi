@@ -725,7 +725,7 @@ export function PipWorkingFooter(props: { anchor?: (node: ViewRef | undefined) =
         continue;
       }
       if (row.kind === "thinking" || row.kind === "tool") continue;
-      if (row.kind === "delivery") return true;
+      if (row.kind === "delivery" || row.kind === "event") return true;
       return false;
     }
     return false;

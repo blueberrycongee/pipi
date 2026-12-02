@@ -20,6 +20,9 @@ const READ_ONLY_CONTROL_OPS = new Set([
   "list",
   "list_agents",
   "read",
+  // Automations: what is set up and what it saw (secrets are withheld from this scope).
+  "list_triggers",
+  "recent_events",
   // Long-poll/subscription-style reads plus the sync cursor itself.
   "wait",
   "sync_resume",
@@ -28,7 +31,7 @@ const READ_ONLY_CONTROL_OPS = new Set([
   "ping",
 ]);
 
-const READ_ONLY_SESSION_TOOLS = new Set(["agents_list", "workspaces_list", "sessions_list", "session_read"]);
+const READ_ONLY_SESSION_TOOLS = new Set(["agents_list", "workspaces_list", "sessions_list", "session_read", "triggers_list", "events_recent"]);
 
 /** The minimum scope one control operation needs. `msg` may be the whole frame so wrapper RPCs stay narrow. */
 export function requiredControlScope(msg) {

@@ -1655,6 +1655,9 @@ function sameRow(a: DisplayRow, b: DisplayRow): boolean {
   }
   if (a.kind === "persona-card" && b.kind === "persona-card") return a.card === b.card && samePipSlot(a.pip, b.pip);
   if (a.kind === "delivery" && b.kind === "delivery") return sameDelivery(a, b);
+  if (a.kind === "event" && b.kind === "event") {
+    return a.eventId === b.eventId && a.name === b.name && a.source === b.source && a.summary === b.summary && a.text === b.text && a.test === b.test && sameDeliveryAttachments(a.attachments, b.attachments);
+  }
   if (a.kind === "delivery-group" && b.kind === "delivery-group") {
     return a.items.length === b.items.length && a.items.every((item, at) => sameDelivery(item, b.items[at]));
   }

@@ -27,6 +27,7 @@ const FINGERPRINT_FILES = [
   "message-edits.mjs",
   "sync-log.mjs",
   "remote-scope.mjs",
+  "triggers.mjs",
   "external-agent.mjs",
   "launch-pi.mjs",
   "pipi-orchestrator-extension.mjs",

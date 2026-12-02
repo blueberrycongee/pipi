@@ -53,7 +53,23 @@ export type Row =
   | { kind: "notice"; id: string; tone: "info" | "warning" | "error"; title: string; text: string }
   | { kind: "summary"; id: string; title: string; text: string }
   /** An answer another session delivered back (`<pipi-message>` envelope), shown as a from-session row. */
-  | { kind: "delivery"; id: string; from: string; fromTitle: string; agent: string; status: string; text: string; at?: number; attachments?: FileAttachment[] };
+  | { kind: "delivery"; id: string; from: string; fromTitle: string; agent: string; status: string; text: string; at?: number; attachments?: FileAttachment[] }
+  /** Something that happened outside and woke this session (`<pipi-event>` envelope, from a trigger), shown as an event row. */
+  | {
+      kind: "event";
+      id: string;
+      eventId: string;
+      trigger: string;
+      name: string;
+      source: string;
+      topic?: string;
+      summary?: string;
+      count?: number;
+      test?: boolean;
+      text: string;
+      at?: number;
+      attachments?: FileAttachment[];
+    };
 
 /** When the turn a row belongs to started, and on the turn's first row, how long the turn took once it is over. */
 export interface TurnStamp {
@@ -213,6 +229,18 @@ export function sameVisualRow(a: Row, b: Row): boolean {
         sameJsonValue(a.attachments, bd.attachments)
       );
     }
+    case "event": {
+      const be = b as Extract<Row, { kind: "event" }>;
+      return (
+        a.eventId === be.eventId &&
+        a.trigger === be.trigger &&
+        a.name === be.name &&
+        a.source === be.source &&
+        a.summary === be.summary &&
+        a.text === be.text &&
+        sameJsonValue(a.attachments, be.attachments)
+      );
+    }
   }
 }
 
@@ -261,6 +289,8 @@ const signature = (row: Row): string => {
       return `summary\n${normalizeSummaryTitle(row.title)}\n${row.text}`;
     case "delivery":
       return `delivery\n${row.from}\n${row.text}\n${canonicalJson(row.attachments)}`;
+    case "event":
+      return `event\n${row.eventId}\n${row.text}\n${canonicalJson(row.attachments)}`;
   }
 };
 
@@ -354,9 +384,9 @@ function deliveryTrailerAttachments(trailer: string): FileAttachment[] {
 }
 
 /** The exact protocol-only endings a silent orchestration/edit turn may use. */
-const SILENT_ENDING = /^(?:\[edited\]|<no-reply\s*\/>)$/i;
-const RUNAWAY_SILENT_START = /^(?:\[edited\]|<no-reply\s*\/>)[ \t]*(?:\r?\n[ \t]*)+(?:user[ \t]*(?:\r?\n[ \t]*)+)?<USER_REQUEST>/i;
-const RUNAWAY_PROTOCOL_SHELL = /(?:(?:^(?:\[edited\]|<no-reply\s*\/>)[ \t]*(?:\r?\n[ \t]*)+|^user[ \t]*(?:\r?\n[ \t]*)+)?<USER_REQUEST>\s*<pipi-message\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>[\s\S]*?<\/pipi-message>\s*<\/USER_REQUEST>(?:\s*<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>)?)/gim;
+const SILENT_ENDING = /^(?:\[edited\]|<no-reply\s*\/>|<pipi-noop\s*\/>)$/i;
+const RUNAWAY_SILENT_START = /^(?:\[edited\]|<no-reply\s*\/>|<pipi-noop\s*\/>)[ \t]*(?:\r?\n[ \t]*)+(?:user[ \t]*(?:\r?\n[ \t]*)+)?<USER_REQUEST>/i;
+const RUNAWAY_PROTOCOL_SHELL = /(?:(?:^(?:\[edited\]|<no-reply\s*\/>|<pipi-noop\s*\/>)[ \t]*(?:\r?\n[ \t]*)+|^user[ \t]*(?:\r?\n[ \t]*)+)?<USER_REQUEST>\s*<pipi-message\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>[\s\S]*?<\/pipi-message>\s*<\/USER_REQUEST>(?:\s*<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>)?)/gim;
 
 const insideFence = (text: string, offset: number): boolean => {
   let fence: { char: string; length: number } | undefined;
@@ -398,7 +428,7 @@ const silentProtocolOpening = (text: string): boolean => {
   const firstLine = trimmed.split(/\r?\n/, 1)[0];
   if (/^ {0,3}(?:`{3,}|~{3,})/.test(firstLine)) return false;
   const unwrapped = trimmed.replace(/^`+/, "").trimStart();
-  return /^(?:\[edited\]|<no-reply\s*\/>)/i.test(unwrapped);
+  return /^(?:\[edited\]|<no-reply\s*\/>|<pipi-noop\s*\/>)/i.test(unwrapped);
 };
 
 const stripSilentMarkerLines = (text: string): string => {
@@ -447,10 +477,9 @@ const simpleSilentOpeningPrefix = (text: string, marker: string): boolean => {
   return marker.startsWith(lower) || lower.startsWith(marker);
 };
 
-/** Incremental form of the no-reply marker: hides every prefix without ever joining a fenced block's lines together. */
-const noReplySilentOpeningPrefix = (text: string): boolean => {
+/** Incremental form of a self-closing silence marker (`<no-reply/>`, `<pipi-noop/>`): hides every prefix without ever joining a fenced block's lines together. */
+const tagSilentOpeningPrefix = (text: string, literal: string): boolean => {
   const lower = text.toLowerCase();
-  const literal = "<no-reply";
   const shared = Math.min(lower.length, literal.length);
   for (let index = 0; index < shared; index++) {
     if (lower[index] !== literal[index]) return false;
@@ -475,7 +504,7 @@ const silentOpeningPrefix = (text: string): boolean => {
     rest = rest.slice(backticks).replace(/^\s+/, "");
     if (!rest) return true;
   }
-  return simpleSilentOpeningPrefix(rest, "[edited]") || noReplySilentOpeningPrefix(rest);
+  return simpleSilentOpeningPrefix(rest, "[edited]") || tagSilentOpeningPrefix(rest, "<no-reply") || tagSilentOpeningPrefix(rest, "<pipi-noop");
 };
 
 function silentStreamWithheld(text: string): boolean {
@@ -500,7 +529,9 @@ export function pippiDeliveries(text: string): PippiDelivery[] | undefined {
   for (let index = 0; index < hits.length; index++) {
     const { hit, attrs } = hits[index];
     const end = (hit.index ?? 0) + hit[0].length;
-    const next = index + 1 < hits.length ? (hits[index + 1].hit.index ?? text.length) : text.length;
+    const following = index + 1 < hits.length ? (hits[index + 1].hit.index ?? text.length) : text.length;
+    const event = text.indexOf("<pipi-event", end);
+    const next = event >= 0 && event < following ? event : following;
     const attachments = deliveryTrailerAttachments(text.slice(end, next));
     out.push({
       from: attrs.from ?? "",
@@ -513,6 +544,63 @@ export function pippiDeliveries(text: string): PippiDelivery[] | undefined {
     });
   }
   return out;
+}
+
+/** One `<pipi-event …>…</pipi-event>` envelope: what a trigger saw, as the daemon hands it to the session it wakes. */
+const PIPI_EVENT = /<pipi-event\b((?:[^>"']|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/pipi-event>/g;
+/** A protocol tag the daemon defused inside an event's body, read back as the text it was. */
+const DEFUSED_TAG = /&lt;(\/?)(pipi-|USER_REQUEST|ADDITIONAL_METADATA)/gi;
+/** Either envelope, in the order they stand: where one's trailing attachments end and the next begins. */
+const PIPI_ENVELOPE = /<pipi-(message|event)\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/pipi-\1>/g;
+
+export interface PipiEvent {
+  eventId: string;
+  trigger: string;
+  name: string;
+  source: string;
+  topic?: string;
+  summary?: string;
+  count?: number;
+  test?: boolean;
+  text: string;
+  at?: number;
+  attachments?: FileAttachment[];
+}
+
+/**
+ * The events a prompt carries; `undefined` when it carries none. The body has
+ * had its own protocol tags defused by the daemon (`sanitizeEventText`): what
+ * it reads back as is what the source said, not markup.
+ */
+export function pipiEvents(text: string): PipiEvent[] | undefined {
+  if (!text.includes("<pipi-event")) return undefined;
+  const starts = [...text.matchAll(PIPI_ENVELOPE)].map((hit) => hit.index ?? 0);
+  const out: PipiEvent[] = [];
+  for (const hit of text.matchAll(PIPI_EVENT)) {
+    const attrs = pipiAttributes(hit[1]);
+    if (attrs.id === undefined || attrs.trigger === undefined || attrs.source === undefined) continue;
+    const start = hit.index ?? 0;
+    // One quoted inside a delivered answer is that answer's text, not an event of its own.
+    if (!starts.includes(start)) continue;
+    const end = start + hit[0].length;
+    const next = starts.find((at) => at >= end) ?? text.length;
+    const attachments = deliveryTrailerAttachments(text.slice(end, next));
+    const count = attrs.count && /^\d+$/.test(attrs.count) ? Number(attrs.count) : undefined;
+    out.push({
+      eventId: attrs.id,
+      trigger: attrs.trigger,
+      name: attrs.name || attrs.trigger,
+      source: attrs.source,
+      ...(attrs.topic ? { topic: attrs.topic } : {}),
+      ...(attrs.summary ? { summary: attrs.summary } : {}),
+      ...(count && count > 1 ? { count } : {}),
+      ...(attrs.test === "true" ? { test: true } : {}),
+      ...(attrs.at && /^\d+$/.test(attrs.at) ? { at: Number(attrs.at) } : {}),
+      text: hit[2].replace(/^\n+|\n+$/g, "").replace(DEFUSED_TAG, "<$1$2"),
+      ...(attachments.length ? { attachments } : {}),
+    });
+  }
+  return out.length ? out : undefined;
 }
 
 /** What Pi tells the model about a prompt's image: how it was scaled, what it was converted from. */
@@ -690,6 +778,8 @@ export class Transcript {
   #silentText = new Map<string, string>();
   /** Whether the current wire prompt is a `<pipi-message>` background delivery rather than a person typing. */
   #backgroundWake = false;
+  /** Whether that wake was a trigger's `<pipi-event>`: its answer may be `<pipi-noop/>`, nothing to tell, in any session. */
+  #eventWake = false;
   /** The trailing turn qualified as silent background orchestration; stamped when the turn closes. */
   #silentOrchestration = false;
   /** A final persona reply held back because it was protocol-only (`<no-reply/>`, `[edited]`, or a runaway shell). */
@@ -769,6 +859,11 @@ export class Transcript {
     this.#persona = options.persona ?? (() => false);
   }
 
+  /** Where protocol-only text is cut from what is shown: a personal agent's replies, and any session's answer to an event. */
+  #silentScoped() {
+    return this.#eventWake || this.#personaScoped();
+  }
+
   #personaScoped() {
     return this.#persona() || this.#personaEvidence;
   }
@@ -798,6 +893,7 @@ export class Transcript {
     this.#editText.clear();
     this.#silentText.clear();
     this.#backgroundWake = false;
+    this.#eventWake = false;
     this.#silentOrchestration = false;
     this.#silentProtocolEnding = false;
     this.#personaEvidence = false;
@@ -837,6 +933,7 @@ export class Transcript {
       this.#clock = lastClock;
       if (assistantStart) {
         this.#backgroundWake = false;
+        this.#eventWake = false;
         this.#silentProtocolEnding = false;
         this.#turnStart = this.#now();
         this.#newTurn = true;
@@ -1247,6 +1344,7 @@ export class Transcript {
           this.#live = { key: `m${++seq}`, rowIds: new Map(), toolIds: new Map(), toolJson: new Map(), thinkingSince: new Map(), argsAt: new Map() };
           if (event.message.turnStart) {
             this.#backgroundWake = false;
+            this.#eventWake = false;
             this.#silentProtocolEnding = false;
             this.#closeTurn();
             this.#turnStart = this.#now();
@@ -1402,7 +1500,7 @@ export class Transcript {
       typeof images === "number"
         ? []
         : images.filter((block): block is ImageContent => block.type === "image" && typeof block.data === "string" && block.data.length > 0);
-    if ((!text && !imageCount) || pippiDeliveries(text)) return undefined;
+    if ((!text && !imageCount) || pippiDeliveries(text) || pipiEvents(text)) return undefined;
     const id = this.#id("u");
     this.#staged.push({
       row: {
@@ -1972,6 +2070,7 @@ export class Transcript {
     this.#editText.clear();
     this.#silentText.clear();
     this.#backgroundWake = false;
+    this.#eventWake = false;
     this.#silentOrchestration = false;
     this.#silentProtocolEnding = false;
     this.#personaEvidence = false;
@@ -1983,8 +2082,16 @@ export class Transcript {
     this.#callCounts.clear();
     this.#callRows.clear();
     for (const row of previous) {
-      if (row.kind === "user" || (isTurnRow(row) && row.turnStart)) this.#backgroundWake = false;
-      else if (row.kind === "delivery") this.#backgroundWake = row.from !== "user";
+      if (row.kind === "user" || (isTurnRow(row) && row.turnStart)) {
+        this.#backgroundWake = false;
+        this.#eventWake = false;
+      } else if (row.kind === "delivery") {
+        this.#backgroundWake = row.from !== "user";
+        this.#eventWake = false;
+      } else if (row.kind === "event") {
+        this.#backgroundWake = true;
+        this.#eventWake = true;
+      }
       this.#push(row);
     }
     this.version++;
@@ -2266,7 +2373,7 @@ export class Transcript {
       return;
     }
     const textEvent = event.type === "text_start" || event.type === "text_delta" || event.type === "text_end";
-    if (!this.#editing && this.#personaScoped() && textEvent) {
+    if (!this.#editing && this.#silentScoped() && textEvent) {
       // Persona text accumulates in raw form here so protocol lines can be cut
       // without losing the newlines of the substantive prose around them. A
       // bare `<no-reply/>` is never restored — not even after a real user
@@ -2404,8 +2511,8 @@ export class Transcript {
     message.content.forEach((block, index) => {
       const id = rowIds?.get(index) ?? `${key}.${index}`;
       if (block.type === "text") {
-        if (this.#personaScoped() && message.stopReason !== "toolUse" && silentEditEnding(block.text)) this.#silentProtocolEnding = true;
-        const text = this.#personaScoped() ? stripSilentProtocol(block.text) : stripRunawayProtocolShell(block.text);
+        if (this.#silentScoped() && message.stopReason !== "toolUse" && silentEditEnding(block.text)) this.#silentProtocolEnding = true;
+        const text = this.#silentScoped() ? stripSilentProtocol(block.text) : stripRunawayProtocolShell(block.text);
         if (text.trim() && !silentEditEnding(text)) this.#silentProtocolEnding = false;
         if (text.trim()) this.#set({ kind: "text", id, text, streaming: false, final: final(index), ...(index > lastStep ? { editKey: message.editKey, ...(versions.length ? { versions } : {}) } : {}) });
         else this.#removeRow(id);
@@ -2537,11 +2644,11 @@ export class Transcript {
     message.content.forEach((block, index) => {
       const id = `${live.key}.${index}`;
       if (block.type === "text") {
-        const text = this.#personaScoped() ? stripSilentProtocol(block.text) : stripRunawayProtocolShell(block.text);
-        if (this.#personaScoped()) this.#silentText.set(id, block.text);
+        const text = this.#silentScoped() ? stripSilentProtocol(block.text) : stripRunawayProtocolShell(block.text);
+        if (this.#silentScoped()) this.#silentText.set(id, block.text);
         if (block.streaming === true || text.trim()) {
           live.rowIds.set(index, id);
-          if (!this.#personaScoped() || !silentStreamWithheld(block.text) || text.trim()) {
+          if (!this.#silentScoped() || !silentStreamWithheld(block.text) || text.trim()) {
             this.#set({ kind: "text", id, text, streaming: block.streaming === true });
           }
         }
@@ -2634,18 +2741,24 @@ export class Transcript {
         const images = imagesOf(message.content);
         const imageBlocks = imageBlocksOf(message.content);
         const deliveries = pippiDeliveries(text);
-        if (deliveries) {
-          this.#backgroundWake = !deliveries.some((item) => item.from === "user");
+        const events = pipiEvents(text);
+        if (deliveries || events) {
+          this.#backgroundWake = !deliveries?.some((item) => item.from === "user");
+          this.#eventWake = Boolean(events);
           const fallbackAt = typeof message.timestamp === "number" ? message.timestamp : this.#clock ?? undefined;
-          const stamped = deliveries.map((item, order) => ({ ...item, at: item.at ?? fallbackAt, order }));
+          const stamped = [
+            ...(deliveries ?? []).map((item) => ({ kind: "delivery" as const, ...item })),
+            ...(events ?? []).map((item) => ({ kind: "event" as const, ...item })),
+          ].map((item, order) => ({ ...item, at: item.at ?? fallbackAt, order }));
           stamped.sort((a, b) => (a.at ?? 0) - (b.at ?? 0) || a.order - b.order);
           for (const item of stamped) {
-            const { order: _order, ...delivery } = item;
-            this.#push({ kind: "delivery", id: this.#id("d"), ...delivery });
+            const { order: _order, ...row } = item;
+            this.#push({ ...row, id: this.#id(row.kind === "event" ? "e" : "d") });
           }
           this.#turnStart = this.#now();
         } else if (text || images) {
           this.#backgroundWake = false;
+          this.#eventWake = false;
           const burst = this.#clock === undefined ? this.#takeBurst(text, images) : undefined;
           if (burst) {
             for (const item of burst) {
@@ -2691,6 +2804,7 @@ export class Transcript {
           }
         } else {
           this.#backgroundWake = false;
+          this.#eventWake = false;
           this.#turnStart = this.#now();
         }
         break;

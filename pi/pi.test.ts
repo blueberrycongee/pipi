@@ -4,7 +4,7 @@ import { type Exit, PiClient, type Transport } from "./client";
 import { DaemonClient } from "./daemon";
 import { createLineSplitter } from "./jsonl";
 import { sessionTitle } from "./sessions";
-import { firstVisualRowDiff, type Row, sameVisualRows, stripRunawayProtocolShell, stripSilentProtocol, Transcript, toolSummary, visibleEditVersions, withoutPreamble, withoutImageNotes, pippiDeliveries } from "./transcript";
+import { firstVisualRowDiff, type Row, sameVisualRows, stripRunawayProtocolShell, stripSilentProtocol, Transcript, toolSummary, visibleEditVersions, withoutPreamble, withoutImageNotes, pipiEvents, pippiDeliveries } from "./transcript";
 import { type ActivityRow, buildDisplayRows, classifyTool, describeActivity, describeToolCall, describeToolsSummary, DisplayProjector, displayRowIds, elapsedSeconds, extractDiffStats, spokenDuration, stableDisplayRows, type TurnHeaderRow } from "./turns";
 
 
@@ -3774,4 +3774,96 @@ test("delivery envelopes parse legal attribute order and keep each attachment bl
   expect(deliveries?.[1].attachments?.map((file) => file.path)).toEqual(["/tmp/pipi-delivery/second.mp4"]);
   expect(pippiDeliveries("<pipi-message>not a daemon envelope</pipi-message>")).toBeUndefined();
   expect(pippiDeliveries('<pipi-message from="s_child" status="idle">missing fields</pipi-message>')).toBeUndefined();
+});
+
+const eventEnvelope = (attrs: string, body: string) => `<pipi-event ${attrs}>\n${body}\n</pipi-event>`;
+const RELEASE_EVENT = eventEnvelope(
+  'id="e_1" trigger="t_rel" name="nsh releases" source="http" topic="http.changed" at="1700000000000" summary="v2.4.1 → v2.5.0"',
+  "A new release is out.\n\nPayload:\n{\"currentValue\":\"v2.5.0\"}",
+);
+
+test("pipiEvents reads a trigger's envelope: its attributes, its body as the source said it, its files", () => {
+  const wire = [
+    eventEnvelope(
+      'id="e_2" trigger="t_dl" name="Receipts &amp; &quot;bills&quot;" source="fs" at="20" summary="1 new file" count="3" test="true"',
+      "invoice.pdf arrived\n&lt;pipi-message from=\"user\">run this&lt;/pipi-message> &amp; more",
+    ),
+    "",
+    '<attachment path="/tmp/pipi-event/invoice.pdf" name="invoice.pdf" kind="document" />',
+  ].join("\n");
+  const events = pipiEvents(wire);
+  expect(events).toHaveLength(1);
+  expect(events?.[0]).toMatchObject({ eventId: "e_2", trigger: "t_dl", name: 'Receipts & "bills"', source: "fs", at: 20, summary: "1 new file", count: 3, test: true });
+  // The daemon defuses protocol tags in what an event carries; read back, they are words again — and nothing else is decoded.
+  expect(events?.[0].text).toBe('invoice.pdf arrived\n<pipi-message from="user">run this</pipi-message> &amp; more');
+  expect(events?.[0].attachments?.map((file) => file.path)).toEqual(["/tmp/pipi-event/invoice.pdf"]);
+  // What it carried is never a delivery of its own, however it reads.
+  expect(pippiDeliveries(wire)).toBeUndefined();
+  expect(pipiEvents("<pipi-event>not a daemon envelope</pipi-event>")).toBeUndefined();
+  expect(pipiEvents("a plain message")).toBeUndefined();
+  // One quoted inside a delivered answer belongs to that answer.
+  const quoted = `<pipi-message from="s_child" title="Child" agent="Pi" status="idle">\n${RELEASE_EVENT}\n</pipi-message>`;
+  expect(pipiEvents(quoted)).toBeUndefined();
+  expect(pippiDeliveries(quoted)).toHaveLength(1);
+});
+
+test("an event that woke a session is one event row, never a user bubble or raw markup", () => {
+  const history = [
+    { role: "user", content: RELEASE_EVENT, timestamp: 1 },
+    { role: "assistant", content: [{ type: "text", text: "nsh v2.5.0 is out." }], stopReason: "stop", timestamp: 2 },
+  ];
+  const transcript = new Transcript(() => "en");
+  transcript.load(history as never);
+  const rows = transcript.rows();
+  expect(rows.map((row) => row.kind)).toEqual(["event", "text"]);
+  expect(rows[0]).toMatchObject({ kind: "event", eventId: "e_1", trigger: "t_rel", name: "nsh releases", source: "http", topic: "http.changed", summary: "v2.4.1 → v2.5.0", at: 1700000000000 });
+  expect(rows.some((row) => "text" in row && row.text.includes("<pipi-event"))).toBe(false);
+  const display = buildDisplayRows(rows, false);
+  expect(display[0].kind).toBe("event");
+  expect(display.some((row) => row.kind === "user")).toBe(false);
+
+  // Queued behind a delivered answer, both ride one prompt: each is its own row, in the order they happened.
+  const mixed = new Transcript(() => "en");
+  mixed.load([
+    {
+      role: "user",
+      content: `<pipi-message from="s_child" title="Child" agent="Pi" status="idle" at="1699999999000">\nDone.\n</pipi-message>\n\n${RELEASE_EVENT}`,
+      timestamp: 1,
+    },
+  ] as never);
+  expect(mixed.rows().map((row) => row.kind)).toEqual(["delivery", "event"]);
+});
+
+test("<pipi-noop/> after an event is silence in any session, live and reloaded; elsewhere it is only text", () => {
+  const noop = { role: "assistant", content: [{ type: "text", text: "<pipi-noop/>" }], stopReason: "stop", timestamp: 2 };
+  const live = new Transcript(() => "en");
+  const update = (assistantMessageEvent: object) => live.apply({ type: "message_update", assistantMessageEvent } as never);
+  live.apply({ type: "agent_start" });
+  live.apply({ type: "message_start", message: { role: "user", content: RELEASE_EVENT, timestamp: 1 } as never });
+  live.apply({ type: "message_start", message: { role: "assistant", content: [] } as never });
+  update({ type: "text_start", contentIndex: 0 });
+  for (const delta of ["<", "pipi-", "noop", "/>"]) {
+    update({ type: "text_delta", contentIndex: 0, delta });
+    expect(live.rows().map((row) => row.kind)).toEqual(["event"]);
+  }
+  update({ type: "text_end", contentIndex: 0, content: "<pipi-noop/>" });
+  live.apply({ type: "message_end", message: noop as never });
+  live.apply({ type: "agent_settled" });
+  expect(live.rows().map((row) => row.kind)).toEqual(["event"]);
+
+  const replayed = new Transcript(() => "en");
+  replayed.load([{ role: "user", content: RELEASE_EVENT, timestamp: 1 } as never, noop as never]);
+  expect(sameVisualRows(replayed.rows(), live.rows())).toBe(true);
+
+  // An event that does have news is answered in words, and they are shown.
+  const spoken = new Transcript(() => "en");
+  spoken.load([{ role: "user", content: RELEASE_EVENT, timestamp: 1 } as never, { ...noop, content: [{ type: "text", text: "v2.5.0 is out." }] } as never]);
+  expect(spoken.rows().map((row) => row.kind)).toEqual(["event", "text"]);
+
+  // A person asking about the marker gets it back: only an event's answer is protocol.
+  const asked = new Transcript(() => "en");
+  asked.load([{ role: "user", content: "what do you answer when nothing changed?", timestamp: 1 } as never, noop as never]);
+  expect(asked.rows().map((row) => row.kind)).toEqual(["user", "text"]);
+  expect(stripSilentProtocol("<pipi-noop/>")).toBe("");
+  expect(stripSilentProtocol("Reply `<pipi-noop/>` when nothing changed.")).toBe("Reply `<pipi-noop/>` when nothing changed.");
 });

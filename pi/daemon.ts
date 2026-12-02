@@ -4,6 +4,7 @@ import type { CoatId } from "../mascot/geometry";
 import type { Exit, Transport } from "./client";
 import { createLineSplitter } from "./jsonl";
 import type { Model, SessionModelConfig, SlashCommand, ThinkingLevel } from "./protocol";
+import type { Trigger, TriggerEvent, TriggerInput, TriggersSnapshot, TriggerTestMode, TriggerTestResult } from "./triggers";
 
 /** Cached engine catalog shared across fresh sessions and windows by the session daemon. */
 export interface AgentCatalog {
@@ -46,6 +47,8 @@ export interface DaemonSession {
   choice?: { model?: { provider: string; id: string }; thinkingLevel?: ThinkingLevel; modelConfigs?: Record<string, string | boolean> };
   /** The session that created this persona through `persona_create`, when one did. */
   createdBy?: string;
+  /** The automation that started this session, when an event did. */
+  triggerId?: string;
   runtimeMode: RuntimeMode;
   worktree?: WorktreeInfo;
   status: "idle" | "working" | "blocked" | "failed" | "interrupted";
@@ -92,8 +95,23 @@ export interface DaemonCallbacks {
   onSession(session: DaemonSession): void;
   onSessionRemoved?(sessionId: string): void;
   onCatalog?(agentId: string, catalog: AgentCatalog): void;
+  /** The automations and their recent events: on connect, then whenever either changes. */
+  onTriggers?(snapshot: TriggersSnapshot): void;
   onExit?(): void;
 }
+
+const triggersSnapshot = (value: unknown): TriggersSnapshot | undefined => {
+  if (!value || typeof value !== "object") return undefined;
+  const from = value as Partial<TriggersSnapshot>;
+  if (!Array.isArray(from.triggers)) return undefined;
+  return {
+    pausedAll: from.pausedAll === true,
+    ...(typeof from.webhookPort === "number" ? { webhookPort: from.webhookPort } : {}),
+    ...(typeof from.webhookPortError === "string" ? { webhookPortError: from.webhookPortError } : {}),
+    triggers: from.triggers,
+    events: Array.isArray(from.events) ? from.events : [],
+  };
+};
 
 interface VirtualTransport extends Transport {
   sessionId: string;
@@ -190,8 +208,10 @@ export class DaemonClient {
         const list = (msg.sessions as DaemonSession[]) ?? [];
         const catalogs = msg.catalogs && typeof msg.catalogs === "object" ? (msg.catalogs as Record<string, AgentCatalog>) : undefined;
         this.sessions = new Map(list.map((s) => [s.id, s]));
+        const triggers = triggersSnapshot(msg.triggers);
         batch(() => {
           for (const session of list) this.callbacks.onSession(session);
+          if (triggers) this.callbacks.onTriggers?.(triggers);
           if (catalogs) {
             for (const [agentId, catalog] of Object.entries(catalogs)) {
               if (agentId && catalog) this.callbacks.onCatalog?.(agentId, catalog);
@@ -205,6 +225,17 @@ export class DaemonClient {
       case "catalog": {
         if (typeof msg.agentId === "string" && msg.catalog && typeof msg.catalog === "object") {
           this.callbacks.onCatalog?.(msg.agentId, msg.catalog as AgentCatalog);
+        }
+        return;
+      }
+      case "triggers": {
+        // A push when anything changes, and `list_triggers`'s own answer: the same frame either way.
+        const snapshot = triggersSnapshot(msg);
+        if (snapshot) this.callbacks.onTriggers?.(snapshot);
+        if (typeof msg.id === "string" && this.pending.has(msg.id)) {
+          const w = this.pending.get(msg.id)!;
+          this.pending.delete(msg.id);
+          w.resolve(snapshot ?? msg);
         }
         return;
       }
@@ -587,6 +618,43 @@ export class DaemonClient {
   /** The project folders open in the sidebar, which `workspaces_list` names to agents. */
   setWorkspaces(paths: string[]) {
     this.notify("workspaces", { paths });
+  }
+
+  // ── Automations ────────────────────────────────────────────────────────────
+
+  async listTriggers(): Promise<TriggersSnapshot> {
+    return this.call<TriggersSnapshot>("list_triggers");
+  }
+
+  async createTrigger(trigger: TriggerInput): Promise<Trigger> {
+    return (await this.call<{ trigger: Trigger }>("create_trigger", { trigger })).trigger;
+  }
+
+  async updateTrigger(triggerId: string, patch: TriggerInput): Promise<Trigger> {
+    return (await this.call<{ trigger: Trigger }>("update_trigger", { triggerId, patch })).trigger;
+  }
+
+  async deleteTrigger(triggerId: string): Promise<void> {
+    await this.call("delete_trigger", { triggerId });
+  }
+
+  /** `baseline` reads the source now and fires nothing; `dry-run` says what would be sent; `fire` sends it. */
+  async testTrigger(triggerId: string, mode: TriggerTestMode): Promise<TriggerTestResult> {
+    return (await this.call<{ result: TriggerTestResult }>("test_trigger", { triggerId, mode })).result;
+  }
+
+  /** The kill switch: while paused, events are recorded and nothing wakes. */
+  async setTriggersPaused(paused: boolean): Promise<boolean> {
+    return (await this.call<{ pausedAll: boolean }>("set_triggers_paused", { paused })).pausedAll;
+  }
+
+  /** A fixed local port for webhooks (`undefined` goes back to the daemon's own port). */
+  async setWebhookPort(port: number | undefined): Promise<number | undefined> {
+    return (await this.call<{ webhookPort?: number }>("set_webhook_port", { port: port ?? null })).webhookPort;
+  }
+
+  async recentEvents(limit = 50): Promise<TriggerEvent[]> {
+    return (await this.call<{ events: TriggerEvent[] }>("recent_events", { limit })).events;
   }
 
   async externalMcp(): Promise<{ url: string; token: string }> {
