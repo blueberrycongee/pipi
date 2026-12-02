@@ -14,7 +14,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BRIDGE = path.join(__dirname, "external-agent.mjs");
 const FAKE = path.join(__dirname, "..", "dev", "fake-devin-acp.mjs");
 
-function startBridge(t, extraEnv = {}) {
+function startBridge(t, extraEnv = {}, extraConfig = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-devin-acp-"));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const config = {
@@ -23,6 +23,7 @@ function startBridge(t, extraEnv = {}) {
     driver: "acp",
     runtimeMode: "full-access",
     customAgent: { id: "devin", name: "Devin", command: process.execPath, args: [FAKE] },
+    ...extraConfig,
   };
   const env = { ...process.env, PI_CODING_AGENT_DIR: path.join(home, "agent"), FAKE_DEVIN_ACP_LOG: path.join(home, "fake.jsonl"), ...extraEnv };
   delete env.PI_CODING_AGENT_SESSION_DIR;
@@ -143,6 +144,49 @@ test("set_model negotiates before the first catalog read, resolves Devin's max a
   assert.match(failure.error, /Model not found/);
   state = await bridge.ok({ type: "get_state" });
   assert.equal(state.model.id, "swe-2-1-medium");
+});
+
+test("set_model resolves Devin family, effort, providerless and display aliases", async (t) => {
+  const bridge = startBridge(t, { FAKE_DEVIN_DEFAULT_MODEL: "adaptive" });
+  const choose = async (command, effort, model = "swe-2-1-medium") => {
+    const chosen = await bridge.ok({ type: "set_model", ...command });
+    assert.equal(chosen.id, model);
+    const state = await bridge.ok({ type: "get_state" });
+    assert.equal(state.model.id, model);
+    assert.equal(state.thinkingLevel, effort);
+  };
+
+  await choose({ provider: "devin", modelId: "swe-2-1-max" }, "max");
+  await choose({ modelId: "swe-2-1-high" }, "high");
+  await choose({ provider: "devin", modelId: "SWE-2.1 Max" }, "max");
+  await bridge.ok({ type: "set_thinking_level", level: "low" });
+  await choose({ provider: "devin", modelId: "SWE-2.1" }, "low");
+  await choose({ modelId: "swe-2-1" }, "low");
+  await choose({ modelId: "devin/SWE-2.1 Max" }, "max");
+  await choose({ modelId: "gpt-6-sol-max" }, "max", "gpt-6-sol-medium");
+
+  const failure = await bridge.send({ type: "set_model", modelId: "SWE-2.2 Max" });
+  assert.equal(failure.success, false);
+  assert.match(failure.error, /Model not found/);
+  const state = await bridge.ok({ type: "get_state" });
+  assert.equal(state.model.id, "gpt-6-sol-medium");
+  assert.equal(state.thinkingLevel, "max");
+});
+
+test("initial Devin choices resolve aliases before negotiation, with explicit thinking authoritative", async (t) => {
+  const cases = [
+    [{ model: { id: "swe-2-1" }, thinkingLevel: "max" }, "swe-2-1-medium", "max"],
+    [{ model: { id: "swe-2-1-max" } }, "swe-2-1-medium", "max"],
+    [{ model: { id: "SWE-2.1 Max" }, thinkingLevel: "high" }, "swe-2-1-medium", "high"],
+    [{ model: { provider: "devin", id: "SWE-2.1" } }, "swe-2-1-medium", "medium"],
+  ];
+  for (const [initialChoice, model, effort] of cases) {
+    const bridge = startBridge(t, { FAKE_DEVIN_DEFAULT_MODEL: "adaptive" }, { initialChoice });
+    await bridge.ok({ type: "get_available_models" });
+    const state = await bridge.ok({ type: "get_state" });
+    assert.equal(state.model.id, model);
+    assert.equal(state.thinkingLevel, effort);
+  }
 });
 
 test("Devin's past-tense titles yield to the real tool names riding in _meta", async (t) => {

@@ -1955,7 +1955,7 @@ export function DocFloatingOrb(props: {
   // Bind Escape while active (yielding completely while a picker Popover is open so Escape closes only the popover first).
   effect(() => {
     if (!layerActive() || pickerOpen()) return;
-    if (!focused() && !assistant.replyOpen() && !(hasText() && !dismissed())) return;
+    if (!focused() && !assistant.replyOpen() && !(hasText() && !dismissed()) && !(hovered() && hasThread())) return;
     cleanup(keymap.bind("escape", handleEscape, { when: "always" }));
   });
 

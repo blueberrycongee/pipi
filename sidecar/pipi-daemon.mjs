@@ -1015,9 +1015,9 @@ function launchArgs(session) {
 async function applyLaunchChoices(session, input) {
   try {
     if (input.model) {
-      const slash = input.model.indexOf("/");
-      if (slash <= 0 || slash === input.model.length - 1) throw new Error("model must be provider/modelId");
-      const model = await daemonCommand(session, "set_model", { provider: input.model.slice(0, slash), modelId: input.model.slice(slash + 1) }, 60_000, true);
+      const ref = parseModelRef(input.model);
+      if (!ref?.id) throw new Error("model must be provider/modelId or a bare model id");
+      const model = await daemonCommand(session, "set_model", { provider: ref.provider || "", modelId: ref.id }, 60_000, true);
       if (model && typeof model === "object") session.model = model;
     }
   } catch (error) {
@@ -2611,7 +2611,7 @@ const SESSION_TOOLS = [
         title: { type: "string", description: "What this session is for, in a few words." },
         agent: { type: "string", description: "Agent id from agents_list." },
         cwd: { type: "string", description: "Working directory (defaults to yours)." },
-        model: { type: "string", description: "Model as provider/modelId (defaults to the agent's current)." },
+        model: { type: "string", description: "Model as provider/modelId, or a bare model id/display name when unambiguous (defaults to the agent's current)." },
         thinking: { type: "string", description: "Thinking level advertised by the engine: off, minimal, low, medium, high, xhigh, max." },
         modelConfigs: { type: "object", additionalProperties: { type: ["string", "boolean"] }, description: "Engine model settings by config id, e.g. Devin speed: standard or fast." },
         message: { type: "string", description: "The first task, self-contained; may be empty only when attachments are supplied." },

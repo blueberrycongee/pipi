@@ -46,6 +46,8 @@ test("a variable an agent or provider reads is one nsh.json passes on", () => {
   for (const provider of PROVIDERS) {
     expect(env).toContain(provider.env);
   }
+  expect(env).toContain("KIMI_CODE_HOME");
+  expect(env).toContain("KIMI_SHELL_PATH");
 });
 
 test("a folder outside the home directory is said as the folder", () => {

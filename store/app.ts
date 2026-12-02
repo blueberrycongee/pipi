@@ -4837,7 +4837,7 @@ export async function send(mode: "steer" | "followUp" = "steer") {
             batch(() => {
               if (throwText) {
                 const scale = readingSize() / FONT_SIZES.reading.default;
-                const folded = hardBreakLines(throwText) > USER_FOLD_LINES || roughUserLines(throwText, undefined, scale) >= USER_PREFOLD_LINES;
+                const folded = hardBreakLines(throwText) > USER_FOLD_LINES || roughUserLines(throwText, currentSmsBubbleInnerWidth(), scale) >= USER_PREFOLD_LINES;
                 launchSmsThrow(stagedId, throwText, { folded });
               }
               flush();

@@ -8,6 +8,9 @@
 import { cleanup, effect, reduceMotion, Text, View } from "nsh";
 import type { ViewRef } from "nsh";
 import type { DisplayUserRow } from "../pi/turns";
+import { measuredUserLineCount, USER_FOLD_LINES } from "../lib/user-lines";
+import { readingSize } from "../store/prefs";
+import { Icon } from "../ui/Icon";
 import { traceMotion } from "../ui/motion-trace";
 import {
   activeThrowFlights,
@@ -35,10 +38,16 @@ function ThrowClone(props: { flight: SmsThrowFlight; smsSlot: () => SmsSlot | un
   const showTail = () => props.smsSlot()?.last ?? true;
   const inputPadX = (f.inputCapsuleWidth - f.origin.width) / 2;
   const inputLeft = f.unitWidth - f.inputCapsuleWidth + inputPadX;
+  const clipped = () => f.unclippedWidth() === undefined;
+  const folded = () => {
+    const measured = measuredUserLineCount(f.text, readingSize());
+    return measured !== undefined ? measured > USER_FOLD_LINES : f.folded;
+  };
 
   // Report morph opacity under `f.id` for burst monotonicity checks and full
   // coordinates under `throw:${f.id}` for trajectory/handoff tests.
   traceMotion(() => f.id, { eo: f.bgOpacity });
+  let capsuleNode: ViewRef | undefined;
   traceMotion(() => `throw:${f.id}`, {
     x: f.tx,
     y: f.ty,
@@ -48,6 +57,7 @@ function ThrowClone(props: { flight: SmsThrowFlight; smsSlot: () => SmsSlot | un
     tail: f.tailOpacity,
     s: f.scale,
   });
+  traceMotion(() => `throwshell:${f.id}`, {}, () => capsuleNode);
 
   return (
     <View
@@ -61,36 +71,54 @@ function ThrowClone(props: { flight: SmsThrowFlight; smsSlot: () => SmsSlot | un
     >
       <View testID="pip-throw-clone" class="absolute left-0 top-0 h-px w-px" />
       <View class="absolute bottom-0 right-0"
-        style={{ width: f.unitWidth }}
+        style={{ width: f.unclippedWidth() ?? f.unitWidth }}
       >
-        {/* The capsule clips its own contents as it contracts. The tail stays
-            outside it so the rounded clip never cuts the tail off. */}
+        {/* The capsule clips its own contents only while its width morphs. Once
+            that transition is done the shell takes the same width the clip was
+            already showing, so the clipping layer comes off with no pixel move. */}
         <View
-          class={`relative w-full items-end overflow-hidden ${radius()} corner-squircle`}
-          style={{
+          ref={(node: ViewRef | undefined) => {
+            capsuleNode = node;
+          }}
+          class={`relative w-full items-end ${clipped() ? "overflow-hidden" : "bg-brand"} ${radius()} corner-squircle`}
+          selectable
+          style={clipped() ? {
             clipPath: `inset(0px 0px 0px ${Math.max(0, f.clipInset()).toFixed(2)}px round ${smsThrowClipRadii(props.smsSlot())})`,
             ...smsThrowClipTransition,
-          }}
+          } : undefined}
         >
-          {/* Solid brand SMS fill blooming behind the text — no stroke, no halo. */}
-          <View class={`pointer-events-none absolute inset-0 ${radius()} corner-squircle bg-brand`} style={{ opacity: f.bgOpacity }} />
+          <If when={clipped()}>
+            {/* Solid brand SMS fill blooming behind the text — no stroke, no halo. */}
+            <View class={`pointer-events-none absolute inset-0 ${radius()} corner-squircle bg-brand`} style={{ opacity: f.bgOpacity }} />
+          </If>
           {/* White SMS text is pre-laid out at the target bubble width, exactly
               as UserRow will set it, so the crossfade never re-wraps a line. */}
-          <View class="self-end px-3.5 py-2" style={{ maxWidth: f.maxWidth, opacity: f.whiteTextOpacity }}>
-            <Text class={`${readingType()} text-brand-foreground ${f.folded ? "line-clamp-6" : ""}`}>{f.text}</Text>
-            <If when={f.folded}>
-              {/* Matches UserRow's expand chevron foot seat so folded multi-line bubbles match height. */}
-              <View class="-mb-1 h-5" />
+          <View class="max-w-full self-end gap-1.5 px-3.5 py-2" style={{ maxWidth: f.maxWidth, opacity: f.whiteTextOpacity }}>
+            <View>
+              <Text
+                class={`${readingType()} text-brand-foreground ${folded() ? "line-clamp-6" : ""}`}
+                style={folded() ? { maskImage: "linear-gradient(to bottom, black 64%, transparent 94%)" } : undefined}
+              >
+                {f.text}
+              </Text>
+            </View>
+            <If when={folded()}>
+              {/* Matches UserRow's expand chevron foot seat and 6pt gap exactly. */}
+              <View class="-mx-1 -mb-1 h-5 select-none items-center justify-center rounded-md corner-squircle">
+                <Icon name="chevronDown" size={12} tone="brand-foreground" />
+              </View>
             </If>
           </View>
-          {/* Composer ink keeps the input's own width and line breaks, bottom-
-              aligned with the field, and leaves in the first crossfade window. */}
-          <View
-            class="absolute bottom-0 py-2"
-            style={{ left: inputLeft, width: f.origin.width, opacity: f.darkTextOpacity }}
-          >
-            <Text class={`${readingType()} text-foreground ${f.folded ? "line-clamp-6" : ""}`}>{f.text}</Text>
-          </View>
+          <If when={clipped()}>
+            {/* Composer ink keeps the input's own width and line breaks, bottom-
+                aligned with the field, and leaves in the first crossfade window. */}
+            <View
+              class="absolute bottom-0 py-2"
+              style={{ left: inputLeft, width: f.origin.width, opacity: f.darkTextOpacity }}
+            >
+              <Text class={`${readingType()} text-foreground ${folded() ? "line-clamp-6" : ""}`}>{f.text}</Text>
+            </View>
+          </If>
         </View>
         <If when={showTail()}>
           <View class="pointer-events-none absolute inset-0" style={{ opacity: f.tailOpacity }}>

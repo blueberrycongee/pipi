@@ -1,3 +1,5 @@
+import { signal } from "nsh";
+
 /**
  * Calibrated visual line estimation for sent user bubbles (`views/Rows.tsx`)
  * before the platform's first `onTextLayout` pass runs.
@@ -26,6 +28,50 @@ export const USER_FOLD_LINES = 6;
  * borderline messages (~5–7 lines) never fold on Frame 1 and pop open on Frame 2.
  */
 export const USER_PREFOLD_LINES = 8;
+
+/**
+ * The measured visual line count of each user bubble's text, keyed by stable text content
+ * signature + reading size so cold switches (which mint fresh row ids) hit the
+ * measured line count on Frame 1 without folding/unfolding on Frame 2.
+ */
+const USER_LINE_COUNTS_LIMIT = 500;
+const userLineCounts = signal<Record<string, number>>({});
+
+export function userTextSig(text: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return `${text.length}:${(h >>> 0).toString(36)}`;
+}
+
+export function userLineMeasureKey(text: string, readingSizePt: number): string {
+  return `${userTextSig(text)}:${readingSizePt}`;
+}
+
+export function measuredUserLineCount(text: string, readingSizePt: number): number | undefined {
+  return userLineCounts()[userLineMeasureKey(text, readingSizePt)];
+}
+
+/** Records one native text-layout pass; returns whether the cached count changed. */
+export function noteUserMeasuredLines(text: string, readingSizePt: number, n: number): boolean {
+  const key = userLineMeasureKey(text, readingSizePt);
+  if (n === userLineCounts()[key]) return false;
+  userLineCounts.update((all) => {
+    const keys = Object.keys(all);
+    if (keys.length >= USER_LINE_COUNTS_LIMIT) {
+      const trimmed: Record<string, number> = {};
+      for (let i = keys.length - Math.floor(USER_LINE_COUNTS_LIMIT / 2); i < keys.length; i++) {
+        trimmed[keys[i]] = all[keys[i]];
+      }
+      trimmed[key] = n;
+      return trimmed;
+    }
+    return { ...all, [key]: n };
+  });
+  return true;
+}
 
 /** Typical inner text width (pt) of a `max-w-[70%] px-3.5` user bubble in the chat column. */
 const USER_BUBBLE_INNER_PT = 504;

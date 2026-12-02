@@ -188,7 +188,7 @@ test("Usage shows what each agent reported: a cost only where one was named, no 
   expect(texts).toContain("760 messages · 1904 tool calls");
   expect(texts).toContain("31");
   // Kimi reported nothing: named once below the list, with no row of its own.
-  expect(texts.filter((text) => text.includes("Kimi"))).toEqual(["Not counted: 2 sessions from Kimi CLI. The agent reported no usage for them, or they were saved before pipi recorded it."]);
+  expect(texts.filter((text) => text.includes("Kimi"))).toEqual(["Not counted: 2 sessions from Kimi Code. The agent reported no usage for them, or they were saved before pipi recorded it."]);
 });
 
 test("Settings keeps the same sections whichever agent is active; Pi's providers sit under Agents", async () => {

@@ -72,6 +72,12 @@ export interface ThrowTelemetry {
   measures: number;
   /** How many times the native springs were retargeted after the initial launch. */
   retargets: number;
+  /** Scale read by the handoff gate; a healthy landing is exactly 1. */
+  scaleAtHandoff: number;
+  /** How long the scale channel had already been finished when the handoff opened. */
+  scaleSteadyMs: number;
+  /** Whether the width clip came off before the real bubble was revealed. */
+  clipCleared: boolean;
 }
 
 export interface SmsThrowFlight {
@@ -86,6 +92,11 @@ export interface SmsThrowFlight {
   inputCapsuleWidth: number;
   /** Current left inset of the capsule clip in the unit's unscaled coordinates. */
   clipInset: Signal<number>;
+  /** Exact laid-out capsule width once the width morph is done and the clip can come off; undefined while clipping. */
+  unclippedWidth: Signal<number | undefined>;
+  /** When the clip target last changed; the native transition restarts from there. */
+  clipChangedAt: number;
+  widthLockTimer?: ReturnType<typeof setTimeout>;
   tx: AnimatedValue;
   ty: AnimatedValue;
   bgOpacity: AnimatedValue;
@@ -142,11 +153,16 @@ const BUBBLE_PAD_Y = 8;
 const THROW_SPRING_X = { stiffness: 300, damping: 30, mass: 1 };
 const THROW_SPRING_Y = { stiffness: 155, damping: 18.5, mass: 1 };
 
-/** Uniform whole-bubble scale, anchored at the right-bottom corner. */
+/**
+ * Uniform whole-bubble gather, anchored at the right-bottom corner. It is a
+ * short exact keyframe curve rather than a spring: the ink never overshoots
+ * past 1, and the channel is mathematically finished long before handoff.
+ */
 const SCALE_START = 0.98;
-const SCALE_CONTRACT = 0.84;
-const SCALE_CONTRACT_MS = 150;
-const SCALE_SPRING = { stiffness: 190, damping: 21, mass: 1 };
+const SCALE_CONTRACT = 0.94;
+const SCALE_MORPH_MS = 250;
+const SCALE_STEADY_GUARD_MS = 40;
+const SCALE_FINAL_EPS = 0.0002;
 
 /** Morph channel timing (ms), all measured from the real-device send films. */
 const WIDTH_MORPH_MS = 170;
@@ -163,10 +179,17 @@ const MEASURE_FALLBACK_MS = 140;
 /** Visual settle window after the slot last moved. With the measured springs
  * this lets the small upward overshoot fall back fully before handoff. */
 const SETTLE_MS = 460;
-/** Hard safety ceiling (ms) so no orphan clone can ever linger on screen. */
-const MAX_FLIGHT_MS = 850;
+/** Hard safety ceiling (ms) so no orphan clone can ever linger on screen. A
+ * healthy late retarget is allowed to finish its own quiet window; this ceiling
+ * is only for a target that never goes quiet. */
+const MAX_FLIGHT_MS = 1600;
 /** Retarget only when the slot moved visibly; early layout noise gets a wider deadband. */
 const RETARGET_EPS_PT = 0.3;
+/** At handoff even a sub-point off-bottom scroll is part of the real resting slot. */
+const HANDOFF_ERROR_EPS_PT = 0.3;
+/** Extra beat after the native width transition before the clip layer comes off. */
+const WIDTH_UNLOCK_GUARD_MS = 24;
+
 const RETARGET_EARLY_EPS_PT = 1.5;
 const RETARGET_EARLY_MS = 120;
 /** The composer placeholder may return once the clone's left edge has cleared the field. */
@@ -292,7 +315,7 @@ function smsColumnWidth(state: SmsThrowSurfaceState) {
 
 /** The single width basis shared by throw estimation and `UserRow`'s pre-layout fold decision. */
 export function currentSmsBubbleInnerWidth(surface?: SmsThrowSurface) {
-  return Math.max(40, Math.floor(smsColumnWidth(surfaceState(surface)) * 0.72) - 2 * BUBBLE_PAD_X);
+  return Math.max(40, smsColumnWidth(surfaceState(surface)) * 0.72 - 2 * BUBBLE_PAD_X);
 }
 
 /** The net upward displacement estimated for one in-flight user bubble, after the composer collapse. */
@@ -481,6 +504,39 @@ export function invalidateSmsThrowTarget(rowId: string, surface?: SmsThrowSurfac
   else scheduleTargetMeasure(state, flight);
 }
 
+/**
+ * Drops the fixed-width clip shell once its native width transition has had
+ * one extra beat to finish. The right edge never moves: the laid-out shell
+ * simply becomes exactly the width the clip was already showing, so the same
+ * pixels remain while the offscreen clipping layer goes away before handoff.
+ */
+function scheduleWidthUnlock(flight: SmsThrowFlight) {
+  if (flight.cancelled || flight.finished || untracked(flight.unclippedWidth) !== undefined) return;
+  clearTimeout(flight.widthLockTimer);
+  const elapsed = flight.clipChangedAt ? Date.now() - flight.clipChangedAt : WIDTH_MORPH_MS + WIDTH_UNLOCK_GUARD_MS;
+  const wait = Math.max(0, WIDTH_MORPH_MS + WIDTH_UNLOCK_GUARD_MS - elapsed);
+  flight.widthLockTimer = setTimeout(() => {
+    flight.widthLockTimer = undefined;
+    if (flight.cancelled || flight.finished || untracked(flight.unclippedWidth) !== undefined) return;
+    const width = flight.targetWidth > 0 ? flight.targetWidth : flight.unitWidth - untracked(flight.clipInset);
+    if (width > 0) flight.unclippedWidth.set(width);
+  }, wait);
+}
+
+function moveClipInset(flight: SmsThrowFlight, inset: number) {
+  const next = Math.max(0, inset);
+  const width = flight.unitWidth - next;
+  if (untracked(flight.unclippedWidth) !== undefined) {
+    flight.clipInset.set(next);
+    if (width > 0) flight.unclippedWidth.set(width);
+    return;
+  }
+  if (Math.abs(untracked(flight.clipInset) - next) < 0.01) return;
+  flight.clipInset.set(next);
+  flight.clipChangedAt = Date.now();
+  scheduleWidthUnlock(flight);
+}
+
 /** Measures the real bubble slot one frame after mount, then confirms it once
  * on the next frame. The first read bends the already-running estimate spring
  * onto the exact slot with its velocity intact; the confirmation catches a
@@ -536,7 +592,7 @@ function measureFlightTarget(state: SmsThrowSurfaceState, flight: SmsThrowFlight
       flight.targetShifted = false;
       flight.targetWidth = bubbleBox.bounds.size.width;
       flight.targetHeight = bubbleBox.bounds.size.height;
-      flight.clipInset.set(Math.max(0, flight.unitWidth - flight.targetWidth));
+      moveClipInset(flight, flight.unitWidth - flight.targetWidth);
       // Scroll-invariant content bottom: measuredBottom + scrollY at the same
       // instant. As the list scrolls, the slot bottom's on-screen position is
       // always `invariantY - offset` — every later scroll event retargets with math.
@@ -592,41 +648,46 @@ function settleFlight(state: SmsThrowSurfaceState, flight: SmsThrowFlight) {
     flight.finishTimer = setTimeout(() => settleFlight(state, flight), 40);
     return;
   }
-  // A reader who scrolled away from the bottom mid-flight leaves the bubble
-  // resting where the scroll stopped, not at the bottom pin: aim there once —
-  // the scroll is quiet, so this is the final retarget.
+  // Read the compositor position, the scale channel and the list's live scroll
+  // offset in one handoff gate. The scroll feed is fresher than the last scroll
+  // event: even a sub-point off-bottom rest position is part of the real slot,
+  // so there is no 4pt deadband to absorb into a visible landing jump.
   const scrollMetrics = state.scrollMetrics;
-  if (
-    flight.hasMeasuredTarget &&
-    scrollMetrics.maxOffset - scrollMetrics.offset > 4 &&
-    Math.abs(flight.targetY - (flight.invariantY - scrollMetrics.offset)) > RETARGET_EPS_PT
-  ) {
-    retargetFlight(state, flight, flight.targetX, flight.invariantY - scrollMetrics.offset, true);
-    return;
-  }
-  // The quiet-target window is a minimum, not a license to cut the controlled
-  // fallback short. Read the compositor position once at handoff; if the last
-  // fraction of the spring is still in flight, check again shortly rather than
-  // visibly snapping the bubble down into its seat.
-  void Promise.all([flight.tx.getValue(), flight.ty.getValue()])
-    .then(([x, y]) => {
+  const scrollRead = state.scrollFeed ? state.scrollFeed.getValue() : Promise.resolve(scrollMetrics.offset);
+  void Promise.all([flight.tx.getValue(), flight.ty.getValue(), flight.scale.getValue(), scrollRead])
+    .then(([x, y, scale, liveOffset]) => {
       if (flight.cancelled || flight.finished) return;
-      if (Math.hypot(x - flight.targetX, y - flight.targetY) > 0.3) {
+      if (flight.targetShifted || flight.measuringTarget || flight.measureScheduled || !scrollAtRest(state)) {
+        clearTimeout(flight.finishTimer);
+        flight.finishTimer = setTimeout(() => settleFlight(state, flight), 40);
+        return;
+      }
+      const handoffTargetY = flight.hasMeasuredTarget ? flight.invariantY - liveOffset : flight.targetY;
+      if (flight.hasMeasuredTarget && Math.abs(flight.targetY - handoffTargetY) > HANDOFF_ERROR_EPS_PT) {
+        retargetFlight(state, flight, flight.targetX, handoffTargetY, true);
+        return;
+      }
+      flight.targetY = handoffTargetY;
+      const errorPt = Math.hypot(x - flight.targetX, y - flight.targetY);
+      const scaleReady = Math.abs(scale - 1) <= SCALE_FINAL_EPS && Date.now() - flight.startedAt >= SCALE_MORPH_MS + SCALE_STEADY_GUARD_MS;
+      if (errorPt > HANDOFF_ERROR_EPS_PT || !scaleReady) {
         clearTimeout(flight.finishTimer);
         flight.finishTimer = setTimeout(() => settleFlight(state, flight), 32);
         return;
       }
-      finishFlight(state, flight);
+      finishFlight(state, flight, { errorPt, scaleAtHandoff: scale });
     })
     .catch(() => finishFlight(state, flight));
 }
 
-function finishFlight(state: SmsThrowSurfaceState, flight: SmsThrowFlight) {
+function finishFlight(state: SmsThrowSurfaceState, flight: SmsThrowFlight, handoff?: { errorPt: number; scaleAtHandoff: number }) {
   if (flight.finished || flight.cancelled) return;
   flight.finished = true;
   clearTimeout(flight.finishTimer);
   clearTimeout(flight.maxTimer);
   clearTimeout(flight.fallbackTimer);
+  clearTimeout(flight.widthLockTimer);
+  flight.widthLockTimer = undefined;
   cancelAnimationFrame(flight.clipStartFrame);
   flight.clipStartFrame = undefined;
   const now = Date.now();
@@ -649,7 +710,7 @@ function finishFlight(state: SmsThrowSurfaceState, flight: SmsThrowFlight) {
     targetY: Math.round(flight.targetY * 10) / 10,
     landX: Math.round(flight.targetX * 10) / 10,
     landY: Math.round(flight.targetY * 10) / 10,
-    errorPt: 0,
+    errorPt: Math.round((handoff?.errorPt ?? 0) * 1000) / 1000,
     durationMs: Math.max(0, now - flight.startedAt),
     frames: 0,
     movedX: Math.round((flight.targetX - flight.startX) * 10) / 10,
@@ -659,6 +720,9 @@ function finishFlight(state: SmsThrowSurfaceState, flight: SmsThrowFlight) {
     targetHeight: Math.round(flight.targetHeight * 10) / 10,
     measures: flight.measures,
     retargets: flight.retargets,
+    scaleAtHandoff: Math.round((handoff?.scaleAtHandoff ?? 1) * 1000000) / 1000000,
+    scaleSteadyMs: Math.max(0, now - flight.startedAt - SCALE_MORPH_MS),
+    clipCleared: untracked(flight.unclippedWidth) !== undefined,
   });
   if (telemetry.length > 64) telemetry.splice(0, telemetry.length - 64);
   const id = flight.id;
@@ -678,12 +742,19 @@ function finishFlight(state: SmsThrowSurfaceState, flight: SmsThrowFlight) {
 function startMorphAnimations(flight: SmsThrowFlight) {
   const easeOutCubic = Easing.out(Easing.cubic);
   const easeOutQuad = Easing.out(Easing.quad);
-  // 0.98 → 0.84 as the throw gathers itself, then one uniform spring home.
-  // There is deliberately no scaleX/scaleY split: glyphs keep their shapes.
-  void Animated.sequence([
-    Animated.timing(flight.scale, { toValue: SCALE_CONTRACT, duration: SCALE_CONTRACT_MS, easing: easeOutCubic }),
-    Animated.spring(flight.scale, { toValue: 1, ...SCALE_SPRING }),
-  ]).start();
+  // A slight gather keeps the iMessage lift, but the scale curve is exact:
+  // no spring overshoot past 1, and ease-in-out's zero terminal velocity leaves
+  // the ink at 1.000 long before the landing gate opens.
+  void Animated.keyframes(flight.scale, {
+    keyframes: [
+      { offset: 0, value: SCALE_START, easing: easeOutCubic },
+      { offset: 0.44, value: SCALE_CONTRACT, easing: Easing.inOut(Easing.quad) },
+      { offset: 1, value: 1 },
+    ],
+    duration: SCALE_MORPH_MS,
+  }).start(({ finished }) => {
+    if (finished && !flight.cancelled && !flight.finished) flight.scale.set(1);
+  });
   void flight.bgOpacity.timing(1, { duration: BG_OPACITY_MS, easing: easeOutQuad });
   void flight.darkTextOpacity.timing(0, { duration: DARK_TEXT_OUT_MS, easing: easeOutCubic });
   void flight.whiteTextOpacity.timing(1, {
@@ -725,7 +796,7 @@ export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: bo
 
   const colW = smsColumnWidth(state);
   const colLeft = Math.max(24, (state.paneWidth - colW) / 2);
-  const maxWidth = Math.floor(colW * 0.72);
+  const maxWidth = colW * 0.72;
 
   const origin: ThrowRect = state.cachedOrigin ?? {
     x: colLeft + 16,
@@ -777,6 +848,8 @@ export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: bo
     unitWidth,
     inputCapsuleWidth,
     clipInset: signal(initialInset),
+    unclippedWidth: signal<number | undefined>(undefined),
+    clipChangedAt: 0,
     tx: createAnimatedValue(startX),
     ty: createAnimatedValue(startY),
     bgOpacity: createAnimatedValue(0),
@@ -833,7 +906,7 @@ export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: bo
   });
   flight.clipStartFrame = requestAnimationFrame(() => {
     flight.clipStartFrame = undefined;
-    if (!flight.cancelled && !flight.finished) flight.clipInset.set(Math.max(0, flight.unitWidth - flight.estimatedWidth));
+    if (!flight.cancelled && !flight.finished) moveClipInset(flight, flight.unitWidth - flight.estimatedWidth);
   });
   state.launchHideTimer = setTimeout(() => {
     state.launchHideTimer = undefined;
@@ -860,6 +933,8 @@ export function cancelAllSmsThrows(surface?: SmsThrowSurface) {
     clearTimeout(flight.finishTimer);
     clearTimeout(flight.maxTimer);
     clearTimeout(flight.fallbackTimer);
+    clearTimeout(flight.widthLockTimer);
+    flight.widthLockTimer = undefined;
     cancelAnimationFrame(flight.clipStartFrame);
     flight.clipStartFrame = undefined;
   }

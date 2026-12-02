@@ -3289,6 +3289,56 @@ test("Pip switches engines as a singleton and launch choices reach Devin before 
   assert.equal((await ctrl.readMessages(bad.id)).lastAnswer, "");
 });
 
+test("session_start resolves Devin model aliases through the daemon, with explicit thinking authoritative", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-devin-models-"));
+  const homeDir = path.join(tmp, "home");
+  const ctrl = await openControl(homeDir, { HOME: tmp, FAKE_DEVIN_DEFAULT_MODEL: "adaptive" });
+  t.after(() => {
+    ctrl.client.close();
+    try { process.kill(JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid, "SIGTERM"); } catch {}
+  });
+  const fakeDevin = { id: "devin", name: "Devin", command: process.execPath, args: [path.join(__dirname, "..", "dev", "fake-devin-acp.mjs")] };
+  await ctrl.call("config", {
+    agents: [{ id: "devin", name: "Devin", driver: "acp", customAgent: fakeDevin, available: true, enabled: true, supportedRuntimeModes: ["full-access"] }],
+    allowAgentTools: true,
+    worktreeDefault: false,
+  });
+
+  const start = async (model, thinking) => {
+    const args = { title: `Devin ${model}`, agent: "devin", cwd: tmp, model, message: "verify config", detached: true, worktree: false };
+    if (thinking) args.thinking = thinking;
+    const started = await ctrl.call("tool", { name: "session_start", args });
+    const id = started.result.id;
+    await ctrl.waitUntil(async () => {
+      const read = await ctrl.readMessages(id);
+      return read.lastAnswer?.includes('"model"') ? read : undefined;
+    });
+    return JSON.parse((await ctrl.readMessages(id)).lastAnswer);
+  };
+
+  for (const [model, thinking, expectedModel, expectedEffort] of [
+    ["devin/swe-2-1", "max", "swe-2-1-medium", "max"],
+    ["devin/swe-2-1-max", "high", "swe-2-1-medium", "high"],
+    ["swe-2-1-max", undefined, "swe-2-1-medium", "max"],
+    ["swe-2-1", "high", "swe-2-1-medium", "high"],
+    ["SWE-2.1", "high", "swe-2-1-medium", "high"],
+    ["devin/SWE-2.1 Max", undefined, "swe-2-1-medium", "max"],
+    ["gpt-6-sol-high", undefined, "gpt-6-sol-medium", "high"],
+  ]) {
+    const result = await start(model, thinking);
+    assert.equal(result.model, expectedModel, model);
+    assert.equal(result.effort, expectedEffort, model);
+  }
+
+  const bad = await ctrl.call("tool", { name: "session_start", args: { title: "bad Devin model", agent: "devin", cwd: tmp, model: "devin/not-a-model", message: "must not run", detached: true, worktree: false } });
+  const badId = bad.result.id;
+  await ctrl.waitUntil(async () => {
+    const read = await ctrl.readMessages(badId);
+    return read.status === "failed" ? read : undefined;
+  });
+  assert.match((await ctrl.readMessages(badId)).error, /Model not found/);
+});
+
 test("session attachments push native images or degrade with warnings, and verbose reads expose original media", async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-attachments-"));
   const homeDir = path.join(tmp, "home");

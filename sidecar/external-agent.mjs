@@ -116,7 +116,7 @@ const AGENT_NAMES = {
   copilot: "GitHub Copilot",
   grok: "Grok",
   goose: "Goose",
-  kimi: "Kimi CLI",
+  kimi: "Kimi Code",
   qwen: "Qwen Code",
   qoder: "Qoder CLI",
   dsh: "DeepSeek Harness",
@@ -189,12 +189,94 @@ let catalogSeededFromCache = false;
 /** Cached thinking levels from the daemon's shared disk cache, used until live ACP negotiation reports its own. */
 let cachedThinkingLevels = undefined;
 
+const MODEL_EFFORT_SUFFIXES = ["xhigh", "minimal", "low", "medium", "high", "max", "off"];
+
+function modelMatchKey(value) {
+  return String(value || "").trim().toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+}
+
+function looseModelRef(provider, modelId) {
+  let id = String(modelId || "").trim();
+  let source = String(provider || "").trim();
+  if (!source) {
+    const slash = id.indexOf("/");
+    if (slash > 0 && slash < id.length - 1) {
+      source = id.slice(0, slash).trim();
+      id = id.slice(slash + 1).trim();
+    }
+  }
+  return { provider: source.toLowerCase(), id };
+}
+
+function modelProviderMatches(model, provider) {
+  if (!provider) return true;
+  return String(model?.provider || "").trim().toLowerCase() === provider;
+}
+
+function pickModelMatch(list, provider, predicate) {
+  return list.find((m) => modelProviderMatches(m, provider) && predicate(m)) || list.find((m) => predicate(m));
+}
+
+function devinCarrierBaseKeys(model) {
+  const idKey = modelMatchKey(model?.id);
+  if (!idKey.endsWith("medium") || idKey.length <= "medium".length) return undefined;
+  const keys = new Set([idKey.slice(0, -"medium".length)]);
+  let displayKey = modelMatchKey(devinModelDisplayName(model?.name || model?.id));
+  if (displayKey.endsWith("medium") && displayKey.length > "medium".length) displayKey = displayKey.slice(0, -"medium".length);
+  if (displayKey) keys.add(displayKey);
+  return [...keys];
+}
+
+function resolveDevinCarrierAlias(list, provider, key) {
+  const scan = (models, aliases) => {
+    for (const model of models) {
+      const bases = devinCarrierBaseKeys(model);
+      if (!bases) continue;
+      if (!aliases) {
+        if (bases.includes(key)) return { model };
+        continue;
+      }
+      for (const effort of MODEL_EFFORT_SUFFIXES) {
+        if (bases.some((base) => key === `${base}${effort}`)) return { model, aliasEffort: effort };
+      }
+    }
+    return undefined;
+  };
+  const scoped = list.filter((m) => modelProviderMatches(m, provider));
+  return scan(scoped, false) || scan(scoped, true) || scan(list, false) || scan(list, true);
+}
+
+function resolveModelReference(list, reference, options = {}) {
+  if (!Array.isArray(list) || !list.length) return undefined;
+  const ref = looseModelRef(reference?.provider, reference?.id);
+  if (!ref.id) return undefined;
+  const exact = pickModelMatch(list, ref.provider, (m) => m.id === ref.id);
+  if (exact) return { model: exact };
+  const key = modelMatchKey(ref.id);
+  if (!key) return undefined;
+  const normalized = pickModelMatch(list, ref.provider, (m) => modelMatchKey(m.id) === key);
+  if (normalized) return { model: normalized };
+  const displayed = pickModelMatch(list, ref.provider, (m) => modelMatchKey(m.name) === key);
+  if (displayed) return { model: displayed };
+  if (!options.devin) return undefined;
+  return resolveDevinCarrierAlias(list, ref.provider, key);
+}
+
 function matchInitialModel(list) {
   if (!pendingInitialModel || !Array.isArray(list) || !list.length) return undefined;
-  return (
-    list.find((m) => m.id === pendingInitialModel.id && (!pendingInitialModel.provider || m.provider === pendingInitialModel.provider)) ||
-    list.find((m) => m.id === pendingInitialModel.id)
-  );
+  return resolveModelReference(list, pendingInitialModel, { devin: driver === "acp" && isDevinAcp() });
+}
+
+function takeInitialModel(list) {
+  const resolved = matchInitialModel(list);
+  if (!resolved?.model) return undefined;
+  if (resolved.aliasEffort && !thinkingLevelSet) {
+    thinkingLevel = resolved.aliasEffort;
+    thinkingLevelSet = true;
+    acpThinkingWanted = resolved.aliasEffort;
+  }
+  pendingInitialModel = undefined;
+  return resolved.model;
 }
 
 function currentThinkingLevelsForCatalog() {
@@ -1509,10 +1591,9 @@ function adoptClaudeModels(init) {
   if (!unchanged) {
     availableModels.splice(0, availableModels.length, ...discovered);
   }
-  const wanted = matchInitialModel(availableModels);
+  const wanted = takeInitialModel(availableModels);
   if (wanted) {
     currentModel = wanted;
-    pendingInitialModel = undefined;
   } else {
     currentModel = availableModels.find((m) => m.id === currentModel?.id) || availableModels[0];
   }
@@ -3005,9 +3086,8 @@ function adoptModels(list, currentId) {
     });
   }
   if (!discovered.length) return;
-  const wanted = matchInitialModel(discovered);
+  const wanted = takeInitialModel(discovered);
   const kept = wanted || (currentModel && currentModel.id !== "default" ? discovered.find((m) => m.id === currentModel.id) : undefined);
-  if (wanted) pendingInitialModel = undefined;
   availableModels.splice(0, availableModels.length, ...discovered);
   currentModel = kept || discovered.find((m) => m.id === currentId) || discovered[0];
   emit({ type: "models_changed" });
@@ -3160,8 +3240,7 @@ function adoptModelConfigOption(modelOpt) {
   if (!discovered.length) return;
   acpModelValues = values;
   acpModelConfigCurrent = String(modelOpt.currentValue ?? "");
-  const wanted = matchInitialModel(discovered);
-  if (wanted) pendingInitialModel = undefined;
+  const wanted = takeInitialModel(discovered);
   availableModels.splice(0, availableModels.length, ...discovered);
   const cur = acpModelValueParts(acpModelConfigCurrent);
   currentModel = wanted || discovered.find((m) => m.id === cur.model && (!cur.provider || m.provider === cur.provider)) || discovered.find((m) => m.id === cur.model) || discovered[0];
@@ -4410,10 +4489,9 @@ async function handleCommand(cmd) {
       const choice = cmd.initialChoice;
       if (choice?.model && typeof choice.model.id === "string" && choice.model.id) {
         pendingInitialModel = { provider: String(choice.model.provider || ""), id: String(choice.model.id) };
-        const matched = matchInitialModel(availableModels);
+        const matched = takeInitialModel(availableModels);
         if (matched) {
           currentModel = matched;
-          pendingInitialModel = undefined;
         }
       }
       if (typeof choice?.thinkingLevel === "string" && choice.thinkingLevel) {
@@ -4577,16 +4655,11 @@ async function handleCommand(cmd) {
         if (!bin) throw new Error("ACP agent binary not found");
         await ensureAcp(bin);
       } else await discoverCatalog();
-      let found = availableModels.find((m) => m.id === cmd.modelId && m.provider === cmd.provider) || availableModels.find((m) => m.id === cmd.modelId);
-      let aliasEffort;
-      if (!found && driver === "acp" && isDevinAcp()) {
-        const match = String(cmd.modelId).match(/^(.+)-(minimal|low|medium|high|xhigh|max)$/);
-        if (match) {
-          found = availableModels.find((m) => m.provider === cmd.provider && m.id === `${match[1]}-medium`);
-          if (found) aliasEffort = match[2];
-        }
-      }
-      if (!found) throw new Error(`Model not found: ${cmd.provider}/${cmd.modelId}`);
+      const ref = looseModelRef(cmd.provider, cmd.modelId);
+      const resolved = resolveModelReference(availableModels, ref, { devin: driver === "acp" && isDevinAcp() });
+      const found = resolved?.model;
+      const aliasEffort = resolved?.aliasEffort;
+      if (!found) throw new Error(`Model not found: ${ref.provider ? `${ref.provider}/${ref.id}` : ref.id}`);
       currentModel = found;
       if (driver === "acp") {
         await pushAcpModel();
@@ -4785,10 +4858,9 @@ function hydrateCatalogFromDisk() {
     const cachedModels = Array.isArray(entry.models) ? entry.models.filter((m) => m && typeof m.id === "string" && m.id) : [];
     if (cachedModels.length) {
       availableModels.splice(0, availableModels.length, ...cachedModels);
-      const wanted = matchInitialModel(availableModels);
+      const wanted = takeInitialModel(availableModels);
       if (wanted) {
         currentModel = wanted;
-        pendingInitialModel = undefined;
       } else {
         currentModel = availableModels[0];
       }

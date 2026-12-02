@@ -59,7 +59,7 @@ pipi 是一款跨平台原生桌面应用（不用 Electron），把电脑上已
 
 pipi 会自动发现本机已安装的智能体：
 
-Pi · Claude Code · Codex · Devin · Cursor · OpenCode · Gemini CLI · GitHub Copilot · Kimi CLI · Qwen Code · DeepSeek Harness · Grok · Goose · Antigravity · Hermes · Kiro · Factory Droid · Amp · 其他 ACP 兼容智能体
+Pi · Claude Code · Codex · Devin · Cursor · OpenCode · Gemini CLI · GitHub Copilot · Kimi Code · Qwen Code · DeepSeek Harness · Grok · Goose · Antigravity · Hermes · Kiro · Factory Droid · Amp · 其他 ACP 兼容智能体
 
 ## 反馈
 

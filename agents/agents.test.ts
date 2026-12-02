@@ -46,6 +46,7 @@ test("POSIX-only install commands gain native PowerShell spellings on Windows", 
   expect(installCommandFor(spec("cursor"), "windows")).toBe("irm 'https://cursor.com/install?win32=true' | iex");
   expect(installCommandFor(spec("droid"), "windows")).toBe("irm https://app.factory.ai/cli/windows | iex");
   expect(installCommandFor(spec("qoder"), "windows")).toBe("irm https://qoder.com/install.ps1 | iex");
+  expect(installCommandFor(spec("kimi"), "windows")).toBe("irm https://code.kimi.com/kimi-code/install.ps1 | iex");
   expect(installCommandFor(spec("goose"), "windows")).toBe(
     "Invoke-WebRequest -Uri \"https://raw.githubusercontent.com/aaif-goose/goose/main/download_cli.ps1\" -OutFile \"download_cli.ps1\"; .\\download_cli.ps1",
   );
@@ -54,7 +55,18 @@ test("POSIX-only install commands gain native PowerShell spellings on Windows", 
   expect(installCommandFor(spec("devin"), "linux")).toBe("curl -fsSL https://cli.devin.ai/install.sh | sh");
   expect(installCommandFor(spec("cursor"), "macos")).toBe("curl https://cursor.com/install -fsS | bash");
   expect(installCommandFor(spec("qoder"), "linux")).toBe("curl -fsSL https://qoder.com/install | bash");
+  expect(installCommandFor(spec("kimi"), "linux")).toBe("curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash");
   expect(installCommandFor(spec("claude"), "windows")).toBe("npm install -g @anthropic-ai/claude-code");
+});
+
+test("Kimi keeps its engine id while exposing the rewritten Kimi Code CLI", () => {
+  const kimi = builtinAgentSpec("kimi");
+  expect(kimi?.name).toBe("Kimi Code");
+  expect(kimi?.binary).toBe("kimi");
+  expect(kimi?.acpArgs).toEqual(["acp"]);
+  expect(kimi?.supportsResume).toBe(true);
+  expect(kimi?.defaultModels[0]?.name).toBe("Kimi Code Default");
+  expect(kimi?.docsUrl).toBe("https://github.com/MoonshotAI/kimi-code");
 });
 
 test("budgets portable context handoffs by priority and omits private thinking", () => {

@@ -7,7 +7,7 @@ import type { Model } from "../pi/protocol";
  * - Dedicated drivers: `pi` (the user's `pi` CLI over JSONL RPC), `claude` (Claude Code CLI),
  *   `codex` (OpenAI Codex CLI), `opencode` (OpenCode CLI), `cursor` (Cursor Agent CLI).
  * - First-class & custom ACP driver: `acp` (Devin, Gemini CLI, GitHub Copilot CLI,
- *   Grok, Goose, Kimi CLI, Qwen Code, DeepSeek Harness, Antigravity, Hermes, Kiro,
+ *   Grok, Goose, Kimi Code, Qwen Code, DeepSeek Harness, Antigravity, Hermes, Kiro,
  *   Factory Droid, Amp, Qoder CLI, plus any custom binary / npx / uvx ACP stdio harness).
  */
 export type AgentDriver = "pi" | "claude" | "codex" | "opencode" | "cursor" | "acp";

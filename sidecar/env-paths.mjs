@@ -312,6 +312,7 @@ export function expandedPathEnv() {
       path.join(home, ".grok", "bin"),
       path.join(home, ".hermes", "bin"),
       path.join(home, ".kiro", "bin"),
+      path.join(home, ".kimi-code", "bin"),
       path.join(home, ".qoder", "bin"),
       path.join(home, ".amp", "bin"),
       path.join(home, ".factory", "bin"),

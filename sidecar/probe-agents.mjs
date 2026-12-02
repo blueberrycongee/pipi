@@ -131,6 +131,15 @@ function checkAntigravityAuth() {
   return "Installed (run `agy acp --login` to sign in)";
 }
 
+function checkKimiAuth() {
+  const codeHome = process.env.KIMI_CODE_HOME || path.join(os.homedir(), ".kimi-code");
+  if (fs.existsSync(path.join(codeHome, "credentials")) || fs.existsSync(path.join(codeHome, "config.toml"))) return "Signed in";
+  const key = resolveAgentApiKey("kimi", "MOONSHOT_API_KEY");
+  if (key) return key.source === "auth" ? "API key saved" : "MOONSHOT_API_KEY in env";
+  if (fs.existsSync(path.join(os.homedir(), ".kimi"))) return "Signed in (legacy ~/.kimi)";
+  return "CLI ready";
+}
+
 function checkGenericAuth(id, envVar, configDir) {
   return () => {
     const key = envVar ? resolveAgentApiKey(id, envVar) : undefined;
@@ -312,18 +321,20 @@ const SPECS = [
   },
   {
     id: "kimi",
-    name: "Kimi CLI",
+    name: "Kimi Code",
     driver: "acp",
     protocol: "acp",
     binary: "kimi",
-    description: "Moonshot AI's Kimi CLI coding agent (`kimi acp`).",
-    models: defaultModelEntry("kimi", "Kimi CLI"),
+    description: "Moonshot AI's Kimi Code CLI coding agent (`kimi acp`).",
+    models: defaultModelEntry("kimi", "Kimi Code"),
     supportedRuntimeModes: ["approval-required", "auto-accept-edits", "full-access"],
+    supportsResume: true,
     envVar: "MOONSHOT_API_KEY",
-    installCommand: "uv tool install kimi-cli",
-    docsUrl: "https://github.com/MoonshotAI/kimi-cli",
+    installCommand: "curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash",
+    installCommandWindows: "irm https://code.kimi.com/kimi-code/install.ps1 | iex",
+    docsUrl: "https://github.com/MoonshotAI/kimi-code",
     category: "acp",
-    authFn: checkGenericAuth("kimi", "MOONSHOT_API_KEY", path.join(os.homedir(), ".kimi")),
+    authFn: checkKimiAuth,
   },
   {
     id: "qwen",

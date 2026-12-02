@@ -60,6 +60,7 @@ export function recordMotion(ms: number, filter?: RegExp): Promise<MotionSample[
               if (frame) {
                 sample.v.x = Math.round(frame.pagePosition.x * 10) / 10;
                 sample.v.y = Math.round(frame.pagePosition.y * 10) / 10;
+                sample.v.w = Math.round(frame.bounds.size.width * 10) / 10;
                 sample.v.h = Math.round(frame.bounds.size.height * 10) / 10;
               }
               out.set(key, sample);

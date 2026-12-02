@@ -59,7 +59,7 @@ Grab the latest build from [GitHub Releases](https://github.com/blueberrycongee/
 
 pipi automatically discovers agents installed on your machine:
 
-Pi · Claude Code · Codex · Devin · Cursor · OpenCode · Gemini CLI · GitHub Copilot · Kimi CLI · Qwen Code · DeepSeek Harness · Grok · Goose · Antigravity · Hermes · Kiro · Factory Droid · Amp · any ACP-compatible agent
+Pi · Claude Code · Codex · Devin · Cursor · OpenCode · Gemini CLI · GitHub Copilot · Kimi Code · Qwen Code · DeepSeek Harness · Grok · Goose · Antigravity · Hermes · Kiro · Factory Droid · Amp · any ACP-compatible agent
 
 ## Feedback
 

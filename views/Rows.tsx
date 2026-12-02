@@ -15,7 +15,7 @@ import {
   type FileAttachment,
   type MediaItem,
 } from "../lib/media";
-import { hardBreakLines, roughUserLines, USER_FOLD_LINES, USER_PREFOLD_LINES } from "../lib/user-lines";
+import { hardBreakLines, measuredUserLineCount, noteUserMeasuredLines, roughUserLines, USER_FOLD_LINES, USER_PREFOLD_LINES } from "../lib/user-lines";
 import { userAnchor } from "../lib/pip-anchors";
 import { createPipLongPress } from "../lib/pip-long-press";
 import type { ImageContent } from "../pi/protocol";
@@ -64,7 +64,7 @@ import { Icon, type IconName } from "../ui/Icon";
 import { DURATION, EASING, isRowSeen, keepLast, Presence, useRowEntrance, useSmsBubbleEntrance } from "../ui/motion";
 import { traceMotion } from "../ui/motion-trace";
 import { useBubbleLag } from "../ui/bubble-lag";
-import { currentSmsBubbleInnerWidth, isSmsBubbleFlying, registerThrowBubbleNode, wasSmsBubbleThrown } from "../ui/pip-throw";
+import { currentSmsBubbleInnerWidth, invalidateSmsThrowTarget, isSmsBubbleFlying, registerThrowBubbleNode, wasSmsBubbleThrown } from "../ui/pip-throw";
 import { RollingText } from "../ui/RollingText";
 import { FOCUS_RING, HOVER_REVEAL, PRESS, PRESS_SCALE } from "../ui/styles";
 import { tip } from "../ui/Tip";
@@ -489,22 +489,6 @@ export function evictConversation(key: number) {
   evictProseConversation(key);
 }
 
-/**
- * The laid-out height of each user bubble's text, keyed by stable text content
- * signature + reading size so cold switches (which mint fresh row ids) hit the
- * measured line count on Frame 1 without folding/unfolding on Frame 2.
- */
-const USER_LINE_COUNTS_LIMIT = 500;
-const userLineCounts = signal<Record<string, number>>({});
-
-function userTextSig(text: string): string {
-  let h = 2166136261;
-  for (let i = 0; i < text.length; i++) {
-    h ^= text.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return `${text.length}:${(h >>> 0).toString(36)}`;
-}
 function UserImages(props: {
   rowId: string;
   images: readonly ImageContent[];
@@ -754,26 +738,11 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
   };
   const said = () => parts().said;
   const fileMedia = () => parts().files.map((file, idx) => fileAttachmentToMedia(file, `${props.row.id}:att:${idx}`));
-  const measureKey = () => `${userTextSig(said())}:${readingSize()}`;
-  let deferredMeasuredLines: number | undefined;
   const applyMeasuredLines = (n: number) => {
-    const key = measureKey();
-    if (n === userLineCounts()[key]) return;
-    userLineCounts.update((all) => {
-      const keys = Object.keys(all);
-      if (keys.length >= USER_LINE_COUNTS_LIMIT) {
-        const trimmed: Record<string, number> = {};
-        for (let i = keys.length - Math.floor(USER_LINE_COUNTS_LIMIT / 2); i < keys.length; i++) {
-          trimmed[keys[i]] = all[keys[i]];
-        }
-        trimmed[key] = n;
-        return trimmed;
-      }
-      return { ...all, [key]: n };
-    });
+    if (noteUserMeasuredLines(said(), readingSize(), n) && isSms()) invalidateSmsThrowTarget(props.row.id, props.presence?.throwSurface);
   };
   const foldable = () => {
-    const measured = userLineCounts()[measureKey()];
+    const measured = measuredUserLineCount(said(), readingSize());
     if (measured !== undefined) return measured > USER_FOLD_LINES;
     return hardBreakLines(said()) > USER_FOLD_LINES || roughUserLines(said(), currentSmsBubbleInnerWidth(props.presence?.throwSurface), readingSize() / FONT_SIZES.reading.default) >= USER_PREFOLD_LINES;
   };
@@ -919,15 +888,6 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
     if (unregister) cleanup(unregister);
   });
   const flying = () => isSms() && isSmsBubbleFlying(props.row.id, props.presence?.throwSurface);
-  effect(() => {
-    const inFlight = flying();
-    untracked(() => {
-      if (inFlight || deferredMeasuredLines === undefined) return;
-      const n = deferredMeasuredLines;
-      deferredMeasuredLines = undefined;
-      applyMeasuredLines(n);
-    });
-  });
   const openPersonaMenuAtNode = (x: number, y: number, node: ViewRef | undefined, tapbackOnly = false) => {
     if (!node) {
       openPersonaMenu(x, y, undefined, tapbackOnly);
@@ -1044,8 +1004,7 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
                         // Fewer lines than the text's own breaks (or a zero-height headless stub box) is not a real layout pass.
                         if (n < hardBreakLines(said()) || (n === 1 && (e.lines[0]?.bounds.size.height ?? 0) === 0)) return;
                         if (folded() && n >= USER_FOLD_LINES) return;
-                        if (flying()) deferredMeasuredLines = n;
-                        else applyMeasuredLines(n);
+                        applyMeasuredLines(n);
                       }}
                     >
                       {said()}
