@@ -22,6 +22,7 @@ import type {
 } from "../agents/types";
 import type { Transport } from "../pi/client";
 import { DYNAMIC_WALLPAPER_ENABLED, SUPPORTED_WALLPAPER_EXTENSIONS } from "../lib/wallpaper";
+import type { EditorInfo } from "../lib/editors";
 import { tr } from "../lib/i18n";
 import { type CredentialKind, removeCredential, saveApiKey, storedCredentials } from "../pi/credentials";
 import { DaemonClient, type DaemonCallbacks } from "../pi/daemon";
@@ -77,6 +78,10 @@ export interface Backend {
   revealPath?(path: string): Promise<void>;
   /** Opens a local file with its default OS application. */
   openPath?(path: string): Promise<void>;
+  /** The editors installed on this machine, each with its icon exported where one could be read. Reads disk only: no window, no prompt. */
+  probeEditors?(): Promise<EditorInfo[]>;
+  /** Opens a local file in one of the editors `probeEditors` found. */
+  openInEditor?(editor: EditorInfo, path: string): Promise<void>;
   /** Asks the app's update source (`nsh.json` → `updater`) for a newer version; `null` when up to date or updates don't apply here. */
   checkAppUpdate?(): Promise<AppUpdate | null>;
   /** Downloads the update the last check found; rejects when there is none or it cannot install here. */
@@ -373,6 +378,15 @@ const system: Backend = {
     if (process.platform === "linux") {
       await process.run("sh", ["-c", 'xdg-open "$1"', "_", path]);
     }
+  },
+  async probeEditors() {
+    const out = await runHelper("editors.mjs", ["probe", JSON.stringify({ cacheDir: `${system.dataDir()}/cache` })]);
+    const parsed: unknown = JSON.parse(out);
+    return Array.isArray(parsed) ? (parsed as EditorInfo[]) : [];
+  },
+  async openInEditor(editor, path) {
+    if (!path) return;
+    await runHelper("editors.mjs", ["open", JSON.stringify({ editor: { id: editor.id, target: editor.target }, file: path })]);
   },
   checkAppUpdate: () => checkForUpdate(),
   downloadAppUpdate: (onProgress) => downloadUpdate(onProgress),

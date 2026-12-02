@@ -32,6 +32,7 @@ import {
   Reveal,
 } from "../ui/motion";
 import { RollingText } from "../ui/RollingText";
+import { StableLabel } from "../ui/StableLabel";
 import { FOCUS_RING, GLASS_REGULAR, POPUP, PRESS, PRESS_SCALE } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { uiHeight, uiMinHeight, uiRowHeight, uiType } from "../ui/typography";
@@ -864,9 +865,11 @@ function ReplyActions(props: {
         class={`${uiHeight(24)} flex-row items-center gap-1 rounded-md corner-squircle px-2 ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:bg-accent`}
       >
         <Icon name={copied() ? "check" : "copy"} size={12} tone={copied() ? "success" : "muted-foreground"} />
-        <Text class={`${uiType("xs")} ${copied() ? "text-success" : "text-muted-foreground"}`}>
-          {copied() ? tr("Copied", "已复制") : tr("Copy", "复制")}
-        </Text>
+        <StableLabel
+          text={copied() ? tr("Copied", "已复制") : tr("Copy", "复制")}
+          states={[tr("Copy", "复制"), tr("Copied", "已复制")]}
+          textClass={`${uiType("xs")} ${copied() ? "text-success" : "text-muted-foreground"}`}
+        />
       </BaseButton>
     </View>
   );

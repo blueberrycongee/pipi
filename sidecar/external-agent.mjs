@@ -13,6 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { formAnswerText, formContent, parseAcpForm } from "./acp-form.mjs";
+import { dedupeErrorEchoContent } from "./error-echo.mjs";
 import {
   acpCostPart,
   acpMetaSample,
@@ -1363,7 +1364,18 @@ function makeTurnStreamHelper(turnEpoch = sessionEpoch, { turnStart = false } = 
       const counted = sessionEpoch === turnEpoch;
       if (msgOpen || errorMessage || stopReason === "aborted") {
         openMsg();
-        const content = blocks.map((b) => (keepOpenTools && b.type === "toolCall" && openTools.has(b.id) ? { ...b, background: true } : b));
+        const rawContent = blocks.map((b) => (keepOpenTools && b.type === "toolCall" && openTools.has(b.id) ? { ...b, background: true } : b));
+        let content = rawContent;
+        if (stopReason === "error" && errorMessage) {
+          const deduped = dedupeErrorEchoContent(rawContent, errorMessage);
+          for (const correction of deduped.corrections) {
+            const contentIndex = blockIdx[correction.index];
+            if (contentIndex !== undefined) {
+              emitTurn({ type: "message_update", usage: zeroUsage, assistantMessageEvent: { type: "text_end", contentIndex, content: correction.text } });
+            }
+          }
+          content = deduped.content;
+        }
         const assistantMsg = {
           role: "assistant",
           content,

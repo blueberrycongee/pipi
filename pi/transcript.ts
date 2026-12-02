@@ -2,6 +2,7 @@ import { trFor, tfFor, type Lang } from "../lib/i18n";
 import { type ReplyPart, splitReplyMessage } from "../lib/doc-wire";
 import { mediaRowFromProtocolBlock, normalizeMcpToolName, splitFileMessage, type FileAttachment, type MediaItem } from "../lib/media";
 import { personaCardFromProtocolBlock, type CreatedPersonaCard } from "../lib/persona-card";
+import { stripDuplicateErrorEcho } from "../sidecar/error-echo.mjs";
 import type {
   AgentMessage,
   AssistantMessage,
@@ -2511,9 +2512,14 @@ export class Transcript {
     message.content.forEach((block, index) => {
       const id = rowIds?.get(index) ?? `${key}.${index}`;
       if (block.type === "text") {
-        if (this.#silentScoped() && message.stopReason !== "toolUse" && silentEditEnding(block.text)) this.#silentProtocolEnding = true;
-        const text = this.#silentScoped() ? stripSilentProtocol(block.text) : stripRunawayProtocolShell(block.text);
-        if (text.trim() && !silentEditEnding(text)) this.#silentProtocolEnding = false;
+        const sourceText: string = failed && index === message.content.length - 1 && message.errorMessage ? stripDuplicateErrorEcho(block.text, message.errorMessage) : block.text;
+        const silent = this.#silentScoped();
+        if (silent && message.stopReason !== "toolUse" && silentEditEnding(block.text)) this.#silentProtocolEnding = true;
+        if (silent) {
+          const protocolText = stripSilentProtocol(block.text);
+          if (protocolText.trim() && !silentEditEnding(protocolText)) this.#silentProtocolEnding = false;
+        }
+        const text = silent ? stripSilentProtocol(sourceText) : stripRunawayProtocolShell(sourceText);
         if (text.trim()) this.#set({ kind: "text", id, text, streaming: false, final: final(index), ...(index > lastStep ? { editKey: message.editKey, ...(versions.length ? { versions } : {}) } : {}) });
         else this.#removeRow(id);
       } else if (block.type === "thinking") {

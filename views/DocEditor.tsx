@@ -38,6 +38,7 @@ import {
   DocSkeleton,
   DocUpdatePill,
 } from "./DocOrb";
+import { EditorSplitButton } from "./EditorOpen";
 
 interface SlashItem {
   id: string;
@@ -820,8 +821,9 @@ function openSelectionMenu(path: string) {
 
 /**
  * The document's foot: how much is written and where the file lives (clickable
- * to reveal on disk), and — for a draft expanded out of a session with ⌘E — a
- * one-click way straight back to the session it came from.
+ * to reveal on disk), — for a draft expanded out of a session with ⌘E — a
+ * one-click way straight back to the session it came from, and the way out to
+ * the person's own editor.
  */
 function DocFoot(props: { doc: MarkdownDoc; picked: () => boolean; pickedWords: () => number }) {
   const home = backend().home();
@@ -902,6 +904,7 @@ function DocFoot(props: { doc: MarkdownDoc; picked: () => boolean; pickedWords: 
             </BaseButton>
           )}
         </If>
+        <EditorSplitButton path={props.doc.path} inDoc />
       </View>
     </View>
   );

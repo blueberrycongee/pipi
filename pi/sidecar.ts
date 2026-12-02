@@ -17,7 +17,9 @@ import agentUsageAsset from "../sidecar/agent-usage.mjs?url";
 import cliInstallAsset from "../sidecar/cli-install.mjs?url";
 import daemonClientAsset from "../sidecar/daemon-client.mjs?url";
 import daemonLinkAsset from "../sidecar/daemon-link.mjs?url";
+import editorsAsset from "../sidecar/editors.mjs?url";
 import envPathsAsset from "../sidecar/env-paths.mjs?url";
+import errorEchoAsset from "../sidecar/error-echo.mjs?url";
 import externalAgentAsset from "../sidecar/external-agent.mjs?url";
 import launchPiAsset from "../sidecar/launch-pi.mjs?url";
 import listSessionsAsset from "../sidecar/list-sessions.mjs?url";
@@ -43,7 +45,9 @@ export const SIDECAR_ASSETS: Record<string, string> = {
   "cli-install.mjs": cliInstallAsset,
   "daemon-client.mjs": daemonClientAsset,
   "daemon-link.mjs": daemonLinkAsset,
+  "editors.mjs": editorsAsset,
   "env-paths.mjs": envPathsAsset,
+  "error-echo.mjs": errorEchoAsset,
   "external-agent.mjs": externalAgentAsset,
   "launch-pi.mjs": launchPiAsset,
   "list-sessions.mjs": listSessionsAsset,

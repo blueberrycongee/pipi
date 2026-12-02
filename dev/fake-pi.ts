@@ -2,6 +2,7 @@ import * as fs from "fs/promises";
 import { acpDefaultModel, builtinAgentSpec, defaultAgentStatuses } from "../agents/catalog";
 import type { AgentHarnessStatus, CustomAgentConfig, RuntimeMode, WorktreeInfo } from "../agents/types";
 import { splitDocMessage, titleWords } from "../lib/doc-wire";
+import type { EditorInfo } from "../lib/editors";
 import type { Exit, Transport } from "../pi/client";
 import type { AgentCatalog, DaemonAttachSpec, DaemonCallbacks, DaemonClient, DaemonSession } from "../pi/daemon";
 import type { AgentMessage, ExtensionUiForm, ImageContent, Model, SessionModelConfig, SessionState } from "../pi/protocol";
@@ -40,6 +41,10 @@ export interface FakeOptions {
   pickedFile?: string;
   /** Destination path returned when `pickSaveFile` is called. */
   pickedSaveFile?: string;
+  /** The editors "installed" on the machine, as `probeEditors` finds them. */
+  editors?: EditorInfo[];
+  /** Told each time a file is opened outside the app: by which editor (`"system"` for the system's handler), and all opens so far. */
+  onOpened?: (opens: { editor: string; path: string }[]) => void;
   /** The app's data folder (notes live in its `docs/`): a real, writable one for the tests that save. */
   dataDir?: string;
   /** Milliseconds between streamed records (0: all at once). */
@@ -65,6 +70,8 @@ export interface FakeOptions {
   starts?: number;
   /** Harness control for agent probing: ids reported as installed (omitted means the standard Pi/Claude/Codex fixture). */
   availableAgentIds?: string[];
+  /** Milliseconds the agent probe takes, as a cold PATH scan does. */
+  probeDelay?: number;
   /** Seeded per-agent daemon catalogs pushed on `connectDaemon` (models, thinkingLevels, modelConfigs). */
   catalogs?: Record<string, AgentCatalog>;
   /** Delayed catalogs pushed when `daemon.prewarm()` is requested for an agent (simulates cold-cache local probe). */
@@ -197,6 +204,7 @@ export function cutHistory(): AgentMessage[] {
 
 export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record<string, unknown>[] } {
   const sent: Record<string, unknown>[] = [];
+  const opens: { editor: string; path: string }[] = [];
   let sessions = options.sessions ?? [];
   /** What each session file holds, as Pi's session files do: a session keeps its messages across opens. */
   const sessionMessages = new Map<string, AgentMessage[]>();
@@ -1797,6 +1805,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
     home: () => "/Users/pip",
     dataDir: () => dataDir,
     async probeAgents(probeOpts) {
+      if (options.probeDelay) await new Promise<void>((resolve) => setTimeout(resolve, options.probeDelay));
       const defaults = defaultAgentStatuses(probeOpts?.customAgents);
       const allowed = options.availableAgentIds;
       return defaults.map((a): AgentHarnessStatus => {
@@ -2282,7 +2291,15 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
     pickFile: async () => options.pickedFile,
     pickSaveFile: async () => options.pickedSaveFile,
     revealPath: async () => undefined,
-    openPath: async () => undefined,
+    async openPath(path) {
+      opens.push({ editor: "system", path });
+      options.onOpened?.(opens);
+    },
+    probeEditors: async () => options.editors ?? [],
+    async openInEditor(editor, path) {
+      opens.push({ editor: editor.id, path });
+      options.onOpened?.(opens);
+    },
     async checkAppUpdate() {
       const u = options.update;
       if (!u) return null;

@@ -22,6 +22,17 @@ const REFACTOR = "Refactor the transcript reducer";
 const NOTES = "Release notes for 0.1";
 const LOOK = "Look around and tell me what this project is";
 const WHY = "Why does the build fail on Linux?";
+const PERSONA_HISTORY = JSON.stringify([
+  { role: "user", content: "Hello Pip", timestamp: 1 },
+  {
+    role: "assistant",
+    content: [{ type: "text", text: "Hello." }],
+    provider: "test",
+    model: "test",
+    timestamp: 2,
+    stopReason: "stop",
+  },
+]);
 const row = (title: string) => `id:sidebar-recents >> text:${title}`;
 
 type Parking = {
@@ -61,6 +72,14 @@ function visibleSurfaceKey(app: App): number {
     if (!layout.hidden && layout.x > -1000) return key;
   }
   return -1;
+}
+
+function expectTopGlass(app: App) {
+  const glass = JSON.parse(app.storage()["harness.topGlass"] ?? "{}") as Record<string, { glassEffect?: string; backdropFilter?: string }>;
+  for (const surface of ["tabbar", "personaCapsule"]) {
+    expect(glass[surface]?.glassEffect).toBe("regular");
+    expect(glass[surface]?.backdropFilter).toBe("blur(28px) saturate(180%)");
+  }
 }
 
 test("a parked Keep-Alive surface keeps its locked size offscreen while the visible transcript follows resize", async () => {
@@ -227,6 +246,34 @@ test("a split sash drag raises the resize burst while it is active", async () =>
 
   await app.dragAndHold("id:split-resize-sash-hit", { x: -40 });
   await app.waitUntil(() => (app.storage()["harness.resizeBurst"] ?? "") === "1", { timeout: 1000 });
+  await app.drop();
+  await app.waitUntil(() => (app.storage()["harness.resizeBurst"] ?? "") !== "1", { timeout: 1000 });
+}, 30000);
+
+test("the tab bar and persona capsule keep their glass through resize bursts", async () => {
+  const app = await launch("history", { "harness.history": PERSONA_HISTORY });
+  await app.waitFor("id:sidebar-pip");
+  await app.press("id:sidebar-pip");
+  await app.waitFor("id:persona-header-capsule");
+  await app.wait(120);
+  expect(app.storage()["harness.resizeBurst"] ?? "").not.toBe("1");
+  expectTopGlass(app);
+
+  await app.setViewport(1010, 760);
+  await app.waitUntil(() => (app.storage()["harness.resizeBurst"] ?? "") === "1", { timeout: 1000 });
+  expectTopGlass(app);
+  await app.waitUntil(() => (app.storage()["harness.resizeBurst"] ?? "") !== "1", { timeout: 1000 });
+
+  await app.rightClick(row(NOTES));
+  await app.chooseMenuItem("Split Right");
+  await app.waitFor("id:split-pane");
+  await app.waitFor(`id:split-pane >> text:${NOTES}`);
+  await app.wait(180);
+  expect(app.storage()["harness.resizeBurst"] ?? "").not.toBe("1");
+
+  await app.dragAndHold("id:split-resize-sash-hit", { x: -40 });
+  await app.waitUntil(() => (app.storage()["harness.resizeBurst"] ?? "") === "1", { timeout: 1000 });
+  expectTopGlass(app);
   await app.drop();
   await app.waitUntil(() => (app.storage()["harness.resizeBurst"] ?? "") !== "1", { timeout: 1000 });
 }, 30000);

@@ -74,6 +74,7 @@ import { currentSmsBubbleInnerWidth, launchSmsThrow } from "../ui/pip-throw";
 import { clearCollapsedPersonaBirth, markPersonaBirthRowsSeen, reservePersonaBirth } from "../ui/persona-birth";
 import { backend, NoPickerError } from "./backend";
 import { clearPipReply, loadPipInteractions, pipReplyTarget, replyWirePart } from "./pip-interactions";
+import { resetEditors, warmEditors } from "./editors";
 import { startAppUpdateChecks, stopAppUpdateChecks } from "./update";
 import { loadAutomations, receiveTriggers } from "./triggers";
 import {
@@ -2733,6 +2734,7 @@ function teardownStore() {
   modelsByAgent.clear();
   levelsByAgent.clear();
   stopAppUpdateChecks();
+  resetEditors();
 }
 
 // ── Boot & Harness Lifecycle ────────────────────────────────────────────────
@@ -2761,6 +2763,8 @@ export async function boot() {
     void refreshAllWorkspaceSessions();
     void refreshUsageStats();
   }
+  // Found ahead of the first file card, so its button is right the moment it shows.
+  void warmEditors();
   startAppUpdateChecks();
 }
 

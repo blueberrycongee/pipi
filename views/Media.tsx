@@ -4,6 +4,7 @@ import { Button as BaseButton } from "nsh/base";
 import { Menu } from "nsh/desktop";
 import { createFileProbeCache, type FileProbe } from "../lib/file-probe-cache";
 import { compactPath, tildePath } from "../lib/format";
+import { isEditorFile } from "../lib/editors";
 import { tr } from "../lib/i18n";
 import { fitImageBox, imageSizeFromBase64, type ImageDimensions } from "../lib/image-size";
 import {
@@ -18,6 +19,7 @@ import {
 } from "../lib/media";
 import { copyText, openLocalFile, revealLocalFile, transcriptRows, workspacePath } from "../store/app";
 import { backend } from "../store/backend";
+import { revealLabel } from "../store/editors";
 import { IconButton } from "../ui/Button";
 import { Icon, type IconName } from "../ui/Icon";
 import { EASING } from "../ui/motion";
@@ -25,6 +27,7 @@ import { FOCUS_RING, GLASS_REGULAR, HOVER_REVEAL, PRESS, PRESS_SCALE } from "../
 import { tip } from "../ui/Tip";
 import { uiType } from "../ui/typography";
 import { closeZoom, isZoomOpen, openZoom } from "../ui/Zoom";
+import { EditorSplitButton, editorMenuItems } from "./EditorOpen";
 import { ZoomImage, type ZoomGalleryEntry } from "./ZoomImage";
 
 /**
@@ -105,10 +108,6 @@ function kindIcon(kind: MediaKind): IconName {
   return "file";
 }
 
-function revealLabel(): string {
-  return platform.os === "macos" ? tr("Show in Finder", "在访达中显示") : tr("Show in File Manager", "在文件管理器中显示");
-}
-
 function remoteHost(url?: string): string {
   if (!url) return "";
   const hit = /^https?:\/\/([^/]+)/i.exec(url);
@@ -124,6 +123,7 @@ function showMediaPopup(item: MediaItem, pos: { x: number; y: number }, canZoom 
   const entries = [
     ...(canZoom ? [{ label: tr("Preview", "预览"), onSelect: () => openMediaZoom(item, zoomOptions) }] : []),
     ...(item.path ? [{ label: tr("Open", "打开"), onSelect: () => void openLocalFile(item.path!) }] : []),
+    ...(item.path && isEditorFile(item.path) ? [{ label: tr("Open With", "打开方式"), submenu: editorMenuItems(item.path) }] : []),
     ...(item.path ? [{ label: revealLabel(), onSelect: () => void revealLocalFile(item.path!) }] : []),
     ...(item.remoteUrl ? [{ label: tr("Open Link", "打开链接"), onSelect: () => void openUrl(item.remoteUrl!) }] : []),
     ...(item.path ? [{ label: tr("Copy Path", "复制路径"), onSelect: () => void copyText(item.path!) }] : []),
@@ -440,22 +440,12 @@ export function InlineFileCard(props: { item: MediaItem; compact?: boolean; stat
         </View>
       </BaseButton>
       <If when={!isMissing() && (props.item.path || props.item.remoteUrl)}>
-        <View class="shrink-0 flex-row items-center gap-0.5 pr-2">
-          <IconButton
-            icon="external"
-            size="sm"
-            label={tr("Open", "打开")}
-            onPress={() => openMediaItem(props.item)}
-          />
-          <If when={props.item.path}>
-            {(p) => (
-              <IconButton
-                icon="folder"
-                size="sm"
-                label={revealLabel()}
-                onPress={() => void revealLocalFile(p())}
-              />
-            )}
+        <View class="shrink-0 flex-row items-center pr-2">
+          <If
+            when={props.item.path}
+            else={<IconButton icon="external" size="sm" label={tr("Open", "打开")} onPress={() => openMediaItem(props.item)} />}
+          >
+            {(p) => <EditorSplitButton path={p()} />}
           </If>
         </View>
       </If>
@@ -484,11 +474,13 @@ export function InlineImageCard(props: {
   const errored = signal(false);
   const measuredWidth = signal(0);
   let trackedSrc = untracked(src);
+  let frozenBox: ImageDimensions | undefined;
 
   effect(() => {
     const next = src();
     if (next !== trackedSrc) {
       trackedSrc = next;
+      frozenBox = undefined;
       untracked(() => {
         loadedDims.set(undefined);
         errored.set(false);
@@ -502,13 +494,14 @@ export function InlineImageCard(props: {
   const box = (): ImageDimensions => {
     if (props.compact) return { width: 144, height: 108 };
     if (props.gallery) return { width: 224, height: 152 };
+    if (frozenBox) return frozenBox;
     const p = probe();
     const natural =
-      loadedDims() ??
       (props.item.width && props.item.height ? { width: props.item.width, height: props.item.height } : undefined) ??
       (p?.width && p?.height ? { width: p.width, height: p.height } : undefined) ??
-      (props.item.data ? imageSizeFromBase64({ data: props.item.data, mimeType: props.item.mimeType ?? "image/png" }) : undefined);
-    return fitImageBox(natural, {
+      (props.item.data ? imageSizeFromBase64({ data: props.item.data, mimeType: props.item.mimeType ?? "image/png" }) : undefined) ??
+      loadedDims();
+    frozenBox = fitImageBox(natural, {
       maxWidth: 520,
       maxHeight: 340,
       minWidth: 120,
@@ -516,6 +509,7 @@ export function InlineImageCard(props: {
       fallback: { width: 320, height: 210 },
       upscale: false,
     });
+    return frozenBox;
   };
 
   const displayBox = (): ImageDimensions => {
@@ -637,6 +631,7 @@ export function InlineVideoCard(props: { item: MediaItem; compact?: boolean }) {
   const videoOpacity = createAnimatedValue(0);
   let videoRef: VideoRef | undefined;
   let trackedSrc = untracked(src);
+  let frozenFrameBox: ImageDimensions | undefined;
 
   const resetVideoReveal = () => {
     void videoOpacity.stop();
@@ -661,6 +656,7 @@ export function InlineVideoCard(props: { item: MediaItem; compact?: boolean }) {
     const nextSrc = src();
     if (nextSrc !== trackedSrc) {
       trackedSrc = nextSrc;
+      frozenFrameBox = undefined;
       untracked(() => {
         if (activePlaybackId() === props.item.id) activePlaybackId.set(undefined);
         paused.set(true);
@@ -690,7 +686,10 @@ export function InlineVideoCard(props: { item: MediaItem; compact?: boolean }) {
   const isMissing = () => props.item.missing === true || (props.item.path !== undefined && probe()?.exists === false);
   const canRenderNative = () => Boolean(src()) && !props.item.remoteUrl && !isMissing() && !errored();
 
-  const frameBox = () => inlineVideoFrameBox(videoDims(), props.compact);
+  const frameBox = () => {
+    if (!frozenFrameBox) frozenFrameBox = inlineVideoFrameBox(videoDims(), props.compact);
+    return frozenFrameBox;
+  };
 
   const mediaBox = (): ImageDimensions => scaleInlineVideoBox(frameBox(), measuredWidth());
 
@@ -822,10 +821,13 @@ export function InlineVideoCard(props: { item: MediaItem; compact?: boolean }) {
               label={paused() ? tr("Play", "播放") : tr("Pause", "暂停")}
               onPress={togglePlay}
             />
-            <Text class={`shrink-0 ${uiType("xs")} tabular-nums text-muted-foreground`}>
-              {`${formatMediaDuration(currentTime())} / ${formatMediaDuration(duration())}`}
-            </Text>
+            <View testID="media-video-time" class="shrink-0 flex-row items-center">
+              <Text class={`w-11 text-center ${uiType("xs")} tabular-nums text-muted-foreground`}>{formatMediaDuration(currentTime())}</Text>
+              <Text class={`${uiType("xs")} text-muted-foreground`}> / </Text>
+              <Text class={`w-11 text-center ${uiType("xs")} tabular-nums text-muted-foreground`}>{formatMediaDuration(duration())}</Text>
+            </View>
             <View
+              testID="media-video-scrubber"
               role="adjustable"
               onLayout={(e) => scrubWidth.set(e.bounds.size.width)}
               onPressDown={(e) => {
@@ -1009,7 +1011,7 @@ export function InlineAudioCard(props: { item: MediaItem; compact?: boolean }) {
         <View class="min-w-0 flex-1 gap-1">
           <View class="flex-row items-baseline justify-between gap-2">
             <Text class={`min-w-0 flex-1 truncate ${uiType("sm")} font-medium text-foreground`}>{props.item.title}</Text>
-            <Text class={`shrink-0 ${uiType("2xs")} tabular-nums text-subtle`}>
+            <Text testID="media-audio-time" class={`w-24 shrink-0 truncate text-right ${uiType("2xs")} tabular-nums text-subtle`}>
               {duration() > 0
                 ? `${formatMediaDuration(currentTime())} / ${formatMediaDuration(duration())}`
                 : [extensionLabel(props.item.path ?? props.item.title, props.item.mimeType), sizeText()].filter(Boolean).join(" · ")}

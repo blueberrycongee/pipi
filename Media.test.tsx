@@ -550,3 +550,137 @@ test("full-stage image lightbox fills the window and switches across stream phot
     await fs.rmdir(tmpDir).catch(() => undefined);
   }
 }, 120000);
+
+test("a file card opens in the person's editor: the left half opens, the menu picks another for every card", async () => {
+  const tmpDir = `/tmp/pipi-media-editor-${Date.now()}`;
+  await fs.mkdir(tmpDir, { recursive: true });
+  const notePath = `${tmpDir}/launch-notes.md`;
+  const planPath = `${tmpDir}/rollout-plan.md`;
+  const pdfPath = `${tmpDir}/release-brief.pdf`;
+  await fs.writeFile(notePath, "# Launch notes\n\nShip it.\n");
+  await fs.writeFile(planPath, "# Rollout plan\n\nSlowly.\n");
+  await fs.writeFile(pdfPath, "%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n");
+
+  const reply = ["Here are the documents:", "", `[Launch notes](${notePath})`, "", `[Rollout plan](${planPath})`, "", `[Release brief](${pdfPath})`].join("\n");
+  const editors = [
+    { id: "typora", name: "Typora", kind: "markdown" },
+    { id: "obsidian", name: "Obsidian", kind: "markdown" },
+    { id: "cursor", name: "Cursor", kind: "code" },
+    { id: "vscode", name: "VS Code", kind: "code" },
+  ];
+  const opened = (app: App): { editor: string; path: string }[] => JSON.parse(app.storage()["harness.opened"] ?? "[]");
+  const boxes = (app: App) =>
+    JSON.stringify(
+      [0, 1, 2].flatMap((n) => ["id:editor-split", "id:editor-open", "id:editor-menu"].map((selector) => app.layout(`${selector} >> nth=${n}`))),
+    );
+
+  try {
+    const app = await open("./Harness.tsx", {
+      width: 1120,
+      height: 820,
+      platform: "macos",
+      locale: "en-US",
+      storage: {
+        "harness.scenario": "welcome",
+        "harness.reply": reply,
+        "harness.editors": JSON.stringify(editors),
+      },
+    });
+    const menu = () => app.menu() ?? [];
+    await app.waitFor("text:What are we building?");
+    await app.type("label:Message", "Where are the documents?");
+    await app.submit("label:Message");
+    await app.waitFor("text:Here are the documents:");
+    await app.waitUntil(() => app.count("id:media-file-card") === 3);
+
+    // Each card ends in one split button: the editor's half, then the list's.
+    expect(app.count("id:editor-split")).toBe(3);
+    expect(app.count("id:editor-open")).toBe(3);
+    expect(app.count("id:editor-menu")).toBe(3);
+    const split = app.layout("id:editor-split >> nth=0")!;
+    const left = app.layout("id:editor-open >> nth=0")!;
+    const right = app.layout("id:editor-menu >> nth=0")!;
+    const card = app.layout("id:media-file-card >> nth=0")!;
+    expect(split.width).toBe(54);
+    expect(split.height).toBe(28);
+    expect(left.x).toBeGreaterThanOrEqual(split.x);
+    expect(left.x + left.width).toBeLessThanOrEqual(right.x);
+    expect(right.x + right.width).toBeLessThanOrEqual(split.x + split.width + 0.5);
+    expect(split.x + split.width).toBeLessThanOrEqual(card.x + card.width);
+
+    // Nothing was chosen: the two notes go to the writing tool found here, the PDF to the system's handler.
+    await app.waitUntil(() => app.count("label:Open in Typora") === 2);
+    expect(app.count("label:Open with System Default")).toBe(1);
+    const before = boxes(app);
+
+    // The left half opens the file in the editor it shows.
+    await app.press("id:editor-open >> nth=0");
+    await app.waitUntil(() => opened(app).length === 1);
+    expect(opened(app)[0]).toEqual({ editor: "typora", path: notePath });
+
+    // The right half lists what this machine has, the one in use checked.
+    await app.press("id:editor-menu >> nth=0");
+    await app.waitUntil(() => menu().length > 0);
+    expect(menu().map((entry) => entry.label)).toEqual([
+      "Typora",
+      "Obsidian",
+      "Cursor",
+      "VS Code",
+      "Open in pipi",
+      "System Default",
+      "Show in Finder",
+      "Copy Path",
+    ]);
+    expect(menu().filter((entry) => entry.checked).map((entry) => entry.label)).toEqual(["Typora"]);
+
+    // Picking one opens the file there at once, and is the editor from then on — on every card.
+    await app.chooseMenuItem("Cursor");
+    await app.waitUntil(() => opened(app).length === 2);
+    expect(opened(app)[1]).toEqual({ editor: "cursor", path: notePath });
+    await app.waitUntil(() => app.count("label:Open in Cursor") === 2);
+    expect(app.count("label:Open in Typora")).toBe(0);
+    expect(app.count("label:Open with System Default")).toBe(1);
+    expect(JSON.parse(app.storage()["pipi.prefs.v1"]).externalEditor).toBe("cursor");
+    // The icon changed inside its box: no half of the button moved.
+    expect(boxes(app)).toBe(before);
+
+    await app.press("id:editor-menu >> nth=0");
+    await app.waitUntil(() => menu().length > 0);
+    expect(menu().filter((entry) => entry.checked).map((entry) => entry.label)).toEqual(["Cursor"]);
+    await app.closeMenu();
+
+    // The other note's button follows the choice without having been touched.
+    await app.press("id:editor-open >> nth=1");
+    await app.waitUntil(() => opened(app).length === 3);
+    expect(opened(app)[2]).toEqual({ editor: "cursor", path: planPath });
+
+    // What no editor reads keeps the system's handler, and its menu offers nothing else to open with.
+    await app.press("label:Open with System Default");
+    await app.waitUntil(() => opened(app).length === 4);
+    expect(opened(app)[3]).toEqual({ editor: "system", path: pdfPath });
+    expect(JSON.parse(app.storage()["pipi.prefs.v1"]).externalEditor).toBe("cursor");
+
+    // The card's own menu offers the same list.
+    await app.rightClick("id:media-file-card >> nth=0");
+    await app.waitUntil(() => menu().length > 0);
+    const labels = menu().map((entry) => entry.label);
+    expect(labels).toContain("Open With > Typora");
+    expect(labels).toContain("Open With > System Default");
+    expect(menu().find((entry) => entry.label === "Open With > Cursor")?.checked).toBe(true);
+    await app.chooseMenuItem("Open With > System Default");
+    await app.waitUntil(() => opened(app).length === 5);
+    expect(opened(app)[4]).toEqual({ editor: "system", path: notePath });
+    await app.waitUntil(() => app.count("label:Open with System Default") === 3);
+    expect(JSON.parse(app.storage()["pipi.prefs.v1"]).externalEditor).toBe("system");
+
+    // The card's body still reads a note in pipi's own page.
+    await app.press("label:Launch notes");
+    await app.waitFor("id:doc-status");
+    expect(opened(app).length).toBe(5);
+  } finally {
+    await fs.unlink(notePath).catch(() => undefined);
+    await fs.unlink(planPath).catch(() => undefined);
+    await fs.unlink(pdfPath).catch(() => undefined);
+    await fs.rmdir(tmpDir).catch(() => undefined);
+  }
+}, 120000);

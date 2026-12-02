@@ -8,6 +8,7 @@ import {
   collapsedWorkspaces,
   docRankOverrides,
   docsFolder,
+  externalEditor,
   isGroupCollapsed,
   isSessionArchived,
   isWorkspaceCollapsed,
@@ -20,6 +21,7 @@ import {
   sessionRankOverrides,
   setDocRankOverrides,
   setDocsFolderPref,
+  setExternalEditor,
   setGroupCollapsed,
   setOpenTabs,
   setPersonaOrder,
@@ -183,6 +185,36 @@ test("personaOrder hydrates cleanly, dedupes writes, and isolates unrelated pref
   order.reset();
   setOpenTabs([{ kind: "chat", ref: "/sessions/persona-order-isolation.jsonl", file: "/sessions/persona-order-isolation.jsonl" }]);
   expect(order.runs).toBe(0);
+});
+
+test("the external editor is kept as an id, dropped when it is not one, and writes only on a change", async () => {
+  await Storage.setItem("pipi.prefs.v1", JSON.stringify({ externalEditor: "cursor" }));
+  await loadPrefs();
+  expect(externalEditor()).toBe("cursor");
+
+  // What is not an editor's id — a path, a command, another type — is no preference.
+  for (const stored of ["/Applications/Cursor.app", "open -a Cursor", "", 7, null, { id: "cursor" }]) {
+    await Storage.setItem("pipi.prefs.v1", JSON.stringify({ externalEditor: stored }));
+    await loadPrefs();
+    expect(externalEditor()).toBeUndefined();
+  }
+
+  const editor = track(() => externalEditor());
+  const tabs = track(() => storedOpenTabs());
+  editor.reset();
+  tabs.reset();
+  setExternalEditor("vscode-insiders");
+  expect(externalEditor()).toBe("vscode-insiders");
+  expect(editor.runs).toBe(1);
+  expect(tabs.runs).toBe(0);
+  setExternalEditor("vscode-insiders");
+  expect(editor.runs).toBe(1);
+  expect(JSON.parse((await Storage.getItem("pipi.prefs.v1")) ?? "{}").externalEditor).toBe("vscode-insiders");
+
+  // "Automatic" clears it.
+  setExternalEditor(undefined);
+  expect(externalEditor()).toBeUndefined();
+  expect(editor.runs).toBe(2);
 });
 
 test("a pipi task worktree is remembered as its owning repository, never as a project", () => {

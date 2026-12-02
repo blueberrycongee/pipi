@@ -1207,6 +1207,71 @@ test("history shows the same errors a live run did: retried attempts none, a fai
   ]);
 });
 
+
+test("a live ACP-style error echo is replaced by the one failure notice", () => {
+  const err = "ECONNRESET: The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()";
+  const echo = `**[Error] ${err}**`;
+  const t = new Transcript();
+  t.apply({ type: "message_start", message: { role: "user", content: "hi", timestamp: 1 } });
+  attempt(t, echo, err);
+  expect(t.rows().some((row) => row.kind === "text" && row.text.includes("ECONNRESET"))).toBe(false);
+  t.apply({ type: "agent_settled", aborted: false });
+  expect(t.rows()).toMatchObject([
+    { kind: "user" },
+    { kind: "notice", tone: "error", title: "The model returned an error", text: err },
+  ]);
+});
+
+test("history strips a saved ACP error echo while preserving real prose before it", () => {
+  const err = "ECONNRESET: The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()";
+  const echo = `**[Error] ${err}**`;
+
+  const exact = new Transcript();
+  exact.load([{ role: "user", content: "hi", timestamp: 1 }, reply(echo, err)]);
+  expect(exact.rows()).toMatchObject([
+    { kind: "user" },
+    { kind: "notice", tone: "error", title: "The model returned an error", text: err },
+  ]);
+  expect(exact.rows().some((row) => row.kind === "text")).toBe(false);
+
+  const partial = new Transcript();
+  partial.load([{ role: "user", content: "hi", timestamp: 1 }, reply(`I checked the network first.\n\n${echo}`, err)]);
+  expect(partial.rows()).toMatchObject([
+    { kind: "user" },
+    { kind: "text", text: "I checked the network first.", final: true },
+    { kind: "notice", tone: "error", text: err },
+  ]);
+
+  const different = new Transcript();
+  const body = "The socket closed before the model answered, but this observation is not the provider error.";
+  different.load([{ role: "user", content: "hi", timestamp: 1 }, reply(body, err)]);
+  expect(different.rows()).toMatchObject([
+    { kind: "user" },
+    { kind: "text", text: body, final: true },
+    { kind: "notice", tone: "error", text: err },
+  ]);
+});
+
+test("a corrected error echo leaves no ghost row when the final message drops the block", () => {
+  const err = "ECONNRESET: The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()";
+  const echo = `**[Error] ${err}**`;
+  const t = new Transcript();
+  const update = (assistantMessageEvent: object) => t.apply({ type: "message_update", assistantMessageEvent } as never);
+  t.apply({ type: "message_start", message: { role: "user", content: "hi", timestamp: 1 } });
+  t.apply({ type: "message_start", message: { role: "assistant", content: [] } as never });
+  update({ type: "text_start", contentIndex: 0 });
+  update({ type: "text_delta", contentIndex: 0, delta: echo });
+  update({ type: "text_end", contentIndex: 0, content: echo });
+  expect(t.rows().some((row) => row.kind === "text" && row.text === echo)).toBe(true);
+  update({ type: "text_end", contentIndex: 0, content: "" });
+  t.apply({ type: "message_end", message: { role: "assistant", content: [], stopReason: "error", errorMessage: err, timestamp: 2 } as never });
+  t.apply({ type: "agent_settled", aborted: false });
+  expect(t.rows()).toMatchObject([
+    { kind: "user" },
+    { kind: "notice", tone: "error", title: "The model returned an error", text: err },
+  ]);
+});
+
 test("a message shows what the person wrote, not what Pi told the model about its images", () => {
   const scaled = "[Image: original 1914x2040, displayed at 1876x2000. Multiply coordinates by 1.02 to map to original image.]";
   const converted = "[Image converted from image/bmp to image/png.]";

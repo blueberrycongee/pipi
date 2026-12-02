@@ -69,6 +69,7 @@ import {
 } from "../store/app";
 import { backend } from "../store/backend";
 import { chooseDocsFolder, type NoteSummary, notes, revealDoc, revealDocsFolder } from "../store/docs";
+import { revealLabel } from "../store/editors";
 import {
   addDocToNewSession,
   addDocToTab,
@@ -1947,7 +1948,6 @@ function NoteRow(props: { note: NoteSummary }) {
   const selected = computed(() => activeDocId() === props.note.path);
   const title = computed(() => docTabTitle(props.note.path));
   const tooltipText = computed(() => tildePath(props.note.path, home));
-  const revealLabel = () => (platform.os === "macos" ? tr("Show in Finder", "在访达中显示") : tr("Show in File Manager", "在文件管理器中显示"));
   const menu = (e: ContextMenuEvent) => {
     const targets = docChatTargets();
     const sessionItems: MenuItem[] = targets.sessions.map((s) => ({

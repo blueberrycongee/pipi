@@ -2,26 +2,25 @@ import { batch, cleanup, computed, createAnimatedValue, effect, List, platform, 
 import { Button as BaseButton, Command, type CommandItem, Input, Popover } from "nsh/base";
 import { runtimeModeRank } from "../agents/catalog";
 import type { RuntimeMode } from "../agents/types";
-import { basename, clip } from "../lib/format";
+import { clip } from "../lib/format";
 import { activeLanguage, formatAgentMeta, runtimeModeIcon, runtimeModeText, thinkingText, tr, tf } from "../lib/i18n";
 import { topBarHeight } from "../lib/layout";
 import { collectTranscriptImages } from "../lib/media";
 import { setSplitSashResizing } from "../lib/resize";
+import { TRANSCRIPT_HEAD_FADE, transcriptMask } from "../lib/scroll-mask";
 import { Pip } from "../mascot/Pip";
 import type { ExtensionUiDialog, Model, ThinkingLevel } from "../pi/protocol";
 import { providerName } from "../pi/providers";
 import { dedupeModelLabel } from "./ModelPicker";
 import type { Row, ToolRow } from "../pi/transcript";
 import { buildDisplayRows, describeToolCall, elapsedSeconds, reasoningPreview } from "../pi/turns";
-import { availableAgents, currentRuntimeCeiling, daemonSessionOfId, isChatFolder, placeLabel, showAgentSettings, wallpaper } from "../store/app";
+import { availableAgents, currentRuntimeCeiling, daemonSessionOfId, placeLabel, showAgentSettings, wallpaper } from "../store/app";
 import { backend } from "../store/backend";
-import { docTabTitle } from "../store/docs";
 import {
-  closeSplit,
   focusedPane,
   focusPane,
   isSplitOpen,
-  promoteSplitToPrimary,
+  setSplitLiveSession,
   setSplitRatio,
   SPLIT_RATIO_DEFAULT,
   SPLIT_RATIO_MAX,
@@ -30,7 +29,6 @@ import {
   splitRatio,
   splitSide,
   splitTarget,
-  swapSplitSide,
   workspaceBounds,
   type SplitDragState,
   type SplitSide,
@@ -53,7 +51,7 @@ import {
 import { RollingText } from "../ui/RollingText";
 import { FOCUS_RING, GLASS_REGULAR, POPUP, PRESS } from "../ui/styles";
 import { tip } from "../ui/Tip";
-import { codeType, readingType, uiHeight, uiIconSize, uiRowHeight, uiType } from "../ui/typography";
+import { codeType, readingType, uiHeight, uiRowHeight, uiType } from "../ui/typography";
 import { FOLLOW_THRESHOLD, footOf, HORIZON_GAP, INPUT_WINDOW_MS, RELEASE_SETTLE_MS, ScrollToBottomPill, type ScrollMode, UPWARD_GUARD_MS } from "./chat-scroll";
 import { Composer, type ComposerStore } from "./Composer";
 import { DocEditor } from "./DocEditor";
@@ -66,6 +64,7 @@ import { PersonaAvatar } from "./PersonaAvatar";
 import { personaAdapterRunSummary, PersonaRunPanel, type PersonaEngineAdapter } from "./PersonaEnginePanel";
 import { PipWorkingFooter, type PipPresenceScope } from "./PipPresence";
 import { PipThrowLayer } from "./PipThrowLayer";
+import { HEADER_BAND } from "./Wallpaper";
 import {
   createSmsThrowSurface,
   noteThrowFootEnd,
@@ -1043,6 +1042,8 @@ function SplitChatView(props: { chat: SplitChatController }) {
   cleanup(releaseFollowSuppression);
   const figure = signal(0);
   const foot = computed(() => footOf(figure()), { equals: (a, b) => a.end === b.end });
+  const viewHeight = signal(0);
+  const transcriptMaskImage = computed(() => transcriptMask(viewHeight(), topBarHeight(), foot().edge, Boolean(wallpaper()) && !HEADER_BAND));
   const waitVisible = signal(false);
 
   effect(() => {
@@ -1510,7 +1511,10 @@ function SplitChatView(props: { chat: SplitChatController }) {
   return (
     <View
       class="relative min-h-0 flex-1"
-      onLayout={(e) => setThrowPaneSize(e.bounds.size.width, e.bounds.size.height, throwSurface, 20)}
+      onLayout={(e) => {
+        viewHeight.set(Math.round(e.bounds.size.height));
+        setThrowPaneSize(e.bounds.size.width, e.bounds.size.height, throwSurface, 20);
+      }}
       onFileDrop={(e) => {
         for (const uri of e.uris) {
           const path = decodeURIComponent(uri.replace(/^file:\/\//, ""));
@@ -1557,85 +1561,87 @@ function SplitChatView(props: { chat: SplitChatController }) {
             isolateGroups: () => persona(),
           }}
         >
-          <List
-            ref={(node) => {
-              list = node;
-            }}
-            each={listRows()}
-            scrollValue={scrollFeed}
-            initialScrollAtEnd
-            estimatedItemSize={44}
-            keyExtractor={(row) => row.id}
-            onScroll={onScroll}
-            scrollEventThrottle={16}
-            onScrollDragStart={onDragStart}
-            onScrollDragEnd={onDragEnd}
-            onMomentumStart={() => {
-              inputAt = Date.now();
-            }}
-            onWheel={onWheel}
-            maintainVisibleContentPosition={bottomFollowing() && !followSuppressed() ? { autoscrollToBottomThreshold: FOLLOW_THRESHOLD } : undefined}
-            accessibilityLabel={tr("Split conversation", "分屏对话内容")}
-            class="min-h-0 flex-1"
-            contentStyle={{
-              paddingHorizontal: 20,
-              paddingTop: persona() ? personaHeaderClearance() : 12,
-              paddingBottom: foot().end,
-            }}
-            footer={
-              <View class="w-full">
-                <If when={streamForm()}>
-                  {(dialog) => <PersonaQuestionBubble request={dialog()} onAnswer={props.chat.answerDialog} presence={presence} shortcuts={focusedPane() === "split"} />}
-                </If>
-                {persona() ? (
-                  <PipWorkingFooter
-                    presence={presence}
-                    suppressed={() => streamForm() !== undefined}
-                    anchor={(node) => {
-                      ending = node;
-                    }}
-                    onSpaceOpenChange={() => {
-                      queueMicrotask(() => {
-                        if (bottomFollowing() && !isDragging) glideEndIntoPlace();
-                      });
-                    }}
-                  />
-                ) : (
-                  <View
-                    ref={(node: ViewRef) => {
-                      ending = node;
-                    }}
-                    class="mx-auto h-9 w-full max-w-180 justify-center"
-                  >
-                    <Presence show={props.chat.running() || props.chat.mood() === "happy"} scaleFrom={0.96} duration={150}>
-                      <View class="flex-row items-center gap-2 pt-1">
-                        <Pip size={20} mood={props.chat.mood()} />
-                        <If when={activityText()}>
-                          <RollingText text={activityText} class={`${uiType("xs")} text-muted-foreground`} />
-                        </If>
-                      </View>
-                    </Presence>
-                  </View>
-                )}
-              </View>
-            }
-          >
-            {(row) =>
-              persona() ? (
-                <TranscriptRow row={row() as ChatRow} activityMaxHeight={180} presence={presence} />
-              ) : (
-                <View class="mx-auto w-full max-w-180">
-                  <SplitRowItem
-                    row={row()}
-                    anchor={() => activePromptId()}
-                    onAnchor={(node) => {
-                      horizonNode = node;
-                    }}
-                  />
+          <View class="min-h-0 flex-1" style={{ maskImage: transcriptMaskImage() }}>
+            <List
+              ref={(node) => {
+                list = node;
+              }}
+              each={listRows()}
+              scrollValue={scrollFeed}
+              initialScrollAtEnd
+              estimatedItemSize={44}
+              keyExtractor={(row) => row.id}
+              onScroll={onScroll}
+              scrollEventThrottle={16}
+              onScrollDragStart={onDragStart}
+              onScrollDragEnd={onDragEnd}
+              onMomentumStart={() => {
+                inputAt = Date.now();
+              }}
+              onWheel={onWheel}
+              maintainVisibleContentPosition={bottomFollowing() && !followSuppressed() ? { autoscrollToBottomThreshold: FOLLOW_THRESHOLD } : undefined}
+              accessibilityLabel={tr("Split conversation", "分屏对话内容")}
+              class="min-h-0 flex-1"
+              contentStyle={{
+                paddingHorizontal: 20,
+                paddingTop: topBarHeight() + (persona() ? personaHeaderClearance() : wallpaper() && !HEADER_BAND ? TRANSCRIPT_HEAD_FADE : 12),
+                paddingBottom: foot().end,
+              }}
+              footer={
+                <View class="w-full">
+                  <If when={streamForm()}>
+                    {(dialog) => <PersonaQuestionBubble request={dialog()} onAnswer={props.chat.answerDialog} presence={presence} shortcuts={focusedPane() === "split"} />}
+                  </If>
+                  {persona() ? (
+                    <PipWorkingFooter
+                      presence={presence}
+                      suppressed={() => streamForm() !== undefined}
+                      anchor={(node) => {
+                        ending = node;
+                      }}
+                      onSpaceOpenChange={() => {
+                        queueMicrotask(() => {
+                          if (bottomFollowing() && !isDragging) glideEndIntoPlace();
+                        });
+                      }}
+                    />
+                  ) : (
+                    <View
+                      ref={(node: ViewRef) => {
+                        ending = node;
+                      }}
+                      class="mx-auto h-9 w-full max-w-180 justify-center"
+                    >
+                      <Presence show={props.chat.running() || props.chat.mood() === "happy"} scaleFrom={0.96} duration={150}>
+                        <View class="flex-row items-center gap-2 pt-1">
+                          <Pip size={20} mood={props.chat.mood()} />
+                          <If when={activityText()}>
+                            <RollingText text={activityText} class={`${uiType("xs")} text-muted-foreground`} />
+                          </If>
+                        </View>
+                      </Presence>
+                    </View>
+                  )}
                 </View>
-              )
-            }
-          </List>
+              }
+            >
+              {(row) =>
+                persona() ? (
+                  <TranscriptRow row={row() as ChatRow} activityMaxHeight={180} presence={presence} />
+                ) : (
+                  <View class="mx-auto w-full max-w-180">
+                    <SplitRowItem
+                      row={row()}
+                      anchor={() => activePromptId()}
+                      onAnchor={(node) => {
+                        horizonNode = node;
+                      }}
+                    />
+                  </View>
+                )
+              }
+            </List>
+          </View>
         </MediaStreamContext.Provider>
       </If>
 
@@ -1648,7 +1654,7 @@ function SplitChatView(props: { chat: SplitChatController }) {
       />
 
       <If when={persona() && hasRows()}>
-        <PersonaHeader reading persona={() => personaRecord() ?? (persona() ? ({ id: props.chat.daemonId() ?? "", title: props.chat.personaName(), persona: true, personaId: props.chat.personaId(), cwd: props.chat.cwd(), avatar: props.chat.personaAvatar(), coat: props.chat.personaCoat(), description: props.chat.personaDescription() }) : undefined)} topInset={0} engineAdapter={engineAdapter} engineTestIDPrefix="split-persona-run" showNewConversation={false} availableWidth={personaPanelWidth} />
+        <PersonaHeader reading persona={() => personaRecord() ?? (persona() ? ({ id: props.chat.daemonId() ?? "", title: props.chat.personaName(), persona: true, personaId: props.chat.personaId(), cwd: props.chat.cwd(), avatar: props.chat.personaAvatar(), coat: props.chat.personaCoat(), description: props.chat.personaDescription() }) : undefined)} topInset={topBarHeight()} engineAdapter={engineAdapter} engineTestIDPrefix="split-persona-run" showNewConversation={false} availableWidth={personaPanelWidth} />
       </If>
 
       {/* Unified Composer — exact same component & capabilities as the primary pane, docked over the transcript's measured foot. */}
@@ -1667,22 +1673,6 @@ function SplitChatView(props: { chat: SplitChatController }) {
 
 // ── Split pane shell ────────────────────────────────────────────────────────
 
-function splitHeaderMeta(target: SplitTarget, chat: SplitChatController | undefined) {
-  if (target.kind === "doc") {
-    return {
-      title: docTabTitle(target.path),
-      subtitle: basename(target.path),
-      agentId: undefined as string | undefined,
-    };
-  }
-  const cwd = chat ? chat.cwd() : target.cwd ?? "";
-  return {
-    title: chat ? chat.title() : target.title || tr("New session", "新会话"),
-    subtitle: cwd && !isChatFolder(cwd) ? basename(cwd) : "",
-    agentId: chat ? chat.agentId() : target.agentId,
-  };
-}
-
 /**
  * The secondary split pane mounted beside the primary workspace (`left` or
  * `right`). Supports live concurrent chat sessions and Markdown documents.
@@ -1698,28 +1688,38 @@ export function SplitPane() {
         controller()?.dispose();
         controller.set(undefined);
         lastKey = "";
+        setSplitLiveSession(undefined);
         return;
       }
       const nextKey = target.file || target.ref;
       if (nextKey === lastKey && controller()) return;
       controller()?.dispose();
       lastKey = nextKey;
-      controller.set(createSplitChatController(target, { throwSurface: splitThrowSurfaceFor(nextKey) }));
+      const next = createSplitChatController(target, { throwSurface: splitThrowSurfaceFor(nextKey) });
+      controller.set(next);
+      setSplitLiveSession({
+        key: nextKey,
+        file: next.sessionFile,
+        daemonId: next.daemonId,
+        cwd: next.cwd,
+        agentId: next.agentId,
+        title: next.title,
+        isPersona: next.isPersona,
+      });
     });
   });
 
   cleanup(() => {
     controller()?.dispose();
     controller.set(undefined);
+    setSplitLiveSession(undefined);
   });
 
-  const isFocused = () => focusedPane() === "split";
   const widthPercent = (): `${number}%` => `${Number((splitRatio() * 100).toFixed(2))}%`;
 
   return (
     <If when={splitTarget()}>
       {(target) => {
-        const meta = () => splitHeaderMeta(target(), controller());
         const chat = () => controller();
         return (
           <View
@@ -1731,71 +1731,9 @@ export function SplitPane() {
             style={{
               width: widthPercent(),
               minWidth: SPLIT_PANE_MIN_WIDTH,
-              marginTop: topBarHeight(),
             }}
             onPressDown={() => focusPane("split")}
           >
-            {/* Slim split-pane header */}
-            <View
-              class={`h-9 shrink-0 flex-row items-center justify-between gap-2 border-b px-3 ${
-                isFocused() ? "border-hairline-hover" : "border-border/60"
-              }`}
-            >
-              <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
-                <If when={isFocused()}>
-                  <View class="size-1.5 shrink-0 rounded-full bg-brand" />
-                </If>
-                {target().kind === "doc" ? (
-                  <Icon name="file" size={uiIconSize(13)} tone="muted-foreground" class="shrink-0" />
-                ) : meta().agentId ? (
-                  <AgentLogo id={meta().agentId!} size={uiIconSize(13)} tone="foreground" />
-                ) : (
-                  <Icon name="terminal" size={uiIconSize(13)} tone="subtle" class="shrink-0" />
-                )}
-                <Text testID="split-pane-title" class={`min-w-0 shrink truncate ${uiType("sm")} font-medium text-foreground`}>
-                  {meta().title}
-                </Text>
-                <If when={meta().subtitle}>
-                  <Text class={`shrink-0 truncate ${uiType("2xs")} text-subtle`}>{meta().subtitle}</Text>
-                </If>
-              </View>
-              <View class="shrink-0 flex-row items-center gap-0.5">
-                <IconButton
-                  testID="split-swap"
-                  icon="swap"
-                  size="sm"
-                  label={tr("Swap split sides", "交换左右分屏")}
-                  onPress={swapSplitSide}
-                />
-                <IconButton
-                  testID="split-promote"
-                  icon="expand"
-                  size="sm"
-                  label={tr("Open in main pane", "在主视图中打开")}
-                  onPress={() => {
-                    const c = chat();
-                    promoteSplitToPrimary(
-                      c
-                        ? {
-                            file: c.sessionFile(),
-                            daemonId: c.daemonId(),
-                            cwd: c.cwd(),
-                            agentId: c.agentId(),
-                          }
-                        : undefined,
-                    );
-                  }}
-                />
-                <IconButton
-                  testID="split-close"
-                  icon="x"
-                  size="sm"
-                  label={tr("Close split", "关闭分屏")}
-                  onPress={closeSplit}
-                />
-              </View>
-            </View>
-
             {/* Pane body: document editor or live chat */}
             <View class="relative min-h-0 flex-1">
               {target().kind === "doc" ? (

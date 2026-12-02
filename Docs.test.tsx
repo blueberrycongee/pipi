@@ -17,6 +17,7 @@ const launch = (
     tabs?: string[];
     pickedFolder?: string;
     pickedSaveFile?: string;
+    editors?: { id: string; name: string; kind: "markdown" | "code" }[];
     clock?: Record<string, never>;
   } = {},
 ) =>
@@ -33,6 +34,7 @@ const launch = (
       "harness.files": JSON.stringify(options.files ?? {}),
       ...(options.pickedFolder ? { "harness.pickedFolder": options.pickedFolder } : {}),
       ...(options.pickedSaveFile ? { "harness.pickedSaveFile": options.pickedSaveFile } : {}),
+      ...(options.editors ? { "harness.editors": JSON.stringify(options.editors) } : {}),
       "pipi.prefs.v1": JSON.stringify({ openTabs: (options.tabs ?? []).map((ref) => ({ kind: "doc", ref })) }),
     },
   });
@@ -349,6 +351,79 @@ test("Save As writes the document with front matter intact to the chosen path", 
   await app.type(COMPOSER, `recite ${exported}`);
   await app.submit(COMPOSER);
   await app.waitUntil(() => mentions(app, "title: Draft") && mentions(app, "Body. Polished."), { timeout: 8000 });
+});
+
+test("a document's foot opens it in the person's editor; Settings holds the same choice", async () => {
+  const dir = freshDir();
+  const post = `${dir}/draft.md`;
+  const app = await launch({
+    dir,
+    files: { [post]: "# My Post\n\nBody.\n" },
+    tabs: [post],
+    editors: [
+      { id: "typora", name: "Typora", kind: "markdown" },
+      { id: "cursor", name: "Cursor", kind: "code" },
+    ],
+  });
+  const opened = (): { editor: string; path: string }[] => JSON.parse(app.storage()["harness.opened"] ?? "[]");
+  const preferred = () => JSON.parse(app.storage()["pipi.prefs.v1"]).externalEditor;
+  const menu = () => app.menu() ?? [];
+  await app.waitFor("text:What are we building?");
+  await app.press("id:tab-0");
+  await app.waitFor(EDITOR);
+
+  // The button ends the foot's line, clear of the floating orb above it.
+  await app.waitFor("label:Open in Typora");
+  const split = app.layout("id:editor-split")!;
+  const orb = app.layout("id:doc-orb")!;
+  const status = app.layout("id:doc-status")!;
+  expect(split.width).toBe(54);
+  expect(split.height).toBe(28);
+  expect(split.y).toBeGreaterThanOrEqual(orb.y + orb.height);
+  expect(status.x + status.width).toBeLessThanOrEqual(split.x);
+
+  // What was just typed is on disk before the editor reads the file.
+  await app.keyboard.press("mod+down");
+  await app.type(EDITOR, " Polished.");
+  await app.press("id:editor-open");
+  await app.waitUntil(() => opened().length === 1);
+  expect(opened()[0]).toEqual({ editor: "typora", path: post });
+  await app.keyboard.press("mod+l");
+  await app.type(COMPOSER, `recite ${post}`);
+  await app.submit(COMPOSER);
+  await app.waitUntil(() => mentions(app, "Body. Polished."), { timeout: 8000 });
+  await app.press("id:tab-0");
+  await app.waitFor(EDITOR);
+
+  // A document is already in pipi: its list offers only the ways out.
+  await app.press("id:editor-menu");
+  await app.waitUntil(() => menu().length > 0);
+  expect(menu().map((entry) => entry.label)).toEqual(["Typora", "Cursor", "System Default", "Show in Finder", "Copy Path"]);
+  await app.chooseMenuItem("Cursor");
+  await app.waitUntil(() => opened().length === 2);
+  expect(opened()[1]).toEqual({ editor: "cursor", path: post });
+  await app.waitFor("label:Open in Cursor");
+  expect(preferred()).toBe("cursor");
+  expect(app.layout("id:editor-split")).toEqual(split);
+
+  // Settings shows that choice, and takes it back to the automatic one.
+  await app.keyboard.press("mod+,");
+  await app.waitFor("id:settings-editor-trigger");
+  expect(app.count("id:settings-editor-trigger >> text:Cursor")).toBe(1);
+  await app.press("id:settings-editor-trigger");
+  await app.waitFor("id:settings-editor-menu");
+  expect(app.count("id:settings-editor-typora")).toBe(1);
+  expect(app.count("id:settings-editor-system")).toBe(1);
+  expect(app.count("id:settings-editor-pipi")).toBe(1);
+  await app.press("id:settings-editor-auto");
+  await app.waitUntil(() => preferred() === undefined);
+  await app.waitUntil(() => app.count("id:settings-editor-trigger >> text:Automatic") === 1);
+  await app.press("id:settings-editor-trigger");
+  await app.waitFor("id:settings-editor-menu");
+  await app.press("id:settings-editor-typora");
+  await app.waitUntil(() => preferred() === "typora");
+  await app.keyboard.press("escape");
+  await app.waitFor("label:Open in Typora");
 });
 
 // ── Explicit AI handoffs & composer @ pull ──────────────────────────────────

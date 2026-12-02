@@ -1,9 +1,8 @@
-import { cleanup, createAnimatedValue, effect, platform, reduceMotion, Scroll, signal, Text, View, windowSize } from "nsh";
+import { cleanup, createAnimatedValue, effect, platform, reduceMotion, Scroll, signal, Text, View, windowSize, type ViewStyle } from "nsh";
 import { Button as BaseButton, Input, Popover } from "nsh/base";
 import { tr } from "../lib/i18n";
 import { COAT_IDS, COATS } from "../mascot/geometry";
 import { topBarHeight } from "../lib/layout";
-import { glassDuringResize } from "../lib/resize";
 import type { DaemonSession } from "../pi/daemon";
 
 import {
@@ -42,6 +41,15 @@ export function personaHeaderClearance() {
 /** Native Liquid Glass on macOS, a frosted fallback on Windows, and a solid surface on Linux. */
 const PILL_GLASS =
   platform.os === "macos" ? GLASS_REGULAR : platform.os === "windows" ? { backdropFilter: "blur(24px) saturate(170%)" } : undefined;
+
+/** The capsule's glass as last mounted, exported for headless resize tests. */
+export const personaCapsuleGlassProbe = { glassEffect: "", backdropFilter: "" };
+
+function probePersonaCapsuleStyle(style: ViewStyle): ViewStyle {
+  personaCapsuleGlassProbe.glassEffect = style.glassEffect ?? "";
+  personaCapsuleGlassProbe.backdropFilter = style.backdropFilter ?? "";
+  return style;
+}
 
 function capsuleSurface(active: boolean) {
   const tint =
@@ -373,7 +381,7 @@ export function PersonaHeader(props: {
                 accessibilityLabel={tr("Edit Super Agent", "编辑 Super Agent")}
                 tooltip={panelOpen() ? undefined : tip(tr("Edit Super Agent", "编辑 Super Agent"))}
                 class={`pointer-events-auto ${uiHeight(PILL_HEIGHT)} max-w-72 flex-row items-center pl-1 pr-1.5 ${capsuleSurface(active())}`}
-                style={{ ...(glassDuringResize(PILL_GLASS) ?? {}), transform: [{ translateY: capsuleLift }] }}
+                style={probePersonaCapsuleStyle({ ...(PILL_GLASS ?? {}), transform: [{ translateY: capsuleLift }] })}
               >
                 <View
                   testID="persona-header-avatar-frame"

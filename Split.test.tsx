@@ -80,6 +80,20 @@ test("dragging a sidebar session into the right drop zone opens a live split cha
   await app.waitFor("id:split-pane");
   await app.waitFor(`id:split-pane >> text:${NOTES}`);
 
+  // One shared 44pt strip only: the pane and its transcript start at the same
+  // top edge as the primary surface, while the ordinary session's title and
+  // controls live in the strip rather than in a second header inside the pane.
+  const primaryTop = app.layout("label:Conversation")!.y;
+  const splitTop = app.layout("id:split-pane")!.y;
+  const splitListTop = app.layout("label:Split conversation")!.y;
+  expect(Math.abs(splitTop - primaryTop)).toBeLessThanOrEqual(1);
+  expect(Math.abs(splitListTop - splitTop)).toBeLessThanOrEqual(1);
+  expect(app.count("id:tabbar >> id:split-pane-title")).toBe(1);
+  expect(app.count("id:split-pane >> id:split-pane-title")).toBe(0);
+  expect(app.count("id:tabbar >> id:split-swap")).toBe(1);
+  expect(app.count("id:tabbar >> id:split-promote")).toBe(1);
+  expect(app.count("id:tabbar >> id:split-close")).toBe(1);
+
   // Primary conversation stays intact alongside the split pane.
   expect(app.count(`label:Conversation >> text:${REFACTOR}`)).toBeGreaterThan(0);
 
@@ -186,6 +200,27 @@ test("dragging the resize sash tracks the pointer, double-click reset, and width
   await app.drag("id:split-resize-sash-hit", { x: 100 });
   expectDelta(width() - narrowest, 100);
 });
+
+test("the top strip's promote control moves a live fresh split session into the primary pane", async () => {
+  const app = await launch();
+  await app.waitFor("text:What are we building?");
+
+  await app.keyboard.press("mod+\\");
+  await app.waitFor("id:split-pane");
+  await app.waitFor("id:split-composer-input");
+  const probe = "fresh split promotion probe";
+  await app.type("id:split-composer-input", probe);
+  await app.press("id:split-send");
+  await app.waitFor(`id:split-pane >> text:${probe}`);
+  await app.waitFor("id:split-pane >> text:Here is the plan.");
+
+  // A brand-new split has no file or daemon id in its original target: the
+  // strip's promote action must use the controller's live session metadata.
+  await app.press("id:tabbar >> id:split-promote");
+  await app.waitUntil(() => app.count("id:split-pane") === 0);
+  await app.waitFor(`label:Conversation >> text:${probe}`);
+  await app.waitFor("label:Conversation >> text:Here is the plan.");
+}, 30000);
 
 test("split chat uses the primary conversation's release, reattach, and jump-to-latest behavior", async () => {
   const app = await launch("stream", { "harness.reply": SPLIT_LONG_REPLY });
@@ -325,6 +360,37 @@ test("context menu and ⌘\\ split documents and chats", async () => {
   await app.waitUntil(() => app.count("id:split-pane") === 0);
 });
 
+
+test("side-by-side personal agents share one header line and repeat no title in the strip", async () => {
+  const app = await launch("stream", personaStorage());
+  await app.waitFor("text:What are we building?");
+
+  await app.press("id:sidebar-persona-researcher");
+  await app.waitFor("text:Hey, I'm Researcher.");
+  await app.type("label:Message", "hello researcher");
+  await app.submit("label:Message");
+  await app.waitFor("label:Conversation >> text:Here is the plan.");
+
+  await app.dragAndHold("id:sidebar-pip", { x: 860, y: 160 });
+  await app.waitFor("id:split-drop-right");
+  await app.drop();
+  await app.waitFor("id:split-pane >> text:Hey, I'm Pip.");
+  await app.type("id:split-composer-input", "hello split pip");
+  await app.press("id:split-send");
+  await app.waitFor("id:split-pane >> text:Here is the plan.");
+
+  await app.waitUntil(() => app.count("id:persona-header") === 2, { timeout: 5000 });
+  const primaryHeader = app.layout("id:persona-header >> nth=0")!;
+  const splitHeader = app.layout("id:split-pane >> id:persona-header")!;
+  expect(Math.abs(primaryHeader.y - splitHeader.y)).toBeLessThanOrEqual(1);
+
+  // A persona already has its centered capsule below the shared strip, so the
+  // strip's controls stay intentionally bare instead of printing its name again.
+  expect(app.count("id:split-pane-title")).toBe(0);
+  expect(app.count("id:tabbar >> id:split-swap")).toBe(1);
+  expect(app.count("id:tabbar >> id:split-promote")).toBe(1);
+  expect(app.count("id:tabbar >> id:split-close")).toBe(1);
+}, 60000);
 
 test("a personal-agent tab dragged into split keeps iMessage rendering through side and focus changes", async () => {
   const app = await launch("stream", personaStorage());

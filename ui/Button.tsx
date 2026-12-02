@@ -2,6 +2,7 @@ import { keymap, Text } from "nsh";
 import type { Edges, JSX, ViewStyle } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import { Icon, type IconName, type Tone } from "./Icon";
+import { StableLabel } from "./StableLabel";
 import { FOCUS_RING, PRESS, PRESS_SCALE } from "./styles";
 import { tip } from "./Tip";
 import { uiHeight, uiIconSize, uiScale, uiType } from "./typography";
@@ -38,9 +39,13 @@ export function Button(props: {
   icon?: IconName;
   shortcut?: string;
   disabled?: boolean;
+  /** Every label this button can swap to in place: their widest width is the button's width. */
+  stableLabels?: readonly string[];
   class?: string;
   testID?: string;
 }) {
+  const label = () =>
+    props.stableLabels ? <StableLabel text={props.label} states={props.stableLabels} textClass="font-medium" /> : <Text class="font-medium">{props.label}</Text>;
   return (
     <BaseButton
       testID={props.testID}
@@ -49,7 +54,7 @@ export function Button(props: {
       class={`shrink-0 flex-row items-center justify-center ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} disabled:opacity-40 ${buttonSizeClass(props.size ?? "md")} ${VARIANT[props.variant ?? "secondary"]} ${props.class ?? ""}`}
     >
       {props.icon ? <Icon name={props.icon} size={uiIconSize(14)} tone={ICON_TONE[props.variant ?? "secondary"]} /> : null}
-      <Text class="font-medium">{props.label}</Text>
+      {label()}
       {props.shortcut ? <Text class={`${uiType("xs")} opacity-60`}>{keymap.label(props.shortcut)}</Text> : null}
     </BaseButton>
   );

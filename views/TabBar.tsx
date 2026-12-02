@@ -1,11 +1,11 @@
-import { batch, Clipboard, cleanup, createAnimatedValue, effect, keymap, Overlay, platform, reduceMotion, Scroll, signal, Text, untracked, View } from "nsh";
-import type { AnimatedValue, ContextMenuEvent, GestureResponderEvent, InputRef, MouseEvent, ScrollRef, ViewRef } from "nsh";
+import { batch, Clipboard, cleanup, computed, createAnimatedValue, effect, keymap, Overlay, reduceMotion, Scroll, signal, Text, untracked, View } from "nsh";
+import type { AnimatedValue, ContextMenuEvent, GestureResponderEvent, InputRef, MouseEvent, ScrollRef, ViewRef, ViewStyle } from "nsh";
 import { Button as BaseButton, Input } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 import { TITLE_BAR_HEIGHT, titleBarArea, titleBarRightPadding } from "../lib/layout";
 import { tr, tf } from "../lib/i18n";
+import { basename } from "../lib/format";
 import { fileUriToPath } from "../lib/media";
-import { glassDuringResize } from "../lib/resize";
 import { Pip } from "../mascot/Pip";
 import type { DaemonSession } from "../pi/daemon";
 import {
@@ -14,8 +14,10 @@ import {
   currentParentSession,
   currentTitle,
   currentView,
+  daemonSessionOfId,
   drivingPersonaOf,
   isSwitching,
+  isChatFolder,
   isPersonaSession,
   isCurrentSessionArchived,
   isRenaming,
@@ -30,6 +32,7 @@ import {
   wallpaper,
 } from "../store/app";
 import { docTabTitle, revealDoc } from "../store/docs";
+import { revealLabel } from "../store/editors";
 import { stripTabWidth, TAB_GAP, tabWidthBounds } from "../lib/strip-width";
 import { prefsReady, setSidebarOpen, sidebarOpen, uiSize } from "../store/prefs";
 import {
@@ -53,15 +56,21 @@ import {
   type OpenTab,
 } from "../store/tabs";
 import {
+  closeSplit,
   endSplitDrag,
+  focusedPane,
   isPointInWorkspace,
   isSplitOpen,
   isTabInSplit,
   moveSplitDrag,
   openSplit,
+  promoteSplitToPrimary,
   splitDrag,
+  splitLiveSession,
+  splitTarget,
   splitTargetFromTab,
   startSplitDrag,
+  swapSplitSide,
 } from "../store/split";
 import { AgentLogo } from "../ui/AgentLogo";
 import { Chip, IconButton } from "../ui/Button";
@@ -77,6 +86,15 @@ import { PersonaRunningAvatar } from "./PersonaAvatar";
 const W_TWEEN_MS = 180;
 /** How long the strip keeps its pills on transforms after a tab opens or closes: the flow spring's rest. */
 const FLOW_REST_MS = 700;
+
+/** The strip's glass as last mounted, exported for headless resize tests. */
+export const tabBarGlassProbe = { glassEffect: "", backdropFilter: "" };
+
+function probeTabBarStyle(style: ViewStyle): ViewStyle {
+  tabBarGlassProbe.glassEffect = style.glassEffect ?? "";
+  tabBarGlassProbe.backdropFilter = style.backdropFilter ?? "";
+  return style;
+}
 
 // ── Drag to reorder ──────────────────────────────────────────────────────────
 // The sidebar's drag engine laid on its side: a held pill lifts — grows a
@@ -183,6 +201,106 @@ function tabTitle(tab: OpenTab): string {
   // surface has been replaced. Keep the old pill's text stable until landing.
   if (!isSwitching() && activeTabId() === tabId(tab) && currentView().name === "chat") return currentTitle();
   return chatTabTitle(tab);
+}
+
+/**
+ * The split pane's controls in the single shared title strip. Personal agents
+ * already carry their identity capsule inside the pane, so they leave this end
+ * as bare controls; ordinary chats and documents keep one quiet title there.
+ */
+function SplitChromeControls() {
+  const keyOf = (target: NonNullable<ReturnType<typeof splitTarget>>) =>
+    target.kind === "chat" ? target.file || target.ref : "";
+  const readerFor = (target: NonNullable<ReturnType<typeof splitTarget>> | null) => {
+    if (!target || target.kind !== "chat") return undefined;
+    const reader = splitLiveSession();
+    return reader?.key === keyOf(target) ? reader : undefined;
+  };
+  const meta = computed(() => {
+    const target = splitTarget();
+    if (!target) return undefined;
+    const live = readerFor(target);
+    if (target.kind === "doc") {
+      const title = docTabTitle(target.path);
+      const subtitle = basename(target.path);
+      return { kind: "doc" as const, title, subtitle: subtitle === title ? "" : subtitle, agentId: undefined as string | undefined, persona: false };
+    }
+    const session = daemonSessionOfId(live?.daemonId() ?? target.daemonId);
+    const title = live?.title() ?? target.title ?? session?.title ?? tr("New session", "新会话");
+    const cwd = live?.cwd() ?? target.cwd ?? session?.cwd ?? "";
+    const place = cwd && !isChatFolder(cwd) ? basename(cwd) : "";
+    return {
+      kind: "chat" as const,
+      title,
+      subtitle: place && place !== title ? place : "",
+      agentId: live?.agentId() ?? target.agentId ?? session?.agentId,
+      persona: Boolean(target.personaId || live?.isPersona() || session?.persona),
+    };
+  });
+  const liveRef = () => {
+    const target = untracked(splitTarget);
+    const live = untracked(() => readerFor(target));
+    return live
+      ? {
+          file: live.file(),
+          daemonId: live.daemonId(),
+          cwd: live.cwd(),
+          agentId: live.agentId(),
+        }
+      : undefined;
+  };
+
+  return (
+    <View
+      testID="split-chrome-controls"
+      desktop={{ windowDrag: false }}
+      class="ml-1 min-w-0 shrink flex-row items-center gap-1"
+    >
+      <If when={focusedPane() === "split"}>
+        <View class="size-1.5 shrink-0 rounded-full bg-brand" />
+      </If>
+      <If when={Boolean(meta() && !meta()!.persona)}>
+        <View class="min-w-0 shrink flex-row items-center gap-1.5">
+          {meta()?.kind === "doc" ? (
+            <Icon name="file" size={uiIconSize(13)} tone="muted-foreground" class="shrink-0" />
+          ) : meta()?.agentId ? (
+            <AgentLogo id={meta()!.agentId!} size={uiIconSize(13)} tone="foreground" />
+          ) : (
+            <Icon name="terminal" size={uiIconSize(13)} tone="subtle" class="shrink-0" />
+          )}
+          <Text testID="split-pane-title" class={`min-w-0 max-w-36 shrink truncate ${uiType("sm")} font-medium text-foreground`}>
+            {meta()?.title}
+          </Text>
+          <If when={Boolean(meta()?.subtitle)}>
+            <Text class={`max-w-24 shrink-0 truncate ${uiType("2xs")} text-subtle`}>{meta()?.subtitle}</Text>
+          </If>
+        </View>
+      </If>
+      <View class="shrink-0 flex-row items-center gap-0.5">
+        <IconButton
+          testID="split-swap"
+          icon="swap"
+          size="sm"
+          label={tr("Swap split sides", "交换左右分屏")}
+          onPress={swapSplitSide}
+        />
+        <IconButton
+          testID="split-promote"
+          icon="expand"
+          size="sm"
+          label={tr("Open in main pane", "在主视图中打开")}
+          onPress={() => promoteSplitToPrimary(liveRef())}
+        />
+        <IconButton
+          testID="split-close"
+          icon="x"
+          size="sm"
+          label={tr("Close split", "关闭分屏")}
+          onPress={closeSplit}
+        />
+      </View>
+    </View>
+  );
 }
 
 let activeTabBarBridge:
@@ -848,7 +966,7 @@ export function TabBar() {
       }
       items.push({ type: "separator" });
       items.push({
-        label: platform.os === "macos" ? tr("Show in Finder", "在访达中显示") : tr("Show in File Manager", "在文件管理器中显示"),
+        label: revealLabel(),
         onSelect: () => void revealDoc(tab.ref),
       });
       items.push({
@@ -1134,12 +1252,12 @@ export function TabBar() {
       testID="tabbar"
       desktop={{ windowDrag: true }}
       class={`absolute inset-x-0 top-0 z-20 flex-row items-center gap-1 ${chrome() ? HEADER_GLASS : ""}`}
-      style={{
-        ...(chrome() ? glassDuringResize(GLASS_REGULAR) : undefined),
+      style={probeTabBarStyle({
+        ...(chrome() ? GLASS_REGULAR : undefined),
         height: TITLE_BAR_HEIGHT,
         paddingLeft: sidebarOpen() ? 12 : (titleBarArea().left ? titleBarArea().left + 12 : 12),
         paddingRight: titleBarRightPadding(titleBarArea().right),
-      }}
+      })}
       onMouseMove={(e: MouseEvent) => {
         lastPageX = e.pagePosition.x;
         if (e.pressedButton === "left") {
@@ -1285,6 +1403,9 @@ export function TabBar() {
             </If>
           </Presence>
         </View>
+      </If>
+      <If when={isSplitOpen()}>
+        <SplitChromeControls />
       </If>
     </View>
   );

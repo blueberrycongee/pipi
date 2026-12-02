@@ -8,6 +8,7 @@ import { basename, tildePath } from "../lib/format";
 import { activeLanguage, tr, tf, tp } from "../lib/i18n";
 import { collectTranscriptImages, fileUriToPath } from "../lib/media";
 import { glassDuringResize } from "../lib/resize";
+import { TRANSCRIPT_HEAD_FADE, transcriptMask } from "../lib/scroll-mask";
 import { markPacersSeeded } from "../lib/stream-pacer";
 import { markVeilsSeeded } from "../lib/veil";
 import type { Mood } from "../mascot/geometry";
@@ -714,50 +715,6 @@ function Failure(props: { title: string; detail: string }) {
 /** How long (ms) a selection drag that has left the pane goes on scrolling after the selection last grew: the button going up out there is not heard. */
 const EDGE_BEAT_MS = 250;
 
-const HEAD_FADE = 24;
-const MASK_STEPS = 6;
-const smoothMask = (t: number) => t * t * (3 - 2 * t);
-
-function maskRamp(from: number, to: number, start: number, end: number): string[] {
-  const stops: string[] = [];
-  for (let i = 0; i <= MASK_STEPS; i++) {
-    const t = i / MASK_STEPS;
-    const at = Math.round((start + (end - start) * t) * 10) / 10;
-    const a = Math.round(Math.max(0, Math.min(1, from + (to - from) * smoothMask(t))) * 255)
-      .toString(16)
-      .padStart(2, "0");
-    // A mask channel only: the alpha carries the fade, the color is never seen.
-    stops.push(`#000000${a} ${at}px`);
-  }
-  return stops;
-}
-
-
-/** How many masks the transcript has built, exported for headless resize tests. */
-export const transcriptMaskMetrics = { builds: 0 };
-
-/**
- * One top-to-bottom mask (`maskImage` takes a single gradient) fading rows out
- * at both ends of what can be read:
- * - Above: without a wallpaper the title bar's own glass blurs rows behind it,
- *   so the fade runs inside the bar (`top - HEAD_FADE` → `top`) right up to
- *   its hairline; over a wallpaper the title bar has no band of its own, so the
- *   bar's whole height stays transparent (`0` → `top`) and rows fade in below
- *   it (`top` → `top + HEAD_FADE`), never crossing the title text.
- * - Below: rows fade out as they pass under the composer's top `edge`.
- */
-function transcriptMask(height: number, top: number, edge: number, overWallpaper: boolean): string {
-  transcriptMaskMetrics.builds++;
-  const headStart = overWallpaper ? Math.max(0, top - 4) : Math.max(0, top - HEAD_FADE);
-  const headEnd = overWallpaper ? top + HEAD_FADE : top;
-  const stops = maskRamp(0, 1, headStart, headEnd);
-  if (height > headEnd + edge + 24) {
-    const footStart = height - (edge + 10);
-    const footEnd = height - (edge - 4);
-    stops.push(...maskRamp(1, 0, footStart, Math.max(footStart + 1, footEnd)));
-  }
-  return `linear-gradient(to bottom, ${stops.join(", ")})`;
-}
 
 /**
  * Where the composer stands while there is no conversation: in the middle of the pane, with the stage
@@ -2470,7 +2427,7 @@ export function Chat() {
                           class="flex-1"
                           contentStyle={{
                             paddingHorizontal: 24,
-                            paddingTop: topBarHeight() + (surface.persona ? personaHeaderClearance() : wallpaper() && !HEADER_BAND ? HEAD_FADE : 12),
+                            paddingTop: topBarHeight() + (surface.persona ? personaHeaderClearance() : wallpaper() && !HEADER_BAND ? TRANSCRIPT_HEAD_FADE : 12),
                             paddingBottom: isActive() ? foot().end : surface.lastFootEnd,
                           }}
                           accessibilityLabel={isPresented() ? tr("Conversation", "对话") : undefined}

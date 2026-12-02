@@ -649,32 +649,34 @@ export function Onboarding() {
                 </View>
               ))}
             </View>
-            <If when={agentTiles().some((agent) => !agent.available) && installedCount() > 0}>
-              <Text class={`text-center ${uiType("xs")} text-subtle`}>
-                {tr("Click an uninstalled agent to copy its install command.", "点击未安装的智能体可复制安装命令。")}
-              </Text>
-            </If>
-            <If when={probing()}>
-              <View class="flex-row items-center justify-center gap-2">
-                <Icon name="clock" size={13} tone="subtle" />
-                <Text class={`${uiType("sm")} text-subtle`}>{tr("Checking your PATH…", "正在检测 PATH…")}</Text>
-              </View>
-            </If>
-            <If when={!probing() && installedCount() === 0 && !!missing}>
-              <View class="items-center gap-2">
-                <Text class={`text-center ${uiType("sm")} text-muted-foreground`}>
-                  {tr("No coding agent found yet. Install one now, or continue and set it up later.", "还没有检测到编码智能体。可以现在安装，也可以稍后再设置。")}
+            <View testID="onboarding-agent-status" class="h-20 items-center justify-center">
+              <If when={agentTiles().some((agent) => !agent.available) && installedCount() > 0}>
+                <Text class={`text-center ${uiType("xs")} text-subtle`}>
+                  {tr("Click an uninstalled agent to copy its install command.", "点击未安装的智能体可复制安装命令。")}
                 </Text>
-                <BaseButton
-                  testID="onboarding-copy-install"
-                  onPress={() => missing && copyInstallCommand(missing)}
-                  class={`${uiHeight(28)} flex-row items-center justify-center gap-1.5 rounded-full bg-secondary px-3 ${PRESS} ${FOCUS_RING} hover:bg-secondary/80`}
-                >
-                  <Icon name="copy" size={13} tone="muted-foreground" />
-                  <Text class={`${uiType("sm")} text-secondary-foreground`}>{tr("Copy install command", "复制安装命令")}</Text>
-                </BaseButton>
-              </View>
-            </If>
+              </If>
+              <If when={probing()}>
+                <View class="flex-row items-center justify-center gap-2">
+                  <Icon name="clock" size={13} tone="subtle" />
+                  <Text class={`${uiType("sm")} text-subtle`}>{tr("Checking your PATH…", "正在检测 PATH…")}</Text>
+                </View>
+              </If>
+              <If when={!probing() && installedCount() === 0 && !!missing}>
+                <View class="items-center gap-2">
+                  <Text class={`text-center ${uiType("sm")} text-muted-foreground`}>
+                    {tr("No coding agent found yet. Install one now, or continue and set it up later.", "还没有检测到编码智能体。可以现在安装，也可以稍后再设置。")}
+                  </Text>
+                  <BaseButton
+                    testID="onboarding-copy-install"
+                    onPress={() => missing && copyInstallCommand(missing)}
+                    class={`${uiHeight(28)} flex-row items-center justify-center gap-1.5 rounded-full bg-secondary px-3 ${PRESS} ${FOCUS_RING} hover:bg-secondary/80`}
+                  >
+                    <Icon name="copy" size={13} tone="muted-foreground" />
+                    <Text class={`${uiType("sm")} text-secondary-foreground`}>{tr("Copy install command", "复制安装命令")}</Text>
+                  </BaseButton>
+                </View>
+              </If>
+            </View>
           </View>
           <Rule />
           <View class="gap-3 px-5 py-4">

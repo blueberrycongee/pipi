@@ -3,6 +3,7 @@ import type { JSX } from "nsh";
 import { AlertDialog, Button as BaseButton, Popover, Tab, Tabs } from "nsh/base";
 import type { AcpDistribution, AgentHarnessStatus, RuntimeMode } from "../agents/types";
 import manifest from "../nsh.json";
+import { editorPreferenceChoices, openLabel, type EditorChoice } from "../lib/editors";
 import { basename, compactPath, money, relativeTime, tildePath } from "../lib/format";
 import { activeLanguage, formatAgentMeta, getLangMeta, queueModeLabel, runtimeModeText, SUPPORTED_LANGUAGES, tr, tf, tp } from "../lib/i18n";
 import {
@@ -102,6 +103,7 @@ import {
 } from "../store/app";
 import { backend } from "../store/backend";
 import { chooseDocsFolder, notesDir, resetDocsFolder, revealDocsFolder } from "../store/docs";
+import { installedEditors, refreshEditors } from "../store/editors";
 import { appUpdate, checkForAppUpdate } from "../store/update";
 import {
   agentSendScope,
@@ -113,6 +115,7 @@ import {
   autoArchiveDays,
   autoRetryChoice,
   docsFolder,
+  externalEditor,
   type Language,
   language,
   FONT_SIZES,
@@ -143,6 +146,7 @@ import {
   setWorktreeIsolationDefault,
   storedAgentOverrides,
   worktreeIsolationDefault,
+  setExternalEditor,
 } from "../store/prefs";
 import { AgentLogo } from "../ui/AgentLogo";
 import { Button, Chip, IconButton, Kbd } from "../ui/Button";
@@ -153,6 +157,7 @@ import { FOCUS_RING, POPUP, PRESS } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { readingType, codeType, uiHeight, uiIconSize, uiMinHeight, uiType } from "../ui/typography";
 import { Automations } from "./Automations";
+import { EditorGlyph } from "./EditorOpen";
 import { CroppedWallpaperSurface, openWallpaperAdjust } from "./Wallpaper";
 
 const SECTIONS: { id: SettingsSection; label: () => string; icon: IconName }[] = [
@@ -282,7 +287,15 @@ function ProviderRow(props: { provider: ProviderInfo; agentName: string; live: b
               autoFocus
               class="min-w-0 flex-1"
             />
-            <Button label={saving() ? tr("Saving…", "保存中…") : tr("Save", "保存")} variant="primary" size="lg" disabled={!key().trim() || saving()} onPress={() => void save()} />
+            <Button
+              testID="provider-key-save"
+              label={saving() ? tr("Saving…", "保存中…") : tr("Save", "保存")}
+              stableLabels={[tr("Save", "保存"), tr("Saving…", "保存中…")]}
+              variant="primary"
+              size="lg"
+              disabled={!key().trim() || saving()}
+              onPress={() => void save()}
+            />
             <Button label={tr("Cancel", "取消")} variant="ghost" size="lg" onPress={() => (key.set(""), props.onEdit(false))} />
           </View>
           <View class="flex-row items-center gap-3">
@@ -545,7 +558,9 @@ function AgentHarnessRow(props: { agent: AgentHarnessStatus; editing: boolean; o
                     class="min-w-0 flex-1"
                   />
                   <Button
+                    testID="agent-api-key-save"
                     label={savingKey() ? tr("Saving…", "保存中…") : tr("Save Key", "保存密钥")}
+                    stableLabels={[tr("Save Key", "保存密钥"), tr("Saving…", "保存中…")]}
                     size="lg"
                     variant={apiKeyInput().trim() ? "primary" : "secondary"}
                     disabled={!apiKeyInput().trim() || savingKey()}
@@ -947,7 +962,9 @@ function SessionsPage() {
           }
         >
           <Button
-            label={cliInstalled() ? tr("Installed", "已安装") : tr("Install", "安装")}
+            testID="cli-install"
+            label={cliInstalling() ? tr("Installing…", "安装中…") : cliInstalled() ? tr("Installed", "已安装") : tr("Install", "安装")}
+            stableLabels={[tr("Install", "安装"), tr("Installing…", "安装中…"), tr("Installed", "已安装")]}
             variant="secondary"
             size="sm"
             disabled={cliInstalling() || !!cliInstalled()}
@@ -959,7 +976,15 @@ function SessionsPage() {
           title={tr("Use in other apps", "在其他应用里使用")}
           description={tr("Copy the MCP config for agents not started by pipi.", "复制一段 MCP 配置，给不是 pipi 启动的智能体用。")}
         >
-          <Button label={mcpCopied() ? tr("Copied", "已复制") : tr("Copy config", "复制配置")} variant="secondary" size="sm" icon="copy" onPress={copyMcp} />
+          <Button
+            testID="mcp-copy-config"
+            label={mcpCopied() ? tr("Copied", "已复制") : tr("Copy config", "复制配置")}
+            stableLabels={[tr("Copy config", "复制配置"), tr("Copied", "已复制")]}
+            variant="secondary"
+            size="sm"
+            icon="copy"
+            onPress={copyMcp}
+          />
         </SettingRow>
       </SettingGroup>
     </Page>
@@ -1040,6 +1065,76 @@ function LanguageSelect() {
       <Scroll class="max-h-80" testID="settings-language-menu">
         {row("system", () => tr("System", "跟随系统"), () => tf("Auto · {lang}", "自动 · {lang}", { lang: getLangMeta(activeLanguage()).nativeName }))}
         {SUPPORTED_LANGUAGES.map((item) => row(item.id, () => item.nativeName))}
+      </Scroll>
+    </Popover>
+  );
+}
+
+/** Where files open outside the app: follow the file, or one editor for all of them. */
+function ExternalEditorSelect() {
+  const open = signal(false);
+  const choices = () => editorPreferenceChoices(installedEditors());
+  // A stored editor that is gone reads as automatic, which is how it behaves.
+  const current = () => choices().find((choice) => choice.id === externalEditor());
+  const label = (choice: EditorChoice) => (choice.builtin === "pipi" ? openLabel(choice) : choice.name);
+  const row = (id: string | undefined, text: () => string, glyph: () => JSX.Element, detail?: () => string) => {
+    const selected = () => current()?.id === id;
+    return (
+      <BaseButton
+        testID={`settings-editor-${id ?? "auto"}`}
+        role="radio"
+        selected={selected()}
+        onPress={() => {
+          setExternalEditor(id);
+          open.set(false);
+        }}
+        class={`${uiMinHeight(34)} flex-row items-center gap-2 rounded-md corner-squircle px-2 py-1 ${PRESS} hover:bg-accent focus:bg-accent active:bg-accent`}
+      >
+        {glyph()}
+        <View class="min-w-0 flex-1 flex-row items-baseline gap-2">
+          <Text class={`shrink truncate ${uiType("base")} ${selected() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{text()}</Text>
+          {detail ? <Text class={`min-w-0 flex-1 truncate ${uiType("xs")} text-subtle`}>{detail()}</Text> : null}
+        </View>
+        <View class="w-4 shrink-0 items-center">{selected() ? <Icon name="check" size={14} tone="brand-text" /> : null}</View>
+      </BaseButton>
+    );
+  };
+  return (
+    <Popover
+      open={open()}
+      onOpenChange={(event) => {
+        if (event.open) void refreshEditors();
+        open.set(event.open);
+      }}
+      placement="bottom"
+      align="end"
+      offset={6}
+      margin={12}
+      popupClass={`w-64 p-1 ${POPUP}`}
+      popupStyle={popupStyle("bottom", "end")}
+      popupStartingStyle={popupHiddenStyle("bottom", "end")}
+      popupEndingStyle={popupLeavingStyle("bottom", "end")}
+      trigger={
+        <BaseButton
+          testID="settings-editor-trigger"
+          class={`${uiHeight(30)} max-w-64 flex-row items-center gap-1.5 rounded-md corner-squircle border-[0.5px] border-hairline bg-input px-2.5 ${PRESS} ${FOCUS_RING} hover:border-hairline-hover`}
+        >
+          <If when={current()}>{(choice) => <EditorGlyph choice={choice()} />}</If>
+          <Text class={`shrink truncate ${uiType("sm")} text-foreground`}>{current() ? label(current()!) : tr("Automatic", "自动")}</Text>
+          <Icon name="chevronDown" size={12} tone="muted-foreground" />
+        </BaseButton>
+      }
+    >
+      <Scroll class="max-h-80" testID="settings-editor-menu">
+        {row(
+          undefined,
+          () => tr("Automatic", "自动"),
+          () => <View class="size-4 shrink-0 items-center justify-center"><Icon name="sparkle" size={14} tone="muted-foreground" /></View>,
+          () => tr("Best editor for each file", "按文件类型选择"),
+        )}
+        <Each of={choices()} key={(choice) => choice.id}>
+          {(choice) => row(choice().id, () => label(choice()), () => <EditorGlyph choice={choice()} />)}
+        </Each>
       </Scroll>
     </Popover>
   );
@@ -1203,14 +1298,18 @@ function General() {
                   </BaseButton>
                   <If when={DYNAMIC_WALLPAPER_ENABLED && isPausableWallpaper(wp(), wallpaperEffect())}>
                     <Button
+                      testID="wallpaper-pause-toggle"
                       label={wallpaperPaused() ? tr("Resume", "继续") : tr("Pause", "暂停")}
+                      stableLabels={[tr("Pause", "暂停"), tr("Resume", "继续")]}
                       size="sm"
                       onPress={toggleWallpaperPaused}
                     />
                   </If>
                   <If when={DYNAMIC_WALLPAPER_ENABLED && wp().kind === "video"}>
                     <Button
+                      testID="wallpaper-mute-toggle"
                       label={wallpaperMuted() ? tr("Unmute", "开启声音") : tr("Mute", "静音")}
+                      stableLabels={[tr("Mute", "静音"), tr("Unmute", "开启声音")]}
                       size="sm"
                       onPress={toggleWallpaperMuted}
                     />
@@ -1448,6 +1547,13 @@ function General() {
             </If>
           </View>
         </SettingRow>
+        <Rule />
+        <SettingRow
+          title={tr("External editor", "外部编辑器")}
+          description={tr("Where files and documents open from their cards.", "文件与文档卡片上的打开按钮使用的应用。")}
+        >
+          <ExternalEditorSelect />
+        </SettingRow>
       </SettingGroup>
       <SettingGroup title="pipi">
         <View class="gap-3 px-3 py-3">
@@ -1586,7 +1692,9 @@ function ArchivePage() {
       action={
         allItems().length > 0 || deletingAll() ? (
           <Button
+            testID="archive-delete-all"
             label={deletingAll() ? tr("Deleting…", "正在删除…") : tr("Delete All Archived", "删除全部归档")}
+            stableLabels={[tr("Delete All Archived", "删除全部归档"), tr("Deleting…", "正在删除…")]}
             icon="trash"
             variant="danger"
             disabled={deletingAll()}

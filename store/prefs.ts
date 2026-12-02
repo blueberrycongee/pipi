@@ -109,6 +109,8 @@ interface Prefs {
   collapsedGroups: string[];
   /** Custom folder for Markdown documents; when unset, `<dataDir>/docs` is used. */
   docsFolder?: string;
+  /** What files open with outside the app: an editor's id, `"system"` or `"pipi"`; unset follows the file. */
+  externalEditor?: string;
   /** Saved sessions tucked into Archived (never deleted on disk), keyed by session `.jsonl` path. */
   archivedSessions: Record<string, ArchivedSessionMeta>;
   /** Days without activity before an inactive conversation is archived automatically; `0` turns it off. */
@@ -462,6 +464,7 @@ export async function loadPrefs() {
         docRanks: normalizeRanks(parsed.docRanks),
         collapsedGroups,
         docsFolder: typeof parsed.docsFolder === "string" && parsed.docsFolder.trim() ? parsed.docsFolder.trim().replace(/\/+$/, "") : undefined,
+        externalEditor: normalizeExternalEditor(parsed.externalEditor),
         archivedSessions: normalizeArchivedSessions(parsed.archivedSessions),
         openTabs: normalizeOpenTabs(parsed.openTabs),
         language: isLanguage(parsed.language) ? parsed.language : "system",
@@ -573,6 +576,19 @@ export function setDocsFolderPref(folder: string | undefined) {
   const trimmed = folder?.trim().replace(/\/+$/, "") || undefined;
   if (prefs().docsFolder === trimmed) return;
   change({ docsFolder: trimmed });
+}
+
+/** A stored editor preference as it stands: an id, or nothing. */
+export function normalizeExternalEditor(value: unknown): string | undefined {
+  return typeof value === "string" && /^[a-z0-9][a-z0-9-]{0,40}$/.test(value) ? value : undefined;
+}
+
+export const externalEditor = computed(() => prefs().externalEditor);
+
+export function setExternalEditor(id: string | undefined) {
+  const next = normalizeExternalEditor(id);
+  if (prefs().externalEditor === next) return;
+  change({ externalEditor: next });
 }
 
 function sameOpenTabs(a: readonly StoredOpenTab[], b: readonly StoredOpenTab[]): boolean {

@@ -3,64 +3,102 @@
   <h1>pipi</h1>
   <p><strong>A native desktop control surface for coding agents</strong></p>
   <p>
-    <strong>English</strong> · <a href="README.md">中文</a> · <a href="https://github.com/blueberrycongee/pipi/releases">Releases</a>
+    <a href="README.md">简体中文</a> ·
+    <strong>English</strong> ·
+    <a href="README.zh-TW.md">繁體中文</a> ·
+    <a href="README.ja.md">日本語</a> ·
+    <a href="README.ko.md">한국어</a> ·
+    <a href="README.fr.md">Français</a> ·
+    <a href="README.de.md">Deutsch</a> ·
+    <a href="README.es.md">Español</a> ·
+    <a href="https://github.com/blueberrycongee/pipi/releases">Releases</a>
   </p>
 </div>
 
-<img alt="A new pipi session over a custom wallpaper" src="assets/promo/wallpaper.png">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/promo/chat-dark.png">
+  <img alt="The main pipi window: a finished rate-limiter repair session, with recent sessions across coding agents in the sidebar" src="assets/promo/chat.png">
+</picture>
 
-pipi is a cross-platform native desktop app (no Electron) that gathers the coding agents already installed on your machine into one window. Sign-ins, subscriptions, API keys, and session history all carry over. If an agent runs in your terminal, pipi can drive it.
+pipi is a cross-platform native desktop app written with [nsh](https://nsh.dev) — no Electron. It gathers the coding agents already installed on your machine into one window. Extensions, sign-ins, subscriptions, API keys, and session history all carry over; if an agent works in your terminal, pipi is built to pick it up from there.
 
-> Note: pipi is still in its early days and may not be very stable — it's a toy project the author built to try out the [nsh](https://nsh.dev) framework.
+> pipi is still early. It began as the author's way of learning nsh properly; the goal now is a real desktop app, but rough edges and instability remain.
 
-## Highlights
+## One window, every agent
 
-- A personal agent, **Pip**, pinned in the sidebar — iMessage-style bubbles, answers it can edit itself (version history kept), any engine and model you pick
-- Built-in support for **18 coding agents**, plus any ACP-compatible command
-- Parallel sessions: switching conversations never interrupts a running task
-- Delegate sub-tasks by role to any installed agent to work in parallel
-- Markdown documents are first-class: inline rewrites from the DocOrb, one-click undo, @-mention into sessions
-- Command palette (`⌘K` / `Ctrl+K`), slash commands, image paste, session archiving, usage stats, custom wallpapers
-- pipi the mascot is cute, with 7 cat and 7 dog coats in Settings
+pipi discovers the agents already on your machine. **Nineteen harnesses** are built in, and any ACP-compatible command can be added — the full list is below.
 
-## Pip, your personal agent
+- **Parallel work stays parallel.** Switching sessions never cuts off a run; background progress, pending approvals, and unread answers are visible in the sidebar.
+- **Send one task to several agents.** `⌘⇧O` starts the same task in separate sessions, each with its own agent, so you can compare the answers side by side.
+- **Hand off without copy-paste.** A conversation can carry a carefully budgeted slice of context into another agent, and larger jobs can be delegated into parallel child sessions.
+- **Boundaries stay intact.** A child session never exceeds its parent's permission mode; when isolation matters, parallel sessions can each work in their own Git worktree branch.
 
-Pinned atop the sidebar lives Pip — a personal agent running on whichever engine and model you choose (Pi, Claude Code, Codex — your call, thinking level included). It talks in iMessage-style bubbles: an answer lands as a cluster, a bad one quietly edits itself with every version kept, and when a job gets big it delegates sub-tasks to the other agents on your machine — live status chips you can click through to supervise.
+## Pip, and more Super Agents
+
+Pip is the default Super Agent, pinned at the top of the sidebar. It is not a new assistant every time you start a task, but a steady colleague: `PERSONA.md` says who it is (and is yours to edit), while `MEMORY.md` is the notebook it keeps across conversations.
+
+You can create more Super Agents. Each one gets its own folder, name, avatar, and coat, plus its own engine, model, thinking level, and model configuration. Pip the little ghost has **14 cat and dog coats** in all: seven cats and seven dogs.
+
+The conversation feels like iMessage: answers arrive in a natural rhythm of bubbles, and a weaker answer can be revised in place with every version kept. Long or structured results do not have to be squeezed into chat — `present_files` can place Markdown reports, images, video, audio, PDFs, and other deliverables directly in the conversation, and `.md` files open as native pipi document tabs.
+
+When coding work appears, a Super Agent can hand the right part to the right agent. Live session cards report progress, and one click takes you in to supervise.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/promo/pip-dark.png">
-  <img alt="A Pip conversation: iMessage-style bubbles, an edited marker, an inline chart, and two delegated-session chips" src="assets/promo/pip.png">
+  <img alt="A Pip conversation: iMessage-style bubbles, an edited marker, an inline chart, and two delegated-session cards" src="assets/promo/pip.png">
 </picture>
 
+## “Keep an eye on this”
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/promo/chat-dark.png">
-  <img alt="A completed debugging session in pipi, with recent sessions across multiple coding agents in the sidebar" src="assets/promo/chat.png">
-</picture>
+Say it in any chat: “Keep an eye on this page and tell me when the price drops.” A Super Agent can turn that sentence into an automation. If you prefer the manual control panel, **Settings → Automations** is where you create, pause, test, edit, and delete them yourself.
+
+There are seven kinds of event sources:
+
+- `http`: pages, JSON APIs, RSS/Atom feeds, prices, or releases
+- `fs`: file and folder changes
+- Standard Webhooks: signed local endpoints other services can post to
+- `pipi emit`: a topic bus for scripts and outside tools
+- `command`: run a script on a timer and fire on changed output, non-empty output, or a non-zero exit
+- `schedule`: a cron expression, or one exact time
+- `session`: another session finishing, failing, or waiting for approval
+
+Polling, extraction, filtering, deduplication, debounce, cooldowns, and rate limits all happen before an agent is woken, so **watching itself costs zero tokens**. Only a real event enters the session, together with your instructions. `once` means “tell me when it happens, then stop”; `<pipi-noop/>` means a check that found nothing worth interrupting you for stays quiet.
+
+## Documents, split view, and the everyday feel
+
+- **Markdown documents are first-class.** They are real files in a transparent, configurable local folder. Mention one with `@` in a session, or send it explicitly from the document. When an agent or another editor changes the file, the open document takes that change in first — nothing you have not read is silently written over.
+- **DocOrb stays beside the document.** Select a passage or ask directly, and it can replace, insert, or rewrite in place using its own engine, model, thinking level, and permission mode. Changes are highlighted, undo is one click, and the full chat is there when the job outgrows the margin.
+- **Split view is direct manipulation.** Drag a tab or a sidebar session into the left or right drop zone, and a Super Agent, a coding session, and a Markdown document can sit side by side. Drag the divider to resize; swap sides when you need to.
+- **The interface speaks eight languages.** First launch asks which one you want: English, 简体中文, 繁體中文, 日本語, 한국어, Français, Deutsch, or Español. Later you can follow the system or choose one yourself in Settings.
+- **The details are there too.** Command palette (`⌘K` / `Ctrl+K`), slash commands, image paste, session archiving, usage statistics reported by each engine rather than estimated, adjustable type sizes, and wallpapers ranging from still images to video, Wallpaper Engine `project.json` files, and a live shader.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/promo/settings-dark.png">
-  <img alt="pipi Settings: appearance, wallpaper, and the 14 cat and dog coats" src="assets/promo/settings.png">
+  <img alt="pipi Settings: appearance, language, wallpaper, and the 14 cat and dog coats" src="assets/promo/settings.png">
 </picture>
 
 ## Download
 
-Grab the latest build from [GitHub Releases](https://github.com/blueberrycongee/pipi/releases):
+Get the latest build from [GitHub Releases](https://github.com/blueberrycongee/pipi/releases):
 
 | Platform | Package | Requirements |
 | --- | --- | --- |
 | **macOS** (Apple Silicon) | `pipi-*-mac-arm64.dmg` | macOS 14+, signed and notarized |
-| **Windows** (x64) | `pipi-*-windows-x64*.zip` / `setup.exe` | Windows 10 (1809)+; SmartScreen may ask for confirmation |
+| **Windows** (x64) | `pipi-*-windows-x64*.zip` / `setup.exe` | Windows 10 (1809)+; the build is unsigned, so SmartScreen may ask for confirmation |
 | **Linux** (x64) | `pipi-*-linux-x64.tar.gz` | GTK 4.14+ (Ubuntu 24.04 or newer) |
 
-> Install at least one supported coding agent and sign in first (or add API keys in **Settings**); some agents require Node.js 22+.
+> pipi is a desktop app. Install at least one supported coding agent and sign in first (or add API keys in **Settings**); each agent's own runtime requirements still follow its official documentation. For JavaScript CLIs, pipi carries a private Node 22 LTS runtime as the last-resort host — never ahead of your own Node or the agent itself.
 
 ## Supported Agents
 
-pipi automatically discovers agents installed on your machine:
+**Built in (19):**
 
-Pi · Claude Code · Codex · Devin · Cursor · OpenCode · Gemini CLI · GitHub Copilot · Kimi Code · Qwen Code · DeepSeek Harness · Grok · Goose · Antigravity · Hermes · Kiro · Factory Droid · Amp · any ACP-compatible agent
+Pi · Claude Code · Codex · Devin · Cursor · OpenCode · Gemini CLI · GitHub Copilot · Grok · Goose · Kimi Code · Qwen Code · Qoder CLI · DeepSeek Harness · Antigravity · Hermes · Kiro · Factory Droid · Amp
+
+**Custom:** any ACP-compatible command (a local binary, `npx`, or `uvx`).
 
 ## Feedback
 
-Bugs and ideas welcome via [Issues](https://github.com/blueberrycongee/pipi/issues). Developers: see [AGENTS.md](AGENTS.md) and [DESIGN.md](DESIGN.md).
+Bugs and ideas are welcome via [Issues](https://github.com/blueberrycongee/pipi/issues). Developers: see [AGENTS.md](AGENTS.md) and [DESIGN.md](DESIGN.md).
+
+pipi is powered by nsh, and stands on the shoulders of these agent CLIs and the ACP ecosystem.

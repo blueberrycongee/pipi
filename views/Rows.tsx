@@ -1694,10 +1694,14 @@ function TurnHeaderView(props: { row: TurnHeaderRow }) {
           text={() => describeTurn(props.row, activeLanguage())}
           class={`shrink-0 ${uiType("base")} ${props.row.running ? "font-medium text-foreground/85" : "text-subtle"}`}
         />
-        <If when={elapsed() !== undefined && (elapsed() ?? 0) >= 1000}>
-          <Text class={`shrink-0 font-mono ${uiType("xs")} tabular-nums text-subtle`}>{runningFor(elapsed() ?? 0)}</Text>
+        <If when={props.row.running}>
+          <View testID="turn-timer" class="h-5 w-12 shrink-0 items-end justify-center">
+            <Text class={`font-mono ${uiType("xs")} tabular-nums text-subtle`}>
+              {elapsed() !== undefined && (elapsed() ?? 0) >= 1000 ? runningFor(elapsed() ?? 0) : ""}
+            </Text>
+          </View>
         </If>
-        <Presence show={Boolean(preview())} scaleFrom={0.97} class="min-w-0 shrink flex-row items-center gap-1.5">
+        <Presence testID="turn-preview" show={Boolean(preview())} scaleFrom={0.97} class="min-w-0 shrink flex-row items-center gap-1.5">
           <If when={!props.row.running}>
             <Text class={`shrink-0 ${uiType("sm")} text-subtle`}>·</Text>
           </If>

@@ -22,6 +22,8 @@
 // "kind": "video"|"shader", "preset": "jelly" }`) lays a wallpaper:
 // the repository's own picture, or any image on disk — a wallpaper is a file, and a test cannot name one here.
 // `harness.pickedImage` / `harness.pickedFolder` / `harness.pickedFile` answer the app's file pickers, for wallpaper and document flows.
+// `harness.editors` (JSON `[{ id, name, kind, icon? }]`) are the editors the machine "has"; every file opened outside the
+// app is then left in storage at `harness.opened` (JSON `[{ editor, path }]`, `"system"` for the system's handler).
 // `harness.dataDir` names the app's data folder (notes are files in its `docs/`): a real one, for the tests that save.
 // `harness.files` (JSON `{path: content}`) puts real files on disk before boot: documents and notes a test names.
 // `harness.trace` (`"<ms>:<duration>"`) records the transcript's motion once a display frame from that long
@@ -42,8 +44,11 @@ import { closeTab, openTabs, selectTab, tabId } from "./store/tabs";
 import { startSplitDrag, workspaceBounds } from "./store/split";
 import { beginMeasuredPipReply } from "./views/PipMessageLayers";
 import { resizeBurstActive } from "./lib/resize";
+import { transcriptMaskMetrics } from "./lib/scroll-mask";
 import { Shell } from "./views/Shell";
-import { chatSurfaceParking, transcriptMaskMetrics } from "./views/Chat";
+import { chatSurfaceParking } from "./views/Chat";
+import { personaCapsuleGlassProbe } from "./views/PersonaHeader";
+import { tabBarGlassProbe } from "./views/TabBar";
 import { clearPipReply, pipMessageMenu } from "./store/pip-interactions";
 import { enableMotionTrace, recordMotion } from "./ui/motion-trace";
 import { setSmsThrowMeasureDelayForHarness, smsThrowTelemetry } from "./ui/pip-throw";
@@ -152,6 +157,8 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
       pickedFolder: (await Storage.getItem("harness.pickedFolder")) ?? "/Users/pip/code/new-app",
       pickedImage: (await Storage.getItem("harness.pickedImage")) ?? undefined,
       pickedFile: (await Storage.getItem("harness.pickedFile")) ?? undefined,
+      editors: JSON.parse((await Storage.getItem("harness.editors")) ?? "null") ?? undefined,
+      onOpened: (opens) => void Storage.setItem("harness.opened", JSON.stringify(opens)),
       pickedSaveFile: (await Storage.getItem("harness.pickedSaveFile")) ?? undefined,
       dataDir: (await Storage.getItem("harness.dataDir")) ?? undefined,
       pace: Number((await Storage.getItem("harness.pace")) ?? (scenario === "slow" ? 400 : scenario === "stream" || scenario === "multi-slow" ? 150 : 0)),
@@ -165,6 +172,7 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
       dies,
       starts: startsAllowed ? Number(startsAllowed) : undefined,
       availableAgentIds: JSON.parse((await Storage.getItem("harness.agents")) ?? "null") ?? undefined,
+      probeDelay: Number((await Storage.getItem("harness.probeDelay")) ?? 0) || undefined,
       catalogs: JSON.parse((await Storage.getItem("harness.catalogs")) ?? "null") ?? undefined,
       prewarmCatalogs: JSON.parse((await Storage.getItem("harness.prewarmCatalogs")) ?? "null") ?? undefined,
       update: JSON.parse((await Storage.getItem("harness.update")) ?? "null") ?? undefined,
@@ -187,6 +195,10 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
     setInterval(() => {
       void Storage.setItem("harness.surfaceParking", JSON.stringify(Object.fromEntries(chatSurfaceParking)));
       void Storage.setItem("harness.resizeBurst", resizeBurstActive() ? "1" : "");
+      void Storage.setItem(
+        "harness.topGlass",
+        JSON.stringify({ tabbar: { ...tabBarGlassProbe }, personaCapsule: { ...personaCapsuleGlassProbe } }),
+      );
       void Storage.setItem("harness.transcriptMaskBuilds", String(transcriptMaskMetrics.builds));
     }, 20);
   }

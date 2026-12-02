@@ -90,6 +90,18 @@ export interface SplitDragState {
   hoverSide: SplitSide | null;
 }
 
+/** Live session facts the split pane learns only after its controller attaches (a fresh chat's file and daemon id included). */
+export interface SplitLiveSessionReader {
+  /** The split controller key this reader belongs to (`file` when present, otherwise `ref`). */
+  key: string;
+  file: () => string | undefined;
+  daemonId: () => string | undefined;
+  cwd: () => string;
+  agentId: () => string;
+  title: () => string;
+  isPersona: () => boolean;
+}
+
 export const SPLIT_RATIO_MIN = 0.28;
 export const SPLIT_RATIO_MAX = 0.72;
 export const SPLIT_RATIO_DEFAULT = 0.5;
@@ -101,6 +113,7 @@ const split = signal<SplitPaneState | null>(null);
 const focused = signal<FocusedPane>("primary");
 const drag = signal<SplitDragState | null>(null);
 const bounds = signal<WorkspaceBounds | null>(null);
+const liveSession = signal<SplitLiveSessionReader | undefined>(undefined);
 let splitDraftSeq = 0;
 let measureWorkspaceFn: (() => Promise<WorkspaceBounds | null>) | undefined;
 let onDragEndHook: (() => void) | undefined;
@@ -113,6 +126,12 @@ export const splitTarget = computed<SplitTarget | null>(() => split()?.target ??
 export const focusedPane = () => focused();
 export const splitDrag = () => drag();
 export const workspaceBounds = () => bounds();
+export const splitLiveSession = () => liveSession();
+
+/** Publishes the live session reader owned by the mounted split pane; the top strip reads but never owns it. */
+export function setSplitLiveSession(reader: SplitLiveSessionReader | undefined) {
+  if (untracked(liveSession) !== reader) liveSession.set(reader);
+}
 
 export function splitTargetKey(target: SplitTarget): string {
   return target.kind === "doc" ? `doc:${target.path}` : `chat:${target.file || target.ref}`;
@@ -396,5 +415,6 @@ onStoreTeardown(() => {
   focused.set("primary");
   drag.set(null);
   bounds.set(null);
+  liveSession.set(undefined);
   onDragEndHook = undefined;
 });

@@ -339,11 +339,13 @@ export function UpdateCard() {
               <View style={[{ transformOrigin: "center bottom" }, bump.style]}>
                 <If when={action()}>
                   <Button
+                    testID="update-card-action"
                     label={action()!.label}
                     icon={action()!.icon}
                     disabled={action()!.disabled}
                     variant="primary"
                     size="sm"
+                    class="w-28"
                     onPress={() => action()?.run?.()}
                   />
                 </If>

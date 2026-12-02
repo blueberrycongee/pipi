@@ -216,6 +216,39 @@ multi-agent orchestration, and settings.
   after a successful edit add no confirmation bubble. Verify with `node --test
   sidecar/message-edits.test.mjs sidecar/pipi-daemon.test.mjs` and `nsh test
   PipChat.test.tsx` / `nsh test pi/pi.test.ts`.
+- A file card opens where the person works (`sidecar/editors.mjs`,
+  `lib/editors.ts`, `store/editors.ts`, `views/EditorOpen.tsx`): the split
+  button on a message's file card (`InlineFileCard` in `views/Media.tsx`) and
+  at the right of a document's foot (`DocFoot`) is the editor's icon — a press
+  opens the file there — and a chevron listing what this machine has; a row
+  picked opens at once and is the preference from then on (`externalEditor`
+  in prefs, the same value as Settings → General → External editor), every
+  button following. The card's body keeps its own press (a `.md` still reads
+  in pipi's page). The helper finds editors without starting one and with no
+  system prompt: on macOS the `.app`s in `/Applications`, `~/Applications`
+  and JetBrains Toolbox by `Info.plist` (XML or binary) plus the CLIs on
+  `PATH`; on Windows the install roots (`%LOCALAPPDATA%\Programs`,
+  `%ProgramFiles%`, Scoop, JetBrains) and `PATH`, a real `.exe` before a
+  `.cmd` shim (a shim alone runs through `cmd.exe /d /s /c`, hidden); on
+  Linux `.desktop` entries (system, user, Flatpak, Snap — field codes
+  stripped, `Exec` as argv) then `PATH`. The table is `EDITORS`; an editor
+  not in it is not offered. Launches are argv, never a shell string
+  (`launchPlan`): `open -a <app> -- <file>`, a detached hidden `spawn`, or
+  the entry's own argv; a file inside an Obsidian vault (`obsidian.json`)
+  goes by `obsidian://open?path=`. Icons are exported once to
+  `<dataDir>/cache/editor-icons/<id>.png` (`sips` from the `.icns`, one
+  hidden PowerShell `ExtractAssociatedIcon` batch under a timeout, or the
+  theme's PNG) and reused while no older than their source; without one the
+  button draws a built-in glyph in the same fixed `size-4` box, so nothing
+  moves when an icon lands or changes. The app probes once at boot, off the
+  first paint (`warmEditors`), and again only when a menu opens on a list
+  older than a minute; until a list lands — or for what no editor reads (a
+  PDF) — the button is the system's handler. Every function that decides
+  takes `platform`/`env`/`home`/`fs`, so all three systems are tested on any
+  one: `node --test sidecar/editors.test.mjs`, `nsh test lib/editors.test.ts`;
+  the button itself in `Media.test.tsx` and `Docs.test.tsx`
+  (`harness.editors` seeds the list, `harness.opened` records what was
+  opened where).
 - Usage is what each engine reports, never an estimate.
   `sidecar/agent-usage.mjs` reads every engine's own figures (Claude
   Code's `result.modelUsage` and Codex's `turn.completed.usage` are the
@@ -513,7 +546,8 @@ that is taken, set `PORT`.
   `prefs.ts`, `tabs.ts` (the strip: Obsidian-style tab navigation,
   doc⇄chat), `docs.ts` (open Markdown documents, their files kept
   in step with the disk, and the notes listed in 最近), `update.ts` (the app's own update checks and the card's state),
-  `triggers.ts` (the daemon's automations and recent events, as Settings shows them)
+  `triggers.ts` (the daemon's automations and recent events, as Settings shows them),
+  `editors.ts` (the editors found on this machine and opening a file in one)
 - `views/` — screens; `ui/` — the component kit; `mascot/` — Pip
 - `sidecar/` — Node helpers run as children: `probe-agents.mjs` (PATH
   discovery), `launch-pi.mjs`, `external-agent.mjs` (the universal
@@ -521,7 +555,8 @@ that is taken, set `PORT`.
   shape), `pipi-daemon.mjs` (the session daemon), `daemon-client.mjs`
   (discovers/starts it), `daemon-link.mjs` (the app's stdio relay),
   `pipi-cli.mjs` (the `pipi` command), `triggers.mjs` (the trigger engine:
-  sources, guards, the event ledger), `worktree.mjs`,
+  sources, guards, the event ledger), `editors.mjs` (the machine's
+  editors: detection, icons, launch), `worktree.mjs`,
   `env-paths.mjs`, `list-sessions.mjs` (Pi session `.jsonl` files under
   `<agent-dir>/sessions/`, documented format), `usage-stats.mjs`,
   `session-index.mjs` (their shared per-file parse, disk-cached),
