@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -290,4 +291,122 @@ test("Windows PATH extras scan nvm/fnm/volta/scoop/mise/npm/Git only when presen
   assert.ok(!has(String.raw`C:\Users\Jane\.bun\bin`), "absent directories are not added");
   assert.equal(new Set(dirs.map((dir) => dir.toLowerCase())).size, dirs.length);
   assert.ok(dirs.findIndex((dir) => dir.toLowerCase().endsWith(String.raw`\nvm\v22.20.0`)) < dirs.findIndex((dir) => dir === String.raw`C:\Program Files\nodejs`));
+});
+
+// ── The login PATH: read once by the session owner, handed to its helpers ────
+
+const ENV_PATHS_URL = new URL("./env-paths.mjs", import.meta.url).href;
+
+/** A stand-in login shell: counts its runs and prints the PATH a file holds. */
+function fakeLoginShell(t, { sleep = 0 } = {}) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pipi-login-path-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const home = path.join(root, "home");
+  fs.mkdirSync(home);
+  const shell = path.join(root, "fake-shell");
+  const log = path.join(root, "runs.log");
+  const pathFile = path.join(root, "login-path");
+  fs.writeFileSync(log, "");
+  fs.writeFileSync(
+    shell,
+    `#!/bin/sh\necho run >> "${log}"\n${sleep ? `sleep ${sleep}\n` : ""}echo __PIPI_LOGIN_PATH_BEGIN__\ncat "${pathFile}"\necho __PIPI_LOGIN_PATH_END__\n`,
+    { mode: 0o755 },
+  );
+  const bin = (name, file = "tool") => {
+    const dir = path.join(root, name);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, file), "#!/bin/sh\n", { mode: 0o755 });
+    return dir;
+  };
+  return {
+    root,
+    home,
+    bin,
+    setPath: (...dirs) => fs.writeFileSync(pathFile, `${dirs.join(path.delimiter)}\n`),
+    runs: () => fs.readFileSync(log, "utf8").split("\n").filter(Boolean).length,
+    /** Runs `script` (an ES module body; `m` is env-paths) in a fresh process and returns what it prints as JSON. */
+    run(script, env = {}) {
+      const out = spawnSync(process.execPath, ["--input-type=module", "-e", `const m = await import(${JSON.stringify(ENV_PATHS_URL)});\n${script}`], {
+        encoding: "utf8",
+        env: { PATH: "/usr/bin:/bin", HOME: home, SHELL: shell, ...env },
+      });
+      assert.equal(out.status, 0, out.stderr);
+      return JSON.parse(out.stdout);
+    },
+  };
+}
+
+const posixOnly = { skip: process.platform === "win32" };
+
+test("a process handed the login PATH resolves and builds child environments without running the login shell", posixOnly, (t) => {
+  const fake = fakeLoginShell(t);
+  const handed = fake.bin("handed");
+  fake.setPath(handed);
+  const out = fake.run(
+    `const env = m.childEnv();
+     console.log(JSON.stringify({ tool: m.resolveBinary("tool"), path: env.PATH, leaked: Object.keys(env).filter((k) => k.startsWith("PIPI_")), own: Object.keys(process.env).filter((k) => k.startsWith("PIPI_")) }));`,
+    { PIPI_LOGIN_PATH: handed, PIPI_SYSTEM_PROXY: JSON.stringify({ at: Date.now(), proxy: {} }) },
+  );
+  assert.equal(out.tool, path.join(handed, "tool"));
+  assert.equal(out.path.split(path.delimiter)[0], handed);
+  assert.deepEqual(out.leaked, [], "the handoff never reaches a child's environment");
+  assert.deepEqual(out.own, []);
+  assert.equal(fake.runs(), 0);
+});
+
+test("a lookup that misses on the handed login PATH reads it here once, and finds what was added since", posixOnly, (t) => {
+  const fake = fakeLoginShell(t);
+  const handed = fake.bin("handed");
+  const added = fake.bin("added", "newtool");
+  fake.setPath(handed, added);
+  const out = fake.run(
+    `console.log(JSON.stringify({ found: m.resolveBinary("newtool"), again: m.resolveBinary("newtool"), missing: m.resolveBinary("no-such-tool-anywhere") ?? null, path: m.expandedPathEnv() }));`,
+    { PIPI_LOGIN_PATH: handed },
+  );
+  assert.equal(out.found, path.join(added, "newtool"));
+  assert.equal(out.again, out.found);
+  assert.equal(out.missing, null);
+  assert.ok(out.path.split(path.delimiter).includes(added));
+  assert.equal(fake.runs(), 1);
+});
+
+test("a process handed nothing reads the login PATH itself, once", posixOnly, (t) => {
+  const fake = fakeLoginShell(t);
+  const dir = fake.bin("own");
+  fake.setPath(dir);
+  const out = fake.run(`console.log(JSON.stringify({ tool: m.resolveBinary("tool"), again: m.resolveBinary("tool"), handoff: m.sidecarHandoffEnv() }));`);
+  assert.equal(out.tool, path.join(dir, "tool"));
+  assert.equal(out.handoff.PIPI_LOGIN_PATH, dir);
+  assert.equal(fake.runs(), 1);
+});
+
+test("freshLoginShellPath reads off the event loop, answers from memory after, and reads again when an rc file changes", posixOnly, (t) => {
+  const fake = fakeLoginShell(t, { sleep: 0.3 });
+  const first = fake.bin("first");
+  const second = fake.bin("second", "later");
+  fake.setPath(first);
+  const out = fake.run(
+    `import fs from "node:fs";
+     let ticks = 0;
+     const timer = setInterval(() => ticks++, 5);
+     await m.freshLoginShellPath();
+     clearInterval(timer);
+     const tool = m.resolveBinary("tool");
+     const started = performance.now();
+     await m.freshLoginShellPath();
+     const cached = performance.now() - started;
+     const runsCached = fs.readFileSync(process.env.RUNS, "utf8").split("\\n").filter(Boolean).length;
+     fs.writeFileSync(process.env.PATH_FILE, process.env.NEXT_PATH + "\\n");
+     fs.writeFileSync(process.env.HOME + "/.zshrc", "export PATH=later:$PATH\\n");
+     await m.freshLoginShellPath();
+     console.log(JSON.stringify({ ticks, tool, cached, runsCached, later: m.resolveBinary("later"), handoff: m.sidecarHandoffEnv().PIPI_LOGIN_PATH }));`,
+    { RUNS: path.join(fake.root, "runs.log"), PATH_FILE: path.join(fake.root, "login-path"), NEXT_PATH: [first, second].join(path.delimiter) },
+  );
+  assert.ok(out.ticks >= 10, `the event loop kept turning during the read (${out.ticks} ticks)`);
+  assert.equal(out.tool, path.join(first, "tool"));
+  assert.ok(out.cached < 50, `a read that is current answers at once (${out.cached}ms)`);
+  assert.equal(out.runsCached, 1);
+  assert.equal(out.later, path.join(second, "later"));
+  assert.equal(out.handoff, [first, second].join(path.delimiter));
+  assert.equal(fake.runs(), 2);
 });

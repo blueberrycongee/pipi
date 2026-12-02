@@ -32,7 +32,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { childEnv, pipiNodeExecutable } from "./env-paths.mjs";
+import { childEnv, freshLoginShellPath, sidecarHandoffEnv, pipiNodeExecutable } from "./env-paths.mjs";
 import { installPipiCli } from "./cli-install.mjs";
 import { normalizeLocalPathInput } from "./local-path.mjs";
 import { pipiProjectListPath, pipiWorktreeBaseCwd } from "./worktree-path.mjs";
@@ -1405,8 +1405,12 @@ async function startProcess(session) {
   if (session.starting) return session.starting;
   const startGeneration = session.stopGeneration || 0;
   const p = (async () => {
+    // The login PATH is read off the event loop and handed to the process: it
+    // would otherwise stop to read the rc files before its first command.
+    await freshLoginShellPath();
+    if (session.removed || (session.stopGeneration || 0) !== startGeneration) return false;
     const spec = launchArgs(session);
-    const env = { ...childEnv(), PIPI_SESSION_ID: session.id };
+    const env = { ...childEnv(), ...sidecarHandoffEnv(), PIPI_SESSION_ID: session.id };
     delete env.PIPI_ORCHESTRATOR_URL;
     delete env.PIPI_ORCHESTRATOR_TOKEN;
     delete env.PIPI_RUNTIME_MODE;
@@ -3937,8 +3941,9 @@ async function readSessionFile(file, page, baseCwd, persona = false) {
 
 async function worktreeDiff(wtPath) {
   const { execFile } = await import("node:child_process");
+  await freshLoginShellPath();
   return new Promise((resolve) =>
-    execFile(pipiNodeExecutable(), [path.join(__dirname, "worktree.mjs"), "diff", wtPath], { env: childEnv() }, (err, stdout) => {
+    execFile(pipiNodeExecutable(), [path.join(__dirname, "worktree.mjs"), "diff", wtPath], { env: { ...childEnv(), ...sidecarHandoffEnv() } }, (err, stdout) => {
       if (err) resolve(undefined);
       else {
         try {
@@ -3953,8 +3958,9 @@ async function worktreeDiff(wtPath) {
 
 async function runWorktreeTool(args) {
   const { execFile } = await import("node:child_process");
+  await freshLoginShellPath();
   return new Promise((resolve, reject) =>
-    execFile(pipiNodeExecutable(), [path.join(__dirname, "worktree.mjs"), ...args], { env: childEnv() }, (err, stdout, stderr) =>
+    execFile(pipiNodeExecutable(), [path.join(__dirname, "worktree.mjs"), ...args], { env: { ...childEnv(), ...sidecarHandoffEnv() } }, (err, stdout, stderr) =>
       err ? reject(new Error(stderr.trim() || err.message)) : resolve(JSON.parse(stdout)),
     ),
   );
@@ -5048,6 +5054,8 @@ setInterval(() => {
 // ── Boot ─────────────────────────────────────────────────────────────────────
 
 async function main() {
+  // Read ahead of the first session, which then waits on as little of it as is left.
+  void freshLoginShellPath();
   await fsp.mkdir(home, { recursive: true });
   await loadRegistry();
 

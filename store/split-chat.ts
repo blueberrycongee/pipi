@@ -6,7 +6,7 @@ import { composeDocMessage, plainMarkdown } from "../lib/doc-wire";
 import { basename } from "../lib/format";
 import { activeLanguage, tr, tf } from "../lib/i18n";
 import { classifyMediaKind, composeFileMessage, mimeTypeForPath, type FileAttachment } from "../lib/media";
-import type { ComposerCommand } from "../lib/slash";
+import { parseSlashLine, type ComposerCommand } from "../lib/slash";
 import { markPacersSeeded } from "../lib/stream-pacer";
 import { markVeilsSeeded } from "../lib/veil";
 import { derivePipLiveStatus, type PipLiveStatus } from "../lib/pip-status";
@@ -29,7 +29,9 @@ import { sessionTitle } from "../pi/sessions";
 import { Transcript, withoutImageNotes, withoutPreamble, type Row } from "../pi/transcript";
 import { displayRowIds } from "../pi/turns";
 import { prependHandoffToPrompt } from "../agents/handoff";
-import { markRowsSeen } from "../ui/motion";
+import { hardBreakLines, roughUserLines, USER_FOLD_LINES, USER_PREFOLD_LINES } from "../lib/user-lines";
+import { enableLiveRowEntrance, markRowsSeen } from "../ui/motion";
+import { currentSmsBubbleInnerWidth, launchSmsThrow, type SmsThrowSurface } from "../ui/pip-throw";
 import {
   activeAgent,
   activeAgentId,
@@ -72,7 +74,7 @@ import {
 } from "./app";
 import { backend, NoPickerError } from "./backend";
 import { docAt, docTabTitle, docText, flushDoc } from "./docs";
-import { rememberPersonaAgentChoice, rememberSessionChoice, sendMode, storedPersonaAgentChoice, storedSessionChoice, type AgentSessionChoice } from "./prefs";
+import { FONT_SIZES, readingSize, rememberPersonaAgentChoice, rememberSessionChoice, sendMode, storedPersonaAgentChoice, storedSessionChoice, type AgentSessionChoice } from "./prefs";
 import { isSplitOpen, type SplitTarget } from "./split";
 
 const IMAGE_WIRE_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
@@ -474,7 +476,7 @@ const activeControllers = new Set<SplitChatInternal>();
  * `daemonId` or `file`, or starting a fresh session when neither is set) and
  * loads existing history into its own `Transcript`.
  */
-export function createSplitChatController(target: Extract<SplitTarget, { kind: "chat" }>): SplitChatController {
+export function createSplitChatController(target: Extract<SplitTarget, { kind: "chat" }>, options: { throwSurface?: SmsThrowSurface } = {}): SplitChatController {
   const heldById = target.daemonId ? daemonSessionOfId(target.daemonId) : undefined;
   const heldByFile = target.file ? daemonSessionByFile(target.file) : undefined;
   const held = heldById ?? heldByFile;
@@ -903,7 +905,8 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
     if (!raw && heldDocs.length === 0 && heldFiles.length === 0 && heldImages.length === 0) return;
 
     const mine = s.gen;
-    if (textOverride === undefined) {
+    const clearOnStage = textOverride === undefined && heldDocs.length === 0;
+    if (textOverride === undefined && !clearOnStage) {
       batch(() => {
         s.draft.set("");
         s.docs.set([]);
@@ -933,8 +936,37 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
       s.title.set(label.replace(/\s+/g, " ").slice(0, 60));
     }
 
+    const throwText =
+      personaPane() && heldDocs.length === 0 && heldFiles.length === 0 && heldImages.length === 0 && raw && !raw.startsWith("!") && !parseSlashLine(raw)
+        ? raw
+        : undefined;
+    let stagedId: string | undefined;
+    batch(() => {
+      enableLiveRowEntrance();
+      if (clearOnStage) {
+        s.draft.set("");
+        s.docs.set([]);
+        s.files.set([]);
+        s.attachments.set([]);
+      }
+      stagedId = s.transcript.stageUser(visibleWire, images, untracked(s.running));
+      if (stagedId) {
+        s.stagedUser.set({ id: stagedId });
+        if (throwText && options.throwSurface) {
+          const scale = readingSize() / FONT_SIZES.reading.default;
+          const folded = hardBreakLines(throwText) > USER_FOLD_LINES || roughUserLines(throwText, currentSmsBubbleInnerWidth(options.throwSurface), scale) >= USER_PREFOLD_LINES;
+          launchSmsThrow(stagedId, throwText, { folded, surface: options.throwSurface });
+        }
+      }
+      flushNow(s);
+    });
+
     const client = await ensureClient(false);
     if (!client || s.disposed || s.gen !== mine) {
+      if (stagedId) {
+        s.transcript.dropStagedUser(stagedId);
+        flushNow(s);
+      }
       if (textOverride === undefined) {
         batch(() => {
           s.draft.set(raw);
@@ -951,9 +983,6 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
         if (mode === "steer") await client.request("steer", { message: wire, ...(images.length ? { images } : {}) });
         else await client.request("follow_up", { message: wire, ...(images.length ? { images } : {}) });
       } else {
-        const stagedId = s.transcript.stageUser(visibleWire, images);
-        if (stagedId) s.stagedUser.set({ id: stagedId });
-        flushNow(s);
         batch(() => {
           s.runStartedAt.set(Date.now());
           s.running.set(true);

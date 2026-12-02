@@ -1350,7 +1350,7 @@ test("daemon replays queue_update across detach/reattach, drains queued turns be
 
   // Detach again and let all 3 turns finish in the background: steer runs before followUp, then session settles idle.
   await ctrl2.call("detach", { sessionId: sid });
-  await ctrl1.waitUntil(() => ctrl1.sessions.get(sid)?.status === "idle");
+  await ctrl1.waitUntil(() => ctrl1.sessions.get(sid)?.status === "idle" && ctrl1.sessions.get(sid)?.unread === true);
   assert.equal(ctrl1.sessions.get(sid)?.unread, true);
   const finished = await ctrl1.readMessages(sid);
   assert.deepEqual(

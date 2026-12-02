@@ -26,6 +26,18 @@ const SPLIT_LONG_REPLY = Array.from(
   (_, i) => `### Part ${i + 1} of the plan\n\nSection ${i + 1} explains a step of the work in a few lines, so the reply grows past the viewport while it streams.`,
 ).join("\n\n");
 
+const SPLIT_PIP_HISTORY = Array.from({ length: 14 }, (_, i) => [
+  { role: "user", content: `Past split message ${i + 1}: checking how the thread rests at the bottom.`, timestamp: i * 10 + 1 },
+  {
+    role: "assistant",
+    content: [{ type: "text", text: `Split reply ${i + 1}: everything is lined up cleanly and ready for the next step.` }],
+    provider: "test",
+    model: "test",
+    timestamp: i * 10 + 2,
+    stopReason: "stop",
+  },
+]).flat();
+
 
 
 const PERSONA_RESEARCHER = {
@@ -549,3 +561,111 @@ test("a primary persona send never moves the split persona transcript", async ()
   console.log(`[split isolation] max right-pane geometry delta=${maxDelta.toFixed(3)}pt`);
   expect(maxDelta).toBeLessThanOrEqual(0.01);
 }, 60000);
+
+interface SplitThrowTelemetryRow {
+  id: string;
+  surface: string;
+  errorPt: number;
+  durationMs: number;
+  measures: number;
+  retargets: number;
+  scaleAtHandoff: number;
+  clipCleared: boolean;
+}
+
+interface SplitMotionSample {
+  t: number;
+  id: string;
+  v: Record<string, number>;
+}
+
+const splitThrowTelemetry = (app: { storage(): Record<string, string> }) =>
+  JSON.parse(app.storage()["harness.throwTelemetry"] ?? "[]") as SplitThrowTelemetryRow[];
+
+const expectCleanSplitThrow = (tele: SplitThrowTelemetryRow) => {
+  expect(tele.errorPt).toBeLessThanOrEqual(0.3);
+  expect(tele.durationMs).toBeLessThan(1600);
+  expect(tele.measures).toBeLessThanOrEqual(2);
+  expect(tele.retargets).toBeLessThanOrEqual(2);
+  expect(tele.scaleAtHandoff).toBe(1);
+  expect(tele.clipCleared).toBe(true);
+};
+
+test("a split personal agent send throws on its own surface, hands off cleanly, and never replays the bubble entrance", async () => {
+  const app = await launch("history", {
+    "harness.history": JSON.stringify(SPLIT_PIP_HISTORY),
+    "harness.throwTelemetryLive": "1",
+    "harness.throwMeasureDelay": "40",
+    "harness.trace": "0:12000",
+    "harness.traceFilter": "^(u|throw)",
+  });
+  await app.waitFor("text:Split reply 14: everything is lined up cleanly and ready for the next step.");
+
+  await app.dragAndHold("id:sidebar-pip", { x: 860, y: 160 });
+  await app.waitFor("id:split-drop-right");
+  await app.drop();
+  await app.waitFor("id:split-pane >> text:Split reply 14: everything is lined up cleanly and ready for the next step.");
+
+  const text = "split surface throw probe";
+  await app.type("id:split-composer-input", text);
+  await app.press("id:split-send");
+  await app.waitUntil(() => splitThrowTelemetry(app).some((row) => row.surface.startsWith("split:")), { timeout: 8000 });
+  const tele = splitThrowTelemetry(app).find((row) => row.surface.startsWith("split:"))!;
+  expectCleanSplitThrow(tele);
+  expect(splitThrowTelemetry(app).some((row) => row.surface === "primary")).toBe(false);
+
+  await app.waitUntil(() => app.count("id:split-pane >> id:pip-throw-clone") === 0, { timeout: 3000 });
+  await app.waitFor(`id:split-pane >> text:${text}`);
+  expect(app.count(`id:split-pane >> text:${text}`)).toBe(1);
+  expect(app.count(`label:Conversation >> text:${text}`)).toBe(0);
+  expect(app.shows("id:split-pane >> label:Scroll to bottom")).toBe(false);
+
+  await app.waitUntil(() => Boolean(app.storage()["harness.traceOut"]), { timeout: 12000 });
+  const samples = JSON.parse(app.storage()["harness.traceOut"]) as SplitMotionSample[];
+  const entrance = samples.filter((sample) => sample.id === tele.id && sample.v.ex !== undefined);
+  expect(entrance.length).toBeGreaterThan(0);
+  for (const sample of entrance) {
+    expect(sample.v.eo).toBe(1);
+    expect(sample.v.ex).toBe(0);
+    expect(sample.v.ey).toBe(0);
+    expect(sample.v.es).toBe(1);
+  }
+}, 30000);
+
+test("primary and split personal agent sends keep independent throw surfaces", async () => {
+  const app = await launch("stream", {
+    ...personaStorage(),
+    "harness.throwTelemetryLive": "1",
+    "harness.throwMeasureDelay": "40",
+  });
+  await app.waitFor("text:What are we building?");
+
+  await app.press("id:sidebar-persona-researcher");
+  await app.waitFor("text:Hey, I'm Researcher.");
+  await app.dragAndHold("id:sidebar-pip", { x: 860, y: 160 });
+  await app.waitFor("id:split-drop-right");
+  await app.drop();
+  await app.waitFor("id:split-pane >> text:Hey, I'm Pip.");
+
+  const primaryText = "primary surface independence probe";
+  const splitText = "split surface independence probe";
+  await app.type("id:composer-input", primaryText);
+  await app.type("id:split-composer-input", splitText);
+  await app.press("id:composer-send");
+  await app.press("id:split-send");
+
+  await app.waitUntil(
+    () => splitThrowTelemetry(app).some((row) => row.surface === "primary") && splitThrowTelemetry(app).some((row) => row.surface.startsWith("split:")),
+    { timeout: 10000 },
+  );
+  const telemetry = splitThrowTelemetry(app);
+  const primary = telemetry.find((row) => row.surface === "primary")!;
+  const split = telemetry.find((row) => row.surface.startsWith("split:"))!;
+  expect(primary.id).not.toBe(split.id);
+  expectCleanSplitThrow(primary);
+  expectCleanSplitThrow(split);
+  await app.waitFor(`label:Conversation >> text:${primaryText}`);
+  await app.waitFor(`id:split-pane >> text:${splitText}`);
+  expect(app.count(`id:split-pane >> text:${primaryText}`)).toBe(0);
+  expect(app.count(`label:Conversation >> text:${splitText}`)).toBe(0);
+}, 30000);

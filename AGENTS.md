@@ -213,7 +213,17 @@ multi-agent orchestration, and settings.
   tests (the app runs on a scripted Pi, `dev/fake-pi.ts`, via `Harness.tsx`)
 - `nsh test perf/Perf.test.ts` — synthetic 1500-record end-to-end chat
   benchmark: JSONL parse, transcript rebuild, display projection, Markdown
-  projection, warm switching, and 300 streamed deltas (median/p95 output)
+  projection, warm switching, 300 streamed deltas, and `firstToken` — a
+  reply's first chunk in hand to the chat's rows holding its first words
+  (median/p95 output)
+- `node perf/send-latency.mjs` — the latency of pipi's own path on the real
+  chain, headless: the driver stands where the app does (it speaks to
+  `daemon-link.mjs`) and a timestamping engine (`dev/bench-acp.mjs`) where the
+  model does, so `send → engine`, `first chunk → app`, `engine done → settled`
+  and per-delta p50/p95 are read off the wire for cold, launch, warm, stream
+  and burst turns. `--sidecar <dir>` measures another checkout's sidecar with
+  the same driver (`git archive <base> sidecar | tar -x -C /tmp/base`) — how a
+  before/after pair is taken
 - `nsh test perf/PerfUi.test.tsx` — 120-session multi-workspace sidebar boot
   and switching benchmark (comparative harness timings, noisy in absolute terms)
 - `nsh test Sidebar.test.tsx` — the sidebar frame by frame through session
@@ -484,6 +494,15 @@ that is taken, set `PORT`.
   import (under hot reload the default import has no `env`).
 - A child's environment is only what `nsh.json` `capabilities.process.env`
   lists: a new provider variable must be added there.
+- A sidecar never stops its event loop to read the login shell's PATH when a
+  parent already has it (`sidecar/env-paths.mjs`): the daemon reads it off
+  the loop (`freshLoginShellPath` — awaited when an rc file changed, served
+  from memory and refreshed behind otherwise) and hands it, with the system
+  proxy reading, to every Node child it starts (`sidecarHandoffEnv`). The
+  child takes both out of its environment at load, so no engine inherits
+  them, and reads the shell itself only when a command is not found on what
+  it was handed. A new Node child of the daemon gets the same spread —
+  without it, it pays ~450ms before its first command.
 - The app starts only the commands `capabilities.process.execute` lists, by
   the bare names listed there. A path it does not list is refused with
   `ERR_ACCESS_DENIED` — the code a working folder outside `fs.write` gets

@@ -1,14 +1,30 @@
 // Shared Node utilities for pipi sidecar helpers (`sidecar/*.mjs`):
 // PATH expansion for GUI/Dock launches, binary resolution across Homebrew/NVM/Bun/uv/local,
 // `<agent-dir>/auth.json` secret injection, and external session storage paths.
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 
+// What a parent sidecar already read — the login PATH, the system proxy —
+// handed down so this process does not stop to read them again. Ours alone:
+// taken out of the environment before any child of this process can inherit it.
+const LOGIN_PATH_ENV = "PIPI_LOGIN_PATH";
+const SYSTEM_PROXY_ENV = "PIPI_SYSTEM_PROXY";
+const handedLoginPath = process.platform === "win32" ? undefined : process.env[LOGIN_PATH_ENV];
+const handedSystemProxy = process.env[SYSTEM_PROXY_ENV];
+delete process.env[LOGIN_PATH_ENV];
+delete process.env[SYSTEM_PROXY_ENV];
+
+const LOGIN_PATH_TTL_MS = 15_000;
 let cachedLoginShellDirs;
+let loginShellDirsAt = 0;
+let loginShellRcStamp = "";
+// Handed down and not yet read here: a lookup that misses reads it for itself once.
+let loginShellDirsUnconfirmed = false;
+let loginShellRead;
 let cachedWindowsRegistryDirs;
 
 /** Reads an environment variable case-insensitively, as Windows treats its environment block. */
@@ -253,36 +269,157 @@ function loginShellCandidates() {
  * prints the PATH they build. Only what sits between the markers is ours —
  * rc chatter, MOTDs and prompts around it are ignored. Bounded and silent: a
  * slow, chatty or non-POSIX shell (nushell, …) just yields no dirs, and the
- * hardcoded fallbacks below still apply. Resolved once per process — several
- * helpers pay one rc read each, never per lookup.
+ * hardcoded fallbacks below still apply.
+ *
+ * The read is the slow part (hundreds of ms, seconds under a heavy rc) and it
+ * is paid once per session owner, not once per process: the daemon reads it
+ * off its event loop (`freshLoginShellPath`) and hands it to the helpers it
+ * starts (`sidecarHandoffEnv`), which read it for themselves only when a
+ * lookup misses on what they were handed.
  */
-function loginShellPathDirs() {
-  if (cachedLoginShellDirs) return cachedLoginShellDirs;
-  cachedLoginShellDirs = [];
-  if (process.platform === "win32") return cachedLoginShellDirs;
-  const begin = "__PIPI_LOGIN_PATH_BEGIN__";
-  const end = "__PIPI_LOGIN_PATH_END__";
+const LOGIN_PATH_BEGIN = "__PIPI_LOGIN_PATH_BEGIN__";
+const LOGIN_PATH_END = "__PIPI_LOGIN_PATH_END__";
+const LOGIN_PATH_ARGS = ["-ilc", `command echo ${LOGIN_PATH_BEGIN}; command printenv PATH || true; command echo ${LOGIN_PATH_END}`];
+const loginShellOptions = () => ({
+  encoding: "utf8",
+  timeout: 5000,
+  env: { ...process.env, TERM: "dumb" },
+  maxBuffer: 256 * 1024,
+});
+
+export function parseLoginShellPath(out) {
+  const text = `${out ?? ""}`;
+  const line = text
+    .slice(text.lastIndexOf(LOGIN_PATH_BEGIN) + LOGIN_PATH_BEGIN.length, text.indexOf(LOGIN_PATH_END) === -1 ? text.length : text.lastIndexOf(LOGIN_PATH_END))
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find((l) => l.startsWith("/"));
+  return line ? line.split(path.delimiter).filter(Boolean) : undefined;
+}
+
+/**
+ * What the rc files a login shell sources look like on disk — the cheap tell
+ * that the PATH they build may have changed, so a session started after an
+ * edit waits for a new read rather than taking the one from before it.
+ */
+function loginShellRcState() {
+  const home = os.homedir();
+  const zdot = process.env.ZDOTDIR || home;
+  const files = [
+    ...[".zshenv", ".zprofile", ".zshrc", ".zlogin"].map((f) => path.join(zdot, f)),
+    ...[".bash_profile", ".bash_login", ".profile", ".bashrc", path.join(".config", "fish", "config.fish")].map((f) => path.join(home, f)),
+    "/etc/zshenv",
+    "/etc/zprofile",
+    "/etc/zshrc",
+    "/etc/profile",
+    "/etc/profile.d",
+    "/etc/bashrc",
+    "/etc/bash.bashrc",
+    "/etc/environment",
+    "/etc/paths",
+    "/etc/paths.d",
+  ];
+  return files
+    .map((file) => {
+      try {
+        const stat = fs.statSync(file, { throwIfNoEntry: false });
+        return stat ? `${stat.mtimeMs}:${stat.size}` : "";
+      } catch {
+        return "";
+      }
+    })
+    .join("|");
+}
+
+function adoptLoginShellDirs(dirs, rcState) {
+  // A read that came back with nothing (a shell that timed out under load)
+  // does not take away the dirs an earlier one found.
+  if (dirs?.length || !cachedLoginShellDirs) cachedLoginShellDirs = dirs ?? [];
+  loginShellDirsAt = Date.now();
+  loginShellRcStamp = rcState;
+  loginShellDirsUnconfirmed = false;
+}
+
+function readLoginShellPathSync() {
   for (const shell of loginShellCandidates()) {
     try {
-      const out = execFileSync(shell, ["-ilc", `command echo ${begin}; command printenv PATH || true; command echo ${end}`], {
-        encoding: "utf8",
-        timeout: 5000,
-        stdio: ["ignore", "pipe", "ignore"],
-        env: { ...process.env, TERM: "dumb" },
-        maxBuffer: 256 * 1024,
-      });
-      const line = out
-        .slice(out.lastIndexOf(begin) + begin.length, out.indexOf(end) === -1 ? out.length : out.lastIndexOf(end))
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .find((l) => l.startsWith("/"));
-      if (line) {
-        cachedLoginShellDirs = line.split(path.delimiter).filter(Boolean);
-        break;
-      }
+      const dirs = parseLoginShellPath(execFileSync(shell, LOGIN_PATH_ARGS, { ...loginShellOptions(), stdio: ["ignore", "pipe", "ignore"] }));
+      if (dirs) return dirs;
     } catch {}
   }
+  return [];
+}
+
+async function readLoginShellPathAsync() {
+  for (const shell of loginShellCandidates()) {
+    const out = await new Promise((resolve) => {
+      try {
+        const child = execFile(shell, LOGIN_PATH_ARGS, loginShellOptions(), (error, stdout) => resolve(error ? "" : stdout));
+        child.stdin?.end();
+      } catch {
+        resolve("");
+      }
+    });
+    const dirs = parseLoginShellPath(out);
+    if (dirs) return dirs;
+  }
+  return [];
+}
+
+function loginShellPathDirs() {
+  if (cachedLoginShellDirs) return cachedLoginShellDirs;
+  if (process.platform === "win32") return (cachedLoginShellDirs = []);
+  if (handedLoginPath !== undefined) {
+    cachedLoginShellDirs = handedLoginPath.split(path.delimiter).filter(Boolean);
+    loginShellDirsUnconfirmed = true;
+    return cachedLoginShellDirs;
+  }
+  adoptLoginShellDirs(readLoginShellPathSync(), loginShellRcState());
   return cachedLoginShellDirs;
+}
+
+/** Reads the login PATH here after all; true when it differs from what was handed down. */
+function confirmLoginShellDirs() {
+  if (!loginShellDirsUnconfirmed) return false;
+  const before = cachedLoginShellDirs.join(path.delimiter);
+  adoptLoginShellDirs(readLoginShellPathSync(), loginShellRcState());
+  return cachedLoginShellDirs.join(path.delimiter) !== before;
+}
+
+/**
+ * The login PATH kept current without stopping the event loop — for a process
+ * that outlives its children. Resolves once `expandedPathEnv()` can answer
+ * from memory: at once when the rc files are as last read (a read older than
+ * the TTL is renewed behind the caller, for the next one), after a new read
+ * when they changed or nothing was read yet.
+ */
+export async function freshLoginShellPath() {
+  if (process.platform === "win32") return;
+  for (let round = 0; round < 2; round++) {
+    const rcState = loginShellRcState();
+    const read = () =>
+      (loginShellRead ??= readLoginShellPathAsync()
+        .then((dirs) => adoptLoginShellDirs(dirs, rcState))
+        .finally(() => {
+          loginShellRead = undefined;
+        }));
+    if (cachedLoginShellDirs && !loginShellDirsUnconfirmed && rcState === loginShellRcStamp) {
+      if (Date.now() - loginShellDirsAt > LOGIN_PATH_TTL_MS) void read();
+      return;
+    }
+    await read();
+  }
+}
+
+/**
+ * Environment entries that spare a Node helper of ours the reads this process
+ * already made: spread them after `childEnv()`, which makes both.
+ */
+export function sidecarHandoffEnv() {
+  const env = {};
+  if (process.platform !== "win32") env[LOGIN_PATH_ENV] = loginShellPathDirs().join(path.delimiter);
+  if (cachedSystemProxy) env[SYSTEM_PROXY_ENV] = JSON.stringify({ at: cachedSystemProxyAt, proxy: cachedSystemProxy });
+  return env;
 }
 
 export function expandedPathEnv() {
@@ -422,6 +559,14 @@ export function agentAuthEnv(agentId, envVar) {
 const SYSTEM_PROXY_TTL_MS = 15_000;
 let cachedSystemProxy = undefined;
 let cachedSystemProxyAt = 0;
+try {
+  // A parent's reading keeps the age it had there: it expires here on the same clock.
+  const handed = handedSystemProxy ? JSON.parse(handedSystemProxy) : undefined;
+  if (handed && typeof handed.at === "number" && handed.proxy && typeof handed.proxy === "object") {
+    cachedSystemProxy = handed.proxy;
+    cachedSystemProxyAt = Math.min(handed.at, Date.now());
+  }
+} catch {}
 
 /**
  * Parses `scutil --proxy` output into standard HTTP(S)/SOCKS/NO_PROXY env vars.
@@ -721,15 +866,18 @@ export function resolveBinary(nameOrPath) {
     }
     return undefined;
   }
-  const dirs = expandedPathEnv().split(path.delimiter);
   const names = process.platform === "win32" && !path.extname(expanded) ? windowsExtensions().map((ext) => expanded + ext) : [expanded];
-  for (const dir of dirs) {
-    for (const name of names) {
-      const candidate = path.join(dir, name);
-      if (isExecutable(candidate)) return candidate;
+  const search = () => {
+    for (const dir of expandedPathEnv().split(path.delimiter)) {
+      for (const name of names) {
+        const candidate = path.join(dir, name);
+        if (isExecutable(candidate)) return candidate;
+      }
     }
-  }
-  return undefined;
+    return undefined;
+  };
+  // A miss on a handed-down PATH may be a directory added since it was read.
+  return search() ?? (confirmLoginShellDirs() ? search() : undefined);
 }
 
 /** True when Windows can only run `file` through `cmd.exe` (`.cmd`/`.bat` shims, e.g. npm-installed CLIs). */

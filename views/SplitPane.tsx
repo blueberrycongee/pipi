@@ -65,7 +65,27 @@ import { PersonaQuestionBubble } from "./PersonaQuestion";
 import { PersonaAvatar } from "./PersonaAvatar";
 import { personaAdapterRunSummary, PersonaRunPanel, type PersonaEngineAdapter } from "./PersonaEnginePanel";
 import { PipWorkingFooter, type PipPresenceScope } from "./PipPresence";
-import { createSmsThrowSurface, setThrowPaneSize } from "../ui/pip-throw";
+import { PipThrowLayer } from "./PipThrowLayer";
+import {
+  createSmsThrowSurface,
+  noteThrowFootEnd,
+  noteThrowScrollMetrics,
+  registerSmsThrowComposerShrinkListener,
+  registerThrowScrollValue,
+  resetSmsThrows,
+  setThrowPaneSize,
+  unregisterThrowScrollValue,
+} from "../ui/pip-throw";
+
+const splitThrowSurfaces = new Map<string, ReturnType<typeof createSmsThrowSurface>>();
+function splitThrowSurfaceFor(key: string) {
+  let surface = splitThrowSurfaces.get(key);
+  if (!surface) {
+    surface = createSmsThrowSurface(`split:${key}`);
+    splitThrowSurfaces.set(key, surface);
+  }
+  return surface;
+}
 
 const RUNTIME_MODES: readonly RuntimeMode[] = ["approval-required", "auto-accept-edits", "full-access"];
 const modelKey = (model: { provider: string; id: string }) => `${model.provider}/${model.id}`;
@@ -975,7 +995,13 @@ function SplitPersonaWelcomeEngine(props: { chat: SplitChatController; adapter: 
 // ── Live split chat view ────────────────────────────────────────────────────
 
 function SplitChatView(props: { chat: SplitChatController }) {
-  const throwSurface = createSmsThrowSurface(`split:${props.chat.key}`);
+  const throwSurface = splitThrowSurfaceFor(props.chat.key);
+  const scrollFeed = createAnimatedValue(0);
+  registerThrowScrollValue(scrollFeed, throwSurface);
+  cleanup(() => {
+    unregisterThrowScrollValue(scrollFeed, throwSurface);
+    resetSmsThrows(throwSurface);
+  });
   const engineAdapter = splitPersonaEngineAdapter(props.chat);
   const personaPanelWidth = () =>
     Math.max(SPLIT_PANE_MIN_WIDTH, Math.floor((workspaceBounds()?.width ?? windowSize().width) * splitRatio()) - 2);
@@ -999,6 +1025,22 @@ function SplitChatView(props: { chat: SplitChatController }) {
   let lastScrollDir = 0;
   let endSettlePasses = 0;
   let endSettleEpoch = 0;
+  const followSuppressed = signal(false);
+  let followRestoreTimer: ReturnType<typeof setTimeout> | undefined;
+  const releaseFollowSuppression = () => {
+    if (followRestoreTimer) clearTimeout(followRestoreTimer);
+    followRestoreTimer = undefined;
+    if (untracked(followSuppressed)) followSuppressed.set(false);
+  };
+  const suppressFollowForGlide = () => {
+    if (followRestoreTimer) clearTimeout(followRestoreTimer);
+    followSuppressed.set(true);
+    followRestoreTimer = setTimeout(() => {
+      followRestoreTimer = undefined;
+      followSuppressed.set(false);
+    }, 300);
+  };
+  cleanup(releaseFollowSuppression);
   const figure = signal(0);
   const foot = computed(() => footOf(figure()), { equals: (a, b) => a.end === b.end });
   const waitVisible = signal(false);
@@ -1088,6 +1130,7 @@ function SplitChatView(props: { chat: SplitChatController }) {
   };
 
   const onWheel = (e: WheelEvent) => {
+    releaseFollowSuppression();
     inputAt = Date.now();
     wheelDirection = Math.sign(e.delta.y);
     if (e.delta.y < -0.1) {
@@ -1098,6 +1141,7 @@ function SplitChatView(props: { chat: SplitChatController }) {
   };
 
   const onDragStart = () => {
+    releaseFollowSuppression();
     isDragging = true;
     wheelDirection = 0;
     inputAt = Date.now();
@@ -1123,6 +1167,7 @@ function SplitChatView(props: { chat: SplitChatController }) {
 
   const onScroll = (e: ScrollEvent) => {
     const y = e.offset.y;
+    noteThrowScrollMetrics(y, e.contentSize.height, e.size.height, throwSurface);
     const max = Math.max(0, e.contentSize.height - e.size.height);
     const distance = Math.max(0, e.contentSize.height - (y + e.size.height));
     const now = Date.now();
@@ -1228,6 +1273,21 @@ function SplitChatView(props: { chat: SplitChatController }) {
     });
   };
 
+  let glideInTurn = false;
+  const glideEndIntoPlace = () => {
+    const targetList = list;
+    if (!targetList || reduceMotion()) return;
+    endSettleEpoch++;
+    endSettlePasses = 0;
+    suppressFollowForGlide();
+    if (glideInTurn) return;
+    glideInTurn = true;
+    queueMicrotask(() => {
+      glideInTurn = false;
+    });
+    targetList.scrollToEnd({ animated: true });
+  };
+
   const follow = (animated: boolean) => {
     inputAt = 0;
     lastUpwardInputAt = 0;
@@ -1248,13 +1308,14 @@ function SplitChatView(props: { chat: SplitChatController }) {
       const index = rowsNow.findIndex((row) => row.id === staged.id);
       if (index < 0 || staged.id === stagedPromptSeen) return;
       stagedPromptSeen = staged.id;
-      const hasHistoryAbove = index > 0;
+      const hasHistoryAbove = !persona() && index > 0;
       activePromptId.set(hasHistoryAbove ? staged.id : undefined);
       inputAt = 0;
       lastUpwardInputAt = 0;
       isDragging = false;
       scrollMode.set(hasHistoryAbove ? "horizon" : "tail");
       if (reduceMotion()) scheduleEndSettle(2);
+      else if (persona()) glideEndIntoPlace();
       else scheduleEndGlide();
     });
   });
@@ -1295,6 +1356,14 @@ function SplitChatView(props: { chat: SplitChatController }) {
 
   const persona = () => props.chat.isPersona();
   const personaRecord = () => (persona() ? daemonSessionOfId(props.chat.daemonId()) : undefined);
+  effect(() => {
+    noteThrowFootEnd(foot().end, throwSurface);
+  });
+  cleanup(registerSmsThrowComposerShrinkListener((shrink) => {
+    if (!untracked(persona) || shrink <= 0) return;
+    figure.update((current) => Math.max(0, current - shrink));
+  }, throwSurface));
+
   const presence: PipPresenceScope = {
     personaId: () => personaRecord()?.personaId ?? (persona() ? "default" : undefined),
     daemonId: () => props.chat.daemonId(),
@@ -1329,7 +1398,7 @@ function SplitChatView(props: { chat: SplitChatController }) {
       inputAt = 0;
       lastUpwardInputAt = 0;
       if (reduceMotion()) scheduleEndSettle(2);
-      else scheduleEndGlide();
+      else glideEndIntoPlace();
     });
   });
 
@@ -1365,6 +1434,14 @@ function SplitChatView(props: { chat: SplitChatController }) {
         ),
   );
   const hasRows = () => listRows().length > 0;
+  const smsSlotOf = (rowId: string) => {
+    const rows = listRows();
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const row = rows[i];
+      if (row.kind === "user" && row.id === rowId && "sms" in row) return row.sms;
+    }
+    return undefined;
+  };
 
   const composerStore: ComposerStore = {
     isActive: () => isSplitOpen(),
@@ -1404,7 +1481,7 @@ function SplitChatView(props: { chat: SplitChatController }) {
       lastUpwardInputAt = 0;
       isDragging = false;
       if (untracked(scrollMode) !== "horizon") scrollMode.set("tail");
-      scheduleEndSettle(2);
+      if (!persona()) scheduleEndSettle(2);
       await props.chat.send(mode);
     },
     stop: props.chat.stop,
@@ -1427,12 +1504,13 @@ function SplitChatView(props: { chat: SplitChatController }) {
     sendTestID: "split-send",
     stopTestID: "split-stop",
     autoFocus: false,
+    throwSurface,
   };
 
   return (
     <View
       class="relative min-h-0 flex-1"
-      onLayout={(e) => setThrowPaneSize(e.bounds.size.width, e.bounds.size.height, throwSurface)}
+      onLayout={(e) => setThrowPaneSize(e.bounds.size.width, e.bounds.size.height, throwSurface, 20)}
       onFileDrop={(e) => {
         for (const uri of e.uris) {
           const path = decodeURIComponent(uri.replace(/^file:\/\//, ""));
@@ -1484,6 +1562,7 @@ function SplitChatView(props: { chat: SplitChatController }) {
               list = node;
             }}
             each={listRows()}
+            scrollValue={scrollFeed}
             initialScrollAtEnd
             estimatedItemSize={44}
             keyExtractor={(row) => row.id}
@@ -1495,7 +1574,7 @@ function SplitChatView(props: { chat: SplitChatController }) {
               inputAt = Date.now();
             }}
             onWheel={onWheel}
-            maintainVisibleContentPosition={bottomFollowing() ? { autoscrollToBottomThreshold: FOLLOW_THRESHOLD } : undefined}
+            maintainVisibleContentPosition={bottomFollowing() && !followSuppressed() ? { autoscrollToBottomThreshold: FOLLOW_THRESHOLD } : undefined}
             accessibilityLabel={tr("Split conversation", "分屏对话内容")}
             class="min-h-0 flex-1"
             contentStyle={{
@@ -1514,6 +1593,11 @@ function SplitChatView(props: { chat: SplitChatController }) {
                     suppressed={() => streamForm() !== undefined}
                     anchor={(node) => {
                       ending = node;
+                    }}
+                    onSpaceOpenChange={() => {
+                      queueMicrotask(() => {
+                        if (bottomFollowing() && !isDragging) glideEndIntoPlace();
+                      });
                     }}
                   />
                 ) : (
@@ -1574,6 +1658,9 @@ function SplitChatView(props: { chat: SplitChatController }) {
       >
         <Composer store={composerStore} />
       </View>
+      <If when={persona()}>
+        <PipThrowLayer surface={throwSurface} smsSlotOf={smsSlotOf} />
+      </If>
     </View>
   );
 }
@@ -1617,7 +1704,7 @@ export function SplitPane() {
       if (nextKey === lastKey && controller()) return;
       controller()?.dispose();
       lastKey = nextKey;
-      controller.set(createSplitChatController(target));
+      controller.set(createSplitChatController(target, { throwSurface: splitThrowSurfaceFor(nextKey) }));
     });
   });
 

@@ -51,6 +51,7 @@ export interface ThrowRect {
 
 export interface ThrowTelemetry {
   id: string;
+  surface: string;
   originX: number;
   originY: number;
   targetX: number;
@@ -214,6 +215,7 @@ export function createSmsThrowSurface(label: string): SmsThrowSurface {
 }
 
 interface SmsThrowSurfaceState {
+  label: string;
   flights: Signal<SmsThrowFlight[]>;
   flyingIds: Signal<ReadonlySet<string>>;
   /** True briefly right after a flight launches so the composer placeholder does not collide with the lifting text. */
@@ -225,6 +227,7 @@ interface SmsThrowSurfaceState {
   composerInput: ViewRef | undefined;
   paneWidth: number;
   paneHeight: number;
+  horizontalPadding: number;
   cachedOrigin: ThrowRect | undefined;
   originMeasuring: boolean;
   originDirty: boolean;
@@ -241,8 +244,9 @@ interface SmsThrowSurfaceState {
   composerShrinkListener: ((shrink: number) => void) | undefined;
 }
 
-function createSmsThrowSurfaceState(): SmsThrowSurfaceState {
+function createSmsThrowSurfaceState(surface: SmsThrowSurface): SmsThrowSurfaceState {
   return {
+    label: surface.label,
     flights: signal<SmsThrowFlight[]>([]),
     flyingIds: signal<ReadonlySet<string>>(new Set()),
     launching: signal(false),
@@ -252,6 +256,7 @@ function createSmsThrowSurfaceState(): SmsThrowSurfaceState {
     composerInput: undefined,
     paneWidth: 760,
     paneHeight: 560,
+    horizontalPadding: 24,
     cachedOrigin: undefined,
     originMeasuring: false,
     originDirty: false,
@@ -272,7 +277,7 @@ const surfaceStates = new WeakMap<SmsThrowSurface, SmsThrowSurfaceState>();
 function surfaceState(surface: SmsThrowSurface = primarySmsThrowSurface): SmsThrowSurfaceState {
   let state = surfaceStates.get(surface);
   if (!state) {
-    state = createSmsThrowSurfaceState();
+    state = createSmsThrowSurfaceState(surface);
     surfaceStates.set(surface, state);
   }
   return state;
@@ -310,7 +315,7 @@ export function clearSmsThrowTelemetry() {
 }
 
 function smsColumnWidth(state: SmsThrowSurfaceState) {
-  return Math.min(Math.max(200, state.paneWidth - 48), 720);
+  return Math.min(Math.max(200, state.paneWidth - 2 * state.horizontalPadding), 720);
 }
 
 /** The single width basis shared by throw estimation and `UserRow`'s pre-layout fold decision. */
@@ -362,8 +367,9 @@ export function registerSmsThrowComposerShrinkListener(listener: ((shrink: numbe
   };
 }
 
-export function setThrowPaneSize(width: number, height: number, surface?: SmsThrowSurface) {
+export function setThrowPaneSize(width: number, height: number, surface?: SmsThrowSurface, horizontalPadding = 24) {
   const state = surfaceState(surface);
+  if (Number.isFinite(horizontalPadding)) state.horizontalPadding = Math.max(0, horizontalPadding);
   const widthChanged = state.paneWidth > 0 && width > 0 && Math.abs(width - state.paneWidth) > 2;
   if (width > 0) state.paneWidth = width;
   if (height > 0) state.paneHeight = height;
@@ -704,6 +710,7 @@ function finishFlight(state: SmsThrowSurfaceState, flight: SmsThrowFlight, hando
   if (flight.targetWidth > 0) flight.clipInset.set(Math.max(0, flight.unitWidth - flight.targetWidth));
   telemetry.push({
     id: flight.id,
+    surface: state.label,
     originX: Math.round(flight.startX * 10) / 10,
     originY: Math.round(flight.startY * 10) / 10,
     targetX: Math.round(flight.targetX * 10) / 10,
@@ -795,7 +802,7 @@ export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: bo
   if (!text.trim() || !state.layerRoot) return false;
 
   const colW = smsColumnWidth(state);
-  const colLeft = Math.max(24, (state.paneWidth - colW) / 2);
+  const colLeft = Math.max(state.horizontalPadding, (state.paneWidth - colW) / 2);
   const maxWidth = colW * 0.72;
 
   const origin: ThrowRect = state.cachedOrigin ?? {

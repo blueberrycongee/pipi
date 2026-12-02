@@ -152,6 +152,51 @@ async function measureStream(messages: AgentMessage[]) {
   return { apply: stats(applyTimes), frame: stats(frameTimes), expand: { build: fmt(expandTiming.build), stable: fmt(expandTiming.stable), prose: fmt(expandTiming.prose) }, totalFrameMs: fmt(frameTimes.reduce((a, b) => a + b, 0)), over8: frameTimes.filter((x) => x > 8).length, over16: frameTimes.filter((x) => x > 16).length, chars: streamed.length };
 }
 
+/**
+ * The frame a reply is born on: from its first chunk in hand (`text_start` and
+ * the first `text_delta`, as the client delivers them) to the chat's rows
+ * holding its first words — transcript, projection and Markdown, everything
+ * this side of the list. Twenty turns in a row under the heavy history.
+ */
+function measureFirstToken(messages: AgentMessage[]) {
+  clearPacers();
+  clearVeils();
+  const transcript = new Transcript();
+  transcript.load(messages, false);
+  const stable = stableDisplayRows();
+  const projector = new DisplayProjector();
+  expandForChat(transcript.rows(), false, stable, undefined, projector);
+
+  const times: number[] = [];
+  let shown = 0;
+  for (let turn = 0; turn < 20; turn++) {
+    const at = 1_700_000_600_000 + turn * 10_000;
+    const user = { role: "user", content: `first token benchmark ${turn}`, timestamp: at } as AgentMessage;
+    transcript.apply({ type: "agent_start" } as never);
+    transcript.apply({ type: "message_start", message: user });
+    transcript.apply({ type: "message_end", message: user });
+    transcript.apply({ type: "message_start", message: { role: "assistant", content: [], stopReason: "pending", timestamp: at + 100 } as unknown as AgentMessage });
+    // The frame before: the sent bubble and the working turn, already on screen.
+    expandForChat(transcript.rows(), true, stable, undefined, projector);
+
+    const first = `First${turn} words `;
+    const began = now();
+    transcript.apply({ type: "message_update", assistantMessageEvent: { type: "text_start", contentIndex: 0 } } as never);
+    transcript.apply({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: first } } as never);
+    const rendered = expandForChat(transcript.rows(), true, stable, undefined, projector);
+    times.push(now() - began);
+    const last = rendered.at(-1) as { kind?: string; block?: unknown } | undefined;
+    if (last?.kind === "prose" && JSON.stringify(last.block).includes(`First${turn}`)) shown++;
+
+    const done = { role: "assistant", content: [{ type: "text", text: first }], stopReason: "stop", timestamp: at + 200 } as unknown as AgentMessage;
+    transcript.apply({ type: "message_update", assistantMessageEvent: { type: "text_end", contentIndex: 0, content: first } } as never);
+    transcript.apply({ type: "message_end", message: done });
+    transcript.apply({ type: "agent_end", messages: [] } as never);
+    expandForChat(transcript.rows(), false, stable, undefined, projector);
+  }
+  return { times, shown };
+}
+
 test("end-to-end performance benchmark: large history and streaming", async () => {
   const messages = heavyHistory(300);
   const raw = piJsonl(messages);
@@ -163,9 +208,11 @@ test("end-to-end performance benchmark: large history and streaming", async () =
   const warmRepeat = warm.slice(1);
   const streamRuns = [] as Awaited<ReturnType<typeof measureStream>>[];
   for (let i = 0; i < 3; i++) streamRuns.push(await measureStream(messages));
+  const firstToken = measureFirstToken(messages);
   const result = {
     records: messages.length,
     jsonlBytes: raw.length,
+    firstToken: stats(firstToken.times),
     cold: {
       parse: stats(cold.map((x) => x.parse)),
       transcript: stats(cold.map((x) => x.transcript)),
@@ -202,5 +249,6 @@ test("end-to-end performance benchmark: large history and streaming", async () =
   expect(cold[0].rows).toBe(1800);
   expect(cold[0].chatRows).toBe(2100);
   expect(streamRuns[0].chars).toBe(1680);
+  expect(firstToken.shown).toBe(20);
   console.log(`PERF ${JSON.stringify(result)}`);
 });

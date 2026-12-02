@@ -19,6 +19,7 @@ import {
   smsThrowClipRadii,
   smsThrowClipTransition,
   type SmsThrowFlight,
+  type SmsThrowSurface,
 } from "../ui/pip-throw";
 import { readingType } from "../ui/typography";
 import { BubbleTail } from "./PipPresence";
@@ -130,27 +131,28 @@ function ThrowClone(props: { flight: SmsThrowFlight; smsSlot: () => SmsSlot | un
   );
 }
 
-export function PipThrowLayer(props: { smsSlotOf: (rowId: string) => SmsSlot | undefined }) {
+export function PipThrowLayer(props: { smsSlotOf: (rowId: string) => SmsSlot | undefined; surface?: SmsThrowSurface }) {
+  const surface = props.surface;
   let rootNode: ViewRef | undefined;
   traceMotion(() => "throw-root", {}, () => rootNode);
   effect(() => {
-    if (reduceMotion()) cancelAllSmsThrows();
+    if (reduceMotion()) cancelAllSmsThrows(surface);
   });
   cleanup(() => {
     rootNode = undefined;
-    registerThrowLayerRoot(undefined);
+    registerThrowLayerRoot(undefined, surface);
   });
 
   return (
     <View
       ref={(node: ViewRef | undefined) => {
         rootNode = node;
-        registerThrowLayerRoot(node);
+        registerThrowLayerRoot(node, surface);
       }}
       testID="pip-throw-layer"
       class="pointer-events-none absolute inset-0 z-20 overflow-hidden"
     >
-      <Each of={activeThrowFlights()} key={(flight) => flight.id}>
+      <Each of={activeThrowFlights(surface)} key={(flight) => flight.id}>
         {(flight) => <ThrowClone flight={flight()} smsSlot={() => props.smsSlotOf(flight().id)} />}
       </Each>
     </View>

@@ -176,6 +176,11 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
       void Storage.setItem("harness.prompts", JSON.stringify(prompts));
     }, 20);
   }
+  if (await Storage.getItem("harness.throwTelemetryLive")) {
+    setInterval(() => {
+      void Storage.setItem("harness.throwTelemetry", JSON.stringify(smsThrowTelemetry()));
+    }, 20);
+  }
   if (await Storage.getItem("harness.resizeDebug")) {
     setInterval(() => {
       void Storage.setItem("harness.surfaceParking", JSON.stringify(Object.fromEntries(chatSurfaceParking)));

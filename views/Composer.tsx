@@ -59,7 +59,7 @@ import { attachDocToCurrentComposer, draftToDoc, mentionableDocs, openDocTab } f
 import { IconButton } from "../ui/Button";
 import { Icon, type IconName } from "../ui/Icon";
 import { EASING, enter, keepLast, popupHiddenStyle, popupLeavingStyle, popupStyle, Presence, Reveal, SPRING } from "../ui/motion";
-import { captureSmsComposerSendSnapshot, isSmsThrowLaunching, noteSmsComposerInputMetrics, notifyThrowComposerLayout, registerThrowComposerInput } from "../ui/pip-throw";
+import { captureSmsComposerSendSnapshot, isSmsThrowLaunching, noteSmsComposerInputMetrics, notifyThrowComposerLayout, primarySmsThrowSurface, registerThrowComposerInput, type SmsThrowSurface } from "../ui/pip-throw";
 import { COMPOSER_SURFACE, FOCUS_RING, GLASS_REGULAR, HOVER_REVEAL, POPUP, PRESS, PRESS_SCALE } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { readingType, readingTypeLineHeight, uiHeight, uiMinHeight, uiType } from "../ui/typography";
@@ -181,6 +181,7 @@ export interface ComposerStore {
   sendTestID?: string;
   stopTestID?: string;
   autoFocus?: boolean;
+  throwSurface?: SmsThrowSurface;
 }
 
 const primaryComposerStore: ComposerStore = {
@@ -229,6 +230,7 @@ const primaryComposerStore: ComposerStore = {
   replyTarget: pipReplyTarget,
   clearReplyTarget: clearPipReply,
   autoFocus: true,
+  throwSurface: primarySmsThrowSurface,
 };
 
 function useSlashMenu(s: ComposerStore, onComplete: (row: SlashRow) => void) {
@@ -924,6 +926,7 @@ const sendModeText = (mode: SendMode): { icon: IconName; label: string; hint: st
 /** Where the user writes to the active agent: shared across the primary chat and every split pane. */
 export function Composer(props?: { store?: ComposerStore; personaName?: () => string | undefined }) {
   const s = props?.store ?? primaryComposerStore;
+  const throwSurface = s.throwSurface ?? primarySmsThrowSurface;
   const personaName = () => (props?.personaName ? props.personaName() : s.personaName?.());
   let input: InputRef | undefined;
   let selection = { start: 0, end: 0 };
@@ -973,7 +976,7 @@ export function Composer(props?: { store?: ComposerStore; personaName?: () => st
   const working = () => s.working();
   const hasText = () => s.draft().trim().length > 0 || s.attachments().length > 0 || s.docs().length > 0 || s.files().length > 0;
   const showPlaceholder = computed(
-    () => s.draft().length === 0 && !composing() && !(s === primaryComposerStore && isSmsThrowLaunching()),
+    () => s.draft().length === 0 && !composing() && !isSmsThrowLaunching(throwSurface),
   );
   const statusLine = () => Object.values(s.extensionStatuses?.() ?? {}).join("  ·  ");
   const shownStatus = keepLast(() => statusLine() || undefined, "");
@@ -1131,7 +1134,7 @@ export function Composer(props?: { store?: ComposerStore; personaName?: () => st
   const wireMode = (): "steer" | "followUp" => (questionOpen() ? "followUp" : messageBar() || sendMode() !== "queue" ? "steer" : "followUp");
   /** A send press: an explicit mode wins; otherwise the menu's choice decides. */
   const fireSend = (mode?: "steer" | "followUp") => {
-    if (isPrimary && messageBar()) captureSmsComposerSendSnapshot(inputFrameHeight(), inputRestHeight());
+    if (messageBar()) captureSmsComposerSendSnapshot(inputFrameHeight(), inputRestHeight(), throwSurface);
     void s.send(mode ?? wireMode());
   };
   const chooseDocMention = (row: DocMentionRow) => {
@@ -1291,20 +1294,18 @@ export function Composer(props?: { store?: ComposerStore; personaName?: () => st
 
   const isPrimary = s === primaryComposerStore;
   effect(() => {
-    if (!isPrimary) return;
-    noteSmsComposerInputMetrics(inputFrameHeight(), inputRestHeight());
+    noteSmsComposerInputMetrics(inputFrameHeight(), inputRestHeight(), throwSurface);
   });
   effect(() => {
-    if (!isPrimary) return;
     height();
     replyTarget();
     s.attachments().length;
     s.docs().length;
     s.files().length;
-    untracked(notifyThrowComposerLayout);
+    untracked(() => notifyThrowComposerLayout(throwSurface));
   });
   cleanup(() => {
-    if (isPrimary) registerThrowComposerInput(undefined);
+    registerThrowComposerInput(undefined, throwSurface);
   });
 
   /**
@@ -1408,7 +1409,7 @@ export function Composer(props?: { store?: ComposerStore; personaName?: () => st
         }}
         onLayout={(e) => {
           columnWidth.set(e.bounds.size.width);
-          if (isPrimary) notifyThrowComposerLayout();
+          notifyThrowComposerLayout(throwSurface);
         }}
         class="pointer-events-auto relative w-full max-w-180 self-center"
       >
@@ -1472,11 +1473,11 @@ export function Composer(props?: { store?: ComposerStore; personaName?: () => st
                   testID={s.inputTestID ?? "composer-input"}
                   ref={(node) => {
                     input = node;
-                    if (isPrimary) registerThrowComposerInput(node);
+                    registerThrowComposerInput(node, throwSurface);
                   }}
                   onLayout={(e) => {
                     inputWidth.set(e.bounds.size.width);
-                    if (isPrimary) notifyThrowComposerLayout();
+                    notifyThrowComposerLayout(throwSurface);
                   }}
                   multiline
                   autoFocus={s.autoFocus ?? true}
