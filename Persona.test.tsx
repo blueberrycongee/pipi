@@ -160,7 +160,7 @@ test("creating personal agents keeps each in the top persona area and their work
   await app.waitFor("text:What are we building?");
 
   // Existing personas are all pinned at the top; their folders never become projects.
-  expect(app.count("id:sidebar-pip >> text:Pip")).toBe(1);
+  expect(app.accessibility("id:sidebar-pip")?.label).toBe("Pip");
   expect(app.count("id:sidebar-persona-researcher >> text:Researcher")).toBe(1);
   expect(app.count("id:sidebar-workspaces >> text:persona")).toBe(0);
   expect(app.count("id:sidebar-workspaces >> text:personas")).toBe(0);
@@ -191,7 +191,7 @@ test("creating personal agents keeps each in the top persona area and their work
   await openPersonaConversation(app);
   await app.waitUntil(() => app.count("id:persona-header >> text:Researcher") > 0);
   expect(app.count("id:sidebar-persona-nova >> text:Nova")).toBe(1);
-  expect(app.count("id:sidebar-pip >> text:Pip")).toBe(1);
+  expect(app.accessibility("id:sidebar-pip")?.label).toBe("Pip");
 });
 
 
@@ -247,7 +247,7 @@ test("the unified persona panel renames and puts a custom avatar on every person
   await app.waitUntil(() => app.count("id:sidebar-persona-nova >> text:Nebula") === 1);
   expect(app.count("id:tab-0 >> text:Nebula")).toBe(1);
   expect(app.count("id:persona-header >> text:Nebula")).toBe(1);
-  expect(app.count("id:sidebar-pip >> text:Pip")).toBe(1);
+  expect(app.accessibility("id:sidebar-pip")?.label).toBe("Pip");
   await app.keyboard.press("escape");
   await app.waitUntil(() => app.count("id:persona-panel") === 0);
 
@@ -496,7 +496,7 @@ test("delete is protected on the default persona and removes a confirmed custom 
   await app.waitUntil(() => app.dialogs().length === 1);
   expect(app.dialogs()[0]?.title).toBe("Delete this Super Agent?");
   await app.waitUntil(() => app.count("id:sidebar-persona-nova") === 0);
-  expect(app.count("id:sidebar-pip >> text:Pip")).toBe(1);
+  expect(app.accessibility("id:sidebar-pip")?.label).toBe("Pip");
   expect(app.count("id:persona-header")).toBe(0);
 });
 
@@ -549,7 +549,7 @@ test("sidebar Super Agent rows rename inline, protect Pip, and deletion closes s
   await app.chooseMenuItem("Delete Super Agent…");
   await app.waitUntil(() => app.count("id:sidebar-persona-nova") === 0);
   expect(app.count("id:split-pane")).toBe(0);
-  expect(app.count("id:sidebar-pip >> text:Pip")).toBe(1);
+  expect(app.accessibility("id:sidebar-pip")?.label).toBe("Pip");
   await app.waitUntil(() => JSON.stringify((JSON.parse(app.storage()["pipi.prefs.v1"] ?? "{}") as { personaOrder?: string[] }).personaOrder) === JSON.stringify(["default"]));
 });
 
@@ -601,7 +601,7 @@ test("a persona the daemon already holds is adopted instead of started again", a
   await openPersonaConversation(app);
   await app.waitUntil(() => app.count("id:persona-header >> text:Nova") > 0);
   expect(app.texts().filter((t) => t.includes("already runs as") || t.includes("启动失败"))).toEqual([]);
-  expect(app.count("id:sidebar-pip >> text:Pip")).toBe(1);
+  expect(app.accessibility("id:sidebar-pip")?.label).toBe("Pip");
 });
 
 test("a custom persona start upgrades a deferred stale daemon instead of colliding with Pip", async () => {
@@ -639,7 +639,7 @@ test("a custom persona start upgrades a deferred stale daemon instead of collidi
   await app.waitUntil(() => app.count("id:sidebar-persona-nsh") === 1);
 
   expect(app.count("id:sidebar-persona-nsh >> text:nsh")).toBe(1);
-  expect(app.count("id:sidebar-pip >> text:Pip")).toBe(1);
+  expect(app.accessibility("id:sidebar-pip")?.label).toBe("Pip");
   expect(app.texts().filter((t) => t.includes("already runs as") || t.includes("could not start") || t.includes("finishing an update"))).toEqual([]);
 });
 
@@ -745,6 +745,7 @@ test("personal agent rows show numeric unread badges while coding sessions keep 
     depth: 0,
   };
   const app = await launch({
+    "pipi.prefs.v1": JSON.stringify({ pinnedPersonalAgentIds: [] }),
     "harness.daemonSessions": JSON.stringify([
       {
         ...base,
@@ -835,7 +836,7 @@ test("personal agent rows show numeric unread badges while coding sessions keep 
 test("the unread capsule scales with interface type without clipping", async () => {
   const now = Date.now();
   const app = await launch({
-    "pipi.prefs.v1": JSON.stringify({ fontSizes: { ui: 16, reading: 100, code: 0 } }),
+    "pipi.prefs.v1": JSON.stringify({ fontSizes: { ui: 16, reading: 100, code: 0 }, pinnedPersonalAgentIds: [] }),
     "harness.daemonSessions": JSON.stringify([
       {
         id: "s_pip",
@@ -870,6 +871,7 @@ test("the unread capsule scales with interface type without clipping", async () 
 test("the unread capsule shares the section's trailing axis and swaps with the row actions", async () => {
   const now = Date.now();
   const app = await launch({
+    "pipi.prefs.v1": JSON.stringify({ pinnedPersonalAgentIds: [] }),
     "harness.daemonSessions": JSON.stringify([
       {
         id: "s_pip",

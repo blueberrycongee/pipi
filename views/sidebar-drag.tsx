@@ -110,6 +110,28 @@ let dragTargetBefore: string | null = null;
 /** A drop's settle; a newer drag supersedes the callbacks of an older one. */
 let settleGeneration = 0;
 
+/**
+ * A list that runs its own drag. The engine still owns the press — the hold, the
+ * arming distance, Escape, the release and the handoff to a split — and tells
+ * the zone where the pointer is; the zone owns what moves and where a drop
+ * lands. The Super Agents' board is one: its grid is laid out in two dimensions
+ * and a drag crosses between it and the list under it.
+ */
+export type ZoneDrag = {
+  begin: (spec: DragSpec, x: number, y: number) => void;
+  move: (x: number, y: number) => void;
+  /** `handoff`: the drag went on as a split drag, so nothing is left to land. */
+  end: (commit: boolean, handoff: boolean) => void;
+};
+const zoneDrags = new Map<string, ZoneDrag>();
+let activeZone: ZoneDrag | null = null;
+let zoneHandoff = false;
+
+export function registerZoneDrag(list: string, zone: ZoneDrag | null) {
+  if (zone) zoneDrags.set(list, zone);
+  else zoneDrags.delete(list);
+}
+
 /** A left-button press on a draggable row, not yet moved far enough (or held long enough) to lift it. */
 let mouseArm: { spec: DragSpec; x: number; y: number } | null = null;
 let holdTimer: ReturnType<typeof setTimeout> | undefined;
@@ -119,6 +141,7 @@ let dragVia: "pointer" | "pan" = "pointer";
 let touchHeld = false;
 let dragStarting = false;
 /** The pointer (page Y), where it lifted, and the scroll offset it lifted at. */
+let lastPointerX = Number.NaN;
 let lastPointerY = Number.NaN;
 let dragStartPointerY = Number.NaN;
 let dragStartScrollY = 0;
@@ -239,6 +262,7 @@ export function registerDropList(list: string, ref: ViewRef | null, options?: { 
 /** A press went down on a draggable row; a still press lifts it after `DRAG_HOLD_MS`. */
 export function armMouseDrag(spec: DragSpec, y = Number.NaN, x = Number.NaN) {
   if (Number.isFinite(y)) lastPointerY = y;
+  if (Number.isFinite(x)) lastPointerX = x;
   if (mouseArm && mouseArm.spec.list === spec.list && mouseArm.spec.id === spec.id) {
     if (!Number.isFinite(mouseArm.y) && Number.isFinite(y)) mouseArm.y = y;
     if (!Number.isFinite(mouseArm.x) && Number.isFinite(x)) mouseArm.x = x;
@@ -270,7 +294,11 @@ export function clearRowDragPress() {
 /** Hands an active or armed sidebar row drag off to the workspace's split drop overlay. */
 function handoffSidebarToSplit(split: SplitDragInfo, x: number, y: number) {
   disarmMouseDrag();
-  if (rowDrag()) finishDrag(false);
+  if (rowDrag()) {
+    zoneHandoff = true;
+    finishDrag(false);
+    zoneHandoff = false;
+  }
   startSplitDrag(
     {
       source: "sidebar",
@@ -296,6 +324,10 @@ export function notifySidebarPointerMove(x: number, y: number, pressed: boolean)
   if (active && dragVia === "pointer") {
     if (active.split && isPointInWorkspace(x, y)) {
       handoffSidebarToSplit(active.split, x, y);
+    } else if (activeZone) {
+      lastPointerX = x;
+      lastPointerY = y;
+      activeZone.move(x, y);
     }
     return;
   }
@@ -317,6 +349,18 @@ export function notifySidebarPointerUp() {
 /** Measures the list once and lifts the row; a release before the measure lands is dropped. */
 async function beginDrag(spec: DragSpec, via: "pointer" | "pan") {
   if (rowDrag() || dragStarting) return;
+  const zone = zoneDrags.get(spec.list);
+  if (zone) {
+    dragVia = via;
+    const arm = mouseArm;
+    disarmMouseDrag();
+    activeZone = zone;
+    rowDrag.set(spec);
+    pointerResting.set(true);
+    if (hapticsAvailable) Haptics.impact("medium");
+    zone.begin(spec, Number.isFinite(lastPointerX) ? lastPointerX : (arm?.x ?? Number.NaN), Number.isFinite(lastPointerY) ? lastPointerY : (arm?.y ?? Number.NaN));
+    return;
+  }
   dragStarting = true;
   dragVia = via;
   const armY = mouseArm?.y ?? Number.NaN;
@@ -461,6 +505,16 @@ export function finishDrag(commit: boolean) {
   const targetTop = dragDropTop;
   stopEdgeScroll();
   dragListFixed = false;
+  if (activeZone) {
+    const zone = activeZone;
+    activeZone = null;
+    disarmMouseDrag();
+    batch(() => {
+      zone.end(commit, zoneHandoff);
+      rowDrag.set(null);
+    });
+    return;
+  }
   if (!d) {
     batch(() => {
       settleState.set(null);
@@ -591,6 +645,7 @@ export function endMouseDrag() {
 
 /** A mouse move over the sidebar tree: arms a held row past the threshold, then tracks the drop. */
 export function sidebarDragMove(e: MouseEvent) {
+  lastPointerX = e.pagePosition.x;
   lastPointerY = e.pagePosition.y;
   if (splitDrag()) return;
   if (e.pressedButton === "left") {
@@ -601,13 +656,20 @@ export function sidebarDragMove(e: MouseEvent) {
         return;
       }
       if (arm.spec.list !== "__split__") {
+        if (!Number.isFinite(arm.x)) arm.x = e.pagePosition.x;
+        // A zone's rows may sit side by side: sideways travel lifts one as well.
+        const sideways = zoneDrags.has(arm.spec.list) ? Math.abs(e.pagePosition.x - arm.x) : 0;
         if (!Number.isFinite(arm.y)) arm.y = e.pagePosition.y;
-        else if (Math.abs(e.pagePosition.y - arm.y) > DRAG_ARM_DISTANCE) void beginDrag(arm.spec, "pointer");
+        else if (Math.max(sideways, Math.abs(e.pagePosition.y - arm.y)) > DRAG_ARM_DISTANCE) void beginDrag(arm.spec, "pointer");
       }
     }
     if (rowDrag() && dragVia === "pointer") {
       if (rowDrag()?.split && isPointInWorkspace(e.pagePosition.x, e.pagePosition.y)) {
         handoffSidebarToSplit(rowDrag()!.split!, e.pagePosition.x, e.pagePosition.y);
+        return;
+      }
+      if (activeZone) {
+        activeZone.move(e.pagePosition.x, e.pagePosition.y);
         return;
       }
       if (
@@ -626,6 +688,54 @@ export function sidebarDragMove(e: MouseEvent) {
     if (rowDrag() && dragVia === "pointer") finishDrag(true);
     else if (!rowDrag()) disarmMouseDrag();
   }
+}
+
+/**
+ * The touches a zone's row or tile is dragged by: where a drag is heard as
+ * touches rather than mouse moves, they arm it, carry it, hand it to the
+ * workspace's split and end it, as `sidebarDragMove` and the release do.
+ */
+export function zoneDragTouches(spec: () => DragSpec) {
+  const mine = () => {
+    const active = rowDrag();
+    const own = spec();
+    return active?.list === own.list && active.id === own.id;
+  };
+  const end = (commit: boolean) => {
+    touchHeld = false;
+    if (splitDrag()) endSplitDrag(commit);
+    else if (mine()) finishDrag(commit);
+    else if (!rowDrag()) disarmMouseDrag();
+  };
+  return {
+    onTouchStart: (e: GestureResponderEvent) => {
+      touchHeld = true;
+      lastPointerX = e.pageX;
+      lastPointerY = e.pageY;
+    },
+    onTouchMove: (e: GestureResponderEvent) => {
+      lastPointerX = e.pageX;
+      lastPointerY = e.pageY;
+      if (splitDrag()) {
+        moveSplitDrag(e.pageX, e.pageY);
+        return;
+      }
+      const own = spec();
+      if (own.split && isPointInWorkspace(e.pageX, e.pageY)) {
+        handoffSidebarToSplit(own.split, e.pageX, e.pageY);
+        return;
+      }
+      const arm = mouseArm;
+      if (!rowDrag() && !dragStarting && arm && arm.spec.list === own.list && arm.spec.id === own.id) {
+        if (!Number.isFinite(arm.x)) arm.x = e.pageX;
+        if (!Number.isFinite(arm.y)) arm.y = e.pageY;
+        if (Math.max(Math.abs(e.pageX - arm.x), Math.abs(e.pageY - arm.y)) > DRAG_ARM_DISTANCE) void beginDrag(arm.spec, "pointer");
+      }
+      if (mine()) activeZone?.move(e.pageX, e.pageY);
+    },
+    onTouchEnd: () => end(true),
+    onTouchCancel: () => end(false),
+  };
 }
 
 /** One edge-scroll frame; stops when the pointer leaves the edges or the list has no more to show. */

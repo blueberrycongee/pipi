@@ -5,6 +5,7 @@
 //   nsh test LayoutShift.test.tsx
 import * as fs from "fs/promises";
 import { expect, open, test } from "nsh/test";
+import type { App } from "nsh/test";
 import brandImageUrl from "./assets/brand/dmg-background@2x.png";
 import wideVideoUrl from "./dev/media-fixture-wide.mp4";
 
@@ -21,6 +22,23 @@ function expectSameBox(before: Box | null | undefined, after: Box | null | undef
   expect(after!.y).toBe(before!.y);
   expect(after!.width).toBe(before!.width);
   expect(after!.height).toBe(before!.height);
+}
+
+function expectQuestionTopRow(app: App, scope: string) {
+  const title = app.layout(`${scope} >> id:question-title`);
+  const pager = app.layout(`${scope} >> id:question-pager`);
+  expect(title).toBeDefined();
+  expect(pager).toBeDefined();
+  expect(Math.abs(title!.y - pager!.y)).toBeLessThanOrEqual(1);
+  expect(title!.x + title!.width).toBeLessThanOrEqual(pager!.x + 0.5);
+}
+
+function questionControlBoxes(app: App, scope: string, action: "question-next" | "question-submit") {
+  return {
+    pager: app.layout(`${scope} >> id:question-pager`),
+    skip: app.layout(`${scope} >> id:question-skip`),
+    action: app.layout(`${scope} >> id:${action}`),
+  };
 }
 
 test("a button whose label flips in place keeps its exact frame", async () => {
@@ -185,4 +203,91 @@ test("the update action keeps one frame through download, ready, and install", a
   await app.press("id:update-card-action");
   await app.waitFor("text:Restarting pipi 0.3.0");
   expectSameBox(available, app.layout("id:update-card-action"));
+}, 20000);
+
+test("a stepped composer question shares its first row with the pager and keeps controls in place", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    storage: { "harness.scenario": "history" },
+  });
+  await app.waitFor("text:Here is the plan.");
+  await app.type("label:Message", "ask a question");
+  await app.submit("label:Message");
+  await app.waitFor("id:composer-docked >> id:question-form");
+
+  const scope = "id:composer-docked";
+  expectQuestionTopRow(app, scope);
+  const before = questionControlBoxes(app, scope, "question-next");
+
+  await app.press("id:composer-docked >> text:Pear");
+  await app.waitFor("id:composer-docked >> text:Which toppings do you want?");
+  expectQuestionTopRow(app, scope);
+  const after = questionControlBoxes(app, scope, "question-submit");
+  expectSameBox(before.pager, after.pager);
+  expectSameBox(before.skip, after.skip);
+  expectSameBox(before.action, after.action);
+}, 20000);
+
+test("a stepped persona question shares its first row with the pager and keeps controls in place", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 1100,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+    storage: { "harness.scenario": "stream" },
+  });
+  await app.waitFor("text:What are we building?");
+  await app.press("id:sidebar-pip");
+  await app.waitFor("text:Hey, I'm Pip.");
+  await app.type("label:Message", "ask a question");
+  await app.submit("label:Message");
+  await app.waitFor("id:persona-question-bubble >> id:question-form");
+
+  const scope = "id:persona-question-bubble";
+  expectQuestionTopRow(app, scope);
+  const before = questionControlBoxes(app, scope, "question-next");
+
+  await app.press("id:persona-question-bubble >> text:Pear");
+  await app.waitFor("id:persona-question-bubble >> text:Which toppings do you want?");
+  expectQuestionTopRow(app, scope);
+  const after = questionControlBoxes(app, scope, "question-submit");
+  expectSameBox(before.pager, after.pager);
+  expectSameBox(before.skip, after.skip);
+  expectSameBox(before.action, after.action);
+}, 20000);
+
+test("single, long, compact, and introduced questions keep the heading hierarchy tight", async () => {
+  const app = await open("./dev/QuestionFormStage.tsx", {
+    width: 1280,
+    height: 720,
+    platform: "macos",
+    locale: "en-US",
+  });
+  await app.waitFor("id:stage-single >> id:question-form");
+
+  const singleForm = app.layout("id:stage-single >> id:question-form")!;
+  const singleTitle = app.layout("id:stage-single >> id:question-title")!;
+  expect(Math.abs(singleTitle.y - singleForm.y)).toBeLessThanOrEqual(0.5);
+  expect(app.count("id:stage-single >> id:question-pager")).toBe(0);
+  expect(app.count("id:stage-single >> id:question-context")).toBe(0);
+
+  expectQuestionTopRow(app, "id:stage-short-multi");
+  expectQuestionTopRow(app, "id:stage-long-multi");
+  expectQuestionTopRow(app, "id:stage-introduced");
+
+  const shortTitle = app.layout("id:stage-short-multi >> id:question-title")!;
+  const longTitle = app.layout("id:stage-long-multi >> id:question-title")!;
+  const shortPager = app.layout("id:stage-short-multi >> id:question-pager")!;
+  const longPager = app.layout("id:stage-long-multi >> id:question-pager")!;
+  expect(longTitle.height).toBeGreaterThan(shortTitle.height);
+  expect(longPager.width).toBe(shortPager.width);
+  expect(longPager.height).toBe(shortPager.height);
+
+  const introducedHeading = app.layout("id:stage-introduced >> id:question-heading")!;
+  const introducedContext = app.layout("id:stage-introduced >> id:question-context")!;
+  expect(introducedContext.y).toBeGreaterThanOrEqual(introducedHeading.y + introducedHeading.height);
 }, 20000);

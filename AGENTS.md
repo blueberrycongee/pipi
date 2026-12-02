@@ -139,7 +139,23 @@ multi-agent orchestration, and settings.
   Pip's direct tasks are roots in Workspaces and Recent; coding descendants
   still nest. Never clear their real `parentId`/`initiator` or rewrite daemon
   `depth`: callback delivery, permission ceilings, and Pip's chips use that tree.
-  Pip itself stays only in the pinned row, and worktrees use `worktree.baseCwd`.
+  Pip itself stays only in the Super Agents section, and worktrees use `worktree.baseCwd`.
+- The Super Agents section is a board (`views/PipRow.tsx`, the drag in
+  `views/persona-board.ts`, the geometry in `lib/persona-grid.ts`): the
+  pinned ones are tiles — an avatar alone, the name its label and tooltip —
+  on a grid that balances itself (1, 2 or 3 across; four are 2×2; then three
+  columns, nine at most), the rest are rows under it. `pinnedPersonalAgentIds`
+  in prefs is the grid's order (`null`: Pip alone; `[]` is remembered as
+  empty) and `personaOrder` stays the whole order, pinned first
+  (`placePersonalAgent`). A drag is the sidebar's own (`registerZoneDrag`,
+  `zoneDragTouches` in `views/sidebar-drag.tsx`), and what it shows is the
+  layout a release leaves (`boardOrder`): tiles are absolute in their slots
+  and spring there on transforms, rows wear their offset as a transform, and
+  only the grid's and the list's heights go through a scoped
+  `animateLayout` — never `animateNextLayout`, which a running chat would
+  wear. The carried one is a preview over the board that cross-fades between
+  a row's face and a tile's as it crosses the grid's foot; the tile or row it
+  came from is hidden until the preview has landed on it.
 - A chat needs no project. 闲聊 lives as a special built-in workspace inside
   工作区 (and in the welcome folder picker) — never crowding 新会话 at the
   sidebar's top — starting a session in `<dataDir>/chat/` (`chatFolder` in
@@ -329,6 +345,12 @@ multi-agent orchestration, and settings.
   shown with the click, and that nothing passes through while the agent loads;
   `nsh test SwitchFilm.test.tsx --target macos` films the changes into
   `.nsh/shots/switch-*.png` (compare frames: the fades do not show in `texts()`)
+- `nsh test PersonaGrid.test.tsx` — the Super Agents board: Pip alone pinned
+  by default, the menu's pin and unpin and the grid's balance as it fills, a
+  tile dragged along the grid, down into the list and a row up onto it, the
+  empty grid's receiving slot, Escape, reduced motion, a tile's unread and
+  running marks, and a tile dragged out as a split;
+  `nsh test lib/persona-grid.test.ts` — the geometry and where a drop lands
 - `nsh test Tabs.test.tsx` — the strip: sidebar clicks navigating in the
   current tab, `+`/⌘T/⌘-click/"Open in New Tab" opening new tabs, no preview
   seat, neighbours on a close, ⌘⇧]/⌘⇧[, the drag's reorder and its Escape, a

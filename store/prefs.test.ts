@@ -15,6 +15,8 @@ import {
   lastActiveWorkspace,
   loadPrefs,
   personaOrder,
+  storedPinnedPersonalAgentIds,
+  setPinnedPersonalAgentIds,
   recentRankOverrides,
   recentWorkspaces,
   rememberWorkspace,
@@ -215,6 +217,49 @@ test("the external editor is kept as an id, dropped when it is not one, and writ
   setExternalEditor(undefined);
   expect(externalEditor()).toBeUndefined();
   expect(editor.runs).toBe(2);
+});
+
+test("pinned Super Agents default to Pip alone, and an emptied grid is remembered as empty", async () => {
+  await Storage.setItem("pipi.prefs.v1", JSON.stringify({}));
+  await loadPrefs();
+  expect(storedPinnedPersonalAgentIds()).toEqual(["default"]);
+
+  // Malformed and repeated entries are stripped; anything but a list is "never set".
+  await Storage.setItem(
+    "pipi.prefs.v1",
+    JSON.stringify({ pinnedPersonalAgentIds: ["writer", "", "writer", 7, null, "default"] }),
+  );
+  await loadPrefs();
+  expect(storedPinnedPersonalAgentIds()).toEqual(["writer", "default"]);
+  await Storage.setItem("pipi.prefs.v1", JSON.stringify({ pinnedPersonalAgentIds: "default" }));
+  await loadPrefs();
+  expect(storedPinnedPersonalAgentIds()).toEqual(["default"]);
+
+  const pinned = track(() => storedPinnedPersonalAgentIds());
+  const order = track(() => personaOrder());
+  pinned.reset();
+  order.reset();
+
+  // Unpinning everything is the user's own choice: written, kept, and not the default again.
+  setPinnedPersonalAgentIds([]);
+  expect(storedPinnedPersonalAgentIds()).toEqual([]);
+  expect(pinned.runs).toBe(1);
+  expect(order.runs).toBe(0);
+  expect(JSON.parse((await Storage.getItem("pipi.prefs.v1")) ?? "{}").pinnedPersonalAgentIds).toEqual([]);
+  await loadPrefs();
+  expect(storedPinnedPersonalAgentIds()).toEqual([]);
+
+  // Exact rewrites are no-ops; a real change notifies the pins' subscribers, and only them.
+  pinned.reset();
+  order.reset();
+  setPinnedPersonalAgentIds([]);
+  expect(pinned.runs).toBe(0);
+  setPinnedPersonalAgentIds(["default", "writer", "default"]);
+  expect(storedPinnedPersonalAgentIds()).toEqual(["default", "writer"]);
+  expect(pinned.runs).toBe(1);
+  setPinnedPersonalAgentIds(["default", "writer"]);
+  expect(pinned.runs).toBe(1);
+  expect(order.runs).toBe(0);
 });
 
 test("a pipi task worktree is remembered as its owning repository, never as a project", () => {

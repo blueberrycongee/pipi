@@ -968,15 +968,17 @@ test("Pip's delegated sessions stand beside user sessions in both groups while c
   expect(app.count("id:sidebar-recents >> text:Nested coding task")).toBe(1);
 });
 
-test("Pip's pinned row opens the one personal agent, whose folder of notes never joins the projects", async () => {
+test("Pip's pinned tile opens the one personal agent, whose folder of notes never joins the projects", async () => {
   const app = await launch("multi");
   await app.waitFor("text:What are we building?");
-  const PIP = "id:sidebar-pip >> text:Pip";
-  expect(app.count(PIP)).toBe(1);
-  expect(weight(app, PIP)).toBeLessThan(500);
+  // Pip is pinned to the grid: a tile that is its avatar, named by its label.
+  const pipSelected = () => app.accessibility("id:sidebar-pip")?.selected === true;
+  expect(app.accessibility("id:sidebar-pip")?.label).toBe("Pip");
+  expect(app.count("id:sidebar-persona-grid >> id:sidebar-pip")).toBe(1);
+  expect(pipSelected()).toBe(false);
 
   await app.press("id:sidebar-pip");
-  await app.waitUntil(() => weight(app, PIP) > 400);
+  await app.waitUntil(pipSelected);
   expect(app.count("id:sidebar-workspaces >> text:persona")).toBe(0);
   expect(app.count(RECENT_DRAFT)).toBe(0);
   expect(app.count(DRAFT)).toBe(0);
@@ -990,9 +992,9 @@ test("Pip's pinned row opens the one personal agent, whose folder of notes never
 
   // Away and back: the same Pip, not a second one.
   await app.press("id:sidebar-recents >> text:Fix QuickJS GC mark phase");
-  await app.waitUntil(() => weight(app, PIP) < 500 && weight(app, "id:sidebar-recents >> text:Fix QuickJS GC mark phase") > 400);
+  await app.waitUntil(() => !pipSelected() && weight(app, "id:sidebar-recents >> text:Fix QuickJS GC mark phase") > 400);
   await app.press("id:sidebar-pip");
-  await app.waitUntil(() => weight(app, PIP) > 400);
+  await app.waitUntil(pipSelected);
   expect(app.texts().filter((t) => t.includes("already runs as"))).toEqual([]);
   expect(app.count("id:sidebar-workspaces >> text:persona")).toBe(0);
 
@@ -1003,7 +1005,7 @@ test("Pip's pinned row opens the one personal agent, whose folder of notes never
   await app.waitUntil(() => app.count("id:sidebar-recents >> text:work started from pip") === 1);
   expect(app.count("id:sidebar-workspaces >> text:work started from pip")).toBe(1);
   expect(app.count("id:sidebar-workspaces >> text:persona")).toBe(0);
-  expect(app.count(PIP)).toBe(1);
+  expect(app.count("id:sidebar-pip")).toBe(1);
 });
 
 test("cross-workspace session switch preserves row hover reveal and leaves Documents and Archived untouched", async () => {

@@ -160,6 +160,8 @@ interface Prefs {
   personaSessionChoices: Record<string, PersonaSessionChoice>;
   /** Personal agents in the sidebar's pinned order (`"default"` is Pip); ids not currently present are ignored. */
   personaOrder: string[];
+  /** Personal agents pinned to the sidebar's tile grid, in tile order. `null` until the user pins or unpins one (only Pip is pinned then); an empty list is the user's own. */
+  pinnedPersonalAgentIds: string[] | null;
   /** The wallpaper laid under the whole window. */
   wallpaper: WallpaperConfig | null;
   /** Visual shader effect the wallpaper is drawn through. */
@@ -226,6 +228,7 @@ const DEFAULTS: Prefs = {
   agentSessionChoices: {},
   personaSessionChoices: {},
   personaOrder: [],
+  pinnedPersonalAgentIds: null,
   wallpaper: null,
   wallpaperEffect: "none",
   wallpaperHistory: [],
@@ -458,6 +461,7 @@ export async function loadPrefs() {
         agentSessionChoices: agentChoices,
         personaSessionChoices: personaChoices,
         personaOrder: normalizePersonaOrder(parsed.personaOrder),
+        pinnedPersonalAgentIds: Array.isArray(parsed.pinnedPersonalAgentIds) ? normalizePersonaOrder(parsed.pinnedPersonalAgentIds) : null,
         collapsedWorkspaces: normalizeWorkspacePaths(parsed.collapsedWorkspaces),
         recentRanks: normalizeRanks(parsed.recentRanks),
         sessionRanks: normalizeRankMap(parsed.sessionRanks),
@@ -652,6 +656,20 @@ export function setPersonaOrder(order: readonly string[]) {
   const current = prefs().personaOrder;
   if (next.length === current.length && next.every((id, i) => id === current[i])) return;
   change({ personaOrder: next });
+}
+
+/** Pip alone is pinned until the user says otherwise. */
+const DEFAULT_PINNED_PERSONAL_AGENTS: readonly string[] = ["default"];
+/** The personal agents pinned to the sidebar's tile grid, in tile order, as remembered: ids no longer present are the reader's to drop. */
+export const storedPinnedPersonalAgentIds = computed<readonly string[]>(() => prefs().pinnedPersonalAgentIds ?? DEFAULT_PINNED_PERSONAL_AGENTS);
+
+/** Remembers the pinned tiles — an empty list too, which is the user's choice and not the default; identical writes are no-ops. */
+export function setPinnedPersonalAgentIds(ids: readonly string[]) {
+  const next: string[] = [];
+  for (const id of ids) if (id && !next.includes(id)) next.push(id);
+  const current = prefs().pinnedPersonalAgentIds;
+  if (current && next.length === current.length && next.every((id, i) => id === current[i])) return;
+  change({ pinnedPersonalAgentIds: next });
 }
 
 /** The persona-scoped model/thinking pick for one engine: top-level legacy fields first, per-engine picks winning. */

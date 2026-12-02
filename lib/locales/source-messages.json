@@ -1,7 +1,7 @@
 {
   "generatedBy": "scripts/extract-i18n.mjs",
   "description": "Statically extracted English source messages and their Simplified Chinese baseline. Keys are exact English source strings; values are the existing zh translation.",
-  "count": 1312,
+  "count": 1315,
   "messages": {
     "  in {place}": "  于 {place}",
     " · selection": " · 选中的内容",
@@ -853,6 +853,8 @@
     "Permissions: {label}": "权限：{label}",
     "Pick at least {minItems}": "至少选 {minItems} 项",
     "Pick up to {maxItems}": "最多选 {maxItems} 项",
+    "Pin to Grid": "置顶到宫格",
+    "Pinned Super Agents": "置顶的 Super Agent",
     "Pip": "Pip",
     "pipi {v} is available": "pipi {v} 已发布",
     "pipi {v} is ready": "pipi {v} 已就绪",
@@ -927,6 +929,7 @@
     "Remove": "移除",
     "Remove document": "移除文档",
     "Remove file": "移除文件",
+    "Remove from Grid": "移出置顶宫格",
     "Remove from queue": "从队列中移除",
     "Remove From Queue": "从队列中移除",
     "Remove from Sidebar": "从侧边栏移除",

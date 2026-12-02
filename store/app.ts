@@ -18,6 +18,7 @@ import { composeDocMessage, composeReplyMessage, titleWords, type ReplyPart } fr
 import { classifyMediaKind, composeFileMessage, isMarkdownPath, mimeTypeForPath, type FileAttachment } from "../lib/media";
 import { formAnswerText } from "../lib/form-answers";
 import { resolvePersonaCoat, unusedPersonaCoat } from "../lib/persona-coat";
+import { PINNED_MAX, placePersona, type BoardTarget } from "../lib/persona-grid";
 import { answersTo, type ComposerCommand, parseSlashLine } from "../lib/slash";
 import { markPacersSeeded } from "../lib/stream-pacer";
 import { hardBreakLines, roughUserLines, USER_FOLD_LINES, USER_PREFOLD_LINES } from "../lib/user-lines";
@@ -103,6 +104,8 @@ import {
   setPreferredPersonalAgentId,
   preferredRuntimeMode,
   personaOrder,
+  storedPinnedPersonalAgentIds,
+  setPinnedPersonalAgentIds,
   pipCoat,
   readingSize,
   recentWorkspaces,
@@ -893,6 +896,44 @@ export function reorderPersonalAgents(orderedPersonaIds: readonly string[]) {
   }
   for (const id of current) if (!next.includes(id)) next.push(id);
   setPersonaOrder(next);
+}
+
+/** The Super Agents on the sidebar's tile grid, in tile order: the remembered pins that exist, never more than the grid holds. */
+export const pinnedPersonalAgentIds = computed(() => {
+  const known = new Set(personalAgentIds());
+  return storedPinnedPersonalAgentIds()
+    .filter((id) => known.has(id))
+    .slice(0, PINNED_MAX);
+});
+
+/** The Super Agents listed under the grid, in the order the user keeps them. */
+export const listedPersonalAgentIds = computed(() => {
+  const pinned = new Set(pinnedPersonalAgentIds());
+  return personalAgentIds().filter((id) => !pinned.has(id));
+});
+
+/** Puts a Super Agent on the grid or in the list, at `target.index` among the others there. A full grid takes no more. */
+export function placePersonalAgent(personaId: string, target: BoardTarget) {
+  if (!personalAgentIds().includes(personaId)) return;
+  const pinned = pinnedPersonalAgentIds();
+  if (target.zone === "grid" && !pinned.includes(personaId) && pinned.length >= PINNED_MAX) return;
+  const next = placePersona(pinned, listedPersonalAgentIds(), personaId, target);
+  // A pin whose Super Agent the daemon has not listed yet is kept, behind the ones on screen.
+  const unseen = storedPinnedPersonalAgentIds().filter((id) => id !== personaId && !next.pinned.includes(id) && !next.listed.includes(id));
+  batch(() => {
+    setPinnedPersonalAgentIds([...next.pinned, ...unseen]);
+    reorderPersonalAgents([...next.pinned, ...next.listed]);
+  });
+}
+
+/** Pins a Super Agent as the grid's last tile. */
+export function pinPersonalAgent(personaId: string) {
+  placePersonalAgent(personaId, { zone: "grid", index: pinnedPersonalAgentIds().length });
+}
+
+/** Takes a Super Agent off the grid, to the top of the list under it. */
+export function unpinPersonalAgent(personaId: string) {
+  if (pinnedPersonalAgentIds().includes(personaId)) placePersonalAgent(personaId, { zone: "list", index: 0 });
 }
 
 /** The legacy default personal agent (Pip), kept as the zero-configuration entry. */
@@ -2600,6 +2641,7 @@ export async function deletePersonalAgent(sessionId: string): Promise<boolean> {
   if (!gone) return false;
   for (const cleanup of personalAgentCleanups) cleanup({ sessionId, personaId, ...(persona.file ? { file: persona.file } : {}) });
   if (personaOrder().includes(personaId)) setPersonaOrder(personaOrder().filter((id) => id !== personaId));
+  if (storedPinnedPersonalAgentIds().includes(personaId)) setPinnedPersonalAgentIds(storedPinnedPersonalAgentIds().filter((id) => id !== personaId));
   removeDaemonSessionLocal(sessionId);
   toast("success", tf("“{persona}” deleted.", "「{persona}」已删除。", {"persona": daemonSessionTitle(persona)}));
   return true;

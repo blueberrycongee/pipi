@@ -7,14 +7,14 @@ import type { App } from "nsh/test";
 // folder's sessions as ranks over their natural standing. A press that never
 // travels stays a press.
 
-const launch = (scenario: string) =>
+const launch = (scenario: string, prefs: Record<string, unknown> = {}) =>
   open("./Harness.tsx", {
     width: 1180,
     height: 780,
     platform: "macos",
     locale: "en-US",
     clock: {},
-    storage: { "harness.scenario": scenario, "pipi.prefs.v1": "{}" },
+    storage: { "harness.scenario": scenario, "pipi.prefs.v1": JSON.stringify(prefs) },
   });
 
 /** 最近's session rows, top to bottom: the known titles in the order they appear. */
@@ -64,6 +64,7 @@ const personaSeeds = () => {
   ]);
 };
 
+// The Super Agents here are all listed: none on the grid (`PersonaGrid.test.tsx` has the tiles).
 const launchPersonas = (prefs: Record<string, unknown> = {}, reducedMotion = false) =>
   open("./Harness.tsx", {
     width: 1180,
@@ -75,11 +76,11 @@ const launchPersonas = (prefs: Record<string, unknown> = {}, reducedMotion = fal
     storage: {
       "harness.scenario": "welcome",
       "harness.daemonSessions": personaSeeds(),
-      "pipi.prefs.v1": JSON.stringify(prefs),
+      "pipi.prefs.v1": JSON.stringify({ pinnedPersonalAgentIds: [], ...prefs }),
     },
   });
 
-/** The pinned personal-agent rows, top to bottom: the known titles in the order they appear. */
+/** The listed personal-agent rows, top to bottom: the known titles in the order they appear. */
 const personaRowOrder = (app: App, titles = ["Pip", "Researcher", "Writer", "Nova"]) => {
   const texts = app.texts();
   const rows = texts.slice(texts.indexOf("Super Agents") + 1, texts.indexOf("Workspaces"));
@@ -88,7 +89,7 @@ const personaRowOrder = (app: App, titles = ["Pip", "Researcher", "Writer", "Nov
 
 const storedPersonaOrder = (app: App) => (JSON.parse(app.storage()["pipi.prefs.v1"] ?? "{}") as { personaOrder?: string[] }).personaOrder;
 
-test("dragging personal agents reorders the pinned rows and persists; a tap still opens one", async () => {
+test("dragging personal agents reorders the listed rows and persists; a tap still opens one", async () => {
   const app = await launchPersonas();
   await app.waitFor("id:sidebar-persona-researcher");
   expect(personaRowOrder(app)).toEqual(["Pip", "Researcher", "Writer"]);
@@ -181,7 +182,7 @@ test("a new personal agent appends after the saved order, and the next drop prun
 
 
 test("a row that began as the only personal agent becomes draggable when a second arrives", async () => {
-  const app = await launch("welcome");
+  const app = await launch("welcome", { pinnedPersonalAgentIds: [] });
   await app.waitFor("id:sidebar-pip");
   expect(app.count("text:Super Agents")).toBe(1);
 
@@ -204,8 +205,8 @@ test("a row that began as the only personal agent becomes draggable when a secon
   await app.waitUntil(() => JSON.stringify(storedPersonaOrder(app)) === JSON.stringify(["nova", "default"]));
 });
 
-test("a single personal agent does not drag, and the fixed section add button stays undisturbed", async () => {
-  const app = await launch("welcome");
+test("a single personal agent has nowhere to go, and the fixed section add button stays undisturbed", async () => {
+  const app = await launch("welcome", { pinnedPersonalAgentIds: [] });
   await app.waitFor("id:sidebar-pip");
   expect(app.count("text:Super Agents")).toBe(1);
   expect(app.count("id:sidebar-persona-add")).toBe(1);

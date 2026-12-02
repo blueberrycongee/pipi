@@ -1,0 +1,402 @@
+import { expect, open, test } from "nsh/test";
+import type { App } from "nsh/test";
+
+// The Super Agents' board: the pinned tiles (a grid that balances itself) over
+// the list of the rest. A tile is its avatar alone — its name is its label and
+// its tooltip — and a drag carries a Super Agent within the grid, out of it
+// into the list, up from the list onto it, or off to the workspace as a split.
+
+const personaSeed = (personaId: string, title: string, createdAt: number, extra: Record<string, unknown> = {}) => ({
+  id: `s_${personaId}`,
+  title,
+  titleLocked: true,
+  persona: true,
+  personaId,
+  cwd: personaId === "default" ? "/Users/pip/.pipi/persona" : `/Users/pip/.pipi/personas/${personaId}`,
+  agentId: "pi",
+  agentName: "Pi",
+  driver: "pi",
+  runtimeMode: "full-access",
+  status: "idle",
+  unread: false,
+  loaded: true,
+  depth: 0,
+  createdAt,
+  lastActive: createdAt,
+  ...extra,
+});
+
+const NAMES: Record<string, string> = { default: "Pip", researcher: "Researcher", writer: "Writer", coder: "Coder", muse: "Muse" };
+
+const seeds = (ids: string[], extra: Record<string, Record<string, unknown>> = {}) => {
+  const now = Date.now();
+  return JSON.stringify(ids.map((id, i) => personaSeed(id, NAMES[id] ?? id, now - 80_000 + i * 10_000, extra[id])));
+};
+
+const launch = (options: { ids?: string[]; prefs?: Record<string, unknown>; extra?: Record<string, Record<string, unknown>>; reducedMotion?: boolean } = {}) =>
+  open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: options.reducedMotion ?? false,
+    clock: {},
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.daemonSessions": seeds(options.ids ?? ["default", "researcher", "writer"], options.extra),
+      "pipi.prefs.v1": JSON.stringify(options.prefs ?? {}),
+    },
+  });
+
+const selectorOf = (id: string) => (id === "default" ? "id:sidebar-pip" : `id:sidebar-persona-${id}`);
+const GRID = "id:sidebar-persona-grid";
+const LIST = "id:sidebar-persona-list";
+const ALL = ["default", "researcher", "writer", "coder", "muse"];
+
+/** The tiles on the grid, in reading order: rows first, then columns. */
+const tiles = (app: App) =>
+  ALL.filter((id) => app.count(`${GRID} >> ${selectorOf(id)}`) === 1)
+    .map((id) => ({ id, at: app.layout(`${GRID} >> ${selectorOf(id)}`)! }))
+    .sort((a, b) => a.at.y - b.at.y || a.at.x - b.at.x);
+const tileIds = (app: App) => tiles(app).map((tile) => tile.id);
+/** How many tiles each grid row holds, top to bottom. */
+const rowsOf = (app: App) => {
+  const counts = new Map<number, number>();
+  for (const tile of tiles(app)) counts.set(Math.round(tile.at.y), (counts.get(Math.round(tile.at.y)) ?? 0) + 1);
+  return [...counts.entries()].sort((a, b) => a[0] - b[0]).map(([, count]) => count);
+};
+/** The rows under the grid, top to bottom. */
+const listIds = (app: App) =>
+  ALL.filter((id) => app.count(`${LIST} >> ${selectorOf(id)}`) === 1).sort(
+    (a, b) => app.layout(`${LIST} >> ${selectorOf(a)}`)!.y - app.layout(`${LIST} >> ${selectorOf(b)}`)!.y,
+  );
+
+const prefsOf = (app: App) => JSON.parse(app.storage()["pipi.prefs.v1"] ?? "{}") as { pinnedPersonalAgentIds?: string[] | null; personaOrder?: string[] };
+const storedPins = (app: App) => prefsOf(app).pinnedPersonalAgentIds;
+const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+/** `dragAndHold` where the target has it, the whole drag where it does not; `false` says the drag already ended. */
+async function holdOrDrag(app: App, selector: string, by: { x: number; y: number }): Promise<boolean> {
+  try {
+    await app.dragAndHold(selector, by);
+    return true;
+  } catch (error) {
+    if (!String(error).includes("`dragAndHold` runs headless")) throw error;
+    await app.drag(selector, by);
+    return false;
+  }
+}
+
+/** The drop's flight home and the tile or row taking over from the preview. */
+const settle = (app: App) => app.wait(700);
+
+test("only Pip is pinned by default: a tile that is its avatar, the rest listed under it", async () => {
+  const app = await launch();
+  await app.waitFor("id:sidebar-persona-researcher");
+  expect(tileIds(app)).toEqual(["default"]);
+  expect(listIds(app)).toEqual(["researcher", "writer"]);
+  expect(storedPins(app) ?? null).toBe(null);
+
+  // The tile says its name to assistive tech and the tooltip, never on its face.
+  expect(app.count(`${GRID} >> text:Pip`)).toBe(0);
+  expect(app.accessibility("id:sidebar-pip")?.label).toBe("Pip");
+  expect(app.accessibility("id:sidebar-pip")?.role).toBe("button");
+
+  // One tile takes the board's whole width, over the list.
+  const tile = app.layout("id:sidebar-pip")!;
+  const row = app.layout("id:sidebar-persona-researcher")!;
+  expect(Math.round(tile.width)).toBe(Math.round(row.width));
+  expect(tile.height).toBeGreaterThan(39);
+  expect(tile.height).toBeLessThan(45);
+  expect(row.y).toBeGreaterThan(tile.y + tile.height);
+
+  // A press opens it in the tab in hand, and the tile wears the selection.
+  expect(app.accessibility("id:sidebar-pip")?.selected).toBe(false);
+  await app.press("id:sidebar-pip");
+  await app.waitFor("text:Hey, I'm Pip.");
+  expect(app.accessibility("id:sidebar-pip")?.selected).toBe(true);
+  expect(app.count("id:sidebar-pip-selected")).toBe(1);
+  expect(app.count("id:tab-1")).toBe(0);
+});
+
+test("the menu pins and unpins, and the grid balances itself as it fills", async () => {
+  const app = await launch({ ids: ["default", "researcher", "writer", "coder", "muse"] });
+  await app.waitFor("id:sidebar-persona-muse");
+  expect(rowsOf(app)).toEqual([1]);
+
+  await app.rightClick("id:sidebar-persona-researcher");
+  const labels = (app.menu() ?? []).map((entry) => entry.label);
+  expect(labels).toContain("Pin to Grid");
+  expect(labels).toContain("Open in New Tab");
+  expect(labels).toContain("Split Right");
+  expect(labels).toContain("Rename…");
+  expect(labels).toContain("Delete Super Agent…");
+  await app.chooseMenuItem("Pin to Grid");
+  await app.waitUntil(() => same(tileIds(app), ["default", "researcher"]));
+  expect(rowsOf(app)).toEqual([2]);
+  expect(listIds(app)).toEqual(["writer", "coder", "muse"]);
+  await app.waitUntil(() => same(storedPins(app), ["default", "researcher"]));
+
+  await app.rightClick("id:sidebar-persona-writer");
+  await app.chooseMenuItem("Pin to Grid");
+  await app.waitUntil(() => same(rowsOf(app), [3]));
+
+  // Four are a square, not three and a stray.
+  await app.rightClick("id:sidebar-persona-coder");
+  await app.chooseMenuItem("Pin to Grid");
+  await app.waitUntil(() => same(rowsOf(app), [2, 2]));
+
+  // Five: three over two, the second row from the left.
+  await app.rightClick("id:sidebar-persona-muse");
+  await app.chooseMenuItem("Pin to Grid");
+  await app.waitUntil(() => same(rowsOf(app), [3, 2]));
+  expect(tileIds(app)).toEqual(["default", "researcher", "writer", "coder", "muse"]);
+  expect(listIds(app)).toEqual([]);
+  const laid = tiles(app);
+  expect(Math.round(laid[3].at.x)).toBe(Math.round(laid[0].at.x));
+  expect(Math.round(laid[3].at.width)).toBe(Math.round(laid[0].at.width));
+
+  // A tile's menu takes it back off the grid, to the top of the list.
+  await app.rightClick("id:sidebar-persona-writer");
+  const pinnedLabels = (app.menu() ?? []).map((entry) => entry.label);
+  expect(pinnedLabels).toContain("Remove from Grid");
+  expect(pinnedLabels).not.toContain("Pin to Grid");
+  await app.chooseMenuItem("Remove from Grid");
+  await app.waitUntil(() => same(rowsOf(app), [2, 2]));
+  expect(tileIds(app)).toEqual(["default", "researcher", "coder", "muse"]);
+  expect(listIds(app)).toEqual(["writer"]);
+  expect(app.count(`${LIST} >> text:Writer`)).toBe(1);
+  await app.waitUntil(() => same(storedPins(app), ["default", "researcher", "coder", "muse"]));
+});
+
+test("Pip itself can leave the grid, and an emptied grid is remembered as empty", async () => {
+  const app = await launch();
+  await app.waitFor("id:sidebar-persona-researcher");
+  await app.rightClick("id:sidebar-pip");
+  await app.chooseMenuItem("Remove from Grid");
+  await app.waitUntil(() => same(listIds(app), ["default", "researcher", "writer"]));
+  expect(tileIds(app)).toEqual([]);
+  expect(app.layout(GRID)?.height ?? 0).toBe(0);
+  expect(app.count(`${LIST} >> text:Pip`)).toBe(1);
+  await app.waitUntil(() => same(storedPins(app), []));
+
+  await app.rightClick("id:sidebar-pip");
+  await app.chooseMenuItem("Pin to Grid");
+  await app.waitUntil(() => same(tileIds(app), ["default"]));
+  await app.waitUntil(() => same(storedPins(app), ["default"]));
+});
+
+test("saved pins come back in their order, without the ones that are gone", async () => {
+  const app = await launch({ prefs: { pinnedPersonalAgentIds: ["writer", "retired", "default"] } });
+  await app.waitFor("id:sidebar-persona-researcher");
+  expect(tileIds(app)).toEqual(["writer", "default"]);
+  expect(rowsOf(app)).toEqual([2]);
+  expect(listIds(app)).toEqual(["researcher"]);
+});
+
+test("a tile dragged along the grid takes the slot under the pointer", async () => {
+  const app = await launch({ prefs: { pinnedPersonalAgentIds: ["default", "researcher", "writer"] } });
+  await app.waitFor("id:sidebar-persona-researcher");
+  expect(tileIds(app)).toEqual(["default", "researcher", "writer"]);
+  const first = app.layout("id:sidebar-pip")!.x;
+  const step = app.layout("id:sidebar-persona-researcher")!.x - first;
+
+  // A wiggle that never travels stays a wiggle.
+  await app.drag("id:sidebar-pip", { x: 3, y: 3 });
+  expect(tileIds(app)).toEqual(["default", "researcher", "writer"]);
+  expect(app.count("id:sidebar-drag-lift")).toBe(0);
+
+  const held = await holdOrDrag(app, "id:sidebar-pip", { x: step * 2, y: 0 });
+  if (held) {
+    expect(app.count("id:sidebar-drag-lift")).toBe(1);
+    expect(app.count("id:sidebar-persona-slot")).toBe(1);
+    // The others have already made room: the preview is the layout a release leaves.
+    await app.wait(500);
+    expect(Math.round(app.layout("id:sidebar-persona-researcher")!.x)).toBe(Math.round(first));
+    expect(Math.round(app.layout("id:sidebar-persona-writer")!.x)).toBe(Math.round(first + step));
+    await app.drop();
+  }
+  await settle(app);
+  expect(tileIds(app)).toEqual(["researcher", "writer", "default"]);
+  expect(app.count("id:sidebar-drag-lift")).toBe(0);
+  await app.waitUntil(() => same(storedPins(app), ["researcher", "writer", "default"]));
+
+  // A plain press after the drag still opens the tile rather than dragging it.
+  await app.press("id:sidebar-persona-writer");
+  await app.waitFor("text:Hey, I'm Writer.");
+  expect(tileIds(app)).toEqual(["researcher", "writer", "default"]);
+});
+
+test("a tile dragged under the grid becomes a row where the line showed, and the grid closes up", async () => {
+  const app = await launch({ ids: ["default", "researcher", "writer", "coder"], prefs: { pinnedPersonalAgentIds: ["default", "researcher"] } });
+  await app.waitFor("id:sidebar-persona-coder");
+  expect(rowsOf(app)).toEqual([2]);
+  expect(listIds(app)).toEqual(["writer", "coder"]);
+  const half = app.layout("id:sidebar-pip")!.width;
+
+  // Down past the grid's foot and the first row's middle: between Writer and Coder.
+  const held = await holdOrDrag(app, "id:sidebar-persona-researcher", { x: -20, y: 80 });
+  if (held) {
+    expect(app.count("id:sidebar-drag-lift")).toBe(1);
+    expect(app.count("id:sidebar-drop-line")).toBe(1);
+    expect(app.count("id:sidebar-persona-slot")).toBe(0);
+    await app.wait(500);
+    // The tile left behind already has the whole grid to itself.
+    expect(app.layout("id:sidebar-pip")!.width).toBeGreaterThan(half * 1.8);
+    await app.drop();
+  }
+  await settle(app);
+  expect(tileIds(app)).toEqual(["default"]);
+  expect(listIds(app)).toEqual(["writer", "researcher", "coder"]);
+  expect(app.count("id:sidebar-drop-line")).toBe(0);
+  await app.waitUntil(() => same(storedPins(app), ["default"]));
+  await app.waitUntil(() => same(prefsOf(app).personaOrder, ["default", "writer", "researcher", "coder"]));
+});
+
+test("a row dragged up onto the grid becomes a tile at the slot under the pointer", async () => {
+  const app = await launch({ ids: ["default", "researcher", "writer", "coder"], prefs: { pinnedPersonalAgentIds: ["default", "researcher", "writer"] } });
+  await app.waitFor("id:sidebar-persona-coder");
+  expect(rowsOf(app)).toEqual([3]);
+  expect(listIds(app)).toEqual(["coder"]);
+
+  // Up into the first tile: three in a row become a square, Coder first.
+  const row = app.layout("id:sidebar-persona-coder")!;
+  const first = app.layout("id:sidebar-pip")!;
+  const by = { x: first.x + first.width / 2 - (row.x + row.width / 2), y: first.y + first.height / 2 - (row.y + row.height / 2) };
+  const held = await holdOrDrag(app, "id:sidebar-persona-coder", by);
+  if (held) {
+    expect(app.count("id:sidebar-drag-lift")).toBe(1);
+    expect(app.count("id:sidebar-persona-slot")).toBe(1);
+    expect(app.count("id:sidebar-drop-line")).toBe(0);
+    await app.drop();
+  }
+  await settle(app);
+  expect(tileIds(app)).toEqual(["coder", "default", "researcher", "writer"]);
+  expect(rowsOf(app)).toEqual([2, 2]);
+  expect(listIds(app)).toEqual([]);
+  expect(app.count(`${GRID} >> text:Coder`)).toBe(0);
+  await app.waitUntil(() => same(storedPins(app), ["coder", "default", "researcher", "writer"]));
+});
+
+test("an empty grid opens a slot for the row dragged up to it", async () => {
+  const app = await launch({ prefs: { pinnedPersonalAgentIds: [] } });
+  await app.waitFor("id:sidebar-persona-researcher");
+  expect(tileIds(app)).toEqual([]);
+  expect(listIds(app)).toEqual(["default", "researcher", "writer"]);
+  expect(app.count("id:sidebar-persona-slot")).toBe(0);
+
+  const held = await holdOrDrag(app, "id:sidebar-persona-writer", { x: 10, y: -90 });
+  if (held) {
+    expect(app.count("id:sidebar-persona-slot")).toBe(1);
+    await app.drop();
+  }
+  await settle(app);
+  expect(tileIds(app)).toEqual(["writer"]);
+  expect(listIds(app)).toEqual(["default", "researcher"]);
+  await app.waitUntil(() => same(storedPins(app), ["writer"]));
+});
+
+test("Escape, or a release far from the board, hands a drag back with nothing left behind", async () => {
+  const app = await launch({ prefs: { pinnedPersonalAgentIds: ["default", "researcher"] } });
+  await app.waitFor("id:sidebar-persona-writer");
+  const before = JSON.stringify(prefsOf(app));
+
+  const held = await holdOrDrag(app, "id:sidebar-persona-researcher", { x: -20, y: 70 });
+  if (held) {
+    expect(app.count("id:sidebar-drop-line")).toBe(1);
+    await app.keyboard.press("escape");
+    expect(app.count("id:sidebar-drop-line")).toBe(0);
+    expect(app.count("id:sidebar-drag-lift")).toBe(0);
+    await app.drop();
+    await settle(app);
+    expect(tileIds(app)).toEqual(["default", "researcher"]);
+    expect(listIds(app)).toEqual(["writer"]);
+    expect(JSON.stringify(prefsOf(app))).toBe(before);
+  }
+
+  // Far below the board there is nowhere to land: the tile springs home.
+  await app.drag("id:sidebar-persona-researcher", { x: 0, y: 420 });
+  await settle(app);
+  expect(tileIds(app)).toEqual(["default", "researcher"]);
+  expect(listIds(app)).toEqual(["writer"]);
+  expect(app.count("id:sidebar-drag-lift")).toBe(0);
+  expect(app.count("id:sidebar-persona-slot")).toBe(0);
+  expect(JSON.stringify(prefsOf(app))).toBe(before);
+  expect(app.viewStyle("id:sidebar-persona-researcher")?.effectiveOpacity).toBe(1);
+});
+
+test("reduced motion lands every move at once", async () => {
+  const app = await launch({ prefs: { pinnedPersonalAgentIds: ["default", "researcher"] }, reducedMotion: true });
+  await app.waitFor("id:sidebar-persona-writer");
+
+  await app.drag("id:sidebar-persona-researcher", { x: -20, y: 45 });
+  await app.wait(50);
+  expect(tileIds(app)).toEqual(["default"]);
+  expect(listIds(app)).toEqual(["researcher", "writer"]);
+  expect(app.viewStyle("id:sidebar-persona-researcher")?.effectiveOpacity).toBe(1);
+  expect(app.count("id:sidebar-drag-lift")).toBe(0);
+
+  const row = app.layout("id:sidebar-persona-writer")!;
+  const tile = app.layout("id:sidebar-pip")!;
+  await app.drag("id:sidebar-persona-writer", { x: 60, y: tile.y + tile.height / 2 - (row.y + row.height / 2) });
+  await app.wait(50);
+  expect(tileIds(app)).toEqual(["default", "writer"]);
+  expect(listIds(app)).toEqual(["researcher"]);
+  await app.waitUntil(() => same(storedPins(app), ["default", "writer"]));
+});
+
+test("a tile shows unread and running, and its tooltip names it", async () => {
+  const app = await launch({
+    prefs: { pinnedPersonalAgentIds: ["default", "researcher", "writer"] },
+    extra: { researcher: { unread: true, unreadCount: 3 }, writer: { status: "working" } },
+  });
+  await app.waitFor("id:sidebar-persona-researcher");
+  expect(app.count("id:sidebar-persona-researcher-unread")).toBe(1);
+  expect(app.count("id:sidebar-persona-researcher-unread >> text:3")).toBe(1);
+  expect(app.accessibility("id:sidebar-persona-researcher-unread")?.label).toBe("3 unread messages");
+  expect(app.count("id:sidebar-pip-unread")).toBe(0);
+
+  expect(app.count("id:sidebar-persona-writer-running")).toBe(1);
+  expect(app.count("id:sidebar-pip-running")).toBe(0);
+  expect(app.count("id:sidebar-persona-researcher-running")).toBe(0);
+
+  await app.hover("id:sidebar-persona-researcher");
+  await app.wait(600);
+  await app.waitFor("text:Researcher · 3 unread messages");
+  await app.hover("id:sidebar-persona-writer");
+  await app.wait(600);
+  await app.waitFor("text:Writer · Working");
+});
+
+test("a modified or middle press opens a tile in a new tab", async () => {
+  const app = await launch({ prefs: { pinnedPersonalAgentIds: ["default", "researcher"] } });
+  await app.waitFor("id:sidebar-persona-researcher");
+  await app.press("id:sidebar-pip");
+  await app.waitFor("text:Hey, I'm Pip.");
+  expect(app.count("id:tab-1")).toBe(0);
+
+  await app.keyboard.down("mod");
+  await app.press("id:sidebar-persona-researcher");
+  await app.keyboard.up("mod");
+  await app.waitFor("id:tab-1");
+  await app.waitFor("text:Hey, I'm Researcher.");
+  expect(tileIds(app)).toEqual(["default", "researcher"]);
+});
+
+test("a tile dragged into the workspace becomes a split, and stays pinned", async () => {
+  const app = await launch({ prefs: { pinnedPersonalAgentIds: ["default", "researcher"] } });
+  await app.waitFor("id:sidebar-persona-researcher");
+  const before = JSON.stringify(prefsOf(app));
+
+  await app.dragAndHold("id:sidebar-persona-researcher", { x: 860, y: 160 });
+  await app.waitFor("id:split-drop-right");
+  // The board let go of it: no preview, no slot, the tile back in its place.
+  expect(app.count("id:sidebar-drag-lift")).toBe(0);
+  expect(app.count("id:sidebar-persona-slot")).toBe(0);
+  expect(app.count("id:sidebar-drop-line")).toBe(0);
+  expect(app.viewStyle("id:sidebar-persona-researcher")?.effectiveOpacity).toBe(1);
+  await app.drop();
+  await app.waitFor("id:split-pane");
+  expect(tileIds(app)).toEqual(["default", "researcher"]);
+  expect(JSON.stringify(prefsOf(app))).toBe(before);
+});

@@ -49,11 +49,11 @@ import {
   pendingSession,
   personaCoatOf,
   personalAgentIds,
+  pinnedPersonalAgentIds,
   placeLabel,
   projectCwdOf,
   removeDaemonSession,
   removeSession,
-  reorderPersonalAgents,
   savedSessions,
   sessionDisplayTitle,
   sessionsReady,
@@ -321,7 +321,6 @@ function animateSidebarList() {
 
 /** The row ids of `list` in display order — what a drop writes back. */
 function orderedIds(list: string): string[] {
-  if (list === "personas") return personalAgentIds();
   if (list === "workspaces") return [...shownProjects()];
   if (list === "recents") {
     return recents()
@@ -385,9 +384,7 @@ function nextRanks(ordered: string[], moved: string, list: string, ranks: Record
 }
 
 function writeOrder(list: string, moved: string, ordered: string[]) {
-  if (list === "personas") {
-    reorderPersonalAgents(ordered);
-  } else if (list === "workspaces") {
+  if (list === "workspaces") {
     reorderWorkspaces(ordered);
   } else if (list === "recents") {
     setRecentRankOverrides(nextRanks(ordered, moved, list, recentRankOverrides()));
@@ -2057,6 +2054,7 @@ function SidebarTree() {
     [
       projects().join(";"),
       personalAgentIds().join(";"),
+      pinnedPersonalAgentIds().join(";"),
       allRecents()
         .map((item) => item.id)
         .join(";"),
