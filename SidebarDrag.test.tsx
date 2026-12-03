@@ -2,7 +2,7 @@ import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
 
 // Drag-to-reorder in the sidebar: a held row dragged past a few points follows
-// the pointer, a drop line marks where it lands, and its release writes the
+// the pointer while the rows it passes make room, and its release writes the
 // order to prefs — workspaces as the new folder order, Recent's and each
 // folder's sessions as ranks over their natural standing. A press that never
 // travels stays a press.
@@ -103,7 +103,7 @@ test("dragging personal agents reorders the listed rows and persists; a tap stil
   const held = await holdOrDrag(app, "id:sidebar-personas >> text:Pip", { x: 30, y: 80 });
   if (held) {
     expect(app.count("id:sidebar-drag-lift")).toBe(1);
-    expect(app.count("id:sidebar-drop-line")).toBe(1);
+    expect(app.count("id:sidebar-drop-line")).toBe(0);
     await app.drop();
   }
   await app.wait(100);
@@ -152,7 +152,7 @@ test("Escape hands a personal-agent drag back where it started", async () => {
 
   const held = await holdOrDrag(app, "id:sidebar-personas >> text:Pip", { x: 30, y: 80 }, false);
   if (!held) return;
-  expect(app.count("id:sidebar-drop-line")).toBe(1);
+  expect(app.count("id:sidebar-drop-line")).toBe(0);
   await app.keyboard.press("escape");
   expect(app.count("id:sidebar-drop-line")).toBe(0);
   expect(app.count("id:sidebar-drag-lift")).toBe(0);
@@ -197,7 +197,7 @@ test("a row that began as the only personal agent becomes draggable when a secon
   const held = await holdOrDrag(app, "id:sidebar-personas >> text:Pip", { x: 30, y: 40 });
   if (held) {
     expect(app.count("id:sidebar-drag-lift")).toBe(1);
-    expect(app.count("id:sidebar-drop-line")).toBe(1);
+    expect(app.count("id:sidebar-drop-line")).toBe(0);
     await app.drop();
   }
   await app.wait(100);
@@ -241,12 +241,12 @@ test("dragging a recent row reorders Recent; a tap still opens the session", asy
   expect(recentOrder(app, titles)).toEqual(titles);
   expect(app.count("id:sidebar-drop-line")).toBe(0);
 
-  // Held mid-drag, the row lifts above the list and the drop line marks
-  // where it would land.
+  // Held mid-drag, the row lifts above the list and the rows it passes make
+  // room where it would land.
   const held = await holdOrDrag(app, "id:sidebar-recents >> text:Look around and tell me what this project is", { x: 30, y: 40 });
   if (held) {
     expect(app.count("id:sidebar-drag-lift")).toBe(1);
-    expect(app.count("id:sidebar-drop-line")).toBe(1);
+    expect(app.count("id:sidebar-drop-line")).toBe(0);
     await app.drop();
   }
   expect(app.count("id:sidebar-drag-lift")).toBe(0);
@@ -299,7 +299,7 @@ test("Escape hands a drag back where it started", async () => {
 
   const held = await holdOrDrag(app, "id:sidebar-recents >> text:Look around and tell me what this project is", { x: 30, y: 40 }, false);
   if (!held) return;
-  expect(app.count("id:sidebar-drop-line")).toBe(1);
+  expect(app.count("id:sidebar-drop-line")).toBe(0);
   await app.keyboard.press("escape");
   expect(app.count("id:sidebar-drop-line")).toBe(0);
   expect(app.count("id:sidebar-drag-lift")).toBe(0);
@@ -417,24 +417,19 @@ test("a document stands in Documents, drags as one of them, and opens from there
   await app.waitFor("id:sidebar-docs >> text:Charlie brief");
   const titles = ["Charlie brief", "Bravo brief", "Alpha brief"];
   /** The document rows in Documents, top to bottom: the known titles in the order they appear. */
-  const docOrder = () => {
-    const texts = app.texts();
-    const rows = texts.slice(texts.indexOf("Documents") + 1);
-    return titles.filter((title) => rows.includes(title)).sort((a, b) => rows.indexOf(a) - rows.indexOf(b));
-  };
-  /** The document titles inside Recent's slice of the sidebar — documents have their own group now. */
-  const docsInRecent = () => {
-    const texts = app.texts();
-    const rows = texts.slice(texts.indexOf("Recent") + 1, texts.indexOf("Documents"));
-    return titles.filter((title) => rows.includes(title));
-  };
+  const docOrder = () =>
+    titles
+      .filter((title) => app.count(`id:sidebar-docs >> text:${title}`) === 1)
+      .sort((a, b) => app.layout(`id:sidebar-docs >> text:${a}`)!.y - app.layout(`id:sidebar-docs >> text:${b}`)!.y);
+  /** The document titles inside Recent — documents have their own group now. */
+  const docsInRecent = () => titles.filter((title) => app.count(`id:sidebar-recents >> text:${title}`) > 0);
   expect(docOrder()).toEqual(titles);
   expect(docsInRecent()).toEqual([]);
 
   const held = await holdOrDrag(app, "id:sidebar-docs >> text:Charlie brief", { x: 30, y: 40 });
   if (held) {
     expect(app.count("id:sidebar-drag-lift")).toBe(1);
-    expect(app.count("id:sidebar-drop-line")).toBe(1);
+    expect(app.count("id:sidebar-drop-line")).toBe(0);
     await app.drop();
   }
   await app.wait(100);

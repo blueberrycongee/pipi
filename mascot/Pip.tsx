@@ -1,7 +1,7 @@
 import { Canvas, cleanup, createAnimatedValue, createMotion, effect, reduceMotion, signal, token, View } from "nsh";
 import type { AnimatedValue, CanvasRenderingContext2D, Motion, MotionName, MotionSpec } from "nsh";
 import { pipCoat } from "../store/prefs";
-import { BREATH_MS } from "../ui/motion";
+import { appForeground, BREATH_MS } from "../ui/motion";
 import { BOUNDS, GRID, LINE_PAINT, pip, silhouette, tailPivot, type CoatId, type Mood, type Paint, type Path, type Shape } from "./geometry";
 
 export type { CoatId, Mood } from "./geometry";
@@ -131,8 +131,9 @@ export function Pip(props: { size: number; mood?: Mood; coat?: CoatId; still?: b
   effect(() => {
     const now = mood();
     const size = props.size;
+    const foreground = appForeground();
     rest();
-    if (props.still || reduceMotion()) return;
+    if (props.still || reduceMotion() || !foreground) return;
     const plan = pipMotionPlan(now, size);
     pipMotionObserver?.({ type: "start", mood: now, plan });
     if (plan.blink === "once") blinkTimer = setTimeout(blinkOnce, 1200 + Math.random() * 2000);

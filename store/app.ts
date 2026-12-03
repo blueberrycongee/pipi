@@ -70,7 +70,7 @@ import { killAllSidecars, SidecarError } from "../pi/sidecar";
 import { type Row, pippiDeliveries, sameVisualRows, Transcript, withoutPreamble, withoutImageNotes } from "../pi/transcript";
 import { displayRowIds } from "../pi/turns";
 import type { IconName } from "../ui/Icon";
-import { enableLiveRowEntrance, markRowsSeen } from "../ui/motion";
+import { appForeground, enableLiveRowEntrance, markRowsSeen } from "../ui/motion";
 import { currentSmsBubbleInnerWidth, launchSmsThrow } from "../ui/pip-throw";
 import { clearCollapsedPersonaBirth, markPersonaBirthRowsSeen, reservePersonaBirth } from "../ui/persona-birth";
 import { backend, NoPickerError } from "./backend";
@@ -1737,6 +1737,10 @@ interface QueuedSend {
 }
 const queuedSends = new Map<string, QueuedSend>();
 
+function dropQueuedSendsFor(held: Transcript) {
+  for (const [id, sent] of queuedSends) if (sent.held === held) queuedSends.delete(id);
+}
+
 /** One visible bubble of a personal-agent burst, already staged but not yet the model's. */
 interface BurstItem {
   held: Transcript;
@@ -1806,6 +1810,20 @@ interface BurstMemory {
 
 /** Warm in-memory knowledge of which joined wire message stood for which bubbles, by conversation. */
 const burstMemories = new Map<string, BurstMemory[]>();
+const BURST_MEMORY_SESSIONS_LIMIT = 24;
+
+/** Burst restore keeps structure and counts, never a duplicate base64 payload; path-backed images keep only their paths. */
+function burstMemoryImageBlocks(row: Extract<Row, { kind: "user" }>): ImageContent[] | undefined {
+  const blocks = row.imageBlocks
+    ?.map((img) => {
+      if (!img.data) return img;
+      if (!(img.cachePath || img.path)) return undefined;
+      const { data: _data, ...stored } = img;
+      return stored as ImageContent;
+    })
+    .filter((img): img is ImageContent => img !== undefined);
+  return blocks?.length ? blocks : undefined;
+}
 
 function rememberBurstMemory(session: string, items: BurstItem[]) {
   const held = items[0]?.held;
@@ -1814,14 +1832,43 @@ function rememberBurstMemory(session: string, items: BurstItem[]) {
   const parts = items
     .map((item) => rows.find((row) => row.kind === "user" && row.id === item.rowId))
     .filter((row): row is Extract<Row, { kind: "user" }> => row?.kind === "user")
-    .map((row) => ({ text: row.text, images: row.images, ...(row.imageBlocks?.length ? { imageBlocks: row.imageBlocks } : {}), ...(row.reply ? { reply: row.reply } : {}) }));
+    .map((row) => {
+      const imageBlocks = burstMemoryImageBlocks(row);
+      return { text: row.text, images: row.images, ...(imageBlocks?.length ? { imageBlocks } : {}), ...(row.reply ? { reply: row.reply } : {}) };
+    });
   if (parts.length !== items.length || parts.length < 2) return;
   const file = state()?.sessionFile ?? currentDaemonSession()?.file;
   const memory: BurstMemory = { key: items[0].burstKey, ...(file ? { file } : {}), parts };
   for (const key of new Set([session, openDaemonId(), file].filter((key): key is string => Boolean(key)))) {
     const list = [...(burstMemories.get(key) ?? []), memory].slice(-12);
+    burstMemories.delete(key);
     burstMemories.set(key, list);
+    while (burstMemories.size > BURST_MEMORY_SESSIONS_LIMIT) {
+      const oldest = burstMemories.keys().next().value;
+      if (oldest === undefined) break;
+      burstMemories.delete(oldest);
+    }
   }
+}
+
+/** Test hook for the same bounded burst-memory write path used by persona sends. */
+export function _rememberBurstMemoryForTest(session: string, items: BurstItem[]) {
+  rememberBurstMemory(session, items);
+}
+
+/** Diagnostic bound used by long-session memory tests. */
+export function burstMemoryStats(): { keys: number; entries: number; inlineImages: number } {
+  let entries = 0;
+  let inlineImages = 0;
+  for (const memories of burstMemories.values()) {
+    entries += memories.length;
+    for (const memory of memories) {
+      for (const part of memory.parts) {
+        inlineImages += (part.imageBlocks ?? []).filter((img) => Boolean(img.data)).length;
+      }
+    }
+  }
+  return { keys: burstMemories.size, entries, inlineImages };
 }
 
 function restoreBurstMemories(target: Transcript, file: string | undefined, daemonId: string | undefined) {
@@ -1841,9 +1888,14 @@ let queueEditing = false;
 /** Forgets the sends whose bubbles no longer wait: delivered, taken back, or left with their conversation. */
 function pruneQueuedSends() {
   if (!queuedSends.size) return;
-  const waiting = new Set<string>();
-  for (const row of transcript.rows()) if (row.kind === "user" && row.queued) waiting.add(row.id);
-  for (const [id, sent] of queuedSends) if (sent.held === transcript && !waiting.has(id)) queuedSends.delete(id);
+  const waitingByHeld = new Map<Transcript, Set<string>>();
+  for (const sent of queuedSends.values()) {
+    if (waitingByHeld.has(sent.held)) continue;
+    const waiting = new Set<string>();
+    for (const row of sent.held.rows()) if (row.kind === "user" && row.queued) waiting.add(row.id);
+    waitingByHeld.set(sent.held, waiting);
+  }
+  for (const [id, sent] of queuedSends) if (!waitingByHeld.get(sent.held)?.has(id)) queuedSends.delete(id);
 }
 /** Holds a detached client's pipe open briefly when an in-flight `send()` is finishing attachment reads before writing its prompt. */
 const clientSendHolds = new Map<PiClient, Set<Promise<void>>>();
@@ -1857,11 +1909,36 @@ function hasActiveOrQueuedWork(): boolean {
   return running() || bashRunning() || Boolean(state()?.isCompacting) || hasQueuedMessages() || pendingSendCount > 0;
 }
 
-/** Publishes the transcript to the screen: synchronized to display VSync, at most once a frame. */
+/** Publishes the transcript to the screen: synchronized to display VSync, at most once a frame.
+ * A window nobody is looking at schedules nothing — the transcript keeps every delta,
+ * and returning to the foreground publishes it in one flush. */
 function flushSoon() {
   if (flushFrame !== undefined) return;
+  if (!appForeground()) return;
   flushFrame = requestAnimationFrame(flush);
 }
+
+/* The streaming rail answers to the window: leaving the foreground drops a frame
+ * already scheduled (its flush would paint nothing anyone can see), and coming
+ * back publishes what the transcript took in meanwhile in one synchronous flush —
+ * no catch-up parade of invisible frames. */
+let flushSuspended = false;
+effect(() => {
+  const foreground = appForeground();
+  untracked(() => {
+    if (foreground) {
+      if (!flushSuspended) return;
+      flushSuspended = false;
+      flush();
+      return;
+    }
+    flushSuspended = true;
+    if (flushFrame !== undefined) {
+      cancelAnimationFrame(flushFrame);
+      flushFrame = undefined;
+    }
+  });
+});
 
 /**
  * Wakes a flush for the soonest staged bubble the queue reconcile marked for
@@ -1915,6 +1992,7 @@ function stashTranscript() {
   // immediate restore. bashRunning is not stashed — a shell task has no rows
   // of its own to preserve. An empty transcript is not worth caching.
   const previous = transcript;
+  dropQueuedSendsFor(previous);
   const previousPersona = Boolean(did ? daemonSessionOfId(did)?.persona : file ? daemonSessionByFile(file)?.persona : isPersonaSession());
   if (personaOf.get(previous) === undefined) personaOf.set(previous, previousPersona);
   transcript = new Transcript(() => activeLanguage(), { persona: () => isPersonaSession() });
@@ -2259,6 +2337,23 @@ function sameSemanticValue(left: unknown, right: unknown): boolean {
 
 const sameDaemonSession = (left: DaemonSession, right: DaemonSession) => sameSemanticValue(left, right);
 
+const DAEMON_SESSION_REFRESH_TRAILING_MS = 1500;
+const daemonSessionRefreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+/** Background daemon metadata settles into one trailing workspace scan per cwd instead of one helper process per push. */
+function scheduleDaemonSessionRefresh(cwd: string | undefined) {
+  if (!cwd) return;
+  const existing = daemonSessionRefreshTimers.get(cwd);
+  if (existing) clearTimeout(existing);
+  daemonSessionRefreshTimers.set(
+    cwd,
+    setTimeout(() => {
+      daemonSessionRefreshTimers.delete(cwd);
+      void refreshSessions(cwd);
+    }, DAEMON_SESSION_REFRESH_TRAILING_MS),
+  );
+}
+
 export function upsertDaemonSession(session: DaemonSession) {
   if (pendingDaemonReadClears.has(session.id)) {
     if (session.unread || (session.unreadCount ?? 0) > 0) {
@@ -2303,7 +2398,7 @@ export function upsertDaemonSession(session: DaemonSession) {
     if (!visited.has(session.file)) cacheVisitedTranscript(session.file, undefined, stashed);
   }
   // The open session's rows refresh through its own stream (a settle re-lists, as before); every
-  // other session reports only here — a status, title or file change re-reads its workspace list.
+  // other session re-reads its workspace list only when its file first materializes or a live run settles.
   const open = client !== undefined && session.id === clientDaemonId.get(client);
   if (open && session.stopRequested === true && session.status === "idle" && session.stopping !== true) {
     batch(() => {
@@ -2320,12 +2415,12 @@ export function upsertDaemonSession(session: DaemonSession) {
     if (session.file) dirtyVisitedFiles.add(session.file);
     dirtyVisitedDaemons.add(session.id);
   }
-  if (
-    prev
-      ? !open && (session.status !== prev.status || session.title !== prev.title || session.file !== prev.file)
-      : Boolean(session.file)
-  ) {
-    void refreshSessions(session.cwd);
+  const wasLiveForRefresh = prev?.status === "working" || prev?.status === "blocked";
+  const isLiveForRefresh = session.status === "working" || session.status === "blocked";
+  const fileAppeared = Boolean(session.file) && session.file !== prev?.file;
+  const settledForRefresh = wasLiveForRefresh === true && !isLiveForRefresh;
+  if (!open && (fileAppeared || settledForRefresh)) {
+    scheduleDaemonSessionRefresh(session.cwd);
   }
   // The open session speaks through its own stream — but only while a client is attached to it:
   // one let go of (in the gap before the next attach) reports off screen like any other.
@@ -2878,6 +2973,7 @@ function teardownStore() {
   burstCoalescer.clear();
   activeBurstKeys.clear();
   burstMemories.clear();
+  queuedSends.clear();
   prevWorkspaceSessions = {};
   const active = client;
   client = undefined;
@@ -4252,6 +4348,7 @@ function onEvent(event: SessionEvent, source?: PiClient) {
       }
       flush();
     });
+    pruneQueuedSends();
     if (strandedWire.length) {
       if (source && !source.closed) void source.request("clear_queue").catch(() => undefined);
       if (!transcriptIsPersona(transcript)) {

@@ -982,6 +982,76 @@ test("Pip's delegated sessions stand beside user sessions in both groups while c
   expect(app.count("id:sidebar-recents >> text:Nested coding task")).toBe(1);
 });
 
+test("a Super Agent's child sessions in its internal folder stay visible in Recent", async () => {
+  const now = Date.now();
+  const personaCwd = "/Users/pip/.pipi/personas/researcher";
+  const base = {
+    cwd: personaCwd,
+    agentId: "pi",
+    agentName: "Pi",
+    driver: "pi",
+    runtimeMode: "full-access",
+    unread: false,
+    loaded: true,
+    createdAt: now,
+    lastActive: now,
+  };
+  const owned = (id: string, title: string, extra: Record<string, unknown>) => ({
+    ...base,
+    id,
+    title,
+    titleLocked: true,
+    parentId: "s_researcher",
+    initiator: "s_researcher",
+    upstreamInitiator: "s_researcher",
+    depth: 1,
+    ...extra,
+  });
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 900,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.daemonSessions": JSON.stringify([
+        {
+          ...base,
+          id: "s_researcher",
+          persona: true,
+          personaId: "researcher",
+          title: "Researcher",
+          status: "idle",
+          depth: 0,
+        },
+        owned("s_research_running", "Twitter research running", { status: "working" }),
+        owned("s_research_finished", "Twitter research finished", {
+          status: "idle",
+          file: "/sessions/twitter-research.jsonl",
+          unread: true,
+          createdAt: now - 2_000,
+          lastActive: now - 1_000,
+          loaded: false,
+        }),
+      ]),
+    },
+  });
+  await app.waitFor("text:What are we building?");
+
+  expect(app.count("id:sidebar-recents >> text:Twitter research running")).toBe(1);
+  expect(app.count("id:sidebar-recents >> text:Twitter research finished")).toBe(1);
+  expect(app.count("id:sidebar-recents >> id:sidebar-running-persona-researcher")).toBe(1);
+  expect(app.count("id:sidebar-recents >> id:sidebar-child-unread")).toBe(1);
+
+  await app.press("id:sidebar-recents >> text:Twitter research finished");
+  await app.waitUntil(() => app.count("id:tab-0 >> text:Twitter research finished") === 1);
+  await app.waitFor("text:Here is the plan.");
+  expect(app.count("id:sidebar-recents >> text:Twitter research running")).toBe(1);
+  expect(app.count("id:sidebar-recents >> text:Twitter research finished")).toBe(1);
+  expect(app.count("id:sidebar-recents >> id:sidebar-child-unread")).toBe(0);
+});
+
 test("Pip's ordinary row opens the one personal agent, whose folder of notes never joins the projects", async () => {
   const app = await launch("multi");
   await app.waitFor("text:What are we building?");

@@ -46,6 +46,7 @@ import {
   openWorkspace,
   pendingSession,
   personaCoatOf,
+  personaOwnerOfSession,
   personalAgentIds,
   pinnedPersonalAgentIds,
   placeLabel,
@@ -105,7 +106,7 @@ import {
 import { IconButton } from "../ui/Button";
 import { DotMatrixSpinner } from "../ui/DotMatrixSpinner";
 import { Icon, type IconName } from "../ui/Icon";
-import { animateNextLayout, delayedFade, EASING, Presence, Reveal } from "../ui/motion";
+import { animateNextLayout, appForeground, delayedFade, EASING, Presence, Reveal } from "../ui/motion";
 import { FOCUS_RING, HOVER_REVEAL, PRESS, WALLPAPER_FROST } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { uiHeight, uiIconSize, uiRowHeight, uiType } from "../ui/typography";
@@ -579,7 +580,7 @@ const allRecents = computed<RecentItem[]>(
       if (ds.file && listed.has(ds.file)) continue;
       // Archived from its tree: it is in 已归档, and leads no row here.
       if (isSessionArchived(ds.file)) continue;
-      if (!open.has(projectCwdOf(ds.cwd, ds))) continue;
+      if (personaOwnerOfSession(ds) === undefined && !open.has(projectCwdOf(ds.cwd, ds))) continue;
       const earns =
         daemonRootEarnsRow(ds) ||
         indexedChildSessionsOfDaemon(ds.id).some((d) => daemonRootEarnsRow(d) || (d.file !== undefined && listed.has(d.file)));
@@ -1143,7 +1144,7 @@ function ProjectRow(props: { cwd: string; first: boolean; allProjects: readonly 
           <If when={startingHere()}>
             <View class="absolute inset-0 items-center justify-center">
               <FadeIn>
-                <View class="size-2.5 rounded-full border-[1.5px] border-input border-t-brand animate-spin" />
+                <View class={`size-2.5 rounded-full border-[1.5px] border-input border-t-brand ${appForeground() ? "animate-spin" : ""}`} />
               </FadeIn>
             </View>
           </If>
@@ -1311,7 +1312,7 @@ function ChatWorkspaceRow(props: { first: boolean }) {
           <If when={startingHere()}>
             <View class="absolute inset-0 items-center justify-center">
               <FadeIn>
-                <View class="size-2.5 rounded-full border-[1.5px] border-input border-t-brand animate-spin" />
+                <View class={`size-2.5 rounded-full border-[1.5px] border-input border-t-brand ${appForeground() ? "animate-spin" : ""}`} />
               </FadeIn>
             </View>
           </If>
@@ -2172,7 +2173,7 @@ function SidebarTree() {
     lastRows = sig;
     pointerResting.set(true);
     // The rows were re-laid out under the drag's measured frames: a drop can
-    // no longer be trusted to land where the line says.
+    // no longer be trusted to land where its target put it.
     if (rowDrag()) finishDrag(false);
   });
   // Escape is the drag's while one is in flight: it hands the rows back

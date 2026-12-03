@@ -770,6 +770,46 @@ test("pi launches as the resolved binary itself — RPC args, orchestrator env, 
   assert.equal(env.hasProxyHandoff, false, "sidecar-only proxy handoff must not leak into pi");
 });
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function processAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function waitForDaemonInstance(homeDir, timeoutMs = 5000) {
+  const file = path.join(homeDir, "daemon.json");
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const data = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (data?.pid) return data;
+    } catch {}
+    await sleep(25);
+  }
+  throw new Error("Timed out waiting for daemon.json");
+}
+
+async function childExitCode(child, timeoutMs = 5000) {
+  let timer;
+  const expired = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(-2), timeoutMs);
+  });
+  const code = await Promise.race([new Promise((resolve) => child.once("exit", (exit) => resolve(exit ?? -1))), expired]);
+  clearTimeout(timer);
+  return code;
+}
+
+async function waitForPidGone(pid, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline && processAlive(pid)) await sleep(25);
+  return !processAlive(pid);
+}
+
 test("1, 2 & 9: daemon owns sessions across detach/reattach, replays blocked dialogs, enforces strict MCP auth + the session tools, and excludes non-MCP drivers", async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-test-1-"));
   const homeDir = path.join(tmp, "home");
@@ -877,6 +917,79 @@ test("1, 2 & 9: daemon owns sessions across detach/reattach, replays blocked dia
     body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
   });
   assert.equal(badAuth.status, 401);
+
+  const streamableHeaders = {
+    "content-type": "application/json",
+    accept: "application/json, text/event-stream",
+    authorization: `Bearer ${extMcp.token}`,
+  };
+  const streamableInit = await fetch(extMcp.url, {
+    method: "POST",
+    headers: streamableHeaders,
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: "streamable-init",
+      method: "initialize",
+      params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "streamable-test", version: "1" } },
+    }),
+  });
+  assert.equal(streamableInit.status, 200);
+  assert.match(streamableInit.headers.get("content-type") || "", /^application\/json/);
+  const streamableInitJson = await streamableInit.json();
+  assert.equal(streamableInitJson.result.protocolVersion, "2025-11-25");
+  assert.equal(streamableInit.headers.get("mcp-session-id"), null, "the token-scoped endpoint remains stateless");
+
+  const streamableNotification = await fetch(extMcp.url, {
+    method: "POST",
+    headers: { ...streamableHeaders, "mcp-session-id": "opaque-client-session", "mcp-protocol-version": "2025-11-25" },
+    body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+  });
+  assert.equal(streamableNotification.status, 202);
+  assert.equal(await streamableNotification.text(), "");
+
+  const clientResponse = await fetch(extMcp.url, {
+    method: "POST",
+    headers: { ...streamableHeaders, "mcp-protocol-version": "2025-11-25" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: "server-request-1", result: {} }),
+  });
+  assert.equal(clientResponse.status, 202);
+
+  const ping = await fetch(extMcp.url, {
+    method: "POST",
+    headers: { ...streamableHeaders, "mcp-protocol-version": "2025-11-25" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: "ping-1", method: "ping" }),
+  });
+  assert.equal(ping.status, 200);
+  assert.deepEqual((await ping.json()).result, {});
+
+  const badProtocol = await fetch(extMcp.url, {
+    method: "POST",
+    headers: { ...streamableHeaders, "mcp-protocol-version": "1999-01-01" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: "bad-version", method: "tools/list" }),
+  });
+  assert.equal(badProtocol.status, 400);
+  assert.equal((await badProtocol.json()).error.code, -32600);
+
+  const getMcp = await fetch(extMcp.url, {
+    method: "GET",
+    headers: { accept: "text/event-stream", authorization: `Bearer ${extMcp.token}`, "mcp-session-id": "opaque-client-session" },
+  });
+  assert.equal(getMcp.status, 405);
+  assert.equal(getMcp.headers.get("allow"), "POST, DELETE");
+
+  const deleteMcp = await fetch(extMcp.url, {
+    method: "DELETE",
+    headers: { authorization: `Bearer ${extMcp.token}`, "mcp-session-id": "opaque-client-session" },
+  });
+  assert.equal(deleteMcp.status, 204);
+  assert.equal(await deleteMcp.text(), "");
+
+  const badOrigin = await fetch(extMcp.url, {
+    method: "POST",
+    headers: { ...streamableHeaders, origin: "https://attacker.example" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: "bad-origin", method: "tools/list" }),
+  });
+  assert.equal(badOrigin.status, 403);
 
   // Valid token: notifications return 202 empty body, tools/list returns the session tools with standard inputSchema
   const notifRes = await fetch(extMcp.url, {
@@ -2482,6 +2595,74 @@ test("pipi_background_watch stays hidden from UI clients and keeps daemon alive 
     }
   }
   assert.equal(alive, false, "daemon exits once backgroundWatch clears");
+});
+
+test("a daemon started with no clients exits headlessly instead of lingering", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-headless-boot-"));
+  const homeDir = path.join(tmp, "home");
+  const env = { ...process.env, HOME: tmp, PIPI_DAEMON_POOL: "0", PIPI_DAEMON_IDLE_EXIT_MS: "250", PIPI_DAEMON_HOME_WATCHDOG_MS: "1000" };
+  const child = spawn(process.execPath, [DAEMON_SCRIPT, "--home", homeDir], { env, stdio: "ignore" });
+  t.after(() => child.kill("SIGTERM"));
+  const done = childExitCode(child, 4000);
+  await waitForDaemonInstance(homeDir);
+  assert.equal(await done, 0, "the daemon exits on the idle clock even when no client ever arrived");
+});
+
+test("a headless CLI daemon exits after its last control client disconnects", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-headless-cli-"));
+  const homeDir = path.join(tmp, "home");
+  const env = { ...process.env, HOME: tmp, PIPI_DAEMON_POOL: "0", PIPI_DAEMON_IDLE_EXIT_MS: "250", PIPI_DAEMON_HOME_WATCHDOG_MS: "1000" };
+  const child = spawn(process.execPath, [DAEMON_SCRIPT, "--home", homeDir], { env, stdio: "ignore" });
+  t.after(() => child.kill("SIGTERM"));
+  const done = childExitCode(child, 5000);
+  await waitForDaemonInstance(homeDir);
+
+  const cli = await connectDaemon({ home: homeDir, kind: "cli", timeoutMs: 4000 });
+  await new Promise((resolve) => cli.onLine((msg) => msg.type === "hello" && resolve()));
+  cli.close();
+  assert.equal(await done, 0, "the last CLI disconnect starts the same idle exit a window close does");
+});
+
+test("a daemon exits when its home directory disappears underneath it", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-home-gone-"));
+  const homeDir = path.join(tmp, "home");
+  const env = { ...process.env, HOME: tmp, PIPI_DAEMON_POOL: "0", PIPI_DAEMON_IDLE_EXIT_MS: "10000", PIPI_DAEMON_HOME_WATCHDOG_MS: "100" };
+  const child = spawn(process.execPath, [DAEMON_SCRIPT, "--home", homeDir], { env, stdio: "ignore" });
+  t.after(() => child.kill("SIGTERM"));
+  const done = childExitCode(child, 4000);
+  await waitForDaemonInstance(homeDir);
+
+  fs.rmSync(homeDir, { recursive: true, force: true });
+  assert.equal(await done, 0, "the home watchdog retires the orphaned daemon");
+});
+
+test("windowless idle exit waits for a running session before retiring the daemon", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-running-exit-"));
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const mockBin = writeMockAgent(tmp);
+  const env = { HOME: tmp, PIPI_DAEMON_POOL: "0", PIPI_DAEMON_IDLE_EXIT_MS: "220", PIPI_DAEMON_HOME_WATCHDOG_MS: "1000" };
+  const ctrl = await openControl(homeDir, env);
+  const daemonPid = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid;
+  t.after(() => {
+    ctrl.client.close();
+    try {
+      process.kill(daemonPid, "SIGTERM");
+    } catch {}
+  });
+  await configureMockAgents(ctrl, mockBin);
+  await ctrl.call("config", { linger: false });
+
+  const started = await ctrl.call("start_session", {
+    input: { title: "Long job", agentId: "pi", cwd: workDir, message: "slow:1200" },
+  });
+  await ctrl.waitUntil(() => ctrl.sessions.get(started.session.id)?.status === "working");
+  ctrl.client.close();
+
+  await sleep(420);
+  assert.equal(processAlive(daemonPid), true, "an active run keeps the daemon up past the idle deadline");
+  assert.equal(await waitForPidGone(daemonPid, 6000), true, "once the run settles the headless daemon exits");
 });
 
 test("connectDaemon upgrades a stale daemon even mid-run, brings sessions back interrupted, and ignores CLI connects", async (t) => {

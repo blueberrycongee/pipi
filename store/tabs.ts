@@ -62,6 +62,7 @@ import {
   syncDocs,
 } from "./docs";
 import { forgetDocRank, prefsReady, setGroupCollapsed, setOpenTabs, storedOpenTabs } from "./prefs";
+import { appForeground } from "../ui/motion";
 
 /**
  * The tab bar's working set: which surfaces are open, in which order. A tab
@@ -935,8 +936,12 @@ docOpener.open = async (path) => {
  * lands — and once more when the work ends.
  */
 effect(() => {
+  if (!appForeground()) return;
   if (!tabs().some((t) => t.kind === "doc")) return;
   if (!isRunning() && activeDaemonSessionCount() === 0) return;
+  // Agents that wrote while nobody could see the window are caught up the frame
+  // it comes back, then on the interval — never on a timer nobody can see.
+  void syncDocs();
   const timer = setInterval(() => void syncDocs(), 1200);
   cleanup(() => {
     clearInterval(timer);

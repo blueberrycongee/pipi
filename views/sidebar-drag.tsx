@@ -104,7 +104,7 @@ const dragShifts = signal<Record<string, number>>({});
 const settleState = signal<{ list: string; targets: Record<string, number> } | null>(null);
 /** The content top the lifted row takes if released now (`null`: the order would not change). */
 let dragDropTop: number | null = null;
-/** The insertion the current drop line shows (`dragTargetSet` says there is one). */
+/** The insertion the current drag target holds (`dragTargetSet` says there is one). */
 let dragTargetSet = false;
 let dragTargetBefore: string | null = null;
 /** A drop's settle; a newer drag supersedes the callbacks of an older one. */
@@ -492,7 +492,7 @@ function updateDragTarget(pageY: number) {
 }
 
 /**
- * Ends the drag: a committed drop applies the order the drop line last showed.
+ * Ends the drag: a committed drop applies the order the drag target last held.
  * Every row is rebased by the slot the commit gives it before the order lands,
  * so the natural layout jumps under offsets that cancel it; the springs finish
  * toward the targets the drag had them at, then fold the offsets away in place.
@@ -784,8 +784,8 @@ function edgeTick() {
  * A sidebar row the user can drag into a new place: a `View` wrapper that
  * registers its box for hit-testing, arms a mouse drag on press (touch drags
  * are claimed sideways-first by `panActivation`, so vertical swipes stay the
- * scroll view's), follows the pointer once lifted, and draws the drop line
- * where it would land. `list`/`id` match `orderedIds`' view of the row.
+ * scroll view's) and follows the pointer once lifted. `list`/`id` match
+ * `orderedIds`' view of the row.
  */
 export function DropRow(props: {
   list: string;
@@ -796,13 +796,6 @@ export function DropRow(props: {
 }) {
   const spec = (): DragSpec => ({ list: props.list, id: props.id, ...(props.split ? { split: props.split() } : {}) });
   const dragging = () => rowDrag()?.list === props.list && rowDrag()?.id === props.id;
-  const lineAbove = () => dropTarget()?.list === props.list && dropTarget()?.before === props.id;
-  const lineBelow = () => {
-    const t = dropTarget();
-    if (t?.list !== props.list || t.before !== null) return false;
-    const ids = orderedIds(props.list).filter((id) => id !== rowDrag()?.id);
-    return ids[ids.length - 1] === props.id;
-  };
   const shift = createAnimatedValue(0);
   const dragY = createAnimatedValue(0);
   const lift = createAnimatedValue(0);
@@ -944,12 +937,6 @@ export function DropRow(props: {
         />
       </If>
       {props.children}
-      <If when={lineAbove()}>
-        <View testID="sidebar-drop-line" class="pointer-events-none absolute -top-px left-2 right-2 h-0.5 rounded-full bg-brand" />
-      </If>
-      <If when={lineBelow()}>
-        <View testID="sidebar-drop-line" class="pointer-events-none absolute -bottom-px left-2 right-2 h-0.5 rounded-full bg-brand" />
-      </If>
     </View>
   );
 }

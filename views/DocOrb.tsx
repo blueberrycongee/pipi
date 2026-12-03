@@ -19,6 +19,7 @@ import { Chip, IconButton } from "../ui/Button";
 import { Icon } from "../ui/Icon";
 import { QuestionForm } from "./QuestionForm";
 import {
+  appForeground,
   BREATH_MS,
   delayedFade,
   DURATION,
@@ -36,7 +37,7 @@ import { StableLabel } from "../ui/StableLabel";
 import { FOCUS_RING, GLASS_REGULAR, POPUP, PRESS, PRESS_SCALE } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { uiHeight, uiMinHeight, uiRowHeight, uiType } from "../ui/typography";
-import { ProseBlock, proseRows } from "./Prose";
+import { allocateProseConversation, evictProseConversation, ProseBlock, proseRows } from "./Prose";
 
 const ORB_SIZE = 46;
 const ORB_RIGHT_INSET = 20;
@@ -429,7 +430,7 @@ export function DocActivityRibbon(props: { active: () => boolean }) {
   effect(() => {
     const on = props.active();
     const w = paneW();
-    const reduced = reduceMotion();
+    const reduced = reduceMotion() || !appForeground();
     untracked(() => {
       const mine = ++seq;
       clearTimeout(exitTimer);
@@ -934,6 +935,7 @@ function groupTurns(rows: readonly Row[], pending?: { text: string; excerpt: boo
 function DocReplyCard(props: {
   doc: MarkdownDoc;
   assistant: DocAssistant;
+  proseBucket: number;
   open: () => boolean;
   width: () => number;
   onPointerEnter: () => void;
@@ -953,7 +955,7 @@ function DocReplyCard(props: {
 
   // Live elapsed timer tick while running (stops immediately at rest).
   effect(() => {
-    if (!props.assistant.running()) return;
+    if (!props.assistant.running() || !appForeground()) return;
     clockNow.set(Date.now());
     const timer = setInterval(() => clockNow.set(Date.now()), 500);
     cleanup(() => clearInterval(timer));
@@ -1148,11 +1150,14 @@ function DocReplyCard(props: {
               const blocks = computed(() => {
                 const ans = turn().answer;
                 if (!ans || !ans.text) return [];
-                return proseRows({
-                  id: `doc-orb:${props.doc.path}:${ans.id}`,
-                  text: ans.text,
-                  streaming: ans.streaming,
-                });
+                return proseRows(
+                  {
+                    id: `doc-orb:${props.doc.path}:${ans.id}`,
+                    text: ans.text,
+                    streaming: ans.streaming,
+                  },
+                  props.proseBucket,
+                );
               });
               const editedDoc = () => {
                 const t = turn();
@@ -1596,6 +1601,7 @@ export function DocFloatingOrb(props: {
   onReturnFocus: () => void;
 }) {
   const assistant = ensureDocAssistant(props.doc.path);
+  const proseBucket = allocateProseConversation();
   const layerActive = LayerActive();
   const hovered = signal(false);
   const focused = signal(false);
@@ -1963,6 +1969,7 @@ export function DocFloatingOrb(props: {
   });
 
   cleanup(() => {
+    evictProseConversation(proseBucket);
     stopSpring();
     cancelLeave();
     clearTimeout(controlsHideTimer);
@@ -2080,6 +2087,7 @@ export function DocFloatingOrb(props: {
       <DocReplyCard
         doc={props.doc}
         assistant={assistant}
+        proseBucket={proseBucket}
         open={() => assistant.replyOpen()}
         width={replyW}
         onPointerEnter={onEnter}

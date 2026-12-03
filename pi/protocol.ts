@@ -23,8 +23,14 @@ export interface TextContent {
 
 export interface ImageContent {
   type: "image";
-  data: string;
+  /** Inline base64 while no durable local copy is known; path-backed transcript rows drop it after staging. */
+  data?: string;
   mimeType: string;
+  /** The authoritative local file an attachment came from, when one exists. */
+  path?: string;
+  /** pipi's materialized media-cache copy, when the daemon or sender has one. */
+  cachePath?: string;
+  name?: string;
 }
 
 export interface AudioContent {

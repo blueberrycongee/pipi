@@ -241,7 +241,7 @@ test("dragging a document reorders Documents; a tap still opens it", async () =>
 
   await app.dragAndHold(`${DOCS} >> text:Beta notes`, { x: 30, y: 40 });
   expect(app.count("id:sidebar-drag-lift")).toBe(1);
-  expect(app.count("id:sidebar-drop-line")).toBe(1);
+  expect(app.count("id:sidebar-drop-line")).toBe(0);
   await app.drop();
   await app.wait(100);
   expect(docsOrder(app, titles)).toEqual(["Alpha notes", "Beta notes"]);

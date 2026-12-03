@@ -6,12 +6,12 @@ import { peekRowVeil, rowVeil } from "./veil";
 test("evicting a prose conversation clears its row veils and keeps another conversation's intact", () => {
   clearProseState();
   switchProseConversation(5101);
-  proseRows({ id: "veil-evict-a", text: "Alpha reply", streaming: false });
+  proseRows({ id: "veil-evict-a", text: "Alpha reply", streaming: true });
   const a = peekRowVeil("veil-evict-a");
   expect(a).toBeDefined();
 
   switchProseConversation(5102);
-  proseRows({ id: "veil-evict-b", text: "Beta reply", streaming: false });
+  proseRows({ id: "veil-evict-b", text: "Beta reply", streaming: true });
   const b = peekRowVeil("veil-evict-b");
   expect(b).toBeDefined();
 
@@ -40,12 +40,12 @@ test("evicting a pip bubble conversation clears row veils keyed through its bubb
 test("a veil row still cached by another conversation survives its sibling eviction", () => {
   clearProseState();
   switchProseConversation(5301);
-  proseRows({ id: "veil-evict-shared", text: "First copy", streaming: false });
+  proseRows({ id: "veil-evict-shared", text: "First copy", streaming: true });
   const shared = peekRowVeil("veil-evict-shared");
   expect(shared).toBeDefined();
 
   switchProseConversation(5302);
-  proseRows({ id: "veil-evict-shared", text: "Second copy", streaming: false });
+  proseRows({ id: "veil-evict-shared", text: "Second copy", streaming: true });
 
   evictProseConversation(5301);
   expect(peekRowVeil("veil-evict-shared")).toBe(shared);

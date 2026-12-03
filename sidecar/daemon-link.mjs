@@ -15,35 +15,71 @@ const home = daemonHome(homeAt >= 0 ? argv[homeAt + 1] : undefined);
 
 let channel;
 try {
-  channel = await connectDaemon({ home, kind: "ui" });
+  channel = await connectDaemon({ home, kind: "ui", raw: true });
 } catch (error) {
   process.stderr.write(`daemon-link: ${error instanceof Error ? error.message : error}\n`);
   process.exit(1);
 }
 
-process.stdin.setEncoding("utf8");
-let buf = "";
-process.stdin.on("data", (chunk) => {
-  buf += chunk;
-  let at = buf.indexOf("\n");
-  while (at !== -1) {
-    const line = buf.slice(0, at);
-    buf = buf.slice(at + 1);
-    at = buf.indexOf("\n");
-    if (line.trim()) channel.conn.write(`${line}\n`);
-  }
-});
-process.stdin.on("end", () => channel.close());
+const { conn } = channel;
+let exiting = false;
+const exit = (code) => {
+  if (exiting) return;
+  exiting = true;
+  process.exit(code);
+};
+const closeConn = () => {
+  if (!conn.destroyed) conn.destroy();
+};
 
-if (channel.staleDaemon) {
-  process.stdout.write(
-    `${JSON.stringify({
-      type: "link",
-      staleDaemon: true,
-      daemonFingerprint: channel.daemonFingerprint,
-      expectedFingerprint: channel.expectedFingerprint,
-    })}\n`,
-  );
+function writeOut(chunk) {
+  return new Promise((resolve, reject) => {
+    const flushed = () => {
+      process.stdout.removeListener("error", failed);
+      resolve();
+    };
+    const failed = (error) => {
+      process.stdout.removeListener("drain", flushed);
+      reject(error);
+    };
+    process.stdout.once("error", failed);
+    if (process.stdout.write(chunk)) {
+      process.stdout.removeListener("error", failed);
+      resolve();
+    } else {
+      process.stdout.once("drain", flushed);
+    }
+  });
 }
-channel.onLine((msg) => process.stdout.write(`${JSON.stringify(msg)}\n`));
-channel.conn.on("close", () => process.exit(0));
+
+async function startRelay() {
+  if (channel.staleDaemon) {
+    await writeOut(
+      `${JSON.stringify({
+        type: "link",
+        staleDaemon: true,
+        daemonFingerprint: channel.daemonFingerprint,
+        expectedFingerprint: channel.expectedFingerprint,
+      })}\n`,
+    );
+  }
+  for (const chunk of channel.replayChunks ?? []) await writeOut(chunk);
+  conn.pipe(process.stdout, { end: false });
+  process.stdin.pipe(conn);
+}
+
+process.stdin.on("end", closeConn);
+process.stdin.on("error", () => {
+  closeConn();
+  exit(1);
+});
+process.stdout.on("error", () => {
+  closeConn();
+  exit(1);
+});
+conn.on("close", () => exit(0));
+conn.on("error", () => exit(1));
+startRelay().catch(() => {
+  closeConn();
+  exit(1);
+});

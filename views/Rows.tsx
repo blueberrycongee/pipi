@@ -64,7 +64,7 @@ import { openDocIfThere } from "../store/tabs";
 import { openPipMessageMenu, pipMessageMenu, pipReplyCoveredId } from "../store/pip-interactions";
 import { IconButton } from "../ui/Button";
 import { Icon, type IconName } from "../ui/Icon";
-import { DURATION, EASING, isRowSeen, keepLast, Presence, useRowEntrance, useSmsBubbleEntrance } from "../ui/motion";
+import { appForeground, DURATION, EASING, isRowSeen, keepLast, Presence, useRowEntrance, useSmsBubbleEntrance } from "../ui/motion";
 import { traceMotion } from "../ui/motion-trace";
 import { useBubbleLag } from "../ui/bubble-lag";
 import { currentSmsBubbleInnerWidth, invalidateSmsThrowTarget, isSmsBubbleFlying, registerThrowBubbleNode, wasSmsBubbleThrown } from "../ui/pip-throw";
@@ -502,16 +502,22 @@ function UserImages(props: {
   const getStream = MediaStreamContext();
   const totalCount = () => props.images.length + props.missing;
   const mediaItems = (): MediaItem[] =>
-    props.images.map((img, idx) => ({
-      id: `${props.rowId}:img:${idx}`,
-      kind: "image",
-      title:
-        totalCount() > 1
-          ? tf("Image {idx} of {totalCount}", "图片 {idx} / {totalCount}", {"idx": idx + 1, "totalCount": totalCount()})
-          : tr("Image", "图片"),
-      mimeType: img.mimeType,
-      data: img.data,
-    }));
+    props.images.map((img, idx) => {
+      const local = img.cachePath ?? img.path;
+      const resolved = local ? resolveMediaTarget(local, workspacePath(), backend().home()) : undefined;
+      return {
+        id: `${props.rowId}:img:${idx}`,
+        kind: "image",
+        title:
+          totalCount() > 1
+            ? tf("Image {idx} of {totalCount}", "图片 {idx} / {totalCount}", {"idx": idx + 1, "totalCount": totalCount()})
+            : tr("Image", "图片"),
+        mimeType: img.mimeType,
+        ...(resolved?.path ? { path: resolved.path } : {}),
+        ...(resolved?.src ? { src: resolved.src } : {}),
+        ...(img.data ? { data: img.data } : {}),
+      };
+    });
 
   return (
     <If
@@ -710,7 +716,7 @@ function UserDeliveryRetry(props: { row: DisplayUserRow }) {
         </View>
       </If>
       <View class="absolute size-[18px] items-center justify-center" style={{ opacity: spinnerOpacity, transform: [{ scale: spinnerScale }] }}>
-        <View class="size-[18px] rounded-full border-[1.5px] border-input border-t-brand motion-safe:animate-spin" />
+        <View class={`size-[18px] rounded-full border-[1.5px] border-input border-t-brand ${appForeground() ? "motion-safe:animate-spin" : ""}`} />
       </View>
     </View>
   );
@@ -1307,7 +1313,7 @@ function LeadGlyph(props: {
           </View>
         }
       >
-        <View class="size-3 rounded-full border-[1.5px] border-input border-t-brand motion-safe:animate-spin" />
+        <View class={`size-3 rounded-full border-[1.5px] border-input border-t-brand ${appForeground() ? "motion-safe:animate-spin" : ""}`} />
       </If>
     </View>
   );
@@ -1368,8 +1374,9 @@ function ReasoningBody(props: { text: string }) {
 }
 
 /** Grouped output scrolls with its steps; a standalone shell result owns its scroll. */
-function Output(props: { text: string; command?: string; tone?: "error"; insetClass?: string; standalone?: boolean }) {
+function Output(props: { text: string; command?: string; tone?: "error"; insetClass?: string; standalone?: boolean; memoryHiddenLines?: number }) {
   const shown = () => clip(props.text, 400);
+  const hidden = () => shown().hidden + (props.memoryHiddenLines ?? 0);
   const body = () => (
     <View class="p-3">
       <If when={props.command}>
@@ -1380,8 +1387,8 @@ function Output(props: { text: string; command?: string; tone?: "error"; insetCl
           {shown().text || tr("No output.", "无输出。")}
         </Text>
       </If>
-      <If when={shown().hidden > 0}>
-        <Text class={`pt-2 ${uiType("xs")} text-subtle`}>{tf("{hidden} more lines not shown", "另有 {hidden} 行未显示", {"hidden": shown().hidden})}</Text>
+      <If when={hidden() > 0}>
+        <Text class={`pt-2 ${uiType("xs")} text-subtle`}>{tf("{hidden} more lines not shown", "另有 {hidden} 行未显示", {"hidden": hidden()})}</Text>
       </If>
     </View>
   );
@@ -1423,7 +1430,7 @@ function ToolDetail(props: { row: ToolRow; insetClass?: string }) {
         when={diffOf(props.row)}
         else={
           <If when={detail() || command()}>
-            <Output text={detail()} command={command()} tone={props.row.status === "error" ? "error" : undefined} insetClass={props.insetClass} />
+            <Output text={detail()} command={command()} tone={props.row.status === "error" ? "error" : undefined} insetClass={props.insetClass} memoryHiddenLines={props.row.output ? props.row.hiddenLines : undefined} />
           </If>
         }
       >

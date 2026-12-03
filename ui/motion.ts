@@ -14,6 +14,7 @@ import {
   type Easing,
   effect,
   LayoutAnimation,
+  lifecycle,
   type Motion,
   type MotionName,
   type MotionOptions,
@@ -25,6 +26,13 @@ import {
   type ViewStyle,
 } from "nsh";
 import { traceMotion } from "./motion-trace";
+
+/** Whether the app's window is in use, as the system reports it: the one gate every
+ * visible loop answers to. Distinct from `reduceMotion()` — a backgrounded window
+ * freezes its running animations and streaming rails where they stand (the user
+ * cannot see them), while reduced motion is the user's standing choice of stillness.
+ * Both end on a clear static frame; only this one resumes on its own. */
+export const appForeground = () => lifecycle() === "active";
 
 /** Shared duration tokens (ms). */
 export const DURATION = {
@@ -358,14 +366,30 @@ const smsIncomingDelay = (stagger: number | undefined) => Math.min(Math.max(0, s
  * session so recycled `List` cells and history loads stay still while newly
  * streamed/appended rows glide into place once. */
 const seenRowIds = new Set<string>();
+const SEEN_ROW_IDS_LIMIT = 2000;
 let liveEntranceEnabled = false;
+
+function noteRowSeen(id: string) {
+  if (seenRowIds.has(id)) return;
+  seenRowIds.add(id);
+  while (seenRowIds.size > SEEN_ROW_IDS_LIMIT) {
+    const oldest = seenRowIds.keys().next().value;
+    if (oldest === undefined) break;
+    seenRowIds.delete(oldest);
+  }
+}
 
 /** Marks existing rows as already seen (e.g. when loading history or switching
  * sessions) so only subsequent live rows animate in. */
 export function markRowsSeen(ids: Iterable<string>) {
   seenRowIds.clear();
-  for (const id of ids) seenRowIds.add(id);
+  for (const id of ids) noteRowSeen(id);
   liveEntranceEnabled = true;
+}
+
+/** Diagnostic bound used by long-session memory tests. */
+export function seenRowCount(): number {
+  return seenRowIds.size;
 }
 
 /** Whether a row id (or its parent transcript row id) was already seen on screen. */
@@ -393,16 +417,16 @@ export function useRowEntrance(id: () => string, streaming?: () => boolean, skip
       lastId = currentId;
       const skipped = skip?.();
       if (!currentId || skipped) {
-        if (currentId && skipped !== "delegate") seenRowIds.add(currentId);
+        if (currentId && skipped !== "delegate") noteRowSeen(currentId);
         item.reset();
         return;
       }
       if (!liveEntranceEnabled || seenRowIds.has(currentId)) {
-        seenRowIds.add(currentId);
+        noteRowSeen(currentId);
         item.reset();
         return;
       }
-      seenRowIds.add(currentId);
+      noteRowSeen(currentId);
       if (crisp?.()) {
         item.values.opacity.set(0);
         item.values.translateY.set(8);
@@ -447,16 +471,16 @@ export function useSmsBubbleEntrance(
       if (currentId === lastId && enabled) return;
       lastId = currentId;
       if (!enabled || !currentId || options?.skip?.()) {
-        if (currentId) seenRowIds.add(currentId);
+        if (currentId) noteRowSeen(currentId);
         item.reset();
         return;
       }
       if (!liveEntranceEnabled || seenRowIds.has(currentId)) {
-        seenRowIds.add(currentId);
+        noteRowSeen(currentId);
         item.reset();
         return;
       }
-      seenRowIds.add(currentId);
+      noteRowSeen(currentId);
       const isLeft = side() === "left";
       const spec = specOf();
       const delay = isLeft ? smsIncomingDelay(options?.stagger?.()) : 0;
@@ -506,16 +530,16 @@ export function useSmsCompanionEntrance(
       if (currentId === lastId && enabled) return;
       lastId = currentId;
       if (!enabled || !currentId || options?.skip?.()) {
-        if (currentId) seenRowIds.add(currentId);
+        if (currentId) noteRowSeen(currentId);
         item.reset();
         return;
       }
       if (!liveEntranceEnabled || seenRowIds.has(currentId)) {
-        seenRowIds.add(currentId);
+        noteRowSeen(currentId);
         item.reset();
         return;
       }
-      seenRowIds.add(currentId);
+      noteRowSeen(currentId);
       if (reduceMotion()) {
         item.reset();
         return;
@@ -549,6 +573,10 @@ let breathAnim: CompositeAnimation | null = null;
 let breathHolders = 0;
 
 const breath = () => (breathValue ??= createAnimatedValue(1));
+/** Test-only: the shared breath wave's value once a live label holds it, for probe stages sampling a freeze. */
+export function _breathValueForProbe(): AnimatedValue | null {
+  return breathValue;
+}
 /** The ink the shared wave is taking, as a node: 0 at the crest, `1 - BREATH_MIN` at the trough. */
 const breathDim = () =>
   (breathDimNode ??= breath().interpolate({ inputRange: [BREATH_MIN, 1], outputRange: [1 - BREATH_MIN, 0] }));
@@ -597,8 +625,9 @@ export function useBreathingOpacity(active: () => boolean): AnimatedNode {
   effect(() => {
     const on = active();
     const reduced = reduceMotion();
+    const foreground = appForeground();
     untracked(() => {
-      if (on && !reduced) {
+      if (on && !reduced && foreground) {
         if (holding) return;
         holding = true;
         glideGate(1);

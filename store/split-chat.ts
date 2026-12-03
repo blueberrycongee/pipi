@@ -1,5 +1,5 @@
 import * as fs from "fs/promises";
-import { batch, computed, signal, untracked, type Signal } from "nsh";
+import { batch, computed, effect, signal, untracked, type Signal } from "nsh";
 import { runtimeModeRank } from "../agents/catalog";
 import type { AgentHarnessStatus, RuntimeMode } from "../agents/types";
 import { composeDocMessage, plainMarkdown } from "../lib/doc-wire";
@@ -30,7 +30,7 @@ import { Transcript, withoutImageNotes, withoutPreamble, type Row } from "../pi/
 import { displayRowIds } from "../pi/turns";
 import { prependHandoffToPrompt } from "../agents/handoff";
 import { hardBreakLines, roughUserLines, USER_FOLD_LINES, USER_PREFOLD_LINES } from "../lib/user-lines";
-import { enableLiveRowEntrance, markRowsSeen } from "../ui/motion";
+import { appForeground, enableLiveRowEntrance, markRowsSeen } from "../ui/motion";
 import { currentSmsBubbleInnerWidth, launchSmsThrow, type SmsThrowSurface } from "../ui/pip-throw";
 import {
   activeAgent,
@@ -246,12 +246,15 @@ function flushNow(s: SplitChatInternal) {
 
 function flushSoon(s: SplitChatInternal) {
   if (s.flushFrame !== undefined) return;
+  if (!appForeground()) return;
   s.flushFrame = requestAnimationFrame(() => {
     s.flushFrame = undefined;
+    if (!appForeground()) return;
     const next = s.transcript.rows();
     if (next !== untracked(s.rows)) s.rows.set(next);
   });
 }
+
 
 function triggerCheer(s: SplitChatInternal) {
   if (s.cheerTimer !== undefined) clearTimeout(s.cheerTimer);
@@ -469,6 +472,29 @@ function handleEvent(s: SplitChatInternal, source: PiClient, event: SessionEvent
 }
 
 const activeControllers = new Set<SplitChatInternal>();
+/* As the main chat's rail: a backgrounded split pane streams nothing it cannot
+ * show, and the foreground's return publishes every controller's transcript in
+ * one synchronous flush. */
+let splitFlushSuspended = false;
+effect(() => {
+  const foreground = appForeground();
+  untracked(() => {
+    if (foreground) {
+      if (!splitFlushSuspended) return;
+      splitFlushSuspended = false;
+      for (const s of activeControllers) flushNow(s);
+      return;
+    }
+    splitFlushSuspended = true;
+    for (const s of activeControllers) {
+      if (s.flushFrame !== undefined) {
+        cancelAnimationFrame(s.flushFrame);
+        s.flushFrame = undefined;
+      }
+    }
+  });
+});
+
 
 /**
  * Creates a live, independent chat controller for a chat `SplitTarget`.

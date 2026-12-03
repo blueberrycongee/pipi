@@ -38,7 +38,16 @@ import { titleWords } from "./session-index.mjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const mcpStdioScript = path.join(__dirname, "pipi-mcp-stdio.mjs");
 
-const config = JSON.parse(process.argv[2] || "{}");
+export function createExternalAgentSession(config = {}, { emit: emitHookOption, onExit: onExitHook, onStderr: onStderrHook } = {}) {
+  const emitHook = typeof emitHookOption === "function" ? emitHookOption : () => {};
+  const reportStderr = (text) => {
+    if (typeof onStderrHook !== "function") return;
+    try {
+      onStderrHook(String(text));
+    } catch {}
+  };
+  let closed = false;
+  let exitNotified = false;
 const cwd = path.resolve(config.cwd || process.cwd());
 const agentId = config.agentId || "claude";
 const driver = config.driver || agentId;
@@ -46,6 +55,8 @@ let runtimeMode = config.runtimeMode || "full-access";
 const isSubagent = !!config.isSubagent;
 const orchestratorUrl = config.orchestratorUrl || process.env.PIPI_ORCHESTRATOR_URL || "";
 const orchestratorToken = config.orchestratorToken || process.env.PIPI_ORCHESTRATOR_TOKEN || "";
+const forceStdioMcp = () => process.env.PIPI_FORCE_STDIO_MCP === "1";
+const hasPipiMcp = () => !isSubagent && Boolean(orchestratorUrl && orchestratorToken);
 const catalogCacheFile = typeof config.catalogCacheFile === "string" ? config.catalogCacheFile : "";
 const SHARED_CATALOG_TTL_MS = 10 * 60_000;
 
@@ -374,7 +385,12 @@ function recordUsageEntry(usage, kind) {
 const pendingUiRequests = new Map();
 
 function emit(record) {
-  process.stdout.write(`${JSON.stringify(record)}\n`);
+  if (closed) return;
+  try {
+    emitHook(record);
+  } catch (error) {
+    reportStderr(`external-agent emit failed: ${error instanceof Error ? error.message : String(error)}\n`);
+  }
 }
 
 /**
@@ -512,6 +528,102 @@ let messagesDirty = false; // an already-written message changed in place
 let saveChain = Promise.resolve(); // saves never overlap
 let reportedSessionFile;
 
+const MEMORY_TOOL_OUTPUT_CHARS = 64 * 1024;
+const MEMORY_MEDIA_DATA_CHARS = 64 * 1024;
+const memoryTrimmedMessages = new WeakSet();
+
+function trimMemoryText(text, limit = MEMORY_TOOL_OUTPUT_CHARS) {
+  if (typeof text !== "string" || text.length <= limit) return text;
+  return `${text.slice(0, limit)}\n… [trimmed in memory; the complete output is in the session file]`;
+}
+
+function trimMediaDataForMemory(block) {
+  if (!block || typeof block !== "object") return false;
+  let changed = false;
+  if ((block.type === "image" || block.type === "audio") && typeof block.data === "string" && block.data.length > MEMORY_MEDIA_DATA_CHARS) {
+    delete block.data;
+    changed = true;
+  }
+  if (block.source && typeof block.source === "object" && typeof block.source.data === "string" && block.source.data.length > MEMORY_MEDIA_DATA_CHARS) {
+    delete block.source.data;
+    changed = true;
+  }
+  if (block.resource && typeof block.resource === "object") {
+    if (typeof block.resource.data === "string" && block.resource.data.length > MEMORY_MEDIA_DATA_CHARS) {
+      delete block.resource.data;
+      changed = true;
+    }
+    if (typeof block.resource.blob === "string" && block.resource.blob.length > MEMORY_MEDIA_DATA_CHARS) {
+      delete block.resource.blob;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+/**
+ * Drops heavyweight payloads only after their JSONL line exists on disk. The
+ * in-memory transcript is a live-view cache; the session file remains the full
+ * authoritative history, and rewrites reuse the original disk line for a
+ * trimmed message so compaction never writes the cropped copy back.
+ */
+function trimMessageForMemory(message) {
+  if (!message || typeof message !== "object" || memoryTrimmedMessages.has(message)) return false;
+  // Assistant messages carrying tool calls can still have a `background` flag
+  // cleared when the late result lands; leave those objects fully intact.
+  if (message.role === "assistant" && Array.isArray(message.content) && message.content.some((block) => block?.type === "toolCall")) return false;
+  let changed = false;
+  if (message.role === "toolResult" && Array.isArray(message.content)) {
+    for (const block of message.content) {
+      if (block?.type === "text" && typeof block.text === "string" && block.text.length > MEMORY_TOOL_OUTPUT_CHARS) {
+        block.text = trimMemoryText(block.text);
+        changed = true;
+      }
+    }
+  }
+  if (Array.isArray(message.content)) {
+    for (const block of message.content) {
+      if (trimMediaDataForMemory(block)) changed = true;
+    }
+  }
+  if (changed) memoryTrimmedMessages.add(message);
+  return changed;
+}
+
+function scheduleTrimPersistedMessages(upto) {
+  const count = Math.min(Math.max(0, upto || 0), messages.length);
+  if (!count) return;
+  const candidates = [];
+  for (let index = 0; index < count; index++) candidates.push([index, messages[index]]);
+  const timer = setTimeout(() => {
+    for (const [index, message] of candidates) {
+      if (messages[index] === message) trimMessageForMemory(message);
+    }
+  }, 0);
+  timer.unref?.();
+}
+
+/** Message lines for a full rewrite, preserving the exact disk representation of payloads already trimmed from memory. */
+async function messageLinesForRewrite() {
+  const flushedCount = Math.min(flushed?.messages ?? 0, messages.length);
+  const diskLines = [];
+  if (flushedCount && sessionFile) {
+    const raw = await fsp.readFile(sessionFile, "utf8").catch(() => "");
+    if (raw) {
+      for (const line of raw.split("\n")) {
+        if (!line) continue;
+        try {
+          if (JSON.parse(line)?.type === "message") diskLines.push(line);
+        } catch {}
+      }
+    }
+  }
+  return messages.map((message, index) => {
+    if (index < flushedCount && memoryTrimmedMessages.has(message) && diskLines[index]) return diskLines[index];
+    return JSON.stringify({ type: "message", message });
+  });
+}
+
 function saveExternalSession() {
   const run = saveChain.then(() => saveExternalSessionNow(), () => saveExternalSessionNow());
   saveChain = run.then(() => undefined, () => undefined);
@@ -592,7 +704,7 @@ async function saveExternalSessionNow() {
     const usageCount = sessionUsageEntries.length;
     const lines = [
       JSON.stringify(header),
-      ...messages.map((m) => JSON.stringify({ type: "message", message: m })),
+      ...(await messageLinesForRewrite()),
       ...sessionUsageEntries.map((entry) => JSON.stringify(entry)),
     ];
     const body = `${lines.join("\n")}\n`;
@@ -601,6 +713,7 @@ async function saveExternalSessionNow() {
     messagesDirty = false;
   }
   await writeSessionState({ usageBaseline, context: header.context, modified: header.modified });
+  scheduleTrimPersistedMessages(flushed?.messages ?? 0);
   if (reportedSessionFile !== sessionFile) {
     reportedSessionFile = sessionFile;
     emit({ type: "pipi_session_file", file: sessionFile });
@@ -768,6 +881,12 @@ function acpPromptImageFromInitialize(init) {
   if (init?.agentCapabilities) return init.agentCapabilities.promptCapabilities?.image === true;
   const v2 = init?.capabilities?.session?.prompt?.image;
   return v2 !== undefined && v2 !== false;
+}
+
+function acpMcpHttpFromInitialize(init) {
+  if (init?.agentCapabilities?.mcpCapabilities?.http === true) return true;
+  const v2 = init?.capabilities?.session?.mcp?.http;
+  return v2 !== undefined && v2 !== false && v2 !== null;
 }
 
 function isImageUnsupportedError(err) {
@@ -1681,17 +1800,20 @@ async function runClaudeTurn(bin, promptText, images = [], turnEpoch = sessionEp
   }
   if (perm === "bypassPermissions") args.push("--allow-dangerously-skip-permissions");
   if (nativeThreadId) args.push("--resume", nativeThreadId);
-  if (!isSubagent && orchestratorUrl && orchestratorToken && fs.existsSync(mcpStdioScript)) {
-    const mcpJson = JSON.stringify({
-      mcpServers: {
-        pipi: {
-          command: pipiNodeExecutable(),
-          args: [mcpStdioScript],
-          env: { PIPI_ORCHESTRATOR_URL: orchestratorUrl, PIPI_ORCHESTRATOR_TOKEN: orchestratorToken },
-        },
-      },
-    });
-    args.push("--mcp-config", mcpJson, "--append-system-prompt", EXTERNAL_ORCHESTRATION_PROMPT);
+  if (hasPipiMcp()) {
+    const pipiServer = !forceStdioMcp()
+      ? { type: "http", url: orchestratorUrl, headers: { Authorization: `Bearer ${orchestratorToken}` } }
+      : fs.existsSync(mcpStdioScript)
+        ? {
+            command: pipiNodeExecutable(),
+            args: [mcpStdioScript],
+            env: { PIPI_ORCHESTRATOR_URL: orchestratorUrl, PIPI_ORCHESTRATOR_TOKEN: orchestratorToken },
+          }
+        : undefined;
+    if (pipiServer) {
+      const mcpJson = JSON.stringify({ mcpServers: { pipi: pipiServer } });
+      args.push("--mcp-config", mcpJson, "--append-system-prompt", EXTERNAL_ORCHESTRATION_PROMPT);
+    }
   }
   if (Array.isArray(config.extraArgs)) args.push(...config.extraArgs);
   // The prompt goes on stdin as one stream-json user message — the only way
@@ -1779,24 +1901,35 @@ async function runCodexTurn(bin, promptText, turnEpoch = sessionEpoch) {
   } else {
     args.push("-s", "read-only");
   }
-  if (!isSubagent && orchestratorUrl && orchestratorToken && fs.existsSync(mcpStdioScript)) {
-    args.push(
-      "-c",
-      `mcp_servers.pipi.command=${JSON.stringify(pipiNodeExecutable())}`,
-      "-c",
-      `mcp_servers.pipi.args=${JSON.stringify([mcpStdioScript])}`,
-      "-c",
-      `mcp_servers.pipi.env.PIPI_ORCHESTRATOR_URL=${JSON.stringify(orchestratorUrl)}`,
-      "-c",
-      `mcp_servers.pipi.env.PIPI_ORCHESTRATOR_TOKEN=${JSON.stringify(orchestratorToken)}`,
-    );
+  const mcpChildEnv = {};
+  if (hasPipiMcp()) {
+    if (!forceStdioMcp()) {
+      args.push(
+        "-c",
+        `mcp_servers.pipi.url=${JSON.stringify(orchestratorUrl)}`,
+        "-c",
+        `mcp_servers.pipi.bearer_token_env_var=${JSON.stringify("PIPI_ORCHESTRATOR_TOKEN")}`,
+      );
+      mcpChildEnv.PIPI_ORCHESTRATOR_TOKEN = orchestratorToken;
+    } else if (fs.existsSync(mcpStdioScript)) {
+      args.push(
+        "-c",
+        `mcp_servers.pipi.command=${JSON.stringify(pipiNodeExecutable())}`,
+        "-c",
+        `mcp_servers.pipi.args=${JSON.stringify([mcpStdioScript])}`,
+        "-c",
+        `mcp_servers.pipi.env.PIPI_ORCHESTRATOR_URL=${JSON.stringify(orchestratorUrl)}`,
+        "-c",
+        `mcp_servers.pipi.env.PIPI_ORCHESTRATOR_TOKEN=${JSON.stringify(orchestratorToken)}`,
+      );
+    }
   }
   if (Array.isArray(config.extraArgs)) args.push(...config.extraArgs);
   args.push(promptText);
 
   const stream = makeTurnStreamHelper(turnEpoch);
   let completed = false;
-  const { code, stderr } = await spawnJsonlProcess(bin, args, {}, (rec) => {
+  const { code, stderr } = await spawnJsonlProcess(bin, args, mcpChildEnv, (rec) => {
     const t = String(rec.type || "");
     if (t === "thread.started" && rec.thread_id) {
       if (sessionEpoch === turnEpoch) {
@@ -2110,6 +2243,7 @@ let acpUsage = undefined; // last `usage_update` {used, size}
 let acpAgentInfo = undefined; // initialize's agentInfo/info {name, title, version}
 let acpAuthMethods = []; // initialize's authMethods — authenticate when required
 let acpPromptImage = undefined; // initialize promptCapabilities.image (false unless explicitly advertised)
+let acpMcpHttp = false;
 const acpRecentTools = new Map(); // toolCallId → {title, kind, rawInput} for permission enrichment
 // Last `session/update` the peer sent — the turn's own progress signal. Unlike
 // `acpLastOutAt` (every byte, probes included), only the session's traffic
@@ -2860,7 +2994,7 @@ function syncBackgroundWatch() {
     }, ACP_SWARM_WATCH_POLL_MS);
     acpSwarmWatchTimer.unref?.();
   }
-  if (!process.env.PIPI_SESSION_ID) return;
+  if (!config.pipiSessionId && !process.env.PIPI_SESSION_ID) return;
   const active = Boolean(acpWakeTurn || acpDeferred?.promptSettled || acpBackgroundTools.size > 0 || swarmIdleActive);
   if (active === reportedBackgroundWatch) return;
   reportedBackgroundWatch = active;
@@ -3029,7 +3163,18 @@ function acpInferenceToolName(u) {
 
 /** The pipi session tools, attached to every session this bridge opens or loads. */
 function acpMcpServers() {
-  return !isSubagent && orchestratorUrl && orchestratorToken && fs.existsSync(mcpStdioScript)
+  if (!hasPipiMcp()) return [];
+  if (acpMcpHttp && !forceStdioMcp()) {
+    return [
+      {
+        type: "http",
+        name: "pipi",
+        url: orchestratorUrl,
+        headers: [{ name: "Authorization", value: `Bearer ${orchestratorToken}` }],
+      },
+    ];
+  }
+  return fs.existsSync(mcpStdioScript)
     ? [
         {
           name: "pipi",
@@ -3821,6 +3966,7 @@ function spawnAcp(bin) {
     if (acpChild !== child) return;
     acpChild = undefined;
     acpAgentInfo = undefined;
+    acpMcpHttp = false;
     acpSessionId = undefined;
     acpStream = undefined;
     acpWakeTurn = undefined;
@@ -3856,6 +4002,7 @@ function dropAcpPeer(reason = "ACP agent reset") {
   const child = acpChild;
   acpChild = undefined;
   acpAgentInfo = undefined;
+  acpMcpHttp = false;
   acpSessionId = undefined;
   acpStream = undefined;
   acpWakeTurn = undefined;
@@ -3964,6 +4111,7 @@ function ensureAcpInitialized(bin) {
       acpAgentInfo = init?.agentInfo || init?.info || {};
       acpAuthMethods = Array.isArray(init?.authMethods) ? init.authMethods : [];
       acpPromptImage = acpPromptImageFromInitialize(init);
+      acpMcpHttp = acpMcpHttpFromInitialize(init);
       reconcileImageInputs();
       acpModes = undefined;
       acpModelConfigId = undefined;
@@ -4835,33 +4983,32 @@ function handlePresentedPersona(payload) {
   injectDaemonMediaBlock({ type: "created_persona", ...fields });
 }
 
-let stdinBuf = "";
-process.stdin.setEncoding("utf8");
-process.stdin.on("data", (chunk) => {
-  stdinBuf += chunk;
-  let nl = stdinBuf.indexOf("\n");
-  while (nl !== -1) {
-    const line = stdinBuf.slice(0, nl).replace(/\r$/, "");
-    stdinBuf = stdinBuf.slice(nl + 1);
-    if (line.trim()) {
-      try {
-        const parsed = JSON.parse(line);
-        if (parsed.type === "extension_ui_response" && parsed.id) {
-          finishAcpDialog(parsed.id, parsed);
-        } else if (parsed.type === "present_media" && parsed.payload) {
-          handlePresentedMedia(parsed.payload);
-        } else if (parsed.type === "present_persona" && parsed.payload) {
-          handlePresentedPersona(parsed.payload);
-        } else {
-          Promise.resolve(handleCommand(parsed))
-            .then((data) => emit({ id: parsed.id, type: "response", command: parsed.type, success: true, data }))
-            .catch((err) => emit({ id: parsed.id, type: "response", command: parsed.type, success: false, error: err instanceof Error ? err.message : String(err) }));
-        }
-      } catch {}
-    }
-    nl = stdinBuf.indexOf("\n");
+function handleRecord(parsed) {
+  if (closed) return;
+  if (parsed.type === "extension_ui_response" && parsed.id) {
+    finishAcpDialog(parsed.id, parsed);
+  } else if (parsed.type === "present_media" && parsed.payload) {
+    handlePresentedMedia(parsed.payload);
+  } else if (parsed.type === "present_persona" && parsed.payload) {
+    handlePresentedPersona(parsed.payload);
+  } else {
+    Promise.resolve(handleCommand(parsed))
+      .then((data) => emit({ id: parsed.id, type: "response", command: parsed.type, success: true, data }))
+      .catch((err) => emit({ id: parsed.id, type: "response", command: parsed.type, success: false, error: err instanceof Error ? err.message : String(err) }));
   }
-});
+}
+
+function handleLine(line) {
+  if (closed || !String(line).trim()) return;
+  let parsed;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return;
+  }
+  handleRecord(parsed);
+}
+
 /**
  * Seeds models, thinking levels, and commands from the daemon's shared disk
  * cache before any RPC arrives, and applies `config.initialChoice` so fresh
@@ -4917,18 +5064,77 @@ function shutdownBridge() {
   if (activeChild) killProcessTree(activeChild, "SIGKILL");
 }
 
-// Report the cause before dying: the app's dead-agent screen surfaces this
-// stderr tail, and the 128+signum code keeps a signal from reading as a clean exit.
-for (const sig of ["SIGHUP", "SIGINT", "SIGTERM"]) {
-  process.on(sig, () => {
-    shutdownBridge();
-    process.stderr.write(`external-agent[${process.pid}]: received ${sig}; shutting down\n`);
-    process.exit(128 + { SIGHUP: 1, SIGINT: 2, SIGTERM: 15 }[sig]);
-  });
+function notifyExit(code, signal) {
+  if (exitNotified) return;
+  exitNotified = true;
+  if (typeof onExitHook !== "function") return;
+  try {
+    onExitHook(code, signal);
+  } catch {}
 }
-process.stdin.on("end", () => {
-  shutdownBridge();
-  process.stderr.write(`external-agent[${process.pid}]: stdin closed; shutting down\n`);
-  process.exit(0);
-});
-process.on("exit", shutdownBridge);
+
+function close({ force = false } = {}) {
+  if (closed) return false;
+  closed = true;
+  try {
+    shutdownBridge();
+  } catch (error) {
+    reportStderr(`external-agent shutdown failed: ${error instanceof Error ? error.message : String(error)}\n`);
+  }
+  notifyExit(force ? null : 0, force ? "SIGKILL" : null);
+  return true;
+}
+
+return {
+  handleLine,
+  write: handleLine,
+  close,
+  get closed() {
+    return closed;
+  },
+};
+}
+
+const isMain = (() => {
+  try {
+    return process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  } catch {
+    return false;
+  }
+})();
+
+if (isMain) {
+  const config = JSON.parse(process.argv[2] || "{}");
+  const session = createExternalAgentSession(config, {
+    emit: (record) => process.stdout.write(`${JSON.stringify(record)}\n`),
+  });
+
+  let stdinBuf = "";
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (chunk) => {
+    stdinBuf += chunk;
+    let nl = stdinBuf.indexOf("\n");
+    while (nl !== -1) {
+      const line = stdinBuf.slice(0, nl).replace(/\r$/, "");
+      stdinBuf = stdinBuf.slice(nl + 1);
+      session.handleLine(line);
+      nl = stdinBuf.indexOf("\n");
+    }
+  });
+
+  // Report the cause before dying: the app's dead-agent screen surfaces this
+  // stderr tail, and the 128+signum code keeps a signal from reading as a clean exit.
+  for (const sig of ["SIGHUP", "SIGINT", "SIGTERM"]) {
+    process.on(sig, () => {
+      session.close({ force: true });
+      process.stderr.write(`external-agent[${process.pid}]: received ${sig}; shutting down\n`);
+      process.exit(128 + { SIGHUP: 1, SIGINT: 2, SIGTERM: 15 }[sig]);
+    });
+  }
+  process.stdin.on("end", () => {
+    session.close();
+    process.stderr.write(`external-agent[${process.pid}]: stdin closed; shutting down\n`);
+    process.exit(0);
+  });
+  process.on("exit", () => session.close());
+}

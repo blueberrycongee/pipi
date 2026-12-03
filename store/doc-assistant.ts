@@ -1,4 +1,4 @@
-import { batch, computed, signal, untracked, type Signal } from "nsh";
+import { batch, computed, effect, signal, untracked, type Signal } from "nsh";
 import { runtimeModeRank } from "../agents/catalog";
 import { buildPortableHandoff } from "../agents/handoff";
 import type { AgentHarnessStatus, RuntimeMode } from "../agents/types";
@@ -9,6 +9,7 @@ import type { Mood } from "../mascot/geometry";
 import { PiClient } from "../pi/client";
 import type { ExtensionUiAnswer, ExtensionUiDialog, Model, SessionEvent, SessionState, ThinkingLevel } from "../pi/protocol";
 import { Transcript, type Row } from "../pi/transcript";
+import { appForeground } from "../ui/motion";
 import {
   activeAgent,
   activeAgentId,
@@ -210,8 +211,10 @@ function flushNow(s: AssistantState) {
 
 function flushSoon(s: AssistantState) {
   if (s.flushFrame !== undefined) return;
+  if (!appForeground()) return;
   s.flushFrame = requestAnimationFrame(() => {
     s.flushFrame = undefined;
+    if (!appForeground()) return;
     const next = s.transcript.rows();
     if (next !== untracked(s.rows)) s.rows.set(next);
   });
@@ -228,6 +231,7 @@ function detachClient(s: AssistantState) {
 
 function startDocSyncLoop(s: AssistantState) {
   if (s.syncTimer !== undefined) return;
+  if (!appForeground()) return;
   s.syncTimer = setInterval(() => {
     void syncDoc(s.path);
   }, 450);
@@ -239,6 +243,38 @@ function stopDocSyncLoop(s: AssistantState) {
     s.syncTimer = undefined;
   }
 }
+
+/* The window's rhythm for every open document assistant: streaming frames and the
+ * disk-watch interval exist only while someone can see them. Leaving the foreground
+ * drops both; coming back restarts each running assistant's loop with one immediate
+ * read of its file and publishes its transcript in a single flush. */
+let assistantFlushSuspended = false;
+effect(() => {
+  const foreground = appForeground();
+  untracked(() => {
+    if (foreground) {
+      if (!assistantFlushSuspended) return;
+      assistantFlushSuspended = false;
+      for (const s of states.values()) {
+        if (s.disposed) continue;
+        flushNow(s);
+        if (untracked(s.running) && s.syncTimer === undefined) {
+          startDocSyncLoop(s);
+          void syncDoc(s.path);
+        }
+      }
+      return;
+    }
+    assistantFlushSuspended = true;
+    for (const s of states.values()) {
+      if (s.flushFrame !== undefined) {
+        cancelAnimationFrame(s.flushFrame);
+        s.flushFrame = undefined;
+      }
+      stopDocSyncLoop(s);
+    }
+  });
+});
 
 function endedInError(rows: readonly Row[]) {
   const last = rows.at(-1);

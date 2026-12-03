@@ -149,7 +149,13 @@ test("persona_create is persona-only, validates inputs, dedupes disk+memory ids,
   const logFile = path.join(home, "probe-log.jsonl");
   const mockBin = writeProbeAgent(home, logFile);
   const ctrl = await openControl(home);
-  t.after(() => ctrl.client.close());
+  t.after(() => {
+    ctrl.client.close();
+    try {
+      const inst = JSON.parse(fs.readFileSync(path.join(home, "daemon.json"), "utf8"));
+      process.kill(inst.pid, "SIGTERM");
+    } catch {}
+  });
 
   await ctrl.call("config", {
     agents: [

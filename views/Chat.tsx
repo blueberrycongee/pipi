@@ -2015,6 +2015,7 @@ export function Chat() {
     rememberSurfaceAnchor(surface);
     surfaceMap.delete(key);
     displayProjectors.delete(key);
+    chatSurfaceParking.delete(key);
     disposeSurface(surface);
     evictConversation(key);
     return true;

@@ -2,7 +2,7 @@ import { cleanup, createAnimatedValue, effect, Image, reduceMotion, signal, untr
 import { tr } from "../lib/i18n";
 import type { CoatId, Mood } from "../mascot/geometry";
 import { Pip } from "../mascot/Pip";
-import { BREATH_MS } from "../ui/motion";
+import { appForeground, BREATH_MS } from "../ui/motion";
 
 /**
  * A persona's circular avatar: its copied image when one is set, the Pip mascot
@@ -35,7 +35,7 @@ export function PersonaAvatar(props: {
   const workPulse = createAnimatedValue(1);
   effect(() => {
     void workPulse.stop();
-    const working = custom() && (props.mood ?? "idle") === "work" && !(props.still ?? true) && !reduceMotion();
+    const working = custom() && (props.mood ?? "idle") === "work" && !(props.still ?? true) && !reduceMotion() && appForeground();
     if (!working) {
       workPulse.set(1);
       return;
@@ -73,7 +73,7 @@ export function PersonaRunningAvatar(props: {
 }) {
   return (
     <View testID={props.testID} class="items-center justify-center" style={{ width: props.size, height: props.size }}>
-      <PersonaAvatar avatar={props.avatar} coat={props.coat} size={props.size} mood="work" still={false} framed />
+      <PersonaAvatar avatar={props.avatar} coat={props.coat} size={props.size} mood="work" still={!appForeground()} framed />
     </View>
   );
 }

@@ -1,0 +1,181 @@
+// Shared data-plane host for external coding-agent bridges.
+//
+// pipi-daemon speaks one NDJSON envelope per LF-terminated line over stdin/stdout:
+//   daemon → host: {op:"open",sessionId,config} | {op:"in",sessionId,line}
+//                  | {op:"close",sessionId,force?} | {op:"shutdown"}
+//   host → daemon: {type:"out",sessionId,line} | {type:"err",sessionId,text}
+//                  | {type:"exit",sessionId,code,signal}
+//
+// Each `open` creates an isolated in-memory external-agent session. Keeping those
+// adapters here — rather than inside pipi-daemon — preserves the control plane's
+// crash isolation while replacing N resident bridge processes with one host.
+import { AsyncLocalStorage } from "node:async_hooks";
+import { createExternalAgentSession } from "./external-agent.mjs";
+
+const IDLE_MS = Number(process.env.PIPI_EXTERNAL_HOST_IDLE_MS) > 0 ? Number(process.env.PIPI_EXTERNAL_HOST_IDLE_MS) : 30_000;
+const sessions = new Map();
+const sessionContext = new AsyncLocalStorage();
+let idleTimer;
+let shuttingDown = false;
+
+function write(record) {
+  process.stdout.write(`${JSON.stringify(record)}\n`);
+}
+
+function hostError(text) {
+  try {
+    process.stderr.write(text.endsWith("\n") ? text : `${text}\n`);
+  } catch {}
+}
+
+function errorText(error) {
+  return error instanceof Error ? error.stack || error.message : String(error);
+}
+
+function sendExit(entry, code, signal) {
+  if (!entry || entry.exitSent) return;
+  entry.exitSent = true;
+  write({ type: "exit", sessionId: entry.id, code: code ?? null, signal: signal ?? null });
+}
+
+function armIdleTimer() {
+  if (idleTimer) {
+    clearTimeout(idleTimer);
+    idleTimer = undefined;
+  }
+  if (shuttingDown || sessions.size > 0) return;
+  idleTimer = setTimeout(() => shutdown(0), IDLE_MS);
+  idleTimer.unref?.();
+}
+
+function closeSession(sessionId, { force = false, error } = {}) {
+  const entry = sessions.get(sessionId);
+  if (!entry) return false;
+  sessions.delete(sessionId);
+  if (error) write({ type: "err", sessionId, text: errorText(error) });
+  try {
+    entry.session?.close({ force });
+  } catch (closeError) {
+    write({ type: "err", sessionId, text: errorText(closeError) });
+  }
+  sendExit(entry, force ? null : 0, force ? "SIGKILL" : null);
+  armIdleTimer();
+  return true;
+}
+
+function openSession(sessionId, config) {
+  if (!sessionId || shuttingDown) return;
+  if (sessions.has(sessionId)) closeSession(sessionId, { force: true });
+  const entry = { id: sessionId, session: undefined, exitSent: false };
+  sessions.set(sessionId, entry);
+  try {
+    sessionContext.run(sessionId, () => {
+      entry.session = createExternalAgentSession(config && typeof config === "object" ? config : {}, {
+        emit(record) {
+          write({ type: "out", sessionId, line: JSON.stringify(record) });
+        },
+        onStderr(text) {
+          write({ type: "err", sessionId, text: String(text) });
+        },
+        onExit(code, signal) {
+          sendExit(entry, code, signal);
+        },
+      });
+    });
+  } catch (error) {
+    closeSession(sessionId, { force: true, error });
+    return;
+  }
+  armIdleTimer();
+}
+
+function isolateFailure(error) {
+  const sessionId = sessionContext.getStore();
+  if (sessionId && sessions.has(sessionId)) {
+    closeSession(sessionId, { force: true, error });
+    return true;
+  }
+  return false;
+}
+
+function shutdown(code = 0) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  if (idleTimer) {
+    clearTimeout(idleTimer);
+    idleTimer = undefined;
+  }
+  for (const sessionId of [...sessions.keys()]) {
+    try {
+      closeSession(sessionId, { force: true });
+    } catch {}
+  }
+  setImmediate(() => process.exit(code));
+}
+
+function handleRecord(record) {
+  if (!record || typeof record !== "object") return;
+  const sessionId = typeof record.sessionId === "string" ? record.sessionId : "";
+  switch (record.op) {
+    case "open":
+      openSession(sessionId, record.config);
+      return;
+    case "in": {
+      const entry = sessions.get(sessionId);
+      if (!entry?.session || typeof record.line !== "string") return;
+      try {
+        sessionContext.run(sessionId, () => entry.session.handleLine(record.line));
+      } catch (error) {
+        closeSession(sessionId, { force: true, error });
+      }
+      return;
+    }
+    case "close":
+      closeSession(sessionId, { force: record.force === true });
+      return;
+    case "shutdown":
+      shutdown(0);
+      return;
+    default:
+      break;
+  }
+}
+
+process.on("uncaughtException", (error) => {
+  if (!isolateFailure(error)) {
+    hostError(`external-bridge-host[${process.pid}] uncaught exception: ${errorText(error)}`);
+    shutdown(1);
+  }
+});
+
+process.on("unhandledRejection", (reason) => {
+  if (!isolateFailure(reason)) {
+    hostError(`external-bridge-host[${process.pid}] unhandled rejection: ${errorText(reason)}`);
+    shutdown(1);
+  }
+});
+
+for (const sig of ["SIGHUP", "SIGINT", "SIGTERM"]) {
+  process.on(sig, () => shutdown(128 + { SIGHUP: 1, SIGINT: 2, SIGTERM: 15 }[sig]));
+}
+
+let stdinBuf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  stdinBuf += chunk;
+  let at = stdinBuf.indexOf("\n");
+  while (at !== -1) {
+    const line = stdinBuf.slice(0, at).replace(/\r$/, "");
+    stdinBuf = stdinBuf.slice(at + 1);
+    if (line.trim()) {
+      try {
+        handleRecord(JSON.parse(line));
+      } catch (error) {
+        hostError(`external-bridge-host[${process.pid}] bad command: ${errorText(error)}`);
+      }
+    }
+    at = stdinBuf.indexOf("\n");
+  }
+});
+process.stdin.on("end", () => shutdown(0));
+armIdleTimer();

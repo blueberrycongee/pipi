@@ -32,12 +32,15 @@ import {
   clearVeils,
   evictVeilRows,
   finishVeilPass,
+  keepRowVeil,
   peekRowVeil,
   pruneSettledChunks,
   rowVeil,
+  scheduleRowVeilRelease,
   settleVeil,
   sliceChunks,
   veilEnd,
+  veilIsFading,
   type RowVeil,
   type VeilChunk,
 } from "../lib/veil";
@@ -791,8 +794,8 @@ interface ProseEntry {
   reduced: boolean;
   pipKey: string;
   rows: ProseRow[];
-  /** Each block as JSON: what tells a block that changed from one that did not. */
-  shapes: string[];
+  /** Each streaming block as JSON: what tells a block that changed from one that did not. Settled entries never retain these copies. */
+  shapes?: string[];
   /** Parsed blocks cached so incremental tail updates reuse settled prefix blocks in O(tail). */
   blocks: TextViewBlock[];
   /** Character offset in `text` where the incremental reparse window starts (`stableCount` blocks before it). */
@@ -842,17 +845,44 @@ interface PipBubbleEntry {
 const pipBubbleByConversation = new Map<number, Map<string, PipBubbleEntry>>();
 const proseByConversation = new Map<number, Map<string, ProseEntry>>();
 let activeProseConversation = 0;
+let auxiliaryProseConversation = 0;
 
-function activePipBubbleEntries(): Map<string, PipBubbleEntry> {
-  let map = pipBubbleByConversation.get(activeProseConversation);
-  if (!map) pipBubbleByConversation.set(activeProseConversation, (map = new Map()));
+/**
+ * Allocates a negative prose bucket for an auxiliary surface (a split pane or
+ * document orb). Positive keys belong to real chat conversations; zero is the
+ * headless/test default. The bucket is the caller's until it evicts it.
+ */
+export function allocateProseConversation(): number {
+  return --auxiliaryProseConversation;
+}
+
+function pipBubbleEntriesFor(key: number): Map<string, PipBubbleEntry> {
+  let map = pipBubbleByConversation.get(key);
+  if (!map) pipBubbleByConversation.set(key, (map = new Map()));
   return map;
 }
 
-function activeProseEntries(): Map<string, ProseEntry> {
-  let map = proseByConversation.get(activeProseConversation);
-  if (!map) proseByConversation.set(activeProseConversation, (map = new Map()));
+function proseEntriesFor(key: number): Map<string, ProseEntry> {
+  let map = proseByConversation.get(key);
+  if (!map) proseByConversation.set(key, (map = new Map()));
   return map;
+}
+
+function activePipBubbleEntries(): Map<string, PipBubbleEntry> {
+  return pipBubbleEntriesFor(activeProseConversation);
+}
+
+function activeProseEntries(): Map<string, ProseEntry> {
+  return proseEntriesFor(activeProseConversation);
+}
+
+/** Diagnostic cache shape used by long-session memory tests. */
+export function proseCacheStats(): { conversations: number; proseEntries: number; pipBubbleEntries: number } {
+  let proseEntries = 0;
+  let pipBubbleEntries = 0;
+  for (const entries of proseByConversation.values()) proseEntries += entries.size;
+  for (const entries of pipBubbleByConversation.values()) pipBubbleEntries += entries.size;
+  return { conversations: new Set([...proseByConversation.keys(), ...pipBubbleByConversation.keys()]).size, proseEntries, pipBubbleEntries };
 }
 
 const cachedProseRowsByObject = new WeakMap<object, { conversation: number; reduced: boolean; rows: ProseRow[] }>();
@@ -939,8 +969,6 @@ export function evictProseConversation(key: number) {
 interface SettledMarkdownParse {
   blocks: TextViewBlock[];
   footnotes?: TextViewDocument["footnotes"];
-  shapes: string[];
-  footnotesShape?: string;
   chars: number;
 }
 
@@ -967,8 +995,6 @@ function parseSettledMarkdown(source: string): SettledMarkdownParse {
   const entry: SettledMarkdownParse = {
     blocks: doc.blocks,
     ...(doc.footnotes ? { footnotes: doc.footnotes } : {}),
-    shapes: doc.blocks.map((block) => JSON.stringify(block)),
-    ...(doc.footnotes?.length ? { footnotesShape: JSON.stringify(doc.footnotes) } : {}),
     chars: source.length,
   };
   settledMarkdownParses.set(source, entry);
@@ -1064,6 +1090,8 @@ function findIncrementalBoundary(source: string): number {
   return blankBoundaries.length >= 3 ? blankBoundaries[blankBoundaries.length - 3] : 0;
 }
 
+const EMPTY_CHUNKS: Map<string, VeilChunk[]> = new Map();
+
 /** Advances the reply's veil from `startIndex` in one pass, reusing settled prefix chunks in O(tail). */
 function advanceDocVeil(
   id: string,
@@ -1072,11 +1100,16 @@ function advanceDocVeil(
   startIndex: number,
   prevChunks?: ReadonlyMap<string, VeilChunk[]>,
 ): Map<string, VeilChunk[]> {
+  // Settled history is the common case in a long conversation: it must never
+  // allocate a RowVeil, an element map, or native block-fade values at all.
+  if (!streaming && !peekRowVeil(id)) return EMPTY_CHUNKS;
+  if (streaming) keepRowVeil(id);
   const veil = rowVeil(id);
   if (reduceMotion()) {
     settleVeil(veil);
     veil.seenBlocks = Math.max(veil.seenBlocks, blocks.length);
-    return new Map();
+    if (!streaming) scheduleRowVeilRelease(id, 0);
+    return EMPTY_CHUNKS;
   }
   if (isHydratingTranscript()) {
     veil.seeding = true;
@@ -1133,6 +1166,15 @@ function advanceDocVeil(
   let until = 0;
   for (const list of chunks.values()) until = Math.max(until, veilEnd(list));
   runVeilClock(until);
+  if (!streaming) {
+    // A veil is streaming machinery, not row state. Once the final pass has
+    // faded its text chunks and any structural block nodes, dispose the whole
+    // RowVeil; the settled ProseRow objects remain the immutable render cache.
+    const textWait = Math.max(0, until - now);
+    const blockWait = veil.blockNodes.size ? BLOCK_FADE_MS + 48 : 0;
+    const delay = veilIsFading(veil) || veil.blockNodes.size ? Math.max(32, textWait, blockWait) : 0;
+    scheduleRowVeilRelease(id, delay);
+  }
   return chunks;
 }
 
@@ -1147,14 +1189,12 @@ function pipSlotKey(pip?: PipRowSlot): string {
   return `${pip.lead ? 1 : 0}:${pip.tail ? 1 : 0}:${pip.indent ? 1 : 0}:${pip.meta?.turnId ?? ""}:${pip.meta?.durationMs ?? ""}:${pip.meta?.hasDetails ? 1 : 0}:${pip.meta?.summary ?? ""}`;
 }
 
-const EMPTY_CHUNKS: ReadonlyMap<string, VeilChunk[]> = new Map();
-
 /**
  * Projects a settled Pip reply into 1..N iMessage-style SMS bubble rows,
  * cached per transcript row id so unchanged bubbles keep exact object identity.
  */
-export function pipBubbleRows(row: { id: string; text: string; pip?: PipRowSlot; versions?: MessageVersion[] }): PipBubbleRow[] {
-  const pipBubbleEntries = activePipBubbleEntries();
+export function pipBubbleRows(row: { id: string; text: string; pip?: PipRowSlot; versions?: MessageVersion[] }, bucketKey?: number): PipBubbleRow[] {
+  const pipBubbleEntries = pipBubbleEntriesFor(bucketKey ?? activeProseConversation);
   const pipKey = `${pipSlotKey(row.pip)}:${row.versions?.length ?? 0}`;
   const before = pipBubbleEntries.get(row.id);
   if (before && before.text === row.text && before.pipKey === pipKey) {
@@ -1201,12 +1241,12 @@ export function pipBubbleRows(row: { id: string; text: string; pip?: PipRowSlot;
     };
   });
 
-  activePipBubbleEntries().set(row.id, { text: row.text, pipKey, rows });
+  pipBubbleEntries.set(row.id, { text: row.text, pipKey, rows });
   return rows;
 }
 
-export function proseRows(row: { id: string; text: string; streaming: boolean; pip?: PipRowSlot }): ProseRow[] {
-  const proseEntries = activeProseEntries();
+export function proseRows(row: { id: string; text: string; streaming: boolean; pip?: PipRowSlot }, bucketKey?: number): ProseRow[] {
+  const proseEntries = proseEntriesFor(bucketKey ?? activeProseConversation);
   const reduced = reduceMotion();
   const before = proseEntries.get(row.id);
   if (!row.streaming && before?.source === row && before.reduced === reduced) return before.rows;
@@ -1277,27 +1317,29 @@ export function proseRows(row: { id: string; text: string; streaming: boolean; p
   const prevChunks = before?.rows[before.rows.length - 1]?.chunks;
   const chunks = advanceDocVeil(row.id, blocks, row.streaming, startIndex, prevChunks);
 
-  const shapes: string[] = new Array(blocks.length);
+  const shapes = row.streaming ? new Array<string>(blocks.length) : undefined;
   const rows: ProseRow[] = new Array(blocks.length);
 
   // Settled prefix blocks skip JSON.stringify and reuse their exact ProseRow objects!
-  for (let i = 0; i < startIndex; i++) {
-    shapes[i] = before!.shapes[i];
-    rows[i] = before!.rows[i];
+  if (shapes) {
+    for (let i = 0; i < startIndex; i++) {
+      shapes[i] = before!.shapes?.[i] ?? JSON.stringify(blocks[i]);
+      rows[i] = before!.rows[i];
+    }
   }
 
   for (let index = startIndex; index < blocks.length; index++) {
     const block = blocks[index];
     const tail = row.streaming && index === blocks.length - 1;
-    const shape = settledParse?.shapes[index] ?? JSON.stringify(block);
-    shapes[index] = shape;
+    const shape = JSON.stringify(block);
+    if (shapes) shapes[index] = shape;
     const old = before?.rows[index];
     const pip: PipRowSlot | undefined = row.pip
       ? index === 0
         ? row.pip
         : { lead: false, indent: true, meta: row.pip.meta }
       : undefined;
-    if (old?.block && before?.shapes[index] === shape && old.tail === tail && before?.pipKey === pipKey) {
+    if (old?.block && before?.shapes?.[index] === shape && old.tail === tail && before?.pipKey === pipKey) {
       rows[index] = old;
       continue;
     }
@@ -1319,12 +1361,12 @@ export function proseRows(row: { id: string; text: string; streaming: boolean; p
   }
 
   if (footnotes?.length) {
-    const shape = settledParse?.footnotesShape ?? JSON.stringify(footnotes);
+    const shape = JSON.stringify(footnotes);
     const old = before?.rows[rows.length];
     const footPip: PipRowSlot | undefined = row.pip ? { lead: false, indent: true, meta: row.pip.meta } : undefined;
-    shapes.push(shape);
+    if (shapes) shapes.push(shape);
     rows.push(
-      old?.footnotes && before?.shapes[rows.length] === shape && before?.pipKey === pipKey
+      old?.footnotes && before?.shapes?.[rows.length] === shape && before?.pipKey === pipKey
         ? old
         : { kind: "prose", id: `${row.id}#notes`, rowId: row.id, index: rows.length, footnotes, tail: false, chunks, ...(footPip ? { pip: footPip } : {}) },
     );
@@ -1337,7 +1379,7 @@ export function proseRows(row: { id: string; text: string; streaming: boolean; p
     reduced,
     pipKey,
     rows,
-    shapes,
+    ...(shapes ? { shapes } : {}),
     blocks,
     stableOffset,
     stableCount,

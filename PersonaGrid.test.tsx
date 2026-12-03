@@ -265,7 +265,7 @@ test("a tile dragged along the grid takes the slot under the pointer", async () 
   expect(tileIds(app)).toEqual(["researcher", "writer", "default"]);
 });
 
-test("a tile dragged under the grid becomes a row where the line showed, and the grid closes up", async () => {
+test("a tile dragged under the grid becomes a row where the rows made room, and the grid closes up", async () => {
   const app = await launch({ ids: ["default", "researcher", "writer", "coder"], prefs: { pinnedPersonalAgentIds: ["default", "researcher"] } });
   await app.waitFor("id:sidebar-persona-coder");
   expect(rowsOf(app)).toEqual([2]);
@@ -276,7 +276,7 @@ test("a tile dragged under the grid becomes a row where the line showed, and the
   const held = await holdOrDrag(app, "id:sidebar-persona-researcher", { x: -20, y: 80 });
   if (held) {
     expect(app.count("id:sidebar-drag-lift")).toBe(1);
-    expect(app.count("id:sidebar-drop-line")).toBe(1);
+    expect(app.count("id:sidebar-drop-line")).toBe(0);
     expect(app.count("id:sidebar-persona-slot")).toBe(0);
     await app.wait(500);
     // The tile left behind already has the whole grid to itself.
@@ -360,7 +360,7 @@ test("Escape, or a release far from the board, hands a drag back with nothing le
 
   const held = await holdOrDrag(app, "id:sidebar-persona-researcher", { x: -20, y: 70 });
   if (held) {
-    expect(app.count("id:sidebar-drop-line")).toBe(1);
+    expect(app.count("id:sidebar-drop-line")).toBe(0);
     await app.keyboard.press("escape");
     expect(app.count("id:sidebar-drop-line")).toBe(0);
     expect(app.count("id:sidebar-drag-lift")).toBe(0);

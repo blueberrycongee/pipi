@@ -26,7 +26,18 @@ interface PacerEntry {
 
 const entries = new Map<string, PacerEntry>();
 const seededIds = new Set<string>();
+const SEEDED_IDS_LIMIT = 2048;
 let drainTimer: ReturnType<typeof setTimeout> | undefined;
+
+function noteSeededId(id: string): void {
+  if (seededIds.has(id)) seededIds.delete(id);
+  seededIds.add(id);
+  while (seededIds.size > SEEDED_IDS_LIMIT) {
+    const oldest = seededIds.keys().next().value;
+    if (oldest === undefined) break;
+    seededIds.delete(oldest);
+  }
+}
 
 function commonSafePrefix(a: string, b: string): number {
   let p = 0;
@@ -122,7 +133,12 @@ function ensureDrainTimer() {
 
 /** Marks existing row ids as seeded so initial re-attaches display existing text immediately. */
 export function markPacersSeeded(ids: Iterable<string>): void {
-  for (const id of ids) seededIds.add(id);
+  for (const id of ids) noteSeededId(id);
+}
+
+/** Diagnostic bound used by long-session memory tests. */
+export function seededPacerCount(): number {
+  return seededIds.size;
 }
 
 /** Clears all pacer buffers and timers across conversation switches. */

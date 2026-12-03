@@ -102,10 +102,22 @@ export interface RowVeil {
 
 const rowVeils = new Map<string, RowVeil>();
 const seededVeilIds = new Set<string>();
+const veilReleaseTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const SEEDED_VEIL_IDS_LIMIT = 2048;
+
+function noteSeededVeilId(id: string): void {
+  if (seededVeilIds.has(id)) seededVeilIds.delete(id);
+  seededVeilIds.add(id);
+  while (seededVeilIds.size > SEEDED_VEIL_IDS_LIMIT) {
+    const oldest = seededVeilIds.keys().next().value;
+    if (oldest === undefined) break;
+    seededVeilIds.delete(oldest);
+  }
+}
 
 /** Marks row ids whose initial attach pass should seed existing text without re-fading from alpha 0. */
 export function markVeilsSeeded(ids: Iterable<string>): void {
-  for (const id of ids) seededVeilIds.add(id);
+  for (const id of ids) noteSeededVeilId(id);
 }
 
 /**
@@ -116,7 +128,7 @@ export function markVeilsSeeded(ids: Iterable<string>): void {
  */
 export function reseedVeils(ids: Iterable<string>): void {
   for (const id of ids) {
-    seededVeilIds.add(id);
+    noteSeededVeilId(id);
     const v = rowVeils.get(id);
     if (v) {
       v.seeding = true;
@@ -365,9 +377,63 @@ function disposeRowVeil(v: RowVeil): void {
   v.elems.clear();
 }
 
+function cancelRowVeilRelease(id: string): void {
+  const timer = veilReleaseTimers.get(id);
+  if (timer !== undefined) clearTimeout(timer);
+  veilReleaseTimers.delete(id);
+}
+
+/** A streaming row's veil is live again, so any settle-release timer for it is obsolete. */
+export function keepRowVeil(id: string): void {
+  cancelRowVeilRelease(id);
+}
+
+/** Disposes and forgets one row veil, optionally only when it is still the exact object the caller advanced. */
+export function releaseRowVeil(id: string, expected?: RowVeil): boolean {
+  cancelRowVeilRelease(id);
+  const v = rowVeils.get(id);
+  if (!v || (expected !== undefined && v !== expected)) return false;
+  disposeRowVeil(v);
+  rowVeils.delete(id);
+  return true;
+}
+
+/**
+ * Releases a settled row veil after its final text/block fades have had their
+ * last frame. The exact object is checked before deletion: a same-id row that
+ * somehow became live again is never released by the old pass.
+ */
+export function scheduleRowVeilRelease(id: string, delayMs: number): void {
+  cancelRowVeilRelease(id);
+  const expected = rowVeils.get(id);
+  if (!expected) return;
+  if (delayMs <= 0) {
+    releaseRowVeil(id, expected);
+    return;
+  }
+  veilReleaseTimers.set(
+    id,
+    setTimeout(() => {
+      veilReleaseTimers.delete(id);
+      releaseRowVeil(id, expected);
+    }, delayMs),
+  );
+}
+
+/** Diagnostic bound used by long-session memory tests. */
+export function rowVeilCount(): number {
+  return rowVeils.size;
+}
+
+/** Diagnostic bound used by long-session memory tests. */
+export function seededVeilIdCount(): number {
+  return seededVeilIds.size;
+}
+
 /** Evicts the veil state of rows whose conversation surface is being released. */
 export function evictVeilRows(ids: Iterable<string>): void {
   for (const id of ids) {
+    cancelRowVeilRelease(id);
     const v = rowVeils.get(id);
     if (v) {
       disposeRowVeil(v);
@@ -384,6 +450,8 @@ export function evictVeilRows(ids: Iterable<string>): void {
 
 /** Clears all veil states across session switches. */
 export function clearVeils(): void {
+  for (const timer of veilReleaseTimers.values()) clearTimeout(timer);
+  veilReleaseTimers.clear();
   for (const v of rowVeils.values()) disposeRowVeil(v);
   rowVeils.clear();
   seededVeilIds.clear();

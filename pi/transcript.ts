@@ -319,6 +319,9 @@ export interface ToolRow extends TurnStamp {
   /** `call`: the model is still writing the call. `queued`: written, not yet started. */
   status: "call" | "queued" | "running" | "done" | "error";
   output: string;
+  /** Lines/chars omitted from the in-memory cap once the result finished; the complete log remains in the session file. */
+  hiddenLines?: number;
+  hiddenChars?: number;
   images: number;
   imageBlocks?: ImageContent[];
   resources?: (AudioContent | MediaResourceContent)[];
@@ -337,13 +340,82 @@ const textOf = (content: string | ToolResultBlock[] | undefined) =>
         .map((block) => block.text)
         .join("\n");
 
+/** Finished tool results are display state, not the log of record: keep their leading ~64 KB of UTF-16 heap / 600 lines only. */
+export const TOOL_OUTPUT_MEMORY_CHARS = 32 * 1024;
+export const TOOL_OUTPUT_MEMORY_LINES = 600;
+const TOOL_ARG_CONTENT_MEMORY_CHARS = 32 * 1024;
+
+interface CappedToolOutput {
+  output: string;
+  hiddenLines?: number;
+  hiddenChars?: number;
+}
+
+function capToolOutput(output: string): CappedToolOutput {
+  const totalLines = output.length ? output.split("\n").length : 0;
+  if (output.length <= TOOL_OUTPUT_MEMORY_CHARS && totalLines <= TOOL_OUTPUT_MEMORY_LINES) return { output };
+  let kept = "";
+  let fullLines = 0;
+  let pos = 0;
+  while (fullLines < TOOL_OUTPUT_MEMORY_LINES && pos < output.length) {
+    const nl = output.indexOf("\n", pos);
+    const end = nl === -1 ? output.length : nl + 1;
+    if (kept.length + (end - pos) > TOOL_OUTPUT_MEMORY_CHARS) break;
+    kept += output.slice(pos, end);
+    pos = end;
+    fullLines++;
+    if (nl === -1) break;
+  }
+  if (pos < output.length && kept.length < TOOL_OUTPUT_MEMORY_CHARS && fullLines < TOOL_OUTPUT_MEMORY_LINES) {
+    kept += output.slice(pos, pos + (TOOL_OUTPUT_MEMORY_CHARS - kept.length));
+  }
+  const hiddenChars = output.length - kept.length;
+  if (hiddenChars <= 0) return { output };
+  return { output: kept, hiddenLines: Math.max(1, totalLines - fullLines), hiddenChars };
+}
+
+/** The output patch for one result. Empty text means the result was media-only and the prior output stays untouched. */
+function toolOutputPatch(row: ToolRow, text: string): Pick<ToolRow, "output" | "hiddenLines" | "hiddenChars"> {
+  if (!text) return { output: row.output, ...(row.hiddenLines !== undefined ? { hiddenLines: row.hiddenLines } : {}), ...(row.hiddenChars !== undefined ? { hiddenChars: row.hiddenChars } : {}) };
+  const capped = capToolOutput(text);
+  return {
+    output: capped.output,
+    ...(capped.hiddenLines !== undefined ? { hiddenLines: capped.hiddenLines } : {}),
+    ...(capped.hiddenChars !== undefined ? { hiddenChars: capped.hiddenChars } : {}),
+  };
+}
+
+/** Large file-write payloads are needed by the agent, not retained at full size as display state. */
+function capToolArgs(args: Record<string, unknown>): Record<string, unknown> {
+  let out = args;
+  let copied = false;
+  for (const [key, value] of Object.entries(args)) {
+    if (key !== "content" || typeof value !== "string" || value.length <= TOOL_ARG_CONTENT_MEMORY_CHARS) continue;
+    if (!copied) {
+      out = { ...args };
+      copied = true;
+    }
+    out[key] = value.slice(0, TOOL_ARG_CONTENT_MEMORY_CHARS);
+  }
+  return out;
+}
+
+/** Once a local/materialized path exists, inline base64 is duplicate memory rather than display state. */
+function storedImageBlock(block: ImageContent): ImageContent {
+  if (!block.data || !(block.cachePath || block.path)) return block;
+  const { data: _data, ...stored } = block;
+  return stored as ImageContent;
+}
+
 const imagesOf = (content: string | ToolResultBlock[] | undefined) =>
   typeof content === "string" ? 0 : (content ?? []).filter((block) => block.type === "image").length;
 
 const imageBlocksOf = (content: string | ToolResultBlock[] | undefined): ImageContent[] =>
   typeof content === "string"
     ? []
-    : (content ?? []).filter((block): block is ImageContent => block.type === "image" && typeof block.data === "string" && block.data.length > 0);
+    : (content ?? [])
+        .filter((block): block is ImageContent => block.type === "image" && ((typeof block.data === "string" && block.data.length > 0) || Boolean(block.cachePath || block.path)))
+        .map(storedImageBlock);
 
 const resourcesOf = (content: string | ToolResultBlock[] | undefined): (AudioContent | MediaResourceContent)[] =>
   typeof content === "string"
@@ -1370,7 +1442,7 @@ export class Transcript {
           rowId,
           (row) => {
             const { incompleteArg: _inc, ...rest } = row;
-            return { ...rest, callId: rest.callId ?? event.toolCallId, name: event.toolName, args: event.args ?? rest.args, status: "running" };
+            return { ...rest, callId: rest.callId ?? event.toolCallId, name: event.toolName, args: capToolArgs(event.args ?? rest.args), status: "running" };
           },
           event.toolName,
           event.toolCallId,
@@ -1383,7 +1455,7 @@ export class Transcript {
         this.#tool(
           rowId,
           (row) => {
-            const { incompleteArg: _inc, ...rest } = row;
+            const { incompleteArg: _inc, hiddenLines: _hl, hiddenChars: _hc, ...rest } = row;
             return { ...rest, callId: rest.callId ?? event.toolCallId, ...this.#result(event.partialResult, row), status: "running" };
           },
           event.toolName,
@@ -1399,7 +1471,7 @@ export class Transcript {
         this.#tool(
           rowId,
           (row) => {
-            const { background: _bg, incompleteArg: _inc, ...rest } = row;
+            const { background: _bg, incompleteArg: _inc, hiddenLines: _hl, hiddenChars: _hc, ...rest } = row;
             return {
               ...rest,
               callId: rest.callId ?? event.toolCallId,
@@ -1500,7 +1572,9 @@ export class Transcript {
     const imageBlocks =
       typeof images === "number"
         ? []
-        : images.filter((block): block is ImageContent => block.type === "image" && typeof block.data === "string" && block.data.length > 0);
+        : images
+            .filter((block): block is ImageContent => block.type === "image" && ((typeof block.data === "string" && block.data.length > 0) || Boolean(block.cachePath || block.path)))
+            .map(storedImageBlock);
     if ((!text && !imageCount) || pippiDeliveries(text) || pipiEvents(text)) return undefined;
     const id = this.#id("u");
     this.#staged.push({
@@ -2315,7 +2389,7 @@ export class Transcript {
     const imageBlocks = imageBlocksOf(result.content);
     const resources = resourcesOf(result.content);
     return {
-      output: textOf(result.content) || row.output,
+      ...toolOutputPatch(row, textOf(result.content)),
       images: imagesOf(result.content),
       ...(imageBlocks.length ? { imageBlocks } : {}),
       ...(resources.length ? { resources } : {}),
@@ -2461,7 +2535,7 @@ export class Transcript {
           ...rest,
           callId: rest.callId ?? event.toolCall.id,
           name: event.toolCall.name,
-          args: event.toolCall.arguments ?? {},
+          args: capToolArgs(event.toolCall.arguments ?? {}),
           status: rest.status === "call" ? "queued" : rest.status,
         });
         break;
@@ -2560,7 +2634,7 @@ export class Transcript {
             ...rest,
             callId: rest.callId ?? block.id,
             name: block.name,
-            args: block.arguments ?? {},
+            args: capToolArgs(block.arguments ?? {}),
             status: "error",
             output: base.output || this.#tr("Stopped before it finished.", "完成前已停止。"),
           });
@@ -2568,14 +2642,14 @@ export class Transcript {
           const settled = base.status === "done" || base.status === "error";
           if (bg && !settled) {
             const { incompleteArg: _inc, ...rest } = base;
-            this.#set({ ...rest, callId: rest.callId ?? block.id, name: block.name, args: block.arguments ?? {}, status: "running", background: true });
+            this.#set({ ...rest, callId: rest.callId ?? block.id, name: block.name, args: capToolArgs(block.arguments ?? {}), status: "running", background: true });
           } else {
             const { background: _bg, incompleteArg: _inc, ...rest } = base;
             this.#set({
               ...rest,
               callId: rest.callId ?? block.id,
               name: block.name,
-              args: block.arguments ?? {},
+              args: capToolArgs(block.arguments ?? {}),
               status: keepRuns && base.status !== "call" ? base.status : "queued",
             });
           }
@@ -2680,7 +2754,7 @@ export class Transcript {
         const rowId = this.#mintToolId(block.id);
         live.toolIds.set(index, rowId);
         live.rowIds.set(index, rowId);
-        this.#set({ kind: "tool", id: rowId, callId: block.id, name: block.name, args: block.arguments ?? {}, status: block.background ? "running" : "queued", output: "", images: 0 });
+        this.#set({ kind: "tool", id: rowId, callId: block.id, name: block.name, args: capToolArgs(block.arguments ?? {}), status: block.background ? "running" : "queued", output: "", images: 0 });
         if (block.background) this.#toolSince.set(rowId, Date.now());
         // A result read ahead of the call lands on the row now that the call is known.
         const pendings = this.#pendingResults.get(block.id);
@@ -2696,12 +2770,12 @@ export class Transcript {
 
   /** A tool's result applied to its call's row: its output, images and outcome. */
   #applyToolResult(row: ToolRow, message: ToolResultMessage): ToolRow {
-    const { background: _bg, ...rest } = row;
+    const { background: _bg, hiddenLines: _hl, hiddenChars: _hc, ...rest } = row;
     const imageBlocks = imageBlocksOf(message.content);
     const resources = resourcesOf(message.content);
     return {
       ...rest,
-      output: textOf(message.content) || row.output,
+      ...toolOutputPatch(row, textOf(message.content)),
       images: imagesOf(message.content),
       ...(imageBlocks.length ? { imageBlocks } : {}),
       ...(resources.length ? { resources } : {}),

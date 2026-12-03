@@ -1,4 +1,12 @@
 import { Animated, Canvas, cleanup, createAnimatedValue, Easing as NativeEasing, effect, reduceMotion, token, View } from "nsh";
+import type { AnimatedValue } from "nsh";
+import { appForeground } from "./motion";
+
+/** Test-only: hands each mounted spinner's phase value to a probe stage, as `_setPipMotionObserver` does for the mascot. */
+let spinnerProbe: ((phase: AnimatedValue) => void) | null = null;
+export function _setDotMatrixSpinnerProbe(probe: ((phase: AnimatedValue) => void) | null) {
+  spinnerProbe = probe;
+}
 
 /**
  * A neutral dot-matrix loader: eight dots on the outer ring of a 3×3 matrix,
@@ -10,9 +18,10 @@ export function DotMatrixSpinner(props: { size?: number; class?: string }) {
   const size = props.size ?? 14;
   const frames = 8;
   const phase = createAnimatedValue(0);
+  spinnerProbe?.(phase);
 
   effect(() => {
-    if (reduceMotion()) {
+    if (reduceMotion() || !appForeground()) {
       void phase.stop();
       phase.set(0);
       return;

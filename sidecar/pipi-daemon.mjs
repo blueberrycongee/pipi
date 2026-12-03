@@ -31,6 +31,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { fileURLToPath } from "node:url";
 import { childEnv, freshLoginShellPath, resolveBinary, sidecarHandoffEnv, spawnBinary, pipiNodeExecutable } from "./env-paths.mjs";
 import { installPipiCli } from "./cli-install.mjs";
@@ -47,6 +48,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DAEMON_FINGERPRINT = sidecarFingerprint(__dirname);
 const PI_EXTENSION = path.join(__dirname, "pipi-orchestrator-extension.mjs");
 const EXTERNAL_AGENT = path.join(__dirname, "external-agent.mjs");
+const EXTERNAL_BRIDGE_HOST = path.join(__dirname, "external-bridge-host.mjs");
 const PIPI_CLI = path.join(__dirname, "pipi-cli.mjs");
 
 const argv = process.argv.slice(2);
@@ -71,6 +73,7 @@ const positiveEnvNumber = (name, fallback) => {
 
 const IDLE_UNLOAD_MS = positiveEnvNumber("PIPI_DAEMON_IDLE_UNLOAD_MS", 8 * 60_000);
 const WINDOWLESS_EXIT_MS = positiveEnvNumber("PIPI_DAEMON_IDLE_EXIT_MS", 2 * 60_000);
+const HOME_WATCHDOG_MS = positiveEnvNumber("PIPI_DAEMON_HOME_WATCHDOG_MS", 60_000);
 const MAX_LOADED_PER_TREE = Math.floor(positiveEnvNumber("PIPI_DAEMON_MAX_LOADED_PER_TREE", 4));
 const MAX_LOADED_IDLE = Math.floor(positiveEnvNumber("PIPI_DAEMON_MAX_LOADED_IDLE", 6));
 const IDLE_GRACE_MS = 60_000;
@@ -580,6 +583,59 @@ const persistQueue = [];
 let persistTimer;
 let persistChain = Promise.resolve();
 let persistClosed = false;
+const REGISTRY_COMPACT_LINES = Number(process.env.PIPI_REGISTRY_COMPACT_LINES) > 0 ? Number(process.env.PIPI_REGISTRY_COMPACT_LINES) : 2_000;
+const REGISTRY_COMPACT_BYTES = Number(process.env.PIPI_REGISTRY_COMPACT_BYTES) > 0 ? Number(process.env.PIPI_REGISTRY_COMPACT_BYTES) : 2 * 1024 * 1024;
+let registryAppendedLines = 0;
+let registryAppendedBytes = 0;
+let registryCompactedBytes = 0;
+let registryCompactQueued = false;
+
+function registrySnapshotLines() {
+  const lines = [];
+  for (const session of sessions.values()) {
+    const persisted = persistedSessionInfo(session);
+    lines.push(JSON.stringify({ type: "session", info: { ...persisted, token: session.token, editBlocked: session.editBlocked }, launch: session.launch }));
+    sessionPushState(session).lastPersisted = snapshotSessionInfo(persisted);
+    if (session.deliverQueue.length) {
+      lines.push(JSON.stringify({ type: "queue", to: session.id, items: session.deliverQueue }));
+    }
+  }
+  return lines;
+}
+
+async function writeRegistrySnapshot(lines) {
+  const tmpRegistry = `${REGISTRY_FILE}.tmp.${process.pid}`;
+  const body = lines.length ? `${lines.join("\n")}\n` : "";
+  await fsp.writeFile(tmpRegistry, body, { mode: 0o600 });
+  await fsp.chmod(tmpRegistry, 0o600).catch(() => {});
+  await fsp.rename(tmpRegistry, REGISTRY_FILE);
+  registryCompactedBytes = Buffer.byteLength(body);
+}
+
+/** Runtime registry compaction stays behind every already queued append; new appends chain behind the atomic rename. */
+function queueRegistryCompact() {
+  if (registryCompactQueued || persistClosed) return;
+  registryCompactQueued = true;
+  persistChain = persistChain.then(async () => {
+    try {
+      const lines = registrySnapshotLines();
+      await writeRegistrySnapshot(lines);
+      registryAppendedLines = 0;
+      registryAppendedBytes = 0;
+    } catch (error) {
+      fs.writeSync(2, `pipi-daemon registry compact failed: ${error instanceof Error ? error.message : String(error)}\n`);
+    }
+    registryCompactQueued = false;
+  });
+}
+
+function noteRegistryAppend(lines) {
+  registryAppendedLines += (lines.match(/\n/g) || []).length;
+  registryAppendedBytes += Buffer.byteLength(lines);
+  const totalBytes = registryCompactedBytes + registryAppendedBytes;
+  const crossedFileBudget = registryCompactedBytes <= REGISTRY_COMPACT_BYTES && totalBytes > REGISTRY_COMPACT_BYTES;
+  if (registryAppendedLines > REGISTRY_COMPACT_LINES || registryAppendedBytes > REGISTRY_COMPACT_BYTES || crossedFileBudget) queueRegistryCompact();
+}
 
 /** Appends one batch after every batch before it: registry records never pass each other on a slow disk. */
 function appendPersistBatch(lines) {
@@ -587,6 +643,7 @@ function appendPersistBatch(lines) {
     try {
       // The registry carries per-session bearer tokens: owner-read only.
       await fsp.appendFile(REGISTRY_FILE, lines, { mode: 0o600 });
+      noteRegistryAppend(lines);
     } catch (error) {
       fs.writeSync(2, `pipi-daemon registry write failed: ${error instanceof Error ? error.message : String(error)}\n`);
     }
@@ -601,7 +658,15 @@ function flushPersistQueue() {
     persistTimer = undefined;
   }
   const lines = persistQueue.length ? `${persistQueue.splice(0).join("\n")}\n` : "";
-  return lines ? appendPersistBatch(lines) : persistChain;
+  if (!lines) return persistChain;
+  const appended = appendPersistBatch(lines);
+  // A batch itself can cross the compaction budget while it is being written.
+  // Callers that flush before a rewrite (boot and shutdown) must also wait for
+  // that compaction; otherwise the older compact snapshot could rename back over
+  // the newer rewrite they are about to make.
+  return appended.then(async () => {
+    if (registryCompactQueued) await persistChain;
+  });
 }
 
 function persist(record) {
@@ -714,7 +779,7 @@ function sameJsonValue(left, right) {
   return aKeys.length === bKeys.length && aKeys.every((key) => sameJsonValue(left[key], right[key]));
 }
 
-const SESSION_METADATA_PUSH_MS = 16;
+const SESSION_METADATA_PUSH_MS = 150;
 const SESSION_METADATA_FIELDS = new Set(["activity", "lastActive"]);
 const sessionPushStates = new WeakMap();
 
@@ -765,8 +830,8 @@ function clearMetadataPush(state) {
  * Registry frames are the daemon's control-plane truth, so semantic changes go
  * out synchronously and in order. Coarse streaming metadata (`activity` and the
  * `lastActive` clock riding with it) is the one high-frequency exception: it is
- * leading-immediate, then trailing-coalesced for a frame-length window with the
- * newest snapshot. A critical change cancels any pending metadata frame because
+ * leading-immediate, then trailing-coalesced for a short window with the newest
+ * snapshot. A critical change cancels any pending metadata frame because
  * its own ordered snapshot already carries the newer truth.
  */
 function pushSession(session) {
@@ -1024,24 +1089,25 @@ function launchArgs(session) {
     };
   }
   flushCatalogCacheSync();
+  const externalConfig = {
+    cwd: session.cwd,
+    agentId: session.agentId,
+    driver: session.driver,
+    runtimeMode: session.runtimeMode,
+    binaryPath,
+    extraArgs,
+    customAgent,
+    catalogCacheFile: CATALOG_CACHE_FILE,
+    pipiSessionId: session.id,
+    ...(session.initialChoice ? { initialChoice: session.initialChoice } : {}),
+    ...tools,
+  };
   return {
     command: pipiNodeExecutable(),
-    args: [
-      EXTERNAL_AGENT,
-      JSON.stringify({
-        cwd: session.cwd,
-        agentId: session.agentId,
-        driver: session.driver,
-        runtimeMode: session.runtimeMode,
-        binaryPath,
-        extraArgs,
-        customAgent,
-        catalogCacheFile: CATALOG_CACHE_FILE,
-        ...(session.initialChoice ? { initialChoice: session.initialChoice } : {}),
-        ...tools,
-      }),
-    ],
+    args: [EXTERNAL_AGENT, JSON.stringify(externalConfig)],
     cwd: session.cwd,
+    externalConfig,
+    sharedExternal: process.env.PIPI_ISOLATED_EXTERNAL_BRIDGE !== "1",
   };
 }
 
@@ -1760,6 +1826,173 @@ function writePrompt(session, text, initiator, images = [], causes) {
   return sent;
 }
 
+
+// ── Shared external bridge host ─────────────────────────────────────────────
+//
+// External engines keep their protocol adapter out of this control-plane process,
+// but no longer pay one Node wrapper per session. A single detached data-plane
+// host multiplexes them over NDJSON; each session still sees a child-shaped
+// stdin/stdout/stderr/exit object, so stop, restart, pooling, and crash routing
+// remain the daemon paths exercised by the isolated bridge.
+const externalBridgeHost = {
+  proc: undefined,
+  sessions: new Map(), // sessionId -> { proc }
+  errBuf: "",
+};
+
+function sendExternalBridgeHost(frame) {
+  const host = externalBridgeHost.proc;
+  if (!host || host.killed || host.stdin.destroyed) return false;
+  try {
+    host.stdin.write(`${JSON.stringify(frame)}\n`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function createExternalVirtualProcess(sessionId) {
+  const proc = new EventEmitter();
+  const stdin = new EventEmitter();
+  const stdout = new EventEmitter();
+  const stderr = new EventEmitter();
+  let inputBuf = "";
+  let exited = false;
+
+  const sendInputLine = (line) => {
+    if (!line || exited) return;
+    sendExternalBridgeHost({ op: "in", sessionId, line });
+  };
+  stdin.write = (chunk) => {
+    inputBuf += String(chunk ?? "");
+    let at = inputBuf.indexOf("\n");
+    while (at !== -1) {
+      const line = inputBuf.slice(0, at).replace(/\r$/, "");
+      inputBuf = inputBuf.slice(at + 1);
+      sendInputLine(line);
+      at = inputBuf.indexOf("\n");
+    }
+    return true;
+  };
+  stdin.end = (chunk) => {
+    if (chunk !== undefined) stdin.write(chunk);
+    if (inputBuf.trim()) sendInputLine(inputBuf.replace(/\r$/, ""));
+    inputBuf = "";
+    sendExternalBridgeHost({ op: "close", sessionId });
+  };
+  stdout.setEncoding = () => {};
+  stderr.setEncoding = () => {};
+
+  proc.stdin = stdin;
+  proc.stdout = stdout;
+  proc.stderr = stderr;
+  proc.pid = undefined;
+  proc.killed = false;
+  proc.exitCode = null;
+  proc.signalCode = null;
+  proc.kill = (signal = "SIGTERM") => {
+    if (exited) return true;
+    proc.killed = true;
+    sendExternalBridgeHost({ op: "close", sessionId, force: true, signal });
+    return true;
+  };
+  proc.hostExit = (code, signal) => {
+    if (exited) return;
+    exited = true;
+    proc.killed = true;
+    proc.exitCode = code ?? null;
+    proc.signalCode = signal ?? null;
+    queueMicrotask(() => proc.emit("exit", proc.exitCode, proc.signalCode));
+  };
+  return proc;
+}
+
+function handleExternalBridgeHostFrame(line) {
+  let frame;
+  try {
+    frame = JSON.parse(line);
+  } catch {
+    return;
+  }
+  const sessionId = typeof frame.sessionId === "string" ? frame.sessionId : "";
+  const entry = externalBridgeHost.sessions.get(sessionId);
+  if (!entry) return;
+  if (frame.type === "out" && typeof frame.line === "string") {
+    entry.proc.stdout.emit("data", `${frame.line}\n`);
+  } else if (frame.type === "err" && typeof frame.text === "string") {
+    entry.proc.stderr.emit("data", frame.text);
+  } else if (frame.type === "exit") {
+    externalBridgeHost.sessions.delete(sessionId);
+    entry.proc.hostExit(typeof frame.code === "number" ? frame.code : null, typeof frame.signal === "string" ? frame.signal : null);
+  }
+}
+
+function ensureExternalBridgeHost(env) {
+  const existing = externalBridgeHost.proc;
+  if (existing && !existing.killed && existing.exitCode === null && existing.signalCode === null) return existing;
+  const hostEnv = { ...env };
+  delete hostEnv.PIPI_SESSION_ID;
+  const child = spawn(pipiNodeExecutable(), [EXTERNAL_BRIDGE_HOST], {
+    cwd: home,
+    env: hostEnv,
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true,
+    detached: process.platform !== "win32",
+  });
+  externalBridgeHost.proc = child;
+  externalBridgeHost.outBuf = "";
+  externalBridgeHost.errBuf = "";
+  child.stdin.on("error", () => {});
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => {
+    externalBridgeHost.outBuf = `${externalBridgeHost.outBuf || ""}${chunk}`;
+    let at = externalBridgeHost.outBuf.indexOf("\n");
+    while (at !== -1) {
+      const line = externalBridgeHost.outBuf.slice(0, at).replace(/\r$/, "");
+      externalBridgeHost.outBuf = externalBridgeHost.outBuf.slice(at + 1);
+      if (line) handleExternalBridgeHostFrame(line);
+      at = externalBridgeHost.outBuf.indexOf("\n");
+    }
+  });
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk) => {
+    externalBridgeHost.errBuf = `${externalBridgeHost.errBuf}${chunk}`.slice(-12_000);
+  });
+  child.on("error", (error) => {
+    externalBridgeHost.errBuf = `${externalBridgeHost.errBuf}${error.message}\n`.slice(-12_000);
+  });
+  child.on("exit", (code, signal) => {
+    if (externalBridgeHost.proc === child) externalBridgeHost.proc = undefined;
+    const tail = externalBridgeHost.errBuf.trim();
+    const entries = [...externalBridgeHost.sessions.values()];
+    externalBridgeHost.sessions.clear();
+    for (const entry of entries) {
+      if (tail) entry.proc.stderr.emit("data", `${tail}\n`);
+      entry.proc.hostExit(code, signal);
+    }
+  });
+  return child;
+}
+
+function openSharedExternalProcess(session, spec, env) {
+  ensureExternalBridgeHost(env);
+  const proc = createExternalVirtualProcess(session.id);
+  externalBridgeHost.sessions.set(session.id, { proc });
+  if (!sendExternalBridgeHost({ op: "open", sessionId: session.id, config: spec.externalConfig })) {
+    externalBridgeHost.sessions.delete(session.id);
+    throw new Error("external bridge host is not writable");
+  }
+  return proc;
+}
+
+function shutdownExternalBridgeHost() {
+  const host = externalBridgeHost.proc;
+  if (!host || host.killed) return;
+  try {
+    sendExternalBridgeHost({ op: "shutdown" });
+  } catch {}
+}
+
 /** Spawns (or revives) the session's agent process (single-flight across concurrent callers). */
 async function startProcess(session) {
   if (session.removed) return false;
@@ -1789,15 +2022,19 @@ async function startProcess(session) {
     Object.assign(env, spec.env);
     let child;
     try {
-      child = (spec.spawnBinary ? spawnBinary : spawn)(spec.command, spec.args, {
-        cwd: spec.cwd,
-        env,
-        stdio: ["pipe", "pipe", "pipe"],
-        windowsHide: true,
-        // One process group per agent: Stop reaches the CLI's own children too,
-        // not just the front process holding our stdio pipes.
-        detached: process.platform !== "win32",
-      });
+      if (spec.sharedExternal) {
+        child = openSharedExternalProcess(session, spec, env);
+      } else {
+        child = (spec.spawnBinary ? spawnBinary : spawn)(spec.command, spec.args, {
+          cwd: spec.cwd,
+          env,
+          stdio: ["pipe", "pipe", "pipe"],
+          windowsHide: true,
+          // One process group per agent: Stop reaches the CLI's own children too,
+          // not just the front process holding our stdio pipes.
+          detached: process.platform !== "win32",
+        });
+      }
     } catch (error) {
       failSession(session, `could not start ${session.agentName}: ${error.message}`);
       return false;
@@ -2419,17 +2656,20 @@ function handleChildRecord(session, line) {
   // Read before a persona's silent endings are taken off the record: `<pipi-noop/>` is one of them.
   if (record?.type === "message_end" && record.message?.role === "assistant") session.turnNoop = isNoopReply(messageText(record.message));
   if (record && session.persona) {
+    let rewritten = false;
     if (record.type === "agent_start") session.editingMessage = false;
     if (record.type === "message_end" && record.message?.role === "assistant") {
       if (session.editingMessage) {
         record.message = { ...record.message, content: record.message.content.map((block) => block.type === "text" && silentEditReply(block.text) ? { ...block, text: "" } : block) };
       }
       record.message = { ...editedMessage(record.message, readEdits(session.file)), ...(session.editingMessage ? { silentEdit: true } : {}) };
+      rewritten = true;
     }
     if (record.type === "response" && record.command === "get_messages" && Array.isArray(record.data?.messages)) {
       record.data.messages = editSnapshot(record.data.messages, readEdits(session.file));
+      rewritten = true;
     }
-    line = JSON.stringify(record);
+    if (rewritten) line = JSON.stringify(record);
   }
   const syncEvent = record ? emitOutputSync(session, record, line) : undefined;
   if (record) {
@@ -5802,9 +6042,11 @@ async function controlOp(conn, msg) {
   }
 }
 
-let sawUiClient = false;
 let pendingUpgrade = false;
 let windowlessTimer;
+let homeWatchdogTimer;
+let activeMcpRequests = 0;
+let instanceWritten = false;
 let shutdownDaemon = () => process.exit(0);
 
 function hasActiveRuns() {
@@ -5814,36 +6056,55 @@ function hasActiveRuns() {
   return false;
 }
 
+function hasInFlightWork() {
+  return hasActiveRuns() || activeMcpRequests > 0;
+}
+
+function clearWindowlessTimer() {
+  if (!windowlessTimer) return;
+  clearTimeout(windowlessTimer);
+  windowlessTimer = undefined;
+}
+
+function daemonHomeLost() {
+  if (!instanceWritten) return false;
+  try {
+    if (!fs.existsSync(home) || !fs.existsSync(INSTANCE_FILE)) return true;
+    const data = JSON.parse(fs.readFileSync(INSTANCE_FILE, "utf8"));
+    return data?.pid !== process.pid || data?.controlPort !== controlPort;
+  } catch {
+    return true;
+  }
+}
+
+function checkDaemonHomeWatchdog() {
+  if (!daemonHomeLost() || hasInFlightWork()) return false;
+  shutdownDaemon();
+  return true;
+}
+
 function checkWindowlessExit() {
+  if (checkDaemonHomeWatchdog()) return;
   const hasUi = [...controlClients].some((c) => c.kind === "ui");
-  if (pendingUpgrade && !hasUi && !hasActiveRuns()) {
-    if (windowlessTimer) {
-      clearTimeout(windowlessTimer);
-      windowlessTimer = undefined;
-    }
+  if (pendingUpgrade && !hasUi && !hasInFlightWork()) {
+    clearWindowlessTimer();
     shutdownDaemon();
     return;
   }
   // An enabled trigger is work the daemon owes with no window open: it stays up to watch.
-  if (!sawUiClient || hasUi || config.linger || triggerEngine.active()) {
-    if (windowlessTimer) {
-      clearTimeout(windowlessTimer);
-      windowlessTimer = undefined;
-    }
+  if (controlClients.size > 0 || config.linger || triggerEngine.active()) {
+    clearWindowlessTimer();
     return;
   }
-  if (hasActiveRuns()) {
-    if (windowlessTimer) {
-      clearTimeout(windowlessTimer);
-      windowlessTimer = undefined;
-    }
+  if (hasInFlightWork()) {
+    clearWindowlessTimer();
     return;
   }
   if (!windowlessTimer) {
     windowlessTimer = setTimeout(() => {
       windowlessTimer = undefined;
-      const stillUi = [...controlClients].some((c) => c.kind === "ui");
-      if (!stillUi && !config.linger && !triggerEngine.active() && !hasActiveRuns()) {
+      if (checkDaemonHomeWatchdog()) return;
+      if (controlClients.size === 0 && !config.linger && !triggerEngine.active() && !hasInFlightWork()) {
         shutdownDaemon();
       }
     }, WINDOWLESS_EXIT_MS);
@@ -5889,7 +6150,6 @@ async function controlConnection(conn) {
         conn.kind = msg.kind === "cli" ? "cli" : "ui";
         conn.clientScope = clientScope;
         conn.wantsSyncEvents = msg.syncEvents === true;
-        if (conn.kind === "ui") sawUiClient = true;
         controlClients.add(conn);
         checkWindowlessExit();
         send(conn, {
@@ -5990,14 +6250,59 @@ async function mcpCaller(req) {
   return { error: "unknown bearer token" };
 }
 
+function trackMcpRequest(res) {
+  activeMcpRequests += 1;
+  let done = false;
+  const finish = () => {
+    if (done) return;
+    done = true;
+    activeMcpRequests -= 1;
+    checkWindowlessExit();
+  };
+  res.once("finish", finish);
+  res.once("close", finish);
+}
+
+const MCP_PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const MCP_LATEST_PROTOCOL_VERSION = MCP_PROTOCOL_VERSIONS[0];
+
+function mcpProtocolVersion(requested) {
+  return MCP_PROTOCOL_VERSIONS.includes(requested) ? requested : MCP_LATEST_PROTOCOL_VERSION;
+}
+
+function mcpOriginAllowed(req) {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  try {
+    const hostname = new URL(origin).hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    return hostname === "127.0.0.1" || hostname === "localhost" || hostname === "::1";
+  } catch {
+    return false;
+  }
+}
+
+function mcpJson(res, status, payload) {
+  res.writeHead(status, { "content-type": "application/json" });
+  res.end(JSON.stringify(payload));
+}
+
 async function mcpHandle(req, res) {
-  if (req.method !== "POST") {
-    res.writeHead(405).end();
+  trackMcpRequest(res);
+  if (!mcpOriginAllowed(req)) {
+    mcpJson(res, 403, { jsonrpc: "2.0", error: { code: -32600, message: "invalid origin" } });
+    return;
+  }
+  if (req.method !== "POST" && req.method !== "DELETE") {
+    res.writeHead(405, { allow: "POST, DELETE" }).end();
     return;
   }
   const caller = await mcpCaller(req);
   if (caller.error) {
-    res.writeHead(401, { "content-type": "application/json" }).end(JSON.stringify({ error: caller.error }));
+    mcpJson(res, 401, { error: caller.error });
+    return;
+  }
+  if (req.method === "DELETE") {
+    res.writeHead(204).end();
     return;
   }
   let body = "";
@@ -6007,25 +6312,38 @@ async function mcpHandle(req, res) {
     try {
       msg = JSON.parse(body);
     } catch {
-      res.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ error: "invalid JSON" }));
+      mcpJson(res, 400, { error: "invalid JSON" });
       return;
     }
-    if (!msg || typeof msg !== "object") {
-      res.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ error: "invalid JSON-RPC message" }));
+    if (!msg || typeof msg !== "object" || Array.isArray(msg) || msg.jsonrpc !== "2.0") {
+      mcpJson(res, 400, { error: "invalid JSON-RPC message" });
       return;
     }
-    // JSON-RPC 2.0 notifications carry no `id` and expect HTTP 202 with no body.
-    if (msg.id === undefined) {
+    const protocolHeader = req.headers["mcp-protocol-version"];
+    if (msg.method !== "initialize" && protocolHeader !== undefined && !MCP_PROTOCOL_VERSIONS.includes(String(protocolHeader))) {
+      mcpJson(res, 400, { jsonrpc: "2.0", id: msg.id ?? null, error: { code: -32600, message: `unsupported MCP protocol version ${protocolHeader}` } });
+      return;
+    }
+    // JSON-RPC 2.0 notifications carry no `id` and expect HTTP 202 with no body;
+    // a client response is input the server accepts the same way.
+    const isNotification = msg.id === undefined && typeof msg.method === "string";
+    const isResponse = msg.id !== undefined && msg.method === undefined && ("result" in msg || "error" in msg);
+    if (isNotification || isResponse) {
       res.writeHead(202).end();
       return;
     }
+    if (typeof msg.method !== "string") {
+      mcpJson(res, 400, { error: "invalid JSON-RPC message" });
+      return;
+    }
     const reply = (result) => {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, ...result }));
+      mcpJson(res, 200, { jsonrpc: "2.0", id: msg.id, ...result });
     };
     try {
       if (msg.method === "initialize") {
-        reply({ result: { protocolVersion: "2024-11-05", serverInfo: { name: "pipi", version: "1" }, capabilities: { tools: {}, resources: {} } } });
+        reply({ result: { protocolVersion: mcpProtocolVersion(msg.params?.protocolVersion), serverInfo: { name: "pipi", version: "1" }, capabilities: { tools: {}, resources: {} } } });
+      } else if (msg.method === "ping") {
+        reply({ result: {} });
       } else if (msg.method === "tools/list") {
         reply({ result: { tools: visibleSessionTools(caller) } });
       } else if (msg.method === "resources/list") {
@@ -6223,19 +6541,9 @@ async function loadRegistry() {
   }
   // Drain every append before rewriting the compacted registry snapshot.
   await flushPersistQueue();
-  const lines = [];
-  for (const session of sessions.values()) {
-    const persisted = persistedSessionInfo(session);
-    lines.push(JSON.stringify({ type: "session", info: { ...persisted, token: session.token, editBlocked: session.editBlocked }, launch: session.launch }));
-    sessionPushState(session).lastPersisted = snapshotSessionInfo(persisted);
-    if (session.deliverQueue.length) {
-      lines.push(JSON.stringify({ type: "queue", to: session.id, items: session.deliverQueue }));
-    }
-  }
-  const tmpRegistry = `${REGISTRY_FILE}.tmp.${process.pid}`;
-  await fsp.writeFile(tmpRegistry, lines.length ? `${lines.join("\n")}\n` : "", { mode: 0o600 }).catch(() => {});
-  await fsp.chmod(tmpRegistry, 0o600).catch(() => {});
-  await fsp.rename(tmpRegistry, REGISTRY_FILE).catch(() => {});
+  await writeRegistrySnapshot(registrySnapshotLines()).catch(() => {});
+  registryAppendedLines = 0;
+  registryAppendedBytes = 0;
 }
 
 // ── Idle unload ──────────────────────────────────────────────────────────────
@@ -6321,6 +6629,7 @@ async function main() {
   // daemon.json carries the control token — full session authority; owner-read only.
   await fsp.writeFile(INSTANCE_FILE, JSON.stringify(instance, null, 2), { mode: 0o600 });
   await fsp.chmod(INSTANCE_FILE, 0o600).catch(() => {});
+  instanceWritten = true;
   fs.writeSync(2, `pipi-daemon[${process.pid}] listening control=${controlPort} mcp=${mcpPort}\n`);
 
   let shuttingDown = false;
@@ -6333,9 +6642,10 @@ async function main() {
     triggerEngine.stop();
     stopWebhookServer();
     void (async () => {
-      if (windowlessTimer) {
-        clearTimeout(windowlessTimer);
-        windowlessTimer = undefined;
+      clearWindowlessTimer();
+      if (homeWatchdogTimer) {
+        clearInterval(homeWatchdogTimer);
+        homeWatchdogTimer = undefined;
       }
       await flushPersistQueue();
       const snapshotLines = [];
@@ -6375,6 +6685,7 @@ async function main() {
         fs.renameSync(tmpRegistry, REGISTRY_FILE);
       } catch {}
       await reapShutdownProcesses(shutdownProcs);
+      shutdownExternalBridgeHost();
       try {
         fs.rmSync(INSTANCE_FILE, { force: true });
       } catch {}
@@ -6391,6 +6702,12 @@ async function main() {
       void revive(session);
     }
   }
+
+  homeWatchdogTimer = setInterval(() => {
+    checkDaemonHomeWatchdog();
+  }, HOME_WATCHDOG_MS);
+  homeWatchdogTimer.unref?.();
+  if (!checkDaemonHomeWatchdog()) checkWindowlessExit();
 }
 
 main().catch((error) => {

@@ -21,6 +21,7 @@ import editorsAsset from "../sidecar/editors.mjs?url";
 import envPathsAsset from "../sidecar/env-paths.mjs?url";
 import errorEchoAsset from "../sidecar/error-echo.mjs?url";
 import externalAgentAsset from "../sidecar/external-agent.mjs?url";
+import externalBridgeHostAsset from "../sidecar/external-bridge-host.mjs?url";
 import launchPiAsset from "../sidecar/launch-pi.mjs?url";
 import listSessionsAsset from "../sidecar/list-sessions.mjs?url";
 import localPathAsset from "../sidecar/local-path.mjs?url";
@@ -49,6 +50,7 @@ export const SIDECAR_ASSETS: Record<string, string> = {
   "env-paths.mjs": envPathsAsset,
   "error-echo.mjs": errorEchoAsset,
   "external-agent.mjs": externalAgentAsset,
+  "external-bridge-host.mjs": externalBridgeHostAsset,
   "launch-pi.mjs": launchPiAsset,
   "list-sessions.mjs": listSessionsAsset,
   "local-path.mjs": localPathAsset,

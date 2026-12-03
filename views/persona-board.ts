@@ -133,15 +133,6 @@ export function listBoxHeight(): number | undefined {
   return boardDrag() ? boardOrder().listed.length * uiRowHeight(32) : undefined;
 }
 
-/** Where the drop line is drawn in the list — the top of the room the rows made; none where nothing would change. */
-export function listDropLine(): number | null {
-  const drag = boardDrag();
-  const target = drag?.target;
-  if (!drag || target?.zone !== "list") return null;
-  if (drag.from === "list" && drag.at === target.index) return null;
-  return target.index * uiRowHeight(32);
-}
-
 /**
  * One coordinate of a tile or row, as an offset from where layout puts it.
  * `update(natural, shown)` flows the offset to `shown - natural`; when layout

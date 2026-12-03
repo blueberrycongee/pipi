@@ -26,7 +26,7 @@ import {
 import { storedPersonaAgentChoice, type AgentSessionChoice } from "../store/prefs";
 import { AgentLogo } from "../ui/AgentLogo";
 import { Icon } from "../ui/Icon";
-import { Reveal } from "../ui/motion";
+import { appForeground, Reveal } from "../ui/motion";
 import { FOCUS_RING, PRESS, PRESS_SCALE } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { uiHeight, uiType } from "../ui/typography";
@@ -159,7 +159,7 @@ function SkeletonModelRows(props: { active: () => boolean; testIDPrefix: string 
   const sweep = createAnimatedValue(-1);
   effect(() => {
     const on = props.active();
-    if (!on || reduceMotion()) {
+    if (!on || reduceMotion() || !appForeground()) {
       void sweep.stop();
       sweep.set(-1);
       return;

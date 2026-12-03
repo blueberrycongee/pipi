@@ -50,9 +50,11 @@ export function mediaImageSrc(item: Pick<MediaItem, "path" | "src" | "data" | "m
   return mediaSource(item);
 }
 
-/** The display source of a protocol image block, concatenated once per block object rather than once per render. */
-export function imageContentSrc(image: { data: string; mimeType?: string }): string {
-  return inlineMediaSrc(image.data, image.mimeType ?? "image/png", image);
+/** The display source of a protocol image block, preferring its durable local file and concatenating base64 once per block object. */
+export function imageContentSrc(image: { data?: string; mimeType?: string; path?: string; cachePath?: string }): string | undefined {
+  const local = image.cachePath ?? image.path;
+  if (local) return local;
+  return image.data ? inlineMediaSrc(image.data, image.mimeType ?? "image/png", image) : undefined;
 }
 
 export interface FileAttachment {
@@ -836,8 +838,20 @@ export function mediaItemFromProtocolBlock(
   home?: string,
 ): MediaItem | undefined {
   if (block.type === "image") {
-    if (!block.data) return undefined;
     const mimeType = block.mimeType || "image/png";
+    const local = block.cachePath ?? block.path;
+    const resolved = local ? resolveMediaTarget(local, cwd, home) : undefined;
+    if (resolved) {
+      return {
+        id,
+        kind: "image",
+        title: block.name || resolved.title || `image.${extensionLabel(undefined, mimeType).toLowerCase()}`,
+        ...(resolved.path ? { path: resolved.path } : {}),
+        ...(resolved.src ? { src: resolved.src } : {}),
+        mimeType,
+      };
+    }
+    if (!block.data) return undefined;
     return {
       id,
       kind: "image",
@@ -1031,16 +1045,11 @@ export function collectTranscriptImages(
 
     if (row.kind === "user") {
       (row.imageBlocks ?? []).forEach((img, idx) => {
-        if (!img.data) return;
-        const mimeType = img.mimeType || "image/png";
+        const item = mediaItemFromProtocolBlock(img, `${row.id}:img:${idx}`, cwd, home);
+        if (!item) return;
         const count = row.imageBlocks?.length ?? 1;
-        out.push({
-          id: `${row.id}:img:${idx}`,
-          kind: "image",
-          title: count > 1 ? `Image ${idx + 1}` : "Image",
-          mimeType,
-          data: img.data,
-        });
+        item.title = count > 1 ? `Image ${idx + 1}` : "Image";
+        out.push(item);
       });
       const { files } = splitFileMessage(row.text);
       files.forEach((file, idx) => {

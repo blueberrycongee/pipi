@@ -48,6 +48,7 @@ import { openPipMessageMenu, pipMessageMenu, pipReplyCoveredId } from "../store/
 import { IconButton } from "../ui/Button";
 import { Icon } from "../ui/Icon";
 import {
+  appForeground,
   EASING,
   isRowSeen,
   popupHiddenStyle,
@@ -410,7 +411,7 @@ function PipStatusCard(props: {
                 />
               }
             >
-              <View class="size-2.5 shrink-0 rounded-full border-[1.5px] border-input border-t-brand motion-safe:animate-spin" />
+              <View class={`size-2.5 shrink-0 rounded-full border-[1.5px] border-input border-t-brand ${appForeground() ? "motion-safe:animate-spin" : ""}`} />
             </If>
             <Text testID="pip-status-detail" class={`min-w-0 flex-1 truncate ${uiType("xs")} text-foreground`}>
               {detail()}
@@ -550,7 +551,7 @@ function TypingDots() {
   };
 
   effect(() => {
-    if (!surfaceActive() || reduceMotion()) {
+    if (!surfaceActive() || reduceMotion() || !appForeground()) {
       const staticAlphas = [0.45, 0.72, 0.96];
       stopAll();
       dots.forEach((dot, index) => {

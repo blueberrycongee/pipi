@@ -163,3 +163,38 @@ test("200-session control-plane upserts stay indexed, targeted, and reference-st
   expect(elapsedMs).toBeLessThan(2000);
   console.log(`CONTROL_PLANE_200 ${JSON.stringify({ sessions: 200, pushes, elapsedMs: Math.round(elapsedMs * 100) / 100 })}`);
 });
+
+test("background upsert workspace scans trailing-debounce per cwd and ignore non-settling chatter", async () => {
+  const cwd = "/tmp/refresh-daemon-upsert-debounce";
+  const chatterCwd = "/tmp/refresh-daemon-upsert-chatter";
+  let calls = 0;
+  let chatterCalls = 0;
+  const backing = fakeBackend({ sessions: [] });
+  useBackend({
+    ...backing,
+    async listSessions(target) {
+      if (target === cwd) calls++;
+      if (target === chatterCwd) chatterCalls++;
+      return [];
+    },
+  });
+
+  for (let index = 0; index < 6; index++) {
+    upsertDaemonSession({ ...baseDaemonSession(`s_debounce_${index}`), cwd, file: `/sessions/d${index}.jsonl` });
+  }
+  upsertDaemonSession({ ...baseDaemonSession("s_debounce_chatter"), cwd: chatterCwd, title: "before", status: "working" });
+  upsertDaemonSession({ ...baseDaemonSession("s_debounce_chatter"), cwd: chatterCwd, title: "after", status: "working" });
+
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  expect(calls).toBe(0);
+  expect(chatterCalls).toBe(0);
+  await new Promise((resolve) => setTimeout(resolve, 1550));
+  expect(calls).toBe(1);
+  expect(chatterCalls).toBe(0);
+
+  upsertDaemonSession({ ...baseDaemonSession("s_debounce_chatter"), cwd: chatterCwd, title: "after", status: "idle" });
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  expect(chatterCalls).toBe(0);
+  await new Promise((resolve) => setTimeout(resolve, 1550));
+  expect(chatterCalls).toBe(1);
+});

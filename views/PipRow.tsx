@@ -1,5 +1,5 @@
 import { Animated, Canvas, cleanup, createAnimatedValue, effect, keymap, Overlay, platform, reduceMotion, signal, Text, token, untracked, View } from "nsh";
-import type { ContextMenuEvent, InputRef, MouseEvent, PressEvent, ViewRef } from "nsh";
+import type { AnimatedValue, ContextMenuEvent, InputRef, MouseEvent, PressEvent, ViewRef } from "nsh";
 import { Input } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 import { tr, tf } from "../lib/i18n";
@@ -23,7 +23,7 @@ import {
 import { openDaemonSessionTab } from "../store/tabs";
 import { openSplit, splitTarget, type SplitTarget } from "../store/split";
 import { IconButton } from "../ui/Button";
-import { EASING } from "../ui/motion";
+import { appForeground, EASING } from "../ui/motion";
 import { incomingPersonaIds, landingPersonaIds, registerPersonaBirthRow } from "../ui/persona-birth";
 import { uiHeight, uiRowHeight, uiScale, uiType } from "../ui/typography";
 import { FOCUS_RING, HOVER_REVEAL, PRESS, PRESS_SCALE } from "../ui/styles";
@@ -49,7 +49,6 @@ import {
   createFlow,
   createStretch,
   listBoxHeight,
-  listDropLine,
   previewLift,
   previewMorph,
   previewPresence,
@@ -321,11 +320,18 @@ function RenameField(props: { persona: ReturnType<typeof usePersona> }) {
 
 const NO_RECT = { x: 0, y: 0, width: 0, height: TILE_HEIGHT };
 
-function PersonaWorkArc() {
+/** Test-only: hands each mounted arc's turn value to a probe stage, as `_setPipMotionObserver` does for the mascot. */
+let workArcProbe: ((turn: AnimatedValue) => void) | null = null;
+export function _setPersonaWorkArcProbe(probe: ((turn: AnimatedValue) => void) | null) {
+  workArcProbe = probe;
+}
+
+export function PersonaWorkArc() {
   const size = 34;
   const turn = createAnimatedValue(0);
+  workArcProbe?.(turn);
   effect(() => {
-    if (reduceMotion()) return;
+    if (reduceMotion() || !appForeground()) return;
     const animation = Animated.keyframes(turn, { keyframes: [0, 1], duration: 1250, easing: "linear", iterations: "infinite" });
     void animation.start();
     cleanup(() => animation.stop());
@@ -795,13 +801,6 @@ export function PipRow() {
           <Each of={listed()} key={(persona) => persona.personaId}>
             {(persona) => <PersonaRowItem persona={persona} />}
           </Each>
-          <If when={listDropLine() !== null}>
-            <View
-              testID="sidebar-drop-line"
-              class="pointer-events-none absolute left-2 right-2 h-0.5 rounded-full bg-brand"
-              style={{ top: (listDropLine() ?? 0) - 1 }}
-            />
-          </If>
         </View>
         <View
           testID="sidebar-persona-grid"

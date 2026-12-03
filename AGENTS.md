@@ -22,7 +22,10 @@ multi-agent orchestration, and settings.
   translates Claude Code, Codex, OpenCode, Cursor and every ACP harness
   (Devin, Gemini, Copilot, Grok, …) into that same protocol — so
   `pi/client.ts`, the transcript, approvals and session persistence are
-  engine-agnostic. On the wire: one JSON object per LF-terminated line;
+  engine-agnostic. In the daemon those bridge instances are multiplexed
+  inside one shared data-plane `sidecar/external-bridge-host.mjs`
+  (`PIPI_ISOLATED_EXTERNAL_BRIDGE=1` restores one wrapper process per
+  session for debugging). On the wire: one JSON object per LF-terminated line;
   correlate command responses by `id`; wait for `agent_settled`, not
   `agent_end`. Split records on LF only — never on U+2028/U+2029 (valid
   inside JSON strings).

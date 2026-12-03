@@ -56,7 +56,7 @@ import { FOLLOW_THRESHOLD, footOf, HORIZON_GAP, INPUT_WINDOW_MS, RELEASE_SETTLE_
 import { Composer, type ComposerStore } from "./Composer";
 import { DocEditor } from "./DocEditor";
 import { isKnownMissingPath, MediaStreamContext } from "./Media";
-import { pipBubbleRows, ProseBlock, proseRows, type ProseRow } from "./Prose";
+import { allocateProseConversation, evictProseConversation, pipBubbleRows, ProseBlock, proseRows, type ProseRow } from "./Prose";
 import { TranscriptRow, type ChatRow } from "./Rows";
 import { PersonaHeader, personaHeaderClearance } from "./PersonaHeader";
 import { PersonaQuestionBubble } from "./PersonaQuestion";
@@ -77,13 +77,24 @@ import {
 } from "../ui/pip-throw";
 
 const splitThrowSurfaces = new Map<string, ReturnType<typeof createSmsThrowSurface>>();
-function splitThrowSurfaceFor(key: string) {
+
+/** Diagnostic bound used by long-session memory tests. */
+export function splitThrowSurfaceCount(): number {
+  return splitThrowSurfaces.size;
+}
+
+export function splitThrowSurfaceFor(key: string) {
   let surface = splitThrowSurfaces.get(key);
   if (!surface) {
     surface = createSmsThrowSurface(`split:${key}`);
     splitThrowSurfaces.set(key, surface);
   }
   return surface;
+}
+
+/** Releases a split surface's throw engine when its pane is disposed. */
+export function releaseSplitThrowSurface(key: string) {
+  splitThrowSurfaces.delete(key);
 }
 
 const RUNTIME_MODES: readonly RuntimeMode[] = ["approval-required", "auto-accept-edits", "full-access"];
@@ -589,7 +600,7 @@ function SplitNoticeRow(props: { row: Extract<Row, { kind: "notice" }> }) {
   );
 }
 
-function SplitRowItem(props: { row: SplitListRow; anchor?: () => string | undefined; onAnchor?: (node: ViewRef | undefined) => void }) {
+function SplitRowItem(props: { row: SplitListRow; proseBucket: number; anchor?: () => string | undefined; onAnchor?: (node: ViewRef | undefined) => void }) {
   const of = <K extends SplitListRow["kind"]>(kind: K) => (props.row.kind === kind ? (props.row as Extract<SplitListRow, { kind: K }>) : undefined);
   return (
     <View class="w-full">
@@ -604,7 +615,7 @@ function SplitRowItem(props: { row: SplitListRow; anchor?: () => string | undefi
       <If when={of("text")}>
         {(row) => (
           <View class="w-full gap-1.5 py-1">
-            <Each of={proseRows({ id: row().id, text: row().text, streaming: row().streaming })} key={(b) => b.id}>
+            <Each of={proseRows({ id: row().id, text: row().text, streaming: row().streaming }, props.proseBucket)} key={(b) => b.id}>
               {(b) => <ProseBlock row={b()} />}
             </Each>
           </View>
@@ -993,7 +1004,7 @@ function SplitPersonaWelcomeEngine(props: { chat: SplitChatController; adapter: 
 
 // ── Live split chat view ────────────────────────────────────────────────────
 
-function SplitChatView(props: { chat: SplitChatController }) {
+function SplitChatView(props: { chat: SplitChatController; proseBucket: number }) {
   const throwSurface = splitThrowSurfaceFor(props.chat.key);
   const scrollFeed = createAnimatedValue(0);
   registerThrowScrollValue(scrollFeed, throwSurface);
@@ -1417,9 +1428,9 @@ function SplitChatView(props: { chat: SplitChatController }) {
       if (row.kind !== "text") {
         out.push(row);
       } else if (row.pip) {
-        out.push(...pipBubbleRows(row));
+        out.push(...pipBubbleRows(row, props.proseBucket));
       } else {
-        out.push(...proseRows(row));
+        out.push(...proseRows(row, props.proseBucket));
       }
     }
     return out;
@@ -1431,7 +1442,7 @@ function SplitChatView(props: { chat: SplitChatController }) {
     persona()
       ? personaRows()
       : props.chat.rows().flatMap((row): SplitListRow[] =>
-          row.kind === "text" ? proseRows({ id: row.id, text: row.text, streaming: row.streaming }) : [row],
+          row.kind === "text" ? proseRows({ id: row.id, text: row.text, streaming: row.streaming }, props.proseBucket) : [row],
         ),
   );
   const hasRows = () => listRows().length > 0;
@@ -1632,6 +1643,7 @@ function SplitChatView(props: { chat: SplitChatController }) {
                   <View class="mx-auto w-full max-w-180">
                     <SplitRowItem
                       row={row()}
+                      proseBucket={props.proseBucket}
                       anchor={() => activePromptId()}
                       onAnchor={(node) => {
                         horizonNode = node;
@@ -1679,7 +1691,15 @@ function SplitChatView(props: { chat: SplitChatController }) {
  */
 export function SplitPane() {
   const controller = signal<SplitChatController | undefined>(undefined);
+  const proseBucket = signal<number | undefined>(undefined);
   let lastKey = "";
+  let lastProseBucket: number | undefined;
+
+  const releaseLastSurface = () => {
+    if (lastKey) releaseSplitThrowSurface(lastKey);
+    if (lastProseBucket !== undefined) evictProseConversation(lastProseBucket);
+    lastProseBucket = undefined;
+  };
 
   effect(() => {
     const target = splitTarget();
@@ -1687,6 +1707,8 @@ export function SplitPane() {
       if (!target || target.kind !== "chat") {
         controller()?.dispose();
         controller.set(undefined);
+        proseBucket.set(undefined);
+        releaseLastSurface();
         lastKey = "";
         setSplitLiveSession(undefined);
         return;
@@ -1694,7 +1716,10 @@ export function SplitPane() {
       const nextKey = target.file || target.ref;
       if (nextKey === lastKey && controller()) return;
       controller()?.dispose();
+      releaseLastSurface();
       lastKey = nextKey;
+      lastProseBucket = allocateProseConversation();
+      proseBucket.set(lastProseBucket);
       const next = createSplitChatController(target, { throwSurface: splitThrowSurfaceFor(nextKey) });
       controller.set(next);
       setSplitLiveSession({
@@ -1712,6 +1737,8 @@ export function SplitPane() {
   cleanup(() => {
     controller()?.dispose();
     controller.set(undefined);
+    proseBucket.set(undefined);
+    releaseLastSurface();
     setSplitLiveSession(undefined);
   });
 
@@ -1739,7 +1766,7 @@ export function SplitPane() {
               {target().kind === "doc" ? (
                 <DocEditor path={(target() as Extract<SplitTarget, { kind: "doc" }>).path} />
               ) : (
-                <If when={chat()}>{(c) => <SplitChatView chat={c()} />}</If>
+                <If when={chat()}>{(c) => (proseBucket() !== undefined ? <SplitChatView chat={c()} proseBucket={proseBucket()!} /> : null)}</If>
               )}
             </View>
           </View>

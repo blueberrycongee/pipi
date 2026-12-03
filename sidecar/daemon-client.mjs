@@ -24,11 +24,13 @@ const DAEMON = path.join(__dirname, "pipi-daemon.mjs");
 const FINGERPRINT_FILES = [
   "pipi-daemon.mjs",
   "daemon-client.mjs",
+  "daemon-link.mjs",
   "message-edits.mjs",
   "sync-log.mjs",
   "remote-scope.mjs",
   "triggers.mjs",
   "external-agent.mjs",
+  "external-bridge-host.mjs",
   "launch-pi.mjs",
   "pipi-orchestrator-extension.mjs",
   "pipi-mcp-stdio.mjs",
@@ -166,6 +168,153 @@ async function waitForDaemonGone(home, oldData, timeoutMs = 3000) {
   return false;
 }
 
+function rawLineRecord(raw) {
+  let msg;
+  try {
+    msg = JSON.parse(raw.toString("utf8", 0, raw.length - 1).replace(/\r$/, ""));
+  } catch {}
+  return { raw, msg };
+}
+
+function captureRawLines(conn) {
+  const records = [];
+  const waiters = new Set();
+  let remainder = Buffer.alloc(0);
+  let closed = false;
+  const finishAll = () => {
+    if (closed) return;
+    closed = true;
+    for (const waiter of [...waiters]) waiter.finish(undefined);
+  };
+  const onData = (chunk) => {
+    const data = remainder.length ? Buffer.concat([remainder, chunk], remainder.length + chunk.length) : chunk;
+    let start = 0;
+    for (;;) {
+      const at = data.indexOf(0x0a, start);
+      if (at < 0) break;
+      records.push(rawLineRecord(Buffer.from(data.subarray(start, at + 1))));
+      start = at + 1;
+    }
+    remainder = start < data.length ? Buffer.from(data.subarray(start)) : Buffer.alloc(0);
+    for (const waiter of [...waiters]) waiter.check();
+  };
+  conn.on("data", onData);
+  conn.once("close", finishAll);
+  conn.once("error", finishAll);
+  return {
+    records,
+    write(record) {
+      if (!conn.destroyed) conn.write(`${JSON.stringify(record)}\n`);
+    },
+    waitMessage(pred, ms) {
+      const existing = records.find((record) => pred(record.msg));
+      if (existing) return Promise.resolve(existing);
+      return new Promise((resolve) => {
+        let done = false;
+        const finish = (value) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          waiters.delete(waiter);
+          resolve(value);
+        };
+        const waiter = {
+          finish,
+          check() {
+            const found = records.find((record) => pred(record.msg));
+            if (found) finish(found);
+          },
+        };
+        const timer = setTimeout(() => finish(undefined), ms);
+        timer.unref?.();
+        if (closed) {
+          finish(undefined);
+          return;
+        }
+        waiters.add(waiter);
+      });
+    },
+    stop() {
+      conn.pause();
+      conn.removeListener("data", onData);
+      conn.removeListener("close", finishAll);
+      conn.removeListener("error", finishAll);
+      for (const waiter of [...waiters]) waiter.finish(undefined);
+      return remainder;
+    },
+  };
+}
+
+function rawReplayChunks(records, remainder) {
+  const chunks = records.map((record) => record.raw);
+  if (remainder.length) chunks.push(remainder);
+  return chunks;
+}
+
+function makeRawChannel(conn, replayChunks) {
+  conn.on("error", () => {});
+  return {
+    conn,
+    raw: true,
+    replayChunks,
+    send(record) {
+      if (!conn.destroyed) conn.write(`${JSON.stringify(record)}\n`);
+    },
+    close() {
+      conn.destroy();
+    },
+    onLine() {
+      throw new Error("raw daemon channels do not decode lines");
+    },
+  };
+}
+
+async function wireRaw(conn, token, kind, helloExtras = {}) {
+  const capture = captureRawLines(conn);
+  capture.write({ type: "hello", token, kind, ...helloExtras });
+  await capture.waitMessage((msg) => msg?.type === "hello", 2000);
+  const remainder = capture.stop();
+  return makeRawChannel(conn, rawReplayChunks(capture.records, remainder));
+}
+
+async function probeAndMaybeUpgradeRaw(conn, data, home, kind, helloExtras) {
+  const capture = captureRawLines(conn);
+  capture.write({ type: "hello", token: data.token, kind, ...helloExtras });
+  const hello = await capture.waitMessage((msg) => msg?.type === "hello", 2000);
+  if (!hello) {
+    const remainder = capture.stop();
+    return { upgraded: false, channel: makeRawChannel(conn, rawReplayChunks(capture.records, remainder)) };
+  }
+
+  const upgradeReqId = `u_up_${Date.now()}`;
+  const replyPromise = capture.waitMessage((msg) => msg?.id === upgradeReqId, 1500);
+  capture.write({ id: upgradeReqId, type: "shutdown_now" });
+  const reply = await replyPromise;
+  const remainder = capture.stop();
+  const replay = rawReplayChunks(capture.records.filter((record) => record !== reply), remainder);
+  const channel = makeRawChannel(conn, replay);
+  const answer = reply?.msg;
+
+  if (answer?.type === "ok" && answer.shuttingDown === true) {
+    if (await waitForDaemonGone(home, data)) {
+      channel.close();
+      return { upgraded: true };
+    }
+    return { upgraded: false, channel };
+  }
+  if (Number.isInteger(data.pid) && data.pid > 0 && data.pid !== process.pid) {
+    try {
+      process.kill(data.pid, "SIGTERM");
+    } catch {}
+    if (await waitForDaemonGone(home, data)) {
+      channel.close();
+      return { upgraded: true };
+    }
+    return { upgraded: false, channel };
+  }
+  return { upgraded: false, channel };
+}
+
 /**
  * When a UI client connects to an older detached daemon (mismatched sidecar
  * fingerprint), replaces it — unconditionally. The mismatch only ever appears
@@ -176,7 +325,8 @@ async function waitForDaemonGone(home, oldData, timeoutMs = 3000) {
  * back from its file. Deferring the upgrade instead used to strand the daemon
  * for days whenever something was always running.
  */
-async function probeAndMaybeUpgrade(conn, data, home, kind, helloExtras) {
+async function probeAndMaybeUpgrade(conn, data, home, kind, helloExtras, raw = false) {
+  if (raw) return probeAndMaybeUpgradeRaw(conn, data, home, kind, helloExtras);
   const channel = wire(conn, data.token, kind, helloExtras);
   const bufferedBeforeCaller = [];
   const waitMessage = (pred, ms) =>
@@ -251,7 +401,7 @@ async function probeAndMaybeUpgrade(conn, data, home, kind, helloExtras) {
  * before returning — a UI connect is always an app restart boundary, the one
  * moment interrupting runs is expected.
  */
-export async function connectDaemon({ home, kind = "ui", timeoutMs = 8000, clientScope, syncEvents } = {}) {
+export async function connectDaemon({ home, kind = "ui", timeoutMs = 8000, clientScope, syncEvents, raw = false } = {}) {
   const resolvedHome = daemonHome(home);
   const expectedFingerprint = kind === "ui" && clientScope !== "read-only" ? sidecarFingerprint(__dirname) : undefined;
   const deadline = Date.now() + timeoutMs;
@@ -268,7 +418,7 @@ export async function connectDaemon({ home, kind = "ui", timeoutMs = 8000, clien
         const conn = await tryConnect(data);
         if (expectedFingerprint && !upgradedOnce && data.fingerprint !== expectedFingerprint) {
           upgradedOnce = true;
-          const res = await probeAndMaybeUpgrade(conn, data, resolvedHome, kind, helloExtras);
+          const res = await probeAndMaybeUpgrade(conn, data, resolvedHome, kind, helloExtras, raw);
           if (res.upgraded) {
             data = await readInstance(resolvedHome);
             if (!data || data.fingerprint !== expectedFingerprint) {
@@ -277,9 +427,9 @@ export async function connectDaemon({ home, kind = "ui", timeoutMs = 8000, clien
             }
             continue;
           }
-          return markStaleDaemon(attachReplayBuffer(res.channel, res.replay), data, expectedFingerprint);
+          return markStaleDaemon(raw ? res.channel : attachReplayBuffer(res.channel, res.replay), data, expectedFingerprint);
         }
-        return wire(conn, data.token, kind, helloExtras);
+        return raw ? wireRaw(conn, data.token, kind, helloExtras) : wire(conn, data.token, kind, helloExtras);
       } catch {
         data = undefined; // stale instance file — the daemon is gone
       }
