@@ -784,6 +784,8 @@ export interface ProseRow {
 }
 
 interface ProseEntry {
+  /** The exact display-row object that produced these blocks; settled rows can hit without re-reading stream/pacer state. */
+  source?: object;
   text: string;
   streaming: boolean;
   reduced: boolean;
@@ -851,6 +853,64 @@ function activeProseEntries(): Map<string, ProseEntry> {
   let map = proseByConversation.get(activeProseConversation);
   if (!map) proseByConversation.set(activeProseConversation, (map = new Map()));
   return map;
+}
+
+const cachedProseRowsByObject = new WeakMap<object, { conversation: number; reduced: boolean; rows: ProseRow[] }>();
+
+/** Object-identity hit for immutable settled text rows; streaming rows still flow through the pacer/veil path. */
+export function cachedProseRows(row: { id: string; text: string; streaming: boolean; pip?: PipRowSlot }): ProseRow[] {
+  if (!row.streaming) {
+    const hit = cachedProseRowsByObject.get(row as object);
+    if (hit && hit.conversation === activeProseConversation && hit.reduced === reduceMotion()) return hit.rows;
+  }
+  const rows = proseRows(row);
+  if (!row.streaming) cachedProseRowsByObject.set(row as object, { conversation: activeProseConversation, reduced: reduceMotion(), rows });
+  return rows;
+}
+
+/**
+ * Expands display rows into prose rows with per-row object reuse. Streaming
+ * frames copy object references but do not revisit any settled reply's parser,
+ * pacer, bubble key, or block expansion.
+ */
+export function proseExpansion<T extends object & { kind: string; id: string; text: string; streaming: boolean; pip?: PipRowSlot }>(): (rows: readonly T[]) => (T | ProseRow)[] {
+  const partsByRow = new WeakMap<object, readonly (T | ProseRow)[]>();
+  let lastInput: readonly T[] | undefined;
+  let lastOutput: (T | ProseRow)[] = [];
+  let cumulative: number[] = [];
+  const partFor = (row: T) => {
+    let part = partsByRow.get(row);
+    if (!part) {
+      part = row.kind === "text" ? cachedProseRows(row) : [row];
+      partsByRow.set(row, part);
+    }
+    return part;
+  };
+  return (rows) => {
+    if (rows === lastInput) return lastOutput;
+    let prefix = 0;
+    const shared = Math.min(rows.length, lastInput?.length ?? 0);
+    while (prefix < shared && rows[prefix] === lastInput![prefix]) prefix++;
+    const prefixOut = prefix > 0 && cumulative.length >= prefix ? cumulative[prefix - 1] : 0;
+    const head = prefixOut > 0 && prefix === lastInput?.length ? lastOutput.slice(0, prefixOut) : prefixOut > 0 ? lastOutput.slice(0, prefixOut) : [];
+    const parts: (readonly (T | ProseRow)[])[] = [];
+    const nextCumulative = cumulative.slice(0, prefix);
+    let count = prefixOut;
+    for (let i = prefix; i < rows.length; i++) {
+      const part = partFor(rows[i]);
+      parts.push(part);
+      count += part.length;
+      nextCumulative[i] = count;
+    }
+    const out: (T | ProseRow)[] = new Array(count);
+    for (let i = 0; i < head.length; i++) out[i] = head[i];
+    let at = prefixOut;
+    for (const part of parts) for (const row of part) out[at++] = row;
+    lastInput = rows;
+    lastOutput = out;
+    cumulative = nextCumulative;
+    return out;
+  };
 }
 
 /** Switches the active row-scoped prose/bubble cache bucket without discarding Keep-Alive conversations. */
@@ -1148,10 +1208,11 @@ export function pipBubbleRows(row: { id: string; text: string; pip?: PipRowSlot;
 export function proseRows(row: { id: string; text: string; streaming: boolean; pip?: PipRowSlot }): ProseRow[] {
   const proseEntries = activeProseEntries();
   const reduced = reduceMotion();
+  const before = proseEntries.get(row.id);
+  if (!row.streaming && before?.source === row && before.reduced === reduced) return before.rows;
   const hydrating = isHydratingTranscript();
   const text = pacedStreamText(row.id, row.text, row.streaming, reduced, hydrating);
   const pipKey = pipSlotKey(row.pip);
-  const before = proseEntries.get(row.id);
   if (before && before.text === text && before.streaming === row.streaming && before.reduced === reduced && before.pipKey === pipKey) {
     return before.rows;
   }
@@ -1270,6 +1331,7 @@ export function proseRows(row: { id: string; text: string; streaming: boolean; p
   }
 
   proseEntries.set(row.id, {
+    source: row,
     text,
     streaming: row.streaming,
     reduced,

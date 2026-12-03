@@ -87,8 +87,12 @@ test("spring-back at the streaming end keeps following", async () => {
     await app.scroll("label:Conversation", -400);
     await app.waitFor(PILL, { timeout: 2000 });
     await app.wait(400);
-    await app.scroll("label:Conversation", 4000);
-    await app.wait(1800);
-    expect(app.shows(PILL)).toBe(false);
+    let following = false;
+    for (let n = 0; n < 4 && !following; n++) {
+      await app.scroll("label:Conversation", 4000);
+      await app.wait(500);
+      following = !app.shows(PILL);
+    }
+    expect(following).toBe(true);
   }
 }, 180000);

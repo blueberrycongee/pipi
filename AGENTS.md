@@ -222,10 +222,10 @@ multi-agent orchestration, and settings.
   harnesses and the user's custom ACP configs, `sidecar/probe-agents.mjs`
   finds them on PATH (never triggering OAuth popups or project hooks), and
   each launches as the user's own install — extensions, auth and session
-  history included. Pi keeps its own launcher (`sidecar/launch-pi.mjs`,
-  `stdio: "inherit"`) because its SDK needs a Node/Bun host this QuickJS
-  app is not; driving it as a sidecar isolates the agent process the same
-  way the external-agent bridge does. The packages do carry one private
+  history included. The daemon spawns Pi itself (`pi --mode rpc`) as the
+  user's own install — `sidecar/launch-pi.mjs` remains only for external
+  or legacy callers — while every other engine stays behind the
+  external-agent bridge. The packages do carry one private
   Node 22 LTS executable, staged by `scripts/fetch-node-runtime.mjs`,
   injected by `scripts/install-node-runtime.mjs`, copied from resources to
   `<dataDir>/runtime/` before daemons use it, and appended to agent PATH

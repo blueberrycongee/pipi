@@ -199,9 +199,9 @@ test("the main Keep-Alive pool is bounded while sessions cycle through it", asyn
   }
 
   const entries = parkingEntries(app);
-  expect(entries.length).toBe(3);
+  expect(entries.length).toBe(2);
   expect(entries.filter(([, entry]) => entry.live).length).toBe(1);
-  expect(entries.filter(([, entry]) => entry.hidden).length).toBe(2);
+  expect(entries.filter(([, entry]) => entry.hidden).length).toBe(1);
 }, 60000);
 
 test("a window resize raises one short burst signal and then settles it", async () => {

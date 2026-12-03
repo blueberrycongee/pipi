@@ -469,6 +469,10 @@ test("persona_update is persona-scoped, updates identity and avatars end to end,
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => server.close());
   const base = `http://127.0.0.1:${server.address().port}`;
+  const deadServer = http.createServer();
+  await new Promise((resolve) => deadServer.listen(0, "127.0.0.1", resolve));
+  const deadPort = deadServer.address().port;
+  await new Promise((resolve) => deadServer.close(resolve));
 
   const remoteResult = await callTool(pipToken, "persona_update", { avatar: `${base}/image.png` });
   assert.equal(remoteResult.isError, undefined, remoteResult.content?.[0]?.text);
@@ -477,6 +481,12 @@ test("persona_update is persona-scoped, updates identity and avatars end to end,
   assert.deepEqual(fs.readFileSync(remote.avatar), png);
   assert.notEqual(remote.avatar, second.avatar);
   assert.equal(fs.existsSync(second.avatar), false);
+
+  const refused = await callTool(pipToken, "persona_update", { avatar: `http://127.0.0.1:${deadPort}/image.png` });
+  assert.equal(refused.isError, true);
+  assert.match(refused.content?.[0]?.text ?? "", /could not download the avatar image/);
+  assert.match(refused.content?.[0]?.text ?? "", /ECONNREFUSED|connect/);
+
 
   for (const [url, pattern] of [
     [`${base}/html`, /not return a real png|returned text\/html/],
@@ -529,4 +539,82 @@ test("persona_update is persona-scoped, updates identity and avatars end to end,
   const scout = [...ctrl.sessions.values()].find((session) => session.personaId === "scout");
   assert.equal(scout?.avatar, created.avatar);
   assert.ok(fs.existsSync(created.avatar));
+});
+
+test("persona avatar downloads use the daemon's inherited HTTP proxy", async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-persona-proxy-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
+  const proxySeen = [];
+  const proxy = http.createServer((req, res) => {
+    proxySeen.push(String(req.url));
+    res.writeHead(200, { "content-type": "image/png", "content-length": png.length });
+    res.end(png);
+  });
+  await new Promise((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+  t.after(() => proxy.close());
+
+  const saved = {
+    HTTP_PROXY: process.env.HTTP_PROXY,
+    http_proxy: process.env.http_proxy,
+    NO_PROXY: process.env.NO_PROXY,
+    no_proxy: process.env.no_proxy,
+  };
+  process.env.HTTP_PROXY = `http://127.0.0.1:${proxy.address().port}`;
+  process.env.http_proxy = process.env.HTTP_PROXY;
+  process.env.NO_PROXY = "";
+  process.env.no_proxy = "";
+  let ctrl;
+  try {
+    ctrl = await openControl(home);
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+  const stopDaemon = async () => {
+    try {
+      const inst = JSON.parse(fs.readFileSync(path.join(home, "daemon.json"), "utf8"));
+      process.kill(inst.pid, "SIGTERM");
+    } catch {}
+  };
+  t.after(() => {
+    ctrl.client.close();
+    void stopDaemon();
+  });
+
+  const mockBin = writeProbeAgent(home, path.join(home, "probe-log.jsonl"));
+  await ctrl.call("config", {
+    agents: [{ id: "pi", name: "Pi", driver: "pi", available: true, enabled: true, binaryPath: mockBin, models: [{ id: "mock-1", name: "Mock 1", provider: "mock", input: ["text"] }], supportedRuntimeModes: ["full-access"] }],
+    overrides: { pi: { binaryPath: mockBin } },
+    allowAgentTools: true,
+    sendScope: "all",
+    maxDepth: 2,
+    maxRunning: 8,
+    worktreeDefault: false,
+    linger: true,
+  });
+  const pip = (await ctrl.call("start_session", { input: { agentId: "pi", persona: true, personaId: "default", personaName: "Pip" } })).session;
+  await ctrl.waitUntil(() => ctrl.sessions.get(pip.id)?.loaded === true);
+  const token = await ctrl.waitUntil(() => {
+    const text = fs.existsSync(path.join(home, "sessions.jsonl")) ? fs.readFileSync(path.join(home, "sessions.jsonl"), "utf8") : "";
+    for (const line of text.split("\n")) {
+      try {
+        const record = JSON.parse(line);
+        if (record.type === "session" && record.info?.id === pip.id) return record.info.token;
+      } catch {}
+    }
+    return undefined;
+  });
+  const instance = JSON.parse(fs.readFileSync(path.join(home, "daemon.json"), "utf8"));
+  const res = await fetch(`http://127.0.0.1:${instance.mcpPort}/mcp`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "persona_update", arguments: { avatar: "http://avatar.test/image.png" } } }),
+  });
+  const result = (await res.json())?.result ?? {};
+  assert.equal(result.isError, undefined, result.content?.[0]?.text);
+  assert.ok(proxySeen.some((url) => url.includes("avatar.test/image.png")), `proxy saw: ${proxySeen.join(", ")}`);
+  assert.deepEqual(fs.readFileSync(result.structuredContent.avatar), png);
 });

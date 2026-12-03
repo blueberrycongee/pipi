@@ -46,7 +46,8 @@ const DRAG_PT = 3;
 
 export interface ZoomGalleryEntry {
   id: string;
-  src: string;
+  /** An already cheap source string, or a lazy resolver for a heavyweight inline payload. */
+  src: string | (() => string);
   title?: string;
 }
 
@@ -607,7 +608,19 @@ export function ZoomImage(props: {
                       active() ? "opacity-100 ring-2 ring-foreground/70" : "border-[0.5px] border-hairline opacity-55 hover:opacity-90"
                     }`}
                   >
-                    <Image src={item().src} class="size-full" style={{ objectFit: "cover" }} accessibilityElementsHidden />
+                    {(() => {
+                      const entry = item();
+                      const raw = entry.src;
+                      const near = Math.abs(i() - (props.activeIndex ?? 0)) <= 1;
+                      const src = typeof raw === "string" ? raw : near ? raw() : undefined;
+                      return src ? (
+                        <Image src={src} class="size-full" style={{ objectFit: "cover" }} accessibilityElementsHidden />
+                      ) : (
+                        <View class="size-full items-center justify-center">
+                          <Icon name="image" size={13} tone="muted-foreground" />
+                        </View>
+                      );
+                    })()}
                   </BaseButton>
                 );
               }}

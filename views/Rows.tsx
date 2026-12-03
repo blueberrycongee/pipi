@@ -11,6 +11,7 @@ import {
   extractMarkdownMediaPaths,
   extractPresentedMedia,
   extractToolResultMedia,
+  imageContentSrc,
   resolveMediaTarget,
   splitFileMessage,
   type FileAttachment,
@@ -508,7 +509,6 @@ function UserImages(props: {
         totalCount() > 1
           ? tf("Image {idx} of {totalCount}", "图片 {idx} / {totalCount}", {"idx": idx + 1, "totalCount": totalCount()})
           : tr("Image", "图片"),
-      src: `data:${img.mimeType};base64,${img.data}`,
       mimeType: img.mimeType,
       data: img.data,
     }));
@@ -550,7 +550,7 @@ function UserImages(props: {
               class={`relative size-18 shrink-0 overflow-hidden rounded-xl corner-squircle bg-secondary ${PRESS} ${PRESS_SCALE} ${FOCUS_RING}`}
             >
               <Image
-                src={`data:${image().mimeType};base64,${image().data}`}
+                src={imageContentSrc(image())}
                 class="size-full"
                 style={{ objectFit: "cover" }}
                 accessibilityLabel={

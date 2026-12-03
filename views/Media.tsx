@@ -14,6 +14,8 @@ import {
   formatBytes,
   formatMediaDuration,
   isPreviewableImage,
+  mediaImageSrc,
+  mediaSource,
   type MediaItem,
   type MediaKind,
 } from "../lib/media";
@@ -153,10 +155,6 @@ export function mediaZoomOptions(scope: MediaStreamScope | undefined, siblings?:
   return { gallery: scope?.images(), fallbackGallery: siblings };
 }
 
-function mediaImageSrc(item: MediaItem): string | undefined {
-  return item.src ?? (item.data ? `data:${item.mimeType ?? "image/png"};base64,${item.data}` : undefined);
-}
-
 function ZoomActions(props: { item: MediaItem }) {
   return (
     <If when={props.item.path || props.item.remoteUrl}>
@@ -243,7 +241,7 @@ function ZoomVideoPlayer(props: { src: string; title: string; startAt?: number; 
 
 function resolveGallery(item: MediaItem, options?: MediaZoomOptions): { items: MediaItem[]; index: number } {
   const filterPreviewable = (list?: readonly MediaItem[]) =>
-    (list ?? []).filter((entry) => isPreviewableImage(entry, isKnownMissingPath) && Boolean(mediaImageSrc(entry)));
+    (list ?? []).filter((entry) => isPreviewableImage(entry, isKnownMissingPath));
 
   const candidates: readonly (readonly MediaItem[] | undefined)[] = [
     options?.gallery,
@@ -281,7 +279,7 @@ function ZoomImageStage(props: {
   );
   const galleryEntries: ZoomGalleryEntry[] = props.items.map((entry, idx) => ({
     id: `${idx}:${entry.id}`,
-    src: mediaImageSrc(entry) ?? "",
+    src: entry.data && !entry.src && !entry.path ? () => mediaImageSrc(entry) ?? "" : mediaImageSrc(entry) ?? "",
     title: entry.title,
   }));
 
@@ -315,7 +313,8 @@ export function openMediaZoom(item: MediaItem, startOrOptions?: number | MediaZo
   const options: MediaZoomOptions | undefined =
     typeof startOrOptions === "number" ? { startAtSeconds: startOrOptions } : startOrOptions;
   activePlaybackId.set(undefined);
-  if (item.kind === "video" && item.src && !item.remoteUrl) {
+  const videoSrc = item.kind === "video" && !item.remoteUrl ? mediaSource(item) : undefined;
+  if (item.kind === "video" && videoSrc) {
     const sizeText = formatBytes(item.size ?? (item.path ? fileProbes.read(item.path)?.size : undefined));
     openZoom({
       layout: "stage",
@@ -324,7 +323,7 @@ export function openMediaZoom(item: MediaItem, startOrOptions?: number | MediaZo
       actions: () => <ZoomActions item={item} />,
       render: () => (
         <ZoomVideoPlayer
-          src={item.src!}
+          src={videoSrc}
           title={item.title}
           startAt={options?.startAtSeconds}
           natural={item.width && item.height ? { width: item.width, height: item.height } : undefined}
@@ -465,7 +464,7 @@ export function InlineImageCard(props: {
 }) {
   const stream = MediaStreamContext();
   const zoomOptions = (): MediaZoomOptions => mediaZoomOptions(stream, props.siblings);
-  const src = () => props.item.src ?? (props.item.data ? `data:${props.item.mimeType ?? "image/png"};base64,${props.item.data}` : undefined);
+  const src = () => mediaImageSrc(props.item);
   const probe = useFileProbe(
     () => props.item.path,
     () => Boolean(props.item.path && !(props.item.width && props.item.height)),
@@ -618,7 +617,7 @@ export function scaleInlineVideoBox(base: ImageDimensions, measuredWidth: number
 }
 
 export function InlineVideoCard(props: { item: MediaItem; compact?: boolean }) {
-  const src = () => props.item.src;
+  const src = () => mediaSource(props.item);
   const probe = useFileProbe(() => props.item.path, () => false);
   const paused = signal(true);
   const muted = signal(false);
@@ -895,10 +894,10 @@ export function InlineAudioCard(props: { item: MediaItem; compact?: boolean }) {
   const barWidth = signal(0);
   let player: AudioPlayer | undefined;
   let playerSrc: string | undefined;
-  let trackedSrc = untracked(() => props.item.src);
+  let trackedSrc = untracked(() => mediaSource(props.item));
 
   const isMissing = () => props.item.missing === true || (props.item.path !== undefined && probe()?.exists === false);
-  const canPlay = () => Boolean(props.item.src) && !props.item.remoteUrl && !isMissing() && !failed();
+  const canPlay = () => Boolean(mediaSource(props.item)) && !props.item.remoteUrl && !isMissing() && !failed();
 
   const disposePlayer = () => {
     if (player) {
@@ -923,7 +922,7 @@ export function InlineAudioCard(props: { item: MediaItem; compact?: boolean }) {
   });
 
   effect(() => {
-    const nextSrc = props.item.src;
+    const nextSrc = mediaSource(props.item);
     if (nextSrc !== trackedSrc || (player && nextSrc !== playerSrc)) {
       trackedSrc = nextSrc;
       untracked(() => {
@@ -943,7 +942,7 @@ export function InlineAudioCard(props: { item: MediaItem; compact?: boolean }) {
   });
 
   const togglePlay = () => {
-    const src = props.item.src;
+    const src = mediaSource(props.item);
     if (!src) return;
     if (!player) {
       try {
@@ -1072,7 +1071,7 @@ export function MediaGallery(props: {
     if (imageErrors()[id]) return;
     imageErrors.update((all) => ({ ...all, [id]: true }));
   };
-  const imageFallsBack = (item: MediaItem) => !isPreviewableImage(item, isKnownMissingPath) || !mediaImageSrc(item);
+  const imageFallsBack = (item: MediaItem) => !isPreviewableImage(item, isKnownMissingPath);
   const previewImages = () => {
     const errors = imageErrors();
     return images().filter((item) => !imageFallsBack(item) && !errors[item.id]);

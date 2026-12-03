@@ -1,10 +1,85 @@
 import { Canvas, cleanup, createAnimatedValue, createMotion, effect, reduceMotion, signal, token, View } from "nsh";
-import type { CanvasRenderingContext2D } from "nsh";
+import type { AnimatedValue, CanvasRenderingContext2D, Motion, MotionName, MotionSpec } from "nsh";
 import { pipCoat } from "../store/prefs";
 import { BREATH_MS } from "../ui/motion";
 import { BOUNDS, GRID, LINE_PAINT, pip, silhouette, tailPivot, type CoatId, type Mood, type Paint, type Path, type Shape } from "./geometry";
 
 export type { CoatId, Mood } from "./geometry";
+
+export type PipBlinkPlan = "none" | "once" | "loop";
+export interface PipMotionPlan {
+  blink: PipBlinkPlan;
+  body?: MotionName | MotionSpec;
+  wag?: { angle: number; duration: number; iterations: number | "infinite" };
+}
+
+export interface PipMotionProbe {
+  lids: AnimatedValue;
+  tail: AnimatedValue;
+  body: Motion;
+}
+
+export type PipMotionEvent =
+  | { type: "probe"; probe: PipMotionProbe }
+  | { type: "rest" }
+  | { type: "start"; mood: Mood; plan: PipMotionPlan };
+
+let pipMotionObserver: ((event: PipMotionEvent) => void) | null = null;
+export function _setPipMotionObserver(observer: ((event: PipMotionEvent) => void) | null) {
+  pipMotionObserver = observer;
+}
+
+export function pipMotionPlan(mood: Mood, size: number): PipMotionPlan {
+  switch (mood) {
+    case "idle":
+      return {
+        blink: "once",
+        body: { duration: 3600, iterations: 1, easing: "easeInOut", keyframes: { scaleY: [1, 1.03, 1] } },
+        wag: { angle: 0.12, duration: 3600, iterations: 1 },
+      };
+    case "think":
+      return {
+        blink: "loop",
+        body: { duration: 2200, iterations: "infinite", easing: "easeInOut", keyframes: { translateY: [0, -size * 0.045, 0], rotate: [0, -2.5, 0] } },
+      };
+    case "work":
+      // A ghost does not walk: it bobs, and the tail keeps time — two bobs
+      // to the working labels' shared breath, so every alive cue keeps one clock.
+      return {
+        blink: "none",
+        body: { duration: BREATH_MS / 2, iterations: "infinite", easing: "easeInOut", keyframes: { translateY: [0, -size * 0.05, 0] } },
+        wag: { angle: 0.35, duration: BREATH_MS / 2, iterations: "infinite" },
+      };
+    case "write":
+      return {
+        blink: "none",
+        body: { duration: 300, iterations: "infinite", easing: "easeInOut", keyframes: { translateY: [0, -size * 0.015, 0] } },
+        wag: { angle: 0.18, duration: 300, iterations: "infinite" },
+      };
+    case "happy":
+      return {
+        blink: "none",
+        body: {
+          duration: 620,
+          keyframes: [
+            { translateY: 0, scaleY: 1, scaleX: 1 },
+            { offset: 0.18, translateY: 0, scaleY: 0.86, scaleX: 1.06, easing: "easeOut" },
+            { offset: 0.5, translateY: -size * 0.2, scaleY: 1.06, scaleX: 0.97, easing: "easeIn" },
+            { offset: 0.82, translateY: 0, scaleY: 0.92, scaleX: 1.04, easing: "easeOut" },
+            { translateY: 0, scaleY: 1, scaleX: 1 },
+          ],
+        },
+        wag: { angle: 0.4, duration: 310, iterations: 2 },
+      };
+    case "error":
+      return { blink: "none", body: "headShake" };
+    case "sleep":
+      return {
+        blink: "none",
+        body: { duration: 4200, iterations: 1, easing: "easeInOut", keyframes: { scaleY: [1, 1.045, 1] } },
+      };
+  }
+}
 
 /**
  * Pip, drawn from `geometry.ts` on a canvas `size` points wide (its height
@@ -22,6 +97,8 @@ export function Pip(props: { size: number; mood?: Mood; coat?: CoatId; still?: b
   const tail = createAnimatedValue(0);
   const body = createMotion();
   const mood = () => props.mood ?? "idle";
+  const probe = { lids, tail, body };
+  pipMotionObserver?.({ type: "probe", probe });
   let blinkTimer: ReturnType<typeof setTimeout> | undefined;
 
   // A canvas that lands inside a busy batch can lose its whole-picture
@@ -32,16 +109,23 @@ export function Pip(props: { size: number; mood?: Mood; coat?: CoatId; still?: b
   const repaintTimers = [300, 900].map((ms, i) => setTimeout(() => repaint.set(i + 1), ms));
   cleanup(() => repaintTimers.forEach(clearTimeout));
 
-  const blink = () => {
-    lids.keyframes([1, 0.08, 1], { duration: 170, easing: "easeInOut" });
-    blinkTimer = setTimeout(blink, 2600 + Math.random() * 3200);
+  const blinkOnce = () => {
+    blinkTimer = undefined;
+    void lids.keyframes([1, 0.08, 1], { duration: 170, easing: "easeInOut" });
+  };
+  const blinkLoop = () => {
+    blinkTimer = undefined;
+    void lids.keyframes([1, 0.08, 1], { duration: 170, easing: "easeInOut" });
+    blinkTimer = setTimeout(blinkLoop, 2600 + Math.random() * 3200);
   };
 
   const rest = () => {
     clearTimeout(blinkTimer);
+    blinkTimer = undefined;
     lids.set(1);
     tail.set(0);
     body.reset();
+    pipMotionObserver?.({ type: "rest" });
   };
 
   effect(() => {
@@ -49,48 +133,15 @@ export function Pip(props: { size: number; mood?: Mood; coat?: CoatId; still?: b
     const size = props.size;
     rest();
     if (props.still || reduceMotion()) return;
-    const wag = (angle: number, duration: number, iterations: number | "infinite" = "infinite") =>
+    const plan = pipMotionPlan(now, size);
+    pipMotionObserver?.({ type: "start", mood: now, plan });
+    if (plan.blink === "once") blinkTimer = setTimeout(blinkOnce, 1200 + Math.random() * 2000);
+    else if (plan.blink === "loop") blinkTimer = setTimeout(blinkLoop, 2000);
+    if (plan.wag) {
+      const { angle, duration, iterations } = plan.wag;
       tail.keyframes([0, -angle, 0, angle * 0.6, 0], { duration, easing: "easeInOut", iterations });
-    switch (now) {
-      case "idle":
-        blinkTimer = setTimeout(blink, 1200 + Math.random() * 2000);
-        body.play({ duration: 3600, iterations: "infinite", easing: "easeInOut", keyframes: { scaleY: [1, 1.03, 1] } });
-        wag(0.12, 3600);
-        break;
-      case "think":
-        blinkTimer = setTimeout(blink, 2000);
-        body.play({ duration: 2200, iterations: "infinite", easing: "easeInOut", keyframes: { translateY: [0, -size * 0.045, 0], rotate: [0, -2.5, 0] } });
-        break;
-      case "work":
-        // A ghost does not walk: it bobs, and the tail keeps time — two bobs
-        // to the working labels' shared breath, so every alive cue keeps one clock.
-        wag(0.35, BREATH_MS / 2);
-        body.play({ duration: BREATH_MS / 2, iterations: "infinite", easing: "easeInOut", keyframes: { translateY: [0, -size * 0.05, 0] } });
-        break;
-      case "write":
-        wag(0.18, 300);
-        body.play({ duration: 300, iterations: "infinite", easing: "easeInOut", keyframes: { translateY: [0, -size * 0.015, 0] } });
-        break;
-      case "happy":
-        wag(0.4, 310, 2);
-        body.play({
-          duration: 620,
-          keyframes: [
-            { translateY: 0, scaleY: 1, scaleX: 1 },
-            { offset: 0.18, translateY: 0, scaleY: 0.86, scaleX: 1.06, easing: "easeOut" },
-            { offset: 0.5, translateY: -size * 0.2, scaleY: 1.06, scaleX: 0.97, easing: "easeIn" },
-            { offset: 0.82, translateY: 0, scaleY: 0.92, scaleX: 1.04, easing: "easeOut" },
-            { translateY: 0, scaleY: 1, scaleX: 1 },
-          ],
-        });
-        break;
-      case "error":
-        body.play("headShake");
-        break;
-      case "sleep":
-        body.play({ duration: 4200, iterations: "infinite", easing: "easeInOut", keyframes: { scaleY: [1, 1.045, 1] } });
-        break;
     }
+    if (plan.body) body.play(plan.body);
   });
   cleanup(rest);
 

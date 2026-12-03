@@ -13,7 +13,7 @@ export interface MediaItem {
   caption?: string;
   /** Resolved local filesystem path (absolute, POSIX/Windows normalized). */
   path?: string;
-  /** Local path or `data:...` URI displayable directly by native `<Image>`/`<Video>`/`AudioPlayer`. */
+  /** Local path (or an already-existing data URI) displayable directly by native `<Image>`/`<Video>`/`AudioPlayer`. Inline base64 stays in `data`; its URI is concatenated lazily. */
   src?: string;
   /** Remote `http://` / `https://` URL (rendered as safe clickable card, never auto-fetched). */
   remoteUrl?: string;
@@ -24,6 +24,35 @@ export interface MediaItem {
   height?: number;
   missing?: boolean;
   isMarkdown?: boolean;
+}
+
+const lazyDataUris = new WeakMap<object, { data: string; mimeType: string; uri: string }>();
+
+/** Concatenates an inline base64 payload into a displayable data URI once per owner object. */
+export function inlineMediaSrc(data: string, mimeType: string | undefined, owner: object): string {
+  const mime = mimeType || "application/octet-stream";
+  const hit = lazyDataUris.get(owner);
+  if (hit && hit.data === data && hit.mimeType === mime) return hit.uri;
+  const uri = `data:${mime};base64,${data}`;
+  lazyDataUris.set(owner, { data, mimeType: mime, uri });
+  return uri;
+}
+
+/** The source a media item renders from, preferring its local file over any inline payload and concatenating base64 lazily. */
+export function mediaSource(item: Pick<MediaItem, "path" | "src" | "data" | "mimeType">): string | undefined {
+  if (item.path) return item.src && !item.src.startsWith("data:") ? item.src : item.path;
+  if (item.src) return item.src;
+  return item.data ? inlineMediaSrc(item.data, item.mimeType, item as object) : undefined;
+}
+
+/** Image-specific spelling of `mediaSource`, kept narrow at the call sites that preview pictures. */
+export function mediaImageSrc(item: Pick<MediaItem, "path" | "src" | "data" | "mimeType">): string | undefined {
+  return mediaSource(item);
+}
+
+/** The display source of a protocol image block, concatenated once per block object rather than once per render. */
+export function imageContentSrc(image: { data: string; mimeType?: string }): string {
+  return inlineMediaSrc(image.data, image.mimeType ?? "image/png", image);
 }
 
 export interface FileAttachment {
@@ -363,7 +392,6 @@ export function resolveMediaTarget(raw: string, cwd?: string, home?: string): Re
     return {
       kind,
       title: kind === "image" ? "image" : kind === "audio" ? "audio" : "file",
-      src: `data:${mimeType};base64,${data}`,
       mimeType,
       data,
     };
@@ -814,7 +842,6 @@ export function mediaItemFromProtocolBlock(
       id,
       kind: "image",
       title: `image.${extensionLabel(undefined, mimeType).toLowerCase()}`,
-      src: `data:${mimeType};base64,${block.data}`,
       mimeType,
       data: block.data,
     };
@@ -826,7 +853,6 @@ export function mediaItemFromProtocolBlock(
       id,
       kind: "audio",
       title: `audio.${extensionLabel(undefined, mimeType).toLowerCase()}`,
-      src: `data:${mimeType};base64,${block.data}`,
       mimeType,
       data: block.data,
     };
@@ -841,7 +867,6 @@ export function mediaItemFromProtocolBlock(
         id,
         kind,
         title,
-        src: `data:${mimeType};base64,${block.data}`,
         mimeType,
         data: block.data,
         ...(typeof block.size === "number" ? { size: block.size } : {}),
@@ -1013,7 +1038,6 @@ export function collectTranscriptImages(
           id: `${row.id}:img:${idx}`,
           kind: "image",
           title: count > 1 ? `Image ${idx + 1}` : "Image",
-          src: `data:${mimeType};base64,${img.data}`,
           mimeType,
           data: img.data,
         });

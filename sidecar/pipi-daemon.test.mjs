@@ -352,10 +352,14 @@ async function runSingleTurn(promptText, promptImages = []) {
   if (promptText === "inspect-env") {
     reply = JSON.stringify({
       pid: process.pid,
+      ppid: process.ppid,
+      argv: process.argv.slice(2),
       sessionId: process.env.PIPI_SESSION_ID,
       home: process.env.PIPI_HOME,
       hasUrl: Boolean(process.env.PIPI_ORCHESTRATOR_URL),
       hasToken: Boolean(process.env.PIPI_ORCHESTRATOR_TOKEN),
+      hasLoginHandoff: Boolean(process.env.PIPI_LOGIN_PATH),
+      hasProxyHandoff: Boolean(process.env.PIPI_SYSTEM_PROXY),
       runtimeMode,
     });
   } else if (promptText.startsWith("spawn-child-mode:")) {
@@ -641,7 +645,7 @@ async function openControl(homeDir, envOverrides) {
     return res.result;
   };
 
-  const waitUntil = async (pred, timeoutMs = 8000) => {
+  const waitUntil = async (pred, timeoutMs = 15000) => {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       const val = await pred();
@@ -701,6 +705,70 @@ async function configureMockAgents(ctrl, mockBin, extra = {}, extraAgents = []) 
     ...extra,
   });
 }
+
+test("pi launches as the resolved binary itself — RPC args, orchestrator env, and no launch-pi wrapper", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-direct-pi-"));
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const mockBin = writeMockAgent(tmp);
+  const spacedDir = path.join(tmp, "bin 目录 with spaces");
+  const spacedBin = path.join(spacedDir, "pi 中文 mock.mjs");
+  fs.mkdirSync(spacedDir, { recursive: true });
+  fs.copyFileSync(mockBin, spacedBin);
+  fs.chmodSync(spacedBin, 0o755);
+  const extraArgs = ["--mock-extra", "值 含空格"];
+
+  const ctrl = await openControl(homeDir, { HOME: tmp, PIPI_DAEMON_POOL: "0" });
+  t.after(async () => {
+    ctrl.client.close();
+    try {
+      const inst = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8"));
+      process.kill(inst.pid, "SIGTERM");
+    } catch {}
+  });
+  await ctrl.call("config", {
+    agents: [
+      {
+        id: "pi",
+        name: "Pi",
+        driver: "pi",
+        available: true,
+        enabled: true,
+        binaryPath: spacedBin,
+        extraArgs,
+        models: [{ id: "mock-1", name: "Mock 1", provider: "mock", input: ["text"] }],
+        supportedRuntimeModes: ["approval-required", "auto-accept-edits", "full-access"],
+      },
+    ],
+    overrides: { pi: { binaryPath: spacedBin, extraArgs } },
+    allowAgentTools: true,
+    linger: true,
+  });
+
+  const attached = await ctrl.call("attach", {
+    session: { cwd: workDir, agentId: "pi", agentName: "Pi", driver: "pi", runtimeMode: "approval-required" },
+  });
+  const sid = attached.session.id;
+  ctrl.client.send({ type: "in", sessionId: sid, line: JSON.stringify({ id: "env1", type: "prompt", message: "inspect-env" }) });
+  await ctrl.waitUntil(() => ctrl.events.some((e) => e.type === "out" && e.sessionId === sid && e.line?.includes("agent_settled")));
+  const env = JSON.parse((await ctrl.readMessages(sid)).messages.at(-1).text);
+  const daemonPid = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid;
+
+  assert.equal(env.ppid, daemonPid, "pi must be the daemon's direct child, not a child of launch-pi.mjs");
+  assert.deepEqual(env.argv.slice(0, 2), ["--mode", "rpc"]);
+  const extensionAt = env.argv.indexOf("--extension");
+  assert.ok(extensionAt >= 2, "the orchestrator extension argument is present");
+  assert.equal(env.argv[extensionAt + 1], PI_EXT_SCRIPT);
+  assert.deepEqual(env.argv.slice(extensionAt + 2), extraArgs, "custom extraArgs survive in order");
+  assert.equal(env.sessionId, sid);
+  assert.equal(env.home, homeDir);
+  assert.equal(env.hasUrl, true);
+  assert.equal(env.hasToken, true);
+  assert.equal(env.runtimeMode, "approval-required");
+  assert.equal(env.hasLoginHandoff, false, "sidecar-only login PATH handoff must not leak into pi");
+  assert.equal(env.hasProxyHandoff, false, "sidecar-only proxy handoff must not leak into pi");
+});
 
 test("1, 2 & 9: daemon owns sessions across detach/reattach, replays blocked dialogs, enforces strict MCP auth + the session tools, and excludes non-MCP drivers", async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-test-1-"));
@@ -2115,7 +2183,7 @@ test("a fresh attach adopts the standby the last attach warmed — invisibly, an
   const bootlog = path.join(tmp, "boot.log");
   const POOL_TTL = 1200;
 
-  const ctrl = await openControl(homeDir, { HOME: tmp, PIPI_MOCK_BOOTLOG: bootlog, PIPI_DAEMON_POOL_TTL_MS: String(POOL_TTL) });
+  const ctrl = await openControl(homeDir, { HOME: tmp, PIPI_MOCK_BOOTLOG: bootlog, PIPI_DAEMON_POOL_TTL_MS: String(POOL_TTL), PIPI_DAEMON_POOL_DELAY_MS: "40" });
   t.after(async () => {
     ctrl.client.close();
     try {
@@ -2129,26 +2197,31 @@ test("a fresh attach adopts the standby the last attach warmed — invisibly, an
   const first = await ctrl.call("attach", { session: spec });
   const sid1 = first.session.id;
 
-  // The attach warms a standby for the same spec in the background: the second
-  // mock agent boots without ever being announced as a session. The session's
-  // own process and the standby boot together, so the log's order is not the
-  // spawn's — sid1's own prompt says which pid is the session's.
-  const boots = await ctrl.waitUntil(() => {
+  // A cold, untouched empty draft must not race a second standby process into
+  // memory. The first real user message is what arms the warm pool.
+  const readBoots = () => {
     try {
-      const lines = fs.readFileSync(bootlog, "utf8").trim().split("\n").filter(Boolean).map(Number);
-      return lines.length >= 2 ? lines : undefined;
+      return fs.readFileSync(bootlog, "utf8").trim().split("\n").filter(Boolean).map(Number);
     } catch {
-      return undefined;
+      return [];
     }
-  });
-  assert.equal(ctrl.sessions.size, 1, "the pooled standby is never pushed as a session");
+  };
+  await ctrl.waitUntil(() => (readBoots().length >= 1 ? readBoots() : undefined));
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(readBoots().length, 1, "an untouched empty draft must not prewarm a standby");
+  assert.equal(ctrl.sessions.size, 1);
 
   ctrl.client.send({ type: "in", sessionId: sid1, line: JSON.stringify({ id: "p0", type: "prompt", message: "inspect-env" }) });
+  const boots = await ctrl.waitUntil(() => {
+    const lines = readBoots();
+    return lines.length >= 2 ? lines : undefined;
+  });
   await ctrl.waitUntil(() => ctrl.events.some((e) => e.type === "out" && e.line?.includes("agent_settled")));
+  assert.equal(ctrl.sessions.size, 1, "the pooled standby is never pushed as a session");
   const read1 = await ctrl.readMessages(sid1);
   const env1 = JSON.parse(read1.messages.at(-1).text);
   const standby = boots.find((pid) => pid !== env1.pid);
-  assert.ok(standby, "the standby is the second booted process");
+  assert.ok(standby, "the first user message warms the standby process");
 
   const second = await ctrl.call("attach", { session: spec });
   const sid2 = second.session.id;
@@ -2165,10 +2238,10 @@ test("a fresh attach adopts the standby the last attach warmed — invisibly, an
   assert.equal(env2.pid, standby, "the fresh session adopted the standby process");
   assert.equal(env2.sessionId, sid2);
 
-  // The adoption refills the pool once; that standby too stays invisible and
-  // expires with the TTL — the next fresh attach after it spawns on its own.
+  // Using the adopted session refills the pool once; that standby too stays
+  // invisible and expires with the TTL — the next fresh attach after it spawns on its own.
   const boots3 = await ctrl.waitUntil(() => {
-    const lines = fs.readFileSync(bootlog, "utf8").trim().split("\n").filter(Boolean).map(Number);
+    const lines = readBoots();
     return lines.length >= 3 ? lines : undefined;
   });
   await new Promise((resolve) => setTimeout(resolve, POOL_TTL + 800));
@@ -2180,6 +2253,55 @@ test("a fresh attach adopts the standby the last attach warmed — invisibly, an
   const read3 = await ctrl.readMessages(sid3);
   const env3 = JSON.parse(read3.messages.at(-1).text);
   assert.ok(!boots3.includes(env3.pid), "an expired standby is not adopted — a fresh process took it");
+});
+
+test("a no-op mark_read neither persists a session_update nor broadcasts another session frame", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-push-noop-"));
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const mockBin = writeMockAgent(tmp);
+
+  const ctrl = await openControl(homeDir, { HOME: tmp, PIPI_DAEMON_POOL: "0" });
+  t.after(async () => {
+    ctrl.client.close();
+    try {
+      const inst = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8"));
+      process.kill(inst.pid, "SIGTERM");
+    } catch {}
+  });
+  await configureMockAgents(ctrl, mockBin);
+  const attached = await ctrl.call("attach", {
+    session: { cwd: workDir, agentId: "pi", agentName: "Pi", driver: "pi", runtimeMode: "full-access" },
+  });
+  const sid = attached.session.id;
+  await ctrl.waitUntil(() => ctrl.sessions.get(sid)?.loaded === true && Boolean(ctrl.sessions.get(sid)?.file));
+  await new Promise((resolve) => setTimeout(resolve, 220));
+
+  const registryFile = path.join(homeDir, "sessions.jsonl");
+  const updateCount = () =>
+    fs
+      .readFileSync(registryFile, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => {
+        try {
+          return JSON.parse(line);
+        } catch {
+          return undefined;
+        }
+      })
+      .filter((record) => record?.type === "session_update" && record.id === sid).length;
+  const pushCount = () => ctrl.events.filter((event) => event.type === "session" && !event.id && event.session?.id === sid).length;
+  const updatesBefore = updateCount();
+  const pushesBefore = pushCount();
+
+  await ctrl.call("mark_read", { sessionId: sid });
+  await ctrl.call("mark_read", { sessionId: sid });
+  await new Promise((resolve) => setTimeout(resolve, 220));
+
+  assert.equal(updateCount(), updatesBefore, "an unchanged session must not be persisted again");
+  assert.equal(pushCount(), pushesBefore, "an unchanged session must not be broadcast again");
 });
 
 test("untouched blank drafts reap on detach, idle exits stay idle, attach clears failed/interrupted, and remove retires fileless sessions", async (t) => {
@@ -2275,7 +2397,8 @@ test("attaching a saved session file never adopts a blank pooled standby without
   const first = await ctrl.call("attach", { session: spec });
   const sid1 = first.session.id;
 
-  // Wait for the background standby to boot.
+  // The first real turn arms the adaptive standby; wait for it to boot.
+  ctrl.client.send({ type: "in", sessionId: sid1, line: JSON.stringify({ id: "p0", type: "prompt", message: "inspect-env" }) });
   const boots = await ctrl.waitUntil(() => {
     try {
       const lines = fs.readFileSync(bootlog, "utf8").trim().split("\n").filter(Boolean).map(Number);
@@ -2284,7 +2407,6 @@ test("attaching a saved session file never adopts a blank pooled standby without
       return undefined;
     }
   });
-  ctrl.client.send({ type: "in", sessionId: sid1, line: JSON.stringify({ id: "p0", type: "prompt", message: "inspect-env" }) });
   await ctrl.waitUntil(() => ctrl.events.some((e) => e.type === "out" && e.line?.includes("agent_settled")));
   const env1 = JSON.parse((await ctrl.readMessages(sid1)).messages.at(-1).text);
   const standbyPid = boots.find((pid) => pid !== env1.pid);

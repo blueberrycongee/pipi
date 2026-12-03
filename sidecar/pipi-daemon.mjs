@@ -32,20 +32,20 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { childEnv, freshLoginShellPath, sidecarHandoffEnv, pipiNodeExecutable } from "./env-paths.mjs";
+import { childEnv, freshLoginShellPath, resolveBinary, sidecarHandoffEnv, spawnBinary, pipiNodeExecutable } from "./env-paths.mjs";
 import { installPipiCli } from "./cli-install.mjs";
 import { normalizeLocalPathInput } from "./local-path.mjs";
 import { pipiProjectListPath, pipiWorktreeBaseCwd } from "./worktree-path.mjs";
 import { daemonHome, sidecarFingerprint } from "./daemon-client.mjs";
 import { titleWords } from "./session-index.mjs";
-import { createTriggerEngine, DEFAULT_SPAWN_MODE, isNoopReply, WEBHOOK_BODY_LIMIT } from "./triggers.mjs";
+import { createTriggerEngine, DEFAULT_SPAWN_MODE, isNoopReply, proxiedFetch, WEBHOOK_BODY_LIMIT } from "./triggers.mjs";
 import { appendEdit, backgroundDelivery, editableMessage, editedMessage, editSnapshot, messageText, readEdits, silentEditReply } from "./message-edits.mjs";
 import { SyncLog, SYNC_LOG_CAPACITY as DEFAULT_SYNC_LOG_CAPACITY } from "./sync-log.mjs";
 import { CLIENT_SCOPE_FULL_CONTROL, controlOpAllowed, controlScopeErrorMessage, parseClientScope } from "./remote-scope.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DAEMON_FINGERPRINT = sidecarFingerprint(__dirname);
-const LAUNCH_PI = path.join(__dirname, "launch-pi.mjs");
+const PI_EXTENSION = path.join(__dirname, "pipi-orchestrator-extension.mjs");
 const EXTERNAL_AGENT = path.join(__dirname, "external-agent.mjs");
 const PIPI_CLI = path.join(__dirname, "pipi-cli.mjs");
 
@@ -64,10 +64,15 @@ const CONTROL_TOKEN = crypto.randomBytes(24).toString("hex");
 /** Cloud-hosted ACP agents whose `session/new` may allocate remote sessions: prewarm stops at `initialize`. */
 const CLOUD_ACP_AGENTS = new Set(["devin"]);
 
-const IDLE_UNLOAD_MS = 20 * 60_000;
-const WINDOWLESS_EXIT_MS = Number(process.env.PIPI_DAEMON_IDLE_EXIT_MS) > 0 ? Number(process.env.PIPI_DAEMON_IDLE_EXIT_MS) : 2 * 60_000;
-const MAX_LOADED_PER_TREE = 8;
-const MAX_LOADED_IDLE = 12;
+const positiveEnvNumber = (name, fallback) => {
+  const value = Number(process.env[name]);
+  return Number.isFinite(value) && value > 0 ? value : fallback;
+};
+
+const IDLE_UNLOAD_MS = positiveEnvNumber("PIPI_DAEMON_IDLE_UNLOAD_MS", 8 * 60_000);
+const WINDOWLESS_EXIT_MS = positiveEnvNumber("PIPI_DAEMON_IDLE_EXIT_MS", 2 * 60_000);
+const MAX_LOADED_PER_TREE = Math.floor(positiveEnvNumber("PIPI_DAEMON_MAX_LOADED_PER_TREE", 4));
+const MAX_LOADED_IDLE = Math.floor(positiveEnvNumber("PIPI_DAEMON_MAX_LOADED_IDLE", 6));
 const IDLE_GRACE_MS = 60_000;
 const MAX_PAIR_DEPTH = 8;
 const READ_BYTE_BUDGET = 24_000;
@@ -562,13 +567,13 @@ function markTurnOutputSeen(session) {
   session.unseenTurns = 0;
 }
 
-function persistedSessionInfo(session) {
-  const info = sessionInfo(session);
+function persistedSessionInfo(session, info = sessionInfo(session)) {
+  const persisted = { ...info };
   // Runtime-only stop/start progress is for live clients; the durable registry
   // carries the intentional-stop fact (`stopRequested`), never a transient phase.
-  delete info.stopping;
-  delete info.starting;
-  return info;
+  delete persisted.stopping;
+  delete persisted.starting;
+  return persisted;
 }
 
 const persistQueue = [];
@@ -716,7 +721,7 @@ const sessionPushStates = new WeakMap();
 function sessionPushState(session) {
   let state = sessionPushStates.get(session);
   if (!state) {
-    state = { lastBroadcast: undefined, metadataAt: 0, metadataTimer: undefined };
+    state = { lastBroadcast: undefined, lastPersisted: undefined, metadataAt: 0, metadataTimer: undefined };
     sessionPushStates.set(session, state);
   }
   return state;
@@ -736,7 +741,12 @@ function sessionPushChange(previous, next) {
 }
 
 function snapshotSessionInfo(info) {
-  return JSON.parse(JSON.stringify(info));
+  const copy = { ...info };
+  for (const [key, value] of Object.entries(copy)) {
+    if (Array.isArray(value)) copy[key] = value.map((item) => (item && typeof item === "object" ? { ...item } : item));
+    else if (value && typeof value === "object") copy[key] = { ...value };
+  }
+  return copy;
 }
 
 function broadcastSession(session, info, state) {
@@ -764,8 +774,12 @@ function pushSession(session) {
   // A pooled standby is not a session yet: nothing outside may hear of it until an attach takes it.
   if (session.pooled) return;
   const info = sessionInfo(session);
-  persist({ type: "session_update", id: session.id, info: persistedSessionInfo(session) });
   const state = sessionPushState(session);
+  const persisted = persistedSessionInfo(session, info);
+  if (!state.lastPersisted || !sameJsonValue(state.lastPersisted, persisted)) {
+    persist({ type: "session_update", id: session.id, info: persisted });
+    state.lastPersisted = snapshotSessionInfo(persisted);
+  }
   const change = sessionPushChange(state.lastBroadcast, info);
   if (change === "none") return;
   if (change === "critical") {
@@ -880,7 +894,9 @@ function buildSession(spec) {
 function registerSession(session) {
   sessions.set(session.id, session);
   if (session.file) sessionsByFile.set(session.file, session.id);
-  persist({ type: "session", info: { ...persistedSessionInfo(session), token: session.token, titleLocked: session.titleLocked || undefined }, launch: session.launch });
+  const persisted = persistedSessionInfo(session);
+  persist({ type: "session", info: { ...persisted, token: session.token, titleLocked: session.titleLocked || undefined }, launch: session.launch });
+  sessionPushState(session).lastPersisted = snapshotSessionInfo(persisted);
   pushSession(session);
 }
 
@@ -984,18 +1000,27 @@ function launchArgs(session) {
   const extraArgs = resolved.extraArgs;
   const customAgent = resolved.customAgent;
   if (session.driver === "pi") {
+    const piBin = resolveBinary(binaryPath || "pi");
+    if (!piBin) {
+      return {
+        missingError:
+          "Pi is not installed: `pi` was not found on PATH. Install it with `npm install -g --ignore-scripts @earendil-works/pi-coding-agent`, or set a custom path in Settings → Agents.",
+      };
+    }
+    const args = ["--mode", "rpc"];
+    if (fs.existsSync(PI_EXTENSION)) args.push("--extension", PI_EXTENSION);
+    if (Array.isArray(extraArgs)) args.push(...extraArgs);
     return {
-      command: pipiNodeExecutable(),
-      args: [
-        LAUNCH_PI,
-        JSON.stringify({
-          binaryPath,
-          runtimeMode: session.runtimeMode,
-          extraArgs,
-          ...tools,
-        }),
-      ],
+      command: piBin,
+      args,
       cwd: session.cwd,
+      spawnBinary: true,
+      sidecarHandoff: false,
+      env: {
+        ...(session.runtimeMode ? { PIPI_RUNTIME_MODE: session.runtimeMode } : {}),
+        ...(tools.orchestratorUrl ? { PIPI_ORCHESTRATOR_URL: tools.orchestratorUrl } : {}),
+        ...(tools.orchestratorToken ? { PIPI_ORCHESTRATOR_TOKEN: tools.orchestratorToken } : {}),
+      },
     };
   }
   flushCatalogCacheSync();
@@ -1285,6 +1310,54 @@ function validateAvatarContentType(header, format) {
   if (!accepted?.has(mime)) throw new Error(`the avatar URL returned ${mime || "an unknown content type"}, not the ${format.mime} image its bytes contain`);
 }
 
+const avatarFetch = proxiedFetch(process.env);
+
+function networkErrorDetail(error) {
+  const top = error?.message || String(error);
+  const details = [];
+  const seen = new Set([error]);
+  for (let cause = error?.cause; cause && !seen.has(cause); cause = cause.cause) {
+    seen.add(cause);
+    const message = cause?.message || String(cause);
+    const detail = cause?.code && message && message !== cause.code ? `${cause.code}: ${message}` : cause?.code || message;
+    if (detail && detail !== top && !details.includes(detail)) details.push(detail);
+  }
+  return details.length ? `${top} (${details.join(" <- ")})` : top;
+}
+
+async function readAvatarResponseBytes(response, controller) {
+  if (Buffer.isBuffer(response.bytes)) {
+    if (response.bytes.length > MAX_AVATAR_BYTES) throw new Error("avatar images must be 10 MB or smaller");
+    return response.bytes;
+  }
+  const chunks = [];
+  let total = 0;
+  try {
+    if (response.body?.[Symbol.asyncIterator]) {
+      for await (const chunk of response.body) {
+        const part = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        total += part.length;
+        if (total > MAX_AVATAR_BYTES) {
+          controller.abort();
+          throw new Error("avatar images must be 10 MB or smaller");
+        }
+        chunks.push(part);
+      }
+    } else if (typeof response.arrayBuffer === "function") {
+      const part = Buffer.from(await response.arrayBuffer());
+      total = part.length;
+      if (total > MAX_AVATAR_BYTES) throw new Error("avatar images must be 10 MB or smaller");
+      chunks.push(part);
+    } else {
+      throw new Error("the response body could not be read");
+    }
+  } catch (error) {
+    if (error?.message === "avatar images must be 10 MB or smaller") throw error;
+    throw new Error(controller.signal.aborted ? "the avatar image download timed out" : `could not read the avatar image: ${networkErrorDetail(error)}`);
+  }
+  return Buffer.concat(chunks, total);
+}
+
 async function downloadAvatarImage(rawUrl) {
   let url;
   try {
@@ -1300,30 +1373,14 @@ async function downloadAvatarImage(rawUrl) {
   try {
     let response;
     try {
-      response = await fetch(url, { signal: controller.signal, redirect: "follow" });
+      response = await avatarFetch(url, { signal: controller.signal, redirect: "follow" });
     } catch (error) {
-      throw new Error(controller.signal.aborted ? "the avatar image download timed out" : `could not download the avatar image: ${error?.message || error}`);
+      throw new Error(controller.signal.aborted ? "the avatar image download timed out" : `could not download the avatar image: ${networkErrorDetail(error)}`);
     }
     if (!response.ok) throw new Error(`the avatar image URL answered HTTP ${response.status}`);
     const length = Number(response.headers.get("content-length") || 0);
     if (length > MAX_AVATAR_BYTES) throw new Error("avatar images must be 10 MB or smaller");
-    const chunks = [];
-    let total = 0;
-    try {
-      for await (const chunk of response.body) {
-        const part = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        total += part.length;
-        if (total > MAX_AVATAR_BYTES) {
-          controller.abort();
-          throw new Error("avatar images must be 10 MB or smaller");
-        }
-        chunks.push(part);
-      }
-    } catch (error) {
-      if (error?.message === "avatar images must be 10 MB or smaller") throw error;
-      throw new Error(controller.signal.aborted ? "the avatar image download timed out" : `could not read the avatar image: ${error?.message || error}`);
-    }
-    const bytes = Buffer.concat(chunks, total);
+    const bytes = await readAvatarResponseBytes(response, controller);
     if (!bytes.length) throw new Error("the avatar image is empty");
     const format = sniffAvatarFormat(bytes);
     if (!format) throw new Error("the avatar URL did not return a real png, jpg, jpeg, webp or gif image");
@@ -1531,7 +1588,7 @@ Targets: {type:"persona", personaId?} wakes a Super Agent; {type:"session", sess
 
 - schedule: recurring or one-shot local time. Examples: {type:"schedule", cron:"0 9 * * 1-5"}; {type:"schedule", everyMinutes:120}; {type:"schedule", at:"2026-12-04T09:00:00+08:00"}. cron is five fields in local time. everyMinutes is for heartbeat/recurring inspection and must stay modest. missedPolicy is "skip" (default for recurring schedules: after sleep/restart, move to the next slot rather than bursting) or "fire-once" (default for one-shot reminders: fire once late within the supported grace window). skipIfBusy:true skips a run while the target is working or blocked instead of queueing a pile of wake-ups.
 - http: web pages, JSON APIs, RSS/Atom, prices, releases. Example: {type:"http", url, extract:"text"|"json"|"rss"|"regex", jsonPath?, pattern?, condition:"changed"|"new-items"|"contains"|"regex"|"lt"|"lte"|"gt"|"gte"|"eq", value?, intervalSeconds?:300, headers?, fireOnFirstMatch?}. Polling, extraction, diffing, and conditions are deterministic.
-- command: local mail, calendar, gh, logs, or any script. Example: {type:"command", command:"gh api notifications", mode:"on-change", intervalSeconds:300, cwd?}. Modes: on-change, on-non-empty, on-exit-nonzero. stdout is the watched output; stderr is captured for diagnostics and payloads. Set includeStderr:true to make stderr part of the watched output for CLIs that report there (for example ego-browser nodejs -e ...), or append 2>&1 to the command. Because commands run unattended, only full-access callers may create or change them.
+- command: local mail, calendar, gh, logs, or any script. Example: {type:"command", command:"gh api notifications", mode:"on-change", intervalSeconds:300, cwd?}. Modes: on-change, on-non-empty, on-exit-nonzero. stdout is the watched output; stderr is captured for diagnostics and payloads. Set includeStderr:true to make stderr part of the watched output for CLIs that report there (for example ego-browser nodejs -e ...), or append 2>&1 to the command. In on-change/on-non-empty a non-zero exit is a collection failure and never rebases the watch; set allowNonZero:true only for tools such as grep/diff whose non-zero exits are meaningful output. Because commands run unattended, only full-access callers may create or change them.
 - fs: folders/files. Example: {type:"fs", path:"/path/to/dir", recursive:true, glob:"**/*.log", extensions:["log"], attachFiles:true}.
 - webhook: services that can push. Example: {type:"webhook"}. Creation returns a URL and secret; secrets are never exposed in list views.
 - topic: explicit events published with event_emit or pipi emit. Example: {type:"topic", topic:"mail.*"}; a trailing .* matches a prefix.
@@ -1715,14 +1772,24 @@ async function startProcess(session) {
     await freshLoginShellPath();
     if (session.removed || (session.stopGeneration || 0) !== startGeneration) return false;
     const spec = launchArgs(session);
-    const env = { ...childEnv(), ...sidecarHandoffEnv(), PIPI_HOME: home, PIPI_SESSION_ID: session.id };
+    if (spec.missingError) {
+      failSession(session, spec.missingError);
+      return false;
+    }
+    const env = {
+      ...childEnv(),
+      ...(spec.sidecarHandoff === false ? {} : sidecarHandoffEnv()),
+      PIPI_HOME: home,
+      PIPI_SESSION_ID: session.id,
+    };
     delete env.PIPI_ORCHESTRATOR_URL;
     delete env.PIPI_ORCHESTRATOR_TOKEN;
     delete env.PIPI_RUNTIME_MODE;
     delete env.PIPI_IS_SUBAGENT;
+    Object.assign(env, spec.env);
     let child;
     try {
-      child = spawn(spec.command, spec.args, {
+      child = (spec.spawnBinary ? spawnBinary : spawn)(spec.command, spec.args, {
         cwd: spec.cwd,
         env,
         stdio: ["pipe", "pipe", "pipe"],
@@ -2096,14 +2163,15 @@ function warmPool(spec) {
 // A standby spawned in the same breath as an attach races the session it is
 // meant to serve: on a cold boot that is a second full agent process fighting
 // the first one's startup for CPU (and racing before `catalog-cache.json` lands).
-// `POOL_DELAY_MS` is the fallback timer; the UI sends `prewarm` as soon as the
-// active launch reaches ready so warm sessions refill immediately without racing.
+// `POOL_DELAY_MS` is the fallback timer; once a session is in real use the UI may
+// send `prewarm` as its launch settles so warm sessions refill without racing.
 const POOL_DELAY_MS = Number(process.env.PIPI_DAEMON_POOL_DELAY_MS) >= 0 ? Number(process.env.PIPI_DAEMON_POOL_DELAY_MS) : 4_000;
 let poolWarmTimer;
 let pendingPoolSpec;
 
 function warmPoolSoon(spec) {
   if (process.env.PIPI_DAEMON_POOL === "0") return;
+  if (!spec) return;
   pendingPoolSpec = spec;
   clearTimeout(poolWarmTimer);
   poolWarmTimer = setTimeout(() => {
@@ -2113,6 +2181,37 @@ function warmPoolSoon(spec) {
     if (next) warmPool(next);
   }, POOL_DELAY_MS);
   poolWarmTimer.unref?.();
+}
+
+/** Reconstructs the launch shape a fresh sibling of `session` would need, for an on-demand standby. */
+function warmPoolForSession(session) {
+  if (!session || session.removed || session.pooled) return;
+  warmPoolSoon({
+    cwd: session.cwd,
+    agentId: session.agentId,
+    agentName: session.agentName,
+    driver: session.driver,
+    runtimeMode: session.runtimeMode,
+    parentId: session.parentId,
+    worktree: session.worktree,
+    binaryPath: session.launch.binaryPath,
+    extraArgs: session.launch.extraArgs,
+    customAgent: session.launch.customAgent,
+    initialChoice: session.initialChoice,
+  });
+}
+
+/** True while a scratchpad still has no conversation or task identity of its own. */
+function isBlankDraftSession(session) {
+  if (!session || session.pooled) return false;
+  if (session.parentId || session.worktree || session.titleLocked) return false;
+  if ((session.initiator ?? session.upstreamInitiator) === "external") return false;
+  if (session.title && session.title !== "New session") return false;
+  if (session.status !== "idle" || session.unread) return false;
+  if (session.deliverQueue.length > 0) return false;
+  if (descendantsOf(session).length > 0) return false;
+  if (hasSavedConversation(session.file)) return false;
+  return true;
 }
 
 function isAttaching(sessionId) {
@@ -2128,15 +2227,9 @@ function isAttaching(sessionId) {
  * outlive its window: once detached, keeping it only leaks an empty row.
  */
 function isEmptyDraft(session) {
-  if (!session || session.pooled) return false;
+  if (!isBlankDraftSession(session)) return false;
   if (session.attached.size > 0 || isAttaching(session.id)) return false;
-  if (session.starting || session.waiters.length > 0 || session.deliverQueue.length > 0) return false;
-  if (session.parentId || session.worktree || session.titleLocked) return false;
-  if ((session.initiator ?? session.upstreamInitiator) === "external") return false;
-  if (session.title && session.title !== "New session") return false;
-  if (session.status !== "idle" || session.unread) return false;
-  if (descendantsOf(session).length > 0) return false;
-  if (hasSavedConversation(session.file)) return false;
+  if (session.starting || session.waiters.length > 0) return false;
   return true;
 }
 
@@ -2600,6 +2693,10 @@ function observeWrite(session, line) {
   } catch {
     return;
   }
+  const userPrompt =
+    (record.type === "prompt" || record.type === "steer" || record.type === "follow_up") &&
+    !String(record.id ?? "").startsWith(INTERNAL_PREFIX);
+  if (userPrompt || SWITCHES_CONVERSATION.has(record.type) || record.type === "clone") warmPoolForSession(session);
   // `lastActive` is the agent's own activity — a client polling `get_state` or
   // a daemon bookkeeping write must not pass for it. Only records coming out
   // of the process (observeRecord) move it.
@@ -3512,7 +3609,7 @@ const SESSION_TOOLS = [
         action: { type: "string", enum: ["list", "create", "update", "delete", "test", "events", "help"], description: "What to do." },
         trigger: { type: "string", description: "Trigger id or name (update/delete/test, or one trigger's events)." },
         name: { type: "string", description: "Short person-recognisable name." },
-        source: { type: "object", description: "What to watch; action help documents http, command, fs, webhook, topic, schedule and session sources. A schedule uses exactly one of everyMinutes, cron, or at; a command source may set includeStderr." },
+        source: { type: "object", description: "What to watch; action help documents http, command, fs, webhook, topic, schedule and session sources. A schedule uses exactly one of everyMinutes, cron, or at; a command source may set includeStderr and allowNonZero." },
         target: { type: "object", description: "Who wakes: persona, session, or spawn. Default: you." },
         prompt: { type: "string", description: "What the woken session should do; event details follow automatically." },
         filter: { type: "object", description: "Optional deterministic contains/regex/jsonEquals/path filter." },
@@ -5131,8 +5228,9 @@ async function controlOp(conn, msg) {
         markTurnOutputSeen(session);
       }
       respond(conn, id, "attached", { session: sessionInfo(session) });
-      // The session just opened is the best guess for the next fresh one: keep one like it up already.
-      warmPoolSoon(spec);
+      // A session with real content is the best guess for the next fresh one. An untouched
+      // blank draft stays cold until the person actually uses it or moves conversations.
+      if (!isBlankDraftSession(session)) warmPoolSoon(spec);
       if (session.liveReplayActive) {
         for (const line of session.liveReplay) send(conn, { type: "out", sessionId: session.id, line });
       }
@@ -6127,7 +6225,9 @@ async function loadRegistry() {
   await flushPersistQueue();
   const lines = [];
   for (const session of sessions.values()) {
-    lines.push(JSON.stringify({ type: "session", info: { ...persistedSessionInfo(session), token: session.token, editBlocked: session.editBlocked }, launch: session.launch }));
+    const persisted = persistedSessionInfo(session);
+    lines.push(JSON.stringify({ type: "session", info: { ...persisted, token: session.token, editBlocked: session.editBlocked }, launch: session.launch }));
+    sessionPushState(session).lastPersisted = snapshotSessionInfo(persisted);
     if (session.deliverQueue.length) {
       lines.push(JSON.stringify({ type: "queue", to: session.id, items: session.deliverQueue }));
     }
@@ -6144,8 +6244,9 @@ setInterval(() => {
   const isUnloadableIdle = (s) =>
     s.loaded &&
     !s.exitExpected &&
-    s.status !== "working" &&
-    s.status !== "blocked" &&
+    !s.starting &&
+    !s.stopping &&
+    s.status === "idle" &&
     !s.backgroundWatch &&
     s.attached.size === 0 &&
     s.deliverQueue.length === 0;

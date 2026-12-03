@@ -1,4 +1,4 @@
-import { cleanup, computed, createAnimatedValue, createMotion, effect, openUrl, reduceMotion, signal, Text, untracked, View } from "nsh";
+import { cleanup, computed, createAnimatedValue, createMotion, effect, lifecycle, openUrl, reduceMotion, signal, Text, untracked, View } from "nsh";
 import { TextView } from "nsh/base";
 import { tr, tf } from "../lib/i18n";
 import { mendStreamingMarkdown } from "../lib/mend";
@@ -118,6 +118,7 @@ export function UpdateCard() {
   const TAIL_LO = BLOB_W - PIP_W;
   const TAIL_HI = TRACK_W - PIP_W;
   const blobFillX = blob.mul(TRACK_W - BLOB_W);
+  const motionActive = () => appUpdateVisible() && lifecycle() === "active";
 
   const stopBlob = () => {
     if (!blobRunning) return;
@@ -125,11 +126,29 @@ export function UpdateCard() {
     void blob.stop();
     void pipPos.stop();
   };
+  const clearBumpTimer = () => {
+    if (bumpTimer === undefined) return;
+    clearTimeout(bumpTimer);
+    bumpTimer = undefined;
+    bumpFired = false;
+  };
+  const stopTrackMotion = () => {
+    stopBlob();
+    clearBumpTimer();
+    void fill.stop();
+    void pipPos.stop();
+    void bump.stop();
+  };
 
   effect(() => {
     const s = appUpdate();
     const reduced = reduceMotion();
+    const active = motionActive();
     untracked(() => {
+      if (!active) {
+        stopTrackMotion();
+        return;
+      }
       if (s.phase !== "downloading") {
         stopBlob();
         if (s.phase === "available") {
@@ -151,10 +170,14 @@ export function UpdateCard() {
         // The block wakes on the frame Pip's head reaches it (~310ms into the
         // 620ms happy jump); under reduceMotion it is simply awake already.
         if (s.phase === "ready") {
-          if (reduced) woke.set(true);
-          else if (!bumpFired) {
+          if (reduced) {
+            clearBumpTimer();
+            void bump.stop();
+            woke.set(true);
+          } else if (!bumpFired) {
             bumpFired = true;
             bumpTimer = setTimeout(() => {
+              bumpTimer = undefined;
               woke.set(true);
               void bump.play({
                 keyframes: { translateY: [0, -8, 1.5, 0], scale: [1, 1.08, 0.96, 1] },
@@ -164,6 +187,7 @@ export function UpdateCard() {
             }, BONK_MS);
           }
         } else {
+          clearBumpTimer();
           bumpFired = false;
           woke.set(false);
         }
@@ -180,24 +204,20 @@ export function UpdateCard() {
           void fill.spring(frac, SPRING.gentle);
           void pipPos.spring(x, SPRING.gentle);
         }
+      } else if (reduced) {
+        stopBlob();
+        blob.set(0.5);
+        pipPos.set((TAIL_LO + TAIL_HI) / 2);
       } else if (!blobRunning) {
-        if (reduced) {
-          blob.set(0.5);
-          pipPos.set((TAIL_LO + TAIL_HI) / 2);
-        } else {
-          blobRunning = true;
-          // Two breaths a drift: the wait here keeps the working labels' tempo.
-          void blob.keyframes([0, 1, 0], { duration: BREATH_MS * 2, easing: "easeInOut", iterations: "infinite" });
-          void pipPos.keyframes([TAIL_LO, TAIL_HI, TAIL_LO], { duration: BREATH_MS * 2, easing: "easeInOut", iterations: "infinite" });
-        }
+        blobRunning = true;
+        // Two breaths a drift: the wait here keeps the working labels' tempo.
+        void blob.keyframes([0, 1, 0], { duration: BREATH_MS * 2, easing: "easeInOut", iterations: "infinite" });
+        void pipPos.keyframes([TAIL_LO, TAIL_HI, TAIL_LO], { duration: BREATH_MS * 2, easing: "easeInOut", iterations: "infinite" });
       }
     });
   });
   cleanup(() => {
-    stopBlob();
-    void fill.stop();
-    void pipPos.stop();
-    if (bumpTimer !== undefined) clearTimeout(bumpTimer);
+    stopTrackMotion();
   });
 
   const phase = () => appUpdate().phase;
@@ -333,7 +353,7 @@ export function UpdateCard() {
               class="pointer-events-none absolute"
               style={{ bottom: TRACK_H - 1, transform: [{ translateX: pipPos }] }}
             >
-              <Pip size={PIP_W} mood={mood()} />
+              <Pip size={PIP_W} mood={mood()} still={!motionActive()} />
             </View>
             <View class="absolute" style={{ right: SEAT_INSET, bottom: BLOCK_BOTTOM }}>
               <View style={[{ transformOrigin: "center bottom" }, bump.style]}>

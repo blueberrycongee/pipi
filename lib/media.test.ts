@@ -18,6 +18,8 @@ import {
   formatMediaDuration,
   isPresentFilesTool,
   isRichPasteFile,
+  mediaImageSrc,
+  mediaItemFromProtocolBlock,
   normalizeMcpToolName,
   resolveMediaTarget,
   splitFileMessage,
@@ -63,6 +65,7 @@ test("resolves relative, tilde, file://, data:, and https:// media targets safel
 
   const dataUrl = resolveMediaTarget("data:image/png;base64,iVBORw0KGgo=");
   expect(dataUrl).toMatchObject({ kind: "image", mimeType: "image/png", data: "iVBORw0KGgo=" });
+  expect(dataUrl?.src).toBeUndefined();
 
   const remote = resolveMediaTarget("https://example.com/assets/demo.mp4?token=1");
   expect(remote).toMatchObject({ kind: "video", remoteUrl: "https://example.com/assets/demo.mp4?token=1", title: "demo.mp4" });
@@ -183,7 +186,11 @@ test("extracts presented files and tool-returned images/resources", () => {
     "/repo",
   );
   expect(toolItems.map((i) => i.kind)).toEqual(["image", "video"]);
+  expect(toolItems[0].data).toBe("AAAA");
+  expect(toolItems[0].src).toBeUndefined();
+  expect(mediaImageSrc(toolItems[0])).toBe("data:image/png;base64,AAAA");
   expect(toolItems[1].path).toBe("/tmp/trace.mp4");
+  expect(toolItems[1].data).toBeUndefined();
 });
 
 test("recognizes present_files and pipi MCP tool names across all harness formats without false positives", () => {
@@ -360,5 +367,32 @@ test("collectTranscriptImages gathers stream images in chronological order and d
     isMissingPath: (p) => p === "/repo/missing.png",
   });
   expect(stream.map((i) => i.title)).toEqual(["Image", "att.png", "Summary", "Light", "Dark"]);
+  expect(stream[0].data).toBe("iVBORw0KGgo=");
+  expect(stream[0].src).toBeUndefined();
+  expect(mediaImageSrc(stream[0])).toBe("data:image/png;base64,iVBORw0KGgo=");
+  for (const local of stream.slice(1)) {
+    expect(local.path).toBeDefined();
+    expect(local.data).toBeUndefined();
+  }
   expect(findMediaImageIndex(stream, { id: "any", kind: "image", title: "Dark", path: "/repo/dark.png" })).toBe(4);
+});
+test("protocol inline media keeps one base64 payload and concatenates its display URI lazily", () => {
+  const image = mediaItemFromProtocolBlock({ type: "image", data: "QUJD", mimeType: "image/png" }, "m1", "/repo");
+  expect(image).toMatchObject({ kind: "image", data: "QUJD", mimeType: "image/png" });
+  expect(image?.src).toBeUndefined();
+  expect(mediaImageSrc(image!)).toBe("data:image/png;base64,QUJD");
+  expect(mediaImageSrc(image!)).toBe(mediaImageSrc(image!));
+
+  const audio = mediaItemFromProtocolBlock({ type: "audio", data: "QUJD", mimeType: "audio/mpeg" }, "m2", "/repo");
+  expect(audio?.data).toBe("QUJD");
+  expect(audio?.src).toBeUndefined();
+
+  const resource = mediaItemFromProtocolBlock(
+    { type: "resource", uri: "file:///repo/shot.png", data: "QUJD", mimeType: "image/png" },
+    "m3",
+    "/repo",
+  );
+  expect(resource?.path).toBe("/repo/shot.png");
+  expect(resource?.data).toBeUndefined();
+  expect(resource?.src).toBe("/repo/shot.png");
 });

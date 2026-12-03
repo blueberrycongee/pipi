@@ -47,8 +47,10 @@ import {
   pendingDialog,
   personaAvatar,
   personaCoatForDaemonSession,
+  personaCoatOf,
   personaDisplayName,
   personaOwnerOfSession,
+  personalAgents,
   pipMood,
   placeLabel,
   restartPi,
@@ -105,7 +107,7 @@ import { PersonaQuestionBubble } from "./PersonaQuestion";
 import { defaultPersonaEngineAdapter, PersonaRunPanel } from "./PersonaEnginePanel";
 import { pipLiveStatus, PipWorkingFooter, type PipPresenceScope } from "./PipPresence";
 import { PipThrowLayer } from "./PipThrowLayer";
-import { pipBubbleRows, proseRows } from "./Prose";
+import { cachedProseRows, pipBubbleRows, proseRows } from "./Prose";
 import {
   type ChatRow,
   enterConversation,
@@ -490,7 +492,7 @@ function PersonaStarters() {
             setDraft(prompt);
             void send();
           }}
-          class={`${uiHeight(26)} items-center rounded-full border-[0.5px] border-hairline bg-card/72 px-3 ${PRESS} ${FOCUS_RING} hover:bg-card active:bg-card`}
+          class={`${uiHeight(26)} flex-row items-center justify-center rounded-full border-[0.5px] border-hairline bg-card/72 px-3 ${PRESS} ${FOCUS_RING} hover:bg-card active:bg-card`}
         >
           <Text class={`${uiType("xs")} text-muted-foreground`}>{prompt}</Text>
         </BaseButton>
@@ -648,9 +650,12 @@ function Waking(props: { around?: boolean }) {
 /** How long (ms) the conversation being left takes to dim, and its successor to settle in. */
 const LEAVE_MS = 120;
 const ARRIVE_MS = 130;
-/** Keep-Alive surface pool capacities: coding conversations are LRU-bounded; personal agents stay warm. */
-const KEEP_ALIVE_CODING_LIMIT = 3;
-const KEEP_ALIVE_PERSONA_LIMIT = 4;
+/** Keep-Alive surface pool capacities: two hot conversations per kind bound native-list and parsed-prose residency. */
+const KEEP_ALIVE_CODING_LIMIT = 2;
+const KEEP_ALIVE_PERSONA_LIMIT = 2;
+/** A hidden surface's heavy rows/caches are released after this long; only its lightweight scroll anchor stays. */
+const HIDDEN_SURFACE_EVICT_MS = 60_000;
+const SURFACE_SCROLL_ANCHOR_LIMIT = 32;
 /** Cold-switch off-stage settle ceiling (ms) before revealing with the unified fade-in. */
 const COLD_SETTLE_MAX_MS = 80;
 /** Far enough outside the window that a parked surface is ignored by every geometry fast path. */
@@ -816,6 +821,18 @@ export interface ChatSurfaceParking {
 /** Logical surface geometry: hidden native views are intentionally outside the test engine's visible tree. */
 export const chatSurfaceParking = new Map<number, ChatSurfaceParking>();
 
+interface SurfaceScrollAnchor {
+  scrollMode: ScrollMode;
+  distanceFromEnd: number;
+  lastY: number | undefined;
+  lastDistance: number;
+  lastMax: number;
+  topRow: number;
+  bottomRow: number;
+  viewSpan: number;
+  lastFootEnd: number;
+}
+
 interface KeepAliveSurface {
   key: number;
   persona: boolean;
@@ -841,6 +858,8 @@ interface KeepAliveSurface {
   settleFrame?: number;
   settleFrame2?: number;
   settleTimer?: ReturnType<typeof setTimeout>;
+  slimTimer?: ReturnType<typeof setTimeout>;
+  restoreScroll: boolean;
 }
 
 /** The main pane: the conversation, or what stands in for it, over the composer. */
@@ -850,6 +869,7 @@ export function Chat() {
   const displayProjectors = new Map<number, DisplayProjector>();
   const surfaceLru: number[] = [];
   const surfaceKeys = signal<number[]>([]);
+  const surfaceAnchors = new Map<number, SurfaceScrollAnchor>();
   let activeSurfaceKey = -1;
   /** What the pane is presenting right now; a cold target may already be mounted underneath it. */
   const presentedSurfaceKey = signal(-1);
@@ -1068,11 +1088,11 @@ export function Chat() {
         continue;
       }
       if (isPersonaSession()) {
-        rows.push(...proseRows(row));
+        rows.push(...cachedProseRows(row));
         continue;
       }
       if (row.final) {
-        rows.push(...proseRows(row));
+        rows.push(...cachedProseRows(row));
         while (idx + 1 < stabilized.length) {
           const next = stabilized[idx + 1];
           if (next.kind !== "media") break;
@@ -1081,9 +1101,9 @@ export function Chat() {
         }
         rows.push(replyActions(row));
       } else if (row.id === lastRowId) {
-        rows.push(...proseRows(row), heldActions(row));
+        rows.push(...cachedProseRows(row), heldActions(row));
       } else {
-        rows.push(...proseRows(row));
+        rows.push(...cachedProseRows(row));
       }
     }
     const visibleRows = rows;
@@ -1880,9 +1900,11 @@ export function Chat() {
     cancelAnimationFrame(surface.settleFrame);
     cancelAnimationFrame(surface.settleFrame2);
     if (surface.settleTimer !== undefined) clearTimeout(surface.settleTimer);
+    if (surface.slimTimer !== undefined) clearTimeout(surface.slimTimer);
     surface.settleFrame = undefined;
     surface.settleFrame2 = undefined;
     surface.settleTimer = undefined;
+    surface.slimTimer = undefined;
     void surface.opacity.stop();
     unregisterThrowScrollValue(surface.scrollFeed);
   };
@@ -1930,14 +1952,19 @@ export function Chat() {
         }
         void Promise.all([targetList.measure(), surface.ending?.measure()]).then(([frame, end]) => {
           if (surface.settleDone) return;
-          if (frame && end && frame.bounds.size.height > 0 && surface.key === activeSurfaceKey && untracked(bottomFollowing)) {
-            const pad = untracked(foot).end;
-            const gap = end.pagePosition.y + end.bounds.size.height + pad - (frame.pagePosition.y + frame.bounds.size.height);
-            if (gap > 1) {
-              if (lastY !== undefined) targetList.scrollTo({ y: Math.max(0, lastY + gap), animated: false });
-              else targetList.scrollToEnd({ animated: false });
+          if (frame && end && frame.bounds.size.height > 0 && surface.key === activeSurfaceKey) {
+            if (untracked(bottomFollowing)) {
+              const pad = untracked(foot).end;
+              const gap = end.pagePosition.y + end.bounds.size.height + pad - (frame.pagePosition.y + frame.bounds.size.height);
+              if (gap > 1) {
+                if (lastY !== undefined) targetList.scrollTo({ y: Math.max(0, lastY + gap), animated: false });
+                else targetList.scrollToEnd({ animated: false });
+              }
+            } else if (surface.restoreScroll && surface.lastY !== undefined) {
+              targetList.scrollTo({ y: Math.max(0, surface.lastY), animated: false });
             }
           }
+          surface.restoreScroll = false;
           revealColdSurface(surface);
         });
       });
@@ -1956,7 +1983,56 @@ export function Chat() {
     prev.bottomRow = untracked(bottomRow);
     prev.viewSpan = viewSpan;
     prev.lastFootEnd = untracked(foot).end;
+    rememberSurfaceAnchor(prev);
+    scheduleSurfaceSlim(prev);
     unregisterThrowScrollValue(prev.scrollFeed);
+  };
+
+  const rememberSurfaceAnchor = (surface: KeepAliveSurface) => {
+    surfaceAnchors.delete(surface.key);
+    surfaceAnchors.set(surface.key, {
+      scrollMode: surface.scrollMode(),
+      distanceFromEnd: surface.distanceFromEnd,
+      lastY: surface.lastY,
+      lastDistance: surface.lastDistance,
+      lastMax: surface.lastMax,
+      topRow: surface.topRow,
+      bottomRow: surface.bottomRow,
+      viewSpan: surface.viewSpan,
+      lastFootEnd: surface.lastFootEnd,
+    });
+    while (surfaceAnchors.size > SURFACE_SCROLL_ANCHOR_LIMIT) {
+      const oldest = surfaceAnchors.keys().next().value;
+      if (oldest === undefined) break;
+      surfaceAnchors.delete(oldest);
+    }
+  };
+
+  /** Drops the native list, projected rows and parsed-prose bucket of a pooled surface; its scroll anchor is the only residue. */
+  const dropSurface = (key: number): boolean => {
+    const surface = surfaceMap.get(key);
+    if (!surface) return false;
+    rememberSurfaceAnchor(surface);
+    surfaceMap.delete(key);
+    displayProjectors.delete(key);
+    disposeSurface(surface);
+    evictConversation(key);
+    return true;
+  };
+
+  const scheduleSurfaceSlim = (surface: KeepAliveSurface) => {
+    if (surface.slimTimer !== undefined) clearTimeout(surface.slimTimer);
+    surface.slimTimer = setTimeout(() => {
+      surface.slimTimer = undefined;
+      const key = surface.key;
+      if (surfaceMap.get(key) !== surface || key === activeSurfaceKey) return;
+      if (dropSurface(key)) surfaceKeys.update((prev) => prev.filter((held) => held !== key));
+    }, HIDDEN_SURFACE_EVICT_MS);
+  };
+
+  const cancelSurfaceSlim = (surface: KeepAliveSurface) => {
+    if (surface.slimTimer !== undefined) clearTimeout(surface.slimTimer);
+    surface.slimTimer = undefined;
   };
 
   const touchSurfaceLru = (key: number) => {
@@ -1979,11 +2055,7 @@ export function Chat() {
           continue;
         }
         surfaceLru.splice(i, 1);
-        surfaceMap.delete(candidateKey);
-        displayProjectors.delete(candidateKey);
-        disposeSurface(candidate);
-        evictConversation(candidateKey);
-        evicted.push(candidateKey);
+        if (dropSurface(candidateKey)) evicted.push(candidateKey);
         count--;
       }
     };
@@ -1995,6 +2067,7 @@ export function Chat() {
   cleanup(() => {
     for (const surface of surfaceMap.values()) disposeSurface(surface);
     surfaceMap.clear();
+    surfaceAnchors.clear();
     displayProjectors.clear();
     surfaceLru.length = 0;
   });
@@ -2045,19 +2118,37 @@ export function Chat() {
     const daemonId = daemon?.id;
     const owner = personaOwnerOfSession(daemon);
     const personaId = owner?.personaId ?? (persona ? untracked(activePersonaId) ?? "default" : undefined);
-    const personaName = owner?.title ?? daemon?.title ?? (persona ? untracked(personaDisplayName) : "Pip");
-    const avatar = owner?.avatar ?? (persona ? untracked(personaAvatar) : undefined);
-    const coat = personaCoatForDaemonSession(daemon) ?? (persona ? untracked(activePersonaCoat) : undefined);
+    const fallbackName = owner?.title ?? daemon?.title ?? (persona ? untracked(personaDisplayName) : "Pip");
+    const fallbackAvatar = owner?.avatar ?? (persona ? untracked(personaAvatar) : undefined);
+    const fallbackCoat = personaCoatForDaemonSession(daemon) ?? (persona ? untracked(activePersonaCoat) : undefined);
     const dormantStatus = untracked(pipLiveStatus);
     const visible = () => presentedSurfaceKey() === key;
+    const liveSession = () => daemonSessionOfId(daemonId);
+    const liveOwner = () => {
+      const driven = personaOwnerOfSession(liveSession());
+      if (driven) return driven;
+      if (!persona || personaId === undefined) return undefined;
+      return personalAgents().find((item) => (item.personaId ?? "default") === personaId);
+    };
     return {
       personaId: () => personaId,
       daemonId: () => daemonId,
       isPersona: () => persona,
-      personaName: () => personaName,
+      personaName: () => liveOwner()?.title ?? liveSession()?.title ?? fallbackName,
       status: () => (visible() ? pipLiveStatus() : dormantStatus),
-      avatar: () => avatar,
-      coat: () => coat,
+      avatar: () => {
+        const ownerNow = liveOwner();
+        if (ownerNow) return ownerNow.avatar;
+        const sessionNow = liveSession();
+        if (sessionNow?.persona) return sessionNow.avatar;
+        return fallbackAvatar;
+      },
+      coat: () => {
+        const resolved = personaCoatForDaemonSession(liveSession());
+        if (resolved) return resolved;
+        const ownerNow = liveOwner();
+        return ownerNow ? personaCoatOf(ownerNow) : fallbackCoat;
+      },
       mood: () => (visible() ? pipMood() : "idle"),
       active: () => {
         const session = daemonSessionOfId(daemonId);
@@ -2123,6 +2214,7 @@ export function Chat() {
       const persona = isPersonaSession();
       const existing = surfaceMap.get(key);
       if (existing && existing.persona === persona) {
+        cancelSurfaceSlim(existing);
         touchSurfaceLru(key);
         activeSurfaceKey = key;
         list = existing.list;
@@ -2171,15 +2263,14 @@ export function Chat() {
       }
 
       if (existing) {
-        surfaceMap.delete(key);
-        displayProjectors.delete(key);
         const lruIdx = surfaceLru.indexOf(key);
         if (lruIdx >= 0) surfaceLru.splice(lruIdx, 1);
-        disposeSurface(existing);
-        evictConversation(key);
+        dropSurface(key);
       }
 
       const reduced = reduceMotion();
+      const anchor = surfaceAnchors.get(key);
+      const anchorScrollMode = anchor?.scrollMode ?? "tail";
       // The first live bubble from an empty Welcome can land immediately; histories and switched sessions
       // mount beneath the held surface until their native list has measured and anchored at the end.
       const instantMount = reduced || (!isSwitching() && transcriptRows().length <= 1);
@@ -2193,16 +2284,17 @@ export function Chat() {
         frozenRows: shownKey === key ? shown : [],
         lockedWidth: paneWidth,
         lockedHeight: paneHeight,
-        lastFootEnd: foot().end,
-        scrollMode: signal("tail"),
-        distanceFromEnd: 0,
-        lastY: undefined,
-        lastDistance: 0,
-        lastMax: 0,
-        topRow: -1,
-        bottomRow: -1,
-        viewSpan: -1,
+        lastFootEnd: anchor?.lastFootEnd ?? foot().end,
+        scrollMode: signal(anchorScrollMode),
+        distanceFromEnd: anchor?.distanceFromEnd ?? 0,
+        lastY: anchor?.lastY,
+        lastDistance: anchor?.lastDistance ?? 0,
+        lastMax: anchor?.lastMax ?? 0,
+        topRow: anchor?.topRow ?? -1,
+        bottomRow: anchor?.bottomRow ?? -1,
+        viewSpan: anchor?.viewSpan ?? -1,
         presence: makeSurfacePresence(key, persona),
+        restoreScroll: Boolean(anchor && (anchor.scrollMode === "free" || anchor.scrollMode === "horizon-held") && anchor.lastY !== undefined),
       };
       surfaceMap.set(key, fresh);
       touchSurfaceLru(key);
@@ -2213,15 +2305,15 @@ export function Chat() {
       listKey = key;
       listReady = false;
       registerThrowScrollValue(fresh.scrollFeed);
-      scrollMode.set("tail");
-      fresh.scrollMode.set("tail");
-      distanceFromEnd.set(0);
-      lastY = undefined;
-      lastDistance = 0;
-      lastMax = 0;
-      topRow.set(-1);
-      bottomRow.set(-1);
-      viewSpan = -1;
+      scrollMode.set(anchorScrollMode);
+      fresh.scrollMode.set(anchorScrollMode);
+      distanceFromEnd.set(anchor?.distanceFromEnd ?? 0);
+      lastY = anchor?.lastY;
+      lastDistance = anchor?.lastDistance ?? 0;
+      lastMax = anchor?.lastMax ?? 0;
+      topRow.set(anchor?.topRow ?? -1);
+      bottomRow.set(anchor?.bottomRow ?? -1);
+      viewSpan = anchor?.viewSpan ?? -1;
       surfaceKeys.update((prev) => {
         const kept = evicted.length ? prev.filter((k) => !evicted.includes(k)) : prev;
         return kept.includes(key) ? kept : [...kept, key];

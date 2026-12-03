@@ -75,6 +75,14 @@ import { currentSmsBubbleInnerWidth, launchSmsThrow } from "../ui/pip-throw";
 import { clearCollapsedPersonaBirth, markPersonaBirthRowsSeen, reservePersonaBirth } from "../ui/persona-birth";
 import { backend, NoPickerError } from "./backend";
 import { clearPipReply, loadPipInteractions, pipReplyTarget, replyWirePart } from "./pip-interactions";
+import {
+  estimateRowsFootprint,
+  selectVisitedEvictions,
+  VISITED_TRANSCRIPT_BYTES_BUDGET,
+  VISITED_TRANSCRIPT_LIMIT,
+  VISITED_TRANSCRIPT_OVERHEAD_BYTES,
+  type VisitedCacheEntry,
+} from "./visited-cache";
 import { resetEditors, warmEditors } from "./editors";
 import { startAppUpdateChecks, stopAppUpdateChecks } from "./update";
 import { loadAutomations, receiveTriggers } from "./triggers";
@@ -298,6 +306,20 @@ const pendingHandoff = signal<{ fromAgent: string; toAgent: string; context: str
 const gitInfo = signal<{ isGitRepo: boolean; root?: string; branch?: string; dirty?: boolean; worktrees?: WorktreeInfo[] }>({ isGitRepo: false });
 /** Every session the daemon has told the app about, pushed whole on each registry change. */
 const daemonSessionList = signal<DaemonSession[]>([]);
+/** Incrementally maintained id → row index mirror of `daemonSessionList`: control-plane upserts never scan it. */
+const daemonSessionPositions = new Map<string, number>();
+function setDaemonSessionList(next: DaemonSession[]) {
+  daemonSessionPositions.clear();
+  next.forEach((session, index) => daemonSessionPositions.set(session.id, index));
+  daemonSessionList.set(next);
+}
+function daemonSessionPosition(list: readonly DaemonSession[], id: string): number {
+  const indexed = daemonSessionPositions.get(id);
+  if (indexed !== undefined && list[indexed]?.id === id) return indexed;
+  const found = list.findIndex((session) => session.id === id);
+  if (found >= 0) daemonSessionPositions.set(id, found);
+  return found;
+}
 /** The daemon session the open conversation is attached to. */
 const openDaemonId = signal<string | undefined>(undefined);
 /** Sessions the user just asked to stop, before the daemon's own `stopping` push lands. */
@@ -1523,14 +1545,129 @@ const dirtyVisitedFiles = new Set<string>();
 const dirtyVisitedDaemons = new Set<string>();
 /** One-shot snapshot handoff from `openSessionFile` agent detection to `headFor` to avoid reading disk twice. */
 const prefetchedSnapshots = new Map<string, SessionSnapshot>();
-const VISITED_LIMIT = 32;
-function pruneVisitedMap(map: Map<string, Transcript>, isPersonaKey: (key: string) => boolean) {
-  if (map.size <= VISITED_LIMIT) return;
-  for (const key of map.keys()) {
-    if (map.size <= VISITED_LIMIT) break;
-    if (isPersonaKey(key)) continue;
-    map.delete(key);
+
+interface VisitedMeta {
+  bytes: number;
+  ordinal: number;
+  personaId?: string;
+}
+
+let visitedMeta = new WeakMap<Transcript, VisitedMeta>();
+let visitedOrdinal = 0;
+/** Lightweight conversation-key continuity after the heavy transcript itself is evicted (keyed by session file). */
+const rememberedConversationKeys = new Map<string, { key: number; persona: boolean }>();
+const REMEMBERED_CONVERSATION_KEYS_LIMIT = 256;
+
+function conversationKeySlots(file: string | undefined, daemonId: string | undefined): string[] {
+  const slots: string[] = [];
+  if (file) slots.push(`file:${file}`);
+  if (daemonId) slots.push(`daemon:${daemonId}`);
+  return slots;
+}
+
+function rememberConversationKey(file: string | undefined, daemonId: string | undefined, held: Transcript) {
+  const slots = conversationKeySlots(file, daemonId);
+  if (!slots.length) return;
+  const key = keyOf(held);
+  const persona = personaOf.get(held) ?? false;
+  for (const slot of slots) {
+    rememberedConversationKeys.delete(slot);
+    rememberedConversationKeys.set(slot, { key, persona });
   }
+  while (rememberedConversationKeys.size > REMEMBERED_CONVERSATION_KEYS_LIMIT) {
+    const oldest = rememberedConversationKeys.keys().next().value;
+    if (oldest === undefined) break;
+    rememberedConversationKeys.delete(oldest);
+  }
+}
+
+function adoptRememberedConversationKey(held: Transcript, file: string | undefined, daemonId: string | undefined) {
+  if (conversationOf.get(held) !== undefined) return;
+  const targetPersona = personaOf.get(held);
+  for (const slot of conversationKeySlots(file, daemonId)) {
+    const remembered = rememberedConversationKeys.get(slot);
+    if (remembered !== undefined && remembered.persona === targetPersona) {
+      conversationOf.set(held, remembered.key);
+      return;
+    }
+  }
+}
+
+function personaIdForVisited(file: string | undefined, daemonId: string | undefined): string | undefined {
+  const held = (daemonId ? daemonSessionOfId(daemonId) : undefined) ?? (file ? daemonSessionByFile(file) : undefined);
+  return held?.persona ? (held.personaId ?? "default") : undefined;
+}
+
+function trackVisitedTranscript(held: Transcript, file: string | undefined, daemonId: string | undefined) {
+  const before = visitedMeta.get(held);
+  const personaId = personaIdForVisited(file, daemonId);
+  visitedMeta.set(held, {
+    bytes: before?.bytes ?? VISITED_TRANSCRIPT_OVERHEAD_BYTES + estimateRowsFootprint(held.rows()),
+    ordinal: ++visitedOrdinal,
+    ...(personaId ? { personaId } : {}),
+  });
+}
+
+type VisitedEntry = VisitedCacheEntry<Transcript> & { store: Map<string, Transcript>; daemonKey: boolean; personaId?: string };
+
+function visitedEntries(): VisitedEntry[] {
+  const entries: VisitedEntry[] = [];
+  const seen = new Set<Transcript>();
+  const collect = (store: Map<string, Transcript>, daemonKey: boolean) => {
+    for (const [key, held] of store) {
+      if (seen.has(held)) continue;
+      seen.add(held);
+      const meta = visitedMeta.get(held) ?? { bytes: VISITED_TRANSCRIPT_OVERHEAD_BYTES + estimateRowsFootprint(held.rows()), ordinal: 0 };
+      entries.push({ store, key, value: held, bytes: meta.bytes, ordinal: meta.ordinal, daemonKey, ...(meta.personaId ? { personaId: meta.personaId } : {}) });
+    }
+  };
+  collect(visited, false);
+  collect(visitedByDaemon, true);
+  const pinned = new Set(pinnedPersonalAgentIds());
+  const active = activePersonaId();
+  for (const entry of entries) {
+    entry.retain = entry.personaId && (entry.personaId === active || pinned.has(entry.personaId)) ? 1 : 0;
+  }
+  return entries;
+}
+
+function pruneVisited() {
+  for (const eviction of selectVisitedEvictions(visitedEntries())) {
+    const entry = eviction as VisitedEntry;
+    entry.store.delete(entry.key);
+    if (entry.daemonKey) dirtyVisitedDaemons.delete(entry.key);
+    else dirtyVisitedFiles.delete(entry.key);
+  }
+}
+
+/** A memory-budget snapshot of the parked transcript cache (tests and diagnostics). */
+export function visitedTranscriptCacheStats() {
+  const entries = visitedEntries();
+  return {
+    count: entries.length,
+    bytes: entries.reduce((total, entry) => total + entry.bytes, 0),
+    limit: VISITED_TRANSCRIPT_LIMIT,
+    byteBudget: VISITED_TRANSCRIPT_BYTES_BUDGET,
+    byFile: visited.size,
+    byDaemon: visitedByDaemon.size,
+  };
+}
+
+function cacheVisitedTranscript(file: string | undefined, daemonId: string | undefined, held: Transcript) {
+  rememberConversationKey(file, daemonId, held);
+  if (file) {
+    visited.delete(file);
+    trackVisitedTranscript(held, file, daemonId);
+    visited.set(file, held);
+    if (daemonId) visitedByDaemon.delete(daemonId);
+  } else if (daemonId) {
+    visitedByDaemon.delete(daemonId);
+    trackVisitedTranscript(held, undefined, daemonId);
+    visitedByDaemon.set(daemonId, held);
+  } else {
+    return;
+  }
+  pruneVisited();
 }
 /** The conversation shown from `visited`, until the agent's own history confirms or replaces it. */
 let ahead: { transcript: Transcript; file?: string; daemonId?: string } | undefined;
@@ -1784,16 +1921,7 @@ function stashTranscript() {
   shownVersion = -1;
   visibleSurfaceDaemonId.set(previous.rows().length ? did : undefined);
   if (bashRunning() || !previous.rows().length) return;
-  if (file) {
-    visited.delete(file);
-    visited.set(file, previous);
-    pruneVisitedMap(visited, (k) => Boolean(daemonSessionByFile(k)?.persona));
-    if (did) visitedByDaemon.delete(did);
-  } else if (did) {
-    visitedByDaemon.delete(did);
-    visitedByDaemon.set(did, previous);
-    pruneVisitedMap(visitedByDaemon, (k) => Boolean(daemonSessionOfId(k)?.persona));
-  }
+  cacheVisitedTranscript(file, did, previous);
 }
 
 /**
@@ -1882,6 +2010,7 @@ function landHistory(messages: AgentMessage[]) {
     const targetPersona = held ? Boolean(held.persona) : isPersonaSession();
     const fresh = new Transcript(() => activeLanguage(), { persona: () => (held ? Boolean(held.persona) : targetPersona) });
     personaOf.set(fresh, targetPersona);
+    adoptRememberedConversationKey(fresh, file, did);
     // A session the daemon kept working is still on its last turn: nothing in it has stopped.
     fresh.load(messages, working);
     restoreBurstMemories(fresh, file, did);
@@ -1981,6 +2110,7 @@ function landSnapshot(file: string | undefined, daemonId: string | undefined, sn
     const targetPersona = Boolean(held?.persona);
     const fresh = new Transcript(() => activeLanguage(), { persona: () => targetPersona });
     personaOf.set(fresh, targetPersona);
+    adoptRememberedConversationKey(fresh, file, daemonId);
     const working = held?.status === "working" || held?.status === "blocked";
     fresh.load(snap.messages, working);
     restoreBurstMemories(fresh, file, daemonId);
@@ -2089,7 +2219,8 @@ export function sessionDisplayTitle(session: SessionSummary, fallback = tr("New 
 }
 
 function removeDaemonSessionLocal(sessionId: string) {
-  daemonSessionList.update((list) => (list.some((s) => s.id === sessionId) ? list.filter((s) => s.id !== sessionId) : list));
+  const list = untracked(daemonSessionList);
+  if (daemonSessionPosition(list, sessionId) >= 0) setDaemonSessionList(list.filter((s) => s.id !== sessionId));
   visitedByDaemon.delete(sessionId);
   recoveredZombieIds.delete(sessionId);
   clearLocalStopping(sessionId);
@@ -2140,7 +2271,9 @@ export function upsertDaemonSession(session: DaemonSession) {
   if (session.stopping) markLocalStopping(session.id);
   else clearLocalStopping(session.id);
   if (session.file || (session.title && session.title !== "New session")) recoveredZombieIds.delete(session.id);
-  const prev = daemonSessionList().find((known) => known.id === session.id);
+  const list = daemonSessionList();
+  const at = daemonSessionPosition(list, session.id);
+  const prev = at >= 0 ? list[at] : undefined;
   const unchanged = prev !== undefined && sameDaemonSession(prev, session);
   if (unchanged && prev) session = prev;
   if (session.persona === true && session.agentId && !storedPersonaChoice(session.personaId ?? "default")) {
@@ -2152,13 +2285,13 @@ export function upsertDaemonSession(session: DaemonSession) {
   }
   if (!prev && session.persona === true && daemonHydrated && session.createdBy) reservePersonaBirth(session);
   if (!unchanged) {
-    daemonSessionList.update((list) => {
-      const at = list.findIndex((known) => known.id === session.id);
-      if (at < 0) return [...list, session];
+    if (at < 0) {
+      setDaemonSessionList([...list, session]);
+    } else {
       const next = list.slice();
       next[at] = session;
-      return next;
-    });
+      setDaemonSessionList(next);
+    }
   }
   if (!prev && session.parentId && !sidebarSessionParent(session) && !isSessionArchived(session.file)) {
     rememberProject(projectCwdOf(session.cwd, session));
@@ -2167,10 +2300,7 @@ export function upsertDaemonSession(session: DaemonSession) {
     const stashed = visitedByDaemon.get(session.id)!;
     visitedByDaemon.delete(session.id);
     if (dirtyVisitedDaemons.delete(session.id)) dirtyVisitedFiles.add(session.file);
-    if (!visited.has(session.file)) {
-      visited.set(session.file, stashed);
-      pruneVisitedMap(visited, (k) => Boolean(daemonSessionByFile(k)?.persona));
-    }
+    if (!visited.has(session.file)) cacheVisitedTranscript(session.file, undefined, stashed);
   }
   // The open session's rows refresh through its own stream (a settle re-lists, as before); every
   // other session reports only here — a status, title or file change re-reads its workspace list.
@@ -2222,14 +2352,14 @@ const teardownListeners = new Set<() => void>();
 /** Clears a daemon session's unread notice in the local registry snapshot before the daemon's own push lands. */
 function clearDaemonUnreadLocal(sessionId: string) {
   const list = untracked(daemonSessionList);
-  const at = list.findIndex((session) => session.id === sessionId);
+  const at = daemonSessionPosition(list, sessionId);
   if (at < 0) return;
   const held = list[at];
   if (!held.unread && (held.unreadCount ?? 0) <= 0) return;
   pendingDaemonReadClears.add(sessionId);
   const next = list.slice();
   next[at] = { ...held, unread: false, unreadCount: 0 };
-  daemonSessionList.set(next);
+  setDaemonSessionList(next);
 }
 
 /**
@@ -2764,6 +2894,8 @@ function teardownStore() {
   recoveredZombieIds.clear();
   visited.clear();
   visitedByDaemon.clear();
+  visitedMeta = new WeakMap();
+  rememberedConversationKeys.clear();
   dirtyVisitedFiles.clear();
   dirtyVisitedDaemons.clear();
   prefetchedSnapshots.clear();
@@ -3050,7 +3182,8 @@ async function launch(
     });
     if (!history) clearPendingAttach();
     reportSessionFile();
-    requestPrewarm(cwd, effectiveAgentId);
+    const untouchedEmptyDraft = !preserveRows && (first.messageCount ?? 0) === 0 && (history?.messages.length ?? 0) === 0;
+    if (!untouchedEmptyDraft) requestPrewarm(cwd, effectiveAgentId);
     void refreshStats();
   }
 
@@ -5697,8 +5830,7 @@ async function stayPut() {
   early = false;
   // The destination shown ahead goes back where it was kept; the session that stays comes back from there too (`landHistory`).
   if (ahead?.transcript === transcript) {
-    if (ahead.file) visited.set(ahead.file, ahead.transcript);
-    else if (ahead.daemonId) visitedByDaemon.set(ahead.daemonId, ahead.transcript);
+    cacheVisitedTranscript(ahead.file, ahead.daemonId, ahead.transcript);
     transcript = new Transcript(() => activeLanguage(), { persona: () => isPersonaSession() });
     shownVersion = -1;
   }

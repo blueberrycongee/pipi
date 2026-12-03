@@ -27,7 +27,7 @@ export type TriggerSource =
   | { type: "fs"; path: string; recursive?: boolean; glob?: string[]; extensions?: string[]; events?: Array<"add" | "change">; settleMs?: number; attachFiles?: boolean }
   | { type: "webhook"; secret?: string; secretHint?: string; rotateSecret?: boolean }
   | { type: "topic"; topic: string }
-  | { type: "command"; command: string; cwd?: string; intervalSeconds?: number; mode?: CommandMode; includeStderr?: boolean }
+  | { type: "command"; command: string; cwd?: string; intervalSeconds?: number; mode?: CommandMode; includeStderr?: boolean; allowNonZero?: boolean }
   | { type: "schedule"; cron?: string; everyMinutes?: number; at?: string }
   | { type: "session"; events?: SessionEventKind[]; agentId?: string; cwd?: string; personaId?: string; parentId?: string };
 

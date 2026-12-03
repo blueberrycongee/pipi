@@ -124,3 +124,42 @@ test("refreshSessions coalesces bursts and trailing scans without going stale", 
   expect(trailingCalls).toBe(2);
   expect(workspaceSessions()[trailingCwd]?.[0]?.path).toBe(newer.path);
 });
+
+test("200-session control-plane upserts stay indexed, targeted, and reference-stable", () => {
+  useBackend(fakeBackend({ sessions: [] }));
+  const sessions = Array.from({ length: 200 }, (_, index) => ({
+    ...baseDaemonSession(`s_perf_cp_${index}`, `Control plane ${index}`),
+    cwd: `/tmp/project-${index % 20}`,
+    createdAt: index + 1,
+    lastActive: index + 1,
+  }));
+  const baseline = daemonSessions().length;
+  for (const session of sessions) upsertDaemonSession(session);
+  expect(daemonSessions().length).toBe(baseline + 200);
+
+  const targetId = "s_perf_cp_100";
+  const untouched = daemonSessions().find((session) => session.id === "s_perf_cp_42");
+  const started = performance.now();
+  let pushes = 0;
+  for (let round = 0; round < 200; round++) {
+    const held = daemonSessions().find((session) => session.id === targetId)!;
+    upsertDaemonSession({ ...held, status: round % 2 === 0 ? "working" : "idle", lastActive: 1000 + round });
+    pushes++;
+  }
+  const changedList = daemonSessions();
+  expect(changedList.length).toBe(baseline + 200);
+  expect(changedList.find((session) => session.id === "s_perf_cp_42")).toBe(untouched);
+  expect(changedList.find((session) => session.id === targetId)?.lastActive).toBe(1199);
+
+  // Exact semantic clones of every record are no-ops: no array broadcast for any of the 200 rows.
+  const beforeNoop = daemonSessions();
+  for (const session of beforeNoop) {
+    upsertDaemonSession(JSON.parse(JSON.stringify(session)) as DaemonSession);
+    pushes++;
+  }
+  const elapsedMs = performance.now() - started;
+  expect(daemonSessions()).toBe(beforeNoop);
+  expect(changedList.find((session) => session.id === "s_perf_cp_42")).toBe(untouched);
+  expect(elapsedMs).toBeLessThan(2000);
+  console.log(`CONTROL_PLANE_200 ${JSON.stringify({ sessions: 200, pushes, elapsedMs: Math.round(elapsedMs * 100) / 100 })}`);
+});

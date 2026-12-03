@@ -1,11 +1,11 @@
 import { readFile } from "fs/promises";
-import { Canvas, cleanup, Clipboard, computed, createAnimatedValue, effect, Image, keymap, Overlay, reduceMotion, Scroll, signal, Text, token, untracked, View } from "nsh";
+import { Canvas, cleanup, Clipboard, computed, createAnimatedValue, effect, Image, keymap, lifecycle, Overlay, reduceMotion, Scroll, signal, Text, token, untracked, View } from "nsh";
 import type { Bounds, InputRef, JSX, PasteEvent, ScrollRef, ViewRef } from "nsh";
 import { Button as BaseButton, Input, Popover } from "nsh/base";
 import { money } from "../lib/format";
 import { matchDocMentions, readDocMention, removeDocMention, type DocMentionInput } from "../lib/doc-mention";
 import { commandSourceLabel, tr, tf } from "../lib/i18n";
-import { extensionLabel, fileUriToPath, formatBytes, isRichPasteFile, type FileAttachment } from "../lib/media";
+import { extensionLabel, fileUriToPath, formatBytes, imageContentSrc, isRichPasteFile, type FileAttachment } from "../lib/media";
 import { glassDuringResize } from "../lib/resize";
 import { matchCommands, matchOptions, readSlashInput, type ComposerCommand } from "../lib/slash";
 import type { ExtensionUiAnswer, ExtensionUiDialog, SessionStats } from "../pi/protocol";
@@ -695,7 +695,6 @@ function pastedImageItem(image: Attachment, index: number) {
     id: `paste:${index}:${image.name}`,
     kind: "image" as const,
     title: image.name,
-    src: `data:${image.mimeType};base64,${image.data}`,
     mimeType: image.mimeType,
     data: image.data,
   };
@@ -805,7 +804,7 @@ function AttachmentTray(props: { store: ComposerStore }) {
                   class={`size-full rounded-lg corner-squircle ${PRESS} ${PRESS_SCALE} ${FOCUS_RING}`}
                 >
                   <Image
-                    src={`data:${image().mimeType};base64,${image().data}`}
+                    src={imageContentSrc(image())}
                     class="size-full"
                     style={{ objectFit: "cover" }}
                     accessibilityElementsHidden
@@ -1026,8 +1025,10 @@ export function Composer(props?: { store?: ComposerStore; personaName?: () => st
     return (
       messageBar() &&
       inputFocused() &&
+      lifecycle() === "active" &&
       s.isActive() &&
       s.isFocused() &&
+      s.hasModel() &&
       !s.failed() &&
       selectionCollapsed() &&
       (s.draft().length === 0 || (bounds !== undefined && bounds.size.height > 0))

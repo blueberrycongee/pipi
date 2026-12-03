@@ -17,8 +17,6 @@ import {
   archiveSession,
   availableAgents,
   chatFolder,
-  childSessionsOf,
-  childSessionsOfDaemon,
   childSessionsOfOpen,
   chooseWorkspace,
   closeWorkspace,
@@ -289,7 +287,7 @@ const singleEmpty = computed(
     (workspaceSessions()[chatFolder()]?.length ?? 0) === 0 &&
     notes().length === 0 &&
     archivedSessionItems().length === 0 &&
-    !daemonSessions().some(
+    !daemonSidebarIndex().all.some(
       (ds) => !(isDraftSession() && ds.id === openDaemonId()) && (Boolean(ds.parentId) || daemonRootEarnsRow(ds)),
     ) &&
     sessionsReady() &&
@@ -432,6 +430,108 @@ const sessionsOf = (cwd: string) => {
   if (cwd in byCwd) return byCwd[cwd];
   return cwd === activeProjectPath() ? savedSessions() : EMPTY_SESSIONS;
 };
+
+/** One daemon pass per registry change: every sidebar group then reads direct indexes instead of rescanning sessions per project. */
+const EMPTY_DAEMON_SESSIONS: DaemonSession[] = [];
+const daemonSidebarIndex = computed(() => {
+  const all = daemonSessions();
+  const byId = new Map<string, DaemonSession>();
+  const byFile = new Map<string, DaemonSession>();
+  const byParent = new Map<string, DaemonSession[]>();
+  const byProject = new Map<string, DaemonSession[]>();
+  const roots: DaemonSession[] = [];
+  const rootIds = new Set<string>();
+  for (const session of all) {
+    byId.set(session.id, session);
+    if (session.file && !byFile.has(session.file)) byFile.set(session.file, session);
+  }
+  for (const session of all) {
+    if (session.parentId) {
+      let group = byParent.get(session.parentId);
+      if (!group) byParent.set(session.parentId, (group = []));
+      group.push(session);
+    }
+    const project = projectCwdOf(session.cwd, session);
+    let inProject = byProject.get(project);
+    if (!inProject) byProject.set(project, (inProject = []));
+    inProject.push(session);
+    const parent = session.parentId ? byId.get(session.parentId) : undefined;
+    const sidebarParent = parent?.persona ? undefined : session.parentId;
+    if (!session.persona && !sidebarParent) {
+      roots.push(session);
+      rootIds.add(session.id);
+    }
+  }
+
+  // Highest non-persona ancestor of every tree, memoized so chains cost O(D) once rather than depth² per scan.
+  const topById = new Map<string, DaemonSession>();
+  const treeTopOf = (start: DaemonSession): DaemonSession => {
+    const known = topById.get(start.id);
+    if (known) return known;
+    const path: DaemonSession[] = [];
+    const seen = new Set<string>();
+    let cur = start;
+    let top = start;
+    for (;;) {
+      const memoized = topById.get(cur.id);
+      if (memoized) {
+        top = memoized;
+        break;
+      }
+      if (seen.has(cur.id)) {
+        top = cur;
+        break;
+      }
+      seen.add(cur.id);
+      path.push(cur);
+      const parentId = cur.parentId;
+      const parent = parentId ? byId.get(parentId) : undefined;
+      if (!parentId || !parent || parent.persona) {
+        top = cur;
+        break;
+      }
+      cur = parent;
+    }
+    for (const item of path) topById.set(item.id, top);
+    return top;
+  };
+  const treeTops: DaemonSession[] = [];
+  const topsSeen = new Set<string>();
+  for (const session of all) {
+    if (session.persona) continue;
+    const top = treeTopOf(session);
+    if (!topsSeen.has(top.id)) {
+      topsSeen.add(top.id);
+      treeTops.push(top);
+    }
+  }
+  return { all, byId, byFile, byParent, byProject, roots, rootIds, treeTops };
+});
+
+const daemonSessionsForProject = (cwd: string) => daemonSidebarIndex().byProject.get(cwd) ?? EMPTY_DAEMON_SESSIONS;
+
+function indexedChildSessionsOfDaemon(sessionId: string | undefined): DaemonSession[] {
+  if (!sessionId) return [];
+  const { byParent } = daemonSidebarIndex();
+  const out: DaemonSession[] = [];
+  const seen = new Set<string>([sessionId]);
+  const visit = (parentId: string) => {
+    for (const child of byParent.get(parentId) ?? EMPTY_DAEMON_SESSIONS) {
+      if (seen.has(child.id)) continue;
+      seen.add(child.id);
+      if (isSessionArchived(child.file)) continue;
+      out.push(child);
+      visit(child.id);
+    }
+  };
+  visit(sessionId);
+  return out;
+}
+
+function indexedChildSessionsOf(path: string | undefined): DaemonSession[] {
+  if (!path) return [];
+  return indexedChildSessionsOfDaemon(daemonSidebarIndex().byFile.get(path)?.id);
+}
 /** What a root row of 最近 is ranked and dragged by: a session's file, or a daemon tree's id. */
 const recentKey = (item: RecentItem) => item.session?.path ?? `daemon:${item.child!.id}`;
 const standOf = (item: RecentItem) =>
@@ -475,16 +575,14 @@ const allRecents = computed<RecentItem[]>(
     // the row when it or anything under it has something to say — or holds a file
     // the list would otherwise drop. The open draft leads no row: the draft's does.
     const tops = new Map<string, DaemonSession>();
-    for (const ds of daemonSessions()) {
-      if (ds.persona || (ds.file && listed.has(ds.file))) continue;
+    for (const ds of daemonSidebarIndex().treeTops) {
+      if (ds.file && listed.has(ds.file)) continue;
       // Archived from its tree: it is in 已归档, and leads no row here.
       if (isSessionArchived(ds.file)) continue;
-      const { claimed, top } = daemonTreePlace(ds, listed);
-      if (claimed || top.id !== ds.id) continue;
       if (!open.has(projectCwdOf(ds.cwd, ds))) continue;
       const earns =
         daemonRootEarnsRow(ds) ||
-        childSessionsOfDaemon(ds.id).some((d) => daemonRootEarnsRow(d) || (d.file !== undefined && listed.has(d.file)));
+        indexedChildSessionsOfDaemon(ds.id).some((d) => daemonRootEarnsRow(d) || (d.file !== undefined && listed.has(d.file)));
       if (!earns) continue;
       if (isDraftSession() && ds.id === openDaemonId()) continue;
       tops.set(ds.id, ds);
@@ -507,7 +605,7 @@ const allRecents = computed<RecentItem[]>(
     const out: RecentItem[] = [];
     for (const root of roots) {
       out.push(root);
-      const children = root.session ? childSessionsOf(root.session.path) : childSessionsOfDaemon(root.child!.id);
+      const children = root.session ? indexedChildSessionsOf(root.session.path) : indexedChildSessionsOfDaemon(root.child!.id);
       for (const child of children) out.push(reuseRecentItem(`recent-child:${child.id}`, undefined, child, undefined));
     }
     const nextById = new Map<string, RecentItem>();
@@ -677,8 +775,8 @@ function projectRunningMark(
   for (const row of rows) {
     if (isSessionRunning(row.path) && hiddenSession(row.path)) mark(daemonSessionByFile(row.path));
   }
-  for (const ds of daemonSessions()) {
-    if (projectCwdOf(ds.cwd, ds) !== cwd || (ds.status !== "working" && ds.status !== "blocked") || !hiddenDaemon(ds)) continue;
+  for (const ds of daemonSessionsForProject(cwd)) {
+    if ((ds.status !== "working" && ds.status !== "blocked") || !hiddenDaemon(ds)) continue;
     mark(ds);
   }
   if (activeHidden && isRunning()) mark(currentDaemonSession());
@@ -869,10 +967,12 @@ function GroupHeading(props: {
         hitSlop={{ bottom: 6 }}
         class={`${uiHeight(24)} w-full min-w-0 flex-row items-center gap-1 rounded-md corner-squircle pl-2.5 ${props.action ? "pr-8" : "pr-2.5"} ${calm(ROW_PRESS)}`}
       >
-        <Text class={`shrink-0 truncate ${uiType("sm")} text-subtle`}>{props.label}</Text>
-        <If when={collapsed() && props.count > 0}>
-          <Text class={`${uiType("xs")} tabular-nums text-subtle`}>{String(props.count)}</Text>
-        </If>
+        <View class="min-w-0 shrink flex-row items-baseline gap-1">
+          <Text testID={`sidebar-${props.id}-heading-label`} class={`shrink-0 truncate ${uiType("sm")} text-subtle`}>{props.label}</Text>
+          <If when={collapsed() && props.count > 0}>
+            <Text testID={`sidebar-${props.id}-count`} class={`${uiType("xs")} tabular-nums text-subtle`}>{String(props.count)}</Text>
+          </If>
+        </View>
         <If when={props.count > 0}>
           <View
             class={`shrink-0 transition-all duration-200 ease-out-quint motion-reduce:transition-none ${
@@ -942,9 +1042,8 @@ function ProjectRow(props: { cwd: string; first: boolean; allProjects: readonly 
   /** A folded folder still says so when a run inside it keeps working off screen — active or parked, any project. */
   const hiddenRunningInside = () =>
     sessions().some((s) => isSessionRunning(s.path) && !shownInRecents(s.path)) ||
-    daemonSessions().some(
+    daemonSessionsForProject(props.cwd).some(
       (ds) =>
-        projectCwdOf(ds.cwd, ds) === props.cwd &&
         (ds.status === "working" || ds.status === "blocked" || ds.starting === true || ds.stopping === true) &&
         !daemonShownInRecents(ds),
     );
@@ -966,7 +1065,7 @@ function ProjectRow(props: { cwd: string; first: boolean; allProjects: readonly 
       collapsed() &&
       !collapsedRunning() &&
       (sessions().some((s) => isSessionUnread(s.path) && !shownInRecents(s.path)) ||
-        daemonSessions().some((ds) => projectCwdOf(ds.cwd, ds) === props.cwd && ds.unread && !daemonShownInRecents(ds))),
+        daemonSessionsForProject(props.cwd).some((ds) => ds.unread && !daemonShownInRecents(ds))),
   );
   const startingHere = computed(
     () =>
@@ -1092,12 +1191,8 @@ function ChatWorkspaceRow(props: { first: boolean }) {
   const collapsed = computed(() => isWorkspaceCollapsed(cwd()));
   const sessions = computed(() => sessionsOf(cwd()));
   const hasDaemonInside = computed(() =>
-    daemonSessions().some(
-      (ds) =>
-        projectCwdOf(ds.cwd, ds) === cwd() &&
-        !isSessionArchived(ds.file) &&
-        daemonRootEarnsRow(ds) &&
-        !(isDraftSession() && ds.id === openDaemonId()),
+    daemonSessionsForProject(cwd()).some(
+      (ds) => !isSessionArchived(ds.file) && daemonRootEarnsRow(ds) && !(isDraftSession() && ds.id === openDaemonId()),
     ),
   );
   const hasChildren = computed(() => sessions().length > 0 || (active() && isDraftSession()) || hasDaemonInside());
@@ -1106,9 +1201,8 @@ function ChatWorkspaceRow(props: { first: boolean }) {
     !isGroupCollapsed("recents") && (isDraftSession() ? hasRecentDraft() : shownInRecents(openFile()));
   const hiddenRunningInside = () =>
     sessions().some((s) => isSessionRunning(s.path) && !shownInRecents(s.path)) ||
-    daemonSessions().some(
+    daemonSessionsForProject(cwd()).some(
       (ds) =>
-        projectCwdOf(ds.cwd, ds) === cwd() &&
         (ds.status === "working" || ds.status === "blocked" || ds.starting === true || ds.stopping === true) &&
         !daemonShownInRecents(ds),
     );
@@ -1129,7 +1223,7 @@ function ChatWorkspaceRow(props: { first: boolean }) {
       collapsed() &&
       !collapsedRunning() &&
       (sessions().some((s) => isSessionUnread(s.path) && !shownInRecents(s.path)) ||
-        daemonSessions().some((ds) => projectCwdOf(ds.cwd, ds) === cwd() && ds.unread && !daemonShownInRecents(ds))),
+        daemonSessionsForProject(cwd()).some((ds) => ds.unread && !daemonShownInRecents(ds))),
   );
   const startingHere = computed(
     () =>
@@ -1396,7 +1490,7 @@ function SessionRow(props: { session: SessionSummary; cwd: string; group: GroupI
   );
   const owns = computed(() => ownsActiveSession(props.group, path(), props.cwd));
   const primary = computed(() => active() && owns());
-  const runningChildren = computed(() => childSessionsOf(path()).filter((c) => c.status === "working" || c.status === "blocked" || c.starting === true || c.stopping === true));
+  const runningChildren = computed(() => indexedChildSessionsOf(path()).filter((c) => c.status === "working" || c.status === "blocked" || c.starting === true || c.stopping === true));
   const waitingHere = computed(() => runningChildren().length > 0);
   const daemonRunning = computed(() => isSessionRunning(path()) || waitingHere());
   /** The mark follows the work the row represents: the session's own driving persona first, then one agreed upon by its running children. */
@@ -1417,7 +1511,7 @@ function SessionRow(props: { session: SessionSummary; cwd: string; group: GroupI
   const running = computed(() => (active() && isRunning()) || daemonRunning());
   /** A session waiting on a person (an approval) shows the waiting mark, not the working one. */
   const blocked = computed(
-    () => !active() && (daemon()?.status === "blocked" || childSessionsOf(path()).some((c) => c.status === "blocked")),
+    () => !active() && (daemon()?.status === "blocked" || indexedChildSessionsOf(path()).some((c) => c.status === "blocked")),
   );
   /** A run that died off screen keeps its mark until the session is opened again. */
   const failed = computed(() => !active() && !running() && daemon()?.status === "failed");
@@ -1786,10 +1880,10 @@ function ProjectSessions(props: { cwd: string; allProjects: readonly string[]; c
       const out: FolderItem[][] = [];
       const listed = new Set(folderSessions().map((s) => s.path));
       const daemonRoots: DaemonSession[] = [];
-      for (const ds of daemonSessions()) {
-        if (ds.persona || sidebarSessionParent(ds) || (ds.file && listed.has(ds.file))) continue;
+      const daemonIndex = daemonSidebarIndex();
+      for (const ds of daemonSessionsForProject(props.cwd)) {
+        if (ds.persona || !daemonIndex.rootIds.has(ds.id) || (ds.file && listed.has(ds.file))) continue;
         if (isSessionArchived(ds.file)) continue;
-        if (projectCwdOf(ds.cwd, ds) !== props.cwd) continue;
         if (!daemonRootEarnsRow(ds)) continue;
         if (isDraftSession() && ds.id === openDaemonId()) continue;
         daemonRoots.push(ds);
@@ -1798,13 +1892,13 @@ function ProjectSessions(props: { cwd: string; allProjects: readonly string[]; c
       for (const ds of daemonRoots) {
         out.push([
           reuseFolderItem(`child:${ds.id}`, undefined, ds),
-          ...childSessionsOfDaemon(ds.id).map((child) => reuseFolderItem(`child:${child.id}`, undefined, child)),
+          ...indexedChildSessionsOfDaemon(ds.id).map((child) => reuseFolderItem(`child:${child.id}`, undefined, child)),
         ]);
       }
       for (const session of sortedFolderSessions(props.cwd)) {
         out.push([
           reuseFolderItem(`session:${session.path}`, session, undefined),
-          ...childSessionsOf(session.path).map((child) => reuseFolderItem(`child:${child.id}`, undefined, child)),
+          ...indexedChildSessionsOf(session.path).map((child) => reuseFolderItem(`child:${child.id}`, undefined, child)),
         ]);
       }
       return out;

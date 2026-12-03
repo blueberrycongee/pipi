@@ -768,6 +768,7 @@ function normalizeSource(input, previous, { minScheduleIntervalMinutes = MIN_SCH
       const mode = input.mode ?? "on-change";
       if (!COMMAND_MODES.includes(mode)) throw new Error(`source.mode must be one of ${COMMAND_MODES.join(", ")}`);
       const cwd = optionalText(input.cwd, "source.cwd", 1024);
+      if (input.allowNonZero !== undefined && typeof input.allowNonZero !== "boolean") throw new Error("source.allowNonZero must be a boolean");
       return {
         type,
         command: text(input.command, "source.command", 4000),
@@ -775,6 +776,7 @@ function normalizeSource(input, previous, { minScheduleIntervalMinutes = MIN_SCH
         intervalSeconds: wholeNumber(input.intervalSeconds, "source.intervalSeconds", MIN_COMMAND_INTERVAL_SECONDS, 86_400, 60),
         mode,
         ...(input.includeStderr === true ? { includeStderr: true } : {}),
+        ...(input.allowNonZero === true ? { allowNonZero: true } : {}),
       };
     }
     case "schedule": {
@@ -1072,6 +1074,8 @@ const bufferedResponse = (status, headers, body) => {
     status,
     headers: { get: (name) => headers[String(name).toLowerCase()] ?? null },
     body: { cancel: async () => {} },
+    bytes: decoded,
+    arrayBuffer: async () => decoded.buffer.slice(decoded.byteOffset, decoded.byteOffset + decoded.byteLength),
     text: async () => decoded.toString("utf8"),
   };
 };
@@ -1254,7 +1258,7 @@ function proxiedRequestOnce(target, init, proxy, redirectsLeft, follow) {
   });
 }
 
-function proxiedFetch(env) {
+export function proxiedFetch(env) {
   const followOnce = (target, init, redirectsLeft) => {
     const proxy = proxyForUrl(target, env);
     if (!proxy) return globalThis.fetch(target, init);
@@ -1674,6 +1678,10 @@ export function createTriggerEngine(options) {
     if (result.error || result.timedOut) throw new Error(result.timedOut ? "the command timed out" : `the command could not run: ${result.error}`);
     const stdout = normalizeOutput(result.stdout);
     const stderr = normalizeOutput(result.stderr);
+    if (source.mode !== "on-exit-nonzero" && result.code !== 0 && source.allowNonZero !== true) {
+      const detail = oneLine(stderr) || oneLine(stdout);
+      throw new Error(`command exited ${result.code}${detail ? `: ${clip(detail, 160)}` : ""}`);
+    }
     const output = source.includeStderr ? [stdout, stderr].filter(Boolean).join("\n") : stdout;
     return { output, stdout, stderr, hash: sha256(output), code: result.code };
   }
@@ -1684,10 +1692,18 @@ export function createTriggerEngine(options) {
     try {
       reading = await readCommand(trigger);
     } catch (error) {
-      if (!closed()) sourceFailed(trigger, rt, "command.error", error.message);
+      if (!closed()) {
+        trigger.state.errorStreak = (trigger.state.errorStreak ?? 0) + 1;
+        save();
+        sourceFailed(trigger, rt, "command.error", error.message);
+      }
       return;
     }
     if (closed()) return;
+    if ((trigger.state.errorStreak ?? 0) !== 0) {
+      trigger.state.errorStreak = 0;
+      save();
+    }
     sourceRecovered(trigger, rt);
     const { output, stdout, stderr, hash, code } = reading;
     const previous = trigger.state.command;

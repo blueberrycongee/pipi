@@ -1431,8 +1431,8 @@ function finishDisplayRows(out: DisplayRow[], persona: boolean, sessionRunning: 
 }
 
 type ProjectionUnit =
-  | { kind: "raw"; row: Row }
-  | { kind: "turn"; rows: TurnRow[]; end: number };
+  | { kind: "raw"; row: Row; start: number; end: number }
+  | { kind: "turn"; rows: TurnRow[]; start: number; end: number };
 
 const isAnswerTextRow = (row: TurnRow) => row.kind === "text" && row.final === true && row.text.trim().length > 0;
 
@@ -1441,10 +1441,11 @@ function projectionUnits(rows: readonly Row[]): ProjectionUnit[] {
   let i = 0;
   while (i < rows.length) {
     if (!isTurnRow(rows[i])) {
-      units.push({ kind: "raw", row: rows[i] });
+      units.push({ kind: "raw", row: rows[i], start: i, end: i + 1 });
       i++;
       continue;
     }
+    const start = i;
     let answered = false;
     const slice: TurnRow[] = [];
     while (i < rows.length && isTurnRow(rows[i])) {
@@ -1454,7 +1455,7 @@ function projectionUnits(rows: readonly Row[]): ProjectionUnit[] {
       if (isAnswerTextRow(cur)) answered = true;
       i++;
     }
-    units.push({ kind: "turn", rows: slice, end: i });
+    units.push({ kind: "turn", rows: slice, start, end: i });
   }
   return units;
 }
@@ -1488,10 +1489,62 @@ interface ProjectedTurn {
   processEntries: [string, string][];
 }
 
+type CachedProjectionUnit =
+  | { kind: "raw"; start: number; end: number }
+  | {
+      kind: "turn";
+      start: number;
+      end: number;
+      turnId: string;
+      shapes: string[];
+      answered: boolean;
+      tailClosed: boolean;
+      runningInput: boolean;
+      hushedIn: boolean;
+      working: boolean;
+      hasDetails: boolean;
+      chosen: boolean | undefined;
+      said: boolean | undefined;
+      keepMounted: boolean | undefined;
+      defaultOpen: boolean | undefined;
+      open: boolean;
+      processEntries: [string, string][];
+      firstOutputId?: string;
+    };
+
+interface TailProjectionCache {
+  rowRefs: readonly Row[];
+  units: CachedProjectionUnit[];
+  contextPart: string;
+  sessionRunning: boolean;
+  finalRows: DisplayRow[];
+  tailOutputStart: number;
+}
+
+/**
+ * The row-shape facts that decide turn grouping, `hasDetails`, answered state,
+ * and close state. Text and tool payloads deliberately stay out: those rebuild
+ * the tail unit they changed, while a shape change safely falls back to a full
+ * projection.
+ */
+function projectionRowShape(row: Row): string {
+  let base = row.kind;
+  if (!isTurnRow(row)) {
+    if (row.kind === "user") base += row.queued ? ":q" : "";
+    return base;
+  }
+  base += `:${row.turnStart ? 1 : 0}:${row.turnMs === undefined ? 0 : 1}`;
+  if (row.kind === "text") return `${base}:t${row.streaming ? 1 : 0}:${row.final === true ? 1 : 0}:${row.text.trim() ? 1 : 0}`;
+  if (row.kind === "thinking") return `${base}:h${row.streaming ? 1 : 0}:${row.text.trim() ? 1 : 0}`;
+  if (row.kind === "tool") return `${base}:x${row.status}:${row.name}:${isUnnamedCall(row) ? 1 : 0}`;
+  return base;
+}
+
 export class DisplayProjector {
   #rowIds = new WeakMap<Row, number>();
   #nextRowId = 1;
   #turns = new Map<string, ProjectedTurn>();
+  #tailCache: TailProjectionCache | undefined;
 
   #rowKey(row: Row): number {
     let id = this.#rowIds.get(row);
@@ -1502,6 +1555,112 @@ export class DisplayProjector {
     return id;
   }
 
+  /**
+   * Reuses a fully post-processed prefix when only the trailing turn's row
+   * objects changed in place. Fold callbacks are still evaluated once for
+   * every turn on every projection — their results are the cache key, so a
+   * reader's toggle or any stateful default immediately falls back to the
+   * exact full path rather than risking a stale row.
+   */
+  #projectTailHit(
+    rows: readonly Row[],
+    sessionRunning: boolean,
+    folds: TurnFolds,
+    processOf: Map<string, string> | undefined,
+    context: { cwd?: string; home?: string; persona?: boolean; lang?: Lang } | undefined,
+    contextPart: string,
+  ): DisplayRow[] | undefined {
+    const cache = this.#tailCache;
+    if (!cache || cache.sessionRunning !== sessionRunning || cache.contextPart !== contextPart) return undefined;
+    if (cache.rowRefs.length !== rows.length || rows.length === 0) return undefined;
+    const tail = cache.units.at(-1);
+    if (!tail || tail.kind !== "turn" || cache.tailOutputStart < 0) return undefined;
+
+    let firstDiff = rows.length;
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i] !== cache.rowRefs[i]) {
+        firstDiff = i;
+        break;
+      }
+    }
+    if (firstDiff < tail.start) return undefined;
+    if (firstDiff < rows.length) {
+      if (tail.end - tail.start !== rows.length - tail.start) return undefined;
+      for (let at = tail.start; at < rows.length; at++) {
+        if (projectionRowShape(rows[at]) !== tail.shapes[at - tail.start]) return undefined;
+      }
+    }
+
+    const persona = context?.persona === true;
+    interface EvaluatedTurnState {
+      unit: Extract<CachedProjectionUnit, { kind: "turn" }>;
+      hushedIn: boolean;
+      runningInput: boolean;
+      chosen: boolean | undefined;
+      said: boolean | undefined;
+      keepMounted: boolean | undefined;
+      defaultOpen: boolean | undefined;
+    }
+    const states: EvaluatedTurnState[] = [];
+    let hushed = false;
+    for (const unit of cache.units) {
+      if (unit.kind !== "turn") continue;
+      const running = unit.runningInput && !unit.answered && !unit.tailClosed;
+      const working = running && !hushed;
+      const chosen = folds.chosen?.(unit.turnId);
+      const defaultOpen = persona || chosen !== undefined ? undefined : folds.byDefault ? folds.byDefault(unit.turnId, working, unit.hasDetails) : working;
+      const open = persona ? (chosen ?? false) : (chosen ?? defaultOpen ?? working);
+      const keepMounted = unit.hasDetails && !open ? folds.keepMounted?.(unit.turnId) : undefined;
+      const said = persona ? undefined : folds.said?.(unit.turnId);
+      if (
+        unit.hushedIn !== hushed ||
+        unit.chosen !== chosen ||
+        unit.said !== said ||
+        unit.keepMounted !== keepMounted ||
+        unit.defaultOpen !== defaultOpen ||
+        unit.open !== open ||
+        unit.working !== working
+      ) {
+        return undefined;
+      }
+      states.push({ unit, hushedIn: hushed, runningInput: unit.runningInput, chosen, said, keepMounted, defaultOpen });
+      if (!persona) hushed = !unit.answered && (said === undefined ? hushed : !said);
+    }
+
+    if (processOf) {
+      for (const unit of cache.units) {
+        if (unit.kind !== "turn" || unit === tail) continue;
+        for (const [rowId, owner] of unit.processEntries) processOf.set(rowId, owner);
+      }
+    }
+
+    if (firstDiff === rows.length) {
+      if (processOf) for (const [rowId, owner] of tail.processEntries) processOf.set(rowId, owner);
+      return cache.finalRows;
+    }
+
+    const state = states.at(-1);
+    if (!state) return undefined;
+    const localProcessOf = new Map<string, string>();
+    const replayFolds: TurnFolds = {
+      chosen: () => state.chosen,
+      said: () => state.said,
+      byDefault: () => state.defaultOpen ?? false,
+      keepMounted: () => state.keepMounted ?? false,
+    };
+    const rebuiltTail = buildDisplayRows(rows.slice(tail.start, tail.end), state.runningInput, replayFolds, localProcessOf, context, {
+      initialHushed: state.hushedIn,
+    });
+    if (processOf) for (const [rowId, owner] of localProcessOf.entries()) processOf.set(rowId, owner);
+
+    const next = cache.finalRows.slice(0, cache.tailOutputStart).concat(rebuiltTail);
+    // Advance the tail cache with this frame: the next streaming delta compares
+    // against these row objects and reuses the same settled prefix again.
+    tail.processEntries = Array.from(localProcessOf.entries());
+    this.#tailCache = { ...cache, rowRefs: rows.slice(), finalRows: next };
+    return next;
+  }
+
   project(
     rows: readonly Row[],
     sessionRunning = false,
@@ -1510,6 +1669,10 @@ export class DisplayProjector {
     context?: { cwd?: string; home?: string; persona?: boolean; lang?: Lang },
   ): DisplayRow[] {
     const persona = context?.persona === true;
+    const contextPart = contextKey(context);
+    const fast = this.#projectTailHit(rows, sessionRunning, folds, processOf, context, contextPart);
+    if (fast) return fast;
+
     const units = projectionUnits(rows);
     let onlyQueuedUsersFrom: boolean[] | undefined;
     if (sessionRunning) {
@@ -1525,10 +1688,11 @@ export class DisplayProjector {
 
     const out: DisplayRow[] = [];
     const active = new Set<string>();
-    const contextPart = contextKey(context);
+    const cachedUnits: CachedProjectionUnit[] = [];
     let hushed = false;
     for (const unit of units) {
       if (unit.kind === "raw") {
+        cachedUnits.push({ kind: "raw", start: unit.start, end: unit.end });
         out.push(unit.row as DisplayRow);
         continue;
       }
@@ -1575,6 +1739,26 @@ export class DisplayProjector {
         projected = { rows: built, processEntries: Array.from(localProcessOf.entries()) };
         this.#turns.set(key, projected);
       }
+      cachedUnits.push({
+        kind: "turn",
+        start: unit.start,
+        end: unit.end,
+        turnId,
+        shapes: unit.rows.map(projectionRowShape),
+        answered,
+        tailClosed,
+        runningInput,
+        hushedIn: hushed,
+        working,
+        hasDetails,
+        chosen,
+        said,
+        keepMounted,
+        defaultOpen,
+        open,
+        processEntries: projected.processEntries,
+        firstOutputId: projected.rows[0]?.id,
+      });
       out.push(...projected.rows);
       if (processOf) for (const [rowId, owner] of projected.processEntries) processOf.set(rowId, owner);
 
@@ -1582,7 +1766,18 @@ export class DisplayProjector {
     }
 
     for (const key of this.#turns.keys()) if (!active.has(key)) this.#turns.delete(key);
-    return finishDisplayRows(out, persona, sessionRunning);
+    const finished = finishDisplayRows(out, persona, sessionRunning);
+    const tail = cachedUnits.at(-1);
+    const tailOutputStart = tail?.kind === "turn" && tail.firstOutputId ? finished.findIndex((row) => row.id === tail.firstOutputId) : -1;
+    this.#tailCache = {
+      rowRefs: rows.slice(),
+      units: cachedUnits,
+      contextPart,
+      sessionRunning,
+      finalRows: finished,
+      tailOutputStart,
+    };
+    return finished;
   }
 }
 
@@ -1718,14 +1913,33 @@ export function displayRowIds(rows: readonly Row[]): string[] {
  */
 export function stableDisplayRows(): (next: DisplayRow[]) => DisplayRow[] {
   let last: DisplayRow[] = [];
+  let lastInput: DisplayRow[] | undefined;
   let byId = new Map<string, DisplayRow>();
   return (next) => {
-    const rows = next.map((row) => {
+    // Projections are immutable value arrays. A same-array hit needs no scan at
+    // all; the common streaming frame shares its settled prefix positionally,
+    // so expensive structural comparison starts at the first changed row.
+    if (next === lastInput) return last;
+    const rows: DisplayRow[] = new Array(next.length);
+    let at = 0;
+    let changed = next.length !== last.length;
+    const shared = Math.min(next.length, lastInput?.length ?? 0);
+    while (at < shared && next[at] === lastInput![at]) {
+      rows[at] = last[at];
+      at++;
+    }
+    for (; at < next.length; at++) {
+      const row = next[at];
       const before = byId.get(row.id);
-      return before && sameRow(before, row) ? before : row;
-    });
-    if (sameList(rows, last)) return last;
+      rows[at] = before && sameRow(before, row) ? before : row;
+      if (rows[at] !== last[at]) changed = true;
+    }
+    if (!changed) {
+      lastInput = next;
+      return last;
+    }
     last = rows;
+    lastInput = next;
     byId = new Map(rows.map((row) => [row.id, row]));
     return rows;
   };

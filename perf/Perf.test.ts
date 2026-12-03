@@ -5,7 +5,7 @@ import type { AgentMessage } from "../pi/protocol";
 import { parseSessionSnapshot } from "../pi/session-file";
 import { Transcript, type Row } from "../pi/transcript";
 import { buildDisplayRows, DisplayProjector, stableDisplayRows, type DisplayRow } from "../pi/turns";
-import { clearProseState, proseRows } from "../views/Prose";
+import { clearProseState, proseExpansion, proseRows } from "../views/Prose";
 
 const now = () => (performance as { now: () => number }).now();
 const fmt = (n: number) => Math.round(n * 100) / 100;
@@ -79,7 +79,7 @@ function piJsonl(messages: AgentMessage[]): string {
 
 interface ExpandTiming { build: number; stable: number; prose: number }
 
-function expandForChat(rows: readonly Row[], running: boolean, stable: (next: DisplayRow[]) => DisplayRow[], timing?: ExpandTiming, projector?: DisplayProjector) {
+function expandForChat(rows: readonly Row[], running: boolean, stable: (next: DisplayRow[]) => DisplayRow[], timing?: ExpandTiming, projector?: DisplayProjector, expandProse?: (rows: readonly DisplayRow[]) => unknown[]) {
   const processOf = new Map<string, string>();
   let at = now();
   const context = { cwd: "/perf/project", home: "/Users/pip", persona: false, lang: "en" as const };
@@ -89,10 +89,12 @@ function expandForChat(rows: readonly Row[], running: boolean, stable: (next: Di
   const stabilized = stable(projected);
   const stabilizedMs = now() - at;
   at = now();
-  const out: unknown[] = [];
-  for (const row of stabilized) {
-    if (row.kind === "text") out.push(...proseRows(row));
-    else out.push(row);
+  const out: unknown[] = expandProse ? expandProse(stabilized) : [];
+  if (!expandProse) {
+    for (const row of stabilized) {
+      if (row.kind === "text") out.push(...proseRows(row));
+      else out.push(row);
+    }
   }
   const proseMs = now() - at;
   if (timing) {
@@ -127,7 +129,8 @@ async function measureStream(messages: AgentMessage[]) {
   transcript.load(messages, false);
   const stable = stableDisplayRows();
   const projector = new DisplayProjector();
-  expandForChat(transcript.rows(), false, stable, undefined, projector);
+  const expandProse = proseExpansion() as (rows: readonly DisplayRow[]) => unknown[];
+  expandForChat(transcript.rows(), false, stable, undefined, projector, expandProse);
 
   const update = (assistantMessageEvent: object) => transcript.apply({ type: "message_update", assistantMessageEvent } as never);
   transcript.apply({ type: "message_start", message: { role: "user", content: "stream benchmark", timestamp: 1_700_000_500_000 } as AgentMessage });
@@ -145,11 +148,11 @@ async function measureStream(messages: AgentMessage[]) {
     update({ type: "text_delta", contentIndex: 0, delta });
     applyTimes.push(now() - at);
     at = now();
-    expandForChat(transcript.rows(), true, stable, expandTiming, projector);
+    expandForChat(transcript.rows(), true, stable, expandTiming, projector, expandProse);
     frameTimes.push(now() - at);
     if (i % 24 === 23) await new Promise((resolve) => setTimeout(resolve, 0));
   }
-  return { apply: stats(applyTimes), frame: stats(frameTimes), expand: { build: fmt(expandTiming.build), stable: fmt(expandTiming.stable), prose: fmt(expandTiming.prose) }, totalFrameMs: fmt(frameTimes.reduce((a, b) => a + b, 0)), over8: frameTimes.filter((x) => x > 8).length, over16: frameTimes.filter((x) => x > 16).length, chars: streamed.length };
+  return { rows: transcript.rows().length, apply: stats(applyTimes), frame: stats(frameTimes), expand: { build: fmt(expandTiming.build), stable: fmt(expandTiming.stable), prose: fmt(expandTiming.prose) }, totalFrameMs: fmt(frameTimes.reduce((a, b) => a + b, 0)), over8: frameTimes.filter((x) => x > 8).length, over16: frameTimes.filter((x) => x > 16).length, chars: streamed.length };
 }
 
 /**
@@ -209,6 +212,7 @@ test("end-to-end performance benchmark: large history and streaming", async () =
   const streamRuns = [] as Awaited<ReturnType<typeof measureStream>>[];
   for (let i = 0; i < 3; i++) streamRuns.push(await measureStream(messages));
   const firstToken = measureFirstToken(messages);
+  const scaledStream = await measureStream(heavyHistory(600));
   const result = {
     records: messages.length,
     jsonlBytes: raw.length,
@@ -235,6 +239,14 @@ test("end-to-end performance benchmark: large history and streaming", async () =
       projectionProse: stats(warmRepeat.map((x) => x.projectionProse)),
       total: stats(warmRepeat.map((x) => x.total)),
     },
+    streamScaling: {
+      records: scaledStream.rows >= 3000 ? 3000 : scaledStream.rows,
+      rows: scaledStream.rows,
+      frameMedian: scaledStream.frame.median,
+      frameP95: scaledStream.frame.p95,
+      growthVs1500Rows: fmt(scaledStream.frame.median / Math.max(0.01, streamRuns[0].frame.median)),
+      expand: scaledStream.expand,
+    },
     stream: {
       records: messages.length,
       apply: stats(streamRuns.flatMap((x) => x.apply ? [x.apply.median] : [])),
@@ -249,6 +261,9 @@ test("end-to-end performance benchmark: large history and streaming", async () =
   expect(cold[0].rows).toBe(1800);
   expect(cold[0].chatRows).toBe(2100);
   expect(streamRuns[0].chars).toBe(1680);
+  expect(scaledStream.rows).toBeGreaterThanOrEqual(3000);
+  expect(scaledStream.chars).toBe(1680);
+  expect(scaledStream.frame.median / Math.max(0.01, streamRuns[0].frame.median)).toBeLessThan(1.95);
   expect(firstToken.shown).toBe(20);
   console.log(`PERF ${JSON.stringify(result)}`);
 });

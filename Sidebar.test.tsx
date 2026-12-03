@@ -73,6 +73,20 @@ test("expanding workspaces appends hidden folders without reordering the visible
   expect(rowOrder()).toEqual(collapsed);
 });
 
+test("a collapsed group count shares the heading label's optical baseline", async () => {
+  const app = await launch("multi");
+  await app.waitFor("text:What are we building?");
+  if (app.count("label:Collapse Recent")) await app.press("label:Collapse Recent");
+  await app.waitUntil(() => app.count("id:sidebar-recents-count") === 1);
+
+  const label = app.layout("id:sidebar-recents-heading-label")!;
+  const count = app.layout("id:sidebar-recents-count")!;
+  expect(count.x).toBeGreaterThan(label.x);
+  expect(count.y).toBeGreaterThanOrEqual(label.y - 0.5);
+  expect(count.y + count.height).toBeLessThanOrEqual(label.y + label.height + 1.5);
+  expect(Math.abs(count.y - label.y)).toBeLessThanOrEqual(2.5);
+});
+
 test("the workspace fold control hides when the active last workspace already completes the list", async () => {
   const paths = Array.from({ length: 7 }, (_, i) => `/Users/pip/code/ws-${i + 1}`);
   const app = await open("./Harness.tsx", {

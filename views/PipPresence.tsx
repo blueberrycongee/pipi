@@ -314,8 +314,8 @@ export interface PipPresenceScope {
 }
 
 const scopedStatus = (scope: PipPresenceScope | undefined) => () => scope?.status?.() ?? pipLiveStatus();
-const scopedAvatar = (scope: PipPresenceScope | undefined) => () => scope?.avatar?.() ?? presenceAvatar();
-const scopedCoat = (scope: PipPresenceScope | undefined) => () => scope?.coat?.() ?? presenceCoat();
+const scopedAvatar = (scope: PipPresenceScope | undefined) => () => (scope?.avatar ? scope.avatar() : presenceAvatar());
+const scopedCoat = (scope: PipPresenceScope | undefined) => () => (scope?.coat ? scope.coat() : presenceCoat());
 const scopedMood = (scope: PipPresenceScope | undefined) => () => scope?.mood?.() ?? pipMood();
 
 function PipStatusCard(props: {
@@ -523,7 +523,7 @@ export function PipAvatarBadge(props: {
           <View
             class={`size-7 shrink-0 select-none items-center justify-center overflow-hidden rounded-full border-[0.5px] border-hairline bg-card/90 ${PRESS} ${PRESS_SCALE} hover:border-hairline-hover hover:bg-card`}
           >
-            <PersonaAvatar avatar={scopedAvatar(props.presence)} coat={scopedCoat(props.presence)} size={(props.presence?.avatar?.() ?? personaAvatar()) ? 28 : avatarSize()} mood={props.active ? scopedMood(props.presence)() : "idle"} still={!props.active} />
+            <PersonaAvatar avatar={scopedAvatar(props.presence)} coat={scopedCoat(props.presence)} size={scopedAvatar(props.presence)() ? 28 : avatarSize()} mood={props.active ? scopedMood(props.presence)() : "idle"} still={!props.active} />
           </View>
           {props.children}
         </View>
@@ -535,19 +535,25 @@ export function PipAvatarBadge(props: {
 }
 
 function TypingDots() {
+  const surfaceActive = SurfaceActiveContext().active;
   const dots = [0, 1, 2].map(() => ({
     opacity: createAnimatedValue(0.36),
     scale: createAnimatedValue(0.88),
     translateY: createAnimatedValue(0),
   }));
+  const stopAll = () => {
+    for (const dot of dots) {
+      void dot.opacity.stop();
+      void dot.scale.stop();
+      void dot.translateY.stop();
+    }
+  };
 
   effect(() => {
-    if (reduceMotion()) {
+    if (!surfaceActive() || reduceMotion()) {
       const staticAlphas = [0.45, 0.72, 0.96];
+      stopAll();
       dots.forEach((dot, index) => {
-        void dot.opacity.stop();
-        void dot.scale.stop();
-        void dot.translateY.stop();
         dot.opacity.set(staticAlphas[index]);
         dot.scale.set(1);
         dot.translateY.set(0);
@@ -599,11 +605,7 @@ function TypingDots() {
 
     cleanup(() => {
       for (const anim of running) anim.stop();
-      for (const dot of dots) {
-        void dot.opacity.stop();
-        void dot.scale.stop();
-        void dot.translateY.stop();
-      }
+      stopAll();
     });
   });
 

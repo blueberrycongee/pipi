@@ -301,26 +301,30 @@ test("a command watcher spends nothing while its output holds and fires once whe
 });
 
 test("command modes: non-empty output and a non-zero exit fire on the edge, and a broken command is reported once", async (t) => {
-  let result = { stdout: "", code: 0 };
-  const { make, fired, clock } = setup(t, { runCommand: async () => result });
+  let unreadResult = { stdout: "", code: 0 };
+  let healthResult = { stdout: "", code: 0 };
+  const { make, fired, clock } = setup(t, { runCommand: async (command) => (command === "unread" ? unreadResult : healthResult) });
   const engine = make();
   engine.create({ name: "Inbox", source: { type: "command", command: "unread", mode: "on-non-empty", intervalSeconds: 15 }, target: { type: "persona" } });
   engine.create({ name: "Health", source: { type: "command", command: "healthcheck", mode: "on-exit-nonzero", intervalSeconds: 15 }, target: { type: "persona" } });
   await clock.advance(0);
   assert.equal(fired.length, 0);
 
-  result = { stdout: "2 unread\n", code: 3 };
+  unreadResult = { stdout: "2 unread\n", code: 0 };
+  healthResult = { stdout: "2 unread\n", code: 3 };
   await clock.advance(15_000);
   assert.deepEqual(fired.map((item) => item.event.topic).sort(), ["command.failed", "command.output"]);
   await clock.advance(15_000);
   assert.equal(fired.length, 2, "a state that holds does not fire again");
-  result = { stdout: "", code: 0 };
+  unreadResult = { stdout: "", code: 0 };
+  healthResult = { stdout: "", code: 0 };
   await clock.advance(15_000);
-  result = { stdout: "2 unread\n", code: 3 };
+  unreadResult = { stdout: "2 unread\n", code: 0 };
+  healthResult = { stdout: "2 unread\n", code: 3 };
   await clock.advance(15_000);
   assert.equal(fired.length, 4, "each fires again after recovering");
 
-  result = { stdout: "", code: -1, error: "spawn ENOENT" };
+  unreadResult = healthResult = { stdout: "", code: -1, error: "spawn ENOENT" };
   await clock.advance(45_000);
   const errors = engine.recentEvents({ limit: 50 }).filter((entry) => entry.outcome === "error");
   assert.equal(errors.length, 2, "one report per trigger, not one per poll");
@@ -384,6 +388,64 @@ test("changing a command source rebuilds its baseline, and resetState explicitly
   await clock.advance(15_000);
   assert.equal(fired.length, 1, "the reset reading is a baseline, not a phantom change");
   assert.equal(engine.find(trigger.id).state.command.value, "fresh output v3");
+});
+
+test("command on-change treats a non-zero exit as collection failure, never as watched output", async (t) => {
+  let result = { stdout: "stable output\n", stderr: "", code: 0 };
+  const { make, fired, clock } = setup(t, { runCommand: async () => result });
+  const engine = make();
+  const trigger = engine.create({ name: "Probe", source: { type: "command", command: "probe", intervalSeconds: 15, mode: "on-change" }, target: { type: "persona" } });
+  await clock.advance(0);
+  assert.equal(engine.find(trigger.id).state.command.value, "stable output");
+
+  result = { stdout: "", stderr: "temporary upstream outage\n", code: 3 };
+  await clock.advance(15_000);
+  assert.equal(fired.length, 0, "the failure text is not a change");
+  assert.equal(engine.find(trigger.id).state.command.value, "stable output", "the last valid baseline is preserved");
+  assert.match(engine.view(trigger).sourceError, /command exited 3/);
+  assert.match(engine.view(trigger).sourceError, /temporary upstream outage/);
+  assert.equal(engine.find(trigger.id).state.errorStreak, 1);
+  assert.deepEqual(engine.recentEvents().map((entry) => entry.outcome), ["error"]);
+
+  result = { stdout: "stable output\n", stderr: "", code: 0 };
+  await clock.advance(15_000);
+  assert.equal(fired.length, 0, "recovery alone is not a false change");
+  assert.equal(engine.view(trigger).sourceError, undefined);
+  assert.equal(engine.find(trigger.id).state.errorStreak, 0);
+
+  result = { stdout: "stable output v2\n", stderr: "", code: 0 };
+  await clock.advance(15_000);
+  assert.equal(fired.length, 1, "only the genuine movement after recovery fires");
+  assert.equal(fired[0].event.topic, "command.changed");
+});
+
+test("command on-non-zero output compare stays available through allowNonZero, and validation names the field", async (t) => {
+  assert.throws(
+    () => normalizeTrigger({ name: "Bad", source: { type: "command", command: "probe", allowNonZero: "yes" }, target: { type: "persona" } }),
+    /source\.allowNonZero must be a boolean/,
+  );
+  let grepResult = { stdout: "", stderr: "", code: 1 };
+  let guardedResult = { stdout: "", stderr: "", code: 0 };
+  const { make, fired, clock } = setup(t, { runCommand: async (command) => (command === "probe2" ? guardedResult : grepResult) });
+  const engine = make();
+  const trigger = engine.create({
+    name: "Grep",
+    source: { type: "command", command: "grep needle log", intervalSeconds: 15, mode: "on-change", allowNonZero: true },
+    target: { type: "persona" },
+  });
+  await clock.advance(0);
+  assert.equal(engine.view(trigger).sourceError, undefined, "an explicitly allowed non-zero exit is output, not failure");
+  grepResult = { stdout: "needle found\n", stderr: "", code: 1 };
+  await clock.advance(15_000);
+  assert.equal(fired.length, 1);
+  assert.equal(fired[0].event.topic, "command.changed");
+
+  const guarded = engine.create({ name: "Nonempty", source: { type: "command", command: "probe2", intervalSeconds: 15, mode: "on-non-empty" }, target: { type: "persona" } });
+  guardedResult = { stdout: "", stderr: "boom\n", code: 2 };
+  const before = fired.length;
+  await clock.advance(15_000);
+  assert.equal(fired.length, before, "on-non-empty keeps the same non-zero-exit guard");
+  assert.match(engine.view(guarded).sourceError, /command exited 2/);
 });
 
 test("cron: five fields in local time, with lists, ranges, steps, names and the day-of-month/day-of-week rule", () => {

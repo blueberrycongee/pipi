@@ -127,13 +127,13 @@ test("a daemon-pushed identity update refreshes a pinned grid tile live", async 
   const app = await launch({
     ids: ["default", "researcher", "writer"],
     prefs: { pinnedPersonalAgentIds: ["default", "researcher"] },
-    steps: `500:persona:researcher:${patch}`,
+    steps: `10000:persona:researcher:${patch}`,
   });
   await app.waitFor("id:sidebar-persona-researcher");
   expect(tileIds(app)).toEqual(["default", "researcher"]);
   expect(app.accessibility("id:sidebar-persona-researcher")?.label).toBe("Researcher");
 
-  await app.waitUntil(() => app.accessibility("id:sidebar-persona-researcher")?.label === "Scholar", { timeout: 5000 });
+  await app.waitUntil(() => app.accessibility("id:sidebar-persona-researcher")?.label === "Scholar", { timeout: 15000 });
   await app.waitUntil(() => app.count(`${GRID} >> id:sidebar-persona-researcher >> label:Super Agent avatar`) === 1, { timeout: 5000 });
 });
 

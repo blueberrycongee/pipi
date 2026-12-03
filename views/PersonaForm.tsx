@@ -515,7 +515,7 @@ export function PersonaForm(props: {
             <BaseButton
               testID={`${tid}-create-remove-image`}
               onPress={() => image.set(undefined)}
-              class={`${uiHeight(24)} items-center rounded-full px-2 ${PRESS} ${FOCUS_RING} hover:bg-accent active:bg-accent`}
+              class={`${uiHeight(24)} flex-row items-center justify-center rounded-full px-2 ${PRESS} ${FOCUS_RING} hover:bg-accent active:bg-accent`}
             >
               <Text class={`${uiType("xs")} text-subtle`}>{tr("Remove", "移除")}</Text>
             </BaseButton>
@@ -542,7 +542,7 @@ export function PersonaForm(props: {
               <BaseButton
                 testID={`${tid}-preset-${preset.id}`}
                 onPress={() => choosePreset(preset)}
-                class={`${uiHeight(24)} shrink-0 items-center rounded-full border-[0.5px] px-2.5 ${PRESS} ${FOCUS_RING} ${
+                class={`${uiHeight(24)} shrink-0 flex-row items-center justify-center rounded-full border-[0.5px] px-2.5 ${PRESS} ${FOCUS_RING} ${
                   selected() ? "border-hairline-hover bg-accent" : "border-hairline hover:bg-accent"
                 }`}
               >

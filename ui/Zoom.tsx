@@ -37,6 +37,12 @@ export interface ZoomContent {
 const readZoomText = (value?: ZoomText): string | undefined => (typeof value === "function" ? value() : value);
 
 const zoomed = signal<ZoomContent | undefined>(undefined);
+let retainedZoomContent: ZoomContent | undefined;
+
+/** Test hook: the outgoing content the close transition still legitimately holds. */
+export function peekRetainedZoomContent(): ZoomContent | undefined {
+  return retainedZoomContent ?? zoomed();
+}
 
 /** Opens the zoom layer on the window — the same surface whatever it previews. */
 export function openZoom(content: ZoomContent) {
@@ -54,7 +60,17 @@ export function isZoomOpen() {
 
 /** The zoom layer itself, mounted once at the shell's root. */
 export function ZoomLayer() {
-  const shown = keepLast(() => zoomed());
+  const keptShown = keepLast(() => zoomed());
+  retainedZoomContent = undefined;
+  const shown = () => {
+    const value = keptShown();
+    if (value !== undefined) retainedZoomContent = value;
+    return value;
+  };
+  const releaseShown = () => {
+    retainedZoomContent = undefined;
+    keptShown.release();
+  };
   const isStage = () => shown()?.layout === "stage";
   const badge = () => readZoomText(shown()?.badge);
   const title = () => readZoomText(shown()?.title);
@@ -79,6 +95,7 @@ export function ZoomLayer() {
     <FloatingLayer
       open={zoomed() !== undefined}
       onClose={closeZoom}
+      onExit={releaseShown}
       closeLabel={tr("Close preview", "关闭预览")}
       frameClass="items-center justify-center"
       frameStyle={frameStyle()}

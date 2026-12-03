@@ -309,6 +309,29 @@ test("the unified persona panel renames and puts a custom avatar on every person
   await app.keyboard.press("escape");
 });
 
+test("a daemon-pushed avatar and clearAvatar update an open conversation's message bubbles live", async () => {
+  const push = (patch: Record<string, unknown>) => encodeURIComponent(JSON.stringify(patch));
+  const app = await launch({
+    "harness.then": `1800:persona:default:${push({ avatar: personaAvatarFixture.url })};12000:persona:default:${push({ avatar: null })}`,
+  });
+  await app.waitFor("text:What are we building?");
+  await app.press("id:sidebar-pip");
+  await openPersonaConversation(app);
+
+  await app.type("label:Message", "hello there");
+  await app.submit("label:Message");
+  await app.waitUntil(() => app.count("id:pip-message-avatar") > 0, { timeout: 20_000 });
+
+  await app.waitUntil(() => app.count("id:pip-message-avatar >> label:Super Agent avatar") > 0, { timeout: 6000 });
+  await app.waitUntil(() => app.count("id:pip-message-avatar >> label:Super Agent avatar") === 0, { timeout: 14000 });
+
+  await app.press("id:sidebar-recents >> text:Look around and tell me what this project is");
+  await app.waitUntil(() => app.count("id:persona-header") === 0);
+  await app.press("id:sidebar-pip");
+  await app.waitUntil(() => app.count("id:persona-header") === 1);
+  expect(app.count("id:pip-message-avatar >> label:Super Agent avatar")).toBe(0);
+});
+
 test("a custom persona avatar is the running cue in the sidebar and the tab strip", async () => {
   const now = Date.now();
   const base = {
@@ -374,7 +397,7 @@ test("a daemon-pushed persona rename and avatar refresh the sidebar, header and 
     }),
   );
   const app = await launch({
-    "harness.then": `900:persona:s_nova:${patch}`,
+    "harness.then": `2000:persona:s_nova:${patch}`,
     "harness.daemonSessions": JSON.stringify([
       {
         id: "s_nova",
@@ -398,7 +421,7 @@ test("a daemon-pushed persona rename and avatar refresh the sidebar, header and 
     ]),
   });
   await app.waitFor("text:What are we building?");
-  expect(app.count("id:sidebar-persona-nova >> text:Nova")).toBe(1);
+  await app.waitUntil(() => app.count("id:sidebar-persona-nova >> text:Nova") === 1, { timeout: 5000 });
 
   await app.waitUntil(() => app.count("id:sidebar-persona-nova >> text:Nova Prime") === 1, { timeout: 5000 });
   expect(app.count("id:sidebar-persona-nova >> text:Nova")).toBe(0);

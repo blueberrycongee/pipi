@@ -79,13 +79,13 @@ never does.
 
 | Mood | Eyes | Motion | When |
 |---|---|---|---|
-| `idle` | coat eyes (slit or round) | breathes (`scaleY`, 3.6s), tail wags (`0.12` rad, 3.6s), blinks every ~2.6–5.8s | Ready |
+| `idle` | coat eyes (slit or round) | one settling breath (`scaleY`, 3.6s), one tail wag (`0.12` rad, 3.6s), and at most one blink; then still | Ready |
 | `think` | round, up and toward the tail | floats and tilts (`-2.5°`, 2.2s), blinks every 2s | Model is reasoning |
 | `work` | coat eyes (cats widen pupils) | bobs (`translateY`) and wags tail (`0.35` rad, half a breath — `BREATH_MS` × 0.5) | A tool runs |
 | `write` | round, looking down | quick small bob and brisk tail wag (`0.18` rad, 0.3s) | Reply streams |
 | `happy` | upward arcs | one squash-and-jump (0.62s) with two quick tail wags | A run ended well |
 | `error` | crosses | one `headShake` (dogs hide smile/tongue) | A run failed |
-| `sleep` | flat lines | slow breath (`scaleY`, 4.2s; dogs tuck tongue in) | Starting; empty lists |
+| `sleep` | flat lines | one slow breath (`scaleY`, 4.2s; dogs tuck tongue in), then still | Starting; empty lists |
 
 `store/app.ts` → `pipMood` is the only place app state becomes a mood.
 
@@ -467,7 +467,7 @@ composer's glass, not underlined words: words do not stand on a picture.
 | Update card, size unknown | the drift's two breaths (3200ms) | `BREATH_MS × 2` ping-pong, Pip riding |
 | Streamed text pacer & veil | 16ms cadence, cut at word edges + 100–240ms fade, travelling word by word within 36ms | opacity only, zero offset (`StreamPacer` + `RowVeil`) |
 
-Motion explains a change; nothing loops except Pip, a spinner, the shared
+Motion explains a change; nothing loops except an active Pip, a spinner, the shared
 breath of the live labels, the input caret, and the update track's drift.
 Tempo follows what moves. A control answering input — a hover, a press, a
 popup — is agile on purpose: speed there is respect, and the crisp easings

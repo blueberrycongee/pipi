@@ -1,4 +1,4 @@
-import { cleanup, createAnimatedValue, effect, keymap, Overlay, platform, reduceMotion, signal, Text, untracked, View } from "nsh";
+import { Animated, Canvas, cleanup, createAnimatedValue, effect, keymap, Overlay, platform, reduceMotion, signal, Text, token, untracked, View } from "nsh";
 import type { ContextMenuEvent, InputRef, MouseEvent, PressEvent, ViewRef } from "nsh";
 import { Input } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
@@ -321,6 +321,44 @@ function RenameField(props: { persona: ReturnType<typeof usePersona> }) {
 
 const NO_RECT = { x: 0, y: 0, width: 0, height: TILE_HEIGHT };
 
+function PersonaWorkArc() {
+  const size = 34;
+  const turn = createAnimatedValue(0);
+  effect(() => {
+    if (reduceMotion()) return;
+    const animation = Animated.keyframes(turn, { keyframes: [0, 1], duration: 1250, easing: "linear", iterations: "infinite" });
+    void animation.start();
+    cleanup(() => animation.stop());
+  });
+  cleanup(() => void turn.stop());
+  const rotate = turn.interpolate({ inputRange: [0, 1], outputRange: ["0deg", "360deg"] });
+  return (
+    <View style={{ width: size, height: size, transform: [{ rotate }] }} accessibilityElementsHidden>
+      <Canvas
+        style={{ width: size, height: size }}
+        draw={(cx, { width }) => {
+          const middle = width / 2;
+          const radius = middle - 1;
+          cx.lineWidth = 1.5;
+          cx.lineCap = "round";
+          cx.strokeStyle = token("brand");
+          cx.globalAlpha = reduceMotion() ? 0.52 : 0.16;
+          cx.beginPath();
+          cx.arc(middle, middle, radius, 0, Math.PI * 2);
+          cx.stroke();
+          if (!reduceMotion()) {
+            cx.globalAlpha = 0.92;
+            cx.beginPath();
+            cx.arc(middle, middle, radius, -Math.PI / 2, -Math.PI / 2 + (Math.PI * 2 * 110) / 360);
+            cx.stroke();
+          }
+          cx.globalAlpha = 1;
+        }}
+      />
+    </View>
+  );
+}
+
 /**
  * A pinned Super Agent: a tile that is its avatar and nothing else — the name
  * and what it is doing are the tooltip's. The tile lies where a release now
@@ -337,7 +375,6 @@ function PersonaTile(props: { persona: () => PersonaListEntry }) {
   const stretch = createStretch();
   const appear = useArrival(id);
   const appearScale = appear.interpolate({ inputRange: [0, 1], outputRange: [0.86, 1] });
-  const breath = createAnimatedValue(1);
   let laidWidth = untracked(boardWidth);
   effect(() => {
     const at = rect();
@@ -352,19 +389,10 @@ function PersonaTile(props: { persona: () => PersonaListEntry }) {
       stretch.update(at.width, animate);
     });
   });
-  effect(() => {
-    const on = persona.working() && !reduceMotion();
-    untracked(() => {
-      void breath.stop();
-      breath.set(1);
-      if (on) void breath.keyframes([1, 0.35, 1], { duration: 1600, easing: "easeInOut", iterations: "infinite" });
-    });
-  });
   cleanup(() => {
     x.stop();
     y.stop();
     stretch.stop();
-    void breath.stop();
   });
   const anchor = signal<ViewRef | undefined>(undefined);
   effect(() => {
@@ -423,20 +451,26 @@ function PersonaTile(props: { persona: () => PersonaListEntry }) {
           ref={(node: ViewRef | undefined) => anchor.set(node)}
           class="pointer-events-none absolute h-8 w-9 opacity-0"
         />
-        <View class="size-7 items-center justify-center overflow-hidden rounded-full">
-          <PersonaAvatar
-            avatar={() => entry().avatar}
-            coat={() => personaCoatOf(entry())}
-            size={24}
-            mood={persona.working() ? "work" : "idle"}
-            still={!persona.working()}
-          />
+        <View class="relative size-[34px] items-center justify-center">
+          <Presence
+            show={persona.working()}
+            duration={160}
+            testID={`${testID}-running`}
+            accessibilityLabel={tr("Working", "正在处理")}
+            class="pointer-events-none absolute inset-0"
+          >
+            <PersonaWorkArc />
+          </Presence>
+          <View class="size-7 items-center justify-center overflow-hidden rounded-full">
+            <PersonaAvatar
+              avatar={() => entry().avatar}
+              coat={() => personaCoatOf(entry())}
+              size={24}
+              mood={persona.working() ? "work" : "idle"}
+              still
+            />
+          </View>
         </View>
-      </View>
-      <View class="pointer-events-none absolute bottom-1.5 right-1.5">
-        <Presence show={persona.working()} duration={160} testID={`${testID}-running`} accessibilityLabel={tr("Working", "正在处理")} class="size-1.5">
-          <View class="size-1.5 rounded-full bg-brand" style={{ opacity: breath }} />
-        </Presence>
       </View>
       <View class="pointer-events-none absolute right-1 top-1 flex-row items-center justify-end">
         <Presence

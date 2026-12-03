@@ -34,6 +34,7 @@ export function PersonaAvatar(props: {
   const custom = () => Boolean(avatar()) && !failed();
   const workPulse = createAnimatedValue(1);
   effect(() => {
+    void workPulse.stop();
     const working = custom() && (props.mood ?? "idle") === "work" && !(props.still ?? true) && !reduceMotion();
     if (!working) {
       workPulse.set(1);

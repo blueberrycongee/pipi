@@ -295,7 +295,7 @@ export function PersonaHeader(props: {
               const current = persona();
               if (current) void resetPersonalAgentAvatar(current.id);
             }}
-            class={`${uiHeight(24)} items-center rounded-full px-2 ${PRESS} ${FOCUS_RING} hover:bg-accent active:bg-accent`}
+            class={`${uiHeight(24)} flex-row items-center justify-center rounded-full px-2 ${PRESS} ${FOCUS_RING} hover:bg-accent active:bg-accent`}
           >
             <Text class={`${uiType("xs")} text-subtle`}>{tr("Reset", "恢复默认")}</Text>
           </BaseButton>

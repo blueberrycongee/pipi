@@ -87,13 +87,23 @@ export function Reveal(props: {
  * `<Presence>` keeps rendering its outgoing content until unmount instead of
  * blanking on the first exit frame.
  */
-export function keepLast<T>(read: () => T | undefined, initial?: T): () => T | undefined {
+export interface KeptLast<T> {
+  (): T | undefined;
+  /** Drops the outgoing value once its exit has finished; the next read starts clean. */
+  release: () => void;
+}
+
+export function keepLast<T>(read: () => T | undefined, initial?: T): KeptLast<T> {
   let held = initial;
-  return () => {
+  const kept = (() => {
     const next = read();
     if (next !== undefined) held = next;
     return next ?? held;
+  }) as KeptLast<T>;
+  kept.release = () => {
+    held = initial;
   };
+  return kept;
 }
 
 /**
@@ -255,6 +265,8 @@ export function FloatingLayer(props: {
   frameStyle?: ViewStyle;
   panelClass?: string;
   testID?: string;
+  /** Called once a close transition has fully unmounted the layer. */
+  onExit?: () => void;
   children: JSX.Element;
 }) {
   const parentActive = LayerActive();
@@ -313,6 +325,7 @@ export function FloatingLayer(props: {
             panelOpacity.set(0);
             mounted.set(false);
           });
+          props.onExit?.();
           return;
         }
         const ms = 140;
@@ -321,7 +334,10 @@ export function FloatingLayer(props: {
         void panelScale.timing(0.98, { duration: ms, easing: EASING.exit });
         void panelY.timing(6, { duration: ms, easing: EASING.exit });
         exitTimer = setTimeout(() => {
-          if (seq === mySeq) mounted.set(false);
+          if (seq === mySeq) {
+            mounted.set(false);
+            props.onExit?.();
+          }
         }, ms + 10);
       }
     });
