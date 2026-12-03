@@ -2,7 +2,6 @@ import { Animated, createAnimatedValue, mount, signal, Text, View } from "nsh";
 import type { AnimatedValue } from "nsh";
 import { DotMatrixSpinner, _setDotMatrixSpinnerProbe } from "../ui/DotMatrixSpinner";
 import { _breathValueForProbe, useBreathingOpacity } from "../ui/motion";
-import { PersonaWorkArc, _setPersonaWorkArcProbe } from "../views/PipRow";
 
 // The foreground-gating probe stage: one of each running loop the window gates
 // on `appForeground()`, each handing its animated value over so the test can
@@ -13,7 +12,6 @@ const sampleText = signal("S:");
 const channels = new Map<string, AnimatedValue>();
 
 _setDotMatrixSpinnerProbe((phase) => channels.set("spinner", phase));
-_setPersonaWorkArcProbe((turn) => channels.set("arc", turn));
 
 function BreathLane() {
   const opacity = useBreathingOpacity(() => true);
@@ -47,7 +45,6 @@ mount(() => (
   <View class="flex-1 bg-background">
     <View class="flex-1 items-center justify-center gap-6">
       <DotMatrixSpinner size={14} />
-      <PersonaWorkArc />
       <BreathLane />
     </View>
     <View class="absolute bottom-1 left-2">

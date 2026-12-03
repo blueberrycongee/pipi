@@ -1,5 +1,5 @@
-import { Animated, Canvas, cleanup, createAnimatedValue, effect, keymap, Overlay, platform, reduceMotion, signal, Text, token, untracked, View } from "nsh";
-import type { AnimatedValue, ContextMenuEvent, InputRef, MouseEvent, PressEvent, ViewRef } from "nsh";
+import { cleanup, createAnimatedValue, effect, keymap, Overlay, platform, reduceMotion, signal, Text, untracked, View } from "nsh";
+import type { ContextMenuEvent, InputRef, MouseEvent, PressEvent, ViewRef } from "nsh";
 import { Input } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 import { tr, tf } from "../lib/i18n";
@@ -23,7 +23,7 @@ import {
 import { openDaemonSessionTab } from "../store/tabs";
 import { openSplit, splitTarget, type SplitTarget } from "../store/split";
 import { IconButton } from "../ui/Button";
-import { appForeground, EASING } from "../ui/motion";
+import { EASING } from "../ui/motion";
 import { incomingPersonaIds, landingPersonaIds, registerPersonaBirthRow } from "../ui/persona-birth";
 import { uiHeight, uiRowHeight, uiScale, uiType } from "../ui/typography";
 import { FOCUS_RING, HOVER_REVEAL, PRESS, PRESS_SCALE } from "../ui/styles";
@@ -320,51 +320,6 @@ function RenameField(props: { persona: ReturnType<typeof usePersona> }) {
 
 const NO_RECT = { x: 0, y: 0, width: 0, height: TILE_HEIGHT };
 
-/** Test-only: hands each mounted arc's turn value to a probe stage, as `_setPipMotionObserver` does for the mascot. */
-let workArcProbe: ((turn: AnimatedValue) => void) | null = null;
-export function _setPersonaWorkArcProbe(probe: ((turn: AnimatedValue) => void) | null) {
-  workArcProbe = probe;
-}
-
-export function PersonaWorkArc() {
-  const size = 34;
-  const turn = createAnimatedValue(0);
-  workArcProbe?.(turn);
-  effect(() => {
-    if (reduceMotion() || !appForeground()) return;
-    const animation = Animated.keyframes(turn, { keyframes: [0, 1], duration: 1250, easing: "linear", iterations: "infinite" });
-    void animation.start();
-    cleanup(() => animation.stop());
-  });
-  cleanup(() => void turn.stop());
-  const rotate = turn.interpolate({ inputRange: [0, 1], outputRange: ["0deg", "360deg"] });
-  return (
-    <View style={{ width: size, height: size, transform: [{ rotate }] }} accessibilityElementsHidden>
-      <Canvas
-        style={{ width: size, height: size }}
-        draw={(cx, { width }) => {
-          const middle = width / 2;
-          const radius = middle - 1;
-          cx.lineWidth = 1.5;
-          cx.lineCap = "round";
-          cx.strokeStyle = token("brand");
-          cx.globalAlpha = reduceMotion() ? 0.52 : 0.16;
-          cx.beginPath();
-          cx.arc(middle, middle, radius, 0, Math.PI * 2);
-          cx.stroke();
-          if (!reduceMotion()) {
-            cx.globalAlpha = 0.92;
-            cx.beginPath();
-            cx.arc(middle, middle, radius, -Math.PI / 2, -Math.PI / 2 + (Math.PI * 2 * 110) / 360);
-            cx.stroke();
-          }
-          cx.globalAlpha = 1;
-        }}
-      />
-    </View>
-  );
-}
-
 /**
  * A pinned Super Agent: a tile that is its avatar and nothing else — the name
  * and what it is doing are the tooltip's. The tile lies where a release now
@@ -452,30 +407,33 @@ function PersonaTile(props: { persona: () => PersonaListEntry }) {
           }`}
           style={{ transform: [{ scaleX: stretch.value }] }}
         />
+        <Presence
+          show={persona.working()}
+          duration={160}
+          scaleFrom={1}
+          testID={`${testID}-running`}
+          accessibilityLabel={tr("Working", "正在处理")}
+          class="pointer-events-none absolute inset-0"
+        >
+          <View
+            class="size-full rounded-xl corner-squircle border-[1.25px] border-brand/55 bg-brand/[0.045] dark:border-brand-text/60 dark:bg-brand-text/[0.06]"
+            style={{ transform: [{ scaleX: stretch.value }] }}
+            accessibilityElementsHidden
+          />
+        </Presence>
         {/* Where a newborn Super Agent's flight ends: the avatar, as a row's would be. */}
         <View
           ref={(node: ViewRef | undefined) => anchor.set(node)}
           class="pointer-events-none absolute h-8 w-9 opacity-0"
         />
-        <View class="relative size-[34px] items-center justify-center">
-          <Presence
-            show={persona.working()}
-            duration={160}
-            testID={`${testID}-running`}
-            accessibilityLabel={tr("Working", "正在处理")}
-            class="pointer-events-none absolute inset-0"
-          >
-            <PersonaWorkArc />
-          </Presence>
-          <View class="size-7 items-center justify-center overflow-hidden rounded-full">
-            <PersonaAvatar
-              avatar={() => entry().avatar}
-              coat={() => personaCoatOf(entry())}
-              size={24}
-              mood={persona.working() ? "work" : "idle"}
-              still
-            />
-          </View>
+        <View class="size-7 items-center justify-center overflow-hidden rounded-full">
+          <PersonaAvatar
+            avatar={() => entry().avatar}
+            coat={() => personaCoatOf(entry())}
+            size={24}
+            mood={persona.working() ? "work" : "idle"}
+            still
+          />
         </View>
       </View>
       <View class="pointer-events-none absolute right-1 top-1 flex-row items-center justify-end">

@@ -8,7 +8,7 @@ import { expect, open, test } from "nsh/test";
 //
 //   nsh test ForegroundGating.test.tsx
 
-test("the dot matrix, the persona work arc and the shared breath all freeze while the window is not in use", async () => {
+test("the dot matrix and the shared breath all freeze while the window is not in use", async () => {
   const app = await open("./dev/ForegroundGatingStage.tsx", {
     width: 640,
     height: 480,
@@ -39,7 +39,7 @@ test("the dot matrix, the persona work arc and the shared breath all freeze whil
 
   await app.wait(400);
   const foreground = await collect(5, 130);
-  expect(movingChannels(foreground)).toEqual(["arc", "breath", "control", "spinner"]);
+  expect(movingChannels(foreground)).toEqual(["breath", "control", "spinner"]);
 
   await app.setLifecycle("background");
   // Past the breath's short settle: every gated channel holds exactly one value —
@@ -51,7 +51,7 @@ test("the dot matrix, the persona work arc and the shared breath all freeze whil
   await app.setLifecycle("active");
   await app.wait(300);
   const resumed = await collect(5, 130);
-  expect(movingChannels(resumed)).toEqual(["arc", "breath", "control", "spinner"]);
+  expect(movingChannels(resumed)).toEqual(["breath", "control", "spinner"]);
 });
 
 test("the mascot's loops rest while the window is not in use and start again on its return", async () => {

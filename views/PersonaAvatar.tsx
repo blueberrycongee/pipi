@@ -1,8 +1,8 @@
-import { cleanup, createAnimatedValue, effect, Image, reduceMotion, signal, untracked, View } from "nsh";
+import { effect, Image, signal, untracked, View } from "nsh";
 import { tr } from "../lib/i18n";
 import type { CoatId, Mood } from "../mascot/geometry";
 import { Pip } from "../mascot/Pip";
-import { appForeground, BREATH_MS } from "../ui/motion";
+import { appForeground } from "../ui/motion";
 
 /**
  * A persona's circular avatar: its copied image when one is set, the Pip mascot
@@ -32,17 +32,6 @@ export function PersonaAvatar(props: {
     }
   });
   const custom = () => Boolean(avatar()) && !failed();
-  const workPulse = createAnimatedValue(1);
-  effect(() => {
-    void workPulse.stop();
-    const working = custom() && (props.mood ?? "idle") === "work" && !(props.still ?? true) && !reduceMotion() && appForeground();
-    if (!working) {
-      workPulse.set(1);
-      return;
-    }
-    void workPulse.keyframes([1, 0.94, 1], { duration: BREATH_MS / 2, easing: "easeInOut", iterations: "infinite" });
-  });
-  cleanup(() => void workPulse.stop());
   return (
     <If
       when={custom()}
@@ -56,7 +45,7 @@ export function PersonaAvatar(props: {
         testID={props.testID}
         accessibilityLabel={props.accessibilityLabel ?? tr("Super Agent avatar", "Super Agent 头像")}
         class={`overflow-hidden rounded-full bg-card ${props.framed ? "" : "size-full"}`}
-        style={{ ...(props.framed ? { width: props.size, height: props.size } : {}), transform: [{ scale: workPulse }] }}
+        style={props.framed ? { width: props.size, height: props.size } : undefined}
       >
         <Image src={avatar()!} class="size-full" style={{ objectFit: "cover" }} onError={() => failed.set(true)} />
       </View>

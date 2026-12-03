@@ -405,7 +405,10 @@ test("reduced motion lands every move at once", async () => {
 test("a tile shows unread and running, and its tooltip names it", async () => {
   const app = await launch({
     prefs: { pinnedPersonalAgentIds: ["default", "researcher", "writer"] },
-    extra: { researcher: { unread: true, unreadCount: 3 }, writer: { status: "working" } },
+    extra: {
+      researcher: { unread: true, unreadCount: 3 },
+      writer: { status: "working", unread: true, unreadCount: 2, avatar: personaAvatarFixture.url },
+    },
   });
   await app.waitFor("id:sidebar-persona-researcher");
   expect(app.count("id:sidebar-persona-researcher-unread")).toBe(1);
@@ -416,13 +419,28 @@ test("a tile shows unread and running, and its tooltip names it", async () => {
   expect(app.count("id:sidebar-persona-writer-running")).toBe(1);
   expect(app.count("id:sidebar-pip-running")).toBe(0);
   expect(app.count("id:sidebar-persona-researcher-running")).toBe(0);
+  expect(app.accessibility("id:sidebar-persona-writer-running")?.label).toBe("Working");
+
+  const tile = app.layout("id:sidebar-persona-writer")!;
+  const running = app.layout("id:sidebar-persona-writer-running")!;
+  expect(running.x).toBe(tile.x);
+  expect(running.y).toBe(tile.y);
+  expect(running.width).toBe(tile.width);
+  expect(running.height).toBe(tile.height);
+  const avatar = app.layout("id:sidebar-persona-writer >> label:Super Agent avatar")!;
+  expect(Math.round(avatar.width)).toBe(28);
+  expect(Math.round(avatar.height)).toBe(28);
+  expect(app.count("id:sidebar-persona-writer-unread")).toBe(1);
+  expect(app.count("id:sidebar-persona-writer-unread >> text:2")).toBe(1);
+  expect(app.accessibility("id:sidebar-persona-writer-unread")?.label).toBe("2 unread messages");
+  expect(app.viewStyle("id:sidebar-persona-writer-unread")?.effectiveOpacity).toBe(1);
 
   await app.hover("id:sidebar-persona-researcher");
   await app.wait(600);
   await app.waitFor("text:Researcher · 3 unread messages");
   await app.hover("id:sidebar-persona-writer");
   await app.wait(600);
-  await app.waitFor("text:Writer · Working");
+  await app.waitFor("text:Writer · Working · 2 unread messages");
 });
 
 test("a modified or middle press opens a tile in a new tab", async () => {

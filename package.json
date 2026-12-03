@@ -1,6 +1,6 @@
 {
   "name": "pipi",
-  "version": "0.2.72",
+  "version": "0.2.73",
   "private": true,
   "description": "A native desktop control surface for coding agents, built with Native Shell (nsh)",
   "type": "module",
