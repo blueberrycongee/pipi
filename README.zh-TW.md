@@ -26,7 +26,7 @@ pipi 是一款用 [nsh](https://nsh.dev) 寫的跨平台原生桌面應用（不
 
 ## 一個視窗，所有代理程式
 
-pipi 會自動偵測本機已安裝的代理程式：目前內建支援 **19 種**，也可以新增任何 ACP 相容指令。完整清單見下文。
+pipi 會自動偵測本機已安裝的代理程式：目前內建支援 **20 種**，也可以新增任何 ACP 相容指令。完整清單見下文。
 
 - **並行而不互相打斷。** 切換工作階段不會打斷正在執行的任務；背景進度、等待核准和未讀答案，在側邊欄就能看到。
 - **同一個任務，多個代理程式一起做。** `⌘⇧O` 把同一個任務同時交給多個代理程式，各自建立工作階段、各自作答，方便你並排比較。
@@ -91,9 +91,9 @@ Pip 是預設的 Super Agent，釘選在側邊欄頂部。它不是每次任務�
 
 ## 支援的編碼代理程式
 
-**內建（19 種）：**
+**內建（20 種）：**
 
-Pi · Claude Code · Codex · Devin · Cursor · OpenCode · Gemini CLI · GitHub Copilot · Grok · Goose · Kimi Code · Qwen Code · Qoder CLI · DeepSeek Harness · Antigravity · Hermes · Kiro · Factory Droid · Amp
+Pi · Claude Code · Codex · Devin · Cursor · OpenCode · Gemini CLI · GitHub Copilot · Grok · Goose · Kimi Code · Qwen Code · MiniMax Code · Qoder CLI · DeepSeek Harness · Antigravity · Hermes · Kiro · Factory Droid · Amp
 
 **自訂：** 任何 ACP 相容指令（本機執行檔、`npx` 或 `uvx`）。
 

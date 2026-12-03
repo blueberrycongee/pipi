@@ -71,6 +71,7 @@ const BUILTIN_ACP_PRESETS = {
   goose: { binary: "goose", args: ["acp"] },
   kimi: { binary: "kimi", args: ["acp"], envVar: "MOONSHOT_API_KEY" },
   qwen: { binary: "qwen", args: ["--acp"], envVar: "DASHSCOPE_API_KEY" },
+  minimax: { binary: "mcode", fallbackBinaries: ["minimax-code"], args: ["acp"], envVar: "MINIMAX_API_KEY" },
   qoder: { binary: "qodercli", fallbackBinaries: ["qoder"], args: ["--acp"], envVar: "QODER_PERSONAL_ACCESS_TOKEN" },
   dsh: { binary: "dsh", args: ["--profile", "acp"], envVar: "DEEPSEEK_API_KEY" },
   // Plain `acp`: --process-per-session wedged requests when the front exited and
@@ -130,6 +131,7 @@ const AGENT_NAMES = {
   goose: "Goose",
   kimi: "Kimi Code",
   qwen: "Qwen Code",
+  minimax: "MiniMax Code",
   qoder: "Qoder CLI",
   dsh: "DeepSeek Harness",
   antigravity: "Antigravity",

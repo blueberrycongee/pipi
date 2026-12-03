@@ -26,7 +26,7 @@ pipi 是一款用 [nsh](https://nsh.dev) 写的跨平台原生桌面应用（不
 
 ## 一个窗口，所有智能体
 
-pipi 会自动发现本机已安装的智能体：当前内置支持 **19 种**，也可以添加任何 ACP 兼容命令。完整清单见下文。
+pipi 会自动发现本机已安装的智能体：当前内置支持 **20 种**，也可以添加任何 ACP 兼容命令。完整清单见下文。
 
 - **并行而不互相打断。** 切换会话不会掐断正在跑的任务；后台进度、等待审批和未读答案，在侧边栏就能看到。
 - **同一任务，几家一起做。** `⌘⇧O` 把同一个任务同时交给多个智能体，各自开会话、各自作答，方便你并排比较。
@@ -91,9 +91,9 @@ Pip 是默认的 Super Agent，钉在侧边栏顶部。它不是每次任务都�
 
 ## 支持的编码智能体
 
-**内置（19 种）：**
+**内置（20 种）：**
 
-Pi · Claude Code · Codex · Devin · Cursor · OpenCode · Gemini CLI · GitHub Copilot · Grok · Goose · Kimi Code · Qwen Code · Qoder CLI · DeepSeek Harness · Antigravity · Hermes · Kiro · Factory Droid · Amp
+Pi · Claude Code · Codex · Devin · Cursor · OpenCode · Gemini CLI · GitHub Copilot · Grok · Goose · Kimi Code · Qwen Code · MiniMax Code · Qoder CLI · DeepSeek Harness · Antigravity · Hermes · Kiro · Factory Droid · Amp
 
 **自定义：** 任何 ACP 兼容命令（本地二进制、`npx` 或 `uvx`）。
 

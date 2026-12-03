@@ -560,7 +560,7 @@ need it.
 - **AgentLogo**: another company's mark, drawn from their own art in a square
   (`ui/AgentLogo.tsx`). It is the one place brand colour is allowed: a mark
   paints in its `agent-*` token (DeepSeek blue, Qwen purple, Claude clay, Amp
-  red, Kiro purple, the Gemini spark and Antigravity arch washes) and only
+  red, Kiro purple, the MiniMax waveform, Gemini spark and Antigravity arch washes) and only
   while that CLI is present — an unavailable agent drops to `tone`, so a
   greyed row stays quiet. Companies whose marks have no colour of their own
   (OpenAI, Copilot, Cursor, Grok, OpenCode, Devin, Goose, Kimi, Hermes, Droid)

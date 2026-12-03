@@ -161,6 +161,56 @@ async function negotiateFakeAcp(t, capability, extraEnv = {}) {
   return created.params?.mcpServers?.[0];
 }
 
+function writeFakeMiniMaxAcp(dir) {
+  const file = path.join(dir, "fake-minimax-acp.mjs");
+  const logFile = path.join(dir, "fake-minimax-log.jsonl");
+  fs.writeFileSync(logFile, "");
+  fs.writeFileSync(
+    file,
+    `import fs from "node:fs";
+const logFile = process.env.FAKE_MINIMAX_ACP_LOG;
+const log = (record) => fs.appendFileSync(logFile, JSON.stringify(record) + "\\n");
+log({ event: "start", argv: process.argv.slice(2), minimaxKey: process.env.MINIMAX_API_KEY || "" });
+const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buf += chunk;
+  for (let at = buf.indexOf("\\n"); at >= 0; at = buf.indexOf("\\n")) {
+    const line = buf.slice(0, at);
+    buf = buf.slice(at + 1);
+    if (!line.trim()) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          protocolVersion: 1,
+          agentCapabilities: { mcpCapabilities: { http: true }, sessionCapabilities: { resume: {} } },
+          agentInfo: { name: "fake-minimax-code", version: "1" },
+        },
+      });
+    } else if (msg.method === "session/new") {
+      log({ method: msg.method, params: msg.params });
+      send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "fake-minimax-session", models: { currentModelId: "fake", availableModels: [{ modelId: "fake", name: "Fake MiniMax" }] } } });
+    } else if (msg.method === "session/prompt") {
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: msg.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } } } });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    } else if (msg.id !== undefined) {
+      send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    }
+  }
+});
+`,
+    { mode: 0o755 },
+  );
+  const binDir = path.join(dir, "bin");
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.writeFileSync(path.join(binDir, "mcode"), `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(file)} "$@"\n`, { mode: 0o755 });
+  return { binDir, logFile };
+}
+
 function assertStdioAcpServer(server) {
   assert.equal(server?.name, "pipi");
   assert.equal(server?.type, undefined);
@@ -194,6 +244,48 @@ test("ACP v2 session.mcp.http capability also negotiates the daemon HTTP MCP end
   const server = await negotiateFakeAcp(t, "v2");
   assert.equal(server?.type, "http");
   assert.equal(server?.url, ORCHESTRATOR_URL);
+});
+
+test("MiniMax Code's built-in preset launches `mcode acp` with MINIMAX_API_KEY and HTTP MCP", async (t) => {
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-minimax-acp-"));
+  t.after(() => fs.rmSync(fixture, { recursive: true, force: true }));
+  const { binDir, logFile } = writeFakeMiniMaxAcp(fixture);
+  const bridge = startBridge(
+    t,
+    {
+      cwd: fixture,
+      agentId: "minimax",
+      driver: "acp",
+      runtimeMode: "full-access",
+      orchestratorUrl: ORCHESTRATOR_URL,
+      orchestratorToken: ORCHESTRATOR_TOKEN,
+    },
+    {
+      PATH: `${binDir}${path.delimiter}/usr/bin${path.delimiter}/bin`,
+      PIPI_LOGIN_PATH: binDir,
+      MINIMAX_API_KEY: "",
+      FAKE_MINIMAX_ACP_LOG: logFile,
+    },
+  );
+  fs.mkdirSync(path.join(bridge.home, "agent"), { recursive: true });
+  fs.writeFileSync(path.join(bridge.home, "agent", "auth.json"), JSON.stringify({ "agent:minimax": { type: "api_key", key: "minimax-test-key" } }));
+
+  await bridge.ok("get_available_models");
+  const entries = fs
+    .readFileSync(logFile, "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+  const started = entries.find((entry) => entry.event === "start");
+  assert.deepEqual(started?.argv, ["acp"]);
+  assert.equal(started?.minimaxKey, "minimax-test-key");
+  const created = entries.find((entry) => entry.method === "session/new");
+  assert.deepEqual(created?.params?.mcpServers?.[0], {
+    type: "http",
+    name: "pipi",
+    url: ORCHESTRATOR_URL,
+    headers: [{ name: "Authorization", value: `Bearer ${ORCHESTRATOR_TOKEN}` }],
+  });
 });
 
 function writeFakeJsonlAgent(dir, name, lines) {

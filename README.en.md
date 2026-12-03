@@ -26,7 +26,7 @@ pipi is a cross-platform native desktop app written with [nsh](https://nsh.dev) 
 
 ## One window, every agent
 
-pipi discovers the agents already on your machine. **Nineteen harnesses** are built in, and any ACP-compatible command can be added — the full list is below.
+pipi discovers the agents already on your machine. **Twenty harnesses** are built in, and any ACP-compatible command can be added — the full list is below.
 
 - **Parallel work stays parallel.** Switching sessions never cuts off a run; background progress, pending approvals, and unread answers are visible in the sidebar.
 - **Send one task to several agents.** `⌘⇧O` starts the same task in separate sessions, each with its own agent, so you can compare the answers side by side.
@@ -91,9 +91,9 @@ Get the latest build from [GitHub Releases](https://github.com/blueberrycongee/p
 
 ## Supported Agents
 
-**Built in (19):**
+**Built in (20):**
 
-Pi · Claude Code · Codex · Devin · Cursor · OpenCode · Gemini CLI · GitHub Copilot · Grok · Goose · Kimi Code · Qwen Code · Qoder CLI · DeepSeek Harness · Antigravity · Hermes · Kiro · Factory Droid · Amp
+Pi · Claude Code · Codex · Devin · Cursor · OpenCode · Gemini CLI · GitHub Copilot · Grok · Goose · Kimi Code · Qwen Code · MiniMax Code · Qoder CLI · DeepSeek Harness · Antigravity · Hermes · Kiro · Factory Droid · Amp
 
 **Custom:** any ACP-compatible command (a local binary, `npx`, or `uvx`).
 

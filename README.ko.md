@@ -26,7 +26,7 @@ pipi는 [nsh](https://nsh.dev)로 만든 크로스 플랫폼 네이티브 데스
 
 ## 하나의 창, 모든 에이전트
 
-pipi는 컴퓨터에 설치된 에이전트를 자동으로 찾습니다. **19종**을 기본 지원하며, ACP 호환 명령은 무엇이든 추가할 수 있습니다. 전체 목록은 아래에 있습니다.
+pipi는 컴퓨터에 설치된 에이전트를 자동으로 찾습니다. **20종**을 기본 지원하며, ACP 호환 명령은 무엇이든 추가할 수 있습니다. 전체 목록은 아래에 있습니다.
 
 - **여러 작업이 서로를 방해하지 않습니다.** 세션을 전환해도 실행 중인 작업은 끊기지 않습니다. 백그라운드 진행 상황, 승인 대기, 읽지 않은 답변은 사이드바에서 확인할 수 있습니다.
 - **하나의 작업을 여러 에이전트에게 맡깁니다.** `⌘⇧O`를 누르면 같은 작업을 여러 세션에서 동시에 시작해 각기 다른 에이전트에게 맡길 수 있습니다. 답변을 나란히 비교하기 좋습니다.
@@ -91,9 +91,9 @@ Super Agent를 더 만들 수도 있습니다. 각 Super Agent는 자체 폴더,
 
 ## 지원하는 코딩 에이전트
 
-**기본 내장(19종):**
+**기본 내장(20종):**
 
-Pi · Claude Code · Codex · Devin · Cursor · OpenCode · Gemini CLI · GitHub Copilot · Grok · Goose · Kimi Code · Qwen Code · Qoder CLI · DeepSeek Harness · Antigravity · Hermes · Kiro · Factory Droid · Amp
+Pi · Claude Code · Codex · Devin · Cursor · OpenCode · Gemini CLI · GitHub Copilot · Grok · Goose · Kimi Code · Qwen Code · MiniMax Code · Qoder CLI · DeepSeek Harness · Antigravity · Hermes · Kiro · Factory Droid · Amp
 
 **사용자 지정:** 어떤 ACP 호환 명령이든 추가할 수 있습니다(로컬 실행 파일, `npx`, `uvx`).
 

@@ -140,6 +140,33 @@ function checkKimiAuth() {
   return "CLI ready";
 }
 
+function checkMiniMaxAuth() {
+  const key = resolveAgentApiKey("minimax", "MINIMAX_API_KEY");
+  if (key) return key.source === "auth" ? "API key saved" : "MINIMAX_API_KEY in env";
+  const home = os.homedir();
+  const override = process.env.MINIMAX_DATA_DIR?.trim() || process.env.MAVIS_DATA_DIR?.trim();
+  const candidates = override
+    ? [override]
+    : [
+        path.join(home, ".minimax"),
+        path.join(home, ".minimax-code"),
+        path.join(home, ".mcode"),
+        path.join(home, ".config", "minimax"),
+        path.join(home, ".config", "mcode"),
+      ];
+  const existing = [...new Set(candidates)].filter((dir) => fs.existsSync(dir));
+  const authFiles = ["auth.json", "auth.lastgood.json"];
+  const legacyAuthFiles = [...authFiles, "credentials", "credentials.json", "token.json", "oauth.json"];
+  const signedIn = existing.some(
+    (dir) =>
+      legacyAuthFiles.some((name) => fs.existsSync(path.join(dir, name))) ||
+      authFiles.some((name) => fs.existsSync(path.join(dir, "auth", name))),
+  );
+  if (signedIn) return "Signed in";
+  if (existing.length) return "CLI ready";
+  return "Installed (run `mcode login` to sign in)";
+}
+
 function checkGenericAuth(id, envVar, configDir) {
   return () => {
     const key = envVar ? resolveAgentApiKey(id, envVar) : undefined;
@@ -350,6 +377,23 @@ const SPECS = [
     docsUrl: "https://github.com/QwenLM/qwen-code",
     category: "acp",
     authFn: checkGenericAuth("qwen", "DASHSCOPE_API_KEY", path.join(os.homedir(), ".qwen")),
+  },
+  {
+    id: "minimax",
+    name: "MiniMax Code",
+    driver: "acp",
+    protocol: "acp",
+    binary: "mcode",
+    fallbackBinaries: ["minimax-code"],
+    description: "MiniMax Code CLI coding agent (`mcode acp`).",
+    models: defaultModelEntry("minimax", "MiniMax Code"),
+    supportedRuntimeModes: ["approval-required", "auto-accept-edits", "full-access"],
+    supportsResume: true,
+    envVar: "MINIMAX_API_KEY",
+    installCommand: "npm install -g @minimax-ai/code",
+    docsUrl: "https://code.minimax.io/docs/cli/quick-start",
+    category: "acp",
+    authFn: checkMiniMaxAuth,
   },
   {
     id: "qoder",

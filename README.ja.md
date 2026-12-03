@@ -26,7 +26,7 @@ pipi は、[nsh](https://nsh.dev) で書かれたクロスプラットフォー�
 
 ## ひとつのウィンドウに、すべてのエージェント
 
-pipi は、マシンにインストール済みのエージェントを自動で見つけます。現在 **19 種類** が組み込み済みで、ACP 互換のコマンドなら追加もできます。一覧は下記のとおりです。
+pipi は、マシンにインストール済みのエージェントを自動で見つけます。現在 **20 種類** が組み込み済みで、ACP 互換のコマンドなら追加もできます。一覧は下記のとおりです。
 
 - **並行作業は並行のまま。** セッションを切り替えても、実行中のタスクは止まりません。バックグラウンドの進行、承認待ち、未読の回答はサイドバーで確認できます。
 - **同じタスクを複数のエージェントへ。** `⌘⇧O` で同じタスクを複数のセッションに同時に渡せます。それぞれ別のエージェントが答えるので、回答を並べて比較できます。
@@ -91,9 +91,9 @@ Super Agent はほかにも作れます。それぞれに専用のフォルダ�
 
 ## 対応するコーディングエージェント
 
-**組み込み（19 種類）：**
+**組み込み（20 種類）：**
 
-Pi · Claude Code · Codex · Devin · Cursor · OpenCode · Gemini CLI · GitHub Copilot · Grok · Goose · Kimi Code · Qwen Code · Qoder CLI · DeepSeek Harness · Antigravity · Hermes · Kiro · Factory Droid · Amp
+Pi · Claude Code · Codex · Devin · Cursor · OpenCode · Gemini CLI · GitHub Copilot · Grok · Goose · Kimi Code · Qwen Code · MiniMax Code · Qoder CLI · DeepSeek Harness · Antigravity · Hermes · Kiro · Factory Droid · Amp
 
 **カスタム：** ACP 互換コマンドなら追加できます（ローカルの実行ファイル、`npx`、`uvx`）。
 

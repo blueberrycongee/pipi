@@ -26,7 +26,7 @@ pipi est une application de bureau native et multiplateforme écrite avec [nsh](
 
 ## Une fenêtre, tous les agents
 
-pipi repère automatiquement les agents installés sur votre machine. **19 agents** sont pris en charge nativement, et toute commande compatible ACP peut être ajoutée ; la liste complète figure plus bas.
+pipi repère automatiquement les agents installés sur votre machine. **20 agents** sont pris en charge nativement, et toute commande compatible ACP peut être ajoutée ; la liste complète figure plus bas.
 
 - **Les tâches parallèles ne se coupent pas.** Changer de session n’interrompt jamais une exécution ; la progression en arrière-plan, les approbations en attente et les réponses non lues restent visibles dans la barre latérale.
 - **Une même tâche, plusieurs agents.** `⌘⇧O` lance la même tâche dans des sessions distinctes, chacune avec son propre agent, pour comparer aisément les réponses côte à côte.
@@ -91,9 +91,9 @@ Récupérez la dernière version sur [GitHub Releases](https://github.com/bluebe
 
 ## Agents pris en charge
 
-**Intégrés (19) :**
+**Intégrés (20) :**
 
-Pi · Claude Code · Codex · Devin · Cursor · OpenCode · Gemini CLI · GitHub Copilot · Grok · Goose · Kimi Code · Qwen Code · Qoder CLI · DeepSeek Harness · Antigravity · Hermes · Kiro · Factory Droid · Amp
+Pi · Claude Code · Codex · Devin · Cursor · OpenCode · Gemini CLI · GitHub Copilot · Grok · Goose · Kimi Code · Qwen Code · MiniMax Code · Qoder CLI · DeepSeek Harness · Antigravity · Hermes · Kiro · Factory Droid · Amp
 
 **Ajout personnalisé :** toute commande compatible ACP (un binaire local, `npx` ou `uvx`).
 

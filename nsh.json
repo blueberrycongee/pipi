@@ -1,8 +1,8 @@
 {
   "name": "pipi",
   "id": "dev.pipi.app",
-  "version": "0.2.73",
-  "build": 58,
+  "version": "0.2.74",
+  "build": 59,
   "icon": "icon.png",
   "theme": "theme.json",
   "updater": {
@@ -61,7 +61,7 @@
         "powershell", "powershell.exe", "pwsh", "pwsh.exe",
         "zenity", "kdialog",
         "pi", "claude", "codex", "devin", "opencode", "cursor-agent",
-        "gemini", "copilot", "grok", "goose", "kimi", "qwen", "dsh",
+        "gemini", "copilot", "grok", "goose", "kimi", "qwen", "mcode", "mcode-tools", "minimax-code", "dsh",
         "agy_acp_server", "agy", "hermes", "kiro-cli", "kiro", "droid", "amp", "amp-acp", "qodercli", "qoder",
         "npx", "uvx", "uv", "bun", "osascript", "chmod"
       ],
@@ -87,7 +87,7 @@
         "MISTRAL_API_KEY", "GROQ_API_KEY", "CEREBRAS_API_KEY", "XAI_API_KEY", "OPENROUTER_API_KEY",
         "AI_GATEWAY_API_KEY", "ZAI_API_KEY", "ZAI_CODING_CN_API_KEY", "OPENCODE_API_KEY", "RADIUS_API_KEY",
         "TYPESAFE_API_KEY", "HF_TOKEN", "FIREWORKS_API_KEY", "TOGETHER_API_KEY", "BASETEN_API_KEY",
-        "KIMI_API_KEY", "KIMI_CODE_HOME", "KIMI_SHELL_PATH", "META_API_KEY", "MINIMAX_API_KEY", "MINIMAX_CN_API_KEY", "MOONSHOT_API_KEY",
+        "KIMI_API_KEY", "KIMI_CODE_HOME", "KIMI_SHELL_PATH", "META_API_KEY", "MINIMAX_API_KEY", "MINIMAX_CN_API_KEY", "MINIMAX_DATA_DIR", "MAVIS_DATA_DIR", "MCODE_PROVIDER_API_KEY", "MOONSHOT_API_KEY",
         "QWEN_TOKEN_PLAN_API_KEY", "QWEN_TOKEN_PLAN_CN_API_KEY", "XIAOMI_API_KEY",
         "XIAOMI_TOKEN_PLAN_CN_API_KEY", "XIAOMI_TOKEN_PLAN_AMS_API_KEY", "XIAOMI_TOKEN_PLAN_SGP_API_KEY",
         "AZURE_OPENAI_API_KEY", "AZURE_OPENAI_BASE_URL", "AZURE_OPENAI_RESOURCE_NAME",

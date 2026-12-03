@@ -15,7 +15,7 @@ const execFileAsync = promisify(execFile);
 const probeUrl = new URL("./probe-agents.mjs", import.meta.url).href;
 const builtinIds = [
   "pi", "claude", "codex", "devin", "cursor", "opencode", "gemini", "copilot", "grok",
-  "goose", "kimi", "qwen", "qoder", "dsh", "antigravity", "hermes", "kiro", "droid", "amp",
+  "goose", "kimi", "qwen", "minimax", "qoder", "dsh", "antigravity", "hermes", "kiro", "droid", "amp",
 ];
 // Missing override paths keep the probe off the host's real CLI installs: the
 // test reads only the catalog metadata, never however this machine is set up.
@@ -51,6 +51,7 @@ test("probe reports native PowerShell install commands on Windows", async () => 
     'Invoke-WebRequest -Uri "https://raw.githubusercontent.com/aaif-goose/goose/main/download_cli.ps1" -OutFile "download_cli.ps1"; .\\download_cli.ps1',
   );
   assert.equal(byId.get("claude")?.installCommand, "npm install -g @anthropic-ai/claude-code");
+  assert.equal(byId.get("minimax")?.installCommand, "npm install -g @minimax-ai/code");
 });
 
 test("probe keeps POSIX shell install commands off Windows", async () => {
@@ -63,6 +64,7 @@ test("probe keeps POSIX shell install commands off Windows", async () => {
   assert.equal(byId.get("qoder")?.installCommand, "curl -fsSL https://qoder.com/install | bash");
   assert.equal(byId.get("kimi")?.installCommand, "curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash");
   assert.equal(byId.get("goose")?.installCommand, "brew install block-goose-cli");
+  assert.equal(byId.get("minimax")?.installCommand, "npm install -g @minimax-ai/code");
 });
 
 test("probe recognizes Kimi Code, its resume support, and new and legacy auth homes", async () => {
@@ -101,6 +103,59 @@ test("probe recognizes Kimi Code, its resume support, and new and legacy auth ho
     fs.rmSync(path.join(home, ".kimi"), { recursive: true, force: true });
     kimi = await probeKimi({ KIMI_CODE_HOME: path.join(home, "missing-kimi-code"), MOONSHOT_API_KEY: "test-key" });
     assert.match(kimi?.statusText || "", /^MOONSHOT_API_KEY in env/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("probe recognizes MiniMax Code, mcode fallback, API keys, and signed-out states", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-minimax-code-probe-"));
+  try {
+    const binDir = path.join(home, "bin");
+    fs.mkdirSync(binDir, { recursive: true });
+    const writeBin = (name) => fs.writeFileSync(path.join(binDir, name), `#!/bin/sh\necho minimax-code-test-version\n`, { mode: 0o755 });
+    writeBin("mcode");
+    const input = JSON.stringify({
+      overrides: Object.fromEntries(builtinIds.filter((id) => id !== "minimax").map((id) => [id, { binaryPath: "/pipi-probe-test/definitely-missing" }])),
+    });
+    const dataDir = path.join(home, "minimax-data");
+    const env = {
+      PATH: `${binDir}${path.delimiter}/usr/bin${path.delimiter}/bin`,
+      HOME: home,
+      MINIMAX_API_KEY: "",
+      MINIMAX_DATA_DIR: dataDir,
+      MAVIS_DATA_DIR: "",
+    };
+    const probeMiniMax = async (extraEnv = {}) => (await probeAs("linux", { input, env: { ...env, ...extraEnv } })).find((row) => row.id === "minimax");
+
+    let minimax = await probeMiniMax();
+    assert.equal(minimax?.name, "MiniMax Code");
+    assert.equal(minimax?.driver, "acp");
+    assert.equal(minimax?.binaryPath, path.join(binDir, "mcode"));
+    assert.equal(minimax?.supportsResume, true);
+    assert.equal(minimax?.envVar, "MINIMAX_API_KEY");
+    assert.equal(minimax?.installCommand, "npm install -g @minimax-ai/code");
+    assert.equal(minimax?.docsUrl, "https://code.minimax.io/docs/cli/quick-start");
+    assert.match(minimax?.statusText || "", /^Installed \(run `mcode login` to sign in\)/);
+
+    fs.mkdirSync(dataDir, { recursive: true });
+    minimax = await probeMiniMax();
+    assert.match(minimax?.statusText || "", /^CLI ready/);
+
+    fs.mkdirSync(path.join(dataDir, "auth"), { recursive: true });
+    fs.writeFileSync(path.join(dataDir, "auth", "auth.json"), "{\"version\":1,\"records\":{}}\n");
+    minimax = await probeMiniMax();
+    assert.match(minimax?.statusText || "", /^Signed in/);
+
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    minimax = await probeMiniMax({ MINIMAX_API_KEY: "test-key" });
+    assert.equal(minimax?.hasApiKey, true);
+    assert.match(minimax?.statusText || "", /^MINIMAX_API_KEY in env/);
+
+    fs.rmSync(path.join(binDir, "mcode"), { force: true });
+    writeBin("minimax-code");
+    minimax = await probeMiniMax();
+    assert.equal(minimax?.binaryPath, path.join(binDir, "minimax-code"));
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

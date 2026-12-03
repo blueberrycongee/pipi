@@ -26,7 +26,7 @@ pipi es una aplicación de escritorio nativa y multiplataforma escrita con [nsh]
 
 ## Una ventana, todos los agentes
 
-pipi descubre los agentes que ya están en tu equipo. Hay **19 motores de agentes de programación** integrados, y puedes añadir cualquier comando compatible con ACP; la lista completa está más abajo.
+pipi descubre los agentes que ya están en tu equipo. Hay **20 motores de agentes de programación** integrados, y puedes añadir cualquier comando compatible con ACP; la lista completa está más abajo.
 
 - **El trabajo en paralelo sigue en paralelo.** Cambiar de sesión nunca interrumpe una ejecución; el progreso en segundo plano, las aprobaciones pendientes y las respuestas no leídas se ven en la barra lateral.
 - **Una tarea, varios agentes.** `⌘⇧O` inicia la misma tarea en sesiones separadas, cada una con su propio agente, para que compares las respuestas lado a lado.
@@ -91,9 +91,9 @@ Consigue la versión más reciente en [GitHub Releases](https://github.com/blueb
 
 ## Agentes de programación compatibles
 
-**Integrados (19):**
+**Integrados (20):**
 
-Pi · Claude Code · Codex · Devin · Cursor · OpenCode · Gemini CLI · GitHub Copilot · Grok · Goose · Kimi Code · Qwen Code · Qoder CLI · DeepSeek Harness · Antigravity · Hermes · Kiro · Factory Droid · Amp
+Pi · Claude Code · Codex · Devin · Cursor · OpenCode · Gemini CLI · GitHub Copilot · Grok · Goose · Kimi Code · Qwen Code · MiniMax Code · Qoder CLI · DeepSeek Harness · Antigravity · Hermes · Kiro · Factory Droid · Amp
 
 **Personalizados:** cualquier comando compatible con ACP (un binario local, `npx` o `uvx`).
 

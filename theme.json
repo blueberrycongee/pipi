@@ -8,6 +8,8 @@
       "pi-blue": "#4F8EB3",
       "pi-yellow": "#EAB65D",
       "agent-amp": "#F34E3F",
+      "agent-minimax-a": "#E2167E",
+      "agent-minimax-b": "#FE603C",
       "agent-claude": "#D97757",
       "agent-deepseek": "#4D6BFE",
       "agent-kiro": "#8E48FF",

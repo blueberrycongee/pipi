@@ -25,6 +25,7 @@ const AGENT_LOGO_PATTERNS: readonly [RegExp, AgentLogoId][] = [
   [/goose/i, "goose"],
   [/kimi/i, "kimi"],
   [/qwen/i, "qwen"],
+  [/minimax|\bmcode\b/i, "minimax"],
   [/qoder/i, "qoder"],
   [/deepseek|\bdsh\b/i, "dsh"],
   [/hermes/i, "hermes"],

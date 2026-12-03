@@ -57,6 +57,7 @@ test("POSIX-only install commands gain native PowerShell spellings on Windows", 
   expect(installCommandFor(spec("qoder"), "linux")).toBe("curl -fsSL https://qoder.com/install | bash");
   expect(installCommandFor(spec("kimi"), "linux")).toBe("curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash");
   expect(installCommandFor(spec("claude"), "windows")).toBe("npm install -g @anthropic-ai/claude-code");
+  expect(installCommandFor(spec("minimax"), "windows")).toBe("npm install -g @minimax-ai/code");
 });
 
 test("Kimi keeps its engine id while exposing the rewritten Kimi Code CLI", () => {
@@ -67,6 +68,18 @@ test("Kimi keeps its engine id while exposing the rewritten Kimi Code CLI", () =
   expect(kimi?.supportsResume).toBe(true);
   expect(kimi?.defaultModels[0]?.name).toBe("Kimi Code Default");
   expect(kimi?.docsUrl).toBe("https://github.com/MoonshotAI/kimi-code");
+});
+
+test("MiniMax Code exposes the mcode ACP preset and resume support", () => {
+  const minimax = builtinAgentSpec("minimax");
+  expect(minimax?.name).toBe("MiniMax Code");
+  expect(minimax?.binary).toBe("mcode");
+  expect(minimax?.fallbackBinaries).toEqual(["minimax-code"]);
+  expect(minimax?.acpArgs).toEqual(["acp"]);
+  expect(minimax?.supportsResume).toBe(true);
+  expect(minimax?.envVar).toBe("MINIMAX_API_KEY");
+  expect(minimax?.defaultModels[0]?.name).toBe("MiniMax Code Default");
+  expect(minimax?.docsUrl).toBe("https://code.minimax.io/docs/cli/quick-start");
 });
 
 test("budgets portable context handoffs by priority and omits private thinking", () => {
