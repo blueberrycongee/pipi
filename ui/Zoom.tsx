@@ -117,7 +117,7 @@ export function ZoomLayer() {
                 </View>
               </If>
               {shown()?.actions?.()}
-              <IconButton icon="x" size="sm" label={tr("Close preview", "关闭预览")} onPress={closeZoom} />
+              <IconButton icon="x" size="sm" label={tr("Close preview", "关闭预览")} shortcut="escape" onPress={closeZoom} />
             </View>
             <Scroll class="min-h-0 max-h-140" contentClass="px-5 pb-5 pt-3">
               {shown()?.render()}
@@ -148,7 +148,7 @@ export function ZoomLayer() {
               </View>
             </If>
             {shown()?.actions?.()}
-            <IconButton icon="x" size="sm" label={tr("Close preview", "关闭预览")} onPress={closeZoom} />
+            <IconButton icon="x" size="sm" label={tr("Close preview", "关闭预览")} shortcut="escape" onPress={closeZoom} />
           </View>
           <View class="min-h-0 w-full flex-1">{shown()?.render()}</View>
         </View>

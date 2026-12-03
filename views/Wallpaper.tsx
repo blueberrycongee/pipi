@@ -745,6 +745,7 @@ export function WallpaperAdjustDialog() {
           <IconButton
             icon="x"
             label={tr("Close", "关闭")}
+            tooltip={false}
             onPress={closeWallpaperAdjust}
           />
         </View>

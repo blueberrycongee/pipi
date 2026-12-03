@@ -3,7 +3,7 @@ import type { ContextMenuEvent, JSX, MouseEvent, PressEvent } from "nsh";
 import { AlertDialog, Button as BaseButton, Collapsible } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 import { SHEET_INSET, TITLE_BAR_HEIGHT, titleBarArea } from "../lib/layout";
-import { basename, tildePath } from "../lib/format";
+import { basename } from "../lib/format";
 import { tr, tf } from "../lib/i18n";
 import { Pip } from "../mascot/Pip";
 import type { DaemonSession } from "../pi/daemon";
@@ -66,7 +66,6 @@ import {
   wallpaper,
   workspaceSessions,
 } from "../store/app";
-import { backend } from "../store/backend";
 import { chooseDocsFolder, type NoteSummary, notes, revealDoc, revealDocsFolder } from "../store/docs";
 import { revealLabel } from "../store/editors";
 import {
@@ -108,7 +107,6 @@ import { DotMatrixSpinner } from "../ui/DotMatrixSpinner";
 import { Icon, type IconName } from "../ui/Icon";
 import { animateNextLayout, appForeground, delayedFade, EASING, Presence, Reveal } from "../ui/motion";
 import { FOCUS_RING, HOVER_REVEAL, PRESS, WALLPAPER_FROST } from "../ui/styles";
-import { tip } from "../ui/Tip";
 import { uiHeight, uiIconSize, uiRowHeight, uiType } from "../ui/typography";
 import { PersonaRunningAvatar } from "./PersonaAvatar";
 import { PipRow } from "./PipRow";
@@ -1032,7 +1030,6 @@ function FunctionalGroup(props: {
 }
 
 function ProjectRow(props: { cwd: string; first: boolean; allProjects: readonly string[] }) {
-  const home = backend().home();
   const active = computed(() => props.cwd === activeProjectPath());
   const collapsed = computed(() => isWorkspaceCollapsed(props.cwd));
   const label = computed(() => projectLabel(props.cwd, props.allProjects), { equals: sameLabel });
@@ -1079,7 +1076,6 @@ function ProjectRow(props: { cwd: string; first: boolean; allProjects: readonly 
       !collapsedUnread(),
   );
   const canRemove = computed(() => props.allProjects.length > 1);
-  const tooltipText = computed(() => tildePath(props.cwd, home));
 
   return (
     <View
@@ -1116,7 +1112,6 @@ function ProjectRow(props: { cwd: string; first: boolean; allProjects: readonly 
           onPressUp={endMouseDrag}
           accessibilityLabel={collapsed() ? tf("Expand {name}", "展开 {name}", {"name": label().name}) : tf("Collapse {name}", "收起 {name}", {"name": label().name})}
           hitSlop={props.first ? undefined : { top: 4 }}
-          tooltip={tip(tooltipText(), undefined, "right")}
           class={`${uiHeight(28)} w-full min-w-0 flex-row items-center gap-1.5 rounded-md corner-squircle pl-2.5 pr-8 ${calm(ROW_PRESS)}`}
         >
           <View class={ICON_SLOT}>
@@ -1285,7 +1280,6 @@ function ChatWorkspaceRow(props: { first: boolean }) {
               : tr("New chat", "新建闲聊")
           }
           hitSlop={props.first ? undefined : { top: 4 }}
-          tooltip={tip(tr("Chat · No project folder", "闲聊 · 不在任何项目里"), undefined, "right")}
           class={`${uiHeight(28)} w-full min-w-0 flex-row items-center gap-1.5 rounded-md corner-squircle pl-2.5 pr-8 ${calm(ROW_PRESS)}`}
         >
           <View class={ICON_SLOT}>
@@ -1443,9 +1437,6 @@ function DraftSessionRow(props: { cwd: string; group: GroupId; indent?: boolean 
     shownCwd.set(resolvedCwd());
   });
   const engine = computed(() => engineOf(shownAgentId()), { equals: sameEngine });
-  const tooltipText = computed(() =>
-    props.group === "recents" ? `${engine().name} · ${placeLabel(shownCwd())}` : engine().name,
-  );
   return (
     <View class={hoverGroup()}>
       <View
@@ -1467,7 +1458,6 @@ function DraftSessionRow(props: { cwd: string; group: GroupId; indent?: boolean 
           draftGroup.set(props.group);
           void openNewSessionTab({ newTab: true, cwd: target && target !== activeProjectPath() ? target : undefined });
         }}
-        tooltip={tip(tooltipText(), undefined, "right")}
         class={calm(sessionRowClass(Boolean(props.indent), running(), false))}
       >
         <EngineMark id={engine().id} available={engine().available} selected={selected()} />
@@ -1524,7 +1514,6 @@ function SessionRow(props: { session: SessionSummary; cwd: string; group: GroupI
   const keepCue = computed(() => running() || blocked());
   const reserveTrailing = computed(() => running() || unread() || blocked() || failed());
   const title = computed(() => titleOf(props.session));
-  const tooltipText = computed(() => `${engine().name} · ${placeLabel(props.cwd)}`);
   /** The list a drag of this row belongs to; 已归档's rows do not move. */
   const dropList = () =>
     props.group === "workspaces" ? `ws:${props.cwd}` : props.group === "recents" ? "recents" : undefined;
@@ -1561,7 +1550,6 @@ function SessionRow(props: { session: SessionSummary; cwd: string; group: GroupI
         onMouseUp={(e: MouseEvent) => {
           if (e.button === "middle") openRow(true);
         }}
-        tooltip={tip(tooltipText(), undefined, "right")}
         class={calm(sessionRowClass(Boolean(props.indent), reserveTrailing(), true, 0, keepCue()))}
       >
         <EngineMark id={engine().id} available={engine().available} selected={selected()} />
@@ -1668,12 +1656,6 @@ function DaemonSessionRow(props: { session: DaemonSession; group: GroupId; neste
   const archivable = computed(() => file() !== undefined || !working());
   const reserveTrailing = computed(() => working() || unread() || failed());
   const title = computed(() => daemonSessionTitle(session()));
-  const tooltipText = computed(
-    () =>
-      `${engine().name} · ${placeLabel(session().cwd)}${session().worktree?.branch ? ` · ${session().worktree!.branch}` : ""}${
-        file() ? "" : ` · ${statusLabel(session().status, session().stopping, session().starting)}`
-      }`,
-  );
   /** Only 最近's root rows drag: a nested row's place is its tree's, a 工作区 row's is the daemon's order. */
   const dropList = () => (props.group === "recents" && !nested() ? "recents" : undefined);
   const openDaemonRow = (newTab: boolean) => {
@@ -1715,7 +1697,6 @@ function DaemonSessionRow(props: { session: DaemonSession; group: GroupId; neste
         onMouseUp={(e: MouseEvent) => {
           if (e.button === "middle") openDaemonRow(true);
         }}
-        tooltip={tip(tooltipText(), undefined, "right")}
         class={calm(
           sessionRowClass(
             props.group === "workspaces" || nested(),
@@ -2036,10 +2017,8 @@ async function confirmDeleteNote(note: NoteSummary) {
  * tab, ⌘-click or middle-click opens a new tab, and hovering shows where the file lives.
  */
 function NoteRow(props: { note: NoteSummary }) {
-  const home = backend().home();
   const selected = computed(() => activeDocId() === props.note.path);
   const title = computed(() => docTabTitle(props.note.path));
-  const tooltipText = computed(() => tildePath(props.note.path, home));
   const menu = (e: ContextMenuEvent) => {
     const targets = docChatTargets();
     const sessionItems: MenuItem[] = targets.sessions.map((s) => ({
@@ -2109,7 +2088,6 @@ function NoteRow(props: { note: NoteSummary }) {
         onMouseUp={(e: MouseEvent) => {
           if (e.button === "middle") openRow(true);
         }}
-        tooltip={tip(tooltipText(), undefined, "right")}
         class={calm(sessionRowClass(false, false, false))}
       >
         <View class={ICON_SLOT}>
@@ -2416,7 +2394,6 @@ export function Sidebar() {
             if (e.button === "middle") startNewSession(true);
           }}
           accessibilityLabel={tr("New session", "新会话")}
-          tooltip={tip(tr("New session", "新会话"), "mod+n", "right")}
           class={`${uiHeight(32)} min-w-0 flex-1 flex-row items-center gap-1.5 rounded-md corner-squircle px-2.5 ${ROW_PRESS}`}
         >
           <View class={ICON_SLOT}>

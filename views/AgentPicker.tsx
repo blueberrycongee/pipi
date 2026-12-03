@@ -119,7 +119,16 @@ export function PermissionPicker(props: { onOpen?: () => void; testID?: string }
       popupStyle={popupStyle("top", "end")}
       popupStartingStyle={popupHiddenStyle("top", "end")}
       popupEndingStyle={popupLeavingStyle("top", "end")}
-      trigger={<Chip testID={props.testID} icon={runtimeModeIcon(mode())} iconOnly label={`${runtimeModeText(mode()).label} — ${runtimeModeText(mode()).hint}`} tipText={`${runtimeModeText(mode()).label} — ${runtimeModeText(mode()).hint}`} />}
+      trigger={
+        <Chip
+          testID={props.testID}
+          icon={runtimeModeIcon(mode())}
+          iconOnly
+          label={`${runtimeModeText(mode()).label} — ${runtimeModeText(mode()).hint}`}
+          tipText={open() ? undefined : `${runtimeModeText(mode()).label} — ${runtimeModeText(mode()).hint}`}
+          tipPlacement="top"
+        />
+      }
     >
       <Text class={`px-2 pb-1 pt-1.5 ${uiType("xs")} font-medium text-subtle`} role="header">
         {tr("Permissions", "运行权限")}
@@ -213,7 +222,7 @@ export function CompareDialog() {
               )}
             </Text>
           </View>
-          <IconButton icon="x" label={tr("Close", "关闭")} onPress={close} />
+          <IconButton icon="x" label={tr("Close", "关闭")} tooltip={false} onPress={close} />
         </View>
 
         <View class="relative">

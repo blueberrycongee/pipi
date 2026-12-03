@@ -87,7 +87,7 @@ export function EditorSplitButton(props: { path: string; inDoc?: boolean; disabl
         disabled={props.disabled}
         onPress={() => void openWithEditor(choice().id, props.path)}
         accessibilityLabel={openLabel(choice())}
-        tooltip={tip(openLabel(choice()))}
+        tooltip={props.disabled ? undefined : tip(openLabel(choice()), undefined, props.inDoc ? "top" : "bottom")}
         class={`flex-1 items-center justify-center ${PRESS} ${FOCUS_RING} hover:bg-accent active:bg-accent`}
       >
         <EditorGlyph choice={choice()} />
@@ -98,7 +98,7 @@ export function EditorSplitButton(props: { path: string; inDoc?: boolean; disabl
         disabled={props.disabled}
         onPress={() => showEditorMenu(props.path, options())}
         accessibilityLabel={tr("Open With", "打开方式")}
-        tooltip={tip(tr("Open With", "打开方式"))}
+        tooltip={props.disabled ? undefined : tip(tr("Open With", "打开方式"), undefined, props.inDoc ? "top" : "bottom")}
         class={`w-5 items-center justify-center ${PRESS} ${FOCUS_RING} hover:bg-accent active:bg-accent`}
       >
         <Icon name="chevronDown" size={12} tone="muted-foreground" />

@@ -436,11 +436,21 @@ test("a tile shows unread and running, and its tooltip names it", async () => {
   expect(app.viewStyle("id:sidebar-persona-writer-unread")?.effectiveOpacity).toBe(1);
 
   await app.hover("id:sidebar-persona-researcher");
-  await app.wait(600);
+  await app.wait(800);
   await app.waitFor("text:Researcher · 3 unread messages");
   await app.hover("id:sidebar-persona-writer");
-  await app.wait(600);
+  await app.wait(800);
   await app.waitFor("text:Writer · Working · 2 unread messages");
+});
+
+test("an unpinned row stays silent on hover", async () => {
+  const app = await launch({ prefs: { pinnedPersonalAgentIds: ["default"] } });
+  await app.waitFor("id:sidebar-persona-researcher");
+  expect(listIds(app)).toEqual(["researcher", "writer"]);
+
+  await app.hover("id:sidebar-persona-researcher");
+  await app.wait(800);
+  expect(app.count("text:Researcher, your Super Agent")).toBe(0);
 });
 
 test("a modified or middle press opens a tile in a new tab", async () => {

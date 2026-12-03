@@ -412,7 +412,6 @@ function WelcomeProject(props: { onActiveChange?: (active: boolean) => void }) {
       trigger={
         <BaseButton
           accessibilityLabel={tr("Project this session works in", "会话所在项目")}
-          tooltip={open() || closing() ? undefined : tip(placeLabel(current()))}
           class={`${uiHeight(28)} flex-row items-center gap-1.5 ${PRESS} ${FOCUS_RING} ${
             // Over a wallpaper the words cannot stand on the picture: they get the composer's glass, as a capsule.
             wallpaper() ? "rounded-full border-[0.5px] border-hairline bg-card/65 pl-3 pr-2.5 hover:bg-card/85 dark:bg-card/58 dark:hover:bg-card/75" : "rounded-md corner-squircle px-2 hover:bg-accent"
@@ -523,7 +522,6 @@ function PersonaWelcomeEngine() {
         <BaseButton
           testID="persona-welcome-engine"
           accessibilityLabel={tr("Engine, model and thinking settings", "引擎、模型与思考深度")}
-          tooltip={open() ? undefined : tip(tr("Choose engine, model and thinking", "切换引擎、模型与思考深度"))}
           class={`${uiHeight(26)} max-w-100 flex-row items-center gap-1.5 rounded-full ${PRESS} ${FOCUS_RING} ${
             wallpaper()
               ? `border-[0.5px] border-hairline pl-2.5 pr-2 ${open() ? "bg-card/85 dark:bg-card/75" : "bg-card/65 hover:bg-card/85 dark:bg-card/58 dark:hover:bg-card/75"}`
@@ -781,7 +779,7 @@ function PromptJumpPill(props: {
         <BaseButton
           onPress={props.onPress}
           accessibilityLabel={below() ? tr("Forward to the last prompt", "前往最后一条提问") : tr("Back to the prompt", "回到上一条提问")}
-          tooltip={tip(tr("Back to the prompt that produced this", "回到产生此内容的提问"), undefined, "left")}
+          tooltip={tip(below() ? tr("Jump to latest prompt", "跳至最新提问") : tr("Jump to prompt", "跳回提问"), undefined, "left")}
           class={`pointer-events-auto ${uiHeight(28)} max-w-44 flex-row items-center gap-1.5 rounded-2xl rounded-br-md px-3 ${POPUP} ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:bg-muted/80 active:bg-muted`}
           style={glassDuringResize(GLASS_REGULAR)}
         >

@@ -12,6 +12,7 @@ import {
 } from "../lib/persona-grid";
 import { listedPersonalAgentIds, pinnedPersonalAgentIds, placePersonalAgent } from "../store/app";
 import { sidebarWidth } from "../store/prefs";
+import { registerTooltipSuppressor } from "../ui/Tip";
 import { uiRowHeight } from "../ui/typography";
 import { finishDrag, registerZoneDrag, rowDrag, type DragSpec } from "./sidebar-drag";
 
@@ -60,6 +61,7 @@ export function boardGeometry(): BoardGeometry {
 type BoardDrag = { id: string; from: BoardZone; at: number; target: BoardTarget | null };
 /** The drag in flight, where it lifted from, and where a release would put it (`target: null`: back). */
 export const boardDrag = signal<BoardDrag | null>(null);
+registerTooltipSuppressor(() => boardDrag() !== null);
 /** The Super Agent the floating preview stands for, from the lift until its drop has landed. */
 export const boardPreview = signal<string | null>(null);
 /** Whose tile or row stays unseen while the preview flies to it. */

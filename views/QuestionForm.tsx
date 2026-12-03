@@ -569,6 +569,7 @@ export function QuestionForm(props: {
                             size="sm"
                             tone="subtle"
                             label={tr("Cancel custom answer", "取消自填")}
+                            tooltip={false}
                             onPress={() => closeOtherField(field())}
                           />
                         </If>

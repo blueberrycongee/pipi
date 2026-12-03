@@ -45,7 +45,6 @@ import {
   waitingCount,
 } from "../store/app";
 import { openPipMessageMenu, pipMessageMenu, pipReplyCoveredId } from "../store/pip-interactions";
-import { IconButton } from "../ui/Button";
 import { Icon } from "../ui/Icon";
 import {
   appForeground,

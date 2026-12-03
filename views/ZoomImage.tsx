@@ -391,17 +391,17 @@ export function ZoomImage(props: {
 
   const zoomPill = (surfaceClass: string) => (
     <View class={`flex-row items-center gap-0.5 rounded-full px-1 py-0.5 ${surfaceClass}`} testID="zoom-controls">
-      <IconButton icon="minus" size="sm" label={tr("Zoom out", "缩小")} disabled={!zoomed()} onPress={() => stepBy(-1)} />
+      <IconButton icon="minus" size="sm" label={tr("Zoom out", "缩小")} tipPlacement={isStage() ? "top" : "bottom"} disabled={!zoomed()} onPress={() => stepBy(-1)} />
       <BaseButton
         onPress={resetToFit}
         disabled={!zoomed()}
         accessibilityLabel={tr("Reset zoom", "重置缩放")}
-        tooltip={tip(tr("Reset zoom", "重置缩放"), "0", isStage() ? "top" : "bottom")}
+        tooltip={zoomed() ? tip(tr("Reset zoom", "重置缩放"), "0", isStage() ? "top" : "bottom") : undefined}
         class={`rounded-md corner-squircle px-1.5 py-0.5 ${PRESS} ${PRESS_SCALE} hover:bg-accent/45 disabled:opacity-65`}
       >
         <Text class={`${uiType("xs")} tabular-nums text-muted-foreground`}>{`${percent()}%`}</Text>
       </BaseButton>
-      <IconButton icon="plus" size="sm" label={tr("Zoom in", "放大")} disabled={atMaxZoom()} onPress={() => stepBy(1)} />
+      <IconButton icon="plus" size="sm" label={tr("Zoom in", "放大")} tipPlacement={isStage() ? "top" : "bottom"} disabled={atMaxZoom()} onPress={() => stepBy(1)} />
     </View>
   );
 
@@ -603,7 +603,7 @@ export function ZoomImage(props: {
                       focusViewport();
                     }}
                     accessibilityLabel={item().title || tf("Image {i}", "第 {i} 张图片", {"i": i() + 1})}
-                    tooltip={active() ? undefined : tip(item().title || tf("Image {i}", "第 {i} 张图片", {"i": i() + 1}), undefined, "top")}
+                    tooltip={!active() && item().title && item().title !== "image" ? tip(item().title!, undefined, "top") : undefined}
                     class={`relative h-9 w-12 shrink-0 overflow-hidden rounded-md corner-squircle bg-sunken ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} ${
                       active() ? "opacity-100 ring-2 ring-foreground/70" : "border-[0.5px] border-hairline opacity-55 hover:opacity-90"
                     }`}

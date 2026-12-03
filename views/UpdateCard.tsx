@@ -318,7 +318,7 @@ export function UpdateCard() {
               <Text class={`${uiType("xs")} text-muted-foreground`}>{subtitle()}</Text>
             </View>
             <If when={dismissable()}>
-              <IconButton icon="x" size="sm" label={tr("Dismiss", "关闭")} onPress={dismissAppUpdate} />
+              <IconButton icon="x" size="sm" label={tr("Dismiss", "关闭")} tooltip={false} onPress={dismissAppUpdate} />
             </If>
           </View>
 

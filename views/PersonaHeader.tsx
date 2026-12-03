@@ -240,7 +240,6 @@ export function PersonaHeader(props: {
     <BaseButton
       testID={testID}
       accessibilityLabel={label}
-      tooltip={tip(label)}
       onPress={onPress}
       class={`${uiHeight(28)} shrink-0 flex-row items-center gap-1.5 rounded-md corner-squircle px-2 ${PRESS} ${FOCUS_RING} hover:bg-accent active:bg-accent`}
     >
@@ -379,7 +378,6 @@ export function PersonaHeader(props: {
               <BaseButton
                 testID="persona-header-capsule"
                 accessibilityLabel={tr("Edit Super Agent", "编辑 Super Agent")}
-                tooltip={panelOpen() ? undefined : tip(tr("Edit Super Agent", "编辑 Super Agent"))}
                 class={`pointer-events-auto ${uiHeight(PILL_HEIGHT)} max-w-72 flex-row items-center pl-1 pr-1.5 ${capsuleSurface(active())}`}
                 style={probePersonaCapsuleStyle({ ...(PILL_GLASS ?? {}), transform: [{ translateY: capsuleLift }] })}
               >

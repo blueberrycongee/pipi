@@ -395,7 +395,7 @@ function PersonaTile(props: { persona: () => PersonaListEntry }) {
         onPressDown={persona.onPressDown}
         onPressUp={endMouseDrag}
         onMouseUp={persona.onMouseUp}
-        tooltip={tip(summary(), undefined, "bottom")}
+        tooltip={boardDrag() !== null || persona.editing() ? undefined : tip(summary(), undefined, "bottom")}
         class={`absolute inset-0 items-center justify-center rounded-xl corner-squircle ${PRESS} ${PRESS_SCALE} ${FOCUS_RING}`}
       >
         <View
@@ -416,7 +416,7 @@ function PersonaTile(props: { persona: () => PersonaListEntry }) {
           class="pointer-events-none absolute inset-0"
         >
           <View
-            class="size-full rounded-xl corner-squircle border-[1.25px] border-brand/55 bg-brand/[0.045] dark:border-brand-text/60 dark:bg-brand-text/[0.06]"
+            class="size-full rounded-xl corner-squircle bg-brand/[0.11] dark:bg-brand-text/[0.16]"
             style={{ transform: [{ scaleX: stretch.value }] }}
             accessibilityElementsHidden
           />
@@ -558,7 +558,6 @@ function PersonaRowItem(props: { persona: () => PersonaListEntry }) {
         onPressDown={shared.onPressDown}
         onPressUp={endMouseDrag}
         onMouseUp={shared.onMouseUp}
-        tooltip={tip(tf("{title}, your Super Agent", "{title}，你的 Super Agent", {"title": title()}), undefined, "right")}
         class={`${uiHeight(32)} flex-row items-center gap-1.5 rounded-lg corner-squircle border-[0.5px] pl-2.5 ${rowPadding()} ${PRESS} ${FOCUS_RING} hover:bg-sidebar-accent active:bg-sidebar-accent ${
           selected() ? "border-hairline bg-card shadow-sidebar-row dark:shadow-sidebar-row-dark" : "border-transparent"
         } ${birthLanding() ? "bg-brand-soft" : ""}`}
@@ -599,6 +598,7 @@ function PersonaRowItem(props: { persona: () => PersonaListEntry }) {
           label={tr("Super Agent actions", "Super Agent 操作")}
           testID={id === "default" ? "sidebar-pip-actions" : `sidebar-persona-actions-${id}`}
           tipPlacement="right"
+          tooltip={menuOpen() ? false : undefined}
           hitSlop={{ top: 2, bottom: 2 }}
           onPress={openActions}
         />
@@ -747,6 +747,7 @@ export function PipRow() {
             size="sm"
             label={tr("New Super Agent", "新建 Super Agent")}
             testID="sidebar-persona-add"
+            tipPlacement="right"
             onPress={() => {
               openPersonaCreate();
             }}

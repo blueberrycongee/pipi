@@ -4,7 +4,7 @@ import { Button as BaseButton, Input } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 import { TITLE_BAR_HEIGHT, titleBarArea, titleBarRightPadding } from "../lib/layout";
 import { tr, tf } from "../lib/i18n";
-import { basename } from "../lib/format";
+import { basename, tildePath } from "../lib/format";
 import { fileUriToPath } from "../lib/media";
 import { Pip } from "../mascot/Pip";
 import type { DaemonSession } from "../pi/daemon";
@@ -31,6 +31,7 @@ import {
   unarchiveCurrentSession,
   wallpaper,
 } from "../store/app";
+import { backend } from "../store/backend";
 import { docTabTitle, revealDoc } from "../store/docs";
 import { revealLabel } from "../store/editors";
 import { stripTabWidth, TAB_GAP, tabWidthBounds } from "../lib/strip-width";
@@ -78,7 +79,7 @@ import { Icon } from "../ui/Icon";
 import { DURATION, EASING, Presence } from "../ui/motion";
 import { collapsedBirthPersonaIds, registerPersonaBirthSidebarToggle } from "../ui/persona-birth";
 import { FIELD_SURFACE, GLASS_REGULAR, HEADER_GLASS, PRESS } from "../ui/styles";
-import { tip } from "../ui/Tip";
+import { registerTooltipSuppressor, tip } from "../ui/Tip";
 import { uiHeight, uiIconSize, uiScale, uiType } from "../ui/typography";
 import { PersonaRunningAvatar } from "./PersonaAvatar";
 
@@ -332,6 +333,7 @@ export function TabBar() {
   /** The drag in flight — a signal so the lifted pill's look and transform swap the moment it lifts. */
   const dragSig = signal<{ id: string } | null>(null);
   const drag = () => dragSig();
+  cleanup(registerTooltipSuppressor(() => drag() !== null));
   /** The slot offsets the drag currently wants the other pills at. */
   const dragShifts = signal<Record<string, number>>({});
   /** Targets kept through a drop's settle: rebased on the commit, these finish the springs. */
@@ -1219,7 +1221,6 @@ export function TabBar() {
         <View class={`relative ${uiSize() >= 15 ? "size-5" : "size-4"} shrink-0 items-center justify-center`}>
           <BaseButton
             onPress={() => closeTab(id())}
-            tooltip={tip(tr("Close tab", "关闭标签页"))}
             accessibilityLabel={tr("Close tab", "关闭标签页")}
             class={`absolute inset-0 items-center justify-center rounded transition-opacity ${PRESS} ${
               active() ? "opacity-55 hover:opacity-100" : "opacity-0 group-hover:opacity-100"
@@ -1383,7 +1384,7 @@ export function TabBar() {
               testID="titlebar-archived-chip"
               label={tr("Archived", "已归档")}
               icon="unarchive"
-              tipText={tr("Unarchive session", "取消归档此会话")}
+              tipText={tr("Unarchive", "取消归档")}
               onPress={unarchiveCurrentSession}
               class="shrink-0 bg-muted text-muted-foreground"
             />
@@ -1393,7 +1394,7 @@ export function TabBar() {
               {(wt) => (
                 <BaseButton
                   onPress={() => void openWorkspace(wt().path)}
-                  tooltip={tip(tf("Open worktree {path}", "打开工作树目录 {path}", {"path": wt().path}))}
+                  tooltip={tip(tf("Open worktree {path}", "打开工作树目录 {path}", {"path": tildePath(wt().path, backend().home())}))}
                   class={`${uiHeight(24, { max: 30 })} max-w-36 shrink-0 flex-row items-center gap-1 rounded-md corner-squircle bg-muted px-1.5 ${PRESS} hover:bg-accent`}
                 >
                   <Icon name="fork" size={11} tone="subtle" />

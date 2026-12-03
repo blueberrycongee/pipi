@@ -344,9 +344,10 @@ right, there from the draft's third line on (⌘E): a draft that long is
 offered room. The field's right margin (36) is that mark's seat always, so
 its arrival never re-wraps what is written. The sidebar stays purely a coding
 agent shell: its top holds only 新会话, 最近 lists only sessions, and documents
-live in their own quiet collapsible 文档 group (with `+` to create one, and
-full path tooltips + Finder reveal / Save As on right-click) backed by a
-transparent folder configurable in Settings → General.
+live in their own quiet collapsible 文档 group (with `+` to create one,
+Finder reveal / Save As on right-click, and the full path on hover in the
+open document's footer) backed by a transparent folder configurable in
+Settings → General.
 
 ## Elevation
 
@@ -549,8 +550,9 @@ need it.
 
 - **Button** (`primary` | `secondary` | `ghost` | `danger`; `sm` | `md` |
   `lg`). One primary per surface.
-- **IconButton**: always has `label` (accessibility) and a tooltip with its
-  shortcut.
+- **IconButton**: always has `label` (accessibility) and, unless it is a
+  self-evident close `×` or a menu trigger already open (`tooltip={false}`),
+  a tooltip with its shortcut.
 - **Chip**: shows a current choice and opens something to change it.
 - **Switch**, **Segmented** (`Tabs` native spring pill indicator), **TextField**.
 - **SettingGroup / SettingRow / Rule**: titled card of ruled rows; label and
@@ -572,8 +574,8 @@ need it.
   image breathing gently in place while the mascot bobs — a run kept going off
   screen marks every row the session has, in the workspaces tree and Recent
   alike — blocked `clock`, failed `alert`, or unread `brand` dot).
-  Hover tooltips carry the engine name and workspace/branch; a row whose
-  engine is gone greys the mark.
+  Sidebar rows stay silent on hover; a row whose engine is gone greys the
+  mark.
 - **tip()**: the tooltip.
 - **Zoom layer** (`ui/Zoom.tsx`): the window's one preview surface — what wants
   more room than its place in the transcript gives it. Tables keep the roomy

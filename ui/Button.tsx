@@ -70,12 +70,14 @@ export function IconButton(props: {
   size?: "sm" | "md";
   disabled?: boolean;
   selected?: boolean;
+  tooltip?: boolean | string;
   tipPlacement?: "top" | "bottom" | "left" | "right";
   hitSlop?: number | Partial<Edges>;
   class?: string;
   style?: ViewStyle;
   testID?: string;
 }) {
+  const tipLabel = () => (typeof props.tooltip === "string" ? props.tooltip : props.label);
   return (
     <BaseButton
       testID={props.testID}
@@ -84,7 +86,7 @@ export function IconButton(props: {
       selected={props.selected}
       hitSlop={props.hitSlop}
       accessibilityLabel={props.label}
-      tooltip={tip(props.label, props.shortcut, props.tipPlacement)}
+      tooltip={props.disabled || props.tooltip === false ? undefined : tip(tipLabel(), props.shortcut, props.tipPlacement)}
       class={`shrink-0 items-center justify-center rounded-md corner-squircle ${PRESS} active:scale-[0.94] disabled:active:scale-100 motion-reduce:active:scale-100 ${FOCUS_RING} hover:bg-accent active:bg-accent selected:bg-accent disabled:opacity-40 ${props.size === "sm" ? "size-6" : "size-7"} ${props.class ?? ""}`}
       style={props.style}
     >
@@ -99,14 +101,14 @@ export function Kbd(props: { keys?: string; text?: string }) {
 }
 
 /** A chip: a compact control that shows a current choice and opens something to change it. */
-export function Chip(props: { label: string; icon?: IconName; iconOnly?: boolean; tipText?: string; onPress?: () => void; disabled?: boolean; leading?: JSX.Element; trailing?: JSX.Element; class?: string; testID?: string }) {
+export function Chip(props: { label: string; icon?: IconName; iconOnly?: boolean; tipText?: string; tipPlacement?: "top" | "bottom" | "left" | "right"; onPress?: () => void; disabled?: boolean; leading?: JSX.Element; trailing?: JSX.Element; class?: string; testID?: string }) {
   const maxWidth = () => (uiScale() > 1 ? "max-w-60" : "max-w-52");
   return (
     <BaseButton
       testID={props.testID}
       onPress={props.onPress}
       disabled={props.disabled}
-      tooltip={props.tipText ? tip(props.tipText) : undefined}
+      tooltip={props.disabled || !props.tipText ? undefined : tip(props.tipText, undefined, props.tipPlacement)}
       accessibilityLabel={props.label}
       class={`${uiHeight(24)} min-w-0 ${maxWidth()} shrink flex-row items-center gap-1.5 rounded-md corner-squircle px-1.5 ${uiType("sm")} text-muted-foreground ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:bg-accent hover:text-foreground active:bg-accent aria-expanded:bg-accent disabled:opacity-50 ${props.class ?? ""}`}
     >

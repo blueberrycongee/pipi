@@ -1,7 +1,29 @@
-import { keymap, Text } from "nsh";
+import { computed, keymap, signal, Text } from "nsh";
 import { Tooltip } from "nsh/base";
 import { GLASS_REGULAR } from "./styles";
 import { uiType } from "./typography";
+
+const suppressors = new Set<() => boolean>();
+const suppressorVersion = signal(0);
+
+/** Registers a transient interaction (a drag, a layout moving under the pointer) during which no tooltip may appear. */
+export function registerTooltipSuppressor(suppressor: () => boolean): () => void {
+  suppressors.add(suppressor);
+  suppressorVersion.set(suppressorVersion() + 1);
+  return () => {
+    if (!suppressors.delete(suppressor)) return;
+    suppressorVersion.set(suppressorVersion() + 1);
+  };
+}
+
+/** Whether any registered interaction is suppressing tooltips right now. */
+export const tooltipsSuppressed = computed(() => {
+  suppressorVersion();
+  for (const suppressor of suppressors) {
+    if (suppressor()) return true;
+  }
+  return false;
+});
 
 /**
  * The app's tooltip: what a control does, and its shortcut when it has one.
@@ -13,14 +35,15 @@ export function tip(label: string, shortcut?: string, placement: "top" | "bottom
     <Tooltip
       placement={placement}
       offset={6}
-      delay={450}
+      delay={700}
+      disabled={tooltipsSuppressed()}
       style={GLASS_REGULAR}
-      class="flex-row items-center gap-1.5 rounded-lg corner-squircle border-[0.5px] border-hairline bg-popover/74 px-2 py-1 shadow-popover transition-all duration-150 ease-out-quint dark:bg-popover/70 motion-reduce:transition-none"
-      startingClass="opacity-0 scale-95"
-      endingClass="opacity-0 scale-95"
+      class="max-w-72 flex-row items-center gap-1.5 rounded-lg corner-squircle border-[0.5px] border-hairline bg-popover/74 px-2 py-1 shadow-popover transition-all duration-150 ease-out-quint dark:bg-popover/70 motion-reduce:transition-none"
+      startingClass="opacity-0 scale-[0.97]"
+      endingClass="opacity-0 scale-[0.97]"
     >
-      <Text class={`${uiType("xs")} text-popover-foreground`}>{label}</Text>
-      {shortcut ? <Text class={`${uiType("xs")} text-subtle`}>{keymap.label(shortcut)}</Text> : null}
+      <Text class={`min-w-0 shrink line-clamp-2 ${uiType("xs")} text-popover-foreground`}>{label}</Text>
+      {shortcut ? <Text class={`shrink-0 ${uiType("xs")} text-subtle`}>{keymap.label(shortcut)}</Text> : null}
     </Tooltip>
   );
 }

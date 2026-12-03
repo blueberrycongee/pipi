@@ -11,6 +11,7 @@ import {
 import type { AnimatedValue, ContextMenuEvent, GestureResponderEvent, JSX, MouseEvent, ScrollRef, ViewRef } from "nsh";
 import { Haptics, isAvailable as hapticsAvailable } from "nsh/mobile";
 import { endSplitDrag, isPointInWorkspace, moveSplitDrag, splitDrag, startSplitDrag, type SplitTarget } from "../store/split";
+import { registerTooltipSuppressor } from "../ui/Tip";
 
 /**
  * The pointer rests while rows slide under it — a draft row opening or closing
@@ -96,6 +97,7 @@ type DragFrame = { id: string; top: number; height: number };
 
 /** The drag in flight and where its drop would land (`before` a row's id; `null` = past the last). */
 export const rowDrag = signal<DragSpec | null>(null);
+registerTooltipSuppressor(() => pointerResting() || rowDrag() !== null);
 const dropTarget = signal<{ list: string; before: string | null } | null>(null);
 /** The rows measured when the drag lifted, and the slot offset each row takes for the current target. */
 const dragFrames = signal<DragFrame[]>([]);

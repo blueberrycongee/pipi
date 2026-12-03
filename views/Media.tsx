@@ -397,6 +397,10 @@ export function InlineFileCard(props: { item: MediaItem; compact?: boolean; stat
   const probe = useFileProbe(() => props.item.path, () => false);
   const home = backend().home();
   const isMissing = () => props.item.missing === true || (props.item.path !== undefined && probe()?.exists === false);
+  const targetTip = () => {
+    const target = props.item.path ? tildePath(props.item.path, home) : props.item.remoteUrl;
+    return target && target !== props.item.title ? tip(target) : undefined;
+  };
   const byteSize = () => props.item.size ?? probe()?.size;
   const ext = () => extensionLabel(props.item.path ?? props.item.remoteUrl ?? props.item.title, props.item.mimeType);
   const metaText = () => {
@@ -424,7 +428,7 @@ export function InlineFileCard(props: { item: MediaItem; compact?: boolean; stat
         onPress={() => openMediaItem(props.item)}
         disabled={isMissing()}
         accessibilityLabel={props.item.title}
-        tooltip={tip(props.item.path ? tildePath(props.item.path, home) : props.item.remoteUrl ?? props.item.title)}
+        tooltip={targetTip()}
         class={`min-w-0 flex-1 flex-row items-center gap-2.5 px-2.5 py-2 ${PRESS} ${FOCUS_RING} hover:bg-accent/45 disabled:opacity-65`}
       >
         <View class={`size-9 shrink-0 items-center justify-center rounded-lg corner-squircle ${isMissing() ? "bg-destructive/10" : "bg-muted"}`}>
@@ -541,7 +545,7 @@ export function InlineImageCard(props: {
         <BaseButton
           onPress={() => openMediaZoom(props.item, zoomOptions())}
           accessibilityLabel={props.item.title || tr("Preview image", "预览图片")}
-          tooltip={tip(props.item.caption || props.item.title || tr("Preview image", "预览图片"))}
+          tooltip={props.item.caption ? tip(props.item.caption) : undefined}
           class={`size-full ${PRESS} ${FOCUS_RING}`}
         >
           <Image
@@ -724,7 +728,6 @@ export function InlineVideoCard(props: { item: MediaItem; compact?: boolean }) {
             testID="media-video-frame"
             onPress={() => openMediaZoom(props.item)}
             accessibilityLabel={props.item.title}
-            tooltip={tip(tr("Play video", "播放视频"))}
             class={`relative w-full bg-sunken ${PRESS} ${FOCUS_RING}`}
             style={{ height: mediaBox().height }}
           >

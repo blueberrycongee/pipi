@@ -425,6 +425,7 @@ test("a daemon-pushed persona rename and avatar refresh the sidebar, header and 
 
   await app.waitUntil(() => app.count("id:sidebar-persona-nova >> text:Nova Prime") === 1, { timeout: 5000 });
   expect(app.count("id:sidebar-persona-nova >> text:Nova")).toBe(0);
+  await app.wait(100);
   await app.waitUntil(() => app.count("id:sidebar-persona-nova >> label:Super Agent avatar") === 1, { timeout: 5000 });
 
   await app.press("id:sidebar-persona-nova");

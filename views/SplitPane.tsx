@@ -705,7 +705,6 @@ function SplitAgentPicker(props: { chat: SplitChatController; onOpen?: () => voi
       trigger={
         <BaseButton
           accessibilityLabel={tr("Switch split agent", "切换分屏智能体")}
-          tooltip={tip(current().name)}
           class={`${uiHeight(24)} max-w-28 shrink-0 overflow-hidden flex-row items-center gap-1.5 rounded-md corner-squircle px-1.5 hover:bg-accent ${PRESS} ${FOCUS_RING}`}
         >
           <View class="shrink-0">
@@ -781,7 +780,6 @@ function SplitModelPicker(props: { chat: SplitChatController; onOpen?: () => voi
       trigger={
         <Chip
           label={current() ? dedupeModelLabel(current()!.name || current()!.id, props.chat.agentName()) : tr("Model", "模型")}
-          tipText={tr("Switch split model", "切换分屏模型")}
           onPress={() => open.update((v) => !v)}
           class="min-w-0 max-w-36 shrink"
         />
@@ -848,7 +846,6 @@ function SplitThinkingPicker(props: { chat: SplitChatController; onOpen?: () => 
         trigger={
           <Chip
             label={thinkingText(current()).label}
-            tipText={tr("Thinking level", "思考深度")}
             onPress={() => open.update((v) => !v)}
           />
         }
@@ -912,6 +909,7 @@ function SplitPermissionPicker(props: { chat: SplitChatController; onOpen?: () =
           tone="subtle"
           label={runtimeModeText(current()).label}
           tipPlacement="top"
+          tooltip={open() ? false : `${runtimeModeText(current()).label} — ${runtimeModeText(current()).hint}`}
           onPress={() => open.update((v) => !v)}
         />
       }
@@ -981,7 +979,6 @@ function SplitPersonaWelcomeEngine(props: { chat: SplitChatController; adapter: 
         <BaseButton
           testID="split-persona-welcome-engine"
           accessibilityLabel={tr("Engine, model and thinking settings", "引擎、模型与思考深度")}
-          tooltip={open() ? undefined : tip(tr("Choose engine, model and thinking", "切换引擎、模型与思考深度"))}
           class={`${uiHeight(26)} max-w-100 flex-row items-center gap-1.5 rounded-full pl-2.5 pr-2 ${PRESS} ${FOCUS_RING} ${
             open() ? "bg-accent" : "hover:bg-accent active:bg-accent"
           }`}

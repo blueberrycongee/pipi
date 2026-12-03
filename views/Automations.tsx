@@ -457,6 +457,10 @@ function TriggerRow(props: { trigger: Trigger; now: number; editing: boolean; on
   const polls = () => t().source.type === "http" || t().source.type === "command";
   const snippet = () => triggerSnippet(t());
   const copyLabel = () => (t().source.type === "webhook" ? tr("Copy curl", "复制 curl") : t().source.type === "topic" ? tr("Copy pipi emit", "复制 pipi emit") : tr("Copy test command", "复制测试命令"));
+  const baselineTip = () => {
+    const value = t().watch?.value ?? "";
+    return value.length > 90 || value.includes("\n") ? tip(value) : undefined;
+  };
   const confirmDelete = async () => {
     const { action } = await AlertDialog.show({
       title: tr("Delete this automation?", "删除此自动化？"),
@@ -493,7 +497,7 @@ function TriggerRow(props: { trigger: Trigger; now: number; editing: boolean; on
         </Text>
         <If when={baselineSummary(t())}>
           {(baseline) => (
-            <View selectable class="min-w-0" tooltip={tip(t().watch?.value ?? "")}>
+            <View selectable class="min-w-0" tooltip={baselineTip()}>
               <Text class={`truncate ${uiType("xs")} text-subtle`}>{baseline()}</Text>
             </View>
           )}
@@ -517,7 +521,6 @@ function EventLine(props: { event: TriggerEvent; now: number }) {
         const id = e().targetSessionId;
         if (id) openDaemonSession(id);
       }}
-      tooltip={reachable() ? tip(tr("Open the session it woke", "打开它唤醒的会话")) : undefined}
       class={`-mx-2 ${uiMinHeight(36)} flex-row items-center gap-3 rounded-md corner-squircle px-2 py-1.5 ${FOCUS_RING} ${reachable() ? `${PRESS} hover:bg-accent active:bg-accent` : ""}`}
     >
       <Icon name={sourceIcon(e().source)} size={uiIconSize(14)} tone={quiet() ? "muted-foreground" : "foreground"} />

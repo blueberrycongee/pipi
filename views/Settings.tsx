@@ -1853,7 +1853,7 @@ function ArchivePage() {
                           <View class={`${uiMinHeight(44)} flex-row items-center justify-between gap-3 py-2`}>
                             <BaseButton
                               onPress={() => void openSession(entry().session.path, entry().cwd)}
-                              tooltip={tip(tr("Open conversation", "打开对话"))}
+                              accessibilityLabel={title()}
                               class={`min-w-0 flex-1 flex-row items-center gap-2.5 rounded-lg corner-squircle px-1.5 py-1 -ml-1.5 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
                             >
                               <AgentLogo id={entry().session.agentId ?? "pi"} size={uiIconSize(15)} tone="muted-foreground" />
@@ -1989,7 +1989,7 @@ function Usage() {
                     <View
                       class={`min-w-0 flex-1 rounded-sm corner-squircle ${day().tokens ? "bg-primary" : "bg-input"}`}
                       style={{ height: day().tokens ? `${Math.max(4, Math.round((day().tokens / maxDay()) * 100))}%` : 3 }}
-                      tooltip={tip(tf("Tokens: {tokens}", "{tokens} tokens", { tokens: compactNumber(day().tokens) }) + (day().cost > 0 ? ` · ${money(day().cost)}` : ""))}
+                      tooltip={tip(`${day().day} · ${tf("Tokens: {tokens}", "{tokens} tokens", { tokens: compactNumber(day().tokens) })}${day().cost > 0 ? ` · ${money(day().cost)}` : ""}`, undefined, "top")}
                     />
                   )}
                 </Each>

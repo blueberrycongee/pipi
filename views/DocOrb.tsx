@@ -636,7 +636,7 @@ export function DocUpdatePill(props: { doc: MarkdownDoc }) {
               <BaseButton
                 testID="doc-update-undo"
                 onPress={() => void undoDoc(props.doc.path)}
-                tooltip={tip(tr("Undo update", "撤销更新"), "mod+z", "bottom")}
+                tooltip={tip(tr("Undo", "撤销"), "mod+z", "bottom")}
                 class={`${uiHeight(24)} flex-row items-center rounded-full px-2 ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:bg-accent`}
               >
                 <Text class={`${uiType("xs")} font-medium text-brand-text`}>{tr("Undo", "撤销")}</Text>
@@ -1549,7 +1549,8 @@ function DocPermissionPicker(props: {
           icon={runtimeModeIcon(mode())}
           iconOnly
           label={`${runtimeModeText(mode()).label} — ${runtimeModeText(mode()).hint}`}
-          tipText={`${runtimeModeText(mode()).label} — ${runtimeModeText(mode()).hint}`}
+          tipText={props.open() ? undefined : `${runtimeModeText(mode()).label} — ${runtimeModeText(mode()).hint}`}
+          tipPlacement="top"
         />
       }
     >
@@ -2300,7 +2301,7 @@ export function DocFloatingOrb(props: {
                             onPress={submit}
                             disabled={!hasText()}
                             accessibilityLabel={tr("Send", "发送")}
-                            tooltip={tip(tr("Send", "发送"), "enter", "top")}
+                            tooltip={hasText() ? tip(tr("Send", "发送"), "enter", "top") : undefined}
                             class={`size-7 items-center justify-center rounded-full ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} ${
                               hasText() ? "bg-primary shadow-sm hover:bg-primary/90" : "bg-muted opacity-70"
                             }`}
@@ -2313,7 +2314,7 @@ export function DocFloatingOrb(props: {
                           testID="doc-orb-stop"
                           onPress={() => void assistant.stop()}
                           accessibilityLabel={tr("Stop", "停止")}
-                          tooltip={tip(tr("Stop generating", "停止生成"), undefined, "top")}
+                          tooltip={tip(tr("Stop", "停止"), undefined, "top")}
                           class={`size-7 items-center justify-center rounded-full bg-secondary ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:bg-destructive/15`}
                         >
                           <Icon name="stop" size={13} tone="foreground" />

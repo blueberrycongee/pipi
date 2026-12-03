@@ -7,6 +7,7 @@ import { conversationKey } from "../store/app";
 import { IconButton } from "../ui/Button";
 import { locatePipReply, messageInteraction, removeSticker, type MessageSticker } from "../store/pip-interactions";
 import { HOVER_REVEAL } from "../ui/styles";
+import { tip } from "../ui/Tip";
 import { uiType } from "../ui/typography";
 
 /** Identity and visibility of the enclosing Keep-Alive conversation surface. */
@@ -73,7 +74,7 @@ function StickerView(props: { scope: string; target: string; sticker: MessageSti
       onPress={remove}
       class={`pointer-events-auto absolute bottom-0 ${outer} select-none`}
       style={{ transform: [{ translateX: offsetX }, { translateY: offsetY }, { rotate: props.sticker.rotation }], zIndex: 8 }}
-      tooltip={tr("Remove sticker", "移除贴纸")}
+      tooltip={tip(tr("Remove sticker", "移除贴纸"))}
     >
       {props.sticker.kind === "pip" ? (
         <Pip size={36} mood={props.sticker.mood} still />

@@ -722,7 +722,7 @@ function Editor(props: {
                     <BaseButton
                       testID="doc-bubble-quick-ai"
                       onPress={() => ensureDocAssistant(props.doc.path).requestFocus(readLiveSelection())}
-                      tooltip={tip(tr("Edit or ask inline with Pip", "在文档中直接唤起 AI 处理"), "mod+j", "top")}
+                      tooltip={tip(tr("Ask Pip", "问问 Pip"), "mod+j", "top")}
                       class={`group ${uiHeight(28)} flex-row items-center gap-1 rounded-md corner-squircle px-2 transition-colors duration-100 ease-out-quint hover:bg-brand-soft active:scale-[0.96] motion-reduce:transition-none motion-reduce:active:scale-100`}
                     >
                       <Icon name="sparkle" size={13} tone="brand-text" />
@@ -732,7 +732,7 @@ function Editor(props: {
                     <BaseButton
                       testID="doc-bubble-add"
                       onPress={() => openSelectionMenu(props.doc.path)}
-                      tooltip={tip(tr("Ask AI about selection", "针对选中内容向 AI 提问"), undefined, "top")}
+                      accessibilityLabel={tr("Ask AI", "问 AI")}
                       class={`group ${uiHeight(28)} flex-row items-center gap-1 rounded-md corner-squircle px-2 transition-colors duration-100 ease-out-quint hover:bg-accent active:scale-[0.96] motion-reduce:transition-none motion-reduce:active:scale-100`}
                     >
                       <Icon name="message" size={13} tone="muted-foreground" />

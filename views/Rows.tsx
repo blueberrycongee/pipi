@@ -552,7 +552,6 @@ function UserImages(props: {
                   ? tf("Preview image {index}", "预览第 {index} 张图片", {"index": index() + 1})
                   : tr("Preview image", "预览图片")
               }
-              tooltip={tip(tr("Preview image", "预览图片"))}
               class={`relative size-18 shrink-0 overflow-hidden rounded-xl corner-squircle bg-secondary ${PRESS} ${PRESS_SCALE} ${FOCUS_RING}`}
             >
               <Image
@@ -1026,7 +1025,7 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
                       testID="message-doc"
                       role="button"
                       onPress={() => void openDocIfThere(doc().path)}
-                      tooltip={tip(tr("Open the document", "打开文档"))}
+                      accessibilityLabel={tr("Open the document", "打开文档")}
                       class={`group -mx-1 select-none flex-row items-center gap-1.5 self-start rounded-md corner-squircle px-1 py-0.5 ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} ${
                         isSms() ? "hover:bg-brand-foreground/15" : "hover:bg-accent"
                       }`}

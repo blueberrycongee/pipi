@@ -2,7 +2,7 @@ import { readFile } from "fs/promises";
 import { Canvas, cleanup, Clipboard, computed, createAnimatedValue, effect, Image, keymap, lifecycle, Overlay, reduceMotion, Scroll, signal, Text, token, untracked, View } from "nsh";
 import type { Bounds, InputRef, JSX, PasteEvent, ScrollRef, ViewRef } from "nsh";
 import { Button as BaseButton, Input, Popover } from "nsh/base";
-import { money } from "../lib/format";
+import { money, tildePath } from "../lib/format";
 import { matchDocMentions, readDocMention, removeDocMention, type DocMentionInput } from "../lib/doc-mention";
 import { commandSourceLabel, tr, tf } from "../lib/i18n";
 import { extensionLabel, fileUriToPath, formatBytes, imageContentSrc, isRichPasteFile, type FileAttachment } from "../lib/media";
@@ -51,6 +51,7 @@ import {
   trackAttachmentRead,
   transcriptRows,
 } from "../store/app";
+import { backend } from "../store/backend";
 import { docAt } from "../store/docs";
 import { clearPipReply, pipReplyTarget, type PipReplyTarget } from "../store/pip-interactions";
 import { readingSize, FONT_SIZES, SEND_MODES, sendMode, setSendMode, type SendMode } from "../store/prefs";
@@ -659,7 +660,6 @@ function DocCard(props: { doc: DocRef; onRemove: (path: string) => void }) {
       <BaseButton
         onPress={() => openDocTab(props.doc.path, { newTab: true })}
         accessibilityLabel={title()}
-        tooltip={tip(tr("Back to the document", "回到文档"))}
         class={`size-full flex-row items-center gap-2.5 rounded-lg corner-squircle border-[0.5px] border-hairline-hover bg-background/70 pl-2 pr-3 ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:border-hairline-focus hover:bg-accent`}
       >
         <View class={`size-9 shrink-0 items-center justify-center rounded-md corner-squircle ${props.doc.excerpt ? "bg-brand-soft" : "bg-muted"}`}>
@@ -673,7 +673,6 @@ function DocCard(props: { doc: DocRef; onRemove: (path: string) => void }) {
       <BaseButton
         onPress={() => props.onRemove(props.doc.path)}
         accessibilityLabel={tr("Remove document", "移除文档")}
-        tooltip={tip(tr("Remove document", "移除文档"))}
         class={`absolute right-1 top-1 size-5 items-center justify-center rounded-full border-[0.5px] border-hairline-hover bg-popover shadow-sm ${PRESS} ${FOCUS_RING} hover:bg-secondary ${HOVER_REVEAL}`}
       >
         <Icon name="x" size={12} tone="foreground" />
@@ -742,7 +741,7 @@ function FileCard(props: { file: FileAttachment; onRemove: (path: string) => voi
       <BaseButton
         onPress={preview}
         accessibilityLabel={props.file.name}
-        tooltip={tip(props.file.path)}
+        tooltip={tip(tildePath(props.file.path, backend().home()), undefined, "top")}
         class={`size-full flex-row items-center gap-2.5 rounded-lg corner-squircle border-[0.5px] border-hairline-hover bg-background/70 pl-2 pr-3 ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:border-hairline-focus hover:bg-accent`}
       >
         <View class="size-9 shrink-0 items-center justify-center rounded-md corner-squircle bg-muted">
@@ -756,7 +755,6 @@ function FileCard(props: { file: FileAttachment; onRemove: (path: string) => voi
       <BaseButton
         onPress={() => props.onRemove(props.file.path)}
         accessibilityLabel={tr("Remove file", "移除文件")}
-        tooltip={tip(tr("Remove file", "移除文件"))}
         class={`absolute right-1 top-1 size-5 items-center justify-center rounded-full border-[0.5px] border-hairline-hover bg-popover shadow-sm ${PRESS} ${FOCUS_RING} hover:bg-secondary ${HOVER_REVEAL}`}
       >
         <Icon name="x" size={12} tone="foreground" />
@@ -800,7 +798,6 @@ function AttachmentTray(props: { store: ComposerStore }) {
                   testID="composer-image"
                   onPress={() => openMediaZoom(pastedImageItem(image(), index()), { gallery: composerImageGallery(s) })}
                   accessibilityLabel={image().name}
-                  tooltip={tip(image().name)}
                   class={`size-full rounded-lg corner-squircle ${PRESS} ${PRESS_SCALE} ${FOCUS_RING}`}
                 >
                   <Image
@@ -815,7 +812,6 @@ function AttachmentTray(props: { store: ComposerStore }) {
                 <BaseButton
                   onPress={() => s.removeAttachment(index())}
                   accessibilityLabel={tr("Remove image", "移除图片")}
-                  tooltip={tip(tr("Remove image", "移除图片"))}
                   class={`absolute right-1 top-1 size-5 items-center justify-center rounded-full border-[0.5px] border-hairline-hover bg-popover shadow-sm ${PRESS} ${FOCUS_RING} hover:bg-secondary ${HOVER_REVEAL}`}
                 >
                   <Icon name="x" size={12} tone="foreground" />
@@ -882,7 +878,7 @@ function ContextMeter(props: { store: ComposerStore }) {
   };
   return (
     <Presence show={visible()} scaleFrom={0.85}>
-      <View class="h-6 flex-row items-center gap-1.5 rounded-md corner-squircle px-1.5" tooltip={tip(detail())} accessibilityLabel={detail()}>
+      <View class="h-6 flex-row items-center gap-1.5 rounded-md corner-squircle px-1.5" tooltip={tip(detail(), undefined, "top")} accessibilityLabel={detail()}>
         <Canvas
           style={{ width: 14, height: 14 }}
           draw={(cx, { width }) => {
@@ -1344,7 +1340,7 @@ export function Composer(props?: { store?: ComposerStore; personaName?: () => st
                 }}
                 disabled={!canSend() || !hasText()}
                 accessibilityLabel={sendLabel()}
-                tooltip={tip(sendTipText(), "enter", "top")}
+                tooltip={!canSend() || !hasText() ? undefined : tip(sendTipText(), "enter", "top")}
                 class={`size-7 shrink-0 items-center justify-center rounded-full ${PRESS} ${FOCUS_RING} active:scale-92 motion-reduce:active:scale-100 ${canSend() && hasText() ? "bg-primary shadow-sm hover:bg-primary/90" : "bg-muted shadow-none"}`}
               >
                 <Icon name="arrowUp" tone={canSend() && hasText() ? "brand-foreground" : "subtle"} />
@@ -1359,7 +1355,7 @@ export function Composer(props?: { store?: ComposerStore; personaName?: () => st
                   }}
                   disabled={!canSend() || !hasText()}
                   accessibilityLabel={sendLabel()}
-                  tooltip={tip(sendTipText(), "enter", "top")}
+                  tooltip={!canSend() || !hasText() ? undefined : tip(sendTipText(), "enter", "top")}
                   class={`w-8 items-center justify-center rounded-l-full ${PRESS} ${FOCUS_RING} hover:bg-primary/90 active:scale-92 motion-reduce:active:scale-100 disabled:hover:bg-transparent`}
                 >
                   <Icon name="arrowUp" tone={canSend() && hasText() ? "brand-foreground" : "subtle"} />

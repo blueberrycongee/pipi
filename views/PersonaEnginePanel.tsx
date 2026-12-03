@@ -524,7 +524,7 @@ export function PersonaEnginePanel(props: {
                         testID={`${tid}-thinking-${level}`}
                         role="radio"
                         selected={selected()}
-                        tooltip={info.hint ? tip(info.hint) : undefined}
+                        tooltip={!selected() && info.hint ? tip(info.hint, undefined, "top") : undefined}
                         accessibilityLabel={`${tr("Thinking", "思考深度")}: ${info.label}`}
                         onPress={() => props.onSelectThinking?.(level)}
                         class={`${uiHeight(24)} min-w-0 flex-1 items-center justify-center rounded-md corner-squircle px-1 ${PRESS} ${FOCUS_RING} ${
@@ -559,7 +559,7 @@ export function PersonaEnginePanel(props: {
                           testID={`${tid}-config-${cfg.id}-${String(choice.value)}`}
                           role="radio"
                           selected={selected()}
-                          tooltip={choice.description ? tip(choice.description) : undefined}
+                          tooltip={choice.description && choice.description !== choice.name ? tip(choice.description, undefined, "top") : undefined}
                           accessibilityLabel={`${cfg.name}: ${choice.name}`}
                           onPress={() => props.onSelectConfig?.(cfg.id, choice.value)}
                           class={`${uiHeight(24)} min-w-0 flex-1 items-center justify-center rounded-md corner-squircle px-2 ${PRESS} ${FOCUS_RING} ${

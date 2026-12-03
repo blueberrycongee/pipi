@@ -71,7 +71,7 @@ function ToastCard(props: { toast: Toast; leaving: boolean }) {
               </BaseButton>
             )}
           </If>
-          <IconButton icon="x" size="sm" label={tr("Dismiss", "关闭")} onPress={() => dismissToast(props.toast.id)} />
+          <IconButton icon="x" size="sm" label={tr("Dismiss", "关闭")} tooltip={false} onPress={() => dismissToast(props.toast.id)} />
         </View>
       </View>
     </Reveal>
