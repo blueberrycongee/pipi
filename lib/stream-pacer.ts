@@ -3,8 +3,8 @@ import { batch, signal } from "nsh";
 /**
  * Adaptive frame-paced buffer for streaming reply text.
  *
- * Bursty network deltas (> 8 chars) drain across 16ms ticks with exponential
- * catch-up (`ceil(backlog * 0.3)`, at least 6 chars) so sudden multi-line packets
+ * Bursty network deltas (> 8 chars) drain across frame-aligned 16ms ticks with
+ * exponential catch-up (`ceil(backlog * 0.3)`, at least 6 chars) so sudden multi-line packets
  * flow into layout smoothly without multi-line jumps, while settled messages,
  * historical loads, seeded re-attaches, and `reduceMotion` always bypass buffering.
  *
@@ -15,6 +15,8 @@ import { batch, signal } from "nsh";
  */
 
 const PACER_TICK_MS = 16;
+/** A frame drain should win by a wide margin; this timer only takes over where rAF is never pumped. */
+const PACER_FRAME_FALLBACK_MS = 40;
 const PACER_IMMEDIATE_CHARS = 8;
 const PACER_SEED_CHARS = 240;
 
@@ -27,7 +29,11 @@ interface PacerEntry {
 const entries = new Map<string, PacerEntry>();
 const seededIds = new Set<string>();
 const SEEDED_IDS_LIMIT = 2048;
-let drainTimer: ReturnType<typeof setTimeout> | undefined;
+let drainFrame: ReturnType<typeof requestAnimationFrame> | undefined;
+let drainFallback: ReturnType<typeof setTimeout> | undefined;
+let drainScheduled = false;
+let drainTimeoutMode = false;
+let lastDrainAt: number | undefined;
 
 function noteSeededId(id: string): void {
   if (seededIds.has(id)) seededIds.delete(id);
@@ -111,8 +117,38 @@ function nextSliceEnd(raw: string, pos: number, rem: number): number {
   return snapToWord(raw, pos, end);
 }
 
+function clearDrainHandles() {
+  if (drainFrame !== undefined) {
+    cancelAnimationFrame(drainFrame);
+    drainFrame = undefined;
+  }
+  if (drainFallback !== undefined) {
+    clearTimeout(drainFallback);
+    drainFallback = undefined;
+  }
+}
+
+function cancelDrainSchedule() {
+  clearDrainHandles();
+  drainScheduled = false;
+  drainTimeoutMode = false;
+  lastDrainAt = undefined;
+}
+
+function hasPendingDrain(): boolean {
+  for (const entry of entries.values()) {
+    if (entry.shownLen < entry.raw.length) return true;
+  }
+  return false;
+}
+
+function stopDrainIfIdle() {
+  if (!hasPendingDrain()) cancelDrainSchedule();
+}
+
 function drain() {
-  drainTimer = undefined;
+  drainScheduled = false;
+  lastDrainAt = Date.now();
   let again = false;
   batch(() => {
     for (const entry of entries.values()) {
@@ -123,12 +159,63 @@ function drain() {
       if (entry.shownLen < entry.raw.length) again = true;
     }
   });
-  if (again) ensureDrainTimer();
+  if (again) {
+    ensureDrainScheduled();
+  } else {
+    drainTimeoutMode = false;
+    lastDrainAt = undefined;
+  }
 }
 
-function ensureDrainTimer() {
-  if (drainTimer !== undefined) return;
-  drainTimer = setTimeout(drain, PACER_TICK_MS);
+function frameDrain() {
+  drainFrame = undefined;
+  if (!drainScheduled) return;
+  if (drainTimeoutMode) {
+    // A living frame takes back ownership immediately after a hidden/headless
+    // timeout spell; the long fallback is only insurance if frames stop again.
+    drainTimeoutMode = false;
+    if (drainFallback !== undefined) {
+      clearTimeout(drainFallback);
+      drainFallback = setTimeout(timeoutDrain, PACER_FRAME_FALLBACK_MS);
+    }
+  }
+  const now = Date.now();
+  if (lastDrainAt !== undefined && now - lastDrainAt < PACER_TICK_MS) {
+    // At 120Hz a frame arrives twice inside one logical tick: wait for the next
+    // frame rather than doubling the stream's wall-clock drain rate.
+    drainFrame = requestAnimationFrame(frameDrain);
+    return;
+  }
+  if (drainFallback !== undefined) {
+    clearTimeout(drainFallback);
+    drainFallback = undefined;
+  }
+  drain();
+}
+
+function timeoutDrain() {
+  drainFallback = undefined;
+  if (!drainScheduled) return;
+  if (drainFrame !== undefined) {
+    cancelAnimationFrame(drainFrame);
+    drainFrame = undefined;
+    // Headless tests expose but never pump rAF. After one missed frame, finish
+    // this drain on plain 16ms timers; the next drain tries rAF first again.
+    drainTimeoutMode = true;
+  }
+  drain();
+}
+
+function scheduleDrain() {
+  const canFrame = typeof requestAnimationFrame === "function" && typeof cancelAnimationFrame === "function";
+  if (canFrame) drainFrame = requestAnimationFrame(frameDrain);
+  drainFallback = setTimeout(timeoutDrain, drainTimeoutMode || !canFrame ? PACER_TICK_MS : PACER_FRAME_FALLBACK_MS);
+}
+
+function ensureDrainScheduled() {
+  if (drainScheduled) return;
+  drainScheduled = true;
+  scheduleDrain();
 }
 
 /** Marks existing row ids as seeded so initial re-attaches display existing text immediately. */
@@ -141,12 +228,33 @@ export function seededPacerCount(): number {
   return seededIds.size;
 }
 
+/** Diagnostic count of live per-row pacer entries. */
+export function pacedEntryCount(): number {
+  return entries.size;
+}
+
+/** Whether a drain frame or fallback timer is currently scheduled (diagnostic). */
+export function pacerDrainActive(): boolean {
+  return drainScheduled;
+}
+
+/** Evicts pacer state for rows whose conversation surface is being released. */
+export function evictPacerRows(ids: Iterable<string>): void {
+  for (const id of ids) {
+    entries.delete(id);
+    seededIds.delete(id);
+    seededIds.delete(`turn:${id}`);
+    seededIds.delete(`act:${id}`);
+    seededIds.delete(`media:${id}`);
+    seededIds.delete(`persona:${id}`);
+    seededIds.delete(`${id}#actions`);
+  }
+  stopDrainIfIdle();
+}
+
 /** Clears all pacer buffers and timers across conversation switches. */
 export function clearPacers(): void {
-  if (drainTimer !== undefined) {
-    clearTimeout(drainTimer);
-    drainTimer = undefined;
-  }
+  cancelDrainSchedule();
   entries.clear();
   seededIds.clear();
 }
@@ -156,14 +264,14 @@ export function clearPacers(): void {
  * as the baseline so subsequent live deltas pace smoothly from its end. */
 export function pacedStreamText(id: string, text: string, streaming: boolean, reduced = false, seed = false): string {
   if (!streaming || reduced) {
-    entries.delete(id);
-    seededIds.delete(id);
+    evictPacerRows([id]);
     return text;
   }
 
   if (seededIds.delete(id) || seed) {
     const prev = entries.get(id);
     entries.set(id, { raw: text, shownLen: text.length, tick: prev?.tick ?? signal(0) });
+    stopDrainIfIdle();
     return text;
   }
 
@@ -171,6 +279,7 @@ export function pacedStreamText(id: string, text: string, streaming: boolean, re
   if (!entry) {
     if (text.length > PACER_SEED_CHARS) {
       entries.set(id, { raw: text, shownLen: text.length, tick: signal(0) });
+      stopDrainIfIdle();
       return text;
     }
     entry = { raw: text, shownLen: 0, tick: signal(0) };
@@ -193,10 +302,14 @@ export function pacedStreamText(id: string, text: string, streaming: boolean, re
     return text;
   }
 
-  if (entry.shownLen === 0 || drainTimer === undefined) {
+  if (entry.shownLen === 0 || !drainScheduled) {
+    const startingIdle = !drainScheduled;
     entry.shownLen = nextSliceEnd(text, entry.shownLen, rem);
+    // A row joining a drain already in flight waits for that frame chain; only
+    // the first slice of an idle chain starts its 16ms clock.
+    if (startingIdle && entry.shownLen < text.length) lastDrainAt = Date.now();
   }
   entry.tick();
-  if (entry.shownLen < text.length) ensureDrainTimer();
+  if (entry.shownLen < text.length) ensureDrainScheduled();
   return text.slice(0, entry.shownLen);
 }

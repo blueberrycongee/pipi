@@ -264,6 +264,78 @@ test("dragging a recent row reorders Recent; a tap still opens the session", asy
   await app.waitUntil(() => app.texts().includes("Here is the plan."));
 });
 
+test("a rapid second drag normalizes the first row instead of leaving it afloat", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.trace": "0:5000",
+      "harness.traceFilter": "^sidebar-drag:recents:",
+    },
+  });
+  await app.waitFor("text:What are we building?");
+  const first = "id:sidebar-recents >> text:Look around and tell me what this project is";
+  const second = "id:sidebar-recents >> text:Refactor the transcript reducer";
+
+  const firstHeld = await holdOrDrag(app, first, { x: 30, y: 40 }, false);
+  if (!firstHeld) return;
+  await app.waitFor("id:sidebar-drag-lift");
+  const secondHeld = await holdOrDrag(app, second, { x: 30, y: 40 }, false);
+  if (!secondHeld) {
+    await app.drop();
+    return;
+  }
+  await app.waitFor("id:sidebar-drag-lift");
+  await app.drop();
+
+  await app.waitUntil(() => Boolean(app.storage()["harness.traceOut"]), { timeout: 10000 });
+  const samples = JSON.parse(app.storage()["harness.traceOut"]) as { t: number; id: string; v: Record<string, number> }[];
+  const firstSamples = samples.filter((sample) => sample.id === "sidebar-drag:recents:/sessions/one.jsonl" && sample.v.dragY !== undefined);
+  expect(firstSamples.length).toBeGreaterThan(0);
+  expect(firstSamples.at(-1)?.v.dragY).toBe(0);
+  expect(firstSamples.at(-1)?.v.lift).toBe(0);
+});
+
+test("hiding the sidebar cancels a drag in flight, and the next drag still works", async () => {
+  const app = await launch("welcome");
+  await app.waitFor("text:What are we building?");
+  const titles = [
+    "Look around and tell me what this project is",
+    "Refactor the transcript reducer",
+    "Why does the build fail on Linux?",
+    "Release notes for 0.1",
+  ];
+  const first = "id:sidebar-recents >> text:Look around and tell me what this project is";
+  expect(recentOrder(app, titles)).toEqual(titles);
+
+  const held = await holdOrDrag(app, first, { x: 30, y: 40 }, false);
+  if (!held) return;
+  expect(app.count("id:sidebar-drag-lift")).toBe(1);
+
+  await app.keyboard.press("mod+b");
+  expect(app.count("id:sidebar-drag-lift")).toBe(0);
+  await app.drop();
+  await app.waitUntil(() => app.count("id:sidebar-recents") === 0);
+
+  await app.keyboard.press("mod+b");
+  await app.waitFor("id:sidebar-recents");
+  expect(recentOrder(app, titles)).toEqual(titles);
+  expect(app.count("id:sidebar-drag-lift")).toBe(0);
+
+  await app.drag(first, { x: 30, y: 40 });
+  await app.wait(100);
+  expect(recentOrder(app, titles)).toEqual([
+    "Refactor the transcript reducer",
+    "Look around and tell me what this project is",
+    "Why does the build fail on Linux?",
+    "Release notes for 0.1",
+  ]);
+});
+
 test("a held press lifts without moving, and a drop in place leaves the order", async () => {
   const app = await launch("welcome");
   await app.waitFor("text:What are we building?");
@@ -414,6 +486,8 @@ test("a document stands in Documents, drags as one of them, and opens from there
     },
   });
   await app.waitFor("text:What are we building?");
+  // Tall enough that Documents' last row clears the list's foot: a drag there would edge-scroll.
+  await app.setViewport(1180, 860);
   await app.waitFor("id:sidebar-docs >> text:Charlie brief");
   const titles = ["Charlie brief", "Bravo brief", "Alpha brief"];
   /** The document rows in Documents, top to bottom: the known titles in the order they appear. */

@@ -30,7 +30,10 @@ export interface PersonaBirthFlight {
   startY: number;
   targetX: number;
   targetY: number;
+  landingScale: number;
+  landingStarted?: boolean;
   finishTimer?: ReturnType<typeof setTimeout>;
+  handoffTimer?: ReturnType<typeof setTimeout>;
 }
 
 interface ReservedBirth {
@@ -42,11 +45,15 @@ interface ReservedBirth {
 const FRESH_MS = 30_000;
 const RESERVE_VISIBLE_MS = 600;
 const LANDING_MS = 460;
+const LANDING_LEAD_MS = 40;
+const ROW_AVATAR_CENTER_X = 20.5;
+const ROW_LANDING_SCALE = 0.625;
 const FLIGHT_EASING = [0.22, 0.85, 0.32, 1] as [number, number, number, number];
 
 const reserved = new Map<string, ReservedBirth>();
 const cardNodes = new Map<string, ViewRef>();
 const rowNodes = new Map<string, ViewRef>();
+const landingTimers = new Map<string, ReturnType<typeof setTimeout>>();
 let toggleNode: ViewRef | undefined;
 let layerRoot: ViewRef | undefined;
 
@@ -66,6 +73,8 @@ export function resetPersonaBirthForHarness() {
   cancelPersonaBirths();
   for (const birth of reserved.values()) clearTimeout(birth.releaseTimer);
   reserved.clear();
+  for (const timer of landingTimers.values()) clearTimeout(timer);
+  landingTimers.clear();
   seenBirthEventIds.clear();
   telemetry.length = 0;
   incomingPersonaIds.set(new Set());
@@ -133,7 +142,10 @@ export function reservePersonaBirth(session: DaemonSession) {
   reserved.set(card.personaId, birth);
   setAdd(incomingPersonaIds, card.personaId);
   birth.releaseTimer = setTimeout(() => {
-    if (reserved.get(card.personaId) === birth) setDelete(incomingPersonaIds, card.personaId);
+    if (reserved.get(card.personaId) === birth) {
+      birth.releaseTimer = undefined;
+      setDelete(incomingPersonaIds, card.personaId);
+    }
   }, RESERVE_VISIBLE_MS);
 }
 
@@ -178,9 +190,61 @@ export function notePersonaSidebarOpen() {
   clearCollapsedPersonaBirth();
 }
 
+function stopFlightAnimations(flight: PersonaBirthFlight) {
+  void flight.tx.stop();
+  void flight.ty.stop();
+  void flight.scale.stop();
+  void flight.opacity.stop();
+  void flight.glow.stop();
+}
+
+function clearFlightTimers(flight: PersonaBirthFlight) {
+  clearTimeout(flight.finishTimer);
+  clearTimeout(flight.handoffTimer);
+  flight.finishTimer = undefined;
+  flight.handoffTimer = undefined;
+}
+
+function clearLandingTimer(personaId: string) {
+  const timer = landingTimers.get(personaId);
+  if (timer !== undefined) clearTimeout(timer);
+  landingTimers.delete(personaId);
+}
+
+function clearLandingEffects() {
+  for (const timer of landingTimers.values()) clearTimeout(timer);
+  landingTimers.clear();
+  if (untracked(landingPersonaIds).size > 0) landingPersonaIds.set(new Set());
+}
+
+function scheduleLandingTimer(personaId: string) {
+  clearLandingTimer(personaId);
+  const timer = setTimeout(() => {
+    if (landingTimers.get(personaId) === timer) landingTimers.delete(personaId);
+    setDelete(landingPersonaIds, personaId);
+  }, LANDING_MS);
+  landingTimers.set(personaId, timer);
+}
+
+function beginFlightLanding(flight: PersonaBirthFlight) {
+  if (flight.mode !== "sidebar-row" || flight.landingStarted) return;
+  if (!untracked(activePersonaBirthFlights).some((item) => item.eventId === flight.eventId)) return;
+  flight.landingStarted = true;
+  setAdd(landingPersonaIds, flight.card.personaId);
+  scheduleLandingTimer(flight.card.personaId);
+}
+
 export function cancelPersonaBirths() {
-  for (const flight of untracked(activePersonaBirthFlights)) clearTimeout(flight.finishTimer);
-  activePersonaBirthFlights.set([]);
+  const flights = untracked(activePersonaBirthFlights);
+  for (const flight of flights) {
+    clearFlightTimers(flight);
+    stopFlightAnimations(flight);
+  }
+  batch(() => {
+    for (const flight of flights) releaseBirth(flight.card);
+    if (flights.length > 0) activePersonaBirthFlights.set([]);
+    clearLandingEffects();
+  });
 }
 
 const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
@@ -214,7 +278,10 @@ function noteTelemetry(entry: PersonaBirthTelemetry) {
 
 function releaseBirth(card: CreatedPersonaCard) {
   const birth = reserved.get(card.personaId);
-  if (birth) clearTimeout(birth.releaseTimer);
+  if (birth) {
+    clearTimeout(birth.releaseTimer);
+    birth.releaseTimer = undefined;
+  }
   reserved.delete(card.personaId);
   setDelete(incomingPersonaIds, card.personaId);
 }
@@ -228,18 +295,17 @@ function skipBirth(card: CreatedPersonaCard, reason: NonNullable<PersonaBirthTel
 function finishFlight(flight: PersonaBirthFlight) {
   if (!untracked(activePersonaBirthFlights).some((item) => item.eventId === flight.eventId)) return;
   const card = flight.card;
+  clearFlightTimers(flight);
+  stopFlightAnimations(flight);
   flight.tx.set(flight.targetX);
   flight.ty.set(flight.targetY);
-  flight.scale.set(flight.mode === "sidebar-row" ? 0.68 : 0.32);
+  flight.scale.set(flight.landingScale);
+  flight.opacity.set(0);
+  if (flight.mode === "sidebar-row") beginFlightLanding(flight);
   batch(() => {
     activePersonaBirthFlights.update((list) => list.filter((item) => item.eventId !== flight.eventId));
     releaseBirth(card);
-    if (flight.mode === "sidebar-row") {
-      setAdd(landingPersonaIds, card.personaId);
-      setTimeout(() => setDelete(landingPersonaIds, card.personaId), LANDING_MS);
-    } else {
-      setAdd(collapsedBirthPersonaIds, card.personaId);
-    }
+    if (flight.mode !== "sidebar-row") setAdd(collapsedBirthPersonaIds, card.personaId);
     markPersonaBirthSeen(card.eventId);
   });
   noteTelemetry({
@@ -301,10 +367,13 @@ async function launchPersonaBirth(incomingCard: CreatedPersonaCard, node: ViewRe
   if (!layerRoot || !target) return skipBirth(card, "offscreen");
   const measured = await measurePair(node, target);
   if (!measured) return skipBirth(card, "offscreen");
+  if (!layerRoot || (collapsed ? toggleNode !== target : rowNodes.get(card.personaId) !== target)) return skipBirth(card, "offscreen");
   const originCenterX = measured.cardX + measured.cardW / 2;
   const originCenterY = measured.cardY + measured.cardH / 2;
-  const targetCenterX = collapsed ? measured.targetX + measured.targetW / 2 : measured.targetX + 18;
-  const targetCenterY = collapsed ? measured.targetY + measured.targetH / 2 : measured.targetY + 16;
+  const compactTarget = measured.targetW <= ROW_AVATAR_CENTER_X * 2;
+  const targetCenterX = collapsed || compactTarget ? measured.targetX + measured.targetW / 2 : measured.targetX + ROW_AVATAR_CENTER_X;
+  const targetCenterY = measured.targetY + measured.targetH / 2;
+  const landingScale = collapsed ? 0.32 : ROW_LANDING_SCALE;
   const startX = originCenterX - 16;
   const startY = originCenterY - 16;
   const endX = targetCenterX - 16;
@@ -329,8 +398,13 @@ async function launchPersonaBirth(incomingCard: CreatedPersonaCard, node: ViewRe
     startY,
     targetX: endX,
     targetY: endY,
+    landingScale,
   };
   if (untracked(activePersonaBirthFlights).some((item) => item.eventId === card.eventId)) return;
+  if (held) {
+    clearTimeout(held.releaseTimer);
+    held.releaseTimer = undefined;
+  }
   activePersonaBirthFlights.update((list) => [...list, flight]);
   void tx.keyframes(path.xs, { duration: path.duration, easing: FLIGHT_EASING });
   void ty.keyframes(path.ys, { duration: path.duration, easing: FLIGHT_EASING });
@@ -346,10 +420,19 @@ async function launchPersonaBirth(incomingCard: CreatedPersonaCard, node: ViewRe
           { offset: 0, value: 0.86 },
           { offset: 0.22, value: 1.1 },
           { offset: 0.68, value: 0.94 },
-          { offset: 1, value: 0.68 },
+          { offset: 1, value: landingScale },
         ],
     { duration: path.duration, easing: FLIGHT_EASING },
   );
+  void opacity.keyframes(
+    [
+      { offset: 0, value: 1 },
+      { offset: 0.82, value: 1 },
+      { offset: 1, value: 0 },
+    ],
+    { duration: path.duration, easing: FLIGHT_EASING },
+  );
   void glow.keyframes([0.65, 1, 0.2], { duration: path.duration, easing: FLIGHT_EASING });
+  flight.handoffTimer = setTimeout(() => beginFlightLanding(flight), Math.max(0, path.duration - LANDING_LEAD_MS));
   flight.finishTimer = setTimeout(() => finishFlight(flight), path.duration + 24);
 }

@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BRIDGE = path.join(__dirname, "external-agent.mjs");
 
-function startBridge(t, driver, agentId, binaryPath) {
+function startBridge(t, driver, agentId, binaryPath, extraConfig = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), `pipi-ext-media-${driver}-`));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const config = {
@@ -18,6 +18,7 @@ function startBridge(t, driver, agentId, binaryPath) {
     driver,
     runtimeMode: "full-access",
     binaryPath,
+    ...extraConfig,
   };
   const env = { ...process.env, PI_CODING_AGENT_DIR: path.join(home, "agent") };
   delete env.PI_CODING_AGENT_SESSION_DIR;
@@ -350,6 +351,79 @@ rl.on("line", (line) => {
   assert.ok(doneAssistant?.content?.some((b) => b.type === "presented_media" && b.items[0]?.width === 320));
 });
 
+test("external-agent accepts the daemon's present_automation side-channel and persists a receipt block", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-mock-acp-automation-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const bin = path.join(dir, "mock-acp-hold.mjs");
+  fs.writeFileSync(
+    bin,
+    `#!/usr/bin/env node
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }));
+  } else if (msg.method === "session/new") {
+    console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp-auto" } }));
+  } else if (msg.method === "session/prompt") {
+    console.log(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: "acp-auto", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Setting it up." } } }
+    }));
+    setTimeout(() => {
+      console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }));
+    }, 250);
+  }
+});
+`,
+    { mode: 0o755 },
+  );
+  const bridge = startBridge(t, "acp", "antigravity", bin);
+  await bridge.request("prompt", { message: "watch deploys" });
+  await bridge.waitUntil(() =>
+    bridge.records.some((r) => r.type === "message_update" && r.assistantMessageEvent?.type === "text_delta"),
+  );
+
+  bridge.sendRaw({
+    type: "present_automation",
+    payload: {
+      pipiAutomation: true,
+      eventId: "aut_00aabbccdd",
+      action: "created",
+      triggerId: "trg_deploys",
+      name: "Deploy watch",
+      sourceType: "webhook",
+      enabled: true,
+      personaId: "default",
+      createdAt: 1_700_000_000_000,
+    },
+  });
+  await bridge.waitUntil(() =>
+    bridge.records.some((r) => r.type === "message_update" && r.assistantMessageEvent?.type === "media_block"),
+  );
+
+  const live = bridge.records.find((r) => r.type === "message_update" && r.assistantMessageEvent?.type === "media_block");
+  assert.equal(live.assistantMessageEvent.block.type, "automation_receipt");
+  assert.equal(live.assistantMessageEvent.block.triggerId, "trg_deploys");
+  assert.equal(live.assistantMessageEvent.block.pipiAutomation, undefined, "the daemon's marker is not part of the block");
+  const mid = await bridge.request("get_messages");
+  const pendingMsg = mid.data.messages.find((m) => m.role === "assistant" && m.stopReason === "pending");
+  assert.ok(pendingMsg?.content?.some((b) => b.type === "automation_receipt" && b.eventId === "aut_00aabbccdd"));
+
+  await bridge.waitUntil(() => bridge.records.some((r) => r.type === "agent_settled"));
+  const finalMsgs = await bridge.request("get_messages");
+  const doneAssistant = finalMsgs.data.messages.find((m) => m.role === "assistant");
+  assert.ok(doneAssistant?.content?.some((b) => b.type === "automation_receipt" && b.name === "Deploy watch"));
+
+  // A malformed side-channel payload injects nothing at all.
+  bridge.sendRaw({ type: "present_automation", payload: { pipiAutomation: true, action: "created" } });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  const blocks = bridge.records.filter((r) => r.type === "message_update" && r.assistantMessageEvent?.type === "media_block");
+  assert.equal(blocks.length, 1);
+});
+
 function writeAcpPromptImageMock(file, logFile, { capability, modelImages = true, rejectImages = false }) {
   fs.writeFileSync(
     file,
@@ -397,14 +471,13 @@ rl.on("line", (line) => {
   );
 }
 
-async function runAcpImageCase(t, options) {
+async function runAcpImageCase(t, options, images = [{ type: "image", data: "aGVsbG8=", mimeType: "image/png" }]) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-acp-image-cap-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const bin = path.join(dir, "mock-acp.mjs");
   const logFile = path.join(dir, "prompts.jsonl");
   writeAcpPromptImageMock(bin, logFile, options);
-  const bridge = startBridge(t, "acp", "dsh", bin);
-  const images = [{ type: "image", data: "aGVsbG8=", mimeType: "image/png" }];
+  const bridge = startBridge(t, "acp", "dsh", bin, { mediaCacheDir: path.join(dir, "media-cache") });
   await bridge.request("prompt", { message: "look", images });
   await bridge.waitUntil(() => bridge.records.some((r) => r.type === "agent_settled"));
   const prompts = fs
@@ -413,6 +486,19 @@ async function runAcpImageCase(t, options) {
     .filter(Boolean)
     .map((line) => JSON.parse(line));
   return { bridge, prompts };
+}
+
+/** `get_messages` until the memory trim that follows a save has let the user image's bytes go. */
+async function waitForTrimmedUserImage(bridge, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  let block;
+  while (Date.now() < deadline) {
+    const history = await bridge.request("get_messages");
+    block = history.data.messages.find((message) => message.role === "user")?.content?.find((item) => item.type === "image");
+    if (block && block.data === undefined) return block;
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  }
+  assert.fail(`the prompt image was never trimmed in memory: ${JSON.stringify(block)}`);
 }
 
 test("ACP prompt images are forwarded when transport and model both accept images", async (t) => {
@@ -440,4 +526,35 @@ test("ACP retries a rejected image prompt as text-only instead of failing the tu
   assert.ok(prompts[0].some((block) => block.type === "image"));
   assert.ok(!prompts[1].some((block) => block.type === "image"));
   assert.ok(!bridge.records.some((r) => r.type === "message_end" && r.message?.stopReason === "error"));
+});
+
+test("a prompt image keeps a readable cache file when the bridge lets its bytes go", async (t) => {
+  // A screenshot's payload: well past what the bridge keeps inline once written.
+  const data = Buffer.alloc(96 * 1024, 7).toString("base64");
+  const { bridge, prompts } = await runAcpImageCase(t, { capability: true, modelImages: true }, [
+    { type: "image", data, mimeType: "image/png" },
+  ]);
+  // The trim after the save takes the bytes out of the live history — and hands
+  // the block the cache file that stands for them. Without that file the switch's
+  // `get_messages` history carries an image block with nothing to draw, which the
+  // app shows as a `1 image` pill where the first frame had the thumbnail.
+  const block = await waitForTrimmedUserImage(bridge);
+  assert.equal(block.data, undefined);
+  assert.ok(block.cachePath, "the trimmed block names the file its bytes live in");
+  assert.equal(fs.readFileSync(block.cachePath).toString("base64"), data);
+
+  // The engine received the whole picture too: the turn's own prompt is built
+  // after the save, so its bytes come from the cache file once memory let go.
+  assert.ok(prompts[0].some((item) => item.type === "image" && item.data === data));
+
+  // The session file still holds the payload whole, so the snapshot read on the
+  // way into the session draws the very same row.
+  const state = await bridge.request("get_state");
+  const lines = fs
+    .readFileSync(state.data.sessionFile, "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+  const diskUser = lines.find((line) => line.type === "message" && line.message?.role === "user")?.message;
+  assert.equal(diskUser.content.find((item) => item.type === "image").data, data);
 });

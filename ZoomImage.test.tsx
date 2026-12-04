@@ -21,6 +21,55 @@ async function shot(app: App, name: string) {
   }
 }
 
+function pngChunk(type: string, data: Buffer) {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length);
+  const body = Buffer.concat([Buffer.from(type), data]);
+  const crcBuf = Buffer.alloc(4);
+  let c = 0xffffffff;
+  for (const byte of body) {
+    c ^= byte;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  }
+  crcBuf.writeUInt32BE((c ^ 0xffffffff) >>> 0);
+  return Buffer.concat([len, body, crcBuf]);
+}
+
+function pngEncode(width: number, height: number, raw: Buffer, level = 6) {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", zlib.deflateSync(raw, { level })),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+function solidPng(width: number, height: number, r: number, g: number, b: number) {
+  const rowLen = 1 + width * 4;
+  const raw = Buffer.alloc(height * rowLen);
+  for (let y = 0; y < height; y++) {
+    const row = y * rowLen;
+    raw[row] = 0;
+    for (let x = 0; x < width; x++) {
+      const px = row + 1 + x * 4;
+      raw[px] = r;
+      raw[px + 1] = g;
+      raw[px + 2] = b;
+      raw[px + 3] = 255;
+    }
+  }
+  return pngEncode(width, height, raw, 9);
+}
+
+function solidPngDataUri(width: number, height: number, r: number, g: number, b: number) {
+  return `data:image/png;base64,${solidPng(width, height, r, g, b).toString("base64")}`;
+}
+
 // The headless engine types into inputs and menu shortcuts but never plain keys
 // into views; the desktop targets do. Probed once at the open — the probe itself
 // is the keyboard-at-open check where keys play.
@@ -98,27 +147,7 @@ async function writePattern() {
       raw[px + 3] = 255;
     }
   }
-  const chunk = (type: string, data: Buffer) => {
-    const len = Buffer.alloc(4);
-    len.writeUInt32BE(data.length);
-    const body = Buffer.concat([Buffer.from(type), data]);
-    const crcBuf = Buffer.alloc(4);
-    let c = 0xffffffff;
-    for (const byte of body) {
-      c ^= byte;
-      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    }
-    crcBuf.writeUInt32BE((c ^ 0xffffffff) >>> 0);
-    return Buffer.concat([len, body, crcBuf]);
-  };
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(W, 0);
-  ihdr.writeUInt32BE(H, 4);
-  ihdr[8] = 8;
-  ihdr[9] = 6;
-  const compressed = zlib.deflateSync(raw, { level: 0 });
-  const png = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", ihdr), chunk("IDAT", compressed), chunk("IEND", Buffer.alloc(0))]);
-  await fs.writeFile(PATTERN, png);
+  await fs.writeFile(PATTERN, pngEncode(W, H, raw, 0));
 }
 
 test("the viewer zooms, pans and resets", async () => {
@@ -185,3 +214,97 @@ test("the viewer zooms, pans and resets", async () => {
     await app.waitFor("text:50%");
   }
 }, 60000);
+
+function zoomPercentText(app: App): number {
+  const text = app.texts().find((entry) => /^\d+%$/.test(entry));
+  expect(text).not.toBe(undefined);
+  return Number(text!.slice(0, -1));
+}
+
+test("a resize after an animated zoom reclamps the stage instead of keeping the stale pose", async () => {
+  const wide = solidPngDataUri(2400, 800, 42, 98, 160);
+  const app = await open("./Harness.tsx", {
+    width: 800,
+    height: 600,
+    platform: "macos",
+    locale: "en-US",
+    colorScheme: "dark",
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.reply": `![Wide](${wide})`,
+    },
+  });
+  await app.waitFor("text:What are we building?");
+  await app.type("label:Message", "show the wide image");
+  await app.submit("label:Message");
+  await app.waitUntil(() => app.count("id:media-image-card") === 1);
+  await app.press("label:Wide");
+  await app.waitFor("label:Close preview");
+
+  const fit = zoomPercentText(app);
+  for (let i = 0; i < 5; i++) await app.press("label:Zoom in");
+  const zoomed = zoomPercentText(app);
+  expect(zoomed).toBeGreaterThan(fit);
+
+  await app.setViewport(1200, 900);
+  await app.wait(80);
+  const resized = zoomPercentText(app);
+  expect(resized).not.toBe(zoomed);
+  expect(resized).toBeGreaterThan(zoomed);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("label:Close preview") === 0);
+}, 60000);
+
+test("a gallery switch to an unknown-size photo never flashes the fallback frame", async () => {
+  const known = solidPngDataUri(1200, 800, 180, 70, 60);
+  const unknownPath = `/tmp/pipi-zoom-unknown-${Date.now()}.png`;
+  await fs.writeFile(unknownPath, solidPng(900, 1400, 40, 120, 210));
+  const app = await open("./Harness.tsx", {
+    width: 900,
+    height: 700,
+    platform: "macos",
+    locale: "en-US",
+    colorScheme: "dark",
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.reply": `![Known](${known}) ![Unknown](${unknownPath})`,
+    },
+  });
+  try {
+    await app.waitFor("text:What are we building?");
+    await app.type("label:Message", "show the pair");
+    await app.submit("label:Message");
+    await app.waitUntil(() => app.count("id:media-image-card") === 2);
+    await app.press("label:Known");
+    await app.waitFor("label:Close preview");
+    await app.waitFor("text:1 / 2");
+    expect(app.viewStyle("id:zoom-image-frame")?.opacity).toBe(1);
+
+    await app.press("label:Next image");
+    await app.waitFor("text:2 / 2");
+    expect(app.viewStyle("id:zoom-image-frame")?.opacity).toBe(0);
+
+    await app.press("label:Previous image");
+    await app.waitFor("text:1 / 2");
+    expect(app.viewStyle("id:zoom-image-frame")?.opacity).toBe(1);
+    await app.keyboard.press("escape");
+    await app.waitUntil(() => app.count("label:Close preview") === 0);
+  } finally {
+    await fs.unlink(unknownPath).catch(() => undefined);
+  }
+}, 60000);
+
+test("leaving the viewport releases a pan drag outside it", async () => {
+  await writePattern();
+  const app = await open("./dev/ZoomStage.tsx", { width: 800, height: 600, platform: "macos", colorScheme: "light", locale: "en-US" });
+  await app.waitFor("id:zoom-image-viewport");
+  await app.waitFor("text:50%");
+
+  await app.dragAndHold("id:zoom-image-viewport", { x: 350, y: 0 });
+  await app.drop();
+  await app.wait(300);
+  await app.hover("id:zoom-image-viewport");
+  await app.press("id:zoom-image-viewport", { position: { x: 60, y: 60 } });
+  await app.press("id:zoom-image-viewport", { position: { x: 60, y: 60 } });
+  await app.waitFor("text:100%");
+}, 30000);

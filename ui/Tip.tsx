@@ -30,6 +30,17 @@ export const tooltipsSuppressed = computed(() => {
  * Use it as the `tooltip` of icon-only controls, which also carry an
  * `accessibilityLabel`.
  */
+export const TIP_MOTION_CLASS = "transition-[opacity,transform] duration-150 ease-out-quint motion-reduce:transition-none";
+
+export function tipTransformOrigin(placement: "top" | "bottom" | "left" | "right"): string {
+  return {
+    top: "center bottom",
+    bottom: "center top",
+    left: "right center",
+    right: "left center",
+  }[placement];
+}
+
 export function tip(label: string, shortcut?: string, placement: "top" | "bottom" | "left" | "right" = "bottom") {
   return (
     <Tooltip
@@ -37,8 +48,8 @@ export function tip(label: string, shortcut?: string, placement: "top" | "bottom
       offset={6}
       delay={700}
       disabled={tooltipsSuppressed()}
-      style={GLASS_REGULAR}
-      class="max-w-72 flex-row items-center gap-1.5 rounded-lg corner-squircle border-[0.5px] border-hairline bg-popover/74 px-2 py-1 shadow-popover transition-all duration-150 ease-out-quint dark:bg-popover/70 motion-reduce:transition-none"
+      style={{ ...GLASS_REGULAR, transformOrigin: tipTransformOrigin(placement) }}
+      class={`max-w-72 flex-row items-center gap-1.5 rounded-lg corner-squircle border-[0.5px] border-hairline bg-popover/74 px-2 py-1 shadow-popover ${TIP_MOTION_CLASS} dark:bg-popover/70`}
       startingClass="opacity-0 scale-[0.97]"
       endingClass="opacity-0 scale-[0.97]"
     >

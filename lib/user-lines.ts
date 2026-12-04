@@ -5,10 +5,10 @@ import { signal } from "nsh";
  * before the platform's first `onTextLayout` pass runs.
  *
  * Why this matters:
- * - A user bubble renders at `max-w-[70%]` with `px-3.5` (`28pt` horizontal
- *   padding) and `text-md` (`14pt`). In the standard chat column (`max-w-190` /
- *   `~760pt`), the inner text width is ~`504pt` (~82 narrow Latin columns, not
- *   68).
+ * - A user bubble renders at `min(72%, 520pt)` (SMS) or `min(70%, 580pt)`
+ *   (coding) of the 960pt stage (`lib/layout.ts`) with `14pt` text; the SMS
+ *   bubble's inner text width tops out at `520 - 28 = 492pt` (~80 narrow Latin
+ *   columns, not 68), the width `currentSmsBubbleInnerWidth` hands in here.
  * - Counting UTF-16 code units (`charCodeAt >= 0x2e80 ? 2 : 1`) treated every
  *   surrogate-pair emoji as 4 columns and ZWJ emoji clusters (`👨‍👩‍👧‍👦`) as
  *   18+ columns, systematically overestimating borderline messages so they

@@ -11,6 +11,7 @@ import {
 import type { AnimatedValue, ContextMenuEvent, GestureResponderEvent, JSX, MouseEvent, ScrollRef, ViewRef } from "nsh";
 import { Haptics, isAvailable as hapticsAvailable } from "nsh/mobile";
 import { endSplitDrag, isPointInWorkspace, moveSplitDrag, splitDrag, startSplitDrag, type SplitTarget } from "../store/split";
+import { traceMotion } from "../ui/motion-trace";
 import { registerTooltipSuppressor } from "../ui/Tip";
 
 /**
@@ -56,6 +57,8 @@ export type DragSpec = { list: string; id: string; split?: SplitDragInfo };
 type SidebarDragDelegate = {
   orderedIds: (list: string) => string[];
   writeOrder: (list: string, moved: string, ordered: string[]) => void;
+  /** Logical content-coordinate frames of every row in a virtualized list, including rows not currently mounted. */
+  framesForList?: (list: string) => DragFrame[];
 };
 let dragDelegate: SidebarDragDelegate | undefined;
 
@@ -69,6 +72,10 @@ function orderedIds(list: string): string[] {
 
 function writeOrder(list: string, moved: string, ordered: string[]) {
   dragDelegate?.writeOrder(list, moved, ordered);
+}
+
+function framesForList(list: string): DragFrame[] | undefined {
+  return dragDelegate?.framesForList?.(list);
 }
 
 /** Points of travel before a held row becomes a drag. */
@@ -223,8 +230,14 @@ function rowLift(row: RowAnim, target: number) {
 function normalizeRow(row: RowAnim) {
   void row.shift.stop();
   void row.dragY.stop();
+  void row.lift.stop();
   row.shift.flattenOffset();
-  row.dragY.flattenOffset();
+  row.dragY.setOffset(0);
+  row.dragY.set(0);
+  row.lift.set(0);
+  row.liftTarget = 0;
+  row.liftRun = Promise.resolve({ finished: true });
+  row.setLifted(false);
   row.shiftTarget = 0;
   row.shiftRun = springTo(row.shift, 0, FLOW_SPRING);
 }
@@ -285,6 +298,12 @@ export function disarmMouseDrag() {
   if (holdTimer !== undefined) clearTimeout(holdTimer);
   holdTimer = undefined;
   mouseArm = null;
+}
+
+export function cancelSidebarDrag() {
+  touchHeld = false;
+  disarmMouseDrag();
+  finishDrag(false);
 }
 
 /** A row is opening: its press is spoken for, so neither a touch nor an armed drag may finish it as a drop. */
@@ -380,6 +399,7 @@ async function beginDrag(spec: DragSpec, via: "pointer" | "pan") {
   pointerResting.set(true);
   if (hapticsAvailable) Haptics.impact("medium");
   const rows = [...(dropRows.get(spec.list) ?? [])];
+  const logicalFrames = framesForList(spec.list);
   const [listBox, viewBox, ...measured] = await Promise.all([
     dropLists.get(spec.list)?.measure().catch(() => null),
     sidebarScroll?.measure().catch(() => null),
@@ -401,22 +421,47 @@ async function beginDrag(spec: DragSpec, via: "pointer" | "pan") {
       ? { top: viewBox.pagePosition.y, bottom: viewBox.pagePosition.y + viewBox.bounds.size.height }
       : null;
   dragStartScrollY = activeDragScrollY();
-  const frame = measured.find((m): m is { id: string; pageTop: number; height: number } => m !== null && m.id === spec.id);
-  const frames = measured
-    .filter((m): m is { id: string; pageTop: number; height: number } => m !== null)
-    .map((m) => ({ id: m.id, top: m.pageTop - dragViewportTop + dragStartScrollY, height: m.height }))
-    .sort((a, b) => a.top - b.top);
+  let frame: { id: string; top: number; height: number } | undefined;
+  let frames: DragFrame[];
+  if (logicalFrames?.length) {
+    // A virtualized sidebar knows every row's content-coordinate slot even
+    // while most rows are unmounted. Calibrate that model with the rows that
+    // are mounted right now — always including the pressed row — so type
+    // scaling, native cell overhead and accumulated section gaps exactly match
+    // the platform layout where it can be measured.
+    const measuredById = new Map(
+      measured
+        .filter((m): m is { id: string; pageTop: number; height: number } => m !== null)
+        .map((m) => [m.id, { id: m.id, top: m.pageTop - dragViewportTop + dragStartScrollY, height: m.height }]),
+    );
+    frames = [...logicalFrames]
+      .sort((a, b) => a.top - b.top)
+      .map((f) => measuredById.get(f.id) ?? f);
+    frame = frames.find((f) => f.id === spec.id);
+  } else {
+    const measuredFrame = measured.find((m): m is { id: string; pageTop: number; height: number } => m !== null && m.id === spec.id);
+    frames = measured
+      .filter((m): m is { id: string; pageTop: number; height: number } => m !== null)
+      .map((m) => ({ id: m.id, top: m.pageTop - dragViewportTop + dragStartScrollY, height: m.height }))
+      .sort((a, b) => a.top - b.top);
+    const found = frames.find((f) => f.id === spec.id);
+    frame = found && measuredFrame ? { id: found.id, top: found.top, height: found.height } : undefined;
+  }
   if (!frame || !frames.some((f) => f.id === spec.id)) {
     finishDrag(false);
     return;
   }
   dragFrames.set(frames);
-  dragListBounds = listBox
-    ? {
-        top: listBox.pagePosition.y - dragViewportTop + dragStartScrollY,
-        bottom: listBox.pagePosition.y + listBox.bounds.size.height - dragViewportTop + dragStartScrollY,
-      }
-    : null;
+  const firstRow = frames[0];
+  const lastRow = frames[frames.length - 1];
+  dragListBounds = logicalFrames?.length
+    ? { top: firstRow.top - DRAG_ARM_DISTANCE, bottom: lastRow.top + lastRow.height + DRAG_ARM_DISTANCE }
+    : listBox
+      ? {
+          top: listBox.pagePosition.y - dragViewportTop + dragStartScrollY,
+          bottom: listBox.pagePosition.y + listBox.bounds.size.height - dragViewportTop + dragStartScrollY,
+        }
+      : null;
   // Edge scrolling stops once the list's last row reaches the bottom: there is
   // nothing more of this list to reveal past it.
   const last = frames[frames.length - 1];
@@ -425,7 +470,7 @@ async function beginDrag(spec: DragSpec, via: "pointer" | "pan") {
     ? lastPointerY
     : Number.isFinite(armY)
       ? armY
-      : frame.pageTop + frame.height / 2;
+      : frame.top - dragStartScrollY + dragViewportTop + frame.height / 2;
   syncDragPosition();
   updateDragTarget(dragStartPointerY);
   startEdgeScroll();
@@ -740,6 +785,19 @@ export function zoneDragTouches(spec: () => DragSpec) {
   };
 }
 
+
+/** Test-only snapshot of the drag engine's logical coordinate model. */
+export function _sidebarDragDebug() {
+  return {
+    frames: dragFrames(),
+    viewportTop: dragViewportTop,
+    scrollY: activeDragScrollY(),
+    lastPointerY,
+    bounds: dragListBounds,
+    target: dropTarget(),
+  };
+}
+
 /** One edge-scroll frame; stops when the pointer leaves the edges or the list has no more to show. */
 let edgeFrame: number | undefined;
 let edgeAt = 0;
@@ -815,6 +873,7 @@ export function DropRow(props: {
     liftRun: Promise.resolve({ finished: true }),
   };
   registerRowAnim(row);
+  traceMotion(() => `sidebar-drag:${props.list}:${props.id}`, { shift, dragY, lift });
   cleanup(() => {
     unregisterRowAnim(props.list, props.id);
     void shift.stop();

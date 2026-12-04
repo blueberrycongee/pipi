@@ -26,6 +26,7 @@ import type { EditorInfo } from "../lib/editors";
 import { tr } from "../lib/i18n";
 import { type CredentialKind, removeCredential, saveApiKey, storedCredentials } from "../pi/credentials";
 import { DaemonClient, type DaemonCallbacks } from "../pi/daemon";
+import { DaemonWebSocketTransport } from "../pi/daemon-websocket";
 import {
   deleteSession,
   listSessions,
@@ -36,7 +37,7 @@ import {
   type SessionSummary,
 } from "../pi/sessions";
 import { usageStats, type UsageStats } from "../pi/usage";
-import { daemonHome, hasBundledNodeRuntime, runHelper, spawnHelperTransport, startAgent, startPi } from "../pi/sidecar";
+import { daemonHome, ensureDaemonOnce, hasBundledNodeRuntime, readDaemonInstance, runHelper, startAgent, startPi, uiSidecarFingerprint } from "../pi/sidecar";
 
 /**
  * Everything the store asks of the machine: the Pi & external agent processes,
@@ -51,7 +52,7 @@ export interface Backend {
   startPi(cwd: string): Promise<Transport>;
   startAgent?(options: StartAgentOptions): Promise<Transport>;
   probeAgents?(options?: { overrides?: Record<string, AgentOverride>; customAgents?: CustomAgentConfig[] }): Promise<AgentHarnessStatus[]>;
-  /** Connects to the session daemon (through `daemon-link.mjs`, starting it detached when absent). */
+  /** Connects to the session daemon directly over loopback WebSocket, starting it through the one-shot ensure helper when absent or stale. */
   connectDaemon?(callbacks: DaemonCallbacks): Promise<DaemonClient>;
   worktreeStatus?(cwd: string): Promise<{ isGitRepo: boolean; root?: string; branch?: string; headCommit?: string; dirty?: boolean; worktrees?: WorktreeInfo[] }>;
   createWorktree?(cwd: string, label: string): Promise<WorktreeInfo>;
@@ -136,6 +137,8 @@ export async function runDesktopPicker(
   throw new NoPickerError();
 }
 
+let activeDaemonClient: DaemonClient | undefined;
+
 const system: Backend = {
   home: () => {
     try {
@@ -156,6 +159,11 @@ const system: Backend = {
   startPi,
   startAgent,
   async probeAgents(options) {
+    if (activeDaemonClient) {
+      try {
+        return await activeDaemonClient.probeAgents({ overrides: options?.overrides, customAgents: options?.customAgents });
+      } catch {}
+    }
     try {
       const out = await runHelper("probe-agents.mjs", [JSON.stringify(options ?? {})]);
       const parsed: unknown = JSON.parse(out || "[]");
@@ -166,12 +174,59 @@ const system: Backend = {
   },
   async connectDaemon(callbacks) {
     // `${dataDir()}/daemon` keeps the app's daemon state (instance file,
-    // session registry) in its sandboxed data directory; the daemon itself is
-    // started detached by `daemon-link.mjs` so sessions outlive the window.
-    const transport = await spawnHelperTransport("daemon-link.mjs", ["--home", await daemonHome(system.dataDir())]);
-    return DaemonClient.connect(transport, callbacks);
+    // session registry) in its sandboxed data directory. The UI connects to its
+    // loopback WebSocket control endpoint directly; a one-shot ensure helper
+    // starts/replaces it only when needed and never stays resident.
+    const home = await daemonHome(system.dataDir());
+    let transport: DaemonWebSocketTransport | undefined;
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 2 && !transport; attempt++) {
+      try {
+        const expectedFingerprint = await uiSidecarFingerprint();
+        let instance = await readDaemonInstance(home);
+        if (!instance || instance.fingerprint !== expectedFingerprint) {
+          await ensureDaemonOnce(home);
+          instance = await readDaemonInstance(home);
+        }
+        const port = instance?.httpPort ?? instance?.mcpPort;
+        if (!instance?.token || !port) throw new Error("daemon control endpoint is unavailable");
+        transport = await DaemonWebSocketTransport.connect(`ws://127.0.0.1:${port}/control`, {
+          type: "auth",
+          token: instance.token,
+          kind: "ui",
+          compactHello: true,
+          fingerprint: expectedFingerprint,
+        });
+      } catch (error) {
+        lastError = error;
+        transport = undefined;
+        if (attempt === 0) {
+          try {
+            await ensureDaemonOnce(home);
+          } catch (ensureError) {
+            lastError = ensureError;
+            break;
+          }
+        }
+      }
+    }
+    if (!transport) throw lastError instanceof Error ? lastError : new Error(String(lastError || "could not connect to daemon"));
+    const client = await DaemonClient.connect(transport, {
+      ...callbacks,
+      onExit: () => {
+        if (activeDaemonClient === client) activeDaemonClient = undefined;
+        callbacks.onExit?.();
+      },
+    });
+    activeDaemonClient = client;
+    return client;
   },
   async worktreeStatus(cwd) {
+    if (activeDaemonClient) {
+      try {
+        return await activeDaemonClient.worktreeStatus(cwd);
+      } catch {}
+    }
     try {
       const out = await runHelper("worktree.mjs", ["status", cwd]);
       return JSON.parse(out || '{"isGitRepo":false}');
@@ -186,8 +241,22 @@ const system: Backend = {
   async removeWorktree(cwd, worktreePath) {
     await runHelper("worktree.mjs", ["remove", cwd, worktreePath]);
   },
-  listSessions,
-  listWorkspaceSessions,
+  async listSessions(cwd) {
+    if (activeDaemonClient) {
+      try {
+        return await activeDaemonClient.listSavedSessions(cwd);
+      } catch {}
+    }
+    return listSessions(cwd);
+  },
+  async listWorkspaceSessions(cwds) {
+    if (activeDaemonClient) {
+      try {
+        return await activeDaemonClient.listSavedWorkspaceSessions(cwds);
+      } catch {}
+    }
+    return listWorkspaceSessions(cwds);
+  },
   readSessionSnapshot,
   usageStats,
   deleteSession,
@@ -380,7 +449,13 @@ const system: Backend = {
     }
   },
   async probeEditors() {
-    const out = await runHelper("editors.mjs", ["probe", JSON.stringify({ cacheDir: `${system.dataDir()}/cache` })]);
+    const cacheDir = `${system.dataDir()}/cache`;
+    if (activeDaemonClient) {
+      try {
+        return await activeDaemonClient.probeEditors(cacheDir);
+      } catch {}
+    }
+    const out = await runHelper("editors.mjs", ["probe", JSON.stringify({ cacheDir })]);
     const parsed: unknown = JSON.parse(out);
     return Array.isArray(parsed) ? (parsed as EditorInfo[]) : [];
   },

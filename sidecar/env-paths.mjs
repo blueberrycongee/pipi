@@ -322,7 +322,10 @@ function loginShellRcState() {
     "/etc/paths",
     "/etc/paths.d",
   ];
-  return files
+  // `SHELL` and `ZDOTDIR` name what is read, not just when it was last touched:
+  // switching shell or dotfile root changes the PATH even with every rc unchanged.
+  const shell = process.env.SHELL || "";
+  const state = files
     .map((file) => {
       try {
         const stat = fs.statSync(file, { throwIfNoEntry: false });
@@ -332,6 +335,36 @@ function loginShellRcState() {
       }
     })
     .join("|");
+  return `${process.platform}\u0000${shell}\u0000${zdot}\u0000${state}`;
+}
+
+const loginShellCachePath = () => path.join(agentDirPath(), "pipi-path-cache.json");
+/** A persisted login PATH is a cache, not truth: a toolchain switch must be found within a day at most. */
+const LOGIN_PATH_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const LOGIN_PATH_CACHE_VERSION = 3;
+
+function readLoginShellPathCache(rcState) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(loginShellCachePath(), "utf8"));
+    if (parsed?.version !== LOGIN_PATH_CACHE_VERSION || parsed.signature !== rcState || !Array.isArray(parsed.dirs)) return undefined;
+    const updatedAt = Number(parsed.updatedAt);
+    if (!Number.isFinite(updatedAt) || Date.now() - updatedAt > LOGIN_PATH_CACHE_TTL_MS) return undefined;
+    const dirs = parsed.dirs.filter((dir) => typeof dir === "string" && dir);
+    return dirs.length ? dirs : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function writeLoginShellPathCache(rcState, dirs) {
+  if (!dirs?.length) return;
+  try {
+    const target = loginShellCachePath();
+    fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+    const tmp = `${target}.tmp.${process.pid}`;
+    fs.writeFileSync(tmp, JSON.stringify({ version: LOGIN_PATH_CACHE_VERSION, signature: rcState, dirs, updatedAt: Date.now() }), { mode: 0o600 });
+    fs.renameSync(tmp, target);
+  } catch {}
 }
 
 function adoptLoginShellDirs(dirs, rcState) {
@@ -341,6 +374,7 @@ function adoptLoginShellDirs(dirs, rcState) {
   loginShellDirsAt = Date.now();
   loginShellRcStamp = rcState;
   loginShellDirsUnconfirmed = false;
+  if (dirs?.length) writeLoginShellPathCache(rcState, cachedLoginShellDirs);
 }
 
 function readLoginShellPathSync() {
@@ -377,7 +411,13 @@ function loginShellPathDirs() {
     loginShellDirsUnconfirmed = true;
     return cachedLoginShellDirs;
   }
-  adoptLoginShellDirs(readLoginShellPathSync(), loginShellRcState());
+  const rcState = loginShellRcState();
+  const persisted = readLoginShellPathCache(rcState);
+  if (persisted) {
+    adoptLoginShellDirs(persisted, rcState);
+    return cachedLoginShellDirs;
+  }
+  adoptLoginShellDirs(readLoginShellPathSync(), rcState);
   return cachedLoginShellDirs;
 }
 

@@ -260,6 +260,85 @@ test("dragging a tab reorders the strip", async () => {
   expect(shows(app, NOTES)).toBe(true);
 });
 
+test("a rapid second drag normalizes the first pill instead of leaving it afloat", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.distinct": "1",
+      "pipi.prefs.v1": "{}",
+      "harness.trace": "0:20000",
+      "harness.traceFilter": "^tab-drag:",
+    },
+  });
+  await twoTabs(app);
+
+  await app.dragAndHold("id:tab-0", { x: 200, y: 0 });
+  await app.waitFor("id:tab-drag-lift");
+  // Letting the first finger go inside the next drag's first step is the rapid
+  // succession that used to strand the first pill mid-flight. The committed
+  // first drop has already traded the strip's test ids by then.
+  await app.dragAndHold("id:tab-0", { x: 160, y: 0 });
+  await app.waitFor("id:tab-drag-lift");
+  await app.drop();
+
+  await app.waitUntil(() => Boolean(app.storage()["harness.traceOut"]), { timeout: 10000 });
+  const samples = JSON.parse(app.storage()["harness.traceOut"]) as { t: number; id: string; v: Record<string, number> }[];
+  const firstSamples = samples.filter((sample) => sample.id === "tab-drag:chat:/sessions/two.jsonl" && sample.v.dragX !== undefined);
+  expect(firstSamples.length).toBeGreaterThan(0);
+  expect(firstSamples.at(-1)?.v.dragX).toBe(0);
+  expect(firstSamples.at(-1)?.v.lift).toBe(0);
+});
+
+test("edge scrolling keeps the held pill following the strip it scrolls", async () => {
+  const dir = `/tmp/pipi-tabs-edge-${Date.now()}`;
+  const docs = Array.from({ length: 18 }, (_, i) => `${dir}/docs/notes-${i}.md`);
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    storage: {
+      "harness.scenario": "history",
+      "harness.dataDir": dir,
+      "harness.files": JSON.stringify(Object.fromEntries(docs.map((path, i) => [path, `# Notes ${i}\n`]))),
+      "pipi.prefs.v1": JSON.stringify({ openTabs: [{ kind: "chat", ref: "/sessions/one.jsonl" }, ...docs.map((ref) => ({ kind: "doc", ref }))] }),
+      "harness.trace": "0:8000",
+      "harness.traceFilter": "^tab-drag:",
+    },
+  });
+  await app.waitFor("id:tab-1");
+  const pill = app.layout("id:tab-1")!;
+  const bar = app.layout("id:tabbar")!;
+  const travel = Math.ceil(bar.x + bar.width - (pill.x + pill.width / 2) - 20);
+
+  await app.dragAndHold("id:tab-1", { x: travel, y: 0 });
+  expect(app.count("id:tab-drag-lift")).toBe(1);
+  await app.wait(700);
+  await app.drop();
+
+  await app.waitUntil(() => Boolean(app.storage()["harness.traceOut"]), { timeout: 10000 });
+  const samples = JSON.parse(app.storage()["harness.traceOut"]) as { t: number; id: string; v: Record<string, number> }[];
+  const own = samples.filter((sample) => sample.id === `tab-drag:doc:${docs[0]}` && sample.v.dragX !== undefined);
+  const nonzero = own.filter((sample) => Math.abs(sample.v.dragX) > 0.01);
+  expect(nonzero.length).toBeGreaterThan(0);
+  const peak = Math.max(...nonzero.map((sample) => sample.v.dragX));
+  // The finger itself travelled `travel` points; the rest of the follow is
+  // strip scroll under the held pointer, so this drag only reaches farther
+  // when edge scrolling is feeding the drag position instead of fighting it.
+  expect(peak).toBeGreaterThan(travel + 120);
+  const peakAt = nonzero.findIndex((sample) => sample.v.dragX === peak);
+  const rise = nonzero.slice(0, peakAt + 1);
+  const reversals = rise.slice(1).filter((sample, i) => sample.v.dragX < rise[i].v.dragX - 0.5).length;
+  expect(reversals).toBe(0);
+  expect(own.at(-1)?.v.dragX).toBe(0);
+  expect(own.at(-1)?.v.lift).toBe(0);
+});
+
 test("Escape mid-drag hands the pill back: the order stands", async () => {
   const app = await launch();
   await twoTabs(app);

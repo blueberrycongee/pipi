@@ -5,7 +5,7 @@ import { splitDocMessage, titleWords } from "../lib/doc-wire";
 import type { EditorInfo } from "../lib/editors";
 import type { Exit, Transport } from "../pi/client";
 import type { AgentCatalog, DaemonAttachSpec, DaemonCallbacks, DaemonClient, DaemonSession } from "../pi/daemon";
-import type { AgentMessage, ExtensionUiForm, ImageContent, Model, SessionModelConfig, SessionState } from "../pi/protocol";
+import type { AgentMessage, ExtensionUiForm, HistoryWatermark, ImageContent, Model, SessionModelConfig, SessionState } from "../pi/protocol";
 import type { SessionSummary } from "../pi/sessions";
 import type { Trigger, TriggerEvent, TriggerInput, TriggersSnapshot, TriggerTestMode, TriggerTestResult } from "../pi/triggers";
 import type { UsageStats } from "../pi/usage";
@@ -29,8 +29,12 @@ export interface FakeOptions {
   sessions?: SessionSummary[];
   /** Per-workspace saved sessions for multi-project sidebar testing. */
   workspaceSessions?: Record<string, SessionSummary[]>;
-  /** Initial daemon session records to seed before connect (e.g. failed or interrupted background sessions). */
-  daemonSessions?: DaemonSession[];
+  /**
+   * Initial daemon session records to seed before connect (e.g. failed or interrupted
+   * background sessions). A record may carry `pendingDialogs` — the requests a blocked
+   * session is waiting on — which the fake daemon replays on attach, as the real one does.
+   */
+  daemonSessions?: Array<DaemonSession & { pendingDialogs?: Record<string, unknown>[] }>;
   /** Daemon sessions the registry holds but never pushes at connect: the UI's mirror must catch up by other means. */
   unannouncedDaemonSessions?: DaemonSession[];
   legacyPersonaDaemon?: boolean;
@@ -54,6 +58,8 @@ export interface FakeOptions {
   pace?: number;
   /** Milliseconds an agent takes to start and to load a saved session, as real CLIs do (0: at once). */
   startDelay?: number;
+  /** Milliseconds a saved-session snapshot takes to read, as a large file or a busy disk does (0: at once). */
+  snapshotDelay?: number;
   /** Milliseconds between a prompt and its run's first events (the wire latency a cloud agent adds before the echo). */
   runDelay?: number;
   /** Each saved session opens on a history of its own (its title asked, then answered) instead of the shared sample. */
@@ -64,6 +70,8 @@ export interface FakeOptions {
   cutHistories?: boolean;
   /** The reply a run streams: the answer text instead of `REPLY`/`STEPS_REPLY`. */
   reply?: string;
+  /** Every `get_state`/`get_messages`/`get_entries` carries the daemon's history watermark, so a warm switch can hit it. */
+  historyWatermark?: boolean;
   /**
    * The first `times` agent processes go away on their own `after` ms after
    * starting, as one whose input closed does: exit code 0, nothing on stderr.
@@ -252,21 +260,29 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
     const queued = { steering: [] as { text: string; images?: ImageContent[] }[], followUp: [] as { text: string; images?: ImageContent[] }[] };
     const queueTexts = () => ({ steering: queued.steering.map((q) => q.text), followUp: queued.followUp.map((q) => q.text) });
     let isCompacting = false;
-    const snapshotState = (): SessionState => ({
-      model: currentModel,
-      thinkingLevel: currentThinking,
-      isStreaming,
-      isCompacting,
-      steeringMode,
-      followUpMode,
-      sessionId,
-      sessionFile,
-      sessionName,
-      autoCompactionEnabled,
-      messageCount: messages.length,
-      pendingMessageCount: queued.steering.length + queued.followUp.length,
-      ...(currentModelConfigs?.length ? { modelConfigs: currentModelConfigs } : {}),
-    });
+    const historyWatermark = (): HistoryWatermark | undefined =>
+      options.historyWatermark
+        ? { file: sessionFile ?? "", size: messages.length, mtimeMs: 0, messageCount: messages.length, editCount: 0, editsSize: 0, editsMtimeMs: 0 }
+        : undefined;
+    const snapshotState = (): SessionState => {
+      const watermark = historyWatermark();
+      return {
+        model: currentModel,
+        thinkingLevel: currentThinking,
+        isStreaming,
+        isCompacting,
+        steeringMode,
+        followUpMode,
+        sessionId,
+        sessionFile,
+        sessionName,
+        autoCompactionEnabled,
+        messageCount: messages.length,
+        pendingMessageCount: queued.steering.length + queued.followUp.length,
+        ...(currentModelConfigs?.length ? { modelConfigs: currentModelConfigs } : {}),
+        ...(watermark ? { historyWatermark: watermark } : {}),
+      };
+    };
     let out: (chunk: string) => void = () => undefined;
     let exit: (exit: Exit) => void = () => undefined;
     let aborted = false;
@@ -779,6 +795,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
         timestamp: Date.now(),
       };
       const silentMessage = { ...base, content: [{ type: "text", text: "<no-reply/>" }], stopReason: "stop" } as unknown as AgentMessage;
+      const editTarget = /edit-target=([^|\n]+)\|([^|\n]+)\|([^|\n]+)/.exec(prompt);
       await step({ type: "agent_start" });
       await step({ type: "turn_start" });
       await step({ type: "message_start", message: user });
@@ -788,6 +805,17 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
       await update({ type: "toolcall_end", contentIndex: 0, toolCall: editCall });
       await step({ type: "message_end", message: editMessage });
       await step({ type: "tool_execution_start", toolCallId: callId, toolName: "message_edit", args: editCall.arguments });
+      if (editTarget) {
+        await later(1600);
+        await step({
+          type: "message_edit",
+          key: editTarget[1],
+          versions: [
+            { content: editTarget[2], at: 1 },
+            { content: editTarget[3], at: Date.now() },
+          ],
+        });
+      }
       await step({ type: "tool_execution_end", toolCallId: callId, toolName: "message_edit", result: { content: result.content }, isError: false, durationMs: 20 });
       await step({ type: "message_start", message: result });
       await step({ type: "message_end", message: result });
@@ -981,6 +1009,19 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
         return;
       }
       if (prompt.includes("flaky") || prompt.includes("outage")) return runRetries(user, prompt, step, update);
+      // "external-never-settle": the external bridge's ordering — the user
+      // message is readable from `get_messages` before its echo has finished —
+      // then the run wedges after `message_start`, before `message_end`.
+      if (prompt.includes("external-never-settle")) {
+        isStreaming = true;
+        messages = [...messages, user];
+        if (sessionFile) sessionMessages.set(sessionFile, messages);
+        await step({ type: "agent_start" });
+        await step({ type: "turn_start" });
+        await step({ type: "message_start", message: user });
+        await new Promise<void>(() => undefined);
+        return;
+      }
       // "never settle": a wedged agent — the run starts and answers commands,
       // but no abort ever ends it. Only killing the process can stop it.
       if (prompt.includes("never settle")) {
@@ -1151,7 +1192,8 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
               ? { type: "compaction", firstKeptEntryId: String(i), summary: message.summary, tokensBefore: message.tokensBefore, timestamp: message.timestamp }
               : { type: "message", message }),
           }));
-          return { entries, leafId: entries.at(-1)?.id ?? null };
+          const watermark = historyWatermark();
+          return { entries, leafId: entries.at(-1)?.id ?? null, ...(watermark ? { historyWatermark: watermark } : {}) };
         }
         case "get_messages": {
           // The fake Pi's compactions retain no older messages in model context.
@@ -1159,7 +1201,8 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
           const visible = boundary < 0 ? messages : messages.slice(boundary);
           // External bridges expose the in-flight merged turn as a trailing
           // pending assistant snapshot; it is not part of settled history.
-          return { messages: pendingAssistant ? [...visible, pendingAssistant] : visible };
+          const watermark = historyWatermark();
+          return { messages: pendingAssistant ? [...visible, pendingAssistant] : visible, ...(watermark ? { historyWatermark: watermark } : {}) };
         }
         case "get_available_models":
           return { models: modelsForAgent(agentId, custom) };
@@ -1421,13 +1464,21 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
     unannounced?: boolean;
   }
 
+  type SeededDaemonSession = DaemonSession & { pendingDialogs?: Record<string, unknown>[]; unannounced?: boolean };
+  const seededDaemonSessions: SeededDaemonSession[] = [
+    ...(options.daemonSessions ?? []),
+    ...(options.unannouncedDaemonSessions ?? []).map((seed): SeededDaemonSession => ({ ...seed, unannounced: true })),
+  ];
   const daemonSessions = new Map<string, FakeDaemonSession>(
-    [
-      ...(options.daemonSessions ?? []),
-      ...(options.unannouncedDaemonSessions ?? []).map((seed) => ({ ...seed, unannounced: true })),
-    ].map((seed) => {
+    seededDaemonSessions.map((seed) => {
       const unreadCount = seed.unreadCount ?? (seed.unread ? 1 : 0);
-      return [seed.id, { ...seed, unreadCount, unread: unreadCount > 0 }];
+      // A session blocked on a question carries the requests themselves: the registry never
+      // does, its own attach replays them (`pendingDialogs`), exactly as the real daemon's.
+      const { pendingDialogs: seededDialogs, ...record } = seed;
+      const dialogs = Array.isArray(seededDialogs)
+        ? new Map(seededDialogs.filter((dialog) => dialog && typeof dialog.id === "string").map((dialog) => [String(dialog.id), dialog]))
+        : undefined;
+      return [seed.id, { ...record, unreadCount, unread: unreadCount > 0, ...(dialogs && dialogs.size ? { pendingDialogs: dialogs } : {}) }];
     }),
   );
   let daemonCallbacks: DaemonCallbacks | undefined;
@@ -1442,6 +1493,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
     events: [...(options.triggers?.events ?? [])],
   };
   let triggerSeq = 0;
+  let secretRotations = 0;
   const triggersSnapshot = (): TriggersSnapshot => ({ ...triggerState, triggers: [...triggerState.triggers], events: [...triggerState.events] });
   const pushTriggers = () => daemonCallbacks?.onTriggers?.(triggersSnapshot());
   const triggerOf = (id: string) => {
@@ -1511,6 +1563,10 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
     const next: Trigger = { ...before, ...rest, guard: { ...before.guard, ...guard }, updatedAt: Date.now() };
     if (filter === null) delete next.filter;
     else if (filter) next.filter = filter;
+    // A webhook keeps its secret through an edit; `rotateSecret` mints a new one, as the daemon does.
+    if (patch.source?.type === "webhook" && before.source.type === "webhook") {
+      next.source = { type: "webhook", secret: patch.source.rotateSecret ? `whsec_rotated${++secretRotations}` : before.source.secret };
+    }
     // Turning one back on is a fresh start, as the daemon has it: a one-time trigger watches again.
     if (patch.enabled === true && !before.enabled) {
       delete next.completedAt;
@@ -2299,6 +2355,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
     // The session file's contents answer at once even while the agent is slow
     // to attach — what `switch_session`'s own `get_messages` will confirm.
     async readSessionSnapshot(path) {
+      if (options.snapshotDelay) await new Promise<void>((resolve) => setTimeout(resolve, options.snapshotDelay));
       const messages = sessionMessages.get(path) ?? historyOf(path);
       if (!messages.length) return undefined;
       const summary = [...sessions, ...Object.values(byWorkspace).flat()].find((s) => s.path === path);

@@ -45,7 +45,7 @@ export const FIGURE_REST_PERSONA = restFigureOf(true, FONT_SIZES.reading.default
 /** Exact one-line composer figure for a mode at the current reading size, before drafts or attachments grow it. */
 export function restFigureOf(persona: boolean, readingPoints: number) {
   const inputRest = Math.max(32, Math.ceil((32 * readingPoints) / FONT_SIZES.reading.default));
-  return inputRest + (persona ? 48 : 92);
+  return inputRest + (persona ? 49 : 93);
 }
 
 export function footOf(figure: number, persona = false) {
@@ -68,13 +68,22 @@ export function ScrollToBottomPill(props: { visible: boolean; bottom: number; on
     const reduced = reduceMotion();
     untracked(() => {
       clearTimeout(timer);
+      void opacity.stop();
+      void translateY.stop();
+      void scale.stop();
       if (show) {
+        const entering = !mounted();
         mounted.set(true);
         if (reduced) {
           opacity.set(1);
           translateY.set(0);
           scale.set(1);
         } else {
+          if (entering) {
+            opacity.set(0);
+            translateY.set(8);
+            scale.set(0.94);
+          }
           void opacity.timing(1, { duration: 160, easing: EASING.entrance });
           void translateY.spring(0, SPRING.snappy);
           void scale.spring(1, SPRING.snappy);
@@ -82,12 +91,14 @@ export function ScrollToBottomPill(props: { visible: boolean; bottom: number; on
       } else if (mounted()) {
         if (reduced) {
           opacity.set(0);
+          translateY.set(8);
+          scale.set(0.94);
           mounted.set(false);
         } else {
           void opacity.timing(0, { duration: 140, easing: EASING.exit });
           void translateY.timing(6, { duration: 140, easing: EASING.exit });
           void scale.timing(0.95, { duration: 140, easing: EASING.exit });
-          timer = setTimeout(() => mounted.set(false), 150);
+          timer = setTimeout(() => mounted.set(false), 156);
         }
       }
     });
@@ -109,7 +120,7 @@ export function ScrollToBottomPill(props: { visible: boolean; bottom: number; on
         <BaseButton
           onPress={props.onPress}
           accessibilityLabel={tr("Scroll to bottom", "滚动到底部")}
-          class={`pointer-events-auto ${uiHeight(28)} flex-row items-center gap-1.5 rounded-full px-3 ${POPUP} ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:bg-muted/80 active:bg-muted`}
+          class={`${props.visible ? "pointer-events-auto" : "pointer-events-none"} ${uiHeight(28)} flex-row items-center gap-1.5 rounded-full px-3 ${POPUP} ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:bg-muted/80 active:bg-muted`}
           style={glassDuringResize(GLASS_REGULAR)}
         >
           <Text class={`${uiType("xs")} font-medium text-foreground`}>{tr("Jump to latest", "回到最新")}</Text>

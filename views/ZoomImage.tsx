@@ -82,6 +82,7 @@ export function ZoomImage(props: {
   const stageSize = signal<ImageDimensions>(estimateStageSize(untracked(hasGallery)));
   /** What the picture itself said on load, for when no metadata knew it. */
   const measured = signal<ImageDimensions | undefined>(undefined);
+  const measurementHidden = signal(false);
 
   const natural = () => props.natural ?? measured();
 
@@ -167,10 +168,14 @@ export function ZoomImage(props: {
     tx = next.tx;
     ty = next.ty;
     if (animated && !untracked(reduceMotion)) {
-      anim = { z0, tx0, ty0, at: Date.now() };
-      void zv.timing(z, { duration: ZOOM_MS, easing: ZOOM_EASE });
-      void txv.timing(tx, { duration: ZOOM_MS, easing: ZOOM_EASE });
-      void tyv.timing(ty, { duration: ZOOM_MS, easing: ZOOM_EASE });
+      const mine = (anim = { z0, tx0, ty0, at: Date.now() });
+      void Promise.all([
+        zv.timing(z, { duration: ZOOM_MS, easing: ZOOM_EASE }),
+        txv.timing(tx, { duration: ZOOM_MS, easing: ZOOM_EASE }),
+        tyv.timing(ty, { duration: ZOOM_MS, easing: ZOOM_EASE }),
+      ]).then(() => {
+        if (anim === mine) anim = undefined;
+      });
     } else {
       anim = undefined;
       zv.set(z);
@@ -214,6 +219,17 @@ export function ZoomImage(props: {
 
   // Reset zoom cleanly when switching images, while keeping `viewportRef` mounted & focused.
   let trackedSrc = untracked(() => props.src);
+  let waitingForNatural = false;
+
+  function revealSwitchedImage(dimmed: boolean) {
+    if (reduceMotion()) {
+      imageOpacity.set(1);
+      return;
+    }
+    if (dimmed) imageOpacity.set(0.72);
+    void imageOpacity.timing(1, { duration: SWITCH_MS, easing: ZOOM_EASE });
+  }
+
   effect(() => {
     const nextSrc = props.src;
     if (nextSrc === trackedSrc) return;
@@ -231,10 +247,14 @@ export function ZoomImage(props: {
       txv.set(tx);
       tyv.set(ty);
       readout();
-      if (!reduceMotion()) {
-        void imageOpacity.stop();
-        imageOpacity.set(0.72);
-        void imageOpacity.timing(1, { duration: SWITCH_MS, easing: ZOOM_EASE });
+      void imageOpacity.stop();
+      waitingForNatural = true;
+      measurementHidden.set(true);
+      imageOpacity.set(0);
+      if (natural()) {
+        waitingForNatural = false;
+        measurementHidden.set(false);
+        revealSwitchedImage(true);
       }
     });
   });
@@ -244,9 +264,9 @@ export function ZoomImage(props: {
     const c = contentBox();
     const v = viewBox();
     // Subscribe to natural() so readout updates as soon as metadata or onLoad arrives.
-    natural();
+    const hasNatural = natural() !== undefined;
     untracked(() => {
-      if (anim) return;
+      if (anim) interrupt();
       const clamped = clampPan({ z: clampZoom(z, maxZ()), tx, ty }, c, v);
       if (Math.abs(clamped.z - z) > 0.0005 || Math.abs(clamped.tx - tx) > 0.5 || Math.abs(clamped.ty - ty) > 0.5) {
         z = clamped.z;
@@ -257,6 +277,11 @@ export function ZoomImage(props: {
         tyv.set(ty);
       }
       readout();
+      if (waitingForNatural && hasNatural) {
+        waitingForNatural = false;
+        measurementHidden.set(false);
+        revealSwitchedImage(false);
+      }
     });
   });
 
@@ -430,6 +455,7 @@ export function ZoomImage(props: {
             drag = { x: e.position.x, y: e.position.y, tx, ty, moved: false };
           }}
           onMouseUp={endDrag}
+          onMouseLeave={endDrag}
           onMouseMove={(e) => {
             if (!drag) return;
             if (e.pressedButton !== "left") return endDrag();
@@ -507,6 +533,7 @@ export function ZoomImage(props: {
             drag = { x: e.position.x, y: e.position.y, tx, ty, moved: false };
           }}
           onMouseUp={endDrag}
+          onMouseLeave={endDrag}
           onMouseMove={(e) => {
             if (!drag) return;
             if (e.pressedButton !== "left") return endDrag();
@@ -521,6 +548,7 @@ export function ZoomImage(props: {
           }}
         >
           <View
+            testID="zoom-image-frame"
             class="overflow-hidden rounded-lg corner-squircle border-[0.5px] border-hairline-hover bg-card/30 shadow-sm"
             style={{
               width: contentBox().width,
@@ -528,7 +556,7 @@ export function ZoomImage(props: {
               transformOrigin: "top left",
               scale: zv,
               translate: [txv, tyv],
-              opacity: imageOpacity,
+              opacity: measurementHidden() ? 0 : imageOpacity,
             }}
           >
             <Image
@@ -541,6 +569,12 @@ export function ZoomImage(props: {
                   measured.set(dims);
                   props.onMeasureNatural?.(dims);
                 }
+              }}
+              onError={() => {
+                if (!waitingForNatural) return;
+                waitingForNatural = false;
+                measurementHidden.set(false);
+                imageOpacity.set(1);
               }}
             />
           </View>

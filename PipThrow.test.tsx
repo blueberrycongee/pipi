@@ -176,13 +176,22 @@ test("Throw + Morph hides real bubble during flight, moves clone continuously fr
     unitWidth: number;
     targetWidth: number;
     targetHeight: number;
+    scaleAtHandoff: number;
+    scaleErrorPt: number;
+    verifiedErrorPt: number;
+    clipCleared: boolean;
   }[];
   expect(tele.length).toBe(3);
   for (const t of tele) {
-    console.log(`[telemetry ${t.id}] measures=${t.measures} retargets=${t.retargets} jsFrames=${t.frames} duration=${t.durationMs}ms err=${t.errorPt}pt`);
+    console.log(`[telemetry ${t.id}] measures=${t.measures} retargets=${t.retargets} jsFrames=${t.frames} duration=${t.durationMs}ms err=${t.errorPt}pt verified=${t.verifiedErrorPt}pt scale=${t.scaleErrorPt}pt`);
     expect(t.measures).toBeLessThanOrEqual(2);
     expect(t.frames).toBe(0);
-    expect(t.retargets).toBeLessThanOrEqual(2);
+    expect(t.retargets).toBeLessThanOrEqual(3);
+    expect(t.errorPt).toBeLessThan(0.25);
+    expect(t.verifiedErrorPt).toBeLessThan(0.25);
+    expect(t.scaleErrorPt).toBeLessThan(0.25);
+    expect(Math.abs(t.scaleAtHandoff - 1) * t.targetWidth).toBeLessThan(0.25);
+    expect(t.clipCleared).toBe(true);
   }
 
   for (const tid of throwIds) {
@@ -215,7 +224,9 @@ test("Throw + Morph hides real bubble during flight, moves clone continuously fr
     const targetY = nearEnd.v.y - rootY + (nearEnd.v.h ?? thrown?.targetHeight ?? 0);
     const landErr = Math.hypot(last.v.x - targetX, last.v.y - targetY);
     console.log(`[throw ${rowId}] start=(${first.v.x},${first.v.y}) end=(${last.v.x},${last.v.y}) target=(${targetX.toFixed(1)},${targetY.toFixed(1)}) err=${landErr.toFixed(2)}pt frames=${flight.length}`);
-    expect(landErr).toBeLessThan(1.0);
+    expect(landErr).toBeLessThanOrEqual(0.25);
+    const scales = flight.map((sample) => sample.v.s).filter((v) => v !== undefined);
+    expect(Math.abs(scales[scales.length - 1] - 1) * (thrown?.targetWidth ?? 0)).toBeLessThan(0.25);
   }
 
   // After flight finishes, zero clones remain and real bubbles are at full opacity 1
@@ -265,12 +276,21 @@ test("medium Chinese and multi-line throws glide monotonically without a horizon
     unitWidth: number;
     targetWidth: number;
     targetHeight: number;
+    scaleAtHandoff: number;
+    scaleErrorPt: number;
+    verifiedErrorPt: number;
+    clipCleared: boolean;
   }[];
   expect(tele.length).toBe(2);
   for (const t of tele) {
     expect(t.measures).toBeLessThanOrEqual(2);
     expect(t.frames).toBe(0);
     expect(t.retargets).toBeLessThanOrEqual(2);
+    expect(t.errorPt).toBeLessThan(0.25);
+    expect(t.verifiedErrorPt).toBeLessThan(0.25);
+    expect(t.scaleErrorPt).toBeLessThan(0.25);
+    expect(Math.abs(t.scaleAtHandoff - 1) * t.targetWidth).toBeLessThan(0.25);
+    expect(t.clipCleared).toBe(true);
   }
 
   for (const [index, tid] of throwIds.entries()) {
@@ -305,7 +325,7 @@ test("medium Chinese and multi-line throws glide monotonically without a horizon
     }
     expect(xBack).toBeLessThanOrEqual(2.5);
     expect(yBack).toBeLessThanOrEqual(4.5);
-    expect(landErr).toBeLessThan(1.0);
+    expect(landErr).toBeLessThanOrEqual(0.25);
 
     // One uniform right-bottom-anchored scale channel: no liquid scaleX/scaleY
     // deformation and no separately blooming background width.
@@ -313,10 +333,50 @@ test("medium Chinese and multi-line throws glide monotonically without a horizon
     expect(scales.length).toBeGreaterThan(3);
     expect(Math.min(...scales)).toBeGreaterThanOrEqual(0.835);
     expect(Math.max(...scales)).toBeLessThanOrEqual(1.01);
-    expect(scales[scales.length - 1]).toBeGreaterThan(0.995);
+    expect(Math.abs(scales[scales.length - 1] - 1) * (thrown?.targetWidth ?? 0)).toBeLessThan(0.25);
   }
 
   await app.waitUntil(() => app.count("id:pip-throw-clone") === 0, { timeout: 5000 });
+}, 120000);
+
+test("Throw handoff never exposes a blank or double-drawn bubble frame", async () => {
+  const SEND = 2400;
+  const text = "Atomic handoff visibility probe";
+  const app = await open("./Harness.tsx", {
+    width: 960,
+    height: 680,
+    platform: "macos",
+    locale: "en-US",
+    storage: {
+      "harness.scenario": "history",
+      "harness.history": JSON.stringify(LONG_HISTORY),
+      "harness.pace": "120",
+      "harness.then": `${SEND}:send:${text}`,
+    },
+  });
+  await app.press("id:sidebar-pip");
+  await app.waitFor("text:Reply 14: everything is lined up cleanly and ready for the next step.");
+  const bubbleIndex = app.count("id:message-bubble");
+  await app.waitUntil(() => app.count("id:pip-throw-clone") === 1, { timeout: 6000 });
+
+  let blankFrames = 0;
+  let doubleDrawnFrames = 0;
+  let revealed = false;
+  for (let i = 0; i < 250; i++) {
+    const clones = app.count("id:pip-throw-clone");
+    const bubble = app.viewStyle(`id:message-bubble >> nth=${bubbleIndex}`);
+    const realOpacity = bubble?.opacity ?? bubble?.effectiveOpacity ?? 0;
+    if (clones === 0 && realOpacity < 1) blankFrames++;
+    if (clones > 0 && realOpacity > 0) doubleDrawnFrames++;
+    if (clones === 0 && realOpacity === 1) {
+      revealed = true;
+      break;
+    }
+    await app.wait(4);
+  }
+  expect(blankFrames).toBe(0);
+  expect(doubleDrawnFrames).toBe(0);
+  expect(revealed).toBe(true);
 }, 120000);
 
 test("Reduced Motion skips Throw + Morph, session switch cancels in-flight clones, and coding sessions never throw", async () => {

@@ -919,6 +919,7 @@ export function mediaRowFromProtocolBlock(
     return { ...(title ? { title } : {}), items };
   }
   if (block.type === "created_persona") return undefined;
+  if (block.type === "automation_receipt") return undefined;
   const item = mediaItemFromProtocolBlock(block, id, cwd, home);
   return item ? { items: [item] } : undefined;
 }
@@ -956,10 +957,72 @@ export function isPreviewableImage(item: MediaItem, isMissingPath?: (path: strin
 
 /** Strips fenced code blocks and inline code spans so example Markdown inside code never enters the photo stream. */
 function stripMarkdownCode(markdown: string): string {
-  return markdown
-    .replace(/(^|\n)[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n[ \t]*\2[ \t]*(?=\n|$)|$)/g, "\n")
-    .replace(/`[^`\n]+`/g, "");
+  if (!markdown.includes("`") && !markdown.includes("~")) return markdown;
+  let withoutFences = "";
+  let at = 0;
+  const length = markdown.length;
+  while (at < length) {
+    let lineEnd = markdown.indexOf("\n", at);
+    if (lineEnd === -1) lineEnd = length;
+    const line = markdown.slice(at, lineEnd);
+    const open = line.match(/^[ \t]*(`{3,}|~{3,})/);
+    if (!open || lineEnd === length) {
+      withoutFences += markdown.slice(at, lineEnd);
+      if (lineEnd < length) withoutFences += "\n";
+      at = lineEnd + 1;
+      continue;
+    }
+
+    // Linear fence scan: the expression this replaces could backtrack across
+    // the whole document for every unclosed or nested fence. Keep the same
+    // fence marker semantics (exact marker run, horizontal whitespace only)
+    // while never revisiting a byte.
+    const marks = open[1];
+    let scan = lineEnd + 1;
+    let closedAt = -1;
+    let closeEnd = length;
+    while (scan <= length) {
+      let end = markdown.indexOf("\n", scan);
+      if (end === -1) end = length;
+      const candidate = markdown.slice(scan, end);
+      if (candidate.match(/^[ \t]*(`{3,}|~{3,})[ \t]*$/)?.[1] === marks) {
+        closedAt = scan;
+        closeEnd = end;
+        break;
+      }
+      if (end === length) break;
+      scan = end + 1;
+    }
+    withoutFences += "\n";
+    if (closedAt === -1) {
+      at = length;
+    } else {
+      at = closeEnd < length ? closeEnd + 1 : length;
+    }
+  }
+
+  // Inline spans are single-line and non-overlapping; erase them in one pass.
+  let out = "";
+  let cursor = 0;
+  while (cursor < withoutFences.length) {
+    const openTick = withoutFences.indexOf("`", cursor);
+    if (openTick === -1) {
+      out += withoutFences.slice(cursor);
+      break;
+    }
+    const closeTick = withoutFences.indexOf("`", openTick + 1);
+    const newline = withoutFences.indexOf("\n", openTick + 1);
+    if (closeTick === -1 || (newline !== -1 && newline < closeTick)) {
+      out += withoutFences.slice(cursor, openTick + 1);
+      cursor = openTick + 1;
+      continue;
+    }
+    out += withoutFences.slice(cursor, openTick);
+    cursor = closeTick + 1;
+  }
+  return out;
 }
+
 
 /**
  * Extracts previewable local/data images referenced in Markdown prose (both
@@ -967,7 +1030,7 @@ function stripMarkdownCode(markdown: string): string {
  * document order.
  */
 export function extractMarkdownImages(markdown: string, cwd?: string, home?: string, idPrefix = "md"): MediaItem[] {
-  if (!markdown) return [];
+  if (!markdown || !markdown.includes("](")) return [];
   const cleaned = stripMarkdownCode(markdown);
   const out: MediaItem[] = [];
   const re = /(!?)\[([^\]\n]*)\]\(\s*(?:<([^>\n]+)>|([^)\s]+))(?:\s+"([^"\n]*)")?\s*\)/g;

@@ -1,6 +1,7 @@
 import type { RuntimeMode } from "../agents/types";
 import type {
   CommandMode,
+  TriggerFilter,
   HttpCondition,
   HttpExtract,
   SessionEventKind,
@@ -17,29 +18,28 @@ import { compactPath, relativeTime, tildePath } from "./format";
 import { activeLanguage, tf, tp, tr } from "./i18n";
 
 /**
- * How an automation reads in Settings → Automations: what it watches, where it
+ * How an automation reads in a Super Agent's drawer and the automation layer: what it watches, where it
  * sends, how it is doing — and the form a person fills to make one. Everything
  * here is said from what the daemon lists (`pi/triggers.ts`); nothing is kept.
  */
 
-/** A preset is usually one source type; schedules get two doors because a reminder and a patrol are different jobs. */
-export type AutomationPreset = TriggerSourceType | "schedule-reminder";
 export type ScheduleMode = "every" | "cron" | "at";
 
-/** The order a new automation is offered in: watching something comes first. */
-export const PRESET_ORDER: readonly AutomationPreset[] = ["http", "fs", "webhook", "topic", "command", "schedule", "schedule-reminder", "session"];
-export const presetSourceType = (preset: AutomationPreset): TriggerSourceType => (preset === "schedule-reminder" ? "schedule" : preset);
+/** The order a new automation is offered in: the everyday sources first, the ones for wiring tools together after them. */
+export const PRESET_ORDER: readonly TriggerSourceType[] = ["schedule", "http", "fs", "command", "webhook", "topic", "session"];
+/** Where the everyday sources end in `PRESET_ORDER`: the form draws a rule there. */
+export const EVERYDAY_PRESETS = 3;
 
-export function sourceIcon(type: AutomationPreset): IconName {
-  switch (presetSourceType(type)) {
+export function sourceIcon(type: TriggerSourceType): IconName {
+  switch (type) {
     case "http":
-      return "eye";
+      return "globe";
     case "fs":
       return "folder";
     case "webhook":
       return "plug";
     case "topic":
-      return "bolt";
+      return "command";
     case "command":
       return "terminal";
     case "schedule":
@@ -49,23 +49,18 @@ export function sourceIcon(type: AutomationPreset): IconName {
   }
 }
 
-export function presetText(type: AutomationPreset): { title: string; hint: string } {
-  if (type === "schedule-reminder") {
-    return {
-      title: tr("One-shot reminder", "一次性提醒"),
-      hint: tr("Wakes an agent at one date and time, then completes.", "在某个具体时间唤醒一次智能体，随后完成。"),
-    };
-  }
+/** A source as the console offers it: a name and one plain sentence — no syntax, no jargon. */
+export function presetText(type: TriggerSourceType): { title: string; hint: string } {
   switch (type) {
     case "http":
       return {
-        title: tr("Watch URL / RSS / API", "盯网页 / 接口 / 订阅"),
-        hint: tr("Checks a page, a JSON API or a feed on a timer and wakes an agent only when it changes or crosses a threshold.", "定时检查网页、JSON 接口或订阅源，只有变化或越过阈值时才唤醒智能体。"),
+        title: tr("Watch a page or feed", "盯网页 / 订阅"),
+        hint: tr("Pages, APIs and RSS feeds. Wakes only when something changes.", "网页、接口、RSS，有变化才唤醒。"),
       };
     case "fs":
       return {
         title: tr("Watch a folder", "盯文件夹"),
-        hint: tr("New or changed files in a folder, once they have finished writing.", "文件夹里出现新文件或文件变化，写完后触发。"),
+        hint: tr("Fires once a new file has finished writing.", "新文件写入完成后触发。"),
       };
     case "webhook":
       return {
@@ -74,23 +69,23 @@ export function presetText(type: AutomationPreset): { title: string; hint: strin
       };
     case "topic":
       return {
-        title: tr("pipi emit topic", "pipi emit 主题"),
-        hint: tr("Anything a script sends with `pipi emit <topic>`.", "脚本通过 `pipi emit <主题>` 发来的任何事件。"),
+        title: tr("Command-line event", "命令行事件"),
+        hint: tr("Events your scripts send with pipi emit.", "脚本用 pipi emit 发来的事件。"),
       };
     case "command":
       return {
         title: tr("Script watcher", "脚本巡检"),
-        hint: tr("Runs a command on a timer and fires on what it prints.", "定时运行一条命令，按输出触发。"),
+        hint: tr("Runs a command and fires when its output changes.", "按命令输出变化触发。"),
       };
     case "schedule":
       return {
-        title: tr("Recurring wake", "定时巡检"),
-        hint: tr("A heartbeat every N minutes, or a cron schedule, with missed wakes never piling up.", "每 N 分钟或按 cron 周期巡检；休眠错过绝不堆积补发。"),
+        title: tr("Schedule or reminder", "定时 / 提醒"),
+        hint: tr("A regular check-in, or a one-time reminder.", "周期巡检，或一次性提醒。"),
       };
     default:
       return {
-        title: tr("Session event", "会话事件"),
-        hint: tr("Another session finishing, failing or waiting on an approval.", "其他会话完成、失败或等待审批。"),
+        title: tr("Session link", "会话联动"),
+        hint: tr("When another session finishes, fails or needs approval.", "其他会话完成、失败或等待审批时。"),
       };
   }
 }
@@ -185,6 +180,54 @@ export function routeSummary(trigger: Trigger, home: string, names?: Parameters<
   return `${sourceSummary(trigger.source, home)} → ${targetSummary(trigger.target, home, names)}`;
 }
 
+/** The Super Agent a trigger wakes, when it wakes one (`"default"` is Pip). */
+export function triggerOwnerPersonaId(trigger: Pick<Trigger, "target">): string | undefined {
+  return trigger.target.type === "persona" ? (trigger.target.personaId ?? "default") : undefined;
+}
+
+/** The triggers that belong to one Super Agent, in the daemon's order. */
+export function triggersForPersona(list: readonly Trigger[], personaId: string): Trigger[] {
+  const want = personaId || "default";
+  return list.filter((trigger) => triggerOwnerPersonaId(trigger) === want);
+}
+
+const everySeconds = (seconds: number | undefined, fallback: number) => intervalText(Math.max(1, Math.round((seconds ?? fallback) / 60)));
+
+/**
+ * When a trigger runs, in one plain sentence: what a person reads under its
+ * name — no syntax, no route, no target.
+ */
+export function runsSummary(trigger: Pick<Trigger, "source">, home: string): string {
+  const source = trigger.source;
+  switch (source.type) {
+    case "webhook":
+      return tr("When a webhook fires", "收到 Webhook 请求时");
+    case "schedule":
+      return scheduleText(source);
+    case "http": {
+      const every = everySeconds(source.intervalSeconds, 300);
+      const what = shortUrl(source.url, 36);
+      const condition = source.condition ?? "changed";
+      if (condition === "changed") return tf("{every}, checks {what} for changes", "{every}检查 {what} 是否变化", { every, what });
+      if (condition === "new-items") return tf("{every}, checks {what} for new items", "{every}检查 {what} 是否有新条目", { every, what });
+      return tf("{every}, checks {what}: {condition} {value}", "{every}检查 {what}：{condition} {value}", { every, what, condition: conditionText(condition), value: String(source.value ?? "") });
+    }
+    case "fs": {
+      const path = compactPath(tildePath(source.path, home), 36);
+      const base = tf("When files change in {path}", "{path} 有新文件或变更时", { path });
+      return source.extensions?.length ? `${base} · ${tf("only {types}", "仅 {types}", { types: source.extensions.map((ext) => `.${ext.replace(/^\./, "")}`).join(", ") })}` : base;
+    }
+    case "command":
+      return tf("{every}, runs {command}", "{every}运行 {command}", { every: everySeconds(source.intervalSeconds, 60), command: clip(source.command.replace(/\s+/g, " "), 36) });
+    case "topic":
+      return tf("When topic {topic} arrives", "收到主题 {topic} 时", { topic: source.topic });
+    default: {
+      const events = (source.events?.length ? source.events : ["idle"]).map((kind) => (kind === "failed" ? tr("fails", "失败") : kind === "blocked" ? tr("needs approval", "等待审批") : tr("finishes", "完成")));
+      return tf("When another session {events}", "其他会话{events}时", { events: events.join(tr(" / ", "／")) });
+    }
+  }
+}
+
 export type TriggerStanding = "watching" | "paused" | "completed" | "stopped" | "error";
 
 /** Where a trigger stands: at work, switched off, finished its one job, tripped, or failing to read its source. */
@@ -197,7 +240,7 @@ export function standing(trigger: Trigger, pausedAll: boolean): TriggerStanding 
 }
 
 /** How long ago, as a status line says it: `just now`, `2m ago`, or the date once it is a week back. */
-function ago(at: number, now: number): string {
+export function ago(at: number, now: number): string {
   const lang = activeLanguage();
   const minutes = Math.floor((now - at) / 60_000);
   if (minutes < 1) return tr("just now", "刚刚");
@@ -333,6 +376,12 @@ export interface TriggerDraft {
   runtimeMode: RuntimeMode;
   prompt: string;
   once: boolean;
+  /** Words an event must carry to wake anyone, comma-separated (`filter.contains`). */
+  filterContains: string;
+  /** Quiet minutes after a wake (`guard.cooldownMs`); empty for none. */
+  cooldownMinutes: string;
+  /** The trigger's filter as the daemon holds it: the form edits only `contains` and keeps the rest. */
+  filter?: TriggerFilter;
 }
 
 export interface DraftDefaults {
@@ -375,6 +424,8 @@ export function draftForPreset(type: TriggerSourceType, defaults: DraftDefaults)
     runtimeMode: "auto-accept-edits",
     prompt: "",
     once: false,
+    filterContains: "",
+    cooldownMinutes: "",
   };
 }
 
@@ -385,6 +436,9 @@ export function draftOf(trigger: Trigger, defaults: DraftDefaults): TriggerDraft
   draft.name = trigger.name;
   draft.prompt = trigger.prompt;
   draft.once = trigger.once === true;
+  draft.filter = trigger.filter;
+  draft.filterContains = (trigger.filter?.contains ?? []).join(", ");
+  draft.cooldownMinutes = trigger.guard?.cooldownMs ? String(Math.round(trigger.guard.cooldownMs / 60_000)) : "";
   if (trigger.missedPolicy) draft.missedPolicy = trigger.missedPolicy;
   if (trigger.skipIfBusy !== undefined) draft.skipIfBusy = trigger.skipIfBusy;
   const source = trigger.source;
@@ -508,6 +562,7 @@ export function draftProblem(draft: TriggerDraft): string | undefined {
       }
       break;
   }
+  if (draft.cooldownMinutes.trim() && !(Number(draft.cooldownMinutes) >= 0)) return tr("The quiet period must be a number of minutes", "冷却时间必须是分钟数");
   if (draft.target === "session" && !draft.sessionId) return tr("Choose the session to wake", "请选择要唤醒的会话");
   if (draft.target === "spawn" && (!draft.agent || !draft.cwd.trim())) return tr("Choose the agent and folder for the new session", "请选择新会话的智能体和文件夹");
   return undefined;
@@ -583,8 +638,22 @@ function targetOf(draft: TriggerDraft): TriggerTarget {
   return { type: "persona", ...(draft.personaId ? { personaId: draft.personaId } : {}) };
 }
 
+/** The filter to hand over: the form's words in `contains`, whatever else the trigger filters on kept; `null` clears an emptied one. */
+function filterOf(draft: TriggerDraft): TriggerFilter | null | undefined {
+  const contains = draft.filterContains
+    .split(",")
+    .map((word) => word.trim())
+    .filter(Boolean);
+  const { contains: _old, ...rest } = draft.filter ?? {};
+  const next: TriggerFilter = { ...rest, ...(contains.length ? { contains } : {}) };
+  if (Object.keys(next).length) return next;
+  return draft.filter ? null : undefined;
+}
+
 /** What the daemon is handed for this form: a whole trigger when new, the same fields as a patch when editing. */
 export function inputOf(draft: TriggerDraft, home: string): TriggerInput {
+  const filter = filterOf(draft);
+  const cooldown = Math.max(0, Math.round(Number(draft.cooldownMinutes) || 0));
   return {
     name: draft.name.trim() || defaultName(draft, home),
     source: sourceOf(draft),
@@ -592,5 +661,7 @@ export function inputOf(draft: TriggerDraft, home: string): TriggerInput {
     prompt: draft.prompt.trim(),
     once: draft.once,
     ...(draft.type === "schedule" ? { missedPolicy: draft.missedPolicy, skipIfBusy: draft.skipIfBusy } : {}),
+    ...(filter !== undefined ? { filter } : {}),
+    ...(cooldown > 0 || draft.id ? { guard: { cooldownMs: cooldown * 60_000 } } : {}),
   };
 }

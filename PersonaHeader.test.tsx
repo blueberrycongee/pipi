@@ -1,0 +1,257 @@
+// A Super Agent's conversation and its side drawer (`views/PersonaInfoDrawer.tsx`):
+// a press on the floating identity's capsule (or ⌘⇧I) opens and closes it, the
+// drawer's gear opens the identity panel, and the drawer lists only this Super
+// Agent's automations — each a switch and a press from the window's automation
+// layer — docked beside the chat when there is room and laid over it in a
+// narrow window, where Escape closes it.
+//
+//   nsh test PersonaHeader.test.tsx
+import { expect, open, test } from "nsh/test";
+import type { Trigger } from "./pi/triggers";
+
+type Launched = Awaited<ReturnType<typeof open>>;
+
+const GUARD = { dedupWindowMs: 60_000, debounceMs: 0, cooldownMs: 0, maxPerHour: 30 };
+function trigger(over: Partial<Trigger> & Pick<Trigger, "id" | "name" | "source">): Trigger {
+  const at = Date.now() - 3_600_000;
+  return { enabled: true, guard: GUARD, target: { type: "persona" }, prompt: "", createdAt: at, updatedAt: at, createdBy: "user", ceiling: "full-access", fireCount: 0, ...over };
+}
+
+const persona = (personaId: string, title: string, createdAt: number) => ({
+  id: personaId === "default" ? "s_pip" : `s_${personaId}`,
+  title,
+  titleLocked: true,
+  persona: true,
+  personaId,
+  cwd: personaId === "default" ? "/Users/pip/.pipi/persona" : `/Users/pip/.pipi/personas/${personaId}`,
+  agentId: "pi",
+  agentName: "Pi",
+  driver: "pi",
+  runtimeMode: "full-access",
+  status: "idle",
+  unread: false,
+  loaded: true,
+  depth: 0,
+  createdAt,
+  lastActive: createdAt,
+});
+
+const TRIGGERS = [
+  trigger({ id: "t_mirror", name: "Source mirror pull", source: { type: "schedule", cron: "0 10 * * 1-5" } }),
+  trigger({ id: "t_hook", name: "Webhook try", source: { type: "webhook", secret: "whsec_drawer", secretHint: "whsec_…awer" }, webhook: { url: "http://127.0.0.1:49999/hooks/t_hook" } }),
+  trigger({ id: "t_night", name: "Evening wrap-up", enabled: false, source: { type: "schedule", cron: "0 21 * * *" } }),
+  trigger({ id: "t_other", name: "arXiv feed", target: { type: "persona", personaId: "researcher" }, source: { type: "schedule", everyMinutes: 60 } }),
+];
+
+const launch = () => {
+  const now = Date.now();
+  return open("./Harness.tsx", {
+    width: 1180,
+    height: 860,
+    platform: "macos",
+    locale: "en-US",
+    storage: {
+      "harness.scenario": "welcome",
+      "pipi.prefs.v1": "{}",
+      "harness.daemonSessions": JSON.stringify([persona("default", "Pip", now - 90_000), persona("researcher", "Researcher", now - 60_000)]),
+      "harness.triggers": JSON.stringify({ triggers: TRIGGERS, events: [] }),
+    },
+  });
+};
+
+/** Pip's conversation with a message in it, so the floating identity is up. */
+async function openPip(app: Launched) {
+  await app.waitFor("id:sidebar-pip");
+  await app.press("id:sidebar-pip");
+  await app.waitFor("id:composer-input");
+  if (app.count("id:persona-starter-0")) await app.press("id:persona-starter-0");
+  await app.waitFor("id:persona-header", { timeout: 10_000 });
+}
+
+test("a press on Pip's identity opens its drawer — only Pip's automations, each a switch and a press from the layer — and closes it again; the gear opens the identity panel", async () => {
+  const app = await launch();
+  await app.waitFor("text:What are we building?");
+  expect(app.count("id:persona-info-drawer")).toBe(0);
+  await openPip(app);
+
+  // The capsule is the avatar and the name: no ⚡ beside it, no chevron on it.
+  await app.waitFor("id:persona-header-capsule");
+  expect(app.count("id:persona-drawer-toggle")).toBe(0);
+  expect(app.count("id:persona-header-chevron")).toBe(0);
+
+  await app.press("id:persona-header-capsule");
+  await app.waitFor("id:persona-info-drawer-docked");
+  expect(app.count("id:persona-panel")).toBe(0);
+  for (const id of ["t_mirror", "t_hook", "t_night"]) expect(app.count(`id:persona-drawer-automation-${id}`)).toBe(1);
+  expect(app.count("id:persona-drawer-automation-t_other")).toBe(0);
+  expect(app.count("id:persona-drawer-automation-t_mirror >> text:Weekdays at 10:00")).toBe(1);
+  expect(app.count("id:persona-drawer-automation-t_hook >> text:When a webhook fires")).toBe(1);
+  expect(app.count("id:persona-drawer-automation-t_night >> text:Paused")).toBe(1);
+  expect(app.count("id:persona-drawer-empty")).toBe(0);
+  // Docked: the chat narrows beside it rather than sitting under it.
+  const drawer = app.layout("id:persona-info-drawer")!;
+  const composer = app.layout("id:composer-input")!;
+  expect(composer.x + composer.width).toBeLessThan(drawer.x);
+  // Its own column: the gear and the close stand over the name, not beside the body.
+  const settings = app.layout("id:persona-drawer-settings")!;
+  const close = app.layout("id:persona-drawer-close")!;
+  const name = app.layout("id:persona-drawer-name")!;
+  expect(settings.y + settings.height).toBeLessThanOrEqual(name.y);
+  expect(close.y + close.height).toBeLessThanOrEqual(name.y);
+  expect(close.x).toBeGreaterThan(settings.x + 120);
+  expect(settings.x).toBeGreaterThanOrEqual(drawer.x);
+  expect(close.x + close.width).toBeLessThanOrEqual(drawer.x + drawer.width);
+
+  // The switch turns one on without opening it.
+  await app.press("label:Enable Evening wrap-up");
+  await app.waitUntil(() => app.count("id:persona-drawer-automation-t_night >> text:Every day at 21:00") === 1);
+  expect(app.count("id:automation-modal")).toBe(0);
+
+  // A press on the row opens it whole in the window's layer.
+  await app.press("label:Webhook try");
+  await app.waitFor("id:automation-detail-t_hook");
+  await app.press("id:automation-webhook-key-copy");
+  await app.waitUntil(() => app.clipboard() === "whsec_drawer");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:automation-modal") === 0);
+  // Escape that closed the layer left the docked drawer where it was.
+  expect(app.count("id:persona-info-drawer-docked")).toBe(1);
+
+  // The capsule closes it again; ⌘⇧I toggles it the same way; × closes it too.
+  await app.press("id:persona-header-capsule");
+  await app.waitUntil(() => !app.shows("id:persona-info-drawer"));
+  expect(app.count("id:persona-panel")).toBe(0);
+  await app.keyboard.press("mod+shift+i");
+  await app.waitUntil(() => app.shows("id:persona-info-drawer"));
+  await app.keyboard.press("mod+shift+i");
+  await app.waitUntil(() => !app.shows("id:persona-info-drawer"));
+  await app.press("id:persona-header-capsule");
+  await app.waitUntil(() => app.shows("id:persona-info-drawer"));
+  await app.press("id:persona-drawer-close");
+  await app.waitUntil(() => !app.shows("id:persona-info-drawer"));
+
+  // Avatar, coat, name, engine and delete live behind the drawer's gear; that panel has no Automations door.
+  await app.keyboard.press("mod+shift+i");
+  await app.waitUntil(() => app.shows("id:persona-info-drawer"));
+  await app.press("id:persona-drawer-settings");
+  await app.waitFor("id:persona-panel");
+  await app.waitFor("id:persona-name-input");
+  expect(app.count("id:persona-open-automations")).toBe(0);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:persona-panel") === 0);
+});
+
+test("the drawer follows the Super Agent in front, hides on a coding session, and in a narrow window lays over the chat where Escape closes it", async () => {
+  const app = await launch();
+  await app.waitFor("text:What are we building?");
+  await app.setViewport(980, 820);
+  await openPip(app);
+  await app.keyboard.press("mod+shift+i");
+  await app.waitFor("id:persona-info-drawer-overlay");
+  // Over the chat, not beside it: the composer keeps its width under the drawer.
+  const drawer = app.layout("id:persona-info-drawer")!;
+  const composer = app.layout("id:composer-input")!;
+  expect(composer.x + composer.width).toBeGreaterThan(drawer.x);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:persona-info-drawer"));
+
+  // Open again, then another Super Agent: its own automations, its own name.
+  await app.keyboard.press("mod+shift+i");
+  await app.waitUntil(() => app.shows("id:persona-info-drawer"));
+  await app.press("id:sidebar-persona-researcher");
+  await app.waitUntil(() => app.count("id:persona-drawer-automation-t_other") === 1, { timeout: 10_000 });
+  expect(app.count("id:persona-drawer-automation-t_hook")).toBe(0);
+  expect(app.accessibility("id:persona-drawer-name")?.name).toBe("Researcher");
+
+  // A coding session has no drawer; coming back to a Super Agent brings it back.
+  await app.press("id:sidebar-recents >> text:Refactor the transcript reducer");
+  await app.waitUntil(() => !app.shows("id:persona-info-drawer"), { timeout: 10_000 });
+  await app.keyboard.press("mod+shift+i");
+  expect(app.shows("id:persona-info-drawer")).toBe(false);
+  await app.press("id:sidebar-pip");
+  await app.waitUntil(() => app.shows("id:persona-info-drawer"), { timeout: 10_000 });
+});
+
+test("dragging the drawer's left edge resizes it within its bounds, double-pressing restores the default, and the width is remembered", async () => {
+  const app = await launch();
+  await app.waitFor("text:What are we building?");
+  await openPip(app);
+  await app.press("id:persona-header-capsule");
+  await app.waitFor("id:persona-info-drawer-docked");
+
+  const width = () => app.layout("id:persona-info-drawer")!.width;
+  const stored = () => {
+    const raw = app.storage()["pipi.prefs.v1"];
+    return raw ? (JSON.parse(raw) as { personaDrawerWidth?: number }).personaDrawerWidth : undefined;
+  };
+  expect(Math.round(width())).toBe(288);
+
+  // A drag on its left edge widens it, and the release remembers the width.
+  await app.drag("id:persona-drawer-sash-hit", { x: -60 });
+  await app.waitUntil(() => Math.round(width()) === 348);
+  expect(stored()).toBe(348);
+
+  // Never below its 240pt floor.
+  await app.drag("id:persona-drawer-sash-hit", { x: 400 });
+  await app.waitUntil(() => Math.round(width()) === 240);
+  expect(stored()).toBe(240);
+
+  // Never wider than its 480pt ceiling, nor more than 55% of the primary pane.
+  await app.drag("id:persona-drawer-sash-hit", { x: -400 });
+  await app.waitUntil(() => width() > 240);
+  expect(width()).toBeLessThanOrEqual(480);
+  expect(stored()).toBeLessThanOrEqual(480);
+
+  // A double press on the same edge returns the resting width.
+  await app.drag("id:persona-drawer-sash-hit", { x: 0 });
+  await app.drag("id:persona-drawer-sash-hit", { x: 0 });
+  await app.waitUntil(() => Math.round(width()) === 288);
+  expect(stored()).toBe(288);
+
+  // The blue line a drag shows is the drawer's own left edge, never the hit
+  // area's far side: the hit area spans the window while dragged.
+  await app.dragAndHold("id:persona-drawer-sash-hit", { x: -30 });
+  const line = app.layout("id:persona-drawer-sash-line")!;
+  const panel = app.layout("id:persona-info-drawer")!;
+  expect(Math.abs(line.x - panel.x)).toBeLessThanOrEqual(2);
+  expect(Math.abs(line.x - (panel.x + panel.width))).toBeGreaterThan(10);
+  await app.drop();
+  await app.waitUntil(() => Math.round(width()) === 318);
+});
+
+test("on an empty welcome the drawer's engine row and gear open the Super Agent's settings over the whole window", async () => {
+  const app = await launch();
+  await app.waitFor("text:What are we building?");
+  // Pip with no messages at all: its hero, and no floating identity on screen.
+  await app.press("id:sidebar-pip");
+  await app.waitFor("text:Hey, I'm Pip.");
+  expect(app.count("id:persona-header")).toBe(0);
+  // Nothing of the settings layer exists before it is first asked for.
+  expect(app.count("id:persona-panel")).toBe(0);
+  expect(app.count("id:persona-settings-modal")).toBe(0);
+
+  await app.keyboard.press("mod+shift+i");
+  await app.waitFor("id:persona-info-drawer-docked");
+
+  // The engine row opens it over the whole window, centered — never at the chat's top edge.
+  await app.press("id:persona-drawer-engine");
+  await app.waitFor("id:persona-panel");
+  await app.waitFor("id:persona-name-input");
+  expect(app.count("id:persona-settings-modal >> id:persona-panel")).toBe(1);
+  const panel = app.layout("id:persona-panel")!;
+  const layer = app.layout("id:persona-settings-modal")!;
+  expect(layer.width).toBeGreaterThanOrEqual(1100);
+  expect(layer.height).toBeGreaterThanOrEqual(700);
+  expect(Math.abs(panel.x + panel.width / 2 - (layer.x + layer.width / 2))).toBeLessThanOrEqual(2);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:persona-panel") === 0);
+  // Escape took the layer, not the drawer.
+  expect(app.count("id:persona-info-drawer-docked")).toBe(1);
+
+  // The gear is the same door.
+  await app.press("id:persona-drawer-settings");
+  await app.waitFor("id:persona-panel");
+  expect(app.count("id:persona-settings-modal >> id:persona-panel")).toBe(1);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:persona-panel") === 0);
+});

@@ -60,6 +60,11 @@ export function RollingText(props: {
       .filter((c) => c && !BOX_ONLY_CLASSES.has(c))
       .join(" "),
   );
+  const heldWidth = signal<number | undefined>(undefined);
+  const widthStyle = computed(() => {
+    const held = heldWidth();
+    return held === undefined ? props.style : { ...(props.style ?? {}), minWidth: held };
+  });
 
   const initial = untracked(line);
   const shown = signal(initial);
@@ -78,6 +83,7 @@ export function RollingText(props: {
   let pendingTimer: ReturnType<typeof setTimeout> | undefined;
   let leaveTimer: ReturnType<typeof setTimeout> | undefined;
   let settleTimer: ReturnType<typeof setTimeout> | undefined;
+  let measuredWidth = 0;
 
   const clearTimers = () => {
     clearTimeout(pendingTimer);
@@ -96,6 +102,7 @@ export function RollingText(props: {
     lastCommitAt = props.pace ? now : 0;
     leaving.set(undefined);
     morphing.set(false);
+    heldWidth.set(undefined);
     void inOpacity.stop();
     void inY.stop();
     void outOpacity.stop();
@@ -122,6 +129,7 @@ export function RollingText(props: {
     if (reduced || !prev || !next) {
       leaving.set(undefined);
       morphing.set(false);
+      heldWidth.set(undefined);
       void inOpacity.stop();
       void inY.stop();
       void outOpacity.stop();
@@ -136,6 +144,7 @@ export function RollingText(props: {
 
     morphing.set(true);
     leaving.set(prev);
+    heldWidth.set(measuredWidth > 0 ? measuredWidth : undefined);
     shown.set(next);
     void outOpacity.stop();
     void outY.stop();
@@ -152,6 +161,7 @@ export function RollingText(props: {
     leaveTimer = setTimeout(() => {
       leaveTimer = undefined;
       leaving.set(undefined);
+      heldWidth.set(undefined);
     }, OUT_MOVE_MS + 16);
     settleTimer = setTimeout(() => {
       settleTimer = undefined;
@@ -264,17 +274,21 @@ export function RollingText(props: {
   return (
     <View
       class={`relative flex-row items-center overflow-hidden ${boxClass()}`}
-      style={props.style}
-      testID={morphing() ? "rolling-born" : undefined}
+      style={widthStyle()}
+      onLayout={(e) => {
+        measuredWidth = e.bounds.size.width;
+      }}
     >
       <If when={leaving()}>
         {(prev) => (
-          <Text
-            class={`pointer-events-none absolute inset-x-0 top-0 line-clamp-1 truncate ${textClass()}`}
-            style={{ opacity: outOpacity, transform: [{ translateY: outY }] }}
-          >
-            {prev()}
-          </Text>
+          <View class="pointer-events-none absolute inset-y-0 left-0 min-w-0 max-w-full flex-row items-center overflow-hidden">
+            <Text
+              class={`line-clamp-1 truncate ${textClass()}`}
+              style={{ opacity: outOpacity, transform: [{ translateY: outY }] }}
+            >
+              {prev()}
+            </Text>
+          </View>
         )}
       </If>
       <Text

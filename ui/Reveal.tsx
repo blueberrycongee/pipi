@@ -37,6 +37,8 @@ export function Reveal(props: {
     if (isOpen === wasOpen) return;
     wasOpen = isOpen;
     const skip = Boolean(untracked(() => props.instant));
+    void opacity.stop();
+    void translateY.stop();
     if (!isOpen && skip) {
       reveal.set(false);
       opacity.set(0);
@@ -55,8 +57,6 @@ export function Reveal(props: {
     const d = untracked(shift);
     // From the live values, like `Presence`/`FloatingLayer`: a re-open
     // mid-collapse dips back open instead of blinking to 0 first.
-    void opacity.stop();
-    void translateY.stop();
     if (isOpen) {
       void opacity.timing(1, { duration: DURATION.fast, easing: EASING.entrance });
       void translateY.timing(0, { duration: DURATION.base, easing: EASING.signature });
@@ -64,6 +64,11 @@ export function Reveal(props: {
       void opacity.timing(0, { duration: 150, easing: EASING.exit });
       void translateY.timing(d, { duration: DURATION.fast, easing: EASING.exit });
     }
+  });
+
+  cleanup(() => {
+    void opacity.stop();
+    void translateY.stop();
   });
 
   return (
@@ -137,17 +142,17 @@ export function Presence(props: {
     wasShown = now;
     const mySeq = ++seq;
     clearTimeout(timer);
-    if (untracked(reduceMotion)) {
-      opacity.set(now ? 1 : 0);
-      scale.set(1);
-      mounted.set(now);
-      return;
-    }
-    const s0 = untracked(fromScale);
     // Reversals continue from the live values — a mid-exit re-show dips back up,
     // never snapping a visible indicator to 0 first (`FloatingLayer`'s pattern).
     void opacity.stop();
     void scale.stop();
+    if (untracked(reduceMotion)) {
+      opacity.set(now ? 1 : 0);
+      scale.set(now ? 1 : untracked(fromScale));
+      mounted.set(now);
+      return;
+    }
+    const s0 = untracked(fromScale);
     if (now) {
       mounted.set(true);
       void opacity.timing(1, { duration: untracked(enterMs), easing: EASING.entrance });
@@ -158,17 +163,21 @@ export function Presence(props: {
       void scale.timing(s0, { duration: ms, easing: EASING.exit });
       timer = setTimeout(() => {
         if (seq === mySeq) mounted.set(false);
-      }, ms);
+      }, ms + 16);
     }
   });
 
-  cleanup(() => clearTimeout(timer));
+  cleanup(() => {
+    clearTimeout(timer);
+    void opacity.stop();
+    void scale.stop();
+  });
 
   return (
     <If when={mounted()}>
       <View
         testID={props.testID}
-        class={props.class}
+        class={`${props.class ?? ""}${props.show ? "" : " pointer-events-none"}`}
         accessibilityLabel={props.accessibilityLabel}
         style={{ opacity, transform: [{ scale }] }}
       >
@@ -242,10 +251,38 @@ export function ViewDeck<K extends string>(props: {
 }
 
 /**
+ * Mounts an overlay only after it is first asked for, then leaves its layer
+ * alive so close transitions and in-open state keep their semantics: nothing
+ * of a palette, a dialog or Settings is built before it is first opened.
+ *
+ * The child it mounts is open (`FloatingLayer` reads its own `open`, which is
+ * already `true` at that instant), so the layer must be the thing that enters:
+ * see `FloatingLayer`'s own-open mount below.
+ */
+export function LazyMount(props: { when: boolean; children: JSX.Element }) {
+  const everOpened = signal(untracked(() => props.when));
+  effect(() => {
+    if (props.when && !everOpened()) everOpened.set(true);
+  });
+  return <If when={everOpened()}>{props.children}</If>;
+}
+
+/**
+ * Test/perf probe: `mounts` counts every `FloatingLayer` that came into being
+ * and `entrances` the ones that mounted already open (a `LazyMount` child's
+ * first open) and entered from the hidden pose. `Harness` mirrors it to
+ * storage so a test can hold first opens to the same motion as later ones.
+ */
+export const floatingLayerProbe = { mounts: 0, entrances: 0 };
+
+/**
  * Standard in-window glass layer over `SCRIM` (`z-40`, below `Toasts`):
  *
  * - Batches starting pose (`opacity: 0`, `scale: 0.97`, `translateY: 8`) with
  *   `mounted.set(true)` so the first mounted frame never paints a stale pose.
+ * - A layer that is already open when it comes into being (`LazyMount`'s child)
+ *   is born in that same hidden pose and enters with the same curves, so a
+ *   first open glides like every later one instead of appearing settled.
  * - Reverses smoothly from live UI-thread values if re-opened mid-close
  *   (`mounted()` still `true`), never snapping a visible panel back to `0`.
  * - Uses bounded `DURATION.fast` (`180ms`) `timing` curves (`<= 220ms` per
@@ -272,18 +309,34 @@ export function FloatingLayer(props: {
   const parentActive = LayerActive();
   const layerActive = () => parentActive() && props.open;
   const initiallyOpen = untracked(() => props.open);
+  // A layer that is already open when it mounts is a `LazyMount`'s child: it
+  // exists because the reader just asked for it. It enters from the hidden
+  // pose like one opening on screen — settling it on the spot (the old
+  // `initiallyOpen` shortcut, which the open effect then saw as unchanged) made
+  // every first open a cut and only the second one a glide.
+  const entersOnMount = initiallyOpen && !untracked(reduceMotion);
+  const settledAtMount = initiallyOpen && !entersOnMount;
   const mounted = signal(initiallyOpen);
-  const scrimOpacity = createAnimatedValue(initiallyOpen ? 1 : 0);
-  const panelOpacity = createAnimatedValue(initiallyOpen ? 1 : 0);
-  const panelScale = createAnimatedValue(initiallyOpen ? 1 : 0.97);
-  const panelY = createAnimatedValue(initiallyOpen ? 0 : 8);
+  const scrimOpacity = createAnimatedValue(settledAtMount ? 1 : 0);
+  const panelOpacity = createAnimatedValue(settledAtMount ? 1 : 0);
+  const panelScale = createAnimatedValue(settledAtMount ? 1 : 0.97);
+  const panelY = createAnimatedValue(settledAtMount ? 0 : 8);
   let wasOpen = initiallyOpen;
+  let enterOnMount = entersOnMount;
+  let counted = false;
   let seq = 0;
   let exitTimer: ReturnType<typeof setTimeout> | undefined;
 
   effect(() => {
     const isOpen = props.open;
-    if (isOpen === wasOpen) return;
+    const entersNow = enterOnMount;
+    enterOnMount = false;
+    if (!counted) {
+      counted = true;
+      floatingLayerProbe.mounts += 1;
+      if (entersNow) floatingLayerProbe.entrances += 1;
+    }
+    if (isOpen === wasOpen && !entersNow) return;
     wasOpen = isOpen;
     const mySeq = ++seq;
     const reduced = untracked(reduceMotion);
@@ -338,7 +391,7 @@ export function FloatingLayer(props: {
             mounted.set(false);
             props.onExit?.();
           }
-        }, ms + 10);
+        }, ms + 16);
       }
     });
   });
@@ -361,7 +414,12 @@ export function FloatingLayer(props: {
         <View class={`pointer-events-none absolute inset-0 ${SCRIM}`} style={{ opacity: scrimOpacity }} />
         <If when={props.open}>
           <Overlay onCancel={props.onClose} class="pointer-events-none" />
-          <BaseButton onPress={props.onClose} accessibilityLabel={props.closeLabel} class="absolute inset-0" />
+          <BaseButton
+            testID={props.testID ? `${props.testID}-scrim` : undefined}
+            onPress={props.onClose}
+            accessibilityLabel={props.closeLabel}
+            class="absolute inset-0"
+          />
         </If>
         <View
           class={`overflow-hidden ${POPUP} ${props.panelClass ?? ""}${props.open ? "" : " pointer-events-none"}`}

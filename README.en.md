@@ -50,7 +50,7 @@ When coding work appears, a Super Agent can hand the right part to the right age
 
 ## “Keep an eye on this”
 
-Say it in any chat: “Keep an eye on this page and tell me when the price drops.” A Super Agent can turn that sentence into an automation. If you prefer the manual control panel, **Settings → Automations** is where you create, pause, test, edit, and delete them yourself.
+Say it in any chat: “Keep an eye on this page and tell me when the price drops.” A Super Agent can turn that sentence into an automation and leaves a line above its reply — “Created automation ⚡ name” — that opens it to view, pause, edit, or delete. Everything a Super Agent watches is in its panel: press its avatar and name at the top of the chat (or ⇧⌘I) to switch each one on or off, or add one by hand with +.
 
 There are seven kinds of event sources:
 

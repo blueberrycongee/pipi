@@ -410,3 +410,47 @@ test("freshLoginShellPath reads off the event loop, answers from memory after, a
   assert.equal(out.handoff, [first, second].join(path.delimiter));
   assert.equal(fake.runs(), 2);
 });
+
+test("the persisted login PATH cache expires and follows SHELL and ZDOTDIR", posixOnly, (t) => {
+  const fake = fakeLoginShell(t);
+  const agentDir = path.join(fake.root, "agent");
+  const env = { PI_CODING_AGENT_DIR: agentDir };
+  const cache = path.join(agentDir, "pipi-path-cache.json");
+  const dir = fake.bin("one");
+  fake.setPath(dir);
+  const script = `console.log(JSON.stringify({ path: m.expandedPathEnv() }));`;
+
+  fake.run(script, env);
+  assert.equal(fake.runs(), 1, "the first read runs the login shell");
+  assert.ok(fs.existsSync(cache), "the read is persisted for the next process");
+  fake.run(script, env);
+  assert.equal(fake.runs(), 1, "an unchanged rc file and a fresh cache answer without a shell");
+
+  // A day later the cache is a guess again: an nvm/mise default may have moved
+  // without a single rc file changing.
+  const saved = JSON.parse(fs.readFileSync(cache, "utf8"));
+  fs.writeFileSync(cache, JSON.stringify({ ...saved, updatedAt: Date.now() - 25 * 60 * 60 * 1000 }));
+  fake.run(script, env);
+  assert.equal(fake.runs(), 2, "an expired cache is read again");
+
+  // The signature names what is read, so switching shells never reuses another's PATH.
+  const secondShell = path.join(fake.root, "fake-shell-2");
+  fs.copyFileSync(path.join(fake.root, "fake-shell"), secondShell);
+  fs.chmodSync(secondShell, 0o755);
+  fake.run(script, { ...env, SHELL: secondShell });
+  assert.equal(fake.runs(), 3, "another SHELL reads its own login PATH");
+  fake.run(script, { ...env, SHELL: secondShell });
+  assert.equal(fake.runs(), 3, "the same SHELL still hits the cache");
+
+  // Two dotfile roots with identical (empty) contents are still different reads.
+  const zdot1 = path.join(fake.root, "zdot-1");
+  const zdot2 = path.join(fake.root, "zdot-2");
+  fs.mkdirSync(zdot1);
+  fs.mkdirSync(zdot2);
+  fake.run(script, { ...env, SHELL: secondShell, ZDOTDIR: zdot1 });
+  assert.equal(fake.runs(), 4);
+  fake.run(script, { ...env, SHELL: secondShell, ZDOTDIR: zdot1 });
+  assert.equal(fake.runs(), 4);
+  fake.run(script, { ...env, SHELL: secondShell, ZDOTDIR: zdot2 });
+  assert.equal(fake.runs(), 5, "another ZDOTDIR reads its own rc files");
+});

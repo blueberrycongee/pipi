@@ -16,7 +16,7 @@ import net from "node:net";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { pipiNodeExecutable } from "./env-paths.mjs";
+import { expandedPathEnv, pipiNodeExecutable } from "./env-paths.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DAEMON = path.join(__dirname, "pipi-daemon.mjs");
@@ -26,6 +26,7 @@ const FINGERPRINT_FILES = [
   "daemon-client.mjs",
   "daemon-link.mjs",
   "message-edits.mjs",
+  "message-edits-core.mjs",
   "sync-log.mjs",
   "remote-scope.mjs",
   "triggers.mjs",
@@ -37,11 +38,16 @@ const FINGERPRINT_FILES = [
   "acp-form.mjs",
   "agent-usage.mjs",
   "env-paths.mjs",
+  "editors.mjs",
+  "probe-agents-core.mjs",
   "cli-install.mjs",
   "session-index.mjs",
+  "list-sessions-core.mjs",
+  "worktree-core.mjs",
   "local-path.mjs",
   "worktree-path.mjs",
   "worktree.mjs",
+  "media-cache.mjs",
 ];
 
 /**
@@ -135,6 +141,11 @@ function tryConnect(data) {
 }
 
 function spawnDaemon(home) {
+  // Materialize the persistent login-PATH cache in this short-lived launcher,
+  // never inside the daemon's control-plane event loop.
+  try {
+    expandedPathEnv();
+  } catch {}
   const child = spawn(pipiNodeExecutable(), [DAEMON, "--home", home], {
     detached: true,
     stdio: "ignore",
@@ -531,4 +542,42 @@ export function daemonHome(home, { env = process.env, platform = process.platfor
   const desktop = desktopAppDaemonHome(platform, env);
   if (pathExists(fsLike, api.join(desktop, "daemon.json")) || pathExists(fsLike, api.join(desktop, "sessions.jsonl"))) return desktop;
   return defaultHome(env, platform);
+}
+
+
+/**
+ * One-shot daemon ensure used by the native UI: start or replace the detached
+ * daemon exactly as a control connection would, print the resulting instance
+ * summary, close the probe connection, and exit. No relay process stays behind.
+ */
+async function ensureMain() {
+  const args = process.argv.slice(2);
+  const homeAt = args.indexOf("--home");
+  const home = daemonHome(homeAt >= 0 ? args[homeAt + 1] : undefined);
+  try {
+    const channel = await connectDaemon({ home, kind: "ui", timeoutMs: 10_000 });
+    const instance = await readInstance(home);
+    channel.close();
+    process.stdout.write(
+      `${JSON.stringify({
+        ok: true,
+        home,
+        pid: instance?.pid,
+        controlPort: instance?.controlPort,
+        mcpPort: instance?.mcpPort,
+        httpPort: instance?.httpPort ?? instance?.mcpPort,
+        fingerprint: instance?.fingerprint,
+        staleDaemon: channel.staleDaemon === true,
+      })}\n`,
+    );
+  } catch (error) {
+    process.stderr.write(`daemon-client ensure: ${error instanceof Error ? error.message : error}\n`);
+    process.exit(1);
+  }
+}
+
+const invokedAs = process.argv[1] ? path.resolve(process.argv[1]) : "";
+const moduleFile = path.resolve(fileURLToPath(import.meta.url));
+if (invokedAs === moduleFile && process.argv.includes("--ensure")) {
+  void ensureMain();
 }

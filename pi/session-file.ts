@@ -1,4 +1,5 @@
 import fs from "fs/promises";
+import { editSnapshot, parseEdits } from "../sidecar/message-edits-core.mjs";
 import type {
   AgentMessage,
   AssistantMessage,
@@ -32,11 +33,40 @@ export interface SessionSnapshot {
   thinkingLevel?: ThinkingLevel;
   context?: { tokens?: number; window?: number };
   messages: AgentMessage[];
+  /** Tail-first reads: the head of the file is not in `messages` yet. */
+  truncatedHead?: boolean;
+  headOffsetBytes?: number;
+  totalBytes?: number;
+}
+
+export interface SessionTailRead {
+  headLine: string;
+  tailText: string;
+  /** Byte offset in the whole file at which `tailText` begins. */
+  tailOffsetBytes: number;
+  totalBytes: number;
+  /** Byte offset at which the file's first message line begins (right after the header line). Older daemons omit it; `tailReadHeadEnd` derives it then. */
+  headEndBytes?: number;
+  /** Byte offset at which the window's first whole line begins: below it is the one partial line the window cut. */
+  lineStartBytes?: number;
 }
 
 export interface SessionSnapshotOptions {
   /** Keep `background: true` on external tool calls when attaching to a warm daemon process whose background tasks are still live. */
   keepBackgroundTools?: boolean;
+  /** Overlay companion `.pipi-edits.jsonl` message edits and strip silent persona protocol endings. */
+  persona?: boolean;
+}
+
+export interface SessionMessageEdit {
+  type: "message_edit";
+  key: string;
+  original: string;
+  originalAt: number;
+  content: string;
+  at: number;
+  turnAt?: number;
+  userAt?: number;
 }
 
 const THINKING_LEVELS = new Set<string>(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
@@ -314,12 +344,180 @@ export function parseSessionSnapshot(raw: string, options?: SessionSnapshotOptio
   return undefined;
 }
 
+
+const tailEncoder = new TextEncoder();
+const utf8Length = (text: string) => tailEncoder.encode(text).length;
+
+function tailLineIsTurnBoundary(line: string): boolean {
+  try {
+    const entry = JSON.parse(line) as { type?: unknown; message?: { role?: unknown; turnStart?: unknown } };
+    if (entry.type !== "message" || !entry.message || typeof entry.message !== "object") return false;
+    return entry.message.role === "user" || entry.message.turnStart === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Where the file's first message line begins: the daemon's own figure, or —
+ * for a read that predates it — the header line's UTF-8 length plus its LF.
+ */
+export function tailReadHeadEnd(read: SessionTailRead): number {
+  if (Number.isFinite(read.headEndBytes) && (read.headEndBytes as number) >= 0) return read.headEndBytes as number;
+  return utf8Length(`${read.headLine}\n`);
+}
+
+/**
+ * Parses a daemon fixed-point tail read into a snapshot containing only whole
+ * turns. A window cut at an arbitrary byte begins with one partial line, which
+ * is dropped — but only when the window really cut one: a read that begins at
+ * a line start (the file's first message line, or an older page's boundary)
+ * keeps its first line, which is what makes the file's first message survive
+ * paging to the top. Every line's real UTF-8 size, the cut fragment's included,
+ * is accumulated from the window's start so the next page ends exactly where
+ * this one begins — no message read twice, none skipped between pages.
+ */
+export function parseSessionTailSnapshot(
+  read: SessionTailRead,
+  options?: SessionSnapshotOptions & { minTurns?: number },
+): SessionSnapshot | undefined {
+  const minTurns = Math.max(1, options?.minTurns ?? 12);
+  const headEndBytes = tailReadHeadEnd(read);
+  const split = read.tailText.split("\n");
+  // The window's first whole line: the daemon says exactly where it starts; the
+  // fallback counts the cut fragment (`utf8Length` of what was decoded, plus
+  // its LF), which is exact whenever the cut fell on a character boundary.
+  let firstLineBytes = read.tailOffsetBytes;
+  if (Number.isFinite(read.lineStartBytes) && (read.lineStartBytes as number) >= read.tailOffsetBytes) {
+    firstLineBytes = read.lineStartBytes as number;
+  } else if (read.tailOffsetBytes > 0) {
+    firstLineBytes = read.tailOffsetBytes + utf8Length(`${split[0] ?? ""}\n`);
+  }
+  const partialHead = firstLineBytes > read.tailOffsetBytes;
+  // The window opens on the file's own first message line (right after its
+  // header): the whole conversation from Line 1 is in hand.
+  const opensFile = firstLineBytes <= headEndBytes;
+  let lineOffset = firstLineBytes;
+  if (partialHead) split.shift();
+  // The element after the final LF is empty when the window closes on a line
+  // boundary; a line the writer has not finished yet stays as it is (the parser
+  // tolerates it) rather than costing the newest message of a live file.
+  if (split.at(-1) === "") split.pop();
+  const lines: { text: string; offset: number }[] = [];
+  for (const text of split) {
+    const at = lineOffset;
+    lineOffset += utf8Length(text) + 1;
+    if (text) lines.push({ text, offset: at });
+  }
+  if (!lines.length) return undefined;
+
+  let start = 0;
+  let turns = 0;
+  let earliestBoundary = -1;
+  for (let at = lines.length - 1; at >= 0; at--) {
+    if (!tailLineIsTurnBoundary(lines[at].text)) continue;
+    turns++;
+    // The scan runs downward, so the last boundary it meets is the earliest one.
+    earliestBoundary = at;
+    if (turns >= minTurns) {
+      start = at;
+      break;
+    }
+  }
+  if (turns < minTurns) {
+    // Not enough turns in this window. A window that opens the file shows all it
+    // has; one that starts mid-file cannot show a turn it began inside, so it
+    // opens on the earliest whole turn it holds — and asks the caller to read a
+    // wider window when it holds none.
+    if (opensFile) start = 0;
+    else if (earliestBoundary < 0) return undefined;
+    else start = earliestBoundary;
+  }
+  // The file's first message line is in hand: nothing older is left to load.
+  const reachedStart = opensFile && start === 0;
+  const selected = lines.slice(start);
+  // Pi files are trees. A positioned tail normally cuts away the first kept
+  // entry's parent, which would make activeBranch() stop before the visible
+  // leaf. Re-root that boundary entry — and only it: a line that keeps its own
+  // `parentId: null` (the file's first message) is already a root, and re-rooting
+  // the line after it would drop that first message instead.
+  const selfContained = selected.map(({ text: line }, at) => {
+    if (at > 0) return line;
+    try {
+      const entry = JSON.parse(line) as { parentId?: unknown };
+      if (typeof entry.parentId !== "string" || !entry.parentId) return line;
+      entry.parentId = null;
+      return JSON.stringify(entry);
+    } catch {
+      return line;
+    }
+  });
+  const raw = `${read.headLine}\n${selfContained.join("\n")}\n`;
+  const snap = parseSessionSnapshot(raw, options);
+  if (!snap) return undefined;
+  return {
+    ...snap,
+    truncatedHead: !reachedStart,
+    headOffsetBytes: reachedStart ? 0 : selected[0].offset,
+    totalBytes: read.totalBytes,
+  };
+}
+
+/** Parses a whole in-memory file through the tail window. Tests and small-file fallbacks use this; production large files arrive through the daemon's fixed-position read instead. */
+export function parseSessionSnapshotTailFirst(
+  raw: string,
+  options?: SessionSnapshotOptions & { maxTailBytes?: number; minTurns?: number },
+): SessionSnapshot | undefined {
+  const maxTailBytes = Math.max(1024, options?.maxTailBytes ?? 256 * 1024);
+  const totalBytes = utf8Length(raw);
+  const firstNl = raw.indexOf("\n");
+  if (firstNl < 0) return parseSessionSnapshot(raw, options);
+  const headLine = raw.slice(0, firstNl);
+  if (totalBytes <= maxTailBytes) {
+    const snap = parseSessionSnapshot(raw, options);
+    return snap ? { ...snap, truncatedHead: false, headOffsetBytes: 0, totalBytes } : undefined;
+  }
+  // The character-index window can overshoot slightly for non-ASCII content;
+  // the daemon path is byte-exact, and this in-memory fallback is only a
+  // correctness fallback. Never include the header line itself in the tail.
+  let charStart = Math.max(firstNl + 1, raw.length - maxTailBytes);
+  while (charStart > firstNl + 1 && raw[charStart - 1] !== "\n") charStart--;
+  const tailOffsetBytes = utf8Length(raw.slice(0, charStart));
+  // `charStart` is a line start by construction: the window's first line is whole.
+  return parseSessionTailSnapshot(
+    { headLine, tailText: raw.slice(charStart), tailOffsetBytes, totalBytes, headEndBytes: utf8Length(`${headLine}\n`), lineStartBytes: tailOffsetBytes },
+    options,
+  );
+}
+
+/** Reads companion `message_edit` entries from `${path}.pipi-edits.jsonl`, returning `[]` when absent. */
+export async function readSessionEdits(path: string): Promise<SessionMessageEdit[]> {
+  if (!path || (!path.endsWith(".jsonl") && !path.endsWith(".pipi-agent.jsonl"))) return [];
+  const raw = await fs.readFile(`${path}.pipi-edits.jsonl`, "utf8").catch(() => "");
+  return parseEdits(raw) as SessionMessageEdit[];
+}
+
+/** Applies persisted `message_edit` overlays and (when `persona`) strips silent protocol endings. */
+export function applySessionEdits(
+  messages: AgentMessage[],
+  edits: readonly SessionMessageEdit[],
+  persona = true,
+): AgentMessage[] {
+  if (!persona && !edits.length) return messages;
+  return editSnapshot(messages, edits, persona) as AgentMessage[];
+}
+
 /** Reads and parses a saved session `.jsonl` / `.pipi-agent.jsonl` file directly from disk. */
 export async function readSessionSnapshot(path: string, options?: SessionSnapshotOptions): Promise<SessionSnapshot | undefined> {
   if (!path || (!path.endsWith(".jsonl") && !path.endsWith(".pipi-agent.jsonl"))) return undefined;
   try {
-    const raw = await fs.readFile(path, "utf8");
-    return parseSessionSnapshot(raw, options);
+    const [raw, edits] = await Promise.all([
+      fs.readFile(path, "utf8"),
+      options?.persona ? readSessionEdits(path) : Promise.resolve([] as SessionMessageEdit[]),
+    ]);
+    const snap = parseSessionSnapshot(raw, options);
+    if (!snap) return undefined;
+    return options?.persona ? { ...snap, messages: applySessionEdits(snap.messages, edits, true) } : snap;
   } catch {
     return undefined;
   }

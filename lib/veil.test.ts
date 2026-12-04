@@ -18,6 +18,7 @@ import {
   waveOf,
   veilOpacity,
   type RowVeil,
+  type VeilChunk,
 } from "./veil";
 import { closeHangingInline, mendSettledStrongEmphasis, mendStreamingMarkdown, PENDING_LINK_URL } from "./mend";
 
@@ -170,6 +171,36 @@ test("chunkAlpha stays monotonic across intermediate animation frames when boost
     prevAlpha = a;
   }
   expect(prevAlpha).toBe(1);
+});
+
+test("a word's alpha never falls back when retiring chunks drop the live boost", () => {
+  const target: VeilChunk = { start: 0, end: 7, startedAt: 0, durationMs: 100, wave: waveOf("one two") };
+  const fillers: VeilChunk[] = Array.from({ length: 4 }, (_, i) => ({
+    start: 8 + i * 4,
+    end: 12 + i * 4,
+    startedAt: 0,
+    durationMs: 100,
+  }));
+  const chunks: VeilChunk[] = [target, ...fillers];
+
+  // At 40ms all five chunks are active (boost 1.9); by 56ms the four older
+  // chunks retire under that boost and the live boost drops to 1. The head
+  // word's fixed wave lead must not drop with it.
+  let previous = 0;
+  for (let at = 0; at <= 140; at += 4) {
+    const alpha = chunkAlpha(chunks, target, at, 0);
+    expect(alpha).toBeGreaterThanOrEqual(previous - 1e-6);
+    previous = alpha;
+  }
+  expect(previous).toBe(1);
+});
+
+test("continuous CJK text fades in small glyph steps without splitting surrogate pairs", () => {
+  expect([...waveOf("一二三四五六七").at]).toEqual([[0, 0], [3, 18], [6, 36]]);
+
+  const extended = waveOf("\u{20000}\u{20001}\u{20002}\u{20003}");
+  expect([...extended.at.keys()]).toEqual([0, 6]);
+  for (const key of extended.at.keys()) expect(key % 2).toBe(0);
 });
 
 test("closeHangingInline mends hanging inline edge cases", () => {

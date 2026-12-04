@@ -21,13 +21,16 @@ const collect = async (app: App, count: number, stepMs: number) => {
   return out;
 };
 
-test("idle and sleep never plan infinite motion; only active moods do", () => {
-  for (const mood of ["idle", "sleep"] as const) {
-    const plan = pipMotionPlan(mood, 96);
-    expect(bodyIterations(plan.body)).not.toBe("infinite");
-    expect(plan.wag?.iterations ?? 1).not.toBe("infinite");
-    expect(plan.blink).not.toBe("loop");
-  }
+test("idle is still and sleep never plans infinite motion; only active moods move", () => {
+  const idle = pipMotionPlan("idle", 96);
+  expect(idle.blink).toBe("none");
+  expect(idle.body).toBeUndefined();
+  expect(idle.wag).toBeUndefined();
+
+  const sleep = pipMotionPlan("sleep", 96);
+  expect(bodyIterations(sleep.body)).not.toBe("infinite");
+  expect(sleep.wag?.iterations ?? 1).not.toBe("infinite");
+  expect(sleep.blink).not.toBe("loop");
 
   for (const mood of ["think", "work", "write"] as const) {
     const plan = pipMotionPlan(mood, 96);
@@ -75,6 +78,57 @@ test("idle and sleep settle still, work keeps moving, and idle, still, or unmoun
   expect(events(app).length).toBe(beforeUnmount + 1);
   expect(events(app).at(-1)).toBe("rest");
   expect(new Set(await collect(app, 3, 160)).size).toBe(1);
+});
+
+test("layer and surface inactivity rest every mascot loop and returning resumes it", async () => {
+  const app = await open("../dev/PipMoodStage.tsx", {
+    width: 520,
+    height: 240,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+  });
+
+  await app.press("id:mood-work");
+  await app.wait(300);
+  expect(new Set(await collect(app, 4, 130)).size).toBeGreaterThan(1);
+
+  await app.press("id:toggle-layer");
+  await app.wait(150);
+  expect(events(app).at(-1)).toBe("rest");
+  expect(new Set(await collect(app, 4, 150)).size).toBe(1);
+
+  await app.press("id:toggle-layer");
+  await app.wait(180);
+  expect(events(app).at(-1)).toBe("start:work");
+  expect(new Set(await collect(app, 4, 130)).size).toBeGreaterThan(1);
+
+  await app.press("id:toggle-surface");
+  await app.wait(150);
+  expect(events(app).at(-1)).toBe("rest");
+  expect(new Set(await collect(app, 4, 150)).size).toBe(1);
+
+  await app.press("id:toggle-surface");
+  await app.wait(180);
+  expect(events(app).at(-1)).toBe("start:work");
+  expect(new Set(await collect(app, 4, 130)).size).toBeGreaterThan(1);
+});
+
+test("surface inactivity clears a pending blink timer too", async () => {
+  const app = await open("../dev/PipMoodStage.tsx", {
+    width: 520,
+    height: 240,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+  });
+
+  await app.press("id:mood-think");
+  await app.wait(300);
+  await app.press("id:toggle-surface");
+  await app.wait(2500);
+  const lids = (await collect(app, 4, 120)).map((line) => line.split(",")[0]);
+  expect(new Set(lids)).toEqual(new Set(["1.000"]));
 });
 
 test("reduced motion never starts mascot motion", async () => {

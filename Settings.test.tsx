@@ -143,15 +143,17 @@ test("Shortcuts lists the app's keys as platform caps", async () => {
 
   await app.press("label:Settings");
   await app.waitFor("id:settings-nav-shortcuts");
+  // Automations is a tab of its own now, not a Settings section.
+  expect(app.count("id:settings-nav-automations")).toBe(0);
   await app.press("id:settings-nav-shortcuts");
   await app.waitFor("text:Complete the highlighted command");
 
   const texts = app.texts();
-  for (const row of ["New session", "Compare agents", "Stop", "Send", "Queue a follow-up", "Slash commands", "Command palette", "Escape"]) {
+  for (const row of ["New session", "Compare agents", "Stop", "Send", "Queue a follow-up", "Slash commands", "Command palette", "Super Agent Panel", "Escape"]) {
     expect(texts).toContain(row);
   }
   // On macOS a `keymap.label` cap renders with ⌘; literal caps stay literal.
-  for (const cap of ["⌘N", "⇧⌘O", "⌘.", "⌘↩", "/", "!", "!!", "⌘K", "⌘,"]) {
+  for (const cap of ["⌘N", "⇧⌘O", "⌘.", "⌘↩", "/", "!", "!!", "⌘K", "⌘,", "⇧⌘I"]) {
     expect(texts).toContain(cap);
   }
 });

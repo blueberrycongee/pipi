@@ -9,8 +9,9 @@ import {
   type MediaItem,
 } from "../lib/media";
 import { extractCreatedPersona, isPersonaCreateTool, type CreatedPersonaCard } from "../lib/persona-card";
+import { automationReceiptKeys, extractAutomationReceipt, isAutomationTool, type AutomationReceipt } from "../lib/automation-receipt";
 import type { IconName } from "../ui/Icon";
-import type { Row, ToolRow } from "./transcript";
+import { rowsMutationHint, type Row, type ToolRow } from "./transcript";
 
 /**
  * How a turn is laid out.
@@ -144,6 +145,14 @@ export interface PersonaCardDisplayRow {
   pip?: PipRowSlot;
 }
 
+/** A created or updated automation: one quiet line, never folded away with the tool call that made it. */
+export interface AutomationReceiptDisplayRow {
+  kind: "automation-receipt";
+  id: string;
+  receipt: AutomationReceipt;
+  pip?: PipRowSlot;
+}
+
 /** A run of directly adjacent delivered answers, folded into one quiet divider. */
 export interface DeliveryGroupRow {
   kind: "delivery-group";
@@ -154,13 +163,14 @@ export interface DeliveryGroupRow {
 export type DisplayTextRow = Extract<Row, { kind: "text" }> & { pip?: PipRowSlot };
 
 export type DisplayRow =
-  | Exclude<Row, ToolRow | { kind: "media" | "text" | "user" | "persona-card" }>
+  | Exclude<Row, ToolRow | { kind: "media" | "text" | "user" | "persona-card" | "automation-receipt" }>
   | DisplayUserRow
   | DisplayTextRow
   | ActivityRow
   | TurnHeaderRow
   | MediaDisplayRow
   | PersonaCardDisplayRow
+  | AutomationReceiptDisplayRow
   | DeliveryGroupRow;
 
 // ── Tool Classification & Copywriting ────────────────────────────────────────
@@ -413,6 +423,56 @@ function compactCommand(cmd: string): string {
   return oneLine.length > 88 ? `${oneLine.slice(0, 85)}…` : oneLine;
 }
 
+/** A run's automation work said as what it did: "Set up automation Deploys", never "Used automations". */
+function describeAutomationCall(row: ToolRow, lang: Lang): ToolPresentation {
+  const active = isToolActive(row.status);
+  const failed = row.status === "error";
+  const args = row.args ?? {};
+  const named = normalizeMcpToolName(row.name);
+  const action = typeof args.action === "string" ? args.action : named.replace(/^trigger_/, "").replace(/s$/, "");
+  const receipt = extractAutomationReceipt(row);
+  const name =
+    receipt?.name ||
+    pickStr(args, "name") ||
+    pickStr(args, "trigger", "id") ||
+    "";
+  const verb =
+    action === "create"
+      ? active
+        ? trFor(lang, "Setting up automation", "正在创建自动化")
+        : failed
+          ? trFor(lang, "Could not set up automation", "创建自动化失败")
+          : trFor(lang, "Set up automation", "已创建自动化")
+      : action === "update"
+        ? active
+          ? trFor(lang, "Updating automation", "正在更新自动化")
+          : failed
+            ? trFor(lang, "Could not update automation", "更新自动化失败")
+            : trFor(lang, "Updated automation", "已更新自动化")
+        : action === "delete"
+          ? active
+            ? trFor(lang, "Removing automation", "正在删除自动化")
+            : failed
+              ? trFor(lang, "Could not remove automation", "删除自动化失败")
+              : trFor(lang, "Removed automation", "已删除自动化")
+          : action === "test"
+            ? active
+              ? trFor(lang, "Testing automation", "正在测试自动化")
+              : failed
+                ? trFor(lang, "Automation test failed", "自动化测试失败")
+                : trFor(lang, "Tested automation", "已测试自动化")
+            : action === "events" || action === "event"
+              ? active
+                ? trFor(lang, "Reading automation events", "正在读取自动化事件")
+                : trFor(lang, "Read automation events", "读取自动化事件")
+              : action === "help"
+                ? trFor(lang, "Reading automation help", "正在读取自动化帮助")
+                : active
+                  ? trFor(lang, "Reading automations", "正在读取自动化")
+                  : trFor(lang, "Read automations", "读取自动化");
+  return { category: "agent", icon: "eye", verb, target: name ? compactCommand(name) : "", meta: "", monoTarget: false };
+}
+
 /** Rich localized description of a single tool call: always includes an explicit action verb + target. */
 export function describeToolCall(row: ToolRow, lang: Lang): ToolPresentation {
   const zh = lang === "zh";
@@ -420,6 +480,8 @@ export function describeToolCall(row: ToolRow, lang: Lang): ToolPresentation {
   const failed = row.status === "error";
   const { category, subkind, icon } = classifyTool(row.name);
   const args = row.args ?? {};
+
+  if (isAutomationTool(row.name)) return describeAutomationCall(row, lang);
 
   switch (category) {
     case "read": {
@@ -969,12 +1031,19 @@ export function describePipActiveStep(step: NonNullable<TurnHeaderRow["activeSte
 
 // ── Projection ───────────────────────────────────────────────────────────────
 
-type TurnRow = Extract<Row, { kind: "thinking" | "text" | "media" | "persona-card" }> | ToolRow;
+type TurnRow = Extract<Row, { kind: "thinking" | "text" | "media" | "persona-card" | "automation-receipt" }> | ToolRow;
 
-const isTurnRow = (row: Row): row is TurnRow => row.kind === "thinking" || row.kind === "tool" || row.kind === "text" || row.kind === "media" || row.kind === "persona-card";
+const isTurnRow = (row: Row): row is TurnRow =>
+  row.kind === "thinking" ||
+  row.kind === "tool" ||
+  row.kind === "text" ||
+  row.kind === "media" ||
+  row.kind === "persona-card" ||
+  row.kind === "automation-receipt";
 
 type MediaSurfaceSource = "direct" | "tool" | "auto";
 type PersonaCardSurfaceSource = "direct" | "tool";
+type AutomationReceiptSurfaceSource = "direct" | "tool";
 
 interface MediaSurfaceCandidate {
   row: MediaDisplayRow;
@@ -986,10 +1055,16 @@ interface PersonaCardSurfaceCandidate {
   source: PersonaCardSurfaceSource;
 }
 
+interface AutomationReceiptSurfaceCandidate {
+  row: AutomationReceiptDisplayRow;
+  source: AutomationReceiptSurfaceSource;
+}
+
 type PersonaTimelineItem =
   | { kind: "text"; row: DisplayTextRow }
   | { kind: "media"; candidate: MediaSurfaceCandidate }
-  | { kind: "persona-card"; candidate: PersonaCardSurfaceCandidate };
+  | { kind: "persona-card"; candidate: PersonaCardSurfaceCandidate }
+  | { kind: "automation-receipt"; candidate: AutomationReceiptSurfaceCandidate };
 
 function activityOf(steps: ProcessStep[]): ActivityRow {
   const tools = steps.filter((step): step is ToolRow => step.kind === "tool");
@@ -1145,6 +1220,7 @@ export function buildDisplayRows(
     const answer: DisplayTextRow[] = [];
     const mediaCandidates: MediaSurfaceCandidate[] = [];
     const personaCardCandidates: PersonaCardSurfaceCandidate[] = [];
+    const automationReceiptCandidates: AutomationReceiptSurfaceCandidate[] = [];
     const personaTimeline: PersonaTimelineItem[] = [];
     const turnTools: ToolRow[] = [];
     const turnSteps: ProcessStep[] = [];
@@ -1187,6 +1263,13 @@ export function buildDisplayRows(
         personaTimeline.push({ kind: "persona-card", candidate });
         continue;
       }
+      if (cur.kind === "automation-receipt") {
+        const receiptRow: AutomationReceiptDisplayRow = { kind: "automation-receipt", id: cur.id, receipt: cur.receipt };
+        const candidate: AutomationReceiptSurfaceCandidate = { row: receiptRow, source: "direct" };
+        automationReceiptCandidates.push(candidate);
+        personaTimeline.push({ kind: "automation-receipt", candidate });
+        continue;
+      }
       if (cur.kind === "tool" || cur.kind === "thinking") {
         steps.push(cur);
         turnSteps.push(cur);
@@ -1200,6 +1283,15 @@ export function buildDisplayRows(
               const candidate: PersonaCardSurfaceCandidate = { row: cardRow, source: "tool" };
               personaCardCandidates.push(candidate);
               personaTimeline.push({ kind: "persona-card", candidate });
+            }
+            // The same receipt the daemon already pushed as a block; a conversation recorded
+            // before receipts existed has only this echo, and gets one all the same.
+            const automationReceipt = extractAutomationReceipt(cur);
+            if (automationReceipt) {
+              const receiptRow: AutomationReceiptDisplayRow = { kind: "automation-receipt", id: `automation:${cur.id}`, receipt: automationReceipt };
+              const candidate: AutomationReceiptSurfaceCandidate = { row: receiptRow, source: "tool" };
+              automationReceiptCandidates.push(candidate);
+              personaTimeline.push({ kind: "automation-receipt", candidate });
             }
             const presented = cachedPresentedMedia(cur, context?.cwd, context?.home);
             if (presented && presented.items.length > 0) {
@@ -1277,6 +1369,25 @@ export function buildDisplayRows(
       surfacedPersonaCards.push({ candidate, row: candidate.row });
       surfacedPersonaCardsByCandidate.set(candidate, candidate.row);
     }
+    const surfacedAutomationReceipts: { candidate: AutomationReceiptSurfaceCandidate; row: AutomationReceiptDisplayRow }[] = [];
+    const surfacedAutomationReceiptsByCandidate = new Map<AutomationReceiptSurfaceCandidate, AutomationReceiptDisplayRow>();
+    const seenReceiptEvents = new Set<string>();
+    const seenDirectChanges = new Set<string>();
+    const prioritizedAutomationReceipts = [
+      ...automationReceiptCandidates.filter((candidate) => candidate.source === "direct"),
+      ...automationReceiptCandidates.filter((candidate) => candidate.source === "tool"),
+    ];
+    for (const candidate of prioritizedAutomationReceipts) {
+      const [eventKey, changeKey] = automationReceiptKeys(candidate.row.receipt);
+      // The side-channel block and the tool echo are the same chip; so is a tool echo of a
+      // change the block already showed. Two real updates keep their own two chips.
+      if (seenReceiptEvents.has(eventKey)) continue;
+      if (candidate.source === "tool" && seenDirectChanges.has(changeKey)) continue;
+      seenReceiptEvents.add(eventKey);
+      if (candidate.source === "direct") seenDirectChanges.add(changeKey);
+      surfacedAutomationReceipts.push({ candidate, row: candidate.row });
+      surfacedAutomationReceiptsByCandidate.set(candidate, candidate.row);
+    }
 
     const answered = answer.length > 0;
     const durationMs = tailClosed ? totalTurnMs : undefined;
@@ -1294,10 +1405,15 @@ export function buildDisplayRows(
       // as an SMS bubble once the block itself is complete — never held back until
       // the whole turn ends.
       const id = `turn:${first.id}`;
-      const visibleTimeline: (DisplayTextRow | MediaDisplayRow | PersonaCardDisplayRow)[] = [];
+      const visibleTimeline: (DisplayTextRow | MediaDisplayRow | PersonaCardDisplayRow | AutomationReceiptDisplayRow)[] = [];
       for (const item of personaTimeline) {
         if (item.kind === "text") visibleTimeline.push(item.row);
-        else if (item.kind === "media") {
+        else if (item.kind === "automation-receipt") {
+          // A receipt is a quiet status line between the bubbles, not a bubble: it takes
+          // neither Pip's avatar gutter nor the turn's tail.
+          const surfaced = surfacedAutomationReceiptsByCandidate.get(item.candidate);
+          if (surfaced) visibleTimeline.push(surfaced);
+        } else if (item.kind === "media") {
           const surfaced = surfacedMediaByCandidate.get(item.candidate);
           if (surfaced) visibleTimeline.push(surfaced);
         } else {
@@ -1335,6 +1451,7 @@ export function buildDisplayRows(
 
       for (const item of visibleTimeline) {
         if (item.kind === "text") out.push({ ...item, streaming: false, final: true, pip: claimSlot() });
+        else if (item.kind === "automation-receipt") out.push(item);
         else out.push({ ...item, pip: claimSlot() });
       }
       // Anchor Pip's bottom-left avatar + bubble tail on the last text/media bubble of this turn.
@@ -1385,7 +1502,14 @@ export function buildDisplayRows(
       out.push(...process);
       if (processOf) for (const row of process) processOf.set(row.id, id);
     }
-    out.push(...answer, ...surfacedMedia.map((entry) => entry.row), ...surfacedPersonaCards.map((entry) => entry.row));
+    // An automation's line heads the answer that reports it: its tool result always lands
+    // before the answer is written, so the answer never moves when it appears.
+    out.push(
+      ...surfacedAutomationReceipts.map((entry) => entry.row),
+      ...answer,
+      ...surfacedMedia.map((entry) => entry.row),
+      ...surfacedPersonaCards.map((entry) => entry.row),
+    );
   }
   if (projection?.skipPostprocess) return out;
   return finishDisplayRows(out, persona, sessionRunning);
@@ -1519,6 +1643,8 @@ interface TailProjectionCache {
   sessionRunning: boolean;
   finalRows: DisplayRow[];
   tailOutputStart: number;
+  foldsToken?: unknown;
+  mutationVersion?: number;
 }
 
 /**
@@ -1540,11 +1666,23 @@ function projectionRowShape(row: Row): string {
   return base;
 }
 
+export interface ProjectionHint {
+  /** Earliest transcript row index mutated since the previously projected frame. */
+  dirtyIndex?: number;
+  /** Opaque fold-state token; the tail fast path may skip re-evaluating every fold while it is unchanged. */
+  foldsToken?: unknown;
+  /** Internal zero-copy pipeline: tail arrays may be rewritten in place because downstream stabilizers understand their change hints. */
+  reuseArrays?: boolean;
+  /** Transcript mutation version used to recognize an unchanged republished row array without scanning it. */
+  version?: number;
+}
+
 export class DisplayProjector {
   #rowIds = new WeakMap<Row, number>();
   #nextRowId = 1;
   #turns = new Map<string, ProjectedTurn>();
   #tailCache: TailProjectionCache | undefined;
+  #processTarget: Map<string, string> | undefined;
 
   #rowKey(row: Row): number {
     let id = this.#rowIds.get(row);
@@ -1569,6 +1707,7 @@ export class DisplayProjector {
     processOf: Map<string, string> | undefined,
     context: { cwd?: string; home?: string; persona?: boolean; lang?: Lang } | undefined,
     contextPart: string,
+    hint: ProjectionHint | undefined,
   ): DisplayRow[] | undefined {
     const cache = this.#tailCache;
     if (!cache || cache.sessionRunning !== sessionRunning || cache.contextPart !== contextPart) return undefined;
@@ -1577,13 +1716,27 @@ export class DisplayProjector {
     if (!tail || tail.kind !== "turn" || cache.tailOutputStart < 0) return undefined;
 
     let firstDiff = rows.length;
-    for (let i = 0; i < rows.length; i++) {
-      if (rows[i] !== cache.rowRefs[i]) {
-        firstDiff = i;
-        break;
+    if (hint?.version !== undefined && cache.mutationVersion === hint.version) {
+      // Version equality is stronger than the array's original dirty range:
+      // once this frame has been projected, that range is already incorporated.
+      // Reusing the immutable publication on a warm switch therefore proves no
+      // row changed and avoids the O(history) reference scan altogether.
+      firstDiff = rows.length;
+    } else if (hint?.dirtyIndex !== undefined) {
+      // A transcript-published dirty index is authoritative for the settled
+      // prefix: validating only the changed tail keeps a streaming frame out of
+      // the O(history) reference scan altogether.
+      if (hint.dirtyIndex < tail.start) return undefined;
+      firstDiff = tail.start;
+    } else {
+      for (let i = 0; i < rows.length; i++) {
+        if (rows[i] !== cache.rowRefs[i]) {
+          firstDiff = i;
+          break;
+        }
       }
+      if (firstDiff < tail.start) return undefined;
     }
-    if (firstDiff < tail.start) return undefined;
     if (firstDiff < rows.length) {
       if (tail.end - tail.start !== rows.length - tail.start) return undefined;
       for (let at = tail.start; at < rows.length; at++) {
@@ -1602,32 +1755,50 @@ export class DisplayProjector {
       defaultOpen: boolean | undefined;
     }
     const states: EvaluatedTurnState[] = [];
-    let hushed = false;
-    for (const unit of cache.units) {
-      if (unit.kind !== "turn") continue;
-      const running = unit.runningInput && !unit.answered && !unit.tailClosed;
-      const working = running && !hushed;
-      const chosen = folds.chosen?.(unit.turnId);
-      const defaultOpen = persona || chosen !== undefined ? undefined : folds.byDefault ? folds.byDefault(unit.turnId, working, unit.hasDetails) : working;
-      const open = persona ? (chosen ?? false) : (chosen ?? defaultOpen ?? working);
-      const keepMounted = unit.hasDetails && !open ? folds.keepMounted?.(unit.turnId) : undefined;
-      const said = persona ? undefined : folds.said?.(unit.turnId);
-      if (
-        unit.hushedIn !== hushed ||
-        unit.chosen !== chosen ||
-        unit.said !== said ||
-        unit.keepMounted !== keepMounted ||
-        unit.defaultOpen !== defaultOpen ||
-        unit.open !== open ||
-        unit.working !== working
-      ) {
-        return undefined;
+    const statelessFolds = !folds.chosen && !folds.said && !folds.byDefault && !folds.keepMounted;
+    const foldTokenSame = hint?.foldsToken !== undefined && Object.is(cache.foldsToken, hint.foldsToken);
+    if (statelessFolds || foldTokenSame) {
+      // Fold callbacks are pure while their token holds (and the benchmark's
+      // empty fold set is pure by construction). The settled prefix's cached
+      // turn states are therefore already the states this frame would compute.
+      states.push({
+        unit: tail,
+        hushedIn: tail.hushedIn,
+        runningInput: tail.runningInput,
+        chosen: tail.chosen,
+        said: tail.said,
+        keepMounted: tail.keepMounted,
+        defaultOpen: tail.defaultOpen,
+      });
+    } else {
+      let hushed = false;
+      for (const unit of cache.units) {
+        if (unit.kind !== "turn") continue;
+        const running = unit.runningInput && !unit.answered && !unit.tailClosed;
+        const working = running && !hushed;
+        const chosen = folds.chosen?.(unit.turnId);
+        const defaultOpen = persona || chosen !== undefined ? undefined : folds.byDefault ? folds.byDefault(unit.turnId, working, unit.hasDetails) : working;
+        const open = persona ? (chosen ?? false) : (chosen ?? defaultOpen ?? working);
+        const keepMounted = unit.hasDetails && !open ? folds.keepMounted?.(unit.turnId) : undefined;
+        const said = persona ? undefined : folds.said?.(unit.turnId);
+        if (
+          unit.hushedIn !== hushed ||
+          unit.chosen !== chosen ||
+          unit.said !== said ||
+          unit.keepMounted !== keepMounted ||
+          unit.defaultOpen !== defaultOpen ||
+          unit.open !== open ||
+          unit.working !== working
+        ) {
+          return undefined;
+        }
+        states.push({ unit, hushedIn: hushed, runningInput: unit.runningInput, chosen, said, keepMounted, defaultOpen });
+        if (!persona) hushed = !unit.answered && (said === undefined ? hushed : !said);
       }
-      states.push({ unit, hushedIn: hushed, runningInput: unit.runningInput, chosen, said, keepMounted, defaultOpen });
-      if (!persona) hushed = !unit.answered && (said === undefined ? hushed : !said);
     }
 
-    if (processOf) {
+    const processCurrent = processOf !== undefined && this.#processTarget === processOf;
+    if (processOf && !processCurrent) {
       for (const unit of cache.units) {
         if (unit.kind !== "turn" || unit === tail) continue;
         for (const [rowId, owner] of unit.processEntries) processOf.set(rowId, owner);
@@ -1635,12 +1806,16 @@ export class DisplayProjector {
     }
 
     if (firstDiff === rows.length) {
-      if (processOf) for (const [rowId, owner] of tail.processEntries) processOf.set(rowId, owner);
+      if (processOf && !processCurrent) for (const [rowId, owner] of tail.processEntries) processOf.set(rowId, owner);
+      if (processOf) this.#processTarget = processOf;
+      // Nothing changed: the reused array must not keep advertising last
+      // frame's rewrite, or every downstream stabilizer rescans its tail.
+      clearDisplayRowsChange(cache.finalRows);
       return cache.finalRows;
     }
 
     const state = states.at(-1);
-    if (!state) return undefined;
+    if (!state || state.unit !== tail) return undefined;
     const localProcessOf = new Map<string, string>();
     const replayFolds: TurnFolds = {
       chosen: () => state.chosen,
@@ -1651,13 +1826,28 @@ export class DisplayProjector {
     const rebuiltTail = buildDisplayRows(rows.slice(tail.start, tail.end), state.runningInput, replayFolds, localProcessOf, context, {
       initialHushed: state.hushedIn,
     });
-    if (processOf) for (const [rowId, owner] of localProcessOf.entries()) processOf.set(rowId, owner);
+    if (processOf) {
+      // The persistent process map keeps its settled prefix. Only the tail's
+      // ownership entries leave and re-enter on a streaming frame.
+      if (processCurrent) for (const [rowId] of tail.processEntries) processOf.delete(rowId);
+      for (const [rowId, owner] of localProcessOf.entries()) processOf.set(rowId, owner);
+      this.#processTarget = processOf;
+    }
 
-    const next = cache.finalRows.slice(0, cache.tailOutputStart).concat(rebuiltTail);
+    let next: DisplayRow[];
+    if (hint?.reuseArrays) {
+      next = cache.finalRows;
+      next.length = cache.tailOutputStart;
+      for (const row of rebuiltTail) next.push(row);
+    } else {
+      next = cache.finalRows.slice(0, cache.tailOutputStart);
+      for (const row of rebuiltTail) next.push(row);
+    }
     // Advance the tail cache with this frame: the next streaming delta compares
     // against these row objects and reuses the same settled prefix again.
     tail.processEntries = Array.from(localProcessOf.entries());
-    this.#tailCache = { ...cache, rowRefs: rows.slice(), finalRows: next };
+    markDisplayRowsChange(next, cache.tailOutputStart, hint?.reuseArrays === true);
+    this.#tailCache = { ...cache, rowRefs: rows, finalRows: next, foldsToken: hint?.foldsToken, mutationVersion: hint?.version };
     return next;
   }
 
@@ -1667,11 +1857,22 @@ export class DisplayProjector {
     folds: TurnFolds = {},
     processOf?: Map<string, string>,
     context?: { cwd?: string; home?: string; persona?: boolean; lang?: Lang },
+    hint?: ProjectionHint,
   ): DisplayRow[] {
     const persona = context?.persona === true;
     const contextPart = contextKey(context);
-    const fast = this.#projectTailHit(rows, sessionRunning, folds, processOf, context, contextPart);
+    const rowHint = rowsMutationHint(rows);
+    const projectionHint: ProjectionHint | undefined = hint || rowHint
+      ? {
+          dirtyIndex: hint?.dirtyIndex ?? rowHint?.dirtyIndex,
+          ...(hint?.foldsToken !== undefined ? { foldsToken: hint.foldsToken } : {}),
+          ...(hint?.reuseArrays === true ? { reuseArrays: true } : {}),
+          ...(hint?.version ?? rowHint?.version) !== undefined ? { version: hint?.version ?? rowHint?.version } : {},
+        }
+      : undefined;
+    const fast = this.#projectTailHit(rows, sessionRunning, folds, processOf, context, contextPart, projectionHint);
     if (fast) return fast;
+    if (processOf) processOf.clear();
 
     const units = projectionUnits(rows);
     let onlyQueuedUsersFrom: boolean[] | undefined;
@@ -1770,13 +1971,17 @@ export class DisplayProjector {
     const tail = cachedUnits.at(-1);
     const tailOutputStart = tail?.kind === "turn" && tail.firstOutputId ? finished.findIndex((row) => row.id === tail.firstOutputId) : -1;
     this.#tailCache = {
-      rowRefs: rows.slice(),
+      rowRefs: rows,
       units: cachedUnits,
       contextPart,
       sessionRunning,
       finalRows: finished,
       tailOutputStart,
+      foldsToken: projectionHint?.foldsToken,
+      mutationVersion: projectionHint?.version,
     };
+    markDisplayRowsChange(finished, 0);
+    this.#processTarget = processOf;
     return finished;
   }
 }
@@ -1848,7 +2053,14 @@ function sameRow(a: DisplayRow, b: DisplayRow): boolean {
     );
   }
   if (a.kind === "text" && b.kind === "text") {
-    return a.text === b.text && a.streaming === b.streaming && a.final === b.final && a.versions === b.versions && samePipSlot(a.pip, b.pip);
+    return (
+      a.text === b.text &&
+      a.streaming === b.streaming &&
+      a.editing === b.editing &&
+      a.final === b.final &&
+      a.versions === b.versions &&
+      samePipSlot(a.pip, b.pip)
+    );
   }
   if (a.kind === "media" && b.kind === "media") {
     return (
@@ -1859,6 +2071,7 @@ function sameRow(a: DisplayRow, b: DisplayRow): boolean {
     );
   }
   if (a.kind === "persona-card" && b.kind === "persona-card") return a.card === b.card && samePipSlot(a.pip, b.pip);
+  if (a.kind === "automation-receipt" && b.kind === "automation-receipt") return a.receipt.eventId === b.receipt.eventId && samePipSlot(a.pip, b.pip);
   if (a.kind === "delivery" && b.kind === "delivery") return sameDelivery(a, b);
   if (a.kind === "event" && b.kind === "event") {
     return a.eventId === b.eventId && a.name === b.name && a.source === b.source && a.summary === b.summary && a.text === b.text && a.test === b.test && sameDeliveryAttachments(a.attachments, b.attachments);
@@ -1901,9 +2114,32 @@ export function displayRowIds(rows: readonly Row[]): string[] {
       ids.push(`act:${row.id}`);
       ids.push(`media:${row.id}`);
       ids.push(`persona:${row.id}`);
+      ids.push(`automation:${row.id}`);
     } else ids.push(`act:${row.id}`);
   }
   return ids;
+}
+
+/** First display-row index a projection array rewrote, carried across the projection pipeline. */
+const displayArrayChangeIndexes = new WeakMap<readonly DisplayRow[], { index: number; reusable: boolean }>();
+
+/** The first row index this display array rewrote, when its producer knew it without a prefix scan. */
+export function displayRowsChangeIndex(rows: readonly DisplayRow[]): number | undefined {
+  return displayArrayChangeIndexes.get(rows)?.index;
+}
+
+/** Whether this array's producer intentionally rewrites it in place under a zero-copy pipeline. */
+export function displayRowsReusable(rows: readonly DisplayRow[]): boolean {
+  return displayArrayChangeIndexes.get(rows)?.reusable === true;
+}
+
+/** Clears a consumed change hint, important for arrays reused across frames. */
+export function clearDisplayRowsChange(rows: readonly DisplayRow[]) {
+  displayArrayChangeIndexes.delete(rows);
+}
+
+function markDisplayRowsChange(rows: readonly DisplayRow[], index: number, reusable = false) {
+  displayArrayChangeIndexes.set(rows, { index, reusable });
 }
 
 /**
@@ -1914,33 +2150,72 @@ export function displayRowIds(rows: readonly Row[]): string[] {
 export function stableDisplayRows(): (next: DisplayRow[]) => DisplayRow[] {
   let last: DisplayRow[] = [];
   let lastInput: DisplayRow[] | undefined;
+  // A zero-copy producer rewrites the array it published last frame, so `last`
+  // no longer holds last frame's rows. Keep the length and the tail ids it had
+  // then, which are what deletion detection and the id index need.
+  let lastLength = 0;
+  let lastTailStart = 0;
+  let lastTailIds: string[] = [];
   let byId = new Map<string, DisplayRow>();
   return (next) => {
     // Projections are immutable value arrays. A same-array hit needs no scan at
     // all; the common streaming frame shares its settled prefix positionally,
     // so expensive structural comparison starts at the first changed row.
-    if (next === lastInput) return last;
-    const rows: DisplayRow[] = new Array(next.length);
+    const inputChange = displayRowsChangeIndex(next);
+    if (next === lastInput && inputChange === undefined) return last;
+    const reusableInput = displayRowsReusable(next);
+    const rows = reusableInput ? (next as DisplayRow[]) : next.slice();
     let at = 0;
-    let changed = next.length !== last.length;
-    const shared = Math.min(next.length, lastInput?.length ?? 0);
-    while (at < shared && next[at] === lastInput![at]) {
-      rows[at] = last[at];
-      at++;
-    }
+    const shared = Math.min(next.length, lastLength);
+    const hintedDiff = inputChange;
+    // Length is compared against the previous frame's own length: a reused
+    // array was already resized in place before it reached us.
+    let changed = next.length !== lastLength;
+    if (hintedDiff !== undefined && hintedDiff <= shared) at = hintedDiff;
+    else if (reusableInput) at = shared;
+    else while (at < shared && next[at] === lastInput![at]) at++;
+    const firstDiff = at;
     for (; at < next.length; at++) {
       const row = next[at];
       const before = byId.get(row.id);
-      rows[at] = before && sameRow(before, row) ? before : row;
-      if (rows[at] !== last[at]) changed = true;
+      const unchanged = before !== undefined && sameRow(before, row);
+      rows[at] = unchanged ? before : row;
+      if (!unchanged || (!reusableInput && rows[at] !== last[at])) changed = true;
     }
     if (!changed) {
       lastInput = next;
+      lastLength = rows.length;
       return last;
     }
+    // Keep the id index incremental too. The first differing display row is in
+    // the streaming tail on hot frames, so only that slice leaves or re-enters;
+    // rebuilding a several-thousand-entry Map here reintroduces the O(N) frame
+    // cost the projector just avoided. A rewrite that starts before the saved
+    // tail overlaps an older prefix we no longer have ids for: rebuild the map
+    // from what is on screen (the one O(N) case, rare and correctness-first).
+    const nextTailIds = new Set<string>();
+    const nextTailIdsInOrder: string[] = [];
+    for (let i = firstDiff; i < rows.length; i++) {
+      nextTailIds.add(rows[i].id);
+      nextTailIdsInOrder.push(rows[i].id);
+    }
+    if (firstDiff < lastTailStart) {
+      byId = new Map<string, DisplayRow>();
+      for (const row of rows) byId.set(row.id, row);
+    } else {
+      const from = Math.max(0, firstDiff - lastTailStart);
+      for (let i = from; i < lastTailIds.length; i++) {
+        const id = lastTailIds[i];
+        if (!nextTailIds.has(id)) byId.delete(id);
+      }
+      for (let i = firstDiff; i < rows.length; i++) byId.set(rows[i].id, rows[i]);
+    }
+    markDisplayRowsChange(rows, firstDiff, reusableInput);
     last = rows;
     lastInput = next;
-    byId = new Map(rows.map((row) => [row.id, row]));
+    lastLength = rows.length;
+    lastTailStart = firstDiff;
+    lastTailIds = nextTailIdsInOrder;
     return rows;
   };
 }

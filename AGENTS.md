@@ -30,8 +30,9 @@ multi-agent orchestration, and settings.
   `agent_end`. Split records on LF only — never on U+2028/U+2029 (valid
   inside JSON strings).
 - Sessions are first-class and daemon-owned: `sidecar/pipi-daemon.mjs`
-  (started detached by `sidecar/daemon-client.mjs` when absent, reached
-  through the `sidecar/daemon-link.mjs` stdio relay) owns every agent
+  (started detached by the one-shot `sidecar/daemon-client.mjs --ensure`
+  when absent, reached directly through its loopback WebSocket control
+  endpoint) owns every agent
   process, mints a token per session, persists a JSONL registry, and
   routes `<pipi-message>` answers back to whichever session asked. The UI
   is just a client: `pi/daemon.ts` multiplexes each attached session into a
@@ -77,19 +78,49 @@ multi-agent orchestration, and settings.
   (`triggerEngine.active()`), but nothing relaunches it after a reboot until
   the app or the `pipi` CLI does, and a webhook's address changes with the
   daemon unless a fixed `webhookPort` is set.
-- In the app the engine is Settings → Automations (`views/Automations.tsx`,
-  state in `store/triggers.ts`, wording and the form in `lib/automation.ts`,
-  the wire types in `pi/triggers.ts`): the kill switch, the fixed webhook
-  port, presets with Watch URL / RSS / API first, each trigger's route,
-  standing (`Watching · checked 2m ago`, `Completed (one-time)`, `Paused`)
-  and baseline, and the recent events a press away from the session they
-  woke. The store keeps no trigger of its own — the daemon pushes the whole
-  snapshot (`onTriggers`). In a chat an event is an `event` row
+- In the app there is no Automations page, tab, sidebar row or shortcut of
+  its own — and never a Settings section (state in `store/triggers.ts`,
+  wording and the form in `lib/automation.ts`, the wire types in
+  `pi/triggers.ts`). Automations belong to whoever they wake, so the ways in
+  are the Super Agent's drawer, the chat's receipt line and a
+  `pipi://automation/<id>` link in a reply. The drawer
+  (`views/PersonaInfoDrawer.tsx`) opens and closes with a press on the
+  floating identity's capsule (`[avatar + name]`, no chevron, no ⚡ beside
+  it), ⌘⇧I, View → Super Agent Panel or the palette; its gear at the top left
+  opens the identity panel (avatar, coat, name, engine, delete — which the
+  capsule itself no longer opens in the main conversation; a split pane's
+  capsule still does). It lists that Super Agent's own automations (each a
+  press into the layer and a `Switch`; right-click is the trigger's menu),
+  says one quiet line when there are none, carries a single "Resume All"
+  line while everything is paused, and its `+` asks the Super Agent in chat
+  or sets one up by hand. It docks 288pt beside the chat from an 820pt
+  primary pane without a split, and otherwise lays over the pane's right
+  side (Escape closes it) — never touching the split. Boot mounts nothing
+  and asks the daemon for nothing more; the store keeps no trigger of its
+  own — the daemon pushes the whole snapshot (`onTriggers`). There is one
+  detail view in the app: `views/AutomationModal.tsx`, a `FloatingLayer`
+  `LazyMount`ed at the top of `Shell` (its scrim covers the sidebar and the
+  strip too), driven by `automationModal` in `store/triggers.ts`
+  (`openAutomationDetail` / `Edit` / `Create`; `openAutomationLink` routes a
+  `pipi://automation/<id>` link from a reply or a delivery there instead of
+  the browser). It reads a trigger whole — standing and owner, Runs, folded
+  Instructions, a webhook's POST URL / Key / Header (masked until the eye,
+  copied whole either way; the key comes only from the control channel's
+  snapshot, never the model), the fixed port inline, a watch's baseline —
+  with Delete, Pause/Resume and Edit at its foot, and edits or creates in
+  place (owner, name, runs, instructions; the rest under Advanced options).
+  The drawer, the chat's receipt line, a `pipi://automation/` link and an
+  event row's "View Automation" all open it. In a chat an event is an
+  `event` row
   (`pipiEvents` in `pi/transcript.ts`, `EventRow` in `views/Rows.tsx`): one
   labelled divider, the payload folded behind it as plain text — never a
   link, image or Markdown made of outside data, never the envelope. In a
   turn an event woke, `<pipi-noop/>` is silence in any session
-  (`#eventWake`), streamed or reloaded.
+  (`#eventWake`), streamed or reloaded. An automation an agent made or
+  changed is an `automation-receipt` row (`AutomationReceiptRow`): one
+  centered, frameless line of text (`Created automation ⚡ <name>`) heading
+  the answer that reports it, the trigger's live name, outside any fold;
+  once deleted it greys and opens nothing.
 - The daemon upgrades at app restart boundaries — an applied update or the
   user's own quit-and-relaunch, the one place cutting a run short is
   sanctioned. A UI connect whose sidecar fingerprint mismatches the daemon's
@@ -332,7 +363,11 @@ multi-agent orchestration, and settings.
   switches, on a manual clock with slow agent starts (`harness.startDelay`);
   `open` and `press` run the clock ~400ms themselves, so delays must exceed that.
   The `multi` scenario resets persisted `collapsedWorkspaces`, so tests that need
-  a folded project collapse it through the row control rather than seeding prefs
+  a folded project collapse it through the row control rather than seeding prefs.
+  It also holds the virtual window's own rules: a list folded shorter than the
+  window comes back to its real top (`sidebarWindowStart` home, no spacer where
+  the rows above the reader were), and a tall window's list sizes itself to
+  cover its screen (`sidebarMetrics`)
 - `nsh test Slash.test.tsx` — the composer's slash menu: what `/` lists on
   each agent, Enter and Tab confirm into the draft (a second Enter sends),
   Escape closes; `nsh test store/slash.test.ts` — what a command puts on
@@ -400,13 +435,28 @@ multi-agent orchestration, and settings.
 - `nsh test Settings.test.tsx` — Settings switches sections and subpages
   without remounting visited panes or flashing `Usage`'s empty state;
   `--target macos` checks pixel stability right after section switches
-- `nsh test Automations.test.tsx` — Settings → Automations on the scripted
+- `nsh test LazyMount.test.tsx` — the overlays built only when first asked for
+  (⌘K, ⌘, and the rest of `LazyMount`'s children): nothing mounted, and no
+  entrance, before the first open; that first open is one mount and one
+  entrance from the hidden pose, a second open is neither, and Reduced Motion
+  arrives settled (`harness.floatingLayers`, the probe `Harness` mirrors)
+- `nsh test Automations.test.tsx` — the Automations surfaces on the scripted
   daemon (`harness.triggers` seeds its triggers and events; nothing watches
-  anything there, a trigger fires when asked): a page watch made from the
-  first preset and read once for its baseline, test fire, its switch, the
-  kill switch, an edit to one-time, the copied `curl`/`pipi emit`, delete,
-  an event opening its session — and the event card in a chat, its payload
-  folded, no markup and no `<pipi-noop/>` shown. The engine itself is
+  anything there, a trigger fires when asked): no tab, sidebar row, ⇧⌘A,
+  palette or `+` menu entry, nothing mounted at boot (layer, drawer), a saved
+  Automations tab dropped; the drawer's quiet empty line and its `+` setting
+  one up by hand in the window-wide layer, landing on its detail, pause, edit
+  in place and delete, the row's switch; a webhook's URL / Key / Header
+  masked, revealed and copied, the port fixed inline, the key rotated; the
+  drawer's rows as the daemon lists them (only its own, completed, failing,
+  Resume All while paused, right-click's curl) — and in a chat the event card
+  (payload folded, no markup, no `<pipi-noop/>`) and the receipt line an
+  agent's automation leaves (live name, opens the layer, greyed once deleted,
+  a `pipi://automation/<id>` link in the reply opening the same layer).
+  `nsh test PersonaHeader.test.tsx` — the Super Agent drawer: the capsule
+  (no ⚡, no chevron) and ⌘⇧I opening and closing it, only that Super Agent's
+  automations with switches, docked vs. laid over a narrow pane, the gear
+  opening the identity panel. The engine itself is
   `node --test sidecar/triggers.test.mjs` (a local HTTP server plays the
   watched page, feed and API) and `sidecar/pipi-daemon.test.mjs`
 - `nsh test SelectScroll.test.tsx --target macos` — a selection dragged to an
@@ -581,7 +631,7 @@ that is taken, set `PORT`.
   `prefs.ts`, `tabs.ts` (the strip: Obsidian-style tab navigation,
   doc⇄chat), `docs.ts` (open Markdown documents, their files kept
   in step with the disk, and the notes listed in 最近), `update.ts` (the app's own update checks and the card's state),
-  `triggers.ts` (the daemon's automations and recent events, as Settings shows them),
+  `triggers.ts` (the daemon's automations and recent events, as the Super Agent drawer and the automation layer show them),
   `editors.ts` (the editors found on this machine and opening a file in one)
 - `views/` — screens; `ui/` — the component kit; `mascot/` — Pip
 - `sidecar/` — Node helpers run as children: `probe-agents.mjs` (PATH

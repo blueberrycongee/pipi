@@ -24,13 +24,17 @@ import externalAgentAsset from "../sidecar/external-agent.mjs?url";
 import externalBridgeHostAsset from "../sidecar/external-bridge-host.mjs?url";
 import launchPiAsset from "../sidecar/launch-pi.mjs?url";
 import listSessionsAsset from "../sidecar/list-sessions.mjs?url";
+import listSessionsCoreAsset from "../sidecar/list-sessions-core.mjs?url";
 import localPathAsset from "../sidecar/local-path.mjs?url";
+import mediaCacheAsset from "../sidecar/media-cache.mjs?url";
 import messageEditsAsset from "../sidecar/message-edits.mjs?url";
+import messageEditsCoreAsset from "../sidecar/message-edits-core.mjs?url";
 import pipiCliAsset from "../sidecar/pipi-cli.mjs?url";
 import pipiDaemonAsset from "../sidecar/pipi-daemon.mjs?url";
 import pipiMcpStdioAsset from "../sidecar/pipi-mcp-stdio.mjs?url";
 import pipiOrchestratorExtensionAsset from "../sidecar/pipi-orchestrator-extension.mjs?url";
 import probeAgentsAsset from "../sidecar/probe-agents.mjs?url";
+import probeAgentsCoreAsset from "../sidecar/probe-agents-core.mjs?url";
 import remoteScopeAsset from "../sidecar/remote-scope.mjs?url";
 import sessionIndexAsset from "../sidecar/session-index.mjs?url";
 import syncLogAsset from "../sidecar/sync-log.mjs?url";
@@ -38,6 +42,7 @@ import triggersAsset from "../sidecar/triggers.mjs?url";
 import usageStatsAsset from "../sidecar/usage-stats.mjs?url";
 import worktreePathAsset from "../sidecar/worktree-path.mjs?url";
 import worktreeAsset from "../sidecar/worktree.mjs?url";
+import worktreeCoreAsset from "../sidecar/worktree-core.mjs?url";
 
 /** Every helper a sidecar tree needs, by file name, as the running bundle's `asset:/` URL. */
 export const SIDECAR_ASSETS: Record<string, string> = {
@@ -53,13 +58,17 @@ export const SIDECAR_ASSETS: Record<string, string> = {
   "external-bridge-host.mjs": externalBridgeHostAsset,
   "launch-pi.mjs": launchPiAsset,
   "list-sessions.mjs": listSessionsAsset,
+  "list-sessions-core.mjs": listSessionsCoreAsset,
   "local-path.mjs": localPathAsset,
+  "media-cache.mjs": mediaCacheAsset,
   "message-edits.mjs": messageEditsAsset,
+  "message-edits-core.mjs": messageEditsCoreAsset,
   "pipi-cli.mjs": pipiCliAsset,
   "pipi-daemon.mjs": pipiDaemonAsset,
   "pipi-mcp-stdio.mjs": pipiMcpStdioAsset,
   "pipi-orchestrator-extension.mjs": pipiOrchestratorExtensionAsset,
   "probe-agents.mjs": probeAgentsAsset,
+  "probe-agents-core.mjs": probeAgentsCoreAsset,
   "remote-scope.mjs": remoteScopeAsset,
   "session-index.mjs": sessionIndexAsset,
   "sync-log.mjs": syncLogAsset,
@@ -67,6 +76,7 @@ export const SIDECAR_ASSETS: Record<string, string> = {
   "usage-stats.mjs": usageStatsAsset,
   "worktree-path.mjs": worktreePathAsset,
   "worktree.mjs": worktreeAsset,
+  "worktree-core.mjs": worktreeCoreAsset,
 };
 
 const SIDECAR_NAMES = Object.keys(SIDECAR_ASSETS);
@@ -243,8 +253,49 @@ export function sidecarMaterialKey(version: string, build: number, files: Sideca
   return hash.digest("hex").slice(0, 16);
 }
 
-async function materializedSidecarValid(dir: string, files: SidecarFile[]): Promise<boolean> {
-  return (await pathExists(joinPath(dir, ".complete"))) && (await hasFiles(dir, files.map((f) => f.name)));
+async function materializedSidecarValid(dir: string, files: Array<Pick<SidecarFile, "name">>, key?: string): Promise<boolean> {
+  const stamp = joinPath(dir, ".complete");
+  if (!(await pathExists(stamp))) return false;
+  if (key !== undefined) {
+    const written = await fs.readFile(stamp, "utf8").catch(() => "");
+    if (written.trim() !== key) return false;
+  }
+  return hasFiles(dir, files.map((f) => f.name));
+}
+
+interface RunningPackageIdentity {
+  version: string;
+  build: number;
+}
+
+async function packagedSidecarFastPath(dataDir: string, pkg: RunningPackageIdentity): Promise<string | undefined> {
+  const root = joinPath(dataDir, "sidecar");
+  try {
+    const index: unknown = JSON.parse(await fs.readFile(joinPath(root, "package-current.json"), "utf8"));
+    const key = (index as Record<string, unknown>)?.[`${pkg.version}:${pkg.build}`];
+    if (typeof key !== "string" || !key) return undefined;
+    const dir = joinPath(root, `ota-${key}`);
+    const names = SIDECAR_NAMES.map((name) => ({ name }));
+    return (await materializedSidecarValid(dir, names, key)) ? dir : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function rememberPackagedSidecar(dataDir: string, pkg: RunningPackageIdentity, key: string) {
+  const root = joinPath(dataDir, "sidecar");
+  const target = joinPath(root, "package-current.json");
+  let index: Record<string, unknown> = {};
+  try {
+    const parsed: unknown = JSON.parse(await fs.readFile(target, "utf8"));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) index = parsed as Record<string, unknown>;
+  } catch {}
+  index[`${pkg.version}:${pkg.build}`] = key;
+  const tmp = `${target}.tmp.${Date.now().toString(36)}`;
+  try {
+    await fs.writeFile(tmp, JSON.stringify(index));
+    await fs.rename(tmp, target);
+  } catch {}
 }
 
 async function removeFlatDir(dir: string) {
@@ -355,10 +406,15 @@ async function packagedSidecarDir(): Promise<string | undefined> {
   if (!pkg) return undefined;
   const dataDir = appDataDir();
   if (!dataDir) return undefined;
+  const fast = await packagedSidecarFastPath(dataDir, pkg);
+  if (fast) return fast;
   const files = await Promise.all(
     SIDECAR_NAMES.map(async (name) => ({ name, bytes: await assetBytes(SIDECAR_ASSETS[name]) })),
   );
-  return materializeSidecarFiles(dataDir, sidecarMaterialKey(pkg.version, pkg.build, files), files);
+  const key = sidecarMaterialKey(pkg.version, pkg.build, files);
+  const dir = await materializeSidecarFiles(dataDir, key, files);
+  await rememberPackagedSidecar(dataDir, pkg, key);
+  return dir;
 }
 
 /**
@@ -415,6 +471,79 @@ export async function daemonHome(dataDir: string): Promise<string> {
   const mine = appDir();
   const dev = Boolean(dir && mine && samePath(dir, joinPath(mine, "sidecar")));
   return joinPath(trimSlashes(dataDir), dev ? "daemon-dev" : "daemon");
+}
+
+
+/** The sidecar files whose bytes form the daemon fingerprint, in `daemon-client.mjs`'s exact order. */
+export const SIDECAR_FINGERPRINT_FILES = [
+  "pipi-daemon.mjs",
+  "daemon-client.mjs",
+  "daemon-link.mjs",
+  "message-edits.mjs",
+  "message-edits-core.mjs",
+  "sync-log.mjs",
+  "remote-scope.mjs",
+  "triggers.mjs",
+  "external-agent.mjs",
+  "external-bridge-host.mjs",
+  "launch-pi.mjs",
+  "pipi-orchestrator-extension.mjs",
+  "pipi-mcp-stdio.mjs",
+  "acp-form.mjs",
+  "agent-usage.mjs",
+  "env-paths.mjs",
+  "editors.mjs",
+  "probe-agents-core.mjs",
+  "cli-install.mjs",
+  "session-index.mjs",
+  "list-sessions-core.mjs",
+  "worktree-core.mjs",
+  "local-path.mjs",
+  "worktree-path.mjs",
+  "worktree.mjs",
+  "media-cache.mjs",
+];
+
+/** The UI-side equivalent of `sidecarFingerprint`: content only, never the materialized directory. */
+export async function uiSidecarFingerprint(): Promise<string | undefined> {
+  const dir = await sidecarDir();
+  if (!dir) return undefined;
+  const hash = crypto.createHash("sha256");
+  for (const name of SIDECAR_FINGERPRINT_FILES) {
+    hash.update(name);
+    hash.update("\0");
+    try {
+      hash.update(new Uint8Array(await fs.readFile(joinPath(dir, name))));
+    } catch {}
+    hash.update("\0");
+  }
+  return hash.digest("hex").slice(0, 16);
+}
+
+export interface DaemonInstance {
+  pid?: number;
+  controlPort?: number;
+  mcpPort?: number;
+  httpPort?: number;
+  token?: string;
+  fingerprint?: string;
+  sidecarDir?: string;
+}
+
+/** The daemon instance file when it carries a control token and ports. */
+export async function readDaemonInstance(home: string): Promise<DaemonInstance | undefined> {
+  try {
+    const parsed: unknown = JSON.parse(await fs.readFile(joinPath(home, "daemon.json"), "utf8"));
+    const data = parsed as DaemonInstance;
+    return data?.controlPort && data?.token ? data : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Runs the one-shot daemon ensure helper; it exits immediately after the daemon is up. */
+export async function ensureDaemonOnce(home: string): Promise<void> {
+  await runHelper("daemon-client.mjs", ["--ensure", "--home", home]);
 }
 
 const isWindows = process.platform === "windows";

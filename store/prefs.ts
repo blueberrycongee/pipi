@@ -129,6 +129,8 @@ interface Prefs {
   sidebarOpen: boolean;
   /** The sidebar's width in points, kept between launches. */
   sidebarWidth: number;
+  /** The Super Agent drawer's width in points, kept between launches. */
+  personaDrawerWidth: number;
   /** Automatic retry, once the user chose: Pi reports no current value, so the app re-applies the choice at start. */
   autoRetry?: boolean;
   /** Default coding agent harness id (`"pi"`, `"claude"`, `"codex"`, `"opencode"`, `"cursor"`, or custom ACP id). */
@@ -197,6 +199,10 @@ const KEY = "pipi.prefs.v1";
 export const SIDEBAR_MIN_WIDTH = 236;
 export const SIDEBAR_MAX_WIDTH = 480;
 export const SIDEBAR_DEFAULT_WIDTH = 264;
+/** The Super Agent drawer's own width floor, resting width and ceiling, in points. */
+export const PERSONA_DRAWER_MIN_WIDTH = 240;
+export const PERSONA_DRAWER_DEFAULT_WIDTH = 288;
+export const PERSONA_DRAWER_MAX_WIDTH = 480;
 const DEFAULTS: Prefs = {
   workspaces: [],
   collapsedWorkspaces: [],
@@ -214,6 +220,7 @@ const DEFAULTS: Prefs = {
   onboardingCompleted: false,
   sidebarOpen: true,
   sidebarWidth: SIDEBAR_DEFAULT_WIDTH,
+  personaDrawerWidth: PERSONA_DRAWER_DEFAULT_WIDTH,
   defaultAgentId: "pi",
   runtimeMode: "full-access",
   worktreeIsolationDefault: true,
@@ -243,6 +250,19 @@ const DEFAULTS: Prefs = {
 const MAX_WORKSPACES = 20;
 
 const clampSidebarWidth = (width: number) => Math.round(Math.min(SIDEBAR_MAX_WIDTH, Math.max(SIDEBAR_MIN_WIDTH, width)));
+
+/**
+ * Clamps the drawer's width. Given the primary pane's width, the ceiling also
+ * comes down so the drawer can never squeeze the conversation past 55% of the
+ * pane (`Math.floor(primaryWidth * 0.55)`, never below the drawer's own floor).
+ */
+export function clampPersonaDrawerWidth(width: number, primaryWidth?: number) {
+  const ceiling =
+    primaryWidth === undefined
+      ? PERSONA_DRAWER_MAX_WIDTH
+      : Math.min(PERSONA_DRAWER_MAX_WIDTH, Math.max(PERSONA_DRAWER_MIN_WIDTH, Math.floor(primaryWidth * 0.55)));
+  return Math.round(Math.min(ceiling, Math.max(PERSONA_DRAWER_MIN_WIDTH, width)));
+}
 
 function normalizeArchivedSessions(raw: unknown): Record<string, ArchivedSessionMeta> {
   if (Array.isArray(raw)) {
@@ -342,6 +362,7 @@ function normalizeOpenTabs(raw: unknown): StoredOpenTab[] {
   for (const item of raw) {
     if (!item || typeof item !== "object") continue;
     const t = item as Partial<StoredOpenTab>;
+    // A kind no longer on the strip (the retired Automations tab) is dropped.
     if (t.kind !== "chat" && t.kind !== "doc") continue;
     if (typeof t.ref !== "string") continue;
     if (t.kind === "doc" && !t.ref) continue;
@@ -479,6 +500,10 @@ export async function loadPrefs() {
           ? (parsed.autoArchiveDays as AutoArchiveDays)
           : 0,
         sidebarWidth: typeof parsed.sidebarWidth === "number" ? clampSidebarWidth(parsed.sidebarWidth) : SIDEBAR_DEFAULT_WIDTH,
+        personaDrawerWidth:
+          typeof parsed.personaDrawerWidth === "number" && Number.isFinite(parsed.personaDrawerWidth)
+            ? clampPersonaDrawerWidth(parsed.personaDrawerWidth)
+            : PERSONA_DRAWER_DEFAULT_WIDTH,
         sendMode: SEND_MODES.includes(parsed.sendMode as SendMode) ? (parsed.sendMode as SendMode) : "steer",
         wallpaper: normalizedWallpaper,
         // Stored choices the feature gate does not currently offer stay stored —
@@ -627,6 +652,7 @@ export const language = computed(() => prefs().language);
 export const onboardingCompleted = computed(() => prefs().onboardingCompleted);
 export const sidebarOpen = computed(() => prefs().sidebarOpen);
 export const sidebarWidth = computed(() => prefs().sidebarWidth);
+export const personaDrawerWidth = computed(() => prefs().personaDrawerWidth);
 export const autoRetryChoice = computed(() => prefs().autoRetry);
 export const preferredAgentId = computed(() => prefs().defaultAgentId);
 export const preferredRuntimeMode = computed(() => prefs().runtimeMode);
@@ -735,6 +761,13 @@ export function setSidebarOpen(open: boolean) {
 
 export function setSidebarWidth(width: number) {
   change({ sidebarWidth: clampSidebarWidth(width) });
+}
+
+/** Remembers the Super Agent drawer's width; identical writes are no-ops. */
+export function setPersonaDrawerWidth(width: number) {
+  const next = clampPersonaDrawerWidth(width);
+  if (prefs().personaDrawerWidth === next) return;
+  change({ personaDrawerWidth: next });
 }
 
 export function rememberAutoRetry(enabled: boolean) {

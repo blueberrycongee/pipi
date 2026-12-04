@@ -1,6 +1,17 @@
 import { expect, open, test } from "nsh/test";
+import type { App } from "nsh/test";
 import wallpaperPicture from "./assets/brand/dmg-background@2x.png";
 import personaAvatarFixture from "./dev/persona-avatar-fixture.png";
+
+/** The identity panel (avatar, coat, name, engine, delete): the capsule opens the drawer, the drawer's gear opens the panel. */
+async function openIdentity(app: App) {
+  if (!app.shows("id:persona-info-drawer")) {
+    await app.waitFor("id:persona-header-capsule");
+    await app.press("id:persona-header-capsule");
+    await app.waitUntil(() => app.shows("id:persona-info-drawer"));
+  }
+  await app.press("id:persona-drawer-settings");
+}
 
 // Multiple personal agents: sidebar creation, persona boundaries, the centered
 // chat identity, rename propagation, custom avatar surfaces, and per-persona
@@ -52,8 +63,7 @@ function pickedWeight(app: any, selector: string): boolean {
 
 async function openRuns(app: any) {
   if (app.count(`id:${RUN_PANEL}`)) return;
-  await app.waitFor("id:persona-header-capsule");
-  await app.press("id:persona-header-capsule");
+  await openIdentity(app);
   await app.waitFor(`id:${RUN_PANEL}`);
 }
 
@@ -239,7 +249,7 @@ test("the unified persona panel renames and puts a custom avatar on every person
   await app.waitUntil(() => app.count("id:persona-header >> text:Nova") > 0);
 
   // Rename inside the unified panel; sidebar and tab follow the daemon title.
-  await app.press("id:persona-header-capsule");
+  await openIdentity(app);
   await app.waitFor("id:persona-panel");
   await app.clear("id:persona-name-input");
   await app.type("id:persona-name-input", "Nebula");
@@ -252,7 +262,7 @@ test("the unified persona panel renames and puts a custom avatar on every person
   await app.waitUntil(() => app.count("id:persona-panel") === 0);
 
   // Escape closes the panel; an empty draft is never submitted as a name.
-  await app.press("id:persona-header-capsule");
+  await openIdentity(app);
   await app.waitFor("id:persona-name-input");
   await app.clear("id:persona-name-input");
   await app.keyboard.press("escape");
@@ -261,11 +271,12 @@ test("the unified persona panel renames and puts a custom avatar on every person
   expect(app.count("id:sidebar-persona-nova >> text:Nebula")).toBe(1);
 
   // Clicking outside is a focus loss: the panel closes and a valid draft commits.
-  await app.press("id:persona-header-capsule");
+  await openIdentity(app);
   await app.waitFor("id:persona-name-input");
   await app.clear("id:persona-name-input");
   await app.type("id:persona-name-input", "Nova Prime");
-  await app.drag("text:What can you help me with?", { x: 1, y: 0 });
+  // The panel is the window's layer now: the press outside it is the layer's scrim.
+  await app.press("id:persona-settings-modal-scrim", { position: { x: 8, y: 8 } });
   await app.waitUntil(() => app.count("id:persona-panel") === 0);
   expect(app.count("id:persona-header >> text:Nova Prime")).toBe(1);
   expect(app.count("id:sidebar-persona-nova >> text:Nova Prime")).toBe(1);
@@ -273,7 +284,7 @@ test("the unified persona panel renames and puts a custom avatar on every person
   // Choosing an image uses the native picker answer and exposes image-backed avatars
   // in the centered header and the pinned sidebar row (the mascot itself has no such label).
   expect(app.count("label:Super Agent avatar")).toBe(0);
-  await app.press("id:persona-header-capsule");
+  await openIdentity(app);
   await app.waitFor("id:persona-avatar-picker");
   await app.press("id:persona-avatar-choose-image");
   await app.waitUntil(() => app.count("label:Super Agent avatar") >= 2, { timeout: 5000 });
@@ -296,7 +307,7 @@ test("the unified persona panel renames and puts a custom avatar on every person
 
   // A coat can be chosen in the same panel without disturbing the custom photograph;
   // the panel stays open so the choice reads immediately in the preview grid.
-  await app.press("id:persona-header-capsule");
+  await openIdentity(app);
   await app.waitFor("id:persona-avatar-picker");
   expect(app.count("id:persona-coat-shiba")).toBe(1);
   await app.press("id:persona-coat-shiba");
@@ -532,7 +543,7 @@ test("delete is protected on the default persona and removes a confirmed custom 
   // The built-in Pip is never deletable, while the lightweight file actions remain.
   await app.press("id:sidebar-pip");
   await openPersonaConversation(app);
-  await app.press("id:persona-header-capsule");
+  await openIdentity(app);
   await app.waitFor("id:persona-panel");
   expect(app.layout("id:persona-panel")?.width).toBe(620);
   expect(app.layout("id:persona-engine-panel-host")?.width).toBe(300);
@@ -545,9 +556,9 @@ test("delete is protected on the default persona and removes a confirmed custom 
   expect(app.count("id:persona-open-memory-md")).toBe(1);
   expect(app.count("id:persona-new-conversation")).toBe(1);
   expect(app.count("id:persona-delete-button")).toBe(0);
-  await app.press("id:persona-header-capsule");
+  await app.press("id:persona-settings-modal-scrim", { position: { x: 8, y: 8 } });
   await app.waitUntil(() => app.count("id:persona-panel") === 0);
-  await app.press("id:persona-header-capsule");
+  await openIdentity(app);
   await app.waitFor("id:persona-panel");
   await app.keyboard.press("escape");
   await app.waitUntil(() => app.count("id:persona-panel") === 0);
@@ -563,7 +574,7 @@ test("delete is protected on the default persona and removes a confirmed custom 
   expect(app.count("id:sidebar-persona-nova")).toBe(1);
 
   app.onDialog(() => "Delete");
-  await app.press("id:persona-header-capsule");
+  await openIdentity(app);
   await app.waitFor("id:persona-delete-button");
   await app.press("id:persona-delete-button");
   await app.waitUntil(() => app.dialogs().length === 1);

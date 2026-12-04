@@ -88,7 +88,30 @@ export interface CreatedPersonaContent {
   createdAt: number;
 }
 
-export type ProtocolMediaBlock = ImageContent | AudioContent | MediaResourceContent | PresentedMediaContent | CreatedPersonaContent;
+/**
+ * A created or updated automation, pushed by pipi's daemon side-channel for the
+ * `automations` tool (and read back from a tool result's `details`). Never
+ * carries a webhook secret: the person copies that from the app itself.
+ */
+export interface AutomationReceiptContent {
+  type: "automation_receipt";
+  eventId: string;
+  action: "created" | "updated";
+  triggerId: string;
+  name: string;
+  sourceType: string;
+  enabled?: boolean;
+  personaId?: string;
+  createdAt?: number;
+}
+
+export type ProtocolMediaBlock =
+  | ImageContent
+  | AudioContent
+  | MediaResourceContent
+  | PresentedMediaContent
+  | CreatedPersonaContent
+  | AutomationReceiptContent;
 
 export type ToolResultBlock = TextContent | ImageContent | AudioContent | MediaResourceContent;
 
@@ -253,6 +276,16 @@ export interface PiTreeEntry extends Record<string, unknown> {
   timestamp?: string | number;
 }
 
+export interface HistoryWatermark {
+  file: string;
+  size: number;
+  mtimeMs: number;
+  messageCount: number;
+  editCount: number;
+  editsSize?: number;
+  editsMtimeMs?: number;
+}
+
 export interface SessionState {
   model?: Model;
   thinkingLevel: ThinkingLevel;
@@ -268,6 +301,7 @@ export interface SessionState {
   pendingMessageCount: number;
   /** Engine-reported model-adjacent session selectors (ACP `model_config`, e.g. speed). */
   modelConfigs?: SessionModelConfig[];
+  historyWatermark?: HistoryWatermark;
 }
 
 export interface SessionStats {
@@ -319,8 +353,8 @@ export interface Commands {
   clear_queue: { args: {}; data: { steering: string[]; followUp: string[] } };
   new_session: { args: { parentSession?: string }; data: { cancelled: boolean } };
   get_state: { args: {}; data: SessionState };
-  get_messages: { args: {}; data: { messages: AgentMessage[] } };
-  get_entries: { args: {}; data: { entries: PiTreeEntry[]; leafId: string | null } };
+  get_messages: { args: { tailMessages?: number }; data: { messages: AgentMessage[]; truncatedHead?: boolean; historyWatermark?: HistoryWatermark } };
+  get_entries: { args: { tailMessages?: number }; data: { entries: PiTreeEntry[]; leafId: string | null; truncatedHead?: boolean; historyWatermark?: HistoryWatermark } };
   set_model: { args: { provider: string; modelId: string }; data: Model };
   get_available_models: { args: {}; data: { models: Model[] } };
   set_thinking_level: { args: { level: ThinkingLevel }; data: undefined };

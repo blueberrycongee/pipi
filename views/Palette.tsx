@@ -30,6 +30,7 @@ import {
   gitWorkspaceInfo,
   isCurrentSessionArchived,
   isPaletteOpen,
+  isPersonaSession,
   openWorkspace,
   projectCwdOf,
   randomWallpaper,
@@ -57,12 +58,14 @@ import { backend } from "../store/backend";
 import { openOnboarding } from "../store/onboarding";
 import { docTabTitle, notes, revealDocsFolder } from "../store/docs";
 import { recentWorkspaces } from "../store/prefs";
+import { personaDrawerOpen } from "../store/triggers";
 import { newDocTab, openDaemonSessionTab, openDocTab, openNewSessionTab, openSessionTab, pickDocTab, saveDocAs } from "../store/tabs";
 import { Icon, type IconName } from "../ui/Icon";
 import { FloatingLayer } from "../ui/motion";
 import { runtimeModeIcon, runtimeModeText, thinkingText, tr, tf } from "../lib/i18n";
 import { PRESS } from "../ui/styles";
 import { uiHeight, uiIconSize, uiType } from "../ui/typography";
+import { togglePersonaDrawerHere } from "./PersonaInfoDrawer";
 
 interface Action extends CommandItem {
   icon: IconName;
@@ -175,6 +178,20 @@ export function Palette() {
           ]
         : []),
       { id: "restart", label: tf("Restart {name}", "重启 {name}", {"name": activeAgent().name}), group: workspaceGroup, keywords: ["restart", "pi", "agent"], icon: "refresh", run: () => void restartPi() },
+      ...(isPersonaSession() && currentView().name === "chat"
+        ? [
+            {
+              id: "persona-drawer",
+              label: tr("Super Agent Panel", "Super Agent 面板"),
+              group: agentsGroup,
+              keywords: ["super agent", "panel", "drawer", "automations", "persona", "面板", "自动化", "智能体"],
+              shortcut: "mod+shift+i",
+              icon: "bolt" as const,
+              checked: personaDrawerOpen(),
+              run: togglePersonaDrawerHere,
+            },
+          ]
+        : []),
       ...(DYNAMIC_WALLPAPER_ENABLED
         ? WALLPAPER_PRESETS.map(
             (preset): Action => ({

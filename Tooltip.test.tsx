@@ -1,7 +1,16 @@
 import { expect, open, test } from "nsh/test";
-import { tooltipsSuppressed } from "./ui/Tip";
+import { TIP_MOTION_CLASS, tipTransformOrigin, tooltipsSuppressed } from "./ui/Tip";
 import { boardDrag } from "./views/persona-board";
 import { pointerResting, rowDrag } from "./views/sidebar-drag";
+
+test("tooltip motion is scoped to opacity and transform with a directional origin", () => {
+  expect(TIP_MOTION_CLASS).toContain("transition-[opacity,transform]");
+  expect(TIP_MOTION_CLASS).not.toContain("transition-all");
+  expect(tipTransformOrigin("top")).toBe("center bottom");
+  expect(tipTransformOrigin("bottom")).toBe("center top");
+  expect(tipTransformOrigin("left")).toBe("right center");
+  expect(tipTransformOrigin("right")).toBe("left center");
+});
 
 test("sidebar, board, and resting-pointer interactions suppress tooltips globally", () => {
   expect(tooltipsSuppressed()).toBe(false);

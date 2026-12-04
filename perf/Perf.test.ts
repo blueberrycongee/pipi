@@ -2,11 +2,12 @@ import { expect, test } from "nsh/test";
 import { clearPacers } from "../lib/stream-pacer";
 import { clearVeils } from "../lib/veil";
 import type { AgentMessage } from "../pi/protocol";
-import { parseSessionSnapshot } from "../pi/session-file";
+import { parseSessionSnapshot, parseSessionSnapshotTailFirst } from "../pi/session-file";
 import { Transcript, type Row } from "../pi/transcript";
 import { buildDisplayRows, DisplayProjector, stableDisplayRows, type DisplayRow } from "../pi/turns";
 import { clearProseState, proseExpansion, proseRows } from "../views/Prose";
 
+const benchmarkFoldsToken = { benchmark: "folds-static" };
 const now = () => (performance as { now: () => number }).now();
 const fmt = (n: number) => Math.round(n * 100) / 100;
 const median = (xs: number[]) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)] ?? 0;
@@ -77,13 +78,13 @@ function piJsonl(messages: AgentMessage[]): string {
   return `${lines.join("\n")}\n`;
 }
 
-interface ExpandTiming { build: number; stable: number; prose: number }
+interface ExpandTiming { build: number; stable: number; prose: number; buildTimes?: number[]; stableTimes?: number[]; proseTimes?: number[] }
 
-function expandForChat(rows: readonly Row[], running: boolean, stable: (next: DisplayRow[]) => DisplayRow[], timing?: ExpandTiming, projector?: DisplayProjector, expandProse?: (rows: readonly DisplayRow[]) => unknown[]) {
-  const processOf = new Map<string, string>();
+function expandForChat(rows: readonly Row[], running: boolean, stable: (next: DisplayRow[]) => DisplayRow[], timing?: ExpandTiming, projector?: DisplayProjector, expandProse?: (rows: readonly DisplayRow[]) => unknown[], persistentProcessOf?: Map<string, string>) {
+  const processOf = persistentProcessOf ?? new Map<string, string>();
   let at = now();
   const context = { cwd: "/perf/project", home: "/Users/pip", persona: false, lang: "en" as const };
-  const projected = projector ? projector.project(rows, running, {}, processOf, context) : buildDisplayRows(rows, running, {}, processOf, context);
+  const projected = projector ? projector.project(rows, running, {}, processOf, context, { reuseArrays: true, foldsToken: benchmarkFoldsToken }) : buildDisplayRows(rows, running, {}, processOf, context);
   const built = now() - at;
   at = now();
   const stabilized = stable(projected);
@@ -101,6 +102,9 @@ function expandForChat(rows: readonly Row[], running: boolean, stable: (next: Di
     timing.build += built;
     timing.stable += stabilizedMs;
     timing.prose += proseMs;
+    timing.buildTimes?.push(built);
+    timing.stableTimes?.push(stabilizedMs);
+    timing.proseTimes?.push(proseMs);
   }
   return out;
 }
@@ -122,6 +126,46 @@ function measureLoad(raw: string, warmBefore?: Transcript) {
   return { parse: t1 - t0, transcript: t2 - t1, adopt: t3 - t2, projection: t4 - t3, projectionBuild: expandTiming.build, projectionStable: expandTiming.stable, projectionProse: expandTiming.prose, total: t4 - t0, rows: fresh.rows().length, chatRows: rendered.length };
 }
 
+function measureTailLoad(raw: string) {
+  clearProseState();
+  const t0 = now();
+  const snap = parseSessionSnapshotTailFirst(raw, { minTurns: 12 })!;
+  const t1 = now();
+  const fresh = new Transcript();
+  fresh.load(snap.messages, false);
+  fresh.earlierAvailable = snap.truncatedHead === true;
+  const t2 = now();
+  const stable = stableDisplayRows();
+  const expandTiming = { build: 0, stable: 0, prose: 0 };
+  const rendered = expandForChat(fresh.rows(), false, stable, expandTiming);
+  const t3 = now();
+  return { parse: t1 - t0, transcript: t2 - t1, projection: t3 - t2, total: t3 - t0, rows: fresh.rows().length, chatRows: rendered.length, truncated: snap.truncatedHead === true };
+}
+
+/**
+ * Watermark-hit warm switch: the transcript and its projection caches are the
+ * ones already resident. Republishing the same transcript version must cost a
+ * tail validation, not a parse/load or an O(history) projection scan.
+ */
+function measureWarmHit(messages: AgentMessage[]) {
+  clearPacers();
+  clearVeils();
+  const transcript = new Transcript();
+  transcript.load(messages, false);
+  const stable = stableDisplayRows();
+  const projector = new DisplayProjector();
+  const warmProcessOf = new Map<string, string>();
+  const expandProse = proseExpansion() as (rows: readonly DisplayRow[]) => unknown[];
+  expandForChat(transcript.snapshotRows(), false, stable, undefined, projector, expandProse, warmProcessOf);
+  const times: number[] = [];
+  for (let i = 0; i < 20; i++) {
+    const at = now();
+    expandForChat(transcript.rows(), false, stable, undefined, projector, expandProse, warmProcessOf);
+    times.push(now() - at);
+  }
+  return stats(times);
+}
+
 async function measureStream(messages: AgentMessage[]) {
   clearPacers();
   clearVeils();
@@ -129,30 +173,53 @@ async function measureStream(messages: AgentMessage[]) {
   transcript.load(messages, false);
   const stable = stableDisplayRows();
   const projector = new DisplayProjector();
+  const streamProcessOf = new Map<string, string>();
   const expandProse = proseExpansion() as (rows: readonly DisplayRow[]) => unknown[];
-  expandForChat(transcript.rows(), false, stable, undefined, projector, expandProse);
+  expandForChat(transcript.snapshotRows(), false, stable, undefined, projector, expandProse, streamProcessOf);
 
   const update = (assistantMessageEvent: object) => transcript.apply({ type: "message_update", assistantMessageEvent } as never);
   transcript.apply({ type: "message_start", message: { role: "user", content: "stream benchmark", timestamp: 1_700_000_500_000 } as AgentMessage });
   transcript.apply({ type: "message_start", message: { role: "assistant", content: [], stopReason: "pending", timestamp: 1_700_000_500_100 } as unknown as AgentMessage });
   update({ type: "text_start", contentIndex: 0 });
+  update({ type: "text_delta", contentIndex: 0, delta: "seed " });
+  // Land the first-token frame before measuring steady-state text deltas. That
+  // empty-to-nonempty projection transition is benchmarked separately in
+  // measureFirstToken; scaling here measures rows already visible.
+  expandForChat(transcript.snapshotRows(), true, stable, undefined, projector, expandProse, streamProcessOf);
 
   const applyTimes: number[] = [];
   const frameTimes: number[] = [];
-  const expandTiming = { build: 0, stable: 0, prose: 0 };
+  const expandTiming = { build: 0, stable: 0, prose: 0, buildTimes: [] as number[], stableTimes: [] as number[], proseTimes: [] as number[] };
   let streamed = "";
+  let rendered: unknown[] = [];
   for (let i = 0; i < 300; i++) {
     const delta = `${i % 10 === 9 ? "\n\n" : "word" + (i % 7) + " "}`;
     streamed += delta;
     let at = now();
     update({ type: "text_delta", contentIndex: 0, delta });
+    const rows = transcript.snapshotRows();
     applyTimes.push(now() - at);
     at = now();
-    expandForChat(transcript.rows(), true, stable, expandTiming, projector, expandProse);
+    rendered = expandForChat(rows, true, stable, expandTiming, projector, expandProse, streamProcessOf);
     frameTimes.push(now() - at);
     if (i % 24 === 23) await new Promise((resolve) => setTimeout(resolve, 0));
   }
-  return { rows: transcript.rows().length, apply: stats(applyTimes), frame: stats(frameTimes), expand: { build: fmt(expandTiming.build), stable: fmt(expandTiming.stable), prose: fmt(expandTiming.prose) }, totalFrameMs: fmt(frameTimes.reduce((a, b) => a + b, 0)), over8: frameTimes.filter((x) => x > 8).length, over16: frameTimes.filter((x) => x > 16).length, chars: streamed.length };
+  // Structural sharing must preserve exactly the same flat rows a full
+  // expansion would materialize; the performance win is invalid otherwise.
+  const fullProcessOf = new Map<string, string>();
+  const fullDisplay = buildDisplayRows(transcript.snapshotRows(), true, {}, fullProcessOf, { cwd: "/perf/project", home: "/Users/pip", persona: false, lang: "en" as const });
+  const expected: unknown[] = [];
+  for (const row of fullDisplay) {
+    if (row.kind === "text") expected.push(...proseRows(row));
+    else expected.push(row);
+  }
+  const keyOf = (row: unknown) => {
+    const value = row as { kind?: string; id?: string; rowId?: string };
+    return `${value?.kind ?? "?"}:${value?.id ?? "?"}:${value?.rowId ?? ""}`;
+  };
+  expect(Array.isArray(rendered)).toBe(true);
+  expect(rendered.map(keyOf)).toEqual(expected.map(keyOf));
+  return { rows: transcript.rows().length, apply: stats(applyTimes), frame: stats(frameTimes), expand: { build: fmt(expandTiming.build), stable: fmt(expandTiming.stable), prose: fmt(expandTiming.prose), buildMedian: fmt(median(expandTiming.buildTimes)), stableMedian: fmt(median(expandTiming.stableTimes)), proseMedian: fmt(median(expandTiming.proseTimes)) }, totalFrameMs: fmt(frameTimes.reduce((a, b) => a + b, 0)), over8: frameTimes.filter((x) => x > 8).length, over16: frameTimes.filter((x) => x > 16).length, chars: streamed.length };
 }
 
 /**
@@ -168,7 +235,8 @@ function measureFirstToken(messages: AgentMessage[]) {
   transcript.load(messages, false);
   const stable = stableDisplayRows();
   const projector = new DisplayProjector();
-  expandForChat(transcript.rows(), false, stable, undefined, projector);
+  const firstTokenProcessOf = new Map<string, string>();
+  expandForChat(transcript.snapshotRows(), false, stable, undefined, projector, undefined, firstTokenProcessOf);
 
   const times: number[] = [];
   let shown = 0;
@@ -180,13 +248,13 @@ function measureFirstToken(messages: AgentMessage[]) {
     transcript.apply({ type: "message_end", message: user });
     transcript.apply({ type: "message_start", message: { role: "assistant", content: [], stopReason: "pending", timestamp: at + 100 } as unknown as AgentMessage });
     // The frame before: the sent bubble and the working turn, already on screen.
-    expandForChat(transcript.rows(), true, stable, undefined, projector);
+    expandForChat(transcript.snapshotRows(), true, stable, undefined, projector, undefined, firstTokenProcessOf);
 
     const first = `First${turn} words `;
     const began = now();
     transcript.apply({ type: "message_update", assistantMessageEvent: { type: "text_start", contentIndex: 0 } } as never);
     transcript.apply({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: first } } as never);
-    const rendered = expandForChat(transcript.rows(), true, stable, undefined, projector);
+    const rendered = expandForChat(transcript.snapshotRows(), true, stable, undefined, projector, undefined, firstTokenProcessOf);
     times.push(now() - began);
     const last = rendered.at(-1) as { kind?: string; block?: unknown } | undefined;
     if (last?.kind === "prose" && JSON.stringify(last.block).includes(`First${turn}`)) shown++;
@@ -195,7 +263,7 @@ function measureFirstToken(messages: AgentMessage[]) {
     transcript.apply({ type: "message_update", assistantMessageEvent: { type: "text_end", contentIndex: 0, content: first } } as never);
     transcript.apply({ type: "message_end", message: done });
     transcript.apply({ type: "agent_end", messages: [] } as never);
-    expandForChat(transcript.rows(), false, stable, undefined, projector);
+    expandForChat(transcript.snapshotRows(), false, stable, undefined, projector, undefined, firstTokenProcessOf);
   }
   return { times, shown };
 }
@@ -209,10 +277,22 @@ test("end-to-end performance benchmark: large history and streaming", async () =
   seed.load(parseSessionSnapshot(raw)!.messages, false);
   const warm = Array.from({ length: 5 }, () => measureLoad(raw, seed));
   const warmRepeat = warm.slice(1);
+  const tailCold1500 = [] as ReturnType<typeof measureTailLoad>[];
+  const tailCold6000 = [] as ReturnType<typeof measureTailLoad>[];
+  const raw6000 = piJsonl(heavyHistory(1200));
+  for (let i = 0; i < 5; i++) {
+    tailCold1500.push(measureTailLoad(raw));
+    tailCold6000.push(measureTailLoad(raw6000));
+  }
+  const warmHit = measureWarmHit(messages);
   const streamRuns = [] as Awaited<ReturnType<typeof measureStream>>[];
   for (let i = 0; i < 3; i++) streamRuns.push(await measureStream(messages));
   const firstToken = measureFirstToken(messages);
-  const scaledStream = await measureStream(heavyHistory(600));
+  const scaledMessages = heavyHistory(600);
+  const scaledRuns = [] as Awaited<ReturnType<typeof measureStream>>[];
+  for (let i = 0; i < 3; i++) scaledRuns.push(await measureStream(scaledMessages));
+  const scaledStream = scaledRuns[0];
+  const stream6000 = await measureStream(heavyHistory(1200));
   const result = {
     records: messages.length,
     jsonlBytes: raw.length,
@@ -239,13 +319,28 @@ test("end-to-end performance benchmark: large history and streaming", async () =
       projectionProse: stats(warmRepeat.map((x) => x.projectionProse)),
       total: stats(warmRepeat.map((x) => x.total)),
     },
+    tailFirstCold: {
+      records1500: { parse: stats(tailCold1500.map((x) => x.parse)), transcript: stats(tailCold1500.map((x) => x.transcript)), projection: stats(tailCold1500.map((x) => x.projection)), total: stats(tailCold1500.map((x) => x.total)), rows: tailCold1500[0].rows, chatRows: tailCold1500[0].chatRows, truncated: tailCold1500[0].truncated },
+      records6000: { parse: stats(tailCold6000.map((x) => x.parse)), transcript: stats(tailCold6000.map((x) => x.transcript)), projection: stats(tailCold6000.map((x) => x.projection)), total: stats(tailCold6000.map((x) => x.total)), rows: tailCold6000[0].rows, chatRows: tailCold6000[0].chatRows, truncated: tailCold6000[0].truncated },
+    },
+    watermarkWarmHit: warmHit,
     streamScaling: {
       records: scaledStream.rows >= 3000 ? 3000 : scaledStream.rows,
       rows: scaledStream.rows,
       frameMedian: scaledStream.frame.median,
       frameP95: scaledStream.frame.p95,
-      growthVs1500Rows: fmt(scaledStream.frame.median / Math.max(0.01, streamRuns[0].frame.median)),
+      growthVs1500Rows: fmt(median(scaledRuns.map((x) => x.frame.median)) / Math.max(0.01, median(streamRuns.map((x) => x.frame.median)))),
+      runMedians: scaledRuns.map((x) => x.frame.median),
+      baselineRunMedians: streamRuns.map((x) => x.frame.median),
       expand: scaledStream.expand,
+    },
+    stream6000: {
+      records: 6000,
+      rows: stream6000.rows,
+      frame: stream6000.frame,
+      over8: stream6000.over8,
+      over16: stream6000.over16,
+      expand: stream6000.expand,
     },
     stream: {
       records: messages.length,
@@ -258,12 +353,22 @@ test("end-to-end performance benchmark: large history and streaming", async () =
       detail: streamRuns[0],
     },
   };
+  console.log(`PERF ${JSON.stringify(result)}`);
   expect(cold[0].rows).toBe(1800);
   expect(cold[0].chatRows).toBe(2100);
   expect(streamRuns[0].chars).toBe(1680);
   expect(scaledStream.rows).toBeGreaterThanOrEqual(3000);
   expect(scaledStream.chars).toBe(1680);
-  expect(scaledStream.frame.median / Math.max(0.01, streamRuns[0].frame.median)).toBeLessThan(1.95);
+  expect(tailCold1500[0].truncated).toBe(true);
+  expect(tailCold6000[0].truncated).toBe(true);
+  // Workstream B hard red lines. These are intentionally exact: a regression
+  // must fail here rather than be absorbed by a loose comparative budget.
+  expect(stats(tailCold1500.map((x) => x.total)).median).toBeLessThanOrEqual(12);
+  expect(stats(tailCold6000.map((x) => x.total)).median).toBeLessThanOrEqual(15);
+  expect(warmHit.median).toBeLessThanOrEqual(5);
+  expect(median(scaledRuns.map((x) => x.frame.median)) / Math.max(0.01, median(streamRuns.map((x) => x.frame.median)))).toBeLessThan(1.2);
+  expect(stream6000.rows).toBeGreaterThanOrEqual(6000);
+  expect(stream6000.frame.median).toBeLessThanOrEqual(0.8);
+  expect(stream6000.over8).toBe(0);
   expect(firstToken.shown).toBe(20);
-  console.log(`PERF ${JSON.stringify(result)}`);
 });

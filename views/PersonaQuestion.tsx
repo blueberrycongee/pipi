@@ -1,4 +1,5 @@
 import { cleanup, createAnimatedValue, effect, reduceMotion, untracked, View } from "nsh";
+import { CHAT_STAGE } from "../lib/layout";
 import type { ExtensionUiAnswer, ExtensionUiForm } from "../pi/protocol";
 import { EASING } from "../ui/motion";
 import { PipAvatarBadge, type PipPresenceScope } from "./PipPresence";
@@ -54,7 +55,7 @@ export function PersonaQuestionBubble(props: {
   const entrance = { opacity, transform: [{ translateY }, { scale }] };
 
   return (
-    <View testID="persona-question-row" class="w-full max-w-180 select-none self-center pb-[1.5px] pt-3.5">
+    <View testID="persona-question-row" class={`${CHAT_STAGE} select-none pb-[1.5px] pt-3.5`}>
       <View class="flex-row items-end gap-3">
         <View class="w-7 shrink-0 pb-0.5" style={entrance}>
           <PipAvatarBadge presence={props.presence} rowId={() => props.request.id} testID="persona-question-avatar" />
@@ -62,7 +63,7 @@ export function PersonaQuestionBubble(props: {
         <View class="min-w-0 flex-1 items-start">
           <View
             testID="persona-question-bubble"
-            class="w-full max-w-[500px] rounded-[20px] corner-squircle border border-border/80 bg-card px-4 py-3.5 shadow-raised"
+            class="w-full max-w-[540px] rounded-[20px] corner-squircle border border-border/80 bg-card px-4 py-3.5 shadow-raised"
             style={entrance}
           >
             <QuestionForm request={props.request} onAnswer={props.onAnswer} shortcuts={props.shortcuts ?? true} persona />

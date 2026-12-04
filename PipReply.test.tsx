@@ -653,7 +653,7 @@ test("focus keeps rich markdown and wrap-boundary incoming bubbles on the same b
     const before = app.layout(selector)!;
     expect(before).toBeTruthy();
     if (boundaryCanary) {
-      expect(before.width).toBe(503);
+      expect(before.width).toBe(540);
       expect(before.height).toBe(176);
     }
 
@@ -747,6 +747,25 @@ test("the focus replica tracks the conversation when it scrolls", async () => {
   await app.keyboard.press("escape");
   await app.waitUntil(() => !app.shows("id:pip-reply-focus-layer"));
   expect(app.count("id:pip-sms-bubble")).toBe(veiledCount + 1);
+});
+
+test("reopening the message menu during its exit keeps it alive and actionable", async () => {
+  const app = await launch();
+  await openPipWithReply(app);
+
+  await app.rightClick("id:pip-sms-bubble");
+  await app.waitFor("id:pip-message-menu");
+  await app.keyboard.press("escape");
+  await app.wait(40);
+  await app.rightClick("id:pip-sms-bubble");
+  await app.waitFor("id:pip-message-menu");
+
+  expect(app.count("id:pip-message-menu")).toBe(1);
+  await app.press("id:pip-menu-reply");
+  await app.waitFor("id:pip-reply-focus-layer");
+  expect(app.shows("id:pip-reply-focus-layer")).toBe(true);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:pip-reply-focus-layer"));
 });
 
 test("reduced motion focuses and restores instantly with the same continuity state", async () => {

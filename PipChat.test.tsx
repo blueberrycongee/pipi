@@ -4,6 +4,20 @@ import type { App } from "nsh/test";
 import wideImagePicture from "./dev/media-fixture-wide.png";
 import wideVideoUrl from "./dev/media-fixture-wide.mp4";
 
+/** The identity panel (avatar, coat, name, engine, delete): the capsule opens the drawer, the drawer's gear opens the panel. */
+async function openIdentity(app: App) {
+  if (!app.shows("id:persona-info-drawer")) {
+    await app.waitFor("id:persona-header-capsule");
+    await app.press("id:persona-header-capsule");
+    await app.waitUntil(() => app.shows("id:persona-info-drawer"));
+  }
+  // Toasts land at the window's top-right, over the docked drawer's own top bar:
+  // dismiss one an engine switch left behind before pressing the gear under it.
+  while (app.count("label:Dismiss") > 0) await app.press("label:Dismiss >> nth=0").catch(() => undefined);
+  await app.waitUntil(() => app.count("id:toast-scale") === 0, { timeout: 1500 }).catch(() => undefined);
+  await app.press("id:persona-drawer-settings");
+}
+
 // Pip (Personal Agent, persona: true) non-streaming IM interaction + avatar click-open live status:
 //
 //   nsh test PipChat.test.tsx
@@ -56,8 +70,7 @@ function pickedWeight(app: App, selector: string): boolean {
 
 async function openRuns(app: App) {
   if (app.count(`id:${RUN_PANEL}`)) return;
-  await app.waitFor("id:persona-header-capsule");
-  await app.press("id:persona-header-capsule");
+  await openIdentity(app);
   await app.waitFor(`id:${RUN_PANEL}`);
 }
 
@@ -602,6 +615,33 @@ test("a live edited badge appears inline without moving the bubble or the next r
   const targetTextBottom = targetAfterEdit.y + targetAfterEdit.height;
   expect(edited.y - targetTextBottom).toBeGreaterThanOrEqual(8);
   expect(edited.y - targetTextBottom).toBeLessThanOrEqual(10.5);
+});
+
+test("message_edit shimmers over the original bubble, then reveals the replacement without residual animation", async () => {
+  const history = [
+    { role: "user", content: "keep this answer current", timestamp: 1 },
+    { role: "assistant", content: [{ type: "text", text: "Original" }], provider: "test", model: "test", timestamp: 2, stopReason: "stop", editKey: "live-edit" },
+  ];
+  const app = await launch({ "harness.scenario": "history", "harness.history": JSON.stringify(history) });
+  await app.press("id:sidebar-pip");
+  await app.waitFor("text:Original");
+  await app.wait(200);
+
+  const prompt = '<pipi-message from="s_child" title="Child" agent="Pi" status="idle">\nedit-target=live-edit|Original|Updated\n</pipi-message>';
+  await app.paste("label:Message", { text: prompt });
+  await app.submit("label:Message");
+
+  await app.waitFor("id:pip-message-editing-shimmer", { timeout: 10_000 });
+  expect(textVisible(app, "Original")).toBe(true);
+  expect(textVisible(app, "Updated")).toBe(false);
+
+  await app.waitFor("text:Updated", { timeout: 10_000 });
+  await app.waitUntil(() => app.count("id:pip-message-editing-shimmer") === 0, { timeout: 3000 });
+  expect(textVisible(app, "Updated")).toBe(true);
+  await app.wait(620);
+  expect(app.count("id:pip-message-edit-reveal-shimmer")).toBe(0);
+  await app.waitFor("id:pip-message-edited");
+  expect(app.layout("id:pip-message-edited")?.height).toBe(14);
 });
 
 test("edited Pip messages expand older versions inline above the latest bubble without moving Edited", async () => {

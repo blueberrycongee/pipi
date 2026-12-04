@@ -1,10 +1,10 @@
-import { Clipboard, cleanup, computed, createAnimatedValue, effect, keymap, openUrl, platform, reduceMotion, Scroll, signal, Text, untracked, View } from "nsh";
-import type { ContextMenuEvent, JSX, MouseEvent, PressEvent } from "nsh";
+import { Clipboard, cleanup, computed, createAnimatedValue, effect, keymap, List, openUrl, platform, reduceMotion, signal, Text, untracked, View } from "nsh";
+import type { ContextMenuEvent, JSX, MouseEvent, PressEvent, ScrollRef } from "nsh";
 import { AlertDialog, Button as BaseButton, Collapsible } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 import { SHEET_INSET, TITLE_BAR_HEIGHT, titleBarArea } from "../lib/layout";
 import { basename } from "../lib/format";
-import { tr, tf } from "../lib/i18n";
+import { tp, tr, tf } from "../lib/i18n";
 import { Pip } from "../mascot/Pip";
 import type { DaemonSession } from "../pi/daemon";
 import type { SessionSummary } from "../pi/sessions";
@@ -65,6 +65,7 @@ import {
   unarchiveSession,
   wallpaper,
   workspaceSessions,
+  markBoot,
 } from "../store/app";
 import { chooseDocsFolder, type NoteSummary, notes, revealDoc, revealDocsFolder } from "../store/docs";
 import { revealLabel } from "../store/editors";
@@ -99,6 +100,7 @@ import {
   setSessionRankOverrides,
   setSidebarOpen,
   setWorkspaceCollapsed,
+  sidebarOpen,
   toggleGroupCollapsed,
   toggleWorkspaceCollapsed,
 } from "../store/prefs";
@@ -112,6 +114,7 @@ import { PersonaRunningAvatar } from "./PersonaAvatar";
 import { PipRow } from "./PipRow";
 import {
   armMouseDrag,
+  cancelSidebarDrag,
   clearRowDragPress,
   configureSidebarDrag,
   disarmMouseDrag,
@@ -397,7 +400,6 @@ function writeOrder(list: string, moved: string, ordered: string[]) {
   }
 }
 
-configureSidebarDrag({ orderedIds, writeOrder });
 
 /**
  * Where each session stands in 最近: its last activity as of the first time
@@ -653,6 +655,564 @@ const docsExpanded = signal(false);
 const shownDocs = computed<NoteSummary[]>(() => (docsExpanded() ? allDocs() : allDocs().slice(0, DOCS_LIMIT)), {
   equals: sameItems,
 });
+
+
+/** Test/perf probe for the flat sidebar's data, its moving window and native-cell footprint. */
+export const sidebarMetrics = {
+  flatRows: 0,
+  listRows: 0,
+  mountedCells: 0,
+  createdCells: 0,
+  viewableRows: 0,
+  firstRowsAt: 0,
+  firstCellAt: 0,
+  /** Where the window starts in the flat stream, and how many real rows it holds. */
+  windowStart: 0,
+  windowRows: 0,
+  /** The list's own viewport height as it last laid out, and the spacers' heights. */
+  viewport: 0,
+  topSpacer: 0,
+  bottomSpacer: 0,
+};
+
+type SidebarFlatRow = {
+  id: string;
+  kind:
+    | "group"
+    | "project"
+    | "chat-workspace"
+    | "draft"
+    | "session"
+    | "daemon"
+    | "doc"
+    | "workspaces-more"
+    | "workspace-sessions-more"
+    | "recents-more"
+    | "docs-more"
+    | "spacer";
+  topPad: number;
+  scope?: "sidebar-workspaces" | "sidebar-recents" | "sidebar-docs" | "sidebar-archived";
+  group?: GroupId;
+  cwd?: string;
+  first?: boolean;
+  indent?: boolean;
+  nested?: boolean;
+  session?: SessionSummary;
+  child?: DaemonSession;
+  note?: NoteSummary;
+  dragList?: string;
+  dragId?: string;
+  spacerHeight?: number;
+};
+
+const sidebarRowHeight = (kind: SidebarFlatRow["kind"]) => {
+  if (kind === "group") return uiRowHeight(24);
+  if (kind === "workspaces-more" || kind === "workspace-sessions-more") return uiRowHeight(26);
+  return uiRowHeight(28);
+};
+
+/** Every root row with its nested children as one unit: a batch never splits a family. */
+function folderUnits(cwd: string): FolderItem[][] {
+  const out: FolderItem[][] = [];
+  const listed = new Set(sessionsOf(cwd).map((s) => s.path));
+  const daemonRoots: DaemonSession[] = [];
+  const daemonIndex = daemonSidebarIndex();
+  for (const ds of daemonSessionsForProject(cwd)) {
+    if (ds.persona || !daemonIndex.rootIds.has(ds.id) || (ds.file && listed.has(ds.file))) continue;
+    if (isSessionArchived(ds.file)) continue;
+    if (!daemonRootEarnsRow(ds)) continue;
+    if (isDraftSession() && ds.id === openDaemonId()) continue;
+    daemonRoots.push(ds);
+  }
+  daemonRoots.sort((a, b) => b.lastActive - a.lastActive || b.createdAt - a.createdAt || a.id.localeCompare(b.id));
+  for (const ds of daemonRoots) {
+    out.push([{ id: `child:${ds.id}`, child: ds }, ...indexedChildSessionsOfDaemon(ds.id).map((child) => ({ id: `child:${child.id}`, child }))]);
+  }
+  for (const session of sortedFolderSessions(cwd)) {
+    out.push([{ id: `session:${session.path}`, session }, ...indexedChildSessionsOf(session.path).map((child) => ({ id: `child:${child.id}`, child }))]);
+  }
+  return out;
+}
+
+function projectHasDraft(cwd: string, allProjects: readonly string[]): boolean {
+  return (
+    cwd === activeProjectPath() &&
+    listSteady() &&
+    isDraftSession() &&
+    (isChatFolder(cwd) || sessionsOf(cwd).length > 0 || allProjects.length > 1 || childSessionsOfOpen().length > 0)
+  );
+}
+
+function pushFlatRow(rows: SidebarFlatRow[], row: Omit<SidebarFlatRow, "id"> & { id: string }) {
+  rows.push(row);
+}
+
+function pushWorkspaceContent(rows: SidebarFlatRow[], cwd: string, chat: boolean, allProjects: readonly string[]) {
+  if (isWorkspaceCollapsed(cwd)) return;
+  const scope = "sidebar-workspaces" as const;
+  if (projectHasDraft(cwd, allProjects)) {
+    pushFlatRow(rows, { id: `draft:${cwd}`, kind: "draft", topPad: 0, scope, cwd, indent: true });
+    for (const child of childSessionsOfOpen()) {
+      pushFlatRow(rows, { id: `draft-child:${cwd}:${child.id}`, kind: "daemon", topPad: 0, scope, child });
+    }
+  }
+  const units = folderUnits(cwd);
+  const shown = units.slice(0, workspaceBatchCount(cwd) * WORKSPACE_SESSION_BATCH).flat();
+  for (const item of shown) {
+    if (item.child) {
+      pushFlatRow(rows, { id: `workspace-child:${cwd}:${item.child.id}`, kind: "daemon", topPad: 0, scope, child: item.child });
+    } else if (item.session) {
+      pushFlatRow(rows, {
+        id: `workspace-session:${cwd}:${item.session.path}`,
+        kind: "session",
+        topPad: 0,
+        scope,
+        session: item.session,
+        cwd,
+        indent: true,
+        dragList: `ws:${cwd}`,
+        dragId: item.session.path,
+      });
+    }
+  }
+  if (units.length - workspaceBatchCount(cwd) * WORKSPACE_SESSION_BATCH > 0) {
+    pushFlatRow(rows, { id: `workspace-sessions-more:${cwd}`, kind: "workspace-sessions-more", topPad: 0, scope, cwd });
+  }
+}
+
+let prevFlatRows: SidebarFlatRow[] = [];
+const sameFlatRow = (a: SidebarFlatRow, b: SidebarFlatRow) =>
+  a.id === b.id &&
+  a.kind === b.kind &&
+  a.topPad === b.topPad &&
+  a.scope === b.scope &&
+  a.group === b.group &&
+  a.cwd === b.cwd &&
+  a.first === b.first &&
+  a.indent === b.indent &&
+  a.nested === b.nested &&
+  a.session === b.session &&
+  a.child === b.child &&
+  a.note === b.note &&
+  a.dragList === b.dragList &&
+  a.dragId === b.dragId &&
+  a.spacerHeight === b.spacerHeight;
+
+/** The sidebar as one addressable stream. Rows keep stable identities across data pushes so the native list can recycle only their surfaces. */
+const sidebarFlatRows = computed<SidebarFlatRow[]>(
+  () => {
+    const rows: SidebarFlatRow[] = [];
+    const previous = new Map(prevFlatRows.map((row) => [row.id, row]));
+    const add = (row: Omit<SidebarFlatRow, "id"> & { id: string }) => {
+      const old = previous.get(row.id);
+      rows.push(old && sameFlatRow(old, row) ? old : row);
+    };
+    const allProjects = projects();
+    const shown = shownProjects();
+    const workspaceCount = allProjects.length + 1;
+    add({ id: "group:workspaces", kind: "group", topPad: 4, group: "workspaces" });
+    if (!isGroupCollapsed("workspaces") && workspaceCount > 0) {
+      let firstContent = true;
+      for (const [index, cwd] of shown.entries()) {
+        add({
+          id: `project:${cwd}`,
+          kind: "project",
+          topPad: firstContent ? 6 : 4,
+          scope: "sidebar-workspaces",
+          cwd,
+          first: index === 0,
+          dragList: "workspaces",
+          dragId: cwd,
+        });
+        firstContent = false;
+        const before = rows.length;
+        const content: SidebarFlatRow[] = [];
+        pushWorkspaceContent(content, cwd, false, allProjects);
+        for (const row of content) add(row);
+        void before;
+      }
+      if (allProjects.length > collapsedLimit()) {
+        add({ id: "workspaces-more", kind: "workspaces-more", topPad: firstContent ? 6 : 0, scope: "sidebar-workspaces" });
+        firstContent = false;
+      }
+      add({
+        id: `chat-workspace:${chatFolder()}`,
+        kind: "chat-workspace",
+        topPad: firstContent ? 6 : 4,
+        scope: "sidebar-workspaces",
+        first: shown.length === 0,
+      });
+      const content: SidebarFlatRow[] = [];
+      pushWorkspaceContent(content, chatFolder(), true, allProjects);
+      for (const row of content) add(row);
+    }
+
+    const recentCount = allRecents().length + (hasRecentDraft() ? 1 + childSessionsOfOpen().length : 0);
+    if (recentCount > 0) {
+      add({ id: "group:recents", kind: "group", topPad: 24, group: "recents" });
+      if (!isGroupCollapsed("recents")) {
+        let firstContent = true;
+        const pad = () => {
+          const out = firstContent ? 6 : 0;
+          firstContent = false;
+          return out;
+        };
+        if (hasRecentDraft()) {
+          add({ id: "draft:recents", kind: "draft", topPad: pad(), scope: "sidebar-recents", cwd: activeProjectPath() });
+          for (const child of childSessionsOfOpen()) {
+            add({ id: `recent-draft-child:${child.id}`, kind: "daemon", topPad: 0, scope: "sidebar-recents", child });
+          }
+        }
+        for (const item of recents()) {
+          if (item.child) {
+            const nested = item.id.startsWith("recent-child:");
+            add({
+              id: `recent-item:${item.id}`,
+              kind: "daemon",
+              topPad: pad(),
+              scope: "sidebar-recents",
+              child: item.child,
+              nested,
+              dragList: nested ? undefined : "recents",
+              dragId: nested ? undefined : `daemon:${item.child.id}`,
+            });
+          } else if (item.session) {
+            add({
+              id: `recent-item:${item.id}`,
+              kind: "session",
+              topPad: pad(),
+              scope: "sidebar-recents",
+              session: item.session,
+              cwd: item.cwd,
+              dragList: "recents",
+              dragId: item.session.path,
+            });
+          }
+        }
+        if (allRecents().length > RECENT_LIMIT) add({ id: "recents-more", kind: "recents-more", topPad: pad(), scope: "sidebar-recents" });
+      }
+    }
+
+    add({ id: "group:docs", kind: "group", topPad: 24, group: "docs" });
+    if (!isGroupCollapsed("docs") && notes().length > 0) {
+      let firstContent = true;
+      for (const note of shownDocs()) {
+        add({
+          id: `doc:${note.path}`,
+          kind: "doc",
+          topPad: firstContent ? 6 : 0,
+          scope: "sidebar-docs",
+          note,
+          dragList: "docs",
+          dragId: note.path,
+        });
+        firstContent = false;
+      }
+      if (allDocs().length > DOCS_LIMIT) add({ id: "docs-more", kind: "docs-more", topPad: firstContent ? 6 : 0, scope: "sidebar-docs" });
+    }
+
+    if (archivedSessionItems().length > 0) {
+      add({ id: "group:archived", kind: "group", topPad: 24, group: "archived" });
+      if (!isGroupCollapsed("archived")) {
+        archivedSessionItems().forEach((item, index) => {
+          add({
+            id: `archived:${item.id}`,
+            kind: "session",
+            topPad: index === 0 ? 6 : 0,
+            scope: "sidebar-archived",
+            session: item.session,
+            cwd: item.cwd,
+          });
+        });
+      }
+    }
+
+    prevFlatRows = rows;
+    return rows;
+  },
+  { equals: sameItems },
+);
+
+/** A flat row's frame in the content: `outerTop`/`outerHeight` include the row's own `topPad`. */
+type SidebarFlatPlacement = { row: SidebarFlatRow; top: number; height: number; outerTop: number; outerHeight: number };
+
+/** Content-coordinate layout of the flat stream. These are the same coordinates a mounted native row would measure to after subtracting the viewport and adding scroll. */
+const sidebarFlatLayout = computed<SidebarFlatPlacement[]>(
+  () => {
+    let y = 0;
+    return sidebarFlatRows().map((row) => {
+      const height = sidebarRowHeight(row.kind);
+      const outerTop = y;
+      const outerHeight = row.topPad + height;
+      const placed = { row, top: y + row.topPad, height, outerTop, outerHeight };
+      y += outerHeight;
+      return placed;
+    });
+  },
+  { equals: sameItems },
+);
+
+function sidebarFlatFramesForList(list: string) {
+  return sidebarFlatLayout()
+    .filter(({ row }) => row.dragList === list && row.dragId !== undefined)
+    .map(({ row, top, height }) => ({ id: row.dragId!, top, height }));
+}
+
+
+/**
+ * Rows materialized in the native list at once. nsh recycles inside its own
+ * overscan, but that overscan is several viewports; the sidebar's rows are
+ * fixed-height and exactly positioned, so the app hands it a much smaller
+ * moving window. Two spacer cells preserve the full content geometry while
+ * `sidebarWindowRows` real rows (plus at most those two spacers) own native
+ * cells.
+ *
+ * The window is as tall as the list is: the shortest row the sidebar has is a
+ * group heading, so a count that fills the viewport in those fills it in any
+ * mix of rows, and `SIDEBAR_WINDOW_OVERSCAN` rows above and below wait for a
+ * fast wheel. The floor keeps a standard window's cell budget (`Perf`'s 40
+ * mounted cells at 720–900pt) and covers the first frame, before the list has
+ * reported its own height; the cap keeps even a 6K window's list finite.
+ */
+const SIDEBAR_WINDOW_MIN_ROWS = 34;
+const SIDEBAR_WINDOW_MAX_ROWS = 140;
+const SIDEBAR_WINDOW_OVERSCAN = 3;
+/** The list's own viewport height, as it last laid itself out. */
+const sidebarViewportHeight = signal(0);
+
+const sidebarWindowRows = computed(() => {
+  const height = sidebarViewportHeight();
+  if (height <= 0) return SIDEBAR_WINDOW_MIN_ROWS;
+  const needed = Math.ceil(height / sidebarRowHeight("group")) + SIDEBAR_WINDOW_OVERSCAN * 2;
+  return Math.max(SIDEBAR_WINDOW_MIN_ROWS, Math.min(SIDEBAR_WINDOW_MAX_ROWS, needed));
+});
+
+/** Where the moving window starts, as an index into `sidebarFlatRows`. */
+const sidebarWindowStart = signal(0);
+
+const sidebarListRows = computed<SidebarFlatRow[]>(() => {
+  const rows = sidebarFlatRows();
+  const layout = sidebarFlatLayout();
+  const windowRows = sidebarWindowRows();
+  if (rows.length <= windowRows) return rows;
+  const maxStart = Math.max(0, rows.length - windowRows);
+  let start = Math.max(0, Math.min(sidebarWindowStart(), maxStart));
+  let end = Math.min(rows.length, start + windowRows);
+  const activeDrag = rowDrag();
+  if (activeDrag) {
+    const draggedIndex = rows.findIndex((row) => row.dragList === activeDrag.list && row.dragId === activeDrag.id);
+    if (draggedIndex >= 0) {
+      // Edge scrolling may carry the pointer several windows away before the
+      // drop commits the row's new index. Until then the lifted component is
+      // still keyed at its old index; keep that index inside the contiguous
+      // slice even when the drag temporarily widens it.
+      start = Math.min(start, draggedIndex);
+      end = Math.max(end, draggedIndex + 1);
+    }
+  }
+  const out: SidebarFlatRow[] = [];
+  const topHeight = layout[start]?.outerTop ?? 0;
+  if (topHeight > 0) out.push({ id: "spacer:top", kind: "spacer", topPad: 0, spacerHeight: topHeight });
+  out.push(...rows.slice(start, end));
+  const totalHeight = layout.length ? layout[layout.length - 1].outerTop + layout[layout.length - 1].outerHeight : 0;
+  const shownBottom = end > 0 ? layout[end - 1].outerTop + layout[end - 1].outerHeight : 0;
+  const bottomHeight = Math.max(0, totalHeight - shownBottom);
+  if (bottomHeight > 0) out.push({ id: "spacer:bottom", kind: "spacer", topPad: 0, spacerHeight: bottomHeight });
+  return out;
+});
+
+/** The last content offset the list reported: the place a window is built for. */
+let sidebarScrollOffset = 0;
+
+/**
+ * Where the window must start to cover `offsetY`: the first row still on
+ * screen and `SIDEBAR_WINDOW_OVERSCAN` above it. Past the end — a rebound, or
+ * content that shrank under the reader — the last row is what they see, never
+ * the top of the list (a `-1` there used to snap to 0 and flash the foot
+ * white). A list that fits the window keeps no start at all: nothing is parked
+ * above it, so nothing can come back as a spacer taller than the view.
+ */
+function sidebarWindowStartFor(layout: readonly SidebarFlatPlacement[], offsetY: number): number {
+  const maxStart = Math.max(0, layout.length - sidebarWindowRows());
+  if (maxStart === 0) return 0;
+  const first = layout.findIndex(({ outerTop, outerHeight }) => outerTop + outerHeight > offsetY);
+  const firstVisible = first >= 0 ? first : layout.length - 1;
+  return Math.max(0, Math.min(maxStart, firstVisible - SIDEBAR_WINDOW_OVERSCAN));
+}
+
+/** The furthest the list can scroll, by the height it last laid itself out at. */
+function sidebarFarthestOffset(layout: readonly SidebarFlatPlacement[]): number {
+  const viewport = untracked(sidebarViewportHeight);
+  const last = layout[layout.length - 1];
+  if (viewport <= 0 || !last) return Number.POSITIVE_INFINITY;
+  return Math.max(0, last.outerTop + last.outerHeight - viewport);
+}
+
+function setSidebarWindow(start: number) {
+  if (start !== untracked(sidebarWindowStart)) sidebarWindowStart.set(start);
+}
+
+function updateSidebarWindow(offsetY: number) {
+  sidebarScrollOffset = offsetY;
+  setSidebarWindow(sidebarWindowStartFor(sidebarFlatLayout(), offsetY));
+}
+
+configureSidebarDrag({ orderedIds, writeOrder, framesForList: sidebarFlatFramesForList });
+
+function docsGroupMenuItems(e: ContextMenuEvent) {
+  return Menu.popup(
+    [
+      { label: tr("New Document", "新建文档"), shortcut: "mod+shift+n", onSelect: () => void newDocTab() },
+      { label: tr("Open Markdown File…", "打开 Markdown 文件…"), onSelect: () => void pickDocTab() },
+      { type: "separator" },
+      {
+        label: platform.os === "macos" ? tr("Show Folder in Finder", "在访达中显示文件夹") : tr("Open Documents Folder", "打开文档文件夹"),
+        onSelect: () => void revealDocsFolder(),
+      },
+      { label: tr("Change Documents Folder…", "更改文档文件夹…"), onSelect: () => void chooseDocsFolder() },
+    ],
+    e.pagePosition,
+  );
+}
+
+function SidebarGroupRow(props: { group: GroupId }) {
+  const group = () => props.group;
+  const count = computed(() => {
+    if (group() === "workspaces") return projects().length + 1;
+    if (group() === "recents") return allRecents().length + (hasRecentDraft() ? 1 + childSessionsOfOpen().length : 0);
+    if (group() === "docs") return notes().length;
+    return archivedSessionItems().length;
+  });
+  const action = computed(() => {
+    if (group() === "workspaces") {
+      return {
+        icon: "plus" as const,
+        label: tr("Add project folder", "添加项目文件夹"),
+        shortcut: "mod+o",
+        onPress: () => {
+          setGroupCollapsed("workspaces", false);
+          void chooseWorkspace();
+        },
+      };
+    }
+    if (group() === "recents") return { icon: "pencil" as const, label: tr("New session", "新会话"), shortcut: "mod+n", onPress: startNewSessionFromRecents };
+    if (group() === "docs") {
+      return {
+        icon: "plus" as const,
+        label: tr("New document", "新建文档"),
+        shortcut: "mod+shift+n",
+        onPress: () => {
+          setGroupCollapsed("docs", false);
+          void newDocTab();
+        },
+      };
+    }
+    return { icon: "sliders" as const, label: tr("Manage archive", "管理归档"), onPress: () => showSettings("archive") };
+  });
+  return (
+    <GroupHeading
+      id={group()}
+      label={group() === "workspaces" ? tr("Workspaces", "工作区") : group() === "recents" ? tr("Recent", "最近") : group() === "docs" ? tr("Documents", "文档") : tr("Archived", "已归档")}
+      count={count()}
+      action={action()}
+      alwaysShowAction={group() === "docs" && notes().length === 0}
+      onContextMenu={group() === "docs" ? docsGroupMenuItems : undefined}
+    />
+  );
+}
+
+function SidebarFlatRowView(props: { row: SidebarFlatRow }) {
+  if (!sidebarMetrics.firstCellAt) {
+    sidebarMetrics.firstCellAt = performance.now();
+    markBoot("sidebar:firstCell");
+  }
+  sidebarMetrics.mountedCells++;
+  sidebarMetrics.createdCells++;
+  cleanup(() => sidebarMetrics.mountedCells--);
+  const row = () => props.row;
+  const body = (): JSX.Element => {
+    const r = row();
+    switch (r.kind) {
+      case "spacer":
+        return <View style={{ height: r.spacerHeight ?? 0 }} />;
+      case "group":
+        return <SidebarGroupRow group={r.group!} />;
+      case "project":
+        return <ProjectRow cwd={r.cwd!} first={r.first ?? false} allProjects={projects()} />;
+      case "chat-workspace":
+        return <ChatWorkspaceRow first={r.first ?? false} />;
+      case "draft":
+        return <DraftSessionRow cwd={r.cwd!} group={r.scope === "sidebar-recents" ? "recents" : "workspaces"} indent={r.indent} />;
+      case "daemon":
+        return <DaemonSessionRow session={r.child!} group={r.scope === "sidebar-recents" ? "recents" : "workspaces"} nested={r.nested} />;
+      case "session":
+        return <SessionRow session={r.session!} cwd={r.cwd!} group={r.scope === "sidebar-recents" ? "recents" : r.scope === "sidebar-archived" ? "archived" : "workspaces"} indent={r.indent} />;
+      case "doc":
+        return <NoteRow note={r.note!} />;
+      case "workspaces-more":
+        return (
+          <BaseButton
+            testID="sidebar-workspaces-more"
+            onPress={() => {
+              animateSidebarList();
+              workspacesExpanded.update((on) => !on);
+            }}
+            accessibilityLabel={workspacesExpanded() ? tr("Show less", "收起") : tr("Show more", "展开更多…")}
+            class={`${uiHeight(26)} w-full min-w-0 flex-row items-center rounded-md corner-squircle pl-8 pr-2.5 ${ROW_PRESS}`}
+          >
+            <Text class={`truncate ${uiType("xs")} text-subtle/80`}>{workspacesExpanded() ? tr("Show less", "收起") : tr("Show more…", "展开更多…")}</Text>
+          </BaseButton>
+        );
+      case "workspace-sessions-more":
+        return (
+          <BaseButton
+            testID="sidebar-workspace-sessions-more"
+            onPress={() => {
+              animateSidebarList();
+              revealWorkspaceBatch(r.cwd!);
+            }}
+            accessibilityLabel={tr("Show more", "展开更多")}
+            class={`${uiHeight(26)} w-full min-w-0 flex-row items-center rounded-md corner-squircle pl-8 pr-2.5 ${ROW_PRESS}`}
+          >
+            <Text class={`truncate ${uiType("xs")} text-subtle/80`}>{tr("Show more", "展开更多")}</Text>
+          </BaseButton>
+        );
+      case "recents-more":
+        return (
+          <BaseButton
+            testID="sidebar-recents-more"
+            onPress={() => {
+              animateSidebarList();
+              recentsExpanded.update((on) => !on);
+            }}
+            accessibilityLabel={recentsExpanded() ? tr("Show less", "收起") : tr("Show more", "展开更多")}
+            class={`${uiHeight(28)} w-full min-w-0 flex-row items-center rounded-md corner-squircle pl-8 pr-2.5 ${ROW_PRESS}`}
+          >
+            <Text class={`truncate ${uiType("sm")} text-subtle`}>{recentsExpanded() ? tr("Show less", "收起") : tr("Show more", "展开更多")}</Text>
+          </BaseButton>
+        );
+      case "docs-more":
+        return (
+          <BaseButton
+            testID="sidebar-docs-more"
+            onPress={() => {
+              animateSidebarList();
+              docsExpanded.update((on) => !on);
+            }}
+            accessibilityLabel={docsExpanded() ? tr("Show less", "收起") : tr("Show more", "展开更多")}
+            class={`${uiHeight(28)} w-full min-w-0 flex-row items-center rounded-md corner-squircle pl-8 pr-2.5 ${ROW_PRESS}`}
+          >
+            <Text class={`truncate ${uiType("sm")} text-subtle`}>{docsExpanded() ? tr("Show less", "收起") : tr("Show more", "展开更多")}</Text>
+          </BaseButton>
+        );
+    }
+  };
+  return (
+    <View testID={row().scope ?? "sidebar-flat-row"} style={row().kind === "spacer" ? { height: row().spacerHeight ?? 0 } : { paddingTop: row().topPad, height: row().topPad + sidebarRowHeight(row().kind) }}>
+      {body()}
+    </View>
+  );
+}
 
 /** Daemon sessions with a row in 最近 right now: nested under its roots, or under the draft's row. */
 const recentDaemonRows = computed(
@@ -1401,20 +1961,40 @@ function RunningCue(props: { personaDriven: boolean; persona?: () => DaemonSessi
 
 /** A row's engine mark; switching the engine settles the new mark in rather than swapping it in one frame. */
 function EngineMark(props: { id: string; available: boolean; selected?: boolean }) {
-  const opacity = createAnimatedValue(1);
-  const scale = createAnimatedValue(1);
+  // Resting rows carry no native animation nodes. The pair is allocated only
+  // for the short settle after an engine actually changes.
+  const animated = signal<{ opacity: ReturnType<typeof createAnimatedValue>; scale: ReturnType<typeof createAnimatedValue> } | null>(null);
   let shown = untracked(() => props.id);
   effect(() => {
     const id = props.id;
     if (id === shown) return;
     shown = id;
     if (untracked(reduceMotion)) return;
+    const prior = untracked(animated);
+    if (prior) {
+      void prior.opacity.stop();
+      void prior.scale.stop();
+    }
+    const opacity = createAnimatedValue(1);
+    const scale = createAnimatedValue(1);
+    animated.set({ opacity, scale });
     opacity.keyframes([0, 1], { duration: 220, easing: EASING.entrance });
     scale.keyframes([0.6, 1], { duration: 260, easing: EASING.signature });
   });
+  cleanup(() => {
+    const current = untracked(animated);
+    if (current) {
+      void current.opacity.stop();
+      void current.scale.stop();
+    }
+  });
+  const motionStyle = () => {
+    const current = animated();
+    return current ? { opacity: current.opacity, transform: [{ scale: current.scale }] } : undefined;
+  };
   return (
     <View class={`${ICON_SLOT} transition-opacity duration-150 ${props.selected ? "opacity-100" : "opacity-65 group-hover:opacity-100"}`}>
-      <View style={{ opacity, transform: [{ scale }] }}>
+      <View style={motionStyle()}>
         <AgentLogo id={props.id} size={uiIconSize(13)} tone={props.selected ? "foreground" : "muted-foreground"} status={props.available ? "ready" : "off"} />
       </View>
     </View>
@@ -2101,59 +2681,69 @@ function NoteRow(props: { note: NoteSummary }) {
 
 /** The scrollable tree: 工作区's project folders, 最近's sessions, 文档's Markdown notes, and 已归档's tucked-away sessions. */
 function SidebarTree() {
-  const recentCount = computed(() => allRecents().length + (hasRecentDraft() ? 1 + childSessionsOfOpen().length : 0));
-  const showRecents = computed(() => recentCount() > 0);
-  const recentDraftChildren = computed(() => (hasRecentDraft() ? childSessionsOfOpen() : []), { equals: sameItems });
-  const docsGroupMenu = (e: ContextMenuEvent) =>
-    Menu.popup(
-      [
-        { label: tr("New Document", "新建文档"), shortcut: "mod+shift+n", onSelect: () => void newDocTab() },
-        { label: tr("Open Markdown File…", "打开 Markdown 文件…"), onSelect: () => void pickDocTab() },
-        { type: "separator" },
-        {
-          label: platform.os === "macos" ? tr("Show Folder in Finder", "在访达中显示文件夹") : tr("Open Documents Folder", "打开文档文件夹"),
-          onSelect: () => void revealDocsFolder(),
-        },
-        { label: tr("Change Documents Folder…", "更改文档文件夹…"), onSelect: () => void chooseDocsFolder() },
-      ],
-      e.pagePosition,
-    );
+  // Opening a session past a workspace's visible batches reveals through the batch holding it — and keeps it there.
+  effect(() => {
+    const file = openFile();
+    const daemonId = openDaemonId();
+    if (!file && !daemonId) return;
+    for (const cwd of [...projects(), chatFolder()]) {
+      const index = folderUnits(cwd).findIndex((unit) =>
+        unit.some(
+          (item) =>
+            (item.session && item.session.path === file) ||
+            (item.child && (item.child.id === daemonId || (item.child.file !== undefined && item.child.file === file))),
+        ),
+      );
+      if (index >= 0) ensureWorkspaceBatches(cwd, Math.ceil((index + 1) / WORKSPACE_SESSION_BATCH));
+    }
+  });
 
   // The rows under the pointer are about to move: any relist is a move under a
-  // resting pointer — a draft row opening, a daemon push, a rescan, an
-  // auto-archive. The guard keys on the rendered row set itself, so switching
-  // between already-listed workspaces leaves hover state undisturbed.
-  const rowSignature = computed(() =>
-    [
-      projects().join(";"),
-      personalAgentIds().join(";"),
-      pinnedPersonalAgentIds().join(";"),
-      allRecents()
-        .map((item) => item.id)
-        .join(";"),
-      notes()
-        .map((n) => n.path)
-        .join(";"),
-      ...recentFolders().map((cwd) => `${cwd}=${sessionsOf(cwd).map((s) => s.path).join(",")}`),
-      archivedSessionItems()
-        .map((item) => item.id)
-        .join(";"),
-      recentDraftChildren()
-        .map((c) => c.id)
-        .join(";"),
-      hasRecentDraft() ? "draft" : "",
-    ].join("|"),
-  );
-  let lastRows = untracked(rowSignature);
+  // resting pointer. The shape is the flat row id list itself — compared as
+  // items rather than concatenating every session path into a fresh string on
+  // each daemon push.
+  const rowShape = computed(() => sidebarFlatRows().map((row) => row.id), { equals: sameItems });
+  let lastRows = untracked(rowShape);
   effect(() => {
-    const sig = rowSignature();
-    if (sig === lastRows) return;
-    lastRows = sig;
+    const shape = rowShape();
+    if (shape === lastRows) return;
+    lastRows = shape;
     pointerResting.set(true);
-    // The rows were re-laid out under the drag's measured frames: a drop can
-    // no longer be trusted to land where its target put it.
     if (rowDrag()) finishDrag(false);
   });
+  effect(() => {
+    const layout = sidebarFlatLayout();
+    const list = sidebarListRows();
+    sidebarMetrics.flatRows = layout.length;
+    sidebarMetrics.listRows = list.length;
+    sidebarMetrics.windowStart = sidebarWindowStart();
+    sidebarMetrics.windowRows = sidebarWindowRows();
+    sidebarMetrics.viewport = sidebarViewportHeight();
+    sidebarMetrics.topSpacer = list[0]?.kind === "spacer" ? (list[0].spacerHeight ?? 0) : 0;
+    sidebarMetrics.bottomSpacer = list[list.length - 1]?.kind === "spacer" ? (list[list.length - 1].spacerHeight ?? 0) : 0;
+    if (!sidebarMetrics.firstRowsAt && layout.length > 0) {
+      sidebarMetrics.firstRowsAt = performance.now();
+      markBoot("sidebar:firstRows");
+    }
+  });
+
+  // Content moves the window too, with no scroll of the reader's: a collapse
+  // that leaves fewer rows than the window, or an expand that brings a parked
+  // start back under a shorter list. Re-aimed at the last place they scrolled
+  // to, clamped to what the list can still scroll (the list clamps itself, and
+  // what it can no longer reach is no longer where they are) — the whole list
+  // winning over the window keeps no start at all, so a re-expand shows its
+  // real top rows instead of a `spacer:top` taller than the view.
+  effect(() => {
+    const layout = sidebarFlatLayout();
+    sidebarWindowRows();
+    // A drag owns the slice while it crosses windows; it re-aims on release.
+    if (rowDrag()) return;
+    const offset = Math.min(sidebarScrollOffset, sidebarFarthestOffset(layout));
+    sidebarScrollOffset = offset;
+    setSidebarWindow(sidebarWindowStartFor(layout, offset));
+  });
+
   // Escape is the drag's while one is in flight: it hands the rows back
   // (newest binding wins, so it does not also stop a run).
   effect(() => {
@@ -2163,7 +2753,7 @@ function SidebarTree() {
 
   return (
     <View
-      class="flex-1"
+      class="min-h-0 flex-1"
       onMouseMove={(e) => {
         // A drag keeps the rows quiet as they pass under the pointer.
         if (pointerResting() && !rowDrag()) pointerResting.set(false);
@@ -2172,149 +2762,33 @@ function SidebarTree() {
       onMouseUp={endMouseDrag}
     >
       <PipRow />
-      <Scroll
-        ref={(ref) => registerSidebarDragScroll(ref)}
-        class="flex-1"
-        contentClass="px-2 pb-2"
+      <List
+        ref={(ref) => registerSidebarDragScroll(ref as unknown as ScrollRef)}
+        class="min-h-0 flex-1"
+        contentStyle={{ paddingHorizontal: 8, paddingBottom: 8 }}
         accessibilityLabel={tr("Workspaces and sessions", "工作区与会话")}
+        each={sidebarListRows()}
+        estimatedItemSize={34}
+        keyExtractor={(row) => row.id}
+        onLayout={(e) => {
+          // The window is sized by what the list can show, not by a constant
+          // (a tall window's list covers its own screen): one measurement a
+          // layout, read by `sidebarWindowRows`.
+          const height = Math.round(e.bounds.size.height);
+          if (height !== untracked(sidebarViewportHeight)) sidebarViewportHeight.set(height);
+        }}
         onScroll={(e) => {
-          // The list moved under the drag's measured rows: the pointer's place
-          // in the content changed with it, so the follow and the target do too.
+          updateSidebarWindow(e.offset.y);
+          // The list moved under the drag's logical row slots: the pointer's
+          // place in the content changed with it, so the follow and target do too.
           sidebarDragScrolled(e.offset.y);
         }}
+        onViewableItemsChange={(info) => {
+          sidebarMetrics.viewableRows = info.viewableItems.length;
+        }}
       >
-        <FunctionalGroup
-          id="workspaces"
-          label={tr("Workspaces", "工作区")}
-          count={projects().length + 1}
-          first
-          action={{
-            icon: "plus",
-            label: tr("Add project folder", "添加项目文件夹"),
-            shortcut: "mod+o",
-            onPress: () => {
-              setGroupCollapsed("workspaces", false);
-              void chooseWorkspace();
-            },
-          }}
-        >
-          <View testID="sidebar-workspaces" ref={(ref) => registerDropList("workspaces", ref)}>
-            <Each of={shownProjects()} key={(cwd) => cwd}>
-              {(cwd, index) => <ProjectSection cwd={cwd()} first={index() === 0} allProjects={projects()} />}
-            </Each>
-            <If when={projects().length > collapsedLimit()}>
-              <BaseButton
-                testID="sidebar-workspaces-more"
-                onPress={() => {
-                  animateSidebarList();
-                  workspacesExpanded.update((on) => !on);
-                }}
-                accessibilityLabel={workspacesExpanded() ? tr("Show less", "收起") : tr("Show more", "展开更多…")}
-                class={`${uiHeight(26)} w-full min-w-0 flex-row items-center rounded-md corner-squircle pl-8 pr-2.5 ${ROW_PRESS}`}
-              >
-                <Text class={`truncate ${uiType("xs")} text-subtle/80`}>
-                  {workspacesExpanded() ? tr("Show less", "收起") : tr("Show more…", "展开更多…")}
-                </Text>
-              </BaseButton>
-            </If>
-            <ProjectSection cwd={chatFolder()} first={shownProjects().length === 0} allProjects={projects()} chat />
-          </View>
-        </FunctionalGroup>
-        <Reveal open={showRecents()}>
-          <FunctionalGroup
-            id="recents"
-            label={tr("Recent", "最近")}
-            count={recentCount()}
-            action={{ icon: "pencil", label: tr("New session", "新会话"), shortcut: "mod+n", onPress: startNewSessionFromRecents }}
-          >
-            <View testID="sidebar-recents" ref={(ref) => registerDropList("recents", ref)}>
-              <Reveal open={hasRecentDraft()} instant={draftGraduated()}>
-                <View>
-                  <DraftSessionRow cwd={activeProjectPath()} group="recents" />
-                  <Each of={recentDraftChildren()} key={(c) => `child:${c.id}`}>
-                    {(child) => <DaemonSessionRow session={child()} group="recents" />}
-                  </Each>
-                </View>
-              </Reveal>
-              <Each of={recents()} key={(item) => item.id}>
-                {(item) =>
-                  item().child ? (
-                    <DaemonSessionRow session={item().child!} group="recents" nested={item().id.startsWith("recent-child:")} />
-                  ) : (
-                    <SessionRow session={item().session!} cwd={item().cwd!} group="recents" />
-                  )
-                }
-              </Each>
-              <If when={allRecents().length > RECENT_LIMIT}>
-                <BaseButton
-                  testID="sidebar-recents-more"
-                  onPress={() => {
-                    animateSidebarList();
-                    recentsExpanded.update((on) => !on);
-                  }}
-                  accessibilityLabel={recentsExpanded() ? tr("Show less", "收起") : tr("Show more", "展开更多")}
-                  class={`${uiHeight(28)} w-full min-w-0 flex-row items-center rounded-md corner-squircle pl-8 pr-2.5 ${ROW_PRESS}`}
-                >
-                  <Text class={`truncate ${uiType("sm")} text-subtle`}>{recentsExpanded() ? tr("Show less", "收起") : tr("Show more", "展开更多")}</Text>
-                </BaseButton>
-              </If>
-            </View>
-          </FunctionalGroup>
-        </Reveal>
-        <FunctionalGroup
-          id="docs"
-          label={tr("Documents", "文档")}
-          count={notes().length}
-          alwaysShowAction={notes().length === 0}
-          onContextMenu={docsGroupMenu}
-          action={{
-            icon: "plus",
-            label: tr("New document", "新建文档"),
-            shortcut: "mod+shift+n",
-            onPress: () => {
-              setGroupCollapsed("docs", false);
-              void newDocTab();
-            },
-          }}
-        >
-          <View testID="sidebar-docs" ref={(ref) => registerDropList("docs", ref)}>
-            <Each of={shownDocs()} key={(note) => note.path}>
-              {(note) => <NoteRow note={note()} />}
-            </Each>
-            <If when={allDocs().length > DOCS_LIMIT}>
-              <BaseButton
-                testID="sidebar-docs-more"
-                onPress={() => {
-                  animateSidebarList();
-                  docsExpanded.update((on) => !on);
-                }}
-                accessibilityLabel={docsExpanded() ? tr("Show less", "收起") : tr("Show more", "展开更多")}
-                class={`${uiHeight(28)} w-full min-w-0 flex-row items-center rounded-md corner-squircle pl-8 pr-2.5 ${ROW_PRESS}`}
-              >
-                <Text class={`truncate ${uiType("sm")} text-subtle`}>{docsExpanded() ? tr("Show less", "收起") : tr("Show more", "展开更多")}</Text>
-              </BaseButton>
-            </If>
-          </View>
-        </FunctionalGroup>
-        <Reveal open={archivedSessionItems().length > 0}>
-          <FunctionalGroup
-            id="archived"
-            label={tr("Archived", "已归档")}
-            count={archivedSessionItems().length}
-            action={{
-              icon: "sliders",
-              label: tr("Manage archive", "管理归档"),
-              onPress: () => showSettings("archive"),
-            }}
-          >
-            <View testID="sidebar-archived">
-              <Each of={archivedSessionItems()} key={(item) => item.id}>
-                {(item) => <SessionRow session={item().session} cwd={item().cwd} group="archived" />}
-              </Each>
-            </View>
-          </FunctionalGroup>
-        </Reveal>
-      </Scroll>
+        {(row) => <SidebarFlatRowView row={row()} />}
+      </List>
       <Presence show={singleEmpty()} class="pointer-events-none absolute inset-0 items-center justify-center gap-3 px-6">
         <Pip size={40} mood="sleep" still />
         <Text class={`text-center ${uiType("sm")} text-subtle`}>
@@ -2328,6 +2802,10 @@ function SidebarTree() {
 /** The left column: 新会话, the open project workspaces, 最近, and the way to settings. */
 export function Sidebar() {
   const settingsOpen = computed(() => activeViewName() === "settings");
+  effect(() => {
+    if (!sidebarOpen()) cancelSidebarDrag();
+  });
+  cleanup(() => cancelSidebarDrag());
   let prevDraft = untracked(isDraftSession);
   let lastSavedOwner: GroupId = "workspaces";
   let lastDraftOwner: GroupId | undefined = prevDraft ? untracked(draftGroup) : undefined;

@@ -50,7 +50,7 @@ Quand une tâche de codage apparaît, un Super Agent confie la bonne partie au b
 
 ## « Garde un œil dessus »
 
-Dites-le dans n’importe quelle conversation : « Surveille cette page et préviens-moi quand le prix baisse. » Un Super Agent peut transformer cette phrase en automatisation. Si vous préférez garder la main, **Réglages → Automatisations** permet de les créer, suspendre, tester, modifier et supprimer.
+Dites-le dans n’importe quelle conversation : « Surveille cette page et préviens-moi quand le prix baisse. » Un Super Agent peut transformer cette phrase en automatisation et laisse au-dessus de sa réponse une ligne — « Automatisation créée ⚡ nom » — qui l’ouvre pour la consulter, la suspendre, la modifier ou la supprimer. Tout ce qu’un Super Agent surveille se trouve dans son panneau : appuyez sur son avatar et son nom en haut de la conversation (ou ⇧⌘I) pour activer ou désactiver chacune, ou en créer une à la main avec +.
 
 Il existe sept types de sources d’événements :
 

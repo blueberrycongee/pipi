@@ -7,6 +7,7 @@ import { appUpdate, appUpdateVisible, beginAppUpdate, dismissAppUpdate, installA
 import { Button, IconButton } from "../ui/Button";
 import { Icon, type IconName } from "../ui/Icon";
 import { BREATH_MS, EASING, Presence, SPRING } from "../ui/motion";
+import { traceMotion } from "../ui/motion-trace";
 import { POPUP } from "../ui/styles";
 import { uiRowHeight, uiType } from "../ui/typography";
 import { proseClasses } from "./Prose";
@@ -82,6 +83,7 @@ function Spark(props: { x: number; y: number; delay: number; size?: number }) {
       easing: EASING.signature,
     });
   });
+  cleanup(() => m.stop());
   return (
     <View class="pointer-events-none absolute" style={[{ left: props.x, top: props.y }, m.style]}>
       <Icon name="sparkle" size={props.size ?? 12} tone="brand" />
@@ -90,13 +92,6 @@ function Spark(props: { x: number; y: number; delay: number; size?: number }) {
 }
 
 export function UpdateCard() {
-  const enter = createMotion({
-    enter: {
-      keyframes: { opacity: [0, 1], translateY: [10, 0], scale: [0.97, 1] },
-      duration: 220,
-      easing: EASING.signature,
-    },
-  });
   /** The known-total fill, 0..1. */
   const fill = createAnimatedValue(0);
   /** Where Pip stands on the track, in points — driven the way the bar is. */
@@ -107,7 +102,7 @@ export function UpdateCard() {
   /** The block's jolt when Pip's head strikes it at the jump's peak: it kicks
       up with a squash, and that frame flips it from its dim seat to "Restart". */
   const bump = createMotion();
-  let bumpFired = false;
+  let bumpDone = false;
   /** Flips the block from its dim placeholder to "Restart" on the striking frame. */
   const woke = signal(false);
   let bumpTimer: ReturnType<typeof setTimeout> | undefined;
@@ -119,6 +114,10 @@ export function UpdateCard() {
   const TAIL_HI = TRACK_W - PIP_W;
   const blobFillX = blob.mul(TRACK_W - BLOB_W);
   const motionActive = () => appUpdateVisible() && lifecycle() === "active";
+  effect(() => {
+    if (!appUpdateVisible()) return;
+    traceMotion(() => "updatecard", { pipPos, blob });
+  });
 
   const stopBlob = () => {
     if (!blobRunning) return;
@@ -130,7 +129,6 @@ export function UpdateCard() {
     if (bumpTimer === undefined) return;
     clearTimeout(bumpTimer);
     bumpTimer = undefined;
-    bumpFired = false;
   };
   const stopTrackMotion = () => {
     stopBlob();
@@ -172,12 +170,13 @@ export function UpdateCard() {
         if (s.phase === "ready") {
           if (reduced) {
             clearBumpTimer();
+            bumpDone = true;
             void bump.stop();
             woke.set(true);
-          } else if (!bumpFired) {
-            bumpFired = true;
+          } else if (!bumpDone && bumpTimer === undefined) {
             bumpTimer = setTimeout(() => {
               bumpTimer = undefined;
+              bumpDone = true;
               woke.set(true);
               void bump.play({
                 keyframes: { translateY: [0, -8, 1.5, 0], scale: [1, 1.08, 0.96, 1] },
@@ -188,7 +187,7 @@ export function UpdateCard() {
           }
         } else {
           clearBumpTimer();
-          bumpFired = false;
+          bumpDone = false;
           woke.set(false);
         }
         return;
@@ -211,8 +210,8 @@ export function UpdateCard() {
       } else if (!blobRunning) {
         blobRunning = true;
         // Two breaths a drift: the wait here keeps the working labels' tempo.
-        void blob.keyframes([0, 1, 0], { duration: BREATH_MS * 2, easing: "easeInOut", iterations: "infinite" });
-        void pipPos.keyframes([TAIL_LO, TAIL_HI, TAIL_LO], { duration: BREATH_MS * 2, easing: "easeInOut", iterations: "infinite" });
+        void blob.keyframes([0, 1, 0], { duration: BREATH_MS * 2, easing: "easeInOut", iterations: "infinite", frameRate: 20 });
+        void pipPos.keyframes([TAIL_LO, TAIL_HI, TAIL_LO], { duration: BREATH_MS * 2, easing: "easeInOut", iterations: "infinite", frameRate: 20 });
       }
     });
   });
@@ -304,11 +303,10 @@ export function UpdateCard() {
 
   return (
     <View class="pointer-events-none absolute bottom-6 right-8">
-      <Presence show={appUpdateVisible()} duration={220}>
+      <Presence show={appUpdateVisible()} duration={220} scaleFrom={0.96}>
         <View
           testID="update-card"
           class={`pointer-events-auto w-80 gap-2.5 p-4 pb-0 ${POPUP} overflow-hidden`}
-          style={enter.style}
           role="alert"
         >
           {/* Head: the version line, and the way to put the card off while it may wait. */}

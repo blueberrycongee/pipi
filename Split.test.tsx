@@ -473,6 +473,43 @@ test("dragging an unstarted personal agent from the sidebar starts it in split a
   expect(app.count("id:split-pane >> id:persona-header >> text:Pip")).toBe(1);
 });
 
+test("a wedged split persona prompt stays one bubble through primary switches and reattach", async () => {
+  const app = await launch("stream");
+  await app.waitFor("text:What are we building?");
+
+  await app.dragAndHold("id:sidebar-pip", { x: 860, y: 160 });
+  await app.waitFor("id:split-drop-right");
+  await app.drop();
+  await app.waitFor("id:split-pane >> text:Hey, I'm Pip.");
+  await app.type("id:split-composer-input", "external-never-settle");
+  await app.press("id:split-send");
+  await app.waitFor("id:split-pane >> text:external-never-settle");
+  // Let the wedged agent emit `message_start(user)` without `message_end(user)`:
+  // `get_messages` already contains the prompt, while liveReplay still owes its echo.
+  await app.wait(500);
+  expect(app.count("id:split-pane >> id:message-bubble")).toBe(1);
+
+  // Work in the primary pane while the right pane is thinking. Neither unrelated
+  // switches nor looking at the persona itself may fan the replay back into it.
+  await app.press(row(REFACTOR));
+  await app.waitFor(`label:Conversation >> text:${REFACTOR}`);
+  expect(app.count("id:split-pane >> id:message-bubble")).toBe(1);
+  await app.press(row(NOTES));
+  await app.waitFor(`label:Conversation >> text:${NOTES}`);
+  expect(app.count("id:split-pane >> id:message-bubble")).toBe(1);
+
+  // Close and reopen the pane: the fresh attach's history already has the user
+  // message, and its live replay must confirm rather than twin it.
+  await app.press("id:split-close");
+  await app.waitUntil(() => app.count("id:split-pane") === 0);
+  await app.dragAndHold("id:sidebar-pip", { x: 860, y: 160 });
+  await app.waitFor("id:split-drop-right");
+  await app.drop();
+  await app.waitFor("id:split-pane >> text:external-never-settle");
+  await app.wait(300);
+  expect(app.count("id:split-pane >> id:message-bubble")).toBe(1);
+}, 60000);
+
 test("a split personal agent uses its own engine panel without touching the primary pane", async () => {
   const app = await launch("stream");
   await app.waitFor("text:What are we building?");
@@ -735,3 +772,31 @@ test("primary and split personal agent sends keep independent throw surfaces", a
   expect(app.count(`id:split-pane >> text:${primaryText}`)).toBe(0);
   expect(app.count(`label:Conversation >> text:${splitText}`)).toBe(0);
 }, 30000);
+
+test("pressing the left composer takes the keyboard back when the focused pane drifted to the split", async () => {
+  const dir = `/tmp/pipi-split-focus-${Date.now()}`;
+  const app = await launch("welcome", {
+    "harness.dataDir": dir,
+    "harness.files": JSON.stringify({ [`${dir}/docs/brief.md`]: "# Split Brief\n\nSide-by-side writing.\n" }),
+    // Well after the steps below: the pane moves to the split while the left field keeps the keyboard.
+    "harness.then": "3500:focuspane:split",
+  });
+  await app.waitFor("text:What are we building?");
+  await app.press("id:sidebar-pip");
+  await app.waitFor("text:Hey, I'm Pip.");
+  await app.rightClick("id:sidebar-docs >> text:Split Brief");
+  await app.chooseMenuItem("Split Right");
+  await app.waitFor("id:split-pane >> text:Split Brief");
+
+  // Writing on the left gives Pip's message bar the keyboard and its drawn caret.
+  await app.type("label:Message", "left draft");
+  await app.waitFor("id:composer-caret");
+
+  // The pane drifts away; the field still holds the keyboard, so no `onFocus` will come.
+  await app.waitUntil(() => app.count("id:composer-caret") === 0, { timeout: 5000 });
+
+  // A press on that same field is the pane's again: the caret is back.
+  await app.press("id:composer-input");
+  await app.waitFor("id:composer-caret");
+  expect(app.value("id:composer-input")).toBe("left draft");
+});

@@ -103,8 +103,9 @@ test("the fold leaves once the reply's last word is lit, not while it is still a
     held.push(shows(app, "The list follows by hand. Let me check the tests before changing it."));
     await app.wait(16);
   }
-  // It stands through the last word's fade, then it does fold.
-  expect(held.findIndex((shown) => !shown)).toBeGreaterThanOrEqual(6);
+  // It stands through the last word's fade, then it does fold. Frame-aligned pacing lands
+  // this film one 16ms frame earlier than the fixed timer did; the fold itself still waits for veil end.
+  expect(held.findIndex((shown) => !shown)).toBeGreaterThanOrEqual(5);
 });
 
 test("the turn ends on the seconds its timer counted", async () => {

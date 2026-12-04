@@ -82,6 +82,7 @@ export const PATIENCE_MS = 600;
 export function delayedFade(delay: number = PATIENCE_MS, duration: number = DURATION.slower) {
   const opacity = createAnimatedValue(reduceMotion() ? 1 : 0);
   if (!reduceMotion()) opacity.keyframes([0, 1], { duration, delay, easing: EASING.signature });
+  cleanup(() => void opacity.stop());
   return opacity;
 }
 
@@ -408,7 +409,14 @@ export function enableLiveRowEntrance() {
  * (`skip()` true for `text` rows: no entrance at all). Recycled cells and
  * loaded history stay steady. */
 export function useRowEntrance(id: () => string, streaming?: () => boolean, skip?: () => boolean | "delegate", crisp?: () => boolean) {
-  const item = leanMotion(["opacity", "translateY"] as const);
+  const born = untracked(() => {
+    const currentId = id();
+    const live = currentId && !skip?.() && liveEntranceEnabled && !seenRowIds.has(currentId);
+    if (!live || reduceMotion()) return undefined;
+    if (crisp?.()) return USER_ENTRANCE_SPEC;
+    return (streaming?.() ?? false) ? STREAM_FADE_SPEC : SLIDE_UP_SPEC;
+  });
+  const item = leanMotion(["opacity", "translateY"] as const, born);
   let lastId = "";
   effect(() => {
     const currentId = id();
@@ -520,7 +528,13 @@ export function useSmsCompanionEntrance(
   id: () => string,
   options?: { enabled?: () => boolean; skip?: () => boolean; stagger?: () => number },
 ): ViewStyle {
-  const item = leanMotion(["opacity", "translateY", "scale"] as const);
+  const born = untracked(() => {
+    const bubbleId = id();
+    const currentId = bubbleId ? `${bubbleId}#companion` : "";
+    const live = (options?.enabled ? options.enabled() : true) && currentId && !options?.skip?.() && liveEntranceEnabled && !seenRowIds.has(currentId);
+    return live && !reduceMotion() ? SMS_COMPANION_SPEC : undefined;
+  });
+  const item = leanMotion(["opacity", "translateY", "scale"] as const, born);
   let lastId = "";
   effect(() => {
     const bubbleId = id();
@@ -591,6 +605,7 @@ const startBreath = () => {
     ],
     duration: BREATH_MS,
     iterations: "infinite",
+    frameRate: 20,
   });
   void breathAnim.start();
 };
@@ -755,4 +770,4 @@ export const DIALOG_RISE: MotionSpec = {
   easing: EASING.signature,
 };
 
-export { type DeckPane, FloatingLayer, keepLast, LayerActive, Presence, Reveal, ViewDeck } from "./Reveal";
+export { type DeckPane, FloatingLayer, keepLast, LayerActive, LazyMount, Presence, Reveal, ViewDeck } from "./Reveal";

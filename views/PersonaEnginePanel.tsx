@@ -173,6 +173,7 @@ function SkeletonModelRows(props: { active: () => boolean; testIDPrefix: string 
       ],
       duration: 1950,
       iterations: "infinite",
+      frameRate: 24,
     });
     void anim.start();
     cleanup(() => anim.stop());

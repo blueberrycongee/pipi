@@ -187,6 +187,54 @@ export function finishVeilPass(v: RowVeil): void {
   v.seeding = false;
 }
 
+/** Continuous CJK text has no spaces to take turns on: the wave steps through it a few glyphs at a time. */
+const CJK_WAVE_STEP_CHARS = 3;
+const UNSPACED_SCRIPT = /[\u2E80-\u9FFF\u3000-\u303F\uF900-\uFAFF\uAC00-\uD7AF\uFF00-\uFFEF\u{20000}-\u{2EBEF}]/u;
+
+function charWidthAt(text: string, at: number): number {
+  const first = text.charCodeAt(at);
+  const second = text.charCodeAt(at + 1);
+  return first >= 0xd800 && first <= 0xdbff && second >= 0xdc00 && second <= 0xdfff ? 2 : 1;
+}
+
+function isUnspacedScriptAt(text: string, at: number): boolean {
+  const cp = text.codePointAt(at);
+  if (cp === undefined || (cp >= 0xd800 && cp <= 0xdfff)) return false;
+  return UNSPACED_SCRIPT.test(String.fromCodePoint(cp));
+}
+
+/** Starts inside one whitespace-delimited token: whole for a Latin word, every few glyphs through a CJK run. */
+function waveTokenStarts(piece: string, start: number, end: number): number[] {
+  const starts: number[] = [];
+  let at = start;
+  let plainStart: number | undefined;
+  while (at < end) {
+    const width = charWidthAt(piece, at);
+    if (!isUnspacedScriptAt(piece, at)) {
+      if (plainStart === undefined) plainStart = at;
+      at += width;
+      continue;
+    }
+
+    if (plainStart !== undefined) {
+      starts.push(plainStart);
+      plainStart = undefined;
+    }
+    starts.push(at);
+    let stepped = 0;
+    while (at < end && isUnspacedScriptAt(piece, at)) {
+      at += charWidthAt(piece, at);
+      stepped++;
+      if (stepped === CJK_WAVE_STEP_CHARS && at < end && isUnspacedScriptAt(piece, at)) {
+        starts.push(at);
+        stepped = 0;
+      }
+    }
+  }
+  if (plainStart !== undefined) starts.push(plainStart);
+  return starts;
+}
+
 /**
  * Where each word of an appended `piece` starts fading, by its offset in the
  * chunk, in ms from the chunk's arrival: every word takes its turn, the first
@@ -200,7 +248,9 @@ export function waveOf(piece: string): { last: number; at: Map<number, number> }
     // A word runs to the space after it, so a word and the gap before the next fade as one.
     const next = piece.slice(at).search(/\s/);
     const stop = next === -1 ? piece.length : at + next;
-    if (stop > at) words.push(at);
+    if (stop > at) {
+      for (const word of waveTokenStarts(piece, at, stop)) words.push(word);
+    }
     at = stop + 1;
   }
   const turns = Math.max(1, words.length - 1);
@@ -317,7 +367,9 @@ export function chunkAlpha(chunks: VeilChunk[], chunk: VeilChunk, now: number, o
   }
   if (offset === undefined || !chunk.wave) return veilOpacity(tail);
   // A word is ahead of the last one by the turns between them: the wave's head leads, its tail follows.
-  const ahead = ((chunk.wave.last - waveDelay(chunk, offset)) * boost) / chunk.durationMs;
+  // The lead is fixed at arrival; multiplying it by the live boost would pull a lit word back down
+  // whenever older chunks retire and the boost drops.
+  const ahead = (chunk.wave.last - waveDelay(chunk, offset)) / chunk.durationMs;
   return veilOpacity(tail + ahead);
 }
 

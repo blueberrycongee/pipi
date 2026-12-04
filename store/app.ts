@@ -54,6 +54,7 @@ import type {
   ExtensionUiDialog,
   ExtensionUiRequest,
   ImageContent,
+  HistoryWatermark,
   Model,
   QueueMode,
   SessionEvent,
@@ -63,7 +64,8 @@ import type {
   SlashCommand,
   ThinkingLevel,
 } from "../pi/protocol";
-import { piHistoryMessages } from "../pi/session-file";
+import { messageAnchorKey, olderCutoff, rememberTailHead, tailHeadOffset } from "../lib/tail-window";
+import { applySessionEdits, parseSessionTailSnapshot, piHistoryMessages, readSessionEdits, tailReadHeadEnd } from "../pi/session-file";
 import { type SessionSnapshot, type SessionSummary, sessionTitle } from "../pi/sessions";
 import { EMPTY_USAGE, type UsageStats } from "../pi/usage";
 import { killAllSidecars, SidecarError } from "../pi/sidecar";
@@ -85,7 +87,7 @@ import {
 } from "./visited-cache";
 import { resetEditors, warmEditors } from "./editors";
 import { startAppUpdateChecks, stopAppUpdateChecks } from "./update";
-import { loadAutomations, receiveTriggers } from "./triggers";
+import { receiveTriggers } from "./triggers";
 import {
   addCustomAgentPref,
   type AgentSessionChoice,
@@ -210,7 +212,7 @@ export interface Attachment extends ImageContent {
 
 /** Settings on `section`; `agent` names the agent whose configuration is open inside Agents. A `doc` names the open document's file. */
 export type View = { name: "chat" } | { name: "doc"; docId: string } | { name: "settings"; section: SettingsSection; agent?: string };
-export type SettingsSection = "general" | "agents" | "sessions" | "automations" | "archive" | "usage" | "shortcuts" | "about";
+export type SettingsSection = "general" | "agents" | "sessions" | "archive" | "usage" | "shortcuts" | "about";
 
 const phase = signal<Phase>({ name: "starting" });
 const workspace = signal("");
@@ -621,7 +623,7 @@ function daemonActivityOf(session: DaemonSession | undefined, list?: readonly Ro
   if (list) {
     for (let i = list.length - 1; i >= 0; i--) {
       const row = list[i];
-      if (row.kind === "tool" && (row.status === "call" || row.status === "queued" || row.status === "running")) {
+      if (row.kind === "tool" && !row.background && (row.status === "call" || row.status === "queued" || row.status === "running")) {
         return { kind: "tool", name: row.name };
       }
       if (row.kind === "text" && row.streaming) return { kind: "writing" };
@@ -637,9 +639,36 @@ function hasLiveRow(list: readonly Row[]): boolean {
   return list.some(
     (row) =>
       ((row.kind === "text" || row.kind === "thinking") && row.streaming) ||
-      (row.kind === "tool" && (row.status === "call" || row.status === "queued" || row.status === "running")) ||
+      (row.kind === "tool" && !row.background && (row.status === "call" || row.status === "queued" || row.status === "running")) ||
       (row.kind === "bash" && row.running),
   );
+}
+
+const TAIL_SNAPSHOT_BYTES = 256 * 1024;
+
+/**
+ * Saved-file read for the first frame of a switch. Large files come through
+ * the daemon's fixed-position tail read so the multi-megabyte head never enters
+ * the QuickJS heap; small files keep the direct backend read.
+ */
+async function readSwitchSnapshot(
+  path: string,
+  keepBackgroundTools: boolean,
+  persona = false,
+): Promise<SessionSnapshot | undefined> {
+  const stat = await fs.stat(path).catch(() => undefined);
+  if (!stat || stat.size <= TAIL_SNAPSHOT_BYTES || !daemonClient) {
+    return backend().readSessionSnapshot(path, { keepBackgroundTools, persona });
+  }
+  try {
+    const [tail, edits] = await Promise.all([
+      daemonClient.readFileTail(path, TAIL_SNAPSHOT_BYTES),
+      persona ? readSessionEdits(path) : Promise.resolve([]),
+    ]);
+    const snap = parseSessionTailSnapshot(tail, { keepBackgroundTools, minTurns: 12 });
+    if (snap) return persona ? { ...snap, messages: applySessionEdits(snap.messages, edits, true) } : snap;
+  } catch {}
+  return backend().readSessionSnapshot(path, { keepBackgroundTools, persona });
 }
 
 /**
@@ -761,7 +790,7 @@ async function headFor<T>(goal: Heading, work: () => Promise<T>): Promise<T> {
       if (prefetched) prefetchedSnapshots.delete(snapFile);
       const snapPromise = prefetched
         ? Promise.resolve(prefetched)
-        : backend().readSessionSnapshot(snapFile, { keepBackgroundTools: Boolean(snapHeld?.loaded) });
+        : readSwitchSnapshot(snapFile, Boolean(snapHeld?.loaded), Boolean(snapHeld?.persona));
       void snapPromise
         .then((snap) => {
           if (snapshotEpoch !== epoch || heading() !== target || ahead) return;
@@ -1545,6 +1574,16 @@ const dirtyVisitedFiles = new Set<string>();
 const dirtyVisitedDaemons = new Set<string>();
 /** One-shot snapshot handoff from `openSessionFile` agent detection to `headFor` to avoid reading disk twice. */
 const prefetchedSnapshots = new Map<string, SessionSnapshot>();
+/** How many file messages a tail-first transcript currently represents, for forward hydration. */
+const tailWindowMessageCounts = new WeakMap<Transcript, number>();
+/** The first message a tail window shows, so upward hydration finds its exact boundary after the file grew. */
+const tailWindowAnchors = new WeakMap<Transcript, string>();
+/** Authoritative daemon-reported file/edit watermark for a landed transcript. */
+const transcriptWatermarks = new WeakMap<Transcript, HistoryWatermark>();
+
+function anchorTailWindow(transcript: Transcript, messages: readonly AgentMessage[]) {
+  if (messages.length) tailWindowAnchors.set(transcript, messageAnchorKey(messages[0]));
+}
 
 interface VisitedMeta {
   bytes: number;
@@ -1966,7 +2005,7 @@ function flush() {
   shownVersion = transcript.version;
   batch(() => {
     conversation.set(keyOf(transcript));
-    rows.set(transcript.rows());
+    rows.set(transcript.snapshotRows());
   });
 }
 
@@ -2060,9 +2099,10 @@ function replayPendingAttachEvents(messages: readonly AgentMessage[]) {
           }
         }
         for (let i = startAt; i < buffered.length; i++) {
-          const event = buffered[i];
-          if (event.type === "message_start" && event.message.role === "user") continue;
-          onEvent(event);
+          // A user echo the snapshot already confirmed is filtered by the
+          // transcript's exact wire identity — never by role alone, so a real
+          // repeated same-text send still lands.
+          onEvent(buffered[i]);
         }
       }
       markTranscriptSeen(true);
@@ -2072,7 +2112,173 @@ function replayPendingAttachEvents(messages: readonly AgentMessage[]) {
   });
 }
 
-function landHistory(messages: AgentMessage[]) {
+function sameHistoryWatermark(a: HistoryWatermark | undefined, b: HistoryWatermark | undefined): boolean {
+  return Boolean(
+    a && b &&
+      a.file === b.file &&
+      a.size === b.size &&
+      a.mtimeMs === b.mtimeMs &&
+      a.messageCount === b.messageCount &&
+      a.editCount === b.editCount &&
+      a.editsSize === b.editsSize &&
+      a.editsMtimeMs === b.editsMtimeMs,
+  );
+}
+
+/** Whether the transcript on screen is a tail window with older file history still unread. */
+export function activeTranscriptHasEarlier(): boolean {
+  return transcript.earlierAvailable;
+}
+
+let hydratingEarlier = false;
+
+/**
+ * Reads the next older batch into a tail-first transcript. Batches are bounded
+ * by user-turn boundaries and prepended without rebuilding the tail window;
+ * the list's content-position maintenance keeps the viewport on the same row.
+ */
+export async function hydrateEarlierRows(turnBatch = 20): Promise<boolean> {
+  if (hydratingEarlier || !transcript.earlierAvailable) return false;
+  const target = transcript;
+  const represented = tailWindowMessageCounts.get(target);
+  const file = state()?.sessionFile ?? currentDaemonSession()?.file ?? ahead?.file;
+  if (represented === undefined || !file || !daemonClient) return false;
+  hydratingEarlier = true;
+  /** Publishes whatever was prepended; `grew` says whether rows were added. */
+  const publish = (grew: boolean) => {
+    shownVersion = -1;
+    markTranscriptSeen(true);
+    batch(() => {
+      flush();
+      reconcileTick.update((n) => n + 1);
+    });
+    return grew;
+  };
+  /** Nothing older can be read: retire the button so it cannot be pressed forever. */
+  const exhausted = () => {
+    target.earlierAvailable = false;
+    return publish(false);
+  };
+  const windows = [512 * 1024, 1024 * 1024, 2 * 1024 * 1024, 4 * 1024 * 1024];
+  try {
+    const persona = personaOf.get(target) ?? isPersonaSession();
+    const edits = persona ? await readSessionEdits(file) : [];
+    // A transcript loaded from a file tail knows where its window begins. Read
+    // the window ending exactly there: no overlap with what is on screen, no
+    // 4MB ceiling (each batch moves the head back), and whole turns throughout.
+    const headOffset = tailHeadOffset(target);
+    if (headOffset !== undefined && headOffset > 0) {
+      let snap: SessionSnapshot | undefined;
+      for (const bytes of windows) {
+        const read = await daemonClient.readFileTail(file, bytes, headOffset).catch(() => undefined);
+        if (!read) break;
+        snap = parseSessionTailSnapshot(read, { keepBackgroundTools: true, minTurns: turnBatch });
+        if (snap && snap.messages.length) break;
+        // The window reached the file's own first message line: nothing older is
+        // left, so a bigger window would read the same bytes again.
+        if (read.tailOffsetBytes <= tailReadHeadEnd(read)) break;
+      }
+      if (target !== transcript || !target.earlierAvailable) return false;
+      if (!snap || !snap.messages.length) return exhausted();
+      const nextHead = snap.headOffsetBytes ?? 0;
+      const pageMessages = persona ? applySessionEdits(snap.messages, edits, true) : snap.messages;
+      target.prependHistory(pageMessages, nextHead > 0);
+      tailWindowMessageCounts.set(target, represented + pageMessages.length);
+      anchorTailWindow(target, pageMessages);
+      rememberTailHead(target, nextHead);
+      if (nextHead <= 0) target.earlierAvailable = false;
+      return publish(true);
+    }
+    // No known window start (a tail that came from the agent rather than a file
+    // read). Scan a tail window large enough to cover the shown messages and
+    // stop at their first message by identity, so messages sent since the load
+    // are never prepended twice.
+    let snap: SessionSnapshot | undefined;
+    let wideMessages: AgentMessage[] = [];
+    let cutoff = 0;
+    for (const bytes of windows) {
+      const read = await daemonClient.readFileTail(file, bytes).catch(() => undefined);
+      if (!read) break;
+      const wide = parseSessionTailSnapshot(read, { keepBackgroundTools: true, minTurns: 1000 });
+      if (wide && wide.messages.length > represented) {
+        snap = wide;
+        wideMessages = persona ? applySessionEdits(wide.messages, edits, true) : wide.messages;
+        cutoff = olderCutoff(wideMessages, represented, tailWindowAnchors.get(target));
+        // Older messages are still behind this window: the shown tail covers all
+        // of it from its first line (`truncatedHead`), so widen rather than
+        // retire the button on a window that simply did not reach back far enough.
+        if (cutoff > 0 || wide.truncatedHead !== true) break;
+      } else if (!wide?.truncatedHead) {
+        break;
+      }
+      // The window already held the whole file: a wider one reads nothing new.
+      if (read.totalBytes <= bytes) break;
+    }
+    if (!snap || target !== transcript || !target.earlierAvailable) return false;
+    if (cutoff <= 0) return exhausted();
+    let start = 0;
+    let turns = 0;
+    for (let at = cutoff - 1; at >= 0; at--) {
+      const message = wideMessages[at] as AgentMessage & { turnStart?: boolean };
+      if (message.role !== "user" && message.turnStart !== true) continue;
+      turns++;
+      if (turns >= turnBatch) {
+        start = at;
+        break;
+      }
+    }
+    const batchMessages = wideMessages.slice(start, cutoff);
+    if (!batchMessages.length) return exhausted();
+    // Older history may still sit beyond this window: `truncatedHead` is the
+    // whole file's answer, not whether this batch reached index 0.
+    target.prependHistory(batchMessages, start > 0 || snap.truncatedHead === true);
+    tailWindowMessageCounts.set(target, represented + batchMessages.length);
+    anchorTailWindow(target, batchMessages);
+    if (start === 0) rememberTailHead(target, snap.headOffsetBytes);
+    return publish(true);
+  } catch {
+    return false;
+  } finally {
+    hydratingEarlier = false;
+  }
+}
+
+/**
+ * A warm switch that hit the history watermark has nothing to land: the rows
+ * on screen are already the agent's history. It still has to finish the change
+ * the way `landHistory` does — clearing `ahead` (or every live event after it
+ * is dropped as a destination still attaching), reconciling the queue, and
+ * settling the dim-out — so the conversation goes on receiving its stream.
+ */
+function confirmWarmHistory(watermark?: HistoryWatermark) {
+  withHydration(() => {
+    snapshotEpoch++;
+    clearLeavingGrace();
+    ahead = undefined;
+    early = false;
+    const file = state()?.sessionFile ?? currentDaemonSession()?.file;
+    const did = openDaemonId();
+    if (file) dirtyVisitedFiles.delete(file);
+    if (did) dirtyVisitedDaemons.delete(did);
+    if (watermark) transcriptWatermarks.set(transcript, watermark);
+    const waiting = queue();
+    if (waiting.steering.length || waiting.followUp.length) transcript.reconcileQueue(waiting.steering, waiting.followUp);
+    shownVersion = -1;
+    markTranscriptSeen();
+    batch(() => {
+      flush();
+      reconcileTick.update((n) => n + 1);
+      if (snapPending()) snapPending.set(false);
+      if (leaving()) {
+        leaving.set(false);
+        arrived.update((n) => n + 1);
+      }
+      landed.update((n) => n + 1);
+    });
+  });
+}
+
+function landHistory(messages: AgentMessage[], tailWindow = false, watermark?: HistoryWatermark) {
   withHydration(() => {
     snapshotEpoch++;
     clearLeavingGrace();
@@ -2086,11 +2292,47 @@ function landHistory(messages: AgentMessage[]) {
     ahead = undefined;
     early = false;
     const targetPersona = held ? Boolean(held.persona) : isPersonaSession();
+    const representedTail = tailWindowMessageCounts.get(transcript);
+    if (transcript.earlierAvailable && representedTail !== undefined) {
+      const cutoff = messages.length - representedTail;
+      if (cutoff >= 0) {
+        const suffix = new Transcript(() => activeLanguage(), { persona: () => targetPersona });
+        suffix.load(messages.slice(cutoff), working);
+        if (sameVisualRows(suffix.rows(), transcript.rows())) {
+          // The agent's authoritative history confirms exactly the tail already
+          // on screen. Keep that window and its row objects instead of paying a
+          // full-history rebuild only to discard it as visually identical.
+          if (file) dirtyVisitedFiles.delete(file);
+          if (did) dirtyVisitedDaemons.delete(did);
+          if (watermark) transcriptWatermarks.set(transcript, watermark);
+          const waiting = queue();
+          if (waiting.steering.length || waiting.followUp.length) transcript.reconcileQueue(waiting.steering, waiting.followUp);
+          shownVersion = -1;
+          batch(() => {
+            flush();
+            reconcileTick.update((n) => n + 1);
+            if (snapPending()) snapPending.set(false);
+            if (leaving()) {
+              leaving.set(false);
+              arrived.update((n) => n + 1);
+            }
+            landed.update((n) => n + 1);
+          });
+          return;
+        }
+      }
+    }
     const fresh = new Transcript(() => activeLanguage(), { persona: () => (held ? Boolean(held.persona) : targetPersona) });
     personaOf.set(fresh, targetPersona);
     adoptRememberedConversationKey(fresh, file, did);
     // A session the daemon kept working is still on its last turn: nothing in it has stopped.
     fresh.load(messages, working);
+    if (tailWindow) {
+      fresh.earlierAvailable = true;
+      tailWindowMessageCounts.set(fresh, messages.length);
+      anchorTailWindow(fresh, messages);
+    }
+    if (watermark) transcriptWatermarks.set(fresh, watermark);
     restoreBurstMemories(fresh, file, did);
     // The conversation as it last stood on screen, when it is still held: shown ahead, or set aside under its file / daemon id.
     let before = shown
@@ -2134,6 +2376,10 @@ function landHistory(messages: AgentMessage[]) {
       }
       if (shown) {
         if (snapPending()) snapPending.set(false);
+        // The stash shown ahead is confirmed as the agent's own history: record
+        // the watermark it answered for, or every later warm switch must read
+        // the whole history again.
+        if (watermark) transcriptWatermarks.set(transcript, watermark);
         return;
       }
       transcript = before;
@@ -2144,6 +2390,7 @@ function landHistory(messages: AgentMessage[]) {
       }
       transcript = fresh;
     }
+    if (watermark) transcriptWatermarks.set(transcript, watermark);
     // The queue is shown in the conversation alone: one that landed before its history stands in it all the same.
     const waiting = queue();
     if (waiting.steering.length || waiting.followUp.length) transcript.reconcileQueue(waiting.steering, waiting.followUp);
@@ -2191,6 +2438,12 @@ function landSnapshot(file: string | undefined, daemonId: string | undefined, sn
     adoptRememberedConversationKey(fresh, file, daemonId);
     const working = held?.status === "working" || held?.status === "blocked";
     fresh.load(snap.messages, working);
+    fresh.earlierAvailable = snap.truncatedHead === true;
+    if (snap.truncatedHead) {
+      tailWindowMessageCounts.set(fresh, snap.messages.length);
+      anchorTailWindow(fresh, snap.messages);
+      rememberTailHead(fresh, snap.headOffsetBytes);
+    }
     restoreBurstMemories(fresh, file, daemonId);
     let prior = (file ? visited.get(file) : undefined) ?? (daemonId ? visitedByDaemon.get(daemonId) : undefined);
     if (prior && personaOf.get(prior) !== undefined && personaOf.get(prior) !== targetPersona) {
@@ -2214,7 +2467,10 @@ function landSnapshot(file: string | undefined, daemonId: string | undefined, sn
       bashRunning.set(false);
       activity.set(working ? daemonActivityOf(held, fresh.rows()) : { kind: "idle" });
       queue.set({ steering: [], followUp: [] });
-      dialogs.set([]);
+      // `dialogs` is deliberately left alone: a dialog waiting on the destination
+      // is the session's own, replayed by its attach, and this file read may land
+      // after that replay (the two are in flight together). The prompts of the
+      // session being left were let go of when the change started (`launch`).
       statuses.set({});
       widgets.set({});
       flush();
@@ -2230,6 +2486,19 @@ function landSnapshot(file: string | undefined, daemonId: string | undefined, sn
 }
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+/** Harness/perf probe: one ordered event per boot/launch boundary. */
+export const bootEvents: Array<{ name: string; at: number }> = [];
+let bootProbeEnabled = false;
+export function setBootProbeEnabled(enabled: boolean) {
+  bootProbeEnabled = enabled;
+  if (!enabled) bootEvents.length = 0;
+}
+export function markBoot(name: string) {
+  if (!bootProbeEnabled) return;
+  if (bootEvents.length >= 300) bootEvents.splice(0, bootEvents.length - 299);
+  bootEvents.push({ name, at: performance.now() });
+}
 
 const STARTUP_RPC_TIMEOUT_MS = 20_000;
 
@@ -3011,6 +3280,7 @@ function teardownStore() {
 
 /** Starts pipi, probes installed coding agents, and launches the preferred agent harness. */
 export async function boot() {
+  markBoot("boot:start");
   const g = globalThis as Record<string, unknown>;
   const prevTeardown = g[STORE_TEARDOWN_KEY] as (() => void) | undefined;
   prevTeardown?.();
@@ -3020,7 +3290,9 @@ export async function boot() {
   unlistenWorkspaces = onWorkspacesChange(pushWorkspaces);
 
   await loadPrefs();
+  markBoot("boot:prefs");
   await loadPipInteractions();
+  markBoot("boot:pipInteractions");
   batch(() => {
     currentAgentId.set(preferredAgentId());
     currentRuntimeMode.set(preferredRuntimeMode());
@@ -3029,12 +3301,9 @@ export async function boot() {
   });
   void refreshAgents();
   await start(lastProject(), undefined, preferredAgentId());
-  if (phase().name !== "failed") {
-    void refreshAllWorkspaceSessions();
-    void refreshUsageStats();
-  }
-  // Found ahead of the first file card, so its button is right the moment it shows.
-  void warmEditors();
+  // Editor discovery is useful for file cards, not for first paint: let the
+  // conversation land, then probe during boot idle.
+  setTimeout(() => void warmEditors(), 3000);
   startAppUpdateChecks();
 }
 
@@ -3042,6 +3311,7 @@ export async function refreshAgents() {
   const probe = backend().probeAgents;
   if (!probe) return;
   try {
+    if (backend().connectDaemon) await ensureDaemon();
     const found = await probe({
       overrides: storedAgentOverrides(),
       customAgents: storedCustomAgents(),
@@ -3094,6 +3364,7 @@ async function launch(
   daemonId?: string,
   freshDaemonRecord = false,
 ) {
+  markBoot("launch:start");
   const mine = ++generation;
   closeActive();
   if (flushFrame !== undefined) cancelAnimationFrame(flushFrame);
@@ -3124,6 +3395,9 @@ async function launch(
       activity.set({ kind: "idle" });
     }
     queue.set({ steering: [], followUp: [] });
+    // The session being left lets go of its prompts here, before its successor
+    // attaches: whatever the destination is waiting on arrives in its own attach's
+    // replay, and a landing (`landSnapshot`) that comes after must keep it.
     dialogs.set([]);
     statuses.set({});
     widgets.set({});
@@ -3153,7 +3427,9 @@ async function launch(
 
   try {
     const agentLabel = spec?.name ?? "Pi";
+    markBoot("launch:beforeConnect");
     const started = await connect(cwd, effectiveAgentId, mine, reopen, daemonId, freshDaemonRecord);
+    markBoot("launch:afterConnect");
     if (!started) return;
     if ((reopen || daemonId) && !preserveRows) {
       let first = await withStartupTimeout(started.request("get_state"), agentLabel);
@@ -3174,15 +3450,24 @@ async function launch(
       const retry = autoRetryChoice();
       if (retry !== undefined) request("set_auto_retry", { enabled: retry }).catch(() => undefined);
       // The daemon already put the process on `reopen`'s session file before answering the attach.
+      const preliminarilyHeld = currentDaemonSession()?.status;
+      const preliminarilyActive = Boolean(first.isStreaming) || preliminarilyHeld === "working" || preliminarilyHeld === "blocked";
+      const warmTranscript = ahead?.transcript;
+      const watermarkHit =
+        !preliminarilyActive &&
+        warmTranscript !== undefined &&
+        sameHistoryWatermark(transcriptWatermarks.get(warmTranscript), first.historyWatermark);
       const [, history] = await Promise.all([
         refreshState(),
-        withStartupTimeout(displayHistory(started, effectiveAgentId), agentLabel),
+        watermarkHit
+          ? Promise.resolve(undefined)
+          : withStartupTimeout(displayHistory(started, effectiveAgentId, 60), agentLabel),
       ]);
       if (mine !== generation) return;
       const current = state() ?? first;
       const heldStatus = currentDaemonSession()?.status;
       const activeRun = Boolean(current.isStreaming) || heldStatus === "working" || heldStatus === "blocked";
-      if (history.messages.length === 0 && !activeRun && !ahead) {
+      if (!watermarkHit && history && history.messages.length === 0 && !activeRun && !ahead) {
         // An empty at-rest session lands on Welcome rather than a transcript: resolve
         // models and user choices before publishing `"ready"`, as `finishFreshLaunch` does.
         await Promise.all([refreshModels(effectiveAgentId), refreshLevels()]);
@@ -3198,13 +3483,13 @@ async function launch(
             running.set(false);
             activity.set({ kind: "idle" });
             phase.set({ name: "ready" });
-            landHistory(history.messages);
+            landHistory(history.messages, history.truncatedHead === true, history.historyWatermark);
             replayPendingAttachEvents(history.messages);
           });
         });
         if ((resolved ?? base)?.sessionFile) reportSessionFile();
         const listCwd = projectCwdOf(cwd, currentDaemonSession());
-        void Promise.all([refreshCommands(), refreshSessions(listCwd), refreshCredentials(), refreshGitWorkspace(cwd), refreshStats()]).catch(failLaunch);
+        void Promise.all([refreshCommands(), refreshAllWorkspaceSessions([listCwd]), refreshCredentials(), refreshGitWorkspace(cwd), refreshStats()]).catch(failLaunch);
         return;
       }
       withHydration(() => {
@@ -3219,8 +3504,9 @@ async function launch(
             activity.set({ kind: "idle" });
           }
           phase.set({ name: "ready" });
-          landHistory(history.messages);
-          replayPendingAttachEvents(history.messages);
+          if (history) landHistory(history.messages, history.truncatedHead === true, history.historyWatermark);
+          else if (watermarkHit) confirmWarmHistory(first.historyWatermark);
+          replayPendingAttachEvents(history?.messages ?? []);
         });
       });
       if ((state() ?? first).sessionFile) reportSessionFile();
@@ -3229,16 +3515,20 @@ async function launch(
       return;
     }
     // Fresh launch: issue `get_state`, models, and thinking levels in parallel to eliminate the serial waterfall.
+    markBoot("launch:beforeFreshRpc");
     const [first] = await Promise.all([
       withStartupTimeout(started.request("get_state"), agentLabel),
       refreshModels(effectiveAgentId),
       refreshLevels(effectiveAgentId),
     ]);
+    markBoot("launch:afterFreshRpc");
     if (mine !== generation) return;
     rememberProject(projectCwdOf(cwd, currentDaemonSession()));
     const retry = autoRetryChoice();
     if (retry !== undefined) request("set_auto_retry", { enabled: retry }).catch(() => undefined);
+    markBoot("launch:beforeFinishFresh");
     await finishFreshLaunch(started, first, agentLabel);
+    markBoot("launch:afterFinishFresh");
   } catch (error) {
     failLaunch(error);
   }
@@ -3251,19 +3541,20 @@ async function launch(
    */
   async function finishFreshLaunch(started: PiClient, first: SessionState, agentLabel: string) {
     const listCwd = projectCwdOf(cwd, currentDaemonSession());
-    void Promise.all([refreshCommands(), refreshSessions(listCwd), refreshCredentials(), refreshGitWorkspace(cwd)]);
+    void Promise.all([refreshCommands(), refreshAllWorkspaceSessions([listCwd]), refreshCredentials(), refreshGitWorkspace(cwd)]);
     // A brand-new empty session (`messageCount === 0`) has no history to fetch; skip the round trip.
     const history =
       preserveRows
         ? undefined
         : (first.messageCount ?? 0) > 0
-          ? await withStartupTimeout(displayHistory(started, effectiveAgentId), agentLabel)
+          ? await withStartupTimeout(displayHistory(started, effectiveAgentId, 60), agentLabel)
           : { messages: [] };
     if (mine !== generation) return;
     const chosen = await applySessionChoices(first, false);
     if (mine !== generation) return;
     const resolved = await applyThinkingChoice(chosen, false);
     if (mine !== generation) return;
+    markBoot("launch:beforeReadyBatch");
     withHydration(() => {
       batch(() => {
         state.set(resolved);
@@ -3271,12 +3562,13 @@ async function launch(
         if (preserveRows) {
           scrollToEnd.set(0);
         } else if (history) {
-          landHistory(history.messages);
+          landHistory(history.messages, history.truncatedHead === true, history.historyWatermark);
           replayPendingAttachEvents(history.messages);
         }
       });
     });
     if (!history) clearPendingAttach();
+    markBoot("launch:readyPublished");
     reportSessionFile();
     const untouchedEmptyDraft = !preserveRows && (first.messageCount ?? 0) === 0 && (history?.messages.length ?? 0) === 0;
     if (!untouchedEmptyDraft) requestPrewarm(cwd, effectiveAgentId);
@@ -3289,7 +3581,7 @@ async function launch(
     await Promise.all([
       refreshModels(effectiveAgentId),
       refreshCommands(),
-      refreshSessions(listCwd),
+      refreshAllWorkspaceSessions([listCwd]),
       refreshCredentials(),
       refreshGitWorkspace(cwd),
     ]);
@@ -3317,10 +3609,12 @@ async function launch(
  * `undefined` when another start overtook this one (`mine`).
  */
 async function connect(cwd: string, agentId: string, mine: number, reopen?: string, daemonId?: string, freshDaemonRecord = false): Promise<PiClient | undefined> {
+  markBoot("connect:start");
   const spec = agents().find((a) => a.id === agentId);
   const driver = spec?.driver ?? (agentId === "pi" ? "pi" : "acp");
   const agentLabel = spec?.name ?? "Pi";
   const daemon = await ensureDaemon();
+  markBoot("connect:daemon");
   if (mine !== generation) return undefined;
   if (!daemon) throw new Error(tr("The session daemon is not running", "会话守护进程未运行"));
   const customCfg = storedCustomAgents().find((c) => c.id === agentId);
@@ -3365,6 +3659,7 @@ async function connect(cwd: string, agentId: string, mine: number, reopen?: stri
   } finally {
     pendingAttachTags.delete(mine);
   }
+  markBoot("connect:attached");
   const { transport, session } = attached;
 
   if (mine !== generation) {
@@ -3445,7 +3740,7 @@ function revive(agentLabel: string, cutShort: boolean, lost: Extract<Phase, { na
       if (retry !== undefined) started.request("set_auto_retry", { enabled: retry }).catch(() => undefined);
       const [next, history] = await Promise.all([
         withStartupTimeout(started.request("get_state"), agentLabel),
-        withStartupTimeout(displayHistory(started, agentId), agentLabel),
+        withStartupTimeout(displayHistory(started, agentId, 60), agentLabel),
       ]);
       if (mine !== generation) return;
       state.set(next);
@@ -4021,6 +4316,17 @@ export function updateAutoArchiveDays(days: AutoArchiveDays) {
   if (days > 0) applyAutoArchive();
 }
 
+/** Marks a parked `visited` transcript dirty when a fresh workspace scan shows newer file metadata than its watermark, preserving its warm `conversationKey` baseline. */
+function invalidateChangedVisited(item: SessionSummary, old: SessionSummary | undefined, openPath: string | undefined) {
+  if (item.path === openPath || !old) return;
+  if (old.modified === item.modified && old.messageCount === item.messageCount) return;
+  const held = visited.get(item.path);
+  if (!held) return;
+  const wm = transcriptWatermarks.get(held);
+  if (wm && wm.mtimeMs >= item.modified && wm.messageCount >= item.messageCount) return;
+  dirtyVisitedFiles.add(item.path);
+}
+
 /** Reads the saved sessions of `cwd` once; `refreshSessions` owns coalescing callers above this. */
 async function readSessions(cwd: string) {
   try {
@@ -4031,10 +4337,7 @@ async function readSessions(cwd: string) {
       const openPath = activeSessionFile();
       const prevByPath = new Map(prev.map((s) => [s.path, s]));
       for (const item of reconciled) {
-        const old = prevByPath.get(item.path);
-        if (item.path !== openPath && old && (old.modified !== item.modified || old.messageCount !== item.messageCount)) {
-          visited.delete(item.path);
-        }
+        invalidateChangedVisited(item, prevByPath.get(item.path), openPath);
       }
     }
     if (reconciled !== prev) {
@@ -4126,11 +4429,12 @@ export function refreshSessions(cwd = activeProjectPath()): Promise<void> {
 }
 
 /** Reads saved sessions across all open sidebar project folders (plus folders with archived sessions). */
-export async function refreshAllWorkspaceSessions() {
+export async function refreshAllWorkspaceSessions(extraCwds: string[] = []) {
+  markBoot("sessions:refreshAllStart");
   const archivedCwds = Object.values(archivedSessions())
     .map((m) => m.cwd)
     .filter((c): c is string => !!c);
-  const cwds = [...new Set([workspace(), ...recentWorkspaces(), chatFolder(), ...archivedCwds].filter(Boolean))];
+  const cwds = [...new Set([workspace(), activeProjectPath(), ...recentWorkspaces(), chatFolder(), ...archivedCwds, ...extraCwds].filter(Boolean))];
   if (!cwds.length) return;
   try {
     const b = backend();
@@ -4146,10 +4450,7 @@ export async function refreshAllWorkspaceSessions() {
         if (prev && reconciled !== prev) {
           const prevByPath = new Map(prev.map((s) => [s.path, s]));
           for (const item of reconciled) {
-            const old = prevByPath.get(item.path);
-            if (item.path !== openPath && old && (old.modified !== item.modified || old.messageCount !== item.messageCount)) {
-              visited.delete(item.path);
-            }
+            invalidateChangedVisited(item, prevByPath.get(item.path), openPath);
           }
         }
         if (reconciled !== prev) {
@@ -4168,9 +4469,11 @@ export async function refreshAllWorkspaceSessions() {
         sessionsLoaded.set(true);
       }
       if (mapChanged) applyAutoArchive();
+      markBoot("sessions:refreshAllEnd");
       return;
     }
     await Promise.all(cwds.map((cwd) => refreshSessions(cwd)));
+    markBoot("sessions:refreshAllEnd");
   } catch (error) {
     if (phase().name !== "failed") {
       toast("warning", `${tr("Could not list workspace sessions", "无法读取各项目的会话列表")}: ${message(error)}`);
@@ -4188,17 +4491,18 @@ export async function refreshCredentials() {
 
 /** External bridges already return the full display stream, including their pending turn.
  * Native Pi's get_messages is model context; get_entries is the unabridged session tree. */
-async function displayHistory(from: PiClient, agentId: string): Promise<{ messages: AgentMessage[] }> {
+async function displayHistory(from: PiClient, agentId: string, tailMessages?: number): Promise<{ messages: AgentMessage[]; truncatedHead?: boolean; historyWatermark?: HistoryWatermark }> {
+  const args = tailMessages !== undefined ? { tailMessages } : undefined;
   if (agentId === "pi") {
     try {
-      const { entries, leafId } = await from.request("get_entries");
-      return { messages: piHistoryMessages(entries, leafId) };
+      const { entries, leafId, truncatedHead, historyWatermark } = await from.request("get_entries", args ?? {});
+      return { messages: piHistoryMessages(entries, leafId), truncatedHead, historyWatermark };
     } catch (error) {
       // Older Pi versions predate get_entries. Do not mask an actual history read failure.
       if (!(error instanceof PiError && /unknown command/i.test(error.message))) throw error;
     }
   }
-  return from.request("get_messages");
+  return from.request("get_messages", args ?? {});
 }
 
 /**
@@ -4208,8 +4512,8 @@ async function displayHistory(from: PiClient, agentId: string): Promise<{ messag
  */
 async function syncSession() {
   if (!client) throw new PiError("history", tr("Agent is not running", "智能体未运行"));
-  const [, history] = await Promise.all([refreshState(), displayHistory(client, currentAgentId())]);
-  landHistory(history.messages);
+  const [, history] = await Promise.all([refreshState(), displayHistory(client, currentAgentId(), 60)]);
+  landHistory(history.messages, history.truncatedHead === true, history.historyWatermark);
   reportSessionFile();
   void refreshLevels();
   void refreshStats();
@@ -4376,6 +4680,12 @@ function onEvent(event: SessionEvent, source?: PiClient) {
     return;
   }
   transcript.apply(event);
+  // A tail window's represented count follows what its own stream commits, so a
+  // later upward scroll still knows where the shown window ends in the file.
+  if (event.type === "message_end" && transcript.earlierAvailable) {
+    const count = tailWindowMessageCounts.get(transcript);
+    if (count !== undefined) tailWindowMessageCounts.set(transcript, count + 1);
+  }
 
   const publishActivity = (next: Activity) => {
     if (sameActivity(activity(), next)) return false;
@@ -5498,14 +5808,34 @@ async function runBash(command: string, excludeFromContext: boolean) {
 
 /** Whether stop owns the current surface: a run, a shell command, child work, startup, or a stop in progress. */
 export const canStop = computed(() => {
+  if (snapPending()) {
+    const shownId = visibleSurfaceDaemonId();
+    const shown = shownId ? daemonSessionOfId(shownId) : undefined;
+    return Boolean(
+      isBashRunning() ||
+        waitingCount() > 0 ||
+        isStopping() ||
+        shown?.starting ||
+        shown?.status === "working" ||
+        shown?.status === "blocked" ||
+        (!shown && isRunning()) ||
+        reviving(),
+    );
+  }
   const target = headingDaemonSession() ?? currentDaemonSession();
+  const warmIdleAttach =
+    !leaving() &&
+    Boolean(target?.loaded) &&
+    target?.starting !== true &&
+    target?.status !== "working" &&
+    target?.status !== "blocked";
   return Boolean(
     isRunning() ||
       isBashRunning() ||
       waitingCount() > 0 ||
       isStopping() ||
       target?.starting ||
-      phase().name === "starting" ||
+      (phase().name === "starting" && !warmIdleAttach) ||
       reviving(),
   );
 });
@@ -6045,7 +6375,9 @@ async function openSessionFile(path: string, ownerAgentId?: string) {
     ownerAgentId ||
     (path.endsWith(".pipi-agent.jsonl") ? findKnownSessionSummary(path)?.agentId : "pi");
   if (!neededAgent && path.endsWith(".pipi-agent.jsonl")) {
-    const snap = await backend().readSessionSnapshot(path).catch(() => undefined);
+    const snap = await backend()
+      .readSessionSnapshot(path, { keepBackgroundTools: Boolean(held?.loaded), persona: Boolean(held?.persona) })
+      .catch(() => undefined);
     if (snap) prefetchedSnapshots.set(path, snap);
     neededAgent = snap?.agentId;
   }
@@ -6528,8 +6860,7 @@ export function showSettings(section: SettingsSection = "general") {
   if (cur.name !== "settings" || cur.section !== section || cur.agent !== undefined) {
     view.set({ name: "settings", section });
   }
-  if (section === "usage" || !usageLoaded()) void refreshUsageStats();
-  if (section === "automations") void loadAutomations();
+  if (section === "usage") void refreshUsageStats();
 }
 
 /** Opens Settings on one agent's configuration (the active agent's by default): every agent is set up under Agents. */
@@ -6539,11 +6870,12 @@ export function showAgentSettings(agentId: string = currentAgentId()) {
   if (cur.name !== "settings" || cur.section !== "agents" || cur.agent !== agentId) {
     view.set({ name: "settings", section: "agents", agent: agentId });
   }
-  if (!usageLoaded()) void refreshUsageStats();
 }
 
 /** Leaves Settings for the surface it covered, defaulting to the chat when it came from nowhere else. */
 export function leaveSettings() {
+  // Escape and the layer's own close can both answer one key press: the second finds Settings already gone.
+  if (view().name !== "settings") return;
   const back = surfaceBeforeSettings;
   surfaceBeforeSettings = null;
   if (back?.name === "doc") view.set(back);

@@ -1,9 +1,12 @@
 import { Animated, cleanup, createAnimatedValue, effect, Image, openUrl, reduceMotion, Scroll, signal, Text, untracked, View } from "nsh";
 import type { JSX, ScrollEvent, ViewRef } from "nsh";
-import { Collapsible, TextView } from "nsh/base";
+import { Button as BaseButton, Collapsible, TextView } from "nsh/base";
 import { Menu } from "nsh/desktop";
 import { sourceIcon } from "../lib/automation";
+import type { AutomationReceipt } from "../lib/automation-receipt";
+import { automationOf, automationsReady, openAutomationDetail, openAutomationLink } from "../store/triggers";
 import { clip, clockTime } from "../lib/format";
+import { CHAT_PROSE_MEASURE, CHAT_STAGE, CODING_USER_BUBBLE_CAPS, SMS_USER_BUBBLE_CAPS } from "../lib/layout";
 import { activeLanguage, tr, tf, tp } from "../lib/i18n";
 import { type DocPart, replyExcerpt, splitDocMessage } from "../lib/doc-wire";
 import { edgeFadeMask } from "../lib/scroll-mask";
@@ -56,6 +59,7 @@ import {
   retryFailedMessage,
   takeQueued,
   transcriptRows,
+  hydrateEarlierRows,
   workspacePath,
 } from "../store/app";
 import { backend } from "../store/backend";
@@ -131,15 +135,8 @@ export function onFoldSettled(fn: () => void) {
 
 /** The rows each turn's fold shows, by row id, with their place among them: set by the chat with every projection. */
 let processTurns = new Map<string, { turn: string; at: number }>();
-export function setProcessTurns(rows: ReadonlyMap<string, string>) {
-  const next = new Map<string, { turn: string; at: number }>();
-  const counts = new Map<string, number>();
-  for (const [id, turn] of rows) {
-    const at = counts.get(turn) ?? 0;
-    counts.set(turn, at + 1);
-    next.set(id, { turn, at });
-  }
-  processTurns = next;
+export function setProcessTurns(rows: ReadonlyMap<string, { turn: string; at: number }>) {
+  processTurns = rows as Map<string, { turn: string; at: number }>;
 }
 
 /**
@@ -214,6 +211,27 @@ function recallQueuedRow(row: Extract<Row, { kind: "user" }>, edit: boolean) {
 export function trackFoldState() {
   closingTurns();
   autoFoldCommit();
+}
+
+let foldToken: { key: number; choices?: Record<string, boolean>; closing: Record<string, "arming" | "collapsing">; commit: number } | undefined;
+
+/** Opaque, identity-stable projection token for every signal-backed fold input. */
+export function foldProjectionToken() {
+  const key = conversationKey();
+  const chosenForConversation = choices()[key];
+  const closing = closingTurns();
+  const commit = autoFoldCommit();
+  if (
+    foldToken &&
+    foldToken.key === key &&
+    foldToken.choices === chosenForConversation &&
+    foldToken.closing === closing &&
+    foldToken.commit === commit
+  ) {
+    return foldToken;
+  }
+  foldToken = { key, choices: chosenForConversation, closing, commit };
+  return foldToken;
 }
 
 /** Whether `id`'s process rows stay mounted in `displayRows` while collapsing to 0pt. */
@@ -746,7 +764,8 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
   const said = () => parts().said;
   const fileMedia = () => parts().files.map((file, idx) => fileAttachmentToMedia(file, `${props.row.id}:att:${idx}`));
   const applyMeasuredLines = (n: number) => {
-    if (noteUserMeasuredLines(said(), readingSize(), n) && isSms()) invalidateSmsThrowTarget(props.row.id, props.presence?.throwSurface);
+    const wasFolded = folded();
+    if (noteUserMeasuredLines(said(), readingSize(), n) && isSms() && folded() !== wasFolded) invalidateSmsThrowTarget(props.row.id, props.presence?.throwSurface);
   };
   const foldable = () => {
     const measured = measuredUserLineCount(said(), readingSize());
@@ -941,13 +960,15 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
     );
   };
 
+  const caps = () => (isSms() ? SMS_USER_BUBBLE_CAPS : CODING_USER_BUBBLE_CAPS);
+
   return (
     <View ref={(node: ViewRef) => hostNode.set(node)} class="group items-end">
       <View
-        class={`${isSms() ? "max-w-[72%]" : "max-w-[70%]"} items-end`}
+        class={caps()[0]}
         style={isSms() ? smsEntrance : undefined}
       >
-        <View class="max-w-full items-end gap-1.5" style={{ opacity: bubbleOpacity, transform: [{ translateY: deliveryLift }] }}>
+        <View class={`${caps()[1]} items-end gap-1.5`} style={{ opacity: bubbleOpacity, transform: [{ translateY: deliveryLift }] }}>
           {isPersonaSession() && props.row.reply ? <PipQuotePreview reply={props.row.reply} side="right" /> : null}
           <View
             ref={(node: ViewRef | undefined) => clusterNode.set(node)}
@@ -1366,7 +1387,7 @@ function ThinkingRow(props: { row: Extract<Row, { kind: "thinking" }>; defaultOp
 /** Reasoning, unfolded: quiet prose on a hairline. */
 function ReasoningBody(props: { text: string }) {
   return (
-    <View class="mb-1 border-l border-hairline py-1 pl-3.5" selectable>
+    <View class={`mb-1 ${CHAT_PROSE_MEASURE} border-l border-hairline py-1 pl-3.5`} selectable>
       <Text class={`${readingType("sm")} leading-relaxed text-muted-foreground`}>{props.text.trim()}</Text>
     </View>
   );
@@ -1761,8 +1782,8 @@ function NoticeRow(props: { row: Extract<Row, { kind: "notice" }> }) {
     const open = () => isOpen(detailId(), false);
     const error = () => props.row.tone === "error";
     return (
-      <View class="max-w-[82%] self-center">
-        <View selectable class={`items-center rounded-2xl corner-squircle px-3 py-1.5 ${error() ? "bg-destructive/8" : "bg-muted/70"}`}>
+      <View class="flex-row max-w-[82%] self-center">
+        <View selectable class={`shrink max-w-130 items-center rounded-2xl corner-squircle px-3 py-1.5 ${error() ? "bg-destructive/8" : "bg-muted/70"}`}>
           <View
             role={props.row.text ? "button" : undefined}
             onPress={props.row.text ? () => toggle(detailId(), false) : undefined}
@@ -1824,11 +1845,9 @@ function SummaryRow(props: { row: Extract<Row, { kind: "summary" }> }) {
         </View>
       }
     >
-      <View role="button" onPress={() => toggle(props.row.id, false)} accessibilityState={{ expanded: open() }} class={`${uiHeight(28)} select-none flex-row items-center gap-3 rounded-md corner-squircle ${FOCUS_RING}`}>
-        <View class="h-px flex-1 bg-border" />
+      <View role="button" onPress={() => toggle(props.row.id, false)} accessibilityState={{ expanded: open() }} class={`${uiHeight(28)} select-none flex-row items-center justify-center gap-3 rounded-md corner-squircle ${FOCUS_RING}`}>
         <Icon name="compact" size={14} tone="subtle" />
         <Text class={`${uiType("xs")} text-muted-foreground`}>{props.row.title}</Text>
-        <View class="h-px flex-1 bg-border" />
       </View>
     </Collapsible>
   );
@@ -1894,6 +1913,7 @@ function DeliveryRow(props: { row: DeliveryItem }) {
             tableScrollbar={false}
             classes={detailProse()}
             onLinkPress={({ url }) => {
+              if (openAutomationLink(url)) return;
               const resolved = resolveMediaTarget(url, workspacePath(), backend().home());
               if (resolved?.path) void openLocalFile(resolved.path);
               else void openUrl(url);
@@ -1927,9 +1947,8 @@ function DeliveryRow(props: { row: DeliveryItem }) {
         onPress={() => toggle(props.row.id, false)}
         accessibilityState={{ expanded: open() }}
         accessibilityLabel={label()}
-        class={`${uiHeight(28)} select-none flex-row items-center gap-3 rounded-md corner-squircle ${FOCUS_RING}`}
+        class={`${uiHeight(28)} select-none flex-row items-center justify-center gap-3 rounded-md corner-squircle ${FOCUS_RING}`}
       >
-        <View class="h-px flex-1 bg-border" />
         <Icon name="agents" size={14} tone="brand-text" />
         <Text class={`max-w-96 truncate ${uiType("xs")} text-muted-foreground`}>{label()}</Text>
         <If when={props.row.status === "blocked"}>
@@ -1941,7 +1960,6 @@ function DeliveryRow(props: { row: DeliveryItem }) {
           label={tf("Open {fromTitle}", "打开「{fromTitle}」", {"fromTitle": props.row.fromTitle})}
           onPress={() => openDaemonSession(props.row.from)}
         />
-        <View class="h-px flex-1 bg-border" />
       </View>
     </Collapsible>
   );
@@ -1973,6 +1991,16 @@ function EventRow(props: { row: EventItem }) {
           <If when={media().length > 0}>
             <MediaGallery items={media()} compact />
           </If>
+          <If when={automationOf(props.row.trigger)}>
+            <BaseButton
+              testID="event-open-automation"
+              onPress={() => openAutomationDetail(props.row.trigger)}
+              class={`${uiHeight(22)} flex-row items-center gap-1 self-end rounded-md corner-squircle px-1.5 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
+            >
+              <Text class={`${uiType("xs")} text-muted-foreground`}>{tr("View Automation", "查看自动化")}</Text>
+              <Icon name="external" size={11} tone="muted-foreground" />
+            </BaseButton>
+          </If>
         </View>
       }
     >
@@ -1982,9 +2010,8 @@ function EventRow(props: { row: EventItem }) {
         onPress={() => toggle(props.row.id, false)}
         accessibilityState={{ expanded: open() }}
         accessibilityLabel={label()}
-        class={`${uiHeight(28)} select-none flex-row items-center gap-3 rounded-md corner-squircle ${FOCUS_RING}`}
+        class={`${uiHeight(28)} select-none flex-row items-center justify-center gap-3 rounded-md corner-squircle ${FOCUS_RING}`}
       >
-        <View class="h-px flex-1 bg-border" />
         <Icon name={sourceIcon(props.row.source as TriggerSourceType)} size={14} tone="brand-text" />
         <Text testID="event-name" class={`max-w-56 shrink-0 truncate ${uiType("xs")} font-medium text-muted-foreground`}>
           {title()}
@@ -2000,9 +2027,43 @@ function EventRow(props: { row: EventItem }) {
         <View class={`shrink-0 transition-all duration-200 ease-out-quint motion-reduce:transition-none ${open() ? "rotate-90 opacity-100" : "opacity-60"}`}>
           <Icon name="chevronRight" size={12} tone="subtle" />
         </View>
-        <View class="h-px flex-1 bg-border" />
       </View>
     </Collapsible>
+  );
+}
+
+/**
+ * An automation an agent made or changed, as the chat says it: one quiet
+ * centered line of text, no frame — the verb, a bolt, the trigger's name as it is
+ * now — that opens the trigger in the window's automation layer. Once the
+ * trigger is gone it stays, greyed and marked deleted, and opens nothing.
+ */
+function AutomationReceiptRow(props: { receipt: AutomationReceipt }) {
+  const live = () => automationOf(props.receipt.triggerId);
+  const gone = () => automationsReady() && !live();
+  const name = () => live()?.name ?? props.receipt.name;
+  const verb = () => (props.receipt.action === "updated" ? tr("Updated automation", "已更新自动化") : tr("Created automation", "已创建自动化"));
+  return (
+    <View class="w-full flex-row items-center justify-center">
+      <BaseButton
+        testID={`automation-receipt-${props.receipt.triggerId}`}
+        disabled={gone()}
+        accessibilityLabel={`${verb()} ${name()}`}
+        onPress={() => openAutomationDetail(props.receipt.triggerId)}
+        class={`group max-w-full flex-row items-center gap-1 rounded-md px-1 py-0.5 ${FOCUS_RING} active:opacity-70 disabled:opacity-55`}
+      >
+        <Text class={`shrink-0 ${uiType("sm")} text-subtle`}>{verb()}</Text>
+        <View class="ml-1.5 shrink-0">
+          <Icon name="bolt" size={13} tone="muted-foreground" />
+        </View>
+        <Text testID="automation-receipt-name" class={`min-w-0 max-w-64 shrink truncate ${uiType("sm")} text-muted-foreground transition-colors group-hover:text-foreground`}>
+          {name()}
+        </Text>
+        <If when={gone()}>
+          <Text class={`shrink-0 ${uiType("sm")} text-subtle`}>{tr("(deleted)", "（已删除）")}</Text>
+        </If>
+      </BaseButton>
+    </View>
   );
 }
 
@@ -2083,9 +2144,8 @@ function DeliveryGroupRowView(props: { row: Extract<DisplayRow, { kind: "deliver
         onPress={() => toggle(choiceId(), false)}
         accessibilityState={{ expanded: open() }}
         accessibilityLabel={label()}
-        class={`${uiHeight(28)} select-none flex-row items-center gap-3 rounded-md corner-squircle ${FOCUS_RING}`}
+        class={`${uiHeight(28)} select-none flex-row items-center justify-center gap-3 rounded-md corner-squircle ${FOCUS_RING}`}
       >
-        <View class="h-px flex-1 bg-border" />
         <Icon name="agents" size={14} tone="brand-text" />
         <Text class={`max-w-96 truncate ${uiType("xs")} tabular-nums text-muted-foreground`}>{label()}</Text>
         <View class={`shrink-0 transition-all duration-200 ease-out-quint motion-reduce:transition-none ${open() ? "rotate-90 opacity-100" : "opacity-60"}`}>
@@ -2101,14 +2161,28 @@ function DeliveryGroupRowView(props: { row: Extract<DisplayRow, { kind: "deliver
             />
           )}
         </If>
-        <View class="h-px flex-1 bg-border" />
       </View>
     </Collapsible>
   );
 }
 
+function EarlierRow() {
+  return (
+    <View class="items-center">
+      <View
+        role="button"
+        onPress={() => void hydrateEarlierRows()}
+        accessibilityLabel={tr("Load earlier messages", "加载更早的消息")}
+        class={`rounded-full border-[0.5px] border-hairline bg-secondary px-3 py-1.5 ${PRESS} ${FOCUS_RING}`}
+      >
+        <Text class={`${uiType("xs")} text-muted-foreground`}>{tr("Load earlier messages", "加载更早的消息")}</Text>
+      </View>
+    </View>
+  );
+}
+
 /** A row of the chat's list: the projection's, with each reply as a row per block (or per SMS bubble in Pip mode). */
-export type ChatRow = Exclude<DisplayRow, { kind: "text" }> | ProseRow | PipBubbleRow | ReplyActionsRow;
+export type ChatRow = Exclude<DisplayRow, { kind: "text" }> | ProseRow | PipBubbleRow | ReplyActionsRow | { kind: "earlier"; id: string };
 
 /** The room around a row: turns are set apart, a turn's steps sit close, a reply's blocks a line apart. */
 const SPACING: Record<ChatRow["kind"], string> = {
@@ -2121,6 +2195,7 @@ const SPACING: Record<ChatRow["kind"], string> = {
   actions: "pb-1",
   media: "py-2",
   "persona-card": "py-2",
+  "automation-receipt": "py-2",
   thinking: "py-0.5",
   activity: "py-0.5",
   bash: "py-0.5",
@@ -2129,6 +2204,7 @@ const SPACING: Record<ChatRow["kind"], string> = {
   delivery: "py-3",
   "delivery-group": "py-3",
   event: "py-3",
+  earlier: "py-3",
 };
 
 const ALWAYS_ACTIVE = () => true;
@@ -2207,9 +2283,11 @@ function TranscriptRowInner(props: { row: ChatRow; activityMaxHeight: number; pr
       </If>
       <If when={of("media")}>{(row) => <MediaGallery title={row().title} items={row().items} />}</If>
       <If when={of("persona-card")}>{(row) => <PersonaCreatedCard card={row().card} />}</If>
+      <If when={of("automation-receipt")}>{(row) => <AutomationReceiptRow receipt={row().receipt} />}</If>
       <If when={of("actions")}>{(row) => <ReplyActionsView row={row()} />}</If>
       <If when={of("thinking")}>{(row) => <ThinkingRow row={row()} />}</If>
       <If when={of("bash")}>{(row) => <BashRow row={row()} />}</If>
+      <If when={of("earlier")}>{() => <EarlierRow />}</If>
       <If when={of("notice")}>{(row) => <NoticeRow row={row()} />}</If>
       <If when={of("summary")}>{(row) => <SummaryRow row={row()} />}</If>
       <If when={of("delivery")}>{(row) => <DeliveryRow row={row()} />}</If>
@@ -2236,7 +2314,7 @@ function TranscriptRowInner(props: { row: ChatRow; activityMaxHeight: number; pr
     (props.row.kind === "user" && !props.row.sms && props.row.queued === true);
 
   const rowContent = () => (
-    <View ref={(node: ViewRef) => (cellNode = node)} class={`w-full max-w-180 self-center ${spacing()}${fold.open() ? "" : " pointer-events-none"}`} style={rowStyle}>
+    <View ref={(node: ViewRef) => (cellNode = node)} class={`${CHAT_STAGE} ${spacing()}${fold.open() ? "" : " pointer-events-none"}`} style={rowStyle}>
       <View style={fold.style} class={!isPipProcess() && indentedProcess() ? "pl-7" : undefined}>
         <If
           when={needsOuterPipAvatar()}

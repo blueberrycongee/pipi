@@ -1,7 +1,7 @@
-import { Animated, cleanup, type CompositeAnimation, createAnimatedValue, effect, type JSX, keymap, LayoutAnimation, platform, reduceMotion, signal, untracked, View, type ViewRef } from "nsh";
+import { Animated, cleanup, type CompositeAnimation, computed, createAnimatedValue, effect, type JSX, keymap, LayoutAnimation, platform, reduceMotion, signal, untracked, View, type ViewRef } from "nsh";
 import { AlertDialog } from "nsh/base";
 import { Application, currentWindow, isAvailable, Menu, Window, type WindowRef } from "nsh/desktop";
-import { tr, tf } from "../lib/i18n";
+import { activeLanguage, tr, tf } from "../lib/i18n";
 import { bindWindow, SHEET_INSET, TITLE_BAR_HEIGHT, titleBarArea, trafficLightsOffset } from "../lib/layout";
 import { glassDuringResize, observeWindowResizeBursts } from "../lib/resize";
 import { DYNAMIC_WALLPAPER_ENABLED } from "../lib/wallpaper";
@@ -37,6 +37,7 @@ import {
   wallpaper,
 } from "../store/app";
 import { isOnboardingOpen } from "../store/onboarding";
+import { isAutomationModalOpen, setPersonaDrawerOpen } from "../store/triggers";
 import { pipMessageMenu, pipReplyTarget } from "../store/pip-interactions";
 import {
   runInBackground,
@@ -64,16 +65,19 @@ import {
   toggleSplitView,
 } from "../store/split";
 import { activeTabId, closeTab, cycleTab, draftToDoc, newDocTab, openNewSessionTab, openTabs, pickDocTab, saveDocAs } from "../store/tabs";
-import { EASING } from "../ui/motion";
+import { EASING, LazyMount } from "../ui/motion";
 import { SIDEBAR_GLASS, WALLPAPER_FROST } from "../ui/styles";
 import { isZoomOpen, ZoomLayer } from "../ui/Zoom";
 import { CompareDialog } from "./AgentPicker";
+import { AutomationModal } from "./AutomationModal";
+import { isPersonaPanelOpen, PersonaSettingsModal } from "./PersonaSettingsModal";
 import { Onboarding } from "./Onboarding";
 import { Chat } from "./Chat";
 import { DocDeck, notifyDocPointerUp } from "./DocEditor";
 import { ExtensionDialog, hasInlinePrompt } from "./ExtensionDialog";
 import { PersonaBirthLayer } from "./PersonaBirthLayer";
-import { PersonaCreateDialog } from "./PersonaCreateDialog";
+import { PersonaCreateDialog, personaCreateOpen } from "./PersonaCreateDialog";
+import { isPersonaDrawerOverlaid, PersonaInfoDrawer, personaDrawerVisible, togglePersonaDrawerHere } from "./PersonaInfoDrawer";
 import { Palette } from "./Palette";
 import { closeAnyEditHistory, setEditHistoryEscapeBlocker } from "./pip-edit-history";
 import { Settings } from "./Settings";
@@ -128,14 +132,14 @@ const toggleSidebar = () => setSidebarOpen(!sidebarOpen());
 const toggleSettings = () => (currentView().name === "settings" ? leaveSettings() : showSettings());
 
 setEditHistoryEscapeBlocker(() => Boolean(
-  splitDrag() || isOnboardingOpen() || isPaletteOpen() || isCompareOpen() || isZoomOpen() || isWallpaperAdjustOpen() || pendingDialog() || isRenaming() || currentView().name === "settings" || pipMessageMenu() || pipReplyTarget(),
+  splitDrag() || isOnboardingOpen() || isPaletteOpen() || isCompareOpen() || isZoomOpen() || isWallpaperAdjustOpen() || isAutomationModalOpen() || isPersonaPanelOpen() || pendingDialog() || isRenaming() || currentView().name === "settings" || pipMessageMenu() || pipReplyTarget(),
 ));
 
 /** Escape leaves what is on top: a dialog or inline prompt closes itself; then settings or sub-agent inspection; then the run stops. */
 function escape() {
   if (isOnboardingOpen()) return;
   if (splitDrag()) return cancelSplitDrag();
-  if (isPaletteOpen() || isCompareOpen() || isZoomOpen() || isWallpaperAdjustOpen()) return;
+  if (isPaletteOpen() || isCompareOpen() || isZoomOpen() || isWallpaperAdjustOpen() || isAutomationModalOpen() || isPersonaPanelOpen()) return;
   if (pendingDialog()) {
     if (hasInlinePrompt()) cancelPendingDialog();
     return;
@@ -144,6 +148,7 @@ function escape() {
   if (currentView().name === "settings") return leaveSettings();
   if (pipMessageMenu() || pipReplyTarget()) return;
   if (closeAnyEditHistory()) return;
+  if (isPersonaDrawerOverlaid()) return setPersonaDrawerOpen(false);
   if (currentView().name === "chat" && canStop()) void stop();
 }
 
@@ -250,7 +255,14 @@ function closeTabOrWindow() {
 }
 
 /** The application menu: every command has a place in it, and its shortcut lives here. */
+let applicationMenuInstallCount = 0;
+/** Test/perf probe: how many times this process handed a newly built menu to the platform. */
+export const applicationMenuInstalls = () => applicationMenuInstallCount;
+/** Test/perf probe: structural signatures handed to the platform, in order. */
+export const applicationMenuInstallLog: string[] = [];
+
 function applicationMenu() {
+  applicationMenuInstallCount++;
   const severalTabs = openTabs().length > 1 && activeTabId() !== undefined;
   Menu.setApplicationMenu([
     {
@@ -370,6 +382,7 @@ function applicationMenu() {
           shortcut: "mod+\\",
           onSelect: () => toggleSplitView("right"),
         },
+        { label: tr("Super Agent Panel", "Super Agent 面板"), shortcut: "mod+shift+i", onSelect: togglePersonaDrawerHere },
         { label: tr("Random Wallpaper", "随机壁纸"), shortcut: "mod+u", onSelect: () => void randomWallpaper() },
         { type: "separator" },
         { label: tr("Next Tab", "下一个标签页"), shortcut: "mod+shift+]", disabled: openTabs().length < 2, onSelect: () => cycleTab(1) },
@@ -421,6 +434,26 @@ function applicationMenu() {
     },
   ]);
 }
+
+/**
+ * The structural inputs that can change a menu label, shortcut target, or
+ * disabled state. High-frequency session/tab object churn does not rebuild the
+ * system menu: only these visible semantics do.
+ */
+const applicationMenuSignature = computed(() =>
+  JSON.stringify([
+    activeLanguage(),
+    openTabs().length > 1 && activeTabId() !== undefined,
+    openTabs().length >= 2,
+    currentView().name,
+    sidebarOpen(),
+    isSplitOpen(),
+    isStopping(),
+    canStop(),
+    isCurrentSessionArchived(),
+    canArchiveCurrentSession(),
+  ]),
+);
 
 /**
  * SaaS-style split shell with:
@@ -780,6 +813,9 @@ function SidebarSplit(props: { children: JSX.Element }) {
   );
 }
 
+/** The primary pane's measured width: the Super Agent drawer docks beside the chat from 820pt, without a split. */
+const primaryPaneWidth = signal(0);
+
 /** The window: sidebar, title bar, and the pane the view names; overlays above them all. */
 export function Shell() {
   observeWindowResizeBursts();
@@ -787,8 +823,31 @@ export function Shell() {
     const win = currentWindow();
     mainWindow = win;
     const unbindWindow = bindWindow(win);
-    // In an effect, the menu follows what it reads: the sidebar's label, whether Stop applies.
-    effect(applicationMenu);
+    // The system menu is expensive to hand to the window server. Rebuild it
+    // only when one of its structural inputs changes; the construction itself
+    // is untracked so the labels' incidental signal reads cannot subscribe it
+    // to every session or tab update.
+    let installedMenuSignature: string | undefined;
+    let menuInstallTimer: ReturnType<typeof setTimeout> | undefined;
+    const installMenu = (signature: string) => {
+      installedMenuSignature = signature;
+      applicationMenuInstallLog.push(signature);
+      untracked(applicationMenu);
+    };
+    effect(() => {
+      const signature = applicationMenuSignature();
+      if (signature === installedMenuSignature) return;
+      clearTimeout(menuInstallTimer);
+      // Boot and session switches often pass through sub-100ms structural
+      // states (notably starting → ready) before their destination settles.
+      // Coalesce those flickers; a state that really holds for one beat still
+      // installs exactly once, so slow starts keep Stop enabled while they run.
+      menuInstallTimer = setTimeout(() => {
+        const settled = applicationMenuSignature();
+        if (settled !== installedMenuSignature) installMenu(settled);
+      }, 100);
+    });
+    cleanup(() => clearTimeout(menuInstallTimer));
     // The traffic lights ride on the strip's line: over a wallpaper the sheet
     // runs edge-to-edge and the line is the strip's own center; without one the
     // sheet floats SHEET_INSET below the window's top and they follow it down.
@@ -845,6 +904,7 @@ export function Shell() {
       "mod+,": toggleSettings,
       "mod+k": () => setPaletteOpen(!isPaletteOpen()),
       "mod+shift+o": () => setCompareOpen(!isCompareOpen()),
+      "mod+shift+i": togglePersonaDrawerHere,
       "mod+b": toggleSidebar,
       "mod+\\": () => toggleSplitView("right"),
       "mod+u": () => void randomWallpaper(),
@@ -904,6 +964,8 @@ export function Shell() {
           !isCompareOpen() &&
           !pendingDialog() &&
           !isWallpaperAdjustOpen() &&
+          !isAutomationModalOpen() &&
+          !isPersonaPanelOpen() &&
           !isOnboardingOpen()
         ) {
           notifyWallpaperClick(e.pagePosition.x, e.pagePosition.y);
@@ -916,13 +978,19 @@ export function Shell() {
           <SplitResizeSash />
         </If>
         <View
-          class="relative min-w-0 flex-1"
+          class="relative min-w-0 flex-1 flex-row"
+          onLayout={(e) => primaryPaneWidth.set(Math.round(e.bounds.size.width))}
           onPressDown={() => {
             if (isSplitOpen()) focusPane("primary");
           }}
         >
-          <Chat />
-          <DocDeck />
+          <View class="relative min-w-0 flex-1">
+            <Chat />
+            <DocDeck />
+          </View>
+          <LazyMount when={personaDrawerVisible()}>
+            <PersonaInfoDrawer primaryWidth={primaryPaneWidth} />
+          </LazyMount>
         </View>
         <If when={isSplitOpen() && splitSide() === "right"}>
           <SplitResizeSash />
@@ -932,11 +1000,27 @@ export function Shell() {
         <SplitDropOverlay />
       </SidebarSplit>
       <PersonaBirthLayer />
-      <Palette />
-      <CompareDialog />
-      <Settings />
-      <PersonaCreateDialog />
-      <WallpaperAdjustDialog />
+      <LazyMount when={isPaletteOpen()}>
+        <Palette />
+      </LazyMount>
+      <LazyMount when={isCompareOpen()}>
+        <CompareDialog />
+      </LazyMount>
+      <LazyMount when={currentView().name === "settings"}>
+        <Settings />
+      </LazyMount>
+      <LazyMount when={personaCreateOpen()}>
+        <PersonaCreateDialog />
+      </LazyMount>
+      <LazyMount when={isAutomationModalOpen()}>
+        <AutomationModal />
+      </LazyMount>
+      <LazyMount when={isPersonaPanelOpen()}>
+        <PersonaSettingsModal />
+      </LazyMount>
+      <LazyMount when={isWallpaperAdjustOpen()}>
+        <WallpaperAdjustDialog />
+      </LazyMount>
       <ZoomLayer />
       <ExtensionDialog />
       <UpdateCard />

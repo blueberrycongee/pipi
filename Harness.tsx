@@ -8,11 +8,14 @@
 // "multi" (several projects), "multi-slow" (the same, with paced records), and
 // "stream" (150ms between records: a run that is still going when a test looks).
 // `harness.startDelay` (ms) makes agents start and load sessions as slowly as real CLIs.
+// `harness.snapshotDelay` (ms) makes a saved session's file read as slowly as a large one does.
+// `harness.daemonSessions` (JSON records) seeds the daemon's registry; a record's
+// `pendingDialogs` are the requests its blocked session replays on attach.
 // `harness.distinct` gives each saved session a history of its own, so a switch shows.
 // `harness.long` ends each saved session's history on a reply longer than the window, so where it lands shows.
 // `harness.cut` opens each saved session's history on turns that got no answer (steered, stopped, failed).
 // `harness.then` (`"<ms>:<session file>"`, `"<ms>:<file>@<folder>"`, `"<ms>:new"`, `"<ms>:tab:<n>"` or
-// `"<ms>:closetab:<n>"` — the strip's nth tab shown or closed — `;`-separated) changes session on
+// `"<ms>:closetab:<n>"` — the strip's nth tab shown or closed — `"<ms>:focuspane:split"` the focused pane moved without the keyboard — `;`-separated) changes session on
 // its own that long after boot: a test films the change from its first frame, which a
 // `press` (it resolves once the app is quiet) hides.
 // `harness.dies` (`"<ms>"` or `"<ms>x<count>"`) makes the first agent process (or the first `count`) go away on its
@@ -31,6 +34,8 @@
 // `harness.traceFilter` is an optional regex limiting which probes it reads.
 // `harness.throwMeasureDelay` (ms) reproduces a real machine's 1–2 frame bubble-layout measurement latency.
 // `harness.triggers` (JSON of a `TriggersSnapshot`, any part) seeds the automations the daemon runs and its event ledger.
+// `harness.floatingLayers` (JSON: `{ mounts, entrances }`) counts the layers built so far and those that
+// mounted already open (`LazyMount`'s first open) and entered from the hidden pose.
 // `harness.update` (JSON of FakeOptions.update) has the update checker find a new version: the card, its
 // track and its sparkles. `package: true` also offers it as a signed code package — the small
 // download the check prefers over the archive.
@@ -38,20 +43,40 @@ import * as fs from "fs/promises";
 import { mount, Storage } from "nsh";
 import wallpaperPicture from "./assets/brand/dmg-background@2x.png";
 import { fakeBackend, fakeDaemonHarness, sampleHistory } from "./dev/fake-pi";
-import { boot, newSession, openSession, send, setDraft, showSettings, type SettingsSection } from "./store/app";
+import { bootEvents, boot, newSession, openSession, send, setBootProbeEnabled, setDraft, showSettings, type SettingsSection } from "./store/app";
 import { useBackend } from "./store/backend";
 import { closeTab, openTabs, selectTab, tabId } from "./store/tabs";
-import { startSplitDrag, workspaceBounds } from "./store/split";
+import { focusPane, startSplitDrag, workspaceBounds } from "./store/split";
 import { beginMeasuredPipReply } from "./views/PipMessageLayers";
 import { resizeBurstActive } from "./lib/resize";
 import { transcriptMaskMetrics } from "./lib/scroll-mask";
-import { Shell } from "./views/Shell";
+import { applicationMenuInstallLog, applicationMenuInstalls, Shell } from "./views/Shell";
+import { composerCaretProbe } from "./views/Composer";
+import { sidebarMetrics } from "./views/Sidebar";
 import { chatSurfaceParking } from "./views/Chat";
 import { personaCapsuleGlassProbe } from "./views/PersonaHeader";
 import { tabBarGlassProbe } from "./views/TabBar";
 import { clearPipReply, pipMessageMenu } from "./store/pip-interactions";
+import { floatingLayerProbe } from "./ui/Reveal";
 import { enableMotionTrace, recordMotion } from "./ui/motion-trace";
 import { setSmsThrowMeasureDelayForHarness, smsThrowTelemetry } from "./ui/pip-throw";
+
+setBootProbeEnabled(true);
+
+const harnessTimeline: Record<string, number> = { module: performance.now() };
+const markHarness = (name: string) => {
+  harnessTimeline[name] = performance.now();
+};
+
+setInterval(() => {
+  void Storage.setItem("harness.timeline", JSON.stringify(harnessTimeline));
+  void Storage.setItem("harness.menuInstalls", String(applicationMenuInstalls()));
+  void Storage.setItem("harness.composerCaret", JSON.stringify(composerCaretProbe));
+  void Storage.setItem("harness.sidebarMetrics", JSON.stringify(sidebarMetrics));
+  void Storage.setItem("harness.floatingLayers", JSON.stringify(floatingLayerProbe));
+  void Storage.setItem("harness.menuInstallLog", JSON.stringify(applicationMenuInstallLog));
+  void Storage.setItem("harness.bootEvents", JSON.stringify(bootEvents));
+}, 50);
 
 const now = Date.now();
 const sessions = [
@@ -72,6 +97,7 @@ const workspaceSessions = {
 };
 
 Storage.getItem("harness.scenario").then(async (scenario) => {
+  markHarness("scenarioRead");
   const wantsOnboarding = Boolean(await Storage.getItem("harness.onboarding"));
   if (!wantsOnboarding) {
     const stored = JSON.parse((await Storage.getItem("pipi.prefs.v1")) ?? "{}") as Record<string, unknown>;
@@ -144,6 +170,7 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
     scenario === "multi" || scenario === "multi-slow"
       ? { ...workspaceSessions, "/Users/pip/code/pipi": listedSessions }
       : undefined;
+  markHarness("beforeFakeBackend");
   const scriptedBackend = fakeBackend({
       noModels: scenario === "connect",
       failStart: scenario === "failed",
@@ -163,12 +190,14 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
       dataDir: (await Storage.getItem("harness.dataDir")) ?? undefined,
       pace: Number((await Storage.getItem("harness.pace")) ?? (scenario === "slow" ? 400 : scenario === "stream" || scenario === "multi-slow" ? 150 : 0)),
       startDelay,
+      snapshotDelay: Number((await Storage.getItem("harness.snapshotDelay")) ?? 0) || undefined,
       runDelay: Number((await Storage.getItem("harness.runDelay")) ?? 0) || undefined,
       deliveryEchoImages: Number((await Storage.getItem("harness.deliveryEchoImages")) ?? 0) || undefined,
       distinctHistories,
       longHistories,
       cutHistories,
       reply,
+      historyWatermark: Boolean(await Storage.getItem("harness.watermark")),
       dies,
       starts: startsAllowed ? Number(startsAllowed) : undefined,
       availableAgentIds: JSON.parse((await Storage.getItem("harness.agents")) ?? "null") ?? undefined,
@@ -177,13 +206,22 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
       prewarmCatalogs: JSON.parse((await Storage.getItem("harness.prewarmCatalogs")) ?? "null") ?? undefined,
       update: JSON.parse((await Storage.getItem("harness.update")) ?? "null") ?? undefined,
   });
+  markHarness("fakeBackendCreated");
   useBackend(scriptedBackend);
+  markHarness("backendInstalled");
   // Tests that ask for it read the exact wire prompts through storage: one object
   // per `prompt` command, across every daemon-owned fake process.
   if (await Storage.getItem("harness.promptLog")) {
     setInterval(() => {
       const prompts = scriptedBackend.sent.filter((command) => command.type === "prompt").map((command) => command.message);
       void Storage.setItem("harness.prompts", JSON.stringify(prompts));
+    }, 20);
+  }
+  // The wire commands every fake process received: a warm switch that hit the
+  // watermark must show no new history read.
+  if (await Storage.getItem("harness.commandLog")) {
+    setInterval(() => {
+      void Storage.setItem("harness.commands", JSON.stringify(scriptedBackend.sent.map((command) => command.type)));
     }, 20);
   }
   if (await Storage.getItem("harness.throwTelemetryLive")) {
@@ -202,7 +240,9 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
       void Storage.setItem("harness.transcriptMaskBuilds", String(transcriptMaskMetrics.builds));
     }, 20);
   }
+  markHarness("beforeBoot");
   void boot();
+  markHarness("bootCalled");
   if (trace) {
     const [at, ms] = trace.split(":").map(Number);
     const traceFilter = await Storage.getItem("harness.traceFilter");
@@ -259,6 +299,10 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
           if (!fakeDaemonHarness.updateSession?.(id, patch) && Date.now() - started < 3000) setTimeout(apply, 50);
         };
         apply();
+      } else if (target.startsWith("focuspane:")) {
+        // The focused pane moves without the keyboard: what a press the field keeps
+        // (or a window coming back to key) leaves behind on a real desktop.
+        focusPane(target.slice(10) === "split" ? "split" : "primary");
       } else if (target.startsWith("splitdrag:")) {
         const side = target.slice(10) === "left" ? "left" : "right";
         const rect = workspaceBounds() ?? { left: 264, top: 7, width: 949, height: 766 };
@@ -284,4 +328,6 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
   if (section) setTimeout(() => showSettings(section as SettingsSection), 600);
 });
 
+markHarness("beforeMount");
 mount(Shell);
+markHarness("mounted");

@@ -50,7 +50,7 @@ Geht es um Programmierarbeit, kann ein Super Agent den passenden Teil an den pas
 
 ## „Behalte das im Auge“
 
-Sag es in einer beliebigen Unterhaltung: „Behalte diese Seite im Auge und sag mir Bescheid, wenn der Preis fällt.“ Ein Super Agent kann aus diesem Satz eine Automation machen. Wenn du lieber selbst Hand anlegst, erstellst, pausierst, testest, bearbeitest und löschst du sie in **Einstellungen → Automationen**.
+Sag es in einer beliebigen Unterhaltung: „Behalte diese Seite im Auge und sag mir Bescheid, wenn der Preis fällt.“ Ein Super Agent kann aus diesem Satz eine Automation machen und hinterlässt über seiner Antwort eine Zeile – „Automation erstellt ⚡ Name“ –, die sie zum Ansehen, Pausieren, Bearbeiten oder Löschen öffnet. Alles, was ein Super Agent beobachtet, steht in seinem Panel: Tippe oben im Chat auf seinen Avatar und Namen (oder ⇧⌘I), um jede einzeln ein- oder auszuschalten oder mit + selbst eine anzulegen.
 
 Es gibt sieben Arten von Ereignisquellen:
 

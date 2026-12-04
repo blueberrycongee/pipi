@@ -17,14 +17,15 @@
 //    attributed string, not a view, so it takes no native animated color.
 
 import { computed, createAnimatedValue, openUrl, reduceMotion, Scroll, signal, Text, token, View } from "nsh";
-import type { AnimatedValue, JSX, TextStyle } from "nsh";
+import type { AnimatedValue, JSX, TextStyle, ViewStyle } from "nsh";
 import { Button as BaseButton, TextView } from "nsh/base";
 import type { TextViewBlock, TextViewDocument, TextViewImage, TextViewInline, TextViewListItem } from "nsh/base";
 import { tr } from "../lib/i18n";
+import { CHAT_PROSE_MEASURE } from "../lib/layout";
 import { extractBlockMedia, resolveMediaTarget, type MediaItem } from "../lib/media";
 import { mendSettledStrongEmphasis, mendStreamingMarkdown, PENDING_LINK_URL } from "../lib/mend";
 import { groupPipMessageBlocks } from "../lib/pip-bubbles";
-import { clearPacers, pacedStreamText } from "../lib/stream-pacer";
+import { clearPacers, evictPacerRows, pacedStreamText } from "../lib/stream-pacer";
 import {
   advanceElemVeil,
   beginVeilPass,
@@ -45,9 +46,11 @@ import {
   type VeilChunk,
 } from "../lib/veil";
 import { isHydratingTranscript, openLocalFile, workspacePath } from "../store/app";
-import type { PipRowSlot } from "../pi/turns";
+import { structuralRowMaterializer } from "../lib/structural-rows";
+import { displayRowsChangeIndex, type DisplayRow, type PipRowSlot } from "../pi/turns";
 import type { MessageVersion } from "../pi/protocol";
 import { backend } from "../store/backend";
+import { openAutomationLink } from "../store/triggers";
 import { Icon } from "../ui/Icon";
 import { EASING } from "../ui/motion";
 import { FOCUS_RING, HOVER_REVEAL, PRESS } from "../ui/styles";
@@ -100,6 +103,7 @@ const zoomTableClasses = computed(() => ({
 }));
 
 function openProseLink(url: string) {
+  if (openAutomationLink(url)) return;
   const resolved = resolveMediaTarget(url, workspacePath(), backend().home());
   if (resolved?.path) {
     void openLocalFile(resolved.path);
@@ -811,6 +815,8 @@ export interface PipBubbleRow {
   kind: "pip-bubble";
   versions?: MessageVersion[];
   edited?: boolean;
+  /** Transient runtime marker while the daemon is editing this answer in place. */
+  editing?: boolean;
   id: string;
   /** The underlying transcript text row id (used to skip pop-in animation on loaded history). */
   rowId: string;
@@ -885,13 +891,42 @@ export function proseCacheStats(): { conversations: number; proseEntries: number
   return { conversations: new Set([...proseByConversation.keys(), ...pipBubbleByConversation.keys()]).size, proseEntries, pipBubbleEntries };
 }
 
+/** Latest finish time of any fade still referenced by cached `rows` (0 when they are all settled). */
+function rowsVeilEnd(rows: readonly ProseRow[]): number {
+  let until = 0;
+  const seen = new Set<ReadonlyMap<string, VeilChunk[]>>();
+  for (const row of rows) {
+    if (seen.has(row.chunks)) continue;
+    seen.add(row.chunks);
+    for (const list of row.chunks.values()) until = Math.max(until, veilEnd(list));
+  }
+  return until;
+}
+
+/** Cached rows do not advance their veil again, but returning to them must restart the frame clock they depend on. */
+function resumeVeilClockForRows(rows: readonly ProseRow[]): void {
+  const until = rowsVeilEnd(rows);
+  if (until > Date.now()) runVeilClock(until);
+}
+
+function resumeVeilClockForConversation(key: number): void {
+  const entries = proseByConversation.get(key);
+  if (!entries) return;
+  let until = 0;
+  for (const entry of entries.values()) until = Math.max(until, rowsVeilEnd(entry.rows));
+  if (until > Date.now()) runVeilClock(until);
+}
+
 const cachedProseRowsByObject = new WeakMap<object, { conversation: number; reduced: boolean; rows: ProseRow[] }>();
 
 /** Object-identity hit for immutable settled text rows; streaming rows still flow through the pacer/veil path. */
 export function cachedProseRows(row: { id: string; text: string; streaming: boolean; pip?: PipRowSlot }): ProseRow[] {
   if (!row.streaming) {
     const hit = cachedProseRowsByObject.get(row as object);
-    if (hit && hit.conversation === activeProseConversation && hit.reduced === reduceMotion()) return hit.rows;
+    if (hit && hit.conversation === activeProseConversation && hit.reduced === reduceMotion()) {
+      resumeVeilClockForRows(hit.rows);
+      return hit.rows;
+    }
   }
   const rows = proseRows(row);
   if (!row.streaming) cachedProseRowsByObject.set(row as object, { conversation: activeProseConversation, reduced: reduceMotion(), rows });
@@ -905,9 +940,11 @@ export function cachedProseRows(row: { id: string; text: string; streaming: bool
  */
 export function proseExpansion<T extends object & { kind: string; id: string; text: string; streaming: boolean; pip?: PipRowSlot }>(): (rows: readonly T[]) => (T | ProseRow)[] {
   const partsByRow = new WeakMap<object, readonly (T | ProseRow)[]>();
+  const materialize = structuralRowMaterializer<T | ProseRow>();
   let lastInput: readonly T[] | undefined;
   let lastOutput: (T | ProseRow)[] = [];
   let cumulative: number[] = [];
+  let lastKey = "";
   const partFor = (row: T) => {
     let part = partsByRow.get(row);
     if (!part) {
@@ -917,14 +954,18 @@ export function proseExpansion<T extends object & { kind: string; id: string; te
     return part;
   };
   return (rows) => {
-    if (rows === lastInput) return lastOutput;
-    let prefix = 0;
+    const key = `${activeProseConversation}:${reduceMotion() ? 1 : 0}`;
+    if (rows === lastInput && key === lastKey && displayRowsChangeIndex(rows as unknown as readonly DisplayRow[]) === undefined) return lastOutput;
+    let prefix = key === lastKey ? 0 : -1;
     const shared = Math.min(rows.length, lastInput?.length ?? 0);
-    while (prefix < shared && rows[prefix] === lastInput![prefix]) prefix++;
+    const hintedPrefix = displayRowsChangeIndex(rows as unknown as readonly DisplayRow[]);
+    if (prefix === -1) prefix = 0;
+    else if (hintedPrefix !== undefined && hintedPrefix <= shared) prefix = hintedPrefix;
+    else while (prefix < shared && rows[prefix] === lastInput![prefix]) prefix++;
     const prefixOut = prefix > 0 && cumulative.length >= prefix ? cumulative[prefix - 1] : 0;
-    const head = prefixOut > 0 && prefix === lastInput?.length ? lastOutput.slice(0, prefixOut) : prefixOut > 0 ? lastOutput.slice(0, prefixOut) : [];
     const parts: (readonly (T | ProseRow)[])[] = [];
-    const nextCumulative = cumulative.slice(0, prefix);
+    const nextCumulative = cumulative;
+    nextCumulative.length = prefix;
     let count = prefixOut;
     for (let i = prefix; i < rows.length; i++) {
       const part = partFor(rows[i]);
@@ -932,13 +973,13 @@ export function proseExpansion<T extends object & { kind: string; id: string; te
       count += part.length;
       nextCumulative[i] = count;
     }
-    const out: (T | ProseRow)[] = new Array(count);
-    for (let i = 0; i < head.length; i++) out[i] = head[i];
-    let at = prefixOut;
-    for (const part of parts) for (const row of part) out[at++] = row;
+    const out = materialize(prefixOut, lastOutput, count);
+    let outAt = prefixOut;
+    for (const part of parts) for (const row of part) out[outAt++] = row;
     lastInput = rows;
     lastOutput = out;
     cumulative = nextCumulative;
+    lastKey = key;
     return out;
   };
 }
@@ -947,6 +988,7 @@ export function proseExpansion<T extends object & { kind: string; id: string; te
 export function switchProseConversation(key: number) {
   activeProseConversation = key;
   veilUntil = 0;
+  resumeVeilClockForConversation(key);
 }
 
 /** Evicts a conversation's cached prose/bubble rows once its Keep-Alive surface is evicted. */
@@ -963,7 +1005,10 @@ export function evictProseConversation(key: number) {
   for (const entries of pipBubbleByConversation.values()) {
     for (const id of entries.keys()) evictedRowIds.delete(id);
   }
-  if (evictedRowIds.size > 0) evictVeilRows(evictedRowIds);
+  if (evictedRowIds.size > 0) {
+    evictVeilRows(evictedRowIds);
+    evictPacerRows(evictedRowIds);
+  }
 }
 
 interface SettledMarkdownParse {
@@ -1193,9 +1238,9 @@ function pipSlotKey(pip?: PipRowSlot): string {
  * Projects a settled Pip reply into 1..N iMessage-style SMS bubble rows,
  * cached per transcript row id so unchanged bubbles keep exact object identity.
  */
-export function pipBubbleRows(row: { id: string; text: string; pip?: PipRowSlot; versions?: MessageVersion[] }, bucketKey?: number): PipBubbleRow[] {
+export function pipBubbleRows(row: { id: string; text: string; pip?: PipRowSlot; versions?: MessageVersion[]; editing?: boolean }, bucketKey?: number): PipBubbleRow[] {
   const pipBubbleEntries = pipBubbleEntriesFor(bucketKey ?? activeProseConversation);
-  const pipKey = `${pipSlotKey(row.pip)}:${row.versions?.length ?? 0}`;
+  const pipKey = `${pipSlotKey(row.pip)}:${row.versions?.length ?? 0}:${row.editing ? 1 : 0}`;
   const before = pipBubbleEntries.get(row.id);
   if (before && before.text === row.text && before.pipKey === pipKey) {
     return before.rows;
@@ -1228,6 +1273,7 @@ export function pipBubbleRows(row: { id: string; text: string; pip?: PipRowSlot;
       id: `${row.id}#b${idx}`,
       rowId: row.id,
       ...(row.versions ? { edited: true, ...(isLast ? { versions: row.versions } : {}) } : {}),
+      ...(row.editing ? { editing: true } : {}),
       bubbleIndex: idx,
       first: isFirst,
       last: isLast,
@@ -1249,11 +1295,15 @@ export function proseRows(row: { id: string; text: string; streaming: boolean; p
   const proseEntries = proseEntriesFor(bucketKey ?? activeProseConversation);
   const reduced = reduceMotion();
   const before = proseEntries.get(row.id);
-  if (!row.streaming && before?.source === row && before.reduced === reduced) return before.rows;
+  if (!row.streaming && before?.source === row && before.reduced === reduced) {
+    resumeVeilClockForRows(before.rows);
+    return before.rows;
+  }
   const hydrating = isHydratingTranscript();
   const text = pacedStreamText(row.id, row.text, row.streaming, reduced, hydrating);
   const pipKey = pipSlotKey(row.pip);
   if (before && before.text === text && before.streaming === row.streaming && before.reduced === reduced && before.pipKey === pipKey) {
+    resumeVeilClockForRows(before.rows);
     return before.rows;
   }
 
@@ -1455,12 +1505,19 @@ export function ProseBlock(props: { row: ProseRow; inBubble?: boolean }) {
     const stillFading = codeChunks.some((c) => chunkAlpha(codeChunks, c, now) < 1);
     return stillFading ? b : undefined;
   };
+  // A coding reply's words keep a reading measure; its code and tables take the whole stage.
+  const measure = () => {
+    if (props.inBubble) return undefined;
+    const type = props.row.block?.type;
+    return type === "codeBlock" || type === "table" ? undefined : CHAT_PROSE_MEASURE;
+  };
 
   return (
     <If
       when={props.row.block}
       else={
         <TextView
+          class={measure()}
           document={{ blocks: [], footnotes: props.row.footnotes ?? [] }}
           classes={props.inBubble ? bubbleProseClasses() : proseClasses()}
           selectable
@@ -1471,7 +1528,7 @@ export function ProseBlock(props: { row: ProseRow; inBubble?: boolean }) {
         />
       }
     >
-      <View style={fadeStyle()}>
+      <View class={measure()} style={fadeStyle()}>
         <If
           when={asMediaOnly()}
           else={
@@ -1605,9 +1662,9 @@ export function ProseBlock(props: { row: ProseRow; inBubble?: boolean }) {
 }
 
 /** Renders the Markdown blocks of a single settled Pip SMS bubble using bubble-tuned styling. */
-export function PipBubbleBlocks(props: { row: PipBubbleRow }) {
+export function PipBubbleBlocks(props: { row: PipBubbleRow; style?: ViewStyle }) {
   return (
-    <View class="min-w-0 max-w-full gap-2">
+    <View class="min-w-0 max-w-full gap-2" style={props.style}>
       <Each of={props.row.blocks} key="index">
         {(block, i) => (
           <ProseBlock

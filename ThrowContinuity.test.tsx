@@ -22,6 +22,10 @@ interface ThrowTelemetryRow {
   unitWidth: number;
   targetWidth: number;
   targetHeight: number;
+  scaleAtHandoff: number;
+  scaleErrorPt: number;
+  verifiedErrorPt: number;
+  clipCleared: boolean;
 }
 
 const LONG_HISTORY = Array.from({ length: 14 }, (_, i) => [
@@ -62,7 +66,11 @@ function analyzeContinuity(storage: Record<string, string>) {
   expect(telemetry.frames).toBe(0);
   expect(telemetry.measures).toBeLessThanOrEqual(2);
   expect(telemetry.retargets).toBeLessThanOrEqual(2);
-  expect(telemetry.errorPt).toBeLessThan(1);
+  expect(telemetry.errorPt).toBeLessThan(0.25);
+  expect(telemetry.verifiedErrorPt).toBeLessThan(0.25);
+  expect(telemetry.scaleErrorPt).toBeLessThan(0.25);
+  expect(Math.abs(telemetry.scaleAtHandoff - 1) * telemetry.targetWidth).toBeLessThan(0.25);
+  expect(telemetry.clipCleared).toBe(true);
 
   const rootSamples = samples.filter((s) => s.id === "throw-root" && s.v.x !== undefined);
   expect(rootSamples.length).toBeGreaterThan(0);
@@ -108,7 +116,7 @@ function analyzeContinuity(storage: Record<string, string>) {
 }
 
 function expectSharedContinuity(result: ReturnType<typeof analyzeContinuity>) {
-  expect(result.handoffError).toBeLessThan(1);
+  expect(result.handoffError).toBeLessThanOrEqual(0.25);
   expect(result.xBack).toBeLessThanOrEqual(2.5);
   expect(result.yOvershoot).toBeGreaterThanOrEqual(1.0);
   expect(result.yOvershoot).toBeLessThanOrEqual(4.5);
@@ -136,6 +144,7 @@ function expectSharedContinuity(result: ReturnType<typeof analyzeContinuity>) {
   const scales = result.flight.map((s) => s.v.s);
   expect(Math.min(...scales)).toBeGreaterThanOrEqual(0.835);
   expect(Math.max(...scales)).toBeLessThanOrEqual(1.01);
+  expect(Math.abs(scales[scales.length - 1] - 1) * result.telemetry.targetWidth).toBeLessThan(0.25);
 }
 
 async function runContinuity(text: string, opts: { draftBefore?: string; measureDelay?: number } = {}) {

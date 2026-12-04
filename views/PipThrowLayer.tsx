@@ -114,8 +114,8 @@ function ThrowClone(props: { flight: SmsThrowFlight; smsSlot: () => SmsSlot | un
             {/* Composer ink keeps the input's own width and line breaks, bottom-
                 aligned with the field, and leaves in the first crossfade window. */}
             <View
-              class="absolute bottom-0 py-2"
-              style={{ left: inputLeft, width: f.origin.width, opacity: f.darkTextOpacity }}
+              class="absolute bottom-0 pl-0.5"
+              style={{ left: inputLeft, width: f.origin.width, opacity: f.darkTextOpacity, paddingTop: f.inputVerticalPadding, paddingBottom: f.inputVerticalPadding }}
             >
               <Text class={`${readingType()} text-foreground ${folded() ? "line-clamp-6" : ""}`}>{f.text}</Text>
             </View>

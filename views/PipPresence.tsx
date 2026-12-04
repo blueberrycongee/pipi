@@ -1,8 +1,9 @@
-import { Animated, Canvas, cleanup, computed, createAnimatedValue, effect, keymap, Path2D, reduceMotion, Scroll, signal, Text, token, untracked, View } from "nsh";
+import { Animated, Canvas, cleanup, colorScheme, computed, createAnimatedValue, effect, keymap, Path2D, reduceMotion, Scroll, signal, Text, token, untracked, View } from "nsh";
 import type { CanvasRenderingContext2D, CompositeAnimation, JSX, ScrollRef, ViewRef } from "nsh";
 import { Button as BaseButton, Popover, TextView } from "nsh/base";
 import { Menu } from "nsh/desktop";
 import { activeLanguage, tf, tr } from "../lib/i18n";
+import { CHAT_STAGE, pipBubbleCaps } from "../lib/layout";
 import { replyExcerpt } from "../lib/doc-wire";
 import { mendSettledStrongEmphasis } from "../lib/mend";
 import { pipAnchor } from "../lib/pip-anchors";
@@ -68,7 +69,7 @@ import { closeEditHistory, editHistoryEscapeBlocked, editHistoryState, enterEdit
 const EDIT_HISTORY_SPRING_STIFFNESS = 170;
 const EDIT_HISTORY_SPRING_DAMPING = 26;
 
-function useEditHistoryReveal(rowId: () => string, open: () => boolean) {
+export function useEditHistoryReveal(rowId: () => string, open: () => boolean) {
   const height = signal(0);
   const opacity = createAnimatedValue(0);
   const translateY = createAnimatedValue(3);
@@ -120,6 +121,7 @@ function useEditHistoryReveal(rowId: () => string, open: () => boolean) {
   };
 
   const animateOpen = (nextOpen: boolean) => {
+    measureSnap = false;
     target = nextOpen ? measured : 0;
     void opacity.stop();
     void translateY.stop();
@@ -155,7 +157,7 @@ function useEditHistoryReveal(rowId: () => string, open: () => boolean) {
         trackedId = id;
         currentOpen = nextOpen;
         measured = 0;
-        measureSnap = true;
+        measureSnap = nextOpen;
         snapOpen(nextOpen);
         return;
       }
@@ -206,14 +208,17 @@ function PipEditHistoryVersion(props: { row: PipBubbleRow; version: MessageVersi
     mediaOnly: false,
   }));
   const pad = () => (doc().blocks.length > 1 || props.row.wide ? "px-4 py-3" : "px-3.5 py-2");
+  const caps = () => pipBubbleCaps(props.row.wide);
   return (
-    <View
-      testID="pip-edit-history-version"
-      selectable
-      class={`self-start ${props.row.wide ? "max-w-[84%]" : "max-w-[74%]"} rounded-[18px] corner-squircle bg-sms-incoming ${pad()}`}
-      style={{ opacity: 0.52 }}
-    >
-      <PipBubbleBlocks row={historyRow()} />
+    <View class={`self-start ${caps()[0]}`}>
+      <View
+        testID="pip-edit-history-version"
+        selectable
+        class={`${caps()[1]} rounded-[18px] corner-squircle bg-sms-incoming ${pad()}`}
+        style={{ opacity: 0.52 }}
+      >
+        <PipBubbleBlocks row={historyRow()} />
+      </View>
     </View>
   );
 }
@@ -535,12 +540,24 @@ export function PipAvatarBadge(props: {
 }
 
 function TypingDots() {
-  const surfaceActive = SurfaceActiveContext().active;
+  const surface = SurfaceActiveContext();
+  const surfaceActive = surface.active;
   const dots = [0, 1, 2].map(() => ({
     opacity: createAnimatedValue(0.36),
     scale: createAnimatedValue(0.88),
     translateY: createAnimatedValue(0),
   }));
+  traceMotion(() => `typingdots:${surface.key}`, {
+    o0: dots[0].opacity,
+    s0: dots[0].scale,
+    y0: dots[0].translateY,
+    o1: dots[1].opacity,
+    s1: dots[1].scale,
+    y1: dots[1].translateY,
+    o2: dots[2].opacity,
+    s2: dots[2].scale,
+    y2: dots[2].translateY,
+  });
   const stopAll = () => {
     for (const dot of dots) {
       void dot.opacity.stop();
@@ -575,6 +592,7 @@ function TypingDots() {
           duration: 1180,
           delay,
           iterations: "infinite",
+          frameRate: 24,
         }),
         Animated.keyframes(dot.scale, {
           keyframes: [
@@ -586,6 +604,7 @@ function TypingDots() {
           duration: 1180,
           delay,
           iterations: "infinite",
+          frameRate: 24,
         }),
         Animated.keyframes(dot.translateY, {
           keyframes: [
@@ -597,6 +616,7 @@ function TypingDots() {
           duration: 1180,
           delay,
           iterations: "infinite",
+          frameRate: 24,
         }),
       ]);
       void anim.start();
@@ -674,7 +694,7 @@ function TypingBubbleHandoff(props: { show: () => boolean; onMountedChange?: (mo
         void scale.timing(0.88, { duration: 140, easing: EASING.exit });
         void translateX.timing(-9, { duration: 140, easing: EASING.exit });
         void translateY.timing(2, { duration: 140, easing: EASING.exit });
-        handoffTimer = setTimeout(() => mounted.set(false), 140);
+        handoffTimer = setTimeout(() => mounted.set(false), 140 + 16);
       }
     });
   });
@@ -760,8 +780,21 @@ export function PipWorkingFooter(props: { anchor?: (node: ViewRef | undefined) =
 
   effect(() => {
     const surfaceActive = isSurfaceActive();
-    if (!surfaceActive || leavingSurface()) {
-      wasSurfaceActive = surfaceActive;
+    if (!surfaceActive) {
+      wasSurfaceActive = false;
+      untracked(() => {
+        clearTimeout(exitTimer);
+        exitTimer = undefined;
+        clearTimeout(bridgeTimer);
+        bridgeTimer = undefined;
+        void opacity.stop();
+        cardOpen.set(false);
+        if (throwBridge()) throwBridge.set(false);
+      });
+      return;
+    }
+    if (leavingSurface()) {
+      wasSurfaceActive = true;
       return;
     }
     const returning = !wasSurfaceActive;
@@ -804,7 +837,7 @@ export function PipWorkingFooter(props: { anchor?: (node: ViewRef | undefined) =
           shown.set(false);
         } else {
           void opacity.timing(0, { duration: 160, easing: EASING.exit });
-          exitTimer = setTimeout(() => shown.set(false), 160);
+          exitTimer = setTimeout(() => shown.set(false), 160 + 16);
         }
       }
     });
@@ -828,7 +861,7 @@ export function PipWorkingFooter(props: { anchor?: (node: ViewRef | undefined) =
   });
 
   return (
-    <View ref={(node: ViewRef) => { footNode = node; props.anchor?.(node); }} testID="pip-working-footer" class="w-full max-w-180 select-none self-center">
+    <View ref={(node: ViewRef) => { footNode = node; props.anchor?.(node); }} testID="pip-working-footer" class={`${CHAT_STAGE} select-none`}>
       <View class="overflow-hidden" style={{ height: spaceOpen() ? 36 : 0 }}>
         <View class="h-9 w-full pt-2">
           <If when={shown()}>
@@ -1013,7 +1046,200 @@ export function PipBubbleView(props: {
   };
 
   const bubblePad = () => (props.row.blocks.length > 1 || props.row.wide ? "px-4 py-3" : "px-3.5 py-2");
+  /** Text to 540pt; code, tables and media to 720pt — each also a share of the rail past the avatar. */
+  const caps = () => pipBubbleCaps(props.row.wide || Boolean(props.row.mediaOnly));
   const tapbackHighlighted = () => pipMessageMenu()?.tapbackOnly === true && pipMessageMenu()?.displayId === props.row.id;
+
+  // In-place edit transition: the words stay put while a soft sheen passes over
+  // the bubble, then the replacement lands with one short fade and one final sweep.
+  const editingInPlace = computed(() => props.row.editing === true);
+  const editContentOpacity = createAnimatedValue(1);
+  const editSweepX = createAnimatedValue(-96);
+  const revealSweepX = createAnimatedValue(-96);
+  const editBubbleWidth = signal(180);
+  const revealSweepMounted = signal(false);
+  let editRevealSeq = 0;
+  let editRevealAnim: CompositeAnimation | undefined;
+  let editRevealTimer: ReturnType<typeof setTimeout> | undefined;
+  let editRowId = untracked(() => props.row.id);
+  let editWasEditing = untracked(() => props.row.editing === true);
+  let editVersionsSeen = untracked(() => props.row.versions?.length ?? 0);
+  let editCopySeen = untracked(() => props.row.copyText);
+
+  const editWidth = () => {
+    const measured = editBubbleWidth();
+    return measured > 0 ? measured : 180;
+  };
+  const editBarWidth = (width = editWidth()) => Math.max(24, Math.round(width * 0.52));
+  const editSweepGradient = () =>
+    colorScheme() === "dark"
+      ? "linear-gradient(100deg, rgba(255,255,255,0) 0%, rgba(255,255,255,0.12) 50%, rgba(255,255,255,0) 100%)"
+      : "linear-gradient(100deg, rgba(255,255,255,0) 0%, rgba(255,255,255,0.62) 50%, rgba(255,255,255,0) 100%)";
+  const measureEditBubble = (width: number) => {
+    if (width > 0 && Math.abs(width - untracked(editBubbleWidth)) > 0.5) editBubbleWidth.set(width);
+  };
+  const stopEditReveal = () => {
+    editRevealSeq++;
+    clearTimeout(editRevealTimer);
+    editRevealTimer = undefined;
+    editRevealAnim?.stop();
+    editRevealAnim = undefined;
+    if (untracked(revealSweepMounted)) revealSweepMounted.set(false);
+  };
+  const playEditReveal = (reduced: boolean, foreground: boolean, active: boolean) => {
+    if (reduced || !foreground || !active) return;
+    const width = editWidth();
+    const bar = editBarWidth(width);
+    const mine = ++editRevealSeq;
+    clearTimeout(editRevealTimer);
+    editRevealAnim?.stop();
+    revealSweepX.set(-bar);
+    revealSweepMounted.set(true);
+    const anim = Animated.keyframes(revealSweepX, {
+      keyframes: [
+        { offset: 0, value: -bar, easing: "easeInOut" },
+        { offset: 1, value: width + 8 },
+      ],
+      duration: 520,
+      iterations: 1,
+    });
+    editRevealAnim = anim;
+    void anim.start((result) => {
+      if (result.finished && mine === editRevealSeq) {
+        if (editRevealAnim === anim) editRevealAnim = undefined;
+        revealSweepMounted.set(false);
+      }
+    });
+    editRevealTimer = setTimeout(() => {
+      if (mine !== editRevealSeq) return;
+      if (editRevealAnim === anim) editRevealAnim = undefined;
+      revealSweepMounted.set(false);
+    }, 560);
+  };
+
+  effect(() => {
+    const rowId = props.row.id;
+    const editing = props.row.editing === true;
+    const versionCount = props.row.versions?.length ?? 0;
+    const copyText = props.row.copyText;
+    const reduced = reduceMotion();
+    const foreground = appForeground();
+    const active = surfaceActive();
+    untracked(() => {
+      if (rowId !== editRowId) {
+        editRowId = rowId;
+        editWasEditing = editing;
+        editVersionsSeen = versionCount;
+        editCopySeen = copyText;
+        stopEditReveal();
+        void editContentOpacity.stop();
+        editContentOpacity.set(1);
+        return;
+      }
+      const versionsIncreased = versionCount > editVersionsSeen;
+      const editingCleared = editWasEditing && !editing;
+      const contentUpdated = copyText !== editCopySeen;
+      const reveal = versionsIncreased || (editingCleared && contentUpdated);
+      editWasEditing = editing;
+      editVersionsSeen = versionCount;
+      editCopySeen = copyText;
+      const still = reduced || !foreground || !active;
+      if (editing) {
+        void editContentOpacity.stop();
+        const target = reduced ? 0.78 : 0.66;
+        if (still) editContentOpacity.set(target);
+        else void editContentOpacity.timing(target, { duration: 180, easing: "easeInOut" });
+        return;
+      }
+      if (reveal) {
+        void editContentOpacity.stop();
+        if (still) editContentOpacity.set(1);
+        else {
+          editContentOpacity.set(0.58);
+          void editContentOpacity.timing(1, { duration: 240, easing: EASING.signature });
+        }
+        playEditReveal(reduced, foreground, active);
+        return;
+      }
+      if (editingCleared) {
+        void editContentOpacity.stop();
+        if (still) editContentOpacity.set(1);
+        else void editContentOpacity.timing(1, { duration: 180, easing: EASING.signature });
+      }
+    });
+  });
+
+  effect(() => {
+    if (appForeground() && surfaceActive()) return;
+    const reduced = reduceMotion();
+    untracked(() => {
+      stopEditReveal();
+      void editContentOpacity.stop();
+      editContentOpacity.set(props.row.editing === true ? (reduced ? 0.78 : 0.66) : 1);
+      void editSweepX.stop();
+      void revealSweepX.stop();
+    });
+  });
+
+  effect(() => {
+    const active = editingInPlace() && surfaceActive();
+    const reduced = reduceMotion();
+    const foreground = appForeground();
+    const width = editWidth();
+    const bar = editBarWidth(width);
+    if (!active || reduced || !foreground) {
+      editSweepX.set(-bar);
+      return;
+    }
+    editSweepX.set(-bar);
+    const anim = Animated.keyframes(editSweepX, {
+      keyframes: [
+        { offset: 0, value: -bar, easing: "easeInOut" },
+        { offset: 1, value: width + 8 },
+      ],
+      duration: 1450,
+      iterations: "infinite",
+      frameRate: 24,
+    });
+    void anim.start();
+    cleanup(() => anim.stop());
+  });
+
+  cleanup(() => {
+    stopEditReveal();
+    void editContentOpacity.stop();
+    void editSweepX.stop();
+    void revealSweepX.stop();
+  });
+
+  const editOverlays = () => (
+    <>
+      <If when={editingInPlace()}>
+        <View
+          testID={surfaceActive() ? "pip-message-editing-shimmer" : undefined}
+          class={`pointer-events-none absolute inset-0 overflow-hidden ${bubbleRadius()} corner-squircle`}
+        >
+          <If when={!reduceMotion()}>
+            <View
+              class="pointer-events-none absolute inset-y-0"
+              style={{ width: editBarWidth(), backgroundImage: editSweepGradient(), transform: [{ translateX: editSweepX }] }}
+            />
+          </If>
+        </View>
+      </If>
+      <If when={revealSweepMounted()}>
+        <View
+          testID={surfaceActive() ? "pip-message-edit-reveal-shimmer" : undefined}
+          class={`pointer-events-none absolute inset-0 overflow-hidden ${bubbleRadius()} corner-squircle`}
+        >
+          <View
+            class="pointer-events-none absolute inset-y-0"
+            style={{ width: editBarWidth(), backgroundImage: editSweepGradient(), transform: [{ translateX: revealSweepX }] }}
+          />
+        </View>
+      </If>
+    </>
+  );
 
   /**
    * The full reply's Copy rides the tail bubble's hover strip, continuing just past the
@@ -1086,40 +1312,45 @@ export function PipBubbleView(props: {
             </View>
           </View>
         </If>
-        <If
-          when={props.row.mediaOnly}
-          else={
-            <View
-              testID={surfaceActive() ? "pip-sms-bubble" : undefined}
-              ref={(node: ViewRef | undefined) => bubbleNode.set(node)}
-              selectable
-              onMouseEnter={() => { if (editVersions().length > 1) enterEditHistoryBridge(historyKey()); }}
-              onMouseLeave={leaveBubble}
-              onContextMenu={contextMenu}
-              onPressDown={tapbackPress.down}
-              onMouseMove={tapbackPress.move}
-              onPressUp={tapbackPress.up}
-              onPress={tapbackPress.cancel}
-              style={{ ...entrance, visibility: pipReplyCoveredId() === props.row.id ? "hidden" : "visible" }}
-              class={`relative ${props.row.wide ? "max-w-[84%]" : "max-w-[74%]"} ${bubbleRadius()} corner-squircle bg-sms-incoming ${bubblePad()} ${tapbackHighlighted() ? "shadow-sm" : ""}`}
-            >
+        <View class={caps()[0]}>
+          <If
+            when={props.row.mediaOnly}
+            else={
+              <View
+                testID={surfaceActive() ? "pip-sms-bubble" : undefined}
+                ref={(node: ViewRef | undefined) => bubbleNode.set(node)}
+                selectable
+                onMouseEnter={() => { if (editVersions().length > 1) enterEditHistoryBridge(historyKey()); }}
+                onMouseLeave={leaveBubble}
+                onContextMenu={contextMenu}
+                onPressDown={tapbackPress.down}
+                onMouseMove={tapbackPress.move}
+                onPressUp={tapbackPress.up}
+                onPress={tapbackPress.cancel}
+                onLayout={(e) => measureEditBubble(e.bounds.size.width)}
+                style={{ ...entrance, visibility: pipReplyCoveredId() === props.row.id ? "hidden" : "visible" }}
+                class={`relative ${caps()[1]} ${bubbleRadius()} corner-squircle bg-sms-incoming ${bubblePad()} ${tapbackHighlighted() ? "shadow-sm" : ""}`}
+              >
+                {personaInteractive() ? <PipMessageAdornments scope={personaScope()} target={messageTarget()} side="left" /> : null}
+                {personaInteractive() ? <PipMessageHoverActions side="left" onPress={openPersonaActions} /> : null}
+                {copyReplyAction()}
+                <If when={props.row.pip.tail}>
+                  <BubbleTail side="left" tone="sms-incoming" />
+                </If>
+                <PipBubbleBlocks row={props.row} style={{ opacity: editContentOpacity }} />
+                {editOverlays()}
+              </View>
+            }
+          >
+            <View testID={surfaceActive() ? "pip-sms-bubble" : undefined} ref={(node: ViewRef | undefined) => bubbleNode.set(node)} onLayout={(e) => measureEditBubble(e.bounds.size.width)} style={{ ...entrance, visibility: pipReplyCoveredId() === props.row.id ? "hidden" : "visible" }} class={`relative ${caps()[1]} ${tapbackHighlighted() ? "shadow-sm" : ""}`} onMouseEnter={() => { if (editVersions().length > 1) enterEditHistoryBridge(historyKey()); }} onMouseLeave={leaveBubble} onContextMenu={contextMenu} onPressDown={tapbackPress.down} onMouseMove={tapbackPress.move} onPressUp={tapbackPress.up} onPress={tapbackPress.cancel}>
               {personaInteractive() ? <PipMessageAdornments scope={personaScope()} target={messageTarget()} side="left" /> : null}
               {personaInteractive() ? <PipMessageHoverActions side="left" onPress={openPersonaActions} /> : null}
               {copyReplyAction()}
-              <If when={props.row.pip.tail}>
-                <BubbleTail side="left" tone="sms-incoming" />
-              </If>
-              <PipBubbleBlocks row={props.row} />
+              <PipBubbleBlocks row={props.row} style={{ opacity: editContentOpacity }} />
+              {editOverlays()}
             </View>
-          }
-        >
-          <View testID={surfaceActive() ? "pip-sms-bubble" : undefined} ref={(node: ViewRef | undefined) => bubbleNode.set(node)} style={{ ...entrance, visibility: pipReplyCoveredId() === props.row.id ? "hidden" : "visible" }} class={`relative max-w-[74%] ${tapbackHighlighted() ? "shadow-sm" : ""}`} onMouseEnter={() => { if (editVersions().length > 1) enterEditHistoryBridge(historyKey()); }} onMouseLeave={leaveBubble} onContextMenu={contextMenu} onPressDown={tapbackPress.down} onMouseMove={tapbackPress.move} onPressUp={tapbackPress.up} onPress={tapbackPress.cancel}>
-            {personaInteractive() ? <PipMessageAdornments scope={personaScope()} target={messageTarget()} side="left" /> : null}
-            {personaInteractive() ? <PipMessageHoverActions side="left" onPress={openPersonaActions} /> : null}
-            {copyReplyAction()}
-            <PipBubbleBlocks row={props.row} />
-          </View>
-        </If>
+          </If>
+        </View>
         <If when={editVersions().length > 1}>
           <View class="relative h-0 w-full overflow-visible" style={{ pointerEvents: "box-none" }}>
             <View

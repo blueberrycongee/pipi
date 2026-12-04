@@ -33,10 +33,31 @@ import {
   ZERO_USAGE,
 } from "./agent-usage.mjs";
 import { agentAuthEnv, childEnv, ensureDir, externalSessionsDir, killProcessTree, resolveAgentApiKey, resolveBinary, shellForCommand, spawnBinary, pipiNodeExecutable } from "./env-paths.mjs";
+import { materializeMediaCache, mediaCacheDirFor } from "./media-cache.mjs";
 import { titleWords } from "./session-index.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const mcpStdioScript = path.join(__dirname, "pipi-mcp-stdio.mjs");
+
+/**
+ * The last `tailMessages` of a flat message stream, pulled back to a whole
+ * turn: the first kept message is the user prompt (or a turn start), never a
+ * tool result or half a multi-call round. When the whole stream is one turn
+ * larger than the window, all of it is kept rather than a cut in its middle.
+ */
+export function tailMessagesAtTurnBoundary(messages, tailMessages) {
+  const limit = Number.isFinite(tailMessages) ? Math.max(1, Math.floor(tailMessages)) : undefined;
+  if (!Array.isArray(messages)) return { messages: [] };
+  if (limit === undefined || messages.length <= limit) return { messages };
+  let start = messages.length - limit;
+  while (start > 0) {
+    const message = messages[start];
+    if (message && (message.role === "user" || message.turnStart === true)) break;
+    start--;
+  }
+  if (start <= 0) return { messages };
+  return { messages: messages.slice(start), truncatedHead: true };
+}
 
 export function createExternalAgentSession(config = {}, { emit: emitHookOption, onExit: onExitHook, onStderr: onStderrHook } = {}) {
   const emitHook = typeof emitHookOption === "function" ? emitHookOption : () => {};
@@ -539,16 +560,66 @@ function trimMemoryText(text, limit = MEMORY_TOOL_OUTPUT_CHARS) {
   return `${text.slice(0, limit)}\n… [trimmed in memory; the complete output is in the session file]`;
 }
 
-function trimMediaDataForMemory(block) {
+/** Where this bridge's copies of image bytes live: the daemon's own cache, or the default home's when run alone. */
+const mediaCacheDir =
+  typeof config.mediaCacheDir === "string" && config.mediaCacheDir
+    ? config.mediaCacheDir
+    : mediaCacheDirFor(process.env.PIPI_HOME || path.join(os.homedir(), ".pipi"));
+
+/**
+ * The file a block's inline picture can be read back from, or `undefined` when
+ * it cannot be cached: a payload that fails to land stays in memory rather
+ * than leave an image block with nothing to draw.
+ */
+async function cacheInlineImage(data, mimeType) {
+  try {
+    const cached = await materializeMediaCache(mediaCacheDir, data, mimeType);
+    return cached.path;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Lets an image block's bytes leave memory — but only by giving the block the
+ * cache file that stands for them (`cachePath`). A history read after the
+ * trim then still finds the picture to draw (`imageBlocksOf` in
+ * `pi/transcript.ts` keeps a block by its data or by its path), instead of
+ * handing the app an empty image block that draws a `1 image` pill in place of
+ * the thumbnail the switch's first frame had.
+ */
+async function trimMediaDataForMemory(block) {
   if (!block || typeof block !== "object") return false;
   let changed = false;
-  if ((block.type === "image" || block.type === "audio") && typeof block.data === "string" && block.data.length > MEMORY_MEDIA_DATA_CHARS) {
+  const inline = (data, mimeType, stamp) => {
+    if (typeof data !== "string" || data.length <= MEMORY_MEDIA_DATA_CHARS) return Promise.resolve(false);
+    return cacheInlineImage(data, mimeType).then((cachePath) => {
+      if (!cachePath) return false;
+      stamp(cachePath);
+      return true;
+    });
+  };
+  if (block.type === "image" && typeof block.data === "string") {
+    const trimmed = await inline(block.data, block.mimeType, (cachePath) => {
+      block.cachePath = cachePath;
+      delete block.data;
+    });
+    if (trimmed) changed = true;
+  } else if (block.type === "audio" && typeof block.data === "string" && block.data.length > MEMORY_MEDIA_DATA_CHARS) {
     delete block.data;
     changed = true;
   }
-  if (block.source && typeof block.source === "object" && typeof block.source.data === "string" && block.source.data.length > MEMORY_MEDIA_DATA_CHARS) {
-    delete block.source.data;
-    changed = true;
+  if (block.source && typeof block.source === "object" && typeof block.source.data === "string") {
+    if (block.type === "image") {
+      const trimmed = await inline(block.source.data, block.source.media_type, (cachePath) => {
+        block.cachePath = cachePath;
+        delete block.source.data;
+      });
+      if (trimmed) changed = true;
+    } else if (block.source.data.length > MEMORY_MEDIA_DATA_CHARS) {
+      delete block.source.data;
+      changed = true;
+    }
   }
   if (block.resource && typeof block.resource === "object") {
     if (typeof block.resource.data === "string" && block.resource.data.length > MEMORY_MEDIA_DATA_CHARS) {
@@ -569,7 +640,7 @@ function trimMediaDataForMemory(block) {
  * authoritative history, and rewrites reuse the original disk line for a
  * trimmed message so compaction never writes the cropped copy back.
  */
-function trimMessageForMemory(message) {
+async function trimMessageForMemory(message) {
   if (!message || typeof message !== "object" || memoryTrimmedMessages.has(message)) return false;
   // Assistant messages carrying tool calls can still have a `background` flag
   // cleared when the late result lands; leave those objects fully intact.
@@ -585,7 +656,7 @@ function trimMessageForMemory(message) {
   }
   if (Array.isArray(message.content)) {
     for (const block of message.content) {
-      if (trimMediaDataForMemory(block)) changed = true;
+      if (await trimMediaDataForMemory(block)) changed = true;
     }
   }
   if (changed) memoryTrimmedMessages.add(message);
@@ -598,9 +669,12 @@ function scheduleTrimPersistedMessages(upto) {
   const candidates = [];
   for (let index = 0; index < count; index++) candidates.push([index, messages[index]]);
   const timer = setTimeout(() => {
-    for (const [index, message] of candidates) {
-      if (messages[index] === message) trimMessageForMemory(message);
-    }
+    // One message at a time: an image's cache file is written before its bytes leave memory.
+    void (async () => {
+      for (const [index, message] of candidates) {
+        if (messages[index] === message) await trimMessageForMemory(message);
+      }
+    })().catch(() => undefined);
   }, 0);
   timer.unref?.();
 }
@@ -838,16 +912,44 @@ function resolveDriverBinary() {
   return resolveBinary(defaults[driver] || driver);
 }
 
-/** pipi's `{type:"image",data,mimeType}` prompt images, normalized into ACP content blocks. */
+/**
+ * pipi's `{type:"image",data,mimeType}` prompt images, normalized into the
+ * blocks a user message keeps. A durable reference the sender already has
+ * (`path` of the file the person attached, `cachePath` of a materialized copy)
+ * rides along: it is what the row draws once the bytes leave memory.
+ */
 function imageBlocks(images) {
   return (Array.isArray(images) ? images : [])
-    .filter((i) => i && i.type === "image" && typeof i.data === "string" && i.data)
-    .map((i) => ({ type: "image", data: i.data, mimeType: String(i.mimeType || "image/png") }));
+    .filter((i) => i && i.type === "image" && ((typeof i.data === "string" && i.data) || i.cachePath || i.path))
+    .map((i) => ({
+      type: "image",
+      ...(typeof i.data === "string" && i.data ? { data: i.data } : {}),
+      mimeType: String(i.mimeType || "image/png"),
+      ...(typeof i.path === "string" && i.path ? { path: i.path } : {}),
+      ...(typeof i.cachePath === "string" && i.cachePath ? { cachePath: i.cachePath } : {}),
+    }));
 }
 
-/** Effective outbound image input: transport capability ∩ the selected model's input list. */
+/** A stored image block's bytes: what memory still holds, or what the file it names holds. */
+function imageBlockData(block) {
+  if (typeof block?.data === "string" && block.data) return block.data;
+  for (const file of [block?.cachePath, block?.path]) {
+    if (!file) continue;
+    try {
+      return fs.readFileSync(file).toString("base64");
+    } catch {}
+  }
+  return undefined;
+}
+
+/** Effective outbound image input: transport capability ∩ the selected model's input list, as the engine's own minimal content blocks. */
 function outboundImageBlocks(images) {
-  const blocks = imageBlocks(images);
+  const blocks = imageBlocks(images)
+    .map((block) => {
+      const data = imageBlockData(block);
+      return data ? { type: "image", data, mimeType: block.mimeType } : undefined;
+    })
+    .filter(Boolean);
   if (!blocks.length) return [];
   if (!IMAGE_DRIVERS.has(driver)) return [];
   if (driver === "acp" && acpPromptImage !== true) return [];
@@ -4699,7 +4801,8 @@ async function handleCommand(cmd) {
       // live rows from it instead of losing them to a history that holds a
       // turn's tool results ahead of the one message calling them.
       const pending = liveTurnStream?.pending();
-      return { messages: pending ? [...messages, pending] : messages };
+      const all = pending ? [...messages, pending] : messages;
+      return tailMessagesAtTurnBoundary(all, cmd.tailMessages);
     }
     case "get_commands":
       return { commands: agentCommands };
@@ -4985,6 +5088,17 @@ function handlePresentedPersona(payload) {
   injectDaemonMediaBlock({ type: "created_persona", ...fields });
 }
 
+/**
+ * The daemon's own receipt for an automation this turn created or updated: a
+ * first-class `automation_receipt` block in the conversation, independent of
+ * how the engine echoes (or drops) the MCP tool result. It carries no secret.
+ */
+function handlePresentedAutomation(payload) {
+  if (!payload || typeof payload !== "object" || typeof payload.triggerId !== "string" || !payload.triggerId) return;
+  const { pipiAutomation, ...fields } = payload;
+  injectDaemonMediaBlock({ type: "automation_receipt", ...fields });
+}
+
 function handleRecord(parsed) {
   if (closed) return;
   if (parsed.type === "extension_ui_response" && parsed.id) {
@@ -4993,6 +5107,8 @@ function handleRecord(parsed) {
     handlePresentedMedia(parsed.payload);
   } else if (parsed.type === "present_persona" && parsed.payload) {
     handlePresentedPersona(parsed.payload);
+  } else if (parsed.type === "present_automation" && parsed.payload) {
+    handlePresentedAutomation(parsed.payload);
   } else {
     Promise.resolve(handleCommand(parsed))
       .then((data) => emit({ id: parsed.id, type: "response", command: parsed.type, success: true, data }))

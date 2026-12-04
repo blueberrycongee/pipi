@@ -50,7 +50,7 @@ Cuando aparece trabajo de programación, un Super Agent puede entregar la parte 
 
 ## «Vigila esto por mí»
 
-Dilo en cualquier conversación: «Vigila esta página y avísame cuando baje el precio.» Un Super Agent puede convertir esa frase en una automatización. Si prefieres el control manual, **Ajustes → Automatizaciones** es el lugar para crearlas, pausarlas, probarlas, editarlas y eliminarlas.
+Dilo en cualquier conversación: «Vigila esta página y avísame cuando baje el precio.» Un Super Agent puede convertir esa frase en una automatización y deja una línea sobre su respuesta —«Automatización creada ⚡ nombre»— que la abre para verla, pausarla, editarla o eliminarla. Todo lo que vigila un Super Agent está en su panel: pulsa su avatar y su nombre en la parte superior del chat (o ⇧⌘I) para activar o desactivar cada una, o crea una a mano con +.
 
 Hay siete tipos de fuentes de eventos:
 

@@ -4,7 +4,7 @@ import { runtimeModeRank } from "../agents/catalog";
 import type { RuntimeMode } from "../agents/types";
 import { clip } from "../lib/format";
 import { activeLanguage, formatAgentMeta, runtimeModeIcon, runtimeModeText, thinkingText, tr, tf } from "../lib/i18n";
-import { topBarHeight } from "../lib/layout";
+import { CHAT_STAGE, SPLIT_USER_BUBBLE_CAPS, topBarHeight } from "../lib/layout";
 import { collectTranscriptImages } from "../lib/media";
 import { setSplitSashResizing } from "../lib/resize";
 import { TRANSCRIPT_HEAD_FADE, transcriptMask } from "../lib/scroll-mask";
@@ -570,10 +570,12 @@ function SplitUserRow(props: { row: Extract<Row, { kind: "user" }>; anchor?: () 
   if (!props.row.text.trim()) return null;
   return (
     <View ref={(node: ViewRef) => hostNode.set(node)} class="w-full items-end pt-3 pb-1.5">
-      <View class="max-w-[82%] rounded-2xl corner-squircle bg-secondary px-3.5 py-2">
-        <Text class={`select-text ${readingType()} leading-relaxed text-secondary-foreground`}>
-          {props.row.text}
-        </Text>
+      <View class={SPLIT_USER_BUBBLE_CAPS[0]}>
+        <View class={`${SPLIT_USER_BUBBLE_CAPS[1]} rounded-2xl corner-squircle bg-secondary px-3.5 py-2`}>
+          <Text class={`select-text ${readingType()} leading-relaxed text-secondary-foreground`}>
+            {props.row.text}
+          </Text>
+        </View>
       </View>
     </View>
   );
@@ -1618,7 +1620,7 @@ function SplitChatView(props: { chat: SplitChatController; proseBucket: number }
                       ref={(node: ViewRef) => {
                         ending = node;
                       }}
-                      class="mx-auto h-9 w-full max-w-180 justify-center"
+                      class={`h-9 ${CHAT_STAGE} justify-center`}
                     >
                       <Presence show={props.chat.running() || props.chat.mood() === "happy"} scaleFrom={0.96} duration={150}>
                         <View class="flex-row items-center gap-2 pt-1">
@@ -1637,7 +1639,7 @@ function SplitChatView(props: { chat: SplitChatController; proseBucket: number }
                 persona() ? (
                   <TranscriptRow row={row() as ChatRow} activityMaxHeight={180} presence={presence} />
                 ) : (
-                  <View class="mx-auto w-full max-w-180">
+                  <View class={CHAT_STAGE}>
                     <SplitRowItem
                       row={row()}
                       proseBucket={props.proseBucket}
@@ -1671,7 +1673,7 @@ function SplitChatView(props: { chat: SplitChatController; proseBucket: number }
         class="pointer-events-none absolute inset-x-0 bottom-0 z-20"
         onLayout={(e) => figure.set(Math.round(e.bounds.size.height))}
       >
-        <Composer store={composerStore} />
+        <Composer store={composerStore} edgePadding="px-5" />
       </View>
       <If when={persona()}>
         <PipThrowLayer surface={throwSurface} smsSlotOf={smsSlotOf} />

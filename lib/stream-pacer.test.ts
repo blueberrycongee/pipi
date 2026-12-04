@@ -1,5 +1,5 @@
 import { expect, test } from "nsh/test";
-import { clearPacers, markPacersSeeded, pacedStreamText } from "./stream-pacer";
+import { clearPacers, evictPacerRows, markPacersSeeded, pacedEntryCount, pacerDrainActive, pacedStreamText, seededPacerCount } from "./stream-pacer";
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -41,6 +41,90 @@ test("bursty packets drain smoothly across frames without splitting surrogate pa
     seen = pacedStreamText("r-emoji", emojiBurst, true, false);
   }
   expect(seen).toBe(emojiBurst);
+  clearPacers();
+});
+
+
+
+test("the drain follows rAF frames while keeping one logical 16ms tick at 120Hz", () => {
+  clearPacers();
+  const g = globalThis as {
+    requestAnimationFrame: typeof requestAnimationFrame;
+    cancelAnimationFrame: typeof cancelAnimationFrame;
+  };
+  const realRaf = g.requestAnimationFrame;
+  const realCancel = g.cancelAnimationFrame;
+  const realNow = Date.now;
+  const frames = new Map<number, () => void>();
+  let nextFrame = 1;
+  let now = 0;
+  g.requestAnimationFrame = ((callback: () => void) => {
+    const id = nextFrame++;
+    frames.set(id, callback);
+    return id;
+  }) as typeof requestAnimationFrame;
+  g.cancelAnimationFrame = ((id: number) => {
+    frames.delete(id);
+  }) as typeof cancelAnimationFrame;
+  Date.now = () => now;
+  const fireFrames = () => {
+    const due = [...frames.values()];
+    frames.clear();
+    for (const frame of due) frame();
+  };
+
+  try {
+    const text = "Frame paced streaming words keep arriving in one long burst so several drain steps remain available. ".repeat(2);
+    const shown = () => pacedStreamText("raf-paced", text, true, false).length;
+    const first = shown();
+    expect(first).toBeGreaterThan(0);
+    expect(first).toBeLessThan(text.length);
+
+    // A 120Hz frame at 8ms is aligned to but does not accelerate the logical tick.
+    now = 8;
+    fireFrames();
+    expect(shown()).toBe(first);
+
+    // The next frame owns the tick; the following 120Hz frame does not.
+    now = 17;
+    fireFrames();
+    const second = shown();
+    expect(second).toBeGreaterThan(first);
+    now = 25;
+    fireFrames();
+    expect(shown()).toBe(second);
+
+    now = 34;
+    fireFrames();
+    expect(shown()).toBeGreaterThan(second);
+  } finally {
+    clearPacers();
+    Date.now = realNow;
+    g.requestAnimationFrame = realRaf;
+    g.cancelAnimationFrame = realCancel;
+  }
+  clearPacers();
+});
+test("evictPacerRows drops only evicted rows and stops the drain when no work remains", () => {
+  clearPacers();
+  const long = "stream words carry a bursty packet across several frames. ";
+  expect(pacedStreamText("pacer-gone", long, true, false).length).toBeLessThan(long.length);
+  expect(pacedStreamText("pacer-kept", long, true, false).length).toBeLessThan(long.length);
+  expect(pacedEntryCount()).toBe(2);
+  expect(pacerDrainActive()).toBe(true);
+
+  evictPacerRows(["pacer-gone"]);
+  expect(pacedEntryCount()).toBe(1);
+  expect(pacerDrainActive()).toBe(true);
+
+  evictPacerRows(["pacer-kept"]);
+  expect(pacedEntryCount()).toBe(0);
+  expect(pacerDrainActive()).toBe(false);
+
+  markPacersSeeded(["seeded-gone", "turn:seeded-gone", "act:seeded-gone", "media:seeded-gone", "persona:seeded-gone", "seeded-gone#actions"]);
+  expect(seededPacerCount()).toBe(6);
+  evictPacerRows(["seeded-gone"]);
+  expect(seededPacerCount()).toBe(0);
   clearPacers();
 });
 

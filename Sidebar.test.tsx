@@ -1332,3 +1332,130 @@ test("a worktree delegation is live under its real project at once, with protoco
   expect(workspaces.some((path: string) => path.includes("/.pipi-worktrees/"))).toBe(false);
   expect(app.texts()).not.toContain("pip-live-task");
 });
+
+/** What the sidebar's moving window reads as right now (`sidebarMetrics` through the harness). */
+type SidebarWindowMetrics = {
+  flatRows: number;
+  listRows: number;
+  windowStart: number;
+  windowRows: number;
+  viewport: number;
+  topSpacer: number;
+  bottomSpacer: number;
+};
+const windowMetrics = (app: App) =>
+  JSON.parse(app.storage()["harness.sidebarMetrics"] ?? "{}") as SidebarWindowMetrics;
+
+/** Real Markdown notes in one data folder: the 文档 group's own long list. */
+let notesSeq = 0;
+function noteFiles(count: number) {
+  const dir = `/tmp/pipi-sidebar-window-${Date.now()}-${++notesSeq}`;
+  const files: Record<string, string> = {};
+  for (let i = 1; i <= count; i++) files[`${dir}/docs/note-${String(i).padStart(3, "0")}.md`] = `# Note ${i}\n`;
+  return { dir, files };
+}
+
+test("a list folded short of its window comes back to its real top", async () => {
+  // 120 notes: 文档's fold sits at the foot of the list, so it is the one block
+  // a reader at the bottom can fold — the three steps that used to leave the
+  // top of the sidebar behind a `spacer:top` taller than the view.
+  const { dir, files } = noteFiles(120);
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.dataDir": dir,
+      "harness.files": JSON.stringify(files),
+      "pipi.prefs.v1": JSON.stringify({
+        workspaces: ["/Users/pip/code/ws-1"],
+        activeWorkspace: "/Users/pip/code/ws-1",
+        collapsedGroups: ["archived"],
+        sidebarOpen: true,
+      }),
+    },
+  });
+  await app.waitFor("text:What are we building?");
+  const list = "label:Workspaces and sessions";
+  const fold = "id:sidebar-docs-more";
+
+  await app.press(fold);
+  await app.waitUntil(() => windowMetrics(app).flatRows > 100);
+  await app.scroll(list, 100_000);
+  await app.waitUntil(() => windowMetrics(app).windowStart > 60);
+
+  // Folded to fewer rows than one window: the window is the whole list's, so
+  // its start goes home instead of parking where the longer list left it.
+  await app.press(fold);
+  await app.waitUntil(() => windowMetrics(app).flatRows <= windowMetrics(app).windowRows);
+  expect(windowMetrics(app).windowStart).toBe(0);
+  expect(windowMetrics(app).topSpacer).toBe(0);
+
+  // Unfolded again: the top of the sidebar is real rows, never a spacer
+  // standing in for the rows above the reader (it read ~2900pt tall).
+  await app.press(fold);
+  await app.waitUntil(() => windowMetrics(app).flatRows > 100);
+  await app.wait(120);
+  const metrics = windowMetrics(app);
+  expect(metrics.topSpacer).toBeLessThanOrEqual(60);
+  expect(metrics.windowStart).toBeLessThanOrEqual(2);
+  expect(metrics.listRows).toBeLessThanOrEqual(metrics.windowRows + 2);
+  const listBox = app.layout(list)!;
+  const firstRow = app.layout("id:sidebar-workspaces >> text:Look around and tell me what this project is");
+  expect(firstRow).not.toBeNull();
+  // The row at the top of the list stands at or above its edge — the list is
+  // covered by rows where the reader is, not by the spacer above them.
+  expect(firstRow!.y).toBeLessThanOrEqual(listBox.y + 2);
+});
+
+test("a tall window's list covers its own screen", async () => {
+  const { dir, files } = noteFiles(120);
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.dataDir": dir,
+      "harness.files": JSON.stringify(files),
+      "pipi.prefs.v1": JSON.stringify({
+        workspaces: ["/Users/pip/code/ws-1"],
+        activeWorkspace: "/Users/pip/code/ws-1",
+        collapsedGroups: ["archived"],
+        sidebarOpen: true,
+      }),
+    },
+  });
+  await app.waitFor("text:What are we building?");
+  // A 27"/32" display's window: the sidebar's list is far taller than a
+  // standard window's 34 rows ever covered.
+  await app.setViewport(1180, 1400);
+  await app.press("id:sidebar-docs-more");
+  await app.waitUntil(() => windowMetrics(app).flatRows > 100);
+  await app.wait(120);
+
+  const tall = windowMetrics(app);
+  expect(tall.viewport).toBeGreaterThan(1000);
+  expect(tall.windowRows).toBeGreaterThan(34);
+  // The shortest row the sidebar has is a group heading, so this many rows
+  // covers the list in any mix of them: no white foot under the last one.
+  expect(tall.windowRows * 24).toBeGreaterThanOrEqual(tall.viewport);
+
+  // At the foot of the list the window reaches its last row and its real rows
+  // fill the screen, with nothing parked below the reader.
+  const list = "label:Workspaces and sessions";
+  await app.scroll(list, 100_000);
+  await app.waitUntil(() => windowMetrics(app).bottomSpacer === 0);
+  const atFoot = windowMetrics(app);
+  expect(atFoot.windowStart + atFoot.windowRows).toBe(atFoot.flatRows);
+  expect(atFoot.listRows).toBe(atFoot.windowRows + 1);
+  expect(atFoot.windowRows * 24).toBeGreaterThanOrEqual(atFoot.viewport);
+  const listBox = app.layout(list)!;
+  const lastRow = app.layout("id:sidebar-docs-more")!;
+  expect(lastRow.y + lastRow.height).toBeGreaterThan(listBox.y + listBox.height - 16);
+});

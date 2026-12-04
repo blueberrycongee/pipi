@@ -112,6 +112,40 @@ export const bottomInset = () => Math.max(safeArea().bottom, keyboardFrame().hei
 
 /**
  * A document's column (`DESIGN.md` → Documents): a 720pt measure, a step
- * narrower than the conversation's 760, on the conversation's 24pt margin.
+ * narrower than a reply's 760pt prose, on the conversation's 24pt margin.
  */
 export const DOC_COLUMN = "mx-auto w-full max-w-192 px-6";
+
+/**
+ * The conversation's stage (`DESIGN.md` → Layout): one rail every row, the
+ * working footer and the composer share, Super Agent and coding session
+ * alike — 24pt off the pane's edges (20 in a split) and at most 960pt wide —
+ * so a session change never moves the composer's edges. What stands on it
+ * keeps its own measure below.
+ */
+export const CHAT_STAGE_MAX_WIDTH = 960;
+export const CHAT_STAGE = "w-full max-w-240 self-center";
+/** A coding reply's prose (paragraphs, headings, lists, quotes, reasoning): 760pt; code, tables and tool output take the stage. */
+export const CHAT_PROSE_MEASURE = "max-w-190";
+
+/**
+ * Two caps on one bubble — a share of its rail, then a measure — are two
+ * nested views (`[outer, inner]`): one view cannot hold two `max-w-*`. The
+ * outer is a row the inner shrinks in, so content that measures wider than
+ * it is offered (a code block, an image) still keeps to the share.
+ */
+const caps = (share: string, measure: string) => [`flex-row ${share}`, `shrink ${measure}`] as const;
+export const SMS_USER_BUBBLE_CAPS = caps("max-w-[72%]", "max-w-130");
+export const CODING_USER_BUBBLE_CAPS = caps("max-w-[70%]", "max-w-[580px]");
+export const SPLIT_USER_BUBBLE_CAPS = caps("max-w-[82%]", "max-w-[580px]");
+const PIP_TEXT_CAPS = caps("max-w-[74%]", "max-w-[540px]");
+const PIP_WIDE_CAPS = caps("max-w-[84%]", "max-w-180");
+/** Pip's bubble, past its 40pt avatar slot: text to 540pt, code, tables and media to 720pt. */
+export const pipBubbleCaps = (wide: boolean) => (wide ? PIP_WIDE_CAPS : PIP_TEXT_CAPS);
+
+/** The stage's width on a pane `paneWidth` wide with `horizontalPadding` each side. */
+export const chatStageWidth = (paneWidth: number, horizontalPadding: number) =>
+  Math.min(Math.max(200, paneWidth - 2 * horizontalPadding), CHAT_STAGE_MAX_WIDTH);
+
+/** The widest a sent SMS bubble stands on a stage `stageWidth` wide: `SMS_USER_BUBBLE_CAPS`, as a number. */
+export const smsUserBubbleMaxWidth = (stageWidth: number) => Math.min(stageWidth * 0.72, 520);

@@ -2,7 +2,9 @@ import { trFor, tfFor, type Lang } from "../lib/i18n";
 import { type ReplyPart, splitReplyMessage } from "../lib/doc-wire";
 import { mediaRowFromProtocolBlock, normalizeMcpToolName, splitFileMessage, type FileAttachment, type MediaItem } from "../lib/media";
 import { personaCardFromProtocolBlock, type CreatedPersonaCard } from "../lib/persona-card";
+import { automationReceiptFromProtocolBlock, type AutomationReceipt } from "../lib/automation-receipt";
 import { stripDuplicateErrorEcho } from "../sidecar/error-echo.mjs";
+import { structuralRowMaterializer } from "../lib/structural-rows";
 import type {
   AgentMessage,
   AssistantMessage,
@@ -45,10 +47,12 @@ export type Row =
       /** Exactly what a one-click retry puts back on the wire. */
       deliveryPayload?: { text: string; wire: string; images: ImageContent[]; mode: "steer" | "followUp"; ids?: string[]; burstKey?: string };
     }
-  | ({ kind: "text"; id: string; text: string; streaming: boolean; editKey?: string; versions?: MessageVersion[]; /** The prose of a message that called no tools: the turn's answer. Known once the message ended. */ final?: boolean } & TurnStamp)
+  | ({ kind: "text"; id: string; text: string; streaming: boolean; editKey?: string; versions?: MessageVersion[]; /** Transient in-place edit affordance while `message_edit` runs; runtime-only, never wire or history state. */ editing?: boolean; /** The prose of a message that called no tools: the turn's answer. Known once the message ended. */ final?: boolean } & TurnStamp)
   | ({ kind: "thinking"; id: string; text: string; streaming: boolean; redacted: boolean; durationMs?: number } & TurnStamp)
   | ({ kind: "media"; id: string; title?: string; items: MediaItem[] } & TurnStamp)
   | ({ kind: "persona-card"; id: string; card: CreatedPersonaCard } & TurnStamp)
+  /** A created or updated automation, surfaced whether or not its tool call is folded away. */
+  | ({ kind: "automation-receipt"; id: string; receipt: AutomationReceipt } & TurnStamp)
   | ToolRow
   | { kind: "bash"; id: string; command: string; output: string; running: boolean; exitCode?: number; cancelled: boolean; truncated: boolean }
   | { kind: "notice"; id: string; tone: "info" | "warning" | "error"; title: string; text: string }
@@ -82,8 +86,13 @@ export interface TurnStamp {
   turnStart?: boolean;
 }
 
-const isTurnRow = (row: Row): row is Extract<Row, { kind: "text" | "thinking" | "tool" | "media" | "persona-card" }> =>
-  row.kind === "text" || row.kind === "thinking" || row.kind === "tool" || row.kind === "media" || row.kind === "persona-card";
+const isTurnRow = (row: Row): row is Extract<Row, { kind: "text" | "thinking" | "tool" | "media" | "persona-card" | "automation-receipt" }> =>
+  row.kind === "text" ||
+  row.kind === "thinking" ||
+  row.kind === "tool" ||
+  row.kind === "media" ||
+  row.kind === "persona-card" ||
+  row.kind === "automation-receipt";
 
 function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
@@ -172,7 +181,14 @@ export function sameVisualRow(a: Row, b: Row): boolean {
     }
     case "text": {
       const bt = b as Extract<Row, { kind: "text" }>;
-      return a.text === bt.text && a.streaming === bt.streaming && Boolean(a.final) === Boolean(bt.final) && a.editKey === bt.editKey && sameJsonValue(a.versions, bt.versions);
+      return (
+        a.text === bt.text &&
+        a.streaming === bt.streaming &&
+        Boolean(a.editing) === Boolean(bt.editing) &&
+        Boolean(a.final) === Boolean(bt.final) &&
+        a.editKey === bt.editKey &&
+        sameJsonValue(a.versions, bt.versions)
+      );
     }
     case "thinking": {
       const bth = b as Extract<Row, { kind: "thinking" }>;
@@ -185,6 +201,10 @@ export function sameVisualRow(a: Row, b: Row): boolean {
     case "persona-card": {
       const bc = b as Extract<Row, { kind: "persona-card" }>;
       return sameJsonValue(a.card, bc.card);
+    }
+    case "automation-receipt": {
+      const br = b as Extract<Row, { kind: "automation-receipt" }>;
+      return sameJsonValue(a.receipt, br.receipt);
     }
     case "tool": {
       const btool = b as ToolRow;
@@ -280,6 +300,8 @@ const signature = (row: Row): string => {
       return `media\n${row.title ?? ""}\n${canonicalJson(row.items)}`;
     case "persona-card":
       return `persona-card\n${row.card.eventId}\n${row.card.sessionId}`;
+    case "automation-receipt":
+      return `automation-receipt\n${row.receipt.eventId}`;
     case "tool":
       return `tool\n${row.callId ?? row.id}\n${row.name}\n${canonicalJson(row.args)}`;
     case "bash":
@@ -588,6 +610,7 @@ function silentStreamWithheld(text: string): boolean {
 
 /** Relay tools whose success proves that a background wake handed work onward. */
 const ORCHESTRATION_ACTION_TOOLS = new Set(["message_edit", "session_send", "session_start", "session_stop"]);
+const isMessageEditTool = (name: string) => normalizeMcpToolName(name) === "message_edit";
 /** A delivery tool means the turn did speak to the person, so its ending is content rather than silence. */
 const USER_DELIVERY_TOOLS = new Set(["present_files", "persona_create"]);
 
@@ -745,6 +768,27 @@ function splitUserWire(text: string): { said: string; reply?: ReplyPart } {
 }
 
 /**
+ * The wire identity of one echoed user message. The visible text is normalized
+ * the same way the bubble is, while the timestamp keeps two genuine same-text
+ * sends apart — replaying one wire message must never mint a second row.
+ */
+function userEchoFingerprint(message: AgentMessage): string | undefined {
+  if (message.role !== "user") return undefined;
+  const at = typeof message.timestamp === "number" && Number.isFinite(message.timestamp) ? message.timestamp : undefined;
+  if (at === undefined) return undefined;
+  const text = splitUserWire(withoutImageNotes(textOf(message.content))).said;
+  const images = imageBlocksOf(message.content).map((block) => [
+    block.mimeType,
+    block.path ?? "",
+    block.cachePath ?? "",
+    block.name ?? "",
+    block.data?.length ?? 0,
+    block.data ? `${block.data.slice(0, 32)}:${block.data.slice(-32)}` : "",
+  ]);
+  return JSON.stringify([at, imagesOf(message.content), images, text]);
+}
+
+/**
  * How long a queued bubble stays on screen after its queue entry goes, waiting
  * for the echo that delivery brings. A dequeue's echo lands well inside it; a
  * recall's never does, and the store withdraws the bubble once it passes.
@@ -840,6 +884,14 @@ function partialArgs(json: string): { args: Record<string, unknown>; incompleteK
  */
 let seq = 0;
 
+/** Projection metadata carried on the immutable array a transcript publishes. */
+const rowArrayMutationHints = new WeakMap<readonly Row[], { dirtyIndex?: number; version: number }>();
+
+/** The earliest row index known to have changed before this published array was taken. */
+export function rowsMutationHint(rows: readonly Row[]): { dirtyIndex?: number; version: number } | undefined {
+  return rowArrayMutationHints.get(rows);
+}
+
 /**
  * Builds the rows of a session and keeps them current as events arrive.
  * It holds no signals: the store takes `rows()` when `version` moved.
@@ -859,6 +911,12 @@ export class Transcript {
   #silentProtocolEnding = false;
   #rows: Row[] = [];
   #index = new Map<string, number>();
+  /** Earliest row index mutated since the last published display snapshot consumed the hint. */
+  #dirtyIndex: number | undefined;
+  #publishMaterialize = structuralRowMaterializer<Row>();
+  #publishedRows: Row[] | undefined;
+  #publishedVersion = -1;
+  #publishedPending: readonly Row[] = [];
   /**
    * User messages shown at once on send before the agent echoes `message_start`:
    * kept after `#rows` until confirmed so an idle-wake catch-up arriving ahead of
@@ -878,6 +936,8 @@ export class Transcript {
   #committedEchoes: CommittedEcho[] = [];
   /** Coalesced user batches by their burst key, waiting for their one echoed wire message. */
   #bursts = new Map<string, BurstGroup>();
+  /** User wire messages already represented here; a repeated echo of one is a duplicate, never another bubble. */
+  #userEchoes = new Set<string>();
   /** The assistant message being streamed: its key, and what its tool calls have of their arguments. */
   #live: { key: string; rowIds: Map<number, string>; toolIds: Map<number, string>; toolJson: Map<number, string>; thinkingSince: Map<number, number>; argsAt: Map<number, number> } | undefined;
   /** Start timestamps for running tool executions so external engines without `durationMs` still measure elapsed time. */
@@ -919,6 +979,8 @@ export class Transcript {
   #failure: string | undefined;
   /** Bumped by every change. */
   version = 0;
+  /** A tail-first snapshot has older file history not yet prepended to these rows. */
+  earlierAvailable = false;
 
   /** Builds the rows of a session and keeps them current as events arrive. */
   #lang: () => Lang;
@@ -952,8 +1014,46 @@ export class Transcript {
   /** The rows, in order: a new array each time they changed. */
   rows(): Row[] {
     const now = Date.now();
-    const pending = this.#staged.filter((item) => item.dropAt === undefined || item.dropAt > now);
-    return pending.length ? [...this.#rows, ...pending.map((item) => item.row)] : this.#rows.slice();
+    const pendingRows = this.#staged.filter((item) => item.dropAt === undefined || item.dropAt > now).map((item) => item.row);
+    const samePending =
+      pendingRows.length === this.#publishedPending.length &&
+      pendingRows.every((row, at) => row === this.#publishedPending[at]);
+    const unchanged = this.#publishedRows !== undefined && this.#publishedVersion === this.version && samePending;
+    if (unchanged) return this.#publishedRows!;
+
+    // Publishing is structurally shared too. Row mutations know their first
+    // dirty index; everything before it is append-only base, while the changed
+    // tail owns its slots in this fresh snapshot. Middle edits rebuild the
+    // private base rather than mutating any frame already handed out.
+    const rowVersionChanged = this.#publishedVersion !== this.version;
+    const dirty = rowVersionChanged ? (this.#dirtyIndex ?? 0) : this.#rows.length;
+    const prefix = Math.max(0, Math.min(dirty ?? this.#rows.length, this.#rows.length));
+    const previous = this.#publishedRows ?? [];
+    const rows = this.#publishMaterialize(prefix, previous, this.#rows.length + pendingRows.length, (at) => this.#rows[at]);
+    let outAt = prefix;
+    for (; outAt < this.#rows.length; outAt++) rows[outAt] = this.#rows[outAt];
+    for (const row of pendingRows) rows[outAt++] = row;
+    rowArrayMutationHints.set(rows, { dirtyIndex: dirty, version: this.version });
+    this.#publishedRows = rows;
+    this.#publishedVersion = this.version;
+    this.#publishedPending = pendingRows;
+    return rows;
+  }
+
+  /**
+   * The frame snapshot the display consumes: like `rows()`, but the dirty-range
+   * hint becomes this array's own. Mutation bookkeeping then starts afresh for
+   * the next frame, so one settled turn cannot poison every later projection.
+   */
+  snapshotRows(): Row[] {
+    const rows = this.rows();
+    this.#dirtyIndex = undefined;
+    return rows;
+  }
+
+  #markDirty(at: number) {
+    const index = Math.max(0, at);
+    this.#dirtyIndex = this.#dirtyIndex === undefined ? index : Math.min(this.#dirtyIndex, index);
   }
 
   /**
@@ -976,9 +1076,15 @@ export class Transcript {
     const orphanedStaged = this.#personaScoped() ? this.#staged.map((item) => ({ ...item, row: { ...item.row } })) : [];
     const orphanedEchoes = this.#personaScoped() ? this.#committedEchoes.map((item) => ({ ...item, row: { ...item.row } })) : [];
     this.#rows = [];
+    this.#dirtyIndex = 0;
+    this.#publishedRows = undefined;
+    this.#publishedVersion = -1;
+    this.#publishedPending = [];
+    this.earlierAvailable = false;
     this.#staged = [];
     this.#committedEchoes = [];
     this.#bursts.clear();
+    this.#userEchoes.clear();
     this.#index.clear();
     this.#live = undefined;
     this.#toolSince.clear();
@@ -1118,6 +1224,28 @@ export class Transcript {
     if (!changed) return;
     this.#index.clear();
     this.#rows.forEach((row, at) => this.#index.set(row.id, at));
+  }
+
+  /**
+   * Prepends older history to a tail-first transcript. The existing tail rows
+   * are never rebuilt or re-identified: their objects and ids stay exactly as
+   * the list already knows them; only the newly read batch is materialized.
+   */
+  prependHistory(olderMessages: AgentMessage[], moreEarlier = false): number {
+    if (!olderMessages.length) {
+      this.earlierAvailable = moreEarlier;
+      return 0;
+    }
+    const older = new Transcript(this.#lang, { persona: this.#persona });
+    older.load(olderMessages, false);
+    const addition = older.rows();
+    this.#rows = addition.concat(this.#rows);
+    this.#index.clear();
+    this.#rows.forEach((row, at) => this.#index.set(row.id, at));
+    this.earlierAvailable = moreEarlier;
+    this.#markDirty(0);
+    this.version++;
+    return addition.length;
   }
 
   adopt(before: readonly Row[]) {
@@ -1398,16 +1526,22 @@ export class Transcript {
         this.#silentText.clear();
         this.#silentOrchestration = false;
         this.#silentProtocolEnding = false;
+        this.#clearMessageEditInPlace();
+        break;
+      case "agent_end":
+        if (!this.#clearMessageEditInPlace()) return;
         break;
       case "message_edit": {
         const targets = this.#rows.filter((row) => row.kind === "text" && row.editKey === event.key);
         const first = targets[0];
         if (first?.kind === "text") {
+          const { editing: _editing, ...target } = first;
           const versions = visibleEditVersions(event.versions);
-          if (versions.length) this.#set({ ...first, text: versions.at(-1)!.content, versions, streaming: false });
+          if (versions.length) this.#set({ ...target, text: versions.at(-1)!.content, versions, streaming: false });
           else this.#removeRow(first.id);
           for (const row of targets.slice(1)) this.#removeRow(row.id);
         }
+        this.#clearMessageEditInPlace();
         this.#editing = true;
         break;
       }
@@ -1424,8 +1558,16 @@ export class Transcript {
             this.#newTurn = true;
           }
         } else if (event.message.role === "user") {
-          this.#closeTurn();
-          this.#append(event.message);
+          // Re-attaches race `get_messages` with the live/replayed echo of a
+          // prompt the snapshot already contains. Its exact wire identity is
+          // confirmed once below; a genuinely repeated same-text send carries a
+          // different timestamp and still gets its own row.
+          const echo = userEchoFingerprint(event.message);
+          const replayed = echo !== undefined && this.#userEchoes.has(echo);
+          if (!replayed || this.#waitingForUserEcho(event.message)) {
+            this.#closeTurn();
+            this.#append(event.message);
+          }
         }
         break;
       case "message_update":
@@ -1438,6 +1580,7 @@ export class Transcript {
       case "tool_execution_start": {
         const rowId = this.#callRow(event.toolCallId);
         if (!this.#toolSince.has(rowId)) this.#toolSince.set(rowId, Date.now());
+        if (isMessageEditTool(event.toolName)) this.#markMessageEditInPlace();
         this.#tool(
           rowId,
           (row) => {
@@ -1483,6 +1626,7 @@ export class Transcript {
           event.toolName,
           event.toolCallId,
         );
+        if (isMessageEditTool(event.toolName)) this.#clearMessageEditInPlace();
         this.#scrubSilentOrchestration();
         break;
       }
@@ -2084,6 +2228,17 @@ export class Transcript {
     return cover;
   }
 
+  /** Whether a matching optimistic or promoted bubble proves this exact echo is a new send rather than a replay. */
+  #waitingForUserEcho(message: AgentMessage) {
+    if (message.role !== "user") return false;
+    const text = splitUserWire(withoutImageNotes(textOf(message.content))).said;
+    const images = imagesOf(message.content);
+    if (this.#staged.some((item) => item.row.text === text && item.row.images === images)) return true;
+    if (this.#committedEchoes.some((item) => item.row.text === text && item.row.images === images)) return true;
+    for (const group of this.#bursts.values()) if (group.dispatched && group.text === text && group.images === images) return true;
+    return false;
+  }
+
   /**
    * The coalesced batch an echoed joined prompt confirms. Its bubbles are the
    * rows the person saw; the wire message itself never becomes a fourth bubble.
@@ -2217,6 +2372,7 @@ export class Transcript {
       }
     }
     this.#closed = false;
+    this.#markDirty(this.#rows.length);
     this.#index.set(row.id, this.#rows.length);
     this.#rows.push(row);
   }
@@ -2303,7 +2459,48 @@ export class Transcript {
   #stampTurn(turnMs: number | undefined) {
     const first = this.#turnHead();
     const row = this.#rows[first];
-    if (row && isTurnRow(row) && row.turnMs !== turnMs) this.#rows[first] = { ...row, turnMs };
+    if (row && isTurnRow(row) && row.turnMs !== turnMs) {
+      this.#markDirty(first);
+      this.#rows[first] = { ...row, turnMs };
+    }
+  }
+
+  /**
+   * Removes the transient in-place edit marker wherever a previous attempt left it.
+   * Returns whether a row changed so fallback events that mean nothing to the
+   * transcript still cost no version bump.
+   */
+  #clearMessageEditInPlace(): boolean {
+    let changed = false;
+    for (const row of this.#rows) {
+      if (row.kind !== "text" || row.editing === undefined) continue;
+      const { editing: _editing, ...rest } = row;
+      this.#set(rest as Row);
+      changed = true;
+    }
+    return changed;
+  }
+
+  /**
+   * Lights the answer `message_edit` is allowed to replace: the last completed,
+   * visible assistant text row after the latest real user boundary. Background
+   * delivery envelopes are not user boundaries; a delivery from `user` is.
+   */
+  #markMessageEditInPlace() {
+    let targetId: string | undefined;
+    const rows = this.rows();
+    for (let at = rows.length - 1; at >= 0; at--) {
+      const row = rows[at];
+      if (row.kind === "user" || (row.kind === "delivery" && row.from === "user")) break;
+      if (row.kind === "text" && row.editKey && !row.streaming && row.text.trim()) {
+        targetId = row.id;
+        break;
+      }
+    }
+    this.#clearMessageEditInPlace();
+    if (!targetId) return;
+    const target = this.#get(targetId);
+    if (target?.kind === "text" && !target.streaming) this.#set({ ...target, editing: true });
   }
 
   #set(row: Row) {
@@ -2322,6 +2519,7 @@ export class Transcript {
       if (row.silentOrchestration === undefined && before.silentOrchestration) row = { ...row, silentOrchestration: true };
       if (row.kind === "text" && before.kind === "text" && row.final === undefined && before.final) row = { ...row, final: true };
     }
+    this.#markDirty(at);
     this.#rows[at] = row;
   }
 
@@ -2331,10 +2529,17 @@ export class Transcript {
     const row = this.#rows[first];
     const now = this.#now();
     if (row && isTurnRow(row) && row.turnMs === undefined && row.t0 !== undefined && now !== undefined) {
+      this.#markDirty(first);
       this.#rows[first] = { ...row, turnMs: Math.max(0, now - row.t0) };
     }
-    if (this.#editing && row && isTurnRow(row)) this.#rows[first] = { ...this.#rows[first], silentEdit: true } as Row;
-    if (this.#silentOrchestration && row && isTurnRow(row)) this.#rows[first] = { ...this.#rows[first], silentOrchestration: true } as Row;
+    if (this.#editing && row && isTurnRow(row)) {
+      this.#markDirty(first);
+      this.#rows[first] = { ...this.#rows[first], silentEdit: true } as Row;
+    }
+    if (this.#silentOrchestration && row && isTurnRow(row)) {
+      this.#markDirty(first);
+      this.#rows[first] = { ...this.#rows[first], silentOrchestration: true } as Row;
+    }
     this.#silentOrchestration = false;
     this.#closed = row !== undefined && isTurnRow(row);
     this.#turnStart = undefined;
@@ -2364,12 +2569,16 @@ export class Transcript {
         if (patched.t0 === undefined && removed.t0 !== undefined) patched = { ...patched, t0: removed.t0 };
         if (removed.turnStart && !patched.turnStart) patched = { ...patched, turnStart: true };
         if (patched.turnMs === undefined && removed.turnMs !== undefined) patched = { ...patched, turnMs: removed.turnMs };
-        if (patched !== next) this.#rows[at + 1] = patched;
+        if (patched !== next) {
+          this.#markDirty(at + 1);
+          this.#rows[at + 1] = patched;
+        }
       } else {
         if (removed.t0 !== undefined) this.#turnStart ??= removed.t0;
         if (removed.turnStart) this.#newTurn = true;
       }
     }
+    this.#markDirty(at);
     this.#rows.splice(at, 1);
     this.#index.delete(id);
     for (let i = at; i < this.#rows.length; i++) this.#index.set(this.#rows[i].id, i);
@@ -2402,6 +2611,7 @@ export class Transcript {
     const row = this.#get(id);
     const at = row ? this.#index.get(id) : undefined;
     if (row?.kind === kind && at !== undefined && this.#rows.slice(at + 1).some((entry) => entry.kind === "user")) {
+      this.#markDirty(at);
       this.#rows.splice(at, 1);
       this.#index.clear();
       this.#rows.forEach((entry, index) => this.#index.set(entry.id, index));
@@ -2505,6 +2715,7 @@ export class Transcript {
         live.rowIds.set(event.contentIndex, rowId);
         live.toolJson.set(event.contentIndex, "");
         this.#set({ kind: "tool", id: rowId, callId: event.id, name: event.toolName, args: {}, status: "call", output: "", images: 0 });
+        if (isMessageEditTool(event.toolName)) this.#markMessageEditInPlace();
         break;
       }
       case "toolcall_delta": {
@@ -2545,6 +2756,12 @@ export class Transcript {
         if (card) {
           live.rowIds.set(event.contentIndex, id);
           this.#set({ kind: "persona-card", id, card });
+          break;
+        }
+        const receipt = automationReceiptFromProtocolBlock(event.block);
+        if (receipt) {
+          live.rowIds.set(event.contentIndex, id);
+          this.#set({ kind: "automation-receipt", id, receipt });
           break;
         }
         const media = mediaRowFromProtocolBlock(event.block, id);
@@ -2608,6 +2825,12 @@ export class Transcript {
         if (card) {
           this.#silentProtocolEnding = false;
           this.#set({ kind: "persona-card", id, card });
+        }
+      } else if (block.type === "automation_receipt") {
+        const receipt = automationReceiptFromProtocolBlock(block);
+        if (receipt) {
+          this.#silentProtocolEnding = false;
+          this.#set({ kind: "automation-receipt", id, receipt });
         }
       } else if (block.type === "image" || block.type === "audio" || block.type === "resource" || block.type === "presented_media") {
         const media = mediaRowFromProtocolBlock(block, id);
@@ -2701,7 +2924,10 @@ export class Transcript {
     for (let at = this.#rows.length - 1; at >= 0; at--) {
       const row = this.#rows[at];
       if (row.kind !== "text") break;
-      if (row.streaming || !row.final) this.#rows[at] = { ...row, streaming: false, final: true };
+      if (row.streaming || !row.final) {
+        this.#markDirty(at);
+        this.#rows[at] = { ...row, streaming: false, final: true };
+      }
     }
     this.#push({
       kind: "notice",
@@ -2743,6 +2969,12 @@ export class Transcript {
         if (card) {
           live.rowIds.set(index, id);
           this.#set({ kind: "persona-card", id, card });
+        }
+      } else if (block.type === "automation_receipt") {
+        const receipt = automationReceiptFromProtocolBlock(block);
+        if (receipt) {
+          live.rowIds.set(index, id);
+          this.#set({ kind: "automation-receipt", id, receipt });
         }
       } else if (block.type === "image" || block.type === "audio" || block.type === "resource" || block.type === "presented_media") {
         const media = mediaRowFromProtocolBlock(block, id);
@@ -2887,6 +3119,10 @@ export class Transcript {
           this.#eventWake = false;
           this.#turnStart = this.#now();
         }
+        {
+          const echo = userEchoFingerprint(message);
+          if (echo) this.#userEchoes.add(echo);
+        }
         break;
       }
       case "assistant":
@@ -2948,12 +3184,17 @@ export class Transcript {
     // be — prose a message already classified keeps the place it was given.
     let tail = this.#rows.length;
     while (tail > 0 && (this.#rows[tail - 1].kind === "text" || this.#rows[tail - 1].kind === "media")) tail--;
+    this.#markDirty(this.#turnHead());
     this.#rows = this.#rows.map((row, at) => {
       if (row.kind === "text" && at >= tail && row.final === undefined) return { ...row, streaming: false, final: true };
       if ((row.kind === "text" || row.kind === "thinking") && row.streaming) return { ...row, streaming: false };
       if (row.kind === "tool" && (row.status === "call" || row.status === "queued" || row.status === "running")) {
         if (row.background && !aborted && row.status === "running") return row;
         const { background: _bg, ...rest } = row;
+        // A background call an abort stops can belong to an earlier turn than
+        // the one that is ending: mark it dirty by its own place, or the
+        // published prefix keeps showing it as running.
+        this.#markDirty(at);
         return { ...rest, status: "error" as const, output: row.output || this.#tr("Stopped before it finished.", "完成前已停止。") };
       }
       return row;

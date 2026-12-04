@@ -1,4 +1,4 @@
-import { cleanup, createAnimatedValue, effect, platform, reduceMotion, Scroll, signal, Text, View, windowSize, type ViewStyle } from "nsh";
+import { cleanup, createAnimatedValue, effect, platform, reduceMotion, Scroll, signal, Text, untracked, View, windowSize, type ViewStyle } from "nsh";
 import { Button as BaseButton, Input, Popover } from "nsh/base";
 import { tr } from "../lib/i18n";
 import { COAT_IDS, COATS } from "../mascot/geometry";
@@ -17,6 +17,7 @@ import {
   toast,
 } from "../store/app";
 import { backend } from "../store/backend";
+import { personaDrawerOpen, setPersonaDrawerOpen } from "../store/triggers";
 import { Button } from "../ui/Button";
 import { Icon, type IconName } from "../ui/Icon";
 import { EASING, popupHiddenStyle, popupLeavingStyle, popupStyle } from "../ui/motion";
@@ -79,79 +80,35 @@ const DUO_LEFT_MIN = 272;
 const DUO_RIGHT_TARGET = 300;
 const PANEL_DIVIDER = 1;
 
-/**
- * The personal agent's identity floating over its conversation: one slim,
- * concentric Liquid Glass capsule. Pressing it opens the single identity panel
- * where avatar, coat, name, engine, model, files, conversation and deletion
- * live together — no separate avatar popover, inline rename mode, or `…` menu.
- */
 type PersonaHeaderSession = Pick<DaemonSession, "id" | "title" | "cwd" | "persona" | "personaId" | "avatar" | "coat" | "description">;
 
-export function PersonaHeader(props: {
-  reading?: boolean;
+/**
+ * What a Super Agent's identity panel holds, wherever it stands: its face and
+ * coat, its name, its engine wing, and the doors to PERSONA.md, MEMORY.md, a new
+ * conversation and deletion — one body for the split header's popover and the
+ * window's centered `PersonaSettingsModal`.
+ *
+ * `open` is the surface it stands in (a popover or the layer): the name field is
+ * seeded once per opening, and a close applies the valid draft the field's own
+ * blur applies — Escape, a press outside and the panel's own close alike.
+ */
+export function PersonaPanelContent(props: {
   persona?: () => PersonaHeaderSession | undefined;
+  open: () => boolean;
   topInset?: number;
   engineAdapter?: PersonaEngineAdapter | null;
   engineTestIDPrefix?: string;
   showNewConversation?: boolean;
-  /** Width of the surface the capsule belongs to (a split pane passes its own narrower measure). */
+  /** Width of the surface the panel belongs to (a split pane passes its own narrower measure). */
   availableWidth?: () => number;
+  /** The panel's own ways out (`PERSONA.md`, a new conversation, deletion) hand the surface back. */
+  onRequestClose: () => void;
 }) {
-  const panelOpen = signal(false);
   const name = signal("");
   const renaming = signal(false);
-  const hovered = signal(false);
-  const hoverAmount = createAnimatedValue(0);
-  const chevronProgress = createAnimatedValue(0);
   const persona = () => props.persona?.() ?? activePersonaSession();
   const title = () => persona()?.title || "Pip";
   const engineAdapter = () => (props.engineAdapter === undefined ? defaultPersonaEngineAdapter() : props.engineAdapter);
-
-  const driveHover = (on: boolean) => {
-    if (hovered() === on) return;
-    hovered.set(on);
-    void hoverAmount.stop();
-    if (reduceMotion()) {
-      hoverAmount.set(on ? 1 : 0);
-      return;
-    }
-    void hoverAmount.timing(on ? 1 : 0, { duration: 180, easing: EASING.entrance });
-  };
-  cleanup(() => {
-    void hoverAmount.stop();
-    void chevronProgress.stop();
-  });
-
-  // The capsule's chevron is a pure-transform 180° rotation: 180ms ease-out,
-  // with reduced motion landing immediately on the settled state.
-  effect(() => {
-    const open = panelOpen();
-    void chevronProgress.stop();
-    if (reduceMotion()) {
-      chevronProgress.set(open ? 1 : 0);
-      return;
-    }
-    void chevronProgress.timing(open ? 1 : 0, { duration: 180, easing: EASING.out });
-  });
-
-  // Seed the editor once per panel opening (and again if the header now fronts
-  // another persona) so a close never carries a stale draft into the next open.
-  let wasOpen = false;
-  let seededFor: string | undefined;
-  effect(() => {
-    const open = panelOpen();
-    const id = persona()?.id;
-    if (!open) {
-      wasOpen = false;
-      seededFor = undefined;
-      return;
-    }
-    if (!wasOpen || seededFor !== id) {
-      name.set(title());
-      seededFor = id;
-    }
-    wasOpen = true;
-  });
 
   const normalizedName = () => name().replace(/\s+/g, " ").trim();
   const canSaveName = () => Boolean(normalizedName() && normalizedName() !== title() && !renaming());
@@ -164,13 +121,25 @@ export function PersonaHeader(props: {
   };
   const commitNameOnBlur = () => commitName();
 
-  // A press outside or Escape closes the panel. Both are a focus loss for the
-  // name field, so the popover close path applies the same valid draft the
-  // field's own blur does; an empty draft is never submitted.
-  const changePanelOpen = (open: boolean) => {
-    if (!open) commitName();
-    panelOpen.set(open);
-  };
+  // Seed the editor once per panel opening (and again if the panel now fronts
+  // another persona) so a close never carries a stale draft into the next open.
+  let wasOpen = false;
+  let seededFor: string | undefined;
+  effect(() => {
+    const open = props.open();
+    const id = persona()?.id;
+    if (!open) {
+      if (wasOpen) untracked(commitName);
+      wasOpen = false;
+      seededFor = undefined;
+      return;
+    }
+    if (!wasOpen || seededFor !== id) {
+      name.set(title());
+      seededFor = id;
+    }
+    wasOpen = true;
+  });
 
   const chooseAvatar = async () => {
     const id = persona()?.id;
@@ -185,9 +154,6 @@ export function PersonaHeader(props: {
     }
   };
 
-  const active = () => hovered() || panelOpen();
-  const mascot = () => !persona()?.avatar;
-  const playful = () => hovered() && mascot();
   const coat = () => personaCoatOf(persona());
   const chooseCoat = (next: (typeof COAT_IDS)[number]) => {
     const current = persona();
@@ -217,24 +183,19 @@ export function PersonaHeader(props: {
   const openPersonaFile = (file: "PERSONA.md" | "MEMORY.md") => {
     const current = persona();
     if (!current?.id) return;
-    panelOpen.set(false);
+    props.onRequestClose();
     void openLocalFile(`${current.cwd.replace(/\/$/, "")}/${file}`);
   };
   const startNewConversation = () => {
-    panelOpen.set(false);
+    props.onRequestClose();
     void newPersonaConversation();
   };
   const removePersona = async () => {
     const current = persona();
     if (!current?.id) return;
     const deleted = await confirmDeletePersonalAgent(current.id, current.title || title());
-    if (deleted) panelOpen.set(false);
+    if (deleted) props.onRequestClose();
   };
-
-  const capsuleLift = hoverAmount.interpolate({ inputRange: [0, 1], outputRange: [0, -0.75] });
-  const avatarLift = hoverAmount.interpolate({ inputRange: [0, 1], outputRange: [0, -0.75] });
-  const avatarScale = hoverAmount.interpolate({ inputRange: [0, 1], outputRange: [1, 1.04] });
-  const chevronRotate = chevronProgress.interpolate({ inputRange: [0, 1], outputRange: ["0deg", "180deg"] });
 
   const footerAction = (testID: string, icon: IconName, label: string, onPress: () => void) => (
     <BaseButton
@@ -337,8 +298,8 @@ export function PersonaHeader(props: {
       <PersonaRunPanel
         testIDPrefix={props.engineTestIDPrefix ?? "persona-run"}
         adapter={adapter}
-        active={() => panelOpen()}
-        onClose={() => panelOpen.set(false)}
+        active={() => props.open()}
+        onClose={props.onRequestClose}
         panelWidth={engineWidth}
         listMaxHeight={runListMaxHeight}
       />
@@ -347,6 +308,147 @@ export function PersonaHeader(props: {
 
   const personaId = () => persona()?.personaId ?? "default";
   const deletable = () => personaId() !== "default";
+
+  return (
+    <View testID="persona-panel" class="flex-col" style={{ width: panelWidth(), maxHeight: panelMaxHeight() }}>
+      <View testID="persona-edit-duo" class={duo() ? "flex-row items-stretch" : "w-full"}>
+        {renderIdentityWing()}
+        <If when={duo()}>
+          <View class="w-px shrink-0 self-stretch bg-border/80" />
+        </If>
+        <If when={!duo() && hasEnginePanel()}>
+          <View class="h-px bg-border/80" />
+        </If>
+        <If when={hasEnginePanel()}>
+          <View testID="persona-engine-panel-host" class="shrink-0 bg-muted/28 dark:bg-muted/22" style={{ width: engineWidth() }}>
+            {renderRunPanel()}
+          </View>
+        </If>
+      </View>
+
+      <View testID="persona-panel-footer" class="h-11 shrink-0 flex-row items-center justify-between gap-2 border-t border-border/80 px-2.5">
+        <Scroll horizontal class="min-w-0 flex-1" contentClass="flex-row items-center gap-1 pr-1">
+          {footerAction("persona-open-persona-md", "file", "PERSONA.md", () => openPersonaFile("PERSONA.md"))}
+          {footerAction("persona-open-memory-md", "file", "MEMORY.md", () => openPersonaFile("MEMORY.md"))}
+          <If when={props.showNewConversation !== false}>
+            {footerAction("persona-new-conversation", "message", tr("New Conversation", "新建对话"), startNewConversation)}
+          </If>
+        </Scroll>
+        <If when={deletable()}>
+          <Button
+            size="sm"
+            variant="danger"
+            icon="trash"
+            testID="persona-delete-button"
+            label={tr("Delete Super Agent…", "删除 Super Agent…")}
+            onPress={() => void removePersona()}
+          />
+        </If>
+      </View>
+    </View>
+  );
+}
+
+/**
+ * The personal agent's identity floating over its conversation: one slim,
+ * concentric Liquid Glass capsule. In the main conversation (`drawer`) it opens
+ * and closes the Super Agent's side drawer — the identity panel itself stands in
+ * the window's own layer (`PersonaSettingsModal`), opened by the drawer's gear
+ * and engine row. In a split pane (`!drawer`) the capsule carries its panel in
+ * a popover, as before.
+ */
+export function PersonaHeader(props: {
+  reading?: boolean;
+  persona?: () => PersonaHeaderSession | undefined;
+  topInset?: number;
+  engineAdapter?: PersonaEngineAdapter | null;
+  engineTestIDPrefix?: string;
+  showNewConversation?: boolean;
+  /** Width of the surface the capsule belongs to (a split pane passes its own narrower measure). */
+  availableWidth?: () => number;
+  /**
+   * The main conversation's header: a press on the capsule opens and closes the
+   * Super Agent's drawer (as ⌘⇧I does); the identity panel opens from the drawer,
+   * over the whole window.
+   */
+  drawer?: boolean;
+}) {
+  const panelOpen = signal(false);
+  const hovered = signal(false);
+  const hoverAmount = createAnimatedValue(0);
+  const chevronProgress = createAnimatedValue(0);
+  const persona = () => props.persona?.() ?? activePersonaSession();
+  const title = () => persona()?.title || "Pip";
+
+  const driveHover = (on: boolean) => {
+    if (hovered() === on) return;
+    hovered.set(on);
+    void hoverAmount.stop();
+    if (reduceMotion()) {
+      hoverAmount.set(on ? 1 : 0);
+      return;
+    }
+    void hoverAmount.timing(on ? 1 : 0, { duration: 180, easing: EASING.entrance });
+  };
+  cleanup(() => {
+    void hoverAmount.stop();
+    void chevronProgress.stop();
+  });
+
+  // The capsule's chevron is a pure-transform 180° rotation: 180ms ease-out,
+  // with reduced motion landing immediately on the settled state.
+  effect(() => {
+    const open = panelOpen();
+    void chevronProgress.stop();
+    if (reduceMotion()) {
+      chevronProgress.set(open ? 1 : 0);
+      return;
+    }
+    void chevronProgress.timing(open ? 1 : 0, { duration: 180, easing: EASING.out });
+  });
+
+  const active = () => hovered() || (!props.drawer && panelOpen());
+  const mascot = () => !persona()?.avatar;
+  const playful = () => hovered() && mascot();
+  const coat = () => personaCoatOf(persona());
+
+  const capsuleLift = hoverAmount.interpolate({ inputRange: [0, 1], outputRange: [0, -0.75] });
+  const avatarLift = hoverAmount.interpolate({ inputRange: [0, 1], outputRange: [0, -0.75] });
+  const avatarScale = hoverAmount.interpolate({ inputRange: [0, 1], outputRange: [1, 1.04] });
+  const chevronRotate = chevronProgress.interpolate({ inputRange: [0, 1], outputRange: ["0deg", "180deg"] });
+
+  /** The capsule itself: the avatar and the name, and in a split the panel's chevron. */
+  const renderCapsule = () => (
+    <BaseButton
+      testID="persona-header-capsule"
+      accessibilityLabel={props.drawer ? tr("Super Agent Panel", "Super Agent 面板") : tr("Edit Super Agent", "编辑 Super Agent")}
+      tooltip={props.drawer ? tip(tr("Super Agent Panel", "Super Agent 面板"), "mod+shift+i", "bottom") : undefined}
+      onPress={props.drawer ? () => setPersonaDrawerOpen(!personaDrawerOpen()) : undefined}
+      class={`pointer-events-auto ${uiHeight(PILL_HEIGHT)} max-w-72 flex-row items-center pl-1 pr-1.5 ${capsuleSurface(active())}`}
+      style={probePersonaCapsuleStyle({ ...(PILL_GLASS ?? {}), transform: [{ translateY: capsuleLift }] })}
+    >
+      <View
+        testID="persona-header-avatar-frame"
+        class="size-7 shrink-0 overflow-hidden rounded-full border-[0.5px] border-hairline/70 bg-card/80 dark:bg-card/72"
+        style={{ transform: [{ translateY: avatarLift }, { scale: avatarScale }] }}
+      >
+        <PersonaAvatar
+          avatar={() => persona()?.avatar}
+          coat={coat}
+          size={persona()?.avatar ? AVATAR_SIZE : 22}
+          mood={playful() ? "happy" : "idle"}
+          still={!playful()}
+          testID="persona-header-avatar"
+        />
+      </View>
+      <Text class={`max-w-44 truncate pl-2 pr-1.5 text-center ${uiType("sm")} font-medium text-foreground`}>{title()}</Text>
+      <If when={!props.drawer}>
+        <View testID="persona-header-chevron" class="size-4 shrink-0 items-center justify-center" style={{ transform: [{ rotate: chevronRotate }] }}>
+          <Icon name="chevronDown" size={11} tone="subtle" />
+        </View>
+      </If>
+    </BaseButton>
+  );
 
   return (
     <If when={Boolean(persona()) && props.reading !== false}>
@@ -361,88 +463,39 @@ export function PersonaHeader(props: {
           onMouseEnter={() => driveHover(true)}
           onMouseLeave={() => driveHover(false)}
         >
-          <Popover
-            open={panelOpen()}
-            onOpenChange={(e) => changePanelOpen(e.open)}
-            placement="bottom"
-            align="center"
-            offset={10}
-            margin={12}
-            closeOnEscape
-            closeOnPressOutside
-            popupClass={`overflow-hidden ${POPUP}`}
-            popupStyle={popupStyle("bottom", "center")}
-            popupStartingStyle={popupHiddenStyle("bottom", "center")}
-            popupEndingStyle={popupLeavingStyle("bottom", "center")}
-            trigger={
-              <BaseButton
-                testID="persona-header-capsule"
-                accessibilityLabel={tr("Edit Super Agent", "编辑 Super Agent")}
-                class={`pointer-events-auto ${uiHeight(PILL_HEIGHT)} max-w-72 flex-row items-center pl-1 pr-1.5 ${capsuleSurface(active())}`}
-                style={probePersonaCapsuleStyle({ ...(PILL_GLASS ?? {}), transform: [{ translateY: capsuleLift }] })}
+          <If
+            when={props.drawer}
+            else={
+              <Popover
+                open={panelOpen()}
+                onOpenChange={(e) => panelOpen.set(e.open)}
+                placement="bottom"
+                align="center"
+                offset={10}
+                margin={12}
+                closeOnEscape
+                closeOnPressOutside
+                popupClass={`overflow-hidden ${POPUP}`}
+                popupStyle={popupStyle("bottom", "center")}
+                popupStartingStyle={popupHiddenStyle("bottom", "center")}
+                popupEndingStyle={popupLeavingStyle("bottom", "center")}
+                trigger={renderCapsule()}
               >
-                <View
-                  testID="persona-header-avatar-frame"
-                  class="size-7 shrink-0 overflow-hidden rounded-full border-[0.5px] border-hairline/70 bg-card/80 dark:bg-card/72"
-                  style={{ transform: [{ translateY: avatarLift }, { scale: avatarScale }] }}
-                >
-                  <PersonaAvatar
-                    avatar={() => persona()?.avatar}
-                    coat={coat}
-                    size={persona()?.avatar ? AVATAR_SIZE : 22}
-                    mood={playful() ? "happy" : "idle"}
-                    still={!playful()}
-                    testID="persona-header-avatar"
-                  />
-                </View>
-                <Text class={`max-w-44 truncate pl-2 pr-1.5 text-center ${uiType("sm")} font-medium text-foreground`}>{title()}</Text>
-                <View testID="persona-header-chevron" class="size-4 shrink-0 items-center justify-center" style={{ transform: [{ rotate: chevronRotate }] }}>
-                  <Icon name="chevronDown" size={11} tone="subtle" />
-                </View>
-              </BaseButton>
+                <PersonaPanelContent
+                  persona={props.persona}
+                  open={() => panelOpen()}
+                  topInset={props.topInset}
+                  engineAdapter={props.engineAdapter}
+                  engineTestIDPrefix={props.engineTestIDPrefix}
+                  showNewConversation={props.showNewConversation}
+                  availableWidth={props.availableWidth}
+                  onRequestClose={() => panelOpen.set(false)}
+                />
+              </Popover>
             }
           >
-            <View testID="persona-panel" style={{ width: panelWidth(), maxHeight: panelMaxHeight() }}>
-              <View testID="persona-edit-duo" class={duo() ? "flex-row items-stretch" : "w-full"}>
-                {renderIdentityWing()}
-                <If when={duo()}>
-                  <View class="w-px shrink-0 self-stretch bg-border/80" />
-                </If>
-                <If when={!duo() && hasEnginePanel()}>
-                  <View class="h-px bg-border/80" />
-                </If>
-                <If when={hasEnginePanel()}>
-                  <View
-                    testID="persona-engine-panel-host"
-                    class="shrink-0 bg-muted/28 dark:bg-muted/22"
-                    style={{ width: engineWidth() }}
-                  >
-                    {renderRunPanel()}
-                  </View>
-                </If>
-              </View>
-
-              <View testID="persona-panel-footer" class="h-11 shrink-0 flex-row items-center justify-between gap-2 border-t border-border/80 px-2.5">
-                <Scroll horizontal class="min-w-0 flex-1" contentClass="flex-row items-center gap-1 pr-1">
-                  {footerAction("persona-open-persona-md", "file", "PERSONA.md", () => openPersonaFile("PERSONA.md"))}
-                  {footerAction("persona-open-memory-md", "file", "MEMORY.md", () => openPersonaFile("MEMORY.md"))}
-                  <If when={props.showNewConversation !== false}>
-                    {footerAction("persona-new-conversation", "message", tr("New Conversation", "新建对话"), startNewConversation)}
-                  </If>
-                </Scroll>
-                <If when={deletable()}>
-                  <Button
-                    size="sm"
-                    variant="danger"
-                    icon="trash"
-                    testID="persona-delete-button"
-                    label={tr("Delete Super Agent…", "删除 Super Agent…")}
-                    onPress={() => void removePersona()}
-                  />
-                </If>
-              </View>
-            </View>
-          </Popover>
+            {renderCapsule()}
+          </If>
         </View>
       </View>
     </If>

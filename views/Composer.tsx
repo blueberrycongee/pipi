@@ -3,6 +3,7 @@ import { Canvas, cleanup, Clipboard, computed, createAnimatedValue, effect, Imag
 import type { Bounds, InputRef, JSX, PasteEvent, ScrollRef, ViewRef } from "nsh";
 import { Button as BaseButton, Input, Popover } from "nsh/base";
 import { money, tildePath } from "../lib/format";
+import { CHAT_STAGE } from "../lib/layout";
 import { matchDocMentions, readDocMention, removeDocMention, type DocMentionInput } from "../lib/doc-mention";
 import { commandSourceLabel, tr, tf } from "../lib/i18n";
 import { extensionLabel, fileUriToPath, formatBytes, imageContentSrc, isRichPasteFile, type FileAttachment } from "../lib/media";
@@ -78,6 +79,10 @@ const inputLineHeight = () => Math.ceil(readingTypeLineHeight());
 
 /** Width of the app-drawn message caret: always a hairline, never the width TextKit reports for a marked/line-end rect. */
 export const COMPOSER_CARET_WIDTH = 1.5;
+/** Caret cadence: one full visible/hidden turn every 1.06s, as the platform caret. */
+export const COMPOSER_CARET_BLINK_MS = 530;
+/** Test-only instrumentation proving the custom caret never registers a compositor keyframes loop. */
+export const composerCaretProbe = { keyframes: 0, intervalsStarted: 0, activeIntervals: 0, flips: 0 };
 
 /** Horizontal caret position from TextKit's caret rect; wide IME/line-end rects locate their right edge, clamped inside the visible input. */
 export function composerCaretLeft(bounds: Bounds, inputWidth: number) {
@@ -919,7 +924,13 @@ const sendModeText = (mode: SendMode): { icon: IconName; label: string; hint: st
 };
 
 /** Where the user writes to the active agent: shared across the primary chat and every split pane. */
-export function Composer(props?: { store?: ComposerStore; personaName?: () => string | undefined }) {
+/** `edgePadding`: the pane's stage margin — 24pt (`px-6`), or a split pane's 20 (`px-5`) — so the composer's edges are the transcript's. */
+export function Composer(props?: {
+  store?: ComposerStore;
+  personaName?: () => string | undefined;
+  working?: () => boolean;
+  edgePadding?: "px-6" | "px-5";
+}) {
   const s = props?.store ?? primaryComposerStore;
   const throwSurface = s.throwSurface ?? primarySmsThrowSurface;
   const personaName = () => (props?.personaName ? props.personaName() : s.personaName?.());
@@ -968,7 +979,7 @@ export function Composer(props?: { store?: ComposerStore; personaName?: () => st
   const columnWidth = signal(0);
   const ready = () => s.ready();
   const canSend = () => s.canSend();
-  const working = () => s.working();
+  const working = () => (props?.working ? props.working() : s.working());
   const hasText = () => s.draft().trim().length > 0 || s.attachments().length > 0 || s.docs().length > 0 || s.files().length > 0;
   const showPlaceholder = computed(
     () => s.draft().length === 0 && !composing() && !isSmsThrowLaunching(throwSurface),
@@ -1054,6 +1065,12 @@ export function Composer(props?: { store?: ComposerStore; personaName?: () => st
     };
   });
   const caretOpacity = createAnimatedValue(1);
+  let caretBlink: ReturnType<typeof setInterval> | undefined;
+  const stopCaretBlink = () => {
+    if (caretBlink !== undefined) clearInterval(caretBlink);
+    if (caretBlink !== undefined) composerCaretProbe.activeIntervals = Math.max(0, composerCaretProbe.activeIntervals - 1);
+    caretBlink = undefined;
+  };
   effect(() => {
     const show = showMessageCaret();
     caretBounds();
@@ -1063,10 +1080,23 @@ export function Composer(props?: { store?: ComposerStore; personaName?: () => st
     composing();
     void caretOpacity.stop();
     caretOpacity.set(1);
+    stopCaretBlink();
     if (!show || reduceMotion()) return;
-    void caretOpacity.keyframes([1, 1, 0, 0], { duration: 1060, delay: 530, easing: "linear", iterations: "infinite" });
+    // A caret blink is two discrete states, not a continuous animation: keep
+    // the compositor asleep and flip the opacity at caret cadence only.
+    let lit = true;
+    composerCaretProbe.intervalsStarted++;
+    composerCaretProbe.activeIntervals++;
+    caretBlink = setInterval(() => {
+      lit = !lit;
+      composerCaretProbe.flips++;
+      caretOpacity.set(lit ? 1 : 0);
+    }, COMPOSER_CARET_BLINK_MS);
   });
-  cleanup(() => void caretOpacity.stop());
+  cleanup(() => {
+    stopCaretBlink();
+    void caretOpacity.stop();
+  });
 
   effect(() => {
     const draft = s.draft();
@@ -1399,7 +1429,7 @@ export function Composer(props?: { store?: ComposerStore; personaName?: () => st
   );
 
   return (
-    <View class="px-6 pb-5 pt-3">
+    <View class={`${props?.edgePadding ?? "px-6"} pb-5 pt-3`}>
       <View
         ref={(node) => {
           if (node) column.set(node);
@@ -1408,7 +1438,8 @@ export function Composer(props?: { store?: ComposerStore; personaName?: () => st
           columnWidth.set(e.bounds.size.width);
           notifyThrowComposerLayout(throwSurface);
         }}
-        class="pointer-events-auto relative w-full max-w-180 self-center"
+        testID="composer-column"
+        class={`pointer-events-auto relative ${CHAT_STAGE}`}
       >
         {s.renderExtensionPrompt ? s.renderExtensionPrompt() : <ExtensionPrompt />}
         <Reveal open={showFormResume()} offset={6}>
@@ -1484,6 +1515,12 @@ export function Composer(props?: { store?: ComposerStore; personaName?: () => st
                     inputFocused.set(true);
                     s.onFocusPane?.();
                   }}
+                  // A field keeps its own clicks (no pane's `onPressDown` hears them), and one
+                  // that already holds the keyboard gets no second `onFocus`: the press itself
+                  // is what claims this pane when the focused pane drifted to the other side —
+                  // on the way down too, so a drag that selects in the field claims it.
+                  onPressDown={() => s.onFocusPane?.()}
+                  onPress={() => s.onFocusPane?.()}
                   onChange={({ value }) => {
                     const before = trackedDraft.length;
                     const start = Math.max(0, Math.min(selection.start, before));
@@ -1661,7 +1698,7 @@ export function Composer(props?: { store?: ComposerStore; personaName?: () => st
         </If>
       </View>
       <Reveal open={Boolean(statusLine())}>
-        <Text class={`w-full max-w-180 self-center truncate px-3 pt-2 text-center ${uiType("xs")} text-subtle`}>{shownStatus()}</Text>
+        <Text class={`${CHAT_STAGE} truncate px-3 pt-2 text-center ${uiType("xs")} text-subtle`}>{shownStatus()}</Text>
       </Reveal>
     </View>
   );

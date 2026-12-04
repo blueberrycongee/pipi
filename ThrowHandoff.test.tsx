@@ -20,8 +20,11 @@ interface ThrowTelemetryRow {
   durationMs: number;
   targetWidth: number;
   targetHeight: number;
+  measures: number;
   retargets: number;
   scaleAtHandoff: number;
+  scaleErrorPt: number;
+  verifiedErrorPt: number;
   scaleSteadyMs: number;
   clipCleared: boolean;
 }
@@ -74,7 +77,10 @@ function finalShell(samples: Sample[], rowId: string) {
 }
 
 function expectHealthyHandoff(tele: ThrowTelemetryRow) {
-  expect(tele.errorPt).toBeLessThanOrEqual(0.3);
+  expect(tele.errorPt).toBeLessThan(0.25);
+  expect(tele.verifiedErrorPt).toBeLessThan(0.25);
+  expect(tele.scaleErrorPt).toBeLessThan(0.25);
+  expect(Math.abs(tele.scaleAtHandoff - 1) * tele.targetWidth).toBeLessThan(0.25);
   expect(tele.scaleAtHandoff).toBe(1);
   expect(tele.scaleSteadyMs).toBeGreaterThanOrEqual(160);
   expect(tele.clipCleared).toBe(true);
@@ -138,6 +144,7 @@ test("a 3pt off-bottom scroll retargets the landing instead of becoming a final 
   const tele = (JSON.parse(app.storage()["harness.throwTelemetry"] ?? "[]") as ThrowTelemetryRow[])[0];
   expect(tele).toBeTruthy();
   expectHealthyHandoff(tele);
+  expect(tele.measures).toBeGreaterThanOrEqual(2);
   expect(tele.retargets).toBeGreaterThanOrEqual(1);
   // In this fixed 960×680 history the bottom-pinned landing is y=620; the
   // deliberately small scroll must move the seat by the scroll amount, not be

@@ -1,7 +1,8 @@
 import { Canvas, cleanup, createAnimatedValue, createMotion, effect, reduceMotion, signal, token, View } from "nsh";
 import type { AnimatedValue, CanvasRenderingContext2D, Motion, MotionName, MotionSpec } from "nsh";
 import { pipCoat } from "../store/prefs";
-import { appForeground, BREATH_MS } from "../ui/motion";
+import { appForeground, BREATH_MS, LayerActive } from "../ui/motion";
+import { SurfaceActiveContext } from "../views/PipAdornments";
 import { BOUNDS, GRID, LINE_PAINT, pip, silhouette, tailPivot, type CoatId, type Mood, type Paint, type Path, type Shape } from "./geometry";
 
 export type { CoatId, Mood } from "./geometry";
@@ -32,28 +33,24 @@ export function _setPipMotionObserver(observer: ((event: PipMotionEvent) => void
 export function pipMotionPlan(mood: Mood, size: number): PipMotionPlan {
   switch (mood) {
     case "idle":
-      return {
-        blink: "once",
-        body: { duration: 3600, iterations: 1, easing: "easeInOut", keyframes: { scaleY: [1, 1.03, 1] } },
-        wag: { angle: 0.12, duration: 3600, iterations: 1 },
-      };
+      return { blink: "none" };
     case "think":
       return {
         blink: "loop",
-        body: { duration: 2200, iterations: "infinite", easing: "easeInOut", keyframes: { translateY: [0, -size * 0.045, 0], rotate: [0, -2.5, 0] } },
+        body: { duration: 2200, iterations: "infinite", easing: "easeInOut", frameRate: 24, keyframes: { translateY: [0, -size * 0.045, 0], rotate: [0, -2.5, 0] } },
       };
     case "work":
       // A ghost does not walk: it bobs, and the tail keeps time — two bobs
       // to the working labels' shared breath, so every alive cue keeps one clock.
       return {
         blink: "none",
-        body: { duration: BREATH_MS / 2, iterations: "infinite", easing: "easeInOut", keyframes: { translateY: [0, -size * 0.05, 0] } },
+        body: { duration: BREATH_MS / 2, iterations: "infinite", easing: "easeInOut", frameRate: 20, keyframes: { translateY: [0, -size * 0.05, 0] } },
         wag: { angle: 0.35, duration: BREATH_MS / 2, iterations: "infinite" },
       };
     case "write":
       return {
         blink: "none",
-        body: { duration: 300, iterations: "infinite", easing: "easeInOut", keyframes: { translateY: [0, -size * 0.015, 0] } },
+        body: { duration: 300, iterations: "infinite", easing: "easeInOut", frameRate: 24, keyframes: { translateY: [0, -size * 0.015, 0] } },
         wag: { angle: 0.18, duration: 300, iterations: "infinite" },
       };
     case "happy":
@@ -86,10 +83,12 @@ export function pipMotionPlan(mood: Mood, size: number): PipMotionPlan {
  * follows the art: 50/64 of the width).
  *
  * The drawing is recorded once per mood; everything that moves is an animated
- * value the platform reads while it draws, so Pip blinks, floats, wags and breathes
- * on the UI thread with none of the app's code running per frame. `still`
- * draws Pip at rest with no loops, for marks that should not move (a title
- * bar, a list row). `coat` defaults to the one chosen in Settings.
+ * value the platform reads while it draws, so active moods bob, wag and breathe
+ * on the UI thread with none of the app's code running per frame. Idle Pip is
+ * intentionally motionless: a foreground but inactive window must not keep the
+ * compositor awake. `still` also draws active moods at rest, for marks that
+ * should not move (a title bar, a list row). `coat` defaults to the one chosen
+ * in Settings.
  */
 export function Pip(props: { size: number; mood?: Mood; coat?: CoatId; still?: boolean; class?: string }) {
   // How open the eyes are (1 open, 0 shut) and the tail's angle about its root, in radians.
@@ -122,25 +121,31 @@ export function Pip(props: { size: number; mood?: Mood; coat?: CoatId; still?: b
   const rest = () => {
     clearTimeout(blinkTimer);
     blinkTimer = undefined;
+    void lids.stop();
+    void tail.stop();
+    body.stop();
     lids.set(1);
     tail.set(0);
     body.reset();
     pipMotionObserver?.({ type: "rest" });
   };
 
+  const layerActive = LayerActive();
+  const surfaceActive = SurfaceActiveContext().active;
   effect(() => {
     const now = mood();
     const size = props.size;
     const foreground = appForeground();
+    const active = layerActive() && surfaceActive();
     rest();
-    if (props.still || reduceMotion() || !foreground) return;
+    if (props.still || reduceMotion() || !foreground || !active) return;
     const plan = pipMotionPlan(now, size);
     pipMotionObserver?.({ type: "start", mood: now, plan });
     if (plan.blink === "once") blinkTimer = setTimeout(blinkOnce, 1200 + Math.random() * 2000);
     else if (plan.blink === "loop") blinkTimer = setTimeout(blinkLoop, 2000);
     if (plan.wag) {
       const { angle, duration, iterations } = plan.wag;
-      tail.keyframes([0, -angle, 0, angle * 0.6, 0], { duration, easing: "easeInOut", iterations });
+      tail.keyframes([0, -angle, 0, angle * 0.6, 0], { duration, easing: "easeInOut", iterations, frameRate: 24 });
     }
     if (plan.body) body.play(plan.body);
   });

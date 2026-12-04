@@ -1,7 +1,7 @@
 import { cleanup, colorScheme, createAnimatedValue, effect, Image, keymap, Overlay, reduceMotion, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
 import type { ViewRef } from "nsh";
 import { tr, tf } from "../lib/i18n";
-import { topBarHeight } from "../lib/layout";
+import { CHAT_STAGE, pipBubbleCaps, SMS_USER_BUBBLE_CAPS, topBarHeight } from "../lib/layout";
 import { choosePipMenuPlacement, PIP_MENU_GAP, PIP_MENU_MARGIN } from "../lib/pip-menu-position";
 import { Pip } from "../mascot/Pip";
 import type { Mood } from "../mascot/geometry";
@@ -191,6 +191,7 @@ export function PipMessageMenuLayer() {
     untracked(() => {
       clearTimeout(exitTimer);
       if (open) {
+        const alreadyShown = shown() !== undefined;
         shown.set(open);
         panel.set("menu");
         overlayRoom.set(undefined);
@@ -202,8 +203,10 @@ export function PipMessageMenuLayer() {
           opacity.set(1);
           scale.set(1);
         } else {
-          opacity.set(0);
-          scale.set(0.96);
+          if (!alreadyShown) {
+            opacity.set(0);
+            scale.set(0.96);
+          }
           void opacity.timing(1, { duration: 140, easing: EASING.entrance });
           void scale.spring(1, { stiffness: 420, damping: 30, mass: 0.9 });
         }
@@ -212,12 +215,16 @@ export function PipMessageMenuLayer() {
         void scale.stop();
         if (reduceMotion()) {
           opacity.set(0);
+          scale.set(0.96);
           shown.set(undefined);
-        } else void opacity.timing(0, { duration: 110, easing: EASING.exit });
+          panel.set("menu");
+          return;
+        }
+        void opacity.timing(0, { duration: 110, easing: EASING.exit });
         exitTimer = setTimeout(() => {
           shown.set(undefined);
           panel.set("menu");
-        }, 120);
+        }, 126);
       }
     });
   });
@@ -286,7 +293,7 @@ export function PipMessageMenuLayer() {
         >
           <View
             testID="pip-message-menu"
-            class={`pointer-events-auto ${shown()?.tapbackOnly ? `${TAPBACK_POPUP} p-1` : `${POPUP} p-1.5`}`}
+            class={`${pipMessageMenu() ? "pointer-events-auto" : "pointer-events-none"} ${shown()?.tapbackOnly ? `${TAPBACK_POPUP} p-1` : `${POPUP} p-1.5`}`}
             style={{ ...GLASS_REGULAR, opacity, transform: [{ scale }], transformOrigin: transformOrigin() }}
           >
             {shown()!.tapbackOnly ? (
@@ -393,22 +400,28 @@ function FocusLiftShadow(props: { radius: string; tone: "brand" | "sms-incoming"
 
 function FocusPipBubble(props: { target: PipReplyTarget; lift: ReturnType<typeof createAnimatedValue> }) {
   const row = focusPipRow(props.target);
+  // The live bubble's two caps (`PipBubbleView`), so the replica stands exactly over it.
+  const caps = pipBubbleCaps(Boolean(props.target.wide || props.target.mediaOnly));
   if (props.target.mediaOnly) {
     return (
-      <View testID="pip-reply-focus-bubble" class="relative max-w-[74%]">
-        <PipMessageAdornments scope={props.target.scope} target={props.target.target} side="left" />
-        <PipBubbleBlocks row={row} />
+      <View class={caps[0]}>
+        <View testID="pip-reply-focus-bubble" class={`relative ${caps[1]}`}>
+          <PipMessageAdornments scope={props.target.scope} target={props.target.target} side="left" />
+          <PipBubbleBlocks row={row} />
+        </View>
       </View>
     );
   }
   const radius = pipRadius(props.target);
   const pad = (props.target.blocks?.length ?? 0) > 1 || props.target.wide ? "px-4 py-3" : "px-3.5 py-2";
   return (
-    <View testID="pip-reply-focus-bubble" class={`relative ${props.target.wide ? "max-w-[84%]" : "max-w-[74%]"} ${radius} corner-squircle bg-sms-incoming ${pad}`}>
-      <FocusLiftShadow testID="pip-reply-focus-text-bubble" radius={radius} tone="sms-incoming" lift={props.lift} />
-      <PipMessageAdornments scope={props.target.scope} target={props.target.target} side="left" />
-      {(props.target.tail ?? props.target.last ?? true) ? <BubbleTail side="left" tone="sms-incoming" /> : null}
-      <PipBubbleBlocks row={row} />
+    <View class={caps[0]}>
+      <View testID="pip-reply-focus-bubble" class={`relative ${caps[1]} ${radius} corner-squircle bg-sms-incoming ${pad}`}>
+        <FocusLiftShadow testID="pip-reply-focus-text-bubble" radius={radius} tone="sms-incoming" lift={props.lift} />
+        <PipMessageAdornments scope={props.target.scope} target={props.target.target} side="left" />
+        {(props.target.tail ?? props.target.last ?? true) ? <BubbleTail side="left" tone="sms-incoming" /> : null}
+        <PipBubbleBlocks row={row} />
+      </View>
     </View>
   );
 }
@@ -436,7 +449,7 @@ function FocusReplyLayout(props: { target: PipReplyTarget; lift: ReturnType<type
   if (props.target.side === "left") {
     return (
       <View class="px-6">
-        <View class="w-full max-w-180 self-center">
+        <View class={CHAT_STAGE}>
           <View class="flex-row items-start gap-3">
             <View class="w-7 shrink-0" />
             <View class="min-w-0 flex-1 items-start">
@@ -449,11 +462,11 @@ function FocusReplyLayout(props: { target: PipReplyTarget; lift: ReturnType<type
   }
   return (
     <View class="px-6">
-      <View class="w-full max-w-180 self-center">
+      <View class={CHAT_STAGE}>
         <View>
           <View class="items-end">
-            <View class="max-w-[72%] items-end">
-              <View class="max-w-full items-end gap-1.5">
+            <View class={SMS_USER_BUBBLE_CAPS[0]}>
+              <View class={`${SMS_USER_BUBBLE_CAPS[1]} items-end gap-1.5`}>
                 <FocusUserBubble target={props.target} lift={props.lift} />
               </View>
             </View>
@@ -559,6 +572,9 @@ export function PipReplyFocusLayer(props: { track?: () => number }) {
     untracked(() => {
       clearTimeout(exitTimer);
       if (target) {
+        const prior = shown();
+        if (prior && prior.displayId !== target.displayId) uncoverPipReplyOriginal(prior.displayId);
+        const alreadyMounted = prior !== undefined;
         shown.set(target);
         frame.set(target.initialFrame);
         requestMeasure(target);
@@ -568,8 +584,10 @@ export function PipReplyFocusLayer(props: { track?: () => number }) {
           frost.set(1);
           lift.set(1);
         } else {
-          frost.set(0);
-          lift.set(0);
+          if (!alreadyMounted) {
+            frost.set(0);
+            lift.set(0);
+          }
           void frost.timing(1, { duration: REPLY_FROST_MS, easing: EASING.entrance });
           void lift.timing(1, { duration: REPLY_LIFT_MS, delay: REPLY_LIFT_DELAY_MS, easing: EASING.settle });
         }
@@ -591,7 +609,7 @@ export function PipReplyFocusLayer(props: { track?: () => number }) {
             uncoverPipReplyOriginal(leaving.displayId);
             shown.set(undefined);
             frame.set(undefined);
-          }, REPLY_EXIT_TOTAL_MS + 10);
+          }, REPLY_EXIT_TOTAL_MS + 16);
         }
       }
     });
@@ -642,7 +660,7 @@ export function PipReplyFocusLayer(props: { track?: () => number }) {
       class="pointer-events-none absolute inset-0 z-[6]"
     >
       {target() ? (
-        <View testID="pip-reply-focus-layer" class="pointer-events-auto absolute inset-0">
+        <View testID="pip-reply-focus-layer" class={`${pipReplyTarget() ? "pointer-events-auto" : "pointer-events-none"} absolute inset-0`}>
           <View
             testID="pip-reply-focus-backdrop"
             class="absolute inset-0 bg-background/34 dark:bg-black/24"

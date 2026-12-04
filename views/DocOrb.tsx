@@ -21,7 +21,6 @@ import { QuestionForm } from "./QuestionForm";
 import {
   appForeground,
   BREATH_MS,
-  delayedFade,
   DURATION,
   EASING,
   keepLast,
@@ -32,6 +31,7 @@ import {
   Presence,
   Reveal,
 } from "../ui/motion";
+import { traceMotion } from "../ui/motion-trace";
 import { RollingText } from "../ui/RollingText";
 import { StableLabel } from "../ui/StableLabel";
 import { FOCUS_RING, GLASS_REGULAR, POPUP, PRESS, PRESS_SCALE } from "../ui/styles";
@@ -129,8 +129,36 @@ function ShimmerBar(props: { width: `${number}%` | number; height?: number; dela
  * and softly breathes in with matching 720pt reading-column proportions if a large
  * or remote file takes longer to load.
  */
+export interface DocSkeletonProbe {
+  opacity: ReturnType<typeof createAnimatedValue>;
+}
+
+let docSkeletonObserver: ((probe: DocSkeletonProbe) => void) | null = null;
+export function _setDocSkeletonObserver(observer: ((probe: DocSkeletonProbe) => void) | null) {
+  docSkeletonObserver = observer;
+}
+
 export function DocSkeleton(props: { show: () => boolean }) {
-  const opacity = delayedFade(180, 260);
+  const opacity = createAnimatedValue(0);
+  const layerActive = LayerActive();
+  docSkeletonObserver?.({ opacity });
+  traceMotion(() => "docskeleton", { opacity });
+  effect(() => {
+    const show = props.show();
+    const reduced = reduceMotion();
+    const active = layerActive() && appForeground();
+    void opacity.stop();
+    if (!show || !active) {
+      opacity.set(0);
+      return;
+    }
+    if (reduced) {
+      opacity.set(1);
+      return;
+    }
+    opacity.set(0);
+    void opacity.keyframes([0, 1], { duration: 260, delay: 180, easing: EASING.signature });
+  });
   cleanup(() => void opacity.stop());
   return (
     <If when={props.show()}>
@@ -423,6 +451,7 @@ export function DocActivityRibbon(props: { active: () => boolean }) {
       ],
       duration: BREATH_MS,
       iterations: "infinite",
+      frameRate: 24,
     });
     void sweepAnim.start();
   };

@@ -192,7 +192,11 @@ offset.
 |---|---|
 | Title bar | 44 |
 | Sidebar | 264 wide |
-| Reading column | max 760 |
+| Conversation stage (rows, composer, footer) | max 960, 24 off the pane's edges (20 in a split) |
+| Reply prose (paragraphs, lists, quotes, reasoning) | max 760; code, tables, diffs and tool output take the stage |
+| Pip bubble | text min(74%, 540), code/tables/media min(84%, 720), past the 40pt avatar slot |
+| Sent bubble | SMS min(72%, 520); coding min(70%, 580), min(82%, 580) in a split |
+| Document column | max 720 |
 | Row, large button, text field | 32 |
 | Session row in the sidebar | 28 |
 | Button, icon button, disclosure | 28 |
@@ -262,9 +266,9 @@ A document is a page of the person's own words — a brief the composer is too
 small for, a draft the agents help with — and the page is the writing and
 nothing else: no toolbar, no title field (its first line names it), no status
 bar. Formatting comes to the caret: `/` lists the blocks, a selection raises
-the marks. The column is the conversation's, a step narrower (720), on the
-same 24pt margin when the window is narrow (`DOC_COLUMN`, `lib/layout.ts`):
-prose being written, not replies being read.
+the marks. The column is a step narrower than a reply's prose (720 to its
+760), on the same 24pt margin when the window is narrow (`DOC_COLUMN`,
+`lib/layout.ts`): prose being written, not replies being read.
 
 The editor lays blocks out as a flow with no gap of its own, so the rhythm is
 each block's margins (`editorClasses`, `views/DocEditor.tsx`): paragraphs
@@ -632,7 +636,7 @@ need it.
 
 | Row | Look |
 |---|---|
-| User | Right-aligned `secondary` bubble for text (max 70%), with real image previews right above it (no empty bubble for image-only messages; pressing opens the zoom layer); a message laid out past six lines folds to a preview that fades into a chevron at the bubble's foot — the press opens it, the chevron folds it back |
+| User | Right-aligned `secondary` bubble for text (max 70% of the stage, at most 580pt), with real image previews right above it (no empty bubble for image-only messages; pressing opens the zoom layer); a message laid out past six lines folds to a preview that fades into a chevron at the bubble's foot — the press opens it, the chevron folds it back |
 | Reply | Unboxed Markdown, selectable; newly arrived text dissolves in through an opacity veil (`RowVeil`) |
 | Thinking | One line ("Thought for 4s" / "Thinking…"), collapsed by default; opens to quiet prose on a hairline |
 | Tool call | One line: status mark, **verb**, target (mono for paths/commands), meta, diff badge; opens to sunken output or a diff |

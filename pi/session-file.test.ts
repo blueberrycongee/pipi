@@ -1,5 +1,7 @@
+import fs from "fs/promises";
+import os from "os";
 import { expect, test } from "nsh/test";
-import { parseSessionSnapshot, piHistoryMessages } from "./session-file";
+import { parseSessionSnapshot, piHistoryMessages, readSessionSnapshot } from "./session-file";
 
 // A saved session file is the switch's first look at the destination: what it
 // reads is what the chat shows while the engine is still starting. Pi's files
@@ -178,4 +180,85 @@ test("anything unrecognized or empty reads as nothing", () => {
   expect(parseSessionSnapshot("")).toBeUndefined();
   expect(parseSessionSnapshot('{"type":"other"}\n{"type":"message"}')).toBeUndefined();
   expect(parseSessionSnapshot("not json\nstill not")).toBeUndefined();
+});
+
+test("readSessionSnapshot overlays .pipi-edits.jsonl and scrubs silent edits when persona is true, without touching non-persona reads", async () => {
+  const dir = `${os.homedir().replace(/[\\/]+$/, "")}/.pipi-session-file-edits-${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
+  await fs.mkdir(dir, { recursive: true });
+  try {
+    const extPath = `${dir}/ext.pipi-agent.jsonl`;
+    const u1 = { role: "user", content: [{ type: "text", text: "hi" }], timestamp: 100 };
+    const a1 = { role: "assistant", content: [{ type: "text", text: "Draft answer." }], stopReason: "stop", timestamp: 101 };
+    const u2 = {
+      role: "user",
+      content: [{ type: "text", text: '<pipi-message from="s_child" title="Worker" agent="Pi" status="idle">\nDone\n</pipi-message>' }],
+      timestamp: 200,
+    };
+    const a2 = { role: "assistant", content: [{ type: "text", text: "<no-reply/>" }], stopReason: "stop", timestamp: 201 };
+    await fs.writeFile(
+      extPath,
+      [
+        JSON.stringify({ type: "pipi_external_session", agentId: "claude", driver: "claude", cwd: dir }),
+        ...([u1, a1, u2, a2].map((message) => JSON.stringify({ type: "message", message }))),
+      ].join("\n") + "\n",
+    );
+    await fs.writeFile(
+      `${extPath}.pipi-edits.jsonl`,
+      JSON.stringify({
+        type: "message_edit",
+        key: JSON.stringify([101, "Draft answer."]),
+        original: "Draft answer.",
+        originalAt: 101,
+        content: "Edited answer.",
+        at: 201,
+        turnAt: 200,
+        userAt: 200,
+      }) + "\n",
+    );
+
+    const ordinary = await readSessionSnapshot(extPath);
+    expect(ordinary).toBeDefined();
+    expect((ordinary!.messages[1] as { content: { text: string }[]; versions?: unknown[] }).content[0].text).toBe("Draft answer.");
+    expect((ordinary!.messages[1] as { versions?: unknown[] }).versions).toBeUndefined();
+    expect((ordinary!.messages[3] as { content: { text: string }[] }).content[0].text).toBe("<no-reply/>");
+
+    const personaSnap = await readSessionSnapshot(extPath, { persona: true });
+    expect(personaSnap).toBeDefined();
+    const edited = personaSnap!.messages[1] as { content: { text: string }[]; versions?: { content: string; at: number }[] };
+    expect(edited.content[0].text).toBe("Edited answer.");
+    expect(edited.versions?.length).toBe(2);
+    expect((personaSnap!.messages[3] as { silentEdit?: boolean; content: { text: string }[] }).silentEdit).toBe(true);
+    expect((personaSnap!.messages[3] as { content: { text: string }[] }).content[0].text).toBe("");
+
+    // Pi JSONL file also overlays edits when persona is true.
+    const piPath = `${dir}/pi.jsonl`;
+    await fs.writeFile(
+      piPath,
+      [
+        JSON.stringify(PI_HEADER),
+        JSON.stringify({ type: "message", id: "u1", parentId: null, timestamp: 100, message: u1 }),
+        JSON.stringify({ type: "message", id: "a1", parentId: "u1", timestamp: 101, message: a1 }),
+      ].join("\n") + "\n",
+    );
+    await fs.writeFile(
+      `${piPath}.pipi-edits.jsonl`,
+      JSON.stringify({
+        type: "message_edit",
+        key: JSON.stringify([101, "Draft answer."]),
+        original: "Draft answer.",
+        originalAt: 101,
+        content: "Pi Edited answer.",
+        at: 105,
+      }) + "\n",
+    );
+    const piPersona = await readSessionSnapshot(piPath, { persona: true });
+    expect((piPersona!.messages[1] as { content: { text: string }[]; versions?: unknown[] }).content[0].text).toBe("Pi Edited answer.");
+    expect((piPersona!.messages[1] as { versions?: unknown[] }).versions?.length).toBe(2);
+  } finally {
+    await fs.unlink(`${dir}/ext.pipi-agent.jsonl`).catch(() => undefined);
+    await fs.unlink(`${dir}/ext.pipi-agent.jsonl.pipi-edits.jsonl`).catch(() => undefined);
+    await fs.unlink(`${dir}/pi.jsonl`).catch(() => undefined);
+    await fs.unlink(`${dir}/pi.jsonl.pipi-edits.jsonl`).catch(() => undefined);
+    await fs.rmdir(dir).catch(() => undefined);
+  }
 });

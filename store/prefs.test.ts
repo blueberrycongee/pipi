@@ -5,6 +5,7 @@ import { effect, Storage } from "nsh";
 import { expect, test } from "nsh/test";
 import {
   archivedSessions,
+  clampPersonaDrawerWidth,
   collapsedWorkspaces,
   docRankOverrides,
   docsFolder,
@@ -14,7 +15,9 @@ import {
   isWorkspaceCollapsed,
   lastActiveWorkspace,
   loadPrefs,
+  personaDrawerWidth,
   personaOrder,
+  setPersonaDrawerWidth,
   storedPinnedPersonalAgentIds,
   setPinnedPersonalAgentIds,
   recentRankOverrides,
@@ -303,4 +306,30 @@ test("stored workspaces are hydrated with historical pipi-worktrees pollution cl
   const persisted = JSON.parse((await Storage.getItem("pipi.prefs.v1")) ?? "{}");
   expect(persisted.workspaces).toEqual(["/Users/pip/code/pipi", "/Users/pip/code/nsh", "/Users/pip/code/real-project"]);
   expect(JSON.stringify(persisted).includes("/.pipi-worktrees/")).toBe(false);
+});
+
+test("the Super Agent drawer's width clamps on read and on write, and persists", async () => {
+  // Stored widths outside the drawer's range are clamped when read.
+  await Storage.setItem("pipi.prefs.v1", JSON.stringify({ personaDrawerWidth: 1000 }));
+  await loadPrefs();
+  expect(personaDrawerWidth()).toBe(480);
+  await Storage.setItem("pipi.prefs.v1", JSON.stringify({ personaDrawerWidth: 50 }));
+  await loadPrefs();
+  expect(personaDrawerWidth()).toBe(240);
+  await Storage.setItem("pipi.prefs.v1", JSON.stringify({ personaDrawerWidth: "wide" }));
+  await loadPrefs();
+  expect(personaDrawerWidth()).toBe(288);
+
+  // Writes are clamped too, and land in storage.
+  setPersonaDrawerWidth(320);
+  expect(personaDrawerWidth()).toBe(320);
+  await Storage.setItem("pipi.prefs.v1", JSON.stringify({}));
+  setPersonaDrawerWidth(10);
+  expect(personaDrawerWidth()).toBe(240);
+  expect(JSON.parse((await Storage.getItem("pipi.prefs.v1")) ?? "{}").personaDrawerWidth).toBe(240);
+
+  // The pane-aware ceiling never squeezes the conversation past 55%, nor below the floor.
+  expect(clampPersonaDrawerWidth(900, 600)).toBe(330);
+  expect(clampPersonaDrawerWidth(300, 400)).toBe(240);
+  expect(clampPersonaDrawerWidth(9999, 1600)).toBe(480);
 });

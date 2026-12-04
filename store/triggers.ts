@@ -1,11 +1,12 @@
-import { batch, signal } from "nsh";
+import { batch, computed, signal } from "nsh";
 import { testResultText } from "../lib/automation";
 import { tr } from "../lib/i18n";
-import type { Trigger, TriggerInput, TriggersSnapshot, TriggerTestMode, TriggerTestResult } from "../pi/triggers";
+import type { Trigger, TriggerInput, TriggerSourceType, TriggersSnapshot, TriggerTestMode, TriggerTestResult } from "../pi/triggers";
 import { automationDaemon, toast } from "./app";
 
 /**
- * The daemon's automations, as Settings → Automations shows them. The daemon
+ * The daemon's automations, as a Super Agent's drawer and the window's
+ * automation layer show them. The daemon
  * owns every trigger and the ledger of what came in (`sidecar/triggers.mjs`);
  * this is its last word on both — sent whole on connect and again whenever
  * either changes — and the actions a person takes on them. A failure is a
@@ -132,4 +133,57 @@ export async function setAutomationWebhookPort(port: number | undefined): Promis
   });
   if (done) void loadAutomations();
   return done === true;
+}
+
+// ── The one automation layer and the Super Agent drawer ─────────────────────
+
+/**
+ * What the window's one automation layer shows (`views/AutomationModal.tsx`,
+ * mounted at the top of `Shell`): a trigger read whole, the same trigger being
+ * changed, or a new one being made. Every way in — the chat's receipt line, a
+ * `pipi://automation/<id>` link in a reply, a Super Agent's drawer — opens
+ * this, so there is one detail view in the app.
+ */
+export type AutomationModalState =
+  | { mode: "detail"; triggerId: string }
+  | { mode: "edit"; triggerId: string }
+  | { mode: "create"; preset?: TriggerSourceType; personaId?: string };
+
+const modal = signal<AutomationModalState | null>(null);
+export const automationModal = () => modal();
+export const isAutomationModalOpen = computed(() => modal() !== null);
+
+export function openAutomationDetail(triggerId: string) {
+  if (!ready()) void loadAutomations();
+  modal.set({ mode: "detail", triggerId });
+}
+/**
+ * A `pipi://automation/<triggerId>` link an agent wrote in its reply opens that
+ * automation in the window's layer, never the system's browser. True when the
+ * link was one.
+ */
+export function openAutomationLink(url: string): boolean {
+  const match = /^pipi:\/\/automation\/([^/?#\s]+)\/?$/i.exec(url.trim());
+  if (!match) return false;
+  openAutomationDetail(decodeURIComponent(match[1]!));
+  return true;
+}
+export function openAutomationEdit(triggerId: string) {
+  modal.set({ mode: "edit", triggerId });
+}
+export function openAutomationCreate(options: { preset?: TriggerSourceType; personaId?: string } = {}) {
+  modal.set({ mode: "create", ...(options.preset ? { preset: options.preset } : {}), ...(options.personaId ? { personaId: options.personaId } : {}) });
+}
+export function closeAutomationModal() {
+  modal.set(null);
+}
+
+/** The Super Agent's side drawer (`views/PersonaInfoDrawer.tsx`): open or not, for whichever Super Agent is in front. */
+const drawer = signal(false);
+export const personaDrawerOpen = () => drawer();
+export function setPersonaDrawerOpen(open: boolean) {
+  drawer.set(open);
+}
+export function togglePersonaDrawer() {
+  drawer.update((open) => !open);
 }

@@ -947,7 +947,7 @@ async function exportIcons(editors, cacheDir, platform = process.platform) {
 
 // ── CLI ───────────────────────────────────────────────────────────────────────
 
-async function probe(payload) {
+export async function probeEditors(payload = {}) {
   const env = { ...process.env, PATH: expandedPathEnv() };
   const editors = detectEditors({ env });
   await exportIcons(editors, typeof payload.cacheDir === "string" ? payload.cacheDir : "");
@@ -967,7 +967,7 @@ async function main() {
   try {
     payload = raw ? JSON.parse(raw) : {};
   } catch {}
-  if (mode === "probe") process.stdout.write(JSON.stringify(await probe(payload)));
+  if (mode === "probe") process.stdout.write(JSON.stringify(await probeEditors(payload)));
   else if (mode === "open") await open(payload);
   else throw new Error("usage: editors.mjs probe|open <json>");
 }

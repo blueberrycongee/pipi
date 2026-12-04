@@ -80,6 +80,7 @@ import { DURATION, EASING, Presence } from "../ui/motion";
 import { collapsedBirthPersonaIds, registerPersonaBirthSidebarToggle } from "../ui/persona-birth";
 import { FIELD_SURFACE, GLASS_REGULAR, HEADER_GLASS, PRESS } from "../ui/styles";
 import { registerTooltipSuppressor, tip } from "../ui/Tip";
+import { traceMotion } from "../ui/motion-trace";
 import { uiHeight, uiIconSize, uiScale, uiType } from "../ui/typography";
 import { PersonaRunningAvatar } from "./PersonaAvatar";
 
@@ -398,8 +399,14 @@ export function TabBar() {
   function normalizePill(row: PillAnim) {
     void row.shift.stop();
     void row.dragX.stop();
+    void row.lift.stop();
     row.shift.flattenOffset();
-    row.dragX.flattenOffset();
+    row.dragX.setOffset(0);
+    row.dragX.set(0);
+    row.lift.set(0);
+    row.liftTarget = 0;
+    row.liftRun = Promise.resolve({ finished: true });
+    row.setLifted(false);
     row.shiftTarget = 0;
     row.shiftRun = springTo(row.shift, 0, FLOW_SPRING);
   }
@@ -512,8 +519,10 @@ export function TabBar() {
       // A reorder is the drag's own motion (its drop rebases the offsets); only membership flows here.
       if ((!added.length && !removed.length) || !stripSeeded || reduceMotion() || drag() || settle()) return;
       bornIds.clear();
-      for (const id of added) bornIds.add(id);
-      queueMicrotask(() => bornIds.clear());
+      if (ids.length > before.length) {
+        for (const id of added) bornIds.add(id);
+        queueMicrotask(() => bornIds.clear());
+      }
       // The layout this commit uses still has the width `wNow` shows, even
       // with a squeeze tween due: its stride is what the slots moved by.
       const stride = wNow() + TAB_GAP;
@@ -854,6 +863,9 @@ export function TabBar() {
     const next = Math.min(max, Math.max(0, scrollX + (speed * dt) / 1000));
     if (Math.abs(next - scrollX) < 0.25) return;
     stripScroll?.scrollTo({ x: next, animated: false });
+    scrollX = next;
+    syncDragPosition();
+    updateDragTarget(lastPageX);
     edgeFrame = requestAnimationFrame(edgeTick);
   }
 
@@ -1037,7 +1049,17 @@ export function TabBar() {
       liftTarget: 0,
       liftRun: Promise.resolve({ finished: true }),
     };
+    /** A pill the reader just saw open fades in, in its slot from the first frame. */
+    const fresh = untracked(() => {
+      if (!stripSeeded || reduceMotion()) return false;
+      if (bornIds.has(id())) return true;
+      return !stripIds.includes(id()) && openTabs().length > stripIds.length;
+    });
+    const born = createAnimatedValue(fresh ? 0 : 1);
+    if (fresh) void born.timing(1, { duration: DURATION.fast, easing: EASING.entrance });
+    cleanup(() => void born.stop());
     pillAnims.set(id(), row);
+    traceMotion(() => `tab-drag:${id()}`, { shift, dragX, lift, born });
     cleanup(() => {
       pillAnims.delete(id());
       void shift.stop();
@@ -1048,11 +1070,6 @@ export function TabBar() {
     const liftOpacity = lift.interpolate({ inputRange: [0, 1], outputRange: [1, 0.95] });
     /** Whether this pill has anything moving: the drag, a drop settling, or its own flight home. */
     const live = () => drag() !== null || settle() !== null || lifted() || flowing();
-    /** A pill the reader just saw open fades in, in its slot from the first frame. */
-    const fresh = untracked(() => stripSeeded && !reduceMotion() && (bornIds.has(id()) || !stripIds.includes(id())));
-    const born = createAnimatedValue(fresh ? 0 : 1);
-    if (fresh) void born.timing(1, { duration: DURATION.fast, easing: EASING.entrance });
-    cleanup(() => void born.stop());
     const liveStyle = () => {
       if (!live()) return { opacity: born };
       return {

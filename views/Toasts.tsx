@@ -16,6 +16,7 @@ const LOOK: Record<Toast["tone"], { icon: IconName; tone: Tone }> = {
 };
 
 const TOAST_EXIT_MS = 270;
+export const TOAST_EXIT_TRANSFORM_ORIGIN = "right top";
 
 function ToastCard(props: { toast: Toast; leaving: boolean }) {
   const enter = createMotion({
@@ -33,8 +34,12 @@ function ToastCard(props: { toast: Toast; leaving: boolean }) {
     wasLeaving = leaving;
     untracked(() => {
       void exitScale.stop();
-      if (!leaving || reduceMotion()) {
+      if (reduceMotion()) {
         exitScale.set(1);
+        return;
+      }
+      if (!leaving) {
+        void exitScale.timing(1, { duration: 140, easing: EASING.entrance });
         return;
       }
       void exitScale.timing(0.95, { duration: 150, easing: EASING.exit });
@@ -45,7 +50,7 @@ function ToastCard(props: { toast: Toast; leaving: boolean }) {
   const icon = () => props.toast.icon ?? LOOK[props.toast.tone].icon;
   return (
     <Reveal open={!props.leaving} offset={-6}>
-      <View class="items-end pb-2" style={{ transform: [{ scale: exitScale }] }}>
+      <View testID="toast-scale" class="items-end pb-2" style={{ transform: [{ scale: exitScale }], transformOrigin: TOAST_EXIT_TRANSFORM_ORIGIN }}>
         <View
           class={`${props.leaving ? "pointer-events-none" : "pointer-events-auto"} max-w-120 flex-row items-center gap-2.5 py-2 pl-3 pr-1.5 ${POPUP_TOAST}`}
           style={enter.style}

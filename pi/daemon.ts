@@ -1,5 +1,7 @@
 import { batch } from "nsh";
-import type { CustomAgentConfig, RuntimeMode, WorktreeInfo } from "../agents/types";
+import type { AgentHarnessStatus, CustomAgentConfig, RuntimeMode, WorktreeInfo } from "../agents/types";
+import type { SessionSummary } from "./sessions";
+import type { EditorInfo } from "../lib/editors";
 import type { CoatId } from "../mascot/geometry";
 import type { Exit, Transport } from "./client";
 import { createLineSplitter } from "./jsonl";
@@ -118,6 +120,8 @@ interface VirtualTransport extends Transport {
 }
 
 interface VirtualStream {
+  /** The attach request this stream answers to; daemon replay frames scoped by it belong to this stream alone. */
+  attachId?: string;
   out: Array<(chunk: string) => void>;
   err: Array<(chunk: string) => void>;
   exit: Array<(e: Exit) => void>;
@@ -132,7 +136,7 @@ interface VirtualStream {
 
 /**
  * The app's handle on the session daemon: one NDJSON line channel (through
- * `daemon-link.mjs`) multiplexing every session the app has attached. Each
+ * loopback WebSocket) multiplexing every session the app has attached. Each
  * attached session hands back a `Transport`-shaped view — `write` becomes an
  * `in` frame, `out`/`err`/`exit` frames become its callbacks — so `PiClient`
  * keeps speaking the one internal protocol, engine-agnostic, while the daemon
@@ -148,6 +152,8 @@ export class DaemonClient {
   private attachStarts = new Map<string, DaemonSession>();
   private staleDaemon = false;
   private restartExpected = false;
+  private compactHello = false;
+  private hydratingCompactHello = false;
 
   private constructor(
     private transport: Transport,
@@ -190,8 +196,9 @@ export class DaemonClient {
         client.streams.clear();
       }
     });
-    // The link sends the daemon's `hello` first thing; nothing to write.
+    // The daemon sends `hello` first thing; nothing to write.
     await ready;
+    if (client.compactHello) void client.hydrateCompactHello();
     return client;
   }
 
@@ -207,6 +214,7 @@ export class DaemonClient {
       case "hello": {
         const list = (msg.sessions as DaemonSession[]) ?? [];
         const catalogs = msg.catalogs && typeof msg.catalogs === "object" ? (msg.catalogs as Record<string, AgentCatalog>) : undefined;
+        this.compactHello = msg.compact === true;
         this.sessions = new Map(list.map((s) => [s.id, s]));
         const triggers = triggersSnapshot(msg.triggers);
         batch(() => {
@@ -272,7 +280,11 @@ export class DaemonClient {
         const set = this.streams.get(String(msg.sessionId));
         if (set) {
           const chunk = `${msg.line}\n`;
+          const attachId = typeof msg.attachId === "string" ? msg.attachId : undefined;
           for (const stream of [...set]) {
+            // Attach catch-up is for the stream whose attach asked for it alone:
+            // panes already live on the same session must not consume it again.
+            if (attachId !== undefined && stream.attachId !== attachId) continue;
             if (stream.readyOut) {
               for (const h of stream.out) h(chunk);
             } else {
@@ -328,6 +340,7 @@ export class DaemonClient {
             // Register the stream synchronously inside `onRecord` before `splitter.push`
             // advances to replayed `out` lines (`queue_update`, `pendingDialogs`) in the same chunk.
             const stream: VirtualStream = {
+              attachId: msg.id,
               out: [],
               err: [],
               exit: [],
@@ -416,9 +429,86 @@ export class DaemonClient {
     }
   }
 
+  /** Fills the compact hello behind first paint: full registry plus catalog cache. */
+  private async hydrateCompactHello() {
+    if (this.hydratingCompactHello) return;
+    this.hydratingCompactHello = true;
+    try {
+      const [sessionList, catalogState] = await Promise.all([
+        this.call<{ sessions: DaemonSession[] }>("list"),
+        this.call<{ catalogs: Record<string, AgentCatalog> }>("catalogs"),
+      ]);
+      batch(() => {
+        for (const session of sessionList.sessions ?? []) {
+          this.sessions.set(session.id, session);
+          this.callbacks.onSession(session);
+        }
+        for (const [agentId, catalog] of Object.entries(catalogState.catalogs ?? {})) {
+          if (agentId && catalog) this.callbacks.onCatalog?.(agentId, catalog);
+        }
+      });
+    } catch {
+      // A daemon old enough to speak compact hello speaks these reads; if it dies
+      // first, the transport's normal exit path reconnects and repopulates.
+    }
+  }
+
+  /** The daemon's cached model/level catalogs. */
+  async catalogs(): Promise<Record<string, AgentCatalog>> {
+    const res = await this.call<{ catalogs: Record<string, AgentCatalog> }>("catalogs");
+    return res.catalogs ?? {};
+  }
+
   async list(): Promise<DaemonSession[]> {
     const res = await this.call<{ sessions: DaemonSession[] }>("list");
     return res.sessions;
+  }
+
+  /** Fixed-position tail read of a session JSONL file, kept out of the QuickJS heap. `endOffsetBytes` reads an older window ending there. */
+  async readFileTail(
+    path: string,
+    maxBytes = 256 * 1024,
+    endOffsetBytes?: number,
+  ): Promise<{ headLine: string; tailText: string; tailOffsetBytes: number; totalBytes: number; endOffsetBytes?: number; headEndBytes?: number; lineStartBytes?: number }> {
+    return this.call("read_file_tail", { path, maxBytes, ...(endOffsetBytes !== undefined ? { endOffsetBytes } : {}) });
+  }
+
+  /** Saved-session scan served by the daemon's warmed indexer. */
+  async listSavedSessions(cwd: string): Promise<SessionSummary[]> {
+    const res = await this.call<{ sessions: SessionSummary[] }>("list_sessions", { cwd });
+    return Array.isArray(res.sessions) ? res.sessions : [];
+  }
+
+  /**
+   * Saved-session scan across workspaces in one daemon RPC. The daemon answers
+   * one cwd's scan as a bare array (what the CLI's single-cwd mode returns), so
+   * it is wrapped here rather than letting `Object.entries` walk a summary.
+   */
+  async listSavedWorkspaceSessions(cwds: string[]): Promise<Record<string, SessionSummary[]>> {
+    const unique = [...new Set(cwds.filter(Boolean))];
+    const res = await this.call<{ sessions: Record<string, SessionSummary[]> | SessionSummary[] }>("list_sessions", { cwds: unique });
+    if (Array.isArray(res.sessions)) {
+      return unique.length === 1 ? { [unique[0]]: res.sessions } : {};
+    }
+    return res.sessions && typeof res.sessions === "object" ? res.sessions : {};
+  }
+
+  /** The daemon's in-process probe of installed agent harnesses. */
+  async probeAgents(input: { overrides?: Record<string, unknown>; customAgents?: CustomAgentConfig[] }): Promise<AgentHarnessStatus[]> {
+    const res = await this.call<{ agents: AgentHarnessStatus[] }>("probe_agents", { input });
+    return Array.isArray(res.agents) ? res.agents : [];
+  }
+
+  /** Editors installed on this machine, scanned by the daemon process. */
+  async probeEditors(cacheDir: string): Promise<EditorInfo[]> {
+    const res = await this.call<{ editors: EditorInfo[] }>("editors_probe", { cacheDir });
+    return Array.isArray(res.editors) ? res.editors : [];
+  }
+
+  /** Git worktree state served by the daemon process. */
+  async worktreeStatus(cwd: string): Promise<{ isGitRepo: boolean; root?: string; branch?: string; headCommit?: string; dirty?: boolean; worktrees?: WorktreeInfo[] }> {
+    const res = await this.call<{ status: { isGitRepo: boolean; root?: string; branch?: string; headCommit?: string; dirty?: boolean; worktrees?: WorktreeInfo[] } }>("worktree_status", { cwd });
+    return res.status;
   }
 
   /** The early session record for an attach still starting, keyed by the caller's attachTag. */

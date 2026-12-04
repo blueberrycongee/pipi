@@ -19,6 +19,11 @@ const READ_ONLY_CONTROL_OPS = new Set([
   // Registry/state reads.
   "list",
   "list_agents",
+  "list_sessions",
+  "catalogs",
+  "probe_agents",
+  "worktree_status",
+  "editors_probe",
   "read",
   // Automations: what is set up and what it saw (secrets are withheld from this scope).
   "list_triggers",

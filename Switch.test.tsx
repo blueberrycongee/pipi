@@ -138,6 +138,35 @@ test("returning to a running session never doubles Pip under its turn", async ()
   expect(Math.max(...pips)).toBeLessThanOrEqual(1);
 });
 
+test("a wedged send before the first assistant token stays one bubble across switching away and back", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+    storage: { "harness.scenario": "stream", "harness.distinct": "1" },
+  });
+  await app.waitFor("text:What are we building?");
+  await app.press(row(REFACTOR));
+  await app.waitUntil(() => shows(app, REFACTOR));
+
+  await app.type("label:Message", "external-never-settle");
+  await app.submit("label:Message");
+  await app.waitFor("label:Conversation >> text:external-never-settle");
+  // The external-style fake has put the user message in history and emitted its
+  // `message_start`, but no `message_end` or assistant token exists yet.
+  await app.wait(500);
+  expect(app.count("label:Conversation >> text:external-never-settle")).toBe(1);
+
+  await app.press(row(NOTES));
+  await app.waitUntil(() => shows(app, NOTES));
+  await app.press(row(REFACTOR));
+  await app.waitFor("label:Conversation >> text:external-never-settle");
+  await app.wait(300);
+  expect(app.count("label:Conversation >> text:external-never-settle")).toBe(1);
+}, 60000);
+
 test("a conversation not seen yet lands from its file at once and never moves again", async () => {
   const app = await launch("welcome");
   await app.waitFor("text:What are we building?");
@@ -1000,3 +1029,53 @@ test("switching to a personal agent with working children never opens the old ag
   expect(writerVisible).toBe(true);
   expect(app.count("id:pip-working-label >> text:Waiting on 1 session")).toBeGreaterThan(0);
 }, 120000);
+
+test("a warm switch that hits the history watermark still receives the next run's stream", async () => {
+  // The daemon attaches a watermark to every history read and the app skips the
+  // history RPC when a re-attached switch returns to the very conversation it
+  // left. The landing still has to end: while `ahead` stands, every live event
+  // is dropped. A cross-workspace press re-attaches (a same-client switch would
+  // never read history at all), and the pipi↔nsh pair holds one conversation on
+  // each side.
+  const OTHER = "Fix QuickJS GC mark phase";
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+    storage: {
+      "harness.scenario": "multi",
+      "harness.distinct": "1",
+      "harness.startDelay": String(DELAY),
+      "harness.watermark": "1",
+      "harness.commandLog": "1",
+      "harness.reply": "Warm switch still streams.",
+    },
+  });
+  await app.waitFor("text:What are we building?");
+
+  // Another workspace first (its own process: a landing that stores a watermark),
+  // then the pipi conversation, then away and back to it.
+  await app.press(row(OTHER));
+  await app.waitUntil(() => shows(app, OTHER));
+  await app.wait(DELAY + 300);
+  await app.press(row(REFACTOR));
+  await app.waitUntil(() => shows(app, REFACTOR));
+  await app.wait(DELAY + 300);
+  await app.press(row(OTHER));
+  await app.waitUntil(() => shows(app, OTHER));
+  await app.wait(DELAY + 300);
+  const historyReads = () => JSON.parse(app.storage()["harness.commands"] ?? "[]").filter((type: string) => type === "get_entries").length;
+  const beforeReturn = historyReads();
+  // Back to the conversation seen before: this re-attach hits the stored watermark.
+  await app.press(row(REFACTOR));
+  await app.waitUntil(() => shows(app, REFACTOR));
+  await app.wait(DELAY + 300);
+  expect(historyReads()).toBe(beforeReturn);
+
+  await app.type("label:Message", "after the warm switch");
+  await app.submit("label:Message");
+  await app.waitFor("label:Conversation >> text:after the warm switch", { timeout: DELAY * 4 });
+  await app.waitFor("label:Conversation >> text:Warm switch still streams.", { timeout: DELAY * 4 });
+}, 180000);

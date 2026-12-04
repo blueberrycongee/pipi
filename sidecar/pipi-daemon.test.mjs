@@ -24,6 +24,9 @@ function writeMockAgent(dir, options = {}) {
   const sessionDir = path.join(dir, "sessions");
   fs.mkdirSync(sessionDir, { recursive: true });
   const mockInput = JSON.stringify(options.input || ["text"]);
+  const mockEntries = JSON.stringify(options.entries ?? null);
+  const mockLeafId = JSON.stringify(options.leafId ?? null);
+  const dynamicEntries = JSON.stringify(Boolean(options.dynamicEntries));
   const code = `#!/usr/bin/env node
 import fs from "node:fs";
 import path from "node:path";
@@ -45,6 +48,9 @@ if (process.argv[2] === "run" && process.argv[3] === "--format") {
 
 const SESSION_DIR = ${JSON.stringify(sessionDir)};
 const MOCK_INPUT = ${mockInput};
+const MOCK_ENTRIES = ${mockEntries};
+const MOCK_LEAF_ID = ${mockLeafId};
+const DYNAMIC_ENTRIES = ${dynamicEntries};
 if (process.env.PIPI_MOCK_BOOTLOG) {
   try { fs.appendFileSync(process.env.PIPI_MOCK_BOOTLOG, String(process.pid) + "\\n"); } catch {}
 }
@@ -516,6 +522,15 @@ process.stdin.on("data", (chunk) => {
     }
     if (cmd.type === "get_messages") {
       emit({ id: cmd.id, type: "response", command: "get_messages", success: true, data: { messages } });
+      continue;
+    }
+    if (cmd.type === "get_entries") {
+      const dynamic = DYNAMIC_ENTRIES
+        ? messages.map((m, i) => ({ type: "message", id: \`dyn_\${i}\`, parentId: i ? \`dyn_\${i - 1}\` : null, message: m }))
+        : [];
+      const entries = MOCK_ENTRIES ?? dynamic;
+      const leafId = MOCK_LEAF_ID ?? (dynamic.length ? dynamic[dynamic.length - 1].id : null);
+      emit({ id: cmd.id, type: "response", command: "get_entries", success: true, data: { entries, leafId } });
       continue;
     }
     if (cmd.type === "new_session") {
@@ -3587,6 +3602,144 @@ rl.on("line", async (line) => {
   assert.ok(persisted.includes('"title":"Side-channel gallery"'));
 });
 
+test("automations create pushes a direct side-channel automation_receipt into external sessions, with no secret", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-automation-receipt-"));
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const receiptFile = path.join(tmp, "mcp-response.json");
+
+  // A mock ACP engine that calls pipi's own MCP `automations` tool and echoes ZERO
+  // tool_call frames: the chip rides the daemon's side-channel alone.
+  const acpBin = path.join(tmp, "mock-acp-automation.mjs");
+  fs.writeFileSync(
+    acpBin,
+    `#!/usr/bin/env node
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import readline from "node:readline";
+
+const OUT = ${JSON.stringify(receiptFile)};
+let mcpSpec = undefined;
+const rl = readline.createInterface({ input: process.stdin });
+
+function callPipiMcp(name, args) {
+  return new Promise((resolve, reject) => {
+    const env = { ...process.env };
+    for (const pair of mcpSpec?.env || []) env[pair.name] = pair.value;
+    const child = spawn(mcpSpec.command, mcpSpec.args || [], { env, stdio: ["pipe", "pipe", "pipe"] });
+    let buf = "";
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      buf += chunk;
+      const nl = buf.indexOf("\\n");
+      if (nl !== -1) {
+        const line = buf.slice(0, nl);
+        child.kill();
+        resolve(JSON.parse(line));
+      }
+    });
+    child.on("error", reject);
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) + "\\n");
+  });
+}
+
+rl.on("line", async (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }));
+  } else if (msg.method === "session/new") {
+    mcpSpec = (msg.params?.mcpServers || []).find((s) => s.name === "pipi");
+    console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp-auto-1" } }));
+  } else if (msg.method === "session/prompt") {
+    const response = await callPipiMcp("automations", { action: "create", name: "Deploy hook", source: { type: "webhook" }, prompt: "A deploy finished." });
+    fs.writeFileSync(OUT, JSON.stringify(response));
+    console.log(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: "acp-auto-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Watching it." } } }
+    }));
+    console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }));
+  }
+});
+`,
+    { mode: 0o755 },
+  );
+
+  const ctrl = await openControl(homeDir, { HOME: tmp, PI_CODING_AGENT_DIR: path.join(tmp, "agent") });
+  t.after(() => {
+    ctrl.client.close();
+    try {
+      process.kill(JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid, "SIGTERM");
+    } catch {}
+  });
+  await ctrl.call("config", {
+    allowAgentTools: true,
+    agents: [
+      {
+        id: "auto-acp",
+        name: "AutoACP",
+        driver: "acp",
+        binaryPath: acpBin,
+        available: true,
+        enabled: true,
+        supportedRuntimeModes: ["approval-required", "auto-accept-edits", "full-access"],
+      },
+    ],
+  });
+
+  const attached = await ctrl.call("attach", {
+    session: { cwd: workDir, agentId: "auto-acp", agentName: "AutoACP", driver: "acp", runtimeMode: "full-access", binaryPath: acpBin },
+  });
+  const sid = attached.session.id;
+  ctrl.events.length = 0;
+  ctrl.client.send({ type: "in", sessionId: sid, line: JSON.stringify({ id: "p1", type: "prompt", message: "watch deploys" }) });
+  await ctrl.waitUntil(() => ctrl.sessions.get(sid)?.status === "idle" && ctrl.events.some((e) => e.type === "out" && e.line?.includes("agent_settled")));
+
+  // The tool result the engine receives: a receipt to show, and never the signing key.
+  const mcpRaw = fs.readFileSync(receiptFile, "utf8");
+  const structured = JSON.parse(mcpRaw).result.structuredContent;
+  const realSecret = (await ctrl.call("list_triggers")).triggers.find((trigger) => trigger.id === structured.pipiAutomation.triggerId).source.secret;
+  assert.match(realSecret, /^whsec_/, "the app's own control channel still holds the whole key");
+  assert.ok(!mcpRaw.includes(realSecret), "the MCP result carries no signing key");
+  assert.ok(!mcpRaw.includes("curl "), "the MCP result carries no ready-made curl");
+  assert.equal(structured.webhook.authHeader, "Authorization: Bearer <secret>");
+  assert.equal(structured.pipiAutomation.action, "created");
+  assert.equal(structured.pipiAutomation.sourceType, "webhook");
+  assert.equal(structured.webhook.secret, undefined);
+
+  const records = ctrl.events
+    .filter((e) => e.type === "out" && e.sessionId === sid && typeof e.line === "string")
+    .map((e) => {
+      try {
+        return JSON.parse(e.line);
+      } catch {
+        return undefined;
+      }
+    })
+    .filter(Boolean);
+
+  assert.ok(!ctrl.events.some((e) => typeof e.line === "string" && e.line.includes(realSecret)), "no frame of the stream carries the key");
+  const receiptUpdate = records.find(
+    (r) => r.type === "message_update" && r.assistantMessageEvent?.type === "media_block" && r.assistantMessageEvent.block?.type === "automation_receipt",
+  );
+  assert.ok(receiptUpdate, "the live stream receives automation_receipt straight from the daemon side-channel");
+  const block = receiptUpdate.assistantMessageEvent.block;
+  assert.equal(block.triggerId, structured.pipiAutomation.triggerId);
+  assert.equal(block.name, "Deploy hook");
+  assert.equal(block.action, "created");
+  assert.match(block.eventId, /^aut_[0-9a-f]{10}$/);
+  assert.equal(block.pipiAutomation, undefined, "the marker itself is not part of the block");
+
+  const assistantEnd = records.find((r) => r.type === "message_end" && r.message?.role === "assistant" && r.message.content?.some((b) => b.type === "automation_receipt"));
+  assert.ok(assistantEnd, "the assistant message keeps the receipt block");
+  const sessionFile = ctrl.sessions.get(sid)?.file;
+  assert.ok(sessionFile && fs.existsSync(sessionFile), "external session file should be written");
+  const persisted = fs.readFileSync(sessionFile, "utf8");
+  assert.ok(persisted.includes('"type":"automation_receipt"'), "persisted JSONL retains the receipt across reloads");
+  assert.ok(!persisted.includes(realSecret), "the persisted conversation carries no signing key");
+});
+
 test("deep prewarm negotiates ACP standby with preferred model/effort, caches catalog on disk, and guards cloud ACPs", async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-deep-prewarm-"));
   const homeDir = path.join(tmp, "home");
@@ -4387,6 +4540,42 @@ test("daemon records liveReplay across the full turn even while attached and syn
   assert.equal(ctrl1.sessions.get(sid)?.activity, undefined);
 });
 
+test("daemon scopes attach replay frames by attachId while live output stays unscoped", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-attach-scope-"));
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const mockBin = writeMockAgent(tmp);
+  const ctrl = await openControl(homeDir, { HOME: tmp, PIPI_DAEMON_POOL: "0" });
+  t.after(() => {
+    ctrl.client.close();
+    try {
+      process.kill(JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid, "SIGTERM");
+    } catch {}
+  });
+  await configureMockAgents(ctrl, mockBin);
+
+  const first = await ctrl.call("attach", {
+    session: { cwd: workDir, agentId: "pi", agentName: "Pi", driver: "pi", runtimeMode: "full-access" },
+  });
+  const sid = first.session.id;
+  ctrl.client.send({ type: "in", sessionId: sid, line: JSON.stringify({ id: "scope-wedge", type: "prompt", message: "wedge:attach-scope" }) });
+  await ctrl.waitUntil(() => ctrl.events.some((e) => e.type === "out" && e.sessionId === sid && e.line?.includes('"message_end"')));
+
+  const liveFrames = ctrl.events.filter((e) => e.type === "out" && e.sessionId === sid);
+  assert.ok(liveFrames.length >= 4);
+  assert.ok(liveFrames.every((e) => e.attachId === undefined), "ordinary live fanout must remain unscoped");
+  ctrl.events.length = 0;
+
+  const second = await ctrl.call("attach", { session: { id: sid, cwd: workDir, agentId: "pi", driver: "pi" } });
+  await ctrl.waitUntil(() => ctrl.events.filter((e) => e.type === "out" && e.sessionId === sid).length >= 4);
+  const replayed = ctrl.events.filter((e) => e.type === "out" && e.sessionId === sid);
+  assert.equal(replayed.length, 4, "the wedged turn replays exactly its four already-emitted records");
+  assert.ok(replayed.every((e) => e.attachId === second.id), "every replay frame names the attach that asked for it");
+  const types = replayed.map((e) => JSON.parse(e.line).type);
+  assert.deepEqual(types, ["agent_start", "turn_start", "message_start", "message_end"]);
+});
+
 test("session_start worktree default degrades outside git while an explicit worktree request fails clearly", async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-worktree-default-"));
   const homeDir = path.join(tmp, "home");
@@ -4464,6 +4653,34 @@ test("triggers: MCP tools set them up, `pipi emit` wakes the target with a <pipi
   assert.equal(updatedAuto.trigger.enabled, false);
   assert.ok(Array.isArray((await tool("automations", { action: "events", trigger: auto.trigger.id, limit: 5 })).events));
   assert.equal((await tool("automations", { action: "delete", trigger: auto.trigger.id })).deleted, auto.trigger.id);
+
+  // Every create/update hands the model a receipt to show in the chat, and never a webhook's key:
+  // the person copies that from the app's own control channel (`triggersSnapshot`).
+  assert.match(auto.pipiAutomation.eventId, /^aut_[0-9a-f]{10}$/);
+  assert.equal(auto.pipiAutomation.action, "created");
+  assert.equal(auto.pipiAutomation.triggerId, auto.trigger.id);
+  assert.equal(updatedAuto.pipiAutomation.action, "updated");
+  assert.equal(updatedAuto.pipiAutomation.enabled, false);
+  const hooked = await tool("automations", { action: "create", name: "Hooked", source: { type: "webhook" }, prompt: "A hook arrived." });
+  assert.equal(hooked.pipiAutomation.sourceType, "webhook");
+  assert.equal(hooked.pipiAutomation.personaId, "default");
+  assert.match(hooked.webhook.url, new RegExp(`^http://127\\.0\\.0\\.1:\\d+/hooks/${hooked.trigger.id}$`));
+  assert.equal(hooked.webhook.authHeader, "Authorization: Bearer <secret>");
+  assert.equal(hooked.webhook.secretStoredInApp, true);
+  assert.equal(hooked.webhook.secret, undefined);
+  assert.equal(hooked.webhook.curl, undefined);
+  assert.match(hooked.webhook.note, /kept out of model context/);
+  const hookedSecret = (await ctrl.call("list_triggers")).triggers.find((trigger) => trigger.id === hooked.trigger.id).source.secret;
+  assert.match(hookedSecret, /^whsec_[A-Za-z0-9+/=]{43,}$/, "the full-control snapshot still carries the key for the app to show");
+  assert.ok(!JSON.stringify(hooked).includes(hookedSecret), "the signing key never comes back to the model");
+  const quietEdit = await tool("automations", { action: "update", trigger: hooked.trigger.id, enabled: false });
+  assert.equal(quietEdit.webhook, undefined, "an ordinary edit does not restate the address");
+  const rotated = await tool("automations", { action: "update", trigger: hooked.trigger.id, source: { type: "webhook", rotateSecret: true } });
+  assert.ok(rotated.webhook?.url);
+  const rotatedSecret = (await ctrl.call("list_triggers")).triggers.find((trigger) => trigger.id === hooked.trigger.id).source.secret;
+  assert.notEqual(rotatedSecret, hookedSecret, "a rotation really mints a new key");
+  assert.ok(!JSON.stringify(rotated).includes(rotatedSecret), "a rotation does not leak the new key either");
+  assert.equal((await tool("automations", { action: "delete", trigger: hooked.trigger.id })).deleted, hooked.trigger.id);
 
   // The scheduled-wake fields are not lost in consolidation: creation carries everyMinutes
   // and skipIfBusy through the daemon, and update resetState really clears the persisted
@@ -4707,4 +4924,298 @@ test("an enabled trigger keeps the daemon up with no window, survives a restart,
   // Paused from the CLI — never a window — the daemon has nothing left to wait for.
   await execFileAsync(process.execPath, [CLI_SCRIPT, "--home", homeDir, "triggers", "pause-all"], { env: { ...process.env, ...env, PIPI_SESSION_ID: "" } });
   assert.equal(await gone(pid), true, "the daemon exits once nothing is watching");
+});
+
+test("get_entries tail follows the active leafId branch and only marks truncation it made", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-pi-tail-"));
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  // A Pi `/tree` switch leaves older branches after the active leaf in the file.
+  const entries = [
+    { type: "model_change", id: "m1", parentId: null, provider: "acme", modelId: "m-1" },
+    { type: "thinking_level_change", id: "t1", parentId: "m1", thinkingLevel: "high" },
+    { type: "message", id: "u1", parentId: "t1", message: { role: "user", content: [{ type: "text", text: "root" }], timestamp: 1 } },
+    { type: "message", id: "a1", parentId: "u1", message: { role: "assistant", content: [{ type: "text", text: "root answer" }], timestamp: 2 } },
+    // Active branch chosen by leafId.
+    { type: "message", id: "cu3", parentId: "a1", message: { role: "user", content: [{ type: "text", text: "active branch" }], timestamp: 3 } },
+    { type: "message", id: "ca3", parentId: "cu3", message: { role: "assistant", content: [{ type: "text", text: "active answer" }], timestamp: 4 } },
+    // A stale branch left after it in the file.
+    { type: "message", id: "bu2", parentId: "a1", message: { role: "user", content: [{ type: "text", text: "stale branch" }], timestamp: 5 } },
+    { type: "message", id: "ba2", parentId: "bu2", message: { role: "assistant", content: [{ type: "text", text: "stale answer" }], timestamp: 6 } },
+  ];
+  const mockBin = writeMockAgent(tmp, { entries, leafId: "ca3" });
+  const ctrl = await openControl(homeDir, { HOME: tmp, PIPI_DAEMON_POOL: "0" });
+  t.after(() => {
+    ctrl.client.close();
+    try {
+      const inst = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8"));
+      process.kill(inst.pid, "SIGTERM");
+    } catch {}
+  });
+  await configureMockAgents(ctrl, mockBin);
+  const attached = await ctrl.call("attach", {
+    session: { cwd: workDir, agentId: "pi", agentName: "Pi", driver: "pi", runtimeMode: "full-access" },
+  });
+  const sid = attached.session.id;
+  const ask = async (id, tailMessages) => {
+    ctrl.events.length = 0;
+    ctrl.client.send({ type: "in", sessionId: sid, line: JSON.stringify({ id, type: "get_entries", tailMessages }) });
+    const out = await ctrl.waitUntil(() => ctrl.events.find((e) => e.type === "out" && e.sessionId === sid && e.line?.includes(`"id":"${id}"`)));
+    return JSON.parse(out.line);
+  };
+
+  // Metadata entries inflate the file past the limit while the active branch's
+  // messages fit: never offer to load history that is already all there.
+  const whole = await ask("ge-whole", 4);
+  assert.equal(whole.data.truncatedHead, undefined);
+  assert.deepEqual(whole.data.entries.map((entry) => entry.id), ["m1", "t1", "u1", "a1", "cu3", "ca3"]);
+
+  const cut = await ask("ge-cut", 2);
+  assert.equal(cut.data.truncatedHead, true);
+  assert.deepEqual(cut.data.entries.map((entry) => entry.id), ["cu3", "ca3"], "the stale branch after the leaf is not shown");
+  assert.equal(cut.data.entries[0].parentId, null, "the kept window is rooted at its first turn");
+});
+
+test("get_messages tailMessages keeps an oversized turn whole instead of cutting it in half", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-tail-turn-"));
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const mockBin = writeMockAgent(tmp);
+  const ctrl = await openControl(homeDir, { HOME: tmp, PIPI_DAEMON_POOL: "0" });
+  t.after(() => {
+    ctrl.client.close();
+    try {
+      const inst = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8"));
+      process.kill(inst.pid, "SIGTERM");
+    } catch {}
+  });
+  await configureMockAgents(ctrl, mockBin);
+
+  // One short turn, then a turn of 64 messages: an external bridge
+  // (`tailMessagesAtTurnBoundary`) hands back more messages than asked for
+  // rather than cutting that turn, and the daemon must answer the same way.
+  const messages = [
+    { role: "user", content: [{ type: "text", text: "earlier prompt" }], timestamp: 1 },
+    { role: "assistant", content: [{ type: "text", text: "earlier answer" }], stopReason: "stop", timestamp: 2 },
+    { role: "user", content: [{ type: "text", text: "a very long tool turn" }], timestamp: 3 },
+  ];
+  for (let at = 0; at < 62; at++) {
+    messages.push(
+      at % 2 === 0
+        ? { role: "assistant", content: [{ type: "toolCall", id: `call-${at}`, name: "read", arguments: { path: `f${at}.ts` } }], stopReason: "toolUse", timestamp: 10 + at }
+        : { role: "toolResult", toolCallId: `call-${at - 1}`, toolName: "read", content: [{ type: "text", text: "ok" }], isError: false, timestamp: 10 + at },
+    );
+  }
+  messages.push({ role: "assistant", content: [{ type: "text", text: "the turn's answer" }], stopReason: "stop", timestamp: 100 });
+  const file = path.join(workDir, "long-turn.jsonl");
+  fs.writeFileSync(file, `${messages.map((message) => JSON.stringify({ type: "message", message })).join("\n")}\n`);
+
+  const attached = await ctrl.call("attach", {
+    session: { cwd: workDir, agentId: "pi", agentName: "Pi", driver: "pi", runtimeMode: "full-access", file },
+  });
+  const sid = attached.session.id;
+  ctrl.events.length = 0;
+  ctrl.client.send({ type: "in", sessionId: sid, line: JSON.stringify({ id: "gm-tail", type: "get_messages", tailMessages: 60 }) });
+  const out = await ctrl.waitUntil(() => ctrl.events.find((e) => e.type === "out" && e.sessionId === sid && e.line?.includes('"id":"gm-tail"')));
+  const record = JSON.parse(out.line);
+  const tail = record.data.messages;
+  assert.equal(record.data.truncatedHead, true, "older history is above the window");
+  assert.notEqual(messages[messages.length - 60].role, "user", "the count alone would have started mid-turn");
+  assert.equal(tail.length, 64, "the whole oversized turn is kept, not cut to the count");
+  assert.equal(tail[0].role, "user", "the window opens on the prompt that starts the turn");
+  assert.equal(tail[0].content[0].text, "a very long tool turn");
+  assert.deepEqual(tail.map((message) => message.role), messages.slice(2).map((message) => message.role));
+});
+
+test("get_entries tail says nothing is missing when one turn fills the window", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-tail-single-"));
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  // A single turn of five messages: walking back from the count reaches the
+  // file's top, so the whole branch is kept and nothing was left out.
+  const entries = [
+    { type: "message", id: "u1", parentId: null, message: { role: "user", content: [{ type: "text", text: "only turn" }], timestamp: 1 } },
+    { type: "message", id: "a1", parentId: "u1", message: { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "read", arguments: { path: "a" } }], timestamp: 2 } },
+    { type: "message", id: "r1", parentId: "a1", message: { role: "toolResult", toolCallId: "c1", toolName: "read", content: [{ type: "text", text: "ok" }], timestamp: 3 } },
+    { type: "message", id: "a2", parentId: "r1", message: { role: "assistant", content: [{ type: "toolCall", id: "c2", name: "read", arguments: { path: "b" } }], timestamp: 4 } },
+    { type: "message", id: "a3", parentId: "a2", message: { role: "assistant", content: [{ type: "text", text: "done" }], stopReason: "stop", timestamp: 5 } },
+  ];
+  const mockBin = writeMockAgent(tmp, { entries, leafId: "a3" });
+  const ctrl = await openControl(homeDir, { HOME: tmp, PIPI_DAEMON_POOL: "0" });
+  t.after(() => {
+    ctrl.client.close();
+    try {
+      const inst = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8"));
+      process.kill(inst.pid, "SIGTERM");
+    } catch {}
+  });
+  await configureMockAgents(ctrl, mockBin);
+  const attached = await ctrl.call("attach", {
+    session: { cwd: workDir, agentId: "pi", agentName: "Pi", driver: "pi", runtimeMode: "full-access" },
+  });
+  const sid = attached.session.id;
+  ctrl.events.length = 0;
+  ctrl.client.send({ type: "in", sessionId: sid, line: JSON.stringify({ id: "ge-single", type: "get_entries", tailMessages: 2 }) });
+  const out = await ctrl.waitUntil(() => ctrl.events.find((e) => e.type === "out" && e.sessionId === sid && e.line?.includes('"id":"ge-single"')));
+  const record = JSON.parse(out.line);
+  assert.deepEqual(record.data.entries.map((entry) => entry.id), ["u1", "a1", "r1", "a2", "a3"]);
+  assert.equal(record.data.truncatedHead, undefined, "nothing was left out, so nothing is offered to load");
+});
+
+test("read_file_tail reads an older window ending at endOffsetBytes", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-tail-window-"));
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const ctrl = await openControl(homeDir, { HOME: tmp, PIPI_DAEMON_POOL: "0" });
+  t.after(() => {
+    ctrl.client.close();
+    try {
+      const inst = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8"));
+      process.kill(inst.pid, "SIGTERM");
+    } catch {}
+  });
+
+  const file = path.join(workDir, "long.jsonl");
+  const lines = [JSON.stringify({ type: "session", version: 3, id: "long", timestamp: "2026-01-01T00:00:00.000Z", cwd: workDir })];
+  for (let at = 0; at < 200; at++) {
+    lines.push(
+      JSON.stringify({
+        type: "message",
+        id: String(at),
+        parentId: at ? String(at - 1) : null,
+        message: { role: "user", content: [{ type: "text", text: `line-${at}-${"x".repeat(200)}` }], timestamp: at },
+      }),
+    );
+  }
+  fs.writeFileSync(file, `${lines.join("\n")}\n`);
+  const size = fs.statSync(file).size;
+  const middle = Math.floor(size / 2);
+  const window = await ctrl.call("read_file_tail", { path: file, maxBytes: 4096, endOffsetBytes: middle });
+  assert.equal(window.totalBytes, size);
+  assert.equal(window.endOffsetBytes, middle);
+  assert.equal(window.headLine, JSON.stringify({ type: "session", version: 3, id: "long", timestamp: "2026-01-01T00:00:00.000Z", cwd: workDir }));
+  const end = window.tailOffsetBytes + Buffer.byteLength(window.tailText, "utf8");
+  assert.ok(end <= middle, "the returned window never passes its requested end");
+  assert.ok(window.tailOffsetBytes > 0, "an older window starts after the file header");
+  assert.ok(!window.tailText.includes("line-199-"), "the file's tail is not re-read");
+
+  // No `endOffsetBytes`: the same read still answers the newest window.
+  const tail = await ctrl.call("read_file_tail", { path: file, maxBytes: 4096 });
+  assert.equal(tail.endOffsetBytes, size);
+  assert.ok(tail.tailOffsetBytes > middle);
+});
+
+test("a waiting question reaches the attached client live, and every attach after it until it is answered", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-dialog-"));
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const mockBin = writeMockAgent(tmp);
+
+  const ctrl = await openControl(homeDir, { HOME: tmp });
+  t.after(async () => {
+    ctrl.client.close();
+    try {
+      const inst = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8"));
+      process.kill(inst.pid, "SIGTERM");
+    } catch {}
+  });
+  await configureMockAgents(ctrl, mockBin);
+
+  const attached = await ctrl.call("attach", {
+    session: { cwd: workDir, agentId: "pi", agentName: "Pi", driver: "pi", runtimeMode: "full-access" },
+  });
+  const sid = attached.session.id;
+
+  /** Joins `sid` under a known request id, so the frames scoped to this attach can be read. */
+  const attachWith = async (id) => {
+    ctrl.events.length = 0;
+    ctrl.client.send({ id, type: "attach", session: { id: sid, cwd: workDir, agentId: "pi", driver: "pi" } });
+    const reply = await ctrl.waitUntil(() => ctrl.events.find((e) => e.id === id && e.type === "attached"));
+    return { reply, frames: () => ctrl.events.slice() };
+  };
+  const replayOf = (frames, attachId) =>
+    frames.find((e) => e.type === "out" && e.sessionId === sid && e.attachId === attachId && e.line?.includes('"extension_ui_request"'));
+
+  // The client already looking at the session hears the question as it is asked.
+  ctrl.client.send({ type: "in", sessionId: sid, line: JSON.stringify({ id: "p1", type: "prompt", message: "block:approve me" }) });
+  const live = await ctrl.waitUntil(() =>
+    ctrl.events.find((e) => e.type === "out" && e.sessionId === sid && e.attachId === undefined && e.line?.includes('"extension_ui_request"')),
+  );
+  const asked = JSON.parse(live.line.trim());
+  assert.equal(asked.method, "confirm");
+  assert.equal(ctrl.sessions.get(sid)?.status, "blocked");
+  await ctrl.call("detach", { sessionId: sid });
+
+  // Detached and reattached, the daemon hands the same question to the attach that joins it.
+  const first = await attachWith("a1");
+  assert.deepEqual(JSON.parse(replayOf(first.frames(), "a1").line.trim()), asked, "the attach is handed the question still waiting");
+  await ctrl.call("detach", { sessionId: sid });
+
+  // And again on the next one: only an answer retires it.
+  const second = await attachWith("a2");
+  assert.deepEqual(JSON.parse(replayOf(second.frames(), "a2").line.trim()), asked, "a second attach is handed it again");
+  ctrl.client.send({ type: "in", sessionId: sid, line: JSON.stringify({ type: "extension_ui_response", id: asked.id, confirmed: true }) });
+  await ctrl.waitUntil(() => ctrl.sessions.get(sid)?.status === "idle");
+  await ctrl.call("detach", { sessionId: sid });
+
+  const third = await attachWith("a3");
+  assert.equal(third.reply.type, "attached");
+  assert.equal(replayOf(third.frames(), "a3"), undefined, "an answered question is never replayed");
+  assert.equal(
+    third.frames().some((e) => e.type === "out" && e.line?.includes('"extension_ui_request"') && e.line.includes(asked.id)),
+    false,
+  );
+});
+
+test("Pi persona get_entries overlays message_edit versions and scrubs silent edit replies", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-pi-entries-edit-"));
+  const homeDir = path.join(tmp, "home");
+  const env = { HOME: tmp, PI_CODING_AGENT_DIR: path.join(tmp, "agent") };
+  const mock = writeMockAgent(tmp, { dynamicEntries: true });
+  const ctrl = await openControl(homeDir, env);
+  t.after(() => {
+    ctrl.client.close();
+    try { process.kill(JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid, "SIGTERM"); } catch {}
+  });
+  await configureMockAgents(ctrl, mock);
+
+  const started = await ctrl.call("start_session", { input: { persona: true, agentId: "pi", runtimeMode: "full-access" } });
+  const sid = started.session.id;
+  await ctrl.call("attach", { session: { id: sid } });
+
+  const records = () => ctrl.events.filter((e) => e.type === "out" && e.sessionId === sid).map((e) => JSON.parse(e.line));
+  const run = async (message, id) => {
+    ctrl.events.length = 0;
+    ctrl.client.send({ type: "in", sessionId: sid, line: JSON.stringify({ id, type: "prompt", message }) });
+    await ctrl.waitUntil(() => records().some((r) => r.type === "agent_settled"));
+  };
+
+  await run("Initial question", "u1");
+  await ctrl.waitUntil(() => ctrl.sessions.get(sid)?.file);
+  ctrl.events.length = 0;
+  await ctrl.call("send", {
+    sessionId: sid,
+    message: '<pipi-message from="s_child" title="Worker" agent="Pi" status="idle">edit-silent:Edited via Pi MCP</pipi-message>',
+  });
+  await ctrl.waitUntil(() => records().some((r) => r.type === "agent_settled"));
+  assert.ok(records().some((r) => r.type === "message_edit"), "background edit-silent turn should emit message_edit");
+
+  ctrl.events.length = 0;
+  ctrl.client.send({ type: "in", sessionId: sid, line: JSON.stringify({ id: "ge", type: "get_entries" }) });
+  await ctrl.waitUntil(() => records().some((r) => r.id === "ge"));
+  const resp = records().find((r) => r.id === "ge");
+  const editedEntry = resp.data.entries.find((e) => e.message?.versions);
+  assert.ok(editedEntry, "get_entries should include overlaid versions on Pi persona");
+  assert.equal(editedEntry.message.versions.length, 2);
+  assert.ok(editedEntry.message.versions[0].content.startsWith("echo:") && editedEntry.message.versions[0].content.includes("Initial question"));
+  assert.equal(editedEntry.message.versions[1].content, "Edited via Pi MCP");
+  assert.equal(editedEntry.message.content.find((b) => b.type === "text")?.text, "Edited via Pi MCP");
+  const trailingSilent = resp.data.entries.at(-1)?.message;
+  assert.equal(trailingSilent?.silentEdit, true);
+  assert.equal(trailingSilent?.content.find((b) => b.type === "text")?.text, "");
 });

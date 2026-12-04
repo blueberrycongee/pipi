@@ -4,8 +4,8 @@ import { type Exit, PiClient, type Transport } from "./client";
 import { DaemonClient } from "./daemon";
 import { createLineSplitter } from "./jsonl";
 import { sessionTitle } from "./sessions";
-import { firstVisualRowDiff, type Row, sameVisualRows, stripRunawayProtocolShell, stripSilentProtocol, Transcript, toolSummary, visibleEditVersions, withoutPreamble, withoutImageNotes, pipiEvents, pippiDeliveries } from "./transcript";
-import { type ActivityRow, buildDisplayRows, classifyTool, describeActivity, describeToolCall, describeToolsSummary, DisplayProjector, displayRowIds, elapsedSeconds, extractDiffStats, spokenDuration, stableDisplayRows, type TurnHeaderRow } from "./turns";
+import { firstVisualRowDiff, type Row, rowsMutationHint, sameVisualRows, stripRunawayProtocolShell, stripSilentProtocol, Transcript, toolSummary, visibleEditVersions, withoutPreamble, withoutImageNotes, pipiEvents, pippiDeliveries } from "./transcript";
+import { type ActivityRow, buildDisplayRows, classifyTool, describeActivity, describeToolCall, describeToolsSummary, DisplayProjector, displayRowIds, displayRowsChangeIndex, elapsedSeconds, extractDiffStats, spokenDuration, stableDisplayRows, type TurnHeaderRow } from "./turns";
 
 
 test("session titles unwrap delegated-task envelopes into readable words", () => {
@@ -1340,6 +1340,71 @@ test("user messages carry real image blocks across staging, live echo, history r
   expect(loaded.rows()[0]).toBe(stagedRow);
 });
 
+test("a user image history hands over as a cache file still draws its picture, not a `1 image` pill", () => {
+  // What an external bridge's history carries once its memory trim has let the
+  // base64 go: the same picture, named by the media-cache file it lives in.
+  const cachePath = "/Users/me/.pipi/media-cache/9f2a1b.png";
+  const trimmed = new Transcript();
+  trimmed.load([
+    { role: "user", content: [{ type: "text", text: "Check this screenshot" }, { type: "image", mimeType: "image/png", cachePath }], timestamp: 1 },
+    { role: "user", content: [{ type: "image", mimeType: "image/png", cachePath }], timestamp: 2 },
+  ]);
+  // A block with a path is an image the row draws; only a block nothing can
+  // resolve leaves `imageBlocks` empty, which `UserImages` paints as the pill.
+  expect(trimmed.rows()).toMatchObject([
+    { kind: "user", text: "Check this screenshot", images: 1, imageBlocks: [{ type: "image", cachePath }] },
+    { kind: "user", text: "", images: 1, imageBlocks: [{ type: "image", cachePath }] },
+  ]);
+
+  // The row already on screen is confirmed by that history rather than replaced:
+  // its thumbnail stays the same row, so nothing about it changes on landing.
+  const live = new Transcript();
+  const staged = live.stageUser("Check this screenshot", [{ type: "image" as const, data: "iVBORw0KGgo=", mimeType: "image/png" }]);
+  expect(staged).toBeDefined();
+  expect(sameVisualRows(trimmed.rows().slice(0, 1), live.rows())).toBe(true);
+  const landed = new Transcript();
+  landed.load([{ role: "user", content: [{ type: "text", text: "Check this screenshot" }, { type: "image", mimeType: "image/png", cachePath }], timestamp: 1 }]);
+  landed.adopt(live.rows());
+  expect(landed.rows()[0]).toBe(live.rows()[0]);
+});
+
+test("published transcript rows share stable prefixes without mutating prior frames", () => {
+  const t = new Transcript();
+  const update = (assistantMessageEvent: object) => t.apply({ type: "message_update", assistantMessageEvent } as never);
+  t.apply({ type: "message_start", message: { role: "user", content: "go", timestamp: 1 } });
+  t.apply({ type: "message_end", message: { role: "user", content: "go", timestamp: 1 } });
+  t.apply({ type: "message_start", message: { role: "assistant", content: [], stopReason: "pending", timestamp: 2 } as never });
+  update({ type: "text_start", contentIndex: 0 });
+  update({ type: "text_delta", contentIndex: 0, delta: "one" });
+
+  const before = t.snapshotRows();
+  const beforeLength = before.length;
+  const first = before[0];
+  const beforeTail = before.at(-1) as Extract<Row, { kind: "text" }>;
+  expect(Array.isArray(before)).toBe(true);
+  expect(beforeTail.text).toBe("one");
+
+  update({ type: "text_delta", contentIndex: 0, delta: " two" });
+  const after = t.snapshotRows();
+  expect(Array.isArray(after)).toBe(true);
+  expect(after[0]).toBe(first);
+  expect((after.at(-1) as Extract<Row, { kind: "text" }>).text).toBe("one two");
+
+  // The frame already handed to a surface keeps its length, object references
+  // and text: sharing is through an append-only prototype prefix, never mutation.
+  expect(before.length).toBe(beforeLength);
+  expect(before[0]).toBe(first);
+  expect(before.at(-1)).toBe(beforeTail);
+  expect((before.at(-1) as Extract<Row, { kind: "text" }>).text).toBe("one");
+
+  // An unchanged republish is identity-stable: the immutable snapshot can be
+  // reused wholesale, while the projector's version check distinguishes it
+  // from the dirty frame it originally described.
+  const clean = t.rows();
+  expect(clean).toBe(after);
+  expect(clean[0]).toBe(first);
+});
+
 test("titles a tool call from partial argument JSON", () => {
   const t = new Transcript();
   t.apply({ type: "message_start", message: { role: "assistant", content: [] } as never });
@@ -1671,6 +1736,82 @@ test("DaemonClient.attach delivers queue_update and blocked dialogs arriving in 
   client.close();
 });
 
+test("DaemonClient routes attach-scoped replay only to the attaching stream while live output broadcasts", async () => {
+  const written: string[] = [];
+  let pushStdout: (chunk: string) => void = () => undefined;
+  const link: Transport = {
+    write: (text) => void written.push(text),
+    onStdout: (handler) => void (pushStdout = handler),
+    onStderr: () => undefined,
+    onExit: () => undefined,
+    end: () => undefined,
+    kill: () => undefined,
+  };
+
+  const connectPromise = DaemonClient.connect(link, { onSession: () => undefined });
+  pushStdout(`${JSON.stringify({ type: "hello", pid: 42, sessions: [] })}\n`);
+  const daemon = await connectPromise;
+  const session = {
+    id: "s1",
+    title: "Split run",
+    cwd: "/repo",
+    agentId: "pi",
+    agentName: "Pi",
+    driver: "pi",
+    runtimeMode: "full-access" as const,
+    status: "working" as const,
+    unread: false,
+    loaded: true,
+    depth: 0,
+    createdAt: 1,
+    lastActive: 2,
+  };
+  const attachFirst = daemon.attach({ id: "s1", cwd: "/repo", agentId: "pi" });
+  const firstReq = JSON.parse(written.at(-1)!);
+  pushStdout(`${JSON.stringify({ id: firstReq.id, type: "attached", session })}\n`);
+  const first = await attachFirst;
+  const firstEvents: Array<Record<string, unknown>> = [];
+  const firstClient = new PiClient(first.transport, {
+    onEvent: (event) => firstEvents.push(event as unknown as Record<string, unknown>),
+    onUiRequest: () => undefined,
+    onExit: () => undefined,
+  });
+  await new Promise<void>((resolve) => queueMicrotask(resolve));
+
+  const attachSecond = daemon.attach({ id: "s1", cwd: "/repo", agentId: "pi" });
+  const secondReq = JSON.parse(written.at(-1)!);
+  const user = { role: "user", content: [{ type: "text", text: "think" }], timestamp: 100 };
+  pushStdout(
+    [
+      JSON.stringify({ id: secondReq.id, type: "attached", session }),
+      JSON.stringify({ type: "out", sessionId: "s1", attachId: secondReq.id, line: JSON.stringify({ type: "agent_start" }) }),
+      JSON.stringify({ type: "out", sessionId: "s1", attachId: secondReq.id, line: JSON.stringify({ type: "message_start", message: user }) }),
+      JSON.stringify({ type: "out", sessionId: "s1", attachId: secondReq.id, line: JSON.stringify({ type: "message_end", message: user }) }),
+      "",
+    ].join("\n"),
+  );
+  const second = await attachSecond;
+  const secondEvents: Array<Record<string, unknown>> = [];
+  const secondClient = new PiClient(second.transport, {
+    onEvent: (event) => secondEvents.push(event as unknown as Record<string, unknown>),
+    onUiRequest: () => undefined,
+    onExit: () => undefined,
+  });
+  await new Promise<void>((resolve) => queueMicrotask(resolve));
+
+  expect(firstEvents).toEqual([]);
+  expect(secondEvents.map((event) => event.type)).toEqual(["agent_start", "message_start", "message_end"]);
+
+  const update = { type: "message_update", assistantMessageEvent: { type: "text_start", contentIndex: 0 } };
+  pushStdout(`${JSON.stringify({ type: "out", sessionId: "s1", line: JSON.stringify(update) })}\n`);
+  await new Promise<void>((resolve) => queueMicrotask(resolve));
+  expect(firstEvents.map((event) => event.type)).toEqual(["message_update"]);
+  expect(secondEvents.map((event) => event.type)).toEqual(["agent_start", "message_start", "message_end", "message_update"]);
+
+  firstClient.close();
+  secondClient.close();
+});
+
 test("DaemonClient.startSession resolves on the session-shaped response, which stays a push too", async () => {
   const written: string[] = [];
   let pushStdout: (chunk: string) => void = () => undefined;
@@ -1896,6 +2037,33 @@ test("a promoted bubble the replacement already echoes is not carried twice", ()
   next.load([{ role: "user", content: "say hi", timestamp: 20 } as never]);
   t.carryStagedTo(next);
   expect(next.rows().filter((r) => r.kind === "user")).toHaveLength(1);
+});
+
+test("a reloaded trailing user message absorbs its exact replay echo but never a same-text resend", () => {
+  const t = new Transcript();
+  t.load([{ role: "user", content: [{ type: "text", text: "ok" }], timestamp: 100 } as never], true);
+
+  // The external bridge puts this user message in `get_messages` before its
+  // echo finishes replaying. Replayed once, twice, or with an equivalent
+  // content shape, it is still the one wire message already on screen.
+  for (const content of [[{ type: "text", text: "ok" }], "ok", [{ type: "text", text: "ok" }]]) {
+    t.apply({ type: "message_start", message: { role: "user", content, timestamp: 100 } as never });
+  }
+  expect(t.rows().filter((row) => row.kind === "user")).toHaveLength(1);
+
+  // A person really sending the same words again is a different wire message:
+  // its different timestamp must never be mistaken for the replayed echo.
+  t.apply({ type: "message_start", message: { role: "user", content: "ok", timestamp: 101 } as never });
+  expect(t.rows().filter((row) => row.kind === "user")).toHaveLength(2);
+
+  // Even a pathological same-millisecond resend survives when the person's own
+  // send staged a fresh optimistic bubble: that waiting row proves the exact
+  // echo is a new send rather than replay of the snapshot's copy.
+  const resent = new Transcript();
+  resent.load([{ role: "user", content: "ok", timestamp: 100 } as never], true);
+  resent.stageUser("ok", 0);
+  resent.apply({ type: "message_start", message: { role: "user", content: "ok", timestamp: 100 } as never });
+  expect(resent.rows().filter((row) => row.kind === "user")).toHaveLength(2);
 });
 
 test("a queued staged bubble reconciles with the agent's queue: delivered echoes keep it, recalls withdraw it", () => {
@@ -2863,6 +3031,98 @@ test("persona live and reloaded timelines order cards and media identically", ()
   expect(personaVisibleShape(mediaReloaded)).toEqual(personaVisibleShape(mediaLive));
 });
 
+test("an automation receipt surfaces through a folded coding turn and between Pip's own bubbles", () => {
+  const receipt = {
+    type: "automation_receipt",
+    eventId: "aut_deadbeef00",
+    action: "created",
+    triggerId: "trg_hooks",
+    name: "Deploy watch",
+    sourceType: "webhook",
+    enabled: true,
+    personaId: "default",
+    createdAt: 1_700_000_000_000,
+  };
+  const { type: _receiptType, ...receiptFields } = receipt;
+  const payload = { pipiAutomation: true, ...receiptFields };
+  const args = { action: "create", name: "Deploy watch", source: { type: "webhook" } };
+  const assistantContent = [
+    { type: "text", text: "B1" },
+    { type: "toolCall", id: "auto1", name: "automations", arguments: args },
+    receipt,
+    { type: "text", text: "B2" },
+  ];
+
+  const t = new Transcript();
+  beginPersonaAssistantTurn(t);
+  personaAssistantUpdate(t, { type: "text_start", contentIndex: 0 });
+  personaAssistantUpdate(t, { type: "text_end", contentIndex: 0, content: "B1" });
+  personaAssistantUpdate(t, { type: "toolcall_start", contentIndex: 1, id: "auto1", toolName: "automations" });
+  personaAssistantUpdate(t, { type: "toolcall_end", contentIndex: 1, toolCall: { type: "toolCall", id: "auto1", name: "automations", arguments: args } });
+  personaAssistantUpdate(t, { type: "media_block", contentIndex: 2, block: receipt });
+  finishPersonaToolEcho(t, "auto1", "automations", { trigger: { id: "trg_hooks", name: "Deploy watch", source: { type: "webhook" } }, pipiAutomation: payload });
+  personaAssistantUpdate(t, { type: "text_start", contentIndex: 3 });
+  personaAssistantUpdate(t, { type: "text_end", contentIndex: 3, content: "B2" });
+  t.apply({ type: "message_end", message: { role: "assistant", content: assistantContent, stopReason: "stop", timestamp: 4 } as never });
+
+  const shape = (persona: boolean, folds: Parameters<typeof buildDisplayRows>[2] = {}) =>
+    buildDisplayRows(t.rows(), false, folds, undefined, { persona, lang: "en" })
+      .filter((row) => row.kind === "text" || row.kind === "automation-receipt")
+      .map((row) => (row.kind === "text" ? `text:${row.text}` : row.kind));
+
+  // Pip's SMS stream: the chip sits between the bubbles, takes no avatar gutter and no tail.
+  expect(shape(true)).toEqual(["text:B1", "automation-receipt", "text:B2"]);
+  const personaRows = buildDisplayRows(t.rows(), false, {}, undefined, { persona: true, lang: "en" });
+  const pipChip = personaRows.find((row) => row.kind === "automation-receipt");
+  expect(pipChip?.kind === "automation-receipt" && pipChip.pip).toBeUndefined();
+  const tailed = personaRows.filter((row) => ("pip" in row ? row.pip?.tail : false));
+  expect(tailed).toHaveLength(1);
+  expect(tailed[0].kind === "text" && tailed[0].text).toBe("B2");
+
+  // A coding turn that is over is folded, and the chip is still there — exactly once, heading the answer.
+  const folded = buildDisplayRows(t.rows(), false, {}, undefined, { persona: false, lang: "en" });
+  expect(folded.filter((row) => row.kind === "automation-receipt")).toHaveLength(1);
+  expect(shape(false)).toEqual(["automation-receipt", "text:B2"]);
+  expect(shape(false, { chosen: () => true })).toEqual(["text:B1", "automation-receipt", "text:B2"]);
+});
+
+test("a reloaded conversation keeps one automation chip from the block and the tool echo together", () => {
+  const receipt = {
+    type: "automation_receipt",
+    eventId: "aut_00ff00ff00",
+    action: "updated",
+    triggerId: "trg_hooks",
+    name: "Deploy watch",
+    sourceType: "webhook",
+    enabled: false,
+    createdAt: 1_700_000_100_000,
+  };
+  const { type: _t, ...fields } = receipt;
+  const details = { trigger: { id: "trg_hooks", name: "Deploy watch", source: { type: "webhook" } }, pipiAutomation: { pipiAutomation: true, ...fields } };
+  const t = new Transcript();
+  t.load(
+    [
+      { role: "user", content: "pause it", timestamp: 1 } as never,
+      {
+        role: "toolResult",
+        toolCallId: "auto2",
+        toolName: "mcp__pipi__automations",
+        content: [{ type: "text", text: JSON.stringify(details) }],
+        details,
+        isError: false,
+        timestamp: 2,
+      } as never,
+      { role: "assistant", content: [{ type: "toolCall", id: "auto2", name: "mcp__pipi__automations", arguments: { action: "update", trigger: "trg_hooks", enabled: false } }, receipt, { type: "text", text: "Paused." }], stopReason: "stop", timestamp: 3 } as never,
+    ],
+    false,
+  );
+  for (const persona of [false, true]) {
+    const chips = buildDisplayRows(t.rows(), false, {}, undefined, { persona, lang: "en" }).filter((row) => row.kind === "automation-receipt");
+    expect(chips).toHaveLength(1);
+    expect(chips[0].kind === "automation-receipt" && chips[0].receipt).toMatchObject({ eventId: receipt.eventId, action: "updated", triggerId: "trg_hooks", enabled: false });
+  }
+});
+
 test("message_edit preserves the answer row and all versions, with no streamed confirmation bubble", () => {
   const t = new Transcript();
   t.load([{ role: "user", content: "hi", timestamp: 1 }, { role: "assistant", content: [{ type: "text", text: "original" }], timestamp: 2, editKey: "answer", stopReason: "stop" } as never]);
@@ -2927,6 +3187,75 @@ test("a runaway prompt shell after <no-reply/> never becomes an edit confirmatio
   const rows = t.rows().filter((row) => row.kind === "text");
   expect(rows).toHaveLength(1);
   expect(rows[0]).toMatchObject({ text: "latest" });
+});
+
+test("message_edit tool execution lights its target row, then the edit clears the transient marker", () => {
+  const t = new Transcript();
+  t.load([
+    { role: "user", content: "hi", timestamp: 1 } as never,
+    { role: "assistant", content: [{ type: "text", text: "original" }], timestamp: 2, editKey: "answer", stopReason: "stop" } as never,
+  ]);
+  const id = t.rows().find((row) => row.kind === "text")!.id;
+
+  t.apply({ type: "tool_execution_start", toolCallId: "edit-call", toolName: "mcp__pipi__message_edit", args: { content: "latest" } });
+  const marked = t.rows().find((row) => row.id === id);
+  expect(marked).toMatchObject({ kind: "text", text: "original", editing: true });
+
+  const versions = [{ content: "original", at: 2 }, { content: "latest", at: 5 }];
+  t.apply({ type: "message_edit", key: "answer", versions });
+  const updated = t.rows().find((row) => row.id === id);
+  expect(updated).toMatchObject({ kind: "text", text: "latest", versions });
+  expect(updated?.kind === "text" ? updated.editing : true).toBeUndefined();
+});
+
+test("a rejected or interrupted message_edit always clears the in-place editing marker", () => {
+  const seed = () => {
+    const t = new Transcript();
+    t.load([
+      { role: "user", content: "hi", timestamp: 1 } as never,
+      { role: "assistant", content: [{ type: "text", text: "original" }], timestamp: 2, editKey: "answer", stopReason: "stop" } as never,
+    ]);
+    t.apply({ type: "tool_execution_start", toolCallId: "edit-call", toolName: "message_edit", args: { content: "latest" } });
+    const row = t.rows().find((item) => item.kind === "text");
+    expect(row?.kind === "text" ? row.editing : undefined).toBe(true);
+    return t;
+  };
+  const textOf = (t: Transcript) => t.rows().find((item) => item.kind === "text");
+
+  const rejected = seed();
+  rejected.apply({ type: "tool_execution_end", toolCallId: "edit-call", toolName: "message_edit", isError: true });
+  expect(textOf(rejected)?.kind === "text" ? textOf(rejected)!.editing : true).toBeUndefined();
+
+  const interrupted = seed();
+  interrupted.apply({ type: "agent_end" });
+  expect(textOf(interrupted)?.kind === "text" ? textOf(interrupted)!.editing : true).toBeUndefined();
+});
+
+test("DisplayProjector and stable rows transmit editing-only changes to Pip text rows", () => {
+  const t = new Transcript();
+  t.load([
+    { role: "user", content: "hi", timestamp: 1 } as never,
+    { role: "assistant", content: [{ type: "text", text: "original" }], timestamp: 2, editKey: "answer", stopReason: "stop" } as never,
+  ]);
+  const projector = new DisplayProjector();
+  const context = { persona: true, lang: "en" as const };
+  const stable = stableDisplayRows();
+  const project = (running: boolean) => {
+    const { incremental } = expectProjectorMatches(t.rows(), running, {}, context, projector);
+    return stable(incremental);
+  };
+  const textIn = (rows: ReturnType<typeof project>) => rows.find((row): row is Extract<typeof rows[number], { kind: "text" }> => row.kind === "text");
+
+  expect(textIn(project(false))?.editing).toBeUndefined();
+  t.apply({ type: "tool_execution_start", toolCallId: "edit-call", toolName: "message_edit", args: { content: "latest" } });
+  const marked = textIn(project(true));
+  expect(marked).toMatchObject({ text: "original", editing: true });
+
+  const versions = [{ content: "original", at: 2 }, { content: "latest", at: 5 }];
+  t.apply({ type: "message_edit", key: "answer", versions });
+  const updated = textIn(project(false));
+  expect(updated).toMatchObject({ text: "latest", versions });
+  expect(updated?.editing).toBeUndefined();
 });
 
 test("runaway protocol shells strip from replayed answers and edit versions", () => {
@@ -3666,6 +3995,11 @@ test("DisplayProjector exactly matches full persona projection for SMS users, ca
     { kind: "text", id: "bubble1", text: "Yes", streaming: false, final: true },
     { kind: "media", id: "media1", title: "Shot", items: [{ id: "m1", path: "/repo/shot.png", kind: "image", title: "Shot" }] },
     { kind: "text", id: "bubble2", text: "Here is the shot", streaming: false, final: true },
+    {
+      kind: "automation-receipt",
+      id: "aut1",
+      receipt: { eventId: "aut_e1", action: "created", triggerId: "trg_1", name: "Deploy watch", sourceType: "webhook", enabled: true, personaId: "pip", createdAt: 2 },
+    },
     deliveryRow("pd1", "s_child", "Child", "one"),
     deliveryRow("pd2", "s_child", "Child", "two"),
   ];
@@ -3966,4 +4300,91 @@ test("<pipi-noop/> after an event is silence in any session, live and reloaded; 
   expect(asked.rows().map((row) => row.kind)).toEqual(["user", "text"]);
   expect(stripSilentProtocol("<pipi-noop/>")).toBe("");
   expect(stripSilentProtocol("Reply `<pipi-noop/>` when nothing changed.")).toBe("Reply `<pipi-noop/>` when nothing changed.");
+});
+
+
+test("a display tail that hit no change clears its rewrite hint, and an in-place shrink is still a change", () => {
+  const rows1: Row[] = [
+    { kind: "user", id: "u1", text: "hi", images: 0 },
+    { kind: "text", id: "a1", text: "one", streaming: false, final: true },
+  ];
+  const context = { lang: "en" as const };
+  const projector = new DisplayProjector();
+  const first = projector.project(rows1, false, {}, undefined, context, { reuseArrays: true, version: 1 });
+  expect(displayRowsChangeIndex(first)).toBe(0);
+
+  // Same rows, same transcript version: no rewrite happened, so no downstream
+  // stabilizer should be told the tail changed.
+  const hit = projector.project(rows1, false, {}, undefined, context, { reuseArrays: true, version: 1 });
+  expect(hit).toBe(first);
+  expect(displayRowsChangeIndex(hit)).toBeUndefined();
+
+  const rows2: Row[] = [rows1[0], { kind: "text", id: "a1", text: "one two", streaming: false, final: true }];
+  const rebuilt = projector.project(rows2, false, {}, undefined, context, { reuseArrays: true, version: 2, dirtyIndex: 1 });
+  expect(displayRowsChangeIndex(rebuilt)).toBeDefined();
+  const stabilize = stableDisplayRows();
+  const before = stabilize(rebuilt);
+  expect(before.length).toBe(rebuilt.length);
+
+  // The projector rewrites its published array in place. Removing its tail must
+  // still read as a change and drop the deleted ids, not compare against a
+  // length the same array already overwrote.
+  rebuilt.length = Math.max(0, rebuilt.length - 2);
+  const shrunk = stabilize(rebuilt);
+  expect(shrunk.length).toBe(rebuilt.length);
+  expect(displayRowsChangeIndex(shrunk)).toBeDefined();
+});
+
+test("an abort marks an earlier turn's stopped background tool dirty", () => {
+  const t = new Transcript();
+  const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+  const user1 = { role: "user" as const, content: [{ type: "text" as const, text: "run bg" }], timestamp: 100 };
+  const turn1 = {
+    role: "assistant" as const,
+    content: [
+      { type: "toolCall" as const, id: "bg1", name: "bash", arguments: { command: "sleep 1" }, background: true },
+      { type: "text" as const, text: "Waiting for the background task." },
+    ],
+    provider: "antigravity",
+    model: "m",
+    usage,
+    stopReason: "stop" as const,
+    timestamp: 200,
+  };
+  const user2 = { role: "user" as const, content: "carry on", timestamp: 300 };
+  const pending2 = { role: "assistant" as const, content: [], provider: "antigravity", model: "m", usage, stopReason: "pending" as const, timestamp: 400 };
+  t.load([user1, turn1, user2, pending2 as never], true);
+  const bgAt = t.rows().findIndex((row) => row.kind === "tool" && row.callId === "bg1");
+  expect(bgAt).toBeGreaterThan(0);
+
+  t.apply({ type: "agent_settled", aborted: true });
+  const after = t.rows();
+  expect(after.find((row) => row.kind === "tool" && row.callId === "bg1")).toMatchObject({ status: "error" });
+  // The rewritten row is in an earlier turn than the one that ended: its
+  // published prefix must not be reused as if it still read "running".
+  expect(rowsMutationHint(after)?.dirtyIndex ?? Infinity).toBeLessThanOrEqual(bgAt);
+});
+
+test("DaemonClient wraps a single workspace's saved-session scan in its cwd map", async () => {
+  const written: string[] = [];
+  let pushStdout: (chunk: string) => void = () => undefined;
+  const link: Transport = {
+    write: (text) => void written.push(text),
+    onStdout: (handler) => void (pushStdout = handler),
+    onStderr: () => undefined,
+    onExit: () => undefined,
+    end: () => undefined,
+    kill: () => undefined,
+  };
+  const connectPromise = DaemonClient.connect(link, { onSession: () => undefined });
+  pushStdout(`${JSON.stringify({ type: "hello", pid: 7, sessions: [] })}\n`);
+  const daemon = await connectPromise;
+
+  const pending = daemon.listSavedWorkspaceSessions(["/Users/pip/code/chat", "/Users/pip/code/chat"]);
+  const request = JSON.parse(written.at(-1)!);
+  const summary = { path: "/Users/pip/code/chat/one.jsonl", id: "1", firstMessage: "hello", messageCount: 1, created: 1, modified: 2 };
+  // The daemon answers one cwd as the CLI's own single-cwd shape: a bare array.
+  pushStdout(`${JSON.stringify({ id: request.id, type: "sessions_index", sessions: [summary] })}\n`);
+  expect(await pending).toEqual({ "/Users/pip/code/chat": [summary] });
+  daemon.close();
 });

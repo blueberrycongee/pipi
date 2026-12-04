@@ -481,7 +481,23 @@ function PersonaRowItem(props: { persona: () => PersonaListEntry }) {
   const actionsRef = signal<ViewRef | undefined>(undefined);
   const flow = createFlow();
   const appear = useArrival(id);
+  let birthOpenFrame: number | undefined;
+  let birthLandingStarted = false;
+  const cancelBirthOpenFrame = () => {
+    if (birthOpenFrame !== undefined) cancelAnimationFrame(birthOpenFrame);
+    birthOpenFrame = undefined;
+  };
+  const stopBirthAnimations = () => {
+    void birthOpacity.stop();
+    void avatarBirthScale.stop();
+    void birthSweepX.stop();
+    void birthSweepOpacity.stop();
+  };
   cleanup(flow.stop);
+  cleanup(() => {
+    cancelBirthOpenFrame();
+    stopBirthAnimations();
+  });
   effect(() => {
     const tops = rowTops(id);
     const hidden = boardHides(id);
@@ -495,13 +511,23 @@ function PersonaRowItem(props: { persona: () => PersonaListEntry }) {
     if (unregister) cleanup(unregister);
   });
   effect(() => {
-    if (birthIncoming() && !birthOpen()) {
-      requestAnimationFrame(() => {
-        if (birthIncoming()) birthOpen.set(true);
-      });
+    const incoming = birthIncoming();
+    const landing = birthLanding();
+    if (incoming && !birthOpen()) {
+      if (birthOpenFrame === undefined) {
+        birthOpenFrame = requestAnimationFrame(() => {
+          birthOpenFrame = undefined;
+          if (birthIncoming()) birthOpen.set(true);
+        });
+      }
+    } else {
+      cancelBirthOpenFrame();
     }
-    if (!birthIncoming() && !birthLanding()) birthOpacity.set(1);
-    if (birthLanding()) {
+    if (!landing) birthLandingStarted = false;
+    if (landing) {
+      if (birthLandingStarted) return;
+      birthLandingStarted = true;
+      stopBirthAnimations();
       void birthOpacity.timing(1, { duration: reduceMotion() ? 0 : 140, easing: EASING.signature });
       avatarBirthScale.set(0.86);
       void avatarBirthScale.spring(1, { stiffness: 420, damping: 22, mass: 0.9 });
@@ -518,7 +544,9 @@ function PersonaRowItem(props: { persona: () => PersonaListEntry }) {
           { duration: 420, easing: EASING.signature },
         );
       }
-    } else if (!birthIncoming()) {
+    } else if (!incoming) {
+      stopBirthAnimations();
+      birthOpacity.set(1);
       avatarBirthScale.set(1);
       birthSweepOpacity.set(0);
       birthSweepX.set(-44);
@@ -612,7 +640,7 @@ function PersonaRowItem(props: { persona: () => PersonaListEntry }) {
       onContextMenu={(e: ContextMenuEvent) => openMenu(e.pagePosition)}
       {...shared.touches}
     >
-      <View ref={(node: ViewRef | undefined) => rowNode.set(node)} class="pointer-events-none absolute left-0 top-0 h-8 w-full opacity-0" />
+      <View ref={(node: ViewRef | undefined) => rowNode.set(node)} class={`pointer-events-none absolute left-0 top-0 ${uiHeight(32)} w-full opacity-0`} />
       <Reveal open={birthOpen()}>
         <View class="flex-1" style={{ opacity: birthOpacity }}>
           {row}
