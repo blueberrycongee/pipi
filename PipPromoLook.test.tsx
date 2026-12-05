@@ -12,8 +12,11 @@
 // update pill and the reply settled.
 //
 // Only a real platform draws the app, so headless runs skip screenshots.
-import { open, test } from "nsh/test";
+import { afterAll, open, test } from "nsh/test";
+import { removeTempDirs, tempDir } from "./tests/temp-tree";
 import { PROMO_CHART_DATA_URI, PROMO_CHART_HEIGHT, PROMO_CHART_WIDTH } from "./dev/promo-chart";
+
+afterAll(removeTempDirs);
 
 const VARIANTS = [
   { suffix: "", locale: "en-US", colorScheme: "light" },
@@ -22,7 +25,6 @@ const VARIANTS = [
   { suffix: "-zh-dark", locale: "zh-Hans-CN", colorScheme: "dark" },
 ] as const;
 
-const RUN = `/tmp/pipi-pip-promo-${Date.now()}`;
 const AGENT = { provider: "anthropic", model: "claude-sonnet-4-5" };
 
 // ── Scripted conversation ──────────────────────────────────────────────────────
@@ -208,7 +210,7 @@ const prefs = (dataDir: string, docPath: string, openDocTab: boolean) => ({
 test("promo pip conversation", async () => {
   for (const variant of VARIANTS) {
     const zh = variant.locale.startsWith("zh");
-    const dataDir = `${RUN}-chat-${variant.suffix || "-en"}`;
+    const dataDir = tempDir(`pipi-pip-promo-chat${variant.suffix || "-en"}`);
     const docPath = `${dataDir}/docs/release-notes.md`;
     const app = await open("./Harness.tsx", {
       width: 1240,
@@ -240,7 +242,7 @@ test("promo pip conversation", async () => {
 test("promo doc orb", async () => {
   for (const variant of VARIANTS) {
     const zh = variant.locale.startsWith("zh");
-    const dataDir = `${RUN}-docs-${variant.suffix || "-en"}`;
+    const dataDir = tempDir(`pipi-pip-promo-docs${variant.suffix || "-en"}`);
     const docPath = `${dataDir}/docs/release-notes.md`;
     const app = await open("./Harness.tsx", {
       width: 1240,

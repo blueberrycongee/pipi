@@ -1,4 +1,4 @@
-import { cleanup, createAnimatedValue, effect, keymap, Overlay, platform, reduceMotion, signal, Text, untracked, View } from "nsh";
+import { cleanup, computed, createAnimatedValue, effect, keymap, Overlay, platform, reduceMotion, signal, Text, untracked, View } from "nsh";
 import type { ContextMenuEvent, InputRef, MouseEvent, PressEvent, ViewRef } from "nsh";
 import { Input } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
@@ -8,6 +8,8 @@ import type { DaemonSession } from "../pi/daemon";
 import {
   currentDaemonId,
   currentView,
+  daemonStatusOf,
+  daemonUnreadCountOf,
   ensurePersonalAgent,
   isRunning,
   listedPersonalAgentIds,
@@ -76,34 +78,66 @@ type PersonaListEntry = {
   title: string;
   id?: DaemonSession["id"];
   file?: DaemonSession["file"];
-  status?: DaemonSession["status"];
-  unread?: boolean;
-  unreadCount?: number;
   avatar?: string;
   coat?: string;
   cwd?: string;
   agentId?: string;
 };
 
+const DEFAULT_PIP_ENTRY: PersonaListEntry = { personaId: "default", title: "Pip" };
+const samePersonaEntry = (a: PersonaListEntry, b: PersonaListEntry) =>
+  a.personaId === b.personaId &&
+  a.title === b.title &&
+  a.id === b.id &&
+  a.file === b.file &&
+  a.avatar === b.avatar &&
+  a.coat === b.coat &&
+  a.cwd === b.cwd &&
+  a.agentId === b.agentId;
+
+const samePersonaEntries = (a: readonly PersonaListEntry[], b: readonly PersonaListEntry[]) =>
+  a === b || (a.length === b.length && a.every((entry, i) => entry === b[i]));
+
+let prevPersonaEntries = new Map<string, PersonaListEntry>();
+
 /** The default Pip exists even before its daemon session has ever been started. */
-function personaEntries(): Map<string, PersonaListEntry> {
-  const sessions = new Map<string, PersonaListEntry>();
+const personaEntries = computed<Map<string, PersonaListEntry>>(() => {
+  const sessions = new Map<string, DaemonSession>();
   for (const persona of personalAgents()) {
-    const personaId = persona.personaId ?? "default";
-    sessions.set(personaId, { ...persona, personaId });
+    sessions.set(persona.personaId ?? "default", persona);
   }
   const byId = new Map<string, PersonaListEntry>();
   for (const personaId of personalAgentIds()) {
     const existing = sessions.get(personaId);
-    if (existing) byId.set(personaId, existing);
-    else if (personaId === "default") byId.set(personaId, { personaId: "default", title: "Pip", status: "idle", unread: false });
+    if (existing) {
+      const next: PersonaListEntry = {
+        personaId,
+        title: existing.title,
+        id: existing.id,
+        file: existing.file,
+        avatar: existing.avatar,
+        coat: existing.coat,
+        cwd: existing.cwd,
+        agentId: existing.agentId,
+      };
+      const prev = prevPersonaEntries.get(personaId);
+      byId.set(personaId, prev && samePersonaEntry(prev, next) ? prev : next);
+    } else if (personaId === "default") {
+      byId.set(personaId, DEFAULT_PIP_ENTRY);
+    }
   }
+  prevPersonaEntries = byId;
   return byId;
-}
+});
 
 const entriesOf = (ids: readonly string[]) => {
   const byId = personaEntries();
-  return ids.map((id) => byId.get(id)).filter((entry): entry is PersonaListEntry => entry !== undefined);
+  const out: PersonaListEntry[] = [];
+  for (const id of ids) {
+    const entry = byId.get(id);
+    if (entry !== undefined) out.push(entry);
+  }
+  return out;
 };
 
 async function openPersonalAgent(personaId: string, newTab: boolean) {
@@ -126,7 +160,9 @@ function personaEntrySelected(entry: PersonaListEntry) {
 
 /** Whether the entry's session or its attached conversation is at work. */
 function personaEntryWorking(entry: PersonaListEntry) {
-  return (personaEntryOpen(entry) && isRunning()) || entry.status === "working" || entry.status === "blocked";
+  if (personaEntryOpen(entry) && isRunning()) return true;
+  const status = daemonStatusOf(entry.id);
+  return status === "working" || status === "blocked";
 }
 
 /**
@@ -145,11 +181,7 @@ function usePersona(persona: () => PersonaListEntry) {
   const open = () => personaEntryOpen(persona());
   const selected = () => personaEntrySelected(persona());
   const working = () => personaEntryWorking(persona());
-  const unreadCount = () => {
-    const raw = persona().unreadCount;
-    const count = typeof raw === "number" && Number.isFinite(raw) ? Math.floor(raw) : persona().unread ? 1 : 0;
-    return Math.max(0, count);
-  };
+  const unreadCount = () => daemonUnreadCountOf(persona().id);
   const splitViewing = () => {
     const daemonId = persona().id;
     const target = splitTarget();
@@ -740,8 +772,8 @@ function BoardPreview() {
  * the new persona opens straight into conversation.
  */
 export function PipRow() {
-  const pinned = () => entriesOf(pinnedPersonalAgentIds());
-  const listed = () => entriesOf(listedPersonalAgentIds());
+  const pinned = computed(() => entriesOf(pinnedPersonalAgentIds()), { equals: samePersonaEntries });
+  const listed = computed(() => entriesOf(listedPersonalAgentIds()), { equals: samePersonaEntries });
   const heldSlot = keepLast(() => receivingSlot() ?? undefined);
   const slot = () => heldSlot() ?? NO_RECT;
   const px = (value: number) => `${Math.round(value * 100) / 100}px`;

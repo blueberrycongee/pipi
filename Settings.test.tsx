@@ -4,10 +4,13 @@
 //
 //   nsh test Settings.test.tsx
 //   nsh test Settings.test.tsx --target macos
-import { expect, open, test } from "nsh/test";
+import { afterAll, expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
+import { removeTempDirs, tempDir } from "./tests/temp-tree";
 import { decodeLumGridAsync, pixelDiff } from "./dev/frames";
 import { WALLPAPER_PRESET_META, WALLPAPER_PRESETS } from "./lib/wallpaper";
+
+afterAll(removeTempDirs);
 
 const PRESET = WALLPAPER_PRESETS[0];
 const PRESET_META = WALLPAPER_PRESET_META[PRESET];
@@ -337,7 +340,7 @@ test("Settings opened over a document never brings the Super Agent drawer up, an
     locale: "en-US",
     storage: {
       "harness.scenario": "welcome",
-      "harness.dataDir": `/tmp/pipi-settings-drawer-${now}`,
+      "harness.dataDir": tempDir("pipi-settings-drawer"),
       "harness.files": "{}",
       "pipi.prefs.v1": "{}",
       "harness.daemonSessions": JSON.stringify([pip]),

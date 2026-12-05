@@ -19,21 +19,24 @@ import {
   archiveSession,
   availableAgents,
   chatFolder,
-  childSessionsOfOpen,
+  childTopologyOfOpen,
   chooseWorkspace,
   closeWorkspace,
   copyText,
   currentDaemonId,
-  currentDaemonSession,
   currentTitle,
   currentView,
   daemonRootEarnsRow,
-  daemonSessionByFile,
+  daemonRunningOf,
   daemonSessionNeedsAttention,
-  daemonSessionOfId,
-  daemonSessions,
   daemonSessionTitle,
+  daemonSessionTopology,
+  daemonStatusOf,
+  daemonTopologyByFile,
+  daemonTopologyOfId,
   daemonTreePlace,
+  daemonUnreadOf,
+  daemonVolatileOf,
   sidebarSessionParent,
   sidebarSessionDepth,
   drivingPersonaOf,
@@ -91,6 +94,7 @@ import {
 } from "../store/tabs";
 import { openSplit, splitTarget, type SplitTarget } from "../store/split";
 import {
+  archivedSessions,
   docRankOverrides,
   isGroupCollapsed,
   isSessionArchived,
@@ -234,8 +238,16 @@ const workspaceBatchCount = (cwd: string) => workspaceSessionBatches()[cwd] ?? 1
 const revealWorkspaceBatch = (cwd: string) =>
   workspaceSessionBatches.update((all) => ({ ...all, [cwd]: workspaceBatchCount(cwd) + 1 }));
 const ensureWorkspaceBatches = (cwd: string, batches: number) => {
-  if (batches > workspaceBatchCount(cwd)) workspaceSessionBatches.update((all) => ({ ...all, [cwd]: batches }));
+  if (batches > untracked(() => workspaceBatchCount(cwd))) workspaceSessionBatches.update((all) => ({ ...all, [cwd]: batches }));
 };
+const findUnitIndex = (units: readonly FolderItem[][], file: string | undefined, daemonId: string | undefined): number =>
+  units.findIndex((unit) =>
+    unit.some(
+      (item) =>
+        (item.session && item.session.path === file) ||
+        (item.child && (item.child.id === daemonId || (item.child.file !== undefined && item.child.file === file))),
+    ),
+  );
 const collapsedLimit = computed(() => {
   const all = projects();
   const active = activeProjectPath();
@@ -256,11 +268,11 @@ const recentFolders = computed(() => [...projects(), chatFolder()], { equals: sa
 
 const titleOf = (session: SessionSummary) => sessionDisplayTitle(session, tr("New session", "新会话"));
 
-/** The daemon session open on screen (or where a session change is heading). */
+/** The daemon session open on screen (or where a session change is heading) — topology tier only. */
 const openDaemon = computed(() => {
   const pending = pendingSession();
-  if (pending) return pending.daemonId ? daemonSessionOfId(pending.daemonId) : daemonSessionByFile(pending.file);
-  return currentDaemonSession();
+  if (pending) return pending.daemonId ? daemonTopologyOfId(pending.daemonId) : daemonTopologyByFile(pending.file);
+  return daemonTopologyOfId(currentDaemonId());
 });
 
 /**
@@ -273,24 +285,27 @@ const openDaemon = computed(() => {
 const openDaemonId = computed(() => pendingSession()?.daemonId ?? currentDaemonId());
 
 /** Every daemon session currently open on screen or in a tab: its attention is the person's. */
-const openTabDaemonIds = computed<ReadonlySet<string>>(() => {
-  const ids = new Set<string>();
-  const current = openDaemonId();
-  if (current) ids.add(current);
-  // A session open in the split pane is as attended as one in a tab.
-  const splitChat = splitTarget();
-  if (splitChat?.kind === "chat" && splitChat.daemonId) ids.add(splitChat.daemonId);
-  for (const tab of openTabs()) {
-    if (tab.kind !== "chat" || !tab.ref) continue;
-    if (tab.ref.startsWith("daemon:")) {
-      ids.add(tab.ref.slice("daemon:".length));
-      continue;
+const openTabDaemonIds = computed<ReadonlySet<string>>(
+  () => {
+    const ids = new Set<string>();
+    const current = openDaemonId();
+    if (current) ids.add(current);
+    // A session open in the split pane is as attended as one in a tab.
+    const splitChat = splitTarget();
+    if (splitChat?.kind === "chat" && splitChat.daemonId) ids.add(splitChat.daemonId);
+    for (const tab of openTabs()) {
+      if (tab.kind !== "chat" || !tab.ref) continue;
+      if (tab.ref.startsWith("daemon:")) {
+        ids.add(tab.ref.slice("daemon:".length));
+        continue;
+      }
+      const ds = daemonTopologyByFile(tab.ref) ?? daemonTopologyByFile(tab.file);
+      if (ds) ids.add(ds.id);
     }
-    const ds = daemonSessionByFile(tab.ref) ?? daemonSessionByFile(tab.file);
-    if (ds) ids.add(ds.id);
-  }
-  return ids;
-});
+    return ids;
+  },
+  { equals: sameStringSet },
+);
 
 /**
  * Whether a Super Agent's unlisted/ephemeral child earns a row in 最近 right
@@ -380,7 +395,7 @@ function sortedFolderSessions(cwd: string): SessionSummary[] {
   const ranks = sessionRankOverrides(cwd);
   return sessionsOf(cwd)
     .filter((session) => {
-      const ds = daemonSessionByFile(session.path);
+      const ds = daemonTopologyByFile(session.path);
       return !ds?.persona && !sidebarSessionParent(ds);
     })
     .sort(
@@ -463,8 +478,9 @@ const daemonStandingOf = (session: DaemonSession) => {
   const key = `daemon:${session.id}`;
   const known = recentStanding.get(key);
   if (known !== undefined) return known;
-  recentStanding.set(key, session.lastActive);
-  return session.lastActive;
+  const lastActive = untracked(() => daemonVolatileOf(session.id)?.lastActive ?? session.lastActive);
+  recentStanding.set(key, lastActive);
+  return lastActive;
 };
 /** The sessions a project folder lists, active folder or parked one. */
 const EMPTY_SESSIONS: SessionSummary[] = [];
@@ -474,10 +490,10 @@ const sessionsOf = (cwd: string) => {
   return cwd === activeProjectPath() ? savedSessions() : EMPTY_SESSIONS;
 };
 
-/** One daemon pass per registry change: every sidebar group then reads direct indexes instead of rescanning sessions per project. */
+/** One daemon pass per structural topology change: every sidebar group then reads direct indexes instead of rescanning sessions per project. */
 const EMPTY_DAEMON_SESSIONS: DaemonSession[] = [];
 const daemonSidebarIndex = computed(() => {
-  const all = daemonSessions();
+  const all = daemonSessionTopology();
   const byId = new Map<string, DaemonSession>();
   const byFile = new Map<string, DaemonSession>();
   const byParent = new Map<string, DaemonSession[]>();
@@ -598,8 +614,33 @@ function reuseRecentItem(id: string, session?: SessionSummary, child?: DaemonSes
  * detached runs, starts still without a file); a child whose own tree hides keeps
  * a flat row rather than going missing.
  */
+/** Test/perf probe for the flat sidebar's data, its moving window and native-cell footprint. */
+export const sidebarMetrics = {
+  flatRows: 0,
+  listRows: 0,
+  mountedCells: 0,
+  createdCells: 0,
+  viewableRows: 0,
+  firstRowsAt: 0,
+  firstCellAt: 0,
+  /** Where the window starts in the flat stream, and how many real rows it holds. */
+  windowStart: 0,
+  windowRows: 0,
+  /** The list's own viewport height as it last laid out, and the spacers' heights. */
+  viewport: 0,
+  topSpacer: 0,
+  bottomSpacer: 0,
+  /** Recompute counters for structural sidebar tiers (used by steady-state regression tests). */
+  recentsRecomputes: 0,
+  folderUnitsRecomputes: 0,
+  flatRowsRecomputes: 0,
+  /** Count of `SidebarFlatRowView` body mounts (must not climb on in-place `topPad`/`first`/metadata updates). */
+  rowBodyMounts: 0,
+};
+
 const allRecents = computed<RecentItem[]>(
   () => {
+    sidebarMetrics.recentsRecomputes++;
     const folders = recentFolders();
     const open = new Set(folders);
     const seen = new Set<string>();
@@ -607,7 +648,7 @@ const allRecents = computed<RecentItem[]>(
     for (const cwd of folders) {
       const list = sessionsOf(cwd);
       for (const session of list) {
-        if (seen.has(session.path) || daemonSessionByFile(session.path)?.persona) continue;
+        if (seen.has(session.path) || daemonTopologyByFile(session.path)?.persona) continue;
         seen.add(session.path);
         summaries.push({ session, cwd });
       }
@@ -641,9 +682,9 @@ const allRecents = computed<RecentItem[]>(
     }
 
     const roots: RecentItem[] = [];
-    const draftChildren = hasRecentDraft() ? new Set(childSessionsOfOpen().map((c) => c.id)) : new Set<string>();
+    const draftChildren = hasRecentDraft() ? new Set(childTopologyOfOpen().map((c) => c.id)) : new Set<string>();
     for (const { session, cwd } of summaries) {
-      const ds = daemonSessionByFile(session.path);
+      const ds = daemonTopologyByFile(session.path);
       if (ds && sidebarSessionParent(ds)) {
         const { claimed, top } = daemonTreePlace(ds, listed);
         // A daemon child belongs under its tree's row, not in the flat list — unless nothing above it takes a row here.
@@ -708,24 +749,6 @@ const shownDocs = computed<NoteSummary[]>(() => (docsExpanded() ? allDocs() : al
 });
 
 
-/** Test/perf probe for the flat sidebar's data, its moving window and native-cell footprint. */
-export const sidebarMetrics = {
-  flatRows: 0,
-  listRows: 0,
-  mountedCells: 0,
-  createdCells: 0,
-  viewableRows: 0,
-  firstRowsAt: 0,
-  firstCellAt: 0,
-  /** Where the window starts in the flat stream, and how many real rows it holds. */
-  windowStart: 0,
-  windowRows: 0,
-  /** The list's own viewport height as it last laid out, and the spacers' heights. */
-  viewport: 0,
-  topSpacer: 0,
-  bottomSpacer: 0,
-};
-
 type SidebarFlatRow = {
   id: string;
   kind:
@@ -762,27 +785,78 @@ const sidebarRowHeight = (kind: SidebarFlatRow["kind"]) => {
   return uiRowHeight(28);
 };
 
-/** Every root row with its nested children as one unit: a batch never splits a family. */
+type FolderUnitsMemo = {
+  sessions: readonly SessionSummary[];
+  ranks: Record<string, number>;
+  daemonIndex: ReturnType<typeof daemonSidebarIndex>;
+  archived: Record<string, unknown>;
+  draftOpenId: string | undefined;
+  units: FolderItem[][];
+  byId: Map<string, FolderItem>;
+};
+const folderUnitsMemo = new Map<string, FolderUnitsMemo>();
+
+/** Every root row with its nested children as one unit: a batch never splits a family. Memoized per workspace. */
 function folderUnits(cwd: string): FolderItem[][] {
-  const out: FolderItem[][] = [];
-  const listed = new Set(sessionsOf(cwd).map((s) => s.path));
-  const daemonRoots: DaemonSession[] = [];
+  const sessions = sessionsOf(cwd);
+  const ranks = sessionRankOverrides(cwd);
   const daemonIndex = daemonSidebarIndex();
-  for (const ds of daemonSessionsForProject(cwd)) {
+  const archived = archivedSessions();
+  const projectDaemons = daemonIndex.byProject.get(cwd) ?? EMPTY_DAEMON_SESSIONS;
+  const draftOpenId = projectDaemons.length > 0 && isDraftSession() ? openDaemonId() : undefined;
+  const cached = folderUnitsMemo.get(cwd);
+  if (
+    cached &&
+    cached.sessions === sessions &&
+    cached.ranks === ranks &&
+    cached.daemonIndex === daemonIndex &&
+    cached.archived === archived &&
+    cached.draftOpenId === draftOpenId
+  ) {
+    return cached.units;
+  }
+
+  sidebarMetrics.folderUnitsRecomputes++;
+  const prevById = cached?.byId;
+  const nextById = new Map<string, FolderItem>();
+  const reuse = (id: string, session?: SessionSummary, child?: DaemonSession): FolderItem => {
+    const prev = prevById?.get(id);
+    const item = prev && prev.session === session && prev.child === child ? prev : { id, ...(session ? { session } : {}), ...(child ? { child } : {}) };
+    nextById.set(id, item);
+    return item;
+  };
+
+  const out: FolderItem[][] = [];
+  const listed = new Set(sessions.map((s) => s.path));
+  const daemonRoots: DaemonSession[] = [];
+  for (const ds of projectDaemons) {
     if (ds.persona || !daemonIndex.rootIds.has(ds.id) || (ds.file && listed.has(ds.file))) continue;
     if (isSessionArchived(ds.file)) continue;
     if (!daemonRootEarnsRow(ds)) continue;
-    if (isDraftSession() && ds.id === openDaemonId()) continue;
+    if (draftOpenId !== undefined && ds.id === draftOpenId) continue;
     daemonRoots.push(ds);
   }
-  daemonRoots.sort((a, b) => b.lastActive - a.lastActive || b.createdAt - a.createdAt || a.id.localeCompare(b.id));
+  daemonRoots.sort((a, b) => {
+    const bActive = untracked(() => daemonVolatileOf(b.id)?.lastActive ?? b.lastActive);
+    const aActive = untracked(() => daemonVolatileOf(a.id)?.lastActive ?? a.lastActive);
+    return bActive - aActive || b.createdAt - a.createdAt || a.id.localeCompare(b.id);
+  });
   for (const ds of daemonRoots) {
-    out.push([{ id: `child:${ds.id}`, child: ds }, ...indexedChildSessionsOfDaemon(ds.id).map((child) => ({ id: `child:${child.id}`, child }))]);
+    out.push([reuse(`child:${ds.id}`, undefined, ds), ...indexedChildSessionsOfDaemon(ds.id).map((child) => reuse(`child:${child.id}`, undefined, child))]);
   }
   for (const session of sortedFolderSessions(cwd)) {
-    out.push([{ id: `session:${session.path}`, session }, ...indexedChildSessionsOf(session.path).map((child) => ({ id: `child:${child.id}`, child }))]);
+    out.push([reuse(`session:${session.path}`, session, undefined), ...indexedChildSessionsOf(session.path).map((child) => reuse(`child:${child.id}`, undefined, child))]);
   }
-  return out;
+  const units =
+    cached && cached.units.length === out.length && cached.units.every((unit, i) => sameItems(unit, out[i]))
+      ? cached.units
+      : out;
+  if (folderUnitsMemo.size > 64) {
+    const keep = new Set(untracked(recentFolders));
+    for (const key of folderUnitsMemo.keys()) if (!keep.has(key)) folderUnitsMemo.delete(key);
+  }
+  folderUnitsMemo.set(cwd, { sessions, ranks, daemonIndex, archived, draftOpenId, units, byId: nextById });
+  return units;
 }
 
 function projectHasDraft(cwd: string, allProjects: readonly string[]): boolean {
@@ -790,7 +864,7 @@ function projectHasDraft(cwd: string, allProjects: readonly string[]): boolean {
     cwd === activeProjectPath() &&
     listSteady() &&
     isDraftSession() &&
-    (isChatFolder(cwd) || sessionsOf(cwd).length > 0 || allProjects.length > 1 || childSessionsOfOpen().length > 0)
+    (isChatFolder(cwd) || sessionsOf(cwd).length > 0 || allProjects.length > 1 || childTopologyOfOpen().length > 0)
   );
 }
 
@@ -803,7 +877,7 @@ function pushWorkspaceContent(rows: SidebarFlatRow[], cwd: string, chat: boolean
   const scope = "sidebar-workspaces" as const;
   if (projectHasDraft(cwd, allProjects)) {
     pushFlatRow(rows, { id: `draft:${cwd}`, kind: "draft", topPad: 0, scope, cwd, indent: true });
-    for (const child of childSessionsOfOpen()) {
+    for (const child of childTopologyOfOpen()) {
       pushFlatRow(rows, { id: `draft-child:${cwd}:${child.id}`, kind: "daemon", topPad: 0, scope, child });
     }
   }
@@ -852,6 +926,7 @@ const sameFlatRow = (a: SidebarFlatRow, b: SidebarFlatRow) =>
 /** The sidebar as one addressable stream. Rows keep stable identities across data pushes so the native list can recycle only their surfaces. */
 const sidebarFlatRows = computed<SidebarFlatRow[]>(
   () => {
+    sidebarMetrics.flatRowsRecomputes++;
     const rows: SidebarFlatRow[] = [];
     const previous = new Map(prevFlatRows.map((row) => [row.id, row]));
     const add = (row: Omit<SidebarFlatRow, "id"> & { id: string }) => {
@@ -898,7 +973,7 @@ const sidebarFlatRows = computed<SidebarFlatRow[]>(
       for (const row of content) add(row);
     }
 
-    const recentCount = allRecents().length + (hasRecentDraft() ? 1 + childSessionsOfOpen().length : 0);
+    const recentCount = allRecents().length + (hasRecentDraft() ? 1 + childTopologyOfOpen().length : 0);
     if (recentCount > 0) {
       add({ id: "group:recents", kind: "group", topPad: 24, group: "recents" });
       if (!isGroupCollapsed("recents")) {
@@ -910,7 +985,7 @@ const sidebarFlatRows = computed<SidebarFlatRow[]>(
         };
         if (hasRecentDraft()) {
           add({ id: "draft:recents", kind: "draft", topPad: pad(), scope: "sidebar-recents", cwd: activeProjectPath() });
-          for (const child of childSessionsOfOpen()) {
+          for (const child of childTopologyOfOpen()) {
             add({ id: `recent-draft-child:${child.id}`, kind: "daemon", topPad: 0, scope: "sidebar-recents", child });
           }
         }
@@ -987,6 +1062,30 @@ const sidebarFlatRows = computed<SidebarFlatRow[]>(
 /** A flat row's frame in the content: `outerTop`/`outerHeight` include the row's own `topPad`. */
 type SidebarFlatPlacement = { row: SidebarFlatRow; top: number; height: number; outerTop: number; outerHeight: number };
 
+function sameFlatLayout(a: readonly SidebarFlatPlacement[], b: readonly SidebarFlatPlacement[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (x === y) continue;
+    if (x.row !== y.row || x.top !== y.top || x.height !== y.height || x.outerTop !== y.outerTop || x.outerHeight !== y.outerHeight) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameFlatRows(a: readonly SidebarFlatRow[], b: readonly SidebarFlatRow[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] === b[i]) continue;
+    if (!sameFlatRow(a[i], b[i])) return false;
+  }
+  return true;
+}
+
 /** Content-coordinate layout of the flat stream. These are the same coordinates a mounted native row would measure to after subtracting the viewport and adding scroll. */
 const sidebarFlatLayout = computed<SidebarFlatPlacement[]>(
   () => {
@@ -1000,7 +1099,7 @@ const sidebarFlatLayout = computed<SidebarFlatPlacement[]>(
       return placed;
     });
   },
-  { equals: sameItems },
+  { equals: sameFlatLayout },
 );
 
 function sidebarFlatFramesForList(list: string) {
@@ -1041,36 +1140,52 @@ const sidebarWindowRows = computed(() => {
 /** Where the moving window starts, as an index into `sidebarFlatRows`. */
 const sidebarWindowStart = signal(0);
 
-const sidebarListRows = computed<SidebarFlatRow[]>(() => {
-  const rows = sidebarFlatRows();
-  const layout = sidebarFlatLayout();
-  const windowRows = sidebarWindowRows();
-  if (rows.length <= windowRows) return rows;
-  const maxStart = Math.max(0, rows.length - windowRows);
-  let start = Math.max(0, Math.min(sidebarWindowStart(), maxStart));
-  let end = Math.min(rows.length, start + windowRows);
-  const activeDrag = rowDrag();
-  if (activeDrag) {
-    const draggedIndex = rows.findIndex((row) => row.dragList === activeDrag.list && row.dragId === activeDrag.id);
-    if (draggedIndex >= 0) {
-      // Edge scrolling may carry the pointer several windows away before the
-      // drop commits the row's new index. Until then the lifted component is
-      // still keyed at its old index; keep that index inside the contiguous
-      // slice even when the drag temporarily widens it.
-      start = Math.min(start, draggedIndex);
-      end = Math.max(end, draggedIndex + 1);
+let cachedTopSpacer: SidebarFlatRow | undefined;
+let cachedBottomSpacer: SidebarFlatRow | undefined;
+
+const sidebarListRows = computed<SidebarFlatRow[]>(
+  () => {
+    const rows = sidebarFlatRows();
+    const layout = sidebarFlatLayout();
+    const windowRows = sidebarWindowRows();
+    if (rows.length <= windowRows) return rows;
+    const maxStart = Math.max(0, rows.length - windowRows);
+    let start = Math.max(0, Math.min(sidebarWindowStart(), maxStart));
+    let end = Math.min(rows.length, start + windowRows);
+    const activeDrag = rowDrag();
+    if (activeDrag) {
+      const draggedIndex = rows.findIndex((row) => row.dragList === activeDrag.list && row.dragId === activeDrag.id);
+      if (draggedIndex >= 0) {
+        // Edge scrolling may carry the pointer several windows away before the
+        // drop commits the row's new index. Until then the lifted component is
+        // still keyed at its old index; keep that index inside the contiguous
+        // slice even when the drag temporarily widens it.
+        start = Math.min(start, draggedIndex);
+        end = Math.max(end, draggedIndex + 1);
+      }
     }
-  }
-  const out: SidebarFlatRow[] = [];
-  const topHeight = layout[start]?.outerTop ?? 0;
-  if (topHeight > 0) out.push({ id: "spacer:top", kind: "spacer", topPad: 0, spacerHeight: topHeight });
-  out.push(...rows.slice(start, end));
-  const totalHeight = layout.length ? layout[layout.length - 1].outerTop + layout[layout.length - 1].outerHeight : 0;
-  const shownBottom = end > 0 ? layout[end - 1].outerTop + layout[end - 1].outerHeight : 0;
-  const bottomHeight = Math.max(0, totalHeight - shownBottom);
-  if (bottomHeight > 0) out.push({ id: "spacer:bottom", kind: "spacer", topPad: 0, spacerHeight: bottomHeight });
-  return out;
-});
+    const out: SidebarFlatRow[] = [];
+    const topHeight = layout[start]?.outerTop ?? 0;
+    if (topHeight > 0) {
+      if (!cachedTopSpacer || cachedTopSpacer.spacerHeight !== topHeight) {
+        cachedTopSpacer = { id: "spacer:top", kind: "spacer", topPad: 0, spacerHeight: topHeight };
+      }
+      out.push(cachedTopSpacer);
+    }
+    out.push(...rows.slice(start, end));
+    const totalHeight = layout.length ? layout[layout.length - 1].outerTop + layout[layout.length - 1].outerHeight : 0;
+    const shownBottom = end > 0 ? layout[end - 1].outerTop + layout[end - 1].outerHeight : 0;
+    const bottomHeight = Math.max(0, totalHeight - shownBottom);
+    if (bottomHeight > 0) {
+      if (!cachedBottomSpacer || cachedBottomSpacer.spacerHeight !== bottomHeight) {
+        cachedBottomSpacer = { id: "spacer:bottom", kind: "spacer", topPad: 0, spacerHeight: bottomHeight };
+      }
+      out.push(cachedBottomSpacer);
+    }
+    return out;
+  },
+  { equals: sameFlatRows },
+);
 
 /** The last content offset the list reported: the place a window is built for. */
 let sidebarScrollOffset = 0;
@@ -1086,8 +1201,14 @@ let sidebarScrollOffset = 0;
 function sidebarWindowStartFor(layout: readonly SidebarFlatPlacement[], offsetY: number): number {
   const maxStart = Math.max(0, layout.length - sidebarWindowRows());
   if (maxStart === 0) return 0;
-  const first = layout.findIndex(({ outerTop, outerHeight }) => outerTop + outerHeight > offsetY);
-  const firstVisible = first >= 0 ? first : layout.length - 1;
+  let lo = 0;
+  let hi = layout.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (layout[mid].outerTop + layout[mid].outerHeight > offsetY) hi = mid;
+    else lo = mid + 1;
+  }
+  const firstVisible = lo < layout.length ? lo : layout.length - 1;
   return Math.max(0, Math.min(maxStart, firstVisible - SIDEBAR_WINDOW_OVERSCAN));
 }
 
@@ -1150,7 +1271,7 @@ function SidebarGroupRow(props: { group: GroupId }) {
   const group = () => props.group;
   const count = computed(() => {
     if (group() === "workspaces") return projects().length + 1;
-    if (group() === "recents") return allRecents().length + (hasRecentDraft() ? 1 + childSessionsOfOpen().length : 0);
+    if (group() === "recents") return allRecents().length + (hasRecentDraft() ? 1 + childTopologyOfOpen().length : 0);
     if (group() === "docs") return notes().length;
     return archivedSessionItems().length;
   });
@@ -1201,25 +1322,38 @@ function SidebarFlatRowView(props: { row: SidebarFlatRow }) {
   sidebarMetrics.createdCells++;
   cleanup(() => sidebarMetrics.mountedCells--);
   const row = () => props.row;
+  // Remount only when the cell switches to a different logical row or drag scope —
+  // never when topPad, first, or session/child/note metadata updates in place.
+  const mountKeyOf = (r: SidebarFlatRow) => `${r.kind}\0${r.id}\0${r.scope ?? ""}\0${r.cwd ?? ""}\0${r.nested ? 1 : 0}`;
+  const mountKey = computed(() => mountKeyOf(row()));
   const body = (): JSX.Element => {
-    const r = row();
-    switch (r.kind) {
+    const key = mountKey();
+    sidebarMetrics.rowBodyMounts++;
+    let last = untracked(row);
+    // Guard against `<List>` recycling this cell to a different kind/id: keep returning
+    // the last matching row snapshot until `body()` tears down the outgoing subtree.
+    const own = () => {
+      const next = row();
+      if (mountKeyOf(next) === key) last = next;
+      return last;
+    };
+    switch (last.kind) {
       case "spacer":
-        return <View style={{ height: r.spacerHeight ?? 0 }} />;
+        return <View style={{ height: own().spacerHeight ?? 0 }} />;
       case "group":
-        return <SidebarGroupRow group={r.group!} />;
+        return <SidebarGroupRow group={own().group!} />;
       case "project":
-        return <ProjectRow cwd={r.cwd!} first={r.first ?? false} allProjects={projects()} />;
+        return <ProjectRow cwd={own().cwd!} first={own().first ?? false} allProjects={projects()} />;
       case "chat-workspace":
-        return <ChatWorkspaceRow first={r.first ?? false} />;
+        return <ChatWorkspaceRow first={own().first ?? false} />;
       case "draft":
-        return <DraftSessionRow cwd={r.cwd!} group={r.scope === "sidebar-recents" ? "recents" : "workspaces"} indent={r.indent} />;
+        return <DraftSessionRow cwd={own().cwd!} group={own().scope === "sidebar-recents" ? "recents" : "workspaces"} indent={own().indent} />;
       case "daemon":
-        return <DaemonSessionRow session={r.child!} group={r.scope === "sidebar-recents" ? "recents" : "workspaces"} nested={r.nested} />;
+        return <DaemonSessionRow session={own().child!} group={own().scope === "sidebar-recents" ? "recents" : "workspaces"} nested={own().nested} />;
       case "session":
-        return <SessionRow session={r.session!} cwd={r.cwd!} group={r.scope === "sidebar-recents" ? "recents" : r.scope === "sidebar-archived" ? "archived" : "workspaces"} indent={r.indent} />;
+        return <SessionRow session={own().session!} cwd={own().cwd!} group={own().scope === "sidebar-recents" ? "recents" : own().scope === "sidebar-archived" ? "archived" : "workspaces"} indent={own().indent} />;
       case "doc":
-        return <NoteRow note={r.note!} />;
+        return <NoteRow note={own().note!} />;
       case "workspaces-more":
         return (
           <BaseButton
@@ -1240,7 +1374,7 @@ function SidebarFlatRowView(props: { row: SidebarFlatRow }) {
             testID="sidebar-workspace-sessions-more"
             onPress={() => {
               animateSidebarList();
-              revealWorkspaceBatch(r.cwd!);
+              revealWorkspaceBatch(own().cwd!);
             }}
             accessibilityLabel={tr("Show more", "展开更多")}
             class={`${uiHeight(26)} w-full min-w-0 flex-row items-center rounded-md corner-squircle pl-8 pr-2.5 ${ROW_PRESS}`}
@@ -1290,7 +1424,7 @@ const recentDaemonRows = computed(
   () => {
     const ids = new Set<string>();
     for (const item of recents()) if (item.child) ids.add(item.child.id);
-    if (hasRecentDraft()) for (const child of childSessionsOfOpen()) ids.add(child.id);
+    if (hasRecentDraft()) for (const child of childTopologyOfOpen()) ids.add(child.id);
     return ids;
   },
   { equals: sameStringSet },
@@ -1327,15 +1461,24 @@ function ownsActiveSession(group: GroupId, sessionPath: string, cwd: string): bo
   return group === owner;
 }
 
+/** All saved session paths currently listed inside expanded workspace folders (shared across daemon rows). */
+const expandedWorkspaceFiles = computed<ReadonlySet<string>>(
+  () => {
+    const files = new Set<string>();
+    if (isGroupCollapsed("workspaces")) return files;
+    for (const cwd of recentFolders()) {
+      if (isWorkspaceCollapsed(cwd)) continue;
+      for (const s of sessionsOf(cwd)) files.add(s.path);
+    }
+    return files;
+  },
+  { equals: sameStringSet },
+);
+
 /** Whether a daemon session's row is nested somewhere under 工作区 right now. */
 function daemonRowInWorkspaces(ds: DaemonSession): boolean {
   if (isGroupCollapsed("workspaces")) return false;
-  const folders = recentFolders();
-  const files = new Set<string>();
-  for (const cwd of folders) {
-    if (isWorkspaceCollapsed(cwd)) continue;
-    for (const s of sessionsOf(cwd)) files.add(s.path);
-  }
+  const files = expandedWorkspaceFiles();
   const { claimed, top } = daemonTreePlace(ds, files);
   if (claimed) return true;
   if (top.id === openDaemonId() && isDraftSession()) return true;
@@ -1343,7 +1486,7 @@ function daemonRowInWorkspaces(ds: DaemonSession): boolean {
     daemonRootEarnsRow(top) &&
     (!top.file || !files.has(top.file)) &&
     !isSessionArchived(top.file) &&
-    folders.some((cwd) => !isWorkspaceCollapsed(cwd) && projectCwdOf(top.cwd, top) === cwd)
+    recentFolders().some((cwd) => !isWorkspaceCollapsed(cwd) && projectCwdOf(top.cwd, top) === cwd)
   );
 }
 
@@ -1403,13 +1546,14 @@ function projectRunningMark(
     if (!owners.some((known) => (known.personaId ?? known.id) === key)) owners.push(owner);
   };
   for (const row of rows) {
-    if (isSessionRunning(row.path) && hiddenSession(row.path)) mark(daemonSessionByFile(row.path));
+    if (isSessionRunning(row.path) && hiddenSession(row.path)) mark(daemonTopologyByFile(row.path));
   }
   for (const ds of daemonSessionsForProject(cwd)) {
-    if ((ds.status !== "working" && ds.status !== "blocked") || !hiddenDaemon(ds)) continue;
+    const status = daemonStatusOf(ds.id) ?? ds.status;
+    if ((status !== "working" && status !== "blocked") || !hiddenDaemon(ds)) continue;
     mark(ds);
   }
-  if (activeHidden && isRunning()) mark(currentDaemonSession());
+  if (activeHidden && isRunning()) mark(daemonTopologyOfId(currentDaemonId()));
   return { personaDriven: owners.length > 0 && !user, persona: owners.length === 1 && !user ? owners[0] : undefined };
 }
 
@@ -1514,7 +1658,7 @@ function sessionMenuItems(session: SessionSummary, cwd: string): MenuItem[] {
           unarchiveSession(session.path);
         },
       },
-      ...addFolderToWorkspacesItems(projectCwdOf(cwd, daemonSessionByFile(session.path))),
+      ...addFolderToWorkspacesItems(projectCwdOf(cwd, daemonTopologyByFile(session.path))),
       { type: "separator" },
       { label: tr("Delete…", "删除…"), onSelect: () => void confirmDelete(session, cwd) },
     ];
@@ -1533,7 +1677,7 @@ function sessionMenuItems(session: SessionSummary, cwd: string): MenuItem[] {
         void archiveSession(session.path, cwd);
       },
     },
-    ...addFolderToWorkspacesItems(projectCwdOf(cwd, daemonSessionByFile(session.path))),
+    ...addFolderToWorkspacesItems(projectCwdOf(cwd, daemonTopologyByFile(session.path))),
     { type: "separator" },
     { label: tr("Delete…", "删除…"), onSelect: () => void confirmDelete(session, cwd) },
   ];
@@ -1685,22 +1829,20 @@ function ProjectRow(props: { cwd: string; first: boolean; allProjects: readonly 
   /** A folded folder still says so when a run inside it keeps working off screen — active or parked, any project. */
   const hiddenRunningInside = () =>
     sessions().some((s) => isSessionRunning(s.path) && !shownInRecents(s.path)) ||
-    daemonSessionsForProject(props.cwd).some(
-      (ds) =>
-        (ds.status === "working" || ds.status === "blocked" || ds.starting === true || ds.stopping === true) &&
-        !daemonShownInRecents(ds),
-    );
+    daemonSessionsForProject(props.cwd).some((ds) => daemonRunningOf(ds.id) && !daemonShownInRecents(ds));
   const collapsedRunning = computed(
     () => collapsed() && (hiddenRunningInside() || (active() && isRunning() && !activeShownInRecents())),
   );
   const collapsedRunningMark = computed(() =>
-    projectRunningMark(
-      props.cwd,
-      sessions(),
-      (path) => !shownInRecents(path),
-      (ds) => !daemonShownInRecents(ds),
-      active() && isRunning() && !activeShownInRecents(),
-    ),
+    collapsedRunning()
+      ? projectRunningMark(
+          props.cwd,
+          sessions(),
+          (path) => !shownInRecents(path),
+          (ds) => !daemonShownInRecents(ds),
+          active() && isRunning() && !activeShownInRecents(),
+        )
+      : { personaDriven: false },
   );
   /** A folded folder surfaces an answer that finished out of sight the same way. */
   const collapsedUnread = computed(
@@ -1708,7 +1850,7 @@ function ProjectRow(props: { cwd: string; first: boolean; allProjects: readonly 
       collapsed() &&
       !collapsedRunning() &&
       (sessions().some((s) => isSessionUnread(s.path) && !shownInRecents(s.path)) ||
-        daemonSessionsForProject(props.cwd).some((ds) => ds.unread && !daemonShownInRecents(ds))),
+        daemonSessionsForProject(props.cwd).some((ds) => daemonUnreadOf(ds.id) && !daemonShownInRecents(ds))),
   );
   const startingHere = computed(
     () =>
@@ -1854,29 +1996,27 @@ function ChatWorkspaceRow(props: { first: boolean }) {
     !isGroupCollapsed("recents") && (isDraftSession() ? hasRecentDraft() : shownInRecents(openFile()));
   const hiddenRunningInside = () =>
     sessions().some((s) => isSessionRunning(s.path) && !shownInRecents(s.path)) ||
-    daemonSessionsForProject(cwd()).some(
-      (ds) =>
-        (ds.status === "working" || ds.status === "blocked" || ds.starting === true || ds.stopping === true) &&
-        !daemonShownInRecents(ds),
-    );
+    daemonSessionsForProject(cwd()).some((ds) => daemonRunningOf(ds.id) && !daemonShownInRecents(ds));
   const collapsedRunning = computed(
     () => collapsed() && (hiddenRunningInside() || (active() && isRunning() && !activeShownInRecents())),
   );
   const collapsedRunningMark = computed(() =>
-    projectRunningMark(
-      cwd(),
-      sessions(),
-      (path) => !shownInRecents(path),
-      (ds) => !daemonShownInRecents(ds),
-      active() && isRunning() && !activeShownInRecents(),
-    ),
+    collapsedRunning()
+      ? projectRunningMark(
+          cwd(),
+          sessions(),
+          (path) => !shownInRecents(path),
+          (ds) => !daemonShownInRecents(ds),
+          active() && isRunning() && !activeShownInRecents(),
+        )
+      : { personaDriven: false },
   );
   const collapsedUnread = computed(
     () =>
       collapsed() &&
       !collapsedRunning() &&
       (sessions().some((s) => isSessionUnread(s.path) && !shownInRecents(s.path)) ||
-        daemonSessionsForProject(cwd()).some((ds) => ds.unread && !daemonShownInRecents(ds))),
+        daemonSessionsForProject(cwd()).some((ds) => daemonUnreadOf(ds.id) && !daemonShownInRecents(ds))),
   );
   const startingHere = computed(
     () =>
@@ -2102,7 +2242,7 @@ function DraftSessionRow(props: { cwd: string; group: GroupId; indent?: boolean 
   const resolvedCwd = computed(() => props.cwd || activeProjectPath());
   const active = computed(() => Boolean(resolvedCwd()) && resolvedCwd() === activeProjectPath() && isDraftSession());
   const primary = computed(() => active() && ownsDraftSession(props.group, resolvedCwd()));
-  const running = computed(() => active() && (isRunning() || openDaemon()?.status === "working" || openDaemon()?.status === "blocked" || openDaemon()?.starting === true || openDaemon()?.stopping === true));
+  const running = computed(() => active() && (isRunning() || daemonRunningOf(openDaemon()?.id)));
   const selected = computed(() => primary() && activeViewName() === "chat");
   const shownTitle = signal(untracked(() => (isDraftSession() ? currentTitle() : tr("New session", "新会话"))));
   const shownAgentId = signal(untracked(activeAgentId));
@@ -2151,14 +2291,14 @@ function DraftSessionRow(props: { cwd: string; group: GroupId; indent?: boolean 
 
 function SessionRow(props: { session: SessionSummary; cwd: string; group: GroupId; indent?: boolean }) {
   const path = computed(() => props.session.path);
-  /** The daemon session behind this file — its status is the row's truth (a parent's children keep its mark too). */
-  const daemon = computed(() => daemonSessionByFile(path()));
+  /** The daemon session behind this file — structural record; live status subscribes only to its own volatile cell. */
+  const daemon = computed(() => daemonTopologyByFile(path()));
   const active = computed(
     () => !isDraftSession() && path() === openFile() && projectCwdOf(props.cwd, daemon()) === activeProjectPath(),
   );
   const owns = computed(() => ownsActiveSession(props.group, path(), props.cwd));
   const primary = computed(() => active() && owns());
-  const runningChildren = computed(() => indexedChildSessionsOf(path()).filter((c) => c.status === "working" || c.status === "blocked" || c.starting === true || c.stopping === true));
+  const runningChildren = computed(() => indexedChildSessionsOf(path()).filter((c) => daemonRunningOf(c.id)));
   const waitingHere = computed(() => runningChildren().length > 0);
   const daemonRunning = computed(() => isSessionRunning(path()) || waitingHere());
   /** The mark follows the work the row represents: the session's own driving persona first, then one agreed upon by its running children. */
@@ -2179,10 +2319,10 @@ function SessionRow(props: { session: SessionSummary; cwd: string; group: GroupI
   const running = computed(() => (active() && isRunning()) || daemonRunning());
   /** A session waiting on a person (an approval) shows the waiting mark, not the working one. */
   const blocked = computed(
-    () => !active() && (daemon()?.status === "blocked" || indexedChildSessionsOf(path()).some((c) => c.status === "blocked")),
+    () => !active() && (daemonStatusOf(daemon()?.id) === "blocked" || indexedChildSessionsOf(path()).some((c) => daemonStatusOf(c.id) === "blocked")),
   );
   /** A run that died off screen keeps its mark until the session is opened again. */
-  const failed = computed(() => !active() && !running() && daemon()?.status === "failed");
+  const failed = computed(() => !active() && !running() && daemonStatusOf(daemon()?.id) === "failed");
   /** A run that finished off screen leaves a dot until the session is opened again. */
   const unread = computed(() => !active() && !backgroundRunning() && !failed() && isSessionUnread(path()));
   const archived = computed(() => isSessionArchived(path()));
@@ -2309,15 +2449,17 @@ function SessionRow(props: { session: SessionSummary; cwd: string; group: GroupI
 /** A session the daemon started under another one (or externally without a file yet) — nested in the sidebar. */
 function DaemonSessionRow(props: { session: DaemonSession; group: GroupId; nested?: boolean }) {
   const session = () => props.session;
+  const daemonId = () => session().id;
   const file = computed(() => session().file);
   const active = computed(
-    () => session().id === openDaemonId() || (file() !== undefined && file() === openFile() && !isDraftSession()),
+    () => daemonId() === openDaemonId() || (file() !== undefined && file() === openFile() && !isDraftSession()),
   );
   const engine = computed(() => engineOf(session().agentId), { equals: sameEngine });
-  const working = computed(() => (active() && isRunning()) || session().status === "working" || session().status === "blocked" || session().starting === true || session().stopping === true);
-  const blocked = computed(() => !active() && session().status === "blocked");
-  const failed = computed(() => !active() && (session().status === "failed" || session().status === "interrupted"));
-  const unread = computed(() => session().unread && !active() && !failed() && !working());
+  const liveStatus = computed(() => daemonStatusOf(daemonId()) ?? session().status);
+  const working = computed(() => (active() && isRunning()) || daemonRunningOf(daemonId()));
+  const blocked = computed(() => !active() && liveStatus() === "blocked");
+  const failed = computed(() => !active() && (liveStatus() === "failed" || liveStatus() === "interrupted"));
+  const unread = computed(() => daemonUnreadOf(daemonId()) && !active() && !failed() && !working());
   /** A row the open session has in both groups takes the highlight in one only (`ownsDaemonRow`). */
   const primary = computed(() => active() && ownsDaemonRow(props.group, session()));
   const selected = computed(() => primary() && activeViewName() === "chat");
@@ -2407,7 +2549,7 @@ function DaemonSessionRow(props: { session: DaemonSession; group: GroupId; neste
         <Presence
           show={failed()}
           testID="sidebar-child-failed"
-          accessibilityLabel={session().status === "interrupted" ? tr("Interrupted", "已中断") : tr("Failed", "已失败")}
+          accessibilityLabel={liveStatus() === "interrupted" ? tr("Interrupted", "已中断") : tr("Failed", "已失败")}
           class="absolute inset-0 items-center justify-center"
         >
           <Icon name="alert" size={14} tone="destructive" />
@@ -2485,7 +2627,11 @@ function statusLabel(status: DaemonSession["status"], stopping = false, starting
 
 /** A daemon session's right-click: open it, stop it outright, archive it, or delete it. */
 function childMenuItems(session: DaemonSession): MenuItem[] {
-  const working = session.status === "working" || session.status === "blocked" || session.stopping === true || session.starting === true;
+  const live = untracked(() => daemonVolatileOf(session.id));
+  const status = live?.status ?? session.status;
+  const stopping = live?.stopping ?? session.stopping;
+  const starting = live?.starting ?? session.starting;
+  const working = status === "working" || status === "blocked" || stopping === true || starting === true;
   const splitTarget = daemonSplitTarget(session);
   return [
     { label: tr("Open", "打开"), onSelect: () => openDaemonSessionTab(session.id) },
@@ -2494,7 +2640,7 @@ function childMenuItems(session: DaemonSession): MenuItem[] {
     { label: tr("Split Left", "向左分屏"), onSelect: () => openSplit(splitTarget, "left") },
     { type: "separator" },
     {
-      label: session.stopping ? tr("Force stop session", "强制终止会话") : tr("Stop session", "停止会话"),
+      label: stopping ? tr("Force stop session", "强制终止会话") : tr("Stop session", "停止会话"),
       disabled: !working,
       onSelect: () => void stopDaemonSession(session.id),
     },
@@ -2524,59 +2670,19 @@ function ProjectSessions(props: { cwd: string; allProjects: readonly string[]; c
       isCurrent() &&
       listSteady() &&
       isDraftSession() &&
-      (isChatFolder(props.cwd) || folderSessions().length > 0 || props.allProjects.length > 1 || childSessionsOfOpen().length > 0),
+      (isChatFolder(props.cwd) || folderSessions().length > 0 || props.allProjects.length > 1 || childTopologyOfOpen().length > 0),
   );
 
-  let prevById = new Map<string, FolderItem>();
   let lastItems: FolderItem[] = [];
-  const reuseFolderItem = (id: string, session?: SessionSummary, child?: DaemonSession): FolderItem => {
-    const prev = prevById.get(id);
-    if (prev && prev.session === session && prev.child === child) return prev;
-    return { id, ...(session ? { session } : {}), ...(child ? { child } : {}) };
-  };
-  /** Every root row with its nested children as one unit: a batch never splits a family. */
-  const units = computed<FolderItem[][]>(
-    () => {
-      const out: FolderItem[][] = [];
-      const listed = new Set(folderSessions().map((s) => s.path));
-      const daemonRoots: DaemonSession[] = [];
-      const daemonIndex = daemonSidebarIndex();
-      for (const ds of daemonSessionsForProject(props.cwd)) {
-        if (ds.persona || !daemonIndex.rootIds.has(ds.id) || (ds.file && listed.has(ds.file))) continue;
-        if (isSessionArchived(ds.file)) continue;
-        if (!daemonRootEarnsRow(ds)) continue;
-        if (isDraftSession() && ds.id === openDaemonId()) continue;
-        daemonRoots.push(ds);
-      }
-      daemonRoots.sort((a, b) => b.lastActive - a.lastActive || b.createdAt - a.createdAt || a.id.localeCompare(b.id));
-      for (const ds of daemonRoots) {
-        out.push([
-          reuseFolderItem(`child:${ds.id}`, undefined, ds),
-          ...indexedChildSessionsOfDaemon(ds.id).map((child) => reuseFolderItem(`child:${child.id}`, undefined, child)),
-        ]);
-      }
-      for (const session of sortedFolderSessions(props.cwd)) {
-        out.push([
-          reuseFolderItem(`session:${session.path}`, session, undefined),
-          ...indexedChildSessionsOf(session.path).map((child) => reuseFolderItem(`child:${child.id}`, undefined, child)),
-        ]);
-      }
-      return out;
-    },
-    { equals: (a, b) => a.length === b.length && a.every((unit, i) => sameItems(unit, b[i] ?? [])) },
-  );
+  const units = computed<FolderItem[][]>(() => folderUnits(props.cwd), {
+    equals: (a, b) => a.length === b.length && a.every((unit, i) => sameItems(unit, b[i] ?? [])),
+  });
   /** Opening a session past the visible batches reveals through the batch holding it — and keeps it there. */
   effect(() => {
     const file = openFile();
     const daemonId = openDaemonId();
     if (!file && !daemonId) return;
-    const index = units().findIndex((unit) =>
-      unit.some(
-        (item) =>
-          (item.session && item.session.path === file) ||
-          (item.child && (item.child.id === daemonId || (item.child.file !== undefined && item.child.file === file))),
-      ),
-    );
+    const index = findUnitIndex(units(), file, daemonId);
     if (index >= 0) ensureWorkspaceBatches(props.cwd, Math.ceil((index + 1) / WORKSPACE_SESSION_BATCH));
   });
   const hiddenUnits = computed(() => Math.max(0, units().length - workspaceBatchCount(props.cwd) * WORKSPACE_SESSION_BATCH));
@@ -2586,16 +2692,13 @@ function ProjectSessions(props: { cwd: string; allProjects: readonly string[]; c
       const rows = units()
         .slice(0, workspaceBatchCount(props.cwd) * WORKSPACE_SESSION_BATCH)
         .flat();
-      const nextById = new Map<string, FolderItem>();
-      for (const item of rows) nextById.set(item.id, item);
-      prevById = nextById;
       lastItems = rows;
       return rows;
     },
     { equals: sameItems },
   );
 
-  const draftChildren = computed(() => (hasDraft() ? childSessionsOfOpen() : []), { equals: sameItems });
+  const draftChildren = computed(() => (hasDraft() ? childTopologyOfOpen() : []), { equals: sameItems });
   return (
     <View ref={(ref) => registerDropList(`ws:${props.cwd}`, ref)}>
       <Reveal open={hasDraft()} instant={props.collapsed() || draftGraduated()}>
@@ -2780,19 +2883,31 @@ function NoteRow(props: { note: NoteSummary }) {
 /** The scrollable tree: 工作区's project folders, 最近's sessions, 文档's Markdown notes, and 已归档's tucked-away sessions. */
 function SidebarTree() {
   // Opening a session past a workspace's visible batches reveals through the batch holding it — and keeps it there.
+  // Tracks topology-tier `folderUnits(...)` (never 150ms volatile daemon cells), so async workspace loads and newly
+  // inserted sessions pushing the active session past batch 1 expand batches automatically at zero steady-state cost.
   effect(() => {
     const file = openFile();
     const daemonId = openDaemonId();
     if (!file && !daemonId) return;
-    for (const cwd of [...projects(), chatFolder()]) {
-      const index = folderUnits(cwd).findIndex((unit) =>
-        unit.some(
-          (item) =>
-            (item.session && item.session.path === file) ||
-            (item.child && (item.child.id === daemonId || (item.child.file !== undefined && item.child.file === file))),
-        ),
-      );
-      if (index >= 0) ensureWorkspaceBatches(cwd, Math.ceil((index + 1) / WORKSPACE_SESSION_BATCH));
+    const targetDaemon = daemonId ? daemonTopologyOfId(daemonId) : daemonTopologyByFile(file);
+    if (targetDaemon?.persona) return;
+    const pending = pendingSession();
+    const targetCwd =
+      (targetDaemon ? projectCwdOf(targetDaemon.cwd, targetDaemon) : undefined) ??
+      (pending?.cwd ? projectCwdOf(pending.cwd) : undefined) ??
+      activeProjectPath();
+    const revealIn = (cwd: string): boolean => {
+      const index = findUnitIndex(folderUnits(cwd), file, daemonId);
+      if (index >= 0) {
+        ensureWorkspaceBatches(cwd, Math.ceil((index + 1) / WORKSPACE_SESSION_BATCH));
+        return true;
+      }
+      return false;
+    };
+    if (targetCwd && revealIn(targetCwd)) return;
+    if (isDraftSession()) return;
+    for (const cwd of recentFolders()) {
+      if (cwd !== targetCwd && revealIn(cwd)) return;
     }
   });
 

@@ -1,7 +1,10 @@
-import { expect, open, test } from "nsh/test";
+import { afterAll, expect, open, test } from "nsh/test";
 import type { OpenOptions } from "nsh/test";
+import { removeTempDirs, tempDir } from "./tests/temp-tree";
 import { resolve } from "path";
 import { pathToFileURL } from "url";
+
+afterAll(removeTempDirs);
 
 /** Opens the app on the scripted Pi (Harness.tsx) as a desktop window. */
 const launch = (scenario = "welcome", options: OpenOptions = {}) =>
@@ -90,7 +93,7 @@ test("switches sessions and starts a new one", async () => {
 });
 
 test("a chat runs in the app's own special workspace under Workspaces, never persisted as a project", async () => {
-  const dir = `/tmp/pipi-chat-${Date.now()}`;
+  const dir = tempDir("pipi-chat");
   const app = await launch("welcome", { storage: { "harness.scenario": "welcome", "harness.dataDir": dir } });
   await app.waitFor("text:What are we building?");
   // Sidebar top keeps only New session; Chat lives as a special workspace inside Workspaces.
@@ -119,7 +122,7 @@ test("a chat runs in the app's own special workspace under Workspaces, never per
 });
 
 test("a blank tab comes back in the folder it was left in", async () => {
-  const app = await launch("welcome", { storage: { "harness.scenario": "welcome", "harness.dataDir": `/tmp/pipi-chat-tab-${Date.now()}` } });
+  const app = await launch("welcome", { storage: { "harness.scenario": "welcome", "harness.dataDir": tempDir("pipi-chat-tab") } });
   await app.waitFor("text:What are we building?");
   await app.press("id:sidebar-workspaces >> id:sidebar-chat-workspace");
   await app.waitFor("text:What's on your mind?");
@@ -143,7 +146,7 @@ test("a blank tab comes back in the folder it was left in", async () => {
 });
 
 test("the blank tab a closed chat leaves stays a chat", async () => {
-  const app = await launch("welcome", { storage: { "harness.scenario": "welcome", "harness.dataDir": `/tmp/pipi-chat-close-${Date.now()}` } });
+  const app = await launch("welcome", { storage: { "harness.scenario": "welcome", "harness.dataDir": tempDir("pipi-chat-close") } });
   await app.waitFor("text:What are we building?");
   await app.press("id:sidebar-workspaces >> id:sidebar-chat-workspace");
   await app.type("label:Message", "make a plan");

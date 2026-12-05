@@ -59,7 +59,7 @@ import {
   notes,
   notesDir,
   refreshNotes,
-  syncDocs,
+  syncDoc,
 } from "./docs";
 import { forgetDocRank, prefsReady, setGroupCollapsed, setOpenTabs, storedOpenTabs } from "./prefs";
 import { appForeground } from "../ui/motion";
@@ -931,21 +931,124 @@ docOpener.open = async (path) => {
 };
 
 /**
- * While agents work, the open documents look at their files: one asked to
- * rewrite a paragraph writes the file, and the document takes it in as it
- * lands — and once more when the work ends.
+ * Whether any open tab holds a document — a boolean, so a document tab moved
+ * on the strip, a chat tab opened beside it, or any other change to the tabs'
+ * order never re-runs the watch below and never discards its cadence.
+ */
+export const hasDocTabs = computed(() => tabs().some((t) => t.kind === "doc"));
+
+const splitDocPathSource = signal<{ read: () => string | undefined } | undefined>(undefined);
+
+/**
+ * Connects the split pane's visible document path to the disk watch without
+ * introducing a `store/tabs ↔ store/split` module import cycle.
+ */
+export function registerSplitDocPathReader(read: () => string | undefined) {
+  splitDocPathSource.set({ read });
+}
+
+/**
+ * Every document currently visible on screen — primary pane and/or split pane
+ * (except when Settings covers the workspace). Serialized to a primitive key so
+ * switching between chats while a split document stays open, or reordering tabs,
+ * keeps the exact same value and never restarts the watch.
+ */
+const visibleDocPathsKey = computed(() => {
+  const view = currentView();
+  if (view.name === "settings") return "";
+  const primary = view.name === "doc" ? view.docId : undefined;
+  const splitDoc = splitDocPathSource()?.read();
+  if (!primary && !splitDoc) return "";
+  if (primary && splitDoc && splitDoc !== primary) return `${primary}\0${splitDoc}`;
+  return primary ?? splitDoc ?? "";
+});
+
+/** Deduplicated list of document paths currently visible across primary + split view. */
+export function visibleDocPaths(): string[] {
+  const key = visibleDocPathsKey();
+  return key ? key.split("\0") : [];
+}
+
+/** Boolean daemon-activity gate so unrelated `1 → 2` / `2 → 1` daemon count changes never restart the watch. */
+const hasActiveDaemonSession = computed(() => activeDaemonSessionCount() > 0);
+const anyAgentWorking = computed(() => isRunning() || hasActiveDaemonSession());
+
+/** How soon the file is looked at again after a look that took a write in: an
+ * agent editing a document writes several times in a row, and each landing
+ * pulls the next look in close. */
+const DOC_WATCH_FAST_MS = 400;
+/** How long a look that found nothing waits before the next one, and the ceiling
+ * that wait backs off to while an agent works but writes nothing. */
+const DOC_WATCH_IDLE_MS = 1600;
+const DOC_WATCH_IDLE_MAX_MS = 6000;
+
+/** Test-only instrumentation: how many times the document in front was read, and
+ * how many looks are armed, so a test can prove nothing wakes where nothing can
+ * be seen — and that a tab reorder never starts a burst of re-reads.
+ *
+ * There is no file watch to drive this from: `nsh` exposes `fs/promises` only
+ * (`readFile`, `stat`, `readdir`, `exists`, `writeFile`, …) and no `fs.watch` /
+ * `FileSystem.watch` in any form, so a document cannot be told its file was
+ * written. What it can do is look only where looking can matter, and as rarely
+ * as the file allows. */
+export const docWatchProbe = { starts: 0, looks: 0, active: 0 };
+
+/**
+ * While agents work, every visible document (primary pane and/or split pane)
+ * looks at its file: one asked to rewrite a paragraph writes the file, and the
+ * document takes it in as it lands. It looks on an event — agents starting or
+ * stopping, the window coming back, another document coming forward — and then
+ * only as often as the file is actually moving: 400ms through a burst of
+ * writes, backing off by half again to 6s while an agent works and writes
+ * nothing. No document on screen, no agent working, or a window nobody can see
+ * arms nothing at all.
  */
 effect(() => {
   if (!appForeground()) return;
-  if (!tabs().some((t) => t.kind === "doc")) return;
-  if (!isRunning() && activeDaemonSessionCount() === 0) return;
-  // Agents that wrote while nobody could see the window are caught up the frame
-  // it comes back, then on the interval — never on a timer nobody can see.
-  void syncDocs();
-  const timer = setInterval(() => void syncDocs(), 1200);
+  if (!anyAgentWorking()) return;
+  const key = visibleDocPathsKey();
+  if (!key) return;
+  const paths = key.split("\0");
+  let cancelled = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  /** The wait after a look that found nothing: slower than the old fixed 1.2s
+   * beat the moment an agent goes quiet, and half again more wakeups removed
+   * each look after it. */
+  let idleWait = DOC_WATCH_IDLE_MS;
+  docWatchProbe.starts++;
+  const look = () => {
+    timer = undefined;
+    docWatchProbe.looks++;
+    const before = paths.map((path) => untracked(() => docAt(path)?.updateSeq() ?? 0));
+    void Promise.all(paths.map((path) => syncDoc(path).catch(() => undefined))).then(() => {
+      if (cancelled) return;
+      const landed = paths.some((path, index) => untracked(() => docAt(path)?.updateSeq() ?? 0) !== before[index]);
+      const wait = landed ? DOC_WATCH_FAST_MS : idleWait;
+      idleWait = landed ? DOC_WATCH_IDLE_MS : Math.min(Math.round(idleWait * 1.5), DOC_WATCH_IDLE_MAX_MS);
+      docWatchProbe.active++;
+      timer = setTimeout(() => {
+        docWatchProbe.active = Math.max(0, docWatchProbe.active - 1);
+        look();
+      }, wait);
+    });
+  };
+  untracked(look);
   cleanup(() => {
-    clearInterval(timer);
-    void syncDocs();
+    cancelled = true;
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+      docWatchProbe.active = Math.max(0, docWatchProbe.active - 1);
+    }
+    // An agent that just went quiet wrote its last line after the last look:
+    // read the file once more, as long as the reader is still looking at it.
+    // Leaving the foreground or the document is caught up when it comes back.
+    if (!untracked(anyAgentWorking) && untracked(appForeground)) {
+      const stillVisible = new Set(untracked(visibleDocPaths));
+      for (const path of paths) {
+        if (stillVisible.has(path)) void syncDoc(path);
+      }
+    }
   });
 });
 

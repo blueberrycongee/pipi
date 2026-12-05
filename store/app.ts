@@ -342,10 +342,89 @@ const currentAgentId = signal<string>("pi");
 const currentRuntimeMode = signal<RuntimeMode>("full-access");
 const pendingHandoff = signal<{ fromAgent: string; toAgent: string; context: string } | undefined>(undefined);
 const gitInfo = signal<{ isGitRepo: boolean; root?: string; branch?: string; dirty?: boolean; worktrees?: WorktreeInfo[] }>({ isGitRepo: false });
+/** Volatile per-session runtime state updated on every 150ms daemon push without disturbing structural topology. */
+export interface DaemonVolatileState {
+  status: DaemonSession["status"];
+  activity?: DaemonSession["activity"];
+  stopping?: boolean;
+  stopRequested?: boolean;
+  starting?: boolean;
+  error?: string;
+  unread: boolean;
+  unreadCount?: number;
+  loaded: boolean;
+  lastActive: number;
+}
+
+function extractDaemonVolatile(session: DaemonSession): DaemonVolatileState {
+  return {
+    status: session.status,
+    ...(session.activity !== undefined ? { activity: session.activity } : {}),
+    ...(session.stopping !== undefined ? { stopping: session.stopping } : {}),
+    ...(session.stopRequested !== undefined ? { stopRequested: session.stopRequested } : {}),
+    ...(session.starting !== undefined ? { starting: session.starting } : {}),
+    ...(session.error !== undefined ? { error: session.error } : {}),
+    unread: session.unread,
+    ...(session.unreadCount !== undefined ? { unreadCount: session.unreadCount } : {}),
+    loaded: session.loaded,
+    lastActive: session.lastActive,
+  };
+}
+
+function sameDaemonVolatile(a: DaemonVolatileState, b: DaemonVolatileState): boolean {
+  return (
+    a.status === b.status &&
+    a.activity === b.activity &&
+    a.stopping === b.stopping &&
+    a.stopRequested === b.stopRequested &&
+    a.starting === b.starting &&
+    a.error === b.error &&
+    a.unread === b.unread &&
+    a.unreadCount === b.unreadCount &&
+    a.loaded === b.loaded &&
+    a.lastActive === b.lastActive
+  );
+}
+
+function isDaemonSessionBusy(session: Pick<DaemonVolatileState, "status" | "starting" | "stopping">): boolean {
+  return session.status === "working" || session.status === "blocked" || session.starting === true || session.stopping === true;
+}
+
+/** Whether a non-persona session's volatile state earns it a sidebar root row (`daemonRootEarnsRow`). */
+function daemonVolatileEarnsRow(session: DaemonSession): boolean {
+  return !session.persona && (session.status !== "idle" || session.unread === true);
+}
+
+/** Whether a non-persona session's volatile state keeps an unlisted/ephemeral run surfaced in Recent. */
+function daemonVolatileNeedsAttention(session: DaemonSession): boolean {
+  return (
+    !session.persona &&
+    (session.status === "working" ||
+      session.status === "blocked" ||
+      session.starting === true ||
+      session.stopping === true ||
+      session.unread === true ||
+      (!isEphemeralWorkspacePath(session.cwd) && (session.status === "failed" || session.status === "interrupted")))
+  );
+}
+
 /** Every session the daemon has told the app about, pushed whole on each registry change. */
 const daemonSessionList = signal<DaemonSession[]>([]);
 /** Incrementally maintained id → row index mirror of `daemonSessionList`: control-plane upserts never scan it. */
 const daemonSessionPositions = new Map<string, number>();
+/** Structural topology tier: changes ONLY on add/remove, structural field edits, or visibility-bit flips. */
+const daemonTopologyList = signal<DaemonSession[]>([]);
+/** Incrementally maintained id → row index mirror of `daemonTopologyList`. */
+const daemonTopologyPositions = new Map<string, number>();
+/** Per-ID volatile reactive cells (`O(1)` updates on 150ms daemon pushes; zero topology blast radius). */
+const daemonVolatileCells = new Map<string, ReturnType<typeof signal<DaemonVolatileState | undefined>>>();
+/** Per-ID full-record reactive cells so `daemonSessionOfId(id)` subscribes only to `id`. */
+const daemonLiveCells = new Map<string, ReturnType<typeof signal<DaemonSession | undefined>>>();
+/** Incremental count of busy daemon sessions (`status` working/blocked, `starting`, or `stopping`). */
+const activeDaemonCount = signal(0);
+/** The last daemon we were talking to exited: its registry is stale until a replacement publishes its own. */
+let daemonExitedSinceHydration = false;
+
 function setDaemonSessionList(next: DaemonSession[]) {
   daemonSessionPositions.clear();
   next.forEach((session, index) => daemonSessionPositions.set(session.id, index));
@@ -357,6 +436,50 @@ function daemonSessionPosition(list: readonly DaemonSession[], id: string): numb
   const found = list.findIndex((session) => session.id === id);
   if (found >= 0) daemonSessionPositions.set(id, found);
   return found;
+}
+function setDaemonTopologyList(next: DaemonSession[]) {
+  daemonTopologyPositions.clear();
+  next.forEach((session, index) => daemonTopologyPositions.set(session.id, index));
+  daemonTopologyList.set(next);
+}
+function daemonTopologyPosition(list: readonly DaemonSession[], id: string): number {
+  const indexed = daemonTopologyPositions.get(id);
+  if (indexed !== undefined && list[indexed]?.id === id) return indexed;
+  const found = list.findIndex((session) => session.id === id);
+  if (found >= 0) daemonTopologyPositions.set(id, found);
+  return found;
+}
+function setDaemonVolatileAndLive(session: DaemonSession, volatile?: DaemonVolatileState) {
+  const nextVolatile = volatile ?? extractDaemonVolatile(session);
+  const existingVol = daemonVolatileCells.get(session.id);
+  if (existingVol) {
+    existingVol.set(nextVolatile);
+  } else {
+    daemonVolatileCells.set(
+      session.id,
+      signal<DaemonVolatileState | undefined>(nextVolatile, {
+        equals: (a, b) => (a === b ? true : a !== undefined && b !== undefined && sameDaemonVolatile(a, b)),
+      }),
+    );
+  }
+  const existingLive = daemonLiveCells.get(session.id);
+  if (existingLive) {
+    existingLive.set(session);
+  } else {
+    daemonLiveCells.set(session.id, signal<DaemonSession | undefined>(session));
+  }
+}
+function deleteDaemonCells(sessionId: string) {
+  const vol = daemonVolatileCells.get(sessionId);
+  if (vol) {
+    daemonVolatileCells.delete(sessionId);
+    vol.set(undefined);
+  }
+  const live = daemonLiveCells.get(sessionId);
+  if (live) {
+    daemonLiveCells.delete(sessionId);
+    live.set(undefined);
+  }
 }
 /** The daemon session the open conversation is attached to. */
 const openDaemonId = signal<string | undefined>(undefined);
@@ -524,11 +647,12 @@ export const archivedSessionItems = computed<ArchivedSessionItem[]>(() => {
   }
   // A session started under another may be listed under no open folder (a worktree's, a folder since closed):
   // the daemon's record of it stands in for the summary, so what was archived from the tree is in the archive.
-  for (const held of daemonSessionList()) {
+  for (const held of daemonTopologyList()) {
     const meta = held.file ? map[held.file] : undefined;
     if (!held.file || !meta || meta.gone || seen.has(held.file)) continue;
     seen.add(held.file);
     const named = held.title && held.title !== "New session" ? titleWords(held.title).replace(/\s+/g, " ").trim() : "";
+    const lastActive = untracked(() => daemonVolatileOf(held.id)?.lastActive ?? held.lastActive);
     out.push({
       id: `archived:${held.file}`,
       session: {
@@ -538,11 +662,11 @@ export const archivedSessionItems = computed<ArchivedSessionItem[]>(() => {
         firstMessage: named,
         messageCount: 0,
         created: held.createdAt,
-        modified: held.lastActive,
+        modified: lastActive,
         agentId: held.agentId,
       },
       cwd: meta.cwd || projectCwdOf(held.cwd, held),
-      archivedAt: meta.archivedAt || held.lastActive,
+      archivedAt: meta.archivedAt || lastActive,
     });
   }
   out.sort((a, b) => b.archivedAt - a.archivedAt || b.session.modified - a.session.modified);
@@ -904,15 +1028,16 @@ async function headFor<T>(goal: Heading, work: () => Promise<T>): Promise<T> {
 
 /** Whether a session is working, on screen or in the background (the daemon says so, not the screen). */
 export function isSessionRunning(path: string) {
-  const known = daemonSessionByFile(path);
-  const daemonBusy = known?.status === "working" || known?.status === "blocked" || known?.starting === true || known?.stopping === true;
+  const known = daemonTopologyByFile(path);
+  const daemonBusy = known ? daemonRunningOf(known.id) : false;
   if (path === activeSessionFile()) return hasActiveOrQueuedWork() || daemonBusy;
   return daemonBusy;
 }
 
 /** Whether a background run finished with something the user has not seen yet. */
 export function isSessionUnread(path: string) {
-  return daemonSessionByFile(path)?.unread === true || unreadSessionsSet().has(path);
+  const known = daemonTopologyByFile(path);
+  return (known ? daemonUnreadOf(known.id) : false) || unreadSessionsSet().has(path);
 }
 
 function markSessionUnread(path: string) {
@@ -923,7 +1048,8 @@ function markSessionUnread(path: string) {
 function markSessionRead(path: string | undefined) {
   if (!path) return;
   const inUnread = unreadSessionsSet().has(path);
-  const wasUnread = inUnread || daemonSessionByFile(path)?.unread === true;
+  const known = daemonTopologyByFile(path);
+  const wasUnread = inUnread || (known ? daemonUnreadOf(known.id) : false);
   if (wasUnread) dirtyVisitedFiles.add(path);
   if (inUnread) unreadSessions.set(unreadSessions().filter((p) => p !== path));
 }
@@ -933,11 +1059,14 @@ function markSessionRead(path: string | undefined) {
 /** Every session in the daemon's registry: the app's own, agent-started children, compare runs. */
 export const daemonSessions = () => daemonSessionList();
 
-const daemonIndex = computed(() => {
+/** Structural daemon topology: only updates on add/remove, structural field edits, or visibility-bit flips. */
+export const daemonSessionTopology = () => daemonTopologyList();
+
+const daemonTopologyIndex = computed(() => {
   const byId = new Map<string, DaemonSession>();
   const byFile = new Map<string, DaemonSession>();
   const byParent = new Map<string, DaemonSession[]>();
-  for (const s of daemonSessionList()) {
+  for (const s of daemonTopologyList()) {
     byId.set(s.id, s);
     if (s.file && !byFile.has(s.file)) byFile.set(s.file, s);
     if (s.parentId) {
@@ -949,9 +1078,58 @@ const daemonIndex = computed(() => {
   return { byId, byFile, byParent };
 });
 
+/** Structural record for `id` (subscribes only to topology, never to 150ms volatile pushes). */
+export function daemonTopologyOfId(id: string | undefined): DaemonSession | undefined {
+  return id ? daemonTopologyIndex().byId.get(id) : undefined;
+}
+
+/** Structural record for `path` (subscribes only to topology, never to 150ms volatile pushes). */
+export function daemonTopologyByFile(path: string | undefined): DaemonSession | undefined {
+  return path ? daemonTopologyIndex().byFile.get(path) : undefined;
+}
+
+/** Live per-ID volatile daemon state (`status`, `activity`, `unread`, `stopping`, `starting`, `lastActive`, etc.). */
+export function daemonVolatileOf(id: string | undefined): DaemonVolatileState | undefined {
+  if (!id) return undefined;
+  const cell = daemonVolatileCells.get(id);
+  if (cell) return cell();
+  const topo = daemonTopologyIndex().byId.get(id);
+  return topo ? extractDaemonVolatile(topo) : undefined;
+}
+
+/** Live daemon `status` for `id` (subscribes only to `id`'s volatile cell). */
+export function daemonStatusOf(id: string | undefined): DaemonSession["status"] | undefined {
+  return daemonVolatileOf(id)?.status;
+}
+
+/** Whether `id` is currently busy (`working`, `blocked`, `starting`, or `stopping`). */
+export function daemonRunningOf(id: string | undefined): boolean {
+  const vol = daemonVolatileOf(id);
+  return vol !== undefined && isDaemonSessionBusy(vol);
+}
+
+/** Whether `id` has an unread notice. */
+export function daemonUnreadOf(id: string | undefined): boolean {
+  return daemonVolatileOf(id)?.unread === true;
+}
+
+/** Numeric unread count for `id`. */
+export function daemonUnreadCountOf(id: string | undefined): number {
+  const vol = daemonVolatileOf(id);
+  if (!vol) return 0;
+  const raw = vol.unreadCount;
+  const count = typeof raw === "number" && Number.isFinite(raw) ? Math.floor(raw) : vol.unread ? 1 : 0;
+  return Math.max(0, count);
+}
+
+/** Whether `id` is currently stopping. */
+export function daemonStoppingOf(id: string | undefined): boolean {
+  return daemonVolatileOf(id)?.stopping === true;
+}
+
 /** Personal agents in their natural creation order, before the user's pinned order is laid over them. */
 const naturalPersonalAgents = computed(
-  () => daemonSessionList().filter((s) => s.persona).sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id)),
+  () => daemonTopologyList().filter((s) => s.persona).sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id)),
   { equals: sameArrayRefs },
 );
 
@@ -1073,14 +1251,20 @@ function rememberWorkspace(path: string) {
   if (!isPersonaFolder(path)) listWorkspace(path);
 }
 
-/** A daemon session by its daemon id. */
-export function daemonSessionOfId(id: string | undefined) {
-  return id ? daemonIndex().byId.get(id) : undefined;
+/** A daemon session by its daemon id (subscribes only to that id's live cell). */
+export function daemonSessionOfId(id: string | undefined): DaemonSession | undefined {
+  if (!id) return undefined;
+  const cell = daemonLiveCells.get(id);
+  if (cell) return cell();
+  return daemonTopologyIndex().byId.get(id);
 }
 
-/** A daemon session by the session file it holds. */
-export function daemonSessionByFile(path: string | undefined) {
-  return path ? daemonIndex().byFile.get(path) : undefined;
+/** A daemon session by the session file it holds (subscribes only to topology + that id's live cell). */
+export function daemonSessionByFile(path: string | undefined): DaemonSession | undefined {
+  if (!path) return undefined;
+  const topo = daemonTopologyIndex().byFile.get(path);
+  if (!topo) return undefined;
+  return daemonLiveCells.get(topo.id)?.() ?? topo;
 }
 
 /**
@@ -1091,7 +1275,7 @@ export function daemonSessionByFile(path: string | undefined) {
  */
 export function drivingPersonaOf(session: DaemonSession | undefined): DaemonSession | undefined {
   if (!session) return undefined;
-  const { byId } = daemonIndex();
+  const { byId } = daemonTopologyIndex();
   const seen = new Set<string>();
   const visit = (cur: DaemonSession | undefined): DaemonSession | undefined => {
     if (!cur || seen.has(cur.id)) return undefined;
@@ -1139,14 +1323,10 @@ export function nextUnusedPersonaCoat(preference = ""): CoatId {
   return unusedPersonaCoat(personalAgents(), pipCoat(), preference);
 }
 
-/**
- * Cycle-safe depth-first walk of every descendant session under `rootId`.
- * `listed` leaves out what the reader archived, with everything under it: the
- * tree as the sidebar shows it. Work is counted on the whole tree.
- */
-export function descendantSessionsOf(rootId: string | undefined, listed = false): DaemonSession[] {
+/** Structural descendant walk under `rootId` (subscribes only to topology, never to volatile cells). */
+export function descendantTopologyOf(rootId: string | undefined, listed = false): DaemonSession[] {
   if (!rootId) return [];
-  const { byParent } = daemonIndex();
+  const { byParent } = daemonTopologyIndex();
   const out: DaemonSession[] = [];
   const seen = new Set<string>([rootId]);
   const visit = (pid: string) => {
@@ -1163,6 +1343,17 @@ export function descendantSessionsOf(rootId: string | undefined, listed = false)
   };
   visit(rootId);
   return out;
+}
+
+/**
+ * Cycle-safe depth-first walk of every descendant session under `rootId`.
+ * `listed` leaves out what the reader archived, with everything under it: the
+ * tree as the sidebar shows it. Work is counted on the whole tree.
+ */
+export function descendantSessionsOf(rootId: string | undefined, listed = false): DaemonSession[] {
+  const topo = descendantTopologyOf(rootId, listed);
+  if (!topo.length) return topo;
+  return topo.map((s) => daemonLiveCells.get(s.id)?.() ?? s);
 }
 
 /** Sessions started under `sessionId` (every nested generation in tree order). */
@@ -1184,7 +1375,7 @@ export function daemonSessionNeedsAttention(ds: DaemonSession, openIds: Readonly
 
 export function sidebarSessionParent(session: DaemonSession | undefined): string | undefined {
   const parentId = session?.parentId;
-  return daemonSessionOfId(parentId)?.persona ? undefined : parentId;
+  return daemonTopologyOfId(parentId)?.persona ? undefined : parentId;
 }
 
 export function sidebarSessionDepth(session: DaemonSession): number {
@@ -1195,7 +1386,7 @@ export function sidebarSessionDepth(session: DaemonSession): number {
   while (parentId && !seen.has(parentId)) {
     seen.add(parentId);
     depth++;
-    const parent = daemonSessionOfId(parentId);
+    const parent = daemonTopologyOfId(parentId);
     if (!parent) break;
     cur = parent;
     parentId = sidebarSessionParent(cur);
@@ -1210,7 +1401,7 @@ export function sidebarSessionDepth(session: DaemonSession): number {
  * the session itself when it stands alone.
  */
 export function daemonTreePlace(session: DaemonSession, files: ReadonlySet<string>): { claimed?: DaemonSession; top: DaemonSession } {
-  const { byId } = daemonIndex();
+  const { byId } = daemonTopologyIndex();
   const seen = new Set<string>([session.id]);
   let cur = session;
   while (cur.parentId && !seen.has(cur.parentId)) {
@@ -1242,7 +1433,7 @@ export function daemonRootEarnsRow(session: DaemonSession): boolean {
 /** Sessions started under the session whose file is `path`, nested in the sidebar under it. */
 export function childSessionsOf(path: string | undefined): DaemonSession[] {
   if (!path) return [];
-  const own = daemonSessionByFile(path);
+  const own = daemonTopologyByFile(path);
   return descendantSessionsOf(own?.id, true);
 }
 
@@ -1255,6 +1446,15 @@ export function childSessionsOfOpen(): DaemonSession[] {
   return descendantSessionsOf(id, true);
 }
 
+/** Structural children under the OPEN draft session (subscribes only to topology, not child volatile ticks). */
+export function childTopologyOfOpen(): DaemonSession[] {
+  const id = openDaemonId();
+  if (!id) return [];
+  const file = openFile();
+  if (file && savedSessionPaths().has(file)) return [];
+  return descendantTopologyOf(id, true);
+}
+
 /** Maps a child worktree directory back to its owning project folder so child worktrees don't clutter Workspaces. */
 export function projectCwdOf(cwd: string, session?: DaemonSession): string {
   if (!cwd) return cwd;
@@ -1265,7 +1465,7 @@ export function projectCwdOf(cwd: string, session?: DaemonSession): string {
   const layoutBase = pipiWorktreeBaseCwd(cwd);
   if (layoutBase) return layoutBase;
   if (session?.parentId && isPipiWorktreePath(cwd)) {
-    const { byId } = daemonIndex();
+    const { byId } = daemonTopologyIndex();
     const seen = new Set<string>([session.id]);
     let cur: DaemonSession | undefined = session;
     while (cur?.parentId && !seen.has(cur.parentId)) {
@@ -1358,16 +1558,16 @@ export const activePersonaSession = computed(() => {
   const holdingSurface = isHoldingSurface();
   const visibleDaemonId = visibleSurfaceDaemonId();
   if (holdingSurface && visibleDaemonId) {
-    const shown = daemonSessionOfId(visibleDaemonId);
+    const shown = daemonTopologyOfId(visibleDaemonId);
     return shown?.persona ? shown : undefined;
   }
   const target = !holdingSurface ? heading() : undefined;
   if (target) {
-    const ds = target.daemonId ? daemonSessionOfId(target.daemonId) : daemonSessionByFile(target.file);
+    const ds = target.daemonId ? daemonTopologyOfId(target.daemonId) : daemonTopologyByFile(target.file);
     if (ds?.persona) return ds;
     return undefined;
   }
-  const current = currentDaemonSession();
+  const current = daemonTopologyOfId(openDaemonId());
   return current?.persona ? current : undefined;
 });
 
@@ -1408,15 +1608,15 @@ export const currentChildSessions = computed<DaemonSession[]>(() => {
 export const activeProjectPath = computed(() => {
   const target = heading();
   if (target) {
-    const ds = target.daemonId ? daemonSessionOfId(target.daemonId) : daemonSessionByFile(target.file);
+    const ds = target.daemonId ? daemonTopologyOfId(target.daemonId) : daemonTopologyByFile(target.file);
     return projectCwdOf(target.cwd, ds);
   }
-  return projectCwdOf(workspace(), currentDaemonSession());
+  return projectCwdOf(workspace(), daemonTopologyOfId(openDaemonId()));
 });
 
 /** The session that started the session whose file is `path`, for the title bar's parent tag. */
 export function sessionParentOf(path: string | undefined): { id: string; file?: string; cwd: string; title: string } | undefined {
-  const { byId, byFile } = daemonIndex();
+  const { byId, byFile } = daemonTopologyIndex();
   const own = path ? byFile.get(path) : undefined;
   const parent = own?.parentId ? byId.get(own.parentId) : undefined;
   return parent ? { id: parent.id, file: parent.file, cwd: parent.cwd, title: daemonSessionTitle(parent) } : undefined;
@@ -1424,11 +1624,11 @@ export function sessionParentOf(path: string | undefined): { id: string; file?: 
 
 /** The parent of whichever session is currently open on screen (works with or without a session file). */
 export const currentParentSession = computed((): { id: string; file?: string; cwd: string; title: string } | undefined => {
-  const { byId, byFile } = daemonIndex();
+  const { byId, byFile } = daemonTopologyIndex();
   const target = heading();
   const own = target
     ? (target.daemonId ? byId.get(target.daemonId) : target.file ? byFile.get(target.file) : undefined)
-    : (daemonSessionOfId(openDaemonId()) ?? (openFile() ? byFile.get(openFile()!) : undefined));
+    : (daemonTopologyOfId(openDaemonId()) ?? (openFile() ? byFile.get(openFile()!) : undefined));
   const parent = own?.parentId ? byId.get(own.parentId) : undefined;
   return parent ? { id: parent.id, file: parent.file, cwd: parent.cwd, title: daemonSessionTitle(parent) } : undefined;
 });
@@ -1444,21 +1644,19 @@ export const waitingCount = computed(() => {
   // still-visible surface does.
   const id = holdingSurface
     ? visibleSurfaceDaemonId()
-    : ((target ? (target.daemonId ?? daemonSessionByFile(target.file)?.id) : undefined) ?? openDaemonId());
-  return descendantSessionsOf(id).filter((session) => session.status === "working" || session.status === "blocked" || session.starting === true || session.stopping === true).length;
+    : ((target ? (target.daemonId ?? daemonTopologyByFile(target.file)?.id) : undefined) ?? openDaemonId());
+  return descendantTopologyOf(id).filter((session) => daemonRunningOf(session.id)).length;
 });
 
 /** Count of all daemon sessions currently running or waiting on confirmation across the machine. */
-export const activeDaemonSessionCount = computed(
-  () => daemonSessionList().filter((session) => session.status === "working" || session.status === "blocked" || session.starting === true || session.stopping === true).length,
-);
+export const activeDaemonSessionCount = () => activeDaemonCount();
 
 /** The highest runtime permission mode the open session is allowed to hold (clamped by all ancestors). */
 export const currentRuntimeCeiling = computed<RuntimeMode>(() => {
-  const { byId } = daemonIndex();
+  const { byId } = daemonTopologyIndex();
   const seen = new Set<string>();
   let ceiling: RuntimeMode = "full-access";
-  let cur = currentDaemonSession();
+  let cur = daemonTopologyOfId(openDaemonId());
   if (cur) seen.add(cur.id);
   while (cur?.parentId && !seen.has(cur.parentId)) {
     seen.add(cur.parentId);
@@ -2726,13 +2924,24 @@ export function daemonSessionTitle(session: DaemonSession, fallback = tr("New se
  * the task's real name); otherwise its indexed first message is the fallback.
  */
 export function sessionDisplayTitle(session: SessionSummary, fallback = tr("New session", "新会话")): string {
-  const held = daemonSessionByFile(session.path);
+  const held = daemonTopologyByFile(session.path);
   return held ? daemonSessionTitle(held, fallback, session) : sessionTitle(session, fallback);
 }
 
 function removeDaemonSessionLocal(sessionId: string) {
   const list = untracked(daemonSessionList);
-  if (daemonSessionPosition(list, sessionId) >= 0) setDaemonSessionList(list.filter((s) => s.id !== sessionId));
+  const at = daemonSessionPosition(list, sessionId);
+  const removed = at >= 0 ? list[at] : undefined;
+  const topoList = untracked(daemonTopologyList);
+  const topoAt = daemonTopologyPosition(topoList, sessionId);
+  batch(() => {
+    if (removed && isDaemonSessionBusy(removed)) {
+      activeDaemonCount.update((n) => Math.max(0, n - 1));
+    }
+    deleteDaemonCells(sessionId);
+    if (topoAt >= 0) setDaemonTopologyList(topoList.filter((s) => s.id !== sessionId));
+    if (at >= 0) setDaemonSessionList(list.filter((s) => s.id !== sessionId));
+  });
   visitedByDaemon.delete(sessionId);
   recoveredZombieIds.delete(sessionId);
   clearLocalStopping(sessionId);
@@ -2745,6 +2954,44 @@ function retireDaemonSession(sessionId: string) {
   if (daemonClient) {
     void daemonClient.removeSession(sessionId).catch(() => daemonClient?.killSession(sessionId).catch(() => undefined));
   }
+}
+
+/**
+ * A daemon that exited can never report a settle, a stop or a removal for what
+ * it owned: the replacement's full registry is the only truth left. The busy
+ * counter is reset at once (nothing a dead daemon ran is still running), and the
+ * first full registry after the exit retires whatever the replacement no longer
+ * lists — so a session it forgot can never leave a badge that never clears.
+ */
+export function reconcileDaemonRegistryAfterExit() {
+  daemonExitedSinceHydration = true;
+  if (untracked(activeDaemonCount) !== 0) activeDaemonCount.set(0);
+}
+
+/** Retires every tracked session a full registry does not list (a replacement daemon that came back without them). */
+function retireDaemonSessionsMissing(present: ReadonlySet<string>) {
+  const list = untracked(daemonSessionList);
+  const topoList = untracked(daemonTopologyList);
+  const gone = list.filter((session) => !present.has(session.id));
+  if (gone.length === 0) {
+    const busy = list.filter((session) => isDaemonSessionBusy(session)).length;
+    if (untracked(activeDaemonCount) !== busy) activeDaemonCount.set(busy);
+    return;
+  }
+  const goneIds = new Set(gone.map((session) => session.id));
+  const kept = list.filter((session) => !goneIds.has(session.id));
+  batch(() => {
+    for (const session of gone) {
+      deleteDaemonCells(session.id);
+      visitedByDaemon.delete(session.id);
+      recoveredZombieIds.delete(session.id);
+      clearLocalStopping(session.id);
+    }
+    const keptTopo = topoList.filter((session) => !goneIds.has(session.id));
+    if (keptTopo.length !== topoList.length) setDaemonTopologyList(keptTopo);
+    setDaemonSessionList(kept);
+    activeDaemonCount.set(kept.filter((session) => isDaemonSessionBusy(session)).length);
+  });
 }
 
 /**
@@ -2769,7 +3016,37 @@ function sameSemanticValue(left: unknown, right: unknown): boolean {
   return aKeys.length === bKeys.length && aKeys.every((key) => sameSemanticValue(a[key], b[key]));
 }
 
-const sameDaemonSession = (left: DaemonSession, right: DaemonSession) => sameSemanticValue(left, right);
+function sameDaemonStructure(a: DaemonSession, b: DaemonSession): boolean {
+  if (a === b) return true;
+  return (
+    a.id === b.id &&
+    a.title === b.title &&
+    a.titleLocked === b.titleLocked &&
+    a.cwd === b.cwd &&
+    a.file === b.file &&
+    a.agentId === b.agentId &&
+    a.agentName === b.agentName &&
+    a.driver === b.driver &&
+    a.parentId === b.parentId &&
+    a.initiator === b.initiator &&
+    a.upstreamInitiator === b.upstreamInitiator &&
+    a.persona === b.persona &&
+    a.personaId === b.personaId &&
+    a.avatar === b.avatar &&
+    a.coat === b.coat &&
+    a.description === b.description &&
+    a.createdBy === b.createdBy &&
+    a.triggerId === b.triggerId &&
+    a.runtimeMode === b.runtimeMode &&
+    a.depth === b.depth &&
+    a.createdAt === b.createdAt &&
+    daemonVolatileEarnsRow(a) === daemonVolatileEarnsRow(b) &&
+    daemonVolatileNeedsAttention(a) === daemonVolatileNeedsAttention(b) &&
+    sameSemanticValue(a.choice, b.choice) &&
+    sameSemanticValue(a.importedFrom, b.importedFrom) &&
+    sameSemanticValue(a.worktree, b.worktree)
+  );
+}
 
 const DAEMON_SESSION_REFRESH_TRAILING_MS = 1500;
 const daemonSessionRefreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -2789,17 +3066,30 @@ function scheduleDaemonSessionRefresh(cwd: string | undefined) {
 }
 
 export function upsertDaemonSessions(incoming: readonly DaemonSession[], options?: { hydrate?: boolean }) {
-  if (!incoming.length) return;
   const fromHydration = options?.hydrate === true;
+  if (!incoming.length) {
+    // An empty full registry is the whole truth: a replacement daemon holding no
+    // sessions retires every row the one before it left behind.
+    if (fromHydration && daemonExitedSinceHydration) {
+      daemonExitedSinceHydration = false;
+      retireDaemonSessionsMissing(new Set());
+    }
+    return;
+  }
   const list = untracked(daemonSessionList);
+  const topoList = untracked(daemonTopologyList);
   let next: DaemonSession[] | undefined;
   let dirtyList = false;
+  let nextTopo: DaemonSession[] | undefined;
+  let dirtyTopo = false;
+  let activeCountDelta = 0;
 
   const stoppingIds = untracked(localStoppingIds);
   let stoppingSet: Set<string> | undefined;
   let stoppingChanged = false;
 
   const accepted: Array<{ session: DaemonSession; prev: DaemonSession | undefined }> = [];
+  const cellUpdates: Array<{ session: DaemonSession; volatile: DaemonVolatileState }> = [];
 
   for (let i = 0; i < incoming.length; i++) {
     let session = incoming[i];
@@ -2828,7 +3118,9 @@ export function upsertDaemonSessions(incoming: readonly DaemonSession[], options
     const activeList = next ?? list;
     const at = daemonSessionPosition(activeList, session.id);
     const prev = at >= 0 ? activeList[at] : undefined;
-    const unchanged = prev !== undefined && sameDaemonSession(prev, session);
+    const structureSame = prev !== undefined && sameDaemonStructure(prev, session);
+    const volatileSame = prev !== undefined && sameDaemonVolatile(prev, session);
+    const unchanged = structureSame && volatileSame;
     if (unchanged && prev) session = prev;
 
     if (session.persona === true && session.agentId && !storedPersonaChoice(session.personaId ?? "default")) {
@@ -2842,6 +3134,10 @@ export function upsertDaemonSessions(incoming: readonly DaemonSession[], options
       reservePersonaBirth(session);
     }
     if (!unchanged) {
+      const wasBusy = prev !== undefined && isDaemonSessionBusy(prev);
+      const isBusy = isDaemonSessionBusy(session);
+      if (wasBusy !== isBusy) activeCountDelta += isBusy ? 1 : -1;
+
       if (!next) next = list.slice();
       if (at < 0) {
         daemonSessionPositions.set(session.id, next.length);
@@ -2850,19 +3146,50 @@ export function upsertDaemonSessions(incoming: readonly DaemonSession[], options
         next[at] = session;
       }
       dirtyList = true;
+      cellUpdates.push({ session, volatile: extractDaemonVolatile(session) });
+
+      if (!structureSame) {
+        const activeTopo = nextTopo ?? topoList;
+        const topoAt = daemonTopologyPosition(activeTopo, session.id);
+        if (!nextTopo) nextTopo = topoList.slice();
+        if (topoAt < 0) {
+          daemonTopologyPositions.set(session.id, nextTopo.length);
+          nextTopo.push(session);
+        } else {
+          nextTopo[topoAt] = session;
+        }
+        dirtyTopo = true;
+      }
     }
     accepted.push({ session, prev });
   }
 
-  if (stoppingChanged || dirtyList) {
+  if (stoppingChanged || dirtyList || dirtyTopo || activeCountDelta !== 0 || cellUpdates.length > 0) {
     batch(() => {
       if (stoppingChanged && stoppingSet) {
         localStoppingIds.set([...stoppingSet]);
+      }
+      if (activeCountDelta !== 0) {
+        activeDaemonCount.update((n) => Math.max(0, n + activeCountDelta));
+      }
+      for (let i = 0; i < cellUpdates.length; i++) {
+        setDaemonVolatileAndLive(cellUpdates[i].session, cellUpdates[i].volatile);
+      }
+      if (dirtyTopo && nextTopo) {
+        daemonTopologyList.set(nextTopo);
       }
       if (dirtyList && next) {
         daemonSessionList.set(next);
       }
     });
+  }
+
+  // The first full registry after a daemon exit decides what that daemon left
+  // behind: whatever it does not list came back as nothing, so it is retired here
+  // rather than kept forever by a `session_removed` that can never arrive.
+  if (fromHydration && daemonExitedSinceHydration) {
+    daemonExitedSinceHydration = false;
+    retireDaemonSessionsMissing(new Set(incoming.map((session) => session.id)));
   }
 
   if (!accepted.length) return;
@@ -2950,9 +3277,23 @@ function clearDaemonUnreadLocal(sessionId: string) {
   const held = list[at];
   if (!held.unread && (held.unreadCount ?? 0) <= 0) return;
   pendingDaemonReadClears.add(sessionId);
+  const cleared: DaemonSession = { ...held, unread: false, unreadCount: 0 };
   const next = list.slice();
-  next[at] = { ...held, unread: false, unreadCount: 0 };
-  setDaemonSessionList(next);
+  next[at] = cleared;
+  const structureChanged = !sameDaemonStructure(held, cleared);
+  batch(() => {
+    setDaemonVolatileAndLive(cleared);
+    if (structureChanged) {
+      const topoList = untracked(daemonTopologyList);
+      const topoAt = daemonTopologyPosition(topoList, sessionId);
+      if (topoAt >= 0) {
+        const nextTopo = topoList.slice();
+        nextTopo[topoAt] = cleared;
+        daemonTopologyList.set(nextTopo);
+      }
+    }
+    daemonSessionList.set(next);
+  });
 }
 
 /**
@@ -3146,6 +3487,7 @@ async function ensureDaemon(): Promise<DaemonClient | undefined> {
             if (daemonClient === started) {
               daemonClient = undefined;
               clearCompactHydration();
+              reconcileDaemonRegistryAfterExit();
             }
             pendingDaemonReadClears.clear();
             inlineDaemonWatcherVersion.update((version) => version + 1);

@@ -1,5 +1,8 @@
 import { writeFile } from "fs/promises";
-import { expect, open, test } from "nsh/test";
+import { afterAll, expect, open, test } from "nsh/test";
+import { removeTempDirs, tempDir } from "./tests/temp-tree";
+
+afterAll(removeTempDirs);
 
 // The window nobody is looking at spends nothing on being watched: every
 // running loop freezes where it stands while `lifecycle()` is not "active",
@@ -136,7 +139,7 @@ test("streamed deltas paint nothing while the window is not in use, and land in 
 });
 
 test("the documents' disk watch pauses while the window is not in use and catches up on its return", async () => {
-  const dir = `/tmp/pipi-foreground-${Date.now()}`;
+  const dir = tempDir("pipi-foreground");
   const path = `${dir}/plan.md`;
   const now = Date.now();
   const runningDaemonSession = {

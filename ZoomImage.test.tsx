@@ -6,7 +6,10 @@
 //
 //   nsh test ZoomImage.test.tsx --target macos   # writes .nsh/shots/zoomimg-*.png
 import * as fs from "fs/promises";
-import { expect, open, test } from "nsh/test";
+import { afterAll, expect, open, test } from "nsh/test";
+import { removeTempDirs, tempDir } from "./tests/temp-tree";
+
+afterAll(removeTempDirs);
 import type { App } from "nsh/test";
 import zlib from "zlib";
 
@@ -257,7 +260,9 @@ test("a resize after an animated zoom reclamps the stage instead of keeping the 
 
 test("a gallery switch to an unknown-size photo never flashes the fallback frame", async () => {
   const known = solidPngDataUri(1200, 800, 180, 70, 60);
-  const unknownPath = `/tmp/pipi-zoom-unknown-${Date.now()}.png`;
+  const unknownDir = tempDir("pipi-zoom-unknown");
+  await fs.mkdir(unknownDir, { recursive: true });
+  const unknownPath = `${unknownDir}/unknown.png`;
   await fs.writeFile(unknownPath, solidPng(900, 1400, 40, 120, 210));
   const app = await open("./Harness.tsx", {
     width: 900,

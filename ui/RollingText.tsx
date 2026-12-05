@@ -1,6 +1,7 @@
-import { cleanup, computed, createAnimatedValue, effect, reduceMotion, signal, Text, untracked, View } from "nsh";
+import { cleanup, computed, effect, reduceMotion, signal, Text, untracked, View } from "nsh";
 import type { ViewStyle } from "nsh";
 import { EASING } from "./motion";
+import { lazyAnimated } from "./Reveal";
 
 /**
  * Status words that change in place — "Thinking" morphing into "Reading
@@ -70,10 +71,48 @@ export function RollingText(props: {
   const shown = signal(initial);
   const leaving = signal<string | undefined>(undefined);
   const morphing = signal(false);
-  const inOpacity = createAnimatedValue(1);
-  const inY = createAnimatedValue(0);
-  const outOpacity = createAnimatedValue(0);
-  const outY = createAnimatedValue(0);
+  // The cross-glide's channels exist only once the words actually move: a settled
+  // label that never changes holds no native node (recycled cells spend nothing).
+  const inOpacity = lazyAnimated(() => 1, "rolling-text");
+  const inY = lazyAnimated(() => 0, "rolling-text");
+  const outOpacity = lazyAnimated(() => 0, "rolling-text");
+  const outY = lazyAnimated(() => 0, "rolling-text");
+  const channels = () => ({ inOpacity: inOpacity.get(), inY: inY.get(), outOpacity: outOpacity.get(), outY: outY.get() });
+  /** Resets only channels that were already allocated, never creating outgoing nodes in discrete mode. */
+  const resetChannels = () => {
+    const inO = inOpacity.peek();
+    const inTranslate = inY.peek();
+    const outO = outOpacity.peek();
+    const outTranslate = outY.peek();
+    if (inO) {
+      void inO.stop();
+      inO.set(1);
+    }
+    if (inTranslate) {
+      void inTranslate.stop();
+      inTranslate.set(0);
+    }
+    if (outO) {
+      void outO.stop();
+      outO.set(0);
+    }
+    if (outTranslate) {
+      void outTranslate.stop();
+      outTranslate.set(0);
+    }
+  };
+  /** The outgoing layer's channels, if this cell has ever animated one out. */
+  const leavingChannels = (): ViewStyle | undefined => {
+    const out = outOpacity.peek();
+    const y = outY.peek();
+    return out && y ? { opacity: out, transform: [{ translateY: y }] } : undefined;
+  };
+  /** The words' own channels, if this cell has ever animated them in. */
+  const wordsStyle = (): ViewStyle | undefined => {
+    const o = inOpacity.peek();
+    const y = inY.peek();
+    return o && y ? { opacity: o, transform: [{ translateY: y }] } : undefined;
+  };
 
   let trackedId = props.id ? untracked(props.id) : undefined;
   let lastCommitAt = props.pace ? Date.now() : 0;
@@ -103,14 +142,7 @@ export function RollingText(props: {
     leaving.set(undefined);
     morphing.set(false);
     heldWidth.set(undefined);
-    void inOpacity.stop();
-    void inY.stop();
-    void outOpacity.stop();
-    void outY.stop();
-    inOpacity.set(1);
-    inY.set(0);
-    outOpacity.set(0);
-    outY.set(0);
+    resetChannels();
     shown.set(text);
   };
 
@@ -130,34 +162,30 @@ export function RollingText(props: {
       leaving.set(undefined);
       morphing.set(false);
       heldWidth.set(undefined);
-      void inOpacity.stop();
-      void inY.stop();
-      void outOpacity.stop();
-      void outY.stop();
-      inOpacity.set(1);
-      inY.set(0);
-      outOpacity.set(0);
-      outY.set(0);
+      resetChannels();
       shown.set(next);
       return;
     }
 
+    // The glide's channels come into being here, before the outgoing words render
+    // for their first frame, so the cross-glide always starts from its own pose.
+    const live = channels();
     morphing.set(true);
     leaving.set(prev);
     heldWidth.set(measuredWidth > 0 ? measuredWidth : undefined);
     shown.set(next);
-    void outOpacity.stop();
-    void outY.stop();
-    void inOpacity.stop();
-    void inY.stop();
-    outOpacity.set(1);
-    outY.set(0);
-    inOpacity.set(0);
-    inY.set(6);
-    void outOpacity.timing(0, { duration: OUT_OPACITY_MS, easing: EASING.exit });
-    void outY.timing(-6, { duration: OUT_MOVE_MS, easing: EASING.exit });
-    void inOpacity.timing(1, { duration: IN_OPACITY_MS, delay: IN_DELAY_MS, easing: EASING.entrance });
-    void inY.timing(0, { duration: IN_MOVE_MS, delay: IN_MOVE_DELAY_MS, easing: EASING.signature });
+    void live.outOpacity.stop();
+    void live.outY.stop();
+    void live.inOpacity.stop();
+    void live.inY.stop();
+    live.outOpacity.set(1);
+    live.outY.set(0);
+    live.inOpacity.set(0);
+    live.inY.set(6);
+    void live.outOpacity.timing(0, { duration: OUT_OPACITY_MS, easing: EASING.exit });
+    void live.outY.timing(-6, { duration: OUT_MOVE_MS, easing: EASING.exit });
+    void live.inOpacity.timing(1, { duration: IN_OPACITY_MS, delay: IN_DELAY_MS, easing: EASING.entrance });
+    void live.inY.timing(0, { duration: IN_MOVE_MS, delay: IN_MOVE_DELAY_MS, easing: EASING.signature });
     leaveTimer = setTimeout(() => {
       leaveTimer = undefined;
       leaving.set(undefined);
@@ -199,12 +227,16 @@ export function RollingText(props: {
 
         if (now - lastCommitAt >= DISCRETE_COALESCE_MS) {
           lastCommitAt = now;
-          void inOpacity.stop();
-          void inY.stop();
-          inOpacity.set(0.52);
-          inY.set(3);
-          void inOpacity.timing(1, { duration: IN_OPACITY_MS, easing: EASING.entrance });
-          void inY.timing(0, { duration: IN_MOVE_MS, easing: EASING.signature });
+          // Discrete mode never renders the outgoing `leaving` layer, so allocate
+          // only the incoming settle channels (leaving `outOpacity` / `outY` uncreated).
+          const opacity = inOpacity.get();
+          const y = inY.get();
+          void opacity.stop();
+          void y.stop();
+          opacity.set(0.52);
+          y.set(3);
+          void opacity.timing(1, { duration: IN_OPACITY_MS, easing: EASING.entrance });
+          void y.timing(0, { duration: IN_MOVE_MS, easing: EASING.signature });
         }
         return;
       }
@@ -265,10 +297,10 @@ export function RollingText(props: {
 
   cleanup(() => {
     clearTimers();
-    void inOpacity.stop();
-    void inY.stop();
-    void outOpacity.stop();
-    void outY.stop();
+    inOpacity.stop();
+    inY.stop();
+    outOpacity.stop();
+    outY.stop();
   });
 
   return (
@@ -284,7 +316,7 @@ export function RollingText(props: {
           <View class="pointer-events-none absolute inset-y-0 left-0 min-w-0 max-w-full flex-row items-center overflow-hidden">
             <Text
               class={`line-clamp-1 truncate ${textClass()}`}
-              style={{ opacity: outOpacity, transform: [{ translateY: outY }] }}
+              style={leavingChannels()}
             >
               {prev()}
             </Text>
@@ -293,7 +325,7 @@ export function RollingText(props: {
       </If>
       <Text
         class={`${canTruncate() ? "min-w-0 shrink truncate " : "shrink-0 "}line-clamp-1 ${textClass()}`}
-        style={{ opacity: inOpacity, transform: [{ translateY: inY }] }}
+        style={wordsStyle()}
       >
         {shown()}
       </Text>

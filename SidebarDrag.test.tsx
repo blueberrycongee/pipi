@@ -1,5 +1,25 @@
-import { expect, open, test } from "nsh/test";
+import { afterAll, expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
+import { removeTempDirs, tempDir } from "./tests/temp-tree";
+import { cleanup, mount } from "nsh";
+import type { GestureResponderEvent, MouseEvent, ScrollRef, ViewRef } from "nsh";
+import {
+  _createDropRowTouchHandlers,
+  _sidebarDragDebug,
+  armMouseDrag,
+  cancelSidebarDrag,
+  configureSidebarDrag,
+  DropRow,
+  endMouseDrag,
+  finishDrag,
+  notifySidebarPointerMove,
+  registerDropList,
+  registerSidebarDragScroll,
+  rowDrag,
+  sidebarDragMove,
+} from "./views/sidebar-drag";
+
+afterAll(removeTempDirs);
 
 // Drag-to-reorder in the sidebar: a held row dragged past a few points follows
 // the pointer while the rows it passes make room, and its release writes the
@@ -462,7 +482,7 @@ test("dragging a session reorders its folder's sessions only", async () => {
 });
 
 test("a document stands in Documents, drags as one of them, and opens from there", async () => {
-  const dir = `/tmp/pipi-sidebardrag-${Date.now()}`;
+  const dir = tempDir("pipi-sidebardrag");
   const alpha = `${dir}/docs/alpha.md`;
   const bravo = `${dir}/docs/bravo.md`;
   const charlie = `${dir}/docs/charlie.md`;
@@ -515,4 +535,439 @@ test("a document stands in Documents, drags as one of them, and opens from there
   // A press that never travels still looks at the document.
   await app.press("id:sidebar-docs >> text:Alpha brief");
   await app.waitFor("id:doc-editor");
+});
+
+test("reordering a recent row into index 0 preserves DropRow identity and settles with zero shift overlap", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.trace": "0:8000",
+      "harness.traceFilter": "^sidebar-drag:recents:",
+    },
+  });
+  await app.waitFor("text:What are we building?");
+  // Open a saved session so the draft row disappears and row 1 (`one.jsonl`) is truly index 0 (`topPad: 6`).
+  await app.press("id:sidebar-recents >> text:Release notes for 0.1");
+  await app.waitFor("text:Here is the plan.");
+  const titles = [
+    "Look around and tell me what this project is",
+    "Refactor the transcript reducer",
+    "Why does the build fail on Linux?",
+    "Release notes for 0.1",
+  ];
+  expect(recentOrder(app, titles)).toEqual(titles);
+
+  // Let the 50ms metrics snapshot settle before dragging.
+  await app.wait(100);
+  const metricsBefore = JSON.parse(app.storage()["harness.sidebarMetrics"] ?? "{}") as {
+    createdCells: number;
+    rowBodyMounts: number;
+  };
+
+  // Drag row 2 (index 1, topPad 0) above row 1 (index 0, topPad 6) and release.
+  const row2 = "id:sidebar-recents >> text:Refactor the transcript reducer";
+  const held = await holdOrDrag(app, row2, { x: 20, y: -40 });
+  if (held) {
+    expect(app.count("id:sidebar-drag-lift")).toBe(1);
+    await app.drop();
+  }
+  expect(recentOrder(app, titles)).toEqual([
+    "Refactor the transcript reducer",
+    "Look around and tell me what this project is",
+    "Why does the build fail on Linux?",
+    "Release notes for 0.1",
+  ]);
+
+  await app.wait(1200);
+  const metricsAfterUp = JSON.parse(app.storage()["harness.sidebarMetrics"] ?? "{}") as {
+    createdCells: number;
+    rowBodyMounts: number;
+  };
+  // Neither row A (`topPad: 6 -> 0`) nor row B (`topPad: 0 -> 6`) may remount its body/DropRow.
+  expect(metricsAfterUp.createdCells).toBe(metricsBefore.createdCells);
+  expect(metricsAfterUp.rowBodyMounts).toBe(metricsBefore.rowBodyMounts);
+
+  // Check geometric separation: Row 1, Row 2, Row 3 are strictly ordered with zero blank gap and zero overlap.
+  const y1 = app.layout("id:sidebar-recents >> text:Refactor the transcript reducer")!.y;
+  const y2 = app.layout("id:sidebar-recents >> text:Look around and tell me what this project is")!.y;
+  const y3 = app.layout("id:sidebar-recents >> text:Why does the build fail on Linux?")!.y;
+  expect(y2 - y1).toBeGreaterThan(20);
+  expect(y3 - y2).toBeGreaterThan(20);
+
+  // Reverse drag: drag index 0 back down past index 1 — still zero remounts and clean settle.
+  await app.drag("id:sidebar-recents >> text:Refactor the transcript reducer", { x: 20, y: 40 });
+  expect(recentOrder(app, titles)).toEqual(titles);
+  await app.wait(1200);
+  const metricsAfterDown = JSON.parse(app.storage()["harness.sidebarMetrics"] ?? "{}") as {
+    createdCells: number;
+    rowBodyMounts: number;
+  };
+  expect(metricsAfterDown.createdCells).toBe(metricsBefore.createdCells);
+  expect(metricsAfterDown.rowBodyMounts).toBe(metricsBefore.rowBodyMounts);
+
+  await app.waitUntil(() => Boolean(app.storage()["harness.traceOut"]), { timeout: 10000 });
+  const samples = JSON.parse(app.storage()["harness.traceOut"]) as { t: number; id: string; v: Record<string, number> }[];
+  const rowOne = samples.filter((s) => s.id === "sidebar-drag:recents:/sessions/one.jsonl" && s.v.shift !== undefined);
+  const rowTwo = samples.filter((s) => s.id === "sidebar-drag:recents:/sessions/two.jsonl" && s.v.dragY !== undefined);
+  expect(rowOne.length).toBeGreaterThan(0);
+  expect(rowTwo.length).toBeGreaterThan(0);
+
+  // Displaced row settles cleanly at 0 (never poisoned at +28/-28), moved row lands at dragY=0, lift=0.
+  expect(Math.abs(rowOne.at(-1)!.v.shift)).toBeLessThan(0.5);
+  expect(Math.abs(rowTwo.at(-1)!.v.shift)).toBeLessThan(0.5);
+  expect(Math.abs(rowTwo.at(-1)!.v.dragY)).toBeLessThan(0.5);
+  expect(Math.abs(rowTwo.at(-1)!.v.lift)).toBeLessThan(0.01);
+});
+
+test("reordering into index 0 in Workspaces and Documents keeps DropRow mounted with zero shift poisoning", async () => {
+  const dir = tempDir("pipi-sidebardrag-idx0");
+  const alpha = `${dir}/docs/alpha.md`;
+  const bravo = `${dir}/docs/bravo.md`;
+  const charlie = `${dir}/docs/charlie.md`;
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 860,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+    storage: {
+      "harness.scenario": "multi",
+      "harness.dataDir": dir,
+      "harness.files": JSON.stringify({
+        [alpha]: "# Alpha brief\n\nFirst.\n",
+        [bravo]: "# Bravo brief\n\nSecond.\n",
+        [charlie]: "# Charlie brief\n\nThird.\n",
+      }),
+      "harness.trace": "0:3500",
+      "harness.traceFilter": "^sidebar-drag:(workspaces|docs):",
+      "pipi.prefs.v1": JSON.stringify({
+        collapsedWorkspaces: ["/Users/pip/code/pipi", "/Users/pip/code/nsh", "/Users/pip/code/pi-docs"],
+        docRanks: { [charlie]: 3000, [bravo]: 2000, [alpha]: 1000 },
+      }),
+    },
+  });
+  await app.waitFor("id:sidebar-docs >> text:Charlie brief");
+  await app.press("label:Collapse pipi");
+  await app.press("label:Collapse nsh");
+  await app.wait(100);
+  const metricsBefore = JSON.parse(app.storage()["harness.sidebarMetrics"] ?? "{}") as { rowBodyMounts: number };
+
+  // Reorder Workspaces index 1 ("nsh") -> index 0 ("pipi").
+  await app.drag("id:sidebar-workspaces >> text:nsh", { x: 20, y: -40 });
+  // Reorder Docs index 1 ("Bravo brief") -> index 0 ("Charlie brief").
+  await app.drag("id:sidebar-docs >> text:Bravo brief", { x: 20, y: -40 });
+  await app.wait(150);
+
+  const metricsAfter = JSON.parse(app.storage()["harness.sidebarMetrics"] ?? "{}") as { rowBodyMounts: number };
+  expect(metricsAfter.rowBodyMounts).toBe(metricsBefore.rowBodyMounts);
+
+  await app.waitUntil(() => Boolean(app.storage()["harness.traceOut"]), { timeout: 10000 });
+  const samples = JSON.parse(app.storage()["harness.traceOut"]) as { t: number; id: string; v: Record<string, number> }[];
+  const displacedWs = samples.filter((s) => s.id === "sidebar-drag:workspaces:/Users/pip/code/pipi" && s.v.shift !== undefined);
+  const displacedDoc = samples.filter((s) => s.id === `sidebar-drag:docs:${charlie}` && s.v.shift !== undefined);
+  expect(displacedWs.length).toBeGreaterThan(0);
+  expect(displacedDoc.length).toBeGreaterThan(0);
+  expect(Math.abs(displacedWs.at(-1)!.v.shift)).toBeLessThan(0.5);
+  expect(Math.abs(displacedDoc.at(-1)!.v.shift)).toBeLessThan(0.5);
+});
+
+const fakeMeasureRef = (top: number, height: number): ViewRef =>
+  ({
+    measure: async () => ({
+      pagePosition: { x: 0, y: top },
+      bounds: { origin: { x: 0, y: 0 }, size: { width: 220, height } },
+    }),
+  }) as unknown as ViewRef;
+
+const fakeMouseEvent = (x: number, y: number, pressedButton: "left" | null = "left"): MouseEvent =>
+  ({
+    pagePosition: { x, y },
+    position: { x, y },
+    pressedButton,
+  }) as unknown as MouseEvent;
+
+const fakeTouchEvent = (x: number, y: number): GestureResponderEvent =>
+  ({
+    pageX: x,
+    pageY: y,
+    locationX: x,
+    locationY: y,
+  }) as unknown as GestureResponderEvent;
+
+const flushAsync = () => new Promise<void>((resolve) => setTimeout(resolve, 25));
+
+test("fast upward flick past DRAG_ESCAPE_MARGIN via onTouchMove or notifySidebarPointerMove cancels instead of committing index 0", async () => {
+  const list = "unit-escape";
+  let order = ["A", "B", "Audit", "W1C"];
+  let writes = 0;
+  const frames = [
+    { id: "A", top: 200, height: 28 },
+    { id: "B", top: 228, height: 28 },
+    { id: "Audit", top: 256, height: 28 },
+    { id: "W1C", top: 284, height: 28 },
+  ];
+  const scrollRef = fakeMeasureRef(120, 600) as unknown as ScrollRef;
+  registerSidebarDragScroll(scrollRef);
+  registerDropList(list, fakeMeasureRef(200, 112));
+  configureSidebarDrag({
+    orderedIds: () => [...order],
+    writeOrder: (_l, _moved, ordered) => {
+      writes++;
+      order = ordered;
+    },
+    framesForList: () => frames,
+  });
+
+  const unmount = mount(() => (
+    <>
+      {order.map((id) => (
+        <DropRow list={list} id={id} />
+      ))}
+    </>
+  ));
+
+  try {
+    // 1) Simulate macOS touch-move fast upward flick out of SidebarTree (above viewport.top - 96 = 24).
+    const owner = {};
+    const touch = _createDropRowTouchHandlers({
+      list: () => list,
+      id: () => "B",
+      owner,
+      isPanActive: () => false,
+    });
+    armMouseDrag({ list, id: "B" }, 242, 40);
+    touch.onTouchStart(fakeTouchEvent(40, 242));
+    // Move past arm distance to lift B and move over A's midpoint (pageY = 200 + 120 - 0 -> contentY = 205 < 214).
+    sidebarDragMove(fakeMouseEvent(40, 325));
+    await flushAsync();
+    expect(rowDrag()?.id).toBe("B");
+    touch.onTouchMove(fakeTouchEvent(40, 325));
+    expect(_sidebarDragDebug().target).toEqual({ list, before: "A" });
+
+    // Flick far above SidebarTree (`pageY = 120 - 120 = 0 < 24`) via `onTouchMove` ONLY (no `sidebarDragMove`).
+    touch.onTouchMove(fakeTouchEvent(40, 0));
+    expect(rowDrag()).toBeNull();
+    touch.onTouchEnd();
+    await flushAsync();
+
+    expect(writes).toBe(0);
+    expect(order).toEqual(["A", "B", "Audit", "W1C"]);
+    expect(_sidebarDragDebug().touchHeld).toBe(false);
+    expect(_sidebarDragDebug().viewport).toBeNull();
+    expect(Number.isNaN(_sidebarDragDebug().startPointerY)).toBe(true);
+
+    // 2) Same escape via window-level `notifySidebarPointerMove` while pointer is above SidebarTree.
+    armMouseDrag({ list, id: "B" }, 242, 40);
+    sidebarDragMove(fakeMouseEvent(40, 325));
+    await flushAsync();
+    expect(rowDrag()?.id).toBe("B");
+    // Within escape margin (`120 - 20 = 100 >= 24`): drag stays alive!
+    notifySidebarPointerMove(40, 100, true);
+    expect(rowDrag()?.id).toBe("B");
+    // Past escape margin (`120 - 120 = 0 < 24`): cancels cleanly!
+    notifySidebarPointerMove(40, 0, true);
+    expect(rowDrag()).toBeNull();
+    endMouseDrag();
+    await flushAsync();
+    expect(writes).toBe(0);
+    expect(order).toEqual(["A", "B", "Audit", "W1C"]);
+  } finally {
+    cancelSidebarDrag();
+    unmount();
+    registerDropList(list, null);
+    registerSidebarDragScroll(null);
+  }
+});
+
+test("sidebar-drag P1 hygiene: empty homeJobs clears settleState, DropRow unmount clears touchHeld, identity guards protect replacements, and back-to-back drags never read stale geometry", async () => {
+  const list = "unit-hygiene";
+  let order = ["A", "B", "C"];
+  const frames = [
+    { id: "A", top: 200, height: 28 },
+    { id: "B", top: 228, height: 28 },
+    { id: "C", top: 256, height: 28 },
+  ];
+  registerSidebarDragScroll(fakeMeasureRef(120, 600) as unknown as ScrollRef);
+  registerDropList(list, fakeMeasureRef(200, 84));
+  configureSidebarDrag({
+    orderedIds: () => [...order],
+    writeOrder: (_l, _moved, ordered) => {
+      order = ordered;
+    },
+    framesForList: () => frames,
+  });
+
+  // 1) `finishDrag(false)` with `homeJobs.length === 0` (no sibling `RowAnim`s mounted) clears `settleState`.
+  const unmountOnlyB = mount(() => <DropRow list={list} id="B" />);
+  try {
+    armMouseDrag({ list, id: "B" }, 348, 40);
+    sidebarDragMove(fakeMouseEvent(40, 325));
+    await flushAsync();
+    expect(rowDrag()?.id).toBe("B");
+    expect(_sidebarDragDebug().frames.length).toBe(3);
+    finishDrag(false);
+    expect(_sidebarDragDebug().settle).toBeNull();
+    expect(_sidebarDragDebug().viewport).toBeNull();
+    expect(_sidebarDragDebug().bounds).toBeNull();
+    expect(Number.isNaN(_sidebarDragDebug().startPointerY)).toBe(true);
+  } finally {
+    cancelSidebarDrag();
+    unmountOnlyB();
+  }
+
+  // 2) Identity-guarded `unregisterRowAnim` and `touchHeld` cleanup on unmount.
+  const unmountOld = mount(() => <DropRow list={list} id="A" />);
+  const unmountNew = mount(() => <DropRow list={list} id="A" />);
+  // Unmounting the old DropRow must NOT delete the newer DropRow's registration.
+  unmountOld();
+  expect(_sidebarDragDebug().rowAnimKeys).toContain(`${list}\nA`);
+  unmountNew();
+  expect(_sidebarDragDebug().rowAnimKeys).not.toContain(`${list}\nA`);
+
+  // Touch held on a DropRow that unmounts mid-press clears `touchHeld` via cleanup so `endMouseDrag()` is never stranded,
+  // and an older row's unmount must NOT clear a newer pressed row's touch ownership.
+  const unmountTouchA = mount(() => {
+    const owner = {};
+    const touch = _createDropRowTouchHandlers({
+      list: () => list,
+      id: () => "A",
+      owner,
+      isPanActive: () => false,
+    });
+    cleanup(touch.dispose);
+    touch.onTouchStart(fakeTouchEvent(40, 348));
+    return <DropRow list={list} id="A" />;
+  });
+  expect(_sidebarDragDebug().touchHeld).toBe(true);
+  unmountTouchA();
+  expect(_sidebarDragDebug().touchHeld).toBe(false);
+
+  const unmountTouch1 = mount(() => {
+    const owner = {};
+    const touch = _createDropRowTouchHandlers({
+      list: () => list,
+      id: () => "A",
+      owner,
+      isPanActive: () => false,
+    });
+    cleanup(touch.dispose);
+    touch.onTouchStart(fakeTouchEvent(40, 348));
+    return <DropRow list={list} id="A" />;
+  });
+  const unmountTouch2 = mount(() => {
+    const owner = {};
+    const touch = _createDropRowTouchHandlers({
+      list: () => list,
+      id: () => "B",
+      owner,
+      isPanActive: () => false,
+    });
+    cleanup(touch.dispose);
+    touch.onTouchStart(fakeTouchEvent(40, 348));
+    return <DropRow list={list} id="B" />;
+  });
+  unmountTouch1();
+  expect(_sidebarDragDebug().touchHeld).toBe(true);
+  unmountTouch2();
+  expect(_sidebarDragDebug().touchHeld).toBe(false);
+
+  // 3) Back-to-back drag while `measure()` is pending must NOT read stale `dragViewport` or `dragStartPointerY`.
+  const unmountAll = mount(() => (
+    <>
+      <DropRow list={list} id="A" />
+      <DropRow list={list} id="B" />
+      <DropRow list={list} id="C" />
+    </>
+  ));
+  try {
+    // Drag 1 populates dragViewport ({ top: 120, bottom: 720 }) and finishes cleanly.
+    armMouseDrag({ list, id: "B" }, 348, 40);
+    sidebarDragMove(fakeMouseEvent(40, 325));
+    await flushAsync();
+    expect(_sidebarDragDebug().viewport).toEqual({ top: 120, bottom: 720 });
+    finishDrag(false);
+    expect(_sidebarDragDebug().viewport).toBeNull();
+    expect(Number.isNaN(_sidebarDragDebug().startPointerY)).toBe(true);
+
+    // Drag 2 starts with `measure()` paused in flight; sending a move at `y = 0` while measuring
+    // must NOT prematurely cancel drag 2 using drag 1's stale viewport (`top: 120`).
+    let releaseMeasure!: () => void;
+    const pausedScroll = {
+      measure: () =>
+        new Promise((resolve) => {
+          releaseMeasure = () =>
+            resolve({
+              pagePosition: { x: 0, y: 120 },
+              bounds: { origin: { x: 0, y: 0 }, size: { width: 220, height: 600 } },
+            });
+        }),
+    } as unknown as ScrollRef;
+    registerSidebarDragScroll(pausedScroll);
+
+    armMouseDrag({ list, id: "B" }, 348, 40);
+    sidebarDragMove(fakeMouseEvent(40, 330));
+    expect(rowDrag()?.id).toBe("B");
+    expect(_sidebarDragDebug().viewport).toBeNull();
+    expect(Number.isNaN(_sidebarDragDebug().startPointerY)).toBe(true);
+    // Move to y=0 while measure is pending — would escape against drag 1's stale viewport if not reset!
+    sidebarDragMove(fakeMouseEvent(40, 0));
+    expect(rowDrag()?.id).toBe("B");
+    // Return pointer inside viewport before measure completes so drag 2 stays active cleanly.
+    sidebarDragMove(fakeMouseEvent(40, 335));
+    releaseMeasure();
+    await flushAsync();
+    expect(rowDrag()?.id).toBe("B");
+    expect(_sidebarDragDebug().viewport).toEqual({ top: 120, bottom: 720 });
+    finishDrag(false);
+  } finally {
+    cancelSidebarDrag();
+    unmountAll();
+    registerDropList(list, null);
+    registerSidebarDragScroll(null);
+  }
+
+  // 4) Identity-guarded `finishDrag(true)` rebase: even if a sibling DropRow forcibly remounts
+  // inside `writeOrder()`, `finishDrag(true)` must reset the fresh RowAnim's shift to 0 and clear `settleState`.
+  let unmountA: (() => void) | null = null;
+  let unmountB: (() => void) | null = null;
+  let remountedA = false;
+  order = ["A", "B", "C"];
+  registerSidebarDragScroll(fakeMeasureRef(120, 600) as unknown as ScrollRef);
+  registerDropList(list, fakeMeasureRef(200, 84));
+  configureSidebarDrag({
+    orderedIds: () => [...order],
+    writeOrder: (_l, _moved, ordered) => {
+      order = ordered;
+      // Force sibling A to unmount and remount right inside `finishDrag(true)`'s `batch()`.
+      unmountA?.();
+      unmountA = mount(() => <DropRow list={list} id="A" />);
+      remountedA = true;
+    },
+    framesForList: () => frames,
+  });
+  unmountA = mount(() => <DropRow list={list} id="A" />);
+  unmountB = mount(() => <DropRow list={list} id="B" />);
+  try {
+    armMouseDrag({ list, id: "B" }, 348, 40);
+    sidebarDragMove(fakeMouseEvent(40, 325));
+    await flushAsync();
+    expect(_sidebarDragDebug().target).toEqual({ list, before: "A" });
+    finishDrag(true);
+    expect(remountedA).toBe(true);
+    expect(order).toEqual(["B", "A", "C"]);
+    await flushAsync();
+    // Since the only mounted sibling remounted (no remaining spring jobs), settleState cleared immediately.
+    expect(_sidebarDragDebug().settle).toBeNull();
+  } finally {
+    cancelSidebarDrag();
+    unmountA?.();
+    unmountB?.();
+    registerDropList(list, null);
+    registerSidebarDragScroll(null);
+  }
 });

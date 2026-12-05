@@ -1,4 +1,7 @@
-import { expect, open, test } from "nsh/test";
+import { afterAll, expect, open, test } from "nsh/test";
+import { removeTempDirs, tempDir } from "./tests/temp-tree";
+
+afterAll(removeTempDirs);
 
 // The document's floating AI orb: circular Pip orb at rest, silky hover bloom
 // into a bottom-right mini-composer with engine/model/effort/permission pickers,
@@ -7,8 +10,7 @@ import { expect, open, test } from "nsh/test";
 //
 //   nsh test DocOrb.test.tsx
 
-let seq = 0;
-const freshDir = () => `/tmp/pipi-doc-orb-${Date.now()}-${++seq}`;
+const freshDir = () => tempDir("pipi-doc-orb");
 
 const launch = (
   options: {
@@ -386,3 +388,59 @@ test("blank document shows drafting skeleton, writes directly via edit context, 
   expect(app.count("id:doc-refresh-sweep")).toBe(0);
   expect(app.count("id:doc-drafting-skeleton")).toBe(0);
 });
+
+// The document's disk watch (`store/doc-assistant.ts`) is a safety net behind the
+// run's own events, not a fixed 450ms drumbeat: it looks fast while an agent's
+// edits land, backs off while it writes nothing, and is disarmed entirely when
+// the window or the document is not on screen.
+interface DocSyncProbe {
+  starts?: number;
+  looks?: number;
+  active?: number;
+}
+const docSync = (app: Launched) => JSON.parse(app.storage()["harness.docSync"] ?? "{}") as DocSyncProbe;
+const docWatch = (app: Launched) => JSON.parse(app.storage()["harness.docWatch"] ?? "{}") as DocSyncProbe;
+
+test("a running document's disk watch stops off screen and in the background", async () => {
+  const app = await launch();
+  await openNewDoc(app);
+  await app.type(EDITOR, "A memo worth watching.");
+  await app.press(ORB_TRIGGER);
+  await app.waitFor(ORB_INPUT);
+  // A run that never settles: the watch has to be on for the whole scenario.
+  await app.type(ORB_INPUT, "never settle");
+  await app.submit(ORB_INPUT);
+
+  // The run is on and the document is in front: both watches are armed, and the
+  // front document's own watch (store/tabs.ts) is watching this same file.
+  await app.waitUntil(() => docSync(app).active === 1, { timeout: 5000 });
+  await app.waitUntil(() => docWatch(app).active === 1, { timeout: 5000 });
+
+  // An agent that writes nothing is looked at rarely, not every 450ms: two
+  // seconds of a quiet run costs at most two looks.
+  const first = docSync(app).looks ?? 0;
+  await app.wait(2000);
+  const quiet = (docSync(app).looks ?? 0) - first;
+  expect(quiet).toBeGreaterThan(0);
+  expect(quiet).toBeLessThanOrEqual(2);
+
+  // Backgrounded: nothing stays armed, and nothing wakes while nobody looks.
+  await app.setLifecycle("background");
+  await app.waitUntil(() => docSync(app).active === 0, { timeout: 3000 });
+  await app.waitUntil(() => docWatch(app).active === 0, { timeout: 3000 });
+  const dark = { sync: docSync(app).looks ?? 0, watch: docWatch(app).looks ?? 0 };
+  await app.wait(1600);
+  expect(docSync(app).looks ?? 0).toBe(dark.sync);
+  expect(docWatch(app).looks ?? 0).toBe(dark.watch);
+
+  // Back in front: the file is read at once, before the first frame that shows it.
+  await app.setLifecycle("active");
+  await app.waitUntil(() => (docSync(app).looks ?? 0) > dark.sync, { timeout: 3000 });
+
+  // Another document in front: this one's file is no longer looked at at all.
+  await app.keyboard.press("mod+shift+n");
+  await app.waitUntil(() => docSync(app).active === 0, { timeout: 3000 });
+  const away = docSync(app).looks ?? 0;
+  await app.wait(1600);
+  expect(docSync(app).looks ?? 0).toBe(away);
+}, 30000);

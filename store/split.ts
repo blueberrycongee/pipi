@@ -26,6 +26,7 @@ import {
   openDocTab,
   openSessionTab,
   openTabs,
+  registerSplitDocPathReader,
   selectTab,
   tabId,
   type OpenTab,
@@ -123,6 +124,11 @@ export const isSplitOpen = computed(() => split() !== null);
 export const splitSide = computed<SplitSide>(() => split()?.side ?? "right");
 export const splitRatio = computed<number>(() => split()?.ratio ?? SPLIT_RATIO_DEFAULT);
 export const splitTarget = computed<SplitTarget | null>(() => split()?.target ?? null);
+registerSplitDocPathReader(() => {
+  if (!isSplitOpen()) return undefined;
+  const target = splitTarget();
+  return target?.kind === "doc" ? target.path : undefined;
+});
 export const focusedPane = () => focused();
 export const splitDrag = () => drag();
 export const workspaceBounds = () => bounds();

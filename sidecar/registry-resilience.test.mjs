@@ -4,9 +4,9 @@
 // deleted sessions back on the next boot.
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { tempDir } from "../tests/node-temp.mjs";
 import { connectDaemon } from "./daemon-client.mjs";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -113,7 +113,7 @@ function sessionRecord(id, title, cwd) {
 }
 
 test("P0-2: a clean shutdown preserves lastActive for every replayed session", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-registry-lastactive-"));
+  const tmp = tempDir("pipi-registry-lastactive-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(homeDir, { recursive: true });
@@ -151,7 +151,7 @@ test("P0-2: a clean shutdown preserves lastActive for every replayed session", a
 });
 
 test("P0-3a: one torn trailing registry line replays every valid session instead of rolling back to .bak", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-registry-torn-line-"));
+  const tmp = tempDir("pipi-registry-torn-line-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(homeDir, { recursive: true });
@@ -177,7 +177,7 @@ test("P0-3a: one torn trailing registry line replays every valid session instead
 });
 
 test("P0-3b: an intentionally empty registry keeps its sentinel and never resurrects .bak sessions", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-registry-empty-sentinel-"));
+  const tmp = tempDir("pipi-registry-empty-sentinel-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(homeDir, { recursive: true });
@@ -200,7 +200,7 @@ test("P0-3b: an intentionally empty registry keeps its sentinel and never resurr
 });
 
 test("P0-3b: removing the last session writes the empty sentinel and a restart does not resurrect it from .bak", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-registry-prune-empty-"));
+  const tmp = tempDir("pipi-registry-prune-empty-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(homeDir, { recursive: true });

@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { tempDir } from "../tests/node-temp.mjs";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { connectDaemon } from "./daemon-client.mjs";
+import { ControlWebSocketConnection, createWsFrameReader } from "./pipi-daemon.mjs";
 
 /** A boot-time agent probe can still be writing its cache while a daemon test
  *  tears down; remove once it has settled instead of racing the child. */
@@ -737,7 +738,7 @@ async function configureMockAgents(ctrl, mockBin, extra = {}, extraAgents = []) 
 }
 
 test("pi launches as the resolved binary itself — RPC args, orchestrator env, and no launch-pi wrapper", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-direct-pi-"));
+  const tmp = tempDir("pipi-daemon-direct-pi-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
@@ -841,7 +842,7 @@ async function waitForPidGone(pid, timeoutMs = 5000) {
 }
 
 test("1, 2 & 9: daemon owns sessions across detach/reattach, replays blocked dialogs, enforces strict MCP auth + the session tools, and excludes non-MCP drivers", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-test-1-"));
+  const tmp = tempDir("pipi-daemon-test-1-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
@@ -1223,7 +1224,7 @@ test("1, 2 & 9: daemon owns sessions across detach/reattach, replays blocked dia
 });
 
 test("3, 4 & 5: <pipi-message> auto-delivery, ping-pong limit + user reset, 5 runtimeMode clamp paths, error->failed, and subtree stop", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-test-2-"));
+  const tmp = tempDir("pipi-daemon-test-2-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
@@ -1393,7 +1394,7 @@ test("3, 4 & 5: <pipi-message> auto-delivery, ping-pong limit + user reset, 5 ru
 });
 
 test("6 & 8: persistence (0600, compaction, interrupted replay on SIGTERM) and CLI commands (start/send/read/stop/wait/mcp-config/install)", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-test-3-"));
+  const tmp = tempDir("pipi-daemon-test-3-");
   const homeDir = path.join(tmp, "home");
   const binDir = path.join(tmp, "bin");
   const workDir = path.join(tmp, "work");
@@ -1505,7 +1506,7 @@ test("6 & 8: persistence (0600, compaction, interrupted replay on SIGTERM) and C
 });
 
 test("CLI sender attribution, daemon home parsing, and honest send receipts", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-cli-attribution-"));
+  const tmp = tempDir("pipi-daemon-cli-attribution-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
@@ -1698,7 +1699,7 @@ test("CLI sender attribution, daemon home parsing, and honest send receipts", as
 });
 
 test("external-agent bridge saves sessionFile up front and drains queued steering/follow-up turns before a single agent_settled", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-bridge-queue-"));
+  const tmp = tempDir("pipi-bridge-queue-");
   const agentDir = path.join(tmp, "agent");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
@@ -1805,7 +1806,7 @@ test("external-agent bridge saves sessionFile up front and drains queued steerin
 });
 
 test("daemon replays queue_update across detach/reattach, drains queued turns before idle, and clears stale file on new_session", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-queue-"));
+  const tmp = tempDir("pipi-daemon-queue-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
@@ -1903,7 +1904,7 @@ test("daemon replays queue_update across detach/reattach, drains queued turns be
 });
 
 test("daemon retitles a session from the file it lands on, but keeps a given name", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-title-"));
+  const tmp = tempDir("pipi-daemon-title-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
@@ -1987,7 +1988,7 @@ test("daemon retitles a session from the file it lands on, but keeps a given nam
 
 
 test("stop puts down a bridge that answers abort but never settles its run", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-wedge-"));
+  const tmp = tempDir("pipi-daemon-wedge-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
@@ -2025,7 +2026,7 @@ test("stop puts down a bridge that answers abort but never settles its run", asy
 });
 
 test("graceful stop waits for the run to settle and keeps a responsive process loaded", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-graceful-stop-"));
+  const tmp = tempDir("pipi-daemon-graceful-stop-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
@@ -2065,7 +2066,7 @@ test("graceful stop waits for the run to settle and keeps a responsive process l
 });
 
 test("force stop is immediate, durable in the registry, and never reports or resurrects the stopped run", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-force-stop-"));
+  const tmp = tempDir("pipi-daemon-force-stop-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
@@ -2124,7 +2125,7 @@ test("force stop is immediate, durable in the registry, and never reports or res
 
 test("force stop kills the agent process tree, not just the front process", async (t) => {
   if (process.platform === "win32") return;
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-tree-stop-"));
+  const tmp = tempDir("pipi-daemon-tree-stop-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
@@ -2168,7 +2169,7 @@ test("force stop kills the agent process tree, not just the front process", asyn
 
 test("daemon shutdown reaps a process tree that ignores SIGTERM", async (t) => {
   if (process.platform === "win32") return;
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-shutdown-tree-"));
+  const tmp = tempDir("pipi-daemon-shutdown-tree-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
@@ -2212,7 +2213,7 @@ test("daemon shutdown reaps a process tree that ignores SIGTERM", async (t) => {
 });
 
 test("stop cancels a stuck session-start handshake instead of waiting it out", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-start-stop-"));
+  const tmp = tempDir("pipi-daemon-start-stop-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
@@ -2268,7 +2269,7 @@ process.stdin.on("data", (chunk) => {
 });
 
 test("a mid-run crash delivers what was queued, and session_send says queued honestly", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-crash-"));
+  const tmp = tempDir("pipi-daemon-crash-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
@@ -2318,7 +2319,7 @@ test("a mid-run crash delivers what was queued, and session_send says queued hon
 });
 
 test("a fresh attach adopts the standby the last attach warmed — invisibly, and only within its TTL", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-pool-"));
+  const tmp = tempDir("pipi-daemon-pool-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
@@ -2399,7 +2400,7 @@ test("a fresh attach adopts the standby the last attach warmed — invisibly, an
 });
 
 test("a no-op mark_read neither persists a session_update nor broadcasts another session frame", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-push-noop-"));
+  const tmp = tempDir("pipi-daemon-push-noop-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
@@ -2448,7 +2449,7 @@ test("a no-op mark_read neither persists a session_update nor broadcasts another
 });
 
 test("untouched blank drafts reap on detach, idle exits stay idle, attach clears failed/interrupted, and remove retires fileless sessions", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-lifecycle-"));
+  const tmp = tempDir("pipi-daemon-lifecycle-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
@@ -2510,7 +2511,7 @@ test("untouched blank drafts reap on detach, idle exits stay idle, attach clears
 });
 
 test("attaching a saved session file never adopts a blank pooled standby without switching into the file", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-pool-file-"));
+  const tmp = tempDir("pipi-daemon-pool-file-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
@@ -2578,7 +2579,7 @@ test("attaching a saved session file never adopts a blank pooled standby without
 });
 
 test("pipi_background_watch stays hidden from UI clients and keeps daemon alive across windowless idle until cleared", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-watch-"));
+  const tmp = tempDir("pipi-daemon-watch-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
@@ -2628,7 +2629,7 @@ test("pipi_background_watch stays hidden from UI clients and keeps daemon alive 
 });
 
 test("a daemon started with no clients exits headlessly instead of lingering", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-headless-boot-"));
+  const tmp = tempDir("pipi-daemon-headless-boot-");
   const homeDir = path.join(tmp, "home");
   const env = { ...process.env, HOME: tmp, PIPI_DAEMON_POOL: "0", PIPI_DAEMON_IDLE_EXIT_MS: "250", PIPI_DAEMON_HOME_WATCHDOG_MS: "1000" };
   const child = spawn(process.execPath, [DAEMON_SCRIPT, "--home", homeDir], { env, stdio: "ignore" });
@@ -2639,7 +2640,7 @@ test("a daemon started with no clients exits headlessly instead of lingering", a
 });
 
 test("a headless CLI daemon exits after its last control client disconnects", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-headless-cli-"));
+  const tmp = tempDir("pipi-daemon-headless-cli-");
   const homeDir = path.join(tmp, "home");
   const env = { ...process.env, HOME: tmp, PIPI_DAEMON_POOL: "0", PIPI_DAEMON_IDLE_EXIT_MS: "250", PIPI_DAEMON_HOME_WATCHDOG_MS: "1000" };
   const child = spawn(process.execPath, [DAEMON_SCRIPT, "--home", homeDir], { env, stdio: "ignore" });
@@ -2654,7 +2655,7 @@ test("a headless CLI daemon exits after its last control client disconnects", as
 });
 
 test("a daemon exits when its home directory disappears underneath it", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-home-gone-"));
+  const tmp = tempDir("pipi-daemon-home-gone-");
   const homeDir = path.join(tmp, "home");
   const env = { ...process.env, HOME: tmp, PIPI_DAEMON_POOL: "0", PIPI_DAEMON_IDLE_EXIT_MS: "10000", PIPI_DAEMON_HOME_WATCHDOG_MS: "100" };
   const child = spawn(process.execPath, [DAEMON_SCRIPT, "--home", homeDir], { env, stdio: "ignore" });
@@ -2667,7 +2668,7 @@ test("a daemon exits when its home directory disappears underneath it", async (t
 });
 
 test("windowless idle exit waits for a running session before retiring the daemon", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-running-exit-"));
+  const tmp = tempDir("pipi-daemon-running-exit-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
@@ -2697,7 +2698,7 @@ test("windowless idle exit waits for a running session before retiring the daemo
 
 test("connectDaemon upgrades a stale daemon even mid-run, brings sessions back interrupted, and ignores CLI connects", async (t) => {
   const { connectDaemon, sidecarFingerprint } = await import("./daemon-client.mjs");
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-upgrade-"));
+  const tmp = tempDir("pipi-daemon-upgrade-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
@@ -2803,7 +2804,7 @@ test("connectDaemon upgrades a stale daemon even mid-run, brings sessions back i
 });
 
 test("the personal agent: one per home, opens each fresh conversation with PERSONA.md and MEMORY.md, and survives a restart", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-persona-"));
+  const tmp = tempDir("pipi-daemon-persona-");
   const homeDir = path.join(tmp, "home");
   const personaDir = path.join(homeDir, "persona");
   const mockBin = writeMockAgent(tmp);
@@ -2911,7 +2912,7 @@ test("the personal agent: one per home, opens each fresh conversation with PERSO
 });
 
 test("a silent <no-reply/> background wake on the personal agent does not mark unread", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-silent-ack-"));
+  const tmp = tempDir("pipi-daemon-silent-ack-");
   const homeDir = path.join(tmp, "home");
   const mockBin = writeMockAgent(tmp);
   const ctrl = await openControl(homeDir, { HOME: tmp });
@@ -2973,7 +2974,7 @@ test("a silent <no-reply/> background wake on the personal agent does not mark u
 });
 
 test("a bare protocol reply after a real user message is stripped from the daemon wire and session read", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-direct-no-reply-"));
+  const tmp = tempDir("pipi-daemon-direct-no-reply-");
   const homeDir = path.join(tmp, "home");
   const mockBin = writeMockAgent(tmp);
   const ctrl = await openControl(homeDir, { HOME: tmp });
@@ -3025,7 +3026,7 @@ test("a bare protocol reply after a real user message is stripped from the daemo
 });
 
 test("multiple personal agents keep isolated folders, identities, avatars and deletion protection", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-personas-"));
+  const tmp = tempDir("pipi-daemon-personas-");
   const homeDir = path.join(tmp, "home");
   const mockBin = writeMockAgent(tmp);
   const ctrl = await openControl(homeDir, { HOME: tmp });
@@ -3144,7 +3145,7 @@ test("multiple personal agents keep isolated folders, identities, avatars and de
 });
 
 test("personal agent unread counts visible turns, edits, viewing state, failures, and persistence", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-unread-count-"));
+  const tmp = tempDir("pipi-daemon-unread-count-");
   const homeDir = path.join(tmp, "home");
   const mockBin = writeMockAgent(tmp);
   const ctrl = await openControl(homeDir, { HOME: tmp });
@@ -3318,7 +3319,7 @@ test("personal agent unread counts visible turns, edits, viewing state, failures
 });
 
 test("a mid-run process exit does not leak completed turn counters into the revived run", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-unread-crash-"));
+  const tmp = tempDir("pipi-daemon-unread-crash-");
   const homeDir = path.join(tmp, "home");
   const mockBin = writeMockAgent(tmp);
   const ctrl = await openControl(homeDir, { HOME: tmp });
@@ -3345,7 +3346,7 @@ test("a mid-run process exit does not leak completed turn counters into the revi
 });
 
 test("an unclean daemon restart raises one unread notice for an interrupted user-facing run", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-unread-daemon-crash-"));
+  const tmp = tempDir("pipi-daemon-unread-daemon-crash-");
   const homeDir = path.join(tmp, "home");
   const mockBin = writeMockAgent(tmp);
   const ctrl = await openControl(homeDir, { HOME: tmp });
@@ -3386,7 +3387,7 @@ test("an unclean daemon restart raises one unread notice for an interrupted user
 });
 
 test("legacy registry unread booleans hydrate as numeric counts", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-unread-legacy-"));
+  const tmp = tempDir("pipi-daemon-unread-legacy-");
   const homeDir = path.join(tmp, "home");
   fs.mkdirSync(homeDir, { recursive: true });
   const base = {
@@ -3425,7 +3426,7 @@ test("legacy registry unread booleans hydrate as numeric counts", async (t) => {
 });
 
 test("workspaces_list names the app's open projects and the folders sessions ran in, never the personal agent's notes", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-workspaces-"));
+  const tmp = tempDir("pipi-daemon-workspaces-");
   const homeDir = path.join(tmp, "home");
   const openProject = path.join(tmp, "open-project");
   const ranIn = path.join(tmp, "ran-in");
@@ -3476,7 +3477,7 @@ test("workspaces_list names the app's open projects and the folders sessions ran
 });
 
 test("present_files pushes a direct side-channel presented_media block into external sessions regardless of engine tool echoing", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-sidechannel-"));
+  const tmp = tempDir("pipi-daemon-sidechannel-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
@@ -3618,7 +3619,7 @@ rl.on("line", async (line) => {
 });
 
 test("automations create pushes a direct side-channel automation_receipt into external sessions, with no secret", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-automation-receipt-"));
+  const tmp = tempDir("pipi-daemon-automation-receipt-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
@@ -3756,7 +3757,7 @@ rl.on("line", async (line) => {
 });
 
 test("deep prewarm negotiates ACP standby with preferred model/effort, caches catalog on disk, and guards cloud ACPs", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-deep-prewarm-"));
+  const tmp = tempDir("pipi-daemon-deep-prewarm-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   const workDir2 = path.join(tmp, "work-other");
@@ -3932,7 +3933,7 @@ process.stdin.on("data", (c) => {
 });
 
 test("message_edit from a black-box ACP engine updates repeatedly, restores snapshots and rejects a new user boundary", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-message-edit-"));
+  const tmp = tempDir("pipi-message-edit-");
   const homeDir = path.join(tmp, "home");
   const env = { HOME: tmp, PI_CODING_AGENT_DIR: path.join(tmp, "agent") };
   const ctrl = await openControl(homeDir, env);
@@ -4008,7 +4009,7 @@ test("message_edit from a black-box ACP engine updates repeatedly, restores snap
 });
 
 test("Pip switches engines as a singleton and launch choices reach Devin before the first prompt", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-persona-engine-"));
+  const tmp = tempDir("pipi-persona-engine-");
   const home = path.join(tmp, "home");
   const ctrl = await openControl(home, { HOME: tmp, FAKE_DEVIN_DEFAULT_MODEL: "adaptive", FAKE_DEVIN_ACP_LOG: path.join(tmp, "devin.jsonl") });
   t.after(() => {
@@ -4070,7 +4071,7 @@ test("Pip switches engines as a singleton and launch choices reach Devin before 
 });
 
 test("session_start resolves Devin model aliases through the daemon, with explicit thinking authoritative", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-devin-models-"));
+  const tmp = tempDir("pipi-daemon-devin-models-");
   const homeDir = path.join(tmp, "home");
   const ctrl = await openControl(homeDir, { HOME: tmp, FAKE_DEVIN_DEFAULT_MODEL: "adaptive" });
   t.after(() => {
@@ -4120,7 +4121,7 @@ test("session_start resolves Devin model aliases through the daemon, with explic
 });
 
 test("session attachments push native images or degrade with warnings, and verbose reads expose original media", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-attachments-"));
+  const tmp = tempDir("pipi-daemon-attachments-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
@@ -4282,7 +4283,7 @@ test("session attachments push native images or degrade with warnings, and verbo
 });
 
 test("end-to-end parent materializes a pasted image and forwards the original to a vision child", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-attachment-e2e-"));
+  const tmp = tempDir("pipi-daemon-attachment-e2e-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
@@ -4356,7 +4357,7 @@ test("end-to-end parent materializes a pasted image and forwards the original to
 });
 
 test("ACP delegation receipts reflect negotiated model vision: Devin images inline, flash text-only path fallback", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-acp-attachments-"));
+  const tmp = tempDir("pipi-daemon-acp-attachments-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
@@ -4408,7 +4409,7 @@ test("ACP delegation receipts reflect negotiated model vision: Devin images inli
 });
 
 test("queued attachment deliveries keep bytes out of the registry and remain deliverable", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-attachment-queue-"));
+  const tmp = tempDir("pipi-daemon-attachment-queue-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
@@ -4480,7 +4481,7 @@ test("queued attachment deliveries keep bytes out of the registry and remain del
 });
 
 test("applyLaunchChoices gracefully skips unsupported modelConfigs and thinking levels without failing a new persona", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-launch-fallback-"));
+  const tmp = tempDir("pipi-daemon-launch-fallback-");
   const home = path.join(tmp, "home");
   const ctrl = await openControl(home, { HOME: tmp, FAKE_DEVIN_DEFAULT_MODEL: "gpt-6-sol-medium" });
   t.after(() => {
@@ -4513,7 +4514,7 @@ test("applyLaunchChoices gracefully skips unsupported modelConfigs and thinking 
 });
 
 test("daemon records liveReplay across the full turn even while attached and syncs coarse activity phase", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-livereplay-"));
+  const tmp = tempDir("pipi-daemon-livereplay-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
@@ -4557,7 +4558,7 @@ test("daemon records liveReplay across the full turn even while attached and syn
 });
 
 test("daemon scopes attach replay frames by attachId while live output stays unscoped", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-attach-scope-"));
+  const tmp = tempDir("pipi-daemon-attach-scope-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
@@ -4593,7 +4594,7 @@ test("daemon scopes attach replay frames by attachId while live output stays uns
 });
 
 test("session_start worktree default degrades outside git while an explicit worktree request fails clearly", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-worktree-default-"));
+  const tmp = tempDir("pipi-daemon-worktree-default-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
@@ -4630,7 +4631,7 @@ test("session_start worktree default degrades outside git while an explicit work
 });
 
 test("triggers: MCP tools set them up, `pipi emit` wakes the target with a <pipi-event>, guards and <pipi-noop/> stay silent, and an agent's ceiling binds what it creates", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-triggers-"));
+  const tmp = tempDir("pipi-daemon-triggers-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
@@ -4889,8 +4890,92 @@ test("triggers: MCP tools set them up, `pipi emit` wakes the target with a <pipi
   assert.equal((await ctrl.call("list_triggers")).triggers.some((trigger) => trigger.id === mailId), false);
 });
 
+test("triggers: an unnamed persona target follows the calling Super Agent, and a plain session must name one", async (t) => {
+  const tmp = tempDir("pipi-daemon-persona-target-");
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const mockBin = writeMockAgent(tmp);
+  const ctrl = await openControl(homeDir, { HOME: tmp, PIPI_DAEMON_POOL: "0" });
+  t.after(() => {
+    ctrl.client.close();
+    try {
+      process.kill(JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid, "SIGTERM");
+    } catch {}
+  });
+  await configureMockAgents(ctrl, mockBin);
+
+  const start = async (input) => {
+    const { session } = await ctrl.call("start_session", { input });
+    await ctrl.waitUntil(async () => (await ctrl.readMessages(session.id)).lastAnswer?.includes("hello"));
+    return session;
+  };
+  /** One prompt to a live session whose mock agent then calls the automations tool as itself. */
+  const ask = async (sessionId, args) => {
+    const before = (await ctrl.readMessages(sessionId)).messages.length;
+    await ctrl.call("send", { sessionId, message: `mcp:automations:${JSON.stringify(args)}` });
+    const answer = await ctrl.waitUntil(async () => {
+      const read = await ctrl.readMessages(sessionId);
+      return read.status === "idle" && read.messages.length > before ? read.lastAnswer : undefined;
+    });
+    return JSON.parse(answer);
+  };
+  const triggers = async () => (await ctrl.call("list_triggers")).triggers;
+  const ledger = async (trigger) => (await ctrl.call("recent_events", { trigger, limit: 10 })).events;
+
+  const researcher = await start({ persona: true, personaId: "researcher", personaName: "Researcher", agentId: "pi", message: "hello" });
+  const pip = await start({ persona: true, personaId: "default", personaName: "Pip", agentId: "pi", message: "hello" });
+  const plain = await start({ agentId: "pi", cwd: workDir, title: "Plain session", message: "hello" });
+
+  // A non-default Super Agent naming a persona target without naming one keeps its own watch.
+  const made = await ask(researcher.id, { action: "create", name: "Paper feed", source: { type: "topic", topic: "papers.new" }, target: { type: "persona" }, prompt: "Read the paper." });
+  assert.equal(made.isError, false, made.text);
+  const created = JSON.parse(made.text);
+  assert.equal(created.trigger.target.personaId, "researcher");
+  assert.equal(created.pipiAutomation.personaId, "researcher", "the chat receipt names the Super Agent that owns it");
+  assert.equal((await triggers()).find((trigger) => trigger.id === created.trigger.id).target.personaId, "researcher");
+
+  // …and the fired event really lands there, never in Pip's conversation.
+  await ctrl.call("emit_event", { topic: "papers.new", text: "Attention is all you need" });
+  await ctrl.waitUntil(async () => (await ctrl.readMessages(researcher.id)).lastAnswer?.includes("Attention is all you need"));
+  assert.equal((await ledger(created.trigger.id))[0].targetSessionId, researcher.id);
+  assert.ok(
+    !(await ctrl.readMessages(pip.id)).messages.some((message) => message.role === "user" && message.text.includes("Attention is all you need")),
+    "Pip never inherits the calling agent's watch",
+  );
+
+  // An update that names the persona target without the persona keeps following its caller.
+  const legacy = (await ctrl.call("create_trigger", { trigger: { name: "Person's watch", source: { type: "topic", topic: "legacy.watch" }, target: { type: "persona" }, prompt: "Legacy." } })).trigger;
+  assert.equal(legacy.target.personaId, "default", "the person's own channel records the default Super Agent the app shows");
+  const moved = await ask(researcher.id, { action: "update", trigger: legacy.id, target: { type: "persona" } });
+  assert.equal(moved.isError, false, moved.text);
+  assert.equal(JSON.parse(moved.text).trigger.target.personaId, "researcher");
+  await ctrl.call("emit_event", { topic: "legacy.watch", text: "moved watch" });
+  await ctrl.waitUntil(async () => (await ledger(legacy.id)).some((entry) => entry.targetSessionId === researcher.id));
+
+  // A plain session cannot inherit one: it is told to name one, and nothing is retargeted.
+  const refusedCreate = await ask(plain.id, { action: "create", name: "Nope", source: { type: "topic", topic: "nope.watch" }, target: { type: "persona" }, prompt: "x" });
+  assert.equal(refusedCreate.isError, true);
+  assert.match(refusedCreate.text, /target\.personaId is required when target\.type is 'persona' and the caller is not a Super Agent/);
+  const refusedUpdate = await ask(plain.id, { action: "update", trigger: created.trigger.id, target: { type: "persona" } });
+  assert.equal(refusedUpdate.isError, true);
+  assert.match(refusedUpdate.text, /target\.personaId is required/);
+  assert.equal((await triggers()).find((trigger) => trigger.id === created.trigger.id).target.personaId, "researcher", "a refused update changes nothing");
+
+  // Naming one explicitly still works from any caller.
+  const explicit = await ask(plain.id, { action: "create", name: "Explicit", source: { type: "topic", topic: "explicit.watch" }, target: { type: "persona", personaId: "default" }, prompt: "x" });
+  assert.equal(explicit.isError, false, explicit.text);
+  assert.equal(JSON.parse(explicit.text).trigger.target.personaId, "default");
+
+  // With no target named at all, the caller itself is still the target.
+  const own = await ask(plain.id, { action: "create", name: "Own", source: { type: "topic", topic: "own.watch" }, prompt: "x" });
+  assert.deepEqual(JSON.parse(own.text).trigger.target, { type: "session", sessionId: plain.id });
+  const mine = await ask(pip.id, { action: "create", name: "Pip's", source: { type: "topic", topic: "pip.watch" }, prompt: "x" });
+  assert.equal(JSON.parse(mine.text).trigger.target.personaId, "default");
+});
+
 test("an enabled trigger keeps the daemon up with no window, survives a restart, and pausing lets the daemon go", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-trigger-linger-"));
+  const tmp = tempDir("pipi-daemon-trigger-linger-");
   const homeDir = path.join(tmp, "home");
   const mockBin = writeMockAgent(tmp);
   const env = { HOME: tmp, PIPI_DAEMON_POOL: "0", PIPI_DAEMON_IDLE_EXIT_MS: "250" };
@@ -4943,7 +5028,7 @@ test("an enabled trigger keeps the daemon up with no window, survives a restart,
 });
 
 test("get_entries tail follows the active leafId branch and only marks truncation it made", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-pi-tail-"));
+  const tmp = tempDir("pipi-daemon-pi-tail-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
@@ -4994,7 +5079,7 @@ test("get_entries tail follows the active leafId branch and only marks truncatio
 });
 
 test("get_messages tailMessages keeps an oversized turn whole instead of cutting it in half", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-tail-turn-"));
+  const tmp = tempDir("pipi-daemon-tail-turn-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
@@ -5046,7 +5131,7 @@ test("get_messages tailMessages keeps an oversized turn whole instead of cutting
 });
 
 test("get_entries tail says nothing is missing when one turn fills the window", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-tail-single-"));
+  const tmp = tempDir("pipi-daemon-tail-single-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
@@ -5082,7 +5167,7 @@ test("get_entries tail says nothing is missing when one turn fills the window", 
 });
 
 test("read_file_tail reads an older window ending at endOffsetBytes", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-tail-window-"));
+  const tmp = tempDir("pipi-daemon-tail-window-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
@@ -5126,7 +5211,7 @@ test("read_file_tail reads an older window ending at endOffsetBytes", async (t) 
 });
 
 test("a waiting question reaches the attached client live, and every attach after it until it is answered", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-dialog-"));
+  const tmp = tempDir("pipi-daemon-dialog-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
@@ -5189,7 +5274,7 @@ test("a waiting question reaches the attached client live, and every attach afte
 });
 
 test("Pi persona get_entries overlays message_edit versions and scrubs silent edit replies", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-pi-entries-edit-"));
+  const tmp = tempDir("pipi-pi-entries-edit-");
   const homeDir = path.join(tmp, "home");
   const env = { HOME: tmp, PI_CODING_AGENT_DIR: path.join(tmp, "agent") };
   const mock = writeMockAgent(tmp, { dynamicEntries: true });
@@ -5249,13 +5334,13 @@ async function waitFor(probe, timeoutMs = 15_000) {
 }
 
 test("workspaces_list never names a temp, deleted, or child-only folder, and open projects lead", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-workspaces-hygiene-"));
+  const tmp = tempDir("pipi-daemon-workspaces-hygiene-");
   const homeDir = path.join(tmp, "home");
   const openProject = path.join(tmp, "open-project");
   const ranIn = path.join(tmp, "ran-in");
   const childOnly = path.join(tmp, "child-only");
   const goneProject = path.join(tmp, "gone-project");
-  const tempRun = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-ws-w04-"));
+  const tempRun = tempDir("pipi-ws-w04-");
   for (const dir of [openProject, ranIn, childOnly, goneProject]) fs.mkdirSync(dir, { recursive: true });
   fs.rmSync(goneProject, { recursive: true, force: true });
   const ctrl = await openControl(homeDir, { HOME: tmp, PIPI_DAEMON_POOL: "0" });
@@ -5297,11 +5382,11 @@ test("workspaces_list never names a temp, deleted, or child-only folder, and ope
 });
 
 test("workspace_health reads missing folders and settled temp runs; prune_stale retires only those", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-workspace-health-"));
+  const tmp = tempDir("pipi-daemon-workspace-health-");
   const homeDir = path.join(tmp, "home");
   const listed = path.join(tmp, "listed-project");
   const unplugged = path.join(tmp, "unplugged-drive");
-  const tempRun = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-ws-stale-"));
+  const tempRun = tempDir("pipi-ws-stale-");
   fs.mkdirSync(listed, { recursive: true });
   const ctrl = await openControl(homeDir, { HOME: tmp, PIPI_DAEMON_POOL: "0" });
   t.after(() => {
@@ -5339,7 +5424,7 @@ test("workspace_health reads missing folders and settled temp runs; prune_stale 
 });
 
 test("a 0-byte registry recovers from sessions.jsonl.bak, a total wipe rediscovers Super Agents from disk, and a deleted one never returns", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-registry-resilience-"));
+  const tmp = tempDir("pipi-daemon-registry-resilience-");
   const homeDir = path.join(tmp, "home");
   const registryFile = path.join(homeDir, "sessions.jsonl");
   const backupFile = path.join(homeDir, "sessions.jsonl.bak");
@@ -5428,7 +5513,7 @@ test("a 0-byte registry recovers from sessions.jsonl.bak, a total wipe rediscove
 });
 
 test("P1-10: persona_delete waits for the agent process to exit before removing its folder", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-persona-delete-exit-"));
+  const tmp = tempDir("pipi-persona-delete-exit-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
@@ -5486,7 +5571,7 @@ test("P1-10: persona_delete waits for the agent process to exit before removing 
 });
 
 test("P1-8: agent_end drops the worktree diff cache so a post-turn edit reads dirty", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-worktree-diff-evict-"));
+  const tmp = tempDir("pipi-worktree-diff-evict-");
   const homeDir = path.join(tmp, "home");
   const repo = path.join(tmp, "repo");
   fs.mkdirSync(repo, { recursive: true });
@@ -5520,4 +5605,90 @@ test("P1-8: agent_end drops the worktree diff cache so a post-turn edit reads di
   assert.equal(after.diff?.dirty, true, "the post-agent_end read must not serve the stale clean diff");
   assert.match(after.diff?.statusShort ?? "", /late\.txt/);
   t.after(() => removeTmp(tmp));
+});
+
+// ── Control-channel transport units (P1-5, P2-5) ───────────────────────────
+
+/** One masked client text/control frame, as RFC 6455 requires of the client direction. */
+function maskedClientFrame(text, opcode = 0x1) {
+  const payload = Buffer.from(text, "utf8");
+  const mask = Buffer.from([0x11, 0x22, 0x33, 0x44]);
+  let header;
+  if (payload.length < 126) {
+    header = Buffer.alloc(2);
+    header[1] = 0x80 | payload.length;
+  } else if (payload.length < 65_536) {
+    header = Buffer.alloc(4);
+    header[1] = 0x80 | 126;
+    header.writeUInt16BE(payload.length, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[1] = 0x80 | 127;
+    header.writeBigUInt64BE(BigInt(payload.length), 2);
+  }
+  header[0] = 0x80 | opcode;
+  const masked = Buffer.alloc(payload.length);
+  for (let i = 0; i < payload.length; i++) masked[i] = payload[i] ^ mask[i % 4];
+  return Buffer.concat([header, mask, masked]);
+}
+
+test("P1-5: a consumed WebSocket frame leaves no buffer pinned in the reader", () => {
+  const texts = [];
+  const closes = [];
+  const reader = createWsFrameReader({ onText: (text) => texts.push(text), onClose: (code) => closes.push(code) });
+
+  // One data event: a 2 MB frame that is consumed whole, plus the first bytes of
+  // the next one. Holding the chunk for the tail would keep all 2 MB alive.
+  const payload = JSON.stringify({ pad: "x".repeat(2 * 1024 * 1024) });
+  const next = maskedClientFrame('{"next":true}');
+  reader.push(Buffer.concat([maskedClientFrame(payload), next.subarray(0, 5)]));
+  assert.equal(texts.length, 1, "the big frame was delivered");
+  assert.equal(texts[0], payload, "the whole payload arrived");
+  assert.equal(reader.state().buffered, 5, "only the unfinished frame's first bytes are held");
+  assert.ok(
+    reader.state().capacity <= 64 * 1024,
+    `the consumed 2 MB chunk is still pinned (${reader.state().capacity} bytes held)`,
+  );
+
+  // The rest completes it: nothing at all is held between frames.
+  reader.push(Buffer.from(next.subarray(5)));
+  assert.equal(texts.length, 2, "both frames arrived");
+  assert.equal(JSON.parse(texts[1]).next, true);
+  assert.equal(reader.state().buffered, 0);
+  assert.equal(reader.state().capacity, 0, "an idle reader holds no buffer");
+
+  // A close frame ends the stream and drops whatever the reader had.
+  const closed = createWsFrameReader({ onText: () => undefined, onClose: (code) => closes.push(code) });
+  closed.push(maskedClientFrame("", 0x8));
+  assert.deepEqual(closes, [1000], "the close frame closed the connection once");
+  assert.deepEqual(closed.state(), { buffered: 0, capacity: 0, fragmented: false });
+});
+
+test("P2-5: a control write that never reached the socket is not backpressure", () => {
+  const dead = {
+    write() {
+      throw new Error("ERR_STREAM_DESTROYED");
+    },
+    destroy() {},
+  };
+  const conn = new ControlWebSocketConnection(dead);
+  assert.equal(conn.write("{\"type\":\"ping\"}\n"), true, "nothing was queued, so no drain is ever coming for it");
+  assert.equal(conn.destroyed, true, "the dead socket is dropped instead of waiting forever for a drain");
+  assert.equal(conn.write("again\n"), false, "a destroyed connection queues nothing");
+
+  const full = { write: () => false, destroy() {} };
+  const open = new ControlWebSocketConnection(full);
+  assert.equal(open.write("{\"type\":\"ping\"}\n"), false, "a full send buffer is still reported as backpressure");
+  assert.equal(open.destroyed, false, "a socket that queued bytes is kept");
+});
+
+test("INV-23: the out_batch capability is granted to full-control clients only", () => {
+  // Read-only clients cannot `attach` today, so the handshake gate is the second
+  // lock on the same door as `capabilities`; it must never be the open one.
+  const source = fs.readFileSync(DAEMON_SCRIPT, "utf8");
+  assert.match(
+    source,
+    /conn\.outBatch = clientScope === CLIENT_SCOPE_FULL_CONTROL && msg\.outBatch === true;/,
+    "the hello/auth handshake no longer fails closed for a read-only client",
+  );
 });

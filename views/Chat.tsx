@@ -325,8 +325,8 @@ function Stage(props: { title: string | (() => string); detail?: string | (() =>
       }
     >
       <View style={stagger(0)}>
-        <View testID="persona-welcome-avatar" class="size-20 items-center justify-center overflow-hidden rounded-full border-[0.5px] border-hairline bg-card shadow-raised">
-          <PersonaAvatar avatar={personaAvatar} coat={activePersonaCoat} size={56} mood={mood()} still={false} listening={listening()} />
+        <View testID="persona-welcome-avatar" class="relative size-20 items-center justify-center rounded-full border-[0.5px] border-hairline bg-card shadow-raised">
+          <PersonaAvatar avatar={personaAvatar} coat={activePersonaCoat} size={personaAvatar() ? 80 : 56} mood={mood()} still={false} listening={listening()} />
         </View>
       </View>
     </If>
@@ -2819,7 +2819,13 @@ export function Chat() {
         <PipReplyFocusLayer track={replyFocusTrack} />
       </If>
       <If when={visualPersona() && visualScreen() === "transcript" && stage() === undefined}>
-        <PersonaHeader reading persona={visualPersonaSession} drawer />
+        <PersonaHeader
+          reading
+          persona={visualPersonaSession}
+          working={() => visualWorking() || isChatActive()}
+          listening={() => !isSplitOpen() || focusedPane() === "primary"}
+          drawer
+        />
       </If>
       <Waiting show={isLeavingSession() && !hero()} />
       <HeaderBand show={visualScreen() === "transcript"} height={topBarHeight()} />

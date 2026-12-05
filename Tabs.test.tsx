@@ -1,4 +1,21 @@
-import { expect, open, test } from "nsh/test";
+import * as fs from "fs/promises";
+import { afterAll, expect, open, test } from "nsh/test";
+import { removeTempDirs, tempDir } from "./tests/temp-tree";
+
+afterAll(removeTempDirs);
+
+async function removeTree(target: string) {
+  const stat = await fs.stat(target).catch(() => undefined);
+  if (!stat) return;
+  if (!stat.isDirectory()) {
+    await fs.unlink(target).catch(() => undefined);
+    return;
+  }
+  for (const name of await fs.readdir(target).catch(() => [] as string[])) {
+    await removeTree(`${target}/${name}`);
+  }
+  await fs.rmdir(target).catch(() => undefined);
+}
 
 // The top strip follows Obsidian's tab rule: the reader owns their tabs. A
 // plain click in the sidebar navigates inside the current tab (never spawning
@@ -133,7 +150,7 @@ test("New session in the sidebar replaces the current tab without growing the st
 });
 
 test("sidebar documents open in the current tab by default and in a new tab when asked", async () => {
-  const dir = `/tmp/pipi-tabs-docs-${Date.now()}`;
+  const dir = tempDir("pipi-tabs-docs");
   const app = await open("./Harness.tsx", {
     width: 1180,
     height: 780,
@@ -249,6 +266,7 @@ test("dragging a tab reorders the strip", async () => {
 
   // Drag the first pill past the second's center; the strip trades their places.
   // The pill lifts (its shadow plate mounts) while the finger is still down.
+  expect(app.count("id:tab-drag-lift")).toBe(0);
   await app.dragAndHold("id:tab-0", { x: 200, y: 0 });
   await app.waitFor("id:tab-drag-lift");
   await app.drop();
@@ -295,7 +313,7 @@ test("a rapid second drag normalizes the first pill instead of leaving it afloat
 });
 
 test("edge scrolling keeps the held pill following the strip it scrolls", async () => {
-  const dir = `/tmp/pipi-tabs-edge-${Date.now()}`;
+  const dir = tempDir("pipi-tabs-edge");
   const docs = Array.from({ length: 18 }, (_, i) => `${dir}/docs/notes-${i}.md`);
   const app = await open("./Harness.tsx", {
     width: 1180,
@@ -356,7 +374,7 @@ test("Escape mid-drag hands the pill back: the order stands", async () => {
 
 // The dropped file is real disk: a previous run's save would land its heading
 // in this run's tab title. One scratch folder per run keeps each launch blank.
-const scratch = `/tmp/pipi-tabs-${Date.now()}`;
+const scratch = tempDir("pipi-tabs");
 const dropMd = (app: { dropFiles: (s: string, u: string[]) => Promise<void> }, name: string) =>
   app.dropFiles("id:tab-0", [`file://${scratch}/${name}.md`]);
 
@@ -393,3 +411,104 @@ test("the right-click menu closes a tab", async () => {
   await app.waitFor("text:What are we building?");
   await app.waitUntil(() => app.count("id:tab-0") === 1);
 });
+
+// The document in front is read on a cadence its own writes set (store/tabs.ts):
+// a boolean "is a document open" gate, a computed front document, and no timer
+// while nothing can be seen. A tab reorder used to restart that watch — and with
+// it a burst of re-reads — because the tabs' array changed underneath it.
+interface DocWatchProbe {
+  starts?: number;
+  looks?: number;
+  active?: number;
+}
+const docWatch = (app: Launched) => JSON.parse(app.storage()["harness.docWatch"] ?? "{}") as DocWatchProbe;
+
+test("a document's disk watch follows the front document and survives a tab reorder", async () => {
+  const app = await launch();
+  await app.waitFor("text:What are we building?");
+  // A run that never settles keeps an agent working for the whole scenario.
+  await app.type("label:Message", "never settle");
+  await app.submit("label:Message");
+  await app.waitFor("text:never settle");
+
+  // A document opened beside the running chat is the only thing on screen, so it
+  // is the only file looked at.
+  await app.keyboard.press("mod+shift+n");
+  await app.waitFor("label:Document");
+  await app.waitUntil(() => docWatch(app).active === 1, { timeout: 5000 });
+  expect(docWatch(app).starts).toBe(1);
+
+  // Reordering the strip leaves the document in front and its watch untouched:
+  // the tabs' order changed, but "a document is open" did not.
+  await app.dragAndHold("id:tab-0", { x: 220, y: 0 });
+  await app.waitFor("id:tab-drag-lift");
+  await app.drop();
+  await app.wait(400);
+  expect(app.count("label:Document")).toBe(1);
+  expect(docWatch(app).starts).toBe(1);
+  expect(docWatch(app).active).toBe(1);
+
+  // Nobody can see the window: nothing stays armed, and no look lands.
+  await app.setLifecycle("background");
+  await app.waitUntil(() => docWatch(app).active === 0, { timeout: 3000 });
+  const dark = docWatch(app).looks ?? 0;
+  await app.wait(1600);
+  expect(docWatch(app).looks ?? 0).toBe(dark);
+
+  // Back in front: armed again at once, and the file is read without waiting.
+  await app.setLifecycle("active");
+  await app.waitUntil(() => (docWatch(app).looks ?? 0) > dark, { timeout: 3000 });
+  expect(docWatch(app).active).toBe(1);
+}, 20000);
+
+test("a split-pane document syncs from disk while an agent works, and landed edits never restart the watch", async () => {
+  const dir = `/tmp/pipi-tabs-split-watch-${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
+  const docPath = `${dir}/docs/split-sync.md`;
+  try {
+    const app = await open("./Harness.tsx", {
+      width: 1180,
+      height: 780,
+      platform: "macos",
+      locale: "en-US",
+      storage: {
+        "harness.scenario": "welcome",
+        "harness.distinct": "1",
+        "harness.dataDir": dir,
+        "harness.files": JSON.stringify({
+          [docPath]: "# Split Sync\n\nInitial split body.\n",
+        }),
+        "pipi.prefs.v1": "{}",
+      },
+    });
+    await app.waitFor("text:What are we building?");
+    await app.waitFor("id:sidebar-docs >> text:Split Sync");
+
+    // Open the document directly in Split View beside the primary chat (no doc tab).
+    await app.rightClick("id:sidebar-docs >> text:Split Sync");
+    await app.chooseMenuItem("Split Right");
+    await app.waitFor("id:split-pane");
+    await app.waitFor("id:split-pane >> text:Initial split body.");
+    expect(app.count("id:tab-1")).toBe(0);
+
+    // Start a long-running agent in the primary chat so the split doc is watched.
+    await app.type("label:Message", "never settle");
+    await app.submit("label:Message");
+    await app.waitFor("text:never settle");
+
+    await app.waitUntil(() => docWatch(app).active === 1, { timeout: 5000 });
+    expect(docWatch(app).starts).toBe(1);
+
+    // Land two consecutive disk edits: the split pane picks up both while
+    // `starts` remains 1 (updateSeq must never tear down and restart the watch).
+    await fs.writeFile(docPath, "# Split Sync\n\nFirst landed edit in split.\n");
+    await app.waitFor("id:split-pane >> text:First landed edit in split.", { timeout: 5000 });
+    expect(docWatch(app).starts).toBe(1);
+
+    await fs.writeFile(docPath, "# Split Sync\n\nSecond landed edit in split.\n");
+    await app.waitFor("id:split-pane >> text:Second landed edit in split.", { timeout: 5000 });
+    expect(docWatch(app).starts).toBe(1);
+    expect(docWatch(app).active).toBe(1);
+  } finally {
+    await removeTree(dir);
+  }
+}, 25000);

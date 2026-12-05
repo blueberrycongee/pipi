@@ -1,5 +1,8 @@
-import { expect, open, test } from "nsh/test";
+import { afterAll, expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
+import { removeTempDirs, tempDir } from "./tests/temp-tree";
+
+afterAll(removeTempDirs);
 
 // Session changes restart or reload an agent, which real CLIs take a while to
 // do; the sidebar must go straight from where it was to where it lands, with
@@ -1096,7 +1099,7 @@ test("Pip's ordinary row opens the one personal agent, whose folder of notes nev
 });
 
 test("cross-workspace session switch preserves row hover reveal and leaves Documents and Archived untouched", async () => {
-  const dir = `/tmp/pipi-sidebar-isolation-${Date.now()}`;
+  const dir = tempDir("pipi-sidebar-isolation");
   const notePath = `${dir}/docs/checklist.md`;
   const app = await open("./Harness.tsx", {
     width: 1180,
@@ -1342,14 +1345,16 @@ type SidebarWindowMetrics = {
   viewport: number;
   topSpacer: number;
   bottomSpacer: number;
+  recentsRecomputes: number;
+  folderUnitsRecomputes: number;
+  flatRowsRecomputes: number;
 };
 const windowMetrics = (app: App) =>
   JSON.parse(app.storage()["harness.sidebarMetrics"] ?? "{}") as SidebarWindowMetrics;
 
 /** Real Markdown notes in one data folder: the 文档 group's own long list. */
-let notesSeq = 0;
 function noteFiles(count: number) {
-  const dir = `/tmp/pipi-sidebar-window-${Date.now()}-${++notesSeq}`;
+  const dir = tempDir("pipi-sidebar-window");
   const files: Record<string, string> = {};
   for (let i = 1; i <= count; i++) files[`${dir}/docs/note-${String(i).padStart(3, "0")}.md`] = `# Note ${i}\n`;
   return { dir, files };
@@ -1706,4 +1711,271 @@ test("an idle unlisted scratch parent keeps its Recent row while a depth-2 grand
   // A fully settled scratch tree still recedes.
   expect(app.count("id:sidebar-recents >> text:Deep settled grandchild")).toBe(0);
   expect(app.count("id:sidebar-recents >> text:Quiet scratch parent")).toBe(0);
+});
+
+test("50 consecutive background 150ms activity/lastActive ticks trigger 0 sidebar tree recomputations while live status still updates", async () => {
+  const now = Date.now();
+  const bgSession = {
+    id: "s_bg_steady",
+    title: "Refactor the transcript reducer",
+    cwd: "/Users/pip/code/pipi",
+    file: "/sessions/two.jsonl",
+    agentId: "pi",
+    agentName: "Pi",
+    driver: "pi",
+    runtimeMode: "full-access",
+    status: "working",
+    activity: "thinking",
+    unread: false,
+    loaded: true,
+    depth: 0,
+    createdAt: now - 60_000,
+    lastActive: now - 10_000,
+  };
+  const phases = ["thinking", "tool", "writing"] as const;
+  const ticks = Array.from({ length: 50 }, (_, i) => {
+    const at = 500 + i * 15;
+    const patch = { activity: phases[(i + 1) % phases.length], lastActive: now + (i + 1) * 150 };
+    return `${at}:persona:${bgSession.id}:${encodeURIComponent(JSON.stringify(patch))}`;
+  });
+  // After all 50 volatile ticks land, flip to blocked so the row's live volatile status visibly changes.
+  const blockStep = `1600:persona:${bgSession.id}:${encodeURIComponent(JSON.stringify({ status: "blocked", activity: undefined, lastActive: now + 9000 }))}`;
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.daemonSessions": JSON.stringify([personaRecord(now), bgSession]),
+      "harness.then": [...ticks, blockStep].join(";"),
+    },
+  });
+  await app.waitFor("text:What are we building?");
+  await app.waitUntil(() => app.count("id:sidebar-session-running") >= 1);
+  // Wait for metrics snapshot before the 50 ticks begin at t=500ms.
+  await app.wait(120);
+  const before = windowMetrics(app);
+
+  // Wait past the 50th tick (500 + 49*15 = 1235ms) and let the 50ms metrics snapshot flush.
+  await app.wait(1100);
+  const afterTicks = windowMetrics(app);
+  expect(afterTicks.recentsRecomputes).toBe(before.recentsRecomputes);
+  expect(afterTicks.folderUnitsRecomputes).toBe(before.folderUnitsRecomputes);
+  expect(afterTicks.flatRowsRecomputes).toBe(before.flatRowsRecomputes);
+
+  // Live per-ID volatile transition (working -> blocked) updates the row indicator immediately.
+  await app.waitUntil(() => app.count("id:sidebar-session-blocked") >= 1);
+  const afterBlocked = windowMetrics(app);
+  expect(afterBlocked.recentsRecomputes).toBe(before.recentsRecomputes);
+  expect(afterBlocked.folderUnitsRecomputes).toBe(before.folderUnitsRecomputes);
+  expect(afterBlocked.flatRowsRecomputes).toBe(before.flatRowsRecomputes);
+});
+
+test("a collapsed workspace folder's running dot lights up and clears immediately when a child flips idle -> working -> idle", async () => {
+  const now = Date.now();
+  const collapsedCwd = "/Users/pip/code/collapsed-ws";
+  const childSession = {
+    id: "s_collapsed_runner",
+    title: "Background build",
+    titleLocked: true,
+    cwd: collapsedCwd,
+    agentId: "pi",
+    agentName: "Pi",
+    driver: "pi",
+    runtimeMode: "full-access",
+    status: "idle",
+    unread: false,
+    loaded: true,
+    depth: 0,
+    createdAt: now - 30_000,
+    lastActive: now - 30_000,
+  };
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: {
+      "harness.scenario": "welcome",
+      "pipi.prefs.v1": JSON.stringify({
+        workspaces: ["/Users/pip/code/pipi", collapsedCwd],
+        activeWorkspace: "/Users/pip/code/pipi",
+        collapsedWorkspaces: [collapsedCwd],
+        collapsedGroups: ["recents"],
+        sidebarOpen: true,
+      }),
+      "harness.daemonSessions": JSON.stringify([personaRecord(now), childSession]),
+      "harness.then": [
+        `450:persona:${childSession.id}:${encodeURIComponent(JSON.stringify({ status: "working", activity: "writing", lastActive: now + 1000 }))}`,
+        `950:persona:${childSession.id}:${encodeURIComponent(JSON.stringify({ status: "idle", activity: undefined, unread: false, lastActive: now + 2000 }))}`,
+      ].join(";"),
+    },
+  });
+  await app.waitFor("text:What are we building?");
+  expect(app.count("id:sidebar-project-running")).toBe(0);
+
+  await app.waitUntil(() => app.count("id:sidebar-project-running") === 1);
+  await app.waitUntil(() => app.count("id:sidebar-project-running") === 0);
+});
+
+test("a new session pushing the open session past batch 1 expands the workspace automatically with 0 volatile-tick recomputes", async () => {
+  const now = Date.now();
+  const cwd = "/Users/pip/code/pipi";
+  const sessions = Array.from({ length: 8 }, (_, i) => {
+    const n = String(i + 1).padStart(2, "0");
+    return {
+      path: `/sessions/batch-shift-${n}.jsonl`,
+      id: `batch-shift-${n}`,
+      name: `Batch session ${n}`,
+      firstMessage: "",
+      messageCount: 4,
+      created: now - (i + 1) * 60_000,
+      modified: now - (i + 1) * 60_000,
+    };
+  });
+  // Starts idle/unnamed so daemonRootEarnsRow is false; waking it inserts at index 0, shifting Batch session 08 from index 7 -> 8.
+  const incoming = {
+    id: "s_incoming_shift",
+    title: "New session",
+    cwd,
+    agentId: "pi",
+    agentName: "Pi",
+    driver: "pi",
+    runtimeMode: "full-access",
+    status: "idle",
+    unread: false,
+    loaded: true,
+    depth: 0,
+    createdAt: now,
+    lastActive: now,
+  };
+  const phases = ["thinking", "tool", "writing"] as const;
+  const wakeStep = `2000:persona:${incoming.id}:${encodeURIComponent(JSON.stringify({ status: "working", title: "Incoming top task", titleLocked: true, activity: "thinking", lastActive: now + 5_000 }))}`;
+  const volatileTicks = Array.from({ length: 50 }, (_, i) => {
+    const at = 3000 + i * 15;
+    const patch = { activity: phases[(i + 1) % phases.length], lastActive: now + 6_000 + (i + 1) * 150 };
+    return `${at}:persona:${incoming.id}:${encodeURIComponent(JSON.stringify(patch))}`;
+  });
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 900,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    clock: {},
+    storage: {
+      "harness.scenario": "multi",
+      "harness.sessions": JSON.stringify(sessions),
+      "harness.daemonSessions": JSON.stringify([personaRecord(now), incoming]),
+      "harness.then": [wakeStep, ...volatileTicks].join(";"),
+    },
+  });
+  await app.waitFor("text:What are we building?");
+  expect(app.count("id:sidebar-workspaces >> text:Batch session 08")).toBe(1);
+  expect(app.count("id:sidebar-workspace-sessions-more")).toBe(0);
+
+  // Open the 8th session (index 7, bottom of batch 1).
+  await app.press("id:sidebar-workspaces >> text:Batch session 08");
+  await app.waitUntil(() => weight(app, "id:sidebar-workspaces >> text:Batch session 08") > 400);
+  expect(app.count("id:sidebar-workspaces >> text:Incoming top task")).toBe(0);
+
+  // When the new daemon root arrives at index 0, Batch session 08 shifts to index 8 (batch 2)
+  // without openFile/openDaemonId changing — it must stay revealed instead of hiding behind Show more.
+  await app.waitUntil(() => app.count("id:sidebar-workspaces >> text:Incoming top task") === 1, { timeout: 5000 });
+  expect(app.count("id:sidebar-workspaces >> text:Batch session 08")).toBe(1);
+  expect(weight(app, "id:sidebar-workspaces >> text:Batch session 08")).toBeGreaterThan(400);
+  expect(app.count("id:sidebar-workspace-sessions-more")).toBe(0);
+
+  // Steady-state Wave 2A guarantee: 50 consecutive 150ms volatile ticks still cause 0 tree recomputes.
+  await app.wait(100);
+  const before = windowMetrics(app);
+  await app.wait(2000);
+  const after = windowMetrics(app);
+  expect(after.recentsRecomputes).toBe(before.recentsRecomputes);
+  expect(after.folderUnitsRecomputes).toBe(before.folderUnitsRecomputes);
+  expect(after.flatRowsRecomputes).toBe(before.flatRowsRecomputes);
+});
+
+test("an already-open session that asynchronously lands past batch 1 expands the workspace automatically", async () => {
+  const now = Date.now();
+  const cwd = "/Users/pip/code/pipi";
+  const sessions = Array.from({ length: 10 }, (_, i) => {
+    const n = String(i + 1).padStart(2, "0");
+    return {
+      path: `/sessions/async-batch-${n}.jsonl`,
+      id: `async-batch-${n}`,
+      name: `Async session ${n}`,
+      firstMessage: "",
+      messageCount: 4,
+      created: now - (i + 1) * 60_000,
+      modified: now - (i + 1) * 60_000,
+    };
+  });
+  const parent10 = {
+    id: "s_async_parent_10",
+    title: "Async session 10",
+    cwd,
+    file: "/sessions/async-batch-10.jsonl",
+    agentId: "pi",
+    agentName: "Pi",
+    driver: "pi",
+    runtimeMode: "full-access",
+    status: "idle",
+    unread: false,
+    loaded: true,
+    depth: 0,
+    createdAt: now - 10 * 60_000,
+    lastActive: now - 10 * 60_000,
+  };
+  // Initially lives in an unlisted scratch cwd (not in pipi's folderUnits), then hydrates onto unit index 9.
+  const lateChild = {
+    id: "s_late_hydrated_child",
+    title: "Late hydrated child",
+    titleLocked: true,
+    cwd: "/tmp/pipi-ws/pending-hydrate",
+    agentId: "pi",
+    agentName: "Pi",
+    driver: "pi",
+    runtimeMode: "full-access",
+    status: "working",
+    unread: false,
+    loaded: true,
+    parentId: "s_pip",
+    initiator: "s_pip",
+    upstreamInitiator: "s_pip",
+    depth: 1,
+    createdAt: now - 5_000,
+    lastActive: now - 5_000,
+  };
+  const hydrateStep = `2000:persona:${lateChild.id}:${encodeURIComponent(JSON.stringify({ cwd, parentId: parent10.id, initiator: parent10.id, upstreamInitiator: parent10.id, depth: 1 }))}`;
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 900,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    clock: {},
+    storage: {
+      "harness.scenario": "multi",
+      "harness.sessions": JSON.stringify(sessions),
+      "harness.daemonSessions": JSON.stringify([personaRecord(now), parent10, lateChild]),
+      "harness.then": hydrateStep,
+    },
+  });
+  await app.waitFor("text:What are we building?");
+  expect(app.count("id:sidebar-workspaces >> text:Async session 10")).toBe(0);
+  expect(app.count("id:sidebar-workspace-sessions-more")).toBe(1);
+
+  // Open the child before it appears in pipi's folderUnits (batch count stays 1).
+  await app.press("id:sidebar-recents >> text:Late hydrated child");
+  await app.waitUntil(() => app.count("id:tab-0 >> text:Late hydrated child") === 1);
+  expect(app.count("id:sidebar-workspaces >> text:Async session 10")).toBe(0);
+
+  // Once topology places the already-open child inside unit index 9, pipi expands to batch 2 automatically.
+  await app.waitUntil(() => app.count("id:sidebar-workspaces >> text:Late hydrated child") === 1, { timeout: 5000 });
+  expect(app.count("id:sidebar-workspaces >> text:Async session 10")).toBe(1);
+  expect(app.count("id:sidebar-workspace-sessions-more")).toBe(0);
 });

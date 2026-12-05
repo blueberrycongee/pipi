@@ -246,3 +246,90 @@ test("a probe that keeps failing is given up after three tries in a row", async 
   expect(probeCount(app)).toBe(3);
   expect(events(app).includes("start:listening")).toBe(false);
 });
+
+const allocCount = (app: App) => Number(textWithPrefix(app, "A:"));
+
+test("custom photo avatar acquires listening host lazily (0 native nodes while silent) and gates on mood, pref, background, layer, surface, and reduced motion", async () => {
+  const app = await open("../dev/PersonaListeningStage.tsx", { width: 560, height: 240, platform: "macos", locale: "en-US", clock: {} });
+
+  // Not opted in: zero probes, zero native animated nodes allocated.
+  await app.wait(600);
+  expect(probeCount(app)).toBe(0);
+  expect(allocCount(app)).toBe(0);
+  expect(app.count("id:persona-listening-note")).toBe(0);
+
+  // Opted in while silent: acquires host & polls, still allocates 0 native animated nodes.
+  await app.press("id:toggle-listening");
+  await app.wait(2000);
+  expect(probeCount(app)).toBeGreaterThan(0);
+  expect(allocCount(app)).toBe(0);
+  expect(app.count("id:persona-listening-note")).toBe(0);
+
+  // Music starts: after enter hold, note mounts, lazy nodes allocate once, sway/note animate.
+  await app.press("id:toggle-music");
+  await app.wait(5000);
+  expect(app.count("id:persona-listening-note")).toBe(1);
+  expect(events(app).at(-1)).toBe("start:persona-listening");
+  expect(allocCount(app)).toBe(3);
+  expect(new Set(await collect(app, 5, 220)).size).toBeGreaterThan(1);
+
+  // Mood switches to work: briskly hides note, stops sway/note, and releases host (stops polling).
+  await app.press("id:mood-work");
+  await app.wait(250);
+  expect(app.count("id:persona-listening-note")).toBe(0);
+  expect(events(app).at(-1)).toBe("rest:persona-listening");
+  expect(new Set(await collect(app, 4, 150)).size).toBe(1);
+  const busyProbes = probeCount(app);
+  await app.wait(3000);
+  expect(probeCount(app)).toBe(busyProbes);
+
+  // Back to idle: resumes listening without re-allocating native nodes.
+  await app.press("id:mood-idle");
+  await app.wait(5000);
+  expect(app.count("id:persona-listening-note")).toBe(1);
+  expect(events(app).at(-1)).toBe("start:persona-listening");
+  expect(allocCount(app)).toBe(3);
+
+  // Turning off pipListeningCompanion stops immediately and halts polling.
+  await app.press("id:toggle-pref");
+  await app.wait(150);
+  expect(app.count("id:persona-listening-note")).toBe(0);
+  expect(events(app).at(-1)).toBe("rest:persona-listening");
+  expect(new Set(await collect(app, 4, 150)).size).toBe(1);
+  const prefOffProbes = probeCount(app);
+  await app.wait(3000);
+  expect(probeCount(app)).toBe(prefOffProbes);
+  await app.press("id:toggle-pref");
+  await app.wait(5000);
+  expect(app.count("id:persona-listening-note")).toBe(1);
+
+  // Window backgrounding cuts off listening & polling immediately; returning active resumes.
+  await app.setLifecycle("background");
+  await app.wait(150);
+  expect(app.count("id:persona-listening-note")).toBe(0);
+  expect(events(app).at(-1)).toBe("rest:persona-listening");
+  expect(new Set(await collect(app, 4, 150)).size).toBe(1);
+  const bgProbes = probeCount(app);
+  await app.wait(3000);
+  expect(probeCount(app)).toBe(bgProbes);
+  await app.setLifecycle("active");
+  await app.wait(5000);
+  expect(app.count("id:persona-listening-note")).toBe(1);
+
+  // Reduced motion never polls, never allocates, and never mounts the note.
+  const reduced = await open("../dev/PersonaListeningStage.tsx", {
+    width: 560,
+    height: 240,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+    reducedMotion: true,
+  });
+  await reduced.press("id:toggle-music");
+  await reduced.press("id:toggle-listening");
+  await reduced.wait(5000);
+  expect(probeCount(reduced)).toBe(0);
+  expect(allocCount(reduced)).toBe(0);
+  expect(reduced.count("id:persona-listening-note")).toBe(0);
+  expect(events(reduced).length).toBe(0);
+});

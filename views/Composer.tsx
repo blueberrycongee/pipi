@@ -1,5 +1,5 @@
 import { readFile } from "fs/promises";
-import { Canvas, cleanup, Clipboard, computed, createAnimatedValue, effect, Image, keymap, lifecycle, Overlay, reduceMotion, Scroll, signal, Text, token, untracked, View } from "nsh";
+import { Canvas, cleanup, Clipboard, computed, createAnimatedValue, Easing, effect, Image, keymap, lifecycle, Overlay, reduceMotion, Scroll, signal, Text, token, untracked, View } from "nsh";
 import type { Bounds, InputRef, JSX, PasteEvent, ScrollRef, ViewRef } from "nsh";
 import { Button as BaseButton, Input, Popover } from "nsh/base";
 import { money, tildePath } from "../lib/format";
@@ -81,8 +81,25 @@ const inputLineHeight = () => Math.ceil(readingTypeLineHeight());
 export const COMPOSER_CARET_WIDTH = 1.5;
 /** Caret cadence: one full visible/hidden turn every 1.06s, as the platform caret. */
 export const COMPOSER_CARET_BLINK_MS = 530;
-/** Test-only instrumentation proving the custom caret never registers a compositor keyframes loop. */
-export const composerCaretProbe = { keyframes: 0, intervalsStarted: 0, activeIntervals: 0, flips: 0 };
+/** The loop the caret blinks on: two states, one turn per `COMPOSER_CARET_BLINK_MS`
+ * pair, and only two frames a second asked of the compositor. */
+export const COMPOSER_CARET_BLINK = {
+  duration: 2 * COMPOSER_CARET_BLINK_MS,
+  /** `jump-none` is exactly the caret's two states; `jump-end` would leave a
+   * half-faded caret for the second half of every turn. */
+  easing: Easing.steps(2, "jump-none"),
+  iterations: "infinite" as const,
+  frameRate: 2,
+};
+/** Test-only instrumentation proving the custom caret blinks on the compositor, with no JS interval. */
+export const composerCaretProbe = {
+  keyframesStarted: 0,
+  activeKeyframes: 0,
+  intervalsStarted: 0,
+  activeIntervals: 0,
+  /** The shape of the last loop started, so a test can hold it to two states a second. */
+  blink: undefined as { duration?: number; steps?: number; frameRate?: number; iterations?: string } | undefined,
+};
 
 /** Horizontal caret position from TextKit's caret rect; wide IME/line-end rects locate their right edge, clamped inside the visible input. */
 export function composerCaretLeft(bounds: Bounds, inputWidth: number) {
@@ -1067,18 +1084,17 @@ export function Composer(props?: {
       height: clippedHeight,
     };
   });
+  const hasVisibleMessageCaret = computed(() => messageCaretRect() !== undefined);
   const caretOpacity = createAnimatedValue(1);
-  let caretBlink: ReturnType<typeof setInterval> | undefined;
+  let caretBlinking = false;
   const stopCaretBlink = () => {
-    if (caretBlink !== undefined) clearInterval(caretBlink);
-    if (caretBlink !== undefined) composerCaretProbe.activeIntervals = Math.max(0, composerCaretProbe.activeIntervals - 1);
-    caretBlink = undefined;
+    void caretOpacity.stop();
+    caretOpacity.set(1);
+    if (caretBlinking) composerCaretProbe.activeKeyframes = Math.max(0, composerCaretProbe.activeKeyframes - 1);
+    caretBlinking = false;
   };
   effect(() => {
-    const show = showMessageCaret();
-    if (!show || reduceMotion()) {
-      void caretOpacity.stop();
-      caretOpacity.set(1);
+    if (!hasVisibleMessageCaret() || reduceMotion()) {
       stopCaretBlink();
       return;
     }
@@ -1087,25 +1103,24 @@ export function Composer(props?: {
     s.draft();
     inputFocused();
     const isComposing = composing();
-    void caretOpacity.stop();
-    caretOpacity.set(1);
+    // Every edit, caret move and IME change lands here: the caret restarts lit
+    // and stays solid while marked text is being composed.
     stopCaretBlink();
     if (isComposing) return;
-    // A caret blink is two discrete states, not a continuous animation: keep
-    // the compositor asleep and flip the opacity at caret cadence only.
-    let lit = true;
-    composerCaretProbe.intervalsStarted++;
-    composerCaretProbe.activeIntervals++;
-    caretBlink = setInterval(() => {
-      lit = !lit;
-      composerCaretProbe.flips++;
-      caretOpacity.set(lit ? 1 : 0);
-    }, COMPOSER_CARET_BLINK_MS);
+    // A caret blink is two discrete states on the compositor: a stepped loop
+    // that asks for only two frames a second and wakes no JS timer while idle.
+    caretBlinking = true;
+    composerCaretProbe.keyframesStarted++;
+    composerCaretProbe.activeKeyframes++;
+    composerCaretProbe.blink = {
+      duration: COMPOSER_CARET_BLINK.duration,
+      steps: COMPOSER_CARET_BLINK.easing.steps,
+      frameRate: COMPOSER_CARET_BLINK.frameRate,
+      iterations: COMPOSER_CARET_BLINK.iterations,
+    };
+    void caretOpacity.keyframes([1, 0], COMPOSER_CARET_BLINK);
   });
-  cleanup(() => {
-    stopCaretBlink();
-    void caretOpacity.stop();
-  });
+  cleanup(stopCaretBlink);
 
   effect(() => {
     const draft = s.draft();

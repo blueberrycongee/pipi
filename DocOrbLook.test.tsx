@@ -1,4 +1,7 @@
-import { expect, open, test } from "nsh/test";
+import { afterAll, expect, open, test } from "nsh/test";
+import { removeTempDirs, tempDir } from "./tests/temp-tree";
+
+afterAll(removeTempDirs);
 
 // Visual & motion review of the document's floating AI orb across Light and Dark:
 // resting orb, hover bloom into the bottom-right mini-composer, engine/model/effort
@@ -6,7 +9,6 @@ import { expect, open, test } from "nsh/test";
 //
 //   nsh test DocOrbLook.test.tsx --target macos   → .nsh/shots/doc-orb-*.png
 
-const dir = `/tmp/pipi-doc-orb-look-${Date.now()}`;
 const sample = `# Launch plan
 
 Some opening draft paragraph that explains our goals clearly and concisely so the reader can scan it quickly.
@@ -18,8 +20,9 @@ Some opening draft paragraph that explains our goals clearly and concisely so th
 - Confirm smooth document update highlights and undo
 `;
 
-const launch = (colorScheme: "light" | "dark", scenario = "stream", locale = "zh-CN") =>
-  open("./Harness.tsx", {
+const launch = (colorScheme: "light" | "dark", scenario = "stream", locale = "zh-CN") => {
+  const dir = tempDir(`pipi-doc-orb-look-${colorScheme}-${locale}`);
+  return open("./Harness.tsx", {
     width: 1180,
     height: 780,
     platform: "macos",
@@ -28,16 +31,17 @@ const launch = (colorScheme: "light" | "dark", scenario = "stream", locale = "zh
     storage: {
       "harness.scenario": scenario,
       "harness.distinct": "1",
-      "harness.dataDir": `${dir}-${colorScheme}-${locale}`,
+      "harness.dataDir": dir,
       "harness.files": JSON.stringify({
-        [`${dir}-${colorScheme}-${locale}/docs/plan.md`]: sample,
+        [`${dir}/docs/plan.md`]: sample,
       }),
       "pipi.prefs.v1": JSON.stringify({
         appearance: colorScheme,
-        openTabs: [{ kind: "doc", ref: `${dir}-${colorScheme}-${locale}/docs/plan.md` }],
+        openTabs: [{ kind: "doc", ref: `${dir}/docs/plan.md` }],
       }),
     },
   });
+};
 
 test("doc orb light showcase", async () => {
   const app = await launch("light", "stream", "zh-CN");

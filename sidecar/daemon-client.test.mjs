@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { tempDir } from "../tests/node-temp.mjs";
 import { fileURLToPath } from "node:url";
 import { alternateDaemonHomes, connectDaemon, daemonHome, daemonHomeCandidates, desktopAppDaemonHome, sidecarFingerprint } from "./daemon-client.mjs";
 
@@ -166,7 +166,7 @@ test("daemon home candidates expose the other well-known home for CLI warnings",
 });
 
 test("connectDaemon raw preserves the hello replay and never JSON-decodes steady-state bytes", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-raw-client-"));
+  const tmp = tempDir("pipi-raw-client-");
   t.after(() => removeTmp(tmp));
   const home = path.join(tmp, "home");
   const hello = daemonHelloLine();
@@ -201,7 +201,7 @@ test("connectDaemon raw preserves the hello replay and never JSON-decodes steady
 });
 
 test("connectDaemon raw keeps stale-daemon replay bytes and strips only the upgrade probe reply", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-raw-upgrade-"));
+  const tmp = tempDir("pipi-raw-upgrade-");
   t.after(() => removeTmp(tmp));
   const home = path.join(tmp, "home");
   const hello = daemonHelloLine();
@@ -237,7 +237,7 @@ test("connectDaemon raw keeps stale-daemon replay bytes and strips only the upgr
 });
 
 test("connectDaemon raw replaces a stale daemon and returns the replacement hello", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-raw-replace-"));
+  const tmp = tempDir("pipi-raw-replace-");
   t.after(() => removeTmp(tmp));
   const home = path.join(tmp, "home");
   const instanceFile = path.join(home, "daemon.json");
@@ -265,7 +265,7 @@ test("connectDaemon raw replaces a stale daemon and returns the replacement hell
 });
 
 test("daemon-link writes the stale notice before handshake replay", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-link-stale-"));
+  const tmp = tempDir("pipi-link-stale-");
   t.after(() => removeTmp(tmp));
   const home = path.join(tmp, "home");
   const hello = daemonHelloLine();
@@ -303,7 +303,7 @@ test("daemon-link writes the stale notice before handshake replay", async (t) =>
 });
 
 test("daemon-link passes bytes through in both directions and applies stdout backpressure", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-link-pipe-"));
+  const tmp = tempDir("pipi-link-pipe-");
   t.after(() => removeTmp(tmp));
   const home = path.join(tmp, "home");
   const fingerprint = "raw-link-current";

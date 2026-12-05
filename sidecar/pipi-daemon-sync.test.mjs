@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import net from "node:net";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { tempDir } from "../tests/node-temp.mjs";
 import { connectDaemon } from "./daemon-client.mjs";
 
 function writeSyncMockAgent(dir) {
@@ -170,7 +170,7 @@ function cleanupDaemon(t, homeDir, clients) {
 }
 
 async function startSyncDaemon(t, prefix, connectOptions = {}, envOverrides = {}) {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const tmp = tempDir(prefix);
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });

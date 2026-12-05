@@ -18,8 +18,10 @@ import {
   normalizeTrigger,
   parseCron,
   parseFeed,
+  PERSONA_TARGET_REQUIRED,
   REDACTED,
   renderEnvelope,
+  resolvePersonaTarget,
   signStandardWebhook,
   topicMatches,
   verifyWebhook,
@@ -983,6 +985,64 @@ test("validation names what is wrong", () => {
   const renamed = normalizeTrigger({ name: "Y", guard: { maxPerHour: 5 } }, hook);
   assert.deepEqual([renamed.id, renamed.name, renamed.source.secret, renamed.guard.maxPerHour], [hook.id, "Y", hook.source.secret, 5]);
   assert.notEqual(normalizeTrigger({ source: { rotateSecret: true } }, hook).source.secret, hook.source.secret);
+});
+
+test("an unnamed persona target follows its caller, and a plain session must name one", () => {
+  const researcher = { persona: true, personaId: "researcher" };
+  const plain = { id: "s_plain" };
+
+  // A Super Agent naming a persona without naming one means itself, never Pip.
+  assert.deepEqual(resolvePersonaTarget({ type: "persona" }, { caller: researcher }), { type: "persona", personaId: "researcher" });
+  assert.deepEqual(resolvePersonaTarget({ type: "persona", personaId: "" }, { caller: researcher }), { type: "persona", personaId: "researcher" });
+  assert.deepEqual(resolvePersonaTarget({ type: "persona", personaId: "   " }, { caller: researcher }), { type: "persona", personaId: "researcher" });
+
+  // A plain session still names one: the caller is told, not handed Pip's watch.
+  assert.throws(() => resolvePersonaTarget({ type: "persona" }, { caller: plain }), { message: PERSONA_TARGET_REQUIRED });
+
+  // Naming one explicitly works from any caller.
+  assert.deepEqual(resolvePersonaTarget({ type: "persona", personaId: "default" }, { caller: plain }), { type: "persona", personaId: "default" });
+  assert.deepEqual(resolvePersonaTarget({ type: "persona", personaId: "nova" }, { caller: researcher }), { type: "persona", personaId: "nova" });
+
+  // The person's own control channel has no caller; the app shows the default Super Agent for that choice.
+  assert.deepEqual(resolvePersonaTarget({ type: "persona" }, {}), { type: "persona", personaId: "default" });
+  assert.deepEqual(resolvePersonaTarget({ type: "persona" }, { previousTarget: { type: "persona", personaId: "nova" } }), { type: "persona", personaId: "nova" });
+
+  // Other target kinds are left exactly as asked.
+  const spawn = { type: "spawn", agent: "pi", cwd: "/tmp" };
+  assert.equal(resolvePersonaTarget(spawn, { caller: plain }), spawn);
+});
+
+test("legacy stored persona targets keep loading and waking the default Super Agent", async (t) => {
+  const { make, fired, home } = setup(t);
+  const legacy = (id, name, target) => ({
+    id,
+    name,
+    enabled: true,
+    source: { type: "topic", topic: "legacy.ping" },
+    target,
+    prompt: "",
+    guard: {},
+    state: { fireCount: 0 },
+    createdAt: 1,
+    updatedAt: 1,
+  });
+  fs.writeFileSync(
+    path.join(home, "triggers.json"),
+    JSON.stringify({
+      version: 1,
+      pausedAll: false,
+      triggers: [legacy("trg_missing", "Missing id", { type: "persona" }), legacy("trg_default", "Default id", { type: "persona", personaId: "default" })],
+    }),
+  );
+  const engine = make();
+  engine.load();
+  assert.deepEqual(engine.triggers.map((trigger) => trigger.target), [{ type: "persona" }, { type: "persona", personaId: "default" }]);
+  await engine.emitTopic({ topic: "legacy.ping" });
+  assert.equal(fired.length, 2, "both legacy shapes still reach their target");
+
+  // A patch that leaves the target alone never re-validates the stored shape.
+  engine.update("trg_missing", { enabled: false });
+  assert.deepEqual(engine.find("trg_missing").target, { type: "persona" });
 });
 
 // ── Watching over HTTP ───────────────────────────────────────────────────────

@@ -1,7 +1,10 @@
 import * as fs from "fs/promises";
 import zlib from "zlib";
-import { expect, open, test } from "nsh/test";
+import { afterAll, expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
+import { removeTempDirs, removeTree, tempDir } from "./tests/temp-tree";
+
+afterAll(removeTempDirs);
 import { decodeLumGrid, pixelDiff, type Grid } from "./dev/frames";
 
 type Scheme = "light" | "dark";
@@ -320,7 +323,7 @@ function mediaHistory(imagePath: string, label: string) {
 }
 
 test("dark and bright media cards pass directly beneath the glass pill without any exterior fog", async () => {
-  const tmpDir = `/tmp/pipi-persona-header-cards-${Date.now()}`;
+  const tmpDir = tempDir("pipi-persona-header-cards");
   await fs.mkdir(tmpDir, { recursive: true });
   const darkCard = `${tmpDir}/dark-card.png`;
   const brightCard = `${tmpDir}/bright-card.png`;
@@ -356,7 +359,7 @@ test("dark and bright media cards pass directly beneath the glass pill without a
   } finally {
     await fs.unlink(darkCard).catch(() => undefined);
     await fs.unlink(brightCard).catch(() => undefined);
-    await fs.rmdir(tmpDir).catch(() => undefined);
+    await removeTree(tmpDir);
   }
 }, 180000);
 

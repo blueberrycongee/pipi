@@ -1,4 +1,4 @@
-import { cleanup, createAnimatedValue, effect, platform, reduceMotion, Scroll, signal, Text, untracked, View, windowSize, type ViewRef, type ViewStyle } from "nsh";
+import { cleanup, computed, createAnimatedValue, effect, platform, reduceMotion, Scroll, signal, Text, untracked, View, windowSize, type ViewRef, type ViewStyle } from "nsh";
 import { Button as BaseButton, Input, Popover } from "nsh/base";
 import { tr } from "../lib/i18n";
 import { COAT_IDS, COATS } from "../mascot/geometry";
@@ -7,6 +7,8 @@ import type { DaemonSession } from "../pi/daemon";
 
 import {
   activePersonaSession,
+  currentView,
+  daemonSessionOfId,
   personaCoatOf,
   openLocalFile,
   renamePersonalAgent,
@@ -16,15 +18,17 @@ import {
   toast,
 } from "../store/app";
 import { backend } from "../store/backend";
+import { pipListeningCompanion } from "../store/prefs";
 import { personaDrawerOpen, setPersonaDrawerOpen } from "../store/triggers";
 import { Button, IconButton } from "../ui/Button";
 import { Icon, type IconName } from "../ui/Icon";
-import { EASING, popupHiddenStyle, popupLeavingStyle, popupStyle } from "../ui/motion";
+import { appForeground, EASING, LayerActive, popupHiddenStyle, popupLeavingStyle, popupStyle } from "../ui/motion";
 import { FIELD_SURFACE, FOCUS_RING, GLASS_REGULAR, POPUP, PRESS } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { uiHeight, uiRowHeight, uiType } from "../ui/typography";
 
-import { PersonaAvatar } from "./PersonaAvatar";
+import { ListeningNoteCanvas, PersonaAvatar, useListeningCompanion } from "./PersonaAvatar";
+import { SurfaceActiveContext } from "./PipAdornments";
 import { confirmDeletePersonalAgent } from "./PersonaDelete";
 import {
   createPersonaRun,
@@ -90,7 +94,8 @@ const DUO_LEFT_MIN = 272;
 const DUO_RIGHT_TARGET = 300;
 const PANEL_DIVIDER = 1;
 
-type PersonaHeaderSession = Pick<DaemonSession, "id" | "title" | "cwd" | "persona" | "personaId" | "avatar" | "coat" | "description">;
+type PersonaHeaderSession = Pick<DaemonSession, "id" | "title" | "cwd" | "persona" | "personaId" | "avatar" | "coat" | "description"> &
+  Partial<Pick<DaemonSession, "status" | "starting" | "stopping">>;
 
 /**
  * What a Super Agent's identity panel holds, wherever it stands: its face and
@@ -375,6 +380,10 @@ export function PersonaPanelContent(props: {
 export function PersonaHeader(props: {
   reading?: boolean;
   persona?: () => PersonaHeaderSession | undefined;
+  /** Whether this Super Agent is currently working/busy (suppresses the idle listening cue). */
+  working?: () => boolean;
+  /** Whether this pane owns the window's listening-along companion (defaults to true). */
+  listening?: boolean | (() => boolean);
   topInset?: number;
   engineAdapter?: PersonaEngineAdapter | null;
   engineTestIDPrefix?: string;
@@ -393,6 +402,44 @@ export function PersonaHeader(props: {
   const chevronProgress = createAnimatedValue(0);
   const persona = () => props.persona?.() ?? activePersonaSession();
   const title = () => persona()?.title || "Pip";
+  const layerActive = LayerActive();
+  const surfaceActive = SurfaceActiveContext().active;
+  const listeningAllowed = () => (props.listening === undefined ? true : typeof props.listening === "function" ? props.listening() : props.listening);
+  const working = () => {
+    if (props.working?.()) return true;
+    const current = persona();
+    const live = current?.id ? daemonSessionOfId(current.id) : undefined;
+    const status = live?.status ?? current?.status;
+    return (
+      status === "working" ||
+      status === "blocked" ||
+      live?.starting === true ||
+      live?.stopping === true ||
+      current?.starting === true ||
+      current?.stopping === true
+    );
+  };
+  const headerSilenced = () =>
+    !Boolean(persona()) ||
+    props.reading === false ||
+    reduceMotion() ||
+    !appForeground() ||
+    !layerActive() ||
+    !surfaceActive() ||
+    currentView().name === "settings" ||
+    !listeningAllowed() ||
+    (!props.drawer && panelOpen());
+  const canListenHeader = computed(() => !headerSilenced() && !working() && pipListeningCompanion());
+  const headerListening = useListeningCompanion({
+    canListen: canListenHeader,
+    hardStop: () => headerSilenced() || !pipListeningCompanion(),
+    working,
+    compact: true,
+    probeLabel: "persona-header-listening",
+    noteSize: () => 9,
+    noteRise: () => -8,
+    noteAnchor: () => ({ left: 23, top: -3 }),
+  });
 
   const driveHover = (on: boolean) => {
     if (hovered() === on) return;
@@ -446,14 +493,16 @@ export function PersonaHeader(props: {
         class="size-7 shrink-0 overflow-hidden rounded-full border-[0.5px] border-hairline/70 bg-card/80 dark:bg-card/72"
         style={{ transform: [{ translateY: avatarLift }, { scale: avatarScale }] }}
       >
-        <PersonaAvatar
-          avatar={() => persona()?.avatar}
-          coat={coat}
-          size={persona()?.avatar ? AVATAR_SIZE : 22}
-          mood={playful() ? "happy" : "idle"}
-          still={!playful()}
-          testID="persona-header-avatar"
-        />
+        <View class="size-full items-center justify-center" style={playful() ? undefined : headerListening.swayStyle()}>
+          <PersonaAvatar
+            avatar={() => persona()?.avatar}
+            coat={coat}
+            size={persona()?.avatar ? AVATAR_SIZE : 22}
+            mood={playful() ? "happy" : "idle"}
+            still={!playful()}
+            testID="persona-header-avatar"
+          />
+        </View>
       </View>
       <Text class={`max-w-44 truncate pl-2 pr-1.5 text-center ${uiType("sm")} font-medium text-foreground`}>{title()}</Text>
       <If when={!props.drawer}>
@@ -476,7 +525,7 @@ export function PersonaHeader(props: {
           ref={(node: ViewRef | undefined) => {
             if (props.drawer) drawerCapsule = node;
           }}
-          class="group pointer-events-auto rounded-full"
+          class="relative group pointer-events-auto rounded-full"
           onMouseEnter={() => driveHover(true)}
           onMouseLeave={() => driveHover(false)}
         >
@@ -511,6 +560,9 @@ export function PersonaHeader(props: {
             }
           >
             {renderCapsule()}
+          </If>
+          <If when={headerListening.mounted()}>
+            <ListeningNoteCanvas testID="persona-header-listening-note" size={9} style={headerListening.noteStyle()} />
           </If>
         </View>
       </View>

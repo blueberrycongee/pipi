@@ -1,4 +1,7 @@
-import { open, test } from "nsh/test";
+import { afterAll, open, test } from "nsh/test";
+import { removeTempDirs, tempDir } from "./tests/temp-tree";
+
+afterAll(removeTempDirs);
 
 // The document as it is drawn, and its explicit way to a session and back:
 // a full document, an empty one, the `/` menu, a passage selected, `@`
@@ -8,7 +11,6 @@ import { open, test } from "nsh/test";
 //
 //   nsh test DocLook.test.tsx --target macos   → .nsh/shots/doc-*.png
 
-const dir = `/tmp/pipi-doclook-${Date.now()}`;
 const sample = `# Launch plan
 
 Some opening paragraph that runs long enough to wrap onto a second line so we can see what the line height and measure feel like in the editor.
@@ -43,8 +45,9 @@ function hello() { return a; }
 
 这是一段中文，用来看看中文排版的行高与字距是否合适，以及中英文 mixed 的效果。
 `;
-const launch = (locale = "en-US", colorScheme: "light" | "dark" = "light") =>
-  open("./Harness.tsx", {
+const launch = (locale = "en-US", colorScheme: "light" | "dark" = "light") => {
+  const dir = tempDir(`pipi-doclook-${locale}-${colorScheme}`);
+  return open("./Harness.tsx", {
     width: 1180,
     height: 780,
     platform: "macos",
@@ -53,18 +56,19 @@ const launch = (locale = "en-US", colorScheme: "light" | "dark" = "light") =>
     storage: {
       "harness.scenario": "welcome",
       "harness.distinct": "1",
-      "harness.dataDir": `${dir}-${locale}-${colorScheme}`,
+      "harness.dataDir": dir,
       "harness.files": JSON.stringify({
-        [`${dir}-${locale}-${colorScheme}/sample.md`]: sample,
-        [`${dir}-${locale}-${colorScheme}/docs/note-a.md`]: "# Tab strip brief\n\nWhat the strip is for.\n",
-        [`${dir}-${locale}-${colorScheme}/docs/note-b.md`]: "Questions for the review\n\n- one\n",
+        [`${dir}/sample.md`]: sample,
+        [`${dir}/docs/note-a.md`]: "# Tab strip brief\n\nWhat the strip is for.\n",
+        [`${dir}/docs/note-b.md`]: "Questions for the review\n\n- one\n",
       }),
       "pipi.prefs.v1": JSON.stringify({
         appearance: colorScheme,
-        openTabs: [{ kind: "doc", ref: `${dir}-${locale}-${colorScheme}/sample.md` }],
+        openTabs: [{ kind: "doc", ref: `${dir}/sample.md` }],
       }),
     },
   });
+};
 const EDITOR = "label:Document";
 
 test("look", async () => {
@@ -152,6 +156,7 @@ test("a long draft is offered a document and remembers its origin session", asyn
 });
 
 test("a file the editor cannot keep whole is shown read-only", async () => {
+  const dir = tempDir("pipi-doclook-ro");
   const readme = `${dir}/README.md`;
   const app = await open("./Harness.tsx", {
     width: 1180,
@@ -161,7 +166,7 @@ test("a file the editor cannot keep whole is shown read-only", async () => {
     storage: {
       "harness.scenario": "welcome",
       "harness.distinct": "1",
-      "harness.dataDir": `${dir}-ro`,
+      "harness.dataDir": dir,
       "harness.files": JSON.stringify({ [readme]: '# Project\n\n<img src="logo.png" width="80">\n\nWhat it is, in a paragraph.\n' }),
       "pipi.prefs.v1": JSON.stringify({ openTabs: [{ kind: "doc", ref: readme }] }),
     },

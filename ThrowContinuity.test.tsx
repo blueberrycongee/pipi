@@ -20,6 +20,7 @@ interface ThrowTelemetryRow {
   measures: number;
   retargets: number;
   lateRetargets: number;
+  gateReads: number;
   durationMs: number;
   frames: number;
   errorPt: number;
@@ -87,6 +88,8 @@ function analyzeContinuity(storage: Record<string, string>) {
   expect(telemetry.retargets).toBeLessThanOrEqual(2);
   // Every correction lands while the arc is still sweeping: nothing kicks a bubble that already reads as landed.
   expect(telemetry.lateRetargets).toBe(0);
+  // The landing waits on native completions, not a bridge poll: one read opens the gate, one more after the seat glide.
+  expect(telemetry.gateReads).toBeLessThanOrEqual(3);
   expect(telemetry.durationMs).toBeLessThan(750);
   expect(telemetry.errorPt).toBeLessThan(0.25);
   expect(telemetry.verifiedErrorPt).toBeLessThan(0.25);

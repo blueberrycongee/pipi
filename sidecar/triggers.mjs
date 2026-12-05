@@ -31,6 +31,7 @@ export const WEBHOOK_BODY_LIMIT = 256 * 1024;
 export const WEBHOOK_TOLERANCE_MS = 5 * 60 * 1000;
 export const SOURCE_TYPES = ["http", "fs", "webhook", "topic", "command", "schedule", "session"];
 export const TARGET_TYPES = ["persona", "session", "spawn"];
+export const DEFAULT_PERSONA_ID = "default";
 export const SESSION_EVENTS = ["idle", "failed", "blocked"];
 export const COMMAND_MODES = ["on-change", "on-non-empty", "on-exit-nonzero"];
 export const RUNTIME_MODES = ["approval-required", "auto-accept-edits", "full-access"];
@@ -847,6 +848,29 @@ function normalizeTarget(input) {
     }
   }
   throw new Error("unknown target");
+}
+
+/** A persona target that names nobody: omitted, null, or only whitespace. */
+const unnamedPersonaId = (value) => value === undefined || value === null || (typeof value === "string" && !value.trim());
+
+/** What an agent gets for an unnamed persona target it cannot inherit. */
+export const PERSONA_TARGET_REQUIRED = "target.personaId is required when target.type is 'persona' and the caller is not a Super Agent";
+
+/**
+ * Fills in who `{ type: "persona" }` wakes on a create/update input. To a Super
+ * Agent caller it means "me"; every other agent caller must name one, because
+ * silently falling back to `default` would hand its watch to Pip. Only the
+ * person's own control channel has no caller, and there the default Super Agent
+ * is exactly what the app shows — so it is recorded, never left implicit.
+ * Persisted triggers are never re-normalized on load; older ones keep their
+ * shape and resolve as they always did.
+ */
+export function resolvePersonaTarget(target, { caller, previousTarget } = {}) {
+  if (!isObject(target) || target.type !== "persona" || !unnamedPersonaId(target.personaId)) return target;
+  if (caller?.persona === true) return { ...target, personaId: caller.personaId || DEFAULT_PERSONA_ID };
+  if (caller) throw new Error(PERSONA_TARGET_REQUIRED);
+  const kept = previousTarget?.type === "persona" && !unnamedPersonaId(previousTarget.personaId) ? previousTarget.personaId : DEFAULT_PERSONA_ID;
+  return { ...target, personaId: kept };
 }
 
 function normalizeFilter(input) {
@@ -2462,7 +2486,7 @@ export function createTriggerEngine(options) {
       if (causedBy?.has?.(trigger.id)) continue;
       const target = trigger.target;
       if (target.type === "session" && target.sessionId === session.id) continue;
-      if (target.type === "persona" && session.persona && (target.personaId ?? "default") === (session.personaId ?? "default")) continue;
+      if (target.type === "persona" && session.persona && (target.personaId ?? DEFAULT_PERSONA_ID) === (session.personaId ?? DEFAULT_PERSONA_ID)) continue;
       const verb = kind === "idle" ? "finished" : kind === "failed" ? "failed" : "is waiting for the person";
       results.push(
         await ingest(trigger, {

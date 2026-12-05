@@ -3,9 +3,9 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { tempDir } from "../tests/node-temp.mjs";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -22,7 +22,7 @@ function initRepo(root) {
 }
 
 test("worktree create reports the primary repository as baseCwd", () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-worktree-test-"));
+  const tmp = tempDir("pipi-worktree-test-");
   const repo = path.join(tmp, "repo");
   const git = initRepo(repo);
 
@@ -44,7 +44,7 @@ test("worktree create reports the primary repository as baseCwd", () => {
 });
 
 test("a session title like `.nshpkg` or one containing `..` becomes a git-ref-safe branch", (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-worktree-slug-"));
+  const tmp = tempDir("pipi-worktree-slug-");
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const repo = path.join(tmp, "repo");
   const git = initRepo(repo);

@@ -2,7 +2,7 @@
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { agentDirPath, externalSessionsDir } from "./env-paths.mjs";
-import { indexEntry, loadIndex, saveIndex } from "./session-index.mjs";
+import { closeScanWorkerPool, indexEntries, loadIndex, saveIndex } from "./session-index.mjs";
 
 // `~/.pi/agent/sessions/--<path>--/` — leading separators removed, `/`, `\`, `:` become `-`.
 /** A cwd as Pi's session-directory segment: Windows drive paths keep none of their backslashes or colons. */
@@ -30,48 +30,60 @@ function summaryOf(full, entry, kind) {
   };
 }
 
-async function listOne(cwd, index) {
-  const mappedPi = [];
+/** The session files in one directory, sorted so a listing's tie order is stable. */
+async function sessionFilesIn(dir, suffix) {
   try {
-    const dir = piSessionsDir(cwd);
-    const files = await fsp.readdir(dir);
-    await Promise.all(
-      files
-        .filter((file) => file.endsWith(".jsonl"))
-        .map(async (file) => {
-          const summary = summaryOf(path.join(dir, file), await indexEntry(index, path.join(dir, file), { light: true }), "pi");
-          if (summary) mappedPi.push(summary);
-        }),
-    );
-  } catch {}
-
-  const extDir = externalSessionsDir(cwd);
-  const mappedExt = [];
-  try {
-    const files = await fsp.readdir(extDir);
-    for (const file of files) {
-      if (!file.endsWith(".pipi-agent.jsonl")) continue;
-      const full = path.join(extDir, file);
-      const summary = summaryOf(full, await indexEntry(index, full, { light: true }), "external");
-      if (summary) mappedExt.push(summary);
-    }
-  } catch {}
-
-  return [...mappedPi, ...mappedExt].sort((a, b) => b.modified - a.modified);
+    return (await fsp.readdir(dir)).filter((file) => file.endsWith(suffix)).sort();
+  } catch {
+    return [];
+  }
 }
 
-/** Lists one or more working directories through the caller-supplied shared index. */
+/**
+ * Lists one or more working directories.  Every directory is read together and
+ * every file goes through ONE batch: a single bounded stat pass, then the cold
+ * ones scanned in parallel — on the worker pool when the burst is large.  A
+ * per-cwd batch would stare at the pool one directory at a time; one batch lets
+ * the chunks fill every worker.  Summaries keep file order and only then sort
+ * by `modified`, so equal timestamps have a deterministic order.
+ */
 export async function listSessionsForCwds(cwds, index) {
   const unique = [...new Set((cwds?.length ? cwds : [process.cwd()]).filter(Boolean))];
-  if (unique.length === 1) return listOne(unique[0], index);
-  const entries = await Promise.all(unique.map(async (cwd) => [cwd, await listOne(cwd, index)]));
-  return Object.fromEntries(entries);
+  const collected = await Promise.all(
+    unique.map(async (cwd) => {
+      const piDir = piSessionsDir(cwd);
+      const extDir = externalSessionsDir(cwd);
+      const [piFiles, extFiles] = await Promise.all([sessionFilesIn(piDir, ".jsonl"), sessionFilesIn(extDir, ".pipi-agent.jsonl")]);
+      return { cwd, piDir, extDir, piFiles, extFiles };
+    }),
+  );
+  const paths = collected.flatMap((entry) => [
+    ...entry.piFiles.map((file) => path.join(entry.piDir, file)),
+    ...entry.extFiles.map((file) => path.join(entry.extDir, file)),
+  ]);
+  const entries = await indexEntries(index, paths, { light: true });
+  let at = 0;
+  const lists = collected.map((entry) => {
+    const mappedPi = entry.piFiles.map((file, pos) => summaryOf(paths[at + pos], entries[at + pos], "pi")).filter(Boolean);
+    const extAt = at + entry.piFiles.length;
+    const mappedExt = entry.extFiles.map((file, pos) => summaryOf(paths[extAt + pos], entries[extAt + pos], "external")).filter(Boolean);
+    at = extAt + entry.extFiles.length;
+    return [entry.cwd, [...mappedPi, ...mappedExt].sort((a, b) => b.modified - a.modified)];
+  });
+  if (lists.length === 1) return lists[0][1];
+  return Object.fromEntries(lists);
 }
 
 /** Loads the shared scan cache once, lists, then persists what changed. */
 export async function listSessionsWithSharedIndex(cwds) {
-  const index = await loadIndex();
-  const result = await listSessionsForCwds(cwds, index);
-  await saveIndex(index);
-  return result;
+  try {
+    const index = await loadIndex();
+    const result = await listSessionsForCwds(cwds, index);
+    await saveIndex(index);
+    return result;
+  } finally {
+    // One-shot CLI: do not leave a worker pool (even unref'd) for the process
+    // teardown to race with.
+    await closeScanWorkerPool();
+  }
 }

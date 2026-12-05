@@ -506,11 +506,13 @@ function wire(conn, token, kind, helloExtras = {}) {
   let buf = "";
   conn.on("data", (chunk) => {
     buf += chunk;
-    let at = buf.indexOf("\n");
-    while (at !== -1) {
-      const line = buf.slice(0, at).replace(/\r$/, "");
-      buf = buf.slice(at + 1);
-      at = buf.indexOf("\n");
+    // A read cursor: complete records advance `pos`, the remainder is copied once.
+    let pos = 0;
+    for (;;) {
+      const at = buf.indexOf("\n", pos);
+      if (at === -1) break;
+      const line = buf.slice(pos, at).replace(/\r$/, "");
+      pos = at + 1;
       if (!line) continue;
       let msg;
       try {
@@ -528,6 +530,7 @@ function wire(conn, token, kind, helloExtras = {}) {
         } catch {}
       }
     }
+    if (pos > 0) buf = buf.slice(pos);
   });
   return channel;
 }

@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { tempDir } from "../tests/node-temp.mjs";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { connectDaemon } from "./daemon-client.mjs";
@@ -192,7 +192,7 @@ function settledEvents(ctrl, sessionId) {
 }
 
 test("shared external bridge host multiplexes concurrent sessions with no cross-talk", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-host-mux-"));
+  const tmp = tempDir("pipi-host-mux-");
   t.after(() => removeTmp(tmp));
   const home = path.join(tmp, "home");
   const cwd = path.join(tmp, "work");
@@ -226,7 +226,7 @@ test("shared external bridge host multiplexes concurrent sessions with no cross-
 });
 
 test("SIGKILLing the shared host fails only external sessions; pi survives and the next external run starts a fresh host", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-host-crash-"));
+  const tmp = tempDir("pipi-host-crash-");
   t.after(() => removeTmp(tmp));
   const home = path.join(tmp, "home");
   const cwd = path.join(tmp, "work");
@@ -263,7 +263,7 @@ test("SIGKILLing the shared host fails only external sessions; pi survives and t
 });
 
 test("PIPI_ISOLATED_EXTERNAL_BRIDGE=1 keeps the one-process-per-session escape hatch", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-host-isolated-"));
+  const tmp = tempDir("pipi-host-isolated-");
   // An agent probe child can still be creating its cache directory while the
   // daemon exits; remove once it has settled instead of racing it.
   t.after(async () => {
@@ -295,7 +295,7 @@ test("PIPI_ISOLATED_EXTERNAL_BRIDGE=1 keeps the one-process-per-session escape h
 });
 
 test("sessions.jsonl compacts itself at runtime after crossing the append threshold", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-registry-compact-"));
+  const tmp = tempDir("pipi-registry-compact-");
   t.after(() => removeTmp(tmp));
   const home = path.join(tmp, "home");
   const cwd = path.join(tmp, "work");
@@ -333,7 +333,7 @@ test("sessions.jsonl compacts itself at runtime after crossing the append thresh
 
 
 test("one malformed session is isolated inside the host, siblings continue, and the empty host idles out", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-host-isolation-"));
+  const tmp = tempDir("pipi-host-isolation-");
   t.after(() => removeTmp(tmp));
   const cwd = path.join(tmp, "work");
   fs.mkdirSync(cwd, { recursive: true });

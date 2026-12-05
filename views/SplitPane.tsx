@@ -1634,7 +1634,7 @@ function SplitChatView(props: { chat: SplitChatController; proseBucket: number }
         else={
           <View class="flex-1 items-center justify-center gap-4 px-6 pb-8">
             <If when={persona()} else={<Pip size={64} mood={props.chat.mood()} listening={splitListening()} />}>
-              <View testID="split-persona-welcome-avatar" class="size-16 overflow-hidden rounded-full border-[0.5px] border-hairline bg-card">
+              <View testID="split-persona-welcome-avatar" class="relative size-16 items-center justify-center rounded-full border-[0.5px] border-hairline bg-card">
                 <PersonaAvatar avatar={props.chat.personaAvatar} coat={props.chat.personaCoat} size={props.chat.personaAvatar() ? 64 : 48} mood={props.chat.mood()} still={false} listening={splitListening()} />
               </View>
             </If>
@@ -1762,7 +1762,16 @@ function SplitChatView(props: { chat: SplitChatController; proseBucket: number }
       />
 
       <If when={persona() && hasRows()}>
-        <PersonaHeader reading persona={() => personaRecord() ?? (persona() ? ({ id: props.chat.daemonId() ?? "", title: props.chat.personaName(), persona: true, personaId: props.chat.personaId(), cwd: props.chat.cwd(), avatar: props.chat.personaAvatar(), coat: props.chat.personaCoat(), description: props.chat.personaDescription() }) : undefined)} topInset={topBarHeight()} engineAdapter={engineAdapter} engineTestIDPrefix="split-persona-run" availableWidth={personaPanelWidth} />
+        <PersonaHeader
+          reading
+          persona={() => personaRecord() ?? (persona() ? ({ id: props.chat.daemonId() ?? "", title: props.chat.personaName(), persona: true, personaId: props.chat.personaId(), cwd: props.chat.cwd(), avatar: props.chat.personaAvatar(), coat: props.chat.personaCoat(), description: props.chat.personaDescription() }) : undefined)}
+          working={() => props.chat.running() || props.chat.stopping() || props.chat.mood() !== "idle"}
+          listening={() => focusedPane() === "split"}
+          topInset={topBarHeight()}
+          engineAdapter={engineAdapter}
+          engineTestIDPrefix="split-persona-run"
+          availableWidth={personaPanelWidth}
+        />
       </If>
 
       {/* Unified Composer — exact same component & capabilities as the primary pane, docked over the transcript's measured foot. */}

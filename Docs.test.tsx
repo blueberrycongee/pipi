@@ -1,4 +1,7 @@
-import { expect, open, test } from "nsh/test";
+import { afterAll, expect, open, test } from "nsh/test";
+import { removeTempDirs, tempDir } from "./tests/temp-tree";
+
+afterAll(removeTempDirs);
 
 // Documents inside a Coding Agent: quiet, transparent local Markdown files
 // tucked into their own sidebar group (never crowding New session or Recent),
@@ -8,8 +11,7 @@ import { expect, open, test } from "nsh/test";
 //   nsh test Docs.test.tsx
 
 // Notes are real files: one data folder per launch keeps each scenario blank.
-let seq = 0;
-const freshDir = () => `/tmp/pipi-docs-${Date.now()}-${++seq}`;
+const freshDir = () => tempDir("pipi-docs");
 const launch = (
   options: {
     dir?: string;

@@ -7,9 +7,13 @@
 // is one record here and one child process this daemon owns. Three surfaces:
 //
 //   1. A localhost TCP control channel (NDJSON): the app talks to it through
-//      `daemon-link.mjs`, the `pipi` CLI connects to it directly. Clients
-//      attach to a session and get its stream forwarded (`out`/`err`/`exit`),
-//      write into it (`in`), and watch the registry (`session` pushes).
+//      `daemon-link.mjs`, the `pipi` CLI connects to it directly, and the desktop
+//      UI upgrades the same protocol to a WebSocket (`/control`). Clients attach
+//      to a session and get its stream forwarded (`out`/`err`/`exit`), write into
+//      it (`in`), and watch the registry (`session` pushes). A client that
+//      advertises `outBatch` (in its `hello`/`auth` or a later `capabilities`
+//      frame) gets a session's streamed deltas coalesced into `out_batch` frames;
+//      everyone else keeps the one-line `out` frames.
 //   2. A localhost HTTP MCP endpoint: every agent process gets a per-session
 //      bearer token injected; `tools/call` resolves the caller FROM the token
 //      (never from what the agent claims to be) and dispatches the seven
@@ -36,7 +40,7 @@ import { fileURLToPath } from "node:url";
 import { childEnv, freshLoginShellPath, resolveBinary, sidecarHandoffEnv, spawnBinary, pipiNodeExecutable } from "./env-paths.mjs";
 import { installPipiCli } from "./cli-install.mjs";
 import { normalizeLocalPathInput } from "./local-path.mjs";
-import { materializeMediaCache as materializeCachedMedia, mediaCacheDirFor } from "./media-cache.mjs";
+import { createFileFactsCache, materializeMediaCache as materializeCachedMedia, mediaCacheDirFor } from "./media-cache.mjs";
 import { pipiProjectListPath, pipiWorktreeBaseCwd } from "./worktree-path.mjs";
 import { isEphemeralWorkspacePath, workspaceListPath } from "./workspace-path.mjs";
 import { daemonHome, sidecarFingerprint } from "./daemon-client.mjs";
@@ -46,7 +50,7 @@ import { probeAgents } from "./probe-agents-core.mjs";
 import { cachedDiffWorktree, evictWorktreeDiffCache, isGitRepository as probeIsGitRepository, worktreeStatus as probeWorktreeStatus } from "./worktree-core.mjs";
 import { probeEditors } from "./editors.mjs";
 import { discoverBots } from "./discover-bots.mjs";
-import { createTriggerEngine, DEFAULT_SPAWN_MODE, isNoopReply, proxiedFetch, WEBHOOK_BODY_LIMIT } from "./triggers.mjs";
+import { createTriggerEngine, DEFAULT_SPAWN_MODE, isNoopReply, proxiedFetch, resolvePersonaTarget, WEBHOOK_BODY_LIMIT } from "./triggers.mjs";
 import { appendEdit, backgroundDelivery, editableMessage, editedMessage, editSnapshot, messageText, readEdits, silentEditReply } from "./message-edits.mjs";
 import { SyncLog, SYNC_LOG_CAPACITY as DEFAULT_SYNC_LOG_CAPACITY } from "./sync-log.mjs";
 import { CLIENT_SCOPE_FULL_CONTROL, controlOpAllowed, controlScopeErrorMessage, parseClientScope } from "./remote-scope.mjs";
@@ -89,6 +93,15 @@ const HOME_WATCHDOG_MS = positiveEnvNumber("PIPI_DAEMON_HOME_WATCHDOG_MS", 60_00
 const MAX_LOADED_PER_TREE = Math.floor(positiveEnvNumber("PIPI_DAEMON_MAX_LOADED_PER_TREE", 4));
 const MAX_LOADED_IDLE = Math.floor(positiveEnvNumber("PIPI_DAEMON_MAX_LOADED_IDLE", 6));
 const IDLE_GRACE_MS = 60_000;
+/**
+ * Seams for the async tail read's own regression test (`tail-async.test.mjs`):
+ * a `pread` that returns short is what a network/FUSE mount or an interrupted
+ * syscall produces, and a file truncated between `stat` and `read` is what an
+ * editor rewriting its transcript produces. Unset in every real run.
+ */
+const TAIL_TEST_READ_CHUNK = Math.floor(positiveEnvNumber("PIPI_TEST_TAIL_READ_CHUNK", 0));
+const TAIL_TEST_HOLD_MS = positiveEnvNumber("PIPI_TEST_TAIL_HOLD_MS", 0);
+const TAIL_TEST_HOLD_MARKER = process.env.PIPI_TEST_TAIL_HOLD_MARKER || "";
 const MAX_PAIR_DEPTH = 8;
 const READ_BYTE_BUDGET = 24_000;
 const INTERNAL_PREFIX = "d_";
@@ -275,6 +288,10 @@ let seq = 0;
 /** @type {Map<string, Session>} */
 const sessions = new Map();
 const sessionsByFile = new Map(); // file path -> session id
+// parentId -> child ids: the registry's tree, kept in step by `registerSession`,
+// `unlinkSession` and every reparent, so a subtree walk costs its own size
+// instead of a scan of every session (`descendantsOf` below).
+const childrenByParent = new Map();
 const pairCounts = new Map(); // "from->to" -> delivered messages since last user turn
 
 const configuredSyncCapacity = Number(process.env.PIPI_SYNC_LOG_CAPACITY);
@@ -319,19 +336,71 @@ function ancestorCeiling(session) {
   return ceiling;
 }
 
+/**
+ * Puts one session under its parent in the tree index. Registering is the only
+ * way in; `unlinkSession` is the only way out, so the index never names a
+ * session the registry no longer has.
+ */
+function linkSession(session) {
+  if (!session?.id || !session.parentId) return;
+  let children = childrenByParent.get(session.parentId);
+  if (!children) {
+    children = new Set();
+    childrenByParent.set(session.parentId, children);
+  }
+  children.add(session.id);
+}
+
+/** Takes one session out of its parent's child set (`parentId` may be the link it is leaving). */
+function unlinkSession(session, parentId = session?.parentId) {
+  if (!session?.id || !parentId) return;
+  const children = childrenByParent.get(parentId);
+  if (!children) return;
+  children.delete(session.id);
+  if (children.size === 0) childrenByParent.delete(parentId);
+}
+
+/** Re-points a session's parent link after something assigned `session.parentId` (a replayed `session_update`). */
+function relinkSession(session, prevParentId) {
+  if ((prevParentId || undefined) === (session.parentId || undefined)) return;
+  unlinkSession(session, prevParentId);
+  linkSession(session);
+}
+
+/** Rebuilds the tree index from the registry (after a replay, or a bulk sweep). */
+function reindexSessionTree() {
+  childrenByParent.clear();
+  for (const session of sessions.values()) linkSession(session);
+}
+
+/**
+ * Every session under `session`, depth first in registration order — the shape
+ * the old scan of all sessions produced, answered from `childrenByParent`.
+ */
 function descendantsOf(session) {
   const out = [];
   const seen = new Set([session.id]);
-  const walk = (s) => {
-    for (const candidate of sessions.values()) {
-      if (candidate.parentId === s.id && !seen.has(candidate.id)) {
-        seen.add(candidate.id);
-        out.push(candidate);
-        walk(candidate);
-      }
+  const stack = [];
+  const addChildren = (id) => {
+    const children = childrenByParent.get(id);
+    if (!children) return;
+    const fresh = [];
+    for (const childId of children) {
+      if (seen.has(childId)) continue;
+      const child = sessions.get(childId);
+      // A defensive skip: removal unlinks, so this only guards a half-applied state.
+      if (!child) continue;
+      seen.add(childId);
+      fresh.push(child);
     }
+    for (let at = fresh.length - 1; at >= 0; at--) stack.push(fresh[at]);
   };
-  walk(session);
+  addChildren(session.id);
+  while (stack.length) {
+    const next = stack.pop();
+    out.push(next);
+    addChildren(next.id);
+  }
   return out;
 }
 
@@ -1080,6 +1149,7 @@ function buildSession(spec) {
 /** Puts a built session into the registry: persisted, keyed by file, announced. */
 function registerSession(session) {
   sessions.set(session.id, session);
+  linkSession(session);
   if (session.file) sessionsByFile.set(session.file, session.id);
   const persisted = persistedSessionInfo(session, sessionInfo(session), { snapshot: true });
   persist({ type: "session", info: { ...persisted, token: session.token, titleLocked: session.titleLocked || undefined }, launch: session.launch });
@@ -1783,7 +1853,7 @@ Automations watch something without spending model tokens, then wake a session o
       "maxPerHour": 30
     }
 
-Targets: {type:"persona", personaId?} wakes a Super Agent; {type:"session", sessionId} queues into an existing session; {type:"spawn", agent, cwd, title?, worktree?, model?, thinking?, runtimeMode?} starts a fresh session per event. When target is omitted, the caller is the target (a Super Agent caller defaults to its persona). A spawn never exceeds the creator's runtime ceiling.
+Targets: {type:"persona", personaId?} wakes a Super Agent; omitting personaId wakes the calling Super Agent (a plain session must name one — it never silently wakes the default Super Agent). {type:"session", sessionId} queues into an existing session; {type:"spawn", agent, cwd, title?, worktree?, model?, thinking?, runtimeMode?} starts a fresh session per event. When target is omitted, the caller is the target (a Super Agent caller defaults to its persona). A spawn never exceeds the creator's runtime ceiling.
 
 ## Sources
 
@@ -2080,14 +2150,17 @@ function ensureExternalBridgeHost(env) {
   child.stdin.on("error", () => {});
   child.stdout.setEncoding("utf8");
   child.stdout.on("data", (chunk) => {
-    externalBridgeHost.outBuf = `${externalBridgeHost.outBuf || ""}${chunk}`;
-    let at = externalBridgeHost.outBuf.indexOf("\n");
-    while (at !== -1) {
-      const line = externalBridgeHost.outBuf.slice(0, at).replace(/\r$/, "");
-      externalBridgeHost.outBuf = externalBridgeHost.outBuf.slice(at + 1);
+    // A read cursor, like the session stdout: one compaction per chunk.
+    const buf = `${externalBridgeHost.outBuf || ""}${chunk}`;
+    let pos = 0;
+    for (;;) {
+      const at = buf.indexOf("\n", pos);
+      if (at === -1) break;
+      const line = buf.slice(pos, at).replace(/\r$/, "");
+      pos = at + 1;
       if (line) handleExternalBridgeHostFrame(line);
-      at = externalBridgeHost.outBuf.indexOf("\n");
     }
+    externalBridgeHost.outBuf = pos > 0 ? buf.slice(pos) : buf;
   });
   child.stderr.setEncoding("utf8");
   child.stderr.on("data", (chunk) => {
@@ -2189,14 +2262,18 @@ async function startProcess(session) {
     child.stdin.on("error", () => {});
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => {
-      session.outBuf += chunk;
-      let at = session.outBuf.indexOf("\n");
-      while (at !== -1) {
-        const line = session.outBuf.slice(0, at).replace(/\r$/, "");
-        session.outBuf = session.outBuf.slice(at + 1);
+      // A read cursor: a streamed turn is thousands of small records per chunk,
+      // and re-slicing the remainder for each one is quadratic in the chunk.
+      const buf = session.outBuf + chunk;
+      let pos = 0;
+      for (;;) {
+        const at = buf.indexOf("\n", pos);
+        if (at === -1) break;
+        const line = buf.slice(pos, at).replace(/\r$/, "");
+        pos = at + 1;
         if (line) handleChildRecord(session, line);
-        at = session.outBuf.indexOf("\n");
       }
+      session.outBuf = pos > 0 ? buf.slice(pos) : buf;
     });
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk) => {
@@ -2615,6 +2692,7 @@ function removeSessionRecord(session) {
     sessionsByFile.delete(session.file);
   }
   sessions.delete(session.id);
+  unlinkSession(session);
   for (const conn of session.attached) {
     conn.attachedSessions?.delete(session.id);
   }
@@ -2966,8 +3044,11 @@ function handleChildRecord(session, line) {
     observeRecord(session, record);
     rememberLiveRecord(session, line, record);
   }
-  const outText = frameText(annotateSync({ type: "out", sessionId: session.id, line }, syncEvent));
-  for (const conn of session.attached) sendRaw(conn, outText);
+  const outFrame = annotateSync({ type: "out", sessionId: session.id, line }, syncEvent);
+  const outText = frameText(outFrame);
+  const delta = OUT_BATCH_DELTA_TYPES.has(record?.type);
+  const meta = syncEvent ? { epoch: syncEvent.epoch, seq: syncEvent.seq, eventId: syncEvent.id } : undefined;
+  for (const conn of session.attached) deliverOutLine(conn, session.id, line, { delta, meta, text: outText });
 }
 
 function observeRecord(session, record) {
@@ -3910,22 +3991,23 @@ function triggerInput(caller, args, previous) {
   const input = { ...(args && typeof args === "object" ? args : {}) };
   for (const key of ["trigger", "id", "state", "createdBy", "ceiling", "createdAt", "updatedAt"]) delete input[key];
   if (!previous && input.target === undefined) {
-    input.target = caller?.persona
-      ? { type: "persona", personaId: caller.personaId || DEFAULT_PERSONA_ID }
-      : caller
-        ? { type: "session", sessionId: caller.id }
-        : { type: "persona" };
+    input.target = caller?.persona ? { type: "persona" } : caller ? { type: "session", sessionId: caller.id } : { type: "persona" };
+  }
+  // Who a persona target wakes is settled here, before validation or scope: an
+  // omitted personaId means the calling Super Agent, and a plain session must
+  // name one instead of silently waking Pip.
+  if (input.target && typeof input.target === "object") {
+    input.target = resolvePersonaTarget({ ...input.target }, { caller, previousTarget: previous?.target });
   }
   if (!caller) return input;
   const ceiling = minMode(ancestorCeiling(caller), caller.runtimeMode);
   input.ceiling = ceiling;
   if (!previous) input.createdBy = caller.id;
-  const target = input.target && typeof input.target === "object" ? { ...input.target } : undefined;
+  const target = input.target;
   if (target?.type === "session") {
     if (!target.sessionId && !target.session) target.sessionId = caller.id;
     const scoped = checkScope(caller, findSession(target.sessionId ?? target.session));
     if (scoped) throw new Error(scoped.replace("session_send is", "a trigger's target is"));
-    input.target = target;
   }
   if (target?.type === "persona") {
     const held = personaSessionFor(normalizePersonaId(target.personaId));
@@ -4208,7 +4290,7 @@ const SESSION_TOOLS = [
         trigger: { type: "string", description: "Trigger id or name (update/delete/test, or one trigger's events)." },
         name: { type: "string", description: "Short person-recognisable name." },
         source: { type: "object", description: "What to watch; action help documents http, command, fs, webhook, topic, schedule and session sources. A schedule uses exactly one of everyMinutes, cron, or at; a command source may set includeStderr and allowNonZero." },
-        target: { type: "object", description: "Who wakes: persona, session, or spawn. Default: you." },
+        target: { type: "object", description: "Who wakes: persona, session, or spawn. Default: you. A persona target without personaId wakes the calling Super Agent; a plain session must name one." },
         prompt: { type: "string", description: "What the woken session should do; event details follow automatically." },
         filter: { type: "object", description: "Optional deterministic contains/regex/jsonEquals/path filter." },
         once: { type: "boolean", description: "Turn off after the first matching event." },
@@ -5464,6 +5546,8 @@ async function stopTree(session, options = {}) {
 
 const ATTACHMENT_TAG = /<attachment\s+([^>\n]*?)\s*\/>/g;
 const ATTR_PAIR = /([a-zA-Z]+)="([^"\n]*)"/g;
+/** Attachment facts, warm across the pages of one conversation (bounded at 256 files). */
+const attachmentFacts = createFileFactsCache({ max: 256 });
 const unescapeAttachmentAttr = (value) => String(value || "").replace(/&lt;/g, "<").replace(/&quot;/g, '"').replace(/&amp;/g, "&");
 
 function attachmentTagsInText(text) {
@@ -5487,26 +5571,19 @@ async function localAttachmentEntry(raw, fallbackKind, baseCwd) {
   const rawFile = typeof raw?.path === "string" ? raw.path : typeof raw === "string" ? raw : undefined;
   const file = rawFile && !/^https?:\/\//i.test(rawFile) && !path.isAbsolute(rawFile) ? path.resolve(baseCwd || process.cwd(), rawFile) : rawFile;
   if (!file || /^https?:\/\//i.test(file)) return undefined;
-  let st;
-  try {
-    st = await fsp.stat(file);
-  } catch {}
   const kind = raw?.kind || fallbackKind || classifyPresentedKind(file);
   const ext = path.extname(file).slice(1).toLowerCase();
-  let sha256;
-  if (st?.isFile() && kind === "image") {
-    try {
-      sha256 = crypto.createHash("sha256").update(await fsp.readFile(file)).digest("hex");
-    } catch {}
-  }
+  // Only a picture's bytes are hashed (that is what identifies an attachment);
+  // the cache keys on size+mtime, so an edited file is never served stale.
+  const facts = await attachmentFacts.lookup(file, { hash: kind === "image" });
   return {
     kind: kind === "image" ? "image" : "file",
     path: file,
     ...(raw?.mimeType || MEDIA_MIME_BY_EXT[ext] ? { mimeType: raw?.mimeType || MEDIA_MIME_BY_EXT[ext] } : {}),
     name: raw?.name || raw?.title || path.basename(file),
-    bytes: st?.isFile() ? st.size : raw?.bytes ?? raw?.size,
-    ...(sha256 ? { sha256 } : {}),
-    ...(st?.isFile() ? {} : { exists: false }),
+    bytes: facts.isFile ? facts.size : raw?.bytes ?? raw?.size,
+    ...(facts.sha256 ? { sha256: facts.sha256 } : {}),
+    ...(facts.isFile ? {} : { exists: false }),
   };
 }
 
@@ -5903,8 +5980,9 @@ function encodeWsControl(opcode, payload = Buffer.alloc(0)) {
  * A net-like control connection whose writes are WebSocket text frames. The
  * control protocol above it remains LF-delimited JSON verbatim: each incoming
  * text message is fed as one chunk into the same line splitter TCP uses.
+ * Exported for its own regression test: a write that threw queued nothing.
  */
-class ControlWebSocketConnection extends EventEmitter {
+export class ControlWebSocketConnection extends EventEmitter {
   constructor(socket) {
     super();
     this.socket = socket;
@@ -5916,11 +5994,22 @@ class ControlWebSocketConnection extends EventEmitter {
 
   write(text) {
     if (this.destroyed) return false;
+    let frame;
     try {
-      this.socket.write(encodeWsText(text));
-      return true;
+      frame = encodeWsText(text);
     } catch {
-      return false;
+      // Nothing was queued, so no `drain` will ever come for it: a caller that
+      // read this as backpressure would hold its window forever. The socket is
+      // unusable either way.
+      this.destroy();
+      return true;
+    }
+    try {
+      // The socket's own answer: a full send buffer pauses coalesced windows.
+      return this.socket.write(frame);
+    } catch {
+      this.destroy();
+      return true;
     }
   }
 
@@ -5934,11 +6023,153 @@ class ControlWebSocketConnection extends EventEmitter {
   }
 }
 
-function websocketControlConnection(socket, head = Buffer.alloc(0)) {
-  const conn = new ControlWebSocketConnection(socket);
-  let buffer = Buffer.from(head);
+/**
+ * The control channel's WebSocket frame reader. It is separated from the socket
+ * so its buffer bookkeeping can be held to one rule: a frame that has been
+ * consumed leaves nothing behind. A client's 16 MB pasted image travels through
+ * here as one frame, and the bytes of a chunk whose frames are all gone must not
+ * stay pinned in this closure until the client happens to send something else —
+ * the read cursor alone frees no memory. Only the incomplete tail of a frame is
+ * ever kept, copied out of its chunk so the chunk itself can be collected.
+ *
+ * `push(chunk)` feeds raw socket bytes; `onText` gets each complete text payload;
+ * `onClose(code, reason)` is called instead when the frame stream must end;
+ * `state()` reports what is still held, which is what the regression test reads.
+ */
+export function createWsFrameReader({ onText, onClose, onPing, maxFrame = WS_MAX_FRAME }) {
+  let buffer = Buffer.alloc(0);
+  // A read cursor: complete frames are consumed by advancing `pos`, and the
+  // buffer is compacted once per data chunk instead of once per frame.
+  let pos = 0;
   let fragmentedOpcode = 0;
   let fragmented = [];
+  let closed = false;
+
+  /** Frees everything a consumed frame no longer needs, keeping only an unfinished frame's bytes. */
+  const compact = () => {
+    if (pos >= buffer.length) {
+      buffer = Buffer.alloc(0);
+      pos = 0;
+      return;
+    }
+    if (pos > 0 && (pos >= buffer.length / 2 || buffer.length > 64 * 1024)) {
+      // A copy of the tail, never a view: a subarray would pin the whole chunk.
+      buffer = Buffer.from(buffer.subarray(pos));
+      pos = 0;
+    }
+  };
+
+  const close = (code = 1000, reason = "") => {
+    if (closed) return;
+    closed = true;
+    buffer = Buffer.alloc(0);
+    pos = 0;
+    fragmented = [];
+    fragmentedOpcode = 0;
+    onClose?.(code, reason);
+  };
+
+  function push(chunk) {
+    if (closed || !chunk?.length) return;
+    if (pos > 0) {
+      buffer = buffer.subarray(pos);
+      pos = 0;
+    }
+    buffer = buffer.length ? Buffer.concat([buffer, chunk]) : chunk;
+    for (;;) {
+      if (buffer.length - pos < 2) break;
+      const first = buffer[pos];
+      const second = buffer[pos + 1];
+      const fin = (first & 0x80) !== 0;
+      const opcode = first & 0x0f;
+      const masked = (second & 0x80) !== 0;
+      let length = second & 0x7f;
+      let offset = pos + 2;
+      if (length === 126) {
+        if (buffer.length - pos < 4) break;
+        length = buffer.readUInt16BE(pos + 2);
+        offset = pos + 4;
+      } else if (length === 127) {
+        if (buffer.length - pos < 10) break;
+        const wide = buffer.readBigUInt64BE(pos + 2);
+        if (wide > BigInt(maxFrame)) {
+          close(1009, "frame too large");
+          break;
+        }
+        length = Number(wide);
+        offset = pos + 10;
+      }
+      if (length > maxFrame) {
+        close(1009, "frame too large");
+        break;
+      }
+      const maskOffset = offset;
+      if (masked) offset += 4;
+      if (buffer.length - offset < length) break;
+      let payload = buffer.subarray(offset, offset + length);
+      if (masked) {
+        const mask = buffer.subarray(maskOffset, maskOffset + 4);
+        const unmasked = Buffer.alloc(length);
+        for (let i = 0; i < length; i++) unmasked[i] = payload[i] ^ mask[i % 4];
+        payload = unmasked;
+      } else {
+        // Clients are required to mask; the loopback control channel fails closed.
+        close(1002, "client frames must be masked");
+        break;
+      }
+      pos = offset + length;
+
+      if (opcode === 0x8) {
+        close(1000);
+        break;
+      }
+      if (opcode === 0x9) {
+        try {
+          onPing?.(payload);
+        } catch {}
+        continue;
+      }
+      if (opcode === 0xA) continue;
+      if (opcode !== 0x0 && opcode !== 0x1 && opcode !== 0x2) {
+        close(1003, "unsupported frame");
+        break;
+      }
+      if (opcode !== 0x0) {
+        if (fragmentedOpcode) {
+          close(1002, "interleaved fragmented frame");
+          break;
+        }
+        fragmentedOpcode = opcode;
+        fragmented = [payload];
+      } else {
+        if (!fragmentedOpcode) {
+          close(1002, "unexpected continuation");
+          break;
+        }
+        fragmented.push(payload);
+      }
+      if (!fin) continue;
+      const opcodeDone = fragmentedOpcode;
+      const whole = Buffer.concat(fragmented);
+      fragmentedOpcode = 0;
+      fragmented = [];
+      if (opcodeDone !== 0x1) continue; // control payloads are JSON text; binary is ignored
+      onText(whole.toString("utf8"));
+    }
+    if (!closed) compact();
+  }
+
+  return {
+    push,
+    /** What this reader still holds: `buffered` bytes of an unfinished frame, out of a `capacity`-byte allocation. */
+    state() {
+      return { buffered: closed ? 0 : buffer.length - pos, capacity: closed ? 0 : buffer.buffer.byteLength, fragmented: fragmentedOpcode !== 0 };
+    },
+  };
+}
+
+function websocketControlConnection(socket, head = Buffer.alloc(0)) {
+  const conn = new ControlWebSocketConnection(socket);
   const closeSocket = (code = 1000, reason = "") => {
     if (conn.destroyed) return;
     try {
@@ -5949,95 +6180,22 @@ function websocketControlConnection(socket, head = Buffer.alloc(0)) {
     } catch {}
     conn.destroy();
   };
-  socket.on("data", (chunk) => {
-    buffer = buffer.length ? Buffer.concat([buffer, chunk]) : chunk;
-    for (;;) {
-      if (buffer.length < 2) return;
-      const first = buffer[0];
-      const second = buffer[1];
-      const fin = (first & 0x80) !== 0;
-      const opcode = first & 0x0f;
-      const masked = (second & 0x80) !== 0;
-      let length = second & 0x7f;
-      let offset = 2;
-      if (length === 126) {
-        if (buffer.length < 4) return;
-        length = buffer.readUInt16BE(2);
-        offset = 4;
-      } else if (length === 127) {
-        if (buffer.length < 10) return;
-        const wide = buffer.readBigUInt64BE(2);
-        if (wide > BigInt(WS_MAX_FRAME)) {
-          closeSocket(1009, "frame too large");
-          return;
-        }
-        length = Number(wide);
-        offset = 10;
-      }
-      if (length > WS_MAX_FRAME) {
-        closeSocket(1009, "frame too large");
-        return;
-      }
-      const maskOffset = offset;
-      if (masked) offset += 4;
-      if (buffer.length < offset + length) return;
-      let payload = buffer.subarray(offset, offset + length);
-      if (masked) {
-        const mask = buffer.subarray(maskOffset, maskOffset + 4);
-        const unmasked = Buffer.alloc(length);
-        for (let i = 0; i < length; i++) unmasked[i] = payload[i] ^ mask[i % 4];
-        payload = unmasked;
-      } else {
-        // Clients are required to mask; the loopback control channel fails closed.
-        closeSocket(1002, "client frames must be masked");
-        return;
-      }
-      buffer = buffer.subarray(offset + length);
-
-      if (opcode === 0x8) {
-        closeSocket(1000);
-        return;
-      }
-      if (opcode === 0x9) {
-        try {
-          socket.write(encodeWsControl(0xA, payload));
-        } catch {}
-        continue;
-      }
-      if (opcode === 0xA) continue;
-      if (opcode !== 0x0 && opcode !== 0x1 && opcode !== 0x2) {
-        closeSocket(1003, "unsupported frame");
-        return;
-      }
-      if (opcode !== 0x0) {
-        if (fragmentedOpcode) {
-          closeSocket(1002, "interleaved fragmented frame");
-          return;
-        }
-        fragmentedOpcode = opcode;
-        fragmented = [payload];
-      } else {
-        if (!fragmentedOpcode) {
-          closeSocket(1002, "unexpected continuation");
-          return;
-        }
-        fragmented.push(payload);
-      }
-      if (!fin) continue;
-      const opcodeDone = fragmentedOpcode;
-      const whole = Buffer.concat(fragmented);
-      fragmentedOpcode = 0;
-      fragmented = [];
-      if (opcodeDone !== 0x1) continue; // control payloads are JSON text; binary is ignored
-      conn.emit("data", whole.toString("utf8"));
-    }
+  const reader = createWsFrameReader({
+    onText: (text) => conn.emit("data", text),
+    onClose: (code, reason) => closeSocket(code, reason),
+    onPing: (payload) => socket.write(encodeWsControl(0xA, payload)),
   });
+  // Bytes the upgrade already read belong to the frame stream, in order.
+  if (head.length) reader.push(head);
+  socket.on("data", (chunk) => reader.push(chunk));
   socket.on("close", () => {
     if (!conn.destroyed) {
       conn.destroyed = true;
       conn.emit("close");
     }
   });
+  // The socket's send buffer emptied: coalesced windows may be written again.
+  socket.on("drain", () => conn.emit("drain"));
   socket.on("error", () => {
     if (!conn.destroyed) {
       conn.destroyed = true;
@@ -6084,13 +6242,140 @@ let controlPort = 0;
 
 function sendRaw(conn, text) {
   if (conn.destroyed) return;
+  // Ordering: anything coalesced for this client is older than the frame about
+  // to be written, so it lands first — under backpressure too, or the socket's
+  // own FIFO queue would carry the newer frame first and hand the client
+  // `message_end` before the deltas it ends.
+  if (!conn.flushingOut && conn.outBatches?.size) flushAllOutBatches(conn, { force: true });
   try {
-    conn.write(text);
+    if (conn.write(text) === false) conn.outBackpressured = true;
   } catch {}
 }
 
 function send(conn, record) {
   sendRaw(conn, `${JSON.stringify(record)}\n`);
+}
+
+// ── Coalesced `out` frames (`outBatch`) ─────────────────────────────────────
+//
+// A streaming turn is hundreds of tiny `out` frames a second, and each one costs
+// a socket write, a WebSocket frame, a line split and a JSON.parse on the client.
+// A control client that advertises `outBatch` in its handshake gets its session's
+// deltas coalesced over a 6 ms trailing window into one
+// `{ type: "out_batch", sessionId, lines: [...] }` frame; every non-delta record
+// (`message_end`, `turn_end`, `response`, an error, a dialog…) flushes the window
+// first, so control never waits behind its own stream. That flush is an ordering
+// barrier, not a hint: under socket backpressure it still writes the older
+// deltas before the record, because a deferral would let the socket's FIFO carry
+// the newer frame first and hand the client a finished turn whose text is still
+// arriving. A window that ends up holding a single line is sent as the plain
+// `out` frame it always was, and a client that does not advertise receives
+// exactly the frames it did before — the capability is the only thing that
+// changes the wire.
+const OUT_BATCH_WINDOW_MS = 6;
+const OUT_BATCH_MAX_LINES = 32;
+const OUT_BATCH_MAX_BYTES = 64 * 1024;
+/** Only a stream's own high-frequency deltas wait for their neighbours; everything else is control. */
+const OUT_BATCH_DELTA_TYPES = new Set(["message_update", "tool_execution_update"]);
+
+function outBatchState(conn, sessionId) {
+  const batches = (conn.outBatches ??= new Map());
+  let batch = batches.get(sessionId);
+  if (!batch) {
+    batch = { lines: [], bytes: 0, timer: undefined, meta: undefined, attempts: 0 };
+    batches.set(sessionId, batch);
+  }
+  return batch;
+}
+
+/**
+ * Hands one engine line to one attached client: coalesced for a batching
+ * client, byte-identical to the old frame for everyone else. `text` is the
+ * already-serialized plain frame the broadcast path shares between clients.
+ */
+function deliverOutLine(conn, sessionId, line, { delta = false, meta, text } = {}) {
+  if (!conn.outBatch || conn.destroyed) {
+    sendRaw(conn, text ?? frameText({ type: "out", sessionId, line, ...(meta ?? {}) }));
+    return;
+  }
+  // A control record is what the window must not delay: the deltas before it go
+  // out now — even under backpressure, since this record is about to overtake
+  // them otherwise — and the record itself is a plain `out` frame, as it always was.
+  if (!delta) {
+    flushOutBatch(conn, sessionId, { force: true });
+    sendRaw(conn, text ?? frameText({ type: "out", sessionId, line, ...(meta ?? {}) }));
+    return;
+  }
+  const batch = outBatchState(conn, sessionId);
+  batch.lines.push(line);
+  batch.bytes += Buffer.byteLength(line, "utf8");
+  if (meta) batch.meta = meta;
+  if (batch.lines.length >= OUT_BATCH_MAX_LINES || batch.bytes >= OUT_BATCH_MAX_BYTES) {
+    flushOutBatch(conn, sessionId);
+    return;
+  }
+  if (!batch.timer) {
+    batch.timer = setTimeout(() => {
+      batch.timer = undefined;
+      flushOutBatch(conn, sessionId);
+    }, OUT_BATCH_WINDOW_MS);
+  }
+}
+
+/**
+ * Writes one session's coalesced window, or keeps it when the socket is full.
+ * `force` is the ordering barrier: a caller that is about to write a frame of its
+ * own (a non-delta record, a `detached`, an `exit`) may not defer the window, or
+ * the socket's FIFO queue would carry that newer frame first — `message_end`
+ * before the deltas it ends, `detached` before the frames of the session it left,
+ * or `syncEvent` sequence numbers out of order on the wire.
+ */
+function flushOutBatch(conn, sessionId, { force = false } = {}) {
+  const batch = conn.outBatches?.get(sessionId);
+  if (!batch) return;
+  if (!batch.lines.length) {
+    conn.outBatches.delete(sessionId);
+    if (batch.timer) clearTimeout(batch.timer);
+    return;
+  }
+  // The socket's buffer is full: keep the window and retry, rather than piling
+  // every delta into the socket's own queue. A client that stops draining
+  // entirely is closed by its own timeout, and `close` drops the batch.
+  if (!force && conn.outBackpressured && batch.attempts < 50 && batch.bytes < OUT_BATCH_MAX_BYTES * 8) {
+    batch.attempts++;
+    if (!batch.timer) {
+      batch.timer = setTimeout(() => {
+        batch.timer = undefined;
+        flushOutBatch(conn, sessionId);
+      }, OUT_BATCH_WINDOW_MS);
+    }
+    return;
+  }
+  conn.outBatches.delete(sessionId);
+  if (batch.timer) clearTimeout(batch.timer);
+  if (batch.lines.length === 1) {
+    sendRaw(conn, frameText({ type: "out", sessionId, line: batch.lines[0], ...(batch.meta ?? {}) }));
+    return;
+  }
+  sendRaw(conn, frameText({ type: "out_batch", sessionId, lines: batch.lines, ...(batch.meta ?? {}) }));
+}
+
+/** Flushes every session's window for one client (a `drain`, or a frame that must not be overtaken). */
+function flushAllOutBatches(conn, { force = false } = {}) {
+  if (!conn.outBatches?.size || conn.flushingOut) return;
+  conn.flushingOut = true;
+  try {
+    for (const sessionId of [...conn.outBatches.keys()]) flushOutBatch(conn, sessionId, { force });
+  } finally {
+    conn.flushingOut = false;
+  }
+}
+
+/** Drops a closed client's pending windows and their timers. */
+function clearOutBatches(conn) {
+  if (!conn.outBatches?.size) return;
+  for (const batch of conn.outBatches.values()) if (batch.timer) clearTimeout(batch.timer);
+  conn.outBatches.clear();
 }
 
 function respond(conn, id, type, data) {
@@ -6101,6 +6386,38 @@ function respondError(conn, id, message) {
   send(conn, { id, type: "error", error: String(message) });
 }
 
+/**
+ * Reads exactly `length` bytes at `position`, stopping only at EOF. One `pread`
+ * may return short — a network or FUSE mount, an interrupted syscall, or a file
+ * shrinking underneath it — so the page is only as long as what really arrived,
+ * and never silently loses the bytes after a short answer.
+ */
+async function readFull(handle, buffer, length, position) {
+  let total = 0;
+  while (total < length) {
+    const { bytesRead } = await handle.read(buffer, total, length - total, position + total);
+    if (!bytesRead) break;
+    total += bytesRead;
+  }
+  return total;
+}
+
+/**
+ * Opens a transcript for the tail read. `PIPI_TEST_TAIL_READ_CHUNK` wraps the
+ * handle so every `pread` answers at most that many bytes — what a network or
+ * FUSE mount, or an interrupted syscall, really returns — which is the one shape
+ * a local disk cannot be asked for in a test. Unset in every real run.
+ */
+async function openTranscript(file) {
+  const handle = await fsp.open(file, "r");
+  if (!(TAIL_TEST_READ_CHUNK > 0)) return handle;
+  return {
+    stat: () => handle.stat(),
+    read: (buffer, offset, length, position) => handle.read(buffer, offset, Math.min(length, TAIL_TEST_READ_CHUNK), position),
+    close: () => handle.close(),
+  };
+}
+
 async function controlOp(conn, msg) {
   const id = msg.id;
   if (!controlOpAllowed(conn.clientScope || CLIENT_SCOPE_FULL_CONTROL, msg)) {
@@ -6108,6 +6425,13 @@ async function controlOp(conn, msg) {
     return;
   }
   switch (msg.type) {
+    case "capabilities": {
+      // A connection-local upgrade: the client says it can read coalesced `out`
+      // frames. Answered only when asked (a notification has no `id`).
+      if (msg.outBatch !== undefined) conn.outBatch = msg.outBatch === true;
+      if (id) send(conn, { id, type: "capabilities", outBatch: conn.outBatch === true });
+      return;
+    }
     case "read_file_tail": {
       const file = typeof msg.path === "string" ? msg.path : "";
       if (!file || (!file.endsWith(".jsonl") && !file.endsWith(".pipi-agent.jsonl"))) {
@@ -6116,13 +6440,21 @@ async function controlOp(conn, msg) {
       }
       const maxBytes = Math.max(4096, Math.min(Number(msg.maxBytes) || 256 * 1024, 4 * 1024 * 1024));
       await flushExternalFile(file);
-      let fd;
+      // Concurrent reads: a `FileHandle` keeps every byte of a 256 KB–4 MB tail
+      // off the event loop, so other sessions keep streaming while this one pages.
+      let handle;
       try {
-        fd = fs.openSync(file, "r");
-        const stat = fs.fstatSync(fd);
+        handle = await openTranscript(file);
+        const stat = await handle.stat();
+        if (TAIL_TEST_HOLD_MS > 0) {
+          // The truncation window a real file has between `stat` and `read`, held
+          // open for the regression test (the marker says the stat has happened).
+          if (TAIL_TEST_HOLD_MARKER) await fsp.writeFile(TAIL_TEST_HOLD_MARKER, `${stat.size}\n`).catch(() => {});
+          await new Promise((resolve) => setTimeout(resolve, TAIL_TEST_HOLD_MS));
+        }
         const headCap = Math.min(stat.size, 64 * 1024);
         const headBuf = Buffer.allocUnsafe(headCap);
-        const headBytes = fs.readSync(fd, headBuf, 0, headCap, 0);
+        const headBytes = headCap ? await readFull(handle, headBuf, headCap, 0) : 0;
         const headRaw = headBuf.toString("utf8", 0, headBytes);
         const headNl = headRaw.indexOf("\n");
         if (headNl < 0) {
@@ -6137,7 +6469,11 @@ async function controlOp(conn, msg) {
         const tailBytes = Math.min(maxBytes, Math.max(0, endOffset - headEnd));
         const tailOffsetBytes = endOffset - tailBytes;
         const tailBuf = Buffer.allocUnsafe(tailBytes);
-        const read = tailBytes ? fs.readSync(fd, tailBuf, 0, tailBytes, tailOffsetBytes) : 0;
+        const read = tailBytes ? await readFull(handle, tailBuf, tailBytes, tailOffsetBytes) : 0;
+        // Where this window really ends: the file may have been rewritten shorter
+        // since the stat, and reporting the stale end would page past a hole the
+        // client can never see.
+        const actualEndOffset = tailOffsetBytes + read;
         // Where the window's first whole line begins. A window cut at an
         // arbitrary byte holds one partial line first, and only this side knows
         // its exact length: the client pages backward from `lineStartBytes`, so
@@ -6145,7 +6481,7 @@ async function controlOp(conn, msg) {
         let startsAtLine = tailOffsetBytes === 0 || tailOffsetBytes === headEnd;
         if (!startsAtLine && tailOffsetBytes > 0) {
           const probe = Buffer.allocUnsafe(1);
-          const seen = fs.readSync(fd, probe, 0, 1, tailOffsetBytes - 1);
+          const seen = (await handle.read(probe, 0, 1, tailOffsetBytes - 1)).bytesRead;
           startsAtLine = seen === 1 && probe[0] === 0x0a;
         }
         const firstNl = read > 0 ? tailBuf.subarray(0, read).indexOf(0x0a) : -1;
@@ -6153,22 +6489,20 @@ async function controlOp(conn, msg) {
           ? tailOffsetBytes
           : firstNl >= 0
             ? tailOffsetBytes + firstNl + 1
-            : endOffset;
+            : actualEndOffset;
         respond(conn, id, "read_file_tail", {
           headLine,
           tailText: tailBuf.toString("utf8", 0, read),
           tailOffsetBytes,
           totalBytes: stat.size,
-          endOffsetBytes: endOffset,
+          endOffsetBytes: actualEndOffset,
           headEndBytes: headEnd,
           lineStartBytes,
         });
       } catch (error) {
         respondError(conn, id, error instanceof Error ? error.message : String(error));
       } finally {
-        if (fd !== undefined) {
-          try { fs.closeSync(fd); } catch {}
-        }
+        if (handle) await handle.close().catch(() => {});
       }
       return;
     }
@@ -7070,11 +7404,15 @@ async function controlConnection(conn) {
   conn.waiters = new Set();
   conn.on("data", (chunk) => {
     buf += chunk;
-    let at = buf.indexOf("\n");
-    while (at !== -1) {
-      const line = buf.slice(0, at).replace(/\r$/, "");
-      buf = buf.slice(at + 1);
-      at = buf.indexOf("\n");
+    // A read cursor: each complete line advances `pos` and the buffer is
+    // compacted once per chunk, so a burst of small records never re-copies the
+    // rest of the chunk for every one of them.
+    let pos = 0;
+    for (;;) {
+      const at = buf.indexOf("\n", pos);
+      if (at === -1) break;
+      const line = buf.slice(pos, at).replace(/\r$/, "");
+      pos = at + 1;
       if (!line) continue;
       let msg;
       try {
@@ -7101,6 +7439,10 @@ async function controlConnection(conn) {
         conn.clientScope = clientScope;
         conn.wantsSyncEvents = msg.syncEvents === true;
         conn.compactHello = msg.compactHello === true;
+        // A client that can read a coalesced frame says so once, here (or later
+        // with `capabilities`); every other client keeps the plain `out` frames.
+        // Read-only clients fail closed, exactly as `capabilities` does (INV-23).
+        conn.outBatch = clientScope === CLIENT_SCOPE_FULL_CONTROL && msg.outBatch === true;
         controlClients.add(conn);
         checkWindowlessExit();
         const compact = conn.kind === "ui" && conn.compactHello;
@@ -7120,11 +7462,19 @@ async function controlConnection(conn) {
         if (msg.id) respondError(conn, msg.id, error instanceof Error ? error.message : error);
       });
     }
+    // One compaction per chunk: only the incomplete tail of the last record is kept.
+    if (pos > 0) buf = buf.slice(pos);
+  });
+  // The send buffer emptied: coalesced `out` windows may be written again.
+  conn.on("drain", () => {
+    conn.outBackpressured = false;
+    flushAllOutBatches(conn);
   });
   let dropped = false;
   const drop = () => {
     if (dropped) return;
     dropped = true;
+    clearOutBatches(conn);
     for (const sessionId of conn.attachedSessions ?? []) {
       const held = sessions.get(sessionId);
       if (held) {
@@ -7611,6 +7961,7 @@ async function loadRegistry() {
           if (!session.importedFrom || typeof session.importedFrom !== "object") session.importedFrom = undefined;
         }
         sessions.set(info.id, session);
+        linkSession(session);
         if (session.file) sessionsByFile.set(session.file, session.id);
       }
     } else if (record.type === "session_update" && (record.id || record.info?.id)) {
@@ -7619,12 +7970,16 @@ async function loadRegistry() {
       if (session) {
         if (record.info && typeof record.info === "object") {
           const prevFile = session.file;
+          const prevParent = session.parentId;
           const { id: _ignored, ...rest } = record.info;
           Object.assign(session, rest);
           if (rest.choice && typeof rest.choice === "object") session.initialChoice = rest.choice;
           if (!session.file) session.file = undefined;
           if (prevFile && prevFile !== session.file && sessionsByFile.get(prevFile) === session.id) {
             sessionsByFile.delete(prevFile);
+          }
+          if (prevParent !== session.parentId) {
+            relinkSession(session, prevParent);
           }
         }
         if (record.launch && typeof record.launch === "object") {
@@ -7639,6 +7994,7 @@ async function loadRegistry() {
       if (gone) {
         if (gone.file && sessionsByFile.get(gone.file) === gone.id) sessionsByFile.delete(gone.file);
         sessions.delete(record.id);
+        unlinkSession(gone);
       }
     } else if (record.type === "queue" && record.to) {
       // The latest queue record is the session's pending deliveries.
@@ -7693,6 +8049,7 @@ async function loadRegistry() {
     }
   }
   // Sweep untouched scratchpads (including legacy ones whose idle exit marked them `interrupted`).
+  reindexSessionTree();
   for (const session of [...sessions.values()]) {
     if (
       !session.parentId &&
@@ -7707,6 +8064,7 @@ async function loadRegistry() {
     ) {
       if (session.file && sessionsByFile.get(session.file) === session.id) sessionsByFile.delete(session.file);
       sessions.delete(session.id);
+      unlinkSession(session);
     }
   }
   // A Super Agent's folder is its identity: a replayed record whose folder was
@@ -7720,6 +8078,7 @@ async function loadRegistry() {
     if (fs.existsSync(personaDirFor(personaId))) continue;
     if (session.file && sessionsByFile.get(session.file) === session.id) sessionsByFile.delete(session.file);
     sessions.delete(session.id);
+    unlinkSession(session);
   }
   // A settled run in a temp folder that no longer exists is a skeleton: its
   // transcript (and its usage stats) stay on disk, its registry row does not.
@@ -7731,6 +8090,7 @@ async function loadRegistry() {
     if (!isEphemeralWorkspacePath(session.cwd, sweepOptions) || isExistingDirectory(session.cwd)) continue;
     if (session.file && sessionsByFile.get(session.file) === session.id) sessionsByFile.delete(session.file);
     sessions.delete(session.id);
+    unlinkSession(session);
   }
   // A registry cannot hold a Super Agent it never heard of: `persona.json` and
   // `PERSONA.md` on disk are the identity, so a total wipe still comes back.
@@ -7924,7 +8284,23 @@ async function main() {
   if (!checkDaemonHomeWatchdog()) checkWindowlessExit();
 }
 
-main().catch((error) => {
-  fs.writeSync(2, `pipi-daemon: ${error instanceof Error ? error.stack : error}\n`);
-  process.exit(1);
-});
+// The daemon is the entry script, never a library: a run started any other way
+// (a test importing the frame reader, a tool reading the source) starts nothing.
+// Both sides are resolved through their real path, so a symlinked directory or a
+// `/var` → `/private/var` temp home still starts the daemon it names.
+const realPathOf = (file) => {
+  let resolved;
+  try {
+    resolved = fs.realpathSync(file);
+  } catch {
+    resolved = path.resolve(file);
+  }
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+};
+const invokedAs = process.argv[1] ? realPathOf(process.argv[1]) : "";
+if (invokedAs && invokedAs === realPathOf(fileURLToPath(import.meta.url))) {
+  main().catch((error) => {
+    fs.writeSync(2, `pipi-daemon: ${error instanceof Error ? error.stack : error}\n`);
+    process.exit(1);
+  });
+}

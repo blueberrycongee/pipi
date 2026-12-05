@@ -1,6 +1,9 @@
 import * as fs from "fs/promises";
 import { effect } from "nsh";
-import { expect, test } from "nsh/test";
+import { afterAll, expect, test } from "nsh/test";
+import { removeTempDirs, removeTree, tempDir } from "./tests/temp-tree";
+
+afterAll(removeTempDirs);
 import { inlineVideoFrameBox, inlineVideoNaturalDims, rememberInlineVideoDimensions, scaleInlineVideoBox, useFileProbe } from "./views/Media";
 
 async function until(pass: () => boolean, timeoutMs = 2000): Promise<boolean> {
@@ -13,7 +16,7 @@ async function until(pass: () => boolean, timeoutMs = 2000): Promise<boolean> {
 }
 
 test("useFileProbe completion notifies only subscribers of that path", async () => {
-  const dir = `/tmp/pipi-file-probe-${Date.now()}`;
+  const dir = tempDir("pipi-file-probe");
   const pathA = `${dir}/a.bin`;
   const pathB = `${dir}/b.bin`;
   await fs.mkdir(dir, { recursive: true });
@@ -44,7 +47,7 @@ test("useFileProbe completion notifies only subscribers of that path", async () 
   } finally {
     await fs.unlink(pathA).catch(() => undefined);
     await fs.unlink(pathB).catch(() => undefined);
-    await fs.rmdir(dir).catch(() => undefined);
+    await removeTree(dir);
   }
 }, 10000);
 
@@ -70,7 +73,7 @@ test("inline video widescreen fallback matches loaded 16:9 frames exactly in ful
 });
 
 test("video load dimensions merge into file probes so a remount starts at the real portrait size", async () => {
-  const dir = `/tmp/pipi-video-probe-cache-${Date.now()}`;
+  const dir = tempDir("pipi-video-probe-cache");
   const path = `${dir}/portrait.mp4`;
   await fs.mkdir(dir, { recursive: true });
   await fs.writeFile(path, "portrait video fixture");
@@ -91,6 +94,6 @@ test("video load dimensions merge into file probes so a remount starts at the re
     expect(inlineVideoFrameBox(firstFrameDims)).not.toEqual(inlineVideoFrameBox(undefined));
   } finally {
     await fs.unlink(path).catch(() => undefined);
-    await fs.rmdir(dir).catch(() => undefined);
+    await removeTree(dir);
   }
 }, 10000);

@@ -5,8 +5,11 @@
 //   nsh test Media.test.tsx --target macos   # writes .nsh/shots/media-*.png
 import * as fs from "fs/promises";
 import zlib from "zlib";
-import { expect, open, test } from "nsh/test";
+import { afterAll, expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
+import { removeTempDirs, removeTree, tempDir } from "./tests/temp-tree";
+
+afterAll(removeTempDirs);
 import wideVideoUrl from "./dev/media-fixture-wide.mp4";
 
 let drawn = true;
@@ -208,7 +211,7 @@ function makeSilentWav(): Uint8Array {
 }
 
 test("inline media renders Markdown galleries, audio/PDF cards, remote link safety, user attachments, and zoom", async () => {
-  const tmpDir = `/tmp/pipi-media-test-${Date.now()}`;
+  const tmpDir = tempDir("pipi-media-test");
   await fs.mkdir(tmpDir, { recursive: true });
   const iconTmp = `${tmpDir}/icon.png`;
   const bannerTmp = `${tmpDir}/banner.png`;
@@ -290,12 +293,12 @@ test("inline media renders Markdown galleries, audio/PDF cards, remote link safe
     await fs.unlink(bannerTmp).catch(() => undefined);
     await fs.unlink(wavPath).catch(() => undefined);
     await fs.unlink(pdfPath).catch(() => undefined);
-    await fs.rmdir(tmpDir).catch(() => undefined);
+    await removeTree(tmpDir);
   }
 }, 120000);
 
 test("inline video reserves the unified widescreen frame in a main pane", async () => {
-  const tmpDir = `/tmp/pipi-media-video-${Date.now()}`;
+  const tmpDir = tempDir("pipi-media-video");
   await fs.mkdir(tmpDir, { recursive: true });
   const videoPath = `${tmpDir}/wide-cut.mp4`;
   await fs.writeFile(videoPath, new Uint8Array(await (await fetch(wideVideoUrl)).arrayBuffer()));
@@ -326,12 +329,12 @@ test("inline video reserves the unified widescreen frame in a main pane", async 
     expect(frame.height / frame.width).toBeLessThan(0.59);
   } finally {
     await fs.unlink(videoPath).catch(() => undefined);
-    await fs.rmdir(tmpDir).catch(() => undefined);
+    await removeTree(tmpDir);
   }
 }, 120000);
 
 test("present_files and tool ImageContent surface outside collapsed turn folds", async () => {
-  const tmpDir = `/tmp/pipi-media-present-${Date.now()}`;
+  const tmpDir = tempDir("pipi-media-present");
   await fs.mkdir(tmpDir, { recursive: true });
   const iconTmp = `${tmpDir}/icon.png`;
   const bannerTmp = `${tmpDir}/banner.png`;
@@ -364,12 +367,12 @@ test("present_files and tool ImageContent surface outside collapsed turn folds",
   } finally {
     await fs.unlink(iconTmp).catch(() => undefined);
     await fs.unlink(bannerTmp).catch(() => undefined);
-    await fs.rmdir(tmpDir).catch(() => undefined);
+    await removeTree(tmpDir);
   }
 }, 120000);
 
 test("personal agent lightboxes stay inside the clicked media group", async () => {
-  const tmpDir = `/tmp/pipi-persona-media-${Date.now()}`;
+  const tmpDir = tempDir("pipi-persona-media");
   await fs.mkdir(tmpDir, { recursive: true });
   const a1 = `${tmpDir}/a1.png`;
   const a2 = `${tmpDir}/a2.png`;
@@ -469,12 +472,12 @@ test("personal agent lightboxes stay inside the clicked media group", async () =
     await app.waitUntil(() => app.count("label:Close preview") === 0);
   } finally {
     for (const path of [a1, a2, b1, b2, u1, u2, f1, f2]) await fs.unlink(path).catch(() => undefined);
-    await fs.rmdir(tmpDir).catch(() => undefined);
+    await removeTree(tmpDir);
   }
 }, 120000);
 
 test("full-stage image lightbox fills the window and switches across stream photos with arrows, chevrons, and filmstrip", async () => {
-  const tmpDir = `/tmp/pipi-media-stage-${Date.now()}`;
+  const tmpDir = tempDir("pipi-media-stage");
   await fs.mkdir(tmpDir, { recursive: true });
   const shotLight = `${tmpDir}/preview-light.png`;
   const shotDark = `${tmpDir}/preview-dark.png`;
@@ -547,12 +550,12 @@ test("full-stage image lightbox fills the window and switches across stream phot
     await fs.unlink(shotLight).catch(() => undefined);
     await fs.unlink(shotDark).catch(() => undefined);
     await fs.unlink(shotDetail).catch(() => undefined);
-    await fs.rmdir(tmpDir).catch(() => undefined);
+    await removeTree(tmpDir);
   }
 }, 120000);
 
 test("a file card opens in the person's editor: the left half opens, the menu picks another for every card", async () => {
-  const tmpDir = `/tmp/pipi-media-editor-${Date.now()}`;
+  const tmpDir = tempDir("pipi-media-editor");
   await fs.mkdir(tmpDir, { recursive: true });
   const notePath = `${tmpDir}/launch-notes.md`;
   const planPath = `${tmpDir}/rollout-plan.md`;
@@ -681,6 +684,6 @@ test("a file card opens in the person's editor: the left half opens, the menu pi
     await fs.unlink(notePath).catch(() => undefined);
     await fs.unlink(planPath).catch(() => undefined);
     await fs.unlink(pdfPath).catch(() => undefined);
-    await fs.rmdir(tmpDir).catch(() => undefined);
+    await removeTree(tmpDir);
   }
 }, 120000);

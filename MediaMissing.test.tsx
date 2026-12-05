@@ -4,8 +4,11 @@
 //
 //   nsh test MediaMissing.test.tsx --target macos
 import * as fs from "fs/promises";
-import { expect, open, test } from "nsh/test";
+import { afterAll, expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
+import { removeTempDirs, removeTree, tempDir } from "./tests/temp-tree";
+
+afterAll(removeTempDirs);
 
 const usage = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, total: 2 };
 const tinyPng = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
@@ -137,11 +140,11 @@ function expectMediaGeometry(app: App, expectedFiles: number, expectedImages = 0
 
 async function cleanTmp(tmpDir: string, files: readonly string[] = []) {
   for (const file of files) await fs.unlink(file).catch(() => undefined);
-  await fs.rmdir(tmpDir).catch(() => undefined);
+  await removeTree(tmpDir);
 }
 
 test("one missing present_files image never overlaps the next Personal Agent message", async () => {
-  const tmpDir = `/tmp/pipi-missing-media-one-${Date.now()}`;
+  const tmpDir = tempDir("pipi-missing-media-one");
   await fs.mkdir(tmpDir, { recursive: true });
   const missing = `${tmpDir}/missing-1.png`;
 
@@ -157,7 +160,7 @@ test("one missing present_files image never overlaps the next Personal Agent mes
 }, 120000);
 
 test("five missing present_files images never overlap the next Personal Agent message", async () => {
-  const tmpDir = `/tmp/pipi-missing-media-five-${Date.now()}`;
+  const tmpDir = tempDir("pipi-missing-media-five");
   await fs.mkdir(tmpDir, { recursive: true });
   const missing = Array.from({ length: 5 }, (_, index) => `${tmpDir}/missing-${index + 1}.png`);
 
@@ -175,7 +178,7 @@ test("five missing present_files images never overlap the next Personal Agent me
 }, 120000);
 
 test("missing present_files video and audio never overlap the next Personal Agent message", async () => {
-  const tmpDir = `/tmp/pipi-missing-media-av-${Date.now()}`;
+  const tmpDir = tempDir("pipi-missing-media-av");
   await fs.mkdir(tmpDir, { recursive: true });
   const entries = [
     { path: `${tmpDir}/missing-video.mp4`, kind: "video" },
@@ -194,7 +197,7 @@ test("missing present_files video and audio never overlap the next Personal Agen
 }, 120000);
 
 test("mixed present_files keeps real image tiles and missing image cards apart", async () => {
-  const tmpDir = `/tmp/pipi-missing-media-mixed-${Date.now()}`;
+  const tmpDir = tempDir("pipi-missing-media-mixed");
   await fs.mkdir(tmpDir, { recursive: true });
   const real = [`${tmpDir}/real-1.png`, `${tmpDir}/real-2.png`];
   for (const file of real) await fs.writeFile(file, tinyPng);

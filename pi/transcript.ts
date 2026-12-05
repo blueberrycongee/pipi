@@ -317,6 +317,74 @@ const signature = (row: Row): string => {
   }
 };
 
+/**
+ * `signature` minus the canonical JSON of a row's payload: equal for any two rows
+ * whose signatures could be equal (never a false negative), and free of the
+ * expensive `canonicalJson` walk. It answers one question in `adopt` — could a
+ * shared prefix row's signature collide with a diverged suffix row's — which is
+ * all that decides whether the two halves pair exactly as one array would.
+ */
+const signatureKey = (row: Row): string => {
+  switch (row.kind) {
+    case "media":
+      return `media\n${row.title ?? ""}`;
+    case "persona-card":
+      return `persona-card\n${row.card.eventId}\n${row.card.sessionId}`;
+    case "automation-receipt":
+      return `automation-receipt\n${row.receipt.eventId}`;
+    case "tool":
+      return `tool\n${row.callId ?? row.id}\n${row.name}`;
+    case "delivery":
+      return `delivery\n${row.from}\n${row.text}`;
+    case "event":
+      return `event\n${row.eventId}\n${row.text}`;
+    // Every other kind's signature is already plain text: the key is the signature.
+    case "user":
+    case "text":
+    case "thinking":
+    case "bash":
+    case "notice":
+    case "summary":
+      return signature(row);
+  }
+};
+
+/** Whether `adopt` may pair these two rows positionally off their shared prefix:
+ * the same picture, and the same signature (a tool row's wire id is part of it —
+ * `callId ?? id`, exactly as `signature` and `matchGap` key it, so a row an
+ * engine sent without a wire id never pairs off its position alone). */
+const samePrefixRow = (old: Row, row: Row): boolean =>
+  sameVisualRow(old, row) && (row.kind !== "tool" || ((old as ToolRow).callId ?? old.id) === (row.callId ?? row.id));
+
+/** The length of the leading run of rows both loads show identically. */
+const sharedVisualPrefix = (before: readonly Row[], fresh: readonly Row[]): number => {
+  const limit = Math.min(before.length, fresh.length);
+  let prefix = 0;
+  while (prefix < limit && samePrefixRow(before[prefix], fresh[prefix])) prefix++;
+  return prefix;
+};
+
+/**
+ * Whether a signature can appear both in a load's shared prefix and in its diverged
+ * suffix. Such a signature is unique in the suffix alone but not in the whole array,
+ * so it must not become an anchor there; the caller then matches the entire array.
+ */
+const prefixSignaturesCross = (before: readonly Row[], beforePrefix: number, fresh: readonly Row[], freshPrefix: number): boolean => {
+  if (freshPrefix >= fresh.length || beforePrefix === 0) return false;
+  const suffix = new Set<string>();
+  const kinds = new Set<Row["kind"]>();
+  for (let i = freshPrefix; i < fresh.length; i++) {
+    suffix.add(signatureKey(fresh[i]));
+    kinds.add(fresh[i].kind);
+  }
+  for (let i = 0; i < beforePrefix; i++) {
+    const old = before[i];
+    // A kind the tail does not carry cannot share a signature with it: skip its key.
+    if (kinds.has(old.kind) && suffix.has(signatureKey(old))) return true;
+  }
+  return false;
+};
+
 const isProcessBlock = (block: AssistantMessage["content"][number]): boolean =>
   block.type === "toolCall" || block.type === "thinking";
 
@@ -1365,7 +1433,11 @@ export class Transcript {
     return addition.length;
   }
 
-  adopt(before: readonly Row[]) {
+  /**
+   * @param options.full · matches the whole array even where both loads share a
+   * prefix; the reference `adopt` the shortcut must agree with (tests, benchmarks).
+   */
+  adopt(before: readonly Row[], options?: { full?: boolean }) {
     if (!before.length || !this.#rows.length) return;
     this.#expandBurstRows(before);
 
@@ -1418,8 +1490,24 @@ export class Transcript {
       }
     }
 
-    const beforeSigs = before.map(signature);
-    const freshSigs = this.#rows.map(signature);
+    // A warm switch usually reloads a conversation that differs only at its tail:
+    // the leading rows both loads already show identically pair with themselves, so
+    // only the diverged window pays for `signature()` / `canonicalJson()` and the LIS
+    // below. Signatures that crossed that boundary would be unique in the window
+    // alone (but not in the whole array), so only pairs the whole-array matcher
+    // would pair the same way take the shortcut.
+    let prefix = 0;
+    if (!options?.full) {
+      const shared = sharedVisualPrefix(before, this.#rows);
+      if (shared > 0 && !prefixSignaturesCross(before, shared, this.#rows, shared)) prefix = shared;
+    }
+    const beforeSigs = new Array<string>(before.length - prefix);
+    const freshSigs = new Array<string>(this.#rows.length - prefix);
+    for (let i = prefix; i < before.length; i++) beforeSigs[i - prefix] = signature(before[i]);
+    for (let i = prefix; i < this.#rows.length; i++) freshSigs[i - prefix] = signature(this.#rows[i]);
+
+    const pairedBefore: (number | undefined)[] = new Array(this.#rows.length);
+    for (let j = 0; j < prefix; j++) pairedBefore[j] = j;
 
     // Unique-signature anchors + LIS keep global turn alignment even when one load
     // has an extra/missing row or reused short prompts ("continue", "ok") earlier on.
@@ -1464,13 +1552,12 @@ export class Transcript {
       anchors.reverse();
     }
 
-    const pairedBefore: (number | undefined)[] = new Array(this.#rows.length);
     const matchGap = (bStart: number, bEnd: number, fStart: number, fEnd: number) => {
       if (bStart >= bEnd || fStart >= fEnd) return;
       const waiting = new Map<string, number[]>();
       const streaming: number[] = [];
       for (let at = bStart; at < bEnd; at++) {
-        const key = beforeSigs[at];
+        const key = beforeSigs[at - prefix];
         const list = waiting.get(key);
         if (list) list.push(at);
         else waiting.set(key, [at]);
@@ -1480,7 +1567,7 @@ export class Transcript {
       let from = bStart;
       for (let j = fStart; j < fEnd; j++) {
         const row = this.#rows[j];
-        const list = waiting.get(freshSigs[j]);
+        const list = waiting.get(freshSigs[j - prefix]);
         while (list?.length && list[0] < from) list.shift();
         let at = list?.shift();
         if (at === undefined && (row.kind === "text" || row.kind === "thinking")) {
@@ -1509,13 +1596,13 @@ export class Transcript {
       }
     };
 
-    let prevB = 0;
-    let prevF = 0;
+    let prevB = prefix;
+    let prevF = prefix;
     for (const anchor of anchors) {
-      matchGap(prevB, anchor.b, prevF, anchor.f);
-      pairedBefore[anchor.f] = anchor.b;
-      prevB = anchor.b + 1;
-      prevF = anchor.f + 1;
+      matchGap(prevB, anchor.b + prefix, prevF, anchor.f + prefix);
+      pairedBefore[anchor.f + prefix] = anchor.b + prefix;
+      prevB = anchor.b + prefix + 1;
+      prevF = anchor.f + prefix + 1;
     }
     matchGap(prevB, before.length, prevF, this.#rows.length);
 

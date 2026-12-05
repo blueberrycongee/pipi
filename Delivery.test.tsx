@@ -1,5 +1,8 @@
 import * as fs from "fs/promises";
-import { expect, open, test } from "nsh/test";
+import { afterAll, expect, open, test } from "nsh/test";
+import { removeTempDirs, removeTree, tempDir } from "./tests/temp-tree";
+
+afterAll(removeTempDirs);
 
 // Adjacent child-session deliveries: one quiet aggregate divider, expansion,
 // session navigation, adjacency rules, and localized copy.
@@ -271,7 +274,7 @@ async function expectCleanAttachmentDelivery(app: Awaited<ReturnType<typeof laun
 }
 
 test("a session_send delivery with two images and an mp4 is clean and identical live and reloaded", async () => {
-  const tmp = `/tmp/pipi-delivery-ui-${Date.now()}`;
+  const tmp = tempDir("pipi-delivery-ui");
   await fs.mkdir(tmp, { recursive: true });
   const imageA = `${tmp}/cover-a.png`;
   const imageB = `${tmp}/cover-b.png`;
@@ -323,6 +326,6 @@ test("a session_send delivery with two images and an mp4 is clean and identical 
     await fs.unlink(imageA).catch(() => undefined);
     await fs.unlink(imageB).catch(() => undefined);
     await fs.unlink(video).catch(() => undefined);
-    await fs.rmdir(tmp).catch(() => undefined);
+    await removeTree(tmp);
   }
 }, 60000);

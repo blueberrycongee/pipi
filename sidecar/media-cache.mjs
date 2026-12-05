@@ -17,6 +17,113 @@ export function mediaCacheDirFor(home) {
   return path.join(home, "media-cache");
 }
 
+/**
+ * A bounded LRU of the facts an attachment page needs about one local file:
+ * whether it is there, how big it is, and its sha256. The stat is always fresh
+ * (an edited file must never be mistaken for the old one); the read-and-hash it
+ * saves is the expensive half — a `session_read` page walks every image of
+ * every message it shows, and paging back re-reads the same unchanged bytes.
+ *
+ * One entry per path, validated against the whole identity of the file it
+ * describes — `size`, `mtimeMs`, `ctimeMs` and `ino` — so a write invalidates it
+ * by construction rather than by a timer, a file overwritten in place within a
+ * coarse mtime tick is re-hashed, a symlink retargeted onto a same-size,
+ * same-mtime file is caught by its different inode, and an edited file never
+ * leaves its obsolete entry behind as a second slot.
+ *
+ * `lookup(file, { hash })` answers `{ exists, isFile, size, mtimeMs, sha256 }`;
+ * `sha256` is present only when it was asked for and the file could be read.
+ * Concurrent lookups of one uncached file share a single read, and a failed read
+ * is remembered only for `hashRetryMs`: a locked file is not hammered within one
+ * page, and is hashed again once the lock clears.
+ * `stats` counts hits/misses/evictions so a test can prove a second page of the
+ * same files is served from memory instead of the disk. `statFile`/`hashFile`/
+ * `now` are injectable so a caller can count the disk work the cache removes.
+ */
+export function createFileFactsCache({ max = 256, hashFile, statFile, now = Date.now, hashRetryMs = 2_000 } = {}) {
+  const limit = Math.max(1, Number(max) || 256);
+  const retryMs = Math.max(0, Number(hashRetryMs) || 0);
+  const entries = new Map();
+  const statOf = statFile ?? ((file) => fsp.stat(file));
+  const hashOf = hashFile ?? (async (file) => crypto.createHash("sha256").update(await fsp.readFile(file)).digest("hex"));
+  const counters = { hits: 0, misses: 0, evictions: 0 };
+
+  /** Whether a cached entry still describes the file the stat just saw. */
+  const sameFile = (facts, stat) =>
+    facts.size === stat.size && facts.mtimeMs === stat.mtimeMs && facts.ctimeMs === stat.ctimeMs && facts.ino === stat.ino;
+
+  /** The file's sha256, one read per path per version, shared by every concurrent asker. */
+  function digestOf(file, facts) {
+    if (typeof facts.sha256 === "string") return Promise.resolve(facts.sha256);
+    if (facts.pending) return facts.pending;
+    // A failed read stays "no hash" for a short window only: the same locked
+    // file is not re-read for every message of one page, and a lock that clears
+    // is retried by the next page instead of being remembered forever.
+    if (facts.failedAt !== undefined && now() - facts.failedAt < retryMs) return Promise.resolve(undefined);
+    facts.pending = hashOf(file).then(
+      (sha256) => {
+        facts.sha256 = typeof sha256 === "string" ? sha256 : null;
+        facts.failedAt = undefined;
+        return typeof sha256 === "string" ? sha256 : undefined;
+      },
+      () => {
+        facts.sha256 = undefined;
+        facts.failedAt = now();
+        return undefined;
+      },
+    );
+    facts.pending = facts.pending.finally(() => {
+      facts.pending = undefined;
+    });
+    return facts.pending;
+  }
+
+  async function lookup(file, { hash = false } = {}) {
+    let stat;
+    try {
+      stat = await statOf(file);
+    } catch {}
+    if (!stat?.isFile()) {
+      // A path that stopped being a file keeps no facts: nothing is waiting for them.
+      const known = entries.get(file);
+      if (known && !known.pending) entries.delete(file);
+      return { exists: false, isFile: false };
+    }
+    let facts = entries.get(file);
+    if (facts && sameFile(facts, stat)) {
+      counters.hits++;
+      // Re-insert so the Map's own order is the LRU order.
+      entries.delete(file);
+      entries.set(file, facts);
+    } else {
+      counters.misses++;
+      facts = { size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, ino: stat.ino, sha256: undefined, failedAt: undefined, pending: undefined };
+      entries.delete(file);
+      entries.set(file, facts);
+      while (entries.size > limit) {
+        const oldest = entries.keys().next().value;
+        entries.delete(oldest);
+        counters.evictions++;
+      }
+    }
+    const sha256 = hash ? await digestOf(file, facts) : undefined;
+    return { exists: true, isFile: true, size: facts.size, mtimeMs: facts.mtimeMs, ...(typeof sha256 === "string" ? { sha256 } : {}) };
+  }
+
+  return {
+    lookup,
+    stats() {
+      return { ...counters, size: entries.size, max: limit };
+    },
+    clear() {
+      entries.clear();
+      counters.hits = 0;
+      counters.misses = 0;
+      counters.evictions = 0;
+    },
+  };
+}
+
 /** The file extension a cached copy of `mimeType` wears. */
 export function mediaExtensionForMime(mimeType) {
   const mime = String(mimeType || "").toLowerCase();

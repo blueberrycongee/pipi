@@ -17,10 +17,17 @@
 // directory) and replayed on load, so a dirty list costs one small write
 // instead of rewriting the whole snapshot.  Both files are a cache: a torn
 // delta is dropped and the transcript remains the source of truth.
+//
+// Scans are the expensive half: a directory listing stats every file (bounded
+// concurrency, never one slow await at a time) and a cold burst of 16+ files
+// hands chunks to a small `worker_threads` pool.  The worker entry is this very
+// module (`new URL(import.meta.url)` below), so a worker runs the identical
+// pure scan functions — no second runtime file to register or fingerprint.
 import crypto from "node:crypto";
-import fs from "node:fs";
 import fsp from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
+import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
 import { agentDirPath } from "./env-paths.mjs";
 import { editSnapshot, readEdits } from "./message-edits.mjs";
 
@@ -37,6 +44,20 @@ const DELTA_COMPACT_LINES = 512;
 const DELTA_COMPACT_BYTES = 256 * 1024;
 const DELTA_COMPACT_AGE_MS = 10 * 60_000;
 const DELTA_LOCK_STALE_MS = 30_000;
+// Bounded concurrency: stats are I/O-bound (a wide window), cold scans are CPU
+// plus a read each (a narrow one), and the compaction prune mirrors the stats.
+const STAT_CONCURRENCY = 32;
+const SCAN_CONCURRENCY = 8;
+const PRUNE_CONCURRENCY = 32;
+// A cold scan is handed to workers only when the burst is big enough that
+// start-up is noise: 16 files and a megabyte of unindexed transcript.  A warm
+// listing and a handful of new sessions stay in-process (the worker pool's
+// first burst pays ~20 ms of isolate start-up; a running daemon reuses it).
+const SCAN_WORKER_MIN_FILES = 16;
+const SCAN_WORKER_MIN_BYTES = 1024 * 1024;
+const SCAN_WORKER_CHUNK = 32;
+const SCAN_WORKER_IDLE_MS = 8_000;
+const SCAN_WORKER_JOB_TIMEOUT_MS = 60_000;
 const MESSAGE_PREFIX = Buffer.from('{"type":"message"');
 const TYPE_MARKER = Buffer.from('"type"');
 const SESSION_INFO_MARKER = Buffer.from('"session_info"');
@@ -861,6 +882,324 @@ export async function scanSessionListFile(full, stat) {
   return entry;
 }
 
+// ── Bounded scan pipeline, worker pool included ─────────────────────────────
+
+/** Runs `fn` over `items` with at most `limit` in flight; output keeps input order. */
+export async function mapLimit(items, limit, fn) {
+  const list = items ?? [];
+  const out = new Array(list.length);
+  if (!list.length) return out;
+  const width = Math.max(1, Math.min(Math.floor(Number(limit) || 1), list.length));
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: width }, async () => {
+      while (true) {
+        const at = next++;
+        if (at >= list.length) return;
+        out[at] = await fn(list[at], at);
+      }
+    }),
+  );
+  return out;
+}
+
+/** The few stat facts a scan reads. Plain data, so a worker can take it as-is. */
+function scanStat(stat) {
+  return { size: stat.size, mtimeMs: stat.mtimeMs, birthtimeMs: stat.birthtimeMs, dev: stat.dev, ino: stat.ino };
+}
+
+/** One scan plan: the append fast path when a cached entry still fits, else a full/light read. */
+async function scanPlannedFile(plan) {
+  let entry;
+  if (plan.append) entry = await scanAppendedSessionFile(plan.file, plan.stat, plan.prior);
+  if (!entry) entry = plan.mode === "light" ? await scanSessionListFile(plan.file, plan.stat) : await scanSessionFile(plan.file, plan.stat);
+  return entry;
+}
+
+let scanPool;
+let scanPoolDisabled = false;
+const scanWorkerStats = { created: 0, jobs: 0, chunks: 0, fallbacks: 0 };
+
+/** What the pool has actually done in this process — the tests assert on it. */
+export function scanWorkerDiagnostics() {
+  return {
+    ...scanWorkerStats,
+    alive: scanPool ? scanPool.workers.filter((slot) => slot.alive).length : 0,
+    pending: scanPool ? scanPool.queue.length : 0,
+  };
+}
+
+/** `min(4, max(2, availableParallelism() - 1))`: leave the main thread a core. */
+function scanWorkerSize() {
+  let cpus = 4;
+  try {
+    cpus = typeof os.availableParallelism === "function" ? os.availableParallelism() : os.cpus().length;
+  } catch {}
+  return Math.min(4, Math.max(2, (Number(cpus) || 4) - 1));
+}
+
+/**
+ * The lazily built pool. Workers are `unref()`ed while idle, so a CLI or a
+ * `node --test` process never waits on them, and an idle timer terminates them
+ * instead of leaking a V8 isolate for a one-shot scan.
+ */
+function ensureScanPool() {
+  if (scanPool) return scanPool;
+  if (scanPoolDisabled || process.env.PIPI_SESSION_INDEX_WORKERS === "0") return undefined;
+  const pool = { workers: [], queue: [], dead: false, idleTimer: undefined };
+  const fault = process.env.PIPI_SESSION_INDEX_WORKER_FAULT === "1";
+  try {
+    for (let at = 0; at < scanWorkerSize(); at++) {
+      const worker = new Worker(new URL(import.meta.url), { workerData: { pipiSessionScanWorker: true, fault } });
+      const slot = { worker, alive: true, busy: false, job: undefined, chunk: undefined, id: 0, watchdog: undefined };
+      worker.on("message", (message) => onScanWorkerMessage(pool, slot, message));
+      worker.on("error", () => failScanPool(pool));
+      worker.on("exit", () => {
+        if (!pool.dead) failScanPool(pool);
+      });
+      worker.unref();
+      pool.workers.push(slot);
+      scanWorkerStats.created++;
+    }
+  } catch {
+    for (const slot of pool.workers) slot.worker.terminate().catch(() => undefined);
+    scanPoolDisabled = true;
+    return undefined;
+  }
+  scanPool = pool;
+  return pool;
+}
+
+function scanWorkerIdleMs() {
+  const raw = Number(process.env.PIPI_SESSION_INDEX_WORKER_IDLE_MS);
+  return Number.isFinite(raw) && raw > 0 ? raw : SCAN_WORKER_IDLE_MS;
+}
+
+function clearScanPoolIdle(pool) {
+  if (pool.idleTimer) {
+    clearTimeout(pool.idleTimer);
+    pool.idleTimer = undefined;
+  }
+}
+
+function armScanPoolIdle(pool) {
+  if (pool.dead) return;
+  clearScanPoolIdle(pool);
+  if (pool.queue.length || pool.workers.some((slot) => slot.busy)) return;
+  pool.idleTimer = setTimeout(() => {
+    pool.idleTimer = undefined;
+    if (pool.dead || pool.queue.length || pool.workers.some((slot) => slot.busy)) return;
+    if (scanPool === pool) void closeScanWorkerPool();
+  }, scanWorkerIdleMs());
+  pool.idleTimer.unref?.();
+}
+
+function settleScanSlot(pool, slot) {
+  if (slot.watchdog) {
+    clearTimeout(slot.watchdog);
+    slot.watchdog = undefined;
+  }
+  slot.busy = false;
+  slot.job = undefined;
+  slot.chunk = undefined;
+  if (slot.alive) slot.worker.unref();
+}
+
+function onScanWorkerMessage(pool, slot, message) {
+  if (!slot.busy || !message || message.id !== slot.id) return;
+  const { job, chunk } = slot;
+  settleScanSlot(pool, slot);
+  const results = Array.isArray(message.results) ? message.results : [];
+  for (let at = 0; at < chunk.items.length; at++) job.results[chunk.offset + at] = results[at] ?? undefined;
+  job.done++;
+  if (job.done >= job.chunks.length) {
+    const queued = pool.queue.indexOf(job);
+    if (queued >= 0) pool.queue.splice(queued, 1);
+    job.resolve(job.results);
+  }
+  pumpScanPool(pool);
+  armScanPoolIdle(pool);
+}
+
+function pumpScanPool(pool) {
+  if (pool.dead) return;
+  if (pool.queue.length) clearScanPoolIdle(pool);
+  while (true) {
+    const slot = pool.workers.find((item) => item.alive && !item.busy);
+    if (!slot) return;
+    // Skip queued jobs whose chunks are all already in flight so a concurrent
+    // caller can claim idle workers instead of stalling behind queue[0].
+    const job = pool.queue.find((item) => item.nextChunk < item.chunks.length);
+    if (!job) return;
+    const chunk = job.chunks[job.nextChunk++];
+    slot.busy = true;
+    slot.job = job;
+    slot.chunk = chunk;
+    const id = ++slot.id;
+    // A ref'd watchdog and a ref'd worker: while a chunk is in flight the
+    // process stays alive to receive it, and a wedged worker falls back instead
+    // of hanging the caller forever.
+    slot.watchdog = setTimeout(() => failScanPool(pool), SCAN_WORKER_JOB_TIMEOUT_MS);
+    try {
+      slot.worker.ref();
+      slot.worker.postMessage({ id, items: chunk.items });
+    } catch {
+      failScanPool(pool);
+      return;
+    }
+  }
+}
+
+/** Resolves every queued job with `undefined` ("fall back") and ends the pool. */
+function failScanPool(pool) {
+  if (pool.dead) return;
+  pool.dead = true;
+  if (scanPool === pool) scanPool = undefined;
+  clearScanPoolIdle(pool);
+  for (const job of pool.queue.splice(0)) job.resolve(undefined);
+  for (const slot of pool.workers) {
+    slot.alive = false;
+    if (slot.watchdog) {
+      clearTimeout(slot.watchdog);
+      slot.watchdog = undefined;
+    }
+    slot.worker.terminate().catch(() => undefined);
+  }
+}
+
+/** The scan plan as a worker sees it: plain stat data, no `fs.Stats` prototype. */
+function workerPlan(plan) {
+  return { file: plan.file, stat: scanStat(plan.stat), prior: plan.prior, append: plan.append, mode: plan.mode };
+}
+
+function runScanJobs(pool, plans) {
+  clearScanPoolIdle(pool);
+  const chunks = [];
+  for (let offset = 0; offset < plans.length; offset += SCAN_WORKER_CHUNK) {
+    chunks.push({ offset, items: plans.slice(offset, offset + SCAN_WORKER_CHUNK).map(workerPlan) });
+  }
+  const results = new Array(plans.length);
+  let resolve;
+  const promise = new Promise((done) => (resolve = done));
+  pool.queue.push({ chunks, nextChunk: 0, done: 0, results, resolve });
+  scanWorkerStats.jobs++;
+  scanWorkerStats.chunks += chunks.length;
+  pumpScanPool(pool);
+  return promise;
+}
+
+async function scanWithWorkers(plans) {
+  const pool = ensureScanPool();
+  if (!pool) return undefined;
+  const scanned = await runScanJobs(pool, plans);
+  if (!scanned) {
+    scanWorkerStats.fallbacks++;
+    return undefined;
+  }
+  return scanned;
+}
+
+/**
+ * Stops the pool now.  Short-lived CLI helpers call this before exiting; the
+ * daemon lets the idle timer do it.  In-flight jobs resolve as failures so the
+ * caller falls back to in-process scanning instead of waiting on a dead worker.
+ */
+export async function closeScanWorkerPool() {
+  const pool = scanPool;
+  scanPool = undefined;
+  if (!pool) return;
+  pool.dead = true;
+  if (pool.idleTimer) {
+    clearTimeout(pool.idleTimer);
+    pool.idleTimer = undefined;
+  }
+  for (const job of pool.queue.splice(0)) job.resolve(undefined);
+  await Promise.all(
+    pool.workers.map((slot) => {
+      slot.alive = false;
+      if (slot.watchdog) {
+        clearTimeout(slot.watchdog);
+        slot.watchdog = undefined;
+      }
+      return slot.worker.terminate().catch(() => undefined);
+    }),
+  );
+}
+
+/** Scans the plans: the worker pool for a real cold burst, bounded in-process otherwise. */
+async function scanPlans(plans) {
+  const bytes = plans.reduce((sum, plan) => sum + (Number(plan.stat?.size) || 0), 0);
+  if (plans.length >= SCAN_WORKER_MIN_FILES && bytes >= SCAN_WORKER_MIN_BYTES) {
+    const scanned = await scanWithWorkers(plans);
+    if (scanned) return scanned;
+  }
+  return mapLimit(plans, SCAN_CONCURRENCY, (plan) => scanPlannedFile(plan));
+}
+
+/**
+ * The batch form of `indexEntry`: one bounded stat pass over `files`, then the
+ * cold ones scanned together (workers when the burst is big enough).  Returns
+ * one entry per input path, in input order; cached hits are returned untouched.
+ */
+export async function indexEntries(index, files, options = {}) {
+  const list = files ?? [];
+  if (!index.files) index.files = {};
+  const wantFull = options.light !== true;
+  const unique = [...new Set(list.filter((file) => typeof file === "string" && file))];
+  const stats = await mapLimit(unique, STAT_CONCURRENCY, (file) => fsp.stat(file).catch(() => undefined));
+  const found = new Map();
+  const plans = [];
+  for (let at = 0; at < unique.length; at++) {
+    const file = unique[at];
+    const stat = stats[at];
+    if (!stat || !stat.isFile()) {
+      found.set(file, undefined);
+      continue;
+    }
+    const hit = index.files[file];
+    const current = hit && hit.size === stat.size && hit.mtimeMs === stat.mtimeMs;
+    const hitFull = hit && (hit.scan ?? "full") === "full";
+    if (current && (hitFull || !wantFull)) {
+      found.set(file, hit);
+      continue;
+    }
+    const appendable = hit && (hitFull || !wantFull) && stat.size > hit.scannedSize && stat.mtimeMs !== hit.mtimeMs;
+    plans.push({ file, stat, prior: appendable ? hit : undefined, append: Boolean(appendable), mode: wantFull ? "full" : "light" });
+  }
+  if (plans.length) {
+    const scanned = await scanPlans(plans);
+    for (let at = 0; at < plans.length; at++) {
+      const entry = scanned[at];
+      if (!entry) continue;
+      index.files[plans[at].file] = entry;
+      markDirty(index, plans[at].file);
+      found.set(plans[at].file, entry);
+    }
+  }
+  return list.map((file) => found.get(file));
+}
+
+// The worker half of the pool.  `new Worker(new URL(import.meta.url))` re-enters
+// this module with `isMainThread === false`; it registers one message handler
+// and runs the same `scanPlannedFile` the main thread falls back to.
+if (!isMainThread && workerData?.pipiSessionScanWorker === true) {
+  if (workerData.fault === true) throw new Error("pipi session scan worker fault injected");
+  parentPort.on("message", async (message) => {
+    if (!message || typeof message.id !== "number" || !Array.isArray(message.items)) return;
+    // The same bounded concurrency the main thread uses: a chunk is 32 files
+    // and a scan awaits its read, so a strictly serial worker would leave the
+    // disk idle where the in-process path overlaps eight reads.
+    const results = await mapLimit(message.items, SCAN_CONCURRENCY, async (item) => {
+      try {
+        return (await scanPlannedFile(item)) ?? null;
+      } catch {
+        return null;
+      }
+    });
+    parentPort.postMessage({ id: message.id, results });
+  });
+}
+
 // ── Persistence: snapshot + append-only delta journal ───────────────────────
 
 const compareEntries = (a, b) => {
@@ -973,9 +1312,12 @@ async function compactIndex(index) {
       const cur = merged[file];
       if (!cur || compareEntries(entry, cur) >= 0) merged[file] = entry;
     }
-    for (const file of Object.keys(merged)) {
-      if (!fs.existsSync(file)) delete merged[file];
-    }
+    // The prune is one stat per entry — a couple thousand on a real index — so
+    // it runs with bounded concurrency instead of blocking the event loop one
+    // await at a time.  Permissions and the atomic rename below are unchanged.
+    const paths = Object.keys(merged);
+    const alive = await mapLimit(paths, PRUNE_CONCURRENCY, (file) => fsp.stat(file).then(() => true, () => false));
+    for (let at = 0; at < paths.length; at++) if (!alive[at]) delete merged[paths[at]];
     const tmp = `${target}.tmp.${process.pid}`;
     await fsp.writeFile(tmp, JSON.stringify({ version: INDEX_VERSION, savedAt: Date.now(), files: merged }), { mode: 0o600 });
     await fsp.rename(tmp, target);

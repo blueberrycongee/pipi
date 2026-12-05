@@ -1,4 +1,7 @@
-import { expect, open, test } from "nsh/test";
+import { afterAll, expect, open, test } from "nsh/test";
+import { removeTempDirs, tempDir } from "./tests/temp-tree";
+
+afterAll(removeTempDirs);
 
 // Personal Agent quote-reply, tapback and sticker interactions.
 //
@@ -333,10 +336,11 @@ test("a quote reply in a reloaded persona history is restored without exposing t
 });
 
 test("tapbacks toggle locally and Pip, emoji, and custom image stickers attach and remove without sending anything", async () => {
-  const stickerFile = "/tmp/pipi-sticker-source.png";
+  const dataDir = tempDir("pipi-reply-test-data");
+  const stickerFile = `${dataDir}/sticker-source.png`;
   const app = await launch({
     "harness.pickedImage": stickerFile,
-    "harness.dataDir": "/tmp/pipi-reply-test-data",
+    "harness.dataDir": dataDir,
     "harness.files": JSON.stringify({ [stickerFile]: "fake png bytes for copy" }),
   });
   await openPipWithReply(app);

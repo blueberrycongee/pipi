@@ -22,7 +22,7 @@
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { agentDirPath } from "./env-paths.mjs";
-import { indexEntry, loadIndex, saveIndex } from "./session-index.mjs";
+import { closeScanWorkerPool, indexEntries, loadIndex, mapLimit, saveIndex } from "./session-index.mjs";
 
 const ZERO = () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 });
 
@@ -79,7 +79,12 @@ function applyContribution(c, into) {
   return true;
 }
 
-async function* sessionFiles() {
+// The directory walk is one readdir per working-directory folder; those run in
+// parallel (bounded), while the resulting file list keeps the exact order the
+// serial walk produced so the fold below stays byte-identical.
+const LIST_CONCURRENCY = 24;
+
+async function collectSessionFiles() {
   // Both bases hold one directory per working directory; when
   // `PI_CODING_AGENT_SESSION_DIR` is set the two bases are the same directory,
   // so the seen-set also dedupes that case. Any `*.jsonl` file can be either a
@@ -89,6 +94,7 @@ async function* sessionFiles() {
     process.env.PI_CODING_AGENT_SESSION_DIR || path.join(agentDirPath(), "sessions"),
     process.env.PI_CODING_AGENT_SESSION_DIR || path.join(agentDirPath(), "pipi-external-sessions"),
   ];
+  const files = [];
   for (const base of bases) {
     let entries;
     try {
@@ -96,25 +102,35 @@ async function* sessionFiles() {
     } catch {
       continue;
     }
+    // The serial walk yielded a direct file or a folder's listing wherever the
+    // base directory named it; keep that exact order while reading the folders
+    // in parallel.
+    const ordered = [];
+    const dirs = [];
     for (const entry of entries) {
       const full = path.join(base, entry.name);
       if (entry.isFile() && entry.name.endsWith(".jsonl")) {
-        if (!seen.has(full)) yield (seen.add(full), full);
+        ordered.push({ file: full });
         continue;
       }
       if (!entry.isDirectory()) continue;
-      let files;
-      try {
-        files = await fsp.readdir(full);
-      } catch {
+      ordered.push({ dir: full });
+      dirs.push(full);
+    }
+    const listings = await mapLimit(dirs, LIST_CONCURRENCY, (dir) => fsp.readdir(dir).then((list) => ({ dir, list }), () => ({ dir, list: [] })));
+    const byDir = new Map(listings.map((entry) => [entry.dir, entry.list]));
+    for (const item of ordered) {
+      if (item.file !== undefined) {
+        if (!seen.has(item.file)) files.push((seen.add(item.file), item.file));
         continue;
       }
-      for (const file of files) {
-        const candidate = path.join(full, file);
-        if (file.endsWith(".jsonl") && !seen.has(candidate)) yield (seen.add(candidate), candidate);
+      for (const file of byDir.get(item.dir) ?? []) {
+        const candidate = path.join(item.dir, file);
+        if (file.endsWith(".jsonl") && !seen.has(candidate)) files.push((seen.add(candidate), candidate));
       }
     }
   }
+  return files;
 }
 
 const index = await loadIndex();
@@ -126,11 +142,16 @@ const into = {
 };
 
 let sessions = 0;
-for await (const file of sessionFiles()) {
-  const entry = await indexEntry(index, file);
-  if (entry && entry.kind !== "other" && applyContribution(entry, into)) sessions++;
+try {
+  const files = await collectSessionFiles();
+  const entries = await indexEntries(index, files);
+  for (const entry of entries) {
+    if (entry && entry.kind !== "other" && applyContribution(entry, into)) sessions++;
+  }
+  await saveIndex(index);
+} finally {
+  await closeScanWorkerPool();
 }
-await saveIndex(index);
 
 const sortByCost = (a, b) => b.cost - a.cost || b.tokens.total - a.tokens.total;
 process.stdout.write(

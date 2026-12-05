@@ -139,7 +139,13 @@ interface AssistantState {
   client: PiClient | undefined;
   connectingPromise: Promise<PiClient | undefined> | undefined;
   flushFrame: number | undefined;
-  syncTimer: ReturnType<typeof setInterval> | undefined;
+  syncTimer: ReturnType<typeof setTimeout> | undefined;
+  /** The wait to the next look at the file, in ms; `0` looks on the next tick. */
+  syncWaitMs: number;
+  /** A look is in flight; it arms the next one when it lands. */
+  syncBusy: boolean;
+  /** Monotonic generation bumped on `stopDocSyncLoop` so an in-flight `syncDoc` cannot clobber a newer run's cadence. */
+  syncGen: number;
   cheerTimer: ReturnType<typeof setTimeout> | undefined;
   errorTimer: ReturnType<typeof setTimeout> | undefined;
   turnStartUpdateSeq: number;
@@ -186,10 +192,7 @@ function stopTimers(s: AssistantState) {
     cancelAnimationFrame(s.flushFrame);
     s.flushFrame = undefined;
   }
-  if (s.syncTimer !== undefined) {
-    clearInterval(s.syncTimer);
-    s.syncTimer = undefined;
-  }
+  stopDocSyncLoop(s);
   if (s.cheerTimer !== undefined) {
     clearTimeout(s.cheerTimer);
     s.cheerTimer = undefined;
@@ -229,24 +232,94 @@ function detachClient(s: AssistantState) {
   if (c) c.close(0);
 }
 
+/** How soon the file is looked at again after a look that took a write in: one
+ * tool call writes, the next reads it back, and a burst of edits stays fast. */
+const DOC_SYNC_FAST_MS = 400;
+/** How long a look that found nothing waits before the next one, and the ceiling
+ * that wait backs off to while an agent thinks and writes nothing. */
+const DOC_SYNC_IDLE_MS = 1600;
+const DOC_SYNC_IDLE_MAX_MS = 6000;
+
+/** Test-only instrumentation: how many times a running assistant read its file,
+ * and how many looks are armed, so a test can prove the watch stops when the
+ * document is off screen or the window is in the background.
+ *
+ * It cannot be a file watch: `nsh` exposes `fs/promises` only (`readFile`,
+ * `stat`, `readdir`, …) with no `fs.watch` / `FileSystem.watch`, so the run's
+ * own events (`tool_execution_end`, `turn_end`, `agent_settled`, each of which
+ * syncs immediately) are the fast path, and the timer is the safety net behind
+ * them — slow enough that a quiet run costs a handful of `stat`s a minute. */
+export const docSyncProbe = { starts: 0, looks: 0, active: 0 };
+
+/** Looks at the file once now, then arms the next look on the cadence the
+ * agent's own writes set — never a fixed 450ms drumbeat for a whole run. */
+function runDocSync(s: AssistantState) {
+  s.syncTimer = undefined;
+  if (s.disposed) return;
+  if (!appForeground() || !untracked(s.running) || !isDocFront(s.path)) {
+    stopDocSyncLoop(s);
+    return;
+  }
+  docSyncProbe.looks++;
+  const syncGen = s.syncGen;
+  s.syncBusy = true;
+  const before = untracked(() => docAt(s.path)?.updateSeq() ?? 0);
+  void syncDoc(s.path)
+    .catch(() => undefined)
+    .then(() => {
+      if (s.disposed || s.syncGen !== syncGen) return;
+      s.syncBusy = false;
+      if (!appForeground() || !untracked(s.running) || !isDocFront(s.path)) {
+        stopDocSyncLoop(s);
+        return;
+      }
+      const landed = untracked(() => docAt(s.path)?.updateSeq() ?? 0) !== before;
+      s.syncWaitMs = landed
+        ? DOC_SYNC_FAST_MS
+        : Math.min(Math.round(Math.max(DOC_SYNC_IDLE_MS, s.syncWaitMs * 1.5)), DOC_SYNC_IDLE_MAX_MS);
+      scheduleDocSync(s);
+    });
+}
+
+function scheduleDocSync(s: AssistantState) {
+  if (s.syncTimer !== undefined || s.disposed) return;
+  docSyncProbe.starts++;
+  docSyncProbe.active++;
+  s.syncTimer = setTimeout(() => {
+    docSyncProbe.active = Math.max(0, docSyncProbe.active - 1);
+    runDocSync(s);
+  }, s.syncWaitMs);
+}
+
 function startDocSyncLoop(s: AssistantState) {
-  if (s.syncTimer !== undefined) return;
-  if (!appForeground()) return;
-  s.syncTimer = setInterval(() => {
-    void syncDoc(s.path);
-  }, 450);
+  if (s.disposed || !appForeground() || !isDocFront(s.path)) return;
+  s.syncWaitMs = DOC_SYNC_FAST_MS;
+  scheduleDocSync(s);
 }
 
 function stopDocSyncLoop(s: AssistantState) {
+  s.syncGen++;
+  s.syncBusy = false;
   if (s.syncTimer !== undefined) {
-    clearInterval(s.syncTimer);
+    clearTimeout(s.syncTimer);
     s.syncTimer = undefined;
+    docSyncProbe.active = Math.max(0, docSyncProbe.active - 1);
   }
 }
 
+/** Reads the file now and starts the run's cadence over at its fastest: what a
+ * document coming back on screen, or a window coming back, asks for. */
+function kickDocSync(s: AssistantState) {
+  if (s.disposed || s.syncBusy) return;
+  stopDocSyncLoop(s);
+  if (!appForeground() || !untracked(s.running) || !isDocFront(s.path)) return;
+  s.syncWaitMs = 0;
+  scheduleDocSync(s);
+}
+
 /* The window's rhythm for every open document assistant: streaming frames and the
- * disk-watch interval exist only while someone can see them. Leaving the foreground
- * drops both; coming back restarts each running assistant's loop with one immediate
+ * disk watch exist only while someone can see them. Leaving the foreground drops
+ * both; coming back restarts each running assistant's loop with one immediate
  * read of its file and publishes its transcript in a single flush. */
 let assistantFlushSuspended = false;
 effect(() => {
@@ -258,10 +331,7 @@ effect(() => {
       for (const s of states.values()) {
         if (s.disposed) continue;
         flushNow(s);
-        if (untracked(s.running) && s.syncTimer === undefined) {
-          startDocSyncLoop(s);
-          void syncDoc(s.path);
-        }
+        if (untracked(s.running) && s.syncTimer === undefined) kickDocSync(s);
       }
       return;
     }
@@ -272,6 +342,26 @@ effect(() => {
         s.flushFrame = undefined;
       }
       stopDocSyncLoop(s);
+    }
+  });
+});
+
+/* The disk watch follows the reader as well as the window: a running document's
+ * file is looked at only while that document is the one on screen (or the split
+ * one), so a document behind the chat costs nothing at all. Coming back to it
+ * reads the file at once, before the frame that shows it. */
+effect(() => {
+  const view = currentView();
+  const target = splitTarget();
+  const split = isSplitOpen();
+  untracked(() => {
+    void view;
+    void target;
+    void split;
+    for (const s of states.values()) {
+      if (s.disposed || !untracked(s.running)) continue;
+      if (!isDocFront(s.path)) stopDocSyncLoop(s);
+      else if (s.syncTimer === undefined) kickDocSync(s);
     }
   });
 });
@@ -456,8 +546,12 @@ function handleEvent(s: AssistantState, source: PiClient, event: SessionEvent) {
       flushNow(s);
       return;
     case "message_end":
+      flushNow(s);
+      return;
     case "turn_end":
       flushNow(s);
+      // A turn's last write is on disk by now: pull it in without waiting for the cadence.
+      void syncDoc(s.path);
       return;
     case "agent_settled": {
       stopDocSyncLoop(s);
@@ -649,6 +743,9 @@ export function ensureDocAssistant(path: string): DocAssistant {
     connectingPromise: undefined,
     flushFrame: undefined,
     syncTimer: undefined,
+    syncWaitMs: DOC_SYNC_FAST_MS,
+    syncBusy: false,
+    syncGen: 0,
     cheerTimer: undefined,
     errorTimer: undefined,
     turnStartUpdateSeq: 0,

@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { tempDir } from "../tests/node-temp.mjs";
 import { connectDaemon } from "./daemon-client.mjs";
 import { parseSessionTailSnapshot, tailReadHeadEnd } from "../pi/session-file.ts";
 
@@ -72,7 +72,7 @@ async function readPage(call, file, endOffsetBytes, { maxBytes = 4096, minTurns 
 }
 
 test("paging a long session file backward from its tail loses nothing, repeats nothing, and reaches line 1", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-tail-paging-"));
+  const tmp = tempDir("pipi-tail-paging-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
@@ -137,7 +137,7 @@ test("paging a long session file backward from its tail loses nothing, repeats n
 });
 
 test("a page beginning exactly on a line start keeps that line", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-tail-paging-exact-"));
+  const tmp = tempDir("pipi-tail-paging-exact-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });

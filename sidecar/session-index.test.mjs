@@ -2,13 +2,13 @@
 // shells never become a session's name, however old or clipped the file is.
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { tempDir } from "../tests/node-temp.mjs";
 import { indexPath, indexDeltaPath, indexEntry, loadIndex, saveIndex, scanSessionFile, scanSessionListFile, titleWords } from "./session-index.mjs";
 
 const writePiSession = (firstText) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-session-index-"));
+  const dir = tempDir("pipi-session-index-");
   const file = path.join(dir, "session.jsonl");
   const rows = [
     { type: "session", id: "s_test", timestamp: "2025-01-01T00:00:00.000Z" },
@@ -62,7 +62,7 @@ test("an envelope already clipped before its closing tag still loses the protoco
 });
 
 test("an external header's clipped firstMessage is cleaned before it is clipped again", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-session-index-"));
+  const dir = tempDir("pipi-session-index-");
   const file = path.join(dir, "external.pipi-agent.jsonl");
   const header = {
     type: "pipi_external_session",
@@ -124,7 +124,7 @@ const piFixture = (file) => {
 const fullScan = async (file) => scanSessionFile(file, fs.statSync(file));
 
 test("append-only growth merges into the exact full-scan entry", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-session-index-inc-"));
+  const dir = tempDir("pipi-session-index-inc-");
   const file = path.join(dir, "session.jsonl");
   piFixture(file);
   const index = { files: {}, dirty: false };
@@ -167,7 +167,7 @@ test("append-only growth merges into the exact full-scan entry", async () => {
 });
 
 test("external append growth matches a full scan, including per-model usage", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-session-index-ext-"));
+  const dir = tempDir("pipi-session-index-ext-");
   const file = path.join(dir, "external.pipi-agent.jsonl");
   writeLines(file, [
     { type: "pipi_external_session", version: 2, id: "external", agentId: "fake", created: 1, modified: 1, firstMessage: "external task" },
@@ -195,7 +195,7 @@ test("external append growth matches a full scan, including per-model usage", as
 });
 
 test("truncation falls back to the exact full scan", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-session-index-truncate-"));
+  const dir = tempDir("pipi-session-index-truncate-");
   const file = path.join(dir, "session.jsonl");
   piFixture(file);
   const index = { files: {}, dirty: false };
@@ -208,7 +208,7 @@ test("truncation falls back to the exact full scan", async () => {
 });
 
 test("a rewritten header falls back instead of merging onto another session", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-session-index-rewrite-"));
+  const dir = tempDir("pipi-session-index-rewrite-");
   const file = path.join(dir, "session.jsonl");
   piFixture(file);
   const index = { files: {}, dirty: false };
@@ -226,7 +226,7 @@ test("a rewritten header falls back instead of merging onto another session", as
 });
 
 test("a bad appended JSONL line is safe and external line counts stay exact", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-session-index-badline-"));
+  const dir = tempDir("pipi-session-index-badline-");
   const file = path.join(dir, "external.pipi-agent.jsonl");
   writeLines(file, [
     { type: "pipi_external_session", version: 2, id: "external", agentId: "fake", created: 1, modified: 1, firstMessage: "external task" },
@@ -241,7 +241,7 @@ test("a bad appended JSONL line is safe and external line counts stay exact", as
 });
 
 test("cache entries without scanner metadata fall back to a full scan", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-session-index-legacy-"));
+  const dir = tempDir("pipi-session-index-legacy-");
   const file = path.join(dir, "session.jsonl");
   piFixture(file);
   const index = { files: {}, dirty: false };
@@ -256,7 +256,7 @@ test("cache entries without scanner metadata fall back to a full scan", async ()
 });
 
 test("an unterminated appended line falls back and remains exact", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-session-index-partial-"));
+  const dir = tempDir("pipi-session-index-partial-");
   const file = path.join(dir, "session.jsonl");
   piFixture(file);
   const index = { files: {}, dirty: false };
@@ -268,7 +268,7 @@ test("an unterminated appended line falls back and remains exact", async () => {
 });
 
 test("concurrent incremental index reads are stable", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-session-index-concurrent-"));
+  const dir = tempDir("pipi-session-index-concurrent-");
   const file = path.join(dir, "session.jsonl");
   piFixture(file);
   const index = { files: {}, dirty: false };
@@ -282,7 +282,7 @@ test("concurrent incremental index reads are stable", async () => {
 });
 
 test("an old on-disk index version is rejected wholesale", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-session-index-version-"));
+  const dir = tempDir("pipi-session-index-version-");
   const agentDir = path.join(dir, "agent");
   fs.mkdirSync(agentDir, { recursive: true });
   fs.writeFileSync(path.join(agentDir, "pipi-session-index.json"), JSON.stringify({ version: 2, files: { stale: { size: 1 } } }));
@@ -297,7 +297,7 @@ test("an old on-disk index version is rejected wholesale", async () => {
 });
 
 test("legacy external usage stays ignored across an incremental append", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-session-index-legacy-usage-"));
+  const dir = tempDir("pipi-session-index-legacy-usage-");
   const file = path.join(dir, "external.pipi-agent.jsonl");
   writeLines(file, [
     { type: "pipi_external_session", version: 1, id: "external", agentId: "fake", created: 1, modified: 1, firstMessage: "external task" },
@@ -313,7 +313,7 @@ test("legacy external usage stays ignored across an incremental append", async (
 });
 
 test("the light listing strips `.pipi-agent` from a filename id and clips titles at their real limits", async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-session-index-light-"));
+  const dir = tempDir("pipi-session-index-light-");
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const external = path.join(dir, "abc-123.pipi-agent.jsonl");
   writeLines(external, [
@@ -335,7 +335,7 @@ test("the light listing strips `.pipi-agent` from a filename id and clips titles
 
 async function withAgentDir(t, prefix) {
   const previous = process.env.PI_CODING_AGENT_DIR;
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const dir = tempDir(prefix);
   process.env.PI_CODING_AGENT_DIR = path.join(dir, "agent");
   fs.mkdirSync(process.env.PI_CODING_AGENT_DIR, { recursive: true });
   t.after(() => {

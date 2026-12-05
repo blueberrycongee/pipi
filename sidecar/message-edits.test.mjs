@@ -1,7 +1,7 @@
 import test from "node:test";
+import { tempDir } from "../tests/node-temp.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { appendEdit, editableMessage, editedMessage, editSnapshot, messageKey, readEdits, silentEditReply, stripRunawayProtocolShell, stripSilentProtocol, visibleEditVersions } from "./message-edits.mjs";
 
@@ -9,7 +9,7 @@ const answer = (text, timestamp = 2) => ({ role: "assistant", content: [{ type: 
 const user = (content, timestamp = 1) => ({ role: "user", content, timestamp });
 
 test("edits replay append-only with original and every timestamp, without touching engine history", () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-edits-"));
+  const dir = tempDir("pipi-edits-");
   const file = path.join(dir, "session.jsonl");
   const original = answer("original\u2028text");
   fs.writeFileSync(file, JSON.stringify(original));
@@ -58,7 +58,7 @@ test("merged engine messages retain process text, and a silent tool turn is neve
 });
 
 test("a torn journal tail does not consume the next acknowledged edit", () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-edits-torn-"));
+  const dir = tempDir("pipi-edits-torn-");
   const file = path.join(dir, "session.jsonl");
   const original = answer("original");
   appendEdit(file, original, "first", 3);

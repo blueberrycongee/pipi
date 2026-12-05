@@ -1,4 +1,7 @@
-import { expect, open, test } from "nsh/test";
+import { afterAll, expect, open, test } from "nsh/test";
+import { removeTempDirs, tempDir } from "./tests/temp-tree";
+
+afterAll(removeTempDirs);
 
 // Drag-to-split view: dragging a session or document from the sidebar (or a
 // tab pill down from the top strip) into the main workspace reveals left/right
@@ -303,7 +306,7 @@ test("the split jump pill rides the composer as the composer grows", async () =>
 
 
 test("a document assistant visible in the split pane stays read while it replies", async () => {
-  const dir = `/tmp/pipi-split-doc-assistant-${Date.now()}`;
+  const dir = tempDir("pipi-split-doc-assistant");
   const app = await launch("welcome", {
     "harness.dataDir": dir,
     "harness.files": JSON.stringify({
@@ -331,7 +334,7 @@ test("a document assistant visible in the split pane stays read while it replies
 });
 
 test("context menu and ⌘\\ split documents and chats", async () => {
-  const dir = `/tmp/pipi-split-docs-${Date.now()}`;
+  const dir = tempDir("pipi-split-docs");
   const app = await launch("welcome", {
     "harness.dataDir": dir,
     "harness.files": JSON.stringify({
@@ -774,7 +777,7 @@ test("primary and split personal agent sends keep independent throw surfaces", a
 }, 30000);
 
 test("pressing the left composer takes the keyboard back when the focused pane drifted to the split", async () => {
-  const dir = `/tmp/pipi-split-focus-${Date.now()}`;
+  const dir = tempDir("pipi-split-focus");
   const app = await launch("welcome", {
     "harness.dataDir": dir,
     "harness.files": JSON.stringify({ [`${dir}/docs/brief.md`]: "# Split Brief\n\nSide-by-side writing.\n" }),

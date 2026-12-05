@@ -138,6 +138,8 @@ interface VirtualStream {
   /** The attach request this stream answers to; daemon replay frames scoped by it belong to this stream alone. */
   attachId?: string;
   out: Array<(chunk: string) => void>;
+  /** Pre-parsed record handlers: a stream is fed either framed text or records, never both. */
+  records: Array<(record: unknown) => void>;
   err: Array<(chunk: string) => void>;
   exit: Array<(e: Exit) => void>;
   bufOut: string[];
@@ -186,6 +188,11 @@ export class DaemonClient {
       } catch {}
     });
     transport.onStdout((chunk) => splitter.push(chunk));
+    // Ask the daemon for coalesced `out_batch` frames: one frame and one parse per
+    // stream window instead of one per delta. A daemon that predates the
+    // capability ignores the frame and keeps sending plain `out` lines, which the
+    // same splitter already reads.
+    client.notify("capabilities", { outBatch: true });
     transport.onStderr((chunk) => {
       client.lastError = (client.lastError + chunk).slice(-4000);
     });
@@ -296,21 +303,20 @@ export class DaemonClient {
         return;
       }
       case "out": {
-        const set = this.streams.get(String(msg.sessionId));
-        if (set) {
-          const chunk = `${msg.line}\n`;
-          const attachId = typeof msg.attachId === "string" ? msg.attachId : undefined;
-          for (const stream of [...set]) {
-            // Attach catch-up is for the stream whose attach asked for it alone:
-            // panes already live on the same session must not consume it again.
-            if (attachId !== undefined && stream.attachId !== attachId) continue;
-            if (stream.readyOut) {
-              for (const h of stream.out) h(chunk);
-            } else {
-              stream.bufOut.push(chunk);
-            }
-          }
-        }
+        const attachId = typeof msg.attachId === "string" ? msg.attachId : undefined;
+        this.deliverOut(String(msg.sessionId), `${msg.line}\n`, attachId);
+        return;
+      }
+      case "out_batch": {
+        // A coalesced window of one session's `out` lines (`outBatch` capability):
+        // one frame, one split, one reactive batch instead of one per delta.
+        const lines = Array.isArray(msg.lines) ? msg.lines : [];
+        if (lines.length === 0) return;
+        const sessionId = String(msg.sessionId);
+        const attachId = typeof msg.attachId === "string" ? msg.attachId : undefined;
+        const chunk = `${lines.join("\n")}\n`;
+        if (lines.length === 1) this.deliverOut(sessionId, chunk, attachId);
+        else batch(() => this.deliverOut(sessionId, chunk, attachId));
         return;
       }
       case "err": {
@@ -361,6 +367,7 @@ export class DaemonClient {
             const stream: VirtualStream = {
               attachId: msg.id,
               out: [],
+              records: [],
               err: [],
               exit: [],
               bufOut: [],
@@ -381,6 +388,62 @@ export class DaemonClient {
             w.resolve(msg);
           }
         }
+      }
+    }
+  }
+
+  /**
+   * Hands one framed chunk of a session's output to every stream listening to it,
+   * in send order. A stream that has not asked for its first handler yet buffers
+   * the chunk (attach replay included), so ordering survives the handshake.
+   */
+  private deliverOut(sessionId: string, chunk: string, attachId?: string) {
+    const set = this.streams.get(sessionId);
+    if (!set) return;
+    // One listener is the common case: never allocate an array for it.
+    const streams = set.size === 1 ? set : [...set];
+    for (const stream of streams) {
+      // Attach catch-up is for the stream whose attach asked for it alone:
+      // panes already live on the same session must not consume it again.
+      if (attachId !== undefined && stream.attachId !== attachId) continue;
+      if (!stream.readyOut) {
+        stream.bufOut.push(chunk);
+        continue;
+      }
+      this.feedStream(stream, chunk);
+    }
+  }
+
+  /**
+   * Feeds one chunk to one ready stream. A stream taking pre-parsed records (a
+   * `PiClient` on this transport) gets each line parsed exactly once, here;
+   * every other stream gets the framed text it always did.
+   */
+  private feedStream(stream: VirtualStream, chunk: string) {
+    if (stream.records.length === 0) {
+      for (const h of stream.out) h(chunk);
+      return;
+    }
+    let start = 0;
+    for (let at = chunk.indexOf("\n"); at !== -1; at = chunk.indexOf("\n", start)) {
+      // A record may end this stream from inside its own handler (a detach, a
+      // close): the rest of a coalesced batch is the future of a stream that no
+      // longer exists, so it is never delivered to it.
+      if (stream.ended) return;
+      const line = chunk.slice(start, at);
+      start = at + 1;
+      if (!line) continue;
+      let record: unknown;
+      try {
+        record = JSON.parse(line);
+      } catch {
+        // Stdout is reserved for protocol records; a line that is not one is dropped, not fatal.
+        console.warn("pi: unparseable record", line.slice(0, 200));
+        continue;
+      }
+      for (const h of stream.records) {
+        if (stream.ended) return;
+        h(record);
       }
     }
   }
@@ -569,6 +632,26 @@ export class DaemonClient {
     const { session, stream } = attached;
     const client = this;
     let writeBuf = "";
+    /**
+     * The first output handler of either kind opens the stream: whatever the
+     * daemon sent before it (attach replay, early live frames) drains into it in
+     * one reactive batch, in send order.
+     */
+    const primeStream = () => {
+      if (stream.readyOut) return;
+      queueMicrotask(() => {
+        if (stream.ended || stream.readyOut) return;
+        stream.readyOut = true;
+        const chunks = stream.bufOut.splice(0);
+        if (chunks.length === 0) return;
+        batch(() => {
+          for (const chunk of chunks) {
+            if (stream.ended) return;
+            client.feedStream(stream, chunk);
+          }
+        });
+      });
+    };
     const detachStream = () => {
       if (stream.ended) return;
       stream.ended = true;
@@ -590,26 +673,24 @@ export class DaemonClient {
       write(text) {
         if (stream.ended) throw new Error("Session detached");
         writeBuf += text;
-        let at = writeBuf.indexOf("\n");
-        while (at !== -1) {
-          const line = writeBuf.slice(0, at).replace(/\r$/, "");
-          writeBuf = writeBuf.slice(at + 1);
-          at = writeBuf.indexOf("\n");
+        // A read cursor: a batch of queued prompts is split once, not re-copied per line.
+        let pos = 0;
+        for (;;) {
+          const at = writeBuf.indexOf("\n", pos);
+          if (at === -1) break;
+          const line = writeBuf.slice(pos, at).replace(/\r$/, "");
+          pos = at + 1;
           if (line) client.notify("in", { sessionId: session.id, line });
         }
+        if (pos > 0) writeBuf = writeBuf.slice(pos);
       },
       onStdout(handler) {
         stream.out.push(handler);
-        if (!stream.readyOut) {
-          queueMicrotask(() => {
-            if (stream.ended || stream.readyOut) return;
-            stream.readyOut = true;
-            for (const chunk of stream.bufOut.splice(0)) {
-              if (stream.ended) return;
-              for (const h of stream.out) h(chunk);
-            }
-          });
-        }
+        primeStream();
+      },
+      onRecords(handler) {
+        stream.records.push(handler);
+        primeStream();
       },
       onStderr(handler) {
         stream.err.push(handler);
@@ -617,10 +698,14 @@ export class DaemonClient {
           queueMicrotask(() => {
             if (stream.ended || stream.readyErr) return;
             stream.readyErr = true;
-            for (const chunk of stream.bufErr.splice(0)) {
-              if (stream.ended) return;
-              for (const h of stream.err) h(chunk);
-            }
+            const chunks = stream.bufErr.splice(0);
+            if (chunks.length === 0) return;
+            batch(() => {
+              for (const chunk of chunks) {
+                if (stream.ended) return;
+                for (const h of stream.err) h(chunk);
+              }
+            });
           });
         }
       },

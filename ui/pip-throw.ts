@@ -77,6 +77,8 @@ export interface ThrowTelemetry {
   retargets: number;
   /** Retargets after the arc had visibly settled (`LATE_RETARGET_MS`) that no transcript shift asked for; a healthy send has none. */
   lateRetargets: number;
+  /** How many times the handoff gate read the compositor channels across the bridge. */
+  gateReads: number;
   /** When the confirming slot read landed, ms after launch; -1 when it never did. */
   confirmAtMs: number;
   /** Scale read by the handoff gate; a healthy landing is exactly 1. */
@@ -135,6 +137,7 @@ export interface SmsThrowFlight {
   measures: number;
   retargets: number;
   lateRetargets: number;
+  gateReads: number;
   confirmAt?: number;
   confirmTimer?: ReturnType<typeof setTimeout>;
   /** Scroll-invariant content position of the slot's bottom (`measuredBottom + scrollY`). */
@@ -162,6 +165,8 @@ export interface SmsThrowFlight {
   finishTimer?: ReturnType<typeof setTimeout>;
   maxTimer?: ReturnType<typeof setTimeout>;
   fallbackTimer?: ReturnType<typeof setTimeout>;
+  /** Resolves when the scale gather's keyframes end (or are interrupted). */
+  scaleDone: Promise<void>;
 }
 
 /** Matches `UserRow` SMS bubble padding (`px-3.5 py-2` = 14pt horizontal, 8pt vertical). */
@@ -202,6 +207,10 @@ const MEASURE_FALLBACK_MS = 140;
 /** Visual settle window after the slot last moved. With the measured springs
  * this lets the small upward overshoot fall back fully before handoff. */
 const SETTLE_MS = 460;
+/** The overshoot-free ease that carries a spring's last sub-point residual
+ * into the seat at handoff, so the landing waits on one native completion
+ * rather than re-reading the bridge until the spring tail decays. */
+const SETTLE_GLIDE_MS = 120;
 /** Hard safety ceiling (ms) so no orphan clone can ever linger on screen. A
  * healthy late retarget is allowed to finish its own quiet window; this ceiling
  * is only for a target that never goes quiet. */
@@ -819,6 +828,7 @@ function settleFlight(state: SmsThrowSurfaceState, flight: SmsThrowFlight) {
   // so there is no deadband left to absorb into a visible landing jump.
   const scrollMetrics = state.scrollMetrics;
   const scrollRead = state.scrollFeed ? state.scrollFeed.getValue() : Promise.resolve(scrollMetrics.offset);
+  flight.gateReads++;
   void Promise.all([flight.tx.getValue(), flight.ty.getValue(), flight.scale.getValue(), scrollRead])
     .then(([x, y, scale, liveOffset]) => {
       if (flight.cancelled || flight.finished) return;
@@ -841,15 +851,59 @@ function settleFlight(state: SmsThrowSurfaceState, flight: SmsThrowFlight) {
       const verifiedErrorPt = verified ? Math.hypot(x - verified.x, y - (verified.invariantY - liveOffset)) : positionErrorPt;
       const errorPt = Math.max(positionErrorPt, scaleErrorPt, verifiedErrorPt);
       flight.lastErrorPt = errorPt;
-      const scaleReady = Math.abs(scale - 1) <= SCALE_FINAL_EPS && Date.now() - flight.startedAt >= SCALE_MORPH_MS + SCALE_STEADY_GUARD_MS;
-      if (errorPt > HANDOFF_ERROR_EPS_PT || !scaleReady) {
+      const scaleWaitMs = SCALE_MORPH_MS + SCALE_STEADY_GUARD_MS - (Date.now() - flight.startedAt);
+      if (Math.abs(scale - 1) > SCALE_FINAL_EPS || scaleWaitMs > 0) {
+        // The gather is a fixed-length keyframe curve: wait for it once
+        // instead of re-reading the bridge until it ends.
         clearTimeout(flight.finishTimer);
-        flight.finishTimer = setTimeout(() => settleFlight(state, flight), 24);
+        flight.finishTimer = undefined;
+        if (scaleWaitMs <= 0) flight.scale.set(1);
+        const seq = flight.springSeq;
+        void flight.scaleDone
+          .catch(() => undefined)
+          .then(() => {
+            if (flight.springSeq !== seq || flight.finishTimer !== undefined || flight.cancelled || flight.finished) return;
+            const remaining = SCALE_MORPH_MS + SCALE_STEADY_GUARD_MS - (Date.now() - flight.startedAt);
+            flight.finishTimer = setTimeout(() => settleFlight(state, flight), Math.max(16, remaining));
+          });
         return;
       }
+      if (positionErrorPt > HANDOFF_ERROR_EPS_PT) {
+        glideIntoSeat(state, flight);
+        return;
+      }
+      if (verified && verifiedErrorPt > HANDOFF_ERROR_EPS_PT) {
+        // The verified slot's live-offset seat differs from `flight.targetY`
+        // (e.g. a 0.16..0.25pt off-bottom rest below `SCROLL_OFFSET_EPS_PT`):
+        // sync the target to the verified seat and glide into it instead of
+        // stalling until `MAX_FLIGHT_MS`.
+        flight.targetX = verified.x;
+        flight.targetY = verified.invariantY - liveOffset;
+        glideIntoSeat(state, flight);
+        return;
+      }
+      if (errorPt > HANDOFF_ERROR_EPS_PT) return;
       finishFlight(state, flight, { errorPt, scaleAtHandoff: scale, scaleErrorPt, verifiedErrorPt });
     })
     .catch(() => finishFlight(state, flight));
+}
+
+/** Eases the remaining residual into the seat and runs the handoff gate once more when it lands. */
+function glideIntoSeat(state: SmsThrowSurfaceState, flight: SmsThrowFlight) {
+  clearTimeout(flight.finishTimer);
+  flight.finishTimer = undefined;
+  const seq = ++flight.springSeq;
+  const glide = { duration: SETTLE_GLIDE_MS, easing: Easing.out(Easing.cubic) };
+  void Promise.all([flight.tx.timing(flight.targetX, glide), flight.ty.timing(flight.targetY, glide)])
+    .then(() => {
+      // A retarget meanwhile owns the flight now, with its own settle clock.
+      if (flight.springSeq !== seq || flight.cancelled || flight.finished) return;
+      settleFlight(state, flight);
+    })
+    .catch(() => {
+      if (flight.springSeq !== seq || flight.cancelled || flight.finished) return;
+      finishFlight(state, flight);
+    });
 }
 
 function finishFlight(
@@ -900,6 +954,7 @@ function finishFlight(
     measures: flight.measures,
     retargets: flight.retargets,
     lateRetargets: flight.lateRetargets,
+    gateReads: flight.gateReads,
     confirmAtMs: flight.confirmAt ?? -1,
     scaleAtHandoff: Math.round((handoff?.scaleAtHandoff ?? 1) * 1000000) / 1000000,
     scaleErrorPt: Math.round((handoff?.scaleErrorPt ?? 0) * 1000) / 1000,
@@ -922,7 +977,7 @@ function finishFlight(
 /** Starts the uniform scale, capsule opacity, ink crossfades and tail fade —
  * all native keyframes/timings on the UI thread, started the instant Enter is
  * pressed so the very first frame is already alive. */
-function startMorphAnimations(flight: SmsThrowFlight) {
+function startMorphAnimations(flight: SmsThrowFlight, onScaleDone: () => void) {
   const easeOutCubic = Easing.out(Easing.cubic);
   const easeOutQuad = Easing.out(Easing.quad);
   // A slight gather keeps the iMessage lift, but the scale curve is exact:
@@ -935,8 +990,9 @@ function startMorphAnimations(flight: SmsThrowFlight) {
       { offset: 1, value: 1 },
     ],
     duration: SCALE_MORPH_MS,
-  }).start(({ finished }) => {
-    if (finished && !flight.cancelled && !flight.finished) flight.scale.set(1);
+  }).start(() => {
+    if (!flight.cancelled && !flight.finished) flight.scale.set(1);
+    onScaleDone();
   });
   void flight.bgOpacity.timing(1, { duration: BG_OPACITY_MS, easing: easeOutQuad });
   void flight.darkTextOpacity.timing(0, { duration: DARK_TEXT_OUT_MS, easing: easeOutCubic });
@@ -1025,6 +1081,7 @@ export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: bo
   const estTargetY = estimateRestingBubbleBottom(state, estimate.height, composerShrink);
 
   const now = Date.now();
+  let scaleDone!: () => void;
   const flight: SmsThrowFlight = {
     id: rowId,
     text,
@@ -1059,6 +1116,7 @@ export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: bo
     measures: 0,
     retargets: 0,
     lateRetargets: 0,
+    gateReads: 0,
     invariantY: 0,
     measuringTarget: false,
     measureScheduled: false,
@@ -1069,6 +1127,7 @@ export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: bo
     springSeq: 0,
     finished: false,
     cancelled: false,
+    scaleDone: new Promise<void>((resolve) => (scaleDone = resolve)),
   };
 
   // Start the native animations before publishing the clone: when its view
@@ -1076,7 +1135,7 @@ export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: bo
   // at their initial values. The width morph itself is a native clip-path
   // transition; it is armed one frame after mount so the transition has an
   // initial clip to leave from.
-  startMorphAnimations(flight);
+  startMorphAnimations(flight, scaleDone);
   retargetFlight(state, flight, estTargetX, estTargetY, true, "estimate");
   clearTimeout(flight.finishTimer);
   flight.finishTimer = undefined;

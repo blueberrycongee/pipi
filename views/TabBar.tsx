@@ -1,5 +1,5 @@
 import { batch, Clipboard, cleanup, computed, createAnimatedValue, effect, keymap, Overlay, reduceMotion, Scroll, signal, Text, untracked, View } from "nsh";
-import type { AnimatedValue, ContextMenuEvent, GestureResponderEvent, InputRef, MouseEvent, ScrollRef, ViewRef, ViewStyle } from "nsh";
+import type { AnimatedNode, AnimatedValue, ContextMenuEvent, GestureResponderEvent, InputRef, MouseEvent, ScrollRef, ViewRef, ViewStyle } from "nsh";
 import { Button as BaseButton, Input } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 import { TITLE_BAR_HEIGHT, titleBarArea, titleBarRightPadding } from "../lib/layout";
@@ -80,7 +80,7 @@ import { DURATION, EASING, Presence } from "../ui/motion";
 import { collapsedBirthPersonaIds, registerPersonaBirthSidebarToggle } from "../ui/persona-birth";
 import { FIELD_SURFACE, GLASS_REGULAR, HEADER_GLASS, PRESS } from "../ui/styles";
 import { registerTooltipSuppressor, tip } from "../ui/Tip";
-import { traceMotion } from "../ui/motion-trace";
+import { motionTraceOn, traceMotion } from "../ui/motion-trace";
 import { uiHeight, uiIconSize, uiScale, uiType } from "../ui/typography";
 import { PersonaRunningAvatar } from "./PersonaAvatar";
 
@@ -91,6 +91,103 @@ const FLOW_REST_MS = 700;
 
 /** The strip's glass as last mounted, exported for headless resize tests. */
 export const tabBarGlassProbe = { glassEffect: "", backdropFilter: "" };
+
+/** One pill's lazily created native animation bundle (allocated only on first move/lift). */
+interface PillChannels {
+  shift: AnimatedValue;
+  dragX: AnimatedValue;
+  lift: AnimatedValue;
+  liftScale: AnimatedNode;
+  liftOpacity: AnimatedNode;
+}
+
+let tabPillChannelAllocations = 0;
+
+/** Test-only: how many native `AnimatedValue`s `TabPill`'s lazy channels have created. */
+export function _tabPillChannelAllocationsForProbe(): number {
+  return tabPillChannelAllocations;
+}
+
+/**
+ * Reactive lazy channel holder for one `TabPill`: a pill at rest allocates zero
+ * native `AnimatedValue`s, and the first drag, lift, or flow shift creates the
+ * bundle and notifies `liveStyle()` and `liftPlateOpacity()` reactively even
+ * when `motionTraceOn()` is false.
+ */
+export function createTabPillChannels(options: {
+  id: () => string;
+  stripActive: () => boolean;
+  dragging: () => boolean;
+  born?: AnimatedValue;
+  tracing?: boolean;
+}) {
+  const channels = signal<PillChannels | undefined>(undefined);
+  const lifted = signal(false);
+  const ensureChannels = (): PillChannels => {
+    let current = untracked(channels);
+    if (!current) {
+      const shift = createAnimatedValue(0);
+      const dragX = createAnimatedValue(0);
+      const lift = createAnimatedValue(0);
+      tabPillChannelAllocations += 3;
+      current = {
+        shift,
+        dragX,
+        lift,
+        liftScale: lift.interpolate({ inputRange: [0, 1], outputRange: [1, 1.03] }),
+        liftOpacity: lift.interpolate({ inputRange: [0, 1], outputRange: [1, 0.95] }),
+      };
+      channels.set(current);
+    }
+    return current;
+  };
+  const row: PillAnim = {
+    id: options.id(),
+    get shift() {
+      return ensureChannels().shift;
+    },
+    get dragX() {
+      return ensureChannels().dragX;
+    },
+    get lift() {
+      return ensureChannels().lift;
+    },
+    moved: () => untracked(channels) !== undefined,
+    setLifted: (on) => lifted.set(on),
+    shiftTarget: 0,
+    shiftRun: Promise.resolve({ finished: true }),
+    liftTarget: 0,
+    liftRun: Promise.resolve({ finished: true }),
+  };
+  if (options.tracing) {
+    const live = ensureChannels();
+    traceMotion(() => `tab-drag:${options.id()}`, { shift: live.shift, dragX: live.dragX, lift: live.lift, ...(options.born ? { born: options.born } : {}) });
+  }
+  const stop = () => {
+    const current = untracked(channels);
+    if (!current) return;
+    void current.shift.stop();
+    void current.dragX.stop();
+    void current.lift.stop();
+  };
+  /** Whether this pill has anything moving: the drag, a drop settling, or its own flight home. */
+  const live = () => options.stripActive() || lifted();
+  const liveStyle = () => {
+    // At rest a pill carries nothing but its birth fade (when it is being born):
+    // no transform, no lift look, and no native channel behind them.
+    if (!live()) return options.born ? { opacity: options.born } : undefined;
+    const now = channels();
+    if (!now) return options.born ? { opacity: options.born } : undefined;
+    const ink = lifted() ? now.liftOpacity : options.born;
+    return {
+      zIndex: lifted() ? 30 : undefined,
+      transform: [{ translateX: now.shift }, { translateX: now.dragX }, { scale: now.liftScale }],
+      ...(ink ? { opacity: ink } : {}),
+    };
+  };
+  const liftPlateOpacity = () => ((lifted() || options.dragging()) ? channels()?.lift : undefined);
+  return { row, lifted, liveStyle, liftPlateOpacity, stop };
+}
 
 function probeTabBarStyle(style: ViewStyle): ViewStyle {
   tabBarGlassProbe.glassEffect = style.glassEffect ?? "";
@@ -136,9 +233,14 @@ interface PillFrame {
 /** One pill's animated channels: its slot offset, the lifted pill's follow, and its lift (grow, fade, plate). */
 interface PillAnim {
   id: string;
+  /** The slot offset the flow moves it by; reading it creates the pill's channels. */
   shift: AnimatedValue;
+  /** The lifted pill's follow of the pointer; created with the channels. */
   dragX: AnimatedValue;
+  /** The lift (0 at rest, 1 in hand), and its growth/fade look. */
   lift: AnimatedValue;
+  /** Whether this pill has ever moved — a strip at rest holds no native channels at all. */
+  moved: () => boolean;
   setLifted: (lifted: boolean) => void;
   shiftTarget: number;
   shiftRun: Promise<{ finished: boolean }>;
@@ -397,6 +499,8 @@ export function TabBar() {
 
   /** Folds offsets a previous drop left (or a settle still finishing) into their values, at rest. */
   function normalizePill(row: PillAnim) {
+    // A pill that never moved is already home: there is nothing to fold.
+    if (!row.moved()) return;
     void row.shift.stop();
     void row.dragX.stop();
     void row.lift.stop();
@@ -742,7 +846,7 @@ export function TabBar() {
         const row = pillAnims.get(f.id);
         if (!row) continue;
         if (f.id === d.id) row.dragX.setOffset(-delta);
-        else row.shift.setOffset(-(shifts[f.id] ?? 0));
+        else if (row.moved() || shifts[f.id]) row.shift.setOffset(-(shifts[f.id] ?? 0));
       }
       const targets = { ...shifts };
       batch(() => {
@@ -762,6 +866,7 @@ export function TabBar() {
         jobs.push(
           pillSpring(row, targets[f.id] ?? 0).then(() => {
             if (gen !== settleGen) return;
+            if (!row.moved()) return;
             row.shift.flattenOffset();
             row.shiftTarget = 0;
           }),
@@ -791,6 +896,7 @@ export function TabBar() {
       homeJobs.push(
         pillSpring(row, 0).then(() => {
           if (gen !== settleGen) return;
+          if (!row.moved()) return;
           row.shift.flattenOffset();
           row.shiftTarget = 0;
         }),
@@ -1036,50 +1142,30 @@ export function TabBar() {
     const session = () => chatTabSession(props.tab());
     const renaming = () => isRenaming() && active() && props.tab().kind === "chat";
     const dragging = () => drag()?.id === id();
-    const shift = createAnimatedValue(0);
-    const dragX = createAnimatedValue(0);
-    const lift = createAnimatedValue(0);
-    const lifted = signal(false);
-    const row: PillAnim = {
-      id: id(),
-      shift,
-      dragX,
-      lift,
-      setLifted: (on) => lifted.set(on),
-      shiftTarget: 0,
-      shiftRun: Promise.resolve({ finished: true }),
-      liftTarget: 0,
-      liftRun: Promise.resolve({ finished: true }),
-    };
     /** A pill the reader just saw open fades in, in its slot from the first frame. */
     const fresh = untracked(() => {
       if (!stripSeeded || reduceMotion()) return false;
       if (bornIds.has(id())) return true;
       return !stripIds.includes(id()) && openTabs().length > stripIds.length;
     });
-    const born = createAnimatedValue(fresh ? 0 : 1);
-    if (fresh) void born.timing(1, { duration: DURATION.fast, easing: EASING.entrance });
-    cleanup(() => void born.stop());
+    // Only the pill being born fades: a restored strip holds no opacity node. (The
+    // motion trace films every pill's own ink, so there it stays a channel at 1.)
+    const tracing = untracked(motionTraceOn);
+    const born = fresh || tracing ? createAnimatedValue(fresh ? 0 : 1) : undefined;
+    if (fresh && born) void born.timing(1, { duration: DURATION.fast, easing: EASING.entrance });
+    cleanup(() => void born?.stop());
+    const { row, lifted, liveStyle, liftPlateOpacity, stop: stopChannels } = createTabPillChannels({
+      id,
+      stripActive: () => drag() !== null || settle() !== null || flowing(),
+      dragging,
+      born,
+      tracing,
+    });
     pillAnims.set(id(), row);
-    traceMotion(() => `tab-drag:${id()}`, { shift, dragX, lift, born });
     cleanup(() => {
       pillAnims.delete(id());
-      void shift.stop();
-      void dragX.stop();
-      void lift.stop();
+      stopChannels();
     });
-    const liftScale = lift.interpolate({ inputRange: [0, 1], outputRange: [1, 1.03] });
-    const liftOpacity = lift.interpolate({ inputRange: [0, 1], outputRange: [1, 0.95] });
-    /** Whether this pill has anything moving: the drag, a drop settling, or its own flight home. */
-    const live = () => drag() !== null || settle() !== null || lifted() || flowing();
-    const liveStyle = () => {
-      if (!live()) return { opacity: born };
-      return {
-        zIndex: lifted() ? 30 : undefined,
-        transform: [{ translateX: shift }, { translateX: dragX }, { scale: liftScale }],
-        opacity: lifted() ? liftOpacity : born,
-      };
-    };
     const targetShift = () => {
       const s = settle();
       if (s !== null) return s[id()] ?? 0;
@@ -1093,8 +1179,9 @@ export function TabBar() {
       const on = dragging();
       untracked(() => {
         if (on) {
-          lifted.set(true);
+          // The channels come first: the lift's look and fade read them this commit.
           void pillLift(row, 1);
+          lifted.set(true);
         } else if (lifted()) {
           void pillLift(row, 0);
         }
@@ -1193,13 +1280,16 @@ export function TabBar() {
           else if (!drag()) disarmPress();
         }}
       >
-        {/* The lifted pill's own surface: its shadow rides in with the lift, under the pill's fill. */}
-        <If when={live()}>
-          <View
-            testID={dragging() ? "tab-drag-lift" : undefined}
-            class="pointer-events-none absolute inset-0 rounded-md corner-squircle bg-card shadow-raised"
-            style={{ opacity: lift }}
-          />
+        {/* The lifted pill's own surface: its shadow rides in with the lift, under the pill's fill.
+            A pill that is not in hand has no plate to fade — and no lift channel to read. */}
+        <If when={liftPlateOpacity()}>
+          {(liftOpacity) => (
+            <View
+              testID={dragging() ? "tab-drag-lift" : undefined}
+              class="pointer-events-none absolute inset-0 rounded-md corner-squircle bg-card shadow-raised"
+              style={{ opacity: liftOpacity() }}
+            />
+          )}
         </If>
         {/* Fill: the active tab's quiet sculpted surface on its hairline edge, hover on the rest — under everything in the pill. */}
         <View

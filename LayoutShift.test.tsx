@@ -4,8 +4,11 @@
 //
 //   nsh test LayoutShift.test.tsx
 import * as fs from "fs/promises";
-import { expect, open, test } from "nsh/test";
+import { afterAll, expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
+import { removeTempDirs, removeTree, tempDir } from "./tests/temp-tree";
+
+afterAll(removeTempDirs);
 import brandImageUrl from "./assets/brand/dmg-background@2x.png";
 import wideVideoUrl from "./dev/media-fixture-wide.mp4";
 
@@ -112,7 +115,7 @@ test("the onboarding agent probe never moves the permission controls", async () 
 });
 
 test("an inline image keeps the frame it reserved while its file is probed", async () => {
-  const tmpDir = `/tmp/pipi-layout-shift-media-${Date.now()}`;
+  const tmpDir = tempDir("pipi-layout-shift-media");
   await fs.mkdir(tmpDir, { recursive: true });
   const imagePath = `${tmpDir}/wallpaper.png`;
   await fs.writeFile(imagePath, new Uint8Array(await (await fetch(brandImageAsset)).arrayBuffer()));
@@ -139,12 +142,12 @@ test("an inline image keeps the frame it reserved while its file is probed", asy
     expectSameBox(before, after);
   } finally {
     await fs.unlink(imagePath).catch(() => undefined);
-    await fs.rmdir(tmpDir).catch(() => undefined);
+    await removeTree(tmpDir);
   }
 }, 30000);
 
 test("video playback time never moves the seek control", async () => {
-  const tmpDir = `/tmp/pipi-layout-shift-video-${Date.now()}`;
+  const tmpDir = tempDir("pipi-layout-shift-video");
   await fs.mkdir(tmpDir, { recursive: true });
   const videoPath = `${tmpDir}/wide-cut.mp4`;
   await fs.writeFile(videoPath, new Uint8Array(await (await fetch(wideVideoAsset)).arrayBuffer()));
@@ -172,7 +175,7 @@ test("video playback time never moves the seek control", async () => {
     expectSameBox(before, after);
   } finally {
     await fs.unlink(videoPath).catch(() => undefined);
-    await fs.rmdir(tmpDir).catch(() => undefined);
+    await removeTree(tmpDir);
   }
 }, 30000);
 

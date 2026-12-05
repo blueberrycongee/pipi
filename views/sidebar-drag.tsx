@@ -146,8 +146,9 @@ let mouseArm: { spec: DragSpec; x: number; y: number } | null = null;
 let holdTimer: ReturnType<typeof setTimeout> | undefined;
 /** The drag's input path: the pointer that lifted it, or the row's pan after a touch claimed it. */
 let dragVia: "pointer" | "pan" = "pointer";
-/** A finger is down on a row, so its press-up is a pan cancellation rather than a release. */
-let touchHeld = false;
+/** The row or zone-touch handler that currently owns a held touch, so an unmount clears only its own hold. */
+let touchOwner: object | null = null;
+const isTouchHeld = () => touchOwner !== null;
 let dragStarting = false;
 /** The pointer (page Y), where it lifted, and the scroll offset it lifted at. */
 let lastPointerX = Number.NaN;
@@ -162,6 +163,24 @@ let dragListBounds: { top: number; bottom: number } | null = null;
 /** The scroll's offset, and the furthest it needs to go for a scrolling list (content coordinates). */
 let dragScrollY = 0;
 let dragScrollMax = 0;
+
+function resetDragGeometry() {
+  dragViewport = null;
+  dragViewportTop = 0;
+  dragViewportHeight = 0;
+  dragListBounds = null;
+  dragStartPointerY = Number.NaN;
+  dragStartScrollY = 0;
+  dragScrollMax = 0;
+}
+
+function pointerEscapedViewport(y: number): boolean {
+  return Boolean(
+    dragViewport &&
+    Number.isFinite(y) &&
+    (y < dragViewport.top - DRAG_ESCAPE_MARGIN || y > dragViewport.bottom + DRAG_ESCAPE_MARGIN),
+  );
+}
 
 /** Each droppable list's rows (`list` → row `id` → ref), for hit-testing a drag's pointer. */
 const dropRows = new Map<string, Map<string, ViewRef>>();
@@ -246,11 +265,12 @@ function registerRowAnim(row: RowAnim) {
   rowAnims.set(animKey(row.list, row.id), row);
 }
 
-function unregisterRowAnim(list: string, id: string) {
-  rowAnims.delete(animKey(list, id));
+function unregisterRowAnim(row: RowAnim) {
+  const key = animKey(row.list, row.id);
+  if (rowAnims.get(key) === row) rowAnims.delete(key);
 }
 
-function registerDropRow(list: string, id: string, ref: ViewRef | null) {
+function registerDropRow(list: string, id: string, ref: ViewRef | null, expected?: ViewRef | null) {
   if (ref) {
     let rows = dropRows.get(list);
     if (!rows) dropRows.set(list, (rows = new Map()));
@@ -258,7 +278,7 @@ function registerDropRow(list: string, id: string, ref: ViewRef | null) {
     return;
   }
   const rows = dropRows.get(list);
-  if (rows) {
+  if (rows && (expected === undefined || rows.get(id) === expected)) {
     rows.delete(id);
     if (!rows.size) dropRows.delete(list);
   }
@@ -301,14 +321,14 @@ export function disarmMouseDrag() {
 }
 
 export function cancelSidebarDrag() {
-  touchHeld = false;
+  touchOwner = null;
   disarmMouseDrag();
   finishDrag(false);
 }
 
 /** A row is opening: its press is spoken for, so neither a touch nor an armed drag may finish it as a drop. */
 export function clearRowDragPress() {
-  touchHeld = false;
+  touchOwner = null;
   disarmMouseDrag();
 }
 
@@ -349,6 +369,10 @@ export function notifySidebarPointerMove(x: number, y: number, pressed: boolean)
       lastPointerX = x;
       lastPointerY = y;
       activeZone.move(x, y);
+    } else {
+      lastPointerX = x;
+      lastPointerY = y;
+      if (pointerEscapedViewport(y)) finishDrag(false);
     }
     return;
   }
@@ -389,9 +413,11 @@ async function beginDrag(spec: DragSpec, via: "pointer" | "pan") {
   settleGeneration++;
   settleState.set(null);
   for (const row of rowAnims.values()) if (row.list === spec.list) normalizeRow(row);
+  resetDragGeometry();
   dragShifts.set({});
   dragFrames.set([]);
   dragTargetSet = false;
+  dragTargetBefore = null;
   dragDropTop = null;
   dropTarget.set(null);
   rowDrag.set(spec);
@@ -431,7 +457,7 @@ async function beginDrag(spec: DragSpec, via: "pointer" | "pan") {
     // the platform layout where it can be measured.
     const measuredById = new Map(
       measured
-        .filter((m): m is { id: string; pageTop: number; height: number } => m !== null)
+        .filter((m): m is { id: string; pageTop: number; height: number } => m !== null && m.height > 0)
         .map((m) => [m.id, { id: m.id, top: m.pageTop - dragViewportTop + dragStartScrollY, height: m.height }]),
     );
     frames = [...logicalFrames]
@@ -471,6 +497,10 @@ async function beginDrag(spec: DragSpec, via: "pointer" | "pan") {
     : Number.isFinite(armY)
       ? armY
       : frame.top - dragStartScrollY + dragViewportTop + frame.height / 2;
+  if (pointerEscapedViewport(lastPointerY)) {
+    finishDrag(false);
+    return;
+  }
   syncDragPosition();
   updateDragTarget(dragStartPointerY);
   startEdgeScroll();
@@ -552,6 +582,7 @@ export function finishDrag(commit: boolean) {
   const targetTop = dragDropTop;
   stopEdgeScroll();
   dragListFixed = false;
+  resetDragGeometry();
   if (activeZone) {
     const zone = activeZone;
     activeZone = null;
@@ -591,9 +622,12 @@ export function finishDrag(commit: boolean) {
     }
   }
   if (ids && dragged) {
+    const rebased = new Map<string, RowAnim>();
     for (const f of frames) {
-      const row = rowAnims.get(animKey(d.list, f.id));
+      const key = animKey(d.list, f.id);
+      const row = rowAnims.get(key);
       if (!row) continue;
+      rebased.set(key, row);
       if (f.id === d.id) row.dragY.setOffset(-delta);
       else row.shift.setOffset(-(shifts[f.id] ?? 0));
     }
@@ -609,12 +643,40 @@ export function finishDrag(commit: boolean) {
       writeOrder(d.list, d.id, ids!);
       rowDrag.set(null);
     });
-    finishLift(dragged, delta, gen);
+    const currentDragged = rowAnims.get(animKey(d.list, d.id));
+    if (currentDragged === dragged) {
+      finishLift(dragged, delta, gen);
+    } else if (currentDragged) {
+      void currentDragged.dragY.stop();
+      void currentDragged.lift.stop();
+      currentDragged.dragY.setOffset(0);
+      currentDragged.dragY.set(0);
+      currentDragged.lift.set(0);
+      currentDragged.liftTarget = 0;
+      currentDragged.liftRun = Promise.resolve({ finished: true });
+      currentDragged.setLifted(false);
+    }
+    let targetsChanged = false;
     const jobs: Promise<unknown>[] = [];
     for (const f of frames) {
       if (f.id === d.id) continue;
-      const row = rowAnims.get(animKey(d.list, f.id));
+      const key = animKey(d.list, f.id);
+      const row = rowAnims.get(key);
       if (!row) continue;
+      if (row !== rebased.get(key)) {
+        // The row remounted during `writeOrder()`, losing its `setOffset` rebase:
+        // keep it parked at its new natural slot instead of springing onto a neighbor.
+        void row.shift.stop();
+        row.shift.setOffset(0);
+        row.shift.set(0);
+        row.shiftTarget = 0;
+        row.shiftRun = Promise.resolve({ finished: true });
+        if (settle.targets[f.id] !== 0) {
+          settle.targets[f.id] = 0;
+          targetsChanged = true;
+        }
+        continue;
+      }
       jobs.push(
         rowSpring(row, shifts[f.id] ?? 0).then(() => {
           if (gen !== settleGeneration) return;
@@ -623,10 +685,17 @@ export function finishDrag(commit: boolean) {
         }),
       );
     }
-    void Promise.all(jobs).then(() => {
-      if (gen !== settleGeneration) return;
+    if (jobs.length) {
+      if (targetsChanged && untracked(settleState) === settle) {
+        settleState.set({ list: settle.list, targets: { ...settle.targets } });
+      }
+      void Promise.all(jobs).then(() => {
+        if (gen !== settleGeneration) return;
+        settleState.set(null);
+      });
+    } else {
       settleState.set(null);
-    });
+    }
     return;
   }
   // A cancelled drag, or a drop that changes nothing: every row flows home.
@@ -642,7 +711,7 @@ export function finishDrag(commit: boolean) {
     dropTarget.set(null);
     rowDrag.set(null);
   });
-  if (dragged) finishLift(dragged, 0, gen);
+  if (dragged && rowAnims.get(animKey(d.list, d.id)) === dragged) finishLift(dragged, 0, gen);
   const homeJobs: Promise<unknown>[] = [];
   for (const f of frames) {
     if (f.id === d.id) continue;
@@ -661,6 +730,8 @@ export function finishDrag(commit: boolean) {
       if (gen !== settleGeneration) return;
       settleState.set(null);
     });
+  } else {
+    settleState.set(null);
   }
 }
 
@@ -685,7 +756,7 @@ function finishLift(row: RowAnim, delta: number, gen: number) {
 /** A mouse release anywhere in the sidebar ends a pointer drag (or disarms one that never lifted). */
 export function endMouseDrag() {
   // A touch's press-up is the pan telling the row it took the gesture, not the finger letting go.
-  if (touchHeld) return;
+  if (isTouchHeld()) return;
   if (rowDrag() && dragVia === "pointer") finishDrag(true);
   else if (!rowDrag()) disarmMouseDrag();
 }
@@ -719,10 +790,7 @@ export function sidebarDragMove(e: MouseEvent) {
         activeZone.move(e.pagePosition.x, e.pagePosition.y);
         return;
       }
-      if (
-        dragViewport &&
-        (lastPointerY < dragViewport.top - DRAG_ESCAPE_MARGIN || lastPointerY > dragViewport.bottom + DRAG_ESCAPE_MARGIN)
-      ) {
+      if (pointerEscapedViewport(lastPointerY)) {
         finishDrag(false);
         return;
       }
@@ -743,20 +811,24 @@ export function sidebarDragMove(e: MouseEvent) {
  * workspace's split and end it, as `sidebarDragMove` and the release do.
  */
 export function zoneDragTouches(spec: () => DragSpec) {
+  const owner = {};
+  cleanup(() => {
+    if (touchOwner === owner) touchOwner = null;
+  });
   const mine = () => {
     const active = rowDrag();
     const own = spec();
     return active?.list === own.list && active.id === own.id;
   };
   const end = (commit: boolean) => {
-    touchHeld = false;
+    if (touchOwner === owner) touchOwner = null;
     if (splitDrag()) endSplitDrag(commit);
     else if (mine()) finishDrag(commit);
     else if (!rowDrag()) disarmMouseDrag();
   };
   return {
     onTouchStart: (e: GestureResponderEvent) => {
-      touchHeld = true;
+      touchOwner = owner;
       lastPointerX = e.pageX;
       lastPointerY = e.pageY;
     },
@@ -790,11 +862,77 @@ export function zoneDragTouches(spec: () => DragSpec) {
 export function _sidebarDragDebug() {
   return {
     frames: dragFrames(),
+    viewport: dragViewport,
     viewportTop: dragViewportTop,
+    startPointerY: dragStartPointerY,
     scrollY: activeDragScrollY(),
     lastPointerY,
     bounds: dragListBounds,
     target: dropTarget(),
+    settle: settleState(),
+    touchHeld: isTouchHeld(),
+    rowAnimKeys: [...rowAnims.keys()],
+  };
+}
+
+/** Shared touch-responder wiring for `DropRow` (also exported for deterministic touch-escape regression tests). */
+export function _createDropRowTouchHandlers(opts: {
+  list: () => string;
+  id: () => string;
+  owner: object;
+  split?: () => SplitDragInfo | undefined;
+  isPanActive: () => boolean;
+}) {
+  return {
+    dispose: () => {
+      if (touchOwner === opts.owner) touchOwner = null;
+    },
+    onTouchStart: (e: GestureResponderEvent) => {
+      touchOwner = opts.owner;
+      lastPointerX = e.pageX;
+      lastPointerY = e.pageY;
+    },
+    onTouchMove: (e: GestureResponderEvent) => {
+      lastPointerX = e.pageX;
+      lastPointerY = e.pageY;
+      if (splitDrag()) {
+        moveSplitDrag(e.pageX, e.pageY);
+        return;
+      }
+      const splitInfo = opts.split?.();
+      if (splitInfo && isPointInWorkspace(e.pageX, e.pageY)) {
+        handoffSidebarToSplit(splitInfo, e.pageX, e.pageY);
+        return;
+      }
+      const d = rowDrag();
+      if (!d || d.list !== opts.list() || d.id !== opts.id()) return;
+      if (opts.isPanActive()) dragVia = "pan";
+      if (pointerEscapedViewport(e.pageY)) {
+        finishDrag(false);
+        return;
+      }
+      syncDragPosition();
+      updateDragTarget(e.pageY);
+      startEdgeScroll();
+    },
+    onTouchEnd: () => {
+      if (touchOwner === opts.owner) touchOwner = null;
+      if (splitDrag()) {
+        endSplitDrag(true);
+        return;
+      }
+      if (!opts.isPanActive() && rowDrag()?.list === opts.list() && rowDrag()?.id === opts.id()) finishDrag(true);
+      else if (!rowDrag()) disarmMouseDrag();
+    },
+    onTouchCancel: () => {
+      if (touchOwner === opts.owner) touchOwner = null;
+      if (splitDrag()) {
+        endSplitDrag(false);
+        return;
+      }
+      if (!opts.isPanActive() && rowDrag()?.list === opts.list() && rowDrag()?.id === opts.id()) finishDrag(false);
+      else if (!rowDrag()) disarmMouseDrag();
+    },
   };
 }
 
@@ -872,10 +1010,24 @@ export function DropRow(props: {
     liftTarget: 0,
     liftRun: Promise.resolve({ finished: true }),
   };
+  let panActive = false;
+  const touch = _createDropRowTouchHandlers({
+    list: () => props.list,
+    id: () => props.id,
+    owner: row,
+    split: () => props.split?.(),
+    isPanActive: () => panActive,
+  });
+  let dropRef: ViewRef | null = null;
   registerRowAnim(row);
   traceMotion(() => `sidebar-drag:${props.list}:${props.id}`, { shift, dragY, lift });
   cleanup(() => {
-    unregisterRowAnim(props.list, props.id);
+    touch.dispose();
+    unregisterRowAnim(row);
+    if (dropRef) {
+      registerDropRow(row.list, row.id, null, dropRef);
+      dropRef = null;
+    }
     void shift.stop();
     void dragY.stop();
     void lift.stop();
@@ -920,10 +1072,17 @@ export function DropRow(props: {
   // the drop puts it.
   const panX = createAnimatedValue(0);
   const panY = createAnimatedValue(0);
-  let panActive = false;
   return (
     <View
-      ref={(ref) => registerDropRow(props.list, props.id, ref)}
+      ref={(ref) => {
+        if (ref) {
+          dropRef = ref;
+          registerDropRow(row.list, row.id, ref);
+        } else if (dropRef) {
+          registerDropRow(row.list, row.id, null, dropRef);
+          dropRef = null;
+        }
+      }}
       class={hoverGroup()}
       style={liveStyle()}
       onContextMenu={props.onContextMenu}
@@ -948,46 +1107,10 @@ export function DropRow(props: {
         }
         if (rowDrag()?.list === props.list && rowDrag()?.id === props.id) finishDrag(!e.cancelled);
       }}
-      onTouchStart={(e: GestureResponderEvent) => {
-        touchHeld = true;
-        lastPointerY = e.pageY;
-      }}
-      onTouchMove={(e: GestureResponderEvent) => {
-        lastPointerY = e.pageY;
-        if (splitDrag()) {
-          moveSplitDrag(e.pageX, e.pageY);
-          return;
-        }
-        const splitInfo = props.split?.();
-        if (splitInfo && isPointInWorkspace(e.pageX, e.pageY)) {
-          handoffSidebarToSplit(splitInfo, e.pageX, e.pageY);
-          return;
-        }
-        const d = rowDrag();
-        if (!d || d.list !== props.list || d.id !== props.id) return;
-        if (panActive) dragVia = "pan";
-        syncDragPosition();
-        updateDragTarget(e.pageY);
-        startEdgeScroll();
-      }}
-      onTouchEnd={() => {
-        touchHeld = false;
-        if (splitDrag()) {
-          endSplitDrag(true);
-          return;
-        }
-        if (!panActive && rowDrag()?.list === props.list && rowDrag()?.id === props.id) finishDrag(true);
-        else if (!rowDrag()) disarmMouseDrag();
-      }}
-      onTouchCancel={() => {
-        touchHeld = false;
-        if (splitDrag()) {
-          endSplitDrag(false);
-          return;
-        }
-        if (!panActive && rowDrag()?.list === props.list && rowDrag()?.id === props.id) finishDrag(false);
-        else if (!rowDrag()) disarmMouseDrag();
-      }}
+      onTouchStart={touch.onTouchStart}
+      onTouchMove={touch.onTouchMove}
+      onTouchEnd={touch.onTouchEnd}
+      onTouchCancel={touch.onTouchCancel}
     >
       {/* The lifted row's own surface: its shadow rides in with the lift, under the row. */}
       <If when={live()}>

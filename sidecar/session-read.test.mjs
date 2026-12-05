@@ -4,9 +4,9 @@
 // user turns, huge tool results, CRLF, a missing final LF and appends.
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { tempDir } from "../tests/node-temp.mjs";
 import { answerText, messageKey } from "./message-edits-core.mjs";
 import {
   indexEntry,
@@ -70,7 +70,7 @@ const assertRingMatches = async (file, entry) => {
 };
 
 const tempFile = (name = "session.jsonl") => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-session-read-"));
+  const dir = tempDir("pipi-session-read-");
   return path.join(dir, name);
 };
 

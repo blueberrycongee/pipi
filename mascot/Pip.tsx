@@ -82,9 +82,28 @@ export function pipMotionPlan(mood: Mood, size: number): PipMotionPlan {
 /** The smallest Pip that ever wears headphones: below it they are a smudge. */
 export const LISTENING_MIN_SIZE = 44;
 /** One bar of the listening nod: two beats at ~88 BPM. */
-const LISTEN_BAR_MS = 2720;
+export const LISTEN_BAR_MS = 2720;
 /** One drift of the note beside the ear. */
-const NOTE_CYCLE_MS = 3400;
+export const NOTE_CYCLE_MS = 3400;
+
+/** An eighth note on a 12-unit grid: a tilted head, its stem and one soft flag. */
+export function drawEighthNote(cx: CanvasRenderingContext2D, width: number, ink: string) {
+  const k = width / 12;
+  cx.scale(k, k);
+  cx.beginPath();
+  cx.ellipse(4.2, 9.2, 2.4, 1.7, -0.45, 0, Math.PI * 2);
+  cx.fillStyle = ink;
+  cx.fill();
+  cx.beginPath();
+  cx.moveTo(6.2, 8.8);
+  cx.lineTo(6.2, 1.6);
+  cx.bezierCurveTo(7.4, 3.4, 10, 3.8, 9.6, 6.6);
+  cx.strokeStyle = ink;
+  cx.lineWidth = 1.3;
+  cx.lineCap = "round";
+  cx.lineJoin = "round";
+  cx.stroke();
+}
 
 /** Idle Pip listening along: a soft down-beat nod with a small lean, the tail keeping time at a third of work's swing. */
 export function pipListeningMotionPlan(size: number): PipMotionPlan {
@@ -377,23 +396,7 @@ function PipLive(props: { size: number; mood?: Mood; coat?: CoatId; still?: bool
           testID="pip-note"
           style={noteStyle}
           draw={(cx, { width }) => {
-            // An eighth note on a 12-unit grid: a tilted head, its stem and one soft flag.
-            const k = width / 12;
-            cx.scale(k, k);
-            const ink = phonesPalette().note;
-            cx.beginPath();
-            cx.ellipse(4.2, 9.2, 2.4, 1.7, -0.45, 0, Math.PI * 2);
-            cx.fillStyle = ink;
-            cx.fill();
-            cx.beginPath();
-            cx.moveTo(6.2, 8.8);
-            cx.lineTo(6.2, 1.6);
-            cx.bezierCurveTo(7.4, 3.4, 10, 3.8, 9.6, 6.6);
-            cx.strokeStyle = ink;
-            cx.lineWidth = 1.3;
-            cx.lineCap = "round";
-            cx.lineJoin = "round";
-            cx.stroke();
+            drawEighthNote(cx, width, phonesPalette().note);
           }}
         />
       </If>

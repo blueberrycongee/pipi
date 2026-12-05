@@ -1,6 +1,9 @@
 import * as fs from "fs/promises";
-import { expect, open, test } from "nsh/test";
+import { afterAll, expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
+import { removeTempDirs, removeTree, tempDir } from "./tests/temp-tree";
+
+afterAll(removeTempDirs);
 import wideImagePicture from "./dev/media-fixture-wide.png";
 import wideVideoUrl from "./dev/media-fixture-wide.mp4";
 
@@ -473,7 +476,7 @@ test("Pip SMS bubbles display malformed strong emphasis edge whitespace as bold 
 });
 
 test("inline media cards stay inside their Pip bubbles in the main pane and a narrow split", async () => {
-  const tmpDir = `/tmp/pipi-pip-video-${Date.now()}`;
+  const tmpDir = tempDir("pipi-pip-video");
   await fs.mkdir(tmpDir, { recursive: true });
   const videoPath = `${tmpDir}/skybreaker-final.mp4`;
   const imagePath = `${tmpDir}/wide-diagram.png`;
@@ -556,7 +559,7 @@ test("inline media cards stay inside their Pip bubbles in the main pane and a na
     expectAllCards(splitApp, "id:split-pane >> ");
   } finally {
     await fs.unlink(videoPath).catch(() => undefined);
-    await fs.rmdir(tmpDir).catch(() => undefined);
+    await removeTree(tmpDir);
   }
 }, 120000);
 
@@ -708,6 +711,7 @@ test("edited Pip messages expand older versions inline above the latest bubble w
   await app.hover("id:sidebar-pip");
   await app.wait(360);
   expect(app.layout(region)?.height ?? 0).toBeGreaterThan(40);
+  expect(app.viewStyle("id:pip-edit-history-version >> nth=0")?.effectiveOpacity ?? 0).toBeGreaterThan(0.4);
   await app.press(edited);
   await waitClosed();
 
@@ -793,6 +797,10 @@ test("edit history expansion stays keyed to its own row across recycled list cel
   for (let i = 0; i < 5; i++) await app.scroll("label:Conversation", 1200).catch(() => undefined);
   await app.waitFor("text:second edited question", { timeout: 5000 });
   expect(textVisible(app, "Second first text.")).toBe(true);
+  // Regression for P1-2: scrolling back to an already-open edit history on a
+  // fresh or recycled list cell must keep it visible (~0.52 effectiveOpacity),
+  // never stuck at opacity 0 at full expanded height.
+  expect(app.viewStyle("id:pip-edit-history-version >> nth=0")?.effectiveOpacity ?? 0).toBeGreaterThan(0.4);
   await app.press(editedNear(secondLatest));
 });
 

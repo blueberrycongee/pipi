@@ -23,6 +23,13 @@ export interface Transport {
   write(text: string): Promise<void> | void;
   /** Calls `handler` with each piece of stdout, in order. */
   onStdout(handler: (chunk: string) => void): void;
+  /**
+   * Calls `handler` with each protocol record, already split on LF and parsed —
+   * for a transport that speaks the protocol itself (the daemon hands a whole
+   * coalesced batch over this way). When present it replaces `onStdout`, so a
+   * record is parsed once instead of once per relay.
+   */
+  onRecords?(handler: (record: unknown) => void): void;
   /** Calls `handler` with each piece of stderr: diagnostics, never protocol. */
   onStderr(handler: (chunk: string) => void): void;
   /** Calls `handler` once, when the process is gone. */
@@ -71,22 +78,33 @@ export class PiClient {
 
   constructor(transport: Transport, handlers: ClientHandlers) {
     this.#transport = transport;
-    const lines = createLineSplitter((line) => {
-      let record: { type?: string };
-      try {
-        record = JSON.parse(line);
-      } catch {
-        // Stdout is reserved for protocol records; a line that is not one is dropped, not fatal.
-        console.warn("pi: unparseable record", line.slice(0, 200));
-        return;
-      }
+    const handleRecord = (record: { type?: string } | null | undefined) => {
+      if (!record || typeof record !== "object") return;
       if (record.type === "response") {
         handlers.onResponse?.(record as ResponseRecord);
         this.#settle(record as ResponseRecord);
       } else if (record.type === "extension_ui_request") handlers.onUiRequest(record as ExtensionUiRequest);
       else if (record.type) handlers.onEvent(record as SessionEvent);
-    });
-    transport.onStdout((chunk) => lines.push(chunk));
+    };
+    if (transport.onRecords) {
+      // The transport owns the framing: records arrive parsed, in order, and a
+      // batch of thousands costs one parse each — never the second JSON.parse a
+      // relayed line would pay for again here.
+      transport.onRecords((record) => handleRecord(record as { type?: string }));
+    } else {
+      const lines = createLineSplitter((line) => {
+        let record: { type?: string };
+        try {
+          record = JSON.parse(line);
+        } catch {
+          // Stdout is reserved for protocol records; a line that is not one is dropped, not fatal.
+          console.warn("pi: unparseable record", line.slice(0, 200));
+          return;
+        }
+        handleRecord(record);
+      });
+      transport.onStdout((chunk) => lines.push(chunk));
+    }
     transport.onStderr((chunk) => {
       this.#stderr = (this.#stderr + chunk).slice(-STDERR_KEPT);
     });

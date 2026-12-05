@@ -7,6 +7,7 @@
 //
 //   nsh test PersonaHeader.test.tsx
 import { expect, open, test } from "nsh/test";
+import wallpaperPicture from "./assets/brand/dmg-background@2x.png";
 import type { Trigger } from "./pi/triggers";
 
 type Launched = Awaited<ReturnType<typeof open>>;
@@ -429,3 +430,61 @@ test("under a running chat the drawer opens and closes again and again without s
   expect(app.shows("id:persona-info-drawer")).toBe(true);
   expect(app.count("label:Stop")).toBeGreaterThan(0);
 });
+
+test("custom photo avatar welcome stage and active PersonaHeader show restrained listening cues without shifting capsule width, hiding when working, in Settings, or backgrounded", async () => {
+  const now = Date.now();
+  const app = await launch({
+    "harness.musicPlaying": "1",
+    "harness.musicInstant": "1",
+    "harness.pace": "150",
+    "harness.daemonSessions": JSON.stringify([
+      { ...persona("default", "Pip", now - 90_000), avatar: wallpaperPicture.url },
+      persona("researcher", "Researcher", now - 60_000),
+    ]),
+  });
+  await app.waitFor("text:What are we building?");
+
+  // 1. Custom photo avatar on empty Super Agent welcome stage listens along.
+  await app.press("id:sidebar-pip");
+  await app.waitFor("id:persona-welcome-avatar");
+  await app.waitFor("id:persona-listening-note", { timeout: 5_000 });
+  expect(app.count("id:persona-header")).toBe(0);
+
+  // 2. Start conversation -> settles idle -> PersonaHeader shows restrained listening cue without shifting width.
+  await app.press("id:persona-starter-0");
+  await app.waitFor("id:persona-header-capsule", { timeout: 10_000 });
+  await app.waitUntil(() => app.count("label:Stop") === 0, { timeout: 15_000 });
+  await app.waitFor("id:persona-header-listening-note", { timeout: 5_000 });
+  expect(app.count("id:persona-listening-note")).toBe(0);
+  const idleCapsule = app.layout("id:persona-header-capsule")!;
+  expect(idleCapsule.width).toBeGreaterThan(56);
+
+  // 3. Starting work hides the listening cue immediately while keeping capsule width invariant (INV-10).
+  await app.type("id:composer-input", "run a steady paced task");
+  await app.keyboard.press("enter");
+  await app.waitFor("label:Stop", { timeout: 10_000 });
+  await app.waitUntil(() => app.count("id:persona-header-listening-note") === 0, { timeout: 3_000 });
+  const workingCapsule = app.layout("id:persona-header-capsule")!;
+  expect(Math.abs(workingCapsule.width - idleCapsule.width)).toBeLessThanOrEqual(0.5);
+  expect(Math.abs(workingCapsule.x - idleCapsule.x)).toBeLessThanOrEqual(0.5);
+
+  // Wait for work to finish -> listening cue returns cleanly, width still identical.
+  await app.waitUntil(() => app.count("label:Stop") === 0, { timeout: 15_000 });
+  await app.waitFor("id:persona-header-listening-note", { timeout: 5_000 });
+  const resumedCapsule = app.layout("id:persona-header-capsule")!;
+  expect(Math.abs(resumedCapsule.width - idleCapsule.width)).toBeLessThanOrEqual(0.5);
+
+  // 4. Opening Settings hides PersonaHeader's listening cue; closing restores it.
+  await app.keyboard.press("mod+,");
+  await app.waitFor("id:settings-nav-agents");
+  await app.waitUntil(() => app.count("id:persona-header-listening-note") === 0, { timeout: 3_000 });
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !settingsOpen(app));
+  await app.waitFor("id:persona-header-listening-note", { timeout: 5_000 });
+
+  // 5. Backgrounding window stops PersonaHeader's listening cue immediately; returning active resumes.
+  await app.setLifecycle("background");
+  await app.waitUntil(() => app.count("id:persona-header-listening-note") === 0, { timeout: 3_000 });
+  await app.setLifecycle("active");
+  await app.waitFor("id:persona-header-listening-note", { timeout: 5_000 });
+}, 45_000);

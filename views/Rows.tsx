@@ -1722,8 +1722,8 @@ function TurnHeaderView(props: { row: TurnHeaderRow }) {
           class={`shrink-0 ${uiType("base")} ${props.row.running ? "font-medium text-foreground/85" : "text-subtle"}`}
         />
         <If when={props.row.running}>
-          <View testID="turn-timer" class="h-5 w-12 shrink-0 items-end justify-center">
-            <Text class={`font-mono ${uiType("xs")} tabular-nums text-subtle`}>
+          <View testID="turn-timer" class="h-5 min-w-12 shrink-0 items-end justify-center">
+            <Text class={`shrink-0 line-clamp-1 font-mono ${uiType("xs")} tabular-nums text-subtle`}>
               {elapsed() !== undefined && (elapsed() ?? 0) >= 1000 ? runningFor(elapsed() ?? 0) : ""}
             </Text>
           </View>
@@ -2301,7 +2301,11 @@ function TranscriptRowInner(props: { row: ChatRow; activityMaxHeight: number; pr
   const needsOuterPipAvatar = () => props.row.kind !== "pip-bubble" && Boolean(pipSlot()?.tail);
   const needsOuterPipIndent = () => props.row.kind !== "pip-bubble" && Boolean(pipSlot()?.indent);
 
-  const lag = useBubbleLag(() => props.row.id, props.presence?.throwSurface);
+  const lag = useBubbleLag(
+    () => props.row.id,
+    props.presence?.throwSurface,
+    () => (props.presence?.isPersona ? props.presence.isPersona() : isPersonaSession()),
+  );
   let cellNode: ViewRef | undefined;
   traceMotion(() => `${props.row.kind}:${props.row.id}`, { lag }, () => cellNode);
   const rowStyle = { opacity: entrance.opacity, transform: [{ translateY: Animated.add(entrance.transform[0].translateY, lag) }] };

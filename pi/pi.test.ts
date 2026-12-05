@@ -1663,6 +1663,177 @@ test("Transcript and buildDisplayRows keep background tools running across idle 
   expect(reloadedBg && "background" in reloadedBg ? reloadedBg.background : undefined).toBeUndefined();
 });
 
+test("DaemonClient advertises outBatch, and a coalesced out_batch reaches a stream as pre-parsed records", async () => {
+  const written: string[] = [];
+  let pushStdout: (chunk: string) => void = () => undefined;
+  const link: Transport = {
+    write: (text) => void written.push(text),
+    onStdout: (handler) => void (pushStdout = handler),
+    onStderr: () => undefined,
+    onExit: () => undefined,
+    end: () => undefined,
+    kill: () => undefined,
+  };
+
+  const connectPromise = DaemonClient.connect(link, { onSession: () => undefined });
+  // The capability is a notification, written before the daemon's hello is read:
+  // a daemon that predates it ignores an op-less frame.
+  expect(JSON.parse(written[0])).toEqual({ type: "capabilities", outBatch: true });
+  pushStdout(`${JSON.stringify({ type: "hello", pid: 42, sessions: [] })}\n`);
+  const daemon = await connectPromise;
+
+  const session = {
+    id: "s1",
+    title: "Streaming run",
+    cwd: "/repo",
+    agentId: "pi",
+    agentName: "Pi",
+    driver: "pi",
+    runtimeMode: "full-access" as const,
+    status: "working" as const,
+    unread: false,
+    loaded: true,
+    depth: 0,
+    createdAt: 1,
+    lastActive: 2,
+  };
+  const attachPromise = daemon.attach({ id: "s1", cwd: "/repo", agentId: "pi" });
+  const attachReq = JSON.parse(written.at(-1)!);
+
+  // The attach's own replay arrives in the same chunk as `attached`: the stream
+  // registers inside `onRecord`, so these lines are its first records.
+  const replayed = [
+    JSON.stringify({ type: "agent_start" }),
+    JSON.stringify({ type: "message_start", message: { role: "user", content: [{ type: "text", text: "go\u2028on\u2029now" }], timestamp: 1 } }),
+  ];
+  pushStdout(
+    [
+      JSON.stringify({ id: attachReq.id, type: "attached", session }),
+      ...replayed.map((line) => JSON.stringify({ type: "out", sessionId: "s1", attachId: attachReq.id, line })),
+      "",
+    ].join("\n"),
+  );
+  const attached = await attachPromise;
+
+  const events: Array<Record<string, unknown>> = [];
+  const client = new PiClient(attached.transport, {
+    onEvent: (event) => events.push(event as unknown as Record<string, unknown>),
+    onUiRequest: () => undefined,
+    onExit: () => undefined,
+  });
+  await new Promise<void>((resolve) => queueMicrotask(resolve));
+  expect(events.map((event) => event.type)).toEqual(["agent_start", "message_start"]);
+
+  // One coalesced frame carrying the deltas and the turn's end: every line is a
+  // record for the client, in order, and U+2028/U+2029 survive inside a line.
+  const deltas = Array.from({ length: 5 }, (_, at) => JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: `w${at} ` } }));
+  pushStdout(`${JSON.stringify({ type: "out_batch", sessionId: "s1", lines: deltas })}\n`);
+  await new Promise<void>((resolve) => queueMicrotask(resolve));
+  expect(events.map((event) => event.type)).toEqual(["agent_start", "message_start", ...deltas.map(() => "message_update")]);
+  expect((events.at(-1) as { assistantMessageEvent?: { delta?: string } }).assistantMessageEvent?.delta).toBe("w4 ");
+
+  // A batch scoped to another attach never reaches this stream.
+  pushStdout(
+    `${JSON.stringify({ type: "out_batch", sessionId: "s1", attachId: "other-attach", lines: [JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "leak" } })] })}\n`,
+  );
+  await new Promise<void>((resolve) => queueMicrotask(resolve));
+  expect(events.filter((event) => event.type === "message_update")).toHaveLength(deltas.length);
+
+  // A single-line batch degrades to the plain `out` frame the daemon sends.
+  pushStdout(`${JSON.stringify({ type: "out", sessionId: "s1", line: JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "go\u2028on\u2029now" }], timestamp: 2 } }) })}\n`);
+  await new Promise<void>((resolve) => queueMicrotask(resolve));
+  const ended = events.at(-1) as { type: string; message?: { content?: Array<{ text?: string }> } };
+  expect(ended.type).toBe("message_end");
+  expect(ended.message?.content?.[0]?.text).toBe("go\u2028on\u2029now");
+
+  client.close();
+});
+
+test("a record that ends a stream stops the rest of its coalesced batch (P2-4)", async () => {
+  // A handler may detach synchronously (the pane closing mid-frame). The rest of
+  // an `out_batch` chunk is the future of a stream that no longer exists: those
+  // records must never reach it, exactly as `primeStream` already checks.
+  const written: string[] = [];
+  let pushStdout: (chunk: string) => void = () => undefined;
+  const link: Transport = {
+    write: (text) => void written.push(text),
+    onStdout: (handler) => void (pushStdout = handler),
+    onStderr: () => undefined,
+    onExit: () => undefined,
+    end: () => undefined,
+    kill: () => undefined,
+  };
+  const connectPromise = DaemonClient.connect(link, { onSession: () => undefined });
+  pushStdout(`${JSON.stringify({ type: "hello", pid: 7, sessions: [] })}\n`);
+  const daemon = await connectPromise;
+
+  const session = {
+    id: "s_end",
+    title: "Ending stream",
+    cwd: "/repo",
+    agentId: "pi",
+    agentName: "Pi",
+    driver: "pi",
+    runtimeMode: "full-access" as const,
+    status: "working" as const,
+    unread: false,
+    loaded: true,
+    depth: 0,
+    createdAt: 1,
+    lastActive: 2,
+  };
+  const attachPromise = daemon.attach({ id: session.id, cwd: "/repo", agentId: "pi" });
+  const attachReq = JSON.parse(written.at(-1)!);
+  pushStdout(`${JSON.stringify({ id: attachReq.id, type: "attached", session })}\n`);
+  const attached = await attachPromise;
+
+  const seen: string[] = [];
+  const onRecords = attached.transport.onRecords;
+  expect(typeof onRecords).toBe("function");
+  onRecords!((record) => {
+    const type = (record as { type: string }).type;
+    seen.push(type);
+    if (type === "message_update") attached.transport.end();
+  });
+  await new Promise<void>((resolve) => queueMicrotask(resolve));
+
+  const lines = ["message_start", "message_update", "message_update", "message_end", "turn_end"].map((type) => JSON.stringify({ type }));
+  pushStdout(`${JSON.stringify({ type: "out_batch", sessionId: session.id, lines })}\n`);
+  await new Promise<void>((resolve) => queueMicrotask(resolve));
+
+  expect(seen).toEqual(["message_start", "message_update"]);
+});
+
+test("PiClient takes records from a transport that frames the protocol itself, never re-parsing text", async () => {
+  let pushRecords: (record: unknown) => void = () => undefined;
+  let stdoutHandlers = 0;
+  const transport: Transport = {
+    write: () => undefined,
+    onStdout: () => void (stdoutHandlers += 1),
+    onRecords: (handler) => void (pushRecords = handler),
+    onStderr: () => undefined,
+    onExit: () => undefined,
+    end: () => undefined,
+    kill: () => undefined,
+  };
+  const events: Array<Record<string, unknown>> = [];
+  const responses: Array<Record<string, unknown>> = [];
+  const client = new PiClient(transport, {
+    onEvent: (event) => events.push(event as unknown as Record<string, unknown>),
+    onResponse: (record) => responses.push(record as unknown as Record<string, unknown>),
+    onUiRequest: () => undefined,
+    onExit: () => undefined,
+  });
+  expect(stdoutHandlers).toBe(0);
+  pushRecords({ type: "message_start" });
+  pushRecords({ type: "response", id: "c1", command: "get_state", success: true, data: { ok: true } });
+  pushRecords({ type: "agent_end" });
+  pushRecords(undefined);
+  expect(events.map((event) => event.type)).toEqual(["message_start", "agent_end"]);
+  expect(responses).toEqual([{ type: "response", id: "c1", command: "get_state", success: true, data: { ok: true } }]);
+  client.close();
+});
+
 test("DaemonClient.attach delivers queue_update and blocked dialogs arriving in the same chunk as attached, and reportFile clears empty paths", async () => {
   const written: string[] = [];
   let pushStdout: (chunk: string) => void = () => undefined;
@@ -2374,6 +2545,189 @@ test("Transcript.adopt preserves === row and display-row references for unchange
   // Unique ids preserved, and Turn 2's bash call kept its `item_0` id and exact `===` row reference!
   expect(new Set(shifted.rows().map((r) => r.id)).size).toBe(shifted.rows().length);
   expect(shiftedTools[1]).toBe(beforeRows.find((r) => r.kind === "tool"));
+});
+
+test("Transcript.adopt's shared-prefix fast path pairs and renames exactly as the whole-array matcher", () => {
+  // A warm switch reloads a conversation whose leading rows the reader already
+  // has on screen. The shortcut pairs those positionally and runs the signature
+  // matching on the diverged tail only; every case below must come out exactly as
+  // the whole-array matcher does, ids included (INV-20).
+  const history = (turns: number, salt = "") => {
+    const out: unknown[] = [];
+    for (let t = 0; t < turns; t++) {
+      out.push(
+        { role: "user", content: `Question ${t}${salt}`, timestamp: t * 10 + 1 },
+        {
+          role: "assistant",
+          stopReason: "toolUse",
+          content: [
+            { type: "thinking", thinking: `Weighing ${t}${salt}` },
+            { type: "toolCall", id: `call_${t}`, name: "read", arguments: { path: `f${t}.ts`, offset: 1 } },
+          ],
+          timestamp: t * 10 + 2,
+        },
+        { role: "toolResult", toolCallId: `call_${t}`, toolName: "read", content: [{ type: "text", text: `out ${t}${salt}` }], isError: false, timestamp: t * 10 + 3 },
+        { role: "assistant", stopReason: "stop", content: [{ type: "text", text: `Answer ${t}${salt}` }], timestamp: t * 10 + 4 },
+      );
+    }
+    return out;
+  };
+  /** Both matchers over the same pair of loads: the shortcut may change nothing at all. */
+  const compare = (before: unknown[], fresh: unknown[]) => {
+    const shown = new Transcript();
+    shown.load(before as never, false);
+    const beforeRows = shown.rows();
+    const fast = new Transcript();
+    fast.load(fresh as never, false);
+    fast.adopt(beforeRows);
+    const full = new Transcript();
+    full.load(fresh as never, false);
+    full.adopt(beforeRows, { full: true });
+    // Each fresh load mints its own ids for unpaired rows, so pair by which row of
+    // the conversation on screen each result took: the fast and full matchers must
+    // agree on that for every row, and on what every row then says.
+    const shared = new Map(beforeRows.map((row, at) => [row.id, at]));
+    const shape = (transcript: Transcript) => transcript.rows().map((row) => `${row.kind}:${shared.get(row.id) ?? "-"}`);
+    const words = (transcript: Transcript) => transcript.rows().map((row) => ("text" in row ? row.text : "output" in row ? row.output : ""));
+    expect(shape(fast)).toEqual(shape(full));
+    expect(words(fast)).toEqual(words(full));
+    return { beforeRows, fast };
+  };
+
+  // A shared prefix with one appended turn: every row the reader already had keeps
+  // its id and its exact object, and the new tail keeps its freshly minted one.
+  const appended = compare(history(6), [...history(6), { role: "user", content: "and one more", timestamp: 99 }]);
+  for (let i = 0; i < appended.beforeRows.length; i++) {
+    expect(appended.fast.rows()[i]).toBe(appended.beforeRows[i]);
+    expect(appended.fast.rows()[i].id).toBe(appended.beforeRows[i].id);
+  }
+  expect(appended.fast.rows().at(-1)).toMatchObject({ kind: "user", text: "and one more" });
+  expect(appended.fast.rows().at(-1)!.id).not.toBe(appended.beforeRows.at(-1)!.id);
+
+  // Mid-conversation edits diverge in the middle: the rows before and after the
+  // edited one still pair up (as the same objects), so the reader keeps every fold
+  // and cell they had, and only the rewritten row takes a minted id.
+  const edited = history(6);
+  edited[11] = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Answer 2, rewritten" }], timestamp: 24 };
+  const midEdit = compare(history(6), edited);
+  for (let i = 0; i < midEdit.beforeRows.length; i++) {
+    if (i === 11) continue;
+    expect(midEdit.fast.rows()[i]).toBe(midEdit.beforeRows[i]);
+  }
+  expect(midEdit.fast.rows()[11]).toMatchObject({ kind: "text", text: "Answer 2, rewritten" });
+  expect(midEdit.fast.rows()[11].id).not.toBe(midEdit.beforeRows[11].id);
+
+  // Wholly different conversations share no prefix, so the whole array is matched.
+  compare(history(5, ""), history(5, " other"));
+
+  // A message the reader already had and the new tail says leaves its signature on
+  // both sides of the boundary: the shortcut stands down and the whole array pairs.
+  const repeated = [
+    { role: "user", content: "continue", timestamp: 1 },
+    { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "First reply" }], timestamp: 2 },
+    { role: "user", content: "continue", timestamp: 3 },
+    { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Second reply" }], timestamp: 4 },
+  ];
+  compare(repeated, [...repeated, { role: "user", content: "continue", timestamp: 5 }]);
+  compare(repeated, [repeated[0], repeated[1], repeated[2], { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Second reply, edited" }], timestamp: 4 }]);
+});
+
+test("Transcript.adopt's shortcut and the whole-array matcher agree on a tool row with no wire id (INV-20)", () => {
+  // A tool row an engine sent without a `toolCallId` carries no wire identity:
+  // `signature` keys it by its minted row id, so the whole-array matcher can
+  // never pair two loads of it. The shared-prefix shortcut must not pair it
+  // positionally either — doing so renames a row the reference matcher leaves
+  // newly minted, and the reader's cell (and its fold) moves to another id.
+  const say = (transcript: Transcript, text: string, at: number) => {
+    transcript.apply({ type: "message_start", message: { role: "user", content: text, timestamp: at } } as never);
+    transcript.apply({ type: "message_end", message: { role: "user", content: text, timestamp: at } } as never);
+  };
+  const withTool = () => {
+    const transcript = new Transcript();
+    say(transcript, "run it", 1);
+    // No `toolCallId` at all: this engine event carried none.
+    transcript.apply({ type: "tool_execution_start", toolName: "read", args: { path: "a.ts" } } as never);
+    transcript.apply({ type: "tool_execution_end", toolName: "read", result: { content: [{ type: "text", text: "ok" }] }, isError: false } as never);
+    transcript.apply({ type: "agent_settled" } as never);
+    say(transcript, "and one more", 2);
+    return transcript;
+  };
+  const liveRows = withTool().rows();
+  const toolAt = liveRows.findIndex((row) => row.kind === "tool");
+  expect(toolAt).toBeGreaterThan(0);
+  expect((liveRows[toolAt] as { callId?: string }).callId).toBe(undefined);
+  // The same row as *another* load minted it: the same picture, no wire id, an id of its own.
+  const before = liveRows.map((row, at) => (at === toolAt ? ({ ...row, id: `${row.id}~other-load` } as Row) : row));
+
+  const fresh = () => {
+    const transcript = withTool();
+    say(transcript, "one more turn", 3);
+    return transcript;
+  };
+  const fast = fresh();
+  fast.adopt(before);
+  const full = fresh();
+  full.adopt(before, { full: true });
+
+  // Which row of the load on screen each result took: both matchers must agree,
+  // and neither may take the tool row whose signature carries a foreign id.
+  const shared = new Map(before.map((row, at) => [row.id, at]));
+  const shape = (transcript: Transcript) => transcript.rows().map((row) => (shared.has(row.id) ? shared.get(row.id) : "-"));
+  expect(shape(fast)).toEqual(shape(full));
+  expect(shape(fast)[toolAt]).toBe("-");
+});
+
+test("Transcript.adopt's shortcut agrees with the whole-array matcher across random reloads", () => {
+  // Deterministic pseudo-random conversation reloads: same content re-minted, an
+  // appended turn, an edited answer, a turn dropped from the middle, repeated short
+  // prompts on both sides of the boundary. Whatever the shape, the shortcut may not
+  // pair or rename a single row differently from the whole-array matcher (INV-20).
+  let seed = 20240607;
+  const rnd = (n: number) => {
+    seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+    return seed % n;
+  };
+  const prompts = ["continue", "ok", "Question A", "Question B", "and then?"];
+  const answers = ["Sure.", "Done.", "Answer A.", "Another answer."];
+  const user = (text: string, at: number) => ({ role: "user", content: text, timestamp: at });
+  const reply = (text: string, at: number) => ({ role: "assistant", stopReason: "stop", content: [{ type: "text", text }], timestamp: at });
+  const conversation = (turns: number) => {
+    const out: unknown[] = [];
+    for (let t = 0; t < turns; t++) {
+      out.push(user(prompts[rnd(prompts.length)], t * 10 + 1), reply(answers[rnd(answers.length)], t * 10 + 2));
+    }
+    return out;
+  };
+  const shown = new Transcript();
+  const reload = (messages: unknown[]) => {
+    const transcript = new Transcript();
+    transcript.load(messages as never, false);
+    return transcript;
+  };
+  const texts = (transcript: Transcript) => transcript.rows().map((row) => ("text" in row ? row.text : ""));
+
+  for (let round = 0; round < 30; round++) {
+    const base = conversation(2 + rnd(4));
+    shown.load(base as never, false);
+    const beforeRows = shown.rows();
+    const fresh = base.map((message) => ({ ...(message as object) }));
+    if (rnd(2) === 0) fresh.push(user(prompts[rnd(prompts.length)], 900 + round));
+    if (rnd(3) === 0 && fresh.length > 2) fresh[fresh.length - 1] = reply(`${answers[rnd(answers.length)]} (rewritten)`, 950 + round);
+    if (rnd(5) === 0 && fresh.length > 4) fresh.splice(2 + rnd(fresh.length - 4), 2);
+
+    const fast = reload(fresh);
+    fast.adopt(beforeRows);
+    const full = reload(fresh);
+    full.adopt(beforeRows, { full: true });
+
+    // The same pairing (which row of the conversation on screen each result took,
+    // or none) and the same words in the same order.
+    expect(texts(fast)).toEqual(texts(full));
+    expect(fast.rows().length).toBe(full.rows().length);
+    const shared = new Map(beforeRows.map((row, at) => [row.id, at]));
+    const kept = (transcript: Transcript) => transcript.rows().map((row) => shared.get(row.id) ?? "-");
+    expect(kept(fast)).toEqual(kept(full));
+  }
 });
 
 test("live whitespace-only thinking/text blocks are cleaned up on message_end so stashed transcripts match history", () => {

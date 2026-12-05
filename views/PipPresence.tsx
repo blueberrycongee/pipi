@@ -1,5 +1,5 @@
 import { Animated, Canvas, cleanup, colorScheme, computed, createAnimatedValue, effect, keymap, Path2D, reduceMotion, Scroll, signal, Text, token, untracked, View } from "nsh";
-import type { CanvasRenderingContext2D, CompositeAnimation, JSX, ScrollRef, ViewRef } from "nsh";
+import type { AnimatedValue, CanvasRenderingContext2D, CompositeAnimation, JSX, ScrollRef, ViewRef } from "nsh";
 import { Button as BaseButton, Popover, TextView } from "nsh/base";
 import { Menu } from "nsh/desktop";
 import { activeLanguage, tf, tr } from "../lib/i18n";
@@ -60,6 +60,7 @@ import {
 } from "../ui/motion";
 import { traceMotion } from "../ui/motion-trace";
 import { activeThrowFlights, noteThrowWorkingFooterHeight, type SmsThrowSurface } from "../ui/pip-throw";
+import { lazyAnimated } from "../ui/Reveal";
 import { FOCUS_RING, HOVER_REVEAL, POPUP, PRESS, PRESS_SCALE } from "../ui/styles";
 import { uiType } from "../ui/typography";
 import { PersonaAvatar } from "./PersonaAvatar";
@@ -72,8 +73,11 @@ const EDIT_HISTORY_SPRING_DAMPING = 26;
 
 export function useEditHistoryReveal(rowId: () => string, open: () => boolean) {
   const height = signal(0);
-  const opacity = createAnimatedValue(0);
-  const translateY = createAnimatedValue(3);
+  // The fade and glide are created by the first open (or the first read of `style`):
+  // a bubble whose edit history stays folded holds no native node for either.
+  const fade = lazyAnimated(() => 0, "edit-history-reveal");
+  const glide = lazyAnimated(() => 3, "edit-history-reveal");
+  let appliedStyle: { opacity: AnimatedValue; transform: { translateY: AnimatedValue }[] } | undefined;
   let trackedId = "";
   let currentOpen = false;
   let measured = 0;
@@ -124,6 +128,8 @@ export function useEditHistoryReveal(rowId: () => string, open: () => boolean) {
   const animateOpen = (nextOpen: boolean) => {
     measureSnap = false;
     target = nextOpen ? measured : 0;
+    const opacity = fade.get();
+    const translateY = glide.get();
     void opacity.stop();
     void translateY.stop();
     if (untracked(reduceMotion)) {
@@ -143,6 +149,15 @@ export function useEditHistoryReveal(rowId: () => string, open: () => boolean) {
   };
 
   const snapOpen = (nextOpen: boolean) => {
+    // A folded history that has never been open has no channels to snap, and none to create.
+    // An already-open history on mount or cell recycle must allocate and snap to visible (1 / 0)
+    // so it never paints invisible at full expanded height.
+    if (!nextOpen && !fade.peek()) {
+      settle(0);
+      return;
+    }
+    const opacity = fade.get();
+    const translateY = glide.get();
     void opacity.stop();
     void translateY.stop();
     opacity.set(nextOpen ? 1 : 0);
@@ -170,13 +185,22 @@ export function useEditHistoryReveal(rowId: () => string, open: () => boolean) {
 
   cleanup(() => {
     stopFrame();
-    void opacity.stop();
-    void translateY.stop();
+    fade.stop();
+    glide.stop();
   });
 
   return {
     height,
-    style: { opacity, transform: [{ translateY }] },
+    get style() {
+      const opacity = fade.peek();
+      const translateY = glide.peek();
+      if (opacity && translateY) return (appliedStyle ??= { opacity, transform: [{ translateY }] });
+      // An opening history paints from its own hidden pose on the very first frame;
+      // one that stayed folded has no pose to paint (and nothing to paint it with).
+      if (!open()) return undefined;
+      const opened = { opacity: fade.get(), transform: [{ translateY: glide.get() }] };
+      return (appliedStyle = opened);
+    },
     measure(contentHeight: number) {
       if (contentHeight <= 0) return;
       measured = contentHeight;
@@ -185,7 +209,7 @@ export function useEditHistoryReveal(rowId: () => string, open: () => boolean) {
         return;
       }
       target = contentHeight;
-      if (measureSnap) {
+      if (measureSnap || untracked(reduceMotion)) {
         measureSnap = false;
         settle(contentHeight);
         return;
@@ -913,6 +937,47 @@ export function PipWorkingFooter(props: { anchor?: (node: ViewRef | undefined) =
   );
 }
 
+let companionEntranceAllocations = 0;
+
+/** Test-only: how many companion `AnimatedValue`s `PipCompanionAvatar` has allocated. */
+export function _pipCompanionEntranceAllocationsForProbe(): number {
+  return companionEntranceAllocations;
+}
+
+/**
+ * Companion avatar mounted only for a cluster's tail bubble (`props.row.pip.tail`).
+ * Mid-cluster bubbles never mount this view (0 companion `AnimatedValue`s at rest),
+ * while a recycled `<List>` cell transitioning `false -> true` mounts fresh at its
+ * starting pose and plays the companion entrance cleanly.
+ */
+function PipCompanionAvatar(props: {
+  row: PipBubbleRow;
+  presence?: PipPresenceScope;
+  processOpen?: () => boolean;
+  onToggleProcess?: () => void;
+}) {
+  companionEntranceAllocations += 3;
+  const avatarEntrance = useSmsCompanionEntrance(
+    () => props.row.id,
+    {
+      enabled: () => props.row.pip.tail === true,
+      skip: () => Boolean(props.row.edited) || isRowSeen(props.row.rowId),
+      stagger: () => props.row.bubbleIndex,
+    },
+  );
+  return (
+    <View style={avatarEntrance}>
+      <PipAvatarBadge
+        presence={props.presence}
+        rowId={() => props.row.id}
+        turnMeta={() => props.row.pip.meta}
+        processOpen={props.processOpen}
+        onToggleProcess={props.onToggleProcess}
+      />
+    </View>
+  );
+}
+
 /**
  * One iMessage-style incoming SMS bubble from Pip:
  * - Soft neutral gray bubble (`bg-sms-incoming`) with cluster-aware corner radii
@@ -968,14 +1033,6 @@ export function PipBubbleView(props: {
     () => props.row.id,
     () => "left",
     {
-      skip: () => Boolean(props.row.edited) || isRowSeen(props.row.rowId),
-      stagger: () => props.row.bubbleIndex,
-    },
-  );
-  const avatarEntrance = useSmsCompanionEntrance(
-    () => props.row.id,
-    {
-      enabled: () => props.row.pip.tail === true,
       skip: () => Boolean(props.row.edited) || isRowSeen(props.row.rowId),
       stagger: () => props.row.bubbleIndex,
     },
@@ -1077,10 +1134,24 @@ export function PipBubbleView(props: {
 
   // In-place edit transition: the words stay put while a soft sheen passes over
   // the bubble, then the replacement lands with one short fade and one final sweep.
+  // None of the three channels exists until this bubble actually edits: a settled
+  // bubble (or a recycled cell that never edited) holds no node for them.
   const editingInPlace = computed(() => props.row.editing === true);
-  const editContentOpacity = createAnimatedValue(1);
-  const editSweepX = createAnimatedValue(-96);
-  const revealSweepX = createAnimatedValue(-96);
+  const editContentOpacity = lazyAnimated(() => 1, "pip-bubble-edit");
+  const editSweepX = lazyAnimated(() => -96, "pip-bubble-edit");
+  const revealSweepX = lazyAnimated(() => -96, "pip-bubble-edit");
+  /** The words' ink while an edit plays; absent (full ink) until one ever does. */
+  const editInkStyle = () => {
+    const ink = editContentOpacity.peek();
+    return ink ? { opacity: ink } : undefined;
+  };
+  /** Drops the words back to a given ink without creating the channel for a row that never edits. */
+  const settleEditInk = (value: number) => {
+    const ink = editContentOpacity.peek();
+    if (!ink) return;
+    void ink.stop();
+    ink.set(value);
+  };
   const editBubbleWidth = signal(180);
   const revealSweepMounted = signal(false);
   let editRevealSeq = 0;
@@ -1118,9 +1189,10 @@ export function PipBubbleView(props: {
     const mine = ++editRevealSeq;
     clearTimeout(editRevealTimer);
     editRevealAnim?.stop();
-    revealSweepX.set(-bar);
+    const sweep = revealSweepX.get();
+    sweep.set(-bar);
     revealSweepMounted.set(true);
-    const anim = Animated.keyframes(revealSweepX, {
+    const anim = Animated.keyframes(sweep, {
       keyframes: [
         { offset: 0, value: -bar, easing: "easeInOut" },
         { offset: 1, value: width + 8 },
@@ -1157,8 +1229,7 @@ export function PipBubbleView(props: {
         editVersionsSeen = versionCount;
         editCopySeen = copyText;
         stopEditReveal();
-        void editContentOpacity.stop();
-        editContentOpacity.set(1);
+        settleEditInk(1);
         return;
       }
       const versionsIncreased = versionCount > editVersionsSeen;
@@ -1170,26 +1241,30 @@ export function PipBubbleView(props: {
       editCopySeen = copyText;
       const still = reduced || !foreground || !active;
       if (editing) {
-        void editContentOpacity.stop();
+        const ink = editContentOpacity.get();
+        void ink.stop();
         const target = reduced ? 0.78 : 0.66;
-        if (still) editContentOpacity.set(target);
-        else void editContentOpacity.timing(target, { duration: 180, easing: "easeInOut" });
+        if (still) ink.set(target);
+        else void ink.timing(target, { duration: 180, easing: "easeInOut" });
         return;
       }
       if (reveal) {
-        void editContentOpacity.stop();
-        if (still) editContentOpacity.set(1);
+        const ink = editContentOpacity.get();
+        void ink.stop();
+        if (still) ink.set(1);
         else {
-          editContentOpacity.set(0.58);
-          void editContentOpacity.timing(1, { duration: 240, easing: EASING.signature });
+          ink.set(0.58);
+          void ink.timing(1, { duration: 240, easing: EASING.signature });
         }
         playEditReveal(reduced, foreground, active);
         return;
       }
       if (editingCleared) {
-        void editContentOpacity.stop();
-        if (still) editContentOpacity.set(1);
-        else void editContentOpacity.timing(1, { duration: 180, easing: EASING.signature });
+        const ink = editContentOpacity.peek();
+        if (!ink) return;
+        void ink.stop();
+        if (still) ink.set(1);
+        else void ink.timing(1, { duration: 180, easing: EASING.signature });
       }
     });
   });
@@ -1199,10 +1274,11 @@ export function PipBubbleView(props: {
     const reduced = reduceMotion();
     untracked(() => {
       stopEditReveal();
-      void editContentOpacity.stop();
-      editContentOpacity.set(props.row.editing === true ? (reduced ? 0.78 : 0.66) : 1);
-      void editSweepX.stop();
-      void revealSweepX.stop();
+      // A frozen window lands the words where they stand; a row that never edited
+      // has no ink channel to land (and must not create one here).
+      settleEditInk(props.row.editing === true ? (reduced ? 0.78 : 0.66) : 1);
+      editSweepX.stop();
+      revealSweepX.stop();
     });
   });
 
@@ -1213,11 +1289,17 @@ export function PipBubbleView(props: {
     const width = editWidth();
     const bar = editBarWidth(width);
     if (!active || reduced || !foreground) {
-      editSweepX.set(-bar);
+      // The sheen is not on screen: only a bubble that lit it owns a channel to park.
+      untracked(() => {
+        const parked = editSweepX.peek();
+        if (parked) void parked.stop();
+        parked?.set(-bar);
+      });
       return;
     }
-    editSweepX.set(-bar);
-    const anim = Animated.keyframes(editSweepX, {
+    const sweep = editSweepX.get();
+    sweep.set(-bar);
+    const anim = Animated.keyframes(sweep, {
       keyframes: [
         { offset: 0, value: -bar, easing: "easeInOut" },
         { offset: 1, value: width + 8 },
@@ -1232,9 +1314,9 @@ export function PipBubbleView(props: {
 
   cleanup(() => {
     stopEditReveal();
-    void editContentOpacity.stop();
-    void editSweepX.stop();
-    void revealSweepX.stop();
+    editContentOpacity.stop();
+    editSweepX.stop();
+    revealSweepX.stop();
   });
 
   const editOverlays = () => (
@@ -1247,7 +1329,7 @@ export function PipBubbleView(props: {
           <If when={!reduceMotion()}>
             <View
               class="pointer-events-none absolute inset-y-0"
-              style={{ width: editBarWidth(), backgroundImage: editSweepGradient(), transform: [{ translateX: editSweepX }] }}
+              style={{ width: editBarWidth(), backgroundImage: editSweepGradient(), transform: [{ translateX: editSweepX.get() }] }}
             />
           </If>
         </View>
@@ -1259,7 +1341,7 @@ export function PipBubbleView(props: {
         >
           <View
             class="pointer-events-none absolute inset-y-0"
-            style={{ width: editBarWidth(), backgroundImage: editSweepGradient(), transform: [{ translateX: revealSweepX }] }}
+            style={{ width: editBarWidth(), backgroundImage: editSweepGradient(), transform: [{ translateX: revealSweepX.get() }] }}
           />
         </View>
       </If>
@@ -1281,12 +1363,11 @@ export function PipBubbleView(props: {
 
   return (
     <View class="group flex-row items-end gap-3">
-      <View class="w-7 shrink-0 pb-0.5" style={avatarEntrance}>
+      <View class="w-7 shrink-0 pb-0.5">
         <If when={props.row.pip.tail}>
-          <PipAvatarBadge
+          <PipCompanionAvatar
+            row={props.row}
             presence={props.presence}
-            rowId={() => props.row.id}
-            turnMeta={() => props.row.pip.meta}
             processOpen={props.processOpen}
             onToggleProcess={props.onToggleProcess}
           />
@@ -1329,9 +1410,14 @@ export function PipBubbleView(props: {
                   onLayout={(e) => { historyContentHeight = e.bounds.size.height; syncHistoryScrollable(); }}
                   onWheel={historyScrollable() ? historyWheel : undefined}
                 >
-                  <Each of={editVersions().slice(0, -1)} key={(version, index) => `${props.row.id}:${index}:${version.at}:${version.content.length}`}>
-                    {(version, index) => <PipEditHistoryVersion row={props.row} version={version()} index={index()} />}
-                  </Each>
+                  {/* The unfolded history is the only thing this stack can show: while the
+                      history is folded shut its versions are not mounted at all, so a settled
+                      bubble lays out (and parses) no edit copies it never reveals. */}
+                  <If when={historyOpen() || historyReveal.height() > 0}>
+                    <Each of={editVersions().slice(0, -1)} key={(version, index) => `${props.row.id}:${index}:${version.at}:${version.content.length}`}>
+                      {(version, index) => <PipEditHistoryVersion row={props.row} version={version()} index={index()} />}
+                    </Each>
+                  </If>
                 </View>
               </Scroll>
             </View>
@@ -1362,7 +1448,7 @@ export function PipBubbleView(props: {
                 <If when={props.row.pip.tail}>
                   <BubbleTail side="left" tone="sms-incoming" />
                 </If>
-                <PipBubbleBlocks row={props.row} style={{ opacity: editContentOpacity }} />
+                <PipBubbleBlocks row={props.row} style={editInkStyle()} />
                 {editOverlays()}
               </View>
             }
@@ -1371,7 +1457,7 @@ export function PipBubbleView(props: {
               {personaInteractive() ? <PipMessageAdornments scope={personaScope()} target={messageTarget()} side="left" /> : null}
               {personaInteractive() ? <PipMessageHoverActions side="left" onPress={openPersonaActions} /> : null}
               {copyReplyAction()}
-              <PipBubbleBlocks row={props.row} style={{ opacity: editContentOpacity }} />
+              <PipBubbleBlocks row={props.row} style={editInkStyle()} />
               {editOverlays()}
             </View>
           </If>

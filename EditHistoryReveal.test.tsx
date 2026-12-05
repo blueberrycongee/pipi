@@ -26,3 +26,20 @@ test("the first edit-history expansion animates even when opening beats the firs
   await app.wait(1000);
   expect(height(app)).toBe(120);
 });
+
+test("opening folded edit history under reduceMotion() snaps straight to the measured height without springing", async () => {
+  const app = await open("./dev/EditHistoryRevealStage.tsx", {
+    width: 360,
+    height: 240,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    clock: {},
+  });
+
+  // At 100ms the stage opens and measures 120pt in the same turn. With reduced
+  // motion enabled, the first layout measurement must snap straight to 120pt
+  // instead of starting the spring animation.
+  await app.wait(116);
+  expect(height(app)).toBe(120);
+});

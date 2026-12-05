@@ -1,5 +1,5 @@
 import { batch, cleanup, computed, context, createAnimatedValue, effect, Overlay, reduceMotion, signal, untracked, View } from "nsh";
-import type { JSX, ViewStyle } from "nsh";
+import type { AnimatedValue, JSX, ViewStyle } from "nsh";
 import { Button as BaseButton, Collapsible } from "nsh/base";
 import { DURATION, EASING } from "./motion";
 import { GLASS_REGULAR, POPUP, SCRIM } from "./styles";
@@ -112,9 +112,118 @@ export function keepLast<T>(read: () => T | undefined, initial?: T): KeptLast<T>
 }
 
 /**
+ * An animated channel that only comes into being once something actually moves.
+ * A recycled `List` cell that never animates — an idle status badge, a settled
+ * label — then holds no native node at all, while the first real move allocates
+ * it at exactly the value it would have been created with eagerly.
+ */
+export interface LazyAnimated {
+  /** The value, created at `initial` on first use. */
+  get(): AnimatedValue;
+  /** The value if it exists yet; reading never creates one. */
+  peek(): AnimatedValue | undefined;
+  /** Stops what it is playing, without creating it. */
+  stop(): void;
+}
+
+const lazyAnimatedCounts = new Map<string, number>();
+
+/** Test-only: how many native animated nodes `label`'s lazy channels have created. */
+export function _lazyAnimatedAllocationsForProbe(label: string): number {
+  return lazyAnimatedCounts.get(label) ?? 0;
+}
+
+/** A channel created on first use, `label` counting it for the allocation tests. */
+export function lazyAnimated(initial: () => number, label = "animated"): LazyAnimated {
+  // The channel's own "is it there yet" signal: a style that shows the channel only
+  // once it exists (an edited bubble's ink, a rolling label's glide) reads `peek()`
+  // and follows the swap when the first real move creates it. A signal is not a
+  // native node — what these channels save is the compositor's.
+  const made = signal<AnimatedValue | undefined>(undefined);
+  return {
+    get() {
+      let value = untracked(made);
+      if (!value) {
+        value = createAnimatedValue(initial());
+        lazyAnimatedCounts.set(label, (lazyAnimatedCounts.get(label) ?? 0) + 1);
+        made.set(value);
+      }
+      return value;
+    },
+    peek: () => made(),
+    stop() {
+      void untracked(made)?.stop();
+    },
+  };
+}
+
+/**
+ * The machine behind `<Presence>`, on accessors so it can be driven (and its
+ * allocations counted) outside a mounted view.
+ */
+export function presenceMotion(
+  show: () => boolean,
+  options: { duration?: () => number | undefined; scaleFrom?: () => number | undefined } = {},
+) {
+  const enterMs = () => options.duration?.() ?? DURATION.fast;
+  const exitMs = () => Math.round(enterMs() * 0.8);
+  const fromScale = () => options.scaleFrom?.() ?? 0.78;
+  const initiallyShown = untracked(show);
+  const mounted = signal(initiallyShown);
+  const opacity = lazyAnimated(() => (initiallyShown ? 1 : 0), "presence");
+  const scale = lazyAnimated(() => (initiallyShown ? 1 : fromScale()), "presence");
+  let wasShown = initiallyShown;
+  let seq = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  effect(() => {
+    const now = show();
+    if (now === wasShown) return;
+    wasShown = now;
+    const mySeq = ++seq;
+    clearTimeout(timer);
+    // Reversals continue from the live values — a mid-exit re-show dips back up,
+    // never snapping a visible indicator to 0 first (`FloatingLayer`'s pattern).
+    const o = opacity.get();
+    const s = scale.get();
+    void o.stop();
+    void s.stop();
+    if (untracked(reduceMotion)) {
+      o.set(now ? 1 : 0);
+      s.set(now ? 1 : untracked(fromScale));
+      mounted.set(now);
+      return;
+    }
+    const s0 = untracked(fromScale);
+    if (now) {
+      mounted.set(true);
+      void o.timing(1, { duration: untracked(enterMs), easing: EASING.entrance });
+      void s.timing(1, { duration: untracked(enterMs), easing: EASING.entrance });
+    } else {
+      const ms = untracked(exitMs);
+      void o.timing(0, { duration: ms, easing: EASING.exit });
+      void s.timing(s0, { duration: ms, easing: EASING.exit });
+      timer = setTimeout(() => {
+        if (seq === mySeq) mounted.set(false);
+      }, ms + 16);
+    }
+  });
+
+  cleanup(() => {
+    clearTimeout(timer);
+    opacity.stop();
+    scale.stop();
+  });
+
+  return { mounted, opacity, scale };
+}
+
+/**
  * Standard inline presence for fixed-slot indicators (such as a row's running
  * Pip or status badge) whose enter/exit does not reflow sibling heights:
  * fades and scales in on show, fades and scales out before unmounting on hide.
+ * Its native nodes are created by the first show — an indicator that never
+ * appeared holds none — and never during an exit.
  */
 export function Presence(props: {
   show: boolean;
@@ -125,61 +234,15 @@ export function Presence(props: {
   accessibilityLabel?: string;
   children: JSX.Element;
 }) {
-  const enterMs = () => props.duration ?? DURATION.fast;
-  const exitMs = () => Math.round(enterMs() * 0.8);
-  const fromScale = () => props.scaleFrom ?? 0.78;
-  const initiallyShown = untracked(() => props.show);
-  const mounted = signal(initiallyShown);
-  const opacity = createAnimatedValue(initiallyShown ? 1 : 0);
-  const scale = createAnimatedValue(initiallyShown ? 1 : fromScale());
-  let wasShown = initiallyShown;
-  let seq = 0;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-
-  effect(() => {
-    const now = props.show;
-    if (now === wasShown) return;
-    wasShown = now;
-    const mySeq = ++seq;
-    clearTimeout(timer);
-    // Reversals continue from the live values — a mid-exit re-show dips back up,
-    // never snapping a visible indicator to 0 first (`FloatingLayer`'s pattern).
-    void opacity.stop();
-    void scale.stop();
-    if (untracked(reduceMotion)) {
-      opacity.set(now ? 1 : 0);
-      scale.set(now ? 1 : untracked(fromScale));
-      mounted.set(now);
-      return;
-    }
-    const s0 = untracked(fromScale);
-    if (now) {
-      mounted.set(true);
-      void opacity.timing(1, { duration: untracked(enterMs), easing: EASING.entrance });
-      void scale.timing(1, { duration: untracked(enterMs), easing: EASING.entrance });
-    } else {
-      const ms = untracked(exitMs);
-      void opacity.timing(0, { duration: ms, easing: EASING.exit });
-      void scale.timing(s0, { duration: ms, easing: EASING.exit });
-      timer = setTimeout(() => {
-        if (seq === mySeq) mounted.set(false);
-      }, ms + 16);
-    }
-  });
-
-  cleanup(() => {
-    clearTimeout(timer);
-    void opacity.stop();
-    void scale.stop();
-  });
+  const motion = presenceMotion(() => props.show, { duration: () => props.duration, scaleFrom: () => props.scaleFrom });
 
   return (
-    <If when={mounted()}>
+    <If when={motion.mounted()}>
       <View
         testID={props.testID}
         class={`${props.class ?? ""}${props.show ? "" : " pointer-events-none"}`}
         accessibilityLabel={props.accessibilityLabel}
-        style={{ opacity, transform: [{ scale }] }}
+        style={{ opacity: motion.opacity.get(), transform: [{ scale: motion.scale.get() }] }}
       >
         {props.children}
       </View>
