@@ -8,6 +8,22 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { connectDaemon } from "./daemon-client.mjs";
 
+/** A boot-time agent probe can still be writing its cache while a daemon test
+ *  tears down; remove once it has settled instead of racing the child. */
+const removeTmp = async (dir) => {
+  for (let attempt = 0; attempt < 40; attempt++) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      if (error.code !== "ENOTEMPTY" && error.code !== "EBUSY") throw error;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
+};
+
+
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FAKE_ACP = path.join(__dirname, "..", "dev", "fake-acp.mjs");
@@ -177,7 +193,7 @@ function settledEvents(ctrl, sessionId) {
 
 test("shared external bridge host multiplexes concurrent sessions with no cross-talk", async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-host-mux-"));
-  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  t.after(() => removeTmp(tmp));
   const home = path.join(tmp, "home");
   const cwd = path.join(tmp, "work");
   fs.mkdirSync(cwd, { recursive: true });
@@ -211,7 +227,7 @@ test("shared external bridge host multiplexes concurrent sessions with no cross-
 
 test("SIGKILLing the shared host fails only external sessions; pi survives and the next external run starts a fresh host", async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-host-crash-"));
-  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  t.after(() => removeTmp(tmp));
   const home = path.join(tmp, "home");
   const cwd = path.join(tmp, "work");
   fs.mkdirSync(cwd, { recursive: true });
@@ -248,7 +264,20 @@ test("SIGKILLing the shared host fails only external sessions; pi survives and t
 
 test("PIPI_ISOLATED_EXTERNAL_BRIDGE=1 keeps the one-process-per-session escape hatch", async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-host-isolated-"));
-  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  // An agent probe child can still be creating its cache directory while the
+  // daemon exits; remove once it has settled instead of racing it.
+  t.after(async () => {
+    for (let attempt = 0; attempt < 40; attempt++) {
+      try {
+        fs.rmSync(tmp, { recursive: true, force: true });
+        return;
+      } catch (error) {
+        if (error.code !== "ENOTEMPTY" && error.code !== "EBUSY") throw error;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
   const home = path.join(tmp, "home");
   const cwd = path.join(tmp, "work");
   fs.mkdirSync(cwd, { recursive: true });
@@ -267,7 +296,7 @@ test("PIPI_ISOLATED_EXTERNAL_BRIDGE=1 keeps the one-process-per-session escape h
 
 test("sessions.jsonl compacts itself at runtime after crossing the append threshold", async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-registry-compact-"));
-  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  t.after(() => removeTmp(tmp));
   const home = path.join(tmp, "home");
   const cwd = path.join(tmp, "work");
   fs.mkdirSync(cwd, { recursive: true });
@@ -305,7 +334,7 @@ test("sessions.jsonl compacts itself at runtime after crossing the append thresh
 
 test("one malformed session is isolated inside the host, siblings continue, and the empty host idles out", async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-host-isolation-"));
-  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  t.after(() => removeTmp(tmp));
   const cwd = path.join(tmp, "work");
   fs.mkdirSync(cwd, { recursive: true });
   const host = spawn(process.execPath, [path.join(__dirname, "external-bridge-host.mjs")], {

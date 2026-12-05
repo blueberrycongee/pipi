@@ -17,6 +17,7 @@ import agentUsageAsset from "../sidecar/agent-usage.mjs?url";
 import cliInstallAsset from "../sidecar/cli-install.mjs?url";
 import daemonClientAsset from "../sidecar/daemon-client.mjs?url";
 import daemonLinkAsset from "../sidecar/daemon-link.mjs?url";
+import discoverBotsAsset from "../sidecar/discover-bots.mjs?url";
 import editorsAsset from "../sidecar/editors.mjs?url";
 import envPathsAsset from "../sidecar/env-paths.mjs?url";
 import errorEchoAsset from "../sidecar/error-echo.mjs?url";
@@ -40,6 +41,7 @@ import sessionIndexAsset from "../sidecar/session-index.mjs?url";
 import syncLogAsset from "../sidecar/sync-log.mjs?url";
 import triggersAsset from "../sidecar/triggers.mjs?url";
 import usageStatsAsset from "../sidecar/usage-stats.mjs?url";
+import workspacePathAsset from "../sidecar/workspace-path.mjs?url";
 import worktreePathAsset from "../sidecar/worktree-path.mjs?url";
 import worktreeAsset from "../sidecar/worktree.mjs?url";
 import worktreeCoreAsset from "../sidecar/worktree-core.mjs?url";
@@ -51,6 +53,7 @@ export const SIDECAR_ASSETS: Record<string, string> = {
   "cli-install.mjs": cliInstallAsset,
   "daemon-client.mjs": daemonClientAsset,
   "daemon-link.mjs": daemonLinkAsset,
+  "discover-bots.mjs": discoverBotsAsset,
   "editors.mjs": editorsAsset,
   "env-paths.mjs": envPathsAsset,
   "error-echo.mjs": errorEchoAsset,
@@ -74,6 +77,7 @@ export const SIDECAR_ASSETS: Record<string, string> = {
   "sync-log.mjs": syncLogAsset,
   "triggers.mjs": triggersAsset,
   "usage-stats.mjs": usageStatsAsset,
+  "workspace-path.mjs": workspacePathAsset,
   "worktree-path.mjs": worktreePathAsset,
   "worktree.mjs": worktreeAsset,
   "worktree-core.mjs": worktreeCoreAsset,
@@ -229,10 +233,8 @@ function appDataDir(): string | undefined {
 }
 
 async function hasFiles(dir: string, names: string[]): Promise<boolean> {
-  for (const name of names) {
-    if (!(await pathExists(joinPath(dir, name)))) return false;
-  }
-  return true;
+  const results = await Promise.all(names.map((name) => pathExists(joinPath(dir, name))));
+  return results.every(Boolean);
 }
 
 export interface SidecarFile {
@@ -253,12 +255,14 @@ export function sidecarMaterialKey(version: string, build: number, files: Sideca
   return hash.digest("hex").slice(0, 16);
 }
 
-async function materializedSidecarValid(dir: string, files: Array<Pick<SidecarFile, "name">>, key?: string): Promise<boolean> {
+async function materializedSidecarValid(dir: string, files: Array<Pick<SidecarFile, "name">>, key?: string, trustStamp = false): Promise<boolean> {
   const stamp = joinPath(dir, ".complete");
-  if (!(await pathExists(stamp))) return false;
   if (key !== undefined) {
     const written = await fs.readFile(stamp, "utf8").catch(() => "");
     if (written.trim() !== key) return false;
+    if (trustStamp) return true;
+  } else if (!(await pathExists(stamp))) {
+    return false;
   }
   return hasFiles(dir, files.map((f) => f.name));
 }
@@ -276,7 +280,7 @@ async function packagedSidecarFastPath(dataDir: string, pkg: RunningPackageIdent
     if (typeof key !== "string" || !key) return undefined;
     const dir = joinPath(root, `ota-${key}`);
     const names = SIDECAR_NAMES.map((name) => ({ name }));
-    return (await materializedSidecarValid(dir, names, key)) ? dir : undefined;
+    return (await materializedSidecarValid(dir, names, key, true)) ? dir : undefined;
   } catch {
     return undefined;
   }
@@ -492,6 +496,7 @@ export const SIDECAR_FINGERPRINT_FILES = [
   "acp-form.mjs",
   "agent-usage.mjs",
   "env-paths.mjs",
+  "discover-bots.mjs",
   "editors.mjs",
   "probe-agents-core.mjs",
   "cli-install.mjs",
@@ -500,24 +505,47 @@ export const SIDECAR_FINGERPRINT_FILES = [
   "worktree-core.mjs",
   "local-path.mjs",
   "worktree-path.mjs",
+  "workspace-path.mjs",
   "worktree.mjs",
   "media-cache.mjs",
 ];
+
+let cachedFingerprintDir: string | undefined;
+let cachedFingerprintValue: string | undefined;
+let cachedFingerprintPromise: Promise<string | undefined> | undefined;
 
 /** The UI-side equivalent of `sidecarFingerprint`: content only, never the materialized directory. */
 export async function uiSidecarFingerprint(): Promise<string | undefined> {
   const dir = await sidecarDir();
   if (!dir) return undefined;
-  const hash = crypto.createHash("sha256");
-  for (const name of SIDECAR_FINGERPRINT_FILES) {
-    hash.update(name);
-    hash.update("\0");
-    try {
-      hash.update(new Uint8Array(await fs.readFile(joinPath(dir, name))));
-    } catch {}
-    hash.update("\0");
+  if (cachedFingerprintDir === dir) {
+    if (cachedFingerprintValue !== undefined) return cachedFingerprintValue;
+    if (cachedFingerprintPromise) return cachedFingerprintPromise;
   }
-  return hash.digest("hex").slice(0, 16);
+  const computing = (async () => {
+    const contents = await Promise.all(
+      SIDECAR_FINGERPRINT_FILES.map((name) => fs.readFile(joinPath(dir, name)).catch(() => undefined)),
+    );
+    const hash = crypto.createHash("sha256");
+    for (let i = 0; i < SIDECAR_FINGERPRINT_FILES.length; i++) {
+      hash.update(SIDECAR_FINGERPRINT_FILES[i]);
+      hash.update("\0");
+      const raw = contents[i];
+      if (raw !== undefined) hash.update(new Uint8Array(raw));
+      hash.update("\0");
+    }
+    const digest = hash.digest("hex").slice(0, 16);
+    if (cachedFingerprintDir === dir) cachedFingerprintValue = digest;
+    return digest;
+  })();
+  cachedFingerprintDir = dir;
+  cachedFingerprintValue = undefined;
+  cachedFingerprintPromise = computing;
+  try {
+    return await computing;
+  } finally {
+    if (cachedFingerprintPromise === computing) cachedFingerprintPromise = undefined;
+  }
 }
 
 export interface DaemonInstance {

@@ -9,6 +9,7 @@
 // "stream" (150ms between records: a run that is still going when a test looks).
 // `harness.startDelay` (ms) makes agents start and load sessions as slowly as real CLIs.
 // `harness.snapshotDelay` (ms) makes a saved session's file read as slowly as a large one does.
+// `harness.workspaceHealth` (JSON) is what the daemon's folder probe reports back.
 // `harness.daemonSessions` (JSON records) seeds the daemon's registry; a record's
 // `pendingDialogs` are the requests its blocked session replays on attach.
 // `harness.distinct` gives each saved session a history of its own, so a switch shows.
@@ -27,22 +28,33 @@
 // `harness.pickedImage` / `harness.pickedFolder` / `harness.pickedFile` answer the app's file pickers, for wallpaper and document flows.
 // `harness.editors` (JSON `[{ id, name, kind, icon? }]`) are the editors the machine "has"; every file opened outside the
 // app is then left in storage at `harness.opened` (JSON `[{ editor, path }]`, `"system"` for the system's handler).
+// `harness.discoveredBots` (JSON of `DiscoveredBot[]`) is what the bot scan finds on this "machine";
+// `harness.botScanDelay` (ms) makes that scan as slow as a cold disk's; `harness.botImportFailIds`
+// (`["hermes:default"]`) makes those bots' imports fail, so a partial import can be checked.
 // `harness.dataDir` names the app's data folder (notes are files in its `docs/`): a real one, for the tests that save.
 // `harness.files` (JSON `{path: content}`) puts real files on disk before boot: documents and notes a test names.
 // `harness.trace` (`"<ms>:<duration>"`) records the transcript's motion once a display frame from that long
 // after boot (`ui/motion-trace.ts`) and leaves the samples, as JSON, in storage at `harness.traceOut`;
 // `harness.traceFilter` is an optional regex limiting which probes it reads.
 // `harness.throwMeasureDelay` (ms) reproduces a real machine's 1–2 frame bubble-layout measurement latency.
+// `harness.throwScrollSkew` (pt) skews the first throw slot read's scroll offset, as a real machine's
+// `measure()`/scroll-feed phase lag at peak bottom-follow velocity does.
 // `harness.triggers` (JSON of a `TriggersSnapshot`, any part) seeds the automations the daemon runs and its event ledger.
 // `harness.floatingLayers` (JSON: `{ mounts, entrances }`) counts the layers built so far and those that
 // mounted already open (`LazyMount`'s first open) and entered from the hidden pose.
 // `harness.update` (JSON of FakeOptions.update) has the update checker find a new version: the card, its
 // track and its sparkles. `package: true` also offers it as a signed code package — the small
 // download the check prefers over the archive.
+// `harness.musicPlaying` (`"1"` / `"0"`) gives the machine macOS's music probe, playing or not, for Pip's
+// listening companion; `harness.musicInstant` (`"1"`) drops its holds and polls every 50ms, so a shot is
+// steady at once. `harness.then`'s `"<ms>:music:on"` / `"<ms>:music:off"` starts or stops the music, and the
+// probes read so far are left in storage at `harness.musicProbes`.
 import * as fs from "fs/promises";
 import { mount, Storage } from "nsh";
 import wallpaperPicture from "./assets/brand/dmg-background@2x.png";
-import { fakeBackend, fakeDaemonHarness, sampleHistory } from "./dev/fake-pi";
+import { fakeAudioHarness, fakeBackend, fakeDaemonHarness, sampleHistory } from "./dev/fake-pi";
+import { setListeningTimingForTest } from "./store/music";
+import { setPrefsPersistDebounceForTest } from "./store/prefs";
 import { bootEvents, boot, newSession, openSession, send, setBootProbeEnabled, setDraft, showSettings, type SettingsSection } from "./store/app";
 import { useBackend } from "./store/backend";
 import { closeTab, openTabs, selectTab, tabId } from "./store/tabs";
@@ -55,11 +67,12 @@ import { composerCaretProbe } from "./views/Composer";
 import { sidebarMetrics } from "./views/Sidebar";
 import { chatSurfaceParking } from "./views/Chat";
 import { personaCapsuleGlassProbe } from "./views/PersonaHeader";
+import { personaDrawerProbe } from "./views/PersonaInfoDrawer";
 import { tabBarGlassProbe } from "./views/TabBar";
 import { clearPipReply, pipMessageMenu } from "./store/pip-interactions";
 import { floatingLayerProbe } from "./ui/Reveal";
 import { enableMotionTrace, recordMotion } from "./ui/motion-trace";
-import { setSmsThrowMeasureDelayForHarness, smsThrowTelemetry } from "./ui/pip-throw";
+import { setSmsThrowMeasureDelayForHarness, setSmsThrowScrollSkewForHarness, smsThrowTelemetry } from "./ui/pip-throw";
 
 setBootProbeEnabled(true);
 
@@ -74,6 +87,7 @@ setInterval(() => {
   void Storage.setItem("harness.composerCaret", JSON.stringify(composerCaretProbe));
   void Storage.setItem("harness.sidebarMetrics", JSON.stringify(sidebarMetrics));
   void Storage.setItem("harness.floatingLayers", JSON.stringify(floatingLayerProbe));
+  void Storage.setItem("harness.personaDrawer", JSON.stringify(personaDrawerProbe));
   void Storage.setItem("harness.menuInstallLog", JSON.stringify(applicationMenuInstallLog));
   void Storage.setItem("harness.bootEvents", JSON.stringify(bootEvents));
 }, 50);
@@ -105,8 +119,11 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
   }
   const trace = await Storage.getItem("harness.trace");
   if (trace) enableMotionTrace();
+  const prefsDebounceRaw = await Storage.getItem("harness.prefsDebounce");
+  setPrefsPersistDebounceForTest(prefsDebounceRaw !== null ? Number(prefsDebounceRaw) : 0);
   const startDelay = Number((await Storage.getItem("harness.startDelay")) ?? 0);
   setSmsThrowMeasureDelayForHarness(Number((await Storage.getItem("harness.throwMeasureDelay")) ?? 0));
+  setSmsThrowScrollSkewForHarness(Number((await Storage.getItem("harness.throwScrollSkew")) ?? 0));
   const reply = (await Storage.getItem("harness.reply")) || undefined;
   const distinctHistories = Boolean(await Storage.getItem("harness.distinct"));
   const longHistories = Boolean(await Storage.getItem("harness.long"));
@@ -171,6 +188,9 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
       ? { ...workspaceSessions, "/Users/pip/code/pipi": listedSessions }
       : undefined;
   markHarness("beforeFakeBackend");
+  const music = await Storage.getItem("harness.musicPlaying");
+  if ((await Storage.getItem("harness.musicInstant")) === "1") setListeningTimingForTest({ enterMs: 0, exitMs: 0, activeMs: 50, steadyMs: 50 });
+  if (music !== null) setInterval(() => void Storage.setItem("harness.musicProbes", String(fakeAudioHarness.probes)), 20);
   const scriptedBackend = fakeBackend({
       noModels: scenario === "connect",
       failStart: scenario === "failed",
@@ -178,6 +198,7 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
       sessions: scenario === "connect" || scenario === "failed" ? [] : listedSessions,
       workspaceSessions: listedWorkspaceSessions,
       daemonSessions: JSON.parse((await Storage.getItem("harness.daemonSessions")) ?? "null") ?? undefined,
+      workspaceHealth: JSON.parse((await Storage.getItem("harness.workspaceHealth")) ?? "null") ?? undefined,
       unannouncedDaemonSessions: JSON.parse((await Storage.getItem("harness.unannouncedDaemonSessions")) ?? "null") ?? undefined,
       legacyPersonaDaemon: Boolean(await Storage.getItem("harness.legacyPersonaDaemon")),
       triggers: JSON.parse((await Storage.getItem("harness.triggers")) ?? "null") ?? undefined,
@@ -185,6 +206,9 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
       pickedImage: (await Storage.getItem("harness.pickedImage")) ?? undefined,
       pickedFile: (await Storage.getItem("harness.pickedFile")) ?? undefined,
       editors: JSON.parse((await Storage.getItem("harness.editors")) ?? "null") ?? undefined,
+      discoveredBots: JSON.parse((await Storage.getItem("harness.discoveredBots")) ?? "null") ?? undefined,
+      botScanDelay: Number((await Storage.getItem("harness.botScanDelay")) ?? 0) || undefined,
+      botImportFailIds: JSON.parse((await Storage.getItem("harness.botImportFailIds")) ?? "null") ?? undefined,
       onOpened: (opens) => void Storage.setItem("harness.opened", JSON.stringify(opens)),
       pickedSaveFile: (await Storage.getItem("harness.pickedSaveFile")) ?? undefined,
       dataDir: (await Storage.getItem("harness.dataDir")) ?? undefined,
@@ -205,6 +229,7 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
       catalogs: JSON.parse((await Storage.getItem("harness.catalogs")) ?? "null") ?? undefined,
       prewarmCatalogs: JSON.parse((await Storage.getItem("harness.prewarmCatalogs")) ?? "null") ?? undefined,
       update: JSON.parse((await Storage.getItem("harness.update")) ?? "null") ?? undefined,
+      musicPlaying: music === null ? undefined : music === "1",
   });
   markHarness("fakeBackendCreated");
   useBackend(scriptedBackend);
@@ -263,6 +288,7 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
       if (target === "new") void newSession();
       else if (target.startsWith("tab:")) selectTab(openTabs()[Number(target.slice(4))]);
       else if (target.startsWith("closetab:")) closeTab(tabId(openTabs()[Number(target.slice(9))]));
+      else if (target === "music:on" || target === "music:off") fakeAudioHarness.setPlaying?.(target === "music:on");
       else if (target.startsWith("draft:")) setDraft(target.slice(6).replace(/\\n/g, "\n"));
       else if (target.startsWith("send:")) {
         if (target.length > 5) setDraft(target.slice(5).replace(/\\n/g, "\n"));

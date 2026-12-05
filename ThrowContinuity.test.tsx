@@ -2,10 +2,12 @@ import { expect, open, test } from "nsh/test";
 
 // Frame-level continuity contract for the real-device-calibrated iMessage
 // send: one monotonic native scroll, a right-bottom-anchored throw with a
-// controlled 2–3pt upward overshoot, no horizontal slingshot, and a sub-point
-// handoff after few retargets.
+// controlled 2–3pt upward overshoot, no horizontal slingshot, a sub-point
+// handoff after few retargets, no correction after the arc has landed, and a
+// bubble and footer slot that stay perfectly still after handoff until the
+// burst window has handed off to the run.
 //
-//   nsh test ThrowContinuity.test.tsx --target macos
+//   nsh test ThrowContinuity.test.tsx
 
 interface Sample {
   t: number;
@@ -17,6 +19,8 @@ interface ThrowTelemetryRow {
   id: string;
   measures: number;
   retargets: number;
+  lateRetargets: number;
+  durationMs: number;
   frames: number;
   errorPt: number;
   unitWidth: number;
@@ -42,19 +46,34 @@ const LONG_HISTORY = Array.from({ length: 14 }, (_, i) => [
 
 const SEND = 2400;
 
-function continuityStorage(text: string, opts: { draftBefore?: string; measureDelay?: number } = {}) {
+interface ContinuityOptions {
+  draftBefore?: string;
+  /** A draft typed this long after the send: the burst then waits 2.5s for the typing to pause. */
+  draftAfter?: { at: number; text: string };
+  measureDelay?: number;
+  /** Phase skew (pt) of the first slot read's scroll offset, as on a real machine at peak scroll velocity. */
+  scrollSkew?: number;
+  /** How long after the send the trace runs: past the 1.2s burst flush by default. */
+  traceAfterSend?: number;
+  width?: number;
+  height?: number;
+}
+
+function continuityStorage(text: string, opts: ContinuityOptions = {}) {
   const wire = text.replace(/\n/g, "\\n");
   const steps = [
     ...(opts.draftBefore ? [`${SEND - 700}:draft:${opts.draftBefore.replace(/\n/g, "\\n")}`] : []),
     `${SEND}:send:${wire}`,
+    ...(opts.draftAfter ? [`${SEND + opts.draftAfter.at}:draft:${opts.draftAfter.text}`] : []),
   ];
   return {
     "harness.scenario": "history",
     "harness.history": JSON.stringify(LONG_HISTORY),
     "harness.runDelay": "3000",
-    "harness.trace": `${SEND - 200}:1400`,
+    "harness.trace": `${SEND - 200}:${200 + (opts.traceAfterSend ?? 1800)}`,
     "harness.then": steps.join(";"),
     ...(opts.measureDelay ? { "harness.throwMeasureDelay": String(opts.measureDelay) } : {}),
+    ...(opts.scrollSkew ? { "harness.throwScrollSkew": String(opts.scrollSkew) } : {}),
   };
 }
 
@@ -66,6 +85,9 @@ function analyzeContinuity(storage: Record<string, string>) {
   expect(telemetry.frames).toBe(0);
   expect(telemetry.measures).toBeLessThanOrEqual(2);
   expect(telemetry.retargets).toBeLessThanOrEqual(2);
+  // Every correction lands while the arc is still sweeping: nothing kicks a bubble that already reads as landed.
+  expect(telemetry.lateRetargets).toBe(0);
+  expect(telemetry.durationMs).toBeLessThan(750);
   expect(telemetry.errorPt).toBeLessThan(0.25);
   expect(telemetry.verifiedErrorPt).toBeLessThan(0.25);
   expect(telemetry.scaleErrorPt).toBeLessThan(0.25);
@@ -110,13 +132,31 @@ function analyzeContinuity(storage: Record<string, string>) {
   const at320 = (at320Sample?.v.scroll ?? at320Sample?.v.y) ?? final;
   const completed320 = total > 0.5 ? (at320 - base) / total : 1;
 
-  const result = { samples, flight, telemetry, handoffError, xBack, yOvershoot, minScrollDelta, completed320, totalScroll: total, targetHeight: telemetry.targetHeight };
-  console.log(`[continuity ${rowId}] retargets=${telemetry.retargets} yOvershoot=${yOvershoot.toFixed(2)} scrollReverse=${Math.min(0, minScrollDelta).toFixed(2)} handoff=${handoffError.toFixed(2)} scroll320=${(completed320 * 100).toFixed(1)}%`);
+  // After handoff the real bubble is the only thing on screen: it must not move,
+  // and the footer slot under it must not close and reopen while the burst waits.
+  const afterHandoff = row.filter((s) => s.t >= last.t);
+  expect(afterHandoff.length).toBeGreaterThan(10);
+  const seat = afterHandoff[0];
+  let postDrift = 0;
+  for (const s of afterHandoff) {
+    postDrift = Math.max(postDrift, Math.abs(s.v.x - seat.v.x), Math.abs(s.v.y - seat.v.y), Math.abs((s.v.h ?? 0) - (seat.v.h ?? 0)));
+  }
+  const footer = samples.filter((s) => s.id === "footer" && s.v.h !== undefined);
+  const opened = footer.findIndex((s) => s.v.h === 36);
+  expect(opened).toBeGreaterThanOrEqual(0);
+  const footerHeights = footer.slice(opened).map((s) => s.v.h);
+
+  const result = { samples, flight, telemetry, handoffError, xBack, yOvershoot, minScrollDelta, completed320, totalScroll: total, targetHeight: telemetry.targetHeight, postDrift, footerHeights, traceEnd: samples[samples.length - 1].t, handoffAt: last.t };
+  console.log(`[continuity ${rowId}] retargets=${telemetry.retargets} late=${telemetry.lateRetargets} duration=${telemetry.durationMs} yOvershoot=${yOvershoot.toFixed(2)} scrollReverse=${Math.min(0, minScrollDelta).toFixed(2)} handoff=${handoffError.toFixed(2)} postDrift=${postDrift.toFixed(2)} footerMin=${Math.min(...footerHeights)} scroll320=${(completed320 * 100).toFixed(1)}%`);
   return result;
 }
 
 function expectSharedContinuity(result: ReturnType<typeof analyzeContinuity>) {
   expect(result.handoffError).toBeLessThanOrEqual(0.25);
+  expect(result.postDrift).toBeLessThanOrEqual(0.25);
+  expect(Math.min(...result.footerHeights)).toBe(36);
+  // The trace reaches past the burst window's 1.2s flush into the run.
+  expect(result.traceEnd - result.handoffAt).toBeGreaterThanOrEqual(900);
   expect(result.xBack).toBeLessThanOrEqual(2.5);
   expect(result.yOvershoot).toBeGreaterThanOrEqual(1.0);
   expect(result.yOvershoot).toBeLessThanOrEqual(4.5);
@@ -147,10 +187,10 @@ function expectSharedContinuity(result: ReturnType<typeof analyzeContinuity>) {
   expect(Math.abs(scales[scales.length - 1] - 1) * result.telemetry.targetWidth).toBeLessThan(0.25);
 }
 
-async function runContinuity(text: string, opts: { draftBefore?: string; measureDelay?: number } = {}) {
+async function runContinuity(text: string, opts: ContinuityOptions = {}) {
   const app = await open("./Harness.tsx", {
-    width: 960,
-    height: 680,
+    width: opts.width ?? 960,
+    height: opts.height ?? 680,
     platform: "macos",
     locale: "zh-CN",
     storage: continuityStorage(text, opts),
@@ -184,4 +224,41 @@ test("three-line draft shrinking back while sending a five-line bubble keeps one
   expectSharedContinuity(result);
   expect(result.targetHeight).toBeGreaterThan(100);
   expect(result.targetHeight).toBeLessThan(150);
+}, 120000);
+
+test("a peak-scroll phase skew in the first slot read is absorbed mid-flight, never kicked in after landing", async () => {
+  // Headless reads are phase-exact; 2.5pt is the error a real machine's first
+  // read carries at peak bottom-follow velocity. Confirming only once the arc
+  // had landed restarted the underdamped spring from rest at ~480ms.
+  const result = await runContinuity("这是一条三十字左右的中文消息用来检查发送动画是否自然顺畅", { measureDelay: 40, scrollSkew: 2.5 });
+  expectSharedContinuity(result);
+  expect(result.telemetry.retargets).toBeGreaterThanOrEqual(1);
+  // After the arc's overshoot apex the bubble only falls back into its seat: no second reversal.
+  const tail = result.flight.filter((s) => s.t >= result.flight[0].t + 420);
+  let reversals = 0;
+  let direction = 0;
+  for (let i = 1; i < tail.length; i++) {
+    const dy = tail[i].v.y - tail[i - 1].v.y;
+    if (Math.abs(dy) < 0.02) continue;
+    const next = Math.sign(dy);
+    if (direction !== 0 && next !== direction) reversals++;
+    direction = next;
+  }
+  expect(reversals).toBe(0);
+}, 120000);
+
+test("typing after a send holds the burst 2.5s without collapsing the footer slot under the landed bubble", async () => {
+  const result = await runContinuity("这是一条三十字左右的中文消息用来检查发送动画是否自然顺畅", {
+    measureDelay: 40,
+    draftAfter: { at: 700, text: "还有一件事" },
+    traceAfterSend: 3400,
+  });
+  expectSharedContinuity(result);
+  expect(result.traceEnd - result.handoffAt).toBeGreaterThanOrEqual(2500);
+}, 120000);
+
+test("a 1280pt window's 960pt stage throws and lands with the same continuity", async () => {
+  const result = await runContinuity("这是一条三十字左右的中文消息用来检查发送动画是否自然顺畅", { measureDelay: 40, width: 1280, height: 720 });
+  expectSharedContinuity(result);
+  expect(result.telemetry.unitWidth).toBeGreaterThan(result.telemetry.targetWidth);
 }, 120000);

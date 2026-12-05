@@ -99,6 +99,6 @@ Pi · Claude Code · Codex · Devin · Cursor · OpenCode · Gemini CLI · GitHu
 
 ## Feedback
 
-Fehler und Ideen sind über [Issues](https://github.com/blueberrycongee/pipi/issues) willkommen. Wer mitentwickeln möchte, findet den Einstieg in [AGENTS.md](AGENTS.md) und [DESIGN.md](DESIGN.md).
+Fehler und Ideen sind über [Issues](https://github.com/blueberrycongee/pipi/issues) willkommen. Wer mitentwickeln möchte, findet den Einstieg in [AGENTS.md](AGENTS.md).
 
 pipi wird von nsh angetrieben und baut auf diesen Agenten-CLIs und dem ACP-Ökosystem auf.

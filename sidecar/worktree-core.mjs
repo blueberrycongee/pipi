@@ -97,9 +97,88 @@ export async function createWorktree(inputCwd, inputLabel = "agent") {
 
 export async function diffWorktree(inputPath) {
   const wtPath = path.resolve(inputPath || process.cwd());
-  const stat = await git(wtPath, ["status", "--short"]).catch(() => "");
-  const diffStat = await git(wtPath, ["diff", "--stat", "HEAD"]).catch(() => "");
+  // The two reads are independent: one git generation, not two serial ones.
+  const [stat, diffStat] = await Promise.all([
+    git(wtPath, ["status", "--short"]).catch(() => ""),
+    git(wtPath, ["diff", "--stat", "HEAD"]).catch(() => ""),
+  ]);
   return { dirty: stat.length > 0, statusShort: stat, diffStat: diffStat || stat };
+}
+
+/**
+ * Whether `cwd` sits inside a work tree, without spawning Node or git: walk up
+ * for a `.git` marker (a directory in a primary checkout, a `gitdir:` file in a
+ * linked worktree).  A bare repository has no work tree to branch a session in,
+ * which is also what `rev-parse --show-toplevel` answered.
+ */
+export async function isGitRepository(inputCwd) {
+  let dir = path.resolve(inputCwd || process.cwd());
+  // A path that does not exist is not a work tree, even when one of its
+  // ancestors is: `start_session` must not branch a checkout in a typo.
+  if (!(await fsp.stat(dir).catch(() => undefined))) return false;
+  for (let depth = 0; depth < 256; depth++) {
+    const stat = await fsp.stat(path.join(dir, ".git")).catch(() => undefined);
+    if (stat) return true;
+    const parent = path.dirname(dir);
+    if (parent === dir) return false;
+    dir = parent;
+  }
+  return false;
+}
+
+const WORKTREE_DIFF_TTL_MS = 2_000;
+const worktreeDiffCache = new Map(); // path -> {key, at, value}
+
+/** Drops a cached diff (a turn ended or a checkout was removed). */
+export function evictWorktreeDiffCache(inputPath) {
+  if (!inputPath) return;
+  worktreeDiffCache.delete(path.resolve(inputPath));
+}
+
+/**
+ * The git state a diff depends on: the index's mtime plus HEAD, the ref's tip
+ * where refs actually live, and packed-refs.  In a linked worktree the `.git`
+ * file points at `<common>/worktrees/<name>`; HEAD is local there but the refs
+ * it names and `packed-refs` are shared through `commondir`.  Reading the ref
+ * beside the worktree-local HEAD instead would never see `reset --soft` or
+ * `commit --amend`, leaving a stale “clean” answer in the TTL cache.
+ */
+async function worktreeProbeKey(wtPath) {
+  let gitDir = path.join(wtPath, ".git");
+  let stat = await fsp.stat(gitDir).catch(() => undefined);
+  if (stat?.isFile()) {
+    const pointer = await fsp.readFile(gitDir, "utf8").catch(() => "");
+    const match = /^gitdir:\s*(.+)$/m.exec(pointer);
+    if (match) gitDir = path.resolve(wtPath, match[1].trim());
+    stat = await fsp.stat(gitDir).catch(() => undefined);
+  }
+  let commonDir = gitDir;
+  const commonPointer = await fsp.readFile(path.join(gitDir, "commondir"), "utf8").catch(() => "");
+  if (commonPointer.trim()) commonDir = path.resolve(gitDir, commonPointer.trim());
+  const index = await fsp.stat(path.join(gitDir, "index")).catch(() => undefined);
+  const head = await fsp.readFile(path.join(gitDir, "HEAD"), "utf8").catch(() => "");
+  const ref = /^ref:\s*(\S+)/.exec(head);
+  const tip = ref ? await fsp.readFile(path.join(commonDir, ref[1]), "utf8").catch(() => "") : "";
+  const packed = await fsp.stat(path.join(commonDir, "packed-refs")).catch(() => undefined);
+  return `${index?.mtimeMs ?? 0}\0${head}\0${tip}\0${packed?.mtimeMs ?? 0}\0${packed?.size ?? 0}`;
+}
+
+/**
+ * `diffWorktree` behind the repeat-attach cache: keyed by path + git index
+ * mtime + HEAD, bounded by a short TTL so an unstaged edit still shows up.
+ */
+export async function cachedDiffWorktree(inputPath) {
+  const wtPath = path.resolve(inputPath || process.cwd());
+  const lookupKey = await worktreeProbeKey(wtPath).catch(() => "");
+  const hit = worktreeDiffCache.get(wtPath);
+  if (hit && hit.key === lookupKey && Date.now() - hit.at < WORKTREE_DIFF_TTL_MS) return hit.value;
+  const value = await diffWorktree(wtPath).catch(() => undefined);
+  // `git status` may refresh the index itself; store the key the answer was
+  // computed against, or the very next probe would needlessly miss.
+  const key = await worktreeProbeKey(wtPath).catch(() => lookupKey);
+  worktreeDiffCache.set(wtPath, { key, at: Date.now(), value });
+  if (worktreeDiffCache.size > 64) worktreeDiffCache.delete(worktreeDiffCache.keys().next().value);
+  return value;
 }
 
 export async function removeWorktree(inputCwd, worktreePath) {
@@ -107,5 +186,6 @@ export async function removeWorktree(inputCwd, worktreePath) {
   const cwd = path.resolve(inputCwd || process.cwd());
   const root = await git(cwd, ["rev-parse", "--show-toplevel"]);
   await git(root, ["worktree", "remove", "--force", worktreePath]);
+  evictWorktreeDiffCache(worktreePath);
   return { removed: true, path: worktreePath };
 }

@@ -36,6 +36,21 @@ export interface PipLiveStatus {
   engineLabel?: string;
 }
 
+/** Field-for-field equality, so a token that changes no status wakes nothing downstream. */
+export function samePipLiveStatus(a: PipLiveStatus, b: PipLiveStatus): boolean {
+  return (
+    a.name === b.name &&
+    a.phase === b.phase &&
+    a.active === b.active &&
+    a.headline === b.headline &&
+    a.detail === b.detail &&
+    a.startedAt === b.startedAt &&
+    a.textStreaming === b.textStreaming &&
+    a.textLanded === b.textLanded &&
+    a.engineLabel === b.engineLabel
+  );
+}
+
 export interface PipActivityInput {
   kind: "idle" | "thinking" | "writing" | "tool" | "compacting" | "retrying";
   name?: string;

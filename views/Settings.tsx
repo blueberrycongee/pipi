@@ -1,4 +1,4 @@
-import { computed, effect, keymap, openUrl, platform, Scroll, signal, Text, untracked, View } from "nsh";
+import { computed, effect, keymap, List, openUrl, platform, Scroll, signal, Text, untracked, View } from "nsh";
 import type { JSX } from "nsh";
 import { AlertDialog, Button as BaseButton, Popover, Tab, Tabs } from "nsh/base";
 import type { AcpDistribution, AgentHarnessStatus, RuntimeMode } from "../agents/types";
@@ -33,6 +33,7 @@ import {
   type ArchivedSessionItem,
   archivedSessionItems,
   availableAgents,
+  availableAgentsById,
   availableModels,
   changeRuntimeMode,
   chooseWallpaperFolder,
@@ -76,7 +77,6 @@ import {
   setWallpaperThemeColors,
   setWallpaperVideoClickAction,
   showAgentSettings,
-  showChat,
   showSettings,
   sidecarPhase,
   storedProviders,
@@ -101,6 +101,9 @@ import {
   wallpaperPauseMode,
   wallpaperThemeColors,
   wallpaperVideoClickAction,
+  cleanStaleWorkspacesAndSessions,
+  missingWorkspaces,
+  staleSessionCount,
 } from "../store/app";
 import { backend } from "../store/backend";
 import { chooseDocsFolder, notesDir, resetDocsFolder, revealDocsFolder } from "../store/docs";
@@ -127,6 +130,7 @@ import {
   setFontSize,
   resetFontSizes,
   pipCoat,
+  pipListeningCompanion,
   preferredRuntimeMode,
   runInBackground,
   SESSION_TREE_DEPTHS,
@@ -140,6 +144,7 @@ import {
   setAppearance,
   setLanguage,
   setPipCoat,
+  setPipListeningCompanion,
   setPreferredRuntimeMode,
   setRunInBackground,
   setSessionTreeDepth,
@@ -152,23 +157,14 @@ import {
 import { AgentLogo } from "../ui/AgentLogo";
 import { Button, Chip, IconButton, Kbd } from "../ui/Button";
 import { Rule, Segmented, SettingGroup, SettingRow, Switch, TextField } from "../ui/Controls";
-import { Icon, type IconName } from "../ui/Icon";
-import { animateNextLayout, delayedFade, FloatingLayer, keepLast, popupHiddenStyle, popupLeavingStyle, popupStyle, Presence, Reveal, ViewDeck } from "../ui/motion";
+import { Icon } from "../ui/Icon";
+import { SETTINGS_SECTIONS as SECTIONS } from "../lib/settings-sections";
+import { animateNextLayout, delayedFade, FloatingLayer, keepLast, LayerActive, popupHiddenStyle, popupLeavingStyle, popupStyle, Presence, Reveal, ViewDeck } from "../ui/motion";
 import { FOCUS_RING, POPUP, PRESS } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { readingType, codeType, uiHeight, uiIconSize, uiMinHeight, uiType } from "../ui/typography";
 import { EditorGlyph } from "./EditorOpen";
 import { CroppedWallpaperSurface, openWallpaperAdjust } from "./Wallpaper";
-
-const SECTIONS: { id: SettingsSection; label: () => string; icon: IconName }[] = [
-  { id: "general", label: () => tr("General", "常规"), icon: "sliders" },
-  { id: "agents", label: () => tr("Agents", "智能体"), icon: "agents" },
-  { id: "sessions", label: () => tr("Sessions", "会话"), icon: "layers" },
-  { id: "archive", label: () => tr("Archive", "归档"), icon: "archive" },
-  { id: "usage", label: () => tr("Usage", "用量"), icon: "bolt" },
-  { id: "shortcuts", label: () => tr("Shortcuts", "快捷键"), icon: "command" },
-  { id: "about", label: () => tr("About", "关于"), icon: "info" },
-];
 
 /** A settings page. `back` names the page it was opened from: a page inside a section leads back to it. */
 function Page(props: { title: string; lead?: string; action?: JSX.Element; back?: { label: string; onPress: () => void }; children?: JSX.Element }) {
@@ -224,25 +220,24 @@ function PathValue(props: { path: string }) {
 const managesProviders = (agent: AgentHarnessStatus) => agent.driver === "pi";
 
 /** How a provider is connected: from the models the agent lists while it runs (`live`), else from what its credential store holds. */
-function connection(id: string, live: boolean): { connected: boolean; via: string; removable: boolean } {
+function connection(id: string, live: boolean, modelsCount: number): { connected: boolean; via: string; removable: boolean } {
   const stored = storedProviders()[id];
   if (!live) {
     if (stored === "api_key") return { connected: true, via: tr("API key", "API 密钥"), removable: true };
     if (stored === "oauth") return { connected: true, via: tr("Signed in", "已登录"), removable: true };
     return { connected: false, via: "", removable: false };
   }
-  const models = availableModels().filter((model) => model.provider === id).length;
-  if (stored === "api_key") return { connected: models > 0, via: models ? tr("API key", "API 密钥") : tr("API key saved, no models", "已保存密钥，暂无模型"), removable: true };
-  if (stored === "oauth") return { connected: models > 0, via: tr("Signed in", "已登录"), removable: true };
-  return { connected: models > 0, via: models ? tr("Environment or models.json", "环境变量或 models.json") : "", removable: false };
+  if (stored === "api_key") return { connected: modelsCount > 0, via: modelsCount ? tr("API key", "API 密钥") : tr("API key saved, no models", "已保存密钥，暂无模型"), removable: true };
+  if (stored === "oauth") return { connected: modelsCount > 0, via: tr("Signed in", "已登录"), removable: true };
+  return { connected: modelsCount > 0, via: modelsCount ? tr("Environment or models.json", "环境变量或 models.json") : "", removable: false };
 }
 
-function ProviderRow(props: { provider: ProviderInfo; agentName: string; live: boolean; editing: boolean; onEdit: (editing: boolean) => void }) {
+function ProviderRow(props: { provider: ProviderInfo; agentName: string; live: boolean; modelCount: () => number; editing: boolean; onEdit: (editing: boolean) => void }) {
   const key = signal("");
   const saving = signal(false);
-  const link = () => connection(props.provider.id, props.live);
+  const count = props.modelCount;
+  const link = computed(() => connection(props.provider.id, props.live, count()));
   const store = () => `${tildePath(agentDir(), backend().home())}/auth.json`;
-  const count = () => availableModels().filter((model) => model.provider === props.provider.id).length;
   const save = async () => {
     if (!key().trim() || saving()) return;
     saving.set(true);
@@ -332,11 +327,29 @@ function AgentProvidersPage(props: { agent: AgentHarnessStatus }) {
   const queueOptions = () => QUEUE_MODE_VALUES.map((value) => ({ value, label: queueModeLabel(value) }));
   // Providers Pi reports models for but the catalog does not name: custom endpoints from models.json, extensions.
   const known = new Set(PROVIDERS.map((provider) => provider.id));
-  const others = computed(() => (live() ? [...new Set(availableModels().map((model) => model.provider))].filter((id) => !known.has(id)).map((id) => ({ id, name: providerName(id), env: "" })) : []));
+  const modelCountByProvider = computed<Map<string, number>>(() => {
+    const counts = new Map<string, number>();
+    if (!live()) return counts;
+    for (const model of availableModels()) {
+      counts.set(model.provider, (counts.get(model.provider) ?? 0) + 1);
+    }
+    return counts;
+  });
+  const others = computed(() => {
+    if (!live()) return [];
+    const extra: ProviderInfo[] = [];
+    for (const id of modelCountByProvider().keys()) {
+      if (!known.has(id)) extra.push({ id, name: providerName(id), env: "" });
+    }
+    return extra;
+  });
   // Connected providers come first; the rest keep the catalog's order.
   const ordered = computed(() => {
     const all = [...others(), ...PROVIDERS];
-    const linked = (id: string) => connection(id, live()).connected || !!storedProviders()[id];
+    const counts = modelCountByProvider();
+    const isLive = live();
+    const stored = storedProviders();
+    const linked = (id: string) => connection(id, isLive, counts.get(id) ?? 0).connected || !!stored[id];
     return [...all.filter((provider) => linked(provider.id)), ...all.filter((provider) => !linked(provider.id))];
   });
   return (
@@ -352,7 +365,14 @@ function AgentProvidersPage(props: { agent: AgentHarnessStatus }) {
               <If when={index() > 0}>
                 <Rule />
               </If>
-              <ProviderRow provider={provider()} agentName={name()} live={live()} editing={editing() === provider().id} onEdit={(on) => editing.set(on ? provider().id : undefined)} />
+              <ProviderRow
+                provider={provider()}
+                agentName={name()}
+                live={live()}
+                modelCount={() => modelCountByProvider().get(provider().id) ?? 0}
+                editing={editing() === provider().id}
+                onEdit={(on) => editing.set(on ? provider().id : undefined)}
+              />
             </View>
           )}
         </Each>
@@ -425,7 +445,6 @@ function AgentHarnessRow(props: { agent: AgentHarnessStatus; editing: boolean; o
   const extraFlags = signal((override()?.extraArgs ?? []).join(" "));
   const apiKeyInput = signal("");
   const savingKey = signal(false);
-  const active = () => activeAgentId() === props.agent.id;
   const meta = () => formatAgentMeta(props.agent, backend().home());
 
   const saveOverride = async () => {
@@ -456,7 +475,7 @@ function AgentHarnessRow(props: { agent: AgentHarnessStatus; editing: boolean; o
   };
 
   return (
-    <View class={`py-2.5 ${!enabled() && !active() ? "opacity-65" : ""}`}>
+    <View class={`py-2.5 ${!enabled() ? "opacity-65" : ""}`}>
       <View class="min-h-8 flex-row items-center gap-3">
         <AgentLogo id={props.agent.id} size={18} tone={props.agent.available ? "foreground" : "muted-foreground"} status={props.agent.available ? "ready" : "off"} />
         <View class="min-w-0 flex-1 gap-0.5">
@@ -464,9 +483,6 @@ function AgentHarnessRow(props: { agent: AgentHarnessStatus; editing: boolean; o
             <Text class={`shrink truncate ${uiType("base")} font-medium text-foreground`}>{props.agent.name}</Text>
             <If when={meta().versionBadge}>
               {(v) => <Text class={`shrink-0 font-mono ${uiType("2xs")} text-subtle`}>{v()}</Text>}
-            </If>
-            <If when={active()}>
-              <Text class={`shrink-0 ${uiType("xs")} text-brand-text`}>{tr("Active", "当前")}</Text>
             </If>
           </View>
           <View class="min-w-0 flex-row items-center gap-1.5">
@@ -491,17 +507,6 @@ function AgentHarnessRow(props: { agent: AgentHarnessStatus; editing: boolean; o
           </View>
         </View>
         <Presence show={!props.editing} class="shrink-0 flex-row items-center gap-1.5">
-          <If when={props.agent.available && enabled() && !active()}>
-            <Button
-              label={tr("Switch", "切换")}
-              variant="ghost"
-              size="sm"
-              onPress={() => {
-                showChat();
-                void switchAgentHarness(props.agent.id);
-              }}
-            />
-          </If>
           <If when={managesProviders(props.agent)}>
             <Button label={tr("Providers", "服务商")} size="sm" icon="plug" onPress={() => showAgentSettings(props.agent.id)} />
           </If>
@@ -936,6 +941,25 @@ function SessionsPage() {
         >
           <Switch label={tr("Keep running in the background", "后台继续运行")} checked={runInBackground()} onChange={setRunInBackground} />
         </SettingRow>
+        <If when={missingWorkspaces().size > 0 || staleSessionCount() > 0}>
+          <Rule />
+          <SettingRow
+            title={tr("Stale workspaces & background runs", "失效工作区与临时后台记录")}
+            description={tf(
+              "{folders} missing folders · {runs} finished temp runs",
+              "{folders} 个不存在的文件夹 · {runs} 条已结束临时记录",
+              {"folders": String(missingWorkspaces().size), "runs": String(staleSessionCount())},
+            )}
+          >
+            <Button
+              testID="clean-stale-workspaces"
+              label={tr("Clean up", "一键清理")}
+              variant="secondary"
+              size="sm"
+              onPress={() => void cleanStaleWorkspacesAndSessions()}
+            />
+          </SettingRow>
+        </If>
         <Rule />
         <SettingRow
           title={tr("Command line tool", "命令行工具")}
@@ -1565,6 +1589,20 @@ function General() {
             </View>
           ))}
         </View>
+        <If when={platform.os === "macos"}>
+          <Rule />
+          <SettingRow
+            title={tr("Listen along with music", "音乐陪听")}
+            description={tr("Pip puts on headphones and nods gently when your Mac plays music.", "当 Mac 正在播放音乐时，空闲的 Pip 会戴上耳机轻轻律动。")}
+          >
+            <Switch
+              testID="settings-pip-listening"
+              label={tr("Listen along with music", "音乐陪听")}
+              checked={pipListeningCompanion()}
+              onChange={setPipListeningCompanion}
+            />
+          </SettingRow>
+        </If>
       </SettingGroup>
     </Page>
   );
@@ -1584,14 +1622,113 @@ function archiveProjectLabel(cwd: string, allCwds: readonly string[]) {
   return tildePath(cwd, backend().home());
 }
 
+type ArchiveListRow =
+  | { kind: "group"; key: string; projectName: string; count: number; firstGroup: boolean }
+  | { kind: "item"; key: string; entry: ArchivedSessionItem; isFirst: boolean; isLast: boolean };
+
+function ArchiveListRowView(props: {
+  row: () => ArchiveListRow;
+  deletingAll: () => boolean;
+  onDelete: (session: SessionSummary, cwd: string) => void;
+}) {
+  const groupRow = () => {
+    const r = props.row();
+    return r.kind === "group" ? r : undefined;
+  };
+  const itemRow = () => {
+    const r = props.row();
+    return r.kind === "item" ? r : undefined;
+  };
+  const itemTitle = computed(() => {
+    const r = itemRow();
+    return r ? sessionDisplayTitle(r.entry.session, tr("New session", "新会话")) : "";
+  });
+  const radiusClass = () => {
+    const r = itemRow();
+    if (!r) return "";
+    if (r.isFirst && r.isLast) return "rounded-xl corner-squircle";
+    if (r.isFirst) return "rounded-t-xl";
+    if (r.isLast) return "rounded-b-xl";
+    return "";
+  };
+  return (
+    <View class="w-full max-w-160 self-center">
+      <If when={groupRow()}>
+        {(group) => (
+          <View class={`${group().firstGroup ? "pt-1" : "pt-5"} pb-1.5`}>
+            <View class="flex-row items-center justify-between px-1">
+              <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
+                <Icon name="folder" size={uiIconSize(14)} tone="muted-foreground" />
+                <Text class={`truncate ${uiType("sm")} font-medium text-muted-foreground`}>{group().projectName}</Text>
+              </View>
+              <Text class={`${uiType("xs")} tabular-nums text-subtle`}>{String(group().count)}</Text>
+            </View>
+          </View>
+        )}
+      </If>
+      <If when={itemRow()}>
+        {(item) => (
+          <View class={`overflow-hidden bg-muted/50 px-4 ${radiusClass()}`}>
+            <If when={!item().isFirst}>
+              <Rule />
+            </If>
+            <View class={`${uiMinHeight(44)} flex-row items-center justify-between gap-3 py-2`}>
+              <BaseButton
+                onPress={() => void openSession(item().entry.session.path, item().entry.cwd)}
+                accessibilityLabel={itemTitle()}
+                class={`min-w-0 flex-1 flex-row items-center gap-2.5 rounded-lg corner-squircle px-1.5 py-1 -ml-1.5 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
+              >
+                <AgentLogo id={item().entry.session.agentId ?? "pi"} size={uiIconSize(15)} tone="muted-foreground" />
+                <Text class={`min-w-0 flex-1 truncate ${uiType("base")} text-foreground`}>{itemTitle()}</Text>
+                <Text class={`shrink-0 ${uiType("xs")} tabular-nums text-subtle`}>
+                  {relativeTime(item().entry.session.modified, Date.now(), activeLanguage())}
+                </Text>
+              </BaseButton>
+              <View class="shrink-0 flex-row items-center gap-1">
+                <Button
+                  label={tr("Restore", "恢复")}
+                  icon="unarchive"
+                  size="sm"
+                  variant="ghost"
+                  disabled={props.deletingAll()}
+                  onPress={() => {
+                    if (!isRunning()) animateNextLayout(180);
+                    unarchiveSession(item().entry.session.path);
+                  }}
+                />
+                <IconButton
+                  icon="trash"
+                  size="sm"
+                  label={tf("Delete {title}", "删除 {title}", {"title": itemTitle()})}
+                  disabled={props.deletingAll()}
+                  onPress={() => props.onDelete(item().entry.session, item().entry.cwd)}
+                />
+              </View>
+            </View>
+          </View>
+        )}
+      </If>
+    </View>
+  );
+}
+
 function ArchivePage() {
+  const layerActive = LayerActive();
   const query = signal("");
   const workspaceFilter = signal("all");
   const daysMenuOpen = signal(false);
   const wsMenuOpen = signal(false);
   const deletingAll = signal(false);
 
-  const allItems = () => archivedSessionItems();
+  // The close fade and a tab switch flip `layerActive` before the page
+  // unmounts: keep the last computed lists so neither flashes the empty state
+  // nor wipes the list's scroll position on the way out.
+  let allItemsCache: ArchivedSessionItem[] = [];
+  const allItems = computed(() => {
+    if (!layerActive()) return allItemsCache;
+    allItemsCache = archivedSessionItems();
+    return allItemsCache;
+  });
   const allCwds = computed(() => [...new Set(allItems().map((item) => item.cwd))]);
   const workspaceOptions = computed(() => [
     { value: "all", label: tr("All workspaces", "所有工作区") },
@@ -1602,10 +1739,13 @@ function ArchivePage() {
     return workspaceOptions().find((opt) => opt.value === active)?.label ?? tr("All workspaces", "所有工作区");
   };
 
+  let groupsCache: { cwd: string; projectName: string; items: ArchivedSessionItem[] }[] = [];
   const groups = computed(() => {
+    if (!layerActive()) return groupsCache;
     const q = query().trim().toLowerCase();
     const filterCwd = workspaceFilter();
-    const validFilter = filterCwd === "all" || allCwds().includes(filterCwd) ? filterCwd : "all";
+    const cwds = allCwds();
+    const validFilter = filterCwd === "all" || cwds.includes(filterCwd) ? filterCwd : "all";
     const grouped = new Map<string, { cwd: string; projectName: string; items: ArchivedSessionItem[] }>();
     for (const item of allItems()) {
       const title = sessionDisplayTitle(item.session, tr("New session", "新会话"));
@@ -1614,12 +1754,39 @@ function ArchivePage() {
       const key = item.cwd || "no-workspace";
       let group = grouped.get(key);
       if (!group) {
-        group = { cwd: item.cwd, projectName: archiveProjectLabel(item.cwd, allCwds()), items: [] };
+        group = { cwd: item.cwd, projectName: archiveProjectLabel(item.cwd, cwds), items: [] };
         grouped.set(key, group);
       }
       group.items.push(item);
     }
-    return [...grouped.values()];
+    groupsCache = [...grouped.values()];
+    return groupsCache;
+  });
+
+  const flatRows = computed<ArchiveListRow[]>(() => {
+    const list = groups();
+    const out: ArchiveListRow[] = [];
+    for (let g = 0; g < list.length; g++) {
+      const group = list[g];
+      out.push({
+        kind: "group",
+        key: `group:${group.cwd || "no-workspace"}`,
+        projectName: group.projectName,
+        count: group.items.length,
+        firstGroup: g === 0,
+      });
+      for (let i = 0; i < group.items.length; i++) {
+        const entry = group.items[i];
+        out.push({
+          kind: "item",
+          key: entry.id,
+          entry,
+          isFirst: i === 0,
+          isLast: i === group.items.length - 1,
+        });
+      }
+    }
+    return out;
   });
 
   const noMatches = () => allItems().length > 0 && groups().length === 0;
@@ -1667,27 +1834,34 @@ function ArchivePage() {
   };
 
   return (
-    <Page
-      title={tr("Archive", "归档")}
-      lead={tr(
-        "Conversations hidden from the sidebar stay on disk and can be opened or restored here anytime.",
-        "从侧边栏收起的对话仍保留在本地，随时可以在这里打开阅读或恢复。",
-      )}
-      action={
-        allItems().length > 0 || deletingAll() ? (
-          <Button
-            testID="archive-delete-all"
-            label={deletingAll() ? tr("Deleting…", "正在删除…") : tr("Delete All Archived", "删除全部归档")}
-            stableLabels={[tr("Delete All Archived", "删除全部归档"), tr("Deleting…", "正在删除…")]}
-            icon="trash"
-            variant="danger"
-            disabled={deletingAll()}
-            onPress={() => void confirmDeleteAll()}
-          />
-        ) : undefined
-      }
-    >
-      <SettingGroup>
+    <View class="min-h-0 flex-1">
+      <View class="shrink-0 items-center px-8 pb-4 pt-6">
+        <View class="w-full max-w-160 gap-6">
+          <View class="flex-row items-start justify-between gap-4">
+            <View class="min-w-0 flex-1 gap-1">
+              <Text class={`${uiType("xl")} font-semibold tracking-tight text-foreground`} role="header">
+                {tr("Archive", "归档")}
+              </Text>
+              <Text class={`${uiType("sm")} leading-relaxed text-muted-foreground`}>
+                {tr(
+                  "Conversations hidden from the sidebar stay on disk and can be opened or restored here anytime.",
+                  "从侧边栏收起的对话仍保留在本地，随时可以在这里打开阅读或恢复。",
+                )}
+              </Text>
+            </View>
+            <If when={allItems().length > 0 || deletingAll()}>
+              <Button
+                testID="archive-delete-all"
+                label={deletingAll() ? tr("Deleting…", "正在删除…") : tr("Delete All Archived", "删除全部归档")}
+                stableLabels={[tr("Delete All Archived", "删除全部归档"), tr("Deleting…", "正在删除…")]}
+                icon="trash"
+                variant="danger"
+                disabled={deletingAll()}
+                onPress={() => void confirmDeleteAll()}
+              />
+            </If>
+          </View>
+          <SettingGroup>
         <SettingRow
           title={tr("Archive inactive conversations", "自动归档无活动的对话")}
           description={tr(
@@ -1794,122 +1968,82 @@ function ArchivePage() {
           </If>
         </View>
       </If>
+        </View>
+      </View>
 
       <If
         when={allItems().length > 0 && !noMatches()}
         else={
           <If when={sessionsReady()}>
-            <SettingGroup>
-              <View class="items-center gap-1 py-8">
-                <Text class={`${uiType("base")} font-medium text-foreground`}>
-                  {noMatches() ? tr("No matching archived items", "没有匹配的归档内容") : tr("No archived conversations", "暂无已归档的对话")}
-                </Text>
-                <If when={!noMatches()}>
-                  <Text class={`text-center ${uiType("sm")} text-muted-foreground`}>
-                    {tr("Conversations hidden from the sidebar can also be restored here.", "从侧边栏隐藏的对话也可在这里恢复。")}
-                  </Text>
-                </If>
+            <View class="items-center px-8 pb-10">
+              <View class="w-full max-w-160">
+                <SettingGroup>
+                  <View class="items-center gap-1 py-8">
+                    <Text class={`${uiType("base")} font-medium text-foreground`}>
+                      {noMatches() ? tr("No matching archived items", "没有匹配的归档内容") : tr("No archived conversations", "暂无已归档的对话")}
+                    </Text>
+                    <If when={!noMatches()}>
+                      <Text class={`text-center ${uiType("sm")} text-muted-foreground`}>
+                        {tr("Conversations hidden from the sidebar can also be restored here.", "从侧边栏隐藏的对话也可在这里恢复。")}
+                      </Text>
+                    </If>
+                  </View>
+                </SettingGroup>
               </View>
-            </SettingGroup>
+            </View>
           </If>
         }
       >
-        <View class="gap-5" testID="settings-archive-list">
-          <Each of={groups()} key={(g) => g.cwd || "no-workspace"}>
-            {(group) => (
-              <View class="gap-1.5">
-                <View class="flex-row items-center justify-between px-1">
-                  <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
-                    <Icon name="folder" size={uiIconSize(14)} tone="muted-foreground" />
-                    <Text class={`truncate ${uiType("sm")} font-medium text-muted-foreground`}>{group().projectName}</Text>
-                  </View>
-                  <Text class={`${uiType("xs")} tabular-nums text-subtle`}>{String(group().items.length)}</Text>
-                </View>
-                <View class="overflow-hidden rounded-xl corner-squircle bg-muted/50 px-4">
-                  <Each of={group().items} key={(item) => item.id}>
-                    {(entry, index) => {
-                      const title = () => sessionDisplayTitle(entry().session, tr("New session", "新会话"));
-                      return (
-                        <View>
-                          <If when={index() > 0}>
-                            <Rule />
-                          </If>
-                          <View class={`${uiMinHeight(44)} flex-row items-center justify-between gap-3 py-2`}>
-                            <BaseButton
-                              onPress={() => void openSession(entry().session.path, entry().cwd)}
-                              accessibilityLabel={title()}
-                              class={`min-w-0 flex-1 flex-row items-center gap-2.5 rounded-lg corner-squircle px-1.5 py-1 -ml-1.5 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
-                            >
-                              <AgentLogo id={entry().session.agentId ?? "pi"} size={uiIconSize(15)} tone="muted-foreground" />
-                              <Text class={`min-w-0 flex-1 truncate ${uiType("base")} text-foreground`}>{title()}</Text>
-                              <Text class={`shrink-0 ${uiType("xs")} tabular-nums text-subtle`}>
-                                {relativeTime(entry().session.modified, Date.now(), activeLanguage())}
-                              </Text>
-                            </BaseButton>
-                            <View class="shrink-0 flex-row items-center gap-1">
-                              <Button
-                                label={tr("Restore", "恢复")}
-                                icon="unarchive"
-                                size="sm"
-                                variant="ghost"
-                                disabled={deletingAll()}
-                                onPress={() => {
-                                  if (!isRunning()) animateNextLayout(180);
-                                  unarchiveSession(entry().session.path);
-                                }}
-                              />
-                              <IconButton
-                                icon="trash"
-                                size="sm"
-                                label={tf("Delete {title}", "删除 {title}", {"title": title()})}
-                                disabled={deletingAll()}
-                                onPress={() => void confirmDeleteOne(entry().session, entry().cwd)}
-                              />
-                            </View>
-                          </View>
-                        </View>
-                      );
-                    }}
-                  </Each>
-                </View>
-              </View>
-            )}
-          </Each>
-        </View>
+        <List
+          testID="settings-archive-list"
+          class="mb-2.5 min-h-0 flex-1"
+          contentStyle={{ paddingHorizontal: 32, paddingBottom: 40 }}
+          each={flatRows()}
+          estimatedItemSize={48}
+          keyExtractor={(row) => row.key}
+        >
+          {(row) => <ArchiveListRowView row={row} deletingAll={deletingAll} onDelete={(s, cwd) => void confirmDeleteOne(s, cwd)} />}
+        </List>
       </If>
-    </Page>
+    </View>
   );
 }
 
 // ── Usage ───────────────────────────────────────────────────────────────────
 
-/** A day in the trailing-30-day chart, zero-filled so gaps read as gaps. */
-function trailingDays() {
-  const byDay = new Map(usageStats().daily.map((day) => [day.day, day]));
-  const pad = (n: number) => String(n).padStart(2, "0");
-  const out: { day: string; tokens: number; cost: number }[] = [];
-  for (let back = 29; back >= 0; back--) {
-    const at = new Date(Date.now() - back * 86_400_000);
-    const key = `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}`;
-    out.push(byDay.get(key) ?? { day: key, tokens: 0, cost: 0 });
-  }
-  return out;
-}
-
 function Usage() {
   const data = () => usageStats();
   const totals = () => data().totals;
-  const maxDay = () => Math.max(1, ...trailingDays().map((day) => day.tokens));
-  const agentName = (id: string) => availableAgents().find((agent) => agent.id === id)?.name ?? id;
+  const trailingDays = computed(() => {
+    const byDay = new Map(data().daily.map((day) => [day.day, day]));
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const now = Date.now();
+    const out: { day: string; tokens: number; cost: number }[] = [];
+    for (let back = 29; back >= 0; back--) {
+      const at = new Date(now - back * 86_400_000);
+      const key = `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}`;
+      out.push(byDay.get(key) ?? { day: key, tokens: 0, cost: 0 });
+    }
+    return out;
+  });
+  const maxDay = computed(() => Math.max(1, ...trailingDays().map((day) => day.tokens)));
+  const agentById = availableAgentsById;
+  const agentName = (id: string) => agentById().get(id)?.name ?? id;
   // A model's source is a Pi provider, or the engine that ran it.
-  const sourceName = (id: string) => availableAgents().find((agent) => agent.id === id && agent.id !== "pi")?.name ?? providerName(id);
+  const sourceName = (id: string) => {
+    if (id !== "pi") {
+      const agent = agentById().get(id);
+      if (agent) return agent.name;
+    }
+    return providerName(id);
+  };
   const share = (tokens: number) => (totals().total ? Math.round((tokens / totals().total) * 100) : 0);
   // Only what an engine reported is shown. Tokens it named no cost for carry none,
   // and an agent that reported nothing is named below the list, not given a row of zeros.
   const figures = (row: { tokens: { total: number }; cost: number; unpriced: number }) =>
     row.cost > 0 || row.unpriced < row.tokens.total ? `${compactNumber(row.tokens.total)} · ${money(row.cost)}` : compactNumber(row.tokens.total);
-  const reporting = () => data().agents.filter((agent) => agent.tokens.total > 0 || agent.cost > 0);
-  const silent = () => data().agents.filter((agent) => agent.tokens.total === 0 && agent.cost === 0);
+  const reporting = computed(() => data().agents.filter((agent) => agent.tokens.total > 0 || agent.cost > 0));
+  const silent = computed(() => data().agents.filter((agent) => agent.tokens.total === 0 && agent.cost === 0));
   const silentNames = () => silent().map((agent) => agentName(agent.agentId)).join(tr(", ", "、"));
   const silentSessions = () => silent().reduce((sum, agent) => sum + agent.sessions, 0);
   const empty = () => totals().total === 0 && totals().cost === 0;
@@ -1968,7 +2102,7 @@ function Usage() {
           <SettingGroup title={tr("Last 30 days", "近 30 天")}>
             <View class="gap-2 py-3">
               <View class="h-20 flex-row items-end gap-1">
-                <Each of={trailingDays()}>
+                <Each of={trailingDays()} key={(day) => day.day}>
                   {(day) => (
                     <View
                       class={`min-w-0 flex-1 rounded-sm corner-squircle ${day().tokens ? "bg-primary" : "bg-input"}`}
@@ -2216,7 +2350,7 @@ function About() {
       )}
     >
       <View class="items-center gap-5 rounded-xl corner-squircle border border-border bg-card px-6 py-10">
-        <Pip size={88} />
+        <Pip size={88} listening />
         <View class="items-center gap-1">
           <Text class={`${uiType("xl")} font-semibold tracking-tight text-foreground`}>pipi</Text>
           <Text class={`${uiType("sm")} text-muted-foreground`}>{tf("Version {version}", "版本 {version}", {"version": manifest.version})}</Text>

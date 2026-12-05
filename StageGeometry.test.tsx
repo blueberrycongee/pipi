@@ -1,4 +1,4 @@
-// The conversation's stage (`lib/layout.ts`, `DESIGN.md` → Layout): one rail
+// The conversation's stage (`lib/layout.ts`): one rail
 // for the rows and the composer, 24pt off the pane (20 in a split) and at most
 // 960pt wide, with each kind of content keeping its own measure on it — a
 // coding reply's prose 760, its code the whole stage, sent bubbles min(70%,

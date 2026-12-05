@@ -1,8 +1,10 @@
+import { effect } from "nsh";
 import { expect, test } from "nsh/test";
 import { fakeBackend } from "../dev/fake-pi";
 import type { DaemonSession } from "../pi/daemon";
-import { activeToasts, daemonSessions, refreshSessions, upsertDaemonSession, workspaceSessions } from "./app";
+import { activeToasts, daemonSessionOfId, daemonSessions, refreshSessions, upsertDaemonSession, upsertDaemonSessions, workspaceSessions } from "./app";
 import { useBackend } from "./backend";
+import { rememberWorkspace } from "./prefs";
 
 // Registry-update performance semantics: exact clones must not repaint the
 // sidebar signal, while unread/status transitions and nested business fields
@@ -165,8 +167,12 @@ test("200-session control-plane upserts stay indexed, targeted, and reference-st
 });
 
 test("background upsert workspace scans trailing-debounce per cwd and ignore non-settling chatter", async () => {
-  const cwd = "/tmp/refresh-daemon-upsert-debounce";
-  const chatterCwd = "/tmp/refresh-daemon-upsert-chatter";
+  // Only a listed folder has a session list to refresh: an unlisted or scratch
+  // `cwd` is never scanned behind the person's back.
+  const cwd = "/Users/pip/code/refresh-daemon-upsert-debounce";
+  const chatterCwd = "/Users/pip/code/refresh-daemon-upsert-chatter";
+  rememberWorkspace(cwd);
+  rememberWorkspace(chatterCwd);
   let calls = 0;
   let chatterCalls = 0;
   const backing = fakeBackend({ sessions: [] });
@@ -197,4 +203,32 @@ test("background upsert workspace scans trailing-debounce per cwd and ignore non
   expect(chatterCalls).toBe(0);
   await new Promise((resolve) => setTimeout(resolve, 1550));
   expect(chatterCalls).toBe(1);
+});
+
+test("bulk upsertDaemonSessions ingests 400 sessions in O(N) with a single reactive broadcast", () => {
+  useBackend(fakeBackend({ sessions: [] }));
+  const incoming: DaemonSession[] = Array.from({ length: 400 }, (_, i) => ({
+    ...baseDaemonSession(`s_bulk_hello_${i}`, `Bulk ${i}`),
+    cwd: `/tmp/bulk-repo-${i % 10}`,
+    parentId: i >= 200 ? `s_bulk_hello_${i - 200}` : undefined,
+    createdAt: 10_000 + i,
+    lastActive: 10_000 + i,
+  }));
+
+  let broadcasts = 0;
+  effect(() => {
+    daemonSessions();
+    broadcasts++;
+  });
+  broadcasts = 0;
+
+  upsertDaemonSessions(incoming, { hydrate: true });
+  expect(broadcasts).toBe(1);
+  expect(daemonSessionOfId("s_bulk_hello_0")?.title).toBe("Bulk 0");
+  expect(daemonSessionOfId("s_bulk_hello_399")?.parentId).toBe("s_bulk_hello_199");
+
+  // Re-ingesting exact semantic clones publishes zero broadcasts.
+  broadcasts = 0;
+  upsertDaemonSessions(JSON.parse(JSON.stringify(incoming)) as DaemonSession[], { hydrate: true });
+  expect(broadcasts).toBe(0);
 });

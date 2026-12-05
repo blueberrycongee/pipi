@@ -5,25 +5,57 @@
 //   const entry = await indexEntry(index, path);   // stat -> cache or scan
 //   await saveIndex(index);
 //
-// Each entry carries the list view (title, counts, times) AND the usage
-// contribution (tokens, cost, models, daily) of one file, keyed by
-// (size, mtimeMs) — append or rewrite re-scans, untouched files are free.
-// The index lives at `<agent-dir>/pipi-session-index.json` next to the
-// external-session store pipi already owns there.
+// Each entry carries the list view (title, counts, times) AND, once a
+// transcript has been read, the usage contribution (tokens, cost, models,
+// daily) of one file, keyed by (size, mtimeMs) — append or rewrite re-scans,
+// untouched files are free.  A listing scan is the same entry without the
+// usage fold; `usage-stats.mjs` upgrades it on demand and `session_read`
+// upgrades it with the byte-offset read ring.
+//
+// The snapshot lives at `<agent-dir>/pipi-session-index.json`; every change is
+// appended as one line to `pipi-session-index.delta.jsonl` (owner-only, same
+// directory) and replayed on load, so a dirty list costs one small write
+// instead of rewriting the whole snapshot.  Both files are a cache: a torn
+// delta is dropped and the transcript remains the source of truth.
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { agentDirPath } from "./env-paths.mjs";
+import { editSnapshot, readEdits } from "./message-edits.mjs";
 
-const INDEX_VERSION = 3;
-const SCAN_FORMAT = 1;
+const INDEX_VERSION = 4;
+const SCAN_FORMAT = 2;
+const READ_INDEX_FORMAT = 1;
+// Below this size a full read is already cheaper than the ring's bookkeeping.
+// The hybrid the audit recommends: a full read up to 256 KB is cheaper than
+// the ring's bookkeeping and its index footprint.
+const READ_INDEX_MIN_BYTES = 256 * 1024;
+const RING_LIMIT = 64;
+const ASSISTANT_LIMIT = 12;
+const DELTA_COMPACT_LINES = 512;
+const DELTA_COMPACT_BYTES = 256 * 1024;
+const DELTA_COMPACT_AGE_MS = 10 * 60_000;
+const DELTA_LOCK_STALE_MS = 30_000;
+const MESSAGE_PREFIX = Buffer.from('{"type":"message"');
+const TYPE_MARKER = Buffer.from('"type"');
+const SESSION_INFO_MARKER = Buffer.from('"session_info"');
+const MESSAGE_MARKER = Buffer.from('"message"');
+const MESSAGE_LINE_PREFIX = Buffer.from('\n{"type":"message"');
+const SESSION_INFO_LINE = Buffer.from('\n{"type":"session_info"');
+const TIMESTAMP_MARKER = Buffer.from('"timestamp"');
+const ROLE_USER_MARKER = Buffer.from('"role":"user"');
+
+const clip = (text) => (text.length > 240 ? `${text.slice(0, 240)}…` : text);
+const clipTo = (text, at) => (text.length > at ? `${text.slice(0, at)}…` : text);
 
 export function indexPath() {
   return path.join(agentDirPath(), "pipi-session-index.json");
 }
 
-const clip = (text) => (text.length > 240 ? `${text.slice(0, 240)}…` : text);
+export function indexDeltaPath() {
+  return path.join(agentDirPath(), "pipi-session-index.delta.jsonl");
+}
 
 // What Pi appends to a prompt for the model about its images (`withoutImageNotes` in
 // `pi/transcript.ts`): a blank line, then a note per image. A title is the person's words.
@@ -207,7 +239,7 @@ function stampScan(entry, raw, stat) {
 }
 
 function cloneEntry(entry) {
-  return {
+  const copy = {
     ...entry,
     tokens: { ...(entry.tokens ?? ZERO()) },
     models: Object.fromEntries(
@@ -215,6 +247,14 @@ function cloneEntry(entry) {
     ),
     daily: Object.fromEntries(Object.entries(entry.daily ?? {}).map(([day, part]) => [day, { ...part }])),
   };
+  if (entry.readIndex) {
+    copy.readIndex = {
+      ...entry.readIndex,
+      ring: entry.readIndex.ring.map((item) => ({ ...item })),
+      assistants: entry.readIndex.assistants.map((item) => ({ ...item })),
+    };
+  }
+  return copy;
 }
 
 function touchUsage(entry, usage, provider, model, unread, day) {
@@ -253,7 +293,13 @@ function foldRecord(entry, record, isPi, unread) {
     if (record.type === "session_info" && record.name) entry.name = record.name;
     if (record.type === "message") {
       entry.messageCount++;
-      if (!entry.firstMessage && record.message?.role === "user") entry.firstMessage = clip(messageText(record.message));
+      if (!entry.firstMessage && record.message?.role === "user") {
+        entry.firstMessage = clip(messageText(record.message));
+        if (entry.titleFirstMessage === undefined) {
+          const title = clippedTitle(titleScanText(record.message));
+          if (title) entry.titleFirstMessage = title;
+        }
+      }
       const at = Date.parse(record.timestamp || "");
       if (at > entry.modified) entry.modified = at;
     }
@@ -286,6 +332,148 @@ function foldRecord(entry, record, isPi, unread) {
   }
 }
 
+// ── Read ring ───────────────────────────────────────────────────────────────
+//
+// `session_read` should not parse a whole transcript to answer with its last
+// message.  A full scan already visits every line, so it records the byte
+// offset/length of the last displayed user/assistant messages (and the last
+// twelve assistant texts) for free; a later read preads only those lines.
+// The ring is a cache: offsets are trusted only while `scannedSize` matches the
+// `(size, mtimeMs)` entry that produced them.
+
+const ATTACHMENT_BLOCK_TYPES = new Set(["image", "resource", "resource_link", "presented_media"]);
+
+/**
+ * A user timestamp the edit overlay compares with `===`.  Canonical ISO
+ * strings round-trip through milliseconds, so store them as one number; any
+ * other value (a numeric timestamp, an offset-form string) is boxed to keep
+ * its exact type.  This is a large share of the ring's bytes.
+ */
+function packStamp(value) {
+  if (value === undefined) return undefined;
+  if (typeof value === "string") {
+    const ms = Date.parse(value);
+    if (Number.isFinite(ms) && new Date(ms).toISOString() === value) return ms;
+    return [value];
+  }
+  return [value];
+}
+
+function unpackStamp(value) {
+  if (Array.isArray(value)) return value[0];
+  if (typeof value === "number") return new Date(value).toISOString();
+  return value;
+}
+
+/** The prompt text the way `session_read` reads it: every text block, LF-joined. */
+function userTextOf(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return undefined;
+  const parts = content.filter((block) => block?.type === "text" && typeof block.text === "string").map((block) => block.text);
+  return parts.length ? parts.join("\n") : undefined;
+}
+
+/** The assistant text `session_read` displays: every text block, LF-joined. */
+function assistantTextOf(content) {
+  if (!Array.isArray(content)) return undefined;
+  return content.filter((block) => block?.type === "text" && typeof block.text === "string").map((block) => block.text).join("\n");
+}
+
+/** Whether a message can display an attachment even without prose. */
+function attachmentishContent(content) {
+  if (typeof content === "string") return content.includes("<attachment ");
+  if (!Array.isArray(content)) return false;
+  for (const block of content) {
+    if (!block || typeof block !== "object") continue;
+    if (ATTACHMENT_BLOCK_TYPES.has(block.type)) return true;
+    if (block.type === "text" && typeof block.text === "string" && block.text.includes("<attachment ")) return true;
+  }
+  return false;
+}
+
+/** The first-user reading `scanFileTitle` uses: every text block, space-joined, then titleWords. */
+function titleScanText(message) {
+  const content = message?.content;
+  if (Array.isArray(content)) return content.filter((block) => block?.type === "text" && typeof block.text === "string").map((block) => block.text).join(" ");
+  return typeof content === "string" ? content : "";
+}
+
+function clippedTitle(text) {
+  const title = typeof text === "string" ? clipTo(titleWords(text).replace(/\s+/g, " ").trim(), 48) : "";
+  return title || undefined;
+}
+
+function newReadIndex() {
+  return {
+    format: READ_INDEX_FORMAT,
+    scannedSize: 0,
+    ring: [],
+    assistants: [],
+    truncated: false,
+    count: 0,
+    summary: "",
+    summaryFound: false,
+  };
+}
+
+function foldReadIndex(index, record, offset, length, state) {
+  if (record?.type !== "message" || !record.message) return;
+  const message = record.message;
+  index.count++;
+  if (message.role === "user") {
+    state.userAt = message.timestamp;
+    index.lastUserAt = packStamp(message.timestamp);
+  }
+  if (!index.summaryFound && message.role === "user") {
+    const text = userTextOf(message.content);
+    const cleaned = typeof text === "string" ? titleWords(text) : undefined;
+    if (typeof cleaned === "string" && cleaned.trim()) {
+      index.summary = clipTo(cleaned, 120);
+      index.summaryFound = true;
+    }
+  }
+  const attach = attachmentishContent(message.content);
+  if (message.role === "assistant") {
+    const text = assistantTextOf(message.content);
+    const shown = typeof text === "string" && Boolean(text.trim());
+    if (shown) {
+      index.assistants.unshift({ o: offset, l: length, userAt: packStamp(state.userAt) });
+      if (index.assistants.length > ASSISTANT_LIMIT) index.assistants.pop();
+    }
+    if (shown || attach) {
+      index.ring.push({ o: offset, l: length, role: "assistant", userAt: packStamp(state.userAt) });
+      if (index.ring.length > RING_LIMIT) {
+        index.ring.shift();
+        index.truncated = true;
+      }
+    }
+    return;
+  }
+  if (message.role === "user") {
+    const text = userTextOf(message.content);
+    const shown = typeof text === "string" && Boolean(text.trim()) && !text.startsWith("<pipi-message");
+    if (shown || attach) {
+      index.ring.push({ o: offset, l: length, role: "user", userAt: packStamp(state.userAt) });
+      if (index.ring.length > RING_LIMIT) {
+        index.ring.shift();
+        index.truncated = true;
+      }
+    }
+  }
+}
+
+/** LF-only line cursor over a byte buffer (INV-13): a line ends at 0x0a, nowhere else. */
+function* byteLines(bytes) {
+  let offset = 0;
+  while (offset < bytes.length) {
+    const newline = bytes.indexOf(0x0a, offset);
+    const end = newline < 0 ? bytes.length : newline;
+    yield { buf: bytes.subarray(offset, end), offset };
+    if (newline < 0) break;
+    offset = newline + 1;
+  }
+}
+
 /**
  * Reads one `*.jsonl` into the shared entry: `kind` `"pi"` / `"external"` /
  * `"other"`. The usage fields fold the file's own lines only — the caller
@@ -303,48 +491,61 @@ export async function scanSessionFile(full, stat) {
   entry.size = stat.size;
   entry.mtimeMs = stat.mtimeMs;
   stampScan(entry, bytes, stat);
-  const raw = bytes.toString("utf8");
-  const lines = raw.split("\n").filter(Boolean);
-  if (!lines.length) return entry;
+  entry.scan = "full";
+  const readIndex = bytes.length >= READ_INDEX_MIN_BYTES ? newReadIndex() : undefined;
+  const readState = { userAt: undefined };
   let header;
-  try {
-    header = JSON.parse(lines[0]);
-  } catch {
-    return entry;
-  }
-  const isPi = header?.type === "session";
-  const isExternal = header?.type === "pipi_external_session";
-  if (!isPi && !isExternal) return entry;
-
-  entry.kind = isPi ? "pi" : "external";
-  entry.agent = isPi ? "pi" : header.agentId || header.driver || undefined;
-  entry.id = header.id || path.basename(full, ".jsonl").replace(/\.pipi-agent$/, "");
-  // Before version 2 an external session's messages carried a running total, not their own usage.
-  const unread = isExternal && (typeof header.version === "number" ? header.version : 1) < 2;
-  entry.scanUsageUnread = unread;
-
-  if (isPi) {
-    entry.created = Date.parse(header.timestamp || "") || stat.birthtimeMs || Date.now();
-    entry.modified = Date.parse(header.timestamp || "") || 0;
-    entry.firstMessage = "";
-  } else {
-    entry.created = header.created || Date.now();
-    entry.modified = 0;
-    entry.name = header.name;
-    entry.firstMessage = clip(titleWords(String(header.firstMessage ?? "")));
-  }
-
-  for (const line of lines.slice(1)) {
+  let headerSeen = false;
+  let isPi = false;
+  let isExternal = false;
+  let unread = false;
+  let nonEmpty = 0;
+  for (const { buf, offset } of byteLines(bytes)) {
+    if (!buf.length) continue;
+    nonEmpty++;
+    if (!headerSeen) {
+      headerSeen = true;
+      try {
+        header = JSON.parse(buf.toString("utf8"));
+      } catch {
+        return entry;
+      }
+      isPi = header?.type === "session";
+      isExternal = header?.type === "pipi_external_session";
+      if (!isPi && !isExternal) return entry;
+      entry.kind = isPi ? "pi" : "external";
+      entry.agent = isPi ? "pi" : header.agentId || header.driver || undefined;
+      entry.id = header.id || path.basename(full, ".jsonl").replace(/\.pipi-agent$/, "");
+      // Before version 2 an external session's messages carried a running total, not their own usage.
+      unread = isExternal && (typeof header.version === "number" ? header.version : 1) < 2;
+      entry.scanUsageUnread = unread;
+      if (isPi) {
+        entry.created = Date.parse(header.timestamp || "") || stat.birthtimeMs || Date.now();
+        entry.modified = Date.parse(header.timestamp || "") || 0;
+        entry.firstMessage = "";
+      } else {
+        entry.created = header.created || Date.now();
+        entry.modified = 0;
+        entry.name = header.name;
+        entry.firstMessage = clip(titleWords(String(header.firstMessage ?? "")));
+      }
+      continue;
+    }
     let record;
     try {
-      record = JSON.parse(line);
+      record = JSON.parse(buf.toString("utf8"));
     } catch {
       continue;
     }
     foldRecord(entry, record, isPi, unread);
+    if (readIndex) foldReadIndex(readIndex, record, offset, buf.length, readState);
   }
-
-  if (isExternal) entry.messageCount = Math.max(0, lines.length - 1);
+  if (!headerSeen || (!isPi && !isExternal)) return entry;
+  if (readIndex) {
+    readIndex.scannedSize = bytes.length;
+    entry.readIndex = readIndex;
+  }
+  if (isExternal) entry.messageCount = Math.max(0, nonEmpty - 1);
   entry.scanModified = entry.modified;
   entry.scanVolatileModified = isPi ? !Date.parse(header.timestamp || "") && !stat.birthtimeMs : !header.modified && !header.created;
   if (isPi) entry.modified = Math.round(entry.modified) || entry.created;
@@ -363,7 +564,8 @@ async function readBytesAt(handle, length, position) {
  * header and the byte boundary at the previous EOF, then fold only complete
  * lines in `(prior.scannedSize, stat.size]`. Any doubt returns `undefined` and
  * the caller falls back to a full scan, so a rewritten or partially written
- * file never produces a merged approximation.
+ * file never produces a merged approximation.  The read ring describes the
+ * exact same byte boundary, so its older offsets stay valid.
  */
 async function scanAppendedSessionFile(full, stat, prior) {
   if (prior?.kind !== "pi" && prior?.kind !== "external") return undefined;
@@ -374,6 +576,18 @@ async function scanAppendedSessionFile(full, stat, prior) {
   if (prior.scannedSize < prior.headerBytes + 1) return undefined;
   if (prior.ino && stat.ino && prior.ino !== stat.ino) return undefined;
   if (prior.dev && stat.dev && prior.dev !== stat.dev) return undefined;
+  let readIndex;
+  if (prior.readIndex) {
+    if (prior.readIndex.format !== READ_INDEX_FORMAT || prior.readIndex.scannedSize !== prior.scannedSize) return undefined;
+    readIndex = {
+      ...prior.readIndex,
+      ring: prior.readIndex.ring.map((item) => ({ ...item })),
+      assistants: prior.readIndex.assistants.map((item) => ({ ...item })),
+    };
+  } else if (stat.size >= READ_INDEX_MIN_BYTES) {
+    // Crossing the ring threshold needs the earlier lines to seed the ring.
+    return undefined;
+  }
 
   const handle = await fsp.open(full, "r").catch(() => undefined);
   if (!handle) return undefined;
@@ -389,21 +603,32 @@ async function scanAppendedSessionFile(full, stat, prior) {
     const tail = await readBytesAt(handle, tailLength, prior.scannedSize);
     if (!tail || tail.length === 0 || tail[tail.length - 1] !== 0x0a) return undefined;
 
-    const lines = tail.toString("utf8").split("\n").filter(Boolean);
     const isPi = prior.kind === "pi";
     const entry = cloneEntry(prior);
     const fallbackModified = entry.modified;
     entry.modified = Number.isFinite(prior.scanModified) ? prior.scanModified : 0;
-    for (const line of lines) {
-      let record;
-      try {
-        record = JSON.parse(line);
-      } catch {
-        return undefined;
+    const readState = { userAt: unpackStamp(readIndex?.lastUserAt) };
+    let local = 0;
+    let appendedLines = 0;
+    while (local < tail.length) {
+      const newline = tail.indexOf(0x0a, local);
+      const end = newline < 0 ? tail.length : newline;
+      const buf = tail.subarray(local, end);
+      if (buf.length) {
+        let record;
+        try {
+          record = JSON.parse(buf.toString("utf8"));
+        } catch {
+          return undefined;
+        }
+        appendedLines++;
+        foldRecord(entry, record, isPi, prior.scanUsageUnread === true);
+        if (readIndex) foldReadIndex(readIndex, record, prior.scannedSize + local, buf.length, readState);
       }
-      foldRecord(entry, record, isPi, prior.scanUsageUnread === true);
+      if (newline < 0) break;
+      local = newline + 1;
     }
-    if (!isPi) entry.messageCount = Math.max(0, Number(entry.messageCount) || 0) + lines.length;
+    if (!isPi) entry.messageCount = Math.max(0, Number(entry.messageCount) || 0) + appendedLines;
 
     entry.size = stat.size;
     entry.mtimeMs = stat.mtimeMs;
@@ -413,6 +638,10 @@ async function scanAppendedSessionFile(full, stat, prior) {
     entry.ino = stat.ino;
     entry.scanModified = entry.modified;
     entry.modified = Math.round(entry.modified) || fallbackModified;
+    if (readIndex) {
+      readIndex.scannedSize = stat.size;
+      entry.readIndex = readIndex;
+    }
     return entry;
   } catch {
     return undefined;
@@ -421,58 +650,602 @@ async function scanAppendedSessionFile(full, stat, prior) {
   }
 }
 
-/** The index on disk: `{version, files: {path: entry}}`. */
-export async function loadIndex() {
-  try {
-    const parsed = JSON.parse(await fsp.readFile(indexPath(), "utf8"));
-    if (parsed?.version === INDEX_VERSION && parsed.files && typeof parsed.files === "object") {
-      return { files: parsed.files, dirty: false };
+// ── Listing scan ────────────────────────────────────────────────────────────
+//
+// The list view needs a title, a count, and the conversation's last time — not
+// the token/model/daily fold.  One pass over the bytes counts message records
+// exactly, while only the sparse `session_info`/`user` lines are parsed.  The
+// full usage fold stays in `scanSessionFile`; `usage-stats.mjs` upgrades a
+// light entry on demand.
+
+function messageTimestampMs(buf) {
+  const messageAt = buf.indexOf(MESSAGE_MARKER);
+  const head = messageAt >= 0 ? buf.subarray(0, messageAt) : buf;
+  const at = head.indexOf(TIMESTAMP_MARKER);
+  if (at < 0) return undefined;
+  let quote = at + TIMESTAMP_MARKER.length;
+  while (quote < head.length && head[quote] !== 0x22 && head[quote] !== 0x7b) quote++;
+  if (head[quote] !== 0x22) return undefined;
+  let end = quote + 1;
+  while (end < head.length) {
+    if (head[end] === 0x5c) {
+      end += 2;
+      continue;
     }
+    if (head[end] === 0x22) break;
+    end++;
+  }
+  if (head[end] !== 0x22) return undefined;
+  try {
+    const stamp = JSON.parse(head.subarray(quote, end + 1).toString("utf8"));
+    const ms = Date.parse(stamp || "");
+    return Number.isNaN(ms) ? 0 : ms;
+  } catch {
+    return undefined;
+  }
+}
+
+function endsWithObject(buf) {
+  let end = buf.length - 1;
+  while (end >= 0 && (buf[end] === 0x20 || buf[end] === 0x09 || buf[end] === 0x0d)) end--;
+  if (end < 0 || buf[end] !== 0x7d) return false;
+  // A trailing comma or a missing value (`{"a":1,}`, `{"a":}`) is not a valid
+  // record; let the JSON.parse fallback reject it instead of counting it.
+  let before = end - 1;
+  while (before >= 0 && (buf[before] === 0x20 || buf[before] === 0x09 || buf[before] === 0x0d)) before--;
+  return before < 0 || (buf[before] !== 0x2c && buf[before] !== 0x3a);
+}
+
+/**
+ * The listing half of `scanSessionFile`: same `kind` / `id` / `agent` /
+ * `name` / `firstMessage` / `messageCount` / `created` / `modified`, without
+ * parsing every message for its usage.  A head window finds the opening user
+ * message, a reverse marker finds the last rename, and one byte pass counts
+ * Pi's canonical message-record lines.  `titleFirstMessage` carries exactly
+ * the title `scanFileTitle` would read from the opening user message.
+ */
+export async function scanSessionListFile(full, stat) {
+  let bytes;
+  try {
+    bytes = await fsp.readFile(full);
+  } catch {
+    return undefined;
+  }
+  const entry = blankEntry();
+  entry.size = stat.size;
+  entry.mtimeMs = stat.mtimeMs;
+  stampScan(entry, bytes, stat);
+  entry.scan = "light";
+
+  const firstBreak = bytes.indexOf(0x0a);
+  const headerEnd = firstBreak < 0 ? bytes.length : firstBreak;
+  let header;
+  try {
+    header = JSON.parse(bytes.subarray(0, headerEnd).toString("utf8"));
+  } catch {
+    return entry;
+  }
+  const isPi = header?.type === "session";
+  const isExternal = header?.type === "pipi_external_session";
+  if (!isPi && !isExternal) return entry;
+
+  entry.kind = isPi ? "pi" : "external";
+  entry.agent = isPi ? "pi" : header.agentId || header.driver || undefined;
+  entry.id = header.id || path.basename(full, ".jsonl").replace(/\.pipi-agent$/, "");
+  const unread = isExternal && (typeof header.version === "number" ? header.version : 1) < 2;
+  entry.scanUsageUnread = unread;
+  if (isPi) {
+    entry.created = Date.parse(header.timestamp || "") || stat.birthtimeMs || Date.now();
+    entry.modified = Date.parse(header.timestamp || "") || 0;
+    entry.firstMessage = "";
+  } else {
+    entry.created = header.created || Date.now();
+    entry.modified = 0;
+    entry.name = header.name;
+    entry.firstMessage = clip(titleWords(String(header.firstMessage ?? "")));
+  }
+
+  // The opening user message lives in the first 64 KB; a first turn beyond it
+  // is the one shape where the exact answer is the whole-file fold.
+  const headEnd = Math.min(bytes.length, 64 * 1024);
+  let lineStart = firstBreak < 0 ? bytes.length : firstBreak + 1;
+  while (lineStart < headEnd) {
+    const newline = bytes.indexOf(0x0a, lineStart);
+    const lineEnd = newline < 0 ? bytes.length : newline;
+    const buf = bytes.subarray(lineStart, lineEnd);
+    if (isPi && buf.length && (entry.firstMessage === "" || entry.titleFirstMessage === undefined)) {
+      if (buf.indexOf(ROLE_USER_MARKER) >= 0) {
+        let record;
+        try {
+          record = JSON.parse(buf.toString("utf8"));
+        } catch {}
+        if (record?.type === "message" && record.message?.role === "user") {
+          if (!entry.firstMessage) entry.firstMessage = clip(messageText(record.message));
+          if (entry.titleFirstMessage === undefined) {
+            const title = clippedTitle(titleScanText(record.message));
+            if (title) entry.titleFirstMessage = title;
+          }
+        }
+      }
+    }
+    if (newline < 0) break;
+    lineStart = newline + 1;
+  }
+  if (isPi && (!entry.firstMessage || entry.titleFirstMessage === undefined) && bytes.length > headEnd) {
+    const exact = await scanSessionFile(full, stat);
+    if (!exact) return entry;
+    exact.scan = "light";
+    return exact;
+  }
+
+  // The last rename is found from the end, wherever it sits in the file.
+  if (isPi) {
+    let searchEnd = bytes.length;
+    while (searchEnd >= 0) {
+      const at = bytes.lastIndexOf(SESSION_INFO_LINE, searchEnd);
+      if (at < 0) break;
+      const start = at + 1;
+      const newline = bytes.indexOf(0x0a, start);
+      const end = newline < 0 ? bytes.length : newline;
+      try {
+        const record = JSON.parse(bytes.subarray(start, end).toString("utf8"));
+        if (record?.type === "session_info" && record.name) {
+          entry.name = record.name;
+          break;
+        }
+      } catch {}
+      // `lastIndexOf` is inclusive: search strictly before this match next.
+      searchEnd = at - 1;
+    }
+  }
+
+  // One byte pass counts the canonical Pi record lines; the trailing `}` check
+  // keeps a torn/corrupt last record out of the count, exactly like JSON.parse.
+  let count = 0;
+  let at = 0;
+  while ((at = bytes.indexOf(MESSAGE_LINE_PREFIX, at)) !== -1) {
+    const start = at + 1;
+    const newline = bytes.indexOf(0x0a, start);
+    const end = newline < 0 ? bytes.length : newline;
+    if (endsWithObject(bytes.subarray(start, end))) count++;
+    else {
+      try {
+        if (JSON.parse(bytes.subarray(start, end).toString("utf8"))?.type === "message") count++;
+      } catch {}
+    }
+    at += MESSAGE_LINE_PREFIX.length;
+  }
+
+  let modified = entry.modified;
+  let searchEnd = bytes.length;
+  while (searchEnd >= 0) {
+    const at = bytes.lastIndexOf(MESSAGE_LINE_PREFIX, searchEnd);
+    if (at < 0) break;
+    const start = at + 1;
+    const newline = bytes.indexOf(0x0a, start);
+    const end = newline < 0 ? bytes.length : newline;
+    try {
+      const record = JSON.parse(bytes.subarray(start, end).toString("utf8"));
+      if (record?.type === "message") {
+        if (isPi) {
+          const stamp = Date.parse(record.timestamp || "");
+          if (stamp > modified) modified = stamp;
+        } else {
+          const stamp = record.message?.timestamp;
+          if (typeof stamp === "number" && stamp > modified) modified = stamp;
+        }
+        break;
+      }
+    } catch {}
+    searchEnd = at - 1;
+  }
+
+  if (isPi) entry.messageCount = count;
+  else {
+    // External counts every non-header line, usage records included.
+    let nonEmpty = 0;
+    let pos = 0;
+    while (pos <= bytes.length) {
+      const newline = bytes.indexOf(0x0a, pos);
+      const end = newline < 0 ? bytes.length : newline;
+      if (end > pos) nonEmpty++;
+      if (newline < 0) break;
+      pos = newline + 1;
+    }
+    entry.messageCount = Math.max(0, nonEmpty - 1);
+  }
+  entry.scanModified = modified;
+  entry.scanVolatileModified = isPi ? !Date.parse(header.timestamp || "") && !stat.birthtimeMs : !header.modified && !header.created;
+  if (isPi) entry.modified = Math.round(modified) || entry.created;
+  else entry.modified = Math.round(modified) || header.modified || header.created || Date.now();
+  return entry;
+}
+
+// ── Persistence: snapshot + append-only delta journal ───────────────────────
+
+const compareEntries = (a, b) => {
+  const am = Number(a?.mtimeMs) || 0;
+  const bm = Number(b?.mtimeMs) || 0;
+  if (am !== bm) return am - bm;
+  const af = (a?.scan ?? "full") === "full";
+  const bf = (b?.scan ?? "full") === "full";
+  if (af !== bf) return af ? 1 : -1;
+  return 0;
+};
+
+function deltaStats(raw) {
+  if (!raw) return { lines: 0, bytes: 0 };
+  const complete = raw.endsWith("\n") ? raw : raw.slice(0, raw.lastIndexOf("\n") + 1);
+  let lines = 0;
+  for (const line of complete.split("\n")) if (line) lines++;
+  return { lines, bytes: Buffer.byteLength(raw) };
+}
+
+function markDirty(index, file) {
+  if (!index.dirtyPaths) index.dirtyPaths = new Set();
+  index.dirtyPaths.add(file);
+  index.dirty = true;
+}
+
+/** The index on disk: `{version, savedAt, files}` plus the replayed delta. */
+export async function loadIndex() {
+  const result = { files: {}, dirty: false, dirtyPaths: new Set(), deltaLines: 0, deltaBytes: 0, savedAt: 0 };
+  let snapshotRaw;
+  try {
+    snapshotRaw = await fsp.readFile(indexPath(), "utf8");
   } catch {}
-  return { files: {}, dirty: false };
+  if (snapshotRaw !== undefined) {
+    try {
+      const parsed = JSON.parse(snapshotRaw);
+      if (parsed?.version === INDEX_VERSION && parsed.files && typeof parsed.files === "object") {
+        result.files = parsed.files;
+        result.savedAt = Number(parsed.savedAt) || 0;
+      }
+    } catch {}
+  }
+  let deltaRaw = "";
+  try {
+    deltaRaw = await fsp.readFile(indexDeltaPath(), "utf8");
+  } catch {}
+  if (deltaRaw) {
+    const stats = deltaStats(deltaRaw);
+    result.deltaLines = stats.lines;
+    result.deltaBytes = stats.bytes;
+    // A crash can leave one torn final line; it is the only segment dropped.
+    const complete = deltaRaw.endsWith("\n") ? deltaRaw : deltaRaw.slice(0, deltaRaw.lastIndexOf("\n") + 1);
+    for (const line of complete.split("\n")) {
+      if (!line) continue;
+      try {
+        const item = JSON.parse(line);
+        if (!item || typeof item.path !== "string" || !item.entry || typeof item.entry !== "object") continue;
+        result.files[item.path] = item.entry;
+      } catch {}
+    }
+  }
+  return result;
 }
 
 /**
  * The entry for `full`: from cache when (size, mtimeMs) still match, else a
- * fresh scan recorded into `index` (and `index.dirty` set).
+ * fresh scan recorded into `index` (and `index.dirty` set).  `light: true`
+ * asks only for the listing fields; a cached full entry stays full.
  */
-export async function indexEntry(index, full) {
+export async function indexEntry(index, full, options = {}) {
+  const wantFull = options.light !== true;
   const stat = await fsp.stat(full).catch(() => undefined);
   if (!stat || !stat.isFile()) return undefined;
   const hit = index.files[full];
-  if (hit && hit.size === stat.size && hit.mtimeMs === stat.mtimeMs) return hit;
-  const appended =
-    hit && stat.size > hit.scannedSize && stat.mtimeMs !== hit.mtimeMs ? await scanAppendedSessionFile(full, stat, hit) : undefined;
-  const entry = appended ?? (await scanSessionFile(full, stat));
+  const current = hit && hit.size === stat.size && hit.mtimeMs === stat.mtimeMs;
+  const hitFull = hit && (hit.scan ?? "full") === "full";
+  if (current && (hitFull || !wantFull)) return hit;
+  let entry;
+  const appendable = hit && (hitFull || !wantFull) && stat.size > hit.scannedSize && stat.mtimeMs !== hit.mtimeMs;
+  if (appendable) entry = await scanAppendedSessionFile(full, stat, hit);
+  if (!entry) entry = wantFull ? await scanSessionFile(full, stat) : await scanSessionListFile(full, stat);
   if (!entry) return undefined;
   index.files[full] = entry;
-  index.dirty = true;
+  markDirty(index, full);
   return entry;
 }
 
+/** Compacts snapshot + delta into one owner-only snapshot, then truncates the replayed delta. */
+async function compactIndex(index) {
+  const target = indexPath();
+  const lockPath = `${target}.lock`;
+  let lock;
+  try {
+    lock = await fsp.open(lockPath, "wx", 0o600);
+  } catch (error) {
+    if (error?.code !== "EEXIST") throw error;
+    const stat = await fsp.stat(lockPath).catch(() => undefined);
+    if (stat && Date.now() - stat.mtimeMs > DELTA_LOCK_STALE_MS) {
+      await fsp.unlink(lockPath).catch(() => undefined);
+      lock = await fsp.open(lockPath, "wx", 0o600).catch(() => undefined);
+    }
+    if (!lock) return;
+  }
+  try {
+    await lock.writeFile(String(process.pid), "utf8").catch(() => undefined);
+    const deltaBefore = await fsp.stat(indexDeltaPath()).catch(() => undefined);
+    const current = await loadIndex();
+    const merged = current.files;
+    for (const [file, entry] of Object.entries(index.files ?? {})) {
+      const cur = merged[file];
+      if (!cur || compareEntries(entry, cur) >= 0) merged[file] = entry;
+    }
+    for (const file of Object.keys(merged)) {
+      if (!fs.existsSync(file)) delete merged[file];
+    }
+    const tmp = `${target}.tmp.${process.pid}`;
+    await fsp.writeFile(tmp, JSON.stringify({ version: INDEX_VERSION, savedAt: Date.now(), files: merged }), { mode: 0o600 });
+    await fsp.rename(tmp, target);
+    const deltaAfter = await fsp.stat(indexDeltaPath()).catch(() => undefined);
+    const unchanged =
+      (!deltaBefore && !deltaAfter) ||
+      (deltaBefore && deltaAfter && deltaBefore.size === deltaAfter.size && deltaBefore.mtimeMs === deltaAfter.mtimeMs);
+    if (unchanged) {
+      const deltaTmp = `${indexDeltaPath()}.tmp.${process.pid}`;
+      await fsp.writeFile(deltaTmp, "", { mode: 0o600 });
+      await fsp.rename(deltaTmp, indexDeltaPath());
+      index.deltaLines = 0;
+      index.deltaBytes = 0;
+    } else {
+      index.deltaLines = current.deltaLines;
+      index.deltaBytes = current.deltaBytes;
+    }
+    // `indexEntry()` may have scanned more files while the snapshot was being
+    // written. Merge those in instead of dropping them with the old object.
+    for (const [file, entry] of Object.entries(index.files ?? {})) {
+      const cur = merged[file];
+      if (!cur || compareEntries(entry, cur) >= 0) merged[file] = entry;
+    }
+    index.files = merged;
+    index.savedAt = Date.now();
+  } finally {
+    await lock.close().catch(() => undefined);
+    await fsp.unlink(lockPath).catch(() => undefined);
+  }
+}
+
 /**
- * Persists the index, merging over whatever is on disk now — two helpers run
- * at once at boot, and each keeps the other's fresh entries. Entries whose
- * file no longer exists are pruned. No-op when nothing was scanned.
+ * Persists the entries scanned since the last save as one delta line each.  The
+ * snapshot is only rewritten at compaction, so the hot path never re-reads or
+ * re-stringifies the whole index.  Entries whose file no longer exists are
+ * pruned at compaction, never on the hot path.
  */
 export async function saveIndex(index) {
   if (!index.dirty) return;
-  let merged = {};
-  try {
-    const parsed = JSON.parse(await fsp.readFile(indexPath(), "utf8"));
-    if (parsed?.version === INDEX_VERSION && parsed.files && typeof parsed.files === "object") merged = parsed.files;
-  } catch {}
-  for (const [file, entry] of Object.entries(index.files)) {
-    const cur = merged[file];
-    if (!cur || Number(entry.mtimeMs) >= Number(cur.mtimeMs)) merged[file] = entry;
+  if (!index.files) index.files = {};
+  let dirtyPaths = index.dirtyPaths;
+  if (!dirtyPaths || dirtyPaths.size === 0) dirtyPaths = new Set(Object.keys(index.files));
+  index.dirtyPaths = dirtyPaths;
+  if (index.deltaLines === undefined || index.deltaBytes === undefined) {
+    const raw = await fsp.readFile(indexDeltaPath(), "utf8").catch(() => "");
+    const stats = deltaStats(raw);
+    index.deltaLines = stats.lines;
+    index.deltaBytes = stats.bytes;
   }
-  for (const file of Object.keys(merged)) {
-    if (!fs.existsSync(file)) delete merged[file];
+  if (!index.savedAt) index.savedAt = Date.now();
+  // Snapshot the keys this save owns, then clear only those before the await:
+  // a scan landing while `appendFile` is in flight stays dirty for the next
+  // save instead of being wiped by a blanket `.clear()` afterwards.
+  const flushing = new Set(dirtyPaths);
+  const lines = [];
+  for (const file of flushing) {
+    const entry = index.files[file];
+    if (!entry) continue;
+    lines.push(JSON.stringify({ path: file, entry }));
   }
-  const target = indexPath();
-  const tmp = `${target}.tmp.${process.pid}`;
+  for (const file of flushing) dirtyPaths.delete(file);
+  index.dirty = dirtyPaths.size > 0;
+  if (lines.length) {
+    const body = `${lines.join("\n")}\n`;
+    try {
+      await fsp.appendFile(indexDeltaPath(), body, { mode: 0o600 });
+      try {
+        await fsp.chmod(indexDeltaPath(), 0o600);
+      } catch {}
+      index.deltaLines = (Number(index.deltaLines) || 0) + lines.length;
+      index.deltaBytes = (Number(index.deltaBytes) || 0) + Buffer.byteLength(body);
+    } catch {
+      // The delta did not land: put this save's keys back so the next attempt
+      // retries them instead of silently losing the entries.
+      for (const file of flushing) dirtyPaths.add(file);
+      index.dirty = true;
+    }
+  }
+  index.dirty = dirtyPaths.size > 0;
+  const age = Date.now() - (Number(index.savedAt) || 0);
+  if (index.deltaLines > DELTA_COMPACT_LINES || index.deltaBytes > DELTA_COMPACT_BYTES || (age > DELTA_COMPACT_AGE_MS && index.deltaLines > 0)) {
+    await compactIndex(index).catch(() => undefined);
+  }
+}
+
+// ── Reading a transcript through the ring ───────────────────────────────────
+
+const encodeOffset = (offset) => -(offset + 1);
+
+/** The byte offset a negative (opaque) page cursor names, or `undefined` for a legacy index cursor. */
+export function cursorOffset(cursor) {
+  return typeof cursor === "number" && Number.isFinite(cursor) && cursor < 0 ? -cursor - 1 : undefined;
+}
+
+async function openForRead(file) {
+  return fsp.open(file ?? "", "r").catch(() => undefined);
+}
+
+async function readRecordLine(handle, record) {
+  const bytes = Buffer.allocUnsafe(record.l);
+  const { bytesRead } = await handle.read(bytes, 0, record.l, record.o);
+  if (bytesRead !== record.l) return { failed: true };
   try {
-    await fsp.writeFile(tmp, JSON.stringify({ version: INDEX_VERSION, files: merged }), { mode: 0o600 });
-    await fsp.rename(tmp, target);
-  } catch {}
+    const parsed = JSON.parse(bytes.toString("utf8"));
+    if (parsed?.type !== "message" || !parsed.message) return { failed: true };
+    return { message: parsed.message };
+  } catch {
+    return { failed: true };
+  }
+}
+
+async function displayedRecord(message, record, edits, persona, attachments) {
+  // `readSessionFile` always frames an assistant with its nearest user so
+  // `editSnapshot` can key the silent-edit decision; the fake user only carries
+  // the timestamp and is never returned.
+  const edited = editSnapshot([{ role: "user", timestamp: unpackStamp(record.userAt), content: "" }, message], edits, persona)[1];
+  if (edited?.role === "assistant" && Array.isArray(edited.content)) {
+    const text = assistantTextOf(edited.content) ?? "";
+    const found = attachments ? await attachments(edited) : [];
+    if (text.trim() || found.length) {
+      return { role: "assistant", text: clipTo(text, 4000), ...(found.length ? { attachments: found } : {}) };
+    }
+    return undefined;
+  }
+  if (edited?.role === "user") {
+    const text = userTextOf(edited.content);
+    const found = attachments ? await attachments(edited) : [];
+    if ((typeof text === "string" && text.trim() && !text.startsWith("<pipi-message")) || found.length) {
+      return { role: "user", text: clipTo(typeof text === "string" ? text : "", 1000), ...(found.length ? { attachments: found } : {}) };
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The last non-empty assistant answer, read from the ring's twelve newest
+ * assistant lines.  `failed` means the ring cannot decide (a line no longer
+ * matches the byte boundary, or twelve silently-edited answers hide an older
+ * one), so the caller falls back to a full read.
+ */
+export async function readIndexedAnswer(file, entry, persona = false) {
+  const readIndex = entry?.readIndex;
+  if (!readIndex || readIndex.format !== READ_INDEX_FORMAT || readIndex.scannedSize !== entry.scannedSize) return { failed: true };
+  const handle = await openForRead(file);
+  if (!handle) return { failed: true };
+  try {
+    const edits = readEdits(file);
+    for (const record of readIndex.assistants) {
+      const line = await readRecordLine(handle, record);
+      if (line.failed) return { failed: true };
+      const edited = editSnapshot([{ role: "user", timestamp: unpackStamp(record.userAt), content: "" }, line.message], edits, persona)[1];
+      if (edited?.role === "assistant" && Array.isArray(edited.content)) {
+        const text = assistantTextOf(edited.content);
+        if (typeof text === "string" && text.trim()) return { answer: text };
+      }
+    }
+    if (readIndex.assistants.length >= ASSISTANT_LIMIT) return { failed: true };
+    return { answer: undefined };
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+/**
+ * One page of displayed messages from the ring.  Returns `undefined` when the
+ * ring cannot answer exactly (older page beyond the ring, or a line that no
+ * longer matches its offset); the caller then reads the file whole.
+ */
+export async function readSessionFromIndex(file, entry, options = {}) {
+  const readIndex = entry?.readIndex;
+  if (!readIndex || readIndex.format !== READ_INDEX_FORMAT || readIndex.scannedSize !== entry.scannedSize) return undefined;
+  const limit = Math.max(1, Math.floor(Number(options.limit) || 20));
+  const persona = options.persona === true;
+  const cutoff = Number.isFinite(options.beforeOffset) ? options.beforeOffset : Number.POSITIVE_INFINITY;
+  const handle = await openForRead(file);
+  if (!handle) return undefined;
+  try {
+    const edits = readEdits(file);
+    const collected = [];
+    let oldestRingIndex = -1;
+    for (let index = readIndex.ring.length - 1; index >= 0 && collected.length < limit; index--) {
+      const record = readIndex.ring[index];
+      if (record.o >= cutoff) continue;
+      const line = await readRecordLine(handle, record);
+      if (line.failed) return undefined;
+      const shown = await displayedRecord(line.message, record, edits, persona, options.attachments);
+      if (shown) {
+        collected.push({ entry: shown, o: record.o });
+        oldestRingIndex = index;
+      }
+    }
+    if (collected.length < limit && readIndex.truncated) return undefined;
+    collected.reverse();
+    const olderExist = readIndex.truncated || oldestRingIndex > 0;
+    const nextCursor = collected.length >= limit && olderExist ? encodeOffset(collected[0].o) : undefined;
+    return { messages: collected.map((item) => item.entry), nextCursor };
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+/**
+ * The whole-file reference reader — the exact shape `session_read` served
+ * before the ring.  It also supports a byte cursor for callers that already
+ * hold one from an indexed page.
+ */
+export async function readSessionFileFull(file, options = {}) {
+  let bytes;
+  try {
+    bytes = await fsp.readFile(file ?? "");
+  } catch {
+    return undefined;
+  }
+  const page = options.page === true;
+  const limit = Math.max(1, Math.floor(Number(options.limit) || 20));
+  const persona = options.persona === true;
+  const attachments = options.attachments;
+  const edits = readEdits(file);
+  let answer;
+  let firstUser;
+  let count = 0;
+  let previousUser;
+  const collected = [];
+  for (const { buf, offset } of byteLines(bytes)) {
+    if (!buf.length) continue;
+    let record;
+    try {
+      record = JSON.parse(buf.toString("utf8"));
+    } catch {
+      continue;
+    }
+    if (record?.type !== "message") continue;
+    count++;
+    if (record.message?.role === "user") previousUser = record.message;
+    const message = editSnapshot([previousUser, record.message], edits, persona)[1];
+    if (message?.role === "user" && !firstUser) {
+      const text = userTextOf(message.content);
+      const cleaned = typeof text === "string" ? titleWords(text) : text;
+      if (typeof cleaned === "string" && cleaned.trim()) firstUser = cleaned;
+    }
+    if (message?.role === "assistant" && Array.isArray(message.content)) {
+      const text = assistantTextOf(message.content) ?? "";
+      const found = page && attachments ? await attachments(message) : [];
+      if (text.trim() || found.length) {
+        if (text.trim()) answer = text;
+        if (page) {
+          collected.push({
+            entry: { role: "assistant", text: clipTo(text, 4000), ...(found.length ? { attachments: found } : {}) },
+            o: offset,
+          });
+        }
+      }
+    } else if (page && message?.role === "user") {
+      const text = userTextOf(message.content);
+      const found = attachments ? await attachments(message) : [];
+      if ((typeof text === "string" && text.trim() && !text.startsWith("<pipi-message")) || found.length) {
+        collected.push({
+          entry: { role: "user", text: clipTo(typeof text === "string" ? text : "", 1000), ...(found.length ? { attachments: found } : {}) },
+          o: offset,
+        });
+      }
+    }
+  }
+  if (!page) return { answer, summary: clipTo(firstUser ?? "", 120), count };
+  let end = collected.length;
+  if (typeof options.before === "number" && Number.isFinite(options.before)) end = Math.min(Math.max(0, Math.floor(options.before)), end);
+  else if (Number.isFinite(options.beforeOffset)) end = collected.findIndex((item) => item.o >= options.beforeOffset);
+  if (end < 0) end = collected.length;
+  const start = Math.max(0, end - limit);
+  const messages = collected.slice(start, end).map((item) => item.entry);
+  const nextCursor = start > 0 ? (Number.isFinite(options.beforeOffset) ? encodeOffset(collected[start].o) : start) : undefined;
+  return { answer, summary: clipTo(firstUser ?? "", 120), count, messages, nextCursor };
 }

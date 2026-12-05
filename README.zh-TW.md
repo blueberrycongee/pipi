@@ -99,6 +99,6 @@ Pi · Claude Code · Codex · Devin · Cursor · OpenCode · Gemini CLI · GitHu
 
 ## 意見回饋
 
-歡迎透過 [Issues](https://github.com/blueberrycongee/pipi/issues) 回報 Bug 或提出建議。開發者請見 [AGENTS.md](AGENTS.md) 與 [DESIGN.md](DESIGN.md)。
+歡迎透過 [Issues](https://github.com/blueberrycongee/pipi/issues) 回報 Bug 或提出建議。開發者請見 [AGENTS.md](AGENTS.md)。
 
 pipi 由 nsh 驅動，也站在這些代理程式 CLI 與 ACP 生態的肩膀上。

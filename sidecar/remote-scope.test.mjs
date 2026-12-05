@@ -38,7 +38,7 @@ test("read-only allows subscription, state reads, liveness, and cursor resume", 
 });
 
 test("read-only allows only genuinely read-only session tools through the tool wrapper", () => {
-  for (const name of ["agents_list", "workspaces_list", "sessions_list", "session_read", "triggers_list", "events_recent"]) {
+  for (const name of ["agents_list", "workspaces_list", "sessions_list", "session_read"]) {
     assert.equal(controlOpAllowed(CLIENT_SCOPE_READ_ONLY, { type: "tool", name }), true, name);
   }
   for (const action of ["list", "events", "help"]) {

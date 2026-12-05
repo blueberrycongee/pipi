@@ -111,13 +111,13 @@ export const topBarHeight = () => TITLE_BAR_HEIGHT + (platform.desktop ? 0 : saf
 export const bottomInset = () => Math.max(safeArea().bottom, keyboardFrame().height);
 
 /**
- * A document's column (`DESIGN.md` → Documents): a 720pt measure, a step
+ * A document's column: a 720pt measure, a step
  * narrower than a reply's 760pt prose, on the conversation's 24pt margin.
  */
 export const DOC_COLUMN = "mx-auto w-full max-w-192 px-6";
 
 /**
- * The conversation's stage (`DESIGN.md` → Layout): one rail every row, the
+ * The conversation's stage: one rail every row, the
  * working footer and the composer share, Super Agent and coding session
  * alike — 24pt off the pane's edges (20 in a split) and at most 960pt wide —
  * so a session change never moves the composer's edges. What stands on it

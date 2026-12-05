@@ -1,5 +1,5 @@
 /**
- * Strict JSONL framing (`docs/pi/rpc.md`): records end with LF and nothing
+ * Strict JSONL framing (as Pi's RPC docs state): records end with LF and nothing
  * else. U+2028 and U+2029 are valid inside JSON strings, so the stream is
  * split here by hand rather than by a generic line reader.
  */

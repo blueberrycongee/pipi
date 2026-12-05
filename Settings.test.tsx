@@ -91,6 +91,26 @@ test("Settings switches sections and subpages without remounting or leaking hidd
   await app.waitUntil(() => app.count("id:settings-nav-agents") === 0);
 });
 
+test("Agents settings offers no session Switch or Active badge, so a press cannot change the running agent", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    storage: { "harness.scenario": "welcome" },
+  });
+  await app.waitFor("text:What are we building?");
+  await app.press("label:Settings");
+  await app.press("id:settings-nav-agents");
+  await app.waitFor("text:Coding Agent Harnesses");
+  await app.waitFor("text:Claude Code");
+  // A row configures its harness only: the session's own engine is changed from the chat, never here.
+  expect(app.count("text:/^Switch$/")).toBe(0);
+  expect(app.count("text:/^Active$/")).toBe(0);
+  // What the row still offers.
+  expect(app.count("text:Providers")).toBeGreaterThan(0);
+});
+
 test("font sizes apply independently to chrome, chat, and code, persist, and reset", async () => {
   const key = "pipi.prefs.v1";
   const app = await open("./Harness.tsx", {
@@ -301,4 +321,104 @@ test("dynamic wallpaper entry points show in Settings and Command Palette, and s
   expect(staticTexts).not.toContain("Resume");
   expect(staticTexts).not.toContain("Mute");
   expect(staticTexts).not.toContain("Video click action");
+});
+
+test("Settings opened over a document never brings the Super Agent drawer up, and leaves it to come back with Pip's chat", async () => {
+  const now = Date.now();
+  const pip = {
+    id: "s_pip", title: "Pip", titleLocked: true, persona: true, personaId: "default", cwd: "/Users/pip/.pipi/persona",
+    agentId: "pi", agentName: "Pi", driver: "pi", runtimeMode: "full-access", status: "idle", unread: false, loaded: true,
+    depth: 0, createdAt: now - 90_000, lastActive: now - 90_000,
+  };
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.dataDir": `/tmp/pipi-settings-drawer-${now}`,
+      "harness.files": "{}",
+      "pipi.prefs.v1": "{}",
+      "harness.daemonSessions": JSON.stringify([pip]),
+    },
+  });
+  await app.waitFor("text:What are we building?");
+  await app.press("id:sidebar-pip");
+  await app.waitFor("text:Hey, I'm Pip.");
+  await app.keyboard.press("mod+shift+i");
+  await app.waitFor("id:persona-drawer-sash-hit");
+
+  // A document comes forward in a tab of its own: the drawer is the chat's, so it goes.
+  await app.keyboard.press("mod+shift+n");
+  await app.waitFor("label:Document");
+  await app.waitUntil(() => !app.shows("id:persona-info-drawer"));
+
+  // Settings over the document is still over the document.
+  await app.press("label:Settings");
+  await app.waitFor("id:settings-nav-agents");
+  await app.wait(320);
+  expect(app.shows("id:persona-info-drawer")).toBe(false);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:settings-nav-agents") === 0);
+  await app.wait(320);
+  expect(app.shows("label:Document")).toBe(true);
+  expect(app.shows("id:persona-info-drawer")).toBe(false);
+
+  // Pip's tab brings its drawer back, still open.
+  await app.press("id:tab-0");
+  await app.waitUntil(() => app.shows("id:persona-info-drawer"));
+});
+
+test("Sessions settings offers one cleanup row for missing folders and finished temp runs, and clears both", async () => {
+  const now = Date.now();
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.workspaceHealth": JSON.stringify({
+        missingWorkspaces: ["/Users/pip/code/gone-project"],
+        staleSessionIds: ["s_stale_temp"],
+      }),
+      "harness.daemonSessions": JSON.stringify([
+        {
+          id: "s_stale_temp",
+          title: "Finished temp run",
+          cwd: "/tmp/pipi-ws/w04",
+          agentId: "pi",
+          agentName: "Pi",
+          driver: "pi",
+          runtimeMode: "full-access",
+          status: "idle",
+          unread: false,
+          loaded: false,
+          depth: 0,
+          createdAt: now - 60_000,
+          lastActive: now - 60_000,
+        },
+      ]),
+      "pipi.prefs.v1": JSON.stringify({
+        workspaces: ["/Users/pip/code/pipi", "/Users/pip/code/gone-project"],
+        activeWorkspace: "/Users/pip/code/pipi",
+        onboardingCompleted: true,
+        sidebarOpen: true,
+      }),
+    },
+  });
+  await app.waitFor("text:What are we building?");
+  await app.press("label:Settings");
+  await app.press("id:settings-nav-sessions");
+  await app.waitUntil(() => app.texts().includes("Stale workspaces & background runs"));
+  expect(app.texts()).toContain("1 missing folders · 1 finished temp runs");
+  // Nothing was cleaned until the person pressed it: the missing folder stays listed.
+  expect(JSON.parse(app.storage()["pipi.prefs.v1"] ?? "{}").workspaces).toContain("/Users/pip/code/gone-project");
+
+  await app.press("id:clean-stale-workspaces");
+  await app.waitUntil(() => !app.texts().includes("Stale workspaces & background runs"));
+  expect(app.texts()).toContain("Cleaned up 1 missing folders and 1 stale runs");
+  expect(JSON.parse(app.storage()["pipi.prefs.v1"] ?? "{}").workspaces).toEqual(["/Users/pip/code/pipi"]);
 });

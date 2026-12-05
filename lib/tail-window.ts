@@ -55,8 +55,33 @@ export function messageAnchorKey(message: AgentMessage): string {
  * still finds it instead of prepending what is already on screen.
  */
 export function olderCutoff(messages: readonly AgentMessage[], represented: number, anchor: string | undefined): number {
-  const estimate = Math.max(0, messages.length - represented);
-  if (!anchor) return estimate;
-  const found = messages.findIndex((message) => messageAnchorKey(message) === anchor);
-  return found >= 0 ? found : estimate;
+  const len = messages.length;
+  const estimate = Math.max(0, len - represented);
+  if (!anchor || len === 0) return estimate;
+  const sep1 = anchor.indexOf("\u0000");
+  const sep2 = sep1 >= 0 ? anchor.indexOf("\u0000", sep1 + 1) : -1;
+  if (sep1 < 0 || sep2 < 0) {
+    const found = messages.findIndex((message) => messageAnchorKey(message) === anchor);
+    return found >= 0 ? found : estimate;
+  }
+  const targetRole = anchor.slice(0, sep1);
+  const targetTs = anchor.slice(sep1 + 1, sep2);
+  const matches = (index: number): boolean => {
+    const m = messages[index];
+    if (m.role !== targetRole) return false;
+    const ts = (m as { timestamp?: unknown }).timestamp;
+    const tsStr = typeof ts === "number" ? String(ts) : String(ts ?? "");
+    if (tsStr !== targetTs) return false;
+    return messageAnchorKey(m) === anchor;
+  };
+  const start = Math.min(estimate, len - 1);
+  if (matches(start)) return start;
+  const maxDist = Math.max(start, len - 1 - start);
+  for (let d = 1; d <= maxDist; d++) {
+    const left = start - d;
+    if (left >= 0 && matches(left)) return left;
+    const right = start + d;
+    if (right < len && matches(right)) return right;
+  }
+  return estimate;
 }

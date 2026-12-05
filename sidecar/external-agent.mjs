@@ -545,11 +545,18 @@ function normalizeToolName(raw) {
 // load merges them back over the header. A structural header change
 // (name/model/driver/…) still rewrites the whole file; `flushed` tracks
 // what is on disk so that stays rare.
-let flushed = undefined; // {key, messages, usage, bytes} — what the .jsonl holds
+let flushed = undefined; // {key, messages, usage, bytes, headerBytes} — what the .jsonl holds
 let flushedState = undefined; // serialized .state.json contents last written
 let messagesDirty = false; // an already-written message changed in place
 let saveChain = Promise.resolve(); // saves never overlap
 let reportedSessionFile;
+let diskLines = []; // the message JSON lines currently on disk, by message index
+let appendHandle; // reused O_APPEND handle while the file is only growing
+let appendInFlight; // {file, fromMessages, fromUsage, messages, usage, bytes, writing, cancelled, adopted}
+let rewriteInFlight; // a full fsp.writeFile owns the file until it settles
+let saveSoonTimer; // one trailing coalescing timer for streaming saves
+const SAVE_SOON_MS = 180;
+const HEADER_PAD_BYTES = 4096;
 
 const MEMORY_TOOL_OUTPUT_CHARS = 64 * 1024;
 const MEMORY_MEDIA_DATA_CHARS = 64 * 1024;
@@ -679,28 +686,113 @@ function scheduleTrimPersistedMessages(upto) {
   timer.unref?.();
 }
 
+function closeAppendHandle() {
+  const handle = appendHandle;
+  appendHandle = undefined;
+  return handle ? handle.close().catch(() => undefined) : Promise.resolve();
+}
+
+function closeAppendHandleSync() {
+  const handle = appendHandle;
+  appendHandle = undefined;
+  if (!handle) return;
+  // `FileHandle` has no synchronous close. Every sync flush either closes the
+  // handle before its own write or leaves an in-flight append alone; this
+  // asynchronous invalidation keeps a stale descriptor from outliving close().
+  void handle.close().catch(() => undefined);
+}
+
+/** One reused O_APPEND handle instead of open/write/close per message burst. */
+async function appendSessionChunk(chunk, targetFile = sessionFile, range = appendInFlight) {
+  try {
+    appendHandle ??= await fsp.open(targetFile, "a", 0o600);
+    // A close/flush that ran while `open` was pending owns the tail now.
+    if (closed || range?.cancelled) {
+      await closeAppendHandle();
+      return false;
+    }
+    if (range) range.writing = true;
+    await appendHandle.appendFile(chunk, "utf8");
+    return true;
+  } catch {
+    await closeAppendHandle();
+    if (closed || range?.cancelled) return false;
+    // The rare fallback stays synchronous: a path-based async append could be
+    // opened after close() renamed a fresh transcript over this one.
+    fs.appendFileSync(targetFile, chunk, { encoding: "utf8", mode: 0o600 });
+    return true;
+  }
+}
+
+/** The transcript's message lines, re-read only when an older file left no cache. */
+async function hydrateDiskLines() {
+  if (!sessionFile) return;
+  const raw = await fsp.readFile(sessionFile, "utf8").catch(() => "");
+  const lines = [];
+  for (const line of raw.split("\n")) {
+    if (!line) continue;
+    try {
+      if (JSON.parse(line)?.type === "message") lines.push(line);
+    } catch {}
+  }
+  diskLines = lines;
+}
+
+function hydrateDiskLinesSync() {
+  if (!sessionFile) return;
+  try {
+    const raw = fs.readFileSync(sessionFile, "utf8");
+    const lines = [];
+    for (const line of raw.split("\n")) {
+      if (!line) continue;
+      try {
+        if (JSON.parse(line)?.type === "message") lines.push(line);
+      } catch {}
+    }
+    diskLines = lines;
+  } catch {}
+}
+
 /** Message lines for a full rewrite, preserving the exact disk representation of payloads already trimmed from memory. */
 async function messageLinesForRewrite() {
   const flushedCount = Math.min(flushed?.messages ?? 0, messages.length);
-  const diskLines = [];
-  if (flushedCount && sessionFile) {
-    const raw = await fsp.readFile(sessionFile, "utf8").catch(() => "");
-    if (raw) {
-      for (const line of raw.split("\n")) {
-        if (!line) continue;
-        try {
-          if (JSON.parse(line)?.type === "message") diskLines.push(line);
-        } catch {}
-      }
-    }
-  }
+  if (flushedCount && sessionFile && diskLines.length < flushedCount) await hydrateDiskLines();
   return messages.map((message, index) => {
     if (index < flushedCount && memoryTrimmedMessages.has(message) && diskLines[index]) return diskLines[index];
     return JSON.stringify({ type: "message", message });
   });
 }
 
+function cancelSaveSoon() {
+  if (!saveSoonTimer) return;
+  clearTimeout(saveSoonTimer);
+  saveSoonTimer = undefined;
+}
+
+/**
+ * Coalesce streaming saves: a burst of checkpoints writes once after a short
+ * trailing window.  Turn-end and explicit saves stay immediate and cancel the
+ * timer, so the file is current before any handshake or read.
+ */
+function saveExternalSessionSoon() {
+  // The very first save establishes `sessionFile`; callers (and the daemon's
+  // attach handshake) read that path immediately, so it is never coalesced.
+  if (!sessionFile || !flushed) {
+    void saveExternalSession().catch(() => undefined);
+    return;
+  }
+  if (saveSoonTimer) return;
+  const epoch = sessionEpoch;
+  saveSoonTimer = setTimeout(() => {
+    saveSoonTimer = undefined;
+    if (epoch !== sessionEpoch) return;
+    void saveExternalSession().catch(() => undefined);
+  }, SAVE_SOON_MS);
+  saveSoonTimer.unref?.();
+}
+
 function saveExternalSession() {
+  cancelSaveSoon();
   const run = saveChain.then(() => saveExternalSessionNow(), () => saveExternalSessionNow());
   saveChain = run.then(() => undefined, () => undefined);
   return run;
@@ -712,25 +804,15 @@ function stableHeaderKey(header) {
   return JSON.stringify(stable);
 }
 
-async function writeSessionState(volatile) {
-  const text = JSON.stringify(volatile);
-  if (text === flushedState) return;
-  const target = `${sessionFile}.state.json`;
-  const tmp = `${target}.tmp.${process.pid}`;
-  try {
-    await fsp.writeFile(tmp, text, { mode: 0o600 });
-    await fsp.rename(tmp, target);
-    flushedState = text;
-  } catch {}
+/** A header line padded to a fixed size, so a model/name change can be rewritten in place. */
+function paddedHeader(header, minimum = HEADER_PAD_BYTES) {
+  const line = JSON.stringify(header);
+  const lineBytes = Buffer.byteLength(line, "utf8");
+  const size = Math.max(minimum, lineBytes + 1);
+  return { line, size, text: `${line}${" ".repeat(size - lineBytes - 1)}\n` };
 }
 
-async function saveExternalSessionNow() {
-  if (messages.length === 0) return;
-  const dir = externalSessionsDir(cwd);
-  if (!sessionFile) {
-    sessionFile = path.join(dir, `${sessionId}.pipi-agent.jsonl`);
-  }
-  await ensureDir(dir);
+function sessionHeader() {
   const firstUser = messages.find((m) => m.role === "user");
   const firstText =
     typeof firstUser?.content === "string"
@@ -738,7 +820,7 @@ async function saveExternalSessionNow() {
       : Array.isArray(firstUser?.content)
         ? firstUser.content.find((b) => b.type === "text")?.text || ""
         : "";
-  const header = {
+  return {
     type: "pipi_external_session",
     version: 2,
     id: sessionId,
@@ -755,52 +837,265 @@ async function saveExternalSessionNow() {
     created: messages[0]?.timestamp || Date.now(),
     modified: Date.now(),
   };
+}
+
+function rewriteBody(header, messageLines) {
+  const block = paddedHeader(header);
+  const usageLines = sessionUsageEntries.map((entry) => JSON.stringify(entry));
+  const lines = [...messageLines, ...usageLines];
+  return { block, messageLines, body: `${block.text}${lines.length ? `${lines.join("\n")}\n` : ""}` };
+}
+
+async function writeSessionState(volatile, file = sessionFile) {
+  const text = JSON.stringify(volatile);
+  if (text === flushedState) return;
+  const target = `${file}.state.json`;
+  const tmp = `${target}.tmp.${process.pid}`;
+  try {
+    await fsp.writeFile(tmp, text, { mode: 0o600 });
+    await fsp.rename(tmp, target);
+    flushedState = text;
+  } catch {}
+}
+
+async function saveExternalSessionNow() {
+  if (closed || messages.length === 0) return;
+  const dir = externalSessionsDir(cwd);
+  if (!sessionFile) {
+    sessionFile = path.join(dir, `${sessionId}.pipi-agent.jsonl`);
+  }
+  const targetFile = sessionFile;
+  const stale = () => closed || sessionFile !== targetFile;
+  await ensureDir(dir);
+  if (stale()) return;
+  const header = sessionHeader();
   const key = stableHeaderKey(header);
-  const stat = await fsp.stat(sessionFile).catch(() => undefined);
-  const appendable =
-    flushed && !messagesDirty && stat && stat.size === flushed.bytes && flushed.key === key;
+  const stat = await fsp.stat(targetFile).catch(() => undefined);
+  if (stale()) return;
+  const appendable = flushed && !messagesDirty && stat && stat.size === flushed.bytes && flushed.key === key;
   if (appendable) {
-    const newMsgs = messages.slice(flushed.messages);
-    const newUsage = sessionUsageEntries.slice(flushed.usage);
-    const tail = [
-      ...newMsgs.map((m) => JSON.stringify({ type: "message", message: m })),
-      ...newUsage.map((entry) => JSON.stringify(entry)),
-    ];
+    const baseMessages = flushed.messages;
+    const baseUsage = flushed.usage;
+    const baseBytes = flushed.bytes;
+    const newMsgs = messages.slice(baseMessages);
+    const newUsage = sessionUsageEntries.slice(baseUsage);
+    const messageLines = newMsgs.map((m) => JSON.stringify({ type: "message", message: m }));
+    const tail = [...messageLines, ...newUsage.map((entry) => JSON.stringify(entry))];
     if (tail.length) {
       const chunk = `${tail.join("\n")}\n`;
-      await fsp.appendFile(sessionFile, chunk, "utf8");
-      // Only the lines just written count as flushed — entries pushed while
-      // the write was in flight flush on the next save.
-      flushed.bytes += Buffer.byteLength(chunk);
-      flushed.messages += newMsgs.length;
-      flushed.usage += newUsage.length;
+      // Track this exact range before yielding to the filesystem: a close()
+      // that flushes meanwhile must advance past it instead of appending it again.
+      const range = {
+        file: targetFile,
+        fromMessages: baseMessages,
+        fromUsage: baseUsage,
+        messages: newMsgs.length,
+        usage: newUsage.length,
+        bytes: Buffer.byteLength(chunk),
+        writing: false,
+        cancelled: false,
+        adopted: false,
+      };
+      appendInFlight = range;
+      let wrote;
+      try {
+        wrote = await appendSessionChunk(chunk, targetFile, range);
+      } finally {
+        if (appendInFlight === range) appendInFlight = undefined;
+      }
+      if (!wrote || range.cancelled || stale()) {
+        if (closed) await closeAppendHandle();
+        return;
+      }
+      if (!range.adopted) {
+        // Only the lines just written count as flushed — entries pushed while
+        // the write was in flight flush on the next save.
+        if (diskLines.length === baseMessages) diskLines.push(...messageLines);
+        flushed.bytes = baseBytes + range.bytes;
+        flushed.messages = baseMessages + newMsgs.length;
+        flushed.usage = baseUsage + newUsage.length;
+      }
     }
   } else {
-    const msgCount = messages.length;
-    const usageCount = sessionUsageEntries.length;
-    const lines = [
-      JSON.stringify(header),
-      ...(await messageLinesForRewrite()),
-      ...sessionUsageEntries.map((entry) => JSON.stringify(entry)),
-    ];
-    const body = `${lines.join("\n")}\n`;
-    await fsp.writeFile(sessionFile, body, "utf8");
-    flushed = { key, messages: msgCount, usage: usageCount, bytes: Buffer.byteLength(body) };
-    messagesDirty = false;
+    // A structural header change (model/name/thinking) with no message rewrite
+    // waiting: rewrite only the padded header bytes and keep every message line
+    // and its offsets intact.
+    const headerLine = JSON.stringify(header);
+    const headerLineBytes = Buffer.byteLength(headerLine, "utf8");
+    const inPlace =
+      flushed &&
+      !messagesDirty &&
+      stat &&
+      stat.size === flushed.bytes &&
+      flushed.messages === messages.length &&
+      flushed.usage === sessionUsageEntries.length &&
+      Number.isSafeInteger(flushed.headerBytes) &&
+      flushed.headerBytes > 0 &&
+      headerLineBytes + 1 <= flushed.headerBytes;
+    if (inPlace) {
+      await closeAppendHandle();
+      if (stale()) return;
+      const padded = `${headerLine}${" ".repeat(flushed.headerBytes - headerLineBytes - 1)}\n`;
+      const handle = await fsp.open(targetFile, "r+");
+      try {
+        if (stale()) return;
+        await handle.writeFile(padded, "utf8");
+      } finally {
+        await handle.close().catch(() => undefined);
+      }
+      if (stale()) return;
+      flushed.key = key;
+    } else {
+      const msgCount = messages.length;
+      const usageCount = sessionUsageEntries.length;
+      const messageLines = await messageLinesForRewrite();
+      if (stale()) return;
+      const { block, body } = rewriteBody(header, messageLines);
+      await closeAppendHandle();
+      if (stale()) return;
+      const rewrite = { file: targetFile, adopted: false };
+      rewriteInFlight = rewrite;
+      try {
+        await fsp.writeFile(targetFile, body, "utf8");
+      } finally {
+        if (rewriteInFlight === rewrite) rewriteInFlight = undefined;
+      }
+      if (stale()) return;
+      flushed = { key, messages: msgCount, usage: usageCount, bytes: Buffer.byteLength(body), headerBytes: block.size };
+      diskLines = messageLines;
+      messagesDirty = false;
+    }
   }
-  await writeSessionState({ usageBaseline, context: header.context, modified: header.modified });
+  if (stale()) return;
+  await writeSessionState({ usageBaseline, context: header.context, modified: header.modified }, targetFile);
+  if (stale()) return;
   scheduleTrimPersistedMessages(flushed?.messages ?? 0);
-  if (reportedSessionFile !== sessionFile) {
-    reportedSessionFile = sessionFile;
-    emit({ type: "pipi_session_file", file: sessionFile });
+  if (reportedSessionFile !== targetFile) {
+    reportedSessionFile = targetFile;
+    emit({ type: "pipi_session_file", file: targetFile });
   }
 }
 
+/**
+ * The last write on the way out: synchronous, so a SIGTERM or an `exit` hook
+ * never loses the trailing coalesced messages.  It mirrors the async save's
+ * append/rewrite choice against the same `flushed` boundary.
+ */
+function flushExternalSessionSync() {
+  cancelSaveSoon();
+  if (messages.length === 0) return;
+  try {
+    const dir = externalSessionsDir(cwd);
+    const header = sessionHeader();
+    const key = stableHeaderKey(header);
+    const stateText = JSON.stringify({ usageBaseline, context: header.context, modified: header.modified });
+    const writeState = () => {
+      if (!sessionFile || stateText === flushedState) return;
+      const target = `${sessionFile}.state.json`;
+      const tmp = `${target}.tmp.${process.pid}`;
+      fs.writeFileSync(tmp, stateText, { mode: 0o600 });
+      fs.renameSync(tmp, target);
+      flushedState = stateText;
+    };
+    if (!sessionFile) sessionFile = path.join(dir, `${sessionId}.pipi-agent.jsonl`);
+    const pending = appendInFlight && appendInFlight.file === sessionFile ? appendInFlight : undefined;
+    const cachedRewrite = rewriteInFlight && rewriteInFlight.file === sessionFile ? rewriteInFlight : undefined;
+    let baseMessages = flushed?.messages ?? 0;
+    let baseUsage = flushed?.usage ?? 0;
+    let baseBytes = flushed?.bytes ?? 0;
+    let forceRewrite = Boolean(cachedRewrite);
+    if (pending && flushed) {
+      if (!pending.writing) {
+        // The async append never reached the descriptor: take its lines over.
+        pending.cancelled = true;
+      } else {
+        // It is already on its way. An atomic whole-file replace is the only
+        // safe final answer: appending the newer tail first would order it
+        // before the in-flight range, and appending behind it would need to
+        // wait on an operation this synchronous flush cannot await.
+        forceRewrite = true;
+        pending.adopted = true;
+        if (cachedRewrite) cachedRewrite.adopted = true;
+      }
+    }
+    // A turn-end save already landed everything: an exit with nothing pending
+    // must not touch (or create) the transcript at all.
+    if (
+      flushed &&
+      !messagesDirty &&
+      flushed.messages === messages.length &&
+      flushed.usage === sessionUsageEntries.length &&
+      flushed.key === key &&
+      !pending?.writing
+    ) {
+      writeState();
+      return;
+    }
+    fs.mkdirSync(dir, { recursive: true });
+    let stat;
+    try {
+      stat = fs.statSync(sessionFile);
+    } catch {}
+    const appendable =
+      !forceRewrite &&
+      Boolean(flushed) &&
+      (Boolean(pending?.writing) || (!messagesDirty && stat && stat.size === baseBytes && flushed.key === key));
+    if (appendable) {
+      const newMsgs = messages.slice(baseMessages);
+      const newUsage = sessionUsageEntries.slice(baseUsage);
+      const messageLines = newMsgs.map((m) => JSON.stringify({ type: "message", message: m }));
+      const tail = [...messageLines, ...newUsage.map((entry) => JSON.stringify(entry))];
+      if (tail.length) {
+        const chunk = `${tail.join("\n")}\n`;
+        fs.appendFileSync(sessionFile, chunk, { mode: 0o600 });
+        if (diskLines.length === baseMessages) diskLines.push(...messageLines);
+        flushed.bytes = baseBytes + Buffer.byteLength(chunk);
+        flushed.messages = baseMessages + newMsgs.length;
+        flushed.usage = baseUsage + newUsage.length;
+      } else {
+        flushed.bytes = baseBytes;
+        flushed.messages = baseMessages;
+        flushed.usage = baseUsage;
+      }
+      if (pending) pending.adopted = true;
+    } else {
+      // The handle must not be live across a truncating rewrite.
+      closeAppendHandleSync();
+      const flushedCount = Math.min(flushed?.messages ?? 0, messages.length);
+      if (flushedCount && diskLines.length < flushedCount) hydrateDiskLinesSync();
+      const messageLines = messages.map((message, index) => {
+        if (index < flushedCount && memoryTrimmedMessages.has(message) && diskLines[index]) return diskLines[index];
+        return JSON.stringify({ type: "message", message });
+      });
+      const { block, body } = rewriteBody(header, messageLines);
+      // Stage and rename: an in-flight append/rewrite holds the old inode, so
+      // its late bytes can never land on top of this newer full body.
+      const staging = `${sessionFile}.tmp.${process.pid}`;
+      fs.writeFileSync(staging, body, { mode: 0o600 });
+      try {
+        fs.chmodSync(staging, 0o600);
+      } catch {}
+      fs.renameSync(staging, sessionFile);
+      flushed = { key, messages: messages.length, usage: sessionUsageEntries.length, bytes: Buffer.byteLength(body), headerBytes: block.size };
+      diskLines = messageLines;
+      messagesDirty = false;
+      if (pending) pending.adopted = true;
+      if (cachedRewrite) cachedRewrite.adopted = true;
+    }
+    writeState();
+  } catch {}
+  // A still-writing append closes its own handle when it resumes after close.
+  if (!appendInFlight?.writing) closeAppendHandleSync();
+}
+
 async function loadExternalSession(targetPath) {
+  cancelSaveSoon();
+  await closeAppendHandle();
   const raw = await fsp.readFile(targetPath, "utf8");
   const lines = raw.split("\n").filter(Boolean);
   const loadedMessages = [];
   const loadedUsage = [];
+  const loadedDiskLines = [];
   let header = undefined;
   for (const line of lines) {
     const parsed = JSON.parse(line);
@@ -808,6 +1103,7 @@ async function loadExternalSession(targetPath) {
       header = parsed;
     } else if (parsed.type === "message" && parsed.message) {
       loadedMessages.push(parsed.message);
+      loadedDiskLines.push(line);
     } else if (parsed.type === "usage" && parsed.usage) {
       loadedUsage.push(parsed);
     } else if (parsed.type === "session" && parsed.id) {
@@ -838,6 +1134,7 @@ async function loadExternalSession(targetPath) {
   for (const m of loadedMessages) if (m.role === "assistant") addInto(sessionUsage, fromUsage(m.usage));
   for (const entry of loadedUsage) addInto(sessionUsage, fromUsage(entry.usage));
   sessionUsageEntries = loadedUsage;
+  diskLines = loadedDiskLines;
   // The volatile header fields live in the state file once the session has
   // been saved incrementally; it wins over the (older) header copy.
   let savedState;
@@ -867,7 +1164,15 @@ async function loadExternalSession(targetPath) {
   // The file already holds what was loaded: appends continue from there, and
   // the next structural header difference (a Pi header, a driver switch) falls
   // back to a rewrite.
-  flushed = { key: stableHeaderKey(header || {}), messages: loadedMessages.length, usage: loadedUsage.length, bytes: Buffer.byteLength(raw) };
+  const headerBreak = raw.indexOf("\n");
+  const headerBytes = raw ? Buffer.byteLength(headerBreak < 0 ? raw : raw.slice(0, headerBreak + 1), "utf8") : 0;
+  flushed = {
+    key: stableHeaderKey(header || {}),
+    messages: loadedMessages.length,
+    usage: loadedUsage.length,
+    bytes: Buffer.byteLength(raw),
+    headerBytes,
+  };
   if (messagesDirty && sessionFile) {
     await saveExternalSession().catch(() => undefined);
   }
@@ -1121,7 +1426,7 @@ async function runTurnLoop(initialText, initialImages = []) {
     }
 
     // Drain queued steering / follow-up messages BEFORE emitting `agent_settled`:
-    // `agent_settled` means no queued or automatic work remains (`docs/pi/json.md`).
+    // `agent_settled` means no queued or automatic work remains, as Pi's event docs say.
     const wasSteerInterrupt = steerInterrupt;
     const mayDrain = !abortRequested || wasSteerInterrupt;
     steerInterrupt = false;
@@ -1548,7 +1853,7 @@ function makeTurnStreamHelper(turnEpoch = sessionEpoch, { turnStart = false } = 
       if (sessionEpoch === turnEpoch) {
         messages.push(assistantMsg);
         addInto(sessionUsage, fromUsage(usage));
-        void saveExternalSession().catch(() => undefined);
+        saveExternalSessionSoon();
       }
       emitTurn({ type: "message_end", message: assistantMsg });
       msgOpen = false;
@@ -3712,7 +4017,7 @@ function handleAcpElicitation(msg) {
     const said = formAnswerText(fields, answer.answers);
     if (said) {
       messages.push({ role: "user", content: [{ type: "text", text: said }], timestamp: Date.now() });
-      void saveExternalSession().catch(() => undefined);
+      saveExternalSessionSoon();
     }
     return { action: "accept", content };
   });
@@ -3770,7 +4075,7 @@ function handleAcpPermission(msg) {
         const said = formAnswerText([field], { answer: String(chosen.optionId) });
         if (said) {
           messages.push({ role: "user", content: [{ type: "text", text: said }], timestamp: Date.now() });
-          void saveExternalSession().catch(() => undefined);
+          saveExternalSessionSoon();
         }
       }
       return acpPermissionResult(chosen);
@@ -4521,7 +4826,7 @@ async function runAcpTurn(bin, promptText, images = [], turnEpoch = sessionEpoch
         };
         if (sessionEpoch === turnEpoch) {
           messages.push(steerUserMsg);
-          void saveExternalSession().catch(() => undefined);
+          saveExternalSessionSoon();
         }
         emitTurn({ type: "message_start", message: steerUserMsg });
         emitTurn({ type: "message_end", message: steerUserMsg });
@@ -4706,6 +5011,13 @@ async function changeSession(apply) {
         await saveExternalSession().catch(() => undefined);
       }
     }
+    // A coalesced save still waiting on its trailing window belongs to the
+    // session being left: land it before the epoch and `messages` change.
+    if (saveSoonTimer) await saveExternalSession().catch(() => undefined);
+    else cancelSaveSoon();
+    // A save already queued or in flight is part of the old session too; the
+    // switch must not replace its messages (or its file) mid-write.
+    await saveChain.catch(() => undefined);
     sessionEpoch++;
     const changedAt = sessionEpoch;
     acpReset = true;
@@ -4745,6 +5057,10 @@ async function handleCommand(cmd) {
         modelConfigs: acpModelConfigs,
         ...(driver === "acp" ? { promptCapabilities: { image: acpPromptImage === true } } : {}),
       };
+    case "flush":
+      // The daemon/UI is about to read the transcript: land the coalesced tail now.
+      await saveExternalSession().catch(() => undefined);
+      return { file: sessionFile, bytes: flushed?.bytes ?? 0 };
     case "get_available_models":
       await discoverCatalog();
       return { models: availableModels };
@@ -4903,6 +5219,9 @@ async function handleCommand(cmd) {
         flushed = undefined;
         flushedState = undefined;
         messagesDirty = false;
+        diskLines = [];
+        cancelSaveSoon();
+        void closeAppendHandle();
         resetSessionUsage();
       });
       return { cancelled: false };
@@ -4918,6 +5237,9 @@ async function handleCommand(cmd) {
         flushed = undefined;
         flushedState = undefined;
         messagesDirty = false;
+        diskLines = [];
+        cancelSaveSoon();
+        void closeAppendHandle();
         // The clone starts a fresh native thread: the engine's context is the
         // next prompt alone, so the last fill no longer stands for it.
         contextTokens = undefined;
@@ -5066,7 +5388,7 @@ function injectDaemonMediaBlock(block) {
     timestamp: Date.now(),
   };
   messages.push(assistantMsg);
-  void saveExternalSession().catch(() => undefined);
+  saveExternalSessionSoon();
   emit({ type: "message_start", message: { ...assistantMsg, content: [], stopReason: "pending" } });
   emit({ type: "message_update", usage: zeroUsage, assistantMessageEvent: { type: "media_block", contentIndex: 0, block } });
   emit({ type: "message_end", message: assistantMsg });
@@ -5194,6 +5516,9 @@ function notifyExit(code, signal) {
 function close({ force = false } = {}) {
   if (closed) return false;
   closed = true;
+  try {
+    flushExternalSessionSync();
+  } catch {}
   try {
     shutdownBridge();
   } catch (error) {

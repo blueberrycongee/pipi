@@ -6,9 +6,10 @@ import { FIELD_SURFACE, FOCUS_RING, PRESS, PRESS_SCALE } from "./styles";
 import { uiHeight, uiMinHeight, uiType } from "./typography";
 
 /** An on/off control. */
-export function Switch(props: { checked: boolean; onChange: (checked: boolean) => void; label: string; disabled?: boolean }) {
+export function Switch(props: { checked: boolean; onChange: (checked: boolean) => void; label: string; disabled?: boolean; testID?: string }) {
   return (
     <BaseSwitch
+      testID={props.testID}
       checked={props.checked}
       disabled={props.disabled}
       accessibilityLabel={props.label}

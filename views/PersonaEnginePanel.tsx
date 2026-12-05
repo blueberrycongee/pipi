@@ -224,13 +224,33 @@ function SkeletonModelRows(props: { active: () => boolean; testIDPrefix: string 
   );
 }
 
+/** One engine as a selectable pill: its logo and name, the picked one raised on a card. */
+function engineChip(tid: string, agent: AgentHarnessStatus, selected: () => boolean, onPress: () => void) {
+  return (
+    <BaseButton
+      testID={`${tid}-engine-${agent.id}`}
+      role="radio"
+      selected={selected()}
+      accessibilityLabel={agent.name}
+      onPress={onPress}
+      class={`${uiHeight(26)} shrink-0 flex-row items-center gap-1.5 rounded-full border-[0.5px] px-2.5 ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} ${
+        selected() ? "border-hairline-hover bg-card shadow-field dark:bg-card" : "border-transparent hover:bg-accent"
+      }`}
+    >
+      <AgentLogo id={agent.id} size={13} />
+      <Text class={`${uiType("xs")} ${selected() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{agent.name}</Text>
+    </BaseButton>
+  );
+}
+
 /**
  * The shared engine/model/thinking inspector: creation form wing, compact
  * single-column reveal, and live-session tabbed popup all render the same
  * catalog body while their callers own the selection.
  */
 export function PersonaEnginePanel(props: {
-  headerMode: "wing" | "compact" | "tabs";
+  /** `title`: the engine is picked elsewhere (`PersonaEngineChips`); the panel heads its models with the engine's name. */
+  headerMode: "wing" | "compact" | "tabs" | "title";
   active?: Read<boolean>;
   agents: Read<AgentHarnessStatus[]>;
   agentId: Read<string>;
@@ -250,6 +270,8 @@ export function PersonaEnginePanel(props: {
   onCollapse?: () => void;
   onInputFocusChange?: (focused: boolean) => void;
   footerSlot?: JSX.Element;
+  /** `title` only: what stands at the end of the engine's title row (a layer's close button). */
+  headerAccessory?: JSX.Element;
   /** Host-controlled exact width for anchored dual-wing panels; omitted keeps the popup's window-derived measure. */
   panelWidth?: Read<number | undefined>;
   /** Host-controlled cap on the model list's height for vertically stacked narrow panels. */
@@ -352,9 +374,12 @@ export function PersonaEnginePanel(props: {
 
   const compact = props.headerMode === "compact";
   const tabs = props.headerMode === "tabs";
-  const rootClass = compact || tabs ? "w-full" : "min-h-0 flex-1 w-full";
-  const tabsWidth = () => readOptional(props.panelWidth) ?? Math.max(240, Math.min(300, windowSize().width - 24));
-  const tabsListHeight = () => readOptional(props.listMaxHeight) ?? Math.max(132, Math.min(272, windowSize().height - 260));
+  const titled = props.headerMode === "title";
+  /** Measured like a popup: the host sets its width and caps its list. */
+  const popup = tabs || titled;
+  const rootClass = compact || popup ? "w-full" : "min-h-0 flex-1 w-full";
+  const popupWidth = () => readOptional(props.panelWidth) ?? Math.max(240, Math.min(300, windowSize().width - 24));
+  const popupListHeight = () => readOptional(props.listMaxHeight) ?? Math.max(132, Math.min(272, windowSize().height - 260));
   const fallbackText = () =>
     readProp(props.fallbackText, undefined as string | undefined) ??
     tr("Starts with the default model. Switch anytime from the top menu.", "默认模型启动，创建后可在顶部菜单切换");
@@ -366,24 +391,7 @@ export function PersonaEnginePanel(props: {
         class="w-full overflow-hidden rounded-2xl corner-squircle border-[0.5px] border-hairline bg-muted/45 dark:bg-muted/32"
       >
         <Scroll horizontal class="w-full" contentClass="flex-row justify-start gap-1 px-2 pt-2 pb-2">
-          {agents().map((agent) => {
-            const selected = () => engine() === agent.id;
-            return (
-              <BaseButton
-                testID={`${tid}-engine-${agent.id}`}
-                role="radio"
-                selected={selected()}
-                accessibilityLabel={agent.name}
-                onPress={() => props.onSelectEngine?.(agent.id)}
-                class={`${uiHeight(26)} shrink-0 flex-row items-center gap-1.5 rounded-full border-[0.5px] px-2.5 ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} ${
-                  selected() ? "border-hairline-hover bg-card shadow-field dark:bg-card" : "border-transparent hover:bg-accent"
-                }`}
-              >
-                <AgentLogo id={agent.id} size={13} />
-                <Text class={`${uiType("xs")} ${selected() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{agent.name}</Text>
-              </BaseButton>
-            );
-          })}
+          {agents().map((agent) => engineChip(tid, agent, () => engine() === agent.id, () => props.onSelectEngine?.(agent.id)))}
         </Scroll>
       </View>
     </View>
@@ -393,7 +401,7 @@ export function PersonaEnginePanel(props: {
     <View
       testID={`${tid}-engine-panel`}
       class={rootClass}
-      style={tabs ? { width: tabsWidth(), maxWidth: windowSize().width - 24 } : undefined}
+      style={popup ? { width: popupWidth(), maxWidth: windowSize().width - 24 } : undefined}
     >
       <If when={props.headerMode === "wing"}>
         <View class="flex-row items-center justify-between gap-2 px-4 pb-2.5 pt-4">
@@ -414,6 +422,15 @@ export function PersonaEnginePanel(props: {
       </If>
 
       <If when={tabs}>{engineTabs()}</If>
+      <If when={titled}>
+        <View testID={`${tid}-engine-title`} class="flex-row items-center justify-between gap-2 pb-2 pl-4 pr-3 pt-3">
+          <View class="min-w-0 flex-1 flex-row items-center gap-2">
+            <AgentLogo id={engine()} size={15} />
+            <Text class={`truncate ${uiType("sm")} font-medium text-foreground`}>{currentEngine()?.name ?? ""}</Text>
+          </View>
+          {props.headerAccessory}
+        </View>
+      </If>
 
       <If when={showSearch()}>
         <View class="mx-3 mb-1.5 flex-row items-center gap-1.5 rounded-lg corner-squircle border-[0.5px] border-hairline bg-card/85 px-2.5 shadow-field dark:bg-card/70">
@@ -442,12 +459,12 @@ export function PersonaEnginePanel(props: {
       </If>
 
       <If when={modelMode() === "skeleton"}>
-        <View class={compact || tabs ? "w-full py-1" : "min-h-0 flex-1 justify-start pt-0.5"}>
+        <View class={compact || popup ? "w-full py-1" : "min-h-0 flex-1 justify-start pt-0.5"}>
           <SkeletonModelRows active={() => active() && showSkeleton()} testIDPrefix={tid} />
         </View>
       </If>
       <If when={modelMode() === "fallback"}>
-        <View class={compact || tabs ? "w-full px-4 py-4" : "min-h-0 flex-1 items-center justify-center px-6"}>
+        <View class={compact || popup ? "w-full px-4 py-4" : "min-h-0 flex-1 items-center justify-center px-6"}>
           <Text testID={`${tid}-model-fallback`} class={`text-center ${uiType("xs")} leading-relaxed text-subtle`}>
             {fallbackText()}
           </Text>
@@ -456,8 +473,8 @@ export function PersonaEnginePanel(props: {
       <If when={modelMode() === "list"}>
         <Scroll
           testID={`${tid}-model-list`}
-          class={compact ? "max-h-52 w-full" : tabs ? "w-full" : "min-h-0 flex-1 w-full"}
-          style={tabs ? { maxHeight: tabsListHeight() } : undefined}
+          class={compact ? "max-h-52 w-full" : popup ? "w-full" : "min-h-0 flex-1 w-full"}
+          style={popup ? { maxHeight: popupListHeight() } : undefined}
           contentClass="px-2.5 pb-2.5 pt-0.5 gap-0.5"
         >
           <If when={groupedModels().length === 0}>
@@ -627,20 +644,12 @@ export function personaAdapterRunSummary(adapter: PersonaEngineAdapter): string 
 }
 
 /**
- * Live-session engine panel: same-engine picks apply immediately; browsing
- * another engine is a zero-side-effect draft until the bottom Apply bar makes
- * engine + model + thinking + modelConfigs one atomic switch.
+ * A live session's engine choice: same-engine picks apply immediately; browsing
+ * another engine is a zero-side-effect draft until the Apply bar makes engine +
+ * model + thinking + modelConfigs one atomic switch. One per panel opening's
+ * host, shared by its engine chips and its model wing.
  */
-export function PersonaRunPanel(props: {
-  adapter: PersonaEngineAdapter;
-  active?: Read<boolean>;
-  onClose?: () => void;
-  footerSlot?: JSX.Element;
-  panelWidth?: Read<number | undefined>;
-  listMaxHeight?: Read<number | undefined>;
-  testIDPrefix?: string;
-}) {
-  const tid = props.testIDPrefix ?? "persona-run";
+export function createPersonaRun(props: { adapter: PersonaEngineAdapter; active?: Read<boolean>; onClose?: () => void }) {
   const adapter = props.adapter;
   const activeAgent = () => adapter.activeAgentId();
   const personaId = () => adapter.personaId?.() ?? "default";
@@ -779,19 +788,71 @@ export function PersonaRunPanel(props: {
     void adapter.switchEngine(nextAgentId, Object.keys(explicit).length ? explicit : undefined);
   };
 
+  return {
+    agents,
+    browsing,
+    browsingAgent,
+    sameEngine,
+    panelModels,
+    panelModel,
+    panelThinkingLevels,
+    panelThinking,
+    panelConfigs,
+    panelSelectedConfigs,
+    fallbackText,
+    pressEngine,
+    pressModel,
+    pressThinking,
+    pressConfig,
+    apply,
+  };
+}
+
+export type PersonaRun = ReturnType<typeof createPersonaRun>;
+
+/** Every engine a live session can run on, wrapped so all of them show at once with the browsed one raised. */
+export function PersonaEngineChips(props: { run: PersonaRun; testIDPrefix?: string }) {
+  const tid = props.testIDPrefix ?? "persona-run";
+  return (
+    <View testID={`${tid}-engine-chips`} class="w-full flex-row flex-wrap justify-center gap-1">
+      {props.run.agents().map((agent) => engineChip(tid, agent, () => props.run.browsing() === agent.id, () => props.run.pressEngine(agent.id)))}
+    </View>
+  );
+}
+
+/**
+ * Live-session engine panel. `tabs` (the composer's popups) picks the engine in
+ * its own strip; `title` takes a `run` whose engine is picked by
+ * `PersonaEngineChips` beside it, and heads the models with the engine's name.
+ */
+export function PersonaRunPanel(props: {
+  adapter: PersonaEngineAdapter;
+  run?: PersonaRun;
+  headerMode?: "tabs" | "title";
+  headerAccessory?: JSX.Element;
+  active?: Read<boolean>;
+  onClose?: () => void;
+  footerSlot?: JSX.Element;
+  panelWidth?: Read<number | undefined>;
+  listMaxHeight?: Read<number | undefined>;
+  testIDPrefix?: string;
+}) {
+  const tid = props.testIDPrefix ?? "persona-run";
+  const run = props.run ?? createPersonaRun(props);
+
   const confirmation = (
-    <Reveal open={!sameEngine()} offset={4}>
+    <Reveal open={!run.sameEngine()} offset={4}>
       <View class="w-full shrink-0">
         <View class="mx-3 h-[0.5px] bg-border/80" />
         <View class="w-full px-3 pb-3 pt-2.5">
           <BaseButton
             testID={`${tid}-apply`}
-            onPress={apply}
-            accessibilityLabel={tf("Switch to {name}", "切换到 {name}", {"name": browsingAgent()?.name ?? ""})}
+            onPress={run.apply}
+            accessibilityLabel={tf("Switch to {name}", "切换到 {name}", {"name": run.browsingAgent()?.name ?? ""})}
             class={`${uiHeight(30)} w-full items-center justify-center rounded-full bg-primary ${PRESS} ${FOCUS_RING}`}
           >
             <Text class={`${uiType("sm")} font-medium text-primary-foreground`}>
-              {tf("Switch to {name}", "切换到 {name}", {"name": browsingAgent()?.name ?? ""})}
+              {tf("Switch to {name}", "切换到 {name}", {"name": run.browsingAgent()?.name ?? ""})}
             </Text>
           </BaseButton>
         </View>
@@ -801,22 +862,23 @@ export function PersonaRunPanel(props: {
 
   return (
     <PersonaEnginePanel
-      headerMode="tabs"
+      headerMode={props.headerMode ?? "tabs"}
+      headerAccessory={props.headerAccessory}
       active={() => readProp(props.active, true)}
-      agents={agents}
-      agentId={browsing}
-      models={panelModels}
-      selectedModel={panelModel}
-      thinkingLevels={panelThinkingLevels}
-      selectedThinking={panelThinking}
-      modelConfigs={panelConfigs}
-      selectedConfigs={panelSelectedConfigs}
-      fallbackText={fallbackText}
-      placeholderAsList={() => sameEngine()}
-      onSelectEngine={pressEngine}
-      onSelectModel={pressModel}
-      onSelectThinking={pressThinking}
-      onSelectConfig={pressConfig}
+      agents={run.agents}
+      agentId={run.browsing}
+      models={run.panelModels}
+      selectedModel={run.panelModel}
+      thinkingLevels={run.panelThinkingLevels}
+      selectedThinking={run.panelThinking}
+      modelConfigs={run.panelConfigs}
+      selectedConfigs={run.panelSelectedConfigs}
+      fallbackText={run.fallbackText}
+      placeholderAsList={() => run.sameEngine()}
+      onSelectEngine={run.pressEngine}
+      onSelectModel={run.pressModel}
+      onSelectThinking={run.pressThinking}
+      onSelectConfig={run.pressConfig}
       footerSlot={
         <View class="w-full">
           {props.footerSlot}

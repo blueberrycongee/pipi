@@ -15,7 +15,10 @@ export function parseClientScope(value) {
   return CLIENT_SCOPES.includes(value) ? value : undefined;
 }
 
-const READ_ONLY_CONTROL_OPS = new Set([
+/** The control operations a read-only client may send; `requiredControlScope`
+ * answers from this one table, so `arch-invariants.test.mjs` (INV-23) can hold
+ * the two together and a write op can never be smuggled in. */
+export const READ_ONLY_CONTROL_OPS = new Set([
   // Registry/state reads.
   "list",
   "list_agents",
@@ -24,6 +27,11 @@ const READ_ONLY_CONTROL_OPS = new Set([
   "probe_agents",
   "worktree_status",
   "editors_probe",
+  // The bots already on this machine: a read of their public notes only.
+  "discover_bots",
+  // What the person's folder list looks like on disk right now; the cleanup
+  // itself (`prune_stale`) mutates state and needs full control.
+  "workspace_health",
   "read",
   // Automations: what is set up and what it saw (secrets are withheld from this scope).
   "list_triggers",
@@ -36,7 +44,7 @@ const READ_ONLY_CONTROL_OPS = new Set([
   "ping",
 ]);
 
-const READ_ONLY_SESSION_TOOLS = new Set(["agents_list", "workspaces_list", "sessions_list", "session_read", "triggers_list", "events_recent"]);
+const READ_ONLY_SESSION_TOOLS = new Set(["agents_list", "workspaces_list", "sessions_list", "session_read"]);
 const READ_ONLY_AUTOMATION_ACTIONS = new Set(["list", "events", "help"]);
 // Everything else — including persona_create/persona_update — mutates state and therefore requires full control.
 

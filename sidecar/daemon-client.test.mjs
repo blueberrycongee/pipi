@@ -8,6 +8,22 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { alternateDaemonHomes, connectDaemon, daemonHome, daemonHomeCandidates, desktopAppDaemonHome, sidecarFingerprint } from "./daemon-client.mjs";
 
+/** A boot-time agent probe can still be writing its cache while a daemon test
+ *  tears down; remove once it has settled instead of racing the child. */
+const removeTmp = async (dir) => {
+  for (let attempt = 0; attempt < 40; attempt++) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      if (error.code !== "ENOTEMPTY" && error.code !== "EBUSY") throw error;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
+};
+
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const LINK_SCRIPT = path.join(__dirname, "daemon-link.mjs");
 const DAEMON_SCRIPT = path.join(__dirname, "pipi-daemon.mjs");
@@ -151,7 +167,7 @@ test("daemon home candidates expose the other well-known home for CLI warnings",
 
 test("connectDaemon raw preserves the hello replay and never JSON-decodes steady-state bytes", async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-raw-client-"));
-  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  t.after(() => removeTmp(tmp));
   const home = path.join(tmp, "home");
   const hello = daemonHelloLine();
   let daemonSocket;
@@ -186,7 +202,7 @@ test("connectDaemon raw preserves the hello replay and never JSON-decodes steady
 
 test("connectDaemon raw keeps stale-daemon replay bytes and strips only the upgrade probe reply", async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-raw-upgrade-"));
-  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  t.after(() => removeTmp(tmp));
   const home = path.join(tmp, "home");
   const hello = daemonHelloLine();
   const early = `${JSON.stringify({ type: "out", sessionId: "s_1", line: JSON.stringify({ type: "agent_start" }) })}\n`;
@@ -222,7 +238,7 @@ test("connectDaemon raw keeps stale-daemon replay bytes and strips only the upgr
 
 test("connectDaemon raw replaces a stale daemon and returns the replacement hello", async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-raw-replace-"));
-  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  t.after(() => removeTmp(tmp));
   const home = path.join(tmp, "home");
   const instanceFile = path.join(home, "daemon.json");
   const stale = spawn(process.execPath, [DAEMON_SCRIPT, "--home", home], {
@@ -250,7 +266,7 @@ test("connectDaemon raw replaces a stale daemon and returns the replacement hell
 
 test("daemon-link writes the stale notice before handshake replay", async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-link-stale-"));
-  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  t.after(() => removeTmp(tmp));
   const home = path.join(tmp, "home");
   const hello = daemonHelloLine();
   await fakeDaemon(t, home, {
@@ -288,7 +304,7 @@ test("daemon-link writes the stale notice before handshake replay", async (t) =>
 
 test("daemon-link passes bytes through in both directions and applies stdout backpressure", async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-link-pipe-"));
-  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  t.after(() => removeTmp(tmp));
   const home = path.join(tmp, "home");
   const fingerprint = "raw-link-current";
   const hello = daemonHelloLine();

@@ -1,4 +1,4 @@
-import { computed, setColorScheme, setTheme, signal, Storage } from "nsh";
+import { computed, effect, lifecycle, setColorScheme, setTheme, signal, Storage, untracked } from "nsh";
 import type { AgentOverride, CustomAgentConfig, RuntimeMode } from "../agents/types";
 import type { ThinkingLevel } from "../pi/protocol";
 import { isCoat, type CoatId } from "../mascot/geometry";
@@ -23,6 +23,7 @@ import {
   type WallpaperVideoClickAction,
 } from "../lib/wallpaper";
 import { isPipiWorktreePath, projectListPath } from "../lib/worktree-path";
+import { isEphemeralWorkspacePath } from "../lib/workspace-path";
 import { isLanguage, type Language } from "../lib/language";
 
 /** What pipi remembers between launches, kept in the app's own storage. */
@@ -123,6 +124,8 @@ interface Prefs {
   fontSizes: Record<FontRole, number>;
   /** Which coat Pip wears: the same mascot in a different coat (`mascot/geometry.ts` → `COATS`). */
   pipCoat: CoatId;
+  /** macOS: whether idle Pip on a large stage puts on headphones while the Mac plays music. */
+  pipListeningCompanion: boolean;
   language: Language;
   /** Whether the first-run welcome guide has been completed or dismissed. */
   onboardingCompleted: boolean;
@@ -216,6 +219,7 @@ const DEFAULTS: Prefs = {
   appearance: "system",
   fontSizes: { ui: FONT_SIZES.ui.default, reading: FONT_SIZES.reading.default, code: FONT_SIZES.code.default },
   pipCoat: "ghost",
+  pipListeningCompanion: true,
   language: "system",
   onboardingCompleted: false,
   sidebarOpen: true,
@@ -336,13 +340,15 @@ function normalizeWorkspacePaths(raw: unknown): string[] {
   for (const item of raw) {
     if (typeof item !== "string" || !item) continue;
     const path = projectListPath(item);
-    if (path && !out.includes(path)) out.push(path);
+    if (path && !isEphemeralWorkspacePath(path) && !out.includes(path)) out.push(path);
   }
   return out.slice(-MAX_WORKSPACES);
 }
 
 function normalizeWorkspacePath(raw: unknown): string | undefined {
-  return typeof raw === "string" && raw ? projectListPath(raw) : undefined;
+  if (typeof raw !== "string" || !raw) return undefined;
+  const path = projectListPath(raw);
+  return path && !isEphemeralWorkspacePath(path) ? path : undefined;
 }
 
 function normalizeRankMap(raw: unknown): Record<string, Record<string, number>> {
@@ -351,7 +357,7 @@ function normalizeRankMap(raw: unknown): Record<string, Record<string, number>> 
   for (const [rawCwd, ranks] of Object.entries(raw as Record<string, unknown>)) {
     const cwd = projectListPath(rawCwd);
     const inner = normalizeRanks(ranks);
-    if (cwd && Object.keys(inner).length) out[cwd] = { ...(out[cwd] ?? {}), ...inner };
+    if (cwd && !isEphemeralWorkspacePath(cwd) && Object.keys(inner).length) out[cwd] = { ...(out[cwd] ?? {}), ...inner };
   }
   return out;
 }
@@ -435,8 +441,103 @@ const prefs = signal<Prefs>(DEFAULTS);
 const loaded = signal(false);
 export const prefsReady = () => loaded();
 
+const PERSIST_DEBOUNCE_MS = 160;
+let persistDebounceMs = PERSIST_DEBOUNCE_MS;
+let persistTimer: ReturnType<typeof setTimeout> | undefined;
+let persistDirty = false;
+let persistTail: Promise<void> = Promise.resolve();
+let persistInFlight = false;
+
+function writePrefsSnapshot(): Promise<void> {
+  if (!persistDirty) return persistTail;
+  persistDirty = false;
+  const serialized = JSON.stringify(untracked(prefs));
+  const run = () => Storage.setItem(KEY, serialized).catch(() => undefined);
+  // `persistInFlight` clears only when the write it guards is still the chain's
+  // tail: an idle write finishing while a chained write runs must not reopen
+  // the gate, or a third flush would start beside the chain and writes could
+  // reach storage out of order (a quit/blur flush overtaking a pref change).
+  const settle = (tail: Promise<void>) => {
+    if (persistTail !== tail) return;
+    persistInFlight = false;
+    if (persistDirty && persistTimer === undefined) void writePrefsSnapshot();
+  };
+  if (!persistInFlight) {
+    persistInFlight = true;
+    const tail = run().finally(() => settle(tail));
+    persistTail = tail;
+    return tail;
+  }
+  const tail = persistTail
+    .then(() => {
+      if (persistDirty) {
+        persistDirty = false;
+        return Storage.setItem(KEY, JSON.stringify(untracked(prefs))).catch(() => undefined);
+      }
+      return Storage.setItem(KEY, serialized).catch(() => undefined);
+    })
+    .finally(() => settle(tail));
+  persistTail = tail;
+  return tail;
+}
+
+function schedulePersist() {
+  persistDirty = true;
+  if (persistDebounceMs <= 0) {
+    if (persistTimer !== undefined) {
+      clearTimeout(persistTimer);
+      persistTimer = undefined;
+    }
+    void writePrefsSnapshot();
+    return;
+  }
+  if (persistTimer !== undefined) clearTimeout(persistTimer);
+  persistTimer = setTimeout(() => {
+    persistTimer = undefined;
+    void writePrefsSnapshot();
+  }, persistDebounceMs);
+}
+
+/**
+ * Flushes any pending debounced preference write immediately. Called on window
+ * close, blur, quit, lifecycle deactivation, and tests so no change is ever lost.
+ */
+export function flushPrefsNow(): Promise<void> {
+  if (persistTimer !== undefined) {
+    clearTimeout(persistTimer);
+    persistTimer = undefined;
+  }
+  return writePrefsSnapshot();
+}
+
+/** Tests: override the trailing persistence debounce window (`0` flushes synchronously). */
+export function setPrefsPersistDebounceForTest(ms: number) {
+  persistDebounceMs = Math.max(0, ms);
+}
+
+effect(() => {
+  if (lifecycle() !== "active") {
+    untracked(() => {
+      void flushPrefsNow();
+    });
+  }
+});
+
+if (typeof (globalThis as { addEventListener?: unknown }).addEventListener === "function") {
+  const onUnload = () => {
+    void flushPrefsNow();
+  };
+  (globalThis as unknown as { addEventListener(event: string, fn: () => void): void }).addEventListener("beforeunload", onUnload);
+  (globalThis as unknown as { addEventListener(event: string, fn: () => void): void }).addEventListener("pagehide", onUnload);
+}
+
 /** Reads the stored preferences; call once, before the first screen. */
 export async function loadPrefs() {
+  if (persistTimer !== undefined) {
+    clearTimeout(persistTimer);
+    persistTimer = undefined;
+  }
+  persistDirty = false;
   try {
     const stored = await Storage.getItem(KEY);
     if (stored) {
@@ -460,13 +561,18 @@ export async function loadPrefs() {
       const archivedRaw = parsed.archivedSessions && typeof parsed.archivedSessions === "object" && !Array.isArray(parsed.archivedSessions)
         ? Object.values(parsed.archivedSessions as Record<string, unknown>)
         : [];
+      // A fork of a task checkout or a temp/scratch folder under any of these
+      // keys is pollution: it never belonged in the person's project list.
+      const pollutedPath = (path: unknown): boolean =>
+        typeof path === "string" && (isPipiWorktreePath(path) || isEphemeralWorkspacePath(path));
       const workspacePollution =
-        (Array.isArray(parsed.workspaces) && parsed.workspaces.some((path) => typeof path === "string" && isPipiWorktreePath(path))) ||
-        (Array.isArray(parsed.collapsedWorkspaces) && parsed.collapsedWorkspaces.some((path) => typeof path === "string" && isPipiWorktreePath(path))) ||
-        isPipiWorktreePath(parsed.activeWorkspace) ||
+        (Array.isArray(parsed.workspaces) && parsed.workspaces.some(pollutedPath)) ||
+        (Array.isArray(parsed.collapsedWorkspaces) && parsed.collapsedWorkspaces.some(pollutedPath)) ||
+        pollutedPath(parsed.activeWorkspace) ||
         (parsed.sessionRanks && typeof parsed.sessionRanks === "object" && !Array.isArray(parsed.sessionRanks) &&
-          Object.keys(parsed.sessionRanks as Record<string, unknown>).some((path) => isPipiWorktreePath(path))) ||
+          Object.keys(parsed.sessionRanks as Record<string, unknown>).some(pollutedPath)) ||
         archivedRaw.some((meta) => Boolean(meta && typeof meta === "object" && isPipiWorktreePath((meta as { cwd?: unknown }).cwd as string | undefined)));
+      const normalizedWorkspaces = normalizeWorkspacePaths(parsed.workspaces);
       prefs.set({
         ...DEFAULTS,
         ...parsed,
@@ -477,8 +583,9 @@ export async function loadPrefs() {
         },
         agentOverrides: parsed.agentOverrides ?? {},
         customAgents: Array.isArray(parsed.customAgents) ? parsed.customAgents : [],
-        workspaces: normalizeWorkspacePaths(parsed.workspaces),
-        activeWorkspace: normalizeWorkspacePath(parsed.activeWorkspace),
+        workspaces: normalizedWorkspaces,
+        // A polluted active folder falls back to the first real one, as removing it would.
+        activeWorkspace: normalizeWorkspacePath(parsed.activeWorkspace) ?? normalizedWorkspaces[0],
         agentSessionChoices: agentChoices,
         personaSessionChoices: personaChoices,
         personaOrder: normalizePersonaOrder(parsed.personaOrder),
@@ -493,6 +600,7 @@ export async function loadPrefs() {
         archivedSessions: normalizeArchivedSessions(parsed.archivedSessions),
         openTabs: normalizeOpenTabs(parsed.openTabs),
         language: isLanguage(parsed.language) ? parsed.language : "system",
+        pipListeningCompanion: typeof parsed.pipListeningCompanion === "boolean" ? parsed.pipListeningCompanion : true,
         // Existing installs predate the guide: absence in a stored prefs object
         // means "already at home", while a truly fresh install has no object at all.
         onboardingCompleted: typeof parsed.onboardingCompleted === "boolean" ? parsed.onboardingCompleted : true,
@@ -554,7 +662,7 @@ export async function loadPrefs() {
 function change(patch: Partial<Prefs>) {
   const before = prefs().workspaces;
   prefs.set({ ...prefs(), ...patch });
-  Storage.setItem(KEY, JSON.stringify(prefs())).catch(() => undefined);
+  schedulePersist();
   if (prefs().workspaces !== before) for (const listener of workspacesListeners) listener();
 }
 
@@ -639,15 +747,20 @@ export const uiSize = computed(() => prefs().fontSizes.ui);
 export const readingSize = computed(() => prefs().fontSizes.reading);
 export const codeSize = computed(() => prefs().fontSizes.code);
 export function setFontSize(role: FontRole, value: number) {
-  change({ fontSizes: { ...prefs().fontSizes, [role]: normalizeSize(role, value) } });
+  const next = normalizeSize(role, value);
+  if (prefs().fontSizes[role] === next) return;
+  change({ fontSizes: { ...prefs().fontSizes, [role]: next } });
 }
 
 export function resetFontSizes() {
+  const cur = prefs().fontSizes;
+  if (cur.ui === DEFAULTS.fontSizes.ui && cur.reading === DEFAULTS.fontSizes.reading && cur.code === DEFAULTS.fontSizes.code) return;
   change({ fontSizes: DEFAULTS.fontSizes });
 }
 
 export const appearance = computed(() => prefs().appearance);
 export const pipCoat = computed<CoatId>(() => (isCoat(prefs().pipCoat) ? prefs().pipCoat : "ghost"));
+export const pipListeningCompanion = computed(() => prefs().pipListeningCompanion);
 export const language = computed(() => prefs().language);
 export const onboardingCompleted = computed(() => prefs().onboardingCompleted);
 export const sidebarOpen = computed(() => prefs().sidebarOpen);
@@ -670,9 +783,11 @@ export const storedSessionChoice = (agentId: string): AgentSessionChoice | undef
 export const storedSessionChoices = (): Record<string, AgentSessionChoice> => storedSessionChoicesMap();
 export const preferredPersonalAgentId = computed(() => prefs().personalAgentId ?? preferredAgentId());
 export function setPreferredPersonalAgentId(agentId: string) {
+  if (prefs().personalAgentId === agentId) return;
   change({ personalAgentId: agentId });
 }
-export const storedPersonaChoice = (personaId: string): PersonaSessionChoice | undefined => prefs().personaSessionChoices[personaId || "default"];
+const storedPersonaChoicesMap = computed(() => prefs().personaSessionChoices);
+export const storedPersonaChoice = (personaId: string): PersonaSessionChoice | undefined => storedPersonaChoicesMap()[personaId || "default"];
 export const personaOrder = computed(() => prefs().personaOrder);
 
 /** Remembers the pinned personal-agent order; identical writes are no-ops so unrelated pref slices never re-render. */
@@ -725,42 +840,56 @@ export const wallpaperEffect = computed<WallpaperEffect>(() => {
   const w = wallpaper();
   return w && !isDynamicWallpaperConfig(w) && isAvailableWallpaperEffect(eff) ? eff : "none";
 });
-export const wallpaperFolder = () => prefs().wallpaperFolder;
-export const wallpaperSource = () => prefs().wallpaperSource;
-export const wallpaperHistory = () => prefs().wallpaperHistory;
-export const wallpaperThemeColors = () => prefs().wallpaperThemeColors;
-export const wallpaperInteractive = () => DYNAMIC_WALLPAPER_ENABLED && prefs().wallpaperInteractive;
-export const wallpaperAgentReactive = () => DYNAMIC_WALLPAPER_ENABLED && prefs().wallpaperAgentReactive;
-export const wallpaperVideoClickAction = (): WallpaperVideoClickAction =>
-  DYNAMIC_WALLPAPER_ENABLED ? prefs().wallpaperVideoClickAction : "burst";
-export const wallpaperPauseMode = (): WallpaperPauseMode =>
-  DYNAMIC_WALLPAPER_ENABLED ? prefs().wallpaperPauseMode : "never";
-export const wallpaperPaused = () => DYNAMIC_WALLPAPER_ENABLED && prefs().wallpaperPaused;
-export const wallpaperMuted = () => (DYNAMIC_WALLPAPER_ENABLED ? prefs().wallpaperMuted : true);
+export const wallpaperFolder = computed(() => prefs().wallpaperFolder);
+export const wallpaperSource = computed(() => prefs().wallpaperSource);
+export const wallpaperHistory = computed(() => prefs().wallpaperHistory);
+export const wallpaperThemeColors = computed(() => prefs().wallpaperThemeColors);
+export const wallpaperInteractive = computed(() => DYNAMIC_WALLPAPER_ENABLED && prefs().wallpaperInteractive);
+export const wallpaperAgentReactive = computed(() => DYNAMIC_WALLPAPER_ENABLED && prefs().wallpaperAgentReactive);
+export const wallpaperVideoClickAction = computed<WallpaperVideoClickAction>(() =>
+  DYNAMIC_WALLPAPER_ENABLED ? prefs().wallpaperVideoClickAction : "burst",
+);
+export const wallpaperPauseMode = computed<WallpaperPauseMode>(() =>
+  DYNAMIC_WALLPAPER_ENABLED ? prefs().wallpaperPauseMode : "never",
+);
+export const wallpaperPaused = computed(() => DYNAMIC_WALLPAPER_ENABLED && prefs().wallpaperPaused);
+export const wallpaperMuted = computed(() => (DYNAMIC_WALLPAPER_ENABLED ? prefs().wallpaperMuted : true));
 
 export function setAppearance(next: Appearance) {
+  if (prefs().appearance === next) return;
   change({ appearance: next });
   applyAppearance(next);
 }
 
 export function setPipCoat(next: CoatId) {
+  if (prefs().pipCoat === next) return;
   change({ pipCoat: next });
 }
 
+export function setPipListeningCompanion(enabled: boolean) {
+  if (prefs().pipListeningCompanion === enabled) return;
+  change({ pipListeningCompanion: enabled });
+}
+
 export function setLanguage(next: Language) {
+  if (prefs().language === next) return;
   change({ language: next });
 }
 
 export function setOnboardingCompleted(completed: boolean) {
+  if (prefs().onboardingCompleted === completed) return;
   change({ onboardingCompleted: completed });
 }
 
 export function setSidebarOpen(open: boolean) {
+  if (prefs().sidebarOpen === open) return;
   change({ sidebarOpen: open });
 }
 
 export function setSidebarWidth(width: number) {
-  change({ sidebarWidth: clampSidebarWidth(width) });
+  const next = clampSidebarWidth(width);
+  if (prefs().sidebarWidth === next) return;
+  change({ sidebarWidth: next });
 }
 
 /** Remembers the Super Agent drawer's width; identical writes are no-ops. */
@@ -771,11 +900,13 @@ export function setPersonaDrawerWidth(width: number) {
 }
 
 export function rememberAutoRetry(enabled: boolean) {
+  if (prefs().autoRetry === enabled) return;
   change({ autoRetry: enabled });
   notifyDaemonPrefs();
 }
 
 export function setPreferredAgentId(agentId: string) {
+  if (prefs().defaultAgentId === agentId) return;
   change({ defaultAgentId: agentId });
 }
 
@@ -792,41 +923,47 @@ function notifyDaemonPrefs() {
 }
 
 export function setPreferredRuntimeMode(mode: RuntimeMode) {
+  if (prefs().runtimeMode === mode) return;
   change({ runtimeMode: mode });
 }
 
 export function setSendMode(mode: SendMode) {
+  if (prefs().sendMode === mode) return;
   change({ sendMode: mode });
 }
 
 export function setWorktreeIsolationDefault(enabled: boolean) {
+  if (prefs().worktreeIsolationDefault === enabled) return;
   change({ worktreeIsolationDefault: enabled });
   notifyDaemonPrefs();
 }
 
 export function setAgentSessionTools(enabled: boolean) {
+  if (prefs().agentSessionTools === enabled) return;
   change({ agentSessionTools: enabled });
   notifyDaemonPrefs();
 }
 
 export function setAgentSendScope(scope: AgentSendScope) {
+  if (prefs().agentSendScope === scope) return;
   change({ agentSendScope: scope });
   notifyDaemonPrefs();
 }
 
 export function setSessionTreeDepth(depth: SessionTreeDepth) {
-  if (!SESSION_TREE_DEPTHS.includes(depth)) return;
+  if (!SESSION_TREE_DEPTHS.includes(depth) || prefs().sessionTreeDepth === depth) return;
   change({ sessionTreeDepth: depth });
   notifyDaemonPrefs();
 }
 
 export function setSessionTreeMax(max: SessionTreeMax) {
-  if (!SESSION_TREE_MAX.includes(max)) return;
+  if (!SESSION_TREE_MAX.includes(max) || prefs().sessionTreeMax === max) return;
   change({ sessionTreeMax: max });
   notifyDaemonPrefs();
 }
 
 export function setRunInBackground(enabled: boolean) {
+  if (prefs().runInBackground === enabled) return;
   change({ runInBackground: enabled });
   notifyDaemonPrefs();
 }
@@ -862,12 +999,14 @@ export function rememberSessionChoice(agentId: string, patch: Partial<AgentSessi
 export function rememberPersonaChoice(personaId: string, patch: Partial<PersonaSessionChoice>) {
   const id = personaId || "default";
   const current = prefs().personaSessionChoices[id] ?? {};
-  change({ personaSessionChoices: { ...prefs().personaSessionChoices, [id]: { ...current, ...patch } } });
   // The original single-Pip preference shape remains the compatibility mirror
   // for the default persona; custom personas live only in personaSessionChoices.
-  if (id === "default" && typeof patch.agentId === "string" && patch.agentId) {
-    change({ personalAgentId: patch.agentId });
-  }
+  const personalAgentPatch =
+    id === "default" && typeof patch.agentId === "string" && patch.agentId ? { personalAgentId: patch.agentId } : {};
+  change({
+    personaSessionChoices: { ...prefs().personaSessionChoices, [id]: { ...current, ...patch } },
+    ...personalAgentPatch,
+  });
 }
 
 /** A new persona starts from the user's current default harness and that harness's picks, then drifts independently. */
@@ -885,12 +1024,17 @@ export function rememberPersonaAgentChoice(personaId: string, agentId: string, p
   const current = prefs().personaSessionChoices[id] ?? {};
   const agents = { ...(current.agents ?? {}) };
   agents[agentId] = { ...(agents[agentId] ?? {}), ...patch };
-  rememberPersonaChoice(id, { agents });
+  const nextPersonaChoices = { ...prefs().personaSessionChoices, [id]: { ...current, agents } };
   if (id === "default") {
     const legacyKey = `persona:${agentId}`;
     const legacy = prefs().agentSessionChoices[legacyKey] ?? {};
-    change({ agentSessionChoices: { ...prefs().agentSessionChoices, [legacyKey]: { ...legacy, ...patch } } });
+    change({
+      personaSessionChoices: nextPersonaChoices,
+      agentSessionChoices: { ...prefs().agentSessionChoices, [legacyKey]: { ...legacy, ...patch } },
+    });
     notifyDaemonPrefs();
+  } else {
+    change({ personaSessionChoices: nextPersonaChoices });
   }
 }
 
@@ -905,10 +1049,14 @@ export function removeCustomAgentPref(agentId: string) {
   });
 }
 
-/** Ensures a folder is in the open projects list (preserving existing order) and marks it active. */
+/**
+ * Ensures a folder is in the open projects list (preserving existing order) and
+ * marks it active. A temp/scratch folder is never remembered: it is a run's
+ * working memory, not a project the person curated.
+ */
 export function rememberWorkspace(rawPath: string) {
   const path = projectListPath(rawPath);
-  if (!path) return;
+  if (!path || isEphemeralWorkspacePath(path)) return;
   const current = prefs().workspaces;
   const alreadyListed = current.includes(path);
   if (alreadyListed && prefs().activeWorkspace === path) return;
@@ -919,10 +1067,23 @@ export function rememberWorkspace(rawPath: string) {
 /** Ensures a folder is in the open projects list without changing which workspace is active. */
 export function ensureWorkspaceListed(rawPath: string) {
   const path = projectListPath(rawPath);
-  if (!path) return;
+  if (!path || isEphemeralWorkspacePath(path)) return;
   const current = prefs().workspaces;
   if (current.includes(path)) return;
   change({ workspaces: [...current, path].slice(-MAX_WORKSPACES) });
+}
+
+/**
+ * Marks an already-listed folder active, and never appends one. Opening a
+ * session is not adopting its folder: viewing a run's scratch folder updates
+ * nothing, and viewing an unlisted real folder leaves the list as it was.
+ */
+export function setActiveWorkspaceOnly(rawPath: string): boolean {
+  const path = projectListPath(rawPath);
+  if (!path || isEphemeralWorkspacePath(path)) return false;
+  if (!prefs().workspaces.includes(path) || prefs().activeWorkspace === path) return false;
+  change({ activeWorkspace: path });
+  return true;
 }
 
 export function setSessionArchived(path: string, archived: boolean, cwd?: string) {
@@ -969,7 +1130,7 @@ export function markArchivedSessionGone(path: string) {
 }
 
 export function setAutoArchiveDays(days: AutoArchiveDays) {
-  if (!AUTO_ARCHIVE_DAYS.includes(days)) return;
+  if (!AUTO_ARCHIVE_DAYS.includes(days) || prefs().autoArchiveDays === days) return;
   change({ autoArchiveDays: days });
 }
 
@@ -1061,31 +1222,38 @@ export function setWallpaperPref(
 export function setWallpaperAdjustmentPref(adjustment: WallpaperAdjustment) {
   const current = prefs().wallpaper;
   if (!current) return;
+  const clamped = clampAdjustment(adjustment);
+  const prev = current.adjustment;
+  if (prev && prev.zoom === clamped.zoom && prev.focalX === clamped.focalX && prev.focalY === clamped.focalY) return;
   change({
     wallpaper: {
       ...current,
-      adjustment: clampAdjustment(adjustment),
+      adjustment: clamped,
     },
   });
 }
 
 export function setWallpaperEffectPref(effect: WallpaperEffect) {
   if (!isAvailableWallpaperEffect(effect)) return;
+  const nextPaused = prefs().wallpaperPaused && isPausableWallpaper(prefs().wallpaper, effect);
+  if (prefs().wallpaperEffect === effect && prefs().wallpaperPaused === nextPaused) return;
   change({
     wallpaperEffect: effect,
     // Dropping the one animated thing (rain → a static overlay on a still)
     // leaves nothing for a pause to hold — a pause kept with no control left
     // to undo it would only freeze the wallpaper's interactivity invisibly.
-    wallpaperPaused: prefs().wallpaperPaused && isPausableWallpaper(prefs().wallpaper, effect),
+    wallpaperPaused: nextPaused,
   });
 }
 
 export function setWallpaperFolderPref(folder: string | undefined) {
   const trimmed = folder?.trim() || undefined;
+  if (prefs().wallpaperFolder === trimmed) return;
   change({ wallpaperFolder: trimmed });
 }
 
 export function setWallpaperThemeColorsPref(enabled: boolean) {
+  if (prefs().wallpaperThemeColors === enabled) return;
   change({ wallpaperThemeColors: enabled });
   applyWallpaperTheme();
 }
@@ -1097,33 +1265,41 @@ export function setWallpaperDimensionsPref(path: string, width: number, height: 
   // have switched wallpapers, so only accept the report while the media that
   // sent it is still the current one.
   if (!current || current.path !== path || width <= 0 || height <= 0) return;
-  if (current.width === width && current.height === height) return;
+  const nextW = Math.round(width);
+  const nextH = Math.round(height);
+  if (current.width === nextW && current.height === nextH) return;
   change({
     wallpaper: {
       ...current,
-      width: Math.round(width),
-      height: Math.round(height),
+      width: nextW,
+      height: nextH,
     },
   });
 }
 
 export function setWallpaperInteractivePref(enabled: boolean) {
   if (!DYNAMIC_WALLPAPER_ENABLED) return;
-  change({ wallpaperInteractive: Boolean(enabled) });
+  const next = Boolean(enabled);
+  if (prefs().wallpaperInteractive === next) return;
+  change({ wallpaperInteractive: next });
 }
 
 export function setWallpaperAgentReactivePref(enabled: boolean) {
   if (!DYNAMIC_WALLPAPER_ENABLED) return;
-  change({ wallpaperAgentReactive: Boolean(enabled) });
+  const next = Boolean(enabled);
+  if (prefs().wallpaperAgentReactive === next) return;
+  change({ wallpaperAgentReactive: next });
 }
 
 export function setWallpaperVideoClickActionPref(action: WallpaperVideoClickAction) {
   if (!DYNAMIC_WALLPAPER_ENABLED || !isWallpaperVideoClickAction(action)) return;
+  if (prefs().wallpaperVideoClickAction === action) return;
   change({ wallpaperVideoClickAction: action });
 }
 
 export function setWallpaperPauseModePref(mode: WallpaperPauseMode) {
   if (!DYNAMIC_WALLPAPER_ENABLED || !isWallpaperPauseMode(mode)) return;
+  if (prefs().wallpaperPauseMode === mode) return;
   change({ wallpaperPauseMode: mode });
 }
 
@@ -1133,10 +1309,14 @@ export function setWallpaperPausedPref(paused: boolean) {
   // animated overlay effect); latching it onto a still image just freezes the
   // next dynamic wallpaper the user applies. Resuming is always allowed.
   if (paused && !isPausableWallpaper(prefs().wallpaper, prefs().wallpaperEffect)) return;
-  change({ wallpaperPaused: Boolean(paused) });
+  const next = Boolean(paused);
+  if (prefs().wallpaperPaused === next) return;
+  change({ wallpaperPaused: next });
 }
 
 export function setWallpaperMutedPref(muted: boolean) {
   if (!DYNAMIC_WALLPAPER_ENABLED) return;
-  change({ wallpaperMuted: Boolean(muted) });
+  const next = Boolean(muted);
+  if (prefs().wallpaperMuted === next) return;
+  change({ wallpaperMuted: next });
 }

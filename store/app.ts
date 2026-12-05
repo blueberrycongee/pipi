@@ -19,11 +19,13 @@ import { classifyMediaKind, composeFileMessage, isMarkdownPath, mimeTypeForPath,
 import { formAnswerText } from "../lib/form-answers";
 import { resolvePersonaCoat, unusedPersonaCoat } from "../lib/persona-coat";
 import { PINNED_MAX, placePersona, type BoardTarget } from "../lib/persona-grid";
+import type { SettingsSection } from "../lib/settings-sections";
 import { answersTo, type ComposerCommand, parseSlashLine } from "../lib/slash";
 import { markPacersSeeded } from "../lib/stream-pacer";
 import { hardBreakLines, roughUserLines, USER_FOLD_LINES, USER_PREFOLD_LINES } from "../lib/user-lines";
 import { markVeilsSeeded, reseedVeils } from "../lib/veil";
 import { isPipiWorktreePath, pipiWorktreeBaseCwd, projectListPath } from "../lib/worktree-path";
+import { isEphemeralWorkspacePath } from "../lib/workspace-path";
 import {
   chooseRandomWallpaperCandidate,
   DEFAULT_WALLPAPER_ADJUSTMENT,
@@ -45,7 +47,7 @@ import {
 import type { CoatId, Mood } from "../mascot/geometry";
 import { type Exit, PiClient, PiError, type Transport } from "../pi/client";
 import type { CredentialKind } from "../pi/credentials";
-import { DaemonClient, type DaemonSession } from "../pi/daemon";
+import { DaemonClient, type DaemonSession, type PersonaImportInput } from "../pi/daemon";
 import type {
   Commands,
   AgentMessage,
@@ -135,6 +137,7 @@ import {
   sessionTreeDepth,
   sessionTreeMax,
   setSessionArchived,
+  setActiveWorkspaceOnly,
   setWallpaperAdjustmentPref,
   setWallpaperAgentReactivePref,
   setWallpaperDimensionsPref,
@@ -212,7 +215,7 @@ export interface Attachment extends ImageContent {
 
 /** Settings on `section`; `agent` names the agent whose configuration is open inside Agents. A `doc` names the open document's file. */
 export type View = { name: "chat" } | { name: "doc"; docId: string } | { name: "settings"; section: SettingsSection; agent?: string };
-export type SettingsSection = "general" | "agents" | "sessions" | "archive" | "usage" | "shortcuts" | "about";
+export type { SettingsSection };
 
 const phase = signal<Phase>({ name: "starting" });
 const workspace = signal("");
@@ -225,6 +228,28 @@ const usageLoaded = signal(false);
 const commands = signal<SlashCommand[]>([]);
 const sessions = signal<SessionSummary[]>([]);
 const sessionsByWorkspace = signal<Record<string, SessionSummary[]>>({});
+
+/**
+ * Explicit project folders the daemon reports missing on disk. A missing drive
+ * is never silently dropped from the person's list (it may come back), so the
+ * sidebar shows a quiet cue and one click cleans it up.
+ */
+const missingWorkspacesSignal = signal<ReadonlySet<string>>(new Set());
+// Intersected with the actual workspace list: the probe's answer can drift past
+// a removal the person already made, and a folder no longer listed must never
+// wear a missing badge or count toward cleanup.
+const missingWorkspacesDerived = computed<ReadonlySet<string>>(() => {
+  const missing = missingWorkspacesSignal();
+  if (missing.size === 0) return missing;
+  const listed = new Set(recentWorkspaces());
+  const out = new Set<string>();
+  for (const path of missing) if (listed.has(path)) out.add(path);
+  return out;
+});
+export const missingWorkspaces = () => missingWorkspacesDerived();
+/** Idle/failed daemon records still pointing at temp or deleted folders. */
+const staleSessionCountSignal = signal(0);
+export const staleSessionCount = () => staleSessionCountSignal();
 const sessionsLoaded = signal(false);
 const rows = signal<Row[]>([]);
 /** Which conversation `rows` are: set with them, so nothing reads one conversation's rows as another's. */
@@ -248,9 +273,19 @@ const widgets = signal<Record<string, { lines: string[]; below: boolean }>>({});
 const toasts = signal<Toast[]>([]);
 const credentials = signal<Record<string, CredentialKind>>({});
 const view = signal<View>({ name: "chat" });
+/** The surface Settings was opened over: the back-out (Escape, ⌘,, the corner gear) returns to it — chat or a document. */
+const surfaceBeforeSettings = signal<Exclude<View, { name: "settings" }> | null>(null);
 function setViewChat() {
-  if (view().name !== "chat") view.set({ name: "chat" });
+  batch(() => {
+    surfaceBeforeSettings.set(null);
+    if (view().name !== "chat") view.set({ name: "chat" });
+  });
 }
+/** What stands under the window: the view itself, or — while Settings is over it — the surface it covers. */
+export const underlyingView = computed((): Exclude<View, { name: "settings" }> => {
+  const v = view();
+  return v.name === "settings" ? (surfaceBeforeSettings() ?? { name: "chat" }) : v;
+});
 const draft = signal("");
 const attachments = signal<Attachment[]>([]);
 const fileAttachments = signal<FileAttachment[]>([]);
@@ -299,6 +334,7 @@ function withHydration<T>(fn: () => T): T {
 }
 /** Session files whose background run settled (or a new answer landed) since the user last opened them. */
 const unreadSessions = signal<string[]>([]);
+const unreadSessionsSet = computed<Set<string>>(() => new Set(unreadSessions()));
 
 // External Agent Harnesses & Session Daemon state
 const agents = signal<AgentHarnessStatus[]>(defaultAgentStatuses());
@@ -345,15 +381,28 @@ export const isChatFolder = (cwd: string | undefined) => Boolean(cwd) && cwd ===
 /** A folder as the reader knows it: `~/code/app`, or 闲聊 for the chat folder. */
 export const placeLabel = (cwd: string) => (isChatFolder(cwd) ? tr("Chat", "闲聊") : tildePath(cwd, backend().home()));
 
-/** The project last worked in, else the first remembered one, else home. */
+/** The project last worked in, else the first remembered one, else home — never a folder that is gone. */
 export function lastProject() {
-  const list = recentWorkspaces();
+  const missing = missingWorkspaces();
+  const list = recentWorkspaces().filter((path) => !missing.has(path) && !isEphemeralWorkspacePath(path));
   const last = lastActiveWorkspace();
   return (last && list.includes(last) ? last : list[0]) ?? backend().home();
 }
 
 function rememberProject(path: string) {
   if (!isChatFolder(path)) rememberWorkspace(path);
+}
+
+/**
+ * What a launch does with its folder. Opening something the person already
+ * listed only moves the active mark; picking a folder (or the first-run seed)
+ * is the one thing that adds a new project. Nothing is ever inferred from a
+ * session — a child run's scratch folder never becomes a workspace.
+ */
+function adoptProject(projectCwd: string, register: boolean) {
+  if (!projectCwd || isChatFolder(projectCwd) || isPersonaFolder(projectCwd)) return;
+  if (register) rememberProject(projectCwd);
+  else setActiveWorkspaceOnly(projectCwd);
 }
 
 /** Makes sure the chat folder is there for an agent to start in; resolves with its path. */
@@ -418,6 +467,17 @@ const activeSessionFile = computed(() => state()?.sessionFile);
 
 export const savedSessions = computed<SessionSummary[]>(() => sessions().filter((s) => !isSessionArchived(s.path)), {
   equals: sameArrayRefs,
+});
+export const savedSessionPaths = computed<Set<string>>(() => new Set(savedSessions().map((s) => s.path)));
+export const summaryByPath = computed<Map<string, SessionSummary>>(() => {
+  const byPath = new Map<string, SessionSummary>();
+  for (const list of Object.values(sessionsByWorkspace())) {
+    for (const s of list) {
+      if (!byPath.has(s.path)) byPath.set(s.path, s);
+    }
+  }
+  for (const s of sessions()) byPath.set(s.path, s);
+  return byPath;
 });
 let prevWorkspaceSessions: Record<string, SessionSummary[]> = {};
 export const workspaceSessions = computed<Record<string, SessionSummary[]>>(() => {
@@ -493,7 +553,7 @@ export const canArchiveCurrentSession = computed(() => {
   const file = state()?.sessionFile;
   if (!file) return false;
   if (isSessionArchived(file)) return true;
-  return (state()?.messageCount ?? 0) > 0 || sessions().some((s) => s.path === file);
+  return (state()?.messageCount ?? 0) > 0 || savedSessionPaths().has(file);
 });
 export const sessionsReady = () => sessionsLoaded();
 export const isRunning = () => running();
@@ -852,19 +912,20 @@ export function isSessionRunning(path: string) {
 
 /** Whether a background run finished with something the user has not seen yet. */
 export function isSessionUnread(path: string) {
-  return daemonSessionByFile(path)?.unread === true || unreadSessions().includes(path);
+  return daemonSessionByFile(path)?.unread === true || unreadSessionsSet().has(path);
 }
 
 function markSessionUnread(path: string) {
   dirtyVisitedFiles.add(path);
-  if (!unreadSessions().includes(path)) unreadSessions.set([...unreadSessions(), path]);
+  if (!unreadSessionsSet().has(path)) unreadSessions.set([...unreadSessions(), path]);
 }
 
 function markSessionRead(path: string | undefined) {
   if (!path) return;
-  const wasUnread = unreadSessions().includes(path) || daemonSessionByFile(path)?.unread === true;
+  const inUnread = unreadSessionsSet().has(path);
+  const wasUnread = inUnread || daemonSessionByFile(path)?.unread === true;
   if (wasUnread) dirtyVisitedFiles.add(path);
-  if (unreadSessions().includes(path)) unreadSessions.set(unreadSessions().filter((p) => p !== path));
+  if (inUnread) unreadSessions.set(unreadSessions().filter((p) => p !== path));
 }
 
 // ── Session daemon accessors ────────────────────────────────────────────────
@@ -889,7 +950,10 @@ const daemonIndex = computed(() => {
 });
 
 /** Personal agents in their natural creation order, before the user's pinned order is laid over them. */
-const naturalPersonalAgents = computed(() => daemonSessionList().filter((s) => s.persona).sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id)));
+const naturalPersonalAgents = computed(
+  () => daemonSessionList().filter((s) => s.persona).sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id)),
+  { equals: sameArrayRefs },
+);
 
 type PersonaOrderable = { personaId?: string; createdAt?: number; id?: string };
 
@@ -920,7 +984,7 @@ function orderPersonaEntries<T extends PersonaOrderable>(entries: readonly T[]):
 }
 
 /** Every personal agent the daemon keeps, in the order the pinned rows show them. */
-export const personalAgents = computed(() => orderPersonaEntries(naturalPersonalAgents()));
+export const personalAgents = computed(() => orderPersonaEntries(naturalPersonalAgents()), { equals: sameArrayRefs });
 
 type PersonalAgentCleanup = (persona: { sessionId: string; personaId: string; file?: string }) => void;
 const personalAgentCleanups = new Set<PersonalAgentCleanup>();
@@ -931,11 +995,14 @@ export function onPersonalAgentCleanup(listener: PersonalAgentCleanup): () => vo
 }
 
 /** The pinned rows' persona ids, including the zero-configuration Pip even before its daemon session exists. */
-export const personalAgentIds = computed(() => {
-  const entries: { personaId: string; createdAt?: number; id?: string }[] = naturalPersonalAgents().map((persona) => ({ personaId: persona.personaId ?? "default", createdAt: persona.createdAt, id: persona.id }));
-  if (!entries.some((persona) => persona.personaId === "default")) entries.unshift({ personaId: "default" });
-  return orderPersonaEntries(entries).map((persona) => persona.personaId);
-});
+export const personalAgentIds = computed(
+  () => {
+    const entries: { personaId: string; createdAt?: number; id?: string }[] = naturalPersonalAgents().map((persona) => ({ personaId: persona.personaId ?? "default", createdAt: persona.createdAt, id: persona.id }));
+    if (!entries.some((persona) => persona.personaId === "default")) entries.unshift({ personaId: "default" });
+    return orderPersonaEntries(entries).map((persona) => persona.personaId);
+  },
+  { equals: sameArrayRefs },
+);
 
 /** A sidebar drop's persona order, pruned to rows that exist and extended with any row the drop did not know. */
 export function reorderPersonalAgents(orderedPersonaIds: readonly string[]) {
@@ -950,18 +1017,24 @@ export function reorderPersonalAgents(orderedPersonaIds: readonly string[]) {
 }
 
 /** The Super Agents on the sidebar's tile grid, in tile order: the remembered pins that exist, never more than the grid holds. */
-export const pinnedPersonalAgentIds = computed(() => {
-  const known = new Set(personalAgentIds());
-  return storedPinnedPersonalAgentIds()
-    .filter((id) => known.has(id))
-    .slice(0, PINNED_MAX);
-});
+export const pinnedPersonalAgentIds = computed(
+  () => {
+    const known = new Set(personalAgentIds());
+    return storedPinnedPersonalAgentIds()
+      .filter((id) => known.has(id))
+      .slice(0, PINNED_MAX);
+  },
+  { equals: sameArrayRefs },
+);
 
 /** The Super Agents listed under the grid, in the order the user keeps them. */
-export const listedPersonalAgentIds = computed(() => {
-  const pinned = new Set(pinnedPersonalAgentIds());
-  return personalAgentIds().filter((id) => !pinned.has(id));
-});
+export const listedPersonalAgentIds = computed(
+  () => {
+    const pinned = new Set(pinnedPersonalAgentIds());
+    return personalAgentIds().filter((id) => !pinned.has(id));
+  },
+  { equals: sameArrayRefs },
+);
 
 /** Puts a Super Agent on the grid or in the list, at `target.index` among the others there. A full grid takes no more. */
 export function placePersonalAgent(personaId: string, target: BoardTarget) {
@@ -1097,6 +1170,18 @@ export function childSessionsOfDaemon(sessionId: string | undefined): DaemonSess
   return descendantSessionsOf(sessionId, true);
 }
 
+/** True while a daemon session actively demands human attention or is open on screen. */
+export function daemonSessionNeedsAttention(ds: DaemonSession, openIds: ReadonlySet<string>): boolean {
+  return (
+    ds.status === "working" ||
+    ds.status === "blocked" ||
+    ds.starting === true ||
+    ds.stopping === true ||
+    ds.unread === true ||
+    openIds.has(ds.id)
+  );
+}
+
 export function sidebarSessionParent(session: DaemonSession | undefined): string | undefined {
   const parentId = session?.parentId;
   return daemonSessionOfId(parentId)?.persona ? undefined : parentId;
@@ -1166,7 +1251,7 @@ export function childSessionsOfOpen(): DaemonSession[] {
   const id = openDaemonId();
   if (!id) return [];
   const file = openFile();
-  if (file && savedSessions().some((s) => s.path === file)) return [];
+  if (file && savedSessionPaths().has(file)) return [];
   return descendantSessionsOf(id, true);
 }
 
@@ -1389,10 +1474,15 @@ export const currentRuntimeCeiling = computed<RuntimeMode>(() => {
 
 // Multi-agent accessors
 export const availableAgents = () => agents();
+export const availableAgentsById = computed<Map<string, AgentHarnessStatus>>(() => {
+  const map = new Map<string, AgentHarnessStatus>();
+  for (const agent of agents()) map.set(agent.id, agent);
+  return map;
+});
 export const activeAgentId = () => currentAgentId();
 export const activeAgent = computed<AgentHarnessStatus>(() => {
   const id = currentAgentId();
-  return agents().find((a) => a.id === id) ?? agents()[0] ?? defaultAgentStatuses()[0];
+  return availableAgentsById().get(id) ?? agents()[0] ?? defaultAgentStatuses()[0];
 });
 export const runtimeMode = () => currentRuntimeMode();
 export const gitWorkspaceInfo = () => gitInfo();
@@ -1587,8 +1677,69 @@ function anchorTailWindow(transcript: Transcript, messages: readonly AgentMessag
 
 interface VisitedMeta {
   bytes: number;
+  version: number;
+  rowCount: number;
+  firstRow?: Row;
+  lastRow?: Row;
+  prevLastRow?: Row;
+  lastRowBytes: number;
   ordinal: number;
   personaId?: string;
+}
+
+const rowFootprintCache = new WeakMap<Row, number>();
+
+function cachedRowBytes(row: Row): number {
+  const known = rowFootprintCache.get(row);
+  if (known !== undefined) return known;
+  // estimateRowsFootprint([row]) includes 64 (array header) + 8 (slot) = 72 bytes of container overhead.
+  const bytes = Math.max(0, estimateRowsFootprint([row]) - 72);
+  rowFootprintCache.set(row, bytes);
+  return bytes;
+}
+
+function computeVisitedMeta(held: Transcript, before: VisitedMeta | undefined, ordinal: number, personaId: string | undefined): VisitedMeta {
+  const version = held.version;
+  if (before && before.version === version) {
+    return { ...before, ordinal, ...(personaId ? { personaId } : {}) };
+  }
+  const list = held.rows();
+  const len = list.length;
+  let bytes: number;
+  if (
+    before &&
+    before.rowCount > 0 &&
+    len >= before.rowCount &&
+    list[0] === before.firstRow &&
+    list[before.rowCount - 1] === before.lastRow
+  ) {
+    bytes = before.bytes + (len - before.rowCount) * 8;
+    for (let i = before.rowCount; i < len; i++) bytes += cachedRowBytes(list[i]);
+  } else if (
+    before &&
+    before.rowCount >= 2 &&
+    len >= before.rowCount &&
+    list[0] === before.firstRow &&
+    list[before.rowCount - 2] === before.prevLastRow
+  ) {
+    bytes = before.bytes - before.lastRowBytes + (len - before.rowCount) * 8;
+    for (let i = before.rowCount - 1; i < len; i++) bytes += cachedRowBytes(list[i]);
+  } else {
+    bytes = VISITED_TRANSCRIPT_OVERHEAD_BYTES + 64 + len * 8;
+    for (let i = 0; i < len; i++) bytes += cachedRowBytes(list[i]);
+  }
+  const lastRow = len > 0 ? list[len - 1] : undefined;
+  return {
+    bytes,
+    version,
+    rowCount: len,
+    firstRow: len > 0 ? list[0] : undefined,
+    lastRow,
+    prevLastRow: len > 1 ? list[len - 2] : undefined,
+    lastRowBytes: lastRow ? cachedRowBytes(lastRow) : 0,
+    ordinal,
+    ...(personaId ? { personaId } : {}),
+  };
 }
 
 let visitedMeta = new WeakMap<Transcript, VisitedMeta>();
@@ -1640,11 +1791,7 @@ function personaIdForVisited(file: string | undefined, daemonId: string | undefi
 function trackVisitedTranscript(held: Transcript, file: string | undefined, daemonId: string | undefined) {
   const before = visitedMeta.get(held);
   const personaId = personaIdForVisited(file, daemonId);
-  visitedMeta.set(held, {
-    bytes: before?.bytes ?? VISITED_TRANSCRIPT_OVERHEAD_BYTES + estimateRowsFootprint(held.rows()),
-    ordinal: ++visitedOrdinal,
-    ...(personaId ? { personaId } : {}),
-  });
+  visitedMeta.set(held, computeVisitedMeta(held, before, ++visitedOrdinal, personaId));
 }
 
 type VisitedEntry = VisitedCacheEntry<Transcript> & { store: Map<string, Transcript>; daemonKey: boolean; personaId?: string };
@@ -1656,7 +1803,12 @@ function visitedEntries(): VisitedEntry[] {
     for (const [key, held] of store) {
       if (seen.has(held)) continue;
       seen.add(held);
-      const meta = visitedMeta.get(held) ?? { bytes: VISITED_TRANSCRIPT_OVERHEAD_BYTES + estimateRowsFootprint(held.rows()), ordinal: 0 };
+      const prev = visitedMeta.get(held);
+      const meta =
+        prev && prev.version === held.version
+          ? prev
+          : computeVisitedMeta(held, prev, prev?.ordinal ?? 0, prev?.personaId);
+      if (meta !== prev) visitedMeta.set(held, meta);
       entries.push({ store, key, value: held, bytes: meta.bytes, ordinal: meta.ordinal, daemonKey, ...(meta.personaId ? { personaId: meta.personaId } : {}) });
     }
   };
@@ -1839,7 +1991,20 @@ function flushBurstBatch(session: string, items: BurstItem[]) {
   });
 }
 
-const burstCoalescer = new BurstCoalescer<BurstItem>({ flush: flushBurstBatch });
+const burstCoalescer = new BurstCoalescer<BurstItem>({
+  flush: (session, items) => {
+    flushBurstBatch(session, items);
+    noteBurstChange();
+  },
+});
+/** Bumped whenever a batch is added, flushed, cancelled or cleared: the coalescer itself is not reactive. */
+const burstTick = signal(0);
+const noteBurstChange = () => burstTick.update((n) => n + 1);
+/** Whether the open persona session has bubbles shown but still waiting for the burst window to put them on the wire. */
+export const hasPendingPersonaBurst = () => {
+  burstTick();
+  return isPersonaSession() && burstCoalescer.has(burstSessionKey());
+};
 
 interface BurstMemory {
   key: string;
@@ -2541,8 +2706,8 @@ const dismissedDaemonIds = new Set<string>();
 const recoveredZombieIds = new Set<string>();
 
 /** What a daemon session is called on screen: localized when untitled, synced with its saved file when renamed. */
-export function daemonSessionTitle(session: DaemonSession, fallback = tr("New session", "新会话")): string {
-  const summary = session.file ? findKnownSessionSummary(session.file) : undefined;
+export function daemonSessionTitle(session: DaemonSession, fallback = tr("New session", "新会话"), knownSummary?: SessionSummary): string {
+  const summary = knownSummary ?? (session.file ? findKnownSessionSummary(session.file) : undefined);
   // Defense in depth for a registry written before titles were cleaned: the
   // transport envelope is never the words a row is titled by.
   const registryTitle = session.title && session.title !== "New session" ? titleWords(session.title).replace(/\s+/g, " ").trim() : "";
@@ -2562,7 +2727,7 @@ export function daemonSessionTitle(session: DaemonSession, fallback = tr("New se
  */
 export function sessionDisplayTitle(session: SessionSummary, fallback = tr("New session", "新会话")): string {
   const held = daemonSessionByFile(session.path);
-  return held ? daemonSessionTitle(held, fallback) : sessionTitle(session, fallback);
+  return held ? daemonSessionTitle(held, fallback, session) : sessionTitle(session, fallback);
 }
 
 function removeDaemonSessionLocal(sessionId: string) {
@@ -2623,88 +2788,152 @@ function scheduleDaemonSessionRefresh(cwd: string | undefined) {
   );
 }
 
-export function upsertDaemonSession(session: DaemonSession) {
-  if (pendingDaemonReadClears.has(session.id)) {
-    if (session.unread || (session.unreadCount ?? 0) > 0) {
-      session = { ...session, unread: false, unreadCount: 0 };
-    } else {
-      pendingDaemonReadClears.delete(session.id);
+export function upsertDaemonSessions(incoming: readonly DaemonSession[], options?: { hydrate?: boolean }) {
+  if (!incoming.length) return;
+  const fromHydration = options?.hydrate === true;
+  const list = untracked(daemonSessionList);
+  let next: DaemonSession[] | undefined;
+  let dirtyList = false;
+
+  const stoppingIds = untracked(localStoppingIds);
+  let stoppingSet: Set<string> | undefined;
+  let stoppingChanged = false;
+
+  const accepted: Array<{ session: DaemonSession; prev: DaemonSession | undefined }> = [];
+
+  for (let i = 0; i < incoming.length; i++) {
+    let session = incoming[i];
+    if (pendingDaemonReadClears.has(session.id)) {
+      if (session.unread || (session.unreadCount ?? 0) > 0) {
+        session = { ...session, unread: false, unreadCount: 0 };
+      } else {
+        pendingDaemonReadClears.delete(session.id);
+      }
     }
-  }
-  if (dismissedDaemonIds.has(session.id)) return;
-  if (session.stopping) markLocalStopping(session.id);
-  else clearLocalStopping(session.id);
-  if (session.file || (session.title && session.title !== "New session")) recoveredZombieIds.delete(session.id);
-  const list = daemonSessionList();
-  const at = daemonSessionPosition(list, session.id);
-  const prev = at >= 0 ? list[at] : undefined;
-  const unchanged = prev !== undefined && sameDaemonSession(prev, session);
-  if (unchanged && prev) session = prev;
-  if (session.persona === true && session.agentId && !storedPersonaChoice(session.personaId ?? "default")) {
-    rememberPersonaChoice(session.personaId ?? "default", {
-      agentId: session.agentId,
-      ...(session.choice ?? {}),
-      ...(session.choice ? { agents: { [session.agentId]: session.choice } } : {}),
-    });
-  }
-  if (!prev && session.persona === true && daemonHydrated && session.createdBy) reservePersonaBirth(session);
-  if (!unchanged) {
-    if (at < 0) {
-      setDaemonSessionList([...list, session]);
-    } else {
-      const next = list.slice();
-      next[at] = session;
-      setDaemonSessionList(next);
+    if (dismissedDaemonIds.has(session.id)) continue;
+
+    if (session.stopping) {
+      if (!stoppingSet) stoppingSet = new Set(stoppingIds);
+      if (!stoppingSet.has(session.id)) {
+        stoppingSet.add(session.id);
+        stoppingChanged = true;
+      }
+    } else if (stoppingIds.length > 0 || (stoppingSet !== undefined && stoppingSet.size > 0)) {
+      if (!stoppingSet) stoppingSet = new Set(stoppingIds);
+      if (stoppingSet.delete(session.id)) stoppingChanged = true;
     }
+
+    if (session.file || (session.title && session.title !== "New session")) recoveredZombieIds.delete(session.id);
+
+    const activeList = next ?? list;
+    const at = daemonSessionPosition(activeList, session.id);
+    const prev = at >= 0 ? activeList[at] : undefined;
+    const unchanged = prev !== undefined && sameDaemonSession(prev, session);
+    if (unchanged && prev) session = prev;
+
+    if (session.persona === true && session.agentId && !storedPersonaChoice(session.personaId ?? "default")) {
+      rememberPersonaChoice(session.personaId ?? "default", {
+        agentId: session.agentId,
+        ...(session.choice ?? {}),
+        ...(session.choice ? { agents: { [session.agentId]: session.choice } } : {}),
+      });
+    }
+    if (!prev && !fromHydration && session.persona === true && daemonHydrated && session.createdBy) {
+      reservePersonaBirth(session);
+    }
+    if (!unchanged) {
+      if (!next) next = list.slice();
+      if (at < 0) {
+        daemonSessionPositions.set(session.id, next.length);
+        next.push(session);
+      } else {
+        next[at] = session;
+      }
+      dirtyList = true;
+    }
+    accepted.push({ session, prev });
   }
-  if (!prev && session.parentId && !sidebarSessionParent(session) && !isSessionArchived(session.file)) {
-    rememberProject(projectCwdOf(session.cwd, session));
-  }
-  if (session.file && visitedByDaemon.has(session.id)) {
-    const stashed = visitedByDaemon.get(session.id)!;
-    visitedByDaemon.delete(session.id);
-    if (dirtyVisitedDaemons.delete(session.id)) dirtyVisitedFiles.add(session.file);
-    if (!visited.has(session.file)) cacheVisitedTranscript(session.file, undefined, stashed);
-  }
-  // The open session's rows refresh through its own stream (a settle re-lists, as before); every
-  // other session re-reads its workspace list only when its file first materializes or a live run settles.
-  const open = client !== undefined && session.id === clientDaemonId.get(client);
-  if (open && session.stopRequested === true && session.status === "idle" && session.stopping !== true) {
+
+  if (stoppingChanged || dirtyList) {
     batch(() => {
-      running.set(false);
-      bashRunning.set(false);
-      activity.set({ kind: "idle" });
-      const known = state();
-      if (known) state.set({ ...known, isStreaming: false, isCompacting: false });
+      if (stoppingChanged && stoppingSet) {
+        localStoppingIds.set([...stoppingSet]);
+      }
+      if (dirtyList && next) {
+        daemonSessionList.set(next);
+      }
     });
   }
-  // Mark a background session whose status moved on or became unread as dirty rather than
-  // deleting its warm `visited` baseline, so return reconciles onto the same `conversationKey`.
-  if (!open && prev && (session.status !== prev.status || session.unread)) {
-    if (session.file) dirtyVisitedFiles.add(session.file);
-    dirtyVisitedDaemons.add(session.id);
+
+  if (!accepted.length) return;
+  const openClientId = client !== undefined ? clientDaemonId.get(client) : undefined;
+  const chatDir = chatFolder();
+  const activeProj = activeProjectPath();
+  const recentWs = recentWorkspaces();
+  const recentWsSet = recentWs.length > 4 ? new Set(recentWs) : undefined;
+
+  for (let i = 0; i < accepted.length; i++) {
+    const { session, prev } = accepted[i];
+    if (session.file && visitedByDaemon.has(session.id)) {
+      const stashed = visitedByDaemon.get(session.id)!;
+      visitedByDaemon.delete(session.id);
+      if (dirtyVisitedDaemons.delete(session.id)) dirtyVisitedFiles.add(session.file);
+      if (!visited.has(session.file)) cacheVisitedTranscript(session.file, undefined, stashed);
+    }
+    // The open session's rows refresh through its own stream (a settle re-lists, as before); every
+    // other session re-reads its workspace list only when its file first materializes or a live run settles.
+    const open = openClientId !== undefined && session.id === openClientId;
+    if (open && session.stopRequested === true && session.status === "idle" && session.stopping !== true) {
+      batch(() => {
+        running.set(false);
+        bashRunning.set(false);
+        activity.set({ kind: "idle" });
+        const known = state();
+        if (known) state.set({ ...known, isStreaming: false, isCompacting: false });
+      });
+    }
+    // Mark a background session whose status moved on or became unread as dirty rather than
+    // deleting its warm `visited` baseline, so return reconciles onto the same `conversationKey`.
+    if (!open && prev && (session.status !== prev.status || session.unread)) {
+      if (session.file) dirtyVisitedFiles.add(session.file);
+      dirtyVisitedDaemons.add(session.id);
+    }
+    const wasLiveForRefresh = prev?.status === "working" || prev?.status === "blocked";
+    const isLiveForRefresh = session.status === "working" || session.status === "blocked";
+    const fileAppeared = Boolean(session.file) && session.file !== prev?.file;
+    const settledForRefresh = wasLiveForRefresh === true && !isLiveForRefresh;
+    // A run in a folder the person does not keep — a child's `/tmp` scratch, a
+    // folder no longer listed — has no session list to refresh; scanning it is
+    // how dead session folders used to re-enter the sidebar.
+    if (!open && (fileAppeared || settledForRefresh)) {
+      const refreshCwd = projectCwdOf(session.cwd, session);
+      const refreshListed =
+        refreshCwd === chatDir ||
+        refreshCwd === activeProj ||
+        (recentWsSet ? recentWsSet.has(refreshCwd) : recentWs.includes(refreshCwd));
+      if (refreshListed) {
+        scheduleDaemonSessionRefresh(refreshCwd);
+      }
+    }
+    // The open session speaks through its own stream — but only while a client is attached to it:
+    // one let go of (in the gap before the next attach) reports off screen like any other.
+    const inlineFront = inlineDaemonWatchers.get(session.id)?.() === true;
+    if (!prev || open || inlineFront) continue;
+    const wasLive = prev.status === "working" || prev.status === "blocked";
+    if (quietSessions.delete(session.id)) continue;
+    const title = daemonSessionTitle(session);
+    if (session.status === "idle" && wasLive && session.unread) {
+      toast("success", tf("{title} finished in the background.", "{title} 已在后台完成。", {"title": title}));
+    } else if (session.status === "failed" && wasLive) {
+      toast("warning", tf("{title} stopped in the background.", "{title} 已在后台停止。", {"title": title}));
+    } else if (session.status === "blocked" && prev.status !== "blocked") {
+      toast("info", tf("{title} is waiting for you.", "{title} 正在等待你的确认。", {"title": title}));
+    }
   }
-  const wasLiveForRefresh = prev?.status === "working" || prev?.status === "blocked";
-  const isLiveForRefresh = session.status === "working" || session.status === "blocked";
-  const fileAppeared = Boolean(session.file) && session.file !== prev?.file;
-  const settledForRefresh = wasLiveForRefresh === true && !isLiveForRefresh;
-  if (!open && (fileAppeared || settledForRefresh)) {
-    scheduleDaemonSessionRefresh(session.cwd);
-  }
-  // The open session speaks through its own stream — but only while a client is attached to it:
-  // one let go of (in the gap before the next attach) reports off screen like any other.
-  const inlineFront = inlineDaemonWatchers.get(session.id)?.() === true;
-  if (!prev || open || inlineFront) return;
-  const wasLive = prev.status === "working" || prev.status === "blocked";
-  if (quietSessions.delete(session.id)) return;
-  const title = daemonSessionTitle(session);
-  if (session.status === "idle" && wasLive && session.unread) {
-    toast("success", tf("{title} finished in the background.", "{title} 已在后台完成。", {"title": title}));
-  } else if (session.status === "failed" && wasLive) {
-    toast("warning", tf("{title} stopped in the background.", "{title} 已在后台停止。", {"title": title}));
-  } else if (session.status === "blocked" && prev.status !== "blocked") {
-    toast("info", tf("{title} is waiting for you.", "{title} 正在等待你的确认。", {"title": title}));
-  }
+}
+
+export function upsertDaemonSession(session: DaemonSession) {
+  upsertDaemonSessions([session]);
 }
 
 /** Inline surfaces (such as a document's floating AI assistant) watching a daemon session live. */
@@ -2844,6 +3073,44 @@ function quietKill(sessionId: string) {
   void daemonClient?.killSession(sessionId).catch(() => undefined);
 }
 
+let pendingCompactHydrateClient: DaemonClient | undefined;
+let compactHydrateTimer: ReturnType<typeof setTimeout> | undefined;
+
+function clearCompactHydration() {
+  pendingCompactHydrateClient = undefined;
+  if (compactHydrateTimer !== undefined) {
+    clearTimeout(compactHydrateTimer);
+    compactHydrateTimer = undefined;
+  }
+}
+
+function triggerCompactHydration(target?: DaemonClient) {
+  const active = target ?? pendingCompactHydrateClient;
+  if (!active || active !== daemonClient) return;
+  clearCompactHydration();
+  setTimeout(() => {
+    if (daemonClient === active) void active.hydrateCompactHello?.();
+  }, 0);
+}
+
+function scheduleCompactHydration(started: DaemonClient) {
+  clearCompactHydration();
+  pendingCompactHydrateClient = started;
+  if (untracked(phase).name === "ready") {
+    triggerCompactHydration(started);
+    return;
+  }
+  compactHydrateTimer = setTimeout(() => {
+    triggerCompactHydration(started);
+  }, 1500);
+}
+
+effect(() => {
+  if (phase().name === "ready" && pendingCompactHydrateClient) {
+    untracked(() => triggerCompactHydration());
+  }
+});
+
 /**
  * The one connection to the session daemon, made on first attach. A lost link
  * clears `daemonClient` so the next connect makes a new one; the sessions
@@ -2859,6 +3126,8 @@ async function ensureDaemon(): Promise<DaemonClient | undefined> {
         if (!connect) return undefined;
         const started = await connect({
           onSession: upsertDaemonSession,
+          onSessions: upsertDaemonSessions,
+          deferCompactHydrate: true,
           onSessionRemoved: removeDaemonSessionLocal,
           onCatalog: (agentId, catalog) => {
             if (catalog.models?.length) cacheAgentModels(agentId, catalog.models);
@@ -2874,7 +3143,10 @@ async function ensureDaemon(): Promise<DaemonClient | undefined> {
           },
           onTriggers: receiveTriggers,
           onExit: () => {
-            if (daemonClient === started) daemonClient = undefined;
+            if (daemonClient === started) {
+              daemonClient = undefined;
+              clearCompactHydration();
+            }
             pendingDaemonReadClears.clear();
             inlineDaemonWatcherVersion.update((version) => version + 1);
             // A dead daemon cannot report the end of a stop it was enforcing; its
@@ -2884,9 +3156,11 @@ async function ensureDaemon(): Promise<DaemonClient | undefined> {
         });
         daemonClient = started;
         daemonHydrated = true;
+        scheduleCompactHydration(started);
         inlineDaemonWatcherVersion.update((version) => version + 1);
         pushDaemonConfig();
         pushWorkspaces();
+        void refreshWorkspaceHealth();
         return started;
       } catch (error) {
         toast("warning", `${tr("The session daemon could not start", "会话守护进程启动失败")}: ${message(error)}`);
@@ -3056,6 +3330,21 @@ export async function createPersonalAgent(
   });
 }
 
+/**
+ * Imports one external bot as a new Super Agent. The daemon writes the notes and
+ * the registry record (lazily: nothing is spawned); the record it answers with
+ * is the one the sidebar's Super Agents section lists. Rejects only when the
+ * daemon could not do it — the caller reports that one bot, never the batch.
+ */
+export async function importPersonalAgent(input: PersonaImportInput): Promise<DaemonSession | undefined> {
+  const daemon = await ensureDaemon();
+  if (!daemon) throw new Error(tr("The session daemon is not available", "会话守护进程不可用"));
+  const { session } = await daemon.importPersona(input);
+  dismissedDaemonIds.delete(session.id);
+  upsertDaemonSession(session);
+  return session;
+}
+
 /** Renames a persona: the daemon owns the session title and the `PERSONA.md` heading together. */
 export async function renamePersonalAgent(sessionId: string, name: string): Promise<boolean> {
   const display = name.replace(/\s+/g, " ").trim();
@@ -3146,6 +3435,73 @@ function pushWorkspaces() {
   daemonClient?.setWorkspaces(recentWorkspaces());
 }
 
+/**
+ * Asks the daemon what is missing or stale right now. A read-only probe, run
+ * once after connecting, when the window returns to the foreground, and after
+ * a cleanup — never on a timer.
+ */
+export async function refreshWorkspaceHealth(): Promise<void> {
+  const daemon = daemonClient;
+  if (!daemon) return;
+  try {
+    const health = await daemon.workspaceHealth(recentWorkspaces());
+    missingWorkspacesSignal.set(new Set(health.missingWorkspaces));
+    staleSessionCountSignal.set(health.staleSessionCount);
+  } catch {
+    // A daemon that predates the probe has no health to report; the sidebar
+    // simply keeps its curated list as it is.
+  }
+}
+
+// Returning to the window is a cheap moment to re-read the folder facts; no
+// timer ever polls them while it is idle in the background.
+effect(() => {
+  if (!appForeground()) return;
+  untracked(() => void refreshWorkspaceHealth());
+});
+
+/** Explicitly adds a folder to 工作区 — the one path an unlisted session's folder may take there. */
+export function addWorkspace(cwd: string) {
+  const path = projectListPath(cwd);
+  if (!path || isEphemeralWorkspacePath(path)) return;
+  ensureWorkspaceListed(path);
+  setGroupCollapsed("workspaces", false);
+  void refreshSessions(path);
+}
+
+/**
+ * One click: drop missing folders the person no longer has, forget their
+ * stale lists, and let the daemon prune its own settled temp/missing records
+ * (never a live run, never a Super Agent, never a transcript on disk).
+ */
+export async function cleanStaleWorkspacesAndSessions(): Promise<void> {
+  const missing = [...missingWorkspacesDerived()];
+  for (const path of missing) forgetWorkspace(path);
+  if (missing.length) {
+    sessionsByWorkspace.update((all) => {
+      const next = { ...all };
+      for (const path of missing) delete next[path];
+      return next;
+    });
+  }
+  let removed = 0;
+  const daemon = daemonClient;
+  if (daemon) {
+    try {
+      removed = (await daemon.pruneStale({})).removedSessions;
+    } catch {
+      removed = 0;
+    }
+  }
+  pushWorkspaces();
+  await refreshWorkspaceHealth();
+  if (missing.length || removed) {
+    toast("success", tf("Cleaned up {folders} missing folders and {runs} stale runs", "已清理 {folders} 个不存在的文件夹和 {runs} 条临时记录", {"folders": String(missing.length), "runs": String(removed)}));
+  } else {
+    toast("info", tr("Nothing to clean up.", "没有需要清理的内容。"));
+  }
+}
+
 /** Pushes the agent roster and the session-tree rules the daemon enforces. */
 export function pushDaemonConfig() {
   daemonClient?.configure({
@@ -3166,7 +3522,7 @@ export function pushDaemonConfig() {
 /** Asks the daemon to warm a standby for `(cwd, agentId)` now that the active launch settled. */
 function requestPrewarm(cwd: string, agentId: string) {
   if (!cwd || !daemonClient) return;
-  const spec = agents().find((a) => a.id === agentId);
+  const spec = availableAgentsById().get(agentId);
   const effectiveId = spec ? spec.id : "pi";
   const driver = spec?.driver ?? (effectiveId === "pi" ? "pi" : "acp");
   const customCfg = storedCustomAgents().find((c) => c.id === effectiveId);
@@ -3241,6 +3597,7 @@ function teardownStore() {
   clearPendingAttach();
   burstCoalescer.clear();
   activeBurstKeys.clear();
+  noteBurstChange();
   burstMemories.clear();
   queuedSends.clear();
   prevWorkspaceSessions = {};
@@ -3267,6 +3624,7 @@ function teardownStore() {
   hydratingDepth = 0;
   reconcileTick.set(0);
   active?.close(0);
+  clearCompactHydration();
   daemonClient?.close();
   daemonClient = undefined;
   daemonStarting = undefined;
@@ -3289,10 +3647,10 @@ export async function boot() {
   unlistenDaemonPrefs = onDaemonPrefsChange(() => pushDaemonConfig());
   unlistenWorkspaces = onWorkspacesChange(pushWorkspaces);
 
-  await loadPrefs();
-  markBoot("boot:prefs");
-  await loadPipInteractions();
-  markBoot("boot:pipInteractions");
+  await Promise.all([
+    loadPrefs().then(() => markBoot("boot:prefs")),
+    loadPipInteractions().then(() => markBoot("boot:pipInteractions")),
+  ]);
   batch(() => {
     currentAgentId.set(preferredAgentId());
     currentRuntimeMode.set(preferredRuntimeMode());
@@ -3300,7 +3658,9 @@ export async function boot() {
     usageLoaded.set(false);
   });
   void refreshAgents();
-  await start(lastProject(), undefined, preferredAgentId());
+  // A first run with no projects yet makes the fallback folder (home) the seed
+  // workspace; every later boot only reopens what the person listed.
+  await start(lastProject(), undefined, preferredAgentId(), undefined, undefined, false, recentWorkspaces().length === 0);
   // Editor discovery is useful for file cards, not for first paint: let the
   // conversation land, then probe during boot idle.
   setTimeout(() => void warmEditors(), 3000);
@@ -3350,9 +3710,10 @@ function start(
   preserveRows?: { previousRows: Row[]; handoffTitle: string; handoffDetail: string },
   daemonId?: string,
   freshDaemonRecord = false,
+  registerWorkspace = false,
 ) {
   return headFor({ cwd, file: reopen, daemonId, agentId: targetAgentId, keepTitle: Boolean(preserveRows) }, () =>
-    launch(cwd, reopen, targetAgentId, preserveRows, daemonId, freshDaemonRecord),
+    launch(cwd, reopen, targetAgentId, preserveRows, daemonId, freshDaemonRecord, registerWorkspace),
   );
 }
 
@@ -3363,6 +3724,7 @@ async function launch(
   preserveRows?: { previousRows: Row[]; handoffTitle: string; handoffDetail: string },
   daemonId?: string,
   freshDaemonRecord = false,
+  registerWorkspace = false,
 ) {
   markBoot("launch:start");
   const mine = ++generation;
@@ -3370,7 +3732,7 @@ async function launch(
   if (flushFrame !== undefined) cancelAnimationFrame(flushFrame);
   flushFrame = undefined;
 
-  const spec = agents().find((a) => a.id === targetAgentId);
+  const spec = availableAgentsById().get(targetAgentId);
   const effectiveAgentId = spec ? spec.id : "pi";
 
   const keepAheadRun = Boolean(ahead && running());
@@ -3446,7 +3808,7 @@ async function launch(
           if (mine !== generation) return;
         }
       }
-      rememberProject(projectCwdOf(cwd, currentDaemonSession()));
+      adoptProject(projectCwdOf(cwd, currentDaemonSession()), registerWorkspace);
       const retry = autoRetryChoice();
       if (retry !== undefined) request("set_auto_retry", { enabled: retry }).catch(() => undefined);
       // The daemon already put the process on `reopen`'s session file before answering the attach.
@@ -3523,7 +3885,7 @@ async function launch(
     ]);
     markBoot("launch:afterFreshRpc");
     if (mine !== generation) return;
-    rememberProject(projectCwdOf(cwd, currentDaemonSession()));
+    adoptProject(projectCwdOf(cwd, currentDaemonSession()), registerWorkspace);
     const retry = autoRetryChoice();
     if (retry !== undefined) request("set_auto_retry", { enabled: retry }).catch(() => undefined);
     markBoot("launch:beforeFinishFresh");
@@ -3991,7 +4353,7 @@ export function restartPi() {
 }
 
 /** Moves the app to another folder (or an isolated Git worktree), optionally opening `sessionPath` right away. */
-export async function openWorkspace(path: string, sessionPath?: string, sessionAgentId?: string) {
+export async function openWorkspace(path: string, sessionPath?: string, sessionAgentId?: string, registerWorkspace = false) {
   const held = daemonSessionByFile(sessionPath);
   const projectCwd = projectCwdOf(path, held);
   if (!sessionPath && isWorkspaceCollapsed(projectCwd)) {
@@ -3999,7 +4361,7 @@ export async function openWorkspace(path: string, sessionPath?: string, sessionA
   }
   markSessionRead(sessionPath);
   if (path === workspace() && phase().name === "ready" && !isSwitching()) {
-    rememberProject(projectCwd);
+    adoptProject(projectCwd, registerWorkspace);
     if (sessionPath) {
       await openSession(sessionPath, undefined, sessionAgentId);
     } else {
@@ -4011,8 +4373,9 @@ export async function openWorkspace(path: string, sessionPath?: string, sessionA
   pendingHandoff.set(undefined);
   setViewChat();
   const resolvedAgentId = sessionAgentId ?? held?.agentId ?? findKnownSessionSummary(sessionPath)?.agentId ?? currentAgentId();
+  if (registerWorkspace) adoptProject(projectCwd, true);
   if (mustDetachOnSwitch()) return switchInto(path, sessionPath, resolvedAgentId, held?.id);
-  await start(path, sessionPath, resolvedAgentId, undefined, held?.id);
+  await start(path, sessionPath, resolvedAgentId, undefined, held?.id, false, registerWorkspace);
 }
 
 /** Starts a fresh session in `cwd`, switching to that project first when needed. */
@@ -4089,7 +4452,7 @@ export async function chooseWorkspace() {
   const path = await pickOrToast(backend().pickFolder(tr("Choose a folder to work in", "选择工作文件夹")));
   if (path) {
     setWorkspaceCollapsed(path, false);
-    await openWorkspace(path);
+    await openWorkspace(path, undefined, undefined, true);
   }
 }
 
@@ -4434,7 +4797,16 @@ export async function refreshAllWorkspaceSessions(extraCwds: string[] = []) {
   const archivedCwds = Object.values(archivedSessions())
     .map((m) => m.cwd)
     .filter((c): c is string => !!c);
-  const cwds = [...new Set([workspace(), activeProjectPath(), ...recentWorkspaces(), chatFolder(), ...archivedCwds, ...extraCwds].filter(Boolean))];
+  const missing = missingWorkspacesSignal();
+  // A vanished or scratch folder has no list worth scanning: its dead session
+  // transcript folders must never re-enter `sessionsByWorkspace`.
+  const cwds = [
+    ...new Set(
+      [workspace(), activeProjectPath(), ...recentWorkspaces(), chatFolder(), ...archivedCwds, ...extraCwds].filter(
+        (cwd): cwd is string => Boolean(cwd) && !missing.has(cwd) && !isEphemeralWorkspacePath(cwd),
+      ),
+    ),
+  ];
   if (!cwds.length) return;
   try {
     const b = backend();
@@ -5442,6 +5814,7 @@ export async function send(mode: "steer" | "followUp" = "steer") {
           if (stagedId) {
             burstCoalescer.add(sessionKey, { held: transcript, rowId: stagedId, burstKey, text: outgoing, images, mode });
             noteBurstTyping();
+            noteBurstChange();
             return;
           }
         }
@@ -5506,6 +5879,7 @@ export async function send(mode: "steer" | "followUp" = "steer") {
       if (preStagedId) {
         burstCoalescer.add(sessionKey, { held: transcript, rowId: preStagedId, burstKey, text: outgoing, images, mode });
         noteBurstTyping();
+        noteBurstChange();
       }
       return;
     }
@@ -5643,8 +6017,11 @@ async function dispatchPrompt(
       runStartedAt.set(Date.now());
       activity.set({ kind: "thinking" });
     }
-    if (stagedId) sendAnchor.set({ rowId: stagedId, queued });
-    else scrollToEnd.set(0);
+    // A flushed burst's bubble was anchored the moment Enter staged it; cueing it
+    // again only re-issues the end glide under a bubble that has already landed.
+    const anchoredAtSend = Boolean(preStaged?.burstKey) && stagedId === preStaged?.id;
+    if (!stagedId) scrollToEnd.set(0);
+    else if (!anchoredAtSend) sendAnchor.set({ rowId: stagedId, queued });
   });
   try {
     const { disposition } = await activeClient.request("prompt", {
@@ -5857,6 +6234,7 @@ export async function stop() {
   const cancelledBurst = burstCoalescer.cancel(sessionKey);
   activeBurstKeys.delete(sessionKey);
   if (cancelledBurst.length) {
+    noteBurstChange();
     const held = cancelledBurst[0].held;
     for (const item of cancelledBurst) held.dropStagedUser(item.rowId);
     const waiting = joinBurstTexts(cancelledBurst.map((item) => item.text));
@@ -5968,7 +6346,7 @@ export function openDaemonSession(sessionId: string) {
   const session = daemonSessionOfId(sessionId);
   if (!session) return;
   if (session.persona) clearCollapsedPersonaBirth(session.personaId ?? "default");
-  const wasUnread = Boolean(session.unread || (session.file && unreadSessions().includes(session.file)));
+  const wasUnread = Boolean(session.unread || (session.file && unreadSessionsSet().has(session.file)));
   clearDaemonUnreadLocal(session.id);
   daemonClient?.markRead(session.id);
   if (
@@ -6073,13 +6451,7 @@ async function takeQueuedNow(id: string, edit: boolean) {
 
 export function findKnownSessionSummary(path: string | undefined): SessionSummary | undefined {
   if (!path) return undefined;
-  const direct = sessions().find((s) => s.path === path);
-  if (direct) return direct;
-  for (const list of Object.values(sessionsByWorkspace())) {
-    const hit = list.find((s) => s.path === path);
-    if (hit) return hit;
-  }
-  return undefined;
+  return summaryByPath().get(path);
 }
 
 function hasConversationContent(): boolean {
@@ -6359,14 +6731,6 @@ export function newSession() {
   return changeSession(tr("Could not start a session", "无法新建会话"), requestNewSession, {});
 }
 
-/** Starts a clean conversation inside the same personal agent, keeping its identity, folder, engine and picker preferences. */
-export function newPersonaConversation() {
-  if (!isPersonaSession()) return newSession();
-  if (phase().name !== "ready" || isSwitching()) return focusComposer();
-  if (!rows().length && !(state()?.messageCount)) return focusComposer();
-  return changeSession(tr("Could not start a conversation", "无法新建对话"), requestNewSession, {});
-}
-
 async function openSessionFile(path: string, ownerAgentId?: string) {
   const held = daemonSessionByFile(path);
   const targetCwd = held?.cwd ?? activeProjectPath() ?? workspace();
@@ -6609,7 +6973,13 @@ export function unarchiveSession(path: string) {
   if (!path || !isSessionArchived(path)) return;
   const targetCwd = archivedSessions()[path]?.cwd;
   setSessionArchived(path, false);
-  if (targetCwd && targetCwd !== workspace() && !recentWorkspaces().includes(targetCwd)) {
+  if (
+    targetCwd &&
+    targetCwd !== workspace() &&
+    !recentWorkspaces().includes(targetCwd) &&
+    !isEphemeralWorkspacePath(targetCwd) &&
+    !missingWorkspacesSignal().has(targetCwd)
+  ) {
     ensureWorkspaceListed(targetCwd);
     setWorkspaceCollapsed(targetCwd, false);
   }
@@ -6848,38 +7218,45 @@ export function showChat() {
 /** Opens the document tab's editor on `docId` (the document's file path); the chat session stays attached. */
 export function showDoc(docId: string) {
   const cur = view();
-  if (cur.name !== "doc" || cur.docId !== docId) view.set({ name: "doc", docId });
+  batch(() => {
+    surfaceBeforeSettings.set(null);
+    if (cur.name !== "doc" || cur.docId !== docId) view.set({ name: "doc", docId });
+  });
 }
-
-/** The surface Settings was opened over: the back-out (Escape, ⌘,, the corner gear) returns to it — chat or a document. */
-let surfaceBeforeSettings: View | null = null;
 
 export function showSettings(section: SettingsSection = "general") {
   const cur = view();
-  if (cur.name !== "settings") surfaceBeforeSettings = cur;
-  if (cur.name !== "settings" || cur.section !== section || cur.agent !== undefined) {
-    view.set({ name: "settings", section });
-  }
+  batch(() => {
+    if (cur.name !== "settings") surfaceBeforeSettings.set(cur);
+    if (cur.name !== "settings" || cur.section !== section || cur.agent !== undefined) {
+      view.set({ name: "settings", section });
+    }
+  });
   if (section === "usage") void refreshUsageStats();
 }
 
 /** Opens Settings on one agent's configuration (the active agent's by default): every agent is set up under Agents. */
 export function showAgentSettings(agentId: string = currentAgentId()) {
   const cur = view();
-  if (cur.name !== "settings") surfaceBeforeSettings = cur;
-  if (cur.name !== "settings" || cur.section !== "agents" || cur.agent !== agentId) {
-    view.set({ name: "settings", section: "agents", agent: agentId });
-  }
+  batch(() => {
+    if (cur.name !== "settings") surfaceBeforeSettings.set(cur);
+    if (cur.name !== "settings" || cur.section !== "agents" || cur.agent !== agentId) {
+      view.set({ name: "settings", section: "agents", agent: agentId });
+    }
+  });
 }
 
 /** Leaves Settings for the surface it covered, defaulting to the chat when it came from nowhere else. */
 export function leaveSettings() {
   // Escape and the layer's own close can both answer one key press: the second finds Settings already gone.
   if (view().name !== "settings") return;
-  const back = surfaceBeforeSettings;
-  surfaceBeforeSettings = null;
-  if (back?.name === "doc") view.set(back);
-  else showChat();
+  const back = untracked(surfaceBeforeSettings);
+  if (back?.name === "doc") {
+    batch(() => {
+      surfaceBeforeSettings.set(null);
+      view.set(back);
+    });
+  } else showChat();
 }
 
 export function setPaletteOpen(open: boolean) {

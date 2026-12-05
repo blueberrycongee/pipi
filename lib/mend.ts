@@ -87,73 +87,90 @@ function gluedToWord(prev: string | undefined, inPath: boolean): boolean {
   return asciiWord || (inPath && !isSpace(prev));
 }
 
-interface FenceScan {
+/** Top-level fenced code block state of a buffer, advanced line by line so a growing stream scans each line once. */
+export interface FenceScan {
   openFence: { fenceChar: "`" | "~"; fenceLen: number } | null;
   /** Offset right after the last closed fenced code block (0 if none), so inline tail splitting never slices inside a fence. */
   afterLastClosedFence: number;
+  /** Start of the first line not folded in yet: always the start of the unfinished last line. */
+  pos: number;
 }
 
-/** Scans top-level fenced code blocks (` ``` ` or ` ~~~ `) in one linear pass. */
-function scanFences(text: string): FenceScan {
-  let open: { fenceChar: "`" | "~"; fenceLen: number } | null = null;
-  let afterLastClosedFence = 0;
-  let pos = 0;
+export const freshFenceScan = (): FenceScan => ({ openFence: null, afterLastClosedFence: 0, pos: 0 });
+
+/** Folds the line `text[pos..]` (ending at `nl`, or at the end when -1) into `scan`. */
+function fenceLine(scan: FenceScan, text: string, pos: number, nl: number) {
   const len = text.length;
+  const lineEnd = nl === -1 ? len : nl;
+  const rawEnd = lineEnd > pos && text[lineEnd - 1] === "\r" ? lineEnd - 1 : lineEnd;
 
-  while (pos <= len) {
-    const nl = text.indexOf("\n", pos);
-    const lineEnd = nl === -1 ? len : nl;
-    const rawEnd = lineEnd > pos && text[lineEnd - 1] === "\r" ? lineEnd - 1 : lineEnd;
+  let indent = pos;
+  while (indent < rawEnd && indent - pos < 3 && text[indent] === " ") indent++;
+  const first = text[indent];
+  const open = scan.openFence;
 
-    let indent = pos;
-    while (indent < rawEnd && indent - pos < 3 && text[indent] === " ") indent++;
-    const first = text[indent];
-
-    if (!open) {
-      if (first === "`" || first === "~") {
-        let fEnd = indent + 1;
-        while (fEnd < rawEnd && text[fEnd] === first) fEnd++;
-        const fenceLen = fEnd - indent;
-        if (fenceLen >= 3) {
-          // CommonMark: backtick fences cannot contain backticks in their info string
-          let valid = true;
-          if (first === "`") {
-            for (let q = fEnd; q < rawEnd; q++) {
-              if (text[q] === "`") {
-                valid = false;
-                break;
-              }
-            }
-          }
-          if (valid) {
-            open = { fenceChar: first, fenceLen };
-          }
-        }
-      }
-    } else if (first === open.fenceChar) {
+  if (!open) {
+    if (first === "`" || first === "~") {
       let fEnd = indent + 1;
       while (fEnd < rawEnd && text[fEnd] === first) fEnd++;
       const fenceLen = fEnd - indent;
-      if (fenceLen >= open.fenceLen) {
-        let trailingOnlySpace = true;
-        for (let q = fEnd; q < rawEnd; q++) {
-          if (text[q] !== " " && text[q] !== "\t") {
-            trailingOnlySpace = false;
-            break;
+      if (fenceLen >= 3) {
+        // CommonMark: backtick fences cannot contain backticks in their info string
+        let valid = true;
+        if (first === "`") {
+          for (let q = fEnd; q < rawEnd; q++) {
+            if (text[q] === "`") {
+              valid = false;
+              break;
+            }
           }
         }
-        if (trailingOnlySpace) {
-          open = null;
-          afterLastClosedFence = nl === -1 ? len : nl + 1;
+        if (valid) {
+          scan.openFence = { fenceChar: first, fenceLen };
         }
       }
     }
+  } else if (first === open.fenceChar) {
+    let fEnd = indent + 1;
+    while (fEnd < rawEnd && text[fEnd] === first) fEnd++;
+    const fenceLen = fEnd - indent;
+    if (fenceLen >= open.fenceLen) {
+      let trailingOnlySpace = true;
+      for (let q = fEnd; q < rawEnd; q++) {
+        if (text[q] !== " " && text[q] !== "\t") {
+          trailingOnlySpace = false;
+          break;
+        }
+      }
+      if (trailingOnlySpace) {
+        scan.openFence = null;
+        scan.afterLastClosedFence = nl === -1 ? len : nl + 1;
+      }
+    }
+  }
+}
 
-    if (nl === -1) break;
+/**
+ * Folds every finished line of `text` past `scan.pos` into `scan` (in place).
+ * `text` must extend the text `scan` was advanced over before.
+ */
+export function advanceFenceScan(scan: FenceScan, text: string): FenceScan {
+  let pos = scan.pos;
+  for (let nl = text.indexOf("\n", pos); nl !== -1; nl = text.indexOf("\n", pos)) {
+    fenceLine(scan, text, pos, nl);
     pos = nl + 1;
   }
+  scan.pos = pos;
+  return scan;
+}
 
-  return { openFence: open, afterLastClosedFence };
+/** Scans top-level fenced code blocks (` ``` ` or ` ~~~ `) in one linear pass, continuing `carried` when given. */
+function scanFences(text: string, carried?: FenceScan): FenceScan {
+  const scan = advanceFenceScan(carried ?? freshFenceScan(), text);
+  // The unfinished last line counts for this text but may still change: fold it into a copy.
+  const final = { ...scan };
+  fenceLine(final, text, scan.pos, -1);
+  return final;
 }
 
 /** Last line is only 1–2 `-` or `=` (no trailing whitespace) under a non-empty line — the incomplete-setext ambiguity. */
@@ -202,20 +219,27 @@ export function closeHangingInline(tail: string): string {
   }
 
   // Whether TeX syntax follows each index (so `Escape \[ in regex` isn't misread as streaming display math).
-  const texAfter = new Array<boolean>(len + 1).fill(false);
-  for (let k = len - 1; k >= 0; k--) {
-    const c = tail[k];
-    texAfter[k] = texAfter[k + 1] || c === "\\" || c === "^" || c === "_" || c === "{" || c === "}" || c === "=";
+  // Only a backslash reads it.
+  const hasBackslash = tail.includes("\\");
+  const texAfter = hasBackslash ? new Array<boolean>(len + 1).fill(false) : [];
+  if (hasBackslash) {
+    for (let k = len - 1; k >= 0; k--) {
+      const c = tail[k];
+      texAfter[k] = texAfter[k + 1] || c === "\\" || c === "^" || c === "_" || c === "{" || c === "}" || c === "=";
+    }
   }
 
   // Track whether the current whitespace-delimited token contains `/` (paths/URLs).
-  const wordHasSlash = new Array<boolean>(len).fill(false);
-  let seenSlash = false;
-  for (let k = 0; k < len; k++) {
-    const ch = tail[k];
-    if (isSpace(ch)) seenSlash = false;
-    else if (ch === "/") seenSlash = true;
-    wordHasSlash[k] = seenSlash;
+  // Only a backslash or an underscore reads it, and it is all false without a slash.
+  const wordHasSlash = tail.includes("/") && (hasBackslash || tail.includes("_")) ? new Array<boolean>(len).fill(false) : [];
+  if (wordHasSlash.length) {
+    let seenSlash = false;
+    for (let k = 0; k < len; k++) {
+      const ch = tail[k];
+      if (isSpace(ch)) seenSlash = false;
+      else if (ch === "/") seenSlash = true;
+      wordHasSlash[k] = seenSlash;
+    }
   }
 
   let i = 0;
@@ -230,7 +254,7 @@ export function closeHangingInline(tail: string): string {
       } else if (
         !math &&
         (next === "(" || next === "[") &&
-        !(i > 0 && gluedToWord(tail[i - 1], wordHasSlash[i - 1])) &&
+        !(i > 0 && gluedToWord(tail[i - 1], wordHasSlash[i - 1] === true)) &&
         (next === "(" || lastLatexBracket > i || texAfter[Math.min(i + 2, len)])
       ) {
         if (next === "[") {
@@ -337,7 +361,7 @@ export function closeHangingInline(tail: string): string {
       // Intraword `_` never delimits (CommonMark); intraword single `*` (`2*3`) is treated conservatively as literal too.
       const intraword =
         (isAlphaNum(prev) && isAlphaNum(next) && (c === "_" || (c === "*" && run === 1))) ||
-        (c === "_" && wordHasSlash[i]);
+        (c === "_" && wordHasSlash[i] === true);
 
       if (intraword) {
         lastContent = end - 1;
@@ -491,7 +515,8 @@ export function closeHangingInline(tail: string): string {
  * Whitespace is moved outside the delimiters instead of dropped.
  */
 export function mendSettledStrongEmphasis(source: string): string {
-  if (!source.includes("**")) return source;
+  // Only edge whitespace inside a `**` pair is repaired: without a `** ` or ` **` there is nothing to move.
+  if (!/\*\*[ \t]|[ \t]\*\*/.test(source)) return source;
 
   const lines = source.split(/(?<=\n)/);
   let fence: { ch: "`" | "~"; len: number } | null = null;
@@ -548,11 +573,12 @@ export function mendSettledStrongEmphasis(source: string): string {
 /**
  * Mends a live-streaming markdown buffer for zero-jitter display parsing.
  * Scans fences cleanly and mends only the trailing non-fence block (`O(tail)` inline scan).
+ * `fences`, carried across the frames of one growing `source`, makes the fence scan `O(delta)`.
  */
-export function mendStreamingMarkdown(source: string): MendedMarkdown {
+export function mendStreamingMarkdown(source: string, fences?: FenceScan): MendedMarkdown {
   if (!source) return { source, hasOpenFence: false };
 
-  const { openFence, afterLastClosedFence } = scanFences(source);
+  const { openFence, afterLastClosedFence } = scanFences(source, fences);
   if (openFence) {
     const closer = openFence.fenceChar.repeat(openFence.fenceLen);
     const needsNewline = !source.endsWith("\n");

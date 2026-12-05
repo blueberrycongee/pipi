@@ -25,6 +25,15 @@ import {
   updatePreferredRuntimeMode,
 } from "../store/app";
 import { backend } from "../store/backend";
+import {
+  botsScanned,
+  botsScanning,
+  coatsForBots,
+  defaultSelectionFor,
+  importDiscoveredBots,
+  unimportedBots,
+  warmDiscoveredBots,
+} from "../store/bot-import";
 import { completeOnboarding, isOnboardingOpen, skipOnboarding } from "../store/onboarding";
 import {
   appearance,
@@ -52,11 +61,12 @@ import {
   onboardingPersonaValue,
   resetOnboardingPersonaValue,
 } from "./OnboardingPersonaStep";
+import { BotImportList } from "./BotImportList";
 import type { PersonaFormValue } from "./PersonaForm";
 import { WallpaperUnderlay } from "./Wallpaper";
 import themeJson from "../theme.json";
 
-const STEP_COUNT = 4;
+const BASE_STEP_COUNT = 4;
 const GREETINGS = SUPPORTED_LANGUAGES.map((item) => item.greeting);
 const RUNTIME_MODES: RuntimeMode[] = ["approval-required", "auto-accept-edits", "full-access"];
 
@@ -161,6 +171,15 @@ export function Onboarding() {
   const pinnedGreeting = signal<string | undefined>(undefined);
   const greetingOpacity = createAnimatedValue(1);
   const welcomeMood = signal<Mood>("sleep");
+  /**
+   * Whether this run of the guide has an import step. It is *latched* when the
+   * person reaches the persona step and never moves afterwards: a slow disk that
+   * answers late must not turn the button under their finger from "Start using
+   * pipi" into "Continue", nor add a fifth dot mid-screen.
+   */
+  const importStepLock = signal<boolean | undefined>(undefined);
+  const importSelection = signal<string[]>([]);
+  const importSeeded = signal(false);
 
   const initiallyOpen = untracked(isOnboardingOpen);
   const mounted = signal(initiallyOpen);
@@ -185,6 +204,9 @@ export function Onboarding() {
         stepCoatPick.set(undefined);
         stepEnginePick.set(undefined);
         resetOnboardingPersonaValue();
+        importStepLock.set(undefined);
+        importSelection.set([]);
+        importSeeded.set(false);
         agentChoiceTouched.set(false);
         greetingIndex.set(0);
         pinnedGreeting.set(undefined);
@@ -270,6 +292,43 @@ export function Onboarding() {
     cleanup(() => clearTimeout(timer));
   });
 
+  // The bots on this Mac are read while the person reads Step 0: warm, once,
+  // read-only, and silent on failure — a scan never blocks a screen.
+  effect(() => {
+    if (!isOnboardingOpen()) return;
+    void warmDiscoveredBots();
+  });
+
+  /** Whether the guide ran with the extra step, frozen on the way into the persona step. */
+  const hasImportStep = () => {
+    const locked = importStepLock();
+    return locked === undefined ? unimportedBots().length > 0 : locked;
+  };
+  const stepCount = () => (hasImportStep() ? BASE_STEP_COUNT + 1 : BASE_STEP_COUNT);
+  const onImportStep = () => hasImportStep() && step() === stepCount() - 1;
+  /** What the person actually ticked, always narrowed to the bots still importable. */
+  const selectedImportBots = () => {
+    const chosen = new Set(importSelection());
+    return unimportedBots().filter((bot) => chosen.has(bot.key));
+  };
+
+  // Latch the step count the moment Step 3 opens ("Recognise your Super Agent").
+  effect(() => {
+    if (!isOnboardingOpen() || step() < BASE_STEP_COUNT - 1) return;
+    if (importStepLock() !== undefined) return;
+    untracked(() => importStepLock.set(unimportedBots().length > 0));
+  });
+
+  // The import step arrives with everything ticked (three of them when more
+  // than five were found), once per run of the guide.
+  effect(() => {
+    if (!isOnboardingOpen() || !onImportStep() || importSeeded()) return;
+    untracked(() => {
+      importSelection.set(defaultSelectionFor(unimportedBots()));
+      importSeeded.set(true);
+    });
+  });
+
   // Fresh installs inherit the first genuinely installed harness when Pi is absent.
   // Replays and explicit clicks are the user's own choice and are never rewritten.
   effect(() => {
@@ -282,25 +341,29 @@ export function Onboarding() {
     if (first) untracked(() => setPreferredAgentId(first.id));
   });
 
-  const finish = (setupPersonalAgent: boolean) => {
+  const finish = (setupPersonalAgent: boolean, importBots = false) => {
     if (finishing()) return;
     finishing.set(true);
     const folder = workspaceFolder();
     const picked = personaPick() ?? onboardingPersonaValue();
+    const chosen = importBots ? selectedImportBots() : [];
     completeOnboarding();
     if (setupPersonalAgent) {
       // The daemon may be absent or still connecting; the guide never waits on it.
       void finishOnboardingPersona(picked).catch(() => undefined);
     }
     if (folder) void openWorkspace(folder).catch(() => undefined);
+    // The bots land behind the window that just opened: one quiet write each,
+    // and a single failure is a toast, never a rollback of the others.
+    if (chosen.length) void importDiscoveredBots(chosen).catch(() => undefined);
   };
 
   const advance = () => {
     if (finishing()) return;
-    if (step() < STEP_COUNT - 1) {
+    if (step() < stepCount() - 1) {
       inputFocused.set(false);
       step.update((n) => n + 1);
-    } else finish(true);
+    } else finish(true, onImportStep());
   };
 
   const back = () => {
@@ -377,8 +440,11 @@ export function Onboarding() {
           style={{ height: TITLE_BAR_HEIGHT }}
         >
           <View class="flex-row items-center gap-1.5">
-            {Array.from({ length: STEP_COUNT }, (_, index) => (
-              <View class={`h-1.5 rounded-full ${index === step() ? "w-4 bg-primary" : "w-1.5 bg-foreground/15"}`} />
+            {Array.from({ length: stepCount() }, (_, index) => (
+              <View
+                testID={index === step() ? "onboarding-step-active" : "onboarding-step-dot"}
+                class={`h-1.5 rounded-full ${index === step() ? "w-4 bg-primary" : "w-1.5 bg-foreground/15"}`}
+              />
             ))}
           </View>
         </View>
@@ -718,38 +784,83 @@ export function Onboarding() {
     </StepFrame>
   );
 
+  const stepImport = () => (
+    <StepFrame>
+      <StepTitle
+        title={tr("Bring your bots along", "发现你电脑上的已有 Bot")}
+        lead={tr(
+          "They join as Super Agents of their own. Your Pip stays exactly as it is.",
+          "它们会作为新的 Super Agent 加入侧边栏，你的默认 Pip 保持不变。",
+        )}
+      />
+      <Card class="mt-7">
+        <View class="w-full p-3">
+          <BotImportList
+            bots={unimportedBots}
+            selected={importSelection}
+            onSelectionChange={(keys) => importSelection.set(keys)}
+            scanning={botsScanning}
+            scanned={botsScanned}
+            coats={() => coatsForBots(unimportedBots())}
+            testIDPrefix="onboarding-import"
+          />
+        </View>
+      </Card>
+    </StepFrame>
+  );
+
   const stepBody = () => {
     if (step() === 0) return stepWelcome();
     if (step() === 1) return stepLook();
     if (step() === 2) return stepAgents();
+    if (onImportStep()) return stepImport();
     return stepPersona();
   };
 
+  const mainActionLabel = () => {
+    if (onImportStep()) {
+      const count = selectedImportBots().length;
+      return count > 0
+        ? tf("Import {count} and start", "导入 {count} 个并开始使用", { count })
+        : tr("Start using pipi", "开始使用 pipi");
+    }
+    return step() === stepCount() - 1 ? tr("Start using pipi", "开始使用 pipi") : tr("Continue", "继续");
+  };
+
   const bottomBar = () => (
-    <View class="h-20 shrink-0 flex-row items-center justify-center gap-3 px-8">
-      <View class="size-9 shrink-0 items-center justify-center">
-        <If when={step() > 0}>
-          <BaseButton
-            testID="onboarding-back"
-            accessibilityLabel={tr("Back", "返回")}
-            onPress={back}
-            class={`size-9 items-center justify-center rounded-full border-[0.5px] border-hairline bg-card ${PRESS} ${FOCUS_RING} hover:bg-accent active:bg-accent`}
-          >
-            <Icon name="arrowLeft" size={15} tone="muted-foreground" />
-          </BaseButton>
-        </If>
+    <View class="h-20 shrink-0 items-center justify-center gap-0.5 px-8">
+      <View class="flex-row items-center justify-center gap-3">
+        <View class="size-9 shrink-0 items-center justify-center">
+          <If when={step() > 0}>
+            <BaseButton
+              testID="onboarding-back"
+              accessibilityLabel={tr("Back", "返回")}
+              onPress={back}
+              class={`size-9 items-center justify-center rounded-full border-[0.5px] border-hairline bg-card ${PRESS} ${FOCUS_RING} hover:bg-accent active:bg-accent`}
+            >
+              <Icon name="arrowLeft" size={15} tone="muted-foreground" />
+            </BaseButton>
+          </If>
+        </View>
+        <BaseButton
+          testID="onboarding-continue"
+          onPress={advance}
+          class={`${uiHeight(36)} flex-row items-center justify-center gap-2 rounded-full bg-primary px-5 ${PRESS} ${FOCUS_RING} hover:bg-primary/90 active:bg-primary/80`}
+        >
+          <Text class={`${uiType("base")} font-medium text-primary-foreground`}>{mainActionLabel()}</Text>
+          <Icon name="arrowRight" size={14} tone="brand-foreground" />
+        </BaseButton>
+        <View class="size-9 shrink-0" />
       </View>
-      <BaseButton
-        testID="onboarding-continue"
-        onPress={advance}
-        class={`${uiHeight(36)} flex-row items-center justify-center gap-2 rounded-full bg-primary px-5 ${PRESS} ${FOCUS_RING} hover:bg-primary/90 active:bg-primary/80`}
-      >
-        <Text class={`${uiType("base")} font-medium text-primary-foreground`}>
-          {step() === STEP_COUNT - 1 ? tr("Start using pipi", "开始使用 pipi") : tr("Continue", "继续")}
-        </Text>
-        <Icon name="arrowRight" size={14} tone="brand-foreground" />
-      </BaseButton>
-      <View class="size-9 shrink-0" />
+      <If when={onImportStep()}>
+        <BaseButton
+          testID="onboarding-import-not-now"
+          onPress={() => finish(true)}
+          class={`rounded-full px-2 py-0.5 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
+        >
+          <Text class={`${uiType("2xs")} text-subtle`}>{tr("Not now, just start", "暂不导入，直接开始")}</Text>
+        </BaseButton>
+      </If>
     </View>
   );
 
@@ -764,8 +875,8 @@ export function Onboarding() {
         <View class="flex-1">
           {topBar()}
           <View class="min-h-0 flex-1">
-            <Scroll class="flex-1" contentClass={`min-h-full w-full items-center justify-center px-8 ${step() === STEP_COUNT - 1 ? "py-2" : "py-4"}`}>
-              <View class={`w-full items-center ${step() === STEP_COUNT - 1 ? "max-w-192 py-2" : "max-w-160 py-4"}`}>{stepBody()}</View>
+            <Scroll class="flex-1" contentClass={`min-h-full w-full items-center justify-center px-8 ${step() === 3 ? "py-2" : "py-4"}`}>
+              <View class={`w-full items-center ${step() === 3 ? "max-w-192 py-2" : "max-w-160 py-4"}`}>{stepBody()}</View>
             </Scroll>
           </View>
           {bottomBar()}

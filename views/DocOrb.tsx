@@ -335,6 +335,7 @@ const REFRESH_SWEEP_MS = 760;
  * zero layout shift, and skipped cleanly under reduced motion.
  */
 export function DocRefreshSweep(props: { doc: MarkdownDoc }) {
+  const layerActive = LayerActive();
   const active = signal(false);
   const paneH = signal(720);
   const veilOpacity = createAnimatedValue(0);
@@ -345,8 +346,21 @@ export function DocRefreshSweep(props: { doc: MarkdownDoc }) {
   let seq = 0;
 
   effect(() => {
+    const visible = layerActive();
     const updateSeq = props.doc.updateSeq();
     const reduced = reduceMotion();
+    if (!visible) {
+      lastSeq = updateSeq;
+      untracked(() => {
+        clearTimeout(doneTimer);
+        doneTimer = undefined;
+        void veilOpacity.stop();
+        void beamOpacity.stop();
+        void beamY.stop();
+        if (active()) active.set(false);
+      });
+      return;
+    }
     if (updateSeq <= lastSeq) return;
     lastSeq = updateSeq;
     untracked(() => {
@@ -426,7 +440,8 @@ export function DocRefreshSweep(props: { doc: MarkdownDoc }) {
  * actively working on this document. Fades smoothly in/out; honors reduceMotion.
  */
 export function DocActivityRibbon(props: { active: () => boolean }) {
-  const initially = untracked(props.active);
+  const layerActive = LayerActive();
+  const initially = untracked(() => props.active() && layerActive());
   const mounted = signal(initially);
   const containerOpacity = createAnimatedValue(initially ? 1 : 0);
   const sweepX = createAnimatedValue(-180);
@@ -457,7 +472,7 @@ export function DocActivityRibbon(props: { active: () => boolean }) {
   };
 
   effect(() => {
-    const on = props.active();
+    const on = props.active() && layerActive();
     const w = paneW();
     const reduced = reduceMotion() || !appForeground();
     untracked(() => {
@@ -532,12 +547,13 @@ export function DocActivityRibbon(props: { active: () => boolean }) {
  * disk or from an applied AI reply.
  */
 export function DocUpdatePill(props: { doc: MarkdownDoc }) {
+  const layerActive = LayerActive();
   const current = () => props.doc.lastUpdate();
   const shown = keepLast<DocUpdateEvent>(current);
-  const mounted = signal(Boolean(untracked(current)));
-  const opacity = createAnimatedValue(untracked(current) ? 1 : 0);
-  const translateY = createAnimatedValue(untracked(current) ? 0 : -8);
-  const scale = createAnimatedValue(untracked(current) ? 1 : 0.96);
+  const mounted = signal(Boolean(untracked(current) && untracked(layerActive)));
+  const opacity = createAnimatedValue(untracked(current) && untracked(layerActive) ? 1 : 0);
+  const translateY = createAnimatedValue(untracked(current) && untracked(layerActive) ? 0 : -8);
+  const scale = createAnimatedValue(untracked(current) && untracked(layerActive) ? 1 : 0.96);
 
   let exitTimer: ReturnType<typeof setTimeout> | undefined;
   let autoTimer: ReturnType<typeof setTimeout> | undefined;
@@ -547,7 +563,7 @@ export function DocUpdatePill(props: { doc: MarkdownDoc }) {
 
   const scheduleAutoDismiss = (ms: number) => {
     clearTimeout(autoTimer);
-    if (hovered) return;
+    if (hovered || !untracked(layerActive)) return;
     autoTimer = setTimeout(() => {
       autoTimer = undefined;
       props.doc.dismissUpdate();
@@ -555,12 +571,19 @@ export function DocUpdatePill(props: { doc: MarkdownDoc }) {
   };
 
   effect(() => {
+    const visible = layerActive();
     const ev = current();
     const reduced = reduceMotion();
     untracked(() => {
       const mine = ++seq;
       clearTimeout(exitTimer);
       clearTimeout(autoTimer);
+      if (!visible) {
+        void opacity.stop();
+        void translateY.stop();
+        void scale.stop();
+        return;
+      }
       if (ev) {
         const isFresh = ev.id !== lastSeenId;
         lastSeenId = ev.id;
@@ -915,45 +938,94 @@ interface InlineTurn {
   notices: Extract<Row, { kind: "notice" }>[];
 }
 
-/** Groups flat `Transcript` rows into clean user→assistant turns for the compact floating card. */
-function groupTurns(rows: readonly Row[], pending?: { text: string; excerpt: boolean }): InlineTurn[] {
+interface GroupedTurnsCache {
+  rows: readonly Row[];
+  pending?: { text: string; excerpt: boolean };
+  turns: InlineTurn[];
+  spans: Array<{ start: number; end: number }>;
+}
+
+function sameRowSlice(a: readonly Row[], b: readonly Row[], start: number, end: number): boolean {
+  if (end > a.length || end > b.length) return false;
+  for (let i = start; i < end; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+/** Groups flat `Transcript` rows into clean user→assistant turns, structurally reusing settled turns. */
+function groupTurns(
+  rows: readonly Row[],
+  pending?: { text: string; excerpt: boolean },
+  prev?: GroupedTurnsCache,
+): GroupedTurnsCache {
+  const spans: Array<{ start: number; end: number }> = [];
+  let start = -1;
+  for (let i = 0; i < rows.length; i++) {
+    if (rows[i].kind === "user") {
+      if (start >= 0) spans.push({ start, end: i });
+      start = i;
+    } else if (start < 0) {
+      start = i;
+    }
+  }
+  if (start >= 0) spans.push({ start, end: rows.length });
+
   const turns: InlineTurn[] = [];
-  let cur: InlineTurn | undefined;
-  for (const row of rows) {
-    if (row.kind === "user") {
-      const split = splitDocMessage(row.text);
-      const userText = split.said.trim() || split.docs[0]?.text.trim() || row.text.trim();
+  for (let t = 0; t < spans.length; t++) {
+    const span = spans[t];
+    const prevSpan = prev?.spans[t];
+    if (
+      prev &&
+      prevSpan &&
+      prevSpan.start === span.start &&
+      prevSpan.end === span.end &&
+      sameRowSlice(prev.rows, rows, span.start, span.end)
+    ) {
+      turns.push(prev.turns[t]);
+      continue;
+    }
+    const first = rows[span.start];
+    let cur: InlineTurn;
+    if (first.kind === "user") {
+      const split = splitDocMessage(first.text);
+      const userText = split.said.trim() || split.docs[0]?.text.trim() || first.text.trim();
       cur = {
-        id: row.id,
+        id: first.id,
         userText,
         userExcerpt: split.docs.some((d) => d.excerpt),
         thinking: [],
         tools: [],
         notices: [],
       };
-      turns.push(cur);
-      continue;
+    } else {
+      cur = { id: first.id, userText: "", userExcerpt: false, thinking: [], tools: [], notices: [] };
     }
-    if (!cur) {
-      cur = { id: row.id, userText: "", userExcerpt: false, thinking: [], tools: [], notices: [] };
-      turns.push(cur);
+    for (let i = first.kind === "user" ? span.start + 1 : span.start; i < span.end; i++) {
+      const row = rows[i];
+      if (row.kind === "thinking") cur.thinking.push(row);
+      else if (row.kind === "tool") cur.tools.push(row);
+      else if (row.kind === "text") cur.answer = row;
+      else if (row.kind === "notice") cur.notices.push(row);
     }
-    if (row.kind === "thinking") cur.thinking.push(row);
-    else if (row.kind === "tool") cur.tools.push(row);
-    else if (row.kind === "text") cur.answer = row;
-    else if (row.kind === "notice") cur.notices.push(row);
+    turns.push(cur);
   }
   if (pending) {
-    turns.push({
-      id: "pending-turn",
-      userText: pending.text,
-      userExcerpt: pending.excerpt,
-      thinking: [],
-      tools: [],
-      notices: [],
-    });
+    const prevPending = prev?.pending && prev.turns.length > prev.spans.length ? prev.turns[prev.turns.length - 1] : undefined;
+    if (prevPending && prev?.pending?.text === pending.text && prev.pending.excerpt === pending.excerpt) {
+      turns.push(prevPending);
+    } else {
+      turns.push({
+        id: "pending-turn",
+        userText: pending.text,
+        userExcerpt: pending.excerpt,
+        thinking: [],
+        tools: [],
+        notices: [],
+      });
+    }
   }
-  return turns;
+  return { rows, pending, turns, spans };
 }
 
 /**
@@ -972,6 +1044,7 @@ function DocReplyCard(props: {
   onBounds?: (box: Box | undefined) => void;
   onApplied: () => void;
 }) {
+  const layerActive = LayerActive();
   const mounted = signal(untracked(props.open));
   const opacity = createAnimatedValue(untracked(props.open) ? 1 : 0);
   const translateY = createAnimatedValue(untracked(props.open) ? 0 : 12);
@@ -982,9 +1055,9 @@ function DocReplyCard(props: {
   let exitTimer: ReturnType<typeof setTimeout> | undefined;
   let seq = 0;
 
-  // Live elapsed timer tick while running (stops immediately at rest).
+  // Live elapsed timer tick while running and visible (stops immediately when hidden, closed, or at rest).
   effect(() => {
-    if (!props.assistant.running() || !appForeground()) return;
+    if (!props.assistant.running() || !appForeground() || !layerActive() || !props.open()) return;
     clockNow.set(Date.now());
     const timer = setInterval(() => clockNow.set(Date.now()), 500);
     cleanup(() => clearInterval(timer));
@@ -1048,22 +1121,27 @@ function DocReplyCard(props: {
     void scale.stop();
   });
 
-  const turns = computed(() => groupTurns(props.assistant.rows(), props.assistant.pendingPrompt()));
+  let turnsCache: GroupedTurnsCache | undefined;
+  const turns = computed(() => {
+    if (!layerActive() || !mounted()) return turnsCache?.turns ?? [];
+    turnsCache = groupTurns(props.assistant.rows(), props.assistant.pendingPrompt(), turnsCache);
+    return turnsCache.turns;
+  });
 
   // Gently follow new messages/streaming output unless the reader scrolled up.
   effect(() => {
+    if (!props.open() || !layerActive()) return;
     const list = turns();
     const last = list.at(-1);
     const tailLen = last?.answer?.text.length ?? 0;
     const toolCount = last?.tools.length ?? 0;
-    const isOpen = props.open();
-    if (!isOpen || !untracked(followTail)) return;
+    if (!untracked(followTail)) return;
     void tailLen;
     void toolCount;
     const scroller = untracked(scrollRef);
     if (!scroller) return;
     queueMicrotask(() => {
-      if (untracked(followTail)) scroller.scrollToEnd({ animated: false });
+      if (untracked(followTail) && untracked(layerActive)) scroller.scrollToEnd({ animated: false });
     });
   });
 

@@ -4,6 +4,7 @@ import { AlertDialog, Button as BaseButton, Collapsible } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 import { SHEET_INSET, TITLE_BAR_HEIGHT, titleBarArea } from "../lib/layout";
 import { basename } from "../lib/format";
+import { isEphemeralWorkspacePath } from "../lib/workspace-path";
 import { tp, tr, tf } from "../lib/i18n";
 import { Pip } from "../mascot/Pip";
 import type { DaemonSession } from "../pi/daemon";
@@ -12,6 +13,7 @@ import { AgentLogo } from "../ui/AgentLogo";
 import {
   activeAgentId,
   activeProjectPath as openFolderPath,
+  addWorkspace,
   archivedSessionItems,
   archiveDaemonSession,
   archiveSession,
@@ -27,6 +29,7 @@ import {
   currentView,
   daemonRootEarnsRow,
   daemonSessionByFile,
+  daemonSessionNeedsAttention,
   daemonSessionOfId,
   daemonSessions,
   daemonSessionTitle,
@@ -66,6 +69,7 @@ import {
   wallpaper,
   workspaceSessions,
   markBoot,
+  missingWorkspaces,
 } from "../store/app";
 import { chooseDocsFolder, type NoteSummary, notes, revealDoc, revealDocsFolder } from "../store/docs";
 import { revealLabel } from "../store/editors";
@@ -81,10 +85,11 @@ import {
   openNewChatTab,
   openNewSessionTab,
   openSessionTab,
+  openTabs,
   pickDocTab,
   saveDocAs,
 } from "../store/tabs";
-import { openSplit, type SplitTarget } from "../store/split";
+import { openSplit, splitTarget, type SplitTarget } from "../store/split";
 import {
   docRankOverrides,
   isGroupCollapsed,
@@ -202,13 +207,19 @@ const chosenGroups = signal<Record<string, GroupId>>({});
 const draftGroup = signal<GroupId>("workspaces");
 let explicitDraftGroup: GroupId | undefined;
 
-/** The open project folders: the active one first, then the recents it also leads. */
+/**
+ * The open project folders — exactly what the person listed. Viewing a session
+ * is not adopting its folder: an unlisted or scratch `cwd` never fabricates a
+ * top-level row. Only a truly empty list (first run, before prefs are written)
+ * falls back to the folder already on screen.
+ */
 const projects = computed(
   () => {
-    const active = activeProjectPath();
     const list = recentWorkspaces();
-    if (!active || isChatFolder(active)) return list;
-    return list.includes(active) ? list : [active, ...list];
+    if (list.length) return list;
+    const active = activeProjectPath();
+    if (!active || isChatFolder(active) || isPersonaFolder(active) || isEphemeralWorkspacePath(active)) return list;
+    return [active];
   },
   { equals: sameItems },
 );
@@ -260,6 +271,37 @@ const openDaemon = computed(() => {
  * While a session change is under way, its destination decides instead.
  */
 const openDaemonId = computed(() => pendingSession()?.daemonId ?? currentDaemonId());
+
+/** Every daemon session currently open on screen or in a tab: its attention is the person's. */
+const openTabDaemonIds = computed<ReadonlySet<string>>(() => {
+  const ids = new Set<string>();
+  const current = openDaemonId();
+  if (current) ids.add(current);
+  // A session open in the split pane is as attended as one in a tab.
+  const splitChat = splitTarget();
+  if (splitChat?.kind === "chat" && splitChat.daemonId) ids.add(splitChat.daemonId);
+  for (const tab of openTabs()) {
+    if (tab.kind !== "chat" || !tab.ref) continue;
+    if (tab.ref.startsWith("daemon:")) {
+      ids.add(tab.ref.slice("daemon:".length));
+      continue;
+    }
+    const ds = daemonSessionByFile(tab.ref) ?? daemonSessionByFile(tab.file);
+    if (ds) ids.add(ds.id);
+  }
+  return ids;
+});
+
+/**
+ * Whether a Super Agent's unlisted/ephemeral child earns a row in 最近 right
+ * now. Live, waiting, unread, or open runs do; a settled scratch run recedes
+ * back to its parent. A real folder's failure still surfaces until acknowledged.
+ */
+function unlistedPersonaChildEarnsRecentRow(ds: DaemonSession, openIds: ReadonlySet<string>): boolean {
+  if (daemonSessionNeedsAttention(ds, openIds)) return true;
+  if (!isEphemeralWorkspacePath(ds.cwd) && (ds.status === "failed" || ds.status === "interrupted")) return true;
+  return false;
+}
 
 const isDraftSession = computed(() => {
   const ds = openDaemon();
@@ -580,7 +622,16 @@ const allRecents = computed<RecentItem[]>(
       if (ds.file && listed.has(ds.file)) continue;
       // Archived from its tree: it is in 已归档, and leads no row here.
       if (isSessionArchived(ds.file)) continue;
-      if (personaOwnerOfSession(ds) === undefined && !open.has(projectCwdOf(ds.cwd, ds))) continue;
+      const projectCwd = projectCwdOf(ds.cwd, ds);
+      const inOpenProject = open.has(projectCwd) && !isEphemeralWorkspacePath(projectCwd);
+      if (!inOpenProject) {
+        if (personaOwnerOfSession(ds) === undefined) continue;
+        // An idle unlisted parent still leads a row while anything beneath it —
+        // at any depth — is live, waiting, unread, or open: skipping on the
+        // top's own state alone would vanish a working depth-2+ grandchild.
+        const openIds = openTabDaemonIds();
+        if (!unlistedPersonaChildEarnsRecentRow(ds, openIds) && !indexedChildSessionsOfDaemon(ds.id).some((d) => unlistedPersonaChildEarnsRecentRow(d, openIds))) continue;
+      }
       const earns =
         daemonRootEarnsRow(ds) ||
         indexedChildSessionsOfDaemon(ds.id).some((d) => daemonRootEarnsRow(d) || (d.file !== undefined && listed.has(d.file)));
@@ -1075,6 +1126,26 @@ function docsGroupMenuItems(e: ContextMenuEvent) {
   );
 }
 
+/** 工作区's own menu: only the cleanup a missing folder needs, never standing chrome. */
+function workspacesGroupMenuItems(e: ContextMenuEvent) {
+  const missing = [...missingWorkspaces()];
+  if (!missing.length) return;
+  Menu.popup(
+    [
+      {
+        label: tr("Remove Missing Folders", "移除不存在的文件夹"),
+        onSelect: () => {
+          animateSidebarList();
+          // `closeWorkspace` (not a bare `forgetWorkspace`): live processes die
+          // and daemon records go with the listing, so nothing revives on reconnect.
+          for (const path of missing) void closeWorkspace(path);
+        },
+      },
+    ],
+    e.pagePosition,
+  );
+}
+
 function SidebarGroupRow(props: { group: GroupId }) {
   const group = () => props.group;
   const count = computed(() => {
@@ -1116,7 +1187,7 @@ function SidebarGroupRow(props: { group: GroupId }) {
       count={count()}
       action={action()}
       alwaysShowAction={group() === "docs" && notes().length === 0}
-      onContextMenu={group() === "docs" ? docsGroupMenuItems : undefined}
+      onContextMenu={group() === "docs" ? docsGroupMenuItems : group() === "workspaces" ? workspacesGroupMenuItems : undefined}
     />
   );
 }
@@ -1415,6 +1486,18 @@ function daemonSplitTarget(session: DaemonSession): SplitTarget {
   };
 }
 
+/**
+ * The one quiet promotion a session row offers: its real, unlisted folder may
+ * join 工作区 when the person says so. Scratch folders, Pip's notes, the chat
+ * folder, and a folder already listed get nothing.
+ */
+function addFolderToWorkspacesItems(projectCwd: string | undefined): MenuItem[] {
+  if (!projectCwd) return [];
+  if (isChatFolder(projectCwd) || isPersonaFolder(projectCwd) || isEphemeralWorkspacePath(projectCwd)) return [];
+  if (recentWorkspaces().includes(projectCwd) || missingWorkspaces().has(projectCwd)) return [];
+  return [{ label: tr("Add Folder to Workspaces", "添加到工作区"), onSelect: () => addWorkspace(projectCwd) }];
+}
+
 function sessionMenuItems(session: SessionSummary, cwd: string): MenuItem[] {
   const splitTarget = sessionSplitTarget(session, cwd);
   if (isSessionArchived(session.path)) {
@@ -1431,6 +1514,7 @@ function sessionMenuItems(session: SessionSummary, cwd: string): MenuItem[] {
           unarchiveSession(session.path);
         },
       },
+      ...addFolderToWorkspacesItems(projectCwdOf(cwd, daemonSessionByFile(session.path))),
       { type: "separator" },
       { label: tr("Delete…", "删除…"), onSelect: () => void confirmDelete(session, cwd) },
     ];
@@ -1449,6 +1533,7 @@ function sessionMenuItems(session: SessionSummary, cwd: string): MenuItem[] {
         void archiveSession(session.path, cwd);
       },
     },
+    ...addFolderToWorkspacesItems(projectCwdOf(cwd, daemonSessionByFile(session.path))),
     { type: "separator" },
     { label: tr("Delete…", "删除…"), onSelect: () => void confirmDelete(session, cwd) },
   ];
@@ -1635,7 +1720,11 @@ function ProjectRow(props: { cwd: string; first: boolean; allProjects: readonly 
       !collapsedRunning() &&
       !collapsedUnread(),
   );
-  const canRemove = computed(() => props.allProjects.length > 1);
+  /** A folder the daemon reports gone (an unplugged drive, a renamed project): kept, never silently dropped. */
+  const missing = computed(() => missingWorkspaces().has(props.cwd));
+  // A missing folder is always removable, even as the last one: leaving it
+  // listed would strand the person on a path they cannot open.
+  const canRemove = computed(() => missing() || props.allProjects.length > 1);
 
   return (
     <View
@@ -1643,8 +1732,8 @@ function ProjectRow(props: { cwd: string; first: boolean; allProjects: readonly 
       onContextMenu={(e) =>
         Menu.popup(
           [
-            { label: tr("Open Workspace", "打开此工作区"), onSelect: () => void openWorkspace(props.cwd) },
-            { label: tr("New Session Here", "在此新建会话"), onSelect: () => startNewSessionIn(props.cwd) },
+            { label: tr("Open Workspace", "打开此工作区"), disabled: missing(), onSelect: () => void openWorkspace(props.cwd) },
+            { label: tr("New Session Here", "在此新建会话"), disabled: missing(), onSelect: () => startNewSessionIn(props.cwd) },
             {
               label: collapsed() ? tr("Expand Sessions", "展开会话") : tr("Collapse Sessions", "收起会话"),
               onSelect: () => toggleProject(props.cwd),
@@ -1675,7 +1764,11 @@ function ProjectRow(props: { cwd: string; first: boolean; allProjects: readonly 
           class={`${uiHeight(28)} w-full min-w-0 flex-row items-center gap-1.5 rounded-md corner-squircle pl-2.5 pr-8 ${calm(ROW_PRESS)}`}
         >
           <View class={ICON_SLOT}>
-            <Icon name={collapsed() ? "folder" : "folderOpen"} size={uiIconSize(14)} tone={active() ? "foreground" : "muted-foreground"} />
+            <Icon
+              name={collapsed() ? "folder" : "folderOpen"}
+              size={uiIconSize(14)}
+              tone={missing() ? "subtle" : active() ? "foreground" : "muted-foreground"}
+            />
           </View>
           <Text
             class={`shrink truncate ${uiType("base")} ${
@@ -1686,6 +1779,9 @@ function ProjectRow(props: { cwd: string; first: boolean; allProjects: readonly 
           </Text>
           <If when={label().parent}>
             {(p) => <Text class={`shrink truncate ${uiType("xs")} text-subtle`}>{p()}</Text>}
+          </If>
+          <If when={missing()}>
+            <Text class={`shrink-0 ${uiType("xs")} text-subtle`}>{tr("Missing", "不存在")}</Text>
           </If>
           <View
             class={`shrink-0 transition-all duration-200 ease-out-quint motion-reduce:transition-none ${
@@ -1726,6 +1822,7 @@ function ProjectRow(props: { cwd: string; first: boolean; allProjects: readonly 
           label={tf("New session in {name}", "在 {name} 中新建会话", {"name": label().name})}
           tipPlacement="right"
           hitSlop={{ top: 2, bottom: 2 }}
+          disabled={missing()}
           onPress={() => startNewSessionIn(props.cwd)}
           class={`absolute right-1 transition-opacity ${inert(HOVER_REVEAL)}`}
           style={{ top: rowTrailingTop() }}
@@ -2409,6 +2506,7 @@ function childMenuItems(session: DaemonSession): MenuItem[] {
         void archiveDaemonSession(session.id);
       },
     },
+    ...addFolderToWorkspacesItems(projectCwdOf(session.cwd, session)),
     { type: "separator" },
     {
       label: tr("Delete…", "删除…"),

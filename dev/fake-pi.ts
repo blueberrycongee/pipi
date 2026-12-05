@@ -2,9 +2,10 @@ import * as fs from "fs/promises";
 import { acpDefaultModel, builtinAgentSpec, defaultAgentStatuses } from "../agents/catalog";
 import type { AgentHarnessStatus, CustomAgentConfig, RuntimeMode, WorktreeInfo } from "../agents/types";
 import { splitDocMessage, titleWords } from "../lib/doc-wire";
+import type { DiscoveredBot } from "../lib/bot-import";
 import type { EditorInfo } from "../lib/editors";
 import type { Exit, Transport } from "../pi/client";
-import type { AgentCatalog, DaemonAttachSpec, DaemonCallbacks, DaemonClient, DaemonSession } from "../pi/daemon";
+import type { AgentCatalog, DaemonAttachSpec, DaemonCallbacks, DaemonClient, DaemonSession, PersonaImportInput } from "../pi/daemon";
 import type { AgentMessage, ExtensionUiForm, HistoryWatermark, ImageContent, Model, SessionModelConfig, SessionState } from "../pi/protocol";
 import type { SessionSummary } from "../pi/sessions";
 import type { Trigger, TriggerEvent, TriggerInput, TriggersSnapshot, TriggerTestMode, TriggerTestResult } from "../pi/triggers";
@@ -14,10 +15,12 @@ import type { Backend } from "../store/backend";
 /**
  * A scripted Pi for headless tests and the design harness: a `Backend` whose
  * transport answers RPC commands from memory and plays a short run when
- * prompted, in the record shapes of `docs/pi/json.md`. No process, no disk.
+ * prompted, in the record shapes Pi's event docs define. No process, no disk.
  */
 /** Test-only handle into the scripted daemon registry, so harness steps can imitate an outside daemon push. */
 export const fakeDaemonHarness: { updateSession?: (id: string, patch: Partial<DaemonSession>) => boolean } = {};
+/** The scripted Mac's music (`FakeOptions.musicPlaying`): turn it on or off, and count the probes that read it. */
+export const fakeAudioHarness: { setPlaying?: (playing: boolean) => void; probes: number } = { probes: 0 };
 
 export interface FakeOptions {
   /** No provider is connected: no models, as a fresh install. */
@@ -37,6 +40,8 @@ export interface FakeOptions {
   daemonSessions?: Array<DaemonSession & { pendingDialogs?: Record<string, unknown>[] }>;
   /** Daemon sessions the registry holds but never pushes at connect: the UI's mirror must catch up by other means. */
   unannouncedDaemonSessions?: DaemonSession[];
+  /** What the daemon's read-only `workspace_health` probe reports for the sidebar's folder list. */
+  workspaceHealth?: { missingWorkspaces?: string[]; ephemeralWorkspaces?: string[]; staleSessionIds?: string[] };
   legacyPersonaDaemon?: boolean;
   /** The automations the daemon already runs, and the events its ledger holds (`pausedAll`, `webhookPort` too). */
   triggers?: Partial<TriggersSnapshot>;
@@ -50,6 +55,12 @@ export interface FakeOptions {
   pickedSaveFile?: string;
   /** The editors "installed" on the machine, as `probeEditors` finds them. */
   editors?: EditorInfo[];
+  /** The bots the discovery scan finds on this machine, in the shape `sidecar/discover-bots.mjs` prints. */
+  discoveredBots?: DiscoveredBot[];
+  /** Milliseconds the bot scan takes, as a slow disk does (the guide's latch test). */
+  botScanDelay?: number;
+  /** Bot keys (`${source}:${sourceId}`) whose import fails, as a note that vanished mid-import does. */
+  botImportFailIds?: string[];
   /** Told each time a file is opened outside the app: by which editor (`"system"` for the system's handler), and all opens so far. */
   onOpened?: (opens: { editor: string; path: string }[]) => void;
   /** The app's data folder (notes live in its `docs/`): a real, writable one for the tests that save. */
@@ -96,6 +107,8 @@ export interface FakeOptions {
    * `bytes`, not the archive's.
    */
   update?: { version?: string; notes?: string; canInstall?: boolean; bytes?: number; rate?: number; unknownSize?: boolean; shell?: boolean; package?: boolean; build?: number };
+  /** The machine can tell whether music plays (macOS's probe), and does: Pip's listening companion. Unset, there is no probe at all. */
+  musicPlaying?: boolean | (() => boolean);
 }
 
 const MODELS: Model[] = [
@@ -2233,6 +2246,56 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
           if ((s.personaId ?? "default") === "default") throw new Error("the default Super Agent cannot be deleted");
           removeFakeDaemon(s);
         },
+        async discoverBots() {
+          if (options.botScanDelay) await new Promise<void>((resolve) => setTimeout(resolve, options.botScanDelay));
+          return options.discoveredBots ?? [];
+        },
+        async importPersona(input: PersonaImportInput) {
+          const key = `${input.source}:${input.sourceId}`;
+          // The scripted failure: this one bot's write fails, the others still land.
+          if ((options.botImportFailIds ?? []).includes(key)) throw new Error(`${input.name} could not be written`);
+          const held = [...daemonSessions.values()].find(
+            (known) => known.persona && known.importedFrom?.source === input.source && known.importedFrom?.sourceId === input.sourceId,
+          );
+          if (held) return { session: daemonInfo(held), created: false };
+          const base = input.name.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^[-.]+|[-.]+$/g, "").slice(0, 32) || "persona";
+          const root = base === "pip" || base === "default" ? "persona" : base;
+          const taken = new Set([...daemonSessions.values()].filter((known) => known.persona).map((known) => known.personaId ?? "default"));
+          let personaId = root;
+          for (let n = 2; taken.has(personaId); n++) personaId = `${root}-${n}`.slice(0, 48);
+          const agentId = input.agentId || "pi";
+          const s: FakeDaemonSession = {
+            id: `s_fake_${++daemonSeq}`,
+            title: input.name,
+            titleLocked: true,
+            persona: true,
+            personaId,
+            ...(input.coat ? { coat: input.coat as FakeDaemonSession["coat"] } : {}),
+            ...(input.description ? { description: input.description } : {}),
+            importedFrom: {
+              source: input.source as NonNullable<DaemonSession["importedFrom"]>["source"],
+              sourceId: input.sourceId,
+              ...(input.sourceDisplayPath ? { sourceDisplayPath: input.sourceDisplayPath } : {}),
+              importedAt: Date.now(),
+            },
+            cwd: fakePersonaDir(personaId),
+            agentId,
+            agentName: agentNameOf(agentId),
+            driver: driverOf(agentId),
+            initiator: "user",
+            runtimeMode: "full-access",
+            status: "idle",
+            unread: false,
+            unreadCount: 0,
+            loaded: false,
+            depth: 0,
+            createdAt: Date.now(),
+            lastActive: Date.now(),
+          };
+          daemonSessions.set(s.id, s);
+          pushDaemon(s);
+          return { session: daemonInfo(s), created: true };
+        },
         async startSession(input: Parameters<DaemonClient["startSession"]>[0]) {
           const parent = input.parentId ? daemonSessions.get(input.parentId) : undefined;
           const personaId = input.persona ? (legacy ? "default" : input.personaId || "default") : undefined;
@@ -2298,6 +2361,27 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
         },
         clearCatalog() {},
         setWorkspaces() {},
+        async workspaceHealth(workspaces: string[]) {
+          const missing = new Set(options.workspaceHealth?.missingWorkspaces ?? []);
+          const staleSessionIds = (options.workspaceHealth?.staleSessionIds ?? []).filter((id) => daemonSessions.has(id));
+          return {
+            missingWorkspaces: workspaces.filter((path) => missing.has(path)),
+            ephemeralWorkspaces: [...(options.workspaceHealth?.ephemeralWorkspaces ?? [])],
+            staleSessionCount: staleSessionIds.length,
+            staleSessionIds,
+          };
+        },
+        async pruneStale(prune: { sessionIds?: string[] } = {}) {
+          const ids = prune.sessionIds ?? options.workspaceHealth?.staleSessionIds ?? [];
+          let removedSessions = 0;
+          for (const id of ids) {
+            const session = daemonSessions.get(id);
+            if (!session || session.persona) continue;
+            removeFakeDaemon(session);
+            removedSessions++;
+          }
+          return { removedSessions };
+        },
         async listTriggers() {
           return triggersSnapshot();
         },
@@ -2388,6 +2472,25 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
       options.onOpened?.(opens);
     },
     probeEditors: async () => options.editors ?? [],
+    async discoverBots() {
+      if (options.botScanDelay) await new Promise<void>((resolve) => setTimeout(resolve, options.botScanDelay));
+      return options.discoveredBots ?? [];
+    },
+    ...(options.musicPlaying === undefined
+      ? {}
+      : (() => {
+          let playing = options.musicPlaying;
+          fakeAudioHarness.probes = 0;
+          fakeAudioHarness.setPlaying = (next) => {
+            playing = next;
+          };
+          return {
+            async probeSystemAudio() {
+              fakeAudioHarness.probes++;
+              return { playing: typeof playing === "function" ? playing() : Boolean(playing) };
+            },
+          };
+        })()),
     async openInEditor(editor, path) {
       opens.push({ editor: editor.id, path });
       options.onOpened?.(opens);

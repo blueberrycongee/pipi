@@ -1,9 +1,8 @@
 /**
  * The slice of Pi's RPC protocol this client speaks, as types.
  *
- * These mirror `docs/pi/rpc-commands.md`, `docs/pi/json.md`,
- * `docs/pi/message-types.md` and `docs/pi/rpc-extension-ui.md` (and the
- * pinned package's `dist/modes/rpc/rpc-types.d.ts`). They are written out
+ * These mirror the RPC command, event, message-type and extension-UI docs Pi
+ * publishes (and the pinned package's `dist/modes/rpc/rpc-types.d.ts`). They are written out
  * here, narrowed to what the client reads, so the app's bundle and type check
  * do not depend on the Node package's module graph. Unknown fields and unknown
  * record types must be tolerated: Pi adds them between releases.
@@ -413,7 +412,7 @@ export interface ToolResult {
   details?: unknown;
 }
 
-/** The session events the client acts on (`docs/pi/json.md`). */
+/** The session events the client acts on, as Pi's event docs define them. */
 export type SessionEvent =
   | { type: "message_edit"; key: string; versions: MessageVersion[] }
   | { type: "agent_start" }
@@ -478,7 +477,7 @@ export interface ExtensionUiForm {
   fields: FormField[];
 }
 
-/** Pi's `ctx.ui` protocol (`docs/pi/rpc-extension-ui.md`) plus bridge forms and dismissals. */
+/** Pi's `ctx.ui` protocol, as its extension-UI docs define it, plus bridge forms and dismissals. */
 export type ExtensionUiRequest =
   | ExtensionUiForm
   | { type: "extension_ui_request"; id: string; method: "dismiss" }

@@ -1,5 +1,5 @@
 import { expect, open, test, type App } from "nsh/test";
-import { pipMotionPlan, type PipMotionPlan } from "./Pip";
+import { LISTENING_MIN_SIZE, pipListeningMotionPlan, pipMotionPlan, type PipMotionPlan } from "./Pip";
 
 const bodyIterations = (body: PipMotionPlan["body"]) => (typeof body === "object" ? body.iterations ?? 1 : 1);
 
@@ -144,4 +144,105 @@ test("reduced motion never starts mascot motion", async () => {
   await app.wait(1000);
   expect(events(app).some((event) => event.startsWith("start:"))).toBe(false);
   expect(new Set(await collect(app, 3, 160)).size).toBe(1);
+});
+
+const probeCount = (app: App) => Number(textWithPrefix(app, "P:"));
+
+test("listening is a slow nod with a light wag, and the brand's idle plan stays still", () => {
+  const plan = pipListeningMotionPlan(96);
+  expect(bodyIterations(plan.body)).toBe("infinite");
+  expect(typeof plan.body === "object" && plan.body.duration).toBe(2720);
+  expect(plan.wag).toEqual({ angle: 0.11, duration: 2720, iterations: "infinite" });
+  expect(pipListeningMotionPlan(96).wag!.angle).toBeLessThan(pipMotionPlan("work", 96).wag!.angle / 2);
+  expect(LISTENING_MIN_SIZE).toBe(44);
+});
+
+test("music puts a listening Pip into its nod after the enter hold; work takes over and idle brings it back", async () => {
+  const app = await open("../dev/PipMoodStage.tsx", { width: 520, height: 240, platform: "macos", locale: "en-US", clock: {} });
+
+  // Not opted in: nothing polls, however long.
+  await app.press("id:toggle-music");
+  await app.wait(4000);
+  expect(probeCount(app)).toBe(0);
+
+  await app.press("id:toggle-listening");
+  await app.wait(1600);
+  expect(probeCount(app)).toBeGreaterThan(0);
+  expect(events(app).includes("start:listening")).toBe(false);
+  await app.wait(3200);
+  expect(events(app).at(-1)).toBe("start:listening");
+  expect(app.count("id:pip-note")).toBe(1);
+  expect(new Set(await collect(app, 6, 230)).size).toBeGreaterThan(1);
+
+  await app.press("id:mood-work");
+  await app.wait(60);
+  expect(events(app).at(-1)).toBe("start:work");
+  // The headphones come off in 150ms, and a working Pip asks for no poll.
+  await app.wait(400);
+  expect(app.count("id:pip-note")).toBe(0);
+  const busy = probeCount(app);
+  await app.wait(4000);
+  expect(probeCount(app)).toBe(busy);
+
+  await app.press("id:mood-idle");
+  await app.wait(5000);
+  expect(events(app).at(-1)).toBe("start:listening");
+
+  // The music stops: after the exit hold Pip is idle and still again.
+  await app.press("id:toggle-music");
+  await app.wait(5000);
+  expect(events(app).at(-1)).toBe("start:idle");
+  expect(app.count("id:pip-note")).toBe(0);
+  expect(new Set(await collect(app, 4, 160)).size).toBe(1);
+});
+
+test("a hidden layer, a stilled or small Pip, and reduced motion never listen nor poll", async () => {
+  const app = await open("../dev/PipMoodStage.tsx", { width: 520, height: 240, platform: "macos", locale: "en-US", clock: {} });
+  await app.press("id:toggle-music");
+  await app.press("id:toggle-listening");
+  await app.wait(5000);
+  expect(events(app).at(-1)).toBe("start:listening");
+
+  await app.press("id:toggle-layer");
+  await app.wait(150);
+  expect(events(app).at(-1)).toBe("rest");
+  const hidden = probeCount(app);
+  await app.wait(4000);
+  expect(probeCount(app)).toBe(hidden);
+  expect(new Set(await collect(app, 4, 160)).size).toBe(1);
+  await app.press("id:toggle-layer");
+  await app.wait(5000);
+  expect(events(app).at(-1)).toBe("start:listening");
+
+  await app.press("id:toggle-still");
+  await app.wait(150);
+  expect(events(app).at(-1)).toBe("rest");
+  await app.press("id:toggle-still");
+  await app.wait(5000);
+  expect(events(app).at(-1)).toBe("start:listening");
+
+  await app.press("id:toggle-small");
+  await app.wait(5000);
+  expect(events(app).at(-1)).not.toBe("start:listening");
+  expect(app.count("id:pip-note")).toBe(0);
+  const smallProbes = probeCount(app);
+  await app.wait(4000);
+  expect(probeCount(app)).toBe(smallProbes);
+
+  const reduced = await open("../dev/PipMoodStage.tsx", { width: 520, height: 240, platform: "macos", locale: "en-US", clock: {}, reducedMotion: true });
+  await reduced.press("id:toggle-music");
+  await reduced.press("id:toggle-listening");
+  await reduced.wait(5000);
+  expect(probeCount(reduced)).toBe(0);
+  expect(events(reduced).some((event) => event.startsWith("start:"))).toBe(false);
+});
+
+test("a probe that keeps failing is given up after three tries in a row", async () => {
+  const app = await open("../dev/PipMoodStage.tsx", { width: 560, height: 240, platform: "macos", locale: "en-US", clock: {} });
+  await app.press("id:toggle-failing");
+  await app.press("id:toggle-music");
+  await app.press("id:toggle-listening");
+  await app.wait(10_000);
+  expect(probeCount(app)).toBe(3);
+  expect(events(app).includes("start:listening")).toBe(false);
 });

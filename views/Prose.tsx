@@ -23,7 +23,7 @@ import type { TextViewBlock, TextViewDocument, TextViewImage, TextViewInline, Te
 import { tr } from "../lib/i18n";
 import { CHAT_PROSE_MEASURE } from "../lib/layout";
 import { extractBlockMedia, resolveMediaTarget, type MediaItem } from "../lib/media";
-import { mendSettledStrongEmphasis, mendStreamingMarkdown, PENDING_LINK_URL } from "../lib/mend";
+import { type FenceScan, freshFenceScan, mendSettledStrongEmphasis, mendStreamingMarkdown, PENDING_LINK_URL } from "../lib/mend";
 import { groupPipMessageBlocks } from "../lib/pip-bubbles";
 import { clearPacers, evictPacerRows, pacedStreamText } from "../lib/stream-pacer";
 import {
@@ -808,6 +808,15 @@ interface ProseEntry {
   stableCount: number;
   /** Whether `text` contains reference-style link definitions (`[id]: url`), requiring full parse. */
   hasRefDefs: boolean;
+  /** A streaming reply's boundary scan over `text`, carried while it only grows. */
+  scan?: BoundaryScan;
+  /** A streaming reply's fence scan over `text.slice(fencesAt)`, the tail the mender reads. */
+  fences?: FenceScan;
+  fencesAt?: number;
+  /** `text.length` when the anchor last refused to advance past a block the next text still continues. */
+  heldAt?: number;
+  /** Upper bound on when the fades `rows` reference finish (`Infinity` until first measured). */
+  veilEnd: number;
 }
 
 /** One iMessage-style incoming SMS bubble projected from a settled Pip reply. */
@@ -903,33 +912,46 @@ function rowsVeilEnd(rows: readonly ProseRow[]): number {
   return until;
 }
 
+/**
+ * When the fades cached rows reference finish. Cached rows never advance their
+ * veil again, so their fades only run out: a bound already past is the answer
+ * without walking the rows again (settled history stays at 0).
+ */
+function cachedVeilEnd(cache: { rows: readonly ProseRow[]; veilEnd: number }, now: number): number {
+  if (cache.veilEnd > now) cache.veilEnd = rowsVeilEnd(cache.rows);
+  if (cache.veilEnd <= now) cache.veilEnd = 0;
+  return cache.veilEnd;
+}
+
 /** Cached rows do not advance their veil again, but returning to them must restart the frame clock they depend on. */
-function resumeVeilClockForRows(rows: readonly ProseRow[]): void {
-  const until = rowsVeilEnd(rows);
-  if (until > Date.now()) runVeilClock(until);
+function resumeVeilClockForRows(cache: { rows: readonly ProseRow[]; veilEnd: number }): void {
+  if (!cache.veilEnd) return;
+  const until = cachedVeilEnd(cache, Date.now());
+  if (until) runVeilClock(until);
 }
 
 function resumeVeilClockForConversation(key: number): void {
   const entries = proseByConversation.get(key);
   if (!entries) return;
+  const now = Date.now();
   let until = 0;
-  for (const entry of entries.values()) until = Math.max(until, rowsVeilEnd(entry.rows));
-  if (until > Date.now()) runVeilClock(until);
+  for (const entry of entries.values()) if (entry.veilEnd) until = Math.max(until, cachedVeilEnd(entry, now));
+  if (until > now) runVeilClock(until);
 }
 
-const cachedProseRowsByObject = new WeakMap<object, { conversation: number; reduced: boolean; rows: ProseRow[] }>();
+const cachedProseRowsByObject = new WeakMap<object, { conversation: number; reduced: boolean; rows: ProseRow[]; veilEnd: number }>();
 
 /** Object-identity hit for immutable settled text rows; streaming rows still flow through the pacer/veil path. */
 export function cachedProseRows(row: { id: string; text: string; streaming: boolean; pip?: PipRowSlot }): ProseRow[] {
   if (!row.streaming) {
     const hit = cachedProseRowsByObject.get(row as object);
     if (hit && hit.conversation === activeProseConversation && hit.reduced === reduceMotion()) {
-      resumeVeilClockForRows(hit.rows);
+      resumeVeilClockForRows(hit);
       return hit.rows;
     }
   }
   const rows = proseRows(row);
-  if (!row.streaming) cachedProseRowsByObject.set(row as object, { conversation: activeProseConversation, reduced: reduceMotion(), rows });
+  if (!row.streaming) cachedProseRowsByObject.set(row as object, { conversation: activeProseConversation, reduced: reduceMotion(), rows, veilEnd: Infinity });
   return rows;
 }
 
@@ -1069,70 +1091,113 @@ export function clearProseState() {
 /** Reference link or footnote definitions (`[label]: url` / `[^1]: note`) act at a distance across blocks. */
 const REF_DEF_RE = /(?:^|\n)[ ]{0,3}\[[^\]]+\]:[ \t]/;
 
+/** `findIncrementalBoundary`'s state over the finished lines of a growing text. */
+interface BoundaryScan {
+  /** Start of the first line not folded in yet (the unfinished last line). */
+  pos: number;
+  inFence: { ch: "`" | "~"; len: number } | null;
+  prevBlankEnd: number;
+  /** The last three boundaries found, oldest first. */
+  boundaries: number[];
+}
+
+const freshBoundaryScan = (): BoundaryScan => ({ pos: 0, inFence: null, prevBlankEnd: -1, boundaries: [] });
+
+/** Folds the line of `source` starting at `pos` (ending at `nl`, -1 for the end) into `scan`; the boundary it starts, or -1. */
+function boundaryLine(scan: BoundaryScan, source: string, pos: number, nl: number): number {
+  const lineEnd = nl === -1 ? source.length : nl;
+  const rawEnd = lineEnd > pos && source[lineEnd - 1] === "\r" ? lineEnd - 1 : lineEnd;
+
+  let indent = pos;
+  while (indent < rawEnd && indent - pos < 3 && source[indent] === " ") indent++;
+  const first = source[indent];
+  const inFence = scan.inFence;
+
+  if (!inFence) {
+    if (first === "`" || first === "~") {
+      let fEnd = indent + 1;
+      while (fEnd < rawEnd && source[fEnd] === first) fEnd++;
+      const fLen = fEnd - indent;
+      if (fLen >= 3 && (first !== "`" || !source.slice(fEnd, rawEnd).includes("`"))) {
+        scan.inFence = { ch: first, len: fLen };
+      }
+    } else {
+      // Check if this line is completely blank
+      let onlySpace = true;
+      for (let k = pos; k < rawEnd; k++) {
+        if (source[k] !== " " && source[k] !== "\t") {
+          onlySpace = false;
+          break;
+        }
+      }
+      if (onlySpace && nl !== -1) {
+        scan.prevBlankEnd = nl + 1;
+      } else if (!onlySpace && scan.prevBlankEnd > 0) {
+        // A top-level non-indented paragraph/heading/fence starting after a blank line!
+        const boundary = indent - pos === 0 ? scan.prevBlankEnd : -1;
+        scan.prevBlankEnd = -1;
+        return boundary;
+      }
+    }
+  } else if (first === inFence.ch) {
+    let fEnd = indent + 1;
+    while (fEnd < rawEnd && source[fEnd] === first) fEnd++;
+    if (fEnd - indent >= inFence.len && /^[ \t]*$/.test(source.slice(fEnd, rawEnd))) {
+      scan.inFence = null;
+      scan.prevBlankEnd = -1;
+    }
+  }
+  return -1;
+}
+
 /**
  * Finds a safe byte/char boundary in `source` at least 2 blank-line-separated
  * top-level blocks back from the end (outside any fenced code blocks),
- * so appends only parse O(tail).
+ * so appends only parse O(tail). `scan` carries the finished lines from the
+ * previous frame (`source` must extend what it read), so each line is read once.
  */
-function findIncrementalBoundary(source: string): number {
-  let inFence: { ch: "`" | "~"; len: number } | null = null;
-  const blankBoundaries: number[] = [];
-  let pos = 0;
-  const len = source.length;
-  let prevBlankEnd = -1;
-
-  while (pos <= len) {
-    const nl = source.indexOf("\n", pos);
-    const lineEnd = nl === -1 ? len : nl;
-    const rawEnd = lineEnd > pos && source[lineEnd - 1] === "\r" ? lineEnd - 1 : lineEnd;
-
-    let indent = pos;
-    while (indent < rawEnd && indent - pos < 3 && source[indent] === " ") indent++;
-    const first = source[indent];
-
-    if (!inFence) {
-      if (first === "`" || first === "~") {
-        let fEnd = indent + 1;
-        while (fEnd < rawEnd && source[fEnd] === first) fEnd++;
-        const fLen = fEnd - indent;
-        if (fLen >= 3 && (first !== "`" || !source.slice(fEnd, rawEnd).includes("`"))) {
-          inFence = { ch: first, len: fLen };
-        }
-      } else {
-        // Check if this line is completely blank
-        let onlySpace = true;
-        for (let k = pos; k < rawEnd; k++) {
-          if (source[k] !== " " && source[k] !== "\t") {
-            onlySpace = false;
-            break;
-          }
-        }
-        if (onlySpace && nl !== -1) {
-          prevBlankEnd = nl + 1;
-        } else if (!onlySpace && prevBlankEnd > 0) {
-          // A top-level non-indented paragraph/heading/fence starting after a blank line!
-          if (indent - pos === 0) {
-            blankBoundaries.push(prevBlankEnd);
-          }
-          prevBlankEnd = -1;
-        }
-      }
-    } else if (first === inFence.ch) {
-      let fEnd = indent + 1;
-      while (fEnd < rawEnd && source[fEnd] === first) fEnd++;
-      if (fEnd - indent >= inFence.len && /^[ \t]*$/.test(source.slice(fEnd, rawEnd))) {
-        inFence = null;
-        prevBlankEnd = -1;
-      }
+function findIncrementalBoundary(source: string, scan: BoundaryScan): number {
+  let pos = scan.pos;
+  for (let nl = source.indexOf("\n", pos); nl !== -1; nl = source.indexOf("\n", pos)) {
+    const boundary = boundaryLine(scan, source, pos, nl);
+    if (boundary >= 0) {
+      scan.boundaries.push(boundary);
+      if (scan.boundaries.length > 3) scan.boundaries.shift();
     }
-
-    if (nl === -1) break;
     pos = nl + 1;
   }
-
+  scan.pos = pos;
+  // The unfinished last line counts for this text but may still change: read it on a copy.
+  const trailing = boundaryLine({ ...scan }, source, pos, -1);
+  const boundaries = trailing >= 0 ? [...scan.boundaries, trailing] : scan.boundaries;
   // Keep at least the last 3 blank-line-separated regions in the live tail window so lazy
   // list/quote continuations never cross the boundary.
-  return blankBoundaries.length >= 3 ? blankBoundaries[blankBoundaries.length - 3] : 0;
+  return boundaries.length >= 3 ? boundaries[boundaries.length - 3] : 0;
+}
+
+/**
+ * Whether the live parse from the old anchor is exactly the blocks settled
+ * before the new anchor followed by the live parse from the new one. A block
+ * the text past the new anchor still continues (a loose list's next item, an
+ * open HTML comment) fails this, and the anchor waits instead of splitting it.
+ */
+function splitAgrees(settled: readonly TextViewBlock[], rest: readonly TextViewBlock[], live: readonly TextViewBlock[]): boolean {
+  if (settled.length + rest.length !== live.length) return false;
+  for (let index = 0; index < live.length; index++) {
+    const part = index < settled.length ? settled[index] : rest[index - settled.length];
+    if (JSON.stringify(part, withoutHeadingAnchor) !== JSON.stringify(live[index], withoutHeadingAnchor)) return false;
+  }
+  return true;
+}
+
+/**
+ * A heading's anchor slug is numbered against the headings parsed before it
+ * (`result`, `result-1`), so a tail parsed on its own restarts that count. The
+ * slug is never drawn; while a reply streams its tail keeps that local count,
+ * and the settled parse numbers the whole reply.
+ */
+function withoutHeadingAnchor(this: unknown, key: string, value: unknown): unknown {
+  return key === "anchor" && (this as { type?: string }).type === "heading" ? undefined : value;
 }
 
 const EMPTY_CHUNKS: Map<string, VeilChunk[]> = new Map();
@@ -1296,25 +1361,25 @@ export function proseRows(row: { id: string; text: string; streaming: boolean; p
   const reduced = reduceMotion();
   const before = proseEntries.get(row.id);
   if (!row.streaming && before?.source === row && before.reduced === reduced) {
-    resumeVeilClockForRows(before.rows);
+    resumeVeilClockForRows(before);
     return before.rows;
   }
   const hydrating = isHydratingTranscript();
   const text = pacedStreamText(row.id, row.text, row.streaming, reduced, hydrating);
   const pipKey = pipSlotKey(row.pip);
   if (before && before.text === text && before.streaming === row.streaming && before.reduced === reduced && before.pipKey === pipKey) {
-    resumeVeilClockForRows(before.rows);
+    resumeVeilClockForRows(before);
     return before.rows;
   }
 
+  const appended = before !== undefined && text.length >= before.text.length && text.startsWith(before.text);
   const canIncremental =
     row.streaming &&
     before !== undefined &&
     before.streaming &&
     before.reduced === reduced &&
     !before.hasRefDefs &&
-    text.length >= before.text.length &&
-    text.startsWith(before.text) &&
+    appended &&
     !REF_DEF_RE.test(text.slice(Math.max(0, before.text.lastIndexOf("\n"))));
 
   let blocks: TextViewBlock[];
@@ -1324,28 +1389,45 @@ export function proseRows(row: { id: string; text: string; streaming: boolean; p
   let stableOffset = 0;
   let stableCount = 0;
   const hasRefDefs = canIncremental ? false : REF_DEF_RE.test(text);
+  // Scans read each finished line once while the reply only grows.
+  const scan = row.streaming ? (appended && before.scan) || freshBoundaryScan() : undefined;
+  let fences: FenceScan | undefined;
+  let fencesAt = 0;
+  let heldAt = appended ? before.heldAt : undefined;
+  // The anchor moves on only past blocks the live parse agrees are finished: the settled
+  // span alone is parsed (never the whole prefix again) and its blocks join the prefix.
+  const advance = (from: number, count: number, live: readonly TextViewBlock[]) => {
+    if (!scan || text.length - from <= 1200 || (heldAt !== undefined && text.length - heldAt <= 1200)) return;
+    const nextBoundary = findIncrementalBoundary(text, scan);
+    if (nextBoundary <= from) return;
+    const settled = TextView.parse(text.slice(from, nextBoundary), { streaming: false }).blocks;
+    const rest = TextView.parse(mendStreamingMarkdown(text.slice(nextBoundary)).source, { streaming: true }).blocks;
+    if (!splitAgrees(settled, rest, live)) {
+      heldAt = text.length;
+      return;
+    }
+    heldAt = undefined;
+    stableOffset = nextBoundary;
+    stableCount = count + settled.length;
+  };
 
   if (canIncremental && before.stableOffset > 0 && before.stableCount > 0) {
     stableOffset = before.stableOffset;
     stableCount = before.stableCount;
     startIndex = stableCount;
-    const tailMended = mendStreamingMarkdown(text.slice(stableOffset)).source;
+    fencesAt = stableOffset;
+    fences = before.fences && before.fencesAt === fencesAt ? before.fences : freshFenceScan();
+    const tailMended = mendStreamingMarkdown(text.slice(stableOffset), fences).source;
     const tailDoc = TextView.parse(tailMended, { streaming: true });
     blocks = [...before.blocks.slice(0, stableCount), ...tailDoc.blocks];
     footnotes = tailDoc.footnotes;
 
     // Advance the incremental anchor forward as the reply grows past ~1200 chars beyond it
-    if (text.length - stableOffset > 1200) {
-      const nextBoundary = findIncrementalBoundary(text);
-      if (nextBoundary > stableOffset) {
-        const prefixDoc = TextView.parse(text.slice(0, nextBoundary), { streaming: false });
-        stableOffset = nextBoundary;
-        stableCount = prefixDoc.blocks.length;
-      }
-    }
+    advance(stableOffset, stableCount, tailDoc.blocks);
   } else {
     if (row.streaming) {
-      const doc = TextView.parse(mendStreamingMarkdown(text).source, { streaming: true });
+      fences = appended && before.fences && before.fencesAt === 0 ? before.fences : freshFenceScan();
+      const doc = TextView.parse(mendStreamingMarkdown(text, fences).source, { streaming: true });
       blocks = doc.blocks;
       footnotes = doc.footnotes;
     } else {
@@ -1354,14 +1436,7 @@ export function proseRows(row: { id: string; text: string; streaming: boolean; p
       footnotes = settledParse.footnotes;
     }
 
-    if (row.streaming && !hasRefDefs && text.length > 1200) {
-      const nextBoundary = findIncrementalBoundary(text);
-      if (nextBoundary > 0) {
-        const prefixDoc = TextView.parse(text.slice(0, nextBoundary), { streaming: false });
-        stableOffset = nextBoundary;
-        stableCount = prefixDoc.blocks.length;
-      }
-    }
+    if (row.streaming && !hasRefDefs) advance(0, 0, blocks);
   }
 
   const prevChunks = before?.rows[before.rows.length - 1]?.chunks;
@@ -1434,6 +1509,8 @@ export function proseRows(row: { id: string; text: string; streaming: boolean; p
     stableOffset,
     stableCount,
     hasRefDefs,
+    ...(scan ? { scan, fences, fencesAt, heldAt } : {}),
+    veilEnd: Infinity,
   });
   return rows;
 }
@@ -1450,12 +1527,13 @@ export function ProseBlock(props: { row: ProseRow; inBubble?: boolean }) {
     return node ? { opacity: node } : undefined;
   };
 
-  const paraMedia = () => {
+  // Read up to five times a render: extract a paragraph's media once per change.
+  const paraMedia = computed(() => {
     const b = item();
     if (!props.row.block || b.type !== "paragraph") return undefined;
     const res = extractBlockMedia(b, workspacePath(), backend().home(), `md:${props.row.rowId}:${index()}`);
     return res.mode === "none" ? undefined : res;
-  };
+  });
   const asMediaOnly = () => {
     const res = paraMedia();
     return res?.mode === "pure" ? res.items : undefined;

@@ -1,7 +1,7 @@
 import fs from "fs/promises";
 import os from "os";
 import { expect, test } from "nsh/test";
-import { parseSessionSnapshot, piHistoryMessages, readSessionSnapshot } from "./session-file";
+import { parseSessionSnapshot, parseSessionTailSnapshot, piHistoryMessages, readSessionSnapshot } from "./session-file";
 
 // A saved session file is the switch's first look at the destination: what it
 // reads is what the chat shows while the engine is still starting. Pi's files
@@ -261,4 +261,27 @@ test("readSessionSnapshot overlays .pipi-edits.jsonl and scrubs silent edits whe
     await fs.unlink(`${dir}/pi.jsonl.pipi-edits.jsonl`).catch(() => undefined);
     await fs.rmdir(dir).catch(() => undefined);
   }
+});
+
+test("parseSessionTailSnapshot handles single-pass JSON parsing and multi-byte UTF-8 offsets accurately", () => {
+  const header = JSON.stringify({ type: "pipi_external_session", id: "utf8-tail", agentId: "claude", driver: "claude", cwd: "/w" });
+  const lines = [
+    JSON.stringify({ type: "message", message: { role: "user", content: [{ type: "text", text: "第一轮对话 🚀" }], timestamp: 100 } }),
+    JSON.stringify({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "回复一 ✨" }], timestamp: 101 } }),
+    JSON.stringify({ type: "message", message: { role: "user", content: [{ type: "text", text: "第二轮对话 🎉" }], timestamp: 200 } }),
+    JSON.stringify({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "回复二 ✅" }], timestamp: 201 } }),
+  ];
+  const encoder = new TextEncoder();
+  const headEndBytes = encoder.encode(`${header}\n`).length;
+  const tailText = `${lines.join("\n")}\n`;
+  const totalBytes = headEndBytes + encoder.encode(tailText).length;
+  const snap = parseSessionTailSnapshot(
+    { headLine: header, tailText, tailOffsetBytes: headEndBytes, totalBytes, headEndBytes, lineStartBytes: headEndBytes },
+    { minTurns: 1 },
+  )!;
+  expect(snap.messages.map((m) => m.role)).toEqual(["user", "assistant"]);
+  expect((snap.messages[0] as { content: { text: string }[] }).content[0].text).toBe("第二轮对话 🎉");
+  expect(snap.truncatedHead).toBe(true);
+  const expectedOffset = headEndBytes + encoder.encode(`${lines[0]}\n${lines[1]}\n`).length;
+  expect(snap.headOffsetBytes).toBe(expectedOffset);
 });

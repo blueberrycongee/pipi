@@ -37,7 +37,7 @@ export async function listWorkspaceSessions(cwds: string[]): Promise<Record<stri
 }
 
 /**
- * Deletes a session: its `.jsonl` file, as `docs/pi/session-format.md` describes.
+ * Deletes a session: its `.jsonl` file, in the format Pi documents for it.
  * Only files that look like a session are removed.
  */
 export async function deleteSession(path: string) {

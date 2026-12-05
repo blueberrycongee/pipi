@@ -14,6 +14,8 @@ export function PersonaAvatar(props: {
   size: number;
   mood?: Mood;
   still?: boolean;
+  /** The mascot listens along with the Mac's music (large idle stages only; see `Pip`). */
+  listening?: boolean;
   /** The persona's saved or resolved mascot coat; omitted means the app-wide Pip coat. */
   coat?: CoatId | (() => CoatId | undefined);
   /** Give a custom image its own exact `size` frame instead of filling the avatar's parent. */
@@ -37,7 +39,7 @@ export function PersonaAvatar(props: {
       when={custom()}
       else={
         <View testID={props.testID} class="size-full items-center justify-center">
-          <Pip size={props.size} mood={props.mood ?? "idle"} still={props.still ?? true} coat={coat()} />
+          <Pip size={props.size} mood={props.mood ?? "idle"} still={props.still ?? true} listening={props.listening} coat={coat()} />
         </View>
       }
     >

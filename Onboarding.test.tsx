@@ -190,3 +190,127 @@ test("reduced motion keeps the welcome greeting frozen and available", async () 
   await app.press("id:onboarding-continue");
   await app.waitFor("text:Make pipi yours");
 });
+
+// ── The bots already on this Mac ─────────────────────────────────────────────
+
+const OPENCLAW_BOT = {
+  key: "openclaw:workspace",
+  source: "openclaw",
+  sourceLabel: "OpenClaw",
+  sourceId: "workspace",
+  sourceDisplayPath: "~/.openclaw/workspace",
+  name: "Codex",
+  description: "AI companion · Focused, curious, warm",
+  rawIdentity: "# IDENTITY.md\n\n- **Creature:** AI companion\n- **Vibe:** Focused, curious, warm\n",
+  rawSoul: "# SOUL.md - Who You Are\n\nBe genuinely helpful, not performatively helpful.\n",
+  rawUser: "# USER.md\n\n- **Timezone:** Asia/Shanghai\n- **Notes:** Working on Lumina-Note.\n",
+  rawMemory: "No long-term memories recorded yet.\n",
+  modelHint: "codex-cli/gpt-5.4",
+  memoryItemCount: 2,
+};
+
+const HERMES_BOT = {
+  key: "hermes:default",
+  source: "hermes",
+  sourceLabel: "Hermes",
+  sourceId: "default",
+  sourceDisplayPath: "~/.hermes",
+  name: "Hermes Agent",
+  description: "An intelligent AI assistant created by Nous Research.",
+  rawSoul: "You are Hermes Agent, an intelligent AI assistant created by Nous Research.",
+  rawUser: "User works on Hermes internals.\n§\nUser prefers Chinese plain-language explanations.\n",
+  memoryItemCount: 2,
+  engineHint: "openai-codex",
+  modelHint: "gpt-5.5",
+};
+
+const stepDots = (app: any) => app.count("id:onboarding-step-dot") + app.count("id:onboarding-step-active");
+
+test("with nothing found the guide stays four steps and never shows an import page", async () => {
+  const app = await launch();
+  await app.waitFor("id:onboarding-root");
+  expect(stepDots(app)).toBe(4);
+  await app.press("id:onboarding-continue");
+  await app.press("id:onboarding-continue");
+  await app.press("id:onboarding-continue");
+  await app.waitFor("text:Meet your Super Agent");
+  expect(stepDots(app)).toBe(4);
+  await app.press("id:onboarding-continue");
+  await app.waitUntil(() => app.count("id:onboarding-root") === 0);
+  expect(JSON.parse(app.storage()["pipi.prefs.v1"]).onboardingCompleted).toBe(true);
+});
+
+test("found bots add a fifth step of tiles that show a name and a source, and every hatch leaves without importing", async () => {
+  const app = await launch({ "harness.discoveredBots": JSON.stringify([OPENCLAW_BOT, HERMES_BOT]) });
+  await app.waitFor("id:onboarding-root");
+  await app.waitUntil(() => stepDots(app) === 5, { timeout: 5000 });
+  await app.press("id:onboarding-continue");
+  await app.press("id:onboarding-continue");
+  await app.press("id:onboarding-continue");
+  await app.waitFor("text:Meet your Super Agent");
+  expect(stepDots(app)).toBe(5);
+  await app.press("id:onboarding-continue");
+
+  await app.waitFor("text:Bring your bots along");
+  expect(app.count("id:onboarding-import-openclaw-workspace")).toBe(1);
+  await app.waitFor("text:Codex");
+  await app.waitFor("text:Hermes Agent");
+
+  // A tile is what someone knows a bot by: its name and where it lives — never its notes.
+  expect(app.texts()).toContain("OpenClaw");
+  expect(app.texts()).toContain("Hermes");
+  expect(app.texts()).not.toContain("PERSONA.MD");
+  expect(app.texts().join("\n")).not.toContain("User works on Hermes internals.");
+  expect(app.count("id:onboarding-import-hermes-default-preview")).toBe(0);
+
+  // Unticking every bot hands the main button back to "Start using pipi".
+  await app.press("id:onboarding-import-openclaw-workspace");
+  await app.press("id:onboarding-import-hermes-default");
+  await app.waitFor("text:Start using pipi");
+  await app.press("id:onboarding-import-hermes-default");
+  await app.waitFor("text:Import 1 and start");
+
+  // "Not now" is the second escape hatch: the guide completes, nothing is imported.
+  await app.press("id:onboarding-import-not-now");
+  await app.waitUntil(() => app.count("id:onboarding-root") === 0);
+  expect(JSON.parse(app.storage()["pipi.prefs.v1"]).onboardingCompleted).toBe(true);
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  expect(app.texts()).not.toContain("Codex");
+  expect(app.texts()).not.toContain("Hermes Agent");
+});
+
+test("ticking bots imports them past the guide and the new Super Agents land in the sidebar", async () => {
+  const app = await launch({ "harness.discoveredBots": JSON.stringify([OPENCLAW_BOT, HERMES_BOT]) });
+  await app.waitFor("id:onboarding-root");
+  await app.waitUntil(() => stepDots(app) === 5, { timeout: 5000 });
+  await app.press("id:onboarding-continue");
+  await app.press("id:onboarding-continue");
+  await app.press("id:onboarding-continue");
+  await app.waitFor("text:Meet your Super Agent");
+  await app.press("id:onboarding-continue");
+  await app.waitFor("text:Bring your bots along");
+  // The guide's own skip button is the third hatch, present the whole time.
+  expect(app.count("id:onboarding-skip")).toBe(1);
+  await app.waitFor("text:Import 2 and start");
+  await app.press("id:onboarding-continue");
+  await app.waitUntil(() => app.count("id:onboarding-root") === 0);
+  await app.waitFor("text:Hermes Agent");
+  await app.waitFor("text:Codex");
+});
+
+test("a slow scan can never change the step count under the person's finger", async () => {
+  const app = await launch({ "harness.discoveredBots": JSON.stringify([OPENCLAW_BOT, HERMES_BOT]), "harness.botScanDelay": "2500" });
+  await app.waitFor("id:onboarding-root");
+  await app.press("id:onboarding-continue");
+  await app.press("id:onboarding-continue");
+  await app.press("id:onboarding-continue");
+  await app.waitFor("text:Meet your Super Agent");
+  // Reaching Step 3 froze this run at four steps: the answer that arrives late is
+  // not allowed to add a page, a dot, or a different main button now.
+  expect(stepDots(app)).toBe(4);
+  await new Promise((resolve) => setTimeout(resolve, 2600));
+  expect(stepDots(app)).toBe(4);
+  expect(app.texts()).toContain("Start using pipi");
+  await app.press("id:onboarding-continue");
+  await app.waitUntil(() => app.count("id:onboarding-root") === 0);
+});

@@ -4,7 +4,7 @@
 //
 //   node sidecar/usage-stats.mjs -> UsageStats
 //
-// Session files are read in the documented format (`docs/pi/session-format.md`):
+// Session files are read in the format Pi documents:
 // assistant `message` entries carry `usage` + `cost`, `usage` entries record
 // model-attributed work that left no message (cache warming), and `compaction` /
 // `branch_summary` entries carry the usage of their summarizing call.

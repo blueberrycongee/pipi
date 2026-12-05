@@ -1669,6 +1669,8 @@ function projectionRowShape(row: Row): string {
 export interface ProjectionHint {
   /** Earliest transcript row index mutated since the previously projected frame. */
   dirtyIndex?: number;
+  /** The published snapshot `dirtyIndex` was measured against: only a consumer whose last read was exactly it may trust the index (a skipped frame rests on an older base). */
+  prevRows?: readonly Row[];
   /** Opaque fold-state token; the tail fast path may skip re-evaluating every fold while it is unchanged. */
   foldsToken?: unknown;
   /** Internal zero-copy pipeline: tail arrays may be rewritten in place because downstream stabilizers understand their change hints. */
@@ -1711,25 +1713,31 @@ export class DisplayProjector {
   ): DisplayRow[] | undefined {
     const cache = this.#tailCache;
     if (!cache || cache.sessionRunning !== sessionRunning || cache.contextPart !== contextPart) return undefined;
-    if (cache.rowRefs.length !== rows.length || rows.length === 0) return undefined;
+    if (rows.length < cache.rowRefs.length || rows.length === 0) return undefined;
     const tail = cache.units.at(-1);
     if (!tail || tail.kind !== "turn" || cache.tailOutputStart < 0) return undefined;
+    // Rows appended to the trailing turn (its next call, thought, or text block)
+    // re-project that turn alone, like an in-place change does.
+    const grown = rows.length > cache.rowRefs.length;
 
     let firstDiff = rows.length;
-    if (hint?.version !== undefined && cache.mutationVersion === hint.version) {
+    if (!grown && hint?.version !== undefined && cache.mutationVersion === hint.version) {
       // Version equality is stronger than the array's original dirty range:
       // once this frame has been projected, that range is already incorporated.
       // Reusing the immutable publication on a warm switch therefore proves no
       // row changed and avoids the O(history) reference scan altogether.
       firstDiff = rows.length;
-    } else if (hint?.dirtyIndex !== undefined) {
+    } else if (hint?.dirtyIndex !== undefined && hint.prevRows === cache.rowRefs) {
       // A transcript-published dirty index is authoritative for the settled
-      // prefix: validating only the changed tail keeps a streaming frame out of
-      // the O(history) reference scan altogether.
+      // prefix only when this cache last read the exact snapshot the index was
+      // measured against: a frame skipped between the two rests on an older
+      // base, and the index would drop the mutations that frame carried.
+      // Anything else pays the O(history) reference scan instead.
       if (hint.dirtyIndex < tail.start) return undefined;
       firstDiff = tail.start;
     } else {
-      for (let i = 0; i < rows.length; i++) {
+      if (grown) firstDiff = cache.rowRefs.length;
+      for (let i = 0; i < cache.rowRefs.length; i++) {
         if (rows[i] !== cache.rowRefs[i]) {
           firstDiff = i;
           break;
@@ -1737,14 +1745,28 @@ export class DisplayProjector {
       }
       if (firstDiff < tail.start) return undefined;
     }
-    if (firstDiff < rows.length) {
+    const persona = context?.persona === true;
+    /** The trailing turn's own facts as they now stand, when it grew. */
+    let grownTail: { rows: TurnRow[]; shapes: string[]; answered: boolean; tailClosed: boolean; hasDetails: boolean } | undefined;
+    if (grown) {
+      // Still one turn from the same first row (same id, same shape, so the turn before it ends where it did).
+      const units = projectionUnits(rows.slice(tail.start));
+      const unit = units[0];
+      if (units.length !== 1 || unit.kind !== "turn" || `turn:${unit.rows[0].id}` !== tail.turnId || projectionRowShape(unit.rows[0]) !== tail.shapes[0]) return undefined;
+      grownTail = {
+        rows: unit.rows,
+        shapes: unit.rows.map(projectionRowShape),
+        answered: unit.rows.some(isAnswerTextRow),
+        tailClosed: turnTailClosed(unit.rows),
+        hasDetails: turnHasDetails(unit.rows, persona),
+      };
+    } else if (firstDiff < rows.length) {
       if (tail.end - tail.start !== rows.length - tail.start) return undefined;
       for (let at = tail.start; at < rows.length; at++) {
         if (projectionRowShape(rows[at]) !== tail.shapes[at - tail.start]) return undefined;
       }
     }
 
-    const persona = context?.persona === true;
     interface EvaluatedTurnState {
       unit: Extract<CachedProjectionUnit, { kind: "turn" }>;
       hushedIn: boolean;
@@ -1757,7 +1779,21 @@ export class DisplayProjector {
     const states: EvaluatedTurnState[] = [];
     const statelessFolds = !folds.chosen && !folds.said && !folds.byDefault && !folds.keepMounted;
     const foldTokenSame = hint?.foldsToken !== undefined && Object.is(cache.foldsToken, hint.foldsToken);
-    if (statelessFolds || foldTokenSame) {
+    /** The grown trailing turn's fold state, evaluated exactly as `project` evaluates a turn. */
+    const grownState = (facts: NonNullable<typeof grownTail>, hushed: boolean): EvaluatedTurnState & { working: boolean; open: boolean } => {
+      const runningInput = sessionRunning;
+      const running = runningInput && !facts.answered && !facts.tailClosed;
+      const working = running && !hushed;
+      const chosen = folds.chosen?.(tail.turnId);
+      const defaultOpen = persona || chosen !== undefined ? undefined : folds.byDefault ? folds.byDefault(tail.turnId, working, facts.hasDetails) : working;
+      const open = persona ? (chosen ?? false) : (chosen ?? defaultOpen ?? working);
+      const keepMounted = facts.hasDetails && !open ? folds.keepMounted?.(tail.turnId) : undefined;
+      const said = persona ? undefined : folds.said?.(tail.turnId);
+      return { unit: tail, hushedIn: hushed, runningInput, chosen, said, keepMounted, defaultOpen, working, open };
+    };
+    if (grownTail && (statelessFolds || foldTokenSame)) {
+      states.push(grownState(grownTail, tail.hushedIn));
+    } else if (statelessFolds || foldTokenSame) {
       // Fold callbacks are pure while their token holds (and the benchmark's
       // empty fold set is pure by construction). The settled prefix's cached
       // turn states are therefore already the states this frame would compute.
@@ -1774,6 +1810,10 @@ export class DisplayProjector {
       let hushed = false;
       for (const unit of cache.units) {
         if (unit.kind !== "turn") continue;
+        if (grownTail && unit === tail) {
+          states.push(grownState(grownTail, hushed));
+          continue;
+        }
         const running = unit.runningInput && !unit.answered && !unit.tailClosed;
         const working = running && !hushed;
         const chosen = folds.chosen?.(unit.turnId);
@@ -1823,9 +1863,27 @@ export class DisplayProjector {
       byDefault: () => state.defaultOpen ?? false,
       keepMounted: () => state.keepMounted ?? false,
     };
-    const rebuiltTail = buildDisplayRows(rows.slice(tail.start, tail.end), state.runningInput, replayFolds, localProcessOf, context, {
+    const rebuiltTail = buildDisplayRows(grownTail ? grownTail.rows : rows.slice(tail.start, tail.end), state.runningInput, replayFolds, localProcessOf, context, {
       initialHushed: state.hushedIn,
     });
+    if (grownTail) {
+      const { working, open } = state as ReturnType<typeof grownState>;
+      Object.assign(tail, {
+        end: rows.length,
+        shapes: grownTail.shapes,
+        answered: grownTail.answered,
+        tailClosed: grownTail.tailClosed,
+        hasDetails: grownTail.hasDetails,
+        runningInput: state.runningInput,
+        hushedIn: state.hushedIn,
+        working,
+        chosen: state.chosen,
+        said: state.said,
+        keepMounted: state.keepMounted,
+        defaultOpen: state.defaultOpen,
+        open,
+      });
+    }
     if (processOf) {
       // The persistent process map keeps its settled prefix. Only the tail's
       // ownership entries leave and re-enter on a streaming frame.
@@ -1865,6 +1923,7 @@ export class DisplayProjector {
     const projectionHint: ProjectionHint | undefined = hint || rowHint
       ? {
           dirtyIndex: hint?.dirtyIndex ?? rowHint?.dirtyIndex,
+          ...(hint?.prevRows ?? rowHint?.prevRows) !== undefined ? { prevRows: hint?.prevRows ?? rowHint?.prevRows } : {},
           ...(hint?.foldsToken !== undefined ? { foldsToken: hint.foldsToken } : {}),
           ...(hint?.reuseArrays === true ? { reuseArrays: true } : {}),
           ...(hint?.version ?? rowHint?.version) !== undefined ? { version: hint?.version ?? rowHint?.version } : {},

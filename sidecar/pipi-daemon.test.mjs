@@ -8,6 +8,21 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { connectDaemon } from "./daemon-client.mjs";
 
+/** A boot-time agent probe can still be writing its cache while a daemon test
+ *  tears down; remove once it has settled instead of racing the child. */
+const removeTmp = async (dir) => {
+  for (let attempt = 0; attempt < 40; attempt++) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      if (error.code !== "ENOTEMPTY" && error.code !== "EBUSY") throw error;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
+};
+
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DAEMON_SCRIPT = path.join(__dirname, "pipi-daemon.mjs");
@@ -1687,7 +1702,7 @@ test("external-agent bridge saves sessionFile up front and drains queued steerin
   const agentDir = path.join(tmp, "agent");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
-  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  t.after(() => removeTmp(tmp));
 
   const config = {
     cwd: workDir,
@@ -3754,6 +3769,7 @@ test("deep prewarm negotiates ACP standby with preferred model/effort, caches ca
     const file = path.join(tmp, name);
     const code = `#!/usr/bin/env node
 import fs from "node:fs";
+
 const LOG = ${JSON.stringify(logFile)};
 const record = (m) => fs.appendFileSync(LOG, JSON.stringify(m) + "\\n");
 let seq = 0;
@@ -5218,4 +5234,290 @@ test("Pi persona get_entries overlays message_edit versions and scrubs silent ed
   const trailingSilent = resp.data.entries.at(-1)?.message;
   assert.equal(trailingSilent?.silentEdit, true);
   assert.equal(trailingSilent?.content.find((b) => b.type === "text")?.text, "");
+});
+
+// ── Workspace hygiene, registry resilience & Super Agent rediscovery ───────
+
+/** Waits until `probe()` is truthy, without borrowing a daemon's own wait loop. */
+async function waitFor(probe, timeoutMs = 15_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await probe()) return true;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error("Timed out waiting for condition");
+}
+
+test("workspaces_list never names a temp, deleted, or child-only folder, and open projects lead", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-workspaces-hygiene-"));
+  const homeDir = path.join(tmp, "home");
+  const openProject = path.join(tmp, "open-project");
+  const ranIn = path.join(tmp, "ran-in");
+  const childOnly = path.join(tmp, "child-only");
+  const goneProject = path.join(tmp, "gone-project");
+  const tempRun = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-ws-w04-"));
+  for (const dir of [openProject, ranIn, childOnly, goneProject]) fs.mkdirSync(dir, { recursive: true });
+  fs.rmSync(goneProject, { recursive: true, force: true });
+  const ctrl = await openControl(homeDir, { HOME: tmp, PIPI_DAEMON_POOL: "0" });
+  t.after(() => {
+    ctrl.client.close();
+    try {
+      process.kill(JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid, "SIGTERM");
+    } catch {}
+  });
+  await configureMockAgents(ctrl, writeMockAgent(tmp));
+
+  const { session: parent } = await ctrl.call("start_session", { input: { title: "user work", agentId: "pi", cwd: ranIn } });
+  await ctrl.waitUntil(() => ctrl.sessions.get(parent.id));
+  // A child run in a real folder must never fabricate a workspace entry of its own.
+  const { session: child } = await ctrl.call("start_session", { input: { title: "child work", agentId: "pi", cwd: childOnly, parentId: parent.id } });
+  await ctrl.waitUntil(() => ctrl.sessions.get(child.id));
+  // A child run in a temp folder is excluded whether it is open, typed, or inferred.
+  await ctrl.call("start_session", { input: { title: "temp child", agentId: "pi", cwd: tempRun, parentId: parent.id } });
+  await ctrl.call("workspaces", { paths: [openProject, goneProject, tempRun] });
+
+  const ext = await ctrl.call("external_token");
+  const res = await fetch(ext.url, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${ext.token}` },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "workspaces_list", arguments: {} } }),
+  });
+  const { workspaces } = JSON.parse((await res.json()).result.content[0].text);
+  assert.deepEqual(
+    workspaces.map((w) => [w.path, w.open, w.sessions]),
+    [
+      [openProject, true, 0],
+      [ranIn, false, 1],
+    ],
+  );
+  for (const path of [goneProject, tempRun, childOnly]) {
+    assert.ok(!workspaces.some((w) => w.path === path), `${path} must not reach an agent`);
+  }
+  assert.ok(workspaces.every((w) => fs.statSync(w.path).isDirectory()), "every cwd an agent receives exists on disk");
+});
+
+test("workspace_health reads missing folders and settled temp runs; prune_stale retires only those", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-workspace-health-"));
+  const homeDir = path.join(tmp, "home");
+  const listed = path.join(tmp, "listed-project");
+  const unplugged = path.join(tmp, "unplugged-drive");
+  const tempRun = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-ws-stale-"));
+  fs.mkdirSync(listed, { recursive: true });
+  const ctrl = await openControl(homeDir, { HOME: tmp, PIPI_DAEMON_POOL: "0" });
+  t.after(() => {
+    ctrl.client.close();
+    try {
+      process.kill(JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid, "SIGTERM");
+    } catch {}
+  });
+  await configureMockAgents(ctrl, writeMockAgent(tmp));
+  await ctrl.call("workspaces", { paths: [listed, unplugged] });
+
+  const { session: stale } = await ctrl.call("start_session", { input: { title: "temp work", agentId: "pi", cwd: tempRun } });
+  const { session: persona } = await ctrl.call("start_session", { input: { persona: true, agentId: "pi" } });
+  await ctrl.waitUntil(() => ctrl.sessions.get(stale.id) && ctrl.sessions.get(persona.id));
+  await ctrl.waitUntil(() => ctrl.sessions.get(stale.id)?.starting !== true);
+  fs.rmSync(tempRun, { recursive: true, force: true });
+
+  const health = await ctrl.call("workspace_health", { workspaces: [listed, unplugged] });
+  assert.deepEqual(health.missingWorkspaces, [unplugged]);
+  assert.deepEqual(health.ephemeralWorkspaces, []);
+  assert.ok(health.staleSessionIds.includes(stale.id), "a settled run in a deleted temp folder is stale");
+  assert.equal(health.staleSessionCount, health.staleSessionIds.length);
+  assert.equal(health.staleSessionIds.includes(persona.id), false, "a Super Agent is never stale");
+  const tempHealth = await ctrl.call("workspace_health", { workspaces: [tempRun] });
+  assert.deepEqual(tempHealth.ephemeralWorkspaces, [tempRun], "a temp folder still in the UI's list is named");
+
+  const pruned = await ctrl.call("prune_stale", {});
+  assert.ok(pruned.removedSessions >= 1);
+  assert.equal(ctrl.sessions.get(stale.id), undefined);
+  assert.ok(ctrl.sessions.get(persona.id), "a Super Agent is never pruned");
+  await ctrl.waitUntil(() => ctrl.events.some((event) => event.type === "session_removed" && event.sessionId === stale.id));
+  const registry = fs.readFileSync(path.join(homeDir, "sessions.jsonl"), "utf8");
+  assert.equal(registry.includes(stale.id), false, "the compacted registry no longer holds the skeleton");
+  assert.ok(registry.includes(persona.id), "the Super Agent's record survives");
+});
+
+test("a 0-byte registry recovers from sessions.jsonl.bak, a total wipe rediscovers Super Agents from disk, and a deleted one never returns", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-registry-resilience-"));
+  const homeDir = path.join(tmp, "home");
+  const registryFile = path.join(homeDir, "sessions.jsonl");
+  const backupFile = path.join(homeDir, "sessions.jsonl.bak");
+  const daemonPid = () => JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid;
+  const kill = (signal) => {
+    try {
+      process.kill(daemonPid(), signal);
+    } catch {}
+  };
+  const open = () => openControl(homeDir, { HOME: tmp, PIPI_REGISTRY_COMPACT_LINES: "1", PIPI_DAEMON_POOL: "0" });
+
+  let ctrl = await open();
+  t.after(async () => {
+    ctrl.client.close();
+    kill("SIGTERM");
+  });
+  await configureMockAgents(ctrl, writeMockAgent(tmp));
+
+  const created = [];
+  for (const name of ["Nova", "Rex", "Zed"]) {
+    const personaId = name.toLowerCase();
+    const { session } = await ctrl.call("start_session", { input: { persona: true, personaId, agentId: "pi", personaName: name } });
+    await ctrl.waitUntil(() => ctrl.sessions.get(session.id));
+    created.push({ id: session.id, personaId: session.personaId, title: name });
+  }
+  // Addressed appends compact often; the backup holds the last verified snapshot.
+  await waitFor(() => {
+    try {
+      return created.every((persona) => fs.readFileSync(backupFile, "utf8").includes(persona.id));
+    } catch {
+      return false;
+    }
+  });
+  assert.equal(fs.statSync(backupFile).mode & 0o777, 0o600, "the last-known-good registry is owner-only");
+
+  // Simulate the incident: the daemon dies, then sessions.jsonl is truncated to 0 bytes.
+  ctrl.client.close();
+  kill("SIGKILL");
+  assert.equal(await waitForPidGone(daemonPid()), true);
+  fs.truncateSync(registryFile, 0);
+  ctrl = await open();
+  for (const persona of created) {
+    assert.ok(ctrl.sessions.get(persona.id)?.persona, `${persona.title} comes back from sessions.jsonl.bak`);
+  }
+
+  // The total wipe: both files gone. persona.json + PERSONA.md are enough.
+  ctrl.client.close();
+  kill("SIGKILL");
+  assert.equal(await waitForPidGone(daemonPid()), true);
+  fs.rmSync(registryFile, { force: true });
+  fs.rmSync(backupFile, { force: true });
+  ctrl = await open();
+  await ctrl.waitUntil(() => created.every((persona) => [...ctrl.sessions.values()].some((s) => s.persona && s.personaId === persona.personaId)));
+  for (const persona of created) {
+    const recovered = [...ctrl.sessions.values()].find((s) => s.persona && s.personaId === persona.personaId);
+    assert.ok(recovered, `${persona.title} is rediscovered from its folder`);
+    assert.equal(recovered.title, persona.title);
+    assert.equal(recovered.status, "idle");
+    assert.equal(recovered.loaded, false);
+    assert.equal(recovered.depth, 0);
+    assert.equal(recovered.parentId, undefined);
+    const manifestPath = path.join(homeDir, "personas", persona.personaId, "persona.json");
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    assert.equal(manifest.version, 1);
+    assert.equal(manifest.personaId, persona.personaId);
+    assert.equal(manifest.sessionId, recovered.id);
+    assert.equal(manifest.title, persona.title);
+    assert.equal(manifest.token, undefined, "the manifest carries no bearer token");
+    assert.equal(fs.statSync(manifestPath).mode & 0o777, 0o600);
+  }
+
+  // A deleted Super Agent takes its folder with it, so rediscovery cannot invent it again.
+  const rex = [...ctrl.sessions.values()].find((s) => s.persona && s.personaId === "rex");
+  assert.ok(rex);
+  const rexDir = rex.cwd;
+  await ctrl.call("persona_delete", { sessionId: rex.id });
+  assert.equal(fs.existsSync(rexDir), false, "persona_delete removes the folder");
+  ctrl.client.close();
+  kill("SIGTERM");
+  assert.equal(await waitForPidGone(daemonPid()), true);
+  ctrl = await open();
+  await ctrl.waitUntil(() => [...ctrl.sessions.values()].some((s) => s.persona));
+  assert.equal([...ctrl.sessions.values()].some((s) => s.persona && s.personaId === "rex"), false, "a deleted Super Agent never resurrects");
+  assert.ok([...ctrl.sessions.values()].some((s) => s.personaId === "nova"));
+  assert.ok([...ctrl.sessions.values()].some((s) => s.personaId === "zed"));
+});
+
+test("P1-10: persona_delete waits for the agent process to exit before removing its folder", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-persona-delete-exit-"));
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const mockBin = writeMockAgent(tmp);
+  const isAlive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const ctrl = await openControl(homeDir, { HOME: tmp });
+  t.after(async () => {
+    ctrl.client.close();
+    try {
+      process.kill(JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid, "SIGTERM");
+    } catch {}
+  });
+  await configureMockAgents(ctrl, mockBin);
+
+  const pip = (await ctrl.call("start_session", { input: { persona: true, personaId: "default", personaName: "Pip", agentId: "pi" } })).session;
+  const rex = (await ctrl.call("start_session", { input: { persona: true, personaId: "rex", personaName: "Rex", agentId: "pi" } })).session;
+  assert.ok(pip?.id && rex?.id);
+  const rexDir = rex.cwd;
+
+  // Load Rex's process so persona_delete has a live child to reap. The mock
+  // names its transcript after its pid, which identifies that one process.
+  await ctrl.call("send", { sessionId: rex.id, message: "echo:warm" });
+  await ctrl.waitUntil(() => ctrl.sessions.get(rex.id)?.status === "idle");
+  await ctrl.waitUntil(() => /sess-\d+-/.test(ctrl.sessions.get(rex.id)?.file ?? ""));
+  const agentPid = Number(/sess-(\d+)-/.exec(ctrl.sessions.get(rex.id).file)[1]);
+  assert.ok(agentPid > 0 && isAlive(agentPid), "the persona's agent process is running before delete");
+
+  await ctrl.call("persona_delete", { sessionId: rex.id });
+  assert.equal(fs.existsSync(rexDir), false, "the persona folder is gone");
+  assert.equal(isAlive(agentPid), false, "the process exited before the folder was removed");
+  assert.equal(ctrl.sessions.has(rex.id), false);
+
+  const instance = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8"));
+  ctrl.client.close();
+  process.kill(instance.pid, "SIGTERM");
+  await ctrl.waitUntil(() => !fs.existsSync(path.join(homeDir, "daemon.json")), 5_000);
+
+  const restarted = await openControl(homeDir, { HOME: tmp });
+  t.after(() => {
+    restarted.client.close();
+    try {
+      process.kill(JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid, "SIGTERM");
+    } catch {}
+  });
+  t.after(() => removeTmp(tmp));
+  assert.equal([...restarted.sessions.values()].some((session) => session.personaId === "rex"), false, "a deleted persona never resurrects");
+});
+
+test("P1-8: agent_end drops the worktree diff cache so a post-turn edit reads dirty", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-worktree-diff-evict-"));
+  const homeDir = path.join(tmp, "home");
+  const repo = path.join(tmp, "repo");
+  fs.mkdirSync(repo, { recursive: true });
+  await execFileAsync("git", ["init"], { cwd: repo });
+  fs.writeFileSync(path.join(repo, "README.md"), "test\n");
+  await execFileAsync("git", ["add", "README.md"], { cwd: repo });
+  await execFileAsync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "initial"], { cwd: repo });
+  const mockBin = writeMockAgent(tmp);
+  const ctrl = await openControl(homeDir, { HOME: tmp, PIPI_DAEMON_POOL: "0" });
+  t.after(() => {
+    ctrl.client.close();
+    try {
+      process.kill(JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid, "SIGTERM");
+    } catch {}
+  });
+  await configureMockAgents(ctrl, mockBin);
+  const { session } = await ctrl.call("start_session", { input: { title: "diff cache", agentId: "pi", cwd: repo, worktree: true } });
+  await ctrl.waitUntil(() => Boolean(ctrl.sessions.get(session.id)?.worktree?.path));
+  const worktreePath = ctrl.sessions.get(session.id).worktree.path;
+
+  await ctrl.call("send", { sessionId: session.id, message: "slow:600:done" });
+  await ctrl.waitUntil(() => ctrl.sessions.get(session.id)?.status === "working");
+  const before = (await ctrl.call("tool", { name: "session_read", args: { session: session.id } })).result;
+  assert.equal(before.diff?.dirty, false, "the worktree starts clean and the read caches that answer");
+  const cachedAt = Date.now();
+
+  fs.writeFileSync(path.join(worktreePath, "late.txt"), "written while the turn ran\n");
+  await ctrl.waitUntil(() => ctrl.sessions.get(session.id)?.status === "idle", 10_000);
+  assert.ok(Date.now() - cachedAt < 1_900, "the stale-clean answer is still inside the 2s TTL window");
+  const after = (await ctrl.call("tool", { name: "session_read", args: { session: session.id } })).result;
+  assert.equal(after.diff?.dirty, true, "the post-agent_end read must not serve the stale clean diff");
+  assert.match(after.diff?.statusShort ?? "", /late\.txt/);
+  t.after(() => removeTmp(tmp));
 });

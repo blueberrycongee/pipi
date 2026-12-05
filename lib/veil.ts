@@ -189,18 +189,24 @@ export function finishVeilPass(v: RowVeil): void {
 
 /** Continuous CJK text has no spaces to take turns on: the wave steps through it a few glyphs at a time. */
 const CJK_WAVE_STEP_CHARS = 3;
-const UNSPACED_SCRIPT = /[\u2E80-\u9FFF\u3000-\u303F\uF900-\uFAFF\uAC00-\uD7AF\uFF00-\uFFEF\u{20000}-\u{2EBEF}]/u;
-
 function charWidthAt(text: string, at: number): number {
   const first = text.charCodeAt(at);
   const second = text.charCodeAt(at + 1);
   return first >= 0xd800 && first <= 0xdbff && second >= 0xdc00 && second <= 0xdfff ? 2 : 1;
 }
 
+/** The unspaced-script ranges as number comparisons, so the per-glyph check allocates nothing. */
 function isUnspacedScriptAt(text: string, at: number): boolean {
   const cp = text.codePointAt(at);
   if (cp === undefined || (cp >= 0xd800 && cp <= 0xdfff)) return false;
-  return UNSPACED_SCRIPT.test(String.fromCodePoint(cp));
+  return (
+    (cp >= 0x2e80 && cp <= 0x9fff) ||
+    (cp >= 0x3000 && cp <= 0x303f) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xac00 && cp <= 0xd7af) ||
+    (cp >= 0xff00 && cp <= 0xffef) ||
+    (cp >= 0x20000 && cp <= 0x2ebef)
+  );
 }
 
 /** Starts inside one whitespace-delimited token: whole for a Latin word, every few glyphs through a CJK run. */
@@ -235,6 +241,23 @@ function waveTokenStarts(piece: string, start: number, end: number): number[] {
   return starts;
 }
 
+/** One `\s` test as char codes (exactly the RegExp whitespace set), so the scan allocates no slice and starts no regex. */
+function isWhitespaceCode(code: number): boolean {
+  return (
+    code === 0x20 ||
+    (code >= 0x09 && code <= 0x0d) ||
+    code === 0xa0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000 ||
+    code === 0xfeff
+  );
+}
+
 /**
  * Where each word of an appended `piece` starts fading, by its offset in the
  * chunk, in ms from the chunk's arrival: every word takes its turn, the first
@@ -246,8 +269,8 @@ export function waveOf(piece: string): { last: number; at: Map<number, number> }
   let at = 0;
   while (at < piece.length) {
     // A word runs to the space after it, so a word and the gap before the next fade as one.
-    const next = piece.slice(at).search(/\s/);
-    const stop = next === -1 ? piece.length : at + next;
+    let stop = at;
+    while (stop < piece.length && !isWhitespaceCode(piece.charCodeAt(stop))) stop++;
     if (stop > at) {
       for (const word of waveTokenStarts(piece, at, stop)) words.push(word);
     }
@@ -322,6 +345,14 @@ export function advanceElemVeil(v: RowVeil, elemKey: string, text: string, now: 
 }
 
 /**
+ * The last `now` each chunk array was pruned at. `chunkAlpha` runs once per
+ * span, but a frame's spans share one `now`, and re-pruning the same chunks at
+ * the same `now` is a no-op: peaks only ever rise, so the retained set and the
+ * returned boost come out identical. Only the frame's first prune walks.
+ */
+const lastPruneAt = new WeakMap<VeilChunk[], number>();
+
+/**
  * Prunes settled chunks in place at `now`, matching the per-frame
  * `ElemVeil::advance` retain (`elapsed * boost < duration_ms`). Mutating in
  * place keeps `chunkAlpha` monotonic across intermediate animation frames even
@@ -331,6 +362,7 @@ export function advanceElemVeil(v: RowVeil, elemKey: string, text: string, now: 
  */
 export function pruneSettledChunks(chunks: VeilChunk[], now: number): number {
   if (chunks.length === 0) return 1;
+  if (lastPruneAt.get(chunks) === now) return veilBoost(chunks.length);
   const initialBoost = veilBoost(chunks.length);
   let write = 0;
   for (let i = 0; i < chunks.length; i++) {
@@ -342,6 +374,7 @@ export function pruneSettledChunks(chunks: VeilChunk[], now: number): number {
     }
   }
   chunks.length = write;
+  lastPruneAt.set(chunks, now);
   return veilBoost(chunks.length);
 }
 

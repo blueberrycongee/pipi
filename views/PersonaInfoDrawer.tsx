@@ -1,4 +1,4 @@
-import { cleanup, createAnimatedValue, effect, reduceMotion, Scroll, signal, Text, untracked, View } from "nsh";
+import { Animated, batch, cleanup, type CompositeAnimation, computed, createAnimatedValue, effect, type JSX, Overlay, type Point, reduceMotion, Scroll, signal, Text, untracked, View, type ViewRef } from "nsh";
 import type { ContextMenuEvent } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import { Menu } from "nsh/desktop";
@@ -6,10 +6,21 @@ import { runsSummary, sourceIcon, standing, triggersForPersona } from "../lib/au
 import { tf, tr } from "../lib/i18n";
 import { topBarHeight } from "../lib/layout";
 import type { Trigger } from "../pi/triggers";
-import { activePersonaSession, currentView, focusComposer, isPersonaSession, openLocalFile, setDraft } from "../store/app";
+import {
+  activePersonaSession,
+  currentView,
+  focusComposer,
+  isCompareOpen,
+  isPaletteOpen,
+  isPersonaSession,
+  isRunning,
+  openLocalFile,
+  setDraft,
+  underlyingView,
+} from "../store/app";
 import { backend } from "../store/backend";
 import { isSplitOpen } from "../store/split";
-import { automations, automationsPaused, openAutomationCreate, openAutomationDetail, personaDrawerOpen, setAutomationEnabled, setAutomationsPaused, setPersonaDrawerOpen } from "../store/triggers";
+import { automations, automationsPaused, isAutomationModalOpen, openAutomationCreate, openAutomationDetail, personaDrawerOpen, setAutomationEnabled, setAutomationsPaused, setPersonaDrawerOpen } from "../store/triggers";
 import {
   clampPersonaDrawerWidth,
   personaDrawerWidth,
@@ -21,22 +32,40 @@ import {
 import { IconButton } from "../ui/Button";
 import { Switch } from "../ui/Controls";
 import { Icon, type IconName } from "../ui/Icon";
-import { EASING } from "../ui/motion";
+import { animateLayoutPass, EASING, keepLast, LayerActive, type LayoutPassConfig } from "../ui/motion";
 import { FOCUS_RING, PRESS } from "../ui/styles";
 import { uiHeight, uiIconSize, uiMinHeight, uiType } from "../ui/typography";
 import { OwnerAvatar, personaOf, triggerMenu } from "./AutomationModal";
-import { personaRunSummary } from "./PersonaHeader";
-import { openPersonaPanel } from "./PersonaSettingsModal";
+import { personaCapsuleRef, personaRunSummary } from "./PersonaHeader";
+import { isPersonaPanelOpen, openPersonaPanel } from "./PersonaSettingsModal";
 
 /** The primary pane's width from which the drawer docks beside the chat instead of over it. */
 const DOCK_MIN_WIDTH = 820;
+/** Dragging the edge this far past the minimum width folds the drawer, as the sidebar folds (`SidebarSplit`). */
+const DRAWER_COLLAPSE_PULL = 56;
+/** Coming back within this much of the minimum in the same drag opens it again. */
+const DRAWER_REOPEN_PULL = 18;
+/** A release this close to the minimum while flung toward it at this speed (pt/s) folds it too. */
+const DRAWER_FLING_ZONE = 10;
+const DRAWER_FLING_SPEED = 420;
 
 /** The drawer is open over the chat (a split, or a narrow pane): Escape closes it first. */
 const overlaid = signal(false);
 export const isPersonaDrawerOverlaid = () => overlaid();
 
-/** Whether the drawer shows now: open, and the conversation in front is a Super Agent's. */
-export const personaDrawerVisible = () => personaDrawerOpen() && isPersonaSession() && currentView().name === "chat";
+/**
+ * Whether the drawer shows now: open, and the conversation under the window is
+ * a Super Agent's. Settings lays over the chat without taking the drawer away:
+ * it is still there, in place, when Settings closes.
+ */
+export const personaDrawerVisible = () => personaDrawerOpen() && isPersonaSession() && underlyingView().name === "chat";
+
+/**
+ * Test/perf probe: `mounts` counts the drawer coming into being, `entrances`
+ * every open that played its entrance (Reduced Motion's settled opens are not
+ * entrances). `Harness` mirrors it to storage.
+ */
+export const personaDrawerProbe = { mounts: 0, entrances: 0 };
 
 /** ⌘⇧I: the drawer of the Super Agent in front, open or closed. Elsewhere it does nothing. */
 export function togglePersonaDrawerHere() {
@@ -102,64 +131,253 @@ function LinkRow(props: { testID: string; icon: IconName; label: string; detail?
  * otherwise laid over the conversation's right side, so the split's own
  * measure never moves. Mounted the first time it opens (`LazyMount` in
  * `Shell`); it hides, never unmounts, when another surface comes forward.
+ * Settings is not one: it lays over the window and the drawer stays where it
+ * is, out of reach of keys and Escape until Settings closes.
  */
 export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
-  const persona = () => activePersonaSession();
+  // Held through the exit: a drawer leaving for an ordinary session keeps the face it had, never Pip's.
+  const persona = keepLast(activePersonaSession);
   const personaId = () => persona()?.personaId ?? "default";
-  const info = () => personaOf(personaId());
-  const mine = () => triggersForPersona(automations(), personaId());
+  const info = computed(() => personaOf(personaId()));
+  const mine = computed(() => triggersForPersona(automations(), personaId()));
+  const runSummary = computed(() => personaRunSummary());
   const docked = () => !isSplitOpen() && props.primaryWidth() >= DOCK_MIN_WIDTH;
 
   effect(() => {
-    const over = personaDrawerVisible() && !docked();
+    const over = personaDrawerVisible() && !docked() && currentView().name === "chat";
     untracked(() => overlaid.set(over));
   });
   cleanup(() => overlaid.set(false));
 
-  // Its own fade and slide, on the compositor: never a window-wide layout animation under a running chat.
-  const start = untracked(personaDrawerVisible);
-  const laid = signal(start);
-  const opacity = createAnimatedValue(start ? 1 : 0);
-  const slide = createAnimatedValue(start ? 0 : 12);
-  let was = start;
+  // Its controls take keys only while it is the thing in front: never under Settings or a window-wide layer.
+  const drawerInteractive = () =>
+    personaDrawerVisible() &&
+    currentView().name === "chat" &&
+    !isPaletteOpen() &&
+    !isCompareOpen() &&
+    !isAutomationModalOpen() &&
+    !isPersonaPanelOpen();
+
+  // Open and close as the sidebar does on the other side (`SidebarSplit` in
+  // `Shell`): docked, a slot whose width springs open over a fixed-width
+  // surface that fades and slides in, so the conversation beside it never
+  // re-wraps mid-way; over the chat, the surface alone fades and slides. A
+  // running chat never wears a layout animation: its slot moves in one step.
+  const initiallyVisible = untracked(personaDrawerVisible);
+  // Already open when it comes into being: `LazyMount`'s first open, which enters like every later one.
+  const entersOnMount = initiallyVisible && !untracked(reduceMotion);
+  const settledAtMount = initiallyVisible && !entersOnMount;
+  const slotOpen = signal(settledAtMount);
+  const laid = signal(initiallyVisible);
+  const transitioning = signal(entersOnMount);
+  const opacity = createAnimatedValue(settledAtMount ? 1 : 0);
+  const slide = createAnimatedValue(settledAtMount ? 0 : untracked(docked) ? 16 : 32);
+  personaDrawerProbe.mounts += 1;
+
+  let drawerAnim: CompositeAnimation | null = null;
+  let settleTimer: ReturnType<typeof setTimeout> | undefined;
+  let openFrame: number | undefined;
   let seq = 0;
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  let was = initiallyVisible;
+
+  const halt = () => {
+    if (openFrame !== undefined) cancelAnimationFrame(openFrame);
+    openFrame = undefined;
+    clearTimeout(settleTimer);
+    settleTimer = undefined;
+    drawerAnim?.stop();
+    drawerAnim = null;
+  };
+  cleanup(halt);
+
+  const settle = (ms: number, then: () => void) => {
+    const mineSeq = seq;
+    settleTimer = setTimeout(() => {
+      settleTimer = undefined;
+      if (seq === mineSeq) then();
+    }, ms);
+  };
+
+  /** A window-wide layout pass for the docked slot — and only when no chat is
+   * running: a live transcript's list lays out in that same pass and would be
+   * re-laid mid-stream. A running chat moves its slot in one step instead. */
+  const layoutPass = (config: LayoutPassConfig) => {
+    if (!untracked(isRunning)) {
+      animateLayoutPass(config);
+    }
+  };
+
+  /** `wasLaid`: the surface is still on screen from a close under way, so it turns back from where it is. */
+  const runOpen = (wasLaid: boolean) => {
+    personaDrawerProbe.entrances += 1;
+    transitioning.set(true);
+    if (!untracked(docked)) {
+      if (!wasLaid) {
+        opacity.set(0);
+        slide.set(32);
+      }
+      batch(() => {
+        laid.set(true);
+        slotOpen.set(true);
+      });
+      drawerAnim = Animated.parallel([
+        Animated.timing(opacity, { toValue: 1, duration: 200, easing: EASING.signature }),
+        Animated.spring(slide, { toValue: 0, stiffness: 340, damping: 34, mass: 1 }),
+      ]);
+      void drawerAnim.start();
+      settle(220, () => transitioning.set(false));
+    } else if (untracked(isRunning)) {
+      if (!wasLaid) {
+        opacity.set(0);
+        slide.set(16);
+      }
+      batch(() => {
+        laid.set(true);
+        slotOpen.set(true);
+      });
+      drawerAnim = Animated.parallel([
+        Animated.timing(opacity, { toValue: 1, duration: 180, easing: EASING.signature }),
+        Animated.timing(slide, { toValue: 0, duration: 180, easing: EASING.signature }),
+      ]);
+      void drawerAnim.start();
+      settle(195, () => transitioning.set(false));
+    } else {
+      layoutPass({
+        duration: 260,
+        update: { type: "spring", springDamping: 0.96 },
+        create: { type: "easeOut", property: "opacity", duration: 180 },
+        delete: { type: "easeIn", property: "opacity", duration: 140 },
+      });
+      if (!wasLaid) {
+        opacity.set(0.38);
+        slide.set(16);
+      }
+      batch(() => {
+        laid.set(true);
+        slotOpen.set(true);
+      });
+      drawerAnim = Animated.parallel([
+        Animated.timing(opacity, { toValue: 1, duration: 220, easing: EASING.signature }),
+        Animated.spring(slide, { toValue: 0, stiffness: 340, damping: 34, mass: 1 }),
+      ]);
+      void drawerAnim.start();
+      settle(275, () => transitioning.set(false));
+    }
+  };
+
+  const runClose = () => {
+    transitioning.set(true);
+    if (!untracked(docked)) {
+      drawerAnim = Animated.parallel([
+        Animated.timing(opacity, { toValue: 0, duration: 150, easing: EASING.exit }),
+        Animated.timing(slide, { toValue: 24, duration: 165, easing: EASING.exit }),
+      ]);
+      void drawerAnim.start();
+      settle(175, () =>
+        batch(() => {
+          transitioning.set(false);
+          laid.set(false);
+          slotOpen.set(false);
+        }),
+      );
+    } else if (untracked(isRunning)) {
+      // The slot stays open under the fade: its width goes in one step at the end, never animated.
+      drawerAnim = Animated.parallel([
+        Animated.timing(opacity, { toValue: 0, duration: 140, easing: EASING.exit }),
+        Animated.timing(slide, { toValue: 16, duration: 140, easing: EASING.exit }),
+      ]);
+      void drawerAnim.start();
+      settle(155, () =>
+        batch(() => {
+          slotOpen.set(false);
+          laid.set(false);
+          transitioning.set(false);
+        }),
+      );
+    } else {
+      layoutPass({
+        duration: 200,
+        update: { type: "spring", springDamping: 0.98 },
+        create: { type: "easeOut", property: "opacity", duration: 150 },
+        delete: { type: "easeIn", property: "opacity", duration: 120 },
+      });
+      slotOpen.set(false);
+      drawerAnim = Animated.parallel([
+        Animated.timing(opacity, { toValue: 0, duration: 165, easing: EASING.exit }),
+        Animated.timing(slide, { toValue: 12, duration: 185, easing: EASING.exit }),
+      ]);
+      void drawerAnim.start();
+      settle(205, () =>
+        batch(() => {
+          transitioning.set(false);
+          laid.set(false);
+        }),
+      );
+    }
+  };
+
+  // The first open lands one frame at width 0, then opens like any other.
+  if (entersOnMount) {
+    openFrame = requestAnimationFrame(() => {
+      openFrame = undefined;
+      runOpen(false);
+    });
+  }
+
   effect(() => {
     const on = personaDrawerVisible();
-    if (on === was) return;
-    was = on;
-    const mine = ++seq;
-    clearTimeout(timer);
-    void opacity.stop();
-    void slide.stop();
-    if (untracked(reduceMotion)) {
-      opacity.set(on ? 1 : 0);
-      slide.set(0);
-      laid.set(on);
-      return;
-    }
-    if (on) {
-      laid.set(true);
-      void opacity.timing(1, { duration: 180, easing: EASING.signature });
-      void slide.timing(0, { duration: 180, easing: EASING.signature });
-    } else {
-      void opacity.timing(0, { duration: 140, easing: EASING.exit });
-      void slide.timing(12, { duration: 140, easing: EASING.exit });
-      timer = setTimeout(() => {
-        if (seq === mine) laid.set(false);
-      }, 140);
-    }
+    untracked(() => {
+      if (on === was) return;
+      was = on;
+      seq += 1;
+      const firstPending = openFrame !== undefined;
+      const wasLaid = laid() && !firstPending;
+      halt();
+      if (reduceMotion()) {
+        batch(() => {
+          slotOpen.set(on);
+          laid.set(on);
+          transitioning.set(false);
+        });
+        opacity.set(on ? 1 : 0);
+        slide.set(0);
+        return;
+      }
+      if (on) runOpen(wasLaid);
+      else if (firstPending) {
+        batch(() => {
+          laid.set(false);
+          slotOpen.set(false);
+          transitioning.set(false);
+        });
+      } else runClose();
+    });
   });
-  cleanup(() => clearTimeout(timer));
+
+  // Open across a change of standing (the pane crossing 820pt, a split opening or closing): it stays open in the new one.
+  effect(() => {
+    docked();
+    untracked(() => {
+      if (!personaDrawerVisible() || openFrame !== undefined) return;
+      batch(() => {
+        slotOpen.set(true);
+        laid.set(true);
+      });
+    });
+  });
 
   // The drawer's own width: a drag on its left edge holds a live figure, and
   // the release remembers it. Double-pressing that edge returns the default.
+  // Dragged on past the minimum (or flung at it) the drawer folds, keeping the
+  // width it had before the drag for its next open — the sidebar's gesture.
   const dragging = signal(false);
   const hovered = signal(false);
   const liveWidth = signal<number | null>(null);
   const panX = createAnimatedValue(0);
   let startPageX = 0;
   let startWidth = PERSONA_DRAWER_DEFAULT_WIDTH;
+  let preDragWidth = PERSONA_DRAWER_DEFAULT_WIDTH;
+  let collapsedInDrag = false;
   let lastDeltaX = 0;
   let pressClickCount = 0;
   let dragMoved = false;
@@ -184,19 +402,48 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
     if (!untracked(dragging)) return;
     lastDeltaX = deltaX;
     if (Math.abs(deltaX) >= 4) dragMoved = true;
-    liveWidth.set(widthFor(startWidth - deltaX));
+    const raw = startWidth - deltaX;
+    if (!collapsedInDrag) {
+      if (raw <= PERSONA_DRAWER_MIN_WIDTH - DRAWER_COLLAPSE_PULL) {
+        collapsedInDrag = true;
+        liveWidth.set(PERSONA_DRAWER_MIN_WIDTH);
+        setPersonaDrawerOpen(false);
+        return;
+      }
+      liveWidth.set(widthFor(raw));
+    } else if (raw >= PERSONA_DRAWER_MIN_WIDTH - DRAWER_REOPEN_PULL) {
+      collapsedInDrag = false;
+      liveWidth.set(widthFor(raw));
+      setPersonaDrawerOpen(true);
+    }
   };
-  const finishDrag = (deltaX = lastDeltaX) => {
+  const finishDrag = (deltaX = lastDeltaX, velocityX = 0) => {
     if (!untracked(dragging)) return;
     dragging.set(false);
     panActive = false;
     clearHover();
     hovered.set(false);
-    const next = widthFor(startWidth - deltaX);
+    const raw = startWidth - deltaX;
     liveWidth.set(null);
-    setPersonaDrawerWidth(next);
+    if (collapsedInDrag) {
+      collapsedInDrag = false;
+      setPersonaDrawerWidth(preDragWidth);
+      return;
+    }
+    if (raw < PERSONA_DRAWER_MIN_WIDTH + DRAWER_FLING_ZONE && velocityX > DRAWER_FLING_SPEED) {
+      setPersonaDrawerWidth(preDragWidth);
+      setPersonaDrawerOpen(false);
+      return;
+    }
+    setPersonaDrawerWidth(widthFor(raw));
   };
-  const resetWidth = () => setPersonaDrawerWidth(PERSONA_DRAWER_DEFAULT_WIDTH);
+  const resetWidth = () => {
+    // Only the double press's return to the default rides a layout animation, and never under a running chat.
+    if (untracked(docked) && !untracked(reduceMotion) && !untracked(isRunning)) {
+      layoutPass({ duration: 220, update: { type: "spring", springDamping: 0.96 } });
+    }
+    setPersonaDrawerWidth(PERSONA_DRAWER_DEFAULT_WIDTH);
+  };
 
   const askInChat = () => {
     setDraft(tr("Set up an automation for me: ", "帮我建一个自动化："));
@@ -212,24 +459,11 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
     if (cwd) void openLocalFile(`${cwd.replace(/\/$/, "")}/${file}`);
   };
 
-  return (
-    <View
-      testID="persona-info-drawer"
-      class={`${
-        docked()
-          ? "relative shrink-0 flex-col border-l border-border bg-background"
-          : "absolute bottom-0 right-0 z-30 flex-col border-l border-hairline bg-popover shadow-popover"
-      }`}
-      style={{
-        ...(laid() ? {} : { display: "none" }),
-        width: drawerWidth(),
-        ...(docked() ? { paddingTop: topBarHeight() } : { top: topBarHeight() }),
-        opacity,
-        transform: [{ translateX: slide }],
-      }}
-    >
+  const sash = (): JSX.Element => (
+    <If when={(personaDrawerVisible() && !transitioning()) || dragging()}>
       {/* Its left edge is the handle: 9pt of hit area riding the border, one
-          quiet line while hovered or dragged. Never a layout animation. */}
+          quiet line while hovered or dragged. Never a layout animation, and gone
+          while the drawer opens or closes, so no line slides under the pointer. */}
       <View
         testID="persona-drawer-sash-hit"
         role="adjustable"
@@ -276,6 +510,8 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
           pressClickCount = e.clickCount;
           startPageX = e.pagePosition.x;
           startWidth = drawerWidth();
+          preDragWidth = startWidth;
+          collapsedInDrag = false;
           lastDeltaX = 0;
           dragMoved = false;
           panActive = false;
@@ -304,7 +540,7 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
         onPanEnd={(e) => {
           panActive = false;
           panX.set(0);
-          finishDrag(e.translation.x);
+          finishDrag(e.translation.x, e.velocity.x);
           if (pressClickCount >= 2 && !dragMoved) resetWidth();
         }}
       />
@@ -315,8 +551,34 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
         class={`pointer-events-none absolute inset-y-0 left-0 z-45 w-[1.5px] transition-opacity duration-150 ${
           dragging() ? "bg-brand/50" : "bg-foreground/15"
         }`}
-        style={{ opacity: dragging() || hovered() ? 1 : 0 }}
+        style={{ opacity: personaDrawerVisible() && (dragging() || hovered()) ? 1 : 0 }}
       />
+    </If>
+  );
+
+  // Over the chat, a press anywhere outside the drawer puts it away, as a
+  // popover goes; the capsule's own press toggles it, and the edge's 4pt
+  // overhang belongs to the drawer's resize handle.
+  const surfaceRef = signal<ViewRef | undefined>(undefined);
+  const contains = (box: { bounds: { size: { width: number; height: number } }; pagePosition: Point } | null | undefined, at: Point, slop = 0) =>
+    Boolean(
+      box &&
+        at.x >= box.pagePosition.x - slop &&
+        at.x <= box.pagePosition.x + box.bounds.size.width &&
+        at.y >= box.pagePosition.y &&
+        at.y <= box.pagePosition.y + box.bounds.size.height,
+    );
+  const dismissOutside = async (at: Point) => {
+    // A capsule ref unmounted mid-gesture rejects its measure; that must never
+    // swallow the dismissal itself.
+    const [self, capsule] = await Promise.all([untracked(surfaceRef)?.measure().catch(() => null), personaCapsuleRef()?.measure().catch(() => null)]);
+    if (!untracked(personaDrawerVisible) || untracked(docked) || untracked(dragging)) return;
+    if (contains(self, at, 5) || contains(capsule, at)) return;
+    setPersonaDrawerOpen(false);
+  };
+
+  const content = (): JSX.Element => (
+    <LayerActive.Provider value={drawerInteractive}>
       <View testID={docked() ? "persona-info-drawer-docked" : "persona-info-drawer-overlay"} class="flex-row items-center justify-between px-3 pb-1 pt-2">
         <IconButton testID="persona-drawer-settings" icon="gear" size="sm" label={tr("Super Agent Settings", "Super Agent 设置")} onPress={openPersonaPanel} />
         <IconButton testID="persona-drawer-close" icon="x" size="sm" label={tr("Close Panel", "关闭面板")} shortcut="mod+shift+i" onPress={() => setPersonaDrawerOpen(false)} />
@@ -366,11 +628,71 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
         </View>
 
         <View class="gap-0.5 border-t border-border/60 pt-3">
-          <LinkRow testID="persona-drawer-engine" icon="gear" label={tr("Engine", "运行引擎")} detail={personaRunSummary()} onPress={openPersonaPanel} />
+          <LinkRow testID="persona-drawer-engine" icon="gear" label={tr("Engine", "运行引擎")} detail={runSummary()} onPress={openPersonaPanel} />
           <LinkRow testID="persona-drawer-persona-md" icon="file" label="PERSONA.md" onPress={() => openFile("PERSONA.md")} />
           <LinkRow testID="persona-drawer-memory-md" icon="file" label="MEMORY.md" onPress={() => openFile("MEMORY.md")} />
         </View>
       </Scroll>
-    </View>
+    </LayerActive.Provider>
+  );
+
+  return (
+    <If
+      when={docked()}
+      else={
+        <View
+          ref={(node: ViewRef | undefined) => surfaceRef.set(node)}
+          style={{
+            position: "absolute",
+            top: topBarHeight(),
+            bottom: 0,
+            right: 0,
+            zIndex: 30,
+            width: drawerWidth(),
+            // Mid-drag the surface is no longer laid, but the sash inside this
+            // overlay must stay mounted: hiding it would break a same-drag
+            // reopen and strand its window-wide hit shield.
+            ...(laid() || dragging() ? {} : { display: "none" }),
+          }}
+        >
+          {/* Clips the right edge only (a slide never spills into a split beside it), leaving the shadow its room on the left. */}
+          <View
+            class="pointer-events-none"
+            style={{ position: "absolute", top: 0, bottom: 0, right: 0, left: -24, paddingLeft: 24, overflow: "hidden", ...(laid() ? {} : { display: "none" }) }}
+          >
+            <View
+              testID="persona-info-drawer"
+              class={`h-full w-full flex-col border-l border-hairline bg-popover shadow-popover ${personaDrawerVisible() ? "pointer-events-auto" : "pointer-events-none"}`}
+              style={{ opacity, transform: [{ translateX: slide }] }}
+            >
+              <If when={laid()}>{content()}</If>
+            </View>
+          </View>
+          {sash()}
+          <If when={drawerInteractive() ? surfaceRef() : undefined}>
+            {(surface) => <Overlay anchor={surface()} onPressOutside={(e) => void dismissOutside(e.pagePosition)} />}
+          </If>
+        </View>
+      }
+    >
+      <View class="relative shrink-0" style={{ width: slotOpen() ? drawerWidth() : 0 }}>
+        <View class="h-full w-full overflow-hidden">
+          <View
+            testID="persona-info-drawer"
+            class={`h-full flex-col border-l border-border bg-background ${personaDrawerVisible() ? "" : "pointer-events-none"}`}
+            style={{
+              ...(laid() ? {} : { display: "none" }),
+              width: drawerWidth(),
+              paddingTop: topBarHeight(),
+              opacity,
+              transform: [{ translateX: slide }],
+            }}
+          >
+            <If when={laid()}>{content()}</If>
+          </View>
+        </View>
+        {sash()}
+      </View>
+    </If>
   );
 }

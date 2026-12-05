@@ -136,3 +136,16 @@ test("a snapshot window replaced by the agent's wider one prepends nothing twice
   expect(new Set(userTexts).size).toBe(userTexts.length);
   expect(fileKeys.length).toBe(messages.length);
 });
+
+test("olderCutoff finds anchors at exact, shifted-left, shifted-right, and missing offsets in 1,000 messages", () => {
+  const big: AgentMessage[] = Array.from({ length: 1000 }, (_, i) => ({
+    role: i % 2 === 0 ? "user" : "assistant",
+    content: [{ type: "text", text: `msg-${i}-${"x".repeat(200)}` }],
+    timestamp: 1_730_000_000_000 + i * 1000,
+  })) as AgentMessage[];
+  expect(olderCutoff(big, 150, messageAnchorKey(big[850]))).toBe(850);
+  expect(olderCutoff(big, 150, messageAnchorKey(big[820]))).toBe(820);
+  expect(olderCutoff(big, 150, messageAnchorKey(big[900]))).toBe(900);
+  expect(olderCutoff(big, 150, messageAnchorKey(big[0]))).toBe(0);
+  expect(olderCutoff(big, 150, "user\u0000999999\u0000missing")).toBe(850);
+});

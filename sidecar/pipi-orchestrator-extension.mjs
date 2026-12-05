@@ -15,7 +15,7 @@
 // so this extension needs no imports of its own and runs inside any `pi` install.
 const jsonSchema = (schema) => schema;
 
-const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls", "agents_list", "workspaces_list", "sessions_list", "session_read", "present_files", "message_edit", "triggers_list", "events_recent"]);
+const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls", "agents_list", "workspaces_list", "sessions_list", "session_read", "present_files", "message_edit"]);
 const READ_ONLY_AUTOMATION_ACTIONS = new Set(["list", "events", "help"]);
 const FILE_CHANGE_TOOLS = new Set(["edit", "write"]);
 

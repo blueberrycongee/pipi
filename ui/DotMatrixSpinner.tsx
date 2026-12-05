@@ -1,6 +1,6 @@
 import { Animated, Canvas, cleanup, createAnimatedValue, Easing as NativeEasing, effect, reduceMotion, token, View } from "nsh";
 import type { AnimatedValue } from "nsh";
-import { appForeground } from "./motion";
+import { appForeground, LayerActive } from "./motion";
 
 /** Test-only: hands each mounted spinner's phase value to a probe stage, as `_setPipMotionObserver` does for the mascot. */
 let spinnerProbe: ((phase: AnimatedValue) => void) | null = null;
@@ -15,13 +15,14 @@ export function _setDotMatrixSpinnerProbe(probe: ((phase: AnimatedValue) => void
  * Reduced motion holds one clean static frame.
  */
 export function DotMatrixSpinner(props: { size?: number; class?: string }) {
+  const layerActive = LayerActive();
   const size = props.size ?? 14;
   const frames = 8;
   const phase = createAnimatedValue(0);
   spinnerProbe?.(phase);
 
   effect(() => {
-    if (reduceMotion() || !appForeground()) {
+    if (reduceMotion() || !appForeground() || !layerActive()) {
       void phase.stop();
       phase.set(0);
       return;

@@ -7,14 +7,15 @@ import { activeLanguage, formatAgentMeta, runtimeModeIcon, runtimeModeText, thin
 import { CHAT_STAGE, SPLIT_USER_BUBBLE_CAPS, topBarHeight } from "../lib/layout";
 import { collectTranscriptImages } from "../lib/media";
 import { setSplitSashResizing } from "../lib/resize";
+import { structuralRowMaterializer } from "../lib/structural-rows";
 import { TRANSCRIPT_HEAD_FADE, transcriptMask } from "../lib/scroll-mask";
 import { Pip } from "../mascot/Pip";
 import type { ExtensionUiDialog, Model, ThinkingLevel } from "../pi/protocol";
 import { providerName } from "../pi/providers";
 import { dedupeModelLabel } from "./ModelPicker";
 import type { Row, ToolRow } from "../pi/transcript";
-import { buildDisplayRows, describeToolCall, elapsedSeconds, reasoningPreview } from "../pi/turns";
-import { availableAgents, currentRuntimeCeiling, daemonSessionOfId, placeLabel, showAgentSettings, wallpaper } from "../store/app";
+import { describeToolCall, DisplayProjector, displayRowsChangeIndex, elapsedSeconds, reasoningPreview, stableDisplayRows, type DisplayRow } from "../pi/turns";
+import { availableAgents, currentRuntimeCeiling, currentView, daemonSessionOfId, placeLabel, showAgentSettings, wallpaper } from "../store/app";
 import { backend } from "../store/backend";
 import {
   focusedPane,
@@ -1047,7 +1048,7 @@ function SplitChatView(props: { chat: SplitChatController; proseBucket: number }
     followRestoreTimer = setTimeout(() => {
       followRestoreTimer = undefined;
       followSuppressed.set(false);
-    }, 300);
+    }, 420);
   };
   cleanup(releaseFollowSuppression);
   const figure = signal(0);
@@ -1366,6 +1367,8 @@ function SplitChatView(props: { chat: SplitChatController; proseBucket: number }
   });
 
   const persona = () => props.chat.isPersona();
+  // The window's one listening Pip, when this pane has the focus and Settings is not over it.
+  const splitListening = () => focusedPane() === "split" && currentView().name !== "settings";
   const personaRecord = () => (persona() ? daemonSessionOfId(props.chat.daemonId()) : undefined);
   effect(() => {
     noteThrowFootEnd(foot().end, throwSurface);
@@ -1389,6 +1392,8 @@ function SplitChatView(props: { chat: SplitChatController; proseBucket: number }
     hasRows: () => props.chat.rows().length > 0,
     interactive: () => false,
     throwSurface,
+    // A split pane dispatches at once: it never holds a burst.
+    burstPending: () => false,
   };
 
   const streamForm = () => {
@@ -1415,35 +1420,127 @@ function SplitChatView(props: { chat: SplitChatController; proseBucket: number }
 
   // Persona panes use the same display projection as the primary chat —
   // per this pane's own session, never the global active-session predicate.
+  // The projector + stabilizer + incremental expansion share the settled prefix
+  // between frames, so a streaming delta re-projects only the trailing turn.
+  const projector = new DisplayProjector();
+  const stabilize = stableDisplayRows();
+  const expandPersona = (() => {
+    const materialize = structuralRowMaterializer<ChatRow>();
+    let lastInput: readonly DisplayRow[] | undefined;
+    let lastOutput: ChatRow[] = [];
+    let cumulative: number[] = [];
+    let lastReduced = false;
+    return (rows: readonly DisplayRow[]): ChatRow[] => {
+      const reduced = reduceMotion();
+      // A streaming text row's pacer reveals more of it on drain ticks without
+      // the transcript publishing a new array: the same rows then carry no
+      // change hint at all, and only re-entering `proseRows` reads the newly
+      // shown text.
+      let streamingAt = -1;
+      for (let at = 0; at < rows.length; at++) {
+        const row = rows[at];
+        if (row.kind === "text" && row.streaming) {
+          streamingAt = at;
+          break;
+        }
+      }
+      if (rows === lastInput && reduced === lastReduced && streamingAt < 0 && displayRowsChangeIndex(rows) === undefined) return lastOutput;
+      let prefix = 0;
+      if (lastInput && reduced === lastReduced) {
+        const shared = Math.min(rows.length, lastInput.length);
+        const hinted = displayRowsChangeIndex(rows);
+        if (hinted !== undefined && hinted <= shared) prefix = hinted;
+        else while (prefix < shared && rows[prefix] === lastInput[prefix]) prefix++;
+      }
+      // An actively streaming row must re-enter `proseRows` on every pacer
+      // drain tick even when nothing else about the frame moved.
+      if (streamingAt >= 0) prefix = Math.min(prefix, streamingAt);
+      const prefixOut = prefix > 0 && cumulative.length >= prefix ? cumulative[prefix - 1] : 0;
+      const parts: ChatRow[][] = [];
+      const nextCumulative = cumulative;
+      nextCumulative.length = prefix;
+      let count = prefixOut;
+      for (let index = prefix; index < rows.length; index++) {
+        const row = rows[index];
+        const part: ChatRow[] = row.kind !== "text" ? [row] : row.pip ? pipBubbleRows(row, props.proseBucket) : proseRows(row, props.proseBucket);
+        parts.push(part);
+        count += part.length;
+        nextCumulative[index] = count;
+      }
+      const out = materialize(prefixOut, lastOutput, count, (at) => lastOutput[at]);
+      let outAt = prefixOut;
+      for (const part of parts) for (const item of part) out[outAt++] = item;
+      lastInput = rows;
+      lastOutput = out;
+      cumulative = nextCumulative;
+      lastReduced = reduced;
+      return out;
+    };
+  })();
   const personaRows = computed<ChatRow[]>(() => {
-    const projected = buildDisplayRows(props.chat.rows(), props.chat.running(), {}, undefined, {
+    const projected = projector.project(props.chat.rows(), props.chat.running(), {}, undefined, {
       cwd: props.chat.cwd(),
       home: backend().home(),
       persona: true,
       lang: activeLanguage(),
     });
-    const out: ChatRow[] = [];
-    for (const row of projected) {
-      if (row.kind !== "text") {
-        out.push(row);
-      } else if (row.pip) {
-        out.push(...pipBubbleRows(row, props.proseBucket));
-      } else {
-        out.push(...proseRows(row, props.proseBucket));
-      }
-    }
-    return out;
+    return expandPersona(stabilize(projected));
   });
 
   // Like the primary transcript, long prose is projected into row-sized blocks before
   // virtualization; one monolithic reply cell is both unmeasureable and easy to cull.
-  const listRows = computed<SplitListRow[]>(() =>
-    persona()
-      ? personaRows()
-      : props.chat.rows().flatMap((row): SplitListRow[] =>
-          row.kind === "text" ? proseRows({ id: row.id, text: row.text, streaming: row.streaming }, props.proseBucket) : [row],
-        ),
-  );
+  // The real row objects flow into `proseRows` so its per-row identity cache hits.
+  const expandPlain = (() => {
+    const materialize = structuralRowMaterializer<SplitListRow>();
+    let lastInput: readonly Row[] | undefined;
+    let lastOutput: SplitListRow[] = [];
+    let cumulative: number[] = [];
+    let lastReduced = false;
+    return (rows: readonly Row[]): SplitListRow[] => {
+      const reduced = reduceMotion();
+      // A streaming text row's pacer reveals more of it on drain ticks without
+      // the transcript publishing a new array, and only re-entering
+      // `proseRows` reads the newly shown text.
+      let streamingAt = -1;
+      for (let at = 0; at < rows.length; at++) {
+        const row = rows[at];
+        if (row.kind === "text" && row.streaming) {
+          streamingAt = at;
+          break;
+        }
+      }
+      if (rows === lastInput && reduced === lastReduced && streamingAt < 0) return lastOutput;
+      let prefix = 0;
+      if (reduced === lastReduced) {
+        const shared = Math.min(rows.length, lastInput?.length ?? 0);
+        while (prefix < shared && rows[prefix] === lastInput![prefix]) prefix++;
+      }
+      // An actively streaming row must re-enter `proseRows` on every pacer
+      // drain tick even when nothing else about the frame moved.
+      if (streamingAt >= 0) prefix = Math.min(prefix, streamingAt);
+      const prefixOut = prefix > 0 && cumulative.length >= prefix ? cumulative[prefix - 1] : 0;
+      const parts: SplitListRow[][] = [];
+      const nextCumulative = cumulative;
+      nextCumulative.length = prefix;
+      let count = prefixOut;
+      for (let index = prefix; index < rows.length; index++) {
+        const row = rows[index];
+        const part: SplitListRow[] = row.kind === "text" ? proseRows(row, props.proseBucket) : [row];
+        parts.push(part);
+        count += part.length;
+        nextCumulative[index] = count;
+      }
+      const out = materialize(prefixOut, lastOutput, count, (at) => lastOutput[at]);
+      let outAt = prefixOut;
+      for (const part of parts) for (const item of part) out[outAt++] = item;
+      lastInput = rows;
+      lastOutput = out;
+      cumulative = nextCumulative;
+      lastReduced = reduced;
+      return out;
+    };
+  })();
+  const listRows = computed<SplitListRow[]>(() => (persona() ? personaRows() : expandPlain(props.chat.rows())));
   const hasRows = () => listRows().length > 0;
   const smsSlotOf = (rowId: string) => {
     const rows = listRows();
@@ -1536,9 +1633,9 @@ function SplitChatView(props: { chat: SplitChatController; proseBucket: number }
         when={hasRows()}
         else={
           <View class="flex-1 items-center justify-center gap-4 px-6 pb-8">
-            <If when={persona()} else={<Pip size={64} mood={props.chat.mood()} />}>
+            <If when={persona()} else={<Pip size={64} mood={props.chat.mood()} listening={splitListening()} />}>
               <View testID="split-persona-welcome-avatar" class="size-16 overflow-hidden rounded-full border-[0.5px] border-hairline bg-card">
-                <PersonaAvatar avatar={props.chat.personaAvatar} coat={props.chat.personaCoat} size={props.chat.personaAvatar() ? 64 : 48} mood={props.chat.mood()} />
+                <PersonaAvatar avatar={props.chat.personaAvatar} coat={props.chat.personaCoat} size={props.chat.personaAvatar() ? 64 : 48} mood={props.chat.mood()} still={false} listening={splitListening()} />
               </View>
             </If>
             <View class="items-center gap-1">
@@ -1589,7 +1686,7 @@ function SplitChatView(props: { chat: SplitChatController; proseBucket: number }
                 inputAt = Date.now();
               }}
               onWheel={onWheel}
-              maintainVisibleContentPosition={bottomFollowing() && !followSuppressed() ? { autoscrollToBottomThreshold: FOLLOW_THRESHOLD } : undefined}
+              maintainVisibleContentPosition={bottomFollowing() && !followSuppressed() ? { autoscrollToBottomThreshold: FOLLOW_THRESHOLD, animated: !reduceMotion() } : undefined}
               accessibilityLabel={tr("Split conversation", "分屏对话内容")}
               class="min-h-0 flex-1"
               contentStyle={{
@@ -1665,7 +1762,7 @@ function SplitChatView(props: { chat: SplitChatController; proseBucket: number }
       />
 
       <If when={persona() && hasRows()}>
-        <PersonaHeader reading persona={() => personaRecord() ?? (persona() ? ({ id: props.chat.daemonId() ?? "", title: props.chat.personaName(), persona: true, personaId: props.chat.personaId(), cwd: props.chat.cwd(), avatar: props.chat.personaAvatar(), coat: props.chat.personaCoat(), description: props.chat.personaDescription() }) : undefined)} topInset={topBarHeight()} engineAdapter={engineAdapter} engineTestIDPrefix="split-persona-run" showNewConversation={false} availableWidth={personaPanelWidth} />
+        <PersonaHeader reading persona={() => personaRecord() ?? (persona() ? ({ id: props.chat.daemonId() ?? "", title: props.chat.personaName(), persona: true, personaId: props.chat.personaId(), cwd: props.chat.cwd(), avatar: props.chat.personaAvatar(), coat: props.chat.personaCoat(), description: props.chat.personaDescription() }) : undefined)} topInset={topBarHeight()} engineAdapter={engineAdapter} engineTestIDPrefix="split-persona-run" availableWidth={personaPanelWidth} />
       </If>
 
       {/* Unified Composer — exact same component & capabilities as the primary pane, docked over the transcript's measured foot. */}

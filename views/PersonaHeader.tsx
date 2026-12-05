@@ -1,4 +1,4 @@
-import { cleanup, createAnimatedValue, effect, platform, reduceMotion, Scroll, signal, Text, untracked, View, windowSize, type ViewStyle } from "nsh";
+import { cleanup, createAnimatedValue, effect, platform, reduceMotion, Scroll, signal, Text, untracked, View, windowSize, type ViewRef, type ViewStyle } from "nsh";
 import { Button as BaseButton, Input, Popover } from "nsh/base";
 import { tr } from "../lib/i18n";
 import { COAT_IDS, COATS } from "../mascot/geometry";
@@ -8,7 +8,6 @@ import type { DaemonSession } from "../pi/daemon";
 import {
   activePersonaSession,
   personaCoatOf,
-  newPersonaConversation,
   openLocalFile,
   renamePersonalAgent,
   resetPersonalAgentAvatar,
@@ -18,7 +17,7 @@ import {
 } from "../store/app";
 import { backend } from "../store/backend";
 import { personaDrawerOpen, setPersonaDrawerOpen } from "../store/triggers";
-import { Button } from "../ui/Button";
+import { Button, IconButton } from "../ui/Button";
 import { Icon, type IconName } from "../ui/Icon";
 import { EASING, popupHiddenStyle, popupLeavingStyle, popupStyle } from "../ui/motion";
 import { FIELD_SURFACE, FOCUS_RING, GLASS_REGULAR, POPUP, PRESS } from "../ui/styles";
@@ -27,7 +26,14 @@ import { uiHeight, uiRowHeight, uiType } from "../ui/typography";
 
 import { PersonaAvatar } from "./PersonaAvatar";
 import { confirmDeletePersonalAgent } from "./PersonaDelete";
-import { defaultPersonaEngineAdapter, personaAdapterRunSummary, PersonaRunPanel, type PersonaEngineAdapter } from "./PersonaEnginePanel";
+import {
+  createPersonaRun,
+  defaultPersonaEngineAdapter,
+  personaAdapterRunSummary,
+  PersonaEngineChips,
+  PersonaRunPanel,
+  type PersonaEngineAdapter,
+} from "./PersonaEnginePanel";
 
 const PILL_HEIGHT = 36;
 const AVATAR_SIZE = 28;
@@ -42,6 +48,10 @@ export function personaHeaderClearance() {
 /** Native Liquid Glass on macOS, a frosted fallback on Windows, and a solid surface on Linux. */
 const PILL_GLASS =
   platform.os === "macos" ? GLASS_REGULAR : platform.os === "windows" ? { backdropFilter: "blur(24px) saturate(170%)" } : undefined;
+
+/** The main conversation's capsule, which toggles the drawer: a press on it is never a press outside the drawer. */
+let drawerCapsule: ViewRef | undefined;
+export const personaCapsuleRef = () => drawerCapsule;
 
 /** The capsule's glass as last mounted, exported for headless resize tests. */
 export const personaCapsuleGlassProbe = { glassEffect: "", backdropFilter: "" };
@@ -84,9 +94,10 @@ type PersonaHeaderSession = Pick<DaemonSession, "id" | "title" | "cwd" | "person
 
 /**
  * What a Super Agent's identity panel holds, wherever it stands: its face and
- * coat, its name, its engine wing, and the doors to PERSONA.md, MEMORY.md, a new
- * conversation and deletion — one body for the split header's popover and the
- * window's centered `PersonaSettingsModal`.
+ * coat, its name and engine on the left, the engine's models on the right, and
+ * deletion — one body for the split header's popover and the window's centered
+ * `PersonaSettingsModal`. Only the popover carries the PERSONA.md and MEMORY.md
+ * doors: in the window, the drawer behind the layer already holds them.
  *
  * `open` is the surface it stands in (a popover or the layer): the name field is
  * seeded once per opening, and a close applies the valid draft the field's own
@@ -98,10 +109,11 @@ export function PersonaPanelContent(props: {
   topInset?: number;
   engineAdapter?: PersonaEngineAdapter | null;
   engineTestIDPrefix?: string;
-  showNewConversation?: boolean;
   /** Width of the surface the panel belongs to (a split pane passes its own narrower measure). */
   availableWidth?: () => number;
-  /** The panel's own ways out (`PERSONA.md`, a new conversation, deletion) hand the surface back. */
+  /** It stands in the window's layer: a close button of its own, and no file doors (the drawer behind holds them). */
+  inModal?: boolean;
+  /** The panel's own ways out (`PERSONA.md`, deletion, an engine switch) hand the surface back. */
   onRequestClose: () => void;
 }) {
   const name = signal("");
@@ -109,9 +121,14 @@ export function PersonaPanelContent(props: {
   const persona = () => props.persona?.() ?? activePersonaSession();
   const title = () => persona()?.title || "Pip";
   const engineAdapter = () => (props.engineAdapter === undefined ? defaultPersonaEngineAdapter() : props.engineAdapter);
+  const engineTestIDPrefix = props.engineTestIDPrefix ?? "persona-run";
+  // The engine chips on the left and the model wing on the right browse one engine together.
+  const initialAdapter = untracked(engineAdapter);
+  const run = initialAdapter ? createPersonaRun({ adapter: initialAdapter, active: () => props.open(), onClose: props.onRequestClose }) : undefined;
+  const personaId = () => persona()?.personaId ?? "default";
+  const deletable = () => personaId() !== "default";
 
   const normalizedName = () => name().replace(/\s+/g, " ").trim();
-  const canSaveName = () => Boolean(normalizedName() && normalizedName() !== title() && !renaming());
   const commitName = () => {
     const current = persona();
     const next = normalizedName();
@@ -119,7 +136,6 @@ export function PersonaPanelContent(props: {
     renaming.set(true);
     void renamePersonalAgent(current.id, next).finally(() => renaming.set(false));
   };
-  const commitNameOnBlur = () => commitName();
 
   // Seed the editor once per panel opening (and again if the panel now fronts
   // another persona) so a close never carries a stale draft into the next open.
@@ -186,16 +202,26 @@ export function PersonaPanelContent(props: {
     props.onRequestClose();
     void openLocalFile(`${current.cwd.replace(/\/$/, "")}/${file}`);
   };
-  const startNewConversation = () => {
-    props.onRequestClose();
-    void newPersonaConversation();
-  };
   const removePersona = async () => {
     const current = persona();
     if (!current?.id) return;
     const deleted = await confirmDeletePersonalAgent(current.id, current.title || title());
     if (deleted) props.onRequestClose();
   };
+
+  const closeButton = () => (
+    <IconButton testID="persona-panel-close" icon="x" size="sm" label={tr("Close", "关闭")} tooltip={false} onPress={props.onRequestClose} />
+  );
+  const deleteButton = () => (
+    <Button
+      size="sm"
+      variant="danger"
+      icon="trash"
+      testID="persona-delete-button"
+      label={tr("Delete Super Agent…", "删除 Super Agent…")}
+      onPress={() => void removePersona()}
+    />
+  );
 
   const footerAction = (testID: string, icon: IconName, label: string, onPress: () => void) => (
     <BaseButton
@@ -210,14 +236,18 @@ export function PersonaPanelContent(props: {
   );
 
   const renderIdentityWing = () => (
-    <View testID="persona-avatar-picker" class="items-center p-4" style={{ width: leftWidth() }}>
+    <View testID="persona-avatar-picker" class="relative items-center p-4" style={{ width: leftWidth() }}>
+      <If when={props.inModal && !duo()}>
+        <View class="absolute right-3 top-3 z-10">{closeButton()}</View>
+      </If>
       <View class="size-18 items-center justify-center overflow-hidden rounded-full border-[0.5px] border-hairline bg-card shadow-raised">
         <PersonaAvatar avatar={() => persona()?.avatar} coat={coat} size={52} mood="happy" testID="persona-avatar-preview" />
       </View>
 
       <View testID="persona-coat-picker" class="mt-3 flex-row flex-wrap justify-center gap-1">
         {COAT_IDS.map((id) => {
-          const selected = () => coat() === id;
+          // A photograph is the face: no mascot reads as chosen until Reset brings the saved coat back.
+          const selected = () => !persona()?.avatar && coat() === id;
           const label = () => tr(COATS[id].name.en, COATS[id].name.zh);
           return (
             <BaseButton
@@ -262,42 +292,40 @@ export function PersonaPanelContent(props: {
         </If>
       </View>
 
-      <View class="mt-3 w-full flex-row items-center gap-1.5">
-        <Input
-          value={name()}
-          placeholder={tr("Name", "名字")}
-          accessibilityLabel={tr("Super Agent name", "Super Agent 名称")}
-          testID="persona-name-input"
-          onChange={({ value }) => name.set(value)}
-          onSubmit={commitName}
-          onBlur={commitNameOnBlur}
-          class={`${uiHeight(32)} min-w-0 flex-1 rounded-lg corner-squircle px-3 text-center ${uiType("base")} font-medium text-foreground caret-brand placeholder:text-subtle ${FIELD_SURFACE}`}
-        />
-        <Button
-          size="sm"
-          variant="secondary"
-          testID="persona-name-save"
-          disabled={!canSaveName()}
-          label={tr("Save", "保存")}
-          onPress={commitName}
-        />
-      </View>
+      <Input
+        value={name()}
+        placeholder={tr("Name", "名字")}
+        accessibilityLabel={tr("Super Agent name", "Super Agent 名称")}
+        testID="persona-name-input"
+        onChange={({ value }) => name.set(value)}
+        onSubmit={commitName}
+        onBlur={commitName}
+        class={`mt-3 ${uiHeight(32)} w-full rounded-lg corner-squircle px-3 text-center ${uiType("base")} font-medium text-foreground caret-brand placeholder:text-subtle ${FIELD_SURFACE}`}
+      />
 
-      <If when={Boolean(persona()?.description?.trim())}>
-        <Text testID="persona-description" class={`mt-2 line-clamp-3 text-center ${uiType("xs")} leading-relaxed text-muted-foreground`}>
-          {persona()?.description}
-        </Text>
+      <If when={Boolean(run)}>
+        <View testID="persona-engine-picker" class="mt-4 w-full gap-2">
+          <Text class={`text-center ${uiType("2xs")} font-medium text-subtle`}>{tr("Engine", "运行引擎")}</Text>
+          <PersonaEngineChips run={run!} testIDPrefix={engineTestIDPrefix} />
+        </View>
+      </If>
+
+      <If when={props.inModal && deletable()}>
+        <View class={`${duo() ? "mt-auto pt-4" : "mt-4"} w-full items-center`}>{deleteButton()}</View>
       </If>
     </View>
   );
 
   const renderRunPanel = () => {
     const adapter = engineAdapter();
-    if (!adapter) return null;
+    if (!adapter || !run) return null;
     return (
       <PersonaRunPanel
-        testIDPrefix={props.engineTestIDPrefix ?? "persona-run"}
+        testIDPrefix={engineTestIDPrefix}
         adapter={adapter}
+        run={run}
+        headerMode="title"
+        headerAccessory={props.inModal && duo() ? closeButton() : undefined}
         active={() => props.open()}
         onClose={props.onRequestClose}
         panelWidth={engineWidth}
@@ -305,9 +333,6 @@ export function PersonaPanelContent(props: {
       />
     );
   };
-
-  const personaId = () => persona()?.personaId ?? "default";
-  const deletable = () => personaId() !== "default";
 
   return (
     <View testID="persona-panel" class="flex-col" style={{ width: panelWidth(), maxHeight: panelMaxHeight() }}>
@@ -326,25 +351,15 @@ export function PersonaPanelContent(props: {
         </If>
       </View>
 
-      <View testID="persona-panel-footer" class="h-11 shrink-0 flex-row items-center justify-between gap-2 border-t border-border/80 px-2.5">
-        <Scroll horizontal class="min-w-0 flex-1" contentClass="flex-row items-center gap-1 pr-1">
-          {footerAction("persona-open-persona-md", "file", "PERSONA.md", () => openPersonaFile("PERSONA.md"))}
-          {footerAction("persona-open-memory-md", "file", "MEMORY.md", () => openPersonaFile("MEMORY.md"))}
-          <If when={props.showNewConversation !== false}>
-            {footerAction("persona-new-conversation", "message", tr("New Conversation", "新建对话"), startNewConversation)}
-          </If>
-        </Scroll>
-        <If when={deletable()}>
-          <Button
-            size="sm"
-            variant="danger"
-            icon="trash"
-            testID="persona-delete-button"
-            label={tr("Delete Super Agent…", "删除 Super Agent…")}
-            onPress={() => void removePersona()}
-          />
-        </If>
-      </View>
+      <If when={!props.inModal}>
+        <View testID="persona-panel-footer" class="h-11 shrink-0 flex-row items-center justify-between gap-2 border-t border-border/80 px-2.5">
+          <Scroll horizontal class="min-w-0 flex-1" contentClass="flex-row items-center gap-1 pr-1">
+            {footerAction("persona-open-persona-md", "file", "PERSONA.md", () => openPersonaFile("PERSONA.md"))}
+            {footerAction("persona-open-memory-md", "file", "MEMORY.md", () => openPersonaFile("MEMORY.md"))}
+          </Scroll>
+          <If when={deletable()}>{deleteButton()}</If>
+        </View>
+      </If>
     </View>
   );
 }
@@ -363,7 +378,6 @@ export function PersonaHeader(props: {
   topInset?: number;
   engineAdapter?: PersonaEngineAdapter | null;
   engineTestIDPrefix?: string;
-  showNewConversation?: boolean;
   /** Width of the surface the capsule belongs to (a split pane passes its own narrower measure). */
   availableWidth?: () => number;
   /**
@@ -459,6 +473,9 @@ export function PersonaHeader(props: {
       >
         <View
           testID="persona-header-hitarea"
+          ref={(node: ViewRef | undefined) => {
+            if (props.drawer) drawerCapsule = node;
+          }}
           class="group pointer-events-auto rounded-full"
           onMouseEnter={() => driveHover(true)}
           onMouseLeave={() => driveHover(false)}
@@ -487,7 +504,6 @@ export function PersonaHeader(props: {
                   topInset={props.topInset}
                   engineAdapter={props.engineAdapter}
                   engineTestIDPrefix={props.engineTestIDPrefix}
-                  showNewConversation={props.showNewConversation}
                   availableWidth={props.availableWidth}
                   onRequestClose={() => panelOpen.set(false)}
                 />

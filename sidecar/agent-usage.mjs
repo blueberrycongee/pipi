@@ -1,5 +1,5 @@
 // What each engine says a turn cost, read into one tally and written in Pi's
-// `usage` shape (`docs/pi/session-format.md`), so `usage-stats.mjs` and the
+// `usage` shape (the one Pi writes into a session file), so `usage-stats.mjs` and the
 // session stats read every engine the same way.
 //
 // A tally keeps the four token kinds apart, the way Pi does: `input` is what

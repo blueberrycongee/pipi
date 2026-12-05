@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { indexEntry, loadIndex, scanSessionFile, titleWords } from "./session-index.mjs";
+import { indexPath, indexDeltaPath, indexEntry, loadIndex, saveIndex, scanSessionFile, scanSessionListFile, titleWords } from "./session-index.mjs";
 
 const writePiSession = (firstText) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-session-index-"));
@@ -310,4 +310,117 @@ test("legacy external usage stays ignored across an incremental append", async (
   assert.deepEqual(rescanned, await fullScan(file));
   assert.equal(rescanned?.tokens.total, 0);
   assert.equal(rescanned?.cost, 0);
+});
+
+test("the light listing strips `.pipi-agent` from a filename id and clips titles at their real limits", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-session-index-light-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const external = path.join(dir, "abc-123.pipi-agent.jsonl");
+  writeLines(external, [
+    { type: "pipi_external_session", version: 2, agentId: "fake", created: 1, firstMessage: "external task" },
+  ]);
+  const entry = await scanSessionListFile(external, fs.statSync(external));
+  assert.equal(entry?.id, "abc-123", "the suffix regex must match one literal dot, not a backslash");
+
+  const pi = path.join(dir, "session.jsonl");
+  writeLines(pi, [
+    { type: "session", id: "s_title", timestamp: "2025-01-01T00:00:00.000Z" },
+    { type: "message", timestamp: "2025-01-01T00:00:01.000Z", message: { role: "user", content: "word ".repeat(40), timestamp: 1 } },
+  ]);
+  const listed = await scanSessionListFile(pi, fs.statSync(pi));
+  assert.ok(listed?.titleFirstMessage, "the title is present");
+  assert.equal([...listed.titleFirstMessage].length, 49, "clipped to 48 characters plus the ellipsis");
+  assert.ok(listed.titleFirstMessage.endsWith("…"));
+});
+
+async function withAgentDir(t, prefix) {
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  process.env.PI_CODING_AGENT_DIR = path.join(dir, "agent");
+  fs.mkdirSync(process.env.PI_CODING_AGENT_DIR, { recursive: true });
+  t.after(() => {
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  return dir;
+}
+
+test("saveIndex clears only the keys it flushed, so a concurrent scan stays dirty", async (t) => {
+  const dir = await withAgentDir(t, "pipi-session-index-race-");
+  const fileA = path.join(dir, "a.jsonl");
+  const fileB = path.join(dir, "b.jsonl");
+  piFixture(fileA);
+  piFixture(fileB);
+  const index = { files: {}, dirty: false };
+  await indexEntry(index, fileA);
+
+  const originalAppend = fs.promises.appendFile;
+  let release;
+  const gate = new Promise((resolve) => (release = resolve));
+  let started;
+  const startedP = new Promise((resolve) => (started = resolve));
+  fs.promises.appendFile = async (...args) => {
+    started();
+    await gate;
+    return originalAppend.apply(fs.promises, args);
+  };
+  try {
+    const saving = saveIndex(index);
+    await startedP;
+    // A scan landing while the delta append is in flight must not be wiped by
+    // the save that never owned it.
+    await indexEntry(index, fileB);
+    release();
+    await saving;
+  } finally {
+    fs.promises.appendFile = originalAppend;
+  }
+
+  assert.ok(index.dirtyPaths.has(fileB), "the concurrent path is still dirty");
+  assert.equal(index.dirty, true);
+  await saveIndex(index);
+  assert.ok(fs.readFileSync(indexDeltaPath(), "utf8").includes(fileB), "the next save writes the concurrent entry");
+});
+
+test("compaction merges entries scanned while the snapshot is being written", async (t) => {
+  const dir = await withAgentDir(t, "pipi-session-index-compact-race-");
+  const fileA = path.join(dir, "a.jsonl");
+  const fileB = path.join(dir, "b.jsonl");
+  const fileC = path.join(dir, "c.jsonl");
+  for (const file of [fileA, fileB, fileC]) piFixture(file);
+  const index = { files: {}, dirty: false };
+  await indexEntry(index, fileA);
+  await indexEntry(index, fileB);
+  index.deltaLines = 600; // force the compaction branch after the delta append
+  index.deltaBytes = 1;
+
+  const originalWrite = fs.promises.writeFile;
+  let release;
+  const gate = new Promise((resolve) => (release = resolve));
+  let started;
+  const startedP = new Promise((resolve) => (started = resolve));
+  fs.promises.writeFile = async (target, ...rest) => {
+    if (typeof target === "string" && target.includes("pipi-session-index.json.tmp")) {
+      started();
+      await gate;
+    }
+    return originalWrite.apply(fs.promises, [target, ...rest]);
+  };
+  try {
+    const saving = saveIndex(index);
+    await startedP;
+    await indexEntry(index, fileC);
+    release();
+    await saving;
+  } finally {
+    fs.promises.writeFile = originalWrite;
+  }
+
+  assert.ok(index.files[fileC], "the concurrently scanned entry survives compaction");
+  assert.ok(index.dirtyPaths.has(fileC));
+  await saveIndex(index);
+  const reloaded = await loadIndex();
+  assert.ok(reloaded.files[fileC], "the entry is readable after the next save");
+  assert.ok(fs.readFileSync(indexPath(), "utf8").length > 0);
 });

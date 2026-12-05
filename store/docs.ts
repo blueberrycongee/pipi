@@ -125,6 +125,8 @@ interface DocState {
   disk: string | undefined;
   /** The file's modification time as of then: a look at the disk reads the file only when it moved. */
   mtime: number;
+  /** The file's byte size as of then: guards against same-millisecond external overwrites. */
+  diskSize: number | undefined;
   /** The editor's Markdown as of then: what the person typed since is its difference from this. */
   base: string;
   /** Front matter, kept as written outside the editor (it has no block for it). */
@@ -274,10 +276,10 @@ function normalized(body: string): string {
 }
 
 /** The file as it is on disk, or `undefined` when there is none. */
-async function readDisk(path: string): Promise<{ text: string; mtime: number } | undefined> {
+async function readDisk(path: string): Promise<{ text: string; mtime: number; size: number } | undefined> {
   try {
-    const text = await fs.readFile(path, "utf8");
-    return { text, mtime: (await fs.stat(path)).mtimeMs };
+    const [text, stat] = await Promise.all([fs.readFile(path, "utf8"), fs.stat(path)]);
+    return { text, mtime: stat.mtimeMs, size: stat.size };
   } catch {
     return undefined;
   }
@@ -429,14 +431,16 @@ const setTitle = (path: string, state: DocState, session: RichEditorSession, tex
  * are merged, and what the editor then holds past the file is left to the
  * save. A file that is gone is only forgotten: the next save makes it again.
  */
-function reconcile(path: string, state: DocState, session: RichEditorSession, disk: { text: string; mtime: number } | undefined) {
+function reconcile(path: string, state: DocState, session: RichEditorSession, disk: { text: string; mtime: number; size?: number } | undefined) {
   if (!disk) {
     state.disk = undefined;
     state.onDisk = false;
     state.mtime = 0;
+    state.diskSize = undefined;
     return;
   }
   state.mtime = disk.mtime;
+  state.diskSize = disk.size;
   state.onDisk = true;
   if (disk.text === state.disk) return;
   const { front, body } = splitFront(disk.text);
@@ -511,11 +515,21 @@ function sayChanged(path: string, state: DocState) {
 
 async function writeDoc(path: string, state: DocState, session: RichEditorSession) {
   if (state.readOnlyFlag()) return;
-  const disk = await readDisk(path);
-  if (disk ? disk.text !== state.disk : state.disk !== undefined) {
-    // An input method's marked text is not in the document yet: a change under it would cut it off.
-    if (session.composing) return scheduleSave(path, state, session);
-    reconcile(path, state, session, disk);
+  const beforeStat = await fs.stat(path).catch(() => undefined);
+  const unchangedOnDisk = Boolean(
+    beforeStat &&
+      state.onDisk &&
+      state.disk !== undefined &&
+      beforeStat.mtimeMs === state.mtime &&
+      (state.diskSize === undefined || beforeStat.size === state.diskSize),
+  );
+  if (!unchangedOnDisk && (beforeStat || state.disk !== undefined)) {
+    const disk = beforeStat ? await readDisk(path) : undefined;
+    if (disk ? disk.text !== state.disk : state.disk !== undefined) {
+      // An input method's marked text is not in the document yet: a change under it would cut it off.
+      if (session.composing) return scheduleSave(path, state, session);
+      reconcile(path, state, session, disk);
+    }
   }
   if (state.saveTimer !== undefined) {
     clearTimeout(state.saveTimer);
@@ -528,6 +542,7 @@ async function writeDoc(path: string, state: DocState, session: RichEditorSessio
     state.onDisk = false;
     state.disk = undefined;
     state.mtime = 0;
+    state.diskSize = undefined;
     state.base = session.getMarkdown();
     state.dirtyFlag.set(false);
     state.titleText.set(displayTitle(path, ""));
@@ -548,10 +563,9 @@ async function writeDoc(path: string, state: DocState, session: RichEditorSessio
     state.onDisk = true;
     state.disk = out;
     state.base = text;
-    state.mtime = await fs.stat(path).then(
-      (stat) => stat.mtimeMs,
-      () => 0,
-    );
+    const writtenStat = await fs.stat(path).catch(() => undefined);
+    state.mtime = writtenStat?.mtimeMs ?? 0;
+    state.diskSize = writtenStat?.size;
     // Typed in while the write was out: the save that answers it is already waiting.
     if (state.saveTimer === undefined) state.dirtyFlag.set(false);
     setTitle(path, state, session, text);
@@ -609,11 +623,9 @@ export function syncDoc(path: string): Promise<void> {
     .then(async () => {
       const session = state.session();
       if (!session || states.get(path) !== state || session.composing) return;
-      const mtime = await fs.stat(path).then(
-        (stat) => stat.mtimeMs,
-        () => 0,
-      );
-      if (mtime === state.mtime) return;
+      const stat = await fs.stat(path).catch(() => undefined);
+      const mtime = stat?.mtimeMs ?? 0;
+      if (mtime === state.mtime && (state.diskSize === undefined || stat?.size === state.diskSize)) return;
       const disk = await readDisk(path);
       if (states.get(path) !== state || session.composing) return;
       if (state.readOnlyFlag()) {
@@ -621,6 +633,7 @@ export function syncDoc(path: string): Promise<void> {
         if (!disk) return;
         state.disk = disk.text;
         state.mtime = disk.mtime;
+        state.diskSize = disk.size;
         const body = splitFront(disk.text).body;
         replaceContent(session, body);
         state.quiet = session.revision;
@@ -659,6 +672,7 @@ export function ensureDoc(path: string, options?: { caret?: "end" }): MarkdownDo
     onDisk: false,
     disk: undefined,
     mtime: 0,
+    diskSize: undefined,
     base: "",
     front: "",
     quiet: -1,
@@ -697,6 +711,7 @@ export function ensureDoc(path: string, options?: { caret?: "end" }): MarkdownDo
       state.onDisk = disk !== undefined;
       state.disk = disk?.text;
       state.mtime = disk?.mtime ?? 0;
+      state.diskSize = disk?.size;
       state.front = front;
       state.base = session.getMarkdown();
       if (!isGeneratedNoteName(path) && unkept(body)) {
@@ -950,10 +965,9 @@ export function ensureDocOnDisk(path: string): Promise<void> {
       state.onDisk = true;
       state.disk = out;
       state.base = text;
-      state.mtime = await fs.stat(path).then(
-        (stat) => stat.mtimeMs,
-        () => 0,
-      );
+      const writtenStat = await fs.stat(path).catch(() => undefined);
+      state.mtime = writtenStat?.mtimeMs ?? 0;
+      state.diskSize = writtenStat?.size;
       if (state.saveTimer === undefined) state.dirtyFlag.set(false);
     } catch {
       toast("warning", tr("Could not prepare the document file", "无法准备文档文件"));
@@ -988,13 +1002,38 @@ export interface NoteSummary {
 
 /** How many notes are listed at most (newest first). */
 const NOTES_LIMIT = 200;
+/** Bounded parallel FS operations while scanning the notes folder. */
+const NOTES_SCAN_CONCURRENCY = 8;
 const noteList = signal<NoteSummary[]>([]);
+/** O(1) path → title index over the listed notes. */
+export const noteTitleByPath = computed<Map<string, string>>(() => {
+  const map = new Map<string, string>();
+  for (const n of noteList()) map.set(n.path, n.title);
+  return map;
+});
+/** Cached metadata across ALL files in `notesDir()` (including files past `NOTES_LIMIT` and empty generated files). */
+const noteMetaCache = new Map<string, { mtime: number; size: number; summary: NoteSummary | undefined }>();
 /** The notes open in the editor, and since when: one not written yet has no file to be listed by. */
 const openNotes = signal<{ path: string; since: number }[]>([]);
 /** A note's title as last listed: a tab restored before its file is read is named already. */
-const listedTitle = (path: string) => noteList().find((n) => n.path === path)?.title ?? "";
+const listedTitle = (path: string) => noteTitleByPath().get(path) ?? "";
 /** The newest listing asked for: a slower, older one must not land over it. */
 let notesAsk = 0;
+
+async function mapBounded<T, R>(items: readonly T[], concurrency: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const workers = Math.min(concurrency, items.length);
+  await Promise.all(
+    Array.from({ length: workers }, async () => {
+      while (cursor < items.length) {
+        const index = cursor++;
+        results[index] = await fn(items[index]);
+      }
+    }),
+  );
+  return results;
+}
 
 /**
  * The notes there are, newest first: the files on disk, and the notes open
@@ -1004,8 +1043,9 @@ let notesAsk = 0;
  */
 export const notes = computed<NoteSummary[]>(() => {
   const listed = noteList();
+  const listedPaths = noteTitleByPath();
   const unwritten = openNotes()
-    .filter((open) => isNote(open.path) && !listed.some((n) => n.path === open.path))
+    .filter((open) => isNote(open.path) && !listedPaths.has(open.path))
     .map((open) => ({ path: open.path, title: "", modified: open.since }));
   return unwritten.length ? [...unwritten, ...listed].sort((a, b) => b.modified - a.modified) : listed;
 });
@@ -1016,34 +1056,63 @@ export async function refreshNotes() {
   const dir = notesDir();
   try {
     const names = (await fs.readdir(dir)).filter((name) => /\.(md|markdown)$/i.test(name));
-    const found = await Promise.all(
-      names.map(async (name): Promise<NoteSummary | undefined> => {
+    const statted = (
+      await mapBounded(names, NOTES_SCAN_CONCURRENCY, async (name) => {
         const path = joinPath(dir, name);
         try {
           const stat = await fs.stat(path);
-          const before = noteList().find((n) => n.path === path);
-          // Unchanged since it was last listed: its title stands, the file is not read again.
-          if (before && before.modified === stat.mtimeMs) return before;
-          const text = await fs.readFile(path, "utf8");
-          const generated = isGeneratedNoteName(path);
-          // A generated note with no words in it is no note (one left by a heading typed and taken back).
-          if (generated && !titleLine(text, true) && !text.replace(/[#>*_`~\-\s|]/g, "")) return undefined;
-          return { path, title: displayTitle(path, titleLine(text, generated)), modified: stat.mtimeMs };
+          return { path, mtime: stat.mtimeMs, size: stat.size };
         } catch {
           return undefined;
         }
-      }),
-    );
+      })
+    ).filter((entry): entry is { path: string; mtime: number; size: number } => entry !== undefined);
     if (ask !== notesAsk) return;
-    const list = found
-      .filter((n): n is NoteSummary => n !== undefined)
-      .sort((a, b) => b.modified - a.modified)
-      .slice(0, NOTES_LIMIT);
-    const same = list.length === noteList().length && list.every((n, i) => n.path === noteList()[i].path && n.title === noteList()[i].title && n.modified === noteList()[i].modified);
+
+    const present = new Set(statted.map((entry) => entry.path));
+    for (const cachedPath of noteMetaCache.keys()) {
+      if (!present.has(cachedPath)) noteMetaCache.delete(cachedPath);
+    }
+
+    statted.sort((a, b) => b.mtime - a.mtime || a.path.localeCompare(b.path));
+
+    const list: NoteSummary[] = [];
+    for (let offset = 0; offset < statted.length && list.length < NOTES_LIMIT; offset += NOTES_SCAN_CONCURRENCY) {
+      const slice = statted.slice(offset, offset + NOTES_SCAN_CONCURRENCY);
+      const batchSummaries = await Promise.all(
+        slice.map(async ({ path, mtime, size }): Promise<NoteSummary | undefined> => {
+          const cached = noteMetaCache.get(path);
+          if (cached && cached.mtime === mtime && cached.size === size) return cached.summary;
+          try {
+            const text = await fs.readFile(path, "utf8");
+            const generated = isGeneratedNoteName(path);
+            // A generated note with no words in it is no note (one left by a heading typed and taken back).
+            const summary =
+              generated && !titleLine(text, true) && !text.replace(/[#>*_`~\-\s|]/g, "")
+                ? undefined
+                : { path, title: displayTitle(path, titleLine(text, generated)), modified: mtime };
+            noteMetaCache.set(path, { mtime, size, summary });
+            return summary;
+          } catch {
+            return undefined;
+          }
+        }),
+      );
+      if (ask !== notesAsk) return;
+      for (const summary of batchSummaries) {
+        if (summary && list.length < NOTES_LIMIT) list.push(summary);
+      }
+    }
+    if (ask !== notesAsk) return;
+    const prev = noteList();
+    const same = list.length === prev.length && list.every((n, i) => n.path === prev[i].path && n.title === prev[i].title && n.modified === prev[i].modified);
     if (!same) noteList.set(list);
   } catch {
     // No notes folder yet: no notes.
-    if (ask === notesAsk && noteList().length) noteList.set([]);
+    if (ask === notesAsk) {
+      noteMetaCache.clear();
+      if (noteList().length) noteList.set([]);
+    }
   }
 }
 

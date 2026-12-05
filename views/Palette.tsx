@@ -23,6 +23,7 @@ import {
   currentDaemonId,
   currentView,
   currentRuntimeCeiling,
+  daemonSessionOfId,
   daemonSessions,
   daemonSessionTitle,
   duplicateSession,
@@ -56,7 +57,7 @@ import {
 } from "../store/app";
 import { backend } from "../store/backend";
 import { openOnboarding } from "../store/onboarding";
-import { docTabTitle, notes, revealDocsFolder } from "../store/docs";
+import { docAt, docTabTitle, notes, revealDocsFolder } from "../store/docs";
 import { recentWorkspaces } from "../store/prefs";
 import { personaDrawerOpen } from "../store/triggers";
 import { newDocTab, openDaemonSessionTab, openDocTab, openNewSessionTab, openSessionTab, pickDocTab, saveDocAs } from "../store/tabs";
@@ -66,6 +67,7 @@ import { runtimeModeIcon, runtimeModeText, thinkingText, tr, tf } from "../lib/i
 import { PRESS } from "../ui/styles";
 import { uiHeight, uiIconSize, uiType } from "../ui/typography";
 import { togglePersonaDrawerHere } from "./PersonaInfoDrawer";
+import { openPersonaImport } from "./PersonaCreateDialog";
 
 interface Action extends CommandItem {
   icon: IconName;
@@ -81,6 +83,35 @@ export function Palette() {
     const agentsGroup = tr("Agents & Orchestration", "多智能体与编排");
     const workspaceGroup = tr("Workspace", "工作区");
     const permissionModes: RuntimeMode[] = ["approval-required", "auto-accept-edits", "full-access"];
+    const sessionActions: Action[] = [];
+    const seenWorkspaces = new Set<string>();
+    const recentWs = recentWorkspaces();
+    const multiWorkspace = recentWs.length > 1;
+    const activeProj = activeProjectPath();
+    const saved = savedSessions();
+    const byWs = workspaceSessions();
+    const activeFile = sessionState()?.sessionFile;
+    outer: for (const cwd of recentWs) {
+      if (!cwd || seenWorkspaces.has(cwd)) continue;
+      seenWorkspaces.add(cwd);
+      const list = cwd === activeProj ? saved : (byWs[cwd] ?? []);
+      const folder = basename(cwd);
+      for (const session of list) {
+        const rawTitle = sessionDisplayTitle(session, tr("New session", "新会话"));
+        const parent = sessionParentOf(session.path);
+        const title = parent ? `${parent.title} › ${rawTitle}` : rawTitle;
+        sessionActions.push({
+          id: `session:${cwd}:${session.path}`,
+          label: multiWorkspace && folder ? `${folder} / ${title}` : title,
+          group: tr("Sessions", "历史会话"),
+          keywords: [folder, title, rawTitle, "session"],
+          icon: "message",
+          checked: cwd === activeProj && session.path === activeFile,
+          run: () => void openSessionTab(session.path, cwd),
+        });
+        if (sessionActions.length >= 20) break outer;
+      }
+    }
     return [
       { id: "new-tab", label: tr("New Tab", "新建标签页"), group: sessionGroup, keywords: ["new tab", "标签页"], shortcut: "mod+t", icon: "plus", run: () => void openNewSessionTab({ newTab: true }) },
       { id: "new", label: tr("New Session", "新建会话"), group: sessionGroup, keywords: ["new session"], shortcut: "mod+n", icon: "pencil", run: () => void openNewSessionTab({ newTab: false }) },
@@ -178,6 +209,17 @@ export function Palette() {
           ]
         : []),
       { id: "restart", label: tf("Restart {name}", "重启 {name}", {"name": activeAgent().name}), group: workspaceGroup, keywords: ["restart", "pi", "agent"], icon: "refresh", run: () => void restartPi() },
+      {
+        id: "persona-import",
+        label: tr("Import Super Agents from this Mac", "从本机导入 Super Agent"),
+        group: agentsGroup,
+        keywords: ["import", "bot", "openclaw", "hermes", "claude code", "opencode", "cursor", "codex", "persona", "导入", "智能体", "迁移"],
+        icon: "sparkle",
+        run: () => {
+          setPaletteOpen(false);
+          openPersonaImport();
+        },
+      },
       ...(isPersonaSession() && currentView().name === "chat"
         ? [
             {
@@ -205,7 +247,7 @@ export function Palette() {
             }),
           )
         : []),
-      ...[...new Set([workspacePath(), ...recentWorkspaces()].filter(Boolean))].map((cwd): Action => {
+      ...[...new Set(recentWorkspaces().filter(Boolean))].map((cwd): Action => {
         const name = basename(cwd) || cwd;
         const short = tildePath(cwd, backend().home());
         return {
@@ -240,28 +282,7 @@ export function Palette() {
           run: () => void chooseModel(item),
         }),
       ),
-      ...[...new Set([activeProjectPath(), ...recentWorkspaces()].filter(Boolean))]
-        .flatMap((cwd) => {
-          const list = cwd === activeProjectPath() ? savedSessions() : (workspaceSessions()[cwd] ?? []);
-          return list.map((session) => ({ cwd, session }));
-        })
-        .slice(0, 20)
-        .map(({ cwd, session }): Action => {
-          const folder = basename(cwd);
-          const multi = recentWorkspaces().length > 1;
-          const rawTitle = sessionDisplayTitle(session, tr("New session", "新会话"));
-          const parent = sessionParentOf(session.path);
-          const title = parent ? `${parent.title} › ${rawTitle}` : rawTitle;
-          return {
-            id: `session:${cwd}:${session.path}`,
-            label: multi && folder ? `${folder} / ${title}` : title,
-            group: tr("Sessions", "历史会话"),
-            keywords: [folder, title, rawTitle, "session"],
-            icon: "message",
-            checked: cwd === activeProjectPath() && session.path === sessionState()?.sessionFile,
-            run: () => void openSessionTab(session.path, cwd),
-          };
-        }),
+      ...sessionActions,
       // Document actions and every saved document in the configured documents folder.
       {
         id: "open-doc",
@@ -295,7 +316,7 @@ export function Palette() {
         run: () => void revealDocsFolder(),
       },
       ...notes().map((note): Action => {
-        const title = docTabTitle(note.path);
+        const title = docAt(note.path)?.title() ?? (note.title || docTabTitle(note.path));
         return {
           id: `doc:${note.path}`,
           label: title,
@@ -313,7 +334,7 @@ export function Palette() {
           const cwd = projectCwdOf(ds.cwd, ds);
           const folder = basename(cwd);
           const multi = recentWorkspaces().length > 1;
-          const parent = ds.parentId ? daemonSessions().find((p) => p.id === ds.parentId) : undefined;
+          const parent = ds.parentId ? daemonSessionOfId(ds.parentId) : undefined;
           const ownTitle = daemonSessionTitle(ds);
           const title = parent ? `${daemonSessionTitle(parent)} › ${ownTitle}` : ownTitle;
           return {
@@ -375,7 +396,7 @@ export function Palette() {
         empty={<Text class={`py-10 text-center ${uiType("sm")} text-muted-foreground`}>{tr("Nothing matches.", "无匹配结果。")}</Text>}
         renderItem={(entry) => (
           <View class="flex-1 flex-row items-center gap-2.5">
-            <Icon name={byId().get(entry.id)?.icon ?? "dot"} size={uiIconSize(16)} tone="muted-foreground" />
+            <Icon name={(entry as Partial<Action>).icon ?? byId().get(entry.id)?.icon ?? "dot"} size={uiIconSize(16)} tone="muted-foreground" />
             <Text class={`flex-1 truncate ${uiType("base")} text-foreground`}>{entry.label}</Text>
             {entry.checked ? <Icon name="check" size={14} tone="brand-text" /> : null}
             {entry.shortcutLabel ? <Text class={`${uiType("xs")} text-subtle`}>{entry.shortcutLabel}</Text> : null}

@@ -5,7 +5,7 @@ import { DURATION, EASING } from "./motion";
 import { GLASS_REGULAR, POPUP, SCRIM } from "./styles";
 
 /**
- * Standard vertical flow presence (`DESIGN.md` → Motion):
+ * Standard vertical flow presence:
  *
  * Expands and collapses an item in a vertical stack using `Collapsible`'s
  * scoped native spring (`ElementRef::animate_layout`, ~265ms critically damped)
@@ -202,6 +202,21 @@ export interface DeckPane<K extends string> {
 }
 
 /**
+ * The one style a deck pane wears (INV-05): an active pane has **no** `display`
+ * of its own — `View` keeps nsh's default vertical column flex — and an inactive
+ * pane is hidden with `display: "none"` so it stays mounted at steady opacity.
+ * Exported (and unit-tested) because `display: "flex"` on an active pane is the
+ * silent way nsh's column layout turns into a row and every pane drifts apart.
+ */
+export function deckPaneStyle(active: boolean): ViewStyle | undefined {
+  return active ? undefined : { display: "none" };
+}
+
+/** The layer's own clocks (INV-11): bounded `timing` curves only, so a closing
+ * sheet can never leave `nsh` non-idle on an unbounded spring. */
+export const FLOATING_LAYER_TIMING = { openMs: 180, closeMs: 140 } as const;
+
+/**
  * Multi-pane switcher inside an already-open surface (such as Settings sections
  * and subpages). Lazily mounts each pane on its first visit and keeps visited
  * panes alive (`display: "none"` when inactive) at steady `opacity: 1`:
@@ -238,7 +253,7 @@ export function ViewDeck<K extends string>(props: {
             <If when={isVisited()}>
               <View
                 class="min-h-0 min-w-0 flex-1"
-                style={isActive() ? undefined : { display: "none" }}
+                style={deckPaneStyle(isActive())}
               >
                 <LayerActive.Provider value={paneActive}>{pane().render()}</LayerActive.Provider>
               </View>
@@ -285,8 +300,8 @@ export const floatingLayerProbe = { mounts: 0, entrances: 0 };
  *   first open glides like every later one instead of appearing settled.
  * - Reverses smoothly from live UI-thread values if re-opened mid-close
  *   (`mounted()` still `true`), never snapping a visible panel back to `0`.
- * - Uses bounded `DURATION.fast` (`180ms`) `timing` curves (`<= 220ms` per
- *   `DESIGN.md`) rather than unbounded springs that keep `nsh` non-idle.
+ * - Uses bounded `DURATION.fast` (`180ms`) `timing` curves (`<= 220ms`,
+ *   `FLOATING_LAYER_TIMING`) rather than unbounded springs that keep `nsh` non-idle.
  * - Registers a childless `<Overlay onCancel>` while open so `Escape` closes
  *   the layer even when a `TextField` inside it holds focus, while yielding to
  *   any `<Popover>` or `<Dialog>` opened on top of it.
@@ -367,10 +382,10 @@ export function FloatingLayer(props: {
             mounted.set(true);
           });
         }
-        void scrimOpacity.timing(1, { duration: DURATION.fast, easing: EASING.entrance });
-        void panelOpacity.timing(1, { duration: DURATION.fast, easing: EASING.signature });
-        void panelScale.timing(1, { duration: DURATION.fast, easing: EASING.signature });
-        void panelY.timing(0, { duration: DURATION.fast, easing: EASING.signature });
+        void scrimOpacity.timing(1, { duration: FLOATING_LAYER_TIMING.openMs, easing: EASING.entrance });
+        void panelOpacity.timing(1, { duration: FLOATING_LAYER_TIMING.openMs, easing: EASING.signature });
+        void panelScale.timing(1, { duration: FLOATING_LAYER_TIMING.openMs, easing: EASING.signature });
+        void panelY.timing(0, { duration: FLOATING_LAYER_TIMING.openMs, easing: EASING.signature });
       } else if (mounted()) {
         if (reduced) {
           batch(() => {
@@ -381,7 +396,7 @@ export function FloatingLayer(props: {
           props.onExit?.();
           return;
         }
-        const ms = 140;
+        const ms = FLOATING_LAYER_TIMING.closeMs;
         void scrimOpacity.timing(0, { duration: ms, easing: EASING.exit });
         void panelOpacity.timing(0, { duration: ms, easing: EASING.exit });
         void panelScale.timing(0.98, { duration: ms, easing: EASING.exit });

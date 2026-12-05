@@ -99,6 +99,6 @@ Pi · Claude Code · Codex · Devin · Cursor · OpenCode · Gemini CLI · GitHu
 
 ## フィードバック
 
-不具合や提案は [Issues](https://github.com/blueberrycongee/pipi/issues) からお寄せください。開発者の方は [AGENTS.md](AGENTS.md) と [DESIGN.md](DESIGN.md) をご覧ください。
+不具合や提案は [Issues](https://github.com/blueberrycongee/pipi/issues) からお寄せください。開発者の方は [AGENTS.md](AGENTS.md) をご覧ください。
 
 pipi は nsh に支えられ、これらのエージェント CLI と ACP エコシステムの成果の上に成り立っています。

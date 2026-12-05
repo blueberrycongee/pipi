@@ -39,7 +39,7 @@ async function listOne(cwd, index) {
       files
         .filter((file) => file.endsWith(".jsonl"))
         .map(async (file) => {
-          const summary = summaryOf(path.join(dir, file), await indexEntry(index, path.join(dir, file)), "pi");
+          const summary = summaryOf(path.join(dir, file), await indexEntry(index, path.join(dir, file), { light: true }), "pi");
           if (summary) mappedPi.push(summary);
         }),
     );
@@ -52,7 +52,7 @@ async function listOne(cwd, index) {
     for (const file of files) {
       if (!file.endsWith(".pipi-agent.jsonl")) continue;
       const full = path.join(extDir, file);
-      const summary = summaryOf(full, await indexEntry(index, full), "external");
+      const summary = summaryOf(full, await indexEntry(index, full, { light: true }), "external");
       if (summary) mappedExt.push(summary);
     }
   } catch {}

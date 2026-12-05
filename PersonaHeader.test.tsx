@@ -43,7 +43,7 @@ const TRIGGERS = [
   trigger({ id: "t_other", name: "arXiv feed", target: { type: "persona", personaId: "researcher" }, source: { type: "schedule", everyMinutes: 60 } }),
 ];
 
-const launch = () => {
+const launch = (extra: Record<string, string> = {}) => {
   const now = Date.now();
   return open("./Harness.tsx", {
     width: 1180,
@@ -55,6 +55,7 @@ const launch = () => {
       "pipi.prefs.v1": "{}",
       "harness.daemonSessions": JSON.stringify([persona("default", "Pip", now - 90_000), persona("researcher", "Researcher", now - 60_000)]),
       "harness.triggers": JSON.stringify({ triggers: TRIGGERS, events: [] }),
+      ...extra,
     },
   });
 };
@@ -155,8 +156,35 @@ test("the drawer follows the Super Agent in front, hides on a coding session, an
   await app.keyboard.press("escape");
   await app.waitUntil(() => !app.shows("id:persona-info-drawer"));
 
-  // Open again, then another Super Agent: its own automations, its own name.
+  // A press anywhere outside it puts it away — the conversation, the sidebar —
+  // while presses inside it, and the capsule's own toggle, are the drawer's.
   await app.keyboard.press("mod+shift+i");
+  await app.waitFor("id:persona-info-drawer-overlay");
+  await app.press("label:Webhook try");
+  await app.waitFor("id:automation-detail-t_hook");
+  expect(app.shows("id:persona-info-drawer")).toBe(true);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:automation-detail-t_hook") === 0);
+  await app.wait(200);
+  expect(app.shows("id:persona-info-drawer")).toBe(true);
+  await app.press("id:composer-input");
+  await app.waitUntil(() => !app.shows("id:persona-info-drawer"));
+  await app.keyboard.press("mod+shift+i");
+  await app.waitFor("id:persona-info-drawer-overlay");
+  await app.press("id:sidebar-pip");
+  await app.waitUntil(() => !app.shows("id:persona-info-drawer"));
+  await app.keyboard.press("mod+shift+i");
+  await app.waitFor("id:persona-info-drawer-overlay");
+  await app.press("id:persona-header-capsule");
+  await app.waitUntil(() => !app.shows("id:persona-info-drawer"));
+  await app.wait(300);
+  expect(app.shows("id:persona-info-drawer")).toBe(false);
+
+  // Docked beside the chat again, where the sidebar's presses leave it open:
+  // another Super Agent shows its own automations, its own name.
+  await app.setViewport(1180, 860);
+  await app.keyboard.press("mod+shift+i");
+  await app.waitFor("id:persona-info-drawer-docked");
   await app.waitUntil(() => app.shows("id:persona-info-drawer"));
   await app.press("id:sidebar-persona-researcher");
   await app.waitUntil(() => app.count("id:persona-drawer-automation-t_other") === 1, { timeout: 10_000 });
@@ -178,6 +206,8 @@ test("dragging the drawer's left edge resizes it within its bounds, double-press
   await openPip(app);
   await app.press("id:persona-header-capsule");
   await app.waitFor("id:persona-info-drawer-docked");
+  // The edge is there once the drawer has finished opening.
+  await app.waitFor("id:persona-drawer-sash-hit");
 
   const width = () => app.layout("id:persona-info-drawer")!.width;
   const stored = () => {
@@ -191,10 +221,27 @@ test("dragging the drawer's left edge resizes it within its bounds, double-press
   await app.waitUntil(() => Math.round(width()) === 348);
   expect(stored()).toBe(348);
 
-  // Never below its 240pt floor.
-  await app.drag("id:persona-drawer-sash-hit", { x: 400 });
+  // Never below its 240pt floor while held there; let go still flung toward
+  // the floor, it folds as the sidebar does, keeping its pre-drag width.
+  await app.dragAndHold("id:persona-drawer-sash-hit", { x: 130 });
   await app.waitUntil(() => Math.round(width()) === 240);
-  expect(stored()).toBe(240);
+  expect(app.shows("id:persona-info-drawer")).toBe(true);
+  await app.drop();
+  await app.waitUntil(() => !app.shows("id:persona-info-drawer"));
+  expect(stored()).toBe(348);
+  await app.press("id:persona-header-capsule");
+  await app.waitFor("id:persona-drawer-sash-hit");
+  expect(Math.round(width())).toBe(348);
+
+  // Dragged on well past the floor it folds the moment it passes, and the next
+  // open comes back at the width it had before the drag.
+  await app.dragAndHold("id:persona-drawer-sash-hit", { x: 200 });
+  await app.waitUntil(() => !app.shows("id:persona-info-drawer"));
+  await app.drop();
+  expect(stored()).toBe(348);
+  await app.press("id:persona-header-capsule");
+  await app.waitFor("id:persona-drawer-sash-hit");
+  expect(Math.round(width())).toBe(348);
 
   // Never wider than its 480pt ceiling, nor more than 55% of the primary pane.
   await app.drag("id:persona-drawer-sash-hit", { x: -400 });
@@ -254,4 +301,131 @@ test("on an empty welcome the drawer's engine row and gear open the Super Agent'
   expect(app.count("id:persona-settings-modal >> id:persona-panel")).toBe(1);
   await app.keyboard.press("escape");
   await app.waitUntil(() => app.count("id:persona-panel") === 0);
+});
+
+const settingsOpen = (app: Launched) => app.count("id:settings-nav-agents") > 0;
+
+test("Settings lays over an open drawer without taking it: Escape leaves Settings first, then the drawer over the chat; ⌘⇧I under Settings changes nothing", async () => {
+  const app = await launch();
+  await app.waitFor("text:What are we building?");
+  await openPip(app);
+  await app.keyboard.press("mod+shift+i");
+  await app.waitFor("id:persona-drawer-sash-hit");
+  const docked = app.layout("id:persona-info-drawer")!;
+
+  // Docked: Settings comes over the window, the drawer stays in place under it.
+  await app.keyboard.press("mod+,");
+  await app.waitFor("id:settings-nav-agents");
+  await app.wait(320);
+  expect(app.shows("id:persona-info-drawer")).toBe(true);
+  expect(app.count("id:persona-info-drawer-docked")).toBe(1);
+  expect(Math.round(app.layout("id:persona-info-drawer")!.x)).toBe(Math.round(docked.x));
+  // ⌘⇧I is not the drawer's while Settings is in front.
+  await app.keyboard.press("mod+shift+i");
+  await app.wait(320);
+  expect(app.shows("id:persona-info-drawer")).toBe(true);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !settingsOpen(app));
+  await app.wait(320);
+  expect(app.shows("id:persona-info-drawer")).toBe(true);
+  expect(app.count("id:persona-info-drawer-docked")).toBe(1);
+
+  // Over the chat in a narrow window: the first Escape takes Settings, the second the drawer.
+  await app.setViewport(980, 820);
+  await app.waitFor("id:persona-info-drawer-overlay");
+  await app.keyboard.press("mod+,");
+  await app.waitFor("id:settings-nav-agents");
+  await app.wait(320);
+  expect(app.shows("id:persona-info-drawer")).toBe(true);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !settingsOpen(app));
+  await app.wait(320);
+  expect(app.shows("id:persona-info-drawer")).toBe(true);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:persona-info-drawer"));
+});
+
+test("pressed again mid-way the drawer turns back from where it is, and settles as the last press says", async () => {
+  const app = await launch();
+  await app.waitFor("text:What are we building?");
+  await openPip(app);
+  const composerRight = () => {
+    const c = app.layout("id:composer-input")!;
+    return c.x + c.width;
+  };
+  const wide = composerRight();
+
+  // Open, close and open again inside one opening: it ends open, beside the chat.
+  await app.keyboard.press("mod+shift+i");
+  await app.wait(60);
+  await app.keyboard.press("mod+shift+i");
+  await app.wait(60);
+  await app.keyboard.press("mod+shift+i");
+  await app.waitFor("id:persona-drawer-sash-hit");
+  await app.waitUntil(() => Math.round(app.layout("id:persona-info-drawer")!.width) === 288);
+  await app.wait(320);
+  expect(app.shows("id:persona-info-drawer")).toBe(true);
+  expect(composerRight()).toBeLessThan(app.layout("id:persona-info-drawer")!.x);
+
+  // Close, open and close again: it ends closed, and the chat has its width back.
+  await app.keyboard.press("mod+shift+i");
+  await app.wait(50);
+  await app.keyboard.press("mod+shift+i");
+  await app.wait(50);
+  await app.keyboard.press("mod+shift+i");
+  await app.waitUntil(() => !app.shows("id:persona-info-drawer"));
+  await app.wait(320);
+  expect(app.shows("id:persona-info-drawer")).toBe(false);
+  expect(app.count("id:persona-drawer-sash-hit")).toBe(0);
+  await app.waitUntil(() => Math.abs(composerRight() - wide) <= 1);
+
+  // The same over the chat.
+  await app.setViewport(980, 820);
+  await app.keyboard.press("mod+shift+i");
+  await app.wait(50);
+  await app.keyboard.press("mod+shift+i");
+  await app.wait(50);
+  await app.keyboard.press("mod+shift+i");
+  await app.waitFor("id:persona-info-drawer-overlay");
+  await app.waitFor("id:persona-drawer-sash-hit");
+  expect(app.shows("id:persona-info-drawer")).toBe(true);
+  await app.keyboard.press("mod+shift+i");
+  await app.wait(50);
+  await app.keyboard.press("mod+shift+i");
+  await app.wait(50);
+  await app.keyboard.press("mod+shift+i");
+  await app.waitUntil(() => !app.shows("id:persona-info-drawer"));
+  await app.wait(320);
+  expect(app.shows("id:persona-info-drawer")).toBe(false);
+});
+
+test("under a running chat the drawer opens and closes again and again without sticking or clipping the conversation", async () => {
+  const app = await launch({ "harness.pace": "150" });
+  await app.waitFor("text:What are we building?");
+  await openPip(app);
+  await app.type("id:composer-input", "please never settle");
+  await app.keyboard.press("enter");
+  await app.waitFor("label:Stop", { timeout: 10_000 });
+
+  for (let i = 0; i < 3; i++) {
+    await app.keyboard.press("mod+shift+i");
+    await app.waitFor("id:persona-drawer-sash-hit");
+    const drawer = app.layout("id:persona-info-drawer")!;
+    const composer = app.layout("id:composer-input")!;
+    expect(Math.round(drawer.width)).toBe(288);
+    expect(composer.x + composer.width).toBeLessThan(drawer.x);
+    await app.keyboard.press("mod+shift+i");
+    await app.waitUntil(() => !app.shows("id:persona-info-drawer"));
+    await app.wait(200);
+    expect(app.count("id:persona-drawer-sash-hit")).toBe(0);
+  }
+  // Pressed twice mid-way under the run, it still lands open.
+  await app.keyboard.press("mod+shift+i");
+  await app.wait(40);
+  await app.keyboard.press("mod+shift+i");
+  await app.wait(40);
+  await app.keyboard.press("mod+shift+i");
+  await app.waitFor("id:persona-drawer-sash-hit");
+  expect(app.shows("id:persona-info-drawer")).toBe(true);
+  expect(app.count("label:Stop")).toBeGreaterThan(0);
 });

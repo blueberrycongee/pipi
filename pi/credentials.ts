@@ -7,8 +7,8 @@ import { env } from "../lib/env";
  * API keys in Pi's own credential store.
  *
  * Pi's RPC protocol has no command for credentials: Pi reads them from
- * `<agent-dir>/auth.json` (`docs/pi/providers.md`, `docs/pi/configuration.md`),
- * the file its own `/login` writes. This module reads and edits that file in
+ * `<agent-dir>/auth.json`, the file its own `/login` writes and its provider
+ * and configuration docs describe. This module reads and edits that file in
  * the documented `{ "<provider>": { "type": "api_key", "key": "…" } }` shape
  * and never invents another store. OAuth entries are left exactly as they
  * are; a key's value never leaves this module.

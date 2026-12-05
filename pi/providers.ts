@@ -1,6 +1,6 @@
 /**
- * The providers Pi authenticates with an API key, as `docs/pi/providers.md`
- * lists them: the id Pi stores a credential under in `auth.json`, the name to
+ * The providers Pi authenticates with an API key, as Pi's provider docs
+ * list them: the id Pi stores a credential under in `auth.json`, the name to
  * show, and the environment variable Pi reads when none is stored.
  */
 export interface ProviderInfo {

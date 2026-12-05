@@ -60,7 +60,7 @@ import {
   wallpaperVideoClickAction,
 } from "../store/app";
 import { Button, IconButton } from "../ui/Button";
-import { EASING, FloatingLayer } from "../ui/motion";
+import { EASING, FloatingLayer, LayerActive } from "../ui/motion";
 import { GLASS_REGULAR, HEADER_GLASS, PAGE_GLASS, WALLPAPER_FROST } from "../ui/styles";
 import { uiType } from "../ui/typography";
 
@@ -85,6 +85,55 @@ const videoSeekTick = signal(0);
 
 let windowViewport = { width: 1200, height: 800 };
 let burstTimer: ReturnType<typeof setTimeout> | undefined;
+let lureTimer: ReturnType<typeof setTimeout> | undefined;
+let lastLureAt = 0;
+let pendingLure: { x: number; y: number } | undefined;
+const LURE_THROTTLE_MS = 50;
+
+function wallpaperKindOf(config: WallpaperConfig): "shader" | "video" | "image" {
+  if (!DYNAMIC_WALLPAPER_ENABLED) return "image";
+  return config.kind ?? (config.preset ? "shader" : isVideoWallpaperPath(config.path) ? "video" : "image");
+}
+
+function isGlobalWallpaperPaused(): boolean {
+  if (!DYNAMIC_WALLPAPER_ENABLED) return true;
+  if (wallpaperPaused() || reduceMotion()) return true;
+  const mode = wallpaperPauseMode();
+  const state = lifecycle();
+  if (mode === "inactive" && state !== "active") return true;
+  if (mode === "background" && state === "background") return true;
+  return false;
+}
+
+function flushLureTarget(nx: number, ny: number) {
+  lastLureAt = performance.now();
+  pendingLure = undefined;
+  void lureX.timing(nx, { duration: 900, easing: EASING.entrance });
+  void lureY.timing(ny, { duration: 900, easing: EASING.entrance });
+}
+
+function scheduleLureTarget(nx: number, ny: number) {
+  const now = performance.now();
+  const elapsed = now - lastLureAt;
+  if (elapsed >= LURE_THROTTLE_MS && lureTimer === undefined) {
+    flushLureTarget(nx, ny);
+    return;
+  }
+  pendingLure = { x: nx, y: ny };
+  if (lureTimer !== undefined) return;
+  const delay = Math.max(0, LURE_THROTTLE_MS - elapsed);
+  lureTimer = setTimeout(() => {
+    lureTimer = undefined;
+    const next = pendingLure;
+    if (!next) return;
+    const wp = wallpaper();
+    if (!wp || !wallpaperInteractive() || isGlobalWallpaperPaused() || wallpaperKindOf(wp) !== "shader") {
+      pendingLure = undefined;
+      return;
+    }
+    flushLureTarget(next.x, next.y);
+  }, delay);
+}
 
 function clamp01(v: number): number {
   if (!Number.isFinite(v)) return 0.5;
@@ -96,22 +145,33 @@ function clamp01(v: number): number {
  * Updates UI-thread `AnimatedValue`s directly without starting timers or stealing responder status.
  */
 export function notifyWallpaperPointerMove(pageX: number, pageY: number) {
-  if (!DYNAMIC_WALLPAPER_ENABLED || !wallpaper() || !wallpaperInteractive()) return;
+  if (!DYNAMIC_WALLPAPER_ENABLED) return;
+  const wp = wallpaper();
+  if (!wp || !wallpaperInteractive() || isGlobalWallpaperPaused()) return;
   const nx = clamp01(pageX / Math.max(windowViewport.width, 1));
   const ny = clamp01(pageY / Math.max(windowViewport.height, 1));
   cursorX.set(nx);
   cursorY.set(ny);
-  void lureX.timing(nx, { duration: 900, easing: EASING.entrance });
-  void lureY.timing(ny, { duration: 900, easing: EASING.entrance });
+  if (wallpaperKindOf(wp) === "shader") {
+    scheduleLureTarget(nx, ny);
+  }
 }
 
 export function notifyWallpaperPointerLeave() {
-  if (!DYNAMIC_WALLPAPER_ENABLED || !wallpaper()) return;
+  if (!DYNAMIC_WALLPAPER_ENABLED) return;
+  const wp = wallpaper();
+  if (!wp || !wallpaperInteractive() || isGlobalWallpaperPaused()) return;
   cursorX.set(0.5);
   cursorY.set(0.5);
+  if (lureTimer !== undefined) {
+    clearTimeout(lureTimer);
+    lureTimer = undefined;
+  }
+  pendingLure = undefined;
   // Off the top of the window: a preset reads it as "no pointer".
-  void lureX.timing(0.5, { duration: 900, easing: EASING.entrance });
-  void lureY.timing(-0.6, { duration: 900, easing: EASING.entrance });
+  if (wallpaperKindOf(wp) === "shader") {
+    flushLureTarget(0.5, -0.6);
+  }
 }
 
 /**
@@ -196,6 +256,7 @@ function EffectSurface(props: {
   alpha?: number;
   paused?: boolean;
 }) {
+  const layerActive = LayerActive();
   const isDark = () => colorScheme() === "dark";
   const viewport = signal<{ width: number; height: number } | null>(null);
   const canRender = () => DYNAMIC_WALLPAPER_ENABLED || !isDynamicWallpaperConfig(props.config);
@@ -203,19 +264,11 @@ function EffectSurface(props: {
   // shader it is a second animation fighting the first, not a filter.
   const effectiveEffect = (): WallpaperEffect =>
     kind() === "image" && isAvailableWallpaperEffect(props.effect) ? props.effect : "none";
-  const kind = () =>
-    !DYNAMIC_WALLPAPER_ENABLED
-      ? "image"
-      : props.config.kind ??
-        (props.config.preset
-          ? "shader"
-          : isVideoWallpaperPath(props.config.path)
-            ? "video"
-            : "image");
+  const kind = () => wallpaperKindOf(props.config);
 
   const isPaused = () => {
     if (!DYNAMIC_WALLPAPER_ENABLED) return false;
-    if (props.paused) return true;
+    if (props.paused || !layerActive()) return true;
     if (wallpaperPaused() || reduceMotion()) return true;
     const mode = wallpaperPauseMode();
     const state = lifecycle();
@@ -231,7 +284,7 @@ function EffectSurface(props: {
   let seekSegment = 0;
 
   effect(() => {
-    if (props.paused) return;
+    if (props.paused || !layerActive()) return;
     const e = agentActivityEnergy();
     untracked(() => {
       void energyLevel.timing(e, { duration: 1200, easing: EASING.entrance });
@@ -308,7 +361,8 @@ function EffectSurface(props: {
   };
 
   const activeEffectUniforms = (eff: Exclude<WallpaperEffect, "none">) => {
-    const base = wallpaperShaderUniforms(eff, isDark(), agentActivityEnergy());
+    const energy = !props.paused && layerActive() ? agentActivityEnergy() : 0;
+    const base = wallpaperShaderUniforms(eff, isDark(), energy);
     if ((eff === "ripple" || eff === "rain") && interactiveActive()) {
       return {
         ...base,
@@ -432,7 +486,7 @@ function EffectSurface(props: {
                 <ShaderEffect
                   source={WALLPAPER_SHADERS[shaderEffect()]}
                   uniforms={activeEffectUniforms(shaderEffect())}
-                  paused={isPaused() && (effectiveEffect() === "ripple" || effectiveEffect() === "rain")}
+                  paused={isPaused()}
                   class="absolute inset-0 overflow-hidden"
                 >
                   {renderMediaContent()}

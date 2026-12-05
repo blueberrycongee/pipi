@@ -264,6 +264,8 @@ export function clearPacers(): void {
  * as the baseline so subsequent live deltas pace smoothly from its end. */
 export function pacedStreamText(id: string, text: string, streaming: boolean, reduced = false, seed = false): string {
   if (!streaming || reduced) {
+    // A settled row with no pacing state anywhere has nothing to evict and no drain to stop.
+    if (entries.size === 0 && seededIds.size === 0) return text;
     evictPacerRows([id]);
     return text;
   }
@@ -288,9 +290,20 @@ export function pacedStreamText(id: string, text: string, streaming: boolean, re
 
   if (text !== entry.raw) {
     if (entry.shownLen > 0) {
-      const shownPrefix = entry.raw.slice(0, entry.shownLen);
-      if (!text.startsWith(shownPrefix)) {
-        entry.shownLen = commonSafePrefix(shownPrefix, text);
+      // Whether what is already shown still heads the new text. Compared in
+      // place against `raw` — no `slice` copy — and a shorter text or a changed
+      // edge char rejects in O(1); only a plausible append walks the prefix.
+      const raw = entry.raw;
+      const shown = entry.shownLen;
+      let heads = text.length >= shown && text.charCodeAt(shown - 1) === raw.charCodeAt(shown - 1);
+      for (let i = 0; heads && i < shown - 1; i++) {
+        if (text.charCodeAt(i) !== raw.charCodeAt(i)) heads = false;
+      }
+      if (!heads) {
+        // A replacement, not an append: rewind to what survived. The first
+        // difference lies inside the shown window, so scanning `raw` finds the
+        // same prefix the shown slice would.
+        entry.shownLen = commonSafePrefix(raw, text);
       }
     }
     entry.raw = text;

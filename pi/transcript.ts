@@ -608,6 +608,118 @@ function silentStreamWithheld(text: string): boolean {
   return silentOpeningPrefix(text);
 }
 
+const RUNAWAY_TAG = /<USER_REQUEST>/i;
+const FENCE_LINE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+/** Every character a silence marker line can hold (`silentMarkerLine`); one outside the set rules the line out for good. */
+const MARKER_CHARS = /^[\s`[\]<>/\-editnorply]*$/i;
+
+/**
+ * One streaming persona text block, filtered as it grows: `visible()` answers
+ * exactly what `stripSilentProtocol` and `silentStreamWithheld` answer for the
+ * whole text, but each delta is read once, as it arrives, instead of the whole
+ * text being split and rescanned on every delta. Anything rare — a runaway
+ * `<USER_REQUEST>` shell or a protocol line to cut — falls back to the full functions.
+ */
+class SilentStream {
+  raw = "";
+  /** The unfinished last line, kept only while it may still be a marker or a fence line. */
+  #line = "";
+  /** The unfinished line holds only marker characters so far. */
+  #lineMarker = true;
+  /** Whether the unfinished line opens (after up to three spaces) on a fence character; `undefined` until known. */
+  #lineFence: boolean | undefined;
+  #lineSpaces = 0;
+  #fence: { char: string; length: number } | undefined;
+  /** A finished protocol line outside fences was found: the full strip owns this text from now on. */
+  #removed = false;
+  #runaway = false;
+  /** The last characters read, enough to find a `<USER_REQUEST>` split across deltas. */
+  #recent = "";
+  /** 0 still may open on a silence marker, 1 cannot any more, 2 opened on one (withheld for good). */
+  #opening = 0;
+
+  constructor(raw: string) {
+    this.append(raw);
+  }
+
+  append(delta: string) {
+    this.raw += delta;
+    if (!this.#runaway) {
+      const probe = this.#recent + delta;
+      this.#runaway = RUNAWAY_TAG.test(probe);
+      this.#recent = probe.slice(-13);
+    }
+    if (this.#removed) return;
+    let from = 0;
+    for (let nl = delta.indexOf("\n"); nl !== -1; nl = delta.indexOf("\n", from)) {
+      this.#feed(delta.slice(from, nl));
+      if (this.#finishLine()) {
+        this.#removed = true;
+        return;
+      }
+      from = nl + 1;
+    }
+    this.#feed(from ? delta.slice(from) : delta);
+  }
+
+  /** The row's visible text, or `undefined` while the stream stays withheld. */
+  visible(): string | undefined {
+    const text = this.raw;
+    if (this.#opening === 0) {
+      // Both turn permanent: a prefix that cannot open on a marker never will, and one that did stays silent.
+      if (silentOpeningPrefix(text)) {
+        if (silentProtocolOpening(text)) this.#opening = 2;
+        return undefined;
+      }
+      this.#opening = 1;
+    }
+    if (this.#opening === 2) return undefined;
+    if (!this.#runaway && !this.#removed && !(!this.#fence && this.#lineMarker && silentMarkerLine(this.#line))) {
+      // Nothing to strip: the text is its own visible form, and it has a visible character (it could not open on a marker).
+      return text;
+    }
+    const visible = stripSilentProtocol(text);
+    return visible.trim() ? visible : undefined;
+  }
+
+  #feed(piece: string) {
+    if (!piece) return;
+    if (this.#lineFence === undefined) {
+      for (let index = 0; index < piece.length; index++) {
+        const code = piece.charCodeAt(index);
+        if (code === 32 && this.#lineSpaces < 3) {
+          this.#lineSpaces++;
+          continue;
+        }
+        this.#lineFence = code === 96 || code === 126;
+        break;
+      }
+    }
+    if (this.#lineMarker) this.#lineMarker = MARKER_CHARS.test(piece);
+    this.#line = this.#lineMarker || this.#lineFence !== false ? this.#line + piece : "";
+  }
+
+  /** Ends the unfinished line (as `split(/\r?\n/)` cuts it): whether it is a protocol line to cut. */
+  #finishLine(): boolean {
+    const line = this.#line.endsWith("\r") ? this.#line.slice(0, -1) : this.#line;
+    const fenceLead = this.#lineFence;
+    const marker = this.#lineMarker;
+    this.#line = "";
+    this.#lineMarker = true;
+    this.#lineFence = undefined;
+    this.#lineSpaces = 0;
+    if (!this.#fence && marker && silentMarkerLine(line)) return true;
+    if (!fenceLead) return false;
+    const match = line.match(FENCE_LINE);
+    if (match) {
+      const [, marks, rest] = match;
+      if (!this.#fence) this.#fence = { char: marks[0], length: marks.length };
+      else if (marks[0] === this.#fence.char && marks.length >= this.#fence.length && rest.trim() === "") this.#fence = undefined;
+    }
+    return false;
+  }
+}
+
 /** Relay tools whose success proves that a background wake handed work onward. */
 const ORCHESTRATION_ACTION_TOOLS = new Set(["message_edit", "session_send", "session_start", "session_stop"]);
 const isMessageEditTool = (name: string) => normalizeMcpToolName(name) === "message_edit";
@@ -885,10 +997,15 @@ function partialArgs(json: string): { args: Record<string, unknown>; incompleteK
 let seq = 0;
 
 /** Projection metadata carried on the immutable array a transcript publishes. */
-const rowArrayMutationHints = new WeakMap<readonly Row[], { dirtyIndex?: number; version: number }>();
+const rowArrayMutationHints = new WeakMap<readonly Row[], { dirtyIndex?: number; version: number; prevRows?: readonly Row[] }>();
 
-/** The earliest row index known to have changed before this published array was taken. */
-export function rowsMutationHint(rows: readonly Row[]): { dirtyIndex?: number; version: number } | undefined {
+/**
+ * The earliest row index known to have changed before this published array was
+ * taken, and the snapshot it was measured against: `dirtyIndex` is only
+ * authoritative for a consumer whose last read was exactly `prevRows` — a
+ * consumer that skipped a frame holds an older base than the hint assumes.
+ */
+export function rowsMutationHint(rows: readonly Row[]): { dirtyIndex?: number; version: number; prevRows?: readonly Row[] } | undefined {
   return rowArrayMutationHints.get(rows);
 }
 
@@ -898,9 +1015,9 @@ export function rowsMutationHint(rows: readonly Row[]): { dirtyIndex?: number; v
  */
 export class Transcript {
   #editing = false;
-  #editText = new Map<string, string>();
+  #editText = new Map<string, SilentStream>();
   /** Raw persona text as it streams; the visible row is the same text with protocol-only lines cut. */
-  #silentText = new Map<string, string>();
+  #silentText = new Map<string, SilentStream>();
   /** Whether the current wire prompt is a `<pipi-message>` background delivery rather than a person typing. */
   #backgroundWake = false;
   /** Whether that wake was a trigger's `<pipi-event>`: its answer may be `<pipi-noop/>`, nothing to tell, in any session. */
@@ -1033,7 +1150,7 @@ export class Transcript {
     let outAt = prefix;
     for (; outAt < this.#rows.length; outAt++) rows[outAt] = this.#rows[outAt];
     for (const row of pendingRows) rows[outAt++] = row;
-    rowArrayMutationHints.set(rows, { dirtyIndex: dirty, version: this.version });
+    rowArrayMutationHints.set(rows, { dirtyIndex: dirty, version: this.version, prevRows: this.#publishedRows });
     this.#publishedRows = rows;
     this.#publishedVersion = this.version;
     this.#publishedPending = pendingRows;
@@ -2648,9 +2765,11 @@ export class Transcript {
     const id = live.rowIds.get(event.contentIndex) ?? `${live.key}.${event.contentIndex}`;
     if (this.#editing && (event.type === "text_start" || event.type === "text_delta" || event.type === "text_end")) {
       live.rowIds.set(event.contentIndex, id);
-      const text = event.type === "text_start" ? "" : event.type === "text_end" ? event.content : (this.#editText.get(id) ?? "") + event.delta;
-      this.#editText.set(id, text);
-      if (silentStreamWithheld(text)) {
+      let stream = this.#editText.get(id);
+      if (event.type === "text_delta" && stream) stream.append(event.delta);
+      else this.#editText.set(id, (stream = new SilentStream(event.type === "text_start" ? "" : event.type === "text_end" ? event.content : event.delta)));
+      const text = stream.raw;
+      if (event.type === "text_delta" ? stream.visible() === undefined : silentStreamWithheld(text)) {
         this.#removeRow(id);
       } else {
         this.#set({ kind: "text", id, text, streaming: event.type !== "text_end" });
@@ -2666,11 +2785,20 @@ export class Transcript {
       // answer the person can act on.
       live.rowIds.set(event.contentIndex, id);
       const row = event.type === "text_delta" ? this.#openRow(id, "text") : this.#get(id);
-      const base = this.#silentText.get(id) ?? (row?.kind === "text" ? row.text : "");
-      const text = event.type === "text_start" ? "" : event.type === "text_end" ? event.content : base + event.delta;
-      this.#silentText.set(id, text);
-      const visible = stripSilentProtocol(text);
-      if (silentStreamWithheld(text) || !visible.trim()) {
+      let stream = this.#silentText.get(id);
+      let visible: string | undefined;
+      if (event.type === "text_delta") {
+        // Deltas fold in incrementally; the authoritative `text_end` below always takes the full strip.
+        if (stream) stream.append(event.delta);
+        else this.#silentText.set(id, (stream = new SilentStream((row?.kind === "text" ? row.text : "") + event.delta)));
+        visible = stream.visible();
+      } else {
+        const text = event.type === "text_start" ? "" : event.content;
+        this.#silentText.set(id, new SilentStream(text));
+        visible = stripSilentProtocol(text);
+        if (silentStreamWithheld(text) || !visible.trim()) visible = undefined;
+      }
+      if (visible === undefined) {
         this.#removeRow(id);
       } else {
         this.#set({ kind: "text", id, text: visible, streaming: event.type !== "text_end" });
@@ -2951,7 +3079,7 @@ export class Transcript {
       const id = `${live.key}.${index}`;
       if (block.type === "text") {
         const text = this.#silentScoped() ? stripSilentProtocol(block.text) : stripRunawayProtocolShell(block.text);
-        if (this.#silentScoped()) this.#silentText.set(id, block.text);
+        if (this.#silentScoped()) this.#silentText.set(id, new SilentStream(block.text));
         if (block.streaming === true || text.trim()) {
           live.rowIds.set(index, id);
           if (!this.#silentScoped() || !silentStreamWithheld(block.text) || text.trim()) {

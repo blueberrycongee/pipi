@@ -38,6 +38,7 @@ const FINGERPRINT_FILES = [
   "acp-form.mjs",
   "agent-usage.mjs",
   "env-paths.mjs",
+  "discover-bots.mjs",
   "editors.mjs",
   "probe-agents-core.mjs",
   "cli-install.mjs",
@@ -46,6 +47,7 @@ const FINGERPRINT_FILES = [
   "worktree-core.mjs",
   "local-path.mjs",
   "worktree-path.mjs",
+  "workspace-path.mjs",
   "worktree.mjs",
   "media-cache.mjs",
 ];

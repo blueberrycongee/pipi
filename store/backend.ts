@@ -23,6 +23,8 @@ import type {
 import type { Transport } from "../pi/client";
 import { DYNAMIC_WALLPAPER_ENABLED, SUPPORTED_WALLPAPER_EXTENSIONS } from "../lib/wallpaper";
 import type { EditorInfo } from "../lib/editors";
+import type { DiscoveredBot } from "../lib/bot-import";
+import { parsePmsetAudioAssertions, type SystemAudioProbeResult } from "../lib/audio-probe";
 import { tr } from "../lib/i18n";
 import { type CredentialKind, removeCredential, saveApiKey, storedCredentials } from "../pi/credentials";
 import { DaemonClient, type DaemonCallbacks } from "../pi/daemon";
@@ -81,6 +83,8 @@ export interface Backend {
   openPath?(path: string): Promise<void>;
   /** The editors installed on this machine, each with its icon exported where one could be read. Reads disk only: no window, no prompt. */
   probeEditors?(): Promise<EditorInfo[]>;
+  /** The bots this machine's own tools already keep (OpenClaw, Hermes, Claude Code, OpenCode, Cursor, Codex): read-only notes, no secrets. */
+  discoverBots?(options?: { refresh?: boolean }): Promise<DiscoveredBot[]>;
   /** Opens a local file in one of the editors `probeEditors` found. */
   openInEditor?(editor: EditorInfo, path: string): Promise<void>;
   /** Asks the app's update source (`nsh.json` → `updater`) for a newer version; `null` when up to date or updates don't apply here. */
@@ -97,6 +101,8 @@ export interface Backend {
   restartToPackage?(): Promise<void>;
   /** Whether the embedded Node runtime is present (or not applicable outside a packaged install). */
   hasBundledNodeRuntime?(): Promise<boolean>;
+  /** macOS only: whether the Mac is playing music, from `coreaudiod`'s power assertions (no permission, no prompt). Rejects when the probe fails. */
+  probeSystemAudio?(): Promise<SystemAudioProbeResult>;
 }
 
 /**
@@ -463,6 +469,20 @@ const system: Backend = {
     if (!path) return;
     await runHelper("editors.mjs", ["open", JSON.stringify({ editor: { id: editor.id, target: editor.target }, file: path })]);
   },
+  async discoverBots(options) {
+    if (activeDaemonClient) {
+      try {
+        return await activeDaemonClient.discoverBots(options?.refresh === true);
+      } catch {}
+    }
+    try {
+      const out = await runHelper("discover-bots.mjs", [JSON.stringify({ refresh: options?.refresh === true })]);
+      const parsed: unknown = JSON.parse(out || "[]");
+      return Array.isArray(parsed) ? (parsed as DiscoveredBot[]) : [];
+    } catch {
+      return [];
+    }
+  },
   checkAppUpdate: () => checkForUpdate(),
   downloadAppUpdate: (onProgress) => downloadUpdate(onProgress),
   installAppUpdate: () => installAndRestart(),
@@ -470,6 +490,18 @@ const system: Backend = {
   downloadAppPackage: (onProgress) => downloadPackage(onProgress),
   restartToPackage: () => restartToPackage(),
   hasBundledNodeRuntime,
+  // Absent off macOS: nothing polls there at all.
+  ...(process.platform === "macos"
+    ? {
+        async probeSystemAudio(): Promise<SystemAudioProbeResult> {
+          // `$PPID` is the app itself: audio pipi plays does not count as the person's music.
+          const { code, stdout } = await process.run("sh", ["-c", 'echo "$PPID"; exec /usr/bin/pmset -g assertions'], { timeoutMs: 1500 });
+          if (code !== 0) throw new Error(`pmset exited with ${code}`);
+          const self = Number.parseInt(stdout, 10);
+          return parsePmsetAudioAssertions(stdout, { excludePids: Number.isFinite(self) ? [self] : [] });
+        },
+      }
+    : {}),
 };
 
 let current = system;

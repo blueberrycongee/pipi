@@ -7,9 +7,9 @@ import { basename } from "../lib/format";
 import { activeLanguage, tr, tf } from "../lib/i18n";
 import { classifyMediaKind, composeFileMessage, mimeTypeForPath, type FileAttachment } from "../lib/media";
 import { parseSlashLine, type ComposerCommand } from "../lib/slash";
-import { markPacersSeeded } from "../lib/stream-pacer";
+import { evictPacerRows, markPacersSeeded } from "../lib/stream-pacer";
 import { markVeilsSeeded } from "../lib/veil";
-import { derivePipLiveStatus, type PipLiveStatus } from "../lib/pip-status";
+import { derivePipLiveStatus, samePipLiveStatus, type PipLiveStatus } from "../lib/pip-status";
 import type { Mood } from "../mascot/geometry";
 import { PiClient } from "../pi/client";
 import type {
@@ -240,7 +240,7 @@ function flushNow(s: SplitChatInternal) {
     cancelAnimationFrame(s.flushFrame);
     s.flushFrame = undefined;
   }
-  const next = s.transcript.rows();
+  const next = s.transcript.snapshotRows();
   if (next !== untracked(s.rows)) s.rows.set(next);
 }
 
@@ -250,7 +250,7 @@ function flushSoon(s: SplitChatInternal) {
   s.flushFrame = requestAnimationFrame(() => {
     s.flushFrame = undefined;
     if (!appForeground()) return;
-    const next = s.transcript.rows();
+    const next = s.transcript.snapshotRows();
     if (next !== untracked(s.rows)) s.rows.set(next);
   });
 }
@@ -692,7 +692,10 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
         const pre = preHistoryEvents.splice(0);
         const post = postHistoryEvents.splice(0);
         const replay = (events: SessionEvent[]) => {
-          for (const event of events) handleEvent(s, started!, event);
+          // One publication for the whole catch-up burst, not one signal flush per event.
+          batch(() => {
+            for (const event of events) handleEvent(s, started!, event);
+          });
         };
         if (!messages || messages.length === 0) {
           replay([...pre, ...post]);
@@ -722,6 +725,8 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
       if (loadHistory) {
         historyRequestId = started.peekId();
         historyPromise = started
+          // No "load earlier" UI bounds this pane: a tail cap would silently
+          // hide every message beyond it.
           .request("get_messages")
           .then((res) => {
             if (s.disposed || s.gen !== mine || started !== s.client) return;
@@ -1196,6 +1201,8 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
     s.gen++;
     stopTimers(s);
     detachClient(s);
+    // The pane's pacer/veil state dies with it; its row ids never stream again.
+    evictPacerRows(displayRowIds(untracked(s.rows)));
     activeControllers.delete(s);
   }
 
@@ -1243,7 +1250,7 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
     personaAvatar: () => personaForPane()?.avatar,
     personaCoat: () => personaCoatOf(personaForPane()),
     personaDescription: () => personaForPane()?.description,
-    liveStatus: () =>
+    liveStatus: computed(() =>
       derivePipLiveStatus({
         name: personaForPane()?.title || s.title() || "Pip",
         lang: activeLanguage(),
@@ -1256,7 +1263,7 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
         childSessions: childSessionsOfDaemon(s.daemonId()),
         sidecarFailed: false,
         engineLabel: [s.attachedAgentName() ?? resolveAgent(s.selectedAgentId()).name, s.model()?.name || s.model()?.id || ""].filter(Boolean).join(" · "),
-      }),
+      }), { equals: samePipLiveStatus }),
     stagedUser: () => s.stagedUser(),
     pendingDialog: () => s.dialogs()[0],
     error: () => s.error(),

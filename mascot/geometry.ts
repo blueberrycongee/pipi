@@ -243,59 +243,81 @@ function tail(kind: Tail, { m, w }: Build): Path {
   // Where the flank and the hem's corner are.
   const o = AX + m;
   const b = AX + w;
-  const lines: Record<Tail, Cmd[]> = {
-    handle: [
-      ["M", o + 0.3, 37],
-      ["C", o + 2.5, 33.4, o + 8.7, 33.6, o + 8.5, 38.6],
-      ["C", o + 8.3, 42.2, b + 2.6, 44.4, b + 0.4, 46],
-    ],
-    stout: [
-      ["M", o + 0.2, 38.4],
-      ["C", o + 2, 35.6, o + 6.6, 35.8, o + 6.4, 40],
-      ["C", o + 6.2, 43, b + 2.4, 44.8, b + 0.4, 46.2],
-    ],
-    hook: [
-      ["M", o + 0.6, 43],
-      ["C", o + 4.8, 44.6, o + 7.6, 41.6, o + 7.4, 36],
-      ["C", o + 7.2, 31.5, o + 9, 26, o + 6, 25.8],
-      ["C", o + 4.2, 25.7, o + 3.6, 27.6, o + 4.2, 29.2],
-    ],
-    kink: [
-      ["M", o + 0.5, 43],
-      ["C", o + 5, 44.6, o + 8.2, 41.4, o + 8, 35.6],
-      ["L", o + 8.4, 29.6],
-      ["L", o + 11, 26.4],
-    ],
-    curl: [
-      ["M", o + 0.4, 40.4],
-      ["C", o + 4.4, 41.2, o + 9.2, 38.8, o + 9.2, 34],
-      ["C", o + 9.2, 29.8, o + 3.8, 29.4, o + 3.8, 33.2],
-      ["C", o + 3.8, 35.4, o + 6.4, 35.8, o + 6.6, 33.8],
-    ],
-    sickle: [
-      ["M", o + 0.4, 40.6],
-      ["C", o + 4.6, 41.2, o + 9, 37.6, o + 8.6, 32.4],
-      ["C", o + 8.3, 29, o + 5.6, 27.8, o + 4, 29.6],
-    ],
-    plume: [
-      ["M", o + 0.4, 41.4],
-      ["C", o + 4, 42, o + 7.6, 39, o + 9, 31.6],
-    ],
-    low: [
-      ["M", o + 0.3, 40.6],
-      ["C", o + 3.6, 42.2, o + 8, 42.4, o + 10, 38.2],
-    ],
-    stub: [
-      ["M", o + 0.2, 40.6],
-      ["C", o + 1.6, 39.8, o + 2.8, 38.8, o + 3.6, 37.6],
-    ],
-    whip: [
-      ["M", o + 0.3, 41.4],
-      ["C", o + 3.6, 42.2, o + 7, 39.4, o + 8.4, 34],
-      ["C", o + 9.2, 31, o + 9.6, 28.6, o + 10.6, 26.6],
-    ],
-  };
-  return { kind: "path", stroke: LINE_PAINT, width: LINE, wag: true, d: lines[kind] };
+  // A switch, so a call builds the one tail that is drawn rather than all ten.
+  let d: Cmd[];
+  switch (kind) {
+    case "handle":
+      d = [
+        ["M", o + 0.3, 37],
+        ["C", o + 2.5, 33.4, o + 8.7, 33.6, o + 8.5, 38.6],
+        ["C", o + 8.3, 42.2, b + 2.6, 44.4, b + 0.4, 46],
+      ];
+      break;
+    case "stout":
+      d = [
+        ["M", o + 0.2, 38.4],
+        ["C", o + 2, 35.6, o + 6.6, 35.8, o + 6.4, 40],
+        ["C", o + 6.2, 43, b + 2.4, 44.8, b + 0.4, 46.2],
+      ];
+      break;
+    case "hook":
+      d = [
+        ["M", o + 0.6, 43],
+        ["C", o + 4.8, 44.6, o + 7.6, 41.6, o + 7.4, 36],
+        ["C", o + 7.2, 31.5, o + 9, 26, o + 6, 25.8],
+        ["C", o + 4.2, 25.7, o + 3.6, 27.6, o + 4.2, 29.2],
+      ];
+      break;
+    case "kink":
+      d = [
+        ["M", o + 0.5, 43],
+        ["C", o + 5, 44.6, o + 8.2, 41.4, o + 8, 35.6],
+        ["L", o + 8.4, 29.6],
+        ["L", o + 11, 26.4],
+      ];
+      break;
+    case "curl":
+      d = [
+        ["M", o + 0.4, 40.4],
+        ["C", o + 4.4, 41.2, o + 9.2, 38.8, o + 9.2, 34],
+        ["C", o + 9.2, 29.8, o + 3.8, 29.4, o + 3.8, 33.2],
+        ["C", o + 3.8, 35.4, o + 6.4, 35.8, o + 6.6, 33.8],
+      ];
+      break;
+    case "sickle":
+      d = [
+        ["M", o + 0.4, 40.6],
+        ["C", o + 4.6, 41.2, o + 9, 37.6, o + 8.6, 32.4],
+        ["C", o + 8.3, 29, o + 5.6, 27.8, o + 4, 29.6],
+      ];
+      break;
+    case "plume":
+      d = [
+        ["M", o + 0.4, 41.4],
+        ["C", o + 4, 42, o + 7.6, 39, o + 9, 31.6],
+      ];
+      break;
+    case "low":
+      d = [
+        ["M", o + 0.3, 40.6],
+        ["C", o + 3.6, 42.2, o + 8, 42.4, o + 10, 38.2],
+      ];
+      break;
+    case "stub":
+      d = [
+        ["M", o + 0.2, 40.6],
+        ["C", o + 1.6, 39.8, o + 2.8, 38.8, o + 3.6, 37.6],
+      ];
+      break;
+    case "whip":
+      d = [
+        ["M", o + 0.3, 41.4],
+        ["C", o + 3.6, 42.2, o + 7, 39.4, o + 8.4, 34],
+        ["C", o + 9.2, 31, o + 9.6, 28.6, o + 10.6, 26.6],
+      ];
+      break;
+  }
+  return { kind: "path", stroke: LINE_PAINT, width: LINE, wag: true, d };
 }
 
 // ── The face ────────────────────────────────────────────────────────────────
@@ -694,15 +716,24 @@ export function silhouette(coat: CoatId = "ghost"): Path {
 /** Where a coat's tail meets its body: the point it wags about. */
 export const tailPivot = (coat: CoatId = "ghost"): readonly [number, number] => [AX + (COATS[coat] as Coat).build.m + 0.4, 40.5];
 
-/** Every shape of Pip in a mood and coat, back to front, at rest. */
+const PIPS = new Map<string, Shape[]>();
+
+/**
+ * Every shape of Pip in a mood and coat, back to front, at rest. Memoized by
+ * the two — the shapes are pure geometry, so redraws of the same mood and coat
+ * share one array; treat the result as read-only.
+ */
 export function pip(mood: Mood = "idle", coat: CoatId = "ghost"): Shape[] {
+  const key = `${mood}:${coat}`;
+  let shapes = PIPS.get(key);
+  if (shapes) return shapes;
   const c: Coat = COATS[coat];
   const body = silhouette(coat);
   const cat = c.species === "cat";
   const { left, right } = "left" in c.eyes ? c.eyes : { left: c.eyes, right: c.eyes };
   const apart = c.apart ?? (cat ? (5.8 * c.build.h) / 16.5 : 6.6);
   const y = cat ? 30.5 : 30.2;
-  return [
+  shapes = [
     tail(c.tail, c.build),
     { ...body, fill: c.base, stroke: undefined },
     ...c.markings,
@@ -712,6 +743,152 @@ export function pip(mood: Mood = "idle", coat: CoatId = "ghost"): Shape[] {
     ...eye(mood, [AX + apart, y], right, 1, cat),
     ...(cat ? whiskers(c.whiskers ?? INK, c.build.h) : muzzle(mood, c)),
   ];
+  PIPS.set(key, shapes);
+  return shapes;
+}
+
+// ── Headphones ──────────────────────────────────────────────────────────────
+//
+// The headphones are an object Pip puts on, not more of Pip: they never take
+// the outline's color. Each part names a role, which `headphonePalette` turns
+// into a color for the coat and the appearance, so they read on every coat
+// against either background.
+
+/** The shell: the headband and the cups' outer housing. */
+export const HEADPHONE_SHELL = "headphone-shell";
+/** The cushion on each cup's inner side, against the head. */
+export const HEADPHONE_PAD = "headphone-pad";
+/** The deep edge round the shell: what sets it off a light coat or background. */
+export const HEADPHONE_RIM = "headphone-rim";
+
+/** The appearance a palette is for. */
+export type Scheme = "light" | "dark";
+
+/** One set of headphone colors: the shell, its rim, the cushion, and the note that drifts by the ear. */
+export interface HeadphonePalette {
+  shell: string;
+  rim: string;
+  pad: string;
+  note: string;
+}
+
+/**
+ * Which colorway a coat wears: the brand's indigo by default; a brighter
+ * indigo where the cups sit on a dark head (soot, seal), so the shell stands
+ * off the fur; and coral on the blue-grey coats, which indigo would melt into.
+ */
+const HEADPHONE_TONE: Partial<Record<CoatId, "brand" | "night" | "warm">> = {
+  blue: "warm",
+  husky: "warm",
+  cow: "night",
+  calico: "night",
+  black: "night",
+  siamese: "night",
+  border: "night",
+  shepherd: "night",
+  rottweiler: "night",
+  dalmatian: "night",
+};
+
+const HEADPHONE_COLORS: Record<Scheme, Record<"brand" | "night" | "warm", Omit<HeadphonePalette, "note">>> = {
+  light: {
+    brand: { shell: "#3D5AF1", rim: "#0F1A5C", pad: "#DDE4FF" },
+    night: { shell: "#6A84FF", rim: "#121C66", pad: "#E9EDFF" },
+    warm: { shell: "#F06C52", rim: "#4A140B", pad: "#FFE4DC" },
+  },
+  dark: {
+    brand: { shell: "#7690FF", rim: "#121C66", pad: "#E4E9FF" },
+    night: { shell: "#91A6FF", rim: "#121C66", pad: "#EEF1FF" },
+    warm: { shell: "#FF8C74", rim: "#4A140B", pad: "#FFE9E2" },
+  },
+};
+
+const PHONE_PALETTES = new Map<string, HeadphonePalette>();
+
+/** The headphones' colors for a coat in an appearance; the note takes the shell's. */
+export function headphonePalette(coat: CoatId, scheme: Scheme): HeadphonePalette {
+  const key = `${coat}:${scheme}`;
+  let palette = PHONE_PALETTES.get(key);
+  if (!palette) {
+    const colors = HEADPHONE_COLORS[scheme][HEADPHONE_TONE[coat] ?? "brand"];
+    PHONE_PALETTES.set(key, (palette = { ...colors, note: colors.shell }));
+  }
+  return palette;
+}
+
+/** A headphone part's color, or `undefined` for a paint that is not one. */
+export function headphonePaint(paint: Paint, palette: HeadphonePalette): string | undefined {
+  if (paint === HEADPHONE_SHELL) return palette.shell;
+  if (paint === HEADPHONE_RIM) return palette.rim;
+  if (paint === HEADPHONE_PAD) return palette.pad;
+  return undefined;
+}
+
+/** A rounded vertical capsule centered at `(cx, cy)` with half-sizes `(rx, ry)`. */
+function capsule(cx: number, cy: number, rx: number, ry: number, fill: Paint, stroke?: Paint, width?: number): Path {
+  const r = Math.min(rx, ry);
+  const k = r * 0.5523;
+  const top = cy - ry;
+  const bot = cy + ry;
+  const straight = ry - r;
+  return {
+    kind: "path",
+    fill,
+    ...(stroke ? { stroke, width } : {}),
+    d: [
+      ["M", cx - rx, cy - straight],
+      ["C", cx - rx, cy - straight - k, cx - k, top, cx, top],
+      ["C", cx + k, top, cx + rx, cy - straight - k, cx + rx, cy - straight],
+      ["L", cx + rx, cy + straight],
+      ["C", cx + rx, cy + straight + k, cx + k, bot, cx, bot],
+      ["C", cx - k, bot, cx - rx, cy + straight + k, cx - rx, cy + straight],
+      ["Z"],
+    ],
+  };
+}
+
+/** The cups' outer housing, half-width and half-height. */
+export const CUP = { rx: 2.5, ry: 4.4, rim: 1.3 } as const;
+
+const PHONES = new Map<CoatId, { back: Path[]; front: Path[] }>();
+
+/**
+ * The listening companion's headphones, fitted to a coat's head: `back` is
+ * the headband (its rim, then its shell), drawn behind the body so upright
+ * ears stand in front of it (and over a drop-eared dog's dome); `front` is
+ * each cup's housing with its cushion on the head side, drawn over the body
+ * and the hanging ears — at the temples, clear of the cat's whiskers. Apart
+ * from `pip()`, so the brand art never changes. Memoized by coat; treat the
+ * result as read-only.
+ */
+export function headphones(coat: CoatId = "ghost"): { back: Path[]; front: Path[] } {
+  let fitted = PHONES.get(coat);
+  if (fitted) return fitted;
+  const { ears, h } = (COATS[coat] as Coat).build;
+  const drop = ears === "drop";
+  const cupDx = drop ? h + 4.4 : h + 2;
+  // A cat's cups end above its whiskers' upper ends (28.8, less their 1-unit half stroke).
+  const cupY = drop ? 24.4 : 22.4;
+  // As high as the entrance's lift leaves room for: the band clears the crown with air to spare.
+  const apexY = 10.5;
+  const startY = cupY - 2.4;
+  // Two symmetric cubic halves meeting level at `(AX, apexY)`.
+  const arc: Cmd[] = [
+    ["M", AX - cupDx, startY],
+    ["C", AX - cupDx * 0.96, apexY + 1.2, AX - cupDx * 0.48, apexY, AX, apexY],
+    ["C", AX + cupDx * 0.48, apexY, AX + cupDx * 0.96, apexY + 1.2, AX + cupDx, startY],
+  ];
+  const back: Path[] = [
+    { kind: "path", stroke: HEADPHONE_RIM, width: 3.2, d: arc },
+    { kind: "path", stroke: HEADPHONE_SHELL, width: 2, d: arc },
+  ];
+  const cx = AX + cupDx;
+  const front = [
+    ...both(capsule(cx, cupY, CUP.rx, CUP.ry, HEADPHONE_SHELL, HEADPHONE_RIM, CUP.rim)),
+    ...both(capsule(cx - 1.25, cupY, 0.95, CUP.ry - 1.3, HEADPHONE_PAD)),
+  ];
+  PHONES.set(coat, (fitted = { back, front }));
+  return fitted;
 }
 
 /** Pip's bounds on the grid, outline included: the full width, y 7–57. */

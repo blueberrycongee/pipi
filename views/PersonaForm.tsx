@@ -106,6 +106,8 @@ export function PersonaForm(props: {
   autoFocus?: boolean;
   /** Extra content at the foot of the left wing (the onboarding workspace row). */
   leftFooterSlot?: JSX.Element;
+  /** A quiet action at the far left of the footer row, opposite Cancel / Create (the import entry). */
+  footerStartSlot?: JSX.Element;
   /** Reports inner text-field focus so the host can suspend page-level keys. */
   onInputFocusChange?: (focused: boolean) => void;
   /** Live full selection, emitted on every change (and once at activation). */
@@ -641,7 +643,10 @@ export function PersonaForm(props: {
         </If>
 
         <If when={!props.hideFooter}>
-          <View class="mt-4 w-full flex-row justify-end gap-2">
+          <View class="mt-4 w-full flex-row items-center justify-end gap-2">
+            <If when={Boolean(props.footerStartSlot)}>
+              <View class="mr-auto">{props.footerStartSlot}</View>
+            </If>
             <Button size="sm" variant="ghost" testID={`${tid}-create-cancel`} label={props.cancelLabel ?? tr("Cancel", "取消")} onPress={() => props.onCancel?.()} />
             <Button size="sm" variant="primary" testID={`${tid}-create-submit`} disabled={!name().trim() || busyNow()} label={props.submitLabel ?? tr("Create", "创建")} onPress={requestSubmit} />
           </View>

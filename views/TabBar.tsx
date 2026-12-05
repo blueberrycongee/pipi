@@ -888,10 +888,11 @@ export function TabBar() {
   // The strip changed under the drag's measured pills: a drop can no longer be
   // trusted to land where the flow says.
   effect(() => {
+    if (!drag()) return;
     const ids = openTabs()
       .map((t) => tabId(t))
       .join("\n");
-    if (drag() && ids !== dragIds) finishDrag(false);
+    if (ids !== dragIds) finishDrag(false);
   });
 
   // Escape is the drag's while one is in flight: it hands the pills back
@@ -1025,8 +1026,9 @@ export function TabBar() {
     );
   }
 
-  function TabPill(props: { tab: () => OpenTab }) {
+  function TabPill(props: { tab: () => OpenTab; index: () => number }) {
     const id = () => tabId(props.tab());
+    const label = computed(() => tabTitle(props.tab()));
     /** The page position the current touch went down on (the lift's travel check). */
     let touchX0 = 0;
     let touchY0 = 0;
@@ -1104,9 +1106,9 @@ export function TabBar() {
           if (ref) pillRefs.set(id(), ref);
           else pillRefs.delete(id());
         }}
-        testID={`tab-${openTabs().findIndex((t) => tabId(t) === id())}`}
+        testID={`tab-${props.index()}`}
         role="tab"
-        accessibilityLabel={tabTitle(props.tab())}
+        accessibilityLabel={label()}
         accessibilityState={{ selected: active() }}
         class={`group relative ${uiHeight(28, { max: 34 })} shrink-0 flex-row items-center rounded-md corner-squircle pl-2 pr-1`}
         style={{ width: wNow(), ...liveStyle() }}
@@ -1224,7 +1226,7 @@ export function TabBar() {
                 active() ? "font-medium text-foreground" : "text-muted-foreground group-hover:text-foreground"
               }`}
             >
-              {tabTitle(props.tab())}
+              {label()}
             </Text>
           }
         >
@@ -1361,7 +1363,7 @@ export function TabBar() {
         }}
       >
         <Each of={openTabs()} key={(tab) => tabId(tab)}>
-          {(tab) => <TabPill tab={tab} />}
+          {(tab, index) => <TabPill tab={tab} index={index} />}
         </Each>
         <View
           class="shrink-0"

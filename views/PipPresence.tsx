@@ -8,7 +8,7 @@ import { replyExcerpt } from "../lib/doc-wire";
 import { mendSettledStrongEmphasis } from "../lib/mend";
 import { pipAnchor } from "../lib/pip-anchors";
 import { createPipLongPress } from "../lib/pip-long-press";
-import { derivePipLiveStatus, formatElapsedCompact, type PipLiveStatus, type PipPhase } from "../lib/pip-status";
+import { derivePipLiveStatus, formatElapsedCompact, type PipLiveStatus, type PipPhase, samePipLiveStatus } from "../lib/pip-status";
 import { Pip } from "../mascot/Pip";
 import type { CoatId, Mood } from "../mascot/geometry";
 import {
@@ -16,7 +16,7 @@ import {
   spokenDuration,
 } from "../pi/turns";
 import type { MessageVersion } from "../pi/protocol";
-import { stripRunawayProtocolShell, stripSilentProtocol, visibleEditVersions } from "../pi/transcript";
+import { stripRunawayProtocolShell, visibleEditVersions } from "../pi/transcript";
 import {
   activeAgent,
   activePersonaCoat,
@@ -27,6 +27,7 @@ import {
   currentDaemonSession,
   conversationKey,
   draftModel,
+  hasPendingPersonaBurst,
   headingDaemonSession,
   isLeavingSession,
   isPersonaSession,
@@ -271,7 +272,7 @@ export const pipLiveStatus = computed<PipLiveStatus>(() => {
     sidecarFailed: sidecarPhase().name === "failed",
     engineLabel,
   });
-});
+}, { equals: samePipLiveStatus });
 
 function phaseDotClass(phase: PipPhase): string {
   switch (phase) {
@@ -316,6 +317,8 @@ export interface PipPresenceScope {
   interactive?: () => boolean;
   /** Isolated Throw + Morph/footer state owned by this persona surface. */
   throwSurface?: SmsThrowSurface;
+  /** Whether this surface's sent bubbles are still held by the burst window, before the run starts. */
+  burstPending?: () => boolean;
 }
 
 const scopedStatus = (scope: PipPresenceScope | undefined) => () => scope?.status?.() ?? pipLiveStatus();
@@ -498,6 +501,14 @@ export function PipAvatarBadge(props: {
 
   const status = scopedStatus(props.presence);
   const isBusy = () => Boolean(props.active) && status().active;
+  // A delivered message's avatar never works: a static "Name: Ready" keeps it off the live status
+  // subscription entirely. Only the active working indicator follows status, and only a changed
+  // name or headline reaches the native label, not every status tick.
+  const label = computed(() =>
+    props.active
+      ? `${status().name}: ${status().headline}`
+      : `${props.presence?.personaName?.() ?? personaDisplayName()}: ${tr("Ready", "空闲待命")}`,
+  );
   const avatarSize = () => (props.active ? 19 : 18);
 
   return (
@@ -521,7 +532,7 @@ export function PipAvatarBadge(props: {
         <View
           role="button"
           testID={props.testID ?? (props.active ? "pip-active-avatar" : "pip-message-avatar")}
-          accessibilityLabel={`${status().name}: ${status().headline}`}
+          accessibilityLabel={label()}
           accessibilityState={{ busy: isBusy(), expanded: open() }}
           class={`shrink-0 flex-row items-center gap-3.5 rounded-full ${FOCUS_RING}`}
         >
@@ -743,7 +754,8 @@ export function PipWorkingFooter(props: { anchor?: (node: ViewRef | undefined) =
     for (let i = rows.length - 1; i >= 0; i--) {
       const row = rows[i];
       if (row.kind === "text") {
-        if (stripSilentProtocol(row.text).trim()) return false;
+        // A persona transcript already cut its protocol lines: any visible character is speech.
+        if (/\S/.test(row.text)) return false;
         continue;
       }
       if (row.kind === "thinking" || row.kind === "tool") continue;
@@ -762,6 +774,8 @@ export function PipWorkingFooter(props: { anchor?: (node: ViewRef | undefined) =
   let bridgeTimer: ReturnType<typeof setTimeout> | undefined;
   const cardOpen = signal(false);
   const opacity = createAnimatedValue(alreadyWorking ? 1 : 0);
+  /** Where the working row's fade last headed: 1 shown, 0 leaving or gone. */
+  let opacityTarget: 0 | 1 = alreadyWorking ? 1 : 0;
   const label = signal(untracked(() => (alreadyWorking ? liveStatus().headline : "")));
   const composing = () => {
     if (!isSurfaceActive() || stoppingNow()) return false;
@@ -801,23 +815,30 @@ export function PipWorkingFooter(props: { anchor?: (node: ViewRef | undefined) =
     wasSurfaceActive = true;
     const active = isChatActive();
     const flying = activeThrowFlights(props.presence?.throwSurface).length > 0;
+    // A sent bubble waits out the burst window (1.2s, 2.5s while typing) before the
+    // run starts: the slot stays open for as long as that batch is actually pending.
+    const burstPending = props.presence?.burstPending?.() ?? hasPendingPersonaBurst();
     const bridging = throwBridge();
-    const reserve = active || flying || bridging;
+    const reserve = active || flying || burstPending || bridging;
     const reduced = reduceMotion();
     untracked(() => {
-      clearTimeout(exitTimer);
-      void opacity.stop();
-      if (flying) {
+      // Streaming re-runs this effect every frame; the fade only restarts when the row's visibility actually turns.
+      const turning = returning || (active ? opacityTarget !== 1 : shown() && (opacityTarget !== 0 || reduced));
+      if (turning) {
+        clearTimeout(exitTimer);
+        void opacity.stop();
+      }
+      if (flying || burstPending) {
         clearTimeout(bridgeTimer);
         bridgeTimer = undefined;
         throwBridge.set(true);
       } else if (bridging && !active && !bridgeTimer) {
-        // Burst dispatch can still be waiting when the handoff lands; hold the slot
-        // across that handoff instead of closing and reopening it a frame later.
+        // The flush hands the slot to the run in the same turn; this short grace only
+        // covers a dispatch that has to await its process before the run shows.
         bridgeTimer = setTimeout(() => {
           bridgeTimer = undefined;
           throwBridge.set(false);
-        }, 650);
+        }, 240);
       }
       noteThrowWorkingFooterHeight(reserve ? 36 : 0, props.presence?.throwSurface);
       if (reserve !== spaceOpen()) {
@@ -828,10 +849,14 @@ export function PipWorkingFooter(props: { anchor?: (node: ViewRef | undefined) =
         shown.set(true);
         label.set(liveStatus().headline);
         typing.set(composing());
+        if (!turning) return;
+        opacityTarget = 1;
         if (reduced || returning) opacity.set(1);
         else void opacity.timing(1, { duration: 160, easing: EASING.entrance });
       } else if (shown()) {
         cardOpen.set(false);
+        if (!turning) return;
+        opacityTarget = 0;
         if (reduced || returning) {
           opacity.set(0);
           shown.set(false);

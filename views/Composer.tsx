@@ -60,7 +60,7 @@ import { focusedPane, focusPane, isSplitOpen } from "../store/split";
 import { attachDocToCurrentComposer, draftToDoc, mentionableDocs, openDocTab } from "../store/tabs";
 import { IconButton } from "../ui/Button";
 import { Icon, type IconName } from "../ui/Icon";
-import { EASING, enter, keepLast, popupHiddenStyle, popupLeavingStyle, popupStyle, Presence, Reveal, SPRING } from "../ui/motion";
+import { appForeground, EASING, enter, keepLast, LayerActive, popupHiddenStyle, popupLeavingStyle, popupStyle, Presence, Reveal, SPRING } from "../ui/motion";
 import { captureSmsComposerSendSnapshot, isSmsThrowLaunching, noteSmsComposerInputMetrics, notifyThrowComposerLayout, primarySmsThrowSurface, registerThrowComposerInput, type SmsThrowSurface } from "../ui/pip-throw";
 import { COMPOSER_SURFACE, FOCUS_RING, GLASS_REGULAR, HOVER_REVEAL, POPUP, PRESS, PRESS_SCALE } from "../ui/styles";
 import { tip } from "../ui/Tip";
@@ -1027,12 +1027,15 @@ export function Composer(props?: {
     void actionOpacity.stop();
   });
 
+  const layerActive = LayerActive();
   const showMessageCaret = computed(() => {
     const bounds = caretBounds();
     return (
       messageBar() &&
       inputFocused() &&
       lifecycle() === "active" &&
+      appForeground() &&
+      layerActive() &&
       s.isActive() &&
       s.isFocused() &&
       s.hasModel() &&
@@ -1073,15 +1076,21 @@ export function Composer(props?: {
   };
   effect(() => {
     const show = showMessageCaret();
+    if (!show || reduceMotion()) {
+      void caretOpacity.stop();
+      caretOpacity.set(1);
+      stopCaretBlink();
+      return;
+    }
     caretBounds();
     caretPos();
     s.draft();
     inputFocused();
-    composing();
+    const isComposing = composing();
     void caretOpacity.stop();
     caretOpacity.set(1);
     stopCaretBlink();
-    if (!show || reduceMotion()) return;
+    if (isComposing) return;
     // A caret blink is two discrete states, not a continuous animation: keep
     // the compositor asleep and flip the opacity at caret cadence only.
     let lit = true;

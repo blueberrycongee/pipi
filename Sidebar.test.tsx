@@ -1459,3 +1459,251 @@ test("a tall window's list covers its own screen", async () => {
   const lastRow = app.layout("id:sidebar-docs-more")!;
   expect(lastRow.y + lastRow.height).toBeGreaterThan(listBox.y + listBox.height - 16);
 });
+
+/** A Super Agent's registry record, as the daemon reports it. */
+const personaRecord = (now: number) => ({
+  id: "s_pip",
+  persona: true,
+  personaId: "default",
+  title: "Pip",
+  titleLocked: true,
+  cwd: "/Users/pip/.pipi/persona",
+  agentId: "pi",
+  agentName: "Pi",
+  driver: "pi",
+  runtimeMode: "full-access",
+  status: "idle",
+  unread: false,
+  loaded: true,
+  depth: 0,
+  createdAt: now - 120_000,
+  lastActive: now - 120_000,
+});
+
+test("sixteen Super Agent children in /tmp scratch never join Workspaces and recede from Recent once settled", async () => {
+  const now = Date.now();
+  const children = Array.from({ length: 14 }, (_, i) => {
+    const n = String(i + 4).padStart(2, "0");
+    return {
+      id: `s_w${n}`,
+      title: `Overnight task ${n}`,
+      titleLocked: true,
+      cwd: `/tmp/pipi-ws/w${n}`,
+      agentId: "pi",
+      agentName: "Pi",
+      driver: "pi",
+      runtimeMode: "full-access",
+      status: "working",
+      unread: false,
+      loaded: true,
+      parentId: "s_pip",
+      initiator: "s_pip",
+      upstreamInitiator: "s_pip",
+      depth: 1,
+      createdAt: now - 60_000 + i,
+      lastActive: now - 60_000 + i,
+    };
+  });
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.daemonSessions": JSON.stringify([personaRecord(now), ...children]),
+      // The daemon hands a child's answer to its parent without marking the child
+      // unread; its registry push is what settles each scratch run.
+      "harness.then": children
+        .map((child) => `1500:persona:${child.id}:${encodeURIComponent(JSON.stringify({ status: "idle", unread: false }))}`)
+        .join(";"),
+    },
+  });
+  await app.waitFor("text:What are we building?");
+
+  // Live children are supervision the person may want — each earns a Recent row.
+  for (const child of children) {
+    expect(app.count(`id:sidebar-recents >> text:${child.title}`)).toBe(1);
+  }
+  // Not one of their scratch folders ever becomes a top-level workspace.
+  const workspaceRows = app.texts().slice(app.texts().indexOf("Workspaces") + 1, app.texts().indexOf("Recent"));
+  for (const child of children) {
+    const name = child.cwd.slice(child.cwd.lastIndexOf("/") + 1);
+    expect(workspaceRows).not.toContain(name);
+    expect(app.count(`id:sidebar-workspaces >> text:${name}`)).toBe(0);
+  }
+
+  // Settled scratch runs recede on their own.
+  await app.waitUntil(() => children.every((child) => app.count(`id:sidebar-recents >> text:${child.title}`) === 0));
+  for (const child of children) {
+    const name = child.cwd.slice(child.cwd.lastIndexOf("/") + 1);
+    expect(app.count(`id:sidebar-workspaces >> text:${name}`)).toBe(0);
+  }
+});
+
+test("opening an unlisted child session leaves its scratch folder out of Workspaces", async () => {
+  const now = Date.now();
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.daemonSessions": JSON.stringify([
+        personaRecord(now),
+        {
+          id: "s_scratch",
+          title: "Deep scratch task",
+          titleLocked: true,
+          cwd: "/tmp/pipi-ws/w09",
+          file: "/sessions/two.jsonl",
+          agentId: "pi",
+          agentName: "Pi",
+          driver: "pi",
+          runtimeMode: "full-access",
+          status: "working",
+          unread: false,
+          loaded: true,
+          parentId: "s_pip",
+          initiator: "s_pip",
+          upstreamInitiator: "s_pip",
+          depth: 1,
+          createdAt: now - 10_000,
+          lastActive: now - 10_000,
+        },
+        {
+          id: "s_unlisted",
+          title: "Unlisted repo task",
+          titleLocked: true,
+          cwd: "/Users/pip/code/unlisted-repo",
+          agentId: "pi",
+          agentName: "Pi",
+          driver: "pi",
+          runtimeMode: "full-access",
+          status: "working",
+          unread: false,
+          loaded: true,
+          parentId: "s_pip",
+          initiator: "s_pip",
+          upstreamInitiator: "s_pip",
+          depth: 1,
+          createdAt: now - 9_000,
+          lastActive: now - 9_000,
+        },
+      ]),
+    },
+  });
+  await app.waitFor("text:What are we building?");
+  await app.press("id:sidebar-recents >> text:Deep scratch task");
+  await app.waitFor("text:Here is the plan.");
+
+  expect(app.count("id:sidebar-workspaces >> text:w09")).toBe(0);
+  expect(app.count("id:sidebar-workspaces >> text:Missing")).toBe(0);
+  const stored = JSON.parse(app.storage()["pipi.prefs.v1"] ?? "{}");
+  expect(stored.workspaces).not.toContain("/tmp/pipi-ws/w09");
+  expect(stored.activeWorkspace).not.toBe("/tmp/pipi-ws/w09");
+
+  // A scratch run offers no promotion; a real unlisted folder offers exactly one.
+  await app.rightClick("id:sidebar-recents >> text:Deep scratch task");
+  expect(app.menu()!.some((item) => item.label === "Add Folder to Workspaces")).toBe(false);
+  await app.closeMenu();
+  await app.rightClick("id:sidebar-recents >> text:Unlisted repo task");
+  expect(app.menu()!.some((item) => item.label === "Add Folder to Workspaces")).toBe(true);
+  await app.chooseMenuItem("Add Folder to Workspaces");
+  await app.waitUntil(() => app.count("id:sidebar-workspaces >> text:unlisted-repo") === 1);
+  expect(JSON.parse(app.storage()["pipi.prefs.v1"] ?? "{}").workspaces).toContain("/Users/pip/code/unlisted-repo");
+});
+
+test("a missing explicit workspace shows a quiet cue, cannot start a session there, and removes cleanly", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.workspaceHealth": JSON.stringify({ missingWorkspaces: ["/Users/pip/code/gone-project"] }),
+      "pipi.prefs.v1": JSON.stringify({
+        workspaces: ["/Users/pip/code/pipi", "/Users/pip/code/gone-project"],
+        activeWorkspace: "/Users/pip/code/pipi",
+        sidebarOpen: true,
+      }),
+    },
+  });
+  await app.waitFor("text:What are we building?");
+  await app.waitUntil(() => app.count("id:sidebar-workspaces >> text:Missing") === 1);
+
+  expect(app.count("id:sidebar-workspaces >> text:gone-project")).toBe(1);
+  expect(app.enabled("id:sidebar-workspaces >> label:New session in gone-project")).toBe(false);
+
+  await app.rightClick("id:sidebar-workspaces >> text:gone-project");
+  const menu = app.menu()!;
+  expect(menu.find((item) => item.label === "New Session Here")?.disabled).toBe(true);
+  expect(menu.find((item) => item.label === "Remove from Sidebar")?.disabled).toBe(false);
+  await app.closeMenu();
+
+  await app.rightClick("id:sidebar-workspaces >> text:gone-project");
+  await app.chooseMenuItem("Remove from Sidebar");
+  await app.waitUntil(() => app.count("id:sidebar-workspaces >> text:gone-project") === 0);
+  expect(app.count("id:sidebar-workspaces >> text:Missing")).toBe(0);
+  const stored = JSON.parse(app.storage()["pipi.prefs.v1"] ?? "{}");
+  expect(stored.workspaces).toEqual(["/Users/pip/code/pipi"]);
+});
+
+test("an idle unlisted scratch parent keeps its Recent row while a depth-2 grandchild works or waits", async () => {
+  const now = Date.now();
+  const child = (id: string, title: string, parentId: string, status: string, depth: number) => ({
+    id,
+    title,
+    titleLocked: true,
+    cwd: `/tmp/pipi-ws/${id}`,
+    agentId: "pi",
+    agentName: "Pi",
+    driver: "pi",
+    runtimeMode: "full-access",
+    status,
+    unread: false,
+    loaded: true,
+    parentId,
+    initiator: parentId,
+    upstreamInitiator: parentId,
+    depth,
+    createdAt: now - 30_000,
+    lastActive: now - 30_000,
+  });
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.daemonSessions": JSON.stringify([
+        personaRecord(now),
+        child("s_w21", "Settled scratch parent", "s_pip", "idle", 1),
+        child("s_w21g", "Deep working grandchild", "s_w21", "working", 2),
+        child("s_w22", "Another settled scratch parent", "s_pip", "idle", 1),
+        child("s_w22g", "Deep blocked grandchild", "s_w22", "blocked", 2),
+        child("s_w23", "Quiet scratch parent", "s_pip", "idle", 1),
+        child("s_w23g", "Deep settled grandchild", "s_w23", "idle", 2),
+      ]),
+    },
+  });
+  await app.waitFor("text:What are we building?");
+
+  // An idle unlisted parent recedes only once nothing beneath it needs the
+  // person: a working or blocked depth-2 grandchild keeps the whole tree listed.
+  expect(app.count("id:sidebar-recents >> text:Deep working grandchild")).toBe(1);
+  expect(app.count("id:sidebar-recents >> text:Deep blocked grandchild")).toBe(1);
+  expect(app.count("id:sidebar-recents >> text:Settled scratch parent")).toBe(1);
+  expect(app.count("id:sidebar-recents >> text:Another settled scratch parent")).toBe(1);
+
+  // A fully settled scratch tree still recedes.
+  expect(app.count("id:sidebar-recents >> text:Deep settled grandchild")).toBe(0);
+  expect(app.count("id:sidebar-recents >> text:Quiet scratch parent")).toBe(0);
+});

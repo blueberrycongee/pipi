@@ -17,10 +17,10 @@
 //    a native `clip-path` transition, so glyphs are never non-uniformly
 //    stretched or re-wrapped during flight.
 // 4. The real bubble's slot is measured once a frame after mount and confirmed
-//    once on the next frame (the first read can race bottom-follow's scroll
-//    correction). Because a vertical list's content position is
-//    scroll-invariant (`measuredBottom + scrollY` never changes as the list
-//    scrolls), every later scroll event retargets the native springs
+//    once mid-flight, as soon as the list's scroll is quiet (the first read can
+//    race bottom-follow's scroll correction). Because a vertical list's content
+//    position is scroll-invariant (`measuredBottom + scrollY` never changes as
+//    the list scrolls), every later scroll event retargets the native springs
 //    arithmetically — bursts, bottom-follow adjustments and animated returns
 //    to bottom are tracked with zero additional `measure()` calls.
 // 5. Handoff removes the clone and reveals the real bubble in one `batch()`
@@ -75,6 +75,10 @@ export interface ThrowTelemetry {
   measures: number;
   /** How many times the native springs were retargeted after the initial launch. */
   retargets: number;
+  /** Retargets after the arc had visibly settled (`LATE_RETARGET_MS`) that no transcript shift asked for; a healthy send has none. */
+  lateRetargets: number;
+  /** When the confirming slot read landed, ms after launch; -1 when it never did. */
+  confirmAtMs: number;
   /** Scale read by the handoff gate; a healthy landing is exactly 1. */
   scaleAtHandoff: number;
   /** Left-edge error implied by the scale channel alone. */
@@ -130,12 +134,15 @@ export interface SmsThrowFlight {
   startedAt: number;
   measures: number;
   retargets: number;
+  lateRetargets: number;
+  confirmAt?: number;
+  confirmTimer?: ReturnType<typeof setTimeout>;
   /** Scroll-invariant content position of the slot's bottom (`measuredBottom + scrollY`). */
   invariantY: number;
   measuringTarget: boolean;
   measureScheduled: boolean;
   measureAttempts: number;
-  /** The first slot read can race bottom-follow; the confirming read happens once scrolling is at rest, immediately before handoff. */
+  /** The first slot read can race bottom-follow; the confirming read happens mid-flight once scrolling is quiet, while the arc can still absorb it. */
   measureConfirmed: boolean;
   /** A row landed or grew above this flight's slot after a measurement already started: its scroll-invariant Y is not trustworthy until measured again. */
   targetShifted: boolean;
@@ -144,7 +151,7 @@ export interface SmsThrowFlight {
   /** The last resting slot scroll metrics asked for while the early-noise deadband held off a spring restart. */
   pendingScrollTarget?: { x: number; y: number };
   pendingScrollTimer?: ReturnType<typeof setTimeout>;
-  /** Real on-screen slot geometry read at scroll rest, immediately before handoff. */
+  /** Real on-screen slot geometry from the confirming read. */
   verifiedTarget?: { x: number; y: number; invariantY: number; width: number; height: number; at: number };
   /** Last composite error evaluated by the handoff gate. */
   lastErrorPt?: number;
@@ -212,6 +219,14 @@ const WIDTH_UNLOCK_GUARD_MS = 24;
 
 const RETARGET_EARLY_EPS_PT = 1.5;
 const RETARGET_EARLY_MS = 120;
+/** The confirming slot read never waits past the arc's main sweep for the scroll to go quiet. */
+const CONFIRM_BY_MS = 260;
+/** Past this age the arc reads as landed: a correction there must not restart the underdamped spring. */
+const LATE_RETARGET_MS = 350;
+/** The largest landed residual eased in place; anything bigger is a real move and gets the spring again. */
+const LATE_RESIDUAL_MAX_PT = 2.5;
+/** Duration of that overshoot-free ease into the corrected seat. */
+const LATE_GLIDE_MS = 80;
 /** The composer placeholder may return once the clone's left edge has cleared the field. */
 const LAUNCH_HIDE_MS = 120;
 
@@ -310,6 +325,13 @@ let measureDelayForHarness = 0;
 
 export function setSmsThrowMeasureDelayForHarness(ms: number) {
   measureDelayForHarness = Math.max(0, Math.min(200, ms));
+}
+
+/** Harness-only scroll phase skew added to the first slot read, standing in for a real machine's `measure()`/scroll-feed phase lag at peak bottom-follow velocity. */
+let scrollSkewForHarness = 0;
+
+export function setSmsThrowScrollSkewForHarness(pt: number) {
+  scrollSkewForHarness = Number.isFinite(pt) ? Math.max(-8, Math.min(8, pt)) : 0;
 }
 
 export const activeThrowFlights = (surface?: SmsThrowSurface) => surfaceState(surface).flights();
@@ -526,6 +548,8 @@ export function invalidateSmsThrowTarget(rowId: string, surface?: SmsThrowSurfac
   flight.targetShifted = true;
   flight.measureConfirmed = false;
   flight.verifiedTarget = undefined;
+  clearTimeout(flight.confirmTimer);
+  flight.confirmTimer = undefined;
   flight.measureAttempts = Math.min(flight.measureAttempts, 1);
   if (flight.measuringTarget) flight.remeasureAfterInflight = true;
   else scheduleTargetMeasure(state, flight);
@@ -565,12 +589,13 @@ function moveClipInset(flight: SmsThrowFlight, inset: number) {
 }
 
 /** Measures the real bubble slot one frame after mount, then confirms it once
- * scrolling is at rest immediately before handoff. The first read bends the
+ * mid-flight (`scheduleConfirmMeasure`). The first read bends the
  * already-running estimate spring onto the exact slot with its velocity intact;
- * the confirmation reads the real, stationary slot instead of trusting a
- * scroll-invariant calculation made during peak bottom-follow velocity. Never a
- * per-frame loop: a quiet single send takes two reads; later transcript growth
- * or scrolling honestly re-verifies the moved slot. */
+ * the confirmation reads the real slot again instead of trusting a
+ * scroll-invariant calculation made during peak bottom-follow velocity, early
+ * enough that the arc absorbs any difference. Never a per-frame loop: a quiet
+ * single send takes two reads; later transcript growth honestly re-verifies the
+ * moved slot. */
 function scheduleTargetMeasure(state: SmsThrowSurfaceState, flight: SmsThrowFlight) {
   if (flight.measureScheduled || flight.measuringTarget || flight.measureConfirmed || flight.cancelled || flight.finished) return;
   if (flight.hasMeasuredTarget && !flight.targetShifted) return;
@@ -583,32 +608,67 @@ function scheduleTargetMeasure(state: SmsThrowSurfaceState, flight: SmsThrowFlig
   else requestAnimationFrame(measure);
 }
 
-function measureFlightTarget(state: SmsThrowSurfaceState, flight: SmsThrowFlight, mode: "slot" | "handoff" = "slot") {
+/**
+ * Arms the one confirming slot read for the moment the list's scroll goes
+ * quiet, but never later than `CONFIRM_BY_MS`: the correction then lands while
+ * the spring is still on its main sweep, instead of kicking a bubble that
+ * already reads as landed.
+ */
+function scheduleConfirmMeasure(state: SmsThrowSurfaceState, flight: SmsThrowFlight) {
+  clearTimeout(flight.confirmTimer);
+  flight.confirmTimer = undefined;
+  if (flight.measureConfirmed || flight.cancelled || flight.finished) return;
+  const now = Date.now();
+  const lastEventAt = state.scrollMetrics.lastEventAt;
+  const quietIn = lastEventAt === 0 ? 0 : Math.max(0, SCROLL_QUIET_MS + 1 - (now - lastEventAt));
+  const dueIn = Math.max(0, CONFIRM_BY_MS - (now - flight.startedAt));
+  // At least a frame after the read that armed it.
+  const wait = Math.max(16, Math.min(quietIn, dueIn));
+  flight.confirmTimer = setTimeout(() => {
+    flight.confirmTimer = undefined;
+    if (flight.measureConfirmed || flight.cancelled || flight.finished) return;
+    const due = Date.now() - flight.startedAt >= CONFIRM_BY_MS;
+    if (flight.measuringTarget || flight.measureScheduled || flight.targetShifted || (!due && !scrollAtRest(state))) {
+      if (!flight.measuringTarget && !flight.measureScheduled && !flight.targetShifted) scheduleConfirmMeasure(state, flight);
+      return;
+    }
+    measureFlightTarget(state, flight, "confirm");
+  }, wait);
+}
+
+function measureFlightTarget(state: SmsThrowSurfaceState, flight: SmsThrowFlight, mode: "slot" | "confirm" | "handoff" = "slot") {
   if (flight.measuringTarget || flight.measureConfirmed || flight.cancelled || flight.finished) return;
   const root = state.layerRoot;
   const node = state.bubbleNodes.get(flight.id);
   if (!root || !node) return;
-  const handoffMeasure = mode === "handoff";
+  const confirming = mode !== "slot";
+  // A read taken while the list is quiet sees the real resting slot, and must
+  // bracket a quiet interval; the confirm deadline may instead read the slow
+  // tail of the scroll, where the scroll-invariant arithmetic still holds.
+  const stationary = mode === "handoff" || scrollAtRest(state);
   flight.measuringTarget = true;
   flight.measureAttempts++;
   flight.measures++;
   const scrollMetrics = state.scrollMetrics;
   const scrollEventAt = scrollMetrics.lastEventAt;
+  const skew = mode === "slot" && !flight.hasMeasuredTarget ? scrollSkewForHarness : 0;
   const scrollRead = state.scrollFeed ? state.scrollFeed.getValue() : Promise.resolve(scrollMetrics.offset);
   void Promise.all([root.measure(), node.measure(), scrollRead])
-    .then(([rootBox, bubbleBox, scrollY]) => {
+    .then(([rootBox, bubbleBox, liveScrollY]) => {
       flight.measuringTarget = false;
       if (flight.cancelled || flight.finished) return;
-      if (handoffMeasure && scrollMetrics.lastEventAt !== scrollEventAt) {
-        // A stationary pre-handoff read must bracket a quiet scroll interval;
-        // if one crosses the bridge, discard it and take the next quiet read.
+      const scrollY = liveScrollY + skew;
+      if (confirming && stationary && scrollMetrics.lastEventAt !== scrollEventAt) {
+        // The list moved while this read crossed the bridge: discard it and
+        // take the next quiet read.
         flight.measureConfirmed = false;
         flight.verifiedTarget = undefined;
+        if (mode === "confirm") scheduleConfirmMeasure(state, flight);
         return;
       }
       if (!rootBox || !bubbleBox || bubbleBox.bounds.size.width <= 0) {
         // Row not laid out yet — one retry next frame, never a per-frame loop.
-        if (!handoffMeasure && !flight.hasMeasuredTarget && flight.measureAttempts < 2) scheduleTargetMeasure(state, flight);
+        if (!confirming && !flight.hasMeasuredTarget && flight.measureAttempts < 2) scheduleTargetMeasure(state, flight);
         return;
       }
       const firstMeasure = !flight.hasMeasuredTarget;
@@ -637,15 +697,18 @@ function measureFlightTarget(state: SmsThrowSurfaceState, flight: SmsThrowFlight
       flight.invariantY = measuredBottom + scrollY;
       flight.hasMeasuredTarget = true;
       const targetX = measuredX + flight.targetWidth - flight.unitWidth;
-      // During flight the target is where bottom-follow will rest. At the
-      // handoff gate the list is already still, so the measured bottom itself
-      // is the only truthful target — including a sub-point off-bottom rest.
-      const targetY = handoffMeasure ? measuredBottom : flight.invariantY - scrollMetrics.maxOffset;
-      if (handoffMeasure) {
-        flight.verifiedTarget = { x: targetX, y: targetY, invariantY: flight.invariantY, width: flight.targetWidth, height: flight.targetHeight, at: Date.now() };
+      // While the list scrolls the target is where bottom-follow will rest.
+      // Once it is still, the measured bottom itself is the only truthful
+      // target — including a sub-point off-bottom rest.
+      const targetY = confirming && stationary ? measuredBottom : flight.invariantY - scrollMetrics.maxOffset;
+      if (confirming) {
+        const now = Date.now();
+        flight.verifiedTarget = { x: targetX, y: targetY, invariantY: flight.invariantY, width: flight.targetWidth, height: flight.targetHeight, at: now };
         flight.measureConfirmed = true;
+        flight.confirmAt = now - flight.startedAt;
       }
-      retargetFlight(state, flight, targetX, targetY, !handoffMeasure && (firstMeasure || wasShifted), "measure");
+      retargetFlight(state, flight, targetX, targetY, !confirming && (firstMeasure || wasShifted), "measure");
+      if (!flight.measureConfirmed) scheduleConfirmMeasure(state, flight);
     })
     .catch(() => {
       flight.measuringTarget = false;
@@ -684,7 +747,8 @@ function retargetFlight(state: SmsThrowSurfaceState, flight: SmsThrowFlight, x: 
   if (flight.cancelled || flight.finished) return false;
   const age = Date.now() - flight.startedAt;
   const eps = source === "measure" || source === "handoff" ? MEASURE_RETARGET_EPS_PT : source === "scroll" && age < RETARGET_EARLY_MS ? RETARGET_EARLY_EPS_PT : RETARGET_EPS_PT;
-  const unchanged = Math.abs(x - flight.targetX) <= eps && Math.abs(y - flight.targetY) <= eps;
+  const shift = Math.max(Math.abs(x - flight.targetX), Math.abs(y - flight.targetY));
+  const unchanged = shift <= eps;
   const mustStartInitialSpring = flight.springSeq === 0 && force;
   if (unchanged && !mustStartInitialSpring) {
     if (source === "measure" || source === "handoff") {
@@ -706,17 +770,33 @@ function retargetFlight(state: SmsThrowSurfaceState, flight: SmsThrowFlight, x: 
   clearTimeout(flight.fallbackTimer);
   flight.fallbackTimer = undefined;
   const isRetarget = flight.springSeq > 0;
+  const small = shift <= LATE_RESIDUAL_MAX_PT;
+  const late = isRetarget && !force && age > LATE_RETARGET_MS;
   flight.targetX = x;
   flight.targetY = y;
   if (isRetarget) flight.retargets++;
+  if (late) flight.lateRetargets++;
   flight.springSeq++;
+  if (late && small) {
+    // The arc already reads as landed. Restarting the underdamped spring from
+    // near-zero velocity would swing the bubble back through a second, visible
+    // overshoot and hold the handoff another settle window; ease the residual
+    // straight into the seat instead and hand off as soon as it is there.
+    const glide = { duration: LATE_GLIDE_MS, easing: Easing.out(Easing.cubic) };
+    void flight.tx.timing(x, glide);
+    void flight.ty.timing(y, glide);
+    clearTimeout(flight.finishTimer);
+    flight.finishTimer = setTimeout(() => settleFlight(state, flight), LATE_GLIDE_MS + 16);
+    return true;
+  }
   void flight.tx.spring(x, THROW_SPRING_X);
   void flight.ty.spring(y, THROW_SPRING_Y);
-  // Land once the spring has had its visual settle window. Retargets (burst,
-  // streaming growth) reset the clock; a list still scrolling holds the handoff
-  // until it rests, because only then does the real bubble arrive at the resting
-  // slot the clone has been covering.
-  armSettleClock(state, flight);
+  // Land once the spring has had its visual settle window. A real move (burst,
+  // streaming growth, a re-measure after a shift) resets the clock; a small
+  // in-flight correction bends the running arc without stretching it. A list
+  // still scrolling holds the handoff until it rests, because only then does
+  // the real bubble arrive at the resting slot the clone has been covering.
+  if (force || !small || flight.finishTimer === undefined) armSettleClock(state, flight);
   return true;
 }
 
@@ -782,6 +862,7 @@ function finishFlight(
   clearTimeout(flight.finishTimer);
   clearTimeout(flight.maxTimer);
   clearTimeout(flight.fallbackTimer);
+  clearTimeout(flight.confirmTimer);
   clearPendingScrollTarget(flight);
   clearTimeout(flight.widthLockTimer);
   flight.widthLockTimer = undefined;
@@ -818,6 +899,8 @@ function finishFlight(
     targetHeight: Math.round(flight.targetHeight * 1000) / 1000,
     measures: flight.measures,
     retargets: flight.retargets,
+    lateRetargets: flight.lateRetargets,
+    confirmAtMs: flight.confirmAt ?? -1,
     scaleAtHandoff: Math.round((handoff?.scaleAtHandoff ?? 1) * 1000000) / 1000000,
     scaleErrorPt: Math.round((handoff?.scaleErrorPt ?? 0) * 1000) / 1000,
     verifiedErrorPt: Math.round((handoff?.verifiedErrorPt ?? flight.lastErrorPt ?? 0) * 1000) / 1000,
@@ -975,6 +1058,7 @@ export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: bo
     startedAt: now,
     measures: 0,
     retargets: 0,
+    lateRetargets: 0,
     invariantY: 0,
     measuringTarget: false,
     measureScheduled: false,
@@ -1037,6 +1121,7 @@ export function cancelAllSmsThrows(surface?: SmsThrowSurface) {
     clearTimeout(flight.finishTimer);
     clearTimeout(flight.maxTimer);
     clearTimeout(flight.fallbackTimer);
+    clearTimeout(flight.confirmTimer);
     clearPendingScrollTarget(flight);
     clearTimeout(flight.widthLockTimer);
     flight.widthLockTimer = undefined;

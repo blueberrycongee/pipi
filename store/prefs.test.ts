@@ -9,7 +9,9 @@ import {
   collapsedWorkspaces,
   docRankOverrides,
   docsFolder,
+  ensureWorkspaceListed,
   externalEditor,
+  flushPrefsNow,
   isGroupCollapsed,
   isSessionArchived,
   isWorkspaceCollapsed,
@@ -24,13 +26,16 @@ import {
   recentWorkspaces,
   rememberWorkspace,
   sessionRankOverrides,
+  setActiveWorkspaceOnly,
   setDocRankOverrides,
   setDocsFolderPref,
   setExternalEditor,
   setGroupCollapsed,
   setOpenTabs,
   setPersonaOrder,
+  setPrefsPersistDebounceForTest,
   setSessionArchived,
+  setSidebarWidth,
   setWorkspaceCollapsed,
   storedOpenTabs,
 } from "./prefs";
@@ -214,6 +219,7 @@ test("the external editor is kept as an id, dropped when it is not one, and writ
   expect(tabs.runs).toBe(0);
   setExternalEditor("vscode-insiders");
   expect(editor.runs).toBe(1);
+  await flushPrefsNow();
   expect(JSON.parse((await Storage.getItem("pipi.prefs.v1")) ?? "{}").externalEditor).toBe("vscode-insiders");
 
   // "Automatic" clears it.
@@ -248,6 +254,7 @@ test("pinned Super Agents default to none, and an emptied grid is remembered as 
   expect(storedPinnedPersonalAgentIds()).toEqual([]);
   expect(pinned.runs).toBe(1);
   expect(order.runs).toBe(0);
+  await flushPrefsNow();
   expect(JSON.parse((await Storage.getItem("pipi.prefs.v1")) ?? "{}").pinnedPersonalAgentIds).toEqual([]);
   await loadPrefs();
   expect(storedPinnedPersonalAgentIds()).toEqual([]);
@@ -326,10 +333,145 @@ test("the Super Agent drawer's width clamps on read and on write, and persists",
   await Storage.setItem("pipi.prefs.v1", JSON.stringify({}));
   setPersonaDrawerWidth(10);
   expect(personaDrawerWidth()).toBe(240);
+  await flushPrefsNow();
   expect(JSON.parse((await Storage.getItem("pipi.prefs.v1")) ?? "{}").personaDrawerWidth).toBe(240);
 
   // The pane-aware ceiling never squeezes the conversation past 55%, nor below the floor.
   expect(clampPersonaDrawerWidth(900, 600)).toBe(330);
   expect(clampPersonaDrawerWidth(300, 400)).toBe(240);
   expect(clampPersonaDrawerWidth(9999, 1600)).toBe(480);
+});
+
+test("temp and scratch folders are never remembered as workspaces, and never adopted by viewing", () => {
+  const tempPaths = ["/tmp/pipi-ws/w04", "/private/tmp/pipi-ws/w05", "/var/folders/a/b/T/c", "/tmp/pipi-ws/.pipi-worktrees/repo/task", "/tmp/.pipi-worktrees/malformed"];
+  const before = recentWorkspaces().slice();
+  for (const path of tempPaths) {
+    rememberWorkspace(path);
+    ensureWorkspaceListed(path);
+  }
+  expect(recentWorkspaces()).toEqual(before);
+  for (const path of tempPaths) expect(recentWorkspaces()).not.toContain(path);
+  expect(lastActiveWorkspace()).not.toBe(tempPaths[0]);
+
+  // Viewing an unlisted real folder marks nothing and appends nothing.
+  const unlisted = "/Users/pip/code/unlisted-repo";
+  expect(recentWorkspaces()).not.toContain(unlisted);
+  expect(setActiveWorkspaceOnly(unlisted)).toBe(false);
+  expect(recentWorkspaces()).not.toContain(unlisted);
+
+  // A listed folder is the only thing "viewing" may mark active.
+  rememberWorkspace("/Users/pip/code/listed-repo");
+  expect(recentWorkspaces()).toContain("/Users/pip/code/listed-repo");
+  rememberWorkspace("/Users/pip/code/pipi");
+  expect(setActiveWorkspaceOnly("/Users/pip/code/listed-repo")).toBe(true);
+  expect(lastActiveWorkspace()).toBe("/Users/pip/code/listed-repo");
+  expect(recentWorkspaces()).toContain("/Users/pip/code/listed-repo");
+  expect(recentWorkspaces()).toContain("/Users/pip/code/pipi");
+});
+
+test("stored temp workspaces from the overnight incident are migrated out once and never come back", async () => {
+  const ghost = Array.from({ length: 14 }, (_, i) => `/tmp/pipi-ws/w${String(i + 4).padStart(2, "0")}`);
+  await Storage.setItem(
+    "pipi.prefs.v1",
+    JSON.stringify({
+      workspaces: ["/Users/pip/code/pipi", ...ghost, "/Users/pip/code/nsh"],
+      activeWorkspace: ghost[0],
+      collapsedWorkspaces: [...ghost, "/Users/pip/code/nsh"],
+      sessionRanks: {
+        [ghost[0]]: { "/sessions/ghost.jsonl": 10 },
+        "/Users/pip/code/pipi": { "/sessions/real.jsonl": 20 },
+      },
+    }),
+  );
+  await loadPrefs();
+  expect(recentWorkspaces()).toEqual(["/Users/pip/code/pipi", "/Users/pip/code/nsh"]);
+  expect(lastActiveWorkspace()).toBe("/Users/pip/code/pipi");
+  expect(collapsedWorkspaces()).toEqual(["/Users/pip/code/nsh"]);
+  expect(sessionRankOverrides("/Users/pip/code/pipi")["/sessions/real.jsonl"]).toBe(20);
+  for (const path of ghost) expect(sessionRankOverrides(path)).toEqual({});
+
+  // The migration is written back, not merely masked: no ghost key survives on disk.
+  const persisted = JSON.parse((await Storage.getItem("pipi.prefs.v1")) ?? "{}");
+  expect(persisted.workspaces).toEqual(["/Users/pip/code/pipi", "/Users/pip/code/nsh"]);
+  expect(persisted.activeWorkspace).toBe("/Users/pip/code/pipi");
+  expect(persisted.collapsedWorkspaces).toEqual(["/Users/pip/code/nsh"]);
+  expect(JSON.stringify(persisted).includes("/tmp/pipi-ws/")).toBe(false);
+});
+
+test("debounced prefs coalesce bursts into one Storage.setItem and flushPrefsNow persists immediately", async () => {
+  await loadPrefs();
+  setPrefsPersistDebounceForTest(40);
+  const originalSetItem = Storage.setItem.bind(Storage);
+  let writes = 0;
+  const storageObj = Storage as unknown as { setItem: typeof Storage.setItem };
+  storageObj.setItem = (async (k: string, v: string) => {
+    if (k === "pipi.prefs.v1") writes++;
+    return originalSetItem(k, v);
+  }) as typeof Storage.setItem;
+
+  try {
+    for (let i = 0; i < 10; i++) {
+      setSidebarWidth(250 + i);
+    }
+    expect(writes).toBe(0);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(writes).toBe(1);
+    expect(JSON.parse((await Storage.getItem("pipi.prefs.v1")) ?? "{}").sidebarWidth).toBe(259);
+
+    // Rapid mutation followed by flushPrefsNow persists synchronously before quit without waiting.
+    writes = 0;
+    setSidebarWidth(260);
+    setSidebarWidth(264);
+    expect(writes).toBe(0);
+    await flushPrefsNow();
+    expect(writes).toBe(1);
+    expect(JSON.parse((await Storage.getItem("pipi.prefs.v1")) ?? "{}").sidebarWidth).toBe(264);
+  } finally {
+    storageObj.setItem = originalSetItem;
+    setPrefsPersistDebounceForTest(160);
+  }
+});
+
+test("chained flushes during an in-flight write serialize strictly in order, final value preserved", async () => {
+  await loadPrefs();
+  setPrefsPersistDebounceForTest(0);
+  const originalSetItem = Storage.setItem.bind(Storage);
+  const storageObj = Storage as unknown as { setItem: typeof Storage.setItem };
+  const writes: number[] = [];
+  const pending: Array<() => void> = [];
+  storageObj.setItem = ((k: string, v: string) => {
+    if (k !== "pipi.prefs.v1") return originalSetItem(k, v);
+    writes.push(JSON.parse(v).sidebarWidth);
+    return new Promise<void>((resolve) => pending.push(() => resolve(originalSetItem(k, v).then(() => undefined))));
+  }) as typeof Storage.setItem;
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+  try {
+    // W1 starts and blocks inside Storage; W2 chains behind it.
+    setSidebarWidth(271);
+    expect(writes).toEqual([271]);
+    setSidebarWidth(272);
+    expect(writes).toEqual([271]);
+
+    // W1's storage resolves: its tail runs while W2 is still in flight. A write
+    // started now must not run beside W2 — it chains behind the whole chain.
+    pending.shift()!();
+    await tick();
+    expect(writes).toEqual([271, 272]);
+    setSidebarWidth(273);
+    expect(writes).toEqual([271, 272]);
+
+    // Draining the chain writes every snapshot in order, newest last.
+    while (pending.length) {
+      pending.shift()!();
+      await tick();
+    }
+    expect(writes).toEqual([271, 272, 273]);
+    await flushPrefsNow();
+    expect(JSON.parse((await Storage.getItem("pipi.prefs.v1")) ?? "{}").sidebarWidth).toBe(273);
+  } finally {
+    while (pending.length) pending.shift()!();
+    storageObj.setItem = originalSetItem;
+    setPrefsPersistDebounceForTest(160);
+  }
 });

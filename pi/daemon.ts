@@ -2,6 +2,7 @@ import { batch } from "nsh";
 import type { AgentHarnessStatus, CustomAgentConfig, RuntimeMode, WorktreeInfo } from "../agents/types";
 import type { SessionSummary } from "./sessions";
 import type { EditorInfo } from "../lib/editors";
+import type { DiscoveredBot, PersonaImportOrigin } from "../lib/bot-import";
 import type { CoatId } from "../mascot/geometry";
 import type { Exit, Transport } from "./client";
 import { createLineSplitter } from "./jsonl";
@@ -49,6 +50,8 @@ export interface DaemonSession {
   choice?: { model?: { provider: string; id: string }; thinkingLevel?: ThinkingLevel; modelConfigs?: Record<string, string | boolean> };
   /** The session that created this persona through `persona_create`, when one did. */
   createdBy?: string;
+  /** The external bot this Super Agent was imported from, when one was: the server-side dedupe key. */
+  importedFrom?: PersonaImportOrigin;
   /** The automation that started this session, when an event did. */
   triggerId?: string;
   runtimeMode: RuntimeMode;
@@ -70,6 +73,14 @@ export interface DaemonSession {
   depth: number;
   createdAt: number;
   lastActive: number;
+}
+
+/** What `workspace_health` reports for the UI's curated folder list. */
+export interface WorkspaceHealth {
+  missingWorkspaces: string[];
+  ephemeralWorkspaces: string[];
+  staleSessionCount: number;
+  staleSessionIds: string[];
 }
 
 export interface DaemonAttachSpec {
@@ -95,11 +106,15 @@ export interface DaemonAttachSpec {
 
 export interface DaemonCallbacks {
   onSession(session: DaemonSession): void;
+  /** Bulk ingestion hook for `hello` and `hydrateCompactHello` (falls back to per-session `onSession` when omitted). */
+  onSessions?(sessions: DaemonSession[], options?: { hydrate?: boolean }): void;
   onSessionRemoved?(sessionId: string): void;
   onCatalog?(agentId: string, catalog: AgentCatalog): void;
   /** The automations and their recent events: on connect, then whenever either changes. */
   onTriggers?(snapshot: TriggersSnapshot): void;
   onExit?(): void;
+  /** When true, compact hello defers `hydrateCompactHello()` until the caller triggers it after first paint. */
+  deferCompactHydrate?: boolean;
 }
 
 const triggersSnapshot = (value: unknown): TriggersSnapshot | undefined => {
@@ -198,7 +213,7 @@ export class DaemonClient {
     });
     // The daemon sends `hello` first thing; nothing to write.
     await ready;
-    if (client.compactHello) void client.hydrateCompactHello();
+    if (client.compactHello && !callbacks.deferCompactHydrate) void client.hydrateCompactHello();
     return client;
   }
 
@@ -218,7 +233,11 @@ export class DaemonClient {
         this.sessions = new Map(list.map((s) => [s.id, s]));
         const triggers = triggersSnapshot(msg.triggers);
         batch(() => {
-          for (const session of list) this.callbacks.onSession(session);
+          if (this.callbacks.onSessions) {
+            this.callbacks.onSessions(list, { hydrate: true });
+          } else {
+            for (const session of list) this.callbacks.onSession(session);
+          }
           if (triggers) this.callbacks.onTriggers?.(triggers);
           if (catalogs) {
             for (const [agentId, catalog] of Object.entries(catalogs)) {
@@ -430,18 +449,21 @@ export class DaemonClient {
   }
 
   /** Fills the compact hello behind first paint: full registry plus catalog cache. */
-  private async hydrateCompactHello() {
-    if (this.hydratingCompactHello) return;
+  async hydrateCompactHello(): Promise<void> {
+    if (!this.compactHello || this.hydratingCompactHello) return;
     this.hydratingCompactHello = true;
     try {
       const [sessionList, catalogState] = await Promise.all([
         this.call<{ sessions: DaemonSession[] }>("list"),
         this.call<{ catalogs: Record<string, AgentCatalog> }>("catalogs"),
       ]);
+      const incoming = sessionList.sessions ?? [];
+      for (const session of incoming) this.sessions.set(session.id, session);
       batch(() => {
-        for (const session of sessionList.sessions ?? []) {
-          this.sessions.set(session.id, session);
-          this.callbacks.onSession(session);
+        if (this.callbacks.onSessions) {
+          this.callbacks.onSessions(incoming, { hydrate: true });
+        } else {
+          for (const session of incoming) this.callbacks.onSession(session);
         }
         for (const [agentId, catalog] of Object.entries(catalogState.catalogs ?? {})) {
           if (agentId && catalog) this.callbacks.onCatalog?.(agentId, catalog);
@@ -503,6 +525,22 @@ export class DaemonClient {
   async probeEditors(cacheDir: string): Promise<EditorInfo[]> {
     const res = await this.call<{ editors: EditorInfo[] }>("editors_probe", { cacheDir });
     return Array.isArray(res.editors) ? res.editors : [];
+  }
+
+  /** The bots this machine's own tools already keep, read only (`refresh` re-reads the disk now). */
+  async discoverBots(refresh = false): Promise<DiscoveredBot[]> {
+    const res = await this.call<{ bots: DiscoveredBot[] }>("discover_bots", { refresh });
+    return Array.isArray(res.bots) ? res.bots : [];
+  }
+
+  /**
+   * Writes one external bot into a new Super Agent's folder and answers with its
+   * registry record. The daemon is the one place that decides the folder, the
+   * coat and whether the bot was already here (`created: false`).
+   */
+  async importPersona(input: PersonaImportInput): Promise<{ session: DaemonSession; created: boolean }> {
+    const res = await this.call<{ session: DaemonSession; created?: boolean }>("persona_import", { input });
+    return { session: res.session, created: res.created === true };
   }
 
   /** Git worktree state served by the daemon process. */
@@ -713,6 +751,16 @@ export class DaemonClient {
     this.notify("workspaces", { paths });
   }
 
+  /** A read-only probe: which explicit folders are gone, and how many settled temp runs linger. */
+  async workspaceHealth(workspaces: string[]): Promise<WorkspaceHealth> {
+    return this.call<WorkspaceHealth>("workspace_health", { workspaces });
+  }
+
+  /** Full control: retires settled temp/missing records (never a live run, never a Super Agent, never a transcript). */
+  async pruneStale(options: { sessionIds?: string[]; pruneTemp?: boolean; pruneMissing?: boolean } = {}): Promise<{ removedSessions: number }> {
+    return this.call<{ removedSessions: number }>("prune_stale", options);
+  }
+
   // ── Automations ────────────────────────────────────────────────────────────
 
   async listTriggers(): Promise<TriggersSnapshot> {
@@ -763,4 +811,23 @@ export class DaemonClient {
   close() {
     this.transport.kill();
   }
+}
+
+/** One external bot, made ready for `persona_import`: documents first, engine second. */
+export interface PersonaImportInput {
+  source: string;
+  sourceId: string;
+  sourceDisplayPath?: string;
+  name: string;
+  description?: string;
+  personaBody: string;
+  memoryBody?: string;
+  /** A local image the daemon copies into the persona's own folder; a failure falls back to the coat. */
+  avatarPath?: string;
+  coat?: string;
+  agentId?: string;
+  /** `provider/modelId` or a bare model id, only applied when this engine's catalog has it. */
+  model?: { provider: string; id: string };
+  thinkingLevel?: ThinkingLevel;
+  modelConfigs?: Record<string, string | boolean>;
 }

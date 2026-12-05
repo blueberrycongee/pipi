@@ -3,7 +3,7 @@ import { platform, type ViewStyle } from "nsh";
 /**
  * Class recipes shared by the component kit: one treatment per kind of
  * surface and interaction, so popups, rows and focus never drift apart.
- * Colors are theme tokens only; sizes come from the scale in DESIGN.md.
+ * Colors are theme tokens only; sizes come from the scale in `ui/typography.ts`.
  */
 
 /** Native Apple Liquid Glass recipes (`glassEffect` on macOS 26 / iOS 26+,

@@ -1,6 +1,6 @@
 {
   "name": "pipi",
-  "version": "0.2.76",
+  "version": "0.2.77",
   "private": true,
   "description": "A native desktop control surface for coding agents, built with Native Shell (nsh)",
   "type": "module",
@@ -9,6 +9,8 @@
     "package:windows": "node scripts/fetch-node-runtime.mjs --target win-x64 && nsh package . --target windows && node scripts/install-node-runtime.mjs --target win-x64 --required",
     "package:linux": "node scripts/fetch-node-runtime.mjs --target linux-x64 && nsh package . --target linux && node scripts/install-node-runtime.mjs --target linux-x64 --required",
     "release:macos": "node scripts/release-macos.mjs",
-    "i18n:extract": "node scripts/extract-i18n.mjs"
+    "i18n:extract": "node scripts/extract-i18n.mjs",
+    "i18n:check": "node scripts/extract-i18n.mjs --check",
+    "check:invariants": "node scripts/check-agent-invariants.mjs && node --test sidecar/sidecar-assets.test.mjs sidecar/daemon-client-fingerprint.test.mjs sidecar/arch-invariants.test.mjs scripts/check-agent-invariants.test.mjs && nsh test pi/sidecar.test.ts && nsh test ui/motion.test.ts && nsh test lib/i18n-coverage.test.ts && nsh test tests/arch-invariants.test.ts"
   }
 }

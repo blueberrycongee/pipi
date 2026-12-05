@@ -49,3 +49,19 @@ test("media and action rows landing inside the transcript are additions", () => 
     { index: 2, row: actions },
   ]);
 });
+
+test("a dispatch flipping the landed bubble's receipt is receipt-only; a failure or new content is not", () => {
+  const above = row("a");
+  const sent = { id: "u", kind: "user", text: "hi", images: 0, burst: "burst-1", sms: { first: true, last: true, receipt: "delivered" } };
+  const read = { ...sent, deliveryState: "sending", deliveryPayload: { text: "hi" }, sms: { first: true, last: true, receipt: "read" } };
+  expect(pipFollowChange([above, sent], [above, read]).receiptOnly).toBe(true);
+
+  const failed = { ...sent, deliveryState: "failed", sms: { first: true, last: true, receipt: "failed" } };
+  expect(pipFollowChange([above, sent], [above, failed]).receiptOnly).toBe(false);
+  const edited = { ...read, text: "hi there" };
+  expect(pipFollowChange([above, sent], [above, edited]).receiptOnly).toBe(false);
+  const receiptGone = { ...sent, sms: { first: true, last: true } };
+  expect(pipFollowChange([above, sent], [above, receiptGone]).receiptOnly).toBe(false);
+  expect(pipFollowChange([above, sent], [above, read, row("p")]).receiptOnly).toBe(false);
+  expect(pipFollowChange([above, sent], [above, sent]).receiptOnly).toBe(false);
+});

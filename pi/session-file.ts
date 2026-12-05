@@ -13,8 +13,8 @@ import type {
 
 /**
  * Direct reader for saved session `.jsonl` and `.pipi-agent.jsonl` files,
- * following the canonical formats in `docs/pi/session-format.md`,
- * `docs/pi/message-types.md`, and `sidecar/external-agent.mjs`.
+ * following the canonical formats Pi documents for session files and message
+ * types, and the shapes `sidecar/external-agent.mjs` writes.
  *
  * Reading a saved session file directly in the client lets a session switch put
  * the settled conversation and its recorded model/thinking depth on screen in
@@ -184,7 +184,7 @@ function activeBranch(entries: PiTreeEntry[], leafId?: string | null): PiTreeEnt
     }
   }
 
-  // Reconstruct the active branch from the current leaf (active `leafId` when recorded, else last tree entry) to its root (`docs/pi/session-format.md`).
+  // Reconstruct the active branch from the current leaf (active `leafId` when recorded, else last tree entry) to its root (the session-format doc Pi publishes).
   let pathEntries: PiTreeEntry[];
   if (hasTreeIds && entries.length > 0) {
     const reversed: PiTreeEntry[] = [];
@@ -319,6 +319,14 @@ function branchMessages(entries: PiTreeEntry[]): AgentMessage[] {
   return messages;
 }
 
+function parseSessionLines(parsed: Record<string, unknown>[], options?: SessionSnapshotOptions): SessionSnapshot | undefined {
+  if (parsed.length === 0) return undefined;
+  const firstType = parsed[0].type;
+  if (firstType === "pipi_external_session") return parseExternalSnapshot(parsed, options);
+  if (firstType === "session") return parsePiSnapshot(parsed);
+  return undefined;
+}
+
 /** Parses raw JSONL session file contents into a `SessionSnapshot`; `undefined` if unrecognized or empty. */
 export function parseSessionSnapshot(raw: string, options?: SessionSnapshotOptions): SessionSnapshot | undefined {
   if (!raw) return undefined;
@@ -337,25 +345,52 @@ export function parseSessionSnapshot(raw: string, options?: SessionSnapshotOptio
       // Tolerate a truncated trailing line if a background writer is mid-append.
     }
   }
-  if (parsed.length === 0) return undefined;
-  const firstType = parsed[0].type;
-  if (firstType === "pipi_external_session") return parseExternalSnapshot(parsed, options);
-  if (firstType === "session") return parsePiSnapshot(parsed);
+  return parseSessionLines(parsed, options);
+}
+
+/** Exact UTF-8 byte length with an allocation-free ASCII fast path. */
+function utf8Length(text: string): number {
+  const len = text.length;
+  let bytes = 0;
+  for (let i = 0; i < len; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < len) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i++;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function parseJsonObject(line: string): Record<string, unknown> | undefined {
+  const trimmed = line.endsWith("\r") ? line.slice(0, -1) : line;
+  if (!trimmed) return undefined;
+  try {
+    const obj: unknown = JSON.parse(trimmed);
+    if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+      return obj as Record<string, unknown>;
+    }
+  } catch {
+    // Tolerate a truncated trailing line if a background writer is mid-append.
+  }
   return undefined;
 }
 
-
-const tailEncoder = new TextEncoder();
-const utf8Length = (text: string) => tailEncoder.encode(text).length;
-
-function tailLineIsTurnBoundary(line: string): boolean {
-  try {
-    const entry = JSON.parse(line) as { type?: unknown; message?: { role?: unknown; turnStart?: unknown } };
-    if (entry.type !== "message" || !entry.message || typeof entry.message !== "object") return false;
-    return entry.message.role === "user" || entry.message.turnStart === true;
-  } catch {
-    return false;
-  }
+function parsedEntryIsTurnBoundary(entry: Record<string, unknown>): boolean {
+  if (entry.type !== "message" || !entry.message || typeof entry.message !== "object") return false;
+  const msg = entry.message as { role?: unknown; turnStart?: unknown };
+  return msg.role === "user" || msg.turnStart === true;
 }
 
 /**
@@ -403,7 +438,7 @@ export function parseSessionTailSnapshot(
   // boundary; a line the writer has not finished yet stays as it is (the parser
   // tolerates it) rather than costing the newest message of a live file.
   if (split.at(-1) === "") split.pop();
-  const lines: { text: string; offset: number }[] = [];
+  const lines: { text: string; offset: number; obj?: Record<string, unknown> }[] = [];
   for (const text of split) {
     const at = lineOffset;
     lineOffset += utf8Length(text) + 1;
@@ -415,7 +450,9 @@ export function parseSessionTailSnapshot(
   let turns = 0;
   let earliestBoundary = -1;
   for (let at = lines.length - 1; at >= 0; at--) {
-    if (!tailLineIsTurnBoundary(lines[at].text)) continue;
+    const obj = parseJsonObject(lines[at].text);
+    lines[at].obj = obj;
+    if (!obj || !parsedEntryIsTurnBoundary(obj)) continue;
     turns++;
     // The scan runs downward, so the last boundary it meets is the earliest one.
     earliestBoundary = at;
@@ -435,30 +472,29 @@ export function parseSessionTailSnapshot(
   }
   // The file's first message line is in hand: nothing older is left to load.
   const reachedStart = opensFile && start === 0;
-  const selected = lines.slice(start);
+  const headerObj = parseJsonObject(read.headLine);
+  if (!headerObj) return undefined;
+  const parsed: Record<string, unknown>[] = [headerObj];
   // Pi files are trees. A positioned tail normally cuts away the first kept
   // entry's parent, which would make activeBranch() stop before the visible
   // leaf. Re-root that boundary entry — and only it: a line that keeps its own
   // `parentId: null` (the file's first message) is already a root, and re-rooting
   // the line after it would drop that first message instead.
-  const selfContained = selected.map(({ text: line }, at) => {
-    if (at > 0) return line;
-    try {
-      const entry = JSON.parse(line) as { parentId?: unknown };
-      if (typeof entry.parentId !== "string" || !entry.parentId) return line;
-      entry.parentId = null;
-      return JSON.stringify(entry);
-    } catch {
-      return line;
+  for (let i = start; i < lines.length; i++) {
+    const obj = lines[i].obj;
+    if (!obj) continue;
+    if (i === start && typeof obj.parentId === "string" && obj.parentId) {
+      parsed.push({ ...obj, parentId: null });
+    } else {
+      parsed.push(obj);
     }
-  });
-  const raw = `${read.headLine}\n${selfContained.join("\n")}\n`;
-  const snap = parseSessionSnapshot(raw, options);
+  }
+  const snap = parseSessionLines(parsed, options);
   if (!snap) return undefined;
   return {
     ...snap,
     truncatedHead: !reachedStart,
-    headOffsetBytes: reachedStart ? 0 : selected[0].offset,
+    headOffsetBytes: reachedStart ? 0 : lines[start].offset,
     totalBytes: read.totalBytes,
   };
 }

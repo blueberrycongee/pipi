@@ -696,6 +696,20 @@ export function animateNextLayout(duration: number = DURATION.base): void {
   });
 }
 
+/** The curve one window-wide layout pass is armed with, as `LayoutAnimation`
+ * itself takes it — named here so a surface can tune its own spring without
+ * reaching for `LayoutAnimation` (INV-03 keeps the call in this file). */
+export type LayoutPassConfig = Parameters<typeof LayoutAnimation.configureNext>[0];
+
+/** `animateNextLayout` with the caller's own curve, for the surfaces that tune
+ * the update spring (a docked slot widening, a drawer's width returning). Same
+ * caveat: a window-wide pass, so the caller guards with `!isRunning()` — a live
+ * chat's list lays out in that same pass and must never be re-laid mid-stream. */
+export function animateLayoutPass(config: LayoutPassConfig): void {
+  if (reduceMotion()) return;
+  LayoutAnimation.configureNext(config);
+}
+
 /** Popover / menu morph transition styles,
  * growing from the corner nearest its trigger with subtle blur & spring overshoot. */
 const POPUP_EASE = {

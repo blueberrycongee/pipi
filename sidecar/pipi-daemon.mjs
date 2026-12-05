@@ -38,12 +38,14 @@ import { installPipiCli } from "./cli-install.mjs";
 import { normalizeLocalPathInput } from "./local-path.mjs";
 import { materializeMediaCache as materializeCachedMedia, mediaCacheDirFor } from "./media-cache.mjs";
 import { pipiProjectListPath, pipiWorktreeBaseCwd } from "./worktree-path.mjs";
+import { isEphemeralWorkspacePath, workspaceListPath } from "./workspace-path.mjs";
 import { daemonHome, sidecarFingerprint } from "./daemon-client.mjs";
-import { loadIndex, saveIndex, titleWords } from "./session-index.mjs";
+import { cursorOffset, indexEntry, loadIndex, readIndexedAnswer, readSessionFileFull, readSessionFromIndex, saveIndex, titleWords } from "./session-index.mjs";
 import { listSessionsForCwds } from "./list-sessions-core.mjs";
 import { probeAgents } from "./probe-agents-core.mjs";
-import { worktreeStatus as probeWorktreeStatus } from "./worktree-core.mjs";
+import { cachedDiffWorktree, evictWorktreeDiffCache, isGitRepository as probeIsGitRepository, worktreeStatus as probeWorktreeStatus } from "./worktree-core.mjs";
 import { probeEditors } from "./editors.mjs";
+import { discoverBots } from "./discover-bots.mjs";
 import { createTriggerEngine, DEFAULT_SPAWN_MODE, isNoopReply, proxiedFetch, WEBHOOK_BODY_LIMIT } from "./triggers.mjs";
 import { appendEdit, backgroundDelivery, editableMessage, editedMessage, editSnapshot, messageText, readEdits, silentEditReply } from "./message-edits.mjs";
 import { SyncLog, SYNC_LOG_CAPACITY as DEFAULT_SYNC_LOG_CAPACITY } from "./sync-log.mjs";
@@ -62,6 +64,11 @@ if (homeAt >= 0 && !argv[homeAt + 1]) throw new Error("--home needs a directory"
 const home = path.resolve(daemonHome(homeAt >= 0 ? argv[homeAt + 1] : undefined));
 const INSTANCE_FILE = path.join(home, "daemon.json");
 const REGISTRY_FILE = path.join(home, "sessions.jsonl");
+const REGISTRY_BACKUP_FILE = path.join(home, "sessions.jsonl.bak");
+// An intentionally empty registry is not an empty file: the marker tells a later
+// boot that zero sessions is the truth, so it never falls back to a `.bak` that
+// still remembers sessions the person deleted.
+const REGISTRY_EMPTY_MARKER = JSON.stringify({ type: "registry_meta", version: 1, empty: true });
 const EXTERNAL_FILE = path.join(home, "external.json");
 const CATALOG_CACHE_FILE = path.join(home, "catalog-cache.json");
 const PERSONA_DIR = path.join(home, "persona");
@@ -204,7 +211,8 @@ function updateCatalog(agentId, patch) {
   scheduleSaveCatalogCache();
   if (!sameData) {
     const event = emitSync("catalog", { agentId, catalog: next });
-    for (const conn of controlClients) send(conn, annotateSync({ type: "catalog", agentId, catalog: next }, event));
+    const text = frameText(annotateSync({ type: "catalog", agentId, catalog: next }, event));
+    for (const conn of controlClients) sendRaw(conn, text);
   }
 }
 
@@ -370,6 +378,7 @@ function sessionInfo(session) {
           ...(session.description ? { description: session.description } : {}),
           ...(session.initialChoice && typeof session.initialChoice === "object" ? { choice: session.initialChoice } : {}),
           ...(session.createdBy ? { createdBy: session.createdBy } : {}),
+          ...(session.importedFrom && typeof session.importedFrom === "object" ? { importedFrom: session.importedFrom } : {}),
         }
       : {}),
     status: session.status,
@@ -576,12 +585,17 @@ function markTurnOutputSeen(session) {
   session.unseenTurns = 0;
 }
 
-function persistedSessionInfo(session, info = sessionInfo(session)) {
+function persistedSessionInfo(session, info = sessionInfo(session), options = {}) {
   const persisted = { ...info };
   // Runtime-only stop/start progress is for live clients; the durable registry
   // carries the intentional-stop fact (`stopRequested`), never a transient phase.
   delete persisted.stopping;
   delete persisted.starting;
+  // `activity` and the `lastActive` clock change while a turn streams; they are
+  // live-client fields, not registry facts.  A boot/shutdown snapshot keeps the
+  // coarse clock (so restart ordering survives) but never the streaming churn.
+  delete persisted.activity;
+  if (options.snapshot !== true) delete persisted.lastActive;
   return persisted;
 }
 
@@ -599,9 +613,10 @@ let registryCompactQueued = false;
 function registrySnapshotLines() {
   const lines = [];
   for (const session of sessions.values()) {
-    const persisted = persistedSessionInfo(session);
+    const persisted = persistedSessionInfo(session, sessionInfo(session), { snapshot: true });
     lines.push(JSON.stringify({ type: "session", info: { ...persisted, token: session.token, editBlocked: session.editBlocked }, launch: session.launch }));
-    sessionPushState(session).lastPersisted = snapshotSessionInfo(persisted);
+    // The next incremental append compares against the fields an update carries.
+    sessionPushState(session).lastPersisted = snapshotSessionInfo(persistedSessionInfo(session));
     if (session.deliverQueue.length) {
       lines.push(JSON.stringify({ type: "queue", to: session.id, items: session.deliverQueue }));
     }
@@ -609,12 +624,103 @@ function registrySnapshotLines() {
   return lines;
 }
 
+/**
+ * A registry's lines as records, counted. LF-only framing (INV-13): a record
+ * never ends on U+2028/U+2029, and a reader must not treat them as boundaries.
+ */
+function parseRegistryLines(raw) {
+  const records = [];
+  let validLines = 0;
+  let invalidLines = 0;
+  let sessionCount = 0;
+  let personaCount = 0;
+  for (const line of String(raw ?? "").split("\n")) {
+    if (!line.trim()) continue;
+    let record;
+    try {
+      record = JSON.parse(line);
+    } catch {
+      invalidLines++;
+      continue;
+    }
+    validLines++;
+    records.push(record);
+    if (record?.type === "session" && record.info?.id) {
+      sessionCount++;
+      if (record.info.persona === true) personaCount++;
+    }
+  }
+  return { records, validLines, invalidLines, sessionCount, personaCount };
+}
+
+/** Owner-only atomic replace: tmp file in the same directory, fsync, rename. */
+async function atomicWriteFile(target, body) {
+  const staging = `${target}.tmp.${process.pid}`;
+  const handle = await fsp.open(staging, "w", 0o600);
+  try {
+    await handle.writeFile(body, "utf8");
+    await fsp.chmod(staging, 0o600).catch(() => {});
+    await handle.sync().catch(() => {});
+  } finally {
+    await handle.close();
+  }
+  await fsp.rename(staging, target);
+  await fsp.chmod(target, 0o600).catch(() => {});
+}
+
+/** The sync twin for `shutdown()`, which must land before the process exits. */
+function atomicWriteFileSync(target, body) {
+  const staging = `${target}.tmp.${process.pid}`;
+  fs.writeFileSync(staging, body, { mode: 0o600 });
+  try {
+    fs.chmodSync(staging, 0o600);
+  } catch {}
+  const handle = fs.openSync(staging, "r");
+  try {
+    fs.fsyncSync(handle);
+  } catch {
+  } finally {
+    fs.closeSync(handle);
+  }
+  fs.renameSync(staging, target);
+  try {
+    fs.chmodSync(target, 0o600);
+  } catch {}
+}
+
+/** A file's text, or "" when it is absent or unreadable. */
+function readFileSyncQuiet(file) {
+  try {
+    return fs.readFileSync(file, "utf8");
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Keeps the last-known-good registry aside. Only a verified, non-empty snapshot
+ * becomes a backup: a truncation or a half-written file must never overwrite
+ * the copy that can bring the Super Agents back. An empty rewrite leaves a
+ * non-empty backup alone.
+ */
+async function rotateRegistryBackup(existingRaw, nextLineCount) {
+  const parsed = parseRegistryLines(existingRaw);
+  if (!existingRaw.trim() || parsed.sessionCount === 0) return;
+  if (nextLineCount === 0) {
+    // The registry is being emptied on purpose; the last good copy still holds
+    // the sessions a truncation would otherwise erase.
+    const backupRaw = await fsp.readFile(REGISTRY_BACKUP_FILE, "utf8").catch(() => "");
+    if (parseRegistryLines(backupRaw).sessionCount > 0) return;
+  }
+  await atomicWriteFile(REGISTRY_BACKUP_FILE, existingRaw);
+  fs.writeSync(2, `pipi-daemon: kept last-known-good registry at ${REGISTRY_BACKUP_FILE}\n`);
+}
+
 async function writeRegistrySnapshot(lines) {
-  const tmpRegistry = `${REGISTRY_FILE}.tmp.${process.pid}`;
-  const body = lines.length ? `${lines.join("\n")}\n` : "";
-  await fsp.writeFile(tmpRegistry, body, { mode: 0o600 });
-  await fsp.chmod(tmpRegistry, 0o600).catch(() => {});
-  await fsp.rename(tmpRegistry, REGISTRY_FILE);
+  const body = lines.length ? `${lines.join("\n")}\n` : `${REGISTRY_EMPTY_MARKER}\n`;
+  const existing = await fsp.readFile(REGISTRY_FILE, "utf8").catch(() => "");
+  await rotateRegistryBackup(existing, lines.length).catch(() => {});
+  await atomicWriteFile(REGISTRY_FILE, body);
   registryCompactedBytes = Buffer.byteLength(body);
 }
 
@@ -727,10 +833,18 @@ const SYNC_OUTPUT_KINDS = new Map([
   ["extension_ui_request", "dialog"],
 ]);
 
+/** One serialization per broadcast frame; every client gets the same bytes. */
+function frameText(record) {
+  return `${JSON.stringify(record)}\n`;
+}
+
 function emitSync(kind, payload = {}, meta = {}) {
   const event = syncLog.append(kind, payload, meta);
+  let text;
   for (const conn of controlClients) {
-    if (conn.wantsSyncEvents) send(conn, { type: "sync_event", event });
+    if (!conn.wantsSyncEvents) continue;
+    text ??= frameText({ type: "sync_event", event });
+    sendRaw(conn, text);
   }
   return event;
 }
@@ -822,7 +936,8 @@ function snapshotSessionInfo(info) {
 
 function broadcastSession(session, info, state) {
   const event = emitSync("session", { session: info }, { sessionId: session.id });
-  for (const conn of controlClients) send(conn, annotateSync({ type: "session", session: info }, event));
+  const text = frameText(annotateSync({ type: "session", session: info }, event));
+  for (const conn of controlClients) sendRaw(conn, text);
   state.lastBroadcast = snapshotSessionInfo(info);
 }
 
@@ -924,6 +1039,7 @@ function buildSession(spec) {
     },
     initialChoice: spec.initialChoice,
     createdBy: spec.createdBy,
+    importedFrom: spec.persona === true ? spec.importedFrom : undefined,
     triggerId: spec.triggerId,
     triggerOrigins: new Set(spec.triggerOrigins ?? []),
     turnTriggers: new Set(),
@@ -965,7 +1081,7 @@ function buildSession(spec) {
 function registerSession(session) {
   sessions.set(session.id, session);
   if (session.file) sessionsByFile.set(session.file, session.id);
-  const persisted = persistedSessionInfo(session);
+  const persisted = persistedSessionInfo(session, sessionInfo(session), { snapshot: true });
   persist({ type: "session", info: { ...persisted, token: session.token, titleLocked: session.titleLocked || undefined }, launch: session.launch });
   sessionPushState(session).lastPersisted = snapshotSessionInfo(persisted);
   pushSession(session);
@@ -1256,6 +1372,13 @@ function memoryTemplate(name = "Pip") {
   return DEFAULT_MEMORY.replace(/\bPip\b/g, cleanPersonaName(name) || "Pip");
 }
 
+/** An imported memory document, kept as written: only normalized, never templated. */
+function normalizeMemoryBody(body) {
+  const text = String(body ?? "").replace(/\r\n/g, "\n").trim();
+  if (!text) return "";
+  return `${/^#\s+.+?$/m.test(text) ? text : `# Memory\n\n${text}`}\n`;
+}
+
 function normalizePersonaBody(body, name) {
   const display = cleanPersonaName(name) || "Pip";
   const text = typeof body === "string" ? body.replace(/\r\n/g, "\n").trim() : "";
@@ -1270,9 +1393,12 @@ function ensurePersonaDir(dir = PERSONA_DIR, options = {}) {
   } catch {}
   const name = options.name || "Pip";
   const personaBody = typeof options.personaBody === "string" && options.personaBody.trim() ? normalizePersonaBody(options.personaBody, name) : personaTemplate(name, options.description);
+  const memoryBody = typeof options.memoryBody === "string" && options.memoryBody.trim() ? normalizeMemoryBody(options.memoryBody) : undefined;
   for (const [file, text] of [
     ["PERSONA.md", personaBody],
-    ["MEMORY.md", memoryTemplate(name)],
+    // An imported bot's own memory is written once, never over: `wx` keeps the
+    // first import's entries when a later run meets the same folder.
+    ["MEMORY.md", memoryBody ?? memoryTemplate(name)],
   ]) {
     const target = path.join(dir, file);
     try {
@@ -1622,6 +1748,7 @@ async function updatePersonaRecordNow(session, patch = {}, options = {}) {
     const coat = patch.coat === null || patch.coat === undefined ? "" : String(patch.coat).trim();
     session.coat = coat || undefined;
   }
+  writePersonaManifest(session);
   pushSession(session);
   return sessionInfo(session);
 }
@@ -2109,7 +2236,8 @@ async function startProcess(session) {
       // exit — never again as a "stopped in the background" push.
       onSessionExit(session, code, signal, expected);
       const event = emitSync("exit", { sessionId: session.id, code, signal, expected: expected === true }, { sessionId: session.id });
-      for (const conn of session.attached) send(conn, annotateSync({ type: "exit", sessionId: session.id, code, signal, expected }, event));
+      const exitText = frameText(annotateSync({ type: "exit", sessionId: session.id, code, signal, expected }, event));
+      for (const conn of session.attached) sendRaw(conn, exitText);
     });
 
     // Reopen the session's file before it answers its first commands.
@@ -2493,7 +2621,8 @@ function removeSessionRecord(session) {
   session.attached.clear();
   persist({ type: "session_remove", id: session.id });
   const event = emitSync("session_removed", { sessionId: session.id }, { sessionId: session.id });
-  for (const conn of controlClients) send(conn, annotateSync({ type: "session_removed", sessionId: session.id }, event));
+  const removedText = frameText(annotateSync({ type: "session_removed", sessionId: session.id }, event));
+  for (const conn of controlClients) sendRaw(conn, removedText);
   checkWindowlessExit();
   return true;
 }
@@ -2837,7 +2966,8 @@ function handleChildRecord(session, line) {
     observeRecord(session, record);
     rememberLiveRecord(session, line, record);
   }
-  for (const conn of session.attached) send(conn, annotateSync({ type: "out", sessionId: session.id, line }, syncEvent));
+  const outText = frameText(annotateSync({ type: "out", sessionId: session.id, line }, syncEvent));
+  for (const conn of session.attached) sendRaw(conn, outText);
 }
 
 function observeRecord(session, record) {
@@ -2955,7 +3085,13 @@ function observeRecord(session, record) {
         }
       }
       break;
+    case "agent_end":
+      // A finished turn may have left unstaged/untracked edits behind: drop
+      // the 2s diff cache now, or the next `session_read` answers stale clean.
+      if (session.worktree?.path) evictWorktreeDiffCache(session.worktree.path);
+      break;
     case "agent_settled":
+      if (session.worktree?.path) evictWorktreeDiffCache(session.worktree.path);
       onSettled(session, record);
       break;
     default:
@@ -2986,6 +3122,24 @@ const titleCache = new Map(); // file -> {size, mtimeMs, title}
 const titleScans = new Map(); // file -> in-flight Promise
 const TITLE_CACHE_LIMIT = 128;
 
+/**
+ * The title the shared session index already folded (`session_info` name, else
+ * the opening user message) — no transcript parse per attach.  A file the
+ * index has not seen is listed with the light head/tail scan, not a full read.
+ */
+async function scanIndexedTitle(file) {
+  const index = await daemonScanIndex();
+  const entry = await indexEntry(index, file, { light: true }).catch(() => undefined);
+  if (!entry) return undefined;
+  const title = clippedTitle(entry.name || entry.titleFirstMessage || entry.firstMessage || "");
+  if (title) return title;
+  // A file without Pi's session header (an old/imported transcript) is `other`
+  // to the index but still titled by its first user message — keep the exact
+  // whole-file reader for that shape rather than inventing a second rule.
+  if (entry.kind !== "pi" && entry.kind !== "external") return scanFileTitle(file);
+  return undefined;
+}
+
 async function titleOfFile(file) {
   for (;;) {
     const stat = await fsp.stat(file).catch(() => undefined);
@@ -2997,7 +3151,7 @@ async function titleOfFile(file) {
       await inFlight;
       continue;
     }
-    const scan = scanFileTitle(file)
+    const scan = scanIndexedTitle(file)
       .then((title) => {
         titleCache.set(file, { size: stat.size, mtimeMs: stat.mtimeMs, title });
         if (titleCache.size > TITLE_CACHE_LIMIT) titleCache.delete(titleCache.keys().next().value);
@@ -4578,13 +4732,18 @@ function sessionProjectCwd(session) {
 
 /**
  * The folders work happens in: the app's open projects, then every folder a
- * session ran in (a worktree counts as the project it branched from). The
- * personal agent's own folder holds its notes, not a project, so it is left out.
+ * top-level session ran in (a worktree counts as the project it branched from).
+ * The personal agent's own folder holds its notes, not a project, so it is left
+ * out; so is anything ephemeral or gone from disk — an agent must never be
+ * handed a `cwd` that cannot exist. A child run is working memory: it may add
+ * activity to a folder already listed, never create one.
  */
 function knownWorkspaces() {
   const known = new Map();
+  const options = workspacePathOptions();
   const note = (dir, open) => {
     if (typeof dir !== "string" || !dir || isPersonaDir(dir)) return undefined;
+    if (isEphemeralWorkspacePath(dir, options) || !isExistingDirectory(dir)) return undefined;
     let entry = known.get(dir);
     if (!entry) {
       entry = { path: dir, name: path.basename(dir) || dir, open, sessions: 0, lastActive: 0 };
@@ -4595,12 +4754,17 @@ function knownWorkspaces() {
   };
   for (const dir of config.workspaces) note(dir, true);
   for (const session of sessions.values()) {
-    const entry = note(sessionProjectCwd(session), false);
+    const dir = sessionProjectCwd(session);
+    const child = Boolean(session.parentId) || Number(session.depth) > 0;
+    if (child && !known.has(dir)) continue;
+    const entry = note(dir, false);
     if (!entry) continue;
     entry.sessions += 1;
     entry.lastActive = Math.max(entry.lastActive, session.lastActive || 0);
   }
-  return [...known.values()].sort((a, b) => b.lastActive - a.lastActive || Number(b.open) - Number(a.open));
+  // Open explicit projects always lead: a folder the person keeps outranks any
+  // settled run, however recent it was.
+  return [...known.values()].sort((a, b) => Number(b.open) - Number(a.open) || b.lastActive - a.lastActive);
 }
 
 const PERSONA_COATS = ["ghost", "cow", "calico", "ginger", "black", "blue", "siamese", "shiba", "husky", "border", "shepherd", "golden", "rottweiler", "dalmatian"];
@@ -4875,25 +5039,25 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
         const diff = await worktreeDiff(target.worktree.path).catch(() => undefined);
         if (diff) extra.diff = diff;
       }
-      if (args.verbose || args.cursor !== undefined) {
-        const page = await readSessionFile(target.file, { limit: 20, before: args.cursor }, target.cwd, target.persona === true).catch(() => undefined);
-        if (page) {
-          const budgeted = budgetMessages(page.messages, READ_BYTE_BUDGET);
-          extra.messages = budgeted.messages;
-          if (budgeted.truncated) anyTruncated = true;
-          if (page.nextCursor !== undefined) extra.cursor = page.nextCursor;
-        }
+      // An external agent coalesces its saves; the transcript on disk is the
+      // contract, so ask it to land the pending tail before we read it.
+      await flushExternalFile(target.file);
+      const snapshot = target.file ? await readSessionFromRing(target, args).catch(() => undefined) : undefined;
+      if (snapshot?.page) {
+        const budgeted = budgetMessages(snapshot.page.messages, READ_BYTE_BUDGET);
+        extra.messages = budgeted.messages;
+        if (budgeted.truncated) anyTruncated = true;
+        if (snapshot.page.nextCursor !== undefined) extra.cursor = snapshot.page.nextCursor;
       }
       if ((!target.loaded || !target.lastAnswer) && target.file) {
-        const last = await readSessionFile(target.file, undefined, undefined, target.persona === true).catch(() => undefined);
-        const answer = truncateUtf8(target.lastAnswer || last?.answer || "", READ_BYTE_BUDGET);
+        const answer = truncateUtf8(target.lastAnswer || snapshot?.answer || "", READ_BYTE_BUDGET);
         if (answer.truncated) anyTruncated = true;
         return {
           ...info,
           ...extra,
           lastAnswer: answer.text,
-          summary: last?.summary,
-          messageCount: last?.count,
+          summary: snapshot?.summary,
+          messageCount: snapshot?.count,
           ...(anyTruncated ? { truncated: true } : {}),
         };
       }
@@ -5064,7 +5228,8 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
       const editRecord = { type: "message_edit", key: entry.key, versions: updated.versions ?? [] };
       const line = JSON.stringify(editRecord);
       const event = emitOutputSync(caller, editRecord, line);
-      for (const conn of caller.attached) send(conn, annotateSync({ type: "out", sessionId: caller.id, line }, event));
+      const callerOutText = frameText(annotateSync({ type: "out", sessionId: caller.id, line }, event));
+      for (const conn of caller.attached) sendRaw(conn, callerOutText);
       return { edited: true };
     }
     case "persona_create": {
@@ -5102,6 +5267,7 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
         extraArgs: agent.extraArgs ?? config.overrides?.[agent.id]?.extraArgs,
         customAgent: agent.customAgent ?? config.customAgents?.find((c) => c.id === agent.id),
       });
+      writePersonaManifest(session);
       const payload = {
         pipiPersona: true,
         eventId: `pb_${session.id}`,
@@ -5418,80 +5584,89 @@ function userMessageText(content) {
   return parts.length ? parts.join("\n") : undefined;
 }
 
+/**
+ * The whole-file reference read.  A ring-backed read serves the hot paths; this
+ * stays the exact fallback (small/legacy files, an older byte page, a cursor
+ * from before the ring existed).
+ */
 async function readSessionFile(file, page, baseCwd, persona = false) {
-  const raw = await fsp.readFile(file ?? "", "utf8").catch(() => "");
-  const lines = raw.split("\n").filter(Boolean);
-  let answer;
-  let firstUser;
-  let count = 0;
-  const messages = [];
-  const edits = readEdits(file);
-  let previousUser;
-  for (const line of lines) {
-    let entry;
-    try {
-      entry = JSON.parse(line);
-    } catch {
-      continue;
-    }
-    if (entry?.type !== "message") continue;
-    count++;
-    if (entry.message?.role === "user") previousUser = entry.message;
-    const message = editSnapshot([previousUser, entry.message], edits, persona)[1];
-    if (message?.role === "user" && !firstUser) {
-      const text = userMessageText(message.content);
-      const cleaned = typeof text === "string" ? titleWords(text) : text;
-      if (typeof cleaned === "string" && cleaned.trim()) firstUser = cleaned;
-    }
-    if (message?.role === "assistant" && Array.isArray(message.content)) {
-      const text = message.content
-        .filter((b) => b?.type === "text" && typeof b.text === "string")
-        .map((b) => b.text)
-        .join("\n");
-      const attachments = page ? await messageAttachments(message, baseCwd) : [];
-      if (text.trim() || attachments.length) {
-        if (text.trim()) answer = text;
-        messages.push({ role: "assistant", text: clip(text, 4000), ...(attachments.length ? { attachments } : {}) });
-      }
-    } else if (page && message?.role === "user") {
-      const text = userMessageText(message.content);
-      const attachments = await messageAttachments(message, baseCwd);
-      if ((typeof text === "string" && text.trim() && !text.startsWith("<pipi-message")) || attachments.length) {
-        messages.push({
-          role: "user",
-          text: clip(typeof text === "string" ? text : "", 1000),
-          ...(attachments.length ? { attachments } : {}),
-        });
-      }
-    }
-  }
-  if (!page) return { answer, summary: clip(firstUser ?? "", 120), count };
-  const end = typeof page.before === "number" ? Math.min(page.before, messages.length) : messages.length;
-  const start = Math.max(0, end - (page.limit ?? 20));
-  return {
-    answer,
-    summary: clip(firstUser ?? "", 120),
-    count,
-    messages: messages.slice(start, end),
-    nextCursor: start > 0 ? start : undefined,
-  };
+  return readSessionFileFull(file, {
+    page: Boolean(page),
+    limit: page?.limit ?? 20,
+    before: page?.before,
+    beforeOffset: page?.beforeOffset,
+    persona,
+    attachments: (message) => messageAttachments(message, baseCwd),
+  });
 }
 
-async function worktreeDiff(wtPath) {
-  const { execFile } = await import("node:child_process");
-  await freshLoginShellPath();
-  return new Promise((resolve) =>
-    execFile(pipiNodeExecutable(), [path.join(__dirname, "worktree.mjs"), "diff", wtPath], { env: { ...childEnv(), ...sidecarHandoffEnv() } }, (err, stdout) => {
-      if (err) resolve(undefined);
-      else {
-        try {
-          resolve(JSON.parse(stdout));
-        } catch {
-          resolve(undefined);
+/** The shared daemon index, loaded once (the listing and read paths share it). */
+async function daemonScanIndex() {
+  daemonSessionScanIndex ??= await loadIndex();
+  return daemonSessionScanIndex;
+}
+
+/**
+ * One `session_read` snapshot: the byte-ring page (when possible) plus the
+ * answer/summary/count.  Every read is a stat + pread of the recorded lines;
+ * a file that grew while the page was read is re-indexed once so an appended
+ * turn is not missed.
+ */
+async function readSessionFromRing(target, args) {
+  const file = target.file;
+  const verbose = args.verbose === true || args.cursor !== undefined;
+  const legacyCursor = typeof args.cursor === "number" && cursorOffset(args.cursor) === undefined ? args.cursor : undefined;
+  const beforeOffset = cursorOffset(args.cursor);
+  if (!file) return undefined;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const index = await daemonScanIndex();
+    const entry = await indexEntry(index, file);
+    if (!entry) return undefined;
+    let page;
+    if (verbose) {
+      if (legacyCursor !== undefined) {
+        page = await readSessionFile(file, { limit: 20, before: legacyCursor }, target.cwd, target.persona === true).catch(() => undefined);
+      } else {
+        page = await readSessionFromIndex(file, entry, {
+          limit: 20,
+          beforeOffset,
+          persona: target.persona === true,
+          attachments: (message) => messageAttachments(message, target.cwd),
+        }).catch(() => undefined);
+        if (!page) page = await readSessionFile(file, { limit: 20, beforeOffset }, target.cwd, target.persona === true).catch(() => undefined);
+      }
+    }
+    let answer;
+    let summary;
+    let count;
+    if (!target.loaded || !target.lastAnswer) {
+      if (entry.readIndex) {
+        const indexed = await readIndexedAnswer(file, entry, target.persona === true).catch(() => ({ failed: true }));
+        if (!indexed.failed) {
+          answer = indexed.answer;
+          summary = entry.readIndex.summary;
+          count = entry.readIndex.count;
         }
       }
-    }),
-  );
+      if (summary === undefined) {
+        const last = await readSessionFile(file, undefined, undefined, target.persona === true).catch(() => undefined);
+        answer = last?.answer;
+        summary = last?.summary;
+        count = last?.count;
+      }
+    }
+    // A concurrent append moves the entry; re-index once instead of returning
+    // a page that is already stale at read time.
+    const after = await fsp.stat(file).catch(() => undefined);
+    if (after && (after.size !== entry.size || after.mtimeMs !== entry.mtimeMs) && attempt === 0) continue;
+    return { page, answer, summary, count };
+  }
+  return undefined;
+}
+
+/** In-process git, parallelized in `worktree-core`, cached for the repeated attach/read pair. */
+async function worktreeDiff(wtPath) {
+  return cachedDiffWorktree(wtPath).catch(() => undefined);
 }
 
 async function runWorktreeTool(args) {
@@ -5509,16 +5684,26 @@ async function createWorktree(cwd, label) {
 }
 
 async function isGitRepository(cwd) {
-  try {
-    return (await runWorktreeTool(["status", cwd])).isGitRepo === true;
-  } catch {
-    return false;
-  }
+  return probeIsGitRepository(cwd).catch(() => false);
 }
 
 // ── Read-only machine probes served in-process ───────────────────────────────
 
 let daemonSessionScanIndex;
+
+/**
+ * An external agent coalesces its transcript saves; before the daemon (or the
+ * UI tail reader) reads that file, land the pending tail.  Engine commands are
+ * additive, so an older bridge that does not know `flush` simply answers an
+ * error the read ignores.
+ */
+async function flushExternalFile(file) {
+  if (!file) return;
+  const id = sessionsByFile.get(file);
+  const session = id ? sessions.get(id) : undefined;
+  if (!session || session.removed || !session.proc || session.proc.killed || session.driver === "pi") return;
+  await daemonCommand(session, "flush", {}, 2_000).catch(() => undefined);
+}
 
 const agentProbeRpcCache = new Map();
 const agentProbeRpcInflight = new Map();
@@ -5557,6 +5742,104 @@ async function probeEditorsRpc(cacheDir) {
   const editors = await probeEditors({ cacheDir: key });
   editorsProbeCache.set(key, { at: Date.now(), editors });
   return editors;
+}
+
+const EXTERNAL_BOT_SOURCES = new Set(["openclaw", "hermes", "claude-code", "opencode", "cursor", "codex"]);
+let discoveredBotsCache;
+
+/**
+ * The bots on this machine, read by the daemon once and served warm: the scan
+ * touches a handful of note files, costs no model tokens, and changes rarely.
+ * `refresh` (the import panel's own re-scan) always reads the disk again.
+ */
+async function discoverBotsRpc(refresh = false) {
+  if (!refresh && discoveredBotsCache && discoveredBotsCache.at + 30_000 > Date.now()) return discoveredBotsCache.bots;
+  let bots = [];
+  try {
+    bots = discoverBots({ home: os.homedir(), timeoutMs: 1500 });
+  } catch {
+    bots = [];
+  }
+  discoveredBotsCache = { at: Date.now(), bots };
+  return bots;
+}
+
+/**
+ * Imports one external bot as a new Super Agent: notes on disk, a lazy registry
+ * record (`loaded: false`, nothing spawned), and `importedFrom` for idempotency.
+ * Never writes the default Pip's folder, and never rewrites an existing one:
+ * `freshPersonaId` already turns `pip`/`default` into their own slug.
+ */
+async function personaImportRpc(input = {}) {
+  const source = typeof input.source === "string" ? input.source.trim() : "";
+  if (!EXTERNAL_BOT_SOURCES.has(source)) throw new Error(`unknown bot source "${source}"`);
+  const sourceId = typeof input.sourceId === "string" ? input.sourceId.trim() : "";
+  if (!sourceId || sourceId.length > 200) throw new Error("sourceId must be a non-empty string");
+  const display = cleanPersonaName(input.name);
+  if (!display) throw new Error("name must be a non-empty string");
+  const existing = [...sessions.values()].find((session) => session.persona && session.importedFrom?.source === source && session.importedFrom?.sourceId === sourceId);
+  if (existing) return { session: sessionInfo(existing), created: false };
+
+  const wanted = typeof input.agentId === "string" ? input.agentId.trim() : "";
+  const roster = config.agents.filter((agent) => agent.available !== false && agent.enabled !== false);
+  const agent =
+    roster.find((candidate) => candidate.id === wanted) ??
+    roster.find((candidate) => candidate.id === "pi") ??
+    roster[0] ?? { id: wanted || "pi", name: wanted || "Pi", driver: wanted === "pi" || !wanted ? "pi" : "acp" };
+
+  const personaId = freshPersonaId(display);
+  const personaDir = personaDirFor(personaId);
+  const description = typeof input.description === "string" && input.description.trim() ? input.description.trim().slice(0, 300) : undefined;
+  let choice;
+  try {
+    choice = normalizePersonaChoice(agent, input);
+  } catch {
+    // A hint this machine cannot honour is not a reason to refuse the bot.
+    choice = undefined;
+  }
+  const coat = choosePersonaCoat(personaId, input.coat);
+  ensurePersonaDir(personaDir, {
+    name: display,
+    description,
+    personaBody: typeof input.personaBody === "string" ? input.personaBody : undefined,
+    memoryBody: typeof input.memoryBody === "string" ? input.memoryBody : undefined,
+  });
+  let avatar;
+  if (typeof input.avatarPath === "string" && input.avatarPath.trim()) {
+    try {
+      avatar = await copyPersonaAvatar(personaDir, input.avatarPath.trim());
+    } catch {
+      // An image that vanished or is not a real picture never fails the import.
+    }
+  }
+  const session = createSession({
+    title: display,
+    titleLocked: true,
+    persona: true,
+    personaId,
+    ...(avatar ? { avatar } : {}),
+    coat,
+    description,
+    agentId: agent.id,
+    agentName: agent.name,
+    driver: agent.driver,
+    cwd: personaDir,
+    initiator: "user",
+    upstreamInitiator: "user",
+    runtimeMode: fitAgentModes("full-access", agent.supportedRuntimeModes),
+    initialChoice: choice,
+    binaryPath: agent.binaryPath ?? config.overrides?.[agent.id]?.binaryPath,
+    extraArgs: agent.extraArgs ?? config.overrides?.[agent.id]?.extraArgs,
+    customAgent: agent.customAgent ?? config.customAgents?.find((candidate) => candidate.id === agent.id),
+    importedFrom: {
+      source,
+      sourceId,
+      ...(typeof input.sourceDisplayPath === "string" && input.sourceDisplayPath.trim() ? { sourceDisplayPath: input.sourceDisplayPath.trim() } : {}),
+      importedAt: Date.now(),
+    },
+  });
+  writePersonaManifest(session);
+  return { session: sessionInfo(session), created: true };
 }
 
 const worktreeStatusRpcInflight = new Map();
@@ -5799,11 +6082,15 @@ function websocketUpgrade(req, socket, head) {
 const controlClients = new Set();
 let controlPort = 0;
 
-function send(conn, record) {
+function sendRaw(conn, text) {
   if (conn.destroyed) return;
   try {
-    conn.write(`${JSON.stringify(record)}\n`);
+    conn.write(text);
   } catch {}
+}
+
+function send(conn, record) {
+  sendRaw(conn, `${JSON.stringify(record)}\n`);
 }
 
 function respond(conn, id, type, data) {
@@ -5828,6 +6115,7 @@ async function controlOp(conn, msg) {
         return;
       }
       const maxBytes = Math.max(4096, Math.min(Number(msg.maxBytes) || 256 * 1024, 4 * 1024 * 1024));
+      await flushExternalFile(file);
       let fd;
       try {
         fd = fs.openSync(file, "r");
@@ -6043,8 +6331,87 @@ async function controlOp(conn, msg) {
     }
     case "workspaces": {
       // The app's open projects, for workspaces_list; the standby pool needs no restart for them.
-      if (Array.isArray(msg.paths)) config.workspaces = [...new Set(msg.paths.map(pipiProjectListPath).filter(Boolean))];
+      // A task checkout folds onto its repository, and a temp folder is dropped here too,
+      // so a stale UI push can never leak a `/tmp` path to an agent.
+      if (Array.isArray(msg.paths)) {
+        const options = workspacePathOptions();
+        config.workspaces = [...new Set(msg.paths.map((dir) => workspaceListPath(dir, options)).filter(Boolean))];
+      }
       if (id) respond(conn, id, "ok", {});
+      return;
+    }
+    case "workspace_health": {
+      const options = workspacePathOptions();
+      const requested = Array.isArray(msg.workspaces) ? msg.workspaces.filter((dir) => typeof dir === "string" && dir) : config.workspaces;
+      const missingWorkspaces = [];
+      const ephemeralWorkspaces = [];
+      for (const dir of requested) {
+        if (!isExistingDirectory(dir)) missingWorkspaces.push(dir);
+        if (isEphemeralWorkspacePath(dir, options)) ephemeralWorkspaces.push(dir);
+      }
+      const staleSessionIds = [];
+      for (const session of sessions.values()) {
+        if (!isStaleSessionDir(session, options)) continue;
+        if (session.status === "working" || session.status === "blocked") continue;
+        staleSessionIds.push(session.id);
+      }
+      respond(conn, id, "workspace_health", {
+        missingWorkspaces,
+        ephemeralWorkspaces,
+        staleSessionCount: staleSessionIds.length,
+        staleSessionIds,
+      });
+      return;
+    }
+    case "prune_stale": {
+      try {
+        const options = workspacePathOptions();
+        const pruneTemp = msg.pruneTemp !== false;
+        const pruneMissing = msg.pruneMissing !== false;
+        const wanted = Array.isArray(msg.sessionIds) ? new Set(msg.sessionIds.filter((value) => typeof value === "string" && value)) : undefined;
+        // A record an active run hangs under is that run's record, never a skeleton.
+        const protectedIds = new Set();
+        for (const session of sessions.values()) {
+          if (session.status !== "working" && session.status !== "blocked" && !session.starting && !session.stopping) continue;
+          let current = session;
+          const seen = new Set();
+          while (current?.parentId && !seen.has(current.parentId)) {
+            seen.add(current.parentId);
+            protectedIds.add(current.parentId);
+            current = sessions.get(current.parentId);
+          }
+        }
+        const targets = [];
+        for (const session of sessions.values()) {
+          if (session.persona) continue;
+          if (wanted && !wanted.has(session.id)) continue;
+          if (session.status === "working" || session.status === "blocked" || session.starting || session.stopping) continue;
+          if (session.deliverQueue.length > 0 || session.attached.size > 0) continue;
+          if (protectedIds.has(session.id)) continue;
+          const ephemeral = isEphemeralWorkspacePath(session.cwd, options);
+          const missing = !isExistingDirectory(session.cwd);
+          if ((ephemeral && pruneTemp) || (missing && pruneMissing)) targets.push(session);
+        }
+        for (const session of targets) removeSessionRecord(session);
+        if (targets.length) {
+          await flushPersistQueue();
+          // Serialize the snapshot behind every append that may already be in
+          // flight; a direct write here could race a newer record.
+          persistChain = persistChain.then(async () => {
+            try {
+              await writeRegistrySnapshot(registrySnapshotLines());
+              registryAppendedLines = 0;
+              registryAppendedBytes = 0;
+            } catch (error) {
+              fs.writeSync(2, `pipi-daemon registry prune snapshot failed: ${error instanceof Error ? error.message : String(error)}\n`);
+            }
+          });
+          await persistChain;
+        }
+        respond(conn, id, "pruned", { removedSessions: targets.length });
+      } catch (error) {
+        respondError(conn, id, error.message);
+      }
       return;
     }
     case "viewing": {
@@ -6094,10 +6461,19 @@ async function controlOp(conn, msg) {
         const personas = [...sessions.values()].filter((s) => s.persona);
         const count = personas.length + (personas.some((s) => (s.personaId || DEFAULT_PERSONA_ID) === DEFAULT_PERSONA_ID) ? 0 : 1);
         if (count <= 1) throw new Error("the last Super Agent cannot be deleted");
-        killProcess(session);
         const dir = session.cwd;
+        const proc = session.proc;
+        killProcess(session);
+        // Windows keeps a handle in the folder of a process that is still
+        // exiting; deleting first turns into EBUSY and the folder resurrects on
+        // the next boot.  The process is gone before its files are.
+        await waitForProcessExit(proc, 2_000);
+        if (isPersonaDir(dir) && dir !== PERSONA_DIR) {
+          fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+        }
+        // Record removal is last: the durable `session_remove` only exists once
+        // the folder it describes is really gone.
         removeSessionRecord(session);
-        if (isPersonaDir(dir) && dir !== PERSONA_DIR) fs.rmSync(dir, { recursive: true, force: true });
         respond(conn, id, "ok", {});
       } catch (error) {
         respondError(conn, id, error.message);
@@ -6172,6 +6548,20 @@ async function controlOp(conn, msg) {
     case "editors_probe": {
       const editors = await probeEditorsRpc(typeof msg.cacheDir === "string" ? msg.cacheDir : "");
       respond(conn, id, "editors_probe", { editors });
+      return;
+    }
+    case "discover_bots": {
+      const bots = await discoverBotsRpc(msg.refresh === true);
+      respond(conn, id, "discovered_bots", { bots });
+      return;
+    }
+    case "persona_import": {
+      try {
+        const result = await personaImportRpc(msg.input && typeof msg.input === "object" ? msg.input : {});
+        respond(conn, id, "persona_import", result);
+      } catch (error) {
+        respondError(conn, id, error.message);
+      }
       return;
     }
     case "worktree_status": {
@@ -6258,6 +6648,7 @@ async function controlOp(conn, msg) {
           extraArgs: agent.extraArgs ?? config.overrides?.[agent.id]?.extraArgs ?? input.extraArgs,
           customAgent: agent.customAgent ?? config.customAgents?.find((c) => c.id === agent.id) ?? input.customAgent,
         });
+        if (session.persona) writePersonaManifest(session);
         if (replacedPersona) {
           for (const child of sessions.values()) {
             if (child.id === session.id) continue;
@@ -6354,6 +6745,7 @@ async function controlOp(conn, msg) {
       }
       const info = sessionInfo(session);
       if (!session.loaded && session.file) {
+        await flushExternalFile(session.file);
         const last = await readSessionFile(session.file, undefined, session.cwd, session.persona === true).catch(() => undefined);
         const answer = truncateUtf8(session.lastAnswer || last?.answer || "", READ_BYTE_BUDGET);
         respond(conn, id, "read", { session: { ...info, lastAnswer: answer.text, summary: last?.summary } });
@@ -6958,22 +7350,230 @@ async function mcpHandle(req, res) {
 
 // ── Registry persistence (boot replay) ───────────────────────────────────────
 
-async function loadRegistry() {
-  const raw = await fsp.readFile(REGISTRY_FILE, "utf8").catch(() => "");
-  for (const line of raw.split("\n")) {
-    if (!line.trim()) continue;
-    let record;
+/** A temp/scratch or vanished folder no live session works in any more. */
+function isStaleSessionDir(session, options = workspacePathOptions()) {
+  if (!session || session.persona) return false;
+  return isEphemeralWorkspacePath(session.cwd, options) || !isExistingDirectory(session.cwd);
+}
+
+function isExistingDirectory(dir) {
+  if (typeof dir !== "string" || !dir) return false;
+  try {
+    return fs.statSync(dir).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/** This process's temp spellings, plus the sandboxed harness-home guard. */
+function workspacePathOptions() {
+  const realTmp = (() => {
     try {
-      record = JSON.parse(line);
+      return fs.realpathSync(os.tmpdir());
     } catch {
+      return undefined;
+    }
+  })();
+  return {
+    tempRoots: [os.tmpdir(), realTmp, process.env.TMPDIR, process.env.TEMP, process.env.TMP],
+    homeDir: process.env.HOME || process.env.USERPROFILE,
+  };
+}
+
+/** Moves a corrupt registry aside before anything rewrites it, owner-only. */
+async function quarantineRegistry(raw) {
+  if (!raw.trim()) return;
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const target = path.join(home, `sessions.jsonl.corrupt.${stamp}`);
+  try {
+    await atomicWriteFile(target, raw);
+    fs.writeSync(2, `pipi-daemon: kept the unreadable registry at ${target}\n`);
+  } catch {}
+}
+
+// ── Super Agent manifest (`persona.json`) ──────────────────────────────────
+//
+// One non-secret JSON beside `PERSONA.md` and `MEMORY.md`: enough identity to
+// rebuild the registry record when `sessions.jsonl` (and its backup) are gone.
+// Never carries a bearer token.
+
+function personaManifestPath(dir) {
+  return path.join(dir, "persona.json");
+}
+
+function readPersonaManifest(dir) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(personaManifestPath(dir), "utf8"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Atomically rewrites a persona's non-secret identity manifest, owner-only. */
+function writePersonaManifest(session) {
+  if (!session?.persona) return;
+  const dir = personaDirFor(session.personaId);
+  const choice = session.initialChoice ?? session.choice;
+  const manifest = {
+    version: 1,
+    personaId: session.personaId || DEFAULT_PERSONA_ID,
+    sessionId: session.id,
+    title: session.title,
+    ...(session.coat ? { coat: session.coat } : {}),
+    ...(session.description ? { description: session.description } : {}),
+    agentId: session.agentId,
+    agentName: session.agentName,
+    driver: session.driver,
+    ...(choice && typeof choice === "object" ? { choice } : {}),
+    ...(session.file ? { file: session.file } : {}),
+    importedFrom: session.importedFrom ?? null,
+    createdAt: session.createdAt,
+  };
+  const target = personaManifestPath(dir);
+  const staging = path.join(dir, `.persona-${process.pid}-${crypto.randomBytes(4).toString("hex")}.tmp`);
+  try {
+    fs.writeFileSync(staging, `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o600 });
+    try {
+      fs.chmodSync(staging, 0o600);
+    } catch {}
+    fs.renameSync(staging, target);
+    try {
+      fs.chmodSync(target, 0o600);
+    } catch {}
+  } catch (error) {
+    try {
+      fs.unlinkSync(staging);
+    } catch {}
+    fs.writeSync(2, `pipi-daemon: could not write ${target}: ${error instanceof Error ? error.message : String(error)}\n`);
+  }
+}
+
+/** Every persona folder on disk that still says who it is. */
+function personaCandidatesOnDisk() {
+  const candidates = [];
+  const hasIdentity = (dir) => fs.existsSync(path.join(dir, "PERSONA.md")) || fs.existsSync(personaManifestPath(dir));
+  if (hasIdentity(PERSONA_DIR)) candidates.push({ personaId: DEFAULT_PERSONA_ID, dir: PERSONA_DIR });
+  let entries = [];
+  try {
+    entries = fs.readdirSync(PERSONAS_ROOT, { withFileTypes: true });
+  } catch {
+    entries = [];
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const dir = path.join(PERSONAS_ROOT, entry.name);
+    if (!hasIdentity(dir)) continue;
+    candidates.push({ personaId: normalizePersonaId(entry.name), dir });
+  }
+  return candidates;
+}
+
+/**
+ * Re-registers Super Agents the registry lost (an accidental 0-byte truncation
+ * plus a wiped backup), reading `persona.json` first and falling back cleanly
+ * to `PERSONA.md`, its avatar, and the newest saved transcript. `persona_delete`
+ * removes the folder, so a deleted Super Agent never comes back this way.
+ */
+async function rediscoverPersonasFromDisk() {
+  const known = new Map(
+    [...sessions.values()].filter((session) => session.persona).map((session) => [session.personaId || DEFAULT_PERSONA_ID, session]),
+  );
+  const candidates = personaCandidatesOnDisk();
+  if (!candidates.length) return;
+  let scanIndex;
+  for (const { personaId, dir } of candidates) {
+    const existing = known.get(personaId);
+    if (existing) {
+      // A lazily backfilled manifest makes the next total wipe recoverable too.
+      writePersonaManifest(existing);
       continue;
     }
+    const manifest = readPersonaManifest(dir);
+    const title =
+      cleanPersonaName(manifest?.title) || personaName(readPersonaFile("PERSONA.md", dir), personaId === DEFAULT_PERSONA_ID ? "Pip" : personaId);
+    const description = typeof manifest?.description === "string" && manifest.description.trim() ? manifest.description.trim() : undefined;
+    const avatar = typeof manifest?.avatar === "string" && manifest.avatar ? manifest.avatar : detectPersonaAvatar(dir);
+    let file = typeof manifest?.file === "string" && manifest.file && hasSavedConversation(manifest.file) ? manifest.file : undefined;
+    if (!file) {
+      try {
+        scanIndex ??= await loadIndex();
+        const found = await listSessionsForCwds([dir], scanIndex);
+        const latest = Array.isArray(found) ? found[0] : undefined;
+        file = latest?.path;
+      } catch {
+        file = undefined;
+      }
+    }
+    const session = createSession({
+      title,
+      titleLocked: true,
+      persona: true,
+      personaId,
+      ...(avatar ? { avatar } : {}),
+      ...(typeof manifest?.coat === "string" && PERSONA_COATS.includes(manifest.coat) ? { coat: manifest.coat } : {}),
+      description,
+      agentId: typeof manifest?.agentId === "string" && manifest.agentId ? manifest.agentId : "pi",
+      agentName: typeof manifest?.agentName === "string" && manifest.agentName ? manifest.agentName : "Pi",
+      driver: typeof manifest?.driver === "string" && manifest.driver ? manifest.driver : "pi",
+      cwd: dir,
+      file,
+      initiator: "user",
+      upstreamInitiator: "user",
+      initialChoice: manifest?.choice && typeof manifest.choice === "object" ? manifest.choice : undefined,
+      importedFrom: manifest?.importedFrom && typeof manifest.importedFrom === "object" ? manifest.importedFrom : undefined,
+    });
+    writePersonaManifest(session);
+    fs.writeSync(2, `pipi-daemon: recovered Super Agent "${session.title}" (${personaId}) from ${dir}\n`);
+  }
+  if (scanIndex) await saveIndex(scanIndex).catch(() => {});
+}
+
+/**
+ * Replays `<home>/sessions.jsonl`, falling back to the last-known-good copy
+ * when the primary is empty or corrupt. A 0-byte truncation must never look
+ * like "no sessions": it is the one failure that used to take every Super
+ * Agent with it.
+ */
+async function loadRegistry() {
+  const raw = await fsp.readFile(REGISTRY_FILE, "utf8").catch(() => "");
+  const primary = parseRegistryLines(raw);
+  // A sentinel-only registry is an intentional “no sessions”, not corruption.
+  const emptySnapshot =
+    primary.sessionCount === 0 &&
+    primary.invalidLines === 0 &&
+    primary.records.some((record) => record?.type === "registry_meta" && record.empty === true);
+  // A torn trailing line must not throw away every valid session before it:
+  // only a registry with no valid sessions at all may fall back to `.bak`.
+  const primaryHealthy = emptySnapshot || primary.sessionCount > 0;
+  let source = raw;
+  if (!primaryHealthy) {
+    const backupRaw = await fsp.readFile(REGISTRY_BACKUP_FILE, "utf8").catch(() => "");
+    const backup = parseRegistryLines(backupRaw);
+    if (backup.sessionCount > 0) {
+      if (raw.trim()) await quarantineRegistry(raw);
+      fs.writeSync(2, `pipi-daemon: registry unreadable; replaying ${REGISTRY_BACKUP_FILE}\n`);
+      source = backupRaw;
+    }
+  }
+  const replayed = parseRegistryLines(source);
+  for (const record of replayed.records) {
     if (record.type === "session" && record.info?.id) {
       const info = record.info;
       if (!sessions.has(info.id)) {
         const session = {
           ...info,
           file: info.file || undefined,
+          // Legacy/partial records may lack a clock (a daemon build that dropped
+          // it on shutdown): never let an undefined/NaN reach a sort or the
+          // idle-unload comparison.
+          lastActive:
+            typeof info.lastActive === "number" && Number.isFinite(info.lastActive)
+              ? info.lastActive
+              : typeof info.createdAt === "number" && Number.isFinite(info.createdAt)
+                ? info.createdAt
+                : now(),
+          createdAt: typeof info.createdAt === "number" && Number.isFinite(info.createdAt) ? info.createdAt : now(),
           launch: record.launch ?? { binaryPath: info.binaryPath, extraArgs: info.extraArgs, customAgent: info.customAgent },
           attached: new Set(),
           proc: undefined,
@@ -7008,6 +7608,7 @@ async function loadRegistry() {
           session.personaId = normalizePersonaId(session.personaId);
           session.cwd = session.cwd || personaDirFor(session.personaId);
           session.avatar ||= detectPersonaAvatar(session.cwd);
+          if (!session.importedFrom || typeof session.importedFrom !== "object") session.importedFrom = undefined;
         }
         sessions.set(info.id, session);
         if (session.file) sessionsByFile.set(session.file, session.id);
@@ -7056,6 +7657,14 @@ async function loadRegistry() {
   // Registries written before numeric badges carry only `unread`; one unread
   // legacy notice hydrates as count 1, while explicit numeric state wins.
   for (const session of sessions.values()) syncUnreadState(session);
+  // A `session_update` could still carry a null/string clock from an old build.
+  const registryNow = now();
+  for (const session of sessions.values()) {
+    if (typeof session.lastActive !== "number" || !Number.isFinite(session.lastActive)) {
+      session.lastActive =
+        typeof session.createdAt === "number" && Number.isFinite(session.createdAt) ? session.createdAt : registryNow;
+    }
+  }
   seq = Math.max(seq, sessions.size);
   // Everything the registry says was running (or interrupted during daemon shutdown) has no process now;
   // an agent-started session's initiator hears about the interruption once the daemon is ready.
@@ -7100,7 +7709,34 @@ async function loadRegistry() {
       sessions.delete(session.id);
     }
   }
-  // Drain every append before rewriting the compacted registry snapshot.
+  // A Super Agent's folder is its identity: a replayed record whose folder was
+  // deleted (`persona_delete`, or a backup replayed after a truncation) must
+  // not bring a deleted Super Agent back.
+  for (const session of [...sessions.values()]) {
+    if (!session.persona) continue;
+    const personaId = session.personaId || DEFAULT_PERSONA_ID;
+    // The default home is created on demand; a custom folder is the identity.
+    if (personaId === DEFAULT_PERSONA_ID) continue;
+    if (fs.existsSync(personaDirFor(personaId))) continue;
+    if (session.file && sessionsByFile.get(session.file) === session.id) sessionsByFile.delete(session.file);
+    sessions.delete(session.id);
+  }
+  // A settled run in a temp folder that no longer exists is a skeleton: its
+  // transcript (and its usage stats) stay on disk, its registry row does not.
+  const sweepOptions = workspacePathOptions();
+  for (const session of [...sessions.values()]) {
+    if (session.persona) continue;
+    if (session.status !== "idle" || session.unread || session.deliverQueue.length) continue;
+    if (descendantsOf(session).length !== 0) continue;
+    if (!isEphemeralWorkspacePath(session.cwd, sweepOptions) || isExistingDirectory(session.cwd)) continue;
+    if (session.file && sessionsByFile.get(session.file) === session.id) sessionsByFile.delete(session.file);
+    sessions.delete(session.id);
+  }
+  // A registry cannot hold a Super Agent it never heard of: `persona.json` and
+  // `PERSONA.md` on disk are the identity, so a total wipe still comes back.
+  await rediscoverPersonasFromDisk();
+  // Drain every append before rewriting the compacted registry snapshot. A
+  // truly fresh install has nothing to rotate, so no `.bak` is invented here.
   await flushPersistQueue();
   await writeRegistrySnapshot(registrySnapshotLines()).catch(() => {});
   registryAppendedLines = 0;
@@ -7224,7 +7860,7 @@ async function main() {
         const interruptedInitiator =
           running && !intentionallyStopped && isSessionInitiator(session.initiator, session.id) ? session.initiator : undefined;
         const info = {
-          ...persistedSessionInfo(session),
+          ...persistedSessionInfo(session, sessionInfo(session), { snapshot: true }),
           token: session.token,
           ...(running ? { status: intentionallyStopped ? "idle" : "interrupted" } : {}),
           ...(interruptedInitiator ? { interruptedInitiator } : {}),
@@ -7247,10 +7883,13 @@ async function main() {
       }
       pool.clear();
       try {
-        const tmpRegistry = `${REGISTRY_FILE}.tmp.${process.pid}`;
-        fs.writeFileSync(tmpRegistry, snapshotLines.length ? `${snapshotLines.join("\n")}\n` : "", { mode: 0o600 });
-        fs.chmodSync(tmpRegistry, 0o600);
-        fs.renameSync(tmpRegistry, REGISTRY_FILE);
+        const existing = readFileSyncQuiet(REGISTRY_FILE);
+        const backupProtected =
+          snapshotLines.length === 0 && parseRegistryLines(readFileSyncQuiet(REGISTRY_BACKUP_FILE)).sessionCount > 0;
+        if (existing.trim() && parseRegistryLines(existing).sessionCount > 0 && !backupProtected) {
+          atomicWriteFileSync(REGISTRY_BACKUP_FILE, existing);
+        }
+        atomicWriteFileSync(REGISTRY_FILE, snapshotLines.length ? `${snapshotLines.join("\n")}\n` : `${REGISTRY_EMPTY_MARKER}\n`);
       } catch {}
       await reapShutdownProcesses(shutdownProcs);
       shutdownExternalBridgeHost();

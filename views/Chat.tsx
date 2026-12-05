@@ -32,6 +32,7 @@ import {
   currentDaemonSession,
   daemonSessionOfId,
   descendantSessionsOf,
+  hasPendingPersonaBurst,
   headingDaemonSession,
   hasModel,
   isChatFolder,
@@ -72,10 +73,12 @@ import {
   waitingCount,
   wallpaper,
   workspacePath,
+  currentView,
 } from "../store/app";
 import { backend } from "../store/backend";
 import { readingSize, recentWorkspaces } from "../store/prefs";
-import { focusedPane } from "../store/split";
+import { isEphemeralWorkspacePath } from "../lib/workspace-path";
+import { focusedPane, isSplitOpen } from "../store/split";
 import { openNewChatTab } from "../store/tabs";
 import { AgentLogo } from "../ui/AgentLogo";
 import { Button } from "../ui/Button";
@@ -310,18 +313,20 @@ function Stage(props: { title: string | (() => string); detail?: string | (() =>
   const mood = () => (props.mood ? props.mood() : pipMood());
   const instant = () => (typeof props.instant === "function" ? props.instant() : props.instant);
   const stagger = (step: number) => (instant() ? undefined : enterStagger(step));
+  // One Pip in the window listens along at most: with a split open, the focused pane's; under Settings, About's.
+  const listening = () => currentView().name !== "settings" && (!isSplitOpen() || focusedPane() === "primary");
   const pip = (
     <If
       when={isPersonaSession()}
       else={
         <View style={stagger(0)}>
-          <Pip size={props.size ?? 96} mood={mood()} />
+          <Pip size={props.size ?? 96} mood={mood()} listening={listening()} />
         </View>
       }
     >
       <View style={stagger(0)}>
         <View testID="persona-welcome-avatar" class="size-20 items-center justify-center overflow-hidden rounded-full border-[0.5px] border-hairline bg-card shadow-raised">
-          <PersonaAvatar avatar={personaAvatar} coat={activePersonaCoat} size={56} mood={mood()} />
+          <PersonaAvatar avatar={personaAvatar} coat={activePersonaCoat} size={56} mood={mood()} still={false} listening={listening()} />
         </View>
       </View>
     </If>
@@ -372,10 +377,14 @@ function WelcomeProject(props: { onActiveChange?: (active: boolean) => void }) {
   const closing = signal(false);
   const home = backend().home();
   const current = () => workspacePath();
+  // Only the folders the person listed. Viewing a session elsewhere (a child
+  // run's scratch folder, an unlisted repo) never adds it here; an empty list
+  // on first run falls back to the folder already on screen.
   const buildProjects = () => {
+    const list = recentWorkspaces();
+    if (list.length) return list;
     const active = current();
-    const rest = recentWorkspaces().filter((path) => path !== active);
-    return active && !isChatFolder(active) ? [active, ...rest] : rest;
+    return active && !isChatFolder(active) && !isEphemeralWorkspacePath(active) ? [active] : [];
   };
   const shownCurrent = signal(untracked(current));
   const shownProjects = signal<string[]>(untracked(buildProjects));
@@ -945,21 +954,38 @@ function processTurnTracker(): (rows: readonly ChatRow[], processOf: ReadonlyMap
  * prefix rows are neither walked nor re-expanded on every streaming delta. The
  * flat array the list consumes structurally shares that stable prefix.
  */
-function chatRowsExpansion(): (rows: readonly DisplayRow[], lastRowId: string | undefined, persona: boolean, leading?: ChatRow) => ChatRow[] {
+export function chatRowsExpansion(): (rows: readonly DisplayRow[], lastRowId: string | undefined, persona: boolean, leading?: ChatRow) => ChatRow[] {
   const materialize = structuralRowMaterializer<ChatRow>();
   let lastInput: readonly DisplayRow[] | undefined;
   let lastOutput: ChatRow[] = [];
   let cumulative: number[] = [];
   let lastKey = "";
+  /** Where the previous frame's `lastRowId` sat: a new tail row moves the held-actions seat. */
+  let prevLastIdx = -1;
+  /** The previous frame's `lastRowId` itself: `reuseArrays` rewrites `lastInput` in place, so its slots no longer say what last frame held. */
+  let prevLastId: string | undefined;
   return (rows, lastRowId, persona, leading) => {
     const shift = leading ? 1 : 0;
-    const key = `${persona ? 1 : 0}:${lastRowId ?? ""}:${leading?.id ?? ""}:${reduceMotion() ? 1 : 0}`;
+    // `lastRowId` stays out of the key: a tail append moves the seat, which the
+    // `prevLastIdx` re-expansion below covers — a key change would re-expand everything.
+    const key = `${persona ? 1 : 0}:${leading?.id ?? ""}:${reduceMotion() ? 1 : 0}`;
+    // A streaming text row's pacer reveals more of it on drain ticks without
+    // the transcript publishing a new array: the same rows then carry no change
+    // hint at all, and only re-entering `proseRows` reads the newly shown text.
+    let streamingAt = -1;
+    for (let at = 0; at < rows.length; at++) {
+      const row = rows[at];
+      if (row.kind === "text" && row.streaming) {
+        streamingAt = at;
+        break;
+      }
+    }
     // Same array is not the same frame: a zero-copy producer rewrites its
     // published array in place, so only a cleared change hint proves the rows
     // still read as they did. Without it a streamed reply's growth stayed out
     // of the list until the run settled and the array was finally handed back
     // as a new one (a reply frozen mid-word, its follow-up turn starting early).
-    if (rows === lastInput && key === lastKey && displayRowsChangeIndex(rows) === undefined) return lastOutput;
+    if (rows === lastInput && key === lastKey && streamingAt < 0 && displayRowsChangeIndex(rows) === undefined && rows.at(-1)?.id === prevLastId) return lastOutput;
     let prefix = 0;
     const shared = Math.min(rows.length, lastInput?.length ?? 0);
     if (key !== lastKey) {
@@ -968,6 +994,11 @@ function chatRowsExpansion(): (rows: readonly DisplayRow[], lastRowId: string | 
       const hinted = displayRowsChangeIndex(rows);
       if (hinted !== undefined && hinted <= shared) prefix = hinted;
       else while (prefix < shared && rows[prefix] === lastInput![prefix]) prefix++;
+      // The seat moved to a new tail row: the row it left loses its held
+      // actions, so re-expand from where it sat (never before the hint). The
+      // clamp never skips the tail row itself, and a seat beyond a shrunken
+      // tail cannot strand the prefix out of bounds.
+      if (prevLastIdx >= 0 && lastRowId !== prevLastId) prefix = Math.min(prefix, prevLastIdx, Math.max(0, rows.length - 1));
       // Media immediately following a final answer belongs to that answer's
       // action block. If the boundary cuts inside such a run, back up to its
       // text row so the tail rewrite reproduces the same ownership.
@@ -979,6 +1010,9 @@ function chatRowsExpansion(): (rows: readonly DisplayRow[], lastRowId: string | 
         prefix = owner;
       }
     }
+    // An actively streaming row must re-enter `proseRows` on every pacer drain
+    // tick even when nothing else about the frame moved.
+    if (streamingAt >= 0) prefix = Math.min(prefix, streamingAt);
     const storedPrefixOut = prefix > 0 && cumulative.length >= prefix ? cumulative[prefix - 1] : 0;
     const prefixOut = storedPrefixOut + shift;
     const parts: (readonly ChatRow[])[] = [];
@@ -986,8 +1020,10 @@ function chatRowsExpansion(): (rows: readonly DisplayRow[], lastRowId: string | 
     nextCumulative.length = prefix;
     let count = prefixOut;
     let consumedMediaThrough = -1;
+    let seatIdx = -1;
     for (let idx = prefix; idx < rows.length; idx++) {
       const row = rows[idx];
+      if (row.id === lastRowId) seatIdx = idx;
       let part: readonly ChatRow[];
       if (row.kind !== "text") {
         part = idx <= consumedMediaThrough ? [] : [row];
@@ -1022,6 +1058,8 @@ function chatRowsExpansion(): (rows: readonly DisplayRow[], lastRowId: string | 
     lastOutput = out;
     cumulative = nextCumulative;
     lastKey = key;
+    prevLastIdx = seatIdx >= 0 ? seatIdx : lastRowId === undefined ? -1 : prevLastIdx;
+    prevLastId = lastRowId;
     return out;
   };
 }
@@ -1069,13 +1107,15 @@ export function Chat() {
   // Keep the small-step position maintainer out of the whole animated end
   // glide, not just its first commit frame; each fresh insertion re-arms the
   // quiet window, while a gesture of the reader's immediately hands control back.
+  // The window outlasts the native animated end scroll's deceleration (~320–400ms):
+  // reopening the maintainer before it rests lets it add a correcting scroll.
   const suppressFollowForGlide = () => {
     followSuppressed.set(true);
     clearTimeout(followRestoreTimer);
     followRestoreTimer = setTimeout(() => {
       followRestoreTimer = undefined;
       followSuppressed.set(false);
-    }, 300);
+    }, 420);
   };
   cleanup(() => clearTimeout(followRestoreTimer));
   const distanceFromEnd = signal(0);
@@ -1892,9 +1932,11 @@ export function Chat() {
         lagRows = rows;
         return;
       }
-      const change = pipFollowChange(lagRows, rows);
+      const change = pipFollowChange(lagRows, rows, chatRowsChangeIndex(rows));
       lagRows = rows;
-      if (change.firstIndex < 0) return;
+      // A dispatch flipping the landed bubble's receipt ("Delivered" → "Read") or
+      // delivery state moves nothing: a second end glide would only tug it again.
+      if (change.firstIndex < 0 || change.receiptOnly) return;
 
       // The reader's own drag always wins. The row snapshot above still moves
       // on, and the throw target below is still corrected; only the competing
@@ -2329,6 +2371,7 @@ export function Chat() {
         return surfaceIsLiveTarget() && isChatActive();
       },
       leaving: () => visible() && isLeavingSession(),
+      burstPending: () => surfaceIsLiveTarget() && hasPendingPersonaBurst(),
       hasRows: () => {
         const surface = surfaceMap.get(key);
         return key === untracked(conversationKey) ? untracked(transcriptRows).length > 0 : (surface?.frozenRows.length ?? 0) > 0;

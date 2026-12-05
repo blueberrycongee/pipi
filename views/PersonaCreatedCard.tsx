@@ -34,7 +34,7 @@ export function PersonaCreatedCard(props: { card: CreatedPersonaCard }) {
     if (!missing()) openDaemonSessionTab(card().sessionId);
   };
   return (
-    <View testID={`persona-created-${card().personaId}`} class="w-full max-w-120 rounded-2xl corner-squircle border-[0.5px] border-hairline bg-card shadow-card">
+    <View testID={`persona-created-${card().personaId}`} class="w-full max-w-120 rounded-2xl corner-squircle border-[0.5px] border-hairline bg-card shadow-raised">
       <View class="flex-row items-center gap-3 px-3.5 py-3">
         <View
           ref={(node: ViewRef | undefined) => avatarNode.set(node)}

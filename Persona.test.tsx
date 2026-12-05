@@ -313,10 +313,13 @@ test("the unified persona panel renames and puts a custom avatar on every person
   await app.press("id:persona-coat-shiba");
   expect(app.count("id:persona-avatar-picker")).toBe(1);
   expect(app.count("label:Super Agent avatar")).toBeGreaterThanOrEqual(2);
+  // While the photograph is the face, no mascot reads as the chosen one.
+  expect(app.accessibility("id:persona-coat-shiba")?.selected).toBe(false);
 
-  // Reset returns every surface to the mascot coat.
+  // Reset returns every surface to the mascot coat, and the coat picked meanwhile reads as chosen.
   await app.press("id:persona-avatar-reset");
   await app.waitUntil(() => app.count("label:Super Agent avatar") === 0);
+  await app.waitUntil(() => app.accessibility("id:persona-coat-shiba")?.selected === true);
   await app.keyboard.press("escape");
 });
 
@@ -537,7 +540,8 @@ test("legacy Pip preferences migrate into the default persona scope unchanged", 
 });
 
 test("delete is protected on the default persona and removes a confirmed custom persona", async () => {
-  const app = await launch();
+  const ENGINES = ["pi", "claude", "codex", "devin", "copilot", "antigravity"];
+  const app = await launch({ "harness.agents": JSON.stringify(ENGINES) });
   await app.waitFor("text:What are we building?");
 
   // The built-in Pip is never deletable, while the lightweight file actions remain.
@@ -552,10 +556,33 @@ test("delete is protected on the default persona and removes a confirmed custom 
   const eighthCoat = app.layout("id:persona-coat-shiba")!;
   expect(seventhCoat.y).toBe(firstCoat.y);
   expect(eighthCoat.y).toBeGreaterThan(firstCoat.y);
-  expect(app.count("id:persona-open-persona-md")).toBe(1);
-  expect(app.count("id:persona-open-memory-md")).toBe(1);
-  expect(app.count("id:persona-new-conversation")).toBe(1);
+  // The drawer behind the layer holds PERSONA.md and MEMORY.md, so the layer
+  // carries no footer of file doors — and no Save, no description.
+  expect(app.count("id:persona-panel-footer")).toBe(0);
+  expect(app.count("id:persona-open-persona-md")).toBe(0);
+  expect(app.count("id:persona-open-memory-md")).toBe(0);
+  expect(app.count("id:persona-new-conversation")).toBe(0);
+  expect(app.count("id:persona-name-save")).toBe(0);
+  expect(app.count("id:persona-description")).toBe(0);
   expect(app.count("id:persona-delete-button")).toBe(0);
+  // Every engine stands in the left wing at once, wrapped, the running one picked;
+  // the right wing heads its models with that engine's name instead of a tab strip.
+  expect(app.count("id:persona-run-engine-island")).toBe(0);
+  const wing = app.layout("id:persona-avatar-picker")!;
+  for (const id of ENGINES) {
+    expect(app.count(`id:persona-avatar-picker >> id:persona-run-engine-${id}`)).toBe(1);
+    const chip = app.layout(`id:persona-run-engine-${id}`)!;
+    expect(chip.x).toBeGreaterThanOrEqual(wing.x);
+    expect(chip.x + chip.width).toBeLessThanOrEqual(wing.x + wing.width);
+  }
+  expect(app.accessibility("id:persona-run-engine-pi")?.selected).toBe(true);
+  expect(app.count("id:persona-run-engine-title >> text:Pi")).toBe(1);
+  expect(app.count("id:persona-run-model-list")).toBe(1);
+  // Its own close button puts it away.
+  await app.press("id:persona-panel-close");
+  await app.waitUntil(() => app.count("id:persona-panel") === 0);
+  await openIdentity(app);
+  await app.waitFor("id:persona-panel");
   await app.press("id:persona-settings-modal-scrim", { position: { x: 8, y: 8 } });
   await app.waitUntil(() => app.count("id:persona-panel") === 0);
   await openIdentity(app);

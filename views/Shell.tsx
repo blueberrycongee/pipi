@@ -47,6 +47,7 @@ import {
   SIDEBAR_DEFAULT_WIDTH,
   SIDEBAR_MAX_WIDTH,
   SIDEBAR_MIN_WIDTH,
+  flushPrefsNow,
   sidebarOpen,
   sidebarWidth,
 } from "../store/prefs";
@@ -173,7 +174,7 @@ function ensureMainWindowVisible() {
 }
 
 async function flushDocsSafely() {
-  await flushDocs().catch(() => undefined);
+  await Promise.all([flushDocs().catch(() => undefined), flushPrefsNow().catch(() => undefined)]);
 }
 
 /**
@@ -872,7 +873,10 @@ export function Shell() {
     win.on("closePress", () => void handleWindowClose());
     // Back from another app: a document open here may have been written there, and the notes folder too.
     win.on("focusChange", ({ focused }) => {
-      if (!focused) return;
+      if (!focused) {
+        void flushPrefsNow();
+        return;
+      }
       void syncDocs();
       void refreshNotes();
     });
@@ -880,6 +884,7 @@ export function Shell() {
     const offQuitRequest = Application.on("quitRequest", () => void confirmExit("quit"));
     const offQuit = Application.on("quit", () => {
       flushBufferedPersonaSends();
+      void flushPrefsNow();
       void flushDocsSafely();
     });
     cleanup(() => {

@@ -1059,10 +1059,14 @@ export function DocDeck() {
     const v = currentView();
     if (v.name === "doc" && !openTabs().some((t) => t.kind === "doc" && t.ref === v.docId)) showChat();
   });
-  const panes = computed((): DeckPane<string>[] =>
-    openTabs()
-      .filter((t) => t.kind === "doc")
-      .map((t) => ({ id: t.ref, render: () => <DocEditor path={t.ref} /> })),
+  const panes = computed(
+    (): DeckPane<string>[] =>
+      openTabs()
+        .filter((t) => t.kind === "doc")
+        .map((t) => ({ id: t.ref, render: () => <DocEditor path={t.ref} /> })),
+    {
+      equals: (a, b) => a.length === b.length && a.every((pane, i) => pane.id === b[i].id),
+    },
   );
 
   const start = untracked(() => !!active());
