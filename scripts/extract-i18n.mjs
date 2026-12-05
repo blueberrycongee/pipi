@@ -121,7 +121,7 @@ export function extractMessages(root = process.cwd()) {
   const conflicts = [];
   const stats = { calls: 0, extracted: 0 };
   for (const file of sourceFiles(root)) {
-    const source = fs.readFileSync(file, "utf8");
+    const source = fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n");
     for (const name of ["trFor", "tfFor", "tpFor", "tr", "tf", "tp"]) {
       for (const body of findCalls(source, name)) {
         stats.calls++;

@@ -63,7 +63,7 @@ export function loadProject(root = process.cwd()) {
       if (entry.isDirectory()) walk(abs);
       else {
         const rel = path.relative(root, abs).split(path.sep).join("/");
-        if (/\.(?:ts|tsx|mjs)$/.test(entry.name) || rel === BASELINE_PATH) files.set(rel, fs.readFileSync(abs, "utf8"));
+        if (/\.(?:ts|tsx|mjs)$/.test(entry.name) || rel === BASELINE_PATH) files.set(rel, fs.readFileSync(abs, "utf8").replace(/\r\n/g, "\n"));
       }
     }
   };
