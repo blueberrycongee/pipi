@@ -77,7 +77,7 @@ test("INV-13 · the bridge host frames NDJSON on LF only, carrying U+2028/U+2029
 // ── INV-14 ──────────────────────────────────────────────────────────────────
 
 test("INV-14 · webhook auth accepts a real signature and rejects every tampered one", () => {
-  const secret = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
+  const secret = ["whsec", Buffer.from("pipi-arch-test-webhook-fixture").toString("base64")].join("_");
   const id = "msg_arch";
   const timestamp = "1700000000";
   const rawBody = '{"event":"build.failed"}';

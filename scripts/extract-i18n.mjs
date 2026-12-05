@@ -17,16 +17,17 @@ function sourceFiles(root) {
   const files = [];
   function walk(dir) {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      const rel = path.relative(root, path.join(dir, entry.name));
+      const full = path.join(dir, entry.name);
+      const rel = path.relative(root, full).split(path.sep).join("/");
       if (entry.isDirectory()) {
-        if (!skipDirs.has(entry.name) && !skipDirs.has(rel)) walk(path.join(dir, entry.name));
-      } else if (/\.(ts|tsx)$/.test(entry.name) && !entry.name.includes(".test.")) files.push(path.join(dir, entry.name));
+        if (!skipDirs.has(entry.name) && !skipDirs.has(rel)) walk(full);
+      } else if (/\.(ts|tsx)$/.test(entry.name) && !entry.name.includes(".test.")) files.push({ rel, full });
     }
   }
   walk(root);
-  // Sorted, so "conflicts kept first" always means the same first: the baseline
-  // must not depend on the filesystem's directory order.
-  return files.sort();
+  // Sorted by POSIX relative path, so "conflicts kept first" always means the
+  // same first across macOS, Linux and Windows.
+  return files.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0)).map((entry) => entry.full);
 }
 
 function scanString(s, i, q) {

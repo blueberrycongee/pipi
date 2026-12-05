@@ -61,7 +61,10 @@ export function loadProject(root = process.cwd()) {
       if (SKIP_DIRS.has(entry.name)) continue;
       const abs = path.join(dir, entry.name);
       if (entry.isDirectory()) walk(abs);
-      else if (/\.(?:ts|tsx|mjs)$/.test(entry.name) || path.relative(root, abs) === BASELINE_PATH) files.set(path.relative(root, abs).split(path.sep).join("/"), fs.readFileSync(abs, "utf8"));
+      else {
+        const rel = path.relative(root, abs).split(path.sep).join("/");
+        if (/\.(?:ts|tsx|mjs)$/.test(entry.name) || rel === BASELINE_PATH) files.set(rel, fs.readFileSync(abs, "utf8"));
+      }
     }
   };
   walk(root);
