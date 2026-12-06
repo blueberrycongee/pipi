@@ -4,6 +4,7 @@ import * as fs from "fs/promises";
 import { defaultAgentStatuses, runtimeModeRank } from "../agents/catalog";
 import { buildPortableHandoff, prependHandoffToPrompt } from "../agents/handoff";
 import type {
+  AcpRegistryResult,
   AgentHarnessStatus,
   AgentOverride,
   CustomAgentConfig,
@@ -4851,6 +4852,21 @@ export async function launchCompareSessions(options: {
 }
 
 // ── Custom ACP Agents & Overrides Management ────────────────────────────────
+
+/**
+ * The official ACP registry, read lazily the first time the person opens its
+ * browser in Settings. The daemon (or its one-shot helper) does the fetch: the
+ * UI renderer has no network by design. `refresh` skips the daemon's TTL.
+ */
+export async function fetchAcpRegistry(options: { refresh?: boolean } = {}): Promise<AcpRegistryResult> {
+  const read = backend().acpRegistry;
+  if (!read) return { ok: false, error: tr("The ACP registry is unavailable.", "ACP 注册表不可用。") };
+  try {
+    return await read(options);
+  } catch (error) {
+    return { ok: false, error: message(error) };
+  }
+}
 
 export async function saveCustomAgent(config: CustomAgentConfig) {
   addCustomAgentPref(config);

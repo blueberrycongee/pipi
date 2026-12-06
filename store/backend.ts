@@ -13,6 +13,7 @@ import {
 } from "nsh/updater";
 import { defaultAgentStatuses } from "../agents/catalog";
 import type {
+  AcpRegistryResult,
   AgentHarnessStatus,
   AgentOverride,
   CustomAgentConfig,
@@ -85,6 +86,8 @@ export interface Backend {
   probeEditors?(): Promise<EditorInfo[]>;
   /** The bots this machine's own tools already keep (OpenClaw, Hermes, Claude Code, OpenCode, Cursor, Codex): read-only notes, no secrets. */
   discoverBots?(options?: { refresh?: boolean }): Promise<DiscoveredBot[]>;
+  /** The official Agent Client Protocol registry, fetched and normalized by the daemon (never by the UI). */
+  acpRegistry?(options?: { refresh?: boolean }): Promise<AcpRegistryResult>;
   /** Opens a local file in one of the editors `probeEditors` found. */
   openInEditor?(editor: EditorInfo, path: string): Promise<void>;
   /** Asks the app's update source (`nsh.json` → `updater`) for a newer version; `null` when up to date or updates don't apply here. */
@@ -481,6 +484,22 @@ const system: Backend = {
       return Array.isArray(parsed) ? (parsed as DiscoveredBot[]) : [];
     } catch {
       return [];
+    }
+  },
+  async acpRegistry(options) {
+    if (activeDaemonClient) {
+      try {
+        return await activeDaemonClient.acpRegistry(options?.refresh === true);
+      } catch {}
+    }
+    try {
+      const home = await daemonHome(system.dataDir());
+      const out = await runHelper("acp-registry.mjs", [JSON.stringify({ refresh: options?.refresh === true, cacheFile: `${home}/acp-registry-cache.json` })]);
+      const parsed: unknown = JSON.parse(out || "");
+      if (parsed && typeof parsed === "object" && "ok" in parsed) return parsed as AcpRegistryResult;
+      return { ok: false, error: tr("The ACP registry returned an unexpected answer.", "ACP 注册表返回了无法识别的内容。") };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
   },
   checkAppUpdate: () => checkForUpdate(),

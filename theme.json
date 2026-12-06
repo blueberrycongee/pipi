@@ -62,6 +62,12 @@
       "sms-incoming": "oklch(0.938 0.004 262)",
       "sms-incoming-code": "oklch(0.99 0.002 262 / 78%)",
       "agent-qwen": "#6950EF",
+      "agent-muse": "#0064E0",
+      "agent-omp": "#D96B27",
+      "agent-vibe-a": "#F59E0B",
+      "agent-vibe-b": "#EA4C0A",
+      "agent-junie": "#1FA847",
+      "agent-openhands": "#D98A00",
       "pip-line": "#16161D"
     },
     "dark": {
@@ -105,6 +111,12 @@
       "sms-incoming": "oklch(0.278 0.008 262)",
       "sms-incoming-code": "oklch(0.184 0.007 262 / 78%)",
       "agent-qwen": "#8B7BFF",
+      "agent-muse": "#3B9BFF",
+      "agent-omp": "#F28C4B",
+      "agent-vibe-a": "#FFB800",
+      "agent-vibe-b": "#FA520F",
+      "agent-junie": "#47E054",
+      "agent-openhands": "#F5C542",
       "pip-line": "#F1F2F6"
     }
   }

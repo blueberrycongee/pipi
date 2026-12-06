@@ -52,7 +52,7 @@
 import * as fs from "fs/promises";
 import { mount, Storage } from "nsh";
 import wallpaperPicture from "./assets/brand/dmg-background@2x.png";
-import { fakeAudioHarness, fakeBackend, fakeDaemonHarness, sampleHistory } from "./dev/fake-pi";
+import { fakeAcpRegistryHarness, fakeAudioHarness, fakeBackend, fakeDaemonHarness, sampleHistory } from "./dev/fake-pi";
 import { setListeningTimingForTest } from "./store/music";
 import { setPrefsPersistDebounceForTest } from "./store/prefs";
 import { bootEvents, boot, newSession, openSession, send, setBootProbeEnabled, setDraft, showSettings, type SettingsSection } from "./store/app";
@@ -195,6 +195,9 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
   const music = await Storage.getItem("harness.musicPlaying");
   if ((await Storage.getItem("harness.musicInstant")) === "1") setListeningTimingForTest({ enterMs: 0, exitMs: 0, activeMs: 50, steadyMs: 50 });
   if (music !== null) setInterval(() => void Storage.setItem("harness.musicProbes", String(fakeAudioHarness.probes)), 20);
+  if ((await Storage.getItem("harness.acpRegistryCalls")) === "1") {
+    setInterval(() => void Storage.setItem("harness.acpRegistryCallsCount", String(fakeAcpRegistryHarness.calls)), 20);
+  }
   const scriptedBackend = fakeBackend({
       noModels: scenario === "connect",
       failStart: scenario === "failed",
@@ -211,6 +214,7 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
       pickedFile: (await Storage.getItem("harness.pickedFile")) ?? undefined,
       editors: JSON.parse((await Storage.getItem("harness.editors")) ?? "null") ?? undefined,
       discoveredBots: JSON.parse((await Storage.getItem("harness.discoveredBots")) ?? "null") ?? undefined,
+      acpRegistry: JSON.parse((await Storage.getItem("harness.acpRegistry")) ?? "null") ?? undefined,
       botScanDelay: Number((await Storage.getItem("harness.botScanDelay")) ?? 0) || undefined,
       botImportFailIds: JSON.parse((await Storage.getItem("harness.botImportFailIds")) ?? "null") ?? undefined,
       onOpened: (opens) => void Storage.setItem("harness.opened", JSON.stringify(opens)),

@@ -3,6 +3,7 @@ import os from "os";
 import { expect, test } from "nsh/test";
 import { BUILTIN_AGENTS } from "../agents/catalog";
 import manifest from "../nsh.json";
+import { AGENT_LOGO_IDS } from "../ui/AgentLogo";
 import { PROVIDERS } from "./providers";
 import {
   COPY_RUNTIME_SCRIPT,
@@ -36,6 +37,18 @@ test("every command started by name is one nsh.json grants", () => {
   for (const helper of ["where", "osascript", "powershell", "pwsh", "zenity", "kdialog", "chmod", "git", "npx", "uvx", "uv", "bun"]) {
     expect(granted).toContain(helper);
   }
+  // Every built-in agent's primary binary and fallback binaries must be granted.
+  expect(BUILTIN_AGENTS).toHaveLength(29);
+  for (const agent of BUILTIN_AGENTS) {
+    expect(granted).toContain(agent.binary);
+    for (const alt of agent.fallbackBinaries ?? []) expect(granted).toContain(alt);
+  }
+});
+
+test("every built-in coding agent ships a dedicated brand mark", () => {
+  for (const agent of BUILTIN_AGENTS) {
+    expect(AGENT_LOGO_IDS).toContain(agent.id);
+  }
 });
 
 test("a variable an agent or provider reads is one nsh.json passes on", () => {
@@ -46,8 +59,21 @@ test("a variable an agent or provider reads is one nsh.json passes on", () => {
   for (const provider of PROVIDERS) {
     expect(env).toContain(provider.env);
   }
-  expect(env).toContain("KIMI_CODE_HOME");
-  expect(env).toContain("KIMI_SHELL_PATH");
+  for (const extra of [
+    "KIMI_CODE_HOME",
+    "KIMI_SHELL_PATH",
+    "CLINE_DIR",
+    "CLINE_DATA_DIR",
+    "MUSE_EXPERIMENTAL_ACP",
+    "PI_CONFIG_DIR",
+    "VIBE_HOME",
+    "AUGMENT_API_TOKEN",
+    "AUGMENT_DISABLE_AUTO_UPDATE",
+    "JUNIE_HOME",
+    "KILOCODE_API_KEY",
+  ]) {
+    expect(env).toContain(extra);
+  }
 });
 
 test("a folder outside the home directory is said as the folder", () => {

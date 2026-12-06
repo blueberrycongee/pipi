@@ -59,6 +59,75 @@ export function tailMessagesAtTurnBoundary(messages, tailMessages) {
   return { messages: messages.slice(start), truncatedHead: true };
 }
 
+export const BUILTIN_ACP_PRESETS = {
+  devin: { binary: "devin", args: ["acp"], envVar: "DEVIN_API_KEY" },
+  gemini: { binary: "gemini", args: ["--experimental-acp"], envVar: "GEMINI_API_KEY" },
+  copilot: { binary: "copilot", args: ["--acp"], envVar: "COPILOT_GITHUB_TOKEN" },
+  grok: { binary: "grok", args: ["--no-auto-update", "agent", "--no-leader", "stdio"], envVar: "XAI_API_KEY" },
+  goose: { binary: "goose", args: ["acp"] },
+  kimi: { binary: "kimi", args: ["acp"], envVar: "MOONSHOT_API_KEY" },
+  qwen: { binary: "qwen", args: ["--acp"], envVar: "DASHSCOPE_API_KEY" },
+  minimax: { binary: "mcode", fallbackBinaries: ["minimax-code"], args: ["acp"], envVar: "MINIMAX_API_KEY" },
+  qoder: { binary: "qodercli", fallbackBinaries: ["qoder"], args: ["--acp"], envVar: "QODER_PERSONAL_ACCESS_TOKEN" },
+  dsh: { binary: "dsh", args: ["--profile", "acp"], envVar: "DEEPSEEK_API_KEY" },
+  // Plain `acp`: --process-per-session wedged requests when the front exited and
+  // a session worker inherited its pipes, and pipi already gives each session
+  // its own agy process, so the extra isolation only added failure modes.
+  antigravity: { binary: "agy", fallbackBinaries: ["agy_acp_server"], args: ["acp"] },
+  hermes: { binary: "hermes", args: ["acp"] },
+  kiro: { binary: "kiro-cli", fallbackBinaries: ["kiro"], args: ["acp"] },
+  droid: { binary: "droid", args: ["acp"], envVar: "FACTORY_API_KEY" },
+  amp: { binary: "amp-acp", args: [], envVar: "AMP_API_KEY" },
+  cline: { binary: "cline", args: ["--acp"], envVar: "CLINE_API_KEY" },
+  muse: { binary: "muse", fallbackBinaries: ["muse-acp"], args: ["acp"], envVar: "META_API_KEY", env: { MUSE_EXPERIMENTAL_ACP: "on" } },
+  fx: { binary: "fx", args: ["acp"], envVar: "AI_GATEWAY_API_KEY" },
+  omp: { binary: "omp", args: ["acp"] },
+  vibe: { binary: "vibe-acp", args: [], envVar: "MISTRAL_API_KEY" },
+  auggie: { binary: "auggie", args: ["--acp"], envVar: "AUGMENT_SESSION_AUTH", env: { AUGMENT_DISABLE_AUTO_UPDATE: "1" } },
+  junie: { binary: "junie", args: ["--acp=true"], envVar: "JUNIE_API_KEY" },
+  kilo: { binary: "kilo", fallbackBinaries: ["kilocode"], args: ["acp"], envVar: "KILO_API_KEY" },
+  openhands: { binary: "openhands", args: ["acp"], envVar: "LLM_API_KEY" },
+};
+
+export const BUILTIN_ENV_VARS = {
+  claude: "ANTHROPIC_API_KEY",
+  codex: "OPENAI_API_KEY",
+  cursor: "CURSOR_API_KEY",
+  opencode: "OPENCODE_API_KEY",
+  ...Object.fromEntries(Object.entries(BUILTIN_ACP_PRESETS).filter(([, v]) => v.envVar).map(([k, v]) => [k, v.envVar])),
+};
+
+export const AGENT_NAMES = {
+  claude: "Claude Code",
+  codex: "Codex",
+  opencode: "OpenCode",
+  cursor: "Cursor",
+  devin: "Devin",
+  gemini: "Gemini CLI",
+  copilot: "GitHub Copilot",
+  grok: "Grok",
+  goose: "Goose",
+  kimi: "Kimi Code",
+  qwen: "Qwen Code",
+  minimax: "MiniMax Code",
+  qoder: "Qoder CLI",
+  dsh: "DeepSeek Harness",
+  antigravity: "Antigravity",
+  hermes: "Hermes",
+  kiro: "Kiro",
+  droid: "Factory Droid",
+  amp: "Amp",
+  cline: "Cline",
+  muse: "Muse Code",
+  fx: "fx",
+  omp: "Oh My Pi",
+  vibe: "Mistral Vibe",
+  auggie: "Auggie",
+  junie: "JetBrains Junie",
+  kilo: "Kilo Code",
+  openhands: "OpenHands",
+};
+
 export function createExternalAgentSession(config = {}, { emit: emitHookOption, onExit: onExitHook, onStderr: onStderrHook } = {}) {
   const emitHook = typeof emitHookOption === "function" ? emitHookOption : () => {};
   const reportStderr = (text) => {
@@ -83,35 +152,6 @@ const SHARED_CATALOG_TTL_MS = 10 * 60_000;
 
 const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 const zeroUsage = ZERO_USAGE;
-
-const BUILTIN_ACP_PRESETS = {
-  devin: { binary: "devin", args: ["acp"], envVar: "DEVIN_API_KEY" },
-  gemini: { binary: "gemini", args: ["--experimental-acp"], envVar: "GEMINI_API_KEY" },
-  copilot: { binary: "copilot", args: ["--acp"], envVar: "COPILOT_GITHUB_TOKEN" },
-  grok: { binary: "grok", args: ["--no-auto-update", "agent", "--no-leader", "stdio"], envVar: "XAI_API_KEY" },
-  goose: { binary: "goose", args: ["acp"] },
-  kimi: { binary: "kimi", args: ["acp"], envVar: "MOONSHOT_API_KEY" },
-  qwen: { binary: "qwen", args: ["--acp"], envVar: "DASHSCOPE_API_KEY" },
-  minimax: { binary: "mcode", fallbackBinaries: ["minimax-code"], args: ["acp"], envVar: "MINIMAX_API_KEY" },
-  qoder: { binary: "qodercli", fallbackBinaries: ["qoder"], args: ["--acp"], envVar: "QODER_PERSONAL_ACCESS_TOKEN" },
-  dsh: { binary: "dsh", args: ["--profile", "acp"], envVar: "DEEPSEEK_API_KEY" },
-  // Plain `acp`: --process-per-session wedged requests when the front exited and
-  // a session worker inherited its pipes, and pipi already gives each session
-  // its own agy process, so the extra isolation only added failure modes.
-  antigravity: { binary: "agy", fallbackBinaries: ["agy_acp_server"], args: ["acp"] },
-  hermes: { binary: "hermes", args: ["acp"] },
-  kiro: { binary: "kiro-cli", fallbackBinaries: ["kiro"], args: ["acp"] },
-  droid: { binary: "droid", args: ["acp"], envVar: "FACTORY_API_KEY" },
-  amp: { binary: "amp-acp", args: [], envVar: "AMP_API_KEY" },
-};
-
-const BUILTIN_ENV_VARS = {
-  claude: "ANTHROPIC_API_KEY",
-  codex: "OPENAI_API_KEY",
-  cursor: "CURSOR_API_KEY",
-  opencode: "OPENCODE_API_KEY",
-  ...Object.fromEntries(Object.entries(BUILTIN_ACP_PRESETS).filter(([, v]) => v.envVar).map(([k, v]) => [k, v.envVar])),
-};
 
 // Ambient Google/Gemini credentials would silently leak an account or profile
 // into a session the user configured differently (as T3 Code's adapter does) —
@@ -139,28 +179,6 @@ function agentRuntimeEnv(extra = {}) {
   }
   return env;
 }
-
-const AGENT_NAMES = {
-  claude: "Claude Code",
-  codex: "Codex",
-  opencode: "OpenCode",
-  cursor: "Cursor",
-  devin: "Devin",
-  gemini: "Gemini CLI",
-  copilot: "GitHub Copilot",
-  grok: "Grok",
-  goose: "Goose",
-  kimi: "Kimi Code",
-  qwen: "Qwen Code",
-  minimax: "MiniMax Code",
-  qoder: "Qoder CLI",
-  dsh: "DeepSeek Harness",
-  antigravity: "Antigravity",
-  hermes: "Hermes",
-  kiro: "Kiro",
-  droid: "Factory Droid",
-  amp: "Amp",
-};
 
 /**
  * Drivers whose prompt transport carries image content blocks: ACP sends them
@@ -2458,8 +2476,13 @@ function resolveAcpArgs(bin) {
   }
   const preset = BUILTIN_ACP_PRESETS[agentId];
   if (preset) {
+    const base = path.basename(bin).replace(/\.(exe|cmd|bat|ps1)$/i, "");
     // Antigravity's standalone CLI `agy` takes `acp`, whereas the retired `agy_acp_server` starts directly.
-    if (agentId === "antigravity" && path.basename(bin).replace(/\.(exe|cmd|bat|ps1)$/i, "") === "agy_acp_server") {
+    if (agentId === "antigravity" && base === "agy_acp_server") {
+      return [...extra];
+    }
+    // Standalone `muse-acp` bridges speak ACP directly without the `acp` subcommand.
+    if (agentId === "muse" && base === "muse-acp") {
       return [...extra];
     }
     return [...(preset.args || []), ...extra];
@@ -4314,9 +4337,13 @@ function handleAcpUpdate(u, params = undefined) {
 }
 
 function spawnAcp(bin) {
+  const preset = !config.customAgent ? BUILTIN_ACP_PRESETS[agentId] : undefined;
+  const presetEnv = preset?.env
+    ? Object.fromEntries(Object.entries(preset.env).filter(([k]) => process.env[k] === undefined))
+    : undefined;
   const child = spawnBinary(bin, resolveAcpArgs(bin), {
     cwd,
-    env: agentRuntimeEnv(),
+    env: agentRuntimeEnv(presetEnv),
     stdio: ["pipe", "pipe", "pipe"],
     detached: process.platform !== "win32",
   });

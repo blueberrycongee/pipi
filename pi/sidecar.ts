@@ -13,6 +13,7 @@ import { stdinWriter } from "./stdin";
 // Keep all sidecar Node helpers referenced as URL assets so `nsh package` ships
 // every `sidecar/*.mjs` file inside `Contents/Resources/nsh/assets/sidecar/`.
 import acpFormAsset from "../sidecar/acp-form.mjs?url";
+import acpRegistryAsset from "../sidecar/acp-registry.mjs?url";
 import agentUsageAsset from "../sidecar/agent-usage.mjs?url";
 import cliInstallAsset from "../sidecar/cli-install.mjs?url";
 import daemonClientAsset from "../sidecar/daemon-client.mjs?url";
@@ -49,6 +50,7 @@ import worktreeCoreAsset from "../sidecar/worktree-core.mjs?url";
 /** Every helper a sidecar tree needs, by file name, as the running bundle's `asset:/` URL. */
 export const SIDECAR_ASSETS: Record<string, string> = {
   "acp-form.mjs": acpFormAsset,
+  "acp-registry.mjs": acpRegistryAsset,
   "agent-usage.mjs": agentUsageAsset,
   "cli-install.mjs": cliInstallAsset,
   "daemon-client.mjs": daemonClientAsset,
@@ -494,6 +496,7 @@ export const SIDECAR_FINGERPRINT_FILES = [
   "pipi-orchestrator-extension.mjs",
   "pipi-mcp-stdio.mjs",
   "acp-form.mjs",
+  "acp-registry.mjs",
   "agent-usage.mjs",
   "env-paths.mjs",
   "discover-bots.mjs",

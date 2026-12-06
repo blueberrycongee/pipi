@@ -43,6 +43,37 @@ export interface CustomAgentConfig {
   defaultModel?: string;
 }
 
+/**
+ * One compatible agent from the official Agent Client Protocol registry
+ * (`https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json`),
+ * normalized by the daemon. `npx`/`uvx` entries can be added in one click;
+ * a `binary` entry names only a sanitized command for the user to install.
+ */
+export interface AcpRegistryEntry {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  repository?: string;
+  distributionKind: AcpDistribution;
+  /** `npx`, `uvx`, or the binary's platform-safe executable name. */
+  command: string;
+  /** The package spec for `npx`/`uvx`; empty for a binary entry. */
+  packageName: string;
+  args: string[];
+  /** Default environment the registry advertises (display only; pipi never injects it). */
+  env: Record<string, string>;
+  /** Whether the registry publishes a binary for this machine's platform. */
+  platformSupported: boolean;
+  /** One-line run/install hint, shown under a binary row. */
+  installHint: string;
+}
+
+/** The daemon's registry read: entries, where they came from, or one clean error. */
+export type AcpRegistryResult =
+  | { ok: true; fetchedAt: number; cached: boolean; stale?: boolean; agents: AcpRegistryEntry[] }
+  | { ok: false; error: string };
+
 /** Per-harness binary override, enabled flag, or extra launch flags stored in preferences. */
 export interface AgentOverride {
   enabled?: boolean;

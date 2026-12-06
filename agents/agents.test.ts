@@ -1,5 +1,5 @@
 import { expect, test } from "nsh/test";
-import { builtinAgentSpec, defaultAgentStatuses, installCommandFor, resolveRuntimeMode } from "./catalog";
+import { BUILTIN_AGENTS, builtinAgentSpec, defaultAgentStatuses, installCommandFor, resolveRuntimeMode } from "./catalog";
 import { buildPortableHandoff, prependHandoffToPrompt, utf8ByteLength } from "./handoff";
 import {
   createTranslatorState,
@@ -80,6 +80,36 @@ test("MiniMax Code exposes the mcode ACP preset and resume support", () => {
   expect(minimax?.envVar).toBe("MINIMAX_API_KEY");
   expect(minimax?.defaultModels[0]?.name).toBe("MiniMax Code Default");
   expect(minimax?.docsUrl).toBe("https://code.minimax.io/docs/cli/quick-start");
+});
+
+test("the 9 new native ACP built-in agents expose accurate binaries, ACP flags, and install snippets", () => {
+  expect(BUILTIN_AGENTS).toHaveLength(29);
+  const cases = [
+    ["cline", "Cline", "cline", undefined, ["--acp"], "CLINE_API_KEY", "npm install -g cline", "npm install -g cline"],
+    ["muse", "Muse Code", "muse", ["muse-acp"], ["acp"], "META_API_KEY", "curl -fsSL https://dev.meta.ai/install.sh | bash", "irm https://dev.meta.ai/install.ps1 | iex"],
+    ["fx", "fx", "fx", undefined, ["acp"], "AI_GATEWAY_API_KEY", "curl -fsSL https://fx.sh/setup.sh | bash", "curl -fsSL https://fx.sh/setup.sh | bash"],
+    ["omp", "Oh My Pi", "omp", undefined, ["acp"], undefined, "curl -fsSL https://omp.sh/install | sh", "irm https://omp.sh/install.ps1 | iex"],
+    ["vibe", "Mistral Vibe", "vibe-acp", undefined, [], "MISTRAL_API_KEY", "curl -LsSf https://mistral.ai/vibe/install.sh | bash", "uv tool install mistral-vibe"],
+    ["auggie", "Auggie", "auggie", undefined, ["--acp"], "AUGMENT_SESSION_AUTH", "npm install -g @augmentcode/auggie", "npm install -g @augmentcode/auggie"],
+    ["junie", "JetBrains Junie", "junie", undefined, ["--acp=true"], "JUNIE_API_KEY", "curl -fsSL https://junie.jetbrains.com/install.sh | bash", "irm https://junie.jetbrains.com/install.ps1 | iex"],
+    ["kilo", "Kilo Code", "kilo", ["kilocode"], ["acp"], "KILO_API_KEY", "npm install -g @kilocode/cli", "npm install -g @kilocode/cli"],
+    ["openhands", "OpenHands", "openhands", undefined, ["acp"], "LLM_API_KEY", "uv tool install openhands --python 3.12", "uv tool install openhands --python 3.12"],
+  ] as const;
+
+  for (const [id, name, binary, fallbackBinaries, acpArgs, envVar, posixInstall, winInstall] of cases) {
+    const spec = builtinAgentSpec(id);
+    expect(spec).toBeTruthy();
+    expect(spec?.name).toBe(name);
+    expect(spec?.driver).toBe("acp");
+    expect(spec?.protocol).toBe("acp");
+    expect(spec?.category).toBe("acp");
+    expect(spec?.binary).toBe(binary);
+    expect(spec?.fallbackBinaries).toEqual(fallbackBinaries);
+    expect(spec?.acpArgs).toEqual(acpArgs);
+    expect(spec?.envVar).toBe(envVar);
+    expect(installCommandFor(spec!, "linux")).toBe(posixInstall);
+    expect(installCommandFor(spec!, "windows")).toBe(winInstall);
+  }
 });
 
 test("budgets portable context handoffs by priority and omits private thinking", () => {

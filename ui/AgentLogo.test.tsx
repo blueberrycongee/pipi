@@ -4,7 +4,8 @@
 //   nsh test ui/AgentLogo.test.tsx
 import { signal } from "nsh";
 import { expect, test } from "nsh/test";
-import { _setAgentLogoMountObserver, AgentLogo } from "./AgentLogo";
+import { BUILTIN_AGENTS } from "../agents/catalog";
+import { _setAgentLogoMountObserver, AGENT_LOGO_IDS, AgentLogo } from "./AgentLogo";
 
 test("AgentLogo does not remount PiMark, Canvas, or Icon when upstream wrapper ticks with the same kind", () => {
   const mounts: string[] = [];
@@ -37,5 +38,19 @@ test("AgentLogo does not remount PiMark, Canvas, or Icon when upstream wrapper t
     expect(mounts).toEqual(["pi", "glyph", "fallback"]);
   } finally {
     _setAgentLogoMountObserver(null);
+  }
+});
+
+test("every built-in agent renders its dedicated brand mark rather than the generic fallback", () => {
+  expect(AGENT_LOGO_IDS).toHaveLength(BUILTIN_AGENTS.length);
+  for (const agent of BUILTIN_AGENTS) {
+    const mounts: string[] = [];
+    _setAgentLogoMountObserver((kind) => mounts.push(kind));
+    try {
+      <AgentLogo id={agent.id} status="ready" size={16} />;
+      expect(mounts).toEqual([agent.id === "pi" ? "pi" : "glyph"]);
+    } finally {
+      _setAgentLogoMountObserver(null);
+    }
   }
 });

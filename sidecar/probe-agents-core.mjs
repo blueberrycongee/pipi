@@ -164,6 +164,76 @@ function checkMiniMaxAuth() {
   return "Installed (run `mcode login` to sign in)";
 }
 
+function checkClineAuth() {
+  const key = resolveAgentApiKey("cline", "CLINE_API_KEY");
+  if (key) return key.source === "auth" ? "API key saved" : "CLINE_API_KEY in env";
+  const dir = process.env.CLINE_DIR?.trim() || path.join(os.homedir(), ".cline");
+  const dataDir = process.env.CLINE_DATA_DIR?.trim() || path.join(dir, "data");
+  if (
+    fs.existsSync(path.join(dataDir, "secrets.json")) ||
+    fs.existsSync(path.join(dataDir, "globalState.json")) ||
+    fs.existsSync(path.join(dataDir, "settings"))
+  ) {
+    return "Signed in";
+  }
+  if (fs.existsSync(dir) || fs.existsSync(dataDir)) return "CLI ready";
+  return "Installed (run `cline auth` to sign in)";
+}
+
+function checkMuseAuth() {
+  const key = resolveAgentApiKey("muse", "META_API_KEY");
+  if (key) return key.source === "auth" ? "API key saved" : "META_API_KEY in env";
+  const home = os.homedir();
+  if (fs.existsSync(path.join(home, ".muse")) || fs.existsSync(path.join(home, ".config", "muse"))) return "Signed in";
+  return "CLI ready";
+}
+
+function checkOmpAuth() {
+  const dir = process.env.PI_CONFIG_DIR?.trim() || path.join(os.homedir(), ".omp");
+  const agentDir = path.join(dir, "agent");
+  if (fs.existsSync(path.join(agentDir, "auth.json")) || fs.existsSync(path.join(agentDir, "config.yml"))) return "Signed in";
+  if (fs.existsSync(dir)) return "CLI ready";
+  return "Installed (run `omp` to configure)";
+}
+
+function checkVibeAuth() {
+  const key = resolveAgentApiKey("vibe", "MISTRAL_API_KEY");
+  if (key) return key.source === "auth" ? "API key saved" : "MISTRAL_API_KEY in env";
+  const vibeHome = process.env.VIBE_HOME?.trim() || path.join(os.homedir(), ".vibe");
+  if (fs.existsSync(path.join(vibeHome, ".env")) || fs.existsSync(path.join(vibeHome, "config.toml"))) return "Signed in";
+  if (fs.existsSync(vibeHome)) return "CLI ready";
+  return "ACP ready";
+}
+
+function checkAuggieAuth() {
+  const key = resolveAgentApiKey("auggie", "AUGMENT_SESSION_AUTH") || resolveAgentApiKey("auggie", "AUGMENT_API_TOKEN");
+  if (key) return key.source === "auth" ? "API key saved" : `${key.envVar || "AUGMENT_SESSION_AUTH"} in env`;
+  const dir = path.join(os.homedir(), ".augment");
+  if (fs.existsSync(path.join(dir, "session.json"))) return "Signed in";
+  if (fs.existsSync(dir)) return "CLI ready";
+  return "Installed (run `auggie login` to sign in)";
+}
+
+function checkJunieAuth() {
+  const key = resolveAgentApiKey("junie", "JUNIE_API_KEY");
+  if (key) return key.source === "auth" ? "API key saved" : "JUNIE_API_KEY in env";
+  const dir = process.env.JUNIE_HOME?.trim() || path.join(os.homedir(), ".junie");
+  if (fs.existsSync(path.join(dir, "config.json")) || fs.existsSync(dir)) return "Signed in";
+  return "CLI ready";
+}
+
+function checkKiloAuth() {
+  const key = resolveAgentApiKey("kilo", "KILO_API_KEY") || resolveAgentApiKey("kilo", "KILOCODE_API_KEY");
+  if (key) return key.source === "auth" ? "API key saved" : `${key.envVar || "KILO_API_KEY"} in env`;
+  const home = os.homedir();
+  const dataAuth = path.join(home, ".local", "share", "kilo", "auth.json");
+  const configDir = path.join(home, ".config", "kilo");
+  const legacyDir = path.join(home, ".kilocode");
+  if (fs.existsSync(dataAuth) || fs.existsSync(path.join(configDir, "kilo.jsonc")) || fs.existsSync(legacyDir)) return "Signed in";
+  if (fs.existsSync(configDir)) return "CLI ready";
+  return "CLI ready";
+}
+
 function checkGenericAuth(id, envVar, configDir) {
   return () => {
     const key = envVar ? resolveAgentApiKey(id, envVar) : undefined;
@@ -178,7 +248,7 @@ function platformInstallCommand(spec) {
   return process.platform === "win32" ? spec.installCommandWindows || spec.installCommand : spec.installCommand;
 }
 
-const SPECS = [
+export const SPECS = [
   {
     id: "pi",
     name: "Pi",
@@ -490,6 +560,147 @@ const SPECS = [
     category: "acp",
     authFn: checkGenericAuth("amp", "AMP_API_KEY", path.join(os.homedir(), ".config", "amp")),
   },
+  {
+    id: "cline",
+    name: "Cline",
+    driver: "acp",
+    protocol: "acp",
+    binary: "cline",
+    description: "Cline autonomous coding agent CLI driven natively over ACP (`cline --acp`).",
+    models: defaultModelEntry("cline", "Cline"),
+    supportedRuntimeModes: ["approval-required", "auto-accept-edits", "full-access"],
+    supportsResume: true,
+    envVar: "CLINE_API_KEY",
+    installCommand: "npm install -g cline",
+    docsUrl: "https://cline.bot/cli",
+    category: "acp",
+    authFn: checkClineAuth,
+  },
+  {
+    id: "muse",
+    name: "Muse Code",
+    driver: "acp",
+    protocol: "acp",
+    binary: "muse",
+    fallbackBinaries: ["muse-acp"],
+    description: "Meta's Muse Code terminal coding agent driven over ACP (`muse acp`).",
+    models: defaultModelEntry("muse", "Muse Code"),
+    supportedRuntimeModes: ["approval-required", "auto-accept-edits", "full-access"],
+    envVar: "META_API_KEY",
+    installCommand: "curl -fsSL https://dev.meta.ai/install.sh | bash",
+    installCommandWindows: "irm https://dev.meta.ai/install.ps1 | iex",
+    docsUrl: "https://dev.meta.ai/docs/muse-code",
+    category: "acp",
+    authFn: checkMuseAuth,
+  },
+  {
+    id: "fx",
+    name: "fx",
+    driver: "acp",
+    protocol: "acp",
+    binary: "fx",
+    description: "Vercel Labs' minimal native coding agent CLI driven over ACP (`fx acp`).",
+    models: defaultModelEntry("fx", "fx"),
+    supportedRuntimeModes: ["approval-required", "auto-accept-edits", "full-access"],
+    envVar: "AI_GATEWAY_API_KEY",
+    installCommand: "curl -fsSL https://fx.sh/setup.sh | bash",
+    docsUrl: "https://github.com/vercel-labs/fx",
+    category: "acp",
+    authFn: checkGenericAuth("fx", "AI_GATEWAY_API_KEY", path.join(os.homedir(), ".fx")),
+  },
+  {
+    id: "omp",
+    name: "Oh My Pi",
+    driver: "acp",
+    protocol: "acp",
+    binary: "omp",
+    description: "Oh My Pi terminal coding agent driven natively over ACP (`omp acp`).",
+    models: defaultModelEntry("omp", "Oh My Pi"),
+    supportedRuntimeModes: ["approval-required", "auto-accept-edits", "full-access"],
+    installCommand: "curl -fsSL https://omp.sh/install | sh",
+    installCommandWindows: "irm https://omp.sh/install.ps1 | iex",
+    docsUrl: "https://github.com/can1357/oh-my-pi",
+    category: "acp",
+    authFn: checkOmpAuth,
+  },
+  {
+    id: "vibe",
+    name: "Mistral Vibe",
+    driver: "acp",
+    protocol: "acp",
+    binary: "vibe-acp",
+    description: "Mistral's open-source Vibe coding assistant over its native ACP server (`vibe-acp`).",
+    models: defaultModelEntry("vibe", "Mistral Vibe"),
+    supportedRuntimeModes: ["approval-required", "auto-accept-edits", "full-access"],
+    envVar: "MISTRAL_API_KEY",
+    installCommand: "curl -LsSf https://mistral.ai/vibe/install.sh | bash",
+    installCommandWindows: "uv tool install mistral-vibe",
+    docsUrl: "https://github.com/mistralai/mistral-vibe",
+    category: "acp",
+    authFn: checkVibeAuth,
+  },
+  {
+    id: "auggie",
+    name: "Auggie",
+    driver: "acp",
+    protocol: "acp",
+    binary: "auggie",
+    description: "Augment Code's Auggie CLI coding agent driven natively over ACP (`auggie --acp`).",
+    models: defaultModelEntry("auggie", "Auggie"),
+    supportedRuntimeModes: ["approval-required", "auto-accept-edits", "full-access"],
+    envVar: "AUGMENT_SESSION_AUTH",
+    installCommand: "npm install -g @augmentcode/auggie",
+    docsUrl: "https://docs.augmentcode.com/cli/overview",
+    category: "acp",
+    authFn: checkAuggieAuth,
+  },
+  {
+    id: "junie",
+    name: "JetBrains Junie",
+    driver: "acp",
+    protocol: "acp",
+    binary: "junie",
+    description: "JetBrains Junie AI coding agent CLI driven natively over ACP (`junie --acp=true`).",
+    models: defaultModelEntry("junie", "JetBrains Junie"),
+    supportedRuntimeModes: ["approval-required", "auto-accept-edits", "full-access"],
+    envVar: "JUNIE_API_KEY",
+    installCommand: "curl -fsSL https://junie.jetbrains.com/install.sh | bash",
+    installCommandWindows: "irm https://junie.jetbrains.com/install.ps1 | iex",
+    docsUrl: "https://junie.jetbrains.com",
+    category: "acp",
+    authFn: checkJunieAuth,
+  },
+  {
+    id: "kilo",
+    name: "Kilo Code",
+    driver: "acp",
+    protocol: "acp",
+    binary: "kilo",
+    fallbackBinaries: ["kilocode"],
+    description: "Kilo Code open-source coding agent CLI driven natively over ACP (`kilo acp`).",
+    models: defaultModelEntry("kilo", "Kilo Code"),
+    supportedRuntimeModes: ["approval-required", "auto-accept-edits", "full-access"],
+    envVar: "KILO_API_KEY",
+    installCommand: "npm install -g @kilocode/cli",
+    docsUrl: "https://kilo.ai/docs/cli",
+    category: "acp",
+    authFn: checkKiloAuth,
+  },
+  {
+    id: "openhands",
+    name: "OpenHands",
+    driver: "acp",
+    protocol: "acp",
+    binary: "openhands",
+    description: "OpenHands open-source coding agent CLI driven natively over ACP (`openhands acp`).",
+    models: defaultModelEntry("openhands", "OpenHands"),
+    supportedRuntimeModes: ["approval-required", "auto-accept-edits", "full-access"],
+    envVar: "LLM_API_KEY",
+    installCommand: "uv tool install openhands --python 3.12",
+    docsUrl: "https://docs.openhands.dev/openhands/usage/cli/acp",
+    category: "acp",
+    authFn: checkGenericAuth("openhands", "LLM_API_KEY", path.join(os.homedir(), ".openhands")),
+  },
 ];
 
 async function probeBuiltin(spec, overrides = {}) {
@@ -529,7 +740,7 @@ async function probeBuiltin(spec, overrides = {}) {
   }
 
   const binBase = path.basename(resolved).replace(/\.(exe|cmd|bat|ps1)$/i, "");
-  const version = spec.skipVersion || binBase === "agy_acp_server" ? undefined : await versionFor(resolved);
+  const version = spec.skipVersion || binBase === "agy_acp_server" || binBase === "muse-acp" ? undefined : await versionFor(resolved);
   const authNote = spec.authFn ? spec.authFn() : "CLI ready";
   return {
     id: spec.id,

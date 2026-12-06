@@ -451,3 +451,163 @@ test("Sessions settings offers one cleanup row for missing folders and finished 
   expect(app.texts()).toContain("Cleaned up 1 missing folders and 1 stale runs");
   expect(JSON.parse(app.storage()["pipi.prefs.v1"] ?? "{}").workspaces).toEqual(["/Users/pip/code/pipi"]);
 });
+
+// ── ACP Registry ────────────────────────────────────────────────────────────
+
+const ACP_REGISTRY_FIXTURE = {
+  ok: true as const,
+  fetchedAt: 1_700_000_000_000,
+  cached: false,
+  agents: [
+    {
+      id: "agoragentic-acp",
+      name: "Agoragentic",
+      version: "1.3.0",
+      description: "Agent marketplace with pay-per-call capabilities.",
+      repository: "https://github.com/rhein1/agoragentic-integrations",
+      distributionKind: "npx" as const,
+      command: "npx",
+      packageName: "agoragentic-mcp@1.3.0",
+      args: ["--acp"],
+      env: {},
+      platformSupported: true,
+      installHint: "npx -y agoragentic-mcp@1.3.0 --acp",
+    },
+    {
+      id: "claude-acp",
+      name: "Claude Agent",
+      version: "0.115.0",
+      description: "ACP wrapper for Anthropic's Claude",
+      repository: "https://github.com/agentclientprotocol/claude-agent-acp",
+      distributionKind: "npx" as const,
+      command: "npx",
+      packageName: "@agentclientprotocol/claude-agent-acp@0.115.0",
+      args: [],
+      env: {},
+      platformSupported: true,
+      installHint: "npx -y @agentclientprotocol/claude-agent-acp@0.115.0",
+    },
+    {
+      id: "autohand",
+      name: "Autohand Code",
+      version: "1.0.0",
+      description: "An autonomous coding CLI.",
+      repository: "https://github.com/autohandai/autohand",
+      distributionKind: "binary" as const,
+      command: "autohand",
+      packageName: "",
+      args: ["--acp"],
+      env: {},
+      platformSupported: true,
+      installHint: "Install autohand from https://github.com/autohandai/autohand",
+    },
+    {
+      id: "fast-agent",
+      name: "fast-agent",
+      version: "0.10.66",
+      description: "Code and build agents with multi-provider support.",
+      distributionKind: "uvx" as const,
+      command: "uvx",
+      packageName: "fast-agent-acp==0.10.66",
+      args: ["-x"],
+      env: {},
+      platformSupported: true,
+      installHint: "uvx fast-agent-acp==0.10.66 -x",
+    },
+  ],
+};
+
+test("Settings → Agents browses the official ACP registry lazily and adds an agent in one click", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 900,
+    platform: "macos",
+    locale: "en-US",
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.acpRegistry": JSON.stringify(ACP_REGISTRY_FIXTURE),
+      "harness.acpRegistryCalls": "1",
+    },
+  });
+  await app.waitFor("text:What are we building?");
+  await app.press("label:Settings");
+  await app.press("id:settings-nav-agents");
+  await app.waitFor("text:Custom ACP Agents");
+
+  // Collapsed and lazy: opening Settings does not touch the registry.
+  await app.wait(200);
+  expect(app.shows("id:acp-registry-panel")).toBe(false);
+  expect(app.storage()["harness.acpRegistryCallsCount"] ?? "0").toBe("0");
+
+  await app.press("id:acp-registry-toggle");
+  await app.waitFor("text:Agoragentic");
+  await app.waitUntil(() => (app.storage()["harness.acpRegistryCallsCount"] ?? "0") === "1");
+  expect(app.texts()).toContain("Claude Agent");
+  expect(app.texts()).toContain("Autohand Code");
+  expect(app.texts()).toContain("npx");
+  expect(app.texts()).toContain("uvx");
+  expect(app.count("id:acp-registry-builtin-claude-acp")).toBe(1);
+  expect(app.count("id:acp-registry-add-claude-acp")).toBe(0);
+  await tryShotBytes(app, `${OUT}-acp-registry.png`);
+
+  // Search narrows the list, shows an empty state for unmatched queries, and clears back.
+  await app.type("label:Search the ACP registry", "autohand");
+  expect(app.texts()).toContain("Autohand Code");
+  expect(app.texts()).not.toContain("Agoragentic");
+  await app.clear("label:Search the ACP registry");
+  await app.type("label:Search the ACP registry", "no-such-registry-agent-xyz");
+  await app.waitFor("text:No registry agents match your search.");
+  await app.clear("label:Search the ACP registry");
+  await app.waitFor("text:Agoragentic");
+
+  // One click adds the npx entry with a stable id; the row becomes "Added".
+  await app.press("id:acp-registry-add-agoragentic-acp");
+  await app.waitUntil(() => {
+    const prefs = JSON.parse(app.storage()["pipi.prefs.v1"] ?? "{}") as { customAgents?: { id: string; packageName?: string; distribution?: string }[] };
+    return Boolean(prefs.customAgents?.some((agent) => agent.id === "acp-reg-agoragentic-acp" && agent.distribution === "npx"));
+  });
+  await app.waitFor("id:acp-registry-added-agoragentic-acp");
+  expect(app.count("id:acp-registry-add-agoragentic-acp")).toBe(0);
+
+  // One click also adds a uvx entry.
+  await app.press("id:acp-registry-add-fast-agent");
+  await app.waitUntil(() => {
+    const prefs = JSON.parse(app.storage()["pipi.prefs.v1"] ?? "{}") as { customAgents?: { id: string; packageName?: string; distribution?: string }[] };
+    return Boolean(prefs.customAgents?.some((agent) => agent.id === "acp-reg-fast-agent" && agent.distribution === "uvx"));
+  });
+  await app.waitFor("id:acp-registry-added-fast-agent");
+
+  // A binary-only entry opens the custom form pre-filled for the CLI the person installed.
+  await app.press("id:acp-registry-configure-autohand");
+  await app.waitFor("text:Launch distribution");
+  expect(app.value("label:Agent name")).toBe("Autohand Code");
+  expect(app.value("label:Executable command")).toBe("autohand");
+  expect(app.value("label:Command arguments")).toBe("--acp");
+  expect(app.shows("id:acp-registry-panel")).toBe(false);
+});
+
+test("Settings → Agents handles an offline ACP registry gracefully and lets the user retry", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 900,
+    platform: "macos",
+    locale: "en-US",
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.acpRegistry": JSON.stringify({ ok: false, error: "the ACP registry could not be reached (offline or blocked)" }),
+      "harness.acpRegistryCalls": "1",
+    },
+  });
+  await app.waitFor("text:What are we building?");
+  await app.press("label:Settings");
+  await app.press("id:settings-nav-agents");
+  await app.waitFor("text:Custom ACP Agents");
+
+  await app.press("id:acp-registry-toggle");
+  await app.waitFor("text:the ACP registry could not be reached (offline or blocked)");
+  await app.waitUntil(() => (app.storage()["harness.acpRegistryCallsCount"] ?? "0") === "1");
+  expect(app.shows("id:acp-registry-retry")).toBe(true);
+
+  await app.press("id:acp-registry-retry");
+  await app.waitUntil(() => (app.storage()["harness.acpRegistryCallsCount"] ?? "0") === "2");
+});

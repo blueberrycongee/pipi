@@ -1,5 +1,5 @@
 import { batch } from "nsh";
-import type { AgentHarnessStatus, CustomAgentConfig, RuntimeMode, WorktreeInfo } from "../agents/types";
+import type { AcpRegistryResult, AgentHarnessStatus, CustomAgentConfig, RuntimeMode, WorktreeInfo } from "../agents/types";
 import type { SessionSummary } from "./sessions";
 import type { EditorInfo } from "../lib/editors";
 import type { DiscoveredBot, PersonaImportOrigin } from "../lib/bot-import";
@@ -596,6 +596,11 @@ export class DaemonClient {
   async probeAgents(input: { overrides?: Record<string, unknown>; customAgents?: CustomAgentConfig[] }): Promise<AgentHarnessStatus[]> {
     const res = await this.call<{ agents: AgentHarnessStatus[] }>("probe_agents", { input });
     return Array.isArray(res.agents) ? res.agents : [];
+  }
+
+  /** The official ACP registry, fetched and normalized by the daemon (`refresh` skips its TTL). */
+  async acpRegistry(refresh = false): Promise<AcpRegistryResult> {
+    return this.call<AcpRegistryResult>("acp_registry", { refresh });
   }
 
   /** Editors installed on this machine, scanned by the daemon process. */

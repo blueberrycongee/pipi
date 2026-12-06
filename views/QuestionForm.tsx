@@ -32,6 +32,15 @@ const AGENT_LOGO_PATTERNS: readonly [RegExp, AgentLogoId][] = [
   [/kiro/i, "kiro"],
   [/droid|factory/i, "droid"],
   [/\bamp\b/i, "amp"],
+  [/cline/i, "cline"],
+  [/muse/i, "muse"],
+  [/\bfx\b/i, "fx"],
+  [/oh my pi|\bomp\b/i, "omp"],
+  [/vibe/i, "vibe"],
+  [/auggie|augment/i, "auggie"],
+  [/junie/i, "junie"],
+  [/kilo/i, "kilo"],
+  [/openhands/i, "openhands"],
   [/^pi$/i, "pi"],
 ];
 

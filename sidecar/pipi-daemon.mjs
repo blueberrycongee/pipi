@@ -47,6 +47,7 @@ import { daemonHome, sidecarFingerprint } from "./daemon-client.mjs";
 import { cursorOffset, indexEntry, loadIndex, readIndexedAnswer, readSessionFileFull, readSessionFromIndex, saveIndex, titleWords } from "./session-index.mjs";
 import { listSessionsForCwds } from "./list-sessions-core.mjs";
 import { probeAgents, versionFor } from "./probe-agents-core.mjs";
+import { loadAcpRegistry } from "./acp-registry.mjs";
 import { cachedDiffWorktree, evictWorktreeDiffCache, isGitRepository as probeIsGitRepository, worktreeStatus as probeWorktreeStatus } from "./worktree-core.mjs";
 import { probeEditors } from "./editors.mjs";
 import { discoverBots } from "./discover-bots.mjs";
@@ -75,6 +76,7 @@ const REGISTRY_BACKUP_FILE = path.join(home, "sessions.jsonl.bak");
 const REGISTRY_EMPTY_MARKER = JSON.stringify({ type: "registry_meta", version: 1, empty: true });
 const EXTERNAL_FILE = path.join(home, "external.json");
 const CATALOG_CACHE_FILE = path.join(home, "catalog-cache.json");
+const ACP_REGISTRY_CACHE_FILE = path.join(home, "acp-registry-cache.json");
 const PERSONA_DIR = path.join(home, "persona");
 const PERSONAS_ROOT = path.join(home, "personas");
 const DEFAULT_PERSONA_ID = "default";
@@ -6908,6 +6910,13 @@ async function controlOp(conn, msg) {
     case "probe_agents": {
       const agents = await probeAgentsRpc(msg.input && typeof msg.input === "object" ? msg.input : {});
       respond(conn, id, "agent_probe", { agents });
+      return;
+    }
+    case "acp_registry": {
+      // A read of the official registry through the daemon's fetcher: the UI
+      // renderer has no network, and the cache lives beside `catalog-cache.json`.
+      const result = await loadAcpRegistry({ refresh: msg.refresh === true, cacheFile: ACP_REGISTRY_CACHE_FILE });
+      respond(conn, id, "acp_registry", result);
       return;
     }
     case "editors_probe": {

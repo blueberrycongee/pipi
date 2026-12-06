@@ -1,7 +1,8 @@
 import { computed, effect, keymap, List, openUrl, platform, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
 import type { JSX, ViewStyle } from "nsh";
 import { AlertDialog, Button as BaseButton, Popover, Tab, Tabs } from "nsh/base";
-import type { AcpDistribution, AgentHarnessStatus, RuntimeMode } from "../agents/types";
+import { BUILTIN_AGENTS } from "../agents/catalog";
+import type { AcpDistribution, AcpRegistryEntry, AcpRegistryResult, AgentHarnessStatus, RuntimeMode } from "../agents/types";
 import manifest from "../nsh.json";
 import { editorPreferenceChoices, openLabel, type EditorChoice } from "../lib/editors";
 import { basename, compactPath, money, relativeTime, tildePath } from "../lib/format";
@@ -47,6 +48,7 @@ import {
   deleteAllArchivedSessions,
   deleteCustomAgent,
   externalMcpConfig,
+  fetchAcpRegistry,
   installPipiCli,
   isRunning,
   openSession,
@@ -151,6 +153,7 @@ import {
   setSessionTreeMax,
   setWorktreeIsolationDefault,
   storedAgentOverrides,
+  storedCustomAgents,
   worktreeIsolationDefault,
   setExternalEditor,
 } from "../store/prefs";
@@ -616,6 +619,282 @@ function AgentHarnessRow(props: { agent: AgentHarnessStatus; editing: boolean; o
   );
 }
 
+const GENERIC_AGENT_KEYS = new Set(["", "npx", "uvx", "node", "python", "python3", "bun", "deno", "cli", "code", "agent", "acp", "mcp", "ai"]);
+
+/** Comparable keys for an agent name, id, binary, scoped npm/uvx package, or path. */
+function agentKey(value: string | undefined): string {
+  return (value ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/@[^/@]*$/, "")
+    .replace(/(?:==|>=|<=|~=|!=|=|<|>|~).*$/, "")
+    .split(/[\\/]/)
+    .pop()!
+    .replace(/\.(?:exe|cmd|bat|ps1|sh)$/, "")
+    .replace(/[^a-z0-9]+/g, "")
+    .replace(/acp/g, "")
+    .replace(/cli$/, "");
+}
+
+function agentKeys(value: string | undefined): string[] {
+  const out: string[] = [];
+  const primary = agentKey(value);
+  if (!GENERIC_AGENT_KEYS.has(primary)) out.push(primary);
+  // Scoped packages like `@kilocode/cli` have a generic tail; fall back to the scope name.
+  const trimmed = (value ?? "").trim().toLowerCase();
+  if (trimmed.startsWith("@") && trimmed.includes("/")) {
+    const scope = agentKey(trimmed.slice(1, trimmed.indexOf("/")));
+    if (!GENERIC_AGENT_KEYS.has(scope) && !out.includes(scope)) out.push(scope);
+  }
+  return out;
+}
+
+/** The package spec without its version: a registry bump is still the same agent. */
+function packageKey(value: string | undefined): string {
+  return (value ?? "").trim().toLowerCase().replace(/@[^/@]*$/, "").replace(/(?:==|>=|<=|~=|!=|=|<|>|~).*$/, "");
+}
+
+/** Whether pipi already ships this registry agent as a built-in harness (never offer it twice). */
+function registryEntryBuiltin(entry: AcpRegistryEntry): boolean {
+  const keys = new Set<string>([
+    ...agentKeys(entry.id),
+    ...agentKeys(entry.name),
+    ...agentKeys(entry.command),
+    ...agentKeys(entry.packageName),
+  ]);
+  if (keys.size === 0) return false;
+  if (
+    BUILTIN_AGENTS.some((spec) =>
+      [spec.id, spec.name, spec.binary, ...(spec.fallbackBinaries ?? [])].some((value) =>
+        agentKeys(value).some((key) => keys.has(key)),
+      ),
+    )
+  ) {
+    return true;
+  }
+  return availableAgents().some(
+    (agent) =>
+      !agent.isCustom &&
+      [agent.id, agent.name, agent.binaryPath].some((value) => agentKeys(value).some((key) => keys.has(key))),
+  );
+}
+
+/** Whether this machine already has the registry entry as a custom ACP agent. */
+function registryEntryAdded(entry: AcpRegistryEntry): boolean {
+  const entryPackage = packageKey(entry.packageName);
+  return storedCustomAgents().some((agent) => {
+    if (agent.id === `acp-reg-${entry.id}` || agent.id === entry.id) return true;
+    if (entryPackage && packageKey(agent.packageName) === entryPackage) return true;
+    if (
+      entry.distributionKind === "binary" &&
+      agentKey(agent.command) === agentKey(entry.command) &&
+      JSON.stringify(agent.args ?? []) === JSON.stringify(entry.args)
+    ) {
+      return true;
+    }
+    return false;
+  });
+}
+
+/**
+ * The official ACP Registry browser inside Settings → Agents. Collapsed until
+ * asked for, and lazy: nothing is fetched on app startup or by opening
+ * Settings. Entries pipi already ships are marked built-in; npx/uvx entries add
+ * in one click and binary-only entries pre-fill the custom form for a CLI the
+ * person installed themselves. The daemon does the network read.
+ */
+function AcpRegistryPanel(props: { open: boolean; onConfigure: (entry: AcpRegistryEntry) => void }) {
+  const result = signal<AcpRegistryResult | undefined>(undefined);
+  const loading = signal(false);
+  const query = signal("");
+  const addingId = signal<string | undefined>(undefined);
+
+  const load = async (refresh: boolean) => {
+    if (loading()) return;
+    loading.set(true);
+    try {
+      result.set(await fetchAcpRegistry({ refresh }));
+    } finally {
+      loading.set(false);
+    }
+  };
+
+  // Lazy, first-open only: the effect starts asleep because the panel is shut.
+  effect(() => {
+    if (props.open && result() === undefined && !loading()) void load(false);
+  });
+
+  const entries = () => {
+    const current = result();
+    if (!current?.ok) return [];
+    const q = query().trim().toLowerCase();
+    if (!q) return current.agents;
+    return current.agents.filter((entry) =>
+      [entry.name, entry.id, entry.description, entry.version, entry.packageName, entry.command, entry.distributionKind].some((value) =>
+        value.toLowerCase().includes(q),
+      ),
+    );
+  };
+  const total = () => {
+    const current = result();
+    return current?.ok ? current.agents.length : 0;
+  };
+  const errorText = () => {
+    const current = result();
+    return current && !current.ok ? current.error : "";
+  };
+  const stale = () => {
+    const current = result();
+    return Boolean(current?.ok && current.stale);
+  };
+
+  const add = async (entry: AcpRegistryEntry) => {
+    if (addingId()) return;
+    addingId.set(entry.id);
+    try {
+      await saveCustomAgent({
+        id: `acp-reg-${entry.id}`,
+        name: entry.name,
+        driver: "acp",
+        distribution: entry.distributionKind,
+        command: entry.distributionKind === "binary" ? entry.command : entry.distributionKind,
+        packageName: entry.distributionKind === "binary" ? undefined : entry.packageName,
+        args: entry.args,
+      });
+    } finally {
+      addingId.set(undefined);
+    }
+  };
+
+  return (
+    <Reveal open={props.open}>
+      <View testID="acp-registry-panel">
+        <Rule />
+        <View class="gap-2.5 py-2.5">
+          <View class="flex-row items-center gap-2">
+            <TextField
+              value={query()}
+              onChange={(value) => query.set(value)}
+              placeholder={tr("Search the registry (Cline, Mistral, Auggie…)", "搜索注册表（如 Cline、Mistral、Auggie…）")}
+              label={tr("Search the ACP registry", "搜索 ACP 注册表")}
+              class="min-w-0 flex-1"
+            />
+            <IconButton
+              icon="refresh"
+              label={tr("Refresh the ACP registry", "刷新 ACP 注册表")}
+              disabled={loading()}
+              onPress={() => void load(true)}
+              testID="acp-registry-refresh"
+            />
+          </View>
+          <View class="flex-row items-center gap-1.5">
+            <Text class={`min-w-0 shrink truncate ${uiType("xs")} text-subtle`}>
+              {total() > 0
+                ? tf("{count} compatible agents", "{count} 个兼容智能体", { count: total() })
+                : tr("Official Agent Client Protocol registry", "官方 Agent Client Protocol 注册表")}
+            </Text>
+            <Text class={`shrink-0 ${uiType("xs")} text-subtle`}>·</Text>
+            <Text class={`shrink-0 ${uiType("xs")} text-subtle`}>agentclientprotocol.com</Text>
+            <If when={stale()}>
+              <Text class={`shrink truncate ${uiType("xs")} text-subtle`}>{tr("· cached copy", "· 已显示缓存")}</Text>
+            </If>
+          </View>
+
+          <If when={loading() && result() === undefined}>
+            <View class="items-center py-5">
+              <Text class={`${uiType("sm")} text-subtle`}>{tr("Loading the ACP registry…", "正在加载 ACP 注册表…")}</Text>
+            </View>
+          </If>
+
+          <If when={errorText()}>
+            {(message) => (
+              <View class="gap-2 rounded-lg corner-squircle border border-border bg-sunken px-3 py-2.5">
+                <Text class={`${uiType("sm")} leading-relaxed text-muted-foreground`}>{message()}</Text>
+                <View class="flex-row justify-end">
+                  <Button label={tr("Retry", "重试")} size="sm" onPress={() => void load(true)} testID="acp-registry-retry" />
+                </View>
+              </View>
+            )}
+          </If>
+
+          <Each of={entries()} key={(entry) => entry.id}>
+            {(entry, index) => (
+              <View>
+                <If when={index() > 0}>
+                  <Rule />
+                </If>
+                <View testID={`acp-registry-row-${entry().id}`} class="min-h-9 flex-row items-center gap-2.5 py-2">
+                  <View class="min-w-0 flex-1 gap-0.5">
+                    <View class="min-w-0 flex-row items-center gap-1.5">
+                      <Text class={`shrink truncate ${uiType("base")} font-medium text-foreground`}>{entry().name}</Text>
+                      <If when={entry().version}>
+                        {(version) => <Text class={`shrink-0 font-mono ${uiType("2xs")} text-subtle`}>{`v${version()}`}</Text>}
+                      </If>
+                      <Text class={`shrink-0 rounded-sm corner-squircle bg-muted px-1.5 py-0.5 ${uiType("2xs")} text-muted-foreground`}>
+                        {entry().distributionKind}
+                      </Text>
+                      <If when={entry().distributionKind === "binary" && !entry().platformSupported}>
+                        <Text class={`shrink-0 ${uiType("2xs")} text-subtle`}>{tr("no build for this platform", "此平台暂无构建")}</Text>
+                      </If>
+                    </View>
+                    <If when={entry().description}>
+                      {(description) => <Text class={`truncate ${uiType("xs")} text-subtle`}>{description()}</Text>}
+                    </If>
+                  </View>
+                  <If when={entry().repository?.startsWith("https://") ? entry().repository : undefined}>
+                    {(url) => (
+                      <IconButton
+                        icon="external"
+                        size="sm"
+                        label={tf("Open {name} repository", "打开 {name} 仓库", { name: entry().name })}
+                        onPress={() => void openUrl(url()!)}
+                      />
+                    )}
+                  </If>
+                  <If when={registryEntryBuiltin(entry())}>
+                    <Text testID={`acp-registry-builtin-${entry().id}`} class={`shrink-0 rounded-md corner-squircle bg-muted px-2 py-1 ${uiType("2xs")} text-subtle`}>
+                      {tr("Built-in", "已内置")}
+                    </Text>
+                  </If>
+                  <If when={!registryEntryBuiltin(entry()) && registryEntryAdded(entry())}>
+                    <Text testID={`acp-registry-added-${entry().id}`} class={`shrink-0 rounded-md corner-squircle bg-muted px-2 py-1 ${uiType("2xs")} text-subtle`}>
+                      {tr("Added", "已添加")}
+                    </Text>
+                  </If>
+                  <If when={!registryEntryBuiltin(entry()) && !registryEntryAdded(entry()) && entry().distributionKind !== "binary"}>
+                    <Button
+                      label={tr("Add", "添加")}
+                      size="sm"
+                      icon="plus"
+                      disabled={addingId() === entry().id}
+                      onPress={() => void add(entry())}
+                      testID={`acp-registry-add-${entry().id}`}
+                    />
+                  </If>
+                  <If when={!registryEntryBuiltin(entry()) && !registryEntryAdded(entry()) && entry().distributionKind === "binary"}>
+                    <Button
+                      label={tr("Configure", "配置")}
+                      size="sm"
+                      onPress={() => props.onConfigure(entry())}
+                      testID={`acp-registry-configure-${entry().id}`}
+                    />
+                  </If>
+                </View>
+              </View>
+            )}
+          </Each>
+
+          <If when={!loading() && result()?.ok === true && entries().length === 0}>
+            <View class="items-center py-5">
+              <Text class={`${uiType("sm")} text-subtle`}>{tr("No registry agents match your search.", "没有匹配的注册表智能体。")}</Text>
+            </View>
+          </If>
+        </View>
+      </View>
+    </Reveal>
+  );
+}
+
 /** The agents list. `focus` is an agent opened from outside (the Connect screen, the palette): it arrives with its configuration unfolded. */
 function AgentsPage(props: { focus?: string }) {
   const editing = signal<string | undefined>(untracked(() => props.focus));
@@ -626,6 +905,8 @@ function AgentsPage(props: { focus?: string }) {
   const filter = signal<AgentFilter>("all");
   const query = signal("");
   const addingCustom = signal(false);
+  const browsingRegistry = signal(false);
+  const customId = signal<string | undefined>(undefined);
   const customDist = signal<AcpDistribution>("binary");
   const customName = signal("");
   const customCommand = signal("");
@@ -674,7 +955,7 @@ function AgentsPage(props: { focus?: string }) {
       .split(/\s+/)
       .filter(Boolean);
     await saveCustomAgent({
-      id: `acp-${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${Date.now().toString(36).slice(-4)}`,
+      id: customId() ?? `acp-${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${Date.now().toString(36).slice(-4)}`,
       name,
       driver: "acp",
       distribution: dist,
@@ -684,6 +965,7 @@ function AgentsPage(props: { focus?: string }) {
       envVar: customEnvVar().trim() || undefined,
       defaultModel: customModel().trim() || undefined,
     });
+    customId.set(undefined);
     customName.set("");
     customCommand.set("");
     customArgs.set("");
@@ -691,6 +973,30 @@ function AgentsPage(props: { focus?: string }) {
     customModel.set("");
     customDist.set("binary");
     addingCustom.set(false);
+  };
+
+  const openCustomForm = () => {
+    customId.set(undefined);
+    customName.set("");
+    customCommand.set("");
+    customArgs.set("");
+    customEnvVar.set("");
+    customModel.set("");
+    customDist.set("binary");
+    addingCustom.set(true);
+  };
+
+  /** A binary-only registry row fills the custom form; the person confirms the CLI they installed. */
+  const configureRegistryAgent = (entry: AcpRegistryEntry) => {
+    customId.set(`acp-reg-${entry.id}`);
+    customDist.set(entry.distributionKind);
+    customName.set(entry.name);
+    customCommand.set(entry.distributionKind === "binary" ? entry.command : entry.packageName);
+    customArgs.set(entry.args.join(" "));
+    customEnvVar.set("");
+    customModel.set("");
+    addingCustom.set(true);
+    browsingRegistry.set(false);
   };
 
   return (
@@ -742,9 +1048,17 @@ function AgentsPage(props: { focus?: string }) {
             "通过可执行文件、npx 包或 uvx 工具接入任意支持 Agent Client Protocol (ACP) 的外部智能体。",
           )}
         >
-          <Presence show={!addingCustom()}>
-            <Button label={tr("Add ACP Agent", "添加智能体")} icon="plus" onPress={() => addingCustom.set(true)} />
-          </Presence>
+          <View class="shrink-0 flex-row items-center gap-2">
+            <Button
+              label={tr("Browse ACP Registry", "浏览官方 ACP 注册表")}
+              icon="globe"
+              onPress={() => browsingRegistry.set(!browsingRegistry())}
+              testID="acp-registry-toggle"
+            />
+            <Presence show={!addingCustom()}>
+              <Button label={tr("Add ACP Agent", "添加智能体")} icon="plus" onPress={openCustomForm} />
+            </Presence>
+          </View>
         </SettingRow>
         <Reveal open={addingCustom()}>
           <View>
@@ -791,12 +1105,21 @@ function AgentsPage(props: { focus?: string }) {
                 mono
               />
               <View class="flex-row justify-end gap-2 pt-1">
-                <Button label={tr("Cancel", "取消")} variant="ghost" size="lg" onPress={() => addingCustom.set(false)} />
+                <Button
+                  label={tr("Cancel", "取消")}
+                  variant="ghost"
+                  size="lg"
+                  onPress={() => {
+                    customId.set(undefined);
+                    addingCustom.set(false);
+                  }}
+                />
                 <Button label={tr("Save ACP Agent", "保存智能体")} variant="primary" size="lg" disabled={!customName().trim() || !customCommand().trim()} onPress={() => void createCustom()} />
               </View>
             </View>
           </View>
         </Reveal>
+        <AcpRegistryPanel open={browsingRegistry()} onConfigure={configureRegistryAgent} />
       </SettingGroup>
 
     </Page>

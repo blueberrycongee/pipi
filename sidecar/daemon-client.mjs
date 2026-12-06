@@ -36,6 +36,7 @@ const FINGERPRINT_FILES = [
   "pipi-orchestrator-extension.mjs",
   "pipi-mcp-stdio.mjs",
   "acp-form.mjs",
+  "acp-registry.mjs",
   "agent-usage.mjs",
   "env-paths.mjs",
   "discover-bots.mjs",

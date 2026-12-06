@@ -1,6 +1,6 @@
 import * as fs from "fs/promises";
 import { acpDefaultModel, builtinAgentSpec, defaultAgentStatuses } from "../agents/catalog";
-import type { AgentHarnessStatus, CustomAgentConfig, RuntimeMode, WorktreeInfo } from "../agents/types";
+import type { AcpRegistryResult, AgentHarnessStatus, CustomAgentConfig, RuntimeMode, WorktreeInfo } from "../agents/types";
 import { splitDocMessage, titleWords } from "../lib/doc-wire";
 import type { DiscoveredBot } from "../lib/bot-import";
 import type { EditorInfo } from "../lib/editors";
@@ -21,6 +21,8 @@ import type { Backend } from "../store/backend";
 export const fakeDaemonHarness: { updateSession?: (id: string, patch: Partial<DaemonSession>) => boolean } = {};
 /** The scripted Mac's music (`FakeOptions.musicPlaying`): turn it on or off, and count the probes that read it. */
 export const fakeAudioHarness: { setPlaying?: (playing: boolean) => void; probes: number } = { probes: 0 };
+/** How many times the scripted ACP registry was read: Settings must stay lazy until its panel opens. */
+export const fakeAcpRegistryHarness: { calls: number } = { calls: 0 };
 
 export interface FakeOptions {
   /** No provider is connected: no models, as a fresh install. */
@@ -57,6 +59,8 @@ export interface FakeOptions {
   editors?: EditorInfo[];
   /** The bots the discovery scan finds on this machine, in the shape `sidecar/discover-bots.mjs` prints. */
   discoveredBots?: DiscoveredBot[];
+  /** What the official ACP registry answers, in the shape `sidecar/acp-registry.mjs` returns. */
+  acpRegistry?: AcpRegistryResult;
   /** Milliseconds the bot scan takes, as a slow disk does (the guide's latch test). */
   botScanDelay?: number;
   /** Bot keys (`${source}:${sourceId}`) whose import fails, as a note that vanished mid-import does. */
@@ -227,6 +231,7 @@ export function cutHistory(): AgentMessage[] {
 }
 
 export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record<string, unknown>[] } {
+  fakeAcpRegistryHarness.calls = 0;
   const sent: Record<string, unknown>[] = [];
   const opens: { editor: string; path: string }[] = [];
   let sessions = options.sessions ?? [];
@@ -2475,6 +2480,10 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
     async discoverBots() {
       if (options.botScanDelay) await new Promise<void>((resolve) => setTimeout(resolve, options.botScanDelay));
       return options.discoveredBots ?? [];
+    },
+    async acpRegistry() {
+      fakeAcpRegistryHarness.calls += 1;
+      return options.acpRegistry ?? { ok: false, error: "the scripted ACP registry is offline" };
     },
     ...(options.musicPlaying === undefined
       ? {}

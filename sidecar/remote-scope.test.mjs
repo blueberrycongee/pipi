@@ -31,7 +31,7 @@ test("full-control may run every current and future control operation", () => {
 });
 
 test("read-only allows subscription, state reads, liveness, and cursor resume", () => {
-  for (const type of ["list", "list_agents", "read", "list_triggers", "recent_events", "wait", "sync_resume", "detach", "ping"]) {
+  for (const type of ["list", "list_agents", "read", "list_triggers", "recent_events", "acp_registry", "wait", "sync_resume", "detach", "ping"]) {
     assert.equal(requiredControlScope({ type }), CLIENT_SCOPE_READ_ONLY, type);
     assert.equal(controlOpAllowed(CLIENT_SCOPE_READ_ONLY, { type }), true, type);
   }
