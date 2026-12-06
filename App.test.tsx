@@ -121,21 +121,46 @@ test("a chat runs in the app's own special workspace under Workspaces, never per
   expect(app.count("id:sidebar-workspaces >> text:make a plan")).toBe(1);
 });
 
-test("switching between chat folder and project keeps each fresh draft in its folder", async () => {
+test("a blank tab comes back in the folder it was left in", async () => {
   const app = await launch("welcome", { storage: { "harness.scenario": "welcome", "harness.dataDir": tempDir("pipi-chat-tab") } });
   await app.waitFor("text:What are we building?");
   await app.press("id:sidebar-workspaces >> id:sidebar-chat-workspace");
   await app.waitFor("text:What's on your mind?");
-  await app.press("id:sidebar-new-session");
+  await app.press("id:tab-new");
   await app.waitFor("text:What are we building?");
-
-  // Switching back to Chat lands on the chat folder; moving it to a project via folder picker lands on the project.
-  await app.press("id:sidebar-workspaces >> id:sidebar-chat-workspace");
+  await app.press("id:tab-0");
   await app.waitFor("text:What's on your mind?");
+  await app.press("id:tab-1");
+  await app.waitFor("text:What are we building?");
+  await app.press("id:tab-0");
+  await app.waitFor("text:What's on your mind?");
+
+  // Moved from the chat to a project in the folder picker, the tab stays in the project.
   await app.press("text:Pi · Chat");
   await app.press("text:pip >> nth=1");
   await app.waitFor("text:What are we building?");
+  await app.press("id:tab-1");
+  await app.press("id:tab-0");
+  await app.waitFor("text:What are we building?");
   expect(app.texts()).toContain("Pi · ~");
+});
+
+test("the blank tab a closed chat leaves stays a chat", async () => {
+  const app = await launch("welcome", { storage: { "harness.scenario": "welcome", "harness.dataDir": tempDir("pipi-chat-close") } });
+  await app.waitFor("text:What are we building?");
+  await app.press("id:sidebar-workspaces >> id:sidebar-chat-workspace");
+  await app.type("label:Message", "make a plan");
+  await app.submit("label:Message");
+  await app.waitFor("text:Here is the plan.");
+  await app.press("id:tab-0 >> label:Close tab");
+  await app.waitFor("text:What's on your mind?");
+
+  await app.rightClick("id:sidebar-recents >> text:make a plan");
+  await app.chooseMenuItem("Open in New Tab");
+  await app.waitFor("id:tab-1");
+  await app.waitFor("text:Here is the plan.");
+  await app.press("id:tab-0");
+  await app.waitFor("text:What's on your mind?");
 });
 
 test("without a provider, leads to the agent's providers and connects one", async () => {
@@ -344,12 +369,12 @@ test("organizes multiple projects in the sidebar and opens sessions across works
   await app.waitFor("text:pi-docs");
 });
 
-test("renames a session: a press outside commits, Escape cancels", async () => {
+test("renames from the title bar: a press outside commits, Escape cancels", async () => {
   const app = await launch("history");
   await app.waitFor("text:Here is the plan.");
 
-  // Open the inline rename from the sidebar row's menu and type a new name.
-  await app.rightClick("id:sidebar-recents >> text:Look around and tell me what this project is");
+  // Open the inline rename from the tab's menu and type a new name.
+  await app.rightClick("id:tab-0");
   await app.chooseMenuItem("Rename…");
   await app.waitFor("label:Session name");
   await app.clear("label:Session name");
@@ -361,7 +386,7 @@ test("renames a session: a press outside commits, Escape cancels", async () => {
   expect(app.count("label:Session name")).toBe(0);
 
   // Escape drops the edit instead.
-  await app.rightClick("id:sidebar-recents >> text:Renamed session");
+  await app.rightClick("id:tab-0");
   await app.chooseMenuItem("Rename…");
   await app.waitFor("label:Session name");
   await app.clear("label:Session name");

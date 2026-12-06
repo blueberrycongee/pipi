@@ -113,7 +113,8 @@ export function Palette() {
       }
     }
     return [
-      { id: "new", label: tr("New Session", "新建会话"), group: sessionGroup, keywords: ["new session"], shortcut: "mod+n", icon: "pencil", run: () => void openNewSessionTab() },
+      { id: "new-tab", label: tr("New Tab", "新建标签页"), group: sessionGroup, keywords: ["new tab", "标签页"], shortcut: "mod+t", icon: "plus", run: () => void openNewSessionTab({ newTab: true }) },
+      { id: "new", label: tr("New Session", "新建会话"), group: sessionGroup, keywords: ["new session"], shortcut: "mod+n", icon: "pencil", run: () => void openNewSessionTab({ newTab: false }) },
       { id: "new-doc", label: tr("New Document", "新建文档"), group: sessionGroup, keywords: ["new document", "note", "write", "文档", "笔记"], shortcut: "mod+shift+n", icon: "filePlus", run: () => void newDocTab() },
       {
         id: "welcome-guide",

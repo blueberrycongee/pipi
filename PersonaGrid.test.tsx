@@ -118,6 +118,7 @@ test("nothing is pinned by default: Pip and the rest are plain rows over no empt
   await app.press("id:sidebar-pip");
   await app.waitFor("text:Hey, I'm Pip.");
   expect(app.accessibility("id:sidebar-pip")?.selected).toBe(true);
+  expect(app.count("id:tab-1")).toBe(0);
 });
 
 
@@ -144,7 +145,7 @@ test("the menu pins and unpins, and the grid balances itself as it fills", async
   await app.rightClick("id:sidebar-persona-researcher");
   const labels = (app.menu() ?? []).map((entry) => entry.label);
   expect(labels).toContain("Pin to Grid");
-  expect(labels).not.toContain("Open in New Tab");
+  expect(labels).toContain("Open in New Tab");
   expect(labels).toContain("Split Right");
   expect(labels).toContain("Rename…");
   expect(labels).toContain("Delete Super Agent…");
@@ -452,17 +453,18 @@ test("an unpinned row stays silent on hover", async () => {
   expect(app.count("text:Researcher, your Super Agent")).toBe(0);
 });
 
-test("a modified or middle press switches cleanly to the tile in-place without opening tabs", async () => {
+test("a modified or middle press opens a tile in a new tab", async () => {
   const app = await launch({ prefs: { pinnedPersonalAgentIds: ["default", "researcher"] } });
   await app.waitFor("id:sidebar-persona-researcher");
   await app.press("id:sidebar-pip");
   await app.waitFor("text:Hey, I'm Pip.");
+  expect(app.count("id:tab-1")).toBe(0);
 
   await app.keyboard.down("mod");
   await app.press("id:sidebar-persona-researcher");
   await app.keyboard.up("mod");
+  await app.waitFor("id:tab-1");
   await app.waitFor("text:Hey, I'm Researcher.");
-  expect(app.count("id:tabbar")).toBe(0);
   expect(tileIds(app)).toEqual(["default", "researcher"]);
 });
 

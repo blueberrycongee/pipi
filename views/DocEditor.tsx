@@ -19,12 +19,11 @@ import { Menu, type MenuItem } from "nsh/desktop";
 import { compactPath, tildePath } from "../lib/format";
 import { DOC_COLUMN, topBarHeight } from "../lib/layout";
 import { activeLanguage, getLangMeta, tr, tf, tp } from "../lib/i18n";
-import { currentView, wallpaper } from "../store/app";
+import { currentView, showChat, wallpaper } from "../store/app";
 import { backend } from "../store/backend";
-import { docAt, ensureDoc, isNote, revealDoc, SLASH_KEYS, syncDoc, type MarkdownDoc } from "../store/docs";
+import { ensureDoc, isNote, revealDoc, SLASH_KEYS, syncDoc, type MarkdownDoc } from "../store/docs";
 import { ensureDocAssistant, type DocSelection } from "../store/doc-assistant";
-import { isSplitOpen, splitSide } from "../store/split";
-import { addDocToNewSession, addDocToTab, closeActiveDoc, docChatTargets, docDraftOrigin, returnDraftDocToOrigin } from "../store/tabs";
+import { addDocToNewSession, addDocToTab, docChatTargets, docDraftOrigin, openTabs, returnDraftDocToOrigin } from "../store/tabs";
 import { Icon, type IconName } from "../ui/Icon";
 import { type DeckPane, DURATION, EASING, keepLast, LayerActive, ViewDeck } from "../ui/motion";
 import { FOCUS_RING, GLASS_REGULAR, POPUP, PRESS, PRESS_SCALE } from "../ui/styles";
@@ -40,7 +39,6 @@ import {
   DocUpdatePill,
 } from "./DocOrb";
 import { EditorSplitButton } from "./EditorOpen";
-import { TopDragStrip } from "./WorkspaceChrome";
 
 interface SlashItem {
   id: string;
@@ -721,7 +719,7 @@ function Editor(props: {
           codeBlock: tr("Code", "代码"),
         }}
         classes={editorClasses()}
-        styles={{ content: { paddingTop: topBarHeight() + 48, paddingBottom: 156 } }}
+        styles={{ content: { paddingTop: topBarHeight() + 28, paddingBottom: 156 } }}
         bubbleMenuPlacement={slash() ? "bottom" : "top"}
         bubbleMenuOffset={slash() ? 6 : 8}
         bubbleMenu={
@@ -938,7 +936,7 @@ function DocFoot(props: { doc: MarkdownDoc; picked: () => boolean; pickedWords: 
  * re-parses or re-mounts the kernel. The page is the writing and nothing
  * else; under it, one line says it is kept and takes it to a session.
  */
-export function DocEditor(props: { path: string; inSplit?: boolean }) {
+export function DocEditor(props: { path: string }) {
   const doc = ensureDoc(props.path);
   const assistant = ensureDocAssistant(props.path);
   const picked = signal(false);
@@ -1041,10 +1039,6 @@ export function DocEditor(props: { path: string; inSplit?: boolean }) {
         <DocDraftingSkeleton show={drafting} hasContent={() => doc.words() > 0} />
         <DocRefreshSweep doc={doc} />
         <DocActivityRibbon active={() => assistant.running()} />
-        <TopDragStrip
-          testID={props.inSplit ? "split-window-drag-strip" : currentView().name === "doc" ? "window-drag-strip" : undefined}
-          reserveRightCaption={props.inSplit ? splitSide() === "right" : !isSplitOpen() || splitSide() === "left"}
-        />
         <DocUpdatePill doc={doc} />
         <DocFloatingOrb
           doc={doc}
@@ -1080,22 +1074,23 @@ export function DocDeck() {
   /** The pane the deck shows: the last document through the layer's way out. */
   const shownDoc = keepLast(() => active() || undefined);
   const inFront = () => currentView().name === "doc";
+  // A doc view naming a tab that is gone (closed out from under it) lands on the chat instead.
   effect(() => {
-    if (!inFront()) return;
-    cleanup(keymap.bind("mod+w", () => void closeActiveDoc(), { when: "always" }));
+    const v = currentView();
+    if (v.name === "doc" && !openTabs().some((t) => t.kind === "doc" && t.ref === v.docId)) showChat();
   });
-  const start = untracked(() => !!active());
-  const laid = signal(start);
   const panes = computed(
-    (): DeckPane<string>[] => {
-      const id = active() || (laid() ? shownDoc() : undefined);
-      return id && docAt(id) ? [{ id, render: () => <DocEditor path={id} /> }] : [];
-    },
+    (): DeckPane<string>[] =>
+      openTabs()
+        .filter((t) => t.kind === "doc")
+        .map((t) => ({ id: t.ref, render: () => <DocEditor path={t.ref} /> })),
     {
       equals: (a, b) => a.length === b.length && a.every((pane, i) => pane.id === b[i].id),
     },
   );
 
+  const start = untracked(() => !!active());
+  const laid = signal(start);
   const opacity = createAnimatedValue(start ? 1 : 0);
   let was = start;
   let seq = 0;
@@ -1106,11 +1101,8 @@ export function DocDeck() {
     was = on;
     const mine = ++seq;
     clearTimeout(timer);
-    // The document that was in front was closed: there is nothing to fade but an empty page.
-    const gone = !on && untracked(() => {
-      const id = shownDoc();
-      return !id || !docAt(id);
-    });
+    // The document that was in front is gone (its tab closed): there is nothing to fade but an empty page.
+    const gone = !on && untracked(() => !panes().some((pane) => pane.id === shownDoc()));
     if (gone || untracked(reduceMotion)) {
       void opacity.stop();
       opacity.set(on ? 1 : 0);

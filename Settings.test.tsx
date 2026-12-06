@@ -147,8 +147,9 @@ test("font sizes apply independently to chrome, chat, and code, persist, and res
     storage: { "harness.scenario": "history", [key]: JSON.stringify({ fontSizes: { ui: 99, reading: 100, code: -5 } }) },
   });
   await app.waitFor("text:Here is the plan.");
-  // Stored ui=99 clamps to 16pt: sidebar scales cleanly.
+  // Stored ui=99 clamps to 16pt: sidebar and tab strip scale cleanly together.
   expect(app.spanStyle("id:sidebar-new-session >> text:New session").fontSize).toBe(16);
+  expect(app.spanStyle("id:tab-0 >> text:Look around and tell me what this project is").fontSize).toBe(15);
 
   await app.press("label:Settings");
   expect(app.enabled("label:Increase interface size")).toBe(false);
@@ -165,6 +166,7 @@ test("font sizes apply independently to chrome, chat, and code, persist, and res
   await app.keyboard.press("escape");
   await app.waitUntil(() => app.count("id:settings-nav-general") === 0);
   expect(app.spanStyle("id:sidebar-new-session >> text:New session").fontSize).toBe(15);
+  expect(app.spanStyle("id:tab-0 >> text:Look around and tell me what this project is").fontSize).toBe(14);
   expect(app.spanStyle("label:Conversation >> text:Look around and tell me what this project is").fontSize).toBe(21);
   expect(app.spanStyle("text:Here is the plan.").fontSize).toBe(21);
   expect(app.spanStyle("text:const answer = 42;").fontSize).toBe(12);
@@ -175,6 +177,7 @@ test("font sizes apply independently to chrome, chat, and code, persist, and res
   await app.keyboard.press("escape");
   await app.waitUntil(() => app.count("id:settings-nav-general") === 0);
   expect(app.spanStyle("id:sidebar-new-session >> text:New session").fontSize).toBe(13);
+  expect(app.spanStyle("id:tab-0 >> text:Look around and tell me what this project is").fontSize).toBe(12);
 });
 
 test("Shortcuts lists the app's keys as platform caps", async () => {
@@ -391,8 +394,8 @@ test("Settings opened over a document never brings the Super Agent drawer up, an
   expect(app.shows("label:Document")).toBe(true);
   expect(app.shows("id:persona-info-drawer")).toBe(false);
 
-  // Returning to Pip brings its drawer back, still open.
-  await app.press("id:sidebar-pip");
+  // Pip's tab brings its drawer back, still open.
+  await app.press("id:tab-0");
   await app.waitUntil(() => app.shows("id:persona-info-drawer"));
 });
 

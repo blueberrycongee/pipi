@@ -91,6 +91,16 @@ export const COMPOSER_CARET_BLINK = {
   iterations: "infinite" as const,
   frameRate: 2,
 };
+/** The composer's glass as last evaluated, exported for headless resize tests. */
+export const composerGlassProbe = { glassEffect: "", backdropFilter: "" };
+
+function composerSurfaceGlass() {
+  const style = glassDuringResize(GLASS_REGULAR);
+  composerGlassProbe.glassEffect = style?.glassEffect ?? "";
+  composerGlassProbe.backdropFilter = style?.backdropFilter ?? "";
+  return style;
+}
+
 /** Test-only instrumentation proving the custom caret blinks on the compositor, with no JS interval. */
 export const composerCaretProbe = {
   keyframesStarted: 0,
@@ -680,7 +690,7 @@ function DocCard(props: { doc: DocRef; onRemove: (path: string) => void }) {
   return (
     <View testID="composer-doc" class={`group relative ${uiHeight(56)} w-52 shrink-0`} style={enter("zoomIn")}>
       <BaseButton
-        onPress={() => openDocTab(props.doc.path)}
+        onPress={() => openDocTab(props.doc.path, { newTab: true })}
         accessibilityLabel={title()}
         class={`size-full flex-row items-center gap-2.5 rounded-lg corner-squircle border-[0.5px] border-hairline-hover bg-background/70 pl-2 pr-3 ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:border-hairline-focus hover:bg-accent`}
       >
@@ -1498,7 +1508,7 @@ export function Composer(props?: {
         <If when={!showFormTakeover()}>
           <AttachmentTray store={s} />
         </If>
-        <View testID={messageBar() ? "composer-message-bar" : undefined} class={`relative ${messageBar() ? "" : "rounded-[22px] corner-squircle"} ${COMPOSER_SURFACE}`} style={messageBar() ? { ...glassDuringResize(GLASS_REGULAR), borderRadius: messageBarRadius() } : glassDuringResize(GLASS_REGULAR)}>
+        <View testID={messageBar() ? "composer-message-bar" : undefined} class={`relative ${messageBar() ? "" : "rounded-[22px] corner-squircle"} ${COMPOSER_SURFACE}`} style={messageBar() ? { ...composerSurfaceGlass(), borderRadius: messageBarRadius() } : composerSurfaceGlass()}>
           <If
             when={showFormTakeover() ? formDialog() : undefined}
             else={

@@ -214,7 +214,7 @@ export function DocSkeleton(props: { show: () => boolean }) {
       <View
         testID="doc-skeleton"
         class="pointer-events-none absolute inset-0"
-        style={{ opacity, paddingTop: topBarHeight() + 48 }}
+        style={{ opacity, paddingTop: topBarHeight() + 34 }}
       >
         <View class={`${DOC_COLUMN} gap-4`}>
           <ShimmerBar width="42%" height={22} delay={0} class="rounded-lg corner-squircle" />
@@ -352,7 +352,7 @@ export function DocDraftingSkeleton(props: { show: () => boolean; hasContent?: (
       <View
         testID="doc-drafting-skeleton"
         class="pointer-events-none absolute inset-x-0 bottom-0 z-10 bg-background"
-        style={{ top: topBarHeight(), opacity: backdropOpacity, paddingTop: 48 }}
+        style={{ top: topBarHeight(), opacity: backdropOpacity, paddingTop: 52 }}
       >
         <View class={`${DOC_COLUMN} gap-4`} style={{ opacity: barsOpacity }}>
           <ShimmerBar width="38%" height={24} delay={0} class="rounded-lg corner-squircle" />
@@ -710,7 +710,7 @@ export function DocUpdatePill(props: { doc: MarkdownDoc }) {
     <If when={mounted()}>
       <View
         class="absolute inset-x-0 z-20"
-        style={{ top: topBarHeight() + 12, pointerEvents: "box-none" }}
+        style={{ top: topBarHeight() + 10, pointerEvents: "box-none" }}
       >
         <View class={`${DOC_COLUMN} items-start`} style={{ pointerEvents: "box-none" }}>
           <View

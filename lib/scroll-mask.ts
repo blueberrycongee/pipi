@@ -42,15 +42,17 @@ export const transcriptMaskMetrics = { builds: 0 };
 /**
  * One top-to-bottom mask (`maskImage` takes a single gradient) fading rows out
  * at both ends of what can be read:
- * - Above: on a frameless desktop canvas (`top <= 0`), rows soften gently right
- *   at the top edge (`0` → `16px`, or `TRANSCRIPT_HEAD_FADE` over wallpaper).
- *   When a non-zero system top inset exists (`top > 0`), the fade clears it.
+ * - Above: without a wallpaper the title bar's own glass blurs rows behind it,
+ *   so the fade runs inside the bar (`top - TRANSCRIPT_HEAD_FADE` → `top`) right up to
+ *   its hairline; over a wallpaper the title bar has no band of its own, so the
+ *   bar's whole height stays transparent (`0` → `top`) and rows fade in below
+ *   it (`top` → `top + TRANSCRIPT_HEAD_FADE`), never crossing the title text.
  * - Below: rows fade out as they pass under the composer's top `edge`.
  */
 export function transcriptMask(height: number, top: number, edge: number, overWallpaper: boolean): string {
   transcriptMaskMetrics.builds++;
-  const headStart = top <= 0 ? 0 : overWallpaper ? Math.max(0, top - 4) : Math.max(0, top - TRANSCRIPT_HEAD_FADE);
-  const headEnd = top <= 0 ? (overWallpaper ? TRANSCRIPT_HEAD_FADE : 16) : overWallpaper ? top + TRANSCRIPT_HEAD_FADE : top;
+  const headStart = overWallpaper ? Math.max(0, top - 4) : Math.max(0, top - TRANSCRIPT_HEAD_FADE);
+  const headEnd = overWallpaper ? top + TRANSCRIPT_HEAD_FADE : top;
   const stops = maskRamp(0, 1, headStart, headEnd);
   if (height > headEnd + edge + 24) {
     const footStart = height - (edge + 10);

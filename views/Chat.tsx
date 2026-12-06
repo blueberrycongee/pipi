@@ -78,7 +78,7 @@ import {
 import { backend } from "../store/backend";
 import { readingSize, recentWorkspaces } from "../store/prefs";
 import { isEphemeralWorkspacePath } from "../lib/workspace-path";
-import { focusedPane, isSplitOpen, splitSide } from "../store/split";
+import { focusedPane, isSplitOpen } from "../store/split";
 import { openNewChatTab } from "../store/tabs";
 import { AgentLogo } from "../ui/AgentLogo";
 import { Button } from "../ui/Button";
@@ -134,8 +134,7 @@ import {
   turnDefault,
   turnSay,
 } from "./Rows";
-import { HEADER_BAND, PaneVeil } from "./Wallpaper";
-import { TopDragStrip } from "./WorkspaceChrome";
+import { HEADER_BAND, HeaderBand, PaneVeil } from "./Wallpaper";
 import { DisplayProjector, displayRowIds, displayRowsChangeIndex, stableDisplayRows, type DisplayRow } from "../pi/turns";
 import { resolveAnchor } from "../lib/pip-anchors";
 import { structuralRowMaterializer } from "../lib/structural-rows";
@@ -818,7 +817,7 @@ function PromptJumpPill(props: {
   const images = () => prompt()?.images ?? 0;
   const below = () => prompt()?.below ?? false;
   return (
-    <View class="pointer-events-none absolute inset-x-0 z-20 px-6" style={{ top: props.top }}>
+    <View class="pointer-events-none absolute inset-x-0 z-10 px-6" style={{ top: props.top }}>
       <View class={`${CHAT_STAGE} items-end`}>
         <Presence show={props.visible}>
           <BaseButton
@@ -2758,7 +2757,7 @@ export function Chat() {
                           class="flex-1"
                           contentStyle={{
                             paddingHorizontal: 24,
-                            paddingTop: topBarHeight() + (surface.persona ? personaHeaderClearance() : wallpaper() && !HEADER_BAND ? TRANSCRIPT_HEAD_FADE : 28),
+                            paddingTop: topBarHeight() + (surface.persona ? personaHeaderClearance() : wallpaper() && !HEADER_BAND ? TRANSCRIPT_HEAD_FADE : 12),
                             paddingBottom: isActive() ? foot().end : surface.lastFootEnd,
                           }}
                           accessibilityLabel={isPresented() ? tr("Conversation", "对话") : undefined}
@@ -2841,10 +2840,6 @@ export function Chat() {
       <If when={visualPersona()}>
         <PipReplyFocusLayer track={replyFocusTrack} />
       </If>
-      <TopDragStrip
-        testID={currentView().name === "chat" ? "window-drag-strip" : undefined}
-        reserveRightCaption={!isSplitOpen() || splitSide() === "left"}
-      />
       <If when={visualPersona() && visualScreen() === "transcript" && stage() === undefined}>
         <PersonaHeader
           reading
@@ -2855,6 +2850,7 @@ export function Chat() {
         />
       </If>
       <Waiting show={isLeavingSession() && !hero()} />
+      <HeaderBand show={visualScreen() === "transcript"} height={topBarHeight()} />
       {/* The composer's column: the spacers over and under it are where it stands (`hero`). */}
       <View
         class="pointer-events-none absolute inset-0 z-10"

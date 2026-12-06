@@ -215,9 +215,10 @@ test("read-only document still supports inline AI replies without exposing edit 
   const app = await launch({
     dir,
     files: { [readme]: '# Project\n\n<img src="logo.png" width="80">\n\nOverview paragraph.\n' },
+    tabs: [readme],
   });
   await app.waitFor("text:What are we building?");
-  await app.dropFiles("id:window-drag-strip", [`file://${readme}`]);
+  await app.press("id:tab-0");
   await app.waitFor(EDITOR);
   await app.waitUntil(() => mentions(app, "Read-only"));
 
@@ -295,8 +296,8 @@ test("inline mini-composer adjusts model, thinking effort, and permission mode i
   expect(mentions(app, "GPT-5.1")).toBe(true);
   expect(mentions(app, "High")).toBe(true);
 
-  // Returning to main chat leaves its own original model and effort untouched.
-  await app.press("id:sidebar-new-session");
+  // Main chat tab stays completely untouched on its own original model and effort.
+  await app.press("id:tab-0");
   await app.waitFor("text:What are we building?");
   expect(mentions(app, "Claude Sonnet 4.5")).toBe(true);
   expect(mentions(app, "Medium")).toBe(true);

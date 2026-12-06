@@ -44,7 +44,7 @@ const AVATAR_SIZE = 48;
 const MASCOT_SIZE = 38;
 const NAME_HEIGHT = 28;
 const STACK_GAP = 5;
-const HEADER_TOP = 10;
+const HEADER_TOP = 6;
 const HEADER_BOTTOM_GAP = 12;
 
 const identityHeight = () => AVATAR_SIZE + STACK_GAP + uiRowHeight(NAME_HEIGHT);
@@ -503,7 +503,6 @@ export function PersonaHeader(props: {
       >
         <View
           testID="persona-header-hitarea"
-          desktop={{ windowDrag: false }}
           ref={(node: ViewRef | undefined) => {
             if (props.drawer) drawerCapsule = node;
           }}

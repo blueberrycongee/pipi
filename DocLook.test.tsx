@@ -47,41 +47,38 @@ function hello() { return a; }
 `;
 const launch = (locale = "en-US", colorScheme: "light" | "dark" = "light") => {
   const dir = tempDir(`pipi-doclook-${locale}-${colorScheme}`);
-  return {
-    samplePath: `${dir}/sample.md`,
-    app: open("./Harness.tsx", {
-      width: 1180,
-      height: 780,
-      platform: "macos",
-      locale,
-      colorScheme,
-      storage: {
-        "harness.scenario": "welcome",
-        "harness.distinct": "1",
-        "harness.dataDir": dir,
-        "harness.files": JSON.stringify({
-          [`${dir}/sample.md`]: sample,
-          [`${dir}/docs/note-a.md`]: "# Tab strip brief\n\nWhat the strip is for.\n",
-          [`${dir}/docs/note-b.md`]: "Questions for the review\n\n- one\n",
-        }),
-        "pipi.prefs.v1": JSON.stringify({
-          appearance: colorScheme,
-        }),
-      },
-    }),
-  };
+  return open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale,
+    colorScheme,
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.distinct": "1",
+      "harness.dataDir": dir,
+      "harness.files": JSON.stringify({
+        [`${dir}/sample.md`]: sample,
+        [`${dir}/docs/note-a.md`]: "# Tab strip brief\n\nWhat the strip is for.\n",
+        [`${dir}/docs/note-b.md`]: "Questions for the review\n\n- one\n",
+      }),
+      "pipi.prefs.v1": JSON.stringify({
+        appearance: colorScheme,
+        openTabs: [{ kind: "doc", ref: `${dir}/sample.md` }],
+      }),
+    },
+  });
 };
 const EDITOR = "label:Document";
 
 test("look", async () => {
-  const launched = launch();
-  const app = await launched.app;
+  const app = await launch();
   await app.waitFor("text:What are we building?");
   // Open an existing conversation so the destination menu has both New Session and a named open session.
   await app.press("id:sidebar-recents >> text:Refactor the transcript reducer");
   await app.waitFor("label:Conversation >> text:Refactor the transcript reducer");
 
-  await app.dropFiles("id:window-drag-strip", [`file://${launched.samplePath}`]);
+  await app.press("id:tab-0");
   await app.waitFor("id:doc-editor");
   await app.wait(800);
   await app.screenshot(".nsh/shots/doc-full.png");
@@ -113,7 +110,7 @@ test("look", async () => {
   await app.keyboard.press("right");
 
   // Taken explicitly to a new session: a card on the composer, the words still in the document.
-  await app.rightClick("id:sidebar-docs >> text:Tab strip brief");
+  await app.rightClick("id:tab-2");
   await app.chooseMenuItem("New Session with Document");
   await app.waitFor("id:composer-doc");
   await app.wait(600);
@@ -134,7 +131,7 @@ test("look", async () => {
 });
 
 test("a long draft is offered a document and remembers its origin session", async () => {
-  const app = await launch("zh-CN").app;
+  const app = await launch("zh-CN");
   await app.waitFor("id:sidebar-new-session");
   await app.wait(400);
   await app.type(
@@ -171,20 +168,20 @@ test("a file the editor cannot keep whole is shown read-only", async () => {
       "harness.distinct": "1",
       "harness.dataDir": dir,
       "harness.files": JSON.stringify({ [readme]: '# Project\n\n<img src="logo.png" width="80">\n\nWhat it is, in a paragraph.\n' }),
+      "pipi.prefs.v1": JSON.stringify({ openTabs: [{ kind: "doc", ref: readme }] }),
     },
   });
   await app.waitFor("text:What are we building?");
-  await app.dropFiles("id:window-drag-strip", [`file://${readme}`]);
+  await app.press("id:tab-0");
   await app.waitFor("id:doc-editor");
   await app.wait(600);
   await app.screenshot(".nsh/shots/doc-readonly.png");
 });
 
 test("dark look", async () => {
-  const launched = launch("en-US", "dark");
-  const app = await launched.app;
+  const app = await launch("en-US", "dark");
   await app.waitFor("text:What are we building?");
-  await app.dropFiles("id:window-drag-strip", [`file://${launched.samplePath}`]);
+  await app.press("id:tab-0");
   await app.waitFor("id:doc-editor");
   await app.wait(800);
   await app.screenshot(".nsh/shots/doc-full-dark.png");

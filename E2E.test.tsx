@@ -10,7 +10,14 @@ import { expect, open, test } from "nsh/test";
 const shot = (name: string) => `.nsh/shots/${name}.png`;
 
 async function launch(colorScheme: "dark" | "light" = "dark") {
-  const app = await open("./App.tsx", { width: 1180, height: 780, locale: "en-US", colorScheme });
+  const app = await open("./App.tsx", {
+    width: 1180,
+    height: 780,
+    locale: "en-US",
+    colorScheme,
+    network: "live",
+    storage: { "pipi.prefs.v1": JSON.stringify({ onboardingCompleted: true }) },
+  });
   await app.wait(2500);
   if (app.texts().some((text) => text.includes("desktops only"))) return undefined;
   return app;

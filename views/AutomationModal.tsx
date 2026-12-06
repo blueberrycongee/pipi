@@ -360,7 +360,7 @@ function RecentRuns(props: { trigger: Trigger }) {
                   const id = target();
                   if (!id) return;
                   closeAutomationModal();
-                  openDaemonSessionTab(id);
+                  openDaemonSessionTab(id, { newTab: true });
                 }}
                 class={`-mx-2 ${uiMinHeight(28)} flex-row items-center gap-1.5 rounded-md corner-squircle px-2 ${FOCUS_RING} ${reachable() ? `${PRESS} hover:bg-accent` : ""}`}
               >

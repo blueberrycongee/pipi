@@ -18,10 +18,18 @@ import {
 } from "./app";
 import { ensureDoc } from "./docs";
 import {
+  activeTabId,
+  chatTabSession,
+  chatTabTitle,
+  isDraftRef,
   openDaemonSessionTab,
   openDocTab,
   openSessionTab,
+  openTabs,
   registerSplitDocPathReader,
+  selectTab,
+  tabId,
+  type OpenTab,
 } from "./tabs";
 
 /**
@@ -29,9 +37,9 @@ import {
  *
  * A split lays a second live surface (chat session or Markdown document)
  * alongside the primary workspace on the `"left"` or `"right"` edge.
- * Dragging a row out of the sidebar into the main workspace activates two
- * dashed drop zones ("Add left split" / "Add right split"); dropping on either
- * side opens the split immediately.
+ * Dragging a row out of the sidebar or a pill down from the tab strip into
+ * the main workspace activates two dashed drop zones ("Add left split" /
+ * "Add right split"); dropping on either side opens the split immediately.
  */
 
 export type SplitSide = "left" | "right";
@@ -70,7 +78,7 @@ export interface WorkspaceBounds {
 }
 
 export interface SplitDragState {
-  source: "sidebar";
+  source: "sidebar" | "tab";
   target: SplitTarget;
   title: string;
   agentId?: string;
@@ -170,6 +178,29 @@ function isPrimarySurface(target: SplitTarget): boolean {
   return false;
 }
 
+/** Converts an `OpenTab` into a `SplitTarget`. */
+export function splitTargetFromTab(tab: OpenTab): SplitTarget {
+  if (tab.kind === "doc") return { kind: "doc", path: tab.ref };
+  if (isDraftRef(tab.ref)) {
+    const cwd = untracked(activeProjectPath) || untracked(workspacePath) || lastProject();
+    return { kind: "chat", ref: `split-draft:${++splitDraftSeq}`, cwd, agentId: untracked(activeAgentId) };
+  }
+  const ds = chatTabSession(tab);
+  const daemonId = tab.ref.startsWith("daemon:") ? tab.ref.slice("daemon:".length) : ds?.id;
+  const file = tab.ref.startsWith("daemon:") ? (ds?.file ?? tab.file) : tab.ref;
+  const summary = file ? findKnownSessionSummary(file) : undefined;
+  return {
+    kind: "chat",
+    ref: file || tab.ref,
+    file,
+    daemonId,
+    ...(ds?.persona ? { personaId: ds.personaId ?? "default" } : {}),
+    cwd: ds?.cwd ?? (untracked(activeProjectPath) || untracked(workspacePath)),
+    agentId: ds?.agentId ?? summary?.agentId,
+    title: chatTabTitle(tab),
+  };
+}
+
 /** Builds a fresh chat `SplitTarget` in `cwd` (defaults to the active project). */
 export function newChatSplitTarget(cwd?: string): SplitTarget {
   const active = untracked(activeProjectPath) || untracked(workspacePath);
@@ -182,18 +213,36 @@ export function newChatSplitTarget(cwd?: string): SplitTarget {
   };
 }
 
+/** True when `tab` (from TabBar) is the surface currently shown in the split pane. */
+export function isTabInSplit(tab: OpenTab): boolean {
+  const cur = split();
+  if (!cur) return false;
+  if (cur.target.kind === "doc") return tab.kind === "doc" && tab.ref === cur.target.path;
+  if (tab.kind !== "chat" || isDraftRef(tab.ref)) return false;
+  if (cur.target.file && (tab.ref === cur.target.file || tab.file === cur.target.file)) return true;
+  const id = tab.ref.startsWith("daemon:") ? tab.ref.slice("daemon:".length) : chatTabSession(tab)?.id;
+  return Boolean(cur.target.daemonId && id && cur.target.daemonId === id);
+}
+
 /**
  * Opens `target` in the split pane on `side` (`"left"` or `"right"`).
  *
  * If `target` is already the primary pane's active surface:
- * - for a chat, the primary pane starts a fresh session so the dragged surface
- *   moves cleanly into the requested split;
- * - for a document, the split opens a fresh chat beside it.
+ * - when another tab is open on the strip, the primary pane switches to that
+ *   neighbour so the dragged surface moves cleanly into the requested split;
+ * - when it is the only open surface, the primary pane starts a fresh session
+ *   so the dragged surface itself still opens in the requested split.
  */
 export function openSplit(target: SplitTarget, side: SplitSide = "right") {
   let effective = target;
   if (isPrimarySurface(target)) {
-    if (target.kind === "chat") {
+    const active = untracked(activeTabId);
+    const others = untracked(openTabs).filter((t) => tabId(t) !== active);
+    if (others.length > 0) {
+      selectTab(others[0]);
+    } else if (target.kind === "chat") {
+      // The dragged surface itself is the split's content. With no neighbour
+      // tab to land on, the primary pane starts a fresh session instead.
       void newSession();
     } else {
       effective = newChatSplitTarget(undefined);
@@ -207,10 +256,16 @@ export function openSplit(target: SplitTarget, side: SplitSide = "right") {
   });
 }
 
-/** Opens a fresh chat session in the split pane, or closes split if already open. */
+/** Opens a fresh chat session in the split pane, or toggles split closed if already open when `toggle` is set. */
 export function toggleSplitView(side: SplitSide = "right") {
   if (untracked(split)) {
     closeSplit();
+    return;
+  }
+  const active = untracked(activeTabId);
+  const other = untracked(openTabs).find((t) => tabId(t) !== active);
+  if (other) {
+    openSplit(splitTargetFromTab(other), side);
     return;
   }
   openSplit(newChatSplitTarget(), side);
@@ -248,19 +303,19 @@ export function promoteSplitToPrimary(liveRef?: { file?: string; daemonId?: stri
   const target = cur.target;
   closeSplit();
   if (target.kind === "doc") {
-    openDocTab(target.path);
+    openDocTab(target.path, { newTab: true });
     return;
   }
   const daemonId = liveRef?.daemonId ?? target.daemonId;
   const file = liveRef?.file ?? target.file;
   if (daemonId && daemonSessionOfId(daemonId)) {
-    openDaemonSessionTab(daemonId);
+    openDaemonSessionTab(daemonId, { newTab: true });
     return;
   }
   if (file) {
     const held = daemonSessionByFile(file);
-    if (held) openDaemonSessionTab(held.id);
-    else void openSessionTab(file, liveRef?.cwd ?? target.cwd, { agentId: liveRef?.agentId ?? target.agentId });
+    if (held) openDaemonSessionTab(held.id, { newTab: true });
+    else void openSessionTab(file, liveRef?.cwd ?? target.cwd, { newTab: true, agentId: liveRef?.agentId ?? target.agentId });
   }
 }
 
@@ -288,10 +343,10 @@ export function isPointInWorkspace(x: number, y: number): boolean {
   return x >= rect.left - 8 && x <= rect.left + rect.width + 8 && y >= rect.top && y <= rect.top + rect.height + 8;
 }
 
-/** Begins a cross-region split drag handed off from Sidebar. */
+/** Begins a cross-region split drag handed off from Sidebar or TabBar. */
 export function startSplitDrag(
   info: {
-    source: "sidebar";
+    source: "sidebar" | "tab";
     target: SplitTarget;
     title: string;
     agentId?: string;

@@ -30,6 +30,13 @@ async function openPipDrawer(app: Launched) {
   await app.waitUntil(() => app.shows("id:persona-info-drawer"));
 }
 
+/** How many tabs the strip holds (`tab-<index>` pills). */
+const tabCount = (app: Launched) => {
+  let n = 0;
+  while (app.count(`id:tab-${n}`) > 0) n++;
+  return n;
+};
+
 const said = (app: Launched, text: string) => app.texts().includes(text);
 /** A drawer row shows these words (its name or its status line). */
 const rowSays = (app: Launched, id: string, text: string) => app.count(`id:persona-drawer-automation-${id} >> text:${text}`) === 1;
@@ -64,7 +71,7 @@ const persona = (personaId: string, title: string, createdAt: number) => ({
 });
 const PIP = () => JSON.stringify([persona("default", "Pip", Date.now() - 90_000)]);
 
-test("Automations has no tab, no sidebar row and no shortcut of its own: nothing mounted at boot, not in Settings or the palette, and a saved Automations tab is ignored", async () => {
+test("Automations has no tab, no sidebar row and no shortcut of its own: nothing mounted at boot, not in Settings, the palette or the + menu, and a saved Automations tab is dropped", async () => {
   const saved = JSON.stringify({ openTabs: [{ kind: "automations", ref: "" }, { kind: "chat", ref: "" }] });
   const app = await launch({ "pipi.prefs.v1": saved });
   await app.waitFor("text:What are we building?");
@@ -76,11 +83,13 @@ test("Automations has no tab, no sidebar row and no shortcut of its own: nothing
   expect(app.count("id:sidebar-new-session")).toBe(1);
   expect(app.count("label:Settings")).toBe(1);
   expect(app.count("label:pipi on GitHub")).toBe(1);
-  expect(app.count("id:tabbar")).toBe(0);
+  // The strip came back without the retired tab.
+  expect(tabCount(app)).toBe(1);
   expect(said(app, "Automations")).toBe(false);
 
   await app.keyboard.press("mod+shift+a");
   await app.wait(300);
+  expect(tabCount(app)).toBe(1);
   expect(said(app, "Automations")).toBe(false);
 
   await app.press("label:Settings");
@@ -88,6 +97,11 @@ test("Automations has no tab, no sidebar row and no shortcut of its own: nothing
   expect(app.count("id:settings-nav-automations")).toBe(0);
   await app.keyboard.press("escape");
   await app.waitUntil(() => app.count("id:settings-nav-general") === 0);
+
+  await app.rightClick("id:tab-new");
+  await app.waitUntil(() => Boolean(app.menu()));
+  expect((app.menu() ?? []).map((item: { label: string }) => item.label)).not.toContain("Automations");
+  await app.keyboard.press("escape");
 
   await app.keyboard.press("mod+k");
   await app.type("label:Commands", "触发器");

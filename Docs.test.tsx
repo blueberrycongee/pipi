@@ -95,9 +95,9 @@ test("'/' lists blocks; the arrows move and Enter picks — every time", async (
 test("changing body size restyles the open document without editing its words", async () => {
   const dir = freshDir();
   const path = `${dir}/plan.md`;
-  const app = await launch({ dir, files: { [path]: "Notes for tomorrow\n" } });
+  const app = await launch({ dir, files: { [path]: "Notes for tomorrow\n" }, tabs: [path] });
   await app.waitFor("text:What are we building?");
-  await app.dropFiles("id:window-drag-strip", [`file://${path}`]);
+  await app.press("id:tab-0");
   await app.waitFor(EDITOR);
   const line = "id:doc-editor >> text:Notes for tomorrow";
   expect(app.spanStyle(line).fontSize).toBe(14);
@@ -175,18 +175,18 @@ test("sidebar top stays pure (New session only); documents live in their own gro
   await app.press("id:sidebar-docs-action");
   await app.wait(300);
   expect(app.count(`${DOCS} >> text:Untitled`)).toBe(1);
-  expect(app.count("id:tabbar")).toBe(0);
+  expect(app.count("id:tab-2")).toBe(0);
 });
 
-test("a closed document stays in Documents, a press away", async () => {
+test("a document whose tab is closed stays in Documents, a press away", async () => {
   const app = await launch();
   await newNote(app);
   await app.type(EDITOR, "Reading list");
   await app.waitFor(`${DOCS} >> text:Reading list`);
   expect(app.count(`${RECENT} >> text:Reading list`)).toBe(0);
 
-  await app.press("id:sidebar-new-session");
-  await app.waitUntil(() => app.count("id:doc-editor") === 0);
+  await app.press("id:tab-1 >> label:Close tab");
+  await app.waitUntil(() => app.count("id:tab-1") === 0);
   await app.wait(300);
   expect(app.count(`${DOCS} >> text:Reading list`)).toBe(1);
 
@@ -280,19 +280,17 @@ test("a document nobody wrote in leaves nothing behind", async () => {
   await app.waitFor(`${DOCS} >> text:Untitled`);
   await app.type(EDITOR, "# ");
   await app.wait(1000);
-  // In single-stage mode, closing the blank note via ⌘W cleans it up cleanly.
-  await app.press("label:Collapse Workspaces");
-  await app.keyboard.press("mod+w");
-  await app.waitUntil(() => app.count("id:doc-editor") === 0);
+  await app.press("id:tab-1 >> label:Close tab");
+  await app.waitUntil(() => app.count("id:tab-1") === 0);
   await app.wait(400);
   expect(app.count(`${DOCS} >> text:Untitled`)).toBe(0);
 });
 
-test("legacy openTabs prefs for an unwritten note leave no phantom document behind", async () => {
+test("a tab on a note nobody wrote in does not come back with the app", async () => {
   const dir = freshDir();
   const app = await launch({ dir, tabs: [`${dir}/docs/note-2020-01-01.md`] });
   await app.waitFor("text:What are we building?");
-  expect(app.count("id:tabbar")).toBe(0);
+  await app.waitUntil(() => app.count("id:tab-1") === 0);
   expect(app.count(`${DOCS} >> text:Untitled`)).toBe(0);
 });
 
@@ -333,25 +331,25 @@ test("Settings shows the documents folder, switches to a custom folder, and rese
 
 test("Save As writes the document with front matter intact to the chosen path", async () => {
   const dir = freshDir();
-  const post = `${dir}/docs/draft.md`;
+  const post = `${dir}/draft.md`;
   const exported = `${dir}/exported/final-post.md`;
   const app = await launch({
     dir,
     pickedSaveFile: exported,
     files: { [post]: "---\ntitle: Draft\n---\n\n# My Post\n\nBody.\n" },
+    tabs: [post],
   });
   await app.waitFor("text:What are we building?");
-  await app.waitFor(`${DOCS} >> text:My Post`);
-  await app.press(`${DOCS} >> text:My Post`);
+  await app.press("id:tab-0");
   await app.waitFor(EDITOR);
   await app.keyboard.press("mod+down");
   await app.type(EDITOR, " Polished.");
 
-  await app.rightClick(`${DOCS} >> text:My Post`);
+  await app.rightClick("id:tab-0");
   await app.chooseMenuItem("Save As…");
   await app.waitUntil(() => mentions(app, "Saved as final-post.md"));
 
-  await app.press("id:sidebar-new-session");
+  await app.keyboard.press("mod+l");
   await app.type(COMPOSER, `recite ${exported}`);
   await app.submit(COMPOSER);
   await app.waitUntil(() => mentions(app, "title: Draft") && mentions(app, "Body. Polished."), { timeout: 8000 });
@@ -363,6 +361,7 @@ test("a document's foot opens it in the person's editor; Settings holds the same
   const app = await launch({
     dir,
     files: { [post]: "# My Post\n\nBody.\n" },
+    tabs: [post],
     editors: [
       { id: "typora", name: "Typora", kind: "markdown" },
       { id: "cursor", name: "Cursor", kind: "code" },
@@ -372,7 +371,7 @@ test("a document's foot opens it in the person's editor; Settings holds the same
   const preferred = () => JSON.parse(app.storage()["pipi.prefs.v1"]).externalEditor;
   const menu = () => app.menu() ?? [];
   await app.waitFor("text:What are we building?");
-  await app.dropFiles("id:window-drag-strip", [`file://${post}`]);
+  await app.press("id:tab-0");
   await app.waitFor(EDITOR);
 
   // The button ends the foot's line, clear of the floating orb above it.
@@ -391,11 +390,11 @@ test("a document's foot opens it in the person's editor; Settings holds the same
   await app.press("id:editor-open");
   await app.waitUntil(() => opened().length === 1);
   expect(opened()[0]).toEqual({ editor: "typora", path: post });
-  await app.press("id:sidebar-new-session");
+  await app.keyboard.press("mod+l");
   await app.type(COMPOSER, `recite ${post}`);
   await app.submit(COMPOSER);
   await app.waitUntil(() => mentions(app, "Body. Polished."), { timeout: 8000 });
-  await app.dropFiles("id:window-drag-strip", [`file://${post}`]);
+  await app.press("id:tab-0");
   await app.waitFor(EDITOR);
 
   // A document is already in pipi: its list offers only the ways out.
@@ -447,22 +446,21 @@ test("⌘↵ in a document does nothing — never jumps to a hidden session", as
   expect(app.count("id:composer-doc")).toBe(0);
 });
 
-test("a document's sidebar menu sends it to a clean New Session or the active open session", async () => {
+test("a document's tab menu sends it to a clean New Session or a named open session", async () => {
   const dir = freshDir();
   const app = await launch({ dir });
   await app.waitFor("text:What are we building?");
 
-  // Open an existing conversation so it stays underneath a New Document.
+  // Open an existing conversation so it stays on the strip beside a New Document.
   await app.press(`${RECENT} >> text:Refactor the transcript reducer`);
   await app.waitFor("label:Conversation >> text:Refactor the transcript reducer");
 
   await app.keyboard.press("mod+shift+n");
   await app.waitFor(EDITOR);
   await app.type(EDITOR, "Ship the tabs on Friday, in snake_case and <xml> as written");
-  await app.waitFor(`${DOCS} >> text:Ship the tabs on Friday, in snake_case and <xml> as written`);
 
-  // Choose New Session on the document's sidebar menu: lands on a clean fresh session (not inside Refactor).
-  await app.rightClick(`${DOCS} >> text:Ship the tabs on Friday, in snake_case and <xml> as written`);
+  // Choose New Session on the tab's menu: lands on a clean fresh session (not inside Refactor).
+  await app.rightClick("id:tab-1");
   await app.chooseMenuItem("New Session with Document");
   await app.waitFor("id:composer-doc");
   await app.waitFor("text:What are we building?");
@@ -474,10 +472,10 @@ test("a document's sidebar menu sends it to a clean New Session or the active op
   expect(app.count("id:message-doc")).toBe(0);
   expect(app.count("id:composer-doc")).toBe(0);
 
-  // Open Refactor, then send the same document explicitly to Refactor via the sidebar menu.
-  await app.press(`${RECENT} >> text:Refactor the transcript reducer`);
-  await app.waitFor("label:Conversation >> text:Refactor the transcript reducer");
-  await app.rightClick(`${DOCS} >> text:Ship the tabs on Friday, in snake_case and <xml> as written`);
+  // Now take the same document explicitly to the named existing session (Refactor stays at tab-0).
+  await app.press("id:tab-1");
+  await app.waitFor(EDITOR);
+  await app.rightClick("id:tab-1");
   await app.chooseMenuItem("Add to “Refactor the transcript reducer”");
   await app.waitFor("id:composer-doc");
   await app.waitFor("label:Conversation >> text:Refactor the transcript reducer");
@@ -497,8 +495,7 @@ test("an unsent draft in the composer is offered as Current Draft without losing
   await app.press("id:sidebar-docs-action");
   await app.waitFor(EDITOR);
   await app.type(EDITOR, "The rest of it");
-  await app.waitFor(`${DOCS} >> text:The rest of it`);
-  await app.rightClick(`${DOCS} >> text:The rest of it`);
+  await app.rightClick("id:tab-1");
   await app.chooseMenuItem("Add to Current Draft");
   await app.waitFor("id:composer-doc");
   await app.wait(300);
@@ -562,10 +559,10 @@ test("mouse drag selection keeps bubble hidden mid-drag and reveals immediately 
     files: {
       [path]: "# Drag Smoothness\n\nFirst paragraph with enough words to drag cleanly.\n\nSecond paragraph below it.\n",
     },
+    tabs: [path],
   });
   await app.waitFor("text:What are we building?");
-  await app.waitFor(`${DOCS} >> text:Drag Smoothness`);
-  await app.press(`${DOCS} >> text:Drag Smoothness`);
+  await app.press("id:tab-0");
   await app.waitFor(EDITOR);
   await app.wait(250);
 
@@ -587,9 +584,7 @@ test("a document attached is sent as it reads when sent", async () => {
   await app.waitFor("id:composer-doc");
   await app.press("id:composer-doc >> label:First thought");
   await app.waitFor(EDITOR);
-  await app.keyboard.press("mod+down");
   await app.type(EDITOR, ", and a second");
-  await app.press("label:Collapse Workspaces");
   await app.keyboard.press("mod+l");
   await app.waitFor("id:composer-doc");
   await app.submit(COMPOSER);
@@ -700,15 +695,15 @@ test("typed while the agent writes: both stand, on screen and on disk", async ()
 test("a file's front matter is kept as written through an edit", async () => {
   const dir = freshDir();
   const post = `${dir}/post.md`;
-  const app = await launch({ dir, files: { [post]: "---\ntitle: Hello\ntags: [a, b]\n---\n\n# Hello\n\nBody.\n" } });
+  const app = await launch({ dir, files: { [post]: "---\ntitle: Hello\ntags: [a, b]\n---\n\n# Hello\n\nBody.\n" }, tabs: [post] });
   await app.waitFor("text:What are we building?");
-  await app.dropFiles("id:window-drag-strip", [`file://${post}`]);
+  await app.press("id:tab-0");
   await app.waitFor(EDITOR);
   expect(mentions(app, "title: Hello")).toBe(false);
   await app.keyboard.press("mod+down");
   await app.type(EDITOR, " More.");
   await app.wait(1200);
-  await app.press("id:sidebar-new-session");
+  await app.keyboard.press("mod+l");
   await app.type(COMPOSER, `recite ${post}`);
   await app.submit(COMPOSER);
   await app.waitUntil(() => mentions(app, "title: Hello\ntags: [a, b]\n---\n\n# Hello\n\nBody. More."), { timeout: 8000 });
@@ -717,9 +712,9 @@ test("a file's front matter is kept as written through an edit", async () => {
 test("a file holding what the editor cannot keep is shown, not rewritten", async () => {
   const dir = freshDir();
   const readme = `${dir}/README.md`;
-  const app = await launch({ dir, files: { [readme]: '# Project\n\n<img src="logo.png" width="80">\n\nText.\n' } });
+  const app = await launch({ dir, files: { [readme]: '# Project\n\n<img src="logo.png" width="80">\n\nText.\n' }, tabs: [readme] });
   await app.waitFor("text:What are we building?");
-  await app.dropFiles("id:window-drag-strip", [`file://${readme}`]);
+  await app.press("id:tab-0");
   await app.waitFor(EDITOR);
   await app.waitUntil(() => mentions(app, "Read-only"));
   await app.keyboard.press("mod+down");

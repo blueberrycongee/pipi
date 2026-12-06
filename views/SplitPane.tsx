@@ -66,7 +66,6 @@ import { personaAdapterRunSummary, PersonaRunPanel, type PersonaEngineAdapter } 
 import { PipWorkingFooter, type PipPresenceScope } from "./PipPresence";
 import { PipThrowLayer } from "./PipThrowLayer";
 import { HEADER_BAND } from "./Wallpaper";
-import { TopDragStrip } from "./WorkspaceChrome";
 import {
   createSmsThrowSurface,
   noteThrowFootEnd,
@@ -1712,7 +1711,7 @@ function SplitChatView(props: { chat: SplitChatController; proseBucket: number }
               class="min-h-0 flex-1"
               contentStyle={{
                 paddingHorizontal: 20,
-                paddingTop: topBarHeight() + (persona() ? personaHeaderClearance() : wallpaper() && !HEADER_BAND ? TRANSCRIPT_HEAD_FADE : 28),
+                paddingTop: topBarHeight() + (persona() ? personaHeaderClearance() : wallpaper() && !HEADER_BAND ? TRANSCRIPT_HEAD_FADE : 12),
                 paddingBottom: foot().end,
               }}
               footer={
@@ -1782,7 +1781,6 @@ function SplitChatView(props: { chat: SplitChatController; proseBucket: number }
         }}
       />
 
-      <TopDragStrip testID="split-window-drag-strip" reserveRightCaption={splitSide() === "right"} />
       <If when={persona() && hasRows()}>
         <PersonaHeader
           reading
@@ -1891,7 +1889,7 @@ export function SplitPane() {
             {/* Pane body: document editor or live chat */}
             <View class="relative min-h-0 flex-1">
               {target().kind === "doc" ? (
-                <DocEditor path={(target() as Extract<SplitTarget, { kind: "doc" }>).path} inSplit />
+                <DocEditor path={(target() as Extract<SplitTarget, { kind: "doc" }>).path} />
               ) : (
                 <If when={chat()}>{(c) => (proseBucket() !== undefined ? <SplitChatView chat={c()} proseBucket={proseBucket()!} /> : null)}</If>
               )}

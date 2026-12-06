@@ -2239,6 +2239,16 @@ function ShortcutsPage() {
       <SettingGroup title={tr("App", "应用")}>
         <ShortcutRow title={tr("Command palette", "命令面板")} caps={<Kbd keys="mod+k" />} />
         <Rule />
+        <ShortcutRow
+          title={tr("Next and previous tab", "下一个与上一个标签页")}
+          caps={
+            <>
+              <Kbd keys="mod+shift+]" />
+              <Kbd keys="mod+shift+[" />
+            </>
+          }
+        />
+        <Rule />
         <ShortcutRow title={tr("Settings", "设置")} caps={<Kbd keys="mod+," />} />
         <Rule />
         <ShortcutRow title={tr("Super Agent Panel", "Super Agent 面板")} caps={<Kbd keys="mod+shift+i" />} />
@@ -2248,8 +2258,8 @@ function ShortcutsPage() {
         <ShortcutRow title={tr("Random wallpaper", "随机切换壁纸")} caps={<Kbd keys="mod+u" />} />
         <Rule />
         <ShortcutRow
-          title={tr("Close document or window", "关闭文档或窗口")}
-          description={tr("Closes the open document, or the window when in chat.", "关闭当前文档，或在对话中关闭窗口。")}
+          title={tr("Close tab", "关闭标签页")}
+          description={tr("The window, when only one tab is open.", "只剩一个标签页时关闭窗口。")}
           caps={<Kbd keys="mod+w" />}
         />
         <Rule />

@@ -148,13 +148,57 @@ function spawnDaemon(home) {
   try {
     expandedPathEnv();
   } catch {}
-  const child = spawn(pipiNodeExecutable(), [DAEMON, "--home", home], {
+  const args = [DAEMON, "--home", home];
+  if (process.platform === "win32") spawnOutsideJob(pipiNodeExecutable(), args, () => spawnDetached(args));
+  else spawnDetached(args);
+}
+
+function spawnDetached(args) {
+  const child = spawn(pipiNodeExecutable(), args, {
     detached: true,
     stdio: "ignore",
     env: process.env,
     windowsHide: true,
   });
   child.unref();
+}
+
+// A Windows host may run this launcher in a job object that ends every process
+// in it, detached ones included, once the launcher exits (nsh does). WMI starts
+// the daemon outside any job, with this process's environment.
+const WMI_CREATE = [
+  "$ErrorActionPreference = 'Stop'",
+  "$command = $env:PIPI_DAEMON_COMMAND; $cwd = $env:PIPI_DAEMON_CWD",
+  "Remove-Item Env:PIPI_DAEMON_COMMAND, Env:PIPI_DAEMON_CWD",
+  '$vars = [string[]](Get-ChildItem Env: | ForEach-Object { "$($_.Name)=$($_.Value)" })',
+  "$startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0; CreateFlags = [uint32]8; EnvironmentVariables = $vars }",
+  "$result = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $command; CurrentDirectory = $cwd; ProcessStartupInformation = $startup }",
+  "if ($result.ReturnValue -ne 0) { exit 1 }",
+].join("\n");
+
+function spawnOutsideJob(command, args, fallback) {
+  const systemRoot = process.env.SystemRoot || process.env.windir || "C:\\Windows";
+  const powershell = path.win32.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  let fellBack = false;
+  const fallBack = () => {
+    if (fellBack) return;
+    fellBack = true;
+    fallback();
+  };
+  const launcher = spawn(powershell, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(WMI_CREATE, "utf16le").toString("base64")], {
+    stdio: "ignore",
+    env: { ...process.env, PIPI_DAEMON_COMMAND: [command, ...args].map(windowsQuote).join(" "), PIPI_DAEMON_CWD: process.cwd() },
+    windowsHide: true,
+  });
+  launcher.once("error", fallBack);
+  launcher.once("exit", (code) => {
+    if (code !== 0) fallBack();
+  });
+}
+
+/** Quotes one argument the way the Windows C runtime splits a command line. */
+export function windowsQuote(arg) {
+  return `"${String(arg).replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
 }
 
 /**

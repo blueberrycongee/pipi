@@ -1,4 +1,4 @@
-import { cleanup, effect, signal, untracked, windowSize } from "nsh";
+import { cleanup, effect, platform, signal, untracked, windowSize } from "nsh";
 import type { ViewStyle } from "nsh";
 
 /** How long after the last resize input the glass materials come back. */
@@ -13,12 +13,15 @@ let sashTimer: ReturnType<typeof setTimeout> | undefined;
 export const resizeBurstActive = () => windowResizeBurst() || sashResizeBurst();
 
 /**
- * A glass material while its surface is resizing repaints a blurred copy of
- * everything behind it on every frame. The glass surfaces already carry a
- * translucent tint of their own, so during the burst they keep that tint and
- * drop only the blur; the material returns after the input rests.
+ * A backdrop-filter blur while its surface is resizing repaints a blurred copy
+ * of everything behind it on every frame. On macOS, native Liquid Glass
+ * (`NSGlassEffectView` via `glassEffect`) is hardware-composited and must stay
+ * mounted through window and split-sash resizes so glass surfaces never flash
+ * off and back on; pure `backdropFilter`-only surfaces (and non-macOS frosted
+ * blurs) still drop during the burst and return after the input rests.
  */
 export function glassDuringResize<T extends ViewStyle | undefined>(style: T): T | undefined {
+  if (platform.os === "macos" && style?.glassEffect) return style;
   return resizeBurstActive() ? undefined : style;
 }
 

@@ -1647,6 +1647,7 @@ function sessionMenuItems(session: SessionSummary, cwd: string): MenuItem[] {
   if (isSessionArchived(session.path)) {
     return [
       { label: tr("Open", "打开"), onSelect: () => void openSessionTab(session.path, cwd) },
+      { label: tr("Open in New Tab", "在新标签页中打开"), onSelect: () => void openSessionTab(session.path, cwd, { newTab: true }) },
       { label: tr("Split Right", "向右分屏"), onSelect: () => openSplit(splitTarget, "right") },
       { label: tr("Split Left", "向左分屏"), onSelect: () => openSplit(splitTarget, "left") },
       { type: "separator" },
@@ -1664,6 +1665,7 @@ function sessionMenuItems(session: SessionSummary, cwd: string): MenuItem[] {
   }
   return [
     { label: tr("Open", "打开"), onSelect: () => void openSessionTab(session.path, cwd) },
+    { label: tr("Open in New Tab", "在新标签页中打开"), onSelect: () => void openSessionTab(session.path, cwd, { newTab: true }) },
     { label: tr("Split Right", "向右分屏"), onSelect: () => openSplit(splitTarget, "right") },
     { label: tr("Split Left", "向左分屏"), onSelect: () => openSplit(splitTarget, "left") },
     { type: "separator" },
@@ -1681,18 +1683,18 @@ function sessionMenuItems(session: SessionSummary, cwd: string): MenuItem[] {
   ];
 }
 
-function startNewSession() {
-  void openNewSessionTab();
+function startNewSession(newTab = false) {
+  void openNewSessionTab({ newTab });
 }
 
-function startNewSessionFromRecents() {
+function startNewSessionFromRecents(newTab = false) {
   setGroupCollapsed("recents", false);
   explicitDraftGroup = "recents";
   draftGroup.set("recents");
-  void openNewSessionTab();
+  void openNewSessionTab({ newTab });
 }
 
-function startNewChat() {
+function startNewChat(newTab = false) {
   const cwd = chatFolder();
   if (isWorkspaceCollapsed(cwd)) {
     setGroupCollapsed("recents", false);
@@ -1703,10 +1705,10 @@ function startNewChat() {
     explicitDraftGroup = "workspaces";
     draftGroup.set("workspaces");
   }
-  void openNewChatTab();
+  void openNewChatTab({ newTab });
 }
 
-function startNewSessionIn(cwd: string) {
+function startNewSessionIn(cwd: string, newTab = false) {
   if (isWorkspaceCollapsed(cwd)) {
     setGroupCollapsed("recents", false);
     explicitDraftGroup = "recents";
@@ -1715,7 +1717,7 @@ function startNewSessionIn(cwd: string) {
     explicitDraftGroup = "workspaces";
     draftGroup.set("workspaces");
   }
-  void openNewSessionTab({ cwd });
+  void openNewSessionTab({ newTab, cwd });
 }
 
 /**
@@ -2027,9 +2029,9 @@ function ChatWorkspaceRow(props: { first: boolean }) {
       !collapsedUnread(),
   );
 
-  const openChat = () => {
+  const openChat = (newTab = false) => {
     if (collapsed()) setWorkspaceCollapsed(cwd(), false);
-    startNewChat();
+    startNewChat(newTab);
   };
 
   return (
@@ -2058,14 +2060,14 @@ function ChatWorkspaceRow(props: { first: boolean }) {
           testID="sidebar-chat-workspace"
           onPress={(e: PressEvent) => {
             if (isModPress(e)) {
-              openChat();
+              openChat(true);
               return;
             }
             if (hasChildren()) toggleProject(cwd());
-            else openChat();
+            else openChat(false);
           }}
           onMouseUp={(e: MouseEvent) => {
-            if (e.button === "middle") openChat();
+            if (e.button === "middle") openChat(true);
           }}
           accessibilityLabel={
             hasChildren()
@@ -2257,9 +2259,13 @@ function DraftSessionRow(props: { cwd: string; group: GroupId; indent?: boolean 
       <View
         role="button"
         accessibilityState={{ selected: selected() }}
-        onPress={() => {
+        onPress={(e: PressEvent) => {
           const target = shownCwd();
           draftGroup.set(props.group);
+          if (isModPress(e)) {
+            void openNewSessionTab({ newTab: true, cwd: target && target !== activeProjectPath() ? target : undefined });
+            return;
+          }
           showChat();
           if (target && target !== activeProjectPath()) void openWorkspace(target);
         }}
@@ -2267,7 +2273,7 @@ function DraftSessionRow(props: { cwd: string; group: GroupId; indent?: boolean 
           if (e.button !== "middle") return;
           const target = shownCwd();
           draftGroup.set(props.group);
-          void openNewSessionTab({ cwd: target && target !== activeProjectPath() ? target : undefined });
+          void openNewSessionTab({ newTab: true, cwd: target && target !== activeProjectPath() ? target : undefined });
         }}
         class={calm(sessionRowClass(Boolean(props.indent), running(), false))}
       >
@@ -2328,18 +2334,18 @@ function SessionRow(props: { session: SessionSummary; cwd: string; group: GroupI
   /** The list a drag of this row belongs to; 已归档's rows do not move. */
   const dropList = () =>
     props.group === "workspaces" ? `ws:${props.cwd}` : props.group === "recents" ? "recents" : undefined;
-  const openRow = () => {
+  const openRow = (newTab: boolean) => {
     clearRowDragPress();
     const p = path();
     if (chosenGroups()[p] !== props.group) chosenGroups.update((all) => ({ ...all, [p]: props.group }));
-    void openSessionTab(p, props.cwd);
+    void openSessionTab(p, props.cwd, { newTab });
   };
   const content = (
     <>
       <View
         role="button"
         accessibilityState={{ selected: selected() }}
-        onPress={() => openRow()}
+        onPress={(e: PressEvent) => openRow(isModPress(e))}
         onPressDown={(e: PressEvent) => {
           if (!isModPress(e)) {
             armMouseDrag(
@@ -2359,7 +2365,7 @@ function SessionRow(props: { session: SessionSummary; cwd: string; group: GroupI
         }}
         onPressUp={endMouseDrag}
         onMouseUp={(e: MouseEvent) => {
-          if (e.button === "middle") openRow();
+          if (e.button === "middle") openRow(true);
         }}
         class={calm(sessionRowClass(Boolean(props.indent), reserveTrailing(), true, 0, keepCue()))}
       >
@@ -2471,7 +2477,7 @@ function DaemonSessionRow(props: { session: DaemonSession; group: GroupId; neste
   const title = computed(() => daemonSessionTitle(session()));
   /** Only 最近's root rows drag: a nested row's place is its tree's, a 工作区 row's is the daemon's order. */
   const dropList = () => (props.group === "recents" && !nested() ? "recents" : undefined);
-  const openDaemonRow = () => {
+  const openDaemonRow = (newTab: boolean) => {
     clearRowDragPress();
     const s = session();
     const key = `daemon:${s.id}`;
@@ -2480,14 +2486,14 @@ function DaemonSessionRow(props: { session: DaemonSession; group: GroupId; neste
       explicitDraftGroup = props.group;
       draftGroup.set(props.group);
     }
-    openDaemonSessionTab(s.id);
+    openDaemonSessionTab(s.id, { newTab });
   };
   const content = (
     <>
       <View
         role="button"
         accessibilityState={{ selected: selected() }}
-        onPress={() => openDaemonRow()}
+        onPress={(e: PressEvent) => openDaemonRow(isModPress(e))}
         onPressDown={(e: PressEvent) => {
           if (!isModPress(e)) {
             const s = session();
@@ -2508,7 +2514,7 @@ function DaemonSessionRow(props: { session: DaemonSession; group: GroupId; neste
         }}
         onPressUp={endMouseDrag}
         onMouseUp={(e: MouseEvent) => {
-          if (e.button === "middle") openDaemonRow();
+          if (e.button === "middle") openDaemonRow(true);
         }}
         class={calm(
           sessionRowClass(
@@ -2629,6 +2635,7 @@ function childMenuItems(session: DaemonSession): MenuItem[] {
   const splitTarget = daemonSplitTarget(session);
   return [
     { label: tr("Open", "打开"), onSelect: () => openDaemonSessionTab(session.id) },
+    { label: tr("Open in New Tab", "在新标签页中打开"), onSelect: () => openDaemonSessionTab(session.id, { newTab: true }) },
     { label: tr("Split Right", "向右分屏"), onSelect: () => openSplit(splitTarget, "right") },
     { label: tr("Split Left", "向左分屏"), onSelect: () => openSplit(splitTarget, "left") },
     { type: "separator" },
@@ -2802,6 +2809,7 @@ function NoteRow(props: { note: NoteSummary }) {
     return Menu.popup(
       [
         { label: tr("Open", "打开"), onSelect: () => openDocTab(props.note.path) },
+        { label: tr("Open in New Tab", "在新标签页中打开"), onSelect: () => openDocTab(props.note.path, { newTab: true }) },
         { label: tr("Split Right", "向右分屏"), onSelect: () => openSplit({ kind: "doc", path: props.note.path }, "right") },
         { label: tr("Split Left", "向左分屏"), onSelect: () => openSplit({ kind: "doc", path: props.note.path }, "left") },
         { type: "separator" },
@@ -2823,9 +2831,9 @@ function NoteRow(props: { note: NoteSummary }) {
       e.pagePosition,
     );
   };
-  const openRow = () => {
+  const openRow = (newTab: boolean) => {
     clearRowDragPress();
-    openDocTab(props.note.path);
+    openDocTab(props.note.path, { newTab });
   };
   return (
     <DropRow
@@ -2840,7 +2848,7 @@ function NoteRow(props: { note: NoteSummary }) {
       <View
         role="button"
         accessibilityState={{ selected: selected() }}
-        onPress={() => openRow()}
+        onPress={(e: PressEvent) => openRow(isModPress(e))}
         onPressDown={(e: PressEvent) => {
           if (!isModPress(e)) {
             armMouseDrag(
@@ -2859,7 +2867,7 @@ function NoteRow(props: { note: NoteSummary }) {
         }}
         onPressUp={endMouseDrag}
         onMouseUp={(e: MouseEvent) => {
-          if (e.button === "middle") openRow();
+          if (e.button === "middle") openRow(true);
         }}
         class={calm(sessionRowClass(false, false, false))}
       >
@@ -3072,9 +3080,9 @@ export function Sidebar() {
         <View
           role="button"
           testID="sidebar-new-session"
-          onPress={() => startNewSession()}
+          onPress={(e: PressEvent) => startNewSession(isModPress(e))}
           onMouseUp={(e: MouseEvent) => {
-            if (e.button === "middle") startNewSession();
+            if (e.button === "middle") startNewSession(true);
           }}
           accessibilityLabel={tr("New session", "新会话")}
           class={`${uiHeight(32)} min-w-0 flex-1 flex-row items-center gap-1.5 rounded-md corner-squircle px-2.5 ${ROW_PRESS}`}

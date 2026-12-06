@@ -255,6 +255,7 @@ test("the unified persona panel renames and puts a custom avatar on every person
   await app.type("id:persona-name-input", "Nebula");
   await app.submit("id:persona-name-input");
   await app.waitUntil(() => app.count("id:sidebar-persona-nova >> text:Nebula") === 1);
+  expect(app.count("id:tab-0 >> text:Nebula")).toBe(1);
   expect(app.count("id:persona-header >> text:Nebula")).toBe(1);
   expect(app.accessibility("id:sidebar-pip")?.label).toBe("Pip");
   await app.keyboard.press("escape");
@@ -341,7 +342,7 @@ test("a daemon-pushed avatar and clearAvatar update an open conversation's messa
   expect(app.count("id:pip-message-avatar >> label:Super Agent avatar")).toBe(0);
 });
 
-test("a custom persona avatar is the running cue in the sidebar", async () => {
+test("a custom persona avatar is the running cue in the sidebar and the tab strip", async () => {
   const now = Date.now();
   const base = {
     cwd: "/Users/pip/code/pipi",
@@ -388,10 +389,15 @@ test("a custom persona avatar is the running cue in the sidebar", async () => {
     expect(app.count(`id:${group} >> id:sidebar-running-persona-nebula`)).toBe(1);
     expect(app.count(`id:${group} >> id:sidebar-running-persona-nebula >> label:Super Agent avatar`)).toBe(1);
   }
+
+  await app.press("id:sidebar-recents >> text:Refactor the transcript reducer");
+  await app.waitFor("label:Refactor the transcript reducer");
+  expect(app.count("id:tab-0 >> id:tab-running-persona-nebula")).toBe(1);
+  expect(app.count("id:tab-0 >> id:tab-running-persona-nebula >> label:Super Agent avatar")).toBe(1);
 });
 
 
-test("a daemon-pushed persona rename and avatar refresh the sidebar and header live", async () => {
+test("a daemon-pushed persona rename and avatar refresh the sidebar, header and tab live", async () => {
   const now = Date.now();
   const patch = encodeURIComponent(
     JSON.stringify({
@@ -437,6 +443,7 @@ test("a daemon-pushed persona rename and avatar refresh the sidebar and header l
   await app.waitUntil(() => app.count("id:persona-header >> text:Nova Prime") > 0);
   expect(app.count("id:persona-header >> text:Nova")).toBe(0);
   expect(app.accessibility("id:persona-header-avatar")?.label).toBe("Super Agent avatar");
+  expect(app.count("id:tab-0 >> text:Nova Prime")).toBe(1);
 });
 
 test("engine choices are remembered independently for each personal agent", async () => {

@@ -4,7 +4,7 @@ import { Button as BaseButton } from "nsh/base";
 import { Menu } from "nsh/desktop";
 import { runsSummary, sourceIcon, standing, triggersForPersona } from "../lib/automation";
 import { tf, tr } from "../lib/i18n";
-import { TITLE_BAR_HEIGHT, titleBarArea, topBarHeight } from "../lib/layout";
+import { topBarHeight } from "../lib/layout";
 import { glassDuringResize } from "../lib/resize";
 import type { Trigger } from "../pi/triggers";
 import {
@@ -593,15 +593,9 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
     setPersonaDrawerOpen(false);
   };
 
-  const drawerTop = () => (titleBarArea().right > 0 ? TITLE_BAR_HEIGHT : topBarHeight());
-
   const content = (): JSX.Element => (
     <LayerActive.Provider value={drawerInteractive}>
-      <View
-        testID={docked() ? "persona-info-drawer-docked" : "persona-info-drawer-overlay"}
-        desktop={{ windowDrag: true }}
-        class="flex-row items-center justify-between px-3 pb-1 pt-2"
-      >
+      <View testID={docked() ? "persona-info-drawer-docked" : "persona-info-drawer-overlay"} class="flex-row items-center justify-between px-3 pb-1 pt-2">
         <IconButton testID="persona-drawer-settings" icon="gear" size="sm" label={tr("Super Agent Settings", "Super Agent 设置")} onPress={openPersonaPanel} />
         <IconButton testID="persona-drawer-close" icon="x" size="sm" label={tr("Close Panel", "关闭面板")} shortcut="mod+shift+i" onPress={() => setPersonaDrawerOpen(false)} />
       </View>
@@ -666,7 +660,7 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
           ref={(node: ViewRef | undefined) => surfaceRef.set(node)}
           style={{
             position: "absolute",
-            top: drawerTop(),
+            top: topBarHeight(),
             bottom: 0,
             right: 0,
             zIndex: 30,
@@ -688,7 +682,7 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
               style={{
                 opacity,
                 transform: [{ translateX: slide }],
-                ...(dragging() ? undefined : OVERLAY_DRAWER_GLASS()),
+                ...(dragging() && platform.os !== "macos" ? undefined : OVERLAY_DRAWER_GLASS()),
               }}
             >
               <If when={laid()}>{content()}</If>
@@ -709,7 +703,7 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
             style={{
               ...(laid() ? {} : { display: "none" }),
               width: drawerWidth(),
-              paddingTop: drawerTop(),
+              paddingTop: topBarHeight(),
               opacity,
               transform: [{ translateX: slide }],
             }}

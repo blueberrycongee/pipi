@@ -65,7 +65,7 @@ import {
   splitSide,
   toggleSplitView,
 } from "../store/split";
-import { closeActiveDoc, draftToDoc, newDocTab, openNewSessionTab, pickDocTab, saveDocAs } from "../store/tabs";
+import { activeTabId, closeTab, cycleTab, draftToDoc, newDocTab, openNewSessionTab, openTabs, pickDocTab, saveDocAs } from "../store/tabs";
 import { EASING, LazyMount } from "../ui/motion";
 import { GLASS_REGULAR, SIDEBAR_GLASS, WALLPAPER_FROST } from "../ui/styles";
 import { isZoomOpen, ZoomLayer } from "../ui/Zoom";
@@ -91,7 +91,7 @@ import {
   SplitPane,
   SplitResizeSash,
 } from "./SplitPane";
-import { CollapsedSidebarToggle } from "./WorkspaceChrome";
+import { notifyTabBarPointerMove, notifyTabBarPointerUp, TabBar } from "./TabBar";
 import { Toasts } from "./Toasts";
 import { UpdateCard } from "./UpdateCard";
 import {
@@ -138,10 +138,14 @@ const sidebarSurface = () => {
   return wallpaper() ? "border-r border-sidebar-border bg-sidebar/50" : "bg-sidebar";
 };
 
+/** The sidebar's glass as last evaluated, exported for headless resize tests. */
+export const sidebarGlassProbe = { glassEffect: "", backdropFilter: "" };
+
 const sidebarGlass = () => {
-  if (!WALLPAPER_FROST) return undefined;
-  if (IS_MAC) return glassDuringResize(GLASS_REGULAR);
-  return wallpaper() ? glassDuringResize(SIDEBAR_GLASS) : undefined;
+  const style = !WALLPAPER_FROST ? undefined : IS_MAC ? glassDuringResize(GLASS_REGULAR) : wallpaper() ? glassDuringResize(SIDEBAR_GLASS) : undefined;
+  sidebarGlassProbe.glassEffect = style?.glassEffect ?? "";
+  sidebarGlassProbe.backdropFilter = style?.backdropFilter ?? "";
+  return style;
 };
 
 const effectiveSidebarMinWidth = () =>
@@ -264,12 +268,13 @@ async function confirmExit(how: "quit" | "close") {
   }
 }
 
-/** ⌘W's target: closes the active document cleanly back to chat, or closes/hides the window. */
-function closeActiveDocOrWindow() {
+/** ⌘W's target: the front tab while there are several, the window when the strip holds only one. */
+function closeTabOrWindow() {
   const win = activeMainWindow();
   if (win && win.state()?.visible === false) return;
-  if (closeActiveDoc()) return;
-  void handleWindowClose();
+  const id = activeTabId();
+  if (id && openTabs().length > 1) void closeTab(id);
+  else void handleWindowClose();
 }
 
 /** The application menu: every command has a place in it, and its shortcut lives here. */
@@ -281,7 +286,7 @@ export const applicationMenuInstallLog: string[] = [];
 
 function applicationMenu() {
   applicationMenuInstallCount++;
-  const docOpen = currentView().name === "doc";
+  const severalTabs = openTabs().length > 1 && activeTabId() !== undefined;
   Menu.setApplicationMenu([
     {
       label: "pipi",
@@ -308,11 +313,19 @@ function applicationMenu() {
       label: tr("File", "文件"),
       submenu: [
         {
+          label: tr("New Tab", "新建标签页"),
+          shortcut: "mod+t",
+          onSelect: () => {
+            ensureMainWindowVisible();
+            void openNewSessionTab({ newTab: true });
+          },
+        },
+        {
           label: tr("New Session", "新建会话"),
           shortcut: "mod+n",
           onSelect: () => {
             ensureMainWindowVisible();
-            void openNewSessionTab();
+            void openNewSessionTab({ newTab: false });
           },
         },
         {
@@ -366,8 +379,8 @@ function applicationMenu() {
         { type: "separator" },
         { label: tr("Export as HTML", "导出为 HTML"), onSelect: () => void exportHtml() },
         { type: "separator" },
-        docOpen
-          ? { label: tr("Close Document", "关闭文档"), shortcut: "mod+w", onSelect: () => void closeActiveDocOrWindow() }
+        severalTabs
+          ? { label: tr("Close Tab", "关闭标签页"), shortcut: "mod+w", onSelect: () => void closeTabOrWindow() }
           : { role: "close" },
       ],
     },
@@ -394,6 +407,9 @@ function applicationMenu() {
         },
         { label: tr("Super Agent Panel", "Super Agent 面板"), shortcut: "mod+shift+i", onSelect: togglePersonaDrawerHere },
         { label: tr("Random Wallpaper", "随机壁纸"), shortcut: "mod+u", onSelect: () => void randomWallpaper() },
+        { type: "separator" },
+        { label: tr("Next Tab", "下一个标签页"), shortcut: "mod+shift+]", disabled: openTabs().length < 2, onSelect: () => cycleTab(1) },
+        { label: tr("Previous Tab", "上一个标签页"), shortcut: "mod+shift+[", disabled: openTabs().length < 2, onSelect: () => cycleTab(-1) },
         { type: "separator" },
         { role: "toggleFullScreen" },
       ],
@@ -450,6 +466,8 @@ function applicationMenu() {
 const applicationMenuSignature = computed(() =>
   JSON.stringify([
     activeLanguage(),
+    openTabs().length > 1 && activeTabId() !== undefined,
+    openTabs().length >= 2,
     currentView().name,
     sidebarOpen(),
     isSplitOpen(),
@@ -901,12 +919,15 @@ export function Shell() {
     });
   } else {
     keymap.bind({
-      "mod+n": () => void openNewSessionTab(),
+      "mod+t": () => void openNewSessionTab({ newTab: true }),
+      "mod+n": () => void openNewSessionTab({ newTab: false }),
       "mod+shift+n": () => void newDocTab(),
       "mod+e": () => {
         if (currentView().name === "chat") void draftToDoc();
       },
-      "mod+w": () => void closeActiveDocOrWindow(),
+      "mod+w": () => void closeTabOrWindow(),
+      "mod+shift+]": () => cycleTab(1),
+      "mod+shift+[": () => cycleTab(-1),
       "mod+o": () => void chooseWorkspace(),
       "mod+,": toggleSettings,
       "mod+k": () => setPaletteOpen(!isPaletteOpen()),
@@ -939,6 +960,7 @@ export function Shell() {
           return;
         }
         notifySidebarPointerMove(e.pagePosition.x, e.pagePosition.y, pressed);
+        notifyTabBarPointerMove(e.pagePosition.x, e.pagePosition.y, pressed);
         if (DYNAMIC_WALLPAPER_ENABLED) {
           if (e.pressedButton !== null && currentView().name === "doc") return;
           notifyWallpaperPointerMove(e.pagePosition.x, e.pagePosition.y);
@@ -962,6 +984,7 @@ export function Shell() {
           return;
         }
         notifySidebarPointerUp();
+        notifyTabBarPointerUp();
         if (
           DYNAMIC_WALLPAPER_ENABLED &&
           currentView().name === "chat" &&
@@ -1001,7 +1024,7 @@ export function Shell() {
           <SplitResizeSash />
           <SplitPane />
         </If>
-        <CollapsedSidebarToggle />
+        <TabBar />
         <SplitDropOverlay />
       </SidebarSplit>
       <PersonaBirthLayer />
