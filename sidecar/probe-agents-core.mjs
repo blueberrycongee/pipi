@@ -62,7 +62,7 @@ const probeCache = await loadProbeCache();
 let probeCacheDirty = false;
 
 /** `bin`'s version line — the cached one while the binary's (size, mtime) stands. */
-async function versionFor(bin) {
+export async function versionFor(bin) {
   const stat = fs.existsSync(bin) ? fs.statSync(bin) : undefined;
   if (!stat) return undefined;
   const hit = probeCache[bin];

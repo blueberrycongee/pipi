@@ -705,7 +705,7 @@ export const HEADER_BAND = platform.os === "windows" || platform.os === "linux";
 
 export function HeaderBand(props: { show: boolean; height: number }) {
   return (
-    <If when={HEADER_BAND && props.show && wallpaper()}>
+    <If when={HEADER_BAND && props.show && props.height > 0 && wallpaper()}>
       <View
         class={`pointer-events-none absolute inset-x-0 top-0 ${WALLPAPER_FROST ? HEADER_GLASS : "border-b-[0.5px] border-border bg-background"}`}
         style={{ ...(WALLPAPER_FROST ? GLASS_REGULAR : undefined), height: props.height }}

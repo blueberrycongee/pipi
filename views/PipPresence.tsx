@@ -1,9 +1,10 @@
-import { Animated, Canvas, cleanup, colorScheme, computed, createAnimatedValue, effect, keymap, Path2D, reduceMotion, Scroll, signal, Text, token, untracked, View } from "nsh";
-import type { AnimatedValue, CanvasRenderingContext2D, CompositeAnimation, JSX, ScrollRef, ViewRef } from "nsh";
+import { Animated, Canvas, cleanup, colorScheme, computed, createAnimatedValue, effect, keymap, Path2D, platform, reduceMotion, Scroll, signal, Text, token, untracked, View } from "nsh";
+import type { AnimatedValue, CanvasRenderingContext2D, CompositeAnimation, JSX, ScrollRef, ViewRef, ViewStyle } from "nsh";
 import { Button as BaseButton, Popover, TextView } from "nsh/base";
 import { Menu } from "nsh/desktop";
 import { activeLanguage, tf, tr } from "../lib/i18n";
 import { CHAT_STAGE, pipBubbleCaps } from "../lib/layout";
+import { glassDuringResize } from "../lib/resize";
 import { replyExcerpt } from "../lib/doc-wire";
 import { mendSettledStrongEmphasis } from "../lib/mend";
 import { pipAnchor } from "../lib/pip-anchors";
@@ -61,7 +62,7 @@ import {
 import { traceMotion } from "../ui/motion-trace";
 import { activeThrowFlights, noteThrowWorkingFooterHeight, type SmsThrowSurface } from "../ui/pip-throw";
 import { lazyAnimated } from "../ui/Reveal";
-import { FOCUS_RING, HOVER_REVEAL, POPUP, PRESS, PRESS_SCALE } from "../ui/styles";
+import { FOCUS_RING, GLASS_REGULAR, HOVER_REVEAL, PRESS, PRESS_SCALE } from "../ui/styles";
 import { uiType } from "../ui/typography";
 import { PersonaAvatar } from "./PersonaAvatar";
 import { PipMessageAdornments, PipMessageHoverActions, pipMessageNode, registerPipMessageNode, SurfaceActiveContext } from "./PipAdornments";
@@ -317,6 +318,27 @@ function phaseDotClass(phase: PipPhase): string {
   }
 }
 
+/** Native macOS 26 Liquid Glass for floating status popovers, frosted blur on Windows, solid on Linux. */
+const STATUS_CARD_GLASS: ViewStyle | undefined =
+  platform.os === "macos"
+    ? GLASS_REGULAR
+    : platform.os === "windows"
+      ? { backdropFilter: GLASS_REGULAR.backdropFilter }
+      : undefined;
+
+const STATUS_CARD_POPUP =
+  platform.os === "linux"
+    ? "rounded-xl corner-squircle border-[0.5px] border-hairline bg-popover shadow-popover"
+    : platform.os === "macos"
+      ? "rounded-xl corner-squircle border-[0.5px] border-hairline bg-popover/48 shadow-popover dark:bg-popover/46"
+      : "rounded-xl corner-squircle border-[0.5px] border-hairline bg-popover/74 shadow-popover dark:bg-popover/70";
+
+function statusCardPopupStyle(isOpen: boolean): ViewStyle {
+  const { glassEffect: _g, backdropFilter: _b, ...motion } = popupStyle("top", "start");
+  const glass = isOpen ? glassDuringResize(STATUS_CARD_GLASS) : STATUS_CARD_GLASS;
+  return { ...motion, ...glass };
+}
+
 /** Floating Liquid Glass real-time status card opened on demand from a Pip avatar or the working label. */
 /** The coat of the persona chain on screen, falling back to the active persona for the card's own session. */
 const presenceOwner = () => personaOwnerOfSession(headingDaemonSession() ?? currentDaemonSession());
@@ -548,8 +570,8 @@ export function PipAvatarBadge(props: {
       margin={12}
       closeOnEscape
       closeOnPressOutside
-      popupClass={`${POPUP}`}
-      popupStyle={popupStyle("top", "start")}
+      popupClass={STATUS_CARD_POPUP}
+      popupStyle={statusCardPopupStyle(open())}
       popupStartingStyle={popupHiddenStyle("top", "start")}
       popupEndingStyle={popupLeavingStyle("top", "start")}
       trigger={

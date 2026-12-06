@@ -140,7 +140,7 @@ test("streamed deltas paint nothing while the window is not in use, and land in 
 
 test("the documents' disk watch pauses while the window is not in use and catches up on its return", async () => {
   const dir = tempDir("pipi-foreground");
-  const path = `${dir}/plan.md`;
+  const path = `${dir}/docs/plan.md`;
   const now = Date.now();
   const runningDaemonSession = {
     id: "s_foreground_poll",
@@ -168,15 +168,15 @@ test("the documents' disk watch pauses while the window is not in use and catche
     storage: {
       "harness.scenario": "welcome",
       "harness.dataDir": dir,
-      "harness.files": JSON.stringify({ [path]: "alpha seed\n" }),
+      "harness.files": JSON.stringify({ [path]: "# Plan Note\n\nalpha seed\n" }),
       "harness.daemonSessions": JSON.stringify([runningDaemonSession]),
-      "pipi.prefs.v1": JSON.stringify({ openTabs: [{ kind: "doc", ref: path }] }),
     },
   });
   const mentions = (text: string) => app.texts().some((line) => line.includes(text));
 
   await app.waitFor("text:What are we building?");
-  await app.press("id:tab-0");
+  await app.waitFor("id:sidebar-docs >> text:Plan Note");
+  await app.press("id:sidebar-docs >> text:Plan Note");
   await app.waitFor("label:Document");
   await app.waitUntil(() => mentions("alpha seed"), { timeout: 5000 });
 

@@ -47,7 +47,7 @@ import {
 import type { CoatId, Mood } from "../mascot/geometry";
 import { type Exit, PiClient, PiError, type Transport } from "../pi/client";
 import type { CredentialKind } from "../pi/credentials";
-import { DaemonClient, type DaemonSession, type PersonaImportInput } from "../pi/daemon";
+import { DaemonClient, DaemonError, type DaemonSession, type PersonaImportInput } from "../pi/daemon";
 import type {
   Commands,
   AgentMessage,
@@ -70,7 +70,7 @@ import { messageAnchorKey, olderCutoff, rememberTailHead, tailHeadOffset } from 
 import { applySessionEdits, parseSessionTailSnapshot, piHistoryMessages, readSessionEdits, tailReadHeadEnd } from "../pi/session-file";
 import { type SessionSnapshot, type SessionSummary, sessionTitle } from "../pi/sessions";
 import { EMPTY_USAGE, type UsageStats } from "../pi/usage";
-import { killAllSidecars, SidecarError } from "../pi/sidecar";
+import { killAllSidecars, piTooOldError, SidecarError } from "../pi/sidecar";
 import { type Row, pippiDeliveries, sameVisualRows, Transcript, withoutPreamble, withoutImageNotes } from "../pi/transcript";
 import { displayRowIds } from "../pi/turns";
 import type { IconName } from "../ui/Icon";
@@ -4293,11 +4293,12 @@ async function launch(
     await Promise.all([refreshState(), refreshLevels(), refreshStats()]);
   }
 
-  function failLaunch(error: unknown) {
+  function failLaunch(failure: unknown) {
     if (mine !== generation) return;
     closeActive();
     // A process that ended while starting has said why already (`routeExit`): once is enough.
     if (phase().name === "failed") return;
+    const error = failure instanceof DaemonError && failure.detail?.code === "pi_too_old" ? piTooOldError(failure.detail) : failure;
     const agentTitle = spec?.name ?? "Pi";
     const title = error instanceof SidecarError ? error.message : tf("{agentTitle} could not start", "{agentTitle} 无法启动", {"agentTitle": agentTitle});
     const detail = error instanceof SidecarError ? error.hint : message(error);

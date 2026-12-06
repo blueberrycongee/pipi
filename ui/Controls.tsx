@@ -5,7 +5,7 @@ import { LayerActive } from "./Reveal";
 import { FIELD_SURFACE, FOCUS_RING, PRESS, PRESS_SCALE } from "./styles";
 import { uiHeight, uiMinHeight, uiType } from "./typography";
 
-/** An on/off control. */
+/** An on/off control: the same white knob both ways; the track alone says which. */
 export function Switch(props: { checked: boolean; onChange: (checked: boolean) => void; label: string; disabled?: boolean; testID?: string }) {
   return (
     <BaseSwitch
@@ -16,8 +16,8 @@ export function Switch(props: { checked: boolean; onChange: (checked: boolean) =
       onChange={({ checked }) => props.onChange(checked)}
       hitSlop={6}
       class={`group shrink-0 rounded-full ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} disabled:opacity-50`}
-      trackClass="w-8 rounded-full bg-input p-0.5 transition-colors duration-100 checked:bg-primary enabled:group-hover:bg-foreground/15 enabled:group-active:bg-foreground/20 checked:enabled:group-hover:bg-primary/90 checked:enabled:group-active:bg-primary/80 motion-reduce:transition-none"
-      thumbClass="size-4 rounded-full bg-foreground transition-transform duration-150 ease-out-quint checked:translate-x-3 checked:bg-primary-foreground motion-reduce:transition-none"
+      trackClass="w-8 rounded-full bg-foreground/15 p-0.5 transition-colors duration-100 checked:bg-primary enabled:group-hover:bg-foreground/20 enabled:group-active:bg-foreground/25 checked:enabled:group-hover:bg-primary/90 checked:enabled:group-active:bg-primary/80 motion-reduce:transition-none"
+      thumbClass="size-4 rounded-full bg-primary-foreground shadow-thumb transition-transform duration-150 ease-out-quint checked:translate-x-3 motion-reduce:transition-none"
     />
   );
 }
@@ -37,7 +37,9 @@ export function Segmented<T extends string>(props: {
     >
       <Tabs
         class={`${props.fullWidth ? "w-full" : ""} flex-row`}
-        indicatorClass="inset-y-0 rounded-md corner-squircle bg-card shadow-sm"
+        // No shadow in dark: nsh 0.8.1 sometimes paints a shadowed Tabs indicator as a
+        // solid white box, which only a white (light) card hides.
+        indicatorClass="inset-y-0 rounded-md corner-squircle bg-card shadow-sm dark:shadow-none"
       >
         <Each of={props.options}>
           {(option) => (
@@ -144,7 +146,7 @@ export function SettingGroup(props: { title?: string; children?: JSX.Element }) 
           {props.title}
         </Text>
       ) : null}
-      <View class="overflow-hidden rounded-xl corner-squircle bg-muted/50 px-4">{props.children}</View>
+      <View class="rounded-xl corner-squircle bg-muted/50 px-4">{props.children}</View>
     </View>
   );
 }

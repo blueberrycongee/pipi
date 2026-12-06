@@ -2,7 +2,7 @@ import { Animated, cleanup, type CompositeAnimation, computed, createAnimatedVal
 import { AlertDialog } from "nsh/base";
 import { Application, currentWindow, isAvailable, Menu, Window, type WindowRef } from "nsh/desktop";
 import { activeLanguage, tr, tf } from "../lib/i18n";
-import { bindWindow, SHEET_INSET, TITLE_BAR_HEIGHT, titleBarArea, trafficLightsOffset } from "../lib/layout";
+import { bindWindow, nativeTitleBarHeight, SHEET_INSET, titleBarArea, trafficLightsOffset } from "../lib/layout";
 import { glassDuringResize, observeWindowResizeBursts } from "../lib/resize";
 import { DYNAMIC_WALLPAPER_ENABLED } from "../lib/wallpaper";
 import {
@@ -65,9 +65,9 @@ import {
   splitSide,
   toggleSplitView,
 } from "../store/split";
-import { activeTabId, closeTab, cycleTab, draftToDoc, newDocTab, openNewSessionTab, openTabs, pickDocTab, saveDocAs } from "../store/tabs";
+import { closeActiveDoc, draftToDoc, newDocTab, openNewSessionTab, pickDocTab, saveDocAs } from "../store/tabs";
 import { EASING, LazyMount } from "../ui/motion";
-import { SIDEBAR_GLASS, WALLPAPER_FROST } from "../ui/styles";
+import { GLASS_REGULAR, SIDEBAR_GLASS, WALLPAPER_FROST } from "../ui/styles";
 import { isZoomOpen, ZoomLayer } from "../ui/Zoom";
 import { CompareDialog } from "./AgentPicker";
 import { AutomationModal } from "./AutomationModal";
@@ -91,7 +91,7 @@ import {
   SplitPane,
   SplitResizeSash,
 } from "./SplitPane";
-import { notifyTabBarPointerMove, notifyTabBarPointerUp, TabBar } from "./TabBar";
+import { CollapsedSidebarToggle } from "./WorkspaceChrome";
 import { Toasts } from "./Toasts";
 import { UpdateCard } from "./UpdateCard";
 import {
@@ -117,14 +117,32 @@ const SIDEBAR_REOPEN_PULL = 18;
 const SASH_HOVER_DELAY_MS = 140;
 
 /**
- * The sidebar is frosted glass — a backdrop blur under a theme tint — and
- * over a wallpaper that is the picture laid under the whole window, running
- * on under the sidebar from the pane beside it: light enough a blur that its
- * shapes survive, under a tint heavy enough that rows stay legible on any
- * picture (a bright one in dark, a dark one in light). Linux draws no backdrop
- * filter: there the sidebar keeps its solid fill.
+ * The sidebar surface across platforms:
+ * - macOS: native macOS 26 Liquid Glass (`GLASS_REGULAR`) both over wallpapers
+ *   (thinned tint so `NSGlassEffectView` refracts the picture cleanly while
+ *   keeping rows crisp WCAG AA legible) and as a refined floating glass sidebar
+ *   container on desktop macOS.
+ * - Windows: frosted `SIDEBAR_GLASS` backdrop blur over wallpapers, solid fill
+ *   otherwise.
+ * - Linux: solid fill everywhere (no backdrop filter).
  */
-const sidebarSurface = () => (!WALLPAPER_FROST ? "bg-sidebar" : wallpaper() ? "bg-sidebar/50" : "bg-sidebar");
+const IS_MAC = platform.os === "macos";
+
+const sidebarSurface = () => {
+  if (!WALLPAPER_FROST) return wallpaper() ? "border-r border-sidebar-border bg-sidebar" : "bg-sidebar";
+  if (IS_MAC) {
+    return wallpaper()
+      ? "border-r-[0.5px] border-hairline bg-sidebar/44 dark:bg-sidebar/42"
+      : "border-r-[0.5px] border-hairline bg-sidebar/62 dark:bg-sidebar/58";
+  }
+  return wallpaper() ? "border-r border-sidebar-border bg-sidebar/50" : "bg-sidebar";
+};
+
+const sidebarGlass = () => {
+  if (!WALLPAPER_FROST) return undefined;
+  if (IS_MAC) return glassDuringResize(GLASS_REGULAR);
+  return wallpaper() ? glassDuringResize(SIDEBAR_GLASS) : undefined;
+};
 
 const effectiveSidebarMinWidth = () =>
   Math.max(SIDEBAR_MIN_WIDTH, Math.ceil((titleBarArea().left || 0) + SIDEBAR_HEADER_RIGHT_CLEARANCE));
@@ -246,13 +264,12 @@ async function confirmExit(how: "quit" | "close") {
   }
 }
 
-/** ⌘W's target: the front tab while there are several, the window when the strip holds only one. */
-function closeTabOrWindow() {
+/** ⌘W's target: closes the active document cleanly back to chat, or closes/hides the window. */
+function closeActiveDocOrWindow() {
   const win = activeMainWindow();
   if (win && win.state()?.visible === false) return;
-  const id = activeTabId();
-  if (id && openTabs().length > 1) void closeTab(id);
-  else void handleWindowClose();
+  if (closeActiveDoc()) return;
+  void handleWindowClose();
 }
 
 /** The application menu: every command has a place in it, and its shortcut lives here. */
@@ -264,7 +281,7 @@ export const applicationMenuInstallLog: string[] = [];
 
 function applicationMenu() {
   applicationMenuInstallCount++;
-  const severalTabs = openTabs().length > 1 && activeTabId() !== undefined;
+  const docOpen = currentView().name === "doc";
   Menu.setApplicationMenu([
     {
       label: "pipi",
@@ -291,19 +308,11 @@ function applicationMenu() {
       label: tr("File", "文件"),
       submenu: [
         {
-          label: tr("New Tab", "新建标签页"),
-          shortcut: "mod+t",
-          onSelect: () => {
-            ensureMainWindowVisible();
-            void openNewSessionTab({ newTab: true });
-          },
-        },
-        {
           label: tr("New Session", "新建会话"),
           shortcut: "mod+n",
           onSelect: () => {
             ensureMainWindowVisible();
-            void openNewSessionTab({ newTab: false });
+            void openNewSessionTab();
           },
         },
         {
@@ -357,8 +366,8 @@ function applicationMenu() {
         { type: "separator" },
         { label: tr("Export as HTML", "导出为 HTML"), onSelect: () => void exportHtml() },
         { type: "separator" },
-        severalTabs
-          ? { label: tr("Close Tab", "关闭标签页"), shortcut: "mod+w", onSelect: () => void closeTabOrWindow() }
+        docOpen
+          ? { label: tr("Close Document", "关闭文档"), shortcut: "mod+w", onSelect: () => void closeActiveDocOrWindow() }
           : { role: "close" },
       ],
     },
@@ -385,9 +394,6 @@ function applicationMenu() {
         },
         { label: tr("Super Agent Panel", "Super Agent 面板"), shortcut: "mod+shift+i", onSelect: togglePersonaDrawerHere },
         { label: tr("Random Wallpaper", "随机壁纸"), shortcut: "mod+u", onSelect: () => void randomWallpaper() },
-        { type: "separator" },
-        { label: tr("Next Tab", "下一个标签页"), shortcut: "mod+shift+]", disabled: openTabs().length < 2, onSelect: () => cycleTab(1) },
-        { label: tr("Previous Tab", "上一个标签页"), shortcut: "mod+shift+[", disabled: openTabs().length < 2, onSelect: () => cycleTab(-1) },
         { type: "separator" },
         { role: "toggleFullScreen" },
       ],
@@ -444,8 +450,6 @@ function applicationMenu() {
 const applicationMenuSignature = computed(() =>
   JSON.stringify([
     activeLanguage(),
-    openTabs().length > 1 && activeTabId() !== undefined,
-    openTabs().length >= 2,
     currentView().name,
     sidebarOpen(),
     isSplitOpen(),
@@ -654,12 +658,12 @@ function SidebarSplit(props: { children: JSX.Element }) {
         style={{ width: sidebarOpen() ? currentWidth() : 0 }}
       >
         <View
-          class={`h-full ${wallpaper() ? "border-r border-sidebar-border" : ""} ${sidebarSurface()}`}
+          class={`h-full ${sidebarSurface()}`}
           style={{
             width: currentWidth(),
             opacity: drawerOpacity,
             transform: [{ translateX: drawerSlideX }],
-            ...(WALLPAPER_FROST && wallpaper() ? glassDuringResize(SIDEBAR_GLASS) : undefined),
+            ...sidebarGlass(),
           }}
         >
           <If when={sidebarMounted()}>
@@ -849,9 +853,10 @@ export function Shell() {
       }, 100);
     });
     cleanup(() => clearTimeout(menuInstallTimer));
-    // The traffic lights ride on the strip's line: over a wallpaper the sheet
-    // runs edge-to-edge and the line is the strip's own center; without one the
-    // sheet floats SHEET_INSET below the window's top and they follow it down.
+    // The window controls ride on the strip's line (Linux's through the bar's
+    // height): over a wallpaper the sheet runs edge-to-edge and the line is the
+    // strip's own center; without one the sheet floats SHEET_INSET below the
+    // window's top and they follow it down.
     // The write is untracked: the window's titleBar signal answers it, and a
     // tracked read of it here would loop the effect.
     effect(() => {
@@ -860,7 +865,7 @@ export function Shell() {
         win.set({
           titleBar: {
             style: "hidden",
-            height: TITLE_BAR_HEIGHT,
+            height: nativeTitleBarHeight(platform.os, sheetInset),
             controlsOffset: trafficLightsOffset(sheetInset),
           },
         });
@@ -896,15 +901,12 @@ export function Shell() {
     });
   } else {
     keymap.bind({
-      "mod+t": () => void openNewSessionTab({ newTab: true }),
-      "mod+n": () => void openNewSessionTab({ newTab: false }),
+      "mod+n": () => void openNewSessionTab(),
       "mod+shift+n": () => void newDocTab(),
       "mod+e": () => {
         if (currentView().name === "chat") void draftToDoc();
       },
-      "mod+w": () => void closeTabOrWindow(),
-      "mod+shift+]": () => cycleTab(1),
-      "mod+shift+[": () => cycleTab(-1),
+      "mod+w": () => void closeActiveDocOrWindow(),
       "mod+o": () => void chooseWorkspace(),
       "mod+,": toggleSettings,
       "mod+k": () => setPaletteOpen(!isPaletteOpen()),
@@ -937,7 +939,6 @@ export function Shell() {
           return;
         }
         notifySidebarPointerMove(e.pagePosition.x, e.pagePosition.y, pressed);
-        notifyTabBarPointerMove(e.pagePosition.x, e.pagePosition.y, pressed);
         if (DYNAMIC_WALLPAPER_ENABLED) {
           if (e.pressedButton !== null && currentView().name === "doc") return;
           notifyWallpaperPointerMove(e.pagePosition.x, e.pagePosition.y);
@@ -961,7 +962,6 @@ export function Shell() {
           return;
         }
         notifySidebarPointerUp();
-        notifyTabBarPointerUp();
         if (
           DYNAMIC_WALLPAPER_ENABLED &&
           currentView().name === "chat" &&
@@ -1001,7 +1001,7 @@ export function Shell() {
           <SplitResizeSash />
           <SplitPane />
         </If>
-        <TabBar />
+        <CollapsedSidebarToggle />
         <SplitDropOverlay />
       </SidebarSplit>
       <PersonaBirthLayer />

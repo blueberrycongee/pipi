@@ -1,4 +1,4 @@
-import { Animated, batch, cleanup, computed, createAnimatedValue, effect, List, reduceMotion, Scroll, signal, Text, untracked, View } from "nsh";
+import { Animated, batch, cleanup, computed, createAnimatedValue, effect, List, platform, reduceMotion, Scroll, signal, Text, untracked, View } from "nsh";
 import type { AnimatedValue, JSX, ListRef, MouseEvent, ScrollEvent, Signal, ViewRef, WheelEvent } from "nsh";
 import { Button as BaseButton, Popover } from "nsh/base";
 import { Menu } from "nsh/desktop";
@@ -78,7 +78,7 @@ import {
 import { backend } from "../store/backend";
 import { readingSize, recentWorkspaces } from "../store/prefs";
 import { isEphemeralWorkspacePath } from "../lib/workspace-path";
-import { focusedPane, isSplitOpen } from "../store/split";
+import { focusedPane, isSplitOpen, splitSide } from "../store/split";
 import { openNewChatTab } from "../store/tabs";
 import { AgentLogo } from "../ui/AgentLogo";
 import { Button } from "../ui/Button";
@@ -134,7 +134,8 @@ import {
   turnDefault,
   turnSay,
 } from "./Rows";
-import { HEADER_BAND, HeaderBand, PaneVeil } from "./Wallpaper";
+import { HEADER_BAND, PaneVeil } from "./Wallpaper";
+import { TopDragStrip } from "./WorkspaceChrome";
 import { DisplayProjector, displayRowIds, displayRowsChangeIndex, stableDisplayRows, type DisplayRow } from "../pi/turns";
 import { resolveAnchor } from "../lib/pip-anchors";
 import { structuralRowMaterializer } from "../lib/structural-rows";
@@ -143,6 +144,23 @@ import { PipMessageMenuLayer, PipReplyFocusLayer } from "./PipMessageLayers";
 import { SurfaceActiveContext } from "./PipAdornments";
 import { resetEditHistories } from "./pip-edit-history";
 import { FOLLOW_THRESHOLD, footOf, HORIZON_GAP, INPUT_WINDOW_MS, RELEASE_SETTLE_MS, restFigureOf, ScrollToBottomPill, type ScrollMode, UPWARD_GUARD_MS } from "./chat-scroll";
+
+/** Floating capsule surface over transcripts and wallpapers: native Liquid Glass on macOS, frosted on Windows, solid on Linux. */
+const FLOATING_CAPSULE_SURFACE =
+  platform.os === "macos"
+    ? "rounded-full border-[0.5px] border-hairline bg-popover/46 shadow-field hover:border-hairline-hover hover:bg-popover/58 active:bg-popover/64 dark:bg-popover/44 dark:shadow-field-dark dark:hover:bg-popover/56 dark:active:bg-popover/62"
+    : platform.os === "windows"
+      ? "rounded-full border-[0.5px] border-hairline bg-popover/76 shadow-field hover:border-hairline-hover hover:bg-popover/86 active:bg-popover/90 dark:bg-popover/72 dark:shadow-field-dark dark:hover:bg-popover/82 dark:active:bg-popover/86"
+      : "rounded-full border-[0.5px] border-hairline bg-popover shadow-field hover:border-hairline-hover hover:bg-muted active:bg-muted";
+
+const FLOATING_CAPSULE_ACTIVE_TINT =
+  platform.os === "macos"
+    ? "border-hairline-hover bg-popover/58 dark:bg-popover/56"
+    : platform.os === "windows"
+      ? "border-hairline-hover bg-popover/86 dark:bg-popover/82"
+      : "border-hairline-hover bg-muted";
+
+const floatingGlass = () => (platform.os === "linux" ? undefined : glassDuringResize(GLASS_REGULAR));
 
 /** Whether the displayed conversation is actively running. */
 function isChatActive() {
@@ -434,10 +452,10 @@ function WelcomeProject(props: { onActiveChange?: (active: boolean) => void }) {
         <BaseButton
           accessibilityLabel={tr("Project this session works in", "会话所在项目")}
           class={`${uiHeight(28)} flex-row items-center gap-1.5 ${PRESS} ${FOCUS_RING} ${
-            // Over a wallpaper the words cannot stand on the picture: they get the composer's glass, as a capsule.
-            wallpaper() ? "rounded-full border-[0.5px] border-hairline bg-card/65 pl-3 pr-2.5 hover:bg-card/85 dark:bg-card/58 dark:hover:bg-card/75" : "rounded-md corner-squircle px-2 hover:bg-accent"
+            // Over a wallpaper the words cannot stand on the picture: they get native Liquid Glass, as a capsule.
+            wallpaper() ? `${FLOATING_CAPSULE_SURFACE} pl-3 pr-2.5` : "rounded-md corner-squircle px-2 hover:bg-accent"
           }`}
-          style={wallpaper() ? glassDuringResize(GLASS_REGULAR) : undefined}
+          style={wallpaper() ? floatingGlass() : undefined}
         >
           <Icon name={isChatFolder(current()) ? "message" : "folder"} size={12.5} tone="subtle" />
           <Text class={`max-w-80 truncate ${uiType("sm")} text-muted-foreground`}>{`${activeAgent().name} · ${placeLabel(current())}`}</Text>
@@ -512,7 +530,12 @@ function PersonaStarters() {
             setDraft(prompt);
             void send();
           }}
-          class={`${uiHeight(26)} flex-row items-center justify-center rounded-full border-[0.5px] border-hairline bg-card/72 px-3 ${PRESS} ${FOCUS_RING} hover:bg-card active:bg-card`}
+          class={`${uiHeight(26)} flex-row items-center justify-center px-3 ${PRESS} ${FOCUS_RING} ${
+            wallpaper() && platform.os === "macos"
+              ? FLOATING_CAPSULE_SURFACE
+              : "rounded-full border-[0.5px] border-hairline bg-card/72 hover:bg-card active:bg-card"
+          }`}
+          style={wallpaper() && platform.os === "macos" ? floatingGlass() : undefined}
         >
           <Text class={`${uiType("xs")} text-muted-foreground`}>{prompt}</Text>
         </BaseButton>
@@ -545,10 +568,10 @@ function PersonaWelcomeEngine() {
           accessibilityLabel={tr("Engine, model and thinking settings", "引擎、模型与思考深度")}
           class={`${uiHeight(26)} max-w-100 flex-row items-center gap-1.5 rounded-full ${PRESS} ${FOCUS_RING} ${
             wallpaper()
-              ? `border-[0.5px] border-hairline pl-2.5 pr-2 ${open() ? "bg-card/85 dark:bg-card/75" : "bg-card/65 hover:bg-card/85 dark:bg-card/58 dark:hover:bg-card/75"}`
+              ? `${FLOATING_CAPSULE_SURFACE} pl-2.5 pr-2 ${open() ? FLOATING_CAPSULE_ACTIVE_TINT : ""}`
               : `pl-2.5 pr-2 ${open() ? "bg-accent" : "hover:bg-accent active:bg-accent"}`
           }`}
-          style={wallpaper() ? glassDuringResize(GLASS_REGULAR) : undefined}
+          style={wallpaper() ? floatingGlass() : undefined}
         >
           <AgentLogo id={activeAgent().id} size={12} tone="subtle" />
           <Text class={`min-w-0 shrink truncate ${uiType("xs")} text-muted-foreground`}>{personaRunSummary()}</Text>
@@ -795,15 +818,15 @@ function PromptJumpPill(props: {
   const images = () => prompt()?.images ?? 0;
   const below = () => prompt()?.below ?? false;
   return (
-    <View class="pointer-events-none absolute inset-x-0 z-10 px-6" style={{ top: props.top }}>
+    <View class="pointer-events-none absolute inset-x-0 z-20 px-6" style={{ top: props.top }}>
       <View class={`${CHAT_STAGE} items-end`}>
         <Presence show={props.visible}>
           <BaseButton
             onPress={props.onPress}
             accessibilityLabel={below() ? tr("Forward to the last prompt", "前往最后一条提问") : tr("Back to the prompt", "回到上一条提问")}
             tooltip={tip(below() ? tr("Jump to latest prompt", "跳至最新提问") : tr("Jump to prompt", "跳回提问"), undefined, "left")}
-            class={`pointer-events-auto ${uiHeight(28)} max-w-44 flex-row items-center gap-1.5 rounded-2xl rounded-br-md px-3 ${POPUP} ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:bg-muted/80 active:bg-muted`}
-            style={glassDuringResize(GLASS_REGULAR)}
+            class={`pointer-events-auto ${uiHeight(28)} max-w-44 flex-row items-center gap-1.5 px-3 ${FLOATING_CAPSULE_SURFACE} ${PRESS} ${PRESS_SCALE} ${FOCUS_RING}`}
+            style={floatingGlass()}
           >
             <View class={below() ? "rotate-180" : undefined}>
               <Icon name="arrowUp" size={12} tone="muted-foreground" />
@@ -2735,7 +2758,7 @@ export function Chat() {
                           class="flex-1"
                           contentStyle={{
                             paddingHorizontal: 24,
-                            paddingTop: topBarHeight() + (surface.persona ? personaHeaderClearance() : wallpaper() && !HEADER_BAND ? TRANSCRIPT_HEAD_FADE : 12),
+                            paddingTop: topBarHeight() + (surface.persona ? personaHeaderClearance() : wallpaper() && !HEADER_BAND ? TRANSCRIPT_HEAD_FADE : 28),
                             paddingBottom: isActive() ? foot().end : surface.lastFootEnd,
                           }}
                           accessibilityLabel={isPresented() ? tr("Conversation", "对话") : undefined}
@@ -2818,6 +2841,10 @@ export function Chat() {
       <If when={visualPersona()}>
         <PipReplyFocusLayer track={replyFocusTrack} />
       </If>
+      <TopDragStrip
+        testID={currentView().name === "chat" ? "window-drag-strip" : undefined}
+        reserveRightCaption={!isSplitOpen() || splitSide() === "left"}
+      />
       <If when={visualPersona() && visualScreen() === "transcript" && stage() === undefined}>
         <PersonaHeader
           reading
@@ -2828,7 +2855,6 @@ export function Chat() {
         />
       </If>
       <Waiting show={isLeavingSession() && !hero()} />
-      <HeaderBand show={visualScreen() === "transcript"} height={topBarHeight()} />
       {/* The composer's column: the spacers over and under it are where it stands (`hero`). */}
       <View
         class="pointer-events-none absolute inset-0 z-10"

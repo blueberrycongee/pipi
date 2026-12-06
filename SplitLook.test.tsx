@@ -10,19 +10,17 @@ const REFACTOR = "Refactor the transcript reducer";
 const NOTES = "Release notes for 0.1";
 const row = (title: string) => `id:sidebar-recents >> text:${title}`;
 
-function expectSplitBelowTabBar(app: App) {
-  const bar = app.layout("id:tabbar");
+function expectSplitAlignedWithPrimary(app: App) {
   const pane = app.layout("id:split-pane");
   const sash = app.layout("id:split-resize-sash");
   const hit = app.layout("id:split-resize-sash-hit");
-  expect(bar).toBeTruthy();
+  const primary = app.layout("label:Conversation");
   expect(pane).toBeTruthy();
   expect(sash).toBeTruthy();
   expect(hit).toBeTruthy();
-  const bottom = bar!.y + bar!.height;
+  expect(primary).toBeTruthy();
   for (const box of [pane!, sash!, hit!]) {
-    expect(box.y).toBeGreaterThanOrEqual(bottom - 0.5);
-    expect(box.y).toBeLessThanOrEqual(bottom + 0.5);
+    expect(Math.abs(box.y - primary!.y)).toBeLessThanOrEqual(1);
   }
   expect(hit!.height).toBeGreaterThan(100);
 }
@@ -64,12 +62,13 @@ test("split drop zones and side-by-side chat screenshots", async () => {
       await app.waitFor("id:split-pane");
       await app.waitFor(`id:split-pane >> text:${NOTES}`);
       await app.wait(220);
-      expectSplitBelowTabBar(app);
+      expectSplitAlignedWithPrimary(app);
       await app.screenshot(`.nsh/shots/split-chat-${withWallpaper ? "wallpaper-" : ""}${colorScheme}.png`);
 
-      await app.press("id:split-swap");
+      await app.rightClick(row(NOTES));
+      await app.chooseMenuItem("Split Left");
       await app.waitFor("label:Left split pane");
-      expectSplitBelowTabBar(app);
+      expectSplitAlignedWithPrimary(app);
       await app.screenshot(`.nsh/shots/split-chat-${withWallpaper ? "wallpaper-" : ""}${colorScheme}-left.png`);
     }
   }

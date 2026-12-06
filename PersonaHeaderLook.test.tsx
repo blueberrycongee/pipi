@@ -96,7 +96,6 @@ const launch = (
   });
 
 const centerX = (box: { x: number; width: number }) => box.x + box.width / 2;
-const centerY = (box: { y: number; height: number }) => box.y + box.height / 2;
 
 function pillFrame(app: App) {
   const capsule = app.layout("id:persona-header-capsule")!;
@@ -127,17 +126,20 @@ function transcriptProbeBoxes(pill: { x: number; y: number; width: number; heigh
 async function expectFloatingPillOverTranscript(app: App, withWallpaper: boolean) {
   const frame = pillFrame(app);
   const { avatar, capsule } = frame;
-  expect(avatar.width).toBe(28);
-  expect(avatar.height).toBe(28);
-  // The main conversation's capsule is the avatar and the name alone: a press opens the drawer, so no chevron.
+  const name = app.layout("id:persona-header-name")!;
+  expect(avatar.width).toBeGreaterThanOrEqual(46);
+  expect(avatar.width).toBeLessThanOrEqual(48);
+  expect(avatar.height).toBe(avatar.width);
+  // The main conversation's identity is the avatar standing over its name alone: a press opens the drawer, so no chevron.
   expect(app.count("id:persona-header-chevron")).toBe(0);
-  expect(capsule.height).toBe(36);
-  expect(capsule.width).toBeLessThan(180);
-  expect(capsule.width).toBeGreaterThan(56);
-  expect(Math.abs(centerY(avatar) - centerY(capsule))).toBeLessThanOrEqual(1);
-  expect(Math.abs(avatar.x - capsule.x - 4)).toBeLessThanOrEqual(1);
-  expect(capsule.y).toBeGreaterThanOrEqual(50);
-  expect(capsule.y).toBeLessThanOrEqual(withWallpaper ? 56 : 62);
+  expect(name.height).toBe(28);
+  expect(name.width).toBeLessThan(180);
+  expect(name.width).toBeGreaterThan(36);
+  expect(Math.abs(centerX(avatar) - centerX(name))).toBeLessThanOrEqual(1);
+  expect(name.y).toBeGreaterThan(avatar.y + avatar.height);
+  expect(name.y - (avatar.y + avatar.height)).toBeLessThanOrEqual(8);
+  expect(capsule.y).toBeGreaterThanOrEqual(48);
+  expect(capsule.y).toBeLessThanOrEqual(withWallpaper ? 54 : 60);
   expect(app.count("id:persona-header-scrim")).toBe(0);
 
   const beforeAvatar = { ...avatar };
@@ -166,7 +168,7 @@ async function expectFloatingPillOverTranscript(app: App, withWallpaper: boolean
 
 for (const colorScheme of ["light", "dark"] as const) {
   for (const withWallpaper of [false, true]) {
-    test(`Persona identity floats as one slim glass pill over the transcript ${colorScheme} ${withWallpaper ? "wallpaper" : "plain"}`, async () => {
+    test(`Persona identity floats as an avatar over a slim glass name plate over the transcript ${colorScheme} ${withWallpaper ? "wallpaper" : "plain"}`, async () => {
       const app = await launch(colorScheme, withWallpaper);
       await app.waitFor("id:sidebar-pip");
       await app.press("id:sidebar-pip");
@@ -178,7 +180,7 @@ for (const colorScheme of ["light", "dark"] as const) {
   }
 }
 
-test("Persona identity hover lifts the pill and keeps its width while its right edge stays quiet", async () => {
+test("Persona identity hover lifts the avatar while the identity keeps its frame", async () => {
   const app = await launch("light", false);
   await app.waitFor("id:sidebar-pip");
   await app.press("id:sidebar-pip");
@@ -186,6 +188,7 @@ test("Persona identity hover lifts the pill and keeps its width while its right 
   await app.waitFor("id:persona-header-hitarea");
   const rest = decodeLumGrid(await app.screenshot(), 2);
   const before = app.layout("id:persona-header-capsule")!;
+  const avatar = app.layout("id:persona-header-avatar-frame")!;
   await app.hover("id:persona-header-hitarea");
   await app.wait(220);
   const hovering = decodeLumGrid(await app.screenshot(), 2);
@@ -193,11 +196,11 @@ test("Persona identity hover lifts the pill and keeps its width while its right 
   expect(after.x).toBe(before.x);
   expect(after.width).toBe(before.width);
   expect(after.height).toBe(before.height);
-  const capsule = after;
-  const x0 = Math.max(0, Math.floor(capsule.x + capsule.width - 28));
-  const x1 = Math.min(rest.width, Math.ceil(capsule.x + capsule.width - 4));
-  const y0 = Math.max(0, Math.floor(capsule.y + 4));
-  const y1 = Math.min(rest.height, Math.ceil(capsule.y + capsule.height - 4));
+  const k = rest.width / 1180;
+  const x0 = Math.max(0, Math.floor(avatar.x * k));
+  const x1 = Math.min(rest.width, Math.ceil((avatar.x + avatar.width) * k));
+  const y0 = Math.max(0, Math.floor((avatar.y - 2) * k));
+  const y1 = Math.min(rest.height, Math.ceil((avatar.y + avatar.height + 2) * k));
   expect(pixelDiff(rest, hovering, x0, x1, y0, y1, 4)).toBeGreaterThan(0);
   await app.screenshot(".nsh/shots/persona-header-hover-light.png");
 }, 120000);

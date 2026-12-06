@@ -1,7 +1,7 @@
 import { cleanup, computed, createAnimatedValue, effect, platform, reduceMotion, Scroll, signal, Text, untracked, View, windowSize, type ViewRef, type ViewStyle } from "nsh";
 import { Button as BaseButton, Input, Popover } from "nsh/base";
 import { tr } from "../lib/i18n";
-import { COAT_IDS, COATS } from "../mascot/geometry";
+import type { CoatId } from "../mascot/geometry";
 import { topBarHeight } from "../lib/layout";
 import type { DaemonSession } from "../pi/daemon";
 
@@ -28,6 +28,7 @@ import { tip } from "../ui/Tip";
 import { uiHeight, uiRowHeight, uiType } from "../ui/typography";
 
 import { ListeningNoteCanvas, PersonaAvatar, useListeningCompanion } from "./PersonaAvatar";
+import { PersonaAvatarChoices } from "./PersonaAvatarChoices";
 import { SurfaceActiveContext } from "./PipAdornments";
 import { confirmDeletePersonalAgent } from "./PersonaDelete";
 import {
@@ -39,14 +40,18 @@ import {
   type PersonaEngineAdapter,
 } from "./PersonaEnginePanel";
 
-const PILL_HEIGHT = 36;
-const AVATAR_SIZE = 28;
-const HEADER_TOP = 8;
-const HEADER_BOTTOM_GAP = 14;
+const AVATAR_SIZE = 48;
+const MASCOT_SIZE = 38;
+const NAME_HEIGHT = 28;
+const STACK_GAP = 5;
+const HEADER_TOP = 10;
+const HEADER_BOTTOM_GAP = 12;
+
+const identityHeight = () => AVATAR_SIZE + STACK_GAP + uiRowHeight(NAME_HEIGHT);
 
 /** Room a persona conversation leaves under the title bar for the floating identity. */
 export function personaHeaderClearance() {
-  return HEADER_TOP + uiRowHeight(PILL_HEIGHT) + HEADER_BOTTOM_GAP;
+  return HEADER_TOP + identityHeight() + HEADER_BOTTOM_GAP;
 }
 
 /** Native Liquid Glass on macOS, a frosted fallback on Windows, and a solid surface on Linux. */
@@ -75,8 +80,8 @@ function capsuleSurface(active: boolean) {
           ? "bg-popover/88 dark:bg-popover/84"
           : "bg-popover/76 dark:bg-popover/72"
         : active
-          ? "bg-popover/82 dark:bg-popover/78"
-          : "bg-popover/66 dark:bg-popover/64";
+          ? "bg-popover/58 dark:bg-popover/56"
+          : "bg-popover/46 dark:bg-popover/44";
   return `rounded-full border-[0.5px] ${active ? "border-hairline-hover" : "border-hairline"} shadow-field transition-colors duration-200 ease-out-quint motion-reduce:transition-none dark:shadow-field-dark ${tint}`;
 }
 
@@ -176,10 +181,12 @@ export function PersonaPanelContent(props: {
   };
 
   const coat = () => personaCoatOf(persona());
-  const chooseCoat = (next: (typeof COAT_IDS)[number]) => {
+  // A preset is a whole avatar choice, so picking one while a photograph is the face clears it.
+  const chooseCoat = async (next: CoatId) => {
     const current = persona();
     if (!current?.id) return;
-    if (current.coat || coat() !== next) void setPersonalAgentCoat(current.id, next);
+    if (current.avatar && !(await resetPersonalAgentAvatar(current.id))) return;
+    if (current.coat || coat() !== next) await setPersonalAgentCoat(current.id, next);
   };
 
   const availablePanelWidth = () => Math.max(240, Math.floor(props.availableWidth?.() ?? windowSize().width) - PANEL_EDGE_MARGIN);
@@ -192,7 +199,7 @@ export function PersonaPanelContent(props: {
   };
   const engineWidth = () => (duo() ? panelWidth() - leftWidth() - PANEL_DIVIDER : panelWidth());
   const panelMaxHeight = () =>
-    Math.max(420, windowSize().height - (props.topInset ?? topBarHeight()) - HEADER_TOP - uiRowHeight(PILL_HEIGHT) - 28);
+    Math.max(420, windowSize().height - (props.topInset ?? topBarHeight()) - HEADER_TOP - identityHeight() - 28);
   const runListMaxHeight = () => {
     const narrow = !duo();
     const cap = narrow ? 144 : 216;
@@ -249,52 +256,16 @@ export function PersonaPanelContent(props: {
         <PersonaAvatar avatar={() => persona()?.avatar} coat={coat} size={52} mood="happy" testID="persona-avatar-preview" />
       </View>
 
-      <View testID="persona-coat-picker" class="mt-3 flex-row flex-wrap justify-center gap-1">
-        {COAT_IDS.map((id) => {
-          // A photograph is the face: no mascot reads as chosen until Reset brings the saved coat back.
-          const selected = () => !persona()?.avatar && coat() === id;
-          const label = () => tr(COATS[id].name.en, COATS[id].name.zh);
-          return (
-            <BaseButton
-              testID={`persona-coat-${id}`}
-              role="radio"
-              selected={selected()}
-              accessibilityLabel={label()}
-              tooltip={tip(label())}
-              onPress={() => chooseCoat(id)}
-              class={`size-9 items-center justify-center rounded-xl corner-squircle border ${PRESS} ${FOCUS_RING} ${
-                selected() ? "border-hairline-hover bg-accent" : "border-transparent hover:bg-accent"
-              }`}
-            >
-              <PersonaAvatar size={25} coat={id} mood={selected() ? "happy" : "idle"} still={!selected()} accessibilityLabel={label()} />
-            </BaseButton>
-          );
-        })}
-      </View>
-
-      <View class="mt-2 flex-row items-center justify-center gap-1.5">
-        <BaseButton
-          testID="persona-avatar-choose-image"
-          onPress={() => void chooseAvatar()}
-          class={`${uiHeight(24)} flex-row items-center gap-1 rounded-full px-2 ${PRESS} ${FOCUS_RING} hover:bg-accent active:bg-accent`}
-        >
-          <Icon name="image" size={11} tone="muted-foreground" />
-          <Text class={`${uiType("xs")} text-muted-foreground`}>
-            {persona()?.avatar ? tr("Change Image…", "更换图片…") : tr("Upload Image…", "上传图片…")}
-          </Text>
-        </BaseButton>
-        <If when={Boolean(persona()?.avatar)}>
-          <BaseButton
-            testID="persona-avatar-reset"
-            onPress={() => {
-              const current = persona();
-              if (current) void resetPersonalAgentAvatar(current.id);
-            }}
-            class={`${uiHeight(24)} flex-row items-center justify-center rounded-full px-2 ${PRESS} ${FOCUS_RING} hover:bg-accent active:bg-accent`}
-          >
-            <Text class={`${uiType("xs")} text-subtle`}>{tr("Reset", "恢复默认")}</Text>
-          </BaseButton>
-        </If>
+      <View class="mt-3">
+        <PersonaAvatarChoices
+          testID="persona-coat-picker"
+          coatTestID={(id) => `persona-coat-${id}`}
+          imageTestID="persona-avatar-choose-image"
+          coat={coat}
+          image={() => persona()?.avatar}
+          onChooseCoat={(id) => void chooseCoat(id)}
+          onChooseImage={() => void chooseAvatar()}
+        />
       </View>
 
       <Input
@@ -370,12 +341,12 @@ export function PersonaPanelContent(props: {
 }
 
 /**
- * The personal agent's identity floating over its conversation: one slim,
- * concentric Liquid Glass capsule. In the main conversation (`drawer`) it opens
- * and closes the Super Agent's side drawer — the identity panel itself stands in
- * the window's own layer (`PersonaSettingsModal`), opened by the drawer's gear
- * and engine row. In a split pane (`!drawer`) the capsule carries its panel in
- * a popover, as before.
+ * The personal agent's identity floating over its conversation: its avatar
+ * standing over a slim Liquid Glass name plate. In the main conversation
+ * (`drawer`) it opens and closes the Super Agent's side drawer — the identity
+ * panel itself stands in the window's own layer (`PersonaSettingsModal`),
+ * opened by the drawer's gear and engine row. In a split pane (`!drawer`) it
+ * carries its panel in a popover, as before.
  */
 export function PersonaHeader(props: {
   reading?: boolean;
@@ -436,9 +407,9 @@ export function PersonaHeader(props: {
     working,
     compact: true,
     probeLabel: "persona-header-listening",
-    noteSize: () => 9,
+    noteSize: () => 10,
     noteRise: () => -8,
-    noteAnchor: () => ({ left: 23, top: -3 }),
+    noteAnchor: () => ({ left: AVATAR_SIZE - 10, top: -3 }),
   });
 
   const driveHover = (on: boolean) => {
@@ -469,47 +440,57 @@ export function PersonaHeader(props: {
   });
 
   const active = () => hovered() || (!props.drawer && panelOpen());
-  const mascot = () => !persona()?.avatar;
-  const playful = () => hovered() && mascot();
+  const photo = () => Boolean(persona()?.avatar);
+  const playful = () => hovered() && !photo();
   const coat = () => personaCoatOf(persona());
 
   const capsuleLift = hoverAmount.interpolate({ inputRange: [0, 1], outputRange: [0, -0.75] });
-  const avatarLift = hoverAmount.interpolate({ inputRange: [0, 1], outputRange: [0, -0.75] });
-  const avatarScale = hoverAmount.interpolate({ inputRange: [0, 1], outputRange: [1, 1.04] });
+  const avatarLift = hoverAmount.interpolate({ inputRange: [0, 1], outputRange: [0, -1.5] });
+  const avatarScale = hoverAmount.interpolate({ inputRange: [0, 1], outputRange: [1, 1.05] });
   const chevronRotate = chevronProgress.interpolate({ inputRange: [0, 1], outputRange: ["0deg", "180deg"] });
 
-  /** The capsule itself: the avatar and the name, and in a split the panel's chevron. */
+  /** The identity itself: the avatar standing over its name plate, and in a split the panel's chevron beside the name. */
   const renderCapsule = () => (
     <BaseButton
       testID="persona-header-capsule"
       accessibilityLabel={props.drawer ? tr("Super Agent Panel", "Super Agent 面板") : tr("Edit Super Agent", "编辑 Super Agent")}
       tooltip={props.drawer ? tip(tr("Super Agent Panel", "Super Agent 面板"), "mod+shift+i", "bottom") : undefined}
       onPress={props.drawer ? () => setPersonaDrawerOpen(!personaDrawerOpen()) : undefined}
-      class={`pointer-events-auto ${uiHeight(PILL_HEIGHT)} max-w-72 flex-row items-center pl-1 pr-1.5 ${capsuleSurface(active())}`}
-      style={probePersonaCapsuleStyle({ ...(PILL_GLASS ?? {}), transform: [{ translateY: capsuleLift }] })}
+      class="pointer-events-auto items-center"
+      style={{ gap: STACK_GAP }}
     >
       <View
-        testID="persona-header-avatar-frame"
-        class="size-7 shrink-0 overflow-hidden rounded-full border-[0.5px] border-hairline/70 bg-card/80 dark:bg-card/72"
-        style={{ transform: [{ translateY: avatarLift }, { scale: avatarScale }] }}
+        class={`relative size-12 ${capsuleSurface(active())}`}
+        style={{ ...(PILL_GLASS ?? {}), transform: [{ translateY: avatarLift }, { scale: avatarScale }] }}
       >
-        <View class="size-full items-center justify-center" style={playful() ? undefined : headerListening.swayStyle()}>
-          <PersonaAvatar
-            avatar={() => persona()?.avatar}
-            coat={coat}
-            size={persona()?.avatar ? AVATAR_SIZE : 22}
-            mood={playful() ? "happy" : "idle"}
-            still={!playful()}
-            testID="persona-header-avatar"
-          />
+        <View testID="persona-header-avatar-frame" class="size-full items-center justify-center overflow-hidden rounded-full">
+          <View class="size-full items-center justify-center" style={playful() ? undefined : headerListening.swayStyle()}>
+            <PersonaAvatar
+              avatar={() => persona()?.avatar}
+              coat={coat}
+              size={photo() ? AVATAR_SIZE : MASCOT_SIZE}
+              mood={playful() ? "happy" : "idle"}
+              still={!playful()}
+              testID="persona-header-avatar"
+            />
+          </View>
         </View>
+        <If when={headerListening.mounted()}>
+          <ListeningNoteCanvas testID="persona-header-listening-note" size={10} style={headerListening.noteStyle()} />
+        </If>
       </View>
-      <Text class={`max-w-44 truncate pl-2 pr-1.5 text-center ${uiType("sm")} font-medium text-foreground`}>{title()}</Text>
-      <If when={!props.drawer}>
-        <View testID="persona-header-chevron" class="size-4 shrink-0 items-center justify-center" style={{ transform: [{ rotate: chevronRotate }] }}>
-          <Icon name="chevronDown" size={11} tone="subtle" />
-        </View>
-      </If>
+      <View
+        testID="persona-header-name"
+        class={`${uiHeight(NAME_HEIGHT)} max-w-60 flex-row items-center ${props.drawer ? "px-3" : "pl-3 pr-2"} ${capsuleSurface(active())}`}
+        style={probePersonaCapsuleStyle({ ...(PILL_GLASS ?? {}), transform: [{ translateY: capsuleLift }] })}
+      >
+        <Text class={`max-w-48 truncate text-center ${uiType("sm")} font-medium text-foreground`}>{title()}</Text>
+        <If when={!props.drawer}>
+          <View testID="persona-header-chevron" class="ml-1 size-4 shrink-0 items-center justify-center" style={{ transform: [{ rotate: chevronRotate }] }}>
+            <Icon name="chevronDown" size={11} tone="subtle" />
+          </View>
+        </If>
+      </View>
     </BaseButton>
   );
 
@@ -522,10 +503,11 @@ export function PersonaHeader(props: {
       >
         <View
           testID="persona-header-hitarea"
+          desktop={{ windowDrag: false }}
           ref={(node: ViewRef | undefined) => {
             if (props.drawer) drawerCapsule = node;
           }}
-          class="relative group pointer-events-auto rounded-full"
+          class="relative group pointer-events-auto rounded-2xl"
           onMouseEnter={() => driveHover(true)}
           onMouseLeave={() => driveHover(false)}
         >
@@ -560,9 +542,6 @@ export function PersonaHeader(props: {
             }
           >
             {renderCapsule()}
-          </If>
-          <If when={headerListening.mounted()}>
-            <ListeningNoteCanvas testID="persona-header-listening-note" size={9} style={headerListening.noteStyle()} />
           </If>
         </View>
       </View>

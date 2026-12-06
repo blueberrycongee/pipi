@@ -686,6 +686,21 @@ function desktopOnlyError(): SidecarError {
   );
 }
 
+/** How a Pi older than pipi speaks is upgraded: newer Pi needs a newer Node.js first. */
+export const PI_UPGRADE_COMMAND = "npm install -g --ignore-scripts @earendil-works/pi-coding-agent@latest";
+
+/** The daemon refused to launch a Pi this old (`pi_too_old`): what it is, and the command that fixes it on a line of its own to copy. */
+export function piTooOldError({ version, minimum }: { version: string; minimum: string }): SidecarError {
+  return new SidecarError(
+    tf("Pi {version} is too old", "Pi {version} 版本过旧", { version }),
+    `${tf(
+      "pipi needs Pi {minimum} or newer, which runs on Node.js 22.19 or newer. Update Node.js, then run:",
+      "pipi 需要 Pi {minimum} 或更新版本，新版 Pi 需要 Node.js 22.19 或更新版本。请先升级 Node.js，然后运行：",
+      { minimum },
+    )}\n${PI_UPGRADE_COMMAND}`,
+  );
+}
+
 function nodeMissingError(): SidecarError {
   return new SidecarError(
     tr("Node.js was not found", "未找到 Node.js"),

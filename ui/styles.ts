@@ -18,6 +18,66 @@ export const GLASS_CLEAR: ViewStyle = {
   backdropFilter: "blur(32px) saturate(190%)",
 };
 
+/** macOS-only native Liquid Glass styles (`undefined` on Windows/Linux so
+ * non-Apple surfaces opt into glass only when desired). */
+export const MACOS_GLASS_REGULAR: ViewStyle | undefined = platform.os === "macos" ? GLASS_REGULAR : undefined;
+export const MACOS_GLASS_CLEAR: ViewStyle | undefined = platform.os === "macos" ? GLASS_CLEAR : undefined;
+
+/** Platform-tiered translucent washes laid over native glass:
+ * - macOS 26: thinned tint so `NSGlassEffectView` refraction, adaptive contrast
+ *   and specular rim carry the surface while keeping text/caret >= WCAG AA.
+ * - Windows: richer frosted tint paired with `backdropFilter` blur fallback.
+ * - Linux: clean opaque surfaces where backdrop filters are not drawn. */
+export interface PlatformSurface {
+  macos: string;
+  windows: string;
+  linux: string;
+}
+
+export function surfaceForOs(surface: PlatformSurface, os: string = platform.os): string {
+  if (os === "macos") return surface.macos;
+  if (os === "linux") return surface.linux;
+  return surface.windows;
+}
+
+export const GLASS_SURFACE_WASH = {
+  composer: {
+    macos: "bg-card/48 focus-within:bg-card/56 dark:bg-card/40 dark:focus-within:bg-card/48",
+    windows: "bg-card/78 focus-within:bg-card/86 dark:bg-card/74 dark:focus-within:bg-card/82",
+    linux: "bg-card focus-within:bg-card dark:bg-card dark:focus-within:bg-card",
+  },
+  composerTray: {
+    macos: "bg-card/54 dark:bg-card/46",
+    windows: "bg-card/82 dark:bg-card/76",
+    linux: "bg-card dark:bg-card",
+  },
+  popup: {
+    macos: "bg-popover/56 dark:bg-popover/50",
+    windows: "bg-popover/76 dark:bg-popover/72",
+    linux: "bg-popover dark:bg-popover",
+  },
+  panel: {
+    macos: "bg-popover/52 dark:bg-popover/46",
+    windows: "bg-popover/78 dark:bg-popover/74",
+    linux: "bg-popover dark:bg-popover",
+  },
+  pill: {
+    macos: "bg-popover/38 dark:bg-popover/34",
+    windows: "bg-popover/74 dark:bg-popover/70",
+    linux: "bg-popover dark:bg-popover",
+  },
+  control: {
+    macos: "bg-popover/36 hover:bg-popover/54 dark:bg-popover/32 dark:hover:bg-popover/48",
+    windows: "bg-popover/76 hover:bg-popover/88 dark:bg-popover/72 dark:hover:bg-popover/84",
+    linux: "bg-popover hover:bg-secondary dark:bg-popover dark:hover:bg-secondary",
+  },
+  header: {
+    macos: "bg-background/54 dark:bg-background/48",
+    windows: "bg-background/74 dark:bg-background/70",
+    linux: "bg-background dark:bg-background",
+  },
+} as const satisfies Record<string, PlatformSurface>;
+
 /** What stands behind every floating layer — Settings, the palette, a dialog:
  * one backdrop, and no layer picks its own. A layer floats over the window, so
  * the window stays in sight: the `scrim` tint alone sets the layer apart, and
@@ -26,9 +86,24 @@ export const GLASS_CLEAR: ViewStyle = {
  * nothing of the window to see. */
 export const SCRIM = "bg-scrim";
 
-/** The anchored-surface family: popovers, menus, the palette, toasts —
- * translucent over glass, solid on Linux where backdrop filters are not drawn. */
-export const POPUP = `rounded-xl corner-squircle border-[0.5px] border-hairline shadow-popover ${platform.os === "linux" ? "bg-popover" : "bg-popover/72 dark:bg-popover/68"}`;
+/** The anchored-surface family: popovers, menus, selects, dialogs —
+ * translucent over Liquid Glass on macOS, frosted on Windows, solid on Linux. */
+export const POPUP = `rounded-xl corner-squircle border-[0.5px] border-hairline shadow-popover ${surfaceForOs(GLASS_SURFACE_WASH.popup)}`;
+
+/** Larger floating Liquid Glass panels (Command Palette, floating sheets) —
+ * generous Spotlight curvature and thinned tint over `GLASS_REGULAR`. */
+export const GLASS_PANEL_SURFACE = `rounded-2xl corner-squircle border-[0.5px] border-hairline shadow-popover ${surfaceForOs(GLASS_SURFACE_WASH.panel)}`;
+
+/** Floating glass pill toolbar (media actions, Quick Look zoom controls) —
+ * pairs with `GLASS_CLEAR` over imagery or `GLASS_REGULAR` over chrome. */
+export const GLASS_PILL_SURFACE = `rounded-full border-[0.5px] border-hairline-hover shadow-popover ${surfaceForOs(GLASS_SURFACE_WASH.pill)}`;
+
+/** Compact/circular floating glass control (play orbs, gallery chevrons,
+ * media transport controls) — pairs with `GLASS_CLEAR` or `GLASS_REGULAR`. */
+export const GLASS_CONTROL_SURFACE = `border-[0.5px] border-hairline-hover shadow-sm ${surfaceForOs(GLASS_SURFACE_WASH.control)}`;
+
+/** Tooltip surface recipe over `GLASS_REGULAR`. */
+export const TIP_SURFACE = `rounded-lg corner-squircle border-[0.5px] border-hairline shadow-popover ${surfaceForOs(GLASS_SURFACE_WASH.popup)}`;
 
 /** Toasts stack over the scrolling transcript, unlike other popups: an opaque
  * surface — translucent glass would let rows ghost through — and a tight
@@ -36,7 +111,7 @@ export const POPUP = `rounded-xl corner-squircle border-[0.5px] border-hairline 
 export const POPUP_TOAST = "rounded-xl corner-squircle border-[0.5px] border-hairline bg-popover shadow-toast dark:bg-popover";
 
 /** Floating header bar recipe over scrolling pages. */
-export const HEADER_GLASS = "border-b-[0.5px] border-hairline bg-background/72 dark:bg-background/68";
+export const HEADER_GLASS = `border-b-[0.5px] border-hairline ${surfaceForOs(GLASS_SURFACE_WASH.header)}`;
 
 /** How a popup arrives and leaves: a short fade and settle toward its trigger. */
 export const POPUP_MOTION = "transition-all duration-200 ease-out-quint motion-reduce:transition-none";
@@ -58,8 +133,10 @@ export const FIELD_SURFACE =
   "border-[0.5px] border-hairline bg-card/85 shadow-field transition-all duration-200 ease-out-quint hover:border-hairline-hover focus:border-hairline-focus focus-within:border-hairline-focus dark:bg-card/80 dark:shadow-field-dark";
 
 /** Modern hairline + Liquid Glass + multi-layer photographic ambient shadow for the floating composer. */
-export const COMPOSER_SURFACE =
-  "border-[0.5px] border-hairline bg-card/88 shadow-composer transition-all duration-220 ease-out-quint hover:border-hairline-hover focus-within:border-hairline-focus focus-within:bg-card/95 focus-within:shadow-composer-focus dark:bg-card/82 dark:shadow-composer-dark dark:hover:border-hairline-hover dark:focus-within:border-hairline-focus dark:focus-within:bg-card/90 dark:focus-within:shadow-composer-dark-focus motion-reduce:transition-none";
+export const COMPOSER_SURFACE = `border-[0.5px] border-hairline ${surfaceForOs(GLASS_SURFACE_WASH.composer)} shadow-composer transition-all duration-220 ease-out-quint hover:border-hairline-hover focus-within:border-hairline-focus focus-within:shadow-composer-focus dark:shadow-composer-dark dark:hover:border-hairline-hover dark:focus-within:border-hairline-focus dark:focus-within:shadow-composer-dark-focus motion-reduce:transition-none`;
+
+/** Tucked tray surface (attachments, form resume bar) rising from behind the composer's top edge. */
+export const COMPOSER_TRAY_SURFACE = `border-[0.5px] border-b-0 border-hairline ${surfaceForOs(GLASS_SURFACE_WASH.composerTray)}`;
 
 /** Where the wallpaper laid under the whole window can be frosted — everywhere
  * but Linux, which draws no backdrop filter: there the sidebar keeps its solid

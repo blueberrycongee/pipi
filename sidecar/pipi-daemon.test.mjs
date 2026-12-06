@@ -47,6 +47,11 @@ function writeMockAgent(dir, options = {}) {
 import fs from "node:fs";
 import path from "node:path";
 
+if (process.argv[2] === "--version") {
+  process.stdout.write(${JSON.stringify(options.version ?? "1.8.0")} + "\\n");
+  process.exit(0);
+}
+
 if (process.argv[2] === "run" && process.argv[3] === "--format") {
   process.stdout.write(
     JSON.stringify({
@@ -657,7 +662,7 @@ async function openControl(homeDir, envOverrides) {
     if (msg.id && pending.has(msg.id)) {
       const { resolve, reject } = pending.get(msg.id);
       pending.delete(msg.id);
-      if (msg.type === "error") reject(new Error(msg.error || "daemon error"));
+      if (msg.type === "error") reject(Object.assign(new Error(msg.error || "daemon error"), { detail: msg.detail }));
       else resolve(msg);
     }
   });
@@ -736,6 +741,29 @@ async function configureMockAgents(ctrl, mockBin, extra = {}, extraAgents = []) 
     ...extra,
   });
 }
+
+test("a Pi too old for pipi's RPC fails its session with what to do, instead of hanging on a message", async (t) => {
+  const tmp = tempDir("pipi-daemon-old-pi-");
+  const homeDir = path.join(tmp, "home");
+  const mockBin = writeMockAgent(tmp, { version: "0.74.2" });
+  const ctrl = await openControl(homeDir, { HOME: tmp, PIPI_DAEMON_POOL: "0" });
+  t.after(async () => {
+    ctrl.client.close();
+    try {
+      const inst = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8"));
+      process.kill(inst.pid, "SIGTERM");
+    } catch {}
+  });
+  await configureMockAgents(ctrl, mockBin);
+  const { session } = await ctrl.call("start_session", { input: { agentId: "pi", cwd: tmp, message: "hello pipi" } });
+  await ctrl.waitUntil(() => ctrl.sessions.get(session.id)?.status === "failed");
+  assert.match(ctrl.sessions.get(session.id).error, /Pi 0\.74\.2 is too old for pipi, which needs Pi 0\.99 or newer.*Node\.js 22\.19.*npm install -g/);
+  await assert.rejects(ctrl.call("attach", { session: { cwd: tmp, agentId: "pi", agentName: "Pi", driver: "pi" } }), (error) => {
+    assert.match(error.message, /too old for pipi/);
+    assert.deepEqual(error.detail, { code: "pi_too_old", version: "0.74.2", minimum: "0.99" });
+    return true;
+  });
+});
 
 test("pi launches as the resolved binary itself — RPC args, orchestrator env, and no launch-pi wrapper", async (t) => {
   const tmp = tempDir("pipi-daemon-direct-pi-");

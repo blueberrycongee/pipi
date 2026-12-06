@@ -1,6 +1,6 @@
 import { computed, keymap, signal, Text } from "nsh";
 import { Tooltip } from "nsh/base";
-import { GLASS_REGULAR } from "./styles";
+import { GLASS_REGULAR, TIP_SURFACE } from "./styles";
 import { uiType } from "./typography";
 
 const suppressors = new Set<() => boolean>();
@@ -49,7 +49,7 @@ export function tip(label: string, shortcut?: string, placement: "top" | "bottom
       delay={700}
       disabled={tooltipsSuppressed()}
       style={{ ...GLASS_REGULAR, transformOrigin: tipTransformOrigin(placement) }}
-      class={`max-w-72 flex-row items-center gap-1.5 rounded-lg corner-squircle border-[0.5px] border-hairline bg-popover/74 px-2 py-1 shadow-popover ${TIP_MOTION_CLASS} dark:bg-popover/70`}
+      class={`max-w-72 flex-row items-center gap-1.5 ${TIP_SURFACE} px-2 py-1 ${TIP_MOTION_CLASS}`}
       startingClass="opacity-0 scale-[0.97]"
       endingClass="opacity-0 scale-[0.97]"
     >

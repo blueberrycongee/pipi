@@ -6,7 +6,7 @@ import { clip } from "../lib/format";
 import { activeLanguage, formatAgentMeta, runtimeModeIcon, runtimeModeText, thinkingText, tr, tf } from "../lib/i18n";
 import { CHAT_STAGE, SPLIT_USER_BUBBLE_CAPS, topBarHeight } from "../lib/layout";
 import { collectTranscriptImages } from "../lib/media";
-import { setSplitSashResizing } from "../lib/resize";
+import { glassDuringResize, setSplitSashResizing } from "../lib/resize";
 import { structuralRowMaterializer } from "../lib/structural-rows";
 import { TRANSCRIPT_HEAD_FADE, transcriptMask } from "../lib/scroll-mask";
 import { Pip } from "../mascot/Pip";
@@ -66,6 +66,7 @@ import { personaAdapterRunSummary, PersonaRunPanel, type PersonaEngineAdapter } 
 import { PipWorkingFooter, type PipPresenceScope } from "./PipPresence";
 import { PipThrowLayer } from "./PipThrowLayer";
 import { HEADER_BAND } from "./Wallpaper";
+import { TopDragStrip } from "./WorkspaceChrome";
 import {
   createSmsThrowSurface,
   noteThrowFootEnd,
@@ -127,7 +128,9 @@ function DropZoneCard(props: { side: SplitSide; active: () => boolean }) {
       class={`items-center justify-center rounded-[18px] corner-squircle border-[1.5px] border-dashed transition-colors duration-150 ease-out-quint motion-reduce:transition-none ${
         props.active()
           ? "border-hairline-hover bg-accent/80 shadow-composer dark:bg-accent/65 dark:shadow-composer-dark"
-          : "border-border bg-card/88 shadow-popover dark:bg-card/82"
+          : platform.os === "macos"
+            ? "border-hairline bg-popover/52 shadow-popover dark:bg-popover/48"
+            : "border-border bg-card/88 shadow-popover dark:bg-card/82"
       }`}
       style={{
         ...GLASS_REGULAR,
@@ -251,7 +254,11 @@ function SplitDragGhost(props: { drag: () => SplitDragState; exiting: () => bool
     <View
       testID="split-drag-ghost"
       class={`pointer-events-none absolute left-0 top-0 max-w-56 flex-row items-center gap-2 rounded-xl corner-squircle border-[0.5px] border-hairline px-2.5 py-1.5 shadow-toast ${
-        platform.os === "linux" ? "bg-popover" : "bg-popover/72 dark:bg-popover/68"
+        platform.os === "linux"
+          ? "bg-popover"
+          : platform.os === "macos"
+            ? "bg-popover/48 dark:bg-popover/46"
+            : "bg-popover/72 dark:bg-popover/68"
       }`}
       style={{
         ...GLASS_REGULAR,
@@ -638,7 +645,12 @@ function SplitDialogPrompt(props: { dialog: ExtensionUiDialog; onAnswer: (id: st
   if (d.method === "form") return null;
 
   return (
-    <View class={`mb-2 gap-2.5 rounded-2xl corner-squircle border-[0.5px] border-hairline bg-card/90 p-3 shadow-popover`}>
+    <View
+      class={`mb-2 gap-2.5 rounded-2xl corner-squircle border-[0.5px] border-hairline p-3 shadow-popover ${
+        platform.os === "macos" ? "bg-popover/56 dark:bg-popover/54" : "bg-card/90"
+      }`}
+      style={platform.os === "linux" ? undefined : glassDuringResize(GLASS_REGULAR)}
+    >
       <View class="gap-1">
         <Text class={`${uiType("base")} font-medium text-foreground`}>{d.title}</Text>
         <If when={d.method === "confirm" && d.message}>
@@ -983,8 +995,17 @@ function SplitPersonaWelcomeEngine(props: { chat: SplitChatController; adapter: 
           testID="split-persona-welcome-engine"
           accessibilityLabel={tr("Engine, model and thinking settings", "引擎、模型与思考深度")}
           class={`${uiHeight(26)} max-w-100 flex-row items-center gap-1.5 rounded-full pl-2.5 pr-2 ${PRESS} ${FOCUS_RING} ${
-            open() ? "bg-accent" : "hover:bg-accent active:bg-accent"
+            wallpaper() && platform.os === "macos"
+              ? `border-[0.5px] border-hairline shadow-field dark:shadow-field-dark ${
+                  open()
+                    ? "border-hairline-hover bg-popover/58 dark:bg-popover/56"
+                    : "bg-popover/46 hover:border-hairline-hover hover:bg-popover/58 dark:bg-popover/44 dark:hover:bg-popover/56"
+                }`
+              : open()
+                ? "bg-accent"
+                : "hover:bg-accent active:bg-accent"
           }`}
+          style={wallpaper() && platform.os === "macos" ? glassDuringResize(GLASS_REGULAR) : undefined}
         >
           <AgentLogo id={props.chat.agentId()} size={12} tone="subtle" />
           <Text class={`min-w-0 shrink truncate ${uiType("xs")} text-muted-foreground`}>{personaAdapterRunSummary(props.adapter)}</Text>
@@ -1691,7 +1712,7 @@ function SplitChatView(props: { chat: SplitChatController; proseBucket: number }
               class="min-h-0 flex-1"
               contentStyle={{
                 paddingHorizontal: 20,
-                paddingTop: topBarHeight() + (persona() ? personaHeaderClearance() : wallpaper() && !HEADER_BAND ? TRANSCRIPT_HEAD_FADE : 12),
+                paddingTop: topBarHeight() + (persona() ? personaHeaderClearance() : wallpaper() && !HEADER_BAND ? TRANSCRIPT_HEAD_FADE : 28),
                 paddingBottom: foot().end,
               }}
               footer={
@@ -1761,6 +1782,7 @@ function SplitChatView(props: { chat: SplitChatController; proseBucket: number }
         }}
       />
 
+      <TopDragStrip testID="split-window-drag-strip" reserveRightCaption={splitSide() === "right"} />
       <If when={persona() && hasRows()}>
         <PersonaHeader
           reading
@@ -1869,7 +1891,7 @@ export function SplitPane() {
             {/* Pane body: document editor or live chat */}
             <View class="relative min-h-0 flex-1">
               {target().kind === "doc" ? (
-                <DocEditor path={(target() as Extract<SplitTarget, { kind: "doc" }>).path} />
+                <DocEditor path={(target() as Extract<SplitTarget, { kind: "doc" }>).path} inSplit />
               ) : (
                 <If when={chat()}>{(c) => (proseBucket() !== undefined ? <SplitChatView chat={c()} proseBucket={proseBucket()!} /> : null)}</If>
               )}

@@ -57,6 +57,18 @@ test("correlates responses by id, out of order, and rejects failures", async () 
   await expect(pending).rejects.toThrow("exited");
 });
 
+test("an id-less refusal of an unknown command settles the oldest request for it instead of hanging", async () => {
+  const { transport, written, say } = pipe();
+  const client = new PiClient(transport, { onEvent: () => undefined, onUiRequest: () => undefined, onExit: () => undefined });
+  const levels = client.request("get_available_thinking_levels");
+  const state = client.request("get_state");
+  const id = JSON.parse(written[1]).id;
+  say({ type: "response", command: "get_available_thinking_levels", success: false, error: "Unknown command: get_available_thinking_levels" });
+  say({ id, type: "response", command: "get_state", success: true, data: { sessionId: "s" } });
+  await expect(levels).rejects.toThrow("Unknown command");
+  expect((await state).sessionId).toBe("s");
+});
+
 test("a response hook lands before events that share its stdout chunk", async () => {
   const { transport, written, sayChunk } = pipe();
   const order: string[] = [];

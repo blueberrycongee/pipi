@@ -7,7 +7,6 @@ import { Presence, presenceMotion, _lazyAnimatedAllocationsForProbe } from "./Re
 import { RollingText } from "./RollingText";
 import { _pipCompanionEntranceAllocationsForProbe, PipBubbleView, useEditHistoryReveal } from "../views/PipPresence";
 import type { PipBubbleRow } from "../views/Prose";
-import { _tabPillChannelAllocationsForProbe, createTabPillChannels } from "../views/TabBar";
 import {
   DURATION,
   isRowSeen,
@@ -18,7 +17,19 @@ import {
   useRowEntrance,
   useSmsBubbleEntrance,
 } from "./motion";
-import { COMPOSER_SURFACE } from "./styles";
+import {
+  COMPOSER_SURFACE,
+  GLASS_CLEAR,
+  GLASS_CONTROL_SURFACE,
+  GLASS_PANEL_SURFACE,
+  GLASS_PILL_SURFACE,
+  GLASS_REGULAR,
+  GLASS_SURFACE_WASH,
+  POPUP,
+  POPUP_TOAST,
+  SCRIM,
+  surfaceForOs,
+} from "./styles";
 
 /** The entrance spring, sampled off the curve the native driver runs and read as
  * the bubble's own scale: born at `bornScale`, landing at 1.
@@ -95,6 +106,37 @@ test("ordinary skipped rows still seed seen IDs and delegation preserves history
 test("composer focus stays within the 220ms state-transition budget", () => {
   expect(COMPOSER_SURFACE.split(" ")).toContain("duration-220");
   expect(COMPOSER_SURFACE.split(" ")).toContain("motion-reduce:transition-none");
+});
+
+test("macOS 26 Liquid Glass recipes thin tints over NSGlassEffectView while Windows frosts and Linux stays opaque", () => {
+  expect(GLASS_REGULAR).toEqual({ glassEffect: "regular", backdropFilter: "blur(28px) saturate(180%)" });
+  expect(GLASS_CLEAR).toEqual({ glassEffect: "clear", backdropFilter: "blur(32px) saturate(190%)" });
+  // INV-06: SCRIM must stay a plain tint with no backdrop or glass.
+  expect(SCRIM).toBe("bg-scrim");
+  expect(POPUP_TOAST).toContain("bg-popover");
+  expect(POPUP_TOAST).not.toMatch(/bg-popover\/\d+/);
+
+  // macOS keeps every glass wash thinned so NSGlassEffectView's refraction and specular rim read clearly.
+  const macComposer = surfaceForOs(GLASS_SURFACE_WASH.composer, "macos");
+  expect(macComposer).toContain("bg-card/48");
+  expect(macComposer).toContain("focus-within:bg-card/56");
+  expect(macComposer).toContain("dark:bg-card/40");
+  expect(macComposer).toContain("dark:focus-within:bg-card/48");
+
+  const winComposer = surfaceForOs(GLASS_SURFACE_WASH.composer, "windows");
+  expect(winComposer).toContain("bg-card/78");
+  expect(winComposer).toContain("dark:bg-card/74");
+
+  // Linux draws no backdrop filter, so every platform wash resolves to a clean opaque token.
+  for (const wash of Object.values(GLASS_SURFACE_WASH)) {
+    const linux = surfaceForOs(wash, "linux");
+    expect(linux).not.toMatch(/\/\d+/);
+  }
+
+  expect(POPUP).toContain("corner-squircle");
+  expect(GLASS_PANEL_SURFACE).toContain("rounded-2xl");
+  expect(GLASS_PILL_SURFACE).toContain("rounded-full");
+  expect(GLASS_CONTROL_SURFACE).toContain("border-hairline-hover");
 });
 
 test("popup entry uses the shared 120ms duration for every anchor", () => {
@@ -333,72 +375,6 @@ test("an already-open edit history mounts visible on fresh mount and on a recycl
   expect(recycled.style).toBeDefined();
   recycled.measure(96);
   expect(recycled.height()).toBe(96);
-});
-
-test("unmoved sibling TabPills allocate zero channels at rest and bind transform reactively on their first drag with motionTraceOn() === false", async () => {
-  expect(motionTraceOn()).toBe(false);
-  const before = _tabPillChannelAllocationsForProbe();
-  const drag = signal<{ id: string } | null>(null);
-  const settle = signal<Record<string, number> | null>(null);
-  const flowing = signal(false);
-  const stripActive = () => drag() !== null || settle() !== null || flowing();
-
-  const pillA = createTabPillChannels({ id: () => "A", stripActive, dragging: () => drag()?.id === "A", tracing: false });
-  const pillB = createTabPillChannels({ id: () => "B", stripActive, dragging: () => drag()?.id === "B", tracing: false });
-  const pillC = createTabPillChannels({ id: () => "C", stripActive, dragging: () => drag()?.id === "C", tracing: false });
-
-  // Strip at rest allocates 0 AnimatedValues across all pills.
-  expect(_tabPillChannelAllocationsForProbe()).toBe(before);
-  expect(pillA.row.moved()).toBe(false);
-  expect(pillB.row.moved()).toBe(false);
-  expect(pillA.liveStyle()).toBeUndefined();
-  expect(pillB.liveStyle()).toBeUndefined();
-  expect(pillA.liftPlateOpacity()).toBeUndefined();
-
-  // Observe Pill B's liveStyle reactively, matching `<View style={{ width: wNow(), ...liveStyle() }}>`.
-  let observedB: ReturnType<typeof pillB.liveStyle>;
-  let runsB = 0;
-  effect(() => {
-    observedB = pillB.liveStyle();
-    runsB++;
-  });
-  expect(observedB).toBeUndefined();
-
-  // Start dragging Pill A: Pill B's liveStyle re-runs while Pill B is still unmoved (0 channels on B).
-  drag.set({ id: "A" });
-  pillA.row.lift.set(1);
-  pillA.lifted.set(true);
-  await wait(16);
-  expect(pillA.liftPlateOpacity()).toBe(pillA.row.lift);
-  expect(pillB.row.moved()).toBe(false);
-  expect(observedB).toBeUndefined();
-  const runsBeforeShift = runsB;
-
-  // Pill A crosses Pill B's midpoint -> Pill B springs shift without drag()/settle()/flowing() changing.
-  pillB.row.shift.set(-140);
-  await wait(16);
-  expect(runsB).toBeGreaterThan(runsBeforeShift);
-  const transformB = observedB && "transform" in observedB ? observedB.transform : undefined;
-  expect(transformB).toBeDefined();
-  expect(transformB?.[0]).toEqual({ translateX: pillB.row.shift });
-
-  // Same reactive binding when `flowing()` is already true and a previously unmoved Pill C shifts.
-  drag.set(null);
-  pillA.lifted.set(false);
-  flowing.set(true);
-  let observedC: ReturnType<typeof pillC.liveStyle>;
-  effect(() => {
-    observedC = pillC.liveStyle();
-  });
-  expect(observedC).toBeUndefined();
-  pillC.row.shift.set(120);
-  await wait(16);
-  const transformC = observedC && "transform" in observedC ? observedC.transform : undefined;
-  expect(transformC?.[0]).toEqual({ translateX: pillC.row.shift });
-
-  pillA.stop();
-  pillB.stop();
-  pillC.stop();
 });
 
 test("a recycled PipBubbleView cell allocates 0 companion channels while non-tail and plays companion entrance when flipping to tail", async () => {

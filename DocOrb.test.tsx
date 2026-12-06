@@ -215,10 +215,9 @@ test("read-only document still supports inline AI replies without exposing edit 
   const app = await launch({
     dir,
     files: { [readme]: '# Project\n\n<img src="logo.png" width="80">\n\nOverview paragraph.\n' },
-    tabs: [readme],
   });
   await app.waitFor("text:What are we building?");
-  await app.press("id:tab-0");
+  await app.dropFiles("id:window-drag-strip", [`file://${readme}`]);
   await app.waitFor(EDITOR);
   await app.waitUntil(() => mentions(app, "Read-only"));
 
@@ -296,8 +295,8 @@ test("inline mini-composer adjusts model, thinking effort, and permission mode i
   expect(mentions(app, "GPT-5.1")).toBe(true);
   expect(mentions(app, "High")).toBe(true);
 
-  // Main chat tab stays completely untouched on its own original model and effort.
-  await app.press("id:tab-0");
+  // Returning to main chat leaves its own original model and effort untouched.
+  await app.press("id:sidebar-new-session");
   await app.waitFor("text:What are we building?");
   expect(mentions(app, "Claude Sonnet 4.5")).toBe(true);
   expect(mentions(app, "Medium")).toBe(true);
@@ -444,3 +443,50 @@ test("a running document's disk watch stops off screen and in the background", a
   await app.wait(1600);
   expect(docSync(app).looks ?? 0).toBe(away);
 }, 30000);
+
+const hexAlpha = (color?: string | null) => (color && color.length === 9 ? parseInt(color.slice(7, 9), 16) : undefined);
+
+test("floating orb, reply card, and update pill wear thinned translucent tint on macOS and solid surfaces on Linux", async () => {
+  const mac = await launch({ scenario: "stream", clock: {} });
+  await openNewDoc(mac);
+
+  // Resting macOS Liquid Glass orb carries a thinned ~48% card tint so document text refracts cleanly.
+  const macOrbAlpha = hexAlpha(mac.viewStyle(ORB)?.backgroundColor);
+  expect(macOrbAlpha).toBeDefined();
+  expect(macOrbAlpha!).toBeGreaterThanOrEqual(0x68);
+  expect(macOrbAlpha!).toBeLessThanOrEqual(0x88);
+
+  // Trigger a direct document edit so both DocReplyCard and DocUpdatePill mount on macOS.
+  await mac.press(ORB_TRIGGER);
+  await mac.waitFor(ORB_INPUT);
+  await mac.type(ORB_INPUT, "draft doc slowly");
+  await mac.submit(ORB_INPUT);
+  await mac.waitFor("id:doc-orb-reply", { timeout: 10_000 });
+  await mac.waitFor("id:doc-update-pill", { timeout: 10_000 });
+
+  const macReplyAlpha = hexAlpha(mac.viewStyle("id:doc-orb-reply")?.backgroundColor);
+  const macPillAlpha = hexAlpha(mac.viewStyle("id:doc-update-pill")?.backgroundColor);
+  expect(macReplyAlpha).toBeDefined();
+  expect(macReplyAlpha!).toBeGreaterThanOrEqual(0x68);
+  expect(macReplyAlpha!).toBeLessThanOrEqual(0x88);
+  expect(macPillAlpha).toBeDefined();
+  expect(macPillAlpha!).toBeGreaterThanOrEqual(0x68);
+  expect(macPillAlpha!).toBeLessThanOrEqual(0x88);
+
+  // Linux fallback stays solid opaque without translucency.
+  const linux = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "linux",
+    locale: "en-US",
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.distinct": "1",
+      "harness.dataDir": freshDir(),
+      "harness.files": JSON.stringify({}),
+      "pipi.prefs.v1": JSON.stringify({ openTabs: [] }),
+    },
+  });
+  await openNewDoc(linux);
+  expect(hexAlpha(linux.viewStyle(ORB)?.backgroundColor)).toBe(0xff);
+});

@@ -1,10 +1,11 @@
-import { Animated, batch, cleanup, Clipboard, colorScheme, computed, createAnimatedValue, effect, keymap, platform, reduceMotion, Scroll, signal, Text, token, untracked, View, type CompositeAnimation, type InputRef, type ScrollRef } from "nsh";
+import { Animated, batch, cleanup, Clipboard, colorScheme, computed, createAnimatedValue, effect, keymap, platform, reduceMotion, Scroll, signal, Text, token, untracked, View, type CompositeAnimation, type InputRef, type ScrollRef, type ViewStyle } from "nsh";
 import { Button as BaseButton, Command, type CommandItem, Input, Popover } from "nsh/base";
 import { runtimeModeRank } from "../agents/catalog";
 import type { RuntimeMode } from "../agents/types";
 import { splitDocMessage } from "../lib/doc-wire";
 import { activeLanguage, formatAgentMeta, runtimeModeIcon, runtimeModeText, thinkingText, tr, tf, tp } from "../lib/i18n";
 import { DOC_COLUMN, topBarHeight } from "../lib/layout";
+import { glassDuringResize } from "../lib/resize";
 import { Pip } from "../mascot/Pip";
 import type { ExtensionUiAnswer, ExtensionUiDialog, ExtensionUiForm, Model } from "../pi/protocol";
 import { providerName } from "../pi/providers";
@@ -34,7 +35,7 @@ import {
 import { traceMotion } from "../ui/motion-trace";
 import { RollingText } from "../ui/RollingText";
 import { StableLabel } from "../ui/StableLabel";
-import { FOCUS_RING, GLASS_REGULAR, POPUP, PRESS, PRESS_SCALE } from "../ui/styles";
+import { FOCUS_RING, GLASS_REGULAR, PRESS, PRESS_SCALE } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { uiHeight, uiMinHeight, uiRowHeight, uiType } from "../ui/typography";
 import { allocateProseConversation, evictProseConversation, ProseBlock, proseRows } from "./Prose";
@@ -63,9 +64,57 @@ const MORPH_STIFFNESS = 420;
 const MORPH_DAMPING = 38;
 const MORPH_MASS = 0.88;
 
+/** Native macOS 26 Liquid Glass, frosted blur fallback on Windows, and solid chrome on Linux. */
+const DOC_GLASS_STYLE: ViewStyle | undefined =
+  platform.os === "macos"
+    ? GLASS_REGULAR
+    : platform.os === "windows"
+      ? { backdropFilter: GLASS_REGULAR.backdropFilter }
+      : undefined;
+
+const docGlassStyle = () => glassDuringResize(DOC_GLASS_STYLE);
+
+/** Floating popover surface tuned for macOS 26 Liquid Glass refraction with Windows/Linux fallbacks. */
+const DOC_POPOVER_SURFACE =
+  platform.os === "linux"
+    ? "rounded-xl corner-squircle border-[0.5px] border-hairline bg-popover shadow-popover"
+    : platform.os === "macos"
+      ? "rounded-xl corner-squircle border-[0.5px] border-hairline bg-popover/48 shadow-popover dark:bg-popover/46"
+      : "rounded-xl corner-squircle border-[0.5px] border-hairline bg-popover/74 shadow-popover dark:bg-popover/70";
+
+const UPDATE_PILL_TINT =
+  platform.os === "linux"
+    ? "bg-popover"
+    : platform.os === "macos"
+      ? "bg-popover/48 dark:bg-popover/46"
+      : "bg-popover/84 dark:bg-popover/80";
+
+const REPLY_CARD_TINT =
+  platform.os === "linux"
+    ? "bg-popover"
+    : platform.os === "macos"
+      ? "bg-popover/48 dark:bg-popover/46"
+      : "bg-popover/88 dark:bg-popover/84";
+
+const ORB_TINT =
+  platform.os === "linux"
+    ? "bg-card"
+    : platform.os === "macos"
+      ? "bg-card/48 focus-within:bg-card/58 dark:bg-card/46 dark:focus-within:bg-card/56"
+      : "bg-card/72 focus-within:bg-card/84 dark:bg-card/66 dark:focus-within:bg-card/78";
+
+function docPopupStyle(
+  placement: "top" | "bottom" | "left" | "right" = "top",
+  align: "start" | "center" | "end" = "start",
+  open = true,
+): ViewStyle {
+  const { glassEffect: _g, backdropFilter: _b, ...motion } = popupStyle(placement, align);
+  const glass = open ? docGlassStyle() : DOC_GLASS_STYLE;
+  return { ...motion, ...glass };
+}
+
 /** Liquid Glass capsule surface matching `COMPOSER_SURFACE`, using `transition-colors` so native transitions never fight the JS width spring. */
-const ORB_SURFACE =
-  "border-[0.5px] border-hairline bg-card/65 shadow-composer transition-colors duration-200 ease-out-quint hover:border-hairline-hover focus-within:border-hairline-focus focus-within:bg-card/78 focus-within:shadow-composer-focus dark:bg-card/58 dark:shadow-composer-dark dark:hover:border-hairline-hover dark:focus-within:border-hairline-focus dark:focus-within:bg-card/72 dark:focus-within:shadow-composer-dark-focus motion-reduce:transition-none";
+const ORB_SURFACE = `border-[0.5px] border-hairline ${ORB_TINT} shadow-composer transition-colors duration-200 ease-out-quint hover:border-hairline-hover focus-within:border-hairline-focus focus-within:shadow-composer-focus dark:shadow-composer-dark dark:hover:border-hairline-hover dark:focus-within:border-hairline-focus dark:focus-within:shadow-composer-dark-focus motion-reduce:transition-none`;
 
 interface Box {
   x: number;
@@ -165,7 +214,7 @@ export function DocSkeleton(props: { show: () => boolean }) {
       <View
         testID="doc-skeleton"
         class="pointer-events-none absolute inset-0"
-        style={{ opacity, paddingTop: topBarHeight() + 34 }}
+        style={{ opacity, paddingTop: topBarHeight() + 48 }}
       >
         <View class={`${DOC_COLUMN} gap-4`}>
           <ShimmerBar width="42%" height={22} delay={0} class="rounded-lg corner-squircle" />
@@ -303,7 +352,7 @@ export function DocDraftingSkeleton(props: { show: () => boolean; hasContent?: (
       <View
         testID="doc-drafting-skeleton"
         class="pointer-events-none absolute inset-x-0 bottom-0 z-10 bg-background"
-        style={{ top: topBarHeight(), opacity: backdropOpacity, paddingTop: 52 }}
+        style={{ top: topBarHeight(), opacity: backdropOpacity, paddingTop: 48 }}
       >
         <View class={`${DOC_COLUMN} gap-4`} style={{ opacity: barsOpacity }}>
           <ShimmerBar width="38%" height={24} delay={0} class="rounded-lg corner-squircle" />
@@ -661,7 +710,7 @@ export function DocUpdatePill(props: { doc: MarkdownDoc }) {
     <If when={mounted()}>
       <View
         class="absolute inset-x-0 z-20"
-        style={{ top: topBarHeight() + 10, pointerEvents: "box-none" }}
+        style={{ top: topBarHeight() + 12, pointerEvents: "box-none" }}
       >
         <View class={`${DOC_COLUMN} items-start`} style={{ pointerEvents: "box-none" }}>
           <View
@@ -674,9 +723,9 @@ export function DocUpdatePill(props: { doc: MarkdownDoc }) {
               hovered = false;
               if (untracked(current)) scheduleAutoDismiss(UPDATE_PILL_LINGER_MS);
             }}
-            class={`${uiHeight(32)} flex-row items-center gap-2 rounded-full border-[0.5px] border-hairline bg-popover/85 pl-3 pr-1.5 shadow-popover dark:bg-popover/80 ${current() ? "" : "pointer-events-none"}`}
+            class={`${uiHeight(32)} flex-row items-center gap-2 rounded-full border-[0.5px] border-hairline ${UPDATE_PILL_TINT} pl-3 pr-1.5 shadow-popover ${current() ? "" : "pointer-events-none"}`}
             style={{
-              ...GLASS_REGULAR,
+              ...docGlassStyle(),
               opacity,
               transform: [{ translateY }, { scale }],
             }}
@@ -1185,11 +1234,9 @@ function DocReplyCard(props: {
         }
         onMouseEnter={props.onPointerEnter}
         onMouseLeave={props.onPointerLeave}
-        class={`mb-2.5 overflow-hidden rounded-2xl corner-squircle border-[0.5px] border-hairline shadow-popover ${
-          platform.os === "linux" ? "bg-popover" : "bg-popover/92 dark:bg-popover/90"
-        } ${props.open() ? "" : "pointer-events-none"}`}
+        class={`mb-2.5 overflow-hidden rounded-2xl corner-squircle border-[0.5px] border-hairline shadow-popover ${REPLY_CARD_TINT} ${props.open() ? "" : "pointer-events-none"}`}
         style={{
-          ...GLASS_REGULAR,
+          ...docGlassStyle(),
           width: props.width(),
           opacity,
           transform: [{ translateY }, { scale }],
@@ -1408,8 +1455,8 @@ function DocAgentPicker(props: {
       align="start"
       offset={8}
       margin={12}
-      popupClass={`w-76 p-1 ${POPUP}`}
-      popupStyle={popupStyle("top", "start")}
+      popupClass={`w-76 p-1 ${DOC_POPOVER_SURFACE}`}
+      popupStyle={docPopupStyle("top", "start", props.open())}
       popupStartingStyle={popupHiddenStyle("top", "start")}
       popupEndingStyle={popupLeavingStyle("top", "start")}
       trigger={
@@ -1512,8 +1559,8 @@ function DocModelPicker(props: {
       align="start"
       offset={8}
       margin={12}
-      popupClass={`w-80 overflow-hidden ${POPUP}`}
-      popupStyle={popupStyle("top", "start")}
+      popupClass={`w-80 overflow-hidden ${DOC_POPOVER_SURFACE}`}
+      popupStyle={docPopupStyle("top", "start", props.open())}
       popupStartingStyle={popupHiddenStyle("top", "start")}
       popupEndingStyle={popupLeavingStyle("top", "start")}
       trigger={<Chip testID="doc-orb-model" label={label()} class="max-w-44" />}
@@ -1595,8 +1642,8 @@ function DocThinkingPicker(props: {
         align="start"
         offset={8}
         margin={12}
-        popupClass={`w-56 p-1 ${POPUP}`}
-        popupStyle={popupStyle("top", "start")}
+        popupClass={`w-56 p-1 ${DOC_POPOVER_SURFACE}`}
+        popupStyle={docPopupStyle("top", "start", props.open())}
         popupStartingStyle={popupHiddenStyle("top", "start")}
         popupEndingStyle={popupLeavingStyle("top", "start")}
         trigger={<Chip testID="doc-orb-thinking" label={thinkingText(level()).label} class="shrink-0 text-subtle" />}
@@ -1646,8 +1693,8 @@ function DocPermissionPicker(props: {
       align="end"
       offset={8}
       margin={12}
-      popupClass={`w-64 p-1 ${POPUP}`}
-      popupStyle={popupStyle("top", "end")}
+      popupClass={`w-64 p-1 ${DOC_POPOVER_SURFACE}`}
+      popupStyle={docPopupStyle("top", "end", props.open())}
       popupStartingStyle={popupHiddenStyle("top", "end")}
       popupEndingStyle={popupLeavingStyle("top", "end")}
       trigger={
@@ -2233,7 +2280,7 @@ export function DocFloatingOrb(props: {
               focused() || pickerOpen() ? "border-hairline-focus shadow-composer-focus dark:shadow-composer-dark-focus" : ""
             }`}
             style={{
-              ...GLASS_REGULAR,
+              ...docGlassStyle(),
               width: widthNow(),
               ...(settledOpen() ? {} : { height: heightNow() }),
               minHeight: ORB_SIZE,

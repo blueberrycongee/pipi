@@ -64,7 +64,7 @@ import { newDocTab, openDaemonSessionTab, openDocTab, openNewSessionTab, openSes
 import { Icon, type IconName } from "../ui/Icon";
 import { FloatingLayer } from "../ui/motion";
 import { runtimeModeIcon, runtimeModeText, thinkingText, tr, tf } from "../lib/i18n";
-import { PRESS } from "../ui/styles";
+import { GLASS_SURFACE_WASH, PRESS, surfaceForOs } from "../ui/styles";
 import { uiHeight, uiIconSize, uiType } from "../ui/typography";
 import { togglePersonaDrawerHere } from "./PersonaInfoDrawer";
 import { openPersonaImport } from "./PersonaCreateDialog";
@@ -113,8 +113,7 @@ export function Palette() {
       }
     }
     return [
-      { id: "new-tab", label: tr("New Tab", "新建标签页"), group: sessionGroup, keywords: ["new tab", "标签页"], shortcut: "mod+t", icon: "plus", run: () => void openNewSessionTab({ newTab: true }) },
-      { id: "new", label: tr("New Session", "新建会话"), group: sessionGroup, keywords: ["new session"], shortcut: "mod+n", icon: "pencil", run: () => void openNewSessionTab({ newTab: false }) },
+      { id: "new", label: tr("New Session", "新建会话"), group: sessionGroup, keywords: ["new session"], shortcut: "mod+n", icon: "pencil", run: () => void openNewSessionTab() },
       { id: "new-doc", label: tr("New Document", "新建文档"), group: sessionGroup, keywords: ["new document", "note", "write", "文档", "笔记"], shortcut: "mod+shift+n", icon: "filePlus", run: () => void newDocTab() },
       {
         id: "welcome-guide",
@@ -373,7 +372,7 @@ export function Palette() {
       onClose={close}
       closeLabel={tr("Close command palette", "关闭命令面板")}
       frameClass="items-center px-4 pb-6 pt-28"
-      panelClass="w-full max-w-150"
+      panelClass={`w-full max-w-150 rounded-2xl ${surfaceForOs(GLASS_SURFACE_WASH.panel)}`}
     >
       <Command
         items={actions()}
@@ -386,12 +385,12 @@ export function Palette() {
           byId().get(id)?.run();
         }}
         class="overflow-hidden"
-        searchBarClass={`${uiHeight(48)} flex-row items-center gap-2.5 border-b border-border px-4`}
-        searchPrefix={<Icon name="search" tone="subtle" />}
-        searchClass={`flex-1 ${uiType("md")} text-foreground caret-brand placeholder:text-subtle`}
+        searchBarClass={`${uiHeight(48)} flex-row items-center gap-2.5 border-b-[0.5px] border-hairline px-4`}
+        searchPrefix={<Icon name="search" tone="muted-foreground" />}
+        searchClass={`flex-1 ${uiType("md")} text-foreground caret-brand placeholder:text-muted-foreground/80`}
         listClass="max-h-96 p-1.5"
-        groupClass={`px-2.5 pb-1 pt-2.5 ${uiType("xs")} font-medium text-subtle`}
-        separatorClass="mx-1 my-1 h-px bg-border"
+        groupClass={`px-2.5 pb-1 pt-2.5 ${uiType("xs")} font-medium text-muted-foreground`}
+        separatorClass="mx-1 my-1 h-px bg-hairline"
         itemClass={`group ${uiHeight(36)} flex-row items-center rounded-lg corner-squircle px-2.5 ${PRESS} focus:bg-accent`}
         empty={<Text class={`py-10 text-center ${uiType("sm")} text-muted-foreground`}>{tr("Nothing matches.", "无匹配结果。")}</Text>}
         renderItem={(entry) => (

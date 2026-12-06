@@ -55,34 +55,32 @@ export const compactLayout = () => windowSize().width < SIDEBAR_DRAWER_BELOW;
 /**
  * Without a wallpaper the main pane floats as a paper sheet inside the window
  * tray, this many points in from the window's edges (the `py-[7px]`/`p-[7px]`
- * in `SidebarSplit`). The sheet's title strip — and everything centered in it,
- * the tab pills — sits this far below the window's top edge, so the window
- * controls and the sidebar's header button aim at the same line rather than at
- * the strip's geometric center.
+ * in `SidebarSplit`). The traffic lights and the sidebar's header button aim
+ * at the strip line `SHEET_INSET + TITLE_BAR_HEIGHT / 2` from the window top.
  */
 export const SHEET_INSET = 7;
 
 /**
  * The app title bar's height in points — nsh.json's `window.titleBar.height`.
- * The strips and the content below them size themselves from this constant
- * rather than `titleBarArea().height`: on macOS the runtime keeps the traffic
- * lights centered in the height it reports, and raising `controlsOffset.y` to
- * drop them onto the strip's line inflates that report (twice the offset
- * center) — a number nothing in the layout may follow, or the strip grows
- * under the pills and undoes the alignment.
+ * Used by macOS traffic lights (`controlsOffset`), the sidebar header, the
+ * collapsed-sidebar rescue button, and onboarding rather than
+ * `titleBarArea().height`: on macOS the runtime keeps the traffic lights
+ * centered in the height it reports, and raising `controlsOffset.y` to drop
+ * them onto the strip's line inflates that report (twice the offset center).
  */
 export const TITLE_BAR_HEIGHT = 44;
+
+/** Height in points of the invisible frameless top window-drag strip inside workspace panes. */
+export const DRAG_STRIP_HEIGHT = 28;
 
 /** The visible radius of macOS's traffic lights: their center rests this far below `controlsOffset.y`. */
 const TRAFFIC_LIGHT_RADIUS = 6.5;
 
 /**
- * The horizontal line the title strip's contents sit on, measured from the
- * window's top edge: the sheet's margin plus half the strip. Everything at the
- * window's top — tab pills, the sidebar's hide button, the traffic lights —
- * centers on this one line. Pure on purpose: the strip's height is the app's
- * own (`TITLE_BAR_HEIGHT`), and the window's `titleBar` signal must not be
- * read where writing it back would loop (`Shell`'s controls effect).
+ * The horizontal line the sidebar's header controls sit on, measured from the
+ * window's top edge: the sheet's margin plus half the title bar height. Pure on
+ * purpose: the height is the app's own (`TITLE_BAR_HEIGHT`), and the window's
+ * `titleBar` signal must not be read where writing it back would loop.
  */
 export const stripLine = (sheetInset: number) => sheetInset + TITLE_BAR_HEIGHT / 2;
 
@@ -98,11 +96,19 @@ export const trafficLightsOffset = (sheetInset: number) => ({
 });
 
 /**
- * The pane's top bar: the app's title bar height, plus where system UI sits
- * over the surface (a phone's notch and status bar) its inset — on a desktop
- * the title bar's own.
+ * The title bar height the window asks the runtime for. macOS and Windows keep
+ * the app's own; Linux's GTK window controls ignore `controlsOffset` and sit
+ * centered in this height, so there it is twice the strip's line, keeping them
+ * aligned with the sidebar header controls.
  */
-export const topBarHeight = () => TITLE_BAR_HEIGHT + (platform.desktop ? 0 : safeArea().top);
+export const nativeTitleBarHeight = (os: string, sheetInset: number) =>
+  os === "linux" ? 2 * stripLine(sheetInset) : TITLE_BAR_HEIGHT;
+
+/**
+ * The pane's top inset: desktop uses a pure frameless single-stage canvas with
+ * no top bar (`0`); non-desktop still clears system UI (`safeArea().top`).
+ */
+export const topBarHeight = () => (platform.desktop ? 0 : safeArea().top);
 
 /**
  * What a bottom-docked element rises by: the home indicator's inset, and the

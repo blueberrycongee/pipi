@@ -1,11 +1,11 @@
-import { cleanup, createAnimatedValue, effect, reduceMotion, signal, Text, untracked, View } from "nsh";
+import { cleanup, createAnimatedValue, effect, platform, reduceMotion, signal, Text, untracked, View } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import { tr } from "../lib/i18n";
 import { glassDuringResize } from "../lib/resize";
 import { FONT_SIZES } from "../store/prefs";
 import { Icon } from "../ui/Icon";
 import { EASING, SPRING } from "../ui/motion";
-import { FOCUS_RING, GLASS_REGULAR, POPUP, PRESS, PRESS_SCALE } from "../ui/styles";
+import { FOCUS_RING, GLASS_REGULAR, PRESS, PRESS_SCALE } from "../ui/styles";
 import { uiHeight, uiType } from "../ui/typography";
 
 /** How near the end of the conversation (pt) counts as at it: the list follows from within it, and a released
@@ -53,6 +53,14 @@ export function footOf(figure: number, persona = false) {
   const edge = (figure || rest) - 12;
   return { edge, end: edge + 14 };
 }
+
+/** Floating pill surface over scrolling transcripts: native macOS 26 Liquid Glass, frosted on Windows, solid on Linux. */
+const SCROLL_PILL_SURFACE =
+  platform.os === "macos"
+    ? "rounded-full border-[0.5px] border-hairline bg-popover/46 shadow-field hover:border-hairline-hover hover:bg-popover/58 active:bg-popover/64 dark:bg-popover/44 dark:shadow-field-dark dark:hover:bg-popover/56 dark:active:bg-popover/62"
+    : platform.os === "windows"
+      ? "rounded-full border-[0.5px] border-hairline bg-popover/76 shadow-field hover:border-hairline-hover hover:bg-popover/86 active:bg-popover/90 dark:bg-popover/72 dark:shadow-field-dark dark:hover:bg-popover/82 dark:active:bg-popover/86"
+      : "rounded-full border-[0.5px] border-hairline bg-popover shadow-field hover:border-hairline-hover hover:bg-muted active:bg-muted";
 
 /** Floating pill shown when the reader scrolls up past the follow threshold,
  * or when a long reply pauses at the reading horizon, offering a crisp return to the bottom. */
@@ -120,8 +128,8 @@ export function ScrollToBottomPill(props: { visible: boolean; bottom: number; on
         <BaseButton
           onPress={props.onPress}
           accessibilityLabel={tr("Scroll to bottom", "滚动到底部")}
-          class={`${props.visible ? "pointer-events-auto" : "pointer-events-none"} ${uiHeight(28)} flex-row items-center gap-1.5 rounded-full px-3 ${POPUP} ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:bg-muted/80 active:bg-muted`}
-          style={glassDuringResize(GLASS_REGULAR)}
+          class={`${props.visible ? "pointer-events-auto" : "pointer-events-none"} ${uiHeight(28)} flex-row items-center gap-1.5 px-3 ${SCROLL_PILL_SURFACE} ${PRESS} ${PRESS_SCALE} ${FOCUS_RING}`}
+          style={platform.os === "linux" ? undefined : glassDuringResize(GLASS_REGULAR)}
         >
           <Text class={`${uiType("xs")} font-medium text-foreground`}>{tr("Jump to latest", "回到最新")}</Text>
           <View class="rotate-180">

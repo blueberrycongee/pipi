@@ -2,7 +2,7 @@ import type { JSX } from "nsh";
 import { cleanup, Clipboard, colorScheme, createAnimatedValue, createMotion, effect, keymap, reduceMotion, Scroll, Shader, signal, Text, untracked, View } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import type { AgentHarnessStatus, RuntimeMode } from "../agents/types";
-import { activeLanguage, formatAgentMeta, getLangMeta, runtimeModeIcon, runtimeModeText, SUPPORTED_LANGUAGES, tr, tf } from "../lib/i18n";
+import { formatAgentMeta, runtimeModeIcon, runtimeModeText, tr, tf } from "../lib/i18n";
 import { SHEET_INSET, TITLE_BAR_HEIGHT, titleBarArea } from "../lib/layout";
 import { userDisplayName } from "../lib/user-name";
 import {
@@ -20,6 +20,7 @@ import {
   availableAgents,
   openWorkspace,
   removeWallpaper,
+  refreshAgents,
   setWallpaperPreset,
   toast,
   updatePreferredRuntimeMode,
@@ -37,21 +38,19 @@ import {
 import { completeOnboarding, isOnboardingOpen, skipOnboarding } from "../store/onboarding";
 import {
   appearance,
-  language,
   pipCoat,
   preferredAgentId,
   preferredRuntimeMode,
   onboardingCompleted,
   setAppearance,
-  setLanguage,
   setPipCoat,
   setPreferredAgentId,
   wallpaper,
   type Appearance,
-  type Language,
 } from "../store/prefs";
 import { AgentLogo } from "../ui/AgentLogo";
 import { Icon } from "../ui/Icon";
+import { LanguageSelect } from "../ui/LanguageSelect";
 import { EASING } from "../ui/motion";
 import { FOCUS_RING, PRESS } from "../ui/styles";
 import { uiHeight, uiType } from "../ui/typography";
@@ -67,9 +66,7 @@ import { WallpaperUnderlay } from "./Wallpaper";
 import themeJson from "../theme.json";
 
 const BASE_STEP_COUNT = 4;
-const GREETINGS = SUPPORTED_LANGUAGES.map((item) => item.greeting);
 const RUNTIME_MODES: RuntimeMode[] = ["approval-required", "auto-accept-edits", "full-access"];
-
 
 type SchemeName = "light" | "dark";
 type SchemeToken = "background" | "foreground" | "card" | "sidebar" | "muted" | "hairline";
@@ -101,11 +98,13 @@ function MiniWindow(props: { appearance: Appearance }) {
     </View>
   );
   return (
-    <View class="h-[52px] w-20 flex-row overflow-hidden rounded-md corner-squircle border-[0.5px] border-hairline bg-card">
+    <View class="h-[52px] w-20 flex-row overflow-hidden rounded-md border-[0.5px] border-hairline bg-card">
       <If when={props.appearance === "system"} else={surface(props.appearance === "dark" ? "dark" : "light")}>
-        <View class="min-w-0 flex-1 flex-row">
-          {surface("light")}
-          {surface("dark")}
+        <View class="relative min-w-0 flex-1">
+          <View class="absolute inset-0 flex-row">{surface("light")}</View>
+          <View class="absolute inset-y-0 right-0 w-10 overflow-hidden">
+            <View class="absolute inset-y-0 right-0 w-20 flex-row">{surface("dark")}</View>
+          </View>
         </View>
       </If>
     </View>
@@ -115,8 +114,8 @@ function MiniWindow(props: { appearance: Appearance }) {
 function StepFrame(props: { children: JSX.Element }) {
   const motion = createMotion({
     enter: {
-      keyframes: { opacity: [0, 1], translateY: [6, 0] },
-      duration: 180,
+      keyframes: { opacity: [0, 1], translateY: [8, 0] },
+      duration: 280,
       easing: EASING.entrance,
     },
   });
@@ -130,15 +129,15 @@ function StepFrame(props: { children: JSX.Element }) {
 function StepTitle(props: { title: string; lead: string }) {
   return (
     <View class="items-center gap-2">
-      <Text class={`text-center ${uiType("3xl")} font-semibold tracking-[-0.02em] text-foreground`}>{props.title}</Text>
-      <Text class={`max-w-108 text-center ${uiType("md")} leading-relaxed text-muted-foreground`}>{props.lead}</Text>
+      <Text class={`text-center ${uiType("2xl")} font-medium tracking-[-0.02em] text-foreground`}>{props.title}</Text>
+      <Text class={`max-w-108 text-center ${uiType("base")} leading-relaxed text-muted-foreground`}>{props.lead}</Text>
     </View>
   );
 }
 
 function Card(props: { children: JSX.Element; class?: string }) {
   return (
-    <View class={`w-full max-w-160 overflow-hidden rounded-2xl corner-squircle border-[0.5px] border-hairline bg-sunken ${props.class ?? ""}`}>
+    <View class={`w-full max-w-160 overflow-hidden rounded-2xl corner-squircle border-[0.5px] border-hairline bg-card/80 ${props.class ?? ""}`}>
       {props.children}
     </View>
   );
@@ -160,16 +159,16 @@ function chunkRows<T>(items: readonly T[], columns: number): T[][] {
 export function Onboarding() {
   const step = signal(0);
   const inputFocused = signal(false);
+  const languageMenuOpen = signal(false);
   const workspaceFolder = signal<string | undefined>(undefined);
   const personaPick = signal<PersonaFormValue | undefined>(undefined);
   const stepCoatPick = signal<CoatId | undefined>(undefined);
   const stepEnginePick = signal<string | undefined>(undefined);
   const agentChoiceTouched = signal(false);
+  const rescanning = signal(false);
+  const copiedInstallAgent = signal<string | undefined>(undefined);
   const probePatient = signal(false);
   const finishing = signal(false);
-  const greetingIndex = signal(0);
-  const pinnedGreeting = signal<string | undefined>(undefined);
-  const greetingOpacity = createAnimatedValue(1);
   const welcomeMood = signal<Mood>("sleep");
   /**
    * Whether this run of the guide has an import step. It is *latched* when the
@@ -186,6 +185,7 @@ export function Onboarding() {
   const overlayOpacity = createAnimatedValue(initiallyOpen ? 1 : 0);
   let wasOpen = initiallyOpen;
   let exitTimer: ReturnType<typeof setTimeout> | undefined;
+  let finishTimer: ReturnType<typeof setTimeout> | undefined;
 
   effect(() => {
     const open = isOnboardingOpen();
@@ -193,6 +193,7 @@ export function Onboarding() {
     wasOpen = open;
     untracked(() => {
       clearTimeout(exitTimer);
+      clearTimeout(finishTimer);
       void overlayOpacity.stop();
       if (open) {
         step.set(0);
@@ -208,9 +209,7 @@ export function Onboarding() {
         importSelection.set([]);
         importSeeded.set(false);
         agentChoiceTouched.set(false);
-        greetingIndex.set(0);
-        pinnedGreeting.set(undefined);
-        greetingOpacity.set(1);
+        copiedInstallAgent.set(undefined);
         welcomeMood.set(reduceMotion() ? "idle" : "sleep");
         if (!mounted()) {
           overlayOpacity.set(reduceMotion() ? 1 : 0);
@@ -231,6 +230,7 @@ export function Onboarding() {
 
   cleanup(() => {
     clearTimeout(exitTimer);
+    clearTimeout(finishTimer);
     void overlayOpacity.stop();
   });
 
@@ -243,47 +243,6 @@ export function Onboarding() {
       setTimeout(() => welcomeMood.set("idle"), 2300),
     ];
     cleanup(() => timers.forEach(clearTimeout));
-  });
-
-  // The greeting cycle is a cross-fade driven by two cheap timeouts; reduced motion freezes it.
-  effect(() => {
-    if (!isOnboardingOpen() || step() !== 0 || reduceMotion() || language() !== "system") return;
-    let swapTimer: ReturnType<typeof setTimeout> | undefined;
-    let restTimer: ReturnType<typeof setTimeout> | undefined;
-    const cycle = () => {
-      void greetingOpacity.timing(0, { duration: 150, easing: EASING.exit });
-      swapTimer = setTimeout(() => {
-        greetingIndex.update((n) => (n + 1) % GREETINGS.length);
-        void greetingOpacity.timing(1, { duration: 170, easing: EASING.entrance });
-        restTimer = setTimeout(cycle, 2100);
-      }, 155);
-    };
-    restTimer = setTimeout(cycle, 2100);
-    cleanup(() => {
-      clearTimeout(swapTimer);
-      clearTimeout(restTimer);
-    });
-  });
-
-  // Picking a language pins the large greeting to that language; System resumes the carousel.
-  effect(() => {
-    if (!isOnboardingOpen() || step() !== 0) return;
-    const pref = language();
-    const target = pref === "system" ? undefined : getLangMeta(pref).greeting;
-    if (target === untracked(pinnedGreeting)) return;
-    if (reduceMotion()) {
-      pinnedGreeting.set(target);
-      greetingOpacity.set(1);
-      return;
-    }
-    let swapTimer: ReturnType<typeof setTimeout> | undefined;
-    void greetingOpacity.stop();
-    void greetingOpacity.timing(0, { duration: 130, easing: EASING.exit });
-    swapTimer = setTimeout(() => {
-      pinnedGreeting.set(target);
-      void greetingOpacity.timing(1, { duration: 160, easing: EASING.entrance });
-    }, 135);
-    cleanup(() => clearTimeout(swapTimer));
   });
 
   effect(() => {
@@ -347,15 +306,19 @@ export function Onboarding() {
     const folder = workspaceFolder();
     const picked = personaPick() ?? onboardingPersonaValue();
     const chosen = importBots ? selectedImportBots() : [];
-    completeOnboarding();
-    if (setupPersonalAgent) {
-      // The daemon may be absent or still connecting; the guide never waits on it.
-      void finishOnboardingPersona(picked).catch(() => undefined);
-    }
-    if (folder) void openWorkspace(folder).catch(() => undefined);
-    // The bots land behind the window that just opened: one quiet write each,
-    // and a single failure is a toast, never a rollback of the others.
-    if (chosen.length) void importDiscoveredBots(chosen).catch(() => undefined);
+    const commit = () => {
+      completeOnboarding();
+      if (setupPersonalAgent) {
+        // The daemon may be absent or still connecting; the guide never waits on it.
+        void finishOnboardingPersona(picked).catch(() => undefined);
+      }
+      if (folder) void openWorkspace(folder).catch(() => undefined);
+      // One failed import is a toast, never a rollback of the others.
+      if (chosen.length) void importDiscoveredBots(chosen).catch(() => undefined);
+    };
+    // A finite handoff, not pretend loading. Reduced motion never waits.
+    if (reduceMotion()) commit();
+    else finishTimer = setTimeout(commit, 560);
   };
 
   const advance = () => {
@@ -367,7 +330,7 @@ export function Onboarding() {
   };
 
   const back = () => {
-    if (step() > 0) {
+    if (!finishing() && step() > 0) {
       inputFocused.set(false);
       step.update((n) => n - 1);
     }
@@ -376,23 +339,35 @@ export function Onboarding() {
   effect(() => {
     if (!isOnboardingOpen()) return;
     const keyAdvance = () => {
-      if (!inputFocused()) advance();
+      if (!inputFocused() && !languageMenuOpen()) advance();
     };
+    // The covered shell may still own editor focus. Only the guide's own
+    // fields suspend these shortcuts; focused controls retain native presses.
     cleanup(keymap.bind("enter", keyAdvance, { when: "always" }));
     cleanup(keymap.bind("space", keyAdvance, { when: "always" }));
+    cleanup(keymap.bind("alt+left", () => { if (!inputFocused()) back(); }, { when: "always" }));
   });
 
   const copyInstallCommand = (agent: AgentHarnessStatus) => {
     const command = agent.installCommand;
     if (!command) return;
     void Clipboard.writeText(command).then(
-      () => toast("success", tf("{name} install command copied.", "{name} 安装命令已复制。", {"name": agent.name})),
+      () => {
+        if (isOnboardingOpen()) copiedInstallAgent.set(agent.id);
+        toast("success", tf("{name} install command copied.", "{name} 安装命令已复制。", {"name": agent.name}));
+      },
       () => toast("warning", tr("Could not copy the install command.", "无法复制安装命令。")),
     );
   };
 
   const checkingAgents = () => availableAgents().some((agent) => !agent.available && /checking/i.test(agent.statusText ?? ""));
-  const probing = () => checkingAgents() && !probePatient();
+  const probing = () => rescanning() || (checkingAgents() && !probePatient());
+  const rescanAgents = async () => {
+    if (rescanning()) return;
+    rescanning.set(true);
+    try { await refreshAgents(); }
+    finally { rescanning.set(false); }
+  };
   const installedCount = () => availableAgents().filter((agent) => agent.available).length;
   const agentTiles = () => {
     const all = availableAgents().filter((agent) => agent.category === "featured" || agent.available || agent.isCustom);
@@ -403,6 +378,14 @@ export function Onboarding() {
   const welcomeText = () => {
     const name = userDisplayName();
     return name ? tf("Welcome, {name}", "欢迎，{name}", {"name": name}) : tr("Welcome", "欢迎");
+  };
+
+  const stepName = () => {
+    if (step() === 0) return tr("Welcome", "欢迎");
+    if (step() === 1) return tr("Make pipi yours", "让 pipi 合你心意");
+    if (step() === 2) return tr("Your coding agents", "你的编码智能体");
+    if (onImportStep()) return tr("Bring your bots along", "发现你电脑上的已有 Bot");
+    return tr("Meet your Super Agent", "认识你的 Super Agent");
   };
 
   const topBar = () => {
@@ -422,12 +405,14 @@ export function Onboarding() {
       >
         <View desktop={{ windowDrag: true }} class="absolute inset-x-0 top-0" style={{ height: sheetInset }} />
         <View class="flex-row items-center justify-between" style={{ height: TITLE_BAR_HEIGHT }}>
-          <View class="h-7 max-w-64 flex-row items-center gap-1.5 rounded-full border-[0.5px] border-hairline bg-card px-2.5">
-            <Pip size={15} still />
-            <Text testID="onboarding-welcome" class={`shrink truncate ${uiType("sm")} text-muted-foreground`}>{welcomeText()}</Text>
+          <View class="h-7 max-w-64 justify-center px-1">
+            <If when={step() > 0}>
+              <Text testID="onboarding-welcome" class={`shrink truncate ${uiType("sm")} text-muted-foreground`}>{welcomeText()}</Text>
+            </If>
           </View>
           <BaseButton
             testID="onboarding-skip"
+            disabled={finishing()}
             onPress={skipOnboarding}
             class={`${uiHeight(28)} items-center justify-center rounded-full px-3 ${PRESS} ${FOCUS_RING} hover:bg-accent active:bg-accent`}
           >
@@ -436,6 +421,7 @@ export function Onboarding() {
         </View>
         <View
           testID="onboarding-steps"
+          accessibilityLabel={tf("Step {step} of {total}: {name}", "第 {step} 步，共 {total} 步：{name}", { step: step() + 1, total: stepCount(), name: stepName() })}
           class="pointer-events-none absolute inset-x-0 bottom-0 items-center justify-center"
           style={{ height: TITLE_BAR_HEIGHT }}
         >
@@ -443,7 +429,8 @@ export function Onboarding() {
             {Array.from({ length: stepCount() }, (_, index) => (
               <View
                 testID={index === step() ? "onboarding-step-active" : "onboarding-step-dot"}
-                class={`h-1.5 rounded-full ${index === step() ? "w-4 bg-primary" : "w-1.5 bg-foreground/15"}`}
+                class={`size-1.5 rounded-full ${index === step() ? "bg-foreground/70" : "bg-foreground/15"}`}
+                style={{ transitionProperty: reduceMotion() ? "none" : "all", transitionDuration: 240, transitionTimingFunction: "cubic-bezier(0.22, 1, 0.36, 1)" }}
               />
             ))}
           </View>
@@ -452,61 +439,18 @@ export function Onboarding() {
     );
   };
 
-  const systemLanguageButton = () => {
-    const selected = () => language() === "system";
-    return (
-      <BaseButton
-        testID="onboarding-language-system"
-        role="radio"
-        selected={selected()}
-        accessibilityLabel={tr("System", "跟随系统")}
-        onPress={() => setLanguage("system")}
-        class={`h-11 flex-row items-center justify-between rounded-xl corner-squircle border px-4 ${PRESS} ${FOCUS_RING} ${
-          selected() ? "border-primary bg-card shadow-sidebar-row dark:shadow-sidebar-row-dark" : "border-hairline bg-card hover:border-hairline-hover"
-        }`}
-      >
-        <Text class={`${uiType("base")} ${selected() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{tr("System", "跟随系统")}</Text>
-        <Text class={`${uiType("xs")} text-subtle`}>
-          {tf("Auto · {lang}", "自动 · {lang}", { lang: getLangMeta(activeLanguage()).nativeName })}
-        </Text>
-      </BaseButton>
-    );
-  };
-
-  const languageButton = (item: (typeof SUPPORTED_LANGUAGES)[number]) => {
-    const selected = () => language() === item.id;
-    return (
-      <BaseButton
-        testID={`onboarding-language-${item.id}`}
-        role="radio"
-        selected={selected()}
-        accessibilityLabel={item.nativeName}
-        onPress={() => setLanguage(item.id)}
-        class={`min-h-12 w-31 items-center justify-center rounded-xl corner-squircle border px-2 ${PRESS} ${FOCUS_RING} ${
-          selected() ? "border-primary bg-card shadow-sidebar-row dark:shadow-sidebar-row-dark" : "border-hairline bg-card hover:border-hairline-hover"
-        }`}
-      >
-        <Text class={`max-w-full truncate text-center ${uiType("base")} ${selected() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{item.nativeName}</Text>
-      </BaseButton>
-    );
-  };
-
   const stepWelcome = () => (
     <StepFrame>
-      <View class="items-center pt-3">
-        <Pip size={88} mood={welcomeMood()} still={reduceMotion()} />
-        <View class="mt-5 min-h-10 items-center justify-center" style={{ opacity: greetingOpacity }}>
-          <Text testID="onboarding-greeting" class={`${uiType("3xl")} font-semibold tracking-[-0.02em] text-foreground`}>
-            {pinnedGreeting() ?? GREETINGS[greetingIndex()]}
-          </Text>
+      <View testID="onboarding-welcome-content" class="w-full max-w-80 items-center pb-12">
+        <Pip size={88} mood={welcomeMood()} still={reduceMotion()} coat={pipCoat()} />
+        <Text testID="onboarding-greeting" class={`mt-5 text-center ${uiType("2xl")} font-medium tracking-[-0.02em] text-foreground`}>
+          {tr("Welcome to pipi", "欢迎使用 pipi")}
+        </Text>
+        <View class="mt-8 w-full flex-row items-center justify-between gap-3">
+          <Text class={`shrink ${uiType("base")} text-muted-foreground`}>{tr("Language", "语言")}</Text>
+          <LanguageSelect testIDPrefix="onboarding-language" onOpenChange={(open) => languageMenuOpen.set(open)} />
         </View>
-        <Text class={`mt-2.5 ${uiType("md")} text-muted-foreground`}>{tr("Choose your language", "选择你的语言")}</Text>
-        <View class="mt-6 w-full max-w-130 gap-2">
-          {systemLanguageButton()}
-          <View class="flex-row flex-wrap justify-center gap-2">
-            {SUPPORTED_LANGUAGES.map(languageButton)}
-          </View>
-        </View>
+        {bottomBar(true)}
       </View>
     </StepFrame>
   );
@@ -599,7 +543,13 @@ export function Onboarding() {
   const stepLook = () => (
     <StepFrame>
       <StepTitle title={tr("Make pipi yours", "让 pipi 合你心意")} lead={tr("These are easy to change later.", "之后随时可以调整。")} />
-      <Card class="mt-7">
+      <View testID="onboarding-look-preview" class="mt-5 flex-row items-center gap-4 rounded-2xl corner-squircle border-[0.5px] border-hairline bg-card/80 py-2 pl-3 pr-5 shadow-sheet dark:shadow-sheet-dark">
+        <Pip size={64} coat={pipCoat()} mood="idle" still={reduceMotion()} />
+        <View class="gap-1">
+          <Text testID="onboarding-look-caption" class={`${uiType("sm")} text-muted-foreground`}>{tr(COATS[pipCoat()].name.en, COATS[pipCoat()].name.zh)}</Text>
+        </View>
+      </View>
+      <Card class="mt-5">
         <If
           when={DYNAMIC_WALLPAPER_ENABLED}
           else={
@@ -650,13 +600,15 @@ export function Onboarding() {
   const agentTile = (agent: AgentHarnessStatus) => {
     const selected = () => preferredAgentId() === agent.id && agent.available;
     const meta = () => formatAgentMeta(agent, backend().home());
-    const status = () => (probing() && !agent.available ? tr("Checking…", "检测中…") : meta().statusLabel);
+    const status = () => copiedInstallAgent() === agent.id
+      ? tr("Copied", "已复制")
+      : probing() && !agent.available ? tr("Checking…", "检测中…") : meta().statusLabel;
     return (
       <BaseButton
         testID={`onboarding-agent-${agent.id}`}
-        role="radio"
+        role={agent.available ? "radio" : "button"}
         selected={selected()}
-        accessibilityLabel={agent.name}
+        accessibilityLabel={agent.available ? agent.name : tf("Copy {name} install command", "复制 {name} 安装命令", { name: agent.name })}
         onPress={() => {
           if (agent.available) {
             agentChoiceTouched.set(true);
@@ -665,13 +617,18 @@ export function Onboarding() {
           }
           else copyInstallCommand(agent);
         }}
-        class={`min-w-0 flex-1 items-center justify-center gap-1 rounded-xl corner-squircle border px-3 py-3 ${PRESS} ${FOCUS_RING} ${
+        class={`min-w-0 flex-1 flex-row items-center gap-2.5 rounded-xl corner-squircle border px-3 py-2 ${PRESS} ${FOCUS_RING} ${
           selected() ? "border-primary bg-card shadow-sidebar-row dark:shadow-sidebar-row-dark" : "border-hairline bg-card hover:border-hairline-hover"
-        } ${agent.available ? "" : "opacity-55"}`}
+        }`}
       >
-        <AgentLogo id={agent.id} size={30} status={agent.available ? "ready" : "off"} />
+        <AgentLogo id={agent.id} size={22} status={agent.available ? "ready" : "off"} />
+        <View class="min-w-0 flex-1 gap-0.5">
         <Text class={`max-w-full truncate ${uiType("sm")} ${selected() ? "font-medium text-foreground" : "text-foreground"}`}>{agent.name}</Text>
-        <Text class={`max-w-full truncate ${uiType("2xs")} text-subtle`}>{status()}</Text>
+        <View class="max-w-full flex-row items-center gap-1">
+          <If when={!agent.available}><Icon name={copiedInstallAgent() === agent.id ? "check" : "copy"} size={10} tone="subtle" /></If>
+          <Text class={`shrink truncate ${uiType("2xs")} text-subtle`}>{status()}</Text>
+        </View>
+        </View>
       </BaseButton>
     );
   };
@@ -702,30 +659,36 @@ export function Onboarding() {
     const missing = fallbackInstallAgent();
     return (
       <StepFrame>
-        <StepTitle title={tr("Your coding agents", "你的编码智能体")} lead={tr("pipi drives the tools you already have.", "pipi 会驱动你已经安装的工具。")} />
-        <Card class="mt-7">
+        <StepTitle title={tr("Your coding agents", "你的编码智能体")} lead={tr("Already at home in your terminal. Now, at home here.", "终端里熟悉的伙伴，现在也在这里。")} />
+        <Card class="mt-5">
           <View class="gap-4 px-5 py-5">
+            <View class="flex-row items-center justify-between gap-3">
+              <View class="min-w-0 flex-1 flex-row items-center gap-2">
+                <Icon name={probing() ? "clock" : installedCount() > 0 ? "check" : "terminal"} size={14} tone={installedCount() > 0 ? "success" : "subtle"} />
+                <Text testID="onboarding-detection-summary" class={`shrink ${uiType("sm")} text-muted-foreground`}>
+                  {probing() ? tr("Checking your PATH…", "正在检测 PATH…") : tf("{count} agents found", "找到 {count} 个智能体", { count: installedCount() })}
+                </Text>
+              </View>
+              <BaseButton testID="onboarding-rescan" disabled={probing()} onPress={() => void rescanAgents()} class={`h-7 flex-row items-center gap-1.5 rounded-full px-2 ${PRESS} ${FOCUS_RING} hover:bg-accent`}>
+                <Icon name="refresh" size={12} tone="muted-foreground" />
+                <Text class={`${uiType("xs")} text-muted-foreground`}>{tr("Check again", "重新检测")}</Text>
+              </BaseButton>
+            </View>
             <View class="w-full gap-2">
               {chunkRows(agentTiles(), 3).map((row) => (
                 <View class="w-full flex-row gap-2">
                   {row.map(agentTile)}
                   {Array.from({ length: 3 - row.length }, () => (
-                    <View class="min-w-0 flex-1" />
+                    <View class="min-w-0 flex-1 border border-transparent px-3" />
                   ))}
                 </View>
               ))}
             </View>
-            <View testID="onboarding-agent-status" class="h-20 items-center justify-center">
-              <If when={agentTiles().some((agent) => !agent.available) && installedCount() > 0}>
-                <Text class={`text-center ${uiType("xs")} text-subtle`}>
-                  {tr("Click an uninstalled agent to copy its install command.", "点击未安装的智能体可复制安装命令。")}
+            <View testID="onboarding-agent-status" class="min-h-5 items-center justify-center gap-2">
+              <If when={!!copiedInstallAgent()}>
+                <Text testID="onboarding-install-help" class={`max-w-120 text-center ${uiType("xs")} text-brand-text`}>
+                  {tr("Paste it in your terminal, finish setup, then check again.", "在终端中粘贴并完成安装，再回来重新检测。")}
                 </Text>
-              </If>
-              <If when={probing()}>
-                <View class="flex-row items-center justify-center gap-2">
-                  <Icon name="clock" size={13} tone="subtle" />
-                  <Text class={`${uiType("sm")} text-subtle`}>{tr("Checking your PATH…", "正在检测 PATH…")}</Text>
-                </View>
               </If>
               <If when={!probing() && installedCount() === 0 && !!missing}>
                 <View class="items-center gap-2">
@@ -824,11 +787,13 @@ export function Onboarding() {
         ? tf("Import {count} and start", "导入 {count} 个并开始使用", { count })
         : tr("Start using pipi", "开始使用 pipi");
     }
-    return step() === stepCount() - 1 ? tr("Start using pipi", "开始使用 pipi") : tr("Continue", "继续");
+    if (step() === stepCount() - 1) return tr("Start using pipi", "开始使用 pipi");
+    if (step() === 2 && !probing() && installedCount() === 0) return tr("Set up later", "稍后设置");
+    return tr("Continue", "继续");
   };
 
-  const bottomBar = () => (
-    <View class="h-20 shrink-0 items-center justify-center gap-0.5 px-8">
+  const bottomBar = (inline = false) => (
+    <View class={`${inline ? "mt-7" : "h-24 px-8"} shrink-0 items-center justify-center gap-2 ${finishing() ? "opacity-0 pointer-events-none" : ""}`}>
       <View class="flex-row items-center justify-center gap-3">
         <View class="size-9 shrink-0 items-center justify-center">
           <If when={step() > 0}>
@@ -845,7 +810,8 @@ export function Onboarding() {
         <BaseButton
           testID="onboarding-continue"
           onPress={advance}
-          class={`${uiHeight(36)} flex-row items-center justify-center gap-2 rounded-full bg-primary px-5 ${PRESS} ${FOCUS_RING} hover:bg-primary/90 active:bg-primary/80`}
+          disabled={finishing()}
+          class={`${uiHeight(36)} min-w-36 flex-row items-center justify-center gap-3 rounded-lg corner-squircle bg-primary px-5 ${PRESS} ${FOCUS_RING} hover:bg-primary/90 active:bg-primary/80`}
         >
           <Text class={`${uiType("base")} font-medium text-primary-foreground`}>{mainActionLabel()}</Text>
           <Icon name="arrowRight" size={14} tone="brand-foreground" />
@@ -876,10 +842,19 @@ export function Onboarding() {
           {topBar()}
           <View class="min-h-0 flex-1">
             <Scroll class="flex-1" contentClass={`min-h-full w-full items-center justify-center px-8 ${step() === 3 ? "py-2" : "py-4"}`}>
-              <View class={`w-full items-center ${step() === 3 ? "max-w-192 py-2" : "max-w-160 py-4"}`}>{stepBody()}</View>
+              <View class={`w-full items-center ${step() === 3 ? "max-w-192 py-2" : "max-w-160 py-4"}`}>
+                <If when={finishing()} else={stepBody}>
+                  <StepFrame>
+                    <View testID="onboarding-farewell" class="items-center gap-6">
+                      <Pip size={112} coat={personaPick()?.coat ?? pipCoat()} mood="happy" still={reduceMotion()} />
+                      <Text class={`text-center ${uiType("2xl")} font-medium tracking-[-0.02em] text-foreground`}>{tr("Make something wonderful.", "去创造一点了不起。")}</Text>
+                    </View>
+                  </StepFrame>
+                </If>
+              </View>
             </Scroll>
           </View>
-          {bottomBar()}
+          <If when={step() > 0}>{bottomBar()}</If>
         </View>
       </View>
     </If>

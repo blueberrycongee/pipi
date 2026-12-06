@@ -76,10 +76,8 @@ function visibleSurfaceKey(app: App): number {
 
 function expectTopGlass(app: App) {
   const glass = JSON.parse(app.storage()["harness.topGlass"] ?? "{}") as Record<string, { glassEffect?: string; backdropFilter?: string }>;
-  for (const surface of ["tabbar", "personaCapsule"]) {
-    expect(glass[surface]?.glassEffect).toBe("regular");
-    expect(glass[surface]?.backdropFilter).toBe("blur(28px) saturate(180%)");
-  }
+  expect(glass.personaCapsule?.glassEffect).toBe("regular");
+  expect(glass.personaCapsule?.backdropFilter).toBe("blur(28px) saturate(180%)");
 }
 
 test("a parked Keep-Alive surface keeps its locked size offscreen while the visible transcript follows resize", async () => {

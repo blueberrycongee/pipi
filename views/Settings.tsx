@@ -1,11 +1,12 @@
-import { computed, effect, keymap, List, openUrl, platform, Scroll, signal, Text, untracked, View } from "nsh";
-import type { JSX } from "nsh";
+import { computed, effect, keymap, List, openUrl, platform, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
+import type { JSX, ViewStyle } from "nsh";
 import { AlertDialog, Button as BaseButton, Popover, Tab, Tabs } from "nsh/base";
 import type { AcpDistribution, AgentHarnessStatus, RuntimeMode } from "../agents/types";
 import manifest from "../nsh.json";
 import { editorPreferenceChoices, openLabel, type EditorChoice } from "../lib/editors";
 import { basename, compactPath, money, relativeTime, tildePath } from "../lib/format";
-import { activeLanguage, formatAgentMeta, getLangMeta, queueModeLabel, runtimeModeText, SUPPORTED_LANGUAGES, tr, tf, tp } from "../lib/i18n";
+import { activeLanguage, formatAgentMeta, getLangMeta, queueModeLabel, runtimeModeText, tr, tf, tp } from "../lib/i18n";
+import { TITLE_BAR_HEIGHT } from "../lib/layout";
 import {
   AVAILABLE_WALLPAPER_EFFECTS,
   DYNAMIC_WALLPAPER_ENABLED,
@@ -22,6 +23,7 @@ import {
 } from "../lib/wallpaper";
 import { COAT_IDS, COATS } from "../mascot/geometry";
 import { Pip } from "../mascot/Pip";
+import { LanguageSelect } from "../ui/LanguageSelect";
 import { agentDir } from "../pi/credentials";
 import type { QueueMode } from "../pi/protocol";
 import { PROVIDERS, type ProviderInfo, providerName } from "../pi/providers";
@@ -121,7 +123,6 @@ import {
   docsFolder,
   externalEditor,
   type Language,
-  language,
   FONT_SIZES,
   type FontRole,
   uiSize,
@@ -142,7 +143,6 @@ import {
   setAgentSendScope,
   setAgentSessionTools,
   setAppearance,
-  setLanguage,
   setPipCoat,
   setPipListeningCompanion,
   setPreferredRuntimeMode,
@@ -876,8 +876,8 @@ function SessionsPage() {
         <SettingRow
           title={tr("Let agents drive sessions", "允许智能体操作会话")}
           description={tr(
-            "Agents get six session tools: list, read, send, start, and stop. Off: the daemon refuses them at once.",
-            "为智能体提供六个会话工具：列出、读取、发消息、开会话、停止。关闭后守护进程立即拒绝调用。",
+            "Agents get session tools to list, read, message, start and stop sessions. Off: the daemon refuses them at once.",
+            "为智能体提供会话工具：列出、读取、发消息、开会话、停止。关闭后守护进程立即拒绝调用。",
           )}
         >
           <Switch label={tr("Let agents drive sessions", "允许智能体操作会话")} checked={agentSessionTools()} onChange={setAgentSessionTools} />
@@ -1020,64 +1020,6 @@ function languageOptionLabel(value: Language) {
   return getLangMeta(value).nativeName;
 }
 
-/** The language picker: a compact native popup because nine choices no longer fit a segmented control. */
-function LanguageSelect() {
-  const open = signal(false);
-  const currentLabel = () =>
-    language() === "system"
-      ? tf("System ({lang})", "跟随系统（{lang}）", { lang: getLangMeta(activeLanguage()).nativeName })
-      : getLangMeta(language() as Exclude<Language, "system">).nativeName;
-  const row = (id: Language, label: () => string, detail?: () => string) => {
-    const selected = () => language() === id;
-    return (
-      <BaseButton
-        testID={`settings-language-${id}`}
-        role="radio"
-        selected={selected()}
-        onPress={() => {
-          setLanguage(id);
-          open.set(false);
-        }}
-        class={`${uiMinHeight(34)} flex-row items-center gap-2 rounded-md corner-squircle px-2 py-1 ${PRESS} hover:bg-accent focus:bg-accent active:bg-accent`}
-      >
-        <View class="min-w-0 flex-1 flex-row items-baseline gap-2">
-          <Text class={`shrink truncate ${uiType("base")} ${selected() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{label()}</Text>
-          {detail ? <Text class={`min-w-0 flex-1 truncate ${uiType("xs")} text-subtle`}>{detail()}</Text> : null}
-        </View>
-        <View class="w-4 shrink-0 items-center">{selected() ? <Icon name="check" size={14} tone="brand-text" /> : null}</View>
-      </BaseButton>
-    );
-  };
-  return (
-    <Popover
-      open={open()}
-      onOpenChange={(event) => open.set(event.open)}
-      placement="bottom"
-      align="end"
-      offset={6}
-      margin={12}
-      popupClass={`w-64 p-1 ${POPUP}`}
-      popupStyle={popupStyle("bottom", "end")}
-      popupStartingStyle={popupHiddenStyle("bottom", "end")}
-      popupEndingStyle={popupLeavingStyle("bottom", "end")}
-      trigger={
-        <BaseButton
-          testID="settings-language-trigger"
-          class={`${uiHeight(30)} max-w-64 flex-row items-center gap-1.5 rounded-md corner-squircle border-[0.5px] border-hairline bg-input px-2.5 ${PRESS} ${FOCUS_RING} hover:border-hairline-hover`}
-        >
-          <Text class={`shrink truncate ${uiType("sm")} text-foreground`}>{currentLabel()}</Text>
-          <Icon name="chevronDown" size={12} tone="muted-foreground" />
-        </BaseButton>
-      }
-    >
-      <Scroll class="max-h-80" testID="settings-language-menu">
-        {row("system", () => tr("System", "跟随系统"), () => tf("Auto · {lang}", "自动 · {lang}", { lang: getLangMeta(activeLanguage()).nativeName }))}
-        {SUPPORTED_LANGUAGES.map((item) => row(item.id, () => item.nativeName))}
-      </Scroll>
-    </Popover>
-  );
-}
-
 /** Where files open outside the app: follow the file, or one editor for all of them. */
 function ExternalEditorSelect() {
   const open = signal(false);
@@ -1127,9 +1069,11 @@ function ExternalEditorSelect() {
           testID="settings-editor-trigger"
           class={`${uiHeight(30)} max-w-64 flex-row items-center gap-1.5 rounded-md corner-squircle border-[0.5px] border-hairline bg-input px-2.5 ${PRESS} ${FOCUS_RING} hover:border-hairline-hover`}
         >
-          <If when={current()}>{(choice) => <EditorGlyph choice={choice()} />}</If>
-          <Text class={`shrink truncate ${uiType("sm")} text-foreground`}>{current() ? label(current()!) : tr("Automatic", "自动")}</Text>
-          <Icon name="chevronDown" size={12} tone="muted-foreground" />
+          <View class="min-w-0 max-w-full flex-row items-center gap-1.5">
+            <If when={current()}>{(choice) => <EditorGlyph choice={choice()} />}</If>
+            <Text class={`shrink truncate ${uiType("sm")} text-foreground`}>{current() ? label(current()!) : tr("Automatic", "自动")}</Text>
+            <Icon name="chevronDown" size={12} tone="muted-foreground" />
+          </View>
         </BaseButton>
       }
     >
@@ -1232,6 +1176,47 @@ function FontSizeRow(props: { role: FontRole; title: string; description: string
 function General() {
   return (
     <Page title={tr("General", "常规")}>
+      <SettingGroup title="pipi">
+        <View class="gap-3 px-3 py-3">
+          {(["cat", "dog"] as const).map((species) => (
+            <View class="gap-1">
+              <Text class={`px-1 ${uiType("2xs")} text-subtle`}>{species === "cat" ? tr("Cats", "猫") : tr("Dogs", "狗")}</Text>
+              <View class={`flex-row flex-wrap ${platform.os === "linux" ? "gap-x-1.5 gap-y-2" : "gap-2"}`}>
+                {COAT_IDS.filter((id) => COATS[id].species === species).map((id) => {
+                  const name = () => tr(COATS[id].name.en, COATS[id].name.zh);
+                  const chosen = () => pipCoat() === id;
+                  return (
+                    <BaseButton
+                      onPress={() => setPipCoat(id)}
+                      role="radio"
+                      selected={chosen()}
+                      accessibilityLabel={name()}
+                      class={`${platform.os === "linux" ? "w-18" : "w-19"} items-center gap-1.5 rounded-lg corner-squircle border py-2.5 ${PRESS} ${FOCUS_RING} ${chosen() ? "border-hairline-hover bg-accent" : "border-transparent hover:bg-accent"}`}
+                    >
+                      <Pip size={40} coat={id} mood={chosen() ? "happy" : "idle"} still={!chosen()} />
+                      <Text class={`${uiType("xs")} ${chosen() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{name()}</Text>
+                    </BaseButton>
+                  );
+                })}
+              </View>
+            </View>
+          ))}
+        </View>
+        <If when={platform.os === "macos"}>
+          <Rule />
+          <SettingRow
+            title={tr("Listen along with music", "音乐陪听")}
+            description={tr("Pip puts on headphones and nods gently when your Mac plays music.", "当 Mac 正在播放音乐时，空闲的 Pip 会戴上耳机轻轻律动。")}
+          >
+            <Switch
+              testID="settings-pip-listening"
+              label={tr("Listen along with music", "音乐陪听")}
+              checked={pipListeningCompanion()}
+              onChange={setPipListeningCompanion}
+            />
+          </SettingRow>
+        </If>
+      </SettingGroup>
       <SettingGroup title={tr("Appearance", "外观")}>
         <SettingRow title={tr("Theme", "主题")}>
           <Segmented label={tr("Theme", "主题")} value={appearance()} options={APPEARANCE_VALUES.map((value) => ({ value, label: appearanceLabel(value) }))} onChange={setAppearance} />
@@ -1250,11 +1235,11 @@ function General() {
         <Rule />
         <View class="flex-row items-center justify-between gap-4 py-3">
           <View class="min-w-0 flex-1 gap-1">
-            <Text class={`${uiType("base")} font-medium text-muted-foreground`}>{tr("Sidebar & tab label", "侧边栏与标签标题")}</Text>
+            <Text class={`${uiType("base")} text-foreground`}>{tr("Sidebar & tab label", "侧边栏与标签标题")}</Text>
             <Text class={`${readingType()} text-foreground`}>{tr("A preview of your text.", "这是一行正文预览。")}</Text>
-            <Text class={`${codeType()} font-mono text-muted-foreground`}>git diff --stat</Text>
+            <Text class={`${codeType()} font-mono text-foreground`}>git diff --stat</Text>
           </View>
-          <Button size="sm" variant="ghost" label={tr("Reset sizes", "恢复默认字号")}
+          <Button size="sm" label={tr("Reset sizes", "恢复默认字号")}
             disabled={uiSize() === FONT_SIZES.ui.default && readingSize() === FONT_SIZES.reading.default && codeSize() === FONT_SIZES.code.default}
             onPress={resetFontSizes} />
         </View>
@@ -1562,47 +1547,6 @@ function General() {
         >
           <ExternalEditorSelect />
         </SettingRow>
-      </SettingGroup>
-      <SettingGroup title="pipi">
-        <View class="gap-3 px-3 py-3">
-          {(["cat", "dog"] as const).map((species) => (
-            <View class="gap-1">
-              <Text class={`px-1 ${uiType("2xs")} text-subtle`}>{species === "cat" ? tr("Cats", "猫") : tr("Dogs", "狗")}</Text>
-              <View class="flex-row flex-wrap gap-2">
-                {COAT_IDS.filter((id) => COATS[id].species === species).map((id) => {
-                  const name = () => tr(COATS[id].name.en, COATS[id].name.zh);
-                  const chosen = () => pipCoat() === id;
-                  return (
-                    <BaseButton
-                      onPress={() => setPipCoat(id)}
-                      role="radio"
-                      selected={chosen()}
-                      accessibilityLabel={name()}
-                      class={`w-19 items-center gap-1.5 rounded-lg corner-squircle border py-2.5 ${PRESS} ${FOCUS_RING} ${chosen() ? "border-hairline-hover bg-accent" : "border-transparent hover:bg-accent"}`}
-                    >
-                      <Pip size={40} coat={id} mood={chosen() ? "happy" : "idle"} still={!chosen()} />
-                      <Text class={`${uiType("xs")} ${chosen() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{name()}</Text>
-                    </BaseButton>
-                  );
-                })}
-              </View>
-            </View>
-          ))}
-        </View>
-        <If when={platform.os === "macos"}>
-          <Rule />
-          <SettingRow
-            title={tr("Listen along with music", "音乐陪听")}
-            description={tr("Pip puts on headphones and nods gently when your Mac plays music.", "当 Mac 正在播放音乐时，空闲的 Pip 会戴上耳机轻轻律动。")}
-          >
-            <Switch
-              testID="settings-pip-listening"
-              label={tr("Listen along with music", "音乐陪听")}
-              checked={pipListeningCompanion()}
-              onChange={setPipListeningCompanion}
-            />
-          </SettingRow>
-        </If>
       </SettingGroup>
     </Page>
   );
@@ -1978,7 +1922,10 @@ function ArchivePage() {
             <View class="items-center px-8 pb-10">
               <View class="w-full max-w-160">
                 <SettingGroup>
-                  <View class="items-center gap-1 py-8">
+                  <View class="items-center gap-1 py-10">
+                    <View class="mb-2 size-11 items-center justify-center rounded-full bg-accent">
+                      <Icon name={noMatches() ? "search" : "archive"} size={20} tone="muted-foreground" />
+                    </View>
                     <Text class={`${uiType("base")} font-medium text-foreground`}>
                       {noMatches() ? tr("No matching archived items", "没有匹配的归档内容") : tr("No archived conversations", "暂无已归档的对话")}
                     </Text>
@@ -2010,6 +1957,19 @@ function ArchivePage() {
 }
 
 // ── Usage ───────────────────────────────────────────────────────────────────
+
+/** One headline figure of Usage: what it counts, the number large, and how it breaks down. */
+function Stat(props: { label: string; value: string; detail?: string }) {
+  return (
+    <View class="min-w-0 flex-1 gap-1 rounded-xl corner-squircle bg-muted/50 px-4 pb-3.5 pt-3">
+      <Text class={`${uiType("sm")} text-muted-foreground`}>{props.label}</Text>
+      <View selectable>
+        <Text class={`${uiType("2xl")} font-semibold tracking-tight tabular-nums text-foreground`}>{props.value}</Text>
+      </View>
+      {props.detail ? <Text class={`${uiType("xs")} leading-relaxed text-muted-foreground`}>{props.detail}</Text> : null}
+    </View>
+  );
+}
 
 function Usage() {
   const data = () => usageStats();
@@ -2073,32 +2033,32 @@ function Usage() {
       </If>
       <If when={!empty()}>
         <View class="gap-6">
-          <SettingGroup title={tr("Total", "总计")}>
-            <SettingRow
-              title={tr("Tokens", "Tokens")}
-              description={tf("{input} in · {output} out · {cacheWrite} cached", "输入 {input} · 输出 {output} · 缓存 {cacheWrite}", {"input": compactNumber(totals().input), "output": compactNumber(totals().output), "cacheWrite": compactNumber(totals().cacheRead + totals().cacheWrite)})}
-            >
-              <Value text={compactNumber(totals().total)} />
-            </SettingRow>
-            <Rule />
-            <SettingRow
-              title={tr("Cost", "费用")}
-              description={
-                totals().unpriced > 0
-                  ? tf("{unpriced} tokens came with no cost from their agent and are not in this figure", "另有 {unpriced} tokens 所属智能体未上报费用，不含在内", {"unpriced": compactNumber(totals().unpriced)})
-                  : undefined
-              }
-            >
-              <Value text={money(totals().cost)} />
-            </SettingRow>
-            <Rule />
-            <SettingRow
-              title={tr("Sessions", "会话")}
-              description={tf("{assistantMessages} messages · {toolCalls} tool calls", "{assistantMessages} 条消息 · {toolCalls} 次工具调用", {"assistantMessages": totals().userMessages + totals().assistantMessages, "toolCalls": totals().toolCalls})}
-            >
-              <Value text={String(totals().sessions)} />
-            </SettingRow>
-          </SettingGroup>
+          <View class="gap-1.5">
+            <Text class={`px-1 ${uiType("sm")} text-muted-foreground`} role="header">
+              {tr("Total", "总计")}
+            </Text>
+            <View class="flex-row gap-3">
+              <Stat
+                label={tr("Tokens", "Tokens")}
+                value={compactNumber(totals().total)}
+                detail={tf("{input} in · {output} out · {cacheWrite} cached", "输入 {input} · 输出 {output} · 缓存 {cacheWrite}", {"input": compactNumber(totals().input), "output": compactNumber(totals().output), "cacheWrite": compactNumber(totals().cacheRead + totals().cacheWrite)})}
+              />
+              <Stat
+                label={tr("Cost", "费用")}
+                value={money(totals().cost)}
+                detail={
+                  totals().unpriced > 0
+                    ? tf("{unpriced} tokens came with no cost from their agent and are not in this figure", "另有 {unpriced} tokens 所属智能体未上报费用，不含在内", {"unpriced": compactNumber(totals().unpriced)})
+                    : undefined
+                }
+              />
+              <Stat
+                label={tr("Sessions", "会话")}
+                value={String(totals().sessions)}
+                detail={tf("{assistantMessages} messages · {toolCalls} tool calls", "{assistantMessages} 条消息 · {toolCalls} 次工具调用", {"assistantMessages": totals().userMessages + totals().assistantMessages, "toolCalls": totals().toolCalls})}
+              />
+            </View>
+          </View>
           <SettingGroup title={tr("Last 30 days", "近 30 天")}>
             <View class="gap-2 py-3">
               <View class="h-20 flex-row items-end gap-1">
@@ -2279,16 +2239,6 @@ function ShortcutsPage() {
       <SettingGroup title={tr("App", "应用")}>
         <ShortcutRow title={tr("Command palette", "命令面板")} caps={<Kbd keys="mod+k" />} />
         <Rule />
-        <ShortcutRow
-          title={tr("Next and previous tab", "下一个与上一个标签页")}
-          caps={
-            <>
-              <Kbd keys="mod+shift+]" />
-              <Kbd keys="mod+shift+[" />
-            </>
-          }
-        />
-        <Rule />
         <ShortcutRow title={tr("Settings", "设置")} caps={<Kbd keys="mod+," />} />
         <Rule />
         <ShortcutRow title={tr("Super Agent Panel", "Super Agent 面板")} caps={<Kbd keys="mod+shift+i" />} />
@@ -2298,8 +2248,8 @@ function ShortcutsPage() {
         <ShortcutRow title={tr("Random wallpaper", "随机切换壁纸")} caps={<Kbd keys="mod+u" />} />
         <Rule />
         <ShortcutRow
-          title={tr("Close tab", "关闭标签页")}
-          description={tr("The window, when only one tab is open.", "只剩一个标签页时关闭窗口。")}
+          title={tr("Close document or window", "关闭文档或窗口")}
+          description={tr("Closes the open document, or the window when in chat.", "关闭当前文档，或在对话中关闭窗口。")}
           caps={<Kbd keys="mod+w" />}
         />
         <Rule />
@@ -2342,25 +2292,27 @@ function About() {
     return tr("Stopped", "已停止");
   };
   return (
-    <Page
-      title={tr("About", "关于")}
-      lead={tr(
-        "A native control surface for the coding agents already on your machine.",
-        "为你机器上已有的编码智能体打造的原生桌面控制台。",
-      )}
-    >
-      <View class="items-center gap-5 rounded-xl corner-squircle border border-border bg-card px-6 py-10">
+    <Page title={tr("About", "关于")}>
+      <View class="items-center rounded-xl corner-squircle bg-muted/50 px-8 pb-8 pt-9">
         <Pip size={88} listening />
-        <View class="items-center gap-1">
-          <Text class={`${uiType("xl")} font-semibold tracking-tight text-foreground`}>pipi</Text>
-          <Text class={`${uiType("sm")} text-muted-foreground`}>{tf("Version {version}", "版本 {version}", {"version": manifest.version})}</Text>
+        <View class="mt-4 flex-row items-center gap-2">
+          <Text class={`${uiType("2xl")} font-semibold tracking-tight text-foreground`}>pipi</Text>
+          <View selectable class="rounded-full border-[0.5px] border-hairline bg-card px-2 py-0.5">
+            <Text class={`font-mono ${uiType("2xs")} text-muted-foreground`}>{`v${manifest.version}`}</Text>
+          </View>
         </View>
-        <Text class={`max-w-100 text-center ${uiType("sm")} text-muted-foreground`}>
+        <Text class={`mt-1.5 text-center ${uiType("base")} text-foreground`}>
+          {tr("A native control surface for the coding agents already on your machine.", "为你机器上已有的编码智能体打造的原生桌面控制台。")}
+        </Text>
+        <Text class={`mt-3 max-w-100 text-center ${uiType("sm")} leading-relaxed text-muted-foreground`}>
           {tr(
-            "This is pipi, a little ghost. pipi thinks when the agent thinks, bobs and wags while it works, and jumps when a run ends well. Pick its coat in General — cats and dogs.",
-            "这是 pipi，一只小幽灵。智能体思考时它思考，工作时它飘动摇尾，运行圆满结束时它会欢快跃起。可在“常规”里给它换毛色——猫狗都有。",
+            "This is pipi, a little ghost. pipi thinks when the agent thinks, bobs and wags while it works, and jumps when a run ends well.",
+            "这是 pipi，一只小幽灵。智能体思考时它思考，工作时它飘动摇尾，运行圆满结束时它会欢快跃起。",
           )}
         </Text>
+        <View class="mt-5">
+          <Button testID="settings-about-coat" label={tr("Change its coat", "给它换毛色")} size="sm" onPress={() => showSettings("general")} />
+        </View>
       </View>
       <SettingGroup>
         <SettingRow title={tr("Updates", "更新")} description={updateStatus()}>
@@ -2384,14 +2336,35 @@ function About() {
   );
 }
 
+/** Who these settings belong to: pipi in its chosen coat, standing over its name. Opens General, where the coat is picked. */
+function SettingsIdentity() {
+  const layerActive = LayerActive();
+  const coatName = () => tr(COATS[pipCoat()].name.en, COATS[pipCoat()].name.zh);
+  return (
+    <BaseButton
+      testID="settings-identity"
+      onPress={() => showSettings("general")}
+      accessibilityLabel={tr("pipi's coat", "pipi 的毛色")}
+      tooltip={tip(tf("Coat: {coat}", "毛色：{coat}", { coat: coatName() }))}
+      class={`mb-2 items-center rounded-xl corner-squircle pb-3 pt-4 ${PRESS} ${FOCUS_RING}`}
+    >
+      <Pip size={52} still={!layerActive()} />
+      <View class={`-mt-1 ${uiHeight(26)} flex-row items-center rounded-full border-[0.5px] border-hairline bg-card px-3 shadow-raised`}>
+        <Text class={`${uiType("sm")} font-medium text-foreground`} role="header">
+          pipi
+        </Text>
+        <Text class={`ml-1.5 ${uiType("sm")} text-subtle`}>{tr("Settings", "设置")}</Text>
+      </View>
+    </BaseButton>
+  );
+}
+
 /** The section nav inside the settings panel: the same sections whichever agent is active. */
 function SettingsNav(props: { section: SettingsSection }) {
   return (
     <View class={`${uiSize() >= 15 ? "w-52" : "w-48"} shrink-0 border-r border-border`}>
       <View class="min-h-0 flex-1 gap-0.5 p-2">
-        <Text class={`px-2.5 pb-2 pt-2 ${uiType("xs")} font-medium text-subtle`} role="header">
-          {tr("Settings", "设置")}
-        </Text>
+        <SettingsIdentity />
         <Tabs class="gap-0.5" indicatorClass="inset-x-0 rounded-lg corner-squircle bg-accent">
           <Each of={SECTIONS}>
             {(item) => {
@@ -2418,6 +2391,23 @@ function SettingsNav(props: { section: SettingsSection }) {
 }
 
 type SettingsPaneId = SettingsSection | "providers";
+
+function linuxSettingsFrameStyle(): ViewStyle {
+  const { width, height } = windowSize();
+  const top = TITLE_BAR_HEIGHT + 4;
+  const bottom = 28;
+  const availableHeight = Math.max(0, height - top - bottom);
+  const proportionalWidth = Math.max(740, Math.round(width * 0.74));
+  const proportionalHeight = Math.max(500, Math.round(availableHeight * 0.86));
+  const horizontalInset = Math.max(32, (width - proportionalWidth) / 2);
+  const verticalInset = Math.max(0, (availableHeight - proportionalHeight) / 2);
+  return {
+    paddingTop: top + verticalInset,
+    paddingBottom: bottom + verticalInset,
+    paddingLeft: horizontalInset,
+    paddingRight: horizontalInset,
+  };
+}
 
 /** Settings floats over the chat via `FloatingLayer`, keeping visited sections alive in `ViewDeck` so switching never flashes or cold-remounts canvases. */
 export function Settings() {
@@ -2457,6 +2447,8 @@ export function Settings() {
       open={open()}
       onClose={leaveSettings}
       closeLabel={tr("Close settings", "关闭设置")}
+      testID="settings-modal"
+      frameStyle={platform.os === "linux" ? linuxSettingsFrameStyle() : undefined}
       panelClass="h-full max-h-160 w-full max-w-228 min-h-0 flex-row"
     >
       <SettingsNav section={section()} />

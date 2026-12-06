@@ -62,7 +62,7 @@ import { IconButton } from "../ui/Button";
 import { Icon, type IconName } from "../ui/Icon";
 import { appForeground, EASING, enter, keepLast, LayerActive, popupHiddenStyle, popupLeavingStyle, popupStyle, Presence, Reveal, SPRING } from "../ui/motion";
 import { captureSmsComposerSendSnapshot, isSmsThrowLaunching, noteSmsComposerInputMetrics, notifyThrowComposerLayout, primarySmsThrowSurface, registerThrowComposerInput, type SmsThrowSurface } from "../ui/pip-throw";
-import { COMPOSER_SURFACE, FOCUS_RING, GLASS_REGULAR, HOVER_REVEAL, POPUP, PRESS, PRESS_SCALE } from "../ui/styles";
+import { COMPOSER_SURFACE, COMPOSER_TRAY_SURFACE, FOCUS_RING, GLASS_REGULAR, HOVER_REVEAL, POPUP, PRESS, PRESS_SCALE } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { readingType, readingTypeLineHeight, uiHeight, uiMinHeight, uiType } from "../ui/typography";
 import { AgentPicker, PermissionPicker } from "./AgentPicker";
@@ -438,7 +438,7 @@ function SlashMenu(props: {
       >
       <View
         class={`overflow-hidden ${POPUP}${props.menu.open() ? "" : " pointer-events-none"}`}
-        style={{ ...GLASS_REGULAR, width: props.width, opacity, transform: [{ translateY }, { scale }] }}
+        style={{ ...glassDuringResize(GLASS_REGULAR), width: props.width, opacity, transform: [{ translateY }, { scale }] }}
         role="menu"
         accessibilityLabel={tr("Commands", "命令")}
       >
@@ -634,7 +634,7 @@ function DocMentionMenu(props: {
             <View
               testID="composer-doc-menu"
               class={`overflow-hidden ${POPUP}${props.menu.open() ? "" : " pointer-events-none"}`}
-              style={{ ...GLASS_REGULAR, width: props.width, opacity, transform: [{ translateY }, { scale }] }}
+              style={{ ...glassDuringResize(GLASS_REGULAR), width: props.width, opacity, transform: [{ translateY }, { scale }] }}
               role="menu"
               accessibilityLabel={tr("Documents", "文档")}
             >
@@ -680,7 +680,7 @@ function DocCard(props: { doc: DocRef; onRemove: (path: string) => void }) {
   return (
     <View testID="composer-doc" class={`group relative ${uiHeight(56)} w-52 shrink-0`} style={enter("zoomIn")}>
       <BaseButton
-        onPress={() => openDocTab(props.doc.path, { newTab: true })}
+        onPress={() => openDocTab(props.doc.path)}
         accessibilityLabel={title()}
         class={`size-full flex-row items-center gap-2.5 rounded-lg corner-squircle border-[0.5px] border-hairline-hover bg-background/70 pl-2 pr-3 ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:border-hairline-focus hover:bg-accent`}
       >
@@ -803,7 +803,8 @@ function AttachmentTray(props: { store: ComposerStore }) {
   return (
     <Reveal open={held()} offset={6}>
       <View
-        class="relative mx-4 -mb-2 overflow-hidden rounded-t-2xl corner-squircle border-[0.5px] border-b-0 border-hairline bg-card/85 pb-2 dark:bg-card/75"
+        class={`relative mx-4 -mb-2 overflow-hidden rounded-t-2xl corner-squircle ${COMPOSER_TRAY_SURFACE} pb-2`}
+        style={glassDuringResize(GLASS_REGULAR)}
         accessibilityLabel={tr("Attachments", "附件")}
       >
         <Scroll horizontal contentClass="flex-row gap-2 p-2">
@@ -1469,7 +1470,10 @@ export function Composer(props?: {
         <Reveal open={showFormResume()} offset={6}>
           <If when={formDialog()}>
             {(dialog) => (
-              <View class="mx-4 -mb-2 flex-row items-center justify-between gap-2 overflow-hidden rounded-t-2xl corner-squircle border-[0.5px] border-b-0 border-hairline bg-card/85 px-3.5 py-2 dark:bg-card/75">
+              <View
+                class={`mx-4 -mb-2 flex-row items-center justify-between gap-2 overflow-hidden rounded-t-2xl corner-squircle ${COMPOSER_TRAY_SURFACE} px-3.5 py-2`}
+                style={glassDuringResize(GLASS_REGULAR)}
+              >
                 <View class="min-w-0 flex-1 flex-row items-center gap-2">
                   <Icon name="message" size={14} tone="brand-text" />
                   <Text class={`truncate ${uiType("sm")} text-muted-foreground`}>
@@ -1609,7 +1613,7 @@ export function Composer(props?: {
                     integer offsets under the dock's transform and visibly steps a frame late. */}
                 <If when={showPlaceholder()}>
                   <View class={`pointer-events-none absolute right-9 ${messageBar() ? "bottom-0 left-0.5 top-0 justify-center" : "left-4 top-4"}`}>
-                    <Text testID={messageBar() ? "composer-placeholder" : undefined} class={`truncate ${readingType()} text-subtle`}>{placeholder()}</Text>
+                    <Text testID={messageBar() ? "composer-placeholder" : undefined} class={`truncate ${readingType()} text-muted-foreground/80`}>{placeholder()}</Text>
                   </View>
                 </If>
                 </View>

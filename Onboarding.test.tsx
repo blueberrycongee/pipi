@@ -18,21 +18,28 @@ test("first run walks all four steps, applies choices live, and completes", asyn
   await app.waitFor("id:onboarding-root");
   await app.waitFor("id:onboarding-greeting");
 
+  await app.press("id:onboarding-language-trigger");
   await app.press("id:onboarding-language-zh");
-  await app.waitFor("text:选择你的语言");
+  await app.waitFor("text:欢迎使用 pipi");
+  await app.press("id:onboarding-language-trigger");
+  await app.waitFor("text:自动 · English");
   await app.press("id:onboarding-language-en");
-  await app.waitFor("text:Choose your language");
+  await app.waitFor("text:Welcome to pipi");
+  await app.press("id:onboarding-language-trigger");
   await app.press("id:onboarding-language-fr");
-  await app.waitFor("text:Bonjour");
-  await app.waitFor("text:Choisir votre langue");
+  await app.waitFor("text:Bienvenue dans pipi");
+  await app.press("id:onboarding-language-trigger");
   await app.press("id:onboarding-language-system");
-  await app.waitFor("text:Choose your language");
+  await app.waitFor("text:Welcome to pipi");
+  await app.press("id:onboarding-language-trigger");
   await app.press("id:onboarding-language-en");
   await app.press("id:onboarding-continue");
 
   await app.waitFor("text:Make pipi yours");
   await app.press("id:onboarding-appearance-dark");
   await app.press("id:onboarding-coat-ginger");
+  await app.waitFor("text:Ginger");
+  expect(app.count("id:onboarding-look-preview")).toBe(1);
   await app.press("id:onboarding-backdrop-jelly");
   let prefs = JSON.parse(app.storage()["pipi.prefs.v1"]);
   expect(prefs.appearance).toBe("dark");
@@ -77,6 +84,46 @@ test("a fresh install defaults to the first available coding agent without overr
   expect(JSON.parse(app.storage()["pipi.prefs.v1"]).defaultAgentId).toBe("codex");
 });
 
+test("choosing a language with the menu open never advances the guide", async () => {
+  const app = await launch();
+  await app.waitFor("id:onboarding-greeting");
+  await app.press("id:onboarding-language-trigger");
+  await app.waitFor("id:onboarding-language-menu");
+  await app.keyboard.press("enter");
+  expect(app.count("id:onboarding-greeting")).toBe(1);
+  await app.press("id:onboarding-language-zh");
+  await app.waitFor("text:欢迎使用 pipi");
+  await app.waitUntil(() => app.count("id:onboarding-language-menu") === 0);
+  await app.press("id:onboarding-continue");
+  await app.waitFor("text:让 pipi 合你心意");
+});
+
+test("a compact window keeps agent columns aligned and permissions above the action", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 960,
+    height: 640,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: { "harness.scenario": "welcome", "harness.onboarding": "true" },
+  });
+  await app.waitFor("id:onboarding-greeting");
+  await app.setViewport(960, 640);
+  const title = app.layout("id:onboarding-greeting")!;
+  expect(title.height).toBeLessThan(32);
+  await app.press("id:onboarding-continue");
+  await app.press("id:onboarding-continue");
+  await app.waitFor("id:onboarding-agent-copilot");
+  const firstRow = app.layout("id:onboarding-agent-claude")!;
+  const lastRow = app.layout("id:onboarding-agent-copilot")!;
+  expect(Math.abs(firstRow.x - lastRow.x)).toBeLessThan(1);
+  expect(Math.abs(firstRow.width - lastRow.width)).toBeLessThan(1);
+  const permissions = app.layout("id:onboarding-mode-segmented")!;
+  const action = app.layout("id:onboarding-continue")!;
+  expect(permissions.y + permissions.height).toBeLessThan(action.y);
+  expect(action.y + action.height).toBeLessThan(640);
+});
+
 
 test("the onboarding title strip is a window drag region with controls still clickable", async () => {
   const app = await launch();
@@ -104,6 +151,11 @@ test("zero detected agents show a copyable install path and never block continue
   await app.press("id:onboarding-continue");
   await app.waitFor("text:No coding agent found yet. Install one now, or continue and set it up later.");
   expect(await app.count("id:onboarding-copy-install")).toBe(1);
+  await app.press("id:onboarding-copy-install");
+  await app.waitFor("id:onboarding-install-help");
+  expect(app.clipboard()?.length).toBeGreaterThan(0);
+  await app.press("id:onboarding-rescan");
+  await app.waitFor("text:0 agents found");
   await app.press("id:onboarding-continue");
   await app.waitFor("text:Meet your Super Agent");
   expect(await app.count("id:onboarding-skip-persona")).toBe(0);
@@ -176,7 +228,7 @@ test("the command palette can replay the guide (and General Settings omits the r
   await paletteApp.waitUntil(() => paletteApp.count("id:onboarding-root") === 0);
 });
 
-test("reduced motion keeps the welcome greeting frozen and available", async () => {
+test("reduced motion keeps the welcome content available without a greeting carousel", async () => {
   const app = await open("./Harness.tsx", {
     width: 1180,
     height: 780,
@@ -186,7 +238,7 @@ test("reduced motion keeps the welcome greeting frozen and available", async () 
     storage: { "harness.scenario": "welcome", "harness.onboarding": "true" },
   });
   await app.waitFor("id:onboarding-greeting");
-  expect(app.texts()).toContain("Hello");
+  expect(app.texts()).toContain("Welcome to pipi");
   await app.press("id:onboarding-continue");
   await app.waitFor("text:Make pipi yours");
 });

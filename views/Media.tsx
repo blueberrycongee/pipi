@@ -25,7 +25,7 @@ import { revealLabel } from "../store/editors";
 import { IconButton } from "../ui/Button";
 import { Icon, type IconName } from "../ui/Icon";
 import { EASING } from "../ui/motion";
-import { FOCUS_RING, GLASS_REGULAR, HOVER_REVEAL, PRESS, PRESS_SCALE } from "../ui/styles";
+import { FOCUS_RING, GLASS_CLEAR, GLASS_CONTROL_SURFACE, GLASS_PILL_SURFACE, GLASS_REGULAR, GLASS_SURFACE_WASH, HOVER_REVEAL, PRESS, PRESS_SCALE, surfaceForOs } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { uiType } from "../ui/typography";
 import { closeZoom, isZoomOpen, openZoom } from "../ui/Zoom";
@@ -563,12 +563,16 @@ export function InlineImageCard(props: {
           />
         </BaseButton>
         <View class="pointer-events-none absolute inset-0 rounded-xl corner-squircle border-[0.5px] border-hairline-hover" />
-        <View class={`absolute right-1.5 top-1.5 flex-row items-center gap-1 ${HOVER_REVEAL}`}>
+        <View
+          class={`absolute right-1.5 top-1.5 flex-row items-center gap-0.5 p-0.5 ${GLASS_PILL_SURFACE} ${HOVER_REVEAL}`}
+          style={GLASS_CLEAR}
+        >
           <IconButton
             icon="expand"
             size="sm"
+            tone="foreground"
             label={tr("Expand", "放大")}
-            class="border-[0.5px] border-hairline-hover bg-popover/90 shadow-sm"
+            class="rounded-full"
             onPress={() => openMediaZoom(props.item, zoomOptions())}
           />
           <If when={props.item.path}>
@@ -576,8 +580,9 @@ export function InlineImageCard(props: {
               <IconButton
                 icon="folder"
                 size="sm"
+                tone="foreground"
                 label={revealLabel()}
-                class="border-[0.5px] border-hairline-hover bg-popover/90 shadow-sm"
+                class="rounded-full"
                 onPress={() => void revealLocalFile(p())}
               />
             )}
@@ -744,7 +749,7 @@ export function InlineVideoCard(props: { item: MediaItem; compact?: boolean }) {
               )}
             </Each>
             <View class="pointer-events-none absolute inset-0 items-center justify-center">
-              <View class="size-9 items-center justify-center rounded-full border-[0.5px] border-hairline-hover bg-popover/85 shadow-sm" style={GLASS_REGULAR}>
+              <View class={`size-9 items-center justify-center rounded-full ${GLASS_CONTROL_SURFACE}`} style={GLASS_CLEAR}>
                 <Icon name="play" size={14} tone="foreground" />
               </View>
             </View>
@@ -808,7 +813,7 @@ export function InlineVideoCard(props: { item: MediaItem; compact?: boolean }) {
             class="absolute inset-0 items-center justify-center"
           >
             <If when={paused()}>
-              <View class={`size-11 items-center justify-center rounded-full border-[0.5px] border-hairline-hover bg-popover/85 shadow-sm ${PRESS_SCALE}`} style={GLASS_REGULAR}>
+              <View class={`size-11 items-center justify-center rounded-full ${GLASS_CONTROL_SURFACE} ${PRESS_SCALE}`} style={GLASS_CLEAR}>
                 <Icon name="play" size={18} tone="foreground" />
               </View>
             </If>
@@ -998,15 +1003,17 @@ export function InlineAudioCard(props: { item: MediaItem; compact?: boolean }) {
     <If when={canPlay()} else={<InlineFileCard item={props.item} compact={props.compact} statusNote={failed() ? tr("Open externally", "使用外部应用打开") : undefined} />}>
       <View
         testID="media-audio-card"
-        class={`min-w-0 flex-row items-center gap-2.5 rounded-xl corner-squircle border border-border bg-card px-3 py-2.5 ${
+        class={`min-w-0 flex-row items-center gap-2.5 rounded-xl corner-squircle border-[0.5px] border-hairline ${surfaceForOs(GLASS_SURFACE_WASH.composerTray)} px-3 py-2.5 ${
           props.compact ? "max-w-88" : "w-full max-w-110"
         }`}
+        style={GLASS_REGULAR}
         onContextMenu={(e: { pagePosition: { x: number; y: number } }) => showMediaPopup(props.item, e.pagePosition)}
       >
         <BaseButton
           onPress={togglePlay}
           accessibilityLabel={playing() ? tr("Pause audio", "暂停音频") : tr("Play audio", "播放音频")}
-          class={`size-8 shrink-0 items-center justify-center rounded-full bg-secondary ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:bg-accent`}
+          class={`size-8 shrink-0 items-center justify-center rounded-full ${GLASS_CONTROL_SURFACE} ${PRESS} ${PRESS_SCALE} ${FOCUS_RING}`}
+          style={GLASS_CLEAR}
         >
           <Icon name={playing() ? "pause" : "play"} size={14} tone="foreground" />
         </BaseButton>

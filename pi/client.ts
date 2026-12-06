@@ -166,13 +166,20 @@ export class PiClient {
   }
 
   #settle(record: ResponseRecord) {
-    const waiting = record.id ? this.#pending.get(record.id) : undefined;
-    if (!waiting || !record.id) {
+    const id = record.id ?? (record.success ? undefined : this.#oldestPending(record.command));
+    const waiting = id ? this.#pending.get(id) : undefined;
+    if (!waiting || !id) {
       if (!record.success) console.warn(`pi: ${record.command} failed: ${record.error}`);
       return;
     }
-    this.#pending.delete(record.id);
+    this.#pending.delete(id);
     if (record.success) waiting.resolve(record.data);
     else waiting.reject(new PiError(record.command, record.error ?? "Unknown error"));
+  }
+
+  /** Pi refuses a command it does not know without echoing its `id`: the refusal answers the oldest request of that command. */
+  #oldestPending(command: string) {
+    for (const [id, pending] of this.#pending) if (pending.command === command) return id;
+    return undefined;
   }
 }

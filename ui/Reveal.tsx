@@ -500,6 +500,7 @@ export function FloatingLayer(props: {
           />
         </If>
         <View
+          testID={props.testID ? `${props.testID}-panel` : undefined}
           class={`overflow-hidden ${POPUP} ${props.panelClass ?? ""}${props.open ? "" : " pointer-events-none"}`}
           style={{ ...GLASS_REGULAR, opacity: panelOpacity, transform: [{ translateY: panelY }, { scale: panelScale }] }}
         >

@@ -1,12 +1,12 @@
 import { cleanup, createAnimatedValue, effect, Image, platform, reduceMotion, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
-import type { KeyEvent, PinchEvent, PressEvent, ViewRef, WheelEvent } from "nsh";
+import type { KeyEvent, PinchEvent, PressEvent, ViewRef, ViewStyle, WheelEvent } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import { tr, tf } from "../lib/i18n";
 import { fitImageBox, type ImageDimensions } from "../lib/image-size";
 import { clampPan, clampZoom, maxZoom, sampleBezier, stepZoom, toggleZoom, wheelScale, zoomAtPoint, zoomPercent } from "../lib/image-zoom";
 import { IconButton } from "../ui/Button";
 import { Icon } from "../ui/Icon";
-import { FOCUS_RING, GLASS_REGULAR, POPUP, PRESS, PRESS_SCALE } from "../ui/styles";
+import { FOCUS_RING, GLASS_CLEAR, GLASS_CONTROL_SURFACE, GLASS_PILL_SURFACE, GLASS_REGULAR, PRESS, PRESS_SCALE } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { uiType } from "../ui/typography";
 
@@ -414,19 +414,19 @@ export function ZoomImage(props: {
   const cursor = () => (panning() ? "grabbing" : zoomed() ? "grab" : "zoom-in");
   const atMaxZoom = () => percent() >= zoomPercent(maxZ(), fitScale());
 
-  const zoomPill = (surfaceClass: string) => (
-    <View class={`flex-row items-center gap-0.5 rounded-full px-1 py-0.5 ${surfaceClass}`} testID="zoom-controls">
-      <IconButton icon="minus" size="sm" label={tr("Zoom out", "缩小")} tipPlacement={isStage() ? "top" : "bottom"} disabled={!zoomed()} onPress={() => stepBy(-1)} />
+  const zoomPill = (surfaceClass: string, surfaceStyle?: ViewStyle) => (
+    <View class={`flex-row items-center gap-0.5 rounded-full px-1 py-0.5 ${surfaceClass}`} style={surfaceStyle} testID="zoom-controls">
+      <IconButton icon="minus" size="sm" tone="foreground" class="rounded-full" label={tr("Zoom out", "缩小")} tipPlacement={isStage() ? "top" : "bottom"} disabled={!zoomed()} onPress={() => stepBy(-1)} />
       <BaseButton
         onPress={resetToFit}
         disabled={!zoomed()}
         accessibilityLabel={tr("Reset zoom", "重置缩放")}
         tooltip={zoomed() ? tip(tr("Reset zoom", "重置缩放"), "0", isStage() ? "top" : "bottom") : undefined}
-        class={`rounded-md corner-squircle px-1.5 py-0.5 ${PRESS} ${PRESS_SCALE} hover:bg-accent/45 disabled:opacity-65`}
+        class={`rounded-full px-1.5 py-0.5 ${PRESS} ${PRESS_SCALE} hover:bg-accent/45 disabled:opacity-65`}
       >
-        <Text class={`${uiType("xs")} tabular-nums text-muted-foreground`}>{`${percent()}%`}</Text>
+        <Text class={`${uiType("xs")} tabular-nums text-foreground/80`}>{`${percent()}%`}</Text>
       </BaseButton>
-      <IconButton icon="plus" size="sm" label={tr("Zoom in", "放大")} tipPlacement={isStage() ? "top" : "bottom"} disabled={atMaxZoom()} onPress={() => stepBy(1)} />
+      <IconButton icon="plus" size="sm" tone="foreground" class="rounded-full" label={tr("Zoom in", "放大")} tipPlacement={isStage() ? "top" : "bottom"} disabled={atMaxZoom()} onPress={() => stepBy(1)} />
     </View>
   );
 
@@ -492,7 +492,7 @@ export function ZoomImage(props: {
           </View>
           <If when={showPill}>
             <View class="pointer-events-none absolute inset-x-0 bottom-2 items-center">
-              <View class="pointer-events-auto">{zoomPill(POPUP)}</View>
+              <View class="pointer-events-auto">{zoomPill(GLASS_PILL_SURFACE, GLASS_CLEAR)}</View>
             </View>
           </If>
         </View>
@@ -591,8 +591,8 @@ export function ZoomImage(props: {
               }}
               accessibilityLabel={tr("Previous image", "上一张图片")}
               tooltip={props.canPrev ? tip(tr("Previous", "上一张"), "ArrowLeft", "right") : undefined}
-              class={`pointer-events-auto size-9 items-center justify-center rounded-full border-[0.5px] border-hairline-hover bg-popover/85 shadow-sm hover:bg-popover disabled:opacity-25 ${PRESS} ${PRESS_SCALE} ${FOCUS_RING}`}
-              style={GLASS_REGULAR}
+              class={`pointer-events-auto size-9 items-center justify-center rounded-full ${GLASS_CONTROL_SURFACE} disabled:opacity-25 ${PRESS} ${PRESS_SCALE} ${FOCUS_RING}`}
+              style={GLASS_CLEAR}
             >
               <Icon name="chevronLeft" size={16} tone="foreground" />
             </BaseButton>
@@ -607,8 +607,8 @@ export function ZoomImage(props: {
               }}
               accessibilityLabel={tr("Next image", "下一张图片")}
               tooltip={props.canNext ? tip(tr("Next", "下一张"), "ArrowRight", "left") : undefined}
-              class={`pointer-events-auto size-9 items-center justify-center rounded-full border-[0.5px] border-hairline-hover bg-popover/85 shadow-sm hover:bg-popover disabled:opacity-25 ${PRESS} ${PRESS_SCALE} ${FOCUS_RING}`}
-              style={GLASS_REGULAR}
+              class={`pointer-events-auto size-9 items-center justify-center rounded-full ${GLASS_CONTROL_SURFACE} disabled:opacity-25 ${PRESS} ${PRESS_SCALE} ${FOCUS_RING}`}
+              style={GLASS_CLEAR}
             >
               <Icon name="chevronRight" size={16} tone="foreground" />
             </BaseButton>
@@ -620,7 +620,7 @@ export function ZoomImage(props: {
         when={hasGallery()}
         else={
           <View class="h-11 shrink-0 flex-row items-center justify-center border-t-[0.5px] border-hairline px-3.5">
-            {zoomPill("border-[0.5px] border-hairline bg-secondary/70")}
+            {zoomPill(GLASS_CONTROL_SURFACE, GLASS_REGULAR)}
           </View>
         }
       >
@@ -660,7 +660,7 @@ export function ZoomImage(props: {
               }}
             </Each>
           </Scroll>
-          <View class="shrink-0">{zoomPill("border-[0.5px] border-hairline bg-secondary/70")}</View>
+          <View class="shrink-0">{zoomPill(GLASS_CONTROL_SURFACE, GLASS_REGULAR)}</View>
         </View>
       </If>
     </View>

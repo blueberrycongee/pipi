@@ -19,11 +19,12 @@ import { Menu, type MenuItem } from "nsh/desktop";
 import { compactPath, tildePath } from "../lib/format";
 import { DOC_COLUMN, topBarHeight } from "../lib/layout";
 import { activeLanguage, getLangMeta, tr, tf, tp } from "../lib/i18n";
-import { currentView, showChat, wallpaper } from "../store/app";
+import { currentView, wallpaper } from "../store/app";
 import { backend } from "../store/backend";
-import { ensureDoc, isNote, revealDoc, SLASH_KEYS, syncDoc, type MarkdownDoc } from "../store/docs";
+import { docAt, ensureDoc, isNote, revealDoc, SLASH_KEYS, syncDoc, type MarkdownDoc } from "../store/docs";
 import { ensureDocAssistant, type DocSelection } from "../store/doc-assistant";
-import { addDocToNewSession, addDocToTab, docChatTargets, docDraftOrigin, openTabs, returnDraftDocToOrigin } from "../store/tabs";
+import { isSplitOpen, splitSide } from "../store/split";
+import { addDocToNewSession, addDocToTab, closeActiveDoc, docChatTargets, docDraftOrigin, returnDraftDocToOrigin } from "../store/tabs";
 import { Icon, type IconName } from "../ui/Icon";
 import { type DeckPane, DURATION, EASING, keepLast, LayerActive, ViewDeck } from "../ui/motion";
 import { FOCUS_RING, GLASS_REGULAR, POPUP, PRESS, PRESS_SCALE } from "../ui/styles";
@@ -39,6 +40,7 @@ import {
   DocUpdatePill,
 } from "./DocOrb";
 import { EditorSplitButton } from "./EditorOpen";
+import { TopDragStrip } from "./WorkspaceChrome";
 
 interface SlashItem {
   id: string;
@@ -151,6 +153,17 @@ const slashRowH = () => uiRowHeight(32);
 const SLASH_SEP_H = 9;
 const EDGE_MASK_STEPS = 6;
 const smoothStep = (t: number) => t * t * (3 - 2 * t);
+
+/** Floating Liquid Glass surfaces over document prose (thinned on macOS 26 so native refraction shines through). */
+const SELECTION_BUBBLE_SURFACE =
+  platform.os === "macos"
+    ? "rounded-full border-[0.5px] border-hairline bg-popover/48 px-1.5 py-1 shadow-popover dark:bg-popover/46"
+    : platform.os === "windows"
+      ? "rounded-full border-[0.5px] border-hairline bg-popover/76 px-1.5 py-1 shadow-popover dark:bg-popover/72"
+      : "rounded-full border-[0.5px] border-hairline bg-popover px-1.5 py-1 shadow-popover";
+
+const SLASH_MENU_TINT = platform.os === "macos" ? "bg-popover/54 dark:bg-popover/52" : "";
+const DOC_FLOATING_GLASS = platform.os === "linux" ? undefined : GLASS_REGULAR;
 
 function slashRowY(index: number, grouped: boolean): number {
   const rowH = slashRowH();
@@ -269,7 +282,11 @@ function SlashMenu(props: {
     /* The bubble centers on the caret; a clear half to the left leaves the menu's own edge there. */
     <View class="flex-row justify-end" style={{ width: SLASH_MENU_W * 2, pointerEvents: "box-none" }}>
       <PopIn placement="bottom">
-        <View testID="doc-slash-menu" class={`relative p-1 ${POPUP}`} style={{ width: SLASH_MENU_W, ...GLASS_REGULAR }}>
+        <View
+          testID="doc-slash-menu"
+          class={`relative p-1 ${POPUP} ${SLASH_MENU_TINT}`}
+          style={{ width: SLASH_MENU_W, ...DOC_FLOATING_GLASS }}
+        >
           <View
             class={`pointer-events-none absolute inset-x-1 top-1 ${uiHeight(32)} rounded-md corner-squircle bg-accent`}
             style={{ transform: [{ translateY: pillY }] }}
@@ -332,11 +349,14 @@ function BubbleButton(props: {
   });
   return (
     <BaseButton
-      onPress={() => props.session.run(toggleMark(props.mark))}
+      onPress={() => {
+        props.session.run(toggleMark(props.mark));
+        props.session.focus();
+      }}
       accessibilityLabel={props.title}
       selected={on()}
       tooltip={tip(props.title, props.shortcut, "top")}
-      class={`group ${uiHeight(28)} min-w-7 items-center justify-center rounded-md corner-squircle px-1.5 transition-colors duration-100 ease-out-quint active:scale-[0.94] motion-reduce:transition-none motion-reduce:active:scale-100 ${on() ? "bg-brand-soft" : "hover:bg-accent"}`}
+      class={`group ${uiHeight(28)} min-w-7 items-center justify-center rounded-full px-1.5 transition-colors duration-100 ease-out-quint active:scale-[0.94] motion-reduce:transition-none motion-reduce:active:scale-100 ${on() ? "bg-brand-soft" : "hover:bg-accent"}`}
     >
       <Text
         class={`${uiType("sm")} transition-colors duration-100 ${props.class ?? ""} ${on() ? "text-brand-text" : "text-muted-foreground group-hover:text-foreground"}`}
@@ -701,7 +721,7 @@ function Editor(props: {
           codeBlock: tr("Code", "代码"),
         }}
         classes={editorClasses()}
-        styles={{ content: { paddingTop: topBarHeight() + 28, paddingBottom: 156 } }}
+        styles={{ content: { paddingTop: topBarHeight() + 48, paddingBottom: 156 } }}
         bubbleMenuPlacement={slash() ? "bottom" : "top"}
         bubbleMenuOffset={slash() ? 6 : 8}
         bubbleMenu={
@@ -710,7 +730,7 @@ function Editor(props: {
             else={
               <If when={bubbleOpen()}>
                 <PopIn placement="top">
-                  <View class={`flex-row items-center gap-0.5 p-1 ${POPUP}`} style={GLASS_REGULAR}>
+                  <View class={`flex-row items-center gap-0.5 ${SELECTION_BUBBLE_SURFACE}`} style={DOC_FLOATING_GLASS}>
                     <If when={!props.doc.readOnly()}>
                       <BubbleButton session={session} mark="bold" label="B" title={tr("Bold", "加粗")} shortcut="mod+b" class="font-semibold" rev={rev} />
                       <BubbleButton session={session} mark="italic" label="I" title={tr("Italic", "斜体")} shortcut="mod+i" class="italic" rev={rev} />
@@ -723,7 +743,7 @@ function Editor(props: {
                       testID="doc-bubble-quick-ai"
                       onPress={() => ensureDocAssistant(props.doc.path).requestFocus(readLiveSelection())}
                       tooltip={tip(tr("Ask Pip", "问问 Pip"), "mod+j", "top")}
-                      class={`group ${uiHeight(28)} flex-row items-center gap-1 rounded-md corner-squircle px-2 transition-colors duration-100 ease-out-quint hover:bg-brand-soft active:scale-[0.96] motion-reduce:transition-none motion-reduce:active:scale-100`}
+                      class={`group ${uiHeight(28)} flex-row items-center gap-1 rounded-full px-2.5 transition-colors duration-100 ease-out-quint hover:bg-brand-soft active:scale-[0.96] motion-reduce:transition-none motion-reduce:active:scale-100`}
                     >
                       <Icon name="sparkle" size={13} tone="brand-text" />
                       <Text class={`${uiType("sm")} font-medium text-brand-text`}>{tr("Pip", "Pip")}</Text>
@@ -733,7 +753,7 @@ function Editor(props: {
                       testID="doc-bubble-add"
                       onPress={() => openSelectionMenu(props.doc.path)}
                       accessibilityLabel={tr("Ask AI", "问 AI")}
-                      class={`group ${uiHeight(28)} flex-row items-center gap-1 rounded-md corner-squircle px-2 transition-colors duration-100 ease-out-quint hover:bg-accent active:scale-[0.96] motion-reduce:transition-none motion-reduce:active:scale-100`}
+                      class={`group ${uiHeight(28)} flex-row items-center gap-1 rounded-full px-2.5 transition-colors duration-100 ease-out-quint hover:bg-accent active:scale-[0.96] motion-reduce:transition-none motion-reduce:active:scale-100`}
                     >
                       <Icon name="message" size={13} tone="muted-foreground" />
                       <Text class={`${uiType("sm")} font-medium text-muted-foreground transition-colors duration-100 group-hover:text-foreground`}>
@@ -881,12 +901,14 @@ function DocFoot(props: { doc: MarkdownDoc; picked: () => boolean; pickedWords: 
             accessibilityLabel={status() || fullPath()}
             class={`-ml-1.5 min-w-0 max-w-full flex-row items-center gap-1.5 rounded-md corner-squircle px-1.5 py-1 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
           >
-            <If when={props.doc.readOnly()}>
-              <Icon name="eye" size={13} tone="subtle" class="shrink-0" />
-            </If>
-            <Text testID="doc-status" class={`min-w-0 shrink truncate ${uiType("xs")} tabular-nums text-subtle`}>
-              {status()}
-            </Text>
+            <View class="min-w-0 max-w-full flex-row items-center gap-1.5">
+              <If when={props.doc.readOnly()}>
+                <Icon name="eye" size={13} tone="subtle" class="shrink-0" />
+              </If>
+              <Text testID="doc-status" class={`min-w-0 shrink truncate ${uiType("xs")} tabular-nums text-subtle`}>
+                {status()}
+              </Text>
+            </View>
           </BaseButton>
         </View>
         <If when={origin()}>
@@ -916,7 +938,7 @@ function DocFoot(props: { doc: MarkdownDoc; picked: () => boolean; pickedWords: 
  * re-parses or re-mounts the kernel. The page is the writing and nothing
  * else; under it, one line says it is kept and takes it to a session.
  */
-export function DocEditor(props: { path: string }) {
+export function DocEditor(props: { path: string; inSplit?: boolean }) {
   const doc = ensureDoc(props.path);
   const assistant = ensureDocAssistant(props.path);
   const picked = signal(false);
@@ -1019,6 +1041,10 @@ export function DocEditor(props: { path: string }) {
         <DocDraftingSkeleton show={drafting} hasContent={() => doc.words() > 0} />
         <DocRefreshSweep doc={doc} />
         <DocActivityRibbon active={() => assistant.running()} />
+        <TopDragStrip
+          testID={props.inSplit ? "split-window-drag-strip" : currentView().name === "doc" ? "window-drag-strip" : undefined}
+          reserveRightCaption={props.inSplit ? splitSide() === "right" : !isSplitOpen() || splitSide() === "left"}
+        />
         <DocUpdatePill doc={doc} />
         <DocFloatingOrb
           doc={doc}
@@ -1054,23 +1080,22 @@ export function DocDeck() {
   /** The pane the deck shows: the last document through the layer's way out. */
   const shownDoc = keepLast(() => active() || undefined);
   const inFront = () => currentView().name === "doc";
-  // A doc view naming a tab that is gone (closed out from under it) lands on the chat instead.
   effect(() => {
-    const v = currentView();
-    if (v.name === "doc" && !openTabs().some((t) => t.kind === "doc" && t.ref === v.docId)) showChat();
+    if (!inFront()) return;
+    cleanup(keymap.bind("mod+w", () => void closeActiveDoc(), { when: "always" }));
   });
+  const start = untracked(() => !!active());
+  const laid = signal(start);
   const panes = computed(
-    (): DeckPane<string>[] =>
-      openTabs()
-        .filter((t) => t.kind === "doc")
-        .map((t) => ({ id: t.ref, render: () => <DocEditor path={t.ref} /> })),
+    (): DeckPane<string>[] => {
+      const id = active() || (laid() ? shownDoc() : undefined);
+      return id && docAt(id) ? [{ id, render: () => <DocEditor path={id} /> }] : [];
+    },
     {
       equals: (a, b) => a.length === b.length && a.every((pane, i) => pane.id === b[i].id),
     },
   );
 
-  const start = untracked(() => !!active());
-  const laid = signal(start);
   const opacity = createAnimatedValue(start ? 1 : 0);
   let was = start;
   let seq = 0;
@@ -1081,8 +1106,11 @@ export function DocDeck() {
     was = on;
     const mine = ++seq;
     clearTimeout(timer);
-    // The document that was in front is gone (its tab closed): there is nothing to fade but an empty page.
-    const gone = !on && untracked(() => !panes().some((pane) => pane.id === shownDoc()));
+    // The document that was in front was closed: there is nothing to fade but an empty page.
+    const gone = !on && untracked(() => {
+      const id = shownDoc();
+      return !id || !docAt(id);
+    });
     if (gone || untracked(reduceMotion)) {
       void opacity.stop();
       opacity.set(on ? 1 : 0);

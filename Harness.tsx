@@ -57,7 +57,7 @@ import { setListeningTimingForTest } from "./store/music";
 import { setPrefsPersistDebounceForTest } from "./store/prefs";
 import { bootEvents, boot, newSession, openSession, send, setBootProbeEnabled, setDraft, showSettings, type SettingsSection } from "./store/app";
 import { useBackend } from "./store/backend";
-import { closeTab, docWatchProbe, openTabs, selectTab, tabId } from "./store/tabs";
+import { docWatchProbe, openDocTab } from "./store/tabs";
 import { focusPane, startSplitDrag, workspaceBounds } from "./store/split";
 import { beginMeasuredPipReply } from "./views/PipMessageLayers";
 import { resizeBurstActive } from "./lib/resize";
@@ -68,7 +68,6 @@ import { sidebarMetrics } from "./views/Sidebar";
 import { chatSurfaceParking } from "./views/Chat";
 import { personaCapsuleGlassProbe } from "./views/PersonaHeader";
 import { personaDrawerProbe } from "./views/PersonaInfoDrawer";
-import { tabBarGlassProbe } from "./views/TabBar";
 import { clearPipReply, pipMessageMenu } from "./store/pip-interactions";
 import { docSyncProbe } from "./store/doc-assistant";
 import { floatingLayerProbe } from "./ui/Reveal";
@@ -263,7 +262,7 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
       void Storage.setItem("harness.resizeBurst", resizeBurstActive() ? "1" : "");
       void Storage.setItem(
         "harness.topGlass",
-        JSON.stringify({ tabbar: { ...tabBarGlassProbe }, personaCapsule: { ...personaCapsuleGlassProbe } }),
+        JSON.stringify({ personaCapsule: { ...personaCapsuleGlassProbe } }),
       );
       void Storage.setItem("harness.transcriptMaskBuilds", String(transcriptMaskMetrics.builds));
     }, 20);
@@ -289,8 +288,7 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
     const target = step.slice(at + 1);
     setTimeout(() => {
       if (target === "new") void newSession();
-      else if (target.startsWith("tab:")) selectTab(openTabs()[Number(target.slice(4))]);
-      else if (target.startsWith("closetab:")) closeTab(tabId(openTabs()[Number(target.slice(9))]));
+      else if (target.startsWith("doc:")) openDocTab(target.slice(4));
       else if (target === "music:on" || target === "music:off") fakeAudioHarness.setPlaying?.(target === "music:on");
       else if (target.startsWith("draft:")) setDraft(target.slice(6).replace(/\\n/g, "\n"));
       else if (target.startsWith("send:")) {

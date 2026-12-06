@@ -2,7 +2,7 @@ import { batch, cleanup, createAnimatedValue, effect, reduceMotion, Scroll, sign
 import type { JSX } from "nsh";
 import { Button as BaseButton, Input } from "nsh/base";
 import { thinkingText, tr } from "../lib/i18n";
-import { COAT_IDS, COATS, type CoatId } from "../mascot/geometry";
+import type { CoatId } from "../mascot/geometry";
 import type { Model, ThinkingLevel } from "../pi/protocol";
 import {
   activeAgentId,
@@ -23,6 +23,7 @@ import { tip } from "../ui/Tip";
 import { uiHeight, uiType } from "../ui/typography";
 import { dedupeModelLabel } from "./ModelPicker";
 import { PersonaAvatar } from "./PersonaAvatar";
+import { PersonaAvatarChoices } from "./PersonaAvatarChoices";
 import {
   configChoices,
   isPlaceholderCatalog,
@@ -457,28 +458,6 @@ export function PersonaForm(props: {
     props.onSubmit?.(currentValue());
   };
 
-  const coatButton = (id: CoatId) => {
-    const selected = () => coat() === id;
-    const label = () => tr(COATS[id].name.en, COATS[id].name.zh);
-    return (
-      <BaseButton
-        testID={`${tid}-create-coat-${id}`}
-        role="radio"
-        selected={selected()}
-        accessibilityLabel={label()}
-        onPress={() => {
-          coat.set(id);
-          coatTouched.set(true);
-        }}
-        class={`size-10 items-center justify-center rounded-xl corner-squircle border ${PRESS} ${FOCUS_RING} ${
-          selected() ? "border-hairline-hover bg-accent" : "border-transparent hover:bg-accent"
-        }`}
-      >
-        <PersonaAvatar size={29} coat={id} mood={selected() ? "happy" : "idle"} still={!selected()} accessibilityLabel={label()} />
-      </BaseButton>
-    );
-  };
-
   const chevronRotate = chevronProgress.interpolate({ inputRange: [0, 1], outputRange: ["0deg", "180deg"] });
 
   return (
@@ -501,27 +480,21 @@ export function PersonaForm(props: {
           <PersonaAvatar avatar={() => image()} coat={() => coat()} size={52} mood="happy" testID={`${tid}-create-avatar-preview`} />
         </View>
 
-        <View testID={`${tid}-create-coat-picker`} class="mt-3 flex-row flex-wrap justify-center gap-1">
-          {COAT_IDS.map((id) => coatButton(id))}
-        </View>
-        <View class="mt-1.5 flex-row items-center gap-2">
-          <BaseButton
-            testID={`${tid}-create-upload-image`}
-            onPress={() => void pickImage()}
-            class={`${uiHeight(24)} flex-row items-center gap-1 rounded-full px-2 ${PRESS} ${FOCUS_RING} hover:bg-accent active:bg-accent`}
-          >
-            <Icon name="image" size={11} tone="muted-foreground" />
-            <Text class={`${uiType("xs")} text-muted-foreground`}>{image() ? tr("Change Image…", "更换图片…") : tr("Upload Image…", "上传图片…")}</Text>
-          </BaseButton>
-          {image() ? (
-            <BaseButton
-              testID={`${tid}-create-remove-image`}
-              onPress={() => image.set(undefined)}
-              class={`${uiHeight(24)} flex-row items-center justify-center rounded-full px-2 ${PRESS} ${FOCUS_RING} hover:bg-accent active:bg-accent`}
-            >
-              <Text class={`${uiType("xs")} text-subtle`}>{tr("Remove", "移除")}</Text>
-            </BaseButton>
-          ) : null}
+        <View class="mt-3">
+          <PersonaAvatarChoices
+            testID={`${tid}-create-coat-picker`}
+            coatTestID={(id) => `${tid}-create-coat-${id}`}
+            imageTestID={`${tid}-create-upload-image`}
+            tile="md"
+            coat={coat}
+            image={image}
+            onChooseCoat={(id) => {
+              coat.set(id);
+              coatTouched.set(true);
+              image.set(undefined);
+            }}
+            onChooseImage={() => void pickImage()}
+          />
         </View>
 
         <Input

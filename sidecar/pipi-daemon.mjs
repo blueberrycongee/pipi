@@ -46,7 +46,7 @@ import { isEphemeralWorkspacePath, workspaceListPath } from "./workspace-path.mj
 import { daemonHome, sidecarFingerprint } from "./daemon-client.mjs";
 import { cursorOffset, indexEntry, loadIndex, readIndexedAnswer, readSessionFileFull, readSessionFromIndex, saveIndex, titleWords } from "./session-index.mjs";
 import { listSessionsForCwds } from "./list-sessions-core.mjs";
-import { probeAgents } from "./probe-agents-core.mjs";
+import { probeAgents, versionFor } from "./probe-agents-core.mjs";
 import { cachedDiffWorktree, evictWorktreeDiffCache, isGitRepository as probeIsGitRepository, worktreeStatus as probeWorktreeStatus } from "./worktree-core.mjs";
 import { probeEditors } from "./editors.mjs";
 import { discoverBots } from "./discover-bots.mjs";
@@ -1248,6 +1248,25 @@ function rememberEffectiveLaunch(session, resolved) {
   persist({ type: "session_update", id: session.id, info: {}, launch: session.launch });
 }
 
+/** The oldest Pi whose RPC pipi speaks (0.99 answers a prompt with its disposition): an older one takes a message and never settles its turn. */
+const MIN_PI_VERSION = [0, 99, 0];
+
+/** Why `bin` is too old a Pi to launch — in words and as the `pi_too_old` detail the app words itself — or nothing when it is new enough or says no version. */
+async function piTooOld(bin) {
+  const found = /(\d+)\.(\d+)\.(\d+)/.exec((await versionFor(bin)) ?? "");
+  if (!found) return undefined;
+  const [major, minor, patch] = found.slice(1).map(Number);
+  const [needMajor, needMinor, needPatch] = MIN_PI_VERSION;
+  if ((major - needMajor || minor - needMinor || patch - needPatch) >= 0) return undefined;
+  const minimum = `${needMajor}.${needMinor}`;
+  return {
+    message:
+      `Pi ${found[0]} is too old for pipi, which needs Pi ${minimum} or newer. ` +
+      "Newer Pi runs on Node.js 22.19 or newer: update Node.js, then run `npm install -g --ignore-scripts @earendil-works/pi-coding-agent@latest`.",
+    detail: { code: "pi_too_old", version: found[0], minimum },
+  };
+}
+
 function launchArgs(session) {
   const mcpUrl = `http://127.0.0.1:${mcpPort}/mcp`;
   const tools = config.allowAgentTools && supportsTools(session.driver) ? { orchestratorUrl: mcpUrl, orchestratorToken: session.token } : {};
@@ -2217,6 +2236,15 @@ async function startProcess(session) {
       failSession(session, spec.missingError);
       return false;
     }
+    if (session.driver === "pi") {
+      const tooOld = await piTooOld(spec.command);
+      if (session.removed || (session.stopGeneration || 0) !== startGeneration) return false;
+      if (tooOld) {
+        failSession(session, tooOld.message);
+        session.lastErrorDetail = tooOld.detail;
+        return false;
+      }
+    }
     const env = {
       ...childEnv(),
       ...(spec.sidecarHandoff === false ? {} : sidecarHandoffEnv()),
@@ -2254,6 +2282,7 @@ async function startProcess(session) {
     session.errBuf = "";
     session.spawnError = "";
     session.lastError = "";
+    session.lastErrorDetail = undefined;
     session.exitExpected = false;
     session.backgroundWatch = false;
     touch(session);
@@ -6382,8 +6411,9 @@ function respond(conn, id, type, data) {
   send(conn, { id, type, ...data });
 }
 
-function respondError(conn, id, message) {
-  send(conn, { id, type: "error", error: String(message) });
+/** `detail` is what the app needs to say the error in its own words: `{ code, ...facts }`. */
+function respondError(conn, id, message, detail) {
+  send(conn, { id, type: "error", error: String(message), ...(detail ? { detail } : {}) });
 }
 
 /**
@@ -6581,7 +6611,7 @@ async function controlOp(conn, msg) {
           conn.attaching.delete(session.id);
           conn.viewingSessions.delete(session.id);
           conn.viewingPrefs?.delete(session.id);
-          respondError(conn, id, session.lastError || `${session.agentName} could not start`);
+          respondError(conn, id, session.lastError || `${session.agentName} could not start`, session.lastErrorDetail);
           return;
         }
         flushDeliveries(session);
@@ -6596,6 +6626,7 @@ async function controlOp(conn, msg) {
       if (session.status === "failed" || session.status === "interrupted") {
         session.status = "idle";
         session.lastError = "";
+        session.lastErrorDetail = undefined;
         persist({ type: "session_update", id: session.id, info: persistedSessionInfo(session) });
         pushSession(session);
       }

@@ -1,5 +1,5 @@
 import { expect, test } from "nsh/test";
-import { titleBarRightPadding, titleBarTopPadding } from "./layout";
+import { nativeTitleBarHeight, SHEET_INSET, stripLine, TITLE_BAR_HEIGHT, titleBarRightPadding, titleBarTopPadding } from "./layout";
 
 // The hidden title bar's safe-area arithmetic: Windows/Linux caption buttons
 // reserve real width at the window edge, and full-window layers stay below
@@ -20,4 +20,14 @@ test("top padding keeps a layer below the title bar without growing past zero-he
   expect(titleBarTopPadding(32, 24)).toBe(32);
   expect(titleBarTopPadding(44, 12)).toBe(44);
   expect(titleBarTopPadding(28, 24)).toBe(28);
+});
+
+test("Linux asks for a bar twice the strip's line so its centered controls sit on it", () => {
+  expect(nativeTitleBarHeight("linux", SHEET_INSET) / 2).toBe(stripLine(SHEET_INSET));
+  expect(nativeTitleBarHeight("linux", SHEET_INSET)).toBe(58);
+  expect(nativeTitleBarHeight("linux", 0)).toBe(TITLE_BAR_HEIGHT);
+  for (const os of ["macos", "windows"]) {
+    expect(nativeTitleBarHeight(os, SHEET_INSET)).toBe(TITLE_BAR_HEIGHT);
+    expect(nativeTitleBarHeight(os, 0)).toBe(TITLE_BAR_HEIGHT);
+  }
 });

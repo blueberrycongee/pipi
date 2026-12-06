@@ -25,7 +25,6 @@ const WATCHDOG_ENV = {
 
 function startBridge(t, fakeEnv) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-acp-stall-"));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const config = {
     cwd: home,
     agentId: "fake-agy",
@@ -36,7 +35,14 @@ function startBridge(t, fakeEnv) {
   const env = { ...process.env, PI_CODING_AGENT_DIR: path.join(home, "agent"), FAKE_ACP_AGY: "1", FAKE_ACP_LOG: path.join(home, "fake.jsonl"), ...WATCHDOG_ENV, ...fakeEnv };
   delete env.PI_CODING_AGENT_SESSION_DIR;
   const child = spawn(process.execPath, [BRIDGE, JSON.stringify(config)], { cwd: home, env, stdio: ["pipe", "pipe", "ignore"] });
-  t.after(() => child.kill());
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise((resolve) => child.once("exit", resolve));
+      child.kill();
+      await exited;
+    }
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
   const records = [];
   const waits = new Map();
   let watchers = [];

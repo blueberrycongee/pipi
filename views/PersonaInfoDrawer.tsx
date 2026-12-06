@@ -1,10 +1,11 @@
-import { Animated, batch, cleanup, type CompositeAnimation, computed, createAnimatedValue, effect, type JSX, Overlay, type Point, reduceMotion, Scroll, signal, Text, untracked, View, type ViewRef } from "nsh";
+import { Animated, batch, cleanup, type CompositeAnimation, computed, createAnimatedValue, effect, type JSX, Overlay, platform, type Point, reduceMotion, Scroll, signal, Text, untracked, View, type ViewRef } from "nsh";
 import type { ContextMenuEvent } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import { Menu } from "nsh/desktop";
 import { runsSummary, sourceIcon, standing, triggersForPersona } from "../lib/automation";
 import { tf, tr } from "../lib/i18n";
-import { topBarHeight } from "../lib/layout";
+import { TITLE_BAR_HEIGHT, titleBarArea, topBarHeight } from "../lib/layout";
+import { glassDuringResize } from "../lib/resize";
 import type { Trigger } from "../pi/triggers";
 import {
   activePersonaSession,
@@ -33,7 +34,7 @@ import { IconButton } from "../ui/Button";
 import { Switch } from "../ui/Controls";
 import { Icon, type IconName } from "../ui/Icon";
 import { animateLayoutPass, EASING, keepLast, LayerActive, type LayoutPassConfig } from "../ui/motion";
-import { FOCUS_RING, PRESS } from "../ui/styles";
+import { FOCUS_RING, GLASS_REGULAR, PRESS } from "../ui/styles";
 import { uiHeight, uiIconSize, uiMinHeight, uiType } from "../ui/typography";
 import { OwnerAvatar, personaOf, triggerMenu } from "./AutomationModal";
 import { personaCapsuleRef, personaRunSummary } from "./PersonaHeader";
@@ -48,6 +49,21 @@ const DRAWER_REOPEN_PULL = 18;
 /** A release this close to the minimum while flung toward it at this speed (pt/s) folds it too. */
 const DRAWER_FLING_ZONE = 10;
 const DRAWER_FLING_SPEED = 420;
+
+/** Overlay inspector sheet surface: native Liquid Glass on macOS, frosted on Windows, solid on Linux. */
+const OVERLAY_DRAWER_SURFACE =
+  platform.os === "macos"
+    ? "border-l-[0.5px] border-hairline bg-popover/56 shadow-popover dark:bg-popover/54"
+    : platform.os === "windows"
+      ? "border-l-[0.5px] border-hairline bg-popover/78 shadow-popover dark:bg-popover/74"
+      : "border-l border-hairline bg-popover shadow-popover";
+
+const OVERLAY_DRAWER_GLASS = () =>
+  platform.os === "macos"
+    ? glassDuringResize(GLASS_REGULAR)
+    : platform.os === "windows"
+      ? glassDuringResize({ backdropFilter: "blur(24px) saturate(170%)" })
+      : undefined;
 
 /** The drawer is open over the chat (a split, or a narrow pane): Escape closes it first. */
 const overlaid = signal(false);
@@ -577,9 +593,15 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
     setPersonaDrawerOpen(false);
   };
 
+  const drawerTop = () => (titleBarArea().right > 0 ? TITLE_BAR_HEIGHT : topBarHeight());
+
   const content = (): JSX.Element => (
     <LayerActive.Provider value={drawerInteractive}>
-      <View testID={docked() ? "persona-info-drawer-docked" : "persona-info-drawer-overlay"} class="flex-row items-center justify-between px-3 pb-1 pt-2">
+      <View
+        testID={docked() ? "persona-info-drawer-docked" : "persona-info-drawer-overlay"}
+        desktop={{ windowDrag: true }}
+        class="flex-row items-center justify-between px-3 pb-1 pt-2"
+      >
         <IconButton testID="persona-drawer-settings" icon="gear" size="sm" label={tr("Super Agent Settings", "Super Agent 设置")} onPress={openPersonaPanel} />
         <IconButton testID="persona-drawer-close" icon="x" size="sm" label={tr("Close Panel", "关闭面板")} shortcut="mod+shift+i" onPress={() => setPersonaDrawerOpen(false)} />
       </View>
@@ -644,7 +666,7 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
           ref={(node: ViewRef | undefined) => surfaceRef.set(node)}
           style={{
             position: "absolute",
-            top: topBarHeight(),
+            top: drawerTop(),
             bottom: 0,
             right: 0,
             zIndex: 30,
@@ -662,8 +684,12 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
           >
             <View
               testID="persona-info-drawer"
-              class={`h-full w-full flex-col border-l border-hairline bg-popover shadow-popover ${personaDrawerVisible() ? "pointer-events-auto" : "pointer-events-none"}`}
-              style={{ opacity, transform: [{ translateX: slide }] }}
+              class={`h-full w-full flex-col ${OVERLAY_DRAWER_SURFACE} ${personaDrawerVisible() ? "pointer-events-auto" : "pointer-events-none"}`}
+              style={{
+                opacity,
+                transform: [{ translateX: slide }],
+                ...(dragging() ? undefined : OVERLAY_DRAWER_GLASS()),
+              }}
             >
               <If when={laid()}>{content()}</If>
             </View>
@@ -683,7 +709,7 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
             style={{
               ...(laid() ? {} : { display: "none" }),
               width: drawerWidth(),
-              paddingTop: topBarHeight(),
+              paddingTop: drawerTop(),
               opacity,
               transform: [{ translateX: slide }],
             }}

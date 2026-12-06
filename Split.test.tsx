@@ -69,7 +69,7 @@ test("dragging a sidebar session into the right drop zone opens a live split cha
   const app = await launch();
   await app.waitFor("text:What are we building?");
   await app.press(row(REFACTOR));
-  await app.waitFor("label:Refactor the transcript reducer");
+  await app.waitFor(`label:Conversation >> text:${REFACTOR}`);
   await app.waitFor(`label:Conversation >> text:${REFACTOR}`);
 
   // Drag another session horizontally from the sidebar into the right drop zone.
@@ -83,19 +83,18 @@ test("dragging a sidebar session into the right drop zone opens a live split cha
   await app.waitFor("id:split-pane");
   await app.waitFor(`id:split-pane >> text:${NOTES}`);
 
-  // One shared 44pt strip only: the pane and its transcript start at the same
-  // top edge as the primary surface, while the ordinary session's title and
-  // controls live in the strip rather than in a second header inside the pane.
+  // Frameless single-stage layout: zero TabBar chrome, and the split pane's
+  // top edge aligns directly with the primary conversation.
   const primaryTop = app.layout("label:Conversation")!.y;
   const splitTop = app.layout("id:split-pane")!.y;
   const splitListTop = app.layout("label:Split conversation")!.y;
   expect(Math.abs(splitTop - primaryTop)).toBeLessThanOrEqual(1);
   expect(Math.abs(splitListTop - splitTop)).toBeLessThanOrEqual(1);
-  expect(app.count("id:tabbar >> id:split-pane-title")).toBe(1);
-  expect(app.count("id:split-pane >> id:split-pane-title")).toBe(0);
-  expect(app.count("id:tabbar >> id:split-swap")).toBe(1);
-  expect(app.count("id:tabbar >> id:split-promote")).toBe(1);
-  expect(app.count("id:tabbar >> id:split-close")).toBe(1);
+  expect(app.count("id:tabbar")).toBe(0);
+  expect(app.count("id:split-pane-title")).toBe(0);
+  expect(app.count("id:split-swap")).toBe(0);
+  expect(app.count("id:split-promote")).toBe(0);
+  expect(app.count("id:split-close")).toBe(0);
 
   // Primary conversation stays intact alongside the split pane.
   expect(app.count(`label:Conversation >> text:${REFACTOR}`)).toBeGreaterThan(0);
@@ -112,10 +111,11 @@ test("dragging a sidebar session into the right drop zone opens a live split cha
   await app.waitFor("id:split-pane >> text:Here is the plan.");
   expect(app.count("text:Draft in primary only")).toBe(1);
 
-  // Swap left/right, then close split cleanly.
-  await app.press("id:split-swap");
+  // Move split to the left via sidebar context menu, then close split cleanly via ⌘\.
+  await app.rightClick(row(NOTES));
+  await app.chooseMenuItem("Split Left");
   await app.waitFor("label:Left split pane");
-  await app.press("id:split-close");
+  await app.keyboard.press("mod+\\");
   await app.waitUntil(() => app.count("id:split-pane") === 0);
 });
 
@@ -123,7 +123,7 @@ test("dragging a sidebar session to the left drop zone opens a left split, and E
   const app = await launch();
   await app.waitFor("text:What are we building?");
   await app.press(row(REFACTOR));
-  await app.waitFor("label:Refactor the transcript reducer");
+  await app.waitFor(`label:Conversation >> text:${REFACTOR}`);
 
   // Mid-drag Escape cancels without opening a split.
   await app.dragAndHold(row(NOTES), { x: 260, y: 120 });
@@ -141,29 +141,11 @@ test("dragging a sidebar session to the left drop zone opens a left split, and E
   await app.waitFor(`id:split-pane >> text:${NOTES}`);
 });
 
-test("dragging a tab pill down into the workspace opens split view", async () => {
-  const app = await launch();
-  await app.waitFor("text:What are we building?");
-  await app.press(row(REFACTOR));
-  await app.waitFor("label:Refactor the transcript reducer");
-  await app.rightClick(row(NOTES));
-  await app.chooseMenuItem("Open in New Tab");
-  await app.waitFor("id:tab-1");
-  await app.waitFor("label:Release notes for 0.1");
-
-  // Pull tab-0 (Refactor) downward into the right half of the workspace.
-  await app.dragAndHold("id:tab-0", { x: 540, y: 260 });
-  await app.waitFor("id:split-drop-right");
-  await app.drop();
-  await app.waitFor("id:split-pane");
-  await app.waitFor(`id:split-pane >> text:${REFACTOR}`);
-});
-
 test("dragging the resize sash tracks the pointer, double-click reset, and width floor", async () => {
   const app = await launch();
   await app.waitFor("text:What are we building?");
   await app.press(row(REFACTOR));
-  await app.waitFor("label:Refactor the transcript reducer");
+  await app.waitFor(`label:Conversation >> text:${REFACTOR}`);
   await app.rightClick(row(NOTES));
   await app.chooseMenuItem("Split Right");
   await app.waitFor("id:split-pane");
@@ -183,7 +165,8 @@ test("dragging the resize sash tracks the pointer, double-click reset, and width
   await app.drag("id:split-resize-sash-hit", { x: 70 });
   expectDelta(widenedRightSplit - width(), 70);
 
-  await app.press("id:split-swap");
+  await app.rightClick(row(NOTES));
+  await app.chooseMenuItem("Split Left");
   await app.waitFor("label:Left split pane");
   const beforeLeftSplit = width();
   await app.drag("id:split-resize-sash-hit", { x: 80 });
@@ -204,32 +187,11 @@ test("dragging the resize sash tracks the pointer, double-click reset, and width
   expectDelta(width() - narrowest, 100);
 });
 
-test("the top strip's promote control moves a live fresh split session into the primary pane", async () => {
-  const app = await launch();
-  await app.waitFor("text:What are we building?");
-
-  await app.keyboard.press("mod+\\");
-  await app.waitFor("id:split-pane");
-  await app.waitFor("id:split-composer-input");
-  const probe = "fresh split promotion probe";
-  await app.type("id:split-composer-input", probe);
-  await app.press("id:split-send");
-  await app.waitFor(`id:split-pane >> text:${probe}`);
-  await app.waitFor("id:split-pane >> text:Here is the plan.");
-
-  // A brand-new split has no file or daemon id in its original target: the
-  // strip's promote action must use the controller's live session metadata.
-  await app.press("id:tabbar >> id:split-promote");
-  await app.waitUntil(() => app.count("id:split-pane") === 0);
-  await app.waitFor(`label:Conversation >> text:${probe}`);
-  await app.waitFor("label:Conversation >> text:Here is the plan.");
-}, 30000);
-
 test("split chat uses the primary conversation's release, reattach, and jump-to-latest behavior", async () => {
   const app = await launch("stream", { "harness.reply": SPLIT_LONG_REPLY });
   await app.waitFor("text:What are we building?");
   await app.press(row(REFACTOR));
-  await app.waitFor("label:Refactor the transcript reducer");
+  await app.waitFor(`label:Conversation >> text:${REFACTOR}`);
   await app.rightClick(row(LOOK));
   await app.chooseMenuItem("Split Right");
   await app.waitFor("id:split-pane");
@@ -267,7 +229,7 @@ test("a long split reply pauses at the reading horizon instead of yanking to the
   const app = await launch("stream", { "harness.reply": SPLIT_LONG_REPLY });
   await app.waitFor("text:What are we building?");
   await app.press(row(REFACTOR));
-  await app.waitFor("label:Refactor the transcript reducer");
+  await app.waitFor(`label:Conversation >> text:${REFACTOR}`);
   await app.rightClick(row(LOOK));
   await app.chooseMenuItem("Split Right");
   await app.waitFor("id:split-pane");
@@ -286,7 +248,7 @@ test("the split jump pill rides the composer as the composer grows", async () =>
   const app = await launch("stream", { "harness.reply": SPLIT_LONG_REPLY });
   await app.waitFor("text:What are we building?");
   await app.press(row(REFACTOR));
-  await app.waitFor("label:Refactor the transcript reducer");
+  await app.waitFor(`label:Conversation >> text:${REFACTOR}`);
   await app.rightClick(row(LOOK));
   await app.chooseMenuItem("Split Right");
   await app.waitFor("id:split-pane");
@@ -350,11 +312,11 @@ test("context menu and ⌘\\ split documents and chats", async () => {
   await app.waitFor("id:split-pane");
   await app.waitFor("id:split-pane >> text:Split Brief");
 
-  // There is no top-strip split button (it would crowd Windows' caption
-  // controls); the pane's own close button closes the document split, while
-  // ⌘\ opens and closes a fresh split chat.
+  // Zero top-bar split chrome: ⌘\ toggles split closed and back open cleanly.
+  expect(app.count("id:tabbar")).toBe(0);
   expect(app.count("id:tabbar-split-toggle")).toBe(0);
-  await app.press("id:split-close");
+  await app.press("label:Collapse Workspaces");
+  await app.keyboard.press("mod+\\");
   await app.waitUntil(() => app.count("id:split-pane") === 0);
   await app.keyboard.press("mod+\\");
   await app.waitFor("id:split-pane");
@@ -387,15 +349,15 @@ test("side-by-side personal agents share one header line and repeat no title in 
   const splitHeader = app.layout("id:split-pane >> id:persona-header")!;
   expect(Math.abs(primaryHeader.y - splitHeader.y)).toBeLessThanOrEqual(1);
 
-  // A persona already has its centered capsule below the shared strip, so the
-  // strip's controls stay intentionally bare instead of printing its name again.
+  // Zero top TabBar or split-chrome controls above side-by-side personal agents.
+  expect(app.count("id:tabbar")).toBe(0);
   expect(app.count("id:split-pane-title")).toBe(0);
-  expect(app.count("id:tabbar >> id:split-swap")).toBe(1);
-  expect(app.count("id:tabbar >> id:split-promote")).toBe(1);
-  expect(app.count("id:tabbar >> id:split-close")).toBe(1);
+  expect(app.count("id:split-swap")).toBe(0);
+  expect(app.count("id:split-promote")).toBe(0);
+  expect(app.count("id:split-close")).toBe(0);
 }, 60000);
 
-test("a personal-agent tab dragged into split keeps iMessage rendering through side and focus changes", async () => {
+test("a personal agent dragged into split keeps iMessage rendering through side and focus changes", async () => {
   const app = await launch("stream", personaStorage());
   await app.waitFor("text:What are we building?");
   await app.press("id:sidebar-pip");
@@ -405,7 +367,7 @@ test("a personal-agent tab dragged into split keeps iMessage rendering through s
   await app.waitFor("label:Conversation >> text:hello Pip");
   await app.waitFor("label:Conversation >> text:Here is the plan.");
 
-  await app.dragAndHold("id:tab-0", { x: 540, y: 260 });
+  await app.dragAndHold("id:sidebar-pip", { x: 860, y: 160 });
   await app.waitFor("id:split-drop-right");
   await app.drop();
   await app.waitFor("id:split-pane");
@@ -419,7 +381,8 @@ test("a personal-agent tab dragged into split keeps iMessage rendering through s
   expect(app.count("id:composer-message-bar")).toBe(1);
 
   // Moving the pane to the left does not change its rendering mode.
-  await app.press("id:split-swap");
+  await app.rightClick("id:sidebar-pip");
+  await app.chooseMenuItem("Split Left");
   await app.waitFor("label:Left split pane");
   expect(app.count("id:split-pane >> id:pip-sms-bubble")).toBeGreaterThan(0);
   expect(app.count("id:split-pane >> id:persona-header >> text:Pip")).toBe(1);
@@ -462,9 +425,10 @@ test("dragging an unstarted personal agent from the sidebar starts it in split a
   // The ordinary primary surface did not inherit persona presentation.
   expect(app.count("id:composer-message-bar")).toBe(1);
 
-  // Once that same personal agent is open as a primary tab, dragging its sidebar
+  // Once that same personal agent is open in the primary pane, dragging its sidebar
   // row out again moves the existing conversation cleanly back into the split.
-  await app.press("id:split-close");
+  await app.waitUntil(() => app.count("id:split-stop") === 0);
+  await app.keyboard.press("mod+\\");
   await app.waitUntil(() => app.count("id:split-pane") === 0);
   await app.press("id:sidebar-pip");
   await app.waitFor("label:Conversation >> text:Here is the plan.");
@@ -503,7 +467,7 @@ test("a wedged split persona prompt stays one bubble through primary switches an
 
   // Close and reopen the pane: the fresh attach's history already has the user
   // message, and its live replay must confirm rather than twin it.
-  await app.press("id:split-close");
+  await app.keyboard.press("mod+\\");
   await app.waitUntil(() => app.count("id:split-pane") === 0);
   await app.dragAndHold("id:sidebar-pip", { x: 860, y: 160 });
   await app.waitFor("id:split-drop-right");

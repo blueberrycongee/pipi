@@ -151,6 +151,20 @@ interface VirtualStream {
   ended: boolean;
 }
 
+/** What the daemon says an error is beyond its words, so the app can say it in its own: `pi_too_old` is a Pi older than pipi speaks. */
+export type DaemonErrorDetail = { code: "pi_too_old"; version: string; minimum: string };
+
+/** A request the daemon refused, with the `detail` it gave for it. */
+export class DaemonError extends Error {
+  constructor(
+    message: string,
+    readonly detail?: DaemonErrorDetail,
+  ) {
+    super(message);
+    this.name = "DaemonError";
+  }
+}
+
 /**
  * The app's handle on the session daemon: one NDJSON line channel (through
  * loopback WebSocket) multiplexing every session the app has attached. Each
@@ -358,7 +372,7 @@ export class DaemonClient {
           const w = this.pending.get(msg.id)!;
           this.pending.delete(msg.id);
           if (msg.type === "error") {
-            w.reject(new Error(String(msg.error ?? "daemon error")));
+            w.reject(new DaemonError(String(msg.error ?? "daemon error"), msg.detail as DaemonErrorDetail | undefined));
           } else if (isAttach && msg.type === "attached" && msg.session && typeof (msg.session as DaemonSession).id === "string") {
             const session = msg.session as DaemonSession;
             this.sessions.set(session.id, session);

@@ -140,9 +140,9 @@ const entriesOf = (ids: readonly string[]) => {
   return out;
 };
 
-async function openPersonalAgent(personaId: string, newTab: boolean) {
+async function openPersonalAgent(personaId: string) {
   const id = await ensurePersonalAgent(personaId);
-  if (id) openDaemonSessionTab(id, { newTab });
+  if (id) openDaemonSessionTab(id);
 }
 
 /** Whether this entry's own conversation is the one attached now. */
@@ -239,17 +239,16 @@ function usePersona(persona: () => PersonaListEntry) {
     };
     return { target, title: title(), ...(current.agentId ? { agentId: current.agentId } : {}) };
   };
-  const openRow = (newTab: boolean) => {
+  const openRow = () => {
     clearRowDragPress();
-    void openPersonalAgent(id, newTab);
+    void openPersonalAgent(id);
   };
   const menuItems = (): MenuItem[] => {
     const current = persona();
     const target = splitInfo().target;
     const deletable = current.personaId !== "default";
     return [
-      { label: tr("Open", "打开"), onSelect: () => openRow(false) },
-      { label: tr("Open in New Tab", "在新标签页中打开"), onSelect: () => openRow(true) },
+      { label: tr("Open", "打开"), onSelect: () => openRow() },
       { label: tr("Split Right", "向右分屏"), onSelect: () => openSplit(target, "right") },
       { label: tr("Split Left", "向左分屏"), onSelect: () => openSplit(target, "left") },
       { type: "separator" },
@@ -300,17 +299,17 @@ function usePersona(persona: () => PersonaListEntry) {
     splitInfo,
     openRow,
     openMenu,
-    onPress: (e: PressEvent) => {
+    onPress: () => {
       // A press that carried it somewhere was a drop.
       if (boardPressTaken() || editing()) return;
-      openRow(isModPress(e));
+      openRow();
     },
     onPressDown: (e: PressEvent) => {
       boardPressDown(e.pagePosition.x, e.pagePosition.y);
       if (!editing() && !isModPress(e)) armMouseDrag({ list: "personas", id, split: splitInfo() }, e.pagePosition.y, e.pagePosition.x);
     },
     onMouseUp: (e: MouseEvent) => {
-      if (!editing() && e.button === "middle") openRow(true);
+      if (!editing() && e.button === "middle") openRow();
     },
     touches: zoneDragTouches(() => ({ list: "personas", id, split: splitInfo() })),
   };

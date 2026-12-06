@@ -255,7 +255,6 @@ test("the unified persona panel renames and puts a custom avatar on every person
   await app.type("id:persona-name-input", "Nebula");
   await app.submit("id:persona-name-input");
   await app.waitUntil(() => app.count("id:sidebar-persona-nova >> text:Nebula") === 1);
-  expect(app.count("id:tab-0 >> text:Nebula")).toBe(1);
   expect(app.count("id:persona-header >> text:Nebula")).toBe(1);
   expect(app.accessibility("id:sidebar-pip")?.label).toBe("Pip");
   await app.keyboard.press("escape");
@@ -305,21 +304,17 @@ test("the unified persona panel renames and puts a custom avatar on every person
   expect(app.count("id:pip-status-card >> label:Super Agent avatar")).toBe(1);
   await app.keyboard.press("escape");
 
-  // A coat can be chosen in the same panel without disturbing the custom photograph;
-  // the panel stays open so the choice reads immediately in the preview grid.
+  // Presets and the photograph are one avatar choice: the photograph reads as chosen,
+  // and picking a preset makes it the face on every surface again.
   await openIdentity(app);
   await app.waitFor("id:persona-avatar-picker");
-  expect(app.count("id:persona-coat-shiba")).toBe(1);
+  expect(app.accessibility("id:persona-avatar-choose-image")?.selected).toBe(true);
+  expect(app.accessibility("id:persona-coat-shiba")?.selected).toBe(false);
   await app.press("id:persona-coat-shiba");
   expect(app.count("id:persona-avatar-picker")).toBe(1);
-  expect(app.count("label:Super Agent avatar")).toBeGreaterThanOrEqual(2);
-  // While the photograph is the face, no mascot reads as the chosen one.
-  expect(app.accessibility("id:persona-coat-shiba")?.selected).toBe(false);
-
-  // Reset returns every surface to the mascot coat, and the coat picked meanwhile reads as chosen.
-  await app.press("id:persona-avatar-reset");
   await app.waitUntil(() => app.count("label:Super Agent avatar") === 0);
   await app.waitUntil(() => app.accessibility("id:persona-coat-shiba")?.selected === true);
+  expect(app.accessibility("id:persona-avatar-choose-image")?.selected).toBe(false);
   await app.keyboard.press("escape");
 });
 
@@ -346,7 +341,7 @@ test("a daemon-pushed avatar and clearAvatar update an open conversation's messa
   expect(app.count("id:pip-message-avatar >> label:Super Agent avatar")).toBe(0);
 });
 
-test("a custom persona avatar is the running cue in the sidebar and the tab strip", async () => {
+test("a custom persona avatar is the running cue in the sidebar", async () => {
   const now = Date.now();
   const base = {
     cwd: "/Users/pip/code/pipi",
@@ -393,15 +388,10 @@ test("a custom persona avatar is the running cue in the sidebar and the tab stri
     expect(app.count(`id:${group} >> id:sidebar-running-persona-nebula`)).toBe(1);
     expect(app.count(`id:${group} >> id:sidebar-running-persona-nebula >> label:Super Agent avatar`)).toBe(1);
   }
-
-  await app.press("id:sidebar-recents >> text:Refactor the transcript reducer");
-  await app.waitFor("label:Refactor the transcript reducer");
-  expect(app.count("id:tab-0 >> id:tab-running-persona-nebula")).toBe(1);
-  expect(app.count("id:tab-0 >> id:tab-running-persona-nebula >> label:Super Agent avatar")).toBe(1);
 });
 
 
-test("a daemon-pushed persona rename and avatar refresh the sidebar, header and tab live", async () => {
+test("a daemon-pushed persona rename and avatar refresh the sidebar and header live", async () => {
   const now = Date.now();
   const patch = encodeURIComponent(
     JSON.stringify({
@@ -447,7 +437,6 @@ test("a daemon-pushed persona rename and avatar refresh the sidebar, header and 
   await app.waitUntil(() => app.count("id:persona-header >> text:Nova Prime") > 0);
   expect(app.count("id:persona-header >> text:Nova")).toBe(0);
   expect(app.accessibility("id:persona-header-avatar")?.label).toBe("Super Agent avatar");
-  expect(app.count("id:tab-0 >> text:Nova Prime")).toBe(1);
 });
 
 test("engine choices are remembered independently for each personal agent", async () => {

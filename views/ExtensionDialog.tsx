@@ -1,13 +1,14 @@
-import { effect, Scroll, signal, Text, View } from "nsh";
+import { effect, platform, Scroll, signal, Text, View, type ViewStyle } from "nsh";
 import { Button as BaseButton, Input } from "nsh/base";
 import { clip } from "../lib/format";
 import { tr, tf } from "../lib/i18n";
+import { glassDuringResize } from "../lib/resize";
 import { answerDialog, cancelPendingDialog, currentView, isPersonaSession, pendingDialog, pendingDialogCount } from "../store/app";
 import { Button } from "../ui/Button";
 import { TextField } from "../ui/Controls";
 import { Icon, type IconName } from "../ui/Icon";
 import { FloatingLayer, keepLast, Reveal } from "../ui/motion";
-import { FIELD_SURFACE, FOCUS_RING, PRESS } from "../ui/styles";
+import { FIELD_SURFACE, FOCUS_RING, GLASS_REGULAR, PRESS } from "../ui/styles";
 import { uiMinHeight, uiType } from "../ui/typography";
 import { QuestionForm } from "./QuestionForm";
 
@@ -211,6 +212,23 @@ export function hasInlinePrompt() {
   return !!dialog && currentView().name === "chat" && dialog.method !== "editor" && dialog.method !== "form";
 }
 
+/** Native macOS 26 Liquid Glass for the floating prompt tray above Composer, frosted blur on Windows, solid on Linux. */
+const PROMPT_GLASS: ViewStyle | undefined =
+  platform.os === "macos"
+    ? GLASS_REGULAR
+    : platform.os === "windows"
+      ? { backdropFilter: GLASS_REGULAR.backdropFilter }
+      : undefined;
+
+const PROMPT_SURFACE =
+  platform.os === "linux"
+    ? "bg-card"
+    : platform.os === "macos"
+      ? "bg-card/48 dark:bg-card/46"
+      : "bg-card/82 dark:bg-card/76";
+
+const DIALOG_PANEL_TINT = platform.os === "macos" ? "bg-popover/48 dark:bg-popover/46" : "";
+
 /**
  * Floating inline prompt anchored directly above the Composer so permission
  * confirmations, choices and quick inputs never obscure or blur the transcript.
@@ -245,7 +263,8 @@ export function ExtensionPrompt() {
         <View
           role="region"
           accessibilityLabel={tr("Confirmation prompt", "确认提示")}
-          class={`mx-4 -mb-2 gap-2.5 overflow-hidden rounded-t-2xl corner-squircle border-[0.5px] border-b-0 border-hairline bg-card/85 p-3.5 dark:bg-card/75`}
+          class={`mx-4 -mb-2 gap-2.5 overflow-hidden rounded-t-2xl corner-squircle border-[0.5px] border-b-0 border-hairline ${PROMPT_SURFACE} p-3.5`}
+          style={glassDuringResize(PROMPT_GLASS)}
         >
         <If when={of("confirm")}>
           {(dialog) => {
@@ -375,7 +394,7 @@ export function ExtensionDialog() {
     return dialog?.method === method ? (dialog as Extract<typeof dialog, { method: M }>) : undefined;
   };
   return (
-    <FloatingLayer open={modalOpen()} onClose={cancelPendingDialog} closeLabel={tr("Close", "关闭")} panelClass="w-full max-w-110">
+    <FloatingLayer open={modalOpen()} onClose={cancelPendingDialog} closeLabel={tr("Close", "关闭")} panelClass={`w-full max-w-110 ${DIALOG_PANEL_TINT}`}>
       <View class="gap-4 p-5">
         <If when={of("form")}>
           {(dialog) => <QuestionForm request={dialog()} onAnswer={answerDialog} />}

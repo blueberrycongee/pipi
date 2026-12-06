@@ -135,8 +135,7 @@ test("dragging personal agents reorders the listed rows and persists; a tap stil
   await app.waitFor("text:Hey, I'm Researcher.");
   expect(personaRowOrder(app)).toEqual(["Researcher", "Writer", "Pip"]);
 
-  // A platform-modified press keeps its strip meaning: the personal agent opens in a new tab.
-  // Native targets cannot hold a modifier synthetically yet; headless covers this path.
+  // A platform-modified press still switches cleanly in-place without reordering or opening tabs.
   let modDown = false;
   try {
     await app.keyboard.down("mod");
@@ -144,9 +143,8 @@ test("dragging personal agents reorders the listed rows and persists; a tap stil
     await app.press("id:sidebar-personas >> text:Writer");
     await app.keyboard.up("mod");
     modDown = false;
-    await app.waitFor("id:tab-1");
     await app.waitFor("text:Hey, I'm Writer.");
-    expect(app.count("id:tab-2")).toBe(0);
+    expect(app.count("id:tabbar")).toBe(0);
     expect(personaRowOrder(app)).toEqual(["Researcher", "Writer", "Pip"]);
   } catch (error) {
     if (modDown) await app.keyboard.up("mod").catch(() => undefined);

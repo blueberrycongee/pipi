@@ -619,7 +619,7 @@ test("outgoing idle surface never flashes Stop during snapPending when switching
       app.count("label:Conversation >> text:Look around and tell me what this project is") > 0 &&
       app.shows("text:Message Researcher…");
     const showsPip = app.count("label:Conversation >> text:Refactor the transcript reducer") > 0;
-    const headingToPip = app.shows("id:tab-0 >> text:Pip");
+    const headingToPip = app.accessibility("id:sidebar-pip")?.selected === true;
     if (holdingResearcherComposer && !showsPip && headingToPip) {
       holdingFrames++;
       if ((app.shows("label:Stop") || app.shows("label:Conversation >> text:Waiting on 1 session")) && !flashedStopAt) {
@@ -636,41 +636,4 @@ test("outgoing idle surface never flashes Stop during snapPending when switching
   expect(flashedStopAt).toBeUndefined();
   expect(pipLanded).toBe(true);
   await app.waitUntil(() => app.shows("label:Stop"), { timeout: 3000 });
-}, 120000);
-
-test("in-place sidebar session switch keeps active tab pill at opacity 1 without blinking out", async () => {
-  const app = await open("./Harness.tsx", {
-    width: 1180,
-    height: 780,
-    platform: "macos",
-    locale: "en-US",
-    clock: {},
-    storage: {
-      "harness.scenario": "welcome",
-      "harness.distinct": "1",
-      "pipi.prefs.v1": "{}",
-      "harness.then": "1500:/sessions/two.jsonl;2500:/sessions/four.jsonl",
-      "harness.trace": "0:4000",
-      "harness.traceFilter": "^tab-drag:",
-    },
-  });
-
-  await app.waitUntil(() => app.shows("id:tab-0 >> text:Refactor the transcript reducer"), { timeout: 5000 });
-  expect(app.count("id:tab-1")).toBe(0);
-
-  // Also test that opening a genuinely new tab via '+' still animates `born` from 0 -> 1.
-  await app.waitUntil(() => app.shows("id:tab-0 >> text:Release notes for 0.1"), { timeout: 5000 });
-  await app.press("id:tab-new");
-  await app.waitFor("id:tab-1");
-
-  await app.waitUntil(() => Boolean(app.storage()["harness.traceOut"]), { timeout: 10000 });
-  const samples = JSON.parse(app.storage()["harness.traceOut"]) as { t: number; id: string; v: Record<string, number> }[];
-  const replaced = samples.filter((s) => s.id === "tab-drag:chat:/sessions/four.jsonl" && s.v.born !== undefined);
-  expect(replaced.length).toBeGreaterThan(0);
-  expect(Math.min(...replaced.map((s) => s.v.born))).toBeGreaterThanOrEqual(0.99);
-
-  const appended = samples.filter((s) => (s.id === "tab-drag:chat:" || s.id.startsWith("tab-drag:chat:draft:")) && s.v.born !== undefined);
-  expect(appended.length).toBeGreaterThan(0);
-  expect(Math.min(...appended.map((s) => s.v.born))).toBeLessThan(0.5);
-  expect(appended.at(-1)?.v.born).toBeGreaterThanOrEqual(0.99);
 }, 120000);

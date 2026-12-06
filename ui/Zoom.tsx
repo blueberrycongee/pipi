@@ -1,7 +1,7 @@
 import { platform, Scroll, signal, Text, View } from "nsh";
 import type { JSX, ViewStyle } from "nsh";
 import { tr } from "../lib/i18n";
-import { titleBarArea, titleBarRightPadding, titleBarTopPadding } from "../lib/layout";
+import { TITLE_BAR_HEIGHT, titleBarArea, titleBarRightPadding, titleBarTopPadding } from "../lib/layout";
 import { IconButton } from "./Button";
 import { FloatingLayer, keepLast } from "./Reveal";
 import { uiType } from "./typography";
@@ -81,9 +81,12 @@ export function ZoomLayer() {
     const inset = frameInset();
     // macOS reports an inflated height after the app recentres its traffic
     // lights; the stage's long-standing 44pt top inset is the correct one there.
+    // Linux reports the taller bar that drops its controls onto the strip's
+    // line, yet they still end within the app's own bar height.
     const ownTop = platform.os === "macos" && isStage() ? 44 : inset;
+    const barHeight = platform.os === "linux" ? TITLE_BAR_HEIGHT : titleBarArea().height;
     return {
-      paddingTop: platform.os === "macos" ? ownTop : titleBarTopPadding(titleBarArea().height, ownTop),
+      paddingTop: platform.os === "macos" ? ownTop : titleBarTopPadding(barHeight, ownTop),
       paddingRight: inset,
       paddingBottom: inset,
       paddingLeft: inset,
