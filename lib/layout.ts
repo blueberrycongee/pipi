@@ -52,6 +52,8 @@ export function titleBarTopPadding(height: number, base: number): number {
  * that narrow.
  */
 export const SIDEBAR_DRAWER_BELOW = 700;
+/** Width of the collapsed Super Agent sidebar rail in points. */
+export const SIDEBAR_RAIL_WIDTH = 92;
 export const compactLayout = () => windowSize().width < SIDEBAR_DRAWER_BELOW;
 
 export const MOBILE_COMPOSER_PILL_HEIGHT = 44;
@@ -159,6 +161,14 @@ export const topBarHeight = () => {
   return TITLE_BAR_HEIGHT + paneTopInset();
 };
 
+/** Top scroll-veil height above coding and persona transcripts (before pane inset / safe area). */
+export const VEIL_HEIGHT_CODING = 56;
+export const VEIL_HEIGHT_PERSONA = 84;
+
+/** Total height of the top scroll veil in points, including desktop pane inset or mobile safe area. */
+export const topVeilHeight = (persona: boolean) =>
+  (persona ? VEIL_HEIGHT_PERSONA : VEIL_HEIGHT_CODING) + (platform.desktop ? paneTopInset() : safeArea().top);
+
 /**
  * What a bottom-docked element rises by: the home indicator's inset, and the
  * software keyboard while it is up — both zero on a desktop.
@@ -180,6 +190,10 @@ export const DOC_COLUMN = "mx-auto w-full max-w-192 px-6";
  */
 export const CHAT_STAGE_MAX_WIDTH = 960;
 export const CHAT_STAGE = "w-full max-w-240 self-center";
+/** Stage class for a conversation rail: full pane width for Super Agent (SMS), centered 960pt cap for coding sessions. */
+export const chatStage = (sms = false) => (sms ? "w-full" : CHAT_STAGE);
+/** Horizontal padding class for a conversation stage: 16pt (`px-4`) for Super Agent (SMS), 24pt (`px-6`) for coding sessions. */
+export const chatStagePadding = (sms = false) => (sms ? "px-4" : "px-6");
 /** A coding reply's prose (paragraphs, headings, lists, quotes, reasoning): 760pt; code, tables and tool output take the stage. */
 export const CHAT_PROSE_MEASURE = "max-w-190";
 
@@ -190,20 +204,22 @@ export const CHAT_PROSE_MEASURE = "max-w-190";
  * it is offered (a code block, an image) still keeps to the share.
  */
 const caps = (share: string, measure: string) => [`flex-row ${share}`, `shrink ${measure}`] as const;
-export const SMS_USER_BUBBLE_CAPS = caps("max-w-[72%]", "max-w-130");
+export const SMS_USER_BUBBLE_CAPS = caps("max-w-[62.5%]", "max-w-[720px]");
 export const CODING_USER_BUBBLE_CAPS = caps("max-w-[70%]", "max-w-[580px]");
 export const SPLIT_USER_BUBBLE_CAPS = caps("max-w-[82%]", "max-w-[580px]");
-const PIP_TEXT_CAPS = caps("max-w-[74%]", "max-w-[540px]");
-const PIP_WIDE_CAPS = caps("max-w-[84%]", "max-w-180");
-/** Pip's bubble, past its 40pt avatar slot: text to 540pt, code, tables and media to 720pt. */
+const PIP_TEXT_CAPS = caps("max-w-[62.5%]", "max-w-[720px]");
+const PIP_WIDE_CAPS = caps("max-w-[80%]", "max-w-[960px]");
+/** Pip's bubble, past its 40pt avatar slot: text to 62.5%/720pt, code, tables and media to 80%/960pt. */
 export const pipBubbleCaps = (wide: boolean) => (wide ? PIP_WIDE_CAPS : PIP_TEXT_CAPS);
 
 /** The stage's width on a pane `paneWidth` wide with `horizontalPadding` each side. */
-export const chatStageWidth = (paneWidth: number, horizontalPadding: number) =>
-  Math.min(Math.max(200, paneWidth - 2 * horizontalPadding), CHAT_STAGE_MAX_WIDTH);
+export const chatStageWidth = (paneWidth: number, horizontalPadding: number, sms = false) => {
+  const inner = Math.max(200, paneWidth - 2 * horizontalPadding);
+  return sms ? inner : Math.min(inner, CHAT_STAGE_MAX_WIDTH);
+};
 
 /** The widest a sent SMS bubble stands on a stage `stageWidth` wide: `SMS_USER_BUBBLE_CAPS`, as a number. */
-export const smsUserBubbleMaxWidth = (stageWidth: number) => Math.min(stageWidth * 0.72, 520);
+export const smsUserBubbleMaxWidth = (stageWidth: number) => Math.min(stageWidth * 0.625, 720);
 
 /**
  * Gesture coordination between horizontal scroll views (code blocks, tables,

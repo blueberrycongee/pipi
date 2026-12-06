@@ -220,8 +220,8 @@ test("one-line input sending wide Chinese text becomes a two-line bubble without
 }, 120000);
 
 test("three-line draft shrinking back while sending a five-line bubble keeps one net monotonic scroll", async () => {
-  const line1 = "第一行输入内容比较长在输入框里仍然是一行但进到气泡里面会换成两行显示完整呈现输入宽度足够".padEnd(64, "宽");
-  const line2 = "第二行同样是比较长的中文内容在输入框中一行显示在气泡中需要两行显示完整呈现出输入宽度足够".padEnd(64, "宽");
+  const line1 = "第一行输入内容比较长在输入框里仍然是一行但进到气泡里面会换成两行显示完整呈现输入宽度足够".padEnd(68, "宽");
+  const line2 = "第二行同样是比较长的中文内容在输入框中一行显示在气泡中需要两行显示完整呈现出输入宽度足够".padEnd(68, "宽");
   const draft = `${line1}\n${line2}\n第三行收尾`;
   const result = await runContinuity(draft, { draftBefore: draft, measureDelay: 40 });
   expectSharedContinuity(result);
@@ -260,7 +260,7 @@ test("typing after a send holds the burst 2.5s without collapsing the footer slo
   expect(result.traceEnd - result.handoffAt).toBeGreaterThanOrEqual(2500);
 }, 120000);
 
-test("a 1280pt window's 960pt stage throws and lands with the same continuity", async () => {
+test("a 1280pt window's full-width stage throws and lands with the same continuity", async () => {
   const result = await runContinuity("这是一条三十字左右的中文消息用来检查发送动画是否自然顺畅", { measureDelay: 40, width: 1280, height: 720 });
   expectSharedContinuity(result);
   expect(result.telemetry.unitWidth).toBeGreaterThan(result.telemetry.targetWidth);

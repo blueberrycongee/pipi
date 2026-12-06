@@ -2,10 +2,21 @@ import { platform } from "nsh";
 import { expect, test } from "nsh/test";
 import { setWallpaperPref } from "../store/prefs";
 import {
+  CHAT_STAGE,
+  CHAT_STAGE_MAX_WIDTH,
+  chatStage,
+  chatStagePadding,
+  chatStageWidth,
+  CODING_USER_BUBBLE_CAPS,
   MOBILE_TOP_BAR_HEIGHT,
   nativeTitleBarHeight,
   paneTopInset,
+  pipBubbleCaps,
   SHEET_INSET,
+  SIDEBAR_RAIL_WIDTH,
+  SMS_USER_BUBBLE_CAPS,
+  smsUserBubbleMaxWidth,
+  SPLIT_USER_BUBBLE_CAPS,
   stripLine,
   TITLE_BAR_HEIGHT,
   titleBarRightPadding,
@@ -70,4 +81,36 @@ test("default strip line, traffic lights, and wallpaper top bar height keep a co
   } finally {
     setWallpaperPref(null);
   }
+});
+
+test("Super Agent (SMS) uses an edge-pinned full-width stage while Coding keeps its centered 960pt stage", () => {
+  expect(chatStage()).toBe(CHAT_STAGE);
+  expect(chatStage(false)).toBe(CHAT_STAGE);
+  expect(chatStage(true)).toBe("w-full");
+
+  expect(chatStagePadding()).toBe("px-6");
+  expect(chatStagePadding(false)).toBe("px-6");
+  expect(chatStagePadding(true)).toBe("px-4");
+
+  expect(chatStageWidth(1200, 24)).toBe(CHAT_STAGE_MAX_WIDTH);
+  expect(chatStageWidth(1200, 24, false)).toBe(CHAT_STAGE_MAX_WIDTH);
+  expect(chatStageWidth(1200, 16, true)).toBe(1168);
+  expect(chatStageWidth(1200, 24, true)).toBe(1152);
+  expect(chatStageWidth(180, 16, true)).toBe(200);
+});
+
+test("Super Agent bubble caps scale to 62.5%/720pt (text) and 80%/960pt (wide) without changing coding or split caps", () => {
+  expect(SMS_USER_BUBBLE_CAPS).toEqual(["flex-row max-w-[62.5%]", "shrink max-w-[720px]"]);
+  expect(pipBubbleCaps(false)).toEqual(["flex-row max-w-[62.5%]", "shrink max-w-[720px]"]);
+  expect(pipBubbleCaps(true)).toEqual(["flex-row max-w-[80%]", "shrink max-w-[960px]"]);
+  expect(CODING_USER_BUBBLE_CAPS).toEqual(["flex-row max-w-[70%]", "shrink max-w-[580px]"]);
+  expect(SPLIT_USER_BUBBLE_CAPS).toEqual(["flex-row max-w-[82%]", "shrink max-w-[580px]"]);
+
+  expect(smsUserBubbleMaxWidth(800)).toBe(500);
+  expect(smsUserBubbleMaxWidth(1152)).toBe(720);
+  expect(smsUserBubbleMaxWidth(1600)).toBe(720);
+});
+
+test("collapsed sidebar rail width matches the 92pt symmetric rail contract", () => {
+  expect(SIDEBAR_RAIL_WIDTH).toBe(92);
 });

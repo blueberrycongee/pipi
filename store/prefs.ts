@@ -131,6 +131,8 @@ interface Prefs {
   /** Whether the first-run welcome guide has been completed or dismissed. */
   onboardingCompleted: boolean;
   sidebarOpen: boolean;
+  /** Whether the desktop sidebar is collapsed into its narrow icon rail. */
+  sidebarRail: boolean;
   /** The sidebar's width in points, kept between launches. */
   sidebarWidth: number;
   /** The Super Agent drawer's width in points, kept between launches. */
@@ -224,6 +226,7 @@ const DEFAULTS: Prefs = {
   language: "system",
   onboardingCompleted: false,
   sidebarOpen: true,
+  sidebarRail: false,
   sidebarWidth: SIDEBAR_DEFAULT_WIDTH,
   personaDrawerWidth: PERSONA_DRAWER_DEFAULT_WIDTH,
   defaultAgentId: "pi",
@@ -608,6 +611,7 @@ export async function loadPrefs() {
         autoArchiveDays: AUTO_ARCHIVE_DAYS.includes(parsed.autoArchiveDays as AutoArchiveDays)
           ? (parsed.autoArchiveDays as AutoArchiveDays)
           : 0,
+        sidebarRail: typeof parsed.sidebarRail === "boolean" ? parsed.sidebarRail : false,
         sidebarWidth: typeof parsed.sidebarWidth === "number" ? clampSidebarWidth(parsed.sidebarWidth) : SIDEBAR_DEFAULT_WIDTH,
         personaDrawerWidth:
           typeof parsed.personaDrawerWidth === "number" && Number.isFinite(parsed.personaDrawerWidth)
@@ -764,7 +768,12 @@ export const pipCoat = computed<CoatId>(() => (isCoat(prefs().pipCoat) ? prefs()
 export const pipListeningCompanion = computed(() => prefs().pipListeningCompanion);
 export const language = computed(() => prefs().language);
 export const onboardingCompleted = computed(() => prefs().onboardingCompleted);
+export type SidebarMode = "hidden" | "rail" | "full";
 export const sidebarOpen = computed(() => prefs().sidebarOpen);
+export const sidebarRail = computed(() => prefs().sidebarRail);
+export const sidebarMode = computed<SidebarMode>(() =>
+  !prefs().sidebarOpen ? "hidden" : prefs().sidebarRail ? "rail" : "full",
+);
 export const sidebarWidth = computed(() => prefs().sidebarWidth);
 export const personaDrawerWidth = computed(() => prefs().personaDrawerWidth);
 /**
@@ -899,6 +908,52 @@ export function setSidebarOpen(open: boolean) {
   }
   if (prefs().sidebarOpen === open) return;
   change({ sidebarOpen: open });
+}
+
+export function setSidebarRail(rail: boolean) {
+  const next = Boolean(rail);
+  if (prefs().sidebarRail === next) return;
+  change({ sidebarRail: next });
+}
+
+/** Sets the desktop sidebar directly to hidden, 92pt rail, or full tree; hiding preserves the last open mode (`sidebarRail`). */
+export function setSidebarMode(mode: SidebarMode) {
+  if (compactLayout()) {
+    sidebarDrawer.set(mode !== "hidden");
+    return;
+  }
+  const cur = prefs();
+  if (mode === "hidden") {
+    if (!cur.sidebarOpen) return;
+    change({ sidebarOpen: false });
+    return;
+  }
+  const rail = mode === "rail";
+  if (cur.sidebarOpen && cur.sidebarRail === rail) return;
+  change({ sidebarOpen: true, sidebarRail: rail });
+}
+
+/** Hides the desktop sidebar or restores its last open mode (full or rail); in compact layout, toggles the drawer. */
+export function toggleSidebarHidden() {
+  if (compactLayout()) {
+    sidebarDrawer.set(!sidebarDrawer());
+    return;
+  }
+  change({ sidebarOpen: !prefs().sidebarOpen });
+}
+
+/** Toggles the desktop sidebar between full and rail (opening from closed into full); in compact layout, toggles the drawer. */
+export function cycleSidebar() {
+  if (compactLayout()) {
+    sidebarDrawer.set(!sidebarDrawer());
+    return;
+  }
+  const cur = prefs();
+  if (!cur.sidebarOpen) {
+    change({ sidebarOpen: true, sidebarRail: false });
+    return;
+  }
+  change({ sidebarRail: !cur.sidebarRail });
 }
 
 export function setSidebarWidth(width: number) {

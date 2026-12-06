@@ -15,3 +15,6 @@ ios/build/
 
 # Downloaded embedded Node.js runtimes (CI/local build artifacts)
 .node-runtime/
+
+# Compiled native helpers (local dev build artifacts)
+native/bin/

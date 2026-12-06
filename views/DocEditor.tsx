@@ -1,4 +1,4 @@
-import { batch, cleanup, colorScheme, computed, createAnimatedValue, effect, keymap, platform, reduceMotion, signal, Text, token, untracked, View, type Signal } from "nsh";
+import { batch, cleanup, computed, createAnimatedValue, effect, keymap, platform, reduceMotion, signal, Text, untracked, View, type Signal } from "nsh";
 import type { JSX } from "nsh";
 import {
   Button as BaseButton,
@@ -17,7 +17,8 @@ import {
 } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 import { compactPath, tildePath } from "../lib/format";
-import { DOC_COLUMN, topBarHeight } from "../lib/layout";
+import { DOC_COLUMN, paneTopInset, topBarHeight, topVeilHeight, VEIL_HEIGHT_CODING } from "../lib/layout";
+import { edgeFade } from "../lib/scroll-mask";
 import { activeLanguage, getLangMeta, tr, tf, tp } from "../lib/i18n";
 import { currentView, showChat, wallpaper } from "../store/app";
 import { backend } from "../store/backend";
@@ -39,6 +40,7 @@ import {
   DocUpdatePill,
 } from "./DocOrb";
 import { EditorSplitButton } from "./EditorOpen";
+import { TopChrome } from "./TopChrome";
 
 interface SlashItem {
   id: string;
@@ -149,8 +151,6 @@ const editorClasses = computed(() => ({
 const SLASH_MENU_W = 240;
 const slashRowH = () => uiRowHeight(32);
 const SLASH_SEP_H = 9;
-const EDGE_MASK_STEPS = 6;
-const smoothStep = (t: number) => t * t * (3 - 2 * t);
 
 /** Floating Liquid Glass surfaces over document prose (thinned on macOS 26 so native refraction shines through). */
 const SELECTION_BUBBLE_SURFACE =
@@ -167,30 +167,6 @@ function slashRowY(index: number, grouped: boolean): number {
   const rowH = slashRowH();
   if (!grouped) return index * rowH;
   return index * rowH + (index >= 3 ? SLASH_SEP_H : 0) + (index >= 6 ? SLASH_SEP_H : 0);
-}
-
-/** Soft scroll edge fade matched to the current background token. */
-function edgeFade(direction: "to bottom" | "to top", solidPx: number, fadePx: number): string {
-  // Subscribe to scheme changes so theme switches immediately re-tint the scroll veil.
-  colorScheme();
-  let hex = String(token("background")).trim();
-  if (hex.length === 4 && hex.startsWith("#")) {
-    hex = `#${hex[1]}${hex[1]}${hex[2]}${hex[2]}${hex[3]}${hex[3]}`;
-  }
-  const base = hex.slice(0, 7);
-  const stop = (alpha: number, px: number) => {
-    const a = Math.round(Math.max(0, Math.min(1, alpha)) * 255)
-      .toString(16)
-      .padStart(2, "0");
-    return `${base}${a} ${Math.round(px * 10) / 10}px`;
-  };
-  const stops: string[] = [];
-  if (solidPx > 0) stops.push(stop(1, 0), stop(1, solidPx));
-  for (let i = 0; i <= EDGE_MASK_STEPS; i++) {
-    const t = i / EDGE_MASK_STEPS;
-    stops.push(stop(1 - smoothStep(t), solidPx + fadePx * t));
-  }
-  return `linear-gradient(${direction}, ${stops.join(", ")})`;
 }
 
 const CJK_RUN_RE = /[\u3400-\u4DBF\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]+/g;
@@ -719,7 +695,7 @@ function Editor(props: {
           codeBlock: tr("Code", "代码"),
         }}
         classes={editorClasses()}
-        styles={{ content: { paddingTop: topBarHeight() + 28, paddingBottom: 156 } }}
+        styles={{ content: { paddingTop: platform.desktop ? topVeilHeight(false) + 12 : topBarHeight() + 28, paddingBottom: 156 } }}
         bubbleMenuPlacement={slash() ? "bottom" : "top"}
         bubbleMenuOffset={slash() ? 6 : 8}
         bubbleMenu={
@@ -782,13 +758,15 @@ function Editor(props: {
           else if (file) session.insertContent(`[${file.name ?? "file"}](attachment:${file.name ?? "file"})`, "markdown");
         }}
       />
-      {/* Top scroll veil: softens scrolling prose as it passes behind the glass title bar (or clears it over wallpaper). */}
+      {/* Top scroll veil: softens scrolling prose smoothly over 0..56pt (+ paneTopInset) beneath floating top chrome. */}
       <View
-        class="pointer-events-none absolute inset-x-0"
+        class="pointer-events-none absolute inset-x-0 top-0"
         style={
-          wallpaper()
-            ? { top: 0, height: topBarHeight() + 24, backgroundImage: edgeFade("to bottom", topBarHeight(), 24) }
-            : { top: topBarHeight(), height: 18, backgroundImage: edgeFade("to bottom", 0, 18) }
+          platform.desktop
+            ? { height: topVeilHeight(false), backgroundImage: edgeFade("to bottom", paneTopInset(), VEIL_HEIGHT_CODING) }
+            : wallpaper()
+              ? { top: 0, height: topBarHeight() + 24, backgroundImage: edgeFade("to bottom", topBarHeight(), 24) }
+              : { top: topBarHeight(), height: 18, backgroundImage: edgeFade("to bottom", 0, 18) }
         }
       />
       {/* Bottom scroll veil: softens prose gently above the quiet 44pt footer bar. */}
@@ -936,9 +914,10 @@ function DocFoot(props: { doc: MarkdownDoc; picked: () => boolean; pickedWords: 
  * re-parses or re-mounts the kernel. The page is the writing and nothing
  * else; under it, one line says it is kept and takes it to a session.
  */
-export function DocEditor(props: { path: string }) {
+export function DocEditor(props: { path: string; pane?: "primary" | "split" }) {
   const doc = ensureDoc(props.path);
   const assistant = ensureDocAssistant(props.path);
+  const layerActive = LayerActive();
   const picked = signal(false);
   const pickedWords = signal(0);
   const liveSelection = signal<DocSelection | undefined>(undefined);
@@ -1047,6 +1026,9 @@ export function DocEditor(props: { path: string }) {
           pointerBridge={orbPointer}
           onReturnFocus={() => doc.session()?.focus()}
         />
+        <If when={props.pane === "split" || layerActive()}>
+          <TopChrome pane={props.pane ?? "primary"} mode={() => "doc"} docPath={() => props.path} />
+        </If>
       </View>
       <DocFoot doc={doc} picked={picked} pickedWords={pickedWords} />
     </View>

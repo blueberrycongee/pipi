@@ -8,7 +8,6 @@ import { Presence, presenceMotion, _lazyAnimatedAllocationsForProbe } from "./Re
 import { RollingText } from "./RollingText";
 import { _pipCompanionEntranceAllocationsForProbe, PipBubbleView, useEditHistoryReveal } from "../views/PipPresence";
 import type { PipBubbleRow } from "../views/Prose";
-import { _tabPillChannelAllocationsForProbe, createTabPillChannels } from "../views/TabBar";
 import {
   DURATION,
   isRowSeen,
@@ -377,72 +376,6 @@ test("an already-open edit history mounts visible on fresh mount and on a recycl
   expect(recycled.style).toBeDefined();
   recycled.measure(96);
   expect(recycled.height()).toBe(96);
-});
-
-test("unmoved sibling TabPills allocate zero channels at rest and bind transform reactively on their first drag with motionTraceOn() === false", async () => {
-  expect(motionTraceOn()).toBe(false);
-  const before = _tabPillChannelAllocationsForProbe();
-  const drag = signal<{ id: string } | null>(null);
-  const settle = signal<Record<string, number> | null>(null);
-  const flowing = signal(false);
-  const stripActive = () => drag() !== null || settle() !== null || flowing();
-
-  const pillA = createTabPillChannels({ id: () => "A", stripActive, dragging: () => drag()?.id === "A", tracing: false });
-  const pillB = createTabPillChannels({ id: () => "B", stripActive, dragging: () => drag()?.id === "B", tracing: false });
-  const pillC = createTabPillChannels({ id: () => "C", stripActive, dragging: () => drag()?.id === "C", tracing: false });
-
-  // Strip at rest allocates 0 AnimatedValues across all pills.
-  expect(_tabPillChannelAllocationsForProbe()).toBe(before);
-  expect(pillA.row.moved()).toBe(false);
-  expect(pillB.row.moved()).toBe(false);
-  expect(pillA.liveStyle()).toBeUndefined();
-  expect(pillB.liveStyle()).toBeUndefined();
-  expect(pillA.liftPlateOpacity()).toBeUndefined();
-
-  // Observe Pill B's liveStyle reactively, matching `<View style={{ width: wNow(), ...liveStyle() }}>`.
-  let observedB: ReturnType<typeof pillB.liveStyle>;
-  let runsB = 0;
-  effect(() => {
-    observedB = pillB.liveStyle();
-    runsB++;
-  });
-  expect(observedB).toBeUndefined();
-
-  // Start dragging Pill A: Pill B's liveStyle re-runs while Pill B is still unmoved (0 channels on B).
-  drag.set({ id: "A" });
-  pillA.row.lift.set(1);
-  pillA.lifted.set(true);
-  await wait(16);
-  expect(pillA.liftPlateOpacity()).toBe(pillA.row.lift);
-  expect(pillB.row.moved()).toBe(false);
-  expect(observedB).toBeUndefined();
-  const runsBeforeShift = runsB;
-
-  // Pill A crosses Pill B's midpoint -> Pill B springs shift without drag()/settle()/flowing() changing.
-  pillB.row.shift.set(-140);
-  await wait(16);
-  expect(runsB).toBeGreaterThan(runsBeforeShift);
-  const transformB = observedB && "transform" in observedB ? observedB.transform : undefined;
-  expect(transformB).toBeDefined();
-  expect(transformB?.[0]).toEqual({ translateX: pillB.row.shift });
-
-  // Same reactive binding when `flowing()` is already true and a previously unmoved Pill C shifts.
-  drag.set(null);
-  pillA.lifted.set(false);
-  flowing.set(true);
-  let observedC: ReturnType<typeof pillC.liveStyle>;
-  effect(() => {
-    observedC = pillC.liveStyle();
-  });
-  expect(observedC).toBeUndefined();
-  pillC.row.shift.set(120);
-  await wait(16);
-  const transformC = observedC && "transform" in observedC ? observedC.transform : undefined;
-  expect(transformC?.[0]).toEqual({ translateX: pillC.row.shift });
-
-  pillA.stop();
-  pillB.stop();
-  pillC.stop();
 });
 
 test("a recycled PipBubbleView cell allocates 0 companion channels while non-tail and plays companion entrance when flipping to tail", async () => {

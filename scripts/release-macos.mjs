@@ -21,6 +21,7 @@ import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fetchNodeRuntime } from "./fetch-node-runtime.mjs";
 import { installNodeRuntime, verifyArchiveContainsRuntime } from "./install-node-runtime.mjs";
+import { buildMcpStdio } from "./build-mcp-stdio.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const manifest = JSON.parse(readFileSync(join(root, "nsh.json"), "utf8"));
@@ -93,6 +94,20 @@ function signBundledRuntime(id) {
   ]) {
     if (!ent.includes(key)) throw new Error(`Signed Node runtime is missing entitlement ${key}`);
   }
+
+  const mcpStdio = join(app, "Contents/Resources/nsh/runtime/pipi-mcp-stdio");
+  if (!existsSync(mcpStdio)) throw new Error("bundled pipi-mcp-stdio proxy is missing from pipi.app");
+  run("codesign", ["--force", "--sign", id, "--options", "runtime", "--timestamp", ...keychainArgs(), mcpStdio]);
+  run("codesign", ["--verify", "--strict", "--verbose=2", mcpStdio]);
+  const mcpInfo = probe("codesign", ["-dv", "--verbose=2", mcpStdio]);
+  if (!mcpInfo.includes(`TeamIdentifier=${env.PIPI_RELEASE_TEAM_ID}`)) {
+    throw new Error("Signed pipi-mcp-stdio carries the wrong team identifier");
+  }
+  if (!/flags=0x[0-9a-f]+\(runtime\)/i.test(mcpInfo) && !mcpInfo.includes("runtime")) {
+    throw new Error("Signed pipi-mcp-stdio does not have the hardened runtime flag");
+  }
+  const mcpEnt = probe("codesign", ["-d", "--entitlements", "-", mcpStdio]);
+  if (/get-task-allow/.test(mcpEnt)) throw new Error("pipi-mcp-stdio must not carry get-task-allow: Apple notarization rejects it");
 }
 
 function signApp(id) {
@@ -232,6 +247,7 @@ console.log(`Packaging pipi ${version} (nsh package --target macos)`);
 run("nsh", ["package", "--target", "macos", root], { stdio: "inherit" });
 if (!existsSync(app)) throw new Error(`nsh package did not produce ${app}`);
 installNodeRuntime({ target: "darwin-arm64", required: true, log: (line) => console.log(line) });
+buildMcpStdio({ out: join(app, "Contents/Resources/nsh/runtime/pipi-mcp-stdio"), arch: "arm64", log: (line) => console.log(line) });
 run(join(root, "scripts/stamp-macos-sdk.sh"), [app], { stdio: "inherit" });
 
 console.log("Signing with the pinned Developer ID (hardened runtime, timestamp)");

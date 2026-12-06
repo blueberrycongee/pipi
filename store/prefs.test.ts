@@ -7,6 +7,7 @@ import {
   archivedSessions,
   clampPersonaDrawerWidth,
   collapsedWorkspaces,
+  cycleSidebar,
   docRankOverrides,
   docsFolder,
   ensureWorkspaceListed,
@@ -35,9 +36,16 @@ import {
   setPersonaOrder,
   setPrefsPersistDebounceForTest,
   setSessionArchived,
+  setSidebarMode,
+  setSidebarOpen,
+  setSidebarRail,
   setSidebarWidth,
   setWorkspaceCollapsed,
+  sidebarMode,
+  sidebarOpen,
+  sidebarRail,
   storedOpenTabs,
+  toggleSidebarHidden,
 } from "./prefs";
 
 function track<T>(read: () => T) {
@@ -474,4 +482,67 @@ test("chained flushes during an in-flight write serialize strictly in order, fin
     storageObj.setItem = originalSetItem;
     setPrefsPersistDebounceForTest(160);
   }
+});
+
+test("3-state sidebar prefs (hidden / rail / full): hydration, persistence, isolation, and compact drawer fallback", async () => {
+  await Storage.setItem("pipi.prefs.v1", JSON.stringify({}));
+  await loadPrefs();
+  expect(sidebarOpen()).toBe(true);
+  expect(sidebarRail()).toBe(false);
+  expect(sidebarMode()).toBe("full");
+
+  // Malformed stored sidebarRail falls back to false; true hydrates cleanly.
+  await Storage.setItem("pipi.prefs.v1", JSON.stringify({ sidebarRail: "yes" }));
+  await loadPrefs();
+  expect(sidebarRail()).toBe(false);
+
+  await Storage.setItem("pipi.prefs.v1", JSON.stringify({ sidebarOpen: true, sidebarRail: true }));
+  await loadPrefs();
+  expect(sidebarOpen()).toBe(true);
+  expect(sidebarRail()).toBe(true);
+  expect(sidebarMode()).toBe("rail");
+
+  // Reactivity isolation: changing sidebarRail does not notify unrelated pref slices.
+  const railProbe = track(() => sidebarRail());
+  const modeProbe = track(() => sidebarMode());
+  const tabsProbe = track(() => storedOpenTabs());
+  railProbe.reset();
+  modeProbe.reset();
+  tabsProbe.reset();
+
+  setSidebarRail(false);
+  expect(sidebarRail()).toBe(false);
+  expect(sidebarMode()).toBe("full");
+  expect(railProbe.runs).toBe(1);
+  expect(modeProbe.runs).toBe(1);
+  expect(tabsProbe.runs).toBe(0);
+
+  // No-op write skips subscribers.
+  railProbe.reset();
+  setSidebarRail(false);
+  expect(railProbe.runs).toBe(0);
+
+  // Persists sidebarRail cleanly alongside sidebarOpen.
+  setSidebarRail(true);
+  await flushPrefsNow();
+  const persisted = JSON.parse((await Storage.getItem("pipi.prefs.v1")) ?? "{}") as { sidebarOpen?: boolean; sidebarRail?: boolean };
+  expect(persisted.sidebarOpen).toBe(true);
+  expect(persisted.sidebarRail).toBe(true);
+
+  // Hidden state preserves stored sidebarRail for restore.
+  await Storage.setItem("pipi.prefs.v1", JSON.stringify({ sidebarOpen: false, sidebarRail: true }));
+  await loadPrefs();
+  expect(sidebarOpen()).toBe(false);
+  expect(sidebarRail()).toBe(true);
+  expect(sidebarMode()).toBe("hidden");
+
+  // In compact headless unit viewport, cycleSidebar/toggleSidebarHidden/setSidebarMode route to drawer without throwing.
+  cycleSidebar();
+  toggleSidebarHidden();
+  setSidebarMode("full");
+  setSidebarOpen(true);
+
+  // Restore defaults for subsequent tests.
+  await Storage.setItem("pipi.prefs.v1", JSON.stringify({ sidebarOpen: true, sidebarRail: false }));
+  await loadPrefs();
 });

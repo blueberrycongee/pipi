@@ -32,7 +32,7 @@ import {
   toUsage,
   ZERO_USAGE,
 } from "./agent-usage.mjs";
-import { agentAuthEnv, childEnv, ensureDir, externalSessionsDir, killProcessTree, resolveAgentApiKey, resolveBinary, shellForCommand, spawnBinary, pipiNodeExecutable } from "./env-paths.mjs";
+import { agentAuthEnv, childEnv, ensureDir, externalSessionsDir, killProcessTree, resolveAgentApiKey, resolveBinary, resolveMcpStdioCommand, shellForCommand, spawnBinary, pipiNodeExecutable } from "./env-paths.mjs";
 import { materializeMediaCache, mediaCacheDirFor } from "./media-cache.mjs";
 import { titleWords } from "./session-index.mjs";
 
@@ -568,7 +568,7 @@ let flushedState = undefined; // serialized .state.json contents last written
 let messagesDirty = false; // an already-written message changed in place
 let saveChain = Promise.resolve(); // saves never overlap
 let reportedSessionFile;
-let diskLines = []; // the message JSON lines currently on disk, by message index
+let diskLines = []; // transient cache hydrated on demand only for full rewrites carrying memory-trimmed messages
 let appendHandle; // reused O_APPEND handle while the file is only growing
 let appendInFlight; // {file, fromMessages, fromUsage, messages, usage, bytes, writing, cancelled, adopted}
 let rewriteInFlight; // a full fsp.writeFile owns the file until it settles
@@ -771,14 +771,27 @@ function hydrateDiskLinesSync() {
   } catch {}
 }
 
+function hasTrimmedFlushedMessage(flushedCount) {
+  for (let index = 0; index < flushedCount; index++) {
+    if (memoryTrimmedMessages.has(messages[index])) return true;
+  }
+  return false;
+}
+
 /** Message lines for a full rewrite, preserving the exact disk representation of payloads already trimmed from memory. */
 async function messageLinesForRewrite() {
   const flushedCount = Math.min(flushed?.messages ?? 0, messages.length);
-  if (flushedCount && sessionFile && diskLines.length < flushedCount) await hydrateDiskLines();
-  return messages.map((message, index) => {
-    if (index < flushedCount && memoryTrimmedMessages.has(message) && diskLines[index]) return diskLines[index];
-    return JSON.stringify({ type: "message", message });
-  });
+  if (flushedCount && sessionFile && hasTrimmedFlushedMessage(flushedCount) && diskLines.length < flushedCount) {
+    await hydrateDiskLines();
+  }
+  try {
+    return messages.map((message, index) => {
+      if (index < flushedCount && memoryTrimmedMessages.has(message) && diskLines[index]) return diskLines[index];
+      return JSON.stringify({ type: "message", message });
+    });
+  } finally {
+    diskLines = [];
+  }
 }
 
 function cancelSaveSoon() {
@@ -928,7 +941,6 @@ async function saveExternalSessionNow() {
       if (!range.adopted) {
         // Only the lines just written count as flushed — entries pushed while
         // the write was in flight flush on the next save.
-        if (diskLines.length === baseMessages) diskLines.push(...messageLines);
         flushed.bytes = baseBytes + range.bytes;
         flushed.messages = baseMessages + newMsgs.length;
         flushed.usage = baseUsage + newUsage.length;
@@ -980,7 +992,7 @@ async function saveExternalSessionNow() {
       }
       if (stale()) return;
       flushed = { key, messages: msgCount, usage: usageCount, bytes: Buffer.byteLength(body), headerBytes: block.size };
-      diskLines = messageLines;
+      diskLines = [];
       messagesDirty = false;
     }
   }
@@ -1066,7 +1078,6 @@ function flushExternalSessionSync() {
       if (tail.length) {
         const chunk = `${tail.join("\n")}\n`;
         fs.appendFileSync(sessionFile, chunk, { mode: 0o600 });
-        if (diskLines.length === baseMessages) diskLines.push(...messageLines);
         flushed.bytes = baseBytes + Buffer.byteLength(chunk);
         flushed.messages = baseMessages + newMsgs.length;
         flushed.usage = baseUsage + newUsage.length;
@@ -1080,11 +1091,16 @@ function flushExternalSessionSync() {
       // The handle must not be live across a truncating rewrite.
       closeAppendHandleSync();
       const flushedCount = Math.min(flushed?.messages ?? 0, messages.length);
-      if (flushedCount && diskLines.length < flushedCount) hydrateDiskLinesSync();
-      const messageLines = messages.map((message, index) => {
-        if (index < flushedCount && memoryTrimmedMessages.has(message) && diskLines[index]) return diskLines[index];
-        return JSON.stringify({ type: "message", message });
-      });
+      if (flushedCount && hasTrimmedFlushedMessage(flushedCount) && diskLines.length < flushedCount) hydrateDiskLinesSync();
+      let messageLines;
+      try {
+        messageLines = messages.map((message, index) => {
+          if (index < flushedCount && memoryTrimmedMessages.has(message) && diskLines[index]) return diskLines[index];
+          return JSON.stringify({ type: "message", message });
+        });
+      } finally {
+        diskLines = [];
+      }
       const { block, body } = rewriteBody(header, messageLines);
       // Stage and rename: an in-flight append/rewrite holds the old inode, so
       // its late bytes can never land on top of this newer full body.
@@ -1095,7 +1111,7 @@ function flushExternalSessionSync() {
       } catch {}
       fs.renameSync(staging, sessionFile);
       flushed = { key, messages: messages.length, usage: sessionUsageEntries.length, bytes: Buffer.byteLength(body), headerBytes: block.size };
-      diskLines = messageLines;
+      diskLines = [];
       messagesDirty = false;
       if (pending) pending.adopted = true;
       if (cachedRewrite) cachedRewrite.adopted = true;
@@ -1113,7 +1129,6 @@ async function loadExternalSession(targetPath) {
   const lines = raw.split("\n").filter(Boolean);
   const loadedMessages = [];
   const loadedUsage = [];
-  const loadedDiskLines = [];
   let header = undefined;
   for (const line of lines) {
     const parsed = JSON.parse(line);
@@ -1121,7 +1136,6 @@ async function loadExternalSession(targetPath) {
       header = parsed;
     } else if (parsed.type === "message" && parsed.message) {
       loadedMessages.push(parsed.message);
-      loadedDiskLines.push(line);
     } else if (parsed.type === "usage" && parsed.usage) {
       loadedUsage.push(parsed);
     } else if (parsed.type === "session" && parsed.id) {
@@ -1152,7 +1166,7 @@ async function loadExternalSession(targetPath) {
   for (const m of loadedMessages) if (m.role === "assistant") addInto(sessionUsage, fromUsage(m.usage));
   for (const entry of loadedUsage) addInto(sessionUsage, fromUsage(entry.usage));
   sessionUsageEntries = loadedUsage;
-  diskLines = loadedDiskLines;
+  diskLines = [];
   // The volatile header fields live in the state file once the session has
   // been saved incrementally; it wins over the (older) header copy.
   let savedState;
@@ -1193,6 +1207,8 @@ async function loadExternalSession(targetPath) {
   };
   if (messagesDirty && sessionFile) {
     await saveExternalSession().catch(() => undefined);
+  } else if (loadedMessages.length) {
+    scheduleTrimPersistedMessages(loadedMessages.length);
   }
 }
 
@@ -2228,12 +2244,13 @@ async function runClaudeTurn(bin, promptText, images = [], turnEpoch = sessionEp
   if (perm === "bypassPermissions") args.push("--allow-dangerously-skip-permissions");
   if (nativeThreadId) args.push("--resume", nativeThreadId);
   if (hasPipiMcp()) {
+    const stdioCmd = forceStdioMcp() ? resolveMcpStdioCommand({ sidecarDir: __dirname, mcpStdioScript }) : undefined;
     const pipiServer = !forceStdioMcp()
       ? { type: "http", url: orchestratorUrl, headers: { Authorization: `Bearer ${orchestratorToken}` } }
-      : fs.existsSync(mcpStdioScript)
+      : stdioCmd
         ? {
-            command: pipiNodeExecutable(),
-            args: [mcpStdioScript],
+            command: stdioCmd.command,
+            args: stdioCmd.args,
             env: { PIPI_ORCHESTRATOR_URL: orchestratorUrl, PIPI_ORCHESTRATOR_TOKEN: orchestratorToken },
           }
         : undefined;
@@ -2338,17 +2355,20 @@ async function runCodexTurn(bin, promptText, turnEpoch = sessionEpoch) {
         `mcp_servers.pipi.bearer_token_env_var=${JSON.stringify("PIPI_ORCHESTRATOR_TOKEN")}`,
       );
       mcpChildEnv.PIPI_ORCHESTRATOR_TOKEN = orchestratorToken;
-    } else if (fs.existsSync(mcpStdioScript)) {
-      args.push(
-        "-c",
-        `mcp_servers.pipi.command=${JSON.stringify(pipiNodeExecutable())}`,
-        "-c",
-        `mcp_servers.pipi.args=${JSON.stringify([mcpStdioScript])}`,
-        "-c",
-        `mcp_servers.pipi.env.PIPI_ORCHESTRATOR_URL=${JSON.stringify(orchestratorUrl)}`,
-        "-c",
-        `mcp_servers.pipi.env.PIPI_ORCHESTRATOR_TOKEN=${JSON.stringify(orchestratorToken)}`,
-      );
+    } else {
+      const stdioCmd = resolveMcpStdioCommand({ sidecarDir: __dirname, mcpStdioScript });
+      if (stdioCmd) {
+        args.push(
+          "-c",
+          `mcp_servers.pipi.command=${JSON.stringify(stdioCmd.command)}`,
+          "-c",
+          `mcp_servers.pipi.args=${JSON.stringify(stdioCmd.args)}`,
+          "-c",
+          `mcp_servers.pipi.env.PIPI_ORCHESTRATOR_URL=${JSON.stringify(orchestratorUrl)}`,
+          "-c",
+          `mcp_servers.pipi.env.PIPI_ORCHESTRATOR_TOKEN=${JSON.stringify(orchestratorToken)}`,
+        );
+      }
     }
   }
   if (Array.isArray(config.extraArgs)) args.push(...config.extraArgs);
@@ -2676,7 +2696,49 @@ let acpAgentInfo = undefined; // initialize's agentInfo/info {name, title, versi
 let acpAuthMethods = []; // initialize's authMethods — authenticate when required
 let acpPromptImage = undefined; // initialize promptCapabilities.image (false unless explicitly advertised)
 let acpMcpHttp = false;
-const acpRecentTools = new Map(); // toolCallId → {title, kind, rawInput} for permission enrichment
+const acpRecentTools = new Map(); // toolCallId → bounded {title, kind, rawName, isMcp, rawInput} for permission enrichment
+const ACP_RECENT_TOOLS_LIMIT = 256;
+const ACP_RECENT_RAW_INPUT_STR_LIMIT = 1500;
+const ACP_RECENT_RAW_INPUT_MAX_KEYS = 24;
+const ACP_RECENT_PRIORITY_KEYS = ["question", "message", "title", "text", "prompt", "command", "path", "file", "filePath", "IsDaemon"];
+
+function compactAcpRecentRawInput(value, depth = 0) {
+  if (value === undefined || value === null) return value;
+  if (typeof value === "string") {
+    return value.length > ACP_RECENT_RAW_INPUT_STR_LIMIT ? `${value.slice(0, ACP_RECENT_RAW_INPUT_STR_LIMIT)}…` : value;
+  }
+  if (typeof value !== "object") return value;
+  if (depth >= 2) return "[…]";
+  if (Array.isArray(value)) {
+    return value.slice(0, ACP_RECENT_RAW_INPUT_MAX_KEYS).map((item) => compactAcpRecentRawInput(item, depth + 1));
+  }
+  const keys = Object.keys(value);
+  const selected = [];
+  const seen = new Set();
+  for (const key of ACP_RECENT_PRIORITY_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(value, key)) {
+      selected.push(key);
+      seen.add(key);
+    }
+  }
+  for (const key of keys) {
+    if (selected.length >= ACP_RECENT_RAW_INPUT_MAX_KEYS) break;
+    if (!seen.has(key)) selected.push(key);
+  }
+  const out = {};
+  for (const key of selected) out[key] = compactAcpRecentRawInput(value[key], depth + 1);
+  return out;
+}
+
+function rememberAcpRecentTool(id, entry) {
+  acpRecentTools.delete(id);
+  acpRecentTools.set(id, entry);
+  while (acpRecentTools.size > ACP_RECENT_TOOLS_LIMIT) {
+    const oldest = acpRecentTools.keys().next().value;
+    if (oldest === undefined) break;
+    acpRecentTools.delete(oldest);
+  }
+}
 // Last `session/update` the peer sent — the turn's own progress signal. Unlike
 // `acpLastOutAt` (every byte, probes included), only the session's traffic
 // resets the stall clock.
@@ -3606,12 +3668,13 @@ function acpMcpServers() {
       },
     ];
   }
-  return fs.existsSync(mcpStdioScript)
+  const stdioCmd = resolveMcpStdioCommand({ sidecarDir: __dirname, mcpStdioScript });
+  return stdioCmd
     ? [
         {
           name: "pipi",
-          command: pipiNodeExecutable(),
-          args: [mcpStdioScript],
+          command: stdioCmd.command,
+          args: stdioCmd.args,
           env: [
             { name: "PIPI_ORCHESTRATOR_URL", value: orchestratorUrl },
             { name: "PIPI_ORCHESTRATOR_TOKEN", value: orchestratorToken },
@@ -4205,13 +4268,17 @@ function handleAcpUpdate(u, params = undefined) {
     }
   } else if (kind === "tool_call") {
     const id = String(u.toolCallId ?? `t_${Date.now()}`);
-    acpRecentTools.set(id, {
-      title: u.title || u.kind || "tool",
-      kind: u.kind,
-      rawName: u.name,
-      isMcp: u._meta?.is_mcp_tool_call === true,
-      rawInput: u.rawInput,
-    });
+    if (isFinalToolStatus(u.status)) {
+      acpRecentTools.delete(id);
+    } else {
+      rememberAcpRecentTool(id, {
+        title: u.title || u.kind || "tool",
+        kind: u.kind,
+        rawName: u.name,
+        isMcp: u._meta?.is_mcp_tool_call === true,
+        rawInput: compactAcpRecentRawInput(u.rawInput),
+      });
+    }
     if (!replaying) {
       const toolLabel = canonicalPipiToolName(u.name) || canonicalPipiToolName(u.title) || acpInferenceToolName(u) || u.title || u.kind || "tool";
       acpStream?.toolStart(id, toolLabel, acpToolArgs(u), {
@@ -4249,13 +4316,13 @@ function handleAcpUpdate(u, params = undefined) {
   } else if (kind === "tool_call_update") {
     const id = String(u.toolCallId);
     const known = u.toolCallId !== undefined ? acpRecentTools.get(id) : undefined;
-    if (known && (u.title || u.kind !== undefined || u.name !== undefined || u.rawInput !== undefined)) {
-      acpRecentTools.set(id, {
+    if (known && !isFinalToolStatus(u.status) && (u.title || u.kind !== undefined || u.name !== undefined || u.rawInput !== undefined)) {
+      rememberAcpRecentTool(id, {
         title: u.title || known.title,
         kind: u.kind !== undefined ? u.kind : known.kind,
         rawName: u.name !== undefined ? u.name : known.rawName,
         isMcp: u._meta?.is_mcp_tool_call !== undefined ? u._meta.is_mcp_tool_call === true : known.isMcp,
-        rawInput: u.rawInput !== undefined ? u.rawInput : known.rawInput,
+        rawInput: u.rawInput !== undefined ? compactAcpRecentRawInput(u.rawInput) : known.rawInput,
       });
     }
     if (!replaying) {
@@ -4299,6 +4366,9 @@ function handleAcpUpdate(u, params = undefined) {
         acpDeferred.replyOpen = true;
         bumpAcpDeferred();
       }
+    }
+    if (isFinalToolStatus(u.status)) {
+      acpRecentTools.delete(id);
     }
   } else if (kind === "usage_update") {
     acpUsage = { used: Number(u.used ?? 0), size: Number(u.size ?? 0) };

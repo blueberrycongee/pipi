@@ -1,4 +1,4 @@
-import { Animated, Canvas, cleanup, createAnimatedValue, Easing as NativeEasing, effect, reduceMotion, token, View } from "nsh";
+import { Animated, cleanup, createAnimatedValue, Easing as NativeEasing, effect, reduceMotion, token, View } from "nsh";
 import type { AnimatedValue } from "nsh";
 import { appForeground, LayerActive } from "./motion";
 
@@ -10,13 +10,14 @@ export function _setDotMatrixSpinnerProbe(probe: ((phase: AnimatedValue) => void
 
 /**
  * A neutral dot-matrix loader: eight dots on the outer ring of a 3×3 matrix,
- * stepping clockwise in 90ms frames. It is vector-drawn on Canvas (replayed by
- * the platform at screen resolution), so the dots stay sharp on Retina screens.
+ * stepping clockwise in 90ms frames. Each dot is a native GPU-composited View
+ * whose opacity is driven directly on the compositor (zero Canvas redraws).
  * Reduced motion holds one clean static frame.
  */
 export function DotMatrixSpinner(props: { size?: number; class?: string }) {
   const layerActive = LayerActive();
-  const size = props.size ?? 14;
+  const size = () => props.size ?? 14;
+  const scale = () => size() / 14;
   const frames = 8;
   const phase = createAnimatedValue(0);
   spinnerProbe?.(phase);
@@ -33,7 +34,7 @@ export function DotMatrixSpinner(props: { size?: number; class?: string }) {
       duration: frames * 90,
       easing: NativeEasing.steps(frames, "jump-end"),
       iterations: "infinite",
-      frameRate: 15,
+      frameRate: 12,
     });
     void animation.start();
     cleanup(() => animation.stop());
@@ -61,23 +62,22 @@ export function DotMatrixSpinner(props: { size?: number; class?: string }) {
   );
 
   return (
-    <View class={props.class} style={{ width: size, height: size }} accessibilityElementsHidden>
-      <Canvas
-        style={{ width: size, height: size }}
-        draw={(cx, { width }) => {
-          const scale = width / 14;
-          cx.scale(scale, scale);
-          cx.fillStyle = token("muted-foreground");
-          for (let i = 0; i < dots.length; i++) {
-            const [col, row] = dots[i];
-            cx.globalAlpha = opacities[i];
-            cx.beginPath();
-            cx.arc(3 + col * 4, 3 + row * 4, 1.18, 0, Math.PI * 2);
-            cx.fill();
-          }
-          cx.globalAlpha = 1;
-        }}
-      />
+    <View class={props.class} style={{ width: size(), height: size() }} accessibilityElementsHidden>
+      {dots.map(([col, row], i) => (
+        <View
+          testID="dot-matrix-spinner-dot"
+          style={{
+            position: "absolute",
+            left: (3 + col * 4 - 1.18) * scale(),
+            top: (3 + row * 4 - 1.18) * scale(),
+            width: 2.36 * scale(),
+            height: 2.36 * scale(),
+            borderRadius: 1.18 * scale(),
+            backgroundColor: token("muted-foreground"),
+            opacity: opacities[i],
+          }}
+        />
+      ))}
     </View>
   );
 }

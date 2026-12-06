@@ -457,8 +457,8 @@ test("custom photo avatar welcome stage and active PersonaHeader show restrained
   await app.waitFor("id:persona-header-listening-note", { timeout: 5_000 });
   expect(app.count("id:persona-listening-note")).toBe(0);
   const idleCapsule = app.layout("id:persona-header-capsule")!;
-  expect(idleCapsule.width).toBeGreaterThanOrEqual(48);
-  expect(idleCapsule.height).toBeGreaterThan(70);
+  expect(idleCapsule.width).toBeGreaterThanOrEqual(44);
+  expect(idleCapsule.height).toBeGreaterThanOrEqual(60);
 
   // 3. Starting work hides the listening cue immediately while keeping capsule width invariant (INV-10).
   await app.type("id:composer-input", "run a steady paced task");

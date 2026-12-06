@@ -4,7 +4,7 @@ import { acquireListeningHost, systemMusicPlaying } from "../store/music";
 import { pipCoat, pipListeningCompanion } from "../store/prefs";
 import { appForeground, BREATH_MS, EASING, LayerActive } from "../ui/motion";
 import { SurfaceActiveContext } from "../views/PipAdornments";
-import { BOUNDS, GRID, HEADPHONE_PAD, HEADPHONE_RIM, HEADPHONE_SHELL, headphonePaint, headphonePalette, headphones, LINE_PAINT, pip, silhouette, tailPivot, type CoatId, type Mood, type Paint, type Path, type Shape } from "./geometry";
+import { BOUNDS, GRID, HEADPHONE_PAD, HEADPHONE_RIM, HEADPHONE_SHELL, headphonePaint, headphonePalette, headphones, LINE_PAINT, pip, silhouette, tailPivot, type CoatId, type Ellipse, type Mood, type Paint, type Path, type Shape } from "./geometry";
 
 export type { CoatId, Mood } from "./geometry";
 
@@ -141,13 +141,76 @@ const trace = (cx: CanvasRenderingContext2D, d: Extract<Shape, { kind: "path" }>
   }
 };
 
+/** Draws a single static shape (zero `AnimatedValue` reads, so the layer caches on the GPU). */
+const drawShape = (cx: CanvasRenderingContext2D, shape: Shape, body: Path, paint: (p: Paint) => string) => {
+  if (shape.kind === "ellipse") {
+    cx.beginPath();
+    cx.ellipse(shape.cx, shape.cy, shape.rx, shape.ry, 0, 0, Math.PI * 2);
+    cx.fillStyle = paint(shape.fill);
+    cx.fill();
+    return;
+  }
+  if (shape.clip) {
+    // A coat marking: only inside the body.
+    cx.save();
+    trace(cx, body.d);
+    cx.clip();
+  }
+  trace(cx, shape.d);
+  if (shape.fill) {
+    cx.fillStyle = paint(shape.fill);
+    cx.fill();
+  }
+  if (shape.stroke) {
+    cx.strokeStyle = paint(shape.stroke);
+    cx.lineWidth = shape.width ?? 2;
+    cx.lineCap = "round";
+    cx.lineJoin = "round";
+    cx.stroke();
+  }
+  if (shape.clip) cx.restore();
+};
+
+/** Partitions `pip(mood, coat)` shapes into static GPU-composited layers: wagging tail, body, and blinking eye lids. */
+function partitionPipShapes(shapes: readonly Shape[]): { wag: Path[]; body: Shape[]; lids: Ellipse[] } {
+  const wag: Path[] = [];
+  const body: Shape[] = [];
+  const lids: Ellipse[] = [];
+  for (const shape of shapes) {
+    if (shape.kind === "path" && shape.wag) wag.push(shape);
+    else if (shape.kind === "ellipse" && shape.lid) lids.push(shape);
+    else body.push(shape);
+  }
+  return { wag, body, lids };
+}
+
+/** Test-only hook to substitute `pip(mood, coat)` shapes (e.g. a tailless coat). */
+let pipShapesOverride: ((mood: Mood, coat: CoatId) => Shape[]) | null = null;
+export function _setPipShapesForTest(override: ((mood: Mood, coat: CoatId) => Shape[]) | null) {
+  pipShapesOverride = override;
+}
+
+/** Test-only: exposes compiled draw functions to assert zero AnimatedValue reads inside any Canvas draw callback. */
+export function _pipStaticDrawAuditForTest() {
+  return {
+    liveSource: PipLive.toString(),
+    stillSource: PipStill.toString(),
+    drawShapeSource: drawShape.toString(),
+    drawEighthNoteSource: drawEighthNote.toString(),
+  };
+}
+
+const resolvePipShapes = (mood: Mood, coat: CoatId): Shape[] =>
+  pipShapesOverride ? pipShapesOverride(mood, coat) : pip(mood, coat);
+
 /**
  * Pip, drawn from `geometry.ts` on a canvas `size` points wide (its height
  * follows the art: 50/64 of the width).
  *
- * The drawing is recorded once per mood; everything that moves is an animated
- * value the platform reads while it draws, so active moods bob, wag and breathe
- * on the UI thread with none of the app's code running per frame. Idle Pip is
+ * Each layer's drawing is recorded once per mood/coat with zero animated values
+ * inside `draw()`, so CoreGraphics never re-rasterizes vector paths per frame.
+ * Every motion (body bob/nod, tail wag, eye blink, headphone drop/fade, note
+ * drift) runs strictly as GPU `CALayer` transforms and opacity. Idle Pip is
  * intentionally motionless: a foreground but inactive window must not keep the
  * compositor awake. `still` also draws active moods at rest, for marks that
  * should not move (a title bar, a list row). `coat` defaults to the one chosen
@@ -171,21 +234,38 @@ export function Pip(props: { size: number; mood?: Mood; coat?: CoatId; still?: b
   );
 }
 
-/** A Pip that can move: animated values the platform reads while it draws, and the effects that start and rest its loops. */
+/** A Pip that can move: static cached `<Canvas>` layers driven purely by GPU transforms and opacity. */
 function PipLive(props: { size: number; mood?: Mood; coat?: CoatId; still?: boolean; listening?: boolean; class?: string }) {
   // How open the eyes are (1 open, 0 shut) and the tail's angle about its root, in radians.
   const lids = createAnimatedValue(1);
   const tail = createAnimatedValue(0);
+  const tailDeg = tail.mul(180 / Math.PI);
   const body = createMotion();
   const mood = () => props.mood ?? "idle";
+  const coat = () => props.coat ?? pipCoat();
+  const scale = () => props.size / GRID;
+  const height = () => (props.size * BOUNDS.h) / GRID;
   const probe = { lids, tail, body };
   pipMotionObserver?.({ type: "probe", probe });
   let blinkTimer: ReturnType<typeof setTimeout> | undefined;
 
+  const layers = computed(() => partitionPipShapes(resolvePipShapes(mood(), coat())));
+  const hasWag = computed(() => layers().wag.length > 0);
+  const hasLids = computed(() => layers().lids.length > 0);
+  const tailOrigin = computed((): [number, number] => {
+    const [px, py] = tailPivot(coat());
+    const s = scale();
+    return [px * s, (py - BOUNDS.y) * s];
+  });
+  const lidOrigin = computed((): [number, number] => {
+    const cy = layers().lids[0]?.cy ?? 30.5;
+    const s = scale();
+    return [props.size / 2, (cy - BOUNDS.y) * s];
+  });
+
   // A canvas that lands inside a busy batch can lose its whole-picture
-  // paint; the platform then repaints only the animated band (the blink,
-  // the wag) and Pip shows as one cropped strip. Re-sending the drawing
-  // shortly after mount marks the full layer again.
+  // paint; re-sending the static drawings shortly after mount marks the full
+  // layers again (fires twice total, never per frame).
   const repaint = signal(0);
   const repaintTimers = [300, 900].map((ms, i) => setTimeout(() => repaint.set(i + 1), ms));
   cleanup(() => repaintTimers.forEach(clearTimeout));
@@ -233,14 +313,18 @@ function PipLive(props: { size: number; mood?: Mood; coat?: CoatId; still?: bool
     const foreground = appForeground();
     const active = layerActive() && surfaceActive();
     const along = listening();
+    const wag = hasWag();
+    const canBlink = hasLids();
     rest();
     if (props.still || reduceMotion() || !foreground || !active) return;
     const plan = along ? pipListeningMotionPlan(size) : pipMotionPlan(now, size);
     pipMotionObserver?.({ type: "start", mood: now, plan, ...(along ? { listening: true } : {}) });
     blinkGap = along ? 4400 : 2600;
-    if (plan.blink === "once") blinkTimer = setTimeout(blinkOnce, 1200 + Math.random() * 2000);
-    else if (plan.blink === "loop") blinkTimer = setTimeout(blinkLoop, along ? 3000 : 2000);
-    if (plan.wag) {
+    if (canBlink) {
+      if (plan.blink === "once") blinkTimer = setTimeout(blinkOnce, 1200 + Math.random() * 2000);
+      else if (plan.blink === "loop") blinkTimer = setTimeout(blinkLoop, along ? 3000 : 2000);
+    }
+    if (plan.wag && wag) {
       const { angle, duration, iterations } = plan.wag;
       tail.keyframes([0, -angle, 0, angle * 0.6, 0], { duration, easing: "easeInOut", iterations, frameRate: 24 });
     }
@@ -248,11 +332,12 @@ function PipLive(props: { size: number; mood?: Mood; coat?: CoatId; still?: bool
   });
   cleanup(rest);
 
-  // The headphones (drawn on the canvas, faded and lowered by `phones`) and
-  // the note beside the ear (its own small canvas): recorded only while worn,
-  // so a Pip at rest draws exactly what it always did.
+  // The headphones (their own static canvases behind/in front of the body,
+  // faded and lowered on the GPU by `phones`) and the note beside the ear:
+  // mounted only while worn, so a Pip at rest keeps minimal layers.
   const phones = createAnimatedValue(0);
   const phonesDrop = phones.interpolate({ inputRange: [0, 1], outputRange: [-1.8, 0] });
+  const phonesDropPx = computed(() => phonesDrop.mul(scale()));
   const noteGate = createAnimatedValue(0);
   const notePhase = createAnimatedValue(0);
   const phonesMounted = signal(false);
@@ -312,7 +397,7 @@ function PipLive(props: { size: number; mood?: Mood; coat?: CoatId; still?: bool
   };
 
   // The headphones' colors follow the coat and the appearance (`headphonePalette`), never the outline's.
-  const phonesPalette = () => headphonePalette(props.coat ?? pipCoat(), colorScheme() === "dark" ? "dark" : "light");
+  const phonesPalette = () => headphonePalette(coat(), colorScheme() === "dark" ? "dark" : "light");
   // The palette resolves only for the headphones' own parts — drawn only while
   // worn; every other paint is a coat color and passes through untouched.
   const paint = (p: Paint) => {
@@ -321,75 +406,84 @@ function PipLive(props: { size: number; mood?: Mood; coat?: CoatId; still?: bool
     return headphonePaint(p, phonesPalette()) ?? p;
   };
 
-  const draw = (cx: CanvasRenderingContext2D, shape: Shape, silhouette: Path) => {
-    if (shape.kind === "ellipse") {
-      // An eye closes about its own middle: the lids scale its height.
-      cx.beginPath();
-      cx.ellipse(shape.cx, shape.cy, shape.rx, shape.lid ? lids.mul(shape.ry) : shape.ry, 0, 0, Math.PI * 2);
-      cx.fillStyle = paint(shape.fill);
-      cx.fill();
-      return;
-    }
-    if (shape.clip) {
-      // A coat marking: only inside the body.
-      cx.save();
-      trace(cx, silhouette.d);
-      cx.clip();
-    }
-    trace(cx, shape.d);
-    if (shape.fill) {
-      cx.fillStyle = paint(shape.fill);
-      cx.fill();
-    }
-    if (shape.stroke) {
-      cx.strokeStyle = paint(shape.stroke);
-      cx.lineWidth = shape.width ?? 2;
-      cx.lineCap = "round";
-      cx.lineJoin = "round";
-      cx.stroke();
-    }
-    if (shape.clip) cx.restore();
+  const drawLayer = (cx: CanvasRenderingContext2D, width: number, items: readonly Shape[]) => {
+    repaint();
+    const s = width / GRID;
+    cx.scale(s, s);
+    cx.translate(0, -BOUNDS.y);
+    const bodyPath = silhouette(coat());
+    for (const shape of items) drawShape(cx, shape, bodyPath, paint);
   };
 
-  const height = (props.size * BOUNDS.h) / GRID;
   return (
-    <View class={props.class} style={{ width: props.size, height }} accessibilityLabel="pipi" role="image">
-      <Canvas
-        style={{ width: props.size, height, transformOrigin: "bottom", transform: body.transform }}
-        draw={(cx, { width }) => {
-          repaint();
-          const scale = width / GRID;
-          cx.scale(scale, scale);
-          cx.translate(0, -BOUNDS.y);
-          const coat = props.coat ?? pipCoat();
-          const body = silhouette(coat);
-          const pivot = tailPivot(coat);
-          const worn = phonesMounted() ? headphones(coat) : undefined;
-          const wear = (paths: Path[]) => {
-            cx.save();
-            cx.globalAlpha = phones;
-            cx.translate(0, phonesDrop);
-            for (const path of paths) draw(cx, path, body);
-            cx.restore();
-          };
-          for (const shape of pip(mood(), coat)) {
-            // The headband goes behind the body's fill: upright ears stand in front of it.
-            if (worn && shape !== body && shape.kind === "path" && shape.d === body.d) wear(worn.back);
-            if (shape.kind !== "path" || !shape.wag) {
-              draw(cx, shape, body);
-              continue;
-            }
-            // The tail swings about its root, behind the body.
-            cx.save();
-            cx.translate(pivot[0], pivot[1]);
-            cx.rotate(tail);
-            cx.translate(-pivot[0], -pivot[1]);
-            draw(cx, shape, body);
-            cx.restore();
-          }
-          if (worn) wear(worn.front);
-        }}
-      />
+    <View class={props.class} style={{ width: props.size, height: height() }} accessibilityLabel="pipi" role="image">
+      <View style={{ width: props.size, height: height(), transformOrigin: "bottom", transform: body.transform }}>
+        <If when={hasWag()}>
+          <Canvas
+            testID="pip-tail"
+            style={{
+              position: "absolute",
+              left: 0,
+              top: 0,
+              width: props.size,
+              height: height(),
+              transformOrigin: tailOrigin(),
+              transform: [{ rotate: tailDeg }],
+            }}
+            draw={(cx, { width }) => drawLayer(cx, width, layers().wag)}
+          />
+        </If>
+        <If when={phonesMounted()}>
+          <Canvas
+            testID="pip-phones-back"
+            style={{
+              position: "absolute",
+              left: 0,
+              top: 0,
+              width: props.size,
+              height: height(),
+              opacity: phones,
+              transform: [{ translateY: phonesDropPx() }],
+            }}
+            draw={(cx, { width }) => drawLayer(cx, width, headphones(coat()).back)}
+          />
+        </If>
+        <Canvas
+          testID="pip-body"
+          style={{ position: "absolute", left: 0, top: 0, width: props.size, height: height() }}
+          draw={(cx, { width }) => drawLayer(cx, width, layers().body)}
+        />
+        <If when={hasLids()}>
+          <Canvas
+            testID="pip-lids"
+            style={{
+              position: "absolute",
+              left: 0,
+              top: 0,
+              width: props.size,
+              height: height(),
+              transformOrigin: lidOrigin(),
+              transform: [{ scaleY: lids }],
+            }}
+            draw={(cx, { width }) => drawLayer(cx, width, layers().lids)}
+          />
+        </If>
+        <If when={phonesMounted()}>
+          <Canvas
+            testID="pip-phones-front"
+            style={{
+              position: "absolute",
+              left: 0,
+              top: 0,
+              width: props.size,
+              height: height(),
+              opacity: phones,
+              transform: [{ translateY: phonesDropPx() }],
+            }}
+            draw={(cx, { width }) => drawLayer(cx, width, headphones(coat()).front)}
+          />
+        </If>
+      </View>
       <If when={phonesMounted()}>
         <Canvas
           class="pointer-events-none"
@@ -421,50 +515,20 @@ function PipStill(props: { size: number; mood?: Mood; coat?: CoatId; class?: str
 
   // No paint is ever a headphone part here, so no palette is ever resolved.
   const paint = (p: Paint) => (p === LINE_PAINT ? token("pip-line") : p);
+  const height = () => (props.size * BOUNDS.h) / GRID;
 
-  // The live `draw` at rest: lids fully open, tail unrotated, nothing worn.
-  const draw = (cx: CanvasRenderingContext2D, shape: Shape, body: Path) => {
-    if (shape.kind === "ellipse") {
-      cx.beginPath();
-      cx.ellipse(shape.cx, shape.cy, shape.rx, shape.ry, 0, 0, Math.PI * 2);
-      cx.fillStyle = paint(shape.fill);
-      cx.fill();
-      return;
-    }
-    if (shape.clip) {
-      // A coat marking: only inside the body.
-      cx.save();
-      trace(cx, body.d);
-      cx.clip();
-    }
-    trace(cx, shape.d);
-    if (shape.fill) {
-      cx.fillStyle = paint(shape.fill);
-      cx.fill();
-    }
-    if (shape.stroke) {
-      cx.strokeStyle = paint(shape.stroke);
-      cx.lineWidth = shape.width ?? 2;
-      cx.lineCap = "round";
-      cx.lineJoin = "round";
-      cx.stroke();
-    }
-    if (shape.clip) cx.restore();
-  };
-
-  const height = (props.size * BOUNDS.h) / GRID;
   return (
-    <View class={props.class} style={{ width: props.size, height }} accessibilityLabel="pipi" role="image">
+    <View class={props.class} style={{ width: props.size, height: height() }} accessibilityLabel="pipi" role="image">
       <Canvas
-        style={{ width: props.size, height, transformOrigin: "bottom" }}
+        style={{ width: props.size, height: height(), transformOrigin: "bottom" }}
         draw={(cx, { width }) => {
           repaint();
-          const scale = width / GRID;
-          cx.scale(scale, scale);
+          const s = width / GRID;
+          cx.scale(s, s);
           cx.translate(0, -BOUNDS.y);
           const coat = props.coat ?? pipCoat();
           const body = silhouette(coat);
-          for (const shape of pip(props.mood ?? "idle", coat)) draw(cx, shape, body);
+          for (const shape of resolvePipShapes(props.mood ?? "idle", coat)) drawShape(cx, shape, body, paint);
         }}
       />
     </View>

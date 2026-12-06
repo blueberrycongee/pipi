@@ -5,7 +5,9 @@ import { cleanup, mount } from "nsh";
 import type { GestureResponderEvent, MouseEvent, ScrollRef, ViewRef } from "nsh";
 import {
   _createDropRowTouchHandlers,
+  _registerTestDropRow,
   _sidebarDragDebug,
+  _sidebarDragRowStates,
   armMouseDrag,
   cancelSidebarDrag,
   configureSidebarDrag,
@@ -13,6 +15,7 @@ import {
   endMouseDrag,
   finishDrag,
   notifySidebarPointerMove,
+  notifySidebarPointerUp,
   registerDropList,
   registerSidebarDragScroll,
   rowDrag,
@@ -144,9 +147,11 @@ test("dragging personal agents reorders the listed rows and persists; a tap stil
     await app.press("id:sidebar-personas >> text:Writer");
     await app.keyboard.up("mod");
     modDown = false;
-    await app.waitFor("id:tab-1");
     await app.waitFor("text:Hey, I'm Writer.");
-    expect(app.count("id:tab-2")).toBe(0);
+    await app.waitUntil(() => {
+      const openTabs = (JSON.parse(app.storage()["pipi.prefs.v1"] ?? "{}") as { openTabs?: unknown[] }).openTabs ?? [];
+      return openTabs.length === 2;
+    });
     expect(personaRowOrder(app)).toEqual(["Researcher", "Writer", "Pip"]);
   } catch (error) {
     if (modDown) await app.keyboard.up("mod").catch(() => undefined);
@@ -967,6 +972,415 @@ test("sidebar-drag P1 hygiene: empty homeJobs clears settleState, DropRow unmoun
     cancelSidebarDrag();
     unmountA?.();
     unmountB?.();
+    registerDropList(list, null);
+    registerSidebarDragScroll(null);
+  }
+});
+
+const waitForSettleIdle = async (timeoutMs = 2000) => {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const dbg = _sidebarDragDebug();
+    if (!rowDrag() && dbg.settle === null && dbg.settlingLift === null) return;
+    await new Promise<void>((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`sidebar drag did not settle within ${timeoutMs}ms: ${JSON.stringify(_sidebarDragDebug())}`);
+};
+
+const expectAllRowsAtRest = (list: string) => {
+  const states = _sidebarDragRowStates(list);
+  expect(states.length).toBeGreaterThan(0);
+  for (const row of states) {
+    expect(row.lifted).toBe(false);
+    expect(row.live).toBe(false);
+    expect(row.panActive).toBe(false);
+    expect(row.dragY).toBe(0);
+    expect(row.shiftTarget).toBe(0);
+    expect(row.shiftOffset).toBe(0);
+    expect(row.liftTarget).toBe(0);
+  }
+};
+
+test("mid-drag rowShape cancel and cross-list preemption never leave lifted, shifted, or displaced rows", async () => {
+  const listA = "unit-recents-cancel";
+  const listB = "unit-docs-preempt";
+  let orderA = ["A", "B", "C", "D"];
+  let orderB = ["X", "Y"];
+  const framesA = [
+    { id: "A", top: 200, height: 28 },
+    { id: "B", top: 228, height: 28 },
+    { id: "C", top: 256, height: 28 },
+    { id: "D", top: 284, height: 28 },
+  ];
+  const framesB = [
+    { id: "X", top: 340, height: 28 },
+    { id: "Y", top: 368, height: 28 },
+  ];
+  registerSidebarDragScroll(fakeMeasureRef(120, 600) as unknown as ScrollRef);
+  registerDropList(listA, fakeMeasureRef(200, 112));
+  registerDropList(listB, fakeMeasureRef(340, 56));
+  configureSidebarDrag({
+    orderedIds: (list) => (list === listA ? [...orderA] : [...orderB]),
+    writeOrder: (list, _moved, ordered) => {
+      if (list === listA) orderA = ordered;
+      else orderB = ordered;
+    },
+    framesForList: (list) => (list === listA ? framesA : framesB),
+  });
+
+  const unmount = mount(() => (
+    <>
+      {orderA.map((id) => (
+        <DropRow list={listA} id={id} />
+      ))}
+      {orderB.map((id) => (
+        <DropRow list={listB} id={id} />
+      ))}
+    </>
+  ));
+
+  try {
+    // 1) Drag B down 2 slots onto D (`dragY > 40`, siblings C & D shifted -28), then cancel mid-drag
+    //    as `SidebarTree`'s `rowShape()` effect does (`finishDrag(false)`).
+    armMouseDrag({ list: listA, id: "B" }, 348, 40);
+    sidebarDragMove(fakeMouseEvent(40, 360));
+    await flushAsync();
+    sidebarDragMove(fakeMouseEvent(40, 425));
+    expect(rowDrag()?.id).toBe("B");
+    expect(_sidebarDragDebug().target).toEqual({ list: listA, before: null });
+    const midB = _sidebarDragRowStates(listA).find((r) => r.id === "B")!;
+    expect(midB.lifted).toBe(true);
+    expect(midB.dragY).toBeGreaterThan(40);
+
+    // Background `rowShape()` change cancels the drag.
+    finishDrag(false);
+    expect(rowDrag()).toBeNull();
+    await waitForSettleIdle();
+    expectAllRowsAtRest(listA);
+
+    // 2) Cross-list preemption: commit a drag in listA, then immediately start a drag in listB
+    //    while listA's `finishLift` is still settling (advancing global `settleGeneration`).
+    armMouseDrag({ list: listA, id: "B" }, 348, 40);
+    sidebarDragMove(fakeMouseEvent(40, 360));
+    await flushAsync();
+    sidebarDragMove(fakeMouseEvent(40, 425));
+    finishDrag(true);
+    expect(orderA).toEqual(["A", "C", "D", "B"]);
+    // Immediately start a drag in listB BEFORE listA's drop spring finishes!
+    armMouseDrag({ list: listB, id: "X" }, 460, 40);
+    sidebarDragMove(fakeMouseEvent(40, 490));
+    await flushAsync();
+    expect(rowDrag()).toEqual({ list: listB, id: "X" });
+
+    // listA must be completely normalized right away (never stranded lifted with zIndex 30 / shadow).
+    expectAllRowsAtRest(listA);
+
+    finishDrag(false);
+    await waitForSettleIdle();
+    expectAllRowsAtRest(listB);
+  } finally {
+    cancelSidebarDrag();
+    unmount();
+    registerDropList(listA, null);
+    registerDropList(listB, null);
+    registerSidebarDragScroll(null);
+  }
+});
+
+test("stuck touchHeld, pan takeover mid-drag, and window-level pointer moves never freeze or strand a drag", async () => {
+  const list = "unit-pan-release";
+  let order = ["A", "B", "C", "D"];
+  const frames = [
+    { id: "A", top: 200, height: 28 },
+    { id: "B", top: 228, height: 28 },
+    { id: "C", top: 256, height: 28 },
+    { id: "D", top: 284, height: 28 },
+  ];
+  registerSidebarDragScroll(fakeMeasureRef(120, 600) as unknown as ScrollRef);
+  registerDropList(list, fakeMeasureRef(200, 112));
+  configureSidebarDrag({
+    orderedIds: () => [...order],
+    writeOrder: (_l, _moved, ordered) => {
+      order = ordered;
+    },
+    framesForList: () => frames,
+  });
+
+  const unmount = mount(() => (
+    <>
+      {order.map((id) => (
+        <DropRow list={list} id={id} />
+      ))}
+    </>
+  ));
+
+  try {
+    // 1) Start a drag with macOS `onTouchStart` (`touchHeld === true`), then flip into `dragVia === "pan"`
+    //    via `onTouchMove` with `isPanActive() === true`, then keep moving via window-level `notifySidebarPointerMove`
+    //    (e.g. pointer drifted horizontally outside `SidebarTree`). Must keep tracking and commit on `notifySidebarPointerUp()`.
+    const owner = {};
+    const touch = _createDropRowTouchHandlers({
+      list: () => list,
+      id: () => "B",
+      owner,
+      isPanActive: () => true,
+    });
+    armMouseDrag({ list, id: "B" }, 348, 40);
+    touch.onTouchStart(fakeTouchEvent(40, 348));
+    sidebarDragMove(fakeMouseEvent(40, 360));
+    await flushAsync();
+    expect(rowDrag()?.id).toBe("B");
+    expect(_sidebarDragDebug().touchHeld).toBe(true);
+
+    // Pan activates mid-drag -> `dragVia` switches to `"pan"`.
+    touch.onTouchMove(fakeTouchEvent(55, 362));
+    expect(_sidebarDragDebug().dragVia).toBe("pan");
+
+    // Subsequent window-level pointer moves (`notifySidebarPointerMove`) must STILL update `dragY` and `target`
+    // instead of freezing in place!
+    notifySidebarPointerMove(10, 425, true);
+    expect(_sidebarDragDebug().target).toEqual({ list, before: null });
+    const midB = _sidebarDragRowStates(list).find((r) => r.id === "B")!;
+    expect(midB.dragY).toBeGreaterThan(50);
+
+    // Window-level mouse up (`notifySidebarPointerUp`) commits even though `touchHeld` was true and `dragVia === "pan"`
+    // (and neither `onPanEnd` nor `onTouchEnd` ever fired!).
+    notifySidebarPointerUp();
+    expect(rowDrag()).toBeNull();
+    expect(_sidebarDragDebug().touchHeld).toBe(false);
+    expect(order).toEqual(["A", "C", "D", "B"]);
+    await waitForSettleIdle();
+    expectAllRowsAtRest(list);
+
+    // 2) Same pan takeover, released off-window so only an unpressed `notifySidebarPointerMove(..., false)` is heard.
+    order = ["A", "B", "C", "D"];
+    armMouseDrag({ list, id: "B" }, 348, 40);
+    touch.onTouchStart(fakeTouchEvent(40, 348));
+    sidebarDragMove(fakeMouseEvent(40, 360));
+    await flushAsync();
+    touch.onTouchMove(fakeTouchEvent(55, 362));
+    expect(_sidebarDragDebug().dragVia).toBe("pan");
+    sidebarDragMove(fakeMouseEvent(40, 325));
+    expect(_sidebarDragDebug().target).toEqual({ list, before: "A" });
+
+    notifySidebarPointerMove(40, 325, false);
+    expect(rowDrag()).toBeNull();
+    expect(_sidebarDragDebug().touchHeld).toBe(false);
+    expect(order).toEqual(["B", "A", "C", "D"]);
+    await waitForSettleIdle();
+    expectAllRowsAtRest(list);
+  } finally {
+    cancelSidebarDrag();
+    unmount();
+    registerDropList(list, null);
+    registerSidebarDragScroll(null);
+  }
+});
+
+test("beginDrag cancelled during async measure clears dragStarting, lands lifted row, and ignores stale measure", async () => {
+  const list = "unit-async-cancel";
+  let order = ["A", "B", "C"];
+  const frames = [
+    { id: "A", top: 200, height: 28 },
+    { id: "B", top: 228, height: 28 },
+    { id: "C", top: 256, height: 28 },
+  ];
+  let resolveFirstMeasure!: () => void;
+  let measureCalls = 0;
+  const scrollRef = {
+    measure: () => {
+      measureCalls++;
+      if (measureCalls === 1) {
+        return new Promise((resolve) => {
+          resolveFirstMeasure = () =>
+            resolve({
+              pagePosition: { x: 0, y: 120 },
+              bounds: { origin: { x: 0, y: 0 }, size: { width: 220, height: 600 } },
+            });
+        });
+      }
+      return Promise.resolve({
+        pagePosition: { x: 0, y: 120 },
+        bounds: { origin: { x: 0, y: 0 }, size: { width: 220, height: 600 } },
+      });
+    },
+  } as unknown as ScrollRef;
+  registerSidebarDragScroll(scrollRef);
+  registerDropList(list, fakeMeasureRef(200, 84));
+  configureSidebarDrag({
+    orderedIds: () => [...order],
+    writeOrder: (_l, _moved, ordered) => {
+      order = ordered;
+    },
+    framesForList: () => frames,
+  });
+
+  const unmount = mount(() => (
+    <>
+      {order.map((id) => (
+        <DropRow list={list} id={id} />
+      ))}
+    </>
+  ));
+
+  try {
+    // Trigger drag 1; its `measure()` is paused while `rowDrag()` is already set (`lifted === true`).
+    armMouseDrag({ list, id: "B" }, 348, 40);
+    sidebarDragMove(fakeMouseEvent(40, 360));
+    expect(rowDrag()?.id).toBe("B");
+    expect(_sidebarDragDebug().dragStarting).toBe(true);
+
+    // Cancel drag 1 BEFORE its `measure()` resolves.
+    finishDrag(false);
+    expect(rowDrag()).toBeNull();
+    expect(_sidebarDragDebug().dragStarting).toBe(false);
+
+    // Immediately start drag 2 on the SAME row B (must NOT be blocked by drag 1's pending measure!).
+    armMouseDrag({ list, id: "B" }, 348, 40);
+    sidebarDragMove(fakeMouseEvent(40, 325));
+    await flushAsync();
+    expect(rowDrag()?.id).toBe("B");
+    expect(_sidebarDragDebug().target).toEqual({ list, before: "A" });
+
+    // Now resolve drag 1's stale measure — must NOT clobber drag 2's geometry or target.
+    resolveFirstMeasure();
+    await flushAsync();
+    expect(rowDrag()?.id).toBe("B");
+    expect(_sidebarDragDebug().target).toEqual({ list, before: "A" });
+
+    finishDrag(false);
+    await waitForSettleIdle();
+    expectAllRowsAtRest(list);
+  } finally {
+    cancelSidebarDrag();
+    unmount();
+    registerDropList(list, null);
+    registerSidebarDragScroll(null);
+  }
+});
+
+test("logicalFrames vs native measured drift calibrates monotonically without creating a mid-list invisible wall", async () => {
+  const list = "unit-calibrate";
+  let order = ["R0", "R1", "R2", "R3", "R4", "R5"];
+  // Synthetic logical frames (28pt rows starting at 200).
+  const logicalFrames = [
+    { id: "R0", top: 200, height: 28 },
+    { id: "R1", top: 228, height: 28 },
+    { id: "R2", top: 256, height: 28 },
+    { id: "R3", top: 284, height: 28 },
+    { id: "R4", top: 312, height: 28 },
+    { id: "R5", top: 340, height: 28 },
+  ];
+  registerSidebarDragScroll(fakeMeasureRef(120, 600) as unknown as ScrollRef);
+  registerDropList(list, fakeMeasureRef(200, 192));
+  configureSidebarDrag({
+    orderedIds: () => [...order],
+    writeOrder: (_l, _moved, ordered) => {
+      order = ordered;
+    },
+    framesForList: () => logicalFrames,
+  });
+
+  // Only R1..R3 are mounted in the moving window; R0 (above) and R4..R5 (below) are unmounted.
+  // Real native measurements drifted +92..+100pt downward with 32pt row height (pageY = contentTop + 120).
+  const unmount = mount(() => (
+    <>
+      <DropRow list={list} id="R1" />
+      <DropRow list={list} id="R2" />
+      <DropRow list={list} id="R3" />
+    </>
+  ));
+  _registerTestDropRow(list, "R1", fakeMeasureRef(120 + 320, 32));
+  _registerTestDropRow(list, "R2", fakeMeasureRef(120 + 352, 32));
+  _registerTestDropRow(list, "R3", fakeMeasureRef(120 + 384, 32));
+
+  try {
+    armMouseDrag({ list, id: "R1" }, 120 + 336, 40);
+    sidebarDragMove(fakeMouseEvent(40, 120 + 348));
+    await flushAsync();
+    const dbg = _sidebarDragDebug();
+    expect(dbg.frames.length).toBe(6);
+
+    // Every calibrated frame must be strictly monotonic (previously R4=312 < R3=384 caused an invisible wall!).
+    for (let i = 1; i < dbg.frames.length; i++) {
+      expect(dbg.frames[i].top).toBeGreaterThan(dbg.frames[i - 1].top);
+    }
+    const r5 = dbg.frames.find((f) => f.id === "R5")!;
+    expect(r5.top).toBeGreaterThan(384);
+    expect(dbg.bounds!.bottom).toBeGreaterThan(r5.top + r5.height);
+
+    // Drag R1 smoothly past R3 all the way below R5 (previously blocked by uncalibrated bounds.bottom = 374!).
+    sidebarDragMove(fakeMouseEvent(40, 120 + r5.top + 20));
+    expect(_sidebarDragDebug().target).toEqual({ list, before: null });
+
+    finishDrag(true);
+    expect(order).toEqual(["R0", "R2", "R3", "R4", "R5", "R1"]);
+    await waitForSettleIdle();
+    expectAllRowsAtRest(list);
+  } finally {
+    cancelSidebarDrag();
+    unmount();
+    registerDropList(list, null);
+    registerSidebarDragScroll(null);
+  }
+});
+
+test("nested recent-child gap travels with its parent row instead of poisoning sibling shifts and drop delta", async () => {
+  const list = "unit-nested-gap";
+  let order = ["A", "B", "C", "D"];
+  // Root A has 2 nested `recent-child:` rows (56pt) underneath it; B, C, D have none.
+  const frames = [
+    { id: "A", top: 100, height: 28 },
+    { id: "B", top: 184, height: 28 },
+    { id: "C", top: 212, height: 28 },
+    { id: "D", top: 240, height: 28 },
+  ];
+  registerSidebarDragScroll(fakeMeasureRef(120, 600) as unknown as ScrollRef);
+  registerDropList(list, fakeMeasureRef(100, 168));
+  configureSidebarDrag({
+    orderedIds: () => [...order],
+    writeOrder: (_l, _moved, ordered) => {
+      order = ordered;
+    },
+    framesForList: () => frames,
+  });
+
+  const unmount = mount(() => (
+    <>
+      {order.map((id) => (
+        <DropRow list={list} id={id} />
+      ))}
+    </>
+  ));
+
+  try {
+    // 1) Drag B above A -> real layout puts B at 100 (delta = -84), A at 128 (shift = +28, NOT +84!), C/D unchanged.
+    armMouseDrag({ list, id: "B" }, 120 + 198, 40);
+    sidebarDragMove(fakeMouseEvent(40, 120 + 105));
+    await flushAsync();
+    let dbg = _sidebarDragDebug();
+    expect(dbg.target).toEqual({ list, before: "A" });
+    expect(dbg.dropTop).toBe(100);
+    expect(dbg.shifts).toEqual({ A: 28, C: 0, D: 0 });
+    finishDrag(false);
+    await waitForSettleIdle();
+
+    // 2) Drag A (with its 56pt children) below B -> real layout puts B at 100 (shift = -84), A at 128 (delta = +28, NOT +84!).
+    armMouseDrag({ list, id: "A" }, 120 + 114, 40);
+    sidebarDragMove(fakeMouseEvent(40, 120 + 200));
+    await flushAsync();
+    dbg = _sidebarDragDebug();
+    expect(dbg.target).toEqual({ list, before: "C" });
+    expect(dbg.dropTop).toBe(128);
+    expect(dbg.shifts).toEqual({ B: -84, C: 0, D: 0 });
+
+    finishDrag(true);
+    expect(order).toEqual(["B", "A", "C", "D"]);
+    await waitForSettleIdle();
+    expectAllRowsAtRest(list);
+  } finally {
+    cancelSidebarDrag();
+    unmount();
     registerDropList(list, null);
     registerSidebarDragScroll(null);
   }

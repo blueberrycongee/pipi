@@ -6,14 +6,15 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { tempDir } from "../tests/node-temp.mjs";
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BRIDGE = path.join(__dirname, "external-agent.mjs");
 const ORCHESTRATOR_URL = "http://127.0.0.1:19999/mcp";
 const ORCHESTRATOR_TOKEN = "wave3-secret";
 
 function startBridge(t, config, extraEnv = {}) {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-mcp-bridge-"));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const home = tempDir("pipi-mcp-bridge-");
   const env = {
     ...process.env,
     HOME: home,
@@ -132,8 +133,7 @@ process.stdin.on("data", (chunk) => {
 }
 
 async function negotiateFakeAcp(t, capability, extraEnv = {}) {
-  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-mcp-acp-"));
-  t.after(() => fs.rmSync(fixture, { recursive: true, force: true }));
+  const fixture = tempDir("pipi-mcp-acp-");
   const fake = writeFakeAcp(fixture);
   const logFile = path.join(fixture, "fake-log.jsonl");
   fs.writeFileSync(logFile, "");
@@ -211,11 +211,20 @@ process.stdin.on("data", (chunk) => {
   return { binDir, logFile };
 }
 
-function assertStdioAcpServer(server) {
+function assertStdioAcpServer(server, { expectNodeFallback = false, expectedNativeBin } = {}) {
   assert.equal(server?.name, "pipi");
   assert.equal(server?.type, undefined);
-  assert.equal(server?.command, process.execPath);
-  assert.ok(server?.args?.[0]?.endsWith("pipi-mcp-stdio.mjs"), `expected stdio MCP script in ${JSON.stringify(server)}`);
+  if (expectNodeFallback) {
+    assert.equal(server?.command, process.execPath);
+    assert.ok(server?.args?.[0]?.endsWith("pipi-mcp-stdio.mjs"), `expected stdio MCP script in ${JSON.stringify(server)}`);
+  } else if (expectedNativeBin) {
+    assert.equal(server?.command, expectedNativeBin);
+    assert.deepEqual(server?.args, []);
+  } else {
+    const isNative = server?.command?.endsWith("pipi-mcp-stdio") || server?.command?.endsWith("pipi-mcp-stdio.exe");
+    const isNode = server?.command === process.execPath && server?.args?.[0]?.endsWith("pipi-mcp-stdio.mjs");
+    assert.ok(isNative || isNode, `expected native or Node stdio MCP proxy in ${JSON.stringify(server)}`);
+  }
   assert.equal(server?.env?.find((entry) => entry.name === "PIPI_ORCHESTRATOR_URL")?.value, ORCHESTRATOR_URL);
   assert.equal(server?.env?.find((entry) => entry.name === "PIPI_ORCHESTRATOR_TOKEN")?.value, ORCHESTRATOR_TOKEN);
 }
@@ -228,16 +237,18 @@ test("ACP agents advertising mcpCapabilities.http receive the daemon HTTP MCP en
     url: ORCHESTRATOR_URL,
     headers: [{ name: "Authorization", value: `Bearer ${ORCHESTRATOR_TOKEN}` }],
   });
-  assert.ok(!JSON.stringify(server).includes("pipi-mcp-stdio.mjs"));
+  assert.ok(!JSON.stringify(server).includes("pipi-mcp-stdio"));
 });
 
-test("ACP agents without mcpCapabilities.http fall back to the stdio MCP proxy", async (t) => {
-  assertStdioAcpServer(await negotiateFakeAcp(t, "missing"));
-  assertStdioAcpServer(await negotiateFakeAcp(t, "false"));
+test("ACP agents without mcpCapabilities.http fall back to the stdio MCP proxy (native or Node)", async (t) => {
+  const fakeNative = path.join(tempDir("pipi-native-mcp-"), "pipi-mcp-stdio");
+  fs.writeFileSync(fakeNative, "#!/bin/sh\n", { mode: 0o755 });
+  assertStdioAcpServer(await negotiateFakeAcp(t, "missing", { PIPI_MCP_STDIO_BIN: fakeNative }), { expectedNativeBin: fakeNative });
+  assertStdioAcpServer(await negotiateFakeAcp(t, "false", { PIPI_MCP_STDIO_BIN: "node" }), { expectNodeFallback: true });
 });
 
 test("PIPI_FORCE_STDIO_MCP=1 keeps the stdio MCP proxy even when ACP HTTP is advertised", async (t) => {
-  assertStdioAcpServer(await negotiateFakeAcp(t, "true", { PIPI_FORCE_STDIO_MCP: "1" }));
+  assertStdioAcpServer(await negotiateFakeAcp(t, "true", { PIPI_FORCE_STDIO_MCP: "1", PIPI_MCP_STDIO_BIN: "node" }), { expectNodeFallback: true });
 });
 
 test("ACP v2 session.mcp.http capability also negotiates the daemon HTTP MCP endpoint", async (t) => {
@@ -354,13 +365,22 @@ test("Claude Code receives streamable HTTP MCP configuration by default", async 
   assert.ok(!JSON.stringify(pipi).includes("pipi-mcp-stdio.mjs"));
 });
 
-test("PIPI_FORCE_STDIO_MCP=1 keeps Claude Code on the stdio MCP proxy", async (t) => {
-  const pipi = await runFakeClaude(t, { PIPI_FORCE_STDIO_MCP: "1" });
-  assert.equal(pipi?.command, process.execPath);
-  assert.ok(pipi?.args?.[0]?.endsWith("pipi-mcp-stdio.mjs"));
-  assert.equal(pipi?.env?.PIPI_ORCHESTRATOR_URL, ORCHESTRATOR_URL);
-  assert.equal(pipi?.env?.PIPI_ORCHESTRATOR_TOKEN, ORCHESTRATOR_TOKEN);
-  assert.equal(pipi?.type, undefined);
+test("PIPI_FORCE_STDIO_MCP=1 keeps Claude Code on the stdio MCP proxy (native preferred, Node fallback)", async (t) => {
+  const fakeNative = path.join(tempDir("pipi-claude-native-"), "pipi-mcp-stdio");
+  fs.writeFileSync(fakeNative, "#!/bin/sh\n", { mode: 0o755 });
+  const nativePipi = await runFakeClaude(t, { PIPI_FORCE_STDIO_MCP: "1", PIPI_MCP_STDIO_BIN: fakeNative });
+  assert.equal(nativePipi?.command, fakeNative);
+  assert.deepEqual(nativePipi?.args, []);
+  assert.equal(nativePipi?.env?.PIPI_ORCHESTRATOR_URL, ORCHESTRATOR_URL);
+  assert.equal(nativePipi?.env?.PIPI_ORCHESTRATOR_TOKEN, ORCHESTRATOR_TOKEN);
+  assert.equal(nativePipi?.type, undefined);
+
+  const nodePipi = await runFakeClaude(t, { PIPI_FORCE_STDIO_MCP: "1", PIPI_MCP_STDIO_BIN: "node" });
+  assert.equal(nodePipi?.command, process.execPath);
+  assert.ok(nodePipi?.args?.[0]?.endsWith("pipi-mcp-stdio.mjs"));
+  assert.equal(nodePipi?.env?.PIPI_ORCHESTRATOR_URL, ORCHESTRATOR_URL);
+  assert.equal(nodePipi?.env?.PIPI_ORCHESTRATOR_TOKEN, ORCHESTRATOR_TOKEN);
+  assert.equal(nodePipi?.type, undefined);
 });
 
 const fakeCodexLines = [
@@ -398,8 +418,17 @@ test("Codex receives native streamable HTTP MCP configuration with bearer token 
   assert.ok(![...overrides.keys()].some((key) => key.includes("pipi-mcp-stdio")));
 });
 
-test("PIPI_FORCE_STDIO_MCP=1 keeps Codex on the stdio MCP proxy", async (t) => {
-  const { overrides } = await runFakeCodex(t, { PIPI_FORCE_STDIO_MCP: "1" });
+test("PIPI_FORCE_STDIO_MCP=1 keeps Codex on the stdio MCP proxy (native preferred, Node fallback)", async (t) => {
+  const fakeNative = path.join(tempDir("pipi-codex-native-"), "pipi-mcp-stdio");
+  fs.writeFileSync(fakeNative, "#!/bin/sh\n", { mode: 0o755 });
+  const nativeRes = await runFakeCodex(t, { PIPI_FORCE_STDIO_MCP: "1", PIPI_MCP_STDIO_BIN: fakeNative });
+  assert.equal(nativeRes.overrides.get("mcp_servers.pipi.command"), JSON.stringify(fakeNative));
+  assert.equal(nativeRes.overrides.get("mcp_servers.pipi.args"), JSON.stringify([]));
+  assert.equal(nativeRes.overrides.get("mcp_servers.pipi.env.PIPI_ORCHESTRATOR_URL"), JSON.stringify(ORCHESTRATOR_URL));
+  assert.equal(nativeRes.overrides.get("mcp_servers.pipi.env.PIPI_ORCHESTRATOR_TOKEN"), JSON.stringify(ORCHESTRATOR_TOKEN));
+  assert.equal(nativeRes.overrides.has("mcp_servers.pipi.url"), false);
+
+  const { overrides } = await runFakeCodex(t, { PIPI_FORCE_STDIO_MCP: "1", PIPI_MCP_STDIO_BIN: "node" });
   assert.equal(overrides.get("mcp_servers.pipi.command"), JSON.stringify(process.execPath));
   assert.ok(overrides.get("mcp_servers.pipi.args")?.includes("pipi-mcp-stdio.mjs"));
   assert.equal(overrides.get("mcp_servers.pipi.env.PIPI_ORCHESTRATOR_URL"), JSON.stringify(ORCHESTRATOR_URL));

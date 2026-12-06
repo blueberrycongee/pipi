@@ -92,12 +92,24 @@ test("'/' lists blocks; the arrows move and Enter picks — every time", async (
   await app.waitUntil(() => app.count("id:doc-slash-menu") === 0);
 });
 
+const openTabAt = async (app: Launched, index: number) => {
+  const pill = app.count("id:doc-pill") > 0 ? "id:doc-pill" : "id:session-pill";
+  await app.press(pill);
+  await app.waitFor(`id:session-pill-tab-${index}`);
+  await app.press(`id:session-pill-tab-${index}`);
+};
+
+const closeActiveDocTab = async (app: Launched) => {
+  await app.rightClick("id:doc-pill");
+  await app.chooseMenuItem("Close Tab");
+};
+
 test("changing body size restyles the open document without editing its words", async () => {
   const dir = freshDir();
   const path = `${dir}/plan.md`;
   const app = await launch({ dir, files: { [path]: "Notes for tomorrow\n" }, tabs: [path] });
   await app.waitFor("text:What are we building?");
-  await app.press("id:tab-0");
+  await openTabAt(app, 0);
   await app.waitFor(EDITOR);
   const line = "id:doc-editor >> text:Notes for tomorrow";
   expect(app.spanStyle(line).fontSize).toBe(14);
@@ -175,7 +187,7 @@ test("sidebar top stays pure (New session only); documents live in their own gro
   await app.press("id:sidebar-docs-action");
   await app.wait(300);
   expect(app.count(`${DOCS} >> text:Untitled`)).toBe(1);
-  expect(app.count("id:tab-2")).toBe(0);
+  expect(app.count("id:session-pill-tab-count >> text:3")).toBe(0);
 });
 
 test("a document whose tab is closed stays in Documents, a press away", async () => {
@@ -185,8 +197,8 @@ test("a document whose tab is closed stays in Documents, a press away", async ()
   await app.waitFor(`${DOCS} >> text:Reading list`);
   expect(app.count(`${RECENT} >> text:Reading list`)).toBe(0);
 
-  await app.press("id:tab-1 >> label:Close tab");
-  await app.waitUntil(() => app.count("id:tab-1") === 0);
+  await closeActiveDocTab(app);
+  await app.waitUntil(() => app.count("id:session-pill-tab-count") === 0);
   await app.wait(300);
   expect(app.count(`${DOCS} >> text:Reading list`)).toBe(1);
 
@@ -280,8 +292,8 @@ test("a document nobody wrote in leaves nothing behind", async () => {
   await app.waitFor(`${DOCS} >> text:Untitled`);
   await app.type(EDITOR, "# ");
   await app.wait(1000);
-  await app.press("id:tab-1 >> label:Close tab");
-  await app.waitUntil(() => app.count("id:tab-1") === 0);
+  await closeActiveDocTab(app);
+  await app.waitUntil(() => app.count("id:session-pill-tab-count") === 0);
   await app.wait(400);
   expect(app.count(`${DOCS} >> text:Untitled`)).toBe(0);
 });
@@ -290,7 +302,7 @@ test("a tab on a note nobody wrote in does not come back with the app", async ()
   const dir = freshDir();
   const app = await launch({ dir, tabs: [`${dir}/docs/note-2020-01-01.md`] });
   await app.waitFor("text:What are we building?");
-  await app.waitUntil(() => app.count("id:tab-1") === 0);
+  await app.waitUntil(() => app.count("id:session-pill-tab-count") === 0);
   expect(app.count(`${DOCS} >> text:Untitled`)).toBe(0);
 });
 
@@ -340,12 +352,12 @@ test("Save As writes the document with front matter intact to the chosen path", 
     tabs: [post],
   });
   await app.waitFor("text:What are we building?");
-  await app.press("id:tab-0");
+  await openTabAt(app, 0);
   await app.waitFor(EDITOR);
   await app.keyboard.press("mod+down");
   await app.type(EDITOR, " Polished.");
 
-  await app.rightClick("id:tab-0");
+  await app.rightClick("id:doc-pill");
   await app.chooseMenuItem("Save As…");
   await app.waitUntil(() => mentions(app, "Saved as final-post.md"));
 
@@ -371,7 +383,7 @@ test("a document's foot opens it in the person's editor; Settings holds the same
   const preferred = () => JSON.parse(app.storage()["pipi.prefs.v1"]).externalEditor;
   const menu = () => app.menu() ?? [];
   await app.waitFor("text:What are we building?");
-  await app.press("id:tab-0");
+  await openTabAt(app, 0);
   await app.waitFor(EDITOR);
 
   // The button ends the foot's line, clear of the floating orb above it.
@@ -394,7 +406,7 @@ test("a document's foot opens it in the person's editor; Settings holds the same
   await app.type(COMPOSER, `recite ${post}`);
   await app.submit(COMPOSER);
   await app.waitUntil(() => mentions(app, "Body. Polished."), { timeout: 8000 });
-  await app.press("id:tab-0");
+  await openTabAt(app, 0);
   await app.waitFor(EDITOR);
 
   // A document is already in pipi: its list offers only the ways out.
@@ -459,8 +471,8 @@ test("a document's tab menu sends it to a clean New Session or a named open sess
   await app.waitFor(EDITOR);
   await app.type(EDITOR, "Ship the tabs on Friday, in snake_case and <xml> as written");
 
-  // Choose New Session on the tab's menu: lands on a clean fresh session (not inside Refactor).
-  await app.rightClick("id:tab-1");
+  // Choose New Session on the document pill's menu: lands on a clean fresh session (not inside Refactor).
+  await app.rightClick("id:doc-pill");
   await app.chooseMenuItem("New Session with Document");
   await app.waitFor("id:composer-doc");
   await app.waitFor("text:What are we building?");
@@ -473,9 +485,9 @@ test("a document's tab menu sends it to a clean New Session or a named open sess
   expect(app.count("id:composer-doc")).toBe(0);
 
   // Now take the same document explicitly to the named existing session (Refactor stays at tab-0).
-  await app.press("id:tab-1");
+  await openTabAt(app, 1);
   await app.waitFor(EDITOR);
-  await app.rightClick("id:tab-1");
+  await app.rightClick("id:doc-pill");
   await app.chooseMenuItem("Add to “Refactor the transcript reducer”");
   await app.waitFor("id:composer-doc");
   await app.waitFor("label:Conversation >> text:Refactor the transcript reducer");
@@ -495,7 +507,7 @@ test("an unsent draft in the composer is offered as Current Draft without losing
   await app.press("id:sidebar-docs-action");
   await app.waitFor(EDITOR);
   await app.type(EDITOR, "The rest of it");
-  await app.rightClick("id:tab-1");
+  await app.rightClick("id:doc-pill");
   await app.chooseMenuItem("Add to Current Draft");
   await app.waitFor("id:composer-doc");
   await app.wait(300);
@@ -562,7 +574,7 @@ test("mouse drag selection keeps bubble hidden mid-drag and reveals immediately 
     tabs: [path],
   });
   await app.waitFor("text:What are we building?");
-  await app.press("id:tab-0");
+  await openTabAt(app, 0);
   await app.waitFor(EDITOR);
   await app.wait(250);
 
@@ -697,7 +709,7 @@ test("a file's front matter is kept as written through an edit", async () => {
   const post = `${dir}/post.md`;
   const app = await launch({ dir, files: { [post]: "---\ntitle: Hello\ntags: [a, b]\n---\n\n# Hello\n\nBody.\n" }, tabs: [post] });
   await app.waitFor("text:What are we building?");
-  await app.press("id:tab-0");
+  await openTabAt(app, 0);
   await app.waitFor(EDITOR);
   expect(mentions(app, "title: Hello")).toBe(false);
   await app.keyboard.press("mod+down");
@@ -714,7 +726,7 @@ test("a file holding what the editor cannot keep is shown, not rewritten", async
   const readme = `${dir}/README.md`;
   const app = await launch({ dir, files: { [readme]: '# Project\n\n<img src="logo.png" width="80">\n\nText.\n' }, tabs: [readme] });
   await app.waitFor("text:What are we building?");
-  await app.press("id:tab-0");
+  await openTabAt(app, 0);
   await app.waitFor(EDITOR);
   await app.waitUntil(() => mentions(app, "Read-only"));
   await app.keyboard.press("mod+down");

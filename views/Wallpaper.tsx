@@ -22,6 +22,7 @@ import {
 } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import { tr } from "../lib/i18n";
+import { edgeFade } from "../lib/scroll-mask";
 import { glassDuringResize } from "../lib/resize";
 import {
   clampAdjustment,
@@ -705,11 +706,21 @@ export const HEADER_BAND = platform.os === "windows" || platform.os === "linux";
 
 export function HeaderBand(props: { show: boolean; height: number }) {
   return (
-    <If when={HEADER_BAND && props.show && wallpaper()}>
-      <View
-        class={`pointer-events-none absolute inset-x-0 top-0 ${WALLPAPER_FROST ? HEADER_GLASS : "border-b-[0.5px] border-border bg-background"}`}
-        style={{ ...(WALLPAPER_FROST ? GLASS_REGULAR : undefined), height: props.height }}
-      />
+    <If when={HEADER_BAND && props.show}>
+      <If
+        when={wallpaper()}
+        else={
+          <View
+            class="pointer-events-none absolute inset-x-0 top-0"
+            style={{ height: props.height, backgroundImage: edgeFade("to bottom", 0, props.height) }}
+          />
+        }
+      >
+        <View
+          class={`pointer-events-none absolute inset-x-0 top-0 ${WALLPAPER_FROST ? HEADER_GLASS : "border-b-[0.5px] border-border bg-background"}`}
+          style={{ ...(WALLPAPER_FROST ? GLASS_REGULAR : undefined), height: props.height }}
+        />
+      </If>
     </If>
   );
 }

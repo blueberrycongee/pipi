@@ -4,11 +4,11 @@ import { runtimeModeRank } from "../agents/catalog";
 import type { RuntimeMode } from "../agents/types";
 import { clip } from "../lib/format";
 import { activeLanguage, formatAgentMeta, runtimeModeIcon, runtimeModeText, thinkingText, tr, tf } from "../lib/i18n";
-import { CHAT_STAGE, SPLIT_USER_BUBBLE_CAPS, topBarHeight } from "../lib/layout";
+import { CHAT_STAGE, SPLIT_USER_BUBBLE_CAPS, topBarHeight, topVeilHeight } from "../lib/layout";
 import { collectTranscriptImages } from "../lib/media";
 import { glassDuringResize, setSplitSashResizing } from "../lib/resize";
 import { structuralRowMaterializer } from "../lib/structural-rows";
-import { TRANSCRIPT_HEAD_FADE, transcriptMask } from "../lib/scroll-mask";
+import { transcriptMask } from "../lib/scroll-mask";
 import { Pip } from "../mascot/Pip";
 import type { ExtensionUiDialog, Model, ThinkingLevel } from "../pi/protocol";
 import { providerName } from "../pi/providers";
@@ -59,13 +59,14 @@ import { DocEditor } from "./DocEditor";
 import { isKnownMissingPath, MediaStreamContext } from "./Media";
 import { allocateProseConversation, evictProseConversation, pipBubbleRows, ProseBlock, proseRows, type ProseRow } from "./Prose";
 import { TranscriptRow, type ChatRow } from "./Rows";
-import { PersonaHeader, personaHeaderClearance } from "./PersonaHeader";
+import { PersonaHeader } from "./PersonaHeader";
 import { PersonaQuestionBubble } from "./PersonaQuestion";
 import { PersonaAvatar } from "./PersonaAvatar";
 import { personaAdapterRunSummary, PersonaRunPanel, type PersonaEngineAdapter } from "./PersonaEnginePanel";
 import { PipWorkingFooter, type PipPresenceScope } from "./PipPresence";
 import { PipThrowLayer } from "./PipThrowLayer";
-import { HEADER_BAND } from "./Wallpaper";
+import { HEADER_BAND, HeaderBand } from "./Wallpaper";
+import { TopChrome, type SplitChromeMeta } from "./TopChrome";
 import {
   createSmsThrowSurface,
   noteThrowFootEnd,
@@ -418,7 +419,6 @@ export function SplitResizeSash() {
       desktop={{ windowDrag: false }}
       accessibilityLabel={tr("Split pane width", "分屏宽度")}
       class="relative z-20 w-[1px] shrink-0 bg-border/70"
-      style={{ marginTop: topBarHeight() }}
     >
       <View
         testID="split-resize-sash-hit"
@@ -1074,7 +1074,10 @@ function SplitChatView(props: { chat: SplitChatController; proseBucket: number }
   const figure = signal(0);
   const foot = computed(() => footOf(figure()), { equals: (a, b) => a.end === b.end });
   const viewHeight = signal(0);
-  const transcriptMaskImage = computed(() => transcriptMask(viewHeight(), topBarHeight(), foot().edge, Boolean(wallpaper()) && !HEADER_BAND));
+  const personaHeaderHovered = signal(false);
+  const transcriptMaskImage = computed(() =>
+    transcriptMask(viewHeight(), topVeilHeight(props.chat.isPersona()), foot().edge, !HEADER_BAND),
+  );
   const waitVisible = signal(false);
 
   effect(() => {
@@ -1711,7 +1714,7 @@ function SplitChatView(props: { chat: SplitChatController; proseBucket: number }
               class="min-h-0 flex-1"
               contentStyle={{
                 paddingHorizontal: 20,
-                paddingTop: topBarHeight() + (persona() ? personaHeaderClearance() : wallpaper() && !HEADER_BAND ? TRANSCRIPT_HEAD_FADE : 12),
+                paddingTop: topVeilHeight(persona()),
                 paddingBottom: foot().end,
               }}
               footer={
@@ -1781,13 +1784,38 @@ function SplitChatView(props: { chat: SplitChatController; proseBucket: number }
         }}
       />
 
+      <HeaderBand show={hasRows()} height={topVeilHeight(persona())} />
+      <TopChrome
+        pane="split"
+        mode={() => (persona() ? "persona" : "coding")}
+        personaReading={() => persona() && hasRows()}
+        extraHover={personaHeaderHovered}
+        splitMeta={(): SplitChromeMeta => {
+          const live = daemonSessionOfId(props.chat.daemonId());
+          return {
+            title: props.chat.title(),
+            cwd: props.chat.cwd(),
+            agentId: props.chat.agentId(),
+            branch: live?.worktree?.branch,
+            session: live,
+            liveRef: {
+              file: props.chat.sessionFile(),
+              daemonId: props.chat.daemonId(),
+              cwd: props.chat.cwd(),
+              agentId: props.chat.agentId(),
+            },
+          };
+        }}
+      />
+
       <If when={persona() && hasRows()}>
         <PersonaHeader
           reading
           persona={() => personaRecord() ?? (persona() ? ({ id: props.chat.daemonId() ?? "", title: props.chat.personaName(), persona: true, personaId: props.chat.personaId(), cwd: props.chat.cwd(), avatar: props.chat.personaAvatar(), coat: props.chat.personaCoat(), description: props.chat.personaDescription() }) : undefined)}
           working={() => props.chat.running() || props.chat.stopping() || props.chat.mood() !== "idle"}
           listening={() => focusedPane() === "split"}
-          topInset={topBarHeight()}
+          focused={() => focusedPane() === "split"}
+          onHoverChange={(on) => personaHeaderHovered.set(on)}
           engineAdapter={engineAdapter}
           engineTestIDPrefix="split-persona-run"
           availableWidth={personaPanelWidth}
@@ -1889,7 +1917,7 @@ export function SplitPane() {
             {/* Pane body: document editor or live chat */}
             <View class="relative min-h-0 flex-1">
               {target().kind === "doc" ? (
-                <DocEditor path={(target() as Extract<SplitTarget, { kind: "doc" }>).path} />
+                <DocEditor path={(target() as Extract<SplitTarget, { kind: "doc" }>).path} pane="split" />
               ) : (
                 <If when={chat()}>{(c) => (proseBucket() !== undefined ? <SplitChatView chat={c()} proseBucket={proseBucket()!} /> : null)}</If>
               )}

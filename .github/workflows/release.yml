@@ -140,6 +140,10 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - run: nsh check .
       - run: node scripts/check-agent-invariants.mjs
+      - name: Install Linux runner dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang pkg-config libgtk-4-dev libwebkitgtk-6.0-dev
       - name: Fetch embedded Node runtime
         run: node scripts/fetch-node-runtime.mjs --target linux-x64
       - name: Package

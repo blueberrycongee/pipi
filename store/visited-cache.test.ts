@@ -3,7 +3,7 @@ import { fakeBackend } from "../dev/fake-pi";
 import type { Row } from "../pi/transcript";
 import { boot, conversationKey, openSession, sidecarPhase, transcriptRows, visitedTranscriptCacheStats } from "./app";
 import { useBackend } from "./backend";
-import { estimateRowsFootprint, selectVisitedEvictions, VISITED_TRANSCRIPT_LIMIT } from "./visited-cache";
+import { estimateRowsFootprint, selectVisitedEvictions, VISITED_TRANSCRIPT_BYTES_BUDGET, VISITED_TRANSCRIPT_LIMIT } from "./visited-cache";
 
 //   nsh test store/visited-cache.test.ts
 
@@ -26,10 +26,13 @@ test("visited eviction enforces count and byte budgets, with pinned entries last
   const byteEvictions = selectVisitedEvictions(entries, 12, 10_000_000);
   expect(byteEvictions.map((item) => item.key)).toEqual(["old-plain", "new-plain", "mid-pinned"]);
 
+  expect(VISITED_TRANSCRIPT_LIMIT).toBe(5);
+  expect(VISITED_TRANSCRIPT_BYTES_BUDGET).toBe(8 * 1024 * 1024);
+
   const countEvictions = selectVisitedEvictions(
-    Array.from({ length: 14 }, (_, index) => entry(`s${index}`, 100, index + 1, index === 0 ? 1 : 0)),
+    Array.from({ length: VISITED_TRANSCRIPT_LIMIT + 2 }, (_, index) => entry(`s${index}`, 100, index + 1, index === 0 ? 1 : 0)),
     VISITED_TRANSCRIPT_LIMIT,
-    32 * 1024 * 1024,
+    VISITED_TRANSCRIPT_BYTES_BUDGET,
   );
   expect(countEvictions.map((item) => item.key)).toEqual(["s1", "s2"]);
 });
@@ -52,9 +55,9 @@ test("row footprint estimation counts nested text and shared objects once", () =
   expect(withoutSharing).toBeGreaterThan(large);
 });
 
-test("the live visited cache evicts at twelve entries and reloads an evicted session on its conversation key", async () => {
+test("the live visited cache evicts at the configured limit and reloads an evicted session on its conversation key", async () => {
   const now = Date.now();
-  const sessions = Array.from({ length: 14 }, (_, index) => ({
+  const sessions = Array.from({ length: VISITED_TRANSCRIPT_LIMIT + 2 }, (_, index) => ({
     path: `/sessions/budget-${index}.jsonl`,
     id: `budget-${index}`,
     name: `Budget session ${index}`,

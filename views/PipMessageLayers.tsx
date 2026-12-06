@@ -1,7 +1,7 @@
 import { cleanup, colorScheme, createAnimatedValue, effect, Image, keymap, Overlay, reduceMotion, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
 import type { ViewRef } from "nsh";
 import { tr, tf } from "../lib/i18n";
-import { CHAT_STAGE, pipBubbleCaps, SMS_USER_BUBBLE_CAPS, topBarHeight } from "../lib/layout";
+import { chatStage, chatStagePadding, pipBubbleCaps, SMS_USER_BUBBLE_CAPS, topBarHeight } from "../lib/layout";
 import { choosePipMenuPlacement, PIP_MENU_GAP, PIP_MENU_MARGIN } from "../lib/pip-menu-position";
 import { Pip } from "../mascot/Pip";
 import type { Mood } from "../mascot/geometry";
@@ -445,11 +445,23 @@ function FocusUserBubble(props: { target: PipReplyTarget; lift: ReturnType<typeo
   );
 }
 
-function FocusReplyLayout(props: { target: PipReplyTarget; lift: ReturnType<typeof createAnimatedValue> }) {
+function FocusReplyLayout(props: { target: PipReplyTarget; lift: ReturnType<typeof createAnimatedValue>; frame?: ReplyFrame }) {
+  const pad = () => {
+    const box = props.frame;
+    if (!box) return undefined;
+    return props.target.side === "left"
+      ? Math.max(0, Math.round(box.x - 40))
+      : Math.max(0, Math.round(box.paneWidth - (box.x + box.width)));
+  };
+  const outerClass = () => (pad() === undefined ? chatStagePadding(true) : undefined);
+  const outerStyle = () => {
+    const p = pad();
+    return p === undefined ? undefined : { paddingLeft: p, paddingRight: p };
+  };
   if (props.target.side === "left") {
     return (
-      <View class="px-6">
-        <View class={CHAT_STAGE}>
+      <View class={outerClass()} style={outerStyle()}>
+        <View class={chatStage(true)}>
           <View class="flex-row items-start gap-3">
             <View class="w-7 shrink-0" />
             <View class="min-w-0 flex-1 items-start">
@@ -461,8 +473,8 @@ function FocusReplyLayout(props: { target: PipReplyTarget; lift: ReturnType<type
     );
   }
   return (
-    <View class="px-6">
-      <View class={CHAT_STAGE}>
+    <View class={outerClass()} style={outerStyle()}>
+      <View class={chatStage(true)}>
         <View>
           <View class="items-end">
             <View class={SMS_USER_BUBBLE_CAPS[0]}>
@@ -668,7 +680,7 @@ export function PipReplyFocusLayer(props: { track?: () => number }) {
             onPress={clearPipReply}
           />
           <View style={bubbleStyle()}>
-            <FocusReplyLayout target={target()!} lift={lift} />
+            <FocusReplyLayout target={target()!} lift={lift} frame={frame()} />
           </View>
         </View>
       ) : null}

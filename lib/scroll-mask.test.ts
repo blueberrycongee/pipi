@@ -1,5 +1,5 @@
 import { expect, test } from "nsh/test";
-import { edgeFadeMask } from "./scroll-mask";
+import { edgeFadeMask, transcriptMask } from "./scroll-mask";
 
 test("no hidden content means no mask", () => {
   expect(edgeFadeMask(120, 0, 0)).toBeUndefined();
@@ -30,4 +30,23 @@ test("the fade never takes more than a third of a short viewport", () => {
   const mask = edgeFadeMask(36, 12, 12)!;
   expect(mask).toContain("#000000ff 12px");
   expect(mask).toContain("#000000ff 24px");
+});
+
+test("desktop transcriptMask ramps top veil from 0px to veil height and feeds glass at the foot", () => {
+  const coding = transcriptMask(780, 56, 56, true, 0, true);
+  expect(coding.startsWith("linear-gradient(to bottom, #00000000 0px")).toBe(true);
+  expect(coding).toContain("#000000ff 56px");
+  // Foot: alpha 1 at height - (edge + 6) = 718, alpha 0.4 (#66) at height - (edge - 14) = 738, alpha 0 at height - 6 = 774.
+  expect(coding).toContain("#000000ff 718px");
+  expect(coding).toContain("#00000066 738px");
+  expect(coding.endsWith("#00000000 774px)")).toBe(true);
+
+  const persona = transcriptMask(780, 84, 48, true, 0, true);
+  expect(persona.startsWith("linear-gradient(to bottom, #00000000 0px")).toBe(true);
+  expect(persona).toContain("#000000ff 84px");
+
+  // Mobile branch preserves the phone safe-area fade.
+  const mobile = transcriptMask(844, 100, 60, true, 12, false);
+  expect(mobile.startsWith("linear-gradient(to bottom, #00000000 102px")).toBe(true);
+  expect(mobile).toContain("#000000ff 136px");
 });

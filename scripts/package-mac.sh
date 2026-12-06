@@ -15,16 +15,20 @@ NOTARY_PROFILE="${PIPI_NOTARY_PROFILE:-${APPLE_NOTARY_PROFILE:-}}"
 node scripts/fetch-node-runtime.mjs --target darwin-arm64
 nsh package --target macos
 node scripts/install-node-runtime.mjs --target darwin-arm64 --required
+node scripts/build-mcp-stdio.mjs --out "$OUT/pipi.app/Contents/Resources/nsh/runtime/pipi-mcp-stdio" --arch arm64
 ./scripts/stamp-macos-sdk.sh "$OUT/pipi.app"
 
 if [ -n "$IDENTITY" ]; then
   codesign --force --sign "$IDENTITY" --options runtime --timestamp --entitlements scripts/node-runtime.entitlements "$OUT/pipi.app/Contents/Resources/nsh/runtime/node"
   codesign --verify --strict "$OUT/pipi.app/Contents/Resources/nsh/runtime/node"
+  codesign --force --sign "$IDENTITY" --options runtime --timestamp "$OUT/pipi.app/Contents/Resources/nsh/runtime/pipi-mcp-stdio"
+  codesign --verify --strict "$OUT/pipi.app/Contents/Resources/nsh/runtime/pipi-mcp-stdio"
   # Inside-out: --deep here would strip Node's distinct JIT entitlements.
   codesign --force --sign "$IDENTITY" --options runtime --timestamp "$OUT/pipi.app"
   codesign --verify --deep --strict "$OUT/pipi.app"
 else
   echo "package-mac: no Developer ID identity found; resealing with an ad hoc signature" >&2
+  codesign --force --sign - "$OUT/pipi.app/Contents/Resources/nsh/runtime/pipi-mcp-stdio"
   codesign --force --sign - "$OUT/pipi.app"
 fi
 

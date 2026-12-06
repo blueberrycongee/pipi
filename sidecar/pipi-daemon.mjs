@@ -2860,11 +2860,23 @@ function failSession(session, reason) {
   emitLifecycle("failed", session);
 }
 
+function clearIdleSessionTurnBuffers(session) {
+  session.turnAnswer = "";
+  session.lastPromptText = "";
+  session.turnEvents = [];
+  session.toolCallArgs?.clear();
+}
+
 function onSessionExit(session, code, signal, expected) {
   if (session.removed) return;
   setStopping(session, false);
   dropPooled(session);
   session.loaded = false;
+  session.liveReplay = [];
+  session.liveReplayBytes = 0;
+  session.liveReplayActive = false;
+  session.pendingDialogs.clear();
+  clearIdleSessionTurnBuffers(session);
   if (session.status === "working" || session.status === "blocked") {
     const why = session.lastError || `exited (${code ?? signal ?? "?"})`;
     const suppress = session.suppressStopDelivery;
@@ -3205,7 +3217,16 @@ function observeRecord(session, record) {
       session.turnUnseenReply = false;
       break;
     case "tool_execution_start":
-      if (typeof record.toolCallId === "string") (session.toolCallArgs ??= new Map()).set(record.toolCallId, record.args && typeof record.args === "object" ? record.args : {});
+      if (typeof record.toolCallId === "string" && presentedArgsHaveFiles(record.args)) {
+        const map = (session.toolCallArgs ??= new Map());
+        map.delete(record.toolCallId);
+        map.set(record.toolCallId, { path: "1" });
+        while (map.size > 256) {
+          const oldest = map.keys().next().value;
+          if (oldest === undefined) break;
+          map.delete(oldest);
+        }
+      }
       setActivity(session, "tool");
       break;
     case "tool_execution_end": {
@@ -3322,8 +3343,7 @@ const TITLE_CACHE_LIMIT = 128;
  * index has not seen is listed with the light head/tail scan, not a full read.
  */
 async function scanIndexedTitle(file) {
-  const index = await daemonScanIndex();
-  const entry = await indexEntry(index, file, { light: true }).catch(() => undefined);
+  const entry = await withDaemonScanIndex((index) => indexEntry(index, file, { light: true }).catch(() => undefined));
   if (!entry) return undefined;
   const title = clippedTitle(entry.name || entry.titleFirstMessage || entry.firstMessage || "");
   if (title) return title;
@@ -3565,6 +3585,7 @@ function onSettled(session, record) {
     if (!suppress && isSessionInitiator(initiator, session.id)) {
       deliverToInitiator(session, `${session.title} (${session.agentName}) was stopped.`, "failed", initiator);
     }
+    clearIdleSessionTurnBuffers(session);
     flushDeliveries(session);
     return;
   }
@@ -3579,6 +3600,7 @@ function onSettled(session, record) {
     } else {
       deliverToInitiator(session, answer || `${session.title} (${session.agentName}) failed.`, "failed", initiator);
     }
+    clearIdleSessionTurnBuffers(session);
     emitLifecycle("failed", session);
     flushDeliveries(session);
     return;
@@ -3590,6 +3612,7 @@ function onSettled(session, record) {
   if (noop) triggerEngine.markNoop(session.turnEvents);
   const silentAck = silentBackgroundAck(session, answer);
   const silentBackgroundWake = session.persona && silentEditReply(answer) && backgroundDelivery({ content: session.lastPromptText || "" });
+  clearIdleSessionTurnBuffers(session);
   if (!isSessionInitiator(initiator, session.id)) {
     if (initiator !== session.id && sessionUnseen(session) && !noop) {
       // Personal agents count visible conversational turns. A silent edit-only
@@ -6102,10 +6125,85 @@ async function readSessionFile(file, page, baseCwd, persona = false) {
   });
 }
 
-/** The shared daemon index, loaded once (the listing and read paths share it). */
+const DAEMON_SCAN_INDEX_TTL_MS = (() => {
+  const parsed = Number(process.env.PIPI_DAEMON_SCAN_INDEX_TTL_MS);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 60_000;
+})();
+let daemonSessionScanIndex;
+let daemonSessionScanIndexLoading;
+let daemonSessionScanIndexTimer;
+let daemonSessionScanIndexUsers = 0;
+let daemonSessionScanIndexSeq = 0;
+
+function clearDaemonScanIndexTimer() {
+  if (!daemonSessionScanIndexTimer) return;
+  clearTimeout(daemonSessionScanIndexTimer);
+  daemonSessionScanIndexTimer = undefined;
+}
+
+function touchDaemonScanIndex() {
+  daemonSessionScanIndexSeq += 1;
+  clearDaemonScanIndexTimer();
+  if (!daemonSessionScanIndex || daemonSessionScanIndexUsers > 0) return;
+  daemonSessionScanIndexTimer = setTimeout(() => {
+    daemonSessionScanIndexTimer = undefined;
+    void releaseDaemonScanIndexIfIdle();
+  }, DAEMON_SCAN_INDEX_TTL_MS);
+  daemonSessionScanIndexTimer.unref?.();
+}
+
+async function releaseDaemonScanIndexIfIdle() {
+  const index = daemonSessionScanIndex;
+  if (!index) return;
+  if (daemonSessionScanIndexUsers > 0) {
+    touchDaemonScanIndex();
+    return;
+  }
+  const seqBefore = daemonSessionScanIndexSeq;
+  if (index.dirty) {
+    daemonSessionScanIndexUsers += 1;
+    try {
+      await saveIndex(index).catch(() => undefined);
+    } finally {
+      daemonSessionScanIndexUsers = Math.max(0, daemonSessionScanIndexUsers - 1);
+    }
+  }
+  if (daemonSessionScanIndex !== index) return;
+  if (daemonSessionScanIndexUsers > 0 || daemonSessionScanIndexSeq !== seqBefore || index.dirty) {
+    touchDaemonScanIndex();
+    return;
+  }
+  clearDaemonScanIndexTimer();
+  daemonSessionScanIndex = undefined;
+}
+
+/** The shared daemon index, loaded on demand and released after `DAEMON_SCAN_INDEX_TTL_MS` of idle time. */
 async function daemonScanIndex() {
-  daemonSessionScanIndex ??= await loadIndex();
-  return daemonSessionScanIndex;
+  daemonSessionScanIndexSeq += 1;
+  clearDaemonScanIndexTimer();
+  if (daemonSessionScanIndex) return daemonSessionScanIndex;
+  if (!daemonSessionScanIndexLoading) {
+    daemonSessionScanIndexLoading = loadIndex()
+      .then((loaded) => {
+        daemonSessionScanIndex = loaded;
+        return loaded;
+      })
+      .finally(() => {
+        daemonSessionScanIndexLoading = undefined;
+      });
+  }
+  return daemonSessionScanIndexLoading;
+}
+
+async function withDaemonScanIndex(fn) {
+  daemonSessionScanIndexUsers += 1;
+  try {
+    const index = await daemonScanIndex();
+    return await fn(index);
+  } finally {
+    daemonSessionScanIndexUsers = Math.max(0, daemonSessionScanIndexUsers - 1);
+    touchDaemonScanIndex();
+  }
 }
 
 /**
@@ -6121,8 +6219,7 @@ async function readSessionFromRing(target, args) {
   const beforeOffset = cursorOffset(args.cursor);
   if (!file) return undefined;
   for (let attempt = 0; attempt < 2; attempt++) {
-    const index = await daemonScanIndex();
-    const entry = await indexEntry(index, file);
+    const entry = await withDaemonScanIndex((index) => indexEntry(index, file));
     if (!entry) return undefined;
     let page;
     if (verbose) {
@@ -6190,8 +6287,6 @@ async function isGitRepository(cwd) {
 }
 
 // ── Read-only machine probes served in-process ───────────────────────────────
-
-let daemonSessionScanIndex;
 
 /**
  * An external agent coalesces its transcript saves; before the daemon (or the
@@ -6359,10 +6454,11 @@ async function worktreeStatusRpc(cwd) {
 
 /** The daemon-owned session scan cache: one parse per file, shared by every list RPC. */
 async function scanSessionsRpc(cwds) {
-  daemonSessionScanIndex ??= await loadIndex();
-  const result = await listSessionsForCwds(cwds, daemonSessionScanIndex);
-  await saveIndex(daemonSessionScanIndex);
-  return result;
+  return withDaemonScanIndex(async (index) => {
+    const result = await listSessionsForCwds(cwds, index);
+    await saveIndex(index);
+    return result;
+  });
 }
 
 // ── Control channel WebSocket framing (zero-dependency RFC 6455) ─────────────

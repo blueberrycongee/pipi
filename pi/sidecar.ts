@@ -873,13 +873,15 @@ export async function hasBundledNodeRuntime(): Promise<boolean> {
 // below Node's binary size; a short-lived copy process avoids that limit and,
 // because the long-lived daemon uses the data-directory copy, never locks the
 // installation's `node.exe` against Windows installers or updaters.
-export const COPY_RUNTIME_SCRIPT = "const fs=require('node:fs'),path=require('node:path');const [src,dst,ms,md,cur,leaf]=process.argv.slice(1);const copy=(s,d,mode)=>{if(!s||!fs.existsSync(s))return;const size=fs.statSync(s).size;let need=true;try{need=!fs.statSync(d).isFile()||fs.statSync(d).size!==size}catch{}if(!need)return;const tmp=d+'.tmp-'+process.pid;fs.copyFileSync(s,tmp);if(mode)try{fs.chmodSync(tmp,mode)}catch{}try{fs.renameSync(tmp,d)}catch(e){fs.copyFileSync(tmp,d);fs.rmSync(tmp,{force:true})}};fs.mkdirSync(leaf,{recursive:true});copy(src,dst,493);copy(ms,md,0);const text=JSON.stringify({dir:path.basename(leaf)})+'\\n',tmpcur=cur+'.tmp-'+process.pid;fs.writeFileSync(tmpcur,text);try{fs.renameSync(tmpcur,cur)}catch(e){fs.writeFileSync(cur,text);fs.rmSync(tmpcur,{force:true})}";
+export const COPY_RUNTIME_SCRIPT = "const fs=require('node:fs'),path=require('node:path');const [src,dst,ms,md,cur,leaf]=process.argv.slice(1);const copy=(s,d,mode)=>{if(!s||!fs.existsSync(s))return;const size=fs.statSync(s).size;let need=true;try{need=!fs.statSync(d).isFile()||fs.statSync(d).size!==size}catch{}if(!need)return;const tmp=d+'.tmp-'+process.pid;fs.copyFileSync(s,tmp);if(mode)try{fs.chmodSync(tmp,mode)}catch{}try{fs.renameSync(tmp,d)}catch(e){fs.copyFileSync(tmp,d);fs.rmSync(tmp,{force:true})}};fs.mkdirSync(leaf,{recursive:true});copy(src,dst,493);const mcp=process.platform==='win32'?'pipi-mcp-stdio.exe':'pipi-mcp-stdio';copy(path.join(path.dirname(src),mcp),path.join(leaf,mcp),493);copy(ms,md,0);const text=JSON.stringify({dir:path.basename(leaf)})+'\\n',tmpcur=cur+'.tmp-'+process.pid;fs.writeFileSync(tmpcur,text);try{fs.renameSync(tmpcur,cur)}catch(e){fs.writeFileSync(cur,text);fs.rmSync(tmpcur,{force:true})}";
 
 async function copyRuntimeTree(tree: RuntimeTree, dataDir: string, target: string): Promise<RuntimeTree | undefined> {
   const leaf = runtimeLeafName(tree.metadata);
   const leafDir = joinPath(joinPath(dataDir, "runtime"), leaf);
   const existing = await validRuntimeTree(leafDir, target);
-  if (existing) return existing;
+  const mcpName = isWindows ? "pipi-mcp-stdio.exe" : "pipi-mcp-stdio";
+  const needsMcp = (await executableFile(joinPath(tree.dir, mcpName), isWindows)) && !(await executableFile(joinPath(leafDir, mcpName), isWindows));
+  if (existing && !needsMcp) return existing;
   const file = tree.metadata.file || (isWindows ? "node.exe" : "node");
   const destination = joinPath(leafDir, file);
   const destinationMetadata = joinPath(leafDir, "node-runtime.json");

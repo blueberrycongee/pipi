@@ -78,7 +78,9 @@ test("look", async () => {
   await app.press("id:sidebar-recents >> text:Refactor the transcript reducer");
   await app.waitFor("label:Conversation >> text:Refactor the transcript reducer");
 
-  await app.press("id:tab-0");
+  await app.press("id:session-pill");
+  await app.waitFor("id:session-pill-tab-0");
+  await app.press("id:session-pill-tab-0");
   await app.waitFor("id:doc-editor");
   await app.wait(800);
   await app.screenshot(".nsh/shots/doc-full.png");
@@ -110,7 +112,7 @@ test("look", async () => {
   await app.keyboard.press("right");
 
   // Taken explicitly to a new session: a card on the composer, the words still in the document.
-  await app.rightClick("id:tab-2");
+  await app.rightClick("id:doc-pill");
   await app.chooseMenuItem("New Session with Document");
   await app.waitFor("id:composer-doc");
   await app.wait(600);
@@ -172,7 +174,9 @@ test("a file the editor cannot keep whole is shown read-only", async () => {
     },
   });
   await app.waitFor("text:What are we building?");
-  await app.press("id:tab-0");
+  await app.press("id:session-pill");
+  await app.waitFor("id:session-pill-tab-0");
+  await app.press("id:session-pill-tab-0");
   await app.waitFor("id:doc-editor");
   await app.wait(600);
   await app.screenshot(".nsh/shots/doc-readonly.png");
@@ -181,7 +185,9 @@ test("a file the editor cannot keep whole is shown read-only", async () => {
 test("dark look", async () => {
   const app = await launch("en-US", "dark");
   await app.waitFor("text:What are we building?");
-  await app.press("id:tab-0");
+  await app.press("id:session-pill");
+  await app.waitFor("id:session-pill-tab-0");
+  await app.press("id:session-pill-tab-0");
   await app.waitFor("id:doc-editor");
   await app.wait(800);
   await app.screenshot(".nsh/shots/doc-full-dark.png");

@@ -100,7 +100,7 @@ const FLOW_SPRING = { stiffness: 280, damping: 25, mass: 1 } as const;
 const DROP_SPRING = { stiffness: 350, damping: 30, mass: 1 } as const;
 
 /** A row's place in the dragged list: scroll-content coordinates for a scrolling list, page coordinates for a fixed one. */
-type DragFrame = { id: string; top: number; height: number };
+type DragFrame = { id: string; top: number; height: number; trailing?: number };
 
 /** The drag in flight and where its drop would land (`before` a row's id; `null` = past the last). */
 export const rowDrag = signal<DragSpec | null>(null);
@@ -111,6 +111,11 @@ const dragFrames = signal<DragFrame[]>([]);
 const dragShifts = signal<Record<string, number>>({});
 /** Targets kept through a drop's settle: the offsets are rebased on the commit, these finish the springs. */
 const settleState = signal<{ list: string; targets: Record<string, number> } | null>(null);
+/** The lifted row currently flying home after release; cleared on land, cancel, or a new drag. */
+const settlingLift = signal<{ list: string; id: string; gen: number } | null>(null);
+/** Fail-safe watchdog so a dropped native spring callback can never strand a row lifted or shifted. */
+const SETTLE_WATCHDOG_MS = 1200;
+let settleWatchdog: ReturnType<typeof setTimeout> | undefined;
 /** The content top the lifted row takes if released now (`null`: the order would not change). */
 let dragDropTop: number | null = null;
 /** The insertion the current drag target holds (`dragTargetSet` says there is one). */
@@ -149,7 +154,10 @@ let dragVia: "pointer" | "pan" = "pointer";
 /** The row or zone-touch handler that currently owns a held touch, so an unmount clears only its own hold. */
 let touchOwner: object | null = null;
 const isTouchHeld = () => touchOwner !== null;
-let dragStarting = false;
+/** Generation of in-flight `beginDrag` measure calls; cancelling invalidates pending measures immediately. */
+let dragStartGen = 0;
+let activeStartGen = 0;
+const isDragStarting = () => activeStartGen !== 0;
 /** The pointer (page Y), where it lifted, and the scroll offset it lifted at. */
 let lastPointerX = Number.NaN;
 let lastPointerY = Number.NaN;
@@ -213,15 +221,41 @@ type RowAnim = {
   shift: AnimatedValue;
   dragY: AnimatedValue;
   lift: AnimatedValue;
-  setLifted: (lifted: boolean) => void;
+  isLifted: () => boolean;
+  isLive: () => boolean;
+  isPanActive: () => boolean;
+  resetPan: () => void;
   shiftTarget: number;
+  shiftOffset: number;
   shiftRun: Promise<{ finished: boolean }>;
+  dragYValue: number;
+  dragYOffset: number;
   liftTarget: number;
   liftRun: Promise<{ finished: boolean }>;
 };
 
 const rowAnims = new Map<string, RowAnim>();
 const animKey = (list: string, id: string) => `${list}\n${id}`;
+
+function clearSettleWatchdog() {
+  if (settleWatchdog !== undefined) clearTimeout(settleWatchdog);
+  settleWatchdog = undefined;
+}
+
+function clearWatchdogIfIdle() {
+  if (untracked(settleState) === null && untracked(settlingLift) === null) {
+    clearSettleWatchdog();
+  }
+}
+
+function armSettleWatchdog(gen: number) {
+  clearSettleWatchdog();
+  settleWatchdog = setTimeout(() => {
+    settleWatchdog = undefined;
+    if (gen !== settleGeneration || untracked(rowDrag)) return;
+    forceIdleSettle();
+  }, SETTLE_WATCHDOG_MS);
+}
 
 function springTo(value: AnimatedValue, to: number, spring: { stiffness: number; damping: number; mass: number }) {
   if (reduceMotion()) {
@@ -245,20 +279,34 @@ function rowLift(row: RowAnim, target: number) {
   return row.liftRun;
 }
 
-/** Folds offsets a previous drop left (or a settle still finishing) into their values, at rest. */
-function normalizeRow(row: RowAnim) {
+/** Hard-resets a row's animated channels and pan state back to rest (zero shift, dragY, lift, and offsets). */
+function hardResetRow(row: RowAnim) {
   void row.shift.stop();
   void row.dragY.stop();
   void row.lift.stop();
-  row.shift.flattenOffset();
+  row.shift.setOffset(0);
+  row.shift.set(0);
+  row.shiftOffset = 0;
+  row.shiftTarget = 0;
+  row.shiftRun = Promise.resolve({ finished: true });
   row.dragY.setOffset(0);
   row.dragY.set(0);
+  row.dragYOffset = 0;
+  row.dragYValue = 0;
   row.lift.set(0);
   row.liftTarget = 0;
   row.liftRun = Promise.resolve({ finished: true });
-  row.setLifted(false);
-  row.shiftTarget = 0;
-  row.shiftRun = springTo(row.shift, 0, FLOW_SPRING);
+  row.resetPan();
+}
+
+/** Clears every pending settle signal and hard-lands all rows back to rest. */
+function forceIdleSettle() {
+  clearSettleWatchdog();
+  batch(() => {
+    settlingLift.set(null);
+    settleState.set(null);
+  });
+  for (const row of rowAnims.values()) hardResetRow(row);
 }
 
 function registerRowAnim(row: RowAnim) {
@@ -309,7 +357,7 @@ export function armMouseDrag(spec: DragSpec, y = Number.NaN, x = Number.NaN) {
   holdTimer = setTimeout(() => {
     holdTimer = undefined;
     const arm = mouseArm;
-    if (!arm || rowDrag() || dragStarting) return;
+    if (!arm || rowDrag() || isDragStarting()) return;
     void beginDrag(arm.spec, "pointer");
   }, DRAG_HOLD_MS);
 }
@@ -357,12 +405,15 @@ function handoffSidebarToSplit(split: SplitDragInfo, x: number, y: number) {
 export function notifySidebarPointerMove(x: number, y: number, pressed: boolean) {
   if (splitDrag()) return;
   if (!pressed) {
-    if (rowDrag() && dragVia === "pointer") finishDrag(true);
-    else if (!rowDrag()) disarmMouseDrag();
+    // A window-level mouse move with no button pressed proves the mouse is released,
+    // even if a macOS pan gesture or touch-start was active during the drag.
+    touchOwner = null;
+    if (rowDrag()) finishDrag(true);
+    else disarmMouseDrag();
     return;
   }
   const active = rowDrag();
-  if (active && dragVia === "pointer") {
+  if (active) {
     if (active.split && isPointInWorkspace(x, y)) {
       handoffSidebarToSplit(active.split, x, y);
     } else if (activeZone) {
@@ -372,7 +423,13 @@ export function notifySidebarPointerMove(x: number, y: number, pressed: boolean)
     } else {
       lastPointerX = x;
       lastPointerY = y;
-      if (pointerEscapedViewport(y)) finishDrag(false);
+      if (pointerEscapedViewport(y)) {
+        finishDrag(false);
+        return;
+      }
+      syncDragPosition();
+      updateDragTarget(y);
+      startEdgeScroll();
     }
     return;
   }
@@ -388,17 +445,86 @@ export function notifySidebarPointerUp() {
     disarmMouseDrag();
     return;
   }
-  endMouseDrag();
+  // A window-level mouse-up is a genuine button release (never a touch pan-steal press-up):
+  // clear any stale touch hold and commit regardless of whether pan activated mid-drag.
+  touchOwner = null;
+  if (rowDrag()) finishDrag(true);
+  else disarmMouseDrag();
+}
+
+/**
+ * Calibrates logical content-coordinate frames against the rows that are currently
+ * mounted and natively measured, so unmounted rows above/below the virtualized window
+ * share the exact same native coordinate origin and monotonicity as mounted rows.
+ */
+function calibrateLogicalFrames(logicalFrames: DragFrame[], measuredById: Map<string, DragFrame>): DragFrame[] {
+  const sorted = [...logicalFrames].sort((a, b) => a.top - b.top);
+  const anchors: number[] = [];
+  for (let i = 0; i < sorted.length; i++) {
+    if (measuredById.has(sorted[i].id)) anchors.push(i);
+  }
+  if (!anchors.length) return sorted;
+
+  const out: DragFrame[] = new Array(sorted.length);
+  for (const idx of anchors) {
+    const m = measuredById.get(sorted[idx].id)!;
+    const orig = sorted[idx];
+    out[idx] = orig.trailing !== undefined ? { ...m, trailing: orig.trailing } : m;
+  }
+
+  // Rows above the first mounted anchor keep their logical offsets relative to it.
+  const firstA = anchors[0];
+  const deltaBefore = out[firstA].top - sorted[firstA].top;
+  for (let i = 0; i < firstA; i++) {
+    const f = sorted[i];
+    out[i] = { ...f, top: f.top + deltaBefore };
+  }
+
+  // Rows below the last mounted anchor keep their logical offsets relative to its bottom.
+  const lastA = anchors[anchors.length - 1];
+  const deltaAfter = out[lastA].top + out[lastA].height - (sorted[lastA].top + sorted[lastA].height);
+  for (let i = lastA + 1; i < sorted.length; i++) {
+    const f = sorted[i];
+    out[i] = { ...f, top: f.top + deltaAfter };
+  }
+
+  // Any unmounted row between two mounted anchors maps proportionally between them.
+  for (let k = 0; k + 1 < anchors.length; k++) {
+    const prevA = anchors[k];
+    const nextA = anchors[k + 1];
+    if (nextA - prevA <= 1) continue;
+    const logStart = sorted[prevA].top + sorted[prevA].height;
+    const logEnd = sorted[nextA].top;
+    const measStart = out[prevA].top + out[prevA].height;
+    const measEnd = out[nextA].top;
+    const logSpan = logEnd - logStart;
+    const measSpan = Math.max(0, measEnd - measStart);
+    const scale = logSpan > 0 ? measSpan / logSpan : 1;
+    for (let i = prevA + 1; i < nextA; i++) {
+      const f = sorted[i];
+      out[i] = { ...f, top: measStart + (f.top - logStart) * scale };
+    }
+  }
+
+  // Preserve monotonic non-decreasing tops even if a native measurement hiccuped.
+  for (let i = 1; i < out.length; i++) {
+    if (out[i].top < out[i - 1].top) {
+      out[i] = { ...out[i], top: out[i - 1].top };
+    }
+  }
+  return out;
 }
 
 /** Measures the list once and lifts the row; a release before the measure lands is dropped. */
 async function beginDrag(spec: DragSpec, via: "pointer" | "pan") {
-  if (rowDrag() || dragStarting) return;
+  if (rowDrag() || isDragStarting()) return;
   const zone = zoneDrags.get(spec.list);
   if (zone) {
     dragVia = via;
     const arm = mouseArm;
     disarmMouseDrag();
+    settleGeneration++;
+    forceIdleSettle();
     activeZone = zone;
     rowDrag.set(spec);
     pointerResting.set(true);
@@ -406,20 +532,25 @@ async function beginDrag(spec: DragSpec, via: "pointer" | "pan") {
     zone.begin(spec, Number.isFinite(lastPointerX) ? lastPointerX : (arm?.x ?? Number.NaN), Number.isFinite(lastPointerY) ? lastPointerY : (arm?.y ?? Number.NaN));
     return;
   }
-  dragStarting = true;
+  const startGen = ++dragStartGen;
+  activeStartGen = startGen;
   dragVia = via;
   const armY = mouseArm?.y ?? Number.NaN;
   disarmMouseDrag();
+  clearSettleWatchdog();
   settleGeneration++;
-  settleState.set(null);
-  for (const row of rowAnims.values()) if (row.list === spec.list) normalizeRow(row);
+  batch(() => {
+    settlingLift.set(null);
+    settleState.set(null);
+    dragShifts.set({});
+    dragFrames.set([]);
+    dropTarget.set(null);
+  });
+  for (const row of rowAnims.values()) hardResetRow(row);
   resetDragGeometry();
-  dragShifts.set({});
-  dragFrames.set([]);
   dragTargetSet = false;
   dragTargetBefore = null;
   dragDropTop = null;
-  dropTarget.set(null);
   rowDrag.set(spec);
   dragListFixed = dropListFixed.get(spec.list) === true;
   pointerResting.set(true);
@@ -434,7 +565,8 @@ async function beginDrag(spec: DragSpec, via: "pointer" | "pan") {
       return m ? { id, pageTop: m.pagePosition.y, height: m.bounds.size.height } : null;
     }),
   ]);
-  dragStarting = false;
+  if (activeStartGen === startGen) activeStartGen = 0;
+  if (startGen !== dragStartGen) return;
   const d = rowDrag();
   if (d?.list !== spec.list || d.id !== spec.id) return;
   dragViewportTop = dragListFixed ? 0 : viewBox ? viewBox.pagePosition.y : 0;
@@ -453,16 +585,14 @@ async function beginDrag(spec: DragSpec, via: "pointer" | "pan") {
     // A virtualized sidebar knows every row's content-coordinate slot even
     // while most rows are unmounted. Calibrate that model with the rows that
     // are mounted right now — always including the pressed row — so type
-    // scaling, native cell overhead and accumulated section gaps exactly match
-    // the platform layout where it can be measured.
+    // scaling, native cell overhead and accumulated section gaps match the
+    // platform layout without creating coordinate discontinuities at window edges.
     const measuredById = new Map(
       measured
         .filter((m): m is { id: string; pageTop: number; height: number } => m !== null && m.height > 0)
         .map((m) => [m.id, { id: m.id, top: m.pageTop - dragViewportTop + dragStartScrollY, height: m.height }]),
     );
-    frames = [...logicalFrames]
-      .sort((a, b) => a.top - b.top)
-      .map((f) => measuredById.get(f.id) ?? f);
+    frames = calibrateLogicalFrames(logicalFrames, measuredById);
     frame = frames.find((f) => f.id === spec.id);
   } else {
     const measuredFrame = measured.find((m): m is { id: string; pageTop: number; height: number } => m !== null && m.id === spec.id);
@@ -478,10 +608,15 @@ async function beginDrag(spec: DragSpec, via: "pointer" | "pan") {
     return;
   }
   dragFrames.set(frames);
-  const firstRow = frames[0];
-  const lastRow = frames[frames.length - 1];
+  let minTop = frames[0].top;
+  let maxBottom = frames[0].top + frames[0].height;
+  for (let i = 1; i < frames.length; i++) {
+    if (frames[i].top < minTop) minTop = frames[i].top;
+    const bottom = frames[i].top + frames[i].height;
+    if (bottom > maxBottom) maxBottom = bottom;
+  }
   dragListBounds = logicalFrames?.length
-    ? { top: firstRow.top - DRAG_ARM_DISTANCE, bottom: lastRow.top + lastRow.height + DRAG_ARM_DISTANCE }
+    ? { top: minTop - DRAG_ARM_DISTANCE, bottom: maxBottom + DRAG_ARM_DISTANCE }
     : listBox
       ? {
           top: listBox.pagePosition.y - dragViewportTop + dragStartScrollY,
@@ -490,8 +625,7 @@ async function beginDrag(spec: DragSpec, via: "pointer" | "pan") {
       : null;
   // Edge scrolling stops once the list's last row reaches the bottom: there is
   // nothing more of this list to reveal past it.
-  const last = frames[frames.length - 1];
-  dragScrollMax = dragListFixed ? 0 : Math.max(0, last.top + last.height + 24 - dragViewportHeight);
+  dragScrollMax = dragListFixed ? 0 : Math.max(0, maxBottom + 24 - dragViewportHeight);
   dragStartPointerY = Number.isFinite(lastPointerY)
     ? lastPointerY
     : Number.isFinite(armY)
@@ -512,7 +646,9 @@ function syncDragPosition() {
   if (!d || !Number.isFinite(lastPointerY) || !Number.isFinite(dragStartPointerY)) return;
   const row = rowAnims.get(animKey(d.list, d.id));
   if (!row) return;
-  row.dragY.set(lastPointerY - dragStartPointerY + (activeDragScrollY() - dragStartScrollY));
+  const nextY = lastPointerY - dragStartPointerY + (activeDragScrollY() - dragStartScrollY);
+  row.dragYValue = nextY;
+  row.dragY.set(nextY);
 }
 
 /** Where `pageY` would drop the row: the midpoint of each measured row cuts it in two. */
@@ -521,11 +657,6 @@ function updateDragTarget(pageY: number) {
   const frames = dragFrames();
   if (!d || !frames.length || !Number.isFinite(pageY)) return;
   const contentY = pageY - dragViewportTop + activeDragScrollY();
-  if (
-    dragListBounds &&
-    (contentY < dragListBounds.top - DRAG_ARM_DISTANCE || contentY > dragListBounds.bottom + DRAG_ARM_DISTANCE)
-  )
-    return;
   const others = frames.filter((f) => f.id !== d.id);
   let insertion = others.length;
   for (let i = 0; i < others.length; i++) {
@@ -547,17 +678,41 @@ function updateDragTarget(pageY: number) {
     dropTarget.set(null);
     return;
   }
-  // Lay the new order on the slots the list has now: each slot keeps the gap
-  // that follows it in the real layout, so rows of different heights land
-  // without overlapping (a project section's `pt-1` belongs to its position).
+  // Lay the new order on the slots the list has now: small uniform spacing
+  // (e.g. a workspace project's `pt-1` or persona gap) belongs to the slot
+  // position, while larger inter-frame gaps come from nested non-draggable
+  // rows (`recent-child:`, `workspace-child:`, expanded folder rows) that
+  // travel WITH their parent item `frames[i].id`.
   const heightOf = new Map(frames.map((f) => [f.id, f.height]));
+  const rawGaps: number[] = [];
+  let minRowHeight = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < frames.length; i++) {
+    if (frames[i].height > 0 && frames[i].height < minRowHeight) minRowHeight = frames[i].height;
+    if (i + 1 < frames.length) {
+      rawGaps.push(Math.max(0, frames[i + 1].top - (frames[i].top + frames[i].height)));
+    }
+  }
+  const slotGapThreshold = Number.isFinite(minRowHeight) ? minRowHeight * 0.5 : 14;
+  let slotGap = Number.POSITIVE_INFINITY;
+  for (const g of rawGaps) {
+    if (g < slotGapThreshold && g < slotGap) slotGap = g;
+  }
+  if (!Number.isFinite(slotGap)) slotGap = 0;
+  const trailingOf = new Map<string, number>();
+  for (let i = 0; i < frames.length; i++) {
+    const explicit = frames[i].trailing;
+    if (explicit !== undefined) trailingOf.set(frames[i].id, Math.max(0, explicit));
+    else if (i < rawGaps.length) trailingOf.set(frames[i].id, Math.max(0, rawGaps[i] - slotGap));
+    else trailingOf.set(frames[i].id, 0);
+  }
   const tops = new Map<string, number>();
   let top = frames[0].top;
   for (let p = 0; p < order.length; p++) {
     const id = order[p];
     tops.set(id, top);
-    const gap = frames[p + 1] ? Math.max(0, frames[p + 1].top - (frames[p].top + frames[p].height)) : 0;
-    top += (heightOf.get(id) ?? frames[p].height) + gap;
+    const rowH = heightOf.get(id) ?? frames[p].height;
+    const trail = trailingOf.get(id) ?? 0;
+    top += rowH + trail + (p + 1 < order.length ? slotGap : 0);
   }
   dragTargetSet = true;
   dragTargetBefore = before;
@@ -580,6 +735,11 @@ export function finishDrag(commit: boolean) {
   const frames = untracked(dragFrames);
   const shifts = untracked(dragShifts);
   const targetTop = dragDropTop;
+  // Invalidate any in-flight `beginDrag` measure and clear lingering touch/pan holds.
+  activeStartGen = 0;
+  dragStartGen++;
+  touchOwner = null;
+  for (const row of rowAnims.values()) row.resetPan();
   stopEdgeScroll();
   dragListFixed = false;
   resetDragGeometry();
@@ -594,18 +754,21 @@ export function finishDrag(commit: boolean) {
     return;
   }
   if (!d) {
+    settleGeneration++;
     batch(() => {
-      settleState.set(null);
       dragFrames.set([]);
       dragShifts.set({});
       dragTargetSet = false;
+      dragTargetBefore = null;
       dragDropTop = null;
       dropTarget.set(null);
     });
+    forceIdleSettle();
     disarmMouseDrag();
     return;
   }
   const gen = ++settleGeneration;
+  clearSettleWatchdog();
   let ids: string[] | null = null;
   let delta = 0;
   const dragged = rowAnims.get(animKey(d.list, d.id));
@@ -628,11 +791,18 @@ export function finishDrag(commit: boolean) {
       const row = rowAnims.get(key);
       if (!row) continue;
       rebased.set(key, row);
-      if (f.id === d.id) row.dragY.setOffset(-delta);
-      else row.shift.setOffset(-(shifts[f.id] ?? 0));
+      if (f.id === d.id) {
+        row.dragYOffset = -delta;
+        row.dragY.setOffset(-delta);
+      } else {
+        const shiftOffset = -(shifts[f.id] ?? 0);
+        row.shiftOffset = shiftOffset;
+        row.shift.setOffset(shiftOffset);
+      }
     }
     const settle = { list: d.list, targets: { ...shifts } };
     batch(() => {
+      settlingLift.set({ list: d.list, id: d.id, gen });
       settleState.set(settle);
       dragFrames.set([]);
       dragShifts.set({});
@@ -646,15 +816,10 @@ export function finishDrag(commit: boolean) {
     const currentDragged = rowAnims.get(animKey(d.list, d.id));
     if (currentDragged === dragged) {
       finishLift(dragged, delta, gen);
-    } else if (currentDragged) {
-      void currentDragged.dragY.stop();
-      void currentDragged.lift.stop();
-      currentDragged.dragY.setOffset(0);
-      currentDragged.dragY.set(0);
-      currentDragged.lift.set(0);
-      currentDragged.liftTarget = 0;
-      currentDragged.liftRun = Promise.resolve({ finished: true });
-      currentDragged.setLifted(false);
+    } else {
+      settlingLift.set(null);
+      if (currentDragged) hardResetRow(currentDragged);
+      hardResetRow(dragged);
     }
     let targetsChanged = false;
     const jobs: Promise<unknown>[] = [];
@@ -666,11 +831,7 @@ export function finishDrag(commit: boolean) {
       if (row !== rebased.get(key)) {
         // The row remounted during `writeOrder()`, losing its `setOffset` rebase:
         // keep it parked at its new natural slot instead of springing onto a neighbor.
-        void row.shift.stop();
-        row.shift.setOffset(0);
-        row.shift.set(0);
-        row.shiftTarget = 0;
-        row.shiftRun = Promise.resolve({ finished: true });
+        hardResetRow(row);
         if (settle.targets[f.id] !== 0) {
           settle.targets[f.id] = 0;
           targetsChanged = true;
@@ -680,21 +841,27 @@ export function finishDrag(commit: boolean) {
       jobs.push(
         rowSpring(row, shifts[f.id] ?? 0).then(() => {
           if (gen !== settleGeneration) return;
-          row.shift.flattenOffset();
+          row.shift.setOffset(0);
+          row.shift.set(0);
+          row.shiftOffset = 0;
           row.shiftTarget = 0;
+          row.shiftRun = Promise.resolve({ finished: true });
         }),
       );
     }
     if (jobs.length) {
+      if (!reduceMotion()) armSettleWatchdog(gen);
       if (targetsChanged && untracked(settleState) === settle) {
         settleState.set({ list: settle.list, targets: { ...settle.targets } });
       }
       void Promise.all(jobs).then(() => {
         if (gen !== settleGeneration) return;
         settleState.set(null);
+        clearWatchdogIfIdle();
       });
     } else {
       settleState.set(null);
+      clearWatchdogIfIdle();
     }
     return;
   }
@@ -702,6 +869,7 @@ export function finishDrag(commit: boolean) {
   const homeTargets: Record<string, number> = {};
   for (const f of frames) if (f.id !== d.id) homeTargets[f.id] = 0;
   batch(() => {
+    settlingLift.set(dragged ? { list: d.list, id: d.id, gen } : null);
     settleState.set(frames.some((f) => f.id !== d.id) ? { list: d.list, targets: homeTargets } : null);
     dragFrames.set([]);
     dragShifts.set({});
@@ -711,7 +879,14 @@ export function finishDrag(commit: boolean) {
     dropTarget.set(null);
     rowDrag.set(null);
   });
-  if (dragged && rowAnims.get(animKey(d.list, d.id)) === dragged) finishLift(dragged, 0, gen);
+  const currentDragged = rowAnims.get(animKey(d.list, d.id));
+  if (dragged && currentDragged === dragged) {
+    finishLift(dragged, 0, gen);
+  } else {
+    settlingLift.set(null);
+    if (currentDragged) hardResetRow(currentDragged);
+    if (dragged) hardResetRow(dragged);
+  }
   const homeJobs: Promise<unknown>[] = [];
   for (const f of frames) {
     if (f.id === d.id) continue;
@@ -720,18 +895,24 @@ export function finishDrag(commit: boolean) {
     homeJobs.push(
       rowSpring(row, 0).then(() => {
         if (gen !== settleGeneration) return;
-        row.shift.flattenOffset();
+        row.shift.setOffset(0);
+        row.shift.set(0);
+        row.shiftOffset = 0;
         row.shiftTarget = 0;
+        row.shiftRun = Promise.resolve({ finished: true });
       }),
     );
   }
   if (homeJobs.length) {
+    if (!reduceMotion()) armSettleWatchdog(gen);
     void Promise.all(homeJobs).then(() => {
       if (gen !== settleGeneration) return;
       settleState.set(null);
+      clearWatchdogIfIdle();
     });
   } else {
     settleState.set(null);
+    clearWatchdogIfIdle();
   }
 }
 
@@ -741,15 +922,26 @@ function finishLift(row: RowAnim, delta: number, gen: number) {
   if (reduceMotion()) {
     row.dragY.setOffset(0);
     row.dragY.set(0);
-    void liftDone.then(() => {
-      if (gen === settleGeneration) row.setLifted(false);
-    });
+    row.dragYOffset = 0;
+    row.dragYValue = 0;
+    row.lift.set(0);
+    row.liftTarget = 0;
+    row.liftRun = Promise.resolve({ finished: true });
+    if (gen === settleGeneration) {
+      settlingLift.set(null);
+      clearWatchdogIfIdle();
+    }
     return;
   }
+  armSettleWatchdog(gen);
   void Promise.all([row.dragY.spring(delta, DROP_SPRING), liftDone]).then(() => {
     if (gen !== settleGeneration) return;
-    row.dragY.flattenOffset();
-    row.setLifted(false);
+    row.dragY.setOffset(0);
+    row.dragY.set(0);
+    row.dragYOffset = 0;
+    row.dragYValue = 0;
+    settlingLift.set(null);
+    clearWatchdogIfIdle();
   });
 }
 
@@ -757,8 +949,8 @@ function finishLift(row: RowAnim, delta: number, gen: number) {
 export function endMouseDrag() {
   // A touch's press-up is the pan telling the row it took the gesture, not the finger letting go.
   if (isTouchHeld()) return;
-  if (rowDrag() && dragVia === "pointer") finishDrag(true);
-  else if (!rowDrag()) disarmMouseDrag();
+  if (rowDrag()) finishDrag(true);
+  else disarmMouseDrag();
 }
 
 /** A mouse move over the sidebar tree: arms a held row past the threshold, then tracks the drop. */
@@ -781,9 +973,10 @@ export function sidebarDragMove(e: MouseEvent) {
         else if (Math.max(sideways, Math.abs(e.pagePosition.y - arm.y)) > DRAG_ARM_DISTANCE) void beginDrag(arm.spec, "pointer");
       }
     }
-    if (rowDrag() && dragVia === "pointer") {
-      if (rowDrag()?.split && isPointInWorkspace(e.pagePosition.x, e.pagePosition.y)) {
-        handoffSidebarToSplit(rowDrag()!.split!, e.pagePosition.x, e.pagePosition.y);
+    const active = rowDrag();
+    if (active) {
+      if (active.split && isPointInWorkspace(e.pagePosition.x, e.pagePosition.y)) {
+        handoffSidebarToSplit(active.split, e.pagePosition.x, e.pagePosition.y);
         return;
       }
       if (activeZone) {
@@ -800,8 +993,9 @@ export function sidebarDragMove(e: MouseEvent) {
     }
   } else if (e.pressedButton === null) {
     // The button let go where no release was heard (a drag released off window).
-    if (rowDrag() && dragVia === "pointer") finishDrag(true);
-    else if (!rowDrag()) disarmMouseDrag();
+    touchOwner = null;
+    if (rowDrag()) finishDrag(true);
+    else disarmMouseDrag();
   }
 }
 
@@ -845,7 +1039,7 @@ export function zoneDragTouches(spec: () => DragSpec) {
         return;
       }
       const arm = mouseArm;
-      if (!rowDrag() && !dragStarting && arm && arm.spec.list === own.list && arm.spec.id === own.id) {
+      if (!rowDrag() && !isDragStarting() && arm && arm.spec.list === own.list && arm.spec.id === own.id) {
         if (!Number.isFinite(arm.x)) arm.x = e.pageX;
         if (!Number.isFinite(arm.y)) arm.y = e.pageY;
         if (Math.max(Math.abs(e.pageX - arm.x), Math.abs(e.pageY - arm.y)) > DRAG_ARM_DISTANCE) void beginDrag(arm.spec, "pointer");
@@ -869,10 +1063,37 @@ export function _sidebarDragDebug() {
     lastPointerY,
     bounds: dragListBounds,
     target: dropTarget(),
+    shifts: dragShifts(),
+    dropTop: dragDropTop,
     settle: settleState(),
+    settlingLift: settlingLift(),
+    dragVia,
+    dragStarting: isDragStarting(),
     touchHeld: isTouchHeld(),
     rowAnimKeys: [...rowAnims.keys()],
   };
+}
+
+/** Test-only synchronous readout of each mounted `DropRow`'s live animation channels and flags. */
+export function _sidebarDragRowStates(list?: string) {
+  return [...rowAnims.values()]
+    .filter((r) => list === undefined || r.list === list)
+    .map((r) => ({
+      list: r.list,
+      id: r.id,
+      lifted: r.isLifted(),
+      live: r.isLive(),
+      panActive: r.isPanActive(),
+      shiftTarget: r.shiftTarget,
+      shiftOffset: r.shiftOffset,
+      dragY: r.dragYValue + r.dragYOffset,
+      liftTarget: r.liftTarget,
+    }));
+}
+
+/** Test-only hook to override `dropRows` measurement refs when testing logical-vs-measured calibration. */
+export function _registerTestDropRow(list: string, id: string, ref: ViewRef | null) {
+  registerDropRow(list, id, ref);
 }
 
 /** Shared touch-responder wiring for `DropRow` (also exported for deterministic touch-escape regression tests). */
@@ -994,23 +1215,33 @@ export function DropRow(props: {
 }) {
   const spec = (): DragSpec => ({ list: props.list, id: props.id, ...(props.split ? { split: props.split() } : {}) });
   const dragging = () => rowDrag()?.list === props.list && rowDrag()?.id === props.id;
+  const lifted = () => dragging() || (settlingLift()?.list === props.list && settlingLift()?.id === props.id);
+  /** Whether this row has anything moving: the drag's list, a drop settling, or its own flight home. */
+  const live = () => rowDrag()?.list === props.list || settleState()?.list === props.list || lifted();
   const shift = createAnimatedValue(0);
   const dragY = createAnimatedValue(0);
   const lift = createAnimatedValue(0);
-  const lifted = signal(false);
+  let panActive = false;
   const row: RowAnim = {
     list: props.list,
     id: props.id,
     shift,
     dragY,
     lift,
-    setLifted: (on) => lifted.set(on),
+    isLifted: () => untracked(lifted),
+    isLive: () => untracked(live),
+    isPanActive: () => panActive,
+    resetPan: () => {
+      panActive = false;
+    },
     shiftTarget: 0,
+    shiftOffset: 0,
     shiftRun: Promise.resolve({ finished: true }),
+    dragYValue: 0,
+    dragYOffset: 0,
     liftTarget: 0,
     liftRun: Promise.resolve({ finished: true }),
   };
-  let panActive = false;
   const touch = _createDropRowTouchHandlers({
     list: () => props.list,
     id: () => props.id,
@@ -1028,14 +1259,17 @@ export function DropRow(props: {
       registerDropRow(row.list, row.id, null, dropRef);
       dropRef = null;
     }
+    const activeLift = untracked(settlingLift);
+    if (activeLift?.list === row.list && activeLift.id === row.id && !rowAnims.has(animKey(row.list, row.id))) {
+      settlingLift.set(null);
+      clearWatchdogIfIdle();
+    }
     void shift.stop();
     void dragY.stop();
     void lift.stop();
   });
   const liftScale = lift.interpolate({ inputRange: [0, 1], outputRange: [1, 1.03] });
   const liftOpacity = lift.interpolate({ inputRange: [0, 1], outputRange: [1, 0.95] });
-  /** Whether this row has anything moving: the drag's list, a drop settling, or its own flight home. */
-  const live = () => rowDrag()?.list === props.list || settleState()?.list === props.list || lifted();
   const liveStyle = () => {
     if (!live()) return undefined;
     return {
@@ -1058,12 +1292,25 @@ export function DropRow(props: {
   });
   effect(() => {
     const on = dragging();
+    const activeLift = lifted();
     untracked(() => {
       if (on) {
-        lifted.set(true);
         void rowLift(row, 1);
-      } else if (lifted()) {
+      } else if (activeLift) {
         void rowLift(row, 0);
+      } else {
+        // Hard fail-safe invariant: once neither dragging nor settling its lift,
+        // a row can never retain residual lift, dragY offset, or stale pan state.
+        void row.dragY.stop();
+        void row.lift.stop();
+        row.dragY.setOffset(0);
+        row.dragY.set(0);
+        row.dragYOffset = 0;
+        row.dragYValue = 0;
+        row.lift.set(0);
+        row.liftTarget = 0;
+        row.liftRun = Promise.resolve({ finished: true });
+        panActive = false;
       }
     });
   });
@@ -1091,9 +1338,11 @@ export function DropRow(props: {
       pan={{ x: panX, y: panY }}
       panActivation={{ activeOffsetX: DRAG_CLAIM_X, failOffsetY: DRAG_CLAIM_X }}
       onPanStart={() => {
-        panActive = true;
         if (splitDrag()) return;
-        if (rowDrag()?.list === props.list && rowDrag()?.id === props.id) dragVia = "pan";
+        const active = rowDrag();
+        if (active && (active.list !== props.list || active.id !== props.id)) return;
+        panActive = true;
+        if (active) dragVia = "pan";
         else void beginDrag(spec(), "pan");
         startEdgeScroll();
       }}

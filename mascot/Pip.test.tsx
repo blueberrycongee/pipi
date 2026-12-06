@@ -1,5 +1,19 @@
+import { signal } from "nsh";
 import { expect, open, test, type App } from "nsh/test";
-import { LISTENING_MIN_SIZE, pipListeningMotionPlan, pipMotionPlan, type PipMotionPlan } from "./Pip";
+import { LayerActive } from "../ui/motion";
+import { SurfaceActiveContext } from "../views/PipAdornments";
+import { BOUNDS, COAT_IDS, GRID, pip, tailPivot, type Mood } from "./geometry";
+import {
+  _pipStaticDrawAuditForTest,
+  _setPipMotionObserver,
+  _setPipShapesForTest,
+  LISTENING_MIN_SIZE,
+  Pip,
+  pipListeningMotionPlan,
+  pipMotionPlan,
+  type PipMotionPlan,
+  type PipMotionProbe,
+} from "./Pip";
 
 const bodyIterations = (body: PipMotionPlan["body"]) => (typeof body === "object" ? body.iterations ?? 1 : 1);
 
@@ -332,4 +346,139 @@ test("custom photo avatar acquires listening host lazily (0 native nodes while s
   expect(allocCount(reduced)).toBe(0);
   expect(reduced.count("id:persona-listening-note")).toBe(0);
   expect(events(reduced).length).toBe(0);
+});
+
+const ALL_MOODS: readonly Mood[] = ["idle", "think", "work", "write", "happy", "error", "sleep"];
+
+test("Pip.tsx binds zero AnimatedValues inside any Canvas draw() callback and keeps layer geometry invariant", () => {
+  // Verify every compiled Canvas drawing function in Pip.tsx never reads any AnimatedValue.
+  const audit = _pipStaticDrawAuditForTest();
+  expect(audit.liveSource).not.toContain("globalAlpha");
+  expect(audit.liveSource).not.toContain(".rotate(");
+  expect(audit.liveSource).not.toContain("lids.mul");
+  expect(audit.liveSource).not.toContain("phonesDrop)");
+  expect(audit.stillSource).not.toContain("globalAlpha");
+  for (const fnSource of [audit.drawShapeSource, audit.drawEighthNoteSource]) {
+    expect(fnSource).not.toMatch(/\b(?:lids|tail|tailDeg|phones|phonesDrop|noteGate|notePhase)\b|\.mul\(|globalAlpha/);
+  }
+
+  for (const coat of COAT_IDS) {
+    const [px, py] = tailPivot(coat);
+    expect(px).toBeGreaterThan(0);
+    expect(px).toBeLessThan(GRID);
+    expect(py - BOUNDS.y).toBeGreaterThan(0);
+    expect(py - BOUNDS.y).toBeLessThan(BOUNDS.h);
+    for (const mood of ALL_MOODS) {
+      const shapes = pip(mood, coat);
+      // Every wag shape comes before all non-wag shapes so the tail sits behind the body.
+      let seenNonWag = false;
+      const lidYs = new Set<number>();
+      for (const shape of shapes) {
+        const isWag = shape.kind === "path" && Boolean(shape.wag);
+        if (isWag) expect(seenNonWag).toBe(false);
+        else seenNonWag = true;
+        if (shape.kind === "ellipse" && shape.lid) lidYs.add(shape.cy);
+      }
+      // Every blinking eye ellipse in a pose shares one vertical center, so GPU scaleY matches per-ellipse ry scaling.
+      expect(lidYs.size).toBeLessThanOrEqual(1);
+    }
+  }
+});
+
+test("PipLive mounts static GPU layers accurately for idle, sleep, think, work, and listening headphones", async () => {
+  const app = await open("../dev/PipMoodStage.tsx", {
+    width: 520,
+    height: 240,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+  });
+
+  // Idle: body, tail, and blinking lids layer mounted; no headphones.
+  expect(app.count("id:pip-body")).toBe(1);
+  expect(app.count("id:pip-tail")).toBe(1);
+  expect(app.count("id:pip-lids")).toBe(1);
+  expect(app.count("id:pip-phones-back")).toBe(0);
+  expect(app.count("id:pip-phones-front")).toBe(0);
+  expect(app.count("id:pip-note")).toBe(0);
+
+  // Sleep uses stroked line eyes (no lid ellipses), so pip-lids unmounts cleanly.
+  await app.press("id:mood-sleep");
+  await app.wait(60);
+  expect(app.count("id:pip-body")).toBe(1);
+  expect(app.count("id:pip-tail")).toBe(1);
+  expect(app.count("id:pip-lids")).toBe(0);
+
+  // Think remounts pip-lids and blinks via GPU scaleY on `lids`.
+  await app.press("id:mood-think");
+  await app.wait(60);
+  expect(app.count("id:pip-lids")).toBe(1);
+
+  // Listening mounts back headband, front cups, and floating note; switching to work unmounts all three.
+  await app.press("id:mood-idle");
+  await app.press("id:toggle-music");
+  await app.press("id:toggle-listening");
+  await app.wait(5000);
+  expect(app.count("id:pip-phones-back")).toBe(1);
+  expect(app.count("id:pip-phones-front")).toBe(1);
+  expect(app.count("id:pip-note")).toBe(1);
+
+  await app.press("id:mood-work");
+  await app.wait(400);
+  expect(app.count("id:pip-phones-back")).toBe(0);
+  expect(app.count("id:pip-phones-front")).toBe(0);
+  expect(app.count("id:pip-note")).toBe(0);
+});
+
+test("a tailless coat skips tail wag keyframes while keeping body motion active", () => {
+  const runProbe = (tailless: boolean) => {
+    let tailCalls = 0;
+    let bodyCalls = 0;
+    const starts: string[] = [];
+    if (tailless) {
+      _setPipShapesForTest((mood, coat) => pip(mood, coat).filter((shape) => !(shape.kind === "path" && shape.wag)));
+    }
+    _setPipMotionObserver((event) => {
+      if (event.type === "probe") {
+        const probe: PipMotionProbe = event.probe;
+        const origKeyframes = probe.tail.keyframes.bind(probe.tail);
+        probe.tail.keyframes = ((...args: Parameters<typeof probe.tail.keyframes>) => {
+          tailCalls++;
+          return origKeyframes(...args);
+        }) as typeof probe.tail.keyframes;
+        const origPlay = probe.body.play.bind(probe.body);
+        probe.body.play = ((...args: Parameters<typeof probe.body.play>) => {
+          bodyCalls++;
+          return origPlay(...args);
+        }) as typeof probe.body.play;
+      }
+      if (event.type === "start") starts.push(event.mood);
+    });
+    try {
+      const mounted = signal(true);
+      const active = signal(true);
+      <If when={mounted()}>
+        <LayerActive.Provider value={active}>
+          <SurfaceActiveContext.Provider value={{ key: 99, active }}>
+            <Pip size={96} mood="work" coat="ghost" />
+          </SurfaceActiveContext.Provider>
+        </LayerActive.Provider>
+      </If>;
+      mounted.set(false);
+    } finally {
+      _setPipShapesForTest(null);
+      _setPipMotionObserver(null);
+    }
+    return { tailCalls, bodyCalls, starts };
+  };
+
+  const withTail = runProbe(false);
+  expect(withTail.starts).toContain("work");
+  expect(withTail.tailCalls).toBe(1);
+  expect(withTail.bodyCalls).toBe(1);
+
+  const withoutTail = runProbe(true);
+  expect(withoutTail.starts).toContain("work");
+  expect(withoutTail.tailCalls).toBe(0);
+  expect(withoutTail.bodyCalls).toBe(1);
 });

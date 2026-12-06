@@ -1,5 +1,5 @@
 import { cleanup, createAnimatedValue, effect, reduceMotion, untracked, View } from "nsh";
-import { CHAT_STAGE, isTouchLayout } from "../lib/layout";
+import { chatStage, isTouchLayout } from "../lib/layout";
 import type { ExtensionUiAnswer, ExtensionUiForm } from "../pi/protocol";
 import { EASING } from "../ui/motion";
 import { PipAvatarBadge, type PipPresenceScope } from "./PipPresence";
@@ -55,7 +55,7 @@ export function PersonaQuestionBubble(props: {
   const entrance = { opacity, transform: [{ translateY }, { scale }] };
 
   return (
-    <View testID="persona-question-row" class={`${CHAT_STAGE} select-none pb-[1.5px] pt-3.5`}>
+    <View testID="persona-question-row" class={`${chatStage(true)} select-none pb-[1.5px] pt-3.5`}>
       <View class={`flex-row items-end ${isTouchLayout() ? "" : "gap-3"}`}>
         <If when={!isTouchLayout()}>
           <View class="w-7 shrink-0 pb-0.5" style={entrance}>

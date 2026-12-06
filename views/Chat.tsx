@@ -6,7 +6,7 @@ import { edgeStep, edgeTarget } from "../lib/edge-scroll";
 import { basename, tildePath } from "../lib/format";
 import { activeLanguage, tr, tf, tp } from "../lib/i18n";
 import { collectTranscriptImages, fileUriToPath } from "../lib/media";
-import { CHAT_STAGE, compactLayout, hapticSelection, shortChatKeyboardViewport, topBarHeight } from "../lib/layout";
+import { CHAT_STAGE, compactLayout, hapticSelection, shortChatKeyboardViewport, topBarHeight, topVeilHeight } from "../lib/layout";
 import { glassDuringResize } from "../lib/resize";
 import { TRANSCRIPT_HEAD_FADE, transcriptMask } from "../lib/scroll-mask";
 import { markPacersSeeded } from "../lib/stream-pacer";
@@ -140,6 +140,7 @@ import {
   turnSay,
 } from "./Rows";
 import { HEADER_BAND, HeaderBand, PaneVeil } from "./Wallpaper";
+import { TopChrome } from "./TopChrome";
 import { DisplayProjector, displayRowIds, displayRowsChangeIndex, stableDisplayRows, type DisplayRow } from "../pi/turns";
 import { resolveAnchor } from "../lib/pip-anchors";
 import { structuralRowMaterializer } from "../lib/structural-rows";
@@ -1589,7 +1590,8 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
     return undefined;
   });
 
-  const horizonInset = () => untracked(topBarHeight) + (props?.topInset ?? 0) + HORIZON_GAP;
+  const horizonInset = () =>
+    (platform.desktop ? untracked(() => topVeilHeight(visualPersona())) : untracked(topBarHeight)) + (props?.topInset ?? 0) + HORIZON_GAP;
 
   /** Back to that prompt: it lands just under the title bar's reading horizon. */
   const jumpToPrompt = () => {
@@ -1982,8 +1984,9 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
 
   const foot = computed(() => footOf(figure(), isPersonaSession()), { equals: (a, b) => a.end === b.end });
   const visualFoot = computed(() => footOf(visualFigure(), visualPersona()), { equals: (a, b) => a.end === b.end });
-  const maskTop = computed(() => topBarHeight());
-  const maskFloatingTop = computed(() => !platform.desktop || compactLayout() || (Boolean(wallpaper()) && !HEADER_BAND));
+  const personaHeaderHovered = signal(false);
+  const maskTop = computed(() => (platform.desktop ? topVeilHeight(visualPersona()) : topBarHeight()));
+  const maskFloatingTop = computed(() => (platform.desktop ? !HEADER_BAND : true));
   const transcriptMaskImage = computed(() => transcriptMask(viewHeight(), maskTop(), visualFoot().edge, maskFloatingTop(), props?.topInset));
   effect(() => {
     noteThrowFootEnd(foot().end);
@@ -3031,7 +3034,9 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
                           contentStyle={{
                             paddingLeft: platform.desktop ? 24 : Math.max(24, safeArea().left),
                             paddingRight: platform.desktop ? 24 : Math.max(24, safeArea().right),
-                            paddingTop: topBarHeight() + (props?.topInset ?? 0) + (surface.persona ? personaHeaderClearance() : wallpaper() && !HEADER_BAND ? TRANSCRIPT_HEAD_FADE : 12),
+                            paddingTop: platform.desktop
+                              ? topVeilHeight(surface.persona) + (props?.topInset ?? 0)
+                              : topBarHeight() + (props?.topInset ?? 0) + (surface.persona ? personaHeaderClearance() : wallpaper() && !HEADER_BAND ? TRANSCRIPT_HEAD_FADE : 12),
                             paddingBottom: isActive() ? foot().end : surface.lastFootEnd,
                           }}
                           accessibilityLabel={isPresented() ? tr("Conversation", "对话") : undefined}
@@ -3124,18 +3129,28 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
       <If when={visualPersona()}>
         <PipReplyFocusLayer track={replyFocusTrack} />
       </If>
+      <Waiting show={isLeavingSession() && !hero()} />
+      <If when={platform.desktop}>
+        <HeaderBand show={visualScreen() === "transcript"} height={topVeilHeight(visualPersona())} />
+      </If>
+      <If when={currentView().name !== "doc"}>
+        <TopChrome
+          pane="primary"
+          mode={() => (visualPersona() ? "persona" : "coding")}
+          personaReading={() => visualPersona() && visualScreen() === "transcript" && stage() === undefined}
+          extraHover={personaHeaderHovered}
+        />
+      </If>
       <If when={visualPersona() && visualScreen() === "transcript" && stage() === undefined}>
         <PersonaHeader
           reading
           persona={visualPersonaSession}
           working={() => visualWorking() || isChatActive()}
           listening={() => !isSplitOpen() || focusedPane() === "primary"}
+          focused={() => isSplitOpen() && focusedPane() === "primary"}
+          onHoverChange={(on) => personaHeaderHovered.set(on)}
           drawer
         />
-      </If>
-      <Waiting show={isLeavingSession() && !hero()} />
-      <If when={platform.desktop && !compactLayout()}>
-        <HeaderBand show={visualScreen() === "transcript"} height={topBarHeight()} />
       </If>
       {/* The composer's column: the spacers over and under it are where it stands (`hero`). */}
       <View

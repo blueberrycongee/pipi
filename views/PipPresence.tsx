@@ -3,7 +3,7 @@ import type { AnimatedValue, CanvasRenderingContext2D, CompositeAnimation, JSX, 
 import { Button as BaseButton, Popover, TextView } from "nsh/base";
 import { Menu } from "nsh/desktop";
 import { activeLanguage, tf, tr } from "../lib/i18n";
-import { CHAT_STAGE, isTouchLayout, pipBubbleCaps } from "../lib/layout";
+import { chatStage, isTouchLayout, pipBubbleCaps } from "../lib/layout";
 import { glassDuringResize } from "../lib/resize";
 import { replyExcerpt } from "../lib/doc-wire";
 import { mendSettledStrongEmphasis } from "../lib/mend";
@@ -936,7 +936,7 @@ export function PipWorkingFooter(props: { anchor?: (node: ViewRef | undefined) =
   });
 
   return (
-    <View ref={(node: ViewRef) => { footNode = node; props.anchor?.(node); }} testID="pip-working-footer" class={`${CHAT_STAGE} select-none`}>
+    <View ref={(node: ViewRef) => { footNode = node; props.anchor?.(node); }} testID="pip-working-footer" class={`${chatStage(true)} select-none`}>
       <View class="overflow-hidden" style={{ height: spaceOpen() ? 36 : 0 }}>
         <View class="h-9 w-full pt-2">
           <If when={shown()}>
@@ -1154,7 +1154,7 @@ export function PipBubbleView(props: {
   };
 
   const bubblePad = () => (props.row.blocks.length > 1 || props.row.wide ? "px-4 py-3" : "px-3.5 py-2");
-  /** Text to 540pt; code, tables and media to 720pt on desktop — a wider share on touch. */
+  /** Text to 62.5%/720pt; code, tables and media to 80%/960pt on desktop — a wider share on touch. */
   const caps = () => {
     const wide = props.row.wide || Boolean(props.row.mediaOnly);
     if (!isTouchLayout()) return pipBubbleCaps(wide);

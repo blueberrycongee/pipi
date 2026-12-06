@@ -126,21 +126,28 @@ test("a blank tab comes back in the folder it was left in", async () => {
   await app.waitFor("text:What are we building?");
   await app.press("id:sidebar-workspaces >> id:sidebar-chat-workspace");
   await app.waitFor("text:What's on your mind?");
-  await app.press("id:tab-new");
+  const switchTab = async (index: number) => {
+    await app.press("id:session-pill");
+    await app.waitFor(`id:session-pill-tab-${index}`);
+    await app.press(`id:session-pill-tab-${index}`);
+  };
+  await app.press("id:session-pill");
+  await app.waitFor("id:session-pill-new-tab");
+  await app.press("id:session-pill-new-tab");
   await app.waitFor("text:What are we building?");
-  await app.press("id:tab-0");
+  await switchTab(0);
   await app.waitFor("text:What's on your mind?");
-  await app.press("id:tab-1");
+  await switchTab(1);
   await app.waitFor("text:What are we building?");
-  await app.press("id:tab-0");
+  await switchTab(0);
   await app.waitFor("text:What's on your mind?");
 
   // Moved from the chat to a project in the folder picker, the tab stays in the project.
   await app.press("text:Pi · Chat");
   await app.press("text:pip >> nth=1");
   await app.waitFor("text:What are we building?");
-  await app.press("id:tab-1");
-  await app.press("id:tab-0");
+  await switchTab(1);
+  await switchTab(0);
   await app.waitFor("text:What are we building?");
   expect(app.texts()).toContain("Pi · ~");
 });
@@ -152,14 +159,17 @@ test("the blank tab a closed chat leaves stays a chat", async () => {
   await app.type("label:Message", "make a plan");
   await app.submit("label:Message");
   await app.waitFor("text:Here is the plan.");
-  await app.press("id:tab-0 >> label:Close tab");
+  await app.rightClick("id:session-pill");
+  await app.chooseMenuItem("Close Tab");
   await app.waitFor("text:What's on your mind?");
 
   await app.rightClick("id:sidebar-recents >> text:make a plan");
   await app.chooseMenuItem("Open in New Tab");
-  await app.waitFor("id:tab-1");
+  await app.waitFor("id:session-pill-tab-count >> text:2");
   await app.waitFor("text:Here is the plan.");
-  await app.press("id:tab-0");
+  await app.press("id:session-pill");
+  await app.waitFor("id:session-pill-tab-0");
+  await app.press("id:session-pill-tab-0");
   await app.waitFor("text:What's on your mind?");
 });
 
@@ -373,8 +383,8 @@ test("renames from the title bar: a press outside commits, Escape cancels", asyn
   const app = await launch("history");
   await app.waitFor("text:Here is the plan.");
 
-  // Open the inline rename from the tab's menu and type a new name.
-  await app.rightClick("id:tab-0");
+  // Open the inline rename from the session pill's menu and type a new name.
+  await app.rightClick("id:session-pill");
   await app.chooseMenuItem("Rename…");
   await app.waitFor("label:Session name");
   await app.clear("label:Session name");
@@ -386,7 +396,7 @@ test("renames from the title bar: a press outside commits, Escape cancels", asyn
   expect(app.count("label:Session name")).toBe(0);
 
   // Escape drops the edit instead.
-  await app.rightClick("id:tab-0");
+  await app.rightClick("id:session-pill");
   await app.chooseMenuItem("Rename…");
   await app.waitFor("label:Session name");
   await app.clear("label:Session name");

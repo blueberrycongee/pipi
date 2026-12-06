@@ -83,19 +83,17 @@ test("dragging a sidebar session into the right drop zone opens a live split cha
   await app.waitFor("id:split-pane");
   await app.waitFor(`id:split-pane >> text:${NOTES}`);
 
-  // One shared 44pt strip only: the pane and its transcript start at the same
-  // top edge as the primary surface, while the ordinary session's title and
-  // controls live in the strip rather than in a second header inside the pane.
+  // Per-pane floating TopChrome: both panes align at the exact same top edge,
+  // and the split pane owns its own title pill and right-side control capsule.
   const primaryTop = app.layout("label:Conversation")!.y;
   const splitTop = app.layout("id:split-pane")!.y;
   const splitListTop = app.layout("label:Split conversation")!.y;
   expect(Math.abs(splitTop - primaryTop)).toBeLessThanOrEqual(1);
   expect(Math.abs(splitListTop - splitTop)).toBeLessThanOrEqual(1);
-  expect(app.count("id:tabbar >> id:split-pane-title")).toBe(1);
-  expect(app.count("id:split-pane >> id:split-pane-title")).toBe(0);
-  expect(app.count("id:tabbar >> id:split-swap")).toBe(1);
-  expect(app.count("id:tabbar >> id:split-promote")).toBe(1);
-  expect(app.count("id:tabbar >> id:split-close")).toBe(1);
+  expect(app.count("id:split-pane >> id:split-pane-title")).toBe(1);
+  expect(app.count("id:split-pane >> id:split-swap")).toBe(1);
+  expect(app.count("id:split-pane >> id:split-promote")).toBe(1);
+  expect(app.count("id:split-pane >> id:split-close")).toBe(1);
 
   // Primary conversation stays intact alongside the split pane.
   expect(app.count(`label:Conversation >> text:${REFACTOR}`)).toBeGreaterThan(0);
@@ -141,22 +139,22 @@ test("dragging a sidebar session to the left drop zone opens a left split, and E
   await app.waitFor(`id:split-pane >> text:${NOTES}`);
 });
 
-test("dragging a tab pill down into the workspace opens split view", async () => {
+test("dragging the session pill downward into the workspace opens split view", async () => {
   const app = await launch();
   await app.waitFor("text:What are we building?");
   await app.press(row(REFACTOR));
   await app.waitFor("label:Refactor the transcript reducer");
   await app.rightClick(row(NOTES));
   await app.chooseMenuItem("Open in New Tab");
-  await app.waitFor("id:tab-1");
+  await app.waitFor("id:session-pill-tab-count");
   await app.waitFor("label:Release notes for 0.1");
 
-  // Pull tab-0 (Refactor) downward into the right half of the workspace.
-  await app.dragAndHold("id:tab-0", { x: 540, y: 260 });
+  // Pull the active session pill (Notes) downward into the right half of the workspace.
+  await app.dragAndHold("id:session-pill", { x: 260, y: 260 });
   await app.waitFor("id:split-drop-right");
   await app.drop();
   await app.waitFor("id:split-pane");
-  await app.waitFor(`id:split-pane >> text:${REFACTOR}`);
+  await app.waitFor(`id:split-pane >> text:${NOTES}`);
 });
 
 test("dragging the resize sash tracks the pointer, double-click reset, and width floor", async () => {
@@ -218,8 +216,8 @@ test("the top strip's promote control moves a live fresh split session into the 
   await app.waitFor("id:split-pane >> text:Here is the plan.");
 
   // A brand-new split has no file or daemon id in its original target: the
-  // strip's promote action must use the controller's live session metadata.
-  await app.press("id:tabbar >> id:split-promote");
+  // split chrome's promote action must use the controller's live session metadata.
+  await app.press("id:split-pane >> id:split-promote");
   await app.waitUntil(() => app.count("id:split-pane") === 0);
   await app.waitFor(`label:Conversation >> text:${probe}`);
   await app.waitFor("label:Conversation >> text:Here is the plan.");
@@ -387,12 +385,12 @@ test("side-by-side personal agents share one header line and repeat no title in 
   const splitHeader = app.layout("id:split-pane >> id:persona-header")!;
   expect(Math.abs(primaryHeader.y - splitHeader.y)).toBeLessThanOrEqual(1);
 
-  // A persona already has its centered capsule below the shared strip, so the
-  // strip's controls stay intentionally bare instead of printing its name again.
+  // A persona already has its centered capsule in its own TopChrome, so the
+  // split pane renders no coding SessionPill title alongside its control capsule.
   expect(app.count("id:split-pane-title")).toBe(0);
-  expect(app.count("id:tabbar >> id:split-swap")).toBe(1);
-  expect(app.count("id:tabbar >> id:split-promote")).toBe(1);
-  expect(app.count("id:tabbar >> id:split-close")).toBe(1);
+  expect(app.count("id:split-pane >> id:split-swap")).toBe(1);
+  expect(app.count("id:split-pane >> id:split-promote")).toBe(1);
+  expect(app.count("id:split-pane >> id:split-close")).toBe(1);
 }, 60000);
 
 test("a personal-agent tab dragged into split keeps iMessage rendering through side and focus changes", async () => {
@@ -405,7 +403,12 @@ test("a personal-agent tab dragged into split keeps iMessage rendering through s
   await app.waitFor("label:Conversation >> text:hello Pip");
   await app.waitFor("label:Conversation >> text:Here is the plan.");
 
-  await app.dragAndHold("id:tab-0", { x: 540, y: 260 });
+  // Open a fresh coding tab, then drag Pip's open tab out of SessionPill's popover into right split.
+  await app.keyboard.press("mod+t");
+  await app.waitFor("id:session-pill");
+  await app.press("id:session-pill");
+  await app.waitFor("id:session-pill-tab-0");
+  await app.dragAndHold("id:session-pill-tab-0", { x: 340, y: 180 });
   await app.waitFor("id:split-drop-right");
   await app.drop();
   await app.waitFor("id:split-pane");
@@ -456,6 +459,7 @@ test("dragging an unstarted personal agent from the sidebar starts it in split a
   await app.press("id:split-send");
   await app.waitFor("id:split-pane >> text:hello from the sidebar drag");
   await app.waitFor("id:split-pane >> text:Here is the plan.");
+  await app.waitUntil(() => app.count("id:split-stop") === 0);
   expect(app.count("id:split-pane >> id:pip-sms-bubble")).toBeGreaterThan(0);
   expect(app.count("id:split-pane >> id:persona-header >> text:Pip")).toBe(1);
 

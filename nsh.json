@@ -1,8 +1,8 @@
 {
   "name": "pipi",
   "id": "dev.pipi.app",
-  "version": "0.2.84",
-  "build": 69,
+  "version": "0.2.85",
+  "build": 70,
   "icon": "icon.png",
   "theme": "theme.json",
   "schemes": ["pipi"],
@@ -43,7 +43,9 @@
       "composer-dark": "0 0.5px 1px rgb(0 0 0 / 0.45), 0 3px 10px -1px rgb(0 0 0 / 0.4), 0 16px 40px -10px rgb(0 0 0 / 0.5), 0 32px 72px -24px rgb(0 0 0 / 0.42), inset 0 0.5px 0 rgb(255 255 255 / 0.11), inset 0 -0.5px 0 rgb(0 0 0 / 0.35)",
       "composer-dark-focus": "0 0.5px 1px rgb(0 0 0 / 0.5), 0 4px 12px -1px rgb(0 0 0 / 0.45), 0 20px 48px -10px rgb(0 0 0 / 0.55), 0 36px 80px -24px rgb(0 0 0 / 0.48), inset 0 0.5px 0 rgb(255 255 255 / 0.14), inset 0 -0.5px 0 rgb(0 0 0 / 0.4)",
       "field": "0 1px 2px rgb(0 0 0 / 0.04), 0 4px 12px -4px rgb(0 0 0 / 0.07), inset 0 0.5px 0 rgb(255 255 255 / 0.5), inset 0 -0.5px 0 rgb(0 0 0 / 0.04)",
-      "field-dark": "0 1px 2px rgb(0 0 0 / 0.35), 0 4px 12px -4px rgb(0 0 0 / 0.4), inset 0 0.5px 0 rgb(255 255 255 / 0.08), inset 0 -0.5px 0 rgb(0 0 0 / 0.3)"
+      "field-dark": "0 1px 2px rgb(0 0 0 / 0.35), 0 4px 12px -4px rgb(0 0 0 / 0.4), inset 0 0.5px 0 rgb(255 255 255 / 0.08), inset 0 -0.5px 0 rgb(0 0 0 / 0.3)",
+      "glass": "0 1px 2px rgb(0 0 0 / 0.06), 0 6px 16px -6px rgb(0 0 0 / 0.10)",
+      "glass-dark": "0 1px 2px rgb(0 0 0 / 0.40), 0 8px 20px -8px rgb(0 0 0 / 0.50)"
     },
     "ease": {
       "out-quint": [0.22, 1, 0.36, 1],

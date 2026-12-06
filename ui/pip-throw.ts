@@ -366,7 +366,7 @@ export function clearSmsThrowTelemetry() {
 }
 
 function smsColumnWidth(state: SmsThrowSurfaceState) {
-  return chatStageWidth(state.paneWidth, state.horizontalPadding);
+  return chatStageWidth(state.paneWidth, state.horizontalPadding, true);
 }
 
 /** The single width basis shared by throw estimation and `UserRow`'s pre-layout fold decision. */

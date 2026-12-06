@@ -1,5 +1,5 @@
 import { cleanup, computed, createAnimatedValue, effect, keymap, Overlay, platform, reduceMotion, signal, Text, untracked, View } from "nsh";
-import type { ContextMenuEvent, InputRef, MouseEvent, PressEvent, ViewRef } from "nsh";
+import type { ContextMenuEvent, InputRef, KeyEvent, MouseEvent, PressEvent, ViewRef } from "nsh";
 import { Input } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 import { tr, tf } from "../lib/i18n";
@@ -782,6 +782,126 @@ function BoardPreview() {
         </View>
       )}
     </If>
+  );
+}
+
+/**
+ * A Super Agent tile in the 92pt iMessage-style sidebar rail: 76×78pt vertical
+ * centered squircle card with a 44pt circular avatar and 1-line `xs` name,
+ * solid `bg-primary` active card, working wash, unread badge, right tooltip,
+ * keyboard navigation, and drag-to-split.
+ */
+export function PersonaRailTile(props: {
+  persona: () => PersonaListEntry;
+  tileRef?: (ref: ViewRef | undefined) => void;
+  onFocus?: () => void;
+  onKeyDown?: (e: KeyEvent) => void;
+}) {
+  const persona = usePersona(props.persona);
+  const id = persona.id;
+  const entry = () => props.persona();
+  const anchor = signal<ViewRef | undefined>(undefined);
+  effect(() => {
+    const node = anchor();
+    if (!node) return;
+    const unregister = registerPersonaBirthRow(id, node);
+    if (unregister) cleanup(unregister);
+  });
+  const summary = () =>
+    [
+      persona.title(),
+      persona.working() ? tr("Working", "正在处理") : "",
+      persona.unreadCount() > 0 ? persona.unreadLabel() : "",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+  const testID = id === "default" ? "sidebar-rail-pip" : `sidebar-rail-persona-${id}`;
+  return (
+    <View
+      class="group relative h-[78px] w-[76px] shrink-0"
+      onContextMenu={(e: ContextMenuEvent) => persona.openMenu(e.pagePosition)}
+    >
+      <View
+        ref={(node: ViewRef | undefined) => props.tileRef?.(node)}
+        role="button"
+        focusable
+        captureKeys={["ArrowUp", "ArrowDown", "Enter"]}
+        testID={testID}
+        accessibilityLabel={persona.title()}
+        accessibilityState={{ selected: persona.selected() }}
+        onFocus={props.onFocus}
+        onKeyDown={props.onKeyDown}
+        onPress={(e: PressEvent) => {
+          if (persona.editing()) return;
+          persona.openRow(isModPress(e));
+        }}
+        onPressDown={(e: PressEvent) => {
+          if (!persona.editing() && !isModPress(e)) {
+            armMouseDrag({ list: "__split__", id: `rail-persona:${id}`, split: persona.splitInfo() }, e.pagePosition.y, e.pagePosition.x);
+          }
+        }}
+        onPressUp={endMouseDrag}
+        onMouseUp={persona.onMouseUp}
+        tooltip={persona.editing() ? undefined : tip(summary(), undefined, "right")}
+        class={`size-full items-center justify-center gap-1 rounded-[18px] corner-squircle px-1.5 py-2 ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} ${
+          persona.selected()
+            ? "bg-primary"
+            : "hover:bg-sidebar-accent active:bg-sidebar-accent"
+        }`}
+      >
+        <Presence
+          show={persona.working()}
+          duration={160}
+          scaleFrom={1}
+          testID={`${testID}-running`}
+          accessibilityLabel={tr("Working", "正在处理")}
+          class="pointer-events-none absolute inset-0"
+        >
+          <View
+            class={`size-full rounded-[18px] corner-squircle ${
+              persona.selected() ? "bg-primary-foreground/15" : "bg-brand/[0.11] dark:bg-brand-text/[0.16]"
+            }`}
+            accessibilityElementsHidden
+          />
+        </Presence>
+        <View
+          ref={(node: ViewRef | undefined) => anchor.set(node)}
+          class="pointer-events-none absolute size-11 opacity-0"
+        />
+        <View
+          testID={`${testID}-avatar`}
+          class={`size-11 shrink-0 items-center justify-center overflow-hidden rounded-full ${
+            entry().avatar ? "" : persona.selected() ? "bg-card/90" : "bg-sidebar-accent/55"
+          }`}
+        >
+          <PersonaAvatar
+            avatar={() => entry().avatar}
+            coat={() => personaCoatOf(entry())}
+            size={entry().avatar ? 44 : 36}
+            mood={persona.working() ? "work" : "idle"}
+            still
+          />
+        </View>
+        <Text
+          class={`max-w-full truncate text-center ${uiType("xs")} font-medium ${
+            persona.selected() ? "text-primary-foreground" : "text-muted-foreground group-hover:text-sidebar-foreground"
+          }`}
+        >
+          {persona.title()}
+        </Text>
+      </View>
+      <View class="pointer-events-none absolute right-1.5 top-1.5 flex-row items-center justify-end">
+        <Presence
+          show={persona.showUnread() && !persona.editing()}
+          duration={160}
+          testID={`${testID}-unread`}
+          accessibilityLabel={persona.unreadLabel()}
+          class="h-[16px] min-w-[16px] shrink-0 items-center justify-center rounded-full bg-brand px-1"
+        >
+          <Text class={`${uiType("2xs")} font-semibold tabular-nums text-brand-foreground`}>{persona.unreadText()}</Text>
+        </Presence>
+      </View>
+    </View>
   );
 }
 

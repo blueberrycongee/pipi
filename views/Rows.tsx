@@ -6,7 +6,7 @@ import { sourceIcon } from "../lib/automation";
 import type { AutomationReceipt } from "../lib/automation-receipt";
 import { automationOf, automationsReady, openAutomationDetail, openAutomationLink } from "../store/triggers";
 import { clip, clockTime } from "../lib/format";
-import { CHAT_PROSE_MEASURE, CHAT_STAGE, CODING_USER_BUBBLE_CAPS, SMS_USER_BUBBLE_CAPS } from "../lib/layout";
+import { CHAT_PROSE_MEASURE, chatStage, CODING_USER_BUBBLE_CAPS, SMS_USER_BUBBLE_CAPS } from "../lib/layout";
 import { activeLanguage, tr, tf, tp } from "../lib/i18n";
 import { type DocPart, replyExcerpt, splitDocMessage } from "../lib/doc-wire";
 import { edgeFadeMask } from "../lib/scroll-mask";
@@ -2340,8 +2340,13 @@ function TranscriptRowInner(props: { row: ChatRow; activityMaxHeight: number; pr
     Boolean(recallingUsers()[props.row.id]) ||
     (props.row.kind === "user" && !props.row.sms && props.row.queued === true);
 
+  const isSmsStage = () =>
+    (props.presence?.isPersona ? props.presence.isPersona() : isPersonaSession()) ||
+    props.row.kind === "pip-bubble" ||
+    (props.row.kind === "user" && Boolean(props.row.sms));
+
   const rowContent = () => (
-    <View ref={(node: ViewRef) => (cellNode = node)} class={`${CHAT_STAGE} ${spacing()}${fold.open() ? "" : " pointer-events-none"}`} style={rowStyle}>
+    <View ref={(node: ViewRef) => (cellNode = node)} class={`${chatStage(isSmsStage())} ${spacing()}${fold.open() ? "" : " pointer-events-none"}`} style={rowStyle}>
       <View style={fold.style} class={!isPipProcess() && indentedProcess() ? "pl-7" : undefined}>
         <If
           when={needsOuterPipAvatar()}

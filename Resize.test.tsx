@@ -77,7 +77,7 @@ function visibleSurfaceKey(app: App): number {
 type GlassEntry = { glassEffect?: string; backdropFilter?: string };
 type GlassSnapshot = {
   burst?: boolean;
-  tabbar?: GlassEntry;
+  topChrome?: GlassEntry;
   personaCapsule?: GlassEntry;
   sidebar?: GlassEntry;
   composer?: GlassEntry;
@@ -89,11 +89,23 @@ function readGlass(app: App): GlassSnapshot {
   return JSON.parse(app.storage()["harness.topGlass"] ?? "{}") as GlassSnapshot;
 }
 
-function expectTopGlass(app: App) {
+function expectTopGlassAtRest(app: App) {
   const glass = readGlass(app);
-  for (const surface of ["tabbar", "personaCapsule"] as const) {
-    expect(glass[surface]?.glassEffect).toBe("regular");
+  for (const surface of ["topChrome", "personaCapsule"] as const) {
     expect(glass[surface]?.backdropFilter).toBe("blur(28px) saturate(180%)");
+    if (glass[surface]?.glassEffect) expect(glass[surface]?.glassEffect).toBe("regular");
+  }
+}
+
+function expectTopGlassDuringBurst(app: App, hadNativeGlass: boolean) {
+  const glass = readGlass(app);
+  for (const surface of ["topChrome", "personaCapsule"] as const) {
+    if (hadNativeGlass) {
+      expect(glass[surface]?.glassEffect).toBe("regular");
+      expect(glass[surface]?.backdropFilter).toBe("blur(28px) saturate(180%)");
+    } else {
+      expect(glass[surface]?.backdropFilter).toBe("");
+    }
   }
 }
 
@@ -273,19 +285,21 @@ test("a split sash drag raises the resize burst while it is active", async () =>
   await app.waitUntil(() => (app.storage()["harness.resizeBurst"] ?? "") !== "1", { timeout: 1000 });
 }, 30000);
 
-test("the tab bar and persona capsule keep their glass through resize bursts", async () => {
+test("the top chrome and persona capsule respect glassDuringResize across window and split-sash resize bursts", async () => {
   const app = await launch("history", { "harness.history": PERSONA_HISTORY });
   await app.waitFor("id:sidebar-pip");
   await app.press("id:sidebar-pip");
   await app.waitFor("id:persona-header-capsule");
   await app.wait(120);
   expect(app.storage()["harness.resizeBurst"] ?? "").not.toBe("1");
-  expectTopGlass(app);
+  expectTopGlassAtRest(app);
+  const hadNativeGlass = readGlass(app).topChrome?.glassEffect === "regular";
 
   await app.setViewport(1010, 760);
   await app.waitUntil(() => (app.storage()["harness.resizeBurst"] ?? "") === "1", { timeout: 1000 });
-  expectTopGlass(app);
+  expectTopGlassDuringBurst(app, hadNativeGlass);
   await app.waitUntil(() => (app.storage()["harness.resizeBurst"] ?? "") !== "1", { timeout: 1000 });
+  expectTopGlassAtRest(app);
 
   await app.rightClick(row(NOTES));
   await app.chooseMenuItem("Split Right");
@@ -296,9 +310,10 @@ test("the tab bar and persona capsule keep their glass through resize bursts", a
 
   await app.dragAndHold("id:split-resize-sash-hit", { x: -40 });
   await app.waitUntil(() => (app.storage()["harness.resizeBurst"] ?? "") === "1", { timeout: 1000 });
-  expectTopGlass(app);
+  expectTopGlassDuringBurst(app, hadNativeGlass);
   await app.drop();
   await app.waitUntil(() => (app.storage()["harness.resizeBurst"] ?? "") !== "1", { timeout: 1000 });
+  expectTopGlassAtRest(app);
 }, 30000);
 
 test("macOS native glassEffect stays active during window resize and split-sash drag while backdropFilter-only drops", async () => {

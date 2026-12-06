@@ -23,6 +23,62 @@ export const GLASS_CLEAR: ViewStyle = {
 export const MACOS_GLASS_REGULAR: ViewStyle | undefined = platform.os === "macos" ? GLASS_REGULAR : undefined;
 export const MACOS_GLASS_CLEAR: ViewStyle | undefined = platform.os === "macos" ? GLASS_CLEAR : undefined;
 
+const GLASS_ISLAND_BLUR: ViewStyle = {
+  backdropFilter: "blur(28px) saturate(180%)",
+};
+
+/**
+ * True when running on macOS 26 (Tahoe) or newer, where `NSGlassEffectView`
+ * natively renders Liquid Glass refraction and specular rims. Handles version
+ * strings like `"26"`, `"26.0"`, `"26.1"`, and `"27.0.1"` safely.
+ */
+export function isMacos26OrNewer(os: string = platform.os, version: string = platform.version): boolean {
+  if (os !== "macos") return false;
+  const match = /^\s*(\d+)/.exec(version);
+  if (!match) return false;
+  const major = Number(match[1]);
+  return Number.isFinite(major) && major >= 26;
+}
+
+/**
+ * Native material style for floating Liquid Glass islands across all 4 tiers:
+ * - macOS >= 26: `GLASS_REGULAR` (`glassEffect: "regular"` + blur fallback).
+ * - macOS < 26: `backdropFilter`-only frosted blur.
+ * - Windows: `backdropFilter`-only frosted blur.
+ * - Linux: `undefined` (no backdrop filter).
+ */
+export function glassIslandStyleFor(os: string = platform.os, version: string = platform.version): ViewStyle | undefined {
+  if (os === "linux") return undefined;
+  if (isMacos26OrNewer(os, version)) return GLASS_REGULAR;
+  return GLASS_ISLAND_BLUR;
+}
+
+/**
+ * Surface class recipe for floating Liquid Glass islands across all 4 tiers:
+ * - macOS >= 26: shadow only — NO background color, NO border, NO `corner-squircle`
+ *   (because nsh's `decor.rs` paints background/border above `NSGlassEffectView`,
+ *   and `corner-squircle` shaves circular glass rims).
+ * - macOS < 26: hairline + translucent card tint over frosted blur.
+ * - Windows: hairline + richer frosted tint.
+ * - Linux: clean opaque card surface.
+ */
+export function glassIslandSurfaceFor(os: string = platform.os, version: string = platform.version): string {
+  if (isMacos26OrNewer(os, version)) {
+    return "shadow-glass dark:shadow-glass-dark";
+  }
+  if (os === "macos") {
+    return "border-[0.5px] border-hairline bg-card/40 shadow-glass dark:bg-card/36 dark:shadow-glass-dark";
+  }
+  if (os === "linux") {
+    return "border-[0.5px] border-hairline bg-card shadow-glass dark:bg-card dark:shadow-glass-dark";
+  }
+  return "border-[0.5px] border-hairline bg-card/78 shadow-glass dark:bg-card/74 dark:shadow-glass-dark";
+}
+
+export const GLASS_ISLAND_STYLE: ViewStyle | undefined = glassIslandStyleFor();
+export const GLASS_ISLAND_SURFACE: string = glassIslandSurfaceFor();
+export const GLASS_ISLAND_INTERACTIVE = "hover:bg-foreground/4 active:bg-foreground/8";
+
 /** Platform-tiered translucent washes laid over native glass:
  * - macOS 26: thinned tint so `NSGlassEffectView` refraction, adaptive contrast
  *   and specular rim carry the surface while keeping text/caret >= WCAG AA.

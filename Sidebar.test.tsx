@@ -1048,7 +1048,7 @@ test("a Super Agent's child sessions in its internal folder stay visible in Rece
   expect(app.count("id:sidebar-recents >> id:sidebar-child-unread")).toBe(1);
 
   await app.press("id:sidebar-recents >> text:Twitter research finished");
-  await app.waitUntil(() => app.count("id:tab-0 >> text:Twitter research finished") === 1);
+  await app.waitUntil(() => app.count("id:session-pill >> text:Twitter research finished") === 1);
   await app.waitFor("text:Here is the plan.");
   expect(app.count("id:sidebar-recents >> text:Twitter research running")).toBe(1);
   expect(app.count("id:sidebar-recents >> text:Twitter research finished")).toBe(1);
@@ -1077,8 +1077,9 @@ test("Pip's ordinary row opens the one personal agent, whose folder of notes nev
   await app.type("label:Message", "remember the sidebar check");
   await app.submit("label:Message");
   await app.waitFor("text:remember the sidebar check");
-  expect(app.count("id:tab-0 >> text:Pip")).toBe(1);
-  expect(app.count("id:tab-0 >> text:remember the sidebar check")).toBe(0);
+  await app.waitFor("id:persona-header-capsule");
+  expect(app.count("id:persona-header-capsule >> text:Pip")).toBe(1);
+  expect(app.count("id:persona-header-capsule >> text:remember the sidebar check")).toBe(0);
 
   // Away and back: the same Pip, not a second one.
   await app.press("id:sidebar-recents >> text:Fix QuickJS GC mark phase");
@@ -1174,7 +1175,7 @@ test("collapsed workspace running dot stays steady across every 16ms frame durin
   // Tab 1: open another pipi session in a new tab and start a long background run.
   await app.rightClick("id:sidebar-workspaces >> text:Refactor the transcript reducer");
   await app.chooseMenuItem("Open in New Tab");
-  await app.waitFor("id:tab-1");
+  await app.waitFor("id:session-pill-tab-count >> text:2");
   await app.waitUntil(() => weight(app, "id:sidebar-workspaces >> text:Refactor the transcript reducer") > 400);
   await app.type("label:Message", "long work in pipi");
   await app.submit("label:Message");
@@ -1183,7 +1184,7 @@ test("collapsed workspace running dot stays steady across every 16ms frame durin
   // Tab 2: open an nsh session in a new tab so pipi's run is parked in the background.
   await app.rightClick("id:sidebar-workspaces >> text:Fix QuickJS GC mark phase");
   await app.chooseMenuItem("Open in New Tab");
-  await app.waitFor("id:tab-2");
+  await app.waitFor("id:session-pill-tab-count >> text:3");
   await app.waitUntil(() => weight(app, "id:sidebar-workspaces >> text:Fix QuickJS GC mark phase") > 400);
 
   // Collapse both pipi and Recent so the collapsed pipi folder row carries the running dot.
@@ -1192,7 +1193,9 @@ test("collapsed workspace running dot stays steady across every 16ms frame durin
   await app.waitUntil(() => app.count("id:sidebar-project-running") === 1);
 
   // Switch back to Tab 0 (cold saved session in pipi): startingHere must not hide the collapsed running dot.
-  await app.press("id:tab-0");
+  await app.press("id:session-pill");
+  await app.waitFor("id:session-pill-tab-0");
+  await app.press("id:session-pill-tab-0");
   const seen = await frames(app, () => ({
     runningDot: app.count("id:sidebar-project-running"),
     pipiCollapsed: app.count("label:Expand pipi"),
@@ -1329,7 +1332,7 @@ test("a worktree delegation is live under its real project at once, with protoco
   // Opening the fileless worktree session attaches in its checkout, but the
   // project list still records only the repository it belongs to.
   await app.press("id:sidebar-recents >> text:Live worktree task");
-  await app.waitUntil(() => app.count("id:tab-0 >> text:Live worktree task") === 1);
+  await app.waitUntil(() => app.count("id:session-pill >> text:Live worktree task") === 1);
   const workspaces = JSON.parse(app.storage()["pipi.prefs.v1"] ?? "{}").workspaces ?? [];
   expect(workspaces).toContain(baseCwd);
   expect(workspaces.some((path: string) => path.includes("/.pipi-worktrees/"))).toBe(false);
@@ -1971,7 +1974,7 @@ test("an already-open session that asynchronously lands past batch 1 expands the
 
   // Open the child before it appears in pipi's folderUnits (batch count stays 1).
   await app.press("id:sidebar-recents >> text:Late hydrated child");
-  await app.waitUntil(() => app.count("id:tab-0 >> text:Late hydrated child") === 1);
+  await app.waitUntil(() => app.count("id:session-pill >> text:Late hydrated child") === 1);
   expect(app.count("id:sidebar-workspaces >> text:Async session 10")).toBe(0);
 
   // Once topology places the already-open child inside unit index 9, pipi expands to batch 2 automatically.

@@ -10,20 +10,20 @@ const REFACTOR = "Refactor the transcript reducer";
 const NOTES = "Release notes for 0.1";
 const row = (title: string) => `id:sidebar-recents >> text:${title}`;
 
-function expectSplitBelowTabBar(app: App) {
-  const bar = app.layout("id:tabbar");
+function expectSplitTopChromeAligned(app: App) {
+  const primaryBar = app.layout("id:top-chrome-strip");
+  const splitBar = app.layout("id:split-top-chrome-strip");
   const pane = app.layout("id:split-pane");
   const sash = app.layout("id:split-resize-sash");
   const hit = app.layout("id:split-resize-sash-hit");
-  expect(bar).toBeTruthy();
+  expect(primaryBar).toBeTruthy();
+  expect(splitBar).toBeTruthy();
   expect(pane).toBeTruthy();
   expect(sash).toBeTruthy();
   expect(hit).toBeTruthy();
-  const bottom = bar!.y + bar!.height;
-  for (const box of [pane!, sash!, hit!]) {
-    expect(box.y).toBeGreaterThanOrEqual(bottom - 0.5);
-    expect(box.y).toBeLessThanOrEqual(bottom + 0.5);
-  }
+  expect(Math.abs(primaryBar!.y - splitBar!.y)).toBeLessThanOrEqual(0.5);
+  expect(Math.abs(primaryBar!.height - splitBar!.height)).toBeLessThanOrEqual(0.5);
+  expect(Math.abs(pane!.y - sash!.y)).toBeLessThanOrEqual(0.5);
   expect(hit!.height).toBeGreaterThan(100);
 }
 
@@ -64,12 +64,12 @@ test("split drop zones and side-by-side chat screenshots", async () => {
       await app.waitFor("id:split-pane");
       await app.waitFor(`id:split-pane >> text:${NOTES}`);
       await app.wait(220);
-      expectSplitBelowTabBar(app);
+      expectSplitTopChromeAligned(app);
       await app.screenshot(`.nsh/shots/split-chat-${withWallpaper ? "wallpaper-" : ""}${colorScheme}.png`);
 
       await app.press("id:split-swap");
       await app.waitFor("label:Left split pane");
-      expectSplitBelowTabBar(app);
+      expectSplitTopChromeAligned(app);
       await app.screenshot(`.nsh/shots/split-chat-${withWallpaper ? "wallpaper-" : ""}${colorScheme}-left.png`);
     }
   }

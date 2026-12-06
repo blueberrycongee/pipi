@@ -2,7 +2,8 @@ import { cleanup, computed, createAnimatedValue, effect, platform, reduceMotion,
 import { Button as BaseButton, Input, Popover } from "nsh/base";
 import { tr } from "../lib/i18n";
 import type { CoatId } from "../mascot/geometry";
-import { topBarHeight } from "../lib/layout";
+import { paneTopInset, TITLE_BAR_HEIGHT, VEIL_HEIGHT_PERSONA } from "../lib/layout";
+import { glassDuringResize } from "../lib/resize";
 import type { DaemonSession } from "../pi/daemon";
 
 import {
@@ -23,7 +24,7 @@ import { personaDrawerOpen, setPersonaDrawerOpen } from "../store/triggers";
 import { Button, IconButton } from "../ui/Button";
 import { Icon, type IconName } from "../ui/Icon";
 import { appForeground, EASING, LayerActive, popupHiddenStyle, popupLeavingStyle, popupStyle } from "../ui/motion";
-import { FIELD_SURFACE, FOCUS_RING, GLASS_REGULAR, LIQUID_GLASS_ANDROID, LIQUID_GLASS_IOS, LIQUID_GLASS_STYLE, LIQUID_GLASS_SURFACE, POPUP, PRESS } from "../ui/styles";
+import { FIELD_SURFACE, FOCUS_RING, GLASS_ISLAND_INTERACTIVE, GLASS_ISLAND_STYLE, GLASS_ISLAND_SURFACE, LIQUID_GLASS_ANDROID, LIQUID_GLASS_IOS, LIQUID_GLASS_STYLE, LIQUID_GLASS_SURFACE, POPUP, PRESS } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { uiHeight, uiRowHeight, uiType } from "../ui/typography";
 
@@ -40,14 +41,13 @@ import {
   type PersonaEngineAdapter,
 } from "./PersonaEnginePanel";
 
-const AVATAR_SIZE = 48;
-const MASCOT_SIZE = 38;
-const NAME_HEIGHT = 28;
-const STACK_GAP = 5;
+const AVATAR_SIZE = 44;
+const MASCOT_SIZE = 34;
+const NAME_HEIGHT = 24;
+const AVATAR_OVERLAP = -4;
 const HEADER_TOP = 6;
-const HEADER_BOTTOM_GAP = 12;
 
-const identityHeight = () => AVATAR_SIZE + STACK_GAP + uiRowHeight(NAME_HEIGHT);
+const identityHeight = () => AVATAR_SIZE + AVATAR_OVERLAP + uiRowHeight(NAME_HEIGHT);
 
 /**
  * On a phone the identity rides the conversation's own bar, between the way
@@ -58,16 +58,12 @@ const ON_BAR = !platform.desktop;
 const BAR_TOP = 8;
 const BAR_HEIGHT = 44;
 const headerHeight = () => (ON_BAR ? BAR_HEIGHT : identityHeight());
-const headerTop = (inset?: number) => (ON_BAR ? safeArea().top + BAR_TOP : (inset ?? topBarHeight()) + HEADER_TOP);
+const headerTop = (inset?: number) => (ON_BAR ? safeArea().top + BAR_TOP : (inset ?? paneTopInset()) + HEADER_TOP);
 
-/** Room a persona conversation leaves under the title bar for the floating identity. */
+/** Room a persona conversation leaves below the 44pt strip line for the floating identity and top veil. */
 export function personaHeaderClearance() {
-  return ON_BAR ? 12 : HEADER_TOP + identityHeight() + HEADER_BOTTOM_GAP;
+  return ON_BAR ? 12 : VEIL_HEIGHT_PERSONA - TITLE_BAR_HEIGHT;
 }
-
-/** Native Liquid Glass on macOS, a frosted fallback on Windows, and a solid surface on Linux. */
-const PILL_GLASS =
-  platform.os === "macos" ? GLASS_REGULAR : platform.os === "windows" ? { backdropFilter: "blur(24px) saturate(170%)" } : undefined;
 
 /** The main conversation's capsule, which toggles the drawer: a press on it is never a press outside the drawer. */
 let drawerCapsule: ViewRef | undefined;
@@ -80,20 +76,6 @@ function probePersonaCapsuleStyle(style: ViewStyle): ViewStyle {
   personaCapsuleGlassProbe.glassEffect = style.glassEffect ?? "";
   personaCapsuleGlassProbe.backdropFilter = style.backdropFilter ?? "";
   return style;
-}
-
-function capsuleSurface(active: boolean) {
-  const tint =
-    platform.os === "linux"
-      ? "bg-popover"
-      : platform.os === "windows"
-        ? active
-          ? "bg-popover/88 dark:bg-popover/84"
-          : "bg-popover/76 dark:bg-popover/72"
-        : active
-          ? "bg-popover/58 dark:bg-popover/56"
-          : "bg-popover/46 dark:bg-popover/44";
-  return `rounded-full border-[0.5px] ${active ? "border-hairline-hover" : "border-hairline"} shadow-field transition-colors duration-200 ease-out-quint motion-reduce:transition-none dark:shadow-field-dark ${tint}`;
 }
 
 /** Compact summary of the active personal agent's engine, model, thinking depth, and model configs. */
@@ -377,6 +359,10 @@ export function PersonaHeader(props: {
    * over the whole window.
    */
   drawer?: boolean;
+  /** Subtle focus dot shown on the name plate when split view is open and this pane is focused. */
+  focused?: () => boolean;
+  /** Notifies the enclosing `TopChrome` when the pointer enters or leaves the floating identity. */
+  onHoverChange?: (hovered: boolean) => void;
 }) {
   const panelOpen = signal(false);
   const hovered = signal(false);
@@ -426,6 +412,7 @@ export function PersonaHeader(props: {
   const driveHover = (on: boolean) => {
     if (hovered() === on) return;
     hovered.set(on);
+    props.onHoverChange?.(on);
     void hoverAmount.stop();
     if (reduceMotion()) {
       hoverAmount.set(on ? 1 : 0);
@@ -434,6 +421,7 @@ export function PersonaHeader(props: {
     void hoverAmount.timing(on ? 1 : 0, { duration: 180, easing: EASING.entrance });
   };
   cleanup(() => {
+    if (untracked(hovered)) props.onHoverChange?.(false);
     void hoverAmount.stop();
     void chevronProgress.stop();
   });
@@ -450,10 +438,10 @@ export function PersonaHeader(props: {
     void chevronProgress.timing(open ? 1 : 0, { duration: 180, easing: EASING.out });
   });
 
-  const active = () => hovered() || (!props.drawer && panelOpen());
   const photo = () => Boolean(persona()?.avatar);
   const playful = () => hovered() && !photo();
   const coat = () => personaCoatOf(persona());
+  const islandStyle = () => glassDuringResize(GLASS_ISLAND_STYLE);
 
   const capsuleLift = hoverAmount.interpolate({ inputRange: [0, 1], outputRange: [0, -0.75] });
   const avatarLift = hoverAmount.interpolate({ inputRange: [0, 1], outputRange: [0, -1.5] });
@@ -511,11 +499,10 @@ export function PersonaHeader(props: {
         tooltip={props.drawer ? tip(tr("Super Agent Panel", "Super Agent 面板"), "mod+shift+i", "bottom") : undefined}
         onPress={props.drawer ? () => setPersonaDrawerOpen(!personaDrawerOpen()) : undefined}
         class="pointer-events-auto items-center"
-        style={{ gap: STACK_GAP }}
       >
         <View
-          class={`relative size-12 ${capsuleSurface(active())}`}
-          style={{ ...(PILL_GLASS ?? {}), transform: [{ translateY: avatarLift }, { scale: avatarScale }] }}
+          class={`relative z-10 size-11 rounded-full ${GLASS_ISLAND_SURFACE}`}
+          style={{ ...(islandStyle() ?? {}), transform: [{ translateY: avatarLift }, { scale: avatarScale }] }}
         >
           <View testID="persona-header-avatar-frame" class="size-full items-center justify-center overflow-hidden rounded-full">
             <View class="size-full items-center justify-center" style={playful() ? undefined : headerListening.swayStyle()}>
@@ -535,11 +522,17 @@ export function PersonaHeader(props: {
         </View>
         <View
           testID="persona-header-name"
-          class={`${uiHeight(NAME_HEIGHT)} max-w-60 flex-row items-center ${props.drawer ? "px-3" : "pl-3 pr-2"} ${capsuleSurface(active())}`}
-          style={probePersonaCapsuleStyle({ ...(PILL_GLASS ?? {}), transform: [{ translateY: capsuleLift }] })}
+          class={`${uiHeight(NAME_HEIGHT)} max-w-60 flex-row items-center rounded-full pl-3 pr-2 transition-colors duration-200 ease-out-quint motion-reduce:transition-none ${GLASS_ISLAND_SURFACE} ${GLASS_ISLAND_INTERACTIVE}`}
+          style={probePersonaCapsuleStyle({ ...(islandStyle() ?? {}), marginTop: AVATAR_OVERLAP, transform: [{ translateY: capsuleLift }] })}
         >
+          <If when={props.focused?.()}>
+            <View testID="persona-header-focus-dot" class="mr-1.5 size-1.5 shrink-0 rounded-full bg-brand" />
+          </If>
           <Text class={`max-w-48 truncate text-center ${uiType("sm")} font-medium text-foreground`}>{title()}</Text>
-          <If when={!props.drawer}>
+          <If
+            when={!props.drawer}
+            else={<Icon name="chevronRight" size={10} tone="subtle" class="ml-0.5 shrink-0" />}
+          >
             <View testID="persona-header-chevron" class="ml-1 size-4 shrink-0 items-center justify-center" style={{ transform: [{ rotate: chevronRotate }] }}>
               <Icon name="chevronDown" size={11} tone="subtle" />
             </View>
@@ -553,7 +546,7 @@ export function PersonaHeader(props: {
     <If when={Boolean(persona()) && props.reading !== false}>
       <View
         testID="persona-header"
-        class="pointer-events-none absolute inset-x-0 z-20 items-center"
+        class={`pointer-events-none absolute inset-x-0 ${ON_BAR ? "z-20" : "z-30"} items-center`}
         style={{ top: headerTop(props.topInset) }}
       >
         <View

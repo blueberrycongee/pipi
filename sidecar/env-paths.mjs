@@ -7,6 +7,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
 
 // What a parent sidecar already read — the login PATH, the system proxy —
 // handed down so this process does not stop to read them again. Ours alone:
@@ -547,6 +548,75 @@ export function expandedPathEnv() {
  */
 export function pipiNodeExecutable() {
   return process.execPath;
+}
+
+const ENV_PATHS_DIR = path.dirname(fileURLToPath(import.meta.url));
+
+function isExecutableFile(file, windows = process.platform === "win32") {
+  if (!file) return false;
+  try {
+    const stat = fs.statSync(file);
+    if (!stat.isFile()) return false;
+    return windows || (stat.mode & 0o111) !== 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolves the native C99 `pipi-mcp-stdio` proxy executable when available.
+ * Checks (1) explicit `PIPI_MCP_STDIO_BIN` override (or `"node"`/`"none"`/`"0"`/`"false"` to force JS fallback),
+ * (2) beside `pipiNodeExecutable()` (`Contents/Resources/nsh/runtime/` or copied `<dataDir>/runtime/<leaf>/`),
+ * (3) packaged bundle `runtime/` relative to `assets/sidecar`, and (4) local dev build outputs.
+ */
+export function resolveMcpStdioBinary({
+  env = process.env,
+  nodeExecutable = pipiNodeExecutable(),
+  sidecarDir = ENV_PATHS_DIR,
+  platform = process.platform,
+} = {}) {
+  const windows = platform === "win32";
+  const binaryName = windows ? "pipi-mcp-stdio.exe" : "pipi-mcp-stdio";
+  const override = typeof env?.PIPI_MCP_STDIO_BIN === "string" ? env.PIPI_MCP_STDIO_BIN.trim() : "";
+  if (override) {
+    const lowered = override.toLowerCase();
+    if (lowered === "0" || lowered === "false" || lowered === "none" || lowered === "node") return undefined;
+    if (isExecutableFile(override, windows)) return override;
+  }
+  const candidates = [];
+  if (nodeExecutable) candidates.push(path.join(path.dirname(nodeExecutable), binaryName));
+  if (sidecarDir) {
+    candidates.push(
+      path.join(sidecarDir, "..", "..", "runtime", binaryName),
+      path.join(sidecarDir, "..", ".nsh", "runtime", binaryName),
+      path.join(sidecarDir, "..", "native", "bin", binaryName),
+    );
+  }
+  for (const candidate of candidates) {
+    if (isExecutableFile(candidate, windows)) return candidate;
+  }
+  return undefined;
+}
+
+/**
+ * Returns `{ command, args }` for launching the stdio MCP proxy: prefers the
+ * zero-dependency native `pipi-mcp-stdio` binary and falls back cleanly to
+ * `[pipiNodeExecutable(), mcpStdioScript]` when unavailable (e.g. OTA-only JS
+ * updates or platforms without a prebuilt binary).
+ */
+export function resolveMcpStdioCommand({
+  env = process.env,
+  nodeExecutable = pipiNodeExecutable(),
+  sidecarDir = ENV_PATHS_DIR,
+  mcpStdioScript = path.join(sidecarDir, "pipi-mcp-stdio.mjs"),
+  platform = process.platform,
+} = {}) {
+  const nativeBin = resolveMcpStdioBinary({ env, nodeExecutable, sidecarDir, platform });
+  if (nativeBin) return { command: nativeBin, args: [] };
+  if (mcpStdioScript && fs.existsSync(mcpStdioScript)) {
+    return { command: nodeExecutable, args: [mcpStdioScript] };
+  }
+  return undefined;
 }
 
 export function agentDirPath() {

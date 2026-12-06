@@ -75,7 +75,7 @@ import { sidebarMetrics } from "./views/Sidebar";
 import { chatSurfaceParking } from "./views/Chat";
 import { personaCapsuleGlassProbe } from "./views/PersonaHeader";
 import { personaDrawerProbe } from "./views/PersonaInfoDrawer";
-import { tabBarGlassProbe } from "./views/TabBar";
+import { topChromeGlassProbe } from "./views/TopChrome";
 import { clearPipReply, pipMessageMenu } from "./store/pip-interactions";
 import { docSyncProbe } from "./store/doc-assistant";
 import { floatingLayerProbe } from "./ui/Reveal";
@@ -303,7 +303,7 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
         "harness.topGlass",
         JSON.stringify({
           burst,
-          tabbar: { ...tabBarGlassProbe },
+          topChrome: { ...topChromeGlassProbe },
           personaCapsule: { ...personaCapsuleGlassProbe },
           sidebar: { ...sidebarGlassProbe },
           composer: { ...composerGlassProbe },
