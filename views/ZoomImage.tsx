@@ -1,5 +1,5 @@
 import { cleanup, createAnimatedValue, effect, Image, platform, reduceMotion, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
-import type { KeyEvent, PinchEvent, PressEvent, ViewRef, ViewStyle, WheelEvent } from "nsh";
+import type { GestureResponderEvent, KeyEvent, PinchEvent, PressEvent, ViewRef, ViewStyle, WheelEvent } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import { tr, tf } from "../lib/i18n";
 import { fitImageBox, type ImageDimensions } from "../lib/image-size";
@@ -90,7 +90,7 @@ export function ZoomImage(props: {
     if (props.box) return props.box;
     const s = stageSize();
     // Reserve clean side gutters for circular prev/next buttons so controls never cover the fitted photo.
-    const padX = hasGallery() ? 120 : 36;
+    const padX = platform.desktop ? (hasGallery() ? 120 : 36) : 16;
     const padY = 28;
     const maxWidth = Math.max(160, Math.floor(s.width - padX));
     const maxHeight = Math.max(120, Math.floor(s.height - padY));
@@ -333,6 +333,23 @@ export function ZoomImage(props: {
     drag = undefined;
   }
 
+  let touchActive = false;
+
+  function onTouchStart(e: GestureResponderEvent) {
+    touchActive = true;
+    interrupt();
+    drag = { x: e.locationX, y: e.locationY, tx, ty, moved: false };
+  }
+
+  function onTouchMove(e: GestureResponderEvent) {
+    if (drag) moveDrag(e.locationX, e.locationY);
+  }
+
+  function onTouchEnd() {
+    touchActive = false;
+    endDrag();
+  }
+
   function onPress(e: PressEvent) {
     if (drag?.moved) return;
     const now = Date.now();
@@ -451,6 +468,7 @@ export function ZoomImage(props: {
           onPinch={onPinch}
           onPress={onPress}
           onPressDown={(e) => {
+            if (touchActive) return;
             interrupt();
             drag = { x: e.position.x, y: e.position.y, tx, ty, moved: false };
           }}
@@ -461,6 +479,10 @@ export function ZoomImage(props: {
             if (e.pressedButton !== "left") return endDrag();
             moveDrag(e.position.x, e.position.y);
           }}
+          onTouchStart={onTouchStart}
+          onTouchMove={onTouchMove}
+          onTouchEnd={onTouchEnd}
+          onTouchCancel={onTouchEnd}
           onKeyDown={onKeyDown}
           onFocus={() => {
             focused = true;
@@ -529,6 +551,7 @@ export function ZoomImage(props: {
           onPinch={onPinch}
           onPress={onPress}
           onPressDown={(e) => {
+            if (touchActive) return;
             interrupt();
             drag = { x: e.position.x, y: e.position.y, tx, ty, moved: false };
           }}
@@ -539,6 +562,10 @@ export function ZoomImage(props: {
             if (e.pressedButton !== "left") return endDrag();
             moveDrag(e.position.x, e.position.y);
           }}
+          onTouchStart={onTouchStart}
+          onTouchMove={onTouchMove}
+          onTouchEnd={onTouchEnd}
+          onTouchCancel={onTouchEnd}
           onKeyDown={onKeyDown}
           onFocus={() => {
             focused = true;
@@ -559,24 +586,34 @@ export function ZoomImage(props: {
               opacity: measurementHidden() ? 0 : imageOpacity,
             }}
           >
-            <Image
-              src={props.src}
-              style={{ width: contentBox().width, height: contentBox().height, objectFit: "contain" }}
-              accessibilityLabel={props.title}
-              onLoad={(e) => {
-                if (e.size.width > 0 && e.size.height > 0) {
-                  const dims = { width: e.size.width, height: e.size.height };
-                  measured.set(dims);
-                  props.onMeasureNatural?.(dims);
-                }
-              }}
-              onError={() => {
-                if (!waitingForNatural) return;
-                waitingForNatural = false;
-                measurementHidden.set(false);
-                imageOpacity.set(1);
-              }}
-            />
+            <If
+              when={Boolean(props.src)}
+              else={
+                <View class="size-full items-center justify-center bg-secondary/25">
+                  <Icon name="image" size={28} tone="muted-foreground" />
+                  <Text class={`mt-2 ${uiType("sm")} text-muted-foreground`}>{tr("Loading image…", "正在载入图片…")}</Text>
+                </View>
+              }
+            >
+              <Image
+                src={props.src}
+                style={{ width: contentBox().width, height: contentBox().height, objectFit: "contain" }}
+                accessibilityLabel={props.title}
+                onLoad={(e) => {
+                  if (e.size.width > 0 && e.size.height > 0) {
+                    const dims = { width: e.size.width, height: e.size.height };
+                    measured.set(dims);
+                    props.onMeasureNatural?.(dims);
+                  }
+                }}
+                onError={() => {
+                  if (!waitingForNatural) return;
+                  waitingForNatural = false;
+                  measurementHidden.set(false);
+                  imageOpacity.set(1);
+                }}
+              />
+            </If>
           </View>
         </View>
 

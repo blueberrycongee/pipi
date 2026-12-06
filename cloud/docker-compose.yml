@@ -1,0 +1,48 @@
+# Self-hosted pipi relay server.
+#
+# Quick start (single-user, zero-email secret auth):
+#   PIPI_CLOUD_SECRET="$(openssl rand -hex 24)" docker compose -f cloud/docker-compose.yml up -d
+#
+# Put behind Caddy (`cloud/Caddyfile.example`), Nginx, or Cloudflare Tunnel for HTTPS/WSS.
+services:
+  pipi-relay:
+    build:
+      context: ..
+      dockerfile: cloud/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "${PIPI_CLOUD_PORT:-8787}:8787"
+    environment:
+      PORT: "8787"
+      HOST: "0.0.0.0"
+      PIPI_CLOUD_DATA: "/data"
+      # Set a strong shared secret for single-user sign-in (no email provider needed):
+      PIPI_CLOUD_SECRET: "${PIPI_CLOUD_SECRET:-}"
+      PIPI_CLOUD_SECRET_ACCOUNT: "${PIPI_CLOUD_SECRET_ACCOUNT:-owner@self-hosted}"
+      # Set to 1 when running behind Caddy/Nginx/reverse proxy so X-Forwarded-For is trusted:
+      PIPI_CLOUD_PROXY: "${PIPI_CLOUD_PROXY:-1}"
+      # Optional email OTP mode (multi-user):
+      PIPI_CLOUD_ALLOW: "${PIPI_CLOUD_ALLOW:-}"
+      RESEND_API_KEY: "${RESEND_API_KEY:-}"
+      PIPI_MAIL_FROM: "${PIPI_MAIL_FROM:-}"
+      PIPI_MAIL_WEBHOOK: "${PIPI_MAIL_WEBHOOK:-}"
+      # Multi-region discovery shown by /healthz and /v1/endpoints:
+      PIPI_REGION: "${PIPI_REGION:-hk}"
+      PIPI_CLOUD_VERSION: "${PIPI_CLOUD_VERSION:-0.1.0}"
+      PIPI_PUBLIC_URL: "${PIPI_PUBLIC_URL:-}"
+      # Comma-separated alternates, e.g. edge=https://edge.example.com,eu=https://relay-eu.example.com
+      PIPI_RELAY_PEERS: "${PIPI_RELAY_PEERS:-}"
+      # iOS Universal Links (comma-separated TeamID-prefixed app IDs):
+      PIPI_APPLE_APP_IDS: "${PIPI_APPLE_APP_IDS:-}"
+      # APNs token auth. Leave empty to disable real delivery; APNS_DRY_RUN=1 records signed requests.
+      APNS_KEY_P8: "${APNS_KEY_P8:-}"
+      APNS_KEY_PATH: "${APNS_KEY_PATH:-}"
+      APNS_KEY_ID: "${APNS_KEY_ID:-}"
+      APNS_TEAM_ID: "${APNS_TEAM_ID:-}"
+      APNS_BUNDLE_ID: "${APNS_BUNDLE_ID:-}"
+      APNS_DRY_RUN: "${APNS_DRY_RUN:-}"
+    volumes:
+      - pipi-relay-data:/data
+
+volumes:
+  pipi-relay-data:

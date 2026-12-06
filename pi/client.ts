@@ -6,6 +6,11 @@ export interface Exit {
   code?: number | null;
   signal?: string | null;
   error?: string | null;
+  /**
+   * The pipe to the process went, not the process: a device's connection to the computer was lost
+   * (`remote/client.ts`), and the session daemon there still has the session and whatever it was doing.
+   */
+  linkLost?: boolean;
   /** The daemon asked for this exit — a stop that had to kill, an unload, a shutdown. Not a death to recover from. */
   expected?: boolean;
 }

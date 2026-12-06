@@ -23,12 +23,17 @@ const DAEMON = path.join(__dirname, "pipi-daemon.mjs");
 
 const FINGERPRINT_FILES = [
   "pipi-daemon.mjs",
+  "mobile-beta.mjs",
   "daemon-client.mjs",
   "daemon-link.mjs",
   "message-edits.mjs",
   "message-edits-core.mjs",
   "sync-log.mjs",
   "remote-scope.mjs",
+  "remote-protocol.mjs",
+  "push-crypto.mjs",
+  "cloud-race.mjs",
+  "mesh-client.mjs",
   "triggers.mjs",
   "external-agent.mjs",
   "external-bridge-host.mjs",
@@ -93,6 +98,104 @@ export function desktopAppDaemonHome(platform = process.platform, env = process.
 }
 
 const instanceFile = (home) => path.join(home || defaultHome(), "daemon.json");
+const spawnLockDir = (home) => path.join(home || defaultHome(), "daemon.spawn.lock");
+const spawnLockOwnerFile = (lock) => path.join(lock, "owner.json");
+const SPAWN_LOCK_STALE_MS = 30_000;
+
+function spawnLockProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === "EPERM";
+  }
+}
+
+async function inspectSpawnLock(lock) {
+  try {
+    const stat = await fsp.lstat(lock);
+    let owner;
+    if (stat.isDirectory()) {
+      try {
+        const parsed = JSON.parse(await fsp.readFile(spawnLockOwnerFile(lock), "utf8"));
+        if (typeof parsed?.token === "string" && parsed.token) owner = parsed;
+      } catch {}
+    }
+    return { stat, owner, isDirectory: stat.isDirectory() };
+  } catch {
+    return undefined;
+  }
+}
+
+function spawnLockStale(state) {
+  if (!state) return false;
+  const pid = Number(state.owner?.pid);
+  if (Number.isInteger(pid) && pid > 0 && !spawnLockProcessAlive(pid)) return true;
+  return Date.now() - state.stat.mtimeMs >= SPAWN_LOCK_STALE_MS;
+}
+
+async function clearStaleSpawnLock(lock) {
+  const state = await inspectSpawnLock(lock);
+  if (!state || !spawnLockStale(state)) return false;
+  const ownerKey = state.owner ? `${state.owner.pid}:${state.owner.token}:${state.owner.createdAt}` : "";
+  try {
+    if (!state.isDirectory) {
+      await fsp.rm(lock, { force: true });
+      return true;
+    }
+    const current = await inspectSpawnLock(lock);
+    const currentKey = current?.owner ? `${current.owner.pid}:${current.owner.token}:${current.owner.createdAt}` : "";
+    if (!current?.isDirectory || current.stat.dev !== state.stat.dev || current.stat.ino !== state.stat.ino || currentKey !== ownerKey) return false;
+    await fsp.rm(spawnLockOwnerFile(lock), { force: true });
+    await fsp.rmdir(lock);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function acquireSpawnLock(home) {
+  const lock = spawnLockDir(home);
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      await fsp.mkdir(home, { recursive: true, mode: 0o700 });
+      await fsp.mkdir(lock);
+    } catch (error) {
+      if (error?.code !== "EEXIST") return false;
+      if (!(await inspectSpawnLock(lock))) continue;
+      if (!(await clearStaleSpawnLock(lock))) return false;
+      continue;
+    }
+    const owner = { pid: process.pid, token: crypto.randomBytes(12).toString("hex"), createdAt: Date.now() };
+    try {
+      await fsp.writeFile(spawnLockOwnerFile(lock), `${JSON.stringify(owner)}\n`, { mode: 0o600, flag: "wx" });
+    } catch {
+      await fsp.rmdir(lock).catch(() => undefined);
+      return false;
+    }
+    const verify = await inspectSpawnLock(lock);
+    if (verify?.owner?.token !== owner.token) return false;
+    return owner;
+  }
+  return false;
+}
+
+async function releaseSpawnLock(home, owner) {
+  const lock = spawnLockDir(home);
+  if (owner?.token) {
+    const state = await inspectSpawnLock(lock);
+    if (state?.owner) {
+      if (state.owner.token !== owner.token) return;
+      await fsp.rm(spawnLockOwnerFile(lock), { force: true }).catch(() => undefined);
+    } else if (state && !state.isDirectory) {
+      return;
+    }
+  } else {
+    await fsp.rm(spawnLockOwnerFile(lock), { force: true }).catch(() => undefined);
+  }
+  await fsp.rmdir(lock).catch(() => undefined);
+}
 
 function pathExists(fsLike, file) {
   try {
@@ -469,36 +572,55 @@ export async function connectDaemon({ home, kind = "ui", timeoutMs = 8000, clien
   };
   let data = await readInstance(resolvedHome);
   let spawned = false;
+  let spawnLockOwner;
   let upgradedOnce = false;
-  for (;;) {
-    if (data) {
-      try {
-        const conn = await tryConnect(data);
-        if (expectedFingerprint && !upgradedOnce && data.fingerprint !== expectedFingerprint) {
-          upgradedOnce = true;
-          const res = await probeAndMaybeUpgrade(conn, data, resolvedHome, kind, helloExtras, raw);
-          if (res.upgraded) {
-            data = await readInstance(resolvedHome);
-            if (!data || data.fingerprint !== expectedFingerprint) {
-              data = undefined;
-              spawned = false;
-            }
-            continue;
-          }
-          return markStaleDaemon(raw ? res.channel : attachReplayBuffer(res.channel, res.replay), data, expectedFingerprint);
+  try {
+    for (;;) {
+      if (data) {
+        if (spawnLockOwner) {
+          const owner = spawnLockOwner;
+          spawnLockOwner = undefined;
+          await releaseSpawnLock(resolvedHome, owner);
         }
-        return raw ? wireRaw(conn, data.token, kind, helloExtras) : wire(conn, data.token, kind, helloExtras);
-      } catch {
-        data = undefined; // stale instance file — the daemon is gone
+        try {
+          const conn = await tryConnect(data);
+          if (expectedFingerprint && !upgradedOnce && data.fingerprint !== expectedFingerprint) {
+            upgradedOnce = true;
+            const res = await probeAndMaybeUpgrade(conn, data, resolvedHome, kind, helloExtras, raw);
+            if (res.upgraded) {
+              data = await readInstance(resolvedHome);
+              if (!data || data.fingerprint !== expectedFingerprint) {
+                data = undefined;
+                spawned = false;
+              }
+              continue;
+            }
+            return markStaleDaemon(raw ? res.channel : attachReplayBuffer(res.channel, res.replay), data, expectedFingerprint);
+          }
+          return raw ? wireRaw(conn, data.token, kind, helloExtras) : wire(conn, data.token, kind, helloExtras);
+        } catch {
+          data = undefined; // stale instance file — the daemon is gone
+          spawned = false;
+        }
       }
+      if (!spawned) {
+        if (!spawnLockOwner) spawnLockOwner = await acquireSpawnLock(resolvedHome);
+        if (spawnLockOwner) {
+          spawnDaemon(resolvedHome);
+          spawned = true;
+        }
+      }
+      if (Date.now() > deadline) throw new Error("pipi daemon did not come up");
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      data = await readInstance(resolvedHome);
     }
-    if (!spawned) {
-      spawnDaemon(resolvedHome);
-      spawned = true;
+  } catch (error) {
+    if (spawnLockOwner) {
+      const owner = spawnLockOwner;
+      spawnLockOwner = undefined;
+      await releaseSpawnLock(resolvedHome, owner);
     }
-    if (Date.now() > deadline) throw new Error("pipi daemon did not come up");
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    data = await readInstance(resolvedHome);
+    throw error;
   }
 }
 

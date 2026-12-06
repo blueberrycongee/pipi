@@ -1979,3 +1979,84 @@ test("an already-open session that asynchronously lands past batch 1 expands the
   expect(app.count("id:sidebar-workspaces >> text:Async session 10")).toBe(1);
   expect(app.count("id:sidebar-workspace-sessions-more")).toBe(0);
 });
+
+test("singleEmpty stays hidden while viewing a Super Agent when the sole workspace has sessions, and centers below Super Agents when truly empty", async () => {
+  const now = Date.now();
+  const projectCwd = "/Users/pip/code/pipi";
+  const hermesPersona = {
+    id: "s_hermes",
+    persona: true,
+    personaId: "hermes",
+    title: "Hermes Agent",
+    titleLocked: true,
+    agentId: "pi",
+    cwd: "/Users/pip/.pipi/personas/hermes",
+    depth: 0,
+    status: "idle",
+    unread: false,
+    createdAt: now - 60_000,
+    lastActive: now - 60_000,
+  };
+  const projectSessions = [
+    { path: "/sessions/sole-1.jsonl", id: "sole-1", name: "Audit auth token refresh", firstMessage: "", messageCount: 6, created: now - 120_000, modified: now - 120_000 },
+    { path: "/sessions/sole-2.jsonl", id: "sole-2", name: "Fix sidebar overlay", firstMessage: "", messageCount: 4, created: now - 60_000, modified: now - 60_000 },
+  ];
+
+  // Case 1: Single workspace has saved sessions while active Super Agent persona folder has none (savedSessions() === []).
+  const populated = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.sessions": "[]",
+      "harness.workspaceSessions": JSON.stringify({ [projectCwd]: projectSessions }),
+      "harness.daemonSessions": JSON.stringify([personaRecord(now), hermesPersona]),
+      "pipi.prefs.v1": JSON.stringify({
+        workspaces: [projectCwd],
+        activeWorkspace: projectCwd,
+        collapsedWorkspaces: [],
+        sidebarOpen: true,
+      }),
+    },
+  });
+  await populated.waitFor("text:What are we building?");
+  await populated.waitFor("id:sidebar-workspaces >> text:Audit auth token refresh");
+  expect(populated.count("text:No sessions here yet.")).toBe(0);
+
+  await populated.press("id:sidebar-persona-hermes");
+  await populated.waitUntil(() => populated.accessibility("id:sidebar-persona-hermes")?.selected === true);
+  expect(populated.count("id:sidebar-workspaces >> text:Audit auth token refresh")).toBe(1);
+  expect(populated.count("id:sidebar-workspaces >> text:Fix sidebar overlay")).toBe(1);
+  expect(populated.count("text:No sessions here yet.")).toBe(0);
+
+  // Case 2: Truly empty single-folder install still shows the watermark, centered below Super Agents.
+  const empty = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.sessions": "[]",
+      "harness.workspaceSessions": JSON.stringify({ [projectCwd]: [] }),
+      "harness.daemonSessions": JSON.stringify([personaRecord(now), hermesPersona]),
+      "pipi.prefs.v1": JSON.stringify({
+        workspaces: [projectCwd],
+        activeWorkspace: projectCwd,
+        collapsedWorkspaces: [],
+        sidebarOpen: true,
+      }),
+    },
+  });
+  await empty.waitFor("text:What are we building?");
+  await empty.waitFor("text:No sessions here yet.");
+  expect(empty.count("text:No sessions here yet.")).toBe(1);
+
+  const personasBounds = empty.layout("id:sidebar-personas")!;
+  const emptyBounds = empty.layout("text:No sessions here yet.")!;
+  expect(emptyBounds.y).toBeGreaterThanOrEqual(personasBounds.y + personasBounds.height);
+});

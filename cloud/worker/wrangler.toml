@@ -1,0 +1,35 @@
+name = "pipi-cloud-edge"
+main = "src/index.mjs"
+compatibility_date = "2025-11-01"
+workers_dev = true
+
+[durable_objects]
+bindings = [
+  { name = "ACCOUNT_HUB", class_name = "AccountHub" },
+  { name = "RELAY_CELL", class_name = "RelayCell" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["AccountHub", "RelayCell"]
+
+[vars]
+# Public metadata. Keep one node per deployed Worker and give every node the
+# same account data only when they front one shared deployment; independent
+# accounts should not be listed as interchangeable peers.
+PIPI_REGION = "edge"
+PIPI_CLOUD_VERSION = "0.1.0"
+# PIPI_PUBLIC_URL = "https://pipi-cloud-edge.example.workers.dev"
+# PIPI_RELAY_PEERS = "hk=https://relay-hk.example.com,edge=https://pipi-cloud-edge.example.workers.dev"
+# PIPI_APPLE_APP_IDS = "TEAMID.dev.pipi.app"
+# PIPI_CLOUD_ALLOW = "@example.com"
+
+# Secrets are set with `wrangler secret put`, never committed:
+#   wrangler secret put PIPI_CLOUD_SECRET
+#   wrangler secret put APNS_KEY_P8
+#   wrangler secret put APNS_KEY_ID
+#   wrangler secret put APNS_TEAM_ID
+#   wrangler secret put APNS_BUNDLE_ID
+# Optional mail provider:
+#   wrangler secret put RESEND_API_KEY
+# PIPI_MAIL_FROM can stay in vars.

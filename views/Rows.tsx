@@ -1,4 +1,4 @@
-import { Animated, cleanup, createAnimatedValue, effect, Image, openUrl, reduceMotion, Scroll, signal, Text, untracked, View } from "nsh";
+import { Animated, cleanup, createAnimatedValue, effect, Image, openUrl, platform, reduceMotion, Scroll, signal, Text, untracked, View } from "nsh";
 import type { JSX, ScrollEvent, ViewRef } from "nsh";
 import { Button as BaseButton, Collapsible, TextView } from "nsh/base";
 import { Menu } from "nsh/desktop";
@@ -20,6 +20,7 @@ import {
   type FileAttachment,
   type MediaItem,
 } from "../lib/media";
+import { compactLayout, hapticSelection, isTouchLayout, markHorizontalScrollTouch } from "../lib/layout";
 import { hardBreakLines, measuredUserLineCount, noteUserMeasuredLines, roughUserLines, USER_FOLD_LINES, USER_PREFOLD_LINES } from "../lib/user-lines";
 import { userAnchor } from "../lib/pip-anchors";
 import { createPipLongPress } from "../lib/pip-long-press";
@@ -68,6 +69,7 @@ import { openDocIfThere } from "../store/tabs";
 import { openPipMessageMenu, pipMessageMenu, pipReplyCoveredId } from "../store/pip-interactions";
 import { IconButton } from "../ui/Button";
 import { Icon, type IconName } from "../ui/Icon";
+import { popupMenu } from "../ui/menu";
 import { appForeground, DURATION, EASING, isRowSeen, keepLast, Presence, useRowEntrance, useSmsBubbleEntrance } from "../ui/motion";
 import { traceMotion } from "../ui/motion-trace";
 import { useBubbleLag } from "../ui/bubble-lag";
@@ -776,6 +778,21 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
   const fold = () => toggle(props.row.id, false);
   /** The queue still holds this message: its bubble stands where it was sent, but reads as waiting — not said into the run yet. */
   const queued = () => props.row.queued === true;
+  /** The bubble's actions: a menu at the pointer on the desktops, a sheet under a held finger on a touch screen. */
+  const bubbleMenu = (at: { x: number; y: number }) =>
+    popupMenu(
+      [
+        { label: tr("Copy", "复制"), onSelect: () => void copyText(props.row.text) },
+        // There is nothing in the session to fork at until the agent takes the message.
+        ...(queued()
+          ? [
+              { label: tr("Edit", "编辑"), onSelect: () => recallQueuedRow(props.row, true) },
+              { label: tr("Remove From Queue", "从队列中移除"), onSelect: () => recallQueuedRow(props.row, false) },
+            ]
+          : [{ label: tr("Fork From Here", "从此处创建分支"), onSelect: () => void forkFrom(ordinal()) }]),
+      ],
+      at,
+    );
   /** How it will go: into the run at its next step, or after the run is done. The queue keeps wire text; the row's is stripped. */
   const followsUp = () => {
     const said = (wire: string) => withoutPreamble(withoutImageNotes(wire));
@@ -1159,6 +1176,7 @@ function CopyButton(props: { id: string; text: string; label: string; class?: st
       onPress={() =>
         void copyMessage(props.text).then((ok) => {
           if (!ok) return;
+          hapticSelection();
           clearTimeout(copiedTimer);
           copiedId.set(props.id);
           copiedTimer = setTimeout(() => copiedId.set(undefined), COPIED_MS);
@@ -1208,7 +1226,7 @@ export function heldActions(row: { id: string }): ReplyActionsRow {
 
 function ReplyActionsView(props: { row: ReplyActionsRow }) {
   return (
-    <View class="h-6 select-none flex-row items-center">
+    <View class={`${platform.desktop ? "h-6" : "h-8"} select-none flex-row items-center`}>
       <Presence show={!props.row.held} scaleFrom={1} class="-ml-1">
         <CopyButton id={props.row.id} text={props.row.text} label={tr("Copy reply", "复制回复")} />
       </Presence>
@@ -1252,16 +1270,21 @@ function Disclosure(props: {
  * no icon, no hover fill. The words carry the state; the row never changes height.
  */
 function ProcessLine(props: { open: boolean; onPress?: () => void; children?: JSX.Element }) {
+  const touch = () => isTouchLayout();
   return (
     <If
       when={props.onPress}
-      else={<View class={`${uiHeight(28)} min-w-0 max-w-full select-none flex-row items-center gap-1.5`}>{props.children}</View>}
+      else={<View class={`${touch() ? "min-h-9" : uiHeight(28)} min-w-0 max-w-full select-none flex-row items-center gap-1.5`}>{props.children}</View>}
     >
       <View
         role="button"
-        onPress={props.onPress}
+        onPress={() => {
+          hapticSelection();
+          props.onPress?.();
+        }}
+        hitSlop={touch() ? { top: 4, bottom: 4 } : undefined}
         accessibilityState={{ expanded: props.open }}
-        class={`group ${uiHeight(28)} min-w-0 max-w-full select-none flex-row items-center gap-1.5 self-start rounded-md corner-squircle ${FOCUS_RING}`}
+        class={`group ${touch() ? "min-h-9" : uiHeight(28)} min-w-0 max-w-full select-none flex-row items-center gap-1.5 self-start rounded-md corner-squircle ${FOCUS_RING}`}
       >
         {props.children}
         <View
@@ -1845,7 +1868,7 @@ function SummaryRow(props: { row: Extract<Row, { kind: "summary" }> }) {
         </View>
       }
     >
-      <View role="button" onPress={() => toggle(props.row.id, false)} accessibilityState={{ expanded: open() }} class={`${uiHeight(28)} select-none flex-row items-center justify-center gap-3 rounded-md corner-squircle ${FOCUS_RING}`}>
+      <View role="button" onPress={() => toggle(props.row.id, false)} accessibilityState={{ expanded: open() }} class={`${isTouchLayout() ? "min-h-11 py-1" : uiHeight(28)} select-none flex-row items-center justify-center gap-3 rounded-md corner-squircle ${FOCUS_RING}`}>
         <Icon name="compact" size={14} tone="subtle" />
         <Text class={`${uiType("xs")} text-muted-foreground`}>{props.row.title}</Text>
       </View>
@@ -1947,10 +1970,10 @@ function DeliveryRow(props: { row: DeliveryItem }) {
         onPress={() => toggle(props.row.id, false)}
         accessibilityState={{ expanded: open() }}
         accessibilityLabel={label()}
-        class={`${uiHeight(28)} select-none flex-row items-center justify-center gap-3 rounded-md corner-squircle ${FOCUS_RING}`}
+        class={`${isTouchLayout() ? "min-h-11 py-1" : uiHeight(28)} select-none flex-row items-center justify-center gap-3 rounded-md corner-squircle ${FOCUS_RING}`}
       >
         <Icon name="agents" size={14} tone="brand-text" />
-        <Text class={`max-w-96 truncate ${uiType("xs")} text-muted-foreground`}>{label()}</Text>
+        <Text class={`${isTouchLayout() ? "min-w-0 shrink" : "max-w-96"} truncate ${uiType("xs")} text-muted-foreground`}>{label()}</Text>
         <If when={props.row.status === "blocked"}>
           <View class="size-1.5 rounded-full bg-warning" />
         </If>
@@ -2298,8 +2321,8 @@ function TranscriptRowInner(props: { row: ChatRow; activityMaxHeight: number; pr
 
   // `pip-bubble` owns its own bottom-left avatar gutter; other Pip rows (media,
   // footer) align cleanly to the same 40pt bubble edge.
-  const needsOuterPipAvatar = () => props.row.kind !== "pip-bubble" && Boolean(pipSlot()?.tail);
-  const needsOuterPipIndent = () => props.row.kind !== "pip-bubble" && Boolean(pipSlot()?.indent);
+  const needsOuterPipAvatar = () => !isTouchLayout() && props.row.kind !== "pip-bubble" && Boolean(pipSlot()?.tail);
+  const needsOuterPipIndent = () => !isTouchLayout() && props.row.kind !== "pip-bubble" && Boolean(pipSlot()?.indent);
 
   const lag = useBubbleLag(
     () => props.row.id,
@@ -2327,8 +2350,8 @@ function TranscriptRowInner(props: { row: ChatRow; activityMaxHeight: number; pr
               when={needsOuterPipIndent()}
               else={
                 <If when={isPipProcess()} else={renderBody()}>
-                  <View class="pl-10">
-                    <View class="border-l border-hairline pl-3">{renderBody()}</View>
+                  <View class={isTouchLayout() ? undefined : "pl-10"}>
+                    <View class={`border-l border-hairline ${isTouchLayout() ? "pl-2.5" : "pl-3"}`}>{renderBody()}</View>
                   </View>
                 </If>
               }

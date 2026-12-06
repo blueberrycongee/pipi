@@ -60,3 +60,22 @@ test("opening a composer picker closes the slash menu under it", async () => {
   await app.waitFor("id:agent-picker");
   await app.waitUntil(() => app.count(MENU) === 0);
 });
+
+test("closing a phone picker leaves the composer unfocused", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 390,
+    height: 844,
+    platform: "ios",
+    locale: "en-US",
+    storage: { "harness.scenario": "history" },
+  });
+  await app.waitFor("id:agent-chip");
+  await app.press("id:agent-chip");
+  await app.waitFor("id:agent-picker");
+  await app.press("label:Close");
+  await app.waitUntil(() => app.count("id:agent-picker") === 0);
+
+  await app.keyboard.press("a");
+  await app.wait(150);
+  expect(app.value("id:composer-input") ?? "").toBe("");
+}, 20000);

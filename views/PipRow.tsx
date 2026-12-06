@@ -32,6 +32,8 @@ import { FOCUS_RING, HOVER_REVEAL, PRESS, PRESS_SCALE } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { Presence, Reveal, keepLast } from "../ui/Reveal";
 import { PersonaAvatar } from "./PersonaAvatar";
+import { isMobile } from "../lib/layout";
+import { openPersonaNotes } from "../store/persona-notes";
 import { openPersonaCreate } from "./PersonaCreateDialog";
 import { confirmDeletePersonalAgent } from "./PersonaDelete";
 import {
@@ -73,7 +75,7 @@ import { armMouseDrag, clearRowDragPress, endMouseDrag, pointerResting, zoneDrag
 const isModPress = (e?: { modifiers?: { platform?: boolean; control?: boolean } }) =>
   Boolean(platform.os === "macos" ? e?.modifiers?.platform : e?.modifiers?.control);
 
-type PersonaListEntry = {
+export type PersonaListEntry = {
   personaId: string;
   title: string;
   id?: DaemonSession["id"];
@@ -101,7 +103,7 @@ const samePersonaEntries = (a: readonly PersonaListEntry[], b: readonly PersonaL
 let prevPersonaEntries = new Map<string, PersonaListEntry>();
 
 /** The default Pip exists even before its daemon session has ever been started. */
-const personaEntries = computed<Map<string, PersonaListEntry>>(() => {
+const personaEntryMap = computed<Map<string, PersonaListEntry>>(() => {
   const sessions = new Map<string, DaemonSession>();
   for (const persona of personalAgents()) {
     sessions.set(persona.personaId ?? "default", persona);
@@ -130,8 +132,19 @@ const personaEntries = computed<Map<string, PersonaListEntry>>(() => {
   return byId;
 });
 
+/** The phone home surface consumes the same entries in sidebar order. */
+export function personaEntries(): PersonaListEntry[] {
+  const byId = personaEntryMap();
+  const list: PersonaListEntry[] = [];
+  for (const personaId of personalAgentIds()) {
+    const existing = byId.get(personaId);
+    if (existing) list.push(existing);
+  }
+  return list;
+}
+
 const entriesOf = (ids: readonly string[]) => {
-  const byId = personaEntries();
+  const byId = personaEntryMap();
   const out: PersonaListEntry[] = [];
   for (const id of ids) {
     const entry = byId.get(id);
@@ -253,6 +266,14 @@ function usePersona(persona: () => PersonaListEntry) {
       { label: tr("Split Right", "向右分屏"), onSelect: () => openSplit(target, "right") },
       { label: tr("Split Left", "向左分屏"), onSelect: () => openSplit(target, "left") },
       { type: "separator" },
+      ...(isMobile()
+        ? [
+            {
+              label: tr("Notebook…", "笔记…"),
+              onSelect: () => openPersonaNotes({ personaId: current.personaId, ...(current.id ? { sessionId: current.id } : {}), title: title() }),
+            } as MenuItem,
+          ]
+        : []),
       pinned()
         ? { label: tr("Remove from Grid", "移出置顶宫格"), onSelect: () => boardAct(id, () => unpinPersonalAgent(id)) }
         : {
@@ -700,7 +721,7 @@ function PersonaRowItem(props: { persona: () => PersonaListEntry }) {
 function BoardPreview() {
   const entry = () => {
     const id = boardPreview();
-    return id === null ? undefined : personaEntries().get(id);
+    return id === null ? undefined : personaEntryMap().get(id);
   };
   const rowHeight = () => uiRowHeight(32);
   const rowFace = previewMorph.interpolate({ inputRange: [0, 1], outputRange: [1, 0] });

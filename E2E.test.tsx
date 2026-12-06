@@ -13,6 +13,7 @@ async function launch(colorScheme: "dark" | "light" = "dark") {
   const app = await open("./App.tsx", {
     width: 1180,
     height: 780,
+    platform: "macos",
     locale: "en-US",
     colorScheme,
     network: "live",

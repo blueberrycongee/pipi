@@ -4447,6 +4447,55 @@ test("deliveries in one wake sort strictly by timestamp with stable ties, live a
   expect(texts(reload)).toEqual(["first", "second", "tie after", "third"]);
 });
 
+test("DaemonClient fires callbacks.onExit before attached stream exit handlers so revive sees a cleared daemon", async () => {
+  const { transport, written, say, die } = pipe();
+  const order: string[] = [];
+  let activeDaemon: DaemonClient | undefined;
+  const connectPromise = DaemonClient.connect(transport, {
+    onSession: () => undefined,
+    onExit: () => {
+      order.push("daemon.onExit");
+      activeDaemon = undefined;
+    },
+  });
+  say({ type: "hello", sessions: [] });
+  activeDaemon = await connectPromise;
+
+  const attachPromise = activeDaemon.attach({ cwd: "/tmp/demo", agentId: "pi" });
+  const attachReq = JSON.parse(written[0]);
+  say({
+    type: "attached",
+    id: attachReq.id,
+    session: {
+      id: "s1",
+      title: "Demo",
+      cwd: "/tmp/demo",
+      agentId: "pi",
+      agentName: "Pi",
+      driver: "pi",
+      runtimeMode: "full-access",
+      status: "idle",
+      unread: false,
+      loaded: true,
+      depth: 0,
+      createdAt: 1,
+      lastActive: 1,
+    },
+  });
+  const { transport: streamTransport } = await attachPromise;
+
+  let daemonClearedWhenStreamExited = false;
+  streamTransport.onExit(() => {
+    order.push("stream.onExit");
+    daemonClearedWhenStreamExited = activeDaemon === undefined;
+  });
+  // Flush the microtask that marks `stream.readyExit = true`.
+  await Promise.resolve();
+
+  die();
+  expect(order).toEqual(["daemon.onExit", "stream.onExit"]);
+  expect(daemonClearedWhenStreamExited).toBe(true);
+});
 
 const deliveryPng = (data: string) => ({ type: "image" as const, data, mimeType: "image/png" });
 const deliveryAttachmentNoise = (files: readonly { path: string; kind: "image" | "file"; mime: string; size: number; line: string }[]) =>

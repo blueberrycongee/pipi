@@ -278,6 +278,13 @@ test("the embedded runtime launcher outranks a remembered user/system Node", () 
   expect(preferredNodeLauncher({})).toBe(undefined);
 });
 
+test("openUrl manifest schemes include https and tailscale for zero-relay mobile launch", () => {
+  const schemes: string[] = manifest.capabilities.openUrl.schemes;
+  expect(schemes).toContain("https");
+  expect(schemes).toContain("tailscale");
+  expect(manifest.ios.infoPlist.LSApplicationQueriesSchemes).toContain("tailscale");
+});
+
 test("the runtime copy helper remains one valid node -e script", () => {
   expect(COPY_RUNTIME_SCRIPT).not.toContain("\n");
   expect(COPY_RUNTIME_SCRIPT).toContain("'\\n'");

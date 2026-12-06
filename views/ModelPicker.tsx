@@ -1,11 +1,13 @@
-import { computed, effect, signal, Text, untracked, View } from "nsh";
-import { Button as BaseButton, Command, type CommandItem, Popover } from "nsh/base";
+import { computed, effect, Keyboard, platform, Scroll, signal, Text, untracked, View } from "nsh";
+import { Button as BaseButton, Command, type CommandItem, Input, Popover } from "nsh/base";
 import { thinkingText, tr, tf } from "../lib/i18n";
+import { compactLayout, hapticSelection } from "../lib/layout";
 import type { SessionModelConfig, ThinkingLevel } from "../pi/protocol";
 import { providerName } from "../pi/providers";
 import { activeAgent, availableModels, chooseModel, chooseModelConfig, chooseThinkingLevel, draftModel, draftThinkingLevel, focusComposer, modelPickerTick, sessionState, showAgentSettings, sidecarPhase, thinkingLevels } from "../store/app";
 import { Chip } from "../ui/Button";
 import { Icon } from "../ui/Icon";
+import { MobileSheet } from "../ui/MobileSheet";
 import { popupHiddenStyle, popupLeavingStyle, popupStyle, Presence } from "../ui/motion";
 import { POPUP, PRESS } from "../ui/styles";
 import { uiHeight, uiType } from "../ui/typography";
@@ -13,8 +15,9 @@ import { uiHeight, uiType } from "../ui/typography";
 const modelKey = (model: { provider: string; id: string }) => `${model.provider}/${model.id}`;
 
 /** The searchable list of the models Pi can call, grouped by provider. */
-export function ModelList(props: { onChosen: () => void; class?: string }) {
+export function ModelList(props: { onChosen: () => void; touch?: boolean; class?: string }) {
   const query = signal("");
+  const touch = () => Boolean(props.touch);
   const current = () => {
     const model = draftModel() ?? sessionState()?.model;
     return model ? modelKey(model) : "";
@@ -36,42 +39,92 @@ export function ModelList(props: { onChosen: () => void; class?: string }) {
       onQueryChange={(event) => query.set(event.query)}
       placeholder={tr("Search models", "搜索模型")}
       accessibilityLabel={tr("Models", "模型")}
-      autoFocus
+      autoFocus={!touch()}
       onCancel={props.onChosen}
       onSelect={({ id }) => {
         const model = byKey().get(id);
+        hapticSelection();
         props.onChosen();
         if (model) void chooseModel(model);
       }}
       class={props.class}
-      searchBarClass={`${uiHeight(40)} flex-row items-center gap-2 border-b border-border px-3`}
-      searchPrefix={<Icon name="search" size={14} tone="subtle" />}
-      searchClass={`flex-1 ${uiType("base")} text-foreground caret-brand placeholder:text-subtle`}
-      listClass="max-h-80 p-1"
-      groupClass={`px-2 pb-1 pt-2 ${uiType("xs")} font-medium text-subtle`}
+      searchBarClass={
+        touch()
+          ? "mx-4 mb-2 h-11 flex-row items-center gap-2.5 rounded-xl corner-squircle border-[0.5px] border-hairline bg-card/85 px-3.5"
+          : `${uiHeight(40)} flex-row items-center gap-2 border-b border-border px-3`
+      }
+      searchPrefix={<Icon name="search" size={touch() ? 16 : 14} tone="subtle" />}
+      searchClass={`flex-1 ${touch() ? "text-md" : uiType("base")} text-foreground caret-brand placeholder:text-subtle`}
+      listClass={touch() ? "flex-1 px-3 pb-2" : "max-h-80 p-1"}
+      groupClass={touch() ? "px-2 pb-1.5 pt-3 text-xs font-medium text-subtle" : `px-2 pb-1 pt-2 ${uiType("xs")} font-medium text-subtle`}
       separatorClass="mx-1 my-1 h-px bg-border"
-      itemClass={`group ${uiHeight(32)} flex-row items-center rounded-md corner-squircle px-2 ${PRESS} focus:bg-accent`}
+      itemClass={
+        touch()
+          ? `group min-h-12 w-full flex-row items-center rounded-xl corner-squircle px-3 py-2 ${PRESS} active:bg-accent focus:bg-accent`
+          : `group ${uiHeight(32)} w-full flex-row items-center rounded-md corner-squircle px-2 ${PRESS} focus:bg-accent`
+      }
       empty={
         <View class="items-center gap-3 px-6 py-8">
-          <Text class={`text-center ${uiType("sm")} text-muted-foreground`}>{availableModels().length
-            ? tf("No models match “{query}”.", "没有与“{query}”匹配的模型。", {"query": query()})
-            : tr("Connect a provider to see its models here.", "连接服务商后即可在此查看其模型。")}</Text>
-          <If when={!availableModels().length}>
-            <BaseButton onPress={() => (props.onChosen(), showAgentSettings())} class={`${uiHeight(28)} justify-center rounded-md corner-squircle bg-secondary px-2.5 ${PRESS} hover:bg-secondary/80`}>
+          <Text class={`text-center ${uiType("sm")} text-muted-foreground`}>
+            {availableModels().length
+              ? tf("No models match “{query}”.", "没有与“{query}”匹配的模型。", {"query": query()})
+              : tr("Connect a provider to see its models here.", "连接服务商后即可在此查看其模型。")}
+          </Text>
+          <If when={platform.desktop && !availableModels().length}>
+            <BaseButton
+              onPress={() => (props.onChosen(), showAgentSettings())}
+              class={`${uiHeight(28)} justify-center rounded-md corner-squircle bg-secondary px-2.5 ${PRESS} hover:bg-secondary/80`}
+            >
               <Text class={`${uiType("base")} font-medium text-secondary-foreground`}>{tf("Configure {name}", "配置 {name}", {"name": activeAgent().name})}</Text>
             </BaseButton>
           </If>
         </View>
       }
       renderItem={(entry) => (
-        <View class="flex-1 flex-row items-center gap-2">
-          <Text class={`shrink truncate ${uiType("base")} text-foreground`}>{entry.label}</Text>
-          {byKey().get(entry.id)?.reasoning ? <Icon name="sparkle" size={12} tone="subtle" /> : null}
+        <View class="w-full flex-1 flex-row items-center gap-2">
+          <Text class={`shrink truncate ${touch() ? "text-md" : uiType("base")} text-foreground`}>{entry.label}</Text>
+          {byKey().get(entry.id)?.reasoning ? <Icon name="sparkle" size={touch() ? 14 : 12} tone="subtle" /> : null}
           <View class="flex-1" />
-          <View class="w-4 items-center">{entry.checked ? <Icon name="check" size={14} tone="brand-text" /> : null}</View>
+          <View class="w-5 shrink-0 items-center">{entry.checked ? <Icon name="check" size={touch() ? 16 : 14} tone="brand-text" /> : null}</View>
         </View>
       )}
     />
+  );
+}
+
+
+/** Compact horizontal thinking-depth bar surfaced inside the mobile model sheet when the model reasons. */
+export function MobileThinkingStrip() {
+  const level = () => draftThinkingLevel() ?? sessionState()?.thinkingLevel ?? "off";
+  return (
+    <If when={thinkingLevels().length > 1}>
+      <View class="gap-1.5 px-4 pb-3">
+        <Text class="text-xs font-medium text-subtle" role="header">
+          {tr("Thinking", "思考深度")}
+        </Text>
+        <Scroll horizontal contentClass="flex-row gap-1.5">
+          <Each of={thinkingLevels()}>
+            {(option) => {
+              const selected = () => option() === level();
+              return (
+                <BaseButton
+                  selected={selected()}
+                  onPress={() => {
+                    hapticSelection();
+                    void chooseThinkingLevel(option());
+                  }}
+                  class={`min-h-11 shrink-0 flex-row items-center gap-1.5 rounded-full border px-3.5 ${PRESS} ${
+                    selected() ? "border-brand bg-brand-soft" : "border-border bg-card/70 active:bg-accent"
+                  }`}
+                >
+                  <Text class={`text-sm font-medium ${selected() ? "text-brand-text" : "text-foreground"}`}>{thinkingText(option()).label}</Text>
+                </BaseButton>
+              );
+            }}
+          </Each>
+        </Scroll>
+      </View>
+    </If>
   );
 }
 
@@ -97,34 +150,62 @@ export function ModelPicker(props: { onOpen?: () => void; agentName?: string }) 
   };
   const close = () => {
     open.set(false);
-    focusComposer();
+    if (platform.desktop) focusComposer();
   };
   // `/model` opens the list as a press on the chip does.
   let asked = false;
   effect(() => {
     modelPickerTick();
-    if (asked) untracked(() => open.set(true));
+    if (asked) {
+      untracked(() => {
+        if (compactLayout()) Keyboard.dismiss();
+        open.set(true);
+      });
+    }
     asked = true;
   });
   return (
-    <Popover
-      open={open()}
-      onOpenChange={(e) => {
-        if (e.open) props.onOpen?.();
-        open.set(e.open);
-      }}
-      placement="top"
-      align="start"
-      offset={8}
-      margin={12}
-      popupClass={`w-80 overflow-hidden ${POPUP}`}
-      popupStyle={popupStyle("top", "start")}
-      popupStartingStyle={popupHiddenStyle("top", "start")}
-      popupEndingStyle={popupLeavingStyle("top", "start")}
-      trigger={<Chip label={label()} />}
+    <If
+      when={compactLayout()}
+      else={
+        <Popover
+          open={open()}
+          onOpenChange={(e) => {
+            if (e.open) props?.onOpen?.();
+            open.set(e.open);
+          }}
+          placement="top"
+          align="start"
+          offset={8}
+          margin={12}
+          popupClass={`w-80 overflow-hidden ${POPUP}`}
+          popupStyle={popupStyle("top", "start")}
+          popupStartingStyle={popupHiddenStyle("top", "start")}
+          popupEndingStyle={popupLeavingStyle("top", "start")}
+          trigger={<Chip label={label()} />}
+        >
+          <ModelList onChosen={close} />
+        </Popover>
+      }
     >
-      <ModelList onChosen={close} />
-    </Popover>
+      <Chip
+        label={label()}
+        onPress={() => {
+          Keyboard.dismiss();
+          props?.onOpen?.();
+          open.set(true);
+        }}
+      />
+      <MobileSheet
+        open={open()}
+        onClose={close}
+        title={tr("Model", "模型")}
+        heightClass="h-[78%]"
+      >
+        <MobileThinkingStrip />
+        <ModelList onChosen={close} touch class="min-h-0 flex-1" />
+      </MobileSheet>
+    </If>
   );
 }
 
@@ -168,7 +249,7 @@ function ModelConfigPicker(props: { config: SessionModelConfig; onOpen?: () => v
             onPress={() => {
               open.set(false);
               void chooseModelConfig(props.config.id, choice().value);
-              focusComposer();
+              if (platform.desktop) focusComposer();
             }}
             class={`${uiHeight(32)} flex-row items-center gap-2 rounded-md corner-squircle px-2 ${PRESS} hover:bg-accent focus:bg-accent active:bg-accent`}
           >
@@ -213,7 +294,7 @@ export function ThinkingPicker(props: { onOpen?: () => void }) {
       <Popover
         open={open()}
         onOpenChange={(e) => {
-          if (e.open) props.onOpen?.();
+          if (e.open) props?.onOpen?.();
           open.set(e.open);
         }}
         placement="top"
@@ -236,7 +317,7 @@ export function ThinkingPicker(props: { onOpen?: () => void }) {
               onPress={() => {
                 open.set(false);
                 void chooseThinkingLevel(option());
-                focusComposer();
+                if (platform.desktop) focusComposer();
               }}
               class={`${uiHeight(32)} flex-row items-center gap-2 rounded-md corner-squircle px-2 ${PRESS} hover:bg-accent focus:bg-accent active:bg-accent`}
             >

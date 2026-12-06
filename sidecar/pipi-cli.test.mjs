@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { desktopAppDataDir, resolveMobileBetaDataDir } from "./mobile-beta.mjs";
 import { extractHomeArgs, formatSendReceipt, personaDeliveryWarning, sendReceiptWarning } from "./pipi-cli.mjs";
 
 test("extractHomeArgs supports --home <dir> and --home=<dir>, with the last occurrence winning", () => {
@@ -45,4 +46,45 @@ test("persona delivery warnings name the persona, its title, and its last error"
     "warning: persona s_pip (Pip) was failed (provider exploded twice) — reviving and delivering",
   );
   assert.equal(personaDeliveryWarning({ id: "s_pip", title: "Pip", status: "idle" }, { status: "idle" }), undefined);
+});
+
+test("resolveMobileBetaDataDir targets the desktop app dataDir by default even on a fresh install", () => {
+  const emptyFs = { existsSync: () => false };
+  assert.equal(desktopAppDataDir("darwin", { HOME: "/Users/u" }), "/Users/u/Library/Application Support/dev.pipi.app");
+  assert.equal(
+    resolveMobileBetaDataDir({ env: { HOME: "/Users/u" }, platform: "darwin", fs: emptyFs }),
+    "/Users/u/Library/Application Support/dev.pipi.app",
+  );
+  assert.equal(
+    resolveMobileBetaDataDir({ env: { USERPROFILE: String.raw`C:\Users\u` }, platform: "win32", fs: emptyFs }),
+    String.raw`C:\Users\u\AppData\Roaming\dev.pipi.app`,
+  );
+  assert.equal(
+    resolveMobileBetaDataDir({ env: { HOME: "/home/u" }, platform: "linux", fs: emptyFs }),
+    "/home/u/.local/share/dev.pipi.app",
+  );
+  // Linux CLI-only host with ~/.pipi/daemon.json and no desktop dir keeps targeting ~/.pipi.
+  const cliOnlyFs = { existsSync: (file) => file === "/home/u/.pipi/daemon.json" };
+  assert.equal(
+    resolveMobileBetaDataDir({ env: { HOME: "/home/u" }, platform: "linux", fs: cliOnlyFs }),
+    "/home/u/.pipi",
+  );
+  // Explicit --home, PIPI_HOME, and PIPI_REMOTE_DATA_DIR override the default.
+  assert.equal(
+    resolveMobileBetaDataDir({ home: "/tmp/custom/daemon", env: { HOME: "/Users/u" }, platform: "darwin", fs: emptyFs }),
+    "/tmp/custom",
+  );
+  assert.equal(
+    resolveMobileBetaDataDir({ env: { HOME: "/Users/u", PIPI_HOME: "/tmp/env/daemon-dev" }, platform: "darwin", fs: emptyFs }),
+    "/tmp/env",
+  );
+  assert.equal(
+    resolveMobileBetaDataDir({
+      home: "/tmp/custom/daemon",
+      env: { HOME: "/Users/u", PIPI_REMOTE_DATA_DIR: "/tmp/override" },
+      platform: "darwin",
+      fs: emptyFs,
+    }),
+    "/tmp/override",
+  );
 });

@@ -168,7 +168,7 @@ test("INV-19 · read-only tables name only tools the daemon exposes, and only ac
   for (const action of setLiteral(extension, "READ_ONLY_AUTOMATION_ACTIONS")) assert.ok(surface.automationActions.includes(action), `unknown read-only action: ${action}`);
   // The control-channel scope table and the extension agree on the daemon's reads.
   const fromScope = setLiteral(scope, "READ_ONLY_SESSION_TOOLS").filter((tool) => !piFileTools.has(tool));
-  assert.deepEqual(fromScope.sort(), ["agents_list", "session_read", "sessions_list", "workspaces_list"]);
+  assert.deepEqual(fromScope.sort(), ["agents_list", "devices_list", "session_read", "sessions_list", "workspaces_list"]);
   for (const tool of fromScope) assert.ok(extensionReadOnly.has(tool), `the extension does not treat ${tool} as read-only`);
   // And the surface parser really does separate a ghost from a real tool.
   assert.equal(daemonToolSurface('const SESSION_TOOLS = [\n  {\n    name: "agents_list",\n  },\n];').tools.includes("triggers_list"), false);

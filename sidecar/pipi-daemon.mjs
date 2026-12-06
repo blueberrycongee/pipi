@@ -55,6 +55,7 @@ import { createTriggerEngine, DEFAULT_SPAWN_MODE, isNoopReply, proxiedFetch, res
 import { appendEdit, backgroundDelivery, editableMessage, editedMessage, editSnapshot, messageText, readEdits, silentEditReply } from "./message-edits.mjs";
 import { SyncLog, SYNC_LOG_CAPACITY as DEFAULT_SYNC_LOG_CAPACITY } from "./sync-log.mjs";
 import { CLIENT_SCOPE_FULL_CONTROL, controlOpAllowed, controlScopeErrorMessage, parseClientScope } from "./remote-scope.mjs";
+import { mobileBetaDataDirForDaemonHome, mobileBetaEnvOverride, readMobileBeta } from "./mobile-beta.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DAEMON_FINGERPRINT = sidecarFingerprint(__dirname);
@@ -112,6 +113,16 @@ const KNOWN_DRIVERS = new Set(["claude", "codex", "opencode", "cursor"]);
 
 // ── Runtime config (pushed by the UI) ────────────────────────────────────────
 
+// Production daemon homes live at `<dataDir>/daemon`; development checkout homes
+// (`daemon-dev`) intentionally keep mesh state beside the daemon rather than in
+// the installed app's data directory.
+function meshDataDirForHome(daemonHomePath) {
+  return path.basename(daemonHomePath) === "daemon" ? path.dirname(daemonHomePath) : daemonHomePath;
+}
+
+const meshDataDir = meshDataDirForHome(home);
+const initialMobileBeta = readMobileBeta(mobileBetaDataDirForDaemonHome(home)).enabled;
+
 const config = {
   agents: [], // AgentHarnessStatus[] for agents_list
   overrides: {},
@@ -121,11 +132,60 @@ const config = {
   maxDepth: 2,
   maxRunning: 8,
   worktreeDefault: false,
+  meshAutoTrust: true, // same-account computers may discover and trust one another as mesh peers
+  mobileBeta: initialMobileBeta, // fail-closed unless env/config explicitly unlocks the desktop mesh
   linger: false, // default follows the last window: exit 2 min after windows close & runs finish
   workspaces: [], // the project folders open in the app's sidebar, for workspaces_list
   sessionChoices: {}, // per-agent last model/thinking choice, pre-applied onto fresh/standby sessions
   autoRetry: undefined,
 };
+
+// Personal Agent Mesh peers of this machine. This client is deliberately lazy:
+// the fail-closed desktop default neither imports mesh code nor starts its poll.
+let meshClient;
+let meshClientLoading;
+
+async function ensureMeshClient() {
+  if (!config.mobileBeta) throw new Error("Mobile Beta is disabled on this computer");
+  if (meshClient) {
+    meshClient.start();
+    return meshClient;
+  }
+  meshClientLoading ??= (async () => {
+    const { createMeshClient } = await import("./mesh-client.mjs");
+    // A hot close racing this first dynamic import must win: never start a
+    // mesh poller after the gate has already closed again.
+    if (!config.mobileBeta) throw new Error("Mobile Beta is disabled on this computer");
+    const client = createMeshClient({
+      dataDir: meshDataDir,
+      role: process.env.PIPI_MESH_ROLE === "headless" ? "headless" : "desktop",
+    });
+    client.setDelegatedSyncEnabled(config.meshAutoTrust);
+    client.start();
+    meshClient = client;
+    return client;
+  })();
+  try {
+    return await meshClientLoading;
+  } finally {
+    meshClientLoading = undefined;
+  }
+}
+
+function stopMeshClient() {
+  meshClient?.stop();
+  meshClient = undefined;
+}
+
+function setMobileBetaGate(enabled) {
+  const next = enabled === true;
+  if (config.mobileBeta === next) return;
+  config.mobileBeta = next;
+  if (next) void ensureMeshClient().catch(() => undefined);
+  else stopMeshClient();
+}
+
+if (config.mobileBeta) void ensureMeshClient().catch(() => undefined);
 
 // ── Shared Catalog Cache (cross-process & persisted on disk) ─────────────────
 //
@@ -304,6 +364,22 @@ const syncLog = new SyncLog({
 const newToken = () => crypto.randomBytes(16).toString("hex");
 const now = () => Date.now();
 const clip = (text, at = 600) => (text.length > at ? `${text.slice(0, at)}…` : text);
+const LAST_PREVIEW_MAX_CHARS = 120;
+
+/** Extracts a short, safe, human-readable reply preview (never protocol envelopes or silent acks). */
+function safeLastPreview(raw, maxChars = LAST_PREVIEW_MAX_CHARS) {
+  if (typeof raw !== "string" || !raw.trim()) return "";
+  if (silentEditReply(raw)) return "";
+  const cleaned = raw
+    .replace(/<pipi-(?:persona|message|event)\b[^>]*>[\s\S]*?<\/pipi-(?:persona|message|event)>/gi, " ")
+    .replace(/<(?:no-reply|pipi-noop)\s*\/>/gi, " ")
+    .replace(/```[^\n]*\n?([\s\S]*?)```/g, " $1 ")
+    .replace(/^\s{0,3}#{1,6}\s+/gm, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned || silentEditReply(cleaned)) return "";
+  return cleaned.length > maxChars ? `${cleaned.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…` : cleaned;
+}
 
 function isDescendant(session, ancestorId) {
   const seen = new Set();
@@ -447,6 +523,7 @@ function sessionInfo(session) {
           ...(session.avatar ? { avatar: session.avatar } : {}),
           ...(session.coat ? { coat: session.coat } : {}),
           ...(session.description ? { description: session.description } : {}),
+          ...(typeof session.lastPreview === "string" && session.lastPreview ? { lastPreview: session.lastPreview } : {}),
           ...(session.initialChoice && typeof session.initialChoice === "object" ? { choice: session.initialChoice } : {}),
           ...(session.createdBy ? { createdBy: session.createdBy } : {}),
           ...(session.importedFrom && typeof session.importedFrom === "object" ? { importedFrom: session.importedFrom } : {}),
@@ -1095,6 +1172,7 @@ function buildSession(spec) {
     avatar: spec.persona === true ? spec.avatar : undefined,
     coat: spec.persona === true ? spec.coat : undefined,
     description: spec.persona === true ? spec.description : undefined,
+    lastPreview: spec.persona === true && typeof spec.lastPreview === "string" ? safeLastPreview(spec.lastPreview) || undefined : undefined,
     status: "idle",
     activity: undefined,
     unread: false,
@@ -1272,6 +1350,10 @@ async function piTooOld(bin) {
 function launchArgs(session) {
   const mcpUrl = `http://127.0.0.1:${mcpPort}/mcp`;
   const tools = config.allowAgentTools && supportsTools(session.driver) ? { orchestratorUrl: mcpUrl, orchestratorToken: session.token } : {};
+  // Tests stand a scripted agent in for the real launchers, as the remote host does: it is handed what they are.
+  if (process.env.PIPI_REMOTE_TEST_AGENT) {
+    return { command: process.execPath, args: [process.env.PIPI_REMOTE_TEST_AGENT, JSON.stringify({ cwd: session.cwd, runtimeMode: session.runtimeMode, ...tools })], cwd: session.cwd };
+  }
   const resolved = resolveLaunch(session);
   rememberEffectiveLaunch(session, resolved);
   const binaryPath = resolved.binaryPath;
@@ -3347,13 +3429,17 @@ function learnTitle(session, message) {
   pushSession(session);
 }
 
-function removePendingDialog(session, id) {
-  if (session.pendingDialogs.delete(id) && session.pendingDialogs.size === 0 && session.status === "blocked") {
+function removePendingDialog(session, id, writer, line) {
+  const wasWaiting = session.pendingDialogs.delete(id);
+  // The answer is news to the other screens holding the same dialog open: hand it on,
+  // or their copy of the question stays up for ever.
+  if (wasWaiting && line) for (const conn of session.attached) if (conn !== writer) send(conn, { type: "out", sessionId: session.id, line });
+  if (wasWaiting && session.pendingDialogs.size === 0 && session.status === "blocked") {
     setStatus(session, "working");
   }
 }
 
-function observeWrite(session, line) {
+function observeWrite(session, line, writer) {
   let record;
   try {
     record = JSON.parse(line);
@@ -3373,7 +3459,7 @@ function observeWrite(session, line) {
     if (session.tailRequests.size > 32) session.tailRequests.delete(session.tailRequests.keys().next().value);
   }
   if (record.type === "extension_ui_response" && typeof record.id === "string") {
-    removePendingDialog(session, record.id);
+    removePendingDialog(session, record.id, writer, line);
     return;
   }
   if (SWITCHES_CONVERSATION.has(record.type) || record.type === "clone") {
@@ -3462,6 +3548,10 @@ function onSettled(session, record) {
   session.suppressStopDelivery = false;
   const answer = session.pendingAnswer || session.turnAnswer || (typeof record.errorMessage === "string" ? record.errorMessage : "") || "";
   session.lastAnswer = answer;
+  if (session.persona && !failed && !aborted) {
+    const preview = safeLastPreview(answer);
+    if (preview) session.lastPreview = preview;
+  }
   session.pendingAnswer = "";
   if (!session.file) void discoverFile(session);
   const initiator = session.initiator ?? session.upstreamInitiator;
@@ -4129,6 +4219,11 @@ const eventFiles = (files, baseCwd) =>
 
 const SESSION_TOOLS = [
   {
+    name: "devices_list",
+    description: "List this computer (`self: true`) and paired mesh computers, with online state, route, role, scope, and direct addresses. Pass a remote id or unique name as `device` to the session tools.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
     name: "agents_list",
     description: "List the coding agents pipi can start, and which of them can themselves drive sessions.",
     inputSchema: {
@@ -4145,7 +4240,7 @@ const SESSION_TOOLS = [
   },
   {
     name: "sessions_list",
-    description: "List sessions: your own session tree by default; `scope` widens to your project or to everything.",
+    description: "List sessions: your own session tree by default; `scope` widens to your project or to everything. Pass `personaOnly: true` to list Super Agents with identity metadata and subtask counts.",
     inputSchema: {
       type: "object",
       properties: {
@@ -4153,17 +4248,19 @@ const SESSION_TOOLS = [
         limit: { type: "number", description: "Maximum sessions to return, newest active first (default 30, maximum 200)." },
         offset: { type: "number", description: "Skip this many matching sessions for the next page (default 0)." },
         status: { type: "string", description: "Optional status filter, or comma-separated statuses (working, blocked, idle, failed, interrupted)." },
+        personaOnly: { type: "boolean", description: "Return only Super Agent (persona) sessions with identity metadata and aggregated subtask counts." },
         verbose: { type: "boolean", description: "Return complete session records instead of the compact default projection." },
       },
     },
   },
   {
     name: "session_read",
-    description: "Read a session: its state, its last answer, and when it last worked. Worktree sessions include a diff stat; `verbose` returns recent messages with readable attachment paths (original pasted images included), `cursor` pages back.",
+    description: "Read a session (by `session` id or Super Agent `personaId`): its state, its last answer, and when it last worked. Worktree sessions include a diff stat; `verbose` returns recent messages with readable attachment paths (original pasted images included), `cursor` pages back.",
     inputSchema: {
       type: "object",
       properties: {
         session: { type: "string", description: "Session id." },
+        personaId: { type: "string", description: "Optional Super Agent id (e.g. 'default' or 'nova') to read instead of a session id." },
         verbose: {
           type: "boolean",
           description:
@@ -4171,16 +4268,16 @@ const SESSION_TOOLS = [
         },
         cursor: { type: "number", description: "Page cursor from a previous read — returns messages older than it." },
       },
-      required: ["session"],
     },
   },
   {
     name: "session_send",
-    description: "Send a message to a session. A working session queues it; an idle one takes it as follow-up; a finished or interrupted one is revived and continues. `attachments` forwards original local screenshots/files without re-describing them; the result warns when a text-only target receives images as paths only.",
+    description: "Send a message to a session (by `session` id or Super Agent `personaId`). A working session queues it; an idle one takes it as follow-up; a finished, interrupted, or not-yet-started Super Agent is revived/awakened and continues. `attachments` forwards original local screenshots/files without re-describing them; the result warns when a text-only target receives images as paths only.",
     inputSchema: {
       type: "object",
       properties: {
-        session: { type: "string" },
+        session: { type: "string", description: "Session id (optional when `personaId` is supplied)." },
+        personaId: { type: "string", description: "Optional Super Agent id (e.g. 'default' or 'nova') to message directly; wakes the Super Agent automatically if it has not started yet." },
         message: { type: "string", description: "The follow-up to send; may be empty only when attachments are supplied." },
         attachments: {
           type: "array",
@@ -4190,7 +4287,7 @@ const SESSION_TOOLS = [
         },
         steer: { type: "boolean", description: "Deliver mid-run as steering instead of queueing for after the turn." },
       },
-      required: ["session", "message"],
+      required: ["message"],
     },
   },
   {
@@ -4358,7 +4455,25 @@ const SESSION_TOOLS = [
   },
 ];
 
+// Mesh routing is additive: without `device`, every parameter schema and result
+// remains exactly the local contract callers already know.
+const DEVICE_ROUTED_TOOLS = new Set(["workspaces_list", "agents_list", "sessions_list", "session_start", "session_read", "session_send", "session_stop"]);
+for (const tool of SESSION_TOOLS) {
+  if (!DEVICE_ROUTED_TOOLS.has(tool.name)) continue;
+  tool.inputSchema.properties = {
+    ...(tool.inputSchema.properties || {}),
+    device: {
+      type: "string",
+      description:
+        tool.name === "sessions_list"
+          ? "Optional mesh device id, unique device name, or 'all' to aggregate across this computer and online mesh computers. Omit (or use this computer) for local behavior."
+          : "Optional mesh device id or unique device name. Omit (or use this computer) for local behavior.",
+    },
+  };
+}
+
 const TOOL_ANNOTATIONS = {
+  devices_list: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   agents_list: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   workspaces_list: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   sessions_list: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -4378,16 +4493,25 @@ for (const tool of SESSION_TOOLS) {
   if (annotations) tool.annotations = annotations;
 }
 
-const CODING_SESSION_TOOL_NAMES = ["agents_list", "workspaces_list", "sessions_list", "session_read", "session_send", "session_start", "session_stop", "present_files", "event_emit"];
-const PERSONA_SESSION_TOOL_NAMES = ["agents_list", "workspaces_list", "sessions_list", "session_read", "session_send", "session_start", "session_stop", "present_files", "message_edit", "persona_create", "persona_update", "automations", "event_emit"];
+const CODING_SESSION_TOOL_NAMES = ["devices_list", "agents_list", "workspaces_list", "sessions_list", "session_read", "session_send", "session_start", "session_stop", "present_files", "event_emit"];
+const PERSONA_SESSION_TOOL_NAMES = ["devices_list", "agents_list", "workspaces_list", "sessions_list", "session_read", "session_send", "session_start", "session_stop", "present_files", "message_edit", "persona_create", "persona_update", "automations", "event_emit"];
 
 function visibleSessionTools(caller) {
   if (!config.allowAgentTools) return [];
   const byName = new Map(SESSION_TOOLS.map((tool) => [tool.name, tool]));
-  const names = caller?.session && !caller.session.persona
+  const names = (caller?.session && !caller.session.persona
     ? CODING_SESSION_TOOL_NAMES
-    : PERSONA_SESSION_TOOL_NAMES.filter((name) => name !== "message_edit" || caller?.session?.persona === true);
-  return names.map((name) => byName.get(name)).filter(Boolean);
+    : PERSONA_SESSION_TOOL_NAMES.filter((name) => name !== "message_edit" || caller?.session?.persona === true)
+  ).filter((name) => config.mobileBeta || name !== "devices_list");
+  return names.map((name) => byName.get(name)).filter(Boolean).map((tool) => {
+    if (config.mobileBeta) return tool;
+    const inputSchema = {
+      ...(tool.inputSchema || {}),
+      properties: { ...(tool.inputSchema?.properties || {}) },
+    };
+    delete inputSchema.properties.device;
+    return { ...tool, inputSchema };
+  });
 }
 
 const MEDIA_RASTER_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "tif", "heic", "heif", "avif"]);
@@ -4965,8 +5089,101 @@ function normalizePersonaChoice(agent, args) {
   return Object.keys(choice).length ? choice : undefined;
 }
 
+function personaSubtaskMetrics(sessionId) {
+  let activeSubtasks = 0;
+  let blockedSubtasks = 0;
+  let failedSubtasks = 0;
+  let subtaskUnread = 0;
+  let latestChildActive = 0;
+  for (const child of sessions.values()) {
+    if (!child || child.removed || child.pooled || child.parentId !== sessionId) continue;
+    if (child.status === "blocked") blockedSubtasks++;
+    else if (child.status === "failed" || child.status === "interrupted") failedSubtasks++;
+    else if (child.status === "working" || child.starting === true) activeSubtasks++;
+    subtaskUnread += unreadCountOf(child);
+    if ((child.lastActive || 0) > latestChildActive) latestChildActive = child.lastActive || 0;
+  }
+  return { activeSubtasks, blockedSubtasks, failedSubtasks, subtaskUnread, latestChildActive };
+}
+
+function personaSortRank(entry) {
+  if (entry.status === "blocked" || (entry.blockedSubtasks || 0) > 0) return 0;
+  if ((entry.totalUnread ?? entry.unreadCount ?? 0) > 0) return 1;
+  if (entry.status === "working" || (entry.activeSubtasks || 0) > 0) return 2;
+  return 3;
+}
+
+function personaSummaryFields(session, info) {
+  const sub = personaSubtaskMetrics(session.id);
+  return {
+    persona: true,
+    personaId: info.personaId,
+    ...(info.coat ? { coat: info.coat } : {}),
+    ...(info.description ? { description: info.description } : {}),
+    hasAvatar: Boolean(info.avatar),
+    ...(info.lastPreview ? { lastPreview: info.lastPreview } : {}),
+    activeSubtasks: sub.activeSubtasks,
+    blockedSubtasks: sub.blockedSubtasks,
+    failedSubtasks: sub.failedSubtasks,
+    totalUnread: info.unreadCount + sub.subtaskUnread,
+    lastActive: Math.max(info.lastActive || 0, sub.latestChildActive),
+  };
+}
+
+/** Ensures a Super Agent session exists for `rawPersonaId`, waking it from disk/default if not yet started. */
+function ensurePersonaSession(rawPersonaId, options = {}) {
+  const personaId = normalizePersonaId(rawPersonaId);
+  const existing = personaSessionFor(personaId);
+  if (existing) return { session: existing, awakened: false };
+  const dir = personaDirFor(personaId);
+  if (personaId !== DEFAULT_PERSONA_ID && !fs.existsSync(dir)) {
+    throw new Error(`no such Super Agent "${rawPersonaId}"`);
+  }
+  const manifest = readPersonaManifest(dir);
+  let agent;
+  if (typeof manifest?.agentId === "string" && manifest.agentId) {
+    agent = config.agents.find((a) => a.id === manifest.agentId && agentUsable(a));
+  }
+  agent ||= config.agents.find((a) => agentUsable(a) && supportsTools(a.driver)) ?? config.agents.find(agentUsable);
+  if (!agent) {
+    if (config.agents.length > 0) throw new Error("no usable agent is available to start this Super Agent");
+    agent = { id: "pi", name: "Pi", driver: "pi" };
+  }
+  ensurePersonaDir(dir);
+  const title =
+    cleanPersonaName(manifest?.title) ||
+    personaName(readPersonaFile("PERSONA.md", dir), personaId === DEFAULT_PERSONA_ID ? "Pip" : personaId);
+  const description = typeof manifest?.description === "string" && manifest.description.trim() ? manifest.description.trim() : undefined;
+  const avatar = typeof manifest?.avatar === "string" && manifest.avatar ? manifest.avatar : detectPersonaAvatar(dir);
+  const coat = typeof manifest?.coat === "string" && PERSONA_COATS.includes(manifest.coat) ? manifest.coat : undefined;
+  const session = createSession({
+    title,
+    titleLocked: true,
+    persona: true,
+    personaId,
+    ...(avatar ? { avatar } : {}),
+    ...(coat ? { coat } : {}),
+    ...(description ? { description } : {}),
+    agentId: agent.id,
+    agentName: agent.name,
+    driver: agent.driver,
+    cwd: dir,
+    initiator: "user",
+    upstreamInitiator: "user",
+    runtimeMode: fitAgentModes(options.runtimeMode ?? "full-access", agent.supportedRuntimeModes),
+    initialChoice: manifest?.choice && typeof manifest.choice === "object" ? manifest.choice : undefined,
+    importedFrom: manifest?.importedFrom && typeof manifest.importedFrom === "object" ? manifest.importedFrom : undefined,
+    binaryPath: agent.binaryPath ?? config.overrides?.[agent.id]?.binaryPath,
+    extraArgs: agent.extraArgs ?? config.overrides?.[agent.id]?.extraArgs,
+    customAgent: agent.customAgent ?? config.customAgents?.find((c) => c.id === agent.id),
+  });
+  writePersonaManifest(session);
+  return { session, awakened: true };
+}
+
 function compactSessionInfo(session) {
   const info = sessionInfo(session);
+  const personaExtra = info.persona ? personaSummaryFields(session, info) : undefined;
   const compact = {
     id: info.id,
     title: info.title,
@@ -4980,7 +5197,6 @@ function compactSessionInfo(session) {
     driver: info.driver,
     cwd: info.cwd,
     parentId: info.parentId,
-    ...(info.persona ? { persona: true, personaId: info.personaId } : {}),
     unread: info.unread,
     unreadCount: info.unreadCount,
     loaded: info.loaded,
@@ -4989,8 +5205,160 @@ function compactSessionInfo(session) {
     ...(info.triggerId ? { triggerId: info.triggerId } : {}),
     createdAt: info.createdAt,
     lastActive: info.lastActive,
+    ...(personaExtra ?? {}),
   };
   return compact;
+}
+
+function localSessionsList(caller, args = {}) {
+  const personaOnly = args.personaOnly === true;
+  // Default is the caller's own tree; "project" widens to its workspace, "all" (or personaOnly) to every session.
+  const scope = personaOnly ? "all" : args.scope === "project" ? "project" : args.scope === "all" ? "all" : "tree";
+  const visible = !caller
+    ? [...sessions.values()]
+    : scope === "all"
+      ? [...sessions.values()]
+      : scope === "project"
+        ? [...sessions.values()].filter((s) => s.cwd === caller.cwd || rootOf(s).cwd === caller.cwd)
+        : sessionsInTree(caller);
+  const statuses = typeof args.status === "string" && args.status.trim()
+    ? new Set(args.status.split(",").map((status) => status.trim()).filter(Boolean))
+    : undefined;
+  const verbose = args.verbose === true;
+  const projected = visible
+    .filter((session) => !session.removed && !session.pooled && (!personaOnly || session.persona === true))
+    .map((session) => {
+      if (!verbose) return compactSessionInfo(session);
+      const info = sessionInfo(session);
+      return info.persona ? { ...info, ...personaSummaryFields(session, info) } : info;
+    })
+    .filter((entry) => {
+      if (!statuses) return true;
+      if (statuses.has(entry.status)) return true;
+      if (entry.persona && statuses.has("blocked") && (entry.blockedSubtasks || 0) > 0) return true;
+      if (entry.persona && statuses.has("working") && (entry.activeSubtasks || 0) > 0) return true;
+      return false;
+    });
+  if (personaOnly) {
+    projected.sort((a, b) => personaSortRank(a) - personaSortRank(b) || (b.lastActive || 0) - (a.lastActive || 0));
+  } else {
+    projected.sort((a, b) => (b.lastActive || 0) - (a.lastActive || 0));
+  }
+  const total = projected.length;
+  const rawLimit = Number(args.limit);
+  const limit = Math.max(1, Math.min(200, Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : 30));
+  const rawOffset = Number(args.offset);
+  const offset = Math.max(0, Number.isFinite(rawOffset) ? Math.floor(rawOffset) : 0);
+  const page = projected.slice(offset, offset + limit);
+  return {
+    sessions: page,
+    self: caller?.id,
+    scope,
+    ...(personaOnly ? { personaOnly: true } : {}),
+    total,
+    limit,
+    offset,
+    hasMore: offset + page.length < total,
+  };
+}
+
+async function listMeshSessions(caller, mesh, args = {}) {
+  mesh.start();
+  if (mesh.peers.size === 0) await mesh.syncDelegatedPeers().catch(() => undefined);
+  const personaOnly = args.personaOnly === true;
+  const allDevices = mesh.devices();
+  const local = allDevices.find((device) => device.self) ?? mesh.localDevice();
+  const peers = allDevices.filter((device) => !device.self);
+  const fanoutArgs = { ...args, limit: 200, offset: 0 };
+  delete fanoutArgs.device;
+
+  const localResult = localSessionsList(caller, fanoutArgs);
+  const combined = localResult.sessions.map((entry) => ({
+    ...entry,
+    device: local.id,
+    deviceName: local.name,
+    deviceOnline: true,
+    self: true,
+  }));
+  const deviceReports = [
+    {
+      id: local.id,
+      name: local.name,
+      self: true,
+      online: true,
+      route: "local",
+      count: localResult.sessions.length,
+    },
+  ];
+
+  const remoteReplies = await Promise.all(
+    peers.map(async (peer) => {
+      try {
+        const routed = await mesh.callTool(peer.id, "sessions_list", fanoutArgs, 5_000);
+        const list = Array.isArray(routed?.result?.sessions) ? routed.result.sessions : [];
+        return { peer, ok: true, list };
+      } catch (error) {
+        return { peer, ok: false, error: error instanceof Error ? error.message : String(error) };
+      }
+    }),
+  );
+
+  for (const reply of remoteReplies) {
+    if (reply.ok) {
+      for (const entry of reply.list) {
+        combined.push({
+          ...entry,
+          device: reply.peer.id,
+          deviceName: reply.peer.name,
+          deviceOnline: true,
+          remote: true,
+        });
+      }
+      deviceReports.push({
+        id: reply.peer.id,
+        name: reply.peer.name,
+        self: false,
+        online: true,
+        ...(reply.peer.route ? { route: reply.peer.route } : {}),
+        count: reply.list.length,
+      });
+    } else {
+      deviceReports.push({
+        id: reply.peer.id,
+        name: reply.peer.name,
+        self: false,
+        online: false,
+        error: reply.error,
+        count: 0,
+      });
+    }
+  }
+
+  if (personaOnly) {
+    combined.sort((a, b) => personaSortRank(a) - personaSortRank(b) || (b.lastActive || 0) - (a.lastActive || 0));
+  } else {
+    combined.sort((a, b) => (b.lastActive || 0) - (a.lastActive || 0));
+  }
+
+  const total = combined.length;
+  const rawLimit = Number(args.limit);
+  const limit = Math.max(1, Math.min(200, Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : 30));
+  const rawOffset = Number(args.offset);
+  const offset = Math.max(0, Number.isFinite(rawOffset) ? Math.floor(rawOffset) : 0);
+  const page = combined.slice(offset, offset + limit);
+
+  return {
+    sessions: page,
+    devices: deviceReports,
+    self: caller?.id,
+    scope: localResult.scope,
+    ...(personaOnly ? { personaOnly: true } : {}),
+    allDevices: true,
+    total,
+    limit,
+    offset,
+    hasMore: offset + page.length < total,
+  };
 }
 
 const AUTOMATION_LEGACY_ACTIONS = new Map([
@@ -5070,7 +5438,36 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
     name = "automations";
     args = { ...(args && typeof args === "object" ? args : {}), action: automationAlias };
   }
+  const deviceRef = typeof args.device === "string" ? args.device.trim() : "";
+  if (!config.mobileBeta) {
+    if (name === "devices_list") throw new Error("Mobile Beta is disabled on this computer");
+    if (deviceRef) throw new Error("Mesh device routing is disabled on this computer");
+  }
+  const mesh = config.mobileBeta ? await ensureMeshClient() : undefined;
+  if (mesh && name === "sessions_list" && (deviceRef === "all" || deviceRef === "*")) {
+    return listMeshSessions(caller, mesh, args);
+  }
+  if (mesh && deviceRef && DEVICE_ROUTED_TOOLS.has(name) && !mesh.isSelfReference(deviceRef)) {
+    const forwarded = { ...args };
+    delete forwarded.device;
+    const routed = await mesh.callTool(deviceRef, name, forwarded);
+    if (routed) {
+      const { result, peer } = routed;
+      if (result && typeof result === "object" && !Array.isArray(result)) {
+        return {
+          ...result,
+          ...(typeof result.id === "string" && typeof result.sessionId !== "string" ? { sessionId: result.id } : {}),
+          device: peer.id,
+          deviceName: peer.name,
+          remote: true,
+        };
+      }
+      return { result, device: peer.id, deviceName: peer.name, remote: true };
+    }
+  }
   switch (name) {
+    case "devices_list":
+      return { devices: mesh.devices() };
     case "agents_list": {
       const allAgents = config.agents.map((agent) => ({
         id: agent.id,
@@ -5109,42 +5506,15 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
     case "workspaces_list":
       return { workspaces: knownWorkspaces() };
     case "sessions_list": {
-      // Default is the caller's own tree; "project" widens to its workspace, "all" to every session.
-      const scope = args.scope === "project" ? "project" : args.scope === "all" ? "all" : "tree";
-      const visible = !caller
-        ? [...sessions.values()]
-        : scope === "all"
-          ? [...sessions.values()]
-          : scope === "project"
-            ? [...sessions.values()].filter((s) => s.cwd === caller.cwd || rootOf(s).cwd === caller.cwd)
-            : sessionsInTree(caller);
-      const statuses = typeof args.status === "string" && args.status.trim()
-        ? new Set(args.status.split(",").map((status) => status.trim()).filter(Boolean))
-        : undefined;
-      const filtered = visible
-        .filter((session) => !statuses || statuses.has(session.status))
-        .sort((a, b) => (b.lastActive || 0) - (a.lastActive || 0));
-      const total = filtered.length;
-      const rawLimit = Number(args.limit);
-      const limit = Math.max(1, Math.min(200, Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : 30));
-      const rawOffset = Number(args.offset);
-      const offset = Math.max(0, Number.isFinite(rawOffset) ? Math.floor(rawOffset) : 0);
-      const page = filtered.slice(offset, offset + limit);
-      const verbose = args.verbose === true;
-      return {
-        sessions: page.map((session) => (verbose ? sessionInfo(session) : compactSessionInfo(session))),
-        self: caller?.id,
-        scope,
-        total,
-        limit,
-        offset,
-        hasMore: offset + page.length < total,
-      };
+      return localSessionsList(caller, args);
     }
     case "session_read": {
-      const target = findSession(args.session);
+      const rawSession = typeof args.session === "string" ? args.session.trim() : "";
+      const rawPersona = typeof args.personaId === "string" ? args.personaId.trim() : "";
+      if (!rawSession && !rawPersona) throw new Error("either session or personaId is required");
+      const target = rawSession ? findSession(rawSession) : personaSessionFor(normalizePersonaId(rawPersona));
       // Reads are unrestricted: a session may look at any session's state.
-      if (!target) throw new Error("no such session");
+      if (!target) throw new Error(rawPersona && !rawSession ? `no such Super Agent "${rawPersona}"` : "no such session");
       const info = sessionInfo(target);
       const extra = {};
       let anyTruncated = false;
@@ -5179,7 +5549,20 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
       return { ...info, ...extra, lastAnswer: answer.text, ...(anyTruncated ? { truncated: true } : {}) };
     }
     case "session_send": {
-      const target = findSession(args.session);
+      const rawSession = typeof args.session === "string" ? args.session.trim() : "";
+      const rawPersona = typeof args.personaId === "string" ? args.personaId.trim() : "";
+      if (!rawSession && !rawPersona) throw new Error("either session or personaId is required");
+      let target;
+      let awakened = false;
+      if (rawSession) {
+        target = findSession(rawSession);
+      } else {
+        const resolved = ensurePersonaSession(rawPersona, {
+          runtimeMode: caller ? minMode(ancestorCeiling(caller), caller.runtimeMode) : "full-access",
+        });
+        target = resolved.session;
+        awakened = resolved.awakened;
+      }
       const scoped = checkScope(caller, target);
       if (scoped) throw new Error(scoped);
       const attachments = await prepareAttachments(args.attachments, caller?.cwd || target.cwd);
@@ -5194,6 +5577,13 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
       target.upstreamInitiator = sender;
       const text = envelope(caller ?? { id: "user", title: "you", agentName: "you" }, args.message || "", caller?.status ?? "idle");
       const receipt = attachmentReceipt(attachments, imageSupport);
+      const targetMeta = {
+        id: target.id,
+        sessionId: target.id,
+        title: target.title,
+        ...(target.persona ? { persona: true, personaId: target.personaId || DEFAULT_PERSONA_ID } : {}),
+        ...(awakened ? { awakened: true } : {}),
+      };
       if (args.steer && (target.status === "working" || target.status === "blocked")) {
         const outgoing = composeMessageWithAttachments(text, attachments, imageSupport);
         const sent = writeLine(
@@ -5209,10 +5599,10 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
         if (!sent) throw new Error(`${target.title} is not loaded`);
         // The steered turn answers to whoever steered it.
         target.initiator = sender;
-        return { id: target.id, title: target.title, steered: true, ...receipt };
+        return { ...targetMeta, steered: true, ...receipt };
       }
       const delivery = deliverMessage(target, text, sender, attachments, imageSupport);
-      return { id: target.id, title: target.title, queued: delivery !== false, delivery: delivery || "delivered", ...receipt };
+      return { ...targetMeta, queued: delivery !== false, delivery: delivery || "delivered", ...receipt };
     }
     case "session_start": {
       const agent = config.agents.find((a) => a.id === args.agent) ?? config.agents.find((a) => a.name === args.agent);
@@ -5334,6 +5724,8 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
       caller.editingMessage = true;
       caller.pendingAnswer = args.content;
       caller.lastAnswer = args.content;
+      const editedPreview = safeLastPreview(args.content);
+      if (editedPreview) caller.lastPreview = editedPreview;
       if (sessionUnseen(caller)) ensureUnread(caller);
       touch(caller);
       pushSession(caller);
@@ -5523,7 +5915,9 @@ async function stopTree(session, options = {}) {
       target.suppressStopDelivery = true;
     }
     for (const dialogId of [...target.pendingDialogs.keys()]) {
-      writeLine(target, JSON.stringify({ type: "extension_ui_response", id: dialogId, cancelled: true }));
+      const line = JSON.stringify({ type: "extension_ui_response", id: dialogId, cancelled: true });
+      writeLine(target, line);
+      for (const conn of target.attached) send(conn, { type: "out", sessionId: target.id, line });
     }
     target.pendingDialogs.clear();
     target.pendingQueue = { steering: [], followUp: [] };
@@ -6418,6 +6812,11 @@ function respondError(conn, id, message, detail) {
   send(conn, { id, type: "error", error: String(message), ...(detail ? { detail } : {}) });
 }
 
+/** What a paired device's link may never ask: the computer's own authority over itself. */
+const DEVICE_FORBIDDEN_OPS = new Set(["external_token", "install_cli", "tool", "stop_all", "shutdown_if_idle", "shutdown_now"]);
+/** What a device may do only to a session it attached itself. */
+const DEVICE_SESSION_OPS = new Set(["in", "send", "file", "set_runtime_mode", "kill", "stop", "read", "wait", "mark_read"]);
+
 /**
  * Reads exactly `length` bytes at `position`, stopping only at EOF. One `pread`
  * may return short — a network or FUSE mount, an interrupted syscall, or a file
@@ -6452,6 +6851,21 @@ async function openTranscript(file) {
 
 async function controlOp(conn, msg) {
   const id = msg.id;
+  if (conn.kind === "device") {
+    // A device drives the sessions it joined, as a UI does — but the computer's own
+    // authority (its token endpoint, its CLI, the daemon's config, ending everything) is not its to hold.
+    if (DEVICE_FORBIDDEN_OPS.has(msg.type)) {
+      if (id) respondError(conn, id, "not a device's to do");
+      return;
+    }
+    if (DEVICE_SESSION_OPS.has(msg.type)) {
+      const target = findSession(msg.sessionId);
+      if (!target || !conn.attachedSessions.has(target.id)) {
+        if (id) respondError(conn, id, "attach to the session first");
+        return;
+      }
+    }
+  }
   if (!controlOpAllowed(conn.clientScope || CLIENT_SCOPE_FULL_CONTROL, msg)) {
     respondError(conn, id, controlScopeErrorMessage(msg));
     return;
@@ -6540,6 +6954,12 @@ async function controlOp(conn, msg) {
     }
     case "attach": {
       const spec = msg.session ?? {};
+      if (conn.kind === "device") {
+        // What a device attaches runs what the computer configured — never a binary the device names.
+        delete spec.binaryPath;
+        delete spec.extraArgs;
+        delete spec.customAgent;
+      }
       let session;
       let created = false;
       if (spec.id && sessions.has(spec.id)) {
@@ -6684,7 +7104,7 @@ async function controlOp(conn, msg) {
       const session = sessions.get(msg.sessionId);
       if (session && typeof msg.line === "string") {
         const line = clampModeLine(session, msg.line);
-        observeWrite(session, line);
+        observeWrite(session, line, conn);
         writeLine(session, line);
       }
       return;
@@ -6962,6 +7382,12 @@ async function controlOp(conn, msg) {
     case "start_session": {
       try {
         const input = msg.input ?? {};
+        if (conn.kind === "device") {
+          // What a device starts runs what the computer configured — never a binary the device names.
+          delete input.binaryPath;
+          delete input.extraArgs;
+          delete input.customAgent;
+        }
         const initialSender = input.message ? resolveControlSender(msg) : { kind: "user", senderId: "user" };
         if (initialSender.error) throw new Error(initialSender.error);
         if (initialSender.kind === "session" && config.sendScope === "children" && input.parentId !== initialSender.caller.id) {
@@ -7181,7 +7607,26 @@ async function controlOp(conn, msg) {
         allowAgentTools: config.allowAgentTools,
       });
       const prevChoices = config.sessionChoices;
-      const { agents, overrides, customAgents, allowAgentTools, sendScope, maxDepth, maxRunning, worktreeDefault, sessionChoices, autoRetry } = msg;
+      let { agents, overrides, customAgents } = msg;
+      const { allowAgentTools, sendScope, maxDepth, maxRunning, worktreeDefault, meshAutoTrust, mobileBeta, sessionChoices, autoRetry } = msg;
+      if (conn.kind === "device") {
+        // A device's config declares the roster it adopted from the computer. It fills in only
+        // while no computer client is attached (theirs is the authoritative push), and whatever
+        // would shape a process — a binary path, extra args, a custom agent's command — is never
+        // the device's to write, roster entry or not.
+        if ([...controlClients].some((other) => other !== conn && other.kind === "ui")) {
+          respond(conn, id, "ok", {});
+          return;
+        }
+        const stripExec = (entry) => {
+          if (!entry || typeof entry !== "object") return entry;
+          const { binaryPath, extraArgs, customAgent, command, args, distribution, packageName, ...rest } = entry;
+          return rest;
+        };
+        if (Array.isArray(agents)) agents = agents.map(stripExec);
+        if (overrides && typeof overrides === "object") overrides = Object.fromEntries(Object.entries(overrides).map(([key, value]) => [key, stripExec(value)]));
+        if (Array.isArray(customAgents)) customAgents = customAgents.map(stripExec);
+      }
       if (Array.isArray(agents)) config.agents = agents;
       if (overrides) config.overrides = overrides;
       if (Array.isArray(customAgents)) config.customAgents = customAgents;
@@ -7190,6 +7635,16 @@ async function controlOp(conn, msg) {
       if (typeof maxDepth === "number") config.maxDepth = maxDepth;
       if (typeof maxRunning === "number") config.maxRunning = maxRunning;
       if (typeof worktreeDefault === "boolean") config.worktreeDefault = worktreeDefault;
+      if (typeof meshAutoTrust === "boolean") {
+        config.meshAutoTrust = meshAutoTrust;
+        meshClient?.setDelegatedSyncEnabled(meshAutoTrust);
+      }
+      // The desktop gate is the local user's boundary, never a paired device's:
+      // device config pushes may mirror the agent roster but cannot open or close mesh.
+      if (conn.kind !== "device" && typeof mobileBeta === "boolean") {
+        const forced = mobileBetaEnvOverride();
+        setMobileBetaGate(forced !== undefined ? forced : mobileBeta);
+      }
       if (sessionChoices && typeof sessionChoices === "object") config.sessionChoices = sessionChoices;
       if (typeof autoRetry === "boolean" || autoRetry === undefined) {
         if ("autoRetry" in msg) config.autoRetry = autoRetry;
@@ -7393,8 +7848,9 @@ function checkDaemonHomeWatchdog() {
 
 function checkWindowlessExit() {
   if (checkDaemonHomeWatchdog()) return;
-  const hasUi = [...controlClients].some((c) => c.kind === "ui");
-  if (pendingUpgrade && !hasUi && !hasInFlightWork()) {
+  // A UI or a device link is a person watching; either one defers a pending upgrade.
+  const hasWatcher = [...controlClients].some((c) => c.kind === "ui" || c.kind === "device");
+  if (pendingUpgrade && !hasWatcher && !hasInFlightWork()) {
     clearWindowlessTimer();
     shutdownDaemon();
     return;
@@ -7475,7 +7931,7 @@ async function controlConnection(conn) {
           return;
         }
         greeted = true;
-        conn.kind = msg.kind === "cli" ? "cli" : "ui";
+        conn.kind = msg.kind === "cli" || msg.kind === "device" ? msg.kind : "ui";
         conn.clientScope = clientScope;
         conn.wantsSyncEvents = msg.syncEvents === true;
         conn.compactHello = msg.compactHello === true;

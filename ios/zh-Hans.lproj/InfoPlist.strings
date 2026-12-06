@@ -1,0 +1,5 @@
+"NSLocalNetworkUsageDescription" = "pipi 需要连接同一网络中的电脑，以便你控制编码智能体。";
+"NSPhotoLibraryUsageDescription" = "只有当你主动选择照片时，pipi 才会把照片附加到编码会话。";
+"NSCameraUsageDescription" = "只有当你选择扫描配对码或拍摄照片时，pipi 才会使用相机。";
+"NSMicrophoneUsageDescription" = "只有当你选择语音输入消息时，pipi 才会使用麦克风。";
+"NSSpeechRecognitionUsageDescription" = "只有当你选择语音输入消息时，pipi 才会使用语音识别。";

@@ -1,8 +1,8 @@
-import { batch, Clipboard, cleanup, computed, createAnimatedValue, effect, keymap, Overlay, platform, reduceMotion, Scroll, signal, Text, untracked, View } from "nsh";
+import { batch, Clipboard, cleanup, computed, createAnimatedValue, effect, keymap, Overlay, platform, reduceMotion, safeArea, Scroll, signal, Text, untracked, View } from "nsh";
 import type { AnimatedNode, AnimatedValue, ContextMenuEvent, GestureResponderEvent, InputRef, MouseEvent, ScrollRef, ViewRef, ViewStyle } from "nsh";
 import { Button as BaseButton, Input } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
-import { TITLE_BAR_HEIGHT, titleBarArea, titleBarRightPadding } from "../lib/layout";
+import { compactLayout, paneTopInset, TITLE_BAR_HEIGHT, titleBarArea, titleBarRightPadding } from "../lib/layout";
 import { tr, tf } from "../lib/i18n";
 import { basename, tildePath } from "../lib/format";
 import { fileUriToPath } from "../lib/media";
@@ -35,7 +35,7 @@ import { backend } from "../store/backend";
 import { docTabTitle, revealDoc } from "../store/docs";
 import { revealLabel } from "../store/editors";
 import { stripTabWidth, TAB_GAP, tabWidthBounds } from "../lib/strip-width";
-import { prefsReady, setSidebarOpen, sidebarOpen, uiSize } from "../store/prefs";
+import { prefsReady, setSidebarOpen, sidebarOpen, sidebarShown, uiSize } from "../store/prefs";
 import {
   activeTabId,
   addDocToNewSession,
@@ -75,6 +75,7 @@ import {
 } from "../store/split";
 import { AgentLogo } from "../ui/AgentLogo";
 import { Chip, IconButton } from "../ui/Button";
+import { GlassButton } from "../ui/Glass";
 import { Icon } from "../ui/Icon";
 import { DURATION, EASING, Presence } from "../ui/motion";
 import { collapsedBirthPersonaIds, registerPersonaBirthSidebarToggle } from "../ui/persona-birth";
@@ -1386,13 +1387,17 @@ export function TabBar() {
   const chrome = hasBarChrome;
 
   return (
-    <View
+    <If
+      when={compactLayout()}
+      else={
+        <View
       testID="tabbar"
       desktop={{ windowDrag: true }}
       class={`absolute inset-x-0 top-0 z-20 flex-row items-center gap-1 ${chrome() ? HEADER_GLASS : ""}`}
       style={probeTabBarStyle({
         ...(chrome() ? GLASS_REGULAR : undefined),
-        height: TITLE_BAR_HEIGHT,
+        height: TITLE_BAR_HEIGHT + paneTopInset(),
+        paddingTop: paneTopInset(),
         paddingLeft: sidebarOpen() ? 12 : (titleBarArea().left ? titleBarArea().left + 12 : 12),
         paddingRight: titleBarRightPadding(titleBarArea().right),
       })}
@@ -1548,5 +1553,31 @@ export function TabBar() {
         <SplitChromeControls />
       </If>
     </View>
+      }
+    >
+      {/* Compact / phone-width window: floating Liquid Glass controls only, no tab strip or renameable title. */}
+      <View
+        desktop={{ windowDrag: true }}
+        class="pointer-events-none absolute inset-x-0 top-0 z-20 flex-row items-center justify-between gap-2 pr-3"
+        style={{
+          height: TITLE_BAR_HEIGHT + (platform.desktop ? paneTopInset() : 0),
+          paddingTop: !platform.desktop ? safeArea().top + 8 : paneTopInset(),
+          paddingLeft: titleBarArea().left ? titleBarArea().left + 12 : 12,
+        }}
+      >
+        <View class="pointer-events-auto shrink-0">
+          <GlassButton icon="sidebar" size="sm" label={tr("Show sidebar", "显示侧边栏")} onPress={() => setSidebarOpen(true)} />
+        </View>
+        <View class="pointer-events-auto shrink-0">
+          <GlassButton
+            icon="pencil"
+            size="sm"
+            label={tr("New session", "新建会话")}
+            disabled={sidecarPhase().name !== "ready"}
+            onPress={() => void openNewSessionTab({ newTab: false })}
+          />
+        </View>
+      </View>
+    </If>
   );
 }

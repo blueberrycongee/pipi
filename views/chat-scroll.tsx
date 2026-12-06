@@ -1,8 +1,10 @@
 import { cleanup, createAnimatedValue, effect, platform, reduceMotion, signal, Text, untracked, View } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import { tr } from "../lib/i18n";
+import { compactLayout, MOBILE_COMPOSER_PILL_HEIGHT } from "../lib/layout";
 import { glassDuringResize } from "../lib/resize";
 import { FONT_SIZES } from "../store/prefs";
+import { GlassPill } from "../ui/Glass";
 import { Icon } from "../ui/Icon";
 import { EASING, SPRING } from "../ui/motion";
 import { FOCUS_RING, GLASS_REGULAR, PRESS, PRESS_SCALE } from "../ui/styles";
@@ -46,6 +48,23 @@ export const FIGURE_REST_PERSONA = restFigureOf(true, FONT_SIZES.reading.default
 export function restFigureOf(persona: boolean, readingPoints: number) {
   const inputRest = Math.max(32, Math.ceil((32 * readingPoints) / FONT_SIZES.reading.default));
   return inputRest + (persona ? 49 : 93);
+}
+
+/** Exact one-line mobile composer border height, whose fixed 8pt bottom pad excludes the home-indicator room. */
+export function mobileRestFigureOf(persona: boolean, readingPoints: number, compactRow = false) {
+  if (compactRow) return MOBILE_COMPOSER_PILL_HEIGHT + 16;
+  const inputRest = Math.max(32, Math.ceil((32 * readingPoints) / FONT_SIZES.reading.default));
+  return inputRest + (persona ? 25 : 75) + 8;
+}
+
+/** Bottom room the phone keeps below the composer while the keyboard is hidden. */
+export function mobileComposerHomeInset(safeBottom: number, keyboardHeight: number) {
+  return keyboardHeight > 0 ? 0 : Math.max(4, safeBottom - 8);
+}
+
+/** Viewport contraction after the composer gives its hidden-keyboard home inset back. */
+export function keyboardNetOcclusion(keyboardHeight: number, coveredByViewport: number, homeInset: number) {
+  return Math.max(0, Math.max(keyboardHeight, coveredByViewport) - homeInset);
 }
 
 export function footOf(figure: number, persona = false) {
@@ -122,20 +141,39 @@ export function ScrollToBottomPill(props: { visible: boolean; bottom: number; on
   return (
     <If when={mounted()}>
       <View
-        class="pointer-events-none absolute inset-x-0 z-10 items-center"
+        class={`pointer-events-none absolute inset-x-0 z-10 ${compactLayout() ? "items-end pr-4" : "items-center"}`}
         style={{ bottom: props.bottom, opacity, transform: [{ translateY }, { scale }] }}
       >
-        <BaseButton
-          onPress={props.onPress}
-          accessibilityLabel={tr("Scroll to bottom", "滚动到底部")}
-          class={`${props.visible ? "pointer-events-auto" : "pointer-events-none"} ${uiHeight(28)} flex-row items-center gap-1.5 px-3 ${SCROLL_PILL_SURFACE} ${PRESS} ${PRESS_SCALE} ${FOCUS_RING}`}
-          style={platform.os === "linux" ? undefined : glassDuringResize(GLASS_REGULAR)}
+        <If
+          when={compactLayout()}
+          else={
+            <BaseButton
+              onPress={props.onPress}
+              accessibilityLabel={tr("Scroll to bottom", "滚动到底部")}
+              class={`${props.visible ? "pointer-events-auto" : "pointer-events-none"} ${uiHeight(28)} flex-row items-center gap-1.5 px-3 ${SCROLL_PILL_SURFACE} ${PRESS} ${PRESS_SCALE} ${FOCUS_RING}`}
+              style={platform.os === "linux" ? undefined : glassDuringResize(GLASS_REGULAR)}
+            >
+              <Text class={`${uiType("xs")} font-medium text-foreground`}>{tr("Jump to latest", "回到最新")}</Text>
+              <View class="rotate-180">
+                <Icon name="arrowUp" size={12} tone="muted-foreground" />
+              </View>
+            </BaseButton>
+          }
         >
-          <Text class={`${uiType("xs")} font-medium text-foreground`}>{tr("Jump to latest", "回到最新")}</Text>
-          <View class="rotate-180">
-            <Icon name="arrowUp" size={12} tone="muted-foreground" />
+          <View class={props.visible ? "pointer-events-auto" : "pointer-events-none"}>
+            <GlassPill
+              size="sm"
+              label={tr("Jump to latest", "回到最新")}
+              accessibilityLabel={tr("Scroll to bottom", "滚动到底部")}
+              onPress={props.onPress}
+              trailing={
+                <View class="rotate-180">
+                  <Icon name="arrowUp" size={13} tone="muted-foreground" />
+                </View>
+              }
+            />
           </View>
-        </BaseButton>
+        </If>
       </View>
     </If>
   );

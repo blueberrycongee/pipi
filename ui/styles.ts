@@ -78,6 +78,30 @@ export const GLASS_SURFACE_WASH = {
   },
 } as const satisfies Record<string, PlatformSurface>;
 
+/**
+ * Cross-platform Liquid Glass for floating mobile controls (top bar buttons,
+ * back buttons, pills):
+ * - iOS 26+: native `UIGlassEffect` (`glassEffect: "regular"`) over a light
+ *   whisper tint so optical refraction and specular rims shine naturally.
+ * - iOS <26: native `UIBlurEffect.systemMaterial` (`ios.backdropMaterial`).
+ * - Android 12+: `backdropFilter` blur + translucent elevated surface + ripple.
+ * - Older Android / fallback: crisp translucent elevated surface with hairline.
+ */
+export const LIQUID_GLASS_STYLE: ViewStyle = {
+  glassEffect: "regular",
+  backdropFilter: "blur(24px) saturate(180%)",
+};
+
+export const LIQUID_GLASS_IOS = { backdropMaterial: "regular" as const };
+export const LIQUID_GLASS_ANDROID = { elevation: 4, ripple: { borderless: false } };
+
+export const LIQUID_GLASS_SURFACE =
+  platform.os === "ios"
+    ? "border-[0.5px] border-hairline bg-card/28 shadow-raised dark:bg-card/24"
+    : platform.os === "android"
+      ? "border-[0.5px] border-hairline-hover bg-card/84 shadow-raised dark:bg-card/80"
+      : "border-[0.5px] border-hairline bg-card/65 shadow-raised dark:bg-card/58";
+
 /** What stands behind every floating layer — Settings, the palette, a dialog:
  * one backdrop, and no layer picks its own. A layer floats over the window, so
  * the window stays in sight: the `scrim` tint alone sets the layer apart, and

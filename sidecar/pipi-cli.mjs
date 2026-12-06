@@ -8,20 +8,34 @@
 //   pipi pip ["message"]               talk to your Super Agent (started on first use)
 //   pipi stop [--force] <id>           abort its run (and its children's); --force kills at once
 //   pipi wait <id>                     block until the session settles; print the answer
+//   pipi serve [--port n] [--pair]     keep this computer reachable headlessly
+//   pipi devices                       list mesh computers and paired devices
+//   pipi beta mobile on|off|status     manage the desktop Mobile Beta gate
+//   pipi pair <link-or-code>           pair another computer into the mesh
 //   pipi emit <topic> [--text ..]      publish an event; matching topic triggers wake their targets
 //   pipi triggers [list|enable|…]      list and manage automations
 //   pipi events                        what the triggers saw lately, and what became of it
 //   pipi mcp-config                    print an MCP server config for agents not launched by pipi
 //   pipi install                       install `pipi` itself into ~/.local/bin
 //
-// Every command is one control-channel call against the session daemon
-// (`daemon-client.mjs` starts it detached when absent).
+// Session commands are control-channel calls against the session daemon
+// (`daemon-client.mjs` starts it detached when absent). `serve`/`pair` speak to
+// the standalone remote host's loopback control channel instead.
 import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { alternateDaemonHomes, connectDaemon, daemonHome } from "./daemon-client.mjs";
+import { formatPairingCode } from "./remote-protocol.mjs";
+import { ensureRemoteHost, RemoteHostControl } from "./remote-host-client.mjs";
+import { loadPeers, meshDataDirForDaemonHome, pairPeer } from "./mesh-client.mjs";
+import { readMobileBeta, resolveMobileBetaDataDir, writeMobileBeta } from "./mobile-beta.mjs";
 
 const argv = process.argv.slice(2);
+let home;
+let dataDir;
+let betaDataDir;
 
 /**
  * Removes global `--home` arguments from the command line. The last one wins:
@@ -60,6 +74,10 @@ const USAGE = `usage:
   pipi pip [--agent <id>] [--from <label>] [<message>]
   pipi stop [--force] <session>
   pipi wait <session>
+  pipi serve [--port <port>] [--cloud-url <url>] [--cloud-token <token>] [--relay-invite <token>] [--pair] [--name <name>]
+  pipi devices [--json]
+  pipi pair <link-or-code> [--address <host:port>]
+  pipi beta mobile on|off|status
   pipi emit <topic> [--text <msg>] [--json <json>] [--file <path>...] [--dedup <key>]
   pipi triggers [list | create --name <n> (--every <min> | --cron <expr> | --at <iso>) --prompt <text> [--persona <id> | --session <id>] [--once] [--no-skip-busy] [--missed skip|fire-once] | enable <id> | disable <id> | test <id> [--mode baseline|dry-run|fire] | rm <id> | pause-all | resume-all]
   pipi events [--trigger <id>] [--limit 20]
@@ -77,6 +95,16 @@ function flags(args) {
     if (arg === "--worktree") out.worktree = true;
     else if (arg === "--no-worktree") out.worktree = false;
     else if (arg === "--force") out.force = true;
+    else if (arg === "--pair") out.pair = true;
+    else if (arg === "--json") {
+      const next = args[i + 1];
+      if (next !== undefined && !next.startsWith("--")) {
+        out.json = next;
+        i++;
+      } else {
+        out.json = true;
+      }
+    }
     else if (arg === "--file") (out.files ??= []).push(args[++i]);
     else if (arg.startsWith("--")) {
       const body = arg.slice(2);
@@ -167,13 +195,7 @@ function warnAlternateDaemonHomes(resolvedHome) {
   if (others.length) process.stderr.write(`note: multiple pipi daemon homes detected; using ${resolvedHome}; other daemon state exists at ${others.join(", ")}\n`);
 }
 
-async function main() {
-  const parsed = extractHomeArgs(argv);
-  if (parsed.error) fail(new Error(parsed.error));
-  const home = daemonHome(parsed.home);
-  warnAlternateDaemonHomes(home);
-  const [command, ...rest] = parsed.args;
-  const f = flags(rest);
+async function connectSessionDaemon() {
   channel = await connectDaemon({ home, kind: "cli" });
   let ready;
   const readyPromise = new Promise((resolve) => (ready = resolve));
@@ -192,7 +214,223 @@ async function main() {
   });
   channel.conn.on("error", fail);
   await readyPromise;
+}
 
+function readRemoteHostState() {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(dataDir, "remote", "host.json"), "utf8"));
+  } catch {
+    return undefined;
+  }
+}
+
+function controlEvents(control, ms = 250) {
+  return new Promise((resolve) => {
+    const events = [];
+    const handler = (line) => {
+      try {
+        events.push(JSON.parse(line));
+      } catch {}
+    };
+    control.onLine(handler);
+    setTimeout(() => {
+      control.removeLineHandler(handler);
+      resolve(events);
+    }, ms).unref?.();
+  });
+}
+
+function waitForControlEvent(control, type, where = () => true, ms = 5_000) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      control.removeLineHandler(handler);
+      reject(new Error(`no "${type}" event from the remote host`));
+    }, ms);
+    timer.unref?.();
+    const handler = (line) => {
+      let event;
+      try {
+        event = JSON.parse(line);
+      } catch {
+        return;
+      }
+      if (event.type !== type || !where(event)) return;
+      clearTimeout(timer);
+      control.removeLineHandler(handler);
+      resolve(event);
+    };
+    control.onLine(handler);
+  });
+}
+
+async function serveCommand(f) {
+  const cloudUrl = f["cloud-url"] || process.env.PIPI_CLOUD_URL;
+  const cloudToken = f["cloud-token"] || process.env.PIPI_CLOUD_TOKEN;
+  const relayInvite = f["relay-invite"] || process.env.PIPI_RELAY_INVITE;
+  const config = {
+    dataDir,
+    ...(Number(f.port) > 0 ? { port: Number(f.port) } : {}),
+    ...(f.name ? { name: f.name } : {}),
+    ...(f.role ? { role: f.role } : { role: "headless" }),
+    ...(cloudUrl ? { cloudUrl, cloudToken } : {}),
+  };
+  const { control, launched } = await ensureRemoteHost(config);
+  const readyPromise = waitForControlEvent(control, "ready", () => true, 1_500).catch(() => undefined);
+  const configure = { type: "configure" };
+  if (f.name) configure.name = f.name;
+  if (cloudUrl) configure.cloud = { url: cloudUrl, token: cloudToken };
+  if (Object.keys(configure).length > 1) control.send(configure);
+  if (f.pair) control.send({ type: "pairing_start", ...(relayInvite ? { relayInvite } : {}), allowComputerRole: true });
+  const ready = await readyPromise;
+  let pairing;
+  if (f.pair) pairing = await waitForControlEvent(control, "pairing", (event) => typeof event.code === "string", 5_000);
+  const name = f.name || ready?.name || os.hostname().replace(/\.local$/, "") || "pipi computer";
+  print(`${launched ? "started" : "attached"}: ${name} (${ready?.hostId || control.record.hostId})`);
+  print(`listening: ${ready?.port || control.record.listenPort}`);
+  print(`control: 127.0.0.1:${control.record.port}`);
+  if (pairing) {
+    print(`pairing code: ${formatPairingCode(pairing.code)}`);
+    print(`pairing link: ${pairing.link}`);
+  }
+  control.close();
+}
+
+async function devicesCommand(f) {
+  await connectSessionDaemon();
+  const res = await call("tool", { name: "devices_list", args: {} });
+  const mesh = res.result?.devices ?? [];
+  let paired = [];
+  try {
+    const control = await RemoteHostControl.connect(dataDir, 800);
+    const events = await controlEvents(control, 150);
+    paired = events.findLast?.((event) => event.type === "devices")?.devices ?? [];
+    control.close();
+  } catch {
+    const state = readRemoteHostState();
+    paired = Array.isArray(state?.devices) ? state.devices.map(({ key: _key, ...device }) => device) : [];
+  }
+  if (f.json) {
+    print({ devices: mesh, pairedDevices: paired, peers: loadPeers(dataDir).map(({ key: _key, ...peer }) => peer) });
+    return;
+  }
+  const lines = [];
+  lines.push("mesh computers:");
+  for (const device of mesh) {
+    lines.push(`  ${device.id}\t${device.online ? "online" : "offline"}\t${device.role || "desktop"}\t${device.name}${device.self ? " (this computer)" : ""}`);
+  }
+  if (!mesh.length) lines.push("  (none)");
+  lines.push("paired remote devices:");
+  for (const device of paired) {
+    lines.push(`  ${device.id}\t${device.online ? "online" : "offline"}\t${device.role || "mobile"}\t${device.name}`);
+  }
+  if (!paired.length) lines.push("  (none)");
+  print(lines.join("\n"));
+}
+
+async function pairCommand(f) {
+  const input = f._[0];
+  if (!input) fail(new Error("usage: pipi pair <link-or-code> [--address <host:port>]"));
+  const peer = await pairPeer({
+    dataDir,
+    input,
+    address: f.address,
+    code: input,
+    role: f.role === "headless" ? "headless" : "desktop",
+    name: f.name,
+  });
+  print(`paired: ${peer.name} (${peer.id})`);
+  if (peer.addresses.length) print(`addresses: ${peer.addresses.join(", ")}`);
+}
+
+async function notifyLiveDaemonMobileBeta(candidateHome, enabled) {
+  let instance;
+  try {
+    instance = JSON.parse(fs.readFileSync(path.join(candidateHome, "daemon.json"), "utf8"));
+  } catch {
+    return false;
+  }
+  if (!instance?.controlPort || !instance?.token) return false;
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(ok);
+    };
+    const socket = net.createConnection({ host: "127.0.0.1", port: instance.controlPort });
+    const timer = setTimeout(() => finish(false), 500);
+    timer.unref?.();
+    let buf = "";
+    const reqId = `beta_${Date.now().toString(36)}`;
+    socket.on("error", () => finish(false));
+    socket.on("connect", () => {
+      socket.setEncoding("utf8");
+      socket.write(`${JSON.stringify({ type: "hello", token: instance.token, kind: "cli" })}\n`);
+      socket.write(`${JSON.stringify({ id: reqId, type: "config", mobileBeta: enabled })}\n`);
+    });
+    socket.on("data", (chunk) => {
+      buf += chunk;
+      for (let at = buf.indexOf("\n"); at !== -1; at = buf.indexOf("\n")) {
+        const line = buf.slice(0, at).replace(/\r$/, "");
+        buf = buf.slice(at + 1);
+        try {
+          const msg = JSON.parse(line);
+          if (msg?.id === reqId) finish(msg.type !== "error");
+        } catch {}
+      }
+    });
+  });
+}
+
+async function main() {
+  const parsed = extractHomeArgs(argv);
+  if (parsed.error) fail(new Error(parsed.error));
+  home = daemonHome(parsed.home);
+  dataDir = meshDataDirForDaemonHome(home);
+  betaDataDir = resolveMobileBetaDataDir({ home: parsed.home });
+  const [command, ...rest] = parsed.args;
+  if (command !== "beta") warnAlternateDaemonHomes(home);
+  const f = flags(rest);
+  if (f.help !== undefined || rest.includes("--help") || rest.includes("-h") || command === "help" || command === "--help" || command === "-h") {
+    print(USAGE);
+    return;
+  }
+
+  switch (command) {
+    case "beta": {
+      const [scope, action] = f._;
+      if (scope !== "mobile" || !["on", "off", "status"].includes(action || "")) fail(new Error("usage: pipi beta mobile on|off|status"));
+      if (action === "status") {
+        const state = readMobileBeta(betaDataDir);
+        print(`mobile beta: ${state.enabled ? "on" : "off"} (${state.source})`);
+        return;
+      }
+      const state = writeMobileBeta(betaDataDir, action === "on");
+      const targets = [...new Set([
+        ...(parsed.home ? [path.resolve(parsed.home)] : []),
+        path.join(betaDataDir, "daemon"),
+        path.join(betaDataDir, "daemon-dev"),
+        betaDataDir,
+      ])];
+      await Promise.all(targets.map((dir) => notifyLiveDaemonMobileBeta(dir, state.enabled)));
+      print(`mobile beta: ${state.enabled ? "on" : "off"} (${state.source})`);
+      return;
+    }
+    case "serve":
+      await serveCommand(f);
+      return;
+    case "pair":
+      await pairCommand(f);
+      return;
+    case "devices":
+      await devicesCommand(f);
+      channel?.close();
+      return;
+  }
+
+  await connectSessionDaemon();
   switch (command) {
     case "agents": {
       const res = await call("list_agents");

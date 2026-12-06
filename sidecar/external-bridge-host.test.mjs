@@ -28,6 +28,38 @@ const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FAKE_ACP = path.join(__dirname, "..", "dev", "fake-acp.mjs");
 
+const PROBE_BINARIES = [
+  "pi",
+  "claude",
+  "codex",
+  "devin",
+  "cursor-agent",
+  "opencode",
+  "gemini",
+  "copilot",
+  "grok",
+  "goose",
+  "kimi",
+  "qwen",
+  "mcode",
+  "minimax-code",
+  "qodercli",
+  "qoder",
+  "dsh",
+  "agy",
+  "agy_acp_server",
+  "hermes",
+  "kiro-cli",
+  "kiro",
+  "droid",
+  "amp-acp",
+];
+
+function writeProbeBin(dir) {
+  fs.mkdirSync(dir, { recursive: true });
+  for (const name of PROBE_BINARIES) fs.writeFileSync(path.join(dir, name), "#!/bin/sh\necho test-version\n", { mode: 0o755 });
+}
+
 function writeMockPi(dir) {
   const file = path.join(dir, "mock-pi-host-test.mjs");
   const sessionFile = path.join(dir, "mock-pi-session.jsonl");
@@ -72,8 +104,15 @@ process.stdin.on("data", (chunk) => {
 }
 
 async function openControl(t, home, envOverrides = {}) {
+  const probeBin = path.join(path.dirname(home), "probe-bin");
+  writeProbeBin(probeBin);
+  const controlledEnv = {
+    PATH: `${probeBin}:/usr/bin:/bin`,
+    PIPI_LOGIN_PATH: `${probeBin}:/usr/bin:/bin`,
+    ...envOverrides,
+  };
   const saved = {};
-  for (const [key, value] of Object.entries(envOverrides)) {
+  for (const [key, value] of Object.entries(controlledEnv)) {
     saved[key] = process.env[key];
     process.env[key] = value;
   }
@@ -193,7 +232,6 @@ function settledEvents(ctrl, sessionId) {
 
 test("shared external bridge host multiplexes concurrent sessions with no cross-talk", async (t) => {
   const tmp = tempDir("pipi-host-mux-");
-  t.after(() => removeTmp(tmp));
   const home = path.join(tmp, "home");
   const cwd = path.join(tmp, "work");
   fs.mkdirSync(cwd, { recursive: true });
@@ -204,6 +242,7 @@ test("shared external bridge host multiplexes concurrent sessions with no cross-
     PIPI_EXTERNAL_HOST_IDLE_MS: "700",
     PIPI_DAEMON_POOL_LIMIT: "0",
   });
+  t.after(() => removeTmp(tmp));
   await configureAgents(ctrl, mockPi);
 
   const attached = await Promise.all([0, 1, 2, 3].map((index) => ctrl.call("attach", { session: fakeSessionSpec(cwd) })));
@@ -227,7 +266,6 @@ test("shared external bridge host multiplexes concurrent sessions with no cross-
 
 test("SIGKILLing the shared host fails only external sessions; pi survives and the next external run starts a fresh host", async (t) => {
   const tmp = tempDir("pipi-host-crash-");
-  t.after(() => removeTmp(tmp));
   const home = path.join(tmp, "home");
   const cwd = path.join(tmp, "work");
   fs.mkdirSync(cwd, { recursive: true });
@@ -238,6 +276,7 @@ test("SIGKILLing the shared host fails only external sessions; pi survives and t
     PIPI_EXTERNAL_HOST_IDLE_MS: "700",
     PIPI_DAEMON_POOL_LIMIT: "0",
   });
+  t.after(() => removeTmp(tmp));
   await configureAgents(ctrl, mockPi);
 
   const external = (await ctrl.call("attach", { session: fakeSessionSpec(cwd) })).session;
@@ -264,20 +303,6 @@ test("SIGKILLing the shared host fails only external sessions; pi survives and t
 
 test("PIPI_ISOLATED_EXTERNAL_BRIDGE=1 keeps the one-process-per-session escape hatch", async (t) => {
   const tmp = tempDir("pipi-host-isolated-");
-  // An agent probe child can still be creating its cache directory while the
-  // daemon exits; remove once it has settled instead of racing it.
-  t.after(async () => {
-    for (let attempt = 0; attempt < 40; attempt++) {
-      try {
-        fs.rmSync(tmp, { recursive: true, force: true });
-        return;
-      } catch (error) {
-        if (error.code !== "ENOTEMPTY" && error.code !== "EBUSY") throw error;
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      }
-    }
-    fs.rmSync(tmp, { recursive: true, force: true });
-  });
   const home = path.join(tmp, "home");
   const cwd = path.join(tmp, "work");
   fs.mkdirSync(cwd, { recursive: true });
@@ -288,6 +313,7 @@ test("PIPI_ISOLATED_EXTERNAL_BRIDGE=1 keeps the one-process-per-session escape h
     PIPI_ISOLATED_EXTERNAL_BRIDGE: "1",
     PIPI_DAEMON_POOL_LIMIT: "0",
   });
+  t.after(() => removeTmp(tmp));
   await configureAgents(ctrl, mockPi);
   await ctrl.call("attach", { session: fakeSessionSpec(cwd) });
   await ctrl.waitUntil(async () => (await isolatedRows(ctrl.daemonPid())).length === 1, 5000, "isolated external bridge");
@@ -296,7 +322,6 @@ test("PIPI_ISOLATED_EXTERNAL_BRIDGE=1 keeps the one-process-per-session escape h
 
 test("sessions.jsonl compacts itself at runtime after crossing the append threshold", async (t) => {
   const tmp = tempDir("pipi-registry-compact-");
-  t.after(() => removeTmp(tmp));
   const home = path.join(tmp, "home");
   const cwd = path.join(tmp, "work");
   fs.mkdirSync(cwd, { recursive: true });
@@ -307,6 +332,7 @@ test("sessions.jsonl compacts itself at runtime after crossing the append thresh
     PIPI_REGISTRY_COMPACT_LINES: "3",
     PIPI_DAEMON_POOL_LIMIT: "0",
   });
+  t.after(() => removeTmp(tmp));
   await configureAgents(ctrl, mockPi);
   const count = 8;
   for (let index = 0; index < count; index++) {
@@ -334,7 +360,6 @@ test("sessions.jsonl compacts itself at runtime after crossing the append thresh
 
 test("one malformed session is isolated inside the host, siblings continue, and the empty host idles out", async (t) => {
   const tmp = tempDir("pipi-host-isolation-");
-  t.after(() => removeTmp(tmp));
   const cwd = path.join(tmp, "work");
   fs.mkdirSync(cwd, { recursive: true });
   const host = spawn(process.execPath, [path.join(__dirname, "external-bridge-host.mjs")], {
@@ -346,6 +371,7 @@ test("one malformed session is isolated inside the host, siblings continue, and 
       host.kill("SIGKILL");
     } catch {}
   });
+  t.after(() => removeTmp(tmp));
   const frames = [];
   let outBuf = "";
   host.stdout.setEncoding("utf8");

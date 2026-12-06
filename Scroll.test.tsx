@@ -96,3 +96,57 @@ test("spring-back at the streaming end keeps following", async () => {
     expect(following).toBe(true);
   }
 }, 180000);
+
+const PHONE_PART24 = "text:Part 24 of the plan";
+const PHONE_PART20 = "text:Part 20 of the plan";
+
+async function openPhoneLongHistory(app: App) {
+  await app.waitFor("text:What are we building?");
+  await app.press("label:Show sidebar");
+  await app.waitFor("id:sidebar-drawer");
+  await app.press("text:Look around and tell me what this project is >> nth=0");
+  await app.waitFor(PHONE_PART24, { timeout: 10000 });
+  await app.wait(150);
+}
+
+const phoneLongHarness = () =>
+  open("./Harness.tsx", {
+    width: 390,
+    height: 844,
+    platform: "ios",
+    locale: "en-US",
+    storage: { "harness.scenario": "welcome", "harness.long": "1" },
+  });
+
+test("a phone keyboard contraction pushes a followed tail up with the composer", async () => {
+  const app = await phoneLongHarness();
+  await openPhoneLongHistory(app);
+  const before = app.layout(PHONE_PART24)!;
+  expect(before.clipped).toBe(false);
+
+  // Headless has no software keyboard of its own; shrinking the phone viewport is
+  // the same pane contraction `env(keyboard-inset-height)` gives Chat on device.
+  await app.setViewport(390, 544);
+  await app.waitUntil(() => {
+    const after = app.layout(PHONE_PART24);
+    return Boolean(after && !after.clipped && Math.abs(before.y - after.y - 300) <= 2);
+  });
+  expect(app.shows(PILL)).toBe(false);
+}, 30000);
+
+test("a phone keyboard contraction pushes history by the keyboard delta so lower rows stay readable", async () => {
+  const app = await phoneLongHarness();
+  await openPhoneLongHistory(app);
+  await app.scroll("label:Conversation", -500);
+  await app.waitFor(PILL, { timeout: 2000 });
+  await app.wait(150);
+  const before = app.layout(PHONE_PART20)!;
+  expect(before.clipped).toBe(false);
+
+  await app.setViewport(390, 544);
+  await app.waitUntil(() => {
+    const after = app.layout(PHONE_PART20);
+    return Boolean(after && !after.clipped && Math.abs(before.y - after.y - 300) <= 2);
+  });
+  expect(app.shows(PILL)).toBe(true);
+}, 30000);

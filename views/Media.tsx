@@ -13,12 +13,14 @@ import {
   findMediaImageIndex,
   formatBytes,
   formatMediaDuration,
+  inlineMediaSrc,
   isPreviewableImage,
   mediaImageSrc,
   mediaSource,
   type MediaItem,
   type MediaKind,
 } from "../lib/media";
+import { remoteMediaEntry, type RemoteMediaEntry } from "../remote/media-cache";
 import { copyText, openLocalFile, revealLocalFile, transcriptRows, workspacePath } from "../store/app";
 import { backend } from "../store/backend";
 import { revealLabel } from "../store/editors";
@@ -51,10 +53,23 @@ export const MediaStreamContext = context<MediaStreamScope | undefined>(undefine
 const FILE_PROBE_CACHE_ENTRIES = 512;
 const probingPaths = new Set<string>();
 const fileProbes = createFileProbeCache(FILE_PROBE_CACHE_ENTRIES, (path) => probingPaths.has(path));
+const probeBackendIds = new WeakMap<object, number>();
+let probeBackendSeq = 0;
 
-/** True once a local file path has been probed and confirmed absent on disk. */
+/** A path's meaning belongs to one backend/connection; the same POSIX path on another computer is another file. */
+function probeKey(filePath: string): string {
+  const current = backend() as object;
+  let id = probeBackendIds.get(current);
+  if (!id) {
+    id = ++probeBackendSeq;
+    probeBackendIds.set(current, id);
+  }
+  return `${id}:${filePath}`;
+}
+
+/** True once a file path has been probed and confirmed absent on the machine that owns it. */
 export function isKnownMissingPath(filePath: string): boolean {
-  return fileProbes.read(filePath)?.exists === false;
+  return fileProbes.read(probeKey(filePath))?.exists === false;
 }
 
 /** Active inline playback item id so starting one video/audio pauses any sibling player. */
@@ -65,40 +80,50 @@ export function useFileProbe(filePath: () => string | undefined, wantImageSize: 
     const target = filePath();
     const wantDims = wantImageSize();
     if (!target) return;
-    const cached = fileProbes.peek(target);
+    const key = probeKey(target);
+    const cached = fileProbes.peek(key);
     if (cached) {
       const dimsReady = !wantDims || !cached.exists || cached.width !== undefined;
       const statReady = !cached.exists || cached.size !== undefined;
       if (dimsReady && statReady) return;
     }
-    if (probingPaths.has(target)) return;
-    probingPaths.add(target);
+    if (probingPaths.has(key)) return;
+    probingPaths.add(key);
     void (async () => {
       let next: FileProbe = { exists: false };
       try {
-        const st = await fs.stat(target).catch(() => undefined);
-        if (st?.isFile()) {
-          let dims: { width: number; height: number } | undefined;
-          if (wantDims) {
-            dims = await Image.getSize(target).catch(() => undefined);
+        const remoteStat = backend().statRemoteFile;
+        if (remoteStat) {
+          // A transcript opened on a phone names paths on the computer. Probing
+          // those names against the phone's own filesystem is how real files
+          // used to turn into the red "not found" state; ask the host instead.
+          const st = await remoteStat(target).catch(() => undefined);
+          if (st?.exists) next = { exists: true, size: st.size };
+        } else {
+          const st = await fs.stat(target).catch(() => undefined);
+          if (st?.isFile()) {
+            let dims: { width: number; height: number } | undefined;
+            if (wantDims) {
+              dims = await Image.getSize(target).catch(() => undefined);
+            }
+            next = {
+              exists: true,
+              size: st.size,
+              ...(dims && dims.width > 0 && dims.height > 0 ? { width: dims.width, height: dims.height } : {}),
+            };
           }
-          next = {
-            exists: true,
-            size: st.size,
-            ...(dims && dims.width > 0 && dims.height > 0 ? { width: dims.width, height: dims.height } : {}),
-          };
         }
       } catch {
         next = { exists: false };
       }
-      probingPaths.delete(target);
-      if (next.exists) fileProbes.merge(target, next);
-      else fileProbes.complete(target, next);
+      probingPaths.delete(key);
+      if (next.exists) fileProbes.merge(key, next);
+      else fileProbes.complete(key, next);
     })();
   });
   return () => {
     const target = filePath();
-    return target ? fileProbes.read(target) : undefined;
+    return target ? fileProbes.read(probeKey(target)) : undefined;
   };
 }
 
@@ -114,6 +139,28 @@ function remoteHost(url?: string): string {
   if (!url) return "";
   const hit = /^https?:\/\/([^/]+)/i.exec(url);
   return hit ? hit[1] : url;
+}
+
+const hasInlineImagePayload = (item: MediaItem) => Boolean(item.data || item.src?.startsWith("data:"));
+
+function remoteImageEntry(item: MediaItem): RemoteMediaEntry | undefined {
+  if (!item.path || !backend().readRemoteFile || hasInlineImagePayload(item)) return undefined;
+  return remoteMediaEntry(item.path, "base64");
+}
+
+/** The image source to draw. On a phone the path is the computer's name for the file, so the cached host bytes outrank the path itself. */
+function displayMediaImageSrc(item: MediaItem): string | undefined {
+  if (item.path && backend().readRemoteFile) {
+    if (item.src?.startsWith("data:")) return item.src;
+    if (item.data) return inlineMediaSrc(item.data, item.mimeType, item);
+    const remote = remoteImageEntry(item);
+    return remote?.status === "ready" ? remote.src : undefined;
+  }
+  return mediaImageSrc(item);
+}
+
+function remoteImageLoading(item: MediaItem): boolean {
+  return remoteImageEntry(item)?.status === "loading";
 }
 
 function openMediaItem(item: MediaItem) {
@@ -279,7 +326,7 @@ function ZoomImageStage(props: {
   );
   const galleryEntries: ZoomGalleryEntry[] = props.items.map((entry, idx) => ({
     id: `${idx}:${entry.id}`,
-    src: entry.data && !entry.src && !entry.path ? () => mediaImageSrc(entry) ?? "" : mediaImageSrc(entry) ?? "",
+    src: () => displayMediaImageSrc(entry) ?? "",
     title: entry.title,
   }));
 
@@ -291,7 +338,7 @@ function ZoomImageStage(props: {
 
   return (
     <ZoomImage
-      src={mediaImageSrc(current()) ?? ""}
+      src={displayMediaImageSrc(current()) ?? ""}
       title={current().title}
       natural={props.natural()}
       gallery={galleryEntries}
@@ -315,7 +362,7 @@ export function openMediaZoom(item: MediaItem, startOrOptions?: number | MediaZo
   activePlaybackId.set(undefined);
   const videoSrc = item.kind === "video" && !item.remoteUrl ? mediaSource(item) : undefined;
   if (item.kind === "video" && videoSrc) {
-    const sizeText = formatBytes(item.size ?? (item.path ? fileProbes.read(item.path)?.size : undefined));
+    const sizeText = formatBytes(item.size ?? (item.path ? fileProbes.read(probeKey(item.path))?.size : undefined));
     openZoom({
       layout: "stage",
       title: item.title,
@@ -333,8 +380,9 @@ export function openMediaZoom(item: MediaItem, startOrOptions?: number | MediaZo
     return;
   }
 
-  const src = mediaImageSrc(item);
-  if (!src) {
+  const src = displayMediaImageSrc(item);
+  const waitsForRemote = item.kind === "image" && Boolean(item.path && backend().readRemoteFile);
+  if (!src && !waitsForRemote) {
     openMediaItem(item);
     return;
   }
@@ -344,10 +392,10 @@ export function openMediaZoom(item: MediaItem, startOrOptions?: number | MediaZo
   const measuredDims = signal<Record<string, ImageDimensions>>({});
 
   const current = () => items[activeIndex()] ?? items[0];
-  const currentKey = () => `${activeIndex()}:${mediaImageSrc(current()) ?? current().id}`;
+  const currentKey = () => `${activeIndex()}:${displayMediaImageSrc(current()) ?? current().id}`;
   const currentProbe = () => {
     const p = current().path;
-    return p ? fileProbes.read(p) : undefined;
+    return p ? fileProbes.read(probeKey(p)) : undefined;
   };
   const currentNatural = (): ImageDimensions | undefined => {
     const it = current();
@@ -468,7 +516,7 @@ export function InlineImageCard(props: {
 }) {
   const stream = MediaStreamContext();
   const zoomOptions = (): MediaZoomOptions => mediaZoomOptions(stream, props.siblings);
-  const src = () => mediaImageSrc(props.item);
+  const src = () => displayMediaImageSrc(props.item);
   const probe = useFileProbe(
     () => props.item.path,
     () => Boolean(props.item.path && !(props.item.width && props.item.height)),
@@ -491,8 +539,10 @@ export function InlineImageCard(props: {
     }
   });
 
-  const isMissing = () => props.item.missing === true || (props.item.path !== undefined && probe()?.exists === false);
+  const remotePending = () => remoteImageLoading(props.item);
+  const isMissing = () => (props.item.missing === true || (props.item.path !== undefined && probe()?.exists === false)) && !remotePending();
   const canRenderNative = () => Boolean(src()) && !props.item.remoteUrl && !isMissing() && !errored();
+  const showImageSurface = () => canRenderNative() || remotePending();
 
   const box = (): ImageDimensions => {
     if (props.compact) return { width: 144, height: 108 };
@@ -525,7 +575,7 @@ export function InlineImageCard(props: {
 
   return (
     <If
-      when={canRenderNative()}
+      when={showImageSurface()}
       else={
         props.fallback === false ? undefined : (
           <InlineFileCard item={props.item} compact={props.compact} statusNote={errored() ? tr("Cannot preview", "无法预览") : undefined} />
@@ -543,24 +593,35 @@ export function InlineImageCard(props: {
         onContextMenu={(e: { pagePosition: { x: number; y: number } }) => showMediaPopup(props.item, e.pagePosition, true, zoomOptions())}
       >
         <BaseButton
+          testID="media-image-preview"
           onPress={() => openMediaZoom(props.item, zoomOptions())}
           accessibilityLabel={props.item.title || tr("Preview image", "预览图片")}
           tooltip={props.item.caption ? tip(props.item.caption) : undefined}
           class={`size-full ${PRESS} ${FOCUS_RING}`}
         >
-          <Image
-            src={src()!}
-            class="size-full"
-            style={{ objectFit: props.gallery || props.compact ? "cover" : "contain" }}
-            accessibilityLabel={props.item.title}
-            onLoad={(e) => {
-              if (e.size.width > 0 && e.size.height > 0) loadedDims.set({ width: e.size.width, height: e.size.height });
-            }}
-            onError={() => {
-              errored.set(true);
-              props.onError?.();
-            }}
-          />
+          <If
+            when={Boolean(src())}
+            else={
+              <View testID="media-image-loading" class="size-full items-center justify-center bg-secondary/35">
+                <Icon name="image" size={22} tone="muted-foreground" />
+                <Text class={`mt-2 ${uiType("xs")} text-muted-foreground`}>{tr("Loading image…", "正在载入图片…")}</Text>
+              </View>
+            }
+          >
+            <Image
+              src={src()!}
+              class="size-full"
+              style={{ objectFit: props.gallery || props.compact ? "cover" : "contain" }}
+              accessibilityLabel={props.item.title}
+              onLoad={(e) => {
+                if (e.size.width > 0 && e.size.height > 0) loadedDims.set({ width: e.size.width, height: e.size.height });
+              }}
+              onError={() => {
+                errored.set(true);
+                props.onError?.();
+              }}
+            />
+          </If>
         </BaseButton>
         <View class="pointer-events-none absolute inset-0 rounded-xl corner-squircle border-[0.5px] border-hairline-hover" />
         <View
@@ -597,14 +658,14 @@ export function InlineImageCard(props: {
 
 export function inlineVideoNaturalDims(item: Pick<MediaItem, "path" | "width" | "height">): ImageDimensions | undefined {
   if (item.width && item.height) return { width: item.width, height: item.height };
-  const probe = item.path ? fileProbes.peek(item.path) : undefined;
+  const probe = item.path ? fileProbes.peek(probeKey(item.path)) : undefined;
   if (probe?.width && probe?.height) return { width: probe.width, height: probe.height };
   return undefined;
 }
 
 export function rememberInlineVideoDimensions(filePath: string | undefined, width: number, height: number) {
   if (!filePath || width <= 0 || height <= 0) return;
-  fileProbes.merge(filePath, { exists: true, width, height });
+  fileProbes.merge(probeKey(filePath), { exists: true, width, height });
 }
 
 export function inlineVideoFrameBox(natural: ImageDimensions | undefined, compact = false): ImageDimensions {

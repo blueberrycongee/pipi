@@ -1,18 +1,20 @@
-import { Animated, batch, cleanup, computed, createAnimatedValue, effect, List, platform, reduceMotion, Scroll, signal, Text, untracked, View } from "nsh";
+import { Animated, batch, cleanup, computed, createAnimatedValue, effect, Keyboard, keyboardFrame, List, platform, reduceMotion, safeArea, Scroll, signal, Text, untracked, View } from "nsh";
 import type { AnimatedValue, JSX, ListRef, MouseEvent, ScrollEvent, Signal, ViewRef, WheelEvent } from "nsh";
 import { Button as BaseButton, Popover } from "nsh/base";
 import { Menu } from "nsh/desktop";
 import { edgeStep, edgeTarget } from "../lib/edge-scroll";
-import { CHAT_STAGE, topBarHeight } from "../lib/layout";
 import { basename, tildePath } from "../lib/format";
 import { activeLanguage, tr, tf, tp } from "../lib/i18n";
 import { collectTranscriptImages, fileUriToPath } from "../lib/media";
+import { CHAT_STAGE, compactLayout, hapticSelection, shortChatKeyboardViewport, topBarHeight } from "../lib/layout";
 import { glassDuringResize } from "../lib/resize";
 import { TRANSCRIPT_HEAD_FADE, transcriptMask } from "../lib/scroll-mask";
 import { markPacersSeeded } from "../lib/stream-pacer";
 import { markVeilsSeeded } from "../lib/veil";
 import type { Mood } from "../mascot/geometry";
 import { Pip } from "../mascot/Pip";
+import { mobileUploadState, retryFailedUpload } from "../mobile/attach";
+import { Spinner } from "../mobile/kit";
 import {
   activeAgent,
   activePersonaCoat,
@@ -66,6 +68,7 @@ import {
   showAgentSettings,
   showSettings,
   sidecarPhase,
+  transcriptReconcileSilent,
   transcriptReconcileTick,
   transcriptRows,
   activeTranscriptHasEarlier,
@@ -82,7 +85,9 @@ import { focusedPane, isSplitOpen } from "../store/split";
 import { openNewChatTab } from "../store/tabs";
 import { AgentLogo } from "../ui/AgentLogo";
 import { Button } from "../ui/Button";
+import { GlassPill } from "../ui/Glass";
 import { Icon } from "../ui/Icon";
+import { MobileSheet } from "../ui/MobileSheet";
 import { DURATION, EASING, enterStagger, keepLast, markRowsSeen, popupHiddenStyle, popupLeavingStyle, popupStyle, PATIENCE_MS, Presence, SPRING } from "../ui/motion";
 import { motionTraceOn, traceMotion } from "../ui/motion-trace";
 import { pushWave } from "../ui/bubble-lag";
@@ -102,9 +107,9 @@ import {
 import { isSmsWaveRow, pipFollowChange } from "../lib/pip-follow";
 import { RollingText } from "../ui/RollingText";
 import { tip } from "../ui/Tip";
-import { FOCUS_RING, GLASS_REGULAR, POPUP, PRESS, PRESS_SCALE } from "../ui/styles";
+import { FOCUS_RING, GLASS_REGULAR, LIQUID_GLASS_ANDROID, LIQUID_GLASS_IOS, LIQUID_GLASS_STYLE, LIQUID_GLASS_SURFACE, POPUP, PRESS, PRESS_SCALE } from "../ui/styles";
 import { uiHeight, uiMinHeight, uiType } from "../ui/typography";
-import { Composer } from "./Composer";
+import { Composer, usesMobileComposerRow } from "./Composer";
 import { hasFormTakeover, hasInlinePrompt } from "./ExtensionDialog";
 import { isKnownMissingPath, MediaStreamContext } from "./Media";
 import { PersonaAvatar } from "./PersonaAvatar";
@@ -142,7 +147,7 @@ import { pipReplyLocate, resetPipInteractionChrome } from "../store/pip-interact
 import { PipMessageMenuLayer, PipReplyFocusLayer } from "./PipMessageLayers";
 import { SurfaceActiveContext } from "./PipAdornments";
 import { resetEditHistories } from "./pip-edit-history";
-import { FOLLOW_THRESHOLD, footOf, HORIZON_GAP, INPUT_WINDOW_MS, RELEASE_SETTLE_MS, restFigureOf, ScrollToBottomPill, type ScrollMode, UPWARD_GUARD_MS } from "./chat-scroll";
+import { FOLLOW_THRESHOLD, footOf, HORIZON_GAP, INPUT_WINDOW_MS, keyboardNetOcclusion, mobileComposerHomeInset, mobileRestFigureOf, RELEASE_SETTLE_MS, restFigureOf, ScrollToBottomPill, type ScrollMode, UPWARD_GUARD_MS } from "./chat-scroll";
 
 /** Floating capsule surface over transcripts and wallpapers: native Liquid Glass on macOS, frosted on Windows, solid on Linux. */
 const FLOATING_CAPSULE_SURFACE =
@@ -294,7 +299,7 @@ function ActivityLine(props: { anchor?: (node: ViewRef | undefined) => void; sai
   const shownLabel = keepLast(() => label() || undefined, "");
 
   return (
-    <View ref={(node: ViewRef) => props.anchor?.(node)} class={`h-9 ${CHAT_STAGE} select-none justify-center overflow-hidden`}>
+    <View ref={(node: ViewRef) => props.anchor?.(node)} class={`${shortChatKeyboardViewport() ? (isChatActive() && activeHere() ? "h-7" : "h-0") : "h-9"} ${CHAT_STAGE} select-none justify-center overflow-hidden`}>
       <If when={shown()}>
         <View
           class="min-w-0 flex-row items-center gap-2.5 pt-1"
@@ -376,7 +381,7 @@ function Stage(props: { title: string | (() => string); detail?: string | (() =>
     );
   }
   return (
-    <View class="flex-1 items-center justify-center gap-6 px-8 pb-28 pt-12">
+    <View class={`flex-1 items-center justify-center gap-6 ${platform.desktop && !compactLayout() ? "px-8 pb-28 pt-12" : "px-6 py-4"}`}>
       {pip}
       {words}
       <If when={props.children}>
@@ -387,6 +392,9 @@ function Stage(props: { title: string | (() => string); detail?: string | (() =>
     </View>
   );
 }
+
+/** Shared open state so the compact Workspace MobileSheet mounts above the z-10 Composer layer. */
+const workspaceSheetOpen = signal(false);
 
 /** The project the new session will run in: its name, underlined as the switcher to another one. */
 function WelcomeProject(props: { onActiveChange?: (active: boolean) => void }) {
@@ -414,93 +422,193 @@ function WelcomeProject(props: { onActiveChange?: (active: boolean) => void }) {
     }
   });
   effect(() => {
-    props.onActiveChange?.(open() || closing());
+    props.onActiveChange?.(open() || closing() || workspaceSheetOpen());
   });
   cleanup(() => props.onActiveChange?.(false));
   const closeAndRun = (action: () => void) => {
     closing.set(true);
     open.set(false);
+    workspaceSheetOpen.set(false);
     setTimeout(action, 0);
   };
   const pick = (cwd: string) => {
+    hapticSelection();
     closeAndRun(() => void newSessionInWorkspace(cwd));
   };
-  return (
-    <Popover
-      open={open()}
-      onOpenChange={(e) => {
-        if (e.open) {
-          closing.set(false);
-          shownCurrent.set(untracked(current));
-          shownProjects.set(untracked(buildProjects));
-        } else {
-          closing.set(true);
-        }
-        open.set(e.open);
-      }}
-      onClose={() => closing.set(false)}
-      placement="bottom"
-      align="center"
-      offset={8}
-      margin={12}
-      popupClass={`w-72 p-1 ${POPUP}`}
-      popupStyle={popupStyle("bottom", "center")}
-      popupStartingStyle={popupHiddenStyle("bottom", "center")}
-      popupEndingStyle={popupLeavingStyle("bottom", "center")}
-      trigger={
-        <BaseButton
-          accessibilityLabel={tr("Project this session works in", "会话所在项目")}
-          class={`${uiHeight(28)} flex-row items-center gap-1.5 ${PRESS} ${FOCUS_RING} ${
-            // Over a wallpaper the words cannot stand on the picture: they get native Liquid Glass, as a capsule.
-            wallpaper() ? `${FLOATING_CAPSULE_SURFACE} pl-3 pr-2.5` : "rounded-md corner-squircle px-2 hover:bg-accent"
-          }`}
-          style={wallpaper() ? floatingGlass() : undefined}
-        >
-          <Icon name={isChatFolder(current()) ? "message" : "folder"} size={12.5} tone="subtle" />
-          <Text class={`max-w-80 truncate ${uiType("sm")} text-muted-foreground`}>{`${activeAgent().name} · ${placeLabel(current())}`}</Text>
-          <Icon name="chevronDown" size={11.5} tone="subtle" />
-        </BaseButton>
-      }
+
+  const addFolderButton = (touch: boolean) => (
+    <BaseButton
+      onPress={() => closeAndRun(() => void chooseWorkspace())}
+      class={`mt-1 ${
+        touch ? "min-h-13 gap-3 rounded-xl px-3 py-2" : `${uiMinHeight(36)} gap-2.5 rounded-md px-2 py-1`
+      } flex-row items-center corner-squircle ${PRESS} hover:bg-accent focus:bg-accent active:bg-accent`}
     >
-      <Scroll class="max-h-72">
+      <Icon name="folderPlus" size={touch ? 18 : 15} tone="muted-foreground" />
+      <View class="min-w-0 flex-1">
+        <Text class={`truncate ${touch ? "text-md font-medium" : uiType("base")} text-foreground`}>{tr("Add Project Folder…", "添加项目文件夹…")}</Text>
+      </View>
+    </BaseButton>
+  );
+
+  const chatButton = (touch: boolean) => (
+    <BaseButton
+      selected={isChatFolder(shownCurrent())}
+      onPress={() => closeAndRun(() => void openNewChatTab())}
+      class={`mt-1 ${
+        touch ? "min-h-13 gap-3 rounded-xl px-3 py-2" : `${uiMinHeight(36)} gap-2.5 rounded-md px-2 py-1`
+      } flex-row items-center corner-squircle ${PRESS} hover:bg-accent focus:bg-accent active:bg-accent selected:bg-accent/60`}
+    >
+      <Icon name="message" size={touch ? 18 : 15} tone={isChatFolder(shownCurrent()) ? "foreground" : "muted-foreground"} />
+      <View class="min-w-0 flex-1 gap-0.5">
+        <Text class={`truncate ${touch ? "text-md font-medium" : uiType("base")} text-foreground`}>{tr("Chat", "闲聊")}</Text>
+        <Text class={`truncate ${touch ? "text-sm" : uiType("xs")} text-subtle`}>{tr("No project folder", "不在任何项目里")}</Text>
+      </View>
+      <View class="w-5 shrink-0 items-center">{isChatFolder(shownCurrent()) ? <Icon name="check" size={touch ? 16 : 14} tone="brand-text" /> : null}</View>
+    </BaseButton>
+  );
+
+  const projectList = (touch: boolean) => (
+    <View>
+      <Scroll class="max-h-72" contentClass={touch ? "px-3 pb-2" : undefined}>
         <Each of={shownProjects()} key={(cwd) => cwd}>
           {(cwd) => (
             <BaseButton
               selected={cwd() === shownCurrent()}
               onPress={() => pick(cwd())}
-              class={`${uiMinHeight(36)} flex-row items-center gap-2.5 rounded-md corner-squircle px-2 py-1 ${PRESS} hover:bg-accent focus:bg-accent active:bg-accent`}
+              class={`${
+                touch ? "min-h-13 gap-3 rounded-xl px-3 py-2" : `${uiMinHeight(36)} gap-2.5 rounded-md px-2 py-1`
+              } flex-row items-center corner-squircle ${PRESS} hover:bg-accent focus:bg-accent active:bg-accent selected:bg-accent/60`}
             >
-              <Icon name={cwd() === shownCurrent() ? "folderOpen" : "folder"} size={15} tone={cwd() === shownCurrent() ? "foreground" : "muted-foreground"} />
-              <View class="min-w-0 flex-1">
-                <Text class={`truncate ${uiType("base")} ${cwd() === shownCurrent() ? "text-foreground" : "text-muted-foreground"}`}>{basename(cwd())}</Text>
-                <Text class={`truncate ${uiType("xs")} text-subtle`}>{tildePath(cwd(), home)}</Text>
+              <Icon name={cwd() === shownCurrent() ? "folderOpen" : "folder"} size={touch ? 18 : 15} tone={cwd() === shownCurrent() ? "foreground" : "muted-foreground"} />
+              <View class="min-w-0 flex-1 gap-0.5">
+                <Text class={`truncate ${touch ? "text-md font-medium" : uiType("base")} ${cwd() === shownCurrent() ? "text-foreground" : "text-muted-foreground"}`}>{basename(cwd())}</Text>
+                <Text class={`truncate ${touch ? "text-sm" : uiType("xs")} text-subtle`}>{tildePath(cwd(), home)}</Text>
               </View>
-              <View class="w-4 shrink-0 items-center">{cwd() === shownCurrent() ? <Icon name="check" size={14} tone="brand-text" /> : null}</View>
+              <View class="w-5 shrink-0 items-center">{cwd() === shownCurrent() ? <Icon name="check" size={touch ? 16 : 14} tone="brand-text" /> : null}</View>
             </BaseButton>
           )}
         </Each>
       </Scroll>
       <View class="mx-1 h-px bg-border" />
+      {chatButton(touch)}
+      {addFolderButton(touch)}
+    </View>
+  );
+
+  return (
+    <If
+      when={compactLayout()}
+      else={
+        <Popover
+          open={open()}
+          onOpenChange={(e) => {
+            if (e.open) {
+              closing.set(false);
+              shownCurrent.set(untracked(current));
+              shownProjects.set(untracked(buildProjects));
+            } else {
+              closing.set(true);
+            }
+            open.set(e.open);
+          }}
+          onClose={() => closing.set(false)}
+          placement="bottom"
+          align="center"
+          offset={8}
+          margin={12}
+          popupClass={`w-72 p-1 ${POPUP}`}
+          popupStyle={popupStyle("bottom", "center")}
+          popupStartingStyle={popupHiddenStyle("bottom", "center")}
+          popupEndingStyle={popupLeavingStyle("bottom", "center")}
+          trigger={
+            <BaseButton
+              accessibilityLabel={tr("Project this session works in", "会话所在项目")}
+              class={`${uiHeight(28)} flex-row items-center gap-1.5 ${PRESS} ${FOCUS_RING} ${
+                // Over a wallpaper the words cannot stand on the picture: they get native Liquid Glass, as a capsule.
+                wallpaper() ? `${FLOATING_CAPSULE_SURFACE} pl-3 pr-2.5` : "rounded-md corner-squircle px-2 hover:bg-accent"
+              }`}
+              style={wallpaper() ? floatingGlass() : undefined}
+            >
+              <Icon name={isChatFolder(current()) ? "message" : "folder"} size={12.5} tone="subtle" />
+              <Text class={`max-w-80 truncate ${uiType("sm")} text-muted-foreground`}>{`${activeAgent().name} · ${placeLabel(current())}`}</Text>
+              <Icon name="chevronDown" size={11.5} tone="subtle" />
+            </BaseButton>
+          }
+        >
+          {projectList(false)}
+        </Popover>
+      }
+    >
       <BaseButton
-        selected={isChatFolder(shownCurrent())}
-        onPress={() => closeAndRun(() => void openNewChatTab())}
-        class={`mt-1 ${uiMinHeight(36)} flex-row items-center gap-2.5 rounded-md corner-squircle px-2 py-1 ${PRESS} hover:bg-accent focus:bg-accent active:bg-accent`}
+        accessibilityLabel={tr("Project this session works in", "会话所在项目")}
+        hitSlop={!platform.desktop ? 4 : undefined}
+        onPress={() => {
+          Keyboard.dismiss();
+          workspaceSheetOpen.set(true);
+        }}
+        class={`${!platform.desktop ? "h-10" : "h-9"} max-w-72 flex-row items-center gap-1.5 rounded-full border-[0.5px] border-hairline bg-secondary/75 pl-3.5 pr-3 ${PRESS} ${FOCUS_RING} active:scale-[0.97] active:bg-accent motion-reduce:active:scale-100`}
       >
-        <Icon name="message" size={15} tone={isChatFolder(shownCurrent()) ? "foreground" : "muted-foreground"} />
-        <View class="min-w-0 flex-1">
-          <Text class={`truncate ${uiType("base")} text-foreground`}>{tr("Chat", "闲聊")}</Text>
-          <Text class={`truncate ${uiType("xs")} text-subtle`}>{tr("No project folder", "不在任何项目里")}</Text>
-        </View>
-        <View class="w-4 shrink-0 items-center">{isChatFolder(shownCurrent()) ? <Icon name="check" size={14} tone="brand-text" /> : null}</View>
+        <Icon name={isChatFolder(current()) ? "message" : "folder"} size={13} tone="subtle" />
+        {/* The capsule is what is capped: a cap on the words alone leaves it as wide as the whole path. A long path keeps its end, the project's own name. */}
+        <Text class="min-w-0 shrink truncate text-sm text-muted-foreground" style={{ textOverflow: "ellipsis-start" }}>{`${activeAgent().name} · ${placeLabel(current())}`}</Text>
+        <Icon name="chevronDown" size={13} tone="subtle" />
       </BaseButton>
-      <BaseButton
-        onPress={() => closeAndRun(() => void chooseWorkspace())}
-        class={`mt-1 ${uiMinHeight(36)} flex-row items-center gap-2.5 rounded-md corner-squircle px-2 py-1 ${PRESS} hover:bg-accent focus:bg-accent active:bg-accent`}
-      >
-        <Icon name="folderPlus" size={15} tone="muted-foreground" />
-        <Text class={`flex-1 truncate ${uiType("base")} text-foreground`}>{tr("Add Project Folder…", "添加项目文件夹…")}</Text>
-      </BaseButton>
-    </Popover>
+    </If>
+  );
+}
+
+/** Compact/mobile Workspace switcher sheet mounted at the top of Chat's stacking order. */
+function WorkspaceMobileSheet() {
+  const home = backend().home();
+  const current = () => workspacePath();
+  const projects = () => {
+    const active = current();
+    const rest = recentWorkspaces().filter((path) => path !== active);
+    return active ? [active, ...rest] : rest;
+  };
+  const closeAndRun = (action: () => void) => {
+    workspaceSheetOpen.set(false);
+    setTimeout(action, 0);
+  };
+  return (
+    <MobileSheet
+      open={workspaceSheetOpen()}
+      onClose={() => workspaceSheetOpen.set(false)}
+      title={tr("Workspace", "工作区")}
+      heightClass="h-[52%]"
+    >
+      <Scroll class="min-h-0 flex-1" contentClass="px-3 pb-2">
+        <Each of={projects()} key={(cwd) => cwd}>
+          {(cwd) => (
+            <BaseButton
+              selected={cwd() === current()}
+              onPress={() => {
+                hapticSelection();
+                closeAndRun(() => void newSessionInWorkspace(cwd()));
+              }}
+              class={`min-h-13 flex-row items-center gap-3 rounded-xl px-3 py-2 corner-squircle ${PRESS} hover:bg-accent focus:bg-accent active:bg-accent selected:bg-accent/60`}
+            >
+              <Icon name={cwd() === current() ? "folderOpen" : "folder"} size={18} tone={cwd() === current() ? "foreground" : "muted-foreground"} />
+              <View class="min-w-0 flex-1 gap-0.5">
+                <Text class={`truncate text-md font-medium ${cwd() === current() ? "text-foreground" : "text-muted-foreground"}`}>{basename(cwd())}</Text>
+                <Text class="truncate text-sm text-subtle">{tildePath(cwd(), home)}</Text>
+              </View>
+              <View class="w-5 shrink-0 items-center">{cwd() === current() ? <Icon name="check" size={16} tone="brand-text" /> : null}</View>
+            </BaseButton>
+          )}
+        </Each>
+        <View class="mx-1 my-1 h-px bg-border" />
+        <BaseButton
+          onPress={() => closeAndRun(() => void chooseWorkspace())}
+          class={`min-h-12 w-full flex-row items-center gap-3 rounded-xl px-3 py-2 corner-squircle ${PRESS} hover:bg-accent focus:bg-accent active:bg-accent`}
+        >
+          <Icon name="folderPlus" size={18} tone="muted-foreground" />
+          <View class="min-w-0 flex-1">
+            <Text class="truncate text-md font-medium text-foreground">{tr("Add Project Folder…", "添加项目文件夹…")}</Text>
+          </View>
+        </BaseButton>
+      </Scroll>
+    </MobileSheet>
   );
 }
 
@@ -593,7 +701,7 @@ function PersonaWelcomeEngine() {
  * the stage wrapper stay mounted when the CLI finishes waking up instead of
  * unmounting and replaying `enterStagger` (which flickers the whole center).
  */
-function HeroStage(props: { mode: () => "welcome" | "starting"; fading?: () => boolean; instant?: boolean | (() => boolean) }) {
+function HeroStage(props: { mode: () => "welcome" | "starting"; fading?: () => boolean; around?: boolean; instant?: boolean | (() => boolean) }) {
   const agentName = () => activeAgent().name;
   const slow = signal(false);
   const pickerActive = signal(false);
@@ -623,7 +731,7 @@ function HeroStage(props: { mode: () => "welcome" | "starting"; fading?: () => b
           ? tr("What's on your mind?", "想聊点什么？")
           : tr("What are we building?", "今天要构建什么？");
   return (
-    <Stage around instant={props.instant} title={title} detail={() => (props.mode() === "welcome" && isPersonaSession() ? activePersonaDescription() : undefined)} mood={stageMood}>
+    <Stage around={props.around ?? true} instant={props.instant} title={title} detail={() => (props.mode() === "welcome" && isPersonaSession() ? activePersonaDescription() : undefined)} mood={stageMood}>
       <If when={Boolean(workspacePath()) && !isPersonaSession() && (props.mode() === "welcome" || pickerActive())}>
         <View class={props.mode() === "welcome" ? "items-center" : "pointer-events-none h-0 overflow-hidden opacity-0"}>
           <WelcomeProject onActiveChange={(on) => pickerActive.set(on)} />
@@ -816,28 +924,58 @@ function PromptJumpPill(props: {
   const text = () => (prompt()?.text ?? "").replace(/\s*\n\s*/g, " ").replace(/\s+/g, " ").trim();
   const images = () => prompt()?.images ?? 0;
   const below = () => prompt()?.below ?? false;
+  const imageLabel = () => tp(images(), "{count} image", "{count} images", "{count} 张图片");
   return (
-    <View class="pointer-events-none absolute inset-x-0 z-10 px-6" style={{ top: props.top }}>
-      <View class={`${CHAT_STAGE} items-end`}>
+    <View class={`pointer-events-none absolute inset-x-0 z-10 ${platform.desktop ? "px-6" : "items-end pr-4"}`} style={{ top: props.top }}>
+      <View class={platform.desktop ? `${CHAT_STAGE} items-end` : "items-end"}>
         <Presence show={props.visible}>
-          <BaseButton
-            onPress={props.onPress}
-            accessibilityLabel={below() ? tr("Forward to the last prompt", "前往最后一条提问") : tr("Back to the prompt", "回到上一条提问")}
-            tooltip={tip(below() ? tr("Jump to latest prompt", "跳至最新提问") : tr("Jump to prompt", "跳回提问"), undefined, "left")}
-            class={`pointer-events-auto ${uiHeight(28)} max-w-44 flex-row items-center gap-1.5 px-3 ${FLOATING_CAPSULE_SURFACE} ${PRESS} ${PRESS_SCALE} ${FOCUS_RING}`}
-            style={floatingGlass()}
+          <If
+            when={!platform.desktop}
+            else={
+              <BaseButton
+                onPress={props.onPress}
+                accessibilityLabel={below() ? tr("Forward to the last prompt", "前往最后一条提问") : tr("Back to the prompt", "回到上一条提问")}
+                tooltip={tip(below() ? tr("Jump to latest prompt", "跳至最新提问") : tr("Jump to prompt", "跳回提问"), undefined, "left")}
+                class={`pointer-events-auto ${uiHeight(28)} max-w-44 flex-row items-center gap-1.5 px-3 ${FLOATING_CAPSULE_SURFACE} ${PRESS} ${PRESS_SCALE} ${FOCUS_RING}`}
+                style={floatingGlass()}
+              >
+                <View class={below() ? "rotate-180" : undefined}>
+                  <Icon name="arrowUp" size={12} tone="muted-foreground" />
+                </View>
+                <If when={text()}>
+                  <Text class={`min-w-0 shrink truncate ${uiType("xs")} text-foreground`}>{text()}</Text>
+                </If>
+                <If when={!text() && images() > 0}>
+                  <Icon name="image" size={12} tone="muted-foreground" />
+                  <Text class={`${uiType("xs")} text-foreground`}>{imageLabel()}</Text>
+                </If>
+              </BaseButton>
+            }
           >
-            <View class={below() ? "rotate-180" : undefined}>
-              <Icon name="arrowUp" size={12} tone="muted-foreground" />
+            <View class="pointer-events-auto">
+              <GlassPill
+                size="sm"
+                accessibilityLabel={below() ? tr("Forward to the last prompt", "前往最后一条提问") : tr("Back to the prompt", "回到上一条提问")}
+                onPress={props.onPress}
+                class="max-w-52"
+              >
+                <View class={below() ? "rotate-180" : undefined}>
+                  <Icon name="arrowUp" size={13} tone="muted-foreground" />
+                </View>
+                <If when={text()}>
+                  <Text maxFontSizeMultiplier={1.35} class="min-w-0 shrink line-clamp-1 text-sm font-medium text-foreground">
+                    {text()}
+                  </Text>
+                </If>
+                <If when={!text() && images() > 0}>
+                  <Icon name="image" size={13} tone="muted-foreground" />
+                  <Text maxFontSizeMultiplier={1.35} class="line-clamp-1 text-sm font-medium text-foreground">
+                    {imageLabel()}
+                  </Text>
+                </If>
+              </GlassPill>
             </View>
-            <If when={text()}>
-              <Text class={`min-w-0 shrink truncate ${uiType("xs")} text-foreground`}>{text()}</Text>
-            </If>
-            <If when={!text() && images() > 0}>
-              <Icon name="image" size={12} tone="muted-foreground" />
-              <Text class={`${uiType("xs")} text-foreground`}>{tp(images(), "{count} image", "{count} images", "{count} 张图片")}</Text>
-            </If>
-          </BaseButton>
+          </If>
         </Presence>
       </View>
     </View>
@@ -1086,8 +1224,48 @@ export function chatRowsExpansion(): (rows: readonly DisplayRow[], lastRowId: st
   };
 }
 
+export function MobileActivityPills(props: { voiceActive: boolean; voiceFinishing: boolean }) {
+  const pill = `absolute left-1/2 z-20 -translate-x-1/2 flex-row items-center gap-2 rounded-full overflow-hidden px-3 py-1.5 ${LIQUID_GLASS_SURFACE}`;
+  const uploadText = () => {
+    const upload = mobileUploadState();
+    if (upload.name === "failed") return `${tr("Upload failed", "上传失败")} · ${upload.fileName}`;
+    if (upload.name === "uploading") return `${tr("Uploading", "正在上传")} ${upload.fileName} · ${upload.progress}%`;
+    return "";
+  };
+  return (
+    <>
+      <If when={props.voiceActive}>
+        <View testID="voice-listening-pill" class={`pointer-events-none bottom-28 ${pill}`} ios={LIQUID_GLASS_IOS} android={LIQUID_GLASS_ANDROID} style={LIQUID_GLASS_STYLE}>
+          <Icon name="mic" size={14} tone="brand-text" />
+          <Text class="text-sm font-medium text-foreground">
+            {props.voiceFinishing ? tr("Finishing…", "正在完成…") : tr("Listening…", "正在聆听…")}
+          </Text>
+        </View>
+      </If>
+      <If when={mobileUploadState().name !== "idle"}>
+        <View testID="upload-progress-pill" class={`bottom-36 ${pill}`} ios={LIQUID_GLASS_IOS} android={LIQUID_GLASS_ANDROID} style={LIQUID_GLASS_STYLE}>
+          <If when={mobileUploadState().name === "failed"} else={<Spinner size={12} />}>
+            <Icon name="alert" size={14} tone="destructive" />
+          </If>
+          <Text class="max-w-56 truncate text-sm font-medium text-foreground">{uploadText()}</Text>
+          <If when={mobileUploadState().name === "failed"}>
+            <BaseButton
+              testID="upload-retry"
+              accessibilityLabel={tr("Retry upload", "重试上传")}
+              onPress={retryFailedUpload}
+              class={`h-7 items-center justify-center rounded-full bg-accent px-2.5 ${PRESS}`}
+            >
+              <Text class="text-xs font-medium text-accent-foreground">{tr("Retry", "重试")}</Text>
+            </BaseButton>
+          </If>
+        </View>
+      </If>
+    </>
+  );
+}
+
 /** The main pane: the conversation, or what stands in for it, over the composer. */
-export function Chat() {
+export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => void; onVoice?: () => void; voiceActive?: () => boolean; topInset?: number }) {
   let list: ListRef | undefined;
   const surfaceMap = new Map<number, KeepAliveSurface>();
   const displayProjectors = new Map<number, DisplayProjector>();
@@ -1168,6 +1346,7 @@ export function Chat() {
   let releasedAt = 0;
   let lastUpwardInputAt = 0;
   let isDragging = false;
+  let touchScrollActive = false;
   let wheelDirection = 0;
   let lastY: number | undefined;
   let lastDistance = 0;
@@ -1410,7 +1589,7 @@ export function Chat() {
     return undefined;
   });
 
-  const horizonInset = () => untracked(topBarHeight) + HORIZON_GAP;
+  const horizonInset = () => untracked(topBarHeight) + (props?.topInset ?? 0) + HORIZON_GAP;
 
   /** Back to that prompt: it lands just under the title bar's reading horizon. */
   const jumpToPrompt = () => {
@@ -1442,17 +1621,14 @@ export function Chat() {
   };
 
   /**
-   * Where the composer stands. A conversation docks it at the pane's foot. With none — the empty chat,
-   * and the wait for the agent before it — nothing is above it to read, so it stands in the middle of
-   * the pane with the stage around it (`HERO`), and the first message sends it down.
-   *
-   * Both places are layout — the spacers over and under it — and never a transform at rest: a popup
-   * opens where its trigger is laid out, the figure re-centers as the composer grows, and a window
-   * resize costs no frame. The move between them is the layout changing at once while `slide` puts the
-   * composer back where it was drawn, in the same turn and so the same frame, and then lets it go to rest.
-   * The stage it leaves does not travel with it: `stand` holds that where it stood while it fades.
+   * Where the composer stands. A conversation docks it at the pane's foot. On
+   * desktops, with no conversation yet, the composer stands in the middle with
+   * the stage around it (`HERO`). On phones, the composer always stays docked
+   * at the bottom where thumbs rest (and where opening the keyboard never shoves
+   * the welcome figure off the top of the screen), while the welcome stage
+   * centers cleanly in the open canvas above it.
    */
-  const hero = computed(() => visualScreen() === "welcome" || visualScreen() === "starting");
+  const hero = computed(() => platform.desktop && !compactLayout() && (visualScreen() === "welcome" || visualScreen() === "starting"));
   /** The composer's offset from where it is laid out: zero but while it travels. */
   const slide = createAnimatedValue(0);
   /** The stage's offset from the composer's layout: zero around it, and the way back up once it has left. */
@@ -1468,7 +1644,8 @@ export function Chat() {
   /** Remembered resting composer figure height per mode, so switching predicts the exact foot on Frame 0. */
   const figureCoding = signal(0);
   const figurePersona = signal(0);
-  const exactRestFigure = (persona: boolean) => restFigureOf(persona, readingSize());
+  const composerHomeInset = () => (platform.desktop ? 0 : mobileComposerHomeInset(safeArea().bottom, keyboardFrame().height));
+  const exactRestFigure = (persona: boolean) => (platform.desktop ? restFigureOf(persona, readingSize()) : mobileRestFigureOf(persona, readingSize(), usesMobileComposerRow()));
   const restingFigure = (persona: boolean) => (persona ? figurePersona() : figureCoding()) || exactRestFigure(persona);
   /** The composer's latest measured figure is valid only while its mode still matches. */
   const composerMeasuredHeight = signal(0);
@@ -1478,9 +1655,9 @@ export function Chat() {
     return composerMeasuredMode === mode && composerMeasuredHeight() > 0 ? composerMeasuredHeight() : restingFigure(persona);
   };
   /** Target-surface figure: the cold surface measures against the mode it will reveal with. */
-  const figure = () => figureFor(isPersonaSession());
+  const figure = () => figureFor(isPersonaSession()) + composerHomeInset();
   /** Presented-shell figure: chrome stays with the held old surface until the atomic flip. */
-  const visualFigure = () => figureFor(visualPersona());
+  const visualFigure = () => figureFor(visualPersona()) + composerHomeInset();
   cleanup(registerSmsThrowComposerShrinkListener((shrink) => {
     if (!untracked(isPersonaSession) || shrink <= 0) return;
     composerMeasuredHeight.update((current) => Math.max(0, current - shrink));
@@ -1593,7 +1770,7 @@ export function Chat() {
         endSettleEpoch++;
         endSettlePasses = 0;
         scrollMode.set("horizon-held");
-        if (pTop < frame.pagePosition.y + untracked(topBarHeight) + 4) {
+        if (pTop < frame.pagePosition.y + untracked(topBarHeight) + (props?.topInset ?? 0) + 4) {
           const promptId = untracked(activePromptId);
           const promptIdx = promptId ? untracked(displayRows).findIndex((r) => r.id === promptId) : -1;
           if (promptIdx >= 0) {
@@ -1626,6 +1803,7 @@ export function Chat() {
   const onDragStart = () => {
     releaseFollowSuppression();
     isDragging = true;
+    touchScrollActive = !platform.desktop;
     wheelDirection = 0;
     // A drag is the reader taking the transcript, even before its first point
     // of movement proves a direction; the pin can reattach when they come back.
@@ -1633,6 +1811,11 @@ export function Chat() {
     inputAt = Date.now();
     endSettleEpoch++;
     endSettlePasses = 0;
+  };
+
+  const onMomentumStart = () => {
+    inputAt = Date.now();
+    if (!platform.desktop) touchScrollActive = true;
   };
 
   const onDragEnd = () => {
@@ -1665,7 +1848,7 @@ export function Chat() {
       }
       if (
         untracked(bottomFollowing) &&
-        ((isDragging && wheelDirection <= 0) || untracked(selecting)) &&
+        ((isDragging && wheelDirection <= 0) || (!platform.desktop && touchScrollActive) || untracked(selecting)) &&
         movedWithinContent && lastY !== undefined && y < lastY - 0.5 && distance > lastDistance + 0.5
       ) {
         disengageFollow(true);
@@ -1774,6 +1957,7 @@ export function Chat() {
     edgeRest();
   };
   const onSelection = (e: { text: string }) => {
+    if (!platform.desktop) return;
     // Its box moves with every scroll: only the text changing is the reader selecting.
     if (e.text === selected) return;
     selected = e.text;
@@ -1799,8 +1983,8 @@ export function Chat() {
   const foot = computed(() => footOf(figure(), isPersonaSession()), { equals: (a, b) => a.end === b.end });
   const visualFoot = computed(() => footOf(visualFigure(), visualPersona()), { equals: (a, b) => a.end === b.end });
   const maskTop = computed(() => topBarHeight());
-  const maskOverWallpaper = computed(() => Boolean(wallpaper()) && !HEADER_BAND);
-  const transcriptMaskImage = computed(() => transcriptMask(viewHeight(), maskTop(), visualFoot().edge, maskOverWallpaper()));
+  const maskFloatingTop = computed(() => !platform.desktop || compactLayout() || (Boolean(wallpaper()) && !HEADER_BAND));
+  const transcriptMaskImage = computed(() => transcriptMask(viewHeight(), maskTop(), visualFoot().edge, maskFloatingTop(), props?.topInset));
   effect(() => {
     noteThrowFootEnd(foot().end);
   });
@@ -1888,6 +2072,88 @@ export function Chat() {
       targetList.scrollToEnd({ animated: false });
     });
   };
+
+  // On a phone the keyboard lifts the composer by shrinking this pane. The list's
+  // own bottom-pin does not treat that viewport contraction as a content change,
+  // so the conversation is pushed by the newly covered height: a followed (or
+  // nearly followed) tail glides to the end, while a reader in history keeps the
+  // same words in view by the same offset delta. `keyboardFrame` and the pane's
+  // measured contraction describe one event; taking the larger as one occlusion
+  // state keeps a frame in which only one has arrived from pushing twice.
+  let keyboardFullViewHeight = 0;
+  let keyboardFullViewWidth = 0;
+  let keyboardViewHeight = 0;
+  let keyboardOcclusion: number | undefined;
+  let pendingKeyboardPush = 0;
+  let keyboardPushFrame: number | undefined;
+  let keyboardRetryFrame: number | undefined;
+  const pushTranscriptForKeyboard = (delta: number, attempt = 0) => {
+    const targetList = list;
+    const ready = Boolean(targetList && listKey === untracked(conversationKey) && listReady);
+    if (!ready) {
+      if (attempt < 12) {
+        keyboardRetryFrame = requestAnimationFrame(() => {
+          keyboardRetryFrame = undefined;
+          pushTranscriptForKeyboard(delta, attempt + 1);
+        });
+      }
+      return;
+    }
+    if (!targetList || isDragging) return;
+    if (untracked(bottomFollowing)) {
+      targetList.scrollToEnd({ animated: false });
+      return;
+    }
+    if (Math.abs(delta) > 1 && untracked(distanceFromEnd) > FOLLOW_THRESHOLD && lastY !== undefined) {
+      targetList.scrollTo({ y: Math.max(0, lastY + delta), animated: false });
+    }
+  };
+  const scheduleKeyboardPush = (delta: number) => {
+    pendingKeyboardPush += delta;
+    if (keyboardPushFrame !== undefined) return;
+    keyboardPushFrame = requestAnimationFrame(() => {
+      keyboardPushFrame = undefined;
+      const push = pendingKeyboardPush;
+      pendingKeyboardPush = 0;
+      pushTranscriptForKeyboard(push);
+    });
+  };
+  effect(() => {
+    if (platform.desktop) return;
+    const keyboard = keyboardFrame().height;
+    const height = viewHeight();
+    untracked(() => {
+      if (height <= 0) return;
+      const viewportChanged = height !== keyboardViewHeight;
+      keyboardViewHeight = height;
+      if (keyboard <= 0 && height >= keyboardFullViewHeight) {
+        keyboardFullViewHeight = height;
+        keyboardFullViewWidth = paneWidth;
+      }
+      // Only a same-width contraction can be the keyboard lifting the pane; a
+      // rotation or split-width change is ordinary layout, not an occlusion.
+      const coveredByViewport =
+        keyboardFullViewHeight > 0 && Math.abs(paneWidth - keyboardFullViewWidth) <= 1
+          ? Math.max(0, keyboardFullViewHeight - height)
+          : 0;
+      const homeInset = mobileComposerHomeInset(safeArea().bottom, 0);
+      const occlusion = keyboardNetOcclusion(keyboard, coveredByViewport, homeInset);
+      if (keyboardOcclusion === undefined) {
+        keyboardOcclusion = occlusion;
+        return;
+      }
+      const delta = occlusion - keyboardOcclusion;
+      keyboardOcclusion = occlusion;
+      // Defer one beat so the padding/layout contraction the keyboard caused is
+      // measured before the list is asked to move (a freshly entered session's
+      // list can need the retry beat too).
+      if (Math.abs(delta) > 1 || (keyboard > 0 && viewportChanged)) scheduleKeyboardPush(delta);
+    });
+  });
+  cleanup(() => {
+    cancelAnimationFrame(keyboardPushFrame);
+    cancelAnimationFrame(keyboardRetryFrame);
+  });
 
   // A discrete tail insertion in a persona conversation is one native motion:
   // hold back `maintainVisibleContentPosition` for the insertion commit (its
@@ -2073,13 +2339,18 @@ export function Chat() {
   // conversations are ignored because each mode predicts its own resting height.
   let footEnd = untracked(foot).end;
   let footKey = untracked(conversationKey);
+  let footInset = untracked(composerHomeInset);
   effect(() => {
     const end = foot().end;
+    const inset = composerHomeInset();
+    const insetChanged = inset !== footInset;
+    footInset = inset;
     const key = untracked(conversationKey);
     const sameConversation = key === footKey;
     footKey = key;
     const rose = sameConversation && end > footEnd;
     footEnd = end;
+    if (insetChanged) return;
     if (!rose || !untracked(bottomFollowing) || isDragging || Date.now() - inputAt <= INPUT_WINDOW_MS) return;
     if ((untracked(hasInlinePrompt) || untracked(hasFormTakeover)) && !untracked(reduceMotion)) list?.scrollToEnd({ animated: true });
     else scheduleEndSettle(2);
@@ -2439,6 +2710,7 @@ export function Chat() {
       inputAt = 0;
       lastUpwardInputAt = 0;
       isDragging = false;
+      touchScrollActive = false;
       lastScrollDir = 0;
       selected = "";
       endSettleEpoch++;
@@ -2607,7 +2879,7 @@ export function Chat() {
           >
             <View
               selectable
-              onSelectionChange={onSelection}
+              onSelectionChange={platform.desktop ? onSelection : undefined}
               class="absolute inset-0"
               style={{
                 visibility: transcriptLayerVisible() ? "visible" : "hidden",
@@ -2726,6 +2998,7 @@ export function Chat() {
                           }}
                           scrollValue={surface.scrollFeed}
                           scrollEventThrottle={16}
+                          keyboardShouldPersistTaps="handled"
                           onScrollDragStart={() => {
                             if (untracked(isActive)) onDragStart();
                           }}
@@ -2733,7 +3006,7 @@ export function Chat() {
                             if (untracked(isActive)) onDragEnd();
                           }}
                           onMomentumStart={() => {
-                            if (untracked(isActive)) onInput();
+                            if (untracked(isActive)) onMomentumStart();
                           }}
                           onWheel={(e) => {
                             if (untracked(isActive)) onWheel(e);
@@ -2750,14 +3023,15 @@ export function Chat() {
                           maintainVisibleContentPosition={
                             isActive()
                               ? (surface.scrollMode() === "tail" || surface.scrollMode() === "horizon") && !followSuppressed()
-                                ? followEndConfig(Boolean(surface.settled()) && !reduceMotion() && hotAlignKey() !== currentKey && !isHydratingTranscript())
+                                ? followEndConfig(Boolean(surface.settled()) && !reduceMotion() && hotAlignKey() !== currentKey && !isHydratingTranscript() && !transcriptReconcileSilent())
                                 : {}
                               : undefined
                           }
                           class="flex-1"
                           contentStyle={{
-                            paddingHorizontal: 24,
-                            paddingTop: topBarHeight() + (surface.persona ? personaHeaderClearance() : wallpaper() && !HEADER_BAND ? TRANSCRIPT_HEAD_FADE : 12),
+                            paddingLeft: platform.desktop ? 24 : Math.max(24, safeArea().left),
+                            paddingRight: platform.desktop ? 24 : Math.max(24, safeArea().right),
+                            paddingTop: topBarHeight() + (props?.topInset ?? 0) + (surface.persona ? personaHeaderClearance() : wallpaper() && !HEADER_BAND ? TRANSCRIPT_HEAD_FADE : 12),
                             paddingBottom: isActive() ? foot().end : surface.lastFootEnd,
                           }}
                           accessibilityLabel={isPresented() ? tr("Conversation", "对话") : undefined}
@@ -2830,6 +3104,16 @@ export function Chat() {
             <PromptJumpPill visible={promptAway() !== undefined} prompt={promptAway} top={horizonInset()} onPress={jumpToPrompt} />
           </If>
         </If>
+        {/* On phones and phone-narrow widths the composer stays docked at the bottom; the welcome/starting stage centers cleanly above it. */}
+        <If when={(!platform.desktop || compactLayout()) && (visualScreen() === "welcome" || visualScreen() === "starting")}>
+          <View
+            class="flex-1"
+            onPress={() => Keyboard.dismiss()}
+            style={{ paddingTop: topBarHeight(), paddingBottom: Math.max(96, visualFoot().edge) }}
+          >
+            <HeroStage around={false} mode={() => (visualScreen() === "starting" ? "starting" : "welcome")} instant={() => heroInstant()} />
+          </View>
+        </If>
         <If when={visualScreen() === "connect"}>
           <Connect />
         </If>
@@ -2850,7 +3134,9 @@ export function Chat() {
         />
       </If>
       <Waiting show={isLeavingSession() && !hero()} />
-      <HeaderBand show={visualScreen() === "transcript"} height={topBarHeight()} />
+      <If when={platform.desktop && !compactLayout()}>
+        <HeaderBand show={visualScreen() === "transcript"} height={topBarHeight()} />
+      </If>
       {/* The composer's column: the spacers over and under it are where it stands (`hero`). */}
       <View
         class="pointer-events-none absolute inset-0 z-10"
@@ -2866,7 +3152,7 @@ export function Chat() {
         <View
           testID={hero() ? "composer-hero" : "composer-docked"}
           class="relative"
-          style={{ transform: [{ translateY: slide }] }}
+          style={{ marginBottom: composerHomeInset(), transform: [{ translateY: slide }] }}
           onLayout={(e) => {
             const h = Math.round(e.bounds.size.height);
             const persona = untracked(visualPersona);
@@ -2895,6 +3181,10 @@ export function Chat() {
           <Composer
             personaName={() => (visualPersona() ? visualPersonaName() : undefined)}
             working={visualWorking}
+            onAttachImage={props?.onAttachImage}
+            onAttachFile={props?.onAttachFile}
+            onVoice={props?.onVoice}
+            voiceActive={props?.voiceActive}
           />
         </View>
         <View
@@ -2910,6 +3200,7 @@ export function Chat() {
       <If when={visualPersona()}>
         <PipMessageMenuLayer />
       </If>
+      <WorkspaceMobileSheet />
       <If when={repaint() % 2 === 0}>
         <View class="pointer-events-none absolute size-0" />
       </If>

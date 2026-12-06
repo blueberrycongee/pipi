@@ -657,6 +657,7 @@ export async function draftToDoc() {
  * ⌘-click, New Document, ⌘E, drop, Open File, chat card).
  */
 export function openDocTab(path: string, options?: { newTab?: boolean }) {
+  if (docOpener.openMobileDoc?.(path) === true) return;
   ensureDoc(path);
   const tab: OpenTab = { kind: "doc", ref: path };
   batch(() => {
@@ -667,6 +668,7 @@ export function openDocTab(path: string, options?: { newTab?: boolean }) {
 
 /** Opens a document named by something said earlier (a card on a sent message): it may have been deleted since. */
 export async function openDocIfThere(path: string) {
+  if (docOpener.openMobileDoc?.(path) === true) return;
   if (docAt(path) || (await fs.exists(path).catch(() => false))) openDocTab(path, { newTab: true });
   else toast("info", tr("That document is no longer there", "这篇文档已经不在了"));
 }

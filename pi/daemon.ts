@@ -46,6 +46,8 @@ export interface DaemonSession {
   coat?: CoatId;
   /** The concise role or personality line written when the persona was created. */
   description?: string;
+  /** Latest short human-facing reply preview (persona sessions only, capped at 120 chars). */
+  lastPreview?: string;
   /** The engine/model/thinking choices the persona was created with (persona sessions only). */
   choice?: { model?: { provider: string; id: string }; thinkingLevel?: ThinkingLevel; modelConfigs?: Record<string, string | boolean> };
   /** The session that created this persona through `persona_create`, when one did. */
@@ -833,6 +835,7 @@ export class DaemonClient {
     maxDepth?: number;
     maxRunning?: number;
     worktreeDefault?: boolean;
+    mobileBeta?: boolean;
     linger?: boolean;
     sessionChoices?: Record<string, { model?: { provider: string; id: string }; thinkingLevel?: ThinkingLevel }>;
     autoRetry?: boolean;

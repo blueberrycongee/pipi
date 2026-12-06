@@ -1,5 +1,6 @@
 import { expect, test } from "nsh/test";
 import { Animated, batch, effect, signal } from "nsh";
+import { _setTouchLayoutOverrideForTest } from "../lib/layout";
 import { _bubbleLagBusForProbe, pushWave, subscribeBubbleLag, useBubbleLag } from "./bubble-lag";
 import { motionTraceOn } from "./motion-trace";
 import { createSmsThrowSurface } from "./pip-throw";
@@ -463,32 +464,37 @@ test("a recycled PipBubbleView cell allocates 0 companion channels while non-tai
   const currentRow = signal<PipBubbleRow>(makeRow("m1#b0", "m1", false));
   const before = _pipCompanionEntranceAllocationsForProbe();
 
-  PipBubbleView({
-    get row() {
-      return currentRow();
-    },
-  });
-  await wait(16);
+  _setTouchLayoutOverrideForTest(false);
+  try {
+    PipBubbleView({
+      get row() {
+        return currentRow();
+      },
+    });
+    await wait(16);
 
-  // Mid-cluster bubble (`tail: false`) allocates zero companion AnimatedValues.
-  expect(_pipCompanionEntranceAllocationsForProbe()).toBe(before);
-  expect(isRowSeen("m1#b0#companion")).toBe(false);
+    // Mid-cluster bubble (`tail: false`) allocates zero companion AnimatedValues.
+    expect(_pipCompanionEntranceAllocationsForProbe()).toBe(before);
+    expect(isRowSeen("m1#b0#companion")).toBe(false);
 
-  // Recycled cell transitions `tail: false -> true` onto a newly arriving tail bubble.
-  currentRow.set(makeRow("m2#b1", "m2", true));
-  await wait(16);
-  expect(_pipCompanionEntranceAllocationsForProbe()).toBe(before + 3);
-  expect(isRowSeen("m2#b1#companion")).toBe(true);
+    // Recycled cell transitions `tail: false -> true` onto a newly arriving tail bubble.
+    currentRow.set(makeRow("m2#b1", "m2", true));
+    await wait(16);
+    expect(_pipCompanionEntranceAllocationsForProbe()).toBe(before + 3);
+    expect(isRowSeen("m2#b1#companion")).toBe(true);
 
-  // Transitioning back `tail: true -> false` does not allocate or mark the mid-cluster row's companion.
-  currentRow.set(makeRow("m3#b0", "m3", false));
-  await wait(16);
-  expect(_pipCompanionEntranceAllocationsForProbe()).toBe(before + 3);
-  expect(isRowSeen("m3#b0#companion")).toBe(false);
+    // Transitioning back `tail: true -> false` does not allocate or mark the mid-cluster row's companion.
+    currentRow.set(makeRow("m3#b0", "m3", false));
+    await wait(16);
+    expect(_pipCompanionEntranceAllocationsForProbe()).toBe(before + 3);
+    expect(isRowSeen("m3#b0#companion")).toBe(false);
 
-  // Transitioning `tail: false -> true` again plays the companion entrance for the new tail bubble.
-  currentRow.set(makeRow("m4#b1", "m4", true));
-  await wait(16);
-  expect(_pipCompanionEntranceAllocationsForProbe()).toBe(before + 6);
-  expect(isRowSeen("m4#b1#companion")).toBe(true);
+    // Transitioning `tail: false -> true` again plays the companion entrance for the new tail bubble.
+    currentRow.set(makeRow("m4#b1", "m4", true));
+    await wait(16);
+    expect(_pipCompanionEntranceAllocationsForProbe()).toBe(before + 6);
+    expect(isRowSeen("m4#b1#companion")).toBe(true);
+  } finally {
+    _setTouchLayoutOverrideForTest(undefined);
+  }
 });

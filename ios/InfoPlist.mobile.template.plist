@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- scripts/build-ios-testflight.sh --link-host adds applinks to entitlements from nsh.json "links". -->
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>pipi connects to your computer on this network so you can control your coding agents.</string>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_pipi._tcp</string>
+    <string>_http._tcp</string>
+  </array>
+  <key>NSPhotoLibraryUsageDescription</key>
+  <string>pipi lets you attach photos to a coding session only when you choose them.</string>
+  <key>NSCameraUsageDescription</key>
+  <string>pipi uses the camera only when you choose to scan a pairing code or attach a photo.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>pipi uses the microphone only if you choose voice input for a message.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>pipi uses speech recognition only if you choose voice input for a message.</string>
+</dict>
+</plist>

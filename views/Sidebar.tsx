@@ -6,6 +6,7 @@ import { SHEET_INSET, TITLE_BAR_HEIGHT, titleBarArea } from "../lib/layout";
 import { basename } from "../lib/format";
 import { isEphemeralWorkspacePath } from "../lib/workspace-path";
 import { tp, tr, tf } from "../lib/i18n";
+import { hapticLight, hapticSelection, isTouchLayout } from "../lib/layout";
 import { Pip } from "../mascot/Pip";
 import type { DaemonSession } from "../pi/daemon";
 import type { SessionSummary } from "../pi/sessions";
@@ -69,7 +70,6 @@ import {
   startRenaming,
   stopDaemonSession,
   unarchiveSession,
-  wallpaper,
   workspaceSessions,
   markBoot,
   missingWorkspaces,
@@ -116,6 +116,7 @@ import {
 import { IconButton } from "../ui/Button";
 import { DotMatrixSpinner } from "../ui/DotMatrixSpinner";
 import { Icon, type IconName } from "../ui/Icon";
+import { popupMenu } from "../ui/menu";
 import { animateNextLayout, appForeground, delayedFade, EASING, Presence, Reveal } from "../ui/motion";
 import { FOCUS_RING, HOVER_REVEAL, PRESS, WALLPAPER_FROST } from "../ui/styles";
 import { uiHeight, uiIconSize, uiRowHeight, uiType } from "../ui/typography";
@@ -147,13 +148,24 @@ type FolderItem = { id: string; session?: SessionSummary; child?: DaemonSession 
 type GroupId = "workspaces" | "recents" | "docs" | "archived";
 
 /** A row in 最近: a saved session, or a daemon session of a tree with no saved row to hang under. */
-type RecentItem = { id: string; session?: SessionSummary; child?: DaemonSession; cwd?: string };
+export type RecentItem = { id: string; session?: SessionSummary; child?: DaemonSession; cwd?: string };
 
 /** How many sessions 最近 lists before its footer offers to show the rest. */
 const RECENT_LIMIT = 100;
 /** How many documents 文档 lists before its footer offers to show the rest. */
 const DOCS_LIMIT = 10;
 const REPO_URL = "https://github.com/blueberrycongee/pipi";
+/** Optimistically closes the mobile drawer on tap so remote session loads run behind its close animation. */
+let onMobileSelect: (() => void) | undefined;
+/** The phone's 工作区 page shows the folder tree alone: the people, the recent
+ * conversations, the new-session row and Settings each have their own place there. */
+const foldersOnly = signal(false);
+/** What the list leaves free at its end for chrome that floats over it (the phone's tab bar). */
+const footInset = signal(0);
+function closeMobileDrawer() {
+  if (!platform.desktop) setSidebarOpen(false);
+  onMobileSelect?.();
+}
 const ICON_SLOT = "size-5 shrink-0 items-center justify-center";
 /** Trailing 24pt slot (`right-1` inside `px-2`) centered vertically on the row's dynamic height. */
 const TRAILING_SLOT = "pointer-events-none absolute right-1 size-6 flex-row items-center justify-center";
@@ -318,7 +330,7 @@ function unlistedPersonaChildEarnsRecentRow(ds: DaemonSession, openIds: Readonly
   return false;
 }
 
-const isDraftSession = computed(() => {
+export const isDraftSession = computed(() => {
   const ds = openDaemon();
   if (isDaemonTaskSession(ds)) return false;
   const pending = pendingSession();
@@ -338,20 +350,23 @@ const openFile = computed(() => {
 const listSteady = computed(() => sidecarPhase().name === "ready" || pendingSession() !== undefined);
 
 /** True on a fresh single-folder install with nothing saved, archived, or written yet. */
-const singleEmpty = computed(
-  () =>
-    projects().length === 1 &&
+const singleEmpty = computed(() => {
+  const allProjects = projects();
+  if (allProjects.length !== 1) return false;
+  return (
     !isChatFolder(activeProjectPath()) &&
     savedSessions().length === 0 &&
-    (workspaceSessions()[chatFolder()]?.length ?? 0) === 0 &&
+    sessionsOf(allProjects[0]).length === 0 &&
+    sessionsOf(chatFolder()).length === 0 &&
     notes().length === 0 &&
     archivedSessionItems().length === 0 &&
     !daemonSidebarIndex().all.some(
       (ds) => !(isDraftSession() && ds.id === openDaemonId()) && (Boolean(ds.parentId) || daemonRootEarnsRow(ds)),
     ) &&
     sessionsReady() &&
-    listSteady(),
-);
+    listSteady()
+  );
+});
 
 /** Whether 最近 surfaces the open unsaved draft session at its top. */
 const hasRecentDraft = computed(() => Boolean(activeProjectPath()) && listSteady() && isDraftSession() && !singleEmpty());
@@ -638,7 +653,7 @@ export const sidebarMetrics = {
   rowBodyMounts: 0,
 };
 
-const allRecents = computed<RecentItem[]>(
+export const allRecents = computed<RecentItem[]>(
   () => {
     sidebarMetrics.recentsRecomputes++;
     const folders = recentFolders();
@@ -933,17 +948,18 @@ const sidebarFlatRows = computed<SidebarFlatRow[]>(
       const old = previous.get(row.id);
       rows.push(old && sameFlatRow(old, row) ? old : row);
     };
+    const onlyFolders = foldersOnly();
     const allProjects = projects();
     const shown = shownProjects();
     const workspaceCount = allProjects.length + 1;
-    add({ id: "group:workspaces", kind: "group", topPad: 4, group: "workspaces" });
-    if (!isGroupCollapsed("workspaces") && workspaceCount > 0) {
+    if (!onlyFolders) add({ id: "group:workspaces", kind: "group", topPad: 4, group: "workspaces" });
+    if ((onlyFolders || !isGroupCollapsed("workspaces")) && workspaceCount > 0) {
       let firstContent = true;
       for (const [index, cwd] of shown.entries()) {
         add({
           id: `project:${cwd}`,
           kind: "project",
-          topPad: firstContent ? 6 : 4,
+          topPad: firstContent ? (onlyFolders ? 4 : 6) : 4,
           scope: "sidebar-workspaces",
           cwd,
           first: index === 0,
@@ -971,6 +987,11 @@ const sidebarFlatRows = computed<SidebarFlatRow[]>(
       const content: SidebarFlatRow[] = [];
       pushWorkspaceContent(content, chatFolder(), true, allProjects);
       for (const row of content) add(row);
+    }
+
+    if (onlyFolders) {
+      prevFlatRows = rows;
+      return rows;
     }
 
     const recentCount = allRecents().length + (hasRecentDraft() ? 1 + childTopologyOfOpen().length : 0);
@@ -1684,10 +1705,12 @@ function sessionMenuItems(session: SessionSummary, cwd: string): MenuItem[] {
 }
 
 function startNewSession(newTab = false) {
+  closeMobileDrawer();
   void openNewSessionTab({ newTab });
 }
 
 function startNewSessionFromRecents(newTab = false) {
+  closeMobileDrawer();
   setGroupCollapsed("recents", false);
   explicitDraftGroup = "recents";
   draftGroup.set("recents");
@@ -1709,6 +1732,7 @@ function startNewChat(newTab = false) {
 }
 
 function startNewSessionIn(cwd: string, newTab = false) {
+  closeMobileDrawer();
   if (isWorkspaceCollapsed(cwd)) {
     setGroupCollapsed("recents", false);
     explicitDraftGroup = "recents";
@@ -1734,6 +1758,7 @@ function GroupHeading(props: {
   onContextMenu?: (e: ContextMenuEvent) => void;
 }) {
   const collapsed = computed(() => isGroupCollapsed(props.id));
+  const touch = () => isTouchLayout();
   const actionReveal = () =>
     props.alwaysShowAction
       ? "opacity-55 hover:opacity-100 group-hover:opacity-100 focus-within:opacity-100"
@@ -1753,10 +1778,12 @@ function GroupHeading(props: {
               : tf("Collapse {label}", "收起 {label}", {"label": props.label})
         }
         hitSlop={{ bottom: 6 }}
-        class={`${uiHeight(24)} w-full min-w-0 flex-row items-center gap-1 rounded-md corner-squircle pl-2.5 ${props.action ? "pr-8" : "pr-2.5"} ${calm(ROW_PRESS)}`}
+        class={`${touch() ? "h-11 rounded-xl pl-3" : `${uiHeight(24)} rounded-md pl-2.5`} w-full min-w-0 flex-row items-center gap-1.5 corner-squircle ${
+          props.action ? (touch() ? "pr-12" : "pr-9") : touch() ? "pr-3" : "pr-2.5"
+        } ${calm(ROW_PRESS)}`}
       >
         <View class="min-w-0 shrink flex-row items-baseline gap-1">
-          <Text testID={`sidebar-${props.id}-heading-label`} class={`shrink-0 truncate ${uiType("sm")} text-subtle`}>{props.label}</Text>
+          <Text testID={`sidebar-${props.id}-heading-label`} class={`shrink-0 truncate ${touch() ? "text-xs font-medium" : uiType("sm")} text-subtle`}>{props.label}</Text>
           <If when={collapsed() && props.count > 0}>
             <Text testID={`sidebar-${props.id}-count`} class={`${uiType("xs")} tabular-nums text-subtle`}>{String(props.count)}</Text>
           </If>
@@ -1764,7 +1791,7 @@ function GroupHeading(props: {
         <If when={props.count > 0}>
           <View
             class={`shrink-0 transition-all duration-200 ease-out-quint motion-reduce:transition-none ${
-              collapsed() ? "opacity-55" : "rotate-90 opacity-0 group-hover:opacity-100"
+              collapsed() ? "opacity-55" : touch() ? "rotate-90 opacity-55" : "rotate-90 opacity-0 group-hover:opacity-100"
             }`}
           >
             <Icon name="chevronRight" size={12} tone="subtle" />
@@ -1776,13 +1803,14 @@ function GroupHeading(props: {
           <IconButton
             testID={`sidebar-${props.id}-action`}
             icon={action().icon}
-            size="sm"
+            size={touch() ? "md" : "sm"}
             label={action().label}
             shortcut={action().shortcut}
             tipPlacement="right"
+            hitSlop={touch() ? 4 : undefined}
             onPress={() => action().onPress()}
-            class={`absolute right-1 transition-opacity ${actionReveal()}`}
-            style={{ top: groupActionTop() }}
+            class={`absolute right-1 ${touch() ? "top-1" : `transition-opacity ${actionReveal()}`}`}
+            style={touch() ? undefined : { top: groupActionTop() }}
           />
         )}
       </If>
@@ -1802,17 +1830,21 @@ function FunctionalGroup(props: {
   children?: JSX.Element;
 }) {
   const collapsed = computed(() => isGroupCollapsed(props.id));
+  // The phone's 工作区 page is this group and nothing else: the page says its name and holds its action.
+  const bare = () => foldersOnly() && props.id === "workspaces";
   return (
     <View class={props.first ? "pt-1" : "pt-6"}>
-      <Collapsible open={!collapsed() && props.count > 0} reveal content={<View class="pt-1.5">{props.children}</View>}>
-        <GroupHeading
-          id={props.id}
-          label={props.label}
-          count={props.count}
-          action={props.action}
-          alwaysShowAction={props.alwaysShowAction}
-          onContextMenu={props.onContextMenu}
-        />
+      <Collapsible open={bare() || (!collapsed() && props.count > 0)} reveal content={<View class={bare() ? "" : "pt-1.5"}>{props.children}</View>}>
+        <If when={!bare()}>
+          <GroupHeading
+            id={props.id}
+            label={props.label}
+            count={props.count}
+            action={props.action}
+            alwaysShowAction={props.alwaysShowAction}
+            onContextMenu={props.onContextMenu}
+          />
+        </If>
       </Collapsible>
     </View>
   );
@@ -2243,7 +2275,7 @@ function DraftSessionRow(props: { cwd: string; group: GroupId; indent?: boolean 
   const active = computed(() => Boolean(resolvedCwd()) && resolvedCwd() === activeProjectPath() && isDraftSession());
   const primary = computed(() => active() && ownsDraftSession(props.group, resolvedCwd()));
   const running = computed(() => active() && (isRunning() || daemonRunningOf(openDaemon()?.id)));
-  const selected = computed(() => primary() && activeViewName() === "chat");
+  const selected = computed(() => primary() && activeViewName() === "chat" && platform.desktop);
   const shownTitle = signal(untracked(() => (isDraftSession() ? currentTitle() : tr("New session", "新会话"))));
   const shownAgentId = signal(untracked(activeAgentId));
   const shownCwd = signal(untracked(resolvedCwd));
@@ -2260,6 +2292,7 @@ function DraftSessionRow(props: { cwd: string; group: GroupId; indent?: boolean 
         role="button"
         accessibilityState={{ selected: selected() }}
         onPress={(e: PressEvent) => {
+          closeMobileDrawer();
           const target = shownCwd();
           draftGroup.set(props.group);
           if (isModPress(e)) {
@@ -2327,7 +2360,7 @@ function SessionRow(props: { session: SessionSummary; cwd: string; group: GroupI
   const unread = computed(() => !active() && !backgroundRunning() && !failed() && isSessionUnread(path()));
   const archived = computed(() => isSessionArchived(path()));
   const engine = computed(() => engineOf(props.session.agentId), { equals: sameEngine });
-  const selected = computed(() => primary() && activeViewName() === "chat");
+  const selected = computed(() => primary() && activeViewName() === "chat" && platform.desktop);
   const keepCue = computed(() => running() || blocked());
   const reserveTrailing = computed(() => running() || unread() || blocked() || failed());
   const title = computed(() => titleOf(props.session));
@@ -2338,6 +2371,7 @@ function SessionRow(props: { session: SessionSummary; cwd: string; group: GroupI
     clearRowDragPress();
     const p = path();
     if (chosenGroups()[p] !== props.group) chosenGroups.update((all) => ({ ...all, [p]: props.group }));
+    closeMobileDrawer();
     void openSessionTab(p, props.cwd, { newTab });
   };
   const content = (
@@ -2462,7 +2496,7 @@ function DaemonSessionRow(props: { session: DaemonSession; group: GroupId; neste
   const unread = computed(() => daemonUnreadOf(daemonId()) && !active() && !failed() && !working());
   /** A row the open session has in both groups takes the highlight in one only (`ownsDaemonRow`). */
   const primary = computed(() => active() && ownsDaemonRow(props.group, session()));
-  const selected = computed(() => primary() && activeViewName() === "chat");
+  const selected = computed(() => primary() && activeViewName() === "chat" && platform.desktop);
   /** Whether the row hangs under its parent's — a tree top whose own tree hides takes a flat row of its own. */
   const nested = computed(() => props.nested ?? Boolean(sidebarSessionParent(session())));
   /** A child steps one notch in from its parent's row: 最近's roots sit at the folder's level, 工作区's a rung deeper. */
@@ -2486,6 +2520,7 @@ function DaemonSessionRow(props: { session: DaemonSession; group: GroupId; neste
       explicitDraftGroup = props.group;
       draftGroup.set(props.group);
     }
+    closeMobileDrawer();
     openDaemonSessionTab(s.id, { newTab });
   };
   const content = (
@@ -2563,7 +2598,7 @@ function DaemonSessionRow(props: { session: DaemonSession; group: GroupId; neste
           <View class="size-1.5 rounded-full bg-brand" />
         </Presence>
       </View>
-      <If when={archivable()}>
+      <If when={platform.desktop && archivable()}>
         <IconButton
           icon="archive"
           size="sm"
@@ -2583,7 +2618,11 @@ function DaemonSessionRow(props: { session: DaemonSession; group: GroupId; neste
   const list = dropList();
   if (!list) {
     return (
-      <View class={hoverGroup()} onContextMenu={(e) => Menu.popup(childMenuItems(session()), e.pagePosition)}>
+      <View
+        class={hoverGroup()}
+        onContextMenu={(e) => popupMenu(childMenuItems(session()), e.pagePosition)}
+        onLongPress={(e) => popupMenu(childMenuItems(session()), e.pagePosition)}
+      >
         {content}
       </View>
     );
@@ -2974,51 +3013,76 @@ function SidebarTree() {
       }}
       onMouseUp={endMouseDrag}
     >
-      <PipRow />
-      <List
-        ref={(ref) => registerSidebarDragScroll(ref as unknown as ScrollRef)}
-        class="min-h-0 flex-1"
-        contentStyle={{ paddingHorizontal: 8, paddingBottom: 8 }}
-        accessibilityLabel={tr("Workspaces and sessions", "工作区与会话")}
-        each={sidebarListRows()}
-        estimatedItemSize={34}
-        keyExtractor={(row) => row.id}
-        onLayout={(e) => {
-          // The window is sized by what the list can show, not by a constant
-          // (a tall window's list covers its own screen): one measurement a
-          // layout, read by `sidebarWindowRows`.
-          const height = Math.round(e.bounds.size.height);
-          if (height !== untracked(sidebarViewportHeight)) sidebarViewportHeight.set(height);
-        }}
-        onScroll={(e) => {
-          updateSidebarWindow(e.offset.y);
-          // The list moved under the drag's logical row slots: the pointer's
-          // place in the content changed with it, so the follow and target do too.
-          sidebarDragScrolled(e.offset.y);
-        }}
-        onViewableItemsChange={(info) => {
-          sidebarMetrics.viewableRows = info.viewableItems.length;
-        }}
-      >
-        {(row) => <SidebarFlatRowView row={row()} />}
-      </List>
-      <Presence show={singleEmpty()} class="pointer-events-none absolute inset-0 items-center justify-center gap-3 px-6">
-        <Pip size={40} mood="sleep" still />
-        <Text class={`text-center ${uiType("sm")} text-subtle`}>
-          {tr("No sessions here yet.", "此文件夹暂无会话。")}
-        </Text>
-      </Presence>
+      <If when={!foldersOnly()}>
+        <PipRow />
+      </If>
+      <View class="relative min-h-0 flex-1">
+        <List
+          ref={(ref) => registerSidebarDragScroll(ref as unknown as ScrollRef)}
+          class="min-h-0 flex-1"
+          contentStyle={{ paddingHorizontal: 8, paddingBottom: footInset() || 8 }}
+          accessibilityLabel={tr("Workspaces and sessions", "工作区与会话")}
+          each={sidebarListRows()}
+          estimatedItemSize={34}
+          keyExtractor={(row) => row.id}
+          onLayout={(e) => {
+            // The window is sized by what the list can show, not by a constant
+            // (a tall window's list covers its own screen): one measurement a
+            // layout, read by `sidebarWindowRows`.
+            const height = Math.round(e.bounds.size.height);
+            if (height !== untracked(sidebarViewportHeight)) sidebarViewportHeight.set(height);
+          }}
+          onScroll={(e) => {
+            updateSidebarWindow(e.offset.y);
+            // The list moved under the drag's logical row slots: the pointer's
+            // place in the content changed with it, so the follow and target do too.
+            sidebarDragScrolled(e.offset.y);
+          }}
+          onViewableItemsChange={(info) => {
+            sidebarMetrics.viewableRows = info.viewableItems.length;
+          }}
+        >
+          {(row) => <SidebarFlatRowView row={row()} />}
+        </List>
+        <Presence show={singleEmpty()} class="pointer-events-none absolute inset-0 items-center justify-center gap-3 px-6">
+          <Pip size={40} mood="sleep" still />
+          <Text class={`text-center ${uiType("sm")} text-subtle`}>
+            {tr("No sessions here yet.", "此文件夹暂无会话。")}
+          </Text>
+        </Presence>
+      </View>
     </View>
   );
 }
 
 /** The left column: 新会话, the open project workspaces, 最近, and the way to settings. */
-export function Sidebar() {
+export function Sidebar(props?: { inDrawer?: boolean; folders?: boolean; bottomInset?: number; onSelect?: () => void }) {
+  const inDrawer = () => Boolean(props?.inDrawer);
+  const folders = () => Boolean(props?.folders);
+  effect(() => {
+    if (!folders()) return;
+    foldersOnly.set(true);
+    cleanup(() => foldersOnly.set(false));
+  });
+  effect(() => {
+    const inset = props?.bottomInset ?? 0;
+    if (!inset) return;
+    footInset.set(inset);
+    cleanup(() => footInset.set(0));
+  });
+  const touch = () => inDrawer() || isTouchLayout();
   const settingsOpen = computed(() => activeViewName() === "settings");
   effect(() => {
     if (!sidebarOpen()) cancelSidebarDrag();
   });
   cleanup(() => cancelSidebarDrag());
+  effect(() => {
+    const fn = props?.onSelect;
+    onMobileSelect = fn;
+    cleanup(() => {
+      if (onMobileSelect === fn) onMobileSelect = undefined;
+    });
+  });
   let prevDraft = untracked(isDraftSession);
   let lastSavedOwner: GroupId = "workspaces";
   let lastDraftOwner: GroupId | undefined = prevDraft ? untracked(draftGroup) : undefined;
@@ -3054,70 +3118,100 @@ export function Sidebar() {
     prevDraft = true;
   });
   return (
-    <View class={`size-full ${WALLPAPER_FROST ? "" : "bg-sidebar"}`}>
+    <View class={`size-full ${WALLPAPER_FROST || folders() ? "" : "bg-sidebar"}`}>
       {/* A title bar's height where window controls stand at the strip's left
          end — it carries the hide button; elsewhere a slim drag margin, and
-         the hide button rides on 新会话's row instead. Without a wallpaper the
-         sheet floats SHEET_INSET below the window's top, so the strip reaches
-         that much farther down: its bottom meets the sheet strip's own, the
-         rows below start on the pane's first line, and the traffic lights keep
-         their air over 新会话. The padding centers the hide button on the
-         strip's line rather than the lengthened strip's own. */}
-      <View
-        desktop={{ windowDrag: true }}
-        class="shrink-0 flex-row items-center justify-end pr-2.5"
-        style={{
-          height: leftControls() ? TITLE_BAR_HEIGHT + (wallpaper() ? 0 : SHEET_INSET) : 12,
-          paddingLeft: (titleBarArea().left || 0) + 14,
-          paddingTop: leftControls() && !wallpaper() ? SHEET_INSET : 0,
-        }}
-      >
-        <If when={leftControls()}>
-          <IconButton icon="sidebar" label={tr("Hide sidebar", "隐藏侧边栏")} shortcut="mod+b" onPress={() => setSidebarOpen(false)} />
-        </If>
-      </View>
-      <View class={`shrink-0 flex-row items-center gap-1 pb-2 pl-2 ${leftControls() ? "pr-2" : "pr-2.5"}`}>
+         the hide button rides on 新会话's row instead. Both with and without a
+         wallpaper the strip stays on the constant `stripLine(SHEET_INSET)` so
+         the hide button aligns with the traffic lights and tab pills, and the
+         rows below never jump when skins switch. */}
+      <If when={!inDrawer()}>
         <View
-          role="button"
-          testID="sidebar-new-session"
-          onPress={(e: PressEvent) => startNewSession(isModPress(e))}
-          onMouseUp={(e: MouseEvent) => {
-            if (e.button === "middle") startNewSession(true);
+          desktop={{ windowDrag: true }}
+          class="shrink-0 flex-row items-center justify-end pr-2.5"
+          style={{
+            height: leftControls() ? TITLE_BAR_HEIGHT + SHEET_INSET : 12,
+            paddingLeft: (titleBarArea().left || 0) + 14,
+            paddingTop: leftControls() ? SHEET_INSET : 0,
           }}
-          accessibilityLabel={tr("New session", "新会话")}
-          class={`${uiHeight(32)} min-w-0 flex-1 flex-row items-center gap-1.5 rounded-md corner-squircle px-2.5 ${ROW_PRESS}`}
         >
-          <View class={ICON_SLOT}>
-            <Icon name="pencil" size={uiIconSize(14)} tone="muted-foreground" />
+          <If when={leftControls()}>
+            <IconButton icon="sidebar" label={tr("Hide sidebar", "隐藏侧边栏")} shortcut="mod+b" onPress={() => setSidebarOpen(false)} />
+          </If>
+        </View>
+      </If>
+      <If when={!folders()}>
+        <View class={`shrink-0 flex-row items-center gap-1 ${inDrawer() ? "px-3 pb-2 pt-3" : `pb-2 pl-2 ${leftControls() ? "pr-2" : "pr-2.5"}`}`}>
+          <View
+            role="button"
+            testID="sidebar-new-session"
+            onPress={(e: PressEvent) => {
+              hapticLight();
+              startNewSession(isModPress(e));
+            }}
+            onMouseUp={(e: MouseEvent) => {
+              if (e.button === "middle") startNewSession(true);
+            }}
+            accessibilityLabel={tr("New session", "新会话")}
+            class={`${
+              touch()
+                ? "h-11 gap-2.5 rounded-xl bg-sidebar-accent/70 px-3.5 active:scale-[0.98] motion-reduce:active:scale-100"
+                : `${uiHeight(32)} gap-1.5 rounded-md px-2.5`
+            } min-w-0 flex-1 flex-row items-center corner-squircle ${ROW_PRESS}`}
+          >
+            <View class={ICON_SLOT}>
+              <Icon name="pencil" size={touch() ? 17 : uiIconSize(14)} tone={touch() ? "foreground" : "muted-foreground"} />
+            </View>
+            <Text class={`${touch() ? "text-md font-medium" : uiType("base")} text-sidebar-foreground`}>{tr("New session", "新会话")}</Text>
           </View>
-          <Text class={`${uiType("base")} text-sidebar-foreground`}>{tr("New session", "新会话")}</Text>
+          <If when={!inDrawer() && !leftControls()}>
+            <IconButton icon="sidebar" label={tr("Hide sidebar", "隐藏侧边栏")} shortcut="mod+b" onPress={() => setSidebarOpen(false)} />
+          </If>
         </View>
-        <If when={!leftControls()}>
-          <IconButton icon="sidebar" label={tr("Hide sidebar", "隐藏侧边栏")} shortcut="mod+b" onPress={() => setSidebarOpen(false)} />
-        </If>
-      </View>
+      </If>
       <SidebarTree />
-      <View class="px-2 py-1.5">
-        <View class="flex-row items-center justify-between pl-1.5 pr-0.5">
-          <IconButton
-            icon="gear"
-            selected={settingsOpen()}
-            onPress={() => (settingsOpen() ? leaveSettings() : showSettings())}
-            label={tr("Settings", "设置")}
-            shortcut="mod+,"
-            tone={settingsOpen() ? "foreground" : "muted-foreground"}
-            tipPlacement="top"
-            class="hover:bg-sidebar-accent active:bg-sidebar-accent selected:bg-sidebar-accent"
-          />
-          <IconButton
-            icon="github"
-            onPress={() => void openUrl(REPO_URL)}
-            label={tr("pipi on GitHub", "GitHub 上的 pipi")}
-            tipPlacement="top"
-            class="hover:bg-sidebar-accent active:bg-sidebar-accent"
-          />
+      <If when={!folders()}>
+        <View class={`border-t border-sidebar-border ${touch() ? "p-2" : "px-2 py-1.5"}`}>
+          <If
+            when={touch()}
+            else={
+              <View class="flex-row items-center justify-between pl-1.5 pr-0.5">
+                <IconButton
+                  icon="gear"
+                  selected={settingsOpen()}
+                  onPress={() => (settingsOpen() ? leaveSettings() : showSettings())}
+                  label={tr("Settings", "设置")}
+                  shortcut="mod+,"
+                  tone={settingsOpen() ? "foreground" : "muted-foreground"}
+                  tipPlacement="top"
+                  class="hover:bg-sidebar-accent active:bg-sidebar-accent selected:bg-sidebar-accent"
+                />
+                <IconButton
+                  icon="github"
+                  onPress={() => void openUrl(REPO_URL)}
+                  label={tr("pipi on GitHub", "GitHub 上的 pipi")}
+                  tipPlacement="top"
+                  class="hover:bg-sidebar-accent active:bg-sidebar-accent"
+                />
+              </View>
+            }
+          >
+            <BaseButton
+              selected={settingsOpen()}
+              accessibilityLabel={tr("Settings", "设置")}
+              onPress={() => {
+                hapticLight();
+                settingsOpen() ? leaveSettings() : showSettings();
+              }}
+              class={`h-12 w-full flex-row items-center gap-3 rounded-xl corner-squircle px-3 ${ROW_PRESS}`}
+            >
+              <Icon name="gear" size={19} tone={settingsOpen() ? "foreground" : "muted-foreground"} />
+              <Text class="min-w-0 flex-1 text-md font-medium text-sidebar-foreground">{tr("Settings", "设置")}</Text>
+              <Icon name="chevronRight" size={14} tone="subtle" />
+            </BaseButton>
+          </If>
         </View>
-      </View>
+      </If>
     </View>
   );
 }

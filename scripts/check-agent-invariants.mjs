@@ -367,7 +367,7 @@ function frontendRule(rule, file, source, input) {
       }
       const lines = stripLineComments(source).split("\n");
       lines.forEach((line, i) => {
-        if (line.includes("SCRIM") && /backdrop/i.test(line)) found.push(violation(rule, file, source, source.split("\n").slice(0, i).join("\n").length, `a SCRIM surface carries a backdrop filter (${line.trim().slice(0, 60)})`));
+        if (line.includes("SCRIM") && /backdrop(?:Filter|Material)/i.test(line)) found.push(violation(rule, file, source, source.split("\n").slice(0, i).join("\n").length, `a SCRIM surface carries a backdrop filter (${line.trim().slice(0, 60)})`));
       });
     }
     if (rule === "INV-07") {
@@ -519,8 +519,13 @@ function checkNode(file, source) {
     const unicodeSplit = /split\(\s*\/[^/\n]*\\u2028[^/\n]*\/\s*\)/g;
     while ((m = unicodeSplit.exec(source))) found.push(violation("INV-13", file, source, m.index, "a line splitter that treats U+2028 as a record boundary"));
     if (/^sidecar\/.*\.mjs$/.test(file)) {
-      for (const site of callSites(source, "listen")) {
-        if (!/127\.0\.0\.1/.test(site.text)) found.push(violation("INV-14", file, source, site.at, "a listener without an explicit 127.0.0.1 bind"));
+      // remote-host.mjs is the one intentional exception: it exists only to serve
+      // paired phones/mesh peers after the Mobile Beta gate opens, and binds its
+      // public interface explicitly. Every other sidecar listener stays loopback.
+      if (file !== "sidecar/remote-host.mjs") {
+        for (const site of callSites(source, "listen")) {
+          if (!/127\.0\.0\.1/.test(site.text)) found.push(violation("INV-14", file, source, site.at, "a listener without an explicit 127.0.0.1 bind"));
+        }
       }
       const loose = /\bmode:\s*0o(?:644|666|664)\b/g;
       while ((m = loose.exec(source))) found.push(violation("INV-14", file, source, m.index, "a sidecar store written world/group-readable — 0o600 is the house rule"));

@@ -1,4 +1,4 @@
-import { batch, cleanup, createAnimatedValue, effect, reduceMotion, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
+import { batch, cleanup, createAnimatedValue, effect, platform, reduceMotion, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
 import type { JSX } from "nsh";
 import { Button as BaseButton, Input } from "nsh/base";
 import { thinkingText, tr } from "../lib/i18n";
@@ -223,7 +223,8 @@ export function PersonaForm(props: {
     return cachedModelConfigsForAgent(engine()).filter((cfg) => configChoices(cfg).length >= 2);
   };
 
-  const leftWidth = () => Math.min(LEFT_WING_W, Math.max(280, windowSize().width - LAYER_MARGIN_X));
+  // A phone's sheet is the window's width and the form fills it: a desktop layer's margins there would leave it off-centre.
+  const leftWidth = () => (platform.desktop ? Math.min(LEFT_WING_W, Math.max(280, windowSize().width - LAYER_MARGIN_X)) : windowSize().width);
   const canUnfoldSide = () => windowSize().width >= LEFT_WING_W + MIN_RIGHT_WING_W + LAYER_MARGIN_X + 1;
   const rightWingWidth = () =>
     Math.min(RIGHT_WING_W, Math.max(MIN_RIGHT_WING_W, windowSize().width - leftWidth() - LAYER_MARGIN_X - 1));

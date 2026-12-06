@@ -16,7 +16,7 @@
 //    chunk is fading (`veilClock`). A span inside a `<Text>` is a run of its
 //    attributed string, not a view, so it takes no native animated color.
 
-import { computed, createAnimatedValue, openUrl, reduceMotion, Scroll, signal, Text, token, View } from "nsh";
+import { computed, createAnimatedValue, Image, openUrl, platform, reduceMotion, Scroll, signal, Text, token, View } from "nsh";
 import type { AnimatedValue, JSX, TextStyle, ViewStyle } from "nsh";
 import { Button as BaseButton, TextView } from "nsh/base";
 import type { TextViewBlock, TextViewDocument, TextViewImage, TextViewInline, TextViewListItem } from "nsh/base";
@@ -26,6 +26,7 @@ import { extractBlockMedia, resolveMediaTarget, type MediaItem } from "../lib/me
 import { type FenceScan, freshFenceScan, mendSettledStrongEmphasis, mendStreamingMarkdown, PENDING_LINK_URL } from "../lib/mend";
 import { groupPipMessageBlocks } from "../lib/pip-bubbles";
 import { clearPacers, evictPacerRows, pacedStreamText } from "../lib/stream-pacer";
+import { markHorizontalScrollTouch } from "../lib/layout";
 import {
   advanceElemVeil,
   beginVeilPass,
@@ -142,14 +143,15 @@ function zoomImage(image: TextViewImage, stream?: MediaStreamScope) {
   openMediaZoom(item, mediaZoomOptions(stream, [item]));
 }
 
-/** A block's hover-revealed expand button: a floating chip at its top-right corner that opens it in the zoom layer. */
+/** A block's expand button: hover-revealed on desktop, always quietly visible on touch screens so wide tables open in the zoom layer. */
 function ExpandButton(props: { onPress: () => void }) {
   return (
     <BaseButton
       onPress={props.onPress}
       accessibilityLabel={tr("Expand", "放大")}
       tooltip={tip(tr("Expand", "放大"))}
-      class={`absolute right-1 top-1 size-6 items-center justify-center rounded-full border-[0.5px] border-hairline-hover bg-popover shadow-sm ${PRESS} ${FOCUS_RING} hover:bg-secondary ${HOVER_REVEAL}`}
+      hitSlop={platform.desktop ? undefined : 6}
+      class={`absolute right-1 top-1 ${platform.desktop ? `size-6 ${HOVER_REVEAL}` : "size-7 opacity-85 active:opacity-100"} items-center justify-center rounded-full border-[0.5px] border-hairline-hover bg-popover shadow-sm ${PRESS} ${FOCUS_RING} hover:bg-secondary`}
     >
       <Icon name="expand" size={13} tone="foreground" />
     </BaseButton>
@@ -583,7 +585,7 @@ function StreamingCodeCard(props: { code: string; chunks: VeilChunk[] }) {
   // card does not change size when highlighting takes over once its veil finishes.
   return (
     <View selectable class="overflow-hidden rounded-xl corner-squircle border border-border bg-sunken">
-      <Scroll horizontal class="w-full" contentClass="p-3.5">
+      <Scroll horizontal class="w-full" contentClass="p-3.5" onTouchStartCapture={markHorizontalScrollTouch}>
         <View>
           <Text class={`font-mono ${codeType()} leading-relaxed`}>{codeSpans()}</Text>
         </View>
@@ -751,7 +753,8 @@ function VeiledTableView(props: {
 
 function FallbackTextViewBlock(props: { block: TextViewBlock; settled: boolean; inBubble?: boolean }) {
   const getStream = MediaStreamContext();
-  return (
+  const scrollable = props.block.type === "codeBlock" || props.block.type === "table";
+  const view = (
     <TextView
       document={{ blocks: [props.block] }}
       classes={props.inBubble ? bubbleProseClasses() : proseClasses()}
@@ -764,6 +767,7 @@ function FallbackTextViewBlock(props: { block: TextViewBlock; settled: boolean; 
       onImagePress={({ image }) => zoomImage(image, getStream)}
     />
   );
+  return scrollable ? <View onTouchStartCapture={markHorizontalScrollTouch}>{view}</View> : view;
 }
 
 /**

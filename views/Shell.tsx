@@ -2,7 +2,7 @@ import { Animated, cleanup, type CompositeAnimation, computed, createAnimatedVal
 import { AlertDialog } from "nsh/base";
 import { Application, currentWindow, isAvailable, Menu, Window, type WindowRef } from "nsh/desktop";
 import { activeLanguage, tr, tf } from "../lib/i18n";
-import { bindWindow, nativeTitleBarHeight, SHEET_INSET, titleBarArea, trafficLightsOffset } from "../lib/layout";
+import { bindWindow, compactLayout, nativeTitleBarHeight, SHEET_INSET, TITLE_BAR_HEIGHT, titleBarArea, trafficLightsOffset } from "../lib/layout";
 import { glassDuringResize, observeWindowResizeBursts } from "../lib/resize";
 import { DYNAMIC_WALLPAPER_ENABLED } from "../lib/wallpaper";
 import {
@@ -13,6 +13,7 @@ import {
   cancelRenaming,
   chooseWorkspace,
   compactNow,
+  conversationKey,
   currentView,
   exportHtml,
   focusComposer,
@@ -42,13 +43,16 @@ import { pipMessageMenu, pipReplyTarget } from "../store/pip-interactions";
 import {
   runInBackground,
   setRunInBackground,
+  setSidebarDrawerOpen,
   setSidebarOpen,
   setSidebarWidth,
   SIDEBAR_DEFAULT_WIDTH,
   SIDEBAR_MAX_WIDTH,
   SIDEBAR_MIN_WIDTH,
   flushPrefsNow,
+  sidebarDrawerOpen,
   sidebarOpen,
+  sidebarShown,
   sidebarWidth,
 } from "../store/prefs";
 import { flushDocs, refreshNotes, revealDoc, syncDocs } from "../store/docs";
@@ -66,6 +70,7 @@ import {
   toggleSplitView,
 } from "../store/split";
 import { activeTabId, closeTab, cycleTab, draftToDoc, newDocTab, openNewSessionTab, openTabs, pickDocTab, saveDocAs } from "../store/tabs";
+import { SwipeDrawer } from "../ui/Drawer";
 import { EASING, LazyMount } from "../ui/motion";
 import { GLASS_REGULAR, SIDEBAR_GLASS, WALLPAPER_FROST } from "../ui/styles";
 import { isZoomOpen, ZoomLayer } from "../ui/Zoom";
@@ -74,6 +79,8 @@ import { AutomationModal } from "./AutomationModal";
 import { isPersonaPanelOpen, PersonaSettingsModal } from "./PersonaSettingsModal";
 import { Onboarding } from "./Onboarding";
 import { Chat } from "./Chat";
+import { mobileBetaEnabled } from "../store/mobile-beta";
+import { AccessRequestDialog } from "./Devices";
 import { DocDeck, notifyDocPointerUp } from "./DocEditor";
 import { ExtensionDialog, hasInlinePrompt } from "./ExtensionDialog";
 import { PersonaBirthLayer } from "./PersonaBirthLayer";
@@ -151,7 +158,7 @@ const sidebarGlass = () => {
 const effectiveSidebarMinWidth = () =>
   Math.max(SIDEBAR_MIN_WIDTH, Math.ceil((titleBarArea().left || 0) + SIDEBAR_HEADER_RIGHT_CLEARANCE));
 
-const toggleSidebar = () => setSidebarOpen(!sidebarOpen());
+const toggleSidebar = () => setSidebarOpen(!sidebarShown());
 const toggleSettings = () => (currentView().name === "settings" ? leaveSettings() : showSettings());
 
 setEditHistoryEscapeBlocker(() => Boolean(
@@ -485,6 +492,8 @@ const applicationMenuSignature = computed(() =>
  * - Layered fixed-width drawer reveal with zero vertical hover-line artifacts.
  */
 function SidebarSplit(props: { children: JSX.Element }) {
+  /** A phone, or a window dragged that narrow: the sidebar floats as a drawer over the pane instead of splitting it. */
+  const narrow = compactLayout;
   const initialOpen = untracked(sidebarOpen);
   const liveWidth = signal<number | null>(null);
   const dragging = signal(false);
@@ -532,10 +541,15 @@ function SidebarSplit(props: { children: JSX.Element }) {
   let prevOpen = initialOpen;
   effect(() => {
     const open = sidebarOpen();
+    const isNarrow = narrow();
     const reduced = reduceMotion();
     untracked(() => {
       if (!initialized) {
         initialized = true;
+        prevOpen = open;
+        return;
+      }
+      if (isNarrow) {
         prevOpen = open;
         return;
       }
@@ -598,6 +612,17 @@ function SidebarSplit(props: { children: JSX.Element }) {
           if (!untracked(sidebarOpen)) sidebarMounted.set(false);
         }, 205);
       }
+    });
+  });
+
+  // A drawer has done its job once another conversation is on the pane:
+  // picking a session, starting one, landing in settings — it leaves.
+  let navKey: string | undefined;
+  effect(() => {
+    const key = `${currentView().name}:${conversationKey()}`;
+    untracked(() => {
+      if (navKey !== undefined && key !== navKey && sidebarDrawerOpen()) setSidebarDrawerOpen(false);
+      navKey = key;
     });
   });
 
@@ -671,10 +696,7 @@ function SidebarSplit(props: { children: JSX.Element }) {
   return (
     <View class={`relative flex-1 flex-row ${wallpaper() ? "bg-background" : "bg-sidebar"}`}>
       <WallpaperUnderlay />
-      <View
-        class="shrink-0 overflow-hidden"
-        style={{ width: sidebarOpen() ? currentWidth() : 0 }}
-      >
+      <If when={!narrow() && sidebarOpen()}>
         <View
           class={`h-full ${sidebarSurface()}`}
           style={{
@@ -688,44 +710,57 @@ function SidebarSplit(props: { children: JSX.Element }) {
             <Sidebar />
           </If>
         </View>
-      </View>
+      </If>
 
       {/* Without a wallpaper the main pane sits as a floating paper sheet inside the
           sidebar tray; over a wallpaper the surface runs continuously edge-to-edge. */}
-      <View class={`relative min-w-0 flex-1 ${wallpaper() ? "" : sidebarOpen() ? "py-[7px] pr-[7px]" : "p-[7px]"}`}>
-        <View
-          ref={(ref: ViewRef | null) => {
-            if (!ref) {
-              registerWorkspaceMeasurer(undefined);
-              return;
-            }
-            const measure = async () => {
-              const m = await ref.measure().catch(() => null);
-              if (!m) return null;
-              return {
-                left: m.pagePosition.x,
-                top: m.pagePosition.y,
-                width: m.bounds.size.width,
-                height: m.bounds.size.height,
+      <SwipeDrawer
+        enabled={narrow}
+        open={sidebarDrawerOpen}
+        onOpenChange={setSidebarDrawerOpen}
+        drawerClass={sidebarSurface()}
+        drawerStyle={WALLPAPER_FROST ? SIDEBAR_GLASS : undefined}
+        drawer={
+          <View class="flex-1" style={{ paddingTop: narrow() ? TITLE_BAR_HEIGHT : 0 }}>
+            <Sidebar inDrawer />
+          </View>
+        }
+      >
+        <View testID="sidebar-pane" class={`relative min-w-0 flex-1 ${wallpaper() ? "" : sidebarOpen() && !narrow() ? "py-[7px] pr-[7px]" : narrow() ? "" : "p-[7px]"}`}>
+          <View
+            ref={(ref: ViewRef | null) => {
+              if (!ref) {
+                registerWorkspaceMeasurer(undefined);
+                return;
+              }
+              const measure = async () => {
+                const m = await ref.measure().catch(() => null);
+                if (!m) return null;
+                return {
+                  left: m.pagePosition.x,
+                  top: m.pagePosition.y,
+                  width: m.bounds.size.width,
+                  height: m.bounds.size.height,
+                };
               };
-            };
-            registerWorkspaceMeasurer(measure);
-            void measure().then((rect) => {
-              if (rect && rect.width > 0 && rect.height > 0) setWorkspaceBounds(rect);
-            });
-          }}
-          onLayout={() => {
-            setTimeout(() => void refreshWorkspaceBounds(), 0);
-          }}
-          class={`relative min-w-0 flex-1 flex-row ${
-            wallpaper()
-              ? ""
-              : "overflow-hidden rounded-[14px] corner-squircle border-[0.5px] border-hairline bg-background shadow-sheet dark:shadow-sheet-dark"
-          }`}
-        >
-          {props.children}
+              registerWorkspaceMeasurer(measure);
+              void measure().then((rect) => {
+                if (rect && rect.width > 0 && rect.height > 0) setWorkspaceBounds(rect);
+              });
+            }}
+            onLayout={() => {
+              setTimeout(() => void refreshWorkspaceBounds(), 0);
+            }}
+            class={`relative min-w-0 flex-1 flex-row ${
+              wallpaper()
+                ? ""
+                : "overflow-hidden rounded-[14px] corner-squircle border-[0.5px] border-hairline bg-background shadow-sheet dark:shadow-sheet-dark"
+            }`}
+          >
+            {props.children}
+          </View>
         </View>
-      </View>
+      </SwipeDrawer>
 
       {/* Windows has no hidden-title-bar fallback drag: the sheet's top inset is
           otherwise a dead strip above the tab bar. Keep this above the tray but
@@ -739,7 +774,7 @@ function SidebarSplit(props: { children: JSX.Element }) {
         />
       </If>
 
-      <If when={(sidebarOpen() && !transitioning()) || dragging()}>
+      <If when={!narrow() && ((sidebarOpen() && !transitioning()) || dragging())}>
         <View
           role="adjustable"
           focusable={false}
@@ -871,23 +906,16 @@ export function Shell() {
       }, 100);
     });
     cleanup(() => clearTimeout(menuInstallTimer));
-    // The window controls ride on the strip's line (Linux's through the bar's
-    // height): over a wallpaper the sheet runs edge-to-edge and the line is the
-    // strip's own center; without one the sheet floats SHEET_INSET below the
-    // window's top and they follow it down.
-    // The write is untracked: the window's titleBar signal answers it, and a
-    // tracked read of it here would loop the effect.
-    effect(() => {
-      const sheetInset = wallpaper() ? 0 : SHEET_INSET;
-      untracked(() => {
-        win.set({
-          titleBar: {
-            style: "hidden",
-            height: nativeTitleBarHeight(platform.os, sheetInset),
-            controlsOffset: trafficLightsOffset(sheetInset),
-          },
-        });
-      });
+    // The window controls always ride on the constant `stripLine(SHEET_INSET)`
+    // (Linux's through the bar's height), both in the default floating-sheet
+    // skin and over a full-bleed wallpaper, so switching skins never shifts
+    // them vertically.
+    win.set({
+      titleBar: {
+        style: "hidden",
+        height: nativeTitleBarHeight(platform.os, SHEET_INSET),
+        controlsOffset: trafficLightsOffset(SHEET_INSET),
+      },
     });
     // The close button always routes through `handleWindowClose` — on macOS it
     // flushes documents and hides the window so Dock reopen brings the same
@@ -1052,6 +1080,9 @@ export function Shell() {
       <ZoomLayer />
       <ExtensionDialog />
       <UpdateCard />
+      <If when={mobileBetaEnabled()}>
+        <AccessRequestDialog />
+      </If>
       <Onboarding />
       <Toasts />
     </View>

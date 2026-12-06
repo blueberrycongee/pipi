@@ -6,7 +6,7 @@
 //    (which renders natively in pipi's `ExtensionDialog.tsx`).
 // 2. Mirrors whatever session tools the pipi daemon advertises over MCP — the
 //    session tools (`agents_list`, `workspaces_list`, `sessions_list`,
-//    `session_read`, `session_send`, `session_start`, `session_stop`, `message_edit`, `persona_create`, `persona_update`, `present_files`)
+//    `session_read`, `session_send`, `session_start`, `session_stop`, `devices_list`, `message_edit`, `persona_create`, `persona_update`, `present_files`)
 //    and the automation tools (`automations`, `event_emit`) — so a Pi session's tool
 //    surface always matches the daemon's, no matter which side changes first.
 //    The daemon resolves the caller from this session's injected bearer token.
@@ -15,7 +15,7 @@
 // so this extension needs no imports of its own and runs inside any `pi` install.
 const jsonSchema = (schema) => schema;
 
-const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls", "agents_list", "workspaces_list", "sessions_list", "session_read", "present_files", "message_edit"]);
+const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls", "agents_list", "workspaces_list", "sessions_list", "session_read", "devices_list", "present_files", "message_edit"]);
 const READ_ONLY_AUTOMATION_ACTIONS = new Set(["list", "events", "help"]);
 const FILE_CHANGE_TOOLS = new Set(["edit", "write"]);
 

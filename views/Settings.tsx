@@ -6,8 +6,8 @@ import type { AcpDistribution, AcpRegistryEntry, AcpRegistryResult, AgentHarness
 import manifest from "../nsh.json";
 import { editorPreferenceChoices, openLabel, type EditorChoice } from "../lib/editors";
 import { basename, compactPath, money, relativeTime, tildePath } from "../lib/format";
-import { activeLanguage, formatAgentMeta, getLangMeta, queueModeLabel, runtimeModeText, tr, tf, tp } from "../lib/i18n";
-import { TITLE_BAR_HEIGHT } from "../lib/layout";
+import { activeLanguage, formatAgentMeta, getLangMeta, queueModeLabel, runtimeModeText, SUPPORTED_LANGUAGES, tr, tf, tp } from "../lib/i18n";
+import { compactLayout, TITLE_BAR_HEIGHT } from "../lib/layout";
 import {
   AVAILABLE_WALLPAPER_EFFECTS,
   DYNAMIC_WALLPAPER_ENABLED,
@@ -91,6 +91,7 @@ import {
   unarchiveSession,
   updateAgentOverride,
   updateAutoArchiveDays,
+  pushDaemonConfig,
   updatePreferredRuntimeMode,
   usageReady,
   usageStats,
@@ -110,9 +111,11 @@ import {
   staleSessionCount,
 } from "../store/app";
 import { backend } from "../store/backend";
+import { mobileBetaEnabled, mobileBetaSource, reloadMobileBeta, setMobileBetaEnabled, unlockMobileBeta } from "../store/mobile-beta";
 import { chooseDocsFolder, notesDir, resetDocsFolder, revealDocsFolder } from "../store/docs";
 import { installedEditors, refreshEditors } from "../store/editors";
 import { appUpdate, checkForAppUpdate } from "../store/update";
+import { DevicesSettings } from "./Devices";
 import {
   agentSendScope,
   agentSessionTools,
@@ -169,14 +172,22 @@ import { readingType, codeType, uiHeight, uiIconSize, uiMinHeight, uiType } from
 import { EditorGlyph } from "./EditorOpen";
 import { CroppedWallpaperSurface, openWallpaperAdjust } from "./Wallpaper";
 
+/**
+ * The compact settings layout's own nav state: a phone shows the section list
+ * or the section — never both squeezed — and every page's header leads back
+ * to the list. Wide windows keep the two panes and ignore it.
+ */
+const settingsNavOpen = signal(true);
+
 /** A settings page. `back` names the page it was opened from: a page inside a section leads back to it. */
 function Page(props: { title: string; lead?: string; action?: JSX.Element; back?: { label: string; onPress: () => void }; children?: JSX.Element }) {
+  const backAction = () => props.back ?? (compactLayout() ? { label: tr("Settings", "设置"), onPress: () => settingsNavOpen.set(true) } : undefined);
   return (
     <Scroll class="mb-2.5 flex-1" contentClass="items-center px-8 pb-10 pt-6">
       <View class="w-full max-w-160 gap-6">
         <View class="flex-row items-start justify-between gap-4">
           <View class="min-w-0 flex-1 gap-1">
-            <If when={props.back}>
+            <If when={backAction()}>
               {(back) => (
                 <BaseButton testID="settings-back" onPress={() => back().onPress()} class={`-ml-1.5 mb-1 ${uiHeight(24)} flex-row items-center gap-1 self-start rounded-md corner-squircle px-1.5 ${PRESS} ${FOCUS_RING} hover:bg-accent`}>
                   <Icon name="arrowLeft" size={12} tone="muted-foreground" />
@@ -2617,7 +2628,83 @@ function updateStatus() {
   }
 }
 
+function MobileBetaPanel() {
+  const code = signal("");
+  const error = signal("");
+  const busy = signal(false);
+  const unlock = async () => {
+    if (busy()) return;
+    busy.set(true);
+    const ok = await unlockMobileBeta(code());
+    busy.set(false);
+    if (!ok) {
+      error.set(tr("That beta passcode is not correct.", "内测口令不正确。"));
+      return;
+    }
+    error.set("");
+    code.set("");
+    pushDaemonConfig();
+    toast("success", tr("Mobile Beta unlocked", "Mobile Beta 内测已解锁"));
+  };
+  return (
+    <SettingGroup title={tr("Mobile Beta", "Mobile Beta 内测")}>
+      <View class="gap-3 py-3" testID="mobile-beta-panel">
+        <Text class={`${uiType("sm")} leading-relaxed text-muted-foreground`}>
+          {mobileBetaEnabled()
+            ? tr("Mobile Beta is unlocked on this desktop. Devices, pairing and mesh controls are visible.", "此桌面已解锁 Mobile Beta，设备、配对与多端控制可见。")
+            : tr("Enter the beta passcode to reveal Devices, pairing and mesh controls on this desktop.", "输入内测口令后，此桌面才会显示设备、配对与多端控制。")}
+        </Text>
+        <If
+          when={mobileBetaEnabled()}
+          else={
+            <View class="gap-2.5">
+              <TextField
+                value={code()}
+                onChange={(value) => {
+                  code.set(value);
+                  error.set("");
+                }}
+                onSubmit={() => void unlock()}
+                label={tr("Mobile Beta passcode", "Mobile Beta 内测口令")}
+                placeholder={tr("Beta passcode", "内测口令")}
+                masked
+              />
+              <View class="flex-row items-center justify-end gap-2">
+                <If when={error()}>
+                  {(message) => <Text testID="mobile-beta-error" class={`mr-auto ${uiType("xs")} text-destructive`}>{message()}</Text>}
+                </If>
+                <Button testID="mobile-beta-unlock" label={busy() ? tr("Unlocking…", "解锁中…") : tr("Unlock", "解锁")} variant="primary" size="sm" disabled={!code().trim() || busy()} onPress={() => void unlock()} />
+              </View>
+            </View>
+          }
+        >
+          <SettingRow
+            title={tr("Mobile Beta", "Mobile Beta 内测")}
+            description={mobileBetaSource() === "env" ? tr("Controlled by the PIPI_MOBILE_BETA environment variable.", "由 PIPI_MOBILE_BETA 环境变量控制。") : tr("Turning this off immediately stops remote access and hides every mesh control.", "关闭后会立即停止远程访问，并隐藏所有多端控制。")}
+          >
+            <Switch
+              checked={mobileBetaEnabled()}
+              disabled={mobileBetaSource() === "env"}
+              label={tr("Mobile Beta", "Mobile Beta 内测")}
+              onChange={(on) => {
+                if (!on) void setMobileBetaEnabled(false).then(() => pushDaemonConfig());
+              }}
+            />
+          </SettingRow>
+        </If>
+      </View>
+    </SettingGroup>
+  );
+}
+
 function About() {
+  const versionTaps = signal(0);
+  const betaPanelOpen = signal(false);
+  const tapVersion = () => {
+    const next = versionTaps() + 1;
+    versionTaps.set(next >= 5 ? 0 : next);
+    if (next >= 5) betaPanelOpen.set(true);
+  };
   const processStatus = () => {
     const name = sidecarPhase().name;
     if (name === "ready") return tr("Running", "运行中");
@@ -2630,7 +2717,7 @@ function About() {
         <Pip size={88} listening />
         <View class="mt-4 flex-row items-center gap-2">
           <Text class={`${uiType("2xl")} font-semibold tracking-tight text-foreground`}>pipi</Text>
-          <View selectable class="rounded-full border-[0.5px] border-hairline bg-card px-2 py-0.5">
+          <View testID="about-version" onPress={tapVersion} class="rounded-full border-[0.5px] border-hairline bg-card px-2 py-0.5">
             <Text class={`font-mono ${uiType("2xs")} text-muted-foreground`}>{`v${manifest.version}`}</Text>
           </View>
         </View>
@@ -2665,6 +2752,9 @@ function About() {
           <PathValue path={backend().dataDir()} />
         </SettingRow>
       </SettingGroup>
+      <If when={betaPanelOpen()}>
+        <MobileBetaPanel />
+      </If>
     </Page>
   );
 }
@@ -2694,19 +2784,27 @@ function SettingsIdentity() {
 
 /** The section nav inside the settings panel: the same sections whichever agent is active. */
 function SettingsNav(props: { section: SettingsSection }) {
+  const sections = () => {
+    const all = [...SECTIONS];
+    if (mobileBetaEnabled()) all.splice(3, 0, { id: "devices", label: () => tr("Devices", "设备"), icon: "phone" });
+    return all;
+  };
   return (
-    <View class={`${uiSize() >= 15 ? "w-52" : "w-48"} shrink-0 border-r border-border`}>
+    <View class={compactLayout() ? "flex-1" : `${uiSize() >= 15 ? "w-52" : "w-48"} shrink-0 border-r border-border`}>
       <View class="min-h-0 flex-1 gap-0.5 p-2">
         <SettingsIdentity />
         <Tabs class="gap-0.5" indicatorClass="inset-x-0 rounded-lg corner-squircle bg-accent">
-          <Each of={SECTIONS}>
+          <Each of={sections()}>
             {(item) => {
               const active = () => props.section === item().id;
               return (
                 <Tab
                   testID={`settings-nav-${item().id}`}
                   selected={active()}
-                  onPress={() => showSettings(item().id)}
+                  onPress={() => {
+                    showSettings(item().id);
+                    if (compactLayout()) settingsNavOpen.set(false);
+                  }}
                   class={`${uiHeight(32)} flex-row items-center gap-2 rounded-lg corner-squircle px-2.5 transition-colors duration-150 ${FOCUS_RING} ${active() ? "" : "hover:bg-accent/60"}`}
                 >
                   <Icon name={item().icon} size={uiIconSize(16)} tone={active() ? "foreground" : "muted-foreground"} />
@@ -2759,7 +2857,7 @@ export function Settings() {
   };
   const inlineAgent = () => (pagedAgent() ? undefined : focusedAgent());
   const heldAgent = keepLast(pagedAgent);
-  const activePane = (): SettingsPaneId => (pagedAgent() ? "providers" : section());
+  const activePane = (): SettingsPaneId => (pagedAgent() ? "providers" : section() === "devices" && !mobileBetaEnabled() ? "general" : section());
 
   const panes: readonly { id: SettingsPaneId; render: () => JSX.Element }[] = [
     { id: "general", render: () => <General /> },
@@ -2769,11 +2867,30 @@ export function Settings() {
       render: () => <If when={heldAgent()}>{(agent) => <AgentProvidersPage agent={agent()} />}</If>,
     },
     { id: "sessions", render: () => <SessionsPage /> },
+    {
+      id: "devices",
+      render: () => (
+        <If when={mobileBetaEnabled()}>
+          <Page title={tr("Devices", "设备")} lead={tr("Drive this computer's agents from your phone.", "用手机操控这台电脑上的智能体。")}>
+            <DevicesSettings />
+          </Page>
+        </If>
+      ),
+    },
     { id: "archive", render: () => <ArchivePage /> },
     { id: "usage", render: () => <Usage /> },
     { id: "shortcuts", render: () => <ShortcutsPage /> },
     { id: "about", render: () => <About /> },
   ];
+
+  // Opening the panel refreshes any CLI-written Mobile Beta flag (and on a phone starts at the section list).
+  effect(() => {
+    if (!open()) return;
+    if (compactLayout()) untracked(() => settingsNavOpen.set(true));
+    void reloadMobileBeta().then((changed) => {
+      if (changed) pushDaemonConfig();
+    });
+  });
 
   return (
     <FloatingLayer
@@ -2782,10 +2899,17 @@ export function Settings() {
       closeLabel={tr("Close settings", "关闭设置")}
       testID="settings-modal"
       frameStyle={platform.os === "linux" ? linuxSettingsFrameStyle() : undefined}
-      panelClass="h-full max-h-160 w-full max-w-228 min-h-0 flex-row"
+      panelClass={compactLayout() ? "h-full w-full min-h-0 flex-row" : "h-full max-h-160 w-full max-w-228 min-h-0 flex-row"}
     >
-      <SettingsNav section={section()} />
-      <ViewDeck active={activePane()} panes={panes} />
+      <If when={!compactLayout() || settingsNavOpen()}>
+        <SettingsNav section={section()} />
+      </If>
+      <View
+        class="min-h-0 min-w-0 flex-1"
+        style={compactLayout() && settingsNavOpen() ? { display: "none" } : undefined}
+      >
+        <ViewDeck active={activePane()} panes={panes} />
+      </View>
     </FloatingLayer>
   );
 }

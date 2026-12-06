@@ -15,6 +15,8 @@ import type {
 import { BurstCoalescer, joinBurstTexts } from "../lib/burst-coalesce";
 import { basename, tildePath } from "../lib/format";
 import { activeLanguage, tr, tf, tp } from "../lib/i18n";
+import { isMobile } from "../lib/layout";
+import { humanizeMobileError, humanizeMobileToastText } from "../lib/mobile-error";
 import { composeDocMessage, composeReplyMessage, titleWords, type ReplyPart } from "../lib/doc-wire";
 import { classifyMediaKind, composeFileMessage, isMarkdownPath, mimeTypeForPath, type FileAttachment } from "../lib/media";
 import { formAnswerText } from "../lib/form-answers";
@@ -79,6 +81,7 @@ import { appForeground, enableLiveRowEntrance, markRowsSeen } from "../ui/motion
 import { currentSmsBubbleInnerWidth, launchSmsThrow } from "../ui/pip-throw";
 import { clearCollapsedPersonaBirth, markPersonaBirthRowsSeen, reservePersonaBirth } from "../ui/persona-birth";
 import { backend, NoPickerError } from "./backend";
+import { mobileBetaEnabled, mobileBetaLoaded } from "./mobile-beta";
 import { clearPipReply, loadPipInteractions, pipReplyTarget, replyWirePart } from "./pip-interactions";
 import {
   estimateRowsFootprint,
@@ -324,9 +327,21 @@ function clearLeavingGrace() {
 const arrived = signal(0);
 /** Ticks whenever history/snapshot reconciliation or attach live-replay syncs rows without live arrivals. */
 const reconcileTick = signal(0);
+/** One display frame in which rows committed by hydration must anchor without an animated chase. */
+const reconcileSilent = signal(false);
+let reconcileSilentFrame: number | undefined;
+function armReconcileSilent() {
+  reconcileSilent.set(true);
+  if (reconcileSilentFrame !== undefined) cancelAnimationFrame(reconcileSilentFrame);
+  reconcileSilentFrame = requestAnimationFrame(() => {
+    reconcileSilentFrame = undefined;
+    reconcileSilent.set(false);
+  });
+}
 let hydratingDepth = 0;
 function withHydration<T>(fn: () => T): T {
   hydratingDepth++;
+  armReconcileSilent();
   try {
     return fn();
   } finally {
@@ -725,6 +740,27 @@ export const sessionArrivedTick = () => arrived();
 export const transcriptReconcileTick = () => reconcileTick();
 /** True while `landHistory`, `landSnapshot`, or `replayPendingAttachEvents` is synchronously syncing rows. */
 export const isHydratingTranscript = () => hydratingDepth > 0;
+/** True for the commit frame in which hydrated rows must anchor without an animated chase. */
+export const transcriptReconcileSilent = () => reconcileSilent();
+
+/**
+ * Applies one remote replay backlog atomically. Everything the batch contains
+ * lands inside one signals batch; every row it produced is then marked as if
+ * it had always been on screen, so pacers, veils, entrances, and scroll
+ * reconciliation treat the catch-up as hydration rather than hundreds of live
+ * arrivals. The first paint after it is already the settled end state.
+ */
+export function runSilentCatchup(fn: () => void): void {
+  withHydration(() => {
+    batch(() => {
+      fn();
+      markTranscriptSeen(true);
+      flush();
+      reconcileTick.update((n) => n + 1);
+    });
+  });
+}
+
 /** The change under way is heading for a fresh session, whose empty chat is already on screen. */
 export const isDraftAhead = () => heading()?.welcome === true;
 
@@ -2332,7 +2368,8 @@ effect(() => {
     if (foreground) {
       if (!flushSuspended) return;
       flushSuspended = false;
-      flush();
+      if (transcript.version !== shownVersion) runSilentCatchup(() => {});
+      else flush();
       return;
     }
     flushSuspended = true;
@@ -2642,7 +2679,9 @@ function confirmWarmHistory(watermark?: HistoryWatermark) {
   });
 }
 
-function landHistory(messages: AgentMessage[], tailWindow = false, watermark?: HistoryWatermark) {
+function landHistory(messages: AgentMessage[], tailWindowOrBaseline: boolean | Transcript = false, watermark?: HistoryWatermark, explicitBaseline?: Transcript) {
+  const tailWindow = tailWindowOrBaseline === true;
+  const baseline = tailWindowOrBaseline instanceof Transcript ? tailWindowOrBaseline : explicitBaseline;
   withHydration(() => {
     snapshotEpoch++;
     clearLeavingGrace();
@@ -2699,13 +2738,12 @@ function landHistory(messages: AgentMessage[], tailWindow = false, watermark?: H
     if (watermark) transcriptWatermarks.set(fresh, watermark);
     restoreBurstMemories(fresh, file, did);
     // The conversation as it last stood on screen, when it is still held: shown ahead, or set aside under its file / daemon id.
-    let before = shown
-      ? transcript
-      : (file ? visited.get(file) : undefined) ?? (did ? visitedByDaemon.get(did) : undefined);
+    const stashed = shown ? transcript : (file ? visited.get(file) : undefined) ?? (did ? visitedByDaemon.get(did) : undefined);
+    let before = baseline ?? stashed;
     if (before && personaOf.get(before) !== undefined && personaOf.get(before) !== targetPersona) {
       before = undefined;
     }
-    if (before && !shown) {
+    if (!baseline && before && !shown) {
       if (file) visited.delete(file);
       if (did) visitedByDaemon.delete(did);
     }
@@ -2847,6 +2885,28 @@ function landSnapshot(file: string | undefined, daemonId: string | undefined, sn
       arrived.update((n) => n + 1);
     });
   });
+}
+
+/**
+ * Re-reads the open session's settled file as a silent reconciliation after an
+ * oversized remote backlog. `landHistory` keeps any newer in-progress rows the
+ * replay already supplied when the file is still catching up, so this can only
+ * settle the view onto the newest durable state — never re-run its stream.
+ */
+export async function reconcileOpenSessionSnapshot(): Promise<boolean> {
+  const file = state()?.sessionFile ?? currentDaemonSession()?.file;
+  const daemonId = openDaemonId();
+  if (!file || heading()) return false;
+  const epoch = snapshotEpoch;
+  const snap = await backend().readSessionSnapshot(file, { keepBackgroundTools: true }).catch(() => undefined);
+  if (!snap?.messages.length) return false;
+  if (snapshotEpoch !== epoch || heading() || openDaemonId() !== daemonId) return false;
+  if ((state()?.sessionFile ?? currentDaemonSession()?.file) !== file) return false;
+  // `landHistory` only preserves newer in-progress rows when it can compare against the
+  // warm transcript. The rows on screen are not in `visited` merely by being open, so
+  // pass them as the baseline for this one reconciliation without changing sessions.
+  landHistory(snap.messages, transcript);
+  return true;
 }
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -3192,7 +3252,6 @@ export function upsertDaemonSessions(incoming: readonly DaemonSession[], options
     daemonExitedSinceHydration = false;
     retireDaemonSessionsMissing(new Set(incoming.map((session) => session.id)));
   }
-
   if (!accepted.length) return;
   const openClientId = client !== undefined ? clientDaemonId.get(client) : undefined;
   const chatDir = chatFolder();
@@ -3250,12 +3309,17 @@ export function upsertDaemonSessions(incoming: readonly DaemonSession[], options
     const wasLive = prev.status === "working" || prev.status === "blocked";
     if (quietSessions.delete(session.id)) continue;
     const title = daemonSessionTitle(session);
-    if (session.status === "idle" && wasLive && session.unread) {
-      toast("success", tf("{title} finished in the background.", "{title} 已在后台完成。", {"title": title}));
-    } else if (session.status === "failed" && wasLive) {
-      toast("warning", tf("{title} stopped in the background.", "{title} 已在后台停止。", {"title": title}));
-    } else if (session.status === "blocked" && prev.status !== "blocked") {
-      toast("info", tf("{title} is waiting for you.", "{title} 正在等待你的确认。", {"title": title}));
+    // A phone already has exactly one attention surface for these events (its
+    // approval/failure pill, with unread marks for ordinary replies). The desktop
+    // keeps its long-standing toast; on mobile the same event must not interrupt twice.
+    if (!isMobile()) {
+      if (session.status === "idle" && wasLive && session.unread) {
+        toast("success", tf("{title} finished in the background.", "{title} 已在后台完成。", {"title": title}));
+      } else if (session.status === "failed" && wasLive) {
+        toast("warning", tf("{title} stopped in the background.", "{title} 已在后台停止。", {"title": title}));
+      } else if (session.status === "blocked" && prev.status !== "blocked") {
+        toast("info", tf("{title} is waiting for you.", "{title} 正在等待你的确认。", {"title": title}));
+      }
     }
   }
 }
@@ -3506,7 +3570,12 @@ async function ensureDaemon(): Promise<DaemonClient | undefined> {
         void refreshWorkspaceHealth();
         return started;
       } catch (error) {
-        toast("warning", `${tr("The session daemon could not start", "会话守护进程启动失败")}: ${message(error)}`);
+        toast(
+          "warning",
+          isMobile()
+            ? humanizeMobileError(error, tr("The session daemon could not start", "会话守护进程启动失败"))
+            : `${tr("The session daemon could not start", "会话守护进程启动失败")}: ${message(error)}`,
+        );
         return undefined;
       } finally {
         daemonStarting = undefined;
@@ -3592,10 +3661,12 @@ export async function ensurePersonalAgent(
       if (!upgraded.accepted) {
         toast(
           "warning",
-          tr(
-            "pipi is finishing an update. Retry when running sessions finish, or restart pipi.",
-            "pipi 正在完成更新，请等运行中的会话结束后重试，或重启 pipi。",
-          ),
+          isMobile()
+            ? tr("The computer is finishing an update. Try again later.", "电脑正在完成更新，请稍后重试。")
+            : tr(
+                "pipi is finishing an update. Retry when running sessions finish, or restart pipi.",
+                "pipi 正在完成更新，请等运行中的会话结束后重试，或重启 pipi。",
+              ),
         );
         return undefined;
       }
@@ -3631,7 +3702,12 @@ export async function ensurePersonalAgent(
         return heldRemotely.id;
       }
       const label = options?.name?.trim() || (personaId === "default" ? "Pip" : tr("the Super Agent", "Super Agent"));
-      toast("warning", `${tf("{label} could not start", "{label} 启动失败", {"label": label})}: ${message(error)}`);
+      toast(
+        "warning",
+        isMobile()
+          ? humanizeMobileError(error, tf("{label} could not start", "{label} 启动失败", {"label": label}))
+          : `${tf("{label} could not start", "{label} 启动失败", {"label": label})}: ${message(error)}`,
+      );
       return undefined;
     }
   })();
@@ -3718,7 +3794,12 @@ export async function setPersonalAgentCoat(sessionId: string, coat: CoatId): Pro
   if (daemon.needsUpgrade()) {
     const upgraded = await restartDaemonForUpgrade(daemon);
     if (!upgraded.accepted) {
-      toast("warning", tr("pipi is finishing an update. Retry when running sessions finish, or restart pipi.", "pipi 正在完成更新，请等运行中的会话结束后重试，或重启 pipi。"));
+      toast(
+        "warning",
+        isMobile()
+          ? tr("The computer is finishing an update. Try again later.", "电脑正在完成更新，请稍后重试。")
+          : tr("pipi is finishing an update. Retry when running sessions finish, or restart pipi.", "pipi 正在完成更新，请等运行中的会话结束后重试，或重启 pipi。"),
+      );
       return false;
     }
     daemon = upgraded.daemon;
@@ -3777,6 +3858,14 @@ export async function deletePersonalAgent(sessionId: string): Promise<boolean> {
 function pushWorkspaces() {
   daemonClient?.setWorkspaces(recentWorkspaces());
 }
+/** Re-attaches the session daemon link after a remote session reset (`resumed: false`) even when no active session tab is open. */
+export function reconnectDaemon(): void {
+  if (daemonClient || daemonStarting) return;
+  void ensureDaemon();
+}
+
+/** Set once `refreshAgents` has returned real probed statuses: before that `availableAgents()` holds unprobed placeholders (`available: false`) that must never overwrite the daemon's known roster. */
+let agentsProbed = false;
 
 /**
  * Asks the daemon what is missing or stale right now. A read-only probe, run
@@ -3844,11 +3933,10 @@ export async function cleanStaleWorkspacesAndSessions(): Promise<void> {
     toast("info", tr("Nothing to clean up.", "没有需要清理的内容。"));
   }
 }
-
 /** Pushes the agent roster and the session-tree rules the daemon enforces. */
 export function pushDaemonConfig() {
   daemonClient?.configure({
-    agents: availableAgents(),
+    ...(agentsProbed ? { agents: availableAgents() } : {}),
     overrides: storedAgentOverrides(),
     customAgents: storedCustomAgents(),
     allowAgentTools: agentSessionTools(),
@@ -3856,6 +3944,7 @@ export function pushDaemonConfig() {
     maxDepth: sessionTreeDepth(),
     maxRunning: sessionTreeMax(),
     worktreeDefault: worktreeIsolationDefault(),
+    ...(mobileBetaLoaded() ? { mobileBeta: mobileBetaEnabled() } : {}),
     linger: runInBackground(),
     sessionChoices: storedSessionChoices(),
     autoRetry: autoRetryChoice(),
@@ -3934,6 +4023,7 @@ function teardownStore() {
   unlistenDaemonPrefs = undefined;
   unlistenWorkspaces?.();
   unlistenWorkspaces = undefined;
+  agentsProbed = false;
   if (flushFrame !== undefined) cancelAnimationFrame(flushFrame);
   flushFrame = undefined;
   clearLeavingGrace();
@@ -3975,6 +4065,37 @@ function teardownStore() {
   levelsByAgent.clear();
   stopAppUpdateChecks();
   resetEditors();
+}
+
+/**
+ * Ends every process this store runs, quietly: for a device leaving the
+ * computer it drives (`remote/store.ts`), whose agents end with the connection
+ * and are not failures to report.
+ */
+export function shutdownStore() {
+  teardownStore();
+  batch(() => {
+    running.set(false);
+    activity.set({ kind: "idle" });
+    dialogs.set([]);
+    toasts.set([]);
+    view.set({ name: "chat" });
+    // The agent went with the store: nothing is ready, and no session is open, until
+    // the next boot says so — a press in between would land on a client that is gone.
+    phase.set({ name: "starting" });
+    state.set(undefined);
+    // What was listed belongs to the computer being left: the next one may hold the
+    // same folder path, and would otherwise wear these sessions as its own.
+    setDaemonSessionList([]);
+    setDaemonTopologyList([]);
+    for (const id of daemonLiveCells.keys()) deleteDaemonCells(id);
+    activeDaemonCount.set(0);
+    daemonExitedSinceHydration = false;
+    sessions.set([]);
+    sessionsByWorkspace.set({});
+    sessionsLoaded.set(false);
+    unreadSessions.set([]);
+  });
 }
 
 // ── Boot & Harness Lifecycle ────────────────────────────────────────────────
@@ -4020,11 +4141,12 @@ export async function refreshAgents() {
       customAgents: storedCustomAgents(),
     });
     if (found.length) {
+      agentsProbed = true;
       agents.set(found);
       pushDaemonConfig();
     }
   } catch (error) {
-    if (phase().name !== "failed") {
+    if (phase().name !== "failed" && !isMobile()) {
       toast("warning", `${tr("Could not scan coding agents", "无法扫描已安装的编码智能体")}: ${message(error)}`);
     }
   }
@@ -4304,7 +4426,7 @@ async function launch(
     const title = error instanceof SidecarError ? error.message : tf("{agentTitle} could not start", "{agentTitle} 无法启动", {"agentTitle": agentTitle});
     const detail = error instanceof SidecarError ? error.hint : message(error);
     phase.set({ name: "failed", title, detail });
-    toast("error", detail ? `${title} — ${detail}` : title);
+    toast("error", isMobile() ? humanizeMobileError(error, title) : detail ? `${title} — ${detail}` : title);
   }
 }
 
@@ -4407,7 +4529,7 @@ async function connect(cwd: string, agentId: string, mine: number, reopen?: stri
  * process. Only a run that was cut short is said — it cannot be resumed — and
  * the conversation is then what the session has on file.
  */
-function revive(agentLabel: string, cutShort: boolean, lost: Extract<Phase, { name: "failed" }>) {
+function revive(agentLabel: string, cutShort: boolean, lost: Extract<Phase, { name: "failed" }>, linkLost = false) {
   const mine = ++generation;
   const cwd = workspace();
   const agentId = currentAgentId();
@@ -4458,10 +4580,10 @@ function revive(agentLabel: string, cutShort: boolean, lost: Extract<Phase, { na
         if (activity().kind === "idle") activity.set(daemonActivityOf(currentDaemonSession()));
       }
       // At rest the conversation on screen is the session's own and stays as it is. A run cut short left rows
-      // no file has, and a session that could not be opened again is not the one shown: then the file speaks.
+      // no file has, a lost remote link may have missed turns while away, and a session that could not be opened again is not the one shown: then the file speaks.
       withHydration(() => {
         batch(() => {
-          if (!ahead && (cutShort || (file !== undefined && next.sessionFile !== file))) {
+          if (!ahead && (cutShort || linkLost || (file !== undefined && next.sessionFile !== file))) {
             const held = currentDaemonSession();
             const targetPersona = held ? Boolean(held.persona) : isPersonaSession();
             const fresh = new Transcript(() => activeLanguage(), { persona: () => (held ? Boolean(held.persona) : targetPersona) });
@@ -4490,7 +4612,9 @@ function revive(agentLabel: string, cutShort: boolean, lost: Extract<Phase, { na
       if (cutShort) {
         toast(
           "warning",
-          tf("{agentLabel} stopped mid-run and was restarted. The run was cut short.", "{agentLabel} 在运行中途退出，已自动重启。本次运行被中断。", {"agentLabel": agentLabel}),
+          isMobile()
+            ? tf("{agentLabel} stopped and was restarted.", "{agentLabel} 已中断，并自动重启。", {"agentLabel": agentLabel})
+            : tf("{agentLabel} stopped mid-run and was restarted. The run was cut short.", "{agentLabel} 在运行中途退出，已自动重启。本次运行被中断。", {"agentLabel": agentLabel}),
         );
       }
       await Promise.all([refreshModels(), refreshCommands(), refreshLevels(), refreshStats()]);
@@ -4508,7 +4632,7 @@ function revive(agentLabel: string, cutShort: boolean, lost: Extract<Phase, { na
       const title = error instanceof SidecarError ? error.message : lost.title;
       const detail = error instanceof SidecarError ? error.hint : message(error);
       phase.set({ name: "failed", title, detail });
-      toast("error", detail ? `${title} — ${detail}` : title);
+      toast("error", isMobile() ? humanizeMobileError(error, title) : detail ? `${title} — ${detail}` : title);
     } finally {
       open();
     }
@@ -4673,7 +4797,12 @@ export async function changeRuntimeMode(mode: RuntimeMode) {
     } catch (error) {
       // The pick was optimistic: a session that refused it is put back as it was.
       currentRuntimeMode.set(previous);
-      toast("error", `${tr("Could not change the permission mode", "无法更改权限模式")}: ${message(error)}`);
+      toast(
+        "error",
+        isMobile()
+          ? humanizeMobileError(error, tr("Could not change the permission mode", "无法更改权限模式"))
+          : `${tr("Could not change the permission mode", "无法更改权限模式")}: ${message(error)}`,
+      );
     }
   }
 }
@@ -4741,6 +4870,7 @@ export async function newSessionInWorkspace(cwd: string) {
 export async function closeWorkspace(cwd: string) {
   const remaining = recentWorkspaces().filter((p) => p !== cwd);
   forgetWorkspace(cwd);
+  backend().notifyWorkspace?.(cwd, false);
   if (cwd === workspace()) {
     pendingHandoff.set(undefined);
     const next = remaining[0] ?? backend().home();
@@ -4764,10 +4894,20 @@ export async function closeWorkspace(cwd: string) {
 /** Creates a fresh Git worktree branch and switches the workspace into it. */
 export async function createAndOpenWorktree(label = "session") {
   const createFn = backend().createWorktree;
-  if (!createFn) return void toast("warning", tr("Worktrees are not available here.", "当前环境不支持 Git 工作树。"));
+  if (!createFn) {
+    return void toast(
+      "warning",
+      isMobile() ? tr("Independent workspaces are not available here.", "当前环境不支持独立工作区。") : tr("Worktrees are not available here.", "当前环境不支持 Git 工作树。"),
+    );
+  }
   const wt = await attempt(tr("Could not create worktree", "无法创建 Git 工作树"), () => createFn(workspace(), label));
   if (!wt) return;
-  toast("success", tf("Switched to isolated worktree {branch}", "已切换至独立工作树分支 {branch}", {"branch": wt.branch}));
+  toast(
+    "success",
+    isMobile()
+      ? tr("Switched to an independent workspace.", "已切换到独立工作区。")
+      : tf("Switched to isolated worktree {branch}", "已切换至独立工作树分支 {branch}", {"branch": wt.branch}),
+  );
   await openWorkspace(wt.path);
 }
 
@@ -4796,7 +4936,9 @@ export async function chooseWorkspace() {
   const path = await pickOrToast(backend().pickFolder(tr("Choose a folder to work in", "选择工作文件夹")));
   if (path) {
     setWorkspaceCollapsed(path, false);
+    const isNew = !recentWorkspaces().includes(path);
     await openWorkspace(path, undefined, undefined, true);
+    if (isNew) backend().notifyWorkspace?.(path, true);
   }
 }
 
@@ -4821,7 +4963,10 @@ export async function launchCompareSessions(options: {
   if (!promptText || options.agentIds.length === 0) return;
   const daemon = await ensureDaemon();
   if (!daemon) {
-    toast("error", tr("The session daemon is unavailable.", "会话守护进程不可用。"));
+    toast(
+      "error",
+      isMobile() ? tr("The computer's background service is unavailable. Try again later.", "电脑上的后台服务暂不可用，请稍后重试。") : tr("The session daemon is unavailable.", "会话守护进程不可用。"),
+    );
     return;
   }
   const isolation: WorkspaceIsolation =
@@ -4986,7 +5131,7 @@ export async function refreshUsageStats() {
   try {
     usage.set((await backend().usageStats?.()) ?? EMPTY_USAGE);
   } catch (error) {
-    toast("warning", `${tr("Could not read usage statistics", "无法读取用量统计")}: ${message(error)}`);
+    if (!isMobile()) toast("warning", `${tr("Could not read usage statistics", "无法读取用量统计")}: ${message(error)}`);
   } finally {
     usageLoaded.set(true);
   }
@@ -5071,7 +5216,7 @@ async function readSessions(cwd: string) {
     }
     if (reconciled !== prev || !prev) applyAutoArchive();
   } catch (error) {
-    if (phase().name !== "failed") {
+    if (phase().name !== "failed" && !isMobile()) {
       toast("warning", `${tr("Could not list saved sessions", "无法读取历史会话列表")}: ${message(error)}`);
     }
   } finally {
@@ -5206,7 +5351,7 @@ export async function refreshAllWorkspaceSessions(extraCwds: string[] = []) {
     await Promise.all(cwds.map((cwd) => refreshSessions(cwd)));
     markBoot("sessions:refreshAllEnd");
   } catch (error) {
-    if (phase().name !== "failed") {
+    if (phase().name !== "failed" && !isMobile()) {
       toast("warning", `${tr("Could not list workspace sessions", "无法读取各项目的会话列表")}: ${message(error)}`);
     }
   }
@@ -5216,7 +5361,7 @@ export async function refreshCredentials() {
   try {
     credentials.set(await backend().storedCredentials());
   } catch (error) {
-    toast("warning", `${tr("Could not read saved credentials", "无法读取已保存的凭据")}: ${message(error)}`);
+    if (!isMobile()) toast("warning", `${tr("Could not read saved credentials", "无法读取已保存的凭据")}: ${message(error)}`);
   }
 }
 
@@ -5320,6 +5465,13 @@ async function applyThinkingChoice(known: SessionState | undefined, commit = tru
 // ── Events from Active Agent ────────────────────────────────────────────────
 
 function onEvent(event: SessionEvent, source?: PiClient) {
+  // The session daemon replays a dialog's answer to the other attached screens: the copy this
+  // screen still shows closes too, and a late answer of its own goes nowhere.
+  const record = event as { type?: string; id?: string };
+  if (record.type === "extension_ui_response" && typeof record.id === "string") {
+    dialogs.update((list) => list.filter((dialog) => dialog.id !== record.id));
+    return;
+  }
   if (event.type === "commands_changed") {
     // The bridge learned the agent's own commands (ACP `available_commands_update`, Claude's `initialize`).
     void refreshCommands();
@@ -5614,6 +5766,12 @@ function routeExit(source: PiClient | undefined, exit: Exit, stderr: string, age
     title,
     detail: stderr || exit.error || tf("The process exited with {how}.", "进程已退出（{how}）。", {"how": how}),
   };
+  if (exit.linkLost && phase().name === "ready") {
+    // The remote transport reset (`resumed: false`) — the desktop daemon never stopped the agent,
+    // so quietly re-attach and resync without firing a false "stopped mid-run" toast.
+    void revive(agentLabel, false, lost, true);
+    return;
+  }
   const now = Date.now();
   lostAt = [...lostAt.filter((at) => now - at < REVIVE_WINDOW_MS), now];
   // A session that was open keeps its screen and gets its agent back. One still starting has nothing
@@ -5628,7 +5786,7 @@ function routeExit(source: PiClient | undefined, exit: Exit, stderr: string, age
     activity.set({ kind: "idle" });
     phase.set(lost);
   });
-  toast("error", stderr && starting ? `${title} — ${stderr.split("\n").pop()}` : title);
+  toast("error", isMobile() ? humanizeMobileError(stderr || exit.error || title, title) : stderr && starting ? `${title} — ${stderr.split("\n").pop()}` : title);
 }
 
 /** Answers the dialog an extension is waiting on. */
@@ -5714,8 +5872,11 @@ export function toast(
   options?: { icon?: IconName; action?: ToastAction; durationMs?: number },
 ) {
   const oneLine = text.replace(/\s+/g, " ").trim();
-  const shown = oneLine.length > TOAST_MAX_CHARS ? `${oneLine.slice(0, TOAST_MAX_CHARS - 1)}…` : oneLine;
-  const ttl = options?.durationMs ?? toastLifetime(tone, shown, !!options?.action);
+  const safeLine = isMobile() ? humanizeMobileToastText(oneLine) : oneLine;
+  const shown = safeLine.length > TOAST_MAX_CHARS ? `${safeLine.slice(0, TOAST_MAX_CHARS - 1)}…` : safeLine;
+  let ttl = options?.durationMs ?? toastLifetime(tone, shown, !!options?.action);
+  // Phone success notes are lightweight confirmations, not alert cards.
+  if (isMobile() && tone === "success") ttl = Math.min(ttl, 1800);
   const same = toasts().find((item) => item.tone === tone && item.text === shown);
   if (same) {
     if (options?.icon || options?.action) {
@@ -5748,7 +5909,7 @@ async function attempt<T>(what: string, action: () => Promise<T>): Promise<T | u
   try {
     return await action();
   } catch (error) {
-    toast("error", `${what}: ${message(error)}`);
+    toast("error", isMobile() ? humanizeMobileError(error, what) : `${what}: ${message(error)}`);
     return undefined;
   }
 }
@@ -5786,10 +5947,14 @@ const IMAGE_WIRE_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image
 const MAX_WIRE_IMAGE_BYTES = 20 * 1024 * 1024;
 
 /** Hook set by `store/tabs` so opening a `.md` link/card opens it inside pipi's document editor when available. */
-export const docOpener: { open?: (path: string) => Promise<boolean> | boolean } = {};
+export const docOpener: { open?: (path: string) => Promise<boolean> | boolean; openMobileDoc?: (path: string) => Promise<boolean> | boolean } = {};
 
 export async function openLocalFile(filePath: string) {
   if (!filePath) return;
+  if (docOpener.openMobileDoc) {
+    const handled = await Promise.resolve(docOpener.openMobileDoc(filePath)).catch(() => false);
+    if (handled) return;
+  }
   if (isMarkdownPath(filePath) && docOpener.open) {
     const handled = await Promise.resolve(docOpener.open(filePath)).catch(() => false);
     if (handled) return;
@@ -5844,7 +6009,10 @@ export async function pickComposerFile() {
     if (error instanceof NoPickerError) {
       toast("warning", tr("No file picker found — install zenity or kdialog to choose files.", "找不到文件选择器——请安装 zenity 或 kdialog。"));
     } else {
-      toast("error", `${tr("Could not attach file", "无法添加文件")}: ${message(error)}`);
+      toast(
+        "error",
+        isMobile() ? humanizeMobileError(error, tr("Could not attach file", "无法添加文件")) : `${tr("Could not attach file", "无法添加文件")}: ${message(error)}`,
+      );
     }
   }
 }
@@ -6090,7 +6258,12 @@ export async function send(mode: "steer" | "followUp" = "steer") {
               draft.set(draft() ? `${draft()}\n\n${text}` : text);
               if (merged.length) attachments.update((list) => [...list, ...merged]);
             });
-            toast("error", `${tr("The message was not sent", "消息未能发送")}: ${message(error)}`);
+            toast(
+              "error",
+              isMobile()
+                ? humanizeMobileError(error, tr("The message was not sent", "消息未能发送"))
+                : `${tr("The message was not sent", "消息未能发送")}: ${message(error)}`,
+            );
           });
       }
       return;
@@ -6297,7 +6470,10 @@ async function dispatchPrompt(
 
   if (!hasModel()) {
     restoreUnsent();
-    toast("warning", tr("Connect a model provider before sending.", "请先连接模型服务商再发送。"));
+    toast(
+      "warning",
+      isMobile() ? tr("No model is available. Configure one in pipi on the computer.", "当前没有可用模型。请在电脑上的 pipi 设置中配置。") : tr("Connect a model provider before sending.", "请先连接模型服务商再发送。"),
+    );
     showAgentSettings();
     return;
   }
@@ -6398,7 +6574,7 @@ async function dispatchPrompt(
           runTranscript.failDelivery(id, tr("The agent handled this message without adding it to the conversation.", "代理处理了这条消息，但它没有进入对话。"));
         } else runTranscript.dropStagedUser(id);
       }
-      if (!slashCommand && !transcriptIsPersona(runTranscript)) {
+      if (!slashCommand && !transcriptIsPersona(runTranscript) && !isMobile()) {
         toast("warning", tr("The agent handled this message without adding it to the conversation.", "代理处理了这条消息，但它没有进入对话。"));
       }
     };
@@ -6459,7 +6635,12 @@ async function dispatchPrompt(
     });
     // Said once, as every app error is: a toast. The message is back in the composer, and the conversation
     // keeps no note of it — one no history has, there until the session was next opened and then gone.
-    toast("error", `${tr("The message was not sent", "消息未能发送")}: ${message(error)}`);
+    toast(
+      "error",
+      isMobile()
+        ? humanizeMobileError(error, tr("The message was not sent", "消息未能发送"))
+        : `${tr("The message was not sent", "消息未能发送")}: ${message(error)}`,
+    );
   }
 }
 
@@ -6675,7 +6856,10 @@ export async function stop() {
   if (did && daemonClient && (!bashOnly || force)) {
     void daemonClient.stopTree(did, { force }).catch((error) => {
       clearLocalStopping(did);
-      toast("error", `${tr("Could not stop", "无法停止")}: ${message(error)}`);
+      toast(
+        "error",
+        isMobile() ? humanizeMobileError(error, tr("Could not stop", "无法停止")) : `${tr("Could not stop", "无法停止")}: ${message(error)}`,
+      );
     });
   }
 }
@@ -6688,7 +6872,10 @@ export async function stopDaemonSession(sessionId: string) {
     await (daemonClient?.stopTree(sessionId, { force }) ?? Promise.resolve());
   } catch (error) {
     clearLocalStopping(sessionId);
-    toast("error", `${tr("Could not stop", "无法停止")}: ${message(error)}`);
+    toast(
+      "error",
+      isMobile() ? humanizeMobileError(error, tr("Could not stop", "无法停止")) : `${tr("Could not stop", "无法停止")}: ${message(error)}`,
+    );
   }
 }
 
@@ -7038,7 +7225,7 @@ async function changeSession(what: string, action: () => Promise<{ cancelled: bo
       return true;
     } catch (error) {
       if (mine !== generation) return false;
-      toast("error", `${what}: ${message(error)}`);
+      toast("error", isMobile() ? humanizeMobileError(error, what) : `${what}: ${message(error)}`);
       await stayPut();
       return false;
     }
@@ -7224,11 +7411,13 @@ export async function archiveSession(path: string, cwd = workspace(), options?: 
   if (held?.loaded && held.id !== openDaemonId()) quietKill(held.id);
   // The list moves at once; leaving the open session follows, and puts the row back if it cannot.
   setSessionArchived(path, true, cwd);
+  backend().notifyArchive?.(path, true, cwd);
   if (open) {
     const openId = openDaemonId();
     const left = await switchInto(activeProjectPath() || workspace(), undefined, currentAgentId());
     if (!left) {
       setSessionArchived(path, false);
+      backend().notifyArchive?.(path, false);
       return;
     }
     if (openId) quietKill(openId);
@@ -7332,6 +7521,7 @@ export function unarchiveSession(path: string) {
   if (!path || !isSessionArchived(path)) return;
   const targetCwd = archivedSessions()[path]?.cwd;
   setSessionArchived(path, false);
+  backend().notifyArchive?.(path, false);
   if (
     targetCwd &&
     targetCwd !== workspace() &&

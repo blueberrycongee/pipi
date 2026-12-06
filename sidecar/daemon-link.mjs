@@ -12,10 +12,17 @@ import { connectDaemon, daemonHome } from "./daemon-client.mjs";
 const argv = process.argv.slice(2);
 const homeAt = argv.indexOf("--home");
 const home = daemonHome(homeAt >= 0 ? argv[homeAt + 1] : undefined);
+// `kind` is who the daemon should treat this pipe as: the app's own link is "ui",
+// a link a paired device asked the host for is "device" — with less authority.
+const kindAt = argv.indexOf("--kind");
+const kind = kindAt >= 0 ? String(argv[kindAt + 1]) : "ui";
+const scopeAt = argv.indexOf("--client-scope");
+const clientScope = scopeAt >= 0 ? String(argv[scopeAt + 1]) : undefined;
+const syncEvents = argv.includes("--sync-events") ? true : undefined;
 
 let channel;
 try {
-  channel = await connectDaemon({ home, kind: "ui", raw: true });
+  channel = await connectDaemon({ home, kind, timeoutMs: 15_000, clientScope, syncEvents, raw: true });
 } catch (error) {
   process.stderr.write(`daemon-link: ${error instanceof Error ? error.message : error}\n`);
   process.exit(1);
@@ -65,10 +72,46 @@ async function startRelay() {
   }
   for (const chunk of channel.replayChunks ?? []) await writeOut(chunk);
   conn.pipe(process.stdout, { end: false });
-  process.stdin.pipe(conn);
+  relayStdin();
 }
 
-process.stdin.on("end", closeConn);
+// stdin is still relayed byte-for-byte without line decoding or concatenation.
+// The one framing rule is the daemon's: a final record that closes stdin
+// without its LF gets that LF before the link lets go.
+function relayStdin() {
+  let endsAtLineBreak = true;
+  let inputEnded = false;
+  let orderly = false;
+  let pendingWrites = 0;
+  const finishIfFlushed = () => {
+    if (!inputEnded || pendingWrites > 0 || orderly) return;
+    orderly = true;
+    closeConn();
+  };
+  const writeConn = (chunk) => {
+    if (conn.destroyed) return;
+    pendingWrites++;
+    const flushed = conn.write(chunk, () => {
+      pendingWrites--;
+      finishIfFlushed();
+    });
+    if (!flushed) process.stdin.pause();
+  };
+  process.stdin.on("data", (chunk) => {
+    if (chunk.length) endsAtLineBreak = chunk[chunk.length - 1] === 0x0a;
+    writeConn(chunk);
+  });
+  process.stdin.on("end", () => {
+    inputEnded = true;
+    if (!endsAtLineBreak) writeConn(Buffer.from([0x0a]));
+    finishIfFlushed();
+  });
+  conn.on("drain", () => {
+    if (!inputEnded) process.stdin.resume();
+  });
+  conn.on("close", () => exit(orderly ? 0 : 1));
+}
+
 process.stdin.on("error", () => {
   closeConn();
   exit(1);
@@ -77,7 +120,6 @@ process.stdout.on("error", () => {
   closeConn();
   exit(1);
 });
-conn.on("close", () => exit(0));
 conn.on("error", () => exit(1));
 startRelay().catch(() => {
   closeConn();

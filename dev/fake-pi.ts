@@ -102,6 +102,8 @@ export interface FakeOptions {
   catalogs?: Record<string, AgentCatalog>;
   /** Delayed catalogs pushed when `daemon.prewarm()` is requested for an agent (simulates cold-cache local probe). */
   prewarmCatalogs?: Record<string, { delayMs?: number; catalog: AgentCatalog }>;
+  /** With remote access on, a phone of the account asks to be let in as the daemon starts. */
+  accessRequest?: boolean;
   deliveryEchoImages?: number;
   /**
    * An app update for the checker to find: the card comes up on its own.
@@ -2469,6 +2471,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
     },
     pickFolder: async () => options.pickedFolder,
     pickImage: async () => options.pickedImage,
+    startRemoteHost: async () => fakeRemoteHost(options, sent),
     pickFile: async () => options.pickedFile,
     pickSaveFile: async () => options.pickedSaveFile,
     revealPath: async () => undefined,
@@ -2547,4 +2550,134 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
     restartToPackage: () => new Promise<void>(() => {}),
   };
   return api;
+}
+
+/** The pairing code the scripted remote host offers, and the link its QR code holds. */
+export const FAKE_PAIRING_CODE = "7K2Q9XM4TB1R";
+export const FAKE_PAIRING_LINK = `pipi://pair?v=1&id=h_fake&n=Pip%27s%20Mac&a=192.168.1.23%3A47600&c=${FAKE_PAIRING_CODE}`;
+
+/**
+ * A scripted remote access daemon (`sidecar/remote-host.mjs`): reports itself
+ * ready with one paired phone, offers a fixed pairing code when asked, and —
+ * with `accessRequest` — a device of the account asks to be let in. The
+ * commands the app writes are recorded in `sent`, as an agent's are.
+ */
+function fakeRemoteHost(options: FakeOptions, sent: Record<string, unknown>[]): Transport {
+  let out: (chunk: string) => void = () => undefined;
+  let exit: (exit: Exit) => void = () => undefined;
+  const emit = (record: object) => setTimeout(() => out(`${JSON.stringify(record)}\n`), 0);
+  const phone = { id: "d_phone", name: "iPhone", platform: "ios", createdAt: Date.now() - 3 * 86_400_000, lastSeenAt: Date.now() - 2 * 3_600_000, route: "lan", online: false };
+  let devices = [phone];
+  let mesh = [
+    { id: "h_fake", name: "Pip's Mac", platform: "darwin", role: "desktop", online: true, route: "local", scope: "full-control", self: true, direction: "self", addresses: ["192.168.1.23:47600"] },
+    { id: "h_linux", name: "Build Linux", platform: "linux", role: "headless", online: true, route: "lan", scope: "full-control", direction: "outbound", meshPeer: true, addresses: ["10.0.0.24:47600"], lastSeenAt: Date.now() - 45_000 },
+  ];
+  const hostStatus = () => ({
+    type: "host_status",
+    hostId: "h_fake",
+    name: "Pip's Mac",
+    pid: 4242,
+    startedAt: Date.now() - 60_000,
+    standalone: true,
+    mode: "headless",
+    role: "desktop",
+    capabilities: ["remote", "mesh", "push", "headless"],
+    listenPort: 47600,
+    controlPort: 48123,
+    cloud: { state: "online", url: "https://relay.example.com", healthy: true, latencyMs: 42, region: "sfo", version: "1" },
+    trust: { autoMesh: true, enrolled: true, certified: true, meshGrantReady: true, meshDeviceId: "mesh_h_fake", lastSyncAt: Date.now() - 5_000 },
+    at: Date.now(),
+  });
+  const emitMesh = () => emit({ type: "mesh_devices", devices: mesh, at: Date.now() });
+  const action = (command: Record<string, unknown>, name: string, ok: boolean, extra: Record<string, unknown> = {}) =>
+    emit({ type: "mesh_action", action: name, ok, ...(typeof command.requestId === "string" ? { requestId: command.requestId } : {}), ...extra });
+  const sshLink = "pipi://pair?v=2&id=h_ssh&n=SSH%20Linux&a=10.0.0.44%3A47600&c=ABCD2345EFGH";
+  return {
+    write(text) {
+      for (const line of text.split("\n").filter(Boolean)) {
+        const command = JSON.parse(line) as Record<string, unknown>;
+        sent.push(command);
+        if (command.type === "pairing_start") emit({ type: "pairing", code: FAKE_PAIRING_CODE, link: FAKE_PAIRING_LINK, expiresAt: Date.now() + 600_000 });
+        else if (command.type === "pairing_cancel") emit({ type: "pairing", code: null });
+        else if (command.type === "revoke") {
+          devices = devices.filter((device) => device.id !== command.deviceId);
+          emit({ type: "devices", devices });
+        } else if (command.type === "approve") {
+          emit({ type: "approval_done", requestId: command.requestId });
+          if (command.allow) {
+            devices = [...devices, { id: "d_new", name: "Pip's iPhone", platform: "ios", createdAt: Date.now(), lastSeenAt: Date.now(), route: "relay", online: true }];
+            emit({ type: "devices", devices });
+          }
+        } else if (command.type === "configure" && "cloud" in command) {
+          emit({ type: "cloud", state: command.cloud ? "online" : "off" });
+        } else if (command.type === "host_status") {
+          emit(hostStatus());
+        } else if (command.type === "mesh_refresh") {
+          emitMesh();
+        } else if (command.type === "mesh_test") {
+          action(command, "test", true, { deviceId: command.deviceId, message: "Connected; 1 agents available" });
+          emitMesh();
+        } else if (command.type === "mesh_set_scope") {
+          mesh = mesh.map((device) => (device.id === command.deviceId ? { ...device, scope: command.scope === "read-only" ? "read-only" : "full-control" } : device));
+          action(command, "scope", true, { deviceId: command.deviceId, scope: command.scope });
+          emitMesh();
+        } else if (command.type === "mesh_remove") {
+          mesh = mesh.filter((device) => device.id !== command.deviceId);
+          action(command, "remove", true, { deviceId: command.deviceId });
+          emitMesh();
+        } else if (command.type === "mesh_pair") {
+          const peer = { id: "h_manual", name: "Manual Linux", platform: "linux", role: "headless", online: true, route: "lan", scope: "full-control", direction: "outbound", meshPeer: true, addresses: ["10.0.0.30:47600"], lastSeenAt: Date.now() };
+          mesh = [...mesh.filter((device) => device.id !== peer.id), peer];
+          action(command, "pair", true, { device: { id: peer.id, name: peer.name, role: peer.role }, message: "Manual Linux joined the mesh" });
+          emitMesh();
+        } else if (command.type === "mesh_tool") {
+          const requestId = typeof command.requestId === "string" ? { requestId: command.requestId } : {};
+          const name = String(command.name ?? "");
+          if (name === "workspaces_list") emit({ type: "mesh_tool_result", ...requestId, ok: true, name, device: command.device, result: { workspaces: [{ path: "/srv/build", name: "build" }, { path: "/srv/pipi", name: "pipi" }] } });
+          else if (name === "agents_list") emit({ type: "mesh_tool_result", ...requestId, ok: true, name, device: command.device, result: { agents: [{ id: "pi", name: "Pi" }, { id: "claude", name: "Claude Code" }] } });
+          else if (name === "session_start") emit({ type: "mesh_tool_result", ...requestId, ok: true, name, device: command.device, result: { id: "s_remote_1", sessionId: "s_remote_1", title: "Remote task", device: command.device, deviceName: "Build Linux", remote: true } });
+          else emit({ type: "mesh_tool_result", ...requestId, ok: false, name, device: command.device, error: `unknown fake mesh tool ${name}` });
+        } else if (command.type === "ssh_onboard") {
+          const requestId = typeof command.requestId === "string" ? { requestId: command.requestId } : {};
+          for (const step of [
+            { id: "validate", label: "Validate SSH target", status: "done" },
+            { id: "probe", label: "Probe remote environment", status: "done", message: "Linux x86_64" },
+            { id: "serve", label: "Start pipi serve", status: "done", message: "SSH Linux" },
+            { id: "pair", label: "Pair computer into mesh", status: "done", message: "SSH Linux" },
+            { id: "ready", label: "Remote host ready", status: "done", message: "SSH Linux" },
+          ]) emit({ type: "ssh_progress", ...requestId, operation: "onboard", step });
+          const peer = { id: "h_ssh", name: "SSH Linux", platform: "linux", role: "headless", online: true, route: "lan", scope: "full-control", direction: "outbound", meshPeer: true, addresses: ["10.0.0.44:47600"], lastSeenAt: Date.now() };
+          mesh = [...mesh.filter((device) => device.id !== peer.id), peer];
+          emit({
+            type: "ssh_result",
+            ...requestId,
+            operation: "onboard",
+            ok: true,
+            result: {
+              hostId: "h_ssh",
+              hostName: "SSH Linux",
+              pairingLink: sshLink,
+              systemdSnippet: "[Service]\nType=oneshot\nRemainAfterExit=yes\n",
+              launchdSnippet: "<plist/>",
+              steps: [],
+              peer: { id: "h_ssh", name: "SSH Linux" },
+            },
+          });
+          emitMesh();
+        }
+      }
+    },
+    onStdout(handler) {
+      out = handler;
+      emit({ type: "ready", hostId: "h_fake", name: "Pip's Mac", port: 47600, addresses: ["192.168.1.23:47600"], pid: 4242, standalone: true, mode: "headless", listenPort: 47600, controlPort: 48123 });
+      emit(hostStatus());
+      emit({ type: "devices", devices });
+      emitMesh();
+      if (options.accessRequest) emit({ type: "approval", requestId: "r_1", sas: "431564", account: "pip@example.com", device: { name: "Pip's iPhone", platform: "ios" } });
+    },
+    onStderr: () => undefined,
+    onExit: (handler) => void (exit = handler),
+    end: () => setTimeout(() => exit({ code: 0 }), 0),
+    kill: () => exit({ code: null, signal: "SIGKILL" }),
+  };
 }

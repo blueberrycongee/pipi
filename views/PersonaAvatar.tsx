@@ -15,8 +15,11 @@ import {
   type ViewStyle,
 } from "nsh";
 import { tr } from "../lib/i18n";
+import { inlineMediaSrc } from "../lib/media";
 import type { CoatId, Mood } from "../mascot/geometry";
 import { drawEighthNote, LISTEN_BAR_MS, LISTENING_MIN_SIZE, NOTE_CYCLE_MS, Pip } from "../mascot/Pip";
+import { isRemotePersonaAvatarPath } from "../remote/avatar-cache";
+import { backend } from "../store/backend";
 import { acquireListeningHost, systemMusicPlaying } from "../store/music";
 import { pipListeningCompanion } from "../store/prefs";
 import { appForeground, EASING, LayerActive } from "../ui/motion";
@@ -276,13 +279,45 @@ export function PersonaAvatar(props: {
   const avatar = () => (typeof props.avatar === "function" ? props.avatar() : props.avatar);
   const coat = () => (typeof props.coat === "function" ? props.coat() : props.coat);
   const failed = signal(false);
+  const resolved = signal<{ path: string; src: string } | undefined>(undefined);
   let seen = untracked(avatar);
+  let loadSeq = 0;
+  cleanup(() => {
+    loadSeq++;
+  });
   effect(() => {
-    if (avatar() !== seen) {
-      seen = avatar();
+    const current = avatar();
+    const ticket = ++loadSeq;
+    if (current !== seen) {
+      seen = current;
       failed.set(false);
     }
+    if (!current || !isRemotePersonaAvatarPath(current)) return;
+    const read = backend().readPersonaAvatar;
+    if (!read) return;
+    void Promise.resolve()
+      .then(() => read.call(backend(), current))
+      .then(
+        (payload) => {
+          if (ticket !== loadSeq) return;
+          if (!payload) {
+            failed.set(true);
+            return;
+          }
+          resolved.set({ path: current, src: inlineMediaSrc(payload.data, payload.mimeType, payload) });
+        },
+        () => {
+          if (ticket === loadSeq) failed.set(true);
+        },
+      );
   });
+  const displayAvatar = () => {
+    const current = avatar();
+    if (!current) return undefined;
+    if (!isRemotePersonaAvatarPath(current) || !backend().readPersonaAvatar) return current;
+    const hit = resolved();
+    return hit?.path === current ? hit.src : undefined;
+  };
   const custom = () => Boolean(avatar()) && !failed();
   const mood = () => props.mood ?? "idle";
   const isStill = () => props.still ?? !props.listening;
@@ -319,7 +354,9 @@ export function PersonaAvatar(props: {
         style={props.framed ? { width: props.size, height: props.size } : undefined}
       >
         <View class="size-full overflow-hidden rounded-full bg-card" style={customListening.swayStyle()}>
-          <Image src={avatar()!} class="size-full" style={{ objectFit: "cover" }} onError={() => failed.set(true)} />
+          <If when={Boolean(displayAvatar())}>
+            <Image src={displayAvatar()!} class="size-full" style={{ objectFit: "cover" }} onError={() => failed.set(true)} />
+          </If>
         </View>
         <If when={customListening.mounted()}>
           <View

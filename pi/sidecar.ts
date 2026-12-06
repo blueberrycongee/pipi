@@ -16,6 +16,7 @@ import acpFormAsset from "../sidecar/acp-form.mjs?url";
 import acpRegistryAsset from "../sidecar/acp-registry.mjs?url";
 import agentUsageAsset from "../sidecar/agent-usage.mjs?url";
 import cliInstallAsset from "../sidecar/cli-install.mjs?url";
+import cloudRaceAsset from "../sidecar/cloud-race.mjs?url";
 import daemonClientAsset from "../sidecar/daemon-client.mjs?url";
 import daemonLinkAsset from "../sidecar/daemon-link.mjs?url";
 import discoverBotsAsset from "../sidecar/discover-bots.mjs?url";
@@ -31,21 +32,32 @@ import localPathAsset from "../sidecar/local-path.mjs?url";
 import mediaCacheAsset from "../sidecar/media-cache.mjs?url";
 import messageEditsAsset from "../sidecar/message-edits.mjs?url";
 import messageEditsCoreAsset from "../sidecar/message-edits-core.mjs?url";
+import meshClientAsset from "../sidecar/mesh-client.mjs?url";
+import mobileBetaAsset from "../sidecar/mobile-beta.mjs?url";
 import pipiCliAsset from "../sidecar/pipi-cli.mjs?url";
 import pipiDaemonAsset from "../sidecar/pipi-daemon.mjs?url";
 import pipiMcpStdioAsset from "../sidecar/pipi-mcp-stdio.mjs?url";
 import pipiOrchestratorExtensionAsset from "../sidecar/pipi-orchestrator-extension.mjs?url";
 import probeAgentsAsset from "../sidecar/probe-agents.mjs?url";
 import probeAgentsCoreAsset from "../sidecar/probe-agents-core.mjs?url";
+import pushCryptoAsset from "../sidecar/push-crypto.mjs?url";
+import remoteHostAsset from "../sidecar/remote-host.mjs?url";
+import remoteHostClientAsset from "../sidecar/remote-host-client.mjs?url";
+import remoteProtocolAsset from "../sidecar/remote-protocol.mjs?url";
+import remoteMediaAsset from "../sidecar/remote-media.mjs?url";
 import remoteScopeAsset from "../sidecar/remote-scope.mjs?url";
+import sshOnboardAsset from "../sidecar/ssh-onboard.mjs?url";
+import tailscaleAsset from "../sidecar/tailscale.mjs?url";
 import sessionIndexAsset from "../sidecar/session-index.mjs?url";
 import syncLogAsset from "../sidecar/sync-log.mjs?url";
+import gitDiffAsset from "../sidecar/git-diff.mjs?url";
 import triggersAsset from "../sidecar/triggers.mjs?url";
 import usageStatsAsset from "../sidecar/usage-stats.mjs?url";
 import workspacePathAsset from "../sidecar/workspace-path.mjs?url";
 import worktreePathAsset from "../sidecar/worktree-path.mjs?url";
 import worktreeAsset from "../sidecar/worktree.mjs?url";
 import worktreeCoreAsset from "../sidecar/worktree-core.mjs?url";
+import wsAsset from "../sidecar/ws.mjs?url";
 
 /** Every helper a sidecar tree needs, by file name, as the running bundle's `asset:/` URL. */
 export const SIDECAR_ASSETS: Record<string, string> = {
@@ -53,6 +65,7 @@ export const SIDECAR_ASSETS: Record<string, string> = {
   "acp-registry.mjs": acpRegistryAsset,
   "agent-usage.mjs": agentUsageAsset,
   "cli-install.mjs": cliInstallAsset,
+  "cloud-race.mjs": cloudRaceAsset,
   "daemon-client.mjs": daemonClientAsset,
   "daemon-link.mjs": daemonLinkAsset,
   "discover-bots.mjs": discoverBotsAsset,
@@ -68,21 +81,32 @@ export const SIDECAR_ASSETS: Record<string, string> = {
   "media-cache.mjs": mediaCacheAsset,
   "message-edits.mjs": messageEditsAsset,
   "message-edits-core.mjs": messageEditsCoreAsset,
+  "mesh-client.mjs": meshClientAsset,
+  "mobile-beta.mjs": mobileBetaAsset,
   "pipi-cli.mjs": pipiCliAsset,
   "pipi-daemon.mjs": pipiDaemonAsset,
   "pipi-mcp-stdio.mjs": pipiMcpStdioAsset,
   "pipi-orchestrator-extension.mjs": pipiOrchestratorExtensionAsset,
   "probe-agents.mjs": probeAgentsAsset,
   "probe-agents-core.mjs": probeAgentsCoreAsset,
+  "push-crypto.mjs": pushCryptoAsset,
+  "remote-host.mjs": remoteHostAsset,
+  "remote-host-client.mjs": remoteHostClientAsset,
+  "remote-protocol.mjs": remoteProtocolAsset,
+  "remote-media.mjs": remoteMediaAsset,
   "remote-scope.mjs": remoteScopeAsset,
+  "ssh-onboard.mjs": sshOnboardAsset,
   "session-index.mjs": sessionIndexAsset,
   "sync-log.mjs": syncLogAsset,
+  "git-diff.mjs": gitDiffAsset,
+  "tailscale.mjs": tailscaleAsset,
   "triggers.mjs": triggersAsset,
   "usage-stats.mjs": usageStatsAsset,
   "workspace-path.mjs": workspacePathAsset,
   "worktree-path.mjs": worktreePathAsset,
   "worktree.mjs": worktreeAsset,
   "worktree-core.mjs": worktreeCoreAsset,
+  "ws.mjs": wsAsset,
 };
 
 const SIDECAR_NAMES = Object.keys(SIDECAR_ASSETS);
@@ -483,12 +507,17 @@ export async function daemonHome(dataDir: string): Promise<string> {
 /** The sidecar files whose bytes form the daemon fingerprint, in `daemon-client.mjs`'s exact order. */
 export const SIDECAR_FINGERPRINT_FILES = [
   "pipi-daemon.mjs",
+  "mobile-beta.mjs",
   "daemon-client.mjs",
   "daemon-link.mjs",
   "message-edits.mjs",
   "message-edits-core.mjs",
   "sync-log.mjs",
   "remote-scope.mjs",
+  "remote-protocol.mjs",
+  "push-crypto.mjs",
+  "cloud-race.mjs",
+  "mesh-client.mjs",
   "triggers.mjs",
   "external-agent.mjs",
   "external-bridge-host.mjs",

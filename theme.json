@@ -7,6 +7,8 @@
       "pi-coral": "#E48A7A",
       "pi-blue": "#4F8EB3",
       "pi-yellow": "#EAB65D",
+      "code-ink": "#16161D",
+      "code-paper": "#FFFFFF",
       "agent-amp": "#F34E3F",
       "agent-minimax-a": "#E2167E",
       "agent-minimax-b": "#FE603C",

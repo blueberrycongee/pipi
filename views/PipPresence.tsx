@@ -3,7 +3,7 @@ import type { AnimatedValue, CanvasRenderingContext2D, CompositeAnimation, JSX, 
 import { Button as BaseButton, Popover, TextView } from "nsh/base";
 import { Menu } from "nsh/desktop";
 import { activeLanguage, tf, tr } from "../lib/i18n";
-import { CHAT_STAGE, pipBubbleCaps } from "../lib/layout";
+import { CHAT_STAGE, isTouchLayout, pipBubbleCaps } from "../lib/layout";
 import { glassDuringResize } from "../lib/resize";
 import { replyExcerpt } from "../lib/doc-wire";
 import { mendSettledStrongEmphasis } from "../lib/mend";
@@ -527,6 +527,7 @@ export function PipAvatarBadge(props: {
   /** Optional external open state, for the working footer's lifetime. */
   externalOpen?: () => boolean;
   onExternalOpenChange?: (open: boolean) => void;
+  hideAvatar?: () => boolean;
   testID?: string;
   /** Extra trigger content (the working label): one press target, never an outside press. */
   children?: JSX.Element;
@@ -534,6 +535,7 @@ export function PipAvatarBadge(props: {
   const localOpen = signal(false);
   const isControlled = Boolean(props.externalOpen);
   const open = () => (props.externalOpen ? props.externalOpen() : localOpen());
+  const avatarHidden = () => props.hideAvatar?.() ?? false;
 
   // Recycled list cells reset their open state when bound to another row.
   let boundId = untracked(() => props.rowId?.() ?? "");
@@ -577,16 +579,18 @@ export function PipAvatarBadge(props: {
       trigger={
         <View
           role="button"
-          testID={props.testID ?? (props.active ? "pip-active-avatar" : "pip-message-avatar")}
+          testID={props.testID ?? (avatarHidden() ? undefined : props.active ? "pip-active-avatar" : "pip-message-avatar")}
           accessibilityLabel={label()}
           accessibilityState={{ busy: isBusy(), expanded: open() }}
-          class={`shrink-0 flex-row items-center gap-3.5 rounded-full ${FOCUS_RING}`}
+          class={`shrink-0 flex-row items-center ${avatarHidden() ? "" : "gap-3.5"} rounded-full ${FOCUS_RING}`}
         >
-          <View
-            class={`size-7 shrink-0 select-none items-center justify-center overflow-hidden rounded-full border-[0.5px] border-hairline bg-card/90 ${PRESS} ${PRESS_SCALE} hover:border-hairline-hover hover:bg-card`}
-          >
-            <PersonaAvatar avatar={scopedAvatar(props.presence)} coat={scopedCoat(props.presence)} size={scopedAvatar(props.presence)() ? 28 : avatarSize()} mood={props.active ? scopedMood(props.presence)() : "idle"} still={!props.active} />
-          </View>
+          <If when={!avatarHidden()}>
+            <View
+              class={`size-7 shrink-0 select-none items-center justify-center overflow-hidden rounded-full border-[0.5px] border-hairline bg-card/90 ${PRESS} ${PRESS_SCALE} hover:border-hairline-hover hover:bg-card`}
+            >
+              <PersonaAvatar avatar={scopedAvatar(props.presence)} coat={scopedCoat(props.presence)} size={scopedAvatar(props.presence)() ? 28 : avatarSize()} mood={props.active ? scopedMood(props.presence)() : "idle"} still={!props.active} />
+            </View>
+          </If>
           {props.children}
         </View>
       }
@@ -937,7 +941,7 @@ export function PipWorkingFooter(props: { anchor?: (node: ViewRef | undefined) =
         <View class="h-9 w-full pt-2">
           <If when={shown()}>
             <View testID="pip-working-row" class="h-7 w-full flex-row items-center gap-3.5" style={{ opacity }}>
-              <PipAvatarBadge active presence={props.presence} testID="pip-active-avatar" externalOpen={cardOpen} onExternalOpenChange={(open) => cardOpen.set(open)}>
+              <PipAvatarBadge active presence={props.presence} hideAvatar={isTouchLayout} externalOpen={cardOpen} onExternalOpenChange={(open) => cardOpen.set(open)}>
                 <View
                   testID="pip-working-label"
                   class="relative h-7 min-w-0 max-w-full justify-center items-start rounded-sm"
@@ -1150,8 +1154,12 @@ export function PipBubbleView(props: {
   };
 
   const bubblePad = () => (props.row.blocks.length > 1 || props.row.wide ? "px-4 py-3" : "px-3.5 py-2");
-  /** Text to 540pt; code, tables and media to 720pt — each also a share of the rail past the avatar. */
-  const caps = () => pipBubbleCaps(props.row.wide || Boolean(props.row.mediaOnly));
+  /** Text to 540pt; code, tables and media to 720pt on desktop — a wider share on touch. */
+  const caps = () => {
+    const wide = props.row.wide || Boolean(props.row.mediaOnly);
+    if (!isTouchLayout()) return pipBubbleCaps(wide);
+    return [`flex-row ${wide ? "max-w-[92%]" : "max-w-[86%]"}`, "shrink max-w-full"] as const;
+  };
   const tapbackHighlighted = () => pipMessageMenu()?.tapbackOnly === true && pipMessageMenu()?.displayId === props.row.id;
 
   // In-place edit transition: the words stay put while a soft sheen passes over
@@ -1384,17 +1392,19 @@ export function PipBubbleView(props: {
   };
 
   return (
-    <View class="group flex-row items-end gap-3">
-      <View class="w-7 shrink-0 pb-0.5">
-        <If when={props.row.pip.tail}>
-          <PipCompanionAvatar
-            row={props.row}
-            presence={props.presence}
-            processOpen={props.processOpen}
-            onToggleProcess={props.onToggleProcess}
-          />
-        </If>
-      </View>
+    <View class={`group flex-row items-end ${isTouchLayout() ? "" : "gap-3"}`}>
+      <If when={!isTouchLayout()}>
+        <View class="w-7 shrink-0 pb-0.5">
+          <If when={props.row.pip.tail}>
+            <PipCompanionAvatar
+              row={props.row}
+              presence={props.presence}
+              processOpen={props.processOpen}
+              onToggleProcess={props.onToggleProcess}
+            />
+          </If>
+        </View>
+      </If>
       <View class="min-w-0 flex-1 items-start">
         <If when={editVersions().length > 1}>
           <View

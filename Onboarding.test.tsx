@@ -136,6 +136,35 @@ test("the onboarding title strip is a window drag region with controls still cli
   await app.waitUntil(() => app.count("id:onboarding-root") === 0);
 });
 
+test("switching between clean and wallpaper skins during onboarding keeps top bar controls on the exact same vertical line", async () => {
+  const app = await launch();
+  await app.waitFor("id:onboarding-root");
+  await app.press("id:onboarding-continue");
+  await app.waitFor("text:Make pipi yours");
+  await app.waitFor("id:onboarding-welcome");
+
+  const snap = () => ({
+    bar: app.layout("id:onboarding-titlebar")!,
+    welcome: app.layout("id:onboarding-welcome")!,
+    steps: app.layout("id:onboarding-steps")!,
+    skip: app.layout("id:onboarding-skip")!,
+  });
+
+  const clean = snap();
+  expect(clean.bar.y).toBe(0);
+  expect(clean.bar.height).toBe(51);
+
+  await app.press("id:onboarding-backdrop-jelly");
+  await app.waitUntil(() => JSON.parse(app.storage()["pipi.prefs.v1"]).wallpaper?.preset === "jelly");
+
+  const jelly = snap();
+  expect(jelly.bar.y).toBe(0);
+  expect(jelly.bar.height).toBe(51);
+  expect(Math.abs(jelly.welcome.y - clean.welcome.y)).toBeLessThan(0.5);
+  expect(Math.abs(jelly.steps.y - clean.steps.y)).toBeLessThan(0.5);
+  expect(Math.abs(jelly.skip.y - clean.skip.y)).toBeLessThan(0.5);
+});
+
 test("skip completes onboarding without blocking on setup", async () => {
   const app = await launch();
   await app.waitFor("id:onboarding-root");

@@ -1,6 +1,7 @@
-import { effect, signal, Text, untracked, View } from "nsh";
+import { effect, platform, signal, Text, untracked, View } from "nsh";
 import type { InputRef, JSX } from "nsh";
-import { Input, Switch as BaseSwitch, Tab, Tabs } from "nsh/base";
+import { Button as BaseButton, Input, Switch as BaseSwitch, Tab, Tabs } from "nsh/base";
+import { isAccessibilityTextSize, isTouchLayout } from "../lib/layout";
 import { LayerActive } from "./Reveal";
 import { FIELD_SURFACE, FOCUS_RING, PRESS, PRESS_SCALE } from "./styles";
 import { uiHeight, uiMinHeight, uiType } from "./typography";
@@ -29,32 +30,63 @@ export function Segmented<T extends string>(props: {
   onChange: (value: T) => void;
   label: string;
   fullWidth?: boolean;
+  /** Segments a thumb can hit (36pt) instead of a pointer's (24pt). */
+  large?: boolean;
 }) {
+  const stacked = () => Boolean(props.large && !platform.desktop && isAccessibilityTextSize());
   return (
     <View
       class={`${props.fullWidth ? "w-full" : "shrink-0"} rounded-lg corner-squircle bg-muted p-0.5`}
       accessibilityLabel={props.label}
     >
-      <Tabs
-        class={`${props.fullWidth ? "w-full" : ""} flex-row`}
-        // No shadow in dark: nsh 0.8.1 sometimes paints a shadowed Tabs indicator as a
-        // solid white box, which only a white (light) card hides.
-        indicatorClass="inset-y-0 rounded-md corner-squircle bg-card shadow-sm dark:shadow-none"
+      <If
+        when={stacked()}
+        else={
+          <Tabs
+            class={`${props.fullWidth ? "w-full" : ""} flex-row`}
+            // No shadow in dark: nsh 0.8.1 sometimes paints a shadowed Tabs indicator as a
+            // solid white box, which only a white (light) card hides.
+            indicatorClass="inset-y-0 rounded-md corner-squircle bg-card shadow-sm dark:shadow-none"
+          >
+            <Each of={props.options}>
+              {(option) => (
+                <Tab
+                  selected={props.value === option().value}
+                  onPress={() => {
+                    if (props.value !== option().value) props.onChange(option().value);
+                  }}
+                  class={`${props.large ? (!platform.desktop ? "min-h-11 py-1.5 text-base" : "h-9 text-base") : `${uiHeight(24)} ${uiType("sm")}`} ${props.fullWidth ? "min-w-0 flex-1" : "shrink-0"} items-center justify-center rounded-md corner-squircle px-2.5 text-muted-foreground transition-colors duration-150 ${FOCUS_RING} hover:text-foreground selected:text-foreground`}
+                >
+                  <Text class={props.fullWidth ? "truncate" : ""}>{option().label}</Text>
+                </Tab>
+              )}
+            </Each>
+          </Tabs>
+        }
       >
-        <Each of={props.options}>
-          {(option) => (
-            <Tab
-              selected={props.value === option().value}
-              onPress={() => {
-                if (props.value !== option().value) props.onChange(option().value);
-              }}
-              class={`${uiHeight(24)} ${props.fullWidth ? "min-w-0 flex-1" : "shrink-0"} items-center justify-center rounded-md corner-squircle px-2.5 ${uiType("sm")} text-muted-foreground transition-colors duration-150 ${FOCUS_RING} hover:text-foreground selected:text-foreground`}
-            >
-              <Text class={props.fullWidth ? "truncate" : ""}>{option().label}</Text>
-            </Tab>
-          )}
-        </Each>
-      </Tabs>
+        <View class="w-full gap-1">
+          <Each of={props.options}>
+            {(option) => {
+              const selected = () => props.value === option().value;
+              return (
+                <BaseButton
+                  onPress={() => {
+                    if (props.value !== option().value) props.onChange(option().value);
+                  }}
+                  accessibilityLabel={option().label}
+                  class={`min-h-11 w-full items-center justify-center rounded-md corner-squircle px-3 py-2.5 transition-colors duration-150 ${PRESS} ${FOCUS_RING} ${
+                    selected() ? "bg-card shadow-sm" : "active:bg-card/50"
+                  }`}
+                >
+                  <Text class={`text-center text-base font-medium ${selected() ? "text-foreground" : "text-muted-foreground"}`}>
+                    {option().label}
+                  </Text>
+                </BaseButton>
+              );
+            }}
+          </Each>
+        </View>
+      </If>
     </View>
   );
 }
@@ -113,11 +145,11 @@ export function TextField(props: {
         autoCorrect={false}
         autoCapitalize="none"
         accessibilityLabel={props.label}
-        class={`${uiHeight(32)} w-full rounded-lg corner-squircle px-2.5 ${props.mono ? `font-mono ${uiType("sm")}` : uiType("base")} text-foreground caret-brand ${FIELD_SURFACE} ${props.inputClass ?? ""}`}
+        class={`${isTouchLayout() ? "h-11 rounded-xl px-3.5 text-md" : `${uiHeight(32)} rounded-lg px-2.5 ${uiType("base")}`} w-full corner-squircle ${props.mono ? `font-mono ${uiType("sm")}` : ""} text-foreground caret-brand ${FIELD_SURFACE} ${props.inputClass ?? ""}`}
       />
       <If when={props.placeholder !== undefined && props.value.length === 0 && !composing()}>
-        <View class={`pointer-events-none absolute inset-y-0 right-2.5 min-w-0 justify-center ${props.hintClass ?? "left-2.5"}`}>
-          <Text class={`truncate text-subtle ${props.mono ? `font-mono ${uiType("sm")}` : uiType("base")}`}>{props.placeholder}</Text>
+        <View class={`pointer-events-none absolute inset-y-0 min-w-0 justify-center ${isTouchLayout() ? "right-3.5" : "right-2.5"} ${props.hintClass ?? (isTouchLayout() ? "left-3.5" : "left-2.5")}`}>
+          <Text class={`truncate text-subtle ${props.mono ? `font-mono ${uiType("sm")}` : isTouchLayout() ? "text-md" : uiType("base")}`}>{props.placeholder}</Text>
         </View>
       </If>
     </View>

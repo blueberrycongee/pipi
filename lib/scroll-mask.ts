@@ -1,3 +1,6 @@
+import { platform } from "nsh";
+import { compactLayout } from "./layout";
+
 const MASK_STEPS = 6;
 const FADE_GAIN = 12;
 const FADE_DEPTH = 16;
@@ -44,15 +47,16 @@ export const transcriptMaskMetrics = { builds: 0 };
  * at both ends of what can be read:
  * - Above: without a wallpaper the title bar's own glass blurs rows behind it,
  *   so the fade runs inside the bar (`top - TRANSCRIPT_HEAD_FADE` → `top`) right up to
- *   its hairline; over a wallpaper the title bar has no band of its own, so the
- *   bar's whole height stays transparent (`0` → `top`) and rows fade in below
- *   it (`top` → `top + TRANSCRIPT_HEAD_FADE`), never crossing the title text.
+ *   its hairline; when the controls float, rows fade in beneath them instead.
+ *   The phone's status pill extends the fade so the text beneath it stays quiet.
  * - Below: rows fade out as they pass under the composer's top `edge`.
  */
-export function transcriptMask(height: number, top: number, edge: number, overWallpaper: boolean): string {
+export function transcriptMask(height: number, top: number, edge: number, floatingTop: boolean, topInset = 0): string {
   transcriptMaskMetrics.builds++;
-  const headStart = overWallpaper ? Math.max(0, top - 4) : Math.max(0, top - TRANSCRIPT_HEAD_FADE);
-  const headEnd = overWallpaper ? top + TRANSCRIPT_HEAD_FADE : top;
+  const headStart = floatingTop
+    ? Math.max(0, !platform.desktop ? top + topInset - 10 : compactLayout() ? top - 8 : top - 4)
+    : Math.max(0, top - TRANSCRIPT_HEAD_FADE);
+  const headEnd = floatingTop ? top + TRANSCRIPT_HEAD_FADE + topInset : top;
   const stops = maskRamp(0, 1, headStart, headEnd);
   if (height > headEnd + edge + 24) {
     const footStart = height - (edge + 10);

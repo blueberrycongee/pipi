@@ -390,7 +390,7 @@ export function Onboarding() {
 
   const topBar = () => {
     const area = titleBarArea();
-    const sheetInset = wallpaper() ? 0 : SHEET_INSET;
+    const sheetInset = SHEET_INSET;
     return (
       <View
         testID="onboarding-titlebar"

@@ -371,7 +371,7 @@ export function QuestionForm(props: {
   const showContextMeta = () => showAgent() || Boolean(headerSub());
 
   return (
-    <View testID="question-form" class={props.compact ? "gap-2.5" : "gap-3"}>
+    <View testID="question-form" class={`min-w-0 w-full ${props.compact ? "gap-2.5" : "gap-3"}`}>
       {/* The active question owns the first row; stepped progress rides at its right. */}
       <If when={currentField()}>
         {(field) => (

@@ -1,4 +1,5 @@
 import { computed, effect, lifecycle, setColorScheme, setTheme, signal, Storage, untracked } from "nsh";
+import { compactLayout } from "../lib/layout";
 import type { AgentOverride, CustomAgentConfig, RuntimeMode } from "../agents/types";
 import type { ThinkingLevel } from "../pi/protocol";
 import { isCoat, type CoatId } from "../mascot/geometry";
@@ -766,6 +767,16 @@ export const onboardingCompleted = computed(() => prefs().onboardingCompleted);
 export const sidebarOpen = computed(() => prefs().sidebarOpen);
 export const sidebarWidth = computed(() => prefs().sidebarWidth);
 export const personaDrawerWidth = computed(() => prefs().personaDrawerWidth);
+/**
+ * Where the layout is phone-narrow the sidebar floats over the pane as a
+ * drawer (`compactLayout`); its open state is the app's, not a pref, and it
+ * always starts closed.
+ */
+const sidebarDrawer = signal(false);
+export const sidebarDrawerOpen = () => sidebarDrawer();
+export const setSidebarDrawerOpen = (open: boolean) => sidebarDrawer.set(open);
+/** Whether the sidebar shows, however it shows: the split's slice on a wide window, the drawer's overlay on a narrow one. */
+export const sidebarShown = () => (compactLayout() ? sidebarDrawer() : prefs().sidebarOpen);
 export const autoRetryChoice = computed(() => prefs().autoRetry);
 export const preferredAgentId = computed(() => prefs().defaultAgentId);
 export const preferredRuntimeMode = computed(() => prefs().runtimeMode);
@@ -882,6 +893,10 @@ export function setOnboardingCompleted(completed: boolean) {
 }
 
 export function setSidebarOpen(open: boolean) {
+  if (compactLayout()) {
+    sidebarDrawer.set(open);
+    return;
+  }
   if (prefs().sidebarOpen === open) return;
   change({ sidebarOpen: open });
 }
@@ -1062,6 +1077,53 @@ export function rememberWorkspace(rawPath: string) {
   if (alreadyListed && prefs().activeWorkspace === path) return;
   const workspaces = alreadyListed ? current : [...current, path].slice(-MAX_WORKSPACES);
   change({ workspaces, activeWorkspace: path });
+}
+
+/**
+ * On a device that drives a computer (`remote/`), the projects, the agents'
+ * settings, which sessions are archived and the rules of the session daemon
+ * are that computer's: its own stand in for this device's while it is
+ * connected, and again each time the computer changes one. The session daemon
+ * is one for both, so a device that kept rules of its own would overrule the
+ * computer's with every connection.
+ */
+export function adoptHostPrefs(host: {
+  workspaces: string[];
+  activeWorkspace?: string;
+  agentOverrides: Record<string, AgentOverride>;
+  customAgents: CustomAgentConfig[];
+  defaultAgentId: string;
+  runtimeMode: RuntimeMode;
+  archivedSessions?: Record<string, ArchivedSessionMeta>;
+  agentSessionTools?: boolean;
+  agentSendScope?: AgentSendScope;
+  sessionTreeDepth?: SessionTreeDepth;
+  sessionTreeMax?: SessionTreeMax;
+  worktreeIsolationDefault?: boolean;
+  runInBackground?: boolean;
+}) {
+  const workspaces = [...new Set(host.workspaces.filter(Boolean))].slice(-MAX_WORKSPACES);
+  const mine = prefs().activeWorkspace;
+  const before = prefs();
+  change({
+    workspaces,
+    collapsedWorkspaces: prefs().collapsedWorkspaces.filter((path) => workspaces.includes(path)),
+    activeWorkspace: mine && workspaces.includes(mine) ? mine : host.activeWorkspace && workspaces.includes(host.activeWorkspace) ? host.activeWorkspace : workspaces[0],
+    agentOverrides: host.agentOverrides ?? {},
+    customAgents: Array.isArray(host.customAgents) ? host.customAgents : [],
+    defaultAgentId: host.defaultAgentId || "pi",
+    runtimeMode: host.runtimeMode || "full-access",
+    archivedSessions: normalizeArchivedSessions(host.archivedSessions),
+    agentSessionTools: host.agentSessionTools ?? DEFAULTS.agentSessionTools,
+    agentSendScope: host.agentSendScope === "children" ? "children" : "all",
+    sessionTreeDepth: SESSION_TREE_DEPTHS.includes(host.sessionTreeDepth as SessionTreeDepth) ? (host.sessionTreeDepth as SessionTreeDepth) : DEFAULTS.sessionTreeDepth,
+    sessionTreeMax: SESSION_TREE_MAX.includes(host.sessionTreeMax as SessionTreeMax) ? (host.sessionTreeMax as SessionTreeMax) : DEFAULTS.sessionTreeMax,
+    worktreeIsolationDefault: host.worktreeIsolationDefault ?? DEFAULTS.worktreeIsolationDefault,
+    runInBackground: host.runInBackground ?? DEFAULTS.runInBackground,
+  });
+  const now = prefs();
+  const rules = (p: Prefs) => [p.agentSessionTools, p.agentSendScope, p.sessionTreeDepth, p.sessionTreeMax, p.worktreeIsolationDefault, p.runInBackground].join();
+  if (rules(before) !== rules(now)) notifyDaemonPrefs();
 }
 
 /** Ensures a folder is in the open projects list without changing which workspace is active. */

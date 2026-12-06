@@ -1,0 +1,18 @@
+# Example Caddy configuration for automatic HTTPS + WebSocket (WSS) termination
+# in front of `cloud/server.mjs` (or `cloud/docker-compose.yml`).
+#
+# Replace `relay.example.com` with your domain pointing to this server.
+# Remember to set `PIPI_CLOUD_PROXY=1` on the pipi relay container/process.
+# For multi-region clients, expose the node's public region metadata through:
+#   PIPI_REGION=hk PIPI_PUBLIC_URL=https://relay.example.com PIPI_RELAY_PEERS=edge=https://edge.example.com
+# iOS Universal Links need the real TeamID-prefixed app IDs in PIPI_APPLE_APP_IDS.
+# APNs needs APNS_KEY_P8/APNS_KEY_ID/APNS_TEAM_ID/APNS_BUNDLE_ID; use APNS_DRY_RUN=1 for a signing rehearsal.
+
+relay.example.com {
+    encode zstd gzip
+
+    reverse_proxy 127.0.0.1:8787 {
+        header_up X-Forwarded-Proto {scheme}
+        flush_interval -1
+    }
+}

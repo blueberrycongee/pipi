@@ -1,11 +1,12 @@
-import { cleanup, createAnimatedValue, createMotion, effect, reduceMotion, signal, Text, untracked, View } from "nsh";
+import { cleanup, createAnimatedValue, createMotion, effect, PanResponder, platform, reduceMotion, signal, Text, untracked, View } from "nsh";
+import { compactLayout, hapticLight, topBarHeight } from "../lib/layout";
 import { Button as BaseButton } from "nsh/base";
 import { tr } from "../lib/i18n";
 import { activeToasts, dismissToast, pauseToast, resumeToast, type Toast } from "../store/app";
 import { IconButton } from "../ui/Button";
 import { Icon, type IconName, type Tone } from "../ui/Icon";
 import { EASING, Reveal } from "../ui/motion";
-import { FOCUS_RING, POPUP_TOAST, PRESS } from "../ui/styles";
+import { FOCUS_RING, LIQUID_GLASS_IOS, LIQUID_GLASS_STYLE, POPUP_TOAST, PRESS } from "../ui/styles";
 import { uiHeight, uiType } from "../ui/typography";
 
 const LOOK: Record<Toast["tone"], { icon: IconName; tone: Tone }> = {
@@ -16,9 +17,11 @@ const LOOK: Record<Toast["tone"], { icon: IconName; tone: Tone }> = {
 };
 
 const TOAST_EXIT_MS = 270;
+const TOAST_GLASS = "overflow-hidden rounded-xl corner-squircle border-[0.5px] border-hairline bg-popover/65 shadow-toast dark:bg-popover/70";
 export const TOAST_EXIT_TRANSFORM_ORIGIN = "right top";
 
 function ToastCard(props: { toast: Toast; leaving: boolean }) {
+  const ios = platform.os === "ios";
   const enter = createMotion({
     enter: {
       keyframes: { opacity: [0, 1], translateY: [-12, 0], scale: [0.95, 1] },
@@ -48,12 +51,23 @@ function ToastCard(props: { toast: Toast; leaving: boolean }) {
   cleanup(() => void exitScale.stop());
 
   const icon = () => props.toast.icon ?? LOOK[props.toast.tone].icon;
+  const swipe = PanResponder.create({
+    onMoveShouldSetPanResponder: (_e, g) => compactLayout() && g.dy < -10 && Math.abs(g.dy) > Math.abs(g.dx) * 1.2,
+    onPanResponderRelease: (_e, g) => {
+      if (g.dy < -16 || g.vy < -280) {
+        hapticLight();
+        dismissToast(props.toast.id);
+      }
+    },
+  });
   return (
     <Reveal open={!props.leaving} offset={-6}>
-      <View testID="toast-scale" class="items-end pb-2" style={{ transform: [{ scale: exitScale }], transformOrigin: TOAST_EXIT_TRANSFORM_ORIGIN }}>
+      <View testID="toast-scale" class={`${compactLayout() ? "items-stretch" : "items-end"} pb-2`} style={{ transform: [{ scale: exitScale }], transformOrigin: TOAST_EXIT_TRANSFORM_ORIGIN }}>
         <View
-          class={`${props.leaving ? "pointer-events-none" : "pointer-events-auto"} max-w-120 flex-row items-center gap-2.5 py-2 pl-3 pr-1.5 ${POPUP_TOAST}`}
-          style={enter.style}
+          {...(compactLayout() ? swipe.panHandlers : undefined)}
+          class={`${props.leaving ? "pointer-events-none" : "pointer-events-auto"} ${compactLayout() ? "w-full py-2.5 pl-3.5 pr-2" : "max-w-120 py-2 pl-3 pr-1.5"} flex-row items-center gap-2.5 ${ios ? TOAST_GLASS : POPUP_TOAST}`}
+          ios={ios ? LIQUID_GLASS_IOS : undefined}
+          style={ios ? [LIQUID_GLASS_STYLE, enter.style] : enter.style}
           role="alert"
           onMouseEnter={() => pauseToast(props.toast.id)}
           onMouseLeave={() => resumeToast(props.toast.id)}
@@ -61,7 +75,7 @@ function ToastCard(props: { toast: Toast; leaving: boolean }) {
           <View class="shrink-0">
             <Icon name={icon()} tone={LOOK[props.toast.tone].tone} />
           </View>
-          <Text class={`min-w-0 shrink truncate ${uiType("sm")} text-popover-foreground`}>{props.toast.text}</Text>
+          <Text class={`min-w-0 ${compactLayout() ? "flex-1 text-base" : `shrink truncate ${uiType("sm")}`} text-popover-foreground`}>{props.toast.text}</Text>
           <If when={props.toast.action}>
             {(act) => (
               <BaseButton
@@ -139,7 +153,10 @@ export function Toasts() {
   });
 
   return (
-    <View class="pointer-events-none absolute right-8 top-14 items-end">
+    <View
+      class={`pointer-events-none absolute z-40 ${compactLayout() ? "inset-x-3 items-stretch" : "right-8 top-14 items-end"}`}
+      style={compactLayout() ? { top: topBarHeight() + 8 } : undefined}
+    >
       <Each of={shown()} key={(entry) => entry.toast.id}>
         {(entry) => <ToastCard toast={entry().toast} leaving={entry().leaving} />}
       </Each>

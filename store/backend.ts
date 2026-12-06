@@ -26,6 +26,7 @@ import { DYNAMIC_WALLPAPER_ENABLED, SUPPORTED_WALLPAPER_EXTENSIONS } from "../li
 import type { EditorInfo } from "../lib/editors";
 import type { DiscoveredBot } from "../lib/bot-import";
 import { parsePmsetAudioAssertions, type SystemAudioProbeResult } from "../lib/audio-probe";
+import { setWorkspaceHomeProvider } from "../lib/workspace-path";
 import { tr } from "../lib/i18n";
 import { type CredentialKind, removeCredential, saveApiKey, storedCredentials } from "../pi/credentials";
 import { DaemonClient, type DaemonCallbacks } from "../pi/daemon";
@@ -40,13 +41,31 @@ import {
   type SessionSummary,
 } from "../pi/sessions";
 import { usageStats, type UsageStats } from "../pi/usage";
-import { daemonHome, ensureDaemonOnce, hasBundledNodeRuntime, readDaemonInstance, runHelper, startAgent, startPi, uiSidecarFingerprint } from "../pi/sidecar";
+import { daemonHome, ensureDaemonOnce, hasBundledNodeRuntime, readDaemonInstance, runHelper, spawnHelperTransport, startAgent, startPi, uiSidecarFingerprint } from "../pi/sidecar";
+import type { GitDiffOptions, GitDiffResult } from "../sidecar/git-diff.mjs";
 
 /**
  * Everything the store asks of the machine: the Pi & external agent processes,
  * session files, credential store, external agent discovery, git worktrees,
  * multi-agent orchestrator, and folder panel.
  */
+export interface RemoteFileStat {
+  exists: boolean;
+  size?: number;
+  mimeType?: string;
+  mtimeMs?: number;
+  isMarkdown?: boolean;
+}
+
+export interface RemoteFileRead {
+  ok: true;
+  encoding: "utf8" | "base64";
+  data: string;
+  mimeType?: string;
+  size?: number;
+  mtimeMs?: number;
+}
+
 export interface Backend {
   /** The user's home directory. */
   home(): string;
@@ -58,6 +77,19 @@ export interface Backend {
   /** Connects to the session daemon directly over loopback WebSocket, starting it through the one-shot ensure helper when absent or stale. */
   connectDaemon?(callbacks: DaemonCallbacks): Promise<DaemonClient>;
   worktreeStatus?(cwd: string): Promise<{ isGitRepo: boolean; root?: string; branch?: string; headCommit?: string; dirty?: boolean; worktrees?: WorktreeInfo[] }>;
+  /** Byte-capped read-only working-copy or commit diff for mobile review. */
+  gitDiff?(cwd: string, options?: GitDiffOptions): Promise<GitDiffResult>;
+  /** On a phone: uploads a file into the computer's controlled temporary attachment directory. */
+  uploadFile?(file: { name: string; mimeType?: string; dataBase64: string; uploadId?: string; chunkBase64?: string; offset?: number; final?: boolean }): Promise<{ path: string; name: string; size: number; mimeType: string; expiresAt?: number; done?: boolean; received?: number }>;
+  /** On a phone: safely probes a host-side document/media path without treating it as a phone-local file. */
+  statRemoteFile?(path: string): Promise<RemoteFileStat>;
+  /** On a phone: reads a host-side document or media payload through the host's read-only media boundary. */
+  readRemoteFile?(path: string, encoding: "utf8" | "base64"): Promise<RemoteFileRead>;
+  /** On a phone: reads one registered Super Agent's PERSONA.md or MEMORY.md. */
+  personaRead?(args: { personaId?: string; sessionId?: string; file: "PERSONA.md" | "MEMORY.md" }): Promise<{ personaId: string; file: string; path: string; content: string; size: number; mtimeMs: number }>;
+  /** On a phone: writes one registered Super Agent's PERSONA.md or MEMORY.md. */
+  personaWrite?(args: { personaId?: string; sessionId?: string; file: "PERSONA.md" | "MEMORY.md"; content: string }): Promise<{ personaId: string; file: string; path: string; size: number; mtimeMs: number }>;
+  readPersonaAvatar?(path: string): Promise<{ data: string; mimeType: string } | undefined>;
   createWorktree?(cwd: string, label: string): Promise<WorktreeInfo>;
   removeWorktree?(cwd: string, worktreePath: string): Promise<void>;
   listSessions(cwd: string): Promise<SessionSummary[]>;
@@ -70,8 +102,21 @@ export interface Backend {
   storedCredentials(): Promise<Record<string, CredentialKind>>;
   saveApiKey(provider: string, key: string): Promise<void>;
   removeCredential(provider: string): Promise<void>;
+  /**
+   * Starts the remote access daemon (`sidecar/remote-host.mjs`), which lets the user's phone drive this
+   * computer's agents. Its pipes speak the JSONL `store/remote-access.ts` reads. Absent where there is no
+   * computer to reach (a phone, a test without one).
+   */
+  startRemoteHost?(config: { dataDir: string; name?: string; headless?: boolean }): Promise<Transport>;
   /** Shows the system's folder panel; resolves with the folder, or `undefined` when cancelled or unavailable. Throws `NoPickerError` when no picker tool exists. */
   pickFolder(prompt: string): Promise<string | undefined>;
+  /**
+   * On a phone: tells the computer about an archived or unarchived session so both stay in sync.
+   * The computer broadcasts the updated list back to all devices via the `host` op.
+   */
+  notifyArchive?(path: string, archived: boolean, cwd?: string): void;
+  /** On a phone: tells the computer about a workspace being added or removed so both stay in sync. */
+  notifyWorkspace?(path: string, listed: boolean): void;
   /** Shows the system's image file picker; resolves with the selected image path, or `undefined` when cancelled. Throws `NoPickerError` when no picker tool exists. */
   pickImage?(prompt: string): Promise<string | undefined>;
   /** Shows the system's file picker limited to `extensions` (without dots); resolves with the picked path, or `undefined` when cancelled. Throws `NoPickerError` when no picker tool exists. */
@@ -243,6 +288,13 @@ const system: Backend = {
       return { isGitRepo: false };
     }
   },
+  async gitDiff(cwd, options) {
+    try {
+      return JSON.parse((await runHelper("git-diff.mjs", [cwd, options?.mode ?? "all", options?.commit ?? ""])) || '{"isGitRepo":false,"files":[]}') as GitDiffResult;
+    } catch {
+      return { isGitRepo: false, cwd, files: [], truncated: false, bytes: 0 };
+    }
+  },
   async createWorktree(cwd, label) {
     const out = await runHelper("worktree.mjs", ["create", cwd, label]);
     return JSON.parse(out) as WorktreeInfo;
@@ -250,6 +302,7 @@ const system: Backend = {
   async removeWorktree(cwd, worktreePath) {
     await runHelper("worktree.mjs", ["remove", cwd, worktreePath]);
   },
+  startRemoteHost: (config) => spawnHelperTransport(config.headless ? "remote-host-client.mjs" : "remote-host.mjs", [JSON.stringify(config)]),
   async listSessions(cwd) {
     if (activeDaemonClient) {
       try {
@@ -527,6 +580,7 @@ let current = system;
 
 /** The backend in use. */
 export const backend = () => current;
+setWorkspaceHomeProvider(() => current.home());
 
 /** Replaces the backend: call before `boot()`. */
 export function useBackend(next: Backend) {

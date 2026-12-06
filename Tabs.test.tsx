@@ -226,6 +226,51 @@ test("the Windows title strip keeps explicit drag regions without crowding capti
   expect(app.count("id:tabbar-split-toggle")).toBe(0);
 });
 
+test("switching between default and wallpaper skins keeps top bar pills and sidebar controls on the exact same vertical line", async () => {
+  const clean = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: { "harness.scenario": "welcome", "pipi.prefs.v1": JSON.stringify({ sidebarOpen: true }) },
+  });
+  await clean.waitFor("text:What are we building?");
+  await clean.waitFor("id:tab-0");
+
+  const jelly = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.wallpaper": JSON.stringify({ kind: "shader", preset: "jelly", path: "shader:jelly" }),
+      "pipi.prefs.v1": JSON.stringify({ sidebarOpen: true }),
+    },
+  });
+  await jelly.waitFor("text:What are we building?");
+  await jelly.waitFor("id:tab-0");
+
+  const centerY = (box: { y: number; height: number }) => box.y + box.height / 2;
+
+  const cleanBar = clean.layout("id:tabbar")!;
+  const jellyBar = jelly.layout("id:tabbar")!;
+  // Clean skin sits inside the floating sheet's 7pt inset + 0.5pt hairline border.
+  expect(cleanBar.y).toBeGreaterThanOrEqual(7);
+  expect(cleanBar.y).toBeLessThanOrEqual(8);
+  expect(cleanBar.height).toBe(44);
+  expect(jellyBar.y).toBe(0);
+  expect(jellyBar.height).toBe(51);
+
+  for (const selector of ["id:tab-0", "id:tab-new", "label:Hide sidebar", "id:sidebar-new-session"]) {
+    const a = clean.layout(selector)!;
+    const b = jelly.layout(selector)!;
+    expect(Math.abs(centerY(a) - centerY(b))).toBeLessThanOrEqual(1);
+  }
+});
+
 test("closing the front tab opens its neighbour", async () => {
   const app = await launch();
   await twoTabs(app);

@@ -1,8 +1,9 @@
-import { platform, Scroll, signal, Text, View } from "nsh";
+import { platform, safeArea, Scroll, signal, Text, View } from "nsh";
 import type { JSX, ViewStyle } from "nsh";
 import { tr } from "../lib/i18n";
-import { TITLE_BAR_HEIGHT, titleBarArea, titleBarRightPadding, titleBarTopPadding } from "../lib/layout";
+import { markHorizontalScrollTouch, TITLE_BAR_HEIGHT, titleBarArea, titleBarRightPadding, titleBarTopPadding } from "../lib/layout";
 import { IconButton } from "./Button";
+import { GlassButton } from "./Glass";
 import { FloatingLayer, keepLast } from "./Reveal";
 import { uiType } from "./typography";
 
@@ -94,6 +95,69 @@ export function ZoomLayer() {
   };
   const actionsRightPadding = () => titleBarRightPadding(titleBarArea().right, 10, frameInset());
 
+  if (!platform.desktop) {
+    return (
+      <FloatingLayer
+        open={zoomed() !== undefined}
+        onClose={closeZoom}
+        onExit={releaseShown}
+        closeLabel={tr("Close preview", "关闭预览")}
+        frameClass="items-stretch justify-stretch p-0"
+        panelClass="size-full rounded-none border-0 bg-background/95 dark:bg-background/95"
+      >
+        <View class="min-h-0 flex-1">
+          <View
+            class="shrink-0 flex-row items-center justify-between gap-3 pb-2"
+            style={{
+              paddingTop: safeArea().top + 8,
+              paddingLeft: Math.max(16, safeArea().left),
+              paddingRight: Math.max(16, safeArea().right),
+            }}
+          >
+            <View class="min-w-0 flex-1 flex-row items-center gap-2">
+              <If when={badge()}>
+                {(b) => (
+                  <View class="shrink-0 rounded-md corner-squircle border-[0.5px] border-hairline bg-secondary/90 px-2 py-0.5">
+                    <Text class={`${uiType("xs")} font-medium tabular-nums text-muted-foreground`}>{b()}</Text>
+                  </View>
+                )}
+              </If>
+              <View class="min-w-0 flex-1">
+                <If when={title()}>
+                  {(t) => <Text class="truncate text-lg font-semibold text-foreground">{t()}</Text>}
+                </If>
+                <If when={subtitle()}>
+                  {(sub) => <Text class={`truncate ${uiType("xs")} text-subtle`}>{sub()}</Text>}
+                </If>
+              </View>
+            </View>
+            <GlassButton testID="zoom-close" icon="x" label={tr("Close preview", "关闭预览")} onPress={closeZoom} />
+          </View>
+          <If
+            when={isStage()}
+            else={
+              <Scroll
+                class="min-h-0 flex-1"
+                onTouchStartCapture={markHorizontalScrollTouch}
+                contentStyle={{
+                  paddingTop: 12,
+                  paddingBottom: Math.max(24, safeArea().bottom + 12),
+                  paddingLeft: Math.max(16, safeArea().left),
+                  paddingRight: Math.max(16, safeArea().right),
+                }}
+              >
+                {shown()?.render()}
+              </Scroll>
+            }
+          >
+            <View class="min-h-0 flex-1" style={{ paddingBottom: safeArea().bottom }}>
+              {shown()?.render()}
+            </View>
+          </If>
+        </View>
+      </FloatingLayer>
+    );
+  }
   return (
     <FloatingLayer
       open={zoomed() !== undefined}

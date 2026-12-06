@@ -1,3 +1,4 @@
+import { fontScale, platform } from "nsh";
 import manifest from "../nsh.json";
 import { codeSize, FONT_SIZES, readingSize, uiSize } from "../store/prefs";
 
@@ -49,9 +50,13 @@ export function uiType(token: FontToken = "base"): string {
  */
 export function uiRowHeight(base: number, opts?: { min?: number; max?: number }): number {
   const delta = uiSize() - FONT_SIZES.ui.default;
+  const max = opts?.max ?? Number.POSITIVE_INFINITY;
+  if (!platform.desktop && fontScale() > 1) {
+    const scaled = Math.round(base * (1 + (fontScale() - 1) * 0.8));
+    return Math.min(max, Math.max(base, scaled));
+  }
   if (delta === 0) return base;
   const min = opts?.min ?? (base <= 24 ? 24 : base <= 28 ? 26 : Math.max(24, base - 4));
-  const max = opts?.max ?? Number.POSITIVE_INFINITY;
   return Math.min(max, Math.max(min, base + delta * 2));
 }
 

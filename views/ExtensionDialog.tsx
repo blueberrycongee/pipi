@@ -1,12 +1,14 @@
-import { effect, platform, Scroll, signal, Text, View, type ViewStyle } from "nsh";
+import { effect, keyboardFrame, platform, Scroll, signal, Text, View, type ViewStyle } from "nsh";
 import { Button as BaseButton, Input } from "nsh/base";
-import { clip } from "../lib/format";
+import { clip, compactPath } from "../lib/format";
 import { tr, tf } from "../lib/i18n";
+import { compactLayout, hapticLight, hapticNotification, hapticSelection, markHorizontalScrollTouch } from "../lib/layout";
 import { glassDuringResize } from "../lib/resize";
 import { answerDialog, cancelPendingDialog, currentView, isPersonaSession, pendingDialog, pendingDialogCount } from "../store/app";
 import { Button } from "../ui/Button";
 import { TextField } from "../ui/Controls";
 import { Icon, type IconName } from "../ui/Icon";
+import { MobileSheet } from "../ui/MobileSheet";
 import { FloatingLayer, keepLast, Reveal } from "../ui/motion";
 import { FIELD_SURFACE, FOCUS_RING, GLASS_REGULAR, PRESS } from "../ui/styles";
 import { uiMinHeight, uiType } from "../ui/typography";
@@ -132,49 +134,105 @@ function describeConfirm(title: string, message: string): ConfirmPresentation {
   return { icon, heading: rawTitle, badge, isPermission, detail };
 }
 
+/** Splits a path into its filename and enclosing directory so the basename never clips off narrow screens. */
+function splitFilePath(raw: string): { name: string; dir?: string } {
+  const trimmed = raw.replace(/[\\/]+$/, "");
+  const slash = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  if (slash < 0) return { name: trimmed || raw };
+  const name = trimmed.slice(slash + 1);
+  const dir = trimmed.slice(0, slash) || "/";
+  return name ? { name, dir } : { name: trimmed || raw };
+}
+
 function ConfirmBody(props: { detail?: ConfirmDetail }) {
   const of = <K extends ConfirmDetail["kind"]>(kind: K) => (props.detail?.kind === kind ? (props.detail as Extract<ConfirmDetail, { kind: K }>) : undefined);
+  const compactScrollH = () => (!platform.desktop && keyboardFrame().height > 0 ? "max-h-28" : "max-h-36");
+  const compactPreviewH = () => (!platform.desktop && keyboardFrame().height > 0 ? "max-h-24" : "max-h-32");
   return (
     <If when={props.detail}>
       <If when={of("command")}>
         {(d) => (
           <View selectable class="overflow-hidden rounded-lg corner-squircle border border-border bg-sunken">
-            <Scroll class="max-h-36" contentClass="px-3 py-2">
+            <Scroll class={compactScrollH()} contentClass="px-3 py-2">
               <If when={d().note}>
                 <Text class={`pb-1 ${uiType("xs")} text-subtle`}>{d().note}</Text>
               </If>
-              <View class="flex-row items-start gap-1.5">
-                <Text class={`font-mono ${uiType("xs")} leading-relaxed text-brand-text`}>$</Text>
-                <Text class={`flex-1 font-mono ${uiType("xs")} leading-relaxed text-foreground`}>{d().command}</Text>
-              </View>
+              <If
+                when={!platform.desktop}
+                else={
+                  <View class="flex-row items-start gap-1.5">
+                    <Text class={`font-mono ${uiType("xs")} leading-relaxed text-brand-text`}>$</Text>
+                    <Text class={`flex-1 font-mono ${uiType("xs")} leading-relaxed text-foreground`}>{d().command}</Text>
+                  </View>
+                }
+              >
+                <Scroll horizontal class="w-full" onTouchStartCapture={markHorizontalScrollTouch}>
+                  <View class="flex-row items-start gap-1.5">
+                    <Text class={`font-mono ${uiType("xs")} leading-relaxed text-brand-text`}>$</Text>
+                    <Text class={`font-mono ${uiType("xs")} leading-relaxed text-foreground`}>{d().command}</Text>
+                  </View>
+                </Scroll>
+              </If>
             </Scroll>
           </View>
         )}
       </If>
       <If when={of("file")}>
-        {(d) => (
-          <View selectable class="overflow-hidden rounded-lg corner-squircle border border-border bg-sunken">
-            <View class={`flex-row items-center gap-1.5 px-3 py-1.5 ${d().preview ? "border-b border-border" : ""}`}>
-              <Icon name="file" size={12} tone="subtle" />
-              <Text class={`flex-1 truncate font-mono ${uiType("xs")} text-foreground`}>{d().path}</Text>
-            </View>
-            <If when={d().preview}>
-              <Scroll class="max-h-32" contentClass="px-3 py-2">
-                <View>
-                  <Text class={`font-mono ${uiType("xs")} leading-relaxed text-muted-foreground`}>{d().preview}</Text>
+        {(d) => {
+          const parts = () => splitFilePath(d().path);
+          return (
+            <View selectable class="overflow-hidden rounded-lg corner-squircle border border-border bg-sunken">
+              <View class={`flex-row items-center gap-1.5 px-3 py-1.5 ${d().preview ? "border-b border-border" : ""}`}>
+                <Icon name="file" size={12} tone="subtle" />
+                <View class="min-w-0 flex-1 flex-row items-baseline gap-1.5">
+                  <Text class={`shrink-0 font-mono ${uiType("xs")} font-semibold text-foreground`}>{parts().name}</Text>
+                  <If when={Boolean(parts().dir)}>
+                    <Text class={`min-w-0 flex-1 truncate font-mono ${uiType("xs")} text-subtle`}>
+                      {compactLayout() ? compactPath(parts().dir ?? "", 32) : (parts().dir ?? "")}
+                    </Text>
+                  </If>
                 </View>
-              </Scroll>
-            </If>
-          </View>
-        )}
+              </View>
+              <If when={d().preview}>
+                <Scroll class={compactPreviewH()} contentClass="px-3 py-2">
+                  <If
+                    when={!platform.desktop}
+                    else={
+                      <View>
+                        <Text class={`font-mono ${uiType("xs")} leading-relaxed text-muted-foreground`}>{d().preview}</Text>
+                      </View>
+                    }
+                  >
+                    <Scroll horizontal class="w-full" onTouchStartCapture={markHorizontalScrollTouch}>
+                      <View>
+                        <Text class={`font-mono ${uiType("xs")} leading-relaxed text-muted-foreground`}>{d().preview}</Text>
+                      </View>
+                    </Scroll>
+                  </If>
+                </Scroll>
+              </If>
+            </View>
+          );
+        }}
       </If>
       <If when={of("code")}>
         {(d) => (
           <View selectable class="overflow-hidden rounded-lg corner-squircle border border-border bg-sunken">
-            <Scroll class="max-h-36" contentClass="px-3 py-2">
-              <View>
-                <Text class={`font-mono ${uiType("xs")} leading-relaxed text-muted-foreground`}>{d().text}</Text>
-              </View>
+            <Scroll class={compactScrollH()} contentClass="px-3 py-2">
+              <If
+                when={!platform.desktop}
+                else={
+                  <View>
+                    <Text class={`font-mono ${uiType("xs")} leading-relaxed text-muted-foreground`}>{d().text}</Text>
+                  </View>
+                }
+              >
+                <Scroll horizontal class="w-full" onTouchStartCapture={markHorizontalScrollTouch}>
+                  <View>
+                    <Text class={`font-mono ${uiType("xs")} leading-relaxed text-muted-foreground`}>{d().text}</Text>
+                  </View>
+                </Scroll>
+              </If>
             </Scroll>
           </View>
         )}
@@ -182,7 +240,7 @@ function ConfirmBody(props: { detail?: ConfirmDetail }) {
       <If when={of("text")}>
         {(d) => (
           <View selectable>
-            <Scroll class="max-h-32">
+            <Scroll class={compactPreviewH()}>
               <View>
                 <Text class={`${uiType("sm")} leading-relaxed text-muted-foreground`}>{d().text}</Text>
               </View>
@@ -272,8 +330,11 @@ export function ExtensionPrompt() {
             return (
               <View class="gap-2.5">
                 <View class="flex-row items-center gap-2">
-                  <Icon name={info().icon} size={15} tone={info().isPermission ? "brand-text" : "muted-foreground"} />
-                  <Text class={`min-w-0 flex-1 truncate ${uiType("base")} font-semibold text-foreground`} role="header">
+                  <Icon name={info().icon} size={compactLayout() ? 17 : 15} tone={info().isPermission ? "brand-text" : "muted-foreground"} />
+                  <Text
+                    class={`min-w-0 flex-1 ${compactLayout() ? "text-md" : `truncate ${uiType("base")}`} font-semibold text-foreground`}
+                    role="header"
+                  >
                     {info().heading}
                   </Text>
                   <If when={info().badge}>
@@ -282,22 +343,47 @@ export function ExtensionPrompt() {
                   <If when={pendingDialogCount() > 1}>
                     <Text class={`shrink-0 tabular-nums ${uiType("xs")} text-subtle`}>{`1 / ${pendingDialogCount()}`}</Text>
                   </If>
-                  <View class="shrink-0 flex-row items-center gap-1.5 pl-1">
+                  <If when={!compactLayout()}>
+                    <View class="shrink-0 flex-row items-center gap-1.5 pl-1">
+                      <Button
+                        label={info().isPermission ? tr("Deny", "拒绝") : tr("Cancel", "取消")}
+                        size="md"
+                        shortcut="escape"
+                        onPress={() => answerDialog(dialog().id, { confirmed: false })}
+                      />
+                      <Button
+                        label={info().isPermission ? tr("Allow", "允许") : tr("Confirm", "确认")}
+                        variant="primary"
+                        size="md"
+                        onPress={() => answerDialog(dialog().id, { confirmed: true })}
+                      />
+                    </View>
+                  </If>
+                </View>
+                <ConfirmBody detail={info().detail} />
+                <If when={compactLayout()}>
+                  <View class="flex-row items-center gap-2 pt-0.5">
                     <Button
                       label={info().isPermission ? tr("Deny", "拒绝") : tr("Cancel", "取消")}
-                      size="md"
-                      shortcut="escape"
-                      onPress={() => answerDialog(dialog().id, { confirmed: false })}
+                      size="lg"
+                      onPress={() => {
+                        hapticLight();
+                        answerDialog(dialog().id, { confirmed: false });
+                      }}
+                      class="flex-1"
                     />
                     <Button
                       label={info().isPermission ? tr("Allow", "允许") : tr("Confirm", "确认")}
                       variant="primary"
-                      size="md"
-                      onPress={() => answerDialog(dialog().id, { confirmed: true })}
+                      size="lg"
+                      onPress={() => {
+                        hapticNotification("success");
+                        answerDialog(dialog().id, { confirmed: true });
+                      }}
+                      class="flex-1"
                     />
                   </View>
-                </View>
-                <ConfirmBody detail={info().detail} />
+                </If>
               </View>
             );
           }}
@@ -314,9 +400,16 @@ export function ExtensionPrompt() {
                 <If when={pendingDialogCount() > 1}>
                   <Text class={`shrink-0 tabular-nums ${uiType("xs")} text-subtle`}>{`1 / ${pendingDialogCount()}`}</Text>
                 </If>
-                <Button label={tr("Cancel", "取消")} size="sm" variant="ghost" shortcut="escape" onPress={cancelPendingDialog} />
+                <Button
+                  label={tr("Cancel", "取消")}
+                  size={compactLayout() ? "md" : "sm"}
+                  variant="ghost"
+                  shortcut="escape"
+                  onPress={cancelPendingDialog}
+                  class={compactLayout() ? "min-h-11 px-3.5" : undefined}
+                />
               </View>
-              <Scroll class="max-h-44">
+              <Scroll class="max-h-52">
                 <View class="-mx-1 gap-0.5">
                   <Each of={dialog().options} key="index">
                     {(option) => (
@@ -324,7 +417,7 @@ export function ExtensionPrompt() {
                         onPress={() => answerDialog(dialog().id, { value: option() })}
                         class={`${uiMinHeight(32)} flex-row items-center rounded-md corner-squircle px-2.5 py-1.5 ${PRESS} ${FOCUS_RING} hover:bg-accent focus-visible:bg-accent active:bg-accent`}
                       >
-                        <Text class={`${uiType("base")} text-foreground`}>{option()}</Text>
+                        <Text class={`${compactLayout() ? "text-md" : uiType("base")} text-foreground`}>{option()}</Text>
                       </BaseButton>
                     )}
                   </Each>
@@ -338,27 +431,47 @@ export function ExtensionPrompt() {
           {(dialog) => (
             <View class="gap-2.5">
               <View class="flex-row items-center gap-2">
-                <Icon name="pencil" size={14} tone="brand-text" />
-                <Text class={`min-w-0 flex-1 truncate ${uiType("base")} font-semibold text-foreground`} role="header">
+                <Icon name="pencil" size={compactLayout() ? 16 : 14} tone="brand-text" />
+                <Text class={`min-w-0 flex-1 ${compactLayout() ? "text-md" : `truncate ${uiType("base")}`} font-semibold text-foreground`} role="header">
                   {dialog().title}
                 </Text>
                 <If when={pendingDialogCount() > 1}>
                   <Text class={`shrink-0 tabular-nums ${uiType("xs")} text-subtle`}>{`1 / ${pendingDialogCount()}`}</Text>
                 </If>
               </View>
-              <View class="flex-row items-center gap-2">
-                <TextField
-                  value={text()}
-                  onChange={(value) => text.set(value)}
-                  onSubmit={submit}
-                  placeholder={dialog().placeholder}
-                  label={dialog().title}
-                  autoFocus
-                  class="flex-1"
-                />
-                <Button label={tr("Cancel", "取消")} size="lg" shortcut="escape" onPress={cancelPendingDialog} />
-                <Button label={tr("Submit", "提交")} variant="primary" size="lg" onPress={submit} />
-              </View>
+              <If
+                when={compactLayout()}
+                else={
+                  <View class="flex-row items-center gap-2">
+                    <TextField
+                      value={text()}
+                      onChange={(value) => text.set(value)}
+                      onSubmit={submit}
+                      placeholder={dialog().placeholder}
+                      label={dialog().title}
+                      autoFocus
+                      class="flex-1"
+                    />
+                    <Button label={tr("Cancel", "取消")} size="lg" shortcut="escape" onPress={cancelPendingDialog} />
+                    <Button label={tr("Submit", "提交")} variant="primary" size="lg" onPress={submit} />
+                  </View>
+                }
+              >
+                <View class="gap-2.5">
+                  <TextField
+                    value={text()}
+                    onChange={(value) => text.set(value)}
+                    onSubmit={submit}
+                    placeholder={dialog().placeholder}
+                    label={dialog().title}
+                    class="w-full"
+                  />
+                  <View class="flex-row items-center gap-2">
+                    <Button label={tr("Cancel", "取消")} size="lg" onPress={cancelPendingDialog} class="flex-1" />
+                    <Button label={tr("Submit", "提交")} variant="primary" size="lg" onPress={submit} class="flex-1" />
+                  </View>
+                </View>
+              </If>
             </View>
           )}
         </If>
@@ -393,6 +506,127 @@ export function ExtensionDialog() {
     const dialog = pendingDialog();
     return dialog?.method === method ? (dialog as Extract<typeof dialog, { method: M }>) : undefined;
   };
+  const modalContent = (touch: boolean) => (
+    <View class="gap-4">
+      <If when={of("confirm")}>
+        {(dialog) => {
+          const info = () => describeConfirm(dialog().title, dialog().message);
+          return (
+            <View class="gap-4">
+              <View class="flex-row items-center gap-2">
+                <Icon name={info().icon} tone={info().isPermission ? "brand-text" : "muted-foreground"} />
+                <Text class={`flex-1 ${touch ? "text-lg" : uiType("lg")} font-semibold text-foreground`} role="header">
+                  {info().heading}
+                </Text>
+              </View>
+              <ConfirmBody detail={info().detail} />
+              <View class={`flex-row gap-2 ${touch ? "" : "justify-end"}`}>
+                <Button
+                  label={info().isPermission ? tr("Deny", "拒绝") : tr("Cancel", "取消")}
+                  size="lg"
+                  onPress={() => {
+                    hapticLight();
+                    answerDialog(dialog().id, { confirmed: false });
+                  }}
+                  class={touch ? "flex-1" : undefined}
+                />
+                <Button
+                  label={info().isPermission ? tr("Allow", "允许") : tr("Confirm", "确认")}
+                  variant="primary"
+                  size="lg"
+                  onPress={() => {
+                    hapticNotification("success");
+                    answerDialog(dialog().id, { confirmed: true });
+                  }}
+                  class={touch ? "flex-1" : undefined}
+                />
+              </View>
+            </View>
+          );
+        }}
+      </If>
+      <If when={of("select")}>
+        {(dialog) => (
+          <View class="gap-3">
+            <Text class={`${touch ? "text-lg" : uiType("lg")} font-semibold text-foreground`} role="header">
+              {dialog().title}
+            </Text>
+            <View class="-mx-2 gap-0.5">
+              <Each of={dialog().options} key="index">
+                {(option) => (
+                  <BaseButton
+                    onPress={() => {
+                      hapticSelection();
+                      answerDialog(dialog().id, { value: option() });
+                    }}
+                    class={`${touch ? "min-h-12 rounded-xl px-3 py-2.5" : `${uiMinHeight(32)} rounded-md px-2 py-1.5`} flex-row items-center corner-squircle ${PRESS} hover:bg-accent focus:bg-accent active:bg-accent`}
+                  >
+                    <Text class={`${touch ? "text-md" : uiType("base")} text-foreground`}>{option()}</Text>
+                  </BaseButton>
+                )}
+              </Each>
+            </View>
+          </View>
+        )}
+      </If>
+      <If when={of("input")}>
+        {(dialog) => (
+          <View class="gap-4">
+            <Text class={`${touch ? "text-lg" : uiType("lg")} font-semibold text-foreground`} role="header">
+              {dialog().title}
+            </Text>
+            <TextField value={text()} onChange={(value) => text.set(value)} onSubmit={submit} placeholder={dialog().placeholder} label={dialog().title} autoFocus={!touch} />
+            <View class={`flex-row gap-2 ${touch ? "" : "justify-end"}`}>
+              <Button label={tr("Cancel", "取消")} size="lg" onPress={cancelPendingDialog} class={touch ? "flex-1" : undefined} />
+              <Button label={tr("Submit", "提交")} variant="primary" size="lg" onPress={submit} class={touch ? "flex-1" : undefined} />
+            </View>
+          </View>
+        )}
+      </If>
+      <If when={of("editor")}>
+        {(dialog) => (
+          <View class="gap-4">
+            <Text class={`${touch ? "text-lg" : uiType("lg")} font-semibold text-foreground`} role="header">
+              {dialog().title}
+            </Text>
+            <Input
+              multiline
+              autoFocus={!touch}
+              scrollbar={false}
+              value={text()}
+              onChange={({ value }) => text.set(value)}
+              accessibilityLabel={dialog().title}
+              class={`h-56 rounded-lg corner-squircle p-2.5 font-mono ${touch ? "text-sm" : uiType("sm")} text-foreground caret-brand ${FIELD_SURFACE}`}
+            />
+            <View class={`flex-row gap-2 ${touch ? "" : "justify-end"}`}>
+              <Button label={tr("Cancel", "取消")} size="lg" onPress={cancelPendingDialog} class={touch ? "flex-1" : undefined} />
+              <Button label={tr("Save", "保存")} variant="primary" size="lg" onPress={submit} class={touch ? "flex-1" : undefined} />
+            </View>
+          </View>
+        )}
+      </If>
+    </View>
+  );
+
+  if (!platform.desktop) {
+    return (
+      <FloatingLayer
+        open={modalOpen()}
+        onClose={cancelPendingDialog}
+        closeLabel={tr("Close", "关闭")}
+        frameStyle={{ paddingBottom: "env(keyboard-inset-height)" }}
+        panelClass="max-h-[84%] w-full max-w-110"
+      >
+        <Scroll class="max-h-full" keyboardShouldPersistTaps="handled">
+          <View class="gap-4 p-5">
+            <If when={of("form")}>{(dialog) => <QuestionForm request={dialog()} onAnswer={answerDialog} />}</If>
+            {modalContent(true)}
+          </View>
+        </Scroll>
+      </FloatingLayer>
+    );
+  }
+
   return (
     <FloatingLayer open={modalOpen()} onClose={cancelPendingDialog} closeLabel={tr("Close", "关闭")} panelClass={`w-full max-w-110 ${DIALOG_PANEL_TINT}`}>
       <View class="gap-4 p-5">

@@ -46,7 +46,7 @@ export const READ_ONLY_CONTROL_OPS = new Set([
   "ping",
 ]);
 
-const READ_ONLY_SESSION_TOOLS = new Set(["agents_list", "workspaces_list", "sessions_list", "session_read"]);
+const READ_ONLY_SESSION_TOOLS = new Set(["agents_list", "workspaces_list", "sessions_list", "session_read", "devices_list"]);
 const READ_ONLY_AUTOMATION_ACTIONS = new Set(["list", "events", "help"]);
 // Everything else — including persona_create/persona_update — mutates state and therefore requires full control.
 

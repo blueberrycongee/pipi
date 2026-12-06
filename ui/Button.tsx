@@ -1,6 +1,7 @@
-import { keymap, Text } from "nsh";
+import { keymap, platform, Text } from "nsh";
 import type { Edges, JSX, ViewStyle } from "nsh";
 import { Button as BaseButton } from "nsh/base";
+import { compactLayout, hapticLight, isTouchLayout } from "../lib/layout";
 import { Icon, type IconName, type Tone } from "./Icon";
 import { StableLabel } from "./StableLabel";
 import { FOCUS_RING, PRESS, PRESS_SCALE } from "./styles";
@@ -17,9 +18,24 @@ const VARIANT: Record<Variant, string> = {
   danger: "text-destructive hover:bg-destructive/10 active:bg-destructive/15",
 };
 
-const ICON_TONE: Record<Variant, Tone> = { primary: "brand-foreground", secondary: "foreground", ghost: "muted-foreground", danger: "destructive" };
+const ICON_TONE: Record<Variant, Tone> = {
+  primary: "brand-foreground",
+  secondary: "foreground",
+  ghost: "muted-foreground",
+  danger: "destructive",
+};
 
 function buttonSizeClass(size: Size): string {
+  if (isTouchLayout()) {
+    switch (size) {
+      case "sm":
+        return "h-8 gap-1.5 rounded-lg corner-squircle px-2.5 text-sm";
+      case "lg":
+        return "h-11 gap-2 rounded-xl corner-squircle px-4 text-md";
+      default:
+        return "h-9 gap-1.5 rounded-lg corner-squircle px-3 text-base";
+    }
+  }
   switch (size) {
     case "sm":
       return `${uiHeight(24)} gap-1.5 rounded-md corner-squircle px-2 ${uiType("sm")}`;
@@ -30,7 +46,7 @@ function buttonSizeClass(size: Size): string {
   }
 }
 
-/** The app's button: a label, an optional icon before it and shortcut after it. */
+/** The app's button: a label, an optional icon before it and shortcut after it (desktop only). */
 export function Button(props: {
   label: string;
   onPress: () => void;
@@ -49,13 +65,16 @@ export function Button(props: {
   return (
     <BaseButton
       testID={props.testID}
-      onPress={props.onPress}
+      onPress={() => {
+        hapticLight();
+        props.onPress();
+      }}
       disabled={props.disabled}
       class={`shrink-0 flex-row items-center justify-center ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} disabled:opacity-40 ${buttonSizeClass(props.size ?? "md")} ${VARIANT[props.variant ?? "secondary"]} ${props.class ?? ""}`}
     >
-      {props.icon ? <Icon name={props.icon} size={uiIconSize(14)} tone={ICON_TONE[props.variant ?? "secondary"]} /> : null}
+      {props.icon ? <Icon name={props.icon} size={isTouchLayout() ? 15 : uiIconSize(14)} tone={ICON_TONE[props.variant ?? "secondary"]} /> : null}
       {label()}
-      {props.shortcut ? <Text class={`${uiType("xs")} opacity-60`}>{keymap.label(props.shortcut)}</Text> : null}
+      {props.shortcut && platform.desktop ? <Text class={`${uiType("xs")} opacity-60`}>{keymap.label(props.shortcut)}</Text> : null}
     </BaseButton>
   );
 }
@@ -77,17 +96,27 @@ export function IconButton(props: {
   style?: ViewStyle;
   testID?: string;
 }) {
+  const touch = () => isTouchLayout();
   const tipLabel = () => (typeof props.tooltip === "string" ? props.tooltip : props.label);
   return (
     <BaseButton
       testID={props.testID}
-      onPress={props.onPress}
+      onPress={
+        props.onPress
+          ? () => {
+              hapticLight();
+              props.onPress?.();
+            }
+          : undefined
+      }
       disabled={props.disabled}
       selected={props.selected}
-      hitSlop={props.hitSlop}
+      hitSlop={props.hitSlop ?? (touch() ? 4 : undefined)}
       accessibilityLabel={props.label}
-      tooltip={props.disabled || props.tooltip === false ? undefined : tip(tipLabel(), props.shortcut, props.tipPlacement)}
-      class={`shrink-0 items-center justify-center rounded-md corner-squircle ${PRESS} active:scale-[0.94] disabled:active:scale-100 motion-reduce:active:scale-100 ${FOCUS_RING} hover:bg-accent active:bg-accent selected:bg-accent disabled:opacity-40 ${props.size === "sm" ? "size-6" : "size-7"} ${props.class ?? ""}`}
+      tooltip={platform.desktop && !props.disabled && props.tooltip !== false ? tip(tipLabel(), props.shortcut, props.tipPlacement) : undefined}
+      class={`shrink-0 items-center justify-center ${touch() ? "rounded-full" : "rounded-md corner-squircle"} ${PRESS} active:scale-[0.94] disabled:active:scale-100 motion-reduce:active:scale-100 ${FOCUS_RING} hover:bg-accent active:bg-accent selected:bg-accent disabled:opacity-40 ${
+        props.size === "sm" ? (compactLayout() ? "size-8" : "size-6") : (compactLayout() ? "size-9" : "size-7")
+      } ${props.class ?? ""}`}
       style={props.style}
     >
       <Icon name={props.icon} tone={props.tone ?? "muted-foreground"} />
@@ -101,24 +130,41 @@ export function Kbd(props: { keys?: string; text?: string }) {
 }
 
 /** A chip: a compact control that shows a current choice and opens something to change it. */
-export function Chip(props: { label: string; icon?: IconName; iconOnly?: boolean; tipText?: string; tipPlacement?: "top" | "bottom" | "left" | "right"; onPress?: () => void; disabled?: boolean; leading?: JSX.Element; trailing?: JSX.Element; class?: string; testID?: string }) {
+export function Chip(props: {
+  label: string;
+  icon?: IconName;
+  iconOnly?: boolean;
+  tipText?: string;
+  tipPlacement?: "top" | "bottom" | "left" | "right";
+  onPress?: () => void;
+  disabled?: boolean;
+  leading?: JSX.Element;
+  trailing?: JSX.Element;
+  class?: string;
+  testID?: string;
+}) {
+  const touch = () => isTouchLayout();
   const maxWidth = () => (uiScale() > 1 ? "max-w-60" : "max-w-52");
   return (
     <BaseButton
       testID={props.testID}
-      onPress={props.onPress}
+      onPress={
+        props.onPress
+          ? () => {
+              hapticLight();
+              props.onPress?.();
+            }
+          : undefined
+      }
       disabled={props.disabled}
-      tooltip={props.disabled || !props.tipText ? undefined : tip(props.tipText, undefined, props.tipPlacement)}
+      tooltip={platform.desktop && !props.disabled && props.tipText ? tip(props.tipText, undefined, props.tipPlacement) : undefined}
       accessibilityLabel={props.label}
-      class={`${uiHeight(24)} min-w-0 ${maxWidth()} shrink flex-row items-center gap-1.5 rounded-md corner-squircle px-1.5 ${uiType("sm")} text-muted-foreground ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:bg-accent hover:text-foreground active:bg-accent aria-expanded:bg-accent disabled:opacity-50 ${props.class ?? ""}`}
+      hitSlop={touch() ? 3 : undefined}
+      class={`${touch() ? (props.iconOnly ? "size-9 justify-center rounded-full" : "h-9 rounded-full px-2.5") : `${uiHeight(24)} rounded-md corner-squircle px-1.5`} min-w-0 ${maxWidth()} shrink flex-row items-center gap-1.5 ${uiType("sm")} text-muted-foreground ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:bg-accent hover:text-foreground active:bg-accent aria-expanded:bg-accent disabled:opacity-50 ${props.class ?? ""}`}
     >
       {props.leading}
-      {props.icon ? <Icon name={props.icon} size={uiIconSize(14)} /> : null}
-      {props.iconOnly ? null : (
-        <Text class="shrink truncate">
-          {props.label}
-        </Text>
-      )}
+      {props.icon ? <Icon name={props.icon} size={touch() ? 16 : uiIconSize(14)} /> : null}
+      {props.iconOnly ? null : <Text class="shrink truncate">{props.label}</Text>}
       {props.trailing}
     </BaseButton>
   );

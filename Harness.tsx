@@ -22,6 +22,9 @@
 // `harness.dies` (`"<ms>"` or `"<ms>x<count>"`) makes the first agent process (or the first `count`) go away on its
 // own that long after it starts, exit code 0 and nothing said: an agent lost at rest.
 // `harness.starts` (a count) lets only that many agent processes start: the next one cannot be spawned.
+// `harness.remote` chooses the remote access daemon (Settings → Devices): `"request"` has a phone of the account
+// ask to be let in as the scripted one starts; `"real"` runs the real `sidecar/remote-host.mjs`, its state under
+// the system's temporary directory in the folder `harness.remoteDir` names, so a test can pair a phone with it.
 // `harness.wallpaper` (JSON: `{}`, or `{ "path": "<absolute path>", "width": …, "height": …,
 // "kind": "video"|"shader", "preset": "jelly" }`) lays a wallpaper:
 // the repository's own picture, or any image on disk — a wallpaper is a file, and a test cannot name one here.
@@ -56,10 +59,13 @@ import { fakeAcpRegistryHarness, fakeAudioHarness, fakeBackend, fakeDaemonHarnes
 import { setListeningTimingForTest } from "./store/music";
 import { setPrefsPersistDebounceForTest } from "./store/prefs";
 import { bootEvents, boot, newSession, openSession, send, setBootProbeEnabled, setDraft, showSettings, type SettingsSection } from "./store/app";
-import { useBackend } from "./store/backend";
+import { backend as machine, useBackend } from "./store/backend";
+import { setMobileBetaUnlockedForTests } from "./store/mobile-beta";
+import { loadRemoteAccess } from "./store/remote-access";
 import { closeTab, docWatchProbe, openTabs, selectTab, tabId } from "./store/tabs";
 import { focusPane, startSplitDrag, workspaceBounds } from "./store/split";
 import { beginMeasuredPipReply } from "./views/PipMessageLayers";
+import { env } from "./lib/env";
 import { glassDuringResize, resizeBurstActive } from "./lib/resize";
 import { transcriptMaskMetrics } from "./lib/scroll-mask";
 import { GLASS_REGULAR, PAGE_GLASS } from "./ui/styles";
@@ -185,12 +191,18 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
     await fs.mkdir(path.split("/").slice(0, -1).join("/"), { recursive: true }).catch(() => undefined);
     await fs.writeFile(path, content).catch(() => undefined);
   }
+  if (await Storage.getItem("harness.mobileBeta")) setMobileBetaUnlockedForTests(true);
+  const remote = await Storage.getItem("harness.remote");
+  const remoteDir = `${(env("TMPDIR") ?? "/tmp").replace(/\/$/, "")}/${(await Storage.getItem("harness.remoteDir")) ?? "pipi-harness-remote"}`;
+  const realRemoteHost = machine().startRemoteHost;
   const harnessSessions = JSON.parse((await Storage.getItem("harness.sessions")) ?? "null") as typeof sessions | null;
   const listedSessions = harnessSessions ?? sessions;
+  const harnessWorkspaceSessions = JSON.parse((await Storage.getItem("harness.workspaceSessions")) ?? "null") as Record<string, typeof sessions> | null;
   const listedWorkspaceSessions =
-    scenario === "multi" || scenario === "multi-slow"
+    harnessWorkspaceSessions ??
+    (scenario === "multi" || scenario === "multi-slow"
       ? { ...workspaceSessions, "/Users/pip/code/pipi": listedSessions }
-      : undefined;
+      : undefined);
   markHarness("beforeFakeBackend");
   const music = await Storage.getItem("harness.musicPlaying");
   if ((await Storage.getItem("harness.musicInstant")) === "1") setListeningTimingForTest({ enterMs: 0, exitMs: 0, activeMs: 50, steadyMs: 50 });
@@ -199,6 +211,7 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
     setInterval(() => void Storage.setItem("harness.acpRegistryCallsCount", String(fakeAcpRegistryHarness.calls)), 20);
   }
   const scriptedBackend = fakeBackend({
+      accessRequest: remote === "request",
       noModels: scenario === "connect",
       failStart: scenario === "failed",
       history: scenario === "history" ? (JSON.parse((await Storage.getItem("harness.history")) ?? "null") ?? sampleHistory()) : [],
@@ -240,7 +253,25 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
       musicPlaying: music === null ? undefined : music === "1",
   });
   markHarness("fakeBackendCreated");
-  useBackend(scriptedBackend);
+  void Storage.setItem("harness.remoteHostStarts", "0");
+  void Storage.setItem("harness.remoteHostEnds", "0");
+  const countingBackend = {
+    ...scriptedBackend,
+    startRemoteHost: scriptedBackend.startRemoteHost
+      ? async (config: Parameters<NonNullable<typeof scriptedBackend.startRemoteHost>>[0]) => {
+          const starts = Number((await Storage.getItem("harness.remoteHostStarts")) ?? "0") + 1;
+          void Storage.setItem("harness.remoteHostStarts", String(starts));
+          const host = await scriptedBackend.startRemoteHost!(config);
+          const end = host.end.bind(host);
+          host.end = () => {
+            void Storage.getItem("harness.remoteHostEnds").then((raw) => Storage.setItem("harness.remoteHostEnds", String(Number(raw ?? "0") + 1)));
+            return end();
+          };
+          return host;
+        }
+      : undefined,
+  };
+  useBackend(remote === "real" && realRemoteHost ? { ...countingBackend, startRemoteHost: () => realRemoteHost({ dataDir: remoteDir }) } : countingBackend);
   markHarness("backendInstalled");
   // Tests that ask for it read the exact wire prompts through storage: one object
   // per `prompt` command, across every daemon-owned fake process.
@@ -285,7 +316,7 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
     }, 20);
   }
   markHarness("beforeBoot");
-  void boot();
+  void boot().then(loadRemoteAccess);
   markHarness("bootCalled");
   if (trace) {
     const [at, ms] = trace.split(":").map(Number);

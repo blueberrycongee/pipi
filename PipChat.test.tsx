@@ -237,6 +237,136 @@ test("Pip delivers completed IM messages without streaming jitter, while avatar 
   await app.waitUntil(() => !showsInChat(app, "View reasoning"));
 });
 
+test("compact Pip bubbles spend the avatar gutter on reading width, restoring it on desktop", async () => {
+  const normal = "This compact reply carries enough words to fill the available bubble width, wrapping across several lines so the maximum-width constraint decides the bubble geometry rather than the intrinsic text width.";
+  const codeLine = "const result = calculateSomethingWithAnIntentionallyLongCallName(alpha, beta, gamma, delta, epsilon, zeta, theta);";
+  const history = JSON.stringify([
+    { role: "user", content: "compact width probe", timestamp: 1 },
+    { role: "assistant", content: [{ type: "text", text: `${normal}\n\n\`\`\`ts\n${codeLine}\n\`\`\`` }], provider: "test", model: "test", timestamp: 2, stopReason: "stop" },
+  ]);
+  const app = await launch({ "harness.scenario": "history", "harness.history": history });
+  await app.press("id:sidebar-pip");
+  await app.waitFor("id:pip-message-avatar");
+
+  const desktopAvatar = app.layout("id:pip-message-avatar")!;
+  const desktopTailBubble = app.layout("id:pip-sms-bubble >> nth=1")!;
+  expect(desktopAvatar.width).toBe(28);
+  expect(Math.abs(desktopTailBubble.x - desktopAvatar.x - 40)).toBeLessThanOrEqual(1);
+
+  await app.setViewport(390, 844);
+  await app.waitUntil(() => app.count("id:pip-message-avatar") === 0);
+  const conversation = app.layout("label:Conversation")!;
+  const normalBubble = app.layout("id:pip-sms-bubble >> nth=0")!;
+  const wideBubble = app.layout("id:pip-sms-bubble >> nth=1")!;
+  const columnWidth = conversation.width - 48;
+
+  expect(Math.abs(normalBubble.x - (conversation.x + 24))).toBeLessThanOrEqual(1);
+  expect(Math.abs(wideBubble.x - (conversation.x + 24))).toBeLessThanOrEqual(1);
+  expect(Math.abs(normalBubble.width - columnWidth * 0.86)).toBeLessThanOrEqual(1.5);
+  expect(Math.abs(wideBubble.width - columnWidth * 0.92)).toBeLessThanOrEqual(1.5);
+  expect(normalBubble.hidden).toBe(false);
+  expect(normalBubble.clipped).toBe(false);
+  expect(textVisible(app, normal)).toBe(true);
+
+  await app.setViewport(1180, 1100);
+  await app.waitFor("id:pip-message-avatar");
+  const restoredAvatar = app.layout("id:pip-message-avatar")!;
+  const restoredTailBubble = app.layout("id:pip-sms-bubble >> nth=1")!;
+  expect(restoredAvatar.width).toBe(28);
+  expect(Math.abs(restoredTailBubble.x - restoredAvatar.x - 40)).toBeLessThanOrEqual(1);
+});
+
+test("compact Pip media rows leave no outer avatar or indent behind", async () => {
+  const presentedDetails = {
+    pipiMedia: true,
+    title: "Generated deliverables",
+    items: [
+      { path: "icon.png", kind: "image", title: "App icon", caption: "1024x1024 PNG" },
+      { path: "assets/brand/dmg-background@2x.png", kind: "image", title: "Background artwork" },
+    ],
+  };
+  const history = JSON.stringify([
+    { role: "user", content: "show compact media", timestamp: 1 },
+    {
+      role: "assistant",
+      content: [{ type: "toolCall", id: "call_media", name: "present_files", arguments: { files: [{ path: "icon.png" }, { path: "assets/brand/dmg-background@2x.png" }] } }],
+      provider: "test",
+      model: "test",
+      timestamp: 2,
+      stopReason: "toolUse",
+    },
+    { role: "toolResult", toolCallId: "call_media", toolName: "present_files", content: [{ type: "text", text: JSON.stringify(presentedDetails) }], details: presentedDetails, isError: false, timestamp: 3 },
+    { role: "assistant", content: [], provider: "test", model: "test", timestamp: 4, stopReason: "stop" },
+  ]);
+  const app = await launch({ "harness.scenario": "history", "harness.history": history });
+  await app.press("id:sidebar-pip");
+  await app.waitFor("id:pip-message-avatar");
+
+  const desktopAvatar = app.layout("id:pip-message-avatar")!;
+  const desktopMedia = app.layout("id:media-gallery >> nth=0")!;
+  expect(Math.abs(desktopMedia.x - desktopAvatar.x - 40)).toBeLessThanOrEqual(1);
+
+  await app.setViewport(390, 844);
+  await app.waitUntil(() => app.count("id:pip-message-avatar") === 0);
+  const conversation = app.layout("label:Conversation")!;
+  const media = app.layout("id:media-gallery >> nth=0")!;
+  expect(Math.abs(media.x - (conversation.x + 24))).toBeLessThanOrEqual(1);
+  expect(Math.abs(media.width - (conversation.width - 48))).toBeLessThanOrEqual(1);
+  expect(media.hidden).toBe(false);
+  expect(media.clipped).toBe(false);
+});
+
+test("compact Pip process rows keep only their light border indent", async () => {
+  const app = await launch();
+  await app.waitFor("text:What are we building?");
+  await app.press("id:sidebar-pip");
+  await app.waitFor("text:Hey, I'm Pip.");
+  await app.type("label:Message", "make a plan in steps");
+  await app.submit("label:Message");
+  await app.waitFor("text:Everything else is as it was, and the tests pass.", { timeout: 20_000 });
+
+  await app.press("id:pip-message-avatar");
+  await app.waitFor("id:pip-status-card");
+  await app.press("id:pip-process-toggle");
+  await app.waitFor("text:View reasoning", { timeout: 10_000 });
+
+  await app.setViewport(390, 844);
+  await app.waitUntil(() => app.count("id:pip-message-avatar") === 0);
+  const conversation = app.layout("label:Conversation")!;
+  const reasoning = app.layout("text:View reasoning")!;
+  expect(reasoning.x - (conversation.x + 24)).toBeGreaterThanOrEqual(0);
+  expect(reasoning.x - (conversation.x + 24)).toBeLessThan(20);
+  expect(reasoning.hidden).toBe(false);
+  expect(reasoning.clipped).toBe(false);
+});
+
+test("compact Pip working footer drops its avatar column while the status stays one press away", async () => {
+  const app = await launch();
+  await app.waitFor("text:What are we building?");
+  await app.press("id:sidebar-pip");
+  await app.waitFor("text:Hey, I'm Pip.");
+  await app.setViewport(390, 844);
+
+  await app.type("label:Message", "make a plan in steps");
+  await app.submit("label:Message");
+  await app.waitFor("id:pip-typing-bubble", { timeout: 20_000 });
+
+  expect(app.count("id:pip-active-avatar")).toBe(0);
+  const footer = app.layout("id:pip-working-footer")!;
+  const label = app.layout("id:pip-working-label")!;
+  const typing = app.layout("id:pip-typing-bubble")!;
+  expect(Math.abs(label.x - footer.x)).toBeLessThanOrEqual(1);
+  expect(Math.abs(typing.x - footer.x)).toBeLessThanOrEqual(1);
+  expect(typing.hidden).toBe(false);
+  expect(typing.clipped).toBe(false);
+
+  await app.press("id:pip-working-label");
+  await app.waitFor("id:pip-status-card");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => showsInChat(app, "Everything else is as it was, and the tests pass."), { timeout: 20_000 });
+  expect(app.count("id:pip-message-avatar")).toBe(0);
+});
+
 test("a mistaken bare protocol ending after real Pip messages never renders or reaches the sidebar", async () => {
   const app = await launch({ "harness.reply": "<no-reply/>" });
   await app.waitFor("text:What are we building?");
@@ -377,6 +507,35 @@ test("Pip status card keeps a long command concise, truncated, and click-only", 
   const detail = app.layout("id:pip-status-detail")!;
   expect(card.width).toBeLessThanOrEqual(240);
   expect(detail.height).toBeLessThanOrEqual(18);
+});
+
+test("a compact persona question uses the full stream width without its avatar column", async () => {
+  const app = await launch();
+  await app.waitFor("text:What are we building?");
+  await app.press("id:sidebar-pip");
+  await app.waitFor("text:Hey, I'm Pip.");
+
+  await app.type("label:Message", "ask a question");
+  await app.submit("label:Message");
+  await app.waitFor("id:persona-question-avatar");
+  const desktopAvatar = app.layout("id:persona-question-avatar")!;
+  const desktopBubble = app.layout("id:persona-question-bubble")!;
+  expect(Math.abs(desktopBubble.x - desktopAvatar.x - 40)).toBeLessThanOrEqual(1);
+
+  await app.setViewport(390, 844);
+  await app.waitUntil(() => app.count("id:persona-question-avatar") === 0);
+  const conversation = app.layout("label:Conversation")!;
+  const bubble = app.layout("id:persona-question-bubble")!;
+  const form = app.layout("id:persona-question-bubble >> id:question-form")!;
+  expect(Math.abs(bubble.x - (conversation.x + 24))).toBeLessThanOrEqual(1);
+  expect(Math.abs(bubble.width - (conversation.width - 48))).toBeLessThanOrEqual(1);
+  expect(bubble.hidden).toBe(false);
+  expect(bubble.clipped).toBe(false);
+  expect(form.hidden).toBe(false);
+  expect(form.clipped).toBe(false);
+
+  await app.setViewport(1180, 1100);
+  await app.waitFor("id:persona-question-avatar");
 });
 
 test("a persona question arrives in the message stream while the composer stays usable", async () => {

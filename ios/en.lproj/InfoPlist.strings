@@ -1,0 +1,5 @@
+"NSLocalNetworkUsageDescription" = "pipi connects to your computer on this network so you can control your coding agents.";
+"NSPhotoLibraryUsageDescription" = "pipi lets you attach photos to a coding session only when you choose them.";
+"NSCameraUsageDescription" = "pipi uses the camera only when you choose to scan a pairing code or attach a photo.";
+"NSMicrophoneUsageDescription" = "pipi uses the microphone only if you choose voice input for a message.";
+"NSSpeechRecognitionUsageDescription" = "pipi uses speech recognition only if you choose voice input for a message.";

@@ -737,6 +737,7 @@ async function configureMockAgents(ctrl, mockBin, extra = {}, extraAgents = []) 
     maxDepth: 2,
     maxRunning: 8,
     worktreeDefault: false,
+    mobileBeta: true,
     linger: true,
     ...extra,
   });
@@ -1066,7 +1067,7 @@ test("1, 2 & 9: daemon owns sessions across detach/reattach, replays blocked dia
   assert.equal(toolsRes.status, 200);
   const toolsJson = await toolsRes.json();
   const names = toolsJson.result.tools.map((tool) => tool.name);
-  assert.deepEqual(names, ["agents_list", "workspaces_list", "sessions_list", "session_read", "session_send", "session_start", "session_stop", "present_files", "persona_create", "persona_update", "automations", "event_emit"]);
+  assert.deepEqual(names, ["devices_list", "agents_list", "workspaces_list", "sessions_list", "session_read", "session_send", "session_start", "session_stop", "present_files", "persona_create", "persona_update", "automations", "event_emit"]);
   const automationTool = toolsJson.result.tools.find((tool) => tool.name === "automations");
   assert.ok(automationTool, "full-power external clients see the consolidated automations tool");
   for (const property of ["skipIfBusy", "resetState", "missedPolicy", "source", "target"]) assert.ok(automationTool.inputSchema.properties[property], `automations schema exposes ${property}`);
@@ -1078,16 +1079,21 @@ test("1, 2 & 9: daemon owns sessions across detach/reattach, replays blocked dia
   }
   assert.deepEqual(toolsJson.result.tools.find((tool) => tool.name === "session_stop").annotations, { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false });
 
-  // Role-scoped surfaces: this ordinary coding session sees only the nine core tools;
+  // Role-scoped surfaces: this ordinary coding session sees only its core tools;
   // a Super Agent additionally sees identity editing and full automation management.
   const ordinaryToken = await ctrl1.waitUntil(() => tokenFor(sid));
   const codingNames = (await mcp("tools/list", {}, ordinaryToken)).body.result.tools.map((tool) => tool.name);
-  assert.deepEqual(codingNames, ["agents_list", "workspaces_list", "sessions_list", "session_read", "session_send", "session_start", "session_stop", "present_files", "event_emit"]);
-  assert.ok(codingNames.length <= 9);
+  assert.deepEqual(codingNames, ["devices_list", "agents_list", "workspaces_list", "sessions_list", "session_read", "session_send", "session_start", "session_stop", "present_files", "event_emit"]);
+  assert.ok(codingNames.length <= 10);
   const personaStart = await ctrl1.call("start_session", { input: { agentId: "pi", persona: true, personaId: "default", title: "Persona role probe", cwd: workDir } });
   const personaToken = await ctrl1.waitUntil(() => tokenFor(personaStart.session.id));
-  const personaNames = (await mcp("tools/list", {}, personaToken)).body.result.tools.map((tool) => tool.name);
-  assert.deepEqual(personaNames, ["agents_list", "workspaces_list", "sessions_list", "session_read", "session_send", "session_start", "session_stop", "present_files", "message_edit", "persona_create", "persona_update", "automations", "event_emit"]);
+  const personaTools = (await mcp("tools/list", {}, personaToken)).body.result.tools;
+  const personaNames = personaTools.map((tool) => tool.name);
+  assert.deepEqual(personaNames, ["devices_list", "agents_list", "workspaces_list", "sessions_list", "session_read", "session_send", "session_start", "session_stop", "present_files", "message_edit", "persona_create", "persona_update", "automations", "event_emit"]);
+  const editTool = personaTools.find((tool) => tool.name === "message_edit");
+  assert.ok(editTool.description.includes("short visible handoff when child-session work is relayed onward"), "message_edit teaches relay progress edits");
+  assert.ok(editTool.description.includes("protocol ending, never ordinary chat content"), "message_edit fences off <no-reply/> as protocol");
+  assert.ok(editTool.description.includes("never emit it in response to a direct user message"), "message_edit forbids the marker after direct user messages");
   assert.ok(personaNames.includes("automations"));
   assert.ok(!personaNames.some((name) => /^triggers?_/.test(name) || name === "events_recent"));
   await ctrl1.call("stop", { sessionId: personaStart.session.id, force: true }).catch(() => {});
@@ -1229,8 +1235,9 @@ test("1, 2 & 9: daemon owns sessions across detach/reattach, replays blocked dia
     delete process.env.PIPI_ORCHESTRATOR_URL;
     delete process.env.PIPI_ORCHESTRATOR_TOKEN;
   }
-  assert.equal(registeredTools.length, 12);
+  assert.equal(registeredTools.length, 13);
   assert.ok(registeredTools.some((tool) => tool.name === "automations"), "the extension mirrors the daemon's consolidated automation tool");
+  assert.ok(registeredTools.some((tool) => tool.name === "devices_list"), "the extension mirrors mesh device discovery");
   assert.ok(!registeredTools.some((tool) => /^triggers?_/.test(tool.name) || tool.name === "events_recent"), "legacy trigger tools stay hidden");
   assert.ok(registeredCommands.has("pipi-runtime-mode"));
 

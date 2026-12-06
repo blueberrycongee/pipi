@@ -7,7 +7,7 @@
 import type { IconName } from "../ui/Icon";
 import { tr } from "./i18n";
 
-export type SettingsSection = "general" | "agents" | "sessions" | "archive" | "usage" | "shortcuts" | "about";
+export type SettingsSection = "general" | "agents" | "sessions" | "devices" | "archive" | "usage" | "shortcuts" | "about";
 
 export const SETTINGS_SECTIONS: { id: SettingsSection; label: () => string; icon: IconName }[] = [
   { id: "general", label: () => tr("General", "常规"), icon: "sliders" },
