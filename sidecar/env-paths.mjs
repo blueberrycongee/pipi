@@ -1269,3 +1269,42 @@ export function externalSessionsDir(cwd) {
 export async function ensureDir(dir) {
   await fsp.mkdir(dir, { recursive: true });
 }
+
+// ── V8 SlicedString / ConsString detachment ─────────────────────────────────
+// V8 represents `.slice()` results and string concatenations as views
+// (`SlicedString` / `ConsString`) over their parent backing string without
+// copying bytes. Keeping a short slice (a line in a replay ring, a truncated
+// preview, a stream remainder, or a clipped title) pins a multi-megabyte parent
+// chunk in V8's `LO_SPACE` until the slice itself is collected.
+
+export const DETACH_PARENT_MIN_CHARS = 4096;
+
+/** Materializes a non-empty string into an independent flat V8 SeqString. */
+export function detachString(str) {
+  if (typeof str !== "string" || !str) return str;
+  return Buffer.from(str, "utf8").toString("utf8");
+}
+
+/**
+ * Slices `str` and detaches the result when the parent string is large enough
+ * to pin significant backing storage (`>= minParentChars`). Small strings pay
+ * zero copy overhead.
+ */
+export function detachSlice(str, start = 0, end = undefined, minParentChars = DETACH_PARENT_MIN_CHARS) {
+  if (typeof str !== "string" || !str) return "";
+  const sliced = end === undefined ? str.slice(start) : str.slice(start, end);
+  if (!sliced) return "";
+  return str.length >= minParentChars && sliced.length < str.length ? detachString(sliced) : sliced;
+}
+
+/**
+ * Keeps the unread tail of a streaming line buffer from `pos` onward, detaching
+ * it from large chunks so a short incomplete tail never pins a multi-MB chunk.
+ */
+export function detachRemainder(buf, pos, minParentChars = DETACH_PARENT_MIN_CHARS) {
+  if (typeof buf !== "string" || !buf) return "";
+  if (pos <= 0) return buf;
+  if (pos >= buf.length) return "";
+  const rest = buf.slice(pos);
+  return buf.length >= minParentChars ? detachString(rest) : rest;
+}

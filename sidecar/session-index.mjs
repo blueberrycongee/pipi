@@ -28,7 +28,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
-import { agentDirPath } from "./env-paths.mjs";
+import { agentDirPath, detachSlice, detachString } from "./env-paths.mjs";
 import { editSnapshot, readEdits } from "./message-edits.mjs";
 
 const INDEX_VERSION = 4;
@@ -67,8 +67,8 @@ const SESSION_INFO_LINE = Buffer.from('\n{"type":"session_info"');
 const TIMESTAMP_MARKER = Buffer.from('"timestamp"');
 const ROLE_USER_MARKER = Buffer.from('"role":"user"');
 
-const clip = (text) => (text.length > 240 ? `${text.slice(0, 240)}…` : text);
-const clipTo = (text, at) => (text.length > at ? `${text.slice(0, at)}…` : text);
+const clip = (text) => (text.length > 240 ? `${detachString(text.slice(0, 240))}…` : text);
+const clipTo = (text, at) => (text.length > at ? `${detachString(text.slice(0, at))}…` : text);
 
 export function indexPath() {
   return path.join(agentDirPath(), "pipi-session-index.json");
@@ -89,7 +89,7 @@ function withoutImageNotes(text) {
   if (at < 0) return text;
   const notes = text.slice(at + 2).split("\n");
   if (!notes.every((line) => IMAGE_NOTE_FOR_MODEL.test(line) || IMAGE_NOTE_OMITTED.test(line))) return text;
-  return text.slice(0, at);
+  return detachSlice(text, 0, at);
 }
 
 // A document that rode on a prompt comes after the person's words, in a block that names its
@@ -119,7 +119,7 @@ function stripTrailingAttachments(text) {
   let at = trimmed.lastIndexOf(marker);
   while (at >= 0) {
     const paths = parseLines(trimmed.slice(at + 2));
-    if (paths) return { said: trimmed.slice(0, at), first: path.basename(paths[0]) };
+    if (paths) return { said: detachSlice(trimmed, 0, at), first: detachString(path.basename(paths[0])) };
     at = trimmed.lastIndexOf(marker, at - 1);
   }
   return { said: text };
@@ -421,7 +421,8 @@ function titleScanText(message) {
 
 function clippedTitle(text) {
   const title = typeof text === "string" ? clipTo(titleWords(text).replace(/\s+/g, " ").trim(), 48) : "";
-  return title || undefined;
+  if (!title) return undefined;
+  return typeof text === "string" && text.length >= 4096 ? detachString(title) : title;
 }
 
 function newReadIndex() {

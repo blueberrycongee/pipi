@@ -3,7 +3,7 @@
 // Framing is LF-only (INV-13): never `readline` / `createInterface`, never splitting
 // on U+2028 / U+2029. Compatible with OpenAI Codex (`codex-rs/app-server-protocol` v2)
 // as well as legacy v1 approval requests (`execCommandApproval`, `applyPatchApproval`).
-import { killProcessTree, spawnBinary } from "./env-paths.mjs";
+import { detachRemainder, detachSlice, detachString, killProcessTree, spawnBinary } from "./env-paths.mjs";
 
 export const CODEX_EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max"];
 const CODEX_EFFORT_SET = new Set(["off", "none", ...CODEX_EFFORT_ORDER]);
@@ -322,11 +322,12 @@ export function parseCodexApprovalRequest(method, params = {}) {
     if (command) lines.push(command);
     if (params.cwd) lines.push(`cwd: ${params.cwd}`);
     if (params.reason) lines.push(String(params.reason));
+    const rawMessage = lines.join("\n") || JSON.stringify(params, null, 2);
     return {
       kind,
       isLegacy,
-      title: command ? `Run command: ${command.slice(0, 80)}` : "Allow Codex to run command?",
-      message: (lines.join("\n") || JSON.stringify(params, null, 2)).slice(0, 1200),
+      title: command ? `Run command: ${command.length > 80 ? detachString(command.slice(0, 80)) : command}` : "Allow Codex to run command?",
+      message: rawMessage.length > 1200 ? detachString(rawMessage.slice(0, 1200)) : rawMessage,
       decisionOf,
     };
   }
@@ -340,11 +341,12 @@ export function parseCodexApprovalRequest(method, params = {}) {
   } else if (Array.isArray(params.changes) && params.changes.length) {
     lines.push(params.changes.map((c) => `${c.kind?.type || c.kind || "edit"}: ${c.path || ""}`).join("\n"));
   }
+  const rawMessage = lines.join("\n") || JSON.stringify(params, null, 2);
   return {
     kind,
     isLegacy,
     title: "Allow Codex to modify files?",
-    message: (lines.join("\n") || JSON.stringify(params, null, 2)).slice(0, 1200),
+    message: rawMessage.length > 1200 ? detachString(rawMessage.slice(0, 1200)) : rawMessage,
     decisionOf,
   };
 }
@@ -437,7 +439,7 @@ export function createCodexAppServerClient({
     if (tail.length <= 2000) return tail;
     const cut = tail.slice(-2000);
     const nl = cut.indexOf("\n");
-    return `…${nl === -1 ? cut : cut.slice(nl + 1)}`;
+    return `…${detachString(nl === -1 ? cut : cut.slice(nl + 1))}`;
   };
 
   const writeRecord = (record) => {
@@ -495,22 +497,25 @@ export function createCodexAppServerClient({
 
   // Strict LF-only NDJSON framing (INV-13): U+2028 / U+2029 remain intact inside JSON strings.
   child.stdout.on("data", (chunk) => {
-    stdoutBuf += chunk;
-    let nl = stdoutBuf.indexOf("\n");
-    while (nl !== -1) {
-      const line = stdoutBuf.slice(0, nl).replace(/\r$/, "");
-      stdoutBuf = stdoutBuf.slice(nl + 1);
+    const buf = stdoutBuf + chunk;
+    let pos = 0;
+    for (;;) {
+      const nl = buf.indexOf("\n", pos);
+      if (nl === -1) break;
+      const line = buf.slice(pos, nl).replace(/\r$/, "");
+      pos = nl + 1;
       if (line.trim()) {
         try {
           handleParsed(JSON.parse(line));
         } catch {}
       }
-      nl = stdoutBuf.indexOf("\n");
     }
+    stdoutBuf = detachRemainder(buf, pos);
   });
 
   child.stderr.on("data", (chunk) => {
-    stderrBuf = (stderrBuf + chunk).slice(-8000);
+    const next = stderrBuf + chunk;
+    stderrBuf = next.length > 8000 ? detachSlice(next, -8000, undefined, 0) : next;
     onStderr?.(chunk);
   });
 
@@ -521,10 +526,12 @@ export function createCodexAppServerClient({
       try {
         handleParsed(JSON.parse(stdoutBuf.trim()));
       } catch {}
-      stdoutBuf = "";
     }
+    stdoutBuf = "";
+    const stderr = stderrTail();
     failPending(reason);
-    onClose?.({ reason, code, signal, stderr: stderrTail() });
+    stderrBuf = "";
+    onClose?.({ reason, code, signal, stderr });
   };
 
   child.on("error", (err) => {

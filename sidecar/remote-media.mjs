@@ -403,6 +403,31 @@ export function createRemoteMediaService({ dataDir, home = os.homedir(), roots }
     }
   }
 
+  const READ_CHUNK_MIN_BYTES = 4 * 1024;
+  const READ_CHUNK_MAX_BYTES = 256 * 1024;
+
+  async function readBoundedChunks(handle, limit, initialSize, makeTooLarge) {
+    const chunkSize = Math.min(READ_CHUNK_MAX_BYTES, Math.max(READ_CHUNK_MIN_BYTES, Math.min(limit + 1, initialSize + 1)));
+    const chunks = [];
+    let total = 0;
+    while (total <= limit) {
+      const length = Math.min(chunkSize, limit + 1 - total);
+      const chunk = Buffer.alloc(length);
+      let bytesInChunk = 0;
+      while (bytesInChunk < length) {
+        const { bytesRead } = await handle.read(chunk, bytesInChunk, length - bytesInChunk, null);
+        if (!bytesRead) break;
+        bytesInChunk += bytesRead;
+      }
+      if (!bytesInChunk) break;
+      total += bytesInChunk;
+      if (total > limit) throw makeTooLarge();
+      chunks.push(bytesInChunk === length ? chunk : chunk.subarray(0, bytesInChunk));
+    }
+    if (!chunks.length) return Buffer.alloc(0);
+    return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total);
+  }
+
   async function readFile(args = {}, context = {}) {
     const encoding = args.encoding === "base64" ? "base64" : args.encoding === "utf8" ? "utf8" : "";
     if (!encoding) throw mediaError("invalid", 'The encoding must be "utf8" or "base64"');
@@ -415,17 +440,9 @@ export function createRemoteMediaService({ dataDir, home = os.homedir(), roots }
       if (stat.size > limit) {
         throw mediaError("too_large", `${textual ? "Text" : "Media"} files over ${Math.floor(limit / 1024 / 1024)} MiB cannot be opened on a phone`);
       }
-      const buffer = Buffer.alloc(limit + 1);
-      let offset = 0;
-      while (offset <= limit) {
-        const { bytesRead } = await opened.handle.read(buffer, offset, limit + 1 - offset, null);
-        if (!bytesRead) break;
-        offset += bytesRead;
-      }
-      if (offset > limit) {
-        throw mediaError("too_large", `${textual ? "Text" : "Media"} files over ${Math.floor(limit / 1024 / 1024)} MiB cannot be opened on a phone`);
-      }
-      const bytes = buffer.subarray(0, offset);
+      const bytes = await readBoundedChunks(opened.handle, limit, stat.size, () =>
+        mediaError("too_large", `${textual ? "Text" : "Media"} files over ${Math.floor(limit / 1024 / 1024)} MiB cannot be opened on a phone`),
+      );
       return {
         ok: true,
         encoding,

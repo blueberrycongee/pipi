@@ -247,6 +247,36 @@ function tryConnect(data) {
   });
 }
 
+function connectAbortError() {
+  const error = new Error("pipi daemon connection was cancelled");
+  error.name = "AbortError";
+  return error;
+}
+
+function throwIfConnectAborted(signal) {
+  if (signal?.aborted) throw connectAbortError();
+}
+
+function sleepUnlessConnectAborted(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(connectAbortError());
+      return;
+    }
+    const cleanup = () => signal?.removeEventListener("abort", aborted);
+    const timer = setTimeout(() => {
+      cleanup();
+      resolve();
+    }, ms);
+    const aborted = () => {
+      clearTimeout(timer);
+      cleanup();
+      reject(connectAbortError());
+    };
+    signal?.addEventListener("abort", aborted, { once: true });
+  });
+}
+
 function spawnDaemon(home) {
   // Materialize the persistent login-PATH cache in this short-lived launcher,
   // never inside the daemon's control-plane event loop.
@@ -563,7 +593,7 @@ async function probeAndMaybeUpgrade(conn, data, home, kind, helloExtras, raw = f
  * before returning — a UI connect is always an app restart boundary, the one
  * moment interrupting runs is expected.
  */
-export async function connectDaemon({ home, kind = "ui", timeoutMs = 8000, clientScope, syncEvents, raw = false } = {}) {
+export async function connectDaemon({ home, kind = "ui", timeoutMs = 8000, clientScope, syncEvents, raw = false, signal } = {}) {
   const resolvedHome = daemonHome(home);
   const expectedFingerprint = kind === "ui" && clientScope !== "read-only" ? sidecarFingerprint(__dirname) : undefined;
   const deadline = Date.now() + timeoutMs;
@@ -577,6 +607,7 @@ export async function connectDaemon({ home, kind = "ui", timeoutMs = 8000, clien
   let upgradedOnce = false;
   try {
     for (;;) {
+      throwIfConnectAborted(signal);
       if (data) {
         if (spawnLockOwner) {
           const owner = spawnLockOwner;
@@ -585,6 +616,10 @@ export async function connectDaemon({ home, kind = "ui", timeoutMs = 8000, clien
         }
         try {
           const conn = await tryConnect(data);
+          if (signal?.aborted) {
+            conn.destroy();
+            throw connectAbortError();
+          }
           if (expectedFingerprint && !upgradedOnce && data.fingerprint !== expectedFingerprint) {
             upgradedOnce = true;
             const res = await probeAndMaybeUpgrade(conn, data, resolvedHome, kind, helloExtras, raw);
@@ -599,7 +634,8 @@ export async function connectDaemon({ home, kind = "ui", timeoutMs = 8000, clien
             return markStaleDaemon(raw ? res.channel : attachReplayBuffer(res.channel, res.replay), data, expectedFingerprint);
           }
           return raw ? wireRaw(conn, data.token, kind, helloExtras) : wire(conn, data.token, kind, helloExtras);
-        } catch {
+        } catch (error) {
+          if (error?.name === "AbortError") throw error;
           data = undefined; // stale instance file — the daemon is gone
           spawned = false;
         }
@@ -607,12 +643,13 @@ export async function connectDaemon({ home, kind = "ui", timeoutMs = 8000, clien
       if (!spawned) {
         if (!spawnLockOwner) spawnLockOwner = await acquireSpawnLock(resolvedHome);
         if (spawnLockOwner) {
+          throwIfConnectAborted(signal);
           spawnDaemon(resolvedHome);
           spawned = true;
         }
       }
       if (Date.now() > deadline) throw new Error("pipi daemon did not come up");
-      await new Promise((resolve) => setTimeout(resolve, 150));
+      await sleepUnlessConnectAborted(150, signal);
       data = await readInstance(resolvedHome);
     }
   } catch (error) {

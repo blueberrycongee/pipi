@@ -3,7 +3,7 @@
 //
 //   node --test dev/remote.test.mjs
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -37,6 +37,33 @@ after(() => {
 });
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function waitUntil(pred, label, ms = 8_000) {
+  for (const until = Date.now() + ms; Date.now() < until;) {
+    const value = await pred();
+    if (value) return value;
+    await sleep(25);
+  }
+  throw new Error(`timed out waiting for ${label}`);
+}
+
+function daemonLinkChildrenOf(pid) {
+  if (process.platform === "win32") return [];
+  const ps = spawnSync("ps", ["-axo", "pid=,ppid=,command="], { encoding: "utf8" });
+  if (ps.status !== 0) return [];
+  return ps.stdout
+    .split("\n")
+    .map((line) => line.match(/^\s*(\d+)\s+(\d+)\s+(.*)$/))
+    .filter((match) => match && Number(match[2]) === pid && match[3].includes("daemon-link.mjs"))
+    .map((match) => ({ pid: Number(match[1]), command: match[3] }));
+}
+
+function assertNoDaemonLinkChild(host) {
+  if (process.platform === "win32") return;
+  const ps = spawnSync("ps", ["-axo", "pid=,ppid=,command="], { encoding: "utf8" });
+  assert.equal(ps.status, 0, ps.stderr);
+  assert.deepEqual(daemonLinkChildrenOf(host.child.pid), [], "the remote daemon bridge must not spawn daemon-link.mjs");
+}
 
 /** Await an event with an upper bound without leaving the losing timeout live after it wins. */
 async function eventWithin(promise, ms, timeoutValue) {
@@ -545,6 +572,10 @@ test("session files reject symlink escapes and cap snapshot reads", async () => 
   const large = path.join(sessionRoot, "large.jsonl");
   fs.writeFileSync(large, "x");
   fs.truncateSync(large, 64 * 1024 * 1024 + 1);
+  const multi = path.join(sessionRoot, "multi-chunk.jsonl");
+  const multiContent = Array.from({ length: 4_000 }, (_, index) => JSON.stringify({ type: "row", index, padding: "x".repeat(72) })).join("\n") + "\n";
+  fs.writeFileSync(multi, multiContent);
+  assert.ok(Buffer.byteLength(multiContent) > 256 * 1024, "the fixture crosses the bounded read chunk size");
 
   const host = await startHost({ PI_CODING_AGENT_DIR: agentHome, PIPI_REMOTE_DISABLE_PUSH: "1" });
   host.send({ type: "pairing_start" });
@@ -557,6 +588,7 @@ test("session files reject symlink escapes and cap snapshot reads", async () => 
   device.session.attach(conn.channel, conn.received);
 
   assert.equal(await device.call("fs.read", { path: real }), '{"type":"ok"}\n');
+  assert.equal(await device.call("fs.read", { path: multi }), multiContent);
   await assert.rejects(device.call("fs.read", { path: escape }), /Not a session file/);
   await assert.rejects(device.call("session.delete", { path: escape }), /Not a session file/);
   await assert.rejects(device.call("fs.read", { path: large }), /64 MiB|too large|too_large/i);
@@ -950,6 +982,74 @@ test("the host reports structured endpoints, customEndpoint, relayInvite, active
   host.send({ type: "wake" });
   assert.equal((await device.call("info")).host.id, host.hostId);
   device.session.detach();
+});
+
+test("the in-process daemon bridge spawns no link child and closes on end, kill, bye, and revoke", async () => {
+  const host = await startHost({ PIPI_REMOTE_DISABLE_PUSH: "1", PIPI_DAEMON_IDLE_EXIT_MS: "300" });
+  host.send({ type: "pairing_start" });
+  await host.next("pairing");
+
+  const first = deviceSession();
+  let credentials;
+  const conn = await clientConnect(await wsPipe(host.url), {
+    auth: { kind: "pair", code: CODE },
+    intro: { name: "Bridge Phone", platform: "ios" },
+    onPaired: (paired) => (credentials = paired),
+  });
+  first.session.attach(conn.channel, conn.received);
+
+  const instanceFile = path.join(host.dataDir, "daemon", "daemon.json");
+  const daemonGone = (label) => waitUntil(() => !fs.existsSync(instanceFile), label);
+  const daemonLines = (device) => device.out.join("").split("\n").filter(Boolean).map((line) => {
+    try { return JSON.parse(line); } catch { return undefined; }
+  }).filter(Boolean);
+  const waitDaemonLine = (device, pred, label) => waitUntil(() => daemonLines(device).find(pred), label);
+  const spawnAndGreet = async (device, pid) => {
+    const before = daemonLines(device).filter((line) => line.type === "hello").length;
+    device.session.send({ op: "spawn", pid, kind: "daemon" });
+    await waitUntil(() => daemonLines(device).filter((line) => line.type === "hello").length > before, `daemon hello for ${pid}`);
+    assertNoDaemonLinkChild(host);
+  };
+  const reopen = async () => {
+    const device = deviceSession();
+    const reopened = await clientConnect(await wsPipe(host.url), {
+      auth: { kind: "device", deviceId: credentials.deviceId, deviceKey: fromBase64Url(credentials.deviceKey) },
+    });
+    device.session.attach(reopened.channel, reopened.received);
+    return device;
+  };
+
+  first.session.send({ op: "spawn", pid: 30, kind: "daemon" });
+  first.session.send({ op: "end", pid: 30 });
+  const earlyEnd = await waitUntil(() => first.exits.find((exit) => exit.pid === 30), "daemon bridge exit when stdin ends before the daemon connects");
+  assert.equal(earlyEnd.code, 0);
+  await daemonGone("the daemon to idle-exit when stdin ended before connect");
+
+  await spawnAndGreet(first, 31);
+  const trailing = { id: "tail-list", type: "list" };
+  first.session.send({ op: "stdin", pid: 31, data: JSON.stringify(trailing) });
+  first.session.send({ op: "end", pid: 31 });
+  const listed = await waitDaemonLine(first, (line) => line.id === "tail-list", "the trailing line without a newline");
+  assert.equal(listed.type, "sessions");
+  const orderly = await waitUntil(() => first.exits.find((exit) => exit.pid === 31), "orderly daemon bridge exit");
+  assert.equal(orderly.code, 0);
+  await daemonGone("the daemon to idle-exit after the orderly bridge close");
+
+  await spawnAndGreet(first, 32);
+  first.session.send({ op: "kill", pid: 32 });
+  const killed = await waitUntil(() => first.exits.find((exit) => exit.pid === 32), "killed daemon bridge exit");
+  assert.equal(killed.signal, "SIGTERM");
+  await daemonGone("the daemon to idle-exit after the killed bridge close");
+
+  await spawnAndGreet(first, 33);
+  first.session.send({ op: "bye" });
+  await daemonGone("the daemon to idle-exit after session goodbye cleanup");
+
+  const second = await reopen();
+  await spawnAndGreet(second, 41);
+  host.send({ type: "revoke", deviceId: credentials.deviceId });
+  await host.next("devices", (event) => event.devices.length === 0);
+  await daemonGone("the daemon to idle-exit after revoke cleanup");
 });
 
 test("device scope reaches the daemon link; sync epochs survive dropout and restart resets to a snapshot", async () => {

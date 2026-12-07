@@ -37,7 +37,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { fileURLToPath } from "node:url";
-import { childEnv, freshLoginShellPath, resolveBinary, sidecarHandoffEnv, spawnBinary, pipiNodeExecutable } from "./env-paths.mjs";
+import { childEnv, detachRemainder, detachSlice, detachString, freshLoginShellPath, resolveBinary, sidecarHandoffEnv, spawnBinary, pipiNodeExecutable } from "./env-paths.mjs";
 import { installPipiCli } from "./cli-install.mjs";
 import { normalizeLocalPathInput } from "./local-path.mjs";
 import { createFileFactsCache, materializeMediaCache as materializeCachedMedia, mediaCacheDirFor } from "./media-cache.mjs";
@@ -107,6 +107,7 @@ const TAIL_TEST_HOLD_MS = positiveEnvNumber("PIPI_TEST_TAIL_HOLD_MS", 0);
 const TAIL_TEST_HOLD_MARKER = process.env.PIPI_TEST_TAIL_HOLD_MARKER || "";
 const MAX_PAIR_DEPTH = 8;
 const READ_BYTE_BUDGET = 24_000;
+const LAST_ANSWER_MAX_BYTES = 64 * 1024;
 const INTERNAL_PREFIX = "d_";
 // Engine ids whose driver is the id itself (no roster push needed — e.g. CLI before any app attaches).
 const KNOWN_DRIVERS = new Set(["claude", "codex", "opencode", "cursor"]);
@@ -341,7 +342,18 @@ function truncateUtf8(text, maxBytes = READ_BYTE_BUDGET) {
     const code = text.charCodeAt(lo - 1);
     if (code >= 0xd800 && code <= 0xdbff) lo--;
   }
-  return { text: text.slice(0, lo) + suffix, truncated: true };
+  return { text: detachString(text.slice(0, lo)) + suffix, truncated: true };
+}
+
+function retainLastAnswer(text) {
+  if (typeof text !== "string" || !text) return "";
+  const bounded = truncateUtf8(text, LAST_ANSWER_MAX_BYTES);
+  return bounded.truncated ? bounded.text : detachString(bounded.text);
+}
+
+function appendBoundedTail(current, chunk, maxChars) {
+  const next = `${current || ""}${chunk || ""}`;
+  return next.length > maxChars ? detachString(next.slice(-maxChars)) : next;
 }
 
 // ── Sessions ─────────────────────────────────────────────────────────────────
@@ -363,7 +375,7 @@ const syncLog = new SyncLog({
 
 const newToken = () => crypto.randomBytes(16).toString("hex");
 const now = () => Date.now();
-const clip = (text, at = 600) => (text.length > at ? `${text.slice(0, at)}…` : text);
+const clip = (text, at = 600) => (text.length > at ? `${detachString(text.slice(0, at))}…` : text);
 const LAST_PREVIEW_MAX_CHARS = 120;
 
 /** Extracts a short, safe, human-readable reply preview (never protocol envelopes or silent acks). */
@@ -378,7 +390,8 @@ function safeLastPreview(raw, maxChars = LAST_PREVIEW_MAX_CHARS) {
     .replace(/\s+/g, " ")
     .trim();
   if (!cleaned || silentEditReply(cleaned)) return "";
-  return cleaned.length > maxChars ? `${cleaned.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…` : cleaned;
+  if (cleaned.length > maxChars) return `${detachString(cleaned.slice(0, Math.max(1, maxChars - 1)).trimEnd())}…`;
+  return raw.length >= 4096 ? detachString(cleaned) : cleaned;
 }
 
 function isDescendant(session, ancestorId) {
@@ -1003,15 +1016,16 @@ function annotateSync(frame, event) {
 }
 
 function syncLinePayload(session, record, line) {
-  const bytes = Buffer.byteLength(String(line ?? ""), "utf8");
+  const raw = String(line ?? "");
+  const bytes = Buffer.byteLength(raw, "utf8");
   const payload = {
     sessionId: session.id,
     recordType: record?.type,
     ...(typeof record?.id === "string" ? { recordId: record.id } : {}),
     bytes,
   };
-  if (bytes <= SYNC_LINE_BYTES) return { ...payload, line };
-  const preview = truncateUtf8(String(line), SYNC_LINE_BYTES);
+  if (bytes <= SYNC_LINE_BYTES) return { ...payload, line: detachString(raw) };
+  const preview = truncateUtf8(raw, SYNC_LINE_BYTES);
   return { ...payload, truncated: true, preview: preview.text };
 }
 
@@ -2172,14 +2186,16 @@ function createExternalVirtualProcess(sessionId) {
     sendExternalBridgeHost({ op: "in", sessionId, line });
   };
   stdin.write = (chunk) => {
-    inputBuf += String(chunk ?? "");
-    let at = inputBuf.indexOf("\n");
-    while (at !== -1) {
-      const line = inputBuf.slice(0, at).replace(/\r$/, "");
-      inputBuf = inputBuf.slice(at + 1);
+    const buf = inputBuf + String(chunk ?? "");
+    let pos = 0;
+    for (;;) {
+      const at = buf.indexOf("\n", pos);
+      if (at === -1) break;
+      const line = buf.slice(pos, at).replace(/\r$/, "");
+      pos = at + 1;
       sendInputLine(line);
-      at = inputBuf.indexOf("\n");
     }
+    inputBuf = detachRemainder(buf, pos);
     return true;
   };
   stdin.end = (chunk) => {
@@ -2263,18 +2279,20 @@ function ensureExternalBridgeHost(env) {
       pos = at + 1;
       if (line) handleExternalBridgeHostFrame(line);
     }
-    externalBridgeHost.outBuf = pos > 0 ? buf.slice(pos) : buf;
+    externalBridgeHost.outBuf = detachRemainder(buf, pos);
   });
   child.stderr.setEncoding("utf8");
   child.stderr.on("data", (chunk) => {
-    externalBridgeHost.errBuf = `${externalBridgeHost.errBuf}${chunk}`.slice(-12_000);
+    externalBridgeHost.errBuf = appendBoundedTail(externalBridgeHost.errBuf, chunk, 12_000);
   });
   child.on("error", (error) => {
-    externalBridgeHost.errBuf = `${externalBridgeHost.errBuf}${error.message}\n`.slice(-12_000);
+    externalBridgeHost.errBuf = appendBoundedTail(externalBridgeHost.errBuf, `${error.message}\n`, 12_000);
   });
   child.on("exit", (code, signal) => {
     if (externalBridgeHost.proc === child) externalBridgeHost.proc = undefined;
     const tail = externalBridgeHost.errBuf.trim();
+    externalBridgeHost.outBuf = "";
+    externalBridgeHost.errBuf = "";
     const entries = [...externalBridgeHost.sessions.values()];
     externalBridgeHost.sessions.clear();
     for (const entry of entries) {
@@ -2386,13 +2404,13 @@ async function startProcess(session) {
         pos = at + 1;
         if (line) handleChildRecord(session, line);
       }
-      session.outBuf = pos > 0 ? buf.slice(pos) : buf;
+      session.outBuf = detachRemainder(buf, pos);
     });
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk) => {
       session.errBuf += chunk;
-      if (session.errBuf.length > 200_000) session.errBuf = session.errBuf.slice(-100_000);
-      session.lastError = session.errBuf.slice(-4_000);
+      if (session.errBuf.length > 200_000) session.errBuf = detachString(session.errBuf.slice(-100_000));
+      session.lastError = session.errBuf.length > 4_000 ? detachString(session.errBuf.slice(-4_000)) : detachString(session.errBuf);
       for (const conn of session.attached) send(conn, { type: "err", sessionId: session.id, text: chunk });
     });
     child.on("error", (error) => {
@@ -2406,6 +2424,8 @@ async function startProcess(session) {
       if (session.proc !== child) return;
       session.proc = undefined;
       session.loaded = false;
+      session.outBuf = "";
+      session.errBuf = "";
       session.backgroundWatch = false;
       session.pendingDialogs.clear();
       session.pendingPrompts?.clear();
@@ -2945,7 +2965,7 @@ function rememberLiveRecord(session, line, record) {
     session.liveReplayActive = false;
     return;
   }
-  session.liveReplay.push(line);
+  session.liveReplay.push(detachString(line));
   session.liveReplayBytes += bytes;
 }
 
@@ -3327,7 +3347,8 @@ function textOfMessage(message) {
 
 function clippedTitle(text) {
   const title = typeof text === "string" ? clip(titleWords(text).replace(/\s+/g, " ").trim(), 48) : "";
-  return title || undefined;
+  if (!title) return undefined;
+  return typeof text === "string" && text.length >= 4096 ? detachString(title) : title;
 }
 
 // Title scans read the whole file looking for `session_info` renames — too
@@ -3380,40 +3401,107 @@ async function titleOfFile(file) {
   }
 }
 
+const SCAN_TITLE_CHUNK_BYTES = 64 * 1024;
+const SCAN_TITLE_FIRST_LINE_CAP = 2 * 1024 * 1024;
+const SCAN_TITLE_RENAME_LINE_CAP = 64 * 1024;
+const SCAN_TITLE_SESSION_INFO_MARK = Buffer.from('"session_info"');
+const SCAN_TITLE_USER_MARK = Buffer.from('"user"');
+
 /** The title a session file would list for itself — its `session_info` name when
  *  it has one, else its first user message — the same precedence the session
  *  list uses. `undefined` when the file is missing, empty, or has no title yet. */
 async function scanFileTitle(file) {
-  let lines;
+  let fh;
   try {
-    lines = (await fsp.readFile(file, "utf8")).split("\n");
+    fh = await fsp.open(file, "r");
   } catch {
     return undefined;
   }
-  let header;
-  try {
-    header = JSON.parse(lines[0] ?? "");
-  } catch {}
-  if (header?.type === "pipi_external_session") {
-    return clippedTitle(header.name || header.firstMessage);
-  }
   let name;
   let firstMessage;
-  for (const line of lines) {
+  let lineIndex = 0;
+  const readBuf = Buffer.allocUnsafe(SCAN_TITLE_CHUNK_BYTES);
+  let carry = Buffer.alloc(0);
+  let skippingLine = false;
+
+  const inspectLine = (lineBuf) => {
+    const idx = lineIndex++;
+    if (!lineBuf.length) return false;
+    if (idx === 0) {
+      let header;
+      try {
+        header = JSON.parse(lineBuf.toString("utf8"));
+      } catch {}
+      if (header?.type === "pipi_external_session") {
+        name = header.name || header.firstMessage;
+        firstMessage = name || "__external__";
+        return true;
+      }
+      if (header?.type === "session_info" && typeof header.name === "string" && header.name) name = detachString(header.name);
+      if (!firstMessage && header?.type === "message" && header.message?.role === "user") {
+        const text = titleWords(textOfMessage(header.message));
+        if (text.trim()) firstMessage = detachString(text);
+      }
+      return Boolean(name && firstMessage);
+    }
+    const hasSessionInfo = lineBuf.includes(SCAN_TITLE_SESSION_INFO_MARK);
+    const maybeUser = !firstMessage && lineBuf.includes(SCAN_TITLE_USER_MARK);
+    if (!hasSessionInfo && !maybeUser) return false;
     let entry;
     try {
-      entry = JSON.parse(line);
+      entry = JSON.parse(lineBuf.toString("utf8"));
     } catch {
-      continue;
+      return false;
     }
-    if (entry?.type === "session_info" && typeof entry.name === "string" && entry.name) name = entry.name;
+    if (entry?.type === "session_info" && typeof entry.name === "string" && entry.name) name = detachString(entry.name);
     if (!firstMessage && entry?.type === "message" && entry.message?.role === "user") {
       const text = titleWords(textOfMessage(entry.message));
-      if (text.trim()) firstMessage = text;
+      if (text.trim()) firstMessage = detachString(text);
     }
-    if (name && firstMessage) break;
+    return Boolean(name && firstMessage);
+  };
+
+  try {
+    let offset = 0;
+    for (;;) {
+      const { bytesRead } = await fh.read(readBuf, 0, readBuf.length, offset);
+      if (bytesRead <= 0) break;
+      offset += bytesRead;
+      const chunk = readBuf.subarray(0, bytesRead);
+      let start = 0;
+      for (;;) {
+        const nl = chunk.indexOf(0x0a, start);
+        if (nl === -1) break;
+        if (skippingLine) {
+          skippingLine = false;
+          carry = Buffer.alloc(0);
+          lineIndex++;
+        } else {
+          const piece = chunk.subarray(start, nl);
+          const fullLine = carry.length ? Buffer.concat([carry, piece]) : piece;
+          carry = Buffer.alloc(0);
+          if (inspectLine(fullLine)) return clippedTitle(name || (firstMessage === "__external__" ? "" : firstMessage));
+        }
+        start = nl + 1;
+      }
+      const tail = chunk.subarray(start);
+      if (tail.length && !skippingLine) {
+        const cap = firstMessage ? SCAN_TITLE_RENAME_LINE_CAP : SCAN_TITLE_FIRST_LINE_CAP;
+        if (carry.length + tail.length > cap) {
+          carry = Buffer.alloc(0);
+          skippingLine = true;
+        } else {
+          carry = carry.length ? Buffer.concat([carry, tail]) : Buffer.from(tail);
+        }
+      }
+    }
+    if (!skippingLine && carry.length) inspectLine(carry);
+  } catch {
+    return undefined;
+  } finally {
+    await fh.close().catch(() => undefined);
   }
-  return clippedTitle(name || firstMessage);
+  return clippedTitle(name || (firstMessage === "__external__" ? "" : firstMessage));
 }
 
 /** The title follows the file: a session whose process moved conversations is
@@ -3567,7 +3655,7 @@ function onSettled(session, record) {
   const suppress = session.suppressStopDelivery;
   session.suppressStopDelivery = false;
   const answer = session.pendingAnswer || session.turnAnswer || (typeof record.errorMessage === "string" ? record.errorMessage : "") || "";
-  session.lastAnswer = answer;
+  session.lastAnswer = retainLastAnswer(answer);
   if (session.persona && !failed && !aborted) {
     const preview = safeLastPreview(answer);
     if (preview) session.lastPreview = preview;
@@ -4614,6 +4702,22 @@ function sniffImageDimensions(buf) {
   return undefined;
 }
 
+async function sniffImageFileDimensions(filePath, knownSize) {
+  let fh;
+  try {
+    fh = await fsp.open(filePath, "r");
+    const size = typeof knownSize === "number" && knownSize > 0 ? knownSize : (await fh.stat()).size;
+    if (!size) return undefined;
+    const buf = Buffer.allocUnsafe(Math.min(size, 65536));
+    const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
+    return sniffImageDimensions(buf.subarray(0, bytesRead));
+  } catch {
+    return undefined;
+  } finally {
+    await fh?.close().catch(() => undefined);
+  }
+}
+
 async function resolvePresentedFile(entry, baseCwd) {
   const obj = typeof entry === "string" ? { path: entry } : entry && typeof entry === "object" ? entry : {};
   const raw = typeof obj.path === "string" ? obj.path.trim() : "";
@@ -4640,15 +4744,7 @@ async function resolvePresentedFile(entry, baseCwd) {
   const exists = Boolean(st && st.isFile());
   let dims;
   if (exists && (ext === "png" || ext === "jpg" || ext === "jpeg" || ext === "gif" || ext === "webp")) {
-    let fh;
-    try {
-      fh = await fsp.open(resolved, "r");
-      const buf = Buffer.alloc(Math.min(st.size, 65536));
-      const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
-      dims = sniffImageDimensions(buf.subarray(0, bytesRead));
-    } catch {} finally {
-      await fh?.close().catch(() => undefined);
-    }
+    dims = await sniffImageFileDimensions(resolved, st.size);
   }
   return {
     path: resolved,
@@ -5746,7 +5842,7 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
       const entry = appendEdit(file, message, args.content, Date.now(), Math.max(latest?.timestamp || 0, message.timestamp + 1), snapshot.messages.findLast((item) => item.role === "user")?.timestamp);
       caller.editingMessage = true;
       caller.pendingAnswer = args.content;
-      caller.lastAnswer = args.content;
+      caller.lastAnswer = retainLastAnswer(args.content);
       const editedPreview = safeLastPreview(args.content);
       if (editedPreview) caller.lastPreview = editedPreview;
       if (sessionUnseen(caller)) ensureUnread(caller);
@@ -6041,10 +6137,7 @@ async function inlineImageAttachment(block) {
   if (typeof data !== "string" || !data.trim()) return undefined;
   try {
     const cache = await materializeMediaCache(data, mimeType);
-    let dims;
-    try {
-      dims = sniffImageDimensions(await fsp.readFile(cache.path));
-    } catch {}
+    const dims = await sniffImageFileDimensions(cache.path, cache.bytes);
     return {
       kind: "image",
       path: cache.path,
@@ -8055,7 +8148,7 @@ async function controlConnection(conn) {
       });
     }
     // One compaction per chunk: only the incomplete tail of the last record is kept.
-    if (pos > 0) buf = buf.slice(pos);
+    if (pos > 0) buf = detachRemainder(buf, pos);
   });
   // The send buffer emptied: coalesced `out` windows may be written again.
   conn.on("drain", () => {

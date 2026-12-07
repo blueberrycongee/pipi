@@ -30,9 +30,11 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import http from "node:http";
+import https from "node:https";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import { agentDirPath } from "./env-paths.mjs";
 import { connectDaemon } from "./daemon-client.mjs";
@@ -905,7 +907,11 @@ async function sshOnboardCommand(command) {
   }
 }
 
-const clip = (value, max) => String(value ?? "").replace(/\s+/g, " ").trim().slice(0, max);
+function detachString(value) {
+  return value.length === 0 ? "" : Buffer.from(value, "utf8").toString("utf8");
+}
+
+const clip = (value, max) => detachString(String(value ?? "").replace(/\s+/g, " ").trim().slice(0, max));
 
 function addDevice(intro, route, account, enrollment = {}) {
   mergeState();
@@ -1059,6 +1065,7 @@ function createSession(device) {
 
 function endSession(session) {
   if (!sessions.delete(session.sid)) return;
+  if (sessions.size === 0) clearPersonaAvatarCache();
   clearTimeout(session.graceTimer);
   for (const proc of session.procs.values()) killProc(proc);
   session.procs.clear();
@@ -1081,10 +1088,7 @@ function killProc(proc) {
   // SIGTERM, no already-queued frame can keep writing through its old authority.
   proc.retiring = true;
   try {
-    proc.child.stdin?.destroy();
-  } catch {}
-  try {
-    proc.child.kill();
+    proc.kill();
   } catch {}
 }
 
@@ -1253,7 +1257,7 @@ function clipPreview(value, max = LAST_PREVIEW_MAX_CHARS) {
     .replace(/\s+/g, " ")
     .trim();
   if (!cleaned) return undefined;
-  return cleaned.length > max ? `${cleaned.slice(0, Math.max(1, max - 1)).trimEnd()}…` : cleaned;
+  return detachString(cleaned.length > max ? `${cleaned.slice(0, Math.max(1, max - 1)).trimEnd()}…` : cleaned);
 }
 
 function avatarHashFor(avatarPath) {
@@ -1362,8 +1366,68 @@ function trackDaemonSession(info) {
   if (kind) void sendOfflinePushes(info, kind).catch(() => undefined);
 }
 
+function requestHttp(url, { method = "GET", headers, body, signal, timeoutMs } = {}) {
+  return new Promise((resolve, reject) => {
+    let target;
+    try {
+      target = new URL(url);
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    const transport = target.protocol === "https:" ? https : target.protocol === "http:" ? http : undefined;
+    if (!transport) {
+      reject(new Error(`Unsupported URL protocol "${target.protocol}"`));
+      return;
+    }
+    let settled = false;
+    const fail = (error) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    };
+    const req = transport.request(target, { method, headers }, (res) => {
+      const chunks = [];
+      let total = 0;
+      res.on("data", (chunk) => {
+        total += chunk.length;
+        if (total > 8 * 1024 * 1024) {
+          req.destroy(new Error("response is too large"));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      res.on("error", fail);
+      res.on("end", () => {
+        if (settled) return;
+        settled = true;
+        const text = Buffer.concat(chunks, total).toString("utf8");
+        const status = res.statusCode || 0;
+        resolve({
+          status,
+          ok: status >= 200 && status < 300,
+          text: async () => text,
+          json: async () => JSON.parse(text),
+        });
+      });
+    });
+    req.on("error", fail);
+    const abort = () => req.destroy(new Error("The operation was aborted"));
+    if (signal?.aborted) {
+      abort();
+      return;
+    }
+    signal?.addEventListener("abort", abort, { once: true });
+    req.on("close", () => signal?.removeEventListener("abort", abort));
+    if (timeoutMs) {
+      req.setTimeout(timeoutMs, () => req.destroy(new Error("The operation timed out")));
+    }
+    req.end(body);
+  });
+}
+
 async function postJson(url, body) {
-  const response = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  const response = await requestHttp(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
   if (!response.ok) throw new Error(`push relay answered ${response.status}`);
   return response.json().catch(() => ({}));
 }
@@ -1426,13 +1490,8 @@ async function forwardDaemonTool(args, session) {
   return reply.result;
 }
 
-/** The command line of a process kind, as `pi/sidecar.ts` builds it for the desktop app. */
+/** The command line of an agent process, as `pi/sidecar.ts` builds it for the desktop app. */
 function commandFor(kind, options, session) {
-  // The device's daemon link joins the session daemon with device authority, not the computer's (`kind` in `pipi-daemon.mjs`).
-  // Its read-only/full-control scope is host-owned state and is passed only as a launch argument — the phone cannot widen itself.
-  if (kind === "daemon") {
-    return { script: "daemon-link.mjs", args: ["--home", path.join(dataDir, "daemon"), "--kind", "device", "--client-scope", deviceScope(session), "--sync-events"], cwd: undefined };
-  }
   if (kind !== "agent") throw new RemoteError("invalid", `Unknown process kind "${kind}"`);
   // A direct agent is a write-capable process of its own, outside the session daemon's RPC gate.
   requireFullControl(session);
@@ -1450,39 +1509,8 @@ function commandFor(kind, options, session) {
   return { script: "external-agent.mjs", args: [JSON.stringify({ cwd, agentId, driver, customAgent, ...shared })], cwd };
 }
 
-function spawnProc(session, message) {
-  const pid = message.pid;
+function createProcessIO(session, pid, proc) {
   const send = (record) => session.reliable.send(record);
-  if (typeof pid !== "number" || session.procs.has(pid)) {
-    // A silent return leaves the device waiting on a `spawned` that never comes.
-    if (session.procs.has(pid)) send({ op: "exit", pid, error: `A process numbered ${pid} is already running`, reason: "invalid" });
-    return;
-  }
-  if (session.procs.size >= MAX_SESSION_PROCS) {
-    send({ op: "exit", pid, error: `This session already runs ${MAX_SESSION_PROCS} processes`, reason: "cap" });
-    return;
-  }
-  let command;
-  try {
-    command = commandFor(message.kind, message.options, session);
-  } catch (error) {
-    send({ op: "exit", pid, error: errorText(error), reason: errorReason(error) });
-    return;
-  }
-  // Tests stand a scripted agent in for the real launchers.
-  const script = (message.kind === "agent" && process.env.PIPI_REMOTE_TEST_AGENT) || path.join(__dirname, command.script);
-  let child;
-  try {
-    child = spawn(process.execPath, [script, ...command.args], { cwd: command.cwd, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
-  } catch (error) {
-    send({ op: "exit", pid, error: errorText(error), reason: "spawn_failed" });
-    return;
-  }
-  const proc = { child, kind: message.kind, pending: { stdout: "", stderr: "" }, flush: undefined };
-  session.procs.set(pid, proc);
-  // A device daemon link means sessions can change state now; the host monitor is
-  // what turns blocked/failed/unread transitions into offline E2EE pushes.
-  if (message.kind === "daemon") ensureDaemonMonitor();
   // An agent streams a record per token: coalesce over a short 16ms frame window (flushing early
   // past 16 KiB or on exit) to keep mobile radio wakeups and AES-GCM frame churn low.
   const flush = () => {
@@ -1497,32 +1525,257 @@ function spawnProc(session, message) {
       send({ op: stream, pid, data });
     }
   };
-  for (const stream of ["stdout", "stderr"]) {
-    child[stream].setEncoding("utf8");
-    child[stream].on("data", (chunk) => {
-      proc.pending[stream] += chunk;
+  let exited = false;
+  return {
+    send,
+    write(stream, chunk) {
+      if (exited) return;
+      const data = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      if (!data) return;
+      proc.pending[stream] += data;
       if (proc.pending.stdout.length + proc.pending.stderr.length >= STREAM_FLUSH_BYTES) {
         flush();
       } else if (!proc.flush) {
         proc.flush = setTimeout(flush, STREAM_COALESCE_MS);
         proc.flush.unref?.();
       }
+    },
+    finish(exit) {
+      if (exited) return;
+      exited = true;
+      flush();
+      if (session.procs.get(pid) === proc) session.procs.delete(pid);
+      send({ op: "exit", pid, ...exit });
+    },
+  };
+}
+
+function createDaemonProcessBridge({ home, clientScope, onStdout, onStderr, onExit }) {
+  let conn;
+  let killed = false;
+  let inputEnded = false;
+  let endsAtLineBreak = true;
+  let finalBreakWritten = false;
+  let orderly = false;
+  let pendingWrites = 0;
+  let exitReported = false;
+  let orderlyCloseTimer;
+  const abortConnect = new AbortController();
+  const queuedInput = [];
+
+  const reportExit = (exit) => {
+    if (exitReported) return;
+    exitReported = true;
+    onExit(exit);
+  };
+  const closeConn = () => {
+    if (conn && !conn.destroyed) conn.destroy();
+  };
+  const closeConnOrderly = () => {
+    if (!conn || conn.destroyed) return;
+    conn.end();
+    orderlyCloseTimer = setTimeout(() => closeConn(), 1_000);
+    orderlyCloseTimer.unref?.();
+  };
+  const finishInputIfFlushed = () => {
+    if (!inputEnded || pendingWrites > 0 || orderly || killed || !conn || conn.destroyed) return;
+    orderly = true;
+    closeConnOrderly();
+  };
+  const writeConn = (chunk) => {
+    if (!conn || conn.destroyed || killed || !chunk.length) return;
+    pendingWrites++;
+    conn.write(chunk, () => {
+      pendingWrites--;
+      finishInputIfFlushed();
     });
+  };
+  const appendFinalLineBreak = () => {
+    if (!inputEnded || endsAtLineBreak || finalBreakWritten || killed || !conn || conn.destroyed) return;
+    finalBreakWritten = true;
+    writeConn(Buffer.from([0x0a]));
+  };
+  const flushQueuedInput = () => {
+    for (const chunk of queuedInput.splice(0)) writeConn(chunk);
+    appendFinalLineBreak();
+    finishInputIfFlushed();
+  };
+
+  const start = async () => {
+    let channel;
+    try {
+      channel = await connectDaemon({ home, kind: "device", timeoutMs: 15_000, clientScope, syncEvents: true, raw: true, signal: abortConnect.signal });
+    } catch (error) {
+      if (killed) return;
+      onStderr(`daemon-link: ${error instanceof Error ? error.message : error}\n`);
+      reportExit({ code: 1, signal: null });
+      return;
+    }
+    if (killed) {
+      channel.close();
+      return;
+    }
+    conn = channel.conn;
+    if (!conn || conn.destroyed || conn.closed) {
+      reportExit({ code: 1, signal: null });
+      return;
+    }
+
+    const decoder = new StringDecoder("utf8");
+    const writeBytes = (chunk) => {
+      const text = decoder.write(chunk);
+      if (text) onStdout(text);
+    };
+    if (channel.staleDaemon) {
+      onStdout(
+        `${JSON.stringify({
+          type: "link",
+          staleDaemon: true,
+          daemonFingerprint: channel.daemonFingerprint,
+          expectedFingerprint: channel.expectedFingerprint,
+        })}\n`,
+      );
+    }
+    for (const chunk of channel.replayChunks ?? []) writeBytes(chunk);
+    conn.on("data", writeBytes);
+    conn.on("close", () => {
+      clearTimeout(orderlyCloseTimer);
+      if (killed) return;
+      const tail = decoder.end();
+      if (tail) onStdout(tail);
+      reportExit({ code: orderly ? 0 : 1, signal: null });
+    });
+    conn.on("error", () => {
+      if (killed) return;
+      closeConn();
+      reportExit({ code: 1, signal: null });
+    });
+    conn.resume();
+    flushQueuedInput();
+  };
+  void start();
+
+  return {
+    write(data) {
+      if (killed || inputEnded) return;
+      const chunk = Buffer.from(data, "utf8");
+      if (!chunk.length) return;
+      endsAtLineBreak = chunk[chunk.length - 1] === 0x0a;
+      if (!conn) queuedInput.push(chunk);
+      else writeConn(chunk);
+    },
+    end() {
+      if (killed || inputEnded) return;
+      inputEnded = true;
+      appendFinalLineBreak();
+      finishInputIfFlushed();
+    },
+    kill(signal = "SIGTERM") {
+      if (killed) return;
+      killed = true;
+      abortConnect.abort();
+      queuedInput.length = 0;
+      clearTimeout(orderlyCloseTimer);
+      closeConn();
+      queueMicrotask(() => reportExit({ code: null, signal }));
+    },
+  };
+}
+
+function spawnDaemonProc(session, message) {
+  const pid = message.pid;
+  const proc = { kind: "daemon", pending: { stdout: "", stderr: "" }, flush: undefined };
+  session.procs.set(pid, proc);
+  const io = createProcessIO(session, pid, proc);
+  // The bridge joins the session daemon with device authority, not the computer's (`kind` in `pipi-daemon.mjs`).
+  // Its read-only/full-control scope is host-owned state and is passed only as a launch property — the phone cannot widen itself.
+  const bridge = createDaemonProcessBridge({
+    home: path.join(dataDir, "daemon"),
+    clientScope: deviceScope(session),
+    onStdout: (data) => io.write("stdout", data),
+    onStderr: (data) => io.write("stderr", data),
+    onExit: (exit) => io.finish(exit),
+  });
+  proc.writeStdin = (data) => bridge.write(data);
+  proc.endStdin = () => bridge.end();
+  proc.kill = (signal) => bridge.kill(signal);
+  // A device daemon link means sessions can change state now; the host monitor is
+  // what turns blocked/failed/unread transitions into offline E2EE pushes.
+  ensureDaemonMonitor();
+  io.send({ op: "spawned", pid });
+}
+
+function spawnChildProc(session, message) {
+  const pid = message.pid;
+  const send = (record) => session.reliable.send(record);
+  let command;
+  try {
+    command = commandFor(message.kind, message.options, session);
+  } catch (error) {
+    send({ op: "exit", pid, error: errorText(error), reason: errorReason(error) });
+    return;
+  }
+  // Tests stand a scripted agent in for the real launchers.
+  const script = process.env.PIPI_REMOTE_TEST_AGENT || path.join(__dirname, command.script);
+  let child;
+  try {
+    child = spawn(process.execPath, [script, ...command.args], { cwd: command.cwd, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+  } catch (error) {
+    send({ op: "exit", pid, error: errorText(error), reason: "spawn_failed" });
+    return;
+  }
+  const proc = { child, kind: message.kind, pending: { stdout: "", stderr: "" }, flush: undefined };
+  session.procs.set(pid, proc);
+  const io = createProcessIO(session, pid, proc);
+  proc.writeStdin = (data) => {
+    if (child.stdin.destroyed) return;
+    try {
+      child.stdin.write(data);
+    } catch {}
+  };
+  proc.endStdin = () => {
+    if (child.stdin.destroyed) return;
+    try {
+      child.stdin.end();
+    } catch {}
+  };
+  proc.kill = (signal = "SIGTERM") => {
+    try {
+      child.stdin?.destroy();
+    } catch {}
+    try {
+      child.kill(signal);
+    } catch {}
+  };
+  for (const stream of ["stdout", "stderr"]) {
+    child[stream].setEncoding("utf8");
+    child[stream].on("data", (chunk) => io.write(stream, chunk));
   }
   child.stdin.on("error", () => {});
-  let exited = false;
-  const finish = (exit) => {
-    if (exited) return;
-    exited = true;
-    flush();
-    if (session.procs.get(pid) === proc) session.procs.delete(pid);
-    send({ op: "exit", pid, ...exit });
-  };
   // The device waits for this before it calls the process started.
-  child.on("spawn", () => send({ op: "spawned", pid }));
-  child.on("error", (error) => finish({ error: errorText(error), reason: errorReason(error) === "failed" ? "spawn_failed" : errorReason(error) }));
+  child.on("spawn", () => io.send({ op: "spawned", pid }));
+  child.on("error", (error) => io.finish({ error: errorText(error), reason: errorReason(error) === "failed" ? "spawn_failed" : errorReason(error) }));
   // `close`, not `exit`: the last of stdout has been read by then.
-  child.on("close", (code, signal) => finish({ code, signal }));
+  child.on("close", (code, signal) => io.finish({ code, signal }));
+}
+
+function spawnProc(session, message) {
+  const pid = message.pid;
+  const send = (record) => session.reliable.send(record);
+  if (typeof pid !== "number" || session.procs.has(pid)) {
+    // A silent return leaves the device waiting on a `spawned` that never comes.
+    if (session.procs.has(pid)) send({ op: "exit", pid, error: `A process numbered ${pid} is already running`, reason: "invalid" });
+    return;
+  }
+  if (session.procs.size >= MAX_SESSION_PROCS) {
+    send({ op: "exit", pid, error: `This session already runs ${MAX_SESSION_PROCS} processes`, reason: "cap" });
+    return;
+  }
+  if (message.kind === "daemon") {
+    spawnDaemonProc(session, message);
+    return;
+  }
+  spawnChildProc(session, message);
 }
 
 // ── Calls a device makes ──────────────────────────────────────────────────────────
@@ -1608,6 +1861,8 @@ function isSessionFile(file) {
 }
 
 const SESSION_FILE_MAX_BYTES = 64 * 1024 * 1024;
+const SESSION_FILE_READ_CHUNK_MIN_BYTES = 4 * 1024;
+const SESSION_FILE_READ_CHUNK_MAX_BYTES = 256 * 1024;
 
 function sameInode(one, two) {
   if (one.dev !== two.dev) return false;
@@ -1631,15 +1886,25 @@ async function readSessionFile(file) {
     if (!stat.isFile() || stat.size > SESSION_FILE_MAX_BYTES || !after?.isFile() || after.isSymbolicLink() || !sameInode(before, stat) || !sameInode(after, stat)) {
       throw new RemoteError(stat.size > SESSION_FILE_MAX_BYTES ? "too_large" : "forbidden", stat.size > SESSION_FILE_MAX_BYTES ? "Session files over 64 MiB cannot be read on a phone" : "Not a session file");
     }
-    const buffer = Buffer.alloc(SESSION_FILE_MAX_BYTES + 1);
-    let offset = 0;
-    while (offset <= SESSION_FILE_MAX_BYTES) {
-      const { bytesRead } = await handle.read(buffer, offset, SESSION_FILE_MAX_BYTES + 1 - offset, null);
-      if (!bytesRead) break;
-      offset += bytesRead;
+    const chunkSize = Math.min(SESSION_FILE_READ_CHUNK_MAX_BYTES, Math.max(SESSION_FILE_READ_CHUNK_MIN_BYTES, stat.size + 1));
+    const chunks = [];
+    let total = 0;
+    while (total <= SESSION_FILE_MAX_BYTES) {
+      const length = Math.min(chunkSize, SESSION_FILE_MAX_BYTES + 1 - total);
+      const chunk = Buffer.alloc(length);
+      let bytesInChunk = 0;
+      while (bytesInChunk < length) {
+        const { bytesRead } = await handle.read(chunk, bytesInChunk, length - bytesInChunk, null);
+        if (!bytesRead) break;
+        bytesInChunk += bytesRead;
+      }
+      if (!bytesInChunk) break;
+      total += bytesInChunk;
+      if (total > SESSION_FILE_MAX_BYTES) throw new RemoteError("too_large", "Session files over 64 MiB cannot be read on a phone");
+      chunks.push(bytesInChunk === length ? chunk : chunk.subarray(0, bytesInChunk));
     }
-    if (offset > SESSION_FILE_MAX_BYTES) throw new RemoteError("too_large", "Session files over 64 MiB cannot be read on a phone");
-    return buffer.subarray(0, offset).toString("utf8");
+    const bytes = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total);
+    return bytes.toString("utf8");
   } finally {
     await handle.close().catch(() => undefined);
   }
@@ -1666,7 +1931,7 @@ const PERSONA_AVATAR_TYPES = new Map([
   [".gif", "image/gif"],
 ]);
 const PERSONA_AVATAR_CACHE_ENTRIES = 8;
-const PERSONA_AVATAR_CACHE_BYTES = 16 * 1024 * 1024;
+const PERSONA_AVATAR_CACHE_BYTES = 4 * 1024 * 1024;
 const personaAvatarCache = new Map();
 let personaAvatarCacheBytes = 0;
 
@@ -1877,6 +2142,11 @@ function cachedPersonaAvatar(key) {
   personaAvatarCache.delete(key);
   personaAvatarCache.set(key, hit);
   return hit.payload;
+}
+
+function clearPersonaAvatarCache() {
+  personaAvatarCache.clear();
+  personaAvatarCacheBytes = 0;
 }
 
 function rememberPersonaAvatar(key, payload) {
@@ -2147,12 +2417,12 @@ function handleMessage(session, message) {
       // Daemon links stay writable here because the session daemon enforces the same scope per RPC.
       if (proc?.retiring) return;
       if (proc?.kind === "agent" && deviceScope(session) !== CLIENT_SCOPE_FULL_CONTROL) return;
-      if (proc && typeof message.data === "string" && message.data.length <= MAX_STDIN_CHARS && !proc.child.stdin.destroyed) proc.child.stdin.write(message.data);
+      if (proc && typeof message.data === "string" && message.data.length <= MAX_STDIN_CHARS) proc.writeStdin(message.data);
       return;
     }
     case "end": {
       const proc = session.procs.get(message.pid);
-      if (proc && !proc.retiring && !proc.child.stdin.destroyed) proc.child.stdin.end();
+      if (proc && !proc.retiring) proc.endStdin();
       return;
     }
     case "kill": {
@@ -2551,7 +2821,7 @@ let trustSyncTimer;
 
 async function cloudApi(pathname, method = "GET", body) {
   if (!cloud.url || !cloud.token) throw new Error("cloud is not configured");
-  const response = await fetch(`${cloud.url}${pathname}`, {
+  const response = await requestHttp(`${cloud.url}${pathname}`, {
     method,
     headers: { authorization: `Bearer ${cloud.token}`, ...(body !== undefined ? { "content-type": "application/json" } : {}) },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
@@ -2824,9 +3094,7 @@ async function refreshCloudHealth() {
   const started = Date.now();
   cloudHealth = { ...cloudHealth, probing: true };
   try {
-    const abort = new AbortController();
-    const timer = setTimeout(() => abort.abort(), 4_000);
-    const response = await fetch(`${url}/healthz`, { signal: abort.signal, cache: "no-store" }).finally(() => clearTimeout(timer));
+    const response = await requestHttp(`${url}/healthz`, { timeoutMs: 4_000 });
     const body = await response.json().catch(() => ({}));
     if (url !== cloud.url) return;
     cloudHealth = {
@@ -3137,9 +3405,11 @@ function handleControlConnection(conn) {
   });
   conn.on("data", (chunk) => {
     buffer += chunk;
+    let consumed = false;
     for (let end = buffer.indexOf("\n"); end !== -1; end = buffer.indexOf("\n")) {
       const line = buffer.slice(0, end).trim();
       buffer = buffer.slice(end + 1);
+      consumed = true;
       if (!line) continue;
       let command;
       try {
@@ -3164,6 +3434,7 @@ function handleControlConnection(conn) {
         writeControl(conn, { type: "error", message: errorText(error) });
       }
     }
+    if (consumed) buffer = detachString(buffer);
   });
 }
 
@@ -3366,9 +3637,11 @@ let stdinBuffer = "";
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (chunk) => {
   stdinBuffer += chunk;
+  let consumed = false;
   for (let end = stdinBuffer.indexOf("\n"); end !== -1; end = stdinBuffer.indexOf("\n")) {
     const line = stdinBuffer.slice(0, end).trim();
     stdinBuffer = stdinBuffer.slice(end + 1);
+    consumed = true;
     if (!line) continue;
     try {
       handleCommand(JSON.parse(line));
@@ -3376,6 +3649,7 @@ process.stdin.on("data", (chunk) => {
       emit({ type: "error", message: errorText(error) });
     }
   }
+  if (consumed) stdinBuffer = detachString(stdinBuffer);
 });
 // Managed mode keeps the original contract: the desktop closing stdin ends the
 // host. Standalone mode deliberately does not — a bridge/window may come and go

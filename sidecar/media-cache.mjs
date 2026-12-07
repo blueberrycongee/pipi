@@ -9,8 +9,19 @@
 // draw rather than an empty image block (`imageBlocksOf` in `pi/transcript.ts`
 // keeps a block by its data or by its path).
 import crypto from "node:crypto";
+import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
+
+function sha256FileStream(file) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash("sha256");
+    const stream = fs.createReadStream(file, { highWaterMark: 64 * 1024 });
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.once("error", reject);
+    stream.once("end", () => resolve(hash.digest("hex")));
+  });
+}
 
 /** The cache directory a pipi home owns. */
 export function mediaCacheDirFor(home) {
@@ -45,7 +56,7 @@ export function createFileFactsCache({ max = 256, hashFile, statFile, now = Date
   const retryMs = Math.max(0, Number(hashRetryMs) || 0);
   const entries = new Map();
   const statOf = statFile ?? ((file) => fsp.stat(file));
-  const hashOf = hashFile ?? (async (file) => crypto.createHash("sha256").update(await fsp.readFile(file)).digest("hex"));
+  const hashOf = hashFile ?? sha256FileStream;
   const counters = { hits: 0, misses: 0, evictions: 0 };
 
   /** Whether a cached entry still describes the file the stat just saw. */

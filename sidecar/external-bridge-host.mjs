@@ -10,6 +10,7 @@
 // adapters here — rather than inside pipi-daemon — preserves the control plane's
 // crash isolation while replacing N resident bridge processes with one host.
 import { AsyncLocalStorage } from "node:async_hooks";
+import { detachRemainder } from "./env-paths.mjs";
 import { createExternalAgentSession } from "./external-agent.mjs";
 
 const IDLE_MS = Number(process.env.PIPI_EXTERNAL_HOST_IDLE_MS) > 0 ? Number(process.env.PIPI_EXTERNAL_HOST_IDLE_MS) : 30_000;
@@ -162,11 +163,13 @@ for (const sig of ["SIGHUP", "SIGINT", "SIGTERM"]) {
 let stdinBuf = "";
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (chunk) => {
-  stdinBuf += chunk;
-  let at = stdinBuf.indexOf("\n");
-  while (at !== -1) {
-    const line = stdinBuf.slice(0, at).replace(/\r$/, "");
-    stdinBuf = stdinBuf.slice(at + 1);
+  const buf = stdinBuf + chunk;
+  let pos = 0;
+  for (;;) {
+    const at = buf.indexOf("\n", pos);
+    if (at === -1) break;
+    const line = buf.slice(pos, at).replace(/\r$/, "");
+    pos = at + 1;
     if (line.trim()) {
       try {
         handleRecord(JSON.parse(line));
@@ -174,8 +177,8 @@ process.stdin.on("data", (chunk) => {
         hostError(`external-bridge-host[${process.pid}] bad command: ${errorText(error)}`);
       }
     }
-    at = stdinBuf.indexOf("\n");
   }
+  stdinBuf = detachRemainder(buf, pos);
 });
 process.stdin.on("end", () => shutdown(0));
 armIdleTimer();

@@ -45,7 +45,7 @@ import {
   toUsage,
   ZERO_USAGE,
 } from "./agent-usage.mjs";
-import { agentAuthEnv, childEnv, ensureDir, externalSessionsDir, killProcessTree, resolveAgentApiKey, resolveBinary, resolveMcpStdioCommand, shellForCommand, spawnBinary, pipiNodeExecutable } from "./env-paths.mjs";
+import { agentAuthEnv, childEnv, detachRemainder, detachSlice, detachString, ensureDir, externalSessionsDir, killProcessTree, resolveAgentApiKey, resolveBinary, resolveMcpStdioCommand, shellForCommand, spawnBinary, pipiNodeExecutable } from "./env-paths.mjs";
 import { materializeMediaCache, mediaCacheDirFor } from "./media-cache.mjs";
 import { titleWords } from "./session-index.mjs";
 
@@ -611,7 +611,34 @@ const memoryTrimmedMessages = new WeakSet();
 
 function trimMemoryText(text, limit = MEMORY_TOOL_OUTPUT_CHARS) {
   if (typeof text !== "string" || text.length <= limit) return text;
-  return `${text.slice(0, limit)}\n… [trimmed in memory; the complete output is in the session file]`;
+  return `${detachString(text.slice(0, limit))}\n… [trimmed in memory; the complete output is in the session file]`;
+}
+
+function trimMemoryStringsDeep(value, limit = MEMORY_TOOL_OUTPUT_CHARS, depth = 0) {
+  if (!value || typeof value !== "object" || depth > 4) return false;
+  let changed = false;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      const item = value[i];
+      if (typeof item === "string" && item.length > limit) {
+        value[i] = trimMemoryText(item, limit);
+        changed = true;
+      } else if (item && typeof item === "object" && trimMemoryStringsDeep(item, limit, depth + 1)) {
+        changed = true;
+      }
+    }
+    return changed;
+  }
+  for (const key of Object.keys(value)) {
+    const item = value[key];
+    if (typeof item === "string" && item.length > limit) {
+      value[key] = trimMemoryText(item, limit);
+      changed = true;
+    } else if (item && typeof item === "object" && trimMemoryStringsDeep(item, limit, depth + 1)) {
+      changed = true;
+    }
+  }
+  return changed;
 }
 
 /** Where this bridge's copies of image bytes live: the daemon's own cache, or the default home's when run alone. */
@@ -696,15 +723,30 @@ async function trimMediaDataForMemory(block) {
  */
 async function trimMessageForMemory(message) {
   if (!message || typeof message !== "object" || memoryTrimmedMessages.has(message)) return false;
-  // Assistant messages carrying tool calls can still have a `background` flag
-  // cleared when the late result lands; leave those objects fully intact.
-  if (message.role === "assistant" && Array.isArray(message.content) && message.content.some((block) => block?.type === "toolCall")) return false;
+  // Assistant messages carrying still-running background tool calls can have
+  // their `background` flag cleared when the late result lands; leave those
+  // objects intact until the background call settles.
+  if (message.role === "assistant" && Array.isArray(message.content) && message.content.some((block) => block?.type === "toolCall" && block.background)) return false;
   let changed = false;
-  if (message.role === "toolResult" && Array.isArray(message.content)) {
+  if (message.role === "toolResult") {
+    if (Array.isArray(message.content)) {
+      for (const block of message.content) {
+        if (block?.type === "text" && typeof block.text === "string" && block.text.length > MEMORY_TOOL_OUTPUT_CHARS) {
+          block.text = trimMemoryText(block.text);
+          changed = true;
+        }
+      }
+    }
+    if (message.details && typeof message.details === "object") {
+      if (trimMemoryStringsDeep(message.details, MEMORY_TOOL_OUTPUT_CHARS)) changed = true;
+    }
+  } else if (message.role === "assistant" && Array.isArray(message.content)) {
     for (const block of message.content) {
-      if (block?.type === "text" && typeof block.text === "string" && block.text.length > MEMORY_TOOL_OUTPUT_CHARS) {
-        block.text = trimMemoryText(block.text);
+      if (block?.type === "thinking" && typeof block.thinking === "string" && block.thinking.length > MEMORY_TOOL_OUTPUT_CHARS) {
+        block.thinking = trimMemoryText(block.thinking);
         changed = true;
+      } else if (block?.type === "toolCall" && block.arguments && typeof block.arguments === "object") {
+        if (trimMemoryStringsDeep(block.arguments, MEMORY_TOOL_OUTPUT_CHARS)) changed = true;
       }
     }
   }
@@ -889,7 +931,7 @@ function sessionHeader() {
     nativeThreadId,
     cwd,
     name: sessionName,
-    firstMessage: titleWords(firstText).slice(0, 240),
+    firstMessage: detachSlice(titleWords(firstText), 0, 240),
     model: currentModel,
     thinkingLevel,
     usageBaseline,
@@ -1151,15 +1193,55 @@ function flushExternalSessionSync() {
   if (!appendInFlight?.writing) closeAppendHandleSync();
 }
 
+const SESSION_LOAD_CHUNK_BYTES = 256 * 1024;
+
+async function readSessionJsonlStream(targetPath, onLine) {
+  const fh = await fsp.open(targetPath, "r");
+  const chunkBuf = Buffer.allocUnsafe(SESSION_LOAD_CHUNK_BYTES);
+  let carry = Buffer.alloc(0);
+  let totalBytes = 0;
+  let headerBytes = -1;
+  try {
+    let offset = 0;
+    for (;;) {
+      const { bytesRead } = await fh.read(chunkBuf, 0, chunkBuf.length, offset);
+      if (bytesRead <= 0) break;
+      offset += bytesRead;
+      totalBytes += bytesRead;
+      const chunk = chunkBuf.subarray(0, bytesRead);
+      let start = 0;
+      for (;;) {
+        const nl = chunk.indexOf(0x0a, start);
+        if (nl === -1) break;
+        const piece = chunk.subarray(start, nl);
+        const lineBuf = carry.length ? Buffer.concat([carry, piece]) : piece;
+        if (headerBytes < 0) headerBytes = lineBuf.length + 1;
+        carry = Buffer.alloc(0);
+        if (lineBuf.length) onLine(lineBuf.toString("utf8"));
+        start = nl + 1;
+      }
+      const tail = chunk.subarray(start);
+      if (tail.length) {
+        carry = carry.length ? Buffer.concat([carry, tail]) : Buffer.from(tail);
+      }
+    }
+    if (carry.length) {
+      if (headerBytes < 0) headerBytes = carry.length;
+      onLine(carry.toString("utf8"));
+    }
+  } finally {
+    await fh.close().catch(() => undefined);
+  }
+  return { totalBytes, headerBytes: headerBytes < 0 ? 0 : headerBytes };
+}
+
 async function loadExternalSession(targetPath) {
   cancelSaveSoon();
   await closeAppendHandle();
-  const raw = await fsp.readFile(targetPath, "utf8");
-  const lines = raw.split("\n").filter(Boolean);
   const loadedMessages = [];
   const loadedUsage = [];
   let header = undefined;
-  for (const line of lines) {
+  const { totalBytes, headerBytes } = await readSessionJsonlStream(targetPath, (line) => {
     const parsed = JSON.parse(line);
     if (parsed.type === "pipi_external_session") {
       header = parsed;
@@ -1171,7 +1253,7 @@ async function loadExternalSession(targetPath) {
       // Standard Pi session file opened while an external agent is active!
       header = { id: parsed.id, name: undefined, nativeThreadId: undefined };
     }
-  }
+  });
   sessionFile = targetPath;
   sessionId = header?.id || path.basename(targetPath, ".jsonl");
   sessionName = header?.name;
@@ -1229,13 +1311,11 @@ async function loadExternalSession(targetPath) {
   // The file already holds what was loaded: appends continue from there, and
   // the next structural header difference (a Pi header, a driver switch) falls
   // back to a rewrite.
-  const headerBreak = raw.indexOf("\n");
-  const headerBytes = raw ? Buffer.byteLength(headerBreak < 0 ? raw : raw.slice(0, headerBreak + 1), "utf8") : 0;
   flushed = {
     key: stableHeaderKey(header || {}),
     messages: loadedMessages.length,
     usage: loadedUsage.length,
-    bytes: Buffer.byteLength(raw),
+    bytes: totalBytes,
     headerBytes,
   };
   if (messagesDirty && sessionFile) {
@@ -2039,21 +2119,24 @@ function spawnJsonlProcess(bin, args, extraEnv, onLine, stdinPayload) {
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
     child.stdout.on("data", (chunk) => {
-      stdoutBuf += chunk;
-      let nl = stdoutBuf.indexOf("\n");
-      while (nl !== -1) {
-        const line = stdoutBuf.slice(0, nl).replace(/\r$/, "");
-        stdoutBuf = stdoutBuf.slice(nl + 1);
+      const buf = stdoutBuf + chunk;
+      let pos = 0;
+      for (;;) {
+        const nl = buf.indexOf("\n", pos);
+        if (nl === -1) break;
+        const line = buf.slice(pos, nl).replace(/\r$/, "");
+        pos = nl + 1;
         if (line.trim()) {
           try {
             onLine(JSON.parse(line));
           } catch {}
         }
-        nl = stdoutBuf.indexOf("\n");
       }
+      stdoutBuf = detachRemainder(buf, pos);
     });
     child.stderr.on("data", (chunk) => {
-      stderrBuf = (stderrBuf + chunk).slice(-8000);
+      const next = stderrBuf + chunk;
+      stderrBuf = next.length > 8000 ? detachString(next.slice(-8000)) : next;
     });
     child.on("error", (err) => {
       activeChild = undefined;
@@ -2129,11 +2212,13 @@ function probeClaudeInitialization(bin) {
     let buf = "";
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => {
-      buf += chunk;
-      let nl = buf.indexOf("\n");
-      while (nl !== -1) {
-        const line = buf.slice(0, nl).trim();
-        buf = buf.slice(nl + 1);
+      const combined = buf + chunk;
+      let pos = 0;
+      for (;;) {
+        const nl = combined.indexOf("\n", pos);
+        if (nl === -1) break;
+        const line = combined.slice(pos, nl).trim();
+        pos = nl + 1;
         if (line) {
           try {
             const msg = JSON.parse(line);
@@ -2142,8 +2227,8 @@ function probeClaudeInitialization(bin) {
             }
           } catch {}
         }
-        nl = buf.indexOf("\n");
       }
+      buf = detachRemainder(combined, pos);
     });
     child.on("error", () => finish(undefined));
     child.on("close", () => finish(undefined));
@@ -2657,7 +2742,8 @@ function handleCodexNotification(msg) {
     const id = String(params.itemId || params.item_id || "");
     const delta = typeof params.delta === "string" ? params.delta : "";
     if (id && delta) {
-      const next = ((active.streamedToolOutput.get(id) || "") + delta).slice(-MEMORY_TOOL_OUTPUT_CHARS);
+      const combined = (active.streamedToolOutput.get(id) || "") + delta;
+      const next = combined.length > MEMORY_TOOL_OUTPUT_CHARS ? detachString(combined.slice(-MEMORY_TOOL_OUTPUT_CHARS)) : combined;
       active.streamedToolOutput.set(id, next);
       stream.toolUpdate(id, next);
     }
@@ -2675,30 +2761,33 @@ function handleCodexNotification(msg) {
       if (typeof item.text === "string" && item.text) {
         const seen = active.streamedText.get(id) || "";
         if (!seen) {
-          active.streamedText.set(id, item.text);
+          if (!isCompleted) active.streamedText.set(id, item.text);
           stream.textDelta(item.text);
         } else if (item.text.startsWith(seen) && item.text.length > seen.length) {
-          active.streamedText.set(id, item.text);
+          if (!isCompleted) active.streamedText.set(id, item.text);
           stream.textDelta(item.text.slice(seen.length));
         }
       }
+      if (isCompleted) active.streamedText.delete(id);
     } else if (type === "reasoning") {
       const full = codexReasoningText(item);
       if (full) {
         const seen = active.streamedReasoning.get(id) || "";
         if (!seen) {
-          active.streamedReasoning.set(id, full);
+          if (!isCompleted) active.streamedReasoning.set(id, full);
           stream.thinkDelta(full);
         } else if (full.startsWith(seen) && full.length > seen.length) {
-          active.streamedReasoning.set(id, full);
+          if (!isCompleted) active.streamedReasoning.set(id, full);
           stream.thinkDelta(full.slice(seen.length));
         }
       }
+      if (isCompleted) active.streamedReasoning.delete(id);
     } else if (type === "commandExecution" || type === "command_execution") {
       const cmd = Array.isArray(item.command) ? item.command.join(" ") : String(item.command || "");
       stream.toolStart(id, "bash", { command: cmd, ...(item.cwd ? { cwd: item.cwd } : {}) });
       if (isCompleted) {
         const output = item.aggregatedOutput ?? item.aggregated_output ?? active.streamedToolOutput.get(id) ?? "";
+        active.streamedToolOutput.delete(id);
         const exitCode = item.exitCode ?? item.exit_code;
         const isError = item.status === "failed" || item.status === "declined" || (typeof exitCode === "number" && exitCode !== 0);
         stream.toolEnd(id, output, isError);
@@ -2711,6 +2800,7 @@ function handleCodexNotification(msg) {
           changes.map((c) => `${c?.kind?.type || c?.kind || "edit"}: ${c?.path || ""}`).join("\n") ||
           active.streamedToolOutput.get(id) ||
           "";
+        active.streamedToolOutput.delete(id);
         const isError = item.status === "failed" || item.status === "declined";
         stream.toolEnd(id, summary, isError);
       }
@@ -2742,13 +2832,14 @@ function handleCodexNotification(msg) {
       if (typeof item.text === "string" && item.text) {
         const seen = active.streamedPlan.get(id) || "";
         if (!seen) {
-          active.streamedPlan.set(id, item.text);
+          if (!isCompleted) active.streamedPlan.set(id, item.text);
           stream.textDelta(item.text);
         } else if (item.text.startsWith(seen) && item.text.length > seen.length) {
-          active.streamedPlan.set(id, item.text);
+          if (!isCompleted) active.streamedPlan.set(id, item.text);
           stream.textDelta(item.text.slice(seen.length));
         }
       }
+      if (isCompleted) active.streamedPlan.delete(id);
     } else if (type === "todoList" || type === "todo_list") {
       stream.toolStart(id, "todo_list", {});
       if (isCompleted) {
@@ -3402,7 +3493,7 @@ const ACP_RECENT_PRIORITY_KEYS = ["question", "message", "title", "text", "promp
 function compactAcpRecentRawInput(value, depth = 0) {
   if (value === undefined || value === null) return value;
   if (typeof value === "string") {
-    return value.length > ACP_RECENT_RAW_INPUT_STR_LIMIT ? `${value.slice(0, ACP_RECENT_RAW_INPUT_STR_LIMIT)}…` : value;
+    return value.length > ACP_RECENT_RAW_INPUT_STR_LIMIT ? `${detachString(value.slice(0, ACP_RECENT_RAW_INPUT_STR_LIMIT))}…` : value;
   }
   if (typeof value !== "object") return value;
   if (depth >= 2) return "[…]";
@@ -3889,6 +3980,87 @@ function messagePlainText(msg) {
  * eviction). Anchors on the last saved assistant reply (or user prompt) so
  * existing messages are never duplicated.
  */
+const AGY_RECONCILE_CHUNK_BYTES = 256 * 1024;
+const AGY_PLANNER_RESPONSE_MARK = Buffer.from('"PLANNER_RESPONSE"');
+const AGY_USER_INPUT_MARK = Buffer.from('"USER_INPUT"');
+const AGY_TYPE_FIELD_MARK = Buffer.from('"type"');
+
+function readAgyReconcileSteps(filePath) {
+  const steps = [];
+  let fd;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const chunkBuf = Buffer.allocUnsafe(AGY_RECONCILE_CHUNK_BYTES);
+    let carry = Buffer.alloc(0);
+    let skippingLine = false;
+    let offset = 0;
+
+    const parseCandidate = (lineBuf) => {
+      if (!lineBuf.length) return;
+      if (!lineBuf.includes(AGY_PLANNER_RESPONSE_MARK) && !lineBuf.includes(AGY_USER_INPUT_MARK)) return;
+      try {
+        const parsed = JSON.parse(lineBuf.toString("utf8"));
+        if (!parsed || typeof parsed !== "object") return;
+        if (parsed.type !== "PLANNER_RESPONSE" && parsed.type !== "USER_INPUT") return;
+        steps.push({
+          type: parsed.type,
+          status: parsed.status,
+          content: parsed.content,
+          thinking: parsed.thinking,
+          created_at: parsed.created_at,
+        });
+      } catch {}
+    };
+
+    for (;;) {
+      const bytesRead = fs.readSync(fd, chunkBuf, 0, chunkBuf.length, offset);
+      if (bytesRead <= 0) break;
+      offset += bytesRead;
+      const chunk = chunkBuf.subarray(0, bytesRead);
+      let start = 0;
+      for (;;) {
+        const nl = chunk.indexOf(0x0a, start);
+        if (nl === -1) break;
+        if (skippingLine) {
+          skippingLine = false;
+          carry = Buffer.alloc(0);
+        } else {
+          const piece = chunk.subarray(start, nl);
+          const lineBuf = carry.length ? Buffer.concat([carry, piece]) : piece;
+          carry = Buffer.alloc(0);
+          parseCandidate(lineBuf);
+        }
+        start = nl + 1;
+      }
+      const tail = chunk.subarray(start);
+      if (tail.length && !skippingLine) {
+        const nextCarry = carry.length ? Buffer.concat([carry, tail]) : Buffer.from(tail);
+        if (
+          nextCarry.length >= AGY_RECONCILE_CHUNK_BYTES &&
+          nextCarry.includes(AGY_TYPE_FIELD_MARK) &&
+          !nextCarry.includes(AGY_PLANNER_RESPONSE_MARK) &&
+          !nextCarry.includes(AGY_USER_INPUT_MARK)
+        ) {
+          carry = Buffer.alloc(0);
+          skippingLine = true;
+        } else {
+          carry = nextCarry;
+        }
+      }
+    }
+    if (!skippingLine && carry.length) parseCandidate(carry);
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+  }
+  return steps;
+}
+
 function reconcileAgyTranscript(loadedMessages, acpId) {
   if (!Array.isArray(loadedMessages) || loadedMessages.length === 0) return false;
   if (!acpId || !AGY_NATIVE_ID.test(acpId)) return false;
@@ -3899,22 +4071,8 @@ function reconcileAgyTranscript(loadedMessages, acpId) {
   const file = full || compact;
   if (!file || file.info.size <= 0 || file.info.size > AGY_MAX_RECONCILE_BYTES) return false;
 
-  let raw;
-  try {
-    raw = fs.readFileSync(file.path, "utf8");
-  } catch {
-    return false;
-  }
-  const steps = [];
-  for (const line of raw.split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    try {
-      const parsed = JSON.parse(trimmed);
-      if (parsed && typeof parsed === "object") steps.push(parsed);
-    } catch {}
-  }
-  if (!steps.length) return false;
+  const steps = readAgyReconcileSteps(file.path);
+  if (!steps || !steps.length) return false;
 
   const existingAssistantTexts = new Set();
   let lastAssistantText = "";
@@ -4393,7 +4551,7 @@ function acpStderrTail() {
   if (tail.length <= 2000) return tail;
   const cut = tail.slice(-2000);
   const nl = cut.indexOf("\n");
-  return `…${nl === -1 ? cut : cut.slice(nl + 1)}`;
+  return `…${detachString(nl === -1 ? cut : cut.slice(nl + 1))}`;
 }
 
 function acpRequest(method, params, timeoutMs = 60_000) {
@@ -4880,7 +5038,7 @@ function handleAcpPermission(msg) {
   showAcpDialog(msg.id, {
     method: "confirm",
     title: title || "Allow external agent action?",
-    message: JSON.stringify(rawInput ?? {}, null, 2).slice(0, 1200),
+    message: detachSlice(JSON.stringify(rawInput ?? {}, null, 2), 0, 1200),
   }, ({ cancelled, confirmed }) => {
     if (cancelled) return acpPermissionResult();
     return acpPermissionResult(confirmed === true ? allow : reject);
@@ -5124,15 +5282,18 @@ function spawnAcp(bin) {
   child.stdout.setEncoding("utf8");
   child.stderr.setEncoding("utf8");
   child.stderr.on("data", (c) => {
-    acpErrBuf = (acpErrBuf + c).slice(-6000);
+    const next = acpErrBuf + c;
+    acpErrBuf = next.length > 6000 ? detachString(next.slice(-6000)) : next;
   });
   child.stdout.on("data", (chunk) => {
     acpLastOutAt = Date.now();
-    acpOutBuf += chunk;
-    let nl = acpOutBuf.indexOf("\n");
-    while (nl !== -1) {
-      const line = acpOutBuf.slice(0, nl).replace(/\r$/, "");
-      acpOutBuf = acpOutBuf.slice(nl + 1);
+    const buf = acpOutBuf + chunk;
+    let pos = 0;
+    for (;;) {
+      const nl = buf.indexOf("\n", pos);
+      if (nl === -1) break;
+      const line = buf.slice(pos, nl).replace(/\r$/, "");
+      pos = nl + 1;
       if (line.trim()) {
         try {
           const msg = JSON.parse(line);
@@ -5164,8 +5325,8 @@ function spawnAcp(bin) {
           }
         } catch {}
       }
-      nl = acpOutBuf.indexOf("\n");
     }
+    acpOutBuf = detachRemainder(buf, pos);
   });
   const drop = (cause, signal) => {
     if (acpChild !== child) return;
@@ -5178,6 +5339,8 @@ function spawnAcp(bin) {
     if (activeChild === child) activeChild = undefined;
     const detail = cause instanceof Error ? cause.message : signal ? `killed with ${signal}` : `code ${cause}`;
     const stderr = acpStderrTail();
+    acpOutBuf = "";
+    acpErrBuf = "";
     const message = `ACP agent exited (${detail})${stderr ? `:\n${stderr}` : ""}`;
     if (acpDeferred) {
       acpDeferred.peerDead = true;
@@ -5213,6 +5376,8 @@ function dropAcpPeer(reason = "ACP agent reset") {
   acpWakeTurn = undefined;
   if (activeChild === child) activeChild = undefined;
   const stderr = acpStderrTail();
+  acpOutBuf = "";
+  acpErrBuf = "";
   const detail = stderr ? `${reason}:\n${stderr}` : reason;
   if (acpDeferred) {
     acpDeferred.peerDead = true;
@@ -6370,14 +6535,16 @@ if (isMain) {
   let stdinBuf = "";
   process.stdin.setEncoding("utf8");
   process.stdin.on("data", (chunk) => {
-    stdinBuf += chunk;
-    let nl = stdinBuf.indexOf("\n");
-    while (nl !== -1) {
-      const line = stdinBuf.slice(0, nl).replace(/\r$/, "");
-      stdinBuf = stdinBuf.slice(nl + 1);
+    const buf = stdinBuf + chunk;
+    let pos = 0;
+    for (;;) {
+      const nl = buf.indexOf("\n", pos);
+      if (nl === -1) break;
+      const line = buf.slice(pos, nl).replace(/\r$/, "");
+      pos = nl + 1;
       session.handleLine(line);
-      nl = stdinBuf.indexOf("\n");
     }
+    stdinBuf = detachRemainder(buf, pos);
   });
 
   // Report the cause before dying: the app's dead-agent screen surfaces this

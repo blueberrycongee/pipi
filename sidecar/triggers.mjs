@@ -24,6 +24,7 @@ import nodeHttp from "node:http";
 import nodeHttps from "node:https";
 import nodeTls from "node:tls";
 import zlib from "node:zlib";
+import { detachSlice, detachString } from "./env-paths.mjs";
 
 export const TRIGGERS_VERSION = 1;
 export const LEDGER_LIMIT = 500;
@@ -78,7 +79,7 @@ const VALUE_BUDGET = 500;
 const NUMERIC_CONDITIONS = new Set(["lt", "lte", "gt", "gte"]);
 const CONDITION_WORDS = { contains: "contains", regex: "matches", lt: "<", lte: "≤", gt: ">", gte: "≥", eq: "=" };
 
-const clip = (text, at) => (text.length > at ? `${text.slice(0, at)}…` : text);
+const clip = (text, at) => (text.length > at ? `${detachString(text.slice(0, at))}…` : text);
 const oneLine = (text) => String(text ?? "").replace(/\s+/g, " ").trim();
 const xml = (text) => String(text).replace(/[<>&"']/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;", "'": "&apos;" })[c]);
 const isObject = (value) => Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -1343,7 +1344,14 @@ function defaultRunCommand(command, { cwd, timeoutMs, env }) {
       if (stderr.length < COMMAND_OUTPUT_LIMIT) stderr += chunk;
     });
     child.on("error", (error) => finish({ stdout: "", stderr: "", code: -1, error: error.message }));
-    child.on("close", (code) => finish({ stdout: stdout.slice(0, COMMAND_OUTPUT_LIMIT), stderr: stderr.slice(0, COMMAND_OUTPUT_LIMIT), code: code ?? -1, timedOut }));
+    child.on("close", (code) =>
+      finish({
+        stdout: stdout.length > COMMAND_OUTPUT_LIMIT ? detachString(stdout.slice(0, COMMAND_OUTPUT_LIMIT)) : stdout,
+        stderr: stderr.length > COMMAND_OUTPUT_LIMIT ? detachString(stderr.slice(0, COMMAND_OUTPUT_LIMIT)) : stderr,
+        code: code ?? -1,
+        timedOut,
+      }),
+    );
   });
 }
 
@@ -1752,7 +1760,7 @@ export function createTriggerEngine(options) {
 
   async function readCapped(response) {
     const reader = response.body?.getReader?.();
-    if (!reader) return String(await response.text()).slice(0, HTTP_BODY_LIMIT);
+    if (!reader) return detachSlice(String(await response.text()), 0, HTTP_BODY_LIMIT);
     const chunks = [];
     let size = 0;
     for (;;) {
@@ -2200,7 +2208,12 @@ export function createTriggerEngine(options) {
 
   function makeEvent(trigger, raw) {
     const files = [...new Set((raw.files ?? []).filter((file) => typeof file === "string" && file))];
-    const summary = oneLine(raw.summary) || oneLine(raw.text).slice(0, SUMMARY_BUDGET) || oneLine(payloadText(raw.payload)).slice(0, SUMMARY_BUDGET) || raw.topic || trigger.source.type;
+    const summary =
+      oneLine(raw.summary) ||
+      detachSlice(oneLine(raw.text), 0, SUMMARY_BUDGET) ||
+      detachSlice(oneLine(payloadText(raw.payload)), 0, SUMMARY_BUDGET) ||
+      raw.topic ||
+      trigger.source.type;
     return {
       id: randomId("evt_", 6),
       triggerId: trigger.id,

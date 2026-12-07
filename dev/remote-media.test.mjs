@@ -73,6 +73,26 @@ test("media.stat and media.read open persona notes and workspace images with hon
   assert.equal((await service.stat({ path: path.join(path.dirname(note), "not-here.md") })).exists, false);
 });
 
+test("media.read assembles multi-chunk text and binary files exactly", async () => {
+  const { workspace, service } = fixture();
+  const longNote = path.join(workspace, "long-note.md");
+  const text = Array.from({ length: 3_000 }, (_, index) => `line ${index}: ${"abcdefghijklmnopqrstuvwxyz".repeat(3)}`).join("\n");
+  assert.ok(Buffer.byteLength(text) > 256 * 1024, "the text fixture crosses the bounded read chunk size");
+  fs.writeFileSync(longNote, text);
+
+  const image = path.join(workspace, "multi-chunk.png");
+  const binary = Buffer.alloc(300 * 1024 + 123);
+  for (let index = 0; index < binary.length; index++) binary[index] = index % 251;
+  fs.writeFileSync(image, binary);
+
+  const readText = await service.read({ path: longNote, encoding: "utf8" });
+  assert.equal(readText.data, text);
+  assert.equal(readText.size, Buffer.byteLength(text));
+  const readBinary = await service.read({ path: image, encoding: "base64" });
+  assert.equal(readBinary.data, binary.toString("base64"));
+  assert.equal(readBinary.size, binary.length);
+});
+
 test("credential files, key folders, symlink escapes, and arbitrary paths are refused", async () => {
   const { home, workspace, outside, service } = fixture();
   const sshDir = path.join(home, ".ssh");
