@@ -89,7 +89,7 @@ function probeTopChromeStyle(style: ViewStyle | undefined): ViewStyle | undefine
   return style;
 }
 
-/** One 32pt circular floating Liquid Glass button on the top strip. */
+/** One 36pt circular floating Liquid Glass button on the top strip. */
 function TopChromeCircleButton(props: {
   testID?: string;
   buttonRef?: (node: ViewRef | undefined) => void;
@@ -108,10 +108,10 @@ function TopChromeCircleButton(props: {
       tooltip={tip(props.label, props.shortcut, "bottom")}
       disabled={props.disabled}
       onPress={props.onPress}
-      class={`pointer-events-auto size-8 shrink-0 items-center justify-center rounded-full ${GLASS_ISLAND_SURFACE} ${GLASS_ISLAND_INTERACTIVE} ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} disabled:opacity-40`}
+      class={`pointer-events-auto size-9 shrink-0 items-center justify-center rounded-full ${GLASS_ISLAND_SURFACE} ${GLASS_ISLAND_INTERACTIVE} ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} disabled:opacity-40`}
       style={probeTopChromeStyle(glassDuringResize(GLASS_ISLAND_STYLE))}
     >
-      <Icon name={props.icon} size={15} tone={props.active ? "brand-text" : "foreground"} />
+      <Icon name={props.icon} size={18} tone={props.active ? "brand-text" : "foreground"} />
     </BaseButton>
   );
 }
@@ -184,7 +184,7 @@ function codingSessionActionMenuItems(): MenuItem[] {
   return items;
 }
 
-/** Centered 32pt Liquid Glass pill for a Document pane (file icon, title, unsaved dot, popover with doc actions & open tabs). */
+/** Centered 36pt Liquid Glass pill for a Document pane (file icon, title, unsaved dot, popover with doc actions & open tabs). */
 function DocPill(props: { pane: "primary" | "split"; path: () => string | undefined }) {
   const isSplit = props.pane === "split";
   const open = signal(false);
@@ -214,7 +214,7 @@ function DocPill(props: { pane: "primary" | "split"; path: () => string | undefi
         const p = props.path();
         if (p) Menu.popup(documentActionMenuItems(p, isSplit), e.pagePosition);
       }}
-      class={`pointer-events-auto h-8 max-w-[360px] flex-row items-center gap-1.5 rounded-full pl-2.5 pr-2 transition-colors duration-150 ease-out-quint motion-reduce:transition-none ${GLASS_ISLAND_SURFACE} ${GLASS_ISLAND_INTERACTIVE} ${FOCUS_RING}`}
+      class={`pointer-events-auto h-9 max-w-[360px] flex-row items-center gap-1.5 rounded-full pl-3 pr-2.5 transition-colors duration-150 ease-out-quint motion-reduce:transition-none ${GLASS_ISLAND_SURFACE} ${GLASS_ISLAND_INTERACTIVE} ${FOCUS_RING}`}
       style={probeTopChromeStyle(glassDuringResize(GLASS_ISLAND_STYLE))}
     >
       <If when={isFocused()}>
@@ -357,7 +357,7 @@ export function CompactMobileChrome() {
  * - Transparent window-drag strip (`TITLE_BAR_HEIGHT + paneTopInset()`) that
  *   also accepts `.md` file drops.
  * - Controls sit centered on the constant `stripLine` (`29pt` from window top),
- *   with 32pt `GLASS_ISLAND` circles, 8pt gaps, and 12pt edge insets.
+ *   with 36pt `GLASS_ISLAND` circles, 8pt gaps, and 12pt edge insets.
  * - Center slot is mathematically centered on the pane, never shifted by
  *   asymmetric left/right controls.
  * - Hover top bar effect: completely borderless and transparent at rest; on
@@ -495,7 +495,7 @@ export function TopChrome(props: {
             </View>
             <TopChromeCircleButton
               testID={isSplit ? "split-top-chrome-new-session" : "top-chrome-new-session"}
-              icon="pencil"
+              icon="compose"
               label={tr("New session", "新建会话")}
               shortcut="mod+n"
               disabled={sidecarPhase().name !== "ready"}
@@ -509,7 +509,7 @@ export function TopChrome(props: {
                   testID="top-chrome-back-parent"
                   onPress={() => openDaemonSession(up().id)}
                   tooltip={tip(tf("Back to {title}", "回到 {title}", { title: up().title }), undefined, "bottom")}
-                  class={`h-8 max-w-44 shrink-0 flex-row items-center gap-1 rounded-full px-2.5 ${GLASS_ISLAND_SURFACE} ${GLASS_ISLAND_INTERACTIVE} ${PRESS} ${PRESS_SCALE} ${FOCUS_RING}`}
+                  class={`h-9 max-w-44 shrink-0 flex-row items-center gap-1 rounded-full px-3 ${GLASS_ISLAND_SURFACE} ${GLASS_ISLAND_INTERACTIVE} ${PRESS} ${PRESS_SCALE} ${FOCUS_RING}`}
                   style={probeTopChromeStyle(glassDuringResize(GLASS_ISLAND_STYLE))}
                 >
                   <Icon name="arrowLeft" size={12} tone="subtle" />
@@ -580,7 +580,7 @@ export function TopChrome(props: {
             <View
               testID="split-chrome-controls"
               desktop={{ windowDrag: false }}
-              class={`pointer-events-auto h-8 shrink-0 flex-row items-center gap-0.5 rounded-full px-1 ${GLASS_ISLAND_SURFACE}`}
+              class={`pointer-events-auto h-9 shrink-0 flex-row items-center gap-0.5 rounded-full px-1.5 ${GLASS_ISLAND_SURFACE}`}
               style={probeTopChromeStyle(glassDuringResize(GLASS_ISLAND_STYLE))}
             >
               <IconButton

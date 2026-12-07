@@ -231,6 +231,7 @@ test("the Windows top chrome keeps explicit full-bleed drag regions and centers 
   expect(strip?.y).toBe(0);
   expect(strip?.height).toBe(51);
   expect(pill).toBeTruthy();
+  expect(pill!.height).toBe(36);
   // Session pill is mathematically centered on the pane, independent of right-side controls,
   // and vertically centered on stripLine (29pt).
   const stripMidX = strip!.x + strip!.width / 2;

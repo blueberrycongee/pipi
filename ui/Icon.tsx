@@ -34,6 +34,10 @@ const ICONS = {
   },
   trash: { stroke: "M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.5 8.5h6l.5-8.5M6.75 7v3.5M9.25 7v3.5" },
   pencil: { stroke: "M10.25 3.25l2.5 2.5L5.5 13H3v-2.5z" },
+  compose: {
+    stroke: "M9.5 2.75H4.25A2.25 2.25 0 0 0 2 5v6.75A2.25 2.25 0 0 0 4.25 14H11a2.25 2.25 0 0 0 2.25-2.25V6.5",
+    fill: "M6.25 9.75l.6-2.1 5.5-5.5 1.5 1.5-5.5 5.5zM13 1.5l.55-.55a.65.65 0 0 1 .92 0l.58.58a.65.65 0 0 1 0 .92l-.55.55z",
+  },
   copy: { stroke: "M6.5 6.5h6.25v6.25H6.5zM3.25 9.5V3.25H9.5" },
   terminal: { stroke: "M2.5 3.5h11v9h-11zM5 6.5l2 1.5-2 1.5M8.75 10h2.25" },
   /** The thinking face: raised left brow, quizzical glance, pensive mouth, and a sculpted hand cradling the chin. */

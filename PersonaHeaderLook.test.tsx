@@ -123,23 +123,20 @@ function transcriptProbeBoxes(pill: { x: number; y: number; width: number; heigh
   return [left, right].filter((box) => box.x1 > box.x0 && box.y1 > box.y0);
 }
 
-async function expectFloatingPillOverTranscript(app: App, withWallpaper: boolean) {
+async function expectFloatingPillOverTranscript(app: App) {
   const frame = pillFrame(app);
   const { avatar, capsule } = frame;
   const name = app.layout("id:persona-header-name")!;
-  expect(avatar.width).toBeGreaterThanOrEqual(46);
-  expect(avatar.width).toBeLessThanOrEqual(48);
+  expect(avatar.width).toBe(52);
   expect(avatar.height).toBe(avatar.width);
   // The main conversation's identity is the avatar standing over its name alone: a press opens the drawer, so no chevron.
   expect(app.count("id:persona-header-chevron")).toBe(0);
-  expect(name.height).toBe(28);
+  expect(name.height).toBe(26);
   expect(name.width).toBeLessThan(180);
   expect(name.width).toBeGreaterThan(36);
   expect(Math.abs(centerX(avatar) - centerX(name))).toBeLessThanOrEqual(1);
-  expect(name.y).toBeGreaterThan(avatar.y + avatar.height);
-  expect(name.y - (avatar.y + avatar.height)).toBeLessThanOrEqual(8);
-  expect(capsule.y).toBeGreaterThanOrEqual(48);
-  expect(capsule.y).toBeLessThanOrEqual(withWallpaper ? 54 : 60);
+  expect(name.y).toBe(avatar.y + avatar.height - 6);
+  expect(capsule.y).toBe(11);
   expect(app.count("id:persona-header-scrim")).toBe(0);
 
   const beforeAvatar = { ...avatar };
@@ -175,7 +172,7 @@ for (const colorScheme of ["light", "dark"] as const) {
       await app.waitFor("text:Part 22");
       await app.waitFor("id:persona-header-capsule");
       await app.screenshot(`.nsh/shots/persona-header-rest-${withWallpaper ? "wallpaper" : "plain"}-${colorScheme}.png`);
-      await expectFloatingPillOverTranscript(app, withWallpaper);
+      await expectFloatingPillOverTranscript(app);
     }, 120000);
   }
 }
@@ -430,6 +427,8 @@ for (const colorScheme of ["light", "dark"] as const) {
     await app.waitFor("text:Part 22");
     await app.waitFor("id:persona-header-capsule");
     // The capsule opens the drawer; the drawer's gear opens the identity and engine panel.
+    await app.hover("id:persona-header-capsule");
+    await app.wait(220);
     await app.press("id:persona-header-capsule");
     await app.waitFor("id:persona-drawer-settings");
     await app.press("id:persona-drawer-settings");

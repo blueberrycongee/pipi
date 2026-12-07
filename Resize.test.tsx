@@ -92,8 +92,9 @@ function readGlass(app: App): GlassSnapshot {
 function expectTopGlassAtRest(app: App) {
   const glass = readGlass(app);
   for (const surface of ["topChrome", "personaCapsule"] as const) {
-    expect(glass[surface]?.backdropFilter).toBe("blur(28px) saturate(180%)");
-    if (glass[surface]?.glassEffect) expect(glass[surface]?.glassEffect).toBe("regular");
+    const native = glass[surface]?.glassEffect;
+    if (native) expect(native).toBe("clear");
+    expect(glass[surface]?.backdropFilter).toBe(native ? "blur(32px) saturate(190%)" : "blur(28px) saturate(180%)");
   }
 }
 
@@ -101,8 +102,8 @@ function expectTopGlassDuringBurst(app: App, hadNativeGlass: boolean) {
   const glass = readGlass(app);
   for (const surface of ["topChrome", "personaCapsule"] as const) {
     if (hadNativeGlass) {
-      expect(glass[surface]?.glassEffect).toBe("regular");
-      expect(glass[surface]?.backdropFilter).toBe("blur(28px) saturate(180%)");
+      expect(glass[surface]?.glassEffect).toBe("clear");
+      expect(glass[surface]?.backdropFilter).toBe("blur(32px) saturate(190%)");
     } else {
       expect(glass[surface]?.backdropFilter).toBe("");
     }
@@ -114,7 +115,7 @@ function expectMacNativeGlassActive(app: App) {
   expect(glass.glassRegular?.glassEffect).toBe("regular");
   expect(glass.glassRegular?.backdropFilter).toBe("blur(28px) saturate(180%)");
   expect(glass.sidebar?.glassEffect).toBe("regular");
-  expect(glass.composer?.glassEffect).toBe("regular");
+  expect(glass.composer).toEqual(glass.topChrome);
 }
 
 test("a parked Keep-Alive surface keeps its locked size offscreen while the visible transcript follows resize", async () => {
@@ -293,7 +294,7 @@ test("the top chrome and persona capsule respect glassDuringResize across window
   await app.wait(120);
   expect(app.storage()["harness.resizeBurst"] ?? "").not.toBe("1");
   expectTopGlassAtRest(app);
-  const hadNativeGlass = readGlass(app).topChrome?.glassEffect === "regular";
+  const hadNativeGlass = readGlass(app).topChrome?.glassEffect === "clear";
 
   await app.setViewport(1010, 760);
   await app.waitUntil(() => (app.storage()["harness.resizeBurst"] ?? "") === "1", { timeout: 1000 });
@@ -363,7 +364,7 @@ test("non-macOS glassDuringResize still drops glass during window resize bursts"
   await app.waitUntil(() => readGlass(app).burst === false, { timeout: 1000 });
 
   expect(readGlass(app).glassRegular?.glassEffect).toBe("regular");
-  expect(readGlass(app).composer?.glassEffect).toBe("regular");
+  expect(readGlass(app).composer?.backdropFilter).toBe("blur(28px) saturate(180%)");
   expect(readGlass(app).backdropOnly?.backdropFilter).toBe("blur(22px) saturate(170%)");
 
   await app.setViewport(1010, 760);
@@ -371,10 +372,11 @@ test("non-macOS glassDuringResize still drops glass during window resize bursts"
   expect(readGlass(app).glassRegular?.glassEffect).toBe("");
   expect(readGlass(app).glassRegular?.backdropFilter).toBe("");
   expect(readGlass(app).composer?.glassEffect).toBe("");
+  expect(readGlass(app).composer?.backdropFilter).toBe("");
   expect(readGlass(app).backdropOnly?.backdropFilter).toBe("");
 
   await app.waitUntil(() => readGlass(app).burst === false, { timeout: 1000 });
   expect(readGlass(app).glassRegular?.glassEffect).toBe("regular");
-  expect(readGlass(app).composer?.glassEffect).toBe("regular");
+  expect(readGlass(app).composer?.backdropFilter).toBe("blur(28px) saturate(180%)");
   expect(readGlass(app).backdropOnly?.backdropFilter).toBe("blur(22px) saturate(170%)");
 }, 30000);

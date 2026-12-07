@@ -41,11 +41,11 @@ import {
   type PersonaEngineAdapter,
 } from "./PersonaEnginePanel";
 
-const AVATAR_SIZE = 44;
-const MASCOT_SIZE = 34;
-const NAME_HEIGHT = 24;
-const AVATAR_OVERLAP = -4;
-const HEADER_TOP = 6;
+const AVATAR_SIZE = 52;
+const MASCOT_SIZE = 40;
+const NAME_HEIGHT = 26;
+const AVATAR_OVERLAP = -6;
+const HEADER_TOP = 4;
 
 const identityHeight = () => AVATAR_SIZE + AVATAR_OVERLAP + uiRowHeight(NAME_HEIGHT);
 
@@ -406,7 +406,7 @@ export function PersonaHeader(props: {
     probeLabel: "persona-header-listening",
     noteSize: () => 10,
     noteRise: () => -8,
-    noteAnchor: () => ({ left: AVATAR_SIZE - 10, top: -3 }),
+    noteAnchor: () => ({ left: ON_BAR ? 34 : AVATAR_SIZE - 10, top: -3 }),
   });
 
   const driveHover = (on: boolean) => {
@@ -501,10 +501,11 @@ export function PersonaHeader(props: {
         class="pointer-events-auto items-center"
       >
         <View
-          class={`relative z-10 size-11 rounded-full ${GLASS_ISLAND_SURFACE}`}
-          style={{ ...(islandStyle() ?? {}), transform: [{ translateY: avatarLift }, { scale: avatarScale }] }}
+          testID="persona-header-avatar-frame"
+          class={`pointer-events-none relative z-10 rounded-full ${GLASS_ISLAND_SURFACE}`}
+          style={{ ...(islandStyle() ?? {}), width: AVATAR_SIZE, height: AVATAR_SIZE, transform: [{ translateY: avatarLift }, { scale: avatarScale }] }}
         >
-          <View testID="persona-header-avatar-frame" class="size-full items-center justify-center overflow-hidden rounded-full">
+          <View class="size-full items-center justify-center overflow-hidden rounded-full">
             <View class="size-full items-center justify-center" style={playful() ? undefined : headerListening.swayStyle()}>
               <PersonaAvatar
                 avatar={() => persona()?.avatar}
@@ -551,6 +552,7 @@ export function PersonaHeader(props: {
       >
         <View
           testID="persona-header-hitarea"
+          desktop={{ windowDrag: false }}
           ref={(node: ViewRef | undefined) => {
             if (props.drawer) drawerCapsule = node;
           }}

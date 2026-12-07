@@ -1,6 +1,6 @@
 import { cleanup, computed, createAnimatedValue, createMotion, effect, lifecycle, openUrl, reduceMotion, signal, Text, untracked, View } from "nsh";
 import { TextView } from "nsh/base";
-import { tr, tf } from "../lib/i18n";
+import { activeLanguage, tr, tf } from "../lib/i18n";
 import { mendStreamingMarkdown } from "../lib/mend";
 import { Pip } from "../mascot/Pip";
 import { appUpdate, appUpdateVisible, beginAppUpdate, dismissAppUpdate, installAppUpdate } from "../store/update";
@@ -41,10 +41,195 @@ const BONK_MS = 310;
 const fmtBytes = (n: number) =>
   n >= 1e9 ? `${(n / 1e9).toFixed(2)} GB` : n >= 1e6 ? `${(n / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1e3))} KB`;
 
-/** The notes' height in the card: ~140 chars of their Markdown, cut mid-source
+/** The notes' height in the card: ~180 chars of their Markdown, cut mid-source
     and mended (`**` half-open, a code span, a link's URL) so what shows never
     reads as raw syntax. */
-const NOTES_LIMIT = 140;
+const NOTES_LIMIT = 180;
+
+const HR_LINE_RE = /^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*$/;
+const PLATFORM_SECTION_HEADING_RE =
+  /^#{1,6}\s+(?:platforms?|installation|install(?:ing)?|downloads?|signing|verification|安装说明|平台说明)\s*$/i;
+const PLATFORM_BOILERPLATE_PATTERNS = [
+  /^\*\*macOS\*\*\s*:[\s\S]*(?:Apple Developer ID|notariz|Gatekeeper|stapled|disk image|pipi\.app)/i,
+  /^\*\*Windows\*\*\s*:[\s\S]*(?:pipi-\*-windows|pipi\.exe|SmartScreen|unsigned|setup installer)/i,
+  /^\*\*Linux\*\*\s*:[\s\S]*(?:pipi-\*-linux|GTK\s*4|Ubuntu)/i,
+];
+const REDUNDANT_VERSION_LINE_RE =
+  /^(?:#{1,6}\s+)?(?:(?:pipi|release)\s+)?\[?v?\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?\]?(?:\([^)]*\))?(?:\s*(?:[-–—]\s*\d{4}-\d{2}-\d{2}|\([^)]+\)))?\s*$/i;
+const REDUNDANT_GENERIC_HEADING_RE =
+  /^#{1,6}\s+(?:what['’]s\s+new|highlights?|release\s+notes?|changelog|changes|updates?|更新内容|更新亮点|更新日志|更新说明|新特性|版本亮点)\s*$/i;
+
+type LangBucket = "zh" | "zh-hant" | "en";
+
+function isPlatformBoilerplateParagraph(block: string): boolean {
+  const trimmed = block.trim();
+  return trimmed.length > 0 && PLATFORM_BOILERPLATE_PATTERNS.some((re) => re.test(trimmed));
+}
+
+function isPlatformBoilerplateTail(tail: string): boolean {
+  const blocks = tail
+    .trim()
+    .split(/\n[ \t]*\n+/)
+    .map((b) => b.trim())
+    .filter(Boolean);
+  if (blocks.length === 0) return false;
+  const start = PLATFORM_SECTION_HEADING_RE.test(blocks[0]) ? 1 : 0;
+  if (start >= blocks.length) return true;
+  return blocks.slice(start).every(isPlatformBoilerplateParagraph);
+}
+
+function stripPlatformBoilerplate(src: string): string {
+  const lines = src.split("\n");
+  let end = lines.length;
+  let inFence = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (/^(?:`{3,}|~{3,})/.test(trimmed)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (!inFence && HR_LINE_RE.test(lines[i])) {
+      if (isPlatformBoilerplateTail(lines.slice(i + 1).join("\n"))) {
+        end = i;
+        break;
+      }
+    }
+  }
+
+  const head = lines.slice(0, end).join("\n").trim();
+  if (!head) return "";
+
+  const kept = head.split(/\n[ \t]*\n+/).filter((block) => !isPlatformBoilerplateParagraph(block));
+  while (kept.length > 0 && HR_LINE_RE.test(kept[0].trim())) kept.shift();
+  while (kept.length > 0 && HR_LINE_RE.test(kept[kept.length - 1].trim())) kept.pop();
+  return kept.join("\n\n").trim();
+}
+
+function stripRedundantHeadings(src: string): string {
+  const lines = src.split("\n");
+  let start = 0;
+  while (start < lines.length) {
+    const trimmed = lines[start].trim();
+    if (!trimmed || HR_LINE_RE.test(trimmed)) {
+      start++;
+      continue;
+    }
+    if (REDUNDANT_VERSION_LINE_RE.test(trimmed) || REDUNDANT_GENERIC_HEADING_RE.test(trimmed)) {
+      start++;
+      continue;
+    }
+    break;
+  }
+  return lines.slice(start).join("\n").trim();
+}
+
+function classifyLangHeading(label: string): LangBucket | null {
+  const clean = label.replace(/\s+#+$/, "").trim();
+  if (/^(?:繁体中文|繁體中文|正體中文|zh-hant|zh-tw|zh-hk)(?:\s*[（(][^）)]+[）)])?$/i.test(clean)) {
+    return "zh-hant";
+  }
+  if (/^(?:简体中文|簡體中文|中文(?:说明|更新|亮点|日志|版)?|Chinese|zh(?:-hans|-cn)?)(?:\s*[（(][^）)]+[）)])?$/i.test(clean)) {
+    return "zh";
+  }
+  if (/^(?:English|EN)(?:\s*[（(][^）)]+[）)])?$/i.test(clean)) {
+    return "en";
+  }
+  return null;
+}
+
+function selectLanguageSection(src: string, lang: string): string {
+  const lines = src.split("\n");
+  const headings: { index: number; level: number; bucket: LangBucket }[] = [];
+  let inFence = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (/^(?:`{3,}|~{3,})/.test(trimmed)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const match = trimmed.match(/^(#{1,4})\s+(.+?)\s*$/);
+    if (!match) continue;
+    const bucket = classifyLangHeading(match[2]);
+    if (bucket) headings.push({ index: i, level: match[1].length, bucket });
+  }
+
+  if (headings.length === 0) return src;
+
+  const sections = new Map<LangBucket, string>();
+  for (let h = 0; h < headings.length; h++) {
+    const cur = headings[h];
+    let bodyEnd = lines.length;
+    let fence = false;
+    for (let i = cur.index + 1; i < lines.length; i++) {
+      const trimmed = lines[i].trim();
+      if (/^(?:`{3,}|~{3,})/.test(trimmed)) {
+        fence = !fence;
+        continue;
+      }
+      if (fence) continue;
+      const nextHeading = trimmed.match(/^(#{1,6})\s+/);
+      if (nextHeading && nextHeading[1].length <= cur.level) {
+        bodyEnd = i;
+        break;
+      }
+    }
+    const bodyLines = lines.slice(cur.index + 1, bodyEnd);
+    while (bodyLines.length > 0 && (!bodyLines[0].trim() || HR_LINE_RE.test(bodyLines[0]))) bodyLines.shift();
+    while (bodyLines.length > 0 && (!bodyLines[bodyLines.length - 1].trim() || HR_LINE_RE.test(bodyLines[bodyLines.length - 1]))) {
+      bodyLines.pop();
+    }
+    const body = bodyLines.join("\n").trim();
+    if (body && !sections.has(cur.bucket)) sections.set(cur.bucket, body);
+  }
+
+  const normalized = (lang || "en").trim().replace(/_/g, "-").toLowerCase();
+  const isZh = normalized === "zh" || normalized.startsWith("zh-");
+  const isZhHant =
+    isZh &&
+    (normalized.includes("hant") || normalized.includes("-tw") || normalized.includes("-hk") || normalized.includes("-mo"));
+
+  const order: LangBucket[] = isZhHant ? ["zh-hant", "zh", "en"] : isZh ? ["zh", "zh-hant", "en"] : ["en", "zh", "zh-hant"];
+  for (const bucket of order) {
+    const picked = sections.get(bucket);
+    if (picked) return picked;
+  }
+  return "";
+}
+
+/**
+ * Cleans release notes for the compact update card: strips legacy platform
+ * signing boilerplate and redundant version titles, selects the section
+ * matching `lang` when bilingual headings are present, and truncates cleanly
+ * with Markdown mending.
+ */
+export function formatUpdateNotes(notes: string | null | undefined, lang = "en"): string {
+  if (!notes) return "";
+  const normalized = notes.replace(/\r\n?/g, "\n").trim();
+  if (!normalized) return "";
+
+  const withoutBoilerplate = stripPlatformBoilerplate(normalized);
+  if (!withoutBoilerplate) return "";
+
+  const withoutTopHeading = stripRedundantHeadings(withoutBoilerplate);
+  if (!withoutTopHeading) return "";
+
+  const localized = stripRedundantHeadings(selectLanguageSection(withoutTopHeading, lang));
+  if (!localized) return "";
+
+  const chars = [...localized];
+  if (chars.length <= NOTES_LIMIT) return localized;
+
+  let head = chars.slice(0, NOTES_LIMIT).join("").trimEnd();
+  head = head.replace(/\n[ \t]*(?:[-*+]|#{1,6}|>)[ \t]*$/, "").trimEnd();
+  return mendStreamingMarkdown(`${head}…`).source;
+}
+
+export function shortNotes(notes: string | null | undefined, lang = "en"): string {
+  return formatUpdateNotes(notes, lang);
+}
 
 /** The notes' typography: the card's scale — small, muted, headings only set off by weight. */
 const notesClasses = computed(() => {
@@ -62,14 +247,6 @@ const notesClasses = computed(() => {
     tableCell: `px-3 py-1.5 ${xs}`,
   };
 });
-
-function shortNotes(notes: string | null | undefined): string {
-  if (!notes) return "";
-  const src = notes.replace(/\r\n?/g, "\n").trim();
-  if (src.length <= NOTES_LIMIT) return src;
-  const cut = `${[...src].slice(0, NOTES_LIMIT).join("").trimEnd()}…`;
-  return mendStreamingMarkdown(cut).source;
-}
 
 /** One spark of the struck-block burst, popping then gone at its own delay. */
 function Spark(props: { x: number; y: number; delay: number; size?: number }) {
@@ -258,7 +435,7 @@ export function UpdateCard() {
     return size ? `${tr("A new version is out", "新版本可用")} · ${fmtBytes(size)}` : tr("A new version is out", "新版本可用");
   };
 
-  const notes = () => shortNotes(update()?.notes);
+  const notes = () => shortNotes(update()?.notes, activeLanguage());
 
   const mood = () => {
     switch (phase()) {

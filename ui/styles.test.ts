@@ -1,9 +1,9 @@
 import { expect, test } from "nsh/test";
 import {
+  GLASS_CLEAR,
   GLASS_ISLAND_INTERACTIVE,
   GLASS_ISLAND_STYLE,
   GLASS_ISLAND_SURFACE,
-  GLASS_REGULAR,
   glassIslandStyleFor,
   glassIslandSurfaceFor,
   isMacos26OrNewer,
@@ -57,9 +57,9 @@ test("glassIslandSurfaceFor returns the pure shadow-only glass recipe on macOS 2
 test("glassIslandStyleFor enables native glassEffect on macOS 26+, backdrop blur on macOS < 26 and Windows, and none on Linux", () => {
   for (const version of ["26.0", "27.0.1"]) {
     const style = glassIslandStyleFor("macos", version);
-    expect(style).toEqual(GLASS_REGULAR);
-    expect(style?.glassEffect).toBe("regular");
-    expect(style?.backdropFilter).toBe("blur(28px) saturate(180%)");
+    expect(style).toEqual(GLASS_CLEAR);
+    expect(style?.glassEffect).toBe("clear");
+    expect(style?.backdropFilter).toBe("blur(32px) saturate(190%)");
   }
 
   const mac15 = glassIslandStyleFor("macos", "15.7");

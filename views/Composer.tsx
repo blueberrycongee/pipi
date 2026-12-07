@@ -126,9 +126,8 @@ export const composerGlassProbe = { glassEffect: "", backdropFilter: "" };
 function composerSurfaceGlass(island = true) {
   const base = island ? GLASS_ISLAND_STYLE : GLASS_REGULAR;
   const style = glassDuringResize(base);
-  const probe = style?.glassEffect ? style : glassDuringResize(GLASS_REGULAR);
-  composerGlassProbe.glassEffect = probe?.glassEffect ?? "";
-  composerGlassProbe.backdropFilter = style?.backdropFilter ?? probe?.backdropFilter ?? "";
+  composerGlassProbe.glassEffect = style?.glassEffect ?? "";
+  composerGlassProbe.backdropFilter = style?.backdropFilter ?? "";
   return style;
 }
 

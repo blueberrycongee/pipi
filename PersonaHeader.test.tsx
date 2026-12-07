@@ -81,6 +81,10 @@ test("a press on Pip's identity opens its drawer — only Pip's automations, eac
 
   // The capsule is the avatar and the name: no ⚡ beside it, no chevron on it.
   await app.waitFor("id:persona-header-capsule");
+  const avatar = app.layout("id:persona-header-avatar-frame")!;
+  expect(avatar.width).toBe(52);
+  expect(avatar.height).toBe(52);
+  expect(avatar.y).toBe(11);
   expect(app.count("id:persona-drawer-toggle")).toBe(0);
   expect(app.count("id:persona-header-chevron")).toBe(0);
 

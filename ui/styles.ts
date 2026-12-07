@@ -42,14 +42,14 @@ export function isMacos26OrNewer(os: string = platform.os, version: string = pla
 
 /**
  * Native material style for floating Liquid Glass islands across all 4 tiers:
- * - macOS >= 26: `GLASS_REGULAR` (`glassEffect: "regular"` + blur fallback).
+ * - macOS >= 26: `GLASS_CLEAR` (`glassEffect: "clear"` + blur fallback).
  * - macOS < 26: `backdropFilter`-only frosted blur.
  * - Windows: `backdropFilter`-only frosted blur.
  * - Linux: `undefined` (no backdrop filter).
  */
 export function glassIslandStyleFor(os: string = platform.os, version: string = platform.version): ViewStyle | undefined {
   if (os === "linux") return undefined;
-  if (isMacos26OrNewer(os, version)) return GLASS_REGULAR;
+  if (isMacos26OrNewer(os, version)) return GLASS_CLEAR;
   return GLASS_ISLAND_BLUR;
 }
 

@@ -160,7 +160,7 @@ export const topBarHeight = () => {
 
 /** Top scroll-veil height above coding and persona transcripts (before pane inset / safe area). */
 export const VEIL_HEIGHT_CODING = 56;
-export const VEIL_HEIGHT_PERSONA = 84;
+export const VEIL_HEIGHT_PERSONA = platform.desktop ? 92 : 84;
 
 /** Total height of the top scroll veil in points, including desktop pane inset or mobile safe area. */
 export const topVeilHeight = (persona: boolean) =>

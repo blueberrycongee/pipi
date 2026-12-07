@@ -213,13 +213,10 @@ jobs:
             const v = require("./dist/verification.json");
             if ("v" + v.version !== process.env.RELEASE_TAG) throw Error("Artifact version does not match tag");
           '
-          cat > release-notes.md <<'EOF'
-          **macOS**: signed with an Apple Developer ID certificate and notarized by Apple; both the disk image and `pipi.app` inside it carry stapled notarization tickets and passed Gatekeeper assessment before upload.
-
-          **Windows**: unpack `pipi-*-windows-x64.zip` and run `pipi.exe` (or run the setup installer if present). The build is unsigned, so SmartScreen may ask for confirmation on first launch.
-
-          **Linux**: unpack `pipi-*-linux-x64.tar.gz` and run `pipi`. Needs GTK 4.14 or newer (Ubuntu 24.04 and later).
-          EOF
+          node scripts/release-notes.mjs \
+            --tag "$RELEASE_TAG" \
+            --update-out update-notes.md \
+            --release-out release-notes.md
           # The signed package of the app's code (`updater.packages.roots` in
           # nsh.json): the incremental update a shell new enough runs instead
           # of the archive. Its build is nsh.json's, one counter the archives
@@ -239,6 +236,6 @@ jobs:
             --base-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG" \
             --package "$PACKAGE" \
             --key "$RUNNER_TEMP/keys/update.secret" \
-            --notes release-notes.md -o dist
+            --notes update-notes.md -o dist
           gh release create "$RELEASE_TAG" --verify-tag --title "pipi $RELEASE_TAG" \
             --notes-file release-notes.md dist/*
