@@ -23,6 +23,7 @@ import {
   activePersonaSession,
   answerDialog,
   attachLocalPath,
+  availableAgents,
   canStop,
   chooseWorkspace,
   composerAttachments,
@@ -37,6 +38,8 @@ import {
   hasPendingPersonaBurst,
   headingDaemonSession,
   hasModel,
+  hasProbedAgents,
+  isAgentNotInstalledFailure,
   isChatFolder,
   isDraftAhead,
   isHydratingTranscript,
@@ -57,6 +60,7 @@ import {
   personalAgents,
   pipMood,
   placeLabel,
+  rankAvailableAgents,
   restartPi,
   scrollToEndTick,
   send,
@@ -68,6 +72,7 @@ import {
   showAgentSettings,
   showSettings,
   sidecarPhase,
+  switchAgentHarness,
   transcriptReconcileSilent,
   transcriptReconcileTick,
   transcriptRows,
@@ -79,7 +84,7 @@ import {
   currentView,
 } from "../store/app";
 import { backend } from "../store/backend";
-import { readingSize, recentWorkspaces } from "../store/prefs";
+import { preferredAgentId, readingSize, recentWorkspaces, setPreferredAgentId } from "../store/prefs";
 import { isEphemeralWorkspacePath } from "../lib/workspace-path";
 import { focusedPane, isSplitOpen } from "../store/split";
 import { openNewChatTab } from "../store/tabs";
@@ -330,7 +335,7 @@ function ActivityLine(props: { anchor?: (node: ViewRef | undefined) => void; sai
  * on the composer's top edge and what follows hangs from its lower one. Both are placed from the
  * composer's own box, so the three are one figure whatever the composer grows to.
  */
-function Stage(props: { title: string | (() => string); detail?: string | (() => string | undefined); size?: number; around?: boolean; instant?: boolean | (() => boolean); mood?: () => Mood; children?: JSX.Element }) {
+function Stage(props: { title: string | (() => string); detail?: string | (() => string | undefined); wrapDetail?: boolean; size?: number; around?: boolean; instant?: boolean | (() => boolean); mood?: () => Mood; children?: JSX.Element }) {
   const titleText = () => (typeof props.title === "function" ? props.title() : props.title);
   const detailText = () => (typeof props.detail === "function" ? props.detail() : props.detail);
   const mood = () => (props.mood ? props.mood() : pipMood());
@@ -360,7 +365,15 @@ function Stage(props: { title: string | (() => string); detail?: string | (() =>
         {titleText()}
       </Text>
       <If when={detailText()}>
-        <Text class={`max-w-90 truncate text-center ${uiType("sm")} text-subtle`}>{detailText()}</Text>
+        <Text
+          class={
+            props.wrapDetail
+              ? `max-w-110 text-center ${uiType("sm")} leading-relaxed text-muted-foreground`
+              : `max-w-90 truncate text-center ${uiType("sm")} text-subtle`
+          }
+        >
+          {detailText()}
+        </Text>
       </If>
     </View>
   );
@@ -852,16 +865,139 @@ function Waiting(props: { show: boolean; around?: boolean }) {
   );
 }
 
-function Failure(props: { title: string; detail: string }) {
-  const agentName = () => activeAgent().name;
+export function Failure(props: { title: string; detail: string }) {
+  const agent = () => activeAgent();
+  const agentName = () => agent().name;
+  const notInstalled = () => isAgentNotInstalledFailure(agent(), props.detail, hasProbedAgents());
+  const alternatives = () => (notInstalled() ? rankAvailableAgents(availableAgents(), agent().id) : []);
+  const primaryAlt = () => alternatives()[0];
+  const extraAlts = () => alternatives().slice(1, 4);
+
+  const headingTitle = () => {
+    if (notInstalled()) {
+      return agent().id === "pi"
+        ? tr("Pi CLI isn't installed", "Pi CLI 未安装")
+        : tf("{name} isn't installed", "{name} 未安装", { name: agentName() });
+    }
+    return props.title || tf("{agentTitle} could not start", "{agentTitle} 无法启动", { agentTitle: agentName() });
+  };
+
+  const subtitle = () =>
+    notInstalled() && agent().id === "pi"
+      ? tr(
+          "pipi doesn't require Pi — you can run any coding agent installed on this device.",
+          "pipi 不依赖 Pi——你可以直接使用本机已安装的任意编码智能体。",
+        )
+      : undefined;
+
+  const startWith = (targetId: string) => {
+    const pref = preferredAgentId();
+    const prefSpec = availableAgents().find((a) => a.id === pref);
+    if (!prefSpec || !prefSpec.available || prefSpec.enabled === false) {
+      setPreferredAgentId(targetId);
+    }
+    void switchAgentHarness(targetId);
+  };
+
   return (
-    <Stage title={props.title} size={80}>
+    <Stage title={headingTitle} detail={subtitle} wrapDetail size={80}>
       <View class="max-h-48 w-full max-w-130 overflow-hidden rounded-lg corner-squircle border border-border bg-sunken p-3" selectable>
         <Text class={`font-mono ${uiType("xs")} leading-relaxed text-muted-foreground`}>{props.detail}</Text>
       </View>
-      <View class="flex-row flex-wrap justify-center gap-2">
-        <Button label={tf("Restart {agentName}", "重启 {agentName}", {"agentName": agentName()})} variant="primary" size="lg" icon="refresh" onPress={() => void restartPi()} />
-        <Button label={tr("Configure Agents…", "配置智能体…")} size="lg" icon="agents" onPress={() => showSettings("agents")} />
+      <View class="items-center gap-3">
+        <View class="flex-row flex-wrap justify-center gap-2">
+          <If
+            when={notInstalled()}
+            else={
+              <>
+                <Button
+                  testID="failure-retry"
+                  label={tf("Restart {agentName}", "重启 {agentName}", { agentName: agentName() })}
+                  variant="primary"
+                  size="lg"
+                  icon="refresh"
+                  onPress={() => void restartPi()}
+                />
+                <Button
+                  testID="failure-configure-agents"
+                  label={tr("Configure Agents…", "配置智能体…")}
+                  size="lg"
+                  icon="agents"
+                  onPress={() => showSettings("agents")}
+                />
+              </>
+            }
+          >
+            <If
+              when={primaryAlt()}
+              else={
+                <>
+                  <Button
+                    testID="failure-configure-agents"
+                    label={tr("Configure Agents…", "配置智能体…")}
+                    variant="primary"
+                    size="lg"
+                    icon="agents"
+                    onPress={() => showSettings("agents")}
+                  />
+                  <Button
+                    testID="failure-retry"
+                    label={tf("Retry {name}", "重试 {name}", { name: agentName() })}
+                    variant="secondary"
+                    size="lg"
+                    icon="refresh"
+                    onPress={() => void restartPi()}
+                  />
+                </>
+              }
+            >
+              {(alt) => (
+                <>
+                  <Button
+                    testID="failure-switch-primary"
+                    label={tf("Start with {name}", "改用 {name} 启动", { name: alt().name })}
+                    variant="primary"
+                    size="lg"
+                    onPress={() => startWith(alt().id)}
+                  />
+                  <Button
+                    testID="failure-configure-agents"
+                    label={tr("Configure Agents…", "配置智能体…")}
+                    variant="secondary"
+                    size="lg"
+                    icon="agents"
+                    onPress={() => showSettings("agents")}
+                  />
+                  <Button
+                    testID="failure-retry"
+                    label={tf("Retry {name}", "重试 {name}", { name: agentName() })}
+                    variant="ghost"
+                    size="lg"
+                    icon="refresh"
+                    onPress={() => void restartPi()}
+                  />
+                </>
+              )}
+            </If>
+          </If>
+        </View>
+        <If when={extraAlts().length > 0}>
+          <View testID="failure-alt-agents" class="flex-row flex-wrap items-center justify-center gap-1.5">
+            <Text class={`${uiType("xs")} text-subtle`}>{tr("Or switch to", "或切换到")}</Text>
+            <Each of={extraAlts()} key={(alt) => alt.id}>
+              {(alt) => (
+                <BaseButton
+                  testID={`failure-switch-${alt().id}`}
+                  onPress={() => startWith(alt().id)}
+                  class={`${uiHeight(26)} flex-row items-center gap-1.5 rounded-full border-[0.5px] border-hairline bg-card/72 px-2.5 ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:bg-accent active:bg-accent`}
+                >
+                  <AgentLogo id={alt().id} size={13} tone="foreground" />
+                  <Text class={`${uiType("xs")} font-medium text-foreground`}>{alt().name}</Text>
+                </BaseButton>
+              )}
+            </Each>
+          </View>
+        </If>
       </View>
     </Stage>
   );

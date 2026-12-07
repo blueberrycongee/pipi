@@ -1722,6 +1722,88 @@ export const activeAgent = computed<AgentHarnessStatus>(() => {
 export const runtimeMode = () => currentRuntimeMode();
 export const gitWorkspaceInfo = () => gitInfo();
 
+/** Whether an installed harness is ready to launch (installed and not disabled by user override). */
+function isAgentUsable(agent: AgentHarnessStatus): boolean {
+  return agent.available === true && agent.enabled !== false;
+}
+
+/** Whether an installed harness already has sign-in credentials, saved API key, or config on this machine. */
+export function isAgentAuthenticated(agent: AgentHarnessStatus): boolean {
+  if (!agent.available) return false;
+  const explicit = (agent as AgentHarnessStatus & { authenticated?: boolean }).authenticated;
+  if (typeof explicit === "boolean") return explicit;
+  if (agent.hasApiKey) return true;
+  const status = (agent.statusText ?? "").trim();
+  return /^(?:signed in|configured|api key\b|personal access token\b|[A-Z0-9_]+(?:_KEY|_TOKEN|_AUTH)\s+in\s+env)/i.test(status);
+}
+
+function fallbackPriorityTier(agent: AgentHarnessStatus): number {
+  const authed = isAgentAuthenticated(agent);
+  const featured = agent.category === "featured";
+  if (authed && featured) return 0;
+  if (authed) return 1;
+  if (featured) return 2;
+  return 3;
+}
+
+/**
+ * Installed, enabled harnesses ordered by readiness:
+ * 1. available && authenticated && featured
+ * 2. available && authenticated
+ * 3. available && featured
+ * 4. any available
+ */
+export function rankAvailableAgents(agentsList: readonly AgentHarnessStatus[], excludeId?: string): AgentHarnessStatus[] {
+  return agentsList
+    .filter((agent) => isAgentUsable(agent) && agent.id !== excludeId)
+    .sort((a, b) => fallbackPriorityTier(a) - fallbackPriorityTier(b));
+}
+
+/**
+ * Resolves the agent harness to launch for a fresh session:
+ * - keeps `preferredId` whenever it is installed and enabled;
+ * - otherwise falls back to the highest-priority installed harness;
+ * - retains `preferredId` only when no harness is installed (or probing has not finished yet).
+ */
+export function resolveFallbackAgent(agentsList: readonly AgentHarnessStatus[], preferredId: string): string {
+  const preferred = agentsList.find((agent) => agent.id === preferredId);
+  if (preferred && isAgentUsable(preferred)) return preferredId;
+  const ranked = rankAvailableAgents(agentsList);
+  return ranked[0]?.id ?? preferredId;
+}
+
+/**
+ * Whether a startup failure was caused by the harness CLI not being installed on this machine
+ * (as opposed to an installed harness failing at runtime).
+ */
+export function isAgentNotInstalledFailure(
+  agent: Pick<AgentHarnessStatus, "available" | "statusText"> | undefined,
+  detail?: string,
+  probed?: boolean,
+): boolean {
+  const text = detail ?? "";
+  if (/\b(?:not installed|not found on path|command not found)\b/i.test(text)) return true;
+  const checking = Boolean(agent && !agent.available && /checking/i.test(agent.statusText ?? ""));
+  if (agent && !agent.available && (probed === true || !checking)) return true;
+  if (/\bENOENT\b/.test(text) && (!agent || !agent.available)) return true;
+  return false;
+}
+
+function resolvedPreferredAgentId(baseId = preferredAgentId()): string {
+  return resolveFallbackAgent(agents(), baseId);
+}
+
+/** Agent to use for a fresh coding session: keeps the current agent if usable, else resolves a ready fallback. */
+function agentIdForNewSession(): string {
+  const cur = currentAgentId();
+  const list = agents();
+  const curSpec = list.find((a) => a.id === cur);
+  if (curSpec && isAgentUsable(curSpec)) return cur;
+  const fallbackFromPref = resolveFallbackAgent(list, preferredAgentId());
+  if (list.some((a) => a.id === fallbackFromPref && isAgentUsable(a))) return fallbackFromPref;
+  return resolveFallbackAgent(list, cur);
+}
+
 /**
  * pipi's own slash commands: what the shell itself does from the composer, the
  * same names on every engine, so what the user learned on one agent holds on
@@ -3639,7 +3721,8 @@ export async function ensurePersonalAgent(
     // first click was waiting. Re-read it rather than racing a duplicate persona.
     const held = personalAgents().find((persona) => (persona.personaId ?? "default") === personaId);
     if (held) return held.id;
-    const agentId = options?.agentId ?? storedPersonaChoice(personaId)?.agentId ?? preferredAgentId();
+    const rawAgentId = options?.agentId ?? storedPersonaChoice(personaId)?.agentId ?? preferredAgentId();
+    const agentId = options?.agentId ? rawAgentId : resolveFallbackAgent(agents(), rawAgentId);
     // An explicit run pick is remembered per-persona — the same shape the
     // creation dialog writes — so this start and every later one restore it;
     // a bare agentId still seeds from the coding-session defaults.
@@ -3742,7 +3825,7 @@ export async function createPersonalAgent(
     name: display,
     description,
     coat: options?.coat,
-    agentId: options?.agentId ?? activeAgentId(),
+    agentId: options?.agentId ?? agentIdForNewSession(),
     model: options?.model,
     thinkingLevel: options?.thinkingLevel,
     modelConfigs: options?.modelConfigs,
@@ -3838,7 +3921,7 @@ export async function deletePersonalAgent(sessionId: string): Promise<boolean> {
   const daemon = await ensureDaemon();
   if (!daemon) return false;
   if (openDaemonId() === sessionId) {
-    const left = await switchInto(lastProject(), undefined, preferredAgentId());
+    const left = await switchInto(lastProject(), undefined, resolvedPreferredAgentId());
     if (!left) return false;
   }
   const gone = await attempt(tr("Could not delete the Super Agent", "无法删除 Super Agent"), async () => {
@@ -3866,6 +3949,10 @@ export function reconnectDaemon(): void {
 
 /** Set once `refreshAgents` has returned real probed statuses: before that `availableAgents()` holds unprobed placeholders (`available: false`) that must never overwrite the daemon's known roster. */
 let agentsProbed = false;
+const agentsProbedSignal = signal(false);
+let inFlightAgentProbe: Promise<void> | undefined;
+let lastLaunchWasReopen = false;
+export const hasProbedAgents = () => agentsProbedSignal();
 
 /**
  * Asks the daemon what is missing or stale right now. A read-only probe, run
@@ -4063,6 +4150,10 @@ function teardownStore() {
   daemonStarting = undefined;
   modelsByAgent.clear();
   levelsByAgent.clear();
+  agentsProbed = false;
+  agentsProbedSignal.set(false);
+  inFlightAgentProbe = undefined;
+  lastLaunchWasReopen = false;
   stopAppUpdateChecks();
   resetEditors();
 }
@@ -4124,31 +4215,81 @@ export async function boot() {
   void refreshAgents();
   // A first run with no projects yet makes the fallback folder (home) the seed
   // workspace; every later boot only reopens what the person listed.
-  await start(lastProject(), undefined, preferredAgentId(), undefined, undefined, false, recentWorkspaces().length === 0);
+  await start(lastProject(), undefined, resolvedPreferredAgentId(), undefined, undefined, false, recentWorkspaces().length === 0);
   // Editor discovery is useful for file cards, not for first paint: let the
   // conversation land, then probe during boot idle.
   setTimeout(() => void warmEditors(), 3000);
   startAppUpdateChecks();
 }
 
+/**
+ * After `probeAgents` reports what is actually installed on this machine:
+ * 1. Heals a persisted `preferredAgentId` that points at an uninstalled harness;
+ * 2. Seamlessly switches an untouched 0-message starting/failed coding session
+ *    onto the best installed harness so cold boot never dead-ends on a missing CLI.
+ */
+function healUnavailableAgentAfterProbe(found: readonly AgentHarnessStatus[]) {
+  const pref = preferredAgentId();
+  const resolvedPref = resolveFallbackAgent(found, pref);
+  if (resolvedPref !== pref) {
+    setPreferredAgentId(resolvedPref);
+  }
+
+  const curId = currentAgentId();
+  const curSpec = found.find((a) => a.id === curId);
+  if (curSpec && isAgentUsable(curSpec)) return;
+
+  const fallbackId = resolveFallbackAgent(found, preferredAgentId());
+  const fallbackSpec = found.find((a) => a.id === fallbackId);
+  if (!fallbackSpec || !isAgentUsable(fallbackSpec) || fallbackId === curId) return;
+
+  const curPhase = phase().name;
+  if (curPhase !== "failed" && curPhase !== "starting") return;
+  if (lastLaunchWasReopen) return;
+  if (isPersonaSession()) return;
+  if (running() || bashRunning()) return;
+  if (rows().length > 0 || (state()?.messageCount ?? 0) > 0) return;
+  if (heading()?.file || state()?.sessionFile) return;
+
+  const held = currentDaemonSession();
+  if (held && (held.file || held.parentId || held.persona || held.initiator === "external")) return;
+
+  const staleDaemonId = openDaemonId();
+  if (staleDaemonId && held && !held.file && (held.status === "failed" || held.status === "interrupted")) {
+    quietKill(staleDaemonId);
+  }
+  const targetCwd = workspace() || lastProject();
+  void start(targetCwd, undefined, fallbackId, undefined, undefined, false, recentWorkspaces().length === 0);
+}
+
 export async function refreshAgents() {
   const probe = backend().probeAgents;
   if (!probe) return;
+  const run = (async () => {
+    try {
+      if (backend().connectDaemon) await ensureDaemon();
+      const found = await probe({
+        overrides: storedAgentOverrides(),
+        customAgents: storedCustomAgents(),
+      });
+      if (found.length) {
+        agentsProbed = true;
+        agentsProbedSignal.set(true);
+        agents.set(found);
+        pushDaemonConfig();
+        healUnavailableAgentAfterProbe(found);
+      }
+    } catch (error) {
+      if (phase().name !== "failed" && !isMobile()) {
+        toast("warning", `${tr("Could not scan coding agents", "无法扫描已安装的编码智能体")}: ${message(error)}`);
+      }
+    }
+  })();
+  inFlightAgentProbe = run;
   try {
-    if (backend().connectDaemon) await ensureDaemon();
-    const found = await probe({
-      overrides: storedAgentOverrides(),
-      customAgents: storedCustomAgents(),
-    });
-    if (found.length) {
-      agentsProbed = true;
-      agents.set(found);
-      pushDaemonConfig();
-    }
-  } catch (error) {
-    if (phase().name !== "failed" && !isMobile()) {
-      toast("warning", `${tr("Could not scan coding agents", "无法扫描已安装的编码智能体")}: ${message(error)}`);
-    }
+    await run;
+  } finally {
+    if (inFlightAgentProbe === run) inFlightAgentProbe = undefined;
   }
 }
 
@@ -4193,6 +4334,7 @@ async function launch(
 ) {
   markBoot("launch:start");
   const mine = ++generation;
+  lastLaunchWasReopen = Boolean(reopen || daemonId);
   closeActive();
   if (flushFrame !== undefined) cancelAnimationFrame(flushFrame);
   flushFrame = undefined;
@@ -4357,7 +4499,7 @@ async function launch(
     await finishFreshLaunch(started, first, agentLabel);
     markBoot("launch:afterFinishFresh");
   } catch (error) {
-    failLaunch(error);
+    await failLaunch(error);
   }
 
   /**
@@ -4416,15 +4558,31 @@ async function launch(
     await Promise.all([refreshState(), refreshLevels(), refreshStats()]);
   }
 
-  function failLaunch(failure: unknown) {
+  async function failLaunch(failure: unknown) {
     if (mine !== generation) return;
     closeActive();
     // A process that ended while starting has said why already (`routeExit`): once is enough.
     if (phase().name === "failed") return;
     const error = failure instanceof DaemonError && failure.detail?.code === "pi_too_old" ? piTooOldError(failure.detail) : failure;
     const agentTitle = spec?.name ?? "Pi";
-    const title = error instanceof SidecarError ? error.message : tf("{agentTitle} could not start", "{agentTitle} 无法启动", {"agentTitle": agentTitle});
     const detail = error instanceof SidecarError ? error.hint : message(error);
+    // On cold boot, `refreshAgents()` probes installed harnesses alongside the first launch.
+    // Wait for that probe before surfacing a missing-CLI error so an untouched fresh session
+    // can auto-heal onto an installed agent without flashing a false failure screen.
+    if (!agentsProbed && inFlightAgentProbe && !reopen && !daemonId && isAgentNotInstalledFailure(spec, detail, false)) {
+      await inFlightAgentProbe;
+      if (mine !== generation) return;
+    }
+    const currentSpec = availableAgentsById().get(effectiveAgentId) ?? spec;
+    const notInstalled = isAgentNotInstalledFailure(currentSpec, detail, agentsProbed);
+    const title =
+      error instanceof SidecarError
+        ? error.message
+        : notInstalled
+          ? effectiveAgentId === "pi"
+            ? tr("Pi CLI isn't installed", "Pi CLI 未安装")
+            : tf("{name} isn't installed", "{name} 未安装", { name: agentTitle })
+          : tf("{agentTitle} could not start", "{agentTitle} 无法启动", { agentTitle });
     phase.set({ name: "failed", title, detail });
     toast("error", isMobile() ? humanizeMobileError(error, title) : detail ? `${title} — ${detail}` : title);
   }
@@ -4708,6 +4866,10 @@ export async function switchAgentHarness(nextAgentId: string, explicitChoice?: {
 
   const pip = currentDaemonSession();
   if (pip?.persona) {
+    const prefSpec = availableAgentsById().get(preferredAgentId());
+    if (!prefSpec || !isAgentUsable(prefSpec)) {
+      setPreferredAgentId(nextAgentId);
+    }
     // A switch already under way goes first: the pick is the change after it, not one thrown away.
     if (busy()) await waitForChange();
     const previousRows = rows();
@@ -4757,7 +4919,7 @@ export async function switchAgentHarness(nextAgentId: string, explicitChoice?: {
     pendingHandoff.set(undefined);
   }
   setPreferredAgentId(nextAgentId);
-  await start(workspace(), undefined, nextAgentId, preserve);
+  await start(workspace() || lastProject(), undefined, nextAgentId, preserve);
   focusComposer();
 }
 
@@ -4845,7 +5007,11 @@ export async function openWorkspace(path: string, sessionPath?: string, sessionA
   }
   pendingHandoff.set(undefined);
   setViewChat();
-  const resolvedAgentId = sessionAgentId ?? held?.agentId ?? findKnownSessionSummary(sessionPath)?.agentId ?? currentAgentId();
+  const resolvedAgentId =
+    sessionAgentId ??
+    held?.agentId ??
+    findKnownSessionSummary(sessionPath)?.agentId ??
+    (sessionPath ? currentAgentId() : agentIdForNewSession());
   if (registerWorkspace) adoptProject(projectCwd, true);
   if (mustDetachOnSwitch()) return switchInto(path, sessionPath, resolvedAgentId, held?.id);
   await start(path, sessionPath, resolvedAgentId, undefined, held?.id, false, registerWorkspace);
@@ -4856,13 +5022,14 @@ export async function newSessionInWorkspace(cwd: string) {
   if (isWorkspaceCollapsed(cwd)) {
     setGroupCollapsed("recents", false);
   }
-  if (cwd === workspace() && phase().name === "ready") {
+  const targetAgentId = agentIdForNewSession();
+  if (cwd === workspace() && phase().name === "ready" && targetAgentId === currentAgentId()) {
     return newSession();
   }
   pendingHandoff.set(undefined);
   setViewChat();
-  if (mustDetachOnSwitch()) return switchInto(cwd, undefined, currentAgentId());
-  await start(cwd, undefined, currentAgentId());
+  if (mustDetachOnSwitch()) return switchInto(cwd, undefined, targetAgentId);
+  await start(cwd, undefined, targetAgentId);
   focusComposer();
 }
 
@@ -4874,8 +5041,9 @@ export async function closeWorkspace(cwd: string) {
   if (cwd === workspace()) {
     pendingHandoff.set(undefined);
     const next = remaining[0] ?? backend().home();
-    if (mustDetachOnSwitch()) await switchInto(next, undefined, currentAgentId());
-    else await start(next, undefined, currentAgentId());
+    const targetAgentId = agentIdForNewSession();
+    if (mustDetachOnSwitch()) await switchInto(next, undefined, targetAgentId);
+    else await start(next, undefined, targetAgentId);
   }
   // Closing a project stops whatever it left running off screen, and drops its list.
   for (const known of daemonSessionList()) {
@@ -5023,7 +5191,7 @@ export async function deleteCustomAgent(agentId: string) {
   removeCustomAgentPref(agentId);
   await refreshAgents();
   if (currentAgentId() === agentId) {
-    await switchAgentHarness("pi");
+    await switchAgentHarness(resolveFallbackAgent(availableAgents(), preferredAgentId()));
   }
 }
 
@@ -5032,7 +5200,7 @@ export async function updateAgentOverride(agentId: string, override: AgentOverri
   setAgentOverride(agentId, { ...prev, ...override });
   await refreshAgents();
   if (currentAgentId() === agentId && override.enabled === false) {
-    await switchAgentHarness("pi");
+    await switchAgentHarness(resolveFallbackAgent(availableAgents(), preferredAgentId()));
     return;
   }
   if (currentAgentId() === agentId && phase().name === "ready" && (override.binaryPath !== prev?.binaryPath || JSON.stringify(override.extraArgs) !== JSON.stringify(prev?.extraArgs))) {
@@ -5758,13 +5926,19 @@ function routeExit(source: PiClient | undefined, exit: Exit, stderr: string, age
     ? tf("signal {signal}", "信号 {signal}", {"signal": exit.signal})
     : tf("code {unknown}", "退出码 {unknown}", {"unknown": exit.code ?? "unknown"});
   const starting = phase().name === "starting";
+  const exitDetail = stderr || exit.error || tf("The process exited with {how}.", "进程已退出（{how}）。", {"how": how});
+  const notInstalled = starting && isAgentNotInstalledFailure(activeAgent(), exitDetail, agentsProbed);
   const title = starting
-    ? tf("{agentLabel} could not start", "{agentLabel} 无法启动", {"agentLabel": agentLabel})
+    ? notInstalled
+      ? currentAgentId() === "pi"
+        ? tr("Pi CLI isn't installed", "Pi CLI 未安装")
+        : tf("{name} isn't installed", "{name} 未安装", { name: agentLabel })
+      : tf("{agentLabel} could not start", "{agentLabel} 无法启动", {"agentLabel": agentLabel})
     : tf("{agentLabel} stopped unexpectedly", "{agentLabel} 意外退出", {"agentLabel": agentLabel});
   const lost = {
     name: "failed" as const,
     title,
-    detail: stderr || exit.error || tf("The process exited with {how}.", "进程已退出（{how}）。", {"how": how}),
+    detail: exitDetail,
   };
   if (exit.linkLost && phase().name === "ready") {
     // The remote transport reset (`resumed: false`) — the desktop daemon never stopped the agent,
@@ -7252,27 +7426,28 @@ function workCwd() {
 export function newSession() {
   pendingHandoff.set(undefined);
   const rootCwd = workCwd();
-  if (isDraftAhead() && heading()?.cwd === rootCwd && (!heading()?.agentId || heading()?.agentId === currentAgentId())) {
+  const targetAgentId = agentIdForNewSession();
+  if (isDraftAhead() && heading()?.cwd === rootCwd && (!heading()?.agentId || heading()?.agentId === targetAgentId)) {
     setViewChat();
     return focusComposer();
   }
   if (phase().name !== "ready") {
     busy.set(false);
     setViewChat();
-    return start(rootCwd, undefined, currentAgentId());
+    return start(rootCwd, undefined, targetAgentId);
   }
   if (isSwitching()) {
-    if (!heading()?.file && !heading()?.daemonId && !busy()) return focusComposer();
+    if (!heading()?.file && !heading()?.daemonId && !busy() && (!heading()?.agentId || heading()?.agentId === targetAgentId)) return focusComposer();
     busy.set(false);
     setViewChat();
-    return start(rootCwd, undefined, currentAgentId());
+    return start(rootCwd, undefined, targetAgentId);
   }
-  if (!rows().length && !(state()?.messageCount) && !mustDetachOnSwitch()) {
+  if (!rows().length && !(state()?.messageCount) && !mustDetachOnSwitch() && targetAgentId === currentAgentId()) {
     setViewChat();
     return focusComposer();
   }
-  if (mustDetachOnSwitch() || rootCwd !== workspace()) {
-    return switchInto(rootCwd, undefined, currentAgentId());
+  if (mustDetachOnSwitch() || rootCwd !== workspace() || targetAgentId !== currentAgentId()) {
+    return switchInto(rootCwd, undefined, targetAgentId);
   }
   return changeSession(tr("Could not start a session", "无法新建会话"), requestNewSession, {});
 }

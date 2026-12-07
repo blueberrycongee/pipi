@@ -1,13 +1,29 @@
-import { computed, platform, Scroll, View } from "nsh";
-import type { KeyEvent, ViewRef } from "nsh";
+import { cleanup, computed, effect, keymap, platform, Scroll, untracked, View } from "nsh";
+import type { KeyEvent, ScrollRef, ViewRef } from "nsh";
 import { tr } from "../lib/i18n";
 import { SHEET_INSET, TITLE_BAR_HEIGHT, titleBarArea } from "../lib/layout";
-import { currentView, ensurePersonalAgent, leaveSettings, showSettings } from "../store/app";
+import {
+  currentView,
+  ensurePersonalAgent,
+  leaveSettings,
+  listedPersonalAgentIds,
+  pinnedPersonalAgentIds,
+  showSettings,
+} from "../store/app";
+import { sidebarOpen } from "../store/prefs";
 import { openDaemonSessionTab } from "../store/tabs";
 import { IconButton } from "../ui/Button";
 import { WALLPAPER_FROST } from "../ui/styles";
 import { openPersonaCreate } from "./PersonaCreateDialog";
-import { personaEntries, PersonaRailTile } from "./PipRow";
+import { personaEntries, PersonaRailTile, type PersonaListEntry } from "./PipRow";
+import {
+  railScrollChanged,
+  registerRailContainer,
+  registerRailScroll,
+  resetRailDrag,
+  setRailWidth,
+} from "./rail-drag";
+import { cancelSidebarDrag, endMouseDrag, finishDrag, pointerResting, rowDrag, sidebarDragMove } from "./sidebar-drag";
 
 const leftControls = () => platform.os === "macos" || titleBarArea().left > 0;
 
@@ -15,15 +31,54 @@ const leftControls = () => platform.os === "macos" || titleBarArea().left > 0;
  * 92pt iMessage-style vertical Super Agent rail:
  * - Top 51pt pure window-drag strip for centered macOS traffic lights (no buttons).
  * - Scrollable middle rail showing ONLY Super Agent tiles (76×78pt squircle cards
- *   with 44pt circular avatars and 1-line truncated names).
+ *   with 44pt circular avatars and 1-line truncated names), ordered identically to
+ *   the expanded sidebar (`pinned` first, then `listed`) with smooth vertical
+ *   drag-to-reorder and horizontal drag-to-split.
  * - Quiet centered `+` (New Super Agent) and `gear` (Settings) footer.
  */
 export function SidebarRail() {
-  const personas = computed(() => personaEntries());
+  const personas = computed<PersonaListEntry[]>(() => {
+    const byId = new Map(personaEntries().map((entry) => [entry.personaId, entry]));
+    const ordered: PersonaListEntry[] = [];
+    for (const id of pinnedPersonalAgentIds()) {
+      const entry = byId.get(id);
+      if (entry) ordered.push(entry);
+    }
+    for (const id of listedPersonalAgentIds()) {
+      const entry = byId.get(id);
+      if (entry) ordered.push(entry);
+    }
+    return ordered;
+  });
   const settingsOpen = computed(() => currentView().name === "settings");
   const tileRefs = new Map<string, ViewRef>();
 
   const tileOrder = computed<string[]>(() => personas().map((p) => p.personaId));
+  const personaIdSet = computed(() => [...tileOrder()].sort().join("\n"));
+
+  effect(() => {
+    if (!rowDrag()) return;
+    cleanup(keymap.bind("escape", () => finishDrag(false), { when: "always" }));
+  });
+
+  effect(() => {
+    if (!sidebarOpen()) cancelSidebarDrag();
+  });
+
+  let lastIdSet = untracked(personaIdSet);
+  effect(() => {
+    const nextSet = personaIdSet();
+    if (nextSet === lastIdSet) return;
+    lastIdSet = nextSet;
+    if (untracked(rowDrag)) finishDrag(false);
+  });
+
+  cleanup(() => {
+    cancelSidebarDrag();
+    resetRailDrag();
+    registerRailContainer(null);
+    registerRailScroll(null);
+  });
 
   const registerTileRef = (id: string, node: ViewRef | undefined) => {
     if (node) tileRefs.set(id, node);
@@ -56,7 +111,17 @@ export function SidebarRail() {
   };
 
   return (
-    <View testID="sidebar-rail" class={`size-full ${WALLPAPER_FROST ? "" : "bg-sidebar"}`}>
+    <View
+      ref={(node: ViewRef | undefined) => registerRailContainer(node ?? null)}
+      testID="sidebar-rail"
+      class={`size-full ${WALLPAPER_FROST ? "" : "bg-sidebar"}`}
+      onLayout={(e) => setRailWidth(e.bounds.size.width)}
+      onMouseMove={(e) => {
+        if (pointerResting() && !rowDrag()) pointerResting.set(false);
+        sidebarDragMove(e);
+      }}
+      onMouseUp={endMouseDrag}
+    >
       {/* Top 51pt (macOS): pure window-drag strip holding ONLY the centered traffic lights. */}
       <View
         testID="sidebar-rail-titlebar"
@@ -67,10 +132,12 @@ export function SidebarRail() {
 
       {/* Scrollable middle rail: Super Agents only */}
       <Scroll
+        ref={(node: ScrollRef | undefined) => registerRailScroll(node ?? null)}
         testID="sidebar-rail-scroll"
         class="min-h-0 flex-1"
         contentClass="items-center gap-1.5 px-2 pb-2 pt-1"
         accessibilityLabel={tr("Super Agents", "Super Agent")}
+        onScroll={(e) => railScrollChanged(e.offset.y)}
       >
         <Each of={personas()} key={(p) => p.personaId}>
           {(entry) => {
@@ -80,6 +147,7 @@ export function SidebarRail() {
                 persona={entry}
                 tileRef={(node) => registerTileRef(id, node)}
                 onKeyDown={(e) => handleTileKeyDown(id, e)}
+                canReorder={() => tileOrder().length > 1}
               />
             );
           }}

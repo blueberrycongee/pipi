@@ -30,7 +30,9 @@ import {
   extensionWidgets,
   focusComposer,
   hasModel,
+  hasProbedAgents,
   canStop,
+  isAgentNotInstalledFailure,
   isDraftAhead,
   isPersonaSession,
   isRunning,
@@ -215,12 +217,14 @@ export interface ComposerStore {
   ready: () => boolean;
   canSend: () => boolean;
   failed: () => boolean;
+  notInstalled?: () => boolean;
   hasModel: () => boolean;
   visionSupported: () => boolean;
   running: () => boolean;
   working: () => boolean;
   /** A graceful stop is in flight; the next press is force. */
   stopping?: () => boolean;
+  agentId?: () => string;
   agentName: () => string;
   personaName?: () => string | undefined;
   slashCommands: () => ComposerCommand[];
@@ -273,11 +277,16 @@ const primaryComposerStore: ComposerStore = {
   ready: () => sidecarPhase().name === "ready",
   canSend: () => sidecarPhase().name === "ready" || isDraftAhead(),
   failed: () => sidecarPhase().name === "failed",
+  notInstalled: () => {
+    const phase = sidecarPhase();
+    return phase.name === "failed" && isAgentNotInstalledFailure(activeAgent(), phase.detail, hasProbedAgents());
+  },
   hasModel,
   visionSupported: () => Boolean(sessionState()?.model?.input?.includes("image")),
   running: isRunning,
   working: () => canStop(),
   stopping: isStopping,
+  agentId: () => activeAgent().id,
   agentName: () => activeAgent().name,
   personaName: () => (isPersonaSession() ? personaDisplayName() : undefined),
   slashCommands,
@@ -1480,7 +1489,14 @@ export function Composer(props?: {
   const placeholder = () => {
     const name = s.agentName();
     // While the agent starts (a session switch), the field keeps its usual words rather than passing through others.
-    if (s.failed()) return tf("{name} is not running", "{name} 未运行", {"name": name});
+    if (s.failed()) {
+      if (s.notInstalled?.()) {
+        return s.agentId?.() === "pi"
+          ? tr("Pi CLI isn't installed", "Pi CLI 未安装")
+          : tf("{name} isn't installed", "{name} 未安装", { name });
+      }
+      return tf("{name} is not running", "{name} 未运行", { name });
+    }
     if (ready() && !s.hasModel()) return tr("Connect a model provider to start", "连接模型服务商以开始使用");
     // A document rides on the message: words are what to do with it, and none sends it as it is.
     if (s.docs().length) return tr("Say what to do with it, or just send", "说说要怎么处理，或直接发送");

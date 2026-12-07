@@ -15,7 +15,18 @@ import { providerName } from "../pi/providers";
 import { dedupeModelLabel } from "./ModelPicker";
 import type { Row, ToolRow } from "../pi/transcript";
 import { describeToolCall, DisplayProjector, displayRowsChangeIndex, elapsedSeconds, reasoningPreview, stableDisplayRows, type DisplayRow } from "../pi/turns";
-import { availableAgents, currentRuntimeCeiling, currentView, daemonSessionOfId, placeLabel, showAgentSettings, wallpaper } from "../store/app";
+import {
+  availableAgents,
+  currentRuntimeCeiling,
+  currentView,
+  daemonSessionOfId,
+  hasProbedAgents,
+  isAgentNotInstalledFailure,
+  placeLabel,
+  rankAvailableAgents,
+  showAgentSettings,
+  wallpaper,
+} from "../store/app";
 import { backend } from "../store/backend";
 import {
   focusedPane,
@@ -1595,11 +1606,16 @@ function SplitChatView(props: { chat: SplitChatController; proseBucket: number }
     ready: () => !props.chat.error(),
     canSend: () => !props.chat.error(),
     failed: () => Boolean(props.chat.error()),
+    notInstalled: () => {
+      const err = props.chat.error();
+      return Boolean(err) && isAgentNotInstalledFailure(props.chat.agent(), err, hasProbedAgents());
+    },
     hasModel: () => Boolean(props.chat.currentModel() || props.chat.availableModels().length > 0),
     visionSupported: () => Boolean(props.chat.currentModel()?.input?.includes("image")),
     running: props.chat.running,
     working: () => props.chat.running() || props.chat.stopping(),
     stopping: props.chat.stopping,
+    agentId: props.chat.agentId,
     agentName: props.chat.agentName,
     personaName: () => (persona() ? props.chat.personaName() : undefined),
     slashCommands: props.chat.slashCommands,
@@ -1670,9 +1686,33 @@ function SplitChatView(props: { chat: SplitChatController; proseBucket: number }
               </Text>
             </View>
             <If when={props.chat.error()}>
-              {(err) => (
-                <Text class={`max-w-72 text-center ${uiType("xs")} text-destructive`}>{err()}</Text>
-              )}
+              {(err) => {
+                const missing = () => isAgentNotInstalledFailure(props.chat.agent(), err(), hasProbedAgents());
+                const primaryAlt = () => (missing() ? rankAvailableAgents(availableAgents(), props.chat.agent().id)[0] : undefined);
+                return (
+                  <View class="items-center gap-2.5">
+                    <If when={missing() && props.chat.agent().id === "pi"}>
+                      <Text class={`max-w-72 text-center ${uiType("xs")} leading-relaxed text-muted-foreground`}>
+                        {tr(
+                          "pipi doesn't require Pi — you can run any coding agent installed on this device.",
+                          "pipi 不依赖 Pi——你可以直接使用本机已安装的任意编码智能体。",
+                        )}
+                      </Text>
+                    </If>
+                    <Text class={`max-w-72 text-center ${uiType("xs")} text-destructive`}>{err()}</Text>
+                    <If when={primaryAlt()}>
+                      {(alt) => (
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          label={tf("Start with {name}", "改用 {name} 启动", { name: alt().name })}
+                          onPress={() => void props.chat.chooseAgent(alt().id)}
+                        />
+                      )}
+                    </If>
+                  </View>
+                );
+              }}
             </If>
             <If when={persona()}>
               <SplitPersonaWelcomeEngine chat={props.chat} adapter={engineAdapter} />

@@ -21,6 +21,7 @@ import {
   openWorkspace,
   removeWallpaper,
   refreshAgents,
+  resolveFallbackAgent,
   setWallpaperPreset,
   toast,
   updatePreferredRuntimeMode,
@@ -288,16 +289,21 @@ export function Onboarding() {
     });
   });
 
-  // Fresh installs inherit the first genuinely installed harness when Pi is absent.
+  // Fresh installs inherit the best ready harness when Pi is absent:
+  // prefer signed-in featured, then signed-in, then featured, then any installed.
   // Replays and explicit clicks are the user's own choice and are never rewritten.
   effect(() => {
     if (!isOnboardingOpen() || onboardingCompleted() || agentChoiceTouched()) return;
     const list = availableAgents();
     if (!list.length || probing()) return;
-    const preferred = list.find((agent) => agent.id === preferredAgentId());
-    if (preferred?.available) return;
-    const first = list.find((agent) => agent.available && agent.category === "featured") ?? list.find((agent) => agent.available);
-    if (first) untracked(() => setPreferredAgentId(first.id));
+    const current = preferredAgentId();
+    const resolved = resolveFallbackAgent(list, current);
+    if (resolved !== current) {
+      untracked(() => {
+        setPreferredAgentId(resolved);
+        if (!stepEnginePick()) stepEnginePick.set(resolved);
+      });
+    }
   });
 
   const finish = (setupPersonalAgent: boolean, importBots = false) => {
@@ -599,6 +605,7 @@ export function Onboarding() {
 
   const agentTile = (agent: AgentHarnessStatus) => {
     const selected = () => preferredAgentId() === agent.id && agent.available;
+    const ready = () => agent.available && !selected();
     const meta = () => formatAgentMeta(agent, backend().home());
     const status = () => copiedInstallAgent() === agent.id
       ? tr("Copied", "已复制")
@@ -618,16 +625,39 @@ export function Onboarding() {
           else copyInstallCommand(agent);
         }}
         class={`min-w-0 flex-1 flex-row items-center gap-2.5 rounded-xl corner-squircle border px-3 py-2 ${PRESS} ${FOCUS_RING} ${
-          selected() ? "border-primary bg-card shadow-sidebar-row dark:shadow-sidebar-row-dark" : "border-hairline bg-card hover:border-hairline-hover"
+          selected()
+            ? "border-primary bg-card shadow-sidebar-row dark:shadow-sidebar-row-dark"
+            : agent.available
+              ? "border-success/35 bg-card hover:border-success/60"
+              : "border-hairline bg-card/70 opacity-70 hover:border-hairline-hover hover:opacity-100"
         }`}
       >
         <AgentLogo id={agent.id} size={22} status={agent.available ? "ready" : "off"} />
         <View class="min-w-0 flex-1 gap-0.5">
-        <Text class={`max-w-full truncate ${uiType("sm")} ${selected() ? "font-medium text-foreground" : "text-foreground"}`}>{agent.name}</Text>
-        <View class="max-w-full flex-row items-center gap-1">
-          <If when={!agent.available}><Icon name={copiedInstallAgent() === agent.id ? "check" : "copy"} size={10} tone="subtle" /></If>
-          <Text class={`shrink truncate ${uiType("2xs")} text-subtle`}>{status()}</Text>
-        </View>
+          <View class="w-full flex-row items-center justify-between gap-1.5">
+            <Text class={`min-w-0 shrink truncate ${uiType("sm")} ${agent.available ? "font-medium text-foreground" : "text-muted-foreground"}`}>{agent.name}</Text>
+            <If when={selected()}>
+              <View
+                testID="onboarding-agent-default-badge"
+                class="shrink-0 rounded-full bg-brand-soft px-1.5 py-0.5"
+              >
+                <Text class={`${uiType("2xs")} font-medium text-brand-text`}>{tr("Default", "默认")}</Text>
+              </View>
+            </If>
+            <If when={ready()}>
+              <View
+                testID={`onboarding-agent-ready-badge-${agent.id}`}
+                class="shrink-0 flex-row items-center gap-0.5 rounded-full bg-success/12 px-1.5 py-0.5"
+              >
+                <Icon name="check" size={9} tone="success" />
+                <Text class={`${uiType("2xs")} font-medium text-success`}>{tr("Ready", "已接入")}</Text>
+              </View>
+            </If>
+          </View>
+          <View class="max-w-full flex-row items-center gap-1">
+            <If when={!agent.available}><Icon name={copiedInstallAgent() === agent.id ? "check" : "copy"} size={10} tone="subtle" /></If>
+            <Text class={`shrink truncate ${uiType("2xs")} ${agent.available ? "text-muted-foreground" : "text-subtle"}`}>{status()}</Text>
+          </View>
         </View>
       </BaseButton>
     );
@@ -655,6 +685,22 @@ export function Onboarding() {
     );
   };
 
+  const detectionSummary = () => {
+    if (probing()) return tr("Checking your PATH…", "正在检测 PATH…");
+    const count = installedCount();
+    if (count > 1) {
+      return tf(
+        "All {count} ready to use · click one to set as default",
+        "已自动接入全部 {count} 个智能体 · 点选其一作为默认",
+        { count },
+      );
+    }
+    if (count === 1) {
+      return tr("1 agent ready · set as default", "已自动接入 1 个智能体 · 将作为默认引擎");
+    }
+    return tf("{count} agents found", "找到 {count} 个智能体", { count });
+  };
+
   const stepAgents = () => {
     const missing = fallbackInstallAgent();
     return (
@@ -665,8 +711,8 @@ export function Onboarding() {
             <View class="flex-row items-center justify-between gap-3">
               <View class="min-w-0 flex-1 flex-row items-center gap-2">
                 <Icon name={probing() ? "clock" : installedCount() > 0 ? "check" : "terminal"} size={14} tone={installedCount() > 0 ? "success" : "subtle"} />
-                <Text testID="onboarding-detection-summary" class={`shrink ${uiType("sm")} text-muted-foreground`}>
-                  {probing() ? tr("Checking your PATH…", "正在检测 PATH…") : tf("{count} agents found", "找到 {count} 个智能体", { count: installedCount() })}
+                <Text testID="onboarding-detection-summary" class={`shrink ${uiType("sm")} ${installedCount() > 0 && !probing() ? "text-foreground" : "text-muted-foreground"}`}>
+                  {detectionSummary()}
                 </Text>
               </View>
               <BaseButton testID="onboarding-rescan" disabled={probing()} onPress={() => void rescanAgents()} class={`h-7 flex-row items-center gap-1.5 rounded-full px-2 ${PRESS} ${FOCUS_RING} hover:bg-accent`}>

@@ -72,16 +72,87 @@ test("first run walks all four steps, applies choices live, and completes", asyn
   expect(prefs.personaSessionChoices?.default?.agentId).toBe("codex");
 });
 
-test("a fresh install defaults to the first available coding agent without overriding a click", async () => {
+test("a fresh install prefers a signed-in coding agent when Pi is absent, seeds Step 3, and never overrides a click", async () => {
   const app = await launch({ "harness.agents": JSON.stringify(["claude", "codex"]) });
   await app.waitFor("id:onboarding-root");
   await app.press("id:onboarding-continue");
   await app.press("id:onboarding-continue");
   await app.waitFor("text:Your coding agents");
-  await app.waitUntil(() => JSON.parse(app.storage()["pipi.prefs.v1"]).defaultAgentId === "claude");
+  // Codex is signed in while Claude Code is CLI-ready only, so Codex wins auto-default.
+  await app.waitUntil(() => JSON.parse(app.storage()["pipi.prefs.v1"]).defaultAgentId === "codex");
 
-  await app.press("id:onboarding-agent-codex");
-  expect(JSON.parse(app.storage()["pipi.prefs.v1"]).defaultAgentId).toBe("codex");
+  // Step 3 inherits the auto-picked ready engine rather than falling back to uninstalled Pi.
+  await app.press("id:onboarding-continue");
+  await app.waitFor("text:Meet your Super Agent");
+  await app.press("id:onboarding-back");
+  await app.waitFor("text:Your coding agents");
+
+  // An explicit click moves the default and is never overwritten.
+  await app.press("id:onboarding-agent-claude");
+  expect(JSON.parse(app.storage()["pipi.prefs.v1"]).defaultAgentId).toBe("claude");
+
+  await app.press("id:onboarding-continue");
+  await app.waitFor("text:Meet your Super Agent");
+  await app.press("id:onboarding-continue");
+  await app.waitUntil(() => app.count("id:onboarding-root") === 0);
+  expect(JSON.parse(app.storage()["pipi.prefs.v1"]).personaSessionChoices?.default?.agentId).toBe("claude");
+});
+
+test("multiple detected agents show all-ready summary, default + ready badges, and live badge handoff on click", async () => {
+  const app = await launch({ "harness.agents": JSON.stringify(["claude", "codex", "hermes"]) });
+  await app.waitFor("id:onboarding-root");
+  await app.press("id:onboarding-continue");
+  await app.press("id:onboarding-continue");
+  await app.waitFor("text:Your coding agents");
+
+  // Auto-picks signed-in Codex as default while clearly showing all 3 are ready to use.
+  await app.waitFor("text:All 3 ready to use · click one to set as default");
+  expect(app.count("id:onboarding-detection-summary")).toBe(1);
+  await app.waitUntil(() => JSON.parse(app.storage()["pipi.prefs.v1"]).defaultAgentId === "codex");
+
+  expect(app.count("id:onboarding-agent-default-badge")).toBe(1);
+  expect(app.count("id:onboarding-agent-ready-badge-codex")).toBe(0);
+  expect(app.count("id:onboarding-agent-ready-badge-claude")).toBe(1);
+  expect(app.count("id:onboarding-agent-ready-badge-hermes")).toBe(1);
+  // Uninstalled agents never show a ready badge.
+  expect(app.count("id:onboarding-agent-ready-badge-pi")).toBe(0);
+
+  // Clicking Claude Code moves the default badge there while Codex and Hermes stay ready.
+  await app.press("id:onboarding-agent-claude");
+  await app.waitUntil(() => JSON.parse(app.storage()["pipi.prefs.v1"]).defaultAgentId === "claude");
+  expect(app.count("id:onboarding-agent-default-badge")).toBe(1);
+  expect(app.count("id:onboarding-agent-ready-badge-claude")).toBe(0);
+  expect(app.count("id:onboarding-agent-ready-badge-codex")).toBe(1);
+  expect(app.count("id:onboarding-agent-ready-badge-hermes")).toBe(1);
+
+  // Clicking Hermes switches default again while Claude Code and Codex stay ready.
+  await app.press("id:onboarding-agent-hermes");
+  await app.waitUntil(() => JSON.parse(app.storage()["pipi.prefs.v1"]).defaultAgentId === "hermes");
+  expect(app.count("id:onboarding-agent-default-badge")).toBe(1);
+  expect(app.count("id:onboarding-agent-ready-badge-hermes")).toBe(0);
+  expect(app.count("id:onboarding-agent-ready-badge-claude")).toBe(1);
+  expect(app.count("id:onboarding-agent-ready-badge-codex")).toBe(1);
+});
+
+test("a single detected agent shows the singular ready summary and seeds Step 3 without Pi", async () => {
+  const app = await launch({ "harness.agents": JSON.stringify(["hermes"]) });
+  await app.waitFor("id:onboarding-root");
+  await app.press("id:onboarding-continue");
+  await app.press("id:onboarding-continue");
+  await app.waitFor("text:Your coding agents");
+
+  await app.waitFor("text:1 agent ready · set as default");
+  await app.waitUntil(() => JSON.parse(app.storage()["pipi.prefs.v1"]).defaultAgentId === "hermes");
+  expect(app.count("id:onboarding-agent-default-badge")).toBe(1);
+  expect(app.count("id:onboarding-agent-ready-badge-hermes")).toBe(0);
+  expect(app.count("id:onboarding-agent-ready-badge-pi")).toBe(0);
+
+  // Advancing directly to Step 3 and finishing persists Hermes as the Super Agent engine.
+  await app.press("id:onboarding-continue");
+  await app.waitFor("text:Meet your Super Agent");
+  await app.press("id:onboarding-continue");
+  await app.waitUntil(() => app.count("id:onboarding-root") === 0);
+  expect(JSON.parse(app.storage()["pipi.prefs.v1"]).personaSessionChoices?.default?.agentId).toBe("hermes");
 });
 
 test("choosing a language with the menu open never advances the guide", async () => {

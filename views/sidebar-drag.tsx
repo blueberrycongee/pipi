@@ -136,10 +136,17 @@ export type ZoneDrag = {
   move: (x: number, y: number) => void;
   /** `handoff`: the drag went on as a split drag, so nothing is left to land. */
   end: (commit: boolean, handoff: boolean) => void;
+  /** Optional guard before handing off a zone drag to workspace split preview. */
+  canHandoffToSplit?: (x: number, y: number) => boolean;
 };
 const zoneDrags = new Map<string, ZoneDrag>();
 let activeZone: ZoneDrag | null = null;
 let zoneHandoff = false;
+
+function canHandoffZoneSplit(list: string, x: number, y: number): boolean {
+  const check = zoneDrags.get(list)?.canHandoffToSplit;
+  return !check || check(x, y);
+}
 
 export function registerZoneDrag(list: string, zone: ZoneDrag | null) {
   if (zone) zoneDrags.set(list, zone);
@@ -414,7 +421,7 @@ export function notifySidebarPointerMove(x: number, y: number, pressed: boolean)
   }
   const active = rowDrag();
   if (active) {
-    if (active.split && isPointInWorkspace(x, y)) {
+    if (active.split && isPointInWorkspace(x, y) && canHandoffZoneSplit(active.list, x, y)) {
       handoffSidebarToSplit(active.split, x, y);
     } else if (activeZone) {
       lastPointerX = x;
@@ -434,7 +441,7 @@ export function notifySidebarPointerMove(x: number, y: number, pressed: boolean)
     return;
   }
   const arm = mouseArm;
-  if (arm?.spec.split && isPointInWorkspace(x, y)) {
+  if (arm?.spec.split && isPointInWorkspace(x, y) && canHandoffZoneSplit(arm.spec.list, x, y)) {
     handoffSidebarToSplit(arm.spec.split, x, y);
   }
 }
@@ -961,7 +968,7 @@ export function sidebarDragMove(e: MouseEvent) {
   if (e.pressedButton === "left") {
     const arm = mouseArm;
     if (!rowDrag() && arm) {
-      if (arm.spec.split && isPointInWorkspace(e.pagePosition.x, e.pagePosition.y)) {
+      if (arm.spec.split && isPointInWorkspace(e.pagePosition.x, e.pagePosition.y) && canHandoffZoneSplit(arm.spec.list, e.pagePosition.x, e.pagePosition.y)) {
         handoffSidebarToSplit(arm.spec.split, e.pagePosition.x, e.pagePosition.y);
         return;
       }
@@ -975,7 +982,7 @@ export function sidebarDragMove(e: MouseEvent) {
     }
     const active = rowDrag();
     if (active) {
-      if (active.split && isPointInWorkspace(e.pagePosition.x, e.pagePosition.y)) {
+      if (active.split && isPointInWorkspace(e.pagePosition.x, e.pagePosition.y) && canHandoffZoneSplit(active.list, e.pagePosition.x, e.pagePosition.y)) {
         handoffSidebarToSplit(active.split, e.pagePosition.x, e.pagePosition.y);
         return;
       }
@@ -999,12 +1006,23 @@ export function sidebarDragMove(e: MouseEvent) {
   }
 }
 
+/** Starts a registered zone drag from a native `onPanStart` callback. */
+export function startZonePanDrag(spec: DragSpec) {
+  if (splitDrag() || spec.list === "__split__") return;
+  const active = rowDrag();
+  if (active) {
+    if (active.list === spec.list && active.id === spec.id) dragVia = "pan";
+    return;
+  }
+  void beginDrag(spec, "pan");
+}
+
 /**
  * The touches a zone's row or tile is dragged by: where a drag is heard as
  * touches rather than mouse moves, they arm it, carry it, hand it to the
  * workspace's split and end it, as `sidebarDragMove` and the release do.
  */
-export function zoneDragTouches(spec: () => DragSpec) {
+export function zoneDragTouches(spec: () => DragSpec, options?: { isPanActive?: () => boolean }) {
   const owner = {};
   cleanup(() => {
     if (touchOwner === owner) touchOwner = null;
@@ -1016,6 +1034,7 @@ export function zoneDragTouches(spec: () => DragSpec) {
   };
   const end = (commit: boolean) => {
     if (touchOwner === owner) touchOwner = null;
+    if (options?.isPanActive?.()) return;
     if (splitDrag()) endSplitDrag(commit);
     else if (mine()) finishDrag(commit);
     else if (!rowDrag()) disarmMouseDrag();
@@ -1034,12 +1053,12 @@ export function zoneDragTouches(spec: () => DragSpec) {
         return;
       }
       const own = spec();
-      if (own.split && isPointInWorkspace(e.pageX, e.pageY)) {
+      if (own.split && isPointInWorkspace(e.pageX, e.pageY) && canHandoffZoneSplit(own.list, e.pageX, e.pageY)) {
         handoffSidebarToSplit(own.split, e.pageX, e.pageY);
         return;
       }
       const arm = mouseArm;
-      if (!rowDrag() && !isDragStarting() && arm && arm.spec.list === own.list && arm.spec.id === own.id) {
+      if (!rowDrag() && !isDragStarting() && arm && arm.spec.list !== "__split__" && arm.spec.list === own.list && arm.spec.id === own.id) {
         if (!Number.isFinite(arm.x)) arm.x = e.pageX;
         if (!Number.isFinite(arm.y)) arm.y = e.pageY;
         if (Math.max(Math.abs(e.pageX - arm.x), Math.abs(e.pageY - arm.y)) > DRAG_ARM_DISTANCE) void beginDrag(arm.spec, "pointer");

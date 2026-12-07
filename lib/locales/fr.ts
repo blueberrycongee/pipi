@@ -1872,4 +1872,13 @@ export const messages: Record<string, string> = {
   "Search the registry (Cline, Mistral, Auggie…)": "Rechercher dans le registre (Cline, Mistral, Auggie…)",
   "The ACP registry is unavailable.": "Le registre ACP est indisponible.",
   "The ACP registry returned an unexpected answer.": "Le registre ACP a renvoyé une réponse inattendue.",
+  "All {count} ready to use · click one to set as default": "Les {count} sont prêts · cliquez pour définir par défaut",
+  "1 agent ready · set as default": "1 agent prêt · défini par défaut",
+  "Default": "Par défaut",
+  "Pi CLI isn't installed": "Pi CLI n’est pas installé",
+  "{name} isn't installed": "{name} n’est pas installé",
+  "pipi doesn't require Pi — you can run any coding agent installed on this device.": "pipi ne nécessite pas Pi — vous pouvez utiliser n’importe quel agent de codage installé sur cet appareil.",
+  "Start with {name}": "Démarrer avec {name}",
+  "Retry {name}": "Réessayer {name}",
+  "Or switch to": "Ou basculer vers",
 };

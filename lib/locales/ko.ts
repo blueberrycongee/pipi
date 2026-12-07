@@ -1872,4 +1872,13 @@ export const messages: Record<string, string> = {
   "Search the registry (Cline, Mistral, Auggie…)": "레지스트리 검색(Cline, Mistral, Auggie…)",
   "The ACP registry is unavailable.": "ACP 레지스트리를 사용할 수 없습니다.",
   "The ACP registry returned an unexpected answer.": "ACP 레지스트리에서 예기치 않은 응답을 받았습니다.",
+  "All {count} ready to use · click one to set as default": "{count}개 모두 사용 가능 · 클릭하여 기본값으로 설정",
+  "1 agent ready · set as default": "에이전트 1개 준비됨 · 기본값으로 설정",
+  "Default": "기본",
+  "Pi CLI isn't installed": "Pi CLI가 설치되지 않음",
+  "{name} isn't installed": "설치되지 않음: {name}",
+  "pipi doesn't require Pi — you can run any coding agent installed on this device.": "pipi는 Pi가 필요하지 않습니다 — 이 기기에 설치된 모든 코딩 에이전트를 실행할 수 있습니다.",
+  "Start with {name}": "{name}로 시작",
+  "Retry {name}": "{name} 다시 시도",
+  "Or switch to": "또는 전환",
 };

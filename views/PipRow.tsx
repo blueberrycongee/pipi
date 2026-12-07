@@ -23,7 +23,7 @@ import {
   unpinPersonalAgent,
 } from "../store/app";
 import { openDaemonSessionTab } from "../store/tabs";
-import { openSplit, splitTarget, type SplitTarget } from "../store/split";
+import { endSplitDrag, openSplit, splitDrag, splitTarget, type SplitTarget } from "../store/split";
 import { IconButton } from "../ui/Button";
 import { EASING } from "../ui/motion";
 import { incomingPersonaIds, landingPersonaIds, registerPersonaBirthRow } from "../ui/persona-birth";
@@ -70,7 +70,35 @@ import {
   tileGrabY,
   tileRect,
 } from "./persona-board";
-import { armMouseDrag, clearRowDragPress, endMouseDrag, pointerResting, zoneDragTouches, type SplitDragInfo } from "./sidebar-drag";
+import {
+  armMouseDrag,
+  clearRowDragPress,
+  disarmMouseDrag,
+  endMouseDrag,
+  finishDrag,
+  pointerResting,
+  rowDrag,
+  startZonePanDrag,
+  zoneDragTouches,
+  type SplitDragInfo,
+} from "./sidebar-drag";
+import {
+  RAIL_DRAG_LIST,
+  createRailTileAnim,
+  railDrag,
+  railLiftSpring,
+  railPressDown,
+  railPressTaken,
+  railShiftSpring,
+  railTileDragging,
+  railTileLifted,
+  railTileLive,
+  railTileShiftTarget,
+  registerRailTileAnim,
+  registerRailTileRef,
+  resetTileDragAndLift,
+  unregisterRailTileAnim,
+} from "./rail-drag";
 
 const isModPress = (e?: { modifiers?: { platform?: boolean; control?: boolean } }) =>
   Boolean(platform.os === "macos" ? e?.modifiers?.platform : e?.modifiers?.control);
@@ -789,24 +817,82 @@ function BoardPreview() {
  * A Super Agent tile in the 92pt iMessage-style sidebar rail: 76×78pt vertical
  * centered squircle card with a 44pt circular avatar and 1-line `xs` name,
  * solid `bg-primary` active card, working wash, unread badge, right tooltip,
- * keyboard navigation, and drag-to-split.
+ * keyboard navigation, vertical drag-to-reorder, and horizontal drag-to-split.
  */
 export function PersonaRailTile(props: {
   persona: () => PersonaListEntry;
   tileRef?: (ref: ViewRef | undefined) => void;
   onFocus?: () => void;
   onKeyDown?: (e: KeyEvent) => void;
+  canReorder?: () => boolean;
 }) {
   const persona = usePersona(props.persona);
   const id = persona.id;
   const entry = () => props.persona();
   const anchor = signal<ViewRef | undefined>(undefined);
+  const panX = createAnimatedValue(0);
+  const panY = createAnimatedValue(0);
+  let panActive = false;
+  let wrapperRef: ViewRef | null = null;
+  const tileAnim = createRailTileAnim(id, () => {
+    panActive = false;
+  });
+  registerRailTileAnim(tileAnim);
+
+  const canReorder = () => props.canReorder?.() ?? true;
+  const railSpec = () =>
+    canReorder()
+      ? { list: RAIL_DRAG_LIST, id, split: persona.splitInfo() }
+      : { list: "__split__", id: `rail-persona:${id}`, split: persona.splitInfo() };
+  const railTouches = zoneDragTouches(railSpec, { isPanActive: () => panActive });
+
+  cleanup(() => {
+    unregisterRailTileAnim(tileAnim);
+    if (wrapperRef) {
+      registerRailTileRef(id, null, wrapperRef);
+      wrapperRef = null;
+    }
+    void tileAnim.shift.stop();
+    void tileAnim.dragY.stop();
+    void tileAnim.lift.stop();
+  });
+
   effect(() => {
     const node = anchor();
     if (!node) return;
     const unregister = registerPersonaBirthRow(id, node);
     if (unregister) cleanup(unregister);
   });
+
+  effect(() => {
+    const target = railTileShiftTarget(id);
+    untracked(() => void railShiftSpring(tileAnim, target));
+  });
+
+  effect(() => {
+    const on = railTileDragging(id);
+    const activeLift = railTileLifted(id);
+    untracked(() => {
+      if (on) void railLiftSpring(tileAnim, 1);
+      else if (activeLift) void railLiftSpring(tileAnim, 0);
+      else resetTileDragAndLift(tileAnim);
+    });
+  });
+
+  const dragging = () => railTileDragging(id);
+  const lifted = () => railTileLifted(id);
+  const live = () => railTileLive(id);
+  const liftScale = tileAnim.lift.interpolate({ inputRange: [0, 1], outputRange: [1, 1.04] });
+  const liftOpacity = tileAnim.lift.interpolate({ inputRange: [0, 1], outputRange: [1, 0.96] });
+  const liveStyle = () => {
+    if (!live()) return undefined;
+    return {
+      zIndex: lifted() ? 30 : undefined,
+      transform: [{ translateY: tileAnim.shift }, { translateY: tileAnim.dragY }, { scale: liftScale }],
+      opacity: liftOpacity,
+    };
+  };
+
   const summary = () =>
     [
       persona.title(),
@@ -818,9 +904,53 @@ export function PersonaRailTile(props: {
   const testID = id === "default" ? "sidebar-rail-pip" : `sidebar-rail-persona-${id}`;
   return (
     <View
-      class="group relative h-[78px] w-full max-w-[76px] shrink-0"
-      onContextMenu={(e: ContextMenuEvent) => persona.openMenu(e.pagePosition)}
+      ref={(node: ViewRef | undefined) => {
+        if (node) {
+          wrapperRef = node;
+          registerRailTileRef(id, node);
+        } else if (wrapperRef) {
+          registerRailTileRef(id, null, wrapperRef);
+          wrapperRef = null;
+        }
+      }}
+      class={`${pointerResting() ? "" : "group"} relative h-[78px] w-full max-w-[76px] shrink-0`}
+      style={liveStyle()}
+      onContextMenu={(e: ContextMenuEvent) => {
+        disarmMouseDrag();
+        persona.openMenu(e.pagePosition);
+      }}
+      pan={{ x: panX, y: panY }}
+      panActivation={{ activeOffsetX: 6, activeOffsetY: 6 }}
+      onPanStart={() => {
+        if (splitDrag() || persona.editing()) return;
+        const own = railSpec();
+        const active = rowDrag();
+        if (active && (active.list !== own.list || active.id !== own.id)) return;
+        panActive = true;
+        startZonePanDrag(own);
+      }}
+      onPanEnd={(e) => {
+        panActive = false;
+        panX.set(0);
+        panY.set(0);
+        if (splitDrag()) {
+          endSplitDrag(!e.cancelled);
+          return;
+        }
+        if (rowDrag()?.list === RAIL_DRAG_LIST && rowDrag()?.id === id) finishDrag(!e.cancelled);
+        else if (!rowDrag()) disarmMouseDrag();
+      }}
+      {...railTouches}
     >
+      <If when={live()}>
+        <View
+          testID={dragging() ? "sidebar-drag-lift" : undefined}
+          class={`pointer-events-none absolute inset-0 rounded-[18px] corner-squircle shadow-raised ${
+            persona.selected() ? "" : "bg-sidebar-accent"
+          }`}
+          style={{ opacity: tileAnim.lift }}
+        />
+      </If>
       <View
         ref={(node: ViewRef | undefined) => props.tileRef?.(node)}
         role="button"
@@ -832,17 +962,20 @@ export function PersonaRailTile(props: {
         onFocus={props.onFocus}
         onKeyDown={props.onKeyDown}
         onPress={(e: PressEvent) => {
-          if (persona.editing()) return;
+          if (railPressTaken() || persona.editing()) return;
           persona.openRow(isModPress(e));
         }}
         onPressDown={(e: PressEvent) => {
-          if (!persona.editing() && !isModPress(e)) {
-            armMouseDrag({ list: "__split__", id: `rail-persona:${id}`, split: persona.splitInfo() }, e.pagePosition.y, e.pagePosition.x);
+          if (persona.editing() || isModPress(e) || (e.clickCount ?? 1) >= 2) {
+            disarmMouseDrag();
+            return;
           }
+          railPressDown(e.pagePosition.x, e.pagePosition.y);
+          armMouseDrag(railSpec(), e.pagePosition.y, e.pagePosition.x);
         }}
         onPressUp={endMouseDrag}
         onMouseUp={persona.onMouseUp}
-        tooltip={persona.editing() ? undefined : tip(summary(), undefined, "right")}
+        tooltip={railDrag() !== null || persona.editing() ? undefined : tip(summary(), undefined, "right")}
         class={`size-full items-center justify-center gap-1 rounded-[18px] corner-squircle px-1.5 py-2 ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} ${
           persona.selected()
             ? "bg-primary"

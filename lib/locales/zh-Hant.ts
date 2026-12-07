@@ -1872,4 +1872,13 @@ export const messages: Record<string, string> = {
   "Search the registry (Cline, Mistral, Auggie…)": "搜尋登錄檔（如 Cline、Mistral、Auggie…）",
   "The ACP registry is unavailable.": "ACP 登錄檔無法使用。",
   "The ACP registry returned an unexpected answer.": "ACP 登錄檔傳回了無法辨識的回應。",
+  "All {count} ready to use · click one to set as default": "已自動接入全部 {count} 個智慧體 · 點選其一作為預設",
+  "1 agent ready · set as default": "已自動接入 1 個智慧體 · 將作為預設引擎",
+  "Default": "預設",
+  "Pi CLI isn't installed": "Pi CLI 未安裝",
+  "{name} isn't installed": "{name} 未安裝",
+  "pipi doesn't require Pi — you can run any coding agent installed on this device.": "pipi 不依賴 Pi——你可以直接使用本機已安裝的任意程式開發代理。",
+  "Start with {name}": "改用 {name} 啟動",
+  "Retry {name}": "重試 {name}",
+  "Or switch to": "或切換到",
 };

@@ -296,6 +296,90 @@ test("says so when Pi cannot start, and offers a restart", async () => {
   expect(app.texts()).toContain("Restart Pi");
 });
 
+test("cold boot auto-heals from uninstalled pi onto a ready installed agent without showing a failure screen", async () => {
+  const app = await launch("welcome", {
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.agents": JSON.stringify(["claude", "codex", "hermes"]),
+      "harness.startDelay": "80",
+      "harness.probeDelay": "20",
+      "pipi.prefs.v1": JSON.stringify({ onboardingCompleted: true, defaultAgentId: "pi" }),
+    },
+  });
+  await app.waitFor("text:What are we building?");
+  await app.waitUntil(() => app.texts().includes("Codex · ~"));
+  expect(app.texts()).not.toContain("Pi could not start");
+  expect(app.texts()).not.toContain("Pi CLI isn't installed");
+  const prefs = JSON.parse(app.storage()["pipi.prefs.v1"]);
+  expect(prefs.defaultAgentId).toBe("codex");
+});
+
+test("missing Pi CLI decouples pipi from Pi and never shows a hardcoded Pi-not-running placeholder", async () => {
+  const enApp = await launch("failed", {
+    storage: {
+      "harness.scenario": "failed",
+      "harness.agents": JSON.stringify([]),
+    },
+  });
+  await enApp.waitFor("text:Pi CLI isn't installed");
+  expect(enApp.texts()).toContain("pipi doesn't require Pi — you can run any coding agent installed on this device.");
+  expect(enApp.texts()).toContain("Configure Agents…");
+  expect(enApp.texts()).toContain("Retry Pi");
+  expect(enApp.texts()).not.toContain("Pi is not running");
+  // Both the Failure heading and the Composer placeholder read "Pi CLI isn't installed".
+  expect(enApp.texts().filter((t) => t === "Pi CLI isn't installed").length).toBeGreaterThanOrEqual(2);
+
+  const zhApp = await launch("failed", {
+    locale: "zh-Hans-CN",
+    storage: {
+      "harness.scenario": "failed",
+      "harness.agents": JSON.stringify([]),
+    },
+  });
+  await zhApp.waitFor("text:Pi CLI 未安装");
+  expect(zhApp.texts()).toContain("pipi 不依赖 Pi——你可以直接使用本机已安装的任意编码智能体。");
+  expect(zhApp.texts()).toContain("配置智能体…");
+  expect(zhApp.texts()).toContain("重试 Pi");
+  expect(zhApp.texts()).not.toContain("Pi 未运行");
+});
+
+test("failure card offers one-click switch to installed agents and switches engine when primary CTA is pressed", async () => {
+  // Boot onto Claude Code (start #1 succeeds), then open a saved Pi session in another workspace so Pi fails while uninstalled.
+  const now = Date.now();
+  const app = await launch("welcome", {
+    locale: "zh-Hans-CN",
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.agents": JSON.stringify(["claude", "codex", "hermes"]),
+      "harness.sessions": JSON.stringify([
+        { path: "/sessions/legacy-pi.jsonl", id: "1", firstMessage: "Old Pi session", messageCount: 5, created: now - 60_000, modified: now - 60_000, agentId: "pi" },
+      ]),
+      "harness.starts": "1",
+      "harness.then": "120:/sessions/legacy-pi.jsonl@/Users/pip/code/other",
+      "pipi.prefs.v1": JSON.stringify({ onboardingCompleted: true, defaultAgentId: "claude" }),
+    },
+  });
+  await app.waitFor("text:Pi CLI 未安装");
+  expect(app.texts()).toContain("pipi 不依赖 Pi——你可以直接使用本机已安装的任意编码智能体。");
+  // Codex is signed in (tier 0), so it takes the primary CTA while Claude Code & Hermes appear as quick-switch capsules.
+  expect(app.texts()).toContain("改用 Codex 启动");
+  expect(app.texts()).toContain("或切换到");
+  expect(app.count("id:failure-switch-primary")).toBe(1);
+  expect(app.count("id:failure-switch-claude")).toBe(1);
+  expect(app.count("id:failure-switch-hermes")).toBe(1);
+  expect(app.texts()).toContain("重试 Pi");
+  expect(app.texts()).not.toContain("Pi 未运行");
+
+  // Pressing the primary CTA switches the active engine away from Pi onto Codex and updates defaultAgentId.
+  await app.press("id:failure-switch-primary");
+  await app.waitFor("text:Codex 无法启动");
+  // Composer placeholder reflects the actual active agent (Codex), never hardcoded "Pi 未运行".
+  expect(app.texts()).toContain("Codex 未运行");
+  expect(app.texts()).not.toContain("Pi 未运行");
+  const prefs = JSON.parse(app.storage()["pipi.prefs.v1"]);
+  expect(prefs.defaultAgentId).toBe("codex");
+});
+
 test("follows a Chinese system locale and switches language live in Settings", async () => {
   const zhApp = await launch("welcome", { locale: "zh-Hans-CN" });
   await zhApp.waitFor("text:今天要构建什么？");
