@@ -1,6 +1,6 @@
 import { Animated, cleanup, type CompositeAnimation, createAnimatedValue, effect, type JSX, platform, reduceMotion, signal, untracked, View, type ViewRef } from "nsh";
 import { tr } from "../lib/i18n";
-import { compactLayout, SHEET_INSET, SIDEBAR_RAIL_WIDTH, TITLE_BAR_HEIGHT, titleBarArea, trafficLightsOffset } from "../lib/layout";
+import { compactLayout, SIDEBAR_RAIL_WIDTH, TITLE_BAR_HEIGHT, titleBarArea, trafficLightsOffset } from "../lib/layout";
 import { glassDuringResize } from "../lib/resize";
 import { conversationKey, currentView, isRunning, wallpaper } from "../store/app";
 import {
@@ -123,13 +123,13 @@ export function stepSidebarDrag(
 const IS_MAC = platform.os === "macos";
 
 const sidebarSurface = () => {
-  if (!WALLPAPER_FROST) return wallpaper() ? "border-r border-sidebar-border bg-sidebar" : "bg-sidebar";
+  if (!WALLPAPER_FROST) return "border-r border-sidebar-border bg-sidebar";
   if (IS_MAC) {
     return wallpaper()
       ? "border-r-[0.5px] border-hairline bg-sidebar/44 dark:bg-sidebar/42"
       : "border-r-[0.5px] border-hairline bg-sidebar/62 dark:bg-sidebar/58";
   }
-  return wallpaper() ? "border-r border-sidebar-border bg-sidebar/50" : "bg-sidebar";
+  return wallpaper() ? "border-r border-sidebar-border bg-sidebar/50" : "border-r border-sidebar-border bg-sidebar";
 };
 
 /** The sidebar's glass as last evaluated, exported for headless resize tests. */
@@ -420,7 +420,7 @@ export function SidebarSplit(props: { children: JSX.Element }) {
   };
 
   return (
-    <View class={`relative flex-1 flex-row ${wallpaper() ? "bg-background" : "bg-sidebar"}`}>
+    <View class="relative flex-1 flex-row bg-background">
       <WallpaperUnderlay />
       <If when={!narrow() && sidebarOpen()}>
         <View
@@ -441,8 +441,8 @@ export function SidebarSplit(props: { children: JSX.Element }) {
         </View>
       </If>
 
-      {/* Without a wallpaper the main pane sits as a floating paper sheet inside the
-          sidebar tray; over a wallpaper the surface runs continuously edge-to-edge. */}
+      {/* The main canvas runs full-bleed edge-to-edge in every skin, separated
+          from the sidebar by the sidebar's single crisp hairline divider. */}
       <SwipeDrawer
         enabled={narrow}
         open={sidebarDrawerOpen}
@@ -455,7 +455,7 @@ export function SidebarSplit(props: { children: JSX.Element }) {
           </View>
         }
       >
-        <View testID="sidebar-pane" class={`relative min-w-0 flex-1 ${wallpaper() ? "" : sidebarOpen() && !narrow() ? "py-[7px] pr-[7px]" : narrow() ? "" : "p-[7px]"}`}>
+        <View testID="sidebar-pane" class="relative min-w-0 flex-1">
           <View
             ref={(ref: ViewRef | null) => {
               if (!ref) {
@@ -480,28 +480,12 @@ export function SidebarSplit(props: { children: JSX.Element }) {
             onLayout={() => {
               setTimeout(() => void refreshWorkspaceBounds(), 0);
             }}
-            class={`relative min-w-0 flex-1 flex-row ${
-              wallpaper()
-                ? ""
-                : "overflow-hidden rounded-[14px] corner-squircle border-[0.5px] border-hairline bg-background shadow-sheet dark:shadow-sheet-dark"
-            }`}
+            class={`relative min-w-0 flex-1 flex-row ${wallpaper() ? "" : "bg-background"}`}
           >
             {props.children}
           </View>
         </View>
       </SwipeDrawer>
-
-      {/* Windows has no hidden-title-bar fallback drag: the sheet's top inset is
-          otherwise a dead strip above the tab bar. Keep this above the tray but
-          below the resize sash and the interactive strips that start beneath it. */}
-      <If when={platform.desktop && !wallpaper()}>
-        <View
-          testID="window-drag-top-edge"
-          desktop={{ windowDrag: true }}
-          class="absolute inset-x-0 top-0 z-10"
-          style={{ height: SHEET_INSET }}
-        />
-      </If>
 
       <If when={!narrow() && ((sidebarOpen() && !transitioning()) || dragging())}>
         <View

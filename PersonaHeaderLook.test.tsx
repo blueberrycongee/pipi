@@ -213,12 +213,13 @@ for (const colorScheme of ["light", "dark"] as const) {
     await app.waitFor("text:Hey, I'm Pip.");
     await app.waitFor("id:persona-welcome-avatar");
     expect(app.count("id:persona-header")).toBe(0);
-    expect(app.count("id:persona-starter-capsules")).toBe(1);
+    expect(app.count("id:persona-starter-capsules")).toBe(0);
     expect(app.count("id:persona-welcome-engine")).toBe(1);
     await app.screenshot(`.nsh/shots/persona-welcome-empty-${colorScheme}.png`);
 
     // The first sent message hands identity back to the floating header without a second avatar.
-    await app.press("id:persona-starter-0");
+    await app.type("id:composer-input", "Hello");
+    await app.submit("id:composer-input");
     await app.waitFor("id:persona-header-capsule");
     await app.waitUntil(() => app.count("id:persona-welcome-avatar") === 0);
     expect(app.count("id:persona-welcome-engine")).toBe(0);

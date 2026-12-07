@@ -475,9 +475,8 @@ export function Shell() {
     });
     cleanup(() => clearTimeout(menuInstallTimer));
     // The window controls always ride on the constant `stripLine(SHEET_INSET)`
-    // (Linux's through the bar's height), both in the default floating-sheet
-    // skin and over a full-bleed wallpaper, so switching skins never shifts
-    // them vertically.
+    // (Linux's through the bar's height) across both default and wallpaper
+    // full-bleed canvases, so switching skins never shifts them vertically.
     win.set({
       titleBar: {
         style: "hidden",

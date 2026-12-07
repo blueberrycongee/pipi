@@ -31,9 +31,12 @@ const launch = (storage: Record<string, string> = {}) =>
 
 const weight = (app: any, selector: string) => (app.count(selector) ? app.spanStyle(selector).fontWeight : 0);
 
-/** Empty personas introduce themselves in the centered stage first; one starter sends the message that brings back the floating header. */
+/** Send from the welcome stage only if the persona has no conversation yet. */
 async function openPersonaConversation(app: any) {
-  if (app.count("id:persona-starter-0")) await app.press("id:persona-starter-0");
+  if (app.count("id:persona-welcome-engine")) {
+    await app.type("id:composer-input", "Hello");
+    await app.submit("id:composer-input");
+  }
   await app.waitFor("id:persona-header");
 }
 
@@ -187,7 +190,7 @@ test("creating personal agents keeps each in the top persona area and their work
   await app.waitUntil(() => app.count("id:persona-create-form") === 0);
   await app.waitFor("id:persona-welcome-avatar");
   expect(app.count("id:persona-header")).toBe(0);
-  expect(app.count("id:persona-starter-capsules")).toBe(1);
+  expect(app.count("id:persona-starter-capsules")).toBe(0);
   expect(app.texts()).toContain("Hey, I'm Nova.");
   expect(app.texts()).toContain("A careful researcher");
   await openPersonaConversation(app);

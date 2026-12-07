@@ -2724,15 +2724,6 @@ function About() {
         <Text class={`mt-1.5 text-center ${uiType("base")} text-foreground`}>
           {tr("A native control surface for the coding agents already on your machine.", "为你机器上已有的编码智能体打造的原生桌面控制台。")}
         </Text>
-        <Text class={`mt-3 max-w-100 text-center ${uiType("sm")} leading-relaxed text-muted-foreground`}>
-          {tr(
-            "This is pipi, a little ghost. pipi thinks when the agent thinks, bobs and wags while it works, and jumps when a run ends well.",
-            "这是 pipi，一只小幽灵。智能体思考时它思考，工作时它飘动摇尾，运行圆满结束时它会欢快跃起。",
-          )}
-        </Text>
-        <View class="mt-5">
-          <Button testID="settings-about-coat" label={tr("Change its coat", "给它换毛色")} size="sm" onPress={() => showSettings("general")} />
-        </View>
       </View>
       <SettingGroup>
         <SettingRow title={tr("Updates", "更新")} description={updateStatus()}>
@@ -2750,6 +2741,15 @@ function About() {
         <Rule />
         <SettingRow title={tr("Data directory", "数据目录")}>
           <PathValue path={backend().dataDir()} />
+        </SettingRow>
+        <Rule />
+        <SettingRow title={tr("pipi on GitHub", "GitHub 上的 pipi")}>
+          <Button
+            label={tr("Open Link", "打开链接")}
+            size="sm"
+            variant="ghost"
+            onPress={() => void openUrl("https://github.com/blueberrycongee/pipi")}
+          />
         </SettingRow>
       </SettingGroup>
       <If when={betaPanelOpen()}>

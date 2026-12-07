@@ -66,7 +66,10 @@ async function openPip(app: Launched) {
   await app.waitFor("id:sidebar-pip");
   await app.press("id:sidebar-pip");
   await app.waitFor("id:composer-input");
-  if (app.count("id:persona-starter-0")) await app.press("id:persona-starter-0");
+  if (app.count("id:persona-welcome-engine")) {
+    await app.type("id:composer-input", "Hello");
+    await app.submit("id:composer-input");
+  }
   await app.waitFor("id:persona-header", { timeout: 10_000 });
 }
 
@@ -485,7 +488,9 @@ test("custom photo avatar welcome stage and active PersonaHeader show restrained
   expect(app.count("id:persona-header")).toBe(0);
 
   // 2. Start conversation -> settles idle -> PersonaHeader shows restrained listening cue without shifting width.
-  await app.press("id:persona-starter-0");
+  expect(app.count("id:persona-starter-capsules")).toBe(0);
+  await app.type("id:composer-input", "Hello");
+  await app.submit("id:composer-input");
   await app.waitFor("id:persona-header-capsule", { timeout: 10_000 });
   await app.waitUntil(() => app.count("label:Stop") === 0, { timeout: 15_000 });
   await app.waitFor("id:persona-header-listening-note", { timeout: 5_000 });

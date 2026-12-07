@@ -84,10 +84,14 @@ for (const colorScheme of ["light", "dark"] as const) {
     });
     await app.waitFor("id:sidebar-persona-nova");
     await app.press("id:sidebar-persona-nova");
-    await app.waitFor("id:persona-starter-0");
-    await app.press("id:persona-starter-0");
+    await app.waitFor("id:persona-welcome-engine");
+    expect(app.count("id:persona-starter-capsules")).toBe(0);
+    await app.type("id:composer-input", "Hello");
+    await app.submit("id:composer-input");
     await app.waitFor("id:persona-header-capsule");
-    await app.press("id:persona-avatar-button");
+    await app.press("id:persona-header-capsule");
+    await app.waitFor("id:persona-drawer-settings");
+    await app.press("id:persona-drawer-settings");
     await app.waitFor("id:persona-avatar-picker");
     await app.screenshot(`.nsh/shots/persona-avatar-popover-${colorScheme}.png`);
     expect(app.count("id:persona-coat-shiba")).toBe(1);

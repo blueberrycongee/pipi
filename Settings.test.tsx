@@ -120,6 +120,19 @@ test("Settings switches sections and subpages without remounting or leaking hidd
   await app.waitUntil(() => app.count("id:settings-nav-agents") === 0);
 });
 
+test("About offers the repository link and leaves coat selection to General", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1180, height: 780, platform: "macos", locale: "en-US",
+    storage: { "harness.scenario": "welcome" },
+  });
+  await app.waitFor("text:What are we building?");
+  await app.press("label:Settings");
+  await app.press("id:settings-nav-about");
+  await app.waitFor("text:pipi on GitHub");
+  expect(app.texts()).toContain("Open Link");
+  expect(app.texts()).not.toContain("Change its coat");
+});
+
 test("Agents settings offers no session Switch or Active badge, so a press cannot change the running agent", async () => {
   const app = await open("./Harness.tsx", {
     width: 1180,
@@ -147,9 +160,9 @@ test("font sizes apply independently to chrome, chat, and code, persist, and res
     storage: { "harness.scenario": "history", [key]: JSON.stringify({ fontSizes: { ui: 99, reading: 100, code: -5 } }) },
   });
   await app.waitFor("text:Here is the plan.");
-  // Stored ui=99 clamps to 16pt: sidebar and tab strip scale cleanly together.
+  // Stored ui=99 clamps to 16pt: sidebar and session pill scale cleanly together.
   expect(app.spanStyle("id:sidebar-new-session >> text:New session").fontSize).toBe(16);
-  expect(app.spanStyle("id:tab-0 >> text:Look around and tell me what this project is").fontSize).toBe(15);
+  expect(app.spanStyle("id:session-pill-title >> text:Look around and tell me what this project is").fontSize).toBe(15);
 
   await app.press("label:Settings");
   expect(app.enabled("label:Increase interface size")).toBe(false);
@@ -166,7 +179,7 @@ test("font sizes apply independently to chrome, chat, and code, persist, and res
   await app.keyboard.press("escape");
   await app.waitUntil(() => app.count("id:settings-nav-general") === 0);
   expect(app.spanStyle("id:sidebar-new-session >> text:New session").fontSize).toBe(15);
-  expect(app.spanStyle("id:tab-0 >> text:Look around and tell me what this project is").fontSize).toBe(14);
+  expect(app.spanStyle("id:session-pill-title >> text:Look around and tell me what this project is").fontSize).toBe(14);
   expect(app.spanStyle("label:Conversation >> text:Look around and tell me what this project is").fontSize).toBe(21);
   expect(app.spanStyle("text:Here is the plan.").fontSize).toBe(21);
   expect(app.spanStyle("text:const answer = 42;").fontSize).toBe(12);
@@ -177,7 +190,7 @@ test("font sizes apply independently to chrome, chat, and code, persist, and res
   await app.keyboard.press("escape");
   await app.waitUntil(() => app.count("id:settings-nav-general") === 0);
   expect(app.spanStyle("id:sidebar-new-session >> text:New session").fontSize).toBe(13);
-  expect(app.spanStyle("id:tab-0 >> text:Look around and tell me what this project is").fontSize).toBe(12);
+  expect(app.spanStyle("id:session-pill-title >> text:Look around and tell me what this project is").fontSize).toBe(12);
 });
 
 test("Shortcuts lists the app's keys as platform caps", async () => {
@@ -395,7 +408,9 @@ test("Settings opened over a document never brings the Super Agent drawer up, an
   expect(app.shows("id:persona-info-drawer")).toBe(false);
 
   // Pip's tab brings its drawer back, still open.
-  await app.press("id:tab-0");
+  await app.press("id:doc-pill");
+  await app.waitFor("id:session-pill-open-tabs");
+  await app.press("id:session-pill-tab-0");
   await app.waitUntil(() => app.shows("id:persona-info-drawer"));
 });
 

@@ -133,6 +133,7 @@ export function Kbd(props: { keys?: string; text?: string }) {
 export function Chip(props: {
   label: string;
   icon?: IconName;
+  iconTone?: Tone;
   iconOnly?: boolean;
   tipText?: string;
   tipPlacement?: "top" | "bottom" | "left" | "right";
@@ -163,7 +164,7 @@ export function Chip(props: {
       class={`${touch() ? (props.iconOnly ? "size-9 justify-center rounded-full" : "h-9 rounded-full px-2.5") : `${uiHeight(24)} rounded-md corner-squircle px-1.5`} min-w-0 ${maxWidth()} shrink flex-row items-center gap-1.5 ${uiType("sm")} text-muted-foreground ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:bg-accent hover:text-foreground active:bg-accent aria-expanded:bg-accent disabled:opacity-50 ${props.class ?? ""}`}
     >
       {props.leading}
-      {props.icon ? <Icon name={props.icon} size={touch() ? 16 : uiIconSize(14)} /> : null}
+      {props.icon ? <Icon name={props.icon} size={touch() ? 16 : uiIconSize(14)} tone={props.iconTone} /> : null}
       {props.iconOnly ? null : <Text class="shrink truncate">{props.label}</Text>}
       {props.trailing}
     </BaseButton>

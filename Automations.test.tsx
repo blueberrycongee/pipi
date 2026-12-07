@@ -24,18 +24,15 @@ async function openPipDrawer(app: Launched) {
   await app.waitFor("id:sidebar-pip");
   await app.press("id:sidebar-pip");
   await app.waitFor("id:composer-input");
-  if (app.count("id:persona-starter-0")) await app.press("id:persona-starter-0");
+  if (app.count("id:persona-welcome-engine")) {
+    expect(app.count("id:persona-starter-capsules")).toBe(0);
+    await app.type("id:composer-input", "Hello");
+    await app.submit("id:composer-input");
+  }
   await app.waitFor("id:persona-header-capsule", { timeout: 10_000 });
   await app.press("id:persona-header-capsule");
   await app.waitUntil(() => app.shows("id:persona-info-drawer"));
 }
-
-/** How many tabs the strip holds (`tab-<index>` pills). */
-const tabCount = (app: Launched) => {
-  let n = 0;
-  while (app.count(`id:tab-${n}`) > 0) n++;
-  return n;
-};
 
 const said = (app: Launched, text: string) => app.texts().includes(text);
 /** A drawer row shows these words (its name or its status line). */
@@ -71,25 +68,26 @@ const persona = (personaId: string, title: string, createdAt: number) => ({
 });
 const PIP = () => JSON.stringify([persona("default", "Pip", Date.now() - 90_000)]);
 
-test("Automations has no tab, no sidebar row and no shortcut of its own: nothing mounted at boot, not in Settings, the palette or the + menu, and a saved Automations tab is dropped", async () => {
+test("Automations has no tab, no sidebar row and no shortcut of its own: nothing mounted at boot, not in Settings, the palette or the tab popover, and a saved Automations tab is dropped", async () => {
   const saved = JSON.stringify({ openTabs: [{ kind: "automations", ref: "" }, { kind: "chat", ref: "" }] });
   const app = await launch({ "pipi.prefs.v1": saved });
   await app.waitFor("text:What are we building?");
   // Nothing of the layer or the drawer exists until first asked for.
   expect(app.count("id:automation-modal")).toBe(0);
   expect(app.count("id:persona-info-drawer")).toBe(0);
-  // The sidebar's top is New session alone; its foot is the gear and GitHub.
+  // The sidebar's top is New session alone; its footer only has Settings.
   expect(app.count("id:sidebar-automations")).toBe(0);
   expect(app.count("id:sidebar-new-session")).toBe(1);
   expect(app.count("label:Settings")).toBe(1);
-  expect(app.count("label:pipi on GitHub")).toBe(1);
-  // The strip came back without the retired tab.
-  expect(tabCount(app)).toBe(1);
+  expect(app.count("label:pipi on GitHub")).toBe(0);
+  // A single restored tab has no count badge.
+  expect(app.count("id:session-pill")).toBe(1);
+  expect(app.count("id:session-pill-tab-count")).toBe(0);
   expect(said(app, "Automations")).toBe(false);
 
   await app.keyboard.press("mod+shift+a");
   await app.wait(300);
-  expect(tabCount(app)).toBe(1);
+  expect(app.count("id:session-pill-tab-count")).toBe(0);
   expect(said(app, "Automations")).toBe(false);
 
   await app.press("label:Settings");
@@ -98,9 +96,11 @@ test("Automations has no tab, no sidebar row and no shortcut of its own: nothing
   await app.keyboard.press("escape");
   await app.waitUntil(() => app.count("id:settings-nav-general") === 0);
 
-  await app.rightClick("id:tab-new");
-  await app.waitUntil(() => Boolean(app.menu()));
-  expect((app.menu() ?? []).map((item: { label: string }) => item.label)).not.toContain("Automations");
+  await app.press("id:session-pill");
+  await app.waitFor("id:session-pill-new-tab");
+  expect(app.count("id:session-pill-tab-0")).toBe(1);
+  expect(app.count("id:session-pill-tab-1")).toBe(0);
+  expect(said(app, "Automations")).toBe(false);
   await app.keyboard.press("escape");
 
   await app.keyboard.press("mod+k");

@@ -56,15 +56,15 @@ test("Linux asks for a bar twice the strip's line so its centered controls sit o
   }
 });
 
-test("default strip line, traffic lights, and wallpaper top bar height keep a constant 29pt center", () => {
+test("default strip line, traffic lights, and top bar height keep a constant 29pt center with or without wallpaper", () => {
   expect(stripLine()).toBe(29);
   expect(trafficLightsOffset()).toEqual({ x: 16, y: 22.5 });
   expect(nativeTitleBarHeight("macos")).toBe(TITLE_BAR_HEIGHT);
   expect(nativeTitleBarHeight("linux")).toBe(58);
 
   setWallpaperPref(null);
-  expect(paneTopInset()).toBe(0);
-  expect(topBarHeight()).toBe(platform.desktop ? TITLE_BAR_HEIGHT : MOBILE_TOP_BAR_HEIGHT);
+  expect(paneTopInset()).toBe(SHEET_INSET);
+  expect(topBarHeight()).toBe(platform.desktop ? TITLE_BAR_HEIGHT + SHEET_INSET : MOBILE_TOP_BAR_HEIGHT);
 
   setWallpaperPref({
     path: "/Users/pip/Pictures/wallpaper.png",

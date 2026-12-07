@@ -66,7 +66,7 @@ export const transcriptMaskMetrics = { builds: 0 };
  * - Above (desktop): rows fade smoothly from alpha 0 at the pane top (`0px`) to
  *   alpha 1 at `top` (`topVeilHeight(persona)`: 56pt coding / 84pt Super Agent
  *   plus `paneTopInset()`), so floating Liquid Glass top controls read cleanly
- *   over both the clean sheet and wallpapers.
+ *   over both the default full-bleed canvas and wallpapers.
  * - Below (desktop): rows fade to alpha 1 at `edge + 6`, alpha 0.4 at `edge - 14`
  *   (feeding soft color beneath the floating Liquid Glass composer capsule), and
  *   alpha 0 at 6pt above the pane bottom.

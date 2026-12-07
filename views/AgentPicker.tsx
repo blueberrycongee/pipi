@@ -215,6 +215,7 @@ export function PermissionPicker(props: { onOpen?: () => void; testID?: string; 
             <Chip
               testID={props.testID}
               icon={runtimeModeIcon(mode())}
+              iconTone={open() ? "foreground" : "subtle"}
               iconOnly
               label={triggerLabel()}
               tipText={open() ? undefined : triggerLabel()}
@@ -231,6 +232,7 @@ export function PermissionPicker(props: { onOpen?: () => void; testID?: string; 
     >
       <Chip
         icon={runtimeModeIcon(mode())}
+        iconTone={open() ? "foreground" : "subtle"}
         iconOnly
         label={triggerLabel()}
         onPress={() => {

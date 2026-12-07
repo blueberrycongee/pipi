@@ -1,7 +1,6 @@
 import { fontScale, keyboardFrame, platform, safeArea, signal, windowSize } from "nsh";
 import { focusedWindow, isAvailable, Window, windows, type TitleBarArea, type WindowRef } from "nsh/desktop";
 import { Haptics } from "nsh/mobile";
-import { wallpaper } from "../store/prefs";
 
 const ZERO_TITLE_BAR: TitleBarArea = { height: 0, left: 0, right: 0 };
 const boundWindow = signal<WindowRef | null>(null);
@@ -85,12 +84,11 @@ export const isAccessibilityTextSize = () => fontScale() >= 1.5;
 export const cappedFontScale = (max: number) => Math.min(Math.max(fontScale(), 1), max);
 
 /**
- * Without a wallpaper the main pane floats as a paper sheet inside the window
- * tray, this many points in from the window's edges (the `py-[7px]`/`p-[7px]`
- * in `SidebarSplit`). Over a wallpaper the surface runs full-bleed edge-to-edge,
- * while the title strip, onboarding header, sidebar header, and window controls
- * keep this exact same vertical inset so switching skins never shifts any top
- * control.
+ * Uniform top vertical baseline inset in points shared by the full-bleed main
+ * canvas, title strip, onboarding header, sidebar header, and native window
+ * controls. Keeping this constant 7pt baseline across both default and
+ * wallpaper surfaces pins every top control to the same `stripLine` (`29pt`
+ * from the window top) so switching skins never shifts any top chrome.
  */
 export const SHEET_INSET = 7;
 
@@ -113,7 +111,7 @@ const TRAFFIC_LIGHT_RADIUS = 6.5;
 
 /**
  * The horizontal line the title strip's contents sit on, measured from the
- * window's top edge: the sheet's margin plus half the strip (`29pt`).
+ * window's top edge: `SHEET_INSET` plus half the strip (`29pt`).
  * Everything at the window's top — tab pills, the sidebar's hide button, the
  * onboarding header, the traffic lights — centers on this one constant line
  * regardless of wallpaper. Pure on purpose: the strip's height is the app's
@@ -142,19 +140,18 @@ export const nativeTitleBarHeight = (os: string, sheetInset = SHEET_INSET) =>
   os === "linux" ? 2 * stripLine(sheetInset) : TITLE_BAR_HEIGHT;
 
 /**
- * Top offset of the title strip inside the main pane container. Without a
- * wallpaper the main pane container already sits `SHEET_INSET` below the
- * window's top edge (`py-[7px]` / `p-[7px]`), so the strip starts at `0`; over
- * a wallpaper the main pane runs full-bleed from `y = 0`, so the strip carries
- * `SHEET_INSET` to keep its controls on the exact same `stripLine`.
+ * Top offset of the title strip inside the main pane container. Because the
+ * main pane always runs full-bleed from `y = 0` regardless of wallpaper, the
+ * strip always carries `SHEET_INSET` (`7pt`) so its controls stay on the exact
+ * same `stripLine` (`29pt`).
  */
-export const paneTopInset = () => (wallpaper() ? SHEET_INSET : 0);
+export const paneTopInset = () => SHEET_INSET;
 
 /**
  * The pane's top bar height measured from the top of the main pane container:
- * `TITLE_BAR_HEIGHT` plus `paneTopInset()` on desktop (so content clears the
- * constant `stripLine` over full-bleed wallpapers too), or the system safe-area
- * top inset plus thumb-sized floating chrome clearance on mobile.
+ * `TITLE_BAR_HEIGHT` plus `paneTopInset()` (`51pt`) on desktop so content
+ * clears the constant `stripLine` (`29pt`), or the system safe-area top inset
+ * plus thumb-sized floating chrome clearance on mobile.
  */
 export const topBarHeight = () => {
   if (!platform.desktop) return safeArea().top + MOBILE_TOP_BAR_HEIGHT;

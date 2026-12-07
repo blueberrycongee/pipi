@@ -715,7 +715,7 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
         <View class="h-full w-full overflow-hidden">
           <View
             testID="persona-info-drawer"
-            class={`h-full flex-col border-l border-border bg-background ${personaDrawerVisible() ? "" : "pointer-events-none"}`}
+            class={`relative h-full flex-col border-l border-border bg-background ${personaDrawerVisible() ? "" : "pointer-events-none"}`}
             style={{
               ...(laid() ? {} : { display: "none" }),
               width: drawerWidth(),
@@ -724,6 +724,9 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
               transform: [{ translateX: slide }],
             }}
           >
+            <If when={platform.desktop}>
+              <View desktop={{ windowDrag: true }} class="absolute inset-x-0 top-0" style={{ height: topBarHeight() }} />
+            </If>
             <If when={laid()}>{content()}</If>
           </View>
         </View>

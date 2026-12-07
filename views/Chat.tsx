@@ -63,12 +63,10 @@ import {
   rankAvailableAgents,
   restartPi,
   scrollToEndTick,
-  send,
   sendAnchorTick,
   sessionArrivedTick,
   sessionLandedTick,
   sessionState,
-  setDraft,
   showAgentSettings,
   showSettings,
   sidecarPhase,
@@ -626,45 +624,6 @@ function WorkspaceMobileSheet() {
   );
 }
 
-/** Two or three quiet first-message capsules under an empty persona conversation's composer. */
-function PersonaStarters() {
-  const prompts = () => {
-    const custom = (activePersonaSession()?.personaId ?? "default") !== "default";
-    return custom
-      ? [
-          tr("What can you help me with?", "介绍下你能帮我做什么"),
-          tr("Let's get to know each other", "聊聊我们如何相处"),
-          tr("What should we start with?", "我们先从什么开始"),
-        ]
-      : [
-          tr("Talk through how I work", "聊聊我的工作习惯"),
-          tr("What can you help me with?", "介绍下你能帮我做什么"),
-          tr("Help me personalize you", "更换名字与头像"),
-        ];
-  };
-  return (
-    <View testID="persona-starter-capsules" class="max-w-120 flex-row flex-wrap justify-center gap-1.5">
-      {prompts().map((prompt, index) => (
-        <BaseButton
-          testID={`persona-starter-${index}`}
-          onPress={() => {
-            setDraft(prompt);
-            void send();
-          }}
-          class={`${uiHeight(26)} flex-row items-center justify-center px-3 ${PRESS} ${FOCUS_RING} ${
-            wallpaper() && platform.os === "macos"
-              ? FLOATING_CAPSULE_SURFACE
-              : "rounded-full border-[0.5px] border-hairline bg-card/72 hover:bg-card active:bg-card"
-          }`}
-          style={wallpaper() && platform.os === "macos" ? floatingGlass() : undefined}
-        >
-          <Text class={`${uiType("xs")} text-muted-foreground`}>{prompt}</Text>
-        </BaseButton>
-      ))}
-    </View>
-  );
-}
-
 /** Quiet engine / model / thinking selector on an empty persona's welcome stage, matching `WelcomeProject`'s visual grammar. */
 function PersonaWelcomeEngine() {
   const open = signal(false);
@@ -752,10 +711,7 @@ function HeroStage(props: { mode: () => "welcome" | "starting"; fading?: () => b
         </View>
       </If>
       <If when={props.mode() === "welcome" && isPersonaSession()}>
-        <View class="items-center gap-3">
-          <PersonaStarters />
-          <PersonaWelcomeEngine />
-        </View>
+        <PersonaWelcomeEngine />
         <If when={pipLiveStatus().active}>
           <Text class={`text-center ${uiType("xs")} text-muted-foreground`}>{pipLiveStatus().headline}</Text>
         </If>

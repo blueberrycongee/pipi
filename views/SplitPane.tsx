@@ -931,7 +931,7 @@ function SplitPermissionPicker(props: { chat: SplitChatController; onOpen?: () =
         <IconButton
           icon={runtimeModeIcon(current())}
           size="sm"
-          tone="subtle"
+          tone={open() ? "foreground" : "subtle"}
           label={runtimeModeText(current()).label}
           tipPlacement="top"
           tooltip={open() ? false : `${runtimeModeText(current()).label} — ${runtimeModeText(current()).hint}`}
