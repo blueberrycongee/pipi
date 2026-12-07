@@ -35,6 +35,7 @@ import {
   toggleArchiveCurrentSession,
 } from "../store/app";
 import { isOnboardingOpen } from "../store/onboarding";
+import { appUpdateVisible } from "../store/update";
 import { isAutomationModalOpen, setPersonaDrawerOpen } from "../store/triggers";
 import { pipMessageMenu, pipReplyTarget } from "../store/pip-interactions";
 import {
@@ -102,12 +103,12 @@ export { sidebarGlassProbe };
 const toggleSettings = () => (currentView().name === "settings" ? leaveSettings() : showSettings());
 
 setEditHistoryEscapeBlocker(() => Boolean(
-  splitDrag() || isOnboardingOpen() || isPaletteOpen() || isCompareOpen() || isZoomOpen() || isWallpaperAdjustOpen() || isAutomationModalOpen() || isPersonaPanelOpen() || pendingDialog() || isRenaming() || currentView().name === "settings" || pipMessageMenu() || pipReplyTarget(),
+  splitDrag() || appUpdateVisible() || isOnboardingOpen() || isPaletteOpen() || isCompareOpen() || isZoomOpen() || isWallpaperAdjustOpen() || isAutomationModalOpen() || isPersonaPanelOpen() || pendingDialog() || isRenaming() || currentView().name === "settings" || pipMessageMenu() || pipReplyTarget(),
 ));
 
 /** Escape leaves what is on top: a dialog or inline prompt closes itself; then settings or sub-agent inspection; then the run stops. */
 function escape() {
-  if (isOnboardingOpen()) return;
+  if (appUpdateVisible() || isOnboardingOpen()) return;
   if (splitDrag()) return cancelSplitDrag();
   if (isPaletteOpen() || isCompareOpen() || isZoomOpen() || isWallpaperAdjustOpen() || isAutomationModalOpen() || isPersonaPanelOpen()) return;
   if (pendingDialog()) {

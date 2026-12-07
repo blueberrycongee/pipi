@@ -1,19 +1,17 @@
-import { cleanup, computed, createAnimatedValue, createMotion, effect, lifecycle, openUrl, reduceMotion, signal, Text, untracked, View } from "nsh";
+import { cleanup, computed, createAnimatedValue, createMotion, effect, lifecycle, openUrl, reduceMotion, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
 import { TextView } from "nsh/base";
 import { activeLanguage, tr, tf } from "../lib/i18n";
-import { mendStreamingMarkdown } from "../lib/mend";
 import { Pip } from "../mascot/Pip";
 import { appUpdate, appUpdateVisible, beginAppUpdate, dismissAppUpdate, installAppUpdate } from "../store/update";
 import { Button, IconButton } from "../ui/Button";
 import { Icon, type IconName } from "../ui/Icon";
-import { BREATH_MS, EASING, Presence, SPRING } from "../ui/motion";
+import { BREATH_MS, EASING, FloatingLayer, SPRING } from "../ui/motion";
 import { traceMotion } from "../ui/motion-trace";
-import { POPUP } from "../ui/styles";
 import { uiRowHeight, uiType } from "../ui/typography";
 import { proseClasses } from "./Prose";
 
 /**
- * The update card, floating bottom-right: an update the checker found lands
+ * The update modal: an update the checker found lands
  * here — its version and notes, and the whole width of the card's foot is the
  * download's track. Pip rides the fill's leading edge toward the right end,
  * where the card's one action sits as a block parked just over a standing
@@ -23,16 +21,15 @@ import { proseClasses } from "./Prose";
  * Errors never show here — they go to a toast, like every app error.
  */
 
-const TRACK_W = 320; // the card is w-80 and the track is its whole foot
+const modalWidth = computed(() => Math.min(480, Math.max(320, windowSize().width - 48)));
 const TRACK_H = 6;
 const PIP_W = 22;
 const PIP_H = (PIP_W * 50) / 64;
-const BLOB_W = TRACK_W * 0.3;
 /** The block's seat: this far in from the track's right end, hovering a hair
     over Pip's head, so a happy jump's peak — ~310ms in — is the frame they meet. */
-const SEAT_INSET = 8;
-/** The lead-in at the track's start, so a resting Pip is not kissing the corner. */
-const LEAD_INSET = 6;
+const SEAT_INSET = 20;
+/** Align resting Pip with the release-notes card's mx-5 inset. */
+const LEAD_INSET = 20;
 const BLOCK_BOTTOM = TRACK_H + PIP_H + 2;
 const sceneHeight = () => BLOCK_BOTTOM + uiRowHeight(24) + 9;
 /** The beat of the jump at which Pip's head tops out and strikes the block. */
@@ -40,11 +37,6 @@ const BONK_MS = 310;
 
 const fmtBytes = (n: number) =>
   n >= 1e9 ? `${(n / 1e9).toFixed(2)} GB` : n >= 1e6 ? `${(n / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1e3))} KB`;
-
-/** The notes' height in the card: ~180 chars of their Markdown, cut mid-source
-    and mended (`**` half-open, a code span, a link's URL) so what shows never
-    reads as raw syntax. */
-const NOTES_LIMIT = 180;
 
 const HR_LINE_RE = /^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*$/;
 const PLATFORM_SECTION_HEADING_RE =
@@ -150,10 +142,11 @@ function selectLanguageSection(src: string, lang: string): string {
       continue;
     }
     if (inFence) continue;
-    const match = trimmed.match(/^(#{1,4})\s+(.+?)\s*$/);
-    if (!match) continue;
-    const bucket = classifyLangHeading(match[2]);
-    if (bucket) headings.push({ index: i, level: match[1].length, bucket });
+    const heading = trimmed.match(/^(#{1,4})\s+(.+)$/);
+    const bold = trimmed.match(/^\*\*(.+?)\*\*\s*[:：]?$/);
+    if (!heading && !bold) continue;
+    const bucket = classifyLangHeading((heading?.[2] ?? bold![1]).replace(/[:：]$/, ""));
+    if (bucket) headings.push({ index: i, level: heading?.[1].length ?? 0, bucket });
   }
 
   if (headings.length === 0) return src;
@@ -161,9 +154,9 @@ function selectLanguageSection(src: string, lang: string): string {
   const sections = new Map<LangBucket, string>();
   for (let h = 0; h < headings.length; h++) {
     const cur = headings[h];
-    let bodyEnd = lines.length;
+    let bodyEnd = headings[h + 1]?.index ?? lines.length;
     let fence = false;
-    for (let i = cur.index + 1; i < lines.length; i++) {
+    for (let i = cur.index + 1; i < bodyEnd; i++) {
       const trimmed = lines[i].trim();
       if (/^(?:`{3,}|~{3,})/.test(trimmed)) {
         fence = !fence;
@@ -200,10 +193,8 @@ function selectLanguageSection(src: string, lang: string): string {
 }
 
 /**
- * Cleans release notes for the compact update card: strips legacy platform
- * signing boilerplate and redundant version titles, selects the section
- * matching `lang` when bilingual headings are present, and truncates cleanly
- * with Markdown mending.
+ * Strips legacy installer copy and duplicate titles, preserving the complete
+ * Markdown of the best matching language section.
  */
 export function formatUpdateNotes(notes: string | null | undefined, lang = "en"): string {
   if (!notes) return "";
@@ -216,35 +207,24 @@ export function formatUpdateNotes(notes: string | null | undefined, lang = "en")
   const withoutTopHeading = stripRedundantHeadings(withoutBoilerplate);
   if (!withoutTopHeading) return "";
 
-  const localized = stripRedundantHeadings(selectLanguageSection(withoutTopHeading, lang));
-  if (!localized) return "";
-
-  const chars = [...localized];
-  if (chars.length <= NOTES_LIMIT) return localized;
-
-  let head = chars.slice(0, NOTES_LIMIT).join("").trimEnd();
-  head = head.replace(/\n[ \t]*(?:[-*+]|#{1,6}|>)[ \t]*$/, "").trimEnd();
-  return mendStreamingMarkdown(`${head}…`).source;
+  return stripRedundantHeadings(selectLanguageSection(withoutTopHeading, lang));
 }
 
-export function shortNotes(notes: string | null | undefined, lang = "en"): string {
-  return formatUpdateNotes(notes, lang);
-}
+export const shortNotes = formatUpdateNotes;
 
-/** The notes' typography: the card's scale — small, muted, headings only set off by weight. */
 const notesClasses = computed(() => {
-  const xs = uiType("xs");
+  const sm = uiType("sm");
   return {
     ...proseClasses(),
-    root: `gap-1.5 ${xs} text-muted-foreground`,
-    heading1: xs,
-    heading2: xs,
-    heading3: xs,
-    heading4: xs,
-    heading5: xs,
-    heading6: xs,
+    root: `gap-2 ${sm} leading-relaxed text-foreground`,
+    heading1: sm,
+    heading2: sm,
+    heading3: sm,
+    heading4: sm,
+    heading5: sm,
+    heading6: sm,
     code: "rounded-sm corner-squircle bg-muted px-1 text-foreground",
-    tableCell: `px-3 py-1.5 ${xs}`,
+    tableCell: `px-3 py-1.5 ${sm}`,
   };
 });
 
@@ -275,7 +255,7 @@ export function UpdateCard() {
   const pipPos = createAnimatedValue(LEAD_INSET);
   /** The indeterminate drift, 0..1 ping-ponging while a download's size is unknown. */
   const blob = createAnimatedValue(0);
-  let blobRunning = false;
+  let driftingWidth = 0;
   /** The block's jolt when Pip's head strikes it at the jump's peak: it kicks
       up with a squash, and that frame flips it from its dim seat to "Restart". */
   const bump = createMotion();
@@ -284,12 +264,9 @@ export function UpdateCard() {
   const woke = signal(false);
   let bumpTimer: ReturnType<typeof setTimeout> | undefined;
 
-  /** Where the track's right end puts Pip: tucked under the block's seat. */
-  const END_X = TRACK_W - PIP_W - SEAT_INSET;
-  /** Pip's ride on the drifting blob: the blob's trailing end, either way it drifts. */
-  const TAIL_LO = BLOB_W - PIP_W;
-  const TAIL_HI = TRACK_W - PIP_W;
-  const blobFillX = blob.mul(TRACK_W - BLOB_W);
+  const trackW = modalWidth;
+  const blobWidth = () => trackW() * 0.3;
+  const blobFillX = computed(() => blob.mul(trackW() - blobWidth()));
   const motionActive = () => appUpdateVisible() && lifecycle() === "active";
   effect(() => {
     if (!appUpdateVisible()) return;
@@ -297,8 +274,8 @@ export function UpdateCard() {
   });
 
   const stopBlob = () => {
-    if (!blobRunning) return;
-    blobRunning = false;
+    if (!driftingWidth) return;
+    driftingWidth = 0;
     void blob.stop();
     void pipPos.stop();
   };
@@ -317,12 +294,19 @@ export function UpdateCard() {
 
   effect(() => {
     const s = appUpdate();
-    const reduced = reduceMotion();
     const active = motionActive();
+    const visible = appUpdateVisible();
+    // A background window still reflects download progress and offers Restart;
+    // neither should wait for an animation frame while motion is suspended.
+    const reduced = !active || reduceMotion();
+    const width = trackW();
+    const endX = width - SEAT_INSET - 56 - PIP_W / 2;
+    const tailLo = blobWidth() - PIP_W;
+    const tailHi = width - PIP_W;
     untracked(() => {
       if (!active) {
         stopTrackMotion();
-        return;
+        if (!visible) return;
       }
       if (s.phase !== "downloading") {
         stopBlob();
@@ -336,10 +320,10 @@ export function UpdateCard() {
         if (s.phase === "ready" || s.phase === "installing") {
           if (reduced) {
             fill.set(1);
-            pipPos.set(END_X);
+            pipPos.set(endX);
           } else {
             void fill.spring(1, SPRING.snappy);
-            void pipPos.spring(END_X, SPRING.snappy);
+            void pipPos.spring(endX, SPRING.snappy);
           }
         }
         // The block wakes on the frame Pip's head reaches it (~310ms into the
@@ -372,7 +356,7 @@ export function UpdateCard() {
       if (s.total && s.total > 0) {
         stopBlob();
         const frac = Math.min(1, s.received / s.total);
-        const x = LEAD_INSET + frac * (END_X - LEAD_INSET);
+        const x = LEAD_INSET + frac * (endX - LEAD_INSET);
         if (reduced) {
           fill.set(frac);
           pipPos.set(x);
@@ -383,12 +367,13 @@ export function UpdateCard() {
       } else if (reduced) {
         stopBlob();
         blob.set(0.5);
-        pipPos.set((TAIL_LO + TAIL_HI) / 2);
-      } else if (!blobRunning) {
-        blobRunning = true;
+        pipPos.set((tailLo + tailHi) / 2);
+      } else if (driftingWidth !== width) {
+        stopBlob();
+        driftingWidth = width;
         // Two breaths a drift: the wait here keeps the working labels' tempo.
         void blob.keyframes([0, 1, 0], { duration: BREATH_MS * 2, easing: "easeInOut", iterations: "infinite", frameRate: 20 });
-        void pipPos.keyframes([TAIL_LO, TAIL_HI, TAIL_LO], { duration: BREATH_MS * 2, easing: "easeInOut", iterations: "infinite", frameRate: 20 });
+        void pipPos.keyframes([tailLo, tailHi, tailLo], { duration: BREATH_MS * 2, easing: "easeInOut", iterations: "infinite", frameRate: 20 });
       }
     });
   });
@@ -435,7 +420,8 @@ export function UpdateCard() {
     return size ? `${tr("A new version is out", "新版本可用")} · ${fmtBytes(size)}` : tr("A new version is out", "新版本可用");
   };
 
-  const notes = () => shortNotes(update()?.notes, activeLanguage());
+  const rawNotes = computed(() => update()?.notes);
+  const notes = computed(() => formatUpdateNotes(rawNotes(), activeLanguage()));
 
   const mood = () => {
     switch (phase()) {
@@ -479,81 +465,91 @@ export function UpdateCard() {
   };
 
   return (
-    <View class="pointer-events-none absolute bottom-6 right-8">
-      <Presence show={appUpdateVisible()} duration={220} scaleFrom={0.96}>
-        <View
-          testID="update-card"
-          class={`pointer-events-auto w-80 gap-2.5 p-4 pb-0 ${POPUP} overflow-hidden`}
-          role="alert"
-        >
-          {/* Head: the version line, and the way to put the card off while it may wait. */}
-          <View class="flex-row items-start justify-between gap-2">
-            <View class="min-w-0 flex-1 gap-0.5">
-              <Text class={`shrink ${uiType("sm")} font-medium text-foreground`}>{title()}</Text>
-              <Text class={`${uiType("xs")} text-muted-foreground`}>{subtitle()}</Text>
-            </View>
-            <If when={dismissable()}>
-              <IconButton icon="x" size="sm" label={tr("Dismiss", "关闭")} tooltip={false} onPress={dismissAppUpdate} />
-            </If>
+    <FloatingLayer
+      open={appUpdateVisible()}
+      onClose={() => { if (dismissable()) dismissAppUpdate(); }}
+      closeLabel={tr("Dismiss", "关闭")}
+      panelClass="overflow-hidden rounded-[22px]"
+      testID="update-card-layer"
+    >
+      <View
+        testID="update-card"
+        class="flex-col overflow-hidden"
+        style={{ width: modalWidth(), maxHeight: Math.round(windowSize().height * 0.78) }}
+        role="alert"
+      >
+        {/* Head: the version line, and the way to put the card off while it may wait. */}
+        <View class="shrink-0 flex-row items-center gap-3 px-5 pt-5 pb-3.5">
+          <View class="size-10 shrink-0 items-center justify-center rounded-[12px] corner-squircle border-[0.5px] border-hairline bg-muted/60">
+            <Pip size={30} still />
           </View>
+          <View class="min-w-0 flex-1 gap-0.5">
+            <Text class={`shrink ${uiType("base")} font-semibold text-foreground`}>{title()}</Text>
+            <Text class={`${uiType("xs")} text-muted-foreground`}>{subtitle()}</Text>
+          </View>
+          <If when={dismissable()}>
+            <IconButton icon="x" size="sm" label={tr("Dismiss", "关闭")} tooltip={false} onPress={dismissAppUpdate} />
+          </If>
+        </View>
 
-          <If when={notes()}>
-            <TextView
-              markdown={notes()}
-              selectable
-              links="open"
-              codeBlockScrollbar={false}
-              tableScrollbar={false}
-              classes={notesClasses()}
+        <If when={notes()}>
+          <View class="mx-5 min-h-0 shrink overflow-hidden rounded-xl corner-squircle border-[0.5px] border-hairline bg-sunken/70">
+            <Scroll testID="update-card-notes-scroll" class="min-h-0 shrink" contentClass="px-4 py-3.5">
+              <TextView markdown={notes()} selectable links="open" codeBlockScrollbar={false} tableScrollbar={false} classes={notesClasses()} />
+            </Scroll>
+          </View>
+        </If>
+
+        {/* The stage: the track is the card's whole foot, flush with its bottom
+            edge; the block sits over the track's right end and Pip walks it. */}
+        <View class="relative shrink-0" style={{ height: sceneHeight() }}>
+          <View class="absolute inset-x-0 bottom-0 h-1.5 bg-input" />
+          <If when={indeterminate()}>
+            <View
+              class="absolute bottom-0 left-0 h-1.5 rounded-full bg-primary"
+              style={{ width: blobWidth(), transform: [{ translateX: blobFillX() }] }}
             />
           </If>
-
-          {/* The stage: the track is the card's whole foot, flush with its bottom
-              edge; the block sits over the track's right end and Pip walks it. */}
-          <View class="relative -mx-4" style={{ height: sceneHeight() }}>
-            <View class="absolute inset-x-0 bottom-0 h-1.5 bg-input" />
-            <If when={indeterminate()}>
-              <View
-                class="absolute bottom-0 left-0 h-1.5 rounded-full bg-primary"
-                style={{ width: BLOB_W, transform: [{ translateX: blobFillX }] }}
-              />
-            </If>
-            <If when={!indeterminate()}>
-              <View
-                class="absolute bottom-0 left-0 h-1.5 bg-primary"
-                style={{ width: TRACK_W, transformOrigin: "left center", transform: [{ scaleX: fill }] }}
-              />
-            </If>
+          <If when={!indeterminate()}>
             <View
-              class="pointer-events-none absolute"
-              style={{ bottom: TRACK_H - 1, transform: [{ translateX: pipPos }] }}
-            >
-              <Pip size={PIP_W} mood={mood()} still={!motionActive()} />
-            </View>
-            <View class="absolute" style={{ right: SEAT_INSET, bottom: BLOCK_BOTTOM }}>
-              <View style={[{ transformOrigin: "center bottom" }, bump.style]}>
-                <If when={action()}>
-                  <Button
-                    testID="update-card-action"
-                    label={action()!.label}
-                    icon={action()!.icon}
-                    disabled={action()!.disabled}
-                    variant="primary"
-                    size="sm"
-                    class="w-28"
-                    onPress={() => action()?.run?.()}
-                  />
-                </If>
-              </View>
-            </View>
-            <If when={woke()}>
-              <Spark x={TRACK_W - 26} y={30} delay={0} size={10} />
-              <Spark x={TRACK_W - 50} y={0} delay={90} />
-              <Spark x={TRACK_W - 86} y={8} delay={180} size={10} />
-            </If>
+              class="absolute bottom-0 left-0 h-1.5 bg-primary"
+              style={{ width: trackW(), transformOrigin: "left center", transform: [{ scaleX: fill }] }}
+            />
+          </If>
+          <View
+            class="pointer-events-none absolute"
+            style={{ bottom: TRACK_H - 1, transform: [{ translateX: pipPos }] }}
+          >
+            <Pip size={PIP_W} mood={mood()} still={!motionActive()} />
           </View>
+          <View class="absolute flex-row items-center gap-2" style={{ right: SEAT_INSET, bottom: BLOCK_BOTTOM }}>
+            <If when={dismissable()}>
+              <Button label={tr("Later", "稍后")} variant="ghost" size="sm" onPress={dismissAppUpdate} />
+            </If>
+            <View style={[{ transformOrigin: "center bottom" }, bump.style]}>
+              <If when={action()?.disabled}>
+                <Button testID="update-card-action" label={action()!.label} variant="primary" size="sm" class="w-28" disabled onPress={() => {}} />
+              </If>
+              <If when={action()?.run}>
+                <Button
+                  testID="update-card-action"
+                  label={action()!.label}
+                  icon={action()!.icon}
+                  variant="primary"
+                  size="sm"
+                  class="w-28"
+                  onPress={() => action()?.run?.()}
+                />
+              </If>
+            </View>
+          </View>
+          <If when={woke() && motionActive() && !reduceMotion()}>
+            <Spark x={trackW() - 24} y={30} delay={0} size={10} />
+            <Spark x={trackW() - 76} y={0} delay={90} />
+            <Spark x={trackW() - 124} y={8} delay={180} size={10} />
+          </If>
         </View>
-      </Presence>
-    </View>
+      </View>
+    </FloatingLayer>
   );
 }

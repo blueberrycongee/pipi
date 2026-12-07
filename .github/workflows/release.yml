@@ -213,6 +213,9 @@ jobs:
             const v = require("./dist/verification.json");
             if ("v" + v.version !== process.env.RELEASE_TAG) throw Error("Artifact version does not match tag");
           '
+          # actions/checkout@v4 rewrites refs/tags/<tag> to point directly to the target commit,
+          # dropping the annotated tag object; restore the real tag ref so release-notes.mjs reads its body.
+          git fetch --force origin "+refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
           node scripts/release-notes.mjs \
             --tag "$RELEASE_TAG" \
             --update-out update-notes.md \

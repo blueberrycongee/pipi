@@ -87,83 +87,82 @@ test("formatUpdateNotes filters legacy platform signing boilerplate cleanly", ()
   expect(formatUpdateNotes(realMacHighlight, "en")).toBe(realMacHighlight);
 });
 
-test("formatUpdateNotes truncates around 180 chars and mends unclosed Markdown", () => {
-  const longNotes =
-    "- Added **instant bilingual release highlights** for the compact update card so every user immediately reads what actually changed in this release, plus `auto-language-detection` and smoother markdown wrapping across lines.";
-  const formatted = formatUpdateNotes(longNotes, "en");
-  expect(formatted.endsWith("…") || formatted.endsWith("…`")).toBe(true);
-  expect(formatted.length).toBeGreaterThan(150);
-  expect(formatted.length).toBeLessThanOrEqual(200);
+const longNotes = Array.from({ length: 24 }, (_, i) => `- Improvement ${i + 1}: **release highlights** and \`inline code\`.`).join("\n");
+const boldNotes = `**中文**\n- 更新卡片现在展示本版本真实亮点\n\n**English**:\n${longNotes}`;
 
-  // Cutting inside an open bold span is mended so raw `**` never leaks.
-  const openBold = `- ${"a".repeat(165)} **unclosed bold phrase that runs past the limit**`;
-  const mended = formatUpdateNotes(openBold, "en");
-  expect(mended).toContain("**unclosed");
-  expect(mended.endsWith("…**")).toBe(true);
-
+test("bold language labels bound complete Markdown sections at any heading depth", () => {
+  expect(formatUpdateNotes(boldNotes, "en")).toBe(longNotes);
+  expect(shortNotes(boldNotes, "zh")).toBe("- 更新卡片现在展示本版本真实亮点");
+  const mixed = "**简体中文**：\n- 简体\n#### English\n- English\n**繁體中文**\n- 繁體";
+  expect(formatUpdateNotes(mixed, "zh")).toBe("- 简体");
+  expect(formatUpdateNotes(mixed, "zh-HK")).toBe("- 繁體");
+  expect(formatUpdateNotes(mixed, "de")).toBe("- English");
   expect(formatUpdateNotes(null, "en")).toBe("");
   expect(formatUpdateNotes(undefined, "zh")).toBe("");
   expect(formatUpdateNotes("   \n  ", "en")).toBe("");
 });
 
-test("UpdateCard renders localized highlights in zh-CN and en-US and hides legacy boilerplate", async () => {
-  const zhApp = await open("./Harness.tsx", {
+function openUpdate(locale: string, notes: string) {
+  return open("./Harness.tsx", {
     width: 1180,
     height: 780,
     platform: "macos",
-    locale: "zh-CN",
+    locale,
     storage: {
       "harness.update": JSON.stringify({
         version: "0.2.90",
-        notes: BILINGUAL_NOTES,
+        notes,
         bytes: 480_000,
         rate: 200,
         package: true,
       }),
     },
   });
+}
+
+test("short Chinese notes have no language label and Escape dismisses the available update", async () => {
+  const zhApp = await openUpdate("zh-CN", boldNotes);
   await zhApp.waitFor("text:pipi 0.2.90 已发布", { timeout: 8000 });
+  expect(zhApp.layout("id:update-card-notes-scroll")!.height).toBeGreaterThan(20);
   const zhTexts = zhApp.texts().join("\n");
   expect(zhTexts).toContain("更新卡片现在展示本版本真实亮点");
-  expect(zhTexts).not.toContain("In-app update card now shows");
+  expect(zhTexts).not.toContain("Improvement 1:");
+  expect(zhApp.texts()).not.toContain("中文");
+  await zhApp.keyboard.press("escape");
+  await zhApp.waitUntil(() => zhApp.count("id:update-card") === 0);
+});
 
-  const enApp = await open("./Harness.tsx", {
-    width: 1180,
-    height: 780,
-    platform: "macos",
-    locale: "en-US",
-    storage: {
-      "harness.update": JSON.stringify({
-        version: "0.2.90",
-        notes: BILINGUAL_NOTES,
-        bytes: 480_000,
-        rate: 200,
-        package: true,
-      }),
-    },
-  });
+test("the centered modal contains the complete English changelog and Later dismisses it", async () => {
+  const enApp = await openUpdate("en-US", boldNotes);
   await enApp.waitFor("text:pipi 0.2.90 is available", { timeout: 8000 });
   const enTexts = enApp.texts().join("\n");
-  expect(enTexts).toContain("In-app update card now shows real release highlights");
+  expect(enTexts).toContain("Improvement 24:");
+  expect(enApp.texts()).not.toContain("English");
   expect(enTexts).not.toContain("更新卡片现在展示本版本真实亮点");
+  const layer = enApp.layout("id:update-card-layer")!;
+  const card = enApp.layout("id:update-card")!;
+  expect(Math.abs(card.x + card.width / 2 - layer.x - layer.width / 2)).toBeLessThan(2);
+  expect(Math.abs(card.y + card.height / 2 - layer.y - layer.height / 2)).toBeLessThan(2);
+  expect(card.width).toBe(480);
+  expect(card.height).toBeLessThanOrEqual(Math.round(780 * 0.78));
+  expect(enApp.layout("id:update-card-notes-scroll")!.height).toBeGreaterThan(100);
+  const actionY = enApp.layout("id:update-card-action")!.y;
+  await enApp.scroll("id:update-card-notes-scroll", 600);
+  expect(enApp.layout("id:update-card-action")!.y).toBe(actionY);
+  await enApp.press("text:Later");
+  await enApp.waitUntil(() => enApp.count("id:update-card-layer") === 0);
+});
 
-  const legacyApp = await open("./Harness.tsx", {
-    width: 1180,
-    height: 780,
-    platform: "macos",
-    locale: "en-US",
-    storage: {
-      "harness.update": JSON.stringify({
-        version: "0.2.90",
-        notes: LEGACY_BOILERPLATE,
-        bytes: 480_000,
-        rate: 200,
-        package: true,
-      }),
-    },
-  });
+test("installer boilerplate has no scroll body and Escape cannot dismiss a download", async () => {
+  const legacyApp = await openUpdate("en-US", LEGACY_BOILERPLATE);
   await legacyApp.waitFor("text:pipi 0.2.90 is available", { timeout: 8000 });
   const legacyTexts = legacyApp.texts().join("\n");
   expect(legacyTexts).not.toContain("Apple Developer ID");
   expect(legacyTexts).not.toContain("SmartScreen");
+  expect(legacyApp.count("id:update-card-notes-scroll")).toBe(0);
+  await legacyApp.press("id:update-card-action");
+  await legacyApp.waitFor("text:Downloading pipi 0.2.90");
+  expect(legacyApp.count("text:Later")).toBe(0);
+  await legacyApp.keyboard.press("escape");
+  await legacyApp.waitFor("text:pipi 0.2.90 is ready", { timeout: 8000 });
 });

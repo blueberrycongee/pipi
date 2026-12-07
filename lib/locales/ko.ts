@@ -764,6 +764,7 @@ export const messages: Record<string, string> = {
   "Language": "언어",
   "Last 30 days": "지난 30일",
   "Last checked {when}": "마지막 확인: {when}",
+  "Later": "나중에",
   "Launch Comparison": "비교 시작",
   "Launch distribution": "실행 방식",
   "Left split pane": "왼쪽 분할 화면",

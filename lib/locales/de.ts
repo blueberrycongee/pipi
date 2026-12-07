@@ -764,6 +764,7 @@ export const messages: Record<string, string> = {
   "Language": "Sprache",
   "Last 30 days": "Letzte 30 Tage",
   "Last checked {when}": "Zuletzt geprüft: {when}",
+  "Later": "Später",
   "Launch Comparison": "Vergleich starten",
   "Launch distribution": "Starttyp",
   "Left split pane": "Linker Split-Bereich",

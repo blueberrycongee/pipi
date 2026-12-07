@@ -1,7 +1,7 @@
 {
   "generatedBy": "scripts/extract-i18n.mjs",
   "description": "Statically extracted English source messages and their Simplified Chinese baseline. Keys are exact English source strings; values are the existing zh translation.",
-  "count": 1874,
+  "count": 1875,
   "messages": {
     "  in {place}": "  于 {place}",
     " · selection": " · 选中的内容",
@@ -905,6 +905,7 @@
     "Language": "语言",
     "Last 30 days": "近 30 天",
     "Last checked {when}": "上次检查：{when}",
+    "Later": "稍后",
     "Launch Comparison": "开始并行对比",
     "Launch distribution": "运行方式",
     "Left split pane": "左侧分屏",
