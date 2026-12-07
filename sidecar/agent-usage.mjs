@@ -12,8 +12,9 @@
 // - Claude Code: the `result` record's `modelUsage`, the session's running
 //   total per model (resumes included) — a turn is the growth since the last
 //   one; a run cut short has only its `assistant` records.
-// - Codex: `turn.completed.usage`, the thread's running total (resumes
-//   included) — a turn is the growth since the last one.
+// - Codex: `turn.completed.usage` (`codex exec --json`), `thread/tokenUsage/updated`
+//   (`codex app-server`), and rollout `event_msg`/`token_count` totals — the thread's
+//   running total (resumes included), so a turn is the growth since the last one.
 // - OpenCode: `step_finish` parts, one per model request.
 // - Cursor: the `result` record's `usage`.
 // - ACP: `session/prompt`'s `usage` for the turn; Devin instead reports each
@@ -185,21 +186,82 @@ export function claudeAssistantSample(rec) {
 
 const CODEX_KEYS = ["input", "cached", "output"];
 
-/**
- * `turn.completed.usage` is the thread's total so far, a resumed thread's
- * earlier turns included, and `input_tokens` counts the cached ones. Returns the
- * turn's own share and the total to measure the next turn against. Codex names
- * no cost.
- */
-export function codexTurnPart(usage, before) {
+const hasFiniteNumber = (...values) => values.some((value) => typeof value === "number" && Number.isFinite(value));
+
+function unwrapCodexUsageContainer(usage) {
   if (!usage || typeof usage !== "object") return undefined;
-  const total = { input: int(usage.input_tokens), cached: int(usage.cached_input_tokens), output: int(usage.output_tokens) };
+  if (usage.type === "event_msg") {
+    if (usage.payload?.type !== "token_count") return undefined;
+    return usage.payload.info && typeof usage.payload.info === "object" ? usage.payload.info : undefined;
+  }
+  if ("tokenUsage" in usage) {
+    return usage.tokenUsage && typeof usage.tokenUsage === "object" ? usage.tokenUsage : undefined;
+  }
+  return usage;
+}
+
+function readCodexTokenBreakdown(raw) {
+  if (!raw || typeof raw !== "object") return undefined;
+  const rawInput = raw.input_tokens ?? raw.inputTokens;
+  const rawCached = raw.cached_input_tokens ?? raw.cachedInputTokens;
+  const rawOutput = raw.output_tokens ?? raw.outputTokens;
+  const rawReasoning = raw.reasoning_output_tokens ?? raw.reasoningOutputTokens;
+  const rawTotal = raw.total_tokens ?? raw.totalTokens;
+  if (!hasFiniteNumber(rawInput, rawCached, rawOutput)) return undefined;
+  const input = int(rawInput);
+  const cached = int(rawCached);
+  const outputBase = int(rawOutput);
+  const reasoning = int(rawReasoning);
+  const totalTokens = int(rawTotal);
+  // OpenAI Responses API & codex-rs fold reasoning into `output_tokens`; only add
+  // `reasoning` when `total_tokens` explicitly proves the provider left it out.
+  const output = outputBase + (reasoning > 0 && totalTokens === input + outputBase + reasoning ? reasoning : 0);
+  return { input, cached, output, totalTokens };
+}
+
+/**
+ * Codex thread usage from `turn.completed.usage` (snake_case), `codex app-server`
+ * `thread/tokenUsage/updated` (camelCase `tokenUsage.total`), or session rollout
+ * `event_msg`/`token_count` (`info.total_token_usage`). All report the thread's
+ * running total so far (a resumed thread's earlier turns included), with cached
+ * tokens counted inside `input`. Returns the turn's incremental share and the
+ * running total to measure the next reading against. Codex names no cost.
+ */
+export function codexTurnPart(usage, before, model = "") {
+  const container = unwrapCodexUsageContainer(usage);
+  if (!container) return undefined;
+  const raw = "total" in container || "total_token_usage" in container ? (container.total ?? container.total_token_usage) : container;
+  const breakdown = readCodexTokenBreakdown(raw);
+  if (!breakdown) return undefined;
+  const total = { input: breakdown.input, cached: breakdown.cached, output: breakdown.output };
   const turn = growth(total, before, CODEX_KEYS);
-  const part = tally();
+  const part = tally(model);
   part.cacheRead = Math.min(turn.cached, turn.input);
   part.input = turn.input - part.cacheRead;
   part.output = turn.output;
   return { part, total };
+}
+
+/**
+ * Active context-window reading from Codex `thread/tokenUsage/updated` or
+ * rollout `token_count` (`last` / `last_token_usage` + `modelContextWindow`).
+ * Always uses the most recent request (`last`), never the cumulative `total`.
+ */
+export function codexContextUsage(usage) {
+  const container = unwrapCodexUsageContainer(usage);
+  if (!container) return undefined;
+  const last = container.last ?? container.last_token_usage;
+  const breakdown = readCodexTokenBreakdown(last);
+  if (!breakdown) return undefined;
+  const tokens = breakdown.totalTokens || breakdown.input + breakdown.output;
+  if (tokens <= 0) return undefined;
+  const windowSize = int(container.modelContextWindow ?? container.model_context_window);
+  const contextWindow = windowSize > 0 ? windowSize : null;
+  return {
+    tokens,
+    contextWindow,
+    percent: contextWindow ? (tokens / contextWindow) * 100 : null,
+  };
 }
 
 // ── OpenCode ────────────────────────────────────────────────────────────────

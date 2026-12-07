@@ -201,6 +201,40 @@ test("the drawer follows the Super Agent in front, hides on a coding session, an
   await app.waitUntil(() => app.shows("id:persona-info-drawer"), { timeout: 10_000 });
 });
 
+test("top-right (i) button cleanly opens and closes the drawer in both docked and overlay modes without immediately reopening", async () => {
+  const app = await launch();
+  await app.waitFor("text:What are we building?");
+  await openPip(app);
+  await app.waitFor("id:top-chrome-persona-panel");
+
+  // Docked mode (1180x860): first press opens, second press closes cleanly.
+  await app.press("id:top-chrome-persona-panel");
+  await app.waitFor("id:persona-info-drawer-docked");
+  expect(app.shows("id:persona-info-drawer")).toBe(true);
+  await app.press("id:top-chrome-persona-panel");
+  await app.waitUntil(() => !app.shows("id:persona-info-drawer"));
+  await app.wait(300);
+  expect(app.shows("id:persona-info-drawer")).toBe(false);
+
+  // Overlay mode (980x820): first press opens, second press closes instead of outside-dismiss + reopen.
+  await app.setViewport(980, 820);
+  await app.press("id:top-chrome-persona-panel");
+  await app.waitFor("id:persona-info-drawer-overlay");
+  expect(app.shows("id:persona-info-drawer")).toBe(true);
+  await app.press("id:top-chrome-persona-panel");
+  await app.waitUntil(() => !app.shows("id:persona-info-drawer"));
+  await app.wait(300);
+  expect(app.shows("id:persona-info-drawer")).toBe(false);
+
+  // Pressing outside while open in overlay mode still dismisses the drawer.
+  await app.press("id:top-chrome-persona-panel");
+  await app.waitFor("id:persona-info-drawer-overlay");
+  await app.press("id:composer-input");
+  await app.waitUntil(() => !app.shows("id:persona-info-drawer"));
+  await app.wait(250);
+  expect(app.shows("id:persona-info-drawer")).toBe(false);
+});
+
 test("dragging the drawer's left edge resizes it within its bounds, double-pressing restores the default, and the width is remembered", async () => {
   const app = await launch();
   await app.waitFor("text:What are we building?");

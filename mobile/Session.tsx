@@ -4,7 +4,7 @@ import { AlertDialog, Button as BaseButton, createNavStack, Dialog, NavPage, Nav
 import { BackHandler } from "nsh/mobile";
 import { basename } from "../lib/format";
 import { tf, tr } from "../lib/i18n";
-import { hapticLight, hapticMedium, topBarHeight } from "../lib/layout";
+import { hapticLight, topBarHeight } from "../lib/layout";
 import type { DaemonSession } from "../pi/daemon";
 import { isMarkdownOrTextPath } from "../remote/media-cache";
 import type { SavedHost } from "../remote/client";
@@ -28,14 +28,14 @@ import { openPersonaNotes } from "../store/persona-notes";
 import { GlassButton, GlassPill } from "../ui/Glass";
 import { Icon } from "../ui/Icon";
 import { MobileSheet } from "../ui/MobileSheet";
-import { keepLast, Presence } from "../ui/motion";
+import { Presence } from "../ui/motion";
 import { FOCUS_RING, LIQUID_GLASS_ANDROID, LIQUID_GLASS_IOS, LIQUID_GLASS_STYLE, LIQUID_GLASS_SURFACE, PRESS } from "../ui/styles";
 import { closeZoom, isZoomOpen, ZoomLayer } from "../ui/Zoom";
 import { Chat, MobileActivityPills } from "../views/Chat";
 import { ExtensionDialog } from "../views/ExtensionDialog";
 import { Toasts } from "../views/Toasts";
 import { attachFiles, attachImages } from "./attach";
-import { activeAlert, attentionSummary, dismissAlert, watchAttention } from "./attention";
+import { attentionSummary, watchAttention } from "./attention";
 import { DocViewer } from "./DocViewer";
 import { ActionMenu } from "./ActionMenu";
 import { Home } from "./Home";
@@ -55,23 +55,23 @@ const RECONNECT_RETRY_HINT_MS = 4_000;
 const BANNER_GAP = 12;
 
 /**
- * The way back to the list, and what waits there: the one mark the other
- * Super Agents raise while this conversation is in front — an approval, a
- * failure, a reply not read yet.
+ * The way back to the list: a pure iOS IM back button, carrying only a quiet
+ * brand-colored unread badge when other Super Agents have unread replies.
  */
 function BackButton() {
-  const summary = () => attentionSummary();
-  const mark = () => summary().topKind;
-  const count = () => summary().totalAttention;
-  const badgeTone = () => (mark() === "blocked" ? "bg-warning" : mark() === "failed" ? "bg-destructive" : "bg-brand");
+  const unreadCount = () =>
+    attentionSummary().unread.reduce(
+      (sum, session) => sum + (typeof session.unreadCount === "number" && session.unreadCount > 0 ? Math.floor(session.unreadCount) : 1),
+      0,
+    );
   return (
     <View class="pointer-events-auto relative shrink-0">
       <GlassButton
         testID="chat-back"
         icon="chevronLeft"
         label={
-          mark()
-            ? tr(`Back to your Super Agents — ${count()} need attention`, `返回 Super Agent 列表 — ${count()} 个需要关注`)
+          unreadCount() > 0
+            ? tf("Back to your Super Agents — {count} unread", "返回 Super Agent 列表 — {count} 条未读", { count: unreadCount() })
             : tr("Back to your Super Agents", "返回 Super Agent 列表")
         }
         onPress={() => {
@@ -79,24 +79,12 @@ function BackButton() {
           closeConversation();
         }}
       />
-      <Presence show={Boolean(mark())} testID={mark() ? `sessions-${mark()}` : undefined} class="pointer-events-none absolute -right-0.5 -top-0.5">
-        <If
-          when={mark() === "unread" && count() <= 1}
-          else={
-            <View class={`min-h-4.5 min-w-4.5 flex-row items-center justify-center gap-0.5 rounded-full px-1 py-0.5 ${badgeTone()}`}>
-              <If when={mark() === "blocked" || mark() === "failed"}>
-                <Icon name={mark() === "blocked" ? "clock" : "alert"} size={10} tone="brand-foreground" />
-              </If>
-              <If when={count() > 1}>
-                <Text maxFontSizeMultiplier={1.35} class="text-2xs font-semibold tabular-nums text-brand-foreground">
-                  {String(count())}
-                </Text>
-              </If>
-            </View>
-          }
-        >
-          <View class="size-2 rounded-full border border-background bg-brand" />
-        </If>
+      <Presence show={unreadCount() > 0} testID="sessions-unread" class="pointer-events-none absolute -right-0.5 -top-0.5">
+        <View class="min-h-4.5 min-w-4.5 flex-row items-center justify-center rounded-full bg-brand px-1 py-0.5">
+          <Text maxFontSizeMultiplier={1.35} class="text-2xs font-semibold tabular-nums text-brand-foreground">
+            {unreadCount() > 99 ? "99+" : String(unreadCount())}
+          </Text>
+        </View>
       </Presence>
     </View>
   );
@@ -292,65 +280,6 @@ function ConversationBar(props: { onPersonaAction: (id: string) => void }) {
   );
 }
 
-/**
- * One-tap jump banner when a Super Agent is blocked on a confirmation or a
- * task failed. Dismissing hides only this floating pill; the list's marks stay.
- */
-function AttentionBanner() {
-  const current = activeAlert;
-  const shown = keepLast(current);
-  const label = () => {
-    const item = shown();
-    if (!item) return "";
-    const who = item.session.title.trim() || item.session.agentName || tr("A Super Agent", "一个 Super Agent");
-    return item.kind === "blocked"
-      ? tf("{session} needs your confirmation", "「{session}」等你确认", { session: who })
-      : tf("{session} had a problem", "「{session}」执行遇到问题", { session: who });
-  };
-  return (
-    <Presence show={Boolean(current())} scaleFrom={0.94}>
-      <View
-        class={`pointer-events-auto max-w-full flex-row items-center overflow-hidden rounded-full ${LIQUID_GLASS_SURFACE}`}
-        ios={LIQUID_GLASS_IOS}
-        android={LIQUID_GLASS_ANDROID}
-        style={LIQUID_GLASS_STYLE}
-      >
-        <BaseButton
-          testID="attention-banner"
-          onPress={() => {
-            const item = untracked(current);
-            if (!item) return;
-            hapticMedium();
-            Keyboard.dismiss();
-            openDaemonSession(item.id);
-          }}
-          accessibilityLabel={label()}
-          class={`min-h-11 min-w-0 shrink flex-row items-center gap-2 pl-3.5 pr-2 ${PRESS} ${FOCUS_RING} active:opacity-80`}
-        >
-          <Icon name={shown()?.kind === "blocked" ? "clock" : "alert"} size={15} tone={shown()?.kind === "blocked" ? "warning" : "destructive"} />
-          <Text maxFontSizeMultiplier={1.4} class="min-w-0 shrink line-clamp-2 text-sm font-medium text-foreground">
-            {label()}
-          </Text>
-          <Icon name="chevronRight" size={13} tone="muted-foreground" />
-        </BaseButton>
-        <BaseButton
-          testID="attention-dismiss"
-          onPress={() => {
-            const item = untracked(current);
-            if (!item) return;
-            hapticLight();
-            dismissAlert(item.id);
-          }}
-          accessibilityLabel={tr("Dismiss alert", "关闭提醒")}
-          class={`size-11 shrink-0 items-center justify-center rounded-full ${PRESS} ${FOCUS_RING} active:bg-foreground/5`}
-        >
-          <Icon name="x" size={14} tone="muted-foreground" />
-        </BaseButton>
-      </View>
-    </Presence>
-  );
-}
-
 /** The patience-gated line that says the computer is being reached again; a press hurries the next try or offers Tailscale actions when away from Wi-Fi. */
 function LinkStatusPill(props: { visible: () => boolean; now: () => number; onEditAddresses: (host: SavedHost) => void }) {
   const status = () => formatReconnectStatus(linkState(), connectedHostName(), props.now(), activeHostAddresses());
@@ -405,9 +334,8 @@ function LinkStatusPill(props: { visible: () => boolean; now: () => number; onEd
 }
 
 /**
- * The one status line under the bar. Exactly one slot: what waits on the reader
- * outranks the quiet line that says the computer is being reached again — the
- * two never stack.
+ * The quiet status line under the bar: completely empty while online, surfacing
+ * only the patience-gated reconnect pill when the computer is genuinely away.
  */
 function TopBannerStack(props: { linkVisible: () => boolean; now: () => number; onEditAddresses: (host: SavedHost) => void }) {
   return (
@@ -419,12 +347,7 @@ function TopBannerStack(props: { linkVisible: () => boolean; now: () => number; 
         paddingRight: Math.max(16, safeArea().right),
       }}
     >
-      <If
-        when={Boolean(activeAlert())}
-        else={<LinkStatusPill visible={props.linkVisible} now={props.now} onEditAddresses={props.onEditAddresses} />}
-      >
-        <AttentionBanner />
-      </If>
+      <LinkStatusPill visible={props.linkVisible} now={props.now} onEditAddresses={props.onEditAddresses} />
     </View>
   );
 }
@@ -551,7 +474,7 @@ export function Session() {
     }));
   });
 
-  const bannerTopInset = computed(() => activeAlert() ? BANNER_GAP + 44 : linkVisible() ? BANNER_GAP + 36 : 0);
+  const bannerTopInset = computed(() => (linkVisible() ? BANNER_GAP + 36 : 0));
 
   const selectPersonaAction = (action: string) => {
     Keyboard.dismiss();

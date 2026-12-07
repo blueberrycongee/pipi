@@ -102,6 +102,46 @@ computerTest("a Super Agent's conversation is pushed over the list; its own head
   await app.waitFor("id:home-agent-default");
 }, 60_000);
 
+computerTest("the iMessage composer embeds send/stop inside the bubble and lets users queue a second message while running", async () => {
+  const app = await launch();
+  await pair(app);
+
+  await app.press("id:home-agent-default");
+  await app.waitFor("id:mobile-chat-pane", { timeout: 20_000 });
+  await app.waitFor("label:Message", { timeout: 20_000 });
+
+  // Idle and empty: pure iMessage bubble with no trailing action button.
+  expect(!app.shows("id:composer-send"), "idle empty bubble hides the send button");
+  expect(!app.shows("id:composer-stop"), "idle empty bubble hides the stop button");
+
+  // Typing reveals the embedded send button inside the bubble; pressing it sends cleanly.
+  await app.type("label:Message", "slow check");
+  await app.waitFor("id:composer-send", { timeout: 10_000 });
+  expect(!app.shows("id:composer-stop"), "typing hides the stop button");
+  const field = app.layout("id:mobile-composer-field");
+  const sendBtn = app.layout("id:composer-send");
+  expect(
+    field && sendBtn && sendBtn.x >= field.x && sendBtn.x + sendBtn.width <= field.x + field.width + 1 && sendBtn.y >= field.y && sendBtn.y + sendBtn.height <= field.y + field.height + 1,
+    "send button is embedded inside the input bubble",
+  );
+  await app.press("id:composer-send");
+
+  // While running with an empty field, the embedded stop button takes the same bottom-right seat.
+  await app.waitFor("id:composer-stop", { timeout: 10_000 });
+  const stopBtn = app.layout("id:composer-stop");
+  expect(
+    field && stopBtn && stopBtn.x >= field.x && stopBtn.x + stopBtn.width <= field.x + field.width + 1,
+    "stop button is embedded inside the input bubble",
+  );
+
+  // Typing a follow-up while running swaps stop for send so the user can send a second message without stopping.
+  await app.type("label:Message", "second message while running");
+  await app.waitFor("id:composer-send", { timeout: 10_000 });
+  expect(!app.shows("id:composer-stop"), "typing while running replaces stop with send");
+  await app.press("id:composer-send");
+  await app.waitFor("text:/^You said: second message while running$/i", { timeout: 25_000 });
+}, 60_000);
+
 nativeComputerTest("the menu's memory entry opens the Super Agent notebook without leaving the conversation", async () => {
   const app = await launch();
   await pair(app);
@@ -123,17 +163,16 @@ nativeComputerTest("the menu's memory entry opens the Super Agent notebook witho
   expect(app.shows("id:mobile-chat-pane"), "the conversation stays under the notebook");
 }, 60_000);
 
-nativeComputerTest("a background failure banner clears the floating conversation controls", async () => {
+nativeComputerTest("a background helper failure never leaks an attention banner or failure badge onto the chat chrome", async () => {
   const app = await launch();
   await pair(app);
   await app.press("id:home-agent-default");
   await app.waitFor("label:Message");
   await say(app, "delegate failure");
-  await app.waitFor("id:attention-banner", { timeout: 30_000 });
-  const back = app.layout("id:chat-back");
-  const banner = app.layout("id:attention-banner");
-  expect(back && banner && banner.y >= back.y + back.height + 15, "the banner clears the nav row and its shadow");
-  expect(app.shows("id:attention-dismiss"), "the banner still has a separate dismiss control");
+  await app.waitUntil(() => app.texts().some((t) => t.includes("Started a helper session")), { timeout: 50_000 });
+  await app.wait(1000);
+  expect(!app.shows("id:attention-banner"), "chat top chrome never shows a background failure banner");
+  expect(!app.shows("id:sessions-failed"), "back button never shows a red failure badge for coding subtasks");
 }, 60_000);
 
 nativeComputerTest("long-pressing a Super Agent opens its native context menu without opening the conversation", async () => {

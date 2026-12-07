@@ -67,6 +67,13 @@ export function keyboardNetOcclusion(keyboardHeight: number, coveredByViewport: 
   return Math.max(0, Math.max(keyboardHeight, coveredByViewport) - homeInset);
 }
 
+/** Extra breathing room (pt) keeping the mobile "Jump to latest" pill cleanly above the composer capsule's top edge and shadow. */
+export const MOBILE_SCROLL_PILL_GAP = 12;
+
+export function scrollPillBottom(footEnd: number, desktop = platform.desktop) {
+  return footEnd + (desktop ? 0 : MOBILE_SCROLL_PILL_GAP);
+}
+
 export function footOf(figure: number, persona = false) {
   const rest = persona ? FIGURE_REST_PERSONA : FIGURE_REST;
   const edge = (figure || rest) - 12;

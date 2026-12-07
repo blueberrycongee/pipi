@@ -36,6 +36,7 @@ const FINGERPRINT_FILES = [
   "mesh-client.mjs",
   "triggers.mjs",
   "external-agent.mjs",
+  "codex-app-server.mjs",
   "external-bridge-host.mjs",
   "launch-pi.mjs",
   "pipi-orchestrator-extension.mjs",

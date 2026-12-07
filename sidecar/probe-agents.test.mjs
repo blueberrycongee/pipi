@@ -297,3 +297,69 @@ test("probe detects the 9 new native ACP agents, fallbacks, and local auth state
   assert.equal(byId.get("kilo")?.binaryPath, path.join(binDir, "kilocode"));
   assert.equal(byId.get("cline")?.supportsResume, true);
 });
+
+test("probe recognizes Codex CODEX_API_KEY, OPENAI_API_KEY, $CODEX_HOME/auth.json, and $CODEX_HOME/config.toml", async () => {
+  const home = tempDir("pipi-codex-probe-");
+  const binDir = path.join(home, "bin");
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.writeFileSync(path.join(binDir, "codex"), `#!/bin/sh\necho "codex-cli 0.171.0"\n`, { mode: 0o755 });
+
+  const input = JSON.stringify({
+    overrides: Object.fromEntries(builtinIds.filter((id) => id !== "codex").map((id) => [id, { binaryPath: "/pipi-probe-test/definitely-missing" }])),
+  });
+  const codexHome = path.join(home, "custom-codex-home");
+  const baseEnv = {
+    PATH: `${binDir}${path.delimiter}/usr/bin${path.delimiter}/bin`,
+    HOME: home,
+    CODEX_HOME: codexHome,
+    CODEX_API_KEY: "",
+    OPENAI_API_KEY: "",
+  };
+  const probeCodex = async (extraEnv = {}) => (await probeAs("linux", { input, env: { ...baseEnv, ...extraEnv } })).find((row) => row.id === "codex");
+
+  // 1. Fresh install without credentials or CODEX_HOME.
+  let codex = await probeCodex();
+  assert.equal(codex?.available, true);
+  assert.equal(codex?.supportsResume, true);
+  assert.deepEqual(codex?.supportedRuntimeModes, ["approval-required", "auto-accept-edits", "full-access"]);
+  assert.match(codex?.description || "", /codex app-server/);
+  assert.equal(codex?.hasApiKey, false);
+  assert.match(codex?.statusText || "", /^Installed \(run `codex login` to sign in\) · codex-cli 0\.171\.0$/);
+
+  // 2. Bare CODEX_HOME directory without auth.json or config.toml.
+  fs.mkdirSync(codexHome, { recursive: true });
+  codex = await probeCodex();
+  assert.match(codex?.statusText || "", /^CLI ready · codex-cli 0\.171\.0$/);
+
+  // 3. $CODEX_HOME/config.toml (custom OpenAI-compatible / Azure / local provider setup).
+  fs.writeFileSync(path.join(codexHome, "config.toml"), 'model_provider = "custom"\n');
+  codex = await probeCodex();
+  assert.equal(codex?.hasApiKey, false);
+  assert.match(codex?.statusText || "", /^Configured \(~\/\.codex\/config\.toml\) · codex-cli 0\.171\.0$/);
+
+  // 4. $CODEX_HOME/auth.json (ChatGPT / OAuth login takes precedence over config.toml).
+  fs.writeFileSync(path.join(codexHome, "auth.json"), '{"tokens":{"access_token":"test"}}\n');
+  codex = await probeCodex();
+  assert.match(codex?.statusText || "", /^Signed in \(~\/\.codex\/auth\.json\) · codex-cli 0\.171\.0$/);
+
+  // 5. Default ~/.codex fallback when CODEX_HOME is unset.
+  fs.mkdirSync(path.join(home, ".codex"), { recursive: true });
+  fs.writeFileSync(path.join(home, ".codex", "config.toml"), 'model = "gpt-5.4"\n');
+  codex = await probeCodex({ CODEX_HOME: "" });
+  assert.match(codex?.statusText || "", /^Configured \(~\/\.codex\/config\.toml\) · codex-cli 0\.171\.0$/);
+
+  // 6. OPENAI_API_KEY in env.
+  codex = await probeCodex({ OPENAI_API_KEY: "sk-openai-test" });
+  assert.equal(codex?.hasApiKey, true);
+  assert.match(codex?.statusText || "", /^OPENAI_API_KEY in env · codex-cli 0\.171\.0$/);
+
+  // 7. CODEX_API_KEY in env (takes precedence over OPENAI_API_KEY and sets hasApiKey).
+  codex = await probeCodex({ CODEX_API_KEY: "sk-codex-test", OPENAI_API_KEY: "sk-openai-test" });
+  assert.equal(codex?.hasApiKey, true);
+  assert.match(codex?.statusText || "", /^CODEX_API_KEY in env · codex-cli 0\.171\.0$/);
+
+  // 8. CODEX_API_KEY alone (without OPENAI_API_KEY).
+  codex = await probeCodex({ CODEX_API_KEY: "sk-codex-only", OPENAI_API_KEY: "" });
+  assert.equal(codex?.hasApiKey, true);
+  assert.match(codex?.statusText || "", /^CODEX_API_KEY in env · codex-cli 0\.171\.0$/);
+});

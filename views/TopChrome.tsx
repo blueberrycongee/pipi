@@ -1,4 +1,4 @@
-import { Clipboard, computed, platform, safeArea, Scroll, signal, Text, View, type ContextMenuEvent, type ViewRef, type ViewStyle } from "nsh";
+import { cleanup, Clipboard, computed, effect, platform, safeArea, Scroll, signal, Text, View, type ContextMenuEvent, type ViewRef, type ViewStyle } from "nsh";
 import { Button as BaseButton, Popover } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 import { compactPath, tildePath } from "../lib/format";
@@ -68,7 +68,7 @@ import {
 } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { uiHeight, uiType } from "../ui/typography";
-import { togglePersonaDrawerHere } from "./PersonaInfoDrawer";
+import { personaDrawerVisible, registerPersonaDrawerToggle, togglePersonaDrawerHere } from "./PersonaInfoDrawer";
 import {
   isTabBusyOrUnread,
   OpenTabsSection,
@@ -92,6 +92,7 @@ function probeTopChromeStyle(style: ViewStyle | undefined): ViewStyle | undefine
 /** One 32pt circular floating Liquid Glass button on the top strip. */
 function TopChromeCircleButton(props: {
   testID?: string;
+  buttonRef?: (node: ViewRef | undefined) => void;
   icon: IconName;
   label: string;
   shortcut?: string;
@@ -101,6 +102,7 @@ function TopChromeCircleButton(props: {
 }) {
   return (
     <BaseButton
+      ref={props.buttonRef}
       testID={props.testID}
       accessibilityLabel={props.label}
       tooltip={tip(props.label, props.shortcut, "bottom")}
@@ -377,6 +379,13 @@ export function TopChrome(props: {
   if (!platform.desktop) return null;
   const isSplit = props.pane === "split";
   const stripHovered = signal(false);
+  const personaPanelToggleRef = signal<ViewRef | undefined>(undefined);
+  effect(() => {
+    const active = !isSplit && props.mode() === "persona";
+    const node = personaPanelToggleRef();
+    if (!active || !node) return;
+    cleanup(registerPersonaDrawerToggle(node));
+  });
 
   const isLeftmost = computed(() => {
     if (!isSplitOpen()) return !isSplit;
@@ -557,9 +566,11 @@ export function TopChrome(props: {
                 >
                   <TopChromeCircleButton
                     testID="top-chrome-persona-panel"
+                    buttonRef={(node) => personaPanelToggleRef.set(node)}
                     icon="info"
                     label={tr("Super Agent Panel", "Super Agent 面板")}
                     shortcut="mod+shift+i"
+                    active={personaDrawerVisible()}
                     onPress={togglePersonaDrawerHere}
                   />
                 </If>

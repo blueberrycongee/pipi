@@ -2,7 +2,7 @@ import { computed, effect, Keyboard, platform, Scroll, signal, Text, untracked, 
 import { Button as BaseButton, Command, type CommandItem, Input, Popover } from "nsh/base";
 import { thinkingText, tr, tf } from "../lib/i18n";
 import { compactLayout, hapticSelection } from "../lib/layout";
-import type { SessionModelConfig, ThinkingLevel } from "../pi/protocol";
+import type { Model, SessionModelConfig, ThinkingLevel } from "../pi/protocol";
 import { providerName } from "../pi/providers";
 import { activeAgent, availableModels, chooseModel, chooseModelConfig, chooseThinkingLevel, draftModel, draftThinkingLevel, focusComposer, modelPickerTick, sessionState, showAgentSettings, sidecarPhase, thinkingLevels } from "../store/app";
 import { Chip } from "../ui/Button";
@@ -80,30 +80,57 @@ export function ModelList(props: { onChosen: () => void; touch?: boolean; class?
           </If>
         </View>
       }
-      renderItem={(entry) => (
-        <View class="w-full flex-1 flex-row items-center gap-2">
-          <Text class={`shrink truncate ${touch() ? "text-md" : uiType("base")} text-foreground`}>{entry.label}</Text>
-          {byKey().get(entry.id)?.reasoning ? <Icon name="sparkle" size={touch() ? 14 : 12} tone="subtle" /> : null}
-          <View class="flex-1" />
-          <View class="w-5 shrink-0 items-center">{entry.checked ? <Icon name="check" size={touch() ? 16 : 14} tone="brand-text" /> : null}</View>
-        </View>
-      )}
+      renderItem={(entry) => {
+        const model = byKey().get(entry.id);
+        const reasons = Boolean(model?.reasoning || model?.effortLevels?.some((lvl) => lvl !== "off" && lvl !== "none"));
+        return (
+          <View class="w-full flex-1 flex-row items-center gap-2">
+            <Text class={`shrink truncate ${touch() ? "text-md" : uiType("base")} text-foreground`}>{entry.label}</Text>
+            {reasons ? <Icon name="sparkle" size={touch() ? 14 : 12} tone="subtle" /> : null}
+            <View class="flex-1" />
+            <View class="w-5 shrink-0 items-center">{entry.checked ? <Icon name="check" size={touch() ? 16 : 14} tone="brand-text" /> : null}</View>
+          </View>
+        );
+      }}
     />
   );
 }
 
 
+/** Effective thinking levels for the composer: trusts live engine levels, falling back to model-advertised `effortLevels`. */
+export function effectiveThinkingLevels(
+  reported: readonly ThinkingLevel[],
+  model?: Pick<Model, "effortLevels">,
+  preferModel = false,
+): ThinkingLevel[] {
+  const advertised = model?.effortLevels?.filter((value): value is ThinkingLevel => typeof value === "string" && value.length > 0);
+  if (preferModel && advertised && advertised.length > 1) return [...new Set(advertised)];
+  if (reported.length > 1) return [...reported];
+  if (advertised && advertised.length > 1) return [...new Set(advertised)];
+  return [...reported];
+}
+
+function activeComposerThinkingLevels(): ThinkingLevel[] {
+  const draft = draftModel();
+  return effectiveThinkingLevels(thinkingLevels(), draft ?? sessionState()?.model, Boolean(draft));
+}
+
+function fallbackThinkingLevel(options: readonly ThinkingLevel[]): ThinkingLevel {
+  return options.includes("off") ? "off" : (options[0] ?? "off");
+}
+
 /** Compact horizontal thinking-depth bar surfaced inside the mobile model sheet when the model reasons. */
 export function MobileThinkingStrip() {
-  const level = () => draftThinkingLevel() ?? sessionState()?.thinkingLevel ?? "off";
+  const options = () => activeComposerThinkingLevels();
+  const level = () => draftThinkingLevel() ?? sessionState()?.thinkingLevel ?? fallbackThinkingLevel(options());
   return (
-    <If when={thinkingLevels().length > 1}>
+    <If when={options().length > 1}>
       <View class="gap-1.5 px-4 pb-3">
         <Text class="text-xs font-medium text-subtle" role="header">
           {tr("Thinking", "思考深度")}
         </Text>
         <Scroll horizontal contentClass="flex-row gap-1.5">
-          <Each of={thinkingLevels()}>
+          <Each of={options()} key={(option) => option}>
             {(option) => {
               const selected = () => option() === level();
               return (
@@ -283,14 +310,15 @@ export function ModelConfigPickers(props: { onOpen?: () => void }) {
 export function ThinkingPicker(props: { onOpen?: () => void }) {
   const open = signal(false);
   let held: ThinkingLevel | undefined;
+  const options = () => activeComposerThinkingLevels();
   const level = () => {
     const now = draftThinkingLevel() ?? sessionState()?.thinkingLevel;
     // As the model chip does: an agent that is starting has not said otherwise.
     if (!now && held && sidecarPhase().name === "starting") return held;
-    return (held = now ?? "off");
+    return (held = now ?? fallbackThinkingLevel(options()));
   };
   return (
-    <Presence show={thinkingLevels().length > 1} scaleFrom={0.92}>
+    <Presence show={options().length > 1} scaleFrom={0.92}>
       <Popover
         open={open()}
         onOpenChange={(e) => {
@@ -301,7 +329,7 @@ export function ThinkingPicker(props: { onOpen?: () => void }) {
         align="start"
         offset={8}
         margin={12}
-        popupClass={`w-56 p-1 ${POPUP}`}
+        popupClass={`w-60 p-1 ${POPUP}`}
         popupStyle={popupStyle("top", "start")}
         popupStartingStyle={popupHiddenStyle("top", "start")}
         popupEndingStyle={popupLeavingStyle("top", "start")}
@@ -310,7 +338,7 @@ export function ThinkingPicker(props: { onOpen?: () => void }) {
         <Text class={`px-2 pb-1 pt-1.5 ${uiType("xs")} font-medium text-subtle`} role="header">
           {tr("Thinking", "思考深度")}
         </Text>
-        <Each of={thinkingLevels()}>
+        <Each of={options()} key={(option) => option}>
           {(option) => (
             <BaseButton
               selected={option() === level()}
@@ -321,9 +349,9 @@ export function ThinkingPicker(props: { onOpen?: () => void }) {
               }}
               class={`${uiHeight(32)} flex-row items-center gap-2 rounded-md corner-squircle px-2 ${PRESS} hover:bg-accent focus:bg-accent active:bg-accent`}
             >
-              <Text class={`${uiType("base")} text-foreground`}>{thinkingText(option()).label}</Text>
+              <Text class={`shrink-0 ${uiType("base")} text-foreground`}>{thinkingText(option()).label}</Text>
               <Text class={`flex-1 truncate ${uiType("xs")} text-subtle`}>{thinkingText(option()).hint}</Text>
-              <View class="w-4 items-center">{option() === level() ? <Icon name="check" size={14} tone="brand-text" /> : null}</View>
+              <View class="w-4 shrink-0 items-center">{option() === level() ? <Icon name="check" size={14} tone="brand-text" /> : null}</View>
             </BaseButton>
           )}
         </Each>

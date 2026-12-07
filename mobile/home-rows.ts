@@ -34,7 +34,7 @@ export interface AgentRowSummary {
   hostName?: string;
 }
 
-/** What the row says it is: what waits on the reader outranks what merely runs. */
+/** The row's display precedence when several states are true at once; never its position in the list. */
 export function agentKind(row: AgentRowSummary): AgentKind {
   if (row.blocked) return "blocked";
   if (row.failed) return "failed";
@@ -43,23 +43,17 @@ export function agentKind(row: AgentRowSummary): AgentKind {
   return "idle";
 }
 
-const rank = (row: AgentRowSummary) => {
-  const kind = agentKind(row);
-  return kind === "blocked" ? 0 : kind === "unread" ? 1 : 2;
-};
-
 /**
- * What waits on the reader first, then what has news, then the most recently
- * active — and the default Pip first among equals that have no activity yet.
+ * A pure IM timeline: the latest activity first, with unread, waiting, and
+ * working states never changing position. Ties are deterministic — the default
+ * Pip first, then the row key.
  */
 export function orderAgents<T extends AgentRowSummary>(rows: readonly T[]): T[] {
   return [...rows].sort((a, b) => {
-    const byRank = rank(a) - rank(b);
-    if (byRank !== 0) return byRank;
     if (b.time !== a.time) return b.time - a.time;
-    if (a.personaId === "default") return -1;
-    if (b.personaId === "default") return 1;
-    return 0;
+    if (a.personaId === "default" && b.personaId !== "default") return -1;
+    if (b.personaId === "default" && a.personaId !== "default") return 1;
+    return a.key.localeCompare(b.key);
   });
 }
 

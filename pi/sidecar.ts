@@ -17,6 +17,7 @@ import acpRegistryAsset from "../sidecar/acp-registry.mjs?url";
 import agentUsageAsset from "../sidecar/agent-usage.mjs?url";
 import cliInstallAsset from "../sidecar/cli-install.mjs?url";
 import cloudRaceAsset from "../sidecar/cloud-race.mjs?url";
+import codexAppServerAsset from "../sidecar/codex-app-server.mjs?url";
 import daemonClientAsset from "../sidecar/daemon-client.mjs?url";
 import daemonLinkAsset from "../sidecar/daemon-link.mjs?url";
 import discoverBotsAsset from "../sidecar/discover-bots.mjs?url";
@@ -66,6 +67,7 @@ export const SIDECAR_ASSETS: Record<string, string> = {
   "agent-usage.mjs": agentUsageAsset,
   "cli-install.mjs": cliInstallAsset,
   "cloud-race.mjs": cloudRaceAsset,
+  "codex-app-server.mjs": codexAppServerAsset,
   "daemon-client.mjs": daemonClientAsset,
   "daemon-link.mjs": daemonLinkAsset,
   "discover-bots.mjs": discoverBotsAsset,
@@ -520,6 +522,7 @@ export const SIDECAR_FINGERPRINT_FILES = [
   "mesh-client.mjs",
   "triggers.mjs",
   "external-agent.mjs",
+  "codex-app-server.mjs",
   "external-bridge-host.mjs",
   "launch-pi.mjs",
   "pipi-orchestrator-extension.mjs",

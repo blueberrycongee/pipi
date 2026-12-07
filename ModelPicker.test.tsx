@@ -1,4 +1,5 @@
 import { expect, open, test } from "nsh/test";
+import { effectiveThinkingLevels } from "./views/ModelPicker";
 
 const launch = (scenario = "welcome", locale = "en-US") =>
   open("./Harness.tsx", { width: 1180, height: 780, platform: "macos", locale, storage: { "harness.scenario": scenario } });
@@ -36,4 +37,27 @@ for (const zh of [false, true]) {
     await app.press(`text:${configure} >> nth=1`);
     await app.waitFor("text:Anthropic");
   });
+
+  test(`the thinking picker shows localized hints and updates the selected level (${locale})`, async () => {
+    const app = await launch("welcome", locale);
+    await app.waitFor(zh ? "text:今天要构建什么？" : "text:What are we building?");
+    await app.press("text:Medium");
+    await app.waitFor("text:Minimal");
+    expect(app.texts()).toContain(zh ? "稍加思考" : "A moment's thought");
+    expect(app.texts()).toContain(zh ? "深度推理" : "Careful reasoning");
+    await app.press("text:High");
+    await app.waitFor("text:High");
+  });
 }
+
+test("effectiveThinkingLevels falls back to model-advertised Codex effortLevels including xhigh and none", () => {
+  expect(
+    effectiveThinkingLevels(["off"], { effortLevels: ["minimal", "low", "medium", "high", "xhigh"] }),
+  ).toEqual(["minimal", "low", "medium", "high", "xhigh"]);
+  expect(
+    effectiveThinkingLevels(["off", "low", "high"], { effortLevels: ["none", "minimal", "low", "medium", "high", "xhigh"] }, true),
+  ).toEqual(["none", "minimal", "low", "medium", "high", "xhigh"]);
+  expect(
+    effectiveThinkingLevels(["off", "minimal", "low", "medium", "high", "xhigh"], { effortLevels: ["low", "high"] }, false),
+  ).toEqual(["off", "minimal", "low", "medium", "high", "xhigh"]);
+});

@@ -13,6 +13,19 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { formAnswerText, formContent, parseAcpForm } from "./acp-form.mjs";
+import {
+  buildCodexTurnInput,
+  codexExecArgs,
+  codexRuntimePolicy,
+  createCodexAppServerClient,
+  formatCodexUserInputResponse,
+  normalizeCodexEffort,
+  normalizeCodexModels,
+  parseCodexApprovalRequest,
+  parseCodexTokenUsage,
+  parseCodexTransientError,
+  parseCodexUserInputQuestions,
+} from "./codex-app-server.mjs";
 import { dedupeErrorEchoContent } from "./error-echo.mjs";
 import {
   acpCostPart,
@@ -169,7 +182,19 @@ const AGY_AMBIENT_ENV = [
 
 function agentRuntimeEnv(extra = {}) {
   const envVar = config.customAgent?.envVar || BUILTIN_ENV_VARS[agentId];
-  const auth = agentAuthEnv(agentId, envVar);
+  let auth;
+  if (!config.customAgent?.envVar && agentId === "codex") {
+    if (process.env.CODEX_API_KEY) {
+      auth = { CODEX_API_KEY: process.env.CODEX_API_KEY };
+    } else if (process.env.OPENAI_API_KEY) {
+      auth = { OPENAI_API_KEY: process.env.OPENAI_API_KEY };
+    } else {
+      const found = resolveAgentApiKey("codex", "CODEX_API_KEY") || resolveAgentApiKey("codex", "OPENAI_API_KEY");
+      auth = found ? { OPENAI_API_KEY: found.key, CODEX_API_KEY: found.key } : {};
+    }
+  } else {
+    auth = agentAuthEnv(agentId, envVar);
+  }
   const env = childEnv({ ...auth, ...extra });
   if (agentId === "antigravity") {
     for (const key of AGY_AMBIENT_ENV) {
@@ -183,9 +208,10 @@ function agentRuntimeEnv(extra = {}) {
 /**
  * Drivers whose prompt transport carries image content blocks: ACP sends them
  * in `session/prompt`, Claude Code takes them in a stream-json user message on
- * stdin. Codex, OpenCode and Cursor still go out as a text-only CLI argument.
+ * stdin, and Codex takes local image paths via `app-server` (`localImage`) or
+ * `codex exec -i`. OpenCode and Cursor still go out as a text-only CLI argument.
  */
-const IMAGE_DRIVERS = new Set(["acp", "claude"]);
+const IMAGE_DRIVERS = new Set(["acp", "claude", "codex"]);
 
 /**
  * The only honest pre-connect entry: "the engine's own configured default".
@@ -339,12 +365,15 @@ function currentThinkingLevelsForCatalog() {
     if (Array.isArray(cachedThinkingLevels) && cachedThinkingLevels.length) return cachedThinkingLevels;
     return ["off"];
   }
-  if (driver === "claude") {
+  if (driver === "claude" || driver === "codex") {
     const reasoningModel = currentModel?.reasoning ? currentModel : availableModels.find((m) => m.reasoning);
     if (reasoningModel) {
-      const efforts = Array.isArray(reasoningModel.effortLevels) && reasoningModel.effortLevels.length ? reasoningModel.effortLevels : ["low", "medium", "high"];
-      return [...new Set(["off", ...efforts])];
+      const fallback = driver === "codex" ? ["low", "medium", "high", "xhigh"] : ["low", "medium", "high"];
+      const efforts = Array.isArray(reasoningModel.effortLevels) && reasoningModel.effortLevels.length ? reasoningModel.effortLevels : fallback;
+      const hasZero = efforts.includes("off") || efforts.includes("none");
+      return hasZero ? [...new Set(efforts)] : [...new Set(["off", ...efforts])];
     }
+    if (driver === "codex" && Array.isArray(cachedThinkingLevels) && cachedThinkingLevels.length) return cachedThinkingLevels;
   }
   return currentModel?.reasoning ? ["off", "low", "medium", "high"] : ["off"];
 }
@@ -1149,8 +1178,12 @@ async function loadExternalSession(targetPath) {
   nativeThreadId = header?.driver === driver ? header?.nativeThreadId : undefined;
   if (header?.model && typeof header.model.id === "string" && header.model.id) {
     // Claude's image reach is the transport's, not the model entry's — a file
-    // saved before the stream-json prompt still reads as text-only.
-    const restored = driver === "claude" ? { ...header.model, input: ["text", "image"] } : header.model;
+    // saved before the stream-json prompt still reads as text-only. Codex's
+    // pre-app-server "default" entry likewise upgrades to include images.
+    const restored =
+      driver === "claude" || (driver === "codex" && header.model.id === "default")
+        ? { ...header.model, input: ["text", "image"] }
+        : header.model;
     if (!availableModels.some((m) => m.id === restored.id && m.provider === restored.provider)) {
       availableModels.push(restored);
     }
@@ -1360,6 +1393,12 @@ function interruptActiveTurn() {
     // (dropAcpPeer), and the next turn re-attaches via session/load.
     if (acpStream && !preserveAgyWork) acpNotify("session/cancel", { sessionId: acpSessionId });
     cancelAcpDialogs();
+  } else if (driver === "codex") {
+    cancelAcpDialogs();
+    if (codexClient?.alive && codexActiveTurn?.threadId && codexActiveTurn?.turnId) {
+      codexClient.request("turn/interrupt", { threadId: codexActiveTurn.threadId, turnId: codexActiveTurn.turnId }, 5_000).catch(() => undefined);
+    }
+    if (activeChild) signalAgent("SIGTERM");
   } else if (activeChild) {
     signalAgent("SIGTERM");
   }
@@ -1383,6 +1422,7 @@ async function waitWithStallTimeout(active, timeoutMs = 0) {
   if (timer) clearTimeout(timer);
   if (outcome === "stalled") {
     if (driver === "acp") dropAcpPeer("ACP turn cancelled");
+    else if (driver === "codex" && codexClient) dropCodexAppServer("Codex turn cancelled");
     else if (activeChild) signalAgent("SIGKILL");
     await active.catch(() => undefined);
   }
@@ -1534,7 +1574,7 @@ async function runSingleTurn(promptText, images, turnEpoch, emitTurn) {
     if (driver === "claude") {
       await runClaudeTurn(bin, promptText, images, turnEpoch);
     } else if (driver === "codex") {
-      await runCodexTurn(bin, promptText, turnEpoch);
+      await runCodexTurn(bin, promptText, images, turnEpoch);
     } else if (driver === "opencode") {
       await runOpenCodeTurn(bin, promptText, turnEpoch);
     } else if (driver === "cursor") {
@@ -1801,6 +1841,16 @@ function makeTurnStreamHelper(turnEpoch = sessionEpoch, { turnStart = false } = 
       if (changed) {
         emitTurn({ type: "tool_execution_start", toolCallId: id, toolName: info.name, args: info.block?.arguments || {} });
       }
+    },
+    toolUpdate(id, outputText) {
+      const info = openTools.get(id);
+      if (!info || typeof outputText !== "string") return;
+      emitTurn({
+        type: "tool_execution_update",
+        toolCallId: id,
+        toolName: info.name,
+        partialResult: { content: [{ type: "text", text: outputText }] },
+      });
     },
     /** True when the open assistant message ends on non-empty prose (a completed reply before a wake). */
     hasTrailingText() {
@@ -2326,26 +2376,21 @@ async function runClaudeTurn(bin, promptText, images = [], turnEpoch = sessionEp
   }
 }
 
-async function runCodexTurn(bin, promptText, turnEpoch = sessionEpoch) {
-  const args = ["exec"];
-  const resumed = !!nativeThreadId;
-  if (nativeThreadId) {
-    args.push("resume", nativeThreadId);
-  }
-  args.push("--json", "--skip-git-repo-check");
-  if (currentModel?.id && currentModel.id !== "default") args.push("-m", currentModel.id);
-  if (thinkingLevel && thinkingLevel !== "off") {
-    const effort = thinkingLevel === "minimal" ? "low" : thinkingLevel === "max" || thinkingLevel === "xhigh" ? "high" : thinkingLevel;
-    args.push("-c", `model_reasoning_effort=${JSON.stringify(effort)}`);
-  }
-  if (runtimeMode === "full-access") {
-    args.push("--dangerously-bypass-approvals-and-sandbox");
-  } else if (runtimeMode === "auto-accept-edits") {
-    args.push("-s", "workspace-write");
-  } else {
-    args.push("-s", "read-only");
-  }
-  const mcpChildEnv = {};
+// ── Codex Native `app-server` Driver + Fixed `codex exec` Fallback ──────────
+const CODEX_CATALOG_TTL_MS = 60_000;
+const CODEX_CATALOG_RETRY_MS = 15_000;
+const CODEX_APP_SERVER_RETRY_MS = 30_000;
+let codexClient = undefined;
+let codexClientPromise = undefined;
+let codexAppServerFailedUntil = 0;
+let codexCatalogPromise = undefined;
+let codexCatalogCooldownUntil = 0;
+let codexThreadId = undefined;
+let codexActiveTurn = undefined;
+
+function codexMcpConfig() {
+  const args = [];
+  const env = {};
   if (hasPipiMcp()) {
     if (!forceStdioMcp()) {
       args.push(
@@ -2354,7 +2399,7 @@ async function runCodexTurn(bin, promptText, turnEpoch = sessionEpoch) {
         "-c",
         `mcp_servers.pipi.bearer_token_env_var=${JSON.stringify("PIPI_ORCHESTRATOR_TOKEN")}`,
       );
-      mcpChildEnv.PIPI_ORCHESTRATOR_TOKEN = orchestratorToken;
+      env.PIPI_ORCHESTRATOR_TOKEN = orchestratorToken;
     } else {
       const stdioCmd = resolveMcpStdioCommand({ sidecarDir: __dirname, mcpStdioScript });
       if (stdioCmd) {
@@ -2371,65 +2416,717 @@ async function runCodexTurn(bin, promptText, turnEpoch = sessionEpoch) {
       }
     }
   }
-  if (Array.isArray(config.extraArgs)) args.push(...config.extraArgs);
-  args.push(promptText);
+  return { args, env };
+}
+
+/** Resolves prompt images to readable local file paths (reusing existing paths or materializing inline bytes into mediaCacheDir). */
+async function materializeCodexImagePaths(images) {
+  if (!IMAGE_DRIVERS.has(driver)) return [];
+  if (Array.isArray(currentModel?.input) && !currentModel.input.includes("image")) return [];
+  const paths = [];
+  for (const block of imageBlocks(images)) {
+    let filePath;
+    for (const candidate of [block.path, block.cachePath]) {
+      if (typeof candidate === "string" && candidate) {
+        try {
+          if (fs.statSync(candidate).isFile()) {
+            filePath = candidate;
+            break;
+          }
+        } catch {}
+      }
+    }
+    if (!filePath && typeof block.data === "string" && block.data) {
+      filePath = await cacheInlineImage(block.data, block.mimeType);
+    }
+    if (filePath) paths.push(filePath);
+  }
+  return paths;
+}
+
+function showCodexDialog(client, requestId, dialog, resultOf) {
+  const id = `codex_ui_${crypto.randomUUID()}`;
+  pendingUiRequests.set(id, {
+    requestId,
+    resultOf,
+    reply: (result) => client?.respond(requestId, result),
+  });
+  emit({ type: "extension_ui_request", id, ...dialog });
+}
+
+function dropCodexAppServer(reason = "codex app-server stopped") {
+  const client = codexClient;
+  codexClient = undefined;
+  codexThreadId = undefined;
+  cancelAcpDialogs(false);
+  if (codexActiveTurn && !codexActiveTurn.settled) {
+    codexActiveTurn.settled = true;
+    codexActiveTurn.rejectDone(new Error(reason));
+  }
+  if (client) client.close(reason, "SIGKILL");
+}
+
+function codexReasoningText(item) {
+  if (Array.isArray(item?.summary) && item.summary.length) {
+    return item.summary.map((part) => (typeof part === "string" ? part : part?.text || "")).filter(Boolean).join("\n");
+  }
+  if (typeof item?.text === "string" && item.text) return item.text;
+  if (Array.isArray(item?.content) && item.content.length) {
+    return item.content.map((part) => (typeof part === "string" ? part : part?.text || "")).filter(Boolean).join("\n");
+  }
+  return "";
+}
+
+function codexTodoListText(item) {
+  const entries = Array.isArray(item?.items) ? item.items : Array.isArray(item?.todos) ? item.todos : [];
+  if (!entries.length) return typeof item?.text === "string" ? item.text : "";
+  return entries
+    .map((entry) => {
+      if (typeof entry === "string") return `- [ ] ${entry}`;
+      const done = entry?.completed === true || entry?.status === "completed" || entry?.done === true;
+      return `- [${done ? "x" : " "}] ${String(entry?.text || entry?.title || entry?.content || "").trim()}`;
+    })
+    .filter(Boolean)
+    .join("\n");
+}
+
+function codexMcpResult(result) {
+  if (!result || typeof result !== "object") return normalizeMcpResultPayload(result);
+  if (result.structuredContent === undefined && result.structured_content !== undefined) {
+    return normalizeMcpResultPayload({ ...result, structuredContent: result.structured_content });
+  }
+  return normalizeMcpResultPayload(result);
+}
+
+function handleCodexServerRequest(msg) {
+  const client = codexClient;
+  if (!client?.alive) return;
+  const approval = parseCodexApprovalRequest(msg.method, msg.params);
+  if (approval) {
+    if (abortRequested || sessionChange) {
+      client.respond(msg.id, approval.decisionOf("cancel"));
+      return;
+    }
+    if (runtimeMode === "full-access" || (runtimeMode === "auto-accept-edits" && approval.kind === "fileChange")) {
+      client.respond(msg.id, approval.decisionOf("accept"));
+      return;
+    }
+    showCodexDialog(
+      client,
+      msg.id,
+      {
+        method: "confirm",
+        title: approval.title,
+        message: approval.message,
+      },
+      (answer) => {
+        if (answer?.cancelled) return approval.decisionOf("cancel");
+        if (answer?.confirmed === true) return approval.decisionOf(answer?.session ? "acceptForSession" : "accept");
+        return approval.decisionOf("decline");
+      },
+    );
+    return;
+  }
+  if (msg.method === "item/tool/requestUserInput") {
+    const fields = parseCodexUserInputQuestions(msg.params);
+    if (!fields || abortRequested || sessionChange) {
+      client.respond(msg.id, { answers: {} });
+      return;
+    }
+    showCodexDialog(
+      client,
+      msg.id,
+      {
+        method: "form",
+        agent: config.customAgent?.name || AGENT_NAMES[agentId] || "Codex",
+        title: "",
+        message: "",
+        fields,
+      },
+      (answer) => {
+        const response = formatCodexUserInputResponse(fields, answer);
+        if (!answer?.cancelled && !answer?.declined) {
+          const said = formAnswerText(fields, answer?.answers);
+          if (said) {
+            messages.push({ role: "user", content: [{ type: "text", text: said }], timestamp: Date.now() });
+            saveExternalSessionSoon();
+          }
+        }
+        return response;
+      },
+    );
+    return;
+  }
+  client.respondError(msg.id, -32601, `Unsupported Codex server request: ${msg.method}`);
+}
+
+function handleCodexNotification(msg) {
+  const method = String(msg?.method || "");
+  const params = msg?.params && typeof msg.params === "object" ? msg.params : {};
+  const active = codexActiveTurn;
+
+  if (method === "thread/tokenUsage/updated") {
+    const parsed = parseCodexTokenUsage(params);
+    if (parsed) {
+      if (active && sessionEpoch === active.turnEpoch && parsed.total) {
+        active.latestTotal = params.tokenUsage ?? params.token_usage ?? parsed.total;
+      }
+      if (!active || sessionEpoch === active.turnEpoch) {
+        if (parsed.contextTokens !== undefined) contextTokens = parsed.contextTokens;
+        if (parsed.contextWindow !== undefined) {
+          contextWindow = parsed.contextWindow;
+          if (currentModel && !currentModel.contextWindow) {
+            currentModel.contextWindow = parsed.contextWindow;
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  if (!active || active.settled) return;
+  const { stream } = active;
+
+  if (method === "turn/started") {
+    const turnId = params.turn?.id || params.turnId;
+    if (typeof turnId === "string" && turnId) active.turnId = turnId;
+    return;
+  }
+
+  if (method === "error") {
+    const retry = parseCodexTransientError(params);
+    if (retry) {
+      stream.retry(retry.attempt, retry.maxAttempts, retry.message);
+      return;
+    }
+    const errMsg = String(params.error?.message || params.message || "Codex turn failed").trim();
+    if (errMsg) active.lastFatalError = errMsg;
+    return;
+  }
+
+  if (method === "turn/completed") {
+    const turn = params.turn && typeof params.turn === "object" ? params.turn : params;
+    const status = String(turn.status || "completed").toLowerCase();
+    const errorMessage = turn.error?.message || params.error?.message || active.lastFatalError;
+    active.settled = true;
+    active.resolveDone({ status, errorMessage });
+    return;
+  }
+
+  if (method === "item/agentMessage/delta") {
+    const id = String(params.itemId || params.item_id || "msg");
+    const delta = typeof params.delta === "string" ? params.delta : "";
+    if (delta) {
+      active.streamedText.set(id, (active.streamedText.get(id) || "") + delta);
+      stream.textDelta(delta);
+    }
+    return;
+  }
+
+  if (method === "item/reasoning/textDelta" || method === "item/reasoning/summaryTextDelta") {
+    const id = String(params.itemId || params.item_id || "reasoning");
+    const delta = typeof params.delta === "string" ? params.delta : "";
+    if (delta) {
+      active.streamedReasoning.set(id, (active.streamedReasoning.get(id) || "") + delta);
+      stream.thinkDelta(delta);
+    }
+    return;
+  }
+
+  if (method === "item/reasoning/summaryPartAdded") {
+    const id = String(params.itemId || params.item_id || "reasoning");
+    const prev = active.streamedReasoning.get(id) || "";
+    if (prev && !prev.endsWith("\n")) {
+      active.streamedReasoning.set(id, `${prev}\n\n`);
+      stream.thinkDelta("\n\n");
+    }
+    return;
+  }
+
+  if (method === "item/plan/delta") {
+    const id = String(params.itemId || params.item_id || "plan");
+    const delta = typeof params.delta === "string" ? params.delta : "";
+    if (delta) {
+      active.streamedPlan.set(id, (active.streamedPlan.get(id) || "") + delta);
+      stream.textDelta(delta);
+    }
+    return;
+  }
+
+  if (method === "item/commandExecution/outputDelta" || method === "item/fileChange/outputDelta") {
+    const id = String(params.itemId || params.item_id || "");
+    const delta = typeof params.delta === "string" ? params.delta : "";
+    if (id && delta) {
+      const next = ((active.streamedToolOutput.get(id) || "") + delta).slice(-MEMORY_TOOL_OUTPUT_CHARS);
+      active.streamedToolOutput.set(id, next);
+      stream.toolUpdate(id, next);
+    }
+    return;
+  }
+
+  if (method === "item/started" || method === "item/completed") {
+    const item = params.item;
+    if (!item || typeof item !== "object") return;
+    const isCompleted = method === "item/completed";
+    const id = String(item.id || params.itemId || "item");
+    const type = String(item.type || "");
+
+    if (type === "agentMessage" || type === "agent_message") {
+      if (typeof item.text === "string" && item.text) {
+        const seen = active.streamedText.get(id) || "";
+        if (!seen) {
+          active.streamedText.set(id, item.text);
+          stream.textDelta(item.text);
+        } else if (item.text.startsWith(seen) && item.text.length > seen.length) {
+          active.streamedText.set(id, item.text);
+          stream.textDelta(item.text.slice(seen.length));
+        }
+      }
+    } else if (type === "reasoning") {
+      const full = codexReasoningText(item);
+      if (full) {
+        const seen = active.streamedReasoning.get(id) || "";
+        if (!seen) {
+          active.streamedReasoning.set(id, full);
+          stream.thinkDelta(full);
+        } else if (full.startsWith(seen) && full.length > seen.length) {
+          active.streamedReasoning.set(id, full);
+          stream.thinkDelta(full.slice(seen.length));
+        }
+      }
+    } else if (type === "commandExecution" || type === "command_execution") {
+      const cmd = Array.isArray(item.command) ? item.command.join(" ") : String(item.command || "");
+      stream.toolStart(id, "bash", { command: cmd, ...(item.cwd ? { cwd: item.cwd } : {}) });
+      if (isCompleted) {
+        const output = item.aggregatedOutput ?? item.aggregated_output ?? active.streamedToolOutput.get(id) ?? "";
+        const exitCode = item.exitCode ?? item.exit_code;
+        const isError = item.status === "failed" || item.status === "declined" || (typeof exitCode === "number" && exitCode !== 0);
+        stream.toolEnd(id, output, isError);
+      }
+    } else if (type === "fileChange" || type === "file_change") {
+      const changes = Array.isArray(item.changes) ? item.changes : [];
+      stream.toolStart(id, "edit", { path: changes.map((c) => c?.path).filter(Boolean).join(", ") || "files" });
+      if (isCompleted) {
+        const summary =
+          changes.map((c) => `${c?.kind?.type || c?.kind || "edit"}: ${c?.path || ""}`).join("\n") ||
+          active.streamedToolOutput.get(id) ||
+          "";
+        const isError = item.status === "failed" || item.status === "declined";
+        stream.toolEnd(id, summary, isError);
+      }
+    } else if (type === "mcpToolCall" || type === "mcp_tool_call") {
+      const rawName =
+        item.server === "pipi"
+          ? item.tool || "mcp"
+          : item.tool
+            ? item.server
+              ? `mcp__${item.server}__${item.tool}`
+              : item.tool
+            : "mcp";
+      stream.toolStart(id, rawName, item.arguments || {}, { isMcp: true, rawName, rawInput: item.arguments || {} });
+      if (isCompleted) {
+        if (item.error || item.status === "failed") {
+          stream.toolEnd(id, typeof item.error === "string" ? item.error : JSON.stringify(item.error || "MCP tool failed"), true);
+        } else {
+          stream.toolEnd(id, codexMcpResult(item.result), false);
+        }
+      }
+    } else if (type === "webSearch" || type === "web_search") {
+      const query = String(item.query || item.action?.query || "");
+      stream.toolStart(id, "web_search", { query });
+      if (isCompleted) {
+        const out = typeof item.result === "string" ? item.result : item.action?.url || query || "done";
+        stream.toolEnd(id, out, item.status === "failed");
+      }
+    } else if (type === "plan") {
+      if (typeof item.text === "string" && item.text) {
+        const seen = active.streamedPlan.get(id) || "";
+        if (!seen) {
+          active.streamedPlan.set(id, item.text);
+          stream.textDelta(item.text);
+        } else if (item.text.startsWith(seen) && item.text.length > seen.length) {
+          active.streamedPlan.set(id, item.text);
+          stream.textDelta(item.text.slice(seen.length));
+        }
+      }
+    } else if (type === "todoList" || type === "todo_list") {
+      stream.toolStart(id, "todo_list", {});
+      if (isCompleted) {
+        stream.toolEnd(id, codexTodoListText(item), false);
+      }
+    }
+  }
+}
+
+function handleCodexClose({ reason }) {
+  codexClient = undefined;
+  codexThreadId = undefined;
+  cancelAcpDialogs(false);
+  if (codexActiveTurn && !codexActiveTurn.settled) {
+    codexActiveTurn.settled = true;
+    codexActiveTurn.rejectDone(new Error(reason || "codex app-server closed unexpectedly"));
+  }
+}
+
+async function ensureCodexAppServer(bin) {
+  if (codexClient?.alive && codexClient.initialized) return codexClient;
+  if (Date.now() < codexAppServerFailedUntil) return undefined;
+  if (codexClientPromise) return codexClientPromise;
+
+  const starting = (async () => {
+    const mcp = codexMcpConfig();
+    const extraArgs = Array.isArray(config.extraArgs) ? config.extraArgs : [];
+    const client = createCodexAppServerClient({
+      bin,
+      cwd,
+      env: agentRuntimeEnv(mcp.env),
+      args: [...mcp.args, ...extraArgs],
+      onNotification: handleCodexNotification,
+      onServerRequest: handleCodexServerRequest,
+      onClose: (info) => {
+        if (codexClient === client) handleCodexClose(info);
+      },
+    });
+    try {
+      await client.initialize();
+      codexClient = client;
+      codexAppServerFailedUntil = 0;
+      return client;
+    } catch {
+      client.close("codex app-server initialize failed", "SIGKILL");
+      codexAppServerFailedUntil = Date.now() + CODEX_APP_SERVER_RETRY_MS;
+      return undefined;
+    }
+  })();
+
+  codexClientPromise = starting.finally(() => {
+    if (codexClientPromise === starting) codexClientPromise = undefined;
+  });
+  return codexClientPromise;
+}
+
+function adoptCodexModels(response) {
+  const { models: discovered, defaultModelId } = normalizeCodexModels(response, { agentId, zeroCost });
+  if (!discovered.length) return;
+  if (currentModel && currentModel.id !== "default" && !discovered.some((m) => m.id === currentModel.id)) {
+    discovered.push({ ...currentModel });
+  }
+  const sig = (m) => `${m.provider}/${m.id}:${m.name}:${m.reasoning}:${(m.effortLevels || []).join(",")}:${(m.input || []).join(",")}`;
+  const unchanged = availableModels.length === discovered.length && availableModels.every((m, i) => sig(m) === sig(discovered[i]));
+  if (!unchanged) {
+    availableModels.splice(0, availableModels.length, ...discovered);
+  }
+  const wanted = takeInitialModel(availableModels);
+  if (wanted) {
+    currentModel = wanted;
+  } else if (currentModel && currentModel.id !== "default") {
+    currentModel = availableModels.find((m) => m.id === currentModel.id) || availableModels.find((m) => m.id === defaultModelId) || availableModels[0];
+  } else {
+    currentModel = availableModels.find((m) => m.id === defaultModelId) || availableModels[0];
+  }
+  if (!thinkingLevelSet && currentModel?.defaultEffort && currentModel.defaultEffort !== thinkingLevel) {
+    thinkingLevel = currentModel.defaultEffort;
+    emit({ type: "thinking_level_changed", level: thinkingLevel });
+  }
+  if (!unchanged) emit({ type: "models_changed" });
+  emitCatalogSnapshot();
+}
+
+function ensureCodexCatalog() {
+  if (driver !== "codex") return Promise.resolve();
+  if (!codexCatalogPromise && Date.now() >= codexCatalogCooldownUntil) {
+    const bin = resolveDriverBinary();
+    if (!bin) return Promise.resolve();
+    codexCatalogPromise = ensureCodexAppServer(bin)
+      .then((client) => (client ? client.request("model/list", {}, 15_000) : undefined))
+      .then((res) => {
+        const list = Array.isArray(res?.data) ? res.data : Array.isArray(res?.models) ? res.models : Array.isArray(res) ? res : [];
+        if (list.length) {
+          adoptCodexModels(res);
+          codexCatalogCooldownUntil = Date.now() + CODEX_CATALOG_TTL_MS;
+        } else {
+          codexCatalogCooldownUntil = Date.now() + CODEX_CATALOG_RETRY_MS;
+        }
+      })
+      .catch(() => {
+        codexCatalogCooldownUntil = Date.now() + CODEX_CATALOG_RETRY_MS;
+      })
+      .finally(() => {
+        codexCatalogPromise = undefined;
+      });
+  }
+  return codexCatalogPromise ?? Promise.resolve();
+}
+
+async function ensureCodexThread(client, turnEpoch) {
+  if (codexThreadId && codexThreadId === nativeThreadId) return codexThreadId;
+  const policy = codexRuntimePolicy(runtimeMode);
+  const threadParams = {
+    cwd,
+    approvalPolicy: policy.approvalPolicy,
+    sandbox: policy.sandbox,
+    serviceName: "pipi",
+    ...(currentModel?.id && currentModel.id !== "default" ? { model: currentModel.id } : {}),
+    ...(hasPipiMcp() ? { developerInstructions: EXTERNAL_ORCHESTRATION_PROMPT } : {}),
+  };
+  if (nativeThreadId) {
+    try {
+      const resumed = await client.request("thread/resume", { threadId: nativeThreadId, ...threadParams }, 20_000);
+      const id = resumed?.thread?.id || resumed?.threadId || nativeThreadId;
+      codexThreadId = String(id);
+      if (sessionEpoch === turnEpoch) nativeThreadId = codexThreadId;
+      return codexThreadId;
+    } catch {
+      // Thread not found or incompatible on disk — start a fresh thread cleanly.
+    }
+  }
+  const started = await client.request("thread/start", threadParams, 20_000);
+  const id = started?.thread?.id || started?.threadId;
+  if (typeof id !== "string" || !id) {
+    throw new Error("codex app-server thread/start did not return a thread id");
+  }
+  codexThreadId = id;
+  if (sessionEpoch === turnEpoch) {
+    nativeThreadId = id;
+    usageBaseline = { thread: id, input: 0, cached: 0, output: 0 };
+  }
+  return id;
+}
+
+async function runCodexAppServerTurn(client, promptText, images, turnEpoch) {
+  const threadId = await ensureCodexThread(client, turnEpoch);
+  const imagePaths = await materializeCodexImagePaths(images);
+  const policy = codexRuntimePolicy(runtimeMode);
+  const effort = thinkingLevelSet ? normalizeCodexEffort(thinkingLevel, currentModel?.effortLevels) : undefined;
+  const turnParams = {
+    threadId,
+    input: buildCodexTurnInput(promptText, imagePaths),
+    cwd,
+    approvalPolicy: policy.approvalPolicy,
+    sandboxPolicy: policy.sandboxPolicy,
+    ...(currentModel?.id && currentModel.id !== "default" ? { model: currentModel.id } : {}),
+    ...(effort ? { effort } : {}),
+  };
+
+  const stream = makeTurnStreamHelper(turnEpoch);
+  let resolveDone;
+  let rejectDone;
+  const done = new Promise((resolve, reject) => {
+    resolveDone = resolve;
+    rejectDone = reject;
+  });
+
+  const active = {
+    turnEpoch,
+    threadId,
+    turnId: undefined,
+    stream,
+    done,
+    resolveDone,
+    rejectDone,
+    settled: false,
+    latestTotal: undefined,
+    lastFatalError: undefined,
+    streamedText: new Map(),
+    streamedReasoning: new Map(),
+    streamedPlan: new Map(),
+    streamedToolOutput: new Map(),
+    canSteer() {
+      return Boolean(this.turnId && client.alive && !this.settled);
+    },
+    async steer() {
+      if (!this.canSteer()) return false;
+      const next = dequeueNextTurn();
+      if (!next) return false;
+      emit({
+        type: "queue_update",
+        steering: queuedSteering.map((q) => q.text),
+        followUp: queuedFollowUp.map((q) => q.text),
+      });
+      const steerImagePaths = await materializeCodexImagePaths(next.images);
+      try {
+        await client.request(
+          "turn/steer",
+          {
+            threadId,
+            expectedTurnId: this.turnId,
+            input: buildCodexTurnInput(next.text, steerImagePaths),
+          },
+          15_000,
+        );
+        const steerMsg = { role: "user", content: [{ type: "text", text: next.text }, ...next.images], timestamp: Date.now() };
+        if (sessionEpoch === turnEpoch) {
+          messages.push(steerMsg);
+          saveExternalSessionSoon();
+          emit({ type: "message_start", message: steerMsg });
+          emit({ type: "message_end", message: steerMsg });
+        }
+        return true;
+      } catch {
+        queuedSteering.unshift(next);
+        emit({
+          type: "queue_update",
+          steering: queuedSteering.map((q) => q.text),
+          followUp: queuedFollowUp.map((q) => q.text),
+        });
+        return false;
+      }
+    },
+  };
+  codexActiveTurn = active;
+
+  try {
+    const startRes = await client.request("turn/start", turnParams, 30_000);
+    const startedTurnId = startRes?.turn?.id || startRes?.turnId;
+    if (typeof startedTurnId === "string" && startedTurnId && !active.turnId) {
+      active.turnId = startedTurnId;
+    }
+    if (abortRequested && active.turnId) {
+      client.request("turn/interrupt", { threadId, turnId: active.turnId }, 5_000).catch(() => undefined);
+    }
+    const outcome = await done;
+    if (sessionEpoch === turnEpoch && active.latestTotal) {
+      const known = usageBaseline?.thread === threadId ? usageBaseline : undefined;
+      const read = codexTurnPart(active.latestTotal, known, currentModel?.id || "");
+      if (read) {
+        if (known) stream.usage(read.part);
+        usageBaseline = { thread: threadId, ...read.total };
+      }
+    }
+    const aborted = abortRequested || outcome.status === "interrupted";
+    const failed = !aborted && outcome.status === "failed";
+    stream.finish(aborted ? "aborted" : failed ? "error" : "stop", failed ? outcome.errorMessage || "Codex turn failed" : undefined);
+  } catch (err) {
+    if (sessionEpoch === turnEpoch && active.latestTotal) {
+      const known = usageBaseline?.thread === threadId ? usageBaseline : undefined;
+      const read = codexTurnPart(active.latestTotal, known, currentModel?.id || "");
+      if (read) {
+        if (known) stream.usage(read.part);
+        usageBaseline = { thread: threadId, ...read.total };
+      }
+    }
+    const aborted = abortRequested && !steerInterrupt;
+    stream.finish(aborted ? "aborted" : "error", !aborted ? (err instanceof Error ? err.message : String(err)) : undefined);
+  } finally {
+    cancelAcpDialogs();
+    if (codexActiveTurn === active) codexActiveTurn = undefined;
+  }
+}
+
+async function runCodexExecTurn(bin, promptText, images = [], turnEpoch = sessionEpoch) {
+  const resumed = !!nativeThreadId;
+  const mcp = codexMcpConfig();
+  const imagePaths = await materializeCodexImagePaths(images);
+  const args = codexExecArgs({
+    nativeThreadId,
+    modelId: currentModel?.id,
+    thinkingLevel,
+    thinkingLevelSet,
+    supportedEfforts: currentModel?.effortLevels,
+    runtimeMode,
+    mcpArgs: mcp.args,
+    imagePaths,
+    extraArgs: Array.isArray(config.extraArgs) ? config.extraArgs : [],
+  });
 
   const stream = makeTurnStreamHelper(turnEpoch);
   let completed = false;
-  const { code, stderr } = await spawnJsonlProcess(bin, args, mcpChildEnv, (rec) => {
-    const t = String(rec.type || "");
-    if (t === "thread.started" && rec.thread_id) {
-      if (sessionEpoch === turnEpoch) {
-        nativeThreadId = rec.thread_id;
-        // A thread begun here starts from nothing: its total is all this session's.
-        if (!resumed) usageBaseline = { thread: nativeThreadId, input: 0, cached: 0, output: 0 };
-      }
-    } else if ((t === "item.started" || t === "item.updated" || t === "item.completed") && rec.item) {
-      const item = rec.item;
-      const id = item.id || "item";
-      if (item.type === "reasoning" && t === "item.completed" && item.text) {
-        stream.thinkDelta(item.text);
-      } else if (item.type === "agent_message" && typeof item.text === "string") {
-        const delta = item.text.startsWith(stream.textBuf) ? item.text.slice(stream.textBuf.length) : item.text;
-        stream.textDelta(delta);
-      } else if (item.type === "command_execution") {
-        stream.toolStart(id, "bash", { command: item.command || "" });
-        if (t === "item.completed") stream.toolEnd(id, item.aggregated_output || "", (item.exit_code ?? 0) !== 0);
-      } else if (item.type === "file_change") {
-        const changes = Array.isArray(item.changes) ? item.changes : [];
-        stream.toolStart(id, "edit", { path: changes.map((c) => c.path).join(", ") || "files" });
-        if (t === "item.completed") stream.toolEnd(id, changes.map((c) => `${c.kind || "edit"}: ${c.path || ""}`).join("\n"), false);
-      } else if (item.type === "mcp_tool_call") {
-        stream.toolStart(id, item.tool || "mcp", item.arguments || {});
-        if (t === "item.completed") {
-          if (item.error) stream.toolEnd(id, JSON.stringify(item.error), true);
-          else stream.toolEnd(id, normalizeMcpResultPayload(item.result), false);
+  const { code, stderr } = await spawnJsonlProcess(
+    bin,
+    args,
+    mcp.env,
+    (rec) => {
+      const t = String(rec.type || "");
+      if (t === "thread.started" && rec.thread_id) {
+        if (sessionEpoch === turnEpoch) {
+          nativeThreadId = rec.thread_id;
+          // A thread begun here starts from nothing: its total is all this session's.
+          if (!resumed) usageBaseline = { thread: nativeThreadId, input: 0, cached: 0, output: 0 };
         }
-      }
-    } else if (t === "turn.completed") {
-      completed = true;
-      if (sessionEpoch === turnEpoch) {
-        // A turn interrupted before this record is not lost: the thread's total still holds it for the next reading.
-        const known = usageBaseline?.thread === nativeThreadId ? usageBaseline : undefined;
-        const read = codexTurnPart(rec.usage, known);
-        if (read) {
-          // A thread resumed with nothing to measure against (a session saved before
-          // usage was read per turn): its total is mostly earlier turns, so this one
-          // goes uncounted rather than counted many times over.
-          if (known) stream.usage(read.part);
-          usageBaseline = { thread: nativeThreadId, ...read.total };
+      } else if ((t === "item.started" || t === "item.updated" || t === "item.completed") && rec.item) {
+        const item = rec.item;
+        const id = item.id || "item";
+        if (item.type === "reasoning" && t === "item.completed") {
+          const text = codexReasoningText(item);
+          if (text) stream.thinkDelta(text);
+        } else if ((item.type === "agent_message" || item.type === "agentMessage") && typeof item.text === "string") {
+          const delta = item.text.startsWith(stream.textBuf) ? item.text.slice(stream.textBuf.length) : item.text;
+          stream.textDelta(delta);
+        } else if (item.type === "command_execution" || item.type === "commandExecution") {
+          const cmd = Array.isArray(item.command) ? item.command.join(" ") : item.command || "";
+          stream.toolStart(id, "bash", { command: cmd });
+          if (t === "item.completed") {
+            const output = item.aggregated_output ?? item.aggregatedOutput ?? "";
+            const exitCode = item.exit_code ?? item.exitCode ?? 0;
+            stream.toolEnd(id, output, exitCode !== 0);
+          }
+        } else if (item.type === "file_change" || item.type === "fileChange") {
+          const changes = Array.isArray(item.changes) ? item.changes : [];
+          stream.toolStart(id, "edit", { path: changes.map((c) => c.path).join(", ") || "files" });
+          if (t === "item.completed") {
+            stream.toolEnd(id, changes.map((c) => `${c.kind?.type || c.kind || "edit"}: ${c.path || ""}`).join("\n"), false);
+          }
+        } else if (item.type === "mcp_tool_call" || item.type === "mcpToolCall") {
+          stream.toolStart(id, item.tool || "mcp", item.arguments || {});
+          if (t === "item.completed") {
+            if (item.error) stream.toolEnd(id, typeof item.error === "string" ? item.error : JSON.stringify(item.error), true);
+            else stream.toolEnd(id, codexMcpResult(item.result), false);
+          }
+        } else if (item.type === "web_search" || item.type === "webSearch") {
+          const query = String(item.query || item.action?.query || "");
+          stream.toolStart(id, "web_search", { query });
+          if (t === "item.completed") stream.toolEnd(id, typeof item.result === "string" ? item.result : query || "done", false);
+        } else if (item.type === "todo_list" || item.type === "todoList") {
+          stream.toolStart(id, "todo_list", {});
+          if (t === "item.completed") stream.toolEnd(id, codexTodoListText(item), false);
+        } else if (item.type === "plan" && t === "item.completed" && typeof item.text === "string" && item.text) {
+          const delta = item.text.startsWith(stream.textBuf) ? item.text.slice(stream.textBuf.length) : item.text;
+          stream.textDelta(delta);
         }
+      } else if (t === "turn.completed") {
+        completed = true;
+        if (sessionEpoch === turnEpoch) {
+          // A turn interrupted before this record is not lost: the thread's total still holds it for the next reading.
+          const known = usageBaseline?.thread === nativeThreadId ? usageBaseline : undefined;
+          const read = codexTurnPart(rec.usage, known, currentModel?.id || "");
+          if (read) {
+            // A thread resumed with nothing to measure against (a session saved before
+            // usage was read per turn): its total is mostly earlier turns, so this one
+            // goes uncounted rather than counted many times over.
+            if (known) stream.usage(read.part);
+            usageBaseline = { thread: nativeThreadId, ...read.total };
+          }
+        }
+        stream.finish(abortRequested ? "aborted" : "stop");
+      } else if (t === "error") {
+        const retry = parseCodexTransientError(rec);
+        if (retry) {
+          stream.retry(retry.attempt, retry.maxAttempts, retry.message);
+        } else {
+          completed = true;
+          const msg = rec.error?.message || rec.message || stderr || "Codex turn failed";
+          stream.finish("error", msg);
+        }
+      } else if (t === "turn.failed") {
+        completed = true;
+        const msg = rec.error?.message || rec.message || stderr || "Codex turn failed";
+        stream.finish("error", msg);
       }
-      stream.finish(abortRequested ? "aborted" : "stop");
-    } else if (t === "turn.failed" || t === "error") {
-      completed = true;
-      const msg = rec.error?.message || rec.message || stderr || "Codex turn failed";
-      stream.finish("error", msg);
-    }
-  });
+    },
+    promptText,
+  );
   if (!completed) {
     stream.finish(abortRequested ? "aborted" : code === 0 ? "stop" : "error", code !== 0 && !abortRequested ? stderr || `Codex exited with code ${code}` : undefined);
   }
+}
+
+async function runCodexTurn(bin, promptText, images = [], turnEpoch = sessionEpoch) {
+  const client = await ensureCodexAppServer(bin);
+  if (client?.alive && client.initialized) {
+    await runCodexAppServerTurn(client, promptText, images, turnEpoch);
+    return;
+  }
+  await runCodexExecTurn(bin, promptText, images, turnEpoch);
 }
 
 async function runOpenCodeTurn(bin, promptText, turnEpoch = sessionEpoch) {
@@ -4063,7 +4760,9 @@ function finishAcpDialog(id, answer, reply = true) {
   if (!pending) return;
   pendingUiRequests.delete(id);
   if (reply) {
-    acpWrite({ jsonrpc: "2.0", id: pending.requestId, result: pending.resultOf(answer ?? { cancelled: true }) });
+    const result = pending.resultOf(answer ?? { cancelled: true });
+    if (typeof pending.reply === "function") pending.reply(result);
+    else acpWrite({ jsonrpc: "2.0", id: pending.requestId, result });
   }
   // Other windows and later attachments must see the dismissal too.
   emit({ type: "extension_ui_request", id, method: "dismiss" });
@@ -5056,8 +5755,8 @@ async function discoverAcpCatalog() {
  * ACP_DISCOVERY_WAIT_MS; a late answer still lands via `models_changed`.
  */
 async function discoverCatalog() {
-  if (driver === "claude") {
-    const probe = ensureClaudeCatalog();
+  if (driver === "claude" || driver === "codex") {
+    const probe = driver === "claude" ? ensureClaudeCatalog() : ensureCodexCatalog();
     if (catalogSeededFromCache) return;
     let timer;
     await Promise.race([
@@ -5118,6 +5817,7 @@ async function changeSession(apply) {
     sessionEpoch++;
     const changedAt = sessionEpoch;
     acpReset = true;
+    codexThreadId = undefined;
     if (acpRoundEpoch !== undefined) {
       const timer = setTimeout(() => {
         if (acpRoundEpoch !== undefined && acpRoundEpoch < changedAt) dropAcpPeer("ACP negotiation cancelled for session change");
@@ -5169,9 +5869,14 @@ async function handleCommand(cmd) {
         if (Array.isArray(cachedThinkingLevels) && cachedThinkingLevels.length) return { levels: cachedThinkingLevels };
         return { levels: ["off"] };
       }
-      if (driver === "claude" && currentModel?.reasoning) {
-        const efforts = Array.isArray(currentModel.effortLevels) && currentModel.effortLevels.length ? currentModel.effortLevels : ["low", "medium", "high"];
-        return { levels: [...new Set(["off", ...efforts])] };
+      if ((driver === "claude" || driver === "codex") && currentModel?.reasoning) {
+        const fallback = driver === "codex" ? ["low", "medium", "high", "xhigh"] : ["low", "medium", "high"];
+        const efforts = Array.isArray(currentModel.effortLevels) && currentModel.effortLevels.length ? currentModel.effortLevels : fallback;
+        const hasZero = efforts.includes("off") || efforts.includes("none");
+        return { levels: hasZero ? [...new Set(efforts)] : [...new Set(["off", ...efforts])] };
+      }
+      if (driver === "codex" && Array.isArray(cachedThinkingLevels) && cachedThinkingLevels.length) {
+        return { levels: cachedThinkingLevels };
       }
       return { levels: currentModel?.reasoning ? ["off", "low", "medium", "high"] : ["off"] };
     case "prewarm": {
@@ -5191,6 +5896,10 @@ async function handleCommand(cmd) {
       if (driver === "claude") {
         await ensureClaudeCatalog();
         return { ready: true, modelsCount: availableModels.length };
+      }
+      if (driver === "codex") {
+        await ensureCodexCatalog();
+        return { ready: Boolean(codexClient?.initialized) || availableModels.length > 0, modelsCount: availableModels.length };
       }
       if (driver === "acp") {
         const bin = resolveDriverBinary();
@@ -5270,6 +5979,11 @@ async function handleCommand(cmd) {
           if (acpDeferred?.onSteer) {
             emit({ type: "queue_update", steering: queuedSteering.map((q) => q.text), followUp: queuedFollowUp.map((q) => q.text) });
             acpDeferred.onSteer();
+            return { disposition: "queued" };
+          }
+          if (codexActiveTurn?.canSteer()) {
+            emit({ type: "queue_update", steering: queuedSteering.map((q) => q.text), followUp: queuedFollowUp.map((q) => q.text) });
+            void codexActiveTurn.steer();
             return { disposition: "queued" };
           }
           if (canSteerRestart()) {
@@ -5587,6 +6301,9 @@ function hydrateCatalogFromDisk() {
     if (driver === "claude" && catalogSeededFromCache && updatedAt > 0 && Date.now() - updatedAt < SHARED_CATALOG_TTL_MS) {
       claudeCatalogCooldownUntil = updatedAt + SHARED_CATALOG_TTL_MS;
     }
+    if (driver === "codex" && catalogSeededFromCache && updatedAt > 0 && Date.now() - updatedAt < SHARED_CATALOG_TTL_MS) {
+      codexCatalogCooldownUntil = updatedAt + SHARED_CATALOG_TTL_MS;
+    }
   } catch {}
 }
 
@@ -5597,6 +6314,7 @@ if (driver === "claude") void ensureClaudeCatalog();
 
 function shutdownBridge() {
   clearSwarmWatchTimer();
+  if (codexClient) dropCodexAppServer("external-agent shutdown");
   if (acpChild) killProcessTree(acpChild, "SIGKILL");
   if (activeChild) killProcessTree(activeChild, "SIGKILL");
 }

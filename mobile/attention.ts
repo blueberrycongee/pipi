@@ -8,12 +8,15 @@ import { currentDaemonId, daemonSessions, openDaemonSession, openFile, pendingSe
 import { openConversation } from "./nav";
 
 /**
- * The phone's way of saying a session out of sight did something: a session
- * the daemon runs while the user watches another one finishing or coming back
- * with a question. In front it is a tap of the haptics, the live summary on
- * the top chrome, and a one-tap jump banner for approvals/failures; while pipi
- * is away it is a system notification — off until the user asks for it in
- * Settings (`setAttentionAlerts`), since a phone asks permission for those.
+ * The phone's way of saying another Super Agent out of sight did something: a
+ * Super Agent the daemon runs while the user watches another one finishing or
+ * coming back with a question. In front it is a tap of the haptics and the
+ * quiet unread mark on the back button; while pipi is away it is a system
+ * notification — off until the user asks for it in Settings
+ * (`setAttentionAlerts`), since a phone asks permission for those.
+ *
+ * Background coding subtasks spawned by a Super Agent never leak into mobile
+ * badges, banners, or system notifications.
  *
  * Pressing a notification opens the session it came from, even when it is the
  * press that launched the app: the listener is installed the moment the
@@ -23,8 +26,6 @@ import { openConversation } from "./nav";
 const KEY = "pipi.mobile.attention.v1";
 const alerts = signal(false);
 const permission = signal<"default" | "granted" | "denied" | "unavailable" | undefined>(undefined);
-/** Dismissed foreground alerts keyed by session id -> alert kind (`"blocked" | "failed"`). */
-const dismissedAlerts = signal<Record<string, "blocked" | "failed">>({});
 let loaded = false;
 
 /** Whether session notifications are on (the stored choice; the system may still refuse them). */
@@ -37,16 +38,10 @@ export interface AttentionSummary {
   working: DaemonSession[];
   failed: DaemonSession[];
   unread: DaemonSession[];
-  /** Background sessions needing human attention (blocked + failed + unread). */
+  /** Background Super Agents needing human attention (blocked + unread). */
   totalAttention: number;
-  /** Highest-priority background attention kind for badges. */
-  topKind: "blocked" | "failed" | "unread" | undefined;
-}
-
-export interface ForegroundAlert {
-  id: string;
-  kind: "blocked" | "failed";
-  session: DaemonSession;
+  /** Highest-priority background attention kind for badges (`blocked` or `unread`). */
+  topKind: "blocked" | "unread" | undefined;
 }
 
 function ensureLoaded() {
@@ -84,7 +79,7 @@ function isOpen(session: DaemonSession, openId: string | undefined, openPath: st
   return session.id === openId || (session.file !== undefined && session.file === openPath);
 }
 
-/** Pure summary of background daemon sessions (excluding the open session). */
+/** Pure summary of background Super Agent sessions (excluding the open session and non-persona subtasks). */
 export function summarizeAttention(
   list: readonly DaemonSession[],
   openId: string | undefined,
@@ -95,18 +90,19 @@ export function summarizeAttention(
   const failed: DaemonSession[] = [];
   const unread: DaemonSession[] = [];
   for (const session of list) {
+    if (session.persona !== true) continue;
     if (isOpen(session, openId, openPath)) continue;
     if (session.status === "blocked") blocked.push(session);
     else if (session.status === "failed" || session.status === "interrupted") failed.push(session);
     else if (session.status === "working") working.push(session);
     else if (session.unread) unread.push(session);
   }
-  const totalAttention = blocked.length + failed.length + unread.length;
-  const topKind = blocked.length > 0 ? "blocked" : failed.length > 0 ? "failed" : unread.length > 0 ? "unread" : undefined;
+  const totalAttention = blocked.length + unread.length;
+  const topKind = blocked.length > 0 ? "blocked" : unread.length > 0 ? "unread" : undefined;
   return { blocked, working, failed, unread, totalAttention, topKind };
 }
 
-/** Single reactive source of truth for background sessions needing attention or actively running. */
+/** Single reactive source of truth for background Super Agents needing attention or actively running. */
 export const attentionSummary = computed<AttentionSummary>(() => {
   const list = daemonSessions();
   const openId = pendingSession()?.daemonId ?? currentDaemonId();
@@ -114,81 +110,25 @@ export const attentionSummary = computed<AttentionSummary>(() => {
   return summarizeAttention(list, openId, openPath);
 });
 
-const ACTIVE_RANK: Record<string, number> = {
-  blocked: 0,
-  failed: 1,
-  interrupted: 1,
-  working: 2,
-};
-
-/**
- * All active daemon sessions (`blocked`, `failed`/`interrupted`, `working`, or
- * `unread`), sorted by urgency (`blocked` → `failed` → `working` → `unread`),
- * then most recently active. Used by the Drawer's pinned Active strip and the
- * Active Agents bottom sheet.
- */
-export const activeDaemonSessions = computed<DaemonSession[]>(() => {
-  const list = daemonSessions().filter(
-    (s) => s.status === "blocked" || s.status === "failed" || s.status === "interrupted" || s.status === "working" || s.unread,
-  );
-  return [...list].sort((a, b) => {
-    const ra = ACTIVE_RANK[a.status] ?? 3;
-    const rb = ACTIVE_RANK[b.status] ?? 3;
-    if (ra !== rb) return ra - rb;
-    return (b.lastActive || 0) - (a.lastActive || 0);
-  });
-});
-
-/** Highest-priority undismissed foreground alert (background session needing approval or failed). */
-export const activeAlert = computed<ForegroundAlert | undefined>(() => {
-  const summary = attentionSummary();
-  const dismissed = dismissedAlerts();
-  for (const session of summary.blocked) {
-    if (dismissed[session.id] !== "blocked") return { id: session.id, kind: "blocked", session };
-  }
-  for (const session of summary.failed) {
-    if (dismissed[session.id] !== "failed") return { id: session.id, kind: "failed", session };
-  }
-  return undefined;
-});
-
-/** Dismisses the floating foreground alert banner for `id` while preserving drawer & button badges. */
-export function dismissAlert(id: string): void {
-  const current = untracked(activeAlert);
-  const summary = untracked(attentionSummary);
-  const kind: "blocked" | "failed" =
-    current?.id === id
-      ? current.kind
-      : summary.blocked.some((s) => s.id === id)
-        ? "blocked"
-        : "failed";
-  dismissedAlerts.update((map) => ({ ...map, [id]: kind }));
-}
-
 function nameOf(session: DaemonSession) {
   return session.title.trim() || tr("A session", "一个会话");
 }
 
-/** A soft tap while the app is in front; the banner and the sessions button's mark are the visible part. */
-function tap(kind: "blocked" | "failed" | "unread") {
+/** A soft tap while the app is in front; the back button's unread mark is the visible part. */
+function tap(kind: "blocked" | "unread") {
   try {
-    Haptics.notification(kind === "unread" ? "success" : kind === "blocked" ? "warning" : "error");
+    Haptics.notification(kind === "unread" ? "success" : "warning");
   } catch {
     // A build without haptics says nothing.
   }
 }
 
 /** A banner while the app is away, when the user asked for them and the system allows it. */
-function banner(session: DaemonSession, kind: "blocked" | "failed" | "unread") {
+function banner(session: DaemonSession, kind: "blocked" | "unread") {
   if (!alerts() || untracked(permission) === "denied") return;
   const name = nameOf(session);
   const title = name;
-  const body =
-    kind === "blocked"
-      ? tr("Needs your approval", "需要你的确认")
-      : kind === "failed"
-        ? tr("Run failed", "运行失败")
-        : tr("Reply ready", "回复已完成");
+  const body = kind === "blocked" ? tr("Needs your approval", "需要你的确认") : tr("Reply ready", "回复已完成");
   void Notifications.show({ id: `pipi-session:${session.id}`, title, body }).catch(() => undefined);
 }
 
@@ -236,14 +176,13 @@ export function watchAttention() {
   try {
     cleanup(() => {
       watching = false;
-      dismissedAlerts.set({});
     });
   } catch {
     // No owner to die with: it watches for good.
   }
   ensureLoaded();
 
-  const known = new Map<string, { blocked: boolean; failed: boolean; unread: boolean }>();
+  const known = new Map<string, { blocked: boolean; unread: boolean }>();
   let seeded = false;
   let lastBadge = -1;
   effect(() => {
@@ -252,31 +191,17 @@ export function watchAttention() {
     const openPath = openFile();
     const on = alerts();
     untracked(() => {
-      const next = new Map<string, { blocked: boolean; failed: boolean; unread: boolean }>();
+      const next = new Map<string, { blocked: boolean; unread: boolean }>();
       const front = lifecycle() === "active";
-      const prevDismissed = dismissedAlerts();
-      let dismissedChanged = false;
-      const nextDismissed: Record<string, "blocked" | "failed"> = { ...prevDismissed };
 
       for (const session of list) {
+        if (session.persona !== true) continue;
         const status = session.status;
         const now = {
           blocked: status === "blocked",
-          failed: status === "failed" || status === "interrupted",
           unread: session.unread && status !== "working" && status !== "blocked" && status !== "failed" && status !== "interrupted",
         };
         next.set(session.id, now);
-
-        // Clear any prior dismissal once a session leaves that state or becomes open,
-        // so a subsequent approval request surfaces freshly.
-        const dismissedKind = nextDismissed[session.id];
-        if (dismissedKind) {
-          const stillSame = (dismissedKind === "blocked" && now.blocked) || (dismissedKind === "failed" && now.failed);
-          if (!stillSame || isOpen(session, openId, openPath)) {
-            delete nextDismissed[session.id];
-            dismissedChanged = true;
-          }
-        }
 
         if (!seeded || isOpen(session, openId, openPath)) continue;
         const was = known.get(session.id);
@@ -284,34 +209,23 @@ export function watchAttention() {
         const kind =
           now.blocked && !was.blocked
             ? "blocked"
-            : now.failed && !was.failed
-              ? "failed"
-              : now.unread && !was.unread
-                ? "unread"
-                : undefined;
+            : now.unread && !was.unread
+              ? "unread"
+              : undefined;
         if (kind) {
           // Ordinary replies only update the row and unread count while the app
-          // is in front; approvals and failures are the haptic interruptions.
+          // is in front; approvals are the haptic interruptions.
           if (front) {
             if (kind !== "unread") tap(kind);
           } else banner(session, kind);
         }
       }
 
-      // Drop dismissed records for sessions removed from the daemon.
-      for (const id of Object.keys(nextDismissed)) {
-        if (!next.has(id)) {
-          delete nextDismissed[id];
-          dismissedChanged = true;
-        }
-      }
-      if (dismissedChanged) dismissedAlerts.set(nextDismissed);
-
       known.clear();
       for (const [id, state] of next) known.set(id, state);
       seeded = true;
       const summary = summarizeAttention(list, openId, openPath);
-      const badge = on ? summary.totalAttention : 0;
+      const badge = on ? summary.blocked.length + summary.unread.length : 0;
       if (badge !== lastBadge) {
         lastBadge = badge;
         void Notifications.setBadge(badge).catch(() => undefined);

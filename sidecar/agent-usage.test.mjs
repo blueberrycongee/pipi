@@ -2,7 +2,10 @@
 // engines' own, captured from real runs (Claude Code 2.1, Devin and Antigravity
 // over ACP) or taken from their documented record shapes (Codex, OpenCode, Cursor).
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import { tempDir } from "../tests/node-temp.mjs";
 import {
   ZERO_USAGE,
   acpCostPart,
@@ -10,10 +13,12 @@ import {
   acpPromptPart,
   claudeAssistantSample,
   claudeResultParts,
+  codexContextUsage,
   codexTurnPart,
   cursorResultPart,
   dropLegacyUsage,
   fromUsage,
+  isBlank,
   openCodeStepPart,
   tally,
   toUsage,
@@ -92,6 +97,128 @@ test("Codex: turn.completed is the thread's running total, cached tokens inside 
   const restarted = codexTurnPart({ input_tokens: 500, cached_input_tokens: 0, output_tokens: 20 }, second.total);
   assert.deepEqual(kinds(restarted.part), { input: 500, output: 20, cacheRead: 0, cacheWrite: 0 });
   assert.equal(codexTurnPart(undefined, first.total), undefined);
+  assert.equal(codexTurnPart({}, first.total), undefined);
+});
+
+test("Codex app-server: thread/tokenUsage/updated camelCase totals dedupe repeats and track last context window", () => {
+  const step1 = {
+    threadId: "thr_1",
+    turnId: "turn_1",
+    tokenUsage: {
+      total: { totalTokens: 12300, inputTokens: 12000, cachedInputTokens: 9000, outputTokens: 300, reasoningOutputTokens: 120 },
+      last: { totalTokens: 12300, inputTokens: 12000, cachedInputTokens: 9000, outputTokens: 300, reasoningOutputTokens: 120 },
+      modelContextWindow: 272000,
+    },
+  };
+  const first = codexTurnPart(step1, { input: 0, cached: 0, output: 0 }, "gpt-5.4");
+  assert.deepEqual(kinds(first.part), { input: 3000, output: 300, cacheRead: 9000, cacheWrite: 0 });
+  assert.equal(first.part.model, "gpt-5.4");
+  assert.equal(first.part.priced, false);
+
+  // Duplicate notification with identical cumulative total adds zero tokens (no double-counting).
+  const dup = codexTurnPart(step1, first.total, "gpt-5.4");
+  assert.equal(isBlank(dup.part), true);
+  assert.equal(toUsage([dup.part]), ZERO_USAGE);
+
+  // Null/empty tokenUsage ticks never reset the baseline.
+  assert.equal(codexTurnPart({ threadId: "thr_1", tokenUsage: null }, first.total), undefined);
+  assert.equal(codexTurnPart({ total: null }, first.total), undefined);
+
+  // Second step in the same thread adds only the incremental delta, while context usage reads `last`.
+  const step2 = {
+    threadId: "thr_1",
+    turnId: "turn_2",
+    tokenUsage: {
+      total: { totalTokens: 31800, inputTokens: 31000, cachedInputTokens: 25000, outputTokens: 800, reasoningOutputTokens: 300 },
+      last: { totalTokens: 19500, inputTokens: 19000, cachedInputTokens: 16000, outputTokens: 500, reasoningOutputTokens: 180 },
+      modelContextWindow: 272000,
+    },
+  };
+  const second = codexTurnPart(step2, dup.total, "gpt-5.4");
+  assert.deepEqual(kinds(second.part), { input: 3000, output: 500, cacheRead: 16000, cacheWrite: 0 });
+  const ctx = codexContextUsage(step2);
+  assert.equal(ctx?.tokens, 19500);
+  assert.equal(ctx?.contextWindow, 272000);
+  assert.ok(Math.abs((ctx?.percent ?? 0) - (19500 / 272000) * 100) < 1e-9);
+
+  // Custom OpenAI-compatible provider that leaves reasoning out of outputTokens (totalTokens = input + output + reasoning).
+  const separateReasoning = codexTurnPart(
+    { totalTokens: 1500, inputTokens: 1000, cachedInputTokens: 400, outputTokens: 200, reasoningOutputTokens: 300 },
+    { input: 0, cached: 0, output: 0 },
+  );
+  assert.deepEqual(kinds(separateReasoning.part), { input: 600, output: 500, cacheRead: 400, cacheWrite: 0 });
+});
+
+test("Codex rollout session JSONL: event_msg token_count skips null info and repeated snapshots without double-counting", () => {
+  const dir = tempDir("pipi-codex-usage-");
+  const rollout = path.join(dir, "rollout-2026-12-07.jsonl");
+  const records = [
+    { type: "session_meta", payload: { id: "sess_codex_1", cwd: "/tmp/repo" } },
+    { type: "event_msg", payload: { type: "token_count", info: null, rate_limits: { primary: { used_percent: 5 } } } },
+    {
+      type: "event_msg",
+      payload: {
+        type: "token_count",
+        info: {
+          total_token_usage: { input_tokens: 8000, cached_input_tokens: 6000, output_tokens: 250, reasoning_output_tokens: 100, total_tokens: 8250 },
+          last_token_usage: { input_tokens: 8000, cached_input_tokens: 6000, output_tokens: 250, reasoning_output_tokens: 100, total_tokens: 8250 },
+          model_context_window: 272000,
+        },
+      },
+    },
+    // Repeated identical token_count snapshot (emitted when rate limits refresh).
+    {
+      type: "event_msg",
+      payload: {
+        type: "token_count",
+        info: {
+          total_token_usage: { input_tokens: 8000, cached_input_tokens: 6000, output_tokens: 250, reasoning_output_tokens: 100, total_tokens: 8250 },
+          last_token_usage: { input_tokens: 8000, cached_input_tokens: 6000, output_tokens: 250, reasoning_output_tokens: 100, total_tokens: 8250 },
+          model_context_window: 272000,
+        },
+      },
+    },
+    { type: "event_msg", payload: { type: "agent_message", message: "done" } },
+    {
+      type: "event_msg",
+      payload: {
+        type: "token_count",
+        info: {
+          total_token_usage: { input_tokens: 18500, cached_input_tokens: 15000, output_tokens: 600, reasoning_output_tokens: 220, total_tokens: 19100 },
+          last_token_usage: { input_tokens: 10500, cached_input_tokens: 9000, output_tokens: 350, reasoning_output_tokens: 120, total_tokens: 10850 },
+          model_context_window: 272000,
+        },
+      },
+    },
+  ];
+  fs.writeFileSync(rollout, `${records.map((rec) => JSON.stringify(rec)).join("\n")}\n`);
+
+  let baseline = { input: 0, cached: 0, output: 0 };
+  const parts = [];
+  let lastCtx;
+  for (const line of fs.readFileSync(rollout, "utf8").split("\n").filter(Boolean)) {
+    const rec = JSON.parse(line);
+    const read = codexTurnPart(rec, baseline, "gpt-5.3-codex");
+    if (read) {
+      baseline = read.total;
+      if (!isBlank(read.part)) parts.push(read.part);
+    }
+    const ctx = codexContextUsage(rec);
+    if (ctx) lastCtx = ctx;
+  }
+
+  assert.equal(parts.length, 2);
+  const totalUsage = toUsage(parts);
+  assert.equal(totalUsage.input, 3500);
+  assert.equal(totalUsage.cacheRead, 15000);
+  assert.equal(totalUsage.output, 600);
+  assert.equal(totalUsage.totalTokens, 19100);
+  assert.equal(totalUsage.unpriced, true);
+  assert.deepEqual(totalUsage.models, [
+    { model: "gpt-5.3-codex", input: 3500, output: 600, cacheRead: 15000, cacheWrite: 0, totalTokens: 19100, cost: 0 },
+  ]);
+  assert.equal(lastCtx?.tokens, 10850);
+  assert.equal(lastCtx?.contextWindow, 272000);
 });
 
 test("OpenCode: a step_finish part is one model request, with its cost", () => {

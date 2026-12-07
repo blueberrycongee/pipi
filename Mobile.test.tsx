@@ -271,16 +271,17 @@ computerTest("a Super Agent's conversation keeps only floating glass — back an
   await app.waitUntil(() => app.texts().some((t) => t.toLowerCase().includes("hello gestures")), { timeout: 10_000 });
 }, 60_000);
 
-nativeComputerTest("a background failure marks the back button and waits in the Super Agent's progress list", async () => {
+nativeComputerTest("a background helper failure stays out of the back button and waits in the Super Agent's progress list", async () => {
   const app = await launch();
   await pairByHand(app);
 
   // "delegate failure" starts a session under this one and makes that helper fail
-  // deterministically: the off-screen failure is what marks the back button.
+  // deterministically: coding subtasks stay out of the IM back button and banners.
   await app.type("label:Message", "delegate failure");
   await app.submit("label:Message");
   await app.waitUntil(() => app.texts().some((t) => t.includes("Started a helper session")), { timeout: 50_000 });
-  await app.waitUntil(() => app.shows("id:sessions-unread") || app.shows("id:sessions-failed"), { timeout: 30_000 });
+  expect(!app.shows("id:sessions-failed"), "back button never shows a failure mark for coding subtasks");
+  expect(!app.shows("id:attention-banner"), "no failure banner interrupts the conversation");
 
   // Its progress list is a press from the Super Agent's own menu, in human words.
   await app.press("id:chat-persona-actions");
@@ -305,9 +306,10 @@ computerTest("mobile ergonomics: bottom-docked composer, a Super Agent message b
   expect(app.shows("id:composer-docked"), "composer is docked at the bottom on a phone welcome");
   expect(!app.shows("id:attach-image"), "photo attachment is not in the editor");
 
-  // Return sends without a separate button.
-  expect(!app.shows("id:composer-send"), "the editor does not have a separate Send button");
+  // Empty bubble stays clean; typing reveals the embedded send button inside the bubble.
+  expect(!app.shows("id:composer-send"), "empty bubble hides the embedded send button");
   await app.type("label:Message", "Please check the build");
+  await app.waitFor("id:composer-send");
   await app.submit("label:Message");
   await replied(app, "Please check the build");
 
@@ -434,20 +436,21 @@ test("background attention summary", async () => {
 
   const summary = summarizeAttention(
     [
-      make({ id: "open", status: "blocked", unread: true }),
-      make({ id: "bg-blocked", status: "blocked" }),
-      make({ id: "bg-working", status: "working" }),
-      make({ id: "bg-failed", status: "failed" }),
-      make({ id: "bg-unread", status: "idle", unread: true }),
+      make({ id: "open", persona: true, status: "blocked", unread: true }),
+      make({ id: "child-failed", status: "failed" }),
+      make({ id: "bg-blocked", persona: true, status: "blocked" }),
+      make({ id: "bg-working", persona: true, status: "working" }),
+      make({ id: "bg-failed", persona: true, status: "failed" }),
+      make({ id: "bg-unread", persona: true, status: "idle", unread: true }),
     ],
     "open",
     undefined,
   );
-  expect(summary.blocked.length === 1 && summary.blocked[0].id === "bg-blocked", "excludes open session and counts blocked");
-  expect(summary.working.length === 1 && summary.working[0].id === "bg-working", "counts background working session");
-  expect(summary.failed.length === 1 && summary.failed[0].id === "bg-failed", "counts background failed session");
-  expect(summary.unread.length === 1 && summary.unread[0].id === "bg-unread", "counts background unread session");
-  expect(summary.totalAttention === 3 && summary.topKind === "blocked", "topKind prioritizes blocked and totals blocked+failed+unread");
+  expect(summary.blocked.length === 1 && summary.blocked[0].id === "bg-blocked", "excludes open session and counts blocked Super Agents");
+  expect(summary.working.length === 1 && summary.working[0].id === "bg-working", "counts background working Super Agent");
+  expect(summary.failed.length === 1 && summary.failed[0].id === "bg-failed", "filters out non-persona failed subtasks");
+  expect(summary.unread.length === 1 && summary.unread[0].id === "bg-unread", "counts background unread Super Agent");
+  expect(summary.totalAttention === 2 && summary.topKind === "blocked", "topKind prioritizes blocked and excludes failed from badge attention");
 
 });
 

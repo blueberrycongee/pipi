@@ -90,10 +90,13 @@ function checkClaudeAuth() {
 }
 
 function checkCodexAuth() {
+  if (process.env.CODEX_API_KEY?.trim()) return "CODEX_API_KEY in env";
+  if (process.env.OPENAI_API_KEY?.trim()) return "OPENAI_API_KEY in env";
   const key = resolveAgentApiKey("codex", "OPENAI_API_KEY");
-  if (key) return key.source === "auth" ? "API key saved" : "OPENAI_API_KEY in env";
-  const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
+  if (key) return "API key saved";
+  const codexHome = process.env.CODEX_HOME?.trim() || path.join(os.homedir(), ".codex");
   if (fs.existsSync(path.join(codexHome, "auth.json"))) return "Signed in (~/.codex/auth.json)";
+  if (fs.existsSync(path.join(codexHome, "config.toml"))) return "Configured (~/.codex/config.toml)";
   if (fs.existsSync(codexHome)) return "CLI ready";
   return "Installed (run `codex login` to sign in)";
 }
@@ -286,11 +289,12 @@ export const SPECS = [
     driver: "codex",
     protocol: "cli",
     binary: "codex",
-    description: "OpenAI's Codex CLI agent (uses your ChatGPT sign-in or OPENAI_API_KEY).",
+    description: "OpenAI's Codex coding agent driven natively via `codex app-server` (uses ChatGPT sign-in or CODEX_API_KEY / OPENAI_API_KEY).",
     models: defaultModelEntry("codex", "Codex"),
     supportedRuntimeModes: ["approval-required", "auto-accept-edits", "full-access"],
     supportsResume: true,
     envVar: "OPENAI_API_KEY",
+    fallbackEnvVars: ["CODEX_API_KEY"],
     installCommand: "npm install -g @openai/codex",
     docsUrl: "https://developers.openai.com/codex/cli",
     category: "featured",
@@ -705,7 +709,8 @@ export const SPECS = [
 
 async function probeBuiltin(spec, overrides = {}) {
   const enabled = overrides[spec.id]?.enabled !== false;
-  const hasApiKey = spec.envVar ? !!resolveAgentApiKey(spec.id, spec.envVar) : false;
+  const envVars = [spec.envVar, ...(spec.fallbackEnvVars || [])].filter(Boolean);
+  const hasApiKey = envVars.some((name) => !!resolveAgentApiKey(spec.id, name));
   const customWanted = overrides[spec.id]?.binaryPath;
   let resolved = customWanted ? resolveBinary(customWanted) : resolveBinary(spec.binary);
   if (!resolved && !customWanted && Array.isArray(spec.fallbackBinaries)) {

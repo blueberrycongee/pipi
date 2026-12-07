@@ -89,10 +89,12 @@ export function tp(count: number, enOne: string, enOther: string, zh: string, pa
 }
 
 /** Thinking level names stay English in every locale (they are the harness's own terms); hints localize. */
-export function thinkingText(level: ThinkingLevel): { label: string; hint: string } {
-  switch (level) {
+export function thinkingText(level: ThinkingLevel | (string & {})): { label: string; hint: string } {
+  const normalized = String(level).toLowerCase();
+  switch (normalized) {
     case "off":
-      return { label: "Off", hint: tr("Answer directly", "直接回答") };
+    case "none":
+      return { label: normalized === "none" ? "None" : "Off", hint: tr("Answer directly", "直接回答") };
     case "minimal":
       return { label: "Minimal", hint: tr("A moment's thought", "稍加思考") };
     case "low":

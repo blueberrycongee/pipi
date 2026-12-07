@@ -148,7 +148,7 @@ import { pipReplyLocate, resetPipInteractionChrome } from "../store/pip-interact
 import { PipMessageMenuLayer, PipReplyFocusLayer } from "./PipMessageLayers";
 import { SurfaceActiveContext } from "./PipAdornments";
 import { resetEditHistories } from "./pip-edit-history";
-import { FOLLOW_THRESHOLD, footOf, HORIZON_GAP, INPUT_WINDOW_MS, keyboardNetOcclusion, mobileComposerHomeInset, mobileRestFigureOf, RELEASE_SETTLE_MS, restFigureOf, ScrollToBottomPill, type ScrollMode, UPWARD_GUARD_MS } from "./chat-scroll";
+import { FOLLOW_THRESHOLD, footOf, HORIZON_GAP, INPUT_WINDOW_MS, keyboardNetOcclusion, mobileComposerHomeInset, mobileRestFigureOf, RELEASE_SETTLE_MS, restFigureOf, scrollPillBottom, ScrollToBottomPill, type ScrollMode, UPWARD_GUARD_MS } from "./chat-scroll";
 
 /** Floating capsule surface over transcripts and wallpapers: native Liquid Glass on macOS, frosted on Windows, solid on Linux. */
 const FLOATING_CAPSULE_SURFACE =
@@ -3001,7 +3001,9 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
                           }}
                           scrollValue={surface.scrollFeed}
                           scrollEventThrottle={16}
+                          keyboardDismissMode={platform.desktop ? undefined : "interactive"}
                           keyboardShouldPersistTaps="handled"
+                          onPress={!platform.desktop ? () => Keyboard.dismiss() : undefined}
                           onScrollDragStart={() => {
                             if (untracked(isActive)) onDragStart();
                           }}
@@ -3102,7 +3104,7 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
         <If when={visualScreen() === "transcript"}>
           <ScrollToBottomPill
             visible={!bottomFollowing() && distanceFromEnd() > FOLLOW_THRESHOLD}
-            bottom={visualFoot().end}
+            bottom={scrollPillBottom(visualFoot().end)}
             onPress={jumpToLatest}
           />
           <If when={!isPersonaSession()}>

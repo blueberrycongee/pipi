@@ -1,13 +1,13 @@
-import { computed, platform, safeArea, Scroll, Text, untracked, View } from "nsh";
+import { computed, platform, safeArea, Scroll, Text, View } from "nsh";
 import { ContextMenu } from "nsh/base";
 import type { MenuButtonItem } from "nsh/base";
 import { relativeTime } from "../lib/format";
-import { activeLanguage, tf, tr } from "../lib/i18n";
+import { activeLanguage, tr } from "../lib/i18n";
 import { hapticLight, hapticMedium, isAccessibilityTextSize } from "../lib/layout";
 import { isCoat } from "../mascot/geometry";
 import { Pip } from "../mascot/Pip";
 import type { DaemonSession } from "../pi/daemon";
-import { activeHostId, globalAttentionItems, hostLinkState, hostSessionSummaries, linkState, retryConnection } from "../remote/store";
+import { activeHostId, hostLinkState, hostSessionSummaries, linkState, retryConnection } from "../remote/store";
 import {
   childSessionsOfDaemon,
   currentDaemonId,
@@ -30,7 +30,7 @@ import { PersonaAvatar } from "../views/PersonaAvatar";
 import { openPersonaCreate } from "../views/PersonaCreateDialog";
 import { personaEntries, type PersonaListEntry } from "../views/PipRow";
 import { chooseActionSheet } from "./ActionMenu";
-import { agentKind, agentNeedsReader, agentSubtitle, orderAgents, type AgentRowSummary } from "./home-rows";
+import { agentNeedsReader, agentSubtitle, orderAgents, type AgentRowSummary } from "./home-rows";
 import { hostItems } from "./hosts";
 import { linkStateText, BigButton } from "./kit";
 import { openConversation, openOnHost } from "./nav";
@@ -74,8 +74,7 @@ const localRows = computed<AgentRow[]>(() => {
       own?.status === "failed" ||
       own?.status === "interrupted" ||
       ownStatus === "failed" ||
-      ownStatus === "interrupted" ||
-      children.some((child) => child.status === "failed" || child.status === "interrupted");
+      ownStatus === "interrupted";
     const working =
       running ||
       own?.status === "working" ||
@@ -121,7 +120,6 @@ const remoteRows = computed<AgentRow[]>(() => {
       if (summary.persona !== true) continue;
       const children = summaries.filter((entry) => entry.parentId === summary.sessionId);
       const blockedSubtasks = summary.blockedSubtasks ?? children.filter((child) => child.status === "blocked").length;
-      const failedSubtasks = summary.failedSubtasks ?? children.filter((child) => child.status === "failed").length;
       const activeSubtasks = summary.activeSubtasks ?? children.filter((child) => child.status === "working").length;
       const unread =
         summary.totalUnread ?? summary.unreadCount + children.reduce((sum, child) => sum + child.unreadCount, 0);
@@ -135,7 +133,7 @@ const remoteRows = computed<AgentRow[]>(() => {
         hostName: host.name,
         offline: hostLinkState(host.id).name !== "online" && host.online !== true,
         blocked: summary.status === "blocked" || blockedSubtasks > 0,
-        failed: summary.status === "failed" || failedSubtasks > 0,
+        failed: summary.status === "failed",
         working: summary.status === "working" || activeSubtasks > 0,
         unread,
         workingSubtasks: activeSubtasks,
@@ -291,34 +289,6 @@ function LinkStateLine() {
 export function Home(props: { onOpenSettings: () => void }) {
   const rows = computed(() => orderAgents([...localRows(), ...remoteRows()]));
   const ready = () => sidecarPhase().name === "ready";
-  const blockedRows = () => rows().filter((row) => agentKind(row) === "blocked");
-  /**
-   * What another computer reports as waiting and no Super Agent row already
-   * holds: a coding session that is not a Super Agent is actionable through the
-   * banner too, while a Super Agent's own wait is its row and never counted twice.
-   */
-  const otherBlocked = () => globalAttentionItems("blocked").filter((item) => !item.persona);
-  const waiting = () => blockedRows().length + otherBlocked().length;
-  const waitingName = () => {
-    const row = blockedRows()[0];
-    if (row) return row.title;
-    const item = otherBlocked()[0];
-    return item?.title?.trim() ?? "";
-  };
-  const waitingText = () =>
-    waiting() === 1
-      ? tf("{name} needs your confirmation", "「{name}」等你确认", { name: waitingName() })
-      : tf("{count} items need your confirmation", "{count} 项操作等你确认", { count: waiting() });
-  const openWaiting = () => {
-    hapticLight();
-    const row = untracked(blockedRows)[0];
-    if (row) {
-      row.open();
-      return;
-    }
-    const item = untracked(otherBlocked)[0];
-    if (item?.sessionId) void openOnHost(item.hostId, item.sessionId);
-  };
 
   return (
     <View testID="mobile-home" class="relative flex-1 bg-background">
@@ -332,22 +302,6 @@ export function Home(props: { onOpenSettings: () => void }) {
         }}
         keyboardShouldPersistTaps="handled"
       >
-        <If when={waiting() > 0}>
-          <View class="px-4 pt-3 pb-1">
-            <View
-              testID="home-waiting"
-              role="button"
-              accessibilityLabel={waitingText()}
-              onPress={openWaiting}
-              class={`min-h-12 flex-row items-center gap-3 rounded-2xl corner-squircle bg-warning/10 px-4 py-3 ${FOCUS_RING} active:opacity-80`}
-            >
-              <Icon name="clock" size={16} tone="warning" />
-              <Text class="min-w-0 flex-1 line-clamp-2 text-sm font-medium text-foreground">{waitingText()}</Text>
-              <Icon name="chevronRight" size={14} tone="muted-foreground" />
-            </View>
-          </View>
-        </If>
-
         <If
           when={rows().length > 0}
           else={

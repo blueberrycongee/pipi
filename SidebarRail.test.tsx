@@ -1,9 +1,12 @@
 import { expect, open, test } from "nsh/test";
+import { SIDEBAR_RAIL_WIDTH } from "./lib/layout";
 import {
+  NSH_TITLEBAR_LEFT_GAP,
   SIDEBAR_COLLAPSE_PULL,
   SIDEBAR_HIDE_X,
   SIDEBAR_RAIL_MIN_WIDTH,
   SIDEBAR_REOPEN_PULL,
+  sidebarRailWidthForTitleBarLeft,
   stepSidebarDrag,
 } from "./views/SidebarSplit";
 
@@ -52,6 +55,20 @@ const launchRail = (
     },
   });
 
+test("sidebarRailWidthForTitleBarLeft centers macOS traffic lights symmetrically without double-counting nsh's 8pt trailing gap", () => {
+  expect(NSH_TITLEBAR_LEFT_GAP).toBe(8);
+  expect(SIDEBAR_RAIL_MIN_WIDTH).toBe(84);
+  // macOS 26: controlsOffset.x (16) + cluster (~60) + nsh trailing gap (8) = 84 -> symmetric 92pt (16 + 60 + 16).
+  expect(sidebarRailWidthForTitleBarLeft(84)).toBe(92);
+  // macOS 15: controlsOffset.x (16) + cluster (~54) + nsh trailing gap (8) = 78 -> symmetric 86pt (16 + 54 + 16).
+  expect(sidebarRailWidthForTitleBarLeft(78)).toBe(86);
+  // Windows / Linux / macOS fullscreen / headless tests: fall back to SIDEBAR_RAIL_WIDTH (92pt).
+  expect(sidebarRailWidthForTitleBarLeft(0)).toBe(SIDEBAR_RAIL_WIDTH);
+  expect(sidebarRailWidthForTitleBarLeft(-4)).toBe(SIDEBAR_RAIL_WIDTH);
+  // Never shrinks below SIDEBAR_RAIL_MIN_WIDTH (84pt).
+  expect(sidebarRailWidthForTitleBarLeft(60)).toBe(SIDEBAR_RAIL_MIN_WIDTH);
+});
+
 test("stepSidebarDrag snaps full <-> 92pt rail <-> hidden with exact 18pt hysteresis and zero intermediate widths", () => {
   const floor = 236;
   const collapseToRail = floor - SIDEBAR_COLLAPSE_PULL; // 180
@@ -64,19 +81,19 @@ test("stepSidebarDrag snaps full <-> 92pt rail <-> hidden with exact 18pt hyster
   expect(stepSidebarDrag("full", collapseToRail + 1, floor)).toEqual({ mode: "full", width: floor });
 
   // Pulling 56pt past floor snaps cleanly to symmetric 92pt rail.
-  expect(stepSidebarDrag("full", collapseToRail, floor)).toEqual({ mode: "rail", width: SIDEBAR_RAIL_MIN_WIDTH });
+  expect(stepSidebarDrag("full", collapseToRail, floor)).toEqual({ mode: "rail", width: SIDEBAR_RAIL_WIDTH });
 
   // Reversing from rail requires 18pt hysteresis before expanding back to full.
-  expect(stepSidebarDrag("rail", reopenToFull - 1, floor)).toEqual({ mode: "rail", width: SIDEBAR_RAIL_MIN_WIDTH });
+  expect(stepSidebarDrag("rail", reopenToFull - 1, floor)).toEqual({ mode: "rail", width: SIDEBAR_RAIL_WIDTH });
   expect(stepSidebarDrag("rail", reopenToFull, floor)).toEqual({ mode: "full", width: floor });
 
   // Continuing left past x < 44 hides the sidebar completely.
-  expect(stepSidebarDrag("rail", SIDEBAR_HIDE_X, floor)).toEqual({ mode: "rail", width: SIDEBAR_RAIL_MIN_WIDTH });
+  expect(stepSidebarDrag("rail", SIDEBAR_HIDE_X, floor)).toEqual({ mode: "rail", width: SIDEBAR_RAIL_WIDTH });
   expect(stepSidebarDrag("rail", SIDEBAR_HIDE_X - 1, floor)).toEqual({ mode: "hidden", width: 0 });
 
   // Reversing from hidden requires 18pt hysteresis to reopen into rail, then full.
   expect(stepSidebarDrag("hidden", reopenToRail - 1, floor)).toEqual({ mode: "hidden", width: 0 });
-  expect(stepSidebarDrag("hidden", reopenToRail, floor)).toEqual({ mode: "rail", width: SIDEBAR_RAIL_MIN_WIDTH });
+  expect(stepSidebarDrag("hidden", reopenToRail, floor)).toEqual({ mode: "rail", width: SIDEBAR_RAIL_WIDTH });
   expect(stepSidebarDrag("hidden", reopenToFull, floor)).toEqual({ mode: "full", width: floor });
 
   // Direct fast sweep from full past x < 44 hides outright.
@@ -100,7 +117,7 @@ test("92pt rail renders ONLY Super Agents with 76x78pt tiles, 44pt avatars, clea
 
   // Container is fixed at symmetric 92pt rail width.
   const railBox = app.layout("id:sidebar-container")!;
-  expect(railBox.width).toBe(SIDEBAR_RAIL_MIN_WIDTH);
+  expect(railBox.width).toBe(SIDEBAR_RAIL_WIDTH);
 
   // Top 51pt (44 + 7) drag strip carries zero collapse/expand button.
   const titlebar = app.layout("id:sidebar-rail-titlebar")!;
@@ -183,7 +200,7 @@ test("dragging the sash snaps full <-> 92pt rail <-> hidden, and double-clicking
   // Pull left past `floor - 56 = 180` (264 - 100 = 164): snaps to 92pt rail, preserving full sidebarWidth.
   await app.drag("label:Sidebar width", { x: -100 });
   await app.waitFor("id:sidebar-rail");
-  expect(app.layout("id:sidebar-container")!.width).toBe(SIDEBAR_RAIL_MIN_WIDTH);
+  expect(app.layout("id:sidebar-container")!.width).toBe(SIDEBAR_RAIL_WIDTH);
   await app.waitUntil(() => storedPrefs(app).sidebarRail === true);
   expect(storedPrefs(app).sidebarOpen).toBe(true);
   expect(storedPrefs(app).sidebarWidth).toBe(264);

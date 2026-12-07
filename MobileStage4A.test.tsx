@@ -105,16 +105,16 @@ computerTest("two computers, one Super Agent list, and a waiting banner that cro
   await app.waitFor("text:Allow shell command?", { timeout: 20_000 });
   await leaveChat(app);
 
-  // Back on the first computer, the other one's Super Agent is still a row —
-  // and what waits there is the one banner at the top, in words, not a tab.
+  // Back on the first computer, the other one's waiting Super Agent floats to
+  // the top of the list without any non-IM warning banner above the list.
   await switchTo(app, "Test Mac");
-  await app.waitFor("id:home-waiting", { timeout: 25_000 });
-  await app.waitUntil(() => app.texts().includes("Waiting for your confirmation"), { timeout: 15_000 });
+  await app.waitUntil(() => app.texts().includes("Waiting for your confirmation"), { timeout: 25_000 });
+  expect(!app.shows("id:home-waiting"), "the list uses row sorting rather than a top warning banner");
   expect(!app.shows("id:mobile-tab-bar"), "there is no tab bar to carry the attention");
   expect(!app.texts().includes("Inbox") && !app.texts().includes("Workspaces"), "the list stays free of inboxes and workspaces");
 
-  // The banner leads to the session on the other computer whose approval waits.
-  await app.press("id:home-waiting");
+  // Pressing the waiting Super Agent row leads straight to the approval on the other computer.
+  await app.press("text:Waiting for your confirmation");
   await app.waitFor("text:Allow shell command?", { timeout: 25_000 });
 
 }, 140_000);

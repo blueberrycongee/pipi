@@ -1,8 +1,9 @@
 // The Super Agent list's rules, without a computer behind them: one row per
-// Super Agent, what waits on the reader first, and exactly one line of human
-// words under each name. These are the parts of the phone's home that the
-// pixel-level spec fixes, checked directly.
+// Super Agent, a steady IM timeline, and exactly one line of human words under
+// each name. These are the parts of the phone's home that the pixel-level spec
+// fixes, checked directly.
 import { expect, test } from "nsh/test";
+import { summarizeAttention } from "./mobile/attention";
 import {
   agentKind,
   agentNeedsReader,
@@ -10,6 +11,9 @@ import {
   orderAgents,
   type AgentRowSummary,
 } from "./mobile/home-rows";
+import type { DaemonSession } from "./pi/daemon";
+import { MOBILE_COMPOSER_MIN_INSET, mobileComposerFieldMetrics } from "./views/Composer";
+import { MOBILE_SCROLL_PILL_GAP, scrollPillBottom } from "./views/chat-scroll";
 import {
   formatReconnectStatus,
   hasTailscaleAddress,
@@ -53,7 +57,7 @@ test("a row says one thing: what waits on the reader outranks what merely runs",
   expect(agentKind(row({ key: "e" }))).toBe("idle");
 });
 
-test("what waits on the reader leads; then news; then the most recently active, with Pip first among equals", () => {
+test("home rows are a pure IM timeline: blocked or unread state never jumps ahead", () => {
   const ordered = orderAgents([
     row({ key: "idle-new", time: 900 }),
     row({ key: "working", working: true, time: 800 }),
@@ -61,21 +65,41 @@ test("what waits on the reader leads; then news; then the most recently active, 
     row({ key: "blocked-old", blocked: true, time: 10 }),
     row({ key: "blocked-new", blocked: true, time: 500 }),
   ]);
-  // Below the two things that ask the reader, rows are simply the most recently active.
-  expect(ordered.map((entry) => entry.key)).toEqual(["blocked-new", "blocked-old", "unread", "idle-new", "working"]);
+  expect(ordered.map((entry) => entry.key)).toEqual(["idle-new", "working", "blocked-new", "unread", "blocked-old"]);
 
-  const quiet = orderAgents([
-    row({ key: "someone", personaId: "someone", time: 0 }),
-    row({ key: "Pip", personaId: "default", time: 0 }),
-  ]);
-  expect(quiet.map((entry) => entry.key)).toEqual(["Pip", "someone"]);
-
-  // Activity still wins over the default's place: a quiet Pip does not stand over an active Super Agent.
+  // Activity still wins over the default's tie-break: a quiet Pip does not stand over an active Super Agent.
   const active = orderAgents([
     row({ key: "Pip", personaId: "default", time: 0 }),
     row({ key: "someone", personaId: "someone", time: 5 }),
   ]);
   expect(active.map((entry) => entry.key)).toEqual(["someone", "Pip"]);
+});
+
+test("reading the latest row or settling it to idle never moves it", () => {
+  const live = [
+    row({ key: "fresh", working: true, unread: 2, time: 900 }),
+    row({ key: "next", time: 800 }),
+    row({ key: "old-blocked", blocked: true, time: 700 }),
+  ];
+  const before = orderAgents(live).map((entry) => entry.key);
+  expect(before).toEqual(["fresh", "next", "old-blocked"]);
+
+  const read = live.map((entry) => (entry.key === "fresh" ? { ...entry, unread: 0 } : entry));
+  expect(orderAgents(read).map((entry) => entry.key)).toEqual(before);
+
+  const idle = live.map((entry) => (entry.key === "fresh" ? { ...entry, working: false } : entry));
+  expect(orderAgents(idle).map((entry) => entry.key)).toEqual(before);
+});
+
+test("equal timestamps resolve to Pip first, then keys, regardless of input order", () => {
+  const ties = [
+    row({ key: "zeta", personaId: "someone", time: 0 }),
+    row({ key: "Pip", personaId: "default", time: 0 }),
+    row({ key: "alpha", personaId: "someone", time: 0 }),
+  ];
+  const expected = ["Pip", "alpha", "zeta"];
+  expect(orderAgents(ties).map((entry) => entry.key)).toEqual(expected);
+  expect(orderAgents([...ties].reverse()).map((entry) => entry.key)).toEqual(expected);
 });
 
 test("the one line under a name is human, in priority order, and never a concatenation", () => {
@@ -355,4 +379,83 @@ test("RemoteConnection races LAN and Tailscale automatically, syncs live host.ad
     link.close();
     for (const session of hostSessions.values()) session.detach();
   }
+});
+
+test("mobile attention summary ignores coding subtasks and excludes failures from badges", () => {
+  const make = (partial: Partial<DaemonSession> & { id: string }): DaemonSession => ({
+    title: partial.id,
+    cwd: "/tmp/demo",
+    agentId: "claude",
+    agentName: "Claude Code",
+    driver: "external",
+    runtimeMode: "approval-required",
+    status: "idle",
+    unread: false,
+    loaded: true,
+    depth: 0,
+    createdAt: 1,
+    lastActive: 1,
+    ...partial,
+  });
+
+  const summary = summarizeAttention(
+    [
+      // Currently open Super Agent is excluded.
+      make({ id: "open-persona", persona: true, status: "blocked", unread: true }),
+      // Non-persona coding child sessions never leak into mobile attention.
+      make({ id: "child-failed", status: "failed", depth: 1, parentId: "open-persona" }),
+      make({ id: "child-interrupted", status: "interrupted", depth: 1, parentId: "open-persona" }),
+      make({ id: "child-blocked", status: "blocked", depth: 1, parentId: "open-persona" }),
+      make({ id: "child-unread", status: "idle", unread: true, depth: 1, parentId: "open-persona" }),
+      // Background Super Agents are tracked; failures never inflate badge attention.
+      make({ id: "persona-blocked", persona: true, status: "blocked" }),
+      make({ id: "persona-failed", persona: true, status: "failed" }),
+      make({ id: "persona-working", persona: true, status: "working" }),
+      make({ id: "persona-unread", persona: true, status: "idle", unread: true, unreadCount: 2 }),
+    ],
+    "open-persona",
+    undefined,
+  );
+
+  expect(summary.blocked.map((s) => s.id)).toEqual(["persona-blocked"]);
+  expect(summary.failed.map((s) => s.id)).toEqual(["persona-failed"]);
+  expect(summary.working.map((s) => s.id)).toEqual(["persona-working"]);
+  expect(summary.unread.map((s) => s.id)).toEqual(["persona-unread"]);
+  expect(summary.totalAttention).toBe(2);
+  expect(summary.topKind).toBe("blocked");
+
+  const onlyFailedAndChildren = summarizeAttention(
+    [
+      make({ id: "child-failed", status: "failed", depth: 1 }),
+      make({ id: "persona-failed", persona: true, status: "failed" }),
+    ],
+    "open-persona",
+    undefined,
+  );
+  expect(onlyFailedAndChildren.totalAttention).toBe(0);
+  expect(onlyFailedAndChildren.topKind).toBeUndefined();
+});
+
+test("iOS composer capsule keeps 44pt single-line centering and symmetric multiline breathing room", () => {
+  const single = mobileComposerFieldMetrics(22, 22, 140);
+  expect(single.fieldHeight).toBe(44);
+  expect(single.inputHeight).toBe(22);
+  expect(single.paddingTop).toBe(single.paddingBottom);
+  expect(single.paddingTop).toBeGreaterThanOrEqual(MOBILE_COMPOSER_MIN_INSET);
+
+  const twoLines = mobileComposerFieldMetrics(44, 22, 140);
+  expect(twoLines.inputHeight).toBe(44);
+  expect(twoLines.paddingTop).toBe(MOBILE_COMPOSER_MIN_INSET);
+  expect(twoLines.paddingBottom).toBe(MOBILE_COMPOSER_MIN_INSET);
+  expect(twoLines.fieldHeight).toBe(44 + 2 * MOBILE_COMPOSER_MIN_INSET + 1);
+
+  const capped = mobileComposerFieldMetrics(260, 22, 140);
+  expect(capped.inputHeight).toBe(140);
+  expect(capped.paddingTop).toBe(MOBILE_COMPOSER_MIN_INSET);
+  expect(capped.paddingBottom).toBe(MOBILE_COMPOSER_MIN_INSET);
+});
+
+test("mobile scroll-to-bottom pill clears the composer top edge with extra breathing room", () => {
+  expect(scrollPillBottom(88, true)).toBe(88);
+  expect(scrollPillBottom(88, false)).toBe(88 + MOBILE_SCROLL_PILL_GAP);
 });

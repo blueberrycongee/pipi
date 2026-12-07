@@ -194,10 +194,10 @@ test("the Super Agent list across two computers", async () => {
     await shot(app, `approval-second-${scheme}`);
     await leaveChat(app);
 
-    // Back on the first computer: the other one's Super Agent waits in one row,
-    // and the single banner at the top says so.
+    // Back on the first computer: the other one's Super Agent floats to the top
+    // of the list with its waiting line.
     await switchTo(app, "Test Mac");
-    await app.waitFor("id:home-waiting", { timeout: 25_000 });
+    await app.waitUntil(() => app.texts().includes("Waiting for your confirmation") || app.texts().includes("等你确认"), { timeout: 25_000 });
     await shot(app, `agents-with-waiting-${scheme}`);
     await app.press("id:home-settings");
     await app.waitFor("id:mobile-settings");

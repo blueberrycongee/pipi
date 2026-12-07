@@ -47,22 +47,24 @@ async function verifyKeyboardLayout(persona: boolean) {
       composer: app.layout(persona ? "id:composer-message-bar" : "id:composer-docked"),
       field: app.layout("id:mobile-composer-field"),
       input: app.layout("id:mobile-composer-field >> label:Message"),
+      send: app.layout("id:composer-send"),
       add: app.layout("id:composer-add"),
     });
     try {
       await app.waitUntil(() => {
-        const { window, viewport, header, reply, composer, field, input, add } = bounds();
+        const { window, viewport, header, reply, composer, field, input, send, add } = bounds();
         return visible(window) && visible(viewport) &&
           (window.width > window.height) === (orientation === "landscape") &&
           bottom(window) - bottom(viewport) > 100 &&
-          visible(header) && visible(reply) && visible(composer) && visible(field) && visible(input) && visible(add) &&
+          visible(header) && visible(reply) && visible(composer) && visible(field) && visible(input) && visible(send) && visible(add) &&
           reply.y >= bottom(header) && bottom(reply) <= composer.y &&
           input.y >= composer.y && add.y >= composer.y && add.width >= 44 && add.height >= 44 &&
           Math.abs(field.height - add.height) <= 1 && Math.abs(centerY(field) - centerY(add)) <= 1 &&
           Math.abs(centerY(input) - centerY(field)) <= 1 &&
+          send.x >= field.x && right(send) <= right(field) + 1 &&
+          send.y >= field.y && bottom(send) <= bottom(field) + 1 &&
           right(field) <= right(window) - 11 &&
           bottom(input) <= bottom(composer) && bottom(add) <= bottom(composer) &&
-          !app.shows("id:composer-send") &&
           !app.shows("id:composer-stop") &&
           bottom(composer) <= bottom(viewport) + 1;
       });
@@ -103,7 +105,7 @@ async function verifyKeyboardLayout(persona: boolean) {
   await app.submit("label:Message");
   await app.waitFor("id:composer-stop");
   await app.type("label:Message", "Another change");
-  await app.waitFor("id:composer-stop");
+  await app.waitFor("id:composer-send");
 }
 
 // npm run test:mobile -- MobileKeyboard.test.tsx --target ios

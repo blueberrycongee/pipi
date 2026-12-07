@@ -60,6 +60,8 @@ test("a variable an agent or provider reads is one nsh.json passes on", () => {
     expect(env).toContain(provider.env);
   }
   for (const extra of [
+    "CODEX_HOME",
+    "CODEX_API_KEY",
     "KIMI_CODE_HOME",
     "KIMI_SHELL_PATH",
     "CLINE_DIR",

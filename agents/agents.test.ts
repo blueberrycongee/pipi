@@ -60,6 +60,19 @@ test("POSIX-only install commands gain native PowerShell spellings on Windows", 
   expect(installCommandFor(spec("minimax"), "windows")).toBe("npm install -g @minimax-ai/code");
 });
 
+test("Codex exposes native app-server bilingual descriptions, resume, and runtime modes", () => {
+  const codex = builtinAgentSpec("codex");
+  expect(codex?.name).toBe("Codex");
+  expect(codex?.driver).toBe("codex");
+  expect(codex?.binary).toBe("codex");
+  expect(codex?.supportsResume).toBe(true);
+  expect(codex?.supportedRuntimeModes).toEqual(["approval-required", "auto-accept-edits", "full-access"]);
+  expect(codex?.defaultModels[0]?.id).toBe("default");
+  expect(codex?.envVar).toBe("OPENAI_API_KEY");
+  expect(codex?.descriptionEn).toContain("codex app-server");
+  expect(codex?.descriptionZh).toContain("codex app-server");
+});
+
 test("Kimi keeps its engine id while exposing the rewritten Kimi Code CLI", () => {
   const kimi = builtinAgentSpec("kimi");
   expect(kimi?.name).toBe("Kimi Code");

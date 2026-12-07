@@ -1,4 +1,4 @@
-import { Animated, cleanup, createAnimatedValue, effect, Image, openUrl, platform, reduceMotion, Scroll, signal, Text, untracked, View } from "nsh";
+import { Animated, cleanup, createAnimatedValue, effect, Image, Keyboard, openUrl, platform, reduceMotion, Scroll, signal, Text, untracked, View } from "nsh";
 import type { JSX, ScrollEvent, ViewRef } from "nsh";
 import { Button as BaseButton, Collapsible, TextView } from "nsh/base";
 import { Menu } from "nsh/desktop";
@@ -947,6 +947,10 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
     openPersonaMenuAtNode(at.x, at.y, pipMenuNode(props.row.id) ?? pipMessageNode(props.row.id) ?? bubbleNode() ?? mediaNode() ?? clusterNode() ?? hostNode(), true);
   });
   cleanup(() => tapbackPress.dispose());
+  const onBubblePress = () => {
+    tapbackPress.cancel();
+    if (!platform.desktop) Keyboard.dismiss();
+  };
   const openPersonaActions = () => {
     const node = pipMenuNode(props.row.id) ?? pipMessageNode(props.row.id) ?? bubbleNode() ?? mediaNode() ?? clusterNode() ?? hostNode();
     if (!node) return;
@@ -993,7 +997,7 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
             style={{ visibility: pipReplyCoveredId() === props.row.id ? "hidden" : "visible" }}
           >
             <If when={!hasBubble() && (hasImages() || fileMedia().length > 0)}>
-              <View ref={(node: ViewRef | undefined) => mediaNode.set(node)} class={`relative max-w-full ${tapbackHighlighted() ? "shadow-sm" : ""}`} onContextMenu={contextMenu} onPressDown={tapbackPress.down} onMouseMove={tapbackPress.move} onMouseLeave={tapbackPress.cancel} onPressUp={tapbackPress.up} onPress={tapbackPress.cancel}>
+              <View ref={(node: ViewRef | undefined) => mediaNode.set(node)} class={`relative max-w-full ${tapbackHighlighted() ? "shadow-sm" : ""}`} onContextMenu={contextMenu} onPressDown={tapbackPress.down} onMouseMove={tapbackPress.move} onMouseLeave={tapbackPress.cancel} onPressUp={tapbackPress.up} onPress={onBubblePress}>
                 {isPersonaSession() && isSms() ? <PipMessageAdornments scope={personaScope()} target={messageTarget()} side="right" /> : null}
                 {isPersonaSession() && isSms() ? <PipMessageHoverActions side="right" onPress={openPersonaActions} /> : null}
                 <View class="items-end gap-1.5">
@@ -1026,7 +1030,7 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
                 onMouseMove={tapbackPress.move}
                 onMouseLeave={tapbackPress.cancel}
                 onPressUp={tapbackPress.up}
-                onPress={tapbackPress.cancel}
+                onPress={onBubblePress}
               >
                 {isPersonaSession() && isSms() ? <PipMessageAdornments scope={personaScope()} target={messageTarget()} side="right" /> : null}
                 {isPersonaSession() && isSms() ? <PipMessageHoverActions side="right" onPress={openPersonaActions} /> : null}

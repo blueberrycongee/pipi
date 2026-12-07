@@ -83,6 +83,17 @@ export const personaDrawerVisible = () => personaDrawerOpen() && isPersonaSessio
  */
 export const personaDrawerProbe = { mounts: 0, entrances: 0 };
 
+/** External drawer toggle buttons (e.g. TopChrome `(i)`): a press on one toggles the drawer itself and must never trigger outside dismissal. */
+const drawerToggleRefs = new Set<ViewRef>();
+
+export function registerPersonaDrawerToggle(ref: ViewRef | undefined): () => void {
+  if (!ref) return () => {};
+  drawerToggleRefs.add(ref);
+  return () => {
+    drawerToggleRefs.delete(ref);
+  };
+}
+
 /** ⌘⇧I: the drawer of the Super Agent in front, open or closed. Elsewhere it does nothing. */
 export function togglePersonaDrawerHere() {
   if (!isPersonaSession() || currentView().name !== "chat") return;
@@ -585,11 +596,16 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
         at.y <= box.pagePosition.y + box.bounds.size.height,
     );
   const dismissOutside = async (at: Point) => {
-    // A capsule ref unmounted mid-gesture rejects its measure; that must never
-    // swallow the dismissal itself.
-    const [self, capsule] = await Promise.all([untracked(surfaceRef)?.measure().catch(() => null), personaCapsuleRef()?.measure().catch(() => null)]);
+    // A toggle or capsule ref unmounted mid-gesture rejects its measure; that
+    // must never swallow the dismissal itself.
+    const toggles = Array.from(drawerToggleRefs);
+    const [self, capsule, ...toggleBoxes] = await Promise.all([
+      untracked(surfaceRef)?.measure().catch(() => null),
+      personaCapsuleRef()?.measure().catch(() => null),
+      ...toggles.map((node) => node.measure().catch(() => null)),
+    ]);
     if (!untracked(personaDrawerVisible) || untracked(docked) || untracked(dragging)) return;
-    if (contains(self, at, 5) || contains(capsule, at)) return;
+    if (contains(self, at, 5) || contains(capsule, at) || toggleBoxes.some((box) => contains(box, at))) return;
     setPersonaDrawerOpen(false);
   };
 

@@ -1,4 +1,4 @@
-import { Animated, Canvas, cleanup, colorScheme, computed, createAnimatedValue, effect, keymap, Path2D, platform, reduceMotion, Scroll, signal, Text, token, untracked, View } from "nsh";
+import { Animated, Canvas, cleanup, colorScheme, computed, createAnimatedValue, effect, Keyboard, keymap, Path2D, platform, reduceMotion, Scroll, signal, Text, token, untracked, View } from "nsh";
 import type { AnimatedValue, CanvasRenderingContext2D, CompositeAnimation, JSX, ScrollRef, ViewRef, ViewStyle } from "nsh";
 import { Button as BaseButton, Popover, TextView } from "nsh/base";
 import { Menu } from "nsh/desktop";
@@ -1123,6 +1123,10 @@ export function PipBubbleView(props: {
     openPersonaMenuAtNode(at.x, at.y, pipMessageNode(props.row.id) ?? bubbleNode(), true);
   });
   cleanup(() => tapbackPress.dispose());
+  const onBubblePress = () => {
+    tapbackPress.cancel();
+    if (!platform.desktop) Keyboard.dismiss();
+  };
   const leaveBubble = () => {
     tapbackPress.cancel();
     if (editVersions().length > 1) leaveEditHistory(historyKey(), "bridge");
@@ -1469,7 +1473,7 @@ export function PipBubbleView(props: {
                 onPressDown={tapbackPress.down}
                 onMouseMove={tapbackPress.move}
                 onPressUp={tapbackPress.up}
-                onPress={tapbackPress.cancel}
+                onPress={onBubblePress}
                 onLayout={(e) => measureEditBubble(e.bounds.size.width)}
                 style={{ ...entrance, visibility: pipReplyCoveredId() === props.row.id ? "hidden" : "visible" }}
                 class={`relative ${caps()[1]} ${bubbleRadius()} corner-squircle bg-sms-incoming ${bubblePad()} ${tapbackHighlighted() ? "shadow-sm" : ""}`}
@@ -1485,7 +1489,7 @@ export function PipBubbleView(props: {
               </View>
             }
           >
-            <View testID={surfaceActive() ? "pip-sms-bubble" : undefined} ref={(node: ViewRef | undefined) => bubbleNode.set(node)} onLayout={(e) => measureEditBubble(e.bounds.size.width)} style={{ ...entrance, visibility: pipReplyCoveredId() === props.row.id ? "hidden" : "visible" }} class={`relative ${caps()[1]} ${tapbackHighlighted() ? "shadow-sm" : ""}`} onMouseEnter={() => { if (editVersions().length > 1) enterEditHistoryBridge(historyKey()); }} onMouseLeave={leaveBubble} onContextMenu={contextMenu} onPressDown={tapbackPress.down} onMouseMove={tapbackPress.move} onPressUp={tapbackPress.up} onPress={tapbackPress.cancel}>
+            <View testID={surfaceActive() ? "pip-sms-bubble" : undefined} ref={(node: ViewRef | undefined) => bubbleNode.set(node)} onLayout={(e) => measureEditBubble(e.bounds.size.width)} style={{ ...entrance, visibility: pipReplyCoveredId() === props.row.id ? "hidden" : "visible" }} class={`relative ${caps()[1]} ${tapbackHighlighted() ? "shadow-sm" : ""}`} onMouseEnter={() => { if (editVersions().length > 1) enterEditHistoryBridge(historyKey()); }} onMouseLeave={leaveBubble} onContextMenu={contextMenu} onPressDown={tapbackPress.down} onMouseMove={tapbackPress.move} onPressUp={tapbackPress.up} onPress={onBubblePress}>
               {personaInteractive() ? <PipMessageAdornments scope={personaScope()} target={messageTarget()} side="left" /> : null}
               {personaInteractive() ? <PipMessageHoverActions side="left" onPress={openPersonaActions} /> : null}
               {copyReplyAction()}

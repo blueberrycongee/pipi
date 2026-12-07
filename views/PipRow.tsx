@@ -818,7 +818,7 @@ export function PersonaRailTile(props: {
   const testID = id === "default" ? "sidebar-rail-pip" : `sidebar-rail-persona-${id}`;
   return (
     <View
-      class="group relative h-[78px] w-[76px] shrink-0"
+      class="group relative h-[78px] w-full max-w-[76px] shrink-0"
       onContextMenu={(e: ContextMenuEvent) => persona.openMenu(e.pagePosition)}
     >
       <View

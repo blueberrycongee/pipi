@@ -64,7 +64,7 @@ import { IconButton } from "../ui/Button";
 import { Icon, type IconName } from "../ui/Icon";
 import { appForeground, EASING, enter, keepLast, LayerActive, popupHiddenStyle, popupLeavingStyle, popupStyle, Presence, Reveal, SPRING } from "../ui/motion";
 import { captureSmsComposerSendSnapshot, isSmsThrowLaunching, noteSmsComposerInputMetrics, notifyThrowComposerLayout, primarySmsThrowSurface, registerThrowComposerInput, type SmsThrowSurface } from "../ui/pip-throw";
-import { COMPOSER_SURFACE, COMPOSER_TRAY_SURFACE, FOCUS_RING, GLASS_ISLAND_INTERACTIVE, GLASS_ISLAND_STYLE, GLASS_ISLAND_SURFACE, GLASS_REGULAR, HOVER_REVEAL, POPUP, PRESS, PRESS_SCALE } from "../ui/styles";
+import { COMPOSER_SURFACE, COMPOSER_TRAY_SURFACE, FOCUS_RING, GLASS_ISLAND_INTERACTIVE, GLASS_ISLAND_STYLE, GLASS_ISLAND_SURFACE, GLASS_REGULAR, HOVER_REVEAL, LIQUID_GLASS_ANDROID, LIQUID_GLASS_IOS, LIQUID_GLASS_STYLE, LIQUID_GLASS_SURFACE, POPUP, PRESS, PRESS_SCALE } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { readingType, readingTypeLineHeight, uiHeight, uiMinHeight, uiType } from "../ui/typography";
 import { AgentPicker, PermissionPicker } from "./AgentPicker";
@@ -79,6 +79,25 @@ const MAX_HEIGHT = 220;
 const MESSAGE_BAR_ISLAND_HEIGHT = 36;
 const MESSAGE_BAR_CAPSULE_RADIUS = 18;
 export const usesMobileComposerRow = () => platform.os === "ios" && !platform.desktop;
+/** Symmetric vertical breathing room (pt) for the iOS multiline capsule so text never jams into the rounded edge. */
+export const MOBILE_COMPOSER_MIN_INSET = 10;
+
+/**
+ * Vertical geometry for the iOS 26 iMessage capsule: keeps a 44pt single-line
+ * pill with optically centered text and symmetric 10pt top/bottom breathing
+ * room on 2+ lines, with zero vertical padding inside UITextView so native
+ * content-size reporting never feeds back into the height.
+ */
+export function mobileComposerFieldMetrics(contentHeight: number, lineHeight: number, maxHeight: number) {
+  const inputHeight = Math.max(lineHeight, Math.min(maxHeight, Math.ceil(contentHeight)));
+  const inset = Math.max(MOBILE_COMPOSER_MIN_INSET, (MOBILE_COMPOSER_PILL_HEIGHT - 1 - inputHeight) / 2);
+  return {
+    inputHeight,
+    paddingTop: inset,
+    paddingBottom: inset,
+    fieldHeight: inputHeight + 2 * inset + 1,
+  };
+}
 /** The field's height from its third line on: a draft that long is offered a document to go on in. */
 const LONG_DRAFT_HEIGHT = 66;
 const inputLineHeight = () => Math.ceil(readingTypeLineHeight());
@@ -1065,7 +1084,8 @@ export function Composer(props?: {
   const statusLine = () => Object.values(s.extensionStatuses?.() ?? {}).join("  ·  ");
   const shownStatus = keepLast(() => statusLine() || undefined, "");
   const mobileRow = usesMobileComposerRow();
-  const showStop = () => working() && (mobileRow || !hasText() || s.stopping?.() === true);
+  const showStop = () => working() && (!hasText() || s.stopping?.() === true);
+  const mobileEmbeddedAction = () => mobileRow && (showStop() || hasText());
   /**
    * A personal agent's composer is a message bar, as a phone's is: one capsule
    * with a round `+` at its left and the send at its right, its words between
@@ -1103,9 +1123,10 @@ export function Composer(props?: {
   const maxInputHeight = () => (platform.desktop ? MAX_HEIGHT
     : shortChatKeyboardViewport() ? (mobileRow ? 2 * Math.ceil(readingTypeLineHeight() * fontScale()) : inputRestHeight())
     : keyboardFrame().height > 0 ? 140 : 180);
+  const mobileFieldMetrics = () => mobileComposerFieldMetrics(height(), inputLineHeight(), maxInputHeight());
   const inputFrameHeight = () => {
+    if (mobileRow) return mobileFieldMetrics().inputHeight;
     const content = Math.ceil(height());
-    if (mobileRow) return Math.max(inputLineHeight(), Math.min(maxInputHeight(), content));
     // A phone keeps the measured text height exact and puts the capsule's breathing
     // room outside the native input, so host-reported content insets can never be
     // counted a second time inside the editor. Its lane still grows from the same
@@ -1117,22 +1138,22 @@ export function Composer(props?: {
   };
   const inputLaneClass = () =>
     mobileRow
-      ? "relative min-w-0 flex-1 justify-center rounded-[22px] corner-squircle"
+      ? `relative min-w-0 flex-1 justify-center overflow-hidden rounded-[22px] ${LIQUID_GLASS_SURFACE}`
       : messageBar()
       ? platform.desktop
         ? "relative min-w-0 flex-1"
         : "relative min-w-0 flex-1 flex-col justify-center"
       : "relative";
-  const mobileFieldSpareHeight = () => MOBILE_COMPOSER_PILL_HEIGHT - 1 - inputFrameHeight();
-  // TextKit's cap-height band sits above the line midpoint. Spend only spare
-  // space on the offset so larger text keeps its full native content height.
-  const mobileOpticalInset = () => Math.max(0, Math.min(6, mobileFieldSpareHeight() - 8));
-  const mobileFieldInset = () => Math.max(4, (mobileFieldSpareHeight() - mobileOpticalInset()) / 2);
   const inputLaneStyle = () =>
-    mobileRow ? { ...glassDuringResize(GLASS_REGULAR), paddingTop: mobileFieldInset(), paddingBottom: mobileFieldInset() }
+    mobileRow
+      ? {
+          ...glassDuringResize(LIQUID_GLASS_STYLE),
+          paddingTop: mobileFieldMetrics().paddingTop,
+          paddingBottom: mobileFieldMetrics().paddingBottom,
+        }
       : messageBar() && !platform.desktop ? { paddingTop: inputVerticalPadding(), paddingBottom: inputVerticalPadding() } : undefined;
   const placeholderClass = () => {
-    if (mobileRow) return "bottom-0 left-3 top-0 justify-center";
+    if (mobileRow) return "bottom-0 left-3.5 top-0 justify-center";
     if (messageBar()) return "bottom-0 left-0.5 top-0 justify-center";
     if (compactLayout() && !platform.desktop) return "left-3.5 top-3";
     return "left-4 top-4";
@@ -1754,7 +1775,13 @@ export function Composer(props?: {
   );
 
   const renderInputLane = () => (
-    <View testID={mobileRow ? "mobile-composer-field" : undefined} class={`${inputLaneClass()} ${mobileRow ? COMPOSER_SURFACE : ""}`} style={inputLaneStyle()}>
+    <View
+      testID={mobileRow ? "mobile-composer-field" : undefined}
+      ios={mobileRow ? LIQUID_GLASS_IOS : undefined}
+      android={mobileRow ? LIQUID_GLASS_ANDROID : undefined}
+      class={inputLaneClass()}
+      style={inputLaneStyle()}
+    >
       <Input
         testID={s.inputTestID ?? "composer-input"}
         ref={(node) => {
@@ -1822,10 +1849,8 @@ export function Composer(props?: {
         disabled={s.failed()}
         accessibilityLabel={s.inputLabel ?? tr("Message", "消息")}
         caret={composerUsesNativeCaret(platform.desktop, messageBar())}
-        class={`${mobileRow ? "mx-3" : messageBar() ? "mr-8 pl-0.5" : compactLayout() ? "mx-3.5 mt-3" : "ml-4 mr-9 mt-4"} ${readingType()} text-foreground caret-brand`}
-        style={mobileRow
-          ? { height: inputFrameHeight() + mobileOpticalInset(), paddingTop: mobileOpticalInset() }
-          : { height: inputFrameHeight(), ...(messageBar() && platform.desktop ? { paddingTop: inputVerticalPadding(), paddingBottom: inputVerticalPadding() } : {}) }}
+        class={`${mobileRow ? "ml-3.5 mr-11" : messageBar() ? "mr-8 pl-0.5" : compactLayout() ? "mx-3.5 mt-3" : "ml-4 mr-9 mt-4"} ${readingType()} text-foreground caret-brand`}
+        style={{ height: inputFrameHeight(), ...(messageBar() && platform.desktop ? { paddingTop: inputVerticalPadding(), paddingBottom: inputVerticalPadding() } : {}) }}
       />
       {/* The host's insertion-point rect is already in the scrolled input's space;
           center a glyph-height caret in it and clip the result to the input frame. */}
@@ -1850,8 +1875,51 @@ export function Composer(props?: {
       {/* The hint is app-drawn, not the host's placeholder: host text re-rasterizes at
           integer offsets under the dock's transform and visibly steps a frame late. */}
       <If when={showPlaceholder()}>
-        <View class={`pointer-events-none absolute right-9 ${placeholderClass()}`}>
+        <View class={`pointer-events-none absolute ${mobileRow ? (mobileEmbeddedAction() ? "right-11" : "right-3.5") : "right-9"} ${placeholderClass()}`}>
           <Text testID={messageBar() ? "composer-placeholder" : undefined} class={`truncate ${readingType()} text-muted-foreground/80`}>{placeholder()}</Text>
+        </View>
+      </If>
+      <If when={mobileEmbeddedAction()}>
+        <View
+          class="absolute bottom-[5.5px] right-[5.5px] z-10"
+          style={{ opacity: actionOpacity, transform: [{ scale: actionScale }] }}
+        >
+          <If
+            when={showStop()}
+            else={
+              <BaseButton
+                testID={s.sendTestID ?? "composer-send"}
+                hitSlop={6}
+                disabled={!canSend()}
+                accessibilityLabel={messageBar() ? tr("Send", "发送") : sendLabel()}
+                onPress={() => {
+                  hapticLight();
+                  sendMenuOpen.set(false);
+                  submit();
+                }}
+                class={`size-8 items-center justify-center rounded-full ${PRESS} ${FOCUS_RING} active:scale-90 motion-reduce:active:scale-100 ${
+                  canSend() ? "bg-primary shadow-sm" : "bg-muted"
+                }`}
+              >
+                <Icon name="arrowUp" size={17} tone={canSend() ? "brand-foreground" : "subtle"} />
+              </BaseButton>
+            }
+          >
+            <BaseButton
+              testID={s.stopTestID ?? "composer-stop"}
+              hitSlop={6}
+              accessibilityLabel={s.stopping?.() ? tr("Force stop", "强制终止") : tr("Stop", "停止")}
+              onPress={() => {
+                hapticLight();
+                void s.stop();
+              }}
+              class={`size-8 items-center justify-center rounded-full transition-colors duration-150 ease-out-quint motion-reduce:transition-none ${
+                s.stopping?.() ? "bg-destructive" : "bg-foreground"
+              } ${PRESS} ${FOCUS_RING} active:scale-90 motion-reduce:active:scale-100`}
+            >
+              <View class={`size-2.5 rounded-[2.5px] ${s.stopping?.() ? "bg-destructive-foreground" : "bg-background"}`} />
+            </BaseButton>
+          </If>
         </View>
       </If>
     </View>
@@ -1978,15 +2046,18 @@ export function Composer(props?: {
                       style={!mobileRow && !desktopMessageBar() && messageBar() ? { paddingLeft: messageBarActionInset(), paddingRight: messageBarActionInset() } : undefined}
                     >
                       <If when={mobileRow}>
-                        <BaseButton
+                        <View
                           testID="composer-add"
+                          role="button"
                           accessibilityLabel={tr("Composer options", "输入选项")}
                           onPress={() => { hapticLight(); openInputOptions("options"); }}
-                          class={`size-11 shrink-0 items-center justify-center rounded-full corner-squircle ${COMPOSER_SURFACE} ${PRESS} active:bg-accent`}
-                          style={glassDuringResize(GLASS_REGULAR)}
+                          ios={LIQUID_GLASS_IOS}
+                          android={LIQUID_GLASS_ANDROID}
+                          class={`size-11 shrink-0 items-center justify-center overflow-hidden rounded-full ${LIQUID_GLASS_SURFACE} ${PRESS} ${FOCUS_RING} active:scale-[0.92] motion-reduce:active:scale-100`}
+                          style={glassDuringResize(LIQUID_GLASS_STYLE)}
                         >
                           <Icon name="plus" size={21} tone="foreground" />
-                        </BaseButton>
+                        </View>
                       </If>
                       <If when={!mobileRow && !desktopMessageBar() && messageBar()}>
                         <View class="shrink-0 flex-col justify-end">
@@ -2004,16 +2075,6 @@ export function Composer(props?: {
                         </View>
                       </If>
                       {renderInputLane()}
-                      <If when={mobileRow && showStop()}>
-                        <BaseButton
-                          testID={s.stopTestID ?? "composer-stop"}
-                          accessibilityLabel={s.stopping?.() ? tr("Force stop", "强制终止") : tr("Stop", "停止")}
-                          onPress={() => { hapticLight(); void s.stop(); }}
-                          class={`size-11 shrink-0 items-center justify-center rounded-full ${s.stopping?.() ? "bg-destructive" : "bg-foreground"} ${PRESS}`}
-                        >
-                          <View class={`size-2.5 rounded-sm ${s.stopping?.() ? "bg-destructive-foreground" : "bg-background"}`} />
-                        </BaseButton>
-                      </If>
                       <If when={desktopMessageBar()}>
                         <View class="shrink-0 flex-col justify-end">
                           <View class="flex-row items-center gap-1" style={{ height: inputRestHeight() }}>

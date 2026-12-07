@@ -1,7 +1,7 @@
 import { signal } from "nsh";
 import { expect, test } from "nsh/test";
 import { compactPath, dayGroup, relativeTime } from "./format";
-import { formatAgentMeta, resolveLang } from "./i18n";
+import { formatAgentMeta, resolveLang, thinkingText } from "./i18n";
 import { setLanguage } from "../store/prefs";
 import { toolSummary, Transcript } from "../pi/transcript";
 
@@ -90,5 +90,50 @@ test("middle-shortens long paths and localizes probed agent metadata cleanly", (
     "/Users/pip",
   );
   expect(missingMeta.statusLabel).toBe("未检测到安装");
+
+  const codexKeyMeta = formatAgentMeta(
+    {
+      id: "codex",
+      available: true,
+      binaryPath: "/usr/local/bin/codex",
+      version: "codex-cli 0.171.0",
+      statusText: "CODEX_API_KEY in env · codex-cli 0.171.0",
+    },
+    "/Users/pip",
+  );
+  expect(codexKeyMeta.statusLabel).toBe("环境变量密钥");
+
+  const codexConfigMeta = formatAgentMeta(
+    {
+      id: "codex",
+      available: true,
+      binaryPath: "/usr/local/bin/codex",
+      version: "codex-cli 0.171.0",
+      statusText: "Configured (~/.codex/config.toml) · codex-cli 0.171.0",
+    },
+    "/Users/pip",
+  );
+  expect(codexConfigMeta.statusLabel).toBe("已就绪");
+  setLanguage("system");
+});
+
+test("formats Codex and Pi thinking effort levels cleanly in English and Chinese", () => {
+  setLanguage("en");
+  expect(thinkingText("none")).toEqual({ label: "None", hint: "Answer directly" });
+  expect(thinkingText("off")).toEqual({ label: "Off", hint: "Answer directly" });
+  expect(thinkingText("minimal")).toEqual({ label: "Minimal", hint: "A moment's thought" });
+  expect(thinkingText("low")).toEqual({ label: "Low", hint: "Light reasoning" });
+  expect(thinkingText("medium")).toEqual({ label: "Medium", hint: "Balanced" });
+  expect(thinkingText("high")).toEqual({ label: "High", hint: "Careful reasoning" });
+  expect(thinkingText("xhigh")).toEqual({ label: "Extra high", hint: "Long reasoning" });
+  expect(thinkingText("max")).toEqual({ label: "Max", hint: "As much as the model allows" });
+
+  setLanguage("zh");
+  expect(thinkingText("none")).toEqual({ label: "None", hint: "直接回答" });
+  expect(thinkingText("minimal")).toEqual({ label: "Minimal", hint: "稍加思考" });
+  expect(thinkingText("low")).toEqual({ label: "Low", hint: "轻度推理" });
+  expect(thinkingText("medium")).toEqual({ label: "Medium", hint: "均衡推理" });
+  expect(thinkingText("high")).toEqual({ label: "High", hint: "深度推理" });
+  expect(thinkingText("xhigh")).toEqual({ label: "Extra high", hint: "长考推理" });
   setLanguage("system");
 });

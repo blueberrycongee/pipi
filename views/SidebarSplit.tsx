@@ -1,6 +1,6 @@
 import { Animated, cleanup, type CompositeAnimation, createAnimatedValue, effect, type JSX, platform, reduceMotion, signal, untracked, View, type ViewRef } from "nsh";
 import { tr } from "../lib/i18n";
-import { compactLayout, SHEET_INSET, SIDEBAR_RAIL_WIDTH, TITLE_BAR_HEIGHT, titleBarArea } from "../lib/layout";
+import { compactLayout, SHEET_INSET, SIDEBAR_RAIL_WIDTH, TITLE_BAR_HEIGHT, titleBarArea, trafficLightsOffset } from "../lib/layout";
 import { glassDuringResize } from "../lib/resize";
 import { conversationKey, currentView, isRunning, wallpaper } from "../store/app";
 import {
@@ -31,9 +31,14 @@ import { WallpaperUnderlay } from "./Wallpaper";
  * three top-right sidebar action buttons (`size-7` × 3 + gaps + `pr-2.5`).
  */
 const SIDEBAR_HEADER_RIGHT_CLEARANCE = 148;
-/** Minimum horizontal margin matching `controlsOffset.x` (16pt) on the right of macOS traffic lights so the rail centers them symmetrically. */
-export const SIDEBAR_RAIL_MIN_WIDTH = SIDEBAR_RAIL_WIDTH;
-const SIDEBAR_RAIL_TRAFFIC_LIGHT_PAD = 16;
+/**
+ * Trailing 8pt gap already included in `titleBarArea().left` by nsh's macOS
+ * `controls_width` (`(zoom.origin.x + zoom.size.width) + 8.0` in
+ * `crates/nsh-platform-macos/src/chrome.rs`).
+ */
+export const NSH_TITLEBAR_LEFT_GAP = 8;
+/** Minimum symmetric rail width (allows narrower traffic lights like macOS 15 to shrink cleanly to 86pt). */
+export const SIDEBAR_RAIL_MIN_WIDTH = 84;
 /** Continuing to drag left past `minWidth - SIDEBAR_COLLAPSE_PULL` snaps the sidebar into the narrow Super Agent rail. */
 export const SIDEBAR_COLLAPSE_PULL = 56;
 /** Hysteresis when dragging back right within the same continuous gesture (`hidden -> rail -> full`). */
@@ -44,11 +49,28 @@ export const SIDEBAR_HIDE_X = 44;
 const SASH_HOVER_DELAY_MS = 140;
 
 /**
- * Symmetric rail width: at least 92pt, or `titleBarArea().left + 16` so macOS
- * traffic lights (`controlsOffset.x = 16`) have equal ~16pt breathing room left and right.
+ * Symmetric rail width for a given `titleBarArea().left`:
+ * - When `titleBarLeft > 0` (macOS windowed with traffic lights):
+ *   `zoomRight = titleBarLeft - NSH_TITLEBAR_LEFT_GAP`, so matching the left
+ *   `controlsOffset.x` margin on the right gives
+ *   `titleBarLeft + (trafficLightsOffset().x - NSH_TITLEBAR_LEFT_GAP)`.
+ *   - macOS 26 (`titleBarLeft = 84`) -> `92pt` (16 + 60 + 16).
+ *   - macOS 15 (`titleBarLeft = 78`) -> `86pt` (16 + 54 + 16).
+ * - When `titleBarLeft <= 0` (Windows / Linux / macOS fullscreen / headless tests):
+ *   returns `SIDEBAR_RAIL_WIDTH` (92pt).
  */
-export const effectiveSidebarRailWidth = () =>
-  Math.max(SIDEBAR_RAIL_MIN_WIDTH, SIDEBAR_RAIL_WIDTH, Math.ceil((titleBarArea().left || 0) + SIDEBAR_RAIL_TRAFFIC_LIGHT_PAD));
+export function sidebarRailWidthForTitleBarLeft(titleBarLeft: number): number {
+  if (titleBarLeft <= 0) return SIDEBAR_RAIL_WIDTH;
+  return Math.max(
+    SIDEBAR_RAIL_MIN_WIDTH,
+    Math.round(titleBarLeft + (trafficLightsOffset().x - NSH_TITLEBAR_LEFT_GAP)),
+  );
+}
+
+/**
+ * Symmetric rail width for the current window's traffic-light geometry.
+ */
+export const effectiveSidebarRailWidth = () => sidebarRailWidthForTitleBarLeft(titleBarArea().left || 0);
 
 export interface SidebarDragStep {
   mode: SidebarMode;
@@ -65,7 +87,7 @@ export function stepSidebarDrag(
   raw: number,
   floor: number,
   maxWidth: number = SIDEBAR_MAX_WIDTH,
-  railWidth: number = SIDEBAR_RAIL_MIN_WIDTH,
+  railWidth: number = SIDEBAR_RAIL_WIDTH,
 ): SidebarDragStep {
   const collapseToRailX = floor - SIDEBAR_COLLAPSE_PULL;
   const reopenToFullX = collapseToRailX + SIDEBAR_REOPEN_PULL;
