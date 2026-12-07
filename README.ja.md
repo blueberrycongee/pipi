@@ -13,6 +13,11 @@
     <a href="README.es.md">Español</a> ·
     <a href="https://github.com/blueberrycongee/pipi/releases">ダウンロード</a>
   </p>
+  <p>
+    <a href="https://github.com/blueberrycongee/pipi/releases">
+      <img src="https://img.shields.io/github/downloads/blueberrycongee/pipi/total?style=flat-square&label=%E3%83%80%E3%82%A6%E3%83%B3%E3%83%AD%E3%83%BC%E3%83%89" alt="ダウンロード">
+    </a>
+  </p>
 </div>
 
 <picture>

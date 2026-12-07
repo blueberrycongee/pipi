@@ -13,6 +13,11 @@
     <strong>Español</strong> ·
     <a href="https://github.com/blueberrycongee/pipi/releases">Descargas</a>
   </p>
+  <p>
+    <a href="https://github.com/blueberrycongee/pipi/releases">
+      <img src="https://img.shields.io/github/downloads/blueberrycongee/pipi/total?style=flat-square&label=Descargas" alt="Descargas">
+    </a>
+  </p>
 </div>
 
 <picture>
