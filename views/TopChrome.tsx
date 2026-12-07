@@ -1,9 +1,19 @@
-import { cleanup, Clipboard, computed, effect, platform, safeArea, Scroll, signal, Text, View, type ContextMenuEvent, type ViewRef, type ViewStyle } from "nsh";
+import { cleanup, Clipboard, computed, effect, platform, safeArea, Scroll, signal, Text, untracked, View, type ContextMenuEvent, type ViewRef, type ViewStyle } from "nsh";
 import { Button as BaseButton, Popover } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 import { compactPath, tildePath } from "../lib/format";
 import { tr, tf } from "../lib/i18n";
-import { compactLayout, paneTopInset, TITLE_BAR_HEIGHT, titleBarArea, titleBarRightPadding, VEIL_HEIGHT_CODING } from "../lib/layout";
+import {
+  centeredBoxLeftInSafeSpan,
+  compactLayout,
+  paneTopInset,
+  resetTopChromeSafeSpan,
+  TITLE_BAR_HEIGHT,
+  titleBarArea,
+  titleBarRightPadding,
+  topChromeSafeSpans,
+  VEIL_HEIGHT_CODING,
+} from "../lib/layout";
 import { fileUriToPath } from "../lib/media";
 import { glassDuringResize } from "../lib/resize";
 import {
@@ -68,7 +78,7 @@ import {
 } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { uiHeight, uiType } from "../ui/typography";
-import { personaDrawerVisible, registerPersonaDrawerToggle, togglePersonaDrawerHere } from "./PersonaInfoDrawer";
+import { personaDrawerDockedWidth, personaDrawerVisible, registerPersonaDrawerToggle, togglePersonaDrawerHere } from "./PersonaInfoDrawer";
 import {
   isTabBusyOrUnread,
   OpenTabsSection,
@@ -79,6 +89,9 @@ import {
 
 export type TopChromeMode = "persona" | "coding" | "doc";
 export type { SplitSessionPillMeta as SplitChromeMeta };
+
+const CENTER_SAFE_GAP = 8;
+const CENTER_MAX_WIDTH = 360;
 
 /** The top chrome's floating island glass as last evaluated, exported for headless resize tests. */
 export const topChromeGlassProbe = { glassEffect: "", backdropFilter: "" };
@@ -101,18 +114,20 @@ function TopChromeCircleButton(props: {
   onPress: () => void;
 }) {
   return (
-    <BaseButton
-      ref={props.buttonRef}
-      testID={props.testID}
-      accessibilityLabel={props.label}
-      tooltip={tip(props.label, props.shortcut, "bottom")}
-      disabled={props.disabled}
-      onPress={props.onPress}
-      class={`pointer-events-auto size-9 shrink-0 items-center justify-center rounded-full ${GLASS_ISLAND_SURFACE} ${GLASS_ISLAND_INTERACTIVE} ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} disabled:opacity-40`}
-      style={probeTopChromeStyle(glassDuringResize(GLASS_ISLAND_STYLE))}
-    >
-      <Icon name={props.icon} size={18} tone={props.active ? "brand-text" : "foreground"} />
-    </BaseButton>
+    <View desktop={{ windowDrag: false }} class="size-9 shrink-0">
+      <BaseButton
+        ref={props.buttonRef}
+        testID={props.testID}
+        accessibilityLabel={props.label}
+        tooltip={tip(props.label, props.shortcut, "bottom")}
+        disabled={props.disabled}
+        onPress={props.onPress}
+        class={`pointer-events-auto size-9 shrink-0 items-center justify-center rounded-full ${GLASS_ISLAND_SURFACE} ${GLASS_ISLAND_INTERACTIVE} ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} disabled:opacity-40`}
+        style={probeTopChromeStyle(glassDuringResize(GLASS_ISLAND_STYLE))}
+      >
+        <Icon name={props.icon} size={18} tone={props.active ? "brand-text" : "foreground"} />
+      </BaseButton>
+    </View>
   );
 }
 
@@ -185,7 +200,7 @@ function codingSessionActionMenuItems(): MenuItem[] {
 }
 
 /** Centered 36pt Liquid Glass pill for a Document pane (file icon, title, unsaved dot, popover with doc actions & open tabs). */
-function DocPill(props: { pane: "primary" | "split"; path: () => string | undefined }) {
+function DocPill(props: { pane: "primary" | "split"; path: () => string | undefined; onWidth?: (width: number) => void }) {
   const isSplit = props.pane === "split";
   const open = signal(false);
   const doc = computed(() => {
@@ -206,15 +221,18 @@ function DocPill(props: { pane: "primary" | "split"; path: () => string | undefi
   });
 
   const trigger = () => (
-    <BaseButton
+    <View
       testID={isSplit ? "split-doc-pill" : "doc-pill"}
+      desktop={{ windowDrag: false }}
+      role="button"
       accessibilityLabel={title()}
       onPress={isSplit ? () => focusPane("split") : undefined}
+      onLayout={(e) => props.onWidth?.(e.bounds.size.width)}
       onContextMenu={(e: ContextMenuEvent) => {
         const p = props.path();
         if (p) Menu.popup(documentActionMenuItems(p, isSplit), e.pagePosition);
       }}
-      class={`pointer-events-auto h-9 max-w-[360px] flex-row items-center gap-1.5 rounded-full pl-3 pr-2.5 transition-colors duration-150 ease-out-quint motion-reduce:transition-none ${GLASS_ISLAND_SURFACE} ${GLASS_ISLAND_INTERACTIVE} ${FOCUS_RING}`}
+      class={`pointer-events-auto h-9 min-w-0 max-w-full flex-row items-center gap-1.5 rounded-full pl-3 pr-2.5 transition-colors duration-150 ease-out-quint motion-reduce:transition-none ${GLASS_ISLAND_SURFACE} ${GLASS_ISLAND_INTERACTIVE} ${FOCUS_RING}`}
       style={probeTopChromeStyle(glassDuringResize(GLASS_ISLAND_STYLE))}
     >
       <If when={isFocused()}>
@@ -239,7 +257,7 @@ function DocPill(props: { pane: "primary" | "split"; path: () => string | undefi
         </View>
       </If>
       <Icon name="chevronDown" size={11} tone="subtle" class="shrink-0" />
-    </BaseButton>
+    </View>
   );
 
   return (
@@ -375,6 +393,8 @@ export function TopChrome(props: {
   splitMeta?: () => SplitSessionPillMeta | undefined;
   /** External hover signal (e.g. from `PersonaHeader`) that keeps the hover top bar revealed. */
   extraHover?: () => boolean;
+  /** True when the wallpaper HeaderBand already frames this transcript's top edge on Windows/Linux. */
+  headerBandVisible?: () => boolean;
 }) {
   if (!platform.desktop) return null;
   const isSplit = props.pane === "split";
@@ -408,9 +428,46 @@ export function TopChrome(props: {
     }
     return 12;
   });
-  const rightInset = computed(() => (isRightmost() ? titleBarRightPadding(titleBarArea().right, 12) : 12));
+  const rightFrameInset = computed(() => (!isSplit && !isSplitOpen() ? personaDrawerDockedWidth() : 0));
+  const rightInset = computed(() => (isRightmost() ? titleBarRightPadding(titleBarArea().right, 12, rightFrameInset()) : 12));
+
+  const stripWidth = signal(0);
+  const leftClusterWidth = signal(0);
+  const rightClusterWidth = signal(0);
+  const centerContentWidth = signal(0);
+  const safeLeft = computed(() => {
+    const width = stripWidth();
+    if (!width) return 0;
+    return Math.min(width, leftClusterWidth() + CENTER_SAFE_GAP);
+  });
+  const safeRight = computed(() => {
+    const width = stripWidth();
+    if (!width) return 0;
+    return Math.max(safeLeft(), width - rightClusterWidth() - CENTER_SAFE_GAP);
+  });
+  const safeWidth = computed(() => Math.max(0, safeRight() - safeLeft()));
+  const centerMaxWidth = computed(() => Math.min(CENTER_MAX_WIDTH, safeWidth()));
+  const centerWidth = computed(() => {
+    const max = centerMaxWidth();
+    if (max <= 0) return 0;
+    const measured = centerContentWidth();
+    return Math.min(measured > 0 ? measured : max, max);
+  });
+  const centerLeft = computed(() => centeredBoxLeftInSafeSpan(stripWidth(), centerWidth(), safeLeft(), safeRight()));
+  const centerPositionerLeft = computed(() => centerLeft() + centerWidth() / 2 - centerMaxWidth() / 2);
+
+  effect(() => {
+    const width = stripWidth();
+    const left = safeLeft();
+    const right = safeRight();
+    untracked(() => topChromeSafeSpans[isSplit ? "split" : "primary"].set({ width, left, right }));
+  });
+  cleanup(() => resetTopChromeSafeSpan(isSplit ? "split" : "primary"));
 
   const barRevealed = computed(() => stripHovered() || Boolean(props.extraHover?.()));
+  const framedByHeaderBand = computed(
+    () => (platform.os === "windows" || platform.os === "linux") && Boolean(wallpaper()) && Boolean(props.headerBandVisible?.()),
+  );
   const hoverBarHeight = computed(() =>
     (props.mode() === "persona" && props.personaReading?.() ? VEIL_HEIGHT_CODING : TITLE_BAR_HEIGHT) + paneTopInset(),
   );
@@ -436,23 +493,25 @@ export function TopChrome(props: {
       class="pointer-events-none absolute inset-x-0 top-0 z-20"
     >
       {/* Hover top bar: transparent & borderless at rest, delicate wash + crisp 0.5px bottom hairline on hover. */}
-      <View
-        testID={
-          isSplit
-            ? barRevealed()
-              ? "split-top-chrome-hover-bar-active"
-              : "split-top-chrome-hover-bar"
-            : barRevealed()
-              ? "top-chrome-hover-bar-active"
-              : "top-chrome-hover-bar"
-        }
-        class={`pointer-events-none absolute inset-x-0 top-0 border-b-[0.5px] border-hairline transition-opacity duration-180 ease-out-quint motion-reduce:transition-none ${hoverBarSurface()}`}
-        style={{
-          height: hoverBarHeight(),
-          opacity: barRevealed() ? 1 : 0,
-          ...(wallpaper() && WALLPAPER_FROST ? glassDuringResize(GLASS_REGULAR) : undefined),
-        }}
-      />
+      <If when={!framedByHeaderBand()}>
+        <View
+          testID={
+            isSplit
+              ? barRevealed()
+                ? "split-top-chrome-hover-bar-active"
+                : "split-top-chrome-hover-bar"
+              : barRevealed()
+                ? "top-chrome-hover-bar-active"
+                : "top-chrome-hover-bar"
+          }
+          class={`pointer-events-none absolute inset-x-0 top-0 border-b-[0.5px] border-hairline transition-opacity duration-180 ease-out-quint motion-reduce:transition-none ${hoverBarSurface()}`}
+          style={{
+            height: hoverBarHeight(),
+            opacity: barRevealed() ? 1 : 0,
+            ...(wallpaper() && WALLPAPER_FROST ? glassDuringResize(GLASS_REGULAR) : undefined),
+          }}
+        />
+      </If>
 
       {/* Window-drag & .md drop strip centered on stripLine (44 + paneTopInset()). */}
       <View
@@ -460,6 +519,7 @@ export function TopChrome(props: {
         desktop={{ windowDrag: true }}
         class="pointer-events-auto relative inset-x-0 top-0"
         style={{ height: TITLE_BAR_HEIGHT + paneTopInset() }}
+        onLayout={(e) => stripWidth.set(e.bounds.size.width)}
         onMouseEnter={() => stripHovered.set(true)}
         onMouseLeave={() => stripHovered.set(false)}
         onFileDrop={(e) => {
@@ -473,6 +533,7 @@ export function TopChrome(props: {
         <View
           class="pointer-events-none absolute bottom-0 left-0 top-0 z-10 flex-row items-center gap-2"
           style={{ paddingTop: paneTopInset(), paddingLeft: leftInset() }}
+          onLayout={(e) => leftClusterWidth.set(e.bounds.size.width)}
         >
           <Presence show={showSidebarActions()} scaleFrom={0.92} class="pointer-events-auto shrink-0 flex-row items-center gap-2">
             <View
@@ -505,31 +566,38 @@ export function TopChrome(props: {
           <Presence show={Boolean(parent())} class="pointer-events-auto shrink-0">
             <If when={parent()}>
               {(up) => (
-                <BaseButton
-                  testID="top-chrome-back-parent"
-                  onPress={() => openDaemonSession(up().id)}
-                  tooltip={tip(tf("Back to {title}", "回到 {title}", { title: up().title }), undefined, "bottom")}
-                  class={`h-9 max-w-44 shrink-0 flex-row items-center gap-1 rounded-full px-3 ${GLASS_ISLAND_SURFACE} ${GLASS_ISLAND_INTERACTIVE} ${PRESS} ${PRESS_SCALE} ${FOCUS_RING}`}
-                  style={probeTopChromeStyle(glassDuringResize(GLASS_ISLAND_STYLE))}
-                >
-                  <Icon name="arrowLeft" size={12} tone="subtle" />
-                  <Text class={`shrink truncate ${uiType("2xs")} font-medium text-muted-foreground`}>{up().title}</Text>
-                </BaseButton>
+                <View desktop={{ windowDrag: false }} class="max-w-44 shrink-0">
+                  <BaseButton
+                    testID="top-chrome-back-parent"
+                    onPress={() => openDaemonSession(up().id)}
+                    tooltip={tip(tf("Back to {title}", "回到 {title}", { title: up().title }), undefined, "bottom")}
+                    class={`h-9 max-w-44 shrink-0 flex-row items-center gap-1 rounded-full px-3 ${GLASS_ISLAND_SURFACE} ${GLASS_ISLAND_INTERACTIVE} ${PRESS} ${PRESS_SCALE} ${FOCUS_RING}`}
+                    style={probeTopChromeStyle(glassDuringResize(GLASS_ISLAND_STYLE))}
+                  >
+                    <Icon name="arrowLeft" size={12} tone="subtle" />
+                    <Text class={`shrink truncate ${uiType("2xs")} font-medium text-muted-foreground`}>{up().title}</Text>
+                  </BaseButton>
+                </View>
               )}
             </If>
           </Presence>
         </View>
 
-        {/* Center slot: mathematically centered on the pane, independent of left/right controls */}
+        {/* Center slot: mathematically centered when it fits, clamped into the measured clear span when narrow. */}
         <View
-          class="pointer-events-none absolute inset-0 z-20 items-center justify-center"
-          style={{ paddingTop: paneTopInset() }}
+          class="pointer-events-none absolute bottom-0 z-20 items-center justify-center"
+          style={{ top: paneTopInset(), left: centerPositionerLeft(), width: centerMaxWidth() }}
         >
           <If when={props.mode() === "coding"}>
-            <SessionPill pane={props.pane} splitMeta={props.splitMeta} probeStyle={probeTopChromeStyle} />
+            <SessionPill
+              pane={props.pane}
+              splitMeta={props.splitMeta}
+              probeStyle={probeTopChromeStyle}
+              onWidth={(width) => centerContentWidth.set(width)}
+            />
           </If>
           <If when={props.mode() === "doc"}>
-            <DocPill pane={props.pane} path={() => props.docPath?.()} />
+            <DocPill pane={props.pane} path={() => props.docPath?.()} onWidth={(width) => centerContentWidth.set(width)} />
           </If>
         </View>
 
@@ -537,6 +605,7 @@ export function TopChrome(props: {
         <View
           class="pointer-events-none absolute bottom-0 right-0 top-0 z-10 flex-row items-center gap-2"
           style={{ paddingTop: paneTopInset(), paddingRight: rightInset() }}
+          onLayout={(e) => rightClusterWidth.set(e.bounds.size.width)}
         >
           <If
             when={isSplit}
@@ -588,6 +657,7 @@ export function TopChrome(props: {
                 icon="swap"
                 size="sm"
                 label={tr("Swap split sides", "交换左右分屏")}
+                style={{ width: 24, height: 24 }}
                 onPress={swapSplitSide}
               />
               <IconButton
@@ -595,6 +665,7 @@ export function TopChrome(props: {
                 icon="expand"
                 size="sm"
                 label={tr("Open in main pane", "在主视图中打开")}
+                style={{ width: 24, height: 24 }}
                 onPress={() => promoteSplitToPrimary(props.splitMeta?.()?.liveRef)}
               />
               <IconButton
@@ -602,6 +673,7 @@ export function TopChrome(props: {
                 icon="x"
                 size="sm"
                 label={tr("Close split", "关闭分屏")}
+                style={{ width: 24, height: 24 }}
                 onPress={closeSplit}
               />
             </View>

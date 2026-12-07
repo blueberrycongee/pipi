@@ -21,7 +21,7 @@ import {
   type SmsThrowFlight,
   type SmsThrowSurface,
 } from "../ui/pip-throw";
-import { readingType } from "../ui/typography";
+import { bubbleType } from "../ui/typography";
 import { BubbleTail } from "./PipPresence";
 
 type SmsSlot = NonNullable<DisplayUserRow["sms"]>;
@@ -94,10 +94,10 @@ function ThrowClone(props: { flight: SmsThrowFlight; smsSlot: () => SmsSlot | un
           </If>
           {/* White SMS text is pre-laid out at the target bubble width, exactly
               as UserRow will set it, so the crossfade never re-wraps a line. */}
-          <View class="max-w-full self-end gap-1.5 px-3.5 py-2" style={{ maxWidth: f.maxWidth, opacity: f.whiteTextOpacity }}>
+          <View class="max-w-full self-end gap-1.5 px-3.5 py-[7px]" style={{ maxWidth: f.maxWidth, opacity: f.whiteTextOpacity }}>
             <View>
               <Text
-                class={`${readingType()} text-brand-foreground ${folded() ? "line-clamp-6" : ""}`}
+                class={`${bubbleType()} text-brand-foreground ${folded() ? "line-clamp-6" : ""}`}
                 style={folded() ? { maskImage: "linear-gradient(to bottom, black 64%, transparent 94%)" } : undefined}
               >
                 {f.text}
@@ -117,7 +117,7 @@ function ThrowClone(props: { flight: SmsThrowFlight; smsSlot: () => SmsSlot | un
               class="absolute bottom-0 pl-0.5"
               style={{ left: inputLeft, width: f.origin.width, opacity: f.darkTextOpacity, paddingTop: f.inputVerticalPadding, paddingBottom: f.inputVerticalPadding }}
             >
-              <Text class={`${readingType()} text-foreground ${folded() ? "line-clamp-6" : ""}`}>{f.text}</Text>
+              <Text class={`${bubbleType()} text-foreground ${folded() ? "line-clamp-6" : ""}`}>{f.text}</Text>
             </View>
           </If>
         </View>

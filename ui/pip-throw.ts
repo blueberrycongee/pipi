@@ -33,6 +33,7 @@ import {
   batch,
   createAnimatedValue,
   Easing,
+  platform,
   reduceMotion,
   signal,
   type Signal,
@@ -42,7 +43,7 @@ import {
 import { chatStageWidth, smsUserBubbleMaxWidth } from "../lib/layout";
 import { estimateUserBubbleMetrics } from "../lib/user-lines";
 import { FONT_SIZES, readingSize } from "../store/prefs";
-import { readingTypeLineHeight } from "./typography";
+import { bubbleLineHeight } from "./typography";
 
 export interface ThrowRect {
   x: number;
@@ -169,9 +170,9 @@ export interface SmsThrowFlight {
   scaleDone: Promise<void>;
 }
 
-/** Matches `UserRow` SMS bubble padding (`px-3.5 py-2` = 14pt horizontal, 8pt vertical). */
+/** Matches `UserRow` SMS bubble padding (`px-3.5 py-[7px]` = 14pt horizontal, 7pt vertical). */
 const BUBBLE_PAD_X = 14;
-const BUBBLE_PAD_Y = 8;
+const BUBBLE_PAD_Y = 7;
 
 /**
  * Native spring parameters measured frame-by-frame from macOS iMessage. X is
@@ -1047,10 +1048,12 @@ export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: bo
   const snapshot = state.pendingSendInputSnapshot;
   state.pendingSendInputSnapshot = undefined;
   const inputFrameHeight = snapshot?.frameHeight || state.composerInputMetrics.frameHeight || origin.height;
-  const fallbackInputRestHeight = Math.max(32, Math.ceil((32 * readingSize()) / FONT_SIZES.reading.default));
+  const fallbackInputRestHeight = platform.desktop
+    ? Math.max(36, bubbleLineHeight() + 14)
+    : Math.max(32, Math.ceil((32 * readingSize()) / FONT_SIZES.reading.default));
   const measuredInputRestHeight = snapshot?.restHeight || state.composerInputMetrics.restHeight;
   const inputRestHeight = measuredInputRestHeight || inputFrameHeight;
-  const inputVerticalPadding = Math.max(0, ((measuredInputRestHeight || fallbackInputRestHeight) - Math.ceil(readingTypeLineHeight())) / 2);
+  const inputVerticalPadding = Math.max(0, ((measuredInputRestHeight || fallbackInputRestHeight) - bubbleLineHeight()) / 2);
   const composerShrink = Math.max(0, inputFrameHeight - inputRestHeight);
   // The composer bottom is stable as a multiline field grows and shrinks in the
   // docked bar, so the cached bottom remains the right lift-off line even when
@@ -1065,7 +1068,7 @@ export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: bo
 
   const folded = Boolean(opts?.folded);
   const fontScale = readingSize() / FONT_SIZES.reading.default;
-  const estimate = estimateUserBubbleMetrics(text, maxWidth, fontScale, folded);
+  const estimate = estimateUserBubbleMetrics(text, maxWidth, fontScale, folded, bubbleLineHeight(), 2 * BUBBLE_PAD_Y);
   const estimatedWidth = Math.min(maxWidth, estimate.width);
   const inputCapsuleWidth = Math.max(32, origin.width + 2 * BUBBLE_PAD_X);
   const unitWidth = Math.max(inputCapsuleWidth, Math.ceil(maxWidth) + 1);

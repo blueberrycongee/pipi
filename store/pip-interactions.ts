@@ -241,6 +241,7 @@ export interface PipMessageMenuState extends PipMessageSnapshot {
 const menu = signal<PipMessageMenuState | undefined>(undefined);
 export const pipMessageMenu = () => menu();
 export function openPipMessageMenu(message: PipMessageSnapshot, x: number, y: number, anchor?: PipMessageMenuAnchor, tapbackOnly = false) {
+  longPress.set(undefined);
   menu.set({ ...message, x, y, ...(anchor ? { anchor } : {}), ...(tapbackOnly ? { tapbackOnly } : {}) });
 }
 export function closePipMessageMenu() {
@@ -253,6 +254,8 @@ export interface PipReplyFocusFrame {
   width: number;
   height: number;
   paneWidth: number;
+  /** The focus pane's height, measured with the bubble so corridor geometry never reads a second layout generation. */
+  paneHeight?: number;
 }
 
 export interface PipReplyTarget extends PipMessageSnapshot {
@@ -263,9 +266,19 @@ export interface PipReplyTarget extends PipMessageSnapshot {
 const reply = signal<PipReplyTarget | undefined>(undefined);
 export const pipReplyTarget = () => reply();
 
+/** The long-press focus target shares the reply replica's immutable snapshot and measurement. */
+export interface PipLongPressTarget extends PipMessageSnapshot {
+  initialFrame?: PipReplyFocusFrame;
+}
+
+const longPress = signal<PipLongPressTarget | undefined>(undefined);
+export const pipLongPressTarget = () => longPress();
+
 /** The transcript original temporarily veiled by its exact focus replica. */
 const covered = signal<string | undefined>(undefined);
 export const pipReplyCoveredId = () => covered();
+/** Mode-neutral name for the same veiled original: reply and long-press focus share one cover slot. */
+export const pipFocusCoveredId = () => covered();
 export function coverPipReplyOriginal(displayId: string) {
   covered.set(displayId);
 }
@@ -276,11 +289,32 @@ export function uncoverPipReplyOriginal(displayId?: string) {
 /** Enters the reply-focus state for one message. No wire is written until the person actually sends. */
 export function beginPipReply(message: PipMessageSnapshot, options?: { initialFrame?: PipReplyFocusFrame }) {
   menu.set(undefined);
+  longPress.set(undefined);
   reply.set({ ...message, ...(options?.initialFrame ? { initialFrame: options.initialFrame } : {}) });
 }
 
 export function clearPipReply() {
   reply.set(undefined);
+}
+
+/** Enters long-press focus. It is a reading/reaction surface, never a composer reply seed. */
+export function beginPipLongPressFocus(message: PipMessageSnapshot, options?: { initialFrame?: PipReplyFocusFrame }) {
+  menu.set(undefined);
+  reply.set(undefined);
+  longPress.set({ ...message, ...(options?.initialFrame ? { initialFrame: options.initialFrame } : {}) });
+}
+
+export function clearPipLongPressFocus() {
+  longPress.set(undefined);
+}
+
+/** The active focus surface, when either mode owns one. Kept derived so reply's existing API remains authoritative. */
+export function pipFocusState(): { mode: "reply"; target: PipReplyTarget } | { mode: "longPress"; target: PipLongPressTarget } | undefined {
+  const replyTarget = reply();
+  if (replyTarget) return { mode: "reply", target: replyTarget };
+  const longPressTarget = longPress();
+  if (longPressTarget) return { mode: "longPress", target: longPressTarget };
+  return undefined;
 }
 
 /** A quote preview asks the chat to bring its target back into view. */
@@ -294,6 +328,7 @@ export function locatePipReply(target: string) {
 export function resetPipInteractionChrome() {
   menu.set(undefined);
   reply.set(undefined);
+  longPress.set(undefined);
   covered.set(undefined);
   locate.set(undefined);
 }

@@ -1,5 +1,7 @@
 import { expect, test } from "nsh/test";
+import type { UpdateProgress } from "nsh/updater";
 import { fakeBackend } from "../dev/fake-pi";
+import { activeToasts } from "./app";
 import type { Backend } from "./backend";
 import { useBackend } from "./backend";
 import {
@@ -9,6 +11,7 @@ import {
   beginAppUpdate,
   checkForAppUpdate,
   dismissAppUpdate,
+  installAppUpdate,
 } from "./update";
 
 interface OfferedPackage {
@@ -27,6 +30,10 @@ function useUpdateBackend(offered: OfferedPackage) {
     runtimePresent: true,
     appChecks: 0,
     appOffer: null as null | { version: string; notes?: string; url: string; canInstall: boolean; shell: boolean },
+    downloadImplementation: undefined as ((onProgress?: (progress: UpdateProgress) => void) => Promise<void>) | undefined,
+    progressDownload: undefined as ((progress: UpdateProgress) => void) | undefined,
+    finishDownload: undefined as (() => void) | undefined,
+    installs: 0,
   };
   const base = fakeBackend();
   const backend: Backend = {
@@ -52,7 +59,7 @@ function useUpdateBackend(offered: OfferedPackage) {
     async hasBundledNodeRuntime() {
       return api.runtimePresent;
     },
-    async downloadAppPackage() {
+    async downloadAppPackage(onProgress) {
       api.downloads++;
       api.downloaded.push(api.offered.version);
       if (api.failNextDownload) {
@@ -60,6 +67,11 @@ function useUpdateBackend(offered: OfferedPackage) {
         api.offered = { version: "0.2.37", build: 22 };
         throw new Error("HTTP 404");
       }
+      if (api.downloadImplementation) return api.downloadImplementation(onProgress);
+    },
+    async restartToPackage() {
+      api.installs++;
+      return new Promise<void>(() => {});
     },
   };
   _resetAppUpdateForTests();
@@ -71,6 +83,14 @@ const version = () => {
   const s = appUpdate();
   return "update" in s ? s.update.version : undefined;
 };
+
+async function eventually(check: () => boolean, what: string) {
+  for (let i = 0; i < 100; i++) {
+    if (check()) return;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  throw new Error(`timed out waiting for ${what}`);
+}
 
 test("a background check refreshes an available update without undismissing the same one", async () => {
   const api = useUpdateBackend({ version: "0.2.34", build: 19 });
@@ -91,6 +111,73 @@ test("a background check refreshes an available update without undismissing the 
   await checkForAppUpdate();
   expect(api.checks).toBe(3);
   expect(version()).toBe("0.2.35");
+  expect(appUpdateVisible()).toBe(true);
+});
+
+test("a manual check reopens the same available update after it is dismissed", async () => {
+  const api = useUpdateBackend({ version: "0.2.34", build: 19 });
+
+  await checkForAppUpdate();
+  dismissAppUpdate();
+  expect(appUpdateVisible()).toBe(false);
+
+  await checkForAppUpdate(true);
+  expect(api.checks).toBe(2);
+  expect(version()).toBe("0.2.34");
+  expect(appUpdateVisible()).toBe(true);
+});
+
+test("dismissing any update phase only hides the card, and a hidden download completes in the background", async () => {
+  const api = useUpdateBackend({ version: "0.2.34", build: 19 });
+  api.downloadImplementation = (onProgress) =>
+    new Promise<void>((resolve) => {
+      api.progressDownload = onProgress;
+      api.finishDownload = () => resolve();
+    });
+
+  await checkForAppUpdate();
+  expect(appUpdate().phase).toBe("available");
+  expect(appUpdateVisible()).toBe(true);
+
+  dismissAppUpdate();
+  expect(appUpdateVisible()).toBe(false);
+  await checkForAppUpdate(true);
+  expect(appUpdateVisible()).toBe(true);
+
+  const downloading = beginAppUpdate();
+  await eventually(() => api.downloads === 1 && Boolean(api.progressDownload), "the download to start");
+  expect(appUpdate().phase).toBe("downloading");
+
+  dismissAppUpdate();
+  expect(appUpdateVisible()).toBe(false);
+  api.progressDownload?.({ received: 500, total: 1000 });
+  expect(appUpdate().phase).toBe("downloading");
+  expect(appUpdateVisible()).toBe(false);
+
+  const checksBeforeReopen = api.checks;
+  api.finishDownload?.();
+  await downloading;
+  expect(appUpdate().phase).toBe("ready");
+  expect(appUpdateVisible()).toBe(false);
+  expect(activeToasts().some((item) => item.text === "pipi 0.2.34 is ready" && item.action?.label === "View")).toBe(true);
+
+  await checkForAppUpdate(true);
+  expect(api.checks).toBe(checksBeforeReopen);
+  expect(appUpdate().phase).toBe("ready");
+  expect(appUpdateVisible()).toBe(true);
+
+  dismissAppUpdate();
+  expect(appUpdateVisible()).toBe(false);
+  await checkForAppUpdate(true);
+  expect(appUpdateVisible()).toBe(true);
+
+  void installAppUpdate();
+  expect(appUpdate().phase).toBe("installing");
+  expect(api.installs).toBe(1);
+  dismissAppUpdate();
+  expect(appUpdateVisible()).toBe(false);
+  await checkForAppUpdate(true);
+  expect(appUpdate().phase).toBe("installing");
   expect(appUpdateVisible()).toBe(true);
 });
 

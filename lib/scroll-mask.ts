@@ -42,12 +42,13 @@ export function edgeFade(direction: "to bottom" | "to top", solidPx: number, fad
   return `linear-gradient(${direction}, ${stops.join(", ")})`;
 }
 
-export function edgeFadeMask(height: number, hiddenAbove: number, hiddenBelow: number): string | undefined {
+export function edgeFadeMask(height: number, hiddenAbove: number, hiddenBelow: number, opts?: { depth?: number; gain?: number }): string | undefined {
   if (height <= 0) return undefined;
-  const topVisible = 1 - clamp01(hiddenAbove / FADE_GAIN);
-  const bottomVisible = 1 - clamp01(hiddenBelow / FADE_GAIN);
+  const gain = opts?.gain ?? FADE_GAIN;
+  const topVisible = 1 - clamp01(hiddenAbove / gain);
+  const bottomVisible = 1 - clamp01(hiddenBelow / gain);
   if (topVisible >= 1 && bottomVisible >= 1) return undefined;
-  const depth = Math.min(FADE_DEPTH, height / 3);
+  const depth = Math.min(opts?.depth ?? FADE_DEPTH, height / 3);
   const stops = [
     ...maskRamp(topVisible, 1, 0, depth),
     ...maskRamp(1, bottomVisible, height - depth, height),

@@ -1,5 +1,5 @@
 import * as fs from "fs/promises";
-import { AudioPlayer, cleanup, context, createAnimatedValue, effect, Image, openUrl, platform, reduceMotion, signal, Text, untracked, Video, View, windowSize, type VideoRef } from "nsh";
+import { AudioPlayer, cleanup, context, createAnimatedValue, effect, Image, openUrl, reduceMotion, signal, Text, untracked, Video, View, windowSize, type VideoRef } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import { Menu } from "nsh/desktop";
 import { createFileProbeCache, type FileProbe } from "../lib/file-probe-cache";
@@ -30,7 +30,7 @@ import { EASING } from "../ui/motion";
 import { FOCUS_RING, GLASS_CLEAR, GLASS_CONTROL_SURFACE, GLASS_PILL_SURFACE, GLASS_REGULAR, GLASS_SURFACE_WASH, HOVER_REVEAL, PRESS, PRESS_SCALE, surfaceForOs } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { uiType } from "../ui/typography";
-import { closeZoom, isZoomOpen, openZoom } from "../ui/Zoom";
+import { closeZoom, isZoomOpen, openZoom, zoomStageTopPadding } from "../ui/Zoom";
 import { EditorSplitButton, editorMenuItems } from "./EditorOpen";
 import { ZoomImage, type ZoomGalleryEntry } from "./ZoomImage";
 
@@ -231,7 +231,7 @@ function ZoomVideoPlayer(props: { src: string; title: string; startAt?: number; 
   const paused = signal(false);
   const dims = signal<ImageDimensions | undefined>(props.natural);
   const win = untracked(windowSize);
-  const topPad = platform.os === "macos" ? 44 : 12;
+  const topPad = zoomStageTopPadding();
   const stage = signal<ImageDimensions>({
     width: Math.max(360, (win.width || 1120) - 24),
     height: Math.max(240, (win.height || 820) - topPad - 12 - 44),

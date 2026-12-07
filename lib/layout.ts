@@ -4,6 +4,12 @@ import { Haptics } from "nsh/mobile";
 
 const ZERO_TITLE_BAR: TitleBarArea = { height: 0, left: 0, right: 0 };
 const boundWindow = signal<WindowRef | null>(null);
+const titleBarAreaOverride = signal<TitleBarArea | null>(null);
+
+/** Harness-only title chrome geometry: headless desktops report zero, while tests need Windows/Linux caption shapes. */
+export function _setTitleBarAreaOverrideForTest(area: TitleBarArea | null): void {
+  titleBarAreaOverride.set(area);
+}
 
 /**
  * Registers the `WindowRef` captured while rendering the window root (`Shell`).
@@ -23,6 +29,8 @@ export function bindWindow(win: WindowRef | null): () => void {
  * context (render, reactive props/effects, event handlers, async callbacks).
  */
 export function titleBarArea(win?: WindowRef | null): TitleBarArea {
+  const override = titleBarAreaOverride();
+  if (override) return override;
   const target =
     win ??
     boundWindow() ??
@@ -157,6 +165,37 @@ export const topBarHeight = () => {
   if (!platform.desktop) return safeArea().top + MOBILE_TOP_BAR_HEIGHT;
   return TITLE_BAR_HEIGHT + paneTopInset();
 };
+
+/** Actual top clearance needed to sit below native window chrome (`58pt` on Linux CSD, `51pt` elsewhere). */
+export const effectiveTitleBarBottom = () =>
+  platform.os === "macos" ? TITLE_BAR_HEIGHT + SHEET_INSET : Math.max(TITLE_BAR_HEIGHT + SHEET_INSET, titleBarArea().height);
+
+/** Measured horizontal safe span of one pane's top chrome, in pane-local points. */
+export type TopChromeSafeSpan = { width: number; left: number; right: number };
+
+const zeroTopChromeSafeSpan = (): TopChromeSafeSpan => ({ width: 0, left: 0, right: 0 });
+
+/** Measured by each pane's `TopChrome`; centered floating headers clamp themselves into the same clear span. */
+export const topChromeSafeSpans = {
+  primary: signal(zeroTopChromeSafeSpan()),
+  split: signal(zeroTopChromeSafeSpan()),
+};
+
+export const resetTopChromeSafeSpan = (pane: "primary" | "split") => topChromeSafeSpans[pane].set(zeroTopChromeSafeSpan());
+
+/**
+ * Left edge of a box ideally centered in its pane, clamped into a horizontal
+ * safe span. When the ideal centered box already clears the span this returns
+ * the exact centered position; otherwise it shifts just enough to clear the
+ * obstructed side. Callers clamp the box's width to the span first.
+ */
+export function centeredBoxLeftInSafeSpan(paneWidth: number, contentWidth: number, safeLeft: number, safeRight: number): number {
+  const ideal = (paneWidth - contentWidth) / 2;
+  const min = Math.max(0, safeLeft);
+  const max = Math.min(paneWidth, safeRight) - contentWidth;
+  if (max < min) return Math.max(0, Math.min(Math.max(0, paneWidth - contentWidth), min));
+  return Math.min(Math.max(ideal, min), max);
+}
 
 /** Top scroll-veil height above coding and persona transcripts (before pane inset / safe area). */
 export const VEIL_HEIGHT_CODING = 56;

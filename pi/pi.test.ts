@@ -2830,7 +2830,7 @@ test("estimateUserBubbleMetrics is close but conservative for medium Chinese, mu
   const max = 518;
   const medium = estimateUserBubbleMetrics("这是一条三十字左右的中文消息用来检查发送动画是否自然顺畅", max);
   expect(medium.lines).toBe(1);
-  expect(medium.height).toBe(38);
+  expect(medium.height).toBe(34);
   // AppKit measured this bubble at 403.5pt; the pre-layout estimate sits a few
   // percent wide so its fallback target is left of the real right-aligned seat.
   expect(medium.width).toBeGreaterThan(403.5);
@@ -2838,14 +2838,14 @@ test("estimateUserBubbleMetrics is close but conservative for medium Chinese, mu
 
   const multi = estimateUserBubbleMetrics("第一行很短\n第二行是稍微长一点的中文内容用来折行\n第三行收尾", max);
   expect(multi.lines).toBe(3);
-  expect(multi.height).toBe(82);
+  expect(multi.height).toBe(74);
   expect(multi.width).toBeGreaterThan(264.5);
   expect(multi.width).toBeLessThan(300);
 
   const capped = estimateUserBubbleMetrics("长".repeat(200), max);
   expect(capped.width).toBe(max);
   expect(capped.lines).toBeGreaterThan(1);
-  expect(capped.height).toBeGreaterThan(38);
+  expect(capped.height).toBeGreaterThan(34);
 });
 
 test("a queue no bubble stands for gets its bubbles: the conversation is where the queue shows", () => {
@@ -4462,7 +4462,7 @@ test("DaemonClient fires callbacks.onExit before attached stream exit handlers s
   activeDaemon = await connectPromise;
 
   const attachPromise = activeDaemon.attach({ cwd: "/tmp/demo", agentId: "pi" });
-  const attachReq = JSON.parse(written[0]);
+  const attachReq = written.map((line) => JSON.parse(line)).find((record) => record.type === "attach");
   say({
     type: "attached",
     id: attachReq.id,

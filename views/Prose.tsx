@@ -23,7 +23,7 @@ import type { TextViewBlock, TextViewDocument, TextViewImage, TextViewInline, Te
 import { tr } from "../lib/i18n";
 import { CHAT_PROSE_MEASURE } from "../lib/layout";
 import { extractBlockMedia, resolveMediaTarget, type MediaItem } from "../lib/media";
-import { type FenceScan, freshFenceScan, mendSettledStrongEmphasis, mendStreamingMarkdown, PENDING_LINK_URL } from "../lib/mend";
+import { escapeSingleTildes, type FenceScan, freshFenceScan, mendSettledStrongEmphasis, mendStreamingMarkdown, PENDING_LINK_URL } from "../lib/mend";
 import { groupPipMessageBlocks } from "../lib/pip-bubbles";
 import { clearPacers, evictPacerRows, pacedStreamText } from "../lib/stream-pacer";
 import { markHorizontalScrollTouch } from "../lib/layout";
@@ -56,28 +56,39 @@ import { Icon } from "../ui/Icon";
 import { EASING } from "../ui/motion";
 import { FOCUS_RING, HOVER_REVEAL, PRESS } from "../ui/styles";
 import { tip } from "../ui/Tip";
-import { readingType, readingLineHeight, readingLeading, codeType } from "../ui/typography";
+import {
+  bubbleLeading,
+  bubbleLineHeight,
+  bubbleType,
+  codeType,
+  inlineCodeSize,
+  readingFontSize,
+  readingType,
+  readingLineHeight,
+  readingLeading,
+  type FontToken,
+} from "../ui/typography";
 import { readingSize, FONT_SIZES } from "../store/prefs";
 import { openZoom } from "../ui/Zoom";
 import { MediaGallery, MediaStreamContext, mediaZoomOptions, openMediaZoom, type MediaStreamScope } from "./Media";
 
 /** Shared typography classes for `TextView` fallback blocks (alerts, math, settled code). */
 export const proseClasses = computed(() => ({
-  root: `gap-3 ${readingType()} text-foreground`,
+  root: `gap-3 ${readingType()} ${readingLeading()} text-foreground`,
   heading: "text-foreground font-semibold tracking-tight",
   heading1: `mt-2 ${readingType("xl")}`,
   heading2: `mt-2 ${readingType("lg")}`,
   heading3: `mt-1.5 ${readingType()}`,
   heading4: `mt-1 ${readingType()}`,
-  code: `rounded-[4px] bg-muted/85 px-1 ${readingType("sm")} text-foreground`,
+  code: `rounded-[4px] bg-muted/85 px-1 text-[${inlineCodeSize()}px] ${readingLeading()} text-foreground`,
   codeBlock: "rounded-xl corner-squircle border-[0.5px] border-border bg-sunken",
   codeBlockCode: `p-3.5 ${codeType()} leading-relaxed`,
   link: "text-brand-text",
   blockquote: "border-l-2 border-border pl-3.5 text-muted-foreground",
   table: "rounded-lg corner-squircle border border-border",
   tableHead: "bg-muted",
-  tableCell: `px-3 py-1.5 ${readingType("sm")}`,
-  tableHeaderCell: `${readingType("xs")} font-semibold text-muted-foreground`,
+  tableCell: `px-3 py-1.5 ${readingType("sm")} ${readingLeading("sm")}`,
+  tableHeaderCell: `${readingType("xs")} ${readingLeading("xs")} font-semibold text-muted-foreground`,
   rule: "border-hairline",
   listMarker: "text-subtle",
 }));
@@ -85,12 +96,14 @@ export const proseClasses = computed(() => ({
 /** Typography classes for Markdown rendered inside Pip's incoming SMS bubble. */
 const bubbleProseClasses = computed(() => ({
   ...proseClasses(),
-  root: `gap-2 ${readingType()} text-foreground`,
-  code: `rounded-[4px] bg-sms-incoming-code px-1 ${readingType("sm")} text-foreground`,
+  root: `gap-2 ${bubbleType()} text-foreground`,
+  code: `rounded-[4px] bg-sms-incoming-code px-1 text-[${inlineCodeSize()}px] ${bubbleLeading()} text-foreground`,
   codeBlock: "rounded-xl corner-squircle border-[0.5px] border-hairline bg-background/85",
   codeBlockCode: `p-3 ${codeType()} leading-relaxed`,
   table: "rounded-lg corner-squircle border-[0.5px] border-hairline bg-background/70",
   tableHead: "bg-background/90",
+  tableCell: `px-3 py-1.5 ${bubbleType("sm")}`,
+  tableHeaderCell: `${bubbleType("xs")} font-semibold text-muted-foreground`,
 }));
 
 /** Gentle opacity entrance for newly created structural blocks (tables, rules, code cards). */
@@ -207,7 +220,7 @@ function isSimpleTable(block: Extract<TextViewBlock, { type: "table" }>): boolea
   return (block.rows ?? []).every((row) => row.every((cell) => !cell.colspan && isSimpleInline(cell.content)));
 }
 
-function flatInlineText(content: readonly TextViewInline[]): string {
+export function flatInlineText(content: readonly TextViewInline[]): string {
   let s = "";
   for (const n of content) {
     if (n.type === "text") s += n.text;
@@ -226,7 +239,8 @@ type BgRole = "muted" | "brand-soft" | "sms-code";
 
 interface InlineMarks {
   cls: string;
-  em?: number;
+  fontSize?: number;
+  lineHeight?: number;
   tone: ToneRole;
   bg?: BgRole;
   underline?: boolean;
@@ -238,7 +252,7 @@ interface InlineRun extends InlineMarks {
   text: string;
 }
 
-function collectRuns(content: readonly TextViewInline[], marks: InlineMarks, out: InlineRun[], inBubble = false) {
+function collectRuns(content: readonly TextViewInline[], marks: InlineMarks, out: InlineRun[], inBubble = false, token: FontToken = "md") {
   for (const n of content) {
     switch (n.type) {
       case "text":
@@ -250,24 +264,25 @@ function collectRuns(content: readonly TextViewInline[], marks: InlineMarks, out
           { ...marks, cls: `${marks.cls} font-semibold`, tone: marks.tone === "muted" ? "fg" : marks.tone },
           out,
           inBubble,
+          token,
         );
         break;
       case "emphasis":
-        collectRuns(n.content, { ...marks, cls: `${marks.cls} italic` }, out, inBubble);
+        collectRuns(n.content, { ...marks, cls: `${marks.cls} italic` }, out, inBubble, token);
         break;
       case "strikethrough":
-        collectRuns(n.content, { ...marks, strikethrough: true }, out, inBubble);
+        collectRuns(n.content, { ...marks, strikethrough: true }, out, inBubble, token);
         break;
       case "underline":
-        collectRuns(n.content, { ...marks, underline: true }, out, inBubble);
+        collectRuns(n.content, { ...marks, underline: true }, out, inBubble, token);
         break;
       case "highlight":
-        collectRuns(n.content, { ...marks, cls: `${marks.cls} rounded-xs corner-squircle`, bg: "brand-soft" }, out, inBubble);
+        collectRuns(n.content, { ...marks, cls: `${marks.cls} rounded-xs corner-squircle`, bg: "brand-soft" }, out, inBubble, token);
         break;
       case "small":
       case "subscript":
       case "superscript":
-        collectRuns(n.content, { ...marks, cls: `${marks.cls} ${readingType("xs")}` }, out, inBubble);
+        collectRuns(n.content, { ...marks, fontSize: readingFontSize("xs"), lineHeight: undefined }, out, inBubble, token);
         break;
       case "code":
         if (n.code) {
@@ -275,7 +290,8 @@ function collectRuns(content: readonly TextViewInline[], marks: InlineMarks, out
             ...marks,
             text: n.code,
             cls: `${marks.cls} font-mono rounded-sm corner-squircle px-1`,
-            em: 0.9,
+            fontSize: inlineCodeSize(token),
+            lineHeight: inBubble ? bubbleLineHeight(token) : readingLineHeight(token),
             tone: marks.tone === "brand" ? "brand" : "fg",
             bg: inBubble ? "sms-code" : "muted",
           });
@@ -286,13 +302,15 @@ function collectRuns(content: readonly TextViewInline[], marks: InlineMarks, out
           out.push({
             ...marks,
             text: n.text,
-            cls: `${marks.cls} font-mono ${readingType("xs")} rounded-sm corner-squircle px-1`,
+            cls: `${marks.cls} font-mono rounded-sm corner-squircle px-1`,
+            fontSize: readingFontSize("xs"),
+            lineHeight: undefined,
             bg: inBubble ? "sms-code" : "muted",
           });
         }
         break;
       case "link":
-        collectRuns(n.content, { ...marks, tone: "brand", underline: true, url: n.url }, out, inBubble);
+        collectRuns(n.content, { ...marks, tone: "brand", underline: true, url: n.url }, out, inBubble, token);
         break;
       case "break":
         out.push({ ...marks, text: "\n", bg: undefined });
@@ -415,10 +433,16 @@ function veilCuts(local: readonly { start: number; end: number; chunk: VeilChunk
 }
 
 /** Renders an array of `TextViewInline` nodes with per-chunk opacity veil spans (zero width shift). */
-export function renderVeiledInlines(content: readonly TextViewInline[], chunks: VeilChunk[], baseTone: ToneRole, inBubble = false): JSX.Element[] {
+export function renderVeiledInlines(
+  content: readonly TextViewInline[],
+  chunks: VeilChunk[],
+  baseTone: ToneRole,
+  inBubble = false,
+  token: FontToken = "md",
+): JSX.Element[] {
   pruneSettledChunks(chunks, Date.now());
   const runs: InlineRun[] = [];
-  collectRuns(content, { cls: "", tone: baseTone }, runs, inBubble);
+  collectRuns(content, { cls: "", tone: baseTone }, runs, inBubble, token);
   const out: JSX.Element[] = [];
   let offset = 0;
 
@@ -429,7 +453,13 @@ export function renderVeiledInlines(content: readonly TextViewInline[], chunks: 
     const local = sliceChunks(chunks, start, end);
     const clickableUrl = run.url && run.url !== PENDING_LINK_URL ? run.url : undefined;
     const cls = run.cls.trim() || undefined;
-    const size = run.em ? ({ fontSize: `${run.em}em` } as const) : undefined;
+    const size =
+      run.fontSize !== undefined || run.lineHeight !== undefined
+        ? ({
+            ...(run.fontSize !== undefined ? { fontSize: run.fontSize } : {}),
+            ...(run.lineHeight !== undefined ? { lineHeight: run.lineHeight } : {}),
+          } as const)
+        : undefined;
 
     if (local.length === 0) {
       out.push(
@@ -543,14 +573,23 @@ function blockFadeNode(v: RowVeil, index: number): { opacity: AnimatedValue } | 
 
 /* ── Block Components ────────────────────────────────────────────────────── */
 
-const headingClasses = computed(() => ({
-  1: `mt-2 ${readingType("xl")} font-semibold tracking-tight leading-snug`,
-  2: `mt-2 ${readingType("lg")} font-semibold tracking-tight leading-snug`,
-  3: `mt-1.5 ${readingType()} font-semibold leading-snug`,
-  4: `mt-1 ${readingType("base")} font-semibold leading-snug`,
-  5: `mt-1 ${readingType("sm")} font-semibold leading-snug`,
-  6: `mt-1 ${readingType("sm")} font-medium leading-snug`,
-}));
+const HEADING_TOKENS: Record<number, FontToken> = {
+  1: "xl",
+  2: "lg",
+  3: "md",
+  4: "base",
+  5: "sm",
+  6: "sm",
+};
+
+function headingClass(level: number, index: number, inBubble = false): string {
+  const token = HEADING_TOKENS[level] ?? "md";
+  const margin = inBubble ? (index === 0 ? "mt-0" : "mt-1") : level <= 2 ? "mt-2" : level === 3 ? "mt-1.5" : "mt-1";
+  const type = inBubble ? bubbleType(token) : `${readingType(token)} leading-snug`;
+  const weight = level === 6 ? "font-medium" : "font-semibold";
+  const tracking = level <= 2 ? "tracking-tight" : "";
+  return `${margin} ${type} ${weight} ${tracking}`.replace(/\s+/g, " ").trim();
+}
 
 function StreamingCodeCard(props: { code: string; chunks: VeilChunk[] }) {
   const codeSpans = () => {
@@ -618,6 +657,9 @@ function VeiledListView(props: {
     return Math.max(MARKER_MIN_WIDTH, Math.ceil((digits * MARKER_DIGIT_WIDTH + MARKER_DOT_WIDTH) * readingSize() / FONT_SIZES.reading.default));
   };
 
+  const typeClass = () => (props.inBubble ? bubbleType() : `${readingType()} ${readingLeading()}`);
+  const lineHeight = () => (props.inBubble ? bubbleLineHeight() : readingLineHeight());
+
   // Loose items sit a little farther apart — still thin: a selection dropped
   // between items targets only line boxes, and a wide gap dead-ends the drag.
   return (
@@ -633,12 +675,12 @@ function VeiledListView(props: {
             // top alignment is also first-baseline alignment. `items-baseline` is not
             // safe here: a composite content column has no reliable first baseline in
             // nsh, and the fallback is its bottom edge (with worse nested measurement).
-            <View class="flex-row items-start gap-2.5">
+            <View class={`flex-row items-start ${props.inBubble ? "gap-2" : "gap-2.5"}`}>
               <If
                 when={isTask()}
                 else={
                   <View class="shrink-0 items-end" style={{ minWidth: markerWidth() }}>
-                    <Text class={`${readingType()} ${readingLeading()} tabular-nums text-subtle`}>{markerText()}</Text>
+                    <Text class={`${typeClass()} tabular-nums text-subtle`}>{markerText()}</Text>
                   </View>
                 }
               >
@@ -646,7 +688,7 @@ function VeiledListView(props: {
                   class={`size-3.5 shrink-0 items-center justify-center rounded-xs corner-squircle border ${
                     item().checked ? "border-brand bg-brand" : "border-hairline-focus bg-card"
                   }`}
-                  style={{ marginTop: Math.max(0, (readingLineHeight() - 14) / 2) }}
+                  style={{ marginTop: Math.max(0, Math.round((lineHeight() - 14) / 2)) }}
                 >
                   <If when={item().checked}>
                     <Icon name="check" size={10} tone="brand-foreground" />
@@ -661,7 +703,7 @@ function VeiledListView(props: {
                       <View>
                         <If when={child().type === "paragraph" ? (child() as Extract<TextViewBlock, { type: "paragraph" }>) : undefined}>
                           {(para) => (
-                            <Text class={`${readingType()} ${readingLeading()}`}>
+                            <Text class={typeClass()}>
                               {renderVeiledInlines(para().content, props.chunks().get(key()) ?? [], props.baseTone, props.inBubble)}
                             </Text>
                           )}
@@ -719,8 +761,8 @@ function VeiledTableView(props: {
               <Each of={props.block.head} key="index">
                 {(cell, c) => (
                   <View class="min-w-24 flex-1 px-3 py-1.5">
-                    <Text class={`${readingType("xs")} font-semibold ${alignClass(c())}`}>
-                      {renderVeiledInlines(cell().content, props.chunks().get(`th:${props.blockIdx()}:${c()}`) ?? [], "muted", props.inBubble)}
+                    <Text class={`${props.inBubble ? bubbleType("xs") : `${readingType("xs")} ${readingLeading("xs")}`} font-semibold ${alignClass(c())}`}>
+                      {renderVeiledInlines(cell().content, props.chunks().get(`th:${props.blockIdx()}:${c()}`) ?? [], "muted", props.inBubble, "xs")}
                     </Text>
                   </View>
                 )}
@@ -732,8 +774,8 @@ function VeiledTableView(props: {
                   <Each of={row()} key="index">
                     {(cell, c) => (
                       <View class="min-w-24 flex-1 px-3 py-1.5">
-                        <Text class={`${readingType("sm")} ${readingLeading("sm")} ${alignClass(c())}`}>
-                          {renderVeiledInlines(cell().content, props.chunks().get(`td:${props.blockIdx()}:${r()}:${c()}`) ?? [], "fg", props.inBubble)}
+                        <Text class={`${props.inBubble ? bubbleType("sm") : `${readingType("sm")} ${readingLeading("sm")}`} ${alignClass(c())}`}>
+                          {renderVeiledInlines(cell().content, props.chunks().get(`td:${props.blockIdx()}:${r()}:${c()}`) ?? [], "fg", props.inBubble, "sm")}
                         </Text>
                       </View>
                     )}
@@ -1062,7 +1104,7 @@ function parseSettledMarkdown(source: string): SettledMarkdownParse {
     settledMarkdownParses.set(source, hit);
     return hit;
   }
-  const doc = TextView.parse(source, { streaming: false });
+  const doc = TextView.parse(escapeSingleTildes(source), { streaming: false });
   const entry: SettledMarkdownParse = {
     blocks: doc.blocks,
     ...(doc.footnotes ? { footnotes: doc.footnotes } : {}),
@@ -1404,7 +1446,7 @@ export function proseRows(row: { id: string; text: string; streaming: boolean; p
     if (!scan || text.length - from <= 1200 || (heldAt !== undefined && text.length - heldAt <= 1200)) return;
     const nextBoundary = findIncrementalBoundary(text, scan);
     if (nextBoundary <= from) return;
-    const settled = TextView.parse(text.slice(from, nextBoundary), { streaming: false }).blocks;
+    const settled = TextView.parse(escapeSingleTildes(text.slice(from, nextBoundary)), { streaming: false }).blocks;
     const rest = TextView.parse(mendStreamingMarkdown(text.slice(nextBoundary)).source, { streaming: true }).blocks;
     if (!splitAgrees(settled, rest, live)) {
       heldAt = text.length;
@@ -1663,13 +1705,13 @@ export function ProseBlock(props: { row: ProseRow; inBubble?: boolean }) {
                           }
                         >
                           {(quote) => (
-                            <View class="gap-1.5 border-l-2 border-brand/35 pl-3.5" selectable>
+                            <View class={props.inBubble ? "gap-1 border-l-2 border-brand/35 pl-3" : "gap-1.5 border-l-2 border-brand/35 pl-3.5"} selectable>
                               <Each of={quote().children} key="index">
                                 {(qChild, k) => (
                                   <View>
                                     <If when={qChild().type === "paragraph" ? (qChild() as Extract<TextViewBlock, { type: "paragraph" }>) : undefined}>
                                       {(qp) => (
-                                        <Text class={`${readingType()} ${readingLeading()} italic`}>
+                                        <Text class={`${props.inBubble ? bubbleType() : `${readingType()} ${readingLeading()}`} italic`}>
                                           {renderVeiledInlines(qp().content, chunksOf(`bq:${index()}:${k()}`), "muted", props.inBubble)}
                                         </Text>
                                       )}
@@ -1711,8 +1753,8 @@ export function ProseBlock(props: { row: ProseRow; inBubble?: boolean }) {
                     const key = () => `h:${index()}`;
                     return (
                       <View selectable>
-                        <Text role="header" accessibilityLevel={heading().level} class={headingClasses()[heading().level]}>
-                          {renderVeiledInlines(heading().content, chunksOf(key()), "fg", props.inBubble)}
+                        <Text role="header" accessibilityLevel={heading().level} class={headingClass(heading().level, index(), props.inBubble)}>
+                          {renderVeiledInlines(heading().content, chunksOf(key()), "fg", props.inBubble, HEADING_TOKENS[heading().level] ?? "md")}
                         </Text>
                       </View>
                     );
@@ -1725,7 +1767,7 @@ export function ProseBlock(props: { row: ProseRow; inBubble?: boolean }) {
                 return (
                   <View class="gap-2">
                     <View selectable>
-                      <Text class={`${readingType()} ${readingLeading()}`}>{renderVeiledInlines(para().block.content, chunksOf(key()), "fg", props.inBubble)}</Text>
+                      <Text class={props.inBubble ? bubbleType() : `${readingType()} ${readingLeading()}`}>{renderVeiledInlines(para().block.content, chunksOf(key()), "fg", props.inBubble)}</Text>
                     </View>
                     <If when={para().media.length > 0}>
                       <MediaGallery items={para().media} />

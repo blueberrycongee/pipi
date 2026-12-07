@@ -2969,6 +2969,86 @@ test("the personal agent: one per home, opens each fresh conversation with PERSO
   assert.match(await runCli(["pip"]), new RegExp(`^${id}\\t`));
 });
 
+test("a Super Agent's workspace-free session_start lands in Chat, never its persona folder", async (t) => {
+  const tmp = tempDir("pipi-daemon-persona-chat-cwd-");
+  // Mirror the installed layout (`<dataDir>/daemon`): Chat is its sibling `<dataDir>/chat`.
+  const homeDir = path.join(tmp, "daemon");
+  const chatDir = path.join(tmp, "chat");
+  const personaDir = path.join(homeDir, "persona");
+  const explicitDir = path.join(tmp, "explicit-project");
+  const workDir = path.join(tmp, "ordinary-project");
+  for (const dir of [explicitDir, workDir]) fs.mkdirSync(dir, { recursive: true });
+  const mockBin = writeMockAgent(tmp);
+  const ctrl = await openControl(homeDir, { HOME: tmp });
+  let after;
+  t.after(() => {
+    ctrl.client.close();
+    after?.client.close();
+    try {
+      process.kill(JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid, "SIGTERM");
+    } catch {}
+  });
+  await configureMockAgents(ctrl, mockBin);
+
+  const { session: pip } = await ctrl.call("start_session", { input: { persona: true, agentId: "pi" } });
+  assert.equal(pip.cwd, personaDir);
+  assert.equal(fs.existsSync(chatDir), false, "Chat is created lazily, not by the persona itself");
+
+  // The first message of a fresh persona conversation carries the persona files;
+  // wake it once so the mock sees the bare orchestration commands below.
+  await ctrl.call("send", { sessionId: pip.id, message: "echo:awake" });
+  await ctrl.waitUntil(async () => ((await ctrl.readMessages(pip.id)).lastAnswer ?? "").endsWith("echo:awake"));
+  await ctrl.call("send", { sessionId: pip.id, message: "spawn-child:WorkspaceFreeChild:echo:workspace-free-done" });
+  const workspaceFree = await ctrl.waitUntil(() => {
+    const found = [...ctrl.sessions.values()].find((s) => s.title === "WorkspaceFreeChild");
+    return found?.status === "idle" ? found : undefined;
+  });
+  assert.equal(workspaceFree.parentId, pip.id);
+  assert.equal(workspaceFree.cwd, chatDir);
+  assert.notEqual(workspaceFree.cwd, personaDir);
+  assert.equal(fs.statSync(chatDir).isDirectory(), true, "the daemon creates Chat on demand");
+
+  const explicitArgs = JSON.stringify({ agent: "pi", title: "ExplicitProjectChild", cwd: explicitDir, message: "echo:explicit-project-done", worktree: false });
+  await ctrl.call("send", { sessionId: pip.id, message: `mcp:session_start:${explicitArgs}` });
+  const explicitChild = await ctrl.waitUntil(() => {
+    const found = [...ctrl.sessions.values()].find((s) => s.title === "ExplicitProjectChild");
+    return found?.status === "idle" ? found : undefined;
+  });
+  assert.equal(explicitChild.cwd, explicitDir, "an explicit cwd still wins for a Super Agent");
+
+  const { session: worker } = await ctrl.call("start_session", { input: { title: "Ordinary parent", agentId: "pi", cwd: workDir } });
+  await ctrl.call("send", { sessionId: worker.id, message: "spawn-child:OrdinaryChild:echo:ordinary-done" });
+  const ordinaryChild = await ctrl.waitUntil(() => {
+    const found = [...ctrl.sessions.values()].find((s) => s.title === "OrdinaryChild");
+    return found?.status === "idle" ? found : undefined;
+  });
+  assert.equal(ordinaryChild.cwd, workDir, "a non-persona caller still inherits its own cwd");
+
+  // Ordinary chats already run in the same folder. Even as a top-level session's
+  // cwd it stays workspace-free: `workspaces_list` never invents a project for it.
+  await ctrl.call("start_session", { input: { title: "Chat conversation", agentId: "pi", cwd: chatDir } });
+  const ext = await ctrl.call("external_token");
+  const res = await fetch(ext.url, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${ext.token}` },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "workspaces_list", arguments: {} } }),
+  });
+  const { workspaces } = JSON.parse((await res.json()).result.content[0].text);
+  assert.ok(!workspaces.some((w) => w.path === chatDir), "Chat never becomes a project workspace");
+  assert.ok(!workspaces.some((w) => w.path === personaDir), "the persona folder never becomes a project workspace");
+  assert.ok(workspaces.some((w) => w.path === workDir), "a real top-level session folder still surfaces");
+
+  // Chat exists and is real project-shaped user space, so the settled child is
+  // registry truth after a daemon restart rather than a temp skeleton.
+  const inst = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8"));
+  ctrl.client.close();
+  process.kill(inst.pid, "SIGTERM");
+  assert.equal(await waitForPidGone(inst.pid), true);
+  after = await openControl(homeDir, { HOME: tmp });
+  assert.equal(after.sessions.get(workspaceFree.id)?.cwd, chatDir);
+  assert.equal(after.sessions.get(workspaceFree.id)?.parentId, pip.id);
+});
+
 test("a silent <no-reply/> background wake on the personal agent does not mark unread", async (t) => {
   const tmp = tempDir("pipi-daemon-silent-ack-");
   const homeDir = path.join(tmp, "home");

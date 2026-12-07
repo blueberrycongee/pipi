@@ -21,7 +21,7 @@ import { composeDocMessage, composeReplyMessage, titleWords, type ReplyPart } fr
 import { classifyMediaKind, composeFileMessage, isMarkdownPath, mimeTypeForPath, type FileAttachment } from "../lib/media";
 import { formAnswerText } from "../lib/form-answers";
 import { resolvePersonaCoat, unusedPersonaCoat } from "../lib/persona-coat";
-import { PINNED_MAX, placePersona, type BoardTarget } from "../lib/persona-grid";
+import { placePersona, type BoardTarget } from "../lib/persona-grid";
 import type { SettingsSection } from "../lib/settings-sections";
 import { answersTo, type ComposerCommand, parseSlashLine } from "../lib/slash";
 import { markPacersSeeded } from "../lib/stream-pacer";
@@ -1231,13 +1231,11 @@ export function reorderPersonalAgents(orderedPersonaIds: readonly string[]) {
   setPersonaOrder(next);
 }
 
-/** The Super Agents on the sidebar's tile grid, in tile order: the remembered pins that exist, never more than the grid holds. */
+/** The Super Agents on the sidebar's tile grid, in tile order: the remembered pins that exist. */
 export const pinnedPersonalAgentIds = computed(
   () => {
     const known = new Set(personalAgentIds());
-    return storedPinnedPersonalAgentIds()
-      .filter((id) => known.has(id))
-      .slice(0, PINNED_MAX);
+    return storedPinnedPersonalAgentIds().filter((id) => known.has(id));
   },
   { equals: sameArrayRefs },
 );
@@ -1251,11 +1249,10 @@ export const listedPersonalAgentIds = computed(
   { equals: sameArrayRefs },
 );
 
-/** Puts a Super Agent on the grid or in the list, at `target.index` among the others there. A full grid takes no more. */
+/** Puts a Super Agent on the grid or in the list, at `target.index` among the others there. */
 export function placePersonalAgent(personaId: string, target: BoardTarget) {
   if (!personalAgentIds().includes(personaId)) return;
   const pinned = pinnedPersonalAgentIds();
-  if (target.zone === "grid" && !pinned.includes(personaId) && pinned.length >= PINNED_MAX) return;
   const next = placePersona(pinned, listedPersonalAgentIds(), personaId, target);
   // A pin whose Super Agent the daemon has not listed yet is kept, behind the ones on screen.
   const unseen = storedPinnedPersonalAgentIds().filter((id) => id !== personaId && !next.pinned.includes(id) && !next.listed.includes(id));

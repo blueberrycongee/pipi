@@ -1,5 +1,5 @@
 import { signal } from "nsh";
-import { tr } from "../lib/i18n";
+import { tr, tf } from "../lib/i18n";
 import { backend, type Backend } from "./backend";
 import { toast } from "./app";
 
@@ -112,7 +112,7 @@ async function performCheck(b: Backend, manual: boolean, quietFailure = false) {
     if (update) {
       const changed = !previous || !sameOffer(previous, update);
       state.set({ phase: "available", update });
-      if (changed) dismissedVersion.set(undefined);
+      if (changed || manual) dismissedVersion.set(undefined);
     } else {
       state.set({ phase: "idle" });
       dismissedVersion.set(undefined);
@@ -153,6 +153,10 @@ export function checkForAppUpdate(manual = false): Promise<void> {
     if (manual) toast("info", tr("Updates are not available in this build", "此构建不支持自动更新"));
     return Promise.resolve();
   }
+  if (inFlight()) {
+    if (manual) dismissedVersion.set(undefined);
+    return Promise.resolve();
+  }
   return requestCheck(b, manual);
 }
 
@@ -175,7 +179,9 @@ export async function beginAppUpdate() {
       return;
     }
     update = fresh;
+    const hiddenInFlight = dismissedVersion() === original.version;
     state.set({ phase: "downloading", update, received: 0, total: update.size });
+    if (hiddenInFlight) dismissedVersion.set(update.version);
   } catch (error) {
     state.set({ phase: "available", update: original });
     toast("error", `${tr("Could not check for updates", "无法检查更新")}: ${errorMessage(error)}`);
@@ -196,7 +202,13 @@ export async function beginAppUpdate() {
     });
     const now = state();
     if (now.phase === "downloading" && sameOffer(now.update, update)) {
+      const hidden = dismissedVersion() === update.version;
       state.set({ phase: "ready", update });
+      if (hidden) {
+        toast("success", tf("pipi {v} is ready", "pipi {v} 已就绪", { v: update.version }), {
+          action: { label: tr("View", "查看"), onPress: () => void checkForAppUpdate(true) },
+        });
+      }
     }
   } catch (error) {
     if (state().phase === "downloading") state.set({ phase: "available", update });
@@ -220,10 +232,10 @@ export async function installAppUpdate() {
   }
 }
 
-/** Closes the card; it comes back on the next check that finds something. */
+/** Hides the card without touching the update itself; a manual check brings the same one back. */
 export function dismissAppUpdate() {
   const s = state();
-  if (s.phase === "available" || s.phase === "ready") dismissedVersion.set(s.update.version);
+  if ("update" in s) dismissedVersion.set(s.update.version);
 }
 
 export function _resetAppUpdateForTests() {

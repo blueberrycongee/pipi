@@ -37,7 +37,7 @@ import {
 import { isOnboardingOpen } from "../store/onboarding";
 import { appUpdateVisible } from "../store/update";
 import { isAutomationModalOpen, setPersonaDrawerOpen } from "../store/triggers";
-import { pipMessageMenu, pipReplyTarget } from "../store/pip-interactions";
+import { pipLongPressTarget, pipMessageMenu, pipReplyTarget } from "../store/pip-interactions";
 import {
   cycleSidebar,
   runInBackground,
@@ -103,7 +103,7 @@ export { sidebarGlassProbe };
 const toggleSettings = () => (currentView().name === "settings" ? leaveSettings() : showSettings());
 
 setEditHistoryEscapeBlocker(() => Boolean(
-  splitDrag() || appUpdateVisible() || isOnboardingOpen() || isPaletteOpen() || isCompareOpen() || isZoomOpen() || isWallpaperAdjustOpen() || isAutomationModalOpen() || isPersonaPanelOpen() || pendingDialog() || isRenaming() || currentView().name === "settings" || pipMessageMenu() || pipReplyTarget(),
+  splitDrag() || appUpdateVisible() || isOnboardingOpen() || isPaletteOpen() || isCompareOpen() || isZoomOpen() || isWallpaperAdjustOpen() || isAutomationModalOpen() || isPersonaPanelOpen() || pendingDialog() || isRenaming() || currentView().name === "settings" || pipMessageMenu() || pipReplyTarget() || pipLongPressTarget(),
 ));
 
 /** Escape leaves what is on top: a dialog or inline prompt closes itself; then settings or sub-agent inspection; then the run stops. */
@@ -117,7 +117,7 @@ function escape() {
   }
   if (isRenaming()) return cancelRenaming();
   if (currentView().name === "settings") return leaveSettings();
-  if (pipMessageMenu() || pipReplyTarget()) return;
+  if (pipMessageMenu() || pipReplyTarget() || pipLongPressTarget()) return;
   if (closeAnyEditHistory()) return;
   if (isPersonaDrawerOverlaid()) return setPersonaDrawerOpen(false);
   if (currentView().name === "chat" && canStop()) void stop();

@@ -25,7 +25,9 @@ import {
   untracked,
   type ViewStyle,
 } from "nsh";
+import { glassDuringResize } from "../lib/resize";
 import { traceMotion } from "./motion-trace";
+import { PLATFORM_GLASS_REGULAR } from "./styles";
 
 /** Whether the app's window is in use, as the system reports it: the one gate every
  * visible loop answers to. Distinct from `reduceMotion()` — a backgrounded window
@@ -749,10 +751,7 @@ function popupHiddenState(placement: "top" | "bottom" | "left" | "right", align:
 }
 
 export function popupStyle(placement: "top" | "bottom" | "left" | "right" = "bottom", align: "start" | "center" | "end" = "start"): ViewStyle {
-  const glass: ViewStyle = {
-    glassEffect: "regular",
-    backdropFilter: "blur(28px) saturate(180%)",
-  };
+  const glass = glassDuringResize(PLATFORM_GLASS_REGULAR);
   if (reduceMotion()) return { ...glass, transitionProperty: "none" };
   return {
     ...glass,

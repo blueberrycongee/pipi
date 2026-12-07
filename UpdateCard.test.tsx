@@ -1,4 +1,5 @@
 import { expect, open, test } from "nsh/test";
+import type { App } from "nsh/test";
 import { formatUpdateNotes, shortNotes } from "./views/UpdateCard";
 
 const LEGACY_BOILERPLATE = [
@@ -102,22 +103,48 @@ test("bold language labels bound complete Markdown sections at any heading depth
   expect(formatUpdateNotes("   \n  ", "en")).toBe("");
 });
 
-function openUpdate(locale: string, notes: string) {
+function openUpdate(locale: string, notes: string, options: { settings?: boolean; update?: Record<string, unknown> } = {}) {
   return open("./Harness.tsx", {
     width: 1180,
     height: 780,
     platform: "macos",
     locale,
     storage: {
+      ...(options.settings ? { "harness.settings": "about" } : {}),
       "harness.update": JSON.stringify({
         version: "0.2.90",
         notes,
         bytes: 480_000,
         rate: 200,
         package: true,
+        ...options.update,
       }),
     },
   });
+}
+
+const updateCardGone = (app: App) => app.waitUntil(() => app.count("id:update-card-layer") === 0);
+
+async function reopenAvailableUpdate(app: App) {
+  await app.press("id:about-update-check");
+  await app.waitFor("id:update-card");
+}
+
+async function reopenInFlightUpdate(app: App) {
+  await app.press("id:about-update-view");
+  await app.waitFor("id:update-card");
+}
+
+async function exerciseUpdateEscapeHatches(app: App, reopen: () => Promise<void>) {
+  for (const way of ["escape", "backdrop", "close"] as const) {
+    expect(app.count("id:update-card-close")).toBe(1);
+    if (way === "escape") await app.keyboard.press("escape");
+    else if (way === "backdrop") await app.press("id:update-card-layer-scrim", { position: { x: 8, y: 8 } });
+    else await app.press("id:update-card-close");
+    await updateCardGone(app);
+    await reopen();
+  }
+  expect(app.count("id:update-card-close")).toBe(1);
 }
 
 test("short Chinese notes have no language label and Escape dismisses the available update", async () => {
@@ -153,7 +180,7 @@ test("the centered modal contains the complete English changelog and Later dismi
   await enApp.waitUntil(() => enApp.count("id:update-card-layer") === 0);
 });
 
-test("installer boilerplate has no scroll body and Escape cannot dismiss a download", async () => {
+test("installer boilerplate has no scroll body and Escape dismisses a download without stopping it", async () => {
   const legacyApp = await openUpdate("en-US", LEGACY_BOILERPLATE);
   await legacyApp.waitFor("text:pipi 0.2.90 is available", { timeout: 8000 });
   const legacyTexts = legacyApp.texts().join("\n");
@@ -162,7 +189,50 @@ test("installer boilerplate has no scroll body and Escape cannot dismiss a downl
   expect(legacyApp.count("id:update-card-notes-scroll")).toBe(0);
   await legacyApp.press("id:update-card-action");
   await legacyApp.waitFor("text:Downloading pipi 0.2.90");
-  expect(legacyApp.count("text:Later")).toBe(0);
+  expect(legacyApp.count("id:update-card-close")).toBe(1);
+  expect(legacyApp.count("text:Hide")).toBe(1);
   await legacyApp.keyboard.press("escape");
-  await legacyApp.waitFor("text:pipi 0.2.90 is ready", { timeout: 8000 });
+  await legacyApp.waitUntil(() => legacyApp.count("id:update-card-layer") === 0);
+  await legacyApp.waitUntil(() => legacyApp.texts().includes("pipi 0.2.90 is ready"), { timeout: 8000 });
+  expect(legacyApp.count("id:update-card-layer")).toBe(0);
+});
+
+test("the update card keeps ×, backdrop click, and Escape available through available and downloading", async () => {
+  const app = await openUpdate("en-US", "Bug fixes", { settings: true, update: { rate: 10 } });
+  await app.waitFor("text:pipi 0.2.90 is available", { timeout: 8000 });
+
+  await exerciseUpdateEscapeHatches(app, () => reopenAvailableUpdate(app));
+
+  await app.press("id:update-card-action");
+  await app.waitFor("text:Downloading pipi 0.2.90");
+  expect(app.count("text:Hide")).toBe(1);
+
+  await exerciseUpdateEscapeHatches(app, () => reopenInFlightUpdate(app));
+  expect(app.texts()).toContain("Downloading pipi 0.2.90");
+});
+
+test("a hidden download reaches ready with a toast, and ready/installing keep every escape hatch", async () => {
+  const app = await openUpdate("en-US", "Bug fixes", { settings: true, update: { rate: 200 } });
+  await app.waitFor("text:pipi 0.2.90 is available", { timeout: 8000 });
+
+  await app.press("id:update-card-action");
+  await app.waitFor("text:Downloading pipi 0.2.90");
+  await app.keyboard.press("escape");
+  await updateCardGone(app);
+
+  await app.waitUntil(() => app.texts().includes("pipi 0.2.90 is ready"), { timeout: 8000 });
+  expect(app.count("id:update-card-layer")).toBe(0);
+  expect(app.count("id:about-update-view")).toBe(1);
+  expect(app.count("id:about-update-restart")).toBe(1);
+
+  await reopenInFlightUpdate(app);
+  await exerciseUpdateEscapeHatches(app, () => reopenInFlightUpdate(app));
+
+  await app.waitUntil(() => app.texts().filter((text) => text === "Restart").length >= 2, { timeout: 3000 });
+  await app.press("id:update-card-action");
+  await app.waitFor("text:Restarting pipi 0.2.90");
+  expect(app.count("text:Hide")).toBe(1);
+
+  await exerciseUpdateEscapeHatches(app, () => reopenInFlightUpdate(app));
+  expect(app.texts()).toContain("Restarting pipi 0.2.90");
 });

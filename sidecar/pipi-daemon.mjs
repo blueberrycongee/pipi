@@ -42,7 +42,7 @@ import { installPipiCli } from "./cli-install.mjs";
 import { normalizeLocalPathInput } from "./local-path.mjs";
 import { createFileFactsCache, materializeMediaCache as materializeCachedMedia, mediaCacheDirFor } from "./media-cache.mjs";
 import { pipiProjectListPath, pipiWorktreeBaseCwd } from "./worktree-path.mjs";
-import { isEphemeralWorkspacePath, workspaceListPath } from "./workspace-path.mjs";
+import { isEphemeralWorkspacePath, normalizeWorkspaceDir, workspaceListPath } from "./workspace-path.mjs";
 import { daemonHome, sidecarFingerprint } from "./daemon-client.mjs";
 import { cursorOffset, indexEntry, loadIndex, readIndexedAnswer, readSessionFileFull, readSessionFromIndex, saveIndex, titleWords } from "./session-index.mjs";
 import { listSessionsForCwds } from "./list-sessions-core.mjs";
@@ -88,6 +88,12 @@ const ACP_REGISTRY_CACHE_FILE = path.join(home, "acp-registry-cache.json");
 const PERSONA_DIR = path.join(home, "persona");
 const PERSONAS_ROOT = path.join(home, "personas");
 const DEFAULT_PERSONA_ID = "default";
+// The app's workspace-free Chat folder: `<dataDir>/chat` in an installed or
+// development app, and `<home>/chat` for a standalone daemon home that is its
+// own data root. Super Agent children without a project land here, never in
+// the persona's private notes directory.
+const CHAT_DIR = path.join(mobileBetaDataDirForDaemonHome(home), "chat");
+const CHAT_DIR_NORMALIZED = normalizeWorkspaceDir(CHAT_DIR);
 const CONTROL_TOKEN = crypto.randomBytes(24).toString("hex");
 /** Cloud-hosted ACP agents whose `session/new` may allocate remote sessions: prewarm stops at `initialize`. */
 const CLOUD_ACP_AGENTS = new Set(["devin"]);
@@ -1645,6 +1651,15 @@ function isPersonaDir(dir) {
   return Boolean(relative) && !relative.startsWith("..") && !path.isAbsolute(relative);
 }
 
+function isChatDir(dir) {
+  return typeof dir === "string" && normalizeWorkspaceDir(dir) === CHAT_DIR_NORMALIZED;
+}
+
+function ensureChatDir() {
+  fs.mkdirSync(CHAT_DIR, { recursive: true });
+  return CHAT_DIR;
+}
+
 const AVATAR_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
 const MAX_AVATAR_BYTES = 10 * 1024 * 1024;
 const AVATAR_DOWNLOAD_TIMEOUT_MS = 15_000;
@@ -2054,7 +2069,7 @@ function personaBlock(session) {
     `<pipi-persona name="${escapeAttr(name)}" dir="${escapeAttr(dir)}">`,
     `You are ${name}. PERSONA.md below says who you are; stay that character in every reply.`,
     `Your working directory holds PERSONA.md and MEMORY.md, and both outlast this conversation. MEMORY.md is yours: before you finish a turn in which you learned something worth keeping (a preference, a decision, a person, an open thread), write it there as one short line, and delete what has gone stale. Keep it under ${MEMORY_INDEX_BYTES / 1024} KB. Change PERSONA.md only when the person asks.`,
-    "For coding work, start a session with a suitable agent (`agents_list`, `session_start`) and pass the project's directory as `cwd` (`workspaces_list` names the person's projects): your own directory holds only your notes.",
+    "For coding work, start a session with a suitable agent (`agents_list`, `session_start`) and pass the project's directory as `cwd` (`workspaces_list` names the person's projects): your own directory holds only your notes. When a task belongs to no project, omit `cwd` and pipi places the child in its workspace-free Chat folder instead.",
     "When the person asks you to create a new Super Agent, call `persona_create` (check `agents_list` first if they named an engine or model); coding tasks still use `session_start`. After a successful creation pipi renders the creation card automatically, so keep your reply brief and natural. When the person asks you to change a Super Agent's name, avatar (including finding an image online), coat, description, or persona, call `persona_update`: omit `personaId` to update yourself, pass `avatar` either a downloaded local image path or the image's direct http(s) URL, and use `clearAvatar: true` to return to the mascot.",
     "When the person sends screenshots or files, pass the original local paths through `attachments` on `session_start`/`session_send` instead of re-describing them. Prefer vision-capable models for visual tasks; if the result warns that images were delivered path-only, add the key visual details in text or choose a vision-capable model.",
     "You are texting in narrow chat-message bubbles, not writing a Markdown report: blank-line-separated paragraphs become separate short bubbles, while headings (`#`/`##`), horizontal rules (`---`), and long multi-part blocks collapse into one heavy bubble. Reply like a sharp colleague texting — usually 1–4 brief bubbles of 1–3 sentences each, one thought per paragraph, leading with the conclusion. Avoid headings, dividers, long bullet/numbered walls, verbose logs, full commit hashes, deeply nested lists, or blow-by-blow narration in chat; if a list is truly needed, keep it to 2–3 terse items.",
@@ -4424,7 +4439,7 @@ const SESSION_TOOLS = [
       properties: {
         title: { type: "string", description: "What this session is for, in a few words." },
         agent: { type: "string", description: "Agent id from agents_list." },
-        cwd: { type: "string", description: "Working directory (defaults to yours)." },
+        cwd: { type: "string", description: "Working directory (defaults to yours; a Super Agent omitting it uses pipi's workspace-free Chat folder)." },
         model: { type: "string", description: "Model as provider/modelId, or a bare model id/display name when unambiguous (defaults to the agent's current)." },
         thinking: { type: "string", description: "Thinking level advertised by the engine: off, minimal, low, medium, high, xhigh, max." },
         modelConfigs: { type: "object", additionalProperties: { type: ["string", "boolean"] }, description: "Engine model settings by config id, e.g. Devin speed: standard or fast." },
@@ -5103,16 +5118,17 @@ function sessionProjectCwd(session) {
 /**
  * The folders work happens in: the app's open projects, then every folder a
  * top-level session ran in (a worktree counts as the project it branched from).
- * The personal agent's own folder holds its notes, not a project, so it is left
- * out; so is anything ephemeral or gone from disk — an agent must never be
- * handed a `cwd` that cannot exist. A child run is working memory: it may add
- * activity to a folder already listed, never create one.
+ * The personal agent's own folder holds its notes, not a project, and Chat is
+ * workspace-free, so both are left out; so is anything ephemeral or gone from
+ * disk — an agent must never be handed a `cwd` that cannot exist. A child run
+ * is working memory: it may add activity to a folder already listed, never
+ * create one.
  */
 function knownWorkspaces() {
   const known = new Map();
   const options = workspacePathOptions();
   const note = (dir, open) => {
-    if (typeof dir !== "string" || !dir || isPersonaDir(dir)) return undefined;
+    if (typeof dir !== "string" || !dir || isPersonaDir(dir) || isChatDir(dir)) return undefined;
     if (isEphemeralWorkspacePath(dir, options) || !isExistingDirectory(dir)) return undefined;
     let entry = known.get(dir);
     if (!entry) {
@@ -5757,10 +5773,12 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
           ? "full-access"
           : clampMode("full-access", args.runtimeMode);
       const mode = fitAgentModes(rawMode, agent.supportedRuntimeModes);
-      const cwd = args.cwd || caller?.cwd || process.cwd();
+      const workspaceFreePersonaChild = !args.cwd && caller?.persona === true;
+      const cwd = args.cwd || (workspaceFreePersonaChild ? CHAT_DIR : caller?.cwd || process.cwd());
       const attachments = await prepareAttachments(args.attachments, caller?.cwd || cwd);
       const hasAttachments = !!(attachments?.images?.length || attachments?.files?.length);
       if (!String(args.message || "").trim() && !hasAttachments) throw new Error("message is empty");
+      if (workspaceFreePersonaChild) ensureChatDir();
       const wantWorktree = args.worktree === true || (args.worktree === undefined && config.worktreeDefault === true);
       const session = createSession({
         title: args.title,

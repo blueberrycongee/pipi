@@ -56,22 +56,23 @@ const LIST = "id:sidebar-persona-list";
 const ALL = ["default", "researcher", "writer", "coder", "muse"];
 
 /** The tiles on the grid, in reading order: rows first, then columns. */
-const tiles = (app: App) =>
-  ALL.filter((id) => app.count(`${GRID} >> ${selectorOf(id)}`) === 1)
+const tiles = (app: App, ids: readonly string[] = ALL) =>
+  ids
+    .filter((id) => app.count(`${GRID} >> ${selectorOf(id)}`) === 1)
     .map((id) => ({ id, at: app.layout(`${GRID} >> ${selectorOf(id)}`)! }))
     .sort((a, b) => a.at.y - b.at.y || a.at.x - b.at.x);
-const tileIds = (app: App) => tiles(app).map((tile) => tile.id);
+const tileIds = (app: App, ids: readonly string[] = ALL) => tiles(app, ids).map((tile) => tile.id);
 /** How many tiles each grid row holds, top to bottom. */
-const rowsOf = (app: App) => {
+const rowsOf = (app: App, ids: readonly string[] = ALL) => {
   const counts = new Map<number, number>();
-  for (const tile of tiles(app)) counts.set(Math.round(tile.at.y), (counts.get(Math.round(tile.at.y)) ?? 0) + 1);
+  for (const tile of tiles(app, ids)) counts.set(Math.round(tile.at.y), (counts.get(Math.round(tile.at.y)) ?? 0) + 1);
   return [...counts.entries()].sort((a, b) => a[0] - b[0]).map(([, count]) => count);
 };
 /** The rows under the grid, top to bottom. */
-const listIds = (app: App) =>
-  ALL.filter((id) => app.count(`${LIST} >> ${selectorOf(id)}`) === 1).sort(
-    (a, b) => app.layout(`${LIST} >> ${selectorOf(a)}`)!.y - app.layout(`${LIST} >> ${selectorOf(b)}`)!.y,
-  );
+const listIds = (app: App, ids: readonly string[] = ALL) =>
+  ids
+    .filter((id) => app.count(`${LIST} >> ${selectorOf(id)}`) === 1)
+    .sort((a, b) => app.layout(`${LIST} >> ${selectorOf(a)}`)!.y - app.layout(`${LIST} >> ${selectorOf(b)}`)!.y);
 
 const prefsOf = (app: App) => JSON.parse(app.storage()["pipi.prefs.v1"] ?? "{}") as { pinnedPersonalAgentIds?: string[] | null; personaOrder?: string[] };
 const storedPins = (app: App) => prefsOf(app).pinnedPersonalAgentIds;
@@ -466,8 +467,11 @@ test("a modified or middle press opens a tile in a new tab", async () => {
   await app.keyboard.down("mod");
   await app.press("id:sidebar-persona-researcher");
   await app.keyboard.up("mod");
-  await app.waitFor("id:tab-1");
   await app.waitFor("text:Hey, I'm Researcher.");
+  await app.waitUntil(() => {
+    const prefs = JSON.parse(app.storage()["pipi.prefs.v1"] ?? "{}") as { openTabs?: unknown[] };
+    return (prefs.openTabs ?? []).length === 2;
+  });
   expect(tileIds(app)).toEqual(["default", "researcher"]);
 });
 
@@ -487,4 +491,78 @@ test("a tile dragged into the workspace becomes a split, and stays pinned", asyn
   await app.waitFor("id:split-pane");
   expect(tileIds(app)).toEqual(["default", "researcher"]);
   expect(JSON.stringify(prefsOf(app))).toBe(before);
+});
+
+test("pinning 10+ Super Agents via context menu expands into 4 rows of 3 columns and persists across reload", async () => {
+  const nine = ["default", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8"];
+  const ids = [...nine, "p9", "p10", "p11"];
+  const app = await launch({ ids, prefs: { pinnedPersonalAgentIds: nine } });
+  await app.waitFor("id:sidebar-persona-p11");
+  expect(rowsOf(app, ids)).toEqual([3, 3, 3]);
+  expect(listIds(app, ids)).toEqual(["p9", "p10", "p11"]);
+
+  // Pinning a 10th item via the context menu is enabled and adds a 4th row.
+  await app.rightClick("id:sidebar-persona-p9");
+  const pinItem = (app.menu() ?? []).find((entry) => entry.label === "Pin to Grid");
+  expect(pinItem).toBeDefined();
+  expect(pinItem?.disabled).not.toBe(true);
+  await app.chooseMenuItem("Pin to Grid");
+  await app.waitUntil(() => same(tileIds(app, ids), [...nine, "p9"]));
+  expect(rowsOf(app, ids)).toEqual([3, 3, 3, 1]);
+  expect(listIds(app, ids)).toEqual(["p10", "p11"]);
+
+  // Pinning an 11th and 12th item fills the 4th row (3x4).
+  await app.rightClick("id:sidebar-persona-p10");
+  await app.chooseMenuItem("Pin to Grid");
+  await app.waitUntil(() => same(rowsOf(app, ids), [3, 3, 3, 2]));
+
+  await app.rightClick("id:sidebar-persona-p11");
+  await app.chooseMenuItem("Pin to Grid");
+  await app.waitUntil(() => same(rowsOf(app, ids), [3, 3, 3, 3]));
+  expect(tileIds(app, ids)).toEqual(ids);
+  expect(listIds(app, ids)).toEqual([]);
+  await app.waitUntil(() => same(storedPins(app), ids));
+
+  // Reload with saved preferences: all 12 pinned tiles come back across 4 rows without truncation at 9.
+  const savedPrefs = JSON.parse(app.storage()["pipi.prefs.v1"] ?? "{}") as Record<string, unknown>;
+  const reloaded = await launch({ ids, prefs: savedPrefs });
+  await reloaded.waitFor("id:sidebar-persona-p11");
+  expect(tileIds(reloaded, ids)).toEqual(ids);
+  expect(rowsOf(reloaded, ids)).toEqual([3, 3, 3, 3]);
+  expect(listIds(reloaded, ids)).toEqual([]);
+});
+
+test("dragging 10th and 11th listed Super Agents into the grid pins them beyond 9 and persists", async () => {
+  const nine = ["default", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8"];
+  const ids = [...nine, "p9", "p10"];
+  const app = await launch({ ids, prefs: { pinnedPersonalAgentIds: nine }, reducedMotion: true });
+  await app.waitFor("id:sidebar-persona-p10");
+  expect(rowsOf(app, ids)).toEqual([3, 3, 3]);
+  expect(listIds(app, ids)).toEqual(["p9", "p10"]);
+
+  // Drag the 10th Super Agent up onto the first tile slot.
+  const row9 = app.layout("id:sidebar-persona-p9")!;
+  const first = app.layout("id:sidebar-pip")!;
+  await app.drag("id:sidebar-persona-p9", {
+    x: first.x + first.width / 2 - (row9.x + row9.width / 2),
+    y: first.y + first.height / 2 - (row9.y + row9.height / 2),
+  });
+  await app.wait(50);
+  expect(tileIds(app, ids)).toEqual(["p9", ...nine]);
+  expect(rowsOf(app, ids)).toEqual([3, 3, 3, 1]);
+  expect(listIds(app, ids)).toEqual(["p10"]);
+  await app.waitUntil(() => same(storedPins(app), ["p9", ...nine]));
+
+  // Drag the 11th Super Agent up onto the grid as well.
+  const row10 = app.layout("id:sidebar-persona-p10")!;
+  const tail = app.layout("id:sidebar-persona-p8")!;
+  await app.drag("id:sidebar-persona-p10", {
+    x: tail.x + tail.width / 2 - (row10.x + row10.width / 2),
+    y: tail.y + tail.height / 2 - (row10.y + row10.height / 2),
+  });
+  await app.wait(50);
+  expect(rowsOf(app, ids)).toEqual([3, 3, 3, 2]);
+  expect(listIds(app, ids)).toEqual([]);
+  expect(tileIds(app, ids).length).toBe(11);
+  await app.waitUntil(() => (storedPins(app)?.length ?? 0) === 11);
 });

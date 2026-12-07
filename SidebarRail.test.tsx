@@ -1,7 +1,7 @@
 import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
 import { SIDEBAR_RAIL_WIDTH } from "./lib/layout";
-import { PINNED_MAX, placePersona } from "./lib/persona-grid";
+import { placePersona } from "./lib/persona-grid";
 import { railSlotLayout, railTargetIndex, reorderRailPersonas } from "./views/rail-drag";
 import {
   NSH_TITLEBAR_LEFT_GAP,
@@ -384,7 +384,7 @@ test("reorderRailPersonas handles all pinned/listed boundary transitions with ze
     listed: listAfterPins.listed,
   });
 
-  // 3. Drag listed item into pinned region (k < PINNED_MAX).
+  // 3. Drag listed item into pinned region.
   const listToPinTop = reorderRailPersonas(["a", "b"], ["c", "d"], "d", 0);
   expect(listToPinTop).toEqual({
     changed: true,
@@ -444,35 +444,35 @@ test("reorderRailPersonas handles all pinned/listed boundary transitions with ze
     target: { zone: "list", index: 1 },
   });
 
-  // 5. At PINNED_MAX capacity: dragging a listed item to index 0 overflows the 9th pinned item to listed[0].
-  const fullPins = Array.from({ length: PINNED_MAX }, (_, i) => `p${i}`);
+  // 5. With 9+ items already pinned: dragging a listed item into the pinned section pins it as a 10th tile without overflow.
+  const ninePins = Array.from({ length: 9 }, (_, i) => `p${i}`);
   const fullList = ["l0", "l1"];
-  const fullToTop = reorderRailPersonas(fullPins, fullList, "l0", 0);
-  expect(fullToTop.changed).toBe(true);
-  expect(fullToTop.target).toBeNull();
-  expect(fullToTop.pinned).toEqual(["l0", ...fullPins.slice(0, PINNED_MAX - 1)]);
-  expect(fullToTop.pinned.length).toBe(PINNED_MAX);
-  expect(fullToTop.listed).toEqual([fullPins[PINNED_MAX - 1], "l1"]);
-  expect(fullToTop.order).toEqual([...fullToTop.pinned, ...fullToTop.listed]);
+  const tenthToTop = reorderRailPersonas(ninePins, fullList, "l0", 0);
+  expect(tenthToTop.changed).toBe(true);
+  expect(tenthToTop.target).toEqual({ zone: "grid", index: 0 });
+  expect(tenthToTop.pinned).toEqual(["l0", ...ninePins]);
+  expect(tenthToTop.pinned.length).toBe(10);
+  expect(tenthToTop.listed).toEqual(["l1"]);
+  expect(tenthToTop.order).toEqual([...tenthToTop.pinned, ...tenthToTop.listed]);
 
-  // Dragging a listed item to the last pinned slot (PINNED_MAX - 1) also overflows cleanly.
-  const fullToLastPin = reorderRailPersonas(fullPins, fullList, "l1", PINNED_MAX - 1);
-  expect(fullToLastPin.changed).toBe(true);
-  expect(fullToLastPin.target).toBeNull();
-  expect(fullToLastPin.pinned).toEqual([...fullPins.slice(0, PINNED_MAX - 1), "l1"]);
-  expect(fullToLastPin.listed).toEqual([fullPins[PINNED_MAX - 1], "l0"]);
-  expect(fullToLastPin.order).toEqual([...fullToLastPin.pinned, ...fullToLastPin.listed]);
+  // Dragging a listed item to the 9th pinned slot (index 8) also pins it as the 10th tile.
+  const tenthToLastPin = reorderRailPersonas(ninePins, fullList, "l1", 8);
+  expect(tenthToLastPin.changed).toBe(true);
+  expect(tenthToLastPin.target).toEqual({ zone: "grid", index: 8 });
+  expect(tenthToLastPin.pinned).toEqual([...ninePins.slice(0, 8), "l1", ninePins[8]]);
+  expect(tenthToLastPin.listed).toEqual(["l0"]);
+  expect(tenthToLastPin.order).toEqual([...tenthToLastPin.pinned, ...tenthToLastPin.listed]);
 
-  // Dragging a listed item within the listed section when pinned is full stays a normal list move.
-  const fullListOnly = reorderRailPersonas(fullPins, fullList, "l1", PINNED_MAX);
+  // Dragging a listed item within the listed section stays a normal list move.
+  const fullListOnly = reorderRailPersonas(ninePins, fullList, "l1", 9);
   expect(fullListOnly.target).toEqual({ zone: "list", index: 0 });
-  expect(fullListOnly.pinned).toEqual(fullPins);
+  expect(fullListOnly.pinned).toEqual(ninePins);
   expect(fullListOnly.listed).toEqual(["l1", "l0"]);
 
-  // Dragging a pinned item out to the end when pinned is full unpins it cleanly.
-  const fullPinOut = reorderRailPersonas(fullPins, fullList, "p0", PINNED_MAX + 1);
+  // Dragging a pinned item out to the end unpins it cleanly.
+  const fullPinOut = reorderRailPersonas(ninePins, fullList, "p0", 10);
   expect(fullPinOut.target).toEqual({ zone: "list", index: 2 });
-  expect(fullPinOut.pinned).toEqual(fullPins.slice(1));
+  expect(fullPinOut.pinned).toEqual(ninePins.slice(1));
   expect(fullPinOut.listed).toEqual(["l0", "l1", "p0"]);
 
   // 6. Single Super Agent, same-slot no-op, unknown id, and index clamping.
@@ -629,12 +629,12 @@ test("reordering across pinned and listed in SidebarRail syncs bidirectionally w
   expect(fullListIds(app, ids)).toEqual(["writer", "coder"]);
 });
 
-test("dragging a listed item to index 0 when pinned grid is at PINNED_MAX persists cleanly with overflow", async () => {
+test("dragging a listed item to index 0 when 9 items are already pinned pins a 10th tile without overflow", async () => {
   const now = Date.now();
   const pinnedIds = ["default", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8"];
   const listedIds = ["perf", "extra"];
   const allIds = [...pinnedIds, ...listedIds];
-  expect(pinnedIds.length).toBe(PINNED_MAX);
+  expect(pinnedIds.length).toBe(9);
 
   const app = await open("./Harness.tsx", {
     width: 1180,
@@ -664,17 +664,17 @@ test("dragging a listed item to index 0 when pinned grid is at PINNED_MAX persis
   await app.drag("id:sidebar-rail-persona-perf", { x: 0, y: pipBox.y - perfBox.y });
   await app.wait(100);
 
-  const expectedPinned = ["perf", "default", "p1", "p2", "p3", "p4", "p5", "p6", "p7"];
-  const expectedOrder = [...expectedPinned, "p8", "extra"];
+  const expectedPinned = ["perf", ...pinnedIds];
+  const expectedOrder = [...expectedPinned, "extra"];
   expect(railIdsByY(app, allIds)).toEqual(expectedOrder);
   await app.waitUntil(() => same(storedPrefs(app).pinnedPersonalAgentIds, expectedPinned));
   await app.waitUntil(() => same(storedPrefs(app).personaOrder, expectedOrder));
 
-  // Expanding to full sidebar keeps the exact 9 pinned tiles + overflowed `p8` first in list.
+  // Expanding to full sidebar keeps all 10 pinned tiles + `extra` in list.
   await app.drag("label:Sidebar width", { x: 140 });
   await app.waitFor("id:sidebar-persona-grid");
   expect(fullGridIds(app, allIds)).toEqual(expectedPinned);
-  expect(fullListIds(app, allIds)).toEqual(["p8", "extra"]);
+  expect(fullListIds(app, allIds)).toEqual(["extra"]);
 });
 
 test("Escape cancels an in-flight rail drag, single Super Agent does not lift, and dragging right hands off to split", async () => {

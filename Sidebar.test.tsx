@@ -1053,6 +1053,288 @@ test("a Super Agent's child sessions in its internal folder stay visible in Rece
   expect(app.count("id:sidebar-recents >> text:Twitter research running")).toBe(1);
   expect(app.count("id:sidebar-recents >> text:Twitter research finished")).toBe(1);
   expect(app.count("id:sidebar-recents >> id:sidebar-child-unread")).toBe(0);
+
+  // The real-device regression: once the settled child is read and the person
+  // returns to its Super Agent, the child must still be there to reopen.
+  await app.press("id:sidebar-persona-researcher");
+  await app.waitUntil(() => app.accessibility("id:sidebar-persona-researcher")?.selected === true);
+  expect(app.count("id:sidebar-recents >> text:Twitter research finished")).toBe(1);
+  await app.press("id:sidebar-recents >> text:Twitter research finished");
+  await app.waitUntil(() => app.count("id:session-pill >> text:Twitter research finished") === 1);
+  await app.waitFor("text:Here is the plan.");
+});
+
+test("a settled Super Agent child in an unlisted real folder stays in Recent after it is read and closed", async () => {
+  const now = Date.now();
+  const personaCwd = "/Users/pip/.pipi/personas/researcher";
+  const child = {
+    id: "s_real_folder_child",
+    title: "Unlisted repo research",
+    titleLocked: true,
+    cwd: "/Users/pip/code/unlisted-research",
+    file: "/sessions/unlisted-research.jsonl",
+    agentId: "pi",
+    agentName: "Pi",
+    driver: "pi",
+    runtimeMode: "full-access",
+    status: "idle",
+    unread: true,
+    loaded: false,
+    parentId: "s_researcher",
+    initiator: "s_researcher",
+    upstreamInitiator: "s_researcher",
+    depth: 1,
+    createdAt: now - 5_000,
+    lastActive: now - 1_000,
+  };
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 900,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.daemonSessions": JSON.stringify([
+        {
+          id: "s_researcher",
+          persona: true,
+          personaId: "researcher",
+          title: "Researcher",
+          titleLocked: true,
+          cwd: personaCwd,
+          agentId: "pi",
+          agentName: "Pi",
+          driver: "pi",
+          runtimeMode: "full-access",
+          status: "idle",
+          unread: false,
+          loaded: true,
+          depth: 0,
+          createdAt: now - 20_000,
+          lastActive: now - 20_000,
+        },
+        child,
+      ]),
+    },
+  });
+  await app.waitFor("text:What are we building?");
+
+  expect(app.count("id:sidebar-recents >> text:Unlisted repo research")).toBe(1);
+  expect(app.count("id:sidebar-workspaces >> text:unlisted-research")).toBe(0);
+  await app.press("id:sidebar-recents >> text:Unlisted repo research");
+  await app.waitUntil(() => app.count("id:session-pill >> text:Unlisted repo research") === 1);
+  expect(app.count("id:sidebar-recents >> id:sidebar-child-unread")).toBe(0);
+
+  await app.press("id:sidebar-persona-researcher");
+  await app.waitUntil(() => app.accessibility("id:sidebar-persona-researcher")?.selected === true);
+  expect(app.count("id:sidebar-recents >> text:Unlisted repo research")).toBe(1);
+  expect(app.count("id:sidebar-workspaces >> text:unlisted-research")).toBe(0);
+
+  await app.press("id:sidebar-recents >> text:Unlisted repo research");
+  await app.waitUntil(() => app.count("id:session-pill >> text:Unlisted repo research") === 1);
+});
+
+test("a settled Super Agent child in Chat stays in Recent after it is read and closed", async () => {
+  const now = Date.now();
+  const personaCwd = "/Users/pip/.pipi/personas/researcher";
+  const chatCwd = "/Users/pip/Library/Application Support/dev.pipi.app/chat";
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 900,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.daemonSessions": JSON.stringify([
+        {
+          id: "s_researcher",
+          persona: true,
+          personaId: "researcher",
+          title: "Researcher",
+          titleLocked: true,
+          cwd: personaCwd,
+          agentId: "pi",
+          agentName: "Pi",
+          driver: "pi",
+          runtimeMode: "full-access",
+          status: "idle",
+          unread: false,
+          loaded: true,
+          depth: 0,
+          createdAt: now - 20_000,
+          lastActive: now - 20_000,
+        },
+        {
+          id: "s_chat_child",
+          title: "Workspace-free research",
+          titleLocked: true,
+          cwd: chatCwd,
+          file: "/sessions/workspace-free-research.jsonl",
+          agentId: "pi",
+          agentName: "Pi",
+          driver: "pi",
+          runtimeMode: "full-access",
+          status: "idle",
+          unread: true,
+          loaded: false,
+          parentId: "s_researcher",
+          initiator: "s_researcher",
+          upstreamInitiator: "s_researcher",
+          depth: 1,
+          createdAt: now - 5_000,
+          lastActive: now - 1_000,
+        },
+      ]),
+    },
+  });
+  await app.waitFor("text:What are we building?");
+
+  expect(app.count("id:sidebar-recents >> text:Workspace-free research")).toBe(1);
+  await app.press("id:sidebar-recents >> text:Workspace-free research");
+  await app.waitUntil(() => app.count("id:session-pill >> text:Workspace-free research") === 1);
+  expect(app.count("id:sidebar-recents >> id:sidebar-child-unread")).toBe(0);
+
+  await app.press("id:sidebar-persona-researcher");
+  await app.waitUntil(() => app.accessibility("id:sidebar-persona-researcher")?.selected === true);
+  expect(app.count("id:sidebar-recents >> text:Workspace-free research")).toBe(1);
+  const prefs = JSON.parse(app.storage()["pipi.prefs.v1"] ?? "{}") as { workspaces?: string[]; activeWorkspace?: string };
+  expect(prefs.workspaces ?? []).not.toContain(chatCwd);
+  expect(prefs.activeWorkspace).not.toBe(chatCwd);
+});
+
+test("a read and closed Super Agent scratch child still recedes from Recent", async () => {
+  const now = Date.now();
+  const personaCwd = "/Users/pip/.pipi/personas/researcher";
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 900,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.daemonSessions": JSON.stringify([
+        {
+          id: "s_researcher",
+          persona: true,
+          personaId: "researcher",
+          title: "Researcher",
+          titleLocked: true,
+          cwd: personaCwd,
+          agentId: "pi",
+          agentName: "Pi",
+          driver: "pi",
+          runtimeMode: "full-access",
+          status: "idle",
+          unread: false,
+          loaded: true,
+          depth: 0,
+          createdAt: now - 20_000,
+          lastActive: now - 20_000,
+        },
+        {
+          id: "s_scratch_child",
+          title: "Scratch research",
+          titleLocked: true,
+          cwd: "/tmp/pipi-ws/scratch-research",
+          file: "/sessions/scratch-research.jsonl",
+          agentId: "pi",
+          agentName: "Pi",
+          driver: "pi",
+          runtimeMode: "full-access",
+          status: "idle",
+          unread: true,
+          loaded: false,
+          parentId: "s_researcher",
+          initiator: "s_researcher",
+          upstreamInitiator: "s_researcher",
+          depth: 1,
+          createdAt: now - 5_000,
+          lastActive: now - 1_000,
+        },
+      ]),
+    },
+  });
+  await app.waitFor("text:What are we building?");
+
+  expect(app.count("id:sidebar-recents >> text:Scratch research")).toBe(1);
+  await app.press("id:sidebar-recents >> text:Scratch research");
+  await app.waitUntil(() => app.count("id:session-pill >> text:Scratch research") === 1);
+  expect(app.count("id:sidebar-recents >> id:sidebar-child-unread")).toBe(0);
+
+  await app.press("id:sidebar-persona-researcher");
+  await app.waitUntil(() => app.accessibility("id:sidebar-persona-researcher")?.selected === true);
+  expect(app.count("id:sidebar-recents >> text:Scratch research")).toBe(0);
+  expect(app.count("id:sidebar-workspaces >> text:scratch-research")).toBe(0);
+});
+
+test("an archived Super Agent child stays out of Recent", async () => {
+  const now = Date.now();
+  const personaCwd = "/Users/pip/.pipi/personas/researcher";
+  const archivedFile = "/sessions/archived-research.jsonl";
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 900,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.daemonSessions": JSON.stringify([
+        {
+          id: "s_researcher",
+          persona: true,
+          personaId: "researcher",
+          title: "Researcher",
+          titleLocked: true,
+          cwd: personaCwd,
+          agentId: "pi",
+          agentName: "Pi",
+          driver: "pi",
+          runtimeMode: "full-access",
+          status: "idle",
+          unread: false,
+          loaded: true,
+          depth: 0,
+          createdAt: now - 20_000,
+          lastActive: now - 20_000,
+        },
+        {
+          id: "s_archived_child",
+          title: "Archived research",
+          titleLocked: true,
+          cwd: personaCwd,
+          file: archivedFile,
+          agentId: "pi",
+          agentName: "Pi",
+          driver: "pi",
+          runtimeMode: "full-access",
+          status: "idle",
+          unread: true,
+          loaded: false,
+          parentId: "s_researcher",
+          initiator: "s_researcher",
+          upstreamInitiator: "s_researcher",
+          depth: 1,
+          createdAt: now - 5_000,
+          lastActive: now - 1_000,
+        },
+      ]),
+      "pipi.prefs.v1": JSON.stringify({
+        archivedSessions: { [archivedFile]: { archivedAt: now - 500, cwd: personaCwd } },
+        sidebarOpen: true,
+      }),
+    },
+  });
+  await app.waitFor("text:What are we building?");
+
+  expect(app.count("id:sidebar-recents >> text:Archived research")).toBe(0);
+  await app.waitFor("text:Archived");
+  const archivedRow = "id:sidebar-archived >> text:Archived research";
+  if (app.count(archivedRow) === 0) await app.press("text:Archived");
+  await app.waitUntil(() => app.count(archivedRow) === 1);
 });
 
 test("Pip's ordinary row opens the one personal agent, whose folder of notes never joins the projects", async () => {

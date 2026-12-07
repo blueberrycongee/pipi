@@ -4,9 +4,6 @@
  * own, its origin the grid's top left corner, y growing downwards.
  */
 
-/** The most tiles the grid holds: three rows of three. */
-export const PINNED_MAX = 9;
-
 export type GridMetrics = { width: number; tileHeight: number; gap: number };
 export type GridRect = { x: number; y: number; width: number; height: number };
 
@@ -111,12 +108,10 @@ export function boardTarget(input: {
   const rest = boardGridHeight(pinned, geometry);
   if (x < -BOARD_REACH || x > geometry.width + BOARD_REACH) return null;
   if (y < -BOARD_REACH || y > Math.max(open, rest) + (listed + 1) * geometry.rowHeight + BOARD_REACH) return null;
-  const canPin = pinned < PINNED_MAX;
   const inGrid =
-    canPin &&
-    (current === "grid"
+    current === "grid"
       ? y <= open - geometry.gridPad / 2 + ZONE_SLACK
-      : y < (pinned ? rest - geometry.gridPad / 2 : 0) - ZONE_SLACK);
+      : y < (pinned ? rest - geometry.gridPad / 2 : 0) - ZONE_SLACK;
   if (inGrid) return { zone: "grid", index: nearestGridSlot(pinned + 1, geometry, x, y) };
   // The others make room: the row the pointer is in is the one the dragged takes.
   const index = Math.floor((y - rest) / geometry.rowHeight);

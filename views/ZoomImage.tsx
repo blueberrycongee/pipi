@@ -4,11 +4,13 @@ import { Button as BaseButton } from "nsh/base";
 import { tr, tf } from "../lib/i18n";
 import { fitImageBox, type ImageDimensions } from "../lib/image-size";
 import { clampPan, clampZoom, maxZoom, sampleBezier, stepZoom, toggleZoom, wheelScale, zoomAtPoint, zoomPercent } from "../lib/image-zoom";
+import { glassDuringResize } from "../lib/resize";
 import { IconButton } from "../ui/Button";
 import { Icon } from "../ui/Icon";
-import { FOCUS_RING, GLASS_CLEAR, GLASS_CONTROL_SURFACE, GLASS_PILL_SURFACE, GLASS_REGULAR, PRESS, PRESS_SCALE } from "../ui/styles";
+import { FOCUS_RING, GLASS_CONTROL_SURFACE, GLASS_PILL_SURFACE, PLATFORM_GLASS_CLEAR, PLATFORM_GLASS_REGULAR, PRESS, PRESS_SCALE } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { uiType } from "../ui/typography";
+import { zoomStageTopPadding } from "../ui/Zoom";
 
 /**
  * The zoom layer's image viewer: either a fixed-box viewport (for standalone
@@ -54,7 +56,7 @@ export interface ZoomGalleryEntry {
 function estimateStageSize(hasGallery: boolean): ImageDimensions {
   const win = untracked(windowSize);
   const w = Math.max(320, (win.width || 1120) - 24);
-  const topPad = platform.os === "macos" ? 44 : 12;
+  const topPad = zoomStageTopPadding();
   const footerH = hasGallery ? 56 : 44;
   const h = Math.max(240, (win.height || 820) - topPad - 12 - 44 - footerH);
   return { width: w, height: h };
@@ -514,7 +516,7 @@ export function ZoomImage(props: {
           </View>
           <If when={showPill}>
             <View class="pointer-events-none absolute inset-x-0 bottom-2 items-center">
-              <View class="pointer-events-auto">{zoomPill(GLASS_PILL_SURFACE, GLASS_CLEAR)}</View>
+              <View class="pointer-events-auto">{zoomPill(GLASS_PILL_SURFACE, glassDuringResize(PLATFORM_GLASS_CLEAR))}</View>
             </View>
           </If>
         </View>
@@ -629,7 +631,7 @@ export function ZoomImage(props: {
               accessibilityLabel={tr("Previous image", "上一张图片")}
               tooltip={props.canPrev ? tip(tr("Previous", "上一张"), "ArrowLeft", "right") : undefined}
               class={`pointer-events-auto size-9 items-center justify-center rounded-full ${GLASS_CONTROL_SURFACE} disabled:opacity-25 ${PRESS} ${PRESS_SCALE} ${FOCUS_RING}`}
-              style={GLASS_CLEAR}
+              style={glassDuringResize(PLATFORM_GLASS_CLEAR)}
             >
               <Icon name="chevronLeft" size={16} tone="foreground" />
             </BaseButton>
@@ -645,7 +647,7 @@ export function ZoomImage(props: {
               accessibilityLabel={tr("Next image", "下一张图片")}
               tooltip={props.canNext ? tip(tr("Next", "下一张"), "ArrowRight", "left") : undefined}
               class={`pointer-events-auto size-9 items-center justify-center rounded-full ${GLASS_CONTROL_SURFACE} disabled:opacity-25 ${PRESS} ${PRESS_SCALE} ${FOCUS_RING}`}
-              style={GLASS_CLEAR}
+              style={glassDuringResize(PLATFORM_GLASS_CLEAR)}
             >
               <Icon name="chevronRight" size={16} tone="foreground" />
             </BaseButton>
@@ -657,7 +659,7 @@ export function ZoomImage(props: {
         when={hasGallery()}
         else={
           <View class="h-11 shrink-0 flex-row items-center justify-center border-t-[0.5px] border-hairline px-3.5">
-            {zoomPill(GLASS_CONTROL_SURFACE, GLASS_REGULAR)}
+            {zoomPill(GLASS_CONTROL_SURFACE, glassDuringResize(PLATFORM_GLASS_REGULAR))}
           </View>
         }
       >
@@ -697,7 +699,7 @@ export function ZoomImage(props: {
               }}
             </Each>
           </Scroll>
-          <View class="shrink-0">{zoomPill(GLASS_CONTROL_SURFACE, GLASS_REGULAR)}</View>
+          <View class="shrink-0">{zoomPill(GLASS_CONTROL_SURFACE, glassDuringResize(PLATFORM_GLASS_REGULAR))}</View>
         </View>
       </If>
     </View>

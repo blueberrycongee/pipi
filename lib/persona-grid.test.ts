@@ -1,7 +1,6 @@
 import { expect, test } from "nsh/test";
 import {
   BOARD_REACH,
-  PINNED_MAX,
   boardGridHeight,
   boardTarget,
   gridColumns,
@@ -21,7 +20,7 @@ import {
 const METRICS = { width: 240, tileHeight: 42, gap: 6 };
 const BOARD: BoardGeometry = { ...METRICS, gridPad: 6, rowHeight: 32 };
 
-test("the grid balances its rows and columns for every count up to nine", () => {
+test("the grid balances its rows and columns across arbitrary counts without a 9-tile cap", () => {
   const shape = (count: number) => [gridColumns(count), gridRows(count)];
   expect(shape(0)).toEqual([0, 0]);
   expect(shape(1)).toEqual([1, 1]);
@@ -33,7 +32,10 @@ test("the grid balances its rows and columns for every count up to nine", () => 
   expect(shape(7)).toEqual([3, 3]);
   expect(shape(8)).toEqual([3, 3]);
   expect(shape(9)).toEqual([3, 3]);
-  expect(PINNED_MAX).toBe(9);
+  expect(shape(10)).toEqual([3, 4]);
+  expect(shape(11)).toEqual([3, 4]);
+  expect(shape(12)).toEqual([3, 4]);
+  expect(shape(13)).toEqual([3, 5]);
 });
 
 test("an empty grid takes no height, and each row adds a tile and a gap", () => {
@@ -91,7 +93,7 @@ test("five are three over two, the short row left-aligned at the tiles' own widt
 });
 
 test("every count's tiles stay inside the grid and never overlap", () => {
-  for (let count = 1; count <= PINNED_MAX; count++) {
+  for (let count = 1; count <= 15; count++) {
     const slots = gridSlots(count, METRICS);
     expect(slots.length).toBe(count);
     for (const slot of slots) {
@@ -194,9 +196,15 @@ test("with nothing pinned, a row is pinned by dragging it above the list", () =>
   expect(at(60, "grid")).toEqual({ zone: "list", index: 1 });
 });
 
-test("a full grid takes no tenth tile", () => {
-  expect(boardTarget({ x: 60, y: 20, pinned: PINNED_MAX, listed: 1, current: "list", geometry: BOARD })?.zone).toBe("list");
-  expect(boardTarget({ x: 60, y: 20, pinned: PINNED_MAX - 1, listed: 1, current: "list", geometry: BOARD })?.zone).toBe("grid");
+test("dragging a 10th, 11th, or 12th+ tile into the grid lands in the grid across 4+ rows", () => {
+  expect(boardTarget({ x: 60, y: 20, pinned: 8, listed: 1, current: "list", geometry: BOARD })).toEqual({ zone: "grid", index: 0 });
+  expect(boardTarget({ x: 60, y: 20, pinned: 9, listed: 1, current: "list", geometry: BOARD })).toEqual({ zone: "grid", index: 0 });
+  expect(boardTarget({ x: 60, y: 155, pinned: 9, listed: 1, current: "grid", geometry: BOARD })).toEqual({ zone: "grid", index: 9 });
+  expect(boardTarget({ x: 200, y: 160, pinned: 11, listed: 1, current: "grid", geometry: BOARD })).toEqual({ zone: "grid", index: 11 });
+  expect(boardTarget({ x: 60, y: 210, pinned: 12, listed: 1, current: "grid", geometry: BOARD })).toEqual({ zone: "grid", index: 12 });
+  // Dropping below the expanded 4-row grid moves into the list.
+  expect(boardTarget({ x: 60, y: 200, pinned: 9, listed: 1, current: "grid", geometry: BOARD })).toEqual({ zone: "list", index: 1 });
+  expect(boardTarget({ x: 60, y: 160, pinned: 9, listed: 1, current: "list", geometry: BOARD })).toEqual({ zone: "list", index: 0 });
 });
 
 test("a release too far from the board lands nowhere", () => {

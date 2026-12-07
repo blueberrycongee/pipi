@@ -534,6 +534,7 @@ export function SessionPill(props: {
   pane: "primary" | "split";
   splitMeta?: () => SplitSessionPillMeta | undefined;
   probeStyle?: (style: ViewStyle | undefined) => ViewStyle | undefined;
+  onWidth?: (width: number) => void;
 }) {
   const isSplit = props.pane === "split";
   const open = signal(false);
@@ -638,7 +639,8 @@ export function SessionPill(props: {
         desktop={{ windowDrag: false }}
         role="button"
         accessibilityLabel={title()}
-        class={`pointer-events-auto h-9 max-w-[360px] flex-row items-center gap-1.5 rounded-full pl-3 pr-2.5 transition-colors duration-150 ease-out-quint motion-reduce:transition-none ${GLASS_ISLAND_SURFACE} ${GLASS_ISLAND_INTERACTIVE} ${FOCUS_RING}`}
+        onLayout={(e) => props.onWidth?.(e.bounds.size.width)}
+        class={`pointer-events-auto h-9 min-w-0 max-w-full flex-row items-center gap-1.5 rounded-full pl-3 pr-2.5 transition-colors duration-150 ease-out-quint motion-reduce:transition-none ${GLASS_ISLAND_SURFACE} ${GLASS_ISLAND_INTERACTIVE} ${FOCUS_RING}`}
         style={pillGlass()}
         onPressDown={(e) => {
           if (isSplit) {

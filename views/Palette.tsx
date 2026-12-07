@@ -211,7 +211,10 @@ export function Palette() {
       { id: "restart", label: tf("Restart {name}", "重启 {name}", {"name": activeAgent().name}), group: workspaceGroup, keywords: ["restart", "pi", "agent"], icon: "refresh", run: () => void restartPi() },
       {
         id: "persona-import",
-        label: tr("Import Super Agents from this Mac", "从本机导入 Super Agent"),
+        label:
+          platform.os === "macos"
+            ? tr("Import Super Agents from this Mac", "从本机导入 Super Agent")
+            : tr("Import Super Agents from this computer", "从本机导入 Super Agent"),
         group: agentsGroup,
         keywords: ["import", "bot", "openclaw", "hermes", "claude code", "opencode", "cursor", "codex", "persona", "导入", "智能体", "迁移"],
         icon: "sparkle",

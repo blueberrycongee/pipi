@@ -3,7 +3,6 @@ import type { ContextMenuEvent, InputRef, KeyEvent, MouseEvent, PressEvent, View
 import { Input } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 import { tr, tf } from "../lib/i18n";
-import { PINNED_MAX } from "../lib/persona-grid";
 import type { DaemonSession } from "../pi/daemon";
 import {
   currentDaemonId,
@@ -303,11 +302,7 @@ function usePersona(persona: () => PersonaListEntry) {
         : []),
       pinned()
         ? { label: tr("Remove from Grid", "移出置顶宫格"), onSelect: () => boardAct(id, () => unpinPersonalAgent(id)) }
-        : {
-            label: tr("Pin to Grid", "置顶到宫格"),
-            disabled: pinnedPersonalAgentIds().length >= PINNED_MAX,
-            onSelect: () => boardAct(id, () => pinPersonalAgent(id)),
-          },
+        : { label: tr("Pin to Grid", "置顶到宫格"), onSelect: () => boardAct(id, () => pinPersonalAgent(id)) },
       { label: tr("Rename…", "重命名…"), onSelect: beginEdit },
       ...(deletable
         ? [

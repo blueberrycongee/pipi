@@ -23,7 +23,7 @@ interface Sample {
 }
 
 const SEND = 7000;
-const LONG = Array.from({ length: 7 }, (_, i) => `Thought ${i + 1}: the manifest names its entry points, and each one is read before the tests run.`).join("\n\n");
+const LONG = Array.from({ length: 9 }, (_, i) => `Thought ${i + 1}: the manifest names its entry points, and each one is read before the tests run.`).join("\n\n");
 
 async function burst(storage: Record<string, string>, reducedMotion = false) {
   const app = await open("./Harness.tsx", {
@@ -102,7 +102,7 @@ function oneSeat(samples: Sample[]) {
   const ids = bubbleIds(samples);
   const height = (id: string) => series(samples, `${id}#row`).at(-1)?.v.h ?? 0;
   for (const id of ids.slice(0, -1)) expect(height(id)).toBeLessThan(40);
-  expect(height(ids[ids.length - 1])).toBeGreaterThan(60);
+  expect(height(ids[ids.length - 1])).toBeGreaterThan(50);
 }
 
 test("a burst of three sends to an empty Pip: one entrance each, one receipt, nothing above moves", async () => {

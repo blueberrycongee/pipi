@@ -718,7 +718,7 @@ export function HeaderBand(props: { show: boolean; height: number }) {
       >
         <View
           class={`pointer-events-none absolute inset-x-0 top-0 ${WALLPAPER_FROST ? HEADER_GLASS : "border-b-[0.5px] border-border bg-background"}`}
-          style={{ ...(WALLPAPER_FROST ? GLASS_REGULAR : undefined), height: props.height }}
+          style={{ ...(WALLPAPER_FROST ? glassDuringResize(GLASS_REGULAR) : undefined), height: props.height }}
         />
       </If>
     </If>

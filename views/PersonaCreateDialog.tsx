@@ -1,4 +1,4 @@
-import { computed, signal, Text, View } from "nsh";
+import { computed, platform, signal, Text, View } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import { tr, tf } from "../lib/i18n";
 import { activeAgentId, createPersonalAgent, personalAgents, setPersonalAgentAvatar } from "../store/app";
@@ -140,7 +140,9 @@ export function PersonaCreateDialog() {
             else={<BotImportEmpty onBack={() => personaCreateMode.set("form")} testIDPrefix="persona-import" />}
           >
             <View class="items-center gap-1.5 rounded-xl corner-squircle border-[0.5px] border-hairline bg-sunken px-5 py-6">
-              <Text class={`${uiType("xs")} text-subtle`}>{tr("Looking around this Mac…", "正在查看这台电脑…")}</Text>
+              <Text class={`${uiType("xs")} text-subtle`}>
+                {platform.os === "macos" ? tr("Looking around this Mac…", "正在查看这台电脑…") : tr("Looking around this computer…", "正在查看这台电脑…")}
+              </Text>
             </View>
           </If>
         }
@@ -200,7 +202,9 @@ export function PersonaCreateDialog() {
                 class={`${uiHeight(24)} flex-row items-center gap-1 rounded-md px-1.5 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
               >
                 <Icon name="sparkle" size={12} tone="subtle" />
-                <Text class={`${uiType("sm")} text-muted-foreground`}>{tr("Import from this Mac…", "从本机导入…")}</Text>
+                <Text class={`${uiType("sm")} text-muted-foreground`}>
+                  {platform.os === "macos" ? tr("Import from this Mac…", "从本机导入…") : tr("Import from this computer…", "从本机导入…")}
+                </Text>
               </BaseButton>
             }
           />

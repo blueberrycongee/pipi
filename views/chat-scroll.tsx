@@ -46,8 +46,12 @@ export const FIGURE_REST_PERSONA = restFigureOf(true, FONT_SIZES.reading.default
 
 /** Exact one-line composer figure for a mode at the current reading size, before drafts or attachments grow it. */
 export function restFigureOf(persona: boolean, readingPoints: number) {
+  if (persona) {
+    const inputRest = Math.max(36, Math.round(readingPoints * 1.43) + 14);
+    return inputRest + 21;
+  }
   const inputRest = Math.max(32, Math.ceil((32 * readingPoints) / FONT_SIZES.reading.default));
-  return inputRest + (persona ? 49 : 93);
+  return inputRest + 93;
 }
 
 /** Exact one-line mobile composer border height, whose fixed 8pt bottom pad excludes the home-indicator room. */

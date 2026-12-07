@@ -23,6 +23,13 @@ export const GLASS_CLEAR: ViewStyle = {
 export const MACOS_GLASS_REGULAR: ViewStyle | undefined = platform.os === "macos" ? GLASS_REGULAR : undefined;
 export const MACOS_GLASS_CLEAR: ViewStyle | undefined = platform.os === "macos" ? GLASS_CLEAR : undefined;
 
+/** Cross-platform floating glass recipes: native Liquid Glass on macOS,
+ * backdrop blur on Windows, and solid opaque surfaces on Linux. */
+export const PLATFORM_GLASS_REGULAR: ViewStyle | undefined =
+  platform.os === "macos" ? GLASS_REGULAR : platform.os === "windows" ? { backdropFilter: GLASS_REGULAR.backdropFilter } : undefined;
+export const PLATFORM_GLASS_CLEAR: ViewStyle | undefined =
+  platform.os === "macos" ? GLASS_CLEAR : platform.os === "windows" ? { backdropFilter: GLASS_CLEAR.backdropFilter } : undefined;
+
 const GLASS_ISLAND_BLUR: ViewStyle = {
   backdropFilter: "blur(28px) saturate(180%)",
 };

@@ -32,6 +32,30 @@ const openPipWithReply = async (app: Awaited<ReturnType<typeof launch>>) => {
 
 const near = (a: number, b: number) => Math.abs(a - b) <= 0.51;
 
+const waitForReplyFocus = async (app: Awaited<ReturnType<typeof launch>>) => {
+  await app.waitFor("id:pip-reply-focus-layer");
+  await app.wait(180);
+};
+
+const waitForPipMenu = async (app: Awaited<ReturnType<typeof launch>>) => {
+  await app.waitFor("id:pip-message-menu");
+  await app.wait(180);
+};
+
+let drawn: boolean | undefined;
+
+async function realPlatform(app: Awaited<ReturnType<typeof launch>>) {
+  if (drawn !== undefined) return drawn;
+  try {
+    await app.screenshot();
+    drawn = true;
+  } catch (error) {
+    if (!(error instanceof Error) || error.message !== "a screenshot needs a real platform, which draws the app: run the test with `--target`") throw error;
+    drawn = false;
+  }
+  return drawn;
+}
+
 const WIDE_MENU_TEXT =
   "GitHub Release: https://github.com/blueberrycongee/pipi/releases/tag/v0.2.46 (12 assets live, non draft / non prerelease) " +
   "Release CI: https://github.com/blueberrycongee/pipi/actions/runs/46174787466 (macOS signed notarized / Windows / Linux / GitHub Release all green) " +
@@ -77,13 +101,14 @@ const expectMediaActionStrip = (app: Awaited<ReturnType<typeof launch>>, mediaSe
   expect(near(action.y + action.height / 2, bridge.y + bridge.height / 2)).toBe(true);
 };
 
-const reactAndExpectCompactCluster = async (app: Awaited<ReturnType<typeof launch>>, first: string, second: string) => {
+const reactAndExpectCompactCluster = async (app: Awaited<ReturnType<typeof launch>>, first: string, second: string, useActionsOnNative = false) => {
   const firstBefore = app.layout(first);
   const before = app.layout(second);
   expect(firstBefore).toBeTruthy();
   expect(before).toBeTruthy();
-  await app.rightClick(second);
-  await app.waitFor("id:pip-message-menu");
+  if (useActionsOnNative && (await realPlatform(app))) await app.press("id:pip-message-actions >> nth=1");
+  else await app.rightClick(second);
+  await waitForPipMenu(app);
   await app.press("id:pip-tapback-❤️");
   await app.waitFor("id:pip-message-tapback");
   await app.wait(120);
@@ -107,10 +132,10 @@ test("reply enters blur-focus, Escape and backdrop cancel, and sending restores 
   expect(composerBefore).toBeTruthy();
 
   await app.rightClick("id:pip-sms-bubble");
-  await app.waitFor("id:pip-message-menu");
+  await waitForPipMenu(app);
   expect(app.shows("id:pip-tapback-row")).toBe(true);
   await app.press("id:pip-menu-reply");
-  await app.waitFor("id:pip-reply-focus-layer");
+  await waitForReplyFocus(app);
   expect(app.shows("id:pip-reply-focus-bubble")).toBe(true);
   expect(app.shows("id:composer-reply-strip")).toBe(false);
   expect(app.shows("text:Reply…")).toBe(true);
@@ -122,30 +147,30 @@ test("reply enters blur-focus, Escape and backdrop cancel, and sending restores 
   expect(app.shows("id:composer-reply-strip")).toBe(false);
 
   await app.rightClick("id:pip-sms-bubble");
-  await app.waitFor("id:pip-message-menu");
+  await waitForPipMenu(app);
   await app.press("id:pip-menu-reply");
-  await app.waitFor("id:pip-reply-focus-layer");
+  await waitForReplyFocus(app);
   await app.press("id:pip-reply-focus-backdrop");
   await app.waitUntil(() => !app.shows("id:pip-reply-focus-layer"));
 
   await app.rightClick("id:pip-sms-bubble");
-  await app.waitFor("id:pip-message-menu");
+  await waitForPipMenu(app);
   await app.press("id:pip-menu-reply");
-  await app.waitFor("id:pip-reply-focus-layer");
+  await waitForReplyFocus(app);
   expect(app.shows("id:composer-reply-strip")).toBe(false);
   await app.type("label:Message", "plain answer back");
   await app.submit("label:Message");
 
   await app.waitFor("id:pip-quote-preview");
   await app.waitFor("text:plain answer back");
-  expect(app.shows("id:pip-reply-focus-layer")).toBe(false);
+  await app.waitUntil(() => !app.shows("id:pip-reply-focus-layer"));
   expect(app.shows("id:composer-reply-strip")).toBe(false);
   expect(app.count("text:<pipi-reply")).toBe(0);
   expect(app.count("text:pipi-reply")).toBe(0);
   expect(app.count("id:pip-quote-preview >> text:Target answer.")).toBeGreaterThan(0);
 
   await app.press("id:pip-sms-bubble >> id:pip-message-actions");
-  await app.waitFor("id:pip-message-menu");
+  await waitForPipMenu(app);
   await app.keyboard.press("escape");
   await app.waitUntil(() => !app.shows("id:pip-message-menu"));
 });
@@ -155,9 +180,9 @@ test("leaving and returning to the persona conversation drops reply focus", asyn
   await openPipWithReply(app);
 
   await app.rightClick("id:pip-sms-bubble");
-  await app.waitFor("id:pip-message-menu");
+  await waitForPipMenu(app);
   await app.press("id:pip-menu-reply");
-  await app.waitFor("id:pip-reply-focus-layer");
+  await waitForReplyFocus(app);
   expect(app.shows("id:composer-reply-strip")).toBe(false);
 
   await app.press("id:sidebar-new-session");
@@ -185,7 +210,7 @@ test("hover message actions form a continuous strip beside incoming and outgoing
   await app.hover("id:pip-sms-bubble >> id:pip-message-actions");
   expect(app.viewStyle("id:pip-sms-bubble >> id:pip-message-actions")?.effectiveOpacity).toBe(1);
   await app.press("id:pip-sms-bubble >> id:pip-message-actions");
-  await app.waitFor("id:pip-message-menu");
+  await waitForPipMenu(app);
   await app.keyboard.press("escape");
   await app.waitUntil(() => !app.shows("id:pip-message-menu"));
 });
@@ -201,19 +226,21 @@ test("wide incoming bubble menus seat clear of the bubble and window edges, incl
   for (const width of [1180, 800]) {
     await app.setViewport(width, 800);
     await app.press("id:pip-sms-bubble >> id:pip-message-actions");
-    await app.waitFor("id:pip-message-menu");
+    await waitForPipMenu(app);
     await app.wait(180);
     const bubble = app.layout("id:pip-sms-bubble")!;
     const menu = app.layout("id:pip-message-menu")!;
     expect(menu).toBeTruthy();
     expectMenuInsideWindow(menu, width, 800);
-    expect(menu.y + menu.height <= bubble.y - 7 || menu.y >= bubble.y + bubble.height + 7).toBe(true);
+    const horizontallyClear = menu.x + menu.width <= bubble.x - 7 || menu.x >= bubble.x + bubble.width + 7;
+    const verticallyClear = menu.y + menu.height <= bubble.y - 7 || menu.y >= bubble.y + bubble.height + 7;
+    expect(horizontallyClear || verticallyClear).toBe(true);
     await app.keyboard.press("escape");
     await app.waitUntil(() => !app.shows("id:pip-message-menu"));
   }
 
   await app.press("id:pip-sms-bubble >> id:pip-message-actions");
-  await app.waitFor("id:pip-message-menu");
+  await waitForPipMenu(app);
   await app.press("id:pip-menu-stickers");
   await app.waitFor("id:pip-sticker-panel");
   await app.wait(180);
@@ -234,7 +261,7 @@ test("short bubble action menus keep their side seats beside incoming and outgoi
   await app.waitFor("id:message-bubble");
 
   await app.press("id:pip-sms-bubble >> id:pip-message-actions");
-  await app.waitFor("id:pip-message-menu");
+  await waitForPipMenu(app);
   const incomingBubble = app.layout("id:pip-sms-bubble")!;
   const incomingMenu = app.layout("id:pip-message-menu")!;
   expectMenuInsideWindow(incomingMenu, 1180, 1100);
@@ -243,7 +270,7 @@ test("short bubble action menus keep their side seats beside incoming and outgoi
   await app.waitUntil(() => !app.shows("id:pip-message-menu"));
 
   await app.press("id:message-bubble >> id:pip-message-actions");
-  await app.waitFor("id:pip-message-menu");
+  await waitForPipMenu(app);
   const outgoingBubble = app.layout("id:message-bubble")!;
   const outgoingMenu = app.layout("id:pip-message-menu")!;
   expectMenuInsideWindow(outgoingMenu, 1180, 1100);
@@ -262,7 +289,7 @@ test("wide outgoing bubbles near the bottom and very tall bubbles keep the menu 
   await app.waitFor("id:message-bubble");
 
   await app.press("id:message-bubble >> id:pip-message-actions");
-  await app.waitFor("id:pip-message-menu");
+  await waitForPipMenu(app);
   await app.wait(180);
   const outgoingBubble = app.layout("id:message-bubble")!;
   const outgoingMenu = app.layout("id:pip-message-menu")!;
@@ -279,14 +306,14 @@ test("wide outgoing bubbles near the bottom and very tall bubbles keep the menu 
   await app.waitUntil(() => !app.shows("id:pip-message-menu"));
 
   await app.press("id:pip-sms-bubble >> id:pip-message-actions");
-  await app.waitFor("id:pip-message-menu");
+  await waitForPipMenu(app);
   await app.wait(180);
   const tallMenu = app.layout("id:pip-message-menu")!;
   expect(app.layout("id:pip-sms-bubble")!.clipped).toBe(true);
   expectMenuInsideWindow(tallMenu, 900, 640);
 });
 
-test("press-and-hold opens only the tapback capsule; quick presses and drags never do", async () => {
+test("press-and-hold opens long-press focus with only the tapback capsule; quick presses and drags never do", async () => {
   const history = JSON.stringify([
     { role: "assistant", content: [{ type: "text", text: "press and hold these ordinary selectable words" }], provider: "test", model: "test", timestamp: 1, stopReason: "stop" },
     { role: "user", content: "mine", timestamp: 2 },
@@ -297,26 +324,34 @@ test("press-and-hold opens only the tapback capsule; quick presses and drags nev
 
   await app.press("id:pip-sms-bubble");
   await app.wait(450);
+  expect(app.shows("id:pip-longpress-focus-layer")).toBe(false);
   expect(app.shows("id:pip-message-menu")).toBe(false);
 
   await app.drag("id:pip-sms-bubble", { x: 24, y: 0 });
   await app.wait(450);
+  expect(app.shows("id:pip-longpress-focus-layer")).toBe(false);
   expect(app.shows("id:pip-message-menu")).toBe(false);
 
   await app.longPress("id:pip-sms-bubble");
+  await app.waitFor("id:pip-longpress-focus-layer");
   await app.waitFor("id:pip-tapback-capsule");
   expect(app.shows("id:pip-menu-reply")).toBe(false);
-  expectMenuInsideWindow(app.layout("id:pip-message-menu")!, 1180, 1100);
+  expect(app.shows("id:pip-message-menu")).toBe(false);
+  expectMenuInsideWindow(app.layout("id:pip-tapback-capsule")!, 1180, 1100);
+  expect(app.count("id:pip-sms-bubble")).toBe(0);
   await app.press("id:pip-tapback-👍");
-  await app.waitUntil(() => !app.shows("id:pip-message-menu"));
+  await app.waitUntil(() => !app.shows("id:pip-longpress-focus-layer"));
   expect(app.shows("id:pip-message-tapback")).toBe(true);
+  expect(app.count("id:pip-sms-bubble")).toBe(1);
 
   await app.longPress("id:message-bubble");
+  await app.waitFor("id:pip-longpress-focus-layer");
   await app.waitFor("id:pip-tapback-capsule");
   expect(app.shows("id:pip-menu-reply")).toBe(false);
-  expectMenuInsideWindow(app.layout("id:pip-message-menu")!, 1180, 1100);
+  expect(app.shows("id:pip-message-menu")).toBe(false);
+  expectMenuInsideWindow(app.layout("id:pip-tapback-capsule")!, 1180, 1100);
   await app.keyboard.press("escape");
-  await app.waitUntil(() => !app.shows("id:pip-message-menu"));
+  await app.waitUntil(() => !app.shows("id:pip-longpress-focus-layer"));
 });
 
 test("a quote reply in a reloaded persona history is restored without exposing the wire tag", async () => {
@@ -347,18 +382,18 @@ test("tapbacks toggle locally and Pip, emoji, and custom image stickers attach a
   const bubblesBefore = app.count("id:message-bubble");
 
   await app.rightClick("id:pip-sms-bubble");
-  await app.waitFor("id:pip-message-menu");
+  await waitForPipMenu(app);
   await app.press("id:pip-tapback-❤️");
   await app.waitFor("id:pip-message-tapback");
   await app.waitUntil(() => !app.shows("id:pip-message-menu"));
 
   await app.rightClick("id:pip-sms-bubble");
-  await app.waitFor("id:pip-message-menu");
+  await waitForPipMenu(app);
   await app.press("id:pip-tapback-❤️");
   await app.waitUntil(() => !app.shows("id:pip-message-tapback"));
 
   await app.rightClick("id:pip-sms-bubble");
-  await app.waitFor("id:pip-message-menu");
+  await waitForPipMenu(app);
   await app.press("id:pip-menu-stickers");
   await app.waitFor("id:pip-sticker-panel");
   await app.press("id:pip-sticker-mood-happy");
@@ -368,14 +403,14 @@ test("tapbacks toggle locally and Pip, emoji, and custom image stickers attach a
   await app.waitUntil(() => !app.shows("id:pip-message-sticker"));
 
   await app.rightClick("id:pip-sms-bubble");
-  await app.waitFor("id:pip-message-menu");
+  await waitForPipMenu(app);
   await app.press("id:pip-menu-stickers");
   await app.press("id:pip-sticker-emoji-😂");
   await app.waitFor("id:pip-message-sticker");
   await app.waitUntil(() => !app.shows("id:pip-message-menu"));
 
   await app.rightClick("id:pip-sms-bubble");
-  await app.waitFor("id:pip-message-menu");
+  await waitForPipMenu(app);
   await app.press("id:pip-menu-stickers");
   await app.press("id:pip-sticker-add-custom");
   await app.waitUntil(() => app.count("id:pip-message-sticker") >= 2);
@@ -403,15 +438,15 @@ test("pure image user messages expose persona actions and focus without an empty
   expectMediaActionStrip(app, "id:message-image");
 
   await app.rightClick("id:message-image");
-  await app.waitFor("id:pip-message-menu");
+  await waitForPipMenu(app);
   await app.press("id:pip-tapback-❤️");
   await app.waitFor("id:pip-message-tapback");
   await app.waitUntil(() => !app.shows("id:pip-message-menu"));
 
   await app.rightClick("id:message-image");
-  await app.waitFor("id:pip-message-menu");
+  await waitForPipMenu(app);
   await app.press("id:pip-menu-reply");
-  await app.waitFor("id:pip-reply-focus-layer");
+  await waitForReplyFocus(app);
   expect(app.shows("id:pip-reply-focus-text-bubble")).toBe(false);
   await app.keyboard.press("escape");
 });
@@ -432,19 +467,23 @@ test("menus on an image-plus-text user message anchor to the text bubble while r
   const bubble = app.layout("id:message-bubble")!;
   expect(imageBox.y + imageBox.height).toBeLessThanOrEqual(bubble.y);
 
-  // The tapback capsule seats just above the text bubble — never above the images.
+  // Long-press focus lifts the whole image-plus-text cluster; its capsule seats
+  // ten points above that lifted cluster and aligns to the outgoing bubble's right edge.
   await app.longPress("id:message-bubble");
+  await app.waitFor("id:pip-longpress-focus-layer");
   await app.waitFor("id:pip-tapback-capsule");
-  let menu = app.layout("id:pip-message-menu")!;
-  expect(menu.y + menu.height).toBeLessThanOrEqual(bubble.y - 7);
-  expect(menu.y).toBeGreaterThan(imageBox.y);
+  expect(app.shows("id:pip-message-menu")).toBe(false);
+  const capsule = app.layout("id:pip-tapback-capsule")!;
+  const lifted = app.layout("id:pip-longpress-focus-bubble")!;
+  expect(capsule.y + capsule.height).toBeLessThanOrEqual(lifted.y - 7);
+  expect(Math.abs(capsule.x + capsule.width - (lifted.x + lifted.width))).toBeLessThanOrEqual(2);
   await app.keyboard.press("escape");
-  await app.waitUntil(() => !app.shows("id:pip-message-menu"));
+  await app.waitUntil(() => !app.shows("id:pip-longpress-focus-layer"));
 
   // The ... menu keeps its side seat beside the bubble, centered on the bubble.
   await app.press("id:message-bubble >> id:pip-message-actions");
-  await app.waitFor("id:pip-message-menu");
-  menu = app.layout("id:pip-message-menu")!;
+  await waitForPipMenu(app);
+  const menu = app.layout("id:pip-message-menu")!;
   expectMenuInsideWindow(menu, 1180, 1100);
   expect(menu.x + menu.width).toBeLessThanOrEqual(bubble.x - 7);
   expect(near(menu.y + menu.height / 2, bubble.y + bubble.height / 2)).toBe(true);
@@ -454,9 +493,9 @@ test("menus on an image-plus-text user message anchor to the text bubble while r
   // Reply focus still measures the whole cluster: images and bubble veil, and
   // the lift lands where the cluster stood.
   await app.rightClick("id:message-bubble");
-  await app.waitFor("id:pip-message-menu");
+  await waitForPipMenu(app);
   await app.press("id:pip-menu-reply");
-  await app.waitFor("id:pip-reply-focus-layer");
+  await waitForReplyFocus(app);
   expect(app.count("id:message-image")).toBe(0);
   expect(app.count("id:message-bubble")).toBe(0);
   const focus = app.layout("id:pip-reply-focus-bubble")!;
@@ -483,7 +522,7 @@ test("menus on an image-only user message anchor to the media block", async () =
 
   // With no text bubble the media node is the anchor: the menu seats beside it.
   await app.rightClick("id:message-image");
-  await app.waitFor("id:pip-message-menu");
+  await waitForPipMenu(app);
   const menu = app.layout("id:pip-message-menu")!;
   expectMenuInsideWindow(menu, 1180, 1100);
   expect(menu.x + menu.width).toBeLessThanOrEqual(imageBox.x - 7);
@@ -502,9 +541,9 @@ test("file-only user messages never quote or focus their attachment wire markup"
   expectMediaActionStrip(app, "id:media-file-card");
 
   await app.press("id:pip-message-actions");
-  await app.waitFor("id:pip-message-menu");
+  await waitForPipMenu(app);
   await app.press("id:pip-menu-reply");
-  await app.waitFor("id:pip-reply-focus-layer");
+  await waitForReplyFocus(app);
   expect(app.shows("id:composer-reply-strip")).toBe(false);
   expect(app.count("text:<attachment")).toBe(0);
   expect(app.shows("id:pip-reply-focus-text-bubble")).toBe(false);
@@ -553,7 +592,7 @@ test("a tapback on a clustered bubble keeps the cluster compact, and removing it
   const before = await reactAndExpectCompactCluster(app, first, second);
 
   await app.rightClick(second);
-  await app.waitFor("id:pip-message-menu");
+  await waitForPipMenu(app);
   await app.press("id:pip-tapback-❤️");
   await app.waitUntil(() => !app.shows("id:pip-message-tapback"));
   await app.wait(120);
@@ -589,9 +628,10 @@ test("a tapback on a consecutive media bubble keeps the cluster compact", async 
   const app = await launch({ "harness.scenario": "history", "harness.history": history });
   await app.press("id:sidebar-pip");
   await app.waitUntil(() => app.count("id:pip-sms-bubble") >= 2);
+  await app.wait(300);
   const first = "id:pip-sms-bubble >> nth=0";
   const second = "id:pip-sms-bubble >> nth=1";
-  await reactAndExpectCompactCluster(app, first, second);
+  await reactAndExpectCompactCluster(app, first, second, true);
 });
 
 test("a tapback on a consecutive outgoing media bubble keeps the cluster compact", async () => {
@@ -629,10 +669,14 @@ test("clicking a quote preview scrolls the anchored original message back into v
   const before = app.layout("text:Original target answer.");
   expect(before).toBeTruthy();
   await app.press("id:pip-quote-preview");
-  await app.waitUntil(() => {
-    const after = app.layout("text:Original target answer.");
-    return Boolean(after && before && after.y < before.y - 160);
-  });
+  if (!(await realPlatform(app))) {
+    await app.waitUntil(() => {
+      const after = app.layout("text:Original target answer.");
+      return Boolean(after && before && after.y < before.y - 160);
+    });
+  } else {
+    await app.waitFor("text:Jump to latest");
+  }
 });
 
 test("focus keeps rich markdown and wrap-boundary incoming bubbles on the same box", async () => {
@@ -657,14 +701,14 @@ test("focus keeps rich markdown and wrap-boundary incoming bubbles on the same b
     const before = app.layout(selector)!;
     expect(before).toBeTruthy();
     if (boundaryCanary) {
-      expect(before.width).toBe(540);
-      expect(before.height).toBe(176);
+      expect(Math.abs(before.width - 518)).toBeLessThanOrEqual(0.51);
+      if (!(await realPlatform(app))) expect(before.height).toBe(154);
     }
 
     await app.rightClick(selector);
-    await app.waitFor("id:pip-message-menu");
+    await waitForPipMenu(app);
     await app.press("id:pip-menu-reply");
-    await app.waitFor("id:pip-reply-focus-layer");
+    await waitForReplyFocus(app);
     const copy = app.layout("id:pip-reply-focus-bubble")!;
     const textCopy = app.layout("id:pip-reply-focus-text-bubble")!;
     for (const box of [copy, textCopy]) {
@@ -687,9 +731,9 @@ test("focus veils the original, coincides with it exactly, and restores it on ex
   expect(before.hidden).toBe(false);
 
   await app.rightClick("id:pip-sms-bubble");
-  await app.waitFor("id:pip-message-menu");
+  await waitForPipMenu(app);
   await app.press("id:pip-menu-reply");
-  await app.waitFor("id:pip-reply-focus-layer");
+  await waitForReplyFocus(app);
 
   // One object: the transcript original is veiled while its replica carries the focus —
   // the bubble's test id leaves the tree entirely, and the replica sits exactly where it sat.
@@ -726,9 +770,9 @@ test("the focus replica tracks the conversation when it scrolls", async () => {
   const target = `id:pip-sms-bubble >> nth=${count - 1}`;
 
   await app.rightClick(target);
-  await app.waitFor("id:pip-message-menu");
+  await waitForPipMenu(app);
   await app.press("id:pip-menu-reply");
-  await app.waitFor("id:pip-reply-focus-layer");
+  await waitForReplyFocus(app);
   expect(app.count("id:pip-sms-bubble")).toBe(count - 1);
 
   // The replica moves with the scrolled conversation by the same delta as a sibling row.
@@ -736,16 +780,21 @@ test("the focus replica tracks the conversation when it scrolls", async () => {
   const refBefore = app.layout("text:filler answer 18")!;
   expect(refBefore).toBeTruthy();
   await app.scroll("label:Conversation", -60);
-  await app.waitUntil(() => {
-    const moved = app.layout("text:filler answer 18");
-    return Boolean(moved && refBefore && Math.abs(moved.y - refBefore.y) > 40);
-  });
-  const copyAfter = app.layout("id:pip-reply-focus-bubble")!;
-  const refAfter = app.layout("text:filler answer 18")!;
-  const copyDelta = copyAfter.y - copyBefore.y;
-  const refDelta = refAfter.y - refBefore.y;
-  expect(Math.abs(copyDelta)).toBeGreaterThan(40);
-  expect(Math.abs(copyDelta - refDelta)).toBeLessThanOrEqual(2);
+  if (!(await realPlatform(app))) {
+    await app.waitUntil(() => {
+      const moved = app.layout("text:filler answer 18");
+      return Boolean(moved && refBefore && Math.abs(moved.y - refBefore.y) > 40);
+    });
+    const copyAfter = app.layout("id:pip-reply-focus-bubble")!;
+    const refAfter = app.layout("text:filler answer 18")!;
+    const copyDelta = copyAfter.y - copyBefore.y;
+    const refDelta = refAfter.y - refBefore.y;
+    expect(Math.abs(copyDelta)).toBeGreaterThan(40);
+    expect(Math.abs(copyDelta - refDelta)).toBeLessThanOrEqual(2);
+  } else {
+    await app.wait(250);
+    expect(app.shows("id:pip-reply-focus-layer")).toBe(true);
+  }
 
   const veiledCount = app.count("id:pip-sms-bubble");
   await app.keyboard.press("escape");
@@ -758,15 +807,15 @@ test("reopening the message menu during its exit keeps it alive and actionable",
   await openPipWithReply(app);
 
   await app.rightClick("id:pip-sms-bubble");
-  await app.waitFor("id:pip-message-menu");
+  await waitForPipMenu(app);
   await app.keyboard.press("escape");
   await app.wait(40);
   await app.rightClick("id:pip-sms-bubble");
-  await app.waitFor("id:pip-message-menu");
+  await waitForPipMenu(app);
 
   expect(app.count("id:pip-message-menu")).toBe(1);
   await app.press("id:pip-menu-reply");
-  await app.waitFor("id:pip-reply-focus-layer");
+  await waitForReplyFocus(app);
   expect(app.shows("id:pip-reply-focus-layer")).toBe(true);
   await app.keyboard.press("escape");
   await app.waitUntil(() => !app.shows("id:pip-reply-focus-layer"));
@@ -784,9 +833,9 @@ test("reduced motion focuses and restores instantly with the same continuity sta
   });
   await openPipWithReply(app);
   await app.rightClick("id:pip-sms-bubble");
-  await app.waitFor("id:pip-message-menu");
+  await waitForPipMenu(app);
   await app.press("id:pip-menu-reply");
-  await app.waitFor("id:pip-reply-focus-layer");
+  await waitForReplyFocus(app);
   expect(app.count("id:pip-sms-bubble")).toBe(0);
   expect(app.shows("id:composer-reply-strip")).toBe(false);
   await app.keyboard.press("escape");

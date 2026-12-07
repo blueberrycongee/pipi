@@ -44,11 +44,11 @@ test("Linux Settings fits proportionally as the window resizes", async () => {
       width: Math.round(panel.width),
       height: Math.round(panel.height),
     }).toEqual({ width, height });
-    expect(panel.y).toBeGreaterThanOrEqual(48);
+    expect(panel.y).toBeGreaterThanOrEqual(24);
   };
-  assertPanelSize(873, 605);
+  assertPanelSize(873, 626);
   await app.setViewport(1000, 650);
-  assertPanelSize(740, 500);
+  assertPanelSize(740, 514);
 });
 
 test("Settings switches sections and subpages without remounting or leaking hidden panes", async () => {

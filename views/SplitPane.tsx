@@ -61,7 +61,7 @@ import {
   Presence,
 } from "../ui/motion";
 import { RollingText } from "../ui/RollingText";
-import { FOCUS_RING, GLASS_REGULAR, POPUP, PRESS } from "../ui/styles";
+import { FOCUS_RING, GLASS_REGULAR, POPUP, PRESS, WALLPAPER_FROST } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { codeType, readingType, uiHeight, uiRowHeight, uiType } from "../ui/typography";
 import { FOLLOW_THRESHOLD, footOf, HORIZON_GAP, INPUT_WINDOW_MS, RELEASE_SETTLE_MS, ScrollToBottomPill, type ScrollMode, UPWARD_GUARD_MS } from "./chat-scroll";
@@ -144,7 +144,7 @@ function DropZoneCard(props: { side: SplitSide; active: () => boolean }) {
             : "border-border bg-card/88 shadow-popover dark:bg-card/82"
       }`}
       style={{
-        ...GLASS_REGULAR,
+        ...(platform.os === "linux" ? {} : (glassDuringResize(GLASS_REGULAR) ?? {})),
         position: "absolute",
         top: topBarHeight() + 18,
         bottom: 20,
@@ -272,7 +272,7 @@ function SplitDragGhost(props: { drag: () => SplitDragState; exiting: () => bool
             : "bg-popover/72 dark:bg-popover/68"
       }`}
       style={{
-        ...GLASS_REGULAR,
+        ...(platform.os === "linux" ? {} : (glassDuringResize(GLASS_REGULAR) ?? {})),
         transformOrigin: "18% 0%",
         transform: [{ translateX: gx }, { translateY: gy }, { rotate: tilt }, { scale: lift }],
       }}
@@ -1830,6 +1830,7 @@ function SplitChatView(props: { chat: SplitChatController; proseBucket: number }
         mode={() => (persona() ? "persona" : "coding")}
         personaReading={() => persona() && hasRows()}
         extraHover={personaHeaderHovered}
+        headerBandVisible={() => hasRows()}
         splitMeta={(): SplitChromeMeta => {
           const live = daemonSessionOfId(props.chat.daemonId());
           return {
@@ -1947,7 +1948,7 @@ export function SplitPane() {
             accessibilityLabel={
               splitSide() === "left" ? tr("Left split pane", "左侧分屏") : tr("Right split pane", "右侧分屏")
             }
-            class={`relative min-w-0 shrink-0 ${wallpaper() ? "bg-background/88" : "bg-background"}`}
+            class={`relative min-w-0 shrink-0 ${wallpaper() && WALLPAPER_FROST ? "bg-background/88" : "bg-background"}`}
             style={{
               width: widthPercent(),
               minWidth: SPLIT_PANE_MIN_WIDTH,

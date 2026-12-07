@@ -1,7 +1,7 @@
 import { platform, safeArea, Scroll, signal, Text, View } from "nsh";
 import type { JSX, ViewStyle } from "nsh";
 import { tr } from "../lib/i18n";
-import { markHorizontalScrollTouch, TITLE_BAR_HEIGHT, titleBarArea, titleBarRightPadding, titleBarTopPadding } from "../lib/layout";
+import { markHorizontalScrollTouch, titleBarArea, titleBarRightPadding, titleBarTopPadding } from "../lib/layout";
 import { IconButton } from "./Button";
 import { GlassButton } from "./Glass";
 import { FloatingLayer, keepLast } from "./Reveal";
@@ -59,6 +59,11 @@ export function isZoomOpen() {
   return zoomed() !== undefined;
 }
 
+/** Stage top padding matching `ZoomLayer` on the active platform (`44pt` macOS, `titleBarArea().height` on Windows/Linux CSD, `12pt` on Linux SSD). */
+export function zoomStageTopPadding(): number {
+  return platform.os === "macos" ? 44 : titleBarTopPadding(titleBarArea().height, 12);
+}
+
 /** The zoom layer itself, mounted once at the shell's root. */
 export function ZoomLayer() {
   const keptShown = keepLast(() => zoomed());
@@ -78,22 +83,27 @@ export function ZoomLayer() {
   const subtitle = () => readZoomText(shown()?.subtitle);
 
   const frameInset = () => (isStage() ? 12 : 24);
-  const frameStyle = (): ViewStyle => {
+  const framePaddingTop = () => {
     const inset = frameInset();
     // macOS reports an inflated height after the app recentres its traffic
     // lights; the stage's long-standing 44pt top inset is the correct one there.
-    // Linux reports the taller bar that drops its controls onto the strip's
-    // line, yet they still end within the app's own bar height.
     const ownTop = platform.os === "macos" && isStage() ? 44 : inset;
-    const barHeight = platform.os === "linux" ? TITLE_BAR_HEIGHT : titleBarArea().height;
+    const barHeight = platform.os === "macos" ? 0 : titleBarArea().height;
+    return platform.os === "macos" ? ownTop : titleBarTopPadding(barHeight, ownTop);
+  };
+  const frameStyle = (): ViewStyle => {
+    const inset = frameInset();
     return {
-      paddingTop: platform.os === "macos" ? ownTop : titleBarTopPadding(barHeight, ownTop),
+      paddingTop: framePaddingTop(),
       paddingRight: inset,
       paddingBottom: inset,
       paddingLeft: inset,
     };
   };
-  const actionsRightPadding = () => titleBarRightPadding(titleBarArea().right, 10, frameInset());
+  const actionsRightPadding = () => {
+    const barHeight = platform.os === "macos" ? 0 : titleBarArea().height;
+    return framePaddingTop() < barHeight ? titleBarRightPadding(titleBarArea().right, 10, frameInset()) : 10;
+  };
 
   if (!platform.desktop) {
     return (

@@ -2,7 +2,8 @@ import { Clipboard, cleanup, computed, createAnimatedValue, effect, keymap, List
 import type { ContextMenuEvent, JSX, MouseEvent, PressEvent, ScrollRef } from "nsh";
 import { AlertDialog, Button as BaseButton, Collapsible } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
-import { SHEET_INSET, TITLE_BAR_HEIGHT, titleBarArea } from "../lib/layout";
+import { SHEET_INSET, titleBarArea } from "../lib/layout";
+import { effectiveTitleBarBottom } from "../lib/platform-chrome";
 import { basename } from "../lib/format";
 import { isEphemeralWorkspacePath } from "../lib/workspace-path";
 import { tp, tr, tf } from "../lib/i18n";
@@ -320,13 +321,13 @@ const openTabDaemonIds = computed<ReadonlySet<string>>(
 
 /**
  * Whether a Super Agent's unlisted/ephemeral child earns a row in 最近 right
- * now. Live, waiting, unread, or open runs do; a settled scratch run recedes
- * back to its parent. A real folder's failure still surfaces until acknowledged.
+ * now. Live, waiting, unread, or open runs do. A settled child in a real folder
+ * — its owner's persona folder included — stays reachable there; only a settled
+ * scratch run recedes back to its parent.
  */
 function unlistedPersonaChildEarnsRecentRow(ds: DaemonSession, openIds: ReadonlySet<string>): boolean {
   if (daemonSessionNeedsAttention(ds, openIds)) return true;
-  if (!isEphemeralWorkspacePath(ds.cwd) && (ds.status === "failed" || ds.status === "interrupted")) return true;
-  return false;
+  return !isEphemeralWorkspacePath(ds.cwd) && personaOwnerOfSession(ds) !== undefined;
 }
 
 export const isDraftSession = computed(() => {
@@ -3129,7 +3130,7 @@ export function Sidebar(props?: { inDrawer?: boolean; folders?: boolean; bottomI
           desktop={{ windowDrag: true }}
           class="shrink-0 flex-row items-center justify-end pr-2.5"
           style={{
-            height: leftControls() ? TITLE_BAR_HEIGHT + SHEET_INSET : 12,
+            height: leftControls() ? effectiveTitleBarBottom() : 12,
             paddingLeft: (titleBarArea().left || 0) + 14,
             paddingTop: leftControls() ? SHEET_INSET : 0,
           }}

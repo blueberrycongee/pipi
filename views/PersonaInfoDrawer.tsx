@@ -4,7 +4,7 @@ import { Button as BaseButton } from "nsh/base";
 import { Menu } from "nsh/desktop";
 import { runsSummary, sourceIcon, standing, triggersForPersona } from "../lib/automation";
 import { tf, tr } from "../lib/i18n";
-import { topBarHeight } from "../lib/layout";
+import { effectiveTitleBarBottom } from "../lib/layout";
 import { glassDuringResize } from "../lib/resize";
 import type { Trigger } from "../pi/triggers";
 import {
@@ -68,6 +68,9 @@ const OVERLAY_DRAWER_GLASS = () =>
 /** The drawer is open over the chat (a split, or a narrow pane): Escape closes it first. */
 const overlaid = signal(false);
 export const isPersonaDrawerOverlaid = () => overlaid();
+
+/** Width of the docked drawer slot currently covering the window's right frame, for top-chrome caption insets. */
+export const personaDrawerDockedWidth = signal(0);
 
 /**
  * Whether the drawer shows now: open, and the conversation under the window is
@@ -425,6 +428,13 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
 
   const widthFor = (raw: number) => clampPersonaDrawerWidth(raw, props.primaryWidth());
   const drawerWidth = () => widthFor(liveWidth() ?? personaDrawerWidth());
+
+  effect(() => {
+    const width = docked() && slotOpen() ? drawerWidth() : 0;
+    untracked(() => personaDrawerDockedWidth.set(width));
+  });
+  cleanup(() => personaDrawerDockedWidth.set(0));
+
   const updateDrag = (deltaX: number) => {
     if (!untracked(dragging)) return;
     lastDeltaX = deltaX;
@@ -676,7 +686,7 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
           ref={(node: ViewRef | undefined) => surfaceRef.set(node)}
           style={{
             position: "absolute",
-            top: topBarHeight(),
+            top: effectiveTitleBarBottom(),
             bottom: 0,
             right: 0,
             zIndex: 30,
@@ -719,13 +729,13 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
             style={{
               ...(laid() ? {} : { display: "none" }),
               width: drawerWidth(),
-              paddingTop: topBarHeight(),
+              paddingTop: effectiveTitleBarBottom(),
               opacity,
               transform: [{ translateX: slide }],
             }}
           >
             <If when={platform.desktop}>
-              <View desktop={{ windowDrag: true }} class="absolute inset-x-0 top-0" style={{ height: topBarHeight() }} />
+              <View desktop={{ windowDrag: true }} class="absolute inset-x-0 top-0" style={{ height: effectiveTitleBarBottom() }} />
             </If>
             <If when={laid()}>{content()}</If>
           </View>

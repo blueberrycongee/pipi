@@ -47,7 +47,7 @@ import {
   transcriptRows,
   waitingCount,
 } from "../store/app";
-import { openPipMessageMenu, pipMessageMenu, pipReplyCoveredId } from "../store/pip-interactions";
+import { openPipMessageMenu, pipFocusCoveredId, pipMessageMenu } from "../store/pip-interactions";
 import { Icon } from "../ui/Icon";
 import {
   appForeground,
@@ -68,6 +68,7 @@ import { PersonaAvatar } from "./PersonaAvatar";
 import { PipMessageAdornments, PipMessageHoverActions, pipMessageNode, registerPipMessageNode, SurfaceActiveContext } from "./PipAdornments";
 import { PipBubbleBlocks, type PipBubbleRow } from "./Prose";
 import { closeEditHistory, editHistoryEscapeBlocked, editHistoryState, enterEditHistory, enterEditHistoryBridge, leaveEditHistory, toggleEditHistoryPin } from "./pip-edit-history";
+import { beginMeasuredPipLongPressFocus } from "./pip-focus-measure";
 
 const EDIT_HISTORY_SPRING_STIFFNESS = 170;
 const EDIT_HISTORY_SPRING_DAMPING = 26;
@@ -233,7 +234,7 @@ function PipEditHistoryVersion(props: { row: PipBubbleRow; version: MessageVersi
     edited: false,
     mediaOnly: false,
   }));
-  const pad = () => (doc().blocks.length > 1 || props.row.wide ? "px-4 py-3" : "px-3.5 py-2");
+  const pad = () => (doc().blocks.length > 1 || props.row.wide ? "px-3.5 py-2.5" : "px-3.5 py-[7px]");
   const caps = () => pipBubbleCaps(props.row.wide);
   return (
     <View class={`self-start ${caps()[0]}`}>
@@ -1118,9 +1119,9 @@ export function PipBubbleView(props: {
       openPersonaMenu(x, y, { x: m.pagePosition.x, y: m.pagePosition.y, width: m.bounds.size.width, height: m.bounds.size.height }, tapbackOnly);
     }).catch(() => openPersonaMenu(x, y, undefined, tapbackOnly));
   };
-  const tapbackPress = createPipLongPress((at) => {
+  const tapbackPress = createPipLongPress(() => {
     if (!personaInteractive()) return;
-    openPersonaMenuAtNode(at.x, at.y, pipMessageNode(props.row.id) ?? bubbleNode(), true);
+    void beginMeasuredPipLongPressFocus(messageSnapshot());
   });
   cleanup(() => tapbackPress.dispose());
   const onBubblePress = () => {
@@ -1157,7 +1158,7 @@ export function PipBubbleView(props: {
     if (items.length > 0) Menu.popup(items, e.pagePosition);
   };
 
-  const bubblePad = () => (props.row.blocks.length > 1 || props.row.wide ? "px-4 py-3" : "px-3.5 py-2");
+  const bubblePad = () => (props.row.blocks.length > 1 || props.row.wide ? "px-3.5 py-2.5" : "px-3.5 py-[7px]");
   /** Text to 62.5%/720pt; code, tables and media to 80%/960pt on desktop — a wider share on touch. */
   const caps = () => {
     const wide = props.row.wide || Boolean(props.row.mediaOnly);
@@ -1475,7 +1476,7 @@ export function PipBubbleView(props: {
                 onPressUp={tapbackPress.up}
                 onPress={onBubblePress}
                 onLayout={(e) => measureEditBubble(e.bounds.size.width)}
-                style={{ ...entrance, visibility: pipReplyCoveredId() === props.row.id ? "hidden" : "visible" }}
+                style={{ ...entrance, visibility: pipFocusCoveredId() === props.row.id ? "hidden" : "visible" }}
                 class={`relative ${caps()[1]} ${bubbleRadius()} corner-squircle bg-sms-incoming ${bubblePad()} ${tapbackHighlighted() ? "shadow-sm" : ""}`}
               >
                 {personaInteractive() ? <PipMessageAdornments scope={personaScope()} target={messageTarget()} side="left" /> : null}
@@ -1489,7 +1490,7 @@ export function PipBubbleView(props: {
               </View>
             }
           >
-            <View testID={surfaceActive() ? "pip-sms-bubble" : undefined} ref={(node: ViewRef | undefined) => bubbleNode.set(node)} onLayout={(e) => measureEditBubble(e.bounds.size.width)} style={{ ...entrance, visibility: pipReplyCoveredId() === props.row.id ? "hidden" : "visible" }} class={`relative ${caps()[1]} ${tapbackHighlighted() ? "shadow-sm" : ""}`} onMouseEnter={() => { if (editVersions().length > 1) enterEditHistoryBridge(historyKey()); }} onMouseLeave={leaveBubble} onContextMenu={contextMenu} onPressDown={tapbackPress.down} onMouseMove={tapbackPress.move} onPressUp={tapbackPress.up} onPress={onBubblePress}>
+            <View testID={surfaceActive() ? "pip-sms-bubble" : undefined} ref={(node: ViewRef | undefined) => bubbleNode.set(node)} onLayout={(e) => measureEditBubble(e.bounds.size.width)} style={{ ...entrance, visibility: pipFocusCoveredId() === props.row.id ? "hidden" : "visible" }} class={`relative ${caps()[1]} ${tapbackHighlighted() ? "shadow-sm" : ""}`} onMouseEnter={() => { if (editVersions().length > 1) enterEditHistoryBridge(historyKey()); }} onMouseLeave={leaveBubble} onContextMenu={contextMenu} onPressDown={tapbackPress.down} onMouseMove={tapbackPress.move} onPressUp={tapbackPress.up} onPress={onBubblePress}>
               {personaInteractive() ? <PipMessageAdornments scope={personaScope()} target={messageTarget()} side="left" /> : null}
               {personaInteractive() ? <PipMessageHoverActions side="left" onPress={openPersonaActions} /> : null}
               {copyReplyAction()}

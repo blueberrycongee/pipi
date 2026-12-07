@@ -1,8 +1,10 @@
-import { batch, cleanup, computed, context, createAnimatedValue, effect, Overlay, reduceMotion, signal, untracked, View } from "nsh";
+import { batch, cleanup, computed, context, createAnimatedValue, effect, Overlay, platform, reduceMotion, signal, untracked, View } from "nsh";
 import type { AnimatedValue, JSX, ViewStyle } from "nsh";
 import { Button as BaseButton, Collapsible } from "nsh/base";
+import { nonMacTitleBarTopPadding } from "../lib/platform-chrome";
+import { glassDuringResize } from "../lib/resize";
 import { DURATION, EASING } from "./motion";
-import { GLASS_REGULAR, POPUP, SCRIM } from "./styles";
+import { PLATFORM_GLASS_REGULAR, POPUP, SCRIM } from "./styles";
 
 /**
  * Standard vertical flow presence:
@@ -482,12 +484,26 @@ export function FloatingLayer(props: {
     void panelY.stop();
   });
 
+  const resolvedFrameStyle = (): ViewStyle | undefined => {
+    const safeTop =
+      !props.frameClass && platform.desktop && platform.os !== "macos"
+        ? nonMacTitleBarTopPadding(24)
+        : undefined;
+    if (safeTop === undefined) return props.frameStyle;
+    if (!props.frameStyle) return { paddingTop: safeTop };
+    const existingTop = typeof props.frameStyle.paddingTop === "number" ? props.frameStyle.paddingTop : 0;
+    return {
+      ...props.frameStyle,
+      paddingTop: Math.max(safeTop, existingTop),
+    };
+  };
+
   return (
     <If when={mounted()}>
       <View
         testID={props.testID}
         class={`absolute inset-0 z-40 ${props.frameClass ?? "items-center justify-center p-6"}${props.open ? "" : " pointer-events-none"}`}
-        style={props.frameStyle}
+        style={resolvedFrameStyle()}
       >
         <View class={`pointer-events-none absolute inset-0 ${SCRIM}`} style={{ opacity: scrimOpacity }} />
         <If when={props.open}>
@@ -502,7 +518,7 @@ export function FloatingLayer(props: {
         <View
           testID={props.testID ? `${props.testID}-panel` : undefined}
           class={`overflow-hidden ${POPUP} ${props.panelClass ?? ""}${props.open ? "" : " pointer-events-none"}`}
-          style={{ ...GLASS_REGULAR, opacity: panelOpacity, transform: [{ translateY: panelY }, { scale: panelScale }] }}
+          style={{ ...glassDuringResize(PLATFORM_GLASS_REGULAR), opacity: panelOpacity, transform: [{ translateY: panelY }, { scale: panelScale }] }}
         >
           <LayerActive.Provider value={layerActive}>{props.children}</LayerActive.Provider>
         </View>

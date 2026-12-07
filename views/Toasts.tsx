@@ -1,5 +1,6 @@
 import { cleanup, createAnimatedValue, createMotion, effect, PanResponder, platform, reduceMotion, signal, Text, untracked, View } from "nsh";
 import { compactLayout, hapticLight, topBarHeight } from "../lib/layout";
+import { effectiveTitleBarBottom } from "../lib/platform-chrome";
 import { Button as BaseButton } from "nsh/base";
 import { tr } from "../lib/i18n";
 import { activeToasts, dismissToast, pauseToast, resumeToast, type Toast } from "../store/app";
@@ -154,8 +155,9 @@ export function Toasts() {
 
   return (
     <View
-      class={`pointer-events-none absolute z-40 ${compactLayout() ? "inset-x-3 items-stretch" : "right-8 top-14 items-end"}`}
-      style={compactLayout() ? { top: topBarHeight() + 8 } : undefined}
+      testID="toasts-container"
+      class={`pointer-events-none absolute z-40 ${compactLayout() ? "inset-x-3 items-stretch" : "right-8 items-end"}`}
+      style={{ top: (compactLayout() ? topBarHeight() : effectiveTitleBarBottom()) + 8 }}
     >
       <Each of={shown()} key={(entry) => entry.toast.id}>
         {(entry) => <ToastCard toast={entry().toast} leaving={entry().leaving} />}

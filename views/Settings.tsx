@@ -7,7 +7,8 @@ import manifest from "../nsh.json";
 import { editorPreferenceChoices, openLabel, type EditorChoice } from "../lib/editors";
 import { basename, compactPath, money, relativeTime, tildePath } from "../lib/format";
 import { activeLanguage, formatAgentMeta, getLangMeta, queueModeLabel, runtimeModeText, SUPPORTED_LANGUAGES, tr, tf, tp } from "../lib/i18n";
-import { compactLayout, TITLE_BAR_HEIGHT } from "../lib/layout";
+import { compactLayout } from "../lib/layout";
+import { nonMacTitleBarHeight } from "../lib/platform-chrome";
 import {
   AVAILABLE_WALLPAPER_EFFECTS,
   DYNAMIC_WALLPAPER_ENABLED,
@@ -114,7 +115,7 @@ import { backend } from "../store/backend";
 import { mobileBetaEnabled, mobileBetaSource, reloadMobileBeta, setMobileBetaEnabled, unlockMobileBeta } from "../store/mobile-beta";
 import { chooseDocsFolder, notesDir, resetDocsFolder, revealDocsFolder } from "../store/docs";
 import { installedEditors, refreshEditors } from "../store/editors";
-import { appUpdate, checkForAppUpdate } from "../store/update";
+import { appUpdate, checkForAppUpdate, installAppUpdate } from "../store/update";
 import { DevicesSettings } from "./Devices";
 import {
   agentSendScope,
@@ -2617,12 +2618,17 @@ function updateStatus() {
       return tr("Checking…", "检查中…");
     case "available":
       return tf("Version {version} is available", "发现新版本 {version}", {"version": s.update.version});
-    case "downloading":
-      return tr("Downloading…", "下载中…");
+    case "downloading": {
+      if (s.total && s.total > 0) {
+        const percent = Math.min(100, Math.round((s.received / s.total) * 100));
+        return tf("Downloading {version}… {percent}%", "正在下载 {version}… {percent}%", {"version": s.update.version, "percent": percent});
+      }
+      return tf("Downloading {version}…", "正在下载 {version}…", {"version": s.update.version});
+    }
     case "ready":
       return tf("Version {version} is ready to install", "版本 {version} 已就绪", {"version": s.update.version});
     case "installing":
-      return tr("Installing…", "安装中…");
+      return tf("Restarting pipi {v}", "正在重启 pipi {v}", {"v": s.update.version});
     default:
       return tr("Checked automatically while pipi runs", "pipi 运行时会自动检查");
   }
@@ -2711,6 +2717,8 @@ function About() {
     if (name === "starting") return tr("Starting", "启动中");
     return tr("Stopped", "已停止");
   };
+  const updatePhase = () => appUpdate().phase;
+  const updateInFlight = () => updatePhase() === "downloading" || updatePhase() === "ready" || updatePhase() === "installing";
   return (
     <Page title={tr("About", "关于")}>
       <View class="items-center rounded-xl corner-squircle bg-muted/50 px-8 pb-8 pt-9">
@@ -2727,12 +2735,23 @@ function About() {
       </View>
       <SettingGroup>
         <SettingRow title={tr("Updates", "更新")} description={updateStatus()}>
-          <Button
-            label={tr("Check", "检查")}
-            size="sm"
-            disabled={appUpdate().phase === "checking"}
-            onPress={() => void checkForAppUpdate(true)}
-          />
+          <View class="shrink-0 flex-row items-center gap-2">
+            <If when={updateInFlight()}>
+              <Button testID="about-update-view" label={tr("View", "查看")} size="sm" variant="ghost" onPress={() => void checkForAppUpdate(true)} />
+            </If>
+            <If when={updatePhase() === "ready"}>
+              <Button testID="about-update-restart" label={tr("Restart", "重启")} size="sm" variant="primary" icon="refresh" onPress={() => void installAppUpdate()} />
+            </If>
+            <If when={!updateInFlight()}>
+              <Button
+                testID="about-update-check"
+                label={tr("Check", "检查")}
+                size="sm"
+                disabled={updatePhase() === "checking"}
+                onPress={() => void checkForAppUpdate(true)}
+              />
+            </If>
+          </View>
         </SettingRow>
         <Rule />
         <SettingRow title={tr("Active engine", "当前引擎")}>
@@ -2825,12 +2844,15 @@ type SettingsPaneId = SettingsSection | "providers";
 
 function linuxSettingsFrameStyle(): ViewStyle {
   const { width, height } = windowSize();
-  const top = TITLE_BAR_HEIGHT + 4;
+  const top = Math.max(24, nonMacTitleBarHeight() + 4);
   const bottom = 28;
   const availableHeight = Math.max(0, height - top - bottom);
-  const proportionalWidth = Math.max(740, Math.round(width * 0.74));
-  const proportionalHeight = Math.max(500, Math.round(availableHeight * 0.86));
-  const horizontalInset = Math.max(32, (width - proportionalWidth) / 2);
+  const compact = compactLayout();
+  const sideMargin = compact ? 24 : 32;
+  const maxWidth = Math.max(0, width - sideMargin * 2);
+  const proportionalWidth = compact ? maxWidth : Math.min(maxWidth, Math.max(740, Math.round(width * 0.74)));
+  const proportionalHeight = compact ? availableHeight : Math.min(availableHeight, Math.max(500, Math.round(availableHeight * 0.86)));
+  const horizontalInset = Math.max(sideMargin, (width - proportionalWidth) / 2);
   const verticalInset = Math.max(0, (availableHeight - proportionalHeight) / 2);
   return {
     paddingTop: top + verticalInset,

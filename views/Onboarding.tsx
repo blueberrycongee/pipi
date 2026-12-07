@@ -3,7 +3,7 @@ import { cleanup, Clipboard, colorScheme, createAnimatedValue, createMotion, eff
 import { Button as BaseButton } from "nsh/base";
 import type { AgentHarnessStatus, RuntimeMode } from "../agents/types";
 import { formatAgentMeta, runtimeModeIcon, runtimeModeText, tr, tf } from "../lib/i18n";
-import { SHEET_INSET, TITLE_BAR_HEIGHT, titleBarArea } from "../lib/layout";
+import { effectiveTitleBarBottom, SHEET_INSET, TITLE_BAR_HEIGHT, titleBarArea } from "../lib/layout";
 import { userDisplayName } from "../lib/user-name";
 import {
   DYNAMIC_WALLPAPER_ENABLED,
@@ -403,7 +403,7 @@ export function Onboarding() {
         desktop={{ windowDrag: true }}
         class="relative shrink-0"
         style={{
-          height: TITLE_BAR_HEIGHT + sheetInset,
+          height: effectiveTitleBarBottom(),
           paddingTop: sheetInset,
           paddingLeft: Math.max(16, area.left + 12),
           paddingRight: Math.max(16, area.right + 12),
@@ -416,20 +416,22 @@ export function Onboarding() {
               <Text testID="onboarding-welcome" class={`shrink truncate ${uiType("sm")} text-muted-foreground`}>{welcomeText()}</Text>
             </If>
           </View>
-          <BaseButton
-            testID="onboarding-skip"
-            disabled={finishing()}
-            onPress={skipOnboarding}
-            class={`${uiHeight(28)} items-center justify-center rounded-full px-3 ${PRESS} ${FOCUS_RING} hover:bg-accent active:bg-accent`}
-          >
-            <Text class={`${uiType("sm")} text-muted-foreground`}>{tr("Skip", "跳过")}</Text>
-          </BaseButton>
+          <View desktop={{ windowDrag: false }} class="shrink-0">
+            <BaseButton
+              testID="onboarding-skip"
+              disabled={finishing()}
+              onPress={skipOnboarding}
+              class={`${uiHeight(28)} items-center justify-center rounded-full px-3 ${PRESS} ${FOCUS_RING} hover:bg-accent active:bg-accent`}
+            >
+              <Text class={`${uiType("sm")} text-muted-foreground`}>{tr("Skip", "跳过")}</Text>
+            </BaseButton>
+          </View>
         </View>
         <View
           testID="onboarding-steps"
           accessibilityLabel={tf("Step {step} of {total}: {name}", "第 {step} 步，共 {total} 步：{name}", { step: step() + 1, total: stepCount(), name: stepName() })}
-          class="pointer-events-none absolute inset-x-0 bottom-0 items-center justify-center"
-          style={{ height: TITLE_BAR_HEIGHT }}
+          class="pointer-events-none absolute inset-x-0 items-center justify-center"
+          style={{ top: sheetInset, height: TITLE_BAR_HEIGHT }}
         >
           <View class="flex-row items-center gap-1.5">
             {Array.from({ length: stepCount() }, (_, index) => (

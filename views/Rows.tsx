@@ -66,7 +66,7 @@ import {
 import { backend } from "../store/backend";
 import { docTabTitle, titleLine } from "../store/docs";
 import { openDocIfThere } from "../store/tabs";
-import { openPipMessageMenu, pipMessageMenu, pipReplyCoveredId } from "../store/pip-interactions";
+import { openPipMessageMenu, pipFocusCoveredId, pipMessageMenu } from "../store/pip-interactions";
 import { IconButton } from "../ui/Button";
 import { Icon, type IconName } from "../ui/Icon";
 import { popupMenu } from "../ui/menu";
@@ -77,12 +77,13 @@ import { currentSmsBubbleInnerWidth, invalidateSmsThrowTarget, isSmsBubbleFlying
 import { RollingText } from "../ui/RollingText";
 import { FOCUS_RING, HOVER_REVEAL, PRESS, PRESS_SCALE } from "../ui/styles";
 import { tip } from "../ui/Tip";
-import { readingType, codeType, uiHeight, uiType } from "../ui/typography";
+import { bubbleLeading, bubbleType, readingType, codeType, uiHeight, uiType } from "../ui/typography";
 import { readingSize, FONT_SIZES } from "../store/prefs";
 import { MediaGallery, MediaStreamContext, mediaZoomOptions, openMediaZoom } from "./Media";
 import { PersonaCreatedCard } from "./PersonaCreatedCard";
 import { PipMessageAdornments, PipMessageHoverActions, PipQuotePreview, pipMenuNode, pipMessageNode, registerPipMenuNode, registerPipMessageNode, SurfaceActiveContext } from "./PipAdornments";
 import { BubbleTail, PipAvatarBadge, PipBubbleView, type PipPresenceScope } from "./PipPresence";
+import { beginMeasuredPipLongPressFocus } from "./pip-focus-measure";
 import { evictProseConversation, proseClasses, ProseBlock, proseVeilUntil, switchProseConversation, type PipBubbleRow, type ProseRow } from "./Prose";
 
 /**
@@ -942,9 +943,9 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
     }).catch(() => openPersonaMenu(x, y, undefined, tapbackOnly));
   };
   const tapbackHighlighted = () => pipMessageMenu()?.tapbackOnly === true && pipMessageMenu()?.displayId === props.row.id;
-  const tapbackPress = createPipLongPress((at) => {
+  const tapbackPress = createPipLongPress(() => {
     if (!isPersonaSession() || !isSms()) return;
-    openPersonaMenuAtNode(at.x, at.y, pipMenuNode(props.row.id) ?? pipMessageNode(props.row.id) ?? bubbleNode() ?? mediaNode() ?? clusterNode() ?? hostNode(), true);
+    void beginMeasuredPipLongPressFocus(messageSnapshot());
   });
   cleanup(() => tapbackPress.dispose());
   const onBubblePress = () => {
@@ -982,6 +983,7 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
   };
 
   const caps = () => (isSms() ? SMS_USER_BUBBLE_CAPS : CODING_USER_BUBBLE_CAPS);
+  const textType = () => (isSms() ? bubbleType() : `${readingType()} ${bubbleLeading()}`);
 
   return (
     <View ref={(node: ViewRef) => hostNode.set(node)} class="group items-end">
@@ -994,7 +996,7 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
           <View
             ref={(node: ViewRef | undefined) => clusterNode.set(node)}
             class="max-w-full items-end gap-1.5"
-            style={{ visibility: pipReplyCoveredId() === props.row.id ? "hidden" : "visible" }}
+            style={{ visibility: pipFocusCoveredId() === props.row.id ? "hidden" : "visible" }}
           >
             <If when={!hasBubble() && (hasImages() || fileMedia().length > 0)}>
               <View ref={(node: ViewRef | undefined) => mediaNode.set(node)} class={`relative max-w-full ${tapbackHighlighted() ? "shadow-sm" : ""}`} onContextMenu={contextMenu} onPressDown={tapbackPress.down} onMouseMove={tapbackPress.move} onMouseLeave={tapbackPress.cancel} onPressUp={tapbackPress.up} onPress={onBubblePress}>
@@ -1021,7 +1023,7 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
                 testID={surfaceActive() ? "message-bubble" : undefined}
                 ref={(node: ViewRef | undefined) => bubbleNode.set(node)}
                 class={`${isSms()
-                  ? `relative max-w-full gap-1.5 ${smsBubbleRadius()} corner-squircle bg-brand px-3.5 py-2`
+                  ? `relative max-w-full gap-1.5 ${smsBubbleRadius()} corner-squircle bg-brand px-3.5 py-[7px]`
                   : "max-w-full gap-1.5 rounded-2xl rounded-br-md corner-squircle border-[0.5px] border-hairline bg-secondary px-4 py-2.5"} ${tapbackHighlighted() ? "shadow-sm" : ""}`}
                 style={isSms() ? { opacity: flying() ? 0 : 1 } : undefined}
                 selectable
@@ -1046,7 +1048,7 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
                     accessibilityState={folded() ? { expanded: false } : undefined}
                   >
                     <Text
-                      class={`${readingType()} ${isSms() ? "text-brand-foreground" : "text-secondary-foreground"} ${folded() ? "line-clamp-6" : ""}`}
+                      class={`${textType()} ${isSms() ? "text-brand-foreground" : "text-secondary-foreground"} ${folded() ? "line-clamp-6" : ""}`}
                       style={folded() ? { maskImage: "linear-gradient(to bottom, black 64%, transparent 94%)" } : undefined}
                       onTextLayout={(e) => {
                         const n = e.lines.length;

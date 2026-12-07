@@ -1,7 +1,7 @@
-import { cleanup, computed, effect, keymap, platform, Scroll, untracked, View } from "nsh";
+import { cleanup, computed, effect, keymap, Scroll, untracked, View } from "nsh";
 import type { KeyEvent, ScrollRef, ViewRef } from "nsh";
 import { tr } from "../lib/i18n";
-import { SHEET_INSET, TITLE_BAR_HEIGHT, titleBarArea } from "../lib/layout";
+import { effectiveTitleBarBottom } from "../lib/platform-chrome";
 import {
   currentView,
   ensurePersonalAgent,
@@ -24,8 +24,6 @@ import {
   setRailWidth,
 } from "./rail-drag";
 import { cancelSidebarDrag, endMouseDrag, finishDrag, pointerResting, rowDrag, sidebarDragMove } from "./sidebar-drag";
-
-const leftControls = () => platform.os === "macos" || titleBarArea().left > 0;
 
 /**
  * 92pt iMessage-style vertical Super Agent rail:
@@ -122,18 +120,19 @@ export function SidebarRail() {
       }}
       onMouseUp={endMouseDrag}
     >
-      {/* Top 51pt (macOS): pure window-drag strip holding ONLY the centered traffic lights. */}
+      {/* Top 51pt (58pt on Linux CSD): pure window-drag strip aligned with TopChrome. */}
       <View
         testID="sidebar-rail-titlebar"
         desktop={{ windowDrag: true }}
         class="shrink-0"
-        style={{ height: leftControls() ? TITLE_BAR_HEIGHT + SHEET_INSET : 12 }}
+        style={{ height: effectiveTitleBarBottom() }}
       />
 
       {/* Scrollable middle rail: Super Agents only */}
       <Scroll
         ref={(node: ScrollRef | undefined) => registerRailScroll(node ?? null)}
         testID="sidebar-rail-scroll"
+        scrollbar={false}
         class="min-h-0 flex-1"
         contentClass="items-center gap-1.5 px-2 pb-2 pt-1"
         accessibilityLabel={tr("Super Agents", "Super Agent")}
@@ -160,7 +159,7 @@ export function SidebarRail() {
           testID="sidebar-rail-add"
           icon="plus"
           label={tr("New Super Agent", "新建 Super Agent")}
-          tipPlacement="right"
+          tipPlacement="top"
           onPress={() => openPersonaCreate()}
           class="hover:bg-sidebar-accent active:bg-sidebar-accent"
         />
@@ -172,7 +171,7 @@ export function SidebarRail() {
           label={tr("Settings", "设置")}
           shortcut="mod+,"
           tone={settingsOpen() ? "foreground" : "muted-foreground"}
-          tipPlacement="right"
+          tipPlacement="top"
           class="hover:bg-sidebar-accent active:bg-sidebar-accent selected:bg-sidebar-accent"
         />
       </View>

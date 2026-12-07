@@ -146,10 +146,11 @@ test("a 3pt off-bottom scroll retargets the landing instead of becoming a final 
   expectHealthyHandoff(tele);
   expect(tele.measures).toBeGreaterThanOrEqual(2);
   expect(tele.retargets).toBeGreaterThanOrEqual(1);
-  // In this fixed 960×680 history the bottom-pinned landing is y=620; the
+  // In this fixed 960×680 history the bottom-pinned landing is y=659 on the
+  // compact 20/34pt bubble grid and true 57pt message-bar figure; the
   // deliberately small scroll must move the seat by the scroll amount, not be
   // swallowed by the retired 4pt deadband.
-  expect(tele.targetY).toBeGreaterThan(620.5);
-  expect(tele.targetY).toBeLessThan(625);
+  expect(tele.targetY).toBeGreaterThan(659.5);
+  expect(tele.targetY).toBeLessThan(664);
   expect(tele.durationMs).toBeLessThan(1600);
 }, 120000);

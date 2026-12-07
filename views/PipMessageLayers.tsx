@@ -1,7 +1,9 @@
-import { cleanup, colorScheme, createAnimatedValue, effect, Image, keymap, Overlay, reduceMotion, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
-import type { ViewRef } from "nsh";
+import { cleanup, colorScheme, createAnimatedValue, effect, Image, keymap, Overlay, platform, reduceMotion, safeArea, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
+import type { JSX, ScrollEvent, ScrollRef, ViewRef } from "nsh";
 import { tr, tf } from "../lib/i18n";
 import { chatStage, chatStagePadding, pipBubbleCaps, SMS_USER_BUBBLE_CAPS, topBarHeight } from "../lib/layout";
+import { computePipFocusCorridor, PIP_FOCUS_TAPBACK_WIDTH, type PipFocusCorridorGeometry } from "../lib/pip-focus-corridor";
+import { edgeFadeMask } from "../lib/scroll-mask";
 import { choosePipMenuPlacement, PIP_MENU_GAP, PIP_MENU_MARGIN } from "../lib/pip-menu-position";
 import { Pip } from "../mascot/Pip";
 import type { Mood } from "../mascot/geometry";
@@ -10,17 +12,20 @@ import {
   addCustomStickerImage,
   addSticker,
   beginPipReply,
+  clearPipLongPressFocus,
   clearPipReply,
   closePipMessageMenu,
   coverPipReplyOriginal,
   customStickers,
   messageInteraction,
   pipMessageMenu,
+  pipLongPressTarget,
   pipReplyTarget,
   TAPBACKS,
   uncoverPipReplyOriginal,
   toggleTapback,
   type PipMessageMenuState,
+  type PipLongPressTarget,
   type PipReplyTarget,
   type MessageStickerDraft,
 } from "../store/pip-interactions";
@@ -29,11 +34,13 @@ import { EASING } from "../ui/motion";
 import { FOCUS_RING, GLASS_REGULAR, POPUP, PRESS, PRESS_SCALE, ROW } from "../ui/styles";
 
 const TAPBACK_POPUP = POPUP.replace("rounded-xl", "rounded-full");
-import { readingType, uiType } from "../ui/typography";
+import { bubbleType, uiType } from "../ui/typography";
 import { PipMessageAdornments, pipMenuNode, pipMessageNode } from "./PipAdornments";
 import { personaHeaderClearance } from "./PersonaHeader";
 import { BubbleTail } from "./PipPresence";
 import { PipBubbleBlocks, type PipBubbleRow } from "./Prose";
+import { beginMeasuredPipReply, faithfulFocusReplica, measurePipFocusFrame, primePipFocusMeasurement, registerPipFocusRoot } from "./pip-focus-measure";
+export { beginMeasuredPipLongPressFocus, beginMeasuredPipReply } from "./pip-focus-measure";
 
 function MenuItem(props: { icon?: "quote" | "image" | "copy"; label: string; testID: string; onPress: () => void; chevron?: boolean }) {
   return (
@@ -196,7 +203,7 @@ export function PipMessageMenuLayer() {
         panel.set("menu");
         overlayRoom.set(undefined);
         void measure();
-        void primeReplyMeasurement(open);
+        void primePipFocusMeasurement(open, "reply");
         void opacity.stop();
         void scale.stop();
         if (reduceMotion()) {
@@ -325,7 +332,7 @@ export function PipMessageMenuLayer() {
   );
 }
 
-function FocusUserImages(props: { target: PipReplyTarget }) {
+function FocusUserImages(props: { target: PipFocusTarget }) {
   const images = props.target.imageBlocks ?? [];
   const missing = Math.max(0, props.target.images - images.length);
   if (!images.length && !missing) return null;
@@ -347,7 +354,25 @@ function FocusUserImages(props: { target: PipReplyTarget }) {
   );
 }
 
-function focusPipRow(target: PipReplyTarget): PipBubbleRow {
+type PipFocusTarget = PipReplyTarget | PipLongPressTarget;
+
+interface FocusScrollProps {
+  active: () => boolean;
+  height: () => number;
+  maskImage: () => string | undefined;
+  initialScrollY: () => number;
+  scrollTestID: string;
+  registerScroll: (ref: ScrollRef | undefined) => void;
+  onScroll: (e: ScrollEvent) => void;
+  onContentLayout: (part: string, height: number) => void;
+}
+
+interface FocusIds {
+  bubble: string;
+  textBubble: string;
+}
+
+function focusPipRow(target: PipFocusTarget): PipBubbleRow {
   return {
     kind: "pip-bubble",
     id: `focus:${target.displayId}`,
@@ -365,7 +390,7 @@ function focusPipRow(target: PipReplyTarget): PipBubbleRow {
   };
 }
 
-function pipRadius(target: PipReplyTarget) {
+function pipRadius(target: PipFocusTarget) {
   const first = target.first ?? true;
   const last = target.last ?? true;
   if (first && last) return "rounded-[18px] rounded-bl-[5px]";
@@ -374,7 +399,7 @@ function pipRadius(target: PipReplyTarget) {
   return "rounded-[18px] rounded-l-[6px]";
 }
 
-function userRadius(target: PipReplyTarget) {
+function userRadius(target: PipFocusTarget) {
   const first = target.first ?? true;
   const last = target.last ?? true;
   if (first && last) return "rounded-[18px] rounded-br-[5px]";
@@ -398,54 +423,105 @@ function FocusLiftShadow(props: { radius: string; tone: "brand" | "sms-incoming"
   );
 }
 
-function FocusPipBubble(props: { target: PipReplyTarget; lift: ReturnType<typeof createAnimatedValue> }) {
+function FocusScrolledContent(props: {
+  clipClass: string;
+  contentClass: string;
+  part: string;
+  scroll: FocusScrollProps;
+  children: JSX.Element;
+}) {
+  const layout = (e: { bounds: { size: { height: number } } }) => props.scroll.onContentLayout(props.part, e.bounds.size.height);
+  const direct = (
+    <View class={props.contentClass} onLayout={layout}>
+      {props.children}
+    </View>
+  );
+  return (
+    <If when={props.scroll.active()} else={direct}>
+      <View
+        testID={`${props.scroll.scrollTestID}-clip`}
+        class={`overflow-hidden ${props.clipClass}`}
+        style={{ height: props.scroll.height(), maskImage: props.scroll.maskImage() }}
+      >
+        <Scroll
+          ref={(ref: ScrollRef | undefined) => props.scroll.registerScroll(ref)}
+          testID={props.scroll.scrollTestID}
+          class="w-full"
+          style={{ height: props.scroll.height() }}
+          scrollEventThrottle={16}
+          smoothWheel
+          bounces
+          contentOffset={{ y: props.scroll.initialScrollY() }}
+          onScroll={props.scroll.onScroll}
+        >
+          <View class={props.contentClass} onLayout={layout}>
+            {props.children}
+          </View>
+        </Scroll>
+      </View>
+    </If>
+  );
+}
+
+function FocusPipBubble(props: { target: PipFocusTarget; lift: ReturnType<typeof createAnimatedValue>; scroll: FocusScrollProps; ids: FocusIds }) {
   const row = focusPipRow(props.target);
   // The live bubble's two caps (`PipBubbleView`), so the replica stands exactly over it.
   const caps = pipBubbleCaps(Boolean(props.target.wide || props.target.mediaOnly));
   if (props.target.mediaOnly) {
     return (
       <View class={caps[0]}>
-        <View testID="pip-reply-focus-bubble" class={`relative ${caps[1]}`}>
+        <View testID={props.ids.bubble} class={`relative ${caps[1]}`}>
           <PipMessageAdornments scope={props.target.scope} target={props.target.target} side="left" />
-          <PipBubbleBlocks row={row} />
+          <FocusScrolledContent clipClass="" contentClass="" part="body" scroll={props.scroll}>
+            <PipBubbleBlocks row={row} />
+          </FocusScrolledContent>
         </View>
       </View>
     );
   }
   const radius = pipRadius(props.target);
-  const pad = (props.target.blocks?.length ?? 0) > 1 || props.target.wide ? "px-4 py-3" : "px-3.5 py-2";
+  const pad = (props.target.blocks?.length ?? 0) > 1 || props.target.wide ? "px-3.5 py-2.5" : "px-3.5 py-[7px]";
   return (
     <View class={caps[0]}>
-      <View testID="pip-reply-focus-bubble" class={`relative ${caps[1]} ${radius} corner-squircle bg-sms-incoming ${pad}`}>
-        <FocusLiftShadow testID="pip-reply-focus-text-bubble" radius={radius} tone="sms-incoming" lift={props.lift} />
+      <View testID={props.ids.bubble} class={`relative ${caps[1]} ${radius} corner-squircle bg-sms-incoming`} selectable>
+        <FocusLiftShadow testID={props.ids.textBubble} radius={radius} tone="sms-incoming" lift={props.lift} />
         <PipMessageAdornments scope={props.target.scope} target={props.target.target} side="left" />
         {(props.target.tail ?? props.target.last ?? true) ? <BubbleTail side="left" tone="sms-incoming" /> : null}
-        <PipBubbleBlocks row={row} />
+        <FocusScrolledContent clipClass={`${radius} corner-squircle`} contentClass={pad} part="body" scroll={props.scroll}>
+          <PipBubbleBlocks row={row} />
+        </FocusScrolledContent>
       </View>
     </View>
   );
 }
 
-function FocusUserBubble(props: { target: PipReplyTarget; lift: ReturnType<typeof createAnimatedValue> }) {
+function FocusUserBubble(props: { target: PipFocusTarget; lift: ReturnType<typeof createAnimatedValue>; scroll: FocusScrollProps; ids: FocusIds }) {
   const radius = userRadius(props.target);
+  const images = () => (props.target.imageBlocks?.length ?? 0) > 0 || props.target.images > 0;
   return (
-    <View testID="pip-reply-focus-bubble" class="max-w-full items-end gap-1.5">
-      <FocusUserImages target={props.target} />
+    <View testID={props.ids.bubble} class="max-w-full items-end gap-1.5">
+      <If when={images()}>
+        <View onLayout={(e) => props.scroll.onContentLayout("images", e.bounds.size.height)}>
+          <FocusUserImages target={props.target} />
+        </View>
+      </If>
       {props.target.text ? (
-        <View testID="pip-reply-focus-text-bubble" class={`relative max-w-full gap-1.5 ${radius} corner-squircle bg-brand px-3.5 py-2`}>
+        <View testID={props.ids.textBubble} class={`relative max-w-full ${radius} corner-squircle bg-brand`} selectable>
           <FocusLiftShadow radius={radius} tone="brand" lift={props.lift} />
           <PipMessageAdornments scope={props.target.scope} target={props.target.target} side="right" />
           {(props.target.tail ?? props.target.last ?? true) ? <BubbleTail side="right" tone="brand" /> : null}
-          <View>
-            <Text class={`${readingType()} text-brand-foreground`}>{props.target.text}</Text>
-          </View>
+          <FocusScrolledContent clipClass={`${radius} corner-squircle`} contentClass="gap-1.5 px-3.5 py-[7px]" part="text" scroll={props.scroll}>
+            <View>
+              <Text class={`${bubbleType()} text-brand-foreground`}>{props.target.text}</Text>
+            </View>
+          </FocusScrolledContent>
         </View>
       ) : null}
     </View>
   );
 }
 
-function FocusReplyLayout(props: { target: PipReplyTarget; lift: ReturnType<typeof createAnimatedValue>; frame?: ReplyFrame }) {
+function FocusReplyLayout(props: { target: PipFocusTarget; lift: ReturnType<typeof createAnimatedValue>; frame?: ReplyFrame; scroll: FocusScrollProps; ids: FocusIds }) {
   const pad = () => {
     const box = props.frame;
     if (!box) return undefined;
@@ -465,7 +541,7 @@ function FocusReplyLayout(props: { target: PipReplyTarget; lift: ReturnType<type
           <View class="flex-row items-start gap-3">
             <View class="w-7 shrink-0" />
             <View class="min-w-0 flex-1 items-start">
-              <FocusPipBubble target={props.target} lift={props.lift} />
+              <FocusPipBubble target={props.target} lift={props.lift} scroll={props.scroll} ids={props.ids} />
             </View>
           </View>
         </View>
@@ -479,7 +555,7 @@ function FocusReplyLayout(props: { target: PipReplyTarget; lift: ReturnType<type
           <View class="items-end">
             <View class={SMS_USER_BUBBLE_CAPS[0]}>
               <View class={`${SMS_USER_BUBBLE_CAPS[1]} items-end gap-1.5`}>
-                <FocusUserBubble target={props.target} lift={props.lift} />
+                <FocusUserBubble target={props.target} lift={props.lift} scroll={props.scroll} ids={props.ids} />
               </View>
             </View>
           </View>
@@ -495,77 +571,152 @@ interface ReplyFrame {
   width: number;
   height: number;
   paneWidth: number;
+  paneHeight?: number;
 }
 
-let focusRoot: ViewRef | undefined;
-let preparedMeasure: { id: string; promise: Promise<ReplyFrame | undefined> } | undefined;
+const FOCUS_SPRING = { stiffness: 360, damping: 32, mass: 0.92 };
+const FOCUS_TAPBACK_SPRING = { stiffness: 440, damping: 28, mass: 0.85 };
+const FOCUS_FROST_MS = 200;
+const FOCUS_HOME_MS = 280;
+const FOCUS_EXIT_FROST_DELAY_MS = 100;
+const FOCUS_EXIT_FROST_MS = 180;
+const FOCUS_OVERFLOW_FADE_MS = 160;
+const FOCUS_TAPBACK_DELAY_MS = 40;
+const FOCUS_SCROLL_PART_GAP = 6;
 
-async function measureReplyFrame(target: PipReplyTarget): Promise<ReplyFrame | undefined> {
-  const node = focusRoot;
-  const bubble = pipMessageNode(target.displayId);
-  if (!node || !bubble) return undefined;
-  const measured = await Promise.all([node.measure(), bubble.measure()]).catch(() => undefined);
-  const rootBox = measured?.[0];
-  const bubbleBox = measured?.[1];
-  if (!rootBox || !bubbleBox) return undefined;
-  return {
-    x: bubbleBox.pagePosition.x - rootBox.pagePosition.x,
-    y: bubbleBox.pagePosition.y - rootBox.pagePosition.y,
-    width: bubbleBox.bounds.size.width,
-    height: bubbleBox.bounds.size.height,
-    paneWidth: rootBox.bounds.size.width,
-  };
+function focusModeConfig(mode: "reply" | "longPress") {
+  return mode === "reply"
+    ? {
+        target: pipReplyTarget,
+        clear: clearPipReply,
+        zClass: "z-[6]",
+        prefix: "pip-reply",
+      }
+    : {
+        target: pipLongPressTarget,
+        clear: clearPipLongPressFocus,
+        zClass: "z-[35]",
+        prefix: "pip-longpress",
+      };
 }
 
-/** Measurement starts when the menu opens, so choosing Reply normally awaits an already-finished read. */
-function primeReplyMeasurement(target: PipReplyTarget) {
-  if (preparedMeasure?.id === target.displayId) return preparedMeasure.promise;
-  const promise = measureReplyFrame(target);
-  preparedMeasure = { id: target.displayId, promise };
-  return promise;
+function FocusTapbackCapsule(props: {
+  target: PipFocusTarget;
+  geometry: () => PipFocusCorridorGeometry | undefined;
+  opacity: ReturnType<typeof createAnimatedValue>;
+  scale: ReturnType<typeof createAnimatedValue>;
+  translateY: ReturnType<typeof createAnimatedValue>;
+  onWidth: (width: number) => void;
+}) {
+  const current = () => messageInteraction(props.target.scope, props.target.target)?.tapback;
+  return (
+    <View
+      testID="pip-tapback-capsule"
+      class={`absolute ${TAPBACK_POPUP} p-1`}
+      style={{
+        left: props.geometry()?.tapbackX ?? 0,
+        top: props.geometry()?.tapbackTop ?? 0,
+        ...GLASS_REGULAR,
+        opacity: props.opacity,
+        transformOrigin: "center bottom",
+        transform: [{ translateY: props.translateY }, { scale: props.scale }],
+      }}
+      onLayout={(e) => props.onWidth(e.bounds.size.width)}
+    >
+      <View testID="pip-focus-tapback-row" class="flex-row items-center justify-between gap-1">
+        <Each of={TAPBACKS} key={(tapback) => tapback}>
+          {(tapback) => (
+            <View
+              testID={`pip-tapback-${tapback()}`}
+              role="button"
+              accessibilityLabel={tf("React {tapback}", "用 {tapback} 回应", {"tapback": tapback()})}
+              onPress={() => {
+                toggleTapback(props.target.scope, props.target.target, tapback());
+                clearPipLongPressFocus();
+              }}
+              class={`size-8 select-none items-center justify-center rounded-full ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} ${current() === tapback() ? "bg-accent" : "hover:bg-accent/70"}`}
+            >
+              <Text style={{ fontSize: 17, lineHeight: 20 }}>{tapback()}</Text>
+            </View>
+          )}
+        </Each>
+      </View>
+    </View>
+  );
 }
 
-/** Replicas that cannot faithfully reproduce the original (notably attachment-only cards) never veil it. */
-function faithfulFocusReplica(target: PipReplyTarget) {
-  if (target.side === "left") return true;
-  if ((target.imageBlocks?.length ?? 0) > 0) return true;
-  return Boolean(target.text) && (target.copyText ?? target.text) === target.text;
-}
-
-export async function beginMeasuredPipReply(target: PipReplyTarget) {
-  const frame = await primeReplyMeasurement(target);
-  if (frame && faithfulFocusReplica(target)) coverPipReplyOriginal(target.displayId);
-  beginPipReply(target, frame ? { initialFrame: frame } : undefined);
-}
-
-const REPLY_FROST_MS = 220;
-const REPLY_LIFT_DELAY_MS = 20;
-const REPLY_LIFT_MS = 320;
-const REPLY_EXIT_FROST_DELAY_MS = 120;
-const REPLY_EXIT_TOTAL_MS = 340;
-const REPLY_LIFT_SCALE = 1.03;
-
-/** macOS Messages' reply-focus state: one already-coincident bubble lifts while the conversation frosts. */
-export function PipReplyFocusLayer(props: { track?: () => number }) {
-  const shown = signal<PipReplyTarget | undefined>(undefined);
+/** Shared Apple Messages focus stage for reply and long-press: corridor clamping, lift, internal scrolling, and frost. */
+export function PipMessageFocusLayer(props: { mode: "reply" | "longPress"; track?: () => number; bottomClearance?: () => number }) {
+  const config = focusModeConfig(props.mode);
+  const shown = signal<PipFocusTarget | undefined>(undefined);
   const frame = signal<ReplyFrame | undefined>(undefined);
+  const naturalParts = signal<Record<string, number>>({});
+  const scrollY = signal(0);
+  const innerScroll = signal<ScrollRef | undefined>(undefined);
+  const tapbackWidth = signal<number | undefined>(undefined);
   const frost = createAnimatedValue(0);
   const lift = createAnimatedValue(0);
-  const scale = lift.interpolate({ inputRange: [0, 1], outputRange: [1, REPLY_LIFT_SCALE] });
+  const shift = createAnimatedValue(0);
+  const scale = createAnimatedValue(1);
+  const departOpacity = createAnimatedValue(1);
+  const tapbackOpacity = createAnimatedValue(0);
+  const tapbackScale = createAnimatedValue(0.86);
+  const tapbackY = createAnimatedValue(6);
   const root = signal<ViewRef | undefined>(undefined);
   let exitTimer: ReturnType<typeof setTimeout> | undefined;
+  let tapbackTimer: ReturnType<typeof setTimeout> | undefined;
   let measuring = false;
   let measureDirty = false;
+  let geometryKey = "";
+  let scrollAnchorKey = "";
 
-  const currentTarget = () => shown() ?? pipReplyTarget();
+  const currentTarget = () => shown() ?? config.target();
 
-  const requestMeasure = (target: PipReplyTarget) => {
+  const measuredNaturalHeight = () => {
+    const parts = naturalParts();
+    const values = Object.values(parts).filter((height) => height > 0);
+    if (!values.length) return undefined;
+    const gaps = Math.max(0, values.length - 1) * FOCUS_SCROLL_PART_GAP;
+    return values.reduce((sum, height) => sum + height, 0) + gaps;
+  };
+
+  const geometry = () => {
+    const box = frame();
+    const target = shown();
+    if (!box || !target) return undefined;
+    return computePipFocusCorridor({
+      mode: props.mode,
+      paneWidth: box.paneWidth,
+      paneHeight: box.paneHeight ?? windowSize().height,
+      rawX: box.x,
+      rawY: box.y,
+      rawWidth: box.width,
+      rawHeight: box.height,
+      naturalHeight: measuredNaturalHeight() ?? box.height,
+      topChromeBottom: topBarHeight(),
+      safeAreaTop: safeArea().top,
+      composerFootHeight: props.bottomClearance?.() ?? 0,
+      bottomSafeArea: safeArea().bottom,
+      desktop: platform.desktop,
+      side: target.side,
+      tapbackWidth: tapbackWidth() ?? PIP_FOCUS_TAPBACK_WIDTH,
+    });
+  };
+
+  const noteNaturalPart = (part: string, height: number) => {
+    if (!Number.isFinite(height) || height <= 0) return;
+    const parts = untracked(naturalParts);
+    if (Math.abs((parts[part] ?? 0) - height) <= 0.5) return;
+    naturalParts.set({ ...parts, [part]: height });
+  };
+
+  const requestMeasure = (target: PipFocusTarget) => {
     if (measuring) {
       measureDirty = true;
       return;
     }
     measuring = true;
-    void measureReplyFrame(target).then((next) => {
+    void measurePipFocusFrame(target, props.mode).then((next) => {
       measuring = false;
       const current = currentTarget();
       if (next && current?.displayId === target.displayId) {
@@ -579,19 +730,89 @@ export function PipReplyFocusLayer(props: { track?: () => number }) {
     });
   };
 
+  const stopMotion = () => {
+    void frost.stop();
+    void lift.stop();
+    void shift.stop();
+    void scale.stop();
+    void departOpacity.stop();
+    void tapbackOpacity.stop();
+    void tapbackScale.stop();
+    void tapbackY.stop();
+  };
+
+  const finishExit = (leaving: PipFocusTarget) => {
+    uncoverPipReplyOriginal(leaving.displayId);
+    shown.set(undefined);
+    frame.set(undefined);
+    naturalParts.set({});
+    innerScroll.set(undefined);
+    scrollY.set(0);
+    tapbackWidth.set(undefined);
+    geometryKey = "";
+    scrollAnchorKey = "";
+  };
+
+  const driveGeometry = (next: PipFocusCorridorGeometry) => {
+    const key = `${next.deltaY.toFixed(2)}:${next.liftScale.toFixed(3)}`;
+    if (key === geometryKey) return;
+    geometryKey = key;
+    if (reduceMotion()) {
+      shift.set(next.deltaY);
+      scale.set(next.liftScale);
+      lift.set(1);
+      return;
+    }
+    void shift.spring(next.deltaY, FOCUS_SPRING);
+    void scale.spring(next.liftScale, FOCUS_SPRING);
+    void lift.spring(1, FOCUS_SPRING);
+  };
+
+  const armTapbackEntrance = (alreadyMounted: boolean) => {
+    clearTimeout(tapbackTimer);
+    if (props.mode !== "longPress") return;
+    void tapbackOpacity.stop();
+    void tapbackScale.stop();
+    void tapbackY.stop();
+    if (reduceMotion()) {
+      tapbackOpacity.set(1);
+      tapbackScale.set(1);
+      tapbackY.set(0);
+      return;
+    }
+    if (!alreadyMounted) {
+      tapbackOpacity.set(0);
+      tapbackScale.set(0.86);
+      tapbackY.set(6);
+    }
+    tapbackTimer = setTimeout(() => {
+      tapbackTimer = undefined;
+      void tapbackOpacity.timing(1, { duration: 130, easing: EASING.entrance });
+      void tapbackScale.spring(1, FOCUS_TAPBACK_SPRING);
+      void tapbackY.spring(0, FOCUS_TAPBACK_SPRING);
+    }, FOCUS_TAPBACK_DELAY_MS);
+  };
+
   effect(() => {
-    const target = pipReplyTarget();
+    const target = config.target();
     untracked(() => {
       clearTimeout(exitTimer);
+      clearTimeout(tapbackTimer);
       if (target) {
         const prior = shown();
         if (prior && prior.displayId !== target.displayId) uncoverPipReplyOriginal(prior.displayId);
         const alreadyMounted = prior !== undefined;
         shown.set(target);
         frame.set(target.initialFrame);
+        naturalParts.set({});
+        innerScroll.set(undefined);
+        scrollY.set(0);
+        tapbackWidth.set(undefined);
+        geometryKey = "";
+        scrollAnchorKey = "";
+        departOpacity.set(1);
         requestMeasure(target);
-        void frost.stop();
-        void lift.stop();
+        stopMotion();
         if (reduceMotion()) {
           frost.set(1);
           lift.set(1);
@@ -599,29 +820,43 @@ export function PipReplyFocusLayer(props: { track?: () => number }) {
           if (!alreadyMounted) {
             frost.set(0);
             lift.set(0);
+            shift.set(0);
+            scale.set(1);
           }
-          void frost.timing(1, { duration: REPLY_FROST_MS, easing: EASING.entrance });
-          void lift.timing(1, { duration: REPLY_LIFT_MS, delay: REPLY_LIFT_DELAY_MS, easing: EASING.settle });
+          void frost.timing(1, { duration: FOCUS_FROST_MS, easing: EASING.entrance });
         }
+        armTapbackEntrance(alreadyMounted);
       } else if (shown()) {
         const leaving = shown()!;
-        void frost.stop();
-        void lift.stop();
+        const exitGeometry = geometry();
+        stopMotion();
         if (reduceMotion()) {
           frost.set(0);
           lift.set(0);
-          uncoverPipReplyOriginal(leaving.displayId);
-          shown.set(undefined);
-          frame.set(undefined);
+          shift.set(0);
+          scale.set(1);
+          departOpacity.set(1);
+          finishExit(leaving);
+        } else if (exitGeometry?.overflowing) {
+          const unmoved = Math.abs(scrollY() - exitGeometry.initialScrollY) <= 4;
+          if (unmoved) {
+            void lift.timing(0, { duration: FOCUS_FROST_MS, easing: EASING.exit });
+            void frost.timing(0, { duration: FOCUS_FROST_MS, easing: EASING.exit });
+            exitTimer = setTimeout(() => finishExit(leaving), FOCUS_FROST_MS + 16);
+          } else {
+            void scale.timing(0.985, { duration: FOCUS_OVERFLOW_FADE_MS, easing: EASING.exit });
+            void departOpacity.timing(0, { duration: FOCUS_OVERFLOW_FADE_MS, easing: EASING.exit });
+            void lift.timing(0, { duration: FOCUS_OVERFLOW_FADE_MS, easing: EASING.exit });
+            void frost.timing(0, { duration: FOCUS_OVERFLOW_FADE_MS + 20, easing: EASING.exit });
+            exitTimer = setTimeout(() => finishExit(leaving), FOCUS_OVERFLOW_FADE_MS + 20);
+          }
         } else {
           // The reverse relay: the mass comes home first; only then does the frost lift.
-          void lift.timing(0, { duration: REPLY_LIFT_MS, easing: EASING.settle });
-          void frost.timing(0, { duration: REPLY_FROST_MS, delay: REPLY_EXIT_FROST_DELAY_MS, easing: EASING.exit });
-          exitTimer = setTimeout(() => {
-            uncoverPipReplyOriginal(leaving.displayId);
-            shown.set(undefined);
-            frame.set(undefined);
-          }, REPLY_EXIT_TOTAL_MS + 16);
+          void shift.spring(0, FOCUS_SPRING);
+          void scale.spring(1, FOCUS_SPRING);
+          void lift.spring(0, FOCUS_SPRING);
+          void frost.timing(0, { duration: FOCUS_EXIT_FROST_MS, delay: FOCUS_EXIT_FROST_DELAY_MS, easing: EASING.exit });
+          exitTimer = setTimeout(() => finishExit(leaving), FOCUS_HOME_MS + 16);
         }
       }
     });
@@ -636,30 +871,76 @@ export function PipReplyFocusLayer(props: { track?: () => number }) {
     untracked(() => requestMeasure(target));
   });
 
+  // Corridor movement is reactive: composer growth, pane resizing, and the replica's
+  // measured natural height retarget the same spring rather than restarting the stage.
   effect(() => {
-    if (!pipReplyTarget()) return;
-    cleanup(keymap.bind("escape", clearPipReply, { when: "always" }));
+    const next = geometry();
+    const active = shown();
+    if (!next || !active || !config.target()) return;
+    untracked(() => driveGeometry(next));
+  });
+
+  // Anchor the inner scroll once the expanded natural height is known. This is the
+  // zero-eye-travel step: the lines visible in the original row remain visible here.
+  effect(() => {
+    const next = geometry();
+    const scroller = innerScroll();
+    const active = shown();
+    const natural = measuredNaturalHeight();
+    if (!next?.overflowing || !scroller || !active || natural === undefined) return;
+    untracked(() => {
+      const key = `${active.displayId}:${Math.round(natural)}`;
+      if (scrollAnchorKey === key) return;
+      scrollAnchorKey = key;
+      scrollY.set(next.initialScrollY);
+      scroller.scrollTo({ y: next.initialScrollY, animated: false });
+    });
+  });
+
+  effect(() => {
+    if (!config.target()) return;
+    cleanup(keymap.bind("escape", config.clear, { when: "always" }));
   });
   cleanup(() => {
     clearTimeout(exitTimer);
-    if (focusRoot === untracked(root)) focusRoot = undefined;
-    void frost.stop();
-    void lift.stop();
+    clearTimeout(tapbackTimer);
+    registerPipFocusRoot(props.mode, undefined);
+    stopMotion();
   });
 
   const target = () => shown();
+  const scrollProps = () => ({
+    active: () => Boolean(geometry()?.overflowing),
+    height: () => geometry()?.targetHeight ?? 0,
+    maskImage: () => {
+      const next = geometry();
+      if (!next?.overflowing) return undefined;
+      const natural = measuredNaturalHeight() ?? next.targetHeight;
+      const maxScroll = Math.max(0, natural - next.corridorHeight);
+      return edgeFadeMask(next.corridorHeight, scrollY(), maxScroll - scrollY(), { depth: 18, gain: 14 });
+    },
+    initialScrollY: () => geometry()?.initialScrollY ?? 0,
+    scrollTestID: `${config.prefix}-focus-scroll`,
+    registerScroll: (ref: ScrollRef | undefined) => innerScroll.set(ref),
+    onScroll: (e: ScrollEvent) => scrollY.set(e.offset.y),
+    onContentLayout: noteNaturalPart,
+  });
+  const ids = () => ({ bubble: `${config.prefix}-focus-bubble`, textBubble: `${config.prefix}-focus-text-bubble` });
   const bubbleStyle = () => {
     const box = frame();
     const current = target();
+    const next = geometry();
     if (!current || !box) return { opacity: 0 };
     return {
       position: "absolute" as const,
       left: 0,
       top: box.y,
       width: box.paneWidth,
+      height: next?.overflowing ? next.targetHeight : undefined,
       zIndex: 2,
-      transformOrigin: [box.x + box.width / 2, box.height / 2],
-      transform: [{ scale }],
+      opacity: departOpacity,
+      transformOrigin: [box.x + box.width / 2, (next?.targetHeight ?? box.height) / 2],
+      transform: [{ translateY: shift }, { scale }],
     };
   };
 
@@ -667,23 +948,44 @@ export function PipReplyFocusLayer(props: { track?: () => number }) {
     <View
       ref={(node: ViewRef | undefined) => {
         root.set(node);
-        focusRoot = node;
+        registerPipFocusRoot(props.mode, node);
       }}
-      class="pointer-events-none absolute inset-0 z-[6]"
+      class={`pointer-events-none absolute inset-0 ${config.zClass}`}
     >
       {target() ? (
-        <View testID="pip-reply-focus-layer" class={`${pipReplyTarget() ? "pointer-events-auto" : "pointer-events-none"} absolute inset-0`}>
+        <View testID={`${config.prefix}-focus-layer`} class={`${config.target() ? "pointer-events-auto" : "pointer-events-none"} absolute inset-0`}>
           <View
-            testID="pip-reply-focus-backdrop"
+            testID={`${config.prefix}-focus-backdrop`}
             class="absolute inset-0 bg-background/34 dark:bg-black/24"
             style={{ backdropFilter: "blur(22px) saturate(165%)", opacity: frost }}
-            onPress={clearPipReply}
+            onPress={config.clear}
           />
           <View style={bubbleStyle()}>
-            <FocusReplyLayout target={target()!} lift={lift} frame={frame()} />
+            <FocusReplyLayout target={target()!} lift={lift} frame={frame()} scroll={scrollProps()} ids={ids()} />
           </View>
+          {props.mode === "longPress" ? (
+            <FocusTapbackCapsule
+              target={target()!}
+              geometry={geometry}
+              opacity={tapbackOpacity}
+              scale={tapbackScale}
+              translateY={tapbackY}
+              onWidth={(width) => {
+                if (Math.abs((tapbackWidth() ?? 0) - width) > 0.5) tapbackWidth.set(width);
+              }}
+            />
+          ) : null}
         </View>
       ) : null}
     </View>
   );
+}
+
+/** Backward-compatible reply layer export; the implementation is the shared focus stage. */
+export function PipReplyFocusLayer(props: { track?: () => number; bottomClearance?: () => number }) {
+  return <PipMessageFocusLayer mode="reply" track={props.track} bottomClearance={props.bottomClearance} />;
+}
+
+export function PipLongPressFocusLayer(props: { track?: () => number; bottomClearance?: () => number }) {
+  return <PipMessageFocusLayer mode="longPress" track={props.track} bottomClearance={props.bottomClearance} />;
 }

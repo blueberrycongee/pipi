@@ -81,34 +81,58 @@ export function uiIconSize(base: number): number {
   return Math.max(10, Math.round(base * (1 + (ratio - 1) * 0.6)));
 }
 
+/** The reading font size in points after the user's reading scale is applied. */
+export function readingFontSize(token: FontToken = "md"): number {
+  const ratio = readingSize() / FONT_SIZES.reading.default;
+  const [points] = scale[token];
+  return Math.round(points * ratio);
+}
+
 /** Keep the type ladder and its line-height ratios; at the default use the original token verbatim. */
 export function readingType(token: FontToken = "md"): string {
   const ratio = readingSize() / FONT_SIZES.reading.default;
   if (ratio === 1) return `text-${token}`;
-  const [points, leading] = scale[token];
-  return `text-[${Math.round(points * ratio)}px]/[${leading}]`;
+  const [, leading] = scale[token];
+  return `text-[${readingFontSize(token)}px]/[${leading}]`;
 }
 
 export function readingTypeLineHeight(token: FontToken = "md"): number {
-  const ratio = readingSize() / FONT_SIZES.reading.default;
-  const [points, leading] = scale[token];
-  return Math.round(points * ratio) * leading;
+  const [, leading] = scale[token];
+  return readingFontSize(token) * leading;
 }
 
 /**
- * Relaxed reading line height as explicit points. A point value stays fixed in
- * nested inline text (such as 0.9em inline code), where a unitless multiple
- * would be recomputed at the smaller font size.
+ * Relaxed reading line height as explicit integer points. A point value stays
+ * fixed in nested inline text, where a unitless multiple would be recomputed
+ * at the smaller font size.
  */
 export function readingLineHeight(token: FontToken = "md"): number {
-  const ratio = readingSize() / FONT_SIZES.reading.default;
-  const [points] = scale[token];
-  return Math.round(points * ratio) * 1.625;
+  return Math.round(readingFontSize(token) * 1.625);
 }
 
 /** `readingLineHeight` as a Tailwind class. */
 export function readingLeading(token: FontToken = "md"): string {
   return `leading-[${readingLineHeight(token)}px]`;
+}
+
+/** Chat bubble line height in integer points (`20px` at the 14pt default). */
+export function bubbleLineHeight(token: FontToken = "md"): number {
+  return Math.round(readingFontSize(token) * 1.43);
+}
+
+/** `bubbleLineHeight` as a Tailwind class. */
+export function bubbleLeading(token: FontToken = "md"): string {
+  return `leading-[${bubbleLineHeight(token)}px]`;
+}
+
+/** Reading type locked to the compact integer chat-bubble line grid. */
+export function bubbleType(token: FontToken = "md"): string {
+  return `${readingType(token)} ${bubbleLeading(token)}`;
+}
+
+/** Inline code size in integer points (`12pt` at the 14pt reading default). */
+export function inlineCodeSize(token: FontToken = "md"): number {
+  return Math.max(10, Math.round(readingFontSize(token) * 0.86));
 }
 
 export function codeType(): string {

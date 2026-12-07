@@ -1,6 +1,6 @@
 import { batch, createAnimatedValue, reduceMotion, signal, untracked } from "nsh";
 import type { AnimatedValue, ScrollRef, ViewRef } from "nsh";
-import { PINNED_MAX, type BoardTarget } from "../lib/persona-grid";
+import { type BoardTarget } from "../lib/persona-grid";
 import {
   listedPersonalAgentIds,
   pinnedPersonalAgentIds,
@@ -51,7 +51,7 @@ export type RailReorderResult = {
   order: string[];
   /**
    * Direct `placePersonalAgent` target when the placement fits in one zone op;
-   * `null` when unchanged or when dragging a listed item into a full (`PINNED_MAX`)
+   * `null` when unchanged or when dragging a listed item into a capped `pinnedMax`
    * pinned section overflows the last pinned item into `listed[0]`.
    */
   target: BoardTarget | null;
@@ -62,14 +62,14 @@ export type RailReorderResult = {
  * expanded sidebar's two-zone model (`pinned` + `listed`), guaranteeing:
  * 1. `[...result.pinned, ...result.listed]` equals `id` moved to `toIndex` (never snaps back),
  * 2. `result.pinned.length <= pinnedMax` always holds (overflowing the last pinned item
- *    to `listed[0]` when inserting a listed item into a full pinned section).
+ *    to `listed[0]` when inserting a listed item into a capped pinned section).
  */
 export function reorderRailPersonas(
   pinned: readonly string[],
   listed: readonly string[],
   id: string,
   toIndex: number,
-  pinnedMax: number = PINNED_MAX,
+  pinnedMax: number = Number.POSITIVE_INFINITY,
 ): RailReorderResult {
   const k = Math.min(pinnedMax, pinned.length);
   const currentPinned = pinned.slice(0, k);

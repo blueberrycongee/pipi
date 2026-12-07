@@ -32,6 +32,21 @@ test("the fade never takes more than a third of a short viewport", () => {
   expect(mask).toContain("#000000ff 24px");
 });
 
+test("custom gain and depth tune the fade without changing the defaults", () => {
+  const tuned = edgeFadeMask(120, 7, 7, { depth: 18, gain: 14 })!;
+  expect(tuned.startsWith("linear-gradient(to bottom, #00000080 0px")).toBe(true);
+  expect(tuned).toContain("#000000ff 18px");
+  expect(tuned).toContain("#000000ff 102px");
+
+  // Hidden amounts below half the custom gain still leave some ink at the edge;
+  // the stock 12pt gain would already have reached half alpha at 6pt.
+  const stock = edgeFadeMask(120, 6, 0)!;
+  const custom = edgeFadeMask(120, 6, 0, { depth: 18, gain: 14 })!;
+  expect(stock.startsWith("linear-gradient(to bottom, #00000080 0px")).toBe(true);
+  expect(custom.startsWith("linear-gradient(to bottom, #00000092 0px")).toBe(true);
+});
+
+
 test("desktop transcriptMask ramps top veil from 0px to veil height and feeds glass at the foot", () => {
   const coding = transcriptMask(780, 56, 56, true, 0, true);
   expect(coding.startsWith("linear-gradient(to bottom, #00000000 0px")).toBe(true);

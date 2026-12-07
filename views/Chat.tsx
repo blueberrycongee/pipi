@@ -149,7 +149,7 @@ import { DisplayProjector, displayRowIds, displayRowsChangeIndex, stableDisplayR
 import { resolveAnchor } from "../lib/pip-anchors";
 import { structuralRowMaterializer } from "../lib/structural-rows";
 import { pipReplyLocate, resetPipInteractionChrome } from "../store/pip-interactions";
-import { PipMessageMenuLayer, PipReplyFocusLayer } from "./PipMessageLayers";
+import { PipLongPressFocusLayer, PipMessageMenuLayer, PipReplyFocusLayer } from "./PipMessageLayers";
 import { SurfaceActiveContext } from "./PipAdornments";
 import { resetEditHistories } from "./pip-edit-history";
 import { FOLLOW_THRESHOLD, footOf, HORIZON_GAP, INPUT_WINDOW_MS, keyboardNetOcclusion, mobileComposerHomeInset, mobileRestFigureOf, RELEASE_SETTLE_MS, restFigureOf, scrollPillBottom, ScrollToBottomPill, type ScrollMode, UPWARD_GUARD_MS } from "./chat-scroll";
@@ -2087,7 +2087,7 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
   cleanup(endSelecting);
 
   const foot = computed(() => footOf(figure(), isPersonaSession()), { equals: (a, b) => a.end === b.end });
-  const visualFoot = computed(() => footOf(visualFigure(), visualPersona()), { equals: (a, b) => a.end === b.end });
+  const visualFoot = computed(() => footOf(visualFigure(), visualPersona()), { equals: (a, b) => a.end === b.end && a.edge === b.edge });
   const personaHeaderHovered = signal(false);
   const maskTop = computed(() => (platform.desktop ? topVeilHeight(visualPersona()) : topBarHeight()));
   const maskFloatingTop = computed(() => (platform.desktop ? !HEADER_BAND : true));
@@ -3251,7 +3251,7 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
         </If>
       </View>
       <If when={visualPersona()}>
-        <PipReplyFocusLayer track={replyFocusTrack} />
+        <PipReplyFocusLayer track={replyFocusTrack} bottomClearance={() => Math.max(0, composerMeasuredHeight() + composerHomeInset() - 12)} />
       </If>
       <Waiting show={visualScreen() === "waiting" || (isLeavingSession() && !hero())} />
       <If when={platform.desktop}>
@@ -3263,6 +3263,7 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
           mode={() => (visualPersona() ? "persona" : "coding")}
           personaReading={() => visualPersona() && visualScreen() === "transcript" && stage() === undefined}
           extraHover={personaHeaderHovered}
+          headerBandVisible={() => visualScreen() === "transcript"}
         />
       </If>
       <If when={visualPersona() && visualScreen() === "transcript" && stage() === undefined}>
@@ -3335,6 +3336,9 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
       </View>
       <If when={visualPersona()}>
         <PipThrowLayer smsSlotOf={smsSlotOf} />
+      </If>
+      <If when={visualPersona()}>
+        <PipLongPressFocusLayer track={replyFocusTrack} />
       </If>
       <If when={visualPersona()}>
         <PipMessageMenuLayer />

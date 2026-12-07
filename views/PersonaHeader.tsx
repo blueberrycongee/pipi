@@ -2,7 +2,7 @@ import { cleanup, computed, createAnimatedValue, effect, platform, reduceMotion,
 import { Button as BaseButton, Input, Popover } from "nsh/base";
 import { tr } from "../lib/i18n";
 import type { CoatId } from "../mascot/geometry";
-import { paneTopInset, TITLE_BAR_HEIGHT, VEIL_HEIGHT_PERSONA } from "../lib/layout";
+import { centeredBoxLeftInSafeSpan, paneTopInset, TITLE_BAR_HEIGHT, topChromeSafeSpans, VEIL_HEIGHT_PERSONA } from "../lib/layout";
 import { glassDuringResize } from "../lib/resize";
 import type { DaemonSession } from "../pi/daemon";
 
@@ -457,6 +457,24 @@ export function PersonaHeader(props: {
   const avatarScale = hoverAmount.interpolate({ inputRange: [0, 1], outputRange: [1, 1.05] });
   const chevronRotate = chevronProgress.interpolate({ inputRange: [0, 1], outputRange: ["0deg", "180deg"] });
 
+  const hitWidth = signal(0);
+  const chromeSpan = computed(() => topChromeSafeSpans[props.drawer ? "primary" : "split"]());
+  const paneWidth = computed(() => chromeSpan().width || props.availableWidth?.() || windowSize().width);
+  const clearWidth = computed(() => Math.max(0, chromeSpan().right - chromeSpan().left));
+  const maxHeaderWidth = computed(() => Math.min(240, clearWidth() || 240));
+  const headerWidth = computed(() => {
+    const max = maxHeaderWidth();
+    if (max <= 0) return 0;
+    const measured = hitWidth();
+    return Math.min(measured > 0 ? measured : AVATAR_SIZE, max);
+  });
+  const headerLeft = computed(() => {
+    const span = chromeSpan();
+    const width = headerWidth();
+    if (!span.width || span.right <= span.left) return (paneWidth() - width) / 2;
+    return centeredBoxLeftInSafeSpan(paneWidth(), width, span.left, span.right);
+  });
+
   /** The identity itself: on mobile a bar-riding glass pill; on desktop the avatar standing over its name plate, and in a split the panel's chevron beside the name. */
   const renderCapsule = () => {
     if (ON_BAR) {
@@ -552,56 +570,68 @@ export function PersonaHeader(props: {
     );
   };
 
+  const renderHitarea = () => (
+    <View
+      testID="persona-header-hitarea"
+      desktop={{ windowDrag: false }}
+      ref={(node: ViewRef | undefined) => {
+        if (props.drawer) drawerCapsule = node;
+      }}
+      class="relative group pointer-events-auto rounded-2xl"
+      style={ON_BAR ? undefined : { maxWidth: maxHeaderWidth() }}
+      onLayout={(e) => hitWidth.set(e.bounds.size.width)}
+      onMouseEnter={() => driveHover(true)}
+      onMouseLeave={() => driveHover(false)}
+    >
+      <If
+        when={props.drawer}
+        else={
+          <Popover
+            open={panelOpen()}
+            onOpenChange={(e) => panelOpen.set(e.open)}
+            placement="bottom"
+            align="center"
+            offset={10}
+            margin={12}
+            closeOnEscape
+            closeOnPressOutside
+            popupClass={`overflow-hidden ${POPUP}`}
+            popupStyle={popupStyle("bottom", "center")}
+            popupStartingStyle={popupHiddenStyle("bottom", "center")}
+            popupEndingStyle={popupLeavingStyle("bottom", "center")}
+            trigger={renderCapsule()}
+          >
+            <PersonaPanelContent
+              persona={props.persona}
+              open={() => panelOpen()}
+              topInset={props.topInset}
+              engineAdapter={props.engineAdapter}
+              engineTestIDPrefix={props.engineTestIDPrefix}
+              availableWidth={props.availableWidth}
+              onRequestClose={() => panelOpen.set(false)}
+            />
+          </Popover>
+        }
+      >
+        {renderCapsule()}
+      </If>
+    </View>
+  );
+
   return (
     <If when={Boolean(persona()) && props.reading !== false}>
       <View
         testID="persona-header"
         class={`pointer-events-none absolute inset-x-0 ${ON_BAR ? "z-20" : "z-30"} items-center`}
-        style={{ top: headerTop(props.topInset) }}
+        style={{ top: headerTop(props.topInset), ...(ON_BAR ? {} : { height: identityHeight() }) }}
       >
-        <View
-          testID="persona-header-hitarea"
-          desktop={{ windowDrag: false }}
-          ref={(node: ViewRef | undefined) => {
-            if (props.drawer) drawerCapsule = node;
-          }}
-          class="relative group pointer-events-auto rounded-2xl"
-          onMouseEnter={() => driveHover(true)}
-          onMouseLeave={() => driveHover(false)}
-        >
-          <If
-            when={props.drawer}
-            else={
-              <Popover
-                open={panelOpen()}
-                onOpenChange={(e) => panelOpen.set(e.open)}
-                placement="bottom"
-                align="center"
-                offset={10}
-                margin={12}
-                closeOnEscape
-                closeOnPressOutside
-                popupClass={`overflow-hidden ${POPUP}`}
-                popupStyle={popupStyle("bottom", "center")}
-                popupStartingStyle={popupHiddenStyle("bottom", "center")}
-                popupEndingStyle={popupLeavingStyle("bottom", "center")}
-                trigger={renderCapsule()}
-              >
-                <PersonaPanelContent
-                  persona={props.persona}
-                  open={() => panelOpen()}
-                  topInset={props.topInset}
-                  engineAdapter={props.engineAdapter}
-                  engineTestIDPrefix={props.engineTestIDPrefix}
-                  availableWidth={props.availableWidth}
-                  onRequestClose={() => panelOpen.set(false)}
-                />
-              </Popover>
-            }
-          >
-            {renderCapsule()}
-          </If>
-        </View>
+        {ON_BAR ? (
+          renderHitarea()
+        ) : (
+          <View class="pointer-events-none absolute top-0" style={{ left: headerLeft() }}>
+            {renderHitarea()}
+          </View>
+        )}
       </View>
     </If>
   );

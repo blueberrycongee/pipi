@@ -7,6 +7,7 @@ import {
   chatStage,
   chatStagePadding,
   chatStageWidth,
+  centeredBoxLeftInSafeSpan,
   CODING_USER_BUBBLE_CAPS,
   MOBILE_TOP_BAR_HEIGHT,
   nativeTitleBarHeight,
@@ -37,6 +38,13 @@ test("right padding reserves the caption buttons' width plus the layout's own ga
   // A panel already inset from the window edge only reserves the overlap that remains.
   expect(titleBarRightPadding(138, 10, 12)).toBe(136);
   expect(titleBarRightPadding(100, 10, 120)).toBe(10);
+});
+
+test("centered boxes keep exact pane centering when clear and clamp into the safe span when narrow", () => {
+  expect(centeredBoxLeftInSafeSpan(1000, 300, 100, 900)).toBe(350);
+  expect(centeredBoxLeftInSafeSpan(1000, 300, 420, 900)).toBe(420);
+  expect(centeredBoxLeftInSafeSpan(1000, 300, 100, 600)).toBe(300);
+  expect(centeredBoxLeftInSafeSpan(1000, 20, 700, 720)).toBe(700);
 });
 
 test("top padding keeps a layer below the title bar without growing past zero-height reports", () => {

@@ -117,7 +117,7 @@ export function PipMessageAdornments(props: { scope: string; target: string; sid
   const interaction = () => messageInteraction(props.scope, props.target);
   const tapbackSide = props.side === "right" ? "-left-3" : "-right-3";
   return (
-    <View class="pointer-events-none absolute inset-0 z-20">
+    <View class="pointer-events-none absolute inset-0 z-40">
       {interaction()?.tapback ? (
         <View
           testID={surfaceActive() ? "pip-message-tapback" : undefined}

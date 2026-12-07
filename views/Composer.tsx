@@ -66,9 +66,9 @@ import { IconButton } from "../ui/Button";
 import { Icon, type IconName } from "../ui/Icon";
 import { appForeground, EASING, enter, keepLast, LayerActive, popupHiddenStyle, popupLeavingStyle, popupStyle, Presence, Reveal, SPRING } from "../ui/motion";
 import { captureSmsComposerSendSnapshot, isSmsThrowLaunching, noteSmsComposerInputMetrics, notifyThrowComposerLayout, primarySmsThrowSurface, registerThrowComposerInput, type SmsThrowSurface } from "../ui/pip-throw";
-import { COMPOSER_SURFACE, COMPOSER_TRAY_SURFACE, FOCUS_RING, GLASS_ISLAND_INTERACTIVE, GLASS_ISLAND_STYLE, GLASS_ISLAND_SURFACE, GLASS_REGULAR, HOVER_REVEAL, LIQUID_GLASS_ANDROID, LIQUID_GLASS_IOS, LIQUID_GLASS_STYLE, LIQUID_GLASS_SURFACE, POPUP, PRESS, PRESS_SCALE } from "../ui/styles";
+import { COMPOSER_SURFACE, COMPOSER_TRAY_SURFACE, FOCUS_RING, GLASS_ISLAND_INTERACTIVE, GLASS_ISLAND_STYLE, GLASS_ISLAND_SURFACE, GLASS_REGULAR, HOVER_REVEAL, isMacos26OrNewer, LIQUID_GLASS_ANDROID, LIQUID_GLASS_IOS, LIQUID_GLASS_STYLE, LIQUID_GLASS_SURFACE, POPUP, PRESS, PRESS_SCALE } from "../ui/styles";
 import { tip } from "../ui/Tip";
-import { readingType, readingTypeLineHeight, uiHeight, uiMinHeight, uiType } from "../ui/typography";
+import { bubbleLeading, bubbleLineHeight, readingType, readingTypeLineHeight, uiHeight, uiMinHeight, uiType } from "../ui/typography";
 import { AgentPicker, PermissionPicker } from "./AgentPicker";
 import { openMediaZoom } from "./Media";
 import { ExtensionPrompt } from "./ExtensionDialog";
@@ -102,7 +102,7 @@ export function mobileComposerFieldMetrics(contentHeight: number, lineHeight: nu
 }
 /** The field's height from its third line on: a draft that long is offered a document to go on in. */
 const LONG_DRAFT_HEIGHT = 66;
-const inputLineHeight = () => Math.ceil(readingTypeLineHeight());
+const inputLineHeight = (bubble = false) => (bubble ? bubbleLineHeight() : Math.ceil(readingTypeLineHeight()));
 
 /** Width of the app-drawn message caret: always a hairline, never the width TextKit reports for a marked/line-end rect. */
 export const COMPOSER_CARET_WIDTH = 1.5;
@@ -124,7 +124,7 @@ export const COMPOSER_CARET_BLINK = {
 export const composerGlassProbe = { glassEffect: "", backdropFilter: "" };
 
 function composerSurfaceGlass(island = true) {
-  const base = island ? GLASS_ISLAND_STYLE : GLASS_REGULAR;
+  const base = island && isMacos26OrNewer() ? GLASS_REGULAR : island ? GLASS_ISLAND_STYLE : GLASS_REGULAR;
   const style = glassDuringResize(base);
   composerGlassProbe.glassEffect = style?.glassEffect ?? "";
   composerGlassProbe.backdropFilter = style?.backdropFilter ?? "";
@@ -886,7 +886,7 @@ function AttachmentTray(props: { store: ComposerStore }) {
             ? `relative mb-2 overflow-hidden rounded-[18px] ${GLASS_ISLAND_SURFACE}`
             : `relative mx-4 -mb-2 overflow-hidden rounded-t-2xl corner-squircle ${COMPOSER_TRAY_SURFACE} pb-2`
         }
-        style={desktop ? glassDuringResize(GLASS_ISLAND_STYLE) : glassDuringResize(GLASS_REGULAR)}
+        style={desktop ? composerSurfaceGlass(true) : glassDuringResize(GLASS_REGULAR)}
         accessibilityLabel={tr("Attachments", "附件")}
       >
         <Scroll horizontal contentClass="flex-row gap-2 p-2" onTouchStartCapture={markHorizontalScrollTouch}>
@@ -1039,6 +1039,20 @@ export function Composer(props?: {
   const s = props?.store ?? primaryComposerStore;
   const throwSurface = s.throwSurface ?? primarySmsThrowSurface;
   const personaName = () => (props?.personaName ? props.personaName() : s.personaName?.());
+  const mobileRow = usesMobileComposerRow();
+  /**
+   * A personal agent's composer is a message bar, as a phone's is: one capsule
+   * with a round `+` at its left and the send at its right, its words between
+   * them. Nothing else rides in it — the engine, the model and how far it
+   * thinks are the identity's (`PersonaHeader`), chosen on the avatar over the
+   * conversation, and attachments already stand on the capsule as a tray.
+   */
+  const messageBar = () => Boolean(personaName());
+  const desktopIsland = () => platform.desktop && !mobileRow;
+  const desktopMessageBar = () => desktopIsland() && messageBar();
+  const desktopCoding = () => desktopIsland() && !messageBar();
+  const composerInputLineHeight = () => inputLineHeight(desktopMessageBar());
+  const composerInputType = () => (desktopMessageBar() ? `${readingType()} ${bubbleLeading()}` : readingType());
   let input: InputRef | undefined;
   let selection = { start: 0, end: 0 };
   const caretPos = signal(0);
@@ -1046,7 +1060,7 @@ export function Composer(props?: {
   const inputFocused = signal(Boolean((s.autoFocus ?? true) && s.isActive() && s.isFocused() && !s.failed()));
   const caretBounds = signal<Bounds | undefined>(undefined);
   let trackedDraft = untracked(s.draft);
-  const height = signal(inputLineHeight());
+  const height = signal(composerInputLineHeight());
   const inputWidth = signal(0);
   /** An input method's marked text shows in the field while `draft` is still empty; the hint stays away for it. */
   const composing = signal(false);
@@ -1091,27 +1105,15 @@ export function Composer(props?: {
   );
   const statusLine = () => Object.values(s.extensionStatuses?.() ?? {}).join("  ·  ");
   const shownStatus = keepLast(() => statusLine() || undefined, "");
-  const mobileRow = usesMobileComposerRow();
   const showStop = () => working() && (!hasText() || s.stopping?.() === true);
   const mobileEmbeddedAction = () => mobileRow && (showStop() || hasText());
-  /**
-   * A personal agent's composer is a message bar, as a phone's is: one capsule
-   * with a round `+` at its left and the send at its right, its words between
-   * them. Nothing else rides in it — the engine, the model and how far it
-   * thinks are the identity's (`PersonaHeader`), chosen on the avatar over the
-   * conversation, and attachments already stand on the capsule as a tray.
-   */
-  const messageBar = () => Boolean(personaName());
-  const desktopIsland = () => platform.desktop && !mobileRow;
-  const desktopMessageBar = () => desktopIsland() && messageBar();
-  const desktopCoding = () => desktopIsland() && !messageBar();
   const inputRestHeight = () =>
     desktopMessageBar()
-      ? Math.max(MESSAGE_BAR_ISLAND_HEIGHT, inputLineHeight() + 14)
+      ? Math.max(MESSAGE_BAR_ISLAND_HEIGHT, composerInputLineHeight() + 14)
       : Math.max(MIN_HEIGHT, Math.ceil((MIN_HEIGHT * readingSize()) / FONT_SIZES.reading.default));
   const messageBarRadius = () => (desktopMessageBar() ? MESSAGE_BAR_CAPSULE_RADIUS : Math.round(inputRestHeight() / 2 + 8));
   const messageBarActionInset = () => inputRestHeight() / 2 - 6;
-  const inputVerticalPadding = () => (messageBar() ? Math.max(0, (inputRestHeight() - inputLineHeight()) / 2) : 0);
+  const inputVerticalPadding = () => (messageBar() ? Math.max(0, (inputRestHeight() - composerInputLineHeight()) / 2) : 0);
   const attachMenuOpen = signal(false);
   const hasAttachMenu = () => Boolean(props?.onAttachImage && props?.onAttachFile);
   const inputOptions = signal<ComposerOptionsPage | undefined>(undefined);
@@ -1131,7 +1133,7 @@ export function Composer(props?: {
   const maxInputHeight = () => (platform.desktop ? MAX_HEIGHT
     : shortChatKeyboardViewport() ? (mobileRow ? 2 * Math.ceil(readingTypeLineHeight() * fontScale()) : inputRestHeight())
     : keyboardFrame().height > 0 ? 140 : 180);
-  const mobileFieldMetrics = () => mobileComposerFieldMetrics(height(), inputLineHeight(), maxInputHeight());
+  const mobileFieldMetrics = () => mobileComposerFieldMetrics(height(), composerInputLineHeight(), maxInputHeight());
   const inputFrameHeight = () => {
     if (mobileRow) return mobileFieldMetrics().inputHeight;
     const content = Math.ceil(height());
@@ -1140,7 +1142,7 @@ export function Composer(props?: {
     // counted a second time inside the editor. Its lane still grows from the same
     // 32pt rest field by whole lines.
     if (messageBar() && !platform.desktop) {
-      return Math.max(inputLineHeight(), Math.min(maxInputHeight() - 2 * inputVerticalPadding(), content));
+      return Math.max(composerInputLineHeight(), Math.min(maxInputHeight() - 2 * inputVerticalPadding(), content));
     }
     return Math.max(inputRestHeight(), Math.min(maxInputHeight(), content + 2 * inputVerticalPadding()));
   };
@@ -1218,11 +1220,11 @@ export function Composer(props?: {
   const messageCaretRect = computed(() => {
     if (!showMessageCaret()) return undefined;
     const bounds = caretBounds();
-    const caretHeight = Math.min(readingSize(), inputLineHeight());
+    const caretHeight = Math.min(readingSize(), composerInputLineHeight());
     if (!bounds) {
       return {
         left: 2,
-        top: inputVerticalPadding() + (inputLineHeight() - caretHeight) / 2,
+        top: inputVerticalPadding() + (composerInputLineHeight() - caretHeight) / 2,
         width: COMPOSER_CARET_WIDTH,
         height: caretHeight,
       };
@@ -1284,7 +1286,7 @@ export function Composer(props?: {
       selectionCollapsed.set(true);
       caretPos.set(draft.length);
       if (!draft) {
-        height.set(inputLineHeight());
+        height.set(composerInputLineHeight());
         caretBounds.set(undefined);
       }
     }
@@ -1864,7 +1866,7 @@ export function Composer(props?: {
         disabled={s.failed()}
         accessibilityLabel={s.inputLabel ?? tr("Message", "消息")}
         caret={composerUsesNativeCaret(platform.desktop, messageBar())}
-        class={`${mobileRow ? "ml-3.5 mr-11" : messageBar() ? "mr-8 pl-0.5" : compactLayout() ? "mx-3.5 mt-3" : "ml-4 mr-9 mt-4"} ${readingType()} text-foreground caret-brand`}
+        class={`${mobileRow ? "ml-3.5 mr-11" : messageBar() ? "mr-8 pl-0.5" : compactLayout() ? "mx-3.5 mt-3" : "ml-4 mr-9 mt-4"} ${composerInputType()} text-foreground caret-brand`}
         style={{ height: inputFrameHeight(), ...(messageBar() && platform.desktop ? { paddingTop: inputVerticalPadding(), paddingBottom: inputVerticalPadding() } : {}) }}
       />
       {/* The host's insertion-point rect is already in the scrolled input's space;
@@ -1891,7 +1893,7 @@ export function Composer(props?: {
           integer offsets under the dock's transform and visibly steps a frame late. */}
       <If when={showPlaceholder()}>
         <View class={`pointer-events-none absolute ${mobileRow ? (mobileEmbeddedAction() ? "right-11" : "right-3.5") : "right-9"} ${placeholderClass()}`}>
-          <Text testID={messageBar() ? "composer-placeholder" : undefined} class={`truncate ${readingType()} text-muted-foreground/80`}>{placeholder()}</Text>
+          <Text testID={messageBar() ? "composer-placeholder" : undefined} class={`truncate ${composerInputType()} text-muted-foreground/80`}>{placeholder()}</Text>
         </View>
       </If>
       <If when={mobileEmbeddedAction()}>
@@ -1982,7 +1984,7 @@ export function Composer(props?: {
                     ? `mb-2 flex-row items-center justify-between gap-2 overflow-hidden rounded-[18px] ${GLASS_ISLAND_SURFACE} px-3.5 py-2`
                     : `mx-4 -mb-2 flex-row items-center justify-between gap-2 overflow-hidden rounded-t-2xl corner-squircle ${COMPOSER_TRAY_SURFACE} px-3.5 py-2`
                 }
-                style={desktopIsland() ? glassDuringResize(GLASS_ISLAND_STYLE) : glassDuringResize(GLASS_REGULAR)}
+                style={desktopIsland() ? composerSurfaceGlass(true) : glassDuringResize(GLASS_REGULAR)}
               >
                 <View class="min-w-0 flex-1 flex-row items-center gap-2">
                   <Icon name="message" size={14} tone="brand-text" />

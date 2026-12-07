@@ -436,7 +436,7 @@ export function UpdateCard() {
     }
   };
 
-  const dismissable = () => phase() === "available" || phase() === "ready";
+  const secondaryLabel = () => (phase() === "downloading" || phase() === "installing" ? tr("Hide", "隐藏") : tr("Later", "稍后"));
 
   /**
    * The block's word by phase — one seat over the track's end for all of them,
@@ -467,7 +467,7 @@ export function UpdateCard() {
   return (
     <FloatingLayer
       open={appUpdateVisible()}
-      onClose={() => { if (dismissable()) dismissAppUpdate(); }}
+      onClose={dismissAppUpdate}
       closeLabel={tr("Dismiss", "关闭")}
       panelClass="overflow-hidden rounded-[22px]"
       testID="update-card-layer"
@@ -487,9 +487,7 @@ export function UpdateCard() {
             <Text class={`shrink ${uiType("base")} font-semibold text-foreground`}>{title()}</Text>
             <Text class={`${uiType("xs")} text-muted-foreground`}>{subtitle()}</Text>
           </View>
-          <If when={dismissable()}>
-            <IconButton icon="x" size="sm" label={tr("Dismiss", "关闭")} tooltip={false} onPress={dismissAppUpdate} />
-          </If>
+          <IconButton testID="update-card-close" icon="x" size="sm" label={tr("Dismiss", "关闭")} tooltip={false} onPress={dismissAppUpdate} />
         </View>
 
         <If when={notes()}>
@@ -523,9 +521,7 @@ export function UpdateCard() {
             <Pip size={PIP_W} mood={mood()} still={!motionActive()} />
           </View>
           <View class="absolute flex-row items-center gap-2" style={{ right: SEAT_INSET, bottom: BLOCK_BOTTOM }}>
-            <If when={dismissable()}>
-              <Button label={tr("Later", "稍后")} variant="ghost" size="sm" onPress={dismissAppUpdate} />
-            </If>
+            <Button label={secondaryLabel()} variant="ghost" size="sm" onPress={dismissAppUpdate} />
             <View style={[{ transformOrigin: "center bottom" }, bump.style]}>
               <If when={action()?.disabled}>
                 <Button testID="update-card-action" label={action()!.label} variant="primary" size="sm" class="w-28" disabled onPress={() => {}} />

@@ -377,7 +377,14 @@ export interface UserBubbleMetrics {
  * approximated by the available inner width, so the resulting target is biased
  * left of the real right-aligned slot rather than past it.
  */
-export function estimateUserBubbleMetrics(text: string, maxOuterWidthPt: number, fontScale = 1, folded = false): UserBubbleMetrics {
+export function estimateUserBubbleMetrics(
+  text: string,
+  maxOuterWidthPt: number,
+  fontScale = 1,
+  folded = false,
+  lineHeight = Math.round(20 * fontScale),
+  verticalPadding = 14,
+): UserBubbleMetrics {
   const innerMax = Math.max(40, maxOuterWidthPt - 28);
   let widest = 0;
   let lines = 0;
@@ -390,7 +397,7 @@ export function estimateUserBubbleMetrics(text: string, maxOuterWidthPt: number,
   const chevron = folded && lines > USER_FOLD_LINES ? 22 : 0;
   return {
     width: Math.min(maxOuterWidthPt, widest + 28),
-    height: shownLines * 22 * fontScale + 16 + chevron,
+    height: shownLines * lineHeight + verticalPadding + chevron,
     lines,
   };
 }

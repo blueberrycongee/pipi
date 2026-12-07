@@ -1,6 +1,19 @@
 import { expect, test } from "nsh/test";
 import { FONT_SIZES, resetFontSizes, setFontSize } from "../store/prefs";
-import { readingLeading, readingType, uiHeight, uiIconSize, uiMinHeight, uiRowHeight, uiType } from "./typography";
+import {
+  bubbleLeading,
+  bubbleLineHeight,
+  bubbleType,
+  inlineCodeSize,
+  readingLeading,
+  readingLineHeight,
+  readingType,
+  uiHeight,
+  uiIconSize,
+  uiMinHeight,
+  uiRowHeight,
+  uiType,
+} from "./typography";
 
 test("default 13pt interface size emits original Tailwind tokens verbatim", () => {
   resetFontSizes();
@@ -44,17 +57,51 @@ test("interface scale preserves type ladder, row heights, and title bar ceiling 
   }
 });
 
-test("reading body line height is explicit points and follows the reading scale", () => {
+test("reading body line height is explicit integer points and follows the reading scale", () => {
   resetFontSizes();
   expect(readingType()).toBe("text-md");
-  expect(readingLeading()).toBe("leading-[22.75px]");
-  expect(readingLeading("sm")).toBe("leading-[19.5px]");
+  expect(readingLineHeight()).toBe(23);
+  expect(readingLeading()).toBe("leading-[23px]");
+  expect(readingLeading("sm")).toBe("leading-[20px]");
 
   try {
     setFontSize("reading", 18);
     expect(readingType()).toBe("text-[18px]/[1.57]");
-    expect(readingLeading()).toBe("leading-[29.25px]");
-    expect(readingLeading("sm")).toBe("leading-[24.375px]");
+    expect(readingLineHeight()).toBe(29);
+    expect(readingLeading()).toBe("leading-[29px]");
+    expect(readingLeading("sm")).toBe("leading-[24px]");
+  } finally {
+    resetFontSizes();
+  }
+});
+
+test("bubble typography uses the compact integer 14pt/20px chat grid across the reading scale", () => {
+  resetFontSizes();
+  expect(bubbleLineHeight()).toBe(20);
+  expect(bubbleLeading()).toBe("leading-[20px]");
+  expect(bubbleType()).toBe("text-md leading-[20px]");
+  expect(inlineCodeSize()).toBe(12);
+
+  const expected: Record<number, { bubble: number; reading: number; code: number }> = {
+    12: { bubble: 17, reading: 20, code: 10 },
+    13: { bubble: 19, reading: 21, code: 11 },
+    14: { bubble: 20, reading: 23, code: 12 },
+    15: { bubble: 21, reading: 24, code: 13 },
+    16: { bubble: 23, reading: 26, code: 14 },
+    18: { bubble: 26, reading: 29, code: 15 },
+    20: { bubble: 29, reading: 33, code: 17 },
+    22: { bubble: 31, reading: 36, code: 19 },
+  };
+  try {
+    for (const [size, want] of Object.entries(expected).map(([size, want]) => [Number(size), want] as const)) {
+      setFontSize("reading", size);
+      expect(bubbleLineHeight()).toBe(want.bubble);
+      expect(readingLineHeight()).toBe(want.reading);
+      expect(inlineCodeSize()).toBe(want.code);
+      expect(Number.isInteger(bubbleLineHeight())).toBe(true);
+      expect(Number.isInteger(readingLineHeight())).toBe(true);
+    }
+    expect(bubbleType()).toBe("text-[22px]/[1.57] leading-[31px]");
   } finally {
     resetFontSizes();
   }

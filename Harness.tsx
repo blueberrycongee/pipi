@@ -15,7 +15,7 @@
 // `harness.distinct` gives each saved session a history of its own, so a switch shows.
 // `harness.long` ends each saved session's history on a reply longer than the window, so where it lands shows.
 // `harness.cut` opens each saved session's history on turns that got no answer (steered, stopped, failed).
-// `harness.then` (`"<ms>:<session file>"`, `"<ms>:<file>@<folder>"`, `"<ms>:new"`, `"<ms>:tab:<n>"` or
+// `harness.then` (`"<ms>:<session file>"`, `"<ms>:<file>@<folder>"`, `"<ms>:new"`, `"<ms>:doc:<path>"`, `"<ms>:tab:<n>"` or
 // `"<ms>:closetab:<n>"` — the strip's nth tab shown or closed — `"<ms>:focuspane:split"` the focused pane moved without the keyboard — `;`-separated) changes session on
 // its own that long after boot: a test films the change from its first frame, which a
 // `press` (it resolves once the app is quiet) hides.
@@ -25,6 +25,7 @@
 // `harness.remote` chooses the remote access daemon (Settings → Devices): `"request"` has a phone of the account
 // ask to be let in as the scripted one starts; `"real"` runs the real `sidecar/remote-host.mjs`, its state under
 // the system's temporary directory in the folder `harness.remoteDir` names, so a test can pair a phone with it.
+// `harness.titleBarArea` (JSON `{left,right,height}`) supplies the Windows/Linux caption geometry headless desktops do not report.
 // `harness.wallpaper` (JSON: `{}`, or `{ "path": "<absolute path>", "width": …, "height": …,
 // "kind": "video"|"shader", "preset": "jelly" }`) lays a wallpaper:
 // the repository's own picture, or any image on disk — a wallpaper is a file, and a test cannot name one here.
@@ -62,10 +63,11 @@ import { bootEvents, boot, newSession, openSession, send, setBootProbeEnabled, s
 import { backend as machine, useBackend } from "./store/backend";
 import { setMobileBetaUnlockedForTests } from "./store/mobile-beta";
 import { loadRemoteAccess } from "./store/remote-access";
-import { closeTab, docWatchProbe, openTabs, selectTab, tabId } from "./store/tabs";
+import { closeTab, docWatchProbe, openDocTab, openTabs, selectTab, tabId } from "./store/tabs";
 import { focusPane, startSplitDrag, workspaceBounds } from "./store/split";
 import { beginMeasuredPipReply } from "./views/PipMessageLayers";
 import { env } from "./lib/env";
+import { _setTitleBarAreaOverrideForTest } from "./lib/layout";
 import { glassDuringResize, resizeBurstActive } from "./lib/resize";
 import { transcriptMaskMetrics } from "./lib/scroll-mask";
 import { GLASS_REGULAR, PAGE_GLASS } from "./ui/styles";
@@ -129,6 +131,8 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
   }
   const trace = await Storage.getItem("harness.trace");
   if (trace) enableMotionTrace();
+  const titleBarArea = await Storage.getItem("harness.titleBarArea");
+  if (titleBarArea) _setTitleBarAreaOverrideForTest(JSON.parse(titleBarArea));
   const prefsDebounceRaw = await Storage.getItem("harness.prefsDebounce");
   setPrefsPersistDebounceForTest(prefsDebounceRaw !== null ? Number(prefsDebounceRaw) : 0);
   const startDelay = Number((await Storage.getItem("harness.startDelay")) ?? 0);
@@ -337,7 +341,10 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
     setTimeout(() => {
       if (target === "new") void newSession();
       else if (target.startsWith("tab:")) selectTab(openTabs()[Number(target.slice(4))]);
-      else if (target.startsWith("closetab:")) closeTab(tabId(openTabs()[Number(target.slice(9))]));
+      else if (target.startsWith("doc:")) {
+        const path = target.slice(4);
+        openDocTab(path);
+      } else if (target.startsWith("closetab:")) closeTab(tabId(openTabs()[Number(target.slice(9))]));
       else if (target === "music:on" || target === "music:off") fakeAudioHarness.setPlaying?.(target === "music:on");
       else if (target.startsWith("draft:")) setDraft(target.slice(6).replace(/\\n/g, "\n"));
       else if (target.startsWith("send:")) {

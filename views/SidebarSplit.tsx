@@ -1,6 +1,7 @@
 import { Animated, cleanup, type CompositeAnimation, createAnimatedValue, effect, type JSX, platform, reduceMotion, signal, untracked, View, type ViewRef } from "nsh";
 import { tr } from "../lib/i18n";
-import { compactLayout, SIDEBAR_RAIL_WIDTH, TITLE_BAR_HEIGHT, titleBarArea, trafficLightsOffset } from "../lib/layout";
+import { compactLayout, SIDEBAR_RAIL_WIDTH, titleBarArea, trafficLightsOffset } from "../lib/layout";
+import { compactDrawerTopPadding } from "../lib/platform-chrome";
 import { glassDuringResize } from "../lib/resize";
 import { conversationKey, currentView, isRunning, wallpaper } from "../store/app";
 import {
@@ -448,10 +449,20 @@ export function SidebarSplit(props: { children: JSX.Element }) {
         open={sidebarDrawerOpen}
         onOpenChange={setSidebarDrawerOpen}
         drawerClass={sidebarSurface()}
-        drawerStyle={WALLPAPER_FROST ? SIDEBAR_GLASS : undefined}
+        drawerStyle={WALLPAPER_FROST && (IS_MAC || wallpaper()) ? glassDuringResize(SIDEBAR_GLASS) : undefined}
         drawer={
-          <View class="flex-1" style={{ paddingTop: narrow() ? TITLE_BAR_HEIGHT : 0 }}>
-            <Sidebar inDrawer />
+          <View class="min-h-0 flex-1">
+            <If when={compactDrawerTopPadding(narrow()) > 0}>
+              <View
+                testID="sidebar-drawer-titlebar"
+                desktop={{ windowDrag: true }}
+                class="shrink-0"
+                style={{ height: compactDrawerTopPadding(narrow()) }}
+              />
+            </If>
+            <View class="min-h-0 flex-1">
+              <Sidebar inDrawer />
+            </View>
           </View>
         }
       >
