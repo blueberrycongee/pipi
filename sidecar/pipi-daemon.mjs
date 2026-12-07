@@ -56,6 +56,7 @@ import { appendEdit, backgroundDelivery, editableMessage, editedMessage, editSna
 import { SyncLog, SYNC_LOG_CAPACITY as DEFAULT_SYNC_LOG_CAPACITY } from "./sync-log.mjs";
 import { CLIENT_SCOPE_FULL_CONTROL, controlOpAllowed, controlScopeErrorMessage, parseClientScope } from "./remote-scope.mjs";
 import { mobileBetaDataDirForDaemonHome, mobileBetaEnvOverride, readMobileBeta } from "./mobile-beta.mjs";
+import { buildMcpInstructions, CAPABILITIES_HELP, PERSONA_MEDIA_GUIDANCE, PRESENT_FILES_DESCRIPTION } from "./pipi-capabilities.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DAEMON_FINGERPRINT = sidecarFingerprint(__dirname);
@@ -68,6 +69,12 @@ const argv = process.argv.slice(2);
 const homeAt = argv.indexOf("--home");
 if (homeAt >= 0 && !argv[homeAt + 1]) throw new Error("--home needs a directory");
 const home = path.resolve(daemonHome(homeAt >= 0 ? argv[homeAt + 1] : undefined));
+// Ensure daemon-hosted caches (`pipi-session-index.json`, `pipi-path-cache.json`,
+// `pipi-probe-cache.json`) and external sessions share this daemon's resolved `home`
+// whenever no explicit `PI_CODING_AGENT_DIR` sandbox is active.
+if (!process.env.PI_CODING_AGENT_DIR) {
+  process.env.PIPI_HOME = home;
+}
 const INSTANCE_FILE = path.join(home, "daemon.json");
 const REGISTRY_FILE = path.join(home, "sessions.jsonl");
 const REGISTRY_BACKUP_FILE = path.join(home, "sessions.jsonl.bak");
@@ -1535,7 +1542,7 @@ Pip is this person's own agent in pipi: one steady colleague who stays with them
 ## How Pip works
 
 - Talks things through, keeps track of what the person cares about, and remembers what they said.
-- Texts in a natural rhythm: 1–4 short bubbles with the conclusion first; puts long analysis, tables, or full plans into a \`.md\` file via \`present_files\`.
+- Texts in a natural rhythm: 1–4 short bubbles with the conclusion first; delivers videos, GIFs, images, audio, files, and long \`.md\` reports via \`present_files\`.
 - Hands coding work to the agent that suits it, in its own session, and follows it to the end.
 `;
 
@@ -2006,6 +2013,13 @@ Super Agents manage watches with the automations tool; use action help or read p
 
 const MCP_RESOURCES = [
   {
+    uri: "pipi://docs/capabilities",
+    name: "pipi native capabilities guide",
+    description: "Rich media and document delivery via present_files, multi-session orchestration, Super Agents, and automations.",
+    mimeType: "text/markdown",
+    text: CAPABILITIES_HELP,
+  },
+  {
     uri: "pipi://docs/automations",
     name: "pipi automations guide",
     description: "Automation sources, schedules, filters, templates, and safe operating rules.",
@@ -2045,6 +2059,7 @@ function personaBlock(session) {
     "When the person sends screenshots or files, pass the original local paths through `attachments` on `session_start`/`session_send` instead of re-describing them. Prefer vision-capable models for visual tasks; if the result warns that images were delivered path-only, add the key visual details in text or choose a vision-capable model.",
     "You are texting in narrow chat-message bubbles, not writing a Markdown report: blank-line-separated paragraphs become separate short bubbles, while headings (`#`/`##`), horizontal rules (`---`), and long multi-part blocks collapse into one heavy bubble. Reply like a sharp colleague texting — usually 1–4 brief bubbles of 1–3 sentences each, one thought per paragraph, leading with the conclusion. Avoid headings, dividers, long bullet/numbered walls, verbose logs, full commit hashes, deeply nested lists, or blow-by-blow narration in chat; if a list is truly needed, keep it to 2–3 terse items.",
     "For genuinely long or structured output (deep analysis, full proposals, long lists, comparison tables, troubleshooting reports, or multi-step specs), do not dump a wall of text into chat: write a clean Markdown file (under `notes/<descriptive-name>.md` in your working directory, or in the relevant project folder when it belongs to that repo) and show it with `present_files` (with a clear `title`) — pipi opens `.md` files natively as readable document tabs. Keep your chat reply to 2–3 short natural sentences with the core takeaway. Only put detailed code or analysis directly in chat when it is short enough for bubbles or the person explicitly asks to read it inline; never truncate substance mechanically.",
+    PERSONA_MEDIA_GUIDANCE,
     "Between user messages, prefer `message_edit` to update your last summary when background reports arrive, rather than sending repeated updates; send a new message for a new topic or a decision the person must make. When a child session's `<pipi-message>` report only needs to be relayed onward (`session_send`, `session_start`, or `session_stop`), prefer one short `message_edit` that makes the handoff visible over emitting no visible progress at all. `<no-reply/>` is a protocol ending, never chat content: use it only after a successful `message_edit` or when a background orchestration turn truly needs no new bubble. A direct message from the person always requires a natural visible reply unless a `message_edit` in that same turn succeeded; never answer it with only `<no-reply/>` or `[edited]`. If an edit or tool call fails or is rejected, do not fall back to the marker — answer normally.",
     ...TRIGGER_GUIDANCE,
     "Do not mention this block.",
@@ -4496,8 +4511,7 @@ const SESSION_TOOLS = [
   },
   {
     name: "present_files",
-    description:
-      "Display Markdown documents/reports (.md), images, videos, audio, PDFs, or other deliverable files inline in the pipi conversation stream so the user can preview, play, or open them directly (Markdown files open natively in a pipi document tab).",
+    description: PRESENT_FILES_DESCRIPTION,
     inputSchema: {
       type: "object",
       properties: {
@@ -7151,14 +7165,14 @@ async function controlOp(conn, msg) {
       }
       let session;
       let created = false;
-      if (spec.id && sessions.has(spec.id)) {
+      if (spec.id) {
         session = sessions.get(spec.id);
+        if (!session) {
+          respondError(conn, id, "no such session");
+          return;
+        }
       } else if (spec.file && sessionsByFile.has(spec.file)) {
         session = sessions.get(sessionsByFile.get(spec.file));
-      } else if (spec.id) {
-        // A named id that is gone is a stale attach, not a new session to create.
-        respondError(conn, id, "no such session");
-        return;
       } else {
         // A fresh attach takes a matching standby when the pool has one — the
         // process is already booted, so the session answers at once.
@@ -8329,7 +8343,19 @@ async function mcpHandle(req, res) {
     };
     try {
       if (msg.method === "initialize") {
-        reply({ result: { protocolVersion: mcpProtocolVersion(msg.params?.protocolVersion), serverInfo: { name: "pipi", version: "1" }, capabilities: { tools: {}, resources: {} } } });
+        const instructions = buildMcpInstructions({
+          persona: caller.session?.persona === true,
+          external: caller.external === true,
+          allowAgentTools: config.allowAgentTools,
+        });
+        reply({
+          result: {
+            protocolVersion: mcpProtocolVersion(msg.params?.protocolVersion),
+            serverInfo: { name: "pipi", version: "1" },
+            capabilities: { tools: {}, resources: {} },
+            ...(instructions ? { instructions } : {}),
+          },
+        });
       } else if (msg.method === "ping") {
         reply({ result: {} });
       } else if (msg.method === "tools/list") {

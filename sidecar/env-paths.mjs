@@ -339,7 +339,7 @@ function loginShellRcState() {
   return `${process.platform}\u0000${shell}\u0000${zdot}\u0000${state}`;
 }
 
-const loginShellCachePath = () => path.join(agentDirPath(), "pipi-path-cache.json");
+const loginShellCachePath = () => path.join(pipiStateDir(), "pipi-path-cache.json");
 /** A persisted login PATH is a cache, not truth: a toolchain switch must be found within a day at most. */
 const LOGIN_PATH_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const LOGIN_PATH_CACHE_VERSION = 3;
@@ -621,6 +621,50 @@ export function resolveMcpStdioCommand({
 
 export function agentDirPath() {
   return process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent");
+}
+
+const platformPathApi = (platform) => (platform === "win32" ? path.win32 : path.posix);
+
+function resolvedHomeDir(env = process.env, platform = process.platform) {
+  const fromEnv = platform === "win32" ? env.USERPROFILE || env.HOME : env.HOME || env.USERPROFILE;
+  return fromEnv || os.homedir() || ".";
+}
+
+/**
+ * pipi's own per-user application data container (matches `desktopAppDaemonHome`
+ * parent in `daemon-client.mjs` and `mobile-beta.mjs`, with zero circular imports):
+ * - macOS:   `~/Library/Application Support/dev.pipi.app`
+ * - Windows: `%APPDATA%/dev.pipi.app`
+ * - Linux:   `${XDG_DATA_HOME:-~/.local/share}/dev.pipi.app`
+ */
+export function defaultPipiAppDataDir(platform = process.platform, env = process.env) {
+  const api = platformPathApi(platform);
+  const homeDir = resolvedHomeDir(env, platform);
+  if (platform === "darwin") return api.join(homeDir, "Library", "Application Support", "dev.pipi.app");
+  if (platform === "win32") return api.join(env.APPDATA || api.join(homeDir, "AppData", "Roaming"), "dev.pipi.app");
+  return api.join(env.XDG_DATA_HOME || api.join(homeDir, ".local", "share"), "dev.pipi.app");
+}
+
+/** pipi's default daemon home inside its own platform application container. */
+export function defaultPipiDaemonHome(platform = process.platform, env = process.env) {
+  return platformPathApi(platform).join(defaultPipiAppDataDir(platform, env), "daemon");
+}
+
+/**
+ * Directory where pipi stores its own caches (`pipi-path-cache.json`,
+ * `pipi-probe-cache.json`, `pipi-session-index.json`, `pipi-session-index.delta.jsonl`).
+ *
+ * Precedence:
+ * 1. Explicit `PI_CODING_AGENT_DIR` (honors dev/test sandboxing).
+ * 2. Explicit `PIPI_HOME` (honors daemon/CLI home overrides).
+ * 3. `defaultPipiDaemonHome()` — inside `dev.pipi.app/daemon`, NEVER creating `~/.pi/agent/`.
+ */
+export function pipiStateDir(env = process.env, platform = process.platform) {
+  const explicitAgent = env.PI_CODING_AGENT_DIR?.trim();
+  if (explicitAgent) return platformPathApi(platform).resolve(explicitAgent);
+  const explicitHome = env.PIPI_HOME?.trim();
+  if (explicitHome) return platformPathApi(platform).resolve(explicitHome);
+  return defaultPipiDaemonHome(platform, env);
 }
 
 /** Reads `<agent-dir>/auth.json` safely without throwing when absent. */
@@ -1257,13 +1301,48 @@ function readWindowsSystemProxy() {
   return out;
 }
 
-export function externalSessionsDir(cwd) {
-  const base =
-    process.env.PI_CODING_AGENT_SESSION_DIR ||
-    path.join(agentDirPath(), "pipi-external-sessions");
+function externalSessionSlug(cwd) {
   const hash = crypto.createHash("sha1").update(path.resolve(cwd)).digest("hex").slice(0, 14);
   const slug = path.basename(cwd).replace(/[^a-zA-Z0-9._-]+/g, "-") || "root";
-  return path.join(base, `${slug}-${hash}`);
+  return `${slug}-${hash}`;
+}
+
+/**
+ * Root directory for new external-agent session transcripts.
+ *
+ * Precedence:
+ * 1. Explicit `PI_CODING_AGENT_SESSION_DIR` (exact existing override).
+ * 2. Explicit `PI_CODING_AGENT_DIR` → `<PI_CODING_AGENT_DIR>/pipi-external-sessions` (preserves dev/test sandboxing).
+ * 3. Explicit `PIPI_HOME` → `<PIPI_HOME>/external-sessions`.
+ * 4. `defaultPipiDaemonHome()` → `<dev.pipi.app/daemon>/external-sessions` (zero `~/.pi/` pollution).
+ */
+export function externalSessionsBase(env = process.env, platform = process.platform) {
+  const api = platformPathApi(platform);
+  if (env.PI_CODING_AGENT_SESSION_DIR?.trim()) return api.resolve(env.PI_CODING_AGENT_SESSION_DIR.trim());
+  if (env.PI_CODING_AGENT_DIR?.trim()) return api.join(api.resolve(env.PI_CODING_AGENT_DIR.trim()), "pipi-external-sessions");
+  if (env.PIPI_HOME?.trim()) return api.join(api.resolve(env.PIPI_HOME.trim()), "external-sessions");
+  return api.join(defaultPipiDaemonHome(platform, env), "external-sessions");
+}
+
+/**
+ * Legacy `~/.pi/agent/pipi-external-sessions` root (read-only backward compatibility
+ * for pre-v0.2.92 transcripts; callers must never create this directory on write).
+ */
+export function legacyExternalSessionsBase(env = process.env, platform = process.platform) {
+  const api = platformPathApi(platform);
+  if (env.PI_CODING_AGENT_SESSION_DIR?.trim()) return api.resolve(env.PI_CODING_AGENT_SESSION_DIR.trim());
+  const agentDir = env.PI_CODING_AGENT_DIR?.trim()
+    ? api.resolve(env.PI_CODING_AGENT_DIR.trim())
+    : api.join(resolvedHomeDir(env, platform), ".pi", "agent");
+  return api.join(agentDir, "pipi-external-sessions");
+}
+
+export function externalSessionsDir(cwd) {
+  return path.join(externalSessionsBase(), externalSessionSlug(cwd));
+}
+
+export function legacyExternalSessionsDir(cwd) {
+  return path.join(legacyExternalSessionsBase(), externalSessionSlug(cwd));
 }
 
 export async function ensureDir(dir) {

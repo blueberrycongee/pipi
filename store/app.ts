@@ -2624,7 +2624,9 @@ export async function hydrateEarlierRows(turnBatch = 20): Promise<boolean> {
   if (hydratingEarlier || !transcript.earlierAvailable) return false;
   const target = transcript;
   const represented = tailWindowMessageCounts.get(target);
-  const file = state()?.sessionFile ?? currentDaemonSession()?.file ?? ahead?.file;
+  // A tail shown ahead owns the paging cursor; the previous daemon can still
+  // be attached while the new transcript is already interactive.
+  const file = ahead?.transcript === target ? ahead.file : state()?.sessionFile ?? currentDaemonSession()?.file;
   if (represented === undefined || !file || !daemonClient) return false;
   hydratingEarlier = true;
   /** Publishes whatever was prepended; `grew` says whether rows were added. */
@@ -5250,7 +5252,10 @@ export async function removeAgentApiKey(agentId: string) {
 // ── Reading Active Agent's State ────────────────────────────────────────────
 
 async function refreshState() {
+  const source = client;
+  const mine = generation;
   const next = await request("get_state");
+  if (source !== client || mine !== generation) return undefined;
   state.set(next);
   if (Array.isArray(next.modelConfigs) && next.modelConfigs.length > 0) {
     cacheAgentModelConfigs(currentAgentId(), next.modelConfigs);
@@ -5555,8 +5560,10 @@ async function displayHistory(from: PiClient, agentId: string, tailMessages?: nu
  * only knows it once its own session is negotiated, which a switch must not wait on.
  */
 async function syncSession() {
-  if (!client) throw new PiError("history", tr("Agent is not running", "智能体未运行"));
-  const [, history] = await Promise.all([refreshState(), displayHistory(client, currentAgentId(), 60)]);
+  const source = client;
+  if (!source) throw new PiError("history", tr("Agent is not running", "智能体未运行"));
+  const [, history] = await Promise.all([refreshState(), displayHistory(source, currentAgentId(), 60)]);
+  if (source !== client) return;
   landHistory(history.messages, history.truncatedHead === true, history.historyWatermark);
   reportSessionFile();
   void refreshLevels();
@@ -5585,21 +5592,25 @@ function rememberCurrentSessionChoice(patch: { model?: { provider: string; id: s
  * keeps the model its own history recorded.
  */
 async function applySessionChoices(initialState?: SessionState, commit = true): Promise<SessionState | undefined> {
+  const source = client;
+  if (!source) return undefined;
   const choice = currentSessionChoice();
   // Compare against the fresh session's own state without flashing intermediate defaults on screen.
-  let known = initialState ?? (await request("get_state").catch(() => undefined));
+  let known = initialState ?? (await source.request("get_state").catch(() => undefined));
+  if (client !== source) return undefined;
   const wantedModel = choice?.model;
   if (wantedModel) {
     const found =
       models().find((m) => m.id === wantedModel.id && m.provider === wantedModel.provider) ?? models().find((m) => m.id === wantedModel.id);
     if (found && (known?.model?.id !== found.id || known?.model?.provider !== found.provider)) {
-      const chosen = await request("set_model", { provider: found.provider, modelId: found.id }).catch(() => undefined);
+      const chosen = await source.request("set_model", { provider: found.provider, modelId: found.id }).catch(() => undefined);
+      if (client !== source) return undefined;
       if (chosen) {
         // ACP model changes can also alter advertised `modelConfigs` or clamped effort;
         // other drivers return the full chosen model directly without needing another `get_state`.
         known =
           activeAgent().driver === "acp"
-            ? await request("get_state").catch(() => (known ? { ...known, model: chosen } : undefined))
+            ? await source.request("get_state").catch(() => (known ? { ...known, model: chosen } : undefined))
             : known
               ? { ...known, model: chosen }
               : undefined;
@@ -5609,23 +5620,28 @@ async function applySessionChoices(initialState?: SessionState, commit = true): 
   if (isPersonaSession()) {
     for (const [configId, value] of Object.entries(choice?.modelConfigs ?? {})) {
       if (!known?.modelConfigs?.some((cfg) => cfg.id === configId && cfg.currentValue !== value)) continue;
-      await request("set_model_config", { configId, value });
-      known = await request("get_state");
+      if (client !== source) return undefined;
+      await source.request("set_model_config", { configId, value });
+      known = await source.request("get_state");
     }
   }
   if (!commit) return known;
   await refreshLevels();
+  if (client !== source) return undefined;
   const resolved = await applyThinkingChoice(known, false);
-  if (resolved) state.set(resolved);
+  if (resolved && client === source) state.set(resolved);
   return resolved;
 }
 
 async function applyThinkingChoice(known: SessionState | undefined, commit = true): Promise<SessionState | undefined> {
+  const source = client;
   const wantedLevel = currentSessionChoice()?.thinkingLevel;
-  if (!wantedLevel || !known) return known;
+  if (!source || !wantedLevel || !known) return known;
   if ((!isPersonaSession() && !levels().includes(wantedLevel)) || wantedLevel === known.thinkingLevel) return known;
-  await request("set_thinking_level", { level: wantedLevel }).catch(() => undefined);
-  const next = isPersonaSession() ? await request("get_state") : { ...known, thinkingLevel: wantedLevel };
+  await source.request("set_thinking_level", { level: wantedLevel }).catch(() => undefined);
+  if (client !== source) return undefined;
+  const next = isPersonaSession() ? await source.request("get_state") : { ...known, thinkingLevel: wantedLevel };
+  if (client !== source) return undefined;
   if (commit && state()?.sessionId === known.sessionId) state.update((s) => s && { ...s, thinkingLevel: next.thinkingLevel });
   return next;
 }
@@ -7072,7 +7088,7 @@ export function openDaemonSession(sessionId: string) {
   if (
     (session.id === openDaemonId() && phase().name === "ready" && !isSwitching()) ||
     heading()?.daemonId === session.id ||
-    (session.file && heading()?.file === session.file)
+    (!heading()?.daemonId && session.file && heading()?.file === session.file)
   ) {
     setViewChat();
     focusComposer();
@@ -7082,11 +7098,8 @@ export function openDaemonSession(sessionId: string) {
     if (session.file) dirtyVisitedFiles.add(session.file);
     dirtyVisitedDaemons.add(session.id);
   }
-  if (session.file) {
-    void openSession(session.file, projectCwdOf(session.cwd, session));
-    return;
-  }
-  void switchInto(session.cwd, undefined, session.agentId, session.id);
+  if (session.file) markSessionRead(session.file);
+  void switchInto(session.cwd, session.file, session.agentId, session.id);
 }
 
 /**

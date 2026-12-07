@@ -36,7 +36,7 @@ import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
-import { agentDirPath } from "./env-paths.mjs";
+import { agentDirPath, externalSessionsBase, legacyExternalSessionsBase } from "./env-paths.mjs";
 import { connectDaemon } from "./daemon-client.mjs";
 import { sealPushPayload } from "./push-crypto.mjs";
 import { collectGitDiff } from "./git-diff.mjs";
@@ -1842,11 +1842,15 @@ function sessionFileTarget(file) {
   if (stat.isSymbolicLink() || !stat.isFile()) return undefined;
   const target = canonicalExistingPath(resolved);
   if (!target || !target.endsWith(".jsonl")) return undefined;
-  // Pi keeps `<agent-dir>/sessions/<cwd-slug>/*.jsonl`; the bridge keeps `<agent-dir>/pipi-external-sessions/…`
-  // — both move to PI_CODING_AGENT_SESSION_DIR when it is set. Nothing else under the agent dir is the device's.
+  // Pi keeps `<agent-dir>/sessions/<cwd-slug>/*.jsonl`; the bridge keeps
+  // `<pipi-home>/external-sessions/…` (and legacy `<agent-dir>/pipi-external-sessions/…`).
+  // All move to PI_CODING_AGENT_SESSION_DIR when it is set. Nothing else is the device's.
   const roots = [
-    process.env.PI_CODING_AGENT_SESSION_DIR || path.join(agentDirPath(), "sessions"),
-    process.env.PI_CODING_AGENT_SESSION_DIR || path.join(agentDirPath(), "pipi-external-sessions"),
+    ...new Set([
+      process.env.PI_CODING_AGENT_SESSION_DIR || path.join(agentDirPath(), "sessions"),
+      externalSessionsBase(),
+      legacyExternalSessionsBase(),
+    ]),
   ];
   const inside = roots.some((root) => {
     const realRoot = canonicalExistingPath(path.resolve(root));

@@ -1721,11 +1721,9 @@ export class DisplayProjector {
     const grown = rows.length > cache.rowRefs.length;
 
     let firstDiff = rows.length;
-    if (!grown && hint?.version !== undefined && cache.mutationVersion === hint.version) {
-      // Version equality is stronger than the array's original dirty range:
-      // once this frame has been projected, that range is already incorporated.
-      // Reusing the immutable publication on a warm switch therefore proves no
-      // row changed and avoids the O(history) reference scan altogether.
+    if (rows === cache.rowRefs && hint?.version !== undefined && cache.mutationVersion === hint.version) {
+      // Versions are local to a Transcript. A disk snapshot and the agent's
+      // authoritative replacement can have the same length and version.
       firstDiff = rows.length;
     } else if (hint?.dirtyIndex !== undefined && hint.prevRows === cache.rowRefs) {
       // A transcript-published dirty index is authoritative for the settled
@@ -2226,12 +2224,12 @@ export function stableDisplayRows(): (next: DisplayRow[]) => DisplayRow[] {
     const rows = reusableInput ? (next as DisplayRow[]) : next.slice();
     let at = 0;
     const shared = Math.min(next.length, lastLength);
-    const hintedDiff = inputChange;
     // Length is compared against the previous frame's own length: a reused
     // array was already resized in place before it reached us.
     let changed = next.length !== lastLength;
-    if (hintedDiff !== undefined && hintedDiff <= shared) at = hintedDiff;
-    else if (reusableInput) at = shared;
+    // A projector's tail hint describes its own prior frame. On a warm
+    // return that is not necessarily the frame this consumer last rendered.
+    if (next === lastInput && inputChange !== undefined && inputChange <= shared) at = inputChange;
     else while (at < shared && next[at] === lastInput![at]) at++;
     const firstDiff = at;
     for (; at < next.length; at++) {
@@ -2239,7 +2237,7 @@ export function stableDisplayRows(): (next: DisplayRow[]) => DisplayRow[] {
       const before = byId.get(row.id);
       const unchanged = before !== undefined && sameRow(before, row);
       rows[at] = unchanged ? before : row;
-      if (!unchanged || (!reusableInput && rows[at] !== last[at])) changed = true;
+      if (!unchanged || ((next !== lastInput || !reusableInput) && rows[at] !== last[at])) changed = true;
     }
     if (!changed) {
       lastInput = next;

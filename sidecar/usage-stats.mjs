@@ -21,7 +21,7 @@
 // last run instead of every byte of history.
 import fsp from "node:fs/promises";
 import path from "node:path";
-import { agentDirPath } from "./env-paths.mjs";
+import { agentDirPath, externalSessionsBase, legacyExternalSessionsBase } from "./env-paths.mjs";
 import { closeScanWorkerPool, indexEntries, loadIndex, mapLimit, saveIndex } from "./session-index.mjs";
 
 const ZERO = () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 });
@@ -91,8 +91,11 @@ async function collectSessionFiles() {
   // Pi session or an external one — the header decides, not the suffix.
   const seen = new Set();
   const bases = [
-    process.env.PI_CODING_AGENT_SESSION_DIR || path.join(agentDirPath(), "sessions"),
-    process.env.PI_CODING_AGENT_SESSION_DIR || path.join(agentDirPath(), "pipi-external-sessions"),
+    ...new Set([
+      process.env.PI_CODING_AGENT_SESSION_DIR || path.join(agentDirPath(), "sessions"),
+      externalSessionsBase(),
+      legacyExternalSessionsBase(),
+    ]),
   ];
   const files = [];
   for (const base of bases) {

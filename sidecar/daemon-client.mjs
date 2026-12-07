@@ -23,6 +23,7 @@ const DAEMON = path.join(__dirname, "pipi-daemon.mjs");
 
 const FINGERPRINT_FILES = [
   "pipi-daemon.mjs",
+  "pipi-capabilities.mjs",
   "mobile-beta.mjs",
   "daemon-client.mjs",
   "daemon-link.mjs",

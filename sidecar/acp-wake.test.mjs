@@ -12,10 +12,10 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { tempDir } from "../tests/node-temp.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BRIDGE = path.join(__dirname, "external-agent.mjs");
@@ -32,8 +32,7 @@ const FAST_TIMINGS = {
 };
 
 function startBridge(t, fakeEnv = {}) {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-acp-wake-"));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const home = tempDir("pipi-acp-wake-");
   const agyHome = path.join(home, "agy-home");
   fs.mkdirSync(agyHome, { recursive: true });
   const acpLog = fakeEnv.FAKE_ACP_LOG || path.join(home, "fake.jsonl");
@@ -139,6 +138,16 @@ const assistantTexts = (run) =>
   run
     .filter((r) => r.type === "message_end" && r.message.role === "assistant")
     .map((r) => r.message.content.filter((b) => b.type === "text").map((b) => b.text).join(""));
+
+test("a late update naming another ACP thread enters neither live output nor history", async (t) => {
+  const bridge = startBridge(t, { FAKE_ACP_FOREIGN_UPDATE: "1" });
+  await bridge.prompt("hello");
+  await bridge.settles(1);
+  const { data } = await bridge.send({ type: "get_messages" });
+  assert.match(JSON.stringify(data.messages), /bash finished/);
+  assert.doesNotMatch(JSON.stringify(data.messages), /FOREIGN REPLY/);
+  assert.doesNotMatch(textOf(bridge.records), /FOREIGN REPLY/);
+});
 
 test("a non-daemon background command keeps the run open across end_turn and outlasts slow model thinking", async (t) => {
   // Model takes 600ms (> 150ms post-usage debounce) after job 1 finishes before emitting its first token.

@@ -48,6 +48,7 @@ import {
   isRunning,
   isStopping,
   isSnapshotPending,
+  pendingSession,
   isSwitching,
   newSession,
   newSessionInWorkspace,
@@ -1119,6 +1120,7 @@ interface KeepAliveSurface {
   lockedHeight: number;
   lastFootEnd: number;
   scrollMode: Signal<ScrollMode>;
+  daemonId: Signal<string | undefined>;
   presence: PipPresenceScope;
   distanceFromEnd: number;
   lastY: number | undefined;
@@ -1471,7 +1473,16 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
   });
   /** What the pane is showing while a target surface is still settling underneath it. */
   const initialVisualScreen = untracked(screen);
-  const visualScreen = signal<Screen>(initialVisualScreen === "transcript" ? "starting" : initialVisualScreen);
+  const settledScreen = signal<Screen>(initialVisualScreen === "transcript" ? "starting" : initialVisualScreen);
+  const visualScreen = computed<Screen | "waiting">(() => {
+    const screen = settledScreen();
+    if (screen !== "transcript") return screen;
+    const target = pendingSession() ? headingDaemonSession() : currentDaemonSession();
+    const presented = surfaceMap.get(presentedSurfaceKey());
+    // A normal layout transition may hold the previous list while measuring.
+    // Never lend that list to a different Super Agent, even for the disk grace frame.
+    return target?.persona && presented?.presence.daemonId?.() !== target.id ? "waiting" : screen;
+  });
   /** A target transcript surface that is mounted and laid out, but not yet safe to present. */
   const coldTargetSurface = computed(() => {
     surfaceKeys();
@@ -1501,6 +1512,7 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
   });
   /** Persona record belonging to the surface the chrome is still presenting. */
   const visualPersonaSession = () => {
+    if (visualScreen() === "waiting") return headingDaemonSession() ?? currentDaemonSession();
     if (!visualPersona()) return undefined;
     const presented = surfaceMap.get(presentedSurfaceKey());
     if (presented) {
@@ -1541,8 +1553,8 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
     });
   };
   const displayRows = computed<ChatRow[]>(() => {
-    if ((isLeavingSession() || isSnapshotPending()) && shown.length > 0) return shown;
     const key = conversationKey();
+    if ((isLeavingSession() || isSnapshotPending()) && shownKey === key && shown.length > 0) return shown;
     ensureEntered(key);
     trackFoldState();
     trackRecallingUsers();
@@ -1780,7 +1792,7 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
       // The pane was dimmed out for a change that has now landed: its stage is not there to fade.
       const dimmedOut = wasLeaving;
       wasLeaving = leaving;
-      if (middle) {
+      if (middle && (on === "welcome" || on === "starting")) {
         clearTimeout(stageTimer);
         heroInstant.set(isSwitching());
         stage.set(on);
@@ -2524,7 +2536,7 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
       surface.settled.set(true);
       surface.opacity.set(1);
       presentedSurfaceKey.set(surface.key);
-      visualScreen.set("transcript");
+      settledScreen.set("transcript");
     });
   };
 
@@ -2714,18 +2726,18 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
   cleanup(() => void pane.stop());
 
   /** Presence fixed to one pooled surface; hidden surfaces never subscribe to the next conversation's persona identity. */
-  const makeSurfacePresence = (key: number, persona: boolean): PipPresenceScope => {
+  const makeSurfacePresence = (key: number, persona: boolean, daemonId: Signal<string | undefined>): PipPresenceScope => {
     const daemon = untracked(headingDaemonSession) ?? untracked(currentDaemonSession);
-    const daemonId = daemon?.id;
+    daemonId.set(daemon?.id);
     const owner = personaOwnerOfSession(daemon);
     const personaId = owner?.personaId ?? (persona ? untracked(activePersonaId) ?? "default" : undefined);
     const fallbackName = owner?.title ?? daemon?.title ?? (persona ? untracked(personaDisplayName) : "Pip");
     const fallbackAvatar = owner?.avatar ?? (persona ? untracked(personaAvatar) : undefined);
     const fallbackCoat = personaCoatForDaemonSession(daemon) ?? (persona ? untracked(activePersonaCoat) : undefined);
     const dormantStatus = untracked(pipLiveStatus);
-    const visible = () => presentedSurfaceKey() === key;
+    const visible = () => presentedSurfaceKey() === key && visualScreen() === "transcript";
     const surfaceIsLiveTarget = () => visible() && conversationKey() === key;
-    const liveSession = () => daemonSessionOfId(daemonId);
+    const liveSession = () => daemonSessionOfId(daemonId());
     const liveOwner = () => {
       const driven = personaOwnerOfSession(liveSession());
       if (driven) return driven;
@@ -2734,7 +2746,7 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
     };
     return {
       personaId: () => personaId,
-      daemonId: () => daemonId,
+      daemonId,
       isPersona: () => persona,
       personaName: () => liveOwner()?.title ?? liveSession()?.title ?? fallbackName,
       status: () => (surfaceIsLiveTarget() ? pipLiveStatus() : dormantStatus),
@@ -2753,9 +2765,9 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
       },
       mood: () => (surfaceIsLiveTarget() ? pipMood() : "idle"),
       active: () => {
-        const session = daemonSessionOfId(daemonId);
+        const session = daemonSessionOfId(daemonId());
         const activeSession = (item: typeof session) => item?.status === "working" || item?.status === "blocked" || item?.starting === true || item?.stopping === true;
-        if (activeSession(session) || descendantSessionsOf(daemonId).some((item) => activeSession(item))) return true;
+        if (activeSession(session) || descendantSessionsOf(daemonId()).some((item) => activeSession(item))) return true;
         return surfaceIsLiveTarget() && isChatActive();
       },
       leaving: () => visible() && isLeavingSession(),
@@ -2772,6 +2784,17 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
   // separate: a hot pooled surface flips in the same frame, while a cold one settles underneath the surface
   // still being presented and is revealed atomically.
   let lastEnteredSurfaceKey = -1;
+  // A preserved conversation keeps its key across an engine handoff, so the pool
+  // effect below may never see a key change. The active surface still changes owner
+  // there; track that owner here rather than freezing the process that first mounted it.
+  effect(() => {
+    const key = conversationKey();
+    const daemonId = (headingDaemonSession() ?? currentDaemonSession())?.id;
+    untracked(() => {
+      surfaceMap.get(key)?.daemonId.set(daemonId);
+    });
+  });
+
   effect(() => {
     const on = screen();
     const key = conversationKey();
@@ -2794,7 +2817,7 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
           listReady = false;
         }
         presentedSurfaceKey.set(-1);
-        visualScreen.set(on);
+        settledScreen.set(on);
         return;
       }
       if (activeSurfaceKey === key && surfaceMap.has(key)) return;
@@ -2818,6 +2841,11 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
       const persona = isPersonaSession();
       const existing = surfaceMap.get(key);
       if (existing && existing.persona === persona) {
+        // One conversation can outlive its daemon process (an engine handoff keeps
+        // the transcript and therefore this key): rebind the surface to the process
+        // now carrying it, or the old id would both drive stale presence state and
+        // make the cross-persona display guard hold the screen on Waiting forever.
+        existing.daemonId.set((untracked(headingDaemonSession) ?? untracked(currentDaemonSession))?.id);
         cancelSurfaceSlim(existing);
         touchSurfaceLru(key);
         activeSurfaceKey = key;
@@ -2856,7 +2884,7 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
           });
           batch(() => {
             presentedSurfaceKey.set(key);
-            visualScreen.set("transcript");
+            settledScreen.set("transcript");
           });
         } else {
           queueMicrotask(() => {
@@ -2878,9 +2906,11 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
       // The first live bubble from an empty Welcome can land immediately; histories and switched sessions
       // mount beneath the held surface until their native list has measured and anchored at the end.
       const instantMount = reduced || (!isSwitching() && transcriptRows().length <= 1);
+      const surfaceDaemonId = signal<string | undefined>(undefined);
       const fresh: KeepAliveSurface = {
         key,
         persona,
+        daemonId: surfaceDaemonId,
         settled: signal(instantMount),
         settleDone: instantMount,
         opacity: createAnimatedValue(instantMount ? 1 : 0),
@@ -2897,7 +2927,7 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
         topRow: anchor?.topRow ?? -1,
         bottomRow: anchor?.bottomRow ?? -1,
         viewSpan: anchor?.viewSpan ?? -1,
-        presence: makeSurfacePresence(key, persona),
+        presence: makeSurfacePresence(key, persona, surfaceDaemonId),
         restoreScroll: Boolean(anchor && (anchor.scrollMode === "free" || anchor.scrollMode === "horizon-held") && anchor.lastY !== undefined),
       };
       surfaceMap.set(key, fresh);
@@ -2925,7 +2955,7 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
       if (instantMount) {
         batch(() => {
           presentedSurfaceKey.set(key);
-          visualScreen.set("transcript");
+          settledScreen.set("transcript");
         });
       } else {
         pokeRepaint();
@@ -3223,7 +3253,7 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
       <If when={visualPersona()}>
         <PipReplyFocusLayer track={replyFocusTrack} />
       </If>
-      <Waiting show={isLeavingSession() && !hero()} />
+      <Waiting show={visualScreen() === "waiting" || (isLeavingSession() && !hero())} />
       <If when={platform.desktop}>
         <HeaderBand show={visualScreen() === "transcript"} height={topVeilHeight(visualPersona())} />
       </If>

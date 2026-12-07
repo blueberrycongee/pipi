@@ -35,6 +35,7 @@ import messageEditsAsset from "../sidecar/message-edits.mjs?url";
 import messageEditsCoreAsset from "../sidecar/message-edits-core.mjs?url";
 import meshClientAsset from "../sidecar/mesh-client.mjs?url";
 import mobileBetaAsset from "../sidecar/mobile-beta.mjs?url";
+import pipiCapabilitiesAsset from "../sidecar/pipi-capabilities.mjs?url";
 import pipiCliAsset from "../sidecar/pipi-cli.mjs?url";
 import pipiDaemonAsset from "../sidecar/pipi-daemon.mjs?url";
 import pipiMcpStdioAsset from "../sidecar/pipi-mcp-stdio.mjs?url";
@@ -85,6 +86,7 @@ export const SIDECAR_ASSETS: Record<string, string> = {
   "message-edits-core.mjs": messageEditsCoreAsset,
   "mesh-client.mjs": meshClientAsset,
   "mobile-beta.mjs": mobileBetaAsset,
+  "pipi-capabilities.mjs": pipiCapabilitiesAsset,
   "pipi-cli.mjs": pipiCliAsset,
   "pipi-daemon.mjs": pipiDaemonAsset,
   "pipi-mcp-stdio.mjs": pipiMcpStdioAsset,
@@ -509,6 +511,7 @@ export async function daemonHome(dataDir: string): Promise<string> {
 /** The sidecar files whose bytes form the daemon fingerprint, in `daemon-client.mjs`'s exact order. */
 export const SIDECAR_FINGERPRINT_FILES = [
   "pipi-daemon.mjs",
+  "pipi-capabilities.mjs",
   "mobile-beta.mjs",
   "daemon-client.mjs",
   "daemon-link.mjs",

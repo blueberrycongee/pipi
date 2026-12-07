@@ -5,7 +5,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { agentDirPath, childEnv, execBinary, readAuthStore, resolveAgentApiKey, resolveBinary } from "./env-paths.mjs";
+import { agentDirPath, childEnv, execBinary, pipiStateDir, readAuthStore, resolveAgentApiKey, resolveBinary } from "./env-paths.mjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
@@ -38,8 +38,8 @@ async function readVersion(bin, args = ["--version"]) {
 
 // `--version` on every installed agent is a boot-time burst of CLI spawns whose
 // answer only changes when the binary does: the last result is kept per binary
-// path, keyed by (size, mtimeMs), at `<agent-dir>/pipi-probe-cache.json`.
-const probeCachePath = () => path.join(agentDirPath(), "pipi-probe-cache.json");
+// path, keyed by (size, mtimeMs), at `<pipi-state-dir>/pipi-probe-cache.json`.
+const probeCachePath = () => path.join(pipiStateDir(), "pipi-probe-cache.json");
 
 async function loadProbeCache() {
   try {
@@ -53,6 +53,7 @@ async function saveProbeCache(bins) {
   const target = probeCachePath();
   const tmp = `${target}.tmp.${process.pid}`;
   try {
+    await fsp.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
     await fsp.writeFile(tmp, JSON.stringify({ version: 1, bins }), { mode: 0o600 });
     await fsp.rename(tmp, target);
   } catch {}

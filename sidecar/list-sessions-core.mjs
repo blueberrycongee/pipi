@@ -1,7 +1,7 @@
 // Shared saved-session scanner used by the CLI wrapper and the long-lived daemon.
 import fsp from "node:fs/promises";
 import path from "node:path";
-import { agentDirPath, externalSessionsDir } from "./env-paths.mjs";
+import { agentDirPath, externalSessionsDir, legacyExternalSessionsDir } from "./env-paths.mjs";
 import { closeScanWorkerPool, indexEntries, loadIndex, saveIndex } from "./session-index.mjs";
 
 // `~/.pi/agent/sessions/--<path>--/` — leading separators removed, `/`, `\`, `:` become `-`.
@@ -53,21 +53,37 @@ export async function listSessionsForCwds(cwds, index) {
     unique.map(async (cwd) => {
       const piDir = piSessionsDir(cwd);
       const extDir = externalSessionsDir(cwd);
-      const [piFiles, extFiles] = await Promise.all([sessionFilesIn(piDir, ".jsonl"), sessionFilesIn(extDir, ".pipi-agent.jsonl")]);
-      return { cwd, piDir, extDir, piFiles, extFiles };
+      const legacyExtDir = legacyExternalSessionsDir(cwd);
+      const extDirs = path.resolve(legacyExtDir) === path.resolve(extDir) ? [extDir] : [extDir, legacyExtDir];
+      const [piFiles, ...extLists] = await Promise.all([
+        sessionFilesIn(piDir, ".jsonl"),
+        ...extDirs.map((dir) => sessionFilesIn(dir, ".pipi-agent.jsonl").then((files) => files.map((file) => path.join(dir, file)))),
+      ]);
+      const seenExt = new Set();
+      const extPaths = [];
+      for (const list of extLists) {
+        for (const full of list) {
+          if (!seenExt.has(full)) {
+            seenExt.add(full);
+            extPaths.push(full);
+          }
+        }
+      }
+      return {
+        cwd,
+        piPaths: piFiles.map((file) => path.join(piDir, file)),
+        extPaths,
+      };
     }),
   );
-  const paths = collected.flatMap((entry) => [
-    ...entry.piFiles.map((file) => path.join(entry.piDir, file)),
-    ...entry.extFiles.map((file) => path.join(entry.extDir, file)),
-  ]);
+  const paths = collected.flatMap((entry) => [...entry.piPaths, ...entry.extPaths]);
   const entries = await indexEntries(index, paths, { light: true });
   let at = 0;
   const lists = collected.map((entry) => {
-    const mappedPi = entry.piFiles.map((file, pos) => summaryOf(paths[at + pos], entries[at + pos], "pi")).filter(Boolean);
-    const extAt = at + entry.piFiles.length;
-    const mappedExt = entry.extFiles.map((file, pos) => summaryOf(paths[extAt + pos], entries[extAt + pos], "external")).filter(Boolean);
-    at = extAt + entry.extFiles.length;
+    const mappedPi = entry.piPaths.map((full, pos) => summaryOf(full, entries[at + pos], "pi")).filter(Boolean);
+    const extAt = at + entry.piPaths.length;
+    const mappedExt = entry.extPaths.map((full, pos) => summaryOf(full, entries[extAt + pos], "external")).filter(Boolean);
+    at = extAt + entry.extPaths.length;
     return [entry.cwd, [...mappedPi, ...mappedExt].sort((a, b) => b.modified - a.modified)];
   });
   if (lists.length === 1) return lists[0][1];

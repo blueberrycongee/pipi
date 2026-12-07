@@ -347,6 +347,51 @@ test("on an empty welcome the drawer's engine row and gear open the Super Agent'
 
 const settingsOpen = (app: Launched) => app.count("id:settings-nav-agents") > 0;
 
+test("settings pins thinking controls to the duo wing bottom but keeps the stacked model list compact", async () => {
+  const models = Array.from({ length: 60 }, (_, n) => ({
+    id: `model-${n}`, name: `Model ${n}`, provider: "devin", reasoning: true,
+  }));
+  const app = await launch({
+    "harness.agents": JSON.stringify(["pi", "devin"]),
+    "harness.catalogs": JSON.stringify({ devin: { models, thinkingLevels: ["low", "high"] } }),
+  });
+  await app.waitFor("id:sidebar-pip");
+  await app.press("id:sidebar-pip");
+  await app.waitFor("id:persona-welcome-engine");
+  await app.keyboard.press("mod+shift+i");
+  await app.waitFor("id:persona-drawer-settings");
+  await app.press("id:persona-drawer-settings");
+  await app.waitFor("id:persona-settings-modal");
+  await app.waitFor("id:persona-run-thinking-medium");
+
+  const box = (id: string) => app.layout(`id:${id}`)!;
+  const bottom = (id: string) => box(id).y + box(id).height;
+  const identity = "persona-avatar-picker";
+  const host = "persona-engine-panel-host";
+  const controls = "persona-run-model-controls";
+  const list = "persona-run-model-list";
+  expect(box(host).x).toBeGreaterThanOrEqual(box(identity).x + box(identity).width);
+  expect(Math.abs(box(host).height - box(identity).height)).toBeLessThanOrEqual(2);
+  expect(Math.abs(bottom(host) - bottom(controls))).toBeLessThanOrEqual(2);
+
+  const duoHeight = box(identity).height;
+  await app.press("id:persona-run-engine-devin");
+  await app.waitFor("id:persona-run-apply");
+  await app.scroll(`id:${list}`, 4000);
+  expect(Math.abs(box(host).height - duoHeight)).toBeLessThanOrEqual(2);
+  expect(bottom(list)).toBeLessThanOrEqual(box(controls).y);
+  expect(bottom(controls)).toBeLessThanOrEqual(box("persona-run-apply").y);
+  expect(bottom("persona-run-apply")).toBeLessThanOrEqual(bottom(host));
+
+  await app.press("id:persona-run-engine-pi");
+  await app.setViewport(500, 860);
+  await app.waitUntil(() => box(host).y >= bottom(identity));
+  expect(box(list).height).toBeGreaterThan(0);
+  expect(box(list).height).toBeLessThanOrEqual(144);
+  expect(bottom(controls)).toBeLessThanOrEqual(bottom("persona-panel") + 2);
+  expect(bottom("persona-panel")).toBeLessThanOrEqual(860);
+});
+
 test("Settings lays over an open drawer without taking it: Escape leaves Settings first, then the drawer over the chat; ⌘⇧I under Settings changes nothing", async () => {
   const app = await launch();
   await app.waitFor("text:What are we building?");

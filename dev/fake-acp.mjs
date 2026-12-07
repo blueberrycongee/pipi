@@ -647,6 +647,9 @@ async function handle(msg) {
         for (const u of s.backlog.splice(0)) sendUpdate(p.sessionId, u);
         update(p.sessionId, { sessionUpdate: "user_message_chunk", content: { type: "text", text } });
       }
+      if (process.env.FAKE_ACP_FOREIGN_UPDATE) {
+        sendUpdate("other-thread", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "FOREIGN REPLY" } });
+      }
       const result = runTurn(p.sessionId, text);
       inflightPrompt = { id: msg.id, sessionId: p.sessionId };
       const outcome = await result;

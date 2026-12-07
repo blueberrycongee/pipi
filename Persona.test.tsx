@@ -13,6 +13,16 @@ async function openIdentity(app: App) {
   await app.press("id:persona-drawer-settings");
 }
 
+async function verifyPersonaTabTitle(app: App, title: string) {
+  // Persona chats have an identity capsule; a new coding tab exposes the Open Tabs list.
+  await app.keyboard.press("mod+t");
+  await app.waitFor("id:session-pill");
+  await app.press("id:session-pill");
+  await app.waitFor(`id:session-pill-tab-0 >> text:${title}`);
+  await app.press("id:session-pill-tab-0");
+  await app.waitFor(`id:persona-header >> text:${title}`);
+}
+
 // Multiple personal agents: sidebar creation, persona boundaries, the centered
 // chat identity, rename propagation, custom avatar surfaces, and per-persona
 // engine memory.
@@ -258,11 +268,11 @@ test("the unified persona panel renames and puts a custom avatar on every person
   await app.type("id:persona-name-input", "Nebula");
   await app.submit("id:persona-name-input");
   await app.waitUntil(() => app.count("id:sidebar-persona-nova >> text:Nebula") === 1);
-  expect(app.count("id:tab-0 >> text:Nebula")).toBe(1);
   expect(app.count("id:persona-header >> text:Nebula")).toBe(1);
   expect(app.accessibility("id:sidebar-pip")?.label).toBe("Pip");
   await app.keyboard.press("escape");
   await app.waitUntil(() => app.count("id:persona-panel") === 0);
+  await verifyPersonaTabTitle(app, "Nebula");
 
   // Escape closes the panel; an empty draft is never submitted as a name.
   await openIdentity(app);
@@ -395,8 +405,10 @@ test("a custom persona avatar is the running cue in the sidebar and the tab stri
 
   await app.press("id:sidebar-recents >> text:Refactor the transcript reducer");
   await app.waitFor("label:Refactor the transcript reducer");
-  expect(app.count("id:tab-0 >> id:tab-running-persona-nebula")).toBe(1);
-  expect(app.count("id:tab-0 >> id:tab-running-persona-nebula >> label:Super Agent avatar")).toBe(1);
+  await app.press("id:session-pill");
+  await app.waitFor("id:session-pill-tab-0");
+  expect(app.count("id:session-pill-tab-0 >> id:tab-running-persona-nebula")).toBe(1);
+  expect(app.count("id:session-pill-tab-0 >> id:tab-running-persona-nebula >> label:Super Agent avatar")).toBe(1);
 });
 
 
@@ -446,7 +458,7 @@ test("a daemon-pushed persona rename and avatar refresh the sidebar, header and 
   await app.waitUntil(() => app.count("id:persona-header >> text:Nova Prime") > 0);
   expect(app.count("id:persona-header >> text:Nova")).toBe(0);
   expect(app.accessibility("id:persona-header-avatar")?.label).toBe("Super Agent avatar");
-  expect(app.count("id:tab-0 >> text:Nova Prime")).toBe(1);
+  await verifyPersonaTabTitle(app, "Nova Prime");
 });
 
 test("engine choices are remembered independently for each personal agent", async () => {

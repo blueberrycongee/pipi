@@ -121,6 +121,7 @@ export function PersonaPanelContent(props: {
 }) {
   const name = signal("");
   const renaming = signal(false);
+  const leftHeight = signal(0);
   const persona = () => props.persona?.() ?? activePersonaSession();
   const title = () => persona()?.title || "Pip";
   const engineAdapter = () => (props.engineAdapter === undefined ? defaultPersonaEngineAdapter() : props.engineAdapter);
@@ -148,6 +149,7 @@ export function PersonaPanelContent(props: {
     const open = props.open();
     const id = persona()?.id;
     if (!open) {
+      leftHeight.set(0);
       if (wasOpen) untracked(commitName);
       wasOpen = false;
       seededFor = undefined;
@@ -193,13 +195,7 @@ export function PersonaPanelContent(props: {
   const engineWidth = () => (duo() ? panelWidth() - leftWidth() - PANEL_DIVIDER : panelWidth());
   const panelMaxHeight = () =>
     Math.max(420, windowSize().height - headerTop(props.topInset) - headerHeight() - 28);
-  const runListMaxHeight = () => {
-    const narrow = !duo();
-    const cap = narrow ? 144 : 216;
-    const floor = narrow ? 88 : 132;
-    const reserve = narrow ? 560 : 360;
-    return Math.max(floor, Math.min(cap, windowSize().height - reserve));
-  };
+  const narrowListMaxHeight = () => Math.max(88, Math.min(144, windowSize().height - 560));
 
   const openPersonaFile = (file: "PERSONA.md" | "MEMORY.md") => {
     const current = persona();
@@ -241,7 +237,15 @@ export function PersonaPanelContent(props: {
   );
 
   const renderIdentityWing = () => (
-    <View testID="persona-avatar-picker" class="relative items-center p-4" style={{ width: leftWidth() }}>
+    <View
+      testID="persona-avatar-picker"
+      class="relative self-start items-center p-4"
+      style={{ width: leftWidth() }}
+      onLayout={(e) => {
+        const h = Math.round(e.bounds.size.height);
+        if (h > 0 && h !== untracked(leftHeight)) leftHeight.set(h);
+      }}
+    >
       <If when={props.inModal && !duo()}>
         <View class="absolute right-3 top-3 z-10">{closeButton()}</View>
       </If>
@@ -294,11 +298,12 @@ export function PersonaPanelContent(props: {
         adapter={adapter}
         run={run}
         headerMode="title"
+        fillHeight={duo}
         headerAccessory={props.inModal && duo() ? closeButton() : undefined}
         active={() => props.open()}
         onClose={props.onRequestClose}
         panelWidth={engineWidth}
-        listMaxHeight={runListMaxHeight}
+        listMaxHeight={narrowListMaxHeight}
       />
     );
   };
@@ -314,7 +319,11 @@ export function PersonaPanelContent(props: {
           <View class="h-px bg-border/80" />
         </If>
         <If when={hasEnginePanel()}>
-          <View testID="persona-engine-panel-host" class="shrink-0 bg-muted/28 dark:bg-muted/22" style={{ width: engineWidth() }}>
+          <View
+            testID="persona-engine-panel-host"
+            class={`shrink-0 ${duo() ? "flex-col" : ""} bg-muted/28 dark:bg-muted/22`}
+            style={{ width: engineWidth(), ...(duo() && leftHeight() > 0 ? { height: leftHeight() } : {}) }}
+          >
             {renderRunPanel()}
           </View>
         </If>

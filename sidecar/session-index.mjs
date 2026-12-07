@@ -12,7 +12,7 @@
 // usage fold; `usage-stats.mjs` upgrades it on demand and `session_read`
 // upgrades it with the byte-offset read ring.
 //
-// The snapshot lives at `<agent-dir>/pipi-session-index.json`; every change is
+// The snapshot lives at `<pipi-state-dir>/pipi-session-index.json`; every change is
 // appended as one line to `pipi-session-index.delta.jsonl` (owner-only, same
 // directory) and replayed on load, so a dirty list costs one small write
 // instead of rewriting the whole snapshot.  Both files are a cache: a torn
@@ -28,7 +28,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
-import { agentDirPath, detachSlice, detachString } from "./env-paths.mjs";
+import { agentDirPath, detachSlice, detachString, pipiStateDir } from "./env-paths.mjs";
 import { editSnapshot, readEdits } from "./message-edits.mjs";
 
 const INDEX_VERSION = 4;
@@ -71,11 +71,11 @@ const clip = (text) => (text.length > 240 ? `${detachString(text.slice(0, 240))}
 const clipTo = (text, at) => (text.length > at ? `${detachString(text.slice(0, at))}…` : text);
 
 export function indexPath() {
-  return path.join(agentDirPath(), "pipi-session-index.json");
+  return path.join(pipiStateDir(), "pipi-session-index.json");
 }
 
 export function indexDeltaPath() {
-  return path.join(agentDirPath(), "pipi-session-index.delta.jsonl");
+  return path.join(pipiStateDir(), "pipi-session-index.delta.jsonl");
 }
 
 // What Pi appends to a prompt for the model about its images (`withoutImageNotes` in
@@ -1230,10 +1230,26 @@ function markDirty(index, file) {
 /** The index on disk: `{version, savedAt, files}` plus the replayed delta. */
 export async function loadIndex() {
   const result = { files: {}, dirty: false, dirtyPaths: new Set(), deltaLines: 0, deltaBytes: 0, savedAt: 0 };
+  const primary = indexPath();
+  const delta = indexDeltaPath();
   let snapshotRaw;
   try {
-    snapshotRaw = await fsp.readFile(indexPath(), "utf8");
+    snapshotRaw = await fsp.readFile(primary, "utf8");
   } catch {}
+  let deltaRaw = "";
+  try {
+    deltaRaw = await fsp.readFile(delta, "utf8");
+  } catch {}
+  // One-time read-only seed from pre-v0.2.92 `~/.pi/agent/pipi-session-index.json`
+  // when the new state dir has neither snapshot nor delta yet. Never creates `~/.pi/`.
+  if (snapshotRaw === undefined && !deltaRaw) {
+    const legacy = path.join(agentDirPath(), "pipi-session-index.json");
+    if (path.resolve(legacy) !== path.resolve(primary)) {
+      try {
+        snapshotRaw = await fsp.readFile(legacy, "utf8");
+      } catch {}
+    }
+  }
   if (snapshotRaw !== undefined) {
     try {
       const parsed = JSON.parse(snapshotRaw);
@@ -1243,10 +1259,6 @@ export async function loadIndex() {
       }
     } catch {}
   }
-  let deltaRaw = "";
-  try {
-    deltaRaw = await fsp.readFile(indexDeltaPath(), "utf8");
-  } catch {}
   if (deltaRaw) {
     const stats = deltaStats(deltaRaw);
     result.deltaLines = stats.lines;
@@ -1291,6 +1303,7 @@ export async function indexEntry(index, full, options = {}) {
 /** Compacts snapshot + delta into one owner-only snapshot, then truncates the replayed delta. */
 async function compactIndex(index) {
   const target = indexPath();
+  await fsp.mkdir(path.dirname(target), { recursive: true, mode: 0o700 }).catch(() => undefined);
   const lockPath = `${target}.lock`;
   let lock;
   try {
@@ -1384,9 +1397,11 @@ export async function saveIndex(index) {
   if (lines.length) {
     const body = `${lines.join("\n")}\n`;
     try {
-      await fsp.appendFile(indexDeltaPath(), body, { mode: 0o600 });
+      const deltaTarget = indexDeltaPath();
+      await fsp.mkdir(path.dirname(deltaTarget), { recursive: true, mode: 0o700 });
+      await fsp.appendFile(deltaTarget, body, { mode: 0o600 });
       try {
-        await fsp.chmod(indexDeltaPath(), 0o600);
+        await fsp.chmod(deltaTarget, 0o600);
       } catch {}
       index.deltaLines = (Number(index.deltaLines) || 0) + lines.length;
       index.deltaBytes = (Number(index.deltaBytes) || 0) + Buffer.byteLength(body);

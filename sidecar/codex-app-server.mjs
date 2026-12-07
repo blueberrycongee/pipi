@@ -366,6 +366,7 @@ export function codexExecArgs({
   supportedEfforts,
   runtimeMode = "full-access",
   mcpArgs = [],
+  developerInstructions,
   imagePaths = [],
   extraArgs = [],
 } = {}) {
@@ -386,6 +387,9 @@ export function codexExecArgs({
   }
   if (Array.isArray(mcpArgs) && mcpArgs.length) {
     args.push(...mcpArgs);
+  }
+  if (typeof developerInstructions === "string" && developerInstructions.trim()) {
+    args.push("-c", `developer_instructions=${JSON.stringify(developerInstructions)}`);
   }
   for (const imgPath of Array.isArray(imagePaths) ? imagePaths : []) {
     if (typeof imgPath === "string" && imgPath) {

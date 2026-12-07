@@ -155,6 +155,41 @@ test("92pt rail renders ONLY Super Agents with 76x78pt tiles, 44pt avatars, clea
   expect(app.count("id:sidebar-rail-settings")).toBe(1);
 });
 
+test("rail tiles stay quiet on hover while their labels and the footer's icon-only tooltips remain", async () => {
+  const now = Date.now();
+  const app = await launchRail(
+    "welcome",
+    {},
+    {
+      "harness.daemonSessions": JSON.stringify([
+        personaSeed("default", "Pip", now - 80_000),
+        personaSeed("researcher", "Researcher", now - 70_000, { unread: true, unreadCount: 3 }),
+        personaSeed("writer", "Writer", now - 60_000, { status: "working", unread: true, unreadCount: 2 }),
+      ]),
+    },
+  );
+  await app.waitFor("id:sidebar-rail-persona-writer");
+
+  expect(app.accessibility("id:sidebar-rail-persona-researcher")?.label).toBe("Researcher");
+  expect(app.accessibility("id:sidebar-rail-persona-writer")?.label).toBe("Writer");
+  expect(app.count("id:sidebar-rail-persona-researcher-unread")).toBe(1);
+  expect(app.count("id:sidebar-rail-persona-writer-running")).toBe(1);
+
+  await app.hover("id:sidebar-rail-persona-researcher");
+  await app.wait(800);
+  expect(app.count("text:Researcher · 3 unread messages")).toBe(0);
+  await app.hover("id:sidebar-rail-persona-writer");
+  await app.wait(800);
+  expect(app.count("text:Writer · Working · 2 unread messages")).toBe(0);
+
+  await app.hover("id:sidebar-rail-add");
+  await app.wait(800);
+  await app.waitFor("text:New Super Agent");
+  await app.hover("id:sidebar-rail-settings");
+  await app.wait(800);
+  await app.waitFor("text:Settings");
+});
+
 test("clicking Super Agent tiles switches active conversation, and footer + / gear open creation and Settings", async () => {
   const now = Date.now();
   const app = await launchRail(
@@ -184,6 +219,36 @@ test("clicking Super Agent tiles switches active conversation, and footer + / ge
   // Footer `gear` opens Settings.
   await app.press("id:sidebar-rail-settings");
   await app.waitFor("text:Appearance");
+});
+
+test("a selected Super Agent never presents the previous persona's conversation during a cold attach or hot return", async () => {
+  const engine = { agentId: "antigravity", agentName: "Antigravity", driver: "acp" };
+  const app = await launchRail("welcome", {}, {
+    "harness.distinct": "1",
+    "harness.snapshotDelay": "450",
+    "harness.startDelay": "800",
+    "harness.daemonSessions": JSON.stringify([
+      personaSeed("default", "Pip", 1, { ...engine, file: "/sessions/two.jsonl" }),
+      personaSeed("macos", "Wallpaper", 2, { ...engine, file: "/sessions/four.jsonl", status: "working" }),
+    ]),
+  });
+  const pip = "label:Conversation >> text:Refactor the transcript reducer";
+  const wallpaper = "label:Conversation >> text:Release notes for 0.1";
+  await app.press("id:sidebar-rail-pip");
+  await app.waitFor(pip);
+  await app.wait(1000);
+  for (const [tile, own, foreign] of [
+    ["id:sidebar-rail-persona-macos", wallpaper, pip],
+    ["id:sidebar-rail-pip", pip, wallpaper],
+    ["id:sidebar-rail-persona-macos", wallpaper, pip],
+  ]) {
+    await app.press(tile);
+    for (let i = 0; i < 65; i++) {
+      await app.wait(16);
+      expect(app.shows(foreign)).toBe(false);
+    }
+    expect(app.shows(own)).toBe(true);
+  }
 });
 
 test("dragging the sash snaps full <-> 92pt rail <-> hidden, and double-clicking the rail sash expands to full", async () => {

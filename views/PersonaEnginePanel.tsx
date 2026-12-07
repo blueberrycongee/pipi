@@ -251,6 +251,7 @@ function engineChip(tid: string, agent: AgentHarnessStatus, selected: () => bool
 export function PersonaEnginePanel(props: {
   /** `title`: the engine is picked elsewhere (`PersonaEngineChips`); the panel heads its models with the engine's name. */
   headerMode: "wing" | "compact" | "tabs" | "title";
+  fillHeight?: Read<boolean>;
   active?: Read<boolean>;
   agents: Read<AgentHarnessStatus[]>;
   agentId: Read<string>;
@@ -375,9 +376,9 @@ export function PersonaEnginePanel(props: {
   const compact = props.headerMode === "compact";
   const tabs = props.headerMode === "tabs";
   const titled = props.headerMode === "title";
-  /** Measured like a popup: the host sets its width and caps its list. */
   const popup = tabs || titled;
-  const rootClass = compact || popup ? "w-full" : "min-h-0 flex-1 w-full";
+  const fill = () => readProp(props.fillHeight, false);
+  const stretches = () => (!compact && !popup) || fill();
   const popupWidth = () => readOptional(props.panelWidth) ?? Math.max(240, Math.min(300, windowSize().width - 24));
   const popupListHeight = () => readOptional(props.listMaxHeight) ?? Math.max(132, Math.min(272, windowSize().height - 260));
   const fallbackText = () =>
@@ -400,7 +401,7 @@ export function PersonaEnginePanel(props: {
   const body = (
     <View
       testID={`${tid}-engine-panel`}
-      class={rootClass}
+      class={stretches() ? "min-h-0 flex-1 flex-col w-full" : "w-full"}
       style={popup ? { width: popupWidth(), maxWidth: windowSize().width - 24 } : undefined}
     >
       <If when={props.headerMode === "wing"}>
@@ -459,12 +460,12 @@ export function PersonaEnginePanel(props: {
       </If>
 
       <If when={modelMode() === "skeleton"}>
-        <View class={compact || popup ? "w-full py-1" : "min-h-0 flex-1 justify-start pt-0.5"}>
+        <View class={stretches() ? "min-h-0 flex-1 justify-start pt-0.5" : "w-full py-1"}>
           <SkeletonModelRows active={() => active() && showSkeleton()} testIDPrefix={tid} />
         </View>
       </If>
       <If when={modelMode() === "fallback"}>
-        <View class={compact || popup ? "w-full px-4 py-4" : "min-h-0 flex-1 items-center justify-center px-6"}>
+        <View class={stretches() ? "min-h-0 flex-1 items-center justify-center px-6" : "w-full px-4 py-4"}>
           <Text testID={`${tid}-model-fallback`} class={`text-center ${uiType("xs")} leading-relaxed text-subtle`}>
             {fallbackText()}
           </Text>
@@ -473,8 +474,8 @@ export function PersonaEnginePanel(props: {
       <If when={modelMode() === "list"}>
         <Scroll
           testID={`${tid}-model-list`}
-          class={compact ? "max-h-52 w-full" : popup ? "w-full" : "min-h-0 flex-1 w-full"}
-          style={popup ? { maxHeight: popupListHeight() } : undefined}
+          class={stretches() ? "min-h-0 flex-1 w-full" : compact ? "max-h-52 w-full" : "w-full"}
+          style={popup && !stretches() ? { maxHeight: popupListHeight() } : undefined}
           contentClass="px-2.5 pb-2.5 pt-0.5 gap-0.5"
         >
           <If when={groupedModels().length === 0}>
@@ -829,6 +830,7 @@ export function PersonaRunPanel(props: {
   adapter: PersonaEngineAdapter;
   run?: PersonaRun;
   headerMode?: "tabs" | "title";
+  fillHeight?: Read<boolean>;
   headerAccessory?: JSX.Element;
   active?: Read<boolean>;
   onClose?: () => void;
@@ -863,6 +865,7 @@ export function PersonaRunPanel(props: {
   return (
     <PersonaEnginePanel
       headerMode={props.headerMode ?? "tabs"}
+      fillHeight={props.fillHeight}
       headerAccessory={props.headerAccessory}
       active={() => readProp(props.active, true)}
       agents={run.agents}
@@ -880,7 +883,7 @@ export function PersonaRunPanel(props: {
       onSelectThinking={run.pressThinking}
       onSelectConfig={run.pressConfig}
       footerSlot={
-        <View class="w-full">
+        <View class="w-full shrink-0">
           {props.footerSlot}
           {confirmation}
         </View>

@@ -1094,16 +1094,33 @@ test("1, 2 & 9: daemon owns sessions across detach/reattach, replays blocked dia
   assert.ok(editTool.description.includes("short visible handoff when child-session work is relayed onward"), "message_edit teaches relay progress edits");
   assert.ok(editTool.description.includes("protocol ending, never ordinary chat content"), "message_edit fences off <no-reply/> as protocol");
   assert.ok(editTool.description.includes("never emit it in response to a direct user message"), "message_edit forbids the marker after direct user messages");
+  const presentTool = personaTools.find((tool) => tool.name === "present_files");
+  assert.ok(presentTool.description.includes(".mp4") && presentTool.description.includes("GIF") && presentTool.description.includes("audio") && presentTool.description.includes(".md") && presentTool.description.includes("document tab"), "present_files schema teaches videos, animated GIFs, audio, PDFs/file cards, and .md document tabs");
   assert.ok(personaNames.includes("automations"));
   assert.ok(!personaNames.some((name) => /^triggers?_/.test(name) || name === "events_recent"));
   await ctrl1.call("stop", { sessionId: personaStart.session.id, force: true }).catch(() => {});
 
-  // MCP 2025 resources: advertised in initialize, listable, readable, and shared with automations help.
+  // MCP 2025 resources & role-scoped initialize.instructions: advertised in initialize, listable, readable, and shared with automations help.
   const init = await mcp("initialize", { protocolVersion: "2024-11-05" });
   assert.ok(init.body.result.capabilities.resources, "initialize advertises MCP resources");
+  assert.equal(typeof init.body.result.instructions, "string", "initialize returns instructions for external caller");
+  assert.ok(init.body.result.instructions.includes("external client role") && init.body.result.instructions.includes("present_files") && init.body.result.instructions.includes("pipi://docs/capabilities"));
+  const codingInit = await mcp("initialize", { protocolVersion: "2025-11-25" }, ordinaryToken);
+  assert.ok(codingInit.body.result.instructions.includes("coding session role") && !codingInit.body.result.instructions.includes("message_edit"));
+  const personaInit = await mcp("initialize", { protocolVersion: "2025-11-25" }, personaToken);
+  assert.ok(personaInit.body.result.instructions.includes("Super Agent role") && personaInit.body.result.instructions.includes("persona_create") && personaInit.body.result.instructions.includes("message_edit") && personaInit.body.result.instructions.includes("automations"));
+  await ctrl1.call("config", { allowAgentTools: false });
+  const disabledInit = await mcp("initialize", { protocolVersion: "2025-11-25" }, personaToken);
+  assert.equal(disabledInit.body.result.instructions, undefined, "initialize omits instructions when allowAgentTools is false");
+  await ctrl1.call("config", { allowAgentTools: true });
+
   const resources = (await mcp("resources/list")).body.result.resources;
+  assert.ok(resources.some((resource) => resource.uri === "pipi://docs/capabilities"));
   assert.ok(resources.some((resource) => resource.uri === "pipi://docs/automations"));
   assert.ok(resources.some((resource) => resource.uri === "pipi://docs/orchestration"));
+  const capabilitiesDoc = (await mcp("resources/read", { uri: "pipi://docs/capabilities" })).body.result.contents[0];
+  assert.equal(capabilitiesDoc.mimeType, "text/markdown");
+  assert.ok(capabilitiesDoc.text.includes("present_files") && capabilitiesDoc.text.includes(".mp4") && capabilitiesDoc.text.includes("GIF") && capabilitiesDoc.text.includes("document tab"));
   const automationDoc = (await mcp("resources/read", { uri: "pipi://docs/automations" })).body.result.contents[0];
   assert.equal(automationDoc.mimeType, "text/markdown");
   assert.ok(automationDoc.text.includes("everyMinutes") && automationDoc.text.includes("missedPolicy") && automationDoc.text.includes("skipIfBusy"));
@@ -1936,6 +1953,11 @@ test("daemon replays queue_update across detach/reattach, drains queued turns be
   await ctrl1.call("detach", { sessionId: sid });
   const byFile = await ctrl1.call("attach", { session: { file: secondFile, cwd: workDir, agentId: "pi", driver: "pi" } });
   assert.equal(byFile.session.id, sid, "attach by discovered sessionFile must reuse the existing daemon session");
+  await assert.rejects(
+    ctrl1.call("attach", { session: { id: "s_gone", file: secondFile, cwd: workDir, agentId: "pi", driver: "pi" } }),
+    /no such session/,
+    "an explicit daemon identity must never fall through to a different file owner",
+  );
 });
 
 test("daemon retitles a session from the file it lands on, but keeps a given name", async (t) => {
@@ -2890,6 +2912,7 @@ test("the personal agent: one per home, opens each fresh conversation with PERSO
   assert.ok(first.includes("full commit hashes") && first.includes("deeply nested lists"), "the persona prompt names the verbosity failure modes");
   assert.ok(first.includes("write a clean Markdown file") && first.includes("show it with `present_files`"), "long output is pointed at presented .md files, not a character cap");
   assert.ok(first.includes("pipi opens `.md` files natively"), "the persona prompt names the document-tab destination");
+  assert.ok(first.includes(".mp4") && first.includes("animated GIFs") && first.includes("audio player") && first.includes("downloadable file cards"), "the persona prompt explicitly teaches rich media delivery via present_files");
   assert.ok(first.includes("explicitly asks to read it inline"), "detail remains available on request");
   assert.ok(first.includes("relayed onward (`session_send`, `session_start`, or `session_stop`)"), "the persona prompt explains background handoffs");
   assert.ok(first.includes("`<no-reply/>` is a protocol ending, never chat content"), "the persona prompt fences off the protocol marker");

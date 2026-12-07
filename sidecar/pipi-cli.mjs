@@ -17,6 +17,7 @@
 //   pipi events                        what the triggers saw lately, and what became of it
 //   pipi mcp-config                    print an MCP server config for agents not launched by pipi
 //   pipi install                       install `pipi` itself into ~/.local/bin
+//   pipi uninstall [--purge-data] [--dry-run]  remove `pipi` CLI shim (and optionally all pipi-owned data)
 //
 // Session commands are control-channel calls against the session daemon
 // (`daemon-client.mjs` starts it detached when absent). `serve`/`pair` speak to
@@ -27,6 +28,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { alternateDaemonHomes, connectDaemon, daemonHome } from "./daemon-client.mjs";
+import { purgePipiData, uninstallPipiCli } from "./cli-install.mjs";
+import { defaultPipiAppDataDir } from "./env-paths.mjs";
 import { formatPairingCode } from "./remote-protocol.mjs";
 import { ensureRemoteHost, RemoteHostControl } from "./remote-host-client.mjs";
 import { loadPeers, meshDataDirForDaemonHome, pairPeer } from "./mesh-client.mjs";
@@ -83,6 +86,7 @@ const USAGE = `usage:
   pipi events [--trigger <id>] [--limit 20]
   pipi mcp-config
   pipi install
+  pipi uninstall [--purge-data] [--dry-run] [--json]
 
 options:
   --home <dir>   the session daemon's home (last occurrence wins; PIPI_HOME is honored otherwise)
@@ -96,6 +100,8 @@ function flags(args) {
     else if (arg === "--no-worktree") out.worktree = false;
     else if (arg === "--force") out.force = true;
     else if (arg === "--pair") out.pair = true;
+    else if (arg === "--purge-data") out.purgeData = true;
+    else if (arg === "--dry-run") out.dryRun = true;
     else if (arg === "--json") {
       const next = args[i + 1];
       if (next !== undefined && !next.startsWith("--")) {
@@ -342,6 +348,126 @@ async function pairCommand(f) {
   if (peer.addresses.length) print(`addresses: ${peer.addresses.join(", ")}`);
 }
 
+function processAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === "EPERM";
+  }
+}
+
+async function verifyDaemonControl(controlPort, token) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(ok);
+    };
+    const socket = net.createConnection({ host: "127.0.0.1", port: controlPort });
+    const timer = setTimeout(() => finish(false), 600);
+    timer.unref?.();
+    let buf = "";
+    socket.setEncoding("utf8");
+    socket.on("error", () => finish(false));
+    socket.on("connect", () => {
+      socket.write(`${JSON.stringify({ type: "hello", token, kind: "cli" })}\n`);
+    });
+    socket.on("data", (chunk) => {
+      buf += chunk;
+      const at = buf.indexOf("\n");
+      if (at === -1) return;
+      try {
+        const msg = JSON.parse(buf.slice(0, at));
+        finish(msg?.type === "hello");
+      } catch {
+        finish(false);
+      }
+    });
+  });
+}
+
+async function stopRunningDaemon(candidateHome) {
+  let instance;
+  try {
+    instance = JSON.parse(fs.readFileSync(path.join(candidateHome, "daemon.json"), "utf8"));
+  } catch {
+    return false;
+  }
+  const pid = Number(instance?.pid);
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid || !processAlive(pid)) return false;
+  if (!instance?.controlPort || !instance?.token) return false;
+  if (!(await verifyDaemonControl(instance.controlPort, instance.token))) return false;
+  try {
+    process.kill(pid, "SIGTERM");
+  } catch {
+    return false;
+  }
+  const deadline = Date.now() + 2500;
+  while (Date.now() < deadline && processAlive(pid)) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return true;
+}
+
+async function uninstallCommand(f, explicitHome) {
+  const dryRun = f.dryRun === true;
+  const purgeData = f.purgeData === true;
+  const appDataDir = defaultPipiAppDataDir();
+  const stoppedDaemons = [];
+
+  if (purgeData && !dryRun) {
+    const daemonDirs = [
+      ...new Set([
+        ...(explicitHome ? [path.resolve(explicitHome)] : []),
+        ...(home ? [path.resolve(home)] : []),
+        path.join(appDataDir, "daemon"),
+        path.join(appDataDir, "daemon-dev"),
+      ]),
+    ];
+    for (const dir of daemonDirs) {
+      if (await stopRunningDaemon(dir)) stoppedDaemons.push(dir);
+    }
+  }
+
+  const cliResult = await uninstallPipiCli({ dryRun });
+  const dataResult = purgeData
+    ? await purgePipiData({ home: explicitHome || home, appDataDir, dryRun })
+    : undefined;
+
+  if (f.json) {
+    print({
+      dryRun,
+      purgeData,
+      stoppedDaemons,
+      cli: cliResult,
+      ...(dataResult ? { data: dataResult } : {}),
+    });
+    return;
+  }
+
+  const lines = [];
+  if (dryRun) lines.push("dry-run (no files modified):");
+  if (stoppedDaemons.length) {
+    for (const dir of stoppedDaemons) lines.push(`stopped daemon: ${dir}`);
+  }
+  const cliTargets = dryRun ? cliResult.wouldRemove : cliResult.removed;
+  for (const target of cliTargets) lines.push(`${dryRun ? "would remove" : "removed"} cli shim: ${target}`);
+  for (const skip of cliResult.skipped) lines.push(`skipped: ${skip.path} (${skip.reason})`);
+  if (!cliTargets.length && !cliResult.skipped.length) lines.push("no pipi CLI shim found");
+
+  if (dataResult) {
+    const dataTargets = dryRun ? dataResult.wouldRemove : dataResult.removed;
+    for (const target of dataTargets) lines.push(`${dryRun ? "would remove" : "removed"} data: ${target}`);
+    if (!dataTargets.length) lines.push("no pipi data files found");
+  }
+  print(lines.join("\n"));
+}
+
 async function notifyLiveDaemonMobileBeta(candidateHome, enabled) {
   let instance;
   try {
@@ -391,7 +517,7 @@ async function main() {
   dataDir = meshDataDirForDaemonHome(home);
   betaDataDir = resolveMobileBetaDataDir({ home: parsed.home });
   const [command, ...rest] = parsed.args;
-  if (command !== "beta") warnAlternateDaemonHomes(home);
+  if (command !== "beta" && command !== "uninstall") warnAlternateDaemonHomes(home);
   const f = flags(rest);
   if (f.help !== undefined || rest.includes("--help") || rest.includes("-h") || command === "help" || command === "--help" || command === "-h") {
     print(USAGE);
@@ -418,6 +544,9 @@ async function main() {
       print(`mobile beta: ${state.enabled ? "on" : "off"} (${state.source})`);
       return;
     }
+    case "uninstall":
+      await uninstallCommand(f, parsed.home);
+      return;
     case "serve":
       await serveCommand(f);
       return;

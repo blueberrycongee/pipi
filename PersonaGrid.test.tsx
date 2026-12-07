@@ -435,6 +435,9 @@ test("a tile shows unread and running, and its tooltip names it", async () => {
   expect(app.accessibility("id:sidebar-persona-writer-unread")?.label).toBe("2 unread messages");
   expect(app.viewStyle("id:sidebar-persona-writer-unread")?.effectiveOpacity).toBe(1);
 
+  expect(app.accessibility("id:sidebar-persona-researcher")?.label).toBe("Researcher");
+  expect(app.accessibility("id:sidebar-persona-writer")?.label).toBe("Writer");
+
   await app.hover("id:sidebar-persona-researcher");
   await app.wait(800);
   await app.waitFor("text:Researcher · 3 unread messages");

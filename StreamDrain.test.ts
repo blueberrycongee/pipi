@@ -11,13 +11,41 @@
 import { computed } from "nsh";
 import { expect, test } from "nsh/test";
 import { clearPacers } from "./lib/stream-pacer";
-import type { DisplayRow } from "./pi/turns";
+import type { Row } from "./pi/transcript";
+import { DisplayProjector, stableDisplayRows, type DisplayRow } from "./pi/turns";
 import { chatRowsExpansion } from "./views/Chat";
 import { clearProseState } from "./views/Prose";
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const textRow = (id: string, text: string, streaming: boolean) => ({ kind: "text", id, text, streaming }) as unknown as DisplayRow;
+
+test("a working projector's tail hint cannot borrow another surface's materialized prefix", () => {
+  const wallpaper = new DisplayProjector();
+  const pip = new DisplayProjector();
+  const stable = stableDisplayRows();
+  const expand = chatRowsExpansion();
+  const render = (projector: DisplayProjector, rows: Row[]) => {
+    const projected = projector.project(rows, true, {}, undefined, { persona: true }, { reuseArrays: true });
+    return expand(stable(projected), projected.at(-1)?.id, true);
+  };
+  const prompt = (id: string): Row => ({ kind: "user", id, text: id, images: 0 });
+  const own = prompt("Wallpaper prompt");
+  const prefix = [own, textRow("intro", "Wallpaper answer", false) as Row, prompt("follow-up")];
+  const reply: Row = { kind: "text", id: "reply", text: "first", streaming: false, final: true };
+  render(wallpaper, [...prefix, reply]);
+  const parked = render(pip, [prompt("Pip prompt"), textRow("pip-reply", "Pip answer", false) as Row, prompt("Pip follow-up"), { ...reply, id: "pip-tail" }]);
+  const landed = render(wallpaper, [...prefix, { ...reply, text: "second" } as Row]);
+  expect(landed[0].id).toBe(own.id);
+  expect(parked[0].id).toBe("Pip prompt");
+});
+
+test("equal local versions on different transcript snapshots do not confirm cached rows", () => {
+  const projector = new DisplayProjector();
+  const project = (text: string) => projector.project([textRow("r", text, false) as Row], false, {}, undefined, { persona: true }, { version: 1 });
+  project("old answer");
+  expect(project("authoritative answer").some((row) => row.kind === "text" && row.text === "authoritative answer")).toBe(true);
+});
 
 /** The visible plain text across the expanded prose rows' blocks. */
 function visibleText(rows: readonly { kind: string; block?: unknown }[]): string {

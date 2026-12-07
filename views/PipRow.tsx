@@ -85,7 +85,6 @@ import {
 import {
   RAIL_DRAG_LIST,
   createRailTileAnim,
-  railDrag,
   railLiftSpring,
   railPressDown,
   railPressTaken,
@@ -816,8 +815,8 @@ function BoardPreview() {
 /**
  * A Super Agent tile in the 92pt iMessage-style sidebar rail: 76×78pt vertical
  * centered squircle card with a 44pt circular avatar and 1-line `xs` name,
- * solid `bg-primary` active card, working wash, unread badge, right tooltip,
- * keyboard navigation, vertical drag-to-reorder, and horizontal drag-to-split.
+ * solid `bg-primary` active card, working wash, unread badge, keyboard
+ * navigation, vertical drag-to-reorder, and horizontal drag-to-split.
  */
 export function PersonaRailTile(props: {
   persona: () => PersonaListEntry;
@@ -893,14 +892,6 @@ export function PersonaRailTile(props: {
     };
   };
 
-  const summary = () =>
-    [
-      persona.title(),
-      persona.working() ? tr("Working", "正在处理") : "",
-      persona.unreadCount() > 0 ? persona.unreadLabel() : "",
-    ]
-      .filter(Boolean)
-      .join(" · ");
   const testID = id === "default" ? "sidebar-rail-pip" : `sidebar-rail-persona-${id}`;
   return (
     <View
@@ -975,7 +966,6 @@ export function PersonaRailTile(props: {
         }}
         onPressUp={endMouseDrag}
         onMouseUp={persona.onMouseUp}
-        tooltip={railDrag() !== null || persona.editing() ? undefined : tip(summary(), undefined, "right")}
         class={`size-full items-center justify-center gap-1 rounded-[18px] corner-squircle px-1.5 py-2 ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} ${
           persona.selected()
             ? "bg-primary"
