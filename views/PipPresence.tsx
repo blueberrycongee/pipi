@@ -1411,24 +1411,8 @@ export function PipBubbleView(props: {
     );
   };
 
-  const showEdited = () => editVersions().length > 1;
-  const turnDurationMs = () => (props.row.pip.tail ? props.row.pip.meta?.durationMs : undefined);
-  const showDuration = () => {
-    const ms = turnDurationMs();
-    return ms !== undefined && ms >= 5000;
-  };
-  const showFootnote = () => showEdited() || showDuration();
-  const durationLabel = () => {
-    const ms = turnDurationMs();
-    if (ms === undefined) return "";
-    const lang = activeLanguage();
-    const formatted = lang === "zh" || lang === "zh-Hant" ? spokenDuration(ms, lang) : formatElapsedCompact(ms);
-    return tf("Worked for {duration}", "用时 {duration}", { duration: formatted });
-  };
-  const canToggleProcess = () => Boolean(props.row.pip.meta?.hasDetails && props.onToggleProcess);
-
   return (
-    <View class={`group flex-row items-end ${isTouchLayout() ? "" : "gap-3"}${showDuration() ? " pb-4" : ""}`}>
+    <View class={`group flex-row items-end ${isTouchLayout() ? "" : "gap-3"}`}>
       <If when={!isTouchLayout()}>
         <View class="w-7 shrink-0 pb-0.5">
           <If when={props.row.pip.tail}>
@@ -1530,51 +1514,20 @@ export function PipBubbleView(props: {
             </View>
           </If>
         </View>
-        <If when={showFootnote()}>
+        <If when={editVersions().length > 1}>
           <View class="relative h-0 w-full overflow-visible" style={{ pointerEvents: "box-none" }}>
-            <View class="absolute left-0 top-px h-3.5 flex-row items-center gap-1" style={{ pointerEvents: "box-none" }}>
-              <If when={showEdited()}>
-                <View
-                  testID={surfaceActive() ? "pip-message-edited" : undefined}
-                  role="button"
-                  accessibilityLabel={tr("Edited", "已编辑")}
-                  accessibilityState={{ expanded: historyOpen() }}
-                  onMouseEnter={() => enterEditHistory(historyKey(), "trigger")}
-                  onMouseLeave={() => leaveEditHistory(historyKey(), "trigger")}
-                  onPress={() => toggleEditHistoryPin(historyKey())}
-                  onKeyDown={(e) => { if ((e.key === "Escape" || e.key === "escape") && !editHistoryEscapeBlocked()) closeEditHistory(historyKey()); }}
-                  class={`h-3.5 flex-row items-center px-1 hover:opacity-80 ${FOCUS_RING}`}
-                >
-                  <Text class={`${uiType("2xs")} text-subtle`}>{tr("Edited", "已编辑")}</Text>
-                </View>
-              </If>
-              <If when={showEdited() && showDuration()}>
-                <Text class={`${uiType("2xs")} text-subtle`}>·</Text>
-              </If>
-              <If when={showDuration()}>
-                <If
-                  when={canToggleProcess()}
-                  else={
-                    <Text
-                      testID={surfaceActive() ? "pip-turn-duration" : undefined}
-                      class={`${showEdited() ? "" : "pl-1 "}${uiType("2xs")} tabular-nums text-subtle`}
-                    >
-                      {durationLabel()}
-                    </Text>
-                  }
-                >
-                  <View
-                    testID={surfaceActive() ? "pip-turn-duration" : undefined}
-                    role="button"
-                    accessibilityLabel={`${durationLabel()} · ${(props.processOpen?.() ?? false) ? tr("Hide process", "收起过程") : tr("Show process", "查看过程")}`}
-                    accessibilityState={{ expanded: props.processOpen?.() ?? false }}
-                    onPress={() => props.onToggleProcess?.()}
-                    class={`h-3.5 flex-row items-center rounded px-1 hover:opacity-80 ${PRESS} ${FOCUS_RING}`}
-                  >
-                    <Text class={`${uiType("2xs")} tabular-nums text-subtle`}>{durationLabel()}</Text>
-                  </View>
-                </If>
-              </If>
+            <View
+              testID={surfaceActive() ? "pip-message-edited" : undefined}
+              role="button"
+              accessibilityLabel={tr("Edited", "已编辑")}
+              accessibilityState={{ expanded: historyOpen() }}
+              onMouseEnter={() => enterEditHistory(historyKey(), "trigger")}
+              onMouseLeave={() => leaveEditHistory(historyKey(), "trigger")}
+              onPress={() => toggleEditHistoryPin(historyKey())}
+              onKeyDown={(e) => { if ((e.key === "Escape" || e.key === "escape") && !editHistoryEscapeBlocked()) closeEditHistory(historyKey()); }}
+              class={`absolute left-0 top-px h-3.5 flex-row items-center px-1 hover:opacity-80 ${FOCUS_RING}`}
+            >
+              <Text class={`${uiType("2xs")} text-subtle`}>{tr("Edited", "已编辑")}</Text>
             </View>
           </View>
         </If>

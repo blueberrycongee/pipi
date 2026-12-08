@@ -610,6 +610,11 @@ function normalizeToolName(raw) {
 let flushed = undefined; // {key, messages, usage, bytes, headerBytes} — what the .jsonl holds
 let flushedState = undefined; // serialized .state.json contents last written
 let messagesDirty = false; // an already-written message changed in place
+let messagesDirtyGen = 0; // increments for every in-place dirty mutation, including one during a rewrite
+function markMessagesDirty() {
+  messagesDirty = true;
+  messagesDirtyGen++;
+}
 let saveChain = Promise.resolve(); // saves never overlap
 let reportedSessionFile;
 let diskLines = []; // transient cache hydrated on demand only for full rewrites carrying memory-trimmed messages
@@ -1063,24 +1068,39 @@ async function saveExternalSessionNow() {
       if (stale()) return;
       flushed.key = key;
     } else {
-      const msgCount = messages.length;
-      const usageCount = sessionUsageEntries.length;
+      const dirtyGen = messagesDirtyGen;
       const messageLines = await messageLinesForRewrite();
       if (stale()) return;
+      // The rewrite may have yielded while reading trimmed disk lines. Count exactly
+      // the slice serialized below, never a pre-await length that the live arrays have since outgrown.
+      const msgCount = messageLines.length;
+      const usageCount = sessionUsageEntries.length;
       const { block, body } = rewriteBody(header, messageLines);
       await closeAppendHandle();
       if (stale()) return;
       const rewrite = { file: targetFile, adopted: false };
+      const staging = `${targetFile}.tmp-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
       rewriteInFlight = rewrite;
+      let renamed = false;
       try {
-        await fsp.writeFile(targetFile, body, "utf8");
+        await fsp.writeFile(staging, body, { mode: 0o600 });
+        try {
+          await fsp.chmod(staging, 0o600);
+        } catch {}
+        // A synchronous close/flush that finished meanwhile owns the newer body:
+        // this staged older snapshot must never rename over it.
+        if (!rewrite.adopted && !stale()) {
+          await fsp.rename(staging, targetFile);
+          renamed = true;
+        }
       } finally {
+        if (!renamed) await fsp.unlink(staging).catch(() => undefined);
         if (rewriteInFlight === rewrite) rewriteInFlight = undefined;
       }
-      if (stale()) return;
+      if (!renamed || rewrite.adopted || stale()) return;
       flushed = { key, messages: msgCount, usage: usageCount, bytes: Buffer.byteLength(body), headerBytes: block.size };
       diskLines = [];
-      messagesDirty = false;
+      if (messagesDirtyGen === dirtyGen) messagesDirty = false;
     }
   }
   if (stale()) return;
@@ -1324,9 +1344,9 @@ async function loadExternalSession(targetPath) {
     flushedState = undefined;
   }
   messagesDirty = false;
-  if (clearStaleBackgroundTools(loadedMessages)) messagesDirty = true;
+  if (clearStaleBackgroundTools(loadedMessages)) markMessagesDirty();
   if (isAntigravityAcp() && nativeThreadId) {
-    if (reconcileAgyTranscript(loadedMessages, nativeThreadId)) messagesDirty = true;
+    if (reconcileAgyTranscript(loadedMessages, nativeThreadId)) markMessagesDirty();
   }
   messages = loadedMessages;
   // The file already holds what was loaded: appends continue from there, and
@@ -4382,7 +4402,7 @@ function clearStaleBackgroundTools(list = messages, onlyId = undefined) {
     }
   }
   // A line already on disk no longer matches memory — the next save rewrites.
-  if (cleared && list === messages) messagesDirty = true;
+  if (cleared && list === messages) markMessagesDirty();
   return cleared;
 }
 
@@ -5650,7 +5670,7 @@ async function negotiateAcpRound(bin, epoch) {
       if (!begun && isAntigravityAcp()) {
         const beforeCount = messages.length;
         if (reconcileAgyTranscript(messages, acpSessionId)) {
-          messagesDirty = true;
+          markMessagesDirty();
           for (const addedMsg of messages.slice(beforeCount)) {
             emit({ type: "message_start", message: { ...addedMsg, stopReason: "pending" } });
             emit({ type: "message_end", message: addedMsg });

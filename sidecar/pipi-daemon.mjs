@@ -2973,10 +2973,51 @@ function onSessionExit(session, code, signal, expected) {
 // ── Wire-level routing ───────────────────────────────────────────────────────
 
 const LIVE_REPLAY_BYTES = 1024 * 1024;
+const LIVE_REPLAY_STREAM_TYPES = new Set(["message_update", "tool_execution_update"]);
+const LIVE_REPLAY_STRUCTURAL_TYPES = new Set(["agent_start", "turn_start", "message_start", "message_end", "turn_end", "agent_end", "message_edit"]);
+
+function liveReplayKind(record) {
+  if (LIVE_REPLAY_STREAM_TYPES.has(record.type)) return "stream";
+  if (LIVE_REPLAY_STRUCTURAL_TYPES.has(record.type)) return "structural";
+  if (record.type === "tool_execution_start" || record.type === "tool_execution_end") return "tool";
+  return "other";
+}
+
+function liveReplayPush(session, line, bytes, kind, pinned = false) {
+  session.liveReplay.push({ line: detachString(line), bytes, kind, pinned });
+  session.liveReplayBytes += bytes;
+}
+
+/**
+ * Frees replay budget by shedding the records an attach can reconstruct last:
+ * first streaming deltas (their `message_end` carries the complete text), then
+ * ordinary bookkeeping, and only then older structural records. `agent_start`
+ * stays pinned so a huge turn never becomes a complete replay black hole.
+ */
+function liveReplayMakeRoom(session, needed, includeStructural) {
+  if (needed <= 0) return true;
+  const passes = includeStructural ? ["stream", "tool", "other", "structural"] : ["stream", "tool", "other"];
+  let freed = 0;
+  for (const pass of passes) {
+    const kept = [];
+    for (const entry of session.liveReplay) {
+      if (freed < needed && !entry.pinned && entry.kind === pass) {
+        freed += entry.bytes;
+        continue;
+      }
+      kept.push(entry);
+    }
+    session.liveReplay = kept;
+    if (freed >= needed) break;
+  }
+  session.liveReplayBytes -= freed;
+  return freed >= needed;
+}
 
 function rememberLiveRecord(session, line, record) {
   if (!record || typeof record.type !== "string" || record.type === "response" || record.type === "queue_update" || record.type === "extension_ui_request") return;
-  if (record.type === "agent_start") {
+  const pinned = record.type === "agent_start";
+  if (pinned) {
     session.liveReplay = [];
     session.liveReplayBytes = 0;
     session.liveReplayActive = true;
@@ -2989,14 +3030,20 @@ function rememberLiveRecord(session, line, record) {
   }
   if (!session.liveReplayActive) return;
   const bytes = Buffer.byteLength(line) + 1;
-  if (session.liveReplayBytes + bytes > LIVE_REPLAY_BYTES) {
-    session.liveReplay = [];
-    session.liveReplayBytes = 0;
-    session.liveReplayActive = false;
+  if (bytes > LIVE_REPLAY_BYTES) return;
+  const kind = liveReplayKind(record);
+  if (kind === "stream") {
+    // Once over budget, deltas are droppable rather than fatal: final message
+    // records carry their full contents, so replay never falls off the old 1 MB cliff.
+    if (session.liveReplayBytes + bytes <= LIVE_REPLAY_BYTES) liveReplayPush(session, line, bytes, kind);
     return;
   }
-  session.liveReplay.push(detachString(line));
-  session.liveReplayBytes += bytes;
+  const overflow = session.liveReplayBytes + bytes - LIVE_REPLAY_BYTES;
+  if (overflow > 0) {
+    const includeStructural = kind === "structural";
+    if (!liveReplayMakeRoom(session, overflow, includeStructural)) return;
+  }
+  liveReplayPush(session, line, bytes, kind, pinned);
 }
 
 
@@ -3188,7 +3235,7 @@ function handleChildRecord(session, line) {
   if (record?.type === "message_end" && record.message?.role === "assistant") session.turnNoop = isNoopReply(messageText(record.message));
   if (record && session.persona) {
     let rewritten = lineRewritten || Boolean(record.data?.historyWatermark);
-    if (record.type === "agent_start") session.editingMessage = false;
+    if (record.type === "agent_start" || record.type === "agent_end" || record.type === "agent_settled" || (record.type === "message_end" && record.message?.role === "user")) session.editingMessage = false;
     if (record.type === "message_end" && record.message?.role === "assistant") {
       if (session.editingMessage) {
         record.message = { ...record.message, content: record.message.content.map((block) => block.type === "text" && silentEditReply(block.text) ? { ...block, text: "" } : block) };
@@ -5884,8 +5931,10 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
       const editRecord = { type: "message_edit", key: entry.key, versions: updated.versions ?? [] };
       const line = JSON.stringify(editRecord);
       const event = emitOutputSync(caller, editRecord, line);
+      rememberLiveRecord(caller, line, editRecord);
       const callerOutText = frameText(annotateSync({ type: "out", sessionId: caller.id, line }, event));
-      for (const conn of caller.attached) sendRaw(conn, callerOutText);
+      const meta = event ? { epoch: event.epoch, seq: event.seq, eventId: event.id } : undefined;
+      for (const conn of caller.attached) deliverOutLine(conn, caller.id, line, { delta: false, meta, text: callerOutText });
       return { edited: true };
     }
     case "persona_create": {
@@ -7284,7 +7333,7 @@ async function controlOp(conn, msg) {
       // blank draft stays cold until the person actually uses it or moves conversations.
       if (!isBlankDraftSession(session)) warmPoolSoon(spec);
       if (session.liveReplayActive) {
-        for (const line of session.liveReplay) send(conn, { type: "out", sessionId: session.id, line, attachId: id });
+        for (const entry of session.liveReplay) send(conn, { type: "out", sessionId: session.id, line: typeof entry === "string" ? entry : entry.line, attachId: id });
       }
       // Replay queued steering / follow-up messages so reattaching mid-run
       // puts the waiting bubbles back in the conversation at once.

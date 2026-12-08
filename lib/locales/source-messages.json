@@ -1,7 +1,7 @@
 {
   "generatedBy": "scripts/extract-i18n.mjs",
   "description": "Statically extracted English source messages and their Simplified Chinese baseline. Keys are exact English source strings; values are the existing zh translation.",
-  "count": 1895,
+  "count": 1894,
   "messages": {
     "  in {place}": "  于 {place}",
     " · selection": " · 选中的内容",
@@ -1868,7 +1868,6 @@
     "Window": "窗口",
     "Words the event must contain": "事件必须包含的关键词",
     "Words, separated by commas (optional)": "关键词，用逗号分隔（可选）",
-    "Worked for {duration}": "用时 {duration}",
     "Working": "正在处理",
     "Working on {n} tasks…": "正在处理 {n} 项任务…",
     "workspace": "当前目录",

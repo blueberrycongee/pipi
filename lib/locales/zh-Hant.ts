@@ -1647,7 +1647,6 @@ export const messages: Record<string, string> = {
   "Window": "視窗",
   "Words the event must contain": "事件必須包含的關鍵詞",
   "Words, separated by commas (optional)": "關鍵詞，用逗號分隔（可選）",
-  "Worked for {duration}": "用時 {duration}",
   "Working": "正在處理",
   "Working on {n} tasks…": "正在處理 {n} 項任務…",
   "Workspace": "工作區",

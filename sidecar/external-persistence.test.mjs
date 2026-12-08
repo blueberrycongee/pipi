@@ -162,3 +162,55 @@ test("P1-5: close during an in-flight append neither double-appends nor leaks th
     fs.promises.open = originalOpen;
   }
 });
+
+test("full rewrites stage atomically and preserve concurrent reader/append ordering", async (t) => {
+  const bridge = startSession(t);
+  const loadedFile = path.join(bridge.dir, "loaded.pipi-agent.jsonl");
+  const backgroundAssistant = {
+    role: "assistant",
+    content: [{ type: "toolCall", id: "bg-1", name: "bash", arguments: { command: "sleep 1" }, background: true }],
+    stopReason: "toolUse",
+    timestamp: 1,
+  };
+  const originalBody = `${JSON.stringify({ type: "pipi_external_session", version: 2, id: "loaded", driver: "test", cwd: bridge.dir })}\n${JSON.stringify({ type: "message", message: backgroundAssistant })}\n`;
+  fs.writeFileSync(loadedFile, originalBody, { mode: 0o600 });
+
+  const originalWriteFile = fs.promises.writeFile;
+  const originalRename = fs.promises.rename;
+  const writeTargets = [];
+  let renameSawStableTarget = false;
+  fs.promises.writeFile = async (target, ...args) => {
+    writeTargets.push(String(target));
+    return originalWriteFile.call(fs.promises, target, ...args);
+  };
+  fs.promises.rename = async (from, to) => {
+    if (String(to) === loadedFile) {
+      // Until the rename itself, a concurrent reader still sees the complete old
+      // generation — never an O_TRUNC empty or partially written target file.
+      for (let i = 0; i < 3; i++) {
+        assert.equal(fs.readFileSync(loadedFile, "utf8"), originalBody);
+        await sleep(2);
+      }
+      renameSawStableTarget = true;
+    }
+    return originalRename.call(fs.promises, from, to);
+  };
+  t.after(() => {
+    fs.promises.writeFile = originalWriteFile;
+    fs.promises.rename = originalRename;
+  });
+
+  bridge.send({ id: "switch-rewrite", type: "switch_session", sessionPath: loadedFile });
+  await bridge.waitRecord((record) => record.type === "response" && record.id === "switch-rewrite" && record.success === true);
+
+  assert.equal(renameSawStableTarget, true, "rewrite completed through rename");
+  assert.equal(writeTargets.includes(loadedFile), false, `rewrite never writes the target directly: ${writeTargets.join(",")}`);
+  assert.ok(writeTargets.some((target) => target.startsWith(`${loadedFile}.tmp-`)), "rewrite uses a unique same-directory staging file");
+  const rewritten = fs.readFileSync(loadedFile, "utf8");
+  assert.equal(rewritten.includes('"background":true'), false, "the in-place stale-background mutation is serialized exactly once");
+
+  present(bridge, 9);
+  await waitFor(() => messageLines(loadedFile).length === 2);
+  const lines = messageLines(loadedFile);
+  assert.equal(lines.filter((line) => line.includes("shot-9.png")).length, 1, "a message appended after the rewrite body is written once, not duplicated");
+});

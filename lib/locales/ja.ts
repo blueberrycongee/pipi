@@ -1647,7 +1647,6 @@ export const messages: Record<string, string> = {
   "Window": "ウィンドウ",
   "Words the event must contain": "イベントに含まれるべき語",
   "Words, separated by commas (optional)": "語をカンマ区切りで（任意）",
-  "Worked for {duration}": "処理時間 {duration}",
   "Working": "仕事中",
   "Working on {n} tasks…": "{n} 件のタスクを処理中…",
   "Workspace": "ワークスペース",

@@ -1647,7 +1647,6 @@ export const messages: Record<string, string> = {
   "Window": "창",
   "Words the event must contain": "이벤트에 포함되어야 할 단어",
   "Words, separated by commas (optional)": "쉼표로 구분한 단어(선택)",
-  "Worked for {duration}": "소요 시간 {duration}",
   "Working": "작업 중",
   "Working on {n} tasks…": "{n}개 작업 처리 중…",
   "Workspace": "워크스페이스",

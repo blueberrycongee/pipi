@@ -310,6 +310,24 @@ async function runSingleTurn(promptText, promptImages = []) {
     return false;
   }
 
+  if (cmdText.startsWith("overflow:")) {
+    const ms = Number(cmdText.slice(9)) || 700;
+    const pending = { role: "assistant", content: [], stopReason: "pending", timestamp: Date.now() };
+    emit({ type: "message_start", message: pending });
+    const chunk = "x".repeat(16 * 1024);
+    for (let i = 0; i < 80; i++) {
+      emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: chunk } });
+    }
+    const asst = { role: "assistant", content: [{ type: "text", text: "overflow final answer" }], stopReason: "stop", timestamp: Date.now() };
+    messages.push(asst);
+    saveMessages();
+    emit({ type: "message_end", message: asst });
+    await new Promise((resolve) => setTimeout(resolve, ms));
+    emit({ type: "turn_end" });
+    emit({ type: "agent_end", willRetry: false });
+    return false;
+  }
+
   if (cmdText === "media-only") {
     const asst = {
       role: "assistant",
@@ -375,6 +393,12 @@ async function runSingleTurn(promptText, promptImages = []) {
     const editRes = await callMcp("message_edit", { content: editContent || "edited in the background" });
     if (editRes?.result?.isError) reply = \`edit-error:\${editRes?.result?.content?.[0]?.text || "failed"}\`;
     else reply = visible ? (replyParts.join("|") || "visible after edit") : "<no-reply/>";
+  } else if (cmdText.startsWith("edit-replay:")) {
+    const [, msStr, ...parts] = cmdText.split(":");
+    const editRes = await callMcp("message_edit", { content: parts.join(":") || "replayed edit" });
+    if (editRes?.result?.isError) reply = "edit-error:" + (editRes?.result?.content?.[0]?.text || "failed");
+    else reply = "<no-reply/>";
+    await new Promise((resolve) => setTimeout(resolve, Number(msStr) || 600));
   }
   if (promptText === "inspect-env") {
     reply = JSON.stringify({
@@ -3212,6 +3236,7 @@ test("multiple personal agents keep isolated folders, identities, avatars and de
   await assert.rejects(ctrl.call("start_session", { input: { persona: true, personaId: "default", agentId: "pi" } }), /already runs as/);
 
   // A custom persona's first prompt carries its own persona files, not Pip's.
+  await ctrl.waitUntil(() => ctrl.sessions.get(nova.id)?.loaded === true && ctrl.sessions.get(nova.id)?.starting !== true);
   ctrl.client.send({ type: "in", sessionId: nova.id, line: JSON.stringify({ id: "np1", type: "prompt", message: "echo:who" }) });
   await ctrl.waitUntil(async () => ((await ctrl.readMessages(nova.id)).lastAnswer ?? "").endsWith("echo:who"));
   const novaAnswer = (await ctrl.readMessages(nova.id)).lastAnswer ?? "";
@@ -3472,7 +3497,8 @@ test("a mid-run process exit does not leak completed turn counters into the revi
   const { session: started } = await ctrl.call("start_session", { input: { agentId: "pi", message: "slow:80:before-crash" } });
   const id = started.id;
   const state = () => ctrl.sessions.get(id);
-  await ctrl.waitUntil(() => state()?.status === "working");
+  await ctrl.waitUntil(() => state()?.status === "working" && state()?.loaded === true && state()?.starting !== true);
+  await ctrl.waitUntil(async () => JSON.stringify(await ctrl.readMessages(id)).includes("before-crash"));
   ctrl.client.send({ type: "in", sessionId: id, line: JSON.stringify({ id: "crash-follow-up", type: "follow_up", message: "die:30" }) });
   await ctrl.waitUntil(() => state()?.status === "failed");
   assert.equal(state()?.unreadCount, 1);
@@ -5457,6 +5483,76 @@ test("Pi persona get_entries overlays message_edit versions and scrubs silent ed
   const trailingSilent = resp.data.entries.at(-1)?.message;
   assert.equal(trailingSilent?.silentEdit, true);
   assert.equal(trailingSilent?.content.find((b) => b.type === "text")?.text, "");
+});
+
+
+
+test("liveReplay over one megabyte sheds deltas but keeps structural finalization", async (t) => {
+  const tmp = tempDir("pipi-livereplay-overflow-");
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const mock = writeMockAgent(tmp);
+  const ctrl = await openControl(homeDir, { HOME: tmp });
+  let second;
+  t.after(() => {
+    ctrl.client.close();
+    second?.client.close();
+    try { process.kill(JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid, "SIGTERM"); } catch {}
+  });
+  await configureMockAgents(ctrl, mock);
+  const attached = await ctrl.call("attach", { session: { cwd: workDir, agentId: "pi", agentName: "Pi", driver: "pi", runtimeMode: "full-access" } });
+  const sid = attached.session.id;
+  ctrl.client.send({ type: "in", sessionId: sid, line: JSON.stringify({ id: "overflow", type: "prompt", message: "overflow:900" }) });
+  await ctrl.waitUntil(() => ctrl.events.some((e) => e.type === "out" && e.sessionId === sid && e.line?.includes("overflow final answer")));
+  second = await openControl(homeDir, { HOME: tmp });
+  const again = await second.call("attach", { session: { id: sid, cwd: workDir, agentId: "pi", driver: "pi" } });
+  await second.waitUntil(() => second.events.some((e) => e.type === "out" && e.sessionId === sid && e.attachId === again.id));
+  const replayed = second.events.filter((e) => e.type === "out" && e.sessionId === sid && e.attachId === again.id).map((e) => JSON.parse(e.line));
+  const types = replayed.map((r) => r.type);
+  assert.ok(types.includes("agent_start"), "overflow never wipes the turn boundary");
+  assert.ok(types.includes("message_start"), "overflow keeps message structure");
+  assert.ok(types.includes("message_end"), "overflow keeps the finalizing full message");
+  assert.ok(replayed.some((r) => r.type === "message_end" && r.message?.content?.[0]?.text === "overflow final answer"), "final content survives replay");
+  const deltaCount = replayed.filter((r) => r.type === "message_update").length;
+  assert.ok(deltaCount < 80, `streaming deltas were shed rather than disabling replay (${deltaCount})`);
+  await ctrl.waitUntil(() => ctrl.sessions.get(sid)?.status === "idle");
+});
+
+test("message_edit uses ordered delivery and remains in mid-turn live replay", async (t) => {
+  const tmp = tempDir("pipi-message-edit-replay-");
+  const homeDir = path.join(tmp, "home");
+  const env = { HOME: tmp, PI_CODING_AGENT_DIR: path.join(tmp, "agent") };
+  const mock = writeMockAgent(tmp, { dynamicEntries: true });
+  const ctrl = await openControl(homeDir, env);
+  let second;
+  t.after(() => {
+    ctrl.client.close();
+    second?.client.close();
+    try { process.kill(JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid, "SIGTERM"); } catch {}
+  });
+  await configureMockAgents(ctrl, mock);
+  const started = await ctrl.call("start_session", { input: { persona: true, agentId: "pi", runtimeMode: "full-access" } });
+  const sid = started.session.id;
+  await ctrl.call("attach", { session: { id: sid } });
+  const records = () => ctrl.events.filter((e) => e.type === "out" && e.sessionId === sid).map((e) => JSON.parse(e.line));
+  ctrl.client.send({ type: "in", sessionId: sid, line: JSON.stringify({ id: "seed", type: "prompt", message: "Initial editable answer" }) });
+  await ctrl.waitUntil(() => records().some((r) => r.type === "agent_settled"));
+  ctrl.events.length = 0;
+  await ctrl.call("send", { sessionId: sid, message: '<pipi-message from="s_child" title="Worker" agent="Pi" status="idle">edit-replay:900:Replayed ordered edit</pipi-message>' });
+  await ctrl.waitUntil(() => records().some((r) => r.type === "message_edit"));
+  const liveTypes = records().map((r) => r.type);
+  const editAt = liveTypes.indexOf("message_edit");
+  assert.ok(editAt >= 0, "attached client receives message_edit");
+  assert.ok(liveTypes.slice(0, editAt).includes("message_start"), "edit remains ordered after the user-message echo started");
+  assert.equal(liveTypes.includes("agent_settled"), false, "the scripted turn is still open when the edit is observed");
+  second = await openControl(homeDir, env);
+  const attach = await second.call("attach", { session: { id: sid } });
+  await second.waitUntil(() => second.events.some((e) => e.type === "out" && e.sessionId === sid && e.attachId === attach.id));
+  const replayed = second.events.filter((e) => e.type === "out" && e.sessionId === sid && e.attachId === attach.id).map((e) => JSON.parse(e.line));
+  assert.ok(replayed.some((r) => r.type === "agent_start"), "replay keeps the pinned turn boundary");
+  assert.ok(replayed.some((r) => r.type === "message_edit" && r.versions?.at(-1)?.content === "Replayed ordered edit"), "mid-turn replay carries message_edit instead of dropping it");
+  await ctrl.waitUntil(() => records().some((r) => r.type === "agent_settled"));
 });
 
 // ── Workspace hygiene, registry resilience & Super Agent rediscovery ───────

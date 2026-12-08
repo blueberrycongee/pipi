@@ -1647,7 +1647,6 @@ export const messages: Record<string, string> = {
   "Window": "Fenster",
   "Words the event must contain": "Wörter, die das Ereignis enthalten muss",
   "Words, separated by commas (optional)": "Wörter, durch Kommas getrennt (optional)",
-  "Worked for {duration}": "Dauer: {duration}",
   "Working": "In Arbeit",
   "Working on {n} tasks…": "Arbeitet an {n} Aufgaben…",
   "Workspace": "Arbeitsbereich",

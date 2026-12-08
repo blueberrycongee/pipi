@@ -2789,7 +2789,12 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
   // there; track that owner here rather than freezing the process that first mounted it.
   effect(() => {
     const key = conversationKey();
-    const daemonId = (headingDaemonSession() ?? currentDaemonSession())?.id;
+    // While a switch is still heading elsewhere, `conversationKey` can still be
+    // the outgoing surface's key. Reading the destination here would rewrite that
+    // outgoing surface's identity; once the destination lands, the settled open
+    // session is the only owner this key may take.
+    if (pendingSession()) return;
+    const daemonId = currentDaemonSession()?.id;
     untracked(() => {
       surfaceMap.get(key)?.daemonId.set(daemonId);
     });

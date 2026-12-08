@@ -69,17 +69,17 @@ test("legacy unstamped coding history omits time dividers and hover times withou
   expect(app.count("id:reply-message-time")).toBe(0);
 });
 
-test("Pip mode shows >=5s duration footnotes, merges Edited + duration on one line, toggles process details, and shows time in avatar card & menu", async () => {
+test("Pip mode hides duration footnotes, keeps Edited, and shows turn duration in the avatar card", async () => {
   const now = new Date();
   const baseToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 10, 0, 0).getTime();
   const nextTurnAt = baseToday + 30 * 60_000;
   const thirdTurnAt = nextTurnAt + 30 * 60_000;
 
   const history = [
-    // Turn 1: < 5s quick chat (0px extra footnote)
+    // Turn 1: < 5s quick chat
     { role: "user", content: "Hi Pip", timestamp: baseToday },
     { role: "assistant", content: [{ type: "text", text: "Hey there." }], provider: "test", model: "test", timestamp: baseToday + 2000, stopReason: "stop" },
-    // Turn 2: >= 5s with tool details (clickable footnote toggles process)
+    // Turn 2: >= 5s with tool details (the avatar card still opens the process)
     { role: "user", content: "Check files", timestamp: nextTurnAt },
     { role: "toolResult", toolCallId: "r1", toolName: "read", content: [{ type: "text", text: "{}" }], isError: false, timestamp: nextTurnAt + 5000 },
     {
@@ -93,7 +93,7 @@ test("Pip mode shows >=5s duration footnotes, merges Edited + duration on one li
       timestamp: nextTurnAt + 12_000,
       stopReason: "stop",
     },
-    // Turn 3: >= 5s AND edited -> single-line "Edited · Worked for 2m 18s"
+    // Turn 3: >= 5s AND edited -> only the Edited footnote remains
     { role: "user", content: "Long summary", timestamp: thirdTurnAt },
     {
       role: "assistant",
@@ -120,33 +120,22 @@ test("Pip mode shows >=5s duration footnotes, merges Edited + duration on one li
   expect(app.texts()).toContain(hhmm(nextTurnAt));
   expect(app.texts()).toContain(hhmm(thirdTurnAt));
 
-  // Turn 1 (<5s) has no duration footnote; Turn 2 (12s) and Turn 3 (2m 18s) do
-  expect(app.count("id:pip-turn-duration")).toBe(2);
-  expect(app.texts()).toContain("Worked for 12s");
-  expect(app.texts()).toContain("Worked for 2m 18s");
+  // Neither >=5s tail bubble renders a duration footnote; the edited bubble still renders Edited.
+  expect(app.count("id:pip-turn-duration")).toBe(0);
+  expect(app.texts().some((t) => t.startsWith("Worked for"))).toBe(false);
+  expect(app.count("id:pip-message-edited")).toBe(1);
+  expect(app.texts()).toContain("Edited");
 
-  // Merged Edited · Worked for 2m 18s stays on one horizontal line (same y)
-  const editedBox = app.layout("id:pip-message-edited")!;
-  const mergedDurationBox = app.layout("id:pip-turn-duration >> nth=1")!;
-  expect(Math.abs(editedBox.y - mergedDurationBox.y)).toBeLessThanOrEqual(1);
-  expect(editedBox.x + editedBox.width).toBeLessThan(mergedDurationBox.x);
-
-  // Reserved bottom space: Turn 2's footnote does not overlap Turn 3's time divider below it
-  const turn2DurationBox = app.layout("id:pip-turn-duration >> nth=0")!;
-  const thirdDividerBox = app.layout("id:conversation-time-divider >> nth=2")!;
-  expect(turn2DurationBox.y + turn2DurationBox.height).toBeLessThanOrEqual(thirdDividerBox.y);
-
-  // Clicking Pip's duration footnote on Turn 2 toggles its process details
+  // Turn 2's avatar card still carries the exact time, its duration summary, and the process toggle.
   expect(app.texts()).not.toContain("Read package.json");
-  await app.press("id:pip-turn-duration >> nth=0");
-  await app.waitFor("text:Read package.json");
-  await app.press("id:pip-turn-duration >> nth=0");
-  await app.waitUntil(() => !app.texts().includes("Read package.json"));
-
-  // Clicking Pip's avatar reveals exact time inside PipStatusCard
-  await app.press("id:pip-message-avatar >> nth=0");
+  await app.press("id:pip-message-avatar >> nth=1");
   await app.waitFor("id:pip-status-card");
   expect(app.count("id:pip-status-time")).toBe(1);
+  expect(app.texts()).toContain("Finished in 12 seconds · Read package.json");
+  await app.press("id:pip-process-toggle");
+  await app.waitFor("text:Read package.json");
+  await app.press("id:pip-process-toggle");
+  await app.waitUntil(() => !app.texts().includes("Read package.json"));
   await app.keyboard.press("escape");
   await app.waitUntil(() => app.count("id:pip-status-card") === 0);
 
@@ -158,7 +147,7 @@ test("Pip mode shows >=5s duration footnotes, merges Edited + duration on one li
   expect(app.count("id:pip-menu-time")).toBe(1);
 });
 
-test("Pip mode localizes centered time dividers and merged duration footnotes in Chinese", async () => {
+test("Pip mode localizes centered time dividers without duration footnotes in Chinese", async () => {
   const now = new Date();
   const baseToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 10, 0, 0).getTime();
   const nextTurnAt = baseToday + 20 * 60_000;
@@ -188,7 +177,13 @@ test("Pip mode localizes centered time dividers and merged duration footnotes in
 
   expect(app.texts()).toContain(`今天 ${hhmm(baseToday)}`);
   expect(app.texts()).toContain(hhmm(nextTurnAt));
-  expect(app.texts()).toContain("用时 12 秒");
-  expect(app.texts()).toContain("用时 2 分 18 秒");
+  expect(app.count("id:pip-turn-duration")).toBe(0);
+  expect(app.texts()).not.toContain("用时 12 秒");
+  expect(app.texts()).not.toContain("用时 2 分 18 秒");
   expect(app.texts()).toContain("已编辑");
+
+  await app.press("id:pip-message-avatar >> nth=0");
+  await app.waitFor("id:pip-status-card");
+  expect(app.count("id:pip-status-turn-summary")).toBe(1);
+  expect(app.texts()).toContain("用时 12 秒");
 });

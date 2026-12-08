@@ -2535,55 +2535,80 @@ function stashTranscript() {
  */
 /** Live events received from a newly attached client before its authoritative `landHistory` commits. */
 let pendingAttachClient: PiClient | undefined;
-let pendingAttachEvents: SessionEvent[] = [];
+let pendingAttachPreEvents: SessionEvent[] = [];
+let pendingAttachPostEvents: SessionEvent[] = [];
+let pendingAttachHistoryRequestId: string | undefined;
+let pendingAttachHistoryResponseSeen = false;
 
 function clearPendingAttach() {
   pendingAttachClient = undefined;
-  pendingAttachEvents = [];
+  pendingAttachPreEvents = [];
+  pendingAttachPostEvents = [];
+  pendingAttachHistoryRequestId = undefined;
+  pendingAttachHistoryResponseSeen = false;
+}
+
+/**
+ * Marks the next request as the authoritative history baseline whose response
+ * splits pre-history catch-up from genuinely new live events. When the baseline
+ * moves forward (first `get_state` for a possible watermark hit, then the real
+ * history read once that hit is impossible), everything buffered before the move
+ * is by definition pre-response for the new baseline and returns to `pre`.
+ */
+function trackPendingAttachHistoryRequest(source: PiClient) {
+  if (source !== pendingAttachClient) return;
+  if (pendingAttachPostEvents.length) pendingAttachPreEvents.push(...pendingAttachPostEvents.splice(0));
+  pendingAttachHistoryRequestId = source.peekId();
+  pendingAttachHistoryResponseSeen = false;
+}
+
+function notePendingAttachResponse(source: PiClient | undefined, record: { id?: string; success?: boolean }) {
+  if (!source || source !== pendingAttachClient || record.success === false) return;
+  if (record.id !== undefined && record.id === pendingAttachHistoryRequestId) pendingAttachHistoryResponseSeen = true;
+}
+
+function bufferPendingAttachEvent(event: SessionEvent) {
+  (pendingAttachHistoryResponseSeen ? pendingAttachPostEvents : pendingAttachPreEvents).push(event);
 }
 
 /**
  * Replays live events buffered during attach without duplicating messages that
  * `displayHistory` already returned.
  */
-function replayPendingAttachEvents(messages: readonly AgentMessage[]) {
-  const buffered = pendingAttachEvents;
+function replayPendingAttachEvents(messages: readonly AgentMessage[], options?: { watermarkHit?: boolean }) {
+  const pre = pendingAttachPreEvents;
+  const post = pendingAttachPostEvents;
   const active = client;
   const source = pendingAttachClient;
   clearPendingAttach();
-  if (!buffered.length || !active || active !== source) return;
+  if ((!pre.length && !post.length) || !active || active !== source) return;
   const hadPendingAssistant = messages.some((m) => m.role === "assistant" && m.stopReason === "pending");
   withHydration(() => {
     batch(() => {
-      if (hadPendingAssistant) {
-        // External bridges include the in-flight pending turn in `get_messages`; only replay
-        // session/lifecycle events that may have raced with `get_state`.
-        for (const event of buffered) {
-          if (
-            event.type === "agent_settled" ||
-            event.type === "queue_update" ||
-            event.type === "session_info_changed" ||
-            event.type === "thinking_level_changed"
-          ) {
-            onEvent(event);
-          }
-        }
-      } else {
-        // Native Pi `get_entries` persists on `message_end`, omitting any in-flight assistant deltas:
-        // skip events up through the last `message_end` (already in `messages`), and replay everything after.
-        let startAt = 0;
-        for (let i = buffered.length - 1; i >= 0; i--) {
-          if (buffered[i].type === "message_end") {
-            startAt = i + 1;
-            break;
-          }
-        }
-        for (let i = startAt; i < buffered.length; i++) {
+      const replay = (events: SessionEvent[]) => {
+        for (const event of events) {
           // A user echo the snapshot already confirmed is filtered by the
           // transcript's exact wire identity — never by role alone, so a real
           // repeated same-text send still lands.
-          onEvent(buffered[i]);
+          onEvent(event);
         }
+      };
+      if (messages.length === 0 && options?.watermarkHit !== true) {
+        replay([...pre, ...post]);
+      } else if (hadPendingAssistant) {
+        // External bridges include the in-flight pending turn in `get_messages`: before
+        // the response only lifecycle state is safe; everything after it is genuinely new,
+        // including records bundled into the same `out_batch` chunk.
+        const lifecycle = new Set(["agent_start", "turn_start", "queue_update", "session_info_changed", "thinking_level_changed", "auto_retry_start", "auto_retry_end"]);
+        replay(pre.filter((event) => lifecycle.has(event.type)));
+        replay(post);
+      } else {
+        // Settled history is complete only through the last `message_end` emitted before
+        // the baseline response. Post-response records are never part of that backwards
+        // skip: a whole reply can start and finish while the state refresh is still awaiting.
+        let afterLastPreEnd = 0;
+        for (let i = 0; i < pre.length; i++) if (pre[i].type === "message_end") afterLastPreEnd = i + 1;
+        replay([...pre.slice(afterLastPreEnd), ...post]);
       }
       markTranscriptSeen(true);
       flush();
@@ -2858,11 +2883,19 @@ function landHistory(messages: AgentMessage[], tailWindowOrBaseline: boolean | T
         before.commitStagedUsers();
       }
       if (shown) {
-        if (snapPending()) snapPending.set(false);
-        // The stash shown ahead is confirmed as the agent's own history: record
-        // the watermark it answered for, or every later warm switch must read
-        // the whole history again.
+        // The stash is already the visible transcript, so there is nothing to
+        // replace or flush — but the switch still lands here. Finish the leaving
+        // transition and publish the landing counters while preserving the
+        // snap-pending grace window the outgoing surface is using.
         if (watermark) transcriptWatermarks.set(transcript, watermark);
+        batch(() => {
+          reconcileTick.update((n) => n + 1);
+          if (leaving()) {
+            leaving.set(false);
+            arrived.update((n) => n + 1);
+          }
+          landed.update((n) => n + 1);
+        });
         return;
       }
       transcript = before;
@@ -2936,6 +2969,7 @@ function landSnapshot(file: string | undefined, daemonId: string | undefined, sn
       if (file) visited.delete(file);
       if (daemonId) visitedByDaemon.delete(daemonId);
       succeed(prior, fresh);
+      prior.carryStagedTo(fresh);
     }
     if (file) dirtyVisitedFiles.delete(file);
     if (daemonId) dirtyVisitedDaemons.delete(daemonId);
@@ -2979,7 +3013,7 @@ export async function reconcileOpenSessionSnapshot(): Promise<boolean> {
   const daemonId = openDaemonId();
   if (!file || heading()) return false;
   const epoch = snapshotEpoch;
-  const snap = await backend().readSessionSnapshot(file, { keepBackgroundTools: true }).catch(() => undefined);
+  const snap = await backend().readSessionSnapshot(file, { keepBackgroundTools: true, persona: isPersonaSession() }).catch(() => undefined);
   if (!snap?.messages.length) return false;
   if (snapshotEpoch !== epoch || heading() || openDaemonId() !== daemonId) return false;
   if ((state()?.sessionFile ?? currentDaemonSession()?.file) !== file) return false;
@@ -3142,7 +3176,7 @@ function retireDaemonSessionsMissing(present: ReadonlySet<string>) {
  * workspace list (a file first appearing is how a fresh session gets a row at all).
  */
 /** Registry pushes already in flight when the user opens a session must not repaint the badge they just cleared. */
-const pendingDaemonReadClears = new Set<string>();
+const pendingDaemonReadClears = new Map<string, { lastActive?: number; unreadCount: number }>();
 
 /** Structural equality for the small JSON-shaped values in a daemon registry record (`undefined` keys mean absent). */
 function sameSemanticValue(left: unknown, right: unknown): boolean {
@@ -3235,8 +3269,15 @@ export function upsertDaemonSessions(incoming: readonly DaemonSession[], options
 
   for (let i = 0; i < incoming.length; i++) {
     let session = incoming[i];
-    if (pendingDaemonReadClears.has(session.id)) {
-      if (session.unread || (session.unreadCount ?? 0) > 0) {
+    const pendingReadClear = pendingDaemonReadClears.get(session.id);
+    if (pendingReadClear) {
+      const unreadNow = session.unread || (session.unreadCount ?? 0) > 0;
+      const newerActivity = typeof session.lastActive === "number" && typeof pendingReadClear.lastActive === "number" && session.lastActive > pendingReadClear.lastActive;
+      if (unreadNow && newerActivity) {
+        // A reply that arrived after the user had already left is new work, not the
+        // stale pre-clear registry push racing behind `mark_read`.
+        pendingDaemonReadClears.delete(session.id);
+      } else if (unreadNow) {
         session = { ...session, unread: false, unreadCount: 0 };
       } else {
         pendingDaemonReadClears.delete(session.id);
@@ -3422,7 +3463,7 @@ function clearDaemonUnreadLocal(sessionId: string) {
   if (at < 0) return;
   const held = list[at];
   if (!held.unread && (held.unreadCount ?? 0) <= 0) return;
-  pendingDaemonReadClears.add(sessionId);
+  pendingDaemonReadClears.set(sessionId, { lastActive: held.lastActive, unreadCount: held.unreadCount ?? (held.unread ? 1 : 0) });
   const cleared: DaemonSession = { ...held, unread: false, unreadCount: 0 };
   const next = list.slice();
   next[at] = cleared;
@@ -4400,6 +4441,7 @@ async function launch(
     markBoot("launch:afterConnect");
     if (!started) return;
     if ((reopen || daemonId) && !preserveRows) {
+      trackPendingAttachHistoryRequest(started);
       let first = await withStartupTimeout(started.request("get_state"), agentLabel);
       if (mine !== generation) return;
       if (reopen && first.sessionFile !== reopen && !first.isStreaming) {
@@ -4410,6 +4452,7 @@ async function launch(
         const switched = await withStartupTimeout(started.request("switch_session", { sessionPath: reopen }), agentLabel);
         if (mine !== generation) return;
         if (!switched.cancelled) {
+          trackPendingAttachHistoryRequest(started);
           first = await withStartupTimeout(started.request("get_state"), agentLabel);
           if (mine !== generation) return;
         }
@@ -4474,7 +4517,7 @@ async function launch(
           phase.set({ name: "ready" });
           if (history) landHistory(history.messages, history.truncatedHead === true, history.historyWatermark);
           else if (watermarkHit) confirmWarmHistory(first.historyWatermark);
-          replayPendingAttachEvents(history?.messages ?? []);
+          replayPendingAttachEvents(history?.messages ?? [], { watermarkHit });
         });
       });
       if ((state() ?? first).sessionFile) reportSessionFile();
@@ -4662,12 +4705,16 @@ async function connect(cwd: string, agentId: string, mine: number, reopen?: stri
   let started: PiClient | undefined;
   started = new PiClient(transport, {
     onEvent: (event) => routeEvent(started, event),
+    onResponse: (record) => notePendingAttachResponse(started, record),
     onUiRequest: (ui) => routeUiRequest(started, ui),
     onExit: (exit, stderr) => routeExit(started, exit, stderr, agentLabel),
   });
   client = started;
   pendingAttachClient = started;
-  pendingAttachEvents = [];
+  pendingAttachPreEvents = [];
+  pendingAttachPostEvents = [];
+  pendingAttachHistoryRequestId = undefined;
+  pendingAttachHistoryResponseSeen = false;
   clientDaemonId.set(started, settledSession.id);
   batch(() => {
     if (settledSession !== session) upsertDaemonSession(settledSession);
@@ -5541,6 +5588,7 @@ async function displayHistory(from: PiClient, agentId: string, tailMessages?: nu
   const args = tailMessages !== undefined ? { tailMessages } : undefined;
   if (agentId === "pi") {
     try {
+      trackPendingAttachHistoryRequest(from);
       const { entries, leafId, truncatedHead, historyWatermark } = await from.request("get_entries", args ?? {});
       return { messages: piHistoryMessages(entries, leafId), truncatedHead, historyWatermark };
     } catch (error) {
@@ -5548,6 +5596,7 @@ async function displayHistory(from: PiClient, agentId: string, tailMessages?: nu
       if (!(error instanceof PiError && /unknown command/i.test(error.message))) throw error;
     }
   }
+  trackPendingAttachHistoryRequest(from);
   return from.request("get_messages", args ?? {});
 }
 
@@ -5562,6 +5611,7 @@ async function syncSession() {
   const [, history] = await Promise.all([refreshState(), displayHistory(source, currentAgentId(), 60)]);
   if (source !== client) return;
   landHistory(history.messages, history.truncatedHead === true, history.historyWatermark);
+  replayPendingAttachEvents(history.messages);
   reportSessionFile();
   void refreshLevels();
   void refreshStats();
@@ -5673,7 +5723,7 @@ function onEvent(event: SessionEvent, source?: PiClient) {
   // without dropping words; events from an outgoing same-process session while `ahead`
   // is set are still discarded so they never leak into the destination.
   if (client && client === pendingAttachClient) {
-    pendingAttachEvents.push(event);
+    bufferPendingAttachEvent(event);
     return;
   }
   if (ahead) return;
