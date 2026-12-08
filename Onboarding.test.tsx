@@ -466,3 +466,95 @@ test("a slow scan can never change the step count under the person's finger", as
   await app.press("id:onboarding-continue");
   await app.waitUntil(() => app.count("id:onboarding-root") === 0);
 });
+
+// ── Optional starter-squad presets ───────────────────────────────────────────
+
+test("starter presets are visible but opt-in, and selected zero-dependency presets adopt after the guide", async () => {
+  const app = await launch();
+  await app.waitFor("id:onboarding-root");
+  await app.press("id:onboarding-continue");
+  await app.press("id:onboarding-continue");
+  await app.press("id:onboarding-continue");
+  await app.waitFor("text:Meet your Super Agent");
+  await app.waitFor("id:onboarding-starter-squad");
+  await app.waitFor("id:onboarding-squad-docs-notes");
+  await app.waitFor("id:onboarding-squad-tech-radar");
+  expect(app.count("id:onboarding-squad-repo-auditor")).toBe(0);
+  expect(app.texts().some((text) => /wechat|微信|group roster|group beta/i.test(text))).toBe(false);
+  await app.waitFor("text:Start using pipi");
+
+  await app.press("id:onboarding-squad-docs-notes");
+  await app.waitFor("text:Adopt 1 and start");
+  await app.press("id:onboarding-squad-tech-radar");
+  await app.waitFor("text:Adopt 2 and start");
+  await app.press("id:onboarding-continue");
+  await app.waitUntil(() => app.count("id:onboarding-root") === 0);
+  await app.waitFor("text:Notes");
+  await app.waitFor("text:Tech Radar");
+});
+
+test("choosing a workspace makes repo-auditor available as a third optional starter", async () => {
+  const app = await launch({ "harness.pickedFolder": "/tmp/pipi-onboarding-workspace" });
+  await app.waitFor("id:onboarding-root");
+  await app.press("id:onboarding-continue");
+  await app.press("id:onboarding-continue");
+  await app.press("id:onboarding-continue");
+  await app.waitFor("text:Workspace folder");
+  await app.press("id:onboarding-workspace-choose");
+  await app.waitFor("id:onboarding-squad-repo-auditor");
+  expect(app.texts()).toContain("Start using pipi");
+  await app.press("id:onboarding-squad-repo-auditor");
+  await app.waitFor("text:Adopt 1 and start");
+  await app.press("id:onboarding-continue");
+  await app.waitUntil(() => app.count("id:onboarding-root") === 0);
+  await app.waitFor("text:Bug Hunter");
+});
+
+test("the starter squad shares the optional bot-import step without becoming mandatory", async () => {
+  const app = await launch({ "harness.discoveredBots": JSON.stringify([OPENCLAW_BOT]) });
+  await app.waitFor("id:onboarding-root");
+  await app.waitUntil(() => stepDots(app) === 5, { timeout: 5000 });
+  await app.press("id:onboarding-continue");
+  await app.press("id:onboarding-continue");
+  await app.press("id:onboarding-continue");
+  await app.waitFor("text:Meet your Super Agent");
+  expect(app.count("id:onboarding-starter-squad")).toBe(0);
+  await app.press("id:onboarding-continue");
+  await app.waitFor("text:Bring your bots along");
+  await app.waitFor("id:onboarding-starter-squad");
+
+  // The discovered bot stays opt-out as before; presets stay opt-in. Unticking
+  // the bot therefore returns the button to the zero-blocking start label.
+  await app.press("id:onboarding-import-openclaw-workspace");
+  await app.waitFor("text:Start using pipi");
+  await app.press("id:onboarding-squad-docs-notes");
+  await app.waitFor("text:Adopt 1 and start");
+  await app.press("id:onboarding-continue");
+  await app.waitUntil(() => app.count("id:onboarding-root") === 0);
+  await app.waitFor("text:Notes");
+  expect(app.texts()).not.toContain("Codex");
+});
+
+test("the optional starter squad scales or scrolls inside the footer on a narrow window", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 620,
+    height: 700,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: { "harness.scenario": "welcome", "harness.onboarding": "true", "harness.pickedFolder": "/tmp/pipi-onboarding-workspace" },
+  });
+  await app.waitFor("id:onboarding-root");
+  await app.press("id:onboarding-continue");
+  await app.press("id:onboarding-continue");
+  await app.press("id:onboarding-continue");
+  await app.waitFor("text:Workspace folder");
+  await app.press("id:onboarding-workspace-choose");
+  await app.waitFor("id:onboarding-starter-squad");
+  const strip = app.layout("id:onboarding-starter-squad")!;
+  const action = app.layout("id:onboarding-continue")!;
+  expect(strip.x).toBeGreaterThanOrEqual(0);
+  expect(strip.width).toBeLessThanOrEqual(620);
+  expect(strip.y + strip.height).toBeLessThanOrEqual(action.y + 1);
+  expect(app.layout("id:onboarding-squad-repo-auditor")!.height).toBeLessThanOrEqual(strip.height + 1);
+});

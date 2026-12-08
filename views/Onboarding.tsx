@@ -1,10 +1,11 @@
 import type { JSX } from "nsh";
-import { cleanup, Clipboard, colorScheme, createAnimatedValue, createMotion, effect, keymap, reduceMotion, Scroll, Shader, signal, Text, untracked, View } from "nsh";
+import { cleanup, Clipboard, colorScheme, createAnimatedValue, createMotion, effect, keymap, reduceMotion, Scroll, Shader, signal, Text, untracked, View, windowSize } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import type { AgentHarnessStatus, RuntimeMode } from "../agents/types";
 import { formatAgentMeta, runtimeModeIcon, runtimeModeText, tr, tf } from "../lib/i18n";
 import { effectiveTitleBarBottom, SHEET_INSET, TITLE_BAR_HEIGHT, titleBarArea } from "../lib/layout";
 import { userDisplayName } from "../lib/user-name";
+import { visiblePersonaPresets, type PresetDefinition } from "../lib/persona-presets";
 import {
   DYNAMIC_WALLPAPER_ENABLED,
   WALLPAPER_PRESET_META,
@@ -17,11 +18,13 @@ import { COAT_IDS, COATS, type CoatId } from "../mascot/geometry";
 import { Pip } from "../mascot/Pip";
 import type { Mood } from "../mascot/Pip";
 import {
+  adoptPersonalAgentPreset,
   availableAgents,
   openWorkspace,
   removeWallpaper,
   refreshAgents,
   resolveFallbackAgent,
+  sendPersonalAgentPresetKickoff,
   setWallpaperPreset,
   toast,
   updatePreferredRuntimeMode,
@@ -62,6 +65,8 @@ import {
   resetOnboardingPersonaValue,
 } from "./OnboardingPersonaStep";
 import { BotImportList } from "./BotImportList";
+import { PersonaAvatar } from "./PersonaAvatar";
+import { notesDir } from "../store/docs";
 import type { PersonaFormValue } from "./PersonaForm";
 import { WallpaperUnderlay } from "./Wallpaper";
 import themeJson from "../theme.json";
@@ -180,6 +185,7 @@ export function Onboarding() {
   const importStepLock = signal<boolean | undefined>(undefined);
   const importSelection = signal<string[]>([]);
   const importSeeded = signal(false);
+  const presetSelection = signal<string[]>([]);
 
   const initiallyOpen = untracked(isOnboardingOpen);
   const mounted = signal(initiallyOpen);
@@ -209,6 +215,7 @@ export function Onboarding() {
         importStepLock.set(undefined);
         importSelection.set([]);
         importSeeded.set(false);
+        presetSelection.set([]);
         agentChoiceTouched.set(false);
         copiedInstallAgent.set(undefined);
         welcomeMood.set(reduceMotion() ? "idle" : "sleep");
@@ -272,6 +279,53 @@ export function Onboarding() {
     return unimportedBots().filter((bot) => chosen.has(bot.key));
   };
 
+  /** Zero-dependency starters, plus the repository hunter only once a workspace exists. */
+  const starterPresets = () =>
+    ["docs-notes", "tech-radar", "repo-auditor"]
+      .map((id) => visiblePersonaPresets().find((preset) => preset.id === id))
+      .filter((preset): preset is PresetDefinition => Boolean(preset))
+      .filter((preset) => preset.id !== "repo-auditor" || Boolean(workspaceFolder()))
+      .slice(0, 3);
+  const selectedStarterPresets = () => {
+    const chosen = new Set(presetSelection());
+    return starterPresets().filter((preset) => chosen.has(preset.id));
+  };
+  const starterPresetEnabled = (id: string) => presetSelection().includes(id);
+  const toggleStarterPreset = (id: string) => {
+    presetSelection.set(starterPresetEnabled(id) ? presetSelection().filter((preset) => preset !== id) : [...presetSelection(), id]);
+  };
+
+  const adoptStarterPreset = async (preset: PresetDefinition, picked: PersonaFormValue | undefined) => {
+    const folder = workspaceFolder();
+    const pickedAgent = availableAgents().find((agent) => agent.id === picked?.agentId);
+    const pickedAgentCanOrchestrate = pickedAgent && pickedAgent.driver !== "opencode" && pickedAgent.driver !== "cursor";
+    const usePickedChoice = Boolean(pickedAgentCanOrchestrate);
+    const result = await adoptPersonalAgentPreset({
+      presetId: preset.id,
+      name: preset.shortName(),
+      description: preset.tagline(),
+      ...(usePickedChoice ? { agentId: picked?.agentId, model: picked?.model, thinkingLevel: picked?.thinkingLevel, modelConfigs: picked?.modelConfigs } : {}),
+      runtimeMode: preset.recommendedRuntimeMode,
+      ...(preset.recommendedThinking ? { thinking: preset.recommendedThinking } : {}),
+      config: {
+        ...(preset.id === "repo-auditor" && folder ? { workspace: folder } : {}),
+        ...(preset.id === "docs-notes" ? { docsFolder: notesDir() } : {}),
+        ...(preset.id === "tech-radar" ? { topicPacks: preset.topicPacks?.map((pack) => pack.id) ?? [] } : {}),
+      },
+    });
+    void sendPersonalAgentPresetKickoff(result.session.id, result.kickoffPrompt).catch(() => {
+      toast("warning", tr("The preset was adopted, but its first run could not start.", "预设已领养，但首次启动失败。"));
+    });
+  };
+
+  const adoptStarterPresets = (chosen: readonly PresetDefinition[], picked: PersonaFormValue | undefined) => {
+    for (const preset of chosen) {
+      void adoptStarterPreset(preset, picked).catch(() => {
+        toast("warning", tf("{name} could not be adopted yet.", "{name} 暂时无法领养。", { name: preset.shortName() }));
+      });
+    }
+  };
+
   // Latch the step count the moment Step 3 opens ("Recognise your Super Agent").
   effect(() => {
     if (!isOnboardingOpen() || step() < BASE_STEP_COUNT - 1) return;
@@ -312,6 +366,7 @@ export function Onboarding() {
     const folder = workspaceFolder();
     const picked = personaPick() ?? onboardingPersonaValue();
     const chosen = importBots ? selectedImportBots() : [];
+    const chosenPresets = selectedStarterPresets();
     const commit = () => {
       completeOnboarding();
       if (setupPersonalAgent) {
@@ -319,8 +374,9 @@ export function Onboarding() {
         void finishOnboardingPersona(picked).catch(() => undefined);
       }
       if (folder) void openWorkspace(folder).catch(() => undefined);
-      // One failed import is a toast, never a rollback of the others.
+      // One failed import or preset is a toast, never a rollback of the others.
       if (chosen.length) void importDiscoveredBots(chosen).catch(() => undefined);
+      if (chosenPresets.length) adoptStarterPresets(chosenPresets, picked);
     };
     // A finite handoff, not pretend loading. Reduced motion never waits.
     if (reduceMotion()) commit();
@@ -771,6 +827,50 @@ export function Onboarding() {
     );
   };
 
+  const starterSquadCardWidth = (count: number) => {
+    const footerWidth = Math.max(0, windowSize().width - 64);
+    const labelAndGaps = 44 + count * 8;
+    return Math.min(176, Math.max(118, Math.floor((footerWidth - labelAndGaps) / Math.max(1, count))));
+  };
+  const starterPresetCard = (preset: PresetDefinition) => {
+    const selected = () => starterPresetEnabled(preset.id);
+    return (
+      <BaseButton
+        testID={`onboarding-squad-${preset.id}`}
+        role="checkbox"
+        selected={selected()}
+        accessibilityLabel={`${preset.shortName()} — ${preset.tagline()}`}
+        onPress={() => toggleStarterPreset(preset.id)}
+        style={{ width: starterSquadCardWidth(starterPresets().length) }}
+        class={`h-12 shrink-0 flex-row items-center gap-2 rounded-xl corner-squircle border px-2 text-left ${PRESS} ${FOCUS_RING} ${
+          selected() ? "border-primary/45 bg-brand-soft/40" : "border-hairline bg-card/90 hover:border-hairline-hover"
+        }`}
+      >
+        <View class="size-7 shrink-0 items-center justify-center overflow-hidden rounded-full border-[0.5px] border-hairline bg-sunken">
+          <PersonaAvatar coat={preset.preferredCoat} size={28} mood={selected() ? "happy" : "idle"} />
+        </View>
+        <View class="min-w-0 flex-1 gap-0.5">
+          <Text class={`truncate ${uiType("xs")} font-medium text-foreground`}>{preset.shortName()}</Text>
+          <Text class={`truncate ${uiType("2xs")} text-muted-foreground`}>{preset.tagline()}</Text>
+        </View>
+        <Icon name={selected() ? "check" : "plus"} size={12} tone={selected() ? "brand" : "subtle"} class="shrink-0" />
+      </BaseButton>
+    );
+  };
+
+  const starterSquadStrip = () => {
+    const presets = starterPresets();
+    if (!presets.length || step() !== stepCount() - 1) return null;
+    return (
+      <Scroll horizontal testID="onboarding-starter-squad" class="max-w-full overflow-hidden" contentClass="flex-row items-center justify-center gap-2 px-1">
+        <View class="shrink-0 flex-row items-center gap-1">
+          <Text class={`${uiType("2xs")} font-medium text-subtle`}>{tr("Optional", "可选")}</Text>
+        </View>
+        {presets.map(starterPresetCard)}
+      </Scroll>
+    );
+  };
+
   const stepPersona = () => (
     <StepFrame>
       <StepTitle
@@ -829,19 +929,26 @@ export function Onboarding() {
   };
 
   const mainActionLabel = () => {
+    const presetCount = selectedStarterPresets().length;
     if (onImportStep()) {
       const count = selectedImportBots().length;
-      return count > 0
-        ? tf("Import {count} and start", "导入 {count} 个并开始使用", { count })
+      if (count > 0 && presetCount > 0) return tf("Import {count}, adopt {presets} and start", "导入 {count} 个、领养 {presets} 个并开始使用", { count, presets: presetCount });
+      if (count > 0) return tf("Import {count} and start", "导入 {count} 个并开始使用", { count });
+      if (presetCount > 0) return tf("Adopt {count} and start", "领养 {count} 个并开始使用", { count: presetCount });
+      return tr("Start using pipi", "开始使用 pipi");
+    }
+    if (step() === stepCount() - 1) {
+      return presetCount > 0
+        ? tf("Adopt {count} and start", "领养 {count} 个并开始使用", { count: presetCount })
         : tr("Start using pipi", "开始使用 pipi");
     }
-    if (step() === stepCount() - 1) return tr("Start using pipi", "开始使用 pipi");
     if (step() === 2 && !probing() && installedCount() === 0) return tr("Set up later", "稍后设置");
     return tr("Continue", "继续");
   };
 
   const bottomBar = (inline = false) => (
-    <View class={`${inline ? "mt-7" : "h-24 px-8"} shrink-0 items-center justify-center gap-2 ${finishing() ? "opacity-0 pointer-events-none" : ""}`}>
+    <View class={`${inline ? "mt-7" : onImportStep() ? "h-32 px-8" : "h-28 px-8"} shrink-0 items-center justify-center gap-1.5 ${finishing() ? "opacity-0 pointer-events-none" : ""}`}>
+      {!inline ? starterSquadStrip() : null}
       <View class="flex-row items-center justify-center gap-3">
         <View class="size-9 shrink-0 items-center justify-center">
           <If when={step() > 0}>

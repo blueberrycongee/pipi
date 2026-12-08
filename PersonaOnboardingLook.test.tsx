@@ -67,7 +67,9 @@ for (const colorScheme of ["light", "dark"] as const) {
     const app = await launch(colorScheme);
     await app.waitFor("id:sidebar-persona-add");
     await app.press("id:sidebar-persona-add");
-    await app.waitFor("id:persona-create-form");
+  await app.waitFor("id:preset-gallery");
+  await app.press("id:preset-create-custom");
+  await app.waitFor("id:persona-create-form");
     await app.type("id:persona-name-input", "Nova");
     await app.press("id:persona-preset-research");
     await app.screenshot(`.nsh/shots/persona-create-panel-${colorScheme}.png`);

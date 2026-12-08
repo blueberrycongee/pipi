@@ -100,6 +100,7 @@ export function personaOf(personaId: string | undefined) {
     avatar: entry?.avatar,
     coat: personaCoatOf(entry ?? { personaId: id }),
     sessionId: entry?.id,
+    presetId: entry?.presetId,
   };
 }
 

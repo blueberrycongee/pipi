@@ -41,6 +41,7 @@ const FINGERPRINT_FILES = [
   "external-bridge-host.mjs",
   "launch-pi.mjs",
   "pipi-orchestrator-extension.mjs",
+  "persona-presets.mjs",
   "pipi-mcp-stdio.mjs",
   "acp-form.mjs",
   "acp-registry.mjs",
@@ -59,6 +60,8 @@ const FINGERPRINT_FILES = [
   "workspace-path.mjs",
   "worktree.mjs",
   "media-cache.mjs",
+  "groups.mjs",
+  "weixin-ilink.mjs",
 ];
 
 /**

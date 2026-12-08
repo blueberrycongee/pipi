@@ -20,12 +20,19 @@ import { FOCUS_RING, PRESS } from "../ui/styles";
 import { uiHeight, uiType } from "../ui/typography";
 import { BotImportEmpty, BotImportList } from "./BotImportList";
 import { PersonaForm, type PersonaFormValue } from "./PersonaForm";
+import { PresetGallery, presetGalleryStage } from "./PresetGallery";
 
 export const personaCreateOpen = signal(false);
-/** The layer's two views: the shared creation form, or the bots this Mac already has. */
-export const personaCreateMode = signal<"form" | "import">("form");
+/** The layer's three same-surface states: preset gallery, the shared creation form, or the bots this Mac already has. */
+export const personaCreateMode = signal<"gallery" | "form" | "import">("gallery");
 
 export function openPersonaCreate() {
+  personaCreateMode.set("gallery");
+  personaCreateOpen.set(true);
+}
+
+/** The compact rail's direct custom-creation path; the expanded sidebar keeps the preset gallery first. */
+export function openPersonaCreateForm() {
   personaCreateMode.set("form");
   personaCreateOpen.set(true);
 }
@@ -51,11 +58,31 @@ export function PersonaCreateDialog() {
 
   const close = () => {
     personaCreateOpen.set(false);
-    personaCreateMode.set("form");
+    personaCreateMode.set("gallery");
+    presetGalleryStage.set("gallery");
     busy.set(false);
     importing.set(false);
     importSelection.set([]);
   };
+
+  const escapePressed = () => {
+    if (personaCreateMode() === "gallery" && presetGalleryStage() === "adopt") {
+      presetGalleryStage.set("gallery");
+      return;
+    }
+    close();
+  };
+
+  const backToGallery = (testID: string) => (
+    <BaseButton
+      testID={testID}
+      accessibilityLabel={tr("Back to presets", "返回预设列表")}
+      onPress={() => personaCreateMode.set("gallery")}
+      class={`absolute left-2 top-2 z-10 ${uiHeight(28)} w-7 items-center justify-center rounded-full border-[0.5px] border-hairline bg-card/90 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
+    >
+      <Icon name="arrowLeft" size={13} tone="muted-foreground" />
+    </BaseButton>
+  );
 
   const showImport = () => {
     personaCreateMode.set("import");
@@ -120,9 +147,10 @@ export function PersonaCreateDialog() {
   const importView = () => (
     <View
       testID="persona-import-form"
-      class="w-full gap-3 rounded-2xl corner-squircle border-[0.5px] border-hairline bg-popover p-4 shadow-popover"
-      style={{ width: 520 }}
+      class="relative w-full gap-3 rounded-2xl corner-squircle border-[0.5px] border-hairline bg-popover p-4 shadow-popover"
+      style={{ maxWidth: 520 }}
     >
+      {backToGallery("persona-import-back-gallery")}
       <View class="items-center gap-1">
         <Text class={`${uiType("lg")} font-semibold text-foreground`}>{tr("Bring your bots along", "发现你电脑上的已有 Bot")}</Text>
         <Text class={`max-w-100 text-center ${uiType("xs")} leading-relaxed text-muted-foreground`}>
@@ -185,29 +213,37 @@ export function PersonaCreateDialog() {
   );
 
   return (
-    <FloatingLayer open={personaCreateOpen()} onClose={close} closeLabel={tr("Close", "关闭")} panelClass="max-w-full" testID="persona-create-layer">
+    <FloatingLayer open={personaCreateOpen()} onClose={close} onEscape={escapePressed} closeLabel={tr("Close", "关闭")} panelClass="max-h-full max-w-full" testID="persona-create-layer">
       <If
         when={personaCreateMode() === "import"}
         else={
-          <PersonaForm
-            active={() => personaCreateOpen() && personaCreateMode() === "form"}
-            initialEngine={() => activeAgentId()}
-            busy={() => busy()}
-            onSubmit={(value) => void submit(value)}
-            onCancel={close}
-            footerStartSlot={
-              <BaseButton
-                testID="persona-create-import"
-                onPress={showImport}
-                class={`${uiHeight(24)} flex-row items-center gap-1 rounded-md px-1.5 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
-              >
-                <Icon name="sparkle" size={12} tone="subtle" />
-                <Text class={`${uiType("sm")} text-muted-foreground`}>
-                  {platform.os === "macos" ? tr("Import from this Mac…", "从本机导入…") : tr("Import from this computer…", "从本机导入…")}
-                </Text>
-              </BaseButton>
-            }
-          />
+          <If
+            when={personaCreateMode() === "form"}
+            else={<PresetGallery onCustom={() => personaCreateMode.set("form")} onImport={showImport} onClose={close} />}
+          >
+            <View class="relative">
+              {backToGallery("persona-form-back-gallery")}
+              <PersonaForm
+              active={() => personaCreateOpen() && personaCreateMode() === "form"}
+              initialEngine={() => activeAgentId()}
+              busy={() => busy()}
+              onSubmit={(value) => void submit(value)}
+              onCancel={close}
+              footerStartSlot={
+                <BaseButton
+                  testID="persona-create-import"
+                  onPress={showImport}
+                  class={`${uiHeight(24)} flex-row items-center gap-1 rounded-md px-1.5 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
+                >
+                  <Icon name="sparkle" size={12} tone="subtle" />
+                  <Text class={`${uiType("sm")} text-muted-foreground`}>
+                    {platform.os === "macos" ? tr("Import from this Mac…", "从本机导入…") : tr("Import from this computer…", "从本机导入…")}
+                  </Text>
+                </BaseButton>
+              }
+              />
+            </View>
+          </If>
         }
       >
         {importView()}

@@ -1,4 +1,4 @@
-import { cleanup, computed, effect, keymap, Scroll, untracked, View } from "nsh";
+import { cleanup, computed, effect, keymap, Scroll, Text, untracked, View } from "nsh";
 import type { KeyEvent, ScrollRef, ViewRef } from "nsh";
 import { tr } from "../lib/i18n";
 import { effectiveTitleBarBottom } from "../lib/platform-chrome";
@@ -7,14 +7,19 @@ import {
   ensurePersonalAgent,
   leaveSettings,
   listedPersonalAgentIds,
+  openGroupChat,
+  personalAgents,
   pinnedPersonalAgentIds,
   showSettings,
 } from "../store/app";
+import { groups } from "../store/groups";
 import { sidebarOpen } from "../store/prefs";
 import { openDaemonSessionTab } from "../store/tabs";
 import { IconButton } from "../ui/Button";
-import { WALLPAPER_FROST } from "../ui/styles";
-import { openPersonaCreate } from "./PersonaCreateDialog";
+import { PRESS, WALLPAPER_FROST } from "../ui/styles";
+import { GroupAvatar, type GroupMemberRef } from "./GroupAvatar";
+import { openGroupCreate } from "./GroupCreateDialog";
+import { openPersonaCreateForm } from "./PersonaCreateDialog";
 import { personaEntries, PersonaRailTile, type PersonaListEntry } from "./PipRow";
 import {
   railScrollChanged,
@@ -49,6 +54,18 @@ export function SidebarRail() {
     return ordered;
   });
   const settingsOpen = computed(() => currentView().name === "settings");
+  const groupEntries = computed(() => {
+    const agentMap = new Map(personalAgents().map((a) => [a.personaId, a]));
+    return groups().map((g) => ({
+      id: g.id,
+      name: g.name,
+      unreadCount: g.unreadCount,
+      members: g.memberPersonaIds.map((pid) => {
+        const a = agentMap.get(pid);
+        return { personaId: pid, avatar: a?.avatar, coat: a?.coat } as GroupMemberRef;
+      }),
+    }));
+  });
   const tileRefs = new Map<string, ViewRef>();
 
   const tileOrder = computed<string[]>(() => personas().map((p) => p.personaId));
@@ -151,16 +168,46 @@ export function SidebarRail() {
             );
           }}
         </Each>
+        <Each of={groupEntries()} key={(g) => g.id}>
+          {(entry) => {
+            const g = entry();
+            const isActive = currentView().name === "group" && (currentView() as any).groupId === g.id;
+            return (
+              <View
+                class={`flex-col items-center gap-0.5 rounded-xl px-1 py-1.5 cursor-pointer ${PRESS} ${isActive ? "bg-sidebar-accent" : "hover:bg-sidebar-accent/50"}`}
+                onPress={() => openGroupChat(g.id)}
+                accessibilityLabel={g.name}
+                testID={`rail-group-${g.id}`}
+              >
+                <GroupAvatar members={g.members} size={44} />
+                <Text class="text-[10px] text-muted-foreground text-center leading-tight truncate w-full">{g.name}</Text>
+                {g.unreadCount > 0 ? (
+                  <View class="absolute -top-0.5 -right-0.5 min-w-[16px] h-4 rounded-full bg-brand items-center justify-center px-1">
+                    <Text class="text-[9px] text-brand-foreground font-medium">{g.unreadCount > 99 ? "99+" : String(g.unreadCount)}</Text>
+                  </View>
+                ) : null}
+              </View>
+            );
+          }}
+        </Each>
       </Scroll>
 
-      {/* Quiet footer: centered `+` (New Super Agent) and `gear` (Settings) */}
+      {/* Quiet footer: centered `+` (New Super Agent), `+` (New Group), and `gear` (Settings) */}
       <View testID="sidebar-rail-footer" class="shrink-0 flex-row items-center justify-center gap-2 border-t border-sidebar-border px-2 py-2">
         <IconButton
           testID="sidebar-rail-add"
           icon="plus"
           label={tr("New Super Agent", "新建 Super Agent")}
           tipPlacement="top"
-          onPress={() => openPersonaCreate()}
+          onPress={() => openPersonaCreateForm()}
+          class="hover:bg-sidebar-accent active:bg-sidebar-accent"
+        />
+        <IconButton
+          testID="sidebar-rail-add-group"
+          icon="agents"
+          label={tr("New Group", "新建群组")}
+          tipPlacement="top"
+          onPress={() => openGroupCreate()}
           class="hover:bg-sidebar-accent active:bg-sidebar-accent"
         />
         <IconButton

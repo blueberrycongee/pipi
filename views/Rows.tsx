@@ -1939,12 +1939,16 @@ type DeliveryItem = Extract<Row, { kind: "delivery" }>;
 function DeliveryRow(props: { row: DeliveryItem }) {
   const getStream = MediaStreamContext();
   const open = () => isOpen(props.row.id, false);
-  const label = () =>
-    props.row.status === "blocked"
+  const sourceSession = () => (props.row.from === "external" ? undefined : daemonSessionOfId(props.row.from));
+  const presetSetup = () => props.row.fromTitle === "Preset setup" || props.row.fromTitle === "预设初始化";
+  const label = () => {
+    if (presetSetup() && !sourceSession()) return tr("Preset setup", "预设初始化");
+    return props.row.status === "blocked"
       ? tf("{fromTitle} is waiting on you", "「{fromTitle}」在等待你确认", {"fromTitle": props.row.fromTitle})
       : props.row.status === "failed"
         ? tf("{fromTitle} stopped", "「{fromTitle}」已停止", {"fromTitle": props.row.fromTitle})
         : tf("Answer from {fromTitle}", "「{fromTitle}」的回答", {"fromTitle": props.row.fromTitle});
+  };
   const media = () => {
     const items = [
       ...extractDeliveryMedia(props.row.text, workspacePath(), backend().home(), props.row.id),
@@ -2013,12 +2017,14 @@ function DeliveryRow(props: { row: DeliveryItem }) {
         <If when={props.row.status === "blocked"}>
           <View class="size-1.5 rounded-full bg-warning" />
         </If>
-        <IconButton
-          icon="external"
-          size="sm"
-          label={tf("Open {fromTitle}", "打开「{fromTitle}」", {"fromTitle": props.row.fromTitle})}
-          onPress={() => openDaemonSession(props.row.from)}
-        />
+        <If when={Boolean(sourceSession())}>
+          <IconButton
+            icon="external"
+            size="sm"
+            label={tf("Open {fromTitle}", "打开「{fromTitle}」", {"fromTitle": props.row.fromTitle})}
+            onPress={() => openDaemonSession(props.row.from)}
+          />
+        </If>
       </View>
     </Collapsible>
   );

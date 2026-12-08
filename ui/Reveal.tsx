@@ -382,6 +382,8 @@ export function FloatingLayer(props: {
   frameStyle?: ViewStyle;
   panelClass?: string;
   testID?: string;
+  /** Keyboard/cancel dismissal; defaults to `onClose` so scrim clicks can keep different semantics. */
+  onEscape?: () => void;
   /** Called once a close transition has fully unmounted the layer. */
   onExit?: () => void;
   children: JSX.Element;
@@ -507,7 +509,7 @@ export function FloatingLayer(props: {
       >
         <View class={`pointer-events-none absolute inset-0 ${SCRIM}`} style={{ opacity: scrimOpacity }} />
         <If when={props.open}>
-          <Overlay onCancel={props.onClose} class="pointer-events-none" />
+          <Overlay onCancel={props.onEscape ?? props.onClose} class="pointer-events-none" />
           <BaseButton
             testID={props.testID ? `${props.testID}-scrim` : undefined}
             onPress={props.onClose}

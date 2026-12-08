@@ -240,5 +240,9 @@ jobs:
             --package "$PACKAGE" \
             --key "$RUNNER_TEMP/keys/update.secret" \
             --notes update-notes.md -o dist
+          release_flags=()
+          case "$RELEASE_TAG" in
+            v*-*) release_flags=(--prerelease --latest=false) ;;
+          esac
           gh release create "$RELEASE_TAG" --verify-tag --title "pipi $RELEASE_TAG" \
-            --notes-file release-notes.md dist/*
+            --notes-file release-notes.md "${release_flags[@]}" dist/*

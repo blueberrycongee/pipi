@@ -51,12 +51,30 @@ import { loadAcpRegistry } from "./acp-registry.mjs";
 import { cachedDiffWorktree, evictWorktreeDiffCache, isGitRepository as probeIsGitRepository, worktreeStatus as probeWorktreeStatus } from "./worktree-core.mjs";
 import { probeEditors } from "./editors.mjs";
 import { discoverBots } from "./discover-bots.mjs";
+import { buildPresetArtifacts, githubRepoFromRemoteUrl, normalizeGitHubRepo, normalizeRssUrl, presetDefinition, PRESET_IDS, RADAR_TOPIC_PACKS } from "./persona-presets.mjs";
+import { createWeixinChannel } from "./weixin-ilink.mjs";
 import { createTriggerEngine, DEFAULT_SPAWN_MODE, isNoopReply, proxiedFetch, resolvePersonaTarget, WEBHOOK_BODY_LIMIT } from "./triggers.mjs";
 import { appendEdit, backgroundDelivery, editableMessage, editedMessage, editSnapshot, messageText, readEdits, silentEditReply } from "./message-edits.mjs";
 import { SyncLog, SYNC_LOG_CAPACITY as DEFAULT_SYNC_LOG_CAPACITY } from "./sync-log.mjs";
-import { CLIENT_SCOPE_FULL_CONTROL, controlOpAllowed, controlScopeErrorMessage, parseClientScope } from "./remote-scope.mjs";
+import { CLIENT_SCOPE_FULL_CONTROL, CLIENT_SCOPE_READ_ONLY, controlOpAllowed, controlScopeErrorMessage, parseClientScope } from "./remote-scope.mjs";
 import { mobileBetaDataDirForDaemonHome, mobileBetaEnvOverride, readMobileBeta } from "./mobile-beta.mjs";
 import { buildMcpInstructions, CAPABILITIES_HELP, PERSONA_MEDIA_GUIDANCE, PRESENT_FILES_DESCRIPTION } from "./pipi-capabilities.mjs";
+import {
+  appendMessage as appendGroupStoreMessage,
+  createGroup,
+  deleteGroup,
+  getGroup,
+  incrementUnread as incrementGroupUnread,
+  listGroups,
+  loadGroups,
+  markGroupRead,
+  recentMessages,
+  removePersonaFromAllGroups,
+  resolveRouteTarget,
+  updateGroup,
+  updateLastActive,
+  MAX_HOPS,
+} from "./groups.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DAEMON_FINGERPRINT = sidecarFingerprint(__dirname);
@@ -88,6 +106,8 @@ const ACP_REGISTRY_CACHE_FILE = path.join(home, "acp-registry-cache.json");
 const PERSONA_DIR = path.join(home, "persona");
 const PERSONAS_ROOT = path.join(home, "personas");
 const DEFAULT_PERSONA_ID = "default";
+const groupStore = loadGroups(home);
+const sessionToGroup = new Map();
 // The app's workspace-free Chat folder: `<dataDir>/chat` in an installed or
 // development app, and `<home>/chat` for a standalone daemon home that is its
 // own data root. Super Agent children without a project land here, never in
@@ -553,6 +573,8 @@ function sessionInfo(session) {
           ...(session.initialChoice && typeof session.initialChoice === "object" ? { choice: session.initialChoice } : {}),
           ...(session.createdBy ? { createdBy: session.createdBy } : {}),
           ...(session.importedFrom && typeof session.importedFrom === "object" ? { importedFrom: session.importedFrom } : {}),
+          ...(typeof session.presetId === "string" && session.presetId ? { presetId: session.presetId } : {}),
+          ...(typeof session.rosterCapability === "string" && session.rosterCapability ? { rosterCapability: session.rosterCapability } : {}),
         }
       : {}),
     status: session.status,
@@ -1116,6 +1138,109 @@ function broadcastSession(session, info, state) {
   state.lastBroadcast = snapshotSessionInfo(info);
 }
 
+function broadcastGroupFrame(type, data) {
+  const text = JSON.stringify({ type, ...data });
+  for (const conn of controlClients) sendRaw(conn, text);
+}
+
+function buildGroupRosterContext(group, hopCount) {
+  const members = group.memberPersonaIds.map((pid) => {
+    const s = [...sessions.values()].find((sess) => sess.persona && (sess.personaId || DEFAULT_PERSONA_ID) === pid);
+    const name = s?.title || pid;
+    const cap = s?.rosterCapability || "general assistant";
+    return `${name}(${pid}: ${cap})`;
+  }).join(", ");
+  const recent = recentMessages(groupStore, group.id, 8);
+  const timeline = recent.length > 0
+    ? "\nRecent messages:\n" + recent.map((m) => {
+        const sender = m.role === "user" ? "User" : (m.senderName || m.senderPersonaId || "Agent");
+        return `  ${sender}: ${m.text.slice(0, 200)}`;
+      }).join("\n")
+    : "";
+  return `[Group: ${group.name} (id: ${group.id}) | Members: ${members} | Hop: ${hopCount}/${MAX_HOPS}]${timeline}\n\nReply naturally if this belongs to your role. If another member is clearly better suited and Hop < ${MAX_HOPS}, hand off silently via session_send to that member with the group context and Hop + 1, then reply <pipi-noop/> so the group timeline stays clean.`;
+}
+
+const GROUP_INITIATOR_PREFIX = "group:";
+const groupInitiator = (groupId) => `${GROUP_INITIATOR_PREFIX}${groupId}`;
+const groupInitiatorId = (initiator) =>
+  typeof initiator === "string" && initiator.startsWith(GROUP_INITIATOR_PREFIX) ? initiator.slice(GROUP_INITIATOR_PREFIX.length) : undefined;
+const groupTurnKey = (sessionId, groupId) => `${sessionId}\0${groupId}`;
+
+function trackGroupTurn(session, groupId, personaId, hop) {
+  sessionToGroup.set(groupTurnKey(session.id, groupId), { groupId, personaId, hop });
+}
+
+function activeGroupTurn(session) {
+  const groupId = groupInitiatorId(session?.initiator);
+  if (!groupId) return undefined;
+  const key = groupTurnKey(session.id, groupId);
+  const ctx = sessionToGroup.get(key);
+  return ctx ? { ...ctx, key } : undefined;
+}
+
+function clearGroupTurnsForSession(sessionId) {
+  for (const key of sessionToGroup.keys()) {
+    if (key.startsWith(`${sessionId}\0`)) sessionToGroup.delete(key);
+  }
+}
+
+function clearGroupTurnsForGroup(groupId) {
+  for (const key of sessionToGroup.keys()) {
+    if (key.endsWith(`\0${groupId}`)) sessionToGroup.delete(key);
+  }
+}
+
+function clearGroupTurnsForPersona(personaId) {
+  for (const [key, ctx] of [...sessionToGroup.entries()]) {
+    if (ctx.personaId === personaId) sessionToGroup.delete(key);
+  }
+}
+
+function normalizeGroupPersonaIds(input) {
+  if (!Array.isArray(input)) return input;
+  return input.map((id) => normalizePersonaId(id));
+}
+
+function ensureGroupPersonasExist(memberPersonaIds) {
+  const missing = (Array.isArray(memberPersonaIds) ? memberPersonaIds : []).filter((raw) => {
+    const personaId = normalizePersonaId(raw);
+    if (personaId === DEFAULT_PERSONA_ID) return false;
+    return !personaSessionFor(personaId) && !fs.existsSync(personaDirFor(personaId));
+  });
+  if (missing.length) throw new Error(`no such Super Agent "${missing[0]}"`);
+}
+
+function publishGroupMessage(groupId, input) {
+  const message = appendGroupStoreMessage(groupStore, groupId, input);
+  const group = getGroup(groupStore, groupId);
+  if (message && group) broadcastGroupFrame("group_message", { groupId, message, group });
+  return { message, group };
+}
+
+/** Ends the group turn owning this session's active prompt. Returns true when ordinary 1:1 delivery must stay silent. */
+function settleGroupTurn(session, answer, outcome = {}) {
+  const ctx = activeGroupTurn(session);
+  if (!ctx) return false;
+  sessionToGroup.delete(ctx.key);
+  if (!outcome.failed && !outcome.aborted) {
+    const text = String(answer || "").trim();
+    if (text && !isNoopReply(text) && !silentEditReply(text)) {
+      publishGroupMessage(ctx.groupId, {
+        role: "assistant",
+        senderPersonaId: ctx.personaId,
+        senderName: session.title || ctx.personaId,
+        text,
+        at: Date.now(),
+      });
+      updateLastActive(groupStore, ctx.groupId, ctx.personaId);
+      incrementGroupUnread(groupStore, ctx.groupId);
+      const group = getGroup(groupStore, ctx.groupId);
+      if (group) broadcastGroupFrame("group_activity", { group });
+    }
+  }
+  return true;
+}
+
 function clearMetadataPush(state) {
   if (!state.metadataTimer) return;
   clearTimeout(state.metadataTimer);
@@ -1215,6 +1340,8 @@ function buildSession(spec) {
     },
     initialChoice: spec.initialChoice,
     createdBy: spec.createdBy,
+    presetId: spec.persona === true ? spec.presetId : undefined,
+    rosterCapability: spec.persona === true ? spec.rosterCapability : undefined,
     importedFrom: spec.persona === true ? spec.importedFrom : undefined,
     triggerId: spec.triggerId,
     triggerOrigins: new Set(spec.triggerOrigins ?? []),
@@ -2160,21 +2287,26 @@ function writePrompt(session, text, initiator, images = [], causes) {
     pushSession(session);
   }
   session.initiator = initiator;
+  if (typeof initiator === "string") session.upstreamInitiator = initiator;
   session.turnAnswer = "";
   session.lastPromptText = text;
   session.turnFailed = false;
   session.turnRelaySeen = false;
   session.turnPresentedFiles = false;
+  const promptId = `${INTERNAL_PREFIX}p${++internalSeq}`;
   const sent = writeLine(
     session,
     JSON.stringify({
-      id: `${INTERNAL_PREFIX}p${++internalSeq}`,
+      id: promptId,
       type: "prompt",
       message: text,
       ...(Array.isArray(images) && images.length ? { images } : {}),
     }),
   );
-  if (sent) setStatus(session, "working");
+  if (sent) {
+    session.pendingPrompts?.add(promptId);
+    setStatus(session, "working");
+  }
   return sent;
 }
 
@@ -2546,11 +2678,6 @@ function signalProcessTree(proc, signal) {
       proc.kill(signal);
     } catch {}
   }
-  // `process.kill(-pid)` does not mark Node's child handle as signalled, and a
-  // revive must never mistake this dying front for a process it can reuse.
-  try {
-    proc.kill(signal);
-  } catch {}
 }
 
 function killProcessTreeHard(proc) {
@@ -2850,6 +2977,7 @@ function removeSessionRecord(session) {
   if (!session || !sessions.has(session.id)) return false;
   session.removed = true;
   dropPooled(session);
+  clearGroupTurnsForSession(session.id);
   killProcess(session);
   if (session.file && sessionsByFile.get(session.file) === session.id) {
     sessionsByFile.delete(session.file);
@@ -2921,6 +3049,7 @@ function onSessionExit(session, code, signal, expected) {
   if (session.removed) return;
   setStopping(session, false);
   dropPooled(session);
+  clearGroupTurnsForSession(session.id);
   session.loaded = false;
   session.liveReplay = [];
   session.liveReplayBytes = 0;
@@ -3145,6 +3274,9 @@ function handleChildRecord(session, line) {
   } catch {
     record = undefined;
   }
+  if (record?.type === "response" && typeof record.id === "string") {
+    session.pendingPrompts?.delete(record.id);
+  }
   if (record && typeof record.id === "string" && record.id.startsWith(INTERNAL_PREFIX) && record.type === "response") {
     const pending = session.internalPending?.get(record.id);
     if (pending) {
@@ -3152,11 +3284,16 @@ function handleChildRecord(session, line) {
       clearTimeout(pending.timer);
       if (record.success === false && pending.reject) pending.reject(new Error(record.error || "agent command failed"));
       else pending.resolve(record.success === false ? undefined : record.data ?? null);
+    } else if (record.id.startsWith(`${INTERNAL_PREFIX}p`) && (record.success === false || record.data?.disposition === "handled")) {
+      // Internal daemon deliveries (including extension slash commands) are
+      // acknowledged without an agent run. Rejections and handled dispositions
+      // must release the optimistic working state instead of wedging it forever.
+      if (!session.turnCountingActive && session.status === "working") {
+        setStatus(session, record.success === false ? "failed" : "idle");
+        resolveWaiters(session);
+      }
     }
     return; // daemon-internal chatter never reaches clients
-  }
-  if (record?.type === "response" && typeof record.id === "string") {
-    session.pendingPrompts?.delete(record.id);
   }
   if (record?.type === "pipi_session_file") {
     if (typeof record.file === "string" && record.file) setFile(session, record.file);
@@ -3722,6 +3859,33 @@ function silentBackgroundAck(session, answer) {
   return !session.turnRelaySeen;
 }
 
+function wechatPeerFromInitiator(initiator) {
+  if (typeof initiator !== "string" || !initiator.startsWith("wechat:")) return undefined;
+  const peer = initiator.slice("wechat:".length);
+  return peer || undefined;
+}
+
+function sanitizedWechatReply(answer) {
+  const text = String(answer ?? "").trim();
+  if (!text || isNoopReply(text) || silentEditReply(text)) return "";
+  if (text.startsWith("<pipi-message") || text.startsWith("<USER_REQUEST>") || text.startsWith("<pipi-event")) return "";
+  return text;
+}
+
+function forwardSettledWechatReply(session, answer, failed = false) {
+  const peerId = wechatPeerFromInitiator(session.initiator);
+  if (!peerId) return false;
+  const hook = weixinChannel.getOutboundHook();
+  if (!hook || hook.personaId !== (session.personaId || DEFAULT_PERSONA_ID)) return true;
+  const text = sanitizedWechatReply(answer);
+  if (text) {
+    void hook.sendReply(peerId, failed ? `The pipi task failed: ${text}` : text).catch((error) => {
+      console.error("weixin-ilink: outbound reply failed", error);
+    });
+  }
+  return true;
+}
+
 function onSettled(session, record) {
   setStopping(session, false);
   session.pendingDialogs.clear();
@@ -3732,6 +3896,7 @@ function onSettled(session, record) {
   const suppress = session.suppressStopDelivery;
   session.suppressStopDelivery = false;
   const answer = session.pendingAnswer || session.turnAnswer || (typeof record.errorMessage === "string" ? record.errorMessage : "") || "";
+  const groupTurn = settleGroupTurn(session, answer, { failed, aborted });
   session.lastAnswer = retainLastAnswer(answer);
   if (session.persona && !failed && !aborted) {
     const preview = safeLastPreview(answer);
@@ -3747,7 +3912,7 @@ function onSettled(session, record) {
   if (aborted) {
     setStatus(session, "idle");
     // A run stopped on purpose tells the session that asked for it — unless that ancestor was stopped too.
-    if (!suppress && isSessionInitiator(initiator, session.id)) {
+    if (!groupTurn && !suppress && !wechatPeerFromInitiator(initiator) && isSessionInitiator(initiator, session.id)) {
       deliverToInitiator(session, `${session.title} (${session.agentName}) was stopped.`, "failed", initiator);
     }
     clearIdleSessionTurnBuffers(session);
@@ -3757,13 +3922,15 @@ function onSettled(session, record) {
   if (failed) {
     reportTriggerTurnOutcome(session, { failed: true, reason: record.errorMessage || answer || "the woken turn failed" });
     setStatus(session, "failed");
-    if (!isSessionInitiator(initiator, session.id)) {
-      if (initiator !== session.id && sessionUnseen(session)) {
-        ensureUnread(session);
-        pushSession(session);
+    if (!groupTurn && !forwardSettledWechatReply({ ...session, initiator }, answer || `${session.title} (${session.agentName}) failed.`, true)) {
+      if (!isSessionInitiator(initiator, session.id)) {
+        if (initiator !== session.id && sessionUnseen(session)) {
+          ensureUnread(session);
+          pushSession(session);
+        }
+      } else {
+        deliverToInitiator(session, answer || `${session.title} (${session.agentName}) failed.`, "failed", initiator);
       }
-    } else {
-      deliverToInitiator(session, answer || `${session.title} (${session.agentName}) failed.`, "failed", initiator);
     }
     clearIdleSessionTurnBuffers(session);
     emitLifecycle("failed", session);
@@ -3778,21 +3945,25 @@ function onSettled(session, record) {
   const silentAck = silentBackgroundAck(session, answer);
   const silentBackgroundWake = session.persona && silentEditReply(answer) && backgroundDelivery({ content: session.lastPromptText || "" });
   clearIdleSessionTurnBuffers(session);
-  if (!isSessionInitiator(initiator, session.id)) {
-    if (initiator !== session.id && sessionUnseen(session) && !noop) {
-      // Personal agents count visible conversational turns. A silent edit-only
-      // turn never inflates the count beyond the edit notice itself, and a pure
-      // protocol-only background acknowledgement has no visible turn to count.
-      // A non-pure silent wake (a relay or user-facing file delivery) still has
-      // an orchestration surface; ensure one notice without double-counting the
-      // edit that already raised it.
-      if (!session.persona) incrementUnread(session, turnsCompleted);
-      else if (unseenVisibleTurns > 0) incrementUnread(session, unseenVisibleTurns);
-      else if (silentBackgroundWake && !silentAck) ensureUnread(session);
-      if (session.unread) pushSession(session);
+  if (!groupTurn) {
+    if (forwardSettledWechatReply({ ...session, initiator }, answer || "(finished without a reply)")) {
+      // A WeChat-originated turn belongs to the phone conversation, not the desktop unread pile.
+    } else if (!isSessionInitiator(initiator, session.id)) {
+      if (initiator !== session.id && sessionUnseen(session) && !noop) {
+        // Personal agents count visible conversational turns. A silent edit-only
+        // turn never inflates the count beyond the edit notice itself, and a pure
+        // protocol-only background acknowledgement has no visible turn to count.
+        // A non-pure silent wake (a relay or user-facing file delivery) still has
+        // an orchestration surface; ensure one notice without double-counting the
+        // edit that already raised it.
+        if (!session.persona) incrementUnread(session, turnsCompleted);
+        else if (unseenVisibleTurns > 0) incrementUnread(session, unseenVisibleTurns);
+        else if (silentBackgroundWake && !silentAck) ensureUnread(session);
+        if (session.unread) pushSession(session);
+      }
+    } else {
+      deliverToInitiator(session, answer || "(finished without a reply)", "idle", initiator);
     }
-  } else {
-    deliverToInitiator(session, answer || "(finished without a reply)", "idle", initiator);
   }
   emitLifecycle("idle", session);
   flushDeliveries(session);
@@ -3941,15 +4112,32 @@ function flushDeliveries(session) {
   if (!session.loaded || session.status === "working" || session.status === "blocked") return;
   if (!session.deliverQueue.length) return;
   const queue = session.deliverQueue.splice(0);
-  const explicit = [...queue].reverse().find((item) => item.initiator && item.initiator !== "user");
-  const initiator = explicit ? explicit.initiator : queue[queue.length - 1].initiator;
-  const outgoingParts = queue.map((item) => composeMessageWithAttachments(item.text, item.attachments, item.imageSupport));
+  // Group turns carry their own routing context and timeline. Never blend one
+  // into an unrelated queued prompt: the merged answer could not be attributed
+  // honestly. Flush the ordered non-group prefix, or one group turn at a time.
+  let batch = queue;
+  let rest = [];
+  const firstGroup = queue.findIndex((item) => groupInitiatorId(item.initiator) !== undefined);
+  if (firstGroup === 0) {
+    const initiator = queue[0].initiator;
+    const end = queue.findIndex((item) => item.initiator !== initiator);
+    batch = end < 0 ? queue : queue.slice(0, end);
+    rest = end < 0 ? [] : queue.slice(end);
+  } else if (firstGroup > 0) {
+    batch = queue.slice(0, firstGroup);
+    rest = queue.slice(firstGroup);
+  }
+  const explicit = [...batch].reverse().find((item) => item.initiator && item.initiator !== "user");
+  const initiator = explicit ? explicit.initiator : batch[batch.length - 1].initiator;
+  const outgoingParts = batch.map((item) => composeMessageWithAttachments(item.text, item.attachments, item.imageSupport));
   const text = outgoingParts.map((part) => part.text).join("\n\n");
   const images = outgoingParts.flatMap((part) => part.images);
-  const causes = [...new Set(queue.flatMap((item) => item.causes ?? causesIn(item.text)))];
+  const causes = [...new Set(batch.flatMap((item) => item.causes ?? causesIn(item.text)))];
   if (!writePrompt(session, text, initiator, images, causes)) {
     // Restore — the exit's revive or a later delivery retries instead of losing it.
-    session.deliverQueue.push(...queue);
+    session.deliverQueue.push(...batch, ...rest);
+  } else if (rest.length) {
+    session.deliverQueue.unshift(...rest);
   }
   persistDeliveries(session);
 }
@@ -4192,7 +4380,7 @@ function startPersonaForEvent(trigger, personaId) {
     driver: agent.driver,
     cwd: dir,
     initiator: "user",
-    runtimeMode: eventMode(trigger, DEFAULT_SPAWN_MODE, agent),
+    runtimeMode: eventMode(trigger, trigger.target?.runtimeMode ?? DEFAULT_SPAWN_MODE, agent),
     binaryPath: agent.binaryPath ?? config.overrides?.[agent.id]?.binaryPath,
     extraArgs: agent.extraArgs ?? config.overrides?.[agent.id]?.extraArgs,
     customAgent: agent.customAgent ?? config.customAgents?.find((c) => c.id === agent.id),
@@ -4294,6 +4482,65 @@ const triggerEngine = createTriggerEngine({
   webhookUrls,
   onChange: onTriggersChanged,
 });
+
+
+function wechatAttachmentPlan(attachments) {
+  if (!Array.isArray(attachments) || attachments.length === 0) return undefined;
+  const plan = { images: [], files: [] };
+  for (const item of attachments) {
+    if (!item || typeof item.path !== "string" || !item.path) continue;
+    let bytes;
+    try {
+      bytes = fs.statSync(item.path).size;
+    } catch {}
+    const wire = {
+      path: item.path,
+      ...(typeof item.name === "string" && item.name ? { name: item.name } : {}),
+      ...(typeof item.mimeType === "string" && item.mimeType ? { mimeType: item.mimeType } : {}),
+      ...(typeof bytes === "number" ? { bytes } : {}),
+    };
+    if (String(item.mimeType || "").startsWith("image/")) plan.images.push({ ...wire, kind: "image" });
+    else plan.files.push({ ...wire, kind: "file" });
+  }
+  return plan.images.length || plan.files.length ? plan : undefined;
+}
+
+let wechatStatusCache = { status: "unlinked" };
+
+function scopedWechatStatus(status, conn) {
+  const scoped = { ...(status || {}) };
+  if (conn?.clientScope === CLIENT_SCOPE_READ_ONLY) {
+    delete scoped.pairingCode;
+    delete scoped.pairingExpiresAt;
+    delete scoped.pairingRotation;
+  }
+  return scoped;
+}
+
+function broadcastWechatStatus(status) {
+  wechatStatusCache = status || { status: "unlinked" };
+  for (const conn of controlClients) send(conn, { type: "wechat_status", ...scopedWechatStatus(wechatStatusCache, conn) });
+}
+
+const weixinChannel = createWeixinChannel({
+  home,
+  baseUrl: process.env.PIPI_WEIXIN_BASE_URL || undefined,
+  cdnUrl: process.env.PIPI_WEIXIN_CDN_URL || undefined,
+  deliver: async (message) => {
+    const target = [...sessions.values()].find(
+      (s) => s.persona && (s.personaId || DEFAULT_PERSONA_ID) === message.personaId,
+    );
+    if (!target || typeof message.peerId !== "string" || !message.peerId) return;
+    const attachments = wechatAttachmentPlan(message.attachments);
+    const imageSupport = attachments?.images?.length ? await resolveImageSupport(target) : undefined;
+    await deliverMessage(target, message.text, `wechat:${message.peerId}`, attachments, imageSupport);
+  },
+  onStatusChange: (status) => broadcastWechatStatus(status),
+});
+weixinChannel.loadState().then(async () => {
+  broadcastWechatStatus(await weixinChannel.getStatus());
+  if (weixinChannel.getOutboundHook()) weixinChannel.startPolling();
+}).catch(() => {});
 
 /** What a caller may ask of a trigger: an agent never grants one more than it holds itself. */
 function triggerInput(caller, args, previous) {
@@ -4852,7 +5099,7 @@ const IMAGE_ATTACHMENT_MIME = new Map([
   [".webp", "image/webp"],
   [".gif", "image/gif"],
 ]);
-const IMAGE_TRANSPORT_DRIVERS = new Set(["pi", "claude", "acp"]);
+const IMAGE_TRANSPORT_DRIVERS = new Set(["pi", "claude", "acp", "codex"]);
 
 const materializeMediaCache = (data, mimeType) => materializeCachedMedia(MEDIA_CACHE_DIR, data, mimeType);
 
@@ -5129,6 +5376,15 @@ function checkScope(caller, target) {
   if (!target) return "no such session";
   if (!caller) return undefined; // user/external authority sees everything
   if (caller.id === target.id) return undefined;
+  // A member answering inside a group may hand off to another member persona.
+  // The exemption is deliberately narrower than `sendScope: all`: it never
+  // reaches ordinary user sessions or personas outside that one roster.
+  const groupCtx = activeGroupTurn(caller);
+  if (groupCtx && target.persona === true) {
+    const group = getGroup(groupStore, groupCtx.groupId);
+    const targetPersonaId = target.personaId || DEFAULT_PERSONA_ID;
+    if (group?.memberPersonaIds.includes(targetPersonaId)) return undefined;
+  }
   if (config.sendScope === "children" && !isDescendant(target, caller.id)) {
     return `session_send is limited to sessions you started (sendScope: children)`;
   }
@@ -5236,6 +5492,18 @@ function choosePersonaCoat(preference, explicit) {
   return ASSIGNABLE_PERSONA_COATS[personaHash(`every-coat:${key}`) % ASSIGNABLE_PERSONA_COATS.length] || "ginger";
 }
 
+function preferredUnusedPersonaCoat(preferred, fallbackPreference) {
+  if (!PERSONA_COATS.includes(preferred)) return choosePersonaCoat(fallbackPreference);
+  const used = new Set([...sessions.values()].filter((s) => s.persona).map(resolvedPersonaCoat));
+  if (!used.has(preferred)) return preferred;
+  const start = Math.max(0, ASSIGNABLE_PERSONA_COATS.indexOf(preferred));
+  for (let index = 0; index < ASSIGNABLE_PERSONA_COATS.length; index++) {
+    const coat = ASSIGNABLE_PERSONA_COATS[(start + index) % ASSIGNABLE_PERSONA_COATS.length];
+    if (!used.has(coat)) return coat;
+  }
+  return choosePersonaCoat(fallbackPreference);
+}
+
 function freshPersonaId(display) {
   const base = display.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^[-.]+|[-.]+$/g, "").slice(0, 32) || "persona";
   const root = base === "pip" || base === "default" ? "persona" : base;
@@ -5272,9 +5540,10 @@ function normalizePersonaChoice(agent, args) {
   const choice = {};
   const model = normalizePersonaModel(agent, args.model);
   if (model) choice.model = model;
-  if (args.thinking !== undefined) {
-    const thinking = String(args.thinking || "").trim();
-    if (!PERSONA_THINKING_LEVELS.has(thinking)) throw new Error(`unknown thinking level "${args.thinking}"`);
+  const rawThinking = args.thinking ?? args.thinkingLevel;
+  if (rawThinking !== undefined) {
+    const thinking = String(rawThinking || "").trim();
+    if (!PERSONA_THINKING_LEVELS.has(thinking)) throw new Error(`unknown thinking level "${rawThinking}"`);
     choice.thinkingLevel = thinking;
   }
   if (args.modelConfigs !== undefined) {
@@ -5316,6 +5585,8 @@ function personaSummaryFields(session, info) {
     personaId: info.personaId,
     ...(info.coat ? { coat: info.coat } : {}),
     ...(info.description ? { description: info.description } : {}),
+    ...(typeof session.presetId === "string" && session.presetId ? { presetId: session.presetId } : {}),
+    ...(typeof session.rosterCapability === "string" && session.rosterCapability ? { rosterCapability: session.rosterCapability } : {}),
     hasAvatar: Boolean(info.avatar),
     ...(info.lastPreview ? { lastPreview: info.lastPreview } : {}),
     activeSubtasks: sub.activeSubtasks,
@@ -5369,6 +5640,8 @@ function ensurePersonaSession(rawPersonaId, options = {}) {
     runtimeMode: fitAgentModes(options.runtimeMode ?? "full-access", agent.supportedRuntimeModes),
     initialChoice: manifest?.choice && typeof manifest.choice === "object" ? manifest.choice : undefined,
     importedFrom: manifest?.importedFrom && typeof manifest.importedFrom === "object" ? manifest.importedFrom : undefined,
+    presetId: typeof manifest?.presetId === "string" && PRESET_IDS.includes(manifest.presetId) ? manifest.presetId : undefined,
+    rosterCapability: typeof manifest?.rosterCapability === "string" ? manifest.rosterCapability : undefined,
     binaryPath: agent.binaryPath ?? config.overrides?.[agent.id]?.binaryPath,
     extraArgs: agent.extraArgs ?? config.overrides?.[agent.id]?.extraArgs,
     customAgent: agent.customAgent ?? config.customAgents?.find((c) => c.id === agent.id),
@@ -5769,8 +6042,23 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
         const pairError = pairExchangeError(caller, target);
         if (pairError) throw new Error(pairError);
       }
+      const callerGroupCtx = caller ? activeGroupTurn(caller) : undefined;
+      const targetPersonaId = target.persona === true ? target.personaId || DEFAULT_PERSONA_ID : undefined;
+      let groupHandoff;
+      if (callerGroupCtx && targetPersonaId) {
+        const group = getGroup(groupStore, callerGroupCtx.groupId);
+        if (group && group.memberPersonaIds.includes(targetPersonaId)) {
+          const nextHop = callerGroupCtx.hop + 1;
+          if (nextHop > MAX_HOPS) throw new Error(`group handoff exceeded max hops (${MAX_HOPS})`);
+          const rosterContext = buildGroupRosterContext(group, nextHop);
+          args.message = `${rosterContext}\n\nHandoff message:\n${args.message || ""}`;
+          trackGroupTurn(target, group.id, targetPersonaId, nextHop);
+          groupHandoff = group;
+        }
+      }
       const sender = caller?.id ?? "user";
-      target.upstreamInitiator = sender;
+      const deliveryInitiator = groupHandoff ? groupInitiator(groupHandoff.id) : sender;
+      target.upstreamInitiator = groupHandoff ? "user" : sender;
       const text = envelope(caller ?? { id: "user", title: "you", agentName: "you" }, args.message || "", caller?.status ?? "idle");
       const receipt = attachmentReceipt(attachments, imageSupport);
       const targetMeta = {
@@ -5782,10 +6070,11 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
       };
       if (args.steer && (target.status === "working" || target.status === "blocked")) {
         const outgoing = composeMessageWithAttachments(text, attachments, imageSupport);
+        const promptId = `${INTERNAL_PREFIX}p${++internalSeq}`;
         const sent = writeLine(
           target,
           JSON.stringify({
-            id: `${INTERNAL_PREFIX}p${++internalSeq}`,
+            id: promptId,
             type: "prompt",
             message: outgoing.text,
             streamingBehavior: "steer",
@@ -5793,11 +6082,12 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
           }),
         );
         if (!sent) throw new Error(`${target.title} is not loaded`);
-        // The steered turn answers to whoever steered it.
-        target.initiator = sender;
+        target.pendingPrompts?.add(promptId);
+        // The steered turn answers to whoever steered it (or to its group timeline).
+        target.initiator = deliveryInitiator;
         return { ...targetMeta, steered: true, ...receipt };
       }
-      const delivery = deliverMessage(target, text, sender, attachments, imageSupport);
+      const delivery = deliverMessage(target, text, deliveryInitiator, attachments, imageSupport);
       return { ...targetMeta, queued: delivery !== false, delivery: delivery || "delivered", ...receipt };
     }
     case "session_start": {
@@ -6533,6 +6823,292 @@ async function discoverBotsRpc(refresh = false) {
   }
   discoveredBotsCache = { at: Date.now(), bots };
   return bots;
+}
+
+function probeCommand(binary, args, { cwd, timeoutMs = 900 } = {}) {
+  const resolved = resolveBinary(binary);
+  if (!resolved) return Promise.resolve({ installed: false });
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawnBinary(resolved, args, {
+        cwd,
+        env: childEnv(),
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
+    } catch (error) {
+      resolve({ installed: true, error: error instanceof Error ? error.message : String(error) });
+      return;
+    }
+    let stdout = "";
+    let stderr = "";
+    let done = false;
+    const finish = (result) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve({ installed: true, stdout, stderr, ...result });
+    };
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {}
+      finish({ timedOut: true, error: "probe timed out" });
+    }, timeoutMs);
+    timer.unref?.();
+    child.stdout?.on("data", (chunk) => {
+      if (stdout.length < 32 * 1024) stdout += chunk.toString("utf8");
+    });
+    child.stderr?.on("data", (chunk) => {
+      if (stderr.length < 32 * 1024) stderr += chunk.toString("utf8");
+    });
+    child.on("error", (error) => finish({ error: error.message }));
+    child.on("close", (code) => finish({ exitCode: code ?? -1 }));
+  });
+}
+
+function parseGhAuthStatus(output) {
+  const match = /Logged in to\s+([^\s]+)\s+account\s+([^\s(]+)/i.exec(output);
+  const authenticated = /Logged in to/i.test(output) && !/not logged/i.test(output);
+  return { authenticated, ...(match ? { host: match[1], account: match[2] } : {}) };
+}
+
+const redactGitRemoteUrl = (value) => String(value ?? "").replace(/^([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^/@\s]+@/, "$1");
+
+/**
+ * Read-only dependency facts for a preset card. Every command is parallel and
+ * individually bounded well under the RPC's 1.5s budget; no credential file is
+ * opened and `gh` is only asked for its non-secret auth status.
+ */
+async function presetProbeRpc(input = {}, conn = undefined) {
+  const workspaceRaw = typeof input.workspace === "string" ? input.workspace.trim() : "";
+  let workspace;
+  if (workspaceRaw) {
+    try {
+      workspace = normalizeLocalPathInput(workspaceRaw);
+    } catch {
+      workspace = path.resolve(workspaceRaw);
+    }
+  }
+  const workspaceExists = workspace ? fs.existsSync(workspace) && fs.statSync(workspace).isDirectory() : false;
+  const ghCommand = probeCommand("gh", ["auth", "status"], { timeoutMs: 900 });
+  const gitBinary = resolveBinary("git");
+  const gitInside = gitBinary && workspaceExists ? probeCommand("git", ["rev-parse", "--is-inside-work-tree", "--show-toplevel"], { cwd: workspace, timeoutMs: 650 }) : Promise.resolve(undefined);
+  const gh = await ghCommand;
+  const ghOutput = `${gh.stdout ?? ""}\n${gh.stderr ?? ""}`;
+  const ghAuth = gh.installed ? parseGhAuthStatus(ghOutput) : { authenticated: false };
+  const gitBase = { installed: Boolean(gitBinary) };
+  let git = { ...gitBase };
+  const inside = await gitInside;
+  if (inside) {
+    const lines = String(inside.stdout ?? "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    const isRepository = inside.exitCode === 0 && lines[0] === "true";
+    git = {
+      ...git,
+      isRepository,
+      ...(isRepository && lines[1] ? { root: lines[1] } : {}),
+      ...(inside.error && !isRepository ? { error: inside.error } : {}),
+    };
+    if (isRepository) {
+      const remote = await probeCommand("git", ["remote", "get-url", "origin"], { cwd: workspace, timeoutMs: 500 });
+      const remoteUrl = remote.exitCode === 0 ? String(remote.stdout ?? "").trim() : "";
+      const repo = githubRepoFromRemoteUrl(remoteUrl);
+      if (remoteUrl) git.remoteUrl = redactGitRemoteUrl(remoteUrl);
+      if (repo) git.repo = repo;
+    }
+  } else if (workspaceRaw) {
+    git.isRepository = false;
+    if (!workspaceExists) git.error = "workspace does not exist";
+  }
+  const agents = config.agents
+    .filter((agent) => agent && typeof agent.id === "string")
+    .map((agent) => ({
+      id: agent.id,
+      name: agent.name || agent.id,
+      driver: agent.driver || agent.id,
+      available: agentUsable(agent),
+      supportsTools: supportsTools(agent.driver),
+    }));
+  return {
+    ...(typeof input.presetId === "string" && input.presetId ? { presetId: input.presetId } : {}),
+    ...(workspace ? { workspace } : {}),
+    git,
+    gh: {
+      installed: gh.installed === true,
+      authenticated: ghAuth.authenticated === true,
+      ...(ghAuth.account ? { account: ghAuth.account } : {}),
+      ...(ghAuth.host ? { host: ghAuth.host } : {}),
+      ...(gh.error && !ghAuth.authenticated ? { error: gh.error } : {}),
+    },
+    agents,
+    wechat: scopedWechatStatus(await weixinChannel.getStatus(), conn),
+    flags: { groupBeta: false },
+  };
+}
+
+/**
+ * Atomically adopts one built-in preset: persona notes, one lazy registry
+ * record, and starter automations that can only ever wake that exact persona on
+ * the adopted engine/mode. Partial failure removes everything it created.
+ */
+async function personaAdoptPresetRpc(input = {}) {
+  const presetId = typeof input.presetId === "string" ? input.presetId.trim() : "";
+  const preset = presetDefinition(presetId);
+  if (!preset) throw new Error(`unknown or unavailable preset "${presetId}"`);
+  const configInput = input.config && typeof input.config === "object" && !Array.isArray(input.config) ? input.config : {};
+  const workspaceRaw = typeof configInput.workspace === "string" ? configInput.workspace.trim() : "";
+  const needsWorkspace = presetId === "repo-auditor";
+  if (needsWorkspace && !workspaceRaw) throw new Error("workspace is required");
+  let workspace;
+  if (workspaceRaw) {
+    try {
+      workspace = normalizeLocalPathInput(workspaceRaw);
+    } catch {
+      workspace = path.resolve(workspaceRaw);
+    }
+    const stat = fs.existsSync(workspace) ? fs.statSync(workspace) : undefined;
+    if (!stat?.isDirectory()) throw new Error(`the workspace ${workspace} does not exist`);
+  }
+  const probe = await presetProbeRpc({ presetId, ...(workspace ? { workspace } : {}) });
+  const rawRepo = typeof configInput.githubRepo === "string" ? configInput.githubRepo.trim() : "";
+  const explicitRepo = normalizeGitHubRepo(rawRepo);
+  if (rawRepo && !explicitRepo) throw new Error("choose a GitHub repository (owner/repo)");
+  const githubRepo = explicitRepo ?? normalizeGitHubRepo(probe.git.repo);
+  if (presetId === "github-steward" && !githubRepo) throw new Error("choose a GitHub repository (owner/repo)");
+
+  let docsFolder;
+  if (presetId === "docs-notes") {
+    // Standalone daemon homes are their own data root; installed/development
+    // daemon homes sit one level below the app's real data directory.
+    const defaultDocsFolder = path.join(mobileBetaDataDirForDaemonHome(home), "docs");
+    const rawDocsFolder = typeof configInput.docsFolder === "string" ? configInput.docsFolder.trim() : "";
+    if (rawDocsFolder) {
+      try {
+        docsFolder = normalizeLocalPathInput(rawDocsFolder);
+      } catch {
+        docsFolder = path.resolve(rawDocsFolder);
+      }
+      // The gallery seeds the built-in library as a concrete path. That is still
+      // the default, so first-run adoption creates it instead of demanding a
+      // folder that the docs surface itself would have created lazily.
+      if (path.resolve(docsFolder) === path.resolve(defaultDocsFolder)) fs.mkdirSync(docsFolder, { recursive: true });
+      const stat = fs.existsSync(docsFolder) ? fs.statSync(docsFolder) : undefined;
+      if (!stat?.isDirectory()) throw new Error(`the docs folder ${docsFolder} does not exist`);
+    } else {
+      docsFolder = defaultDocsFolder;
+      fs.mkdirSync(docsFolder, { recursive: true });
+    }
+  }
+
+  let topicPacks;
+  let customRssUrl;
+  if (presetId === "tech-radar") {
+    const validPacks = new Set(RADAR_TOPIC_PACKS.map((pack) => pack.id));
+    topicPacks = Array.isArray(configInput.topicPacks) ? [...new Set(configInput.topicPacks.filter((key) => typeof key === "string" && validPacks.has(key)))] : RADAR_TOPIC_PACKS.map((pack) => pack.id);
+    const rawFeed = typeof configInput.customRssUrl === "string" ? configInput.customRssUrl.trim() : "";
+    customRssUrl = normalizeRssUrl(rawFeed);
+    if (rawFeed && !customRssUrl) throw new Error("choose a valid http(s) RSS or Atom feed URL");
+    if (!topicPacks.length && !customRssUrl) throw new Error("choose at least one radar feed");
+  }
+
+  const context = { workspace, githubRepo, docsFolder, topicPacks, customRssUrl, probe };
+  const artifacts = buildPresetArtifacts(presetId, context);
+
+  const roster = config.agents.filter((agent) => agentUsable(agent) && supportsTools(agent.driver));
+  const wantedAgent = typeof input.agentId === "string" && input.agentId.trim() ? input.agentId.trim() : undefined;
+  const agent = wantedAgent ? roster.find((candidate) => candidate.id === wantedAgent) : roster[0];
+  if (!agent) throw new Error(wantedAgent ? `agent "${wantedAgent}" is not available` : "no tool-capable agent is available");
+  let choice;
+  try {
+    const choiceInput = { ...input };
+    if (choiceInput.thinking === undefined && preset.recommendedThinking) choiceInput.thinking = preset.recommendedThinking;
+    choice = normalizePersonaChoice(agent, choiceInput);
+  } catch {
+    choice = undefined;
+  }
+  const requestedMode = typeof input.runtimeMode === "string" && isRuntimeMode(input.runtimeMode) ? input.runtimeMode : preset.recommendedRuntimeMode;
+  const runtimeMode = fitAgentModes(requestedMode, agent.supportedRuntimeModes);
+  const display = cleanPersonaName(input.name) || presetId;
+  const description = typeof input.description === "string" && input.description.trim() ? input.description.trim().slice(0, 300) : undefined;
+  const personaId = freshPersonaId(presetId);
+  const personaDir = personaDirFor(personaId);
+  const createdTriggerIds = [];
+  let session;
+  try {
+    ensurePersonaDir(personaDir, {
+      name: display,
+      description,
+      personaBody: artifacts.personaBody,
+      memoryBody: artifacts.memoryBody,
+    });
+    session = createSession({
+      title: display,
+      titleLocked: true,
+      persona: true,
+      personaId,
+      coat: input.coat !== undefined ? choosePersonaCoat(personaId, input.coat) : preferredUnusedPersonaCoat(preset.preferredCoat, personaId),
+      description,
+      agentId: agent.id,
+      agentName: agent.name,
+      driver: agent.driver,
+      cwd: personaDir,
+      initiator: "user",
+      upstreamInitiator: "user",
+      runtimeMode,
+      initialChoice: choice,
+      presetId,
+      rosterCapability: artifacts.rosterCapability,
+      binaryPath: agent.binaryPath ?? config.overrides?.[agent.id]?.binaryPath,
+      extraArgs: agent.extraArgs ?? config.overrides?.[agent.id]?.extraArgs,
+      customAgent: agent.customAgent ?? config.customAgents?.find((candidate) => candidate.id === agent.id),
+    });
+    writePersonaManifest(session);
+    const selected = Array.isArray(input.selectedTriggerKeys)
+      ? new Set(input.selectedTriggerKeys.filter((key) => typeof key === "string"))
+      : undefined;
+    const triggerTitles = input.triggerTitles && typeof input.triggerTitles === "object" && !Array.isArray(input.triggerTitles) ? input.triggerTitles : {};
+    for (const starter of artifacts.triggers) {
+      if (selected && !selected.has(starter.key)) continue;
+      const localizedTitle = typeof triggerTitles[starter.key] === "string" ? triggerTitles[starter.key].trim() : "";
+      const starterName = localizedTitle ? localizedTitle.slice(0, 120) : starter.name;
+      const created = triggerEngine.create({
+        name: `${display}: ${starterName}`,
+        source: starter.source,
+        prompt: starter.prompt,
+        target: { type: "persona", personaId, agent: agent.id, runtimeMode },
+        ...(starter.guard ? { guard: starter.guard } : {}),
+        ...(starter.skipIfBusy !== undefined ? { skipIfBusy: starter.skipIfBusy } : {}),
+        ...(starter.missedPolicy ? { missedPolicy: starter.missedPolicy } : {}),
+        enabled: true,
+      });
+      createdTriggerIds.push(created.id);
+    }
+    if (presetId === "wechat-companion") {
+      await weixinChannel.bindPersona(personaId);
+    }
+    return {
+      session: sessionInfo(session),
+      triggers: createdTriggerIds.map((triggerId) => triggerEngine.view(triggerEngine.find(triggerId), { secrets: false })),
+      kickoffPrompt: artifacts.kickoffPrompt,
+      probe,
+    };
+  } catch (error) {
+    for (const triggerId of createdTriggerIds.splice(0)) {
+      try {
+        triggerEngine.remove(triggerId);
+      } catch {}
+    }
+    if (session) {
+      try {
+        removeSessionRecord(session);
+      } catch {}
+    }
+    try {
+      if (isPersonaDir(personaDir) && personaDir !== PERSONA_DIR) fs.rmSync(personaDir, { recursive: true, force: true });
+    } catch {}
+    throw error;
+  }
 }
 
 /**
@@ -7531,6 +8107,15 @@ async function controlOp(conn, msg) {
         // Record removal is last: the durable `session_remove` only exists once
         // the folder it describes is really gone.
         removeSessionRecord(session);
+        clearGroupTurnsForPersona(personaId);
+        const { affected, deleted } = removePersonaFromAllGroups(groupStore, personaId);
+        for (const gid of affected) {
+          const g = getGroup(groupStore, gid);
+          if (g) broadcastGroupFrame("group_update", { group: g });
+        }
+        for (const gid of deleted) {
+          broadcastGroupFrame("group_deleted", { id: gid });
+        }
         respond(conn, id, "ok", {});
       } catch (error) {
         respondError(conn, id, error.message);
@@ -7573,6 +8158,7 @@ async function controlOp(conn, msg) {
       if (session && isRuntimeMode(msg.mode)) {
         session.runtimeMode = minMode(ancestorCeiling(session), msg.mode);
         persist({ type: "session_update", id: session.id, info: { runtimeMode: session.runtimeMode } });
+        if (session.persona) writePersonaManifest(session);
         pushSession(session);
         // Propagate ceiling downward if any descendant now sits above its parent.
         for (const desc of descendantsOf(session)) {
@@ -7617,6 +8203,80 @@ async function controlOp(conn, msg) {
     case "discover_bots": {
       const bots = await discoverBotsRpc(msg.refresh === true);
       respond(conn, id, "discovered_bots", { bots });
+      return;
+    }
+    case "preset_probe": {
+      try {
+        const probe = await presetProbeRpc(msg.input && typeof msg.input === "object" ? msg.input : msg, conn);
+        respond(conn, id, "preset_probe", { probe });
+      } catch (error) {
+        respondError(conn, id, error.message);
+      }
+      return;
+    }
+    case "persona_adopt_preset": {
+      try {
+        const result = await personaAdoptPresetRpc(msg.input && typeof msg.input === "object" ? msg.input : {});
+        respond(conn, id, "persona_adopt_preset", result);
+      } catch (error) {
+        respondError(conn, id, error.message);
+      }
+      return;
+    }
+    case "wechat_status": {
+      try {
+        const status = await weixinChannel.getStatus();
+        respond(conn, id, "wechat_status", scopedWechatStatus(status, conn));
+      } catch (error) {
+        respondError(conn, id, error.message);
+      }
+      return;
+    }
+    case "wechat_qr_start": {
+      try {
+        const result = await weixinChannel.startQrLogin();
+        respond(conn, id, "wechat_qr_start", result);
+      } catch (error) {
+        respondError(conn, id, error.message);
+      }
+      return;
+    }
+    case "wechat_qr_poll": {
+      try {
+        const result = await weixinChannel.pollQrStatus(typeof msg.qrToken === "string" ? msg.qrToken : "");
+        respond(conn, id, "wechat_qr_poll", result);
+      } catch (error) {
+        respondError(conn, id, error.message);
+      }
+      return;
+    }
+    case "wechat_disconnect": {
+      try {
+        await weixinChannel.disconnect();
+        respond(conn, id, "wechat_disconnect", { ok: true });
+      } catch (error) {
+        respondError(conn, id, error.message);
+      }
+      return;
+    }
+    case "wechat_pair_reset": {
+      try {
+        const result = await weixinChannel.resetPairing();
+        respond(conn, id, "wechat_pair_reset", result);
+      } catch (error) {
+        respondError(conn, id, error.message);
+      }
+      return;
+    }
+    case "wechat_bind_persona": {
+      try {
+        const personaId = typeof msg.personaId === "string" ? msg.personaId.trim() : "";
+        if (!personaId) throw new Error("personaId is required");
+        await weixinChannel.bindPersona(personaId);
+        respond(conn, id, "wechat_bind_persona", { ok: true });
+      } catch (error) {
+        respondError(conn, id, error.message);
+      }
       return;
     }
     case "persona_import": {
@@ -8070,6 +8730,110 @@ async function controlOp(conn, msg) {
       setTimeout(() => shutdownDaemon(), 25).unref?.();
       return;
     }
+    case "group_list": {
+      try {
+        respond(conn, id, "group_list", { groups: listGroups(groupStore) });
+      } catch (error) {
+        respondError(conn, id, error instanceof Error ? error.message : String(error));
+      }
+      return;
+    }
+    case "group_read": {
+      try {
+        const group = getGroup(groupStore, msg.id);
+        if (!group) { respondError(conn, id, "group not found"); return; }
+        const limit = Math.max(1, Math.min(Number(msg.limit) || 50, 200));
+        const messages = group.messages.slice(-limit);
+        respond(conn, id, "group_read", { group: { ...group, messages } });
+      } catch (error) {
+        respondError(conn, id, error instanceof Error ? error.message : String(error));
+      }
+      return;
+    }
+    case "group_create": {
+      try {
+        const memberPersonaIds = normalizeGroupPersonaIds(msg.memberPersonaIds);
+        ensureGroupPersonasExist(memberPersonaIds);
+        const group = createGroup(groupStore, {
+          name: msg.name,
+          memberPersonaIds,
+          defaultPersonaId: typeof msg.defaultPersonaId === "string" ? normalizePersonaId(msg.defaultPersonaId) : undefined,
+        });
+        broadcastGroupFrame("group_update", { group });
+        respond(conn, id, "group_create", { group });
+      } catch (error) {
+        respondError(conn, id, error instanceof Error ? error.message : String(error));
+      }
+      return;
+    }
+    case "group_update": {
+      try {
+        const memberPersonaIds = msg.memberPersonaIds === undefined ? undefined : normalizeGroupPersonaIds(msg.memberPersonaIds);
+        if (memberPersonaIds !== undefined) ensureGroupPersonasExist(memberPersonaIds);
+        const group = updateGroup(groupStore, msg.id, {
+          name: msg.name,
+          memberPersonaIds,
+          defaultPersonaId: typeof msg.defaultPersonaId === "string" ? normalizePersonaId(msg.defaultPersonaId) : undefined,
+        });
+        broadcastGroupFrame("group_update", { group });
+        respond(conn, id, "group_update", { group });
+      } catch (error) {
+        respondError(conn, id, error instanceof Error ? error.message : String(error));
+      }
+      return;
+    }
+    case "group_delete": {
+      try {
+        deleteGroup(groupStore, msg.id);
+        clearGroupTurnsForGroup(msg.id);
+        broadcastGroupFrame("group_deleted", { id: msg.id });
+        respond(conn, id, "ok", {});
+      } catch (error) {
+        respondError(conn, id, error instanceof Error ? error.message : String(error));
+      }
+      return;
+    }
+    case "group_send": {
+      try {
+        const group = getGroup(groupStore, msg.id);
+        if (!group) { respondError(conn, id, "group not found"); return; }
+        const body = typeof msg.message === "string" ? msg.message : "";
+        if (!body.trim() && !Array.isArray(msg.attachments)) throw new Error("message is empty");
+        const mentions = Array.isArray(msg.mentions) ? normalizeGroupPersonaIds(msg.mentions) : undefined;
+        const { targetPersonaId } = resolveRouteTarget(groupStore, group.id, mentions);
+        const resolved = ensurePersonaSession(targetPersonaId, { runtimeMode: "full-access" });
+        const target = resolved.session;
+        const attachments = await prepareAttachments(msg.attachments, target.cwd || home);
+        const rosterContext = buildGroupRosterContext(group, 0);
+        const enrichedText = `${rosterContext}\n\nUser message:\n${body}`;
+        trackGroupTurn(target, group.id, targetPersonaId, 0);
+        publishGroupMessage(group.id, {
+          role: "user",
+          text: body,
+          attachments: msg.attachments,
+          mentions,
+          at: Date.now(),
+        });
+        const delivery = deliverMessage(target, enrichedText, groupInitiator(group.id), attachments, undefined);
+        const updated = getGroup(groupStore, group.id);
+        broadcastGroupFrame("group_activity", { group: updated });
+        respond(conn, id, "group_send", { delivered: delivery === false, delivery: delivery || "delivered", targetPersonaId });
+      } catch (error) {
+        respondError(conn, id, error instanceof Error ? error.message : String(error));
+      }
+      return;
+    }
+    case "group_mark_read": {
+      try {
+        markGroupRead(groupStore, msg.id);
+        const group = getGroup(groupStore, msg.id);
+        broadcastGroupFrame("group_activity", { group });
+        respond(conn, id, "ok", {});
+      } catch (error) {
+        respondError(conn, id, error instanceof Error ? error.message : String(error));
+      }
+      return;
+    }
     default:
       if (id) respondError(conn, id, `unknown op "${msg.type}"`);
   }
@@ -8221,6 +8985,7 @@ async function controlConnection(conn) {
           clientScope,
           sync: { epoch: syncLog.epoch, cursor: syncLog.cursor(), capacity: syncLog.capacity },
           triggers: triggersSnapshot(conn),
+          wechat: scopedWechatStatus(wechatStatusCache, conn),
         });
         continue;
       }
@@ -8313,6 +9078,13 @@ async function mcpCaller(req) {
   if (!token) return { error: "missing bearer token" };
   for (const session of sessions.values()) {
     if (session.token === token) return { session };
+  }
+  // Pooled standbys boot their harness before allocation. Their token is not a
+  // session yet, but MCP handshake/discovery must succeed or Pi/ACP drop every
+  // pipi tool during prewarm; mutating tool calls stay rejected below until an
+  // attach adopts the standby into `sessions`.
+  for (const entry of pool.values()) {
+    if (entry?.session?.token === token) return { session: entry.session, pooled: true };
   }
   const external = await externalToken();
   if (token === external.token) return { external: true };
@@ -8443,6 +9215,7 @@ async function mcpHandle(req, res) {
           },
         });
       } else if (msg.method === "tools/call") {
+        if (caller.pooled) throw new Error("pooled standby session is not allocated yet");
         const name = msg.params?.name;
         const owner = caller.session ?? undefined;
         const relayTool = ORCHESTRATION_ACTION_TOOLS.has(name);
@@ -8554,8 +9327,11 @@ function writePersonaManifest(session) {
     agentName: session.agentName,
     driver: session.driver,
     ...(choice && typeof choice === "object" ? { choice } : {}),
+    ...(isRuntimeMode(session.runtimeMode) ? { runtimeMode: session.runtimeMode } : {}),
     ...(session.file ? { file: session.file } : {}),
     importedFrom: session.importedFrom ?? null,
+    ...(typeof session.presetId === "string" && PRESET_IDS.includes(session.presetId) ? { presetId: session.presetId } : {}),
+    ...(typeof session.rosterCapability === "string" && session.rosterCapability ? { rosterCapability: session.rosterCapability } : {}),
     createdAt: session.createdAt,
   };
   const target = personaManifestPath(dir);
@@ -8649,7 +9425,10 @@ async function rediscoverPersonasFromDisk() {
       initiator: "user",
       upstreamInitiator: "user",
       initialChoice: manifest?.choice && typeof manifest.choice === "object" ? manifest.choice : undefined,
+      ...(typeof manifest?.runtimeMode === "string" && isRuntimeMode(manifest.runtimeMode) ? { runtimeMode: manifest.runtimeMode } : {}),
       importedFrom: manifest?.importedFrom && typeof manifest.importedFrom === "object" ? manifest.importedFrom : undefined,
+      presetId: typeof manifest?.presetId === "string" && PRESET_IDS.includes(manifest.presetId) ? manifest.presetId : undefined,
+      rosterCapability: typeof manifest?.rosterCapability === "string" ? manifest.rosterCapability : undefined,
     });
     writePersonaManifest(session);
     fs.writeSync(2, `pipi-daemon: recovered Super Agent "${session.title}" (${personaId}) from ${dir}\n`);
@@ -8981,6 +9760,7 @@ async function main() {
     // Close the append queue before process-exit hooks can add more records;
     // then compact only after every already queued or in-flight write has landed.
     persistClosed = true;
+    weixinChannel.shutdown();
     triggerEngine.stop();
     stopWebhookServer();
     void (async () => {

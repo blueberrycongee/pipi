@@ -110,6 +110,8 @@ test("captures the dual-wing creation dialog states in light and dark mode", asy
   });
   await app.waitFor("id:sidebar-persona-add");
   await app.press("id:sidebar-persona-add");
+  await app.waitFor("id:preset-gallery");
+  await app.press("id:preset-create-custom");
   await app.waitFor("id:persona-create-form");
   await app.wait(300);
 
@@ -142,6 +144,8 @@ test("captures the dual-wing creation dialog states in light and dark mode", asy
   const darkApp = await launch("dark");
   await darkApp.waitFor("id:sidebar-persona-add");
   await darkApp.press("id:sidebar-persona-add");
+  await darkApp.waitFor("id:preset-gallery");
+  await darkApp.press("id:preset-create-custom");
   await darkApp.waitFor("id:persona-create-form");
   await darkApp.press("id:persona-engine-devin");
   await darkApp.waitFor("id:persona-engine-wing");

@@ -15,6 +15,8 @@ const QODER_ERROR = "ECONNRESET: The socket connection was closed unexpectedly. 
 function writeFakeQoder(home) {
   const fake = path.join(home, "fake-qoder-acp.mjs");
   fs.writeFileSync(fake, `import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 const logFile = process.env.FAKE_QODER_LOG;
 const log = (rec) => fs.appendFileSync(logFile, JSON.stringify(rec) + "\\n");
 log({ argv: process.argv.slice(2) });
@@ -51,6 +53,61 @@ process.stdin.on("data", (chunk) => {
       } else if (promptText.includes("echo-error-different")) {
         say("The socket closed before the model answered, but this observation is not the provider error.");
         fail();
+      } else if (promptText.includes("parallel-subagents")) {
+        const sessionId = msg.params.sessionId;
+        const slug = process.cwd().replace(/[^a-zA-Z0-9]/g, "-");
+        const transcript = path.join(os.homedir(), ".qoder", "projects", slug, sessionId + ".jsonl");
+        fs.mkdirSync(path.dirname(transcript), { recursive: true });
+        const writeT = (record) => fs.appendFileSync(transcript, JSON.stringify(record) + "\\n");
+        const assistant = (group, blocks) => writeT({ type: "assistant", isSidechain: false, responseGroupId: group, message: { role: "assistant", content: blocks } });
+        const notice = (toolUseId) => writeT({ type: "user", isMeta: true, message: { role: "user", content: [{ type: "text", text: "[SYSTEM NOTIFICATION - NOT USER INPUT]\\n<task-notification>\\n<tool-use-id>" + toolUseId + "</tool-use-id>\\n<status>completed</status>\\n</task-notification>" }] } });
+        const update = (update) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update } });
+        const chunk = (text) => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+        const think = (text) => update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text } });
+        const launch = (id, label) => {
+          update({ sessionUpdate: "tool_call", toolCallId: id, status: "pending", title: "Agent", kind: "think", rawInput: { subagent_type: "Explore", description: label }, _meta: { qoder: { toolName: "Agent" } } });
+          update({ sessionUpdate: "tool_call_update", toolCallId: id, status: "in_progress" });
+          update({ sessionUpdate: "tool_call_update", toolCallId: id, status: "completed", content: [{ type: "content", content: { type: "text", text: "Async agent launched successfully.\\nagentId: agent-" + id + "\\nThe agent is working in the background. You will be notified automatically when it completes.\\noutput_file: /tmp/" + id + ".output" } }] });
+        };
+        writeT({ type: "user", message: { role: "user", content: [{ type: "text", text: promptText }] } });
+        assistant("prelaunch", [{ type: "text", text: "Launching two Explore subagents in parallel." }]);
+        assistant("prelaunch", [
+          { type: "tool_use", id: "call_alpha", name: "Agent", input: { subagent_type: "Explore" } },
+          { type: "tool_use", id: "call_beta", name: "Agent", input: { subagent_type: "Explore" } },
+        ]);
+        chunk("Launching two Explore subagents in parallel.");
+        launch("call_alpha", "inspect alpha");
+        launch("call_beta", "inspect beta");
+        // This is the poisonous unmarked wire pattern captured from qodercli 1.1.103:
+        // child thoughts and parent text byte-interleave, while leaked child tools never finish.
+        think("Alpha child: scanning");
+        chunk("Both subagents");
+        think("Beta child: reading");
+        chunk(" are running —");
+        think("Alpha child: parseScope");
+        chunk(" I'll combine their findings");
+        think("Beta child: Composer tree");
+        chunk(" once they report back.");
+        update({ sessionUpdate: "tool_call", toolCallId: "leak_glob_alpha", status: "pending", title: "Glob", kind: "read", rawInput: { pattern: "**/alpha.txt" }, _meta: { qoder: { toolName: "Glob" } } });
+        update({ sessionUpdate: "tool_call", toolCallId: "leak_glob_beta", status: "pending", title: "Glob", kind: "read", rawInput: { pattern: "**/beta.txt" }, _meta: { qoder: { toolName: "Glob" } } });
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+        setTimeout(() => {
+          // Late post-prompt sidechain frames: interleaved fragments of subagent results.
+          think("Alpha result fragment: returns");
+          chunk("undef");
+          think("Beta result fragment: Composer");
+          chunk("ined for unknown");
+        }, 30);
+        setTimeout(() => assistant("waiting", [
+          { type: "thinking", thinking: "Both child agents are still running; wait for their notifications." },
+          { type: "text", text: "Both subagents are running — I'll combine their findings once they report back." },
+        ]), 70);
+        setTimeout(() => notice("call_beta"), 110);
+        setTimeout(() => notice("call_alpha"), 140);
+        setTimeout(() => assistant("final", [
+          { type: "thinking", thinking: "Both notifications are in; synthesize one clean parent answer." },
+          { type: "text", text: "Alpha defines parseScope(value), which normalizes scope strings and returns undefined for unknown optional values, while beta describes a Composer tree containing SplitPane and StatusBar." },
+        ]), 180);
       } else {
         say("ok");
         send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
@@ -82,7 +139,7 @@ function startBridge(t, { mode = "auto-accept-edits", names = ["qodercli"] } = {
   const logFile = path.join(home, "fake.jsonl");
   fs.writeFileSync(logFile, "");
   const config = { cwd: home, agentId: "qoder", driver: "acp", runtimeMode: mode, orchestratorUrl: "http://127.0.0.1:9999/mcp", orchestratorToken: "secret" };
-  const env = { ...process.env, PATH: `${binDir}${path.delimiter}/usr/bin${path.delimiter}/bin`, PI_CODING_AGENT_DIR: path.join(home, "agent"), HOME: home, FAKE_QODER_LOG: logFile };
+  const env = { ...process.env, PATH: `${binDir}${path.delimiter}/usr/bin${path.delimiter}/bin`, PI_CODING_AGENT_DIR: path.join(home, "agent"), HOME: home, FAKE_QODER_LOG: logFile, PIPI_QODER_TRANSCRIPT_POLL_MS: "20", PIPI_QODER_RELEASE_GRACE_MS: "30", PIPI_ACP_SUBAGENT_POLL_MS: "40", PIPI_ACP_WAKE_QUIET_MS: "250" };
   delete env.PI_CODING_AGENT_SESSION_DIR;
   const child = spawn(process.execPath, [BRIDGE, JSON.stringify(config)], { cwd: home, env, stdio: ["pipe", "pipe", "ignore"] });
   t.after(() => child.kill());
@@ -209,4 +266,49 @@ test("prose that differs from the Qoder errorMessage is left intact", async (t) 
   assert.equal(end.message.stopReason, "error");
   assert.equal(end.message.errorMessage, QODER_ERROR);
   assert.deepEqual(end.message.content, [{ type: "text", text: body }]);
+});
+
+test("parallel Qoder subagents cannot interleave leaked child bytes into the parent reply", async (t) => {
+  const bridge = startBridge(t);
+  assert.equal((await bridge.send({ type: "prompt", message: "parallel-subagents" })).success, true);
+
+  // Qoder's `session/prompt` has already returned by the time this projected
+  // parent status appears, but both child agents are still unfinished. The
+  // original run must remain open rather than idling and waking again later.
+  await bridge.waitFor(
+    () => bridge.records.some((r) => r.type === "message_update" && r.assistantMessageEvent?.type === "text_delta" && r.assistantMessageEvent.delta.includes("Both subagents are running")),
+    "projected waiting status",
+  );
+  const { data: midState } = await bridge.send({ type: "get_state" });
+  assert.equal(midState.isStreaming, true, "Qoder run must stay working while its background subagents run");
+  assert.equal(bridge.records.filter((r) => r.type === "agent_settled").length, 0, "Qoder run settled while subagents were active");
+
+  await bridge.settles(1, 10_000);
+
+  const { data } = await bridge.send({ type: "get_messages" });
+  const texts = data.messages
+    .filter((m) => m.role === "assistant")
+    .map((m) => m.content.filter((b) => b.type === "text").map((b) => b.text).join(""));
+  assert.deepEqual(texts, [
+    "Launching two Explore subagents in parallel.Both subagents are running — I'll combine their findings once they report back.",
+    "Alpha defines parseScope(value), which normalizes scope strings and returns undefined for unknown optional values, while beta describes a Composer tree containing SplitPane and StatusBar.",
+  ]);
+
+  const serialized = JSON.stringify(data.messages) + JSON.stringify(bridge.records);
+  for (const leaked of ["Alpha child", "Beta child", "Alpha result fragment", "Beta result fragment", "leak_glob_alpha", "leak_glob_beta"]) {
+    assert.equal(serialized.includes(leaked), false, `leaked subagent frame reached pipi: ${leaked}`);
+  }
+  assert.equal(serialized.includes("undefined for unknowned"), false, "character-interleaved text reached pipi");
+  const agentEnds = bridge.records.filter((r) => r.type === "tool_execution_end" && r.toolName === "Agent");
+  assert.equal(agentEnds.length, 2, "both parent Agent launch calls still close cleanly");
+
+  const finalAnswer = "Alpha defines parseScope(value)";
+  const finalEndIndex = bridge.records.findIndex(
+    (r) => r.type === "message_end" && r.message?.role === "assistant" && JSON.stringify(r.message.content).includes(finalAnswer),
+  );
+  const settleIndex = bridge.records.findIndex((r) => r.type === "agent_settled");
+  assert.ok(finalEndIndex >= 0, "clean final parent answer was not checkpointed");
+  assert.ok(settleIndex > finalEndIndex, "run settled before the subagents' follow-up answer finished");
+  assert.equal(bridge.records.filter((r) => r.type === "agent_start").length, 1, "subagent traffic must not open repeated post-settle wake runs");
+  assert.equal(bridge.records.filter((r) => r.type === "agent_settled").length, 1);
 });

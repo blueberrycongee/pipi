@@ -5539,7 +5539,7 @@ test("message_edit uses ordered delivery and remains in mid-turn live replay", a
   ctrl.client.send({ type: "in", sessionId: sid, line: JSON.stringify({ id: "seed", type: "prompt", message: "Initial editable answer" }) });
   await ctrl.waitUntil(() => records().some((r) => r.type === "agent_settled"));
   ctrl.events.length = 0;
-  await ctrl.call("send", { sessionId: sid, message: '<pipi-message from="s_child" title="Worker" agent="Pi" status="idle">edit-replay:900:Replayed ordered edit</pipi-message>' });
+  await ctrl.call("send", { sessionId: sid, message: '<pipi-message from="s_child" title="Worker" agent="Pi" status="idle">edit-replay:1800:Replayed ordered edit</pipi-message>' });
   await ctrl.waitUntil(() => records().some((r) => r.type === "message_edit"));
   const liveTypes = records().map((r) => r.type);
   const editAt = liveTypes.indexOf("message_edit");

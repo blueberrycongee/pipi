@@ -31,6 +31,8 @@ export const READ_ONLY_CONTROL_OPS = new Set([
   "editors_probe",
   // The bots already on this machine: a read of their public notes only.
   "discover_bots",
+  "preset_probe",
+  "wechat_status",
   // What the person's folder list looks like on disk right now; the cleanup
   // itself (`prune_stale`) mutates state and needs full control.
   "workspace_health",
@@ -44,6 +46,9 @@ export const READ_ONLY_CONTROL_OPS = new Set([
   // Connection-local lifecycle and liveness.
   "detach",
   "ping",
+  // Group chat: read-only listing and reading.
+  "group_list",
+  "group_read",
 ]);
 
 const READ_ONLY_SESSION_TOOLS = new Set(["agents_list", "workspaces_list", "sessions_list", "session_read", "devices_list"]);

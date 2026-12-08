@@ -826,7 +826,9 @@ function normalizeTarget(input) {
     case "persona": {
       const personaId = optionalText(input.personaId, "target.personaId", 120);
       const agent = optionalText(input.agent, "target.agent", 120);
-      return { type: "persona", ...(personaId ? { personaId } : {}), ...(agent ? { agent } : {}) };
+      const runtimeMode = optionalText(input.runtimeMode, "target.runtimeMode", 40);
+      if (runtimeMode && !RUNTIME_MODES.includes(runtimeMode)) throw new Error(`target.runtimeMode must be one of ${RUNTIME_MODES.join(", ")}`);
+      return { type: "persona", ...(personaId ? { personaId } : {}), ...(agent ? { agent } : {}), ...(runtimeMode ? { runtimeMode } : {}) };
     }
     case "session":
       return { type: "session", sessionId: text(input.sessionId ?? input.session, "target.sessionId", 120) };

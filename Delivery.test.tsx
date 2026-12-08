@@ -115,9 +115,9 @@ test("a live adjacent delivery grows the aggregate in place, with no blank frame
   await app.submit("label:Message");
   await app.waitFor("text:Here is the plan.", { timeout: 10_000 });
 
+  await app.waitUntil(() => (app.layout("id:pip-working-footer")?.height ?? 0) <= 0.5, { timeout: 10_000 });
   const bubbleCount = app.count("id:pip-sms-bubble");
   const bubbleBefore = app.layout(`id:pip-sms-bubble >> nth=${bubbleCount - 1}`)!;
-  expect(app.layout("id:pip-working-footer")?.height ?? 0).toBeLessThanOrEqual(0.5);
 
   await app.paste("label:Message", { text: first });
   await app.submit("label:Message");
@@ -329,3 +329,13 @@ test("a session_send delivery with two images and an mp4 is clean and identical 
     await removeTree(tmp);
   }
 }, 60000);
+
+test("a preset-setup delivery renders as setup, without a dead external-open button", async () => {
+  const body = envelope("external", "Preset setup", "Preset kickoff answer");
+  const app = await launch([{ role: "user", content: body, timestamp: 1 }], []);
+  await openPip(app);
+  await app.waitFor("id:delivery-row");
+  expect(app.count("text:Answer from Preset setup")).toBe(0);
+  expect(app.count("text:Preset setup")).toBeGreaterThan(0);
+  expect(app.count("label:Open Preset setup")).toBe(0);
+});

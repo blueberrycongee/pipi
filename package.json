@@ -1,6 +1,6 @@
 {
   "name": "pipi",
-  "version": "0.2.95",
+  "version": "0.2.96-nightly.1",
   "private": true,
   "description": "A native desktop control surface for coding agents, built with Native Shell (nsh)",
   "type": "module",
@@ -12,7 +12,7 @@
     "i18n:extract": "node scripts/extract-i18n.mjs",
     "i18n:check": "node scripts/extract-i18n.mjs --check",
     "dev:fresh": "node scripts/dev-fresh.mjs",
-    "check:invariants": "node scripts/check-agent-invariants.mjs && node --test sidecar/sidecar-assets.test.mjs sidecar/daemon-client-fingerprint.test.mjs sidecar/arch-invariants.test.mjs scripts/check-agent-invariants.test.mjs && nsh test pi/sidecar.test.ts && nsh test ui/motion.test.ts && nsh test lib/i18n-coverage.test.ts && nsh test tests/arch-invariants.test.ts",
+    "check:invariants": "node scripts/check-agent-invariants.mjs && node --test sidecar/sidecar-assets.test.mjs sidecar/daemon-client-fingerprint.test.mjs sidecar/arch-invariants.test.mjs scripts/check-agent-invariants.test.mjs scripts/release-workflow.test.mjs && nsh test pi/sidecar.test.ts && nsh test ui/motion.test.ts && nsh test lib/i18n-coverage.test.ts && nsh test tests/arch-invariants.test.ts",
     "package:ios": "nsh package . --target ios",
     "preflight:ios": "node scripts/ios-testflight-preflight.mjs --allow-custom-scheme-only --unsigned",
     "test:ios-preflight": "node --test scripts/ios-testflight-preflight.test.mjs",

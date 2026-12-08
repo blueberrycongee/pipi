@@ -50,7 +50,9 @@ import {
 import type { CoatId, Mood } from "../mascot/geometry";
 import { type Exit, PiClient, PiError, type Transport } from "../pi/client";
 import type { CredentialKind } from "../pi/credentials";
-import { DaemonClient, DaemonError, type DaemonSession, type PersonaImportInput } from "../pi/daemon";
+import { DaemonClient, DaemonError, type DaemonSession, type PersonaImportInput, type PersonaPresetAdoptInput, type PersonaPresetAdoptResult } from "../pi/daemon";
+import { setGroupList, upsertGroup, removeGroup, appendGroupMessage, updateGroupActivity } from "./groups";
+import type { PresetProbeResult } from "../lib/persona-presets";
 import type {
   Commands,
   AgentMessage,
@@ -218,7 +220,7 @@ export interface Attachment extends ImageContent {
 }
 
 /** Settings on `section`; `agent` names the agent whose configuration is open inside Agents. A `doc` names the open document's file. */
-export type View = { name: "chat" } | { name: "doc"; docId: string } | { name: "settings"; section: SettingsSection; agent?: string };
+export type View = { name: "chat" } | { name: "doc"; docId: string } | { name: "settings"; section: SettingsSection; agent?: string } | { name: "group"; groupId: string };
 export type { SettingsSection };
 
 const phase = signal<Phase>({ name: "starting" });
@@ -3670,6 +3672,16 @@ async function ensureDaemon(): Promise<DaemonClient | undefined> {
             }
           },
           onTriggers: receiveTriggers,
+          onGroupUpdate: (group) => upsertGroup(group),
+          onGroupMessage: (groupId, message, group) => {
+            appendGroupMessage(groupId, message);
+            if (group) updateGroupActivity(group);
+            const shown = view();
+            if (shown.name === "group" && shown.groupId === groupId) void started.markGroupRead(groupId).catch(() => {});
+          },
+          onGroupDeleted: (groupId) => removeGroup(groupId),
+          onGroupActivity: (group) => updateGroupActivity(group),
+          onWechatStatus: receiveWechatStatus,
           onExit: () => {
             if (daemonClient === started) {
               daemonClient = undefined;
@@ -3690,6 +3702,7 @@ async function ensureDaemon(): Promise<DaemonClient | undefined> {
         pushDaemonConfig();
         pushWorkspaces();
         void refreshWorkspaceHealth();
+        void started.listGroups().then((groups) => setGroupList(groups)).catch(() => {});
         return started;
       } catch (error) {
         toast(
@@ -3885,6 +3898,89 @@ export async function importPersonalAgent(input: PersonaImportInput): Promise<Da
   dismissedDaemonIds.delete(session.id);
   upsertDaemonSession(session);
   return session;
+}
+
+/** Read-only dependency facts behind one preset card's gentle downgrade guidance. */
+export async function probePersonalAgentPreset(input: { presetId?: PersonaPresetAdoptInput["presetId"]; workspace?: string }): Promise<PresetProbeResult> {
+  const daemon = await ensureDaemon();
+  if (!daemon) throw new Error(tr("The session daemon is not available", "会话守护进程不可用"));
+  return daemon.presetProbe(input);
+}
+
+/**
+ * Adopts one built-in preset through the daemon's atomic RPC. The daemon owns
+ * the ASCII persona id, notes, registry record and starter automation targets;
+ * the store only mirrors the session it truthfully reports back.
+ */
+export async function adoptPersonalAgentPreset(input: PersonaPresetAdoptInput): Promise<PersonaPresetAdoptResult> {
+  const daemon = await ensureDaemon();
+  if (!daemon) throw new Error(tr("The session daemon is not available", "会话守护进程不可用"));
+  const result = await daemon.adoptPersonaPreset(input);
+  dismissedDaemonIds.delete(result.session.id);
+  upsertDaemonSession(result.session);
+  return result;
+}
+
+/**
+ * Starts the adopted persona's first turn as a clearly-labelled preset kickoff,
+ * never as an unattributed user-typed bubble.
+ */
+export async function sendPersonalAgentPresetKickoff(sessionId: string, kickoffPrompt: string): Promise<void> {
+  const daemon = await ensureDaemon();
+  if (!daemon) return;
+  await daemon.send(sessionId, kickoffPrompt, { fromLabel: tr("Preset setup", "预设初始化") });
+}
+
+type WechatStatus = import("../lib/persona-presets").WechatStatus;
+const wechatStatusSignal = signal<WechatStatus>({ status: "unlinked" });
+
+/** The daemon's push: the current WeChat channel status. */
+export function receiveWechatStatus(status: WechatStatus) {
+  wechatStatusSignal.set(status);
+}
+
+/** Redacted WeChat channel status for the UI. */
+export function wechatStatus(): WechatStatus {
+  return wechatStatusSignal();
+}
+
+/** Starts a new WeChat QR login flow. */
+export async function startWechatQr(): Promise<{ qrUrl: string; qrToken: string }> {
+  const daemon = await ensureDaemon();
+  if (!daemon) throw new Error(tr("The session daemon is not available", "会话守护进程不可用"));
+  return daemon.wechatQrStart();
+}
+
+/** Polls the WeChat QR scan status. */
+export async function pollWechatQr(qrToken: string): Promise<{ status: "waiting" | "connected" | "expired"; accountId?: string; scanned?: boolean }> {
+  const daemon = await ensureDaemon();
+  if (!daemon) throw new Error(tr("The session daemon is not available", "会话守护进程不可用"));
+  return daemon.wechatQrPoll(qrToken);
+}
+
+/** Disconnects the WeChat channel. */
+export async function disconnectWechat(): Promise<void> {
+  const daemon = await ensureDaemon();
+  if (!daemon) return;
+  await daemon.wechatDisconnect();
+  receiveWechatStatus({ status: "unlinked" });
+}
+
+/** Resets the WeChat pairing code. */
+export async function resetWechatPairing(): Promise<{ pairingCode: string }> {
+  const daemon = await ensureDaemon();
+  if (!daemon) throw new Error(tr("The session daemon is not available", "会话守护进程不可用"));
+  const result = await daemon.wechatPairReset();
+  receiveWechatStatus({ ...wechatStatus(), pairingCode: result.pairingCode, pairingExpiresAt: result.expiresAt, pairingRotation: result.rotation });
+  return result;
+}
+
+/** Binds the connected WeChat channel to a persona. */
+export async function bindWechatPersona(personaId: string): Promise<void> {
+  const daemon = await ensureDaemon();
+  if (!daemon) return;
+  await daemon.wechatBindPersona(personaId);
+  receiveWechatStatus({ ...wechatStatus(), boundPersonaId: personaId });
 }
 
 /** Renames a persona: the daemon owns the session title and the `PERSONA.md` heading together. */
@@ -8010,6 +8106,50 @@ export function showDoc(docId: string) {
   });
 }
 
+export function openGroupChat(groupId: string) {
+  const cur = view();
+  if (cur.name !== "group" || cur.groupId !== groupId) view.set({ name: "group", groupId });
+  void daemonClient?.markGroupRead(groupId).catch(() => {});
+}
+
+export async function createGroupAction(name: string, memberPersonaIds: string[], defaultPersonaId?: string): Promise<string | undefined> {
+  const daemon = await ensureDaemon();
+  if (!daemon) return undefined;
+  const group = await daemon.createGroup({ name, memberPersonaIds, defaultPersonaId });
+  upsertGroup(group);
+  return group.id;
+}
+
+export async function updateGroupAction(groupId: string, patch: { name?: string; memberPersonaIds?: string[]; defaultPersonaId?: string }): Promise<boolean> {
+  const daemon = await ensureDaemon();
+  if (!daemon) return false;
+  const group = await daemon.updateGroup(groupId, patch);
+  upsertGroup(group);
+  return true;
+}
+
+export async function deleteGroupAction(groupId: string): Promise<boolean> {
+  const daemon = await ensureDaemon();
+  if (!daemon) return false;
+  await daemon.deleteGroup(groupId);
+  removeGroup(groupId);
+  const shown = view();
+  if (shown.name === "group" && shown.groupId === groupId) showChat();
+  return true;
+}
+
+export async function sendGroupMessageAction(groupId: string, message: string, mentions?: string[]): Promise<void> {
+  const daemon = await ensureDaemon();
+  if (!daemon) throw new Error(tr("The session daemon is not available", "会话守护进程不可用"));
+  await daemon.sendGroupMessage(groupId, message, { mentions });
+}
+
+export async function markGroupReadAction(groupId: string): Promise<void> {
+  const daemon = await ensureDaemon();
+  if (!daemon) return;
+  await daemon.markGroupRead(groupId);
+}
+
 export function showSettings(section: SettingsSection = "general") {
   const cur = view();
   batch(() => {
@@ -8037,7 +8177,7 @@ export function leaveSettings() {
   // Escape and the layer's own close can both answer one key press: the second finds Settings already gone.
   if (view().name !== "settings") return;
   const back = untracked(surfaceBeforeSettings);
-  if (back?.name === "doc") {
+  if (back) {
     batch(() => {
       surfaceBeforeSettings.set(null);
       view.set(back);

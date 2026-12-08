@@ -11,6 +11,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import { formAnswerText, formContent, parseAcpForm } from "./acp-form.mjs";
 import {
@@ -1778,19 +1779,23 @@ function makeTurnStreamHelper(turnEpoch = sessionEpoch, { turnStart = false } = 
   const closeThink = () => {
     if (thinkIdx === undefined) return;
     const idx = thinkIdx;
+    const content = thinkBuf;
     thinkIdx = undefined;
-    blocks.push({ type: "thinking", thinking: thinkBuf });
+    thinkBuf = "";
+    blocks.push({ type: "thinking", thinking: content });
     blockIdx.push(idx);
-    emitTurn({ type: "message_update", usage: zeroUsage, assistantMessageEvent: { type: "thinking_end", contentIndex: idx, content: thinkBuf } });
+    emitTurn({ type: "message_update", usage: zeroUsage, assistantMessageEvent: { type: "thinking_end", contentIndex: idx, content } });
   };
 
   const closeText = () => {
     if (textIdx === undefined) return;
     const idx = textIdx;
+    const content = textBuf;
     textIdx = undefined;
-    blocks.push({ type: "text", text: textBuf });
+    textBuf = "";
+    blocks.push({ type: "text", text: content });
     blockIdx.push(idx);
-    emitTurn({ type: "message_update", usage: zeroUsage, assistantMessageEvent: { type: "text_end", contentIndex: idx, content: textBuf } });
+    emitTurn({ type: "message_update", usage: zeroUsage, assistantMessageEvent: { type: "text_end", contentIndex: idx, content } });
   };
 
   const api = {
@@ -2135,7 +2140,7 @@ function spawnJsonlProcess(bin, args, extraEnv, onLine, stdinPayload) {
     const child = spawnBinary(bin, args, {
       cwd,
       env: agentRuntimeEnv(extraEnv),
-      stdio: ["pipe", "pipe", "pipe"],
+      stdio: [stdinPayload === undefined ? "ignore" : "pipe", "pipe", "pipe"],
       detached: process.platform !== "win32",
     });
     guardStdin(child);
@@ -2444,6 +2449,11 @@ async function runClaudeTurn(bin, promptText, images = [], turnEpoch = sessionEp
   const samples = new Map(); // message id → usage, should the run end without a `result`
   const { code, stderr } = await spawnJsonlProcess(bin, args, {}, (rec) => {
     if (sessionEpoch === turnEpoch && typeof rec.session_id === "string" && rec.session_id) nativeThreadId = rec.session_id;
+    // Claude labels Task/Agent sidechain records with parent_tool_use_id. They
+    // carry no stream ordering against the parent response, so rendering them
+    // here interleaves parallel subagents into the parent bubble; the parent
+    // receives their final results through its own tool_result instead.
+    if (rec.parent_tool_use_id && (rec.type === "stream_event" || rec.type === "assistant" || rec.type === "user")) return;
     if (rec.type === "stream_event" && rec.event?.type === "content_block_delta") {
       const delta = rec.event.delta;
       if (delta?.type === "text_delta" && delta.text) stream.textDelta(delta.text);
@@ -2683,6 +2693,16 @@ function handleCodexNotification(msg) {
   const method = String(msg?.method || "");
   const params = msg?.params && typeof msg.params === "object" ? msg.params : {};
   const active = codexActiveTurn;
+
+  // app-server notifications are not necessarily scoped to the turn this bridge
+  // is awaiting (stale resumed threads and child/subagent work share the same
+  // JSON-RPC connection). Never let a foreign thread/turn stream text into — or
+  // worse, complete — the active user turn.
+  if (active) {
+    if (typeof params.threadId === "string" && params.threadId && params.threadId !== active.threadId) return;
+    const notificationTurnId = typeof params.turnId === "string" && params.turnId ? params.turnId : typeof params.turn?.id === "string" && params.turn.id ? params.turn.id : undefined;
+    if (active.turnId && notificationTurnId && notificationTurnId !== active.turnId) return;
+  }
 
   if (method === "thread/tokenUsage/updated") {
     const parsed = parseCodexTokenUsage(params);
@@ -3192,7 +3212,7 @@ async function runCodexExecTurn(bin, promptText, images = [], turnEpoch = sessio
     thinkingLevel,
     thinkingLevelSet,
     supportedEfforts: currentModel?.effortLevels,
-    serviceTier: serviceTier === null ? "default" : serviceTier,
+    serviceTier,
     runtimeMode,
     mcpArgs: mcp.args,
     developerInstructions: hasPipiMcp() ? EXTERNAL_ORCHESTRATION_PROMPT : undefined,
@@ -3329,27 +3349,57 @@ async function runOpenCodeTurn(bin, promptText, turnEpoch = sessionEpoch) {
   stream.finish(abortRequested ? "aborted" : code === 0 ? "stop" : "error", code !== 0 && !abortRequested ? stderr || `OpenCode exited with code ${code}` : undefined);
 }
 
+function cursorNestedToolCall(rec) {
+  const container = rec?.tool_call && typeof rec.tool_call === "object" ? rec.tool_call : undefined;
+  if (!container) return { name: rec?.name, input: rec?.args, output: rec?.output };
+  const key = Object.keys(container).find((name) => /ToolCall$/i.test(name) && container[name] && typeof container[name] === "object");
+  const payload = key ? container[key] : container;
+  const kind = key ? key.replace(/ToolCall$/i, "").replace(/_/g, "-").toLowerCase() : undefined;
+  const names = { shell: "bash", read: "read", edit: "edit", write: "write", glob: "glob", grep: "grep", ls: "ls" };
+  const input = payload.args || payload.input || payload.arguments || payload;
+  return {
+    name: rec?.name || payload.name || names[kind] || kind || "tool",
+    input: input && typeof input === "object" ? input : rec?.args || {},
+    output: payload.output ?? payload.result ?? payload.stdout ?? payload.text ?? rec?.output,
+  };
+}
+
 async function runCursorTurn(bin, promptText, turnEpoch = sessionEpoch) {
   const args = ["-p", "--output-format", "stream-json"];
   if (currentModel?.id && currentModel.id !== "default") args.push("--model", currentModel.id);
   if (runtimeMode === "full-access") args.push("-f");
+  if (nativeThreadId) args.push("--resume", nativeThreadId);
   if (Array.isArray(config.extraArgs)) args.push(...config.extraArgs);
   args.push(promptText);
 
   const stream = makeTurnStreamHelper(turnEpoch);
+  let resultError;
   const { code, stderr } = await spawnJsonlProcess(bin, args, {}, (rec) => {
+    if (sessionEpoch === turnEpoch && typeof (rec.session_id ?? rec.sessionId) === "string" && (rec.session_id ?? rec.sessionId)) {
+      nativeThreadId = rec.session_id ?? rec.sessionId;
+    }
     if (rec.type === "assistant" && rec.message?.content) {
       for (const b of rec.message.content) {
         if (b.type === "text" && b.text) stream.textDelta(b.text);
+        else if (b.type === "thinking" && b.thinking) stream.thinkDelta(b.thinking);
       }
+    } else if (rec.type === "thinking") {
+      const thinking = typeof rec.thinking === "string" ? rec.thinking : typeof rec.text === "string" ? rec.text : "";
+      if (thinking) stream.thinkDelta(thinking);
     } else if (rec.type === "tool_call" && rec.call_id) {
-      if (rec.subtype === "started") stream.toolStart(rec.call_id, rec.name || "tool", rec.args || {});
-      else if (rec.subtype === "completed") stream.toolEnd(rec.call_id, rec.output || "", !!rec.is_error);
+      const tool = cursorNestedToolCall(rec);
+      if (rec.subtype === "started") stream.toolStart(rec.call_id, tool.name || "tool", tool.input || {});
+      else if (rec.subtype === "completed") stream.toolEnd(rec.call_id, tool.output ?? "", !!rec.is_error);
     } else if (rec.type === "result") {
       stream.usage(cursorResultPart(rec));
+      if (rec.is_error) resultError = String(rec.result || rec.error || "Cursor agent failed");
+      else if (typeof rec.result === "string" && rec.result && !stream.hasBlocks && !stream.textBuf) stream.textDelta(rec.result);
     }
   });
-  stream.finish(abortRequested ? "aborted" : code === 0 ? "stop" : "error", code !== 0 && !abortRequested ? stderr || `Cursor agent exited with code ${code}` : undefined);
+  stream.finish(
+    abortRequested ? "aborted" : resultError || code !== 0 ? "error" : "stop",
+    !abortRequested && (resultError || code !== 0) ? resultError || stderr || `Cursor agent exited with code ${code}` : undefined,
+  );
 }
 
 function resolveAcpArgs(bin) {
@@ -3550,10 +3600,12 @@ let acpErrBuf = "";
 let acpLastOutAt = 0;
 // Negotiated capabilities & catalogs, filled from initialize/session responses:
 let acpSpecModels = false; // agent advertised `models.availableModels` (ACP spec)
+let acpSpecModelCurrent = undefined; // session.models.currentModelId last advertised by the peer
 let acpModelConfigId = undefined; // configOptions select carrying the model list (Devin dialect)
 let acpModeConfigId = undefined; // configOptions select carrying modes
 let acpModes = undefined; // {currentModeId, availableModes}
 let acpSessionCaps = undefined; // agentCapabilities.sessionCapabilities ({resume, list, close})
+let acpLoadingSessionId = undefined; // native thread whose load/resume replay is in flight
 let acpModelValues = undefined; // `${provider}/${modelId}` → opaque config-option value
 let acpModelConfigCurrent = undefined; // last-known currentValue of the model select
 let acpEffortConfig = undefined; // advertised `reasoning_effort`/`thought_level` select {id, values, hasProviderDefault, currentValue}
@@ -3659,7 +3711,7 @@ const ACP_SUBAGENT_POLL_MS = Number(process.env.PIPI_ACP_SUBAGENT_POLL_MS) || 1_
 const ACP_SWARM_WATCH_POLL_MS = Number(process.env.PIPI_ACP_SWARM_WATCH_POLL_MS) || 30_000;
 // Quiet fallback for non-Antigravity post-settle wake turns.
 const ACP_WAKE_QUIET_MS = Number(process.env.PIPI_ACP_WAKE_QUIET_MS) || 6_000;
-const ACP_CONTENT_UPDATES = new Set(["user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"]);
+const ACP_CONTENT_UPDATES = new Set(["user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "notice"]);
 const isFinalToolStatus = (status) => status === "completed" || status === "failed";
 
 const ANTIGRAVITY_SCHEDULE_TITLES = new Set(["Run schedule", "Running schedule"]);
@@ -3692,6 +3744,295 @@ function cmpSemver(a, b) {
 
 function isAntigravityAcp() {
   return driver === "acp" && (agentId === "antigravity" || /antigravity/i.test(String(acpAgentInfo?.name || "")));
+}
+
+function isQoderAcp() {
+  const info = `${acpAgentInfo?.name || ""} ${acpAgentInfo?.title || ""}`;
+  return driver === "acp" && (agentId === "qoder" || /qoder/i.test(info));
+}
+
+// Qoder 1.1.x forwards sidechain subagent deltas on the parent session with no
+// `agentId`, `parentToolCallId`, or message id. Once parallel subagents run,
+// those frames byte-interleave with the parent's own deltas, so the wire stream
+// is unrecoverable. While an async Qoder `Agent` is active the bridge therefore
+// treats unmarked text/thought/tool frames as contaminated and projects the
+// parent transcript (`~/.qoder/projects/<cwd-slug>/<session>.jsonl`) instead;
+// that transcript records sidechains separately and keeps parent blocks intact.
+const QODER_TRANSCRIPT_POLL_MS = Number(process.env.PIPI_QODER_TRANSCRIPT_POLL_MS) || 100;
+const QODER_RELEASE_GRACE_MS = Number(process.env.PIPI_QODER_RELEASE_GRACE_MS) || 250;
+const QODER_TRANSCRIPT_BUCKET_LIMIT = 200;
+const qoderAcp = {
+  sessionId: undefined,
+  transcriptPath: undefined,
+  offset: 0,
+  carry: "",
+  decoder: undefined,
+  agents: new Map(), // parent Agent toolCallId → {agentId, outputFile, notified}
+  containment: false,
+  projectionArmed: false,
+  projectedAfterAll: false,
+  projectedGroup: undefined,
+  pollTimer: undefined,
+  releaseTimer: undefined,
+};
+
+function qoderPathHash(value) {
+  let hash = 5381;
+  for (let i = 0; i < value.length; i++) hash = (hash * 33) ^ value.charCodeAt(i);
+  return Math.abs(hash).toString(36);
+}
+
+function qoderProjectBucket(root) {
+  try {
+    root = fs.realpathSync(root);
+  } catch {}
+  const slug = String(root || "").replace(/[^a-zA-Z0-9]/g, "-");
+  if (slug.length <= QODER_TRANSCRIPT_BUCKET_LIMIT) return slug;
+  return `${slug.slice(0, QODER_TRANSCRIPT_BUCKET_LIMIT)}-${qoderPathHash(String(root || ""))}`;
+}
+
+function qoderConfigDir() {
+  if (process.env.QODER_CONFIG_DIR) return path.resolve(process.env.QODER_CONFIG_DIR);
+  return path.join(process.env.QODER_CLI_HOME || os.homedir(), ".qoder");
+}
+
+function qoderTranscriptPath(root, sessionId) {
+  return path.join(qoderConfigDir(), "projects", qoderProjectBucket(root), `${sessionId}.jsonl`);
+}
+
+function qoderTranscriptSize(file) {
+  try {
+    const stat = fs.statSync(file);
+    return stat.isFile() ? stat.size : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function clearQoderReleaseTimer() {
+  if (qoderAcp.releaseTimer) clearTimeout(qoderAcp.releaseTimer);
+  qoderAcp.releaseTimer = undefined;
+}
+
+function stopQoderTranscriptPoll() {
+  if (qoderAcp.pollTimer) clearInterval(qoderAcp.pollTimer);
+  qoderAcp.pollTimer = undefined;
+}
+
+function resetQoderAcpState() {
+  clearQoderReleaseTimer();
+  stopQoderTranscriptPoll();
+  qoderAcp.agents.clear();
+  qoderAcp.containment = false;
+  qoderAcp.projectionArmed = false;
+  qoderAcp.projectedAfterAll = false;
+  qoderAcp.projectedGroup = undefined;
+  qoderAcp.carry = "";
+  qoderAcp.decoder = undefined;
+}
+
+function primeQoderAcpTranscript(acpId) {
+  if (!isQoderAcp() || !acpId || qoderAcp.containment || qoderAcp.agents.size > 0) return;
+  qoderAcp.sessionId = acpId;
+  qoderAcp.transcriptPath = qoderTranscriptPath(cwd, acpId);
+  qoderAcp.offset = qoderTranscriptSize(qoderAcp.transcriptPath);
+  qoderAcp.carry = "";
+  qoderAcp.decoder = new StringDecoder("utf8");
+  qoderAcp.projectionArmed = false;
+  qoderAcp.projectedAfterAll = false;
+  qoderAcp.projectedGroup = undefined;
+}
+
+function qoderContentText(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.map((item) => (typeof item === "string" ? item : typeof item?.text === "string" ? item.text : "")).join("");
+}
+
+function qoderAllAgentsNotified() {
+  return qoderAcp.agents.size > 0 && [...qoderAcp.agents.values()].every((agent) => agent.notified === true);
+}
+
+function qoderWireContainment() {
+  return isQoderAcp() && qoderAcp.containment;
+}
+
+function qoderEmitProjected(kind, text) {
+  if (!text) return false;
+  if (!acpStream) ensureAcpWakeTurn();
+  const stream = acpStream;
+  if (!stream) return false;
+  if (kind === "thinking") stream.thinkDelta(text);
+  else stream.textDelta(text);
+  if (acpDeferred) {
+    acpDeferred.replyOpen = true;
+    bumpAcpDeferred();
+  }
+  return true;
+}
+
+function qoderNoteTaskNotification(record) {
+  if (record?.type !== "user" || record.isMeta !== true) return;
+  const text = qoderContentText(record.message?.content);
+  if (!text.includes("<task-notification>")) return;
+  const toolUseId = /<tool-use-id>([^<]+)<\/tool-use-id>/.exec(text)?.[1]?.trim();
+  if (!toolUseId) return;
+  const agent = qoderAcp.agents.get(toolUseId);
+  if (agent) agent.notified = true;
+}
+
+function qoderProcessTranscriptLine(line) {
+  let record;
+  try {
+    record = JSON.parse(line);
+  } catch {
+    return;
+  }
+  qoderNoteTaskNotification(record);
+  if (record?.type !== "assistant" || record.isSidechain === true || record.agentId) return;
+  const content = record.message?.content;
+  const blocks = Array.isArray(content) ? content : [];
+  if (!qoderAcp.projectionArmed) {
+    if (blocks.some((block) => block?.type === "tool_use" && qoderAcp.agents.has(String(block.id)))) {
+      qoderAcp.projectionArmed = true;
+    }
+    return;
+  }
+  const responseGroup = record.responseGroupId || record.requestTokenAnchor || record.uuid;
+  const hasProjectable = blocks.some((block) => block?.type === "thinking" || block?.type === "text");
+  if (hasProjectable && qoderAcp.projectedGroup && responseGroup !== qoderAcp.projectedGroup && acpStream?.hasTrailingText()) {
+    acpStream.checkpoint({ keepOpenTools: true });
+  }
+  let emitted = false;
+  for (const block of blocks) {
+    if (block?.type === "thinking" && typeof block.thinking === "string") {
+      emitted = qoderEmitProjected("thinking", block.thinking) || emitted;
+    } else if (block?.type === "text" && typeof block.text === "string") {
+      emitted = qoderEmitProjected("text", block.text) || emitted;
+    }
+  }
+  if (emitted) qoderAcp.projectedGroup = responseGroup;
+  if (emitted && qoderAllAgentsNotified()) qoderAcp.projectedAfterAll = true;
+}
+
+function scheduleQoderReleaseWhenClean() {
+  if (!qoderAcp.containment || !qoderAcp.projectedAfterAll || !qoderAllAgentsNotified() || qoderAcp.releaseTimer) return;
+  qoderAcp.releaseTimer = setTimeout(() => {
+    qoderAcp.releaseTimer = undefined;
+    if (!qoderAcp.projectedAfterAll || !qoderAllAgentsNotified()) return;
+    qoderAcp.containment = false;
+    qoderAcp.agents.clear();
+    stopQoderTranscriptPoll();
+    if (acpDeferred) bumpAcpDeferred();
+    syncBackgroundWatch();
+  }, QODER_RELEASE_GRACE_MS);
+  qoderAcp.releaseTimer.unref?.();
+}
+
+function pollQoderTranscript() {
+  if (!qoderAcp.containment || !qoderAcp.transcriptPath) {
+    stopQoderTranscriptPoll();
+    return;
+  }
+  let stat;
+  try {
+    stat = fs.statSync(qoderAcp.transcriptPath);
+    if (!stat.isFile()) return;
+  } catch {
+    return;
+  }
+  if (stat.size < qoderAcp.offset) {
+    qoderAcp.offset = 0;
+    qoderAcp.carry = "";
+    qoderAcp.decoder = new StringDecoder("utf8");
+  }
+  if (stat.size === qoderAcp.offset) return;
+  const length = Math.min(stat.size - qoderAcp.offset, 1024 * 1024);
+  const buffer = Buffer.allocUnsafe(length);
+  let fd;
+  try {
+    fd = fs.openSync(qoderAcp.transcriptPath, "r");
+    const bytesRead = fs.readSync(fd, buffer, 0, length, qoderAcp.offset);
+    if (bytesRead <= 0) return;
+    qoderAcp.offset += bytesRead;
+    if (!qoderAcp.decoder) qoderAcp.decoder = new StringDecoder("utf8");
+    qoderAcp.carry += qoderAcp.decoder.write(buffer.subarray(0, bytesRead));
+  } catch {
+    return;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+  }
+  let at = qoderAcp.carry.indexOf("\n");
+  while (at >= 0) {
+    const line = qoderAcp.carry.slice(0, at).replace(/\r$/, "");
+    qoderAcp.carry = qoderAcp.carry.slice(at + 1);
+    if (line.trim()) qoderProcessTranscriptLine(line);
+    at = qoderAcp.carry.indexOf("\n");
+  }
+  scheduleQoderReleaseWhenClean();
+}
+
+function ensureQoderTranscriptPoll() {
+  if (qoderAcp.pollTimer || !qoderAcp.containment) return;
+  qoderAcp.pollTimer = setInterval(pollQoderTranscript, QODER_TRANSCRIPT_POLL_MS);
+  qoderAcp.pollTimer.unref?.();
+  pollQoderTranscript();
+}
+
+function isQoderAgentTool(u) {
+  return (
+    u?._meta?.qoder?.toolName === "Agent" ||
+    u?.name === "Agent" ||
+    u?.title === "Agent" ||
+    typeof u?.rawInput?.subagent_type === "string"
+  );
+}
+
+function qoderNoteAgentTool(id, u) {
+  if (!isQoderAcp() || !isQoderAgentTool(u)) return;
+  if (!qoderAcp.agents.has(id)) qoderAcp.agents.set(id, { notified: false });
+  clearQoderReleaseTimer();
+  qoderAcp.projectedAfterAll = false;
+  qoderAcp.containment = true;
+  ensureQoderTranscriptPoll();
+  syncBackgroundWatch();
+}
+
+function qoderToolResultText(u) {
+  const parts = [];
+  for (const item of Array.isArray(u?.content) ? u.content : []) {
+    if (typeof item?.text === "string") parts.push(item.text);
+    else if (typeof item?.content?.text === "string") parts.push(item.content.text);
+  }
+  if (typeof u?.rawOutput === "string") parts.push(u.rawOutput);
+  return parts.join("\n");
+}
+
+function qoderNoteAgentToolUpdate(id, u) {
+  if (!isQoderAcp() || !qoderAcp.agents.has(id) || !isFinalToolStatus(u?.status)) return;
+  if (u.status === "failed") {
+    qoderAcp.agents.delete(id);
+    return;
+  }
+  const result = qoderToolResultText(u);
+  const asyncLaunch = /Async agent launched successfully|working in the background/i.test(result);
+  const agent = qoderAcp.agents.get(id);
+  if (!asyncLaunch) {
+    qoderAcp.agents.delete(id);
+    if (qoderAcp.agents.size === 0) qoderAcp.containment = false;
+    return;
+  }
+  agent.agentId = /(?:^|\n)agentId:\s*([^\s]+)/.exec(result)?.[1];
+  agent.outputFile = /(?:^|\n)output_file:\s*(\S+)/.exec(result)?.[1];
+}
+
+function qoderSuppressesToolFrame(id, u) {
+  if (!qoderWireContainment()) return false;
+  return !qoderAcp.agents.has(id) && !isQoderAgentTool(u);
 }
 
 /** `agy acp` >= 1.5.0 treats a `session/prompt` sent mid-turn as a steer without killing subagents/commands. */
@@ -4334,6 +4675,7 @@ function hasAcpDeferredWork(state) {
   if (isAntigravityAcp() && state.subagentIds.size > 0 && agyChildrenAtWork(state.acpId, [...state.subagentIds]).length > 0) {
     return true;
   }
+  if (qoderWireContainment()) return true;
   return false;
 }
 
@@ -4361,6 +4703,10 @@ async function waitAcpDeferred(state) {
     }
     if (isAntigravityAcp() && state.subagentIds.size > 0 && agyChildrenAtWork(state.acpId, [...state.subagentIds]).length > 0) {
       await acpDeferredSleep(ACP_SUBAGENT_POLL_MS, state);
+      continue;
+    }
+    if (qoderWireContainment()) {
+      await acpDeferredSleep(Math.max(ACP_SUBAGENT_POLL_MS, QODER_TRANSCRIPT_POLL_MS), state);
       continue;
     }
     const agy = isAntigravityAcp();
@@ -4424,7 +4770,7 @@ function syncBackgroundWatch() {
     acpSwarmWatchTimer.unref?.();
   }
   if (!config.pipiSessionId && !process.env.PIPI_SESSION_ID) return;
-  const active = Boolean(acpWakeTurn || acpDeferred?.promptSettled || acpBackgroundTools.size > 0 || swarmIdleActive);
+  const active = Boolean(acpWakeTurn || acpDeferred?.promptSettled || acpBackgroundTools.size > 0 || swarmIdleActive || qoderWireContainment());
   if (active === reportedBackgroundWatch) return;
   reportedBackgroundWatch = active;
   emit({ type: "pipi_background_watch", active });
@@ -4872,7 +5218,14 @@ function adoptConfigOptions(options) {
   syncAcpThinkingFromEngine();
   if (!modelOpt) emit({ type: "models_changed" });
   emitCatalogSnapshot();
-  const modeOpt = options.find((o) => o && o.category === "mode" && Array.isArray(o.options) && o.options.length);
+  const modeOpts = options.filter((o) => o && o.category === "mode" && Array.isArray(o.options) && o.options.length);
+  const preferred = new Set(Object.values(ACP_MODE_PREFERENCE).flat());
+  const modeScore = (opt) => {
+    if (acpSelectChoices(opt).some((choice) => preferred.has(String(choice?.value ?? "")))) return 3;
+    if (opt.id === "permission" || opt.id === "mode") return 2;
+    return 1;
+  };
+  const modeOpt = modeOpts.reduce((best, opt) => (!best || modeScore(opt) > modeScore(best) ? opt : best), undefined);
   if (modeOpt) {
     acpModeConfigId = modeOpt.id || "mode";
     acpModes = {
@@ -4891,6 +5244,7 @@ function adoptSessionInfo(sess) {
   const specList = Array.isArray(sess.models?.availableModels) ? sess.models.availableModels : Array.isArray(sess.models) ? sess.models : [];
   if (specList.length && !acpModelConfigId) {
     acpSpecModels = true;
+    acpSpecModelCurrent = sess.models?.currentModelId === undefined || sess.models?.currentModelId === null ? undefined : String(sess.models.currentModelId);
     adoptModels(specList, sess.models?.currentModelId);
   }
 }
@@ -4912,7 +5266,10 @@ async function pushAcpModel() {
       await pushAcpEffort();
     }
   } else if (acpSpecModels) {
-    await acpRequest("session/set_model", { sessionId: acpSessionId, modelId: currentModel.id }, 10_000);
+    if (currentModel.id !== acpSpecModelCurrent) {
+      await acpRequest("session/set_model", { sessionId: acpSessionId, modelId: currentModel.id }, 10_000);
+      acpSpecModelCurrent = currentModel.id;
+    }
   }
 }
 
@@ -4968,8 +5325,8 @@ async function pushAcpModelConfig(configId, value) {
 // than prompting): leave the engine's own mode and rely on pipi's permission
 // interception for whatever the agent does request.
 const ACP_MODE_PREFERENCE = {
-  "full-access": ["bypass", "full-access", "yolo", "bypassPermissions", "bypass_permissions", "auto"],
-  "auto-accept-edits": ["accept-edits", "acceptEdits", "accept_edits", "auto-edit", "auto-accept-edits", "smart"],
+  "full-access": ["bypass", "full-access", "yolo", "bypassPermissions", "bypass_permissions", "autopilot", "agent", "auto"],
+  "auto-accept-edits": ["accept-edits", "acceptEdits", "accept_edits", "autoEdit", "auto-edit", "auto-accept-edits", "smart"],
   "approval-required": ["approval-required", "default", "prompt", "manual"],
 };
 
@@ -5158,6 +5515,14 @@ function handleAcpUpdate(u, params = undefined) {
   const isReplay = acpAttaching || params?._meta?.isReplay === true || u?._meta?.isReplay === true;
   if (!isReplay) acpLastEventAt = Date.now();
   const replaying = isReplay && ACP_CONTENT_UPDATES.has(kind);
+  const qoderFrameId = u.toolCallId !== undefined ? String(u.toolCallId) : "";
+  if (!replaying && isQoderAcp()) {
+    if (kind === "tool_call") qoderNoteAgentTool(qoderFrameId, u);
+    else if (kind === "tool_call_update") qoderNoteAgentToolUpdate(qoderFrameId, u);
+  }
+  const qoderSuppressedFrame =
+    qoderWireContainment() &&
+    (kind === "agent_message_chunk" || kind === "agent_thought_chunk" || ((kind === "tool_call" || kind === "tool_call_update") && qoderSuppressesToolFrame(qoderFrameId, u)));
   // A stray post-settle `tool_call_update` for `ask_question` (when agy fell back
   // to asking in chat and later marks the call failed/closed) is not an autonomous
   // wake reply — opening a wake turn for it would hold Pip running for 2 minutes.
@@ -5170,12 +5535,12 @@ function handleAcpUpdate(u, params = undefined) {
     isAntigravityAskQuestion({ ...acpRecentTools.get(String(u.toolCallId)), ...u });
   // Content while no turn is open is the agent working on its own (agy wakes a
   // finished daemon/timer and streams it): open a wake turn for it.
-  if (!replaying && !acpStream && !isStrayAskQuestionUpdate && ACP_CONTENT_UPDATES.has(kind)) ensureAcpWakeTurn();
+  if (!replaying && !acpStream && !isStrayAskQuestionUpdate && !qoderSuppressedFrame && ACP_CONTENT_UPDATES.has(kind)) ensureAcpWakeTurn();
   if (kind === "user_message_chunk") {
     // agy echoes the prompt as it takes it: what came before the echo is a turn it ran while idle.
     if (!replaying) acpStream?.split();
   } else if (kind === "agent_thought_chunk") {
-    if (!replaying) {
+    if (!replaying && !qoderSuppressedFrame) {
       acpStream?.thinkDelta(textOf(u.content));
       if (acpDeferred) {
         acpDeferred.swarmWaiting = false;
@@ -5184,7 +5549,7 @@ function handleAcpUpdate(u, params = undefined) {
       }
     }
   } else if (kind === "agent_message_chunk") {
-    if (!replaying) {
+    if (!replaying && !qoderSuppressedFrame) {
       const contentList = Array.isArray(u.content) ? u.content : u.content ? [u.content] : [];
       let handledText = "";
       for (const item of contentList) {
@@ -5219,7 +5584,7 @@ function handleAcpUpdate(u, params = undefined) {
         rawInput: compactAcpRecentRawInput(u.rawInput),
       });
     }
-    if (!replaying) {
+    if (!replaying && !qoderSuppressedFrame) {
       const toolLabel = canonicalPipiToolName(u.name) || canonicalPipiToolName(u.title) || acpInferenceToolName(u) || u.title || u.kind || "tool";
       acpStream?.toolStart(id, toolLabel, acpToolArgs(u), {
         kind: u.kind,
@@ -5265,7 +5630,7 @@ function handleAcpUpdate(u, params = undefined) {
         rawInput: u.rawInput !== undefined ? compactAcpRecentRawInput(u.rawInput) : known.rawInput,
       });
     }
-    if (!replaying) {
+    if (!replaying && !qoderSuppressedFrame) {
       acpStream?.toolMeta?.(id, {
         ...(u.kind !== undefined ? { kind: u.kind } : {}),
         ...(u.title !== undefined ? { title: u.title } : {}),
@@ -5314,9 +5679,10 @@ function handleAcpUpdate(u, params = undefined) {
     acpUsage = { used: Number(u.used ?? 0), size: Number(u.size ?? 0) };
     // The session's running cost: what it grew by since the last reading. A session
     // resumed with nothing to measure against only sets the mark for the next one.
-    const known = usageBaseline?.thread === acpSessionId ? usageBaseline : undefined;
+    const usageThread = acpSessionId || acpLoadingSessionId;
+    const known = usageBaseline?.thread === usageThread ? usageBaseline : undefined;
     const cost = acpCostPart(u.cost, known);
-    if (cost) usageBaseline = { thread: acpSessionId, ...cost.total };
+    if (cost) usageBaseline = { thread: usageThread, ...cost.total };
     if (isReplay) {
       // A replay's usage is history, not new spend: refresh the marks, record nothing.
       return;
@@ -5336,6 +5702,18 @@ function handleAcpUpdate(u, params = undefined) {
         acpDeferred.stream.checkpoint({ keepOpenTools: true });
       }
       bumpAcpDeferred();
+    }
+  } else if (kind === "notice") {
+    if (!replaying) {
+      const notice = u.notice && typeof u.notice === "object" ? u.notice : u;
+      const message = typeof notice.message === "string" ? notice.message : typeof notice.text === "string" ? notice.text : typeof notice.content?.text === "string" ? notice.content.text : "";
+      const title = typeof notice.title === "string" ? notice.title : "";
+      const text = title && message && !message.startsWith(title) ? `${title}: ${message}` : message || title;
+      if (text) acpStream?.textDelta(text);
+      if (acpDeferred) {
+        acpDeferred.replyOpen = true;
+        bumpAcpDeferred();
+      }
     }
   } else if (kind === "config_option_update") {
     adoptConfigOptions(u.configOptions);
@@ -5551,6 +5929,7 @@ function ensureAcpInitialized(bin) {
               terminal: false,
               session: { notices: {}, configOptions: { boolean: {} } },
               elicitation,
+              ...(agentId === "copilot" ? { _meta: { "github.com/copilot": { interactive: true } } } : {}),
             },
             clientInfo,
           },
@@ -5571,6 +5950,7 @@ function ensureAcpInitialized(bin) {
       acpModelConfigId = undefined;
       acpModeConfigId = undefined;
       acpSpecModels = false;
+      acpSpecModelCurrent = undefined;
       acpReset = true;
     })().finally(() => {
       acpInitPromise = undefined;
@@ -5592,7 +5972,7 @@ async function negotiateAcpRound(bin, epoch) {
     // Antigravity is the exception: closing tears the session down server-side
     // (background tasks, resumability), and its sessions end with the process.
     const agy = /antigravity/i.test(String(acpAgentInfo?.name || ""));
-    if (acpReset && acpSessionId && acpSessionCaps?.close !== undefined && !agy) {
+    if (acpReset && acpSessionId && Boolean(acpSessionCaps?.close) && !agy) {
       await acpRequest("session/close", { sessionId: acpSessionId }, 5_000).catch(() => undefined);
       acpSessionId = undefined;
     }
@@ -5604,7 +5984,9 @@ async function negotiateAcpRound(bin, epoch) {
     acpModelConfigId = undefined;
     acpModeConfigId = undefined;
     acpSpecModels = false;
+    acpSpecModelCurrent = undefined;
     acpRecentTools.clear();
+    resetQoderAcpState();
     clearAcpBackground();
     const mcpServers = acpMcpServers();
     const stale = () => sessionEpoch !== epoch;
@@ -5615,14 +5997,19 @@ async function negotiateAcpRound(bin, epoch) {
         // newer agents; the older `loadSession`/`session/load` draft for Devin & co.
         // A replayed conversation during attach is history, not live traffic.
         acpAttaching = true;
+        acpLoadingSessionId = nativeThreadId;
         try {
-          if (acpSessionCaps?.resume !== undefined) {
+          if (Boolean(acpSessionCaps?.resume)) {
             sess = await acpRequest("session/resume", { sessionId: nativeThreadId, cwd, mcpServers }, 30_000).catch(() => undefined);
-          } else if (acpLoadSession) {
+          }
+          // Several Pydantic ACP servers advertise `resume: null` but implement
+          // the older load draft; a failed resume must degrade there, never to a blank session/new.
+          if (!sess && acpLoadSession) {
             sess = await acpRequest("session/load", { sessionId: nativeThreadId, cwd, mcpServers }, 30_000).catch(() => undefined);
           }
         } finally {
           acpAttaching = false;
+          acpLoadingSessionId = undefined;
         }
       }
       let begun = false;
@@ -5796,6 +6183,7 @@ async function runAcpTurn(bin, promptText, images = [], turnEpoch = sessionEpoch
     if (sessionEpoch === turnEpoch) emit(record);
   };
   const stream = makeTurnStreamHelper(turnEpoch);
+  primeQoderAcpTranscript(acpId);
   const deferred = {
     epoch: turnEpoch,
     acpId,
@@ -5913,11 +6301,11 @@ async function runAcpTurn(bin, promptText, images = [], turnEpoch = sessionEpoch
     const stopReason = abortRequested ? "aborted" : ACP_STOP_REASONS[res?.stopReason] || "stop";
     stream.usageSummary(acpPromptPart(res?.usage));
 
-    // Antigravity returns `end_turn` while background commands, scheduled wakes,
-    // detached subagents, or unread inbox wakes are still pending. Hold the turn
-    // open until they finish and their follow-up replies settle.
+    // Antigravity and Qoder can return `end_turn` while background commands,
+    // detached subagents, or unread wakes are still pending. Hold the turn open
+    // until they finish and their follow-up replies settle.
     const agy = isAntigravityAcp();
-    if (!abortRequested && stopReason === "stop" && (agy || pendingUiRequests.size > 0)) {
+    if (!abortRequested && stopReason === "stop" && (agy || pendingUiRequests.size > 0 || qoderWireContainment())) {
       deferred.promptSettled = true;
       const deferredWork = hasAcpDeferredWork(deferred);
       const pendingReply = agy && !deferredWork && agyHasPendingReply(acpId);

@@ -69,9 +69,11 @@ import { Chat } from "./Chat";
 import { mobileBetaEnabled } from "../store/mobile-beta";
 import { AccessRequestDialog } from "./Devices";
 import { DocDeck, notifyDocPointerUp } from "./DocEditor";
+import { GroupDeck } from "./GroupDeck";
 import { ExtensionDialog, hasInlinePrompt } from "./ExtensionDialog";
 import { PersonaBirthLayer } from "./PersonaBirthLayer";
 import { PersonaCreateDialog, personaCreateOpen } from "./PersonaCreateDialog";
+import { GroupCreateDialog, groupCreateOpen } from "./GroupCreateDialog";
 import { isPersonaDrawerOverlaid, PersonaInfoDrawer, personaDrawerVisible, togglePersonaDrawerHere } from "./PersonaInfoDrawer";
 import { Palette } from "./Palette";
 import { closeAnyEditHistory, setEditHistoryEscapeBlocker } from "./pip-edit-history";
@@ -612,6 +614,7 @@ export function Shell() {
           <View class="relative min-w-0 flex-1">
             <Chat />
             <DocDeck />
+            <GroupDeck />
           </View>
           <LazyMount when={personaDrawerVisible()}>
             <PersonaInfoDrawer primaryWidth={primaryPaneWidth} />
@@ -636,6 +639,9 @@ export function Shell() {
       </LazyMount>
       <LazyMount when={personaCreateOpen()}>
         <PersonaCreateDialog />
+      </LazyMount>
+      <LazyMount when={groupCreateOpen()}>
+        <GroupCreateDialog />
       </LazyMount>
       <LazyMount when={isAutomationModalOpen()}>
         <AutomationModal />

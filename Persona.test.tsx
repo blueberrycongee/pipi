@@ -193,6 +193,8 @@ test("creating personal agents keeps each in the top persona area and their work
 
   // The creation affordance opens a compact form; a name and optional role become a new persona.
   await app.press("id:sidebar-persona-add");
+  await app.waitFor("id:preset-gallery");
+  await app.press("id:preset-create-custom");
   await app.waitFor("id:persona-create-form");
   await app.type("id:persona-name-input", "Nova");
   await app.type("id:persona-description-input", "A careful researcher");
@@ -223,6 +225,8 @@ test("the creation panel picks a coat, preset, image and engine in one pass", as
   await app.waitFor("text:What are we building?");
 
   await app.press("id:sidebar-persona-add");
+  await app.waitFor("id:preset-gallery");
+  await app.press("id:preset-create-custom");
   await app.waitFor("id:persona-create-form");
   expect(app.count("id:persona-create-avatar-preview")).toBe(1);
   expect(app.count("id:persona-create-coat-picker")).toBe(1);
@@ -254,6 +258,8 @@ test("the unified persona panel renames and puts a custom avatar on every person
   await app.waitFor("text:What are we building?");
 
   await app.press("id:sidebar-persona-add");
+  await app.waitFor("id:preset-gallery");
+  await app.press("id:preset-create-custom");
   await app.waitFor("id:persona-create-form");
   await app.type("id:persona-name-input", "Nova");
   await app.press("id:persona-create-submit");
@@ -467,6 +473,8 @@ test("engine choices are remembered independently for each personal agent", asyn
 
   // Create a second persona, then switch only it to Claude Code.
   await app.press("id:sidebar-persona-add");
+  await app.waitFor("id:preset-gallery");
+  await app.press("id:preset-create-custom");
   await app.waitFor("id:persona-create-form");
   await app.type("id:persona-name-input", "Nova");
   await app.press("id:persona-create-submit");
@@ -505,6 +513,8 @@ test("model and thinking choices drift independently per personal agent", async 
   // A new persona begins in its own preference scope, then drifts independently:
   // Nova's DeepSeek pick never rewrites Pip's GPT/High.
   await app.press("id:sidebar-persona-add");
+  await app.waitFor("id:preset-gallery");
+  await app.press("id:preset-create-custom");
   await app.waitFor("id:persona-create-form");
   await app.type("id:persona-name-input", "Nova");
   await app.press("id:persona-create-submit");
@@ -604,6 +614,8 @@ test("delete is protected on the default persona and removes a confirmed custom 
   // A custom persona can be deleted only through the confirmation dialog; its row
   // and header leave while the protected default Pip remains.
   await app.press("id:sidebar-persona-add");
+  await app.waitFor("id:preset-gallery");
+  await app.press("id:preset-create-custom");
   await app.waitFor("id:persona-create-form");
   await app.type("id:persona-name-input", "Nova");
   await app.press("id:persona-create-submit");
@@ -715,6 +727,8 @@ test("a persona the daemon already holds is adopted instead of started again", a
   // Creating a persona whose id the daemon already holds adopts it too —
   // the toast this used to raise was "Nova 启动失败: the personal agent already runs as s_nova".
   await app.press("id:sidebar-persona-add");
+  await app.waitFor("id:preset-gallery");
+  await app.press("id:preset-create-custom");
   await app.waitFor("id:persona-create-form");
   await app.type("id:persona-name-input", "Nova");
   await app.press("id:persona-create-submit");
@@ -753,6 +767,8 @@ test("a custom persona start upgrades a deferred stale daemon instead of collidi
   await app.waitFor("text:What are we building?");
 
   await app.press("id:sidebar-persona-add");
+  await app.waitFor("id:preset-gallery");
+  await app.press("id:preset-create-custom");
   await app.waitFor("id:persona-create-form");
   await app.type("id:persona-name-input", "nsh");
   await app.type("id:persona-description-input", "Native shell helper");
@@ -1214,6 +1230,8 @@ test("Dynamic Island creation dialog handles folded summary, single engine, dire
   await app.waitFor("text:What are we building?");
 
   await app.press("id:sidebar-persona-add");
+  await app.waitFor("id:preset-gallery");
+  await app.press("id:preset-create-custom");
   await app.waitFor("id:persona-create-form");
 
   // 1. Folded by default (single wing) with compact summary line.
@@ -1303,6 +1321,8 @@ test("Dynamic Island stays visible and expandable even when only one engine is i
   await app.waitFor("text:What are we building?");
 
   await app.press("id:sidebar-persona-add");
+  await app.waitFor("id:preset-gallery");
+  await app.press("id:preset-create-custom");
   await app.waitFor("id:persona-create-form");
   expect(app.count("id:persona-engine-island")).toBe(1);
   expect(app.count("id:persona-engine-pi")).toBe(1);
