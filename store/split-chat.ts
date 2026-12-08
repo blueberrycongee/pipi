@@ -1,3 +1,4 @@
+import { AttachReplay, readDisplayHistory } from "./attach-replay";
 import * as fs from "fs/promises";
 import { batch, computed, effect, signal, untracked, type Signal } from "nsh";
 import { runtimeModeRank } from "../agents/catalog";
@@ -13,7 +14,6 @@ import { derivePipLiveStatus, samePipLiveStatus, type PipLiveStatus } from "../l
 import type { Mood } from "../mascot/geometry";
 import { PiClient } from "../pi/client";
 import type {
-  AgentMessage,
   ExtensionUiAnswer,
   ExtensionUiDialog,
   ImageContent,
@@ -369,7 +369,7 @@ async function syncCatalogFromClient(
   });
 }
 
-function handleEvent(s: SplitChatInternal, source: PiClient, event: SessionEvent) {
+function handleEvent(s: SplitChatInternal, source: PiClient, event: SessionEvent, replayFrom?: Transcript) {
   if (s.disposed || source !== s.client) return;
   if (event.type === "models_changed") {
     const mine = s.gen;
@@ -389,7 +389,7 @@ function handleEvent(s: SplitChatInternal, source: PiClient, event: SessionEvent
     return;
   }
 
-  s.transcript.apply(event);
+  s.transcript.apply(event, replayFrom);
 
   if (event.type === "queue_update") {
     s.queue.set({ steering: event.steering ?? [], followUp: event.followUp ?? [] });
@@ -526,10 +526,11 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
     return undefined;
   };
   const personaPane = () => target.personaId !== undefined || daemonSessionOfId(daemonIdSignal())?.persona === true;
+  const newTranscript = () => new Transcript(() => activeLanguage(), { persona: personaPane });
 
   const s: SplitChatInternal = {
     key: target.file || target.ref,
-    transcript: new Transcript(() => activeLanguage(), { persona: personaPane }),
+    transcript: newTranscript(),
     rows: signal<Row[]>([]),
     loading: signal(Boolean(target.file || target.daemonId)),
     running: signal(false),
@@ -622,24 +623,18 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
         return undefined;
       }
       let started: PiClient | undefined;
-      let historyBuffering = loadHistory;
-      let historyResponseSeen = false;
-      let historyRequestId: string | undefined;
-      const preHistoryEvents: SessionEvent[] = [];
-      const postHistoryEvents: SessionEvent[] = [];
+      let replay = loadHistory ? new AttachReplay(attached.liveReplayOverflowed) : undefined;
       const routeEvent = (event: SessionEvent) => {
         if (!started) return;
-        if (historyBuffering) {
-          (historyResponseSeen ? postHistoryEvents : preHistoryEvents).push(event);
+        if (replay) {
+          replay.push(event);
           return;
         }
         handleEvent(s, started, event);
       };
       started = new PiClient(attached.transport, {
         onEvent: routeEvent,
-        onResponse: (record) => {
-          if (record.id === historyRequestId) historyResponseSeen = true;
-        },
+        onResponse: (record) => replay?.response(record),
         onUiRequest: (ui) => {
           if (s.disposed || started !== s.client) return;
           if (ui.method === "confirm" || ui.method === "select" || ui.method === "input" || ui.method === "form") {
@@ -685,58 +680,22 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
       const mainModel = personaChoice?.model ?? (sameAsMain ? (untracked(draftModel) ?? untracked(sessionState)?.model) : undefined);
       const mainThinking = personaChoice?.thinkingLevel ?? (sameAsMain ? (untracked(draftThinkingLevel) ?? untracked(sessionState)?.thinkingLevel) : undefined);
 
-      const replayHistoryEvents = (messages?: AgentMessage[]) => {
-        if (!historyBuffering) return;
-        historyBuffering = false;
-        if (s.disposed || s.gen !== mine || started !== s.client) return;
-        const pre = preHistoryEvents.splice(0);
-        const post = postHistoryEvents.splice(0);
-        const replay = (events: SessionEvent[]) => {
-          // One publication for the whole catch-up burst, not one signal flush per event.
-          batch(() => {
-            for (const event of events) handleEvent(s, started!, event);
-          });
-        };
-        if (!messages || messages.length === 0) {
-          replay([...pre, ...post]);
-          return;
-        }
-        if (messages.some((message) => message.role === "assistant" && message.stopReason === "pending")) {
-          // A pending snapshot already contains every content event the bridge
-          // emitted before answering `get_messages`; only lifecycle state is
-          // safe to replay from before the response. Everything after the
-          // response is genuinely new, even if it arrived in the same chunk.
-          const lifecycle = new Set(["agent_start", "turn_start", "queue_update", "session_info_changed", "thinking_level_changed", "auto_retry_start", "auto_retry_end"]);
-          replay(pre.filter((event) => lifecycle.has(event.type)));
-          replay(post);
-          return;
-        }
-        // Without a pending snapshot, settled messages are complete only through
-        // the last `message_end` emitted before the response. Everything after
-        // that point — plus every post-response record — is still live catch-up,
-        // including a whole assistant message that may have finished after the
-        // snapshot but arrived before this promise continuation.
-        let afterLastPreEnd = 0;
-        for (let i = 0; i < pre.length; i++) if (pre[i].type === "message_end") afterLastPreEnd = i + 1;
-        replay([...pre.slice(afterLastPreEnd), ...post]);
-      };
-
       let historyPromise: Promise<void> = Promise.resolve();
-      if (loadHistory) {
-        historyRequestId = started.peekId();
-        historyPromise = started
-          // No "load earlier" UI bounds this pane: a tail cap would silently
-          // hide every message beyond it.
-          .request("get_messages")
-          .then((res) => {
+      if (replay) {
+        // No "load earlier" UI bounds this pane: a tail cap would hide earlier messages.
+        historyPromise = readDisplayHistory(started, attached.agentId, replay)
+          .then(({ messages }) => {
             if (s.disposed || s.gen !== mine || started !== s.client) return;
-            const messages = (res as { messages?: AgentMessage[] } | undefined)?.messages ?? [];
-            if (messages.length > 0) {
+            batch(() => {
               const working =
                 attached.session.status === "working" ||
                 attached.session.status === "blocked" ||
                 messages.some((message) => message.role === "assistant" && message.stopReason === "pending");
-              s.transcript.load(messages, working);
+              const next = newTranscript();
+              next.load(messages, working);
+              const before = s.transcript;
+              before.carryStagedTo(next);
+              s.transcript = next;
               if (working) {
                 s.running.set(true);
                 if (!untracked(s.runStartedAt)) s.runStartedAt.set(Date.now());
@@ -747,10 +706,14 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
               markVeilsSeeded(ids);
               markPacersSeeded(ids);
               flushNow(s);
-            }
-            replayHistoryEvents(messages);
+              replay!.replay(messages, (event, preCut) => handleEvent(s, started!, event, preCut ? before : undefined));
+              replay = undefined;
+            });
           })
-          .catch(() => replayHistoryEvents(undefined));
+          .catch((error) => {
+            if (s.client === started) detachClient(s);
+            throw error;
+          });
       }
 
       await Promise.all([

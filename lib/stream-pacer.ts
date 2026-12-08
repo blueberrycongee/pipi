@@ -73,12 +73,17 @@ const PACER_TAIL_CHARS = 12;
  * cut between two of their glyphs is not a cut inside a word to the reader. */
 const UNSPACED = /[\u2E80-\u9FFF\u3000-\u303F\uF900-\uFAFF\uAC00-\uD7AF\uFF00-\uFFEF]/;
 
+const WS_RE = /\s/;
+const WORD_RE = /[\p{L}\p{N}]/u;
+
 /** Whether a break may fall between `a` and `b`: on a space or punctuation, or
  * anywhere in a script without word gaps — never between two letters of a word. */
 function breakableHere(a: string, b: string): boolean {
-  if (/\s/.test(a) || /\s/.test(b)) return true;
+  const ac = a.charCodeAt(0);
+  const bc = b.charCodeAt(0);
+  if (ac <= 0x20 || bc <= 0x20 || a === " " || b === " " || a === "\t" || b === "\t" || a === "\n" || b === "\n") return true;
   if (UNSPACED.test(a) || UNSPACED.test(b)) return true;
-  return !(/[\p{L}\p{N}]/u.test(a) && /[\p{L}\p{N}]/u.test(b));
+  return !(WORD_RE.test(a) && WORD_RE.test(b));
 }
 
 const isHighSurrogate = (code: number) => code >= 0xd800 && code <= 0xdbff;

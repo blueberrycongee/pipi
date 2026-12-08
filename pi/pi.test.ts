@@ -858,6 +858,35 @@ test("unanswered turnStart continuation slices coalesce into one summarized turn
   expect(describeToolsSummary(turns[1].summaryTools!, "zh")).toBe("已更新 a.ts，已运行 git");
 });
 
+test("deferred continuation fragments that end on prose still coalesce into the turn they continue", () => {
+  const deferred = (id: string, text: string, at: number) =>
+    ({
+      role: "assistant",
+      turnStart: true,
+      content: [
+        { type: "text", text },
+        { type: "toolCall", id, name: "read", arguments: {} },
+      ],
+      stopReason: "deferred",
+      timestamp: at,
+    }) as never;
+  const t = new Transcript();
+  t.load([
+    asked("measure end to end", 1000),
+    deferred("w1", "Exploring the dev environment.", 3000),
+    called("w1", 4000),
+    deferred("w2", "Data collected; writing the report.", 5000),
+    called("w2", 6000),
+    { role: "assistant", turnStart: true, content: [{ type: "text", text: "Done." }], stopReason: "stop", timestamp: 8000 } as never,
+  ]);
+
+  const prose = t.rows().filter((row) => row.kind === "text");
+  expect(prose.map((row) => row.final)).toEqual([false, false, true]);
+  const turns = turnsOf(buildDisplayRows(t.rows(), false));
+  expect(turns).toHaveLength(1);
+  expect(turns[0].durationMs).toBe(2000);
+});
+
 test("a conversation loaded again keeps its rows' ids, so what is kept by row finds them", () => {
   // As it streamed: the rows the reader folded and unfolded.
   const live = new Transcript();
@@ -2179,6 +2208,7 @@ test("a mid-turn assistant message_start between send and echo commits the bubbl
   t.apply({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "wake" } } as never);
   t.apply({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "wake" }], stopReason: "stop", timestamp: 10 } as never });
   expect(t.hasStagedUser()).toBe(false);
+  expect(t.hasUnconfirmedUser()).toBe(true);
   expect(t.rows().map((r) => ({ kind: r.kind, id: r.id }))).toEqual([
     { kind: "user", id: stagedId },
     { kind: "text", id: t.rows()[1].id },
@@ -2187,6 +2217,7 @@ test("a mid-turn assistant message_start between send and echo commits the bubbl
   // The echo confirms the already-placed row: same object, same id, no twin —
   // a second row would mount a second bubble and replay the send's entrance.
   t.apply({ type: "message_start", message: { role: "user", content: "say hi", timestamp: 20 } as never });
+  expect(t.hasUnconfirmedUser()).toBe(false);
   const userRows = t.rows().filter((r) => r.kind === "user");
   expect(userRows).toHaveLength(1);
   expect(userRows[0]).toBe(stagedRow);
@@ -2216,10 +2247,65 @@ test("a promoted bubble the replacement already echoes is not carried twice", ()
   t.stageUser("say hi", 0);
   t.apply({ type: "message_start", message: { role: "assistant", content: [] } as never });
 
+  const echoAt = Date.now() + 1;
   const next = new Transcript();
-  next.load([{ role: "user", content: "say hi", timestamp: 20 } as never]);
-  t.carryStagedTo(next);
+  next.load([{ role: "user", content: "say hi", timestamp: echoAt } as never]);
+  t.carryStagedTo(next, echoAt);
   expect(next.rows().filter((r) => r.kind === "user")).toHaveLength(1);
+});
+
+test("unanchored history outside a local send's open time window cannot acknowledge it", () => {
+  const t = new Transcript(undefined, { persona: () => true });
+  const waiting = t.stageUser("继续");
+  const sentAt = (t.rows()[0] as Extract<Row, { kind: "user" }>).at!;
+  t.load([sentAt - 60_000, sentAt, sentAt + 60_000].map((timestamp) => ({ role: "user", content: "继续", timestamp })));
+  expect(t.rows()).toHaveLength(4);
+  expect(t.rows().at(-1)).toMatchObject({ id: waiting, deliveryState: "failed" });
+});
+
+for (const operation of ["load", "carry"] as const) {
+  test(`${operation} only confirms as many identical sends as the persisted tail actually added`, () => {
+    const t = new Transcript(undefined, { persona: () => true });
+    const now = Date.now();
+    const send = (timestamp: number) => ({ role: "user" as const, content: "继续", timestamp });
+    const earlier = send(now - 60_000);
+    const original = send(now - 10_000);
+    t.load([original]);
+    const originalId = t.rows()[0].id;
+    const first = t.stageUser("继续");
+    t.commitStagedUsers();
+    const waiting = t.stageUser("继续")!;
+    t.setDeliveryPayload(waiting, { text: "继续", wire: "继续", images: [], mode: "steer", ids: [waiting] });
+
+    const next = operation === "load" ? t : new Transcript();
+    next.load([earlier, original, send(now - 1_000)]);
+    if (operation === "carry") t.carryStagedTo(next);
+    const users = next.rows().filter((row) => row.kind === "user");
+    expect(users).toHaveLength(4);
+    expect(new Set(users.map((row) => row.id)).size).toBe(4);
+    expect(users[0].at).toBe(earlier.timestamp);
+    expect(users[1].at).toBe(original.timestamp);
+    expect(users.at(-1)).toMatchObject({ id: waiting, text: "继续", deliveryPayload: { ids: [waiting] } });
+    if (operation === "load") expect(users.at(-1)?.deliveryState).toBe("failed");
+    else {
+      expect(users.slice(1).map((row) => row.id)).toEqual([originalId, first, waiting]);
+      expect(next.hasStagedId(waiting)).toBe(true);
+    }
+  });
+}
+
+test("a same-millisecond snapshot counts each identical wire occurrence once", () => {
+  const t = new Transcript();
+  const msg = { role: "user" as const, content: "继续", timestamp: Date.now() };
+  t.load([msg]);
+  t.stageUser("继续");
+  const waiting = t.stageUser("继续")!;
+  const next = new Transcript();
+  next.load([msg, msg]);
+  t.carryStagedTo(next);
+  expect(next.rows()).toHaveLength(3);
+  expect(new Set(next.rows().map((row) => row.id)).size).toBe(3);
+  expect(next.rows().at(-1)?.id).toBe(waiting);
 });
 
 test("a reloaded trailing user message absorbs its exact replay echo but never a same-text resend", () => {
@@ -2341,6 +2427,28 @@ test("two identical queued messages: dequeuing the first must not doom the still
   expect(t.dropDeadline()).toBeGreaterThan(Date.now());
   t.apply({ type: "message_start", message: { role: "user", content: "继续", timestamp: 11 } } as never);
   expect(t.rows().filter((r) => r.kind === "user" && (r as { text?: string }).text === "继续").length).toBe(2);
+});
+
+test("a pending native tool snapshot resumes partial argument JSON beside a completed result", () => {
+  const t = new Transcript();
+  const done = { type: "toolCall" as const, id: "first", name: "read", arguments: { path: "a" } };
+  const pending = { type: "toolCall" as const, id: "second", name: "read", arguments: {}, partialJson: '{"path":"src/' };
+  t.load([
+    { role: "assistant", stopReason: "pending", content: [done, pending] } as never,
+    { role: "toolResult", toolCallId: done.id, toolName: done.name, content: [{ type: "text", text: "ok" }], isError: false, timestamp: Date.now() },
+  ]);
+  expect(t.rows()).toMatchObject([
+    { id: "first", status: "done", output: "ok" },
+    { id: "second", status: "call", args: { path: "src/" }, incompleteArg: "path" },
+  ]);
+  t.apply({ type: "message_update", assistantMessageEvent: { type: "toolcall_delta", contentIndex: 1, delta: 'main.ts"}' } } as never);
+  expect(t.rows()[1]).toMatchObject({ id: "second", status: "call", args: { path: "src/main.ts" } });
+  expect("incompleteArg" in t.rows()[1]).toBe(false);
+  t.apply({ type: "message_end", message: { role: "assistant", stopReason: "toolUse", content: [done, { ...pending, arguments: { path: "src/main.ts" } }] } } as never);
+  expect(t.rows()).toMatchObject([
+    { id: "first", status: "done", output: "ok" },
+    { id: "second", status: "queued", args: { path: "src/main.ts" } },
+  ]);
 });
 
 test("a pending assistant message in get_messages rebuilds the live stream so deltas keep their rows", () => {
@@ -2963,6 +3071,24 @@ test("a persona quote reply keeps its metadata but never shows its wire prefix, 
   expect(reloaded.rows()).toHaveLength(1);
   expect(reloaded.rows()[0]).toMatchObject({ kind: "user", text: "visible reply words", images: 0, reply });
   expect(reloaded.rows().map((row) => ("text" in row ? row.text : "")).join("")).not.toContain("pipi-reply");
+});
+
+test("Pip only auto-surfaces tool images, video and audio, but keeps explicitly delivered documents", () => {
+  const done = { kind: "tool", status: "done", args: {}, output: "", images: 0 } as const;
+  const rows: Row[] = [
+    { kind: "user", id: "u", text: "Show the result", images: 0 },
+    { ...done, id: "cmd", name: "bash", resources: ["output.txt", "shot.png", "clip.mp4", "voice.mp3", "raw.zip", "other.bin"].map(
+      (name) => ({ type: "resource", uri: `file:///repo/${name}` }),
+    ) },
+    { ...done, id: "present", name: "present_files", args: { files: ["report.txt"] } },
+    { kind: "media", id: "direct", items: [{ kind: "document", id: "d", title: "Notes", path: "/repo/notes.txt" }] },
+  ];
+  const visible = buildDisplayRows(rows, false, {}, undefined, { persona: true, cwd: "/repo" });
+  expect(visible.filter((row) => row.kind === "media").map((row) => row.items.map((item) => [item.kind, item.path]))).toEqual([
+    [["image", "/repo/shot.png"], ["video", "/repo/clip.mp4"], ["audio", "/repo/voice.mp3"]],
+    [["document", "/repo/report.txt"]],
+    [["document", "/repo/notes.txt"]],
+  ]);
 });
 
 test("Antigravity ACP Run mcp_pipi_present_files and renamed pipiMedia results surface outside folded turns", () => {

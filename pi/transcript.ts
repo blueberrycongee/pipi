@@ -20,6 +20,7 @@ import type {
   ToolResult,
   ToolResultBlock,
   ToolResultMessage,
+  UserMessage,
 } from "./protocol";
 
 /**
@@ -396,7 +397,7 @@ const isProcessBlock = (block: AssistantMessage["content"][number]): boolean =>
  * a turn held in one message, as the bridge plays ACP harnesses — ended on
  * prose/media after its steps. One still calling tools or that failed answers nothing. */
 const answeredTurn = (message: AssistantMessage): boolean => {
-  if (message.stopReason === "error") return false;
+  if (message.stopReason === "error" || message.stopReason === "deferred") return false;
   if (!message.content.some((block) => block.type === "toolCall")) return true;
   const last = message.content.at(-1);
   return message.stopReason !== "toolUse" && Boolean(last && !isProcessBlock(last));
@@ -936,6 +937,45 @@ interface CommittedEcho {
   t0: number;
 }
 
+class UserEchoHistory {
+  #counts = new Map<string, number>();
+  #entries: { key: string; occurrence: number; at: number; text: string; images: number }[] = [];
+
+  has(key: string) { return this.#counts.has(key); }
+
+  add(key: string, at: number, text: string, images: number) {
+    const occurrence = (this.#counts.get(key) ?? 0) + 1;
+    this.#counts.set(key, occurrence);
+    this.#entries.push({ key, occurrence, at, text, images });
+  }
+
+  unconfirmed(before: UserEchoHistory, pending: StagedUserEntry[], bursts: readonly BurstGroup[], now: number, echoTimes?: Map<string, number>) {
+    if (!pending.length) return pending;
+    let start = this.#entries.length;
+    while (start > 0) {
+      const { key, occurrence } = this.#entries[start - 1];
+      if (occurrence <= (before.#counts.get(key) ?? 0)) break;
+      start--;
+    }
+    for (let i = start; i < this.#entries.length && pending.length; i++) {
+      const echo = this.#entries[i];
+      const eligible = (item: StagedUserEntry) => start > 0 || (item.t0 < echo.at && echo.at <= now);
+      const burst = bursts.find((group) => group.dispatched && group.text === echo.text && group.images === echo.images && pending.some((item) => item.row.id === group.ids.at(-1) && eligible(item)));
+      if (burst) {
+        for (const id of burst.ids) echoTimes?.set(id, echo.at);
+        pending = pending.filter((item) => !burst.ids.includes(item.row.id));
+      } else {
+        const at = pending.findIndex((item) => eligible(item) && item.row.text === echo.text && item.row.images === echo.images);
+        if (at >= 0) {
+          echoTimes?.set(pending[at].row.id, echo.at);
+          pending.splice(at, 1);
+        }
+      }
+    }
+    return pending;
+  }
+}
+
 /**
  * Strips the context pipi prepends to a prompt — the personal agent's persona,
  * a Portable Context Handoff — so the user bubble shows only what the person wrote.
@@ -968,10 +1008,7 @@ function validMessageTimestamp(message: unknown): number | undefined {
  * the same way the bubble is, while the timestamp keeps two genuine same-text
  * sends apart — replaying one wire message must never mint a second row.
  */
-function userEchoFingerprint(message: AgentMessage): string | undefined {
-  if (message.role !== "user") return undefined;
-  const at = typeof message.timestamp === "number" && Number.isFinite(message.timestamp) ? message.timestamp : undefined;
-  if (at === undefined) return undefined;
+function userEchoFingerprint(message: UserMessage, at: number): string {
   const text = splitUserWire(withoutImageNotes(textOf(message.content))).said;
   const images = imageBlocksOf(message.content).map((block) => [
     block.mimeType,
@@ -1138,7 +1175,7 @@ export class Transcript {
   /** Coalesced user batches by their burst key, waiting for their one echoed wire message. */
   #bursts = new Map<string, BurstGroup>();
   /** User wire messages already represented here; a repeated echo of one is a duplicate, never another bubble. */
-  #userEchoes = new Set<string>();
+  #userEchoes = new UserEchoHistory();
   /** The assistant message being streamed: its key, and what its tool calls have of their arguments. */
   #live: { key: string; rowIds: Map<number, string>; toolIds: Map<number, string>; toolJson: Map<number, string>; thinkingSince: Map<number, number>; argsAt: Map<number, number> } | undefined;
   /** Start timestamps for running tool executions so external engines without `durationMs` still measure elapsed time. */
@@ -1263,6 +1300,9 @@ export class Transcript {
    * again) — nothing in it has stopped, and its last turn is not over.
    */
   load(messages: AgentMessage[], working = false) {
+    const pending = this.#personaScoped() ? this.#optimisticUsers() : [];
+    const before = this.#userEchoes;
+    const bursts = [...this.#bursts.values()];
     this.#editing = false;
     this.#editText.clear();
     this.#silentText.clear();
@@ -1271,11 +1311,6 @@ export class Transcript {
     this.#silentOrchestration = false;
     this.#silentProtocolEnding = false;
     this.#personaEvidence = false;
-    // A persona reload must never make an unechoed outgoing bubble evaporate:
-    // remember what was still only optimistic before the authoritative history
-    // replaces the rows, then re-seat below what the history did not confirm.
-    const orphanedStaged = this.#personaScoped() ? this.#staged.map((item) => ({ ...item, row: { ...item.row } })) : [];
-    const orphanedEchoes = this.#personaScoped() ? this.#committedEchoes.map((item) => ({ ...item, row: { ...item.row } })) : [];
     this.#rows = [];
     this.#dirtyIndex = 0;
     this.#publishedRows = undefined;
@@ -1285,7 +1320,7 @@ export class Transcript {
     this.#staged = [];
     this.#committedEchoes = [];
     this.#bursts.clear();
-    this.#userEchoes.clear();
+    this.#userEchoes = new UserEchoHistory();
     this.#index.clear();
     this.#live = undefined;
     this.#toolSince.clear();
@@ -1329,22 +1364,8 @@ export class Transcript {
       this.#settle(false);
       this.#turnStart = undefined;
     }
-    for (const orphan of [...orphanedStaged, ...orphanedEchoes]) {
-      const echoed = this.#rows.some((row) => row.kind === "user" && row.text === orphan.row.text && (row.images ?? 0) === orphan.row.images);
-      if (echoed) continue;
-      const { queued: _queued, ...base } = orphan.row;
-      this.#seatFailedEntry({
-        ...orphan,
-        queued: false,
-        queueAcked: false,
-        dropAt: undefined,
-        row: {
-          ...base,
-          deliveryState: "failed",
-          deliveryError: this.#tr("Process restarted before delivery.", "进程重启，消息未送达。"),
-          failCount: (base.failCount ?? 0) + 1,
-        },
-      });
+    for (const orphan of this.#userEchoes.unconfirmed(before, pending, bursts, Date.now())) {
+      this.#failOrphan(orphan, this.#tr("Process restarted before delivery.", "进程重启，消息未送达。"));
     }
     this.#clock = undefined;
     this.version++;
@@ -1450,7 +1471,7 @@ export class Transcript {
    * @param options.full · matches the whole array even where both loads share a
    * prefix; the reference `adopt` the shortcut must agree with (tests, benchmarks).
    */
-  adopt(before: readonly Row[], options?: { full?: boolean }) {
+  adopt(before: readonly Row[], options?: { full?: boolean; userEchoTimes?: ReadonlyMap<string, number> }) {
     if (!before.length || !this.#rows.length) return;
     this.#expandBurstRows(before);
 
@@ -1460,7 +1481,7 @@ export class Transcript {
     // conversation still needs, while downstream object-identity caches survive.
     // Live internals keep their freshly minted ids, so this fast path only
     // applies once nothing in the load is still open.
-    if (before.length === this.#rows.length) {
+    if (!options?.userEchoTimes && before.length === this.#rows.length) {
       let exact = true;
       // Active conversations change at the tail; scanning backwards falls off
       // this path in O(1) there instead of taxing the general matcher below.
@@ -1513,14 +1534,17 @@ export class Transcript {
     // alone (but not in the whole array), so only pairs the whole-array matcher
     // would pair the same way take the shortcut.
     let prefix = 0;
-    if (!options?.full) {
+    if (!options?.full && !options?.userEchoTimes) {
       const shared = sharedVisualPrefix(before, this.#rows);
       if (shared > 0 && !prefixSignaturesCross(before, shared, this.#rows, shared)) prefix = shared;
     }
     const beforeSigs = new Array<string>(before.length - prefix);
     const freshSigs = new Array<string>(this.#rows.length - prefix);
-    for (let i = prefix; i < before.length; i++) beforeSigs[i - prefix] = signature(before[i]);
-    for (let i = prefix; i < this.#rows.length; i++) freshSigs[i - prefix] = signature(this.#rows[i]);
+    const pairingKey = (row: Row) => options?.userEchoTimes && row.kind === "user"
+      ? `${signature(row)}\n${options.userEchoTimes.get(row.id) ?? row.at ?? row.id}`
+      : signature(row);
+    for (let i = prefix; i < before.length; i++) beforeSigs[i - prefix] = pairingKey(before[i]);
+    for (let i = prefix; i < this.#rows.length; i++) freshSigs[i - prefix] = pairingKey(this.#rows[i]);
 
     const pairedBefore: (number | undefined)[] = new Array(this.#rows.length);
     for (let j = 0; j < prefix; j++) pairedBefore[j] = j;
@@ -1740,7 +1764,7 @@ export class Transcript {
   }
 
   /** Applies a session event. */
-  apply(event: SessionEvent) {
+  apply(event: SessionEvent, replayFrom?: Transcript) {
     switch (event.type) {
       case "agent_start":
         this.#editing = false;
@@ -1784,11 +1808,12 @@ export class Transcript {
           // prompt the snapshot already contains. Its exact wire identity is
           // confirmed once below; a genuinely repeated same-text send carries a
           // different timestamp and still gets its own row.
-          const echo = userEchoFingerprint(event.message);
-          const replayed = echo !== undefined && this.#userEchoes.has(echo);
-          if (!replayed || this.#waitingForUserEcho(event.message)) {
+          const at = validMessageTimestamp(event.message);
+          const key = at !== undefined ? userEchoFingerprint(event.message, at) : undefined;
+          const knownBefore = key !== undefined && replayFrom !== undefined && replayFrom.#userEchoes.has(key);
+          if (key === undefined || !this.#userEchoes.has(key) || (!knownBefore && this.#waitingForUserEcho(event.message))) {
             this.#closeTurn();
-            this.#append(event.message);
+            this.#append(event.message, !knownBefore);
           }
         }
         break;
@@ -2029,6 +2054,11 @@ export class Transcript {
     if (!this.#get(entry.row.id)) this.#push(entry.row);
     this.#committedEchoes.push({ row: entry.row, t0: entry.t0 });
     this.#turnStart = entry.t0;
+  }
+
+  #failOrphan(entry: StagedUserEntry, reason: string) {
+    const { queued: _queued, ...row } = entry.row;
+    this.#seatFailedEntry({ t0: entry.t0, row: { ...row, deliveryState: "failed", deliveryError: reason, failCount: (row.failCount ?? 0) + 1 } });
   }
 
   #rewriteUserRow(id: string | undefined, change: (row: Extract<Row, { kind: "user" }>) => Extract<Row, { kind: "user" }>): boolean {
@@ -2304,6 +2334,10 @@ export class Transcript {
     return this.#staged.length > 0;
   }
 
+  hasUnconfirmedUser(): boolean {
+    return this.hasStagedUser() || this.#committedEchoes.length > 0;
+  }
+
   /** Whether a staged bubble with this row id still waits here — one staged before a switch may have ridden across a landing (`carryStagedTo`) or been withdrawn meanwhile. */
   hasStagedId(id: string | undefined): boolean {
     return id !== undefined && this.#staged.some((item) => item.row.id === id);
@@ -2377,6 +2411,10 @@ export class Transcript {
     this.version++;
   }
 
+  #optimisticUsers(): StagedUserEntry[] {
+    return [...this.#committedEchoes.map(({ row, t0 }) => ({ row, t0, burst: row.burst })), ...this.#staged];
+  }
+
   /**
    * Gives a transcript that replaces this one the staged bubbles its rows do not
    * already show — this transcript belongs to the same conversation (a landing
@@ -2386,35 +2424,14 @@ export class Transcript {
    * send vanishing between frames or committing phantom later.
    */
   carryStagedTo(next: Transcript, now = Date.now(), options?: { failureReason?: string }) {
-    const failed = (row: Extract<Row, { kind: "user" }>): Extract<Row, { kind: "user" }> => {
-      const { queued: _queued, ...base } = row;
-      return {
-        ...base,
-        deliveryState: "failed" as const,
-        deliveryError: options?.failureReason ?? this.#tr("Process restarted before delivery.", "进程重启，消息未送达。"),
-        failCount: (row.failCount ?? 0) + 1,
-      };
-    };
-    const undelivered = options?.failureReason !== undefined;
-    for (const item of this.#staged) {
-      const echoed = next.rows().some((row) => row.kind === "user" && row.text === item.row.text && (row.images ?? 0) === item.row.images);
-      if (!echoed) {
-        if (undelivered) {
-          next.#seatFailedEntry({ ...item, queued: false, queueAcked: false, dropAt: undefined, row: failed(item.row) });
-        } else next.#staged.push({ ...item, dropAt: item.dropAt ?? now + QUEUE_ECHO_GRACE_MS });
-      }
-    }
-    // A promoted row the file has not echoed re-waits staged; one it has was
-    // confirmed by the load itself, and its echo can never arrive twice.
-    for (const item of this.#committedEchoes) {
-      const echoed = next.rows().some((row) => row.id === item.row.id || (row.kind === "user" && row.text === item.row.text && (row.images ?? 0) === item.row.images));
-      if (!echoed) {
-        if (undelivered) {
-          next.#seatFailedEntry({ row: failed(item.row), t0: item.t0, queued: false, queueAcked: false, dropAt: undefined, ...(item.row.burst ? { burst: item.row.burst } : {}) });
-        } else {
-          next.#staged.push({ row: item.row, t0: item.t0, dropAt: now + QUEUE_ECHO_GRACE_MS, ...(item.row.burst ? { burst: item.row.burst } : {}) });
-        }
-      }
+    const optimistic = this.#optimisticUsers();
+    const userEchoTimes = optimistic.length ? new Map<string, number>() : undefined;
+    const pending = next.#userEchoes.unconfirmed(this.#userEchoes, optimistic, [...this.#bursts.values()], now, userEchoTimes);
+    const waiting = new Set(pending.map((item) => item.row.id));
+    next.adopt(waiting.size ? this.rows().filter((row) => !waiting.has(row.id)) : this.rows(), { userEchoTimes });
+    for (const item of pending) {
+      if (options?.failureReason !== undefined) next.#failOrphan(item, options.failureReason);
+      else next.#staged.push({ ...item, dropAt: item.dropAt ?? now + QUEUE_ECHO_GRACE_MS });
     }
     // The one wire echo of a coalesced batch may still be in flight across the
     // swap. Carry the batch's matching rule with every member that made the trip;
@@ -3035,7 +3052,8 @@ export class Transcript {
     // becomes the answer only if the failure stands (`#reportFailure`).
     const hasTools = message.content.some((block) => block.type === "toolCall");
     const lastStep = message.content.reduce((at, block, index) => (isProcessBlock(block) ? index : at), -1);
-    const final = (index: number) => !failed && (hasTools ? message.stopReason !== "toolUse" && index > lastStep : true);
+    const answered = message.stopReason !== "toolUse" && message.stopReason !== "deferred";
+    const final = (index: number) => !failed && answered && (hasTools ? index > lastStep : true);
     const versions = visibleEditVersions(message.versions);
     const msgAt = validMessageTimestamp(message);
     message.content.forEach((block, index) => {
@@ -3224,7 +3242,16 @@ export class Transcript {
         const rowId = this.#mintToolId(block.id);
         live.toolIds.set(index, rowId);
         live.rowIds.set(index, rowId);
-        this.#set({ kind: "tool", id: rowId, callId: block.id, name: block.name, args: capToolArgs(block.arguments ?? {}), status: block.background ? "running" : "queued", output: "", images: 0 });
+        let partial: ReturnType<typeof partialArgs> | undefined;
+        if (block.partialJson !== undefined) {
+          live.toolJson.set(index, block.partialJson);
+          partial = partialArgs(block.partialJson);
+        }
+        this.#set({
+          kind: "tool", id: rowId, callId: block.id, name: block.name, args: capToolArgs(partial?.args ?? block.arguments ?? {}),
+          ...(partial?.incompleteKey ? { incompleteArg: partial.incompleteKey } : {}),
+          status: block.background ? "running" : partial ? "call" : "queued", output: "", images: 0,
+        });
         if (block.background) this.#toolSince.set(rowId, Date.now());
         // A result read ahead of the call lands on the row now that the call is known.
         const pendings = this.#pendingResults.get(block.id);
@@ -3275,7 +3302,7 @@ export class Transcript {
   }
 
   /** A whole message: from history, or one that arrives complete (a user's, a tool's result). */
-  #append(message: AgentMessage) {
+  #append(message: AgentMessage, confirmUser = this.#clock === undefined) {
     // The conversation moves on from a failure nothing took the place of: it is said before what follows.
     if (message.role !== "assistant") {
       this.#reportFailure();
@@ -3310,7 +3337,7 @@ export class Transcript {
         } else if (text || images) {
           this.#backgroundWake = false;
           this.#eventWake = false;
-          const burst = this.#clock === undefined ? this.#takeBurst(text, images) : undefined;
+          const burst = confirmUser ? this.#takeBurst(text, images) : undefined;
           if (burst) {
             for (const item of burst) {
               const confirmed = this.#confirmedUserRow(item.row);
@@ -3322,8 +3349,8 @@ export class Transcript {
             }
             this.#turnStart = burst[0]?.t0 ?? msgAt;
           }
-          const staged = !burst && this.#clock === undefined ? this.#takeStaged(text, images) : undefined;
-          const committed = !burst && !staged && this.#clock === undefined ? this.#takeCommitted(text, images) : undefined;
+          const staged = !burst && confirmUser ? this.#takeStaged(text, images) : undefined;
+          const committed = !burst && !staged && confirmUser ? this.#takeCommitted(text, images) : undefined;
           if (committed) {
             // Its row already sits in `#rows` — the echo only confirms it, in
             // place. Appending here would show the same bubble twice.
@@ -3338,7 +3365,7 @@ export class Transcript {
             const keptImages = imageBlocks.length ? imageBlocks : staged?.row.imageBlocks;
             const sameStagedImages = (staged?.row.imageBlocks?.length ?? 0) === (keptImages?.length ?? 0);
             const keepsStaged = staged && staged.row.text === text && staged.row.images === images && sameStagedImages && !staged.row.queued;
-            const at = (this.#clock === undefined ? validTimestamp(staged?.row.at) : undefined) ?? msgAt;
+            const at = validTimestamp(staged?.row.at) ?? msgAt;
             const stagedRow =
               staged && keepsStaged
                 ? split.reply && !sameJsonValue(staged.row.reply, split.reply)
@@ -3365,10 +3392,7 @@ export class Transcript {
           this.#eventWake = false;
           this.#turnStart = msgAt;
         }
-        {
-          const echo = userEchoFingerprint(message);
-          if (echo) this.#userEchoes.add(echo);
-        }
+        if (msgAt !== undefined) this.#userEchoes.add(userEchoFingerprint(message, msgAt), msgAt, text, images);
         break;
       }
       case "assistant":

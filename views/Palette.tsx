@@ -1,12 +1,16 @@
-import { computed, platform, Text, View } from "nsh";
+import { computed, keymap, platform, signal, Text, View } from "nsh";
 import { Command, type CommandItem } from "nsh/base";
 import { runtimeModeRank } from "../agents/catalog";
 import type { RuntimeMode } from "../agents/types";
+import type { CoatId } from "../mascot/geometry";
+import type { DaemonSession } from "../pi/daemon";
 import { basename, tildePath } from "../lib/format";
 import { DYNAMIC_WALLPAPER_ENABLED, isPausableWallpaper, WALLPAPER_PRESET_META, WALLPAPER_PRESETS } from "../lib/wallpaper";
 import {
   activeAgent,
   activeAgentId,
+  activePersonaId,
+  activePersonaSession,
   activeProjectPath,
   archiveCurrentSession,
   archivedSessionItems,
@@ -24,15 +28,24 @@ import {
   currentView,
   currentRuntimeCeiling,
   daemonSessionOfId,
+  daemonRunningOf,
   daemonSessions,
+  daemonUnreadCountOf,
   daemonSessionTitle,
   duplicateSession,
+  ensurePersonalAgent,
   exportHtml,
+  focusComposer,
   gitWorkspaceInfo,
   isCurrentSessionArchived,
   isPaletteOpen,
   isPersonaSession,
+  openGroupChat,
+  openLocalFile,
   openWorkspace,
+  personalAgentIds,
+  personalAgents,
+  personaCoatOf,
   projectCwdOf,
   randomWallpaper,
   restartPi,
@@ -41,6 +54,7 @@ import {
   sessionDisplayTitle,
   sessionParentOf,
   sessionState,
+  setDraft,
   setCompareOpen,
   setPaletteOpen,
   setWallpaperPreset,
@@ -57,31 +71,168 @@ import {
 } from "../store/app";
 import { backend } from "../store/backend";
 import { openOnboarding } from "../store/onboarding";
-import { docAt, docTabTitle, notes, revealDocsFolder } from "../store/docs";
-import { recentWorkspaces } from "../store/prefs";
-import { personaDrawerOpen } from "../store/triggers";
-import { newDocTab, openDaemonSessionTab, openDocTab, openNewSessionTab, openSessionTab, pickDocTab, saveDocAs } from "../store/tabs";
+import { docAt, docTabTitle, flushDoc, notes, revealDoc, revealDocsFolder } from "../store/docs";
+import { appearance, codeSize, readingSize, recentWorkspaces, resetFontSizes, setAppearance, setFontSize, uiSize } from "../store/prefs";
+import { openAutomationCreate, personaDrawerOpen, setPersonaDrawerOpen } from "../store/triggers";
+import {
+  addDocToTab,
+  attachDocToCurrentComposer,
+  docChatTargets,
+  newDocTab,
+  openDaemonSessionTab,
+  openDocTab,
+  openNewSessionTab,
+  openSessionTab,
+  pickDocTab,
+  saveDocAs,
+} from "../store/tabs";
+import { openSplit, toggleSplitView } from "../store/split";
+import { groups } from "../store/groups";
 import { Icon, type IconName } from "../ui/Icon";
 import { FloatingLayer } from "../ui/motion";
 import { runtimeModeIcon, runtimeModeText, thinkingText, tr, tf } from "../lib/i18n";
 import { GLASS_SURFACE_WASH, PRESS, surfaceForOs } from "../ui/styles";
 import { uiHeight, uiIconSize, uiType } from "../ui/typography";
 import { togglePersonaDrawerHere } from "./PersonaInfoDrawer";
-import { openPersonaImport } from "./PersonaCreateDialog";
+import { openCreate } from "./create-sheet";
+import { openPersonaPanel } from "./PersonaSettingsModal";
+import { PersonaAvatar } from "./PersonaAvatar";
 
 interface Action extends CommandItem {
   icon: IconName;
   run: () => void;
+  /** Opens the surface this item names in the split pane (sessions, documents, Super Agents and groups). */
+  split?: () => void;
+  /** Context-pinned rows keep their explicit order; ordinary rows participate in the light MRU boost. */
+  pinned?: boolean;
+  personaMark?: {
+    avatar?: string;
+    coat: CoatId;
+    working: boolean;
+    unread: boolean;
+  };
+}
+
+const PERMISSION_MODES: readonly RuntimeMode[] = ["approval-required", "auto-accept-edits", "full-access"];
+
+/** In-memory MRU ranks: deterministic monotonically increasing sequence, intentionally not synchronized state. */
+const paletteMru = signal<Record<string, number>>({});
+let paletteMruSeq = 0;
+
+function notePaletteAction(id: string) {
+  paletteMruSeq += 1;
+  paletteMru.update((all) => ({ ...all, [id]: paletteMruSeq }));
+}
+
+/** Stable recency boost inside each contiguous section; pinned context rows never move. */
+function applyPaletteMru(items: readonly Action[]): Action[] {
+  const ranks = paletteMru();
+  const out: Action[] = [];
+  let at = 0;
+  while (at < items.length) {
+    let end = at + 1;
+    while (end < items.length && items[end].group === items[at].group) end++;
+    const slice = items.slice(at, end);
+    if (slice.some((item) => item.pinned)) out.push(...slice);
+    else {
+      out.push(
+        ...slice
+          .map((item, index) => ({ item, index, rank: ranks[item.id] ?? 0 }))
+          .sort((a, b) => b.rank - a.rank || a.index - b.index)
+          .map(({ item }) => item),
+      );
+    }
+    at = end;
+  }
+  return out;
+}
+
+function cyclePermissionMode() {
+  const allowed = PERMISSION_MODES.filter((mode) => runtimeModeRank(mode) <= runtimeModeRank(currentRuntimeCeiling()));
+  if (!allowed.length) return;
+  const at = allowed.indexOf(runtimeMode());
+  void changeRuntimeMode(allowed[(Math.max(0, at) + 1) % allowed.length]);
+}
+
+function adjustFontSizes(delta: number) {
+  setFontSize("ui", uiSize() + delta);
+  setFontSize("reading", readingSize() + delta);
+  setFontSize("code", codeSize() + delta);
+}
+
+function openSuperAgent(personaId: string) {
+  void ensurePersonalAgent(personaId).then((id) => {
+    if (id) openDaemonSessionTab(id);
+  });
+}
+
+function openSuperAgentSplit(personaId: string, persona: DaemonSession | undefined, title: string) {
+  openSplit(
+    {
+      kind: "chat",
+      ref: persona?.file ?? (persona?.id ? `daemon:${persona.id}` : `persona:${personaId}`),
+      ...(persona?.file ? { file: persona.file } : {}),
+      ...(persona?.id ? { daemonId: persona.id } : {}),
+      personaId,
+      ...(persona?.cwd ? { cwd: persona.cwd } : {}),
+      ...(persona?.agentId ? { agentId: persona.agentId } : {}),
+      title,
+    },
+    "right",
+  );
+}
+
+/** Sends the whole document into the live chat underneath it when one exists, otherwise drafts it to Pip. */
+async function sendDocToPipOrCurrentSession(path: string) {
+  const current = docChatTargets().sessions.find((target) => target.current);
+  if (current) {
+    await addDocToTab(path, current.tab, { selection: false });
+    return;
+  }
+  const id = await ensurePersonalAgent("default");
+  if (!id) return;
+  openDaemonSessionTab(id);
+  if (await attachDocToCurrentComposer(path)) focusComposer();
+}
+
+function openActivePersonaFile(file: "PERSONA.md" | "MEMORY.md") {
+  const persona = activePersonaSession();
+  if (!persona?.cwd) return;
+  void openLocalFile(`${persona.cwd.replace(/\/$/, "")}/${file}`);
+}
+
+function openAutomations() {
+  if (isPersonaSession() && currentView().name === "chat") {
+    setPersonaDrawerOpen(true);
+    return;
+  }
+  void ensurePersonalAgent("default").then((id) => {
+    if (!id) return;
+    openDaemonSessionTab(id);
+    setPersonaDrawerOpen(true);
+  });
+}
+
+function askPip(text: string) {
+  void ensurePersonalAgent("default").then((id) => {
+    if (!id) return;
+    openDaemonSessionTab(id);
+    setDraft(text);
+    focusComposer();
+  });
 }
 
 /** The command palette: every action, session, model and thinking level, one search away. */
 export function Palette() {
+  const query = signal("");
+  const highlighted = signal<string | null>(null);
   const actions = computed<Action[]>(() => {
     const model = sessionState()?.model;
     const current = model ? `${model.provider}/${model.id}` : "";
     const sessionGroup = tr("Session", "会话");
     const agentsGroup = tr("Agents & Orchestration", "多智能体与编排");
     const workspaceGroup = tr("Workspace", "工作区");
+    const appearanceGroup = tr("Appearance", "外观");
     const permissionModes: RuntimeMode[] = ["approval-required", "auto-accept-edits", "full-access"];
     const sessionActions: Action[] = [];
     const seenWorkspaces = new Set<string>();
@@ -108,11 +259,174 @@ export function Palette() {
           icon: "message",
           checked: cwd === activeProj && session.path === activeFile,
           run: () => void openSessionTab(session.path, cwd),
+          split: () => openSplit({ kind: "chat", ref: session.path, file: session.path, cwd, agentId: session.agentId, title }, "right"),
         });
         if (sessionActions.length >= 20) break outer;
       }
     }
-    return [
+    const contextGroup = tr("Current context", "当前上下文");
+    const contextActions: Action[] = [];
+    const pin = (action: Action) => {
+      contextActions.push({ ...action, pinned: true });
+    };
+    const view = currentView();
+    if (view.name === "doc") {
+      const path = view.docId;
+      const hasCurrentChat = docChatTargets().sessions.some((target) => target.current);
+      pin({
+        id: "save-doc",
+        label: tr("Save Document", "保存文档"),
+        group: contextGroup,
+        keywords: ["save", "document", "保存", "文档"],
+        icon: "check",
+        run: () => void flushDoc(path),
+      });
+      pin({
+        id: "save-doc-as",
+        label: tr("Save Document As…", "文档另存为…"),
+        group: contextGroup,
+        keywords: ["save as", "export", "markdown", "另存为", "保存文档"],
+        icon: "download",
+        run: () => void saveDocAs(path),
+      });
+      pin({
+        id: "send-doc-current",
+        label: hasCurrentChat ? tr("Send to Current Session", "发送到当前会话") : tr("Send to Pip", "发送给 Pip"),
+        group: contextGroup,
+        keywords: ["send", "document", "pip", "session", "attach", "发送", "文档", "会话"],
+        icon: "enter",
+        run: () => void sendDocToPipOrCurrentSession(path),
+      });
+      pin({
+        id: "reveal-doc",
+        label: platform.os === "macos" ? tr("Reveal in Finder", "在访达中显示") : tr("Reveal in File Manager", "在文件管理器中显示"),
+        group: contextGroup,
+        keywords: ["reveal", "finder", "file", "document", "显示", "访达", "文档"],
+        icon: "folderOpen",
+        run: () => void revealDoc(path),
+      });
+      pin({
+        id: "open-doc-split",
+        label: tr("Open in Split", "在分屏中打开"),
+        group: contextGroup,
+        keywords: ["open", "split", "document", "分屏", "打开"],
+        shortcut: "mod+enter",
+        icon: "splitRight",
+        run: () => openSplit({ kind: "doc", path }, "right"),
+      });
+    } else if (view.name === "chat" && isPersonaSession()) {
+      const personaId = activePersonaId() ?? "default";
+      pin({
+        id: "persona-drawer",
+        label: tr("Info Panel", "信息面板"),
+        group: contextGroup,
+        keywords: ["super agent", "panel", "drawer", "info", "automations", "persona", "面板", "信息", "自动化"],
+        shortcut: "mod+shift+i",
+        icon: "bolt",
+        checked: personaDrawerOpen(),
+        run: togglePersonaDrawerHere,
+      });
+      pin({
+        id: "persona-open-persona-md",
+        label: tr("Open PERSONA.md", "打开 PERSONA.md"),
+        group: contextGroup,
+        keywords: ["persona", "memory", "identity", "super agent", "md", "打开", "记忆"],
+        icon: "file",
+        disabled: !activePersonaSession()?.cwd,
+        run: () => openActivePersonaFile("PERSONA.md"),
+      });
+      pin({
+        id: "persona-open-memory-md",
+        label: tr("Open MEMORY.md", "打开 MEMORY.md"),
+        group: contextGroup,
+        keywords: ["persona", "memory", "super agent", "md", "打开", "记忆"],
+        icon: "fileEdit",
+        disabled: !activePersonaSession()?.cwd,
+        run: () => openActivePersonaFile("MEMORY.md"),
+      });
+      pin({
+        id: "persona-new-automation",
+        label: tr("New Automation", "新建自动化"),
+        group: contextGroup,
+        keywords: ["automation", "trigger", "persona", "new", "自动化", "新建"],
+        icon: "plus",
+        run: () => openAutomationCreate({ personaId }),
+      });
+      pin({
+        id: "persona-switch-agent-model",
+        label: tr("Switch Agent / Model", "切换智能体 / 模型"),
+        group: contextGroup,
+        keywords: ["switch", "agent", "model", "persona", "engine", "切换", "智能体", "模型"],
+        icon: "chip",
+        run: openPersonaPanel,
+      });
+    } else if (view.name === "chat" && !isPersonaSession() && gitWorkspaceInfo().isGitRepo) {
+      pin({
+        id: "worktree-new",
+        label: tr("New Isolated Git Worktree", "新建独立 Git 工作树"),
+        group: contextGroup,
+        keywords: ["worktree", "git", "branch", "isolate", "工作树", "分支"],
+        icon: "fork",
+        run: () => void createAndOpenWorktree("session"),
+      });
+      pin({
+        id: "compact",
+        label: tr("Compact Context", "压缩上下文"),
+        group: contextGroup,
+        keywords: ["compact context", "压缩", "上下文"],
+        icon: "compact",
+        run: () => void compactNow(),
+      });
+      pin({
+        id: "orchestrate",
+        label: tr("Compare Agents", "智能体并行对比"),
+        group: contextGroup,
+        keywords: ["orchestrate", "parallel", "compare", "subagent", "swarm", "编排", "并行", "对比"],
+        shortcut: "mod+shift+o",
+        icon: "fork",
+        run: () => setCompareOpen(true),
+      });
+      pin({
+        id: "permission-cycle",
+        label: tr("Switch Permission Mode", "切换权限模式"),
+        group: contextGroup,
+        keywords: ["permission", "approval", "sandbox", "mode", "switch", "权限", "切换"],
+        icon: runtimeModeIcon(runtimeMode()),
+        run: cyclePermissionMode,
+      });
+    }
+    const contextIds = new Set(contextActions.map((action) => action.id));
+
+    const superAgentActions: Action[] = personalAgentIds().map((personaId): Action => {
+      const persona = personalAgents().find((held) => (held.personaId ?? "default") === personaId);
+      const title = persona ? daemonSessionTitle(persona) : "Pip";
+      const working = daemonRunningOf(persona?.id);
+      const unread = daemonUnreadCountOf(persona?.id) > 0;
+      return {
+        id: `super-agent:${personaId}`,
+        label: title,
+        group: tr("Super Agents", "Super Agents"),
+        keywords: [personaId, title, persona?.description ?? "", "super agent", "persona", "智能体", "屁屁设计师"],
+        icon: "agents",
+        checked: personaId === activePersonaId(),
+        personaMark: { avatar: persona?.avatar, coat: personaCoatOf(persona), working, unread },
+        run: () => openSuperAgent(personaId),
+        split: () => openSuperAgentSplit(personaId, persona, title),
+      };
+    });
+
+    const groupActions: Action[] = groups().slice(0, 20).map((group): Action => ({
+      id: `group:${group.id}`,
+      label: group.name,
+      group: tr("Groups", "群组"),
+      keywords: [group.id, group.name, "group", "群组"],
+      icon: "agents",
+      checked: view.name === "group" && view.groupId === group.id,
+      run: () => openGroupChat(group.id),
+      split: () => openSplit({ kind: "group", groupId: group.id, title: group.name }, "right"),
+    }));
+
+    const lowerActions: Action[] = [
       { id: "new-tab", label: tr("New Tab", "新建标签页"), group: sessionGroup, keywords: ["new tab", "标签页"], shortcut: "mod+t", icon: "plus", run: () => void openNewSessionTab({ newTab: true }) },
       { id: "new", label: tr("New Session", "新建会话"), group: sessionGroup, keywords: ["new session"], shortcut: "mod+n", icon: "pencil", run: () => void openNewSessionTab({ newTab: false }) },
       { id: "new-doc", label: tr("New Document", "新建文档"), group: sessionGroup, keywords: ["new document", "note", "write", "文档", "笔记"], shortcut: "mod+shift+n", icon: "filePlus", run: () => void newDocTab() },
@@ -153,6 +467,36 @@ export function Palette() {
       { id: "compact", label: tr("Compact Context", "压缩上下文"), group: sessionGroup, keywords: ["compact context"], icon: "compact", run: () => void compactNow() },
       { id: "copy", label: tr("Copy Last Reply", "复制最后一条回复"), group: sessionGroup, keywords: ["copy last reply"], icon: "copy", run: () => void copyLastReply() },
       { id: "export", label: tr("Export as HTML", "导出为 HTML"), group: sessionGroup, keywords: ["export html"], icon: "download", run: () => void exportHtml() },
+      {
+        id: "new-super-agent",
+        label: tr("New Super Agent", "新建 Super Agent"),
+        group: agentsGroup,
+        keywords: ["new", "create", "super agent", "persona", "新建", "智能体"],
+        icon: "plus",
+        run: () => {
+          setPaletteOpen(false);
+          openCreate();
+        },
+      },
+      {
+        id: "new-group-chat",
+        label: tr("New Group Chat", "新建群聊"),
+        group: agentsGroup,
+        keywords: ["new", "create", "group", "chat", "群聊", "群组", "新建"],
+        icon: "agents",
+        run: () => {
+          setPaletteOpen(false);
+          openCreate();
+        },
+      },
+      {
+        id: "open-automations",
+        label: tr("Open Automations", "打开自动化"),
+        group: agentsGroup,
+        keywords: ["automation", "automations", "triggers", "自动化"],
+        icon: "bolt",
+        run: openAutomations,
+      },
       { id: "orchestrate", label: tr("Compare Agents…", "智能体并行对比…"), group: agentsGroup, keywords: ["orchestrate", "parallel", "compare", "subagent", "swarm", "编排", "并行", "对比", "子智能体"], shortcut: "mod+shift+o", icon: "fork", run: () => setCompareOpen(true) },
       ...availableAgents()
         .filter((a) => a.available)
@@ -181,6 +525,15 @@ export function Palette() {
           }),
         ),
       { id: "folder", label: tr("Add Project Folder…", "添加项目文件夹…"), group: workspaceGroup, keywords: ["open folder", "add project", "workspace", "项目", "工作区"], shortcut: "mod+o", icon: "folderPlus", run: () => void chooseWorkspace() },
+      {
+        id: "toggle-split",
+        label: tr("Toggle Split View", "切换分屏"),
+        group: workspaceGroup,
+        keywords: ["split", "pane", "toggle", "分屏"],
+        shortcut: "mod+\\",
+        icon: "split",
+        run: () => toggleSplitView("right"),
+      },
       ...(gitWorkspaceInfo().isGitRepo
         ? [
             {
@@ -220,7 +573,7 @@ export function Palette() {
         icon: "sparkle",
         run: () => {
           setPaletteOpen(false);
-          openPersonaImport();
+          openCreate({ view: "import" });
         },
       },
       ...(isPersonaSession() && currentView().name === "chat"
@@ -263,6 +616,12 @@ export function Palette() {
           run: () => void openWorkspace(cwd),
         };
       }),
+      { id: "theme-light", label: tr("Theme: Light", "主题：浅色"), group: appearanceGroup, keywords: ["theme", "light", "appearance", "主题", "浅色"], icon: "image", checked: appearance() === "light", run: () => setAppearance("light") },
+      { id: "theme-dark", label: tr("Theme: Dark", "主题：深色"), group: appearanceGroup, keywords: ["theme", "dark", "appearance", "主题", "深色"], icon: "image", checked: appearance() === "dark", run: () => setAppearance("dark") },
+      { id: "theme-system", label: tr("Theme: System", "主题：跟随系统"), group: appearanceGroup, keywords: ["theme", "system", "appearance", "主题", "系统"], icon: "image", checked: appearance() === "system", run: () => setAppearance("system") },
+      { id: "font-increase", label: tr("Font Size: Increase", "字号：增大"), group: appearanceGroup, keywords: ["font", "size", "increase", "larger", "字号", "增大"], icon: "plus", run: () => adjustFontSizes(1) },
+      { id: "font-decrease", label: tr("Font Size: Decrease", "字号：减小"), group: appearanceGroup, keywords: ["font", "size", "decrease", "smaller", "字号", "减小"], icon: "minus", run: () => adjustFontSizes(-1) },
+      { id: "font-reset", label: tr("Font Size: Reset", "字号：重置"), group: appearanceGroup, keywords: ["font", "size", "reset", "default", "字号", "重置"], icon: "refresh", run: resetFontSizes },
       ...thinkingLevels().map(
         (level): Action => ({
           id: `thinking:${level}`,
@@ -328,6 +687,7 @@ export function Palette() {
           icon: "file",
           checked: currentView().name === "doc" && (currentView() as { docId?: string }).docId === note.path,
           run: () => openDocTab(note.path),
+          split: () => openSplit({ kind: "doc", path: note.path }, "right"),
         };
       }),
       ...daemonSessions()
@@ -348,6 +708,20 @@ export function Palette() {
             icon: "message",
             checked: ds.id === currentDaemonId(),
             run: () => openDaemonSessionTab(ds.id),
+            split: () =>
+              openSplit(
+                {
+                  kind: "chat",
+                  ref: ds.file ?? `daemon:${ds.id}`,
+                  ...(ds.file ? { file: ds.file } : {}),
+                  daemonId: ds.id,
+                  ...(ds.persona ? { personaId: ds.personaId ?? "default" } : {}),
+                  cwd,
+                  agentId: ds.agentId,
+                  title,
+                },
+                "right",
+              ),
           };
         }),
       ...archivedSessionItems()
@@ -364,12 +738,51 @@ export function Palette() {
             icon: "archive",
             checked: cwd === workspacePath() && session.path === sessionState()?.sessionFile,
             run: () => void openSessionTab(session.path, cwd),
+            split: () => openSplit({ kind: "chat", ref: session.path, file: session.path, cwd, agentId: session.agentId, title }, "right"),
           };
         }),
+    ];
+    const lower = lowerActions.filter((action) => !contextIds.has(action.id));
+    const merged = applyPaletteMru([...contextActions, ...superAgentActions, ...groupActions, ...lower]);
+    const text = query().trim();
+    if (!text) return merged;
+    return [
+      ...merged,
+      {
+        id: "intent-ask-pip",
+        label: tf("Ask Pip: \"{query}\"", "问问 Pip：\"{query}\"", { query: text }),
+        group: tr("Intent", "意图"),
+        keywords: [text, "ask", "pip", "intent", "问问"],
+        icon: "message",
+        run: () => askPip(text),
+      },
+      {
+        id: "intent-new-session",
+        label: activeProjectPath()
+          ? tf("New session in current workspace: \"{query}\"", "在当前工作区新建会话：\"{query}\"", { query: text })
+          : tf("New session: \"{query}\"", "新建会话：\"{query}\"", { query: text }),
+        group: tr("Intent", "意图"),
+        keywords: [text, "new", "session", "workspace", "intent", "新建", "会话"],
+        icon: "pencil",
+        run: () => void openNewSessionTab({ newTab: false, draft: text }),
+      },
     ];
   });
   const byId = computed(() => new Map(actions().map((action) => [action.id, action])));
   const close = () => setPaletteOpen(false);
+  const execute = (action: Action | undefined, inSplit = false) => {
+    if (!action || action.disabled) return;
+    close();
+    notePaletteAction(action.id);
+    if (inSplit && action.split) action.split();
+    else action.run();
+  };
+  const openHighlightedInSplit = () => {
+    const id = highlighted() ?? actions().find((action) => !action.disabled)?.id;
+    execute(id ? byId().get(id) : undefined, true);
+  };
+  keymap.bind("mod+enter", openHighlightedInSplit, { when: "always" });
+
   return (
     <FloatingLayer
       open={isPaletteOpen()}
@@ -380,14 +793,14 @@ export function Palette() {
     >
       <Command
         items={actions()}
+        query={query()}
         placeholder={tr("Search actions, sessions, documents and models", "搜索操作、会话、文档和模型")}
         accessibilityLabel={tr("Commands", "命令面板")}
         autoFocus
         onCancel={close}
-        onSelect={({ id }) => {
-          close();
-          byId().get(id)?.run();
-        }}
+        onQueryChange={({ query: next }) => query.set(next)}
+        onHighlightChange={({ highlighted: id }) => highlighted.set(id)}
+        onSelect={({ id }) => execute(byId().get(id))}
         class="overflow-hidden"
         searchBarClass={`${uiHeight(48)} flex-row items-center gap-2.5 border-b-[0.5px] border-hairline px-4`}
         searchPrefix={<Icon name="search" tone="muted-foreground" />}
@@ -397,14 +810,34 @@ export function Palette() {
         separatorClass="mx-1 my-1 h-px bg-hairline"
         itemClass={`group ${uiHeight(36)} flex-row items-center rounded-lg corner-squircle px-2.5 ${PRESS} focus:bg-accent`}
         empty={<Text class={`py-10 text-center ${uiType("sm")} text-muted-foreground`}>{tr("Nothing matches.", "无匹配结果。")}</Text>}
-        renderItem={(entry) => (
-          <View class="flex-1 flex-row items-center gap-2.5">
-            <Icon name={(entry as Partial<Action>).icon ?? byId().get(entry.id)?.icon ?? "dot"} size={uiIconSize(16)} tone="muted-foreground" />
-            <Text class={`flex-1 truncate ${uiType("base")} text-foreground`}>{entry.label}</Text>
-            {entry.checked ? <Icon name="check" size={14} tone="brand-text" /> : null}
-            {entry.shortcutLabel ? <Text class={`${uiType("xs")} text-subtle`}>{entry.shortcutLabel}</Text> : null}
+        footer={
+          <View class="border-t-[0.5px] border-hairline px-4 py-2">
+            <Text class={`${uiType("2xs")} text-subtle`}>{tr("↑↓ Navigate · ↵ Open · ⌘↵ Split · Esc Close", "↑↓ 移动 · ↵ 打开 · ⌘↵ 分屏 · Esc 关闭")}</Text>
           </View>
-        )}
+        }
+        renderItem={(entry) => {
+          const action = byId().get(entry.id);
+          const mark = action?.personaMark;
+          return (
+            <View class="flex-1 flex-row items-center gap-2.5">
+              {mark ? (
+                <View class="relative size-5 shrink-0 items-center justify-center">
+                  <View class="size-5 items-center justify-center overflow-hidden rounded-full">
+                    <PersonaAvatar avatar={mark.avatar} coat={mark.coat} size={18} mood={mark.working ? "work" : "idle"} still />
+                  </View>
+                  {mark.working || mark.unread ? (
+                    <View class={`absolute -bottom-0.5 -right-0.5 size-1.5 rounded-full ${mark.working ? "bg-success" : "bg-brand"}`} />
+                  ) : null}
+                </View>
+              ) : (
+                <Icon name={action?.icon ?? "dot"} size={uiIconSize(16)} tone="muted-foreground" />
+              )}
+              <Text class={`flex-1 truncate ${uiType("base")} text-foreground`}>{entry.label}</Text>
+              {entry.checked ? <Icon name="check" size={14} tone="brand-text" /> : null}
+              {action?.split ? <Text class={`${uiType("xs")} text-subtle`}>⌘↵</Text> : entry.shortcutLabel ? <Text class={`${uiType("xs")} text-subtle`}>{entry.shortcutLabel}</Text> : null}
+            </View>
+          );
+        }}
       />
     </FloatingLayer>
   );

@@ -33,8 +33,7 @@ import { Presence, Reveal, keepLast } from "../ui/Reveal";
 import { PersonaAvatar } from "./PersonaAvatar";
 import { isMobile } from "../lib/layout";
 import { openPersonaNotes } from "../store/persona-notes";
-import { openGroupCreate } from "./GroupCreateDialog";
-import { openPersonaCreate } from "./PersonaCreateDialog";
+import { openCreate } from "./create-sheet";
 import { confirmDeletePersonalAgent } from "./PersonaDelete";
 import {
   BOARD_LAYOUT_SPRING,
@@ -1061,27 +1060,15 @@ export function PipRow() {
     <View testID="sidebar-personas" class="shrink-0 px-2 pb-1" style={{ zIndex: boardPreview() === null ? undefined : 30 }}>
       <View class={`relative ${uiHeight(24)} flex-row items-center pl-2.5 pr-8`}>
         <Text class={`shrink-0 truncate ${uiType("sm")} text-subtle`}>{tr("Super Agents", "Super Agent")}</Text>
-        <View class="absolute right-7 top-1/2 -translate-y-1/2">
-          <IconButton
-            icon="agents"
-            size="sm"
-            label={tr("New Group", "新建群组")}
-            testID="sidebar-group-add"
-            tipPlacement="right"
-            onPress={() => {
-              openGroupCreate();
-            }}
-          />
-        </View>
         <View class="absolute right-1 top-1/2 -translate-y-1/2">
           <IconButton
             icon="plus"
             size="sm"
-            label={tr("New Super Agent", "新建 Super Agent")}
-            testID="sidebar-persona-add"
+            label={tr("New", "新建")}
+            testID="sidebar-create"
             tipPlacement="right"
             onPress={() => {
-              openPersonaCreate();
+              openCreate();
             }}
           />
         </View>

@@ -75,11 +75,12 @@ export interface PersonaFormValue {
  * The Duo-style dual-wing persona form — one compact creation panel that
  * unfolds horizontally into a balanced engine/model inspector.
  *
- * Shared by `PersonaCreateDialog` (floating layer, built-in title +
- * Cancel/Create footer) and `OnboardingPersonaStep` (embedded: `hideTitle` +
- * `hideFooter`, `leftFooterSlot` for its workspace row, `onInputFocusChange`
- * to suppress onboarding's Enter/Space page-advance while a field is focused,
- * and `onChange`/`onSubmit` handing the live `PersonaFormValue` outward).
+ * Shared by the unified create panel's configure view (`embedded`: no title,
+ * no avatar block, no second wing — the panel's own preview shows the look),
+ * `OnboardingPersonaStep` (embedded: `hideTitle` + `hideFooter`,
+ * `leftFooterSlot` for its workspace row, `onInputFocusChange` to suppress
+ * onboarding's Enter/Space page-advance while a field is focused), and any
+ * host reading the live `PersonaFormValue` through `onChange`/`onSubmit`.
  *
  * The unfolded pair is `LEFT_WING_W + RIGHT_WING_W = 720pt` wide — an embedder
  * must not clamp the row to a 640pt column; a `max-w-192`/`max-w-full` outer
@@ -122,6 +123,8 @@ export function PersonaForm(props: {
   submitLabel?: string;
   /** testID prefix — `"persona"` reproduces the creation dialog's historical ids. */
   testIDPrefix?: string;
+  /** A single-column fit for a host pane that shows its own preview: no title, no avatar block, no unfolded wing. */
+  embedded?: boolean;
 }) {
   const name = signal("");
   const description = signal("");
@@ -225,7 +228,8 @@ export function PersonaForm(props: {
 
   // A phone's sheet is the window's width and the form fills it: a desktop layer's margins there would leave it off-centre.
   const leftWidth = () => (platform.desktop ? Math.min(LEFT_WING_W, Math.max(280, windowSize().width - LAYER_MARGIN_X)) : windowSize().width);
-  const canUnfoldSide = () => windowSize().width >= LEFT_WING_W + MIN_RIGHT_WING_W + LAYER_MARGIN_X + 1;
+  const leftPaneWidth = () => (props.embedded ? "100%" : leftWidth());
+  const canUnfoldSide = () => !props.embedded && windowSize().width >= LEFT_WING_W + MIN_RIGHT_WING_W + LAYER_MARGIN_X + 1;
   const rightWingWidth = () =>
     Math.min(RIGHT_WING_W, Math.max(MIN_RIGHT_WING_W, windowSize().width - leftWidth() - LAYER_MARGIN_X - 1));
   const wingClipWidth = () => Math.round((rightWingWidth() + 1) * wingMorph() * 10) / 10;
@@ -466,22 +470,24 @@ export function PersonaForm(props: {
       {/* Left Wing: Original compact creation panel — height never jumps on horizontal unfold */}
       <View
         testID={`${tid}-create-form`}
-        class="items-center p-5"
-        style={{ width: leftWidth() }}
+        class={props.embedded ? "items-stretch" : "items-center p-5"}
+        style={{ width: leftPaneWidth() }}
         onLayout={(e) => {
           const h = Math.round(e.bounds.size.height);
           if (h > 0 && h !== untracked(leftHeight)) leftHeight.set(h);
         }}
       >
-        <If when={!props.hideTitle}>
+        <If when={!props.hideTitle && !props.embedded}>
           <Text class={`${uiType("base")} font-medium text-foreground`}>{tr("New Super Agent", "新建 Super Agent")}</Text>
         </If>
 
-        <View class={`${props.hideTitle ? "" : "mt-3"} size-18 items-center justify-center overflow-hidden rounded-full border-[0.5px] border-hairline bg-card shadow-raised`}>
-          <PersonaAvatar avatar={() => image()} coat={() => coat()} size={52} mood="happy" testID={`${tid}-create-avatar-preview`} />
-        </View>
+        <If when={!props.embedded}>
+          <View class={`${props.hideTitle ? "" : "mt-3"} size-18 items-center justify-center overflow-hidden rounded-full border-[0.5px] border-hairline bg-card shadow-raised`}>
+            <PersonaAvatar avatar={() => image()} coat={() => coat()} size={52} mood="happy" testID={`${tid}-create-avatar-preview`} />
+          </View>
+        </If>
 
-        <View class="mt-3">
+        <View class={props.embedded ? "" : "mt-3"}>
           <PersonaAvatarChoices
             testID={`${tid}-create-coat-picker`}
             coatTestID={(id) => `${tid}-create-coat-${id}`}
@@ -508,7 +514,7 @@ export function PersonaForm(props: {
           onSubmit={requestSubmit}
           onFocus={() => props.onInputFocusChange?.(true)}
           onBlur={() => props.onInputFocusChange?.(false)}
-          class={`${uiHeight(32)} mt-4 w-full rounded-lg corner-squircle px-3 text-center ${uiType("base")} font-medium text-foreground caret-brand placeholder:text-subtle ${FIELD_SURFACE}`}
+          class={`${uiHeight(32)} ${props.embedded ? "mt-1" : "mt-4"} w-full rounded-lg corner-squircle px-3 ${props.embedded ? "" : "text-center"} ${uiType("base")} font-medium text-foreground caret-brand placeholder:text-subtle ${FIELD_SURFACE}`}
         />
 
         <Scroll horizontal class="mt-2.5 w-full" contentClass="flex-row justify-center gap-1.5 px-1">
@@ -616,7 +622,7 @@ export function PersonaForm(props: {
           <View class="mt-2.5 w-full">{props.leftFooterSlot}</View>
         </If>
 
-        <If when={!props.hideFooter}>
+        <If when={!props.hideFooter && !props.embedded}>
           <View class="mt-4 w-full flex-row items-center justify-end gap-2">
             <If when={Boolean(props.footerStartSlot)}>
               <View class="mr-auto">{props.footerStartSlot}</View>

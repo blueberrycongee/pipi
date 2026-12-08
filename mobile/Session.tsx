@@ -12,6 +12,7 @@ import { activeHostAddresses, activeSavedHost, connectedHostName, linkState, ret
 import { backend } from "../store/backend";
 import {
   activePersonaId,
+  canStop,
   currentChildSessions,
   currentDaemonId,
   currentParentSession,
@@ -33,6 +34,7 @@ import { FOCUS_RING, LIQUID_GLASS_ANDROID, LIQUID_GLASS_IOS, LIQUID_GLASS_STYLE,
 import { closeZoom, isZoomOpen, ZoomLayer } from "../ui/Zoom";
 import { Chat, MobileActivityPills } from "../views/Chat";
 import { ExtensionDialog } from "../views/ExtensionDialog";
+import { MobilePersonaCapsule } from "../views/PersonaHeader";
 import { Toasts } from "../views/Toasts";
 import { attachFiles, attachImages } from "./attach";
 import { attentionSummary, watchAttention } from "./attention";
@@ -104,7 +106,7 @@ function ParentChip() {
             label={up().title}
             accessibilityLabel={tr(`Back to ${up().title}`, `回到 ${up().title}`)}
             onPress={() => openDaemonSession(up().id)}
-            class="max-w-44"
+            class="max-w-full"
           />
         </View>
       )}
@@ -194,7 +196,7 @@ function TitleCapsule() {
   return (
     <If when={!currentParentSession() && !unnamed()}>
       <View class="pointer-events-auto min-w-0 shrink">
-        <GlassPill testID="chat-title" accessibilityLabel={currentTitle()} class="max-w-56">
+        <GlassPill testID="chat-title" accessibilityLabel={currentTitle()} class="max-w-full">
           <View class="min-w-0 shrink items-center">
             <Text
               maxFontSizeMultiplier={1.4}
@@ -217,25 +219,32 @@ function TitleCapsule() {
 }
 
 /**
- * The conversation's floating chrome: back to the list at the left, what the
- * conversation is in the middle (nothing when it is a Super Agent's own), and
- * the Super Agent's menu at the right.
+ * The conversation's floating chrome as one flex row: the way back at the
+ * left, the session's identity or title in the flexible middle, and the Super
+ * Agent's menu (or its symmetric placeholder) at the right.
  */
 function ConversationBar(props: { onPersonaAction: (id: string) => void }) {
   const children = () => currentChildSessions().length;
+  const openMemory = () => {
+    Keyboard.dismiss();
+    props.onPersonaAction("notes");
+  };
   return (
     <View
       class="pointer-events-none absolute inset-x-0 top-0 z-20 flex-row items-center gap-2"
       style={{
-        paddingTop: safeArea().top + 8,
+        paddingTop: safeArea().top + 6,
         paddingLeft: Math.max(16, safeArea().left),
         paddingRight: Math.max(16, safeArea().right),
       }}
     >
       <BackButton />
       <View class="min-w-0 flex-1 flex-row items-center justify-center gap-2">
-        <ParentChip />
+        <If when={isPersonaSession()}>
+          <MobilePersonaCapsule onPress={openMemory} working={canStop} />
+        </If>
         <If when={!isPersonaSession()}>
+          <ParentChip />
           <TitleCapsule />
         </If>
       </View>

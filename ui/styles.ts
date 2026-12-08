@@ -47,6 +47,16 @@ export function isMacos26OrNewer(os: string = platform.os, version: string = pla
   return Number.isFinite(major) && major >= 26;
 }
 
+
+/** True when running on iOS 26 or newer, where `UIGlassEffect` natively renders Liquid Glass. */
+export function isIos26OrNewer(os: string = platform.os, version: string = platform.version): boolean {
+  if (os !== "ios") return false;
+  const match = /^\s*(\d+)/.exec(version);
+  if (!match) return false;
+  const major = Number(match[1]);
+  return Number.isFinite(major) && major >= 26;
+}
+
 /**
  * Native material style for floating Liquid Glass islands across all 4 tiers:
  * - macOS >= 26: `GLASS_CLEAR` (`glassEffect: "clear"` + blur fallback).
@@ -150,20 +160,35 @@ export const GLASS_SURFACE_WASH = {
  * - Android 12+: `backdropFilter` blur + translucent elevated surface + ripple.
  * - Older Android / fallback: crisp translucent elevated surface with hairline.
  */
-export const LIQUID_GLASS_STYLE: ViewStyle = {
-  glassEffect: "regular",
-  backdropFilter: "blur(24px) saturate(180%)",
-};
+const LIQUID_GLASS_BLUR: ViewStyle = { backdropFilter: "blur(24px) saturate(180%)" };
+const LIQUID_GLASS_LEGACY_STYLE: ViewStyle = { glassEffect: "regular", ...LIQUID_GLASS_BLUR };
 
-export const LIQUID_GLASS_IOS = { backdropMaterial: "regular" as const };
+/** Floating mobile control material: native clear glass on iOS 26+, material blur below it, legacy recipe elsewhere. */
+export function liquidGlassStyleFor(os: string = platform.os, version: string = platform.version): ViewStyle {
+  if (os === "ios") return isIos26OrNewer(os, version) ? GLASS_CLEAR : LIQUID_GLASS_BLUR;
+  return LIQUID_GLASS_LEGACY_STYLE;
+}
+
+/** iOS's legacy blur material belongs only below iOS 26; on iOS 26+ it would cover `UIGlassEffect`. */
+export function liquidGlassIosFor(os: string = platform.os, version: string = platform.version): { backdropMaterial: "regular" } | undefined {
+  return os === "ios" && !isIos26OrNewer(os, version) ? { backdropMaterial: "regular" as const } : undefined;
+}
+
+/** Circular mobile glass must stay uncovered on iOS 26+: no tint, border, or squircle over the native rim. */
+export function liquidGlassSurfaceFor(os: string = platform.os, version: string = platform.version): string {
+  if (os === "ios") {
+    return isIos26OrNewer(os, version)
+      ? "shadow-glass dark:shadow-glass-dark"
+      : "border-[0.5px] border-hairline bg-card/28 shadow-raised dark:bg-card/24";
+  }
+  if (os === "android") return "border-[0.5px] border-hairline-hover bg-card/84 shadow-raised dark:bg-card/80";
+  return "border-[0.5px] border-hairline bg-card/65 shadow-raised dark:bg-card/58";
+}
+
+export const LIQUID_GLASS_STYLE: ViewStyle = liquidGlassStyleFor();
+export const LIQUID_GLASS_IOS = liquidGlassIosFor();
 export const LIQUID_GLASS_ANDROID = { elevation: 4, ripple: { borderless: false } };
-
-export const LIQUID_GLASS_SURFACE =
-  platform.os === "ios"
-    ? "border-[0.5px] border-hairline bg-card/28 shadow-raised dark:bg-card/24"
-    : platform.os === "android"
-      ? "border-[0.5px] border-hairline-hover bg-card/84 shadow-raised dark:bg-card/80"
-      : "border-[0.5px] border-hairline bg-card/65 shadow-raised dark:bg-card/58";
+export const LIQUID_GLASS_SURFACE = liquidGlassSurfaceFor();
 
 /** What stands behind every floating layer — Settings, the palette, a dialog:
  * one backdrop, and no layer picks its own. A layer floats over the window, so

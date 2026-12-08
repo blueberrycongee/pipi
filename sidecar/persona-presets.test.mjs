@@ -259,7 +259,8 @@ test("github-steward binds owner/repo, uses gh depth when authenticated, and rej
     assert.match(ci.source.command, /^gh run list --repo blueberrycongee\/pipi --status failure/);
     assert.ok(adopted.triggers.some((trigger) => trigger.name.includes("Watch review requests")));
   } else {
-    assert.ok(ci.name.includes("Watch repository releases"));
+    const fallback = buildPresetArtifacts("github-steward", { workspace, probe: adopted.probe });
+    assert.equal(fallback.triggers.find((trigger) => trigger.key === "failed-ci-watch").name, "Watch repository releases");
     assert.equal(ci.source.type, "http");
     assert.equal(ci.source.url, "https://github.com/blueberrycongee/pipi/releases.atom");
     assert.equal(ci.source.extract, "rss");

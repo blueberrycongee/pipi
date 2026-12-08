@@ -189,3 +189,48 @@ test("primary pane replays exact post-history events for pending, settled, and w
   rows = await waitForRows("warm post-watermark reply");
   expect(rows.includes("warm wake")).toBe(true);
 }, 120000);
+
+test("switching back after a long replay lost structural records never re-appends old assistant replies", async () => {
+  const now = Date.now();
+  const base = fakeBackend({
+    daemonSessions: ["s_long", "s_away"].map((id) => daemonSeed(id, `/sessions/${id}.pipi-agent.jsonl`, id, now)),
+  });
+  const text = "x".repeat(1024 * 1024 + 1);
+  const baseline = [user("first question", 1), assistant("first answer", 2), user("long question", 3)];
+  let attaches = 0;
+  const connect = base.connectDaemon!;
+  base.connectDaemon = async (callbacks) => {
+    const daemon = await connect(callbacks);
+    const attach = daemon.attach.bind(daemon);
+    daemon.attach = async (spec) => {
+      const result = await attach(spec);
+      if (result.session.id !== "s_long") return result;
+      const returning = ++attaches > 1;
+      const listen = result.transport.onStdout.bind(result.transport);
+      result.transport.onStdout = (handler) => listen((chunk) => {
+        for (const line of chunk.trimEnd().split("\n")) {
+          const record = JSON.parse(line);
+          if (record.command !== "get_messages" || record.type !== "response") {
+            handler(`${line}\n`);
+            continue;
+          }
+          record.data.messages = returning ? [...baseline, pendingAssistant(text, 4)] : baseline;
+          const retained = returning ? [startAssistant(2), endMessage(baseline[1]), startAssistant(4)] : [];
+          handler(wire([...retained, record, ...(returning ? [endMessage(assistant("long answer finished", 4))] : [])]));
+        }
+      });
+      return { ...result, liveReplayOverflowed: returning };
+    };
+    return daemon;
+  };
+  useBackend(base);
+  await boot();
+  openDaemonSession("s_long");
+  await waitForRows("long question");
+  openDaemonSession("s_away");
+  await waitForRows("Here is the plan.");
+  openDaemonSession("s_long");
+  await waitForRows("long answer finished");
+  const conversation = transcriptRows().flatMap((r) => r.kind === "user" || r.kind === "text" ? [r.text] : []);
+  expect(conversation).toEqual(["first question", "first answer", "long question", "long answer finished"]);
+}, 120000);

@@ -109,7 +109,8 @@ export const COMPOSER_CARET_WIDTH = 1.5;
 /** Caret cadence: one full visible/hidden turn every 1.06s, as the platform caret. */
 export const COMPOSER_CARET_BLINK_MS = 530;
 /** The host caret stays on phones (touch caret drag/selection); only the desktop message bar replaces it. */
-export const composerUsesNativeCaret = (desktop: boolean, messageBar: boolean) => (desktop ? !messageBar : true);
+export const composerUsesNativeCaret = (desktop: boolean, messageBar: boolean, hasCaretBounds: boolean) =>
+  desktop ? (!messageBar || !hasCaretBounds) : true;
 /** The loop the caret blinks on: two states, one turn per `COMPOSER_CARET_BLINK_MS`
  * pair, and only two frames a second asked of the compositor. */
 export const COMPOSER_CARET_BLINK = {
@@ -1865,7 +1866,7 @@ export function Composer(props?: {
         autoCorrect={!platform.desktop && !commandLike()}
         disabled={s.failed()}
         accessibilityLabel={s.inputLabel ?? tr("Message", "消息")}
-        caret={composerUsesNativeCaret(platform.desktop, messageBar())}
+        caret={composerUsesNativeCaret(platform.desktop, messageBar(), caretBounds() !== undefined)}
         class={`${mobileRow ? "ml-3.5 mr-11" : messageBar() ? "mr-8 pl-0.5" : compactLayout() ? "mx-3.5 mt-3" : "ml-4 mr-9 mt-4"} ${composerInputType()} text-foreground caret-brand`}
         style={{ height: inputFrameHeight(), ...(messageBar() && platform.desktop ? { paddingTop: inputVerticalPadding(), paddingBottom: inputVerticalPadding() } : {}) }}
       />

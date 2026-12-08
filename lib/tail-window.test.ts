@@ -94,6 +94,14 @@ test("a wider read finds the first shown message wherever it moved to", () => {
   expect(olderCutoff(wide.slice(0, 10), 6, anchor)).toBe(4);
 });
 
+test("rewriting a file invalidates a retained transcript's byte cursor even when its size is unchanged", () => {
+  const transcript = {};
+  rememberTailHead(transcript, 1024, { size: 4096, mtimeMs: 1 });
+  expect(tailHeadOffset(transcript, { size: 4096, mtimeMs: 1 })).toBe(1024);
+  expect(tailHeadOffset(transcript, { size: 4096, mtimeMs: 2 })).toBeUndefined();
+  expect(tailHeadOffset(transcript)).toBeUndefined();
+});
+
 test("a snapshot window replaced by the agent's wider one prepends nothing twice", () => {
   const { raw, messages } = fileOf(40);
   // `landSnapshot`: a narrow tail read, as a switch shows it at once.

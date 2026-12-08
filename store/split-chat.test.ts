@@ -44,3 +44,26 @@ test("a split pane attaching mid-run reconciles an ACP turn's pending snapshot w
   expect(rows.some((row) => row.kind === "tool" && row.status === "error")).toBe(false);
   split.dispose();
 });
+
+test("a coding pane keeps a repeated send staged while its initial history loads", async () => {
+  const { fakeBackend } = await import("../dev/fake-pi");
+  const { useBackend } = await import("./backend");
+  const store = await import("./app");
+  const { createSplitChatController } = await import("./split-chat");
+  useBackend(fakeBackend({ history: [{ role: "user", content: "继续", timestamp: 1 }], runDelay: 500 }));
+  await store.boot();
+  const daemonId = store.currentDaemonId()!;
+  const split = createSplitChatController({ kind: "chat", ref: `daemon:${daemonId}`, daemonId });
+  try {
+    split.setDraft("继续");
+    const sent = split.send();
+    const id = split.stagedUser()!.id;
+    await until(() => !split.loading(), "split history");
+    const copies = split.rows().filter((row) => row.kind === "user" && row.text === "继续");
+    expect(copies).toHaveLength(2);
+    expect(copies[1].id).toBe(id);
+    await sent;
+  } finally {
+    split.dispose();
+  }
+});

@@ -14,6 +14,7 @@ import { markVeilsSeeded } from "../lib/veil";
 import type { Mood } from "../mascot/geometry";
 import { Pip } from "../mascot/Pip";
 import { mobileUploadState, retryFailedUpload } from "../mobile/attach";
+import { MobileComposer } from "../mobile/MobileComposer";
 import { Spinner } from "../mobile/kit";
 import {
   activeAgent,
@@ -113,7 +114,7 @@ import { RollingText } from "../ui/RollingText";
 import { tip } from "../ui/Tip";
 import { FOCUS_RING, GLASS_REGULAR, LIQUID_GLASS_ANDROID, LIQUID_GLASS_IOS, LIQUID_GLASS_STYLE, LIQUID_GLASS_SURFACE, POPUP, PRESS, PRESS_SCALE } from "../ui/styles";
 import { uiHeight, uiMinHeight, uiType } from "../ui/typography";
-import { Composer, usesMobileComposerRow } from "./Composer";
+import { Composer } from "./Composer";
 import { hasFormTakeover, hasInlinePrompt } from "./ExtensionDialog";
 import { isKnownMissingPath, MediaStreamContext } from "./Media";
 import { PersonaAvatar } from "./PersonaAvatar";
@@ -149,6 +150,7 @@ import { DisplayProjector, displayRowIds, displayRowsChangeIndex, stableDisplayR
 import { resolveAnchor } from "../lib/pip-anchors";
 import { structuralRowMaterializer } from "../lib/structural-rows";
 import { pipReplyLocate, resetPipInteractionChrome } from "../store/pip-interactions";
+import { MobileBubbleSheetLayer } from "../mobile/BubbleSheet";
 import { PipLongPressFocusLayer, PipMessageMenuLayer, PipReplyFocusLayer } from "./PipMessageLayers";
 import { SurfaceActiveContext } from "./PipAdornments";
 import { resetEditHistories } from "./pip-edit-history";
@@ -1247,7 +1249,7 @@ export function chatRowsExpansion(): (rows: readonly DisplayRow[], lastRowId: st
       prefix = 0;
     } else {
       const hinted = displayRowsChangeIndex(rows);
-      if (hinted !== undefined && hinted <= shared) prefix = hinted;
+      if (rows === lastInput && hinted !== undefined && hinted <= shared) prefix = hinted;
       else while (prefix < shared && rows[prefix] === lastInput![prefix]) prefix++;
       // The seat moved to a new tail row: the row it left loses its held
       // actions, so re-expand from where it sat (never before the hint). The
@@ -1359,11 +1361,15 @@ export function MobileActivityPills(props: { voiceActive: boolean; voiceFinishin
   );
 }
 
+function conversationDisplay() {
+  return { projector: new DisplayProjector(), processOf: new Map<string, string>(), stable: stableDisplayRows(), expand: chatRowsExpansion() };
+}
+
 /** The main pane: the conversation, or what stands in for it, over the composer. */
 export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => void; onVoice?: () => void; voiceActive?: () => boolean; topInset?: number }) {
   let list: ListRef | undefined;
   const surfaceMap = new Map<number, KeepAliveSurface>();
-  const displayProjectors = new Map<number, DisplayProjector>();
+  const displays = new Map<number, ReturnType<typeof conversationDisplay>>();
   const surfaceLru: number[] = [];
   const surfaceKeys = signal<number[]>([]);
   const surfaceAnchors = new Map<number, SurfaceScrollAnchor>();
@@ -1534,10 +1540,7 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
     return canStop();
   };
 
-  const stable = stableDisplayRows();
-  const expandChatRows = chatRowsExpansion();
   const trackProcessRows = processTurnTracker();
-  const processMaps = new Map<number, Map<string, string>>();
   let shown: ChatRow[] = [];
   let shownKey = -1;
   let enteredKey = -1;
@@ -1558,10 +1561,9 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
     ensureEntered(key);
     trackFoldState();
     trackRecallingUsers();
-    let processOf = processMaps.get(key);
-    if (!processOf) processMaps.set(key, (processOf = new Map<string, string>()));
-    let projector = displayProjectors.get(key);
-    if (!projector) displayProjectors.set(key, (projector = new DisplayProjector()));
+    let display = displays.get(key);
+    if (!display) displays.set(key, (display = conversationDisplay()));
+    const { projector, processOf, stable, expand } = display;
     const projected = projector.project(
       transcriptRows(),
       isChatActive(),
@@ -1599,7 +1601,7 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
     // rows around it.
     const stabilized = stable(merged);
     const lastRowId = merged.at(-1)?.id;
-    const rows = expandChatRows(stabilized, lastRowId, isPersonaSession(), activeTranscriptHasEarlier() ? { kind: "earlier", id: `earlier:${key}` } : undefined);
+    const rows = expand(stabilized, lastRowId, isPersonaSession(), activeTranscriptHasEarlier() ? { kind: "earlier", id: `earlier:${key}` } : undefined);
     const visibleRows = rows;
     // The rows a turn's fold shows, in order (commentary is a row per block, each the turn's its reply is).
     setProcessTurns(trackProcessRows(visibleRows, processOf, key));
@@ -1751,7 +1753,7 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
   const figureCoding = signal(0);
   const figurePersona = signal(0);
   const composerHomeInset = () => (platform.desktop ? 0 : mobileComposerHomeInset(safeArea().bottom, keyboardFrame().height));
-  const exactRestFigure = (persona: boolean) => (platform.desktop ? restFigureOf(persona, readingSize()) : mobileRestFigureOf(persona, readingSize(), usesMobileComposerRow()));
+  const exactRestFigure = (persona: boolean) => (platform.desktop ? restFigureOf(persona, readingSize()) : mobileRestFigureOf(persona, readingSize(), true));
   const restingFigure = (persona: boolean) => (persona ? figurePersona() : figureCoding()) || exactRestFigure(persona);
   /** The composer's latest measured figure is valid only while its mode still matches. */
   const composerMeasuredHeight = signal(0);
@@ -1976,8 +1978,8 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
     lastY = y;
     lastDistance = distance;
     lastMax = max;
-    distanceFromEnd.set(distance);
-    bumpReplyFocusTrack();
+    if (Math.round(distance) !== Math.round(untracked(distanceFromEnd))) distanceFromEnd.set(distance);
+    if (untracked(visualPersona)) bumpReplyFocusTrack();
 
     if (untracked(scrollMode) === "horizon") checkHorizon();
 
@@ -2626,7 +2628,7 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
     if (!surface) return false;
     rememberSurfaceAnchor(surface);
     surfaceMap.delete(key);
-    displayProjectors.delete(key);
+    displays.delete(key);
     chatSurfaceParking.delete(key);
     disposeSurface(surface);
     evictConversation(key);
@@ -2681,7 +2683,7 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
     for (const surface of surfaceMap.values()) disposeSurface(surface);
     surfaceMap.clear();
     surfaceAnchors.clear();
-    displayProjectors.clear();
+    displays.clear();
     surfaceLru.length = 0;
   });
 
@@ -3323,14 +3325,25 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
             </If>
             <Waiting around show={isLeavingSession() && hero()} />
           </View>
-          <Composer
-            personaName={() => (visualPersona() ? visualPersonaName() : undefined)}
-            working={visualWorking}
-            onAttachImage={props?.onAttachImage}
-            onAttachFile={props?.onAttachFile}
-            onVoice={props?.onVoice}
-            voiceActive={props?.voiceActive}
-          />
+          {platform.desktop ? (
+            <Composer
+              personaName={() => (visualPersona() ? visualPersonaName() : undefined)}
+              working={visualWorking}
+              onAttachImage={props?.onAttachImage}
+              onAttachFile={props?.onAttachFile}
+              onVoice={props?.onVoice}
+              voiceActive={props?.voiceActive}
+            />
+          ) : (
+            <MobileComposer
+              personaName={() => (visualPersona() ? visualPersonaName() : undefined)}
+              working={visualWorking}
+              onAttachImage={props?.onAttachImage}
+              onAttachFile={props?.onAttachFile}
+              onVoice={props?.onVoice}
+              voiceActive={props?.voiceActive}
+            />
+          )}
         </View>
         <View
           class="pointer-events-none"
@@ -3348,6 +3361,7 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
       </If>
       <If when={visualPersona()}>
         <PipMessageMenuLayer />
+        <MobileBubbleSheetLayer />
       </If>
       <WorkspaceMobileSheet />
       <If when={repaint() % 2 === 0}>

@@ -1,6 +1,7 @@
 import { batch } from "nsh";
 import type { AcpRegistryResult, AgentHarnessStatus, CustomAgentConfig, RuntimeMode, WorktreeInfo } from "../agents/types";
 import type { SessionSummary } from "./sessions";
+import type { SessionTailRead } from "./session-file";
 import type { EditorInfo } from "../lib/editors";
 import type { DiscoveredBot, PersonaImportOrigin } from "../lib/bot-import";
 import type { CoatId } from "../mascot/geometry";
@@ -484,7 +485,7 @@ export class DaemonClient {
               this.streams.set(session.id, set);
             }
             set.add(stream);
-            w.resolve({ session, stream });
+            w.resolve({ session, stream, liveReplayOverflowed: msg.liveReplayOverflowed === true });
           } else {
             w.resolve(msg);
           }
@@ -655,7 +656,7 @@ export class DaemonClient {
     path: string,
     maxBytes = 256 * 1024,
     endOffsetBytes?: number,
-  ): Promise<{ headLine: string; tailText: string; tailOffsetBytes: number; totalBytes: number; endOffsetBytes?: number; headEndBytes?: number; lineStartBytes?: number }> {
+  ): Promise<SessionTailRead & { endOffsetBytes?: number }> {
     return this.call("read_file_tail", { path, maxBytes, ...(endOffsetBytes !== undefined ? { endOffsetBytes } : {}) });
   }
 
@@ -774,10 +775,10 @@ export class DaemonClient {
    * live when it is already loaded — and returns the virtual transport to
    * drive it with plus the session record.
    */
-  async attach(spec: DaemonAttachSpec): Promise<{ transport: VirtualTransport; session: DaemonSession }> {
-    let attached: { session: DaemonSession; stream: VirtualStream };
+  async attach(spec: DaemonAttachSpec) {
+    let attached: { session: DaemonSession; stream: VirtualStream; liveReplayOverflowed: boolean };
     try {
-      attached = await this.call<{ session: DaemonSession; stream: VirtualStream }>("attach", { session: spec }, true);
+      attached = await this.call<typeof attached>("attach", { session: spec }, true);
     } finally {
       if (spec.attachTag) this.attachStarts.delete(spec.attachTag);
     }
@@ -878,7 +879,7 @@ export class DaemonClient {
       end: detachStream,
       kill: detachStream,
     };
-    return { transport: virtual, session };
+    return { transport: virtual, session, liveReplayOverflowed: attached.liveReplayOverflowed };
   }
 
   /** Ends the session's process (the record survives; the next attach revives it). */

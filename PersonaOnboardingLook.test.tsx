@@ -65,15 +65,15 @@ for (const colorScheme of ["light", "dark"] as const) {
 
   test(`single-page personal agent creation panel ${colorScheme}`, async () => {
     const app = await launch(colorScheme);
-    await app.waitFor("id:sidebar-persona-add");
-    await app.press("id:sidebar-persona-add");
-  await app.waitFor("id:preset-gallery");
-  await app.press("id:preset-create-custom");
-  await app.waitFor("id:persona-create-form");
+    await app.waitFor("id:sidebar-create");
+    await app.press("id:sidebar-create");
+    await app.waitFor("id:create-sheet");
+    await app.press("id:create-option-blank");
+    await app.waitFor("id:persona-create-form");
     await app.type("id:persona-name-input", "Nova");
     await app.press("id:persona-preset-research");
     await app.screenshot(`.nsh/shots/persona-create-panel-${colorScheme}.png`);
-    expect(app.count("id:persona-create-avatar-preview")).toBe(1);
+    expect(app.count("id:create-preview-avatar")).toBe(1);
     expect(app.count("id:persona-create-coat-picker")).toBe(1);
   }, 120000);
 

@@ -10,6 +10,7 @@ import {
   centeredBoxLeftInSafeSpan,
   CODING_USER_BUBBLE_CAPS,
   MOBILE_TOP_BAR_HEIGHT,
+  mobileUserBubbleCaps,
   nativeTitleBarHeight,
   paneTopInset,
   pipBubbleCaps,
@@ -109,14 +110,21 @@ test("Super Agent (SMS) uses an edge-pinned full-width stage while Coding keeps 
 
 test("Super Agent bubble caps scale to 62.5%/720pt (text) and 80%/960pt (wide) without changing coding or split caps", () => {
   expect(SMS_USER_BUBBLE_CAPS).toEqual(["flex-row max-w-[62.5%]", "shrink max-w-[720px]"]);
-  expect(pipBubbleCaps(false)).toEqual(["flex-row max-w-[62.5%]", "shrink max-w-[720px]"]);
-  expect(pipBubbleCaps(true)).toEqual(["flex-row max-w-[80%]", "shrink max-w-[960px]"]);
+  expect(pipBubbleCaps(false, true)).toEqual(["flex-row max-w-[62.5%]", "shrink max-w-[720px]"]);
+  expect(pipBubbleCaps(true, true)).toEqual(["flex-row max-w-[80%]", "shrink max-w-[960px]"]);
   expect(CODING_USER_BUBBLE_CAPS).toEqual(["flex-row max-w-[70%]", "shrink max-w-[580px]"]);
   expect(SPLIT_USER_BUBBLE_CAPS).toEqual(["flex-row max-w-[82%]", "shrink max-w-[580px]"]);
 
-  expect(smsUserBubbleMaxWidth(800)).toBe(500);
-  expect(smsUserBubbleMaxWidth(1152)).toBe(720);
-  expect(smsUserBubbleMaxWidth(1600)).toBe(720);
+  expect(smsUserBubbleMaxWidth(800, true)).toBe(500);
+  expect(smsUserBubbleMaxWidth(1152, true)).toBe(720);
+  expect(smsUserBubbleMaxWidth(1600, true)).toBe(720);
+
+  expect(pipBubbleCaps(false, false)).toEqual(["flex-row max-w-[82%]", "shrink max-w-[720px]"]);
+  expect(pipBubbleCaps(true, false)).toEqual(["flex-row max-w-[90%]", "shrink max-w-[960px]"]);
+  expect(mobileUserBubbleCaps(false)).toEqual(["flex-row max-w-[82%]", "shrink max-w-[720px]"]);
+  expect(mobileUserBubbleCaps(true)).toEqual(["flex-row max-w-[90%]", "shrink max-w-[720px]"]);
+  expect(Math.abs(smsUserBubbleMaxWidth(390, false) - 319.8)).toBeLessThan(0.001);
+  expect(smsUserBubbleMaxWidth(1152, false)).toBe(720);
 });
 
 test("collapsed sidebar rail width matches the 92pt symmetric rail contract", () => {

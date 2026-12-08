@@ -1149,10 +1149,10 @@ function cachedPresentedMedia(row: ToolRow, cwd?: string, home?: string) {
   return value;
 }
 
-function cachedToolResultMedia(row: ToolRow, cwd?: string, home?: string) {
+function cachedAutoToolMedia(row: ToolRow, cwd?: string, home?: string) {
   const hit = toolResultMediaCache.get(row);
   if (hit && hit.cwd === cwd && hit.home === home) return hit.value;
-  const value = extractToolResultMedia(row, cwd, home);
+  const value = extractToolResultMedia(row, cwd, home).filter(({ kind }) => kind === "image" || kind === "video" || kind === "audio");
   toolResultMediaCache.set(row, { cwd, home, value });
   return value;
 }
@@ -1356,7 +1356,7 @@ export function buildDisplayRows(
               mediaCandidates.push(candidate);
               personaTimeline.push({ kind: "media", candidate });
             } else if (classifyTool(cur.name).category !== "read" && (cur.imageBlocks?.length || cur.resources?.length)) {
-              const items = cachedToolResultMedia(cur, context?.cwd, context?.home);
+              const items = cachedAutoToolMedia(cur, context?.cwd, context?.home);
               if (items.length > 0) {
                 const mediaRow: MediaDisplayRow = { kind: "media", id: `media:${cur.id}`, items };
                 const candidate: MediaSurfaceCandidate = { row: mediaRow, source: "auto" };

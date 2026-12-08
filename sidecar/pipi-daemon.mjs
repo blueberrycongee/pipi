@@ -45,6 +45,7 @@ import { pipiProjectListPath, pipiWorktreeBaseCwd } from "./worktree-path.mjs";
 import { isEphemeralWorkspacePath, normalizeWorkspaceDir, workspaceListPath } from "./workspace-path.mjs";
 import { daemonHome, sidecarFingerprint } from "./daemon-client.mjs";
 import { cursorOffset, indexEntry, loadIndex, readIndexedAnswer, readSessionFileFull, readSessionFromIndex, saveIndex, titleWords } from "./session-index.mjs";
+import { isCanonicalTurnBoundary, tailMessagesByTurns } from "./session-heal-core.mjs";
 import { listSessionsForCwds } from "./list-sessions-core.mjs";
 import { probeAgents, versionFor } from "./probe-agents-core.mjs";
 import { loadAcpRegistry } from "./acp-registry.mjs";
@@ -59,6 +60,7 @@ import { SyncLog, SYNC_LOG_CAPACITY as DEFAULT_SYNC_LOG_CAPACITY } from "./sync-
 import { CLIENT_SCOPE_FULL_CONTROL, CLIENT_SCOPE_READ_ONLY, controlOpAllowed, controlScopeErrorMessage, parseClientScope } from "./remote-scope.mjs";
 import { mobileBetaDataDirForDaemonHome, mobileBetaEnvOverride, readMobileBeta } from "./mobile-beta.mjs";
 import { buildMcpInstructions, CAPABILITIES_HELP, PERSONA_MEDIA_GUIDANCE, PRESENT_FILES_DESCRIPTION } from "./pipi-capabilities.mjs";
+import { clipPreviewMarkdown } from "./preview-text.mjs";
 import {
   appendMessage as appendGroupStoreMessage,
   createGroup,
@@ -415,15 +417,8 @@ const LAST_PREVIEW_MAX_CHARS = 120;
 function safeLastPreview(raw, maxChars = LAST_PREVIEW_MAX_CHARS) {
   if (typeof raw !== "string" || !raw.trim()) return "";
   if (silentEditReply(raw)) return "";
-  const cleaned = raw
-    .replace(/<pipi-(?:persona|message|event)\b[^>]*>[\s\S]*?<\/pipi-(?:persona|message|event)>/gi, " ")
-    .replace(/<(?:no-reply|pipi-noop)\s*\/>/gi, " ")
-    .replace(/```[^\n]*\n?([\s\S]*?)```/g, " $1 ")
-    .replace(/^\s{0,3}#{1,6}\s+/gm, "")
-    .replace(/\s+/g, " ")
-    .trim();
+  const cleaned = clipPreviewMarkdown(raw, maxChars);
   if (!cleaned || silentEditReply(cleaned)) return "";
-  if (cleaned.length > maxChars) return `${detachString(cleaned.slice(0, Math.max(1, maxChars - 1)).trimEnd())}…`;
   return raw.length >= 4096 ? detachString(cleaned) : cleaned;
 }
 
@@ -2592,9 +2587,6 @@ async function startProcess(session) {
       session.pendingDialogs.clear();
       session.pendingPrompts?.clear();
       session.pendingQueue = { steering: [], followUp: [] };
-      session.liveReplay = [];
-      session.liveReplayBytes = 0;
-      session.liveReplayActive = false;
       session.activity = undefined;
       const expected = session.exitExpected;
       session.exitExpected = false;
@@ -3051,9 +3043,8 @@ function onSessionExit(session, code, signal, expected) {
   dropPooled(session);
   clearGroupTurnsForSession(session.id);
   session.loaded = false;
-  session.liveReplay = [];
-  session.liveReplayBytes = 0;
-  session.liveReplayActive = false;
+  resetLiveReplay(session, false);
+  session.tailRequests?.clear();
   session.pendingDialogs.clear();
   clearIdleSessionTurnBuffers(session);
   if (session.status === "working" || session.status === "blocked") {
@@ -3112,6 +3103,47 @@ function liveReplayKind(record) {
   return "other";
 }
 
+function resetLiveReplay(session, active) {
+  session.liveReplay = [];
+  session.liveReplayBytes = 0;
+  session.liveReplayActive = active;
+  session.liveReplayOverflowed = false;
+  session.piPending = undefined;
+}
+
+/** Pi's RPC sends deltas, not the engine's partial message. Keep just the open assistant at the history-response cut. */
+function updatePiPending(pending, record) {
+  const event = record.assistantMessageEvent;
+  const at = event.contentIndex;
+  const blocks = pending.content;
+  if (record.usage) pending.usage = record.usage;
+  switch (event.type) {
+    case "text_start":
+    case "text_delta":
+      blocks[at] = { type: "text", text: (blocks[at]?.text ?? "") + (event.delta ?? ""), streaming: true };
+      break;
+    case "text_end":
+      blocks[at] = { type: "text", text: event.content };
+      break;
+    case "thinking_start":
+    case "thinking_delta":
+      blocks[at] = { type: "thinking", thinking: (blocks[at]?.thinking ?? "") + (event.delta ?? ""), streaming: true };
+      break;
+    case "thinking_end":
+      blocks[at] = { type: "thinking", thinking: event.content };
+      break;
+    case "toolcall_start":
+      blocks[at] = { type: "toolCall", id: event.id, name: event.toolName, arguments: {}, partialJson: "" };
+      break;
+    case "toolcall_delta":
+      blocks[at].partialJson += event.delta;
+      break;
+    case "toolcall_end":
+      blocks[at] = event.toolCall;
+      break;
+  }
+}
+
 function liveReplayPush(session, line, bytes, kind, pinned = false) {
   session.liveReplay.push({ line: detachString(line), bytes, kind, pinned });
   session.liveReplayBytes += bytes;
@@ -3132,6 +3164,7 @@ function liveReplayMakeRoom(session, needed, includeStructural) {
     for (const entry of session.liveReplay) {
       if (freed < needed && !entry.pinned && entry.kind === pass) {
         freed += entry.bytes;
+        if (entry.kind === "structural") session.liveReplayOverflowed = true;
         continue;
       }
       kept.push(entry);
@@ -3146,21 +3179,28 @@ function liveReplayMakeRoom(session, needed, includeStructural) {
 function rememberLiveRecord(session, line, record) {
   if (!record || typeof record.type !== "string" || record.type === "response" || record.type === "queue_update" || record.type === "extension_ui_request") return;
   const pinned = record.type === "agent_start";
-  if (pinned) {
-    session.liveReplay = [];
-    session.liveReplayBytes = 0;
-    session.liveReplayActive = true;
-  }
+  if (pinned) resetLiveReplay(session, true);
   if (record.type === "agent_settled") {
-    session.liveReplay = [];
-    session.liveReplayBytes = 0;
-    session.liveReplayActive = false;
+    resetLiveReplay(session, false);
     return;
   }
   if (!session.liveReplayActive) return;
-  const bytes = Buffer.byteLength(line) + 1;
-  if (bytes > LIVE_REPLAY_BYTES) return;
+  if (session.driver === "pi") {
+    if (record.type === "message_start" && record.message?.role === "assistant") {
+      session.piPending = { ...record.message, content: record.message.content.slice(), stopReason: "pending" };
+    } else if (record.type === "message_update" && session.piPending) {
+      updatePiPending(session.piPending, record);
+      return;
+    } else if (record.type === "message_end" && record.message?.role === "assistant") {
+      session.piPending = undefined;
+    }
+  }
   const kind = liveReplayKind(record);
+  const bytes = Buffer.byteLength(line) + 1;
+  if (bytes > LIVE_REPLAY_BYTES) {
+    if (kind === "structural") session.liveReplayOverflowed = true;
+    return;
+  }
   if (kind === "stream") {
     // Once over budget, deltas are droppable rather than fatal: final message
     // records carry their full contents, so replay never falls off the old 1 MB cliff.
@@ -3170,7 +3210,10 @@ function rememberLiveRecord(session, line, record) {
   const overflow = session.liveReplayBytes + bytes - LIVE_REPLAY_BYTES;
   if (overflow > 0) {
     const includeStructural = kind === "structural";
-    if (!liveReplayMakeRoom(session, overflow, includeStructural)) return;
+    if (!liveReplayMakeRoom(session, overflow, includeStructural)) {
+      if (includeStructural) session.liveReplayOverflowed = true;
+      return;
+    }
   }
   liveReplayPush(session, line, bytes, kind, pinned);
 }
@@ -3219,22 +3262,11 @@ function piActiveBranch(entries, leafId) {
  * actually left out — metadata entries alone (model/thinking changes) must
  * never make the chat offer to load earlier history that is already there.
  */
-function slicePiEntriesTail(entries, tailMessages, leafId) {
-  if (!Array.isArray(entries) || !Number.isFinite(tailMessages) || tailMessages <= 0) return { entries, truncated: false };
-  const branch = piActiveBranch(entries, leafId);
-  const messageIndexes = [];
-  for (let at = 0; at < branch.length; at++) {
-    if (branch[at]?.type === "message") messageIndexes.push(at);
-  }
-  if (messageIndexes.length <= tailMessages) return { entries: branch.slice(), truncated: false };
-  let start = messageIndexes[messageIndexes.length - tailMessages];
-  // Begin at a user turn: never cut a tool round in half.
-  while (start > 0 && !(branch[start]?.type === "message" && branch[start]?.message?.role === "user")) start--;
-  const sliced = branch.slice(start).map((entry) => entry && typeof entry === "object" ? { ...entry } : entry);
-  if (sliced[0] && typeof sliced[0] === "object" && "parentId" in sliced[0]) sliced[0].parentId = null;
-  // A single turn larger than the window walks back to the file's top: nothing
-  // was left out, so the chat must not offer to load history that is all there.
-  return { entries: sliced, truncated: start > messageIndexes[0] };
+function tailStart(messages, request) {
+  if (request.tailTurns !== undefined) return tailMessagesByTurns(messages, request.tailTurns).startIndex;
+  let i = Math.max(0, messages.length - request.tailMessages);
+  while (i > 0 && !isCanonicalTurnBoundary(messages, i)) i--;
+  return i;
 }
 
 function historyWatermark(session, messageCount) {
@@ -3318,51 +3350,49 @@ function handleChildRecord(session, line) {
       updateCatalog(session.agentId, { commands: record.data.commands });
     }
   }
-  if (record?.type === "response" && record.success !== false && record.data && typeof record.data === "object" &&
-      (record.command === "get_state" || record.command === "get_messages" || record.command === "get_entries")) {
-    if (record.command === "get_state" && Number.isFinite(record.data.messageCount)) session.reportedMessageCount = record.data.messageCount;
-    const count = session.reportedMessageCount ?? (Array.isArray(record.data.messages) ? record.data.messages.length : record.data.messageCount);
-    const watermark = historyWatermark(session, count);
-    if (watermark && !record.data.historyWatermark) {
-      record.data = { ...record.data, historyWatermark: watermark };
-      // The line is rewritten below together with any tail/persona rewrite.
-    }
-  }
   let lineRewritten = false;
-  if (record?.type === "response" && typeof record.id === "string" && record.data && typeof record.data === "object") {
-    const tailMessages = session.tailRequests?.get(record.id);
-    if (tailMessages !== undefined) {
-      session.tailRequests.delete(record.id);
-      if (record.command === "get_messages" && Array.isArray(record.data.messages)) {
-        const all = record.data.messages;
-        if (all.length > tailMessages) {
-          // The same rule the external bridge cuts its own tail by
-          // (`tailMessagesAtTurnBoundary`): walk back from the count to the
-          // prompt that opens a turn, so a turn with many tool calls is never
-          // handed over in halves. A bridge that already cut there may answer
-          // with more messages than asked for to keep one turn whole — this
-          // walk then simply keeps that turn rather than slicing it off.
-          let start = all.length - tailMessages;
-          while (start > 0) {
-            const message = all[start];
-            if (message && typeof message === "object" && (message.role === "user" || message.turnStart === true)) break;
-            start--;
-          }
-          // `start <= 0`: the whole window is one turn (or begins at the file's
-          // top) — keeping it whole beats cutting a turn in half.
-          if (start > 0) {
-            record.data = { ...record.data, messages: all.slice(start), truncatedHead: true };
-            lineRewritten = true;
-          }
+  if (record?.type === "response" && (record.command === "get_state" || record.command === "get_messages" || record.command === "get_entries")) {
+    const request = session.tailRequests?.get(record.id);
+    session.tailRequests?.delete(record.id);
+    const data = record.data;
+    if (record.success !== false && data) {
+      let count = data.messageCount;
+      if (record.command === "get_messages" && Array.isArray(data.messages)) {
+        count = data.totalMessages ?? (!data.truncatedHead ? data.messages.length : undefined);
+        if (session.piPending) {
+          data.messages.push(session.piPending);
+          lineRewritten = true;
         }
-      } else if (record.command === "get_entries" && Array.isArray(record.data.entries)) {
-        const all = record.data.entries;
-        if (all.length > tailMessages) {
-          // The active branch is the one `leafId` names: a `/tree` switch leaves
-          // older branches after it in the file, and following the last entry
-          // would show a conversation the user left.
-          const sliced = slicePiEntriesTail(all, tailMessages, record.data.leafId);
-          record.data = { ...record.data, entries: sliced.entries, ...(sliced.truncated ? { truncatedHead: true } : {}) };
+        const start = request ? tailStart(data.messages, request) : 0;
+        if (start) {
+          data.messages = data.messages.slice(start);
+          data.truncatedHead = true;
+          lineRewritten = true;
+        }
+      } else if (record.command === "get_entries" && Array.isArray(data.entries)) {
+        const branch = piActiveBranch(data.entries, data.leafId);
+        const msgEntries = branch.filter((entry) => entry?.type === "message");
+        count = msgEntries.length;
+        if (session.piPending) {
+          data.pending = session.piPending;
+          lineRewritten = true;
+        }
+        if (request) {
+          const messages = msgEntries.map((entry) => entry.message);
+          if (data.pending) messages.push(data.pending);
+          const first = tailStart(messages, request);
+          data.entries = first ? branch.slice(msgEntries[first] ? branch.indexOf(msgEntries[first]) : branch.length) : branch;
+          if (first) {
+            data.truncatedHead = true;
+            if (data.entries.length) data.entries[0] = { ...data.entries[0], parentId: null };
+          }
+          lineRewritten = true;
+        }
+      }
+      if (!data.historyWatermark && Number.isFinite(count)) {
+        const watermark = historyWatermark(session, count);
+        if (watermark) {
+          data.historyWatermark = watermark;
           lineRewritten = true;
         }
       }
@@ -3371,7 +3401,7 @@ function handleChildRecord(session, line) {
   // Read before a persona's silent endings are taken off the record: `<pipi-noop/>` is one of them.
   if (record?.type === "message_end" && record.message?.role === "assistant") session.turnNoop = isNoopReply(messageText(record.message));
   if (record && session.persona) {
-    let rewritten = lineRewritten || Boolean(record.data?.historyWatermark);
+    let rewritten = lineRewritten;
     if (record.type === "agent_start" || record.type === "agent_end" || record.type === "agent_settled" || (record.type === "message_end" && record.message?.role === "user")) session.editingMessage = false;
     if (record.type === "message_end" && record.message?.role === "assistant") {
       if (session.editingMessage) {
@@ -3397,7 +3427,7 @@ function handleChildRecord(session, line) {
     }
     if (rewritten) line = JSON.stringify(record);
   }
-  if ((lineRewritten || (record?.type === "response" && record.data?.historyWatermark)) && !(record && session.persona)) line = JSON.stringify(record);
+  if (lineRewritten && !session.persona) line = JSON.stringify(record);
   const syncEvent = record ? emitOutputSync(session, record, line) : undefined;
   if (record) {
     observeRecord(session, record);
@@ -3775,16 +3805,18 @@ function observeWrite(session, line, writer) {
   // `lastActive` is the agent's own activity — a client polling `get_state` or
   // a daemon bookkeeping write must not pass for it. Only records coming out
   // of the process (observeRecord) move it.
-  if ((record.type === "get_messages" || record.type === "get_entries") && typeof record.id === "string" && Number.isFinite(record.tailMessages)) {
+  if (session.driver === "pi" && (record.type === "get_messages" || record.type === "get_entries") && typeof record.id === "string" && (Number.isFinite(record.tailTurns) || Number.isFinite(record.tailMessages))) {
     session.tailRequests ??= new Map();
-    session.tailRequests.set(record.id, Math.max(1, Math.floor(record.tailMessages)));
-    if (session.tailRequests.size > 32) session.tailRequests.delete(session.tailRequests.keys().next().value);
+    session.tailRequests.set(record.id, Number.isFinite(record.tailTurns)
+      ? { tailTurns: Math.max(1, Math.floor(record.tailTurns)) }
+      : { tailMessages: Math.max(1, Math.floor(record.tailMessages)) });
   }
   if (record.type === "extension_ui_response" && typeof record.id === "string") {
     removePendingDialog(session, record.id, writer, line);
     return;
   }
   if (SWITCHES_CONVERSATION.has(record.type) || record.type === "clone") {
+    resetLiveReplay(session, false);
     session.editRevision = (session.editRevision || 0) + 1;
     session.editingMessage = false;
     session.editBlocked = false;
@@ -7679,6 +7711,113 @@ async function readFull(handle, buffer, length, position) {
   return total;
 }
 
+const MAX_TAIL_BYTES = 4 * 1024 * 1024;
+const LARGE_INLINE_BYTES = 64 * 1024;
+
+async function readRange(handle, start, end) {
+  const buf = Buffer.allocUnsafe(end - start);
+  const got = await readFull(handle, buf, buf.length, start);
+  return buf.subarray(0, got);
+}
+
+async function previousLineStart(handle, start, floor) {
+  while (start > floor) {
+    const before = Math.max(floor, start - 64 * 1024);
+    const buf = await readRange(handle, before, start);
+    const lf = buf.lastIndexOf(10);
+    if (lf !== -1) return before + lf + 1;
+    start = before;
+  }
+  return floor;
+}
+
+async function externalizeTailMedia(block) {
+  if (!block || typeof block !== "object") return false;
+  let changed = false;
+  const mime = block.mimeType ?? block.media_type;
+  if (mime || block.type === "base64") {
+    for (const key of ["data", "blob"]) {
+      if (typeof block[key] !== "string" || block[key].length < LARGE_INLINE_BYTES) continue;
+      const cached = await materializeMediaCache(block[key], mime);
+      if (block.type === "audio" || block.type === "resource") {
+        block.type = "resource";
+        block.uri = cached.path;
+      } else {
+        block.cachePath = cached.path;
+      }
+      delete block[key];
+      changed = true;
+    }
+  }
+  for (const child of Object.values(block)) {
+    if (child && typeof child === "object" && await externalizeTailMedia(child)) changed = true;
+  }
+  return changed;
+}
+
+/** Project complete media lines only; pagination offsets always describe the original bytes, never the projection. */
+async function tailPage(handle, headEnd, end, eof, maxBytes, seekTurn = false) {
+  let start = end - Math.min(maxBytes, Math.max(0, end - headEnd));
+  let buf = await readRange(handle, start, end);
+  const endOffsetBytes = start + buf.length;
+  const firstLf = buf.indexOf(10);
+  const startsAtLine = start <= headEnd || (await readRange(handle, start - 1, start))[0] === 10;
+  let lineStart = startsAtLine ? start : firstLf < 0 ? endOffsetBytes : start + firstLf + 1;
+  let expanded = false;
+  if (!startsAtLine && buf.length && (firstLf >= 0 || endOffsetBytes === eof)) {
+    const before = await previousLineStart(handle, start, headEnd);
+    const lineEnd = firstLf < 0 ? endOffsetBytes : start + firstLf;
+    if (seekTurn || lineEnd - before >= MAX_TAIL_BYTES) {
+      const missing = await readRange(handle, before, start);
+      if (missing.length !== start - before) throw new Error("transcript changed while paging");
+      buf = Buffer.concat([missing, buf]);
+      start = lineStart = before;
+      expanded = true;
+    }
+  }
+  const ranges = [];
+  let shortened = false;
+  for (let at = 0; at < buf.length;) {
+    const lf = buf.indexOf(10, at);
+    const next = lf < 0 ? buf.length : lf;
+    const bytes = buf.subarray(at, next);
+    let text = bytes.toString("utf8");
+    if (bytes.length >= LARGE_INLINE_BYTES && start + at >= lineStart && (lf >= 0 || endOffsetBytes === eof) &&
+        (text.includes('"data"') || text.includes('"blob"'))) {
+      let entry;
+      try { entry = JSON.parse(text); } catch (error) {
+        // A live writer may not have finished its last JSONL record.
+        if (lf >= 0) throw error;
+      }
+      if (entry && await externalizeTailMedia(entry)) {
+        text = JSON.stringify(entry);
+        shortened = true;
+      }
+    }
+    ranges.push({ text: lf < 0 ? text : text + "\n", bytes: bytes.length });
+    at = next + 1;
+  }
+  let prefix;
+  if ((expanded || seekTurn) && start > headEnd) {
+    const messages = ranges.map(({ text }) => {
+      if (!text.trim()) return undefined;
+      try { return JSON.parse(text).message; } catch (error) {
+        if (text.endsWith("\n")) throw error;
+      }
+    });
+    if (!messages.some((_, i) => isCanonicalTurnBoundary(messages, i))) {
+      prefix = await tailPage(handle, headEnd, start, eof, maxBytes, true);
+    }
+  }
+  return {
+    ranges: prefix ? prefix.ranges.concat(ranges) : ranges,
+    shortened: shortened || prefix?.shortened,
+    tailOffsetBytes: prefix?.tailOffsetBytes ?? start,
+    lineStartBytes: prefix?.lineStartBytes ?? lineStart,
+    endOffsetBytes,
+  };
+}
+
 /**
  * Opens a transcript for the tail read. `PIPI_TEST_TAIL_READ_CHUNK` wraps the
  * handle so every `pread` answers at most that many bytes — what a network or
@@ -7730,7 +7869,7 @@ async function controlOp(conn, msg) {
         respondError(conn, id, "not a session file");
         return;
       }
-      const maxBytes = Math.max(4096, Math.min(Number(msg.maxBytes) || 256 * 1024, 4 * 1024 * 1024));
+      const maxBytes = Math.max(4096, Math.min(Number(msg.maxBytes) || 256 * 1024, MAX_TAIL_BYTES));
       await flushExternalFile(file);
       // Concurrent reads: a `FileHandle` keeps every byte of a 256 KB–4 MB tail
       // off the event loop, so other sessions keep streaming while this one pages.
@@ -7750,7 +7889,7 @@ async function controlOp(conn, msg) {
         const headRaw = headBuf.toString("utf8", 0, headBytes);
         const headNl = headRaw.indexOf("\n");
         if (headNl < 0) {
-          respond(conn, id, "read_file_tail", { headLine: headRaw, tailText: "", tailOffsetBytes: stat.size, totalBytes: stat.size, headEndBytes: stat.size, lineStartBytes: stat.size });
+          respond(conn, id, "read_file_tail", { headLine: headRaw, tailText: "", tailOffsetBytes: stat.size, totalBytes: stat.size, mtimeMs: stat.mtimeMs, headEndBytes: stat.size, lineStartBytes: stat.size });
           return;
         }
         const headLine = headRaw.slice(0, headNl);
@@ -7758,38 +7897,17 @@ async function controlOp(conn, msg) {
         // `endOffsetBytes` reads a window that ends before the file does: how a
         // long conversation pages further back without re-reading its tail.
         const endOffset = Number.isFinite(msg.endOffsetBytes) ? Math.max(0, Math.min(msg.endOffsetBytes, stat.size)) : stat.size;
-        const tailBytes = Math.min(maxBytes, Math.max(0, endOffset - headEnd));
-        const tailOffsetBytes = endOffset - tailBytes;
-        const tailBuf = Buffer.allocUnsafe(tailBytes);
-        const read = tailBytes ? await readFull(handle, tailBuf, tailBytes, tailOffsetBytes) : 0;
-        // Where this window really ends: the file may have been rewritten shorter
-        // since the stat, and reporting the stale end would page past a hole the
-        // client can never see.
-        const actualEndOffset = tailOffsetBytes + read;
-        // Where the window's first whole line begins. A window cut at an
-        // arbitrary byte holds one partial line first, and only this side knows
-        // its exact length: the client pages backward from `lineStartBytes`, so
-        // a line the window cut is never counted twice nor lost.
-        let startsAtLine = tailOffsetBytes === 0 || tailOffsetBytes === headEnd;
-        if (!startsAtLine && tailOffsetBytes > 0) {
-          const probe = Buffer.allocUnsafe(1);
-          const seen = (await handle.read(probe, 0, 1, tailOffsetBytes - 1)).bytesRead;
-          startsAtLine = seen === 1 && probe[0] === 0x0a;
-        }
-        const firstNl = read > 0 ? tailBuf.subarray(0, read).indexOf(0x0a) : -1;
-        const lineStartBytes = startsAtLine
-          ? tailOffsetBytes
-          : firstNl >= 0
-            ? tailOffsetBytes + firstNl + 1
-            : actualEndOffset;
+        const page = await tailPage(handle, headEnd, endOffset, stat.size, maxBytes);
         respond(conn, id, "read_file_tail", {
           headLine,
-          tailText: tailBuf.toString("utf8", 0, read),
-          tailOffsetBytes,
+          tailText: page.ranges.map((line) => line.text).join(""),
+          tailOffsetBytes: page.tailOffsetBytes,
           totalBytes: stat.size,
-          endOffsetBytes: actualEndOffset,
+          mtimeMs: stat.mtimeMs,
+          endOffsetBytes: page.endOffsetBytes,
           headEndBytes: headEnd,
-          lineStartBytes,
+          lineStartBytes: page.lineStartBytes,
+          ...(page.shortened ? { lineBytes: page.ranges.map((line) => line.bytes) } : {}),
         });
       } catch (error) {
         respondError(conn, id, error instanceof Error ? error.message : String(error));
@@ -7904,7 +8022,7 @@ async function controlOp(conn, msg) {
         conn.viewingSessions.add(session.id);
         markTurnOutputSeen(session);
       }
-      respond(conn, id, "attached", { session: sessionInfo(session) });
+      respond(conn, id, "attached", { session: sessionInfo(session), ...(session.liveReplayOverflowed ? { liveReplayOverflowed: true } : {}) });
       // A session with real content is the best guess for the next fresh one. An untouched
       // blank draft stays cold until the person actually uses it or moves conversations.
       if (!isBlankDraftSession(session)) warmPoolSoon(spec);

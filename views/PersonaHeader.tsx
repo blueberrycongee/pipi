@@ -1,8 +1,8 @@
-import { cleanup, computed, createAnimatedValue, effect, platform, reduceMotion, safeArea, Scroll, signal, Text, untracked, View, windowSize, type ViewRef, type ViewStyle } from "nsh";
+import { cleanup, computed, createAnimatedValue, effect, platform, reduceMotion, Scroll, signal, Text, untracked, View, windowSize, type ViewRef, type ViewStyle } from "nsh";
 import { Button as BaseButton, Input, Popover } from "nsh/base";
 import { tr } from "../lib/i18n";
 import type { CoatId } from "../mascot/geometry";
-import { centeredBoxLeftInSafeSpan, paneTopInset, TITLE_BAR_HEIGHT, topChromeSafeSpans, VEIL_HEIGHT_PERSONA } from "../lib/layout";
+import { centeredBoxLeftInSafeSpan, hapticLight, paneTopInset, TITLE_BAR_HEIGHT, topChromeSafeSpans, VEIL_HEIGHT_PERSONA } from "../lib/layout";
 import { glassDuringResize } from "../lib/resize";
 import type { DaemonSession } from "../pi/daemon";
 
@@ -55,12 +55,10 @@ const identityHeight = () => AVATAR_SIZE + AVATAR_OVERLAP + uiRowHeight(NAME_HEI
  * title, as a contact is in Messages, not a second row under it.
  */
 const ON_BAR = !platform.desktop;
-const BAR_TOP = 8;
-const BAR_HEIGHT = 44;
-const headerHeight = () => (ON_BAR ? BAR_HEIGHT : identityHeight());
-const headerTop = (inset?: number) => (ON_BAR ? safeArea().top + BAR_TOP : (inset ?? paneTopInset()) + HEADER_TOP);
+const headerHeight = () => identityHeight();
+const headerTop = (inset?: number) => (inset ?? paneTopInset()) + HEADER_TOP;
 
-/** Room a persona conversation leaves below the 44pt strip line for the floating identity and top veil. */
+/** Room a persona conversation leaves below the phone bar, or below the desktop floating identity and top veil. */
 export function personaHeaderClearance() {
   return ON_BAR ? 12 : VEIL_HEIGHT_PERSONA - TITLE_BAR_HEIGHT;
 }
@@ -343,6 +341,120 @@ export function PersonaPanelContent(props: {
 }
 
 /**
+ * The phone bar's Super Agent identity: one embeddable Liquid Glass capsule,
+ * constrained by the flex slot `ConversationBar` gives it rather than by its
+ * own absolute position. A press is the direct door to Memory & Persona; the
+ * quiet dot says the agent is running without spending a word or shifting width.
+ */
+export function MobilePersonaCapsule(props: {
+  persona?: () => PersonaHeaderSession | undefined;
+  working?: () => boolean;
+  listening?: boolean | (() => boolean);
+  onPress?: () => void;
+}) {
+  const persona = () => props.persona?.() ?? activePersonaSession();
+  const title = () => persona()?.title || "Pip";
+  const layerActive = LayerActive();
+  const surfaceActive = SurfaceActiveContext().active;
+  const listeningAllowed = () => (props.listening === undefined ? true : typeof props.listening === "function" ? props.listening() : props.listening);
+  const working = () => {
+    if (props.working?.()) return true;
+    const current = persona();
+    const live = current?.id ? daemonSessionOfId(current.id) : undefined;
+    const status = live?.status ?? current?.status;
+    return (
+      status === "working" ||
+      status === "blocked" ||
+      live?.starting === true ||
+      live?.stopping === true ||
+      current?.starting === true ||
+      current?.stopping === true
+    );
+  };
+  const silenced = () =>
+    !Boolean(persona()) ||
+    reduceMotion() ||
+    !appForeground() ||
+    !layerActive() ||
+    !surfaceActive() ||
+    currentView().name === "settings" ||
+    !listeningAllowed();
+  const canListen = computed(() => !silenced() && !working() && pipListeningCompanion());
+  const listening = useListeningCompanion({
+    canListen,
+    hardStop: () => silenced() || !pipListeningCompanion(),
+    working,
+    compact: true,
+    probeLabel: "persona-header-listening",
+    noteSize: () => 10,
+    noteRise: () => -8,
+    noteAnchor: () => ({ left: 34, top: -3 }),
+  });
+
+  const press = props.onPress
+    ? () => {
+        hapticLight();
+        props.onPress?.();
+      }
+    : undefined;
+  const actionLabel = () => `${title()} — ${tr("Memory & Persona", "记忆与设定")}`;
+  const runningLabel = () => (working() ? tr("Working", "正在处理") : undefined);
+
+  return (
+    <If when={Boolean(persona())}>
+      <View testID="persona-header" class="pointer-events-none min-w-0 max-w-full shrink items-center">
+        <View testID="persona-header-hitarea" class="pointer-events-auto min-w-0 max-w-full shrink rounded-full">
+          <View
+            testID="persona-header-capsule"
+            role={press ? "button" : undefined}
+            accessibilityLabel={press ? actionLabel() : title()}
+            accessibilityState={{ busy: working() }}
+            onPress={press}
+            hitSlop={4}
+            ios={LIQUID_GLASS_IOS}
+            android={LIQUID_GLASS_ANDROID}
+            class={`h-11 min-w-0 max-w-full shrink flex-row items-center gap-2 overflow-hidden rounded-full pl-1.5 pr-3 ${LIQUID_GLASS_SURFACE} ${PRESS} ${FOCUS_RING} ${
+              press ? "active:scale-[0.96] motion-reduce:active:scale-100" : ""
+            }`}
+            style={LIQUID_GLASS_STYLE}
+          >
+            <View testID="persona-header-avatar-frame" class="relative size-8 shrink-0 overflow-hidden rounded-full">
+              <View class="size-full items-center justify-center" style={listening.swayStyle()}>
+                <PersonaAvatar
+                  avatar={() => persona()?.avatar}
+                  coat={() => personaCoatOf(persona())}
+                  size={persona()?.avatar ? 32 : 25}
+                  mood={working() ? "work" : "idle"}
+                  still
+                  testID="persona-header-avatar"
+                />
+              </View>
+              <If when={listening.mounted()}>
+                <ListeningNoteCanvas testID="persona-header-listening-note" size={10} style={listening.noteStyle()} />
+              </If>
+            </View>
+            <Text
+              maxFontSizeMultiplier={1.4}
+              adjustsFontSizeToFit
+              minimumFontScale={0.78}
+              class={`min-w-0 shrink truncate ${uiType("sm")} font-medium text-foreground`}
+            >
+              {title()}
+            </Text>
+            <View
+              testID={working() ? "persona-header-working" : undefined}
+              accessibilityLabel={runningLabel()}
+              class="size-1.5 shrink-0 rounded-full bg-brand"
+              style={{ opacity: working() ? 1 : 0 }}
+            />
+          </View>
+        </View>
+      </View>
+    </If>
+  );
+}
+
+/**
  * The personal agent's identity floating over its conversation: its avatar
  * standing over a slim Liquid Glass name plate. In the main conversation
  * (`drawer`) it opens and closes the Super Agent's side drawer — the identity
@@ -373,6 +485,10 @@ export function PersonaHeader(props: {
   /** Notifies the enclosing `TopChrome` when the pointer enters or leaves the floating identity. */
   onHoverChange?: (hovered: boolean) => void;
 }) {
+  // A phone's identity is inline in `ConversationBar` (`MobilePersonaCapsule`),
+  // never this second absolutely positioned layer under it.
+  if (ON_BAR) return null;
+
   const panelOpen = signal(false);
   const hovered = signal(false);
   const hoverAmount = createAnimatedValue(0);
@@ -415,7 +531,7 @@ export function PersonaHeader(props: {
     probeLabel: "persona-header-listening",
     noteSize: () => 10,
     noteRise: () => -8,
-    noteAnchor: () => ({ left: ON_BAR ? 34 : AVATAR_SIZE - 10, top: -3 }),
+    noteAnchor: () => ({ left: AVATAR_SIZE - 10, top: -3 }),
   });
 
   const driveHover = (on: boolean) => {
@@ -476,49 +592,8 @@ export function PersonaHeader(props: {
   });
 
   /** The identity itself: on mobile a bar-riding glass pill; on desktop the avatar standing over its name plate, and in a split the panel's chevron beside the name. */
+
   const renderCapsule = () => {
-    if (ON_BAR) {
-      return (
-        <BaseButton
-          testID="persona-header-capsule"
-          accessibilityLabel={props.drawer ? tr("Super Agent Panel", "Super Agent 面板") : tr("Edit Super Agent", "编辑 Super Agent")}
-          onPress={props.drawer ? () => setPersonaDrawerOpen(!personaDrawerOpen()) : undefined}
-          class={`pointer-events-auto relative h-11 max-w-56 flex-row items-center rounded-full pl-1.5 pr-2.5 ${PRESS} active:scale-[0.96] motion-reduce:active:scale-100`}
-        >
-          <View
-            ios={LIQUID_GLASS_IOS}
-            android={LIQUID_GLASS_ANDROID}
-            class={`pointer-events-none absolute inset-0 overflow-hidden rounded-full ${LIQUID_GLASS_SURFACE}`}
-            style={LIQUID_GLASS_STYLE}
-          />
-          <View
-            testID="persona-header-avatar-frame"
-            class="relative size-8 shrink-0 overflow-hidden rounded-full border-[0.5px] border-hairline/70 bg-card/80 dark:bg-card/72"
-            style={{ transform: [{ translateY: avatarLift }, { scale: avatarScale }] }}
-          >
-            <View class="size-full items-center justify-center" style={playful() ? undefined : headerListening.swayStyle()}>
-              <PersonaAvatar
-                avatar={() => persona()?.avatar}
-                coat={coat}
-                size={photo() ? 32 : 25}
-                mood={playful() ? "happy" : "idle"}
-                still={!playful()}
-                testID="persona-header-avatar"
-              />
-            </View>
-            <If when={headerListening.mounted()}>
-              <ListeningNoteCanvas testID="persona-header-listening-note" size={10} style={headerListening.noteStyle()} />
-            </If>
-          </View>
-          <Text class={`max-w-44 truncate pl-2 pr-1.5 text-center ${uiType("sm")} font-medium text-foreground`}>{title()}</Text>
-          <If when={!props.drawer}>
-            <View testID="persona-header-chevron" class="size-4 shrink-0 items-center justify-center" style={{ transform: [{ rotate: chevronRotate }] }}>
-              <Icon name="chevronDown" size={11} tone="subtle" />
-            </View>
-          </If>
-        </BaseButton>
-      );
-    }
     return (
       <BaseButton
         testID="persona-header-capsule"

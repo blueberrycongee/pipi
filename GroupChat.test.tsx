@@ -1,7 +1,7 @@
 import { expect, open, test } from "nsh/test";
 import { signal } from "nsh";
 import { GroupAvatar } from "./views/GroupAvatar";
-import { GroupCreateDialog, groupCreateOpen } from "./views/GroupCreateDialog";
+import { closeCreate, createSheetOpen } from "./views/create-sheet";
 import { GroupChat } from "./views/GroupChat";
 import { groups, setGroupList, upsertGroup, appendGroupMessage, removeGroup } from "./store/groups";
 import type { GroupRecord, GroupMessage } from "./pi/daemon";
@@ -21,12 +21,12 @@ test("GroupAvatar renders composite avatars for 1-4+ members", () => {
   expect(() => <GroupAvatar members={[]} size={44} />).not.toThrow();
 });
 
-test("GroupCreateDialog opens and closes via signal", () => {
-  expect(groupCreateOpen()).toBe(false);
-  groupCreateOpen.set(true);
-  expect(groupCreateOpen()).toBe(true);
-  groupCreateOpen.set(false);
-  expect(groupCreateOpen()).toBe(false);
+test("the create sheet opens and closes via its one signal", () => {
+  expect(createSheetOpen()).toBe(false);
+  createSheetOpen.set(true);
+  expect(createSheetOpen()).toBe(true);
+  closeCreate();
+  expect(createSheetOpen()).toBe(false);
 });
 
 test("group store manages group lifecycle", () => {
@@ -306,13 +306,15 @@ test("group chat works end to end on the scripted daemon", async () => {
     },
   });
 
-  await app.waitFor("id:sidebar-group-add");
-  await app.press("id:sidebar-group-add");
-  await app.waitFor("id:group-create-name-input");
-  await app.type("id:group-create-name-input", "Launch Room");
-  await app.press("id:group-create-member-default");
-  await app.press("id:group-create-member-researcher");
-  await app.press("id:group-create-submit");
+  await app.waitFor("id:sidebar-create");
+  await app.press("id:sidebar-create");
+  await app.waitFor("id:create-sheet");
+  await app.press("id:create-option-agent-default");
+  await app.press("id:create-option-agent-researcher");
+  await app.waitFor("id:create-group-name");
+  await app.clear("id:create-group-name");
+  await app.type("id:create-group-name", "Launch Room");
+  await app.press("id:create-submit");
   await app.waitFor("id:group-chat");
 
   await app.type("id:group-composer-input", "hello group");

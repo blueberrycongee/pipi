@@ -9,7 +9,10 @@ import {
   agentNeedsReader,
   agentSubtitle,
   orderAgents,
+  parsePreviewMarkdown,
+  plainPreviewText,
   type AgentRowSummary,
+  type PreviewMarkdownSpan,
 } from "./mobile/home-rows";
 import type { DaemonSession } from "./pi/daemon";
 import { MOBILE_COMPOSER_MIN_INSET, mobileComposerFieldMetrics } from "./views/Composer";
@@ -47,6 +50,100 @@ const row = (partial: Partial<AgentRowSummary> & { key: string }): AgentRowSumma
   workingSubtasks: 0,
   time: 0,
   ...partial,
+});
+
+const previewText = (spans: readonly PreviewMarkdownSpan[]) => spans.map((span) => span.text).join("");
+const previewSpan = (spans: readonly PreviewMarkdownSpan[], text: string) => spans.find((span) => span.text.includes(text));
+
+test("mobile preview Markdown becomes inline spans for bold, italic, code, and strike", () => {
+  const source = "plain **bold** *em* `code` ~~gone~~ __strong__ _under_";
+  const spans = parsePreviewMarkdown(source);
+  expect(previewText(spans)).toBe("plain bold em code gone strong under");
+  expect(plainPreviewText(source)).toBe("plain bold em code gone strong under");
+  expect(previewSpan(spans, "bold")?.bold).toBe(true);
+  expect(previewSpan(spans, "em")?.italic).toBe(true);
+  expect(previewSpan(spans, "code")?.code).toBe(true);
+  expect(previewSpan(spans, "gone")?.strike).toBe(true);
+  expect(previewSpan(spans, "strong")?.bold).toBe(true);
+  expect(previewSpan(spans, "under")?.italic).toBe(true);
+  expect(previewText(spans)).not.toContain("**");
+  expect(previewText(spans)).not.toContain("`");
+  expect(previewText(spans)).not.toContain("~~");
+});
+
+test("mobile preview links and images show only their labels, even when an old host clipped a destination", () => {
+  const fileLink = plainPreviewText("See [remote-host.mjs](file:///Users/blueberrycongee/remote-host.mjs) now");
+  const httpsLink = plainPreviewText("See [docs](https://example.com/manual) now");
+  expect(fileLink).toBe("See remote-host.mjs now");
+  expect(httpsLink).toBe("See docs now");
+  expect(plainPreviewText("Image ![architecture](https://example.com/a.png) done")).toBe("Image architecture done");
+  expect(plainPreviewText("Image ![](https://example.com/a.png) done")).toBe("Image [Image] done");
+
+  const clipped = plainPreviewText("[remote-host.mjs](file:///Users/blueberrycongee/… · Second Mac");
+  expect(clipped).toBe("remote-host.mjs… · Second Mac");
+  expect(plainPreviewText("[remote-host.mjs… · Second Mac")).toBe("remote-host.mjs… · Second Mac");
+  for (const text of [fileLink, httpsLink, clipped]) {
+    expect(text).not.toContain("file://");
+    expect(text).not.toContain("https://");
+    expect(text).not.toContain("](");
+  }
+});
+
+test("mobile preview preprocessing drops protocol residue, headings, quotes, lists, rules, comments, and code fences", () => {
+  const source = [
+    "<pipi-event kind=\"test\">hidden protocol</pipi-event>",
+    "<no-reply/>",
+    "### Heading",
+    "> quoted words",
+    "- first item",
+    "1. second item",
+    "---",
+    "```ts",
+    "const answer = 42;",
+    "```",
+    "<!-- secret -->",
+    "visible end",
+  ].join("\n");
+  const plain = plainPreviewText(source);
+  expect(plain).toBe("Heading quoted words first item second item const answer = 42; visible end");
+  expect(plain).not.toContain("pipi-");
+  expect(plain).not.toContain("no-reply");
+  expect(plain).not.toContain("secret");
+  expect(plain).not.toContain("```");
+  expect(plain).not.toContain("###");
+});
+
+test("mobile preview closes or strips truncation-broken inline Markdown without residue", () => {
+  const bold = parsePreviewMarkdown("done **foo…");
+  expect(previewText(bold)).toBe("done foo…");
+  expect(previewSpan(bold, "foo")?.bold).toBe(true);
+
+  const code = parsePreviewMarkdown("run `bar…");
+  expect(previewText(code)).toBe("run bar…");
+  expect(previewSpan(code, "bar")?.code).toBe(true);
+
+  const strike = parsePreviewMarkdown("drop ~~baz…");
+  expect(previewText(strike)).toBe("drop baz…");
+  expect(previewSpan(strike, "baz")?.strike).toBe(true);
+
+  expect(plainPreviewText("tail **")).toBe("tail");
+  expect(plainPreviewText("tail `")).toBe("tail");
+  expect(plainPreviewText("tail ~~")).toBe("tail");
+  expect(plainPreviewText("tail ~")).toBe("tail");
+
+  const remoteLine = agentSubtitle(row({ key: "remote", remote: true, hostName: "Second Mac", preview: "done **foo…" }), { multiHost: true });
+  expect(remoteLine.previewText).toBe("done **foo…");
+  expect(remoteLine.hostSuffix).toBe(" · Second Mac");
+  const remoteSpans = parsePreviewMarkdown(remoteLine.previewText ?? "");
+  if (remoteLine.hostSuffix) remoteSpans.push({ text: remoteLine.hostSuffix });
+  expect(previewText(remoteSpans)).toBe("done foo… · Second Mac");
+  expect(remoteSpans.at(-1)?.bold).toBeUndefined();
+
+  for (const plain of [previewText(bold), previewText(code), previewText(strike)]) {
+    expect(plain).not.toContain("**");
+    expect(plain).not.toContain("`");
+    expect(plain).not.toContain("~~");
+  }
 });
 
 test("a row says one thing: what waits on the reader outranks what merely runs", () => {

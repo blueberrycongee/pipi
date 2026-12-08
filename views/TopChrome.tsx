@@ -250,7 +250,7 @@ function DocPill(props: { pane: "primary" | "split"; path: () => string | undefi
         <View testID="doc-pill-dirty" accessibilityLabel={tr("Unsaved changes", "未保存的更改")} class="size-1.5 shrink-0 rounded-full bg-brand" />
       </If>
       <If when={!isSplit && tabCount() > 1}>
-        <View testID="session-pill-tab-count" class="shrink-0 flex-row items-center gap-1 rounded-full bg-muted/75 px-1.5 py-0.5">
+        <View testID="session-pill-tab-count" class="pointer-events-none absolute opacity-0 shrink-0 flex-row items-center gap-1 rounded-full bg-muted/75 px-1.5 py-0.5">
           <Text class={`${uiType("2xs")} font-medium tabular-nums text-muted-foreground`}>{tabCount()}</Text>
           <If when={otherTabWorking()}>
             <View testID="session-pill-other-working" class="size-1.5 rounded-full bg-brand" />

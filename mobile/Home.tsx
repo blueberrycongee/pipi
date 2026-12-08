@@ -1,4 +1,4 @@
-import { computed, platform, safeArea, Scroll, Text, View } from "nsh";
+import { computed, platform, safeArea, Scroll, signal, Text, View } from "nsh";
 import { ContextMenu } from "nsh/base";
 import type { MenuButtonItem } from "nsh/base";
 import { relativeTime } from "../lib/format";
@@ -27,10 +27,18 @@ import { Icon } from "../ui/Icon";
 import { FOCUS_RING } from "../ui/styles";
 import { confirmDeletePersonalAgent } from "../views/PersonaDelete";
 import { PersonaAvatar } from "../views/PersonaAvatar";
-import { openPersonaCreate } from "../views/PersonaCreateDialog";
+import { openCreate } from "../views/create-sheet";
 import { personaEntries, type PersonaListEntry } from "../views/PipRow";
 import { chooseActionSheet } from "./ActionMenu";
-import { agentNeedsReader, agentSubtitle, orderAgents, type AgentRowSummary } from "./home-rows";
+import {
+  agentNeedsReader,
+  agentSubtitle,
+  orderAgents,
+  parsePreviewMarkdown,
+  plainPreviewText,
+  type AgentRowSummary,
+  type PreviewMarkdownSpan,
+} from "./home-rows";
 import { hostItems } from "./hosts";
 import { linkStateText, BigButton } from "./kit";
 import { openConversation, openOnHost } from "./nav";
@@ -165,10 +173,30 @@ function selectPersonaAction(entry: PersonaListEntry, action: string | undefined
   }
 }
 
+function previewSpanClass(span: PreviewMarkdownSpan): string | undefined {
+  const cls = [
+    span.bold ? "font-semibold text-foreground/90" : "",
+    span.italic ? "italic" : "",
+    span.code ? "font-mono text-foreground/85" : "",
+    span.strike ? "line-through" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+  return cls || undefined;
+}
+
 /** A Super Agent's row: a 52pt avatar and exactly two lines — its name, and what it is doing now. */
 function SuperAgentRow(props: { row: () => AgentRow; last: () => boolean }) {
   const row = () => props.row();
   const subtitle = () => agentSubtitle(row(), { multiHost: hostItems().length >= 2 });
+  const subtitleInfo = (): { line: ReturnType<typeof agentSubtitle>; spans?: PreviewMarkdownSpan[]; plain: string } => {
+    const line = subtitle();
+    if (line.emphasis !== "muted") return { line, plain: line.text };
+    const body = line.previewText ?? line.text;
+    const spans = parsePreviewMarkdown(body);
+    if (line.hostSuffix) spans.push({ text: line.hostSuffix });
+    return { line, spans, plain: `${plainPreviewText(body)}${line.hostSuffix ?? ""}` };
+  };
   const words = () =>
     subtitle().emphasis === "warning"
       ? "text-warning font-medium"
@@ -185,7 +213,7 @@ function SuperAgentRow(props: { row: () => AgentRow; last: () => boolean }) {
     <View
       testID={`home-agent-${row().remote ? `remote-${row().hostId ?? row().key}` : (row().personaId ?? row().key)}`.replace(/[^a-zA-Z0-9_-]/g, "-")}
       role="button"
-      accessibilityLabel={`${row().title}, ${subtitle().text}`}
+      accessibilityLabel={`${row().title}, ${subtitleInfo().plain}`}
       onPress={() => {
         hapticLight();
         row().open();
@@ -200,10 +228,10 @@ function SuperAgentRow(props: { row: () => AgentRow; last: () => boolean }) {
             }
           : undefined
       }
-      class={`flex-row items-center gap-3.5 pl-4 transition-colors duration-150 ease-out-quint motion-reduce:transition-none ${FOCUS_RING} active:bg-foreground/5`}
+      class={`flex-row min-h-[76px] items-center gap-3 py-3 pl-4 transition-colors duration-150 ease-out-quint motion-reduce:transition-none ${FOCUS_RING} active:bg-foreground/5`}
     >
       <View
-        class={`size-[52px] shrink-0 items-center justify-center overflow-hidden rounded-full ${row().remote ? "bg-secondary" : "bg-brand-soft"} ${row().offline ? "opacity-55" : ""}`}
+        class={`size-[52px] shrink-0 items-center justify-center overflow-hidden rounded-full ${row().avatar ? "border-[0.5px] border-foreground/10" : "bg-secondary/80"} ${row().offline ? "opacity-55" : ""}`}
       >
         <If
           when={row().remote}
@@ -211,28 +239,34 @@ function SuperAgentRow(props: { row: () => AgentRow; last: () => boolean }) {
             <PersonaAvatar
               avatar={() => row().avatar}
               coat={() => row().coat}
-              size={36}
+              size={row().avatar ? 52 : 40}
               mood={atWork() ? "work" : "idle"}
               still={!atWork()}
             />
           }
         >
-          <Pip size={30} coat={row().coat} mood={atWork() ? "work" : "idle"} still />
+          <Pip size={40} coat={row().coat} mood={atWork() ? "work" : "idle"} still />
         </If>
       </View>
       <View
-        class={`min-h-[72px] min-w-0 flex-1 justify-center gap-1 py-3 pr-4 ${props.last() ? "" : "border-b-[0.5px] border-hairline"}`}
+        class={`min-w-0 flex-1 self-stretch justify-center gap-1 pr-4 ${props.last() ? "" : "border-b-[0.5px] border-hairline"}`}
       >
         <View class={isAccessibilityTextSize() ? "gap-0.5" : "flex-row items-baseline gap-2"}>
-          <Text class={`min-w-0 flex-1 ${isAccessibilityTextSize() ? "line-clamp-3" : "line-clamp-2"} text-[16px] font-semibold text-foreground`}>
+          <Text class={`min-w-0 flex-1 ${isAccessibilityTextSize() ? "line-clamp-3" : "line-clamp-2"} text-[17px] leading-[22px] font-semibold text-foreground`}>
             {row().title}
           </Text>
           <If when={row().time > 0}>
-            <Text class="shrink-0 text-xs tabular-nums text-subtle">{relativeTime(row().time, Date.now(), activeLanguage())}</Text>
+            <Text class="shrink-0 text-[14px] tabular-nums text-subtle">{relativeTime(row().time, Date.now(), activeLanguage())}</Text>
           </If>
         </View>
         <View class="flex-row items-center gap-2">
-          <Text class={`min-w-0 flex-1 line-clamp-2 text-sm ${words()}`}>{subtitle().text}</Text>
+          <Text class={`min-w-0 flex-1 line-clamp-2 text-[15px] leading-[20px] ${words()}`}>
+            {(() => {
+              const info = subtitleInfo();
+              if (!info.spans) return info.line.text;
+              return info.spans.map((span) => <Text class={previewSpanClass(span)}>{span.text}</Text>);
+            })()}
+          </Text>
           <If when={row().unread > 0}>
             <CountBadge count={row().unread} tone={badgeTone()} />
           </If>
@@ -289,6 +323,7 @@ function LinkStateLine() {
 export function Home(props: { onOpenSettings: () => void }) {
   const rows = computed(() => orderAgents([...localRows(), ...remoteRows()]));
   const ready = () => sidecarPhase().name === "ready";
+  const compactTitle = signal(false);
 
   return (
     <View testID="mobile-home" class="relative flex-1 bg-background">
@@ -301,7 +336,14 @@ export function Home(props: { onOpenSettings: () => void }) {
           paddingRight: safeArea().right,
         }}
         keyboardShouldPersistTaps="handled"
+        onScroll={(event) => compactTitle.set(event.offset.y > 48)}
       >
+        <View class="px-5 pb-2.5 pt-1">
+          <Text class="text-[34px] font-bold leading-[41px] tracking-tight text-foreground" maxFontSizeMultiplier={1.35} role="header">
+            {tr("pipi", "pipi")}
+          </Text>
+          <LinkStateLine />
+        </View>
         <If
           when={rows().length > 0}
           else={
@@ -315,7 +357,7 @@ export function Home(props: { onOpenSettings: () => void }) {
                   <BigButton
                     testID="home-create-agent"
                     label={tr("Create a Super Agent", "新建 Super Agent")}
-                    onPress={openPersonaCreate}
+                    onPress={() => openCreate()}
                   />
                 </View>
               </View>
@@ -334,25 +376,25 @@ export function Home(props: { onOpenSettings: () => void }) {
         floating
         testID="home-header"
         title={tr("pipi", "pipi")}
-        subtitle={<LinkStateLine />}
+        compact={compactTitle()}
         trailing={
-          <View class="flex-row items-center gap-2">
-            <GlassButton
-              testID="home-persona-add"
-              icon="plus"
-              size="sm"
-              label={tr("New Super Agent", "新建 Super Agent")}
-              onPress={openPersonaCreate}
-            />
+          <View class="flex-row items-center gap-2.5">
             <GlassButton
               testID="home-settings"
               icon="gear"
-              size="sm"
               label={tr("Settings", "设置")}
+              style={{ width: 40, height: 40 }}
               onPress={() => {
                 hapticLight();
                 props.onOpenSettings();
               }}
+            />
+            <GlassButton
+              testID="home-persona-add"
+              icon="plus"
+              label={tr("New Super Agent", "新建 Super Agent")}
+              style={{ width: 40, height: 40 }}
+              onPress={() => openCreate()}
             />
           </View>
         }

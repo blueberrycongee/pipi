@@ -15,6 +15,7 @@ import {
   newSession,
   onPersonalAgentCleanup,
   onStoreTeardown,
+  openGroupChat,
   personalAgents,
   sessionState,
   setDraft,
@@ -67,6 +68,11 @@ export type SplitTarget =
   | {
       kind: "doc";
       path: string;
+    }
+  | {
+      kind: "group";
+      groupId: string;
+      title?: string;
     };
 
 export interface SplitPaneState {
@@ -158,7 +164,9 @@ export function setSplitLiveSession(reader: SplitLiveSessionReader | undefined) 
 }
 
 export function splitTargetKey(target: SplitTarget): string {
-  return target.kind === "doc" ? `doc:${target.path}` : `chat:${target.file || target.ref}`;
+  if (target.kind === "doc") return `doc:${target.path}`;
+  if (target.kind === "group") return `group:${target.groupId}`;
+  return `chat:${target.file || target.ref}`;
 }
 
 export function focusPane(pane: FocusedPane) {
@@ -188,6 +196,7 @@ export function refreshWorkspaceBounds(): Promise<WorkspaceBounds | null> {
 function isPrimarySurface(target: SplitTarget): boolean {
   const v = untracked(currentView);
   if (target.kind === "doc") return v.name === "doc" && v.docId === target.path;
+  if (target.kind === "group") return v.name === "group" && v.groupId === target.groupId;
   if (v.name !== "chat") return false;
   const activeFile = untracked(sessionState)?.sessionFile ?? untracked(currentDaemonSession)?.file;
   const activeDaemon = untracked(currentDaemonId);
@@ -236,6 +245,7 @@ export function isTabInSplit(tab: OpenTab): boolean {
   const cur = split();
   if (!cur) return false;
   if (cur.target.kind === "doc") return tab.kind === "doc" && tab.ref === cur.target.path;
+  if (cur.target.kind === "group") return false;
   if (tab.kind !== "chat" || isDraftRef(tab.ref)) return false;
   const live = liveSession();
   const liveMatches = live !== undefined && live.key === (cur.target.file || cur.target.ref);
@@ -334,6 +344,11 @@ export function promoteSplitToPrimary(liveRef?: SplitPromoteRef) {
   if (target.kind === "doc") {
     closeSplit();
     openDocTab(target.path, { newTab: true });
+    return;
+  }
+  if (target.kind === "group") {
+    closeSplit();
+    openGroupChat(target.groupId);
     return;
   }
   const live = untracked(liveSession);

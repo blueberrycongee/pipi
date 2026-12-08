@@ -162,7 +162,7 @@ test("daemonSessionScanIndex flushes dirty entries and releases after PIPI_DAEMO
   fs.writeFileSync(
     snapPath,
     JSON.stringify({
-      version: 4,
+      version: 5,
       savedAt: Date.now(),
       files: {
         [sessFile]: {

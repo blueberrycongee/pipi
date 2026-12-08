@@ -1,5 +1,5 @@
 import { open } from "nsh/test";
-import type { ViewLayout } from "nsh/test";
+import type { App, ViewLayout } from "nsh/test";
 import { nativeComputerTest } from "./dev/mobile-test";
 
 const bottom = (view: ViewLayout) => view.y + view.height;
@@ -7,6 +7,11 @@ const right = (view: ViewLayout) => view.x + view.width;
 const centerY = (view: ViewLayout) => view.y + view.height / 2;
 const visible = (view: ViewLayout | null): view is ViewLayout =>
   !!view && !view.hidden && !view.clipped && view.height > 0 && view.width > 0;
+
+async function sendComposer(app: App) {
+  await app.waitFor("id:composer-send", { timeout: 10_000 });
+  await app.press("id:composer-send");
+}
 
 async function verifyKeyboardLayout(persona: boolean) {
   const app = await open("./dev/MobileKeyboardApp.tsx", { network: "live", locale: "en-US" });
@@ -25,7 +30,7 @@ async function verifyKeyboardLayout(persona: boolean) {
     await app.waitFor("text:What are we building?");
   }
   await app.type("label:Message", "Please check the latest build");
-  await app.submit("label:Message");
+  await sendComposer(app);
   const reply = "text:/^You said: Please check the latest build$/i";
   await app.waitFor(reply, { timeout: 20_000 });
   await app.press("id:keyboard-test-dismiss");
@@ -44,7 +49,7 @@ async function verifyKeyboardLayout(persona: boolean) {
       viewport: app.layout("id:keyboard-test-viewport"),
       header: app.layout("id:chat-back"),
       reply: app.layout(reply),
-      composer: app.layout(persona ? "id:composer-message-bar" : "id:composer-docked"),
+      composer: app.layout("id:composer-docked"),
       field: app.layout("id:mobile-composer-field"),
       input: app.layout("id:mobile-composer-field >> label:Message"),
       send: app.layout("id:composer-send"),
@@ -58,8 +63,8 @@ async function verifyKeyboardLayout(persona: boolean) {
           bottom(window) - bottom(viewport) > 100 &&
           visible(header) && visible(reply) && visible(composer) && visible(field) && visible(input) && visible(send) && visible(add) &&
           reply.y >= bottom(header) && bottom(reply) <= composer.y &&
-          input.y >= composer.y && add.y >= composer.y && add.width >= 44 && add.height >= 44 &&
-          Math.abs(field.height - add.height) <= 1 && Math.abs(centerY(field) - centerY(add)) <= 1 &&
+          input.y >= composer.y && add.y >= composer.y && add.width === 40 && add.height === 40 &&
+          Math.abs(bottom(field) - bottom(add)) <= 1 &&
           Math.abs(centerY(input) - centerY(field)) <= 1 &&
           send.x >= field.x && right(send) <= right(field) + 1 &&
           send.y >= field.y && bottom(send) <= bottom(field) + 1 &&
@@ -80,17 +85,18 @@ async function verifyKeyboardLayout(persona: boolean) {
     const window = app.layout("id:keyboard-test-window");
     return visible(window) && window.height > window.width;
   });
+  let attachmentSheet: { title?: string | null; buttons?: string[]; sheet?: boolean } | undefined;
+  app.onDialog((dialog) => {
+    attachmentSheet = { title: dialog.title, buttons: dialog.buttons, sheet: dialog.sheet };
+    return null;
+  });
   await app.press("id:composer-add");
-  await app.waitFor("id:composer-options-sheet");
-  console.log("keyboard layout verified: sheet");
+  await app.waitUntil(() => attachmentSheet !== undefined);
+  if (!attachmentSheet?.sheet || attachmentSheet.buttons?.length !== 3 || app.shows("id:composer-options-sheet")) {
+    throw new Error(`plus must open only the compact attachment sheet: ${JSON.stringify(attachmentSheet)}`);
+  }
+  console.log("keyboard layout verified: compact attachment sheet");
   await app.wait(3500);
-  await app.press("id:composer-option-model");
-  await app.press("text:Claude Haiku 4.5");
-  await app.waitFor("id:composer-option-model >> text:Claude Haiku 4.5");
-  await app.press("id:composer-option-mode");
-  await app.press("id:composer-mode-queue");
-  await app.waitFor("id:composer-option-mode >> text:Queue");
-  await app.press("label:Close");
   await app.clear("label:Message");
   const restHeight = app.layout("label:Message")?.height ?? 0;
   await app.paste("label:Message", { text: "Please run the slow check. ".repeat(18).trim() });
@@ -102,7 +108,7 @@ async function verifyKeyboardLayout(persona: boolean) {
   });
   await app.clear("label:Message");
   await app.type("label:Message", "slow check");
-  await app.submit("label:Message");
+  await sendComposer(app);
   await app.waitFor("id:composer-stop");
   await app.type("label:Message", "Another change");
   await app.waitFor("id:composer-send");
@@ -110,4 +116,4 @@ async function verifyKeyboardLayout(persona: boolean) {
 
 // npm run test:mobile -- MobileKeyboard.test.tsx --target ios
 nativeComputerTest("the software keyboard leaves the latest reply and the Super Agent composer visible in portrait and landscape", () => verifyKeyboardLayout(true), 100_000);
-nativeComputerTest("the software keyboard leaves the coding composer visible and Return and the options sheet work", () => verifyKeyboardLayout(false), 100_000);
+nativeComputerTest("the software keyboard leaves the coding composer visible and the compact attachment sheet works", () => verifyKeyboardLayout(false), 100_000);

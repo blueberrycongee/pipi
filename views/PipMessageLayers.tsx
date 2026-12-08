@@ -2,7 +2,7 @@ import { cleanup, colorScheme, createAnimatedValue, effect, Image, keymap, Overl
 import type { JSX, ScrollEvent, ScrollRef, ViewRef } from "nsh";
 import { conversationTime, validTimestamp } from "../lib/format";
 import { activeLanguage, tr, tf } from "../lib/i18n";
-import { chatStage, chatStagePadding, pipBubbleCaps, SMS_USER_BUBBLE_CAPS, topBarHeight } from "../lib/layout";
+import { chatStage, chatStagePadding, mobileUserBubbleCaps, pipBubbleCaps, SMS_USER_BUBBLE_CAPS, topBarHeight } from "../lib/layout";
 import { computePipFocusCorridor, PIP_FOCUS_TAPBACK_WIDTH, type PipFocusCorridorGeometry } from "../lib/pip-focus-corridor";
 import { edgeFadeMask } from "../lib/scroll-mask";
 import { choosePipMenuPlacement, PIP_MENU_GAP, PIP_MENU_MARGIN } from "../lib/pip-menu-position";
@@ -558,13 +558,15 @@ function FocusReplyLayout(props: { target: PipFocusTarget; lift: ReturnType<type
       </View>
     );
   }
+  const userCaps = () =>
+    platform.desktop ? SMS_USER_BUBBLE_CAPS : mobileUserBubbleCaps(Boolean(props.target.images || props.target.imageBlocks?.length));
   return (
     <View class={outerClass()} style={outerStyle()}>
       <View class={`pointer-events-none ${chatStage(true)}`}>
         <View class="pointer-events-none">
           <View class="pointer-events-none items-end">
-            <View class={`pointer-events-none ${SMS_USER_BUBBLE_CAPS[0]}`}>
-              <View class={`pointer-events-none ${SMS_USER_BUBBLE_CAPS[1]} items-end gap-1.5`}>
+            <View class={`pointer-events-none ${userCaps()[0]}`}>
+              <View class={`pointer-events-none ${userCaps()[1]} items-end gap-1.5`}>
                 <FocusUserBubble target={props.target} lift={props.lift} scroll={props.scroll} ids={props.ids} />
               </View>
             </View>

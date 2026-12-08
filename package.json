@@ -1,6 +1,6 @@
 {
   "name": "pipi",
-  "version": "0.2.96-nightly.1",
+  "version": "0.2.96-nightly.2",
   "private": true,
   "description": "A native desktop control surface for coding agents, built with Native Shell (nsh)",
   "type": "module",
@@ -20,6 +20,7 @@
     "package:android": "nsh package . --target android",
     "cloud": "node cloud/server.mjs",
     "test:remote": "node --test dev/remote.test.mjs dev/qr.test.mjs dev/proto-session.test.mjs dev/catchup-silent.test.mjs dev/cloud-server.test.mjs dev/host-lifecycle.test.mjs dev/host-daemon-device.test.mjs dev/tailscale.test.mjs dev/push-e2ee.test.mjs dev/cloud-worker.test.mjs dev/multi-region.test.mjs dev/keychain-push-client.test.mjs dev/mobile-diff.test.mjs dev/remote-media.test.mjs dev/mobile-stage4b.test.mjs dev/persona-avatar-remote.test.mjs && node --test dev/headless-daemon.test.mjs && node --test dev/mobile-beta-gate.test.mjs && node --test dev/mesh-mcp.test.mjs && node --test dev/multi-host-pool.test.mjs && node --test dev/delegated-trust.test.mjs && node --test dev/account-superagent-mesh.test.mjs && node --test dev/ssh-onboard.test.mjs",
-    "test:mobile": "node dev/run-mobile-tests.mjs"
+    "test:mobile": "node dev/run-mobile-tests.mjs",
+    "extract-i18n": "node scripts/extract-i18n.mjs"
   }
 }

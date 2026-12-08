@@ -57,7 +57,8 @@ async function leaveChat(app: App) {
 
 async function sendPrompt(app: App, prompt: string) {
   await app.paste("label:Message", { text: prompt });
-  await app.submit("label:Message");
+  await app.waitFor("id:composer-send", { timeout: 10_000 });
+  await app.press("id:composer-send");
 }
 
 /** Makes another computer the one in hand from the computers page. */

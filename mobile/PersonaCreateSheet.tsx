@@ -2,7 +2,7 @@ import { Scroll, signal, View } from "nsh";
 import { tr } from "../lib/i18n";
 import { activeAgentId, createPersonalAgent, openDaemonSession, setPersonalAgentAvatar } from "../store/app";
 import { MobileSheet } from "../ui/MobileSheet";
-import { personaCreateOpen } from "../views/PersonaCreateDialog";
+import { closeCreate, createSheetOpen } from "../views/create-sheet";
 import { PersonaForm, type PersonaFormValue } from "../views/PersonaForm";
 import { openConversation } from "./nav";
 
@@ -15,7 +15,7 @@ export function PersonaCreateSheet() {
   const busy = signal(false);
 
   const close = () => {
-    personaCreateOpen.set(false);
+    closeCreate();
     busy.set(false);
   };
 
@@ -43,7 +43,7 @@ export function PersonaCreateSheet() {
 
   return (
     <MobileSheet
-      open={personaCreateOpen()}
+      open={createSheetOpen()}
       onClose={close}
       title={tr("New Super Agent", "新建 Super Agent")}
       heightClass="h-[92%]"
@@ -52,7 +52,7 @@ export function PersonaCreateSheet() {
       <View testID="mobile-persona-create" class="min-h-0 flex-1">
         <Scroll testID="mobile-persona-create-scroll" class="min-h-0 flex-1" keyboardShouldPersistTaps="handled" keyboardDismissMode="interactive">
           <PersonaForm
-            active={() => personaCreateOpen()}
+            active={() => createSheetOpen()}
             initialEngine={() => activeAgentId()}
             hideTitle
             autoFocus={false}

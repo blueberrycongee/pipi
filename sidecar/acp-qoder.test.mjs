@@ -286,13 +286,15 @@ test("parallel Qoder subagents cannot interleave leaked child bytes into the par
   await bridge.settles(1, 10_000);
 
   const { data } = await bridge.send({ type: "get_messages" });
-  const texts = data.messages
-    .filter((m) => m.role === "assistant")
-    .map((m) => m.content.filter((b) => b.type === "text").map((b) => b.text).join(""));
+  const assistants = data.messages.filter((m) => m.role === "assistant");
+  const texts = assistants.map((m) => m.content.filter((b) => b.type === "text").map((b) => b.text).join(""));
   assert.deepEqual(texts, [
     "Launching two Explore subagents in parallel.Both subagents are running — I'll combine their findings once they report back.",
     "Alpha defines parseScope(value), which normalizes scope strings and returns undefined for unknown optional values, while beta describes a Composer tree containing SplitPane and StatusBar.",
   ]);
+  assert.equal(assistants[0]?.stopReason, "deferred", "a response-group checkpoint is a continuation fragment, not an answer");
+  assert.equal(assistants[1]?.stopReason, "stop");
+  assert.equal(assistants[1]?.turnStart, undefined, "the continuation after a fragment does not open another visual turn");
 
   const serialized = JSON.stringify(data.messages) + JSON.stringify(bridge.records);
   for (const leaked of ["Alpha child", "Beta child", "Alpha result fragment", "Beta result fragment", "leak_glob_alpha", "leak_glob_beta"]) {

@@ -473,6 +473,12 @@ async function runTurn(sessionId, text) {
     return "end_turn";
   }
   if (AGY && /ask form/i.test(text)) {
+    if (/ordered wave/i.test(text)) {
+      const ids = ["wave-1", "wave-2"];
+      update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Checking both." } });
+      for (const id of ids) update(sessionId, { sessionUpdate: "tool_call", toolCallId: id, title: "bash", kind: "execute", status: "in_progress" });
+      for (const id of ids.reverse()) update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: id, status: "completed" });
+    }
     const toolCallId = `call_${seq++}`;
     update(sessionId, { sessionUpdate: "tool_call", toolCallId, title: "Run ask_question", kind: "other", status: "in_progress" });
     const id = clientReqId++;

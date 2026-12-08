@@ -203,3 +203,63 @@ test("a page beginning exactly on a line start keeps that line", async (t) => {
   assert.deepEqual(shown.map(keyOf), messages.slice(0, shown.length).map(keyOf), "pages join without a gap or a repeat, back to Line 1");
   assert.equal(keyOf(shown[0]), keyOf(messages[0]), "the file's very first message is the last page's first one");
 });
+
+test("paging past consecutive multi-megabyte images uses original UTF-8 offsets and cache-backed media", async (t) => {
+  const tmp = tempDir("pipi-tail-giant-");
+  const homeDir = path.join(tmp, "home");
+  const file = path.join(tmp, "media.pipi-agent.jsonl");
+  const header = JSON.stringify({ type: "pipi_external_session", version: 2, driver: "acp", id: "media", cwd: tmp });
+  const image = Buffer.alloc(4 * 1024 * 1024, 0xfe);
+  const base64 = image.toString("base64");
+  const disk = [header];
+  const starts = new Map();
+  const originalLengths = new Map();
+  let bytes = Buffer.byteLength(header) + 1;
+  const add = (role, content) => {
+    const timestamp = disk.length;
+    const raw = JSON.stringify({ type: "message", message: { role, timestamp, content } });
+    starts.set(timestamp, bytes);
+    originalLengths.set(timestamp, Buffer.byteLength(raw));
+    bytes += Buffer.byteLength(raw) + 1;
+    disk.push(raw);
+  };
+  for (let turn = 0; turn < 18; turn++) {
+    add("user", `第 ${turn} 轮`);
+    if (turn === 3 || turn === 4) {
+      add("assistant", [{ type: "image", mimeType: "image/png", data: base64 }]);
+    } else {
+      add("assistant", [{ type: "text", text: `答 ${turn}` }]);
+    }
+  }
+  fs.writeFileSync(file, disk.join("\n") + "\n");
+  const { client, call } = await openDaemon(homeDir);
+  t.after(() => {
+    client.close();
+    try { process.kill(JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid, "SIGTERM"); } catch {}
+  });
+
+  let head;
+  const shown = [];
+  do {
+    const { read, snap } = await readPage(call, file, head, { maxBytes: 256 * 1024, minTurns: 4 });
+    assert.equal(read.endOffsetBytes, head ?? bytes, "projecting media never reads past the page cut");
+    assert.equal(read.mtimeMs, fs.statSync(file).mtimeMs);
+    assert.ok(Buffer.byteLength(read.tailText) < 256 * 1024, "inline media does not cross the client boundary");
+    if (read.lineBytes) {
+      const rows = read.tailText.trimEnd().split("\n").map((row) => JSON.parse(row).message);
+      assert.deepEqual(read.lineBytes, rows.map((m) => originalLengths.get(m.timestamp)));
+      for (const row of rows) {
+        const media = row.content?.[0];
+        if (media?.type !== "image") continue;
+        assert.equal(media.data, undefined);
+        assert.deepEqual(fs.readFileSync(media.cachePath), image);
+      }
+    }
+    assert.ok(snap?.messages.length);
+    if (snap.truncatedHead) assert.equal(snap.headOffsetBytes, starts.get(snap.messages[0].timestamp));
+    shown.unshift(...snap.messages.map((m) => m.timestamp));
+    assert.ok(snap.headOffsetBytes < (head ?? bytes));
+    head = snap.headOffsetBytes;
+  } while (head);
+  assert.deepEqual(shown, [...starts.keys()]);
+});

@@ -150,8 +150,9 @@ test("92pt rail renders ONLY Super Agents with 76x78pt tiles, 44pt avatars, clea
   expect(app.count("id:sidebar-rail >> text:Chat")).toBe(0);
   expect(app.count("id:sidebar-rail >> text:Documents")).toBe(0);
 
-  // Quiet footer carries centered `+` and `gear` buttons.
+  // Quiet footer carries one centered `+` (the one create surface) and `gear`.
   expect(app.count("id:sidebar-rail-add")).toBe(1);
+  expect(app.count("id:sidebar-rail-add-group")).toBe(0);
   expect(app.count("id:sidebar-rail-settings")).toBe(1);
 });
 
@@ -184,7 +185,7 @@ test("rail tiles stay quiet on hover while their labels and the footer's icon-on
 
   await app.hover("id:sidebar-rail-add");
   await app.wait(800);
-  await app.waitFor("text:New Super Agent");
+  await app.waitFor("text:New");
   await app.hover("id:sidebar-rail-settings");
   await app.wait(800);
   await app.waitFor("text:Settings");
@@ -212,6 +213,8 @@ test("clicking Super Agent tiles switches active conversation, and footer + / ge
 
   // Footer `+` opens the New Super Agent creation form.
   await app.press("id:sidebar-rail-add");
+  await app.waitFor("id:create-sheet");
+  await app.press("id:create-option-blank");
   await app.waitFor("id:persona-create-form");
   await app.keyboard.press("escape");
   await app.waitUntil(() => app.count("id:persona-create-form") === 0);

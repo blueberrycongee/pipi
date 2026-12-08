@@ -1,5 +1,6 @@
-import { Picker, signal } from "nsh";
+import { OffscreenCanvas, Picker, signal } from "nsh";
 import { tr } from "../lib/i18n";
+import { parseImageSize } from "../lib/image-size";
 import { classifyMediaKind, mimeTypeForPath } from "../lib/media";
 import { addAttachment, addFileAttachment, sessionState, toast } from "../store/app";
 import { backend } from "../store/backend";
@@ -16,15 +17,81 @@ import { backend } from "../store/backend";
  * bytes (base64) across the link, so the photo never becomes a file on it.
  */
 
-/** The image types Pi's providers take — the set `views/Composer.tsx` lets pastes attach. */
-const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp"]);
-/** A photo over this stays a path-like reference instead — the bound Composer toasts at. */
-const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+/** The image types Pi's providers take — the set the composer lets pastes attach. */
+export const MOBILE_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp"]);
+/** A photo over this stays a path-like reference instead — the bound composer toasts at. */
+export const MOBILE_MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 /** Phone photos run far past what providers keep (they downscale again anyway); capped here so the wire stays light. */
-const MAX_IMAGE_PX = 2048;
+export const MOBILE_MAX_IMAGE_PX = 2048;
 
 /** Whether the session's model can see images, as Composer's paste checks it. */
 const vision = () => !!sessionState()?.model?.input?.includes("image");
+
+/** Normalizes image bytes into the inline attachment shape shared by the picker and clipboard paste paths. */
+export function mobileImageAttachment(name: string | undefined, type: string, bytes: Uint8Array) {
+  const mimeType = MOBILE_IMAGE_TYPES.has(type) ? (type === "image/jpg" ? "image/jpeg" : type) : "image/jpeg";
+  return { type: "image" as const, data: Buffer.from(bytes).toString("base64"), mimeType, name: name || tr("Pasted image", "粘贴的图片") };
+}
+
+/**
+ * Scales pasted encoded image bytes to the same longest-side ceiling the
+ * photo picker applies natively. Offscreen rendering is PNG-only, so the
+ * compressed representation is PNG; when a platform cannot render offscreen
+ * (notably headless tests) the original bytes stay intact rather than
+ * dropping the user's paste.
+ */
+async function scaledClipboardImage(type: string, bytes: Uint8Array) {
+  const dimensions = parseImageSize(bytes);
+  const longest = Math.max(dimensions?.width ?? 0, dimensions?.height ?? 0);
+  if (!dimensions || longest <= MOBILE_MAX_IMAGE_PX) return { bytes, type };
+  const scale = MOBILE_MAX_IMAGE_PX / longest;
+  const width = Math.max(1, Math.round(dimensions.width * scale));
+  const height = Math.max(1, Math.round(dimensions.height * scale));
+  const source = URL.createObjectURL(new Blob([bytes], { type }));
+  try {
+    const canvas = new OffscreenCanvas(width, height);
+    canvas.getContext("2d").drawImage(source, 0, 0, width, height);
+    const rendered = await canvas.convertToBlob({ scale: 1 });
+    return { bytes: new Uint8Array(await rendered.arrayBuffer()), type: "image/png" };
+  } catch {
+    return { bytes, type };
+  } finally {
+    URL.revokeObjectURL(source);
+  }
+}
+
+/**
+ * Attaches clipboard image files after the input has natively inserted any
+ * pasted text. Picked photos are scaled by the system picker at
+ * `MOBILE_MAX_IMAGE_PX`; clipboard images arrive already encoded, so this
+ * path rescales them offscreen to the same ceiling before applying the
+ * byte/type ceiling.
+ */
+export async function attachPastedImageFiles(files: readonly File[]) {
+  if (!vision()) {
+    toast("warning", tr("This model does not take images.", "当前模型不支持图片输入。"));
+    return 0;
+  }
+  let added = 0;
+  let oversized = 0;
+  for (const file of files) {
+    if (!MOBILE_IMAGE_TYPES.has(file.type)) continue;
+    try {
+      const pasted = new Uint8Array(await file.arrayBuffer());
+      const scaled = await scaledClipboardImage(file.type, pasted);
+      if (scaled.bytes.length > MOBILE_MAX_IMAGE_BYTES) {
+        oversized++;
+        continue;
+      }
+      addAttachment(mobileImageAttachment(file.name, scaled.type, scaled.bytes));
+      added++;
+    } catch {
+      // A clipboard image that will not read is skipped, as an unread paste is.
+    }
+  }
+  if (oversized) toast("warning", tr("Images over 20 MB can't be attached.", "超过 20 MB 的图片无法作为附件。"));
+  return added;
+}
 
 /** Opens the photo picker and puts each pick on the draft as an attachment. Quiet on cancel. */
 export async function attachImages() {
@@ -34,7 +101,7 @@ export async function attachImages() {
   }
   let picked;
   try {
-    picked = await Picker.pickImages({ multiple: true, limit: 9, maxDimension: MAX_IMAGE_PX });
+    picked = await Picker.pickImages({ multiple: true, limit: 9, maxDimension: MOBILE_MAX_IMAGE_PX });
   } catch {
     // The picker capability is not in this build — nothing the user can do from here.
     toast("error", tr("The photo picker is not available.", "照片选择器不可用。"));
@@ -43,14 +110,13 @@ export async function attachImages() {
   let oversized = 0;
   for (const image of picked) {
     const file = image.file;
-    if (file.size > MAX_IMAGE_BYTES) {
+    if (file.size > MOBILE_MAX_IMAGE_BYTES) {
       oversized++;
       continue;
     }
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
-      const mimeType = IMAGE_TYPES.has(file.type) ? (file.type === "image/jpg" ? "image/jpeg" : file.type) : "image/jpeg";
-      addAttachment({ type: "image", data: Buffer.from(bytes).toString("base64"), mimeType, name: file.name || tr("Picked photo", "所选照片") });
+      addAttachment({ ...mobileImageAttachment(file.name, file.type, bytes), name: file.name || tr("Picked photo", "所选照片") });
     } catch {
       // A photo that will not read is skipped, as an unread paste is.
     }
@@ -155,7 +221,7 @@ export async function attachFiles() {
   }
   let picked;
   try {
-    picked = await Picker.pickFiles({ multiple: true, limit: 9, maxSize: MAX_IMAGE_BYTES });
+    picked = await Picker.pickFiles({ multiple: true, limit: 9, maxSize: MOBILE_MAX_IMAGE_BYTES });
   } catch {
     toast("error", tr("The file picker is not available.", "文件选择器不可用。"));
     return;

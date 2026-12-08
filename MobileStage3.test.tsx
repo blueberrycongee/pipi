@@ -113,7 +113,8 @@ computerTest("host Markdown cards and images are not missing; a Markdown card op
   expect(!app.shows("id:open-diff"), "the conversation bar no longer carries diff review");
 
   await app.type("label:Message", "host media");
-  await app.submit("label:Message");
+  await app.waitFor("id:composer-send", { timeout: 10_000 });
+  await app.press("id:composer-send");
   await app.waitFor("text:Here are the host files.", { timeout: 20_000 });
   await app.waitUntil(() => app.count("id:media-file-card") === 1, { timeout: 15_000 });
   await app.waitUntil(() => app.count("id:media-image-card") === 1, { timeout: 15_000 });

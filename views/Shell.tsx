@@ -58,7 +58,20 @@ import {
   splitSide,
   toggleSplitView,
 } from "../store/split";
-import { activeTabId, closeTab, cycleTab, draftToDoc, newDocTab, openNewSessionTab, openTabs, pickDocTab, saveDocAs } from "../store/tabs";
+import {
+  activeTabId,
+  closeTab,
+  closedTabStack,
+  cycleTab,
+  draftToDoc,
+  newDocTab,
+  openNewSessionTab,
+  openTabs,
+  pickDocTab,
+  reopenClosedTab,
+  saveDocAs,
+  selectTabAtIndex,
+} from "../store/tabs";
 import { LazyMount } from "../ui/motion";
 import { isZoomOpen, ZoomLayer } from "../ui/Zoom";
 import { CompareDialog } from "./AgentPicker";
@@ -72,8 +85,8 @@ import { DocDeck, notifyDocPointerUp } from "./DocEditor";
 import { GroupDeck } from "./GroupDeck";
 import { ExtensionDialog, hasInlinePrompt } from "./ExtensionDialog";
 import { PersonaBirthLayer } from "./PersonaBirthLayer";
-import { PersonaCreateDialog, personaCreateOpen } from "./PersonaCreateDialog";
-import { GroupCreateDialog, groupCreateOpen } from "./GroupCreateDialog";
+import { CreateSheet } from "./CreateSheet";
+import { createSheetOpen } from "./create-sheet";
 import { isPersonaDrawerOverlaid, PersonaInfoDrawer, personaDrawerVisible, togglePersonaDrawerHere } from "./PersonaInfoDrawer";
 import { Palette } from "./Palette";
 import { closeAnyEditHistory, setEditHistoryEscapeBlocker } from "./pip-edit-history";
@@ -326,6 +339,15 @@ function applicationMenu() {
             void chooseWorkspace();
           },
         },
+        {
+          label: tr("Reopen Closed Tab", "重新打开关闭的标签页"),
+          shortcut: "mod+shift+t",
+          disabled: closedTabStack().length === 0,
+          onSelect: () => {
+            ensureMainWindowVisible();
+            reopenClosedTab();
+          },
+        },
         { type: "separator" },
         { label: tr("Export as HTML", "导出为 HTML"), onSelect: () => void exportHtml() },
         { type: "separator" },
@@ -431,6 +453,7 @@ const applicationMenuSignature = computed(() =>
     activeLanguage(),
     openTabs().length > 1 && activeTabId() !== undefined,
     openTabs().length >= 2,
+    closedTabStack().length > 0,
     currentView().name,
     sidebarOpen(),
     sidebarRail(),
@@ -524,6 +547,7 @@ export function Shell() {
         if (currentView().name === "chat") void draftToDoc();
       },
       "mod+w": () => void closeTabOrWindow(),
+      "mod+shift+t": () => void reopenClosedTab(),
       "mod+shift+]": () => cycleTab(1),
       "mod+shift+[": () => cycleTab(-1),
       "mod+o": () => void chooseWorkspace(),
@@ -538,6 +562,20 @@ export function Shell() {
       "mod+l": () => (showChat(), focusComposer()),
     });
   }
+  // Browser/editor-style direct tab positions. Desktop menu shortcuts cover
+  // the app's menued commands; numbered tabs deliberately stay keymap-owned so
+  // ⌘9 can mean “last tab” without nine visible menu items.
+  keymap.bind({
+    "mod+1": () => selectTabAtIndex(0),
+    "mod+2": () => selectTabAtIndex(1),
+    "mod+3": () => selectTabAtIndex(2),
+    "mod+4": () => selectTabAtIndex(3),
+    "mod+5": () => selectTabAtIndex(4),
+    "mod+6": () => selectTabAtIndex(5),
+    "mod+7": () => selectTabAtIndex(6),
+    "mod+8": () => selectTabAtIndex(7),
+    "mod+9": () => selectTabAtIndex(8),
+  });
   keymap.bind("escape", escape, { when: "always" });
   effect(() => {
     if (!splitDrag()) return;
@@ -637,11 +675,8 @@ export function Shell() {
       <LazyMount when={currentView().name === "settings"}>
         <Settings />
       </LazyMount>
-      <LazyMount when={personaCreateOpen()}>
-        <PersonaCreateDialog />
-      </LazyMount>
-      <LazyMount when={groupCreateOpen()}>
-        <GroupCreateDialog />
+      <LazyMount when={createSheetOpen()}>
+        <CreateSheet />
       </LazyMount>
       <LazyMount when={isAutomationModalOpen()}>
         <AutomationModal />

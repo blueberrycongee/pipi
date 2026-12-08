@@ -18,8 +18,7 @@ import { openDaemonSessionTab } from "../store/tabs";
 import { IconButton } from "../ui/Button";
 import { PRESS, WALLPAPER_FROST } from "../ui/styles";
 import { GroupAvatar, type GroupMemberRef } from "./GroupAvatar";
-import { openGroupCreate } from "./GroupCreateDialog";
-import { openPersonaCreateForm } from "./PersonaCreateDialog";
+import { openCreate } from "./create-sheet";
 import { personaEntries, PersonaRailTile, type PersonaListEntry } from "./PipRow";
 import {
   railScrollChanged,
@@ -192,22 +191,14 @@ export function SidebarRail() {
         </Each>
       </Scroll>
 
-      {/* Quiet footer: centered `+` (New Super Agent), `+` (New Group), and `gear` (Settings) */}
+      {/* Quiet footer: centered `+` (the one create surface) and `gear` (Settings) */}
       <View testID="sidebar-rail-footer" class="shrink-0 flex-row items-center justify-center gap-2 border-t border-sidebar-border px-2 py-2">
         <IconButton
           testID="sidebar-rail-add"
           icon="plus"
-          label={tr("New Super Agent", "新建 Super Agent")}
+          label={tr("New", "新建")}
           tipPlacement="top"
-          onPress={() => openPersonaCreateForm()}
-          class="hover:bg-sidebar-accent active:bg-sidebar-accent"
-        />
-        <IconButton
-          testID="sidebar-rail-add-group"
-          icon="agents"
-          label={tr("New Group", "新建群组")}
-          tipPlacement="top"
-          onPress={() => openGroupCreate()}
+          onPress={() => openCreate()}
           class="hover:bg-sidebar-accent active:bg-sidebar-accent"
         />
         <IconButton

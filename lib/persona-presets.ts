@@ -87,6 +87,8 @@ export interface PresetDefinition {
   id: PresetId;
   name: () => string;
   shortName: () => string;
+  /** The four-to-six-word line a create-panel row carries beside the name. */
+  blurb: () => string;
   tagline: () => string;
   icon: IconName;
   preferredCoat: CoatId;
@@ -258,7 +260,7 @@ function auditMemory(ctx: PresetAdoptContext): string {
 }
 
 function auditKickoff(ctx: PresetAdoptContext): string {
-  return `You have just been adopted as the repository Unknown-Unknown Hunter. Perform one lightweight initial recon of the bound workspace \`${workspaceRequired(ctx)}\`: inspect only the top-level structure, the nearest manifest/build entry points, and (when this is a Git repository) the last few commit subjects. Do not make edits, do not start a deep audit yet, and do not read hundreds of files. Reply in 1–3 short bubbles with: (1) confirmation that the starter automations are armed, (2) the two most evidence-backed areas worth a first isolated-worktree audit, and (3) one question only if user input is truly required. If the workspace is missing or trivially empty, say so plainly.`;
+  return `You have just been created as the repository Unknown-Unknown Hunter. Perform one lightweight initial recon of the bound workspace \`${workspaceRequired(ctx)}\`: inspect only the top-level structure, the nearest manifest/build entry points, and (when this is a Git repository) the last few commit subjects. Do not make edits, do not start a deep audit yet, and do not read hundreds of files. Reply in 1–3 short bubbles with: (1) confirmation that the starter automations are armed, (2) the two most evidence-backed areas worth a first isolated-worktree audit, and (3) one question only if user input is truly required. If the workspace is missing or trivially empty, say so plainly.`;
 }
 
 function stewardPersona(ctx: PresetAdoptContext): string {
@@ -328,7 +330,7 @@ function stewardKickoff(ctx: PresetAdoptContext): string {
   const remoteOnly = workspaceRequired(ctx)
     ? ""
     : " No local checkout is bound, so do not inspect or assume the current directory; perform the baseline remotely through gh or public read-only GitHub signals only.";
-  return `You have just been adopted as the GitHub steward for ${repo}. Perform one baseline check only: determine how many open PRs are visible, whether the latest CI run is green or failing, and whether any review is currently requested of the user. Use the configured gh CLI when available; otherwise use only public read-only signals and clearly say that private CI/PR depth is unavailable until gh is installed and authenticated.${remoteOnly} Do not comment, close, merge, push, or write anything outward. Reply in 1–3 short bubbles with the baseline and confirm which starter automations are armed.`;
+  return `You have just been created as the GitHub steward for ${repo}. Perform one baseline check only: determine how many open PRs are visible, whether the latest CI run is green or failing, and whether any review is currently requested of the user. Use the configured gh CLI when available; otherwise use only public read-only signals and clearly say that private CI/PR depth is unavailable until gh is installed and authenticated.${remoteOnly} Do not comment, close, merge, push, or write anything outward. Reply in 1–3 short bubbles with the baseline and confirm which starter automations are armed.`;
 }
 
 function radarPersona(): string {
@@ -375,7 +377,7 @@ function radarMemory(ctx: PresetAdoptContext): string {
 function radarKickoff(ctx: PresetAdoptContext): string {
   const topics = [...selectedTopicPacks(ctx)].join(", ") || "no curated packs";
   const custom = normalizeRssUrl(ctx.customRssUrl);
-  return `You have just been adopted as the user's low-noise Tech Radar. Perform one lightweight baseline review of the enabled inputs (${topics}${custom ? ` plus the custom feed ${custom}` : ""}). Identify only the top items that are plausibly relevant to a developer tools user, seed MEMORY.md with the initial interest/dedup baseline, and reply in 1–3 short bubbles. If the feeds are temporarily unreachable or nothing is relevant, say so briefly without alarm.`;
+  return `You have just been created as the user's low-noise Tech Radar. Perform one lightweight baseline review of the enabled inputs (${topics}${custom ? ` plus the custom feed ${custom}` : ""}). Identify only the top items that are plausibly relevant to a developer tools user, seed MEMORY.md with the initial interest/dedup baseline, and reply in 1–3 short bubbles. If the feeds are temporarily unreachable or nothing is relevant, say so briefly without alarm.`;
 }
 
 function docsPersona(ctx: PresetAdoptContext): string {
@@ -424,7 +426,7 @@ function docsMemory(ctx: PresetAdoptContext): string {
 }
 
 function docsKickoff(ctx: PresetAdoptContext): string {
-  return `You have just been adopted as the user's Docs & Notes steward for \`${docsFolderFor(ctx)}\`. Perform one lightweight initial scan only: list the most recently changed Markdown documents, infer two or three broad themes, and seed MEMORY.md with a small library index. Do not rewrite any document yet. Reply in 1–3 short bubbles with what you learned and one concrete low-risk organizing suggestion.`;
+  return `You have just been created as the user's Docs & Notes steward for \`${docsFolderFor(ctx)}\`. Perform one lightweight initial scan only: list the most recently changed Markdown documents, infer two or three broad themes, and seed MEMORY.md with a small library index. Do not rewrite any document yet. Reply in 1–3 short bubbles with what you learned and one concrete low-risk organizing suggestion.`;
 }
 
 function wechatCompanionPersona(): string {
@@ -461,7 +463,7 @@ function wechatCompanionMemory(): string {
 }
 
 function wechatCompanionKickoff(): string {
-  return `You have just been adopted as the user's WeChat Companion. Check the WeChat channel status: if connected and paired, confirm readiness in 1 short bubble and suggest the user send a test message from WeChat. If not yet connected, say so plainly and remind the user to scan the QR code from the Super Agent drawer. Do not perform any other work yet.`;
+  return `You have just been created as the user's WeChat Companion. Check the WeChat channel status: if connected and paired, confirm readiness in 1 short bubble and suggest the user send a test message from WeChat. If not yet connected, say so plainly and remind the user to scan the QR code from the Super Agent drawer. Do not perform any other work yet.`;
 }
 
 function radarTriggers(): PresetStarterTrigger[] {
@@ -523,6 +525,7 @@ export const PERSONA_PRESETS: readonly PresetDefinition[] = [
     id: "repo-auditor",
     name: () => tr("Unknown-Unknown Hunter", "仓库暗坑猎手"),
     shortName: () => tr("Bug Hunter", "暗坑猎手"),
+    blurb: () => tr("Watches code changes", "盯代码变更"),
     tagline: () => tr("Watches every change and digs out structural risks before they bite.", "盯住每次变更，主动深挖结构性暗坑。"),
     icon: "search",
     preferredCoat: "black",
@@ -589,6 +592,7 @@ export const PERSONA_PRESETS: readonly PresetDefinition[] = [
     id: "github-steward",
     name: () => tr("GitHub Steward", "GitHub 仓库管家"),
     shortName: () => tr("GH Steward", "仓库管家"),
+    blurb: () => tr("Follows PRs & CI", "跟 PR 与 CI"),
     tagline: () => tr("Watches PRs, CI failures, and releases, then triages root causes locally.", "盯守 PR、CI 失败与 Release，并在本地先行定位根因。"),
     icon: "github",
     preferredCoat: "border",
@@ -666,6 +670,7 @@ export const PERSONA_PRESETS: readonly PresetDefinition[] = [
     id: "tech-radar",
     name: () => tr("Tech & Market Radar", "情报雷达"),
     shortName: () => tr("Tech Radar", "情报雷达"),
+    blurb: () => tr("Daily tech signal", "每日技术情报"),
     tagline: () => tr("Watches high-signal feeds and filters noise before it reaches you.", "零 Token 盯更新与技术动态，先过滤噪音再打扰你。"),
     icon: "globe",
     preferredCoat: "shiba",
@@ -690,6 +695,7 @@ export const PERSONA_PRESETS: readonly PresetDefinition[] = [
     id: "docs-notes",
     name: () => tr("Docs & Notes Steward", "写作与知识整理员"),
     shortName: () => tr("Notes", "笔记整理"),
+    blurb: () => tr("Organizes the library", "整理知识库"),
     tagline: () => tr("Organizes the Markdown library and drafts long-form documents.", "整理知识库、联动文档系统，并起草长文。"),
     icon: "fileEdit",
     preferredCoat: "calico",
@@ -713,6 +719,7 @@ export const PERSONA_PRESETS: readonly PresetDefinition[] = [
     id: "wechat-companion",
     name: () => tr("WeChat Companion", "微信随身助理"),
     shortName: () => tr("WeChat", "微信助理"),
+    blurb: () => tr("Remote from WeChat", "微信里遥控"),
     tagline: () => tr("1:1 WeChat proxy to control pipi from your phone.", "手机微信 1:1 遥控桌面 pipi。"),
     icon: "message",
     preferredCoat: "siamese",

@@ -314,14 +314,14 @@ export function Onboarding() {
       },
     });
     void sendPersonalAgentPresetKickoff(result.session.id, result.kickoffPrompt).catch(() => {
-      toast("warning", tr("The preset was adopted, but its first run could not start.", "预设已领养，但首次启动失败。"));
+      toast("warning", tr("The preset was created, but its first run could not start.", "预设已创建，但首次启动失败。"));
     });
   };
 
   const adoptStarterPresets = (chosen: readonly PresetDefinition[], picked: PersonaFormValue | undefined) => {
     for (const preset of chosen) {
       void adoptStarterPreset(preset, picked).catch(() => {
-        toast("warning", tf("{name} could not be adopted yet.", "{name} 暂时无法领养。", { name: preset.shortName() }));
+        toast("warning", tf("{name} could not be created yet.", "{name} 暂时无法创建。", { name: preset.shortName() }));
       });
     }
   };
@@ -932,14 +932,14 @@ export function Onboarding() {
     const presetCount = selectedStarterPresets().length;
     if (onImportStep()) {
       const count = selectedImportBots().length;
-      if (count > 0 && presetCount > 0) return tf("Import {count}, adopt {presets} and start", "导入 {count} 个、领养 {presets} 个并开始使用", { count, presets: presetCount });
+      if (count > 0 && presetCount > 0) return tf("Import {count} and create {presets}", "导入 {count} 个、新建 {presets} 个并开始", { count, presets: presetCount });
       if (count > 0) return tf("Import {count} and start", "导入 {count} 个并开始使用", { count });
-      if (presetCount > 0) return tf("Adopt {count} and start", "领养 {count} 个并开始使用", { count: presetCount });
+      if (presetCount > 0) return tf("Create {count} and start", "新建 {count} 个并开始", { count: presetCount });
       return tr("Start using pipi", "开始使用 pipi");
     }
     if (step() === stepCount() - 1) {
       return presetCount > 0
-        ? tf("Adopt {count} and start", "领养 {count} 个并开始使用", { count: presetCount })
+        ? tf("Create {count} and start", "新建 {count} 个并开始", { count: presetCount })
         : tr("Start using pipi", "开始使用 pipi");
     }
     if (step() === 2 && !probing() && installedCount() === 0) return tr("Set up later", "稍后设置");

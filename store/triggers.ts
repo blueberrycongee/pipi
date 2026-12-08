@@ -3,6 +3,7 @@ import { testResultText } from "../lib/automation";
 import { tr } from "../lib/i18n";
 import type { Trigger, TriggerInput, TriggerSourceType, TriggersSnapshot, TriggerTestMode, TriggerTestResult } from "../pi/triggers";
 import { automationDaemon, toast } from "./app";
+import { undoableAction } from "../lib/undoable";
 
 /**
  * The daemon's automations, as a Super Agent's drawer and the window's
@@ -14,12 +15,14 @@ import { automationDaemon, toast } from "./app";
  */
 
 const snapshot = signal<TriggersSnapshot>({ pausedAll: false, triggers: [], events: [] });
+/** Automations hidden inside their undo window; their daemon records are untouched until commit. */
+const pendingDeletions = signal<ReadonlySet<string>>(new Set());
 /** The daemon has said what there is: an empty list before that is not "none yet". */
 const ready = signal(false);
 /** Triggers with a test out: their row's button waits on the answer. */
 const testing = signal<ReadonlySet<string>>(new Set());
 
-export const automations = () => snapshot().triggers;
+export const automations = () => snapshot().triggers.filter((trigger) => !pendingDeletions().has(trigger.id));
 export const automationEvents = () => snapshot().events;
 export const automationsPaused = () => snapshot().pausedAll;
 export const webhookPort = () => snapshot().webhookPort;
@@ -92,12 +95,27 @@ export async function setAutomationEnabled(id: string, enabled: boolean) {
   patchLocal(id, (trigger) => updated ?? { ...trigger, enabled: before.enabled });
 }
 
-export async function deleteAutomation(id: string) {
-  const done = await attempt(tr("Could not delete the automation", "无法删除自动化"), async () => {
-    await (await automationDaemon()).deleteTrigger(id);
-    return true;
+export function deleteAutomation(id: string) {
+  const trigger = snapshot().triggers.find((item) => item.id === id);
+  if (!trigger || pendingDeletions().has(id)) return;
+  const mark = (pending: boolean) =>
+    pendingDeletions.update((set) => {
+      const next = new Set(set);
+      if (pending) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  undoableAction({
+    label: tr("Deleted automation", "已删除自动化"),
+    applyOptimistic: () => mark(true),
+    undo: () => mark(false),
+    commit: async () => {
+      await (await automationDaemon()).deleteTrigger(id);
+      snapshot.update((now) => ({ ...now, triggers: now.triggers.filter((item) => item.id !== id) }));
+      mark(false);
+    },
+    onCommitError: (error) => `${tr("Could not delete the automation", "无法删除自动化")}: ${message(error)}`,
   });
-  if (done) snapshot.update((now) => ({ ...now, triggers: now.triggers.filter((trigger) => trigger.id !== id) }));
 }
 
 /** `baseline` reads the source and says what it holds; `fire` sends a test event to the target. */

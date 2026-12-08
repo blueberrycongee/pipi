@@ -25,6 +25,8 @@ import editorsAsset from "../sidecar/editors.mjs?url";
 import envPathsAsset from "../sidecar/env-paths.mjs?url";
 import errorEchoAsset from "../sidecar/error-echo.mjs?url";
 import externalAgentAsset from "../sidecar/external-agent.mjs?url";
+import sessionHealAsset from "../sidecar/session-heal.mjs?url";
+import sessionHealCoreAsset from "../sidecar/session-heal-core.mjs?url";
 import externalBridgeHostAsset from "../sidecar/external-bridge-host.mjs?url";
 import launchPiAsset from "../sidecar/launch-pi.mjs?url";
 import listSessionsAsset from "../sidecar/list-sessions.mjs?url";
@@ -41,6 +43,7 @@ import pipiDaemonAsset from "../sidecar/pipi-daemon.mjs?url";
 import pipiMcpStdioAsset from "../sidecar/pipi-mcp-stdio.mjs?url";
 import pipiOrchestratorExtensionAsset from "../sidecar/pipi-orchestrator-extension.mjs?url";
 import personaPresetsAsset from "../sidecar/persona-presets.mjs?url";
+import previewTextAsset from "../sidecar/preview-text.mjs?url";
 import pricingAsset from "../sidecar/pricing.mjs?url";
 import probeAgentsAsset from "../sidecar/probe-agents.mjs?url";
 import probeAgentsCoreAsset from "../sidecar/probe-agents-core.mjs?url";
@@ -80,6 +83,8 @@ export const SIDECAR_ASSETS: Record<string, string> = {
   "env-paths.mjs": envPathsAsset,
   "error-echo.mjs": errorEchoAsset,
   "external-agent.mjs": externalAgentAsset,
+  "session-heal.mjs": sessionHealAsset,
+  "session-heal-core.mjs": sessionHealCoreAsset,
   "external-bridge-host.mjs": externalBridgeHostAsset,
   "launch-pi.mjs": launchPiAsset,
   "list-sessions.mjs": listSessionsAsset,
@@ -96,6 +101,7 @@ export const SIDECAR_ASSETS: Record<string, string> = {
   "pipi-mcp-stdio.mjs": pipiMcpStdioAsset,
   "pipi-orchestrator-extension.mjs": pipiOrchestratorExtensionAsset,
   "persona-presets.mjs": personaPresetsAsset,
+  "preview-text.mjs": previewTextAsset,
   "pricing.mjs": pricingAsset,
   "probe-agents.mjs": probeAgentsAsset,
   "probe-agents-core.mjs": probeAgentsCoreAsset,
@@ -520,6 +526,7 @@ export async function daemonHome(dataDir: string): Promise<string> {
 export const SIDECAR_FINGERPRINT_FILES = [
   "pipi-daemon.mjs",
   "pipi-capabilities.mjs",
+  "preview-text.mjs",
   "mobile-beta.mjs",
   "daemon-client.mjs",
   "daemon-link.mjs",
@@ -533,6 +540,8 @@ export const SIDECAR_FINGERPRINT_FILES = [
   "mesh-client.mjs",
   "triggers.mjs",
   "external-agent.mjs",
+  "session-heal.mjs",
+  "session-heal-core.mjs",
   "codex-app-server.mjs",
   "external-bridge-host.mjs",
   "launch-pi.mjs",

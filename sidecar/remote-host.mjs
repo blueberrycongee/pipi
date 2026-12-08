@@ -73,6 +73,7 @@ import { CLIENT_SCOPE_FULL_CONTROL, CLIENT_SCOPE_READ_ONLY, CLIENT_SCOPES, contr
 import { createMeshClient, loadPeers, pairPeer, patchPeer, removePeer } from "./mesh-client.mjs";
 import { onboardSshHost, probeSshHost } from "./ssh-onboard.mjs";
 import { acceptWebSocket, refuseUpgrade } from "./ws.mjs";
+import { clipPreviewMarkdown } from "./preview-text.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -1251,13 +1252,9 @@ function summaryStatus(status) {
 }
 
 function clipPreview(value, max = LAST_PREVIEW_MAX_CHARS) {
-  const cleaned = String(value ?? "")
-    .replace(/<pipi-(?:persona|message|event)\b[^>]*>[\s\S]*?<\/pipi-(?:persona|message|event)>/gi, " ")
-    .replace(/<(?:no-reply|pipi-noop)\s*\/>/gi, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+  const cleaned = clipPreviewMarkdown(value, max);
   if (!cleaned) return undefined;
-  return detachString(cleaned.length > max ? `${cleaned.slice(0, Math.max(1, max - 1)).trimEnd()}…` : cleaned);
+  return detachString(cleaned);
 }
 
 function avatarHashFor(avatarPath) {

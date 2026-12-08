@@ -317,12 +317,42 @@ async function runSingleTurn(promptText, promptImages = []) {
     const chunk = "x".repeat(16 * 1024);
     for (let i = 0; i < 80; i++) {
       emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: chunk } });
+      emit({ type: "tool_execution_update", toolCallId: "long-call", toolName: "bash", partialResult: { content: [{ type: "text", text: chunk }] } });
     }
     const asst = { role: "assistant", content: [{ type: "text", text: "overflow final answer" }], stopReason: "stop", timestamp: Date.now() };
     messages.push(asst);
     saveMessages();
     emit({ type: "message_end", message: asst });
     await new Promise((resolve) => setTimeout(resolve, ms));
+    emit({ type: "turn_end" });
+    emit({ type: "agent_end", willRetry: false });
+    return false;
+  }
+
+  if (cmdText === "native-snapshot-cut") {
+    for (const name of ["first", "second"]) {
+      const message = { role: "assistant", content: [{ type: "text", text: name + "x".repeat(600_000) }], stopReason: "stop", timestamp: Date.now() };
+      messages.push(message);
+      emit({ type: "message_end", message });
+    }
+    saveMessages();
+    const message = { role: "assistant", content: [], timestamp: Date.now() };
+    emit({ type: "message_start", message });
+    const update = (assistantMessageEvent) => emit({ type: "message_update", assistantMessageEvent });
+    update({ type: "text_start", contentIndex: 0 });
+    const chunk = "y".repeat(16 * 1024);
+    for (let i = 0; i < 80; i++) update({ type: "text_delta", contentIndex: 0, delta: chunk });
+    update({ type: "thinking_start", contentIndex: 1 });
+    update({ type: "thinking_delta", contentIndex: 1, delta: "thinking" });
+    update({ type: "toolcall_start", contentIndex: 2, id: "native-call", toolName: "bash" });
+    update({ type: "toolcall_delta", contentIndex: 2, delta: '{"command":"ec' });
+    emit({ type: "extension_ui_request", id: "hold-native", method: "confirm", title: "release" });
+    await new Promise((resolve) => pendingUi.set("hold-native", resolve));
+    message.content = [{ type: "text", text: chunk.repeat(80) + " final" }];
+    message.stopReason = "stop";
+    messages.push(message);
+    saveMessages();
+    emit({ type: "message_end", message });
     emit({ type: "turn_end" });
     emit({ type: "agent_end", willRetry: false });
     return false;
@@ -3073,6 +3103,50 @@ test("a Super Agent's workspace-free session_start lands in Chat, never its pers
   assert.equal(after.sessions.get(workspaceFree.id)?.parentId, pip.id);
 });
 
+test("a Super Agent lastPreview strips long link destinations and block noise before clipping", async (t) => {
+  const tmp = tempDir("pipi-daemon-preview-clean-");
+  const homeDir = path.join(tmp, "home");
+  const mockBin = writeMockAgent(tmp);
+  const ctrl = await openControl(homeDir, { HOME: tmp });
+  t.after(() => {
+    ctrl.client.close();
+    try {
+      process.kill(JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid, "SIGTERM");
+    } catch {}
+  });
+  await configureMockAgents(ctrl, mockBin);
+
+  const { session: pip } = await ctrl.call("start_session", { input: { persona: true, agentId: "pi", message: "hello" } });
+  await ctrl.waitUntil(async () => (await ctrl.readMessages(pip.id)).lastAnswer?.includes("hello"));
+
+  const longUrl = `file:///Users/blueberrycongee/${"deep/".repeat(24)}remote-host.mjs`;
+  const markdown = [
+    "",
+    "### Release checklist",
+    "> quoted setup",
+    `- Done [remote-host.mjs](${longUrl}) FINAL_MARKER **kept**`,
+    "```ts",
+    "const answer = 42;",
+    "```",
+    `tail ${"x".repeat(180)}`,
+  ].join("\n");
+  await ctrl.call("send", { sessionId: pip.id, message: markdown });
+  const read = await ctrl.waitUntil(async () => {
+    const current = await ctrl.readMessages(pip.id);
+    return current.status === "idle" && current.lastPreview?.includes("FINAL_MARKER") ? current : undefined;
+  }, 10_000);
+
+  const preview = read.lastPreview;
+  assert.ok(preview.length <= 120, `preview exceeds the budget: ${preview.length}`);
+  assert.ok(preview.includes("remote-host.mjs"), preview);
+  assert.ok(preview.includes("FINAL_MARKER"), "the label expansion must leave room for the meaningful body");
+  assert.ok(preview.includes("**kept**"), "concise inline Markdown is retained for clients that render it");
+  assert.ok(preview.includes("const answer = 42;"), "fenced code keeps its core content");
+  assert.equal(preview.includes("file://"), false, preview);
+  assert.equal(preview.includes("###"), false, preview);
+  assert.equal(preview.includes("```"), false, preview);
+});
+
 test("a silent <no-reply/> background wake on the personal agent does not mark unread", async (t) => {
   const tmp = tempDir("pipi-daemon-silent-ack-");
   const homeDir = path.join(tmp, "home");
@@ -5292,6 +5366,22 @@ test("get_messages tailMessages keeps an oversized turn whole instead of cutting
   assert.equal(tail[0].role, "user", "the window opens on the prompt that starts the turn");
   assert.equal(tail[0].content[0].text, "a very long tool turn");
   assert.deepEqual(tail.map((message) => message.role), messages.slice(2).map((message) => message.role));
+
+  const ask = async (id, type, args = {}) => {
+    ctrl.client.send({ type: "in", sessionId: sid, line: JSON.stringify({ id, type, ...args }) });
+    return JSON.parse((await ctrl.waitUntil(() => ctrl.events.find((e) => e.type === "out" && e.line?.includes(`"id":"${id}"`)))).line).data;
+  };
+  const oldState = await ask("original-count", "get_state");
+  assert.equal(oldState.historyWatermark.messageCount, messages.length);
+  const other = path.join(workDir, "switched.jsonl");
+  const wake = { role: "assistant", turnStart: true, content: [{ type: "text", text: "waking on my own" }], timestamp: 101 };
+  const newMessages = [messages[0], messages[1], wake, messages.at(-1)];
+  fs.writeFileSync(other, newMessages.map((message) => JSON.stringify({ type: "message", message }) + "\n").join(""));
+  await ask("switch-for-count", "switch_session", { sessionPath: other });
+  const switched = await ask("switched-count", "get_messages", { tailTurns: 1 });
+  assert.equal(switched.historyWatermark.messageCount, newMessages.length, "a hot switch never reuses the previous state count");
+  assert.equal(switched.historyWatermark.file, other);
+  assert.deepEqual(switched.messages, newMessages.slice(2), "native snapshots count canonical turns, not only user messages");
 });
 
 test("get_entries tail says nothing is missing when one turn fills the window", async (t) => {
@@ -5507,6 +5597,7 @@ test("liveReplay over one megabyte sheds deltas but keeps structural finalizatio
   await ctrl.waitUntil(() => ctrl.events.some((e) => e.type === "out" && e.sessionId === sid && e.line?.includes("overflow final answer")));
   second = await openControl(homeDir, { HOME: tmp });
   const again = await second.call("attach", { session: { id: sid, cwd: workDir, agentId: "pi", driver: "pi" } });
+  assert.equal(again.liveReplayOverflowed, undefined, "a long stream without missing structural events is not an overflow");
   await second.waitUntil(() => second.events.some((e) => e.type === "out" && e.sessionId === sid && e.attachId === again.id));
   const replayed = second.events.filter((e) => e.type === "out" && e.sessionId === sid && e.attachId === again.id).map((e) => JSON.parse(e.line));
   const types = replayed.map((r) => r.type);
@@ -5517,6 +5608,47 @@ test("liveReplay over one megabyte sheds deltas but keeps structural finalizatio
   const deltaCount = replayed.filter((r) => r.type === "message_update").length;
   assert.ok(deltaCount < 80, `streaming deltas were shed rather than disabling replay (${deltaCount})`);
   await ctrl.waitUntil(() => ctrl.sessions.get(sid)?.status === "idle");
+});
+
+test("native history cuts include one complete pending assistant after structural replay eviction", async (t) => {
+  const tmp = tempDir("pipi-native-snapshot-cut-");
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const ctrl = await openControl(homeDir, { HOME: tmp });
+  t.after(() => {
+    ctrl.client.close();
+    try { process.kill(JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid, "SIGTERM"); } catch {}
+  });
+  await configureMockAgents(ctrl, writeMockAgent(tmp, { dynamicEntries: true }));
+  const spec = { cwd: workDir, agentId: "pi", agentName: "Pi", driver: "pi" };
+  const { session } = await ctrl.call("attach", { session: spec });
+  const send = (cmd) => ctrl.client.send({ type: "in", sessionId: session.id, line: JSON.stringify(cmd) });
+  const query = async (id, type) => {
+    send({ id, type, tailTurns: 1 });
+    const out = await ctrl.waitUntil(() => ctrl.events.find((e) => e.type === "out" && e.line.includes(`"id":"${id}"`)));
+    return JSON.parse(out.line).data;
+  };
+  send({ id: "p-cut", type: "prompt", message: "native-snapshot-cut" });
+  await ctrl.waitUntil(() => ctrl.events.some((e) => e.type === "out" && e.line.includes("hold-native")));
+  await ctrl.call("detach", { sessionId: session.id });
+  const again = await ctrl.call("attach", { session: { ...spec, id: session.id } });
+  assert.equal(again.liveReplayOverflowed, true);
+  const tree = await query("native-tree", "get_entries");
+  const flat = await query("native-flat", "get_messages");
+  assert.deepEqual(flat.messages, [...tree.entries.map((entry) => entry.message), tree.pending]);
+  assert.deepEqual(flat.messages.map((msg) => msg.role), ["user", "assistant", "assistant", "assistant"]);
+  assert.equal(tree.pending.stopReason, "pending");
+  assert.equal(tree.pending.content[0].text, "y".repeat(80 * 16 * 1024));
+  assert.deepEqual(tree.pending.content[1], { type: "thinking", thinking: "thinking", streaming: true });
+  assert.deepEqual(tree.pending.content[2], { type: "toolCall", id: "native-call", name: "bash", arguments: {}, partialJson: '{"command":"ec' });
+  send({ type: "extension_ui_response", id: "hold-native", confirmed: true });
+  await ctrl.waitUntil(() => ctrl.sessions.get(session.id)?.status === "idle");
+  const settled = await query("native-settled", "get_entries");
+  assert.equal(settled.pending, undefined);
+  assert.equal(settled.entries.length, 4);
+  const idle = await ctrl.call("attach", { session: { ...spec, id: session.id } });
+  assert.equal(idle.liveReplayOverflowed, undefined);
 });
 
 test("message_edit uses ordered delivery and remains in mid-turn live replay", async (t) => {

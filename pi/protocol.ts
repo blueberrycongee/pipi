@@ -127,6 +127,7 @@ export interface ToolCall {
   id: string;
   name: string;
   arguments: Record<string, unknown>;
+  partialJson?: string;
   /** Kept running across `agent_settled` as a background task / subagent. */
   background?: boolean;
 }
@@ -352,8 +353,8 @@ export interface Commands {
   clear_queue: { args: {}; data: { steering: string[]; followUp: string[] } };
   new_session: { args: { parentSession?: string }; data: { cancelled: boolean } };
   get_state: { args: {}; data: SessionState };
-  get_messages: { args: { tailMessages?: number }; data: { messages: AgentMessage[]; truncatedHead?: boolean; historyWatermark?: HistoryWatermark } };
-  get_entries: { args: { tailMessages?: number }; data: { entries: PiTreeEntry[]; leafId: string | null; truncatedHead?: boolean; historyWatermark?: HistoryWatermark } };
+  get_messages: { args: { tailMessages?: number; tailTurns?: number }; data: { messages: AgentMessage[]; truncatedHead?: boolean; historyWatermark?: HistoryWatermark } };
+  get_entries: { args: { tailMessages?: number; tailTurns?: number }; data: { entries: PiTreeEntry[]; leafId: string | null; pending?: AssistantMessage; truncatedHead?: boolean; historyWatermark?: HistoryWatermark } };
   set_model: { args: { provider: string; modelId: string }; data: Model };
   get_available_models: { args: {}; data: { models: Model[] } };
   set_thinking_level: { args: { level: ThinkingLevel }; data: undefined };

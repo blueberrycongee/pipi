@@ -598,7 +598,12 @@ export function createCodexAppServerClient({
         err.data = msg.error.data;
         waiter.reject(err);
       } else {
-        waiter.resolve(msg.result);
+        try {
+          waiter.onResult?.(msg.result);
+          waiter.resolve(msg.result);
+        } catch (error) {
+          waiter.reject(error);
+        }
       }
       return;
     }
@@ -657,13 +662,13 @@ export function createCodexAppServerClient({
     markClosed(`codex app-server exited (code ${code ?? "null"}${signal ? `, signal ${signal}` : ""})`, code, signal);
   });
 
-  const request = (method, params, timeoutMs = 60_000) => {
+  const request = (method, params, timeoutMs = 60_000, onResult) => {
     if (!alive || closed) {
       return Promise.reject(new Error("codex app-server is not running"));
     }
     const id = rpcId++;
     return new Promise((resolve, reject) => {
-      const waiter = { resolve, reject, timer: undefined };
+      const waiter = { resolve, reject, onResult, timer: undefined };
       pending.set(id, waiter);
       if (timeoutMs > 0) {
         waiter.timer = setTimeout(() => {

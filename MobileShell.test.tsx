@@ -30,7 +30,8 @@ async function pair(app: App) {
 
 async function say(app: App, words: string) {
   await app.type("label:Message", words);
-  await app.submit("label:Message");
+  await app.waitFor("id:composer-send", { timeout: 10_000 });
+  await app.press("id:composer-send");
 }
 
 
@@ -89,9 +90,26 @@ computerTest("a Super Agent's conversation is pushed over the list; its own head
   await app.waitFor("id:mobile-chat-pane", { timeout: 20_000 });
   await app.waitFor("label:Message", { timeout: 20_000 });
   await app.waitFor("id:chat-back");
+  await app.waitFor("id:persona-header-capsule");
   expect(app.shows("id:chat-persona-actions"), "a Super Agent's conversation carries its own menu");
+  expect(app.count("id:persona-header") === 1, "the phone bar carries exactly one Super Agent identity");
   expect(!app.shows("id:chat-title"), "the bar adds no title over the Super Agent's own header");
   expect(!app.shows("id:mobile-tab-bar"), "no tab bar behind a conversation either");
+
+  const back = app.layout("id:chat-back")!;
+  const identity = app.layout("id:persona-header-capsule")!;
+  const actions = app.layout("id:chat-persona-actions")!;
+  expect(back && identity && actions, "all three pieces of the unified bar are laid out");
+  expect(identity.x >= back.x + back.width, `identity must clear the back button (${JSON.stringify({ back, identity, actions })})`);
+  expect(identity.x + identity.width <= actions.x, `identity must clear the actions button (${JSON.stringify({ back, identity, actions })})`);
+  expect(Math.abs(identity.y + identity.height / 2 - (back.y + back.height / 2)) <= 1, "identity and back button share one bar line");
+  expect(Math.abs(actions.y + actions.height / 2 - (back.y + back.height / 2)) <= 1, "actions and back button share one bar line");
+
+  await app.press("id:persona-header-capsule");
+  await app.waitFor("id:persona-note-persona", { timeout: 15_000 });
+  expect(app.shows("id:mobile-chat-pane"), "the capsule opens Memory & Persona over the conversation it belongs to");
+  await app.press("label:Close");
+  await app.waitUntil(() => app.count("id:persona-note-persona") === 0, { timeout: 10_000 });
 
   await say(app, "hello from the shell test");
   await app.waitFor("text:/^You said: hello from the shell test$/i", { timeout: 20_000 });
@@ -102,6 +120,28 @@ computerTest("a Super Agent's conversation is pushed over the list; its own head
   await app.waitFor("id:home-agent-default");
 }, 60_000);
 
+computerTest("a very long Super Agent name truncates inside the unified bar instead of colliding with either button", async () => {
+  const app = await launch();
+  await pair(app);
+
+  const longName = "A Super Agent With An Extraordinarily Long Name That Must Never Collide";
+  await app.press("id:home-persona-add");
+  await app.waitFor("id:persona-name-input", { timeout: 10_000 });
+  await app.type("id:persona-name-input", longName);
+  await app.type("id:persona-description-input", "Stress-tests the conversation bar truncation");
+  await app.press("id:persona-create-submit");
+  await app.waitFor("id:mobile-chat-pane", { timeout: 25_000 });
+  await app.waitFor("id:persona-header-capsule", { timeout: 15_000 });
+
+  const back = app.layout("id:chat-back")!;
+  const identity = app.layout("id:persona-header-capsule")!;
+  const actions = app.layout("id:chat-persona-actions")!;
+  expect(back && identity && actions, "all three pieces of the unified bar are laid out for a long name");
+  expect(identity.x >= back.x + back.width, `long identity must clear back (${JSON.stringify({ back, identity, actions })})`);
+  expect(identity.x + identity.width <= actions.x, `long identity must clear actions (${JSON.stringify({ back, identity, actions })})`);
+  expect(identity.height <= 44, `long identity stays on the one-line bar (${JSON.stringify(identity)})`);
+}, 60_000);
+
 computerTest("the iMessage composer embeds send/stop inside the bubble and lets users queue a second message while running", async () => {
   const app = await launch();
   await pair(app);
@@ -110,13 +150,16 @@ computerTest("the iMessage composer embeds send/stop inside the bubble and lets 
   await app.waitFor("id:mobile-chat-pane", { timeout: 20_000 });
   await app.waitFor("label:Message", { timeout: 20_000 });
 
-  // Idle and empty: pure iMessage bubble with no trailing action button.
+  // Idle and empty: the embedded seat is the microphone, never send or stop.
+  expect(app.shows("id:voice-dictation"), "idle empty bubble offers voice dictation");
   expect(!app.shows("id:composer-send"), "idle empty bubble hides the send button");
   expect(!app.shows("id:composer-stop"), "idle empty bubble hides the stop button");
 
   // Typing reveals the embedded send button inside the bubble; pressing it sends cleanly.
+  const restingIdentityWidth = app.layout("id:persona-header-capsule")!.width;
   await app.type("label:Message", "slow check");
   await app.waitFor("id:composer-send", { timeout: 10_000 });
+  expect(!app.shows("id:voice-dictation"), "typing replaces voice dictation with send");
   expect(!app.shows("id:composer-stop"), "typing hides the stop button");
   const field = app.layout("id:mobile-composer-field");
   const sendBtn = app.layout("id:composer-send");
@@ -128,6 +171,9 @@ computerTest("the iMessage composer embeds send/stop inside the bubble and lets 
 
   // While running with an empty field, the embedded stop button takes the same bottom-right seat.
   await app.waitFor("id:composer-stop", { timeout: 10_000 });
+  await app.waitFor("id:persona-header-working", { timeout: 10_000 });
+  const runningIdentityWidth = app.layout("id:persona-header-capsule")!.width;
+  expect(Math.abs(runningIdentityWidth - restingIdentityWidth) <= 0.5, "the quiet running cue never shifts the identity capsule");
   const stopBtn = app.layout("id:composer-stop");
   expect(
     field && stopBtn && stopBtn.x >= field.x && stopBtn.x + stopBtn.width <= field.x + field.width + 1,

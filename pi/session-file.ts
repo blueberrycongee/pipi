@@ -1,5 +1,6 @@
 import fs from "fs/promises";
 import { editSnapshot, parseEdits } from "../sidecar/message-edits-core.mjs";
+import { DEFAULT_TAIL_TURNS, isCanonicalTurnBoundary, sanitizeCorruptedReconcileRuns } from "../sidecar/session-heal-core.mjs";
 import type {
   AgentMessage,
   AssistantMessage,
@@ -37,6 +38,7 @@ export interface SessionSnapshot {
   truncatedHead?: boolean;
   headOffsetBytes?: number;
   totalBytes?: number;
+  mtimeMs?: number;
 }
 
 export interface SessionTailRead {
@@ -45,10 +47,12 @@ export interface SessionTailRead {
   /** Byte offset in the whole file at which `tailText` begins. */
   tailOffsetBytes: number;
   totalBytes: number;
+  mtimeMs?: number;
   /** Byte offset at which the file's first message line begins (right after the header line). Older daemons omit it; `tailReadHeadEnd` derives it then. */
   headEndBytes?: number;
   /** Byte offset at which the window's first whole line begins: below it is the one partial line the window cut. */
   lineStartBytes?: number;
+  lineBytes?: number[];
 }
 
 export interface SessionSnapshotOptions {
@@ -140,6 +144,7 @@ function parseExternalSnapshot(lines: Record<string, unknown>[], options?: Sessi
         }
       : undefined;
 
+  const messages = agentId === "antigravity" ? sanitizeCorruptedReconcileRuns(rawMessages) : rawMessages;
   return {
     kind: "external",
     id: typeof header.id === "string" ? header.id : undefined,
@@ -150,7 +155,7 @@ function parseExternalSnapshot(lines: Record<string, unknown>[], options?: Sessi
     model,
     thinkingLevel: asThinkingLevel(header.thinkingLevel),
     context,
-    messages: options?.keepBackgroundTools ? rawMessages : stripStaleBackgroundFlags(rawMessages),
+    messages: options?.keepBackgroundTools ? messages : stripStaleBackgroundFlags(messages),
   };
 }
 
@@ -387,12 +392,6 @@ function parseJsonObject(line: string): Record<string, unknown> | undefined {
   return undefined;
 }
 
-function parsedEntryIsTurnBoundary(entry: Record<string, unknown>): boolean {
-  if (entry.type !== "message" || !entry.message || typeof entry.message !== "object") return false;
-  const msg = entry.message as { role?: unknown; turnStart?: unknown };
-  return msg.role === "user" || msg.turnStart === true;
-}
-
 /**
  * Where the file's first message line begins: the daemon's own figure, or —
  * for a read that predates it — the header line's UTF-8 length plus its LF.
@@ -416,7 +415,7 @@ export function parseSessionTailSnapshot(
   read: SessionTailRead,
   options?: SessionSnapshotOptions & { minTurns?: number },
 ): SessionSnapshot | undefined {
-  const minTurns = Math.max(1, options?.minTurns ?? 12);
+  const minTurns = Math.max(1, options?.minTurns ?? DEFAULT_TAIL_TURNS);
   const headEndBytes = tailReadHeadEnd(read);
   const split = read.tailText.split("\n");
   // The window's first whole line: the daemon says exactly where it starts; the
@@ -438,21 +437,21 @@ export function parseSessionTailSnapshot(
   // boundary; a line the writer has not finished yet stays as it is (the parser
   // tolerates it) rather than costing the newest message of a live file.
   if (split.at(-1) === "") split.pop();
-  const lines: { text: string; offset: number; obj?: Record<string, unknown> }[] = [];
-  for (const text of split) {
+  const lines: { offset: number; obj?: Record<string, unknown> }[] = [];
+  for (let i = 0; i < split.length; i++) {
+    const text = split[i];
     const at = lineOffset;
-    lineOffset += utf8Length(text) + 1;
-    if (text) lines.push({ text, offset: at });
+    lineOffset += (read.lineBytes?.[i + (partialHead ? 1 : 0)] ?? utf8Length(text)) + 1;
+    if (text) lines.push({ obj: parseJsonObject(text), offset: at });
   }
   if (!lines.length) return undefined;
 
   let start = 0;
   let turns = 0;
   let earliestBoundary = -1;
+  const messages = lines.map(({ obj }) => obj?.type === "message" ? obj.message : undefined);
   for (let at = lines.length - 1; at >= 0; at--) {
-    const obj = parseJsonObject(lines[at].text);
-    lines[at].obj = obj;
-    if (!obj || !parsedEntryIsTurnBoundary(obj)) continue;
+    if (!isCanonicalTurnBoundary(messages, at)) continue;
     turns++;
     // The scan runs downward, so the last boundary it meets is the earliest one.
     earliestBoundary = at;
@@ -496,6 +495,7 @@ export function parseSessionTailSnapshot(
     truncatedHead: !reachedStart,
     headOffsetBytes: reachedStart ? 0 : lines[start].offset,
     totalBytes: read.totalBytes,
+    mtimeMs: read.mtimeMs,
   };
 }
 

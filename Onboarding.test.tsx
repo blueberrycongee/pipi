@@ -484,9 +484,9 @@ test("starter presets are visible but opt-in, and selected zero-dependency prese
   await app.waitFor("text:Start using pipi");
 
   await app.press("id:onboarding-squad-docs-notes");
-  await app.waitFor("text:Adopt 1 and start");
+  await app.waitFor("text:Create 1 and start");
   await app.press("id:onboarding-squad-tech-radar");
-  await app.waitFor("text:Adopt 2 and start");
+  await app.waitFor("text:Create 2 and start");
   await app.press("id:onboarding-continue");
   await app.waitUntil(() => app.count("id:onboarding-root") === 0);
   await app.waitFor("text:Notes");
@@ -504,7 +504,7 @@ test("choosing a workspace makes repo-auditor available as a third optional star
   await app.waitFor("id:onboarding-squad-repo-auditor");
   expect(app.texts()).toContain("Start using pipi");
   await app.press("id:onboarding-squad-repo-auditor");
-  await app.waitFor("text:Adopt 1 and start");
+  await app.waitFor("text:Create 1 and start");
   await app.press("id:onboarding-continue");
   await app.waitUntil(() => app.count("id:onboarding-root") === 0);
   await app.waitFor("text:Bug Hunter");
@@ -528,7 +528,7 @@ test("the starter squad shares the optional bot-import step without becoming man
   await app.press("id:onboarding-import-openclaw-workspace");
   await app.waitFor("text:Start using pipi");
   await app.press("id:onboarding-squad-docs-notes");
-  await app.waitFor("text:Adopt 1 and start");
+  await app.waitFor("text:Create 1 and start");
   await app.press("id:onboarding-continue");
   await app.waitUntil(() => app.count("id:onboarding-root") === 0);
   await app.waitFor("text:Notes");

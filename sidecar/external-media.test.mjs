@@ -4,12 +4,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BRIDGE = path.join(__dirname, "external-agent.mjs");
 
-function startBridge(t, driver, agentId, binaryPath, extraConfig = {}) {
+function startBridge(t, driver, agentId, binaryPath, extraConfig = {}, extraEnv = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), `pipi-ext-media-${driver}-`));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const config = {
@@ -20,7 +20,7 @@ function startBridge(t, driver, agentId, binaryPath, extraConfig = {}) {
     binaryPath,
     ...extraConfig,
   };
-  const env = { ...process.env, PI_CODING_AGENT_DIR: path.join(home, "agent") };
+  const env = { ...process.env, PI_CODING_AGENT_DIR: path.join(home, "agent"), ...extraEnv };
   delete env.PI_CODING_AGENT_SESSION_DIR;
   const child = spawn(process.execPath, [BRIDGE, JSON.stringify(config)], { cwd: home, env, stdio: ["pipe", "pipe", "ignore"] });
   t.after(() => child.kill());
@@ -190,6 +190,63 @@ rl.on("line", (line) => {
   assert.equal(toolEnd.result.content.some((b) => b.type === "resource" && b.uri === "file:///tmp/clip.mp4"), true);
   const assistantEnd = bridge.records.find((r) => r.type === "message_end" && r.message?.role === "assistant");
   assert.ok(assistantEnd.message.content.some((b) => b.type === "audio" && b.mimeType === "audio/mpeg"));
+});
+
+test("Antigravity step outputs are tool text or assistant prose, not media", async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-agy media-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const step = (root, n) => path.join(root, "brain", "acp-1", ".system_generated", "steps", String(n), "output.txt");
+  const cli = path.join(home, ".gemini", "antigravity-cli");
+  const legacy = path.join(home, ".gemini", "antigravity");
+  const external = step(home, 1);
+  const link = (file) => ({ type: "resource_link", uri: pathToFileURL(file).href });
+  const cliLink = link(step(cli, 4595));
+  const externalLink = link(external);
+  for (const [file, body] of [[step(cli, 4595), "Restored CLI reply."], [step(legacy, 1), "Restored legacy reply."], [external, "Not a reply."]]) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, body);
+  }
+  const unreadable = step(cli, 2);
+  if (process.platform !== "win32") {
+    fs.mkdirSync(path.dirname(unreadable), { recursive: true });
+    fs.symlinkSync(external, unreadable);
+  }
+  const updates = [
+    { sessionUpdate: "tool_call", toolCallId: "tc", title: "Run command", status: "in_progress" },
+    { sessionUpdate: "tool_call_update", toolCallId: "tc", status: "completed",
+      content: [{ type: "content", content: cliLink }, externalLink],
+      rawOutput: { content: [{ type: "text", text: "Command finished." }, { type: "resource", resource: { uri: cliLink.uri, text: "Tool detail." } }] } },
+    { sessionUpdate: "agent_message_chunk", content: [
+      cliLink, { type: "resource", resource: { uri: link(step(legacy, 1)).uri } },
+      { type: "resource", resource: { uri: cliLink.uri, text: "Inline reply." } }, link(unreadable), externalLink,
+    ] },
+  ];
+  const bin = path.join(home, "mock-acp.mjs");
+  fs.writeFileSync(bin, `#!/usr/bin/env node
+import readline from "node:readline";
+const send = (msg) => console.log(JSON.stringify({ jsonrpc: "2.0", ...msg }));
+for await (const line of readline.createInterface({ input: process.stdin })) {
+  const { method, id } = JSON.parse(line);
+  if (method === "initialize") send({ id, result: { protocolVersion: 1 } });
+  if (method === "session/new") send({ id, result: { sessionId: "acp-1" } });
+  if (method === "session/prompt") {
+    for (const update of ${JSON.stringify(updates)}) send({ method: "session/update", params: { sessionId: "acp-1", update } });
+    send({ id, result: { stopReason: "end_turn" } });
+  }
+}
+`, { mode: 0o755 });
+  const bridge = startBridge(t, "acp", "antigravity", bin, {}, { HOME: home, USERPROFILE: home, ANTIGRAVITY_CLI_HOME: "" });
+  await bridge.request("prompt", { message: "go" });
+  await bridge.waitUntil(() => bridge.records.some((r) => r.type === "agent_settled"));
+  const ordinary = { type: "resource", uri: externalLink.uri };
+  assert.deepEqual(bridge.records.find((r) => r.type === "tool_execution_end").result.content, [
+    { type: "text", text: `Command finished.\n\n${cliLink.uri}\n\nTool detail.` }, ordinary,
+  ]);
+  const events = bridge.records.filter((r) => r.type === "message_update").map((r) => r.assistantMessageEvent);
+  assert.deepEqual(events.filter((e) => e.type === "text_delta").map((e) => e.delta), [
+    "Restored CLI reply.", "Restored legacy reply.", "Inline reply.", `Unable to display Antigravity step output: ${link(unreadable).uri}`,
+  ]);
+  assert.deepEqual(events.filter((e) => e.type === "media_block").map((e) => e.block), [ordinary]);
 });
 
 test("ACP normalizes Antigravity Run mcp_pipi_present_files and preserves args/rawOutput across updates", async (t) => {

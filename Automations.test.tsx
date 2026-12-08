@@ -75,11 +75,11 @@ test("Automations has no tab, no sidebar row and no shortcut of its own: nothing
   // Nothing of the layer or the drawer exists until first asked for.
   expect(app.count("id:automation-modal")).toBe(0);
   expect(app.count("id:persona-info-drawer")).toBe(0);
-  // The sidebar's top is New session alone; its footer only has Settings.
+  // The sidebar's top is New session alone; its footer has Settings and the intentional GitHub link.
   expect(app.count("id:sidebar-automations")).toBe(0);
   expect(app.count("id:sidebar-new-session")).toBe(1);
   expect(app.count("label:Settings")).toBe(1);
-  expect(app.count("label:pipi on GitHub")).toBe(0);
+  expect(app.count("label:pipi on GitHub")).toBe(1);
   // A single restored tab has no count badge.
   expect(app.count("id:session-pill")).toBe(1);
   expect(app.count("id:session-pill-tab-count")).toBe(0);
@@ -208,10 +208,22 @@ test("an empty drawer says one quiet line; its + sets one up by hand in the laye
   await app.press("label:Enable Renamed watch");
   await app.waitUntil(() => !rowSays(app, id, "Paused") && app.accessibility("label:Enable Renamed watch")?.checked === "true");
 
-  // A press on the row opens it again; Delete asks, then takes the row and the layer.
+  // A press on the row opens it again; Delete takes the row and the layer at once, and Undo restores it.
   await app.press("label:Renamed watch");
   await app.waitFor(`id:automation-detail-${id}`);
   app.onDialog(() => "Delete");
+  await app.press("id:automation-delete");
+  await app.waitUntil(() => app.count("id:automation-modal") === 0);
+  await app.waitFor("id:persona-drawer-empty");
+  expect(app.count(`id:persona-drawer-automation-${id}`)).toBe(0);
+  await app.waitFor("text:Undo");
+  await app.press("text:Undo");
+  await app.waitFor(`id:persona-drawer-automation-${id}`);
+  expect(rowSays(app, id, "Renamed watch")).toBe(true);
+
+  // A second delete stays deleted once its undo window is dismissed.
+  await app.press("label:Renamed watch");
+  await app.waitFor(`id:automation-detail-${id}`);
   await app.press("id:automation-delete");
   await app.waitUntil(() => app.count("id:automation-modal") === 0);
   await app.waitFor("id:persona-drawer-empty");

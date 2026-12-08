@@ -52,6 +52,8 @@ import {
 } from "./agent-usage.mjs";
 import { agentAuthEnv, childEnv, detachRemainder, detachSlice, detachString, ensureDir, externalSessionsDir, killProcessTree, resolveAgentApiKey, resolveBinary, resolveMcpStdioCommand, shellForCommand, spawnBinary, pipiNodeExecutable } from "./env-paths.mjs";
 import { materializeMediaCache, mediaCacheDirFor } from "./media-cache.mjs";
+import { readEdits } from "./message-edits.mjs";
+import { assistantTextKeys, corruptedReconcileIndexes, healExternalSessionFile, isCanonicalTurnBoundary, tailMessagesByTurns } from "./session-heal.mjs";
 import { titleWords } from "./session-index.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -68,11 +70,7 @@ export function tailMessagesAtTurnBoundary(messages, tailMessages) {
   if (!Array.isArray(messages)) return { messages: [] };
   if (limit === undefined || messages.length <= limit) return { messages };
   let start = messages.length - limit;
-  while (start > 0) {
-    const message = messages[start];
-    if (message && (message.role === "user" || message.turnStart === true)) break;
-    start--;
-  }
+  while (start > 0 && !isCanonicalTurnBoundary(messages, start)) start--;
   if (start <= 0) return { messages };
   return { messages: messages.slice(start), truncatedHead: true };
 }
@@ -1275,10 +1273,10 @@ async function readSessionJsonlStream(targetPath, onLine) {
 async function loadExternalSession(targetPath) {
   cancelSaveSoon();
   await closeAppendHandle();
-  const loadedMessages = [];
+  let loadedMessages = [];
   const loadedUsage = [];
   let header = undefined;
-  const { totalBytes, headerBytes } = await readSessionJsonlStream(targetPath, (line) => {
+  let { totalBytes, headerBytes } = await readSessionJsonlStream(targetPath, (line) => {
     const parsed = JSON.parse(line);
     if (parsed.type === "pipi_external_session") {
       header = parsed;
@@ -1291,6 +1289,14 @@ async function loadExternalSession(targetPath) {
       header = { id: parsed.id, name: undefined, nativeThreadId: undefined };
     }
   });
+  if (header?.agentId === "antigravity" && corruptedReconcileIndexes(loadedMessages).size) {
+    const healed = await healExternalSessionFile(targetPath, { agentId: header.agentId });
+    if (healed.wrote) {
+      loadedMessages = healed.messages;
+      totalBytes = healed.bytes;
+    }
+  }
+  const diskMessageCount = loadedMessages.length;
   sessionFile = targetPath;
   sessionId = header?.id || path.basename(targetPath, ".jsonl");
   sessionName = header?.name;
@@ -1347,7 +1353,7 @@ async function loadExternalSession(targetPath) {
   messagesDirty = false;
   if (clearStaleBackgroundTools(loadedMessages)) markMessagesDirty();
   if (isAntigravityAcp() && nativeThreadId) {
-    if (reconcileAgyTranscript(loadedMessages, nativeThreadId)) markMessagesDirty();
+    reconcileAgyTranscript(loadedMessages, nativeThreadId, readEdits(targetPath));
   }
   messages = loadedMessages;
   // The file already holds what was loaded: appends continue from there, and
@@ -1355,13 +1361,13 @@ async function loadExternalSession(targetPath) {
   // back to a rewrite.
   flushed = {
     key: stableHeaderKey(header || {}),
-    messages: loadedMessages.length,
+    messages: diskMessageCount,
     usage: loadedUsage.length,
     bytes: totalBytes,
     headerBytes,
   };
-  if (messagesDirty && sessionFile) {
-    await saveExternalSession().catch(() => undefined);
+  if (messagesDirty || loadedMessages.length !== diskMessageCount) {
+    await saveExternalSession();
   } else if (loadedMessages.length) {
     scheduleTrimPersistedMessages(loadedMessages.length);
   }
@@ -1721,6 +1727,15 @@ async function runSingleTurn(promptText, images, turnEpoch, emitTurn) {
   return "done";
 }
 
+function insertTurnUser(content) {
+  liveTurnStream?.checkpoint({ keepOpenTools: true });
+  const message = { role: "user", content, timestamp: Date.now() };
+  messages.push(message);
+  saveExternalSessionSoon();
+  emit({ type: "message_start", message });
+  emit({ type: "message_end", message });
+}
+
 function makeTurnStreamHelper(turnEpoch = sessionEpoch, { turnStart = false } = {}) {
   const emitTurn = (record) => {
     if (sessionEpoch === turnEpoch) emit(record);
@@ -1736,6 +1751,15 @@ function makeTurnStreamHelper(turnEpoch = sessionEpoch, { turnStart = false } = 
   /** Each closed block's contentIndex — close order is not start order. */
   const blockIdx = [];
   const openTools = new Map();
+  const unpersistedToolCalls = new Set();
+  const pendingResults = [];
+  const commitAssistant = (assistant) => {
+    messages.push(assistant);
+    unpersistedToolCalls.clear();
+    for (const result of pendingResults) messages.push(result);
+    pendingResults.length = 0;
+    addInto(sessionUsage, fromUsage(assistant.usage));
+  };
   // What the engine reported for this turn: stamped on the turn's last
   // assistant message, the way Pi stamps each of its own.
   const usageParts = [];
@@ -1815,8 +1839,8 @@ function makeTurnStreamHelper(turnEpoch = sessionEpoch, { turnStart = false } = 
      * index they opened at, not appended. The still-open block is marked
      * `streaming`, a call still running `background`.
      */
-    pending() {
-      if (sessionEpoch !== turnEpoch || !msgOpen || finished) return undefined;
+    snapshotMessages() {
+      if (sessionEpoch !== turnEpoch || !msgOpen || finished) return messages;
       const content = new Array(nextIdx);
       for (let i = 0; i < blocks.length; i++) {
         const b = blocks[i];
@@ -1824,8 +1848,8 @@ function makeTurnStreamHelper(turnEpoch = sessionEpoch, { turnStart = false } = 
       }
       if (thinkIdx !== undefined) content[thinkIdx] = { type: "thinking", thinking: thinkBuf, streaming: true };
       if (textIdx !== undefined) content[textIdx] = { type: "text", text: textBuf, streaming: true };
-      if (!content.length || content.some((b) => !b)) return undefined;
-      return {
+      if (!content.length || content.some((b) => !b)) return messages;
+      const pending = {
         role: "assistant",
         content,
         provider: currentModel.provider,
@@ -1835,6 +1859,7 @@ function makeTurnStreamHelper(turnEpoch = sessionEpoch, { turnStart = false } = 
         ...(startTurn ? { turnStart: true } : {}),
         timestamp: Date.now(),
       };
+      return [...messages, pending, ...pendingResults];
     },
     /** Tokens or cost the engine reported for this turn. After the answer, it is the session's all the same. */
     usage(part) {
@@ -1913,6 +1938,7 @@ function makeTurnStreamHelper(turnEpoch = sessionEpoch, { turnStart = false } = 
       blocks.push(tc);
       blockIdx.push(idx);
       calledTools.add(id);
+      unpersistedToolCalls.add(id);
       openTools.set(id, {
         name,
         block: tc,
@@ -2002,8 +2028,12 @@ function makeTurnStreamHelper(turnEpoch = sessionEpoch, { turnStart = false } = 
         timestamp: Date.now(),
       };
       if (sessionEpoch === turnEpoch) {
-        clearStaleBackgroundTools(messages, id);
-        messages.push(toolMsg);
+        if (unpersistedToolCalls.has(id)) pendingResults.push(toolMsg);
+        else {
+          clearStaleBackgroundTools(messages, id);
+          messages.push(toolMsg);
+          saveExternalSessionSoon();
+        }
       }
       const result = { content, ...(details !== undefined ? { details } : {}) };
       emitTurn({ type: "tool_execution_end", toolCallId: id, toolName: name, result, isError: !!isError, durationMs });
@@ -2030,7 +2060,7 @@ function makeTurnStreamHelper(turnEpoch = sessionEpoch, { turnStart = false } = 
      * the turn or dropping open background tools — so a pre-wake reply stays
      * visible and distinct when background wakes follow in the same run.
      */
-    checkpoint({ keepOpenTools = true, startNextTurn = true } = {}) {
+    checkpoint({ keepOpenTools = true, startNextTurn = true, deferred = false } = {}) {
       if (!msgOpen) {
         if (startNextTurn) startTurn = true;
         return false;
@@ -2047,13 +2077,12 @@ function makeTurnStreamHelper(turnEpoch = sessionEpoch, { turnStart = false } = 
         provider: currentModel.provider,
         model: currentModel.id,
         usage,
-        stopReason: "stop",
+        stopReason: deferred ? "deferred" : "stop",
         ...(startTurn ? { turnStart: true } : {}),
         timestamp: Date.now(),
       };
       if (sessionEpoch === turnEpoch) {
-        messages.push(assistantMsg);
-        addInto(sessionUsage, fromUsage(usage));
+        commitAssistant(assistantMsg);
         saveExternalSessionSoon();
       }
       emitTurn({ type: "message_end", message: assistantMsg });
@@ -2119,10 +2148,7 @@ function makeTurnStreamHelper(turnEpoch = sessionEpoch, { turnStart = false } = 
           ...(startTurn ? { turnStart: true } : {}),
           timestamp: Date.now(),
         };
-        if (counted) {
-          messages.push(assistantMsg);
-          addInto(sessionUsage, fromUsage(usage));
-        }
+        if (counted) commitAssistant(assistantMsg);
         emitTurn({ type: "message_end", message: assistantMsg });
       } else if (counted) {
         recordUsageEntry(usage, "turn");
@@ -2676,10 +2702,7 @@ function handleCodexServerRequest(msg) {
         const response = formatCodexUserInputResponse(fields, answer);
         if (!answer?.cancelled && !answer?.declined) {
           const said = formAnswerText(fields, answer?.answers);
-          if (said) {
-            messages.push({ role: "user", content: [{ type: "text", text: said }], timestamp: Date.now() });
-            saveExternalSessionSoon();
-          }
+          if (said) insertTurnUser([{ type: "text", text: said }]);
         }
         return response;
       },
@@ -3141,14 +3164,10 @@ async function runCodexAppServerTurn(client, promptText, images, turnEpoch) {
             input: buildCodexTurnInput(next.text, steerImagePaths),
           },
           15_000,
+          () => {
+            if (sessionEpoch === turnEpoch) insertTurnUser([{ type: "text", text: next.text }, ...next.images]);
+          },
         );
-        const steerMsg = { role: "user", content: [{ type: "text", text: next.text }, ...next.images], timestamp: Date.now() };
-        if (sessionEpoch === turnEpoch) {
-          messages.push(steerMsg);
-          saveExternalSessionSoon();
-          emit({ type: "message_start", message: steerMsg });
-          emit({ type: "message_end", message: steerMsg });
-        }
         return true;
       } catch {
         queuedSteering.unshift(next);
@@ -3528,6 +3547,12 @@ function extractAcpToolResult(content, rawOutput) {
       : undefined;
   const blocks = [];
   const parts = [];
+  const stepNotes = [];
+  const pushMedia = (item) => {
+    const media = normalizeMediaBlock(item);
+    if (agyStepOutput(media)) stepNotes.push(media.text || media.uri);
+    else if (media) blocks.push(media);
+  };
   const pushItem = (item) => {
     if (!item || typeof item !== "object") return;
     if (item.type === "text" && typeof item.text === "string") {
@@ -3546,8 +3571,7 @@ function extractAcpToolResult(content, rawOutput) {
       parts.push(`${header}\n${body}`);
       return;
     }
-    const media = normalizeMediaBlock(item);
-    if (media) blocks.push(media);
+    pushMedia(item);
   };
 
   if (typeof content === "string" && content) parts.push(content);
@@ -3557,14 +3581,11 @@ function extractAcpToolResult(content, rawOutput) {
   if (rawOutput && typeof rawOutput === "object" && Array.isArray(rawOutput.content)) {
     for (const item of rawOutput.content) {
       if (item?.type === "text" && typeof item.text === "string" && parts.length === 0) parts.push(item.text);
-      else {
-        const media = normalizeMediaBlock(item);
-        if (media) blocks.push(media);
-      }
+      else pushMedia(item);
     }
   }
 
-  let text = parts.join("\n\n");
+  let text = parts.concat(stepNotes).join("\n\n");
   if (!text && blocks.length === 0) {
     if (typeof rawOutput === "string") text = rawOutput;
     else if (rawOutput && typeof rawOutput === "object") text = JSON.stringify(rawOutput, null, 2);
@@ -3590,7 +3611,7 @@ let acpLoadSession = false;
 let acpRpcId = 1;
 const acpPending = new Map(); // rpc id → {resolve, reject}
 let acpStream = undefined; // stream helper of the in-flight prompt
-/** The turn stream accumulating right now, on any driver: its `pending()` is what `get_messages` adds so a (re)attached client sees the in-flight message. */
+/** The turn stream whose snapshot extends the committed transcript. */
 let liveTurnStream = undefined;
 let acpOutBuf = "";
 let acpErrBuf = "";
@@ -3901,7 +3922,7 @@ function qoderProcessTranscriptLine(line) {
   const responseGroup = record.responseGroupId || record.requestTokenAnchor || record.uuid;
   const hasProjectable = blocks.some((block) => block?.type === "thinking" || block?.type === "text");
   if (hasProjectable && qoderAcp.projectedGroup && responseGroup !== qoderAcp.projectedGroup && acpStream?.hasTrailingText()) {
-    acpStream.checkpoint({ keepOpenTools: true });
+    acpStream.checkpoint({ keepOpenTools: true, startNextTurn: false, deferred: true });
   }
   let emitted = false;
   for (const block of blocks) {
@@ -4102,15 +4123,46 @@ function isAntigravitySwarmTool(u) {
   return u._meta?.is_mcp_tool_call !== true;
 }
 
-function agyHomeRoot() {
-  const raw = process.env.ANTIGRAVITY_CLI_HOME
+function agyCliHomePath() {
+  return process.env.ANTIGRAVITY_CLI_HOME
     ? path.resolve(process.env.ANTIGRAVITY_CLI_HOME)
     : path.join(os.homedir(), ".gemini", "antigravity-cli");
+}
+
+function agyHomeRoot(raw = agyCliHomePath()) {
   try {
     return fs.realpathSync(raw);
   } catch {
     return undefined;
   }
+}
+
+function agyStepOutput(media) {
+  if (!isAntigravityAcp() || media?.type !== "resource" || !media.uri.startsWith("file:")) return;
+  let file;
+  try {
+    file = fileURLToPath(media.uri);
+  } catch {
+    return;
+  }
+  for (const root of [agyCliHomePath(), path.join(os.homedir(), ".gemini", "antigravity")]) {
+    const segments = path.relative(root, file).split(path.sep);
+    const [brain, id, generated, steps, n, name] = segments;
+    if (segments.length === 6 && brain === "brain" && AGY_NATIVE_ID.test(id) && generated === ".system_generated" && steps === "steps" && /^\d+$/.test(n) && name === "output.txt") {
+      return { root, segments };
+    }
+  }
+}
+
+function agyReadStepOutput({ root, segments }, uri) {
+  const managedRoot = agyHomeRoot(root);
+  const file = managedRoot && agyManagedPathSync(managedRoot, segments, "file");
+  if (file && file.info.size <= AGY_MAX_STEP_BYTES) {
+    try {
+      return fs.readFileSync(file.path, { encoding: "utf8", flag: fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) });
+    } catch {}
+  }
+  return `Unable to display Antigravity step output: ${uri}`;
 }
 
 /** Verifies every path segment below `root` exists, has the expected type, and is not a symlink. */
@@ -4482,68 +4534,67 @@ function readAgyReconcileSteps(filePath) {
   return steps;
 }
 
-function reconcileAgyTranscript(loadedMessages, acpId) {
-  if (!Array.isArray(loadedMessages) || loadedMessages.length === 0) return false;
-  if (!acpId || !AGY_NATIVE_ID.test(acpId)) return false;
+function reconcileAgyTranscript(loadedMessages, acpId, edits) {
+  if (!loadedMessages.length || !AGY_NATIVE_ID.test(acpId)) return;
   const root = agyHomeRoot();
-  if (!root) return false;
+  if (!root) return;
   const full = agyManagedPathSync(root, ["brain", acpId, ".system_generated", "logs", "transcript_full.jsonl"], "file");
   const compact = full ? undefined : agyManagedPathSync(root, ["brain", acpId, ".system_generated", "logs", "transcript.jsonl"], "file");
   const file = full || compact;
-  if (!file || file.info.size <= 0 || file.info.size > AGY_MAX_RECONCILE_BYTES) return false;
+  if (!file || file.info.size <= 0 || file.info.size > AGY_MAX_RECONCILE_BYTES) return;
 
   const steps = readAgyReconcileSteps(file.path);
-  if (!steps || !steps.length) return false;
+  if (!steps?.length) return;
 
   const existingAssistantTexts = new Set();
-  let lastAssistantText = "";
-  let lastUserText = "";
-  let lastSavedAt = 0;
+  let anchor;
+  let anchorTexts;
+  let lastSavedAt = -Infinity;
   for (const m of loadedMessages) {
-    if (typeof m?.timestamp === "number" && m.timestamp > lastSavedAt) lastSavedAt = m.timestamp;
-    const text = messagePlainText(m);
-    if (!text) continue;
+    if (Number.isFinite(m.timestamp)) lastSavedAt = Math.max(lastSavedAt, m.timestamp);
     if (m.role === "assistant") {
-      existingAssistantTexts.add(text);
-      lastAssistantText = text;
+      const keys = assistantTextKeys(m);
+      for (const key of keys) existingAssistantTexts.add(key);
+      if (keys.length) {
+        anchor = m;
+        anchorTexts = keys;
+      }
     } else if (m.role === "user") {
-      lastUserText = text;
+      anchor = m;
+      anchorTexts = [messagePlainText(m)];
     }
+  }
+  if (!Number.isFinite(anchor?.timestamp)) return;
+  for (const { original, content } of edits) {
+    if (typeof original === "string") existingAssistantTexts.add(original.trim());
+    if (typeof content === "string") existingAssistantTexts.add(content.trim());
   }
 
   let anchorIdx = -1;
-  if (lastAssistantText) {
-    for (let i = steps.length - 1; i >= 0; i--) {
-      const s = steps[i];
-      if (s.type === "PLANNER_RESPONSE" && typeof s.content === "string" && s.content.trim() === lastAssistantText) {
-        anchorIdx = i;
-        break;
-      }
+  let distance = Infinity;
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const step = steps[i];
+    if (step.type !== (anchor.role === "user" ? "USER_INPUT" : "PLANNER_RESPONSE")) continue;
+    if (typeof step.content !== "string") continue;
+    const text = anchor.role === "user" ? extractAgyUserRequest(step.content) : step.content.trim();
+    const gap = Math.abs(Date.parse(step.created_at) - anchor.timestamp);
+    if (text && anchorTexts.includes(text) && gap <= 120_000 && gap < distance) {
+      anchorIdx = i;
+      distance = gap;
     }
   }
-  if (anchorIdx === -1 && lastUserText) {
-    for (let i = steps.length - 1; i >= 0; i--) {
-      const s = steps[i];
-      if (s.type === "USER_INPUT" && extractAgyUserRequest(s.content) === lastUserText) {
-        anchorIdx = i;
-        break;
-      }
-    }
-  }
+  if (anchorIdx === -1) return;
 
-  const lastMsg = loadedMessages[loadedMessages.length - 1];
-  const minAfterAbort = lastMsg?.role === "assistant" && lastMsg.stopReason === "aborted" ? Number(lastMsg.timestamp || 0) : 0;
-  const requireTimestampAfter = anchorIdx === -1 ? lastSavedAt : minAfterAbort;
-
-  let added = false;
+  const before = loadedMessages.length;
   for (let i = anchorIdx + 1; i < steps.length; i++) {
     const s = steps[i];
+    if (s.type === "USER_INPUT") break;
     if (s.type !== "PLANNER_RESPONSE" || s.status !== "DONE") continue;
     if (typeof s.content !== "string") continue;
     const text = s.content.trim();
     if (!text || existingAssistantTexts.has(text)) continue;
     const stepMs = typeof s.created_at === "string" ? Date.parse(s.created_at) : NaN;
-    if (requireTimestampAfter > 0 && (!Number.isFinite(stepMs) || stepMs <= requireTimestampAfter)) continue;
+    if (!Number.isFinite(stepMs) || stepMs <= lastSavedAt || stepMs < loadedMessages.at(-1).timestamp) continue;
     const content = [];
     if (typeof s.thinking === "string" && s.thinking.trim()) {
       content.push({ type: "thinking", thinking: s.thinking });
@@ -4556,13 +4607,11 @@ function reconcileAgyTranscript(loadedMessages, acpId) {
       model: currentModel.id,
       usage: zeroUsage,
       stopReason: "stop",
-      turnStart: true,
-      timestamp: Number.isFinite(stepMs) ? stepMs : Date.now(),
+      ...(loadedMessages.length === before && loadedMessages.at(-1).role !== "user" ? { turnStart: true } : {}),
+      timestamp: stepMs,
     });
     existingAssistantTexts.add(text);
-    added = true;
   }
-  return added;
 }
 
 /**
@@ -5395,10 +5444,7 @@ function handleAcpElicitation(msg) {
     // The reply rides the elicitation response, off the wire: keep the person's
     // own bubble in history too, or a reopening client loses what they said.
     const said = formAnswerText(fields, answer.answers);
-    if (said) {
-      messages.push({ role: "user", content: [{ type: "text", text: said }], timestamp: Date.now() });
-      saveExternalSessionSoon();
-    }
+    if (said) insertTurnUser([{ type: "text", text: said }]);
     return { action: "accept", content };
   });
 }
@@ -5453,10 +5499,7 @@ function handleAcpPermission(msg) {
       const chosen = opts.find((o) => String(o.optionId) === picked) || opts.find((o) => String(o.name || o.optionId) === picked);
       if (chosen) {
         const said = formAnswerText([field], { answer: String(chosen.optionId) });
-        if (said) {
-          messages.push({ role: "user", content: [{ type: "text", text: said }], timestamp: Date.now() });
-          saveExternalSessionSoon();
-        }
+        if (said) insertTurnUser([{ type: "text", text: said }]);
       }
       return acpPermissionResult(chosen);
     });
@@ -5562,7 +5605,9 @@ function handleAcpUpdate(u, params = undefined) {
           continue;
         }
         const media = normalizeMediaBlock(item);
-        if (media) acpStream?.mediaBlock?.(media);
+        const step = agyStepOutput(media);
+        if (step) acpStream?.textDelta(media.text || agyReadStepOutput(step, media.uri));
+        else if (media) acpStream?.mediaBlock?.(media);
       }
       if (acpDeferred) {
         const retry = handledText ? parseAcpRetryNotice(handledText) : undefined;
@@ -6055,15 +6100,6 @@ async function negotiateAcpRound(bin, epoch) {
         currentModel = availableModels.find((m) => m.id === restoredModel.id && m.provider === restoredModel.provider) ?? currentModel;
       }
       if (!begun && isAntigravityAcp()) {
-        const beforeCount = messages.length;
-        if (reconcileAgyTranscript(messages, acpSessionId)) {
-          markMessagesDirty();
-          for (const addedMsg of messages.slice(beforeCount)) {
-            emit({ type: "message_start", message: { ...addedMsg, stopReason: "pending" } });
-            emit({ type: "message_end", message: addedMsg });
-          }
-          if (sessionFile) await saveExternalSession().catch(() => undefined);
-        }
         const swarm = agySwarmWorkerStatus(acpSessionId);
         if (swarm && swarm.activeWorkers > 0) {
           acpSwarmActive = true;
@@ -6251,18 +6287,7 @@ async function runAcpTurn(bin, promptText, images = [], turnEpoch = sessionEpoch
           },
           () => undefined,
         );
-        stream.checkpoint({ keepOpenTools: true, startNextTurn: true });
-        const steerUserMsg = {
-          role: "user",
-          content: [{ type: "text", text: nextSteer.text }, ...nextSteer.images],
-          timestamp: Date.now(),
-        };
-        if (sessionEpoch === turnEpoch) {
-          messages.push(steerUserMsg);
-          saveExternalSessionSoon();
-        }
-        emitTurn({ type: "message_start", message: steerUserMsg });
-        emitTurn({ type: "message_end", message: steerUserMsg });
+        if (sessionEpoch === turnEpoch) insertTurnUser([{ type: "text", text: nextSteer.text }, ...nextSteer.images]);
         activeSeq = ++deferred.promptSeq;
         deferred.swarmWaiting = false;
         deferred.swarmWaitToolId = undefined;
@@ -6562,12 +6587,8 @@ async function handleCommand(cmd) {
       return { ready: true, modelsCount: availableModels.length };
     }
     case "get_messages": {
-      // The in-flight turn's message so far: a reattached client rebuilds its
-      // live rows from it instead of losing them to a history that holds a
-      // turn's tool results ahead of the one message calling them.
-      const pending = liveTurnStream?.pending();
-      const all = pending ? [...messages, pending] : messages;
-      return tailMessagesAtTurnBoundary(all, cmd.tailMessages);
+      const all = liveTurnStream?.snapshotMessages() ?? messages;
+      return cmd.tailTurns !== undefined ? tailMessagesByTurns(all, cmd.tailTurns) : tailMessagesAtTurnBoundary(all, cmd.tailMessages);
     }
     case "get_commands":
       return { commands: agentCommands };
@@ -6990,6 +7011,7 @@ function notifyExit(code, signal) {
 function close({ force = false } = {}) {
   if (closed) return false;
   closed = true;
+  liveTurnStream?.finish("aborted");
   try {
     flushExternalSessionSync();
   } catch {}

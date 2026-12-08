@@ -79,6 +79,8 @@ export interface VeilChunk {
   /** Highest normalized progress its last word reached (below 0 until the wave gets there), so
    * retiring earlier chunks never regresses alpha. The chunk is done when its last word is. */
   peak?: number;
+  /** Set when `pruneSettledChunks` removes this chunk, so `chunkAlpha` can skip the O(n) lookup. */
+  settled?: boolean;
 }
 
 /** Per-element chunk tracker (`ElemVeil`). */
@@ -371,6 +373,8 @@ export function pruneSettledChunks(chunks: VeilChunk[], now: number): number {
     c.peak = p;
     if (p < 1) {
       chunks[write++] = c;
+    } else {
+      c.settled = true;
     }
   }
   chunks.length = write;
@@ -389,11 +393,12 @@ function progressOf(c: VeilChunk, now: number, boost: number): number {
  * backed-up stream (3+ fading at once) runs its fades faster. 1 once settled. */
 export function chunkAlpha(chunks: VeilChunk[], chunk: VeilChunk, now: number, offset?: number): number {
   const boost = pruneSettledChunks(chunks, now);
-  if (!chunks.includes(chunk)) return 1;
+  if (chunk.settled) return 1;
   // The last word's progress is the chunk's: what it has done, never undone by a later frame.
   const tail = Math.max(chunk.peak ?? Number.NEGATIVE_INFINITY, progressOf(chunk, now, boost));
   chunk.peak = tail;
   if (tail >= 1) {
+    chunk.settled = true;
     const idx = chunks.indexOf(chunk);
     if (idx >= 0) chunks.splice(idx, 1);
     return 1;
