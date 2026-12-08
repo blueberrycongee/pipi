@@ -82,7 +82,7 @@ import { currentSmsBubbleInnerWidth, launchSmsThrow } from "../ui/pip-throw";
 import { clearCollapsedPersonaBirth, markPersonaBirthRowsSeen, reservePersonaBirth } from "../ui/persona-birth";
 import { backend, NoPickerError } from "./backend";
 import { mobileBetaEnabled, mobileBetaLoaded } from "./mobile-beta";
-import { clearPipReply, loadPipInteractions, pipReplyTarget, replyWirePart } from "./pip-interactions";
+import { clearPipLongPressFocus, clearPipReply, loadPipInteractions, pipReplyTarget, replyWirePart } from "./pip-interactions";
 import {
   estimateRowsFootprint,
   selectVisitedEvictions,
@@ -5017,13 +5017,13 @@ export async function openWorkspace(path: string, sessionPath?: string, sessionA
 }
 
 /** Starts a fresh session in `cwd`, switching to that project first when needed. */
-export async function newSessionInWorkspace(cwd: string) {
+export async function newSessionInWorkspace(cwd: string, agentId?: string) {
   if (isWorkspaceCollapsed(cwd)) {
     setGroupCollapsed("recents", false);
   }
-  const targetAgentId = agentIdForNewSession();
+  const targetAgentId = agentId ?? agentIdForNewSession();
   if (cwd === workspace() && phase().name === "ready" && targetAgentId === currentAgentId()) {
-    return newSession();
+    return newSession(agentId);
   }
   pendingHandoff.set(undefined);
   setViewChat();
@@ -7087,6 +7087,8 @@ export function openDaemonSession(sessionId: string) {
     heading()?.daemonId === session.id ||
     (!heading()?.daemonId && session.file && heading()?.file === session.file)
   ) {
+    clearPipReply();
+    clearPipLongPressFocus();
     setViewChat();
     focusComposer();
     return;
@@ -7202,7 +7204,7 @@ function mustDetachOnSwitch(): boolean {
   if (hasConversationContent()) return true;
   const held = currentDaemonSession();
   if (held?.status === "working" || held?.status === "blocked" || held?.starting === true || held?.stopping === true) return true;
-  if (held?.parentId || held?.initiator === "external") return true;
+  if (held?.parentId || held?.persona || held?.initiator === "external") return true;
   if (held && descendantSessionsOf(held.id).length > 0) return true;
   return false;
 }
@@ -7433,10 +7435,10 @@ function workCwd() {
   return isPersonaFolder(cwd) ? (recentWorkspaces()[0] ?? cwd) : cwd;
 }
 
-export function newSession() {
+export function newSession(agentId?: string) {
   pendingHandoff.set(undefined);
   const rootCwd = workCwd();
-  const targetAgentId = agentIdForNewSession();
+  const targetAgentId = agentId ?? agentIdForNewSession();
   if (isDraftAhead() && heading()?.cwd === rootCwd && (!heading()?.agentId || heading()?.agentId === targetAgentId)) {
     setViewChat();
     return focusComposer();

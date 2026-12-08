@@ -2,6 +2,7 @@ import { Animated, Canvas, cleanup, colorScheme, computed, createAnimatedValue, 
 import type { AnimatedValue, CanvasRenderingContext2D, CompositeAnimation, JSX, ScrollRef, ViewRef, ViewStyle } from "nsh";
 import { Button as BaseButton, Popover, TextView } from "nsh/base";
 import { Menu } from "nsh/desktop";
+import { conversationTime, validTimestamp } from "../lib/format";
 import { activeLanguage, tf, tr } from "../lib/i18n";
 import { chatStage, isTouchLayout, pipBubbleCaps } from "../lib/layout";
 import { glassDuringResize } from "../lib/resize";
@@ -423,6 +424,12 @@ function PipStatusCard(props: {
     return parts.join(" · ");
   };
 
+  const messageTime = () => {
+    if (status().active) return "";
+    const at = validTimestamp(props.turnMeta?.()?.at);
+    return at !== undefined ? conversationTime(at, Date.now(), activeLanguage()) : "";
+  };
+
   /** The one door to a settled turn's process lives here, on the avatar's card: the stream itself stays clean. */
   const showProcessToggle = () => !status().active && props.turnMeta?.()?.hasDetails === true && props.onToggleProcess !== undefined;
   const detailLine = () => status().detail?.replace(/\s+/g, " ").trim();
@@ -448,6 +455,13 @@ function PipStatusCard(props: {
           <Text testID="pip-status-elapsed" class={`shrink-0 ${uiType("xs")} tabular-nums text-subtle`}>
             {elapsed()}
           </Text>
+        </If>
+        <If when={messageTime()}>
+          {(time) => (
+            <Text testID="pip-status-time" class={`ml-auto min-w-0 shrink truncate ${uiType("2xs")} tabular-nums text-subtle`}>
+              {time()}
+            </Text>
+          )}
         </If>
       </View>
 
@@ -1093,6 +1107,7 @@ export function PipBubbleView(props: {
     first: props.row.first,
     last: props.row.last,
     tail: props.row.pip.tail,
+    ...(validTimestamp(props.row.at) !== undefined ? { at: validTimestamp(props.row.at) } : {}),
     ...(props.row.footnotes?.length ? { footnotes: props.row.footnotes } : {}),
   });
   const surface = SurfaceActiveContext();
@@ -1396,8 +1411,24 @@ export function PipBubbleView(props: {
     );
   };
 
+  const showEdited = () => editVersions().length > 1;
+  const turnDurationMs = () => (props.row.pip.tail ? props.row.pip.meta?.durationMs : undefined);
+  const showDuration = () => {
+    const ms = turnDurationMs();
+    return ms !== undefined && ms >= 5000;
+  };
+  const showFootnote = () => showEdited() || showDuration();
+  const durationLabel = () => {
+    const ms = turnDurationMs();
+    if (ms === undefined) return "";
+    const lang = activeLanguage();
+    const formatted = lang === "zh" || lang === "zh-Hant" ? spokenDuration(ms, lang) : formatElapsedCompact(ms);
+    return tf("Worked for {duration}", "用时 {duration}", { duration: formatted });
+  };
+  const canToggleProcess = () => Boolean(props.row.pip.meta?.hasDetails && props.onToggleProcess);
+
   return (
-    <View class={`group flex-row items-end ${isTouchLayout() ? "" : "gap-3"}`}>
+    <View class={`group flex-row items-end ${isTouchLayout() ? "" : "gap-3"}${showDuration() ? " pb-4" : ""}`}>
       <If when={!isTouchLayout()}>
         <View class="w-7 shrink-0 pb-0.5">
           <If when={props.row.pip.tail}>
@@ -1499,20 +1530,51 @@ export function PipBubbleView(props: {
             </View>
           </If>
         </View>
-        <If when={editVersions().length > 1}>
+        <If when={showFootnote()}>
           <View class="relative h-0 w-full overflow-visible" style={{ pointerEvents: "box-none" }}>
-            <View
-              testID={surfaceActive() ? "pip-message-edited" : undefined}
-              role="button"
-              accessibilityLabel={tr("Edited", "已编辑")}
-              accessibilityState={{ expanded: historyOpen() }}
-              onMouseEnter={() => enterEditHistory(historyKey(), "trigger")}
-              onMouseLeave={() => leaveEditHistory(historyKey(), "trigger")}
-              onPress={() => toggleEditHistoryPin(historyKey())}
-              onKeyDown={(e) => { if ((e.key === "Escape" || e.key === "escape") && !editHistoryEscapeBlocked()) closeEditHistory(historyKey()); }}
-              class={`absolute left-0 top-px h-3.5 flex-row items-center px-1 hover:opacity-80 ${FOCUS_RING}`}
-            >
-              <Text class={`${uiType("2xs")} text-subtle`}>{tr("Edited", "已编辑")}</Text>
+            <View class="absolute left-0 top-px h-3.5 flex-row items-center gap-1" style={{ pointerEvents: "box-none" }}>
+              <If when={showEdited()}>
+                <View
+                  testID={surfaceActive() ? "pip-message-edited" : undefined}
+                  role="button"
+                  accessibilityLabel={tr("Edited", "已编辑")}
+                  accessibilityState={{ expanded: historyOpen() }}
+                  onMouseEnter={() => enterEditHistory(historyKey(), "trigger")}
+                  onMouseLeave={() => leaveEditHistory(historyKey(), "trigger")}
+                  onPress={() => toggleEditHistoryPin(historyKey())}
+                  onKeyDown={(e) => { if ((e.key === "Escape" || e.key === "escape") && !editHistoryEscapeBlocked()) closeEditHistory(historyKey()); }}
+                  class={`h-3.5 flex-row items-center px-1 hover:opacity-80 ${FOCUS_RING}`}
+                >
+                  <Text class={`${uiType("2xs")} text-subtle`}>{tr("Edited", "已编辑")}</Text>
+                </View>
+              </If>
+              <If when={showEdited() && showDuration()}>
+                <Text class={`${uiType("2xs")} text-subtle`}>·</Text>
+              </If>
+              <If when={showDuration()}>
+                <If
+                  when={canToggleProcess()}
+                  else={
+                    <Text
+                      testID={surfaceActive() ? "pip-turn-duration" : undefined}
+                      class={`${showEdited() ? "" : "pl-1 "}${uiType("2xs")} tabular-nums text-subtle`}
+                    >
+                      {durationLabel()}
+                    </Text>
+                  }
+                >
+                  <View
+                    testID={surfaceActive() ? "pip-turn-duration" : undefined}
+                    role="button"
+                    accessibilityLabel={`${durationLabel()} · ${(props.processOpen?.() ?? false) ? tr("Hide process", "收起过程") : tr("Show process", "查看过程")}`}
+                    accessibilityState={{ expanded: props.processOpen?.() ?? false }}
+                    onPress={() => props.onToggleProcess?.()}
+                    class={`h-3.5 flex-row items-center rounded px-1 hover:opacity-80 ${PRESS} ${FOCUS_RING}`}
+                  >
+                    <Text class={`${uiType("2xs")} tabular-nums text-subtle`}>{durationLabel()}</Text>
+                  </View>
+                </If>
+              </If>
             </View>
           </View>
         </If>

@@ -5,7 +5,7 @@ import { BUILTIN_AGENTS } from "../agents/catalog";
 import type { AcpDistribution, AcpRegistryEntry, AcpRegistryResult, AgentHarnessStatus, RuntimeMode } from "../agents/types";
 import manifest from "../nsh.json";
 import { editorPreferenceChoices, openLabel, type EditorChoice } from "../lib/editors";
-import { basename, compactPath, money, relativeTime, tildePath } from "../lib/format";
+import { basename, compactNumber, compactPath, formatInteger, money, relativeTime, tildePath } from "../lib/format";
 import { activeLanguage, formatAgentMeta, getLangMeta, queueModeLabel, runtimeModeText, SUPPORTED_LANGUAGES, tr, tf, tp } from "../lib/i18n";
 import { compactLayout } from "../lib/layout";
 import { nonMacTitleBarHeight } from "../lib/platform-chrome";
@@ -30,7 +30,7 @@ import { agentDir } from "../pi/credentials";
 import type { QueueMode } from "../pi/protocol";
 import { PROVIDERS, type ProviderInfo, providerName } from "../pi/providers";
 import type { SessionSummary } from "../pi/sessions";
-import { compactNumber } from "../pi/transcript";
+import type { UsageSlice, UsageTimeframe } from "../pi/usage";
 import {
   activeAgent,
   activeAgentId,
@@ -2294,37 +2294,103 @@ function ArchivePage() {
 // ── Usage ───────────────────────────────────────────────────────────────────
 
 /** One headline figure of Usage: what it counts, the number large, and how it breaks down. */
-function Stat(props: { label: string; value: string; detail?: string }) {
+function Stat(props: { label: string; value: string; detail?: string; tooltip?: string }) {
   return (
-    <View class="min-w-0 flex-1 gap-1 rounded-xl corner-squircle bg-muted/50 px-4 pb-3.5 pt-3">
+    <View
+      class="min-w-0 flex-1 gap-1 rounded-xl corner-squircle bg-muted/50 px-4 pb-3.5 pt-3"
+      tooltip={props.tooltip ? tip(props.tooltip, undefined, "top") : undefined}
+    >
       <Text class={`${uiType("sm")} text-muted-foreground`}>{props.label}</Text>
       <View selectable>
-        <Text class={`${uiType("2xl")} font-semibold tracking-tight tabular-nums text-foreground`}>{props.value}</Text>
+        <Text class={`truncate ${uiType("2xl")} font-semibold tracking-tight tabular-nums text-foreground`}>
+          {props.value}
+        </Text>
       </View>
-      {props.detail ? <Text class={`${uiType("xs")} leading-relaxed text-muted-foreground`}>{props.detail}</Text> : null}
+      {props.detail ? <Text class={`truncate ${uiType("xs")} text-muted-foreground`}>{props.detail}</Text> : null}
     </View>
   );
 }
 
+const formatUsd = (dollars: number) => (dollars === 0 ? "$0.00" : money(dollars));
+
 function Usage() {
   const data = () => usageStats();
-  const totals = () => data().totals;
-  const trailingDays = computed(() => {
-    const byDay = new Map(data().daily.map((day) => [day.day, day]));
+  const timeframe = signal<UsageTimeframe>("all");
+  const metric = signal<"tokens" | "cost">("tokens");
+
+  const slice = computed<UsageSlice>(() => {
+    const d = data();
+    const ranged = d.ranges?.[timeframe()];
+    if (ranged) return ranged;
+    if (timeframe() === "all") {
+      return { totals: d.totals, agents: d.agents, models: d.models, daily: d.daily };
+    }
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const dayAt = (back: number) => {
+      const at = new Date(Date.now() - back * 86_400_000);
+      return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}`;
+    };
+    const cutoff = timeframe() === "today" ? dayAt(0) : timeframe() === "d7" ? dayAt(6) : dayAt(29);
+    const days = d.daily.filter((entry) => entry.day >= cutoff);
+    const tokens = days.reduce((sum, entry) => sum + entry.tokens, 0);
+    const cost = days.reduce((sum, entry) => sum + entry.cost, 0);
+    const reportedCost = days.reduce((sum, entry) => sum + (entry.reportedCost ?? entry.cost), 0);
+    const estimatedCost = days.reduce((sum, entry) => sum + (entry.estimatedCost ?? 0), 0);
+    return {
+      totals: {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        total: tokens,
+        reportedCost,
+        estimatedCost,
+        cost,
+        unpriced: 0,
+        cacheSavings: 0,
+        sessions: 0,
+        userMessages: 0,
+        assistantMessages: 0,
+        toolCalls: 0,
+      },
+      agents: [],
+      models: [],
+      daily: days,
+    };
+  });
+
+  const totals = () => slice().totals;
+
+  const chartDays = computed(() => {
+    if (timeframe() === "today") return [];
+    const byDay = new Map(slice().daily.map((day) => [day.day, day]));
     const pad = (n: number) => String(n).padStart(2, "0");
     const now = Date.now();
-    const out: { day: string; tokens: number; cost: number }[] = [];
-    for (let back = 29; back >= 0; back--) {
+    let span = timeframe() === "d7" ? 7 : 30;
+    if (timeframe() === "all" && slice().daily.length > 0) {
+      const firstMs = Date.parse(`${slice().daily[0].day}T00:00:00`);
+      if (Number.isFinite(firstMs)) {
+        const daysSinceFirst = Math.floor((now - firstMs) / 86_400_000) + 1;
+        span = Math.max(30, Math.min(60, daysSinceFirst));
+      }
+    }
+    const out: { day: string; tokens: number; reportedCost: number; estimatedCost: number; cost: number }[] = [];
+    for (let back = span - 1; back >= 0; back--) {
       const at = new Date(now - back * 86_400_000);
       const key = `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}`;
-      out.push(byDay.get(key) ?? { day: key, tokens: 0, cost: 0 });
+      out.push(byDay.get(key) ?? { day: key, tokens: 0, reportedCost: 0, estimatedCost: 0, cost: 0 });
     }
     return out;
   });
-  const maxDay = computed(() => Math.max(1, ...trailingDays().map((day) => day.tokens)));
+
+  const dayValue = (day: { tokens: number; cost: number }) => (metric() === "cost" ? day.cost : day.tokens);
+  const maxDay = computed(() => {
+    const vals = chartDays().map(dayValue);
+    return Math.max(metric() === "cost" ? 0.0001 : 1, ...vals);
+  });
+
   const agentById = availableAgentsById;
   const agentName = (id: string) => agentById().get(id)?.name ?? id;
-  // A model's source is a Pi provider, or the engine that ran it.
   const sourceName = (id: string) => {
     if (id !== "pi") {
       const agent = agentById().get(id);
@@ -2332,139 +2398,271 @@ function Usage() {
     }
     return providerName(id);
   };
-  const share = (tokens: number) => (totals().total ? Math.round((tokens / totals().total) * 100) : 0);
-  // Only what an engine reported is shown. Tokens it named no cost for carry none,
-  // and an agent that reported nothing is named below the list, not given a row of zeros.
-  const figures = (row: { tokens: { total: number }; cost: number; unpriced: number }) =>
-    row.cost > 0 || row.unpriced < row.tokens.total ? `${compactNumber(row.tokens.total)} · ${money(row.cost)}` : compactNumber(row.tokens.total);
-  const reporting = computed(() => data().agents.filter((agent) => agent.tokens.total > 0 || agent.cost > 0));
-  const silent = computed(() => data().agents.filter((agent) => agent.tokens.total === 0 && agent.cost === 0));
+
+  const rowMetric = (row: { tokens: { total: number }; cost: number }) => (metric() === "cost" ? row.cost : row.tokens.total);
+  const sortRows = <T extends { tokens: { total: number }; cost: number }>(rows: T[]): T[] =>
+    [...rows].sort((a, b) =>
+      metric() === "cost" ? b.cost - a.cost || b.tokens.total - a.tokens.total : b.tokens.total - a.tokens.total || b.cost - a.cost,
+    );
+
+  const share = (row: { tokens: { total: number }; cost: number }) => {
+    const denom = metric() === "cost" ? totals().cost : totals().total;
+    if (!denom) return 0;
+    return Math.round((rowMetric(row) / denom) * 100);
+  };
+
+  const figures = (row: { tokens: { total: number }; cost: number; estimatedCost?: number }) => {
+    if (row.cost > 0) {
+      const prefix = (row.estimatedCost ?? 0) > 0 ? "≈" : "";
+      return `${compactNumber(row.tokens.total)} · ${prefix}${money(row.cost)}`;
+    }
+    return compactNumber(row.tokens.total);
+  };
+
+  const reporting = computed(() => sortRows(slice().agents.filter((agent) => agent.tokens.total > 0 || agent.cost > 0)));
+  const silent = computed(() => slice().agents.filter((agent) => agent.tokens.total === 0 && agent.cost === 0 && agent.sessions > 0));
+  const sortedModels = computed(() => sortRows(slice().models));
   const silentNames = () => silent().map((agent) => agentName(agent.agentId)).join(tr(", ", "、"));
   const silentSessions = () => silent().reduce((sum, agent) => sum + agent.sessions, 0);
-  const empty = () => totals().total === 0 && totals().cost === 0;
+
+  const allEmpty = () => data().totals.total === 0 && data().totals.cost === 0 && data().totals.sessions === 0;
+  const empty = () => totals().total === 0 && totals().cost === 0 && totals().sessions === 0;
+
+  const cacheDenom = () => totals().input + totals().cacheRead + totals().cacheWrite;
+  const cacheHitPct = () => (cacheDenom() > 0 ? Math.round((totals().cacheRead / cacheDenom()) * 100) : 0);
+  const tokensDetail = () => {
+    const inp = compactNumber(totals().input);
+    const out = compactNumber(totals().output);
+    if (cacheDenom() > 0 && totals().cacheRead > 0) {
+      return tf("{input} in · {output} out · {hit}% cached", "{input} 入 · {output} 出 · {hit}% 缓存", {
+        input: inp,
+        output: out,
+        hit: cacheHitPct(),
+      });
+    }
+    return tf("{input} in · {output} out", "{input} 入 · {output} 出", { input: inp, output: out });
+  };
+  const tokensTooltip = () =>
+    tf("In {input} · Out {output} · Cache read {cacheRead} · Cache write {cacheWrite}", "输入 {input} · 输出 {output} · 缓存读 {cacheRead} · 缓存写 {cacheWrite}", {
+      input: formatInteger(totals().input),
+      output: formatInteger(totals().output),
+      cacheRead: formatInteger(totals().cacheRead),
+      cacheWrite: formatInteger(totals().cacheWrite),
+    });
+
+  const reportedCost = () => totals().reportedCost ?? totals().cost ?? 0;
+  const estimatedCost = () => totals().estimatedCost ?? 0;
+  const cacheSavings = () => totals().cacheSavings ?? 0;
+  const costValue = () => `${estimatedCost() > 0 ? "≈" : ""}${formatUsd(totals().cost)}`;
+  const costDetail = () => {
+    const rep = reportedCost();
+    const est = estimatedCost();
+    const saved = cacheSavings();
+    if (rep > 0 && est > 0) {
+      return tf("Reported {reported} · Est. {estimated}", "上报 {reported} · 估算 {estimated}", {
+        reported: formatUsd(rep),
+        estimated: formatUsd(est),
+      });
+    }
+    if (est > 0) return tr("API-equivalent estimate", "按公开 API 价估算");
+    if (rep > 0 && saved > 0) return tf("~{saved} saved by cache", "缓存约省 {saved}", { saved: formatUsd(saved) });
+    if (totals().unpriced > 0 && totals().cost === 0) {
+      return tf("{unpriced} unpriced", "{unpriced} 无公开定价", { unpriced: compactNumber(totals().unpriced) });
+    }
+    return undefined;
+  };
+  const costTooltip = () => {
+    const parts: string[] = [];
+    if (reportedCost() > 0) parts.push(tf("Reported {reported}", "上报 {reported}", { reported: formatUsd(reportedCost()) }));
+    if (estimatedCost() > 0) parts.push(tf("Est. {estimated}", "估算 {estimated}", { estimated: formatUsd(estimatedCost()) }));
+    if (cacheSavings() > 0) parts.push(tf("Cache saved ~{saved}", "缓存约省 {saved}", { saved: formatUsd(cacheSavings()) }));
+    if (totals().unpriced > 0) parts.push(tf("{unpriced} unpriced", "{unpriced} 无公开定价", { unpriced: compactNumber(totals().unpriced) }));
+    return parts.length > 0 ? parts.join(" · ") : undefined;
+  };
+
+  const chartTitle = () =>
+    timeframe() === "d7"
+      ? tr("Last 7 days", "近 7 天")
+      : timeframe() === "d30"
+        ? tr("Last 30 days", "近 30 天")
+        : tr("Daily activity", "每日趋势");
+
+  const metricToggle = () => (
+    <Segmented
+      value={metric()}
+      onChange={(v) => metric.set(v)}
+      label={tr("Metric", "指标")}
+      options={[
+        { value: "tokens", label: tr("Tokens", "Tokens") },
+        { value: "cost", label: tr("Cost", "费用") },
+      ]}
+    />
+  );
+
   return (
     <Page
       title={tr("Usage", "用量")}
-      lead={tr(
-        "Token use and cost as each agent reports them, across every saved session on this machine.",
-        "本机全部已保存会话中，各智能体自己上报的 token 消耗与费用。",
-      )}
+      action={
+        <View class="flex-row items-center gap-2">
+          <Segmented
+            value={timeframe()}
+            onChange={(v) => timeframe.set(v)}
+            label={tr("Timeframe", "时间范围")}
+            options={[
+              { value: "today", label: tr("Today", "今日") },
+              { value: "d7", label: tr("7d", "7 天") },
+              { value: "d30", label: tr("30d", "30 天") },
+              { value: "all", label: tr("All", "全部") },
+            ]}
+          />
+          <IconButton icon="refresh" size="sm" label={tr("Re-scan saved sessions", "重新扫描已保存会话")} onPress={() => void refreshUsageStats()} />
+        </View>
+      }
     >
-      <If when={!usageReady() && empty()}>
+      <If when={!usageReady() && allEmpty()}>
         <View class="py-2" style={{ opacity: delayedFade() }}>
           <Text class={`${uiType("sm")} text-muted-foreground`}>{tr("Reading saved sessions…", "正在读取已保存会话的用量…")}</Text>
         </View>
       </If>
       <If when={usageReady() && empty()}>
         <View class="gap-1 py-2">
-          <Text class={`${uiType("base")} text-foreground`}>{tr("No usage reported yet", "还没有上报的用量")}</Text>
-          <Text class={`${uiType("sm")} text-muted-foreground`}>
-            {tr(
-              "Figures appear here once an agent that reports its token use has run a turn.",
-              "上报 token 用量的智能体跑过一轮后，数字会出现在这里。",
-            )}
+          <Text class={`${uiType("base")} text-foreground`}>
+            {timeframe() === "all" ? tr("No usage reported yet", "还没有上报的用量") : tr("No activity in this period", "该时段暂无用量记录")}
           </Text>
         </View>
       </If>
       <If when={!empty()}>
         <View class="gap-6">
-          <View class="gap-1.5">
-            <Text class={`px-1 ${uiType("sm")} text-muted-foreground`} role="header">
-              {tr("Total", "总计")}
-            </Text>
-            <View class="flex-row gap-3">
-              <Stat
-                label={tr("Tokens", "Tokens")}
-                value={compactNumber(totals().total)}
-                detail={tf("{input} in · {output} out · {cacheWrite} cached", "输入 {input} · 输出 {output} · 缓存 {cacheWrite}", {"input": compactNumber(totals().input), "output": compactNumber(totals().output), "cacheWrite": compactNumber(totals().cacheRead + totals().cacheWrite)})}
-              />
-              <Stat
-                label={tr("Cost", "费用")}
-                value={money(totals().cost)}
-                detail={
-                  totals().unpriced > 0
-                    ? tf("{unpriced} tokens came with no cost from their agent and are not in this figure", "另有 {unpriced} tokens 所属智能体未上报费用，不含在内", {"unpriced": compactNumber(totals().unpriced)})
-                    : undefined
-                }
-              />
-              <Stat
-                label={tr("Sessions", "会话")}
-                value={String(totals().sessions)}
-                detail={tf("{assistantMessages} messages · {toolCalls} tool calls", "{assistantMessages} 条消息 · {toolCalls} 次工具调用", {"assistantMessages": totals().userMessages + totals().assistantMessages, "toolCalls": totals().toolCalls})}
-              />
-            </View>
+          <View class="flex-row gap-3">
+            <Stat
+              label={tr("Tokens", "Tokens")}
+              value={compactNumber(totals().total)}
+              detail={tokensDetail()}
+              tooltip={tokensTooltip()}
+            />
+            <Stat
+              label={tr("Cost", "费用")}
+              value={costValue()}
+              detail={costDetail()}
+              tooltip={costTooltip()}
+            />
+            <Stat
+              label={tr("Sessions", "会话")}
+              value={formatInteger(totals().sessions)}
+              detail={tf("{messages} msgs · {tools} tools", "{messages} 消息 · {tools} 工具", {
+                messages: compactNumber(totals().userMessages + totals().assistantMessages),
+                tools: compactNumber(totals().toolCalls),
+              })}
+            />
           </View>
-          <SettingGroup title={tr("Last 30 days", "近 30 天")}>
-            <View class="gap-2 py-3">
-              <View class="h-20 flex-row items-end gap-1">
-                <Each of={trailingDays()} key={(day) => day.day}>
-                  {(day) => (
-                    <View
-                      class={`min-w-0 flex-1 rounded-sm corner-squircle ${day().tokens ? "bg-primary" : "bg-input"}`}
-                      style={{ height: day().tokens ? `${Math.max(4, Math.round((day().tokens / maxDay()) * 100))}%` : 3 }}
-                      tooltip={tip(`${day().day} · ${tf("Tokens: {tokens}", "{tokens} tokens", { tokens: compactNumber(day().tokens) })}${day().cost > 0 ? ` · ${money(day().cost)}` : ""}`, undefined, "top")}
-                    />
-                  )}
-                </Each>
+          <If when={chartDays().length > 0}>
+            <View class="gap-1.5">
+              <View class="flex-row items-center justify-between px-1">
+                <Text class={`${uiType("sm")} text-muted-foreground`} role="header">
+                  {chartTitle()}
+                </Text>
+                {metricToggle()}
               </View>
-              <View class="flex-row items-center justify-between">
-                <Text class={`${uiType("2xs")} text-subtle`}>{trailingDays()[0]?.day ?? ""}</Text>
-                <View class="flex-row items-center gap-1.5">
-                  <Text class={`${uiType("2xs")} text-subtle`}>{tr("today", "今天")}</Text>
-                  <IconButton icon="refresh" size="sm" label={tr("Re-scan saved sessions", "重新扫描已保存会话")} onPress={() => void refreshUsageStats()} />
+              <View class="rounded-xl corner-squircle bg-muted/50 px-4">
+                <View class="gap-2 py-3">
+                  <View class="h-20 flex-row items-end gap-1">
+                    <Each of={chartDays()} key={(day) => day.day}>
+                      {(day) => (
+                        <View
+                          class={`min-w-0 flex-1 rounded-sm corner-squircle ${dayValue(day()) > 0 ? "bg-primary" : "bg-input"}`}
+                          style={{ height: dayValue(day()) > 0 ? `${Math.max(4, Math.round((dayValue(day()) / maxDay()) * 100))}%` : 3 }}
+                          tooltip={tip(
+                            `${day().day} · ${tf("{tokens} tokens", "{tokens} tokens", { tokens: compactNumber(day().tokens) })}${day().cost > 0 ? ` · ${(day().estimatedCost ?? 0) > 0 ? "≈" : ""}${money(day().cost)}` : ""}`,
+                            undefined,
+                            "top",
+                          )}
+                        />
+                      )}
+                    </Each>
+                  </View>
+                  <View class="flex-row items-center justify-between">
+                    <Text class={`${uiType("2xs")} text-subtle`}>{chartDays()[0]?.day ?? ""}</Text>
+                    <Text class={`${uiType("2xs")} text-subtle`}>{tr("today", "今天")}</Text>
+                  </View>
                 </View>
               </View>
             </View>
-          </SettingGroup>
+          </If>
         </View>
       </If>
       <If when={reporting().length > 0}>
-        <SettingGroup title={tr("By agent", "按智能体")}>
-          <Each of={reporting()} key={(agent) => agent.agentId}>
-            {(agent, index) => (
+        <View class="gap-1.5">
+          <View class="flex-row items-center justify-between px-1">
+            <Text class={`${uiType("sm")} text-muted-foreground`} role="header">
+              {tr("By agent", "按智能体")}
+            </Text>
+            <If when={chartDays().length === 0}>{metricToggle()}</If>
+          </View>
+          <View class="rounded-xl corner-squircle bg-muted/50 px-4">
+            <Each of={reporting()} key={(agent) => agent.agentId}>
+              {(agent, index) => (
+                <View>
+                  <If when={index() > 0}>
+                    <Rule />
+                  </If>
+                  <View class="gap-1.5 py-2.5">
+                    <View class="flex-row items-center justify-between gap-4">
+                      <View class="min-w-0 flex-1 flex-row items-center gap-2">
+                        <AgentLogo id={agent().agentId} size={16} tone="muted-foreground" />
+                        <Text class={`${uiType("base")} text-foreground`}>{agentName(agent().agentId)}</Text>
+                        <Text class={`shrink truncate ${uiType("sm")} text-muted-foreground`}>
+                          {tf("{sessions} sessions · {messages} msgs", "{sessions} 会话 · {messages} 消息", {
+                            sessions: compactNumber(agent().sessions),
+                            messages: compactNumber(agent().messages),
+                          })}
+                        </Text>
+                      </View>
+                      <Value text={figures(agent())} />
+                    </View>
+                    <View class="h-1 overflow-hidden rounded-full bg-input">
+                      <View class="h-1 rounded-full bg-primary" style={{ width: `${share(agent())}%` }} />
+                    </View>
+                  </View>
+                </View>
+              )}
+            </Each>
+          </View>
+        </View>
+      </If>
+      <If when={silent().length > 0}>
+        <Text class={`${uiType("sm")} text-subtle`}>
+          {tf("No usage reported: {silentNames} ({silentSessions} sessions)", "未计入：{silentNames}（{silentSessions} 个会话）", {
+            silentSessions: silentSessions(),
+            silentNames: silentNames(),
+          })}
+        </Text>
+      </If>
+      <If when={sortedModels().length > 0}>
+        <SettingGroup title={tr("By model", "按模型")}>
+          <Each of={sortedModels()} key={(m) => `${m.provider}·${m.model}`}>
+            {(model, index) => (
               <View>
                 <If when={index() > 0}>
                   <Rule />
                 </If>
                 <View class="gap-1.5 py-2.5">
                   <View class="flex-row items-center justify-between gap-4">
-                    <View class="min-w-0 flex-1 flex-row items-center gap-2">
-                      <AgentLogo id={agent().agentId} size={16} tone="muted-foreground" />
-                      <Text class={`${uiType("base")} text-foreground`}>{agentName(agent().agentId)}</Text>
-                      <Text class={`shrink truncate ${uiType("sm")} text-muted-foreground`}>
-                        {tf("{sessions} sessions · {messages} messages", "{sessions} 个会话 · {messages} 条消息", {"sessions": agent().sessions, "messages": agent().messages})}
+                    <View class="min-w-0 flex-1 gap-0.5">
+                      <Text class={`truncate ${uiType("base")} text-foreground`}>
+                        {model().model === "default" ? tr("Default model", "默认模型") : model().model || tr("Unattributed", "未归属")}
                       </Text>
+                      {model().provider ? (
+                        <Text class={`truncate ${uiType("xs")} text-muted-foreground`}>
+                          {`${sourceName(model().provider)} · ${tf("{calls} calls", "{calls} 次调用", { calls: compactNumber(model().messages) })}`}
+                        </Text>
+                      ) : null}
                     </View>
-                    <Value text={figures(agent())} />
+                    <Value text={figures(model())} />
                   </View>
                   <View class="h-1 overflow-hidden rounded-full bg-input">
-                    <View class="h-1 rounded-full bg-primary" style={{ width: `${share(agent().tokens.total)}%` }} />
+                    <View class="h-1 rounded-full bg-primary" style={{ width: `${share(model())}%` }} />
                   </View>
                 </View>
-              </View>
-            )}
-          </Each>
-        </SettingGroup>
-      </If>
-      <If when={silent().length > 0}>
-        <Text class={`${uiType("sm")} text-subtle`}>
-          {tf("Not counted: {silentSessions} sessions from {silentNames}. The agent reported no usage for them, or they were saved before pipi recorded it.", "未计入：{silentSessions} 的 {silentNames} 个会话。智能体没有为它们上报用量，或保存于 pipi 开始记录用量之前。", {"silentSessions": silentSessions(), "silentNames": silentNames()})}
-        </Text>
-      </If>
-      <If when={data().models.length > 0}>
-        <SettingGroup title={tr("By model", "按模型")}>
-          <Each of={data().models} key={(m) => `${m.provider}·${m.model}`}>
-            {(model, index) => (
-              <View>
-                <If when={index() > 0}>
-                  <Rule />
-                </If>
-                <SettingRow
-                  title={model().model === "default" ? tr("Default model", "默认模型") : model().model || tr("Unattributed", "未归属")}
-                  description={model().provider ? `${sourceName(model().provider)} · ${tf("{messages} calls", "{messages} 次调用", {"messages": model().messages})}` : undefined}
-                >
-                  <Value text={figures(model())} />
-                </SettingRow>
               </View>
             )}
           </Each>

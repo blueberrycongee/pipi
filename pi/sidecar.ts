@@ -40,6 +40,7 @@ import pipiCliAsset from "../sidecar/pipi-cli.mjs?url";
 import pipiDaemonAsset from "../sidecar/pipi-daemon.mjs?url";
 import pipiMcpStdioAsset from "../sidecar/pipi-mcp-stdio.mjs?url";
 import pipiOrchestratorExtensionAsset from "../sidecar/pipi-orchestrator-extension.mjs?url";
+import pricingAsset from "../sidecar/pricing.mjs?url";
 import probeAgentsAsset from "../sidecar/probe-agents.mjs?url";
 import probeAgentsCoreAsset from "../sidecar/probe-agents-core.mjs?url";
 import pushCryptoAsset from "../sidecar/push-crypto.mjs?url";
@@ -91,6 +92,7 @@ export const SIDECAR_ASSETS: Record<string, string> = {
   "pipi-daemon.mjs": pipiDaemonAsset,
   "pipi-mcp-stdio.mjs": pipiMcpStdioAsset,
   "pipi-orchestrator-extension.mjs": pipiOrchestratorExtensionAsset,
+  "pricing.mjs": pricingAsset,
   "probe-agents.mjs": probeAgentsAsset,
   "probe-agents-core.mjs": probeAgentsCoreAsset,
   "push-crypto.mjs": pushCryptoAsset,
@@ -533,6 +535,7 @@ export const SIDECAR_FINGERPRINT_FILES = [
   "acp-form.mjs",
   "acp-registry.mjs",
   "agent-usage.mjs",
+  "pricing.mjs",
   "env-paths.mjs",
   "discover-bots.mjs",
   "editors.mjs",

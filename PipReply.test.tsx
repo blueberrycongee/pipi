@@ -853,3 +853,167 @@ test("ordinary coding sessions keep their native menu and no persona interaction
   expect(app.shows("id:pip-message-menu")).toBe(false);
   expect(app.shows("id:composer-reply-strip")).toBe(false);
 });
+
+test("clicking outside the focused bubble exits reply focus across the pane while composer input is focused", async () => {
+  const app = await launch();
+  await openPipWithReply(app);
+
+  let firstEntry = true;
+  const enterFocus = async () => {
+    if (firstEntry) {
+      firstEntry = false;
+      await app.rightClick("id:pip-sms-bubble");
+    } else {
+      await app.press("id:pip-sms-bubble >> id:pip-message-actions");
+    }
+    await waitForPipMenu(app);
+    await app.press("id:pip-menu-reply");
+    await waitForReplyFocus(app);
+    await app.press("label:Message");
+  };
+
+  await enterFocus();
+  const layer = app.layout("id:pip-reply-focus-layer")!;
+  const bubble = app.layout("id:pip-reply-focus-bubble")!;
+  const composer = app.layout("id:composer-column")!;
+  expect(layer).toBeTruthy();
+  expect(bubble).toBeTruthy();
+  expect(composer).toBeTruthy();
+
+  const rel = (absX: number, absY: number) => ({
+    x: Math.round(absX - layer.x),
+    y: Math.round(absY - layer.y),
+  });
+
+  // 1. Left of the focused bubble (same Y band)
+  await app.press("id:pip-reply-focus-backdrop", { position: rel(layer.x + 12, bubble.y + bubble.height / 2) });
+  await app.waitUntil(() => !app.shows("id:pip-reply-focus-layer"));
+
+  // 2. Right of the focused bubble (same Y band)
+  await enterFocus();
+  await app.press("id:pip-reply-focus-backdrop", { position: rel(bubble.x + bubble.width + 60, bubble.y + bubble.height / 2) });
+  await app.waitUntil(() => !app.shows("id:pip-reply-focus-layer"));
+
+  // 3. Below the focused bubble (middle of the pane above Composer)
+  await enterFocus();
+  await app.press("id:pip-reply-focus-backdrop", { position: rel(layer.x + layer.width / 2, (bubble.y + bubble.height + composer.y) / 2) });
+  await app.waitUntil(() => !app.shows("id:pip-reply-focus-layer"));
+
+  // 4. Above the focused bubble
+  await enterFocus();
+  await app.press("id:pip-reply-focus-backdrop", { position: rel(layer.x + layer.width / 2, Math.max(layer.y + 80, bubble.y - 40)) });
+  await app.waitUntil(() => !app.shows("id:pip-reply-focus-layer"));
+
+  // 5. Left of composer-column (same Y band as composer)
+  await enterFocus();
+  await app.press("id:pip-reply-focus-backdrop", { position: rel(layer.x + 8, composer.y + composer.height / 2) });
+  await app.waitUntil(() => !app.shows("id:pip-reply-focus-layer"));
+
+  // 6. TopChrome empty area (top 20pt of the chat pane, clear of buttons and PersonaHeader)
+  await enterFocus();
+  await app.press("id:pip-reply-focus-backdrop", { position: rel(layer.x + 180, layer.y + 20) });
+  await app.waitUntil(() => !app.shows("id:pip-reply-focus-layer"));
+
+  // 7. Clicking the already-selected Super Agent in Sidebar clears reply focus
+  await enterFocus();
+  await app.press("id:sidebar-pip");
+  await app.waitUntil(() => !app.shows("id:pip-reply-focus-layer"));
+
+  // 8. Clicking ON the focused bubble itself does NOT exit reply focus
+  await enterFocus();
+  const bubbleCenter = rel(bubble.x + bubble.width / 2, bubble.y + bubble.height / 2);
+  if (await realPlatform(app)) {
+    try {
+      await app.press("id:pip-reply-focus-backdrop", { position: bubbleCenter });
+    } catch (error) {
+      if (!(error instanceof Error) || !("code" in error) || (error as { code?: string }).code !== "ERR_NSH_TEST_COVERED") throw error;
+    }
+  } else {
+    await expect(app.press("id:pip-reply-focus-backdrop", { position: bubbleCenter })).rejects.toMatchObject({ code: "ERR_NSH_TEST_COVERED" });
+  }
+  await app.wait(150);
+  expect(app.shows("id:pip-reply-focus-layer")).toBe(true);
+
+  // 9. Clicking inside Composer Input keeps reply focus open so user can type and send
+  await app.press("label:Message");
+  await app.type("label:Message", "focused reply text");
+  expect(app.shows("id:pip-reply-focus-layer")).toBe(true);
+  await app.submit("label:Message");
+  await app.waitUntil(() => !app.shows("id:pip-reply-focus-layer"));
+  await app.waitFor("text:focused reply text");
+}, 60_000);
+
+test("clicking outside an outgoing focused bubble exits reply focus across the pane", async () => {
+  const app = await launch();
+  await openPipWithReply(app);
+
+  const enterOutgoingReply = async () => {
+    await app.rightClick("id:message-bubble");
+    await waitForPipMenu(app);
+    await app.press("id:pip-menu-reply");
+    await waitForReplyFocus(app);
+    await app.press("label:Message");
+  };
+
+  await enterOutgoingReply();
+  const layer = app.layout("id:pip-reply-focus-layer")!;
+  const outBubble = app.layout("id:pip-reply-focus-bubble")!;
+  const composer = app.layout("id:composer-column")!;
+  expect(layer).toBeTruthy();
+  expect(outBubble).toBeTruthy();
+  const rel = (absX: number, absY: number) => ({
+    x: Math.round(absX - layer.x),
+    y: Math.round(absY - layer.y),
+  });
+
+  await app.press("id:pip-reply-focus-backdrop", { position: rel(layer.x + 12, outBubble.y + outBubble.height / 2) });
+  await app.waitUntil(() => !app.shows("id:pip-reply-focus-layer"));
+
+  await enterOutgoingReply();
+  await app.press("id:pip-reply-focus-backdrop", { position: rel(outBubble.x + outBubble.width + 8, outBubble.y + outBubble.height / 2) });
+  await app.waitUntil(() => !app.shows("id:pip-reply-focus-layer"));
+
+  await enterOutgoingReply();
+  await app.press("id:pip-reply-focus-backdrop", { position: rel(layer.x + layer.width / 2, (outBubble.y + outBubble.height + composer.y) / 2) });
+  await app.waitUntil(() => !app.shows("id:pip-reply-focus-layer"));
+
+  await enterOutgoingReply();
+  await app.press("id:pip-reply-focus-backdrop", { position: rel(layer.x + layer.width / 2, Math.max(layer.y + 80, outBubble.y - 40)) });
+  await app.waitUntil(() => !app.shows("id:pip-reply-focus-layer"));
+}, 60_000);
+
+test("clicking outside a long-press focused bubble exits long-press focus across the pane", async () => {
+  const app = await launch();
+  await openPipWithReply(app);
+
+  await app.longPress("id:pip-sms-bubble");
+  await app.waitFor("id:pip-longpress-focus-layer");
+  await app.wait(180);
+  const lpLayer = app.layout("id:pip-longpress-focus-layer")!;
+  const lpBubble = app.layout("id:pip-longpress-focus-bubble")!;
+  const composer = app.layout("id:composer-column")!;
+  const lpRel = (absX: number, absY: number) => ({
+    x: Math.round(absX - lpLayer.x),
+    y: Math.round(absY - lpLayer.y),
+  });
+  await app.press("id:pip-longpress-focus-backdrop", { position: lpRel(lpLayer.x + 12, lpBubble.y + lpBubble.height / 2) });
+  await app.waitUntil(() => !app.shows("id:pip-longpress-focus-layer"));
+
+  await app.longPress("id:pip-sms-bubble");
+  await app.waitFor("id:pip-longpress-focus-layer");
+  await app.wait(180);
+  await app.press("id:pip-longpress-focus-backdrop", { position: lpRel(lpBubble.x + lpBubble.width + 60, lpBubble.y + lpBubble.height / 2) });
+  await app.waitUntil(() => !app.shows("id:pip-longpress-focus-layer"));
+
+  await app.longPress("id:pip-sms-bubble");
+  await app.waitFor("id:pip-longpress-focus-layer");
+  await app.wait(180);
+  await app.press("id:pip-longpress-focus-backdrop", { position: lpRel(lpLayer.x + lpLayer.width / 2, (lpBubble.y + lpBubble.height + composer.y) / 2) });
+  await app.waitUntil(() => !app.shows("id:pip-longpress-focus-layer"));
+
+  await app.longPress("id:pip-sms-bubble");
+  await app.waitFor("id:pip-longpress-focus-layer");
+  await app.wait(180);
+  await app.press("id:sidebar-pip");
+  await app.waitUntil(() => !app.shows("id:pip-longpress-focus-layer"));
+}, 60_000);

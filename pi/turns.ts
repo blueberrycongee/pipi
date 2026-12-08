@@ -1,4 +1,4 @@
-import { basename } from "../lib/format";
+import { basename, isSameLocalDay, validTimestamp } from "../lib/format";
 import { tfFor, tpFor, trFor, type Lang } from "../lib/i18n";
 import {
   extractMarkdownMediaPaths,
@@ -74,6 +74,14 @@ export interface ActivityRow {
   diffStats?: DiffStats;
 }
 
+/** A quiet centered timestamp dividing turns across time gaps or calendar days. */
+export interface TimeDividerRow {
+  kind: "time";
+  id: string;
+  at: number;
+  sameDayOmitDay: boolean;
+}
+
 /** The line above a turn's work: what it is doing or how long it took, and the fold of its process. */
 export interface TurnHeaderRow {
   kind: "turn";
@@ -96,11 +104,15 @@ export interface TurnHeaderRow {
   backgroundStep?: ToolRow;
   /** Tools run in a settled, folded turn that ended without a prose answer, so its header says what was done. */
   summaryTools?: readonly ToolRow[];
+  /** Immediately follows a centered time divider row (tightens top gap). */
+  afterTime?: boolean;
 }
 
 export interface PipTurnMeta {
   turnId: string;
   durationMs?: number;
+  /** Settled reply timestamp (or turn start fallback), shown on demand in Pip's status card. */
+  at?: number;
   /** There is a process behind the message the avatar's status card can unfold into the stream. */
   hasDetails: boolean;
   summary?: string;
@@ -113,6 +125,8 @@ export interface PipRowSlot {
   tail?: boolean;
   /** Aligned to Pip's SMS bubble column (past the avatar gutter). */
   indent?: boolean;
+  /** Immediately follows a centered time divider row (tightens top gap). */
+  afterTime?: boolean;
   /** Full text of the turn's reply, for "Copy full reply" from any bubble in the cluster. */
   fullText?: string;
   /** Concise metadata for this turn, shown when the message's Pip avatar is clicked at rest. */
@@ -128,21 +142,27 @@ export interface UserSmsSlot {
   receipt?: "delivered" | "read" | "failed";
 }
 
-export type DisplayUserRow = Extract<Row, { kind: "user" }> & { sms?: UserSmsSlot };
+export type DisplayUserRow = Extract<Row, { kind: "user" }> & { sms?: UserSmsSlot; afterTime?: boolean };
 
 export interface MediaDisplayRow {
   kind: "media";
   id: string;
   title?: string;
   items: MediaItem[];
+  t0?: number;
+  at?: number;
   pip?: PipRowSlot;
+  afterTime?: boolean;
 }
 
 export interface PersonaCardDisplayRow {
   kind: "persona-card";
   id: string;
   card: CreatedPersonaCard;
+  t0?: number;
+  at?: number;
   pip?: PipRowSlot;
+  afterTime?: boolean;
 }
 
 /** A created or updated automation: one quiet line, never folded away with the tool call that made it. */
@@ -150,7 +170,10 @@ export interface AutomationReceiptDisplayRow {
   kind: "automation-receipt";
   id: string;
   receipt: AutomationReceipt;
+  t0?: number;
+  at?: number;
   pip?: PipRowSlot;
+  afterTime?: boolean;
 }
 
 /** A run of directly adjacent delivered answers, folded into one quiet divider. */
@@ -158,20 +181,26 @@ export interface DeliveryGroupRow {
   kind: "delivery-group";
   id: string;
   items: Extract<Row, { kind: "delivery" }>[];
+  afterTime?: boolean;
 }
 
-export type DisplayTextRow = Extract<Row, { kind: "text" }> & { pip?: PipRowSlot };
+export type DisplayDeliveryRow = Extract<Row, { kind: "delivery" }> & { afterTime?: boolean };
+export type DisplayEventRow = Extract<Row, { kind: "event" }> & { afterTime?: boolean };
+export type DisplayTextRow = Extract<Row, { kind: "text" }> & { pip?: PipRowSlot; afterTime?: boolean };
 
 export type DisplayRow =
-  | Exclude<Row, ToolRow | { kind: "media" | "text" | "user" | "persona-card" | "automation-receipt" }>
+  | Exclude<Row, ToolRow | { kind: "media" | "text" | "user" | "persona-card" | "automation-receipt" | "delivery" | "event" }>
   | DisplayUserRow
   | DisplayTextRow
+  | DisplayDeliveryRow
+  | DisplayEventRow
   | ActivityRow
   | TurnHeaderRow
   | MediaDisplayRow
   | PersonaCardDisplayRow
   | AutomationReceiptDisplayRow
-  | DeliveryGroupRow;
+  | DeliveryGroupRow
+  | TimeDividerRow;
 
 // ── Tool Classification & Copywriting ────────────────────────────────────────
 
@@ -1228,6 +1257,7 @@ export function buildDisplayRows(
     let backgroundStep: ToolRow | undefined;
     let totalTurnMs = first.turnMs;
     let tailClosed = first.turnMs !== undefined;
+    let endTs = validTimestamp(first.at);
     const flushSteps = () => {
       // A run of steps that is only a call not named yet has nothing to say: its row waits for the name.
       if (steps.length && !steps.every(isUnnamedCall)) process.push(activityOf(steps));
@@ -1236,6 +1266,8 @@ export function buildDisplayRows(
     for (; i < rows.length; i++) {
       const cur = rows[i];
       if (!isTurnRow(cur)) break;
+      const curAt = validTimestamp(cur.at);
+      if (curAt !== undefined) endTs = curAt;
       // A promptless wake (`turnStart`) opens its own visual turn once the preceding
       // turn has answered; consecutive unanswered slices belong to one continuous wake.
       if (cur !== first && cur.turnStart) {
@@ -1249,7 +1281,14 @@ export function buildDisplayRows(
       }
       if (cur.kind === "media") {
         if (cur.items.length > 0) {
-          const mediaRow: MediaDisplayRow = { kind: "media", id: cur.id, ...(cur.title ? { title: cur.title } : {}), items: cur.items };
+          const mediaRow: MediaDisplayRow = {
+            kind: "media",
+            id: cur.id,
+            ...(cur.title ? { title: cur.title } : {}),
+            items: cur.items,
+            ...(cur.t0 !== undefined ? { t0: cur.t0 } : {}),
+            ...(cur.at !== undefined ? { at: cur.at } : {}),
+          };
           const candidate: MediaSurfaceCandidate = { row: mediaRow, source: "direct" };
           mediaCandidates.push(candidate);
           personaTimeline.push({ kind: "media", candidate });
@@ -1257,14 +1296,26 @@ export function buildDisplayRows(
         continue;
       }
       if (cur.kind === "persona-card") {
-        const cardRow: PersonaCardDisplayRow = { kind: "persona-card", id: cur.id, card: cur.card };
+        const cardRow: PersonaCardDisplayRow = {
+          kind: "persona-card",
+          id: cur.id,
+          card: cur.card,
+          ...(cur.t0 !== undefined ? { t0: cur.t0 } : {}),
+          ...(cur.at !== undefined ? { at: cur.at } : {}),
+        };
         const candidate: PersonaCardSurfaceCandidate = { row: cardRow, source: "direct" };
         personaCardCandidates.push(candidate);
         personaTimeline.push({ kind: "persona-card", candidate });
         continue;
       }
       if (cur.kind === "automation-receipt") {
-        const receiptRow: AutomationReceiptDisplayRow = { kind: "automation-receipt", id: cur.id, receipt: cur.receipt };
+        const receiptRow: AutomationReceiptDisplayRow = {
+          kind: "automation-receipt",
+          id: cur.id,
+          receipt: cur.receipt,
+          ...(cur.t0 !== undefined ? { t0: cur.t0 } : {}),
+          ...(cur.at !== undefined ? { at: cur.at } : {}),
+        };
         const candidate: AutomationReceiptSurfaceCandidate = { row: receiptRow, source: "direct" };
         automationReceiptCandidates.push(candidate);
         personaTimeline.push({ kind: "automation-receipt", candidate });
@@ -1390,13 +1441,17 @@ export function buildDisplayRows(
     }
 
     const answered = answer.length > 0;
-    const durationMs = tailClosed ? totalTurnMs : undefined;
+    const startTs = validTimestamp(first.t0);
     // The turn the run is on: the last one, with no answer yet, and not closed. A run that
     // stopped or failed closed its turn (`turnMs`): the next run is not that turn going on,
     // though for a moment — the message sent, its row not here yet — it is still the last.
     // Bubbles the queue still holds trail the end but were not sent into the run: they
     // cut nothing short — the turn goes on until their echo lands them among the rows.
     const running = sessionRunning && onlyQueuedUsersFrom![i] && !answered && !tailClosed;
+    let durationMs = tailClosed ? totalTurnMs : undefined;
+    if (!running && durationMs === undefined && startTs !== undefined && endTs !== undefined && endTs >= startTs) {
+      durationMs = endTs - startTs;
+    }
 
     if (persona) {
       // Pip (personal agent) uses non-streaming IM delivery: thinking, tool calls
@@ -1432,9 +1487,11 @@ export function buildDisplayRows(
       if (visibleTimeline.length === 0) continue;
 
       const summary = turnTools.length > 0 ? describeToolsSummary(turnTools, lang) : undefined;
+      const replyAt = endTs ?? startTs;
       const turnMeta: PipTurnMeta = {
         turnId: id,
         ...(durationMs !== undefined ? { durationMs } : {}),
+        ...(replyAt !== undefined ? { at: replyAt } : {}),
         hasDetails,
         ...(summary ? { summary } : {}),
       };
@@ -1483,7 +1540,7 @@ export function buildDisplayRows(
     // it goes on, until they unfold the turn it is on by then, or it is answered.
     const said = folds.said?.(id);
     hushed = !answered && (said === undefined ? hushed : !said);
-    if (hasDetails || running || durationMs !== undefined) {
+    if (hasDetails || running || (durationMs !== undefined && durationMs >= 2000)) {
       out.push({
         kind: "turn",
         id,
@@ -1516,22 +1573,138 @@ export function buildDisplayRows(
 }
 
 
+const TIME_DIVIDER_GAP_MS = 900_000;
+
+function turnRowBoundaryInfo(row: DisplayRow): { id: string; at?: number } | undefined {
+  if (row.kind === "turn") return { id: `time:${row.id}`, at: validTimestamp(row.startedAt) };
+  if ("pip" in row && row.pip?.lead) {
+    const turnId = row.pip.meta?.turnId ?? row.id;
+    return {
+      id: `time:${turnId}`,
+      at: validTimestamp("t0" in row ? row.t0 : undefined) ?? validTimestamp("at" in row ? row.at : undefined) ?? validTimestamp(row.pip.meta?.at),
+    };
+  }
+  if (row.kind === "text" || row.kind === "media" || row.kind === "persona-card" || row.kind === "automation-receipt" || row.kind === "activity" || row.kind === "thinking") {
+    return {
+      id: `time:turn:${row.id}`,
+      at: validTimestamp("t0" in row ? row.t0 : undefined) ?? validTimestamp("at" in row ? row.at : undefined),
+    };
+  }
+  return undefined;
+}
+
+function withAfterTime(row: DisplayRow): DisplayRow {
+  if ("pip" in row && row.pip) {
+    return { ...row, pip: { ...row.pip, afterTime: true } };
+  }
+  if (
+    row.kind === "user" ||
+    row.kind === "turn" ||
+    row.kind === "text" ||
+    row.kind === "media" ||
+    row.kind === "persona-card" ||
+    row.kind === "automation-receipt" ||
+    row.kind === "delivery" ||
+    row.kind === "delivery-group" ||
+    row.kind === "event"
+  ) {
+    return { ...row, afterTime: true };
+  }
+  return row;
+}
+
+/**
+ * Inserts Apple Messages centered time dividers strictly at turn boundaries:
+ * before the first timestamped turn, across calendar day boundaries, or >= 15 min
+ * after the previous timestamped turn. Never splits a turn's header from its
+ * reply or consecutive Pip bubbles within the same turn.
+ */
+function insertTimeDividers(display: DisplayRow[]): DisplayRow[] {
+  const result: DisplayRow[] = [];
+  let prevTurnTs: number | undefined;
+  let sawPromptInTurn = false;
+  let inAssistantTurn = false;
+  let curTurnHadHeader = false;
+
+  const maybeEmitDivider = (targetRow: DisplayRow, id: string, at: number | undefined): DisplayRow => {
+    if (at === undefined) return targetRow;
+    const sameDay = prevTurnTs !== undefined && isSameLocalDay(at, prevTurnTs);
+    const shouldInsert = prevTurnTs === undefined || !sameDay || at - prevTurnTs >= TIME_DIVIDER_GAP_MS;
+    prevTurnTs = at;
+    if (!shouldInsert) return targetRow;
+    result.push({ kind: "time", id, at, sameDayOmitDay: sameDay });
+    return withAfterTime(targetRow);
+  };
+
+  for (const row of display) {
+    if (row.kind === "user") {
+      sawPromptInTurn = true;
+      inAssistantTurn = false;
+      curTurnHadHeader = false;
+      result.push(maybeEmitDivider(row, `time:${row.id}`, validTimestamp(row.at)));
+      continue;
+    }
+    if (row.kind === "delivery" || row.kind === "delivery-group") {
+      sawPromptInTurn = true;
+      inAssistantTurn = false;
+      curTurnHadHeader = false;
+      const at = row.kind === "delivery" ? validTimestamp(row.at) : validTimestamp(row.items[0]?.at);
+      result.push(maybeEmitDivider(row, `time:${row.id}`, at));
+      continue;
+    }
+    if (row.kind === "event") {
+      sawPromptInTurn = true;
+      inAssistantTurn = false;
+      curTurnHadHeader = false;
+      result.push(maybeEmitDivider(row, `time:${row.id}`, validTimestamp(row.at)));
+      continue;
+    }
+    if (row.kind === "bash" || row.kind === "notice" || row.kind === "summary") {
+      inAssistantTurn = false;
+      curTurnHadHeader = false;
+      result.push(row);
+      continue;
+    }
+    const isPipRow = "pip" in row && Boolean(row.pip);
+    const isNewLeader =
+      row.kind === "turn" ||
+      Boolean("pip" in row && row.pip?.lead) ||
+      (!curTurnHadHeader && "turnStart" in row && Boolean(row.turnStart));
+    if (!inAssistantTurn || isNewLeader) {
+      inAssistantTurn = true;
+      if (row.kind === "turn" || isPipRow) curTurnHadHeader = true;
+      if (sawPromptInTurn) {
+        sawPromptInTurn = false;
+        result.push(row);
+      } else {
+        const info = turnRowBoundaryInfo(row);
+        result.push(info ? maybeEmitDivider(row, info.id, info.at) : row);
+      }
+    } else {
+      if (isPipRow) curTurnHadHeader = true;
+      result.push(row);
+    }
+  }
+  return result;
+}
+
 function finishDisplayRows(out: DisplayRow[], persona: boolean, sessionRunning: boolean): DisplayRow[] {
+  const display = insertTimeDividers(aggregateDeliveryRows(out));
   // In Pip SMS mode, tag consecutive user bubbles with cluster boundaries and
   // show a quiet delivery/read receipt under the trailing user message before Pip replies.
   // Pip shows no queue: a message the engine holds is as sent as any, so the
   // receipt is the last bubble's whatever the queue does, and moves only when
   // a new bubble arrives under it — in the commit its room opens in.
   if (persona) {
-    const lastUserIdx = out.length > 0 && out[out.length - 1].kind === "user" ? out.length - 1 : -1;
-    for (let k = 0; k < out.length; k++) {
-      const r = out[k];
+    const lastUserIdx = display.length > 0 && display[display.length - 1].kind === "user" ? display.length - 1 : -1;
+    for (let k = 0; k < display.length; k++) {
+      const r = display[k];
       if (r.kind !== "user") continue;
-      const prevIsUser = k > 0 && out[k - 1].kind === "user";
-      const nextIsUser = k + 1 < out.length && out[k + 1].kind === "user";
+      const prevIsUser = k > 0 && display[k - 1].kind === "user";
+      const nextIsUser = k + 1 < display.length && display[k + 1].kind === "user";
       const receipt: UserSmsSlot["receipt"] =
         r.deliveryState === "failed" ? "failed" : k === lastUserIdx ? (sessionRunning ? "read" : "delivered") : undefined;
-      out[k] = {
+      display[k] = {
         ...r,
         sms: {
           first: !prevIsUser,
@@ -1541,7 +1714,6 @@ function finishDisplayRows(out: DisplayRow[], persona: boolean, sessionRunning: 
       };
     }
   }
-  const display = aggregateDeliveryRows(out);
   // One looping status cue at a time: the newest row still working breathes,
   // every one still working behind it stands still.
   for (let i = display.length - 1; i >= 0; i--) {
@@ -1656,10 +1828,10 @@ interface TailProjectionCache {
 function projectionRowShape(row: Row): string {
   let base = row.kind;
   if (!isTurnRow(row)) {
-    if (row.kind === "user") base += row.queued ? ":q" : "";
+    if (row.kind === "user") base += `${row.queued ? ":q" : ""}:${validTimestamp(row.at) === undefined ? 0 : 1}`;
     return base;
   }
-  base += `:${row.turnStart ? 1 : 0}:${row.turnMs === undefined ? 0 : 1}`;
+  base += `:${row.turnStart ? 1 : 0}:${row.turnMs === undefined ? 0 : 1}:${validTimestamp(row.t0) === undefined && validTimestamp(row.at) === undefined ? 0 : 1}`;
   if (row.kind === "text") return `${base}:t${row.streaming ? 1 : 0}:${row.final === true ? 1 : 0}:${row.text.trim() ? 1 : 0}`;
   if (row.kind === "thinking") return `${base}:h${row.streaming ? 1 : 0}:${row.text.trim() ? 1 : 0}`;
   if (row.kind === "tool") return `${base}:x${row.status}:${row.name}:${isUnnamedCall(row) ? 1 : 0}`;
@@ -1863,7 +2035,22 @@ export class DisplayProjector {
     };
     const rebuiltTail = buildDisplayRows(grownTail ? grownTail.rows : rows.slice(tail.start, tail.end), state.runningInput, replayFolds, localProcessOf, context, {
       initialHushed: state.hushedIn,
+      skipPostprocess: true,
     });
+    if (rebuiltTail.length === 0) return undefined;
+    if (cache.tailOutputStart > 0 && cache.finalRows[cache.tailOutputStart - 1]?.kind === "time") {
+      rebuiltTail[0] = withAfterTime(rebuiltTail[0]);
+    }
+    if (state.runningInput) {
+      for (let i = rebuiltTail.length - 1; i >= 0; i--) {
+        const row = rebuiltTail[i];
+        if ((row.kind === "turn" || row.kind === "activity") && row.running) {
+          rebuiltTail[i] = { ...row, live: true };
+          break;
+        }
+      }
+    }
+    tail.firstOutputId = rebuiltTail[0]?.id;
     if (grownTail) {
       const { working, open } = state as ReturnType<typeof grownState>;
       Object.assign(tail, {
@@ -2071,9 +2258,11 @@ function samePipSlot(a?: PipRowSlot, b?: PipRowSlot): boolean {
     a.lead === b.lead &&
     a.tail === b.tail &&
     a.indent === b.indent &&
+    a.afterTime === b.afterTime &&
     a.fullText === b.fullText &&
     a.meta?.turnId === b.meta?.turnId &&
     a.meta?.durationMs === b.meta?.durationMs &&
+    a.meta?.at === b.meta?.at &&
     a.meta?.hasDetails === b.meta?.hasDetails &&
     a.meta?.summary === b.meta?.summary
   );
@@ -2100,11 +2289,16 @@ function sameDelivery(a: Extract<Row, { kind: "delivery" }>, b: Extract<Row, { k
 
 function sameRow(a: DisplayRow, b: DisplayRow): boolean {
   if (a === b) return true;
+  if (a.kind === "time" && b.kind === "time") {
+    return a.at === b.at && a.sameDayOmitDay === b.sameDayOmitDay;
+  }
   if (a.kind === "user" && b.kind === "user") {
     return (
       a.text === b.text &&
       a.images === b.images &&
+      a.at === b.at &&
       a.queued === b.queued &&
+      a.afterTime === b.afterTime &&
       a.imageBlocks === b.imageBlocks &&
       sameUserSmsSlot(a.sms, b.sms)
     );
@@ -2115,6 +2309,8 @@ function sameRow(a: DisplayRow, b: DisplayRow): boolean {
       a.streaming === b.streaming &&
       a.editing === b.editing &&
       a.final === b.final &&
+      a.at === b.at &&
+      a.afterTime === b.afterTime &&
       a.versions === b.versions &&
       samePipSlot(a.pip, b.pip)
     );
@@ -2122,19 +2318,20 @@ function sameRow(a: DisplayRow, b: DisplayRow): boolean {
   if (a.kind === "media" && b.kind === "media") {
     return (
       a.title === b.title &&
+      a.afterTime === b.afterTime &&
       samePipSlot(a.pip, b.pip) &&
       a.items.length === b.items.length &&
       a.items.every((item, at) => sameMediaItem(item, b.items[at]))
     );
   }
-  if (a.kind === "persona-card" && b.kind === "persona-card") return a.card === b.card && samePipSlot(a.pip, b.pip);
-  if (a.kind === "automation-receipt" && b.kind === "automation-receipt") return a.receipt.eventId === b.receipt.eventId && samePipSlot(a.pip, b.pip);
-  if (a.kind === "delivery" && b.kind === "delivery") return sameDelivery(a, b);
+  if (a.kind === "persona-card" && b.kind === "persona-card") return a.card === b.card && a.afterTime === b.afterTime && samePipSlot(a.pip, b.pip);
+  if (a.kind === "automation-receipt" && b.kind === "automation-receipt") return a.receipt.eventId === b.receipt.eventId && a.afterTime === b.afterTime && samePipSlot(a.pip, b.pip);
+  if (a.kind === "delivery" && b.kind === "delivery") return a.afterTime === b.afterTime && sameDelivery(a, b);
   if (a.kind === "event" && b.kind === "event") {
-    return a.eventId === b.eventId && a.name === b.name && a.source === b.source && a.summary === b.summary && a.text === b.text && a.test === b.test && sameDeliveryAttachments(a.attachments, b.attachments);
+    return a.afterTime === b.afterTime && a.eventId === b.eventId && a.name === b.name && a.source === b.source && a.summary === b.summary && a.text === b.text && a.test === b.test && sameDeliveryAttachments(a.attachments, b.attachments);
   }
   if (a.kind === "delivery-group" && b.kind === "delivery-group") {
-    return a.items.length === b.items.length && a.items.every((item, at) => sameDelivery(item, b.items[at]));
+    return a.afterTime === b.afterTime && a.items.length === b.items.length && a.items.every((item, at) => sameDelivery(item, b.items[at]));
   }
   if (a.kind === "activity" && b.kind === "activity") return a.live === b.live && a.mayGrow === b.mayGrow && sameList(a.steps, b.steps);
   if (a.kind === "turn" && b.kind === "turn") {
@@ -2143,6 +2340,7 @@ function sameRow(a: DisplayRow, b: DisplayRow): boolean {
       a.live === b.live &&
       a.startedAt === b.startedAt &&
       a.durationMs === b.durationMs &&
+      a.afterTime === b.afterTime &&
       a.open === b.open &&
       a.hasDetails === b.hasDetails &&
       a.activeStep === b.activeStep &&
@@ -2156,7 +2354,8 @@ function sameRow(a: DisplayRow, b: DisplayRow): boolean {
 /**
  * Every row id the chat's list can project from `rows`: the transcript rows
  * themselves, the synthesized `turn:` and `act:` rows (named by their first
- * row or step), and each reply's `#actions` row (minted in `views/Rows.tsx`).
+ * row or step), each reply's `#actions` row (minted in `views/Rows.tsx`),
+ * and any `time:` divider rows preceding turns.
  * A session landing marks them all seen so loaded history never replays the
  * live-row entrance.
  */
@@ -2164,8 +2363,12 @@ export function displayRowIds(rows: readonly Row[]): string[] {
   const ids: string[] = [];
   for (const row of rows) {
     ids.push(row.id);
+    if (row.kind === "user" || row.kind === "delivery" || row.kind === "event") {
+      ids.push(`time:${row.id}`);
+    }
     if (!isTurnRow(row)) continue;
     ids.push(`turn:${row.id}`);
+    ids.push(`time:turn:${row.id}`);
     if (row.kind === "text") ids.push(`${row.id}#actions`);
     else if (row.kind === "tool") {
       ids.push(`act:${row.id}`);

@@ -6,8 +6,11 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { tempDir } from "../tests/node-temp.mjs";
 import {
+  buildCodexServiceTierConfig,
   buildCodexTurnInput,
   codexExecArgs,
+  codexServiceTierWireValue,
+  normalizeCodexServiceTiers,
   codexRuntimePolicy,
   createCodexAppServerClient,
   formatCodexUserInputResponse,
@@ -140,6 +143,7 @@ function writeMockCodexAppServer(dir) {
 import fs from "node:fs";
 
 const logFile = ${JSON.stringify(logFile)};
+const configuredServiceTier = process.env.MOCK_CODEX_CONFIG_SERVICE_TIER || null;
 const log = (entry) => fs.appendFileSync(logFile, JSON.stringify({ pid: process.pid, ...entry }) + "\\n");
 const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");
 
@@ -201,6 +205,8 @@ process.stdin.on("data", (chunk) => {
       send({ jsonrpc: "2.0", id: msg.id, result: { userAgent: "codex-mock/1.0.0" } });
     } else if (msg.method === "initialized") {
       // notification; no response
+    } else if (msg.method === "config/read") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { config: { service_tier: configuredServiceTier } } });
     } else if (msg.method === "model/list") {
       send({
         jsonrpc: "2.0",
@@ -221,6 +227,12 @@ process.stdin.on("data", (chunk) => {
               ],
               inputModalities: ["text", "image"],
               contextWindow: 400000,
+              serviceTiers: [
+                { id: "priority", name: "Fast", description: "1.5x usage when available" },
+                { id: "ultrafast", name: "Ultrafast", description: "Fastest tier when available" },
+              ],
+              additionalSpeedTiers: ["fast"],
+              defaultServiceTier: "priority",
             },
             {
               id: "gpt-5.3-codex-mini",
@@ -228,6 +240,7 @@ process.stdin.on("data", (chunk) => {
               displayName: "GPT-5.3 Codex Mini",
               supportedReasoningEfforts: ["low", "medium"],
               inputModalities: ["text"],
+              serviceTiers: [{ id: "priority", name: "Fast", description: "1.5x usage when available" }],
             },
             {
               id: "internal-hidden",
@@ -240,10 +253,10 @@ process.stdin.on("data", (chunk) => {
       });
     } else if (msg.method === "thread/start") {
       const id = "thr_" + (++threadCounter);
-      send({ jsonrpc: "2.0", id: msg.id, result: { thread: { id } } });
+      send({ jsonrpc: "2.0", id: msg.id, result: { thread: { id }, serviceTier: msg.params?.serviceTier ?? null } });
     } else if (msg.method === "thread/resume") {
       const id = msg.params?.threadId || "thr_resumed";
-      send({ jsonrpc: "2.0", id: msg.id, result: { thread: { id } } });
+      send({ jsonrpc: "2.0", id: msg.id, result: { thread: { id }, serviceTier: msg.params?.serviceTier ?? null } });
     } else if (msg.method === "turn/start") {
       const threadId = msg.params.threadId;
       const turnId = "turn_" + (++turnCounter);
@@ -512,6 +525,37 @@ test("codex protocol helpers: models, efforts (preserving xhigh), runtime policy
   assert.deepEqual(withNone.models[0].effortLevels, ["off", "minimal", "low", "medium", "high", "xhigh"]);
   assert.equal(normalizeCodexEffort("off", withNone.models[0].effortLevels), "none");
 
+  const tiered = normalizeCodexModels({
+    data: [
+      {
+        id: "tiered",
+        model: "tiered",
+        serviceTiers: [
+          { id: "priority", name: "Fast", description: "1.5x/2x speed, depending on usage" },
+          { id: "ultrafast", name: "Ultrafast", description: "Fastest speed when available" },
+        ],
+        additionalSpeedTiers: ["fast"],
+        defaultServiceTier: "priority",
+      },
+    ],
+  }).models[0];
+  assert.deepEqual(tiered.serviceTiers, [
+    { id: "priority", name: "Fast", description: "1.5x/2x speed, depending on usage" },
+    { id: "ultrafast", name: "Ultrafast", description: "Fastest speed when available" },
+  ]);
+  assert.equal(tiered.defaultServiceTier, "priority");
+  assert.deepEqual(normalizeCodexServiceTiers({ additionalSpeedTiers: ["fast"] }), [{ id: "fast", name: "fast" }]);
+  const tierConfig = buildCodexServiceTierConfig(tiered, { configuredValue: "fast" });
+  assert.equal(tierConfig.id, "serviceTier");
+  assert.equal(tierConfig.currentValue, "priority");
+  assert.deepEqual(tierConfig.options.map((option) => option.value), ["default", "priority", "ultrafast"]);
+  assert.equal(buildCodexServiceTierConfig(tiered, { selectedValue: "default" }).currentValue, "default");
+  assert.equal(codexServiceTierWireValue("default", tiered), null);
+  assert.equal(codexServiceTierWireValue("fast", tiered), "priority");
+  assert.equal(codexServiceTierWireValue("ultrafast", tiered), "ultrafast");
+  assert.equal(codexServiceTierWireValue("not-advertised", tiered), undefined);
+  assert.equal(buildCodexServiceTierConfig({ id: "plain" }), undefined);
+
   assert.deepEqual(codexRuntimePolicy("full-access"), {
     approvalPolicy: "never",
     sandbox: "danger-full-access",
@@ -602,6 +646,8 @@ test("codex protocol helpers: approvals (v2 + legacy v1), requestUserInput form,
   assert.ok(resumedArgs.includes('sandbox_mode="workspace-write"'));
   assert.ok(resumedArgs.includes('model_reasoning_effort="xhigh"'));
   assert.equal(resumedArgs[resumedArgs.indexOf("-i") + 1], "/tmp/shot.png");
+  const tieredExecArgs = codexExecArgs({ serviceTier: "priority", runtimeMode: "full-access" });
+  assert.ok(tieredExecArgs.includes('service_tier="priority"'));
   const resumeIdx = resumedArgs.indexOf("resume");
   assert.ok(resumeIdx > resumedArgs.indexOf("--json"), "options must precede resume <SESSION_ID>");
   assert.equal(resumedArgs[resumeIdx + 1], "thr_abc");
@@ -892,6 +938,85 @@ test("Codex app-server: mid-turn turn/steer, turn/interrupt (abort), and thread/
   assert.ok(log.some((e) => e.event === "recv" && e.msg?.method === "turn/interrupt" && e.msg.params.turnId === "turn_2"));
   assert.ok(log.some((e) => e.event === "recv" && e.msg?.method === "thread/resume" && e.msg.params.threadId === "thr_1"));
   await bridge.stop();
+});
+
+test("Codex app-server: serviceTier modelConfig inherits, switches mid-session, resets, and persists on resume", async (t) => {
+  const fixture = tempDir("pipi-codex-service-tier-");
+  const mock = writeMockCodexAppServer(fixture);
+  const bridge = startBridge(t, mock.bin, {}, { MOCK_CODEX_CONFIG_SERVICE_TIER: "ultrafast" });
+
+  await bridge.ok("get_available_models");
+  const initial = await bridge.ok("get_state");
+  const speed = initial.modelConfigs?.find((cfg) => cfg.id === "serviceTier");
+  assert.equal(speed?.name, "Speed");
+  assert.equal(speed?.currentValue, "ultrafast", "config/read's valid global tier is reflected in the picker");
+  assert.deepEqual(speed?.options?.map((option) => option.value), ["default", "priority", "ultrafast"]);
+  assert.equal(speed?.options?.find((option) => option.value === "priority")?.name, "Fast");
+
+  // No pipi-session override yet: inherit Codex's global config by omitting the field.
+  await bridge.ok("prompt", { message: "inherit tier" });
+  await bridge.waitUntil(() => bridge.records.filter((r) => r.type === "agent_settled").length >= 1, "inherited turn settled");
+
+  // Mid-session changes affect subsequent turn/start calls on the same thread.
+  await bridge.ok("set_model_config", { configId: "serviceTier", value: "priority" });
+  await bridge.ok("prompt", { message: "fast tier" });
+  await bridge.waitUntil(() => bridge.records.filter((r) => r.type === "agent_settled").length >= 2, "fast turn settled");
+  assert.equal((await bridge.ok("get_state")).modelConfigs?.[0]?.currentValue, "priority");
+
+  await bridge.ok("set_model_config", { configId: "serviceTier", value: "default" });
+  await bridge.ok("prompt", { message: "standard tier" });
+  await bridge.waitUntil(() => bridge.records.filter((r) => r.type === "agent_settled").length >= 3, "standard turn settled");
+  assert.equal((await bridge.ok("get_state")).modelConfigs?.[0]?.currentValue, "default");
+
+  // Save a non-default pick in the pipi session header, then resume the Codex thread with it.
+  await bridge.ok("set_model_config", { configId: "serviceTier", value: "priority" });
+  const state = await bridge.ok("get_state");
+  assert.ok(state.sessionFile);
+  await bridge.ok("new_session");
+  await bridge.ok("switch_session", { sessionPath: state.sessionFile });
+  assert.equal((await bridge.ok("get_state")).modelConfigs?.[0]?.currentValue, "priority");
+  await bridge.ok("prompt", { message: "resumed fast tier" });
+  await bridge.waitUntil(() => bridge.records.filter((r) => r.type === "agent_settled").length >= 4, "resumed fast turn settled");
+
+  const log = mock.readLog();
+  const threadStarts = log.filter((e) => e.event === "recv" && e.msg?.method === "thread/start");
+  const threadResumes = log.filter((e) => e.event === "recv" && e.msg?.method === "thread/resume");
+  const turnStarts = log.filter((e) => e.event === "recv" && e.msg?.method === "turn/start");
+  assert.equal(threadStarts.length, 1, "speed changes never restart the Codex thread");
+  assert.equal(threadResumes.length, 1);
+  assert.equal(turnStarts.length, 4);
+  assert.equal(Object.hasOwn(turnStarts[0].msg.params, "serviceTier"), false, "no explicit pipi choice inherits config/catalog");
+  assert.equal(turnStarts[1].msg.params.serviceTier, "priority");
+  assert.equal(Object.hasOwn(turnStarts[2].msg.params, "serviceTier"), true, "explicit Standard must reset the sticky tier");
+  assert.equal(turnStarts[2].msg.params.serviceTier, null);
+  assert.equal(threadResumes[0].msg.params.serviceTier, "priority");
+  assert.equal(turnStarts[3].msg.params.serviceTier, "priority");
+  await bridge.stop();
+});
+
+test("Codex app-server: initial serviceTier choice reaches the first thread and obsolete ids stay off the wire", async (t) => {
+  const fixture = tempDir("pipi-codex-tier-initial-");
+  const mock = writeMockCodexAppServer(fixture);
+  const bridge = startBridge(t, mock.bin, { initialChoice: { modelConfigs: { serviceTier: "priority" } } });
+  await bridge.ok("get_available_models");
+  await bridge.ok("prompt", { message: "first fast turn" });
+  await bridge.waitUntil(() => bridge.records.filter((r) => r.type === "agent_settled").length >= 1, "initial fast turn settled");
+  let log = mock.readLog();
+  assert.equal(log.find((e) => e.event === "recv" && e.msg?.method === "thread/start")?.msg?.params?.serviceTier, "priority");
+  assert.equal(log.find((e) => e.event === "recv" && e.msg?.method === "turn/start")?.msg?.params?.serviceTier, "priority");
+  await bridge.stop();
+
+  const badFixture = tempDir("pipi-codex-tier-invalid-");
+  const badMock = writeMockCodexAppServer(badFixture);
+  const badBridge = startBridge(t, badMock.bin, { initialChoice: { modelConfigs: { serviceTier: "obsolete-tier" } } });
+  await badBridge.ok("get_available_models");
+  await badBridge.ok("prompt", { message: "invalid persisted tier" });
+  await badBridge.waitUntil(() => badBridge.records.filter((r) => r.type === "agent_settled").length >= 1, "invalid tier turn settled");
+  log = badMock.readLog();
+  const badTurn = log.find((e) => e.event === "recv" && e.msg?.method === "turn/start");
+  assert.equal(Object.hasOwn(badTurn.msg.params, "serviceTier"), false, "unsupported persisted ids are never sent");
+  assert.equal((await badBridge.ok("get_state")).modelConfigs?.[0]?.currentValue, "priority", "invalid selection falls back to the model default");
+  await badBridge.stop();
 });
 
 // ── 4. Automatic `codex exec` Fallback + All 6 Bug Fixes ────────────────────

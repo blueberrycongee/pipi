@@ -9,7 +9,7 @@ import type { AgentCatalog, DaemonAttachSpec, DaemonCallbacks, DaemonClient, Dae
 import type { AgentMessage, ExtensionUiForm, HistoryWatermark, ImageContent, Model, SessionModelConfig, SessionState } from "../pi/protocol";
 import type { SessionSummary } from "../pi/sessions";
 import type { Trigger, TriggerEvent, TriggerInput, TriggersSnapshot, TriggerTestMode, TriggerTestResult } from "../pi/triggers";
-import type { UsageStats } from "../pi/usage";
+import type { UsageSlice, UsageStats } from "../pi/usage";
 import type { Backend } from "../store/backend";
 
 /**
@@ -141,22 +141,83 @@ function sampleUsage(): UsageStats {
   const pi = tokens(41_200, 96_400, 3_812_000, 268_000);
   const claude = tokens(1_840, 38_600, 1_944_000, 121_500);
   const codex = tokens(212_000, 18_400, 1_506_000, 0);
-  const all = tokens(pi.input + claude.input + codex.input, pi.output + claude.output + codex.output, pi.cacheRead + claude.cacheRead + codex.cacheRead, pi.cacheWrite + claude.cacheWrite + codex.cacheWrite);
-  return {
-    scannedAt: Date.now(),
-    totals: { ...all, cost: 7.42, unpriced: codex.total, sessions: 31, userMessages: 148, assistantMessages: 612, toolCalls: 1_904 },
+  const allTokens = tokens(
+    pi.input + claude.input + codex.input,
+    pi.output + claude.output + codex.output,
+    pi.cacheRead + claude.cacheRead + codex.cacheRead,
+    pi.cacheWrite + claude.cacheWrite + codex.cacheWrite,
+  );
+  const allSlice: UsageSlice = {
+    totals: {
+      ...allTokens,
+      reportedCost: 7.42,
+      estimatedCost: 0.89,
+      cost: 8.31,
+      unpriced: 0,
+      cacheSavings: 21.39,
+      sessions: 31,
+      userMessages: 148,
+      assistantMessages: 612,
+      toolCalls: 1_904,
+    },
     agents: [
-      { agentId: "pi", sessions: 17, messages: 498, tokens: pi, cost: 4.31, unpriced: 0 },
-      { agentId: "claude", sessions: 8, messages: 164, tokens: claude, cost: 3.11, unpriced: 0 },
-      { agentId: "codex", sessions: 4, messages: 86, tokens: codex, cost: 0, unpriced: codex.total },
-      { agentId: "kimi", sessions: 2, messages: 12, tokens: tokens(0, 0, 0, 0), cost: 0, unpriced: 0 },
+      { agentId: "pi", sessions: 17, messages: 498, tokens: pi, reportedCost: 4.31, estimatedCost: 0, cost: 4.31, unpriced: 0, cacheSavings: 10.29 },
+      { agentId: "claude", sessions: 8, messages: 164, tokens: claude, reportedCost: 3.11, estimatedCost: 0, cost: 3.11, unpriced: 0, cacheSavings: 8.75 },
+      { agentId: "codex", sessions: 4, messages: 86, tokens: codex, reportedCost: 0, estimatedCost: 0.89, cost: 0.89, unpriced: 0, cacheSavings: 2.35 },
+      { agentId: "kimi", sessions: 2, messages: 12, tokens: tokens(0, 0, 0, 0), reportedCost: 0, estimatedCost: 0, cost: 0, unpriced: 0, cacheSavings: 0 },
     ],
     models: [
-      { provider: "anthropic", model: "claude-sonnet-4-5", messages: 402, tokens: pi, cost: 4.31, unpriced: 0 },
-      { provider: "claude", model: "claude-opus-4-5", messages: 96, tokens: claude, cost: 3.11, unpriced: 0 },
-      { provider: "codex", model: "default", messages: 52, tokens: codex, cost: 0, unpriced: codex.total },
+      { provider: "anthropic", model: "claude-sonnet-4-5", messages: 402, tokens: pi, reportedCost: 4.31, estimatedCost: 0, cost: 4.31, unpriced: 0, cacheSavings: 10.29 },
+      { provider: "claude", model: "claude-opus-4-5", messages: 96, tokens: claude, reportedCost: 3.11, estimatedCost: 0, cost: 3.11, unpriced: 0, cacheSavings: 8.75 },
+      { provider: "codex", model: "gpt-5.3-codex", messages: 52, tokens: codex, reportedCost: 0, estimatedCost: 0.89, cost: 0.89, unpriced: 0, cacheSavings: 2.35 },
     ],
-    daily: [9, 8, 6, 5, 4, 2, 1, 0].map((back, index) => ({ day: dayKey(back), tokens: Math.round((all.total / 36) * (index + 1)), cost: 0.2 * (index + 1) })),
+    daily: [9, 8, 6, 5, 4, 2, 1, 0].map((back, index) => {
+      const reportedCost = 0.2 * (index + 1);
+      const estimatedCost = index % 2 === 0 ? 0.05 * (index + 1) : 0;
+      return {
+        day: dayKey(back),
+        tokens: Math.round((allTokens.total / 36) * (index + 1)),
+        reportedCost,
+        estimatedCost,
+        cost: reportedCost + estimatedCost,
+      };
+    }),
+  };
+  const todayTokens = tokens(12_000, 14_000, 420_000, 18_000);
+  const todaySlice: UsageSlice = {
+    totals: {
+      ...todayTokens,
+      reportedCost: 1.6,
+      estimatedCost: 0,
+      cost: 1.6,
+      unpriced: 0,
+      cacheSavings: 1.13,
+      sessions: 4,
+      userMessages: 18,
+      assistantMessages: 62,
+      toolCalls: 140,
+    },
+    agents: [
+      { agentId: "pi", sessions: 4, messages: 80, tokens: todayTokens, reportedCost: 1.6, estimatedCost: 0, cost: 1.6, unpriced: 0, cacheSavings: 1.13 },
+    ],
+    models: [
+      { provider: "anthropic", model: "claude-sonnet-4-5", messages: 62, tokens: todayTokens, reportedCost: 1.6, estimatedCost: 0, cost: 1.6, unpriced: 0, cacheSavings: 1.13 },
+    ],
+    daily: [{ day: dayKey(0), tokens: todayTokens.total, reportedCost: 1.6, estimatedCost: 0, cost: 1.6 }],
+  };
+  const d7Slice: UsageSlice = {
+    ...allSlice,
+    daily: allSlice.daily.slice(-5),
+  };
+  return {
+    scannedAt: Date.now(),
+    ...allSlice,
+    ranges: {
+      today: todaySlice,
+      d7: d7Slice,
+      d30: allSlice,
+      all: allSlice,
+    },
   };
 }
 

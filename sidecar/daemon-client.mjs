@@ -45,6 +45,7 @@ const FINGERPRINT_FILES = [
   "acp-form.mjs",
   "acp-registry.mjs",
   "agent-usage.mjs",
+  "pricing.mjs",
   "env-paths.mjs",
   "discover-bots.mjs",
   "editors.mjs",

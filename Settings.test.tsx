@@ -626,3 +626,40 @@ test("Settings → Agents handles an offline ACP registry gracefully and lets th
   await app.press("id:acp-registry-retry");
   await app.waitUntil(() => (app.storage()["harness.acpRegistryCallsCount"] ?? "0") === "2");
 });
+
+test("Settings → Usage displays 2-tier pricing, cache hit rate, and switches timeframes cleanly", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    storage: { "harness.scenario": "welcome" },
+  });
+  await app.waitFor("text:What are we building?");
+  await app.press("label:Settings");
+  await app.press("id:settings-nav-usage");
+  await app.waitFor("text:By agent");
+
+  const allTexts = app.texts();
+  expect(allTexts).toContain("≈$8.31");
+  expect(allTexts).toContain("Reported $7.42 · Est. $0.89");
+  expect(allTexts).toContain("255k in · 153k out · 92% cached");
+  expect(allTexts).toContain("760 msgs · 1.9k tools");
+  expect(allTexts).toContain("No usage reported: Kimi Code (2 sessions)");
+  expect(allTexts).toContain("gpt-5.3-codex");
+  expect(allTexts).not.toContain("Total");
+
+  // Switch timeframe to Today: KPI cards and agent list update instantaneously.
+  await app.press("text:Today");
+  await app.waitFor("text:$1.60");
+  const todayTexts = app.texts();
+  expect(todayTexts).toContain("12k in · 14k out · 93% cached");
+  expect(todayTexts).toContain("80 msgs · 140 tools");
+  expect(todayTexts).not.toContain("Claude Code");
+
+  // Switch to 7d and back to All.
+  await app.press("text:7d");
+  await app.waitFor("text:Last 7 days");
+  await app.press("text:All");
+  await app.waitFor("text:≈$8.31");
+});

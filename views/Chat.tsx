@@ -3288,10 +3288,10 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
           bumpReplyFocusTrack();
         }}
       >
-        <View style={{ flexGrow: hero() ? HERO.rise : 1, flexShrink: 1, flexBasis: hero() ? HERO.head : 0 }} />
+        <View class="pointer-events-none" style={{ flexGrow: hero() ? HERO.rise : 1, flexShrink: 1, flexBasis: hero() ? HERO.head : 0 }} />
         <View
           testID={hero() ? "composer-hero" : "composer-docked"}
-          class="relative"
+          class="pointer-events-none relative"
           style={{ marginBottom: composerHomeInset(), transform: [{ translateY: slide }] }}
           onLayout={(e) => {
             const h = Math.round(e.bounds.size.height);
@@ -3307,10 +3307,10 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
             notifyThrowComposerLayout();
           }}
         >
-          <View class="absolute inset-0" style={{ transform: [{ translateY: Animated.subtract(stand, slide) }] }}>
+          <View class="pointer-events-none absolute inset-0" style={{ transform: [{ translateY: Animated.subtract(stand, slide) }] }}>
             <If when={stage() !== undefined}>
               {/* The stage is the pane's content: it dims and lands with it, and fades on its own once the composer has left it. */}
-              <View class="absolute inset-0" style={{ opacity: hero() ? pane : stageFade }}>
+              <View class="pointer-events-none absolute inset-0" style={{ opacity: hero() ? pane : stageFade }}>
                 <If when={stage() === "welcome" || stage() === "starting"}>
                   <HeroStage mode={() => (stage() === "starting" ? "starting" : "welcome")} fading={() => !hero()} instant={() => heroInstant()} />
                 </If>
@@ -3328,6 +3328,7 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
           />
         </View>
         <View
+          class="pointer-events-none"
           style={{ flexGrow: hero() ? HERO.sink : 0, flexShrink: 1, flexBasis: hero() ? HERO.foot : 0 }}
           onLayout={(e) => {
             if (hero()) drop = e.bounds.size.height;

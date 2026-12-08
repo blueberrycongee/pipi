@@ -7,7 +7,110 @@ import { detachRemainder, detachSlice, detachString, killProcessTree, spawnBinar
 
 export const CODEX_EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max"];
 const CODEX_EFFORT_SET = new Set(["off", "none", ...CODEX_EFFORT_ORDER]);
+export const CODEX_SERVICE_TIER_STANDARD = "default";
+export const CODEX_SERVICE_TIER_CONFIG_ID = "serviceTier";
 const ZERO_COST = Object.freeze({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+
+/** Comparison key for Codex's open string service-tier ids (`fast` is the legacy spelling of `priority`). */
+export function codexServiceTierKey(value) {
+  const text = String(value ?? "").trim().toLowerCase();
+  if (!text) return "";
+  if (text === "standard") return CODEX_SERVICE_TIER_STANDARD;
+  if (text === "fast") return "priority";
+  return text;
+}
+
+function serviceTierId(value) {
+  const text = String(value ?? "").trim();
+  return text || undefined;
+}
+
+/**
+ * Normalizes per-model speed-tier metadata from `model/list`.
+ * `serviceTiers` is the current display-ready field; `additionalSpeedTiers` is
+ * the legacy string-only fallback. Returned ids are the exact wire ids the
+ * catalog advertised (never rewritten — older servers only accept `fast`).
+ */
+export function normalizeCodexServiceTiers(entry) {
+  const tiers = [];
+  const seen = new Set();
+  const add = (id, name, description) => {
+    const clean = serviceTierId(id);
+    const key = codexServiceTierKey(clean);
+    if (!clean || !key || key === CODEX_SERVICE_TIER_STANDARD || seen.has(key)) return;
+    seen.add(key);
+    tiers.push({
+      id: clean,
+      name: String(name ?? "").trim() || clean,
+      ...(String(description ?? "").trim() ? { description: String(description).trim() } : {}),
+    });
+  };
+  const rich = Array.isArray(entry?.serviceTiers) ? entry.serviceTiers : Array.isArray(entry?.service_tiers) ? entry.service_tiers : [];
+  for (const tier of rich) {
+    if (typeof tier === "string") add(tier, tier);
+    else if (tier && typeof tier === "object") add(tier.id ?? tier.value ?? tier.tier, tier.name ?? tier.label, tier.description);
+  }
+  const legacy = Array.isArray(entry?.additionalSpeedTiers)
+    ? entry.additionalSpeedTiers
+    : Array.isArray(entry?.additional_speed_tiers)
+      ? entry.additional_speed_tiers
+      : [];
+  for (const tier of legacy) add(tier, tier);
+  return tiers;
+}
+
+function codexServiceTierList(model, values = []) {
+  const tiers = Array.isArray(model?.serviceTiers) ? model.serviceTiers.filter((tier) => serviceTierId(tier?.id)) : [];
+  // Flex is a protocol-supported API tier even when the model catalog does not
+  // advertise it as a speed mode. Surface it only when a real current/selected
+  // value references it; never expose arbitrary unadvertised ids this way.
+  if (!tiers.some((tier) => codexServiceTierKey(tier.id) === "flex") && values.some((value) => codexServiceTierKey(value) === "flex")) {
+    return [...tiers, { id: "flex", name: "Flex" }];
+  }
+  return tiers;
+}
+
+function matchingCodexServiceTier(tiers, value) {
+  const key = codexServiceTierKey(value);
+  if (!key) return undefined;
+  if (key === CODEX_SERVICE_TIER_STANDARD) return { id: CODEX_SERVICE_TIER_STANDARD, name: "Standard" };
+  return tiers.find((tier) => codexServiceTierKey(tier.id) === key);
+}
+
+/**
+ * Builds pipi's generic `modelConfigs` selector for the current Codex model.
+ * `default` is pipi's visible Standard row; on the wire it is the protocol's
+ * explicit null reset, never an invalid `"standard"` enum string.
+ */
+export function buildCodexServiceTierConfig(model, { selectedValue, configuredValue, threadValue } = {}) {
+  const tiers = codexServiceTierList(model, [selectedValue, configuredValue, threadValue, model?.defaultServiceTier]);
+  if (!tiers.length) return undefined;
+  const resolve = (value) => matchingCodexServiceTier(tiers, value)?.id;
+  const currentValue =
+    resolve(selectedValue) ?? resolve(threadValue) ?? resolve(configuredValue) ?? resolve(model?.defaultServiceTier) ?? CODEX_SERVICE_TIER_STANDARD;
+  return {
+    id: CODEX_SERVICE_TIER_CONFIG_ID,
+    name: "Speed",
+    type: "select",
+    currentValue,
+    options: [
+      { value: CODEX_SERVICE_TIER_STANDARD, name: "Standard" },
+      ...tiers.map((tier) => ({ value: tier.id, name: tier.name, ...(tier.description ? { description: tier.description } : {}) })),
+    ],
+  };
+}
+
+/**
+ * Converts a visible picker value into the `serviceTier` wire override.
+ * `undefined` means omit the field; `null` is the protocol's explicit Standard reset.
+ */
+export function codexServiceTierWireValue(value, model) {
+  if (value === undefined || value === null || value === "") return undefined;
+  if (codexServiceTierKey(value) === CODEX_SERVICE_TIER_STANDARD) return null;
+  const tiers = codexServiceTierList(model, [value]);
+  const match = matchingCodexServiceTier(tiers, value);
+  return match && match.id !== CODEX_SERVICE_TIER_STANDARD ? match.id : undefined;
+}
 
 const int = (value) => (typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.trunc(value) : 0);
 
@@ -124,6 +227,8 @@ export function normalizeCodexModels(response, { agentId = "codex", zeroCost = Z
         : undefined;
     const supportsImage = modalities ? modalities.some((m) => String(m || "").toLowerCase() === "image") : true;
     const contextWindow = int(entry.contextWindow ?? entry.context_window ?? entry.modelContextWindow ?? entry.model_context_window);
+    const serviceTiers = normalizeCodexServiceTiers(entry);
+    const defaultServiceTier = serviceTierId(entry.defaultServiceTier ?? entry.default_service_tier);
     if (entry.isDefault === true || entry.is_default === true) {
       defaultModelId = id;
     }
@@ -137,6 +242,8 @@ export function normalizeCodexModels(response, { agentId = "codex", zeroCost = Z
       ...(defaultEffort ? { defaultEffort } : {}),
       input: supportsImage ? ["text", "image"] : ["text"],
       ...(contextWindow > 0 ? { contextWindow } : {}),
+      ...(serviceTiers.length ? { serviceTiers } : {}),
+      ...(defaultServiceTier ? { defaultServiceTier } : {}),
       cost: zeroCost,
     });
   }
@@ -364,6 +471,7 @@ export function codexExecArgs({
   thinkingLevel,
   thinkingLevelSet = false,
   supportedEfforts,
+  serviceTier,
   runtimeMode = "full-access",
   mcpArgs = [],
   developerInstructions,
@@ -377,6 +485,9 @@ export function codexExecArgs({
   if (thinkingLevelSet && thinkingLevel) {
     const effort = normalizeCodexEffort(thinkingLevel, supportedEfforts);
     if (effort) args.push("-c", `model_reasoning_effort=${JSON.stringify(effort)}`);
+  }
+  if (typeof serviceTier === "string" && serviceTier) {
+    args.push("-c", `service_tier=${JSON.stringify(serviceTier)}`);
   }
   if (runtimeMode === "full-access") {
     args.push("--dangerously-bypass-approvals-and-sandbox");

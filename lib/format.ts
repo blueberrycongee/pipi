@@ -57,6 +57,59 @@ export function relativeTime(then: number, now = Date.now(), lang: Lang = "en") 
   }
 }
 
+/** Returns a valid positive finite epoch timestamp, or `undefined` for missing/legacy-zero timestamps. */
+export function validTimestamp(at: unknown): number | undefined {
+  return typeof at === "number" && Number.isFinite(at) && at > 0 ? at : undefined;
+}
+
+/** Whether two epoch-ms timestamps fall on the same local calendar day. */
+export function isSameLocalDay(a: number, b: number): boolean {
+  const da = new Date(a);
+  const db = new Date(b);
+  return da.getFullYear() === db.getFullYear() && da.getMonth() === db.getMonth() && da.getDate() === db.getDate();
+}
+
+/**
+ * Apple Messages style centered conversation timestamp:
+ * - Today (first or crossing day): "Today 13:50" / "今天 13:50"
+ * - Subsequent divider on the same calendar day (`sameDayOmitDay`): "14:25"
+ * - Yesterday: "Yesterday 22:14" / "昨天 22:14"
+ * - Within last 7 days: "Sat 18:20" / "周六 18:20"
+ * - Earlier in same year: "Dec 6, 18:20" / "12月6日 18:20"
+ * - Prior year: "Dec 6, 2025, 18:20" / "2025年12月6日 18:20"
+ */
+export function conversationTime(ts: number, now = Date.now(), lang: Lang = "en", sameDayOmitDay = false): string {
+  if (validTimestamp(ts) === undefined) return "";
+  const date = new Date(ts);
+  const clock = `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+  if (sameDayOmitDay) return clock;
+  const nowDate = new Date(now);
+  const startOfTs = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+  const startOfToday = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate()).getTime();
+  const diffDays = Math.round((startOfToday - startOfTs) / 86_400_000);
+  if (diffDays === 0) return `${trFor(lang, "Today", "今天")} ${clock}`;
+  if (diffDays === 1) return `${trFor(lang, "Yesterday", "昨天")} ${clock}`;
+  const bcp47 = getLangMeta(lang).bcp47;
+  if (diffDays > 1 && diffDays < 7) {
+    try {
+      const weekday = new Intl.DateTimeFormat(bcp47, { weekday: "short" }).format(date);
+      return `${weekday} ${clock}`;
+    } catch {
+      const weekday = new Intl.DateTimeFormat("en-US", { weekday: "short" }).format(date);
+      return `${weekday} ${clock}`;
+    }
+  }
+  const opts: Intl.DateTimeFormatOptions =
+    date.getFullYear() === nowDate.getFullYear()
+      ? { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }
+      : { year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" };
+  try {
+    return new Intl.DateTimeFormat(bcp47, opts).format(date);
+  } catch {
+    return new Intl.DateTimeFormat("en-US", opts).format(date);
+  }
+}
+
 /** A moment by the clock: "14:05" today, the date before it on any other day. */
 export function clockTime(then: number, now = Date.now(), lang: Lang = "en") {
   const at = new Date(then);
@@ -86,10 +139,28 @@ export function duration(ms: number) {
   return `${Math.floor(seconds / 60)}m ${Math.round(seconds % 60)}s`;
 }
 
-/** US dollars: "$0.004", "$1.27". */
+/** 1234 → "1.2k", 1500000 → "1.5M", 13927800000 → "13.9B". */
+export function compactNumber(n: number) {
+  if (!Number.isFinite(n) || n <= 0) return "0";
+  if (n < 1000) return String(Math.round(n));
+  if (n < 1_000_000) return `${(n / 1000).toFixed(n < 10_000 ? 1 : 0).replace(/\.0$/, "")}k`;
+  if (n < 1_000_000_000) return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+  return `${(n / 1_000_000_000).toFixed(1).replace(/\.0$/, "")}B`;
+}
+
+/** Comma-grouped integer: 12345 → "12,345". */
+export function formatInteger(n: number) {
+  if (!Number.isFinite(n)) return "0";
+  return Math.round(n)
+    .toString()
+    .replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+
+/** US dollars: "$0", "$0.0040", "$1.27", "$1,240.50". */
 export function money(dollars: number) {
-  if (dollars === 0) return "$0";
-  return dollars < 0.01 ? `$${dollars.toFixed(4)}` : `$${dollars.toFixed(2)}`;
+  if (!Number.isFinite(dollars) || dollars === 0) return "$0";
+  if (dollars < 0.01) return `$${dollars.toFixed(4)}`;
+  return `$${dollars.toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, ",")}`;
 }
 
 /** Bounds text for the screen: the first `maxLines` lines and `maxChars` characters, and how many lines were left out. */

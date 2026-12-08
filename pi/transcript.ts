@@ -1,3 +1,5 @@
+import { compactNumber, validTimestamp } from "../lib/format";
+export { compactNumber };
 import { trFor, tfFor, type Lang } from "../lib/i18n";
 import { type ReplyPart, splitReplyMessage } from "../lib/doc-wire";
 import { mediaRowFromProtocolBlock, normalizeMcpToolName, splitFileMessage, type FileAttachment, type MediaItem } from "../lib/media";
@@ -36,6 +38,7 @@ export type Row =
       text: string;
       images: number;
       imageBlocks?: ImageContent[];
+      at?: number;
       queued?: boolean;
       reply?: ReplyPart;
       /** The coalesced burst this bubble was shown as part of; never a visual difference of its own. */
@@ -81,6 +84,7 @@ export interface TurnStamp {
   silentEdit?: boolean;
   /** A background orchestration turn whose protocol-only ending was withheld from the chat stream. */
   silentOrchestration?: boolean;
+  at?: number;
   t0?: number;
   turnMs?: number;
   turnStart?: boolean;
@@ -947,6 +951,18 @@ function splitUserWire(text: string): { said: string; reply?: ReplyPart } {
   return splitReplyMessage(withoutPreamble(text, { keepReply: true }));
 }
 
+function validMessageTimestamp(message: unknown): number | undefined {
+  if (!message || typeof message !== "object") return undefined;
+  const rawAt = (message as { timestamp?: unknown }).timestamp;
+  const parsedAt =
+    typeof rawAt === "number"
+      ? rawAt
+      : typeof rawAt === "string" && rawAt
+        ? Date.parse(rawAt)
+        : NaN;
+  return validTimestamp(parsedAt);
+}
+
 /**
  * The wire identity of one echoed user message. The visible text is normalized
  * the same way the bubble is, while the timestamp keeps two genuine same-text
@@ -1285,15 +1301,9 @@ export class Transcript {
     for (const message of messages) {
       const assistantStart = message.role === "assistant" && !!message.turnStart;
       if (message.role === "user" || assistantStart) this.#closeTurn();
-      const rawAt = (message as { timestamp?: unknown }).timestamp;
-      const parsedAt =
-        typeof rawAt === "number" && Number.isFinite(rawAt)
-          ? rawAt
-          : typeof rawAt === "string" && rawAt
-            ? Date.parse(rawAt)
-            : NaN;
-      // An unstamped message is of its time, not of none: the last stamped keeps the clock.
-      if (Number.isFinite(parsedAt)) lastClock = parsedAt;
+      const parsedAt = validMessageTimestamp(message);
+      // Never fabricate timestamps onto unstamped legacy rows by carrying an earlier turn's clock.
+      lastClock = parsedAt ?? null;
       this.#clock = lastClock;
       if (assistantStart) {
         this.#backgroundWake = false;
@@ -1359,11 +1369,14 @@ export class Transcript {
       const images = group.parts.reduce((n, part) => n + part.images, 0);
       const at = this.#rows.findIndex((row) => row.kind === "user" && !row.burst && row.text === text && row.images === images);
       if (at < 0) continue;
+      const existing = this.#rows[at];
+      const existingAt = existing?.kind === "user" ? validTimestamp(existing.at) : undefined;
       const parts = group.parts.map((part) => ({
         kind: "user" as const,
         id: this.#id("u"),
         text: part.text,
         images: part.images,
+        ...(existingAt !== undefined ? { at: existingAt } : {}),
         ...(part.imageBlocks?.length ? { imageBlocks: part.imageBlocks } : {}),
         ...(part.reply ? { reply: part.reply } : {}),
         burst: group.key,
@@ -1468,9 +1481,12 @@ export class Transcript {
               : undefined;
         if (
           !sameVisualRow(old, row) ||
+          (row.kind === "user" && old.kind === "user" && (old.at === undefined) !== (row.at === undefined)) ||
           (isTurnRow(row) &&
             isTurnRow(old) &&
-            !((old.t0 === undefined) === (row.t0 === undefined) && (old.turnMs === undefined) === (effectiveTurnMs === undefined))) ||
+            !((old.t0 === undefined) === (row.t0 === undefined) &&
+              (old.at === undefined) === (row.at === undefined) &&
+              (old.turnMs === undefined) === (effectiveTurnMs === undefined))) ||
           ((row.kind === "thinking" || row.kind === "tool") &&
             (old as { durationMs?: number }).durationMs !== effectiveDuration) ||
           (row.kind === "tool" && (old as ToolRow).callId !== row.callId)
@@ -1669,9 +1685,11 @@ export class Transcript {
       if (
         id === old.id &&
         sameVisualRow(old, row) &&
+        (row.kind !== "user" || old.kind !== "user" || (old.at === undefined) === (row.at === undefined)) &&
         (!isTurnRow(row) ||
           !isTurnRow(old) ||
           ((old.t0 === undefined) === (row.t0 === undefined) &&
+            (old.at === undefined) === (row.at === undefined) &&
             (old.turnMs === undefined) === (effectiveTurnMs === undefined))) &&
         (row.kind !== "thinking" && row.kind !== "tool"
           ? true
@@ -1902,7 +1920,8 @@ export class Transcript {
     this.#closeTurn();
     this.#reportFailure();
     this.#flushResults();
-    this.#push({ kind: "user", id: this.#id("u"), text: clean, images: 0 });
+    const at = validTimestamp(this.#now());
+    this.#push({ kind: "user", id: this.#id("u"), text: clean, images: 0, ...(at !== undefined ? { at } : {}) });
     this.version++;
   }
 
@@ -1925,18 +1944,20 @@ export class Transcript {
             .map(storedImageBlock);
     if ((!text && !imageCount) || pippiDeliveries(text) || pipiEvents(text)) return undefined;
     const id = this.#id("u");
+    const now = Date.now();
     this.#staged.push({
       row: {
         kind: "user",
         id,
         text,
         images: imageCount,
+        at: now,
         ...(imageBlocks.length ? { imageBlocks } : {}),
         ...(split.reply ? { reply: split.reply } : {}),
         ...(queued ? { queued } : {}),
         ...(burst ? { burst } : {}),
       },
-      t0: Date.now(),
+      t0: now,
       queued,
       ...(burst ? { burst } : {}),
     });
@@ -2715,6 +2736,7 @@ export class Transcript {
     if (isTurnRow(row) && isTurnRow(before)) {
       row = {
         ...row,
+        at: row.at ?? before.at,
         t0: row.t0 ?? before.t0,
         turnMs: row.turnMs ?? before.turnMs,
         ...((row.turnStart ?? before.turnStart) ? { turnStart: true } : {}),
@@ -3015,6 +3037,7 @@ export class Transcript {
     const lastStep = message.content.reduce((at, block, index) => (isProcessBlock(block) ? index : at), -1);
     const final = (index: number) => !failed && (hasTools ? message.stopReason !== "toolUse" && index > lastStep : true);
     const versions = visibleEditVersions(message.versions);
+    const msgAt = validMessageTimestamp(message);
     message.content.forEach((block, index) => {
       const id = rowIds?.get(index) ?? `${key}.${index}`;
       if (block.type === "text") {
@@ -3026,7 +3049,7 @@ export class Transcript {
           if (protocolText.trim() && !silentEditEnding(protocolText)) this.#silentProtocolEnding = false;
         }
         const text = silent ? stripSilentProtocol(sourceText) : stripRunawayProtocolShell(sourceText);
-        if (text.trim()) this.#set({ kind: "text", id, text, streaming: false, final: final(index), ...(index > lastStep ? { editKey: message.editKey, ...(versions.length ? { versions } : {}) } : {}) });
+        if (text.trim()) this.#set({ kind: "text", id, text, streaming: false, final: final(index), ...(msgAt !== undefined ? { at: msgAt } : {}), ...(index > lastStep ? { editKey: message.editKey, ...(versions.length ? { versions } : {}) } : {}) });
         else this.#removeRow(id);
       } else if (block.type === "thinking") {
         const before = this.#get(id);
@@ -3039,19 +3062,19 @@ export class Transcript {
         const card = personaCardFromProtocolBlock(block);
         if (card) {
           this.#silentProtocolEnding = false;
-          this.#set({ kind: "persona-card", id, card });
+          this.#set({ kind: "persona-card", id, card, ...(msgAt !== undefined ? { at: msgAt } : {}) });
         }
       } else if (block.type === "automation_receipt") {
         const receipt = automationReceiptFromProtocolBlock(block);
         if (receipt) {
           this.#silentProtocolEnding = false;
-          this.#set({ kind: "automation-receipt", id, receipt });
+          this.#set({ kind: "automation-receipt", id, receipt, ...(msgAt !== undefined ? { at: msgAt } : {}) });
         }
       } else if (block.type === "image" || block.type === "audio" || block.type === "resource" || block.type === "presented_media") {
         const media = mediaRowFromProtocolBlock(block, id);
         if (media) {
           this.#silentProtocolEnding = false;
-          this.#set({ kind: "media", id, ...(media.title ? { title: media.title } : {}), items: media.items });
+          this.#set({ kind: "media", id, ...(media.title ? { title: media.title } : {}), items: media.items, ...(msgAt !== undefined ? { at: msgAt } : {}) });
         }
       } else if (block.type === "toolCall") {
         // The block's own call is the one streamed at its content index, if
@@ -3269,20 +3292,21 @@ export class Transcript {
         const imageBlocks = imageBlocksOf(message.content);
         const deliveries = pippiDeliveries(text);
         const events = pipiEvents(text);
+        const msgAt = validMessageTimestamp(message);
         if (deliveries || events) {
           this.#backgroundWake = !deliveries?.some((item) => item.from === "user");
           this.#eventWake = Boolean(events);
-          const fallbackAt = typeof message.timestamp === "number" ? message.timestamp : this.#clock ?? undefined;
+          const fallbackAt = msgAt;
           const stamped = [
             ...(deliveries ?? []).map((item) => ({ kind: "delivery" as const, ...item })),
             ...(events ?? []).map((item) => ({ kind: "event" as const, ...item })),
-          ].map((item, order) => ({ ...item, at: item.at ?? fallbackAt, order }));
+          ].map((item, order) => ({ ...item, at: validTimestamp(item.at) ?? fallbackAt, order }));
           stamped.sort((a, b) => (a.at ?? 0) - (b.at ?? 0) || a.order - b.order);
           for (const item of stamped) {
             const { order: _order, ...row } = item;
             this.#push({ ...row, id: this.#id(row.kind === "event" ? "e" : "d") });
           }
-          this.#turnStart = this.#now();
+          this.#turnStart = msgAt;
         } else if (text || images) {
           this.#backgroundWake = false;
           this.#eventWake = false;
@@ -3290,11 +3314,13 @@ export class Transcript {
           if (burst) {
             for (const item of burst) {
               const confirmed = this.#confirmedUserRow(item.row);
+              const at = validTimestamp(confirmed.at) ?? msgAt;
+              const stampedConfirmed = at !== undefined && confirmed.at !== at ? { ...confirmed, at } : confirmed;
               const existing = this.#get(item.row.id);
-              if (existing?.kind === "user") this.#set(confirmed);
-              else this.#push(confirmed);
+              if (existing?.kind === "user") this.#set(stampedConfirmed);
+              else this.#push(stampedConfirmed);
             }
-            this.#turnStart = burst[0]?.t0 ?? this.#now();
+            this.#turnStart = burst[0]?.t0 ?? msgAt;
           }
           const staged = !burst && this.#clock === undefined ? this.#takeStaged(text, images) : undefined;
           const committed = !burst && !staged && this.#clock === undefined ? this.#takeCommitted(text, images) : undefined;
@@ -3304,12 +3330,15 @@ export class Transcript {
             const row = this.#get(committed.row.id);
             if (row?.kind === "user") {
               const confirmed = this.#confirmedUserRow(row);
-              this.#set(split.reply && !sameJsonValue(confirmed.reply, split.reply) ? { ...confirmed, reply: split.reply } : confirmed);
+              const at = validTimestamp(confirmed.at) ?? msgAt;
+              const withReply = split.reply && !sameJsonValue(confirmed.reply, split.reply) ? { ...confirmed, reply: split.reply } : confirmed;
+              this.#set(at !== undefined && withReply.at !== at ? { ...withReply, at } : withReply);
             }
           } else if (!burst) {
             const keptImages = imageBlocks.length ? imageBlocks : staged?.row.imageBlocks;
             const sameStagedImages = (staged?.row.imageBlocks?.length ?? 0) === (keptImages?.length ?? 0);
             const keepsStaged = staged && staged.row.text === text && staged.row.images === images && sameStagedImages && !staged.row.queued;
+            const at = (this.#clock === undefined ? validTimestamp(staged?.row.at) : undefined) ?? msgAt;
             const stagedRow =
               staged && keepsStaged
                 ? split.reply && !sameJsonValue(staged.row.reply, split.reply)
@@ -3318,21 +3347,23 @@ export class Transcript {
                 : undefined;
             const row: Row =
               stagedRow
-                ?? {
+                ? (at !== undefined && stagedRow.at !== at ? { ...stagedRow, at } : stagedRow)
+                : {
                     kind: "user",
                     id: staged ? staged.row.id : this.#id("u"),
                     text,
                     images,
+                    ...(at !== undefined ? { at } : {}),
                     ...(keptImages?.length ? { imageBlocks: keptImages } : {}),
                     ...(split.reply ? { reply: split.reply } : {}),
                   };
             this.#push(row);
-            this.#turnStart = staged?.t0 ?? this.#now();
+            this.#turnStart = staged?.t0 ?? msgAt;
           }
         } else {
           this.#backgroundWake = false;
           this.#eventWake = false;
-          this.#turnStart = this.#now();
+          this.#turnStart = msgAt;
         }
         {
           const echo = userEchoFingerprint(message);
@@ -3425,13 +3456,6 @@ export class Transcript {
     this.#closeTurn();
     this.#reportFailure();
   }
-}
-
-/** 1234 → "1.2k", 1500000 → "1.5M". */
-export function compactNumber(n: number) {
-  if (n < 1000) return String(Math.round(n));
-  if (n < 1_000_000) return `${(n / 1000).toFixed(n < 10_000 ? 1 : 0).replace(/\.0$/, "")}k`;
-  return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
 }
 
 /** A tool call in one line: the part of its arguments a person would say aloud. */

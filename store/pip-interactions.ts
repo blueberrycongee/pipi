@@ -218,6 +218,8 @@ export interface PipMessageSnapshot {
   last?: boolean;
   /** The curved tail flag exactly as the row renders it (`pip.tail` left, cluster `last` right). */
   tail?: boolean;
+  /** Message epoch-ms timestamp when available, shown on demand inside Pip's context menu. */
+  at?: number;
   /** Footnotes rendered inside the bubble, so a focus replica keeps its exact height. */
   footnotes?: TextViewDocument["footnotes"];
 }

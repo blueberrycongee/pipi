@@ -1,6 +1,6 @@
 import { signal } from "nsh";
 import { expect, test } from "nsh/test";
-import { compactPath, dayGroup, relativeTime } from "./format";
+import { compactPath, conversationTime, dayGroup, relativeTime, validTimestamp } from "./format";
 import { formatAgentMeta, resolveLang, thinkingText } from "./i18n";
 import { setLanguage } from "../store/prefs";
 import { toolSummary, Transcript } from "../pi/transcript";
@@ -115,6 +115,46 @@ test("middle-shortens long paths and localizes probed agent metadata cleanly", (
   );
   expect(codexConfigMeta.statusLabel).toBe("已就绪");
   setLanguage("system");
+});
+
+test("formats Apple Messages style conversationTime across all eight languages and handles invalid timestamps", () => {
+  const now = new Date(2026, 11, 8, 14, 30).getTime(); // Dec 8, 2026 (Tue) 14:30 local
+  const todayAt = new Date(2026, 11, 8, 13, 50).getTime();
+  const sameDayLater = new Date(2026, 11, 8, 14, 25).getTime();
+  const yesterdayAt = new Date(2026, 11, 7, 22, 14).getTime();
+  const satAt = new Date(2026, 11, 5, 18, 20).getTime(); // Saturday (3 days ago)
+  const earlierSameYear = new Date(2026, 10, 6, 18, 20).getTime(); // Nov 6, 2026
+  const priorYear = new Date(2025, 11, 6, 18, 20).getTime(); // Dec 6, 2025
+
+  expect(validTimestamp(undefined)).toBeUndefined();
+  expect(validTimestamp(0)).toBeUndefined();
+  expect(validTimestamp(-10)).toBeUndefined();
+  expect(validTimestamp(Number.NaN)).toBeUndefined();
+  expect(validTimestamp(todayAt)).toBe(todayAt);
+  expect(conversationTime(0, now, "en")).toBe("");
+  expect(conversationTime(Number.NaN, now, "zh")).toBe("");
+
+  expect(conversationTime(todayAt, now, "en", false)).toBe("Today 13:50");
+  expect(conversationTime(todayAt, now, "zh", false)).toBe("今天 13:50");
+  expect(conversationTime(todayAt, now, "ja", false)).toBe("今日 13:50");
+  expect(conversationTime(todayAt, now, "ko", false)).toBe("오늘 13:50");
+  expect(conversationTime(todayAt, now, "fr", false)).toBe("Aujourd’hui 13:50");
+  expect(conversationTime(todayAt, now, "de", false)).toBe("Heute 13:50");
+  expect(conversationTime(todayAt, now, "es", false)).toBe("Hoy 13:50");
+  expect(conversationTime(todayAt, now, "zh-Hant", false)).toBe("今天 13:50");
+
+  expect(conversationTime(sameDayLater, now, "en", true)).toBe("14:25");
+  expect(conversationTime(sameDayLater, now, "zh", true)).toBe("14:25");
+  expect(conversationTime(yesterdayAt, now, "en", true)).toBe("22:14");
+
+  expect(conversationTime(yesterdayAt, now, "en", false)).toBe("Yesterday 22:14");
+  expect(conversationTime(yesterdayAt, now, "zh", false)).toBe("昨天 22:14");
+  expect(conversationTime(satAt, now, "en", false)).toMatch(/18:20$/);
+  expect(conversationTime(satAt, now, "zh", false)).toMatch(/18:20$/);
+  expect(conversationTime(earlierSameYear, now, "en", false)).toContain("18:20");
+  expect(conversationTime(earlierSameYear, now, "zh", false)).toContain("18:20");
+  expect(conversationTime(priorYear, now, "en", false)).toContain("2025");
+  expect(conversationTime(priorYear, now, "zh", false)).toContain("2025");
 });
 
 test("formats Codex and Pi thinking effort levels cleanly in English and Chinese", () => {

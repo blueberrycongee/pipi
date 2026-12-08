@@ -36,6 +36,15 @@ const DRAFT = "id:sidebar-workspaces >> text:New session";
 const RECENT_DRAFT = "id:sidebar-recents >> text:New session";
 const weight = (app: App, selector: string) => (app.count(selector) ? app.spanStyle(selector).fontWeight : 0);
 
+test("the wide sidebar footer links to pipi on GitHub", async () => {
+  const app = await launch("welcome");
+  await app.waitFor("text:What are we building?");
+
+  expect(app.count("label:pipi on GitHub")).toBe(1);
+  await app.press("label:pipi on GitHub");
+  expect(app.openedUrls()).toEqual(["https://github.com/blueberrycongee/pipi"]);
+});
+
 test("expanding workspaces appends hidden folders without reordering the visible ones", async () => {
   const paths = Array.from({ length: 8 }, (_, i) => `/Users/pip/code/ws-${i + 1}`);
   const names = paths.map((path) => path.split("/").pop()!);

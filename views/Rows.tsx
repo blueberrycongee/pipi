@@ -5,7 +5,7 @@ import { Menu } from "nsh/desktop";
 import { sourceIcon } from "../lib/automation";
 import type { AutomationReceipt } from "../lib/automation-receipt";
 import { automationOf, automationsReady, openAutomationDetail, openAutomationLink } from "../store/triggers";
-import { clip, clockTime } from "../lib/format";
+import { clip, clockTime, conversationTime, validTimestamp } from "../lib/format";
 import { CHAT_PROSE_MEASURE, chatStage, CODING_USER_BUBBLE_CAPS, SMS_USER_BUBBLE_CAPS } from "../lib/layout";
 import { activeLanguage, tr, tf, tp } from "../lib/i18n";
 import { type DocPart, replyExcerpt, splitDocMessage } from "../lib/doc-wire";
@@ -40,6 +40,7 @@ import {
   type DisplayRow,
   type DisplayUserRow,
   type PipRowSlot,
+  type TimeDividerRow,
   thinkingLabel,
   type TurnHeaderRow,
 } from "../pi/turns";
@@ -895,6 +896,7 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
     first: sms()?.first ?? true,
     last: sms()?.last ?? true,
     tail: sms()?.last ?? true,
+    ...(validTimestamp(props.row.at) !== undefined ? { at: validTimestamp(props.row.at) } : {}),
   });
   const openPersonaMenu = (x: number, y: number, anchor?: { x: number; y: number; width: number; height: number }, tapbackOnly = false) =>
     openPipMessageMenu(messageSnapshot(), x, y, anchor, tapbackOnly);
@@ -1111,6 +1113,16 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
         else={
           /* Shown while the pointer is on the message (or just after a copy), so the bubbles stay quiet. */
           <View class="h-6 select-none flex-row items-center gap-1.5 pt-0.5">
+            <If when={platform.desktop ? validTimestamp(props.row.at) : undefined}>
+              {(at) => (
+                <Text
+                  testID={surfaceActive() ? "user-message-time" : undefined}
+                  class={`${uiType("2xs")} tabular-nums text-subtle transition-opacity duration-150 motion-reduce:transition-none ${HOVER_REVEAL}`}
+                >
+                  {clockTime(at(), Date.now(), activeLanguage())}
+                </Text>
+              )}
+            </If>
             {/* A waiting message is still the reader's: each one is taken back from its own bubble, to write again or to drop. */}
             <If when={queued()}>
               <View
@@ -1192,6 +1204,9 @@ function CopyButton(props: { id: string; text: string; label: string; class?: st
   );
 }
 
+/** The coding assistant reply row currently hovered, so hovering its prose reveals the exact time in its footer bar. */
+const hoveredCodingReplyId = signal<string | undefined>(undefined);
+
 /** The line under a finished reply: its Copy. A row of its own, after the reply's blocks. */
 export interface ReplyActionsRow {
   kind: "actions";
@@ -1199,6 +1214,8 @@ export interface ReplyActionsRow {
   /** The reply (transcript row) it acts on. */
   rowId: string;
   text: string;
+  /** Settled reply timestamp when available, revealed on hover. */
+  at?: number;
   /** Set while the reply is still written: the row takes the Copy line's height
    * already, so the reply's end fills a seat instead of adding one. */
   held?: boolean;
@@ -1208,10 +1225,11 @@ const replyActionRows = new Map<string, ReplyActionsRow>();
 const heldActionRows = new Map<string, ReplyActionsRow>();
 
 /** The actions row of a finished reply: the same object while the reply does not change, so the list leaves it alone. */
-export function replyActions(row: { id: string; text: string }): ReplyActionsRow {
+export function replyActions(row: { id: string; text: string; at?: number }): ReplyActionsRow {
   const before = replyActionRows.get(row.id);
-  if (before && before.text === row.text) return before;
-  const made: ReplyActionsRow = { kind: "actions", id: `${row.id}#actions`, rowId: row.id, text: row.text };
+  const at = validTimestamp(row.at);
+  if (before && before.text === row.text && before.at === at) return before;
+  const made: ReplyActionsRow = { kind: "actions", id: `${row.id}#actions`, rowId: row.id, text: row.text, ...(at !== undefined ? { at } : {}) };
   replyActionRows.set(row.id, made);
   return made;
 }
@@ -1231,11 +1249,23 @@ export function heldActions(row: { id: string }): ReplyActionsRow {
 }
 
 function ReplyActionsView(props: { row: ReplyActionsRow }) {
+  const surface = SurfaceActiveContext();
+  const timeRevealed = () => hoveredCodingReplyId() === props.row.rowId;
   return (
-    <View class={`${platform.desktop ? "h-6" : "h-8"} select-none flex-row items-center`}>
+    <View class={`group ${platform.desktop ? "h-6" : "h-8"} select-none flex-row items-center gap-1.5`}>
       <Presence show={!props.row.held} scaleFrom={1} class="-ml-1">
         <CopyButton id={props.row.id} text={props.row.text} label={tr("Copy reply", "复制回复")} />
       </Presence>
+      <If when={platform.desktop && !props.row.held ? validTimestamp(props.row.at) : undefined}>
+        {(at) => (
+          <Text
+            testID={surface.active() ? "reply-message-time" : undefined}
+            class={`${uiType("2xs")} tabular-nums text-subtle transition-opacity duration-150 motion-reduce:transition-none ${timeRevealed() ? "opacity-100" : HOVER_REVEAL}`}
+          >
+            {clockTime(at(), Date.now(), activeLanguage())}
+          </Text>
+        )}
+      </If>
     </View>
   );
 }
@@ -2195,6 +2225,17 @@ function DeliveryGroupRowView(props: { row: Extract<DisplayRow, { kind: "deliver
   );
 }
 
+function TimeDividerView(props: { row: TimeDividerRow }) {
+  const surface = SurfaceActiveContext();
+  return (
+    <View testID={surface.active() ? "conversation-time-divider" : undefined} class="w-full items-center">
+      <Text class={`${uiType("2xs")} font-medium tabular-nums text-subtle select-none text-center`}>
+        {conversationTime(props.row.at, Date.now(), activeLanguage(), props.row.sameDayOmitDay)}
+      </Text>
+    </View>
+  );
+}
+
 function EarlierRow() {
   return (
     <View class="items-center">
@@ -2216,6 +2257,7 @@ export type ChatRow = Exclude<DisplayRow, { kind: "text" }> | ProseRow | PipBubb
 /** The room around a row: turns are set apart, a turn's steps sit close, a reply's blocks a line apart. */
 const SPACING: Record<ChatRow["kind"], string> = {
   user: "pt-7",
+  time: "pt-5 pb-0.5",
   turn: "pt-2 pb-1",
   // Selection drops target line boxes only, so room between a reply's blocks is
   // where a drag dead-ends back to the block before; keep it thin.
@@ -2275,20 +2317,30 @@ function TranscriptRowInner(props: { row: ChatRow; activityMaxHeight: number; pr
     () => props.row.kind === "user" || Boolean(pipSlot()),
   );
   const of = <K extends ChatRow["kind"]>(kind: K) => (props.row.kind === kind ? (props.row as Extract<ChatRow, { kind: K }>) : undefined);
+  const afterTime = () => ("afterTime" in props.row && props.row.afterTime === true) || Boolean(pipSlot()?.afterTime);
   const spacing = () => {
+    if (props.row.kind === "time") {
+      return isSmsStage() ? "pt-4 pb-1" : "pt-5 pb-0.5";
+    }
     if (props.row.kind === "user" && props.row.sms) {
-      if (props.row.sms.first) return "pt-3.5 pb-[1.5px]";
+      if (props.row.sms.first) return afterTime() ? "pt-1.5 pb-[1.5px]" : "pt-3.5 pb-[1.5px]";
       return "py-[1.5px]";
     }
     if (props.row.kind === "pip-bubble") {
-      if (props.row.pip.lead) return "pt-3.5 pb-[1.5px]";
+      if (props.row.pip.lead) return afterTime() ? "pt-1.5 pb-[1.5px]" : "pt-3.5 pb-[1.5px]";
       return "py-[1.5px]";
     }
-    if (pipSlot()?.lead) return "pt-3.5 pb-0.5";
+    if (pipSlot()?.lead) return afterTime() ? "pt-1.5 pb-0.5" : "pt-3.5 pb-0.5";
+    if (props.row.kind === "user" && afterTime()) return "pt-2";
+    if (props.row.kind === "turn" && afterTime()) return "pt-1 pb-1";
+    if ((props.row.kind === "delivery" || props.row.kind === "delivery-group" || props.row.kind === "event") && afterTime()) {
+      return "pt-1.5 pb-3";
+    }
     return SPACING[props.row.kind];
   };
   const renderBody = () => (
     <>
+      <If when={of("time")}>{(row) => <TimeDividerView row={row()} />}</If>
       <If when={of("user")}>{(row) => <UserRow row={row()} presence={props.presence} />}</If>
       <If when={of("turn")}>{(row) => <TurnHeaderView row={row()} />}</If>
       <If when={of("activity")}>{(row) => <ActivityView row={row()} maxHeight={props.activityMaxHeight} />}</If>
@@ -2351,8 +2403,21 @@ function TranscriptRowInner(props: { row: ChatRow; activityMaxHeight: number; pr
     props.row.kind === "pip-bubble" ||
     (props.row.kind === "user" && Boolean(props.row.sms));
 
+  const codingProseRowId = () => (props.row.kind === "prose" && !isSmsStage() ? props.row.rowId : undefined);
   const rowContent = () => (
-    <View ref={(node: ViewRef) => (cellNode = node)} class={`${chatStage(isSmsStage())} ${spacing()}${fold.open() ? "" : " pointer-events-none"}`} style={rowStyle}>
+    <View
+      ref={(node: ViewRef) => (cellNode = node)}
+      class={`${chatStage(isSmsStage())} ${spacing()}${fold.open() ? "" : " pointer-events-none"}`}
+      style={rowStyle}
+      onMouseEnter={() => {
+        const id = codingProseRowId();
+        if (id) hoveredCodingReplyId.set(id);
+      }}
+      onMouseLeave={() => {
+        const id = codingProseRowId();
+        if (id && hoveredCodingReplyId() === id) hoveredCodingReplyId.set(undefined);
+      }}
+    >
       <View style={fold.style} class={!isPipProcess() && indentedProcess() ? "pl-7" : undefined}>
         <If
           when={needsOuterPipAvatar()}

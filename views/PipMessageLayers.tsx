@@ -1,6 +1,7 @@
 import { cleanup, colorScheme, createAnimatedValue, effect, Image, keymap, Overlay, platform, reduceMotion, safeArea, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
 import type { JSX, ScrollEvent, ScrollRef, ViewRef } from "nsh";
-import { tr, tf } from "../lib/i18n";
+import { conversationTime, validTimestamp } from "../lib/format";
+import { activeLanguage, tr, tf } from "../lib/i18n";
 import { chatStage, chatStagePadding, pipBubbleCaps, SMS_USER_BUBBLE_CAPS, topBarHeight } from "../lib/layout";
 import { computePipFocusCorridor, PIP_FOCUS_TAPBACK_WIDTH, type PipFocusCorridorGeometry } from "../lib/pip-focus-corridor";
 import { edgeFadeMask } from "../lib/scroll-mask";
@@ -323,6 +324,15 @@ export function PipMessageMenuLayer() {
                     closePipMessageMenu();
                   }}
                 />
+                <If when={validTimestamp(shown()!.at)}>
+                  {(ts) => (
+                    <View class="mt-0.5 border-t-[0.5px] border-hairline px-2 pt-1.5 pb-0.5">
+                      <Text testID="pip-menu-time" class={`${uiType("2xs")} tabular-nums text-subtle`}>
+                        {conversationTime(ts(), Date.now(), activeLanguage())}
+                      </Text>
+                    </View>
+                  )}
+                </If>
               </View>
             )}
           </View>
@@ -469,8 +479,8 @@ function FocusPipBubble(props: { target: PipFocusTarget; lift: ReturnType<typeof
   const caps = pipBubbleCaps(Boolean(props.target.wide || props.target.mediaOnly));
   if (props.target.mediaOnly) {
     return (
-      <View class={caps[0]}>
-        <View testID={props.ids.bubble} class={`relative ${caps[1]}`}>
+      <View class={`pointer-events-none ${caps[0]}`}>
+        <View testID={props.ids.bubble} class={`pointer-events-auto relative ${caps[1]}`}>
           <PipMessageAdornments scope={props.target.scope} target={props.target.target} side="left" />
           <FocusScrolledContent clipClass="" contentClass="" part="body" scroll={props.scroll}>
             <PipBubbleBlocks row={row} />
@@ -482,8 +492,8 @@ function FocusPipBubble(props: { target: PipFocusTarget; lift: ReturnType<typeof
   const radius = pipRadius(props.target);
   const pad = (props.target.blocks?.length ?? 0) > 1 || props.target.wide ? "px-3.5 py-2.5" : "px-3.5 py-[7px]";
   return (
-    <View class={caps[0]}>
-      <View testID={props.ids.bubble} class={`relative ${caps[1]} ${radius} corner-squircle bg-sms-incoming`} selectable>
+    <View class={`pointer-events-none ${caps[0]}`}>
+      <View testID={props.ids.bubble} class={`pointer-events-auto relative ${caps[1]} ${radius} corner-squircle bg-sms-incoming`} selectable>
         <FocusLiftShadow testID={props.ids.textBubble} radius={radius} tone="sms-incoming" lift={props.lift} />
         <PipMessageAdornments scope={props.target.scope} target={props.target.target} side="left" />
         {(props.target.tail ?? props.target.last ?? true) ? <BubbleTail side="left" tone="sms-incoming" /> : null}
@@ -499,14 +509,14 @@ function FocusUserBubble(props: { target: PipFocusTarget; lift: ReturnType<typeo
   const radius = userRadius(props.target);
   const images = () => (props.target.imageBlocks?.length ?? 0) > 0 || props.target.images > 0;
   return (
-    <View testID={props.ids.bubble} class="max-w-full items-end gap-1.5">
+    <View testID={props.ids.bubble} class="pointer-events-none max-w-full items-end gap-1.5">
       <If when={images()}>
-        <View onLayout={(e) => props.scroll.onContentLayout("images", e.bounds.size.height)}>
+        <View class="pointer-events-auto" onLayout={(e) => props.scroll.onContentLayout("images", e.bounds.size.height)}>
           <FocusUserImages target={props.target} />
         </View>
       </If>
       {props.target.text ? (
-        <View testID={props.ids.textBubble} class={`relative max-w-full ${radius} corner-squircle bg-brand`} selectable>
+        <View testID={props.ids.textBubble} class={`pointer-events-auto relative max-w-full ${radius} corner-squircle bg-brand`} selectable>
           <FocusLiftShadow radius={radius} tone="brand" lift={props.lift} />
           <PipMessageAdornments scope={props.target.scope} target={props.target.target} side="right" />
           {(props.target.tail ?? props.target.last ?? true) ? <BubbleTail side="right" tone="brand" /> : null}
@@ -529,7 +539,7 @@ function FocusReplyLayout(props: { target: PipFocusTarget; lift: ReturnType<type
       ? Math.max(0, Math.round(box.x - 40))
       : Math.max(0, Math.round(box.paneWidth - (box.x + box.width)));
   };
-  const outerClass = () => (pad() === undefined ? chatStagePadding(true) : undefined);
+  const outerClass = () => `pointer-events-none ${pad() === undefined ? chatStagePadding(true) : ""}`.trim();
   const outerStyle = () => {
     const p = pad();
     return p === undefined ? undefined : { paddingLeft: p, paddingRight: p };
@@ -537,10 +547,10 @@ function FocusReplyLayout(props: { target: PipFocusTarget; lift: ReturnType<type
   if (props.target.side === "left") {
     return (
       <View class={outerClass()} style={outerStyle()}>
-        <View class={chatStage(true)}>
-          <View class="flex-row items-start gap-3">
-            <View class="w-7 shrink-0" />
-            <View class="min-w-0 flex-1 items-start">
+        <View class={`pointer-events-none ${chatStage(true)}`}>
+          <View class="pointer-events-none flex-row items-start gap-3">
+            <View class="pointer-events-none w-7 shrink-0" />
+            <View class="pointer-events-none min-w-0 flex-1 items-start">
               <FocusPipBubble target={props.target} lift={props.lift} scroll={props.scroll} ids={props.ids} />
             </View>
           </View>
@@ -550,11 +560,11 @@ function FocusReplyLayout(props: { target: PipFocusTarget; lift: ReturnType<type
   }
   return (
     <View class={outerClass()} style={outerStyle()}>
-      <View class={chatStage(true)}>
-        <View>
-          <View class="items-end">
-            <View class={SMS_USER_BUBBLE_CAPS[0]}>
-              <View class={`${SMS_USER_BUBBLE_CAPS[1]} items-end gap-1.5`}>
+      <View class={`pointer-events-none ${chatStage(true)}`}>
+        <View class="pointer-events-none">
+          <View class="pointer-events-none items-end">
+            <View class={`pointer-events-none ${SMS_USER_BUBBLE_CAPS[0]}`}>
+              <View class={`pointer-events-none ${SMS_USER_BUBBLE_CAPS[1]} items-end gap-1.5`}>
                 <FocusUserBubble target={props.target} lift={props.lift} scroll={props.scroll} ids={props.ids} />
               </View>
             </View>
@@ -960,7 +970,7 @@ export function PipMessageFocusLayer(props: { mode: "reply" | "longPress"; track
             style={{ backdropFilter: "blur(22px) saturate(165%)", opacity: frost }}
             onPress={config.clear}
           />
-          <View style={bubbleStyle()}>
+          <View class="pointer-events-none" style={bubbleStyle()}>
             <FocusReplyLayout target={target()!} lift={lift} frame={frame()} scroll={scrollProps()} ids={ids()} />
           </View>
           {props.mode === "longPress" ? (

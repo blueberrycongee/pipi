@@ -1844,6 +1844,9 @@ function SplitChatView(props: { chat: SplitChatController; proseBucket: number }
               daemonId: props.chat.daemonId(),
               cwd: props.chat.cwd(),
               agentId: props.chat.agentId(),
+              draft: props.chat.draft(),
+              hasStarted: props.chat.rows().length > 0 || props.chat.running(),
+              isPersona: props.chat.isPersona(),
             },
           };
         }}
@@ -1924,6 +1927,8 @@ export function SplitPane() {
         agentId: next.agentId,
         title: next.title,
         isPersona: next.isPersona,
+        draft: next.draft,
+        hasStarted: () => next.rows().length > 0 || next.running(),
       });
     });
   });

@@ -875,6 +875,8 @@ export interface PipBubbleRow {
   id: string;
   /** The underlying transcript text row id (used to skip pop-in animation on loaded history). */
   rowId: string;
+  /** Settled message epoch-ms timestamp when present. */
+  at?: number;
   /** Position inside this message's bubble cluster (0-based, drives staggered pop-in). */
   bubbleIndex: number;
   /** First bubble of the message cluster (tight top corners on subsequent bubbles). */
@@ -1342,16 +1344,16 @@ function advanceDocVeil(
  */
 function pipSlotKey(pip?: PipRowSlot): string {
   if (!pip) return "";
-  return `${pip.lead ? 1 : 0}:${pip.tail ? 1 : 0}:${pip.indent ? 1 : 0}:${pip.meta?.turnId ?? ""}:${pip.meta?.durationMs ?? ""}:${pip.meta?.hasDetails ? 1 : 0}:${pip.meta?.summary ?? ""}`;
+  return `${pip.lead ? 1 : 0}:${pip.tail ? 1 : 0}:${pip.indent ? 1 : 0}:${pip.afterTime ? 1 : 0}:${pip.meta?.turnId ?? ""}:${pip.meta?.durationMs ?? ""}:${pip.meta?.at ?? ""}:${pip.meta?.hasDetails ? 1 : 0}:${pip.meta?.summary ?? ""}`;
 }
 
 /**
  * Projects a settled Pip reply into 1..N iMessage-style SMS bubble rows,
  * cached per transcript row id so unchanged bubbles keep exact object identity.
  */
-export function pipBubbleRows(row: { id: string; text: string; pip?: PipRowSlot; versions?: MessageVersion[]; editing?: boolean }, bucketKey?: number): PipBubbleRow[] {
+export function pipBubbleRows(row: { id: string; text: string; at?: number; pip?: PipRowSlot; versions?: MessageVersion[]; editing?: boolean }, bucketKey?: number): PipBubbleRow[] {
   const pipBubbleEntries = pipBubbleEntriesFor(bucketKey ?? activeProseConversation);
-  const pipKey = `${pipSlotKey(row.pip)}:${row.versions?.length ?? 0}:${row.editing ? 1 : 0}`;
+  const pipKey = `${pipSlotKey(row.pip)}:${row.at ?? ""}:${row.versions?.length ?? 0}:${row.editing ? 1 : 0}`;
   const before = pipBubbleEntries.get(row.id);
   if (before && before.text === row.text && before.pipKey === pipKey) {
     return before.rows;
@@ -1377,12 +1379,14 @@ export function pipBubbleRows(row: { id: string; text: string; pip?: PipRowSlot;
       lead: Boolean(basePip.lead && isFirst),
       tail: Boolean(basePip.tail && isLast),
       indent: true,
+      ...(basePip.afterTime && isFirst ? { afterTime: true } : { afterTime: undefined }),
       fullText,
     };
     return {
       kind: "pip-bubble",
       id: `${row.id}#b${idx}`,
       rowId: row.id,
+      ...(row.at !== undefined ? { at: row.at } : {}),
       ...(row.versions ? { edited: true, ...(isLast ? { versions: row.versions } : {}) } : {}),
       ...(row.editing ? { editing: true } : {}),
       bubbleIndex: idx,

@@ -31,7 +31,7 @@ import { Worker, isMainThread, parentPort, workerData } from "node:worker_thread
 import { agentDirPath, detachSlice, detachString, pipiStateDir } from "./env-paths.mjs";
 import { editSnapshot, readEdits } from "./message-edits.mjs";
 
-const INDEX_VERSION = 4;
+const INDEX_VERSION = 5;
 const SCAN_FORMAT = 2;
 const READ_INDEX_FORMAT = 1;
 // Below this size a full read is already cheaper than the ring's bookkeeping.
@@ -259,14 +259,34 @@ function stampScan(entry, raw, stat) {
   entry.ino = stat.ino;
 }
 
+function cloneModels(models) {
+  return Object.fromEntries(
+    Object.entries(models ?? {}).map(([key, part]) => [
+      key,
+      {
+        ...part,
+        tokens: { ...(part.tokens ?? ZERO()) },
+        unpricedTokens: { ...(part.unpricedTokens ?? ZERO()) },
+      },
+    ]),
+  );
+}
+
 function cloneEntry(entry) {
   const copy = {
     ...entry,
     tokens: { ...(entry.tokens ?? ZERO()) },
-    models: Object.fromEntries(
-      Object.entries(entry.models ?? {}).map(([key, part]) => [key, { ...part, tokens: { ...(part.tokens ?? ZERO()) } }]),
+    models: cloneModels(entry.models),
+    daily: Object.fromEntries(
+      Object.entries(entry.daily ?? {}).map(([day, part]) => [
+        day,
+        {
+          ...part,
+          tokenTotals: { ...(part.tokenTotals ?? ZERO()) },
+          models: cloneModels(part.models),
+        },
+      ]),
     ),
-    daily: Object.fromEntries(Object.entries(entry.daily ?? {}).map(([day, part]) => [day, { ...part }])),
   };
   if (entry.readIndex) {
     copy.readIndex = {
@@ -278,30 +298,63 @@ function cloneEntry(entry) {
   return copy;
 }
 
+function ensureDaily(entry, day) {
+  let d = entry.daily[day];
+  if (!d) {
+    d = { tokens: 0, cost: 0, unpriced: 0, user: 0, assistant: 0, toolCalls: 0, tokenTotals: ZERO(), models: {} };
+    entry.daily[day] = d;
+  }
+  return d;
+}
+
+function foldModelPart(models, provider, model, usage, forceUnpriced) {
+  const partTokens = totalOf(usage);
+  const partCost = Number(usage.cost?.total) || 0;
+  if (!partTokens && !partCost) return;
+  const key = model ? `${provider || ""}·${model}` : "·unknown";
+  const bucket = models[key] ?? {
+    provider: provider || "",
+    model: model || "",
+    tokens: ZERO(),
+    unpricedTokens: ZERO(),
+    cost: 0,
+    unpriced: 0,
+    messages: 0,
+  };
+  models[key] = bucket;
+  bucket.cost += addUsage(bucket.tokens, usage);
+  if (partCost <= 0 && (forceUnpriced || partTokens > 0)) {
+    addUsage(bucket.unpricedTokens, usage);
+    bucket.unpriced += partTokens;
+  }
+  bucket.messages++;
+}
+
 function touchUsage(entry, usage, provider, model, unread, day) {
   if (!usage || typeof usage !== "object" || unread) return;
   entry.counted = true;
   const cost = addUsage(entry.tokens, usage);
+  const totalTokens = totalOf(usage);
+  const forceUnpriced = Boolean(usage.unpriced);
+  const usageUnpriced = cost <= 0 && (forceUnpriced || totalTokens > 0) ? totalTokens : 0;
   entry.cost += cost;
-  entry.unpriced += usage.unpriced ? totalOf(usage) : 0;
+  entry.unpriced += usageUnpriced;
   const named = Array.isArray(usage.models) ? usage.models.filter((part) => part && typeof part.model === "string" && part.model) : [];
   const parts = named.length
     ? named.map((part) => ({ model: part.model, usage: { ...part, cost: { total: Number(part.cost) || 0 } } }))
     : [{ model, usage }];
   for (const part of parts) {
-    if (!totalOf(part.usage) && !part.usage.cost?.total) continue;
-    const key = provider && part.model ? `${provider}·${part.model}` : "·unknown";
-    const bucket = entry.models[key] ?? { provider: provider || "", model: part.model || "", tokens: ZERO(), cost: 0, unpriced: 0, messages: 0 };
-    entry.models[key] = bucket;
-    bucket.cost += addUsage(bucket.tokens, part.usage);
-    if (usage.unpriced) bucket.unpriced += totalOf(part.usage);
-    bucket.messages++;
+    foldModelPart(entry.models, provider, part.model, part.usage, forceUnpriced);
   }
   if (day) {
-    const d = entry.daily[day] ?? { tokens: 0, cost: 0 };
-    entry.daily[day] = d;
-    d.tokens += totalOf(usage);
+    const d = ensureDaily(entry, day);
+    addUsage(d.tokenTotals, usage);
+    d.tokens += totalTokens;
     d.cost += cost;
+    d.unpriced += usageUnpriced;
+    for (const part of parts) {
+      foldModelPart(d.models, provider, part.model, part.usage, forceUnpriced);
+    }
   }
 }
 
@@ -336,10 +389,17 @@ function foldRecord(entry, record, isPi, unread) {
       if (message?.role === "user") {
         entry.user++;
         entry.counted = true;
+        if (day) ensureDaily(entry, day).user++;
       } else if (message?.role === "assistant") {
         entry.assistant++;
+        const calls = Array.isArray(message.content) ? message.content.filter((b) => b?.type === "toolCall").length : 0;
         touchUsage(entry, message.usage, message.provider, message.model, unread, day);
-        entry.toolCalls += Array.isArray(message.content) ? message.content.filter((b) => b?.type === "toolCall").length : 0;
+        entry.toolCalls += calls;
+        if (day) {
+          const d = ensureDaily(entry, day);
+          d.assistant++;
+          d.toolCalls += calls;
+        }
       } else if (message?.role === "toolResult" && message.usage) {
         touchUsage(entry, message.usage, message.provider, message.model, unread, day);
       }

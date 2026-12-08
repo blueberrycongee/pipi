@@ -14,9 +14,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { formAnswerText, formContent, parseAcpForm } from "./acp-form.mjs";
 import {
+  buildCodexServiceTierConfig,
   buildCodexTurnInput,
+  CODEX_SERVICE_TIER_CONFIG_ID,
   codexExecArgs,
   codexRuntimePolicy,
+  codexServiceTierWireValue,
   createCodexAppServerClient,
   formatCodexUserInputResponse,
   normalizeCodexEffort,
@@ -269,6 +272,15 @@ let catalogSeededFromCache = false;
 /** Cached thinking levels from the daemon's shared disk cache, used until live ACP negotiation reports its own. */
 let cachedThinkingLevels = undefined;
 
+function initialCodexServiceTier(modelConfigs) {
+  if (driver !== "codex") return undefined;
+  const value = modelConfigs?.[CODEX_SERVICE_TIER_CONFIG_ID];
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+/** The user's pipi-session service-tier pick; `undefined` inherits Codex thread/config/catalog defaults. */
+let codexServiceTier = initialCodexServiceTier(config.initialChoice?.modelConfigs);
+
 const MODEL_EFFORT_SUFFIXES = ["xhigh", "minimal", "low", "medium", "high", "max", "off"];
 
 function modelMatchKey(value) {
@@ -394,7 +406,9 @@ function emitCatalogSnapshot() {
     agentId,
     models: availableModels,
     thinkingLevels: currentThinkingLevelsForCatalog(),
-    ...(acpModelConfigs.length ? { modelConfigs: acpModelConfigs } : {}),
+    // Always send the array (even empty) so the shared catalog cache clears a
+    // selector that an older catalog or another session shape advertised.
+    modelConfigs: sessionModelConfigs,
     ...(agentCommands.length ? { commands: agentCommands } : {}),
   });
 }
@@ -935,6 +949,7 @@ function sessionHeader() {
     firstMessage: detachSlice(titleWords(firstText), 0, 240),
     model: currentModel,
     thinkingLevel,
+    ...(driver === "codex" && codexServiceTier !== undefined ? { modelConfigs: { [CODEX_SERVICE_TIER_CONFIG_ID]: codexServiceTier } } : {}),
     usageBaseline,
     context: { tokens: acpUsage?.used ?? contextTokens, window: acpUsage?.size || contextWindow },
     created: messages[0]?.timestamp || Date.now(),
@@ -1276,6 +1291,11 @@ async function loadExternalSession(targetPath) {
     thinkingLevel = header.thinkingLevel;
     thinkingLevelSet = true;
     acpThinkingWanted = header.thinkingLevel;
+  }
+  const savedServiceTier = initialCodexServiceTier(header?.modelConfigs);
+  if (savedServiceTier !== undefined) {
+    codexServiceTier = savedServiceTier;
+    syncCodexModelConfigs();
   }
   if (header?.type === "pipi_external_session" && (header.version ?? 1) < 2) dropLegacyUsage(loadedMessages);
   resetSessionUsage();
@@ -2464,6 +2484,8 @@ let codexCatalogPromise = undefined;
 let codexCatalogCooldownUntil = 0;
 let codexThreadId = undefined;
 let codexActiveTurn = undefined;
+let codexConfiguredServiceTier = undefined; // config/read's global service_tier default
+let codexThreadServiceTier = undefined; // thread/start or thread/resume's effective saved tier
 
 function codexMcpConfig() {
   const args = [];
@@ -2888,13 +2910,40 @@ async function ensureCodexAppServer(bin) {
   return codexClientPromise;
 }
 
+function syncCodexModelConfigs() {
+  if (driver !== "codex") return;
+  const cfg = buildCodexServiceTierConfig(currentModel, {
+    selectedValue: codexServiceTier,
+    configuredValue: codexConfiguredServiceTier,
+    threadValue: codexThreadServiceTier,
+  });
+  sessionModelConfigs = cfg ? [cfg] : [];
+}
+
+function adoptCodexConfig(response) {
+  const raw = response?.config?.service_tier ?? response?.config?.serviceTier;
+  codexConfiguredServiceTier = typeof raw === "string" && raw.trim() ? raw.trim() : undefined;
+  syncCodexModelConfigs();
+}
+
+function codexSelectedServiceTierWire() {
+  return codexServiceTierWireValue(codexServiceTier, currentModel);
+}
+
+function adoptCodexThreadSettings(response) {
+  const raw = response?.serviceTier ?? response?.service_tier;
+  codexThreadServiceTier = typeof raw === "string" && raw.trim() ? raw.trim() : undefined;
+  syncCodexModelConfigs();
+}
+
 function adoptCodexModels(response) {
   const { models: discovered, defaultModelId } = normalizeCodexModels(response, { agentId, zeroCost });
   if (!discovered.length) return;
   if (currentModel && currentModel.id !== "default" && !discovered.some((m) => m.id === currentModel.id)) {
     discovered.push({ ...currentModel });
   }
-  const sig = (m) => `${m.provider}/${m.id}:${m.name}:${m.reasoning}:${(m.effortLevels || []).join(",")}:${(m.input || []).join(",")}`;
+  const sig = (m) =>
+    `${m.provider}/${m.id}:${m.name}:${m.reasoning}:${(m.effortLevels || []).join(",")}:${(m.input || []).join(",")}:${(m.serviceTiers || []).map((tier) => `${tier.id}|${tier.name}|${tier.description || ""}`).join(",")}:${m.defaultServiceTier || ""}`;
   const unchanged = availableModels.length === discovered.length && availableModels.every((m, i) => sig(m) === sig(discovered[i]));
   if (!unchanged) {
     availableModels.splice(0, availableModels.length, ...discovered);
@@ -2911,6 +2960,7 @@ function adoptCodexModels(response) {
     thinkingLevel = currentModel.defaultEffort;
     emit({ type: "thinking_level_changed", level: thinkingLevel });
   }
+  syncCodexModelConfigs();
   if (!unchanged) emit({ type: "models_changed" });
   emitCatalogSnapshot();
 }
@@ -2921,11 +2971,20 @@ function ensureCodexCatalog() {
     const bin = resolveDriverBinary();
     if (!bin) return Promise.resolve();
     codexCatalogPromise = ensureCodexAppServer(bin)
-      .then((client) => (client ? client.request("model/list", {}, 15_000) : undefined))
+      .then(async (client) => {
+        if (!client) return undefined;
+        const [models, configRead] = await Promise.all([
+          client.request("model/list", {}, 15_000),
+          client.request("config/read", {}, 10_000).catch(() => undefined),
+        ]);
+        return { models, configRead };
+      })
       .then((res) => {
-        const list = Array.isArray(res?.data) ? res.data : Array.isArray(res?.models) ? res.models : Array.isArray(res) ? res : [];
+        const modelsRes = res?.models;
+        const list = Array.isArray(modelsRes?.data) ? modelsRes.data : Array.isArray(modelsRes?.models) ? modelsRes.models : Array.isArray(modelsRes) ? modelsRes : [];
+        if (res?.configRead) adoptCodexConfig(res.configRead);
         if (list.length) {
-          adoptCodexModels(res);
+          adoptCodexModels(modelsRes);
           codexCatalogCooldownUntil = Date.now() + CODEX_CATALOG_TTL_MS;
         } else {
           codexCatalogCooldownUntil = Date.now() + CODEX_CATALOG_RETRY_MS;
@@ -2944,17 +3003,20 @@ function ensureCodexCatalog() {
 async function ensureCodexThread(client, turnEpoch) {
   if (codexThreadId && codexThreadId === nativeThreadId) return codexThreadId;
   const policy = codexRuntimePolicy(runtimeMode);
+  const serviceTier = codexSelectedServiceTierWire();
   const threadParams = {
     cwd,
     approvalPolicy: policy.approvalPolicy,
     sandbox: policy.sandbox,
     serviceName: "pipi",
     ...(currentModel?.id && currentModel.id !== "default" ? { model: currentModel.id } : {}),
+    ...(serviceTier !== undefined ? { serviceTier } : {}),
     ...(hasPipiMcp() ? { developerInstructions: EXTERNAL_ORCHESTRATION_PROMPT } : {}),
   };
   if (nativeThreadId) {
     try {
       const resumed = await client.request("thread/resume", { threadId: nativeThreadId, ...threadParams }, 20_000);
+      adoptCodexThreadSettings(resumed);
       const id = resumed?.thread?.id || resumed?.threadId || nativeThreadId;
       codexThreadId = String(id);
       if (sessionEpoch === turnEpoch) nativeThreadId = codexThreadId;
@@ -2964,6 +3026,7 @@ async function ensureCodexThread(client, turnEpoch) {
     }
   }
   const started = await client.request("thread/start", threadParams, 20_000);
+  adoptCodexThreadSettings(started);
   const id = started?.thread?.id || started?.threadId;
   if (typeof id !== "string" || !id) {
     throw new Error("codex app-server thread/start did not return a thread id");
@@ -2981,6 +3044,7 @@ async function runCodexAppServerTurn(client, promptText, images, turnEpoch) {
   const imagePaths = await materializeCodexImagePaths(images);
   const policy = codexRuntimePolicy(runtimeMode);
   const effort = thinkingLevelSet ? normalizeCodexEffort(thinkingLevel, currentModel?.effortLevels) : undefined;
+  const serviceTier = codexSelectedServiceTierWire();
   const turnParams = {
     threadId,
     input: buildCodexTurnInput(promptText, imagePaths),
@@ -2988,6 +3052,7 @@ async function runCodexAppServerTurn(client, promptText, images, turnEpoch) {
     approvalPolicy: policy.approvalPolicy,
     sandboxPolicy: policy.sandboxPolicy,
     ...(currentModel?.id && currentModel.id !== "default" ? { model: currentModel.id } : {}),
+    ...(serviceTier !== undefined ? { serviceTier } : {}),
     ...(effort ? { effort } : {}),
   };
 
@@ -3100,12 +3165,14 @@ async function runCodexExecTurn(bin, promptText, images = [], turnEpoch = sessio
   const resumed = !!nativeThreadId;
   const mcp = codexMcpConfig();
   const imagePaths = await materializeCodexImagePaths(images);
+  const serviceTier = codexSelectedServiceTierWire();
   const args = codexExecArgs({
     nativeThreadId,
     modelId: currentModel?.id,
     thinkingLevel,
     thinkingLevelSet,
     supportedEfforts: currentModel?.effortLevels,
+    serviceTier: serviceTier === null ? "default" : serviceTier,
     runtimeMode,
     mcpArgs: mcp.args,
     developerInstructions: hasPipiMcp() ? EXTERNAL_ORCHESTRATION_PROMPT : undefined,
@@ -3470,7 +3537,7 @@ let acpSessionCaps = undefined; // agentCapabilities.sessionCapabilities ({resum
 let acpModelValues = undefined; // `${provider}/${modelId}` → opaque config-option value
 let acpModelConfigCurrent = undefined; // last-known currentValue of the model select
 let acpEffortConfig = undefined; // advertised `reasoning_effort`/`thought_level` select {id, values, hasProviderDefault, currentValue}
-let acpModelConfigs = []; // advertised ACP `model_config` selectors (speed and siblings), sanitized for SessionState
+let sessionModelConfigs = []; // engine-advertised model-adjacent selectors (speed and siblings), sanitized for SessionState
 let acpThinkingWanted = undefined; // the user's abstract pick, kept even when a model clamps it (max → high)
 let acpUsage = undefined; // last `usage_update` {used, size}
 let acpAgentInfo = undefined; // initialize's agentInfo/info {name, title, version}
@@ -4717,7 +4784,7 @@ function adoptAcpModelConfigs(options) {
       options: choices,
     });
   }
-  acpModelConfigs = next;
+  sessionModelConfigs = next;
 }
 
 /**
@@ -4868,7 +4935,7 @@ async function pushAcpEffort() {
 
 /** Pushes one ACP `model_config` selector (speed/context/…), using the config's own wire type. */
 async function pushAcpModelConfig(configId, value) {
-  const cfg = acpModelConfigs.find((item) => item.id === configId);
+  const cfg = sessionModelConfigs.find((item) => item.id === configId);
   if (!acpSessionId || acpReset || !cfg) throw new Error(`Model config not found: ${configId}`);
   const params = { sessionId: acpSessionId, configId, value };
   if (cfg.type === "boolean") params.type = "boolean";
@@ -5511,7 +5578,7 @@ async function negotiateAcpRound(bin, epoch) {
     }
     acpUsage = undefined;
     acpEffortConfig = undefined;
-    acpModelConfigs = [];
+    sessionModelConfigs = [];
     acpModelValues = undefined;
     acpModelConfigCurrent = undefined;
     acpModelConfigId = undefined;
@@ -5980,6 +6047,7 @@ async function changeSession(apply) {
     const changedAt = sessionEpoch;
     acpReset = true;
     codexThreadId = undefined;
+    codexThreadServiceTier = undefined;
     if (acpRoundEpoch !== undefined) {
       const timer = setTimeout(() => {
         if (acpRoundEpoch !== undefined && acpRoundEpoch < changedAt) dropAcpPeer("ACP negotiation cancelled for session change");
@@ -6013,7 +6081,7 @@ async function handleCommand(cmd) {
         autoCompactionEnabled,
         messageCount: messages.length,
         pendingMessageCount: queuedSteering.length + queuedFollowUp.length,
-        modelConfigs: acpModelConfigs,
+        modelConfigs: sessionModelConfigs,
         ...(driver === "acp" ? { promptCapabilities: { image: acpPromptImage === true } } : {}),
       };
     case "flush":
@@ -6054,6 +6122,11 @@ async function handleCommand(cmd) {
         thinkingLevel = choice.thinkingLevel;
         thinkingLevelSet = true;
         acpThinkingWanted = choice.thinkingLevel;
+      }
+      const prewarmServiceTier = initialCodexServiceTier(choice?.modelConfigs);
+      if (prewarmServiceTier !== undefined) {
+        codexServiceTier = prewarmServiceTier;
+        syncCodexModelConfigs();
       }
       if (driver === "claude") {
         await ensureClaudeCatalog();
@@ -6233,6 +6306,7 @@ async function handleCommand(cmd) {
       const aliasEffort = resolved?.aliasEffort;
       if (!found) throw new Error(`Model not found: ${ref.provider ? `${ref.provider}/${ref.id}` : ref.id}`);
       currentModel = found;
+      if (driver === "codex") syncCodexModelConfigs();
       if (driver === "acp") {
         await pushAcpModel();
         if (aliasEffort) {
@@ -6263,6 +6337,20 @@ async function handleCommand(cmd) {
       if (sessionFile) await saveExternalSession();
       return undefined;
     case "set_model_config":
+      if (driver === "codex") {
+        const configId = String(cmd.configId || "");
+        if (configId !== CODEX_SERVICE_TIER_CONFIG_ID || typeof cmd.value !== "string" || !cmd.value.trim()) {
+          throw new Error(`Model config not found: ${configId}`);
+        }
+        const known = sessionModelConfigs.find((item) => item.id === configId);
+        if (known && !known.options?.some((option) => option.value === cmd.value)) {
+          throw new Error(`Model config value not supported: ${cmd.value}`);
+        }
+        codexServiceTier = cmd.value.trim();
+        syncCodexModelConfigs();
+        if (sessionFile) await saveExternalSession();
+        return undefined;
+      }
       if (driver !== "acp") throw new Error(`unsupported command "${cmd.type}"`);
       await pushAcpModelConfig(String(cmd.configId || ""), cmd.value);
       return undefined;
@@ -6454,8 +6542,9 @@ function hydrateCatalogFromDisk() {
       cachedThinkingLevels = entry.thinkingLevels.filter((l) => typeof l === "string" && l);
     }
     if (Array.isArray(entry.modelConfigs) && entry.modelConfigs.length) {
-      acpModelConfigs = entry.modelConfigs;
+      sessionModelConfigs = entry.modelConfigs;
     }
+    if (driver === "codex") syncCodexModelConfigs();
     if (Array.isArray(entry.commands) && entry.commands.length) {
       agentCommands = entry.commands;
     }

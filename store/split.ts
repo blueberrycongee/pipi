@@ -7,13 +7,17 @@ import {
   currentView,
   daemonSessionByFile,
   daemonSessionOfId,
+  ensurePersonalAgent,
   findKnownSessionSummary,
   isChatFolder,
+  isPersonaFolder,
   lastProject,
   newSession,
   onPersonalAgentCleanup,
   onStoreTeardown,
+  personalAgents,
   sessionState,
+  setDraft,
   workspacePath,
 } from "./app";
 import { ensureDoc } from "./docs";
@@ -24,8 +28,10 @@ import {
   isDraftRef,
   openDaemonSessionTab,
   openDocTab,
+  openNewSessionTab,
   openSessionTab,
   openTabs,
+  registerSplitCoordinator,
   registerSplitDocPathReader,
   selectTab,
   tabId,
@@ -101,6 +107,18 @@ export interface SplitLiveSessionReader {
   agentId: () => string;
   title: () => string;
   isPersona: () => boolean;
+  draft?: () => string;
+  hasStarted?: () => boolean;
+}
+
+export interface SplitPromoteRef {
+  file?: string;
+  daemonId?: string;
+  cwd?: string;
+  agentId?: string;
+  draft?: string;
+  hasStarted?: boolean;
+  isPersona?: boolean;
 }
 
 export const SPLIT_RATIO_MIN = 0.28;
@@ -204,7 +222,7 @@ export function splitTargetFromTab(tab: OpenTab): SplitTarget {
 /** Builds a fresh chat `SplitTarget` in `cwd` (defaults to the active project). */
 export function newChatSplitTarget(cwd?: string): SplitTarget {
   const active = untracked(activeProjectPath) || untracked(workspacePath);
-  const targetCwd = cwd ?? (isChatFolder(active) ? lastProject() : active || lastProject());
+  const targetCwd = cwd ?? (isChatFolder(active) || isPersonaFolder(active) ? lastProject() : active || lastProject());
   return {
     kind: "chat",
     ref: `split-new:${++splitDraftSeq}`,
@@ -219,9 +237,21 @@ export function isTabInSplit(tab: OpenTab): boolean {
   if (!cur) return false;
   if (cur.target.kind === "doc") return tab.kind === "doc" && tab.ref === cur.target.path;
   if (tab.kind !== "chat" || isDraftRef(tab.ref)) return false;
-  if (cur.target.file && (tab.ref === cur.target.file || tab.file === cur.target.file)) return true;
-  const id = tab.ref.startsWith("daemon:") ? tab.ref.slice("daemon:".length) : chatTabSession(tab)?.id;
-  return Boolean(cur.target.daemonId && id && cur.target.daemonId === id);
+  const live = liveSession();
+  const liveMatches = live !== undefined && live.key === (cur.target.file || cur.target.ref);
+  const splitFile = cur.target.file ?? (liveMatches ? live.file() : undefined);
+  const splitDaemonId = cur.target.daemonId ?? (liveMatches ? live.daemonId() : undefined);
+  const tabDaemonId = tab.ref.startsWith("daemon:") ? tab.ref.slice("daemon:".length) : chatTabSession(tab)?.id;
+  const tabFile = tab.ref.startsWith("daemon:") ? (daemonSessionOfId(tabDaemonId!)?.file ?? tab.file) : tab.ref;
+  if (splitFile && (tab.ref === splitFile || tab.file === splitFile || tabFile === splitFile)) return true;
+  if (splitDaemonId && tabDaemonId && splitDaemonId === tabDaemonId) return true;
+  const splitPersona = splitDaemonId ? daemonSessionOfId(splitDaemonId) : undefined;
+  const splitPersonaId = cur.target.personaId ?? (splitPersona?.persona ? (splitPersona.personaId ?? "default") : undefined);
+  if (splitPersonaId) {
+    const tabDs = chatTabSession(tab);
+    if (tabDs?.persona && (tabDs.personaId ?? "default") === splitPersonaId) return true;
+  }
+  return false;
 }
 
 /**
@@ -297,27 +327,64 @@ export function setSplitRatio(ratio: number) {
 }
 
 /** Moves the split pane's current session or document into the primary pane and closes the split. */
-export function promoteSplitToPrimary(liveRef?: { file?: string; daemonId?: string; cwd?: string; agentId?: string }) {
+export function promoteSplitToPrimary(liveRef?: SplitPromoteRef) {
   const cur = untracked(split);
   if (!cur) return;
   const target = cur.target;
-  closeSplit();
   if (target.kind === "doc") {
+    closeSplit();
     openDocTab(target.path, { newTab: true });
     return;
   }
-  const daemonId = liveRef?.daemonId ?? target.daemonId;
-  const file = liveRef?.file ?? target.file;
+  const live = untracked(liveSession);
+  const liveMatches = live !== undefined && live.key === (target.file || target.ref);
+  const daemonId = liveRef?.daemonId ?? (liveMatches ? live.daemonId() : undefined) ?? target.daemonId;
+  const file = liveRef?.file ?? (liveMatches ? live.file() : undefined) ?? target.file;
+  const cwd = liveRef?.cwd ?? (liveMatches ? live.cwd() : undefined) ?? target.cwd;
+  const agentId = liveRef?.agentId ?? (liveMatches ? live.agentId() : undefined) ?? target.agentId;
+  const draft = liveRef?.draft ?? (liveMatches ? live.draft?.() : undefined);
+  const isPersona = liveRef?.isPersona ?? (liveMatches ? live.isPersona() : undefined) ?? Boolean(target.personaId);
+  const hasStarted = liveRef?.hasStarted ?? (liveMatches ? live.hasStarted?.() : undefined) ?? Boolean(target.file || target.daemonId);
+
+  closeSplit();
+  if (!isPersona && !target.file && !target.daemonId && !hasStarted) {
+    void openNewSessionTab({ newTab: true, cwd, agentId, ...(draft ? { draft } : {}) });
+    return;
+  }
   if (daemonId && daemonSessionOfId(daemonId)) {
     openDaemonSessionTab(daemonId, { newTab: true });
+    if (draft) setDraft(draft);
     return;
   }
   if (file) {
     const held = daemonSessionByFile(file);
     if (held) openDaemonSessionTab(held.id, { newTab: true });
-    else void openSessionTab(file, liveRef?.cwd ?? target.cwd, { newTab: true, agentId: liveRef?.agentId ?? target.agentId });
+    else void openSessionTab(file, cwd, { newTab: true, agentId });
+    if (draft) setDraft(draft);
+    return;
   }
+  if (isPersona && target.personaId) {
+    const existing = personalAgents().find((p) => (p.personaId ?? "default") === target.personaId);
+    if (existing) {
+      openDaemonSessionTab(existing.id, { newTab: true });
+      if (draft) setDraft(draft);
+      return;
+    }
+    void ensurePersonalAgent(target.personaId).then((id) => {
+      if (id) {
+        openDaemonSessionTab(id, { newTab: true });
+        if (draft) setDraft(draft);
+      }
+    });
+    return;
+  }
+  void openNewSessionTab({ newTab: true, cwd, agentId, ...(draft ? { draft } : {}) });
 }
+
+registerSplitCoordinator({
+  isTabInSplit,
+  closeSplit,
+});
 
 // ── Cross-region drag-to-split coordinator ──────────────────────────────────
 

@@ -1959,7 +1959,7 @@ export function Composer(props?: {
 
   return (
     <View
-      class={outerPadClass()}
+      class={`pointer-events-none ${outerPadClass()}`}
       style={mobilePadStyle()}
     >
       <View

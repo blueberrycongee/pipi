@@ -184,15 +184,15 @@ test("a turn's process folds once, when its answer is known, and prose never cha
   // A message of prose and two calls: the prose is part of the process, the calls one row.
   t.apply({ type: "message_start", message: assistant([]) });
   update({ type: "text_start", contentIndex: 0 });
-  expect(shown()).toEqual(["user", "turn"]); // prose with nothing to read yet takes no row
+  expect(shown()).toEqual(["time", "user", "turn"]); // prose with nothing to read yet takes no row
   update({ type: "text_delta", contentIndex: 0, delta: "Looking." });
-  expect(shown()).toEqual(["user", "turn", "text"]);
+  expect(shown()).toEqual(["time", "user", "turn", "text"]);
   update({ type: "toolcall_start", contentIndex: 1, id: "c1", toolName: "read" });
   update({ type: "toolcall_start", contentIndex: 2, id: "c2", toolName: "bash" });
   // Calls the model has only begun to write have nothing to say yet: their row waits for what they are for.
-  expect(shown()).toEqual(["user", "turn", "text"]);
+  expect(shown()).toEqual(["time", "user", "turn", "text"]);
   update({ type: "toolcall_delta", contentIndex: 1, delta: '{"path":"a.ts"}' });
-  expect(shown()).toEqual(["user", "turn", "text", "activity"]);
+  expect(shown()).toEqual(["time", "user", "turn", "text", "activity"]);
   const calls = [
     { type: "toolCall", id: "c1", name: "read", arguments: {} },
     { type: "toolCall", id: "c2", name: "bash", arguments: {} },
@@ -204,17 +204,17 @@ test("a turn's process folds once, when its answer is known, and prose never cha
   // The last message streams where the earlier prose did; the process stays open under it.
   t.apply({ type: "message_start", message: assistant([]) });
   update({ type: "text_delta", contentIndex: 0, delta: "Done" });
-  expect(shown()).toEqual(["user", "turn", "text", "activity", "text"]);
-  expect(buildDisplayRows(t.rows(), true)[1]).toMatchObject({ kind: "turn", running: true, open: true });
+  expect(shown()).toEqual(["time", "user", "turn", "text", "activity", "text"]);
+  expect(buildDisplayRows(t.rows(), true)[2]).toMatchObject({ kind: "turn", running: true, open: true });
 
   // It ends having called nothing: it is the answer, and the process folds under the header.
   t.apply({ type: "message_end", message: assistant([{ type: "text", text: "Done." }]) });
   const rows = buildDisplayRows(t.rows(), true);
-  expect(rows.map((row) => row.kind)).toEqual(["user", "turn", "text"]);
-  expect(rows[1]).toMatchObject({ kind: "turn", running: false, open: false, hasDetails: true });
-  expect(rows[2]).toMatchObject({ kind: "text", text: "Done.", final: true });
+  expect(rows.map((row) => row.kind)).toEqual(["time", "user", "turn", "text"]);
+  expect(rows[2]).toMatchObject({ kind: "turn", running: false, open: false, hasDetails: true });
+  expect(rows[3]).toMatchObject({ kind: "text", text: "Done.", final: true });
   // The reader's toggle shows it again, in order.
-  expect(buildDisplayRows(t.rows(), false, { chosen: () => true }).map((row) => row.kind)).toEqual(["user", "turn", "text", "activity", "text"]);
+  expect(buildDisplayRows(t.rows(), false, { chosen: () => true }).map((row) => row.kind)).toEqual(["time", "user", "turn", "text", "activity", "text"]);
 });
 
 test("a turn held in one message (the bridge's play of ACP harnesses) marks its answer final, live and on reload", () => {
@@ -263,8 +263,8 @@ test("a turn held in one message (the bridge's play of ACP harnesses) marks its 
     { kind: "text", text: "The answer.", final: true },
   ]);
   const projected = buildDisplayRows(t.rows(), false);
-  expect(projected.map((row) => row.kind)).toEqual(["user", "turn", "text"]);
-  expect(projected[1]).toMatchObject({ open: false, hasDetails: true });
+  expect(projected.map((row) => row.kind)).toEqual(["time", "user", "turn", "text"]);
+  expect(projected[2]).toMatchObject({ open: false, hasDetails: true });
 
   // Reloaded from `get_messages`: a settled turn before the last one never reopens.
   const t2 = new Transcript();
@@ -276,8 +276,8 @@ test("a turn held in one message (the bridge's play of ACP harnesses) marks its 
     { role: "assistant", content: [{ type: "text", text: "Second answer." }], stopReason: "stop", timestamp: 4 } as never,
   ]);
   const reloaded = buildDisplayRows(t2.rows(), false);
-  expect(reloaded.map((row) => row.kind)).toEqual(["user", "turn", "text", "user", "turn", "text"]);
-  expect(reloaded.filter((row) => row.kind === "turn")).toMatchObject([{ open: false }, { open: false }]);
+  expect(reloaded.map((row) => row.kind)).toEqual(["time", "user", "turn", "text", "user", "text"]);
+  expect(reloaded.filter((row) => row.kind === "turn")).toMatchObject([{ open: false }]);
 });
 
 test("persona projects each completed prose block while an ACP turn is still running", () => {
@@ -352,8 +352,8 @@ test("tool results read ahead of the merged message do not scramble its blocks o
     { kind: "text", text: "The answer.", final: true },
   ]);
   const projected = buildDisplayRows(t.rows(), false);
-  expect(projected.map((row) => row.kind)).toEqual(["user", "turn", "text"]);
-  expect(projected[2]).toMatchObject({ kind: "text", text: "The answer.", final: true });
+  expect(projected.map((row) => row.kind)).toEqual(["time", "user", "turn", "text"]);
+  expect(projected[3]).toMatchObject({ kind: "text", text: "The answer.", final: true });
 
   // A result whose call was never recorded still stands as a row, where the transcript caught up with it.
   const t2 = new Transcript();
@@ -451,7 +451,7 @@ test("groups interleaved reasoning and tool calls between commentary boundaries 
   t.apply({ type: "tool_execution_end", toolCallId: "c1", toolName: "Run command", result: { content: [] }, isError: false, durationMs: 1200 });
   t.apply({ type: "tool_execution_end", toolCallId: "c2", toolName: "Read file", result: { content: [] }, isError: false, durationMs: 300 });
 
-  const initialId = buildDisplayRows(t.rows(), true)[3]?.id;
+  const initialId = buildDisplayRows(t.rows(), true).find((row) => row.kind === "activity")?.id;
   expect(initialId).toBe("act:c1");
 
   // Silent intermediate turn 2: [thinking, tool] joins the SAME activity group without creating new rows!
@@ -475,8 +475,8 @@ test("groups interleaved reasoning and tool calls between commentary boundaries 
   update({ type: "thinking_delta", contentIndex: 0, delta: "Now check TranscriptRow." });
   update({ type: "thinking_end", contentIndex: 0, content: "Now check TranscriptRow." });
   let midRows = buildDisplayRows(t.rows(), true);
-  expect(midRows.map((r) => r.kind)).toEqual(["user", "turn", "text", "activity"]);
-  const group = midRows[3] as ActivityRow;
+  expect(midRows.map((r) => r.kind)).toEqual(["time", "user", "turn", "text", "activity"]);
+  const group = midRows[4] as ActivityRow;
   expect(group.id).toBe(initialId);
   expect(group.steps.map((s) => s.kind)).toEqual(["tool", "tool", "thinking", "tool", "thinking"]);
   expect(group.tools).toHaveLength(3);
@@ -494,7 +494,7 @@ test("groups interleaved reasoning and tool calls between commentary boundaries 
   update({ type: "toolcall_start", contentIndex: 2, id: "c4", toolName: "Read file" });
   update({ type: "toolcall_delta", contentIndex: 2, delta: '{"path":"Rows.tsx"}' });
   midRows = buildDisplayRows(t.rows(), true);
-  expect(midRows.map((r) => r.kind)).toEqual(["user", "turn", "text", "activity", "text", "activity"]);
+  expect(midRows.map((r) => r.kind)).toEqual(["time", "user", "turn", "text", "activity", "text", "activity"]);
 
   // Consecutive reasoning-only steps also collapse into one activity row and keep their initial id when a tool joins
   const t2 = new Transcript();
@@ -502,11 +502,11 @@ test("groups interleaved reasoning and tool calls between commentary boundaries 
   t2.apply({ type: "message_end", message: assistant([{ type: "thinking", thinking: "Step one." }]) });
   // (Each message here calls nothing, so it ends its turn: the reader's own unfold shows what the fold holds.)
   const unfolded = () => buildDisplayRows(t2.rows(), true, { chosen: () => true });
-  const firstOnly = unfolded()[1] as ActivityRow;
+  const firstOnly = unfolded().find((r) => r.kind === "activity") as ActivityRow;
   expect(firstOnly.steps).toHaveLength(1);
   t2.apply({ type: "message_start", message: assistant([{ type: "thinking", thinking: "Step two." }]) });
   t2.apply({ type: "message_end", message: assistant([{ type: "thinking", thinking: "Step two." }]) });
-  const twoThinkings = unfolded()[1] as ActivityRow;
+  const twoThinkings = unfolded().find((r) => r.kind === "activity") as ActivityRow;
   expect(twoThinkings.id).toBe(firstOnly.id);
   expect(twoThinkings.steps).toHaveLength(2);
   expect(describeActivity(twoThinkings, "zh")).toBe("查看思考过程");
@@ -576,7 +576,7 @@ test("a turn that is over is folded however it ended: answered, cut by a message
   // At rest, and with the session working on something else (its sub-sessions): none of them is the run's.
   for (const running of [false, true]) {
     const rows = buildDisplayRows(t.rows(), running);
-    expect(rows.map((row) => row.kind)).toEqual(["user", "turn", "user", "turn", "text", "user", "turn", "user", "turn", "notice"]);
+    expect(rows.map((row) => row.kind)).toEqual(["time", "user", "turn", "user", "turn", "text", "user", "turn", "user", "turn", "notice"]);
     expect(turnsOf(rows)).toMatchObject([
       { open: false, running: false, hasDetails: true },
       { open: false, running: false, hasDetails: true },
@@ -1319,7 +1319,7 @@ test("user messages carry real image blocks across staging, live echo, history r
 
   const live = new Transcript();
   const stagedId = live.stageUser("Check this screenshot", [pic]);
-  expect(live.rows()[0]).toEqual({
+  expect(live.rows()[0]).toMatchObject({
     kind: "user",
     id: stagedId,
     text: "Check this screenshot",
@@ -1660,9 +1660,9 @@ test("Transcript and buildDisplayRows keep background tools running across idle 
   const liveAfterDisplay = buildDisplayRows(afterLiveRows, false);
   const turns = liveAfterDisplay.filter((r): r is TurnHeaderRow => r.kind === "turn");
   expect(turns).toHaveLength(2);
-  expect(liveAfterDisplay.map((r) => r.kind)).toEqual(["user", "turn", "text", "turn", "text"]);
+  expect(liveAfterDisplay.map((r) => r.kind)).toEqual(["time", "user", "turn", "text", "time", "turn", "text"]);
   const liveAfterExpanded = buildDisplayRows(afterLiveRows, false, { chosen: () => true });
-  expect(liveAfterExpanded.map((r) => r.kind)).toEqual(["user", "turn", "activity", "text", "turn", "activity", "text"]);
+  expect(liveAfterExpanded.map((r) => r.kind)).toEqual(["time", "user", "turn", "activity", "text", "time", "turn", "activity", "text"]);
 
   const reloadedAfter = new Transcript();
   reloadedAfter.load([userMsg, turn1EndMsg, bgResultMsg, wakeMsg], false);
@@ -2106,7 +2106,7 @@ test("stageUser shows the user bubble immediately, preserves its row and id on e
   const stagedId = t.stageUser("你好，先显示气泡", 0);
   expect(stagedId).toBeDefined();
   const stagedRow = t.rows()[0];
-  expect(stagedRow).toEqual({ kind: "user", id: stagedId, text: "你好，先显示气泡", images: 0 });
+  expect(stagedRow).toMatchObject({ kind: "user", id: stagedId, text: "你好，先显示气泡", images: 0 });
   expect(t.hasStagedUser()).toBe(true);
 
   // An Antigravity idle-wake turn (`turnStart: true`) arriving before `message_start(user)` lands ahead of the staged prompt.
@@ -2152,7 +2152,7 @@ test("stageUser shows the user bubble immediately, preserves its row and id on e
   // Template expansion updates the staged row in-place under the same id; refused prompts drop cleanly.
   const cmdId = t.stageUser("/fix-tests", 0);
   t.apply({ type: "message_start", message: { role: "user", content: "Run tests and fix failures.", timestamp: 30 } });
-  expect(t.rows().at(-1)).toEqual({ kind: "user", id: cmdId, text: "Run tests and fix failures.", images: 0 });
+  expect(t.rows().at(-1)).toMatchObject({ kind: "user", id: cmdId, text: "Run tests and fix failures.", images: 0 });
 
   const refusedId = t.stageUser("refuse this", 0);
   expect(t.rows()).toHaveLength(4);
@@ -2162,14 +2162,14 @@ test("stageUser shows the user bubble immediately, preserves its row and id on e
   // Reloading from disk also strips `<conversation_handoff>` from saved user messages.
   const reloaded = new Transcript();
   reloaded.load([{ role: "user", content: echoedWire, timestamp: 20 }]);
-  expect(reloaded.rows()).toEqual([{ kind: "user", id: reloaded.rows()[0].id, text: "你好，先显示气泡", images: 0 }]);
+  expect(reloaded.rows()).toEqual([{ kind: "user", id: reloaded.rows()[0].id, text: "你好，先显示气泡", images: 0, at: 20 }]);
 });
 
 test("a mid-turn assistant message_start between send and echo commits the bubble once — the echo confirms it in place", () => {
   const t = new Transcript();
   const stagedId = t.stageUser("say hi", 0);
   const stagedRow = t.rows()[0];
-  expect(stagedRow).toEqual({ kind: "user", id: stagedId, text: "say hi", images: 0 });
+  expect(stagedRow).toMatchObject({ kind: "user", id: stagedId, text: "say hi", images: 0 });
 
   // A second message inside a wake turn carries no `turnStart` — ACP's ordering
   // when the daemon breathes between send and echo. It promotes the staged row
@@ -2792,7 +2792,7 @@ test("queued staged bubbles survive /skill wire expansion, concurrent queue upda
   // If an optimistically-queued send actually returned `disposition: "started"`, `markStagedStarted` clears `queued`
   // so `reconcileQueue([], [])` never sweeps it out from under the starting run.
   t.markStagedStarted(inflightId);
-  expect(t.rows()[0]).toEqual({ kind: "user", id: inflightId, text: "second queued prompt", images: 0 });
+  expect(t.rows()[0]).toMatchObject({ kind: "user", id: inflightId, text: "second queued prompt", images: 0 });
   t.reconcileQueue([], []);
   expect(t.dropDeadline()).toBeUndefined();
 });
@@ -2909,7 +2909,7 @@ test("the personal agent's persona block never shows in the person's bubble, liv
   const live = new Transcript();
   const id = live.stageUser("<pipi-persona> is what I typed", 0);
   live.apply({ type: "message_start", message: { role: "user", content: wire, timestamp: 1 } });
-  expect(live.rows()).toEqual([{ kind: "user", id, text: "<pipi-persona> is what I typed", images: 0 }]);
+  expect(live.rows()).toMatchObject([{ kind: "user", id, text: "<pipi-persona> is what I typed", images: 0 }]);
 
   const reloaded = new Transcript();
   reloaded.load([{ role: "user", content: wire, timestamp: 1 }] as never);
@@ -2956,7 +2956,7 @@ test("a persona quote reply keeps its metadata but never shows its wire prefix, 
   const live = new Transcript();
   const id = live.stageUser(wire, 0);
   live.apply({ type: "message_start", message: { role: "user", content: wire, timestamp: 1 } });
-  expect(live.rows()).toEqual([{ kind: "user", id, text: "visible reply words", images: 0, reply }]);
+  expect(live.rows()).toMatchObject([{ kind: "user", id, text: "visible reply words", images: 0, reply }]);
 
   const reloaded = new Transcript();
   reloaded.load([{ role: "user", content: wire, timestamp: 1 }] as never);
@@ -3694,15 +3694,13 @@ test("a pure no-op background wake withholds <no-reply/> live and replays withou
   expect(live.rows()[0].kind).toBe("delivery");
   expect(live.rows().some((row) => row.kind === "text" || row.kind === "tool" || row.kind === "thinking" || row.kind === "media")).toBe(false);
   const liveDisplay = buildDisplayRows(live.rows(), false, {}, undefined, { persona: true });
-  expect(liveDisplay).toHaveLength(1);
-  expect(liveDisplay[0].kind).toBe("delivery");
+  expect(liveDisplay.map((row) => row.kind)).toEqual(["time", "delivery"]);
 
   const replayed = new Transcript(() => "en", { persona: () => true });
   replayed.load([{ role: "user", content: envelope, timestamp: 1 } as never, finalMessage as never]);
   expect(sameVisualRows(replayed.rows(), live.rows())).toBe(true);
   const replayDisplay = buildDisplayRows(replayed.rows(), false, {}, undefined, { persona: true });
-  expect(replayDisplay).toHaveLength(1);
-  expect(replayDisplay[0].kind).toBe("delivery");
+  expect(replayDisplay.map((row) => row.kind)).toEqual(["time", "delivery"]);
 
   const edited = new Transcript(() => "en", { persona: () => true });
   edited.load([
@@ -3809,7 +3807,7 @@ test("a real user message followed by a bare protocol ending never gets an assis
   live.apply({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: " <no-reply /> \n" }], stopReason: "stop", timestamp: 2 } as never });
   live.apply({ type: "agent_settled" });
   expect(live.rows().map((row) => row.kind)).toEqual(["user"]);
-  expect(buildDisplayRows(live.rows(), false, {}, undefined, { persona: true }).map((row) => row.kind)).toEqual(["user"]);
+  expect(buildDisplayRows(live.rows(), false, {}, undefined, { persona: true }).map((row) => row.kind)).toEqual(["time", "user"]);
 
   for (const ending of ["<no-reply/>", "  <no-reply />  ", "`<no-reply/>`", "[edited]"]) {
     const replayed = new Transcript(() => "en", { persona: () => true });
@@ -3888,7 +3886,7 @@ test("a background relay that reviews screenshots before session_send withholds 
   expect(liveTool).toMatchObject({ kind: "tool", name: "read_file", status: "done", silentOrchestration: true });
   const liveDisplay = buildDisplayRows(live.rows(), false, {}, undefined, { persona: true });
   expect(liveDisplay.some((row) => row.kind === "text")).toBe(false);
-  expect(liveDisplay.map((row) => row.kind)).toEqual(["delivery"]);
+  expect(liveDisplay.map((row) => row.kind)).toEqual(["time", "delivery"]);
 
   const replayed = new Transcript(() => "en", { persona: () => true });
   replayed.load([
@@ -3902,7 +3900,7 @@ test("a background relay that reviews screenshots before session_send withholds 
   expect(replayed.rows().find((row) => row.kind === "tool" && row.name === "read_file")).toMatchObject({ status: "done", silentOrchestration: true });
   const replayDisplay = buildDisplayRows(replayed.rows(), false, {}, undefined, { persona: true });
   expect(replayDisplay.some((row) => row.kind === "text")).toBe(false);
-  expect(replayDisplay.map((row) => row.kind)).toEqual(["delivery"]);
+  expect(replayDisplay.map((row) => row.kind)).toEqual(["time", "delivery"]);
 
   // The bridge's replay order also lists a result before the assistant message holding its call.
   const bridged = new Transcript(() => "en", { persona: () => true });
@@ -4114,7 +4112,7 @@ test("session_start calls in a trailing delegation-only slice add no visible per
     { role: "toolResult", toolCallId: "sess2", toolName: "session_start", content: [{ type: "text", text: '{"id":"s2","title":"test"}' }], isError: false, timestamp: 8 } as never,
   ]);
   const display = buildDisplayRows(t.rows(), false, {}, undefined, { persona: true });
-  expect(display.map((row) => row.kind)).toEqual(["user", "text", "text"]);
+  expect(display.map((row) => row.kind)).toEqual(["time", "user", "text", "text"]);
   expect(display.some((row) => row.kind === "text" && row.text === "first")).toBe(true);
   expect(display.some((row) => row.kind === "text" && row.text === "Chart below — Codex on the numbers, Pi on the test.")).toBe(true);
 });
@@ -4668,7 +4666,7 @@ test("an event that woke a session is one event row, never a user bubble or raw 
   expect(rows[0]).toMatchObject({ kind: "event", eventId: "e_1", trigger: "t_rel", name: "nsh releases", source: "http", topic: "http.changed", summary: "v2.4.1 → v2.5.0", at: 1700000000000 });
   expect(rows.some((row) => "text" in row && row.text.includes("<pipi-event"))).toBe(false);
   const display = buildDisplayRows(rows, false);
-  expect(display[0].kind).toBe("event");
+  expect(display.map((row) => row.kind)).toEqual(["time", "event", "text"]);
   expect(display.some((row) => row.kind === "user")).toBe(false);
 
   // Queued behind a delivered answer, both ride one prompt: each is its own row, in the order they happened.
@@ -4802,4 +4800,74 @@ test("DaemonClient wraps a single workspace's saved-session scan in its cwd map"
   pushStdout(`${JSON.stringify({ id: request.id, type: "sessions_index", sessions: [summary] })}\n`);
   expect(await pending).toEqual({ "/Users/pip/code/chat": [summary] });
   daemon.close();
+});
+
+test("timestamps, time dividers, legacy unstamped omission, and duration thresholds obey Apple Messages rules", () => {
+  // 1. Legacy session rows lacking valid timestamps (0, NaN, undefined) omit dividers and never fabricate timestamps.
+  const legacy = new Transcript();
+  legacy.load([
+    { role: "user", content: "legacy one" } as never,
+    { role: "assistant", content: [{ type: "text", text: "legacy reply" }], stopReason: "stop" } as never,
+    { role: "user", content: "legacy zero", timestamp: 0 } as never,
+    { role: "assistant", content: [{ type: "text", text: "zero reply" }], stopReason: "stop", timestamp: 0 } as never,
+  ]);
+  for (const r of legacy.rows()) {
+    expect("at" in r ? r.at : undefined).toBeUndefined();
+  }
+  const legacyDisplay = buildDisplayRows(legacy.rows(), false);
+  expect(legacyDisplay.some((r) => r.kind === "time")).toBe(false);
+  expect(legacyDisplay.some((r) => r.kind === "turn")).toBe(false);
+
+  // 2. Mixed legacy + stamped: stamped earlier turn never leaks its clock onto a later unstamped turn.
+  const mixed = new Transcript();
+  const day1 = new Date(2026, 11, 7, 13, 0).getTime();
+  mixed.load([
+    { role: "user", content: "stamped", timestamp: day1 } as never,
+    { role: "assistant", content: [{ type: "text", text: "stamped reply" }], stopReason: "stop", timestamp: day1 + 1000 } as never,
+    { role: "user", content: "unstamped" } as never,
+    { role: "assistant", content: [{ type: "text", text: "unstamped reply" }], stopReason: "stop" } as never,
+  ]);
+  const mixedUsers = mixed.rows().filter((r) => r.kind === "user");
+  expect(mixedUsers[0].at).toBe(day1);
+  expect(mixedUsers[1].at).toBeUndefined();
+  expect(buildDisplayRows(mixed.rows(), false).filter((r) => r.kind === "time")).toHaveLength(1);
+
+  // 3. Trigger rules: first timestamped turn, < 15m same day (none), >= 15m same day (sameDayOmitDay: true),
+  //    calendar day crossing (sameDayOmitDay: false), and NEVER between Pip bubbles or turn header & reply.
+  const t1 = new Date(2026, 11, 7, 13, 0).getTime();
+  const t2 = new Date(2026, 11, 7, 13, 10).getTime(); // +10m same day -> no divider
+  const t3 = new Date(2026, 11, 7, 13, 30).getTime(); // +20m same day -> divider (sameDayOmitDay: true)
+  const t4 = new Date(2026, 11, 8, 0, 2).getTime(); // next calendar day (only +10h32m, crossed midnight) -> divider (sameDayOmitDay: false)
+  const multi = new Transcript(() => "en", { persona: () => true });
+  multi.load([
+    { role: "user", content: "first", timestamp: t1 } as never,
+    { role: "assistant", content: [{ type: "text", text: "para one\n\npara two" }], stopReason: "stop", timestamp: t1 + 6000 } as never,
+    { role: "user", content: "second", timestamp: t2 } as never,
+    { role: "assistant", content: [{ type: "text", text: "quick" }], stopReason: "stop", timestamp: t2 + 1000 } as never,
+    { role: "user", content: "third", timestamp: t3 } as never,
+    { role: "assistant", content: [{ type: "text", text: "after gap" }], stopReason: "stop", timestamp: t3 + 2500 } as never,
+    { role: "user", content: "fourth", timestamp: t4 } as never,
+    { role: "assistant", content: [{ type: "text", text: "next day" }], stopReason: "stop", timestamp: t4 + 1000 } as never,
+  ]);
+  const pipDisplay = buildDisplayRows(multi.rows(), false, {}, undefined, { persona: true, lang: "en" });
+  const pipDividers = pipDisplay.filter((r) => r.kind === "time");
+  expect(pipDividers).toEqual([
+    { kind: "time", id: `time:${multi.rows()[0].id}`, at: t1, sameDayOmitDay: false },
+    { kind: "time", id: `time:${multi.rows()[4].id}`, at: t3, sameDayOmitDay: true },
+    { kind: "time", id: `time:${multi.rows()[6].id}`, at: t4, sameDayOmitDay: false },
+  ]);
+  // Consecutive Pip bubbles of same turn never get a time divider between them, and afterTime is set only on targets.
+  expect(pipDisplay[1]).toMatchObject({ kind: "user", text: "first", afterTime: true, sms: { first: true, last: true } });
+  expect(pipDisplay[3]).toMatchObject({ kind: "user", text: "second" });
+  expect((pipDisplay[3] as { afterTime?: boolean }).afterTime).toBeUndefined();
+  expect(pipDisplay[6]).toMatchObject({ kind: "user", text: "third", afterTime: true });
+  expect(pipDisplay[9]).toMatchObject({ kind: "user", text: "fourth", afterTime: true });
+  // Duration fallback on settled turns & DisplayProjector parity
+  expectProjectorMatches(multi.rows(), false, {}, { persona: true, lang: "en" });
+
+  // 4. Coding TurnHeaderRow threshold: !hasDetails suppresses < 2000ms, shows >= 2000ms; hasDetails always shows.
+  const codingDisplay = buildDisplayRows(multi.rows(), false, {}, undefined, { persona: false, lang: "en" });
+  const codingTurns = codingDisplay.filter((r): r is TurnHeaderRow => r.kind === "turn");
+  expect(codingTurns.map((turn) => turn.durationMs)).toEqual([6000, 2500]);
+  expectProjectorMatches(multi.rows(), false, {}, { persona: false, lang: "en" });
 });

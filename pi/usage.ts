@@ -13,9 +13,12 @@ export interface UsageAgentRow {
   sessions: number;
   messages: number;
   tokens: TokenTotals;
+  reportedCost: number;
+  estimatedCost: number;
   cost: number;
-  /** Tokens the engine named no cost for: they are in no cost figure. */
+  /** Tokens with neither engine-reported cost nor a known public reference price. */
   unpriced: number;
+  cacheSavings: number;
 }
 
 export interface UsageModelRow {
@@ -23,35 +26,83 @@ export interface UsageModelRow {
   model: string;
   messages: number;
   tokens: TokenTotals;
+  reportedCost: number;
+  estimatedCost: number;
   cost: number;
   unpriced: number;
+  cacheSavings: number;
 }
 
 export interface UsageDay {
   day: string;
   tokens: number;
+  reportedCost: number;
+  estimatedCost: number;
   cost: number;
 }
 
-/**
- * Token use and cost accumulated across every saved session (`sidecar/usage-stats.mjs`):
- * what each engine reported, nothing estimated. An agent that reports nothing has
- * sessions and no tokens; one that reports tokens and no cost has them `unpriced`.
- */
-export interface UsageStats {
-  scannedAt: number;
-  totals: TokenTotals & { cost: number; unpriced: number; sessions: number; userMessages: number; assistantMessages: number; toolCalls: number };
+export type UsageTotals = TokenTotals & {
+  reportedCost: number;
+  estimatedCost: number;
+  cost: number;
+  unpriced: number;
+  cacheSavings: number;
+  sessions: number;
+  userMessages: number;
+  assistantMessages: number;
+  toolCalls: number;
+};
+
+export interface UsageSlice {
+  totals: UsageTotals;
   agents: UsageAgentRow[];
   models: UsageModelRow[];
   daily: UsageDay[];
 }
 
-export const EMPTY_USAGE: UsageStats = {
-  scannedAt: 0,
-  totals: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, cost: 0, unpriced: 0, sessions: 0, userMessages: 0, assistantMessages: 0, toolCalls: 0 },
+export type UsageTimeframe = "today" | "d7" | "d30" | "all";
+
+/**
+ * Token use and two-tier cost accumulated across every saved session (`sidecar/usage-stats.mjs`):
+ * `reportedCost` from engine-reported USD + `estimatedCost` from public API reference pricing,
+ * with unrecognized/free models transparently remaining in `unpriced`.
+ */
+export interface UsageStats extends UsageSlice {
+  scannedAt: number;
+  ranges: Record<UsageTimeframe, UsageSlice>;
+}
+
+const EMPTY_SLICE: UsageSlice = {
+  totals: {
+    input: 0,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    total: 0,
+    reportedCost: 0,
+    estimatedCost: 0,
+    cost: 0,
+    unpriced: 0,
+    cacheSavings: 0,
+    sessions: 0,
+    userMessages: 0,
+    assistantMessages: 0,
+    toolCalls: 0,
+  },
   agents: [],
   models: [],
   daily: [],
+};
+
+export const EMPTY_USAGE: UsageStats = {
+  scannedAt: 0,
+  ...EMPTY_SLICE,
+  ranges: {
+    today: EMPTY_SLICE,
+    d7: EMPTY_SLICE,
+    d30: EMPTY_SLICE,
+    all: EMPTY_SLICE,
+  },
 };
 
 /** Scans all saved session files on disk; a fresh figure every call. */

@@ -33,6 +33,7 @@ import {
 import { backend } from "../store/backend";
 import { docTabTitle, ensureDoc, revealDoc } from "../store/docs";
 import { revealLabel } from "../store/editors";
+import { pipReplyTarget } from "../store/pip-interactions";
 import { setSidebarOpen, setSidebarRail, sidebarOpen, sidebarRail } from "../store/prefs";
 import {
   closeSplit,
@@ -464,6 +465,11 @@ export function TopChrome(props: {
   });
   cleanup(() => resetTopChromeSafeSpan(isSplit ? "split" : "primary"));
 
+  const replyFocusBlockingStrip = computed(() => !isSplit && props.mode() === "persona" && Boolean(pipReplyTarget()));
+  effect(() => {
+    if (replyFocusBlockingStrip()) stripHovered.set(false);
+  });
+
   const barRevealed = computed(() => stripHovered() || Boolean(props.extraHover?.()));
   const framedByHeaderBand = computed(
     () => (platform.os === "windows" || platform.os === "linux") && Boolean(wallpaper()) && Boolean(props.headerBandVisible?.()),
@@ -517,7 +523,7 @@ export function TopChrome(props: {
       <View
         testID={isSplit ? "split-top-chrome-strip" : "top-chrome-strip"}
         desktop={{ windowDrag: true }}
-        class="pointer-events-auto relative inset-x-0 top-0"
+        class={`${replyFocusBlockingStrip() ? "pointer-events-none" : "pointer-events-auto"} relative inset-x-0 top-0`}
         style={{ height: TITLE_BAR_HEIGHT + paneTopInset() }}
         onLayout={(e) => stripWidth.set(e.bounds.size.width)}
         onMouseEnter={() => stripHovered.set(true)}

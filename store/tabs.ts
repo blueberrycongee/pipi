@@ -502,7 +502,7 @@ export function openDaemonSessionTab(sessionId: string, options?: { newTab?: boo
  * "New session"), or in a brand-new tab (`newTab: true`: TabBar `+`, ⌘T,
  * ⌘-click).
  */
-export function openNewSessionTab(options?: { newTab?: boolean; cwd?: string }) {
+export function openNewSessionTab(options?: { newTab?: boolean; cwd?: string; agentId?: string; draft?: string }) {
   let result: ReturnType<typeof newSession> | ReturnType<typeof newSessionInWorkspace>;
   // A new session from a chat goes back to the project last worked in.
   const cwd = options?.cwd ?? (isChatFolder(activeProjectPath()) ? lastProject() : undefined);
@@ -531,11 +531,12 @@ export function openNewSessionTab(options?: { newTab?: boolean; cwd?: string }) 
       else chatDrafts.delete(ref);
     }
     if (cwd) {
-      result = newSessionInWorkspace(cwd);
+      result = newSessionInWorkspace(cwd, options?.agentId);
     } else {
       showChat();
-      result = newSession();
+      result = newSession(options?.agentId);
     }
+    if (options?.draft) setDraft(options.draft);
   });
   return result!;
 }
@@ -587,7 +588,28 @@ export function closeTab(id: string) {
     if (activeDraftRef() === tab.ref) activeDraftRef.set(undefined);
     if (!wasActive) return;
     if (tab.kind === "chat") banShownChatRef(tab.ref, tab.file);
-    const neighbor = next[Math.min(index, next.length - 1)];
+    const candidateIdx = Math.min(index, next.length - 1);
+    let neighbor = next[candidateIdx];
+    if (neighbor && splitCoordinator?.isTabInSplit(neighbor)) {
+      let distinct: OpenTab | undefined;
+      for (let offset = 1; offset < next.length; offset++) {
+        const right = next[candidateIdx + offset];
+        if (right && !splitCoordinator.isTabInSplit(right)) {
+          distinct = right;
+          break;
+        }
+        const left = next[candidateIdx - offset];
+        if (left && !splitCoordinator.isTabInSplit(left)) {
+          distinct = left;
+          break;
+        }
+      }
+      if (distinct) {
+        neighbor = distinct;
+      } else {
+        splitCoordinator.closeSplit();
+      }
+    }
     if (neighbor) selectTab(neighbor);
     else {
       tabs.set([{ kind: "chat", ref: "" }]);
@@ -947,6 +969,21 @@ const splitDocPathSource = signal<{ read: () => string | undefined } | undefined
  */
 export function registerSplitDocPathReader(read: () => string | undefined) {
   splitDocPathSource.set({ read });
+}
+
+export interface SplitTabCoordinator {
+  isTabInSplit: (tab: OpenTab) => boolean;
+  closeSplit: () => void;
+}
+
+let splitCoordinator: SplitTabCoordinator | undefined;
+
+/**
+ * Connects split-pane awareness to tab closing without introducing a
+ * `store/tabs ↔ store/split` module import cycle.
+ */
+export function registerSplitCoordinator(coordinator: SplitTabCoordinator) {
+  splitCoordinator = coordinator;
 }
 
 /**

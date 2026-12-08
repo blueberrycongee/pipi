@@ -50,6 +50,7 @@ import {
   splitTargetFromTab,
   startSplitDrag,
   swapSplitSide,
+  type SplitPromoteRef,
   type SplitTarget,
 } from "../store/split";
 import {
@@ -85,12 +86,7 @@ export interface SplitSessionPillMeta {
   agentId?: string;
   branch?: string;
   session?: DaemonSession;
-  liveRef?: {
-    file?: string;
-    daemonId?: string;
-    cwd?: string;
-    agentId?: string;
-  };
+  liveRef?: SplitPromoteRef;
 }
 
 // ── Shared pointer handoff for drag-to-split from SessionPill & Open tab rows ──
