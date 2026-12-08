@@ -64,6 +64,19 @@ function insertionIndexAvoidingToolSplit(messages, timestamp) {
   return at;
 }
 
+function assistantThoughtTextKeys(message) {
+  if (message?.role !== "assistant" || !Array.isArray(message.content)) return [];
+  const keys = [];
+  for (let i = 0; i + 1 < message.content.length; i++) {
+    const thought = message.content[i];
+    const text = message.content[i + 1];
+    if (thought?.type !== "thinking" || typeof thought.thinking !== "string" || !thought.thinking.trim()) continue;
+    if (text?.type !== "text" || typeof text.text !== "string" || !text.text.trim()) continue;
+    keys.push(JSON.stringify([thought.thinking, text.text.trim()]));
+  }
+  return [...new Set(keys)];
+}
+
 export function analyzeCorruptedReconcileRuns(messages) {
   const indexes = corruptedReconcileIndexes(messages);
   if (!indexes.size) return { corrupted: false, messages, removedDuplicates: 0, repositioned: 0 };
@@ -75,18 +88,18 @@ export function analyzeCorruptedReconcileRuns(messages) {
   for (let i = 0; i < messages.length; i++) {
     const message = messages[i];
     const texts = assistantTextKeys(message);
-    const thought = message.role === "assistant" && Array.isArray(message.content) && message.content.find((b) => b?.type === "thinking")?.thinking;
-    const key = (text) => JSON.stringify([thought, text]);
+    const pairs = assistantThoughtTextKeys(message);
     if (indexes.has(i)) {
-      if (texts.length && texts.every((t) => thought ? knownWithThought.has(key(t)) : knownTexts.has(t))) continue;
+      const duplicate = texts.length > 0 && (pairs.length > 0
+        ? pairs.every((pair) => knownWithThought.has(pair))
+        : texts.every((text) => knownTexts.has(text)));
+      if (duplicate) continue;
       moves.push(message);
     } else {
       healed.push(message);
     }
-    for (const text of texts) {
-      knownTexts.add(text);
-      if (thought) knownWithThought.add(key(text));
-    }
+    for (const text of texts) knownTexts.add(text);
+    for (const pair of pairs) knownWithThought.add(pair);
   }
   for (const message of moves.sort((a, b) => a.timestamp - b.timestamp)) {
     const at = insertionIndexAvoidingToolSplit(healed, message.timestamp);

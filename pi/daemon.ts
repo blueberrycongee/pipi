@@ -656,8 +656,9 @@ export class DaemonClient {
     path: string,
     maxBytes = 256 * 1024,
     endOffsetBytes?: number,
+    minTurns?: number,
   ): Promise<SessionTailRead & { endOffsetBytes?: number }> {
-    return this.call("read_file_tail", { path, maxBytes, ...(endOffsetBytes !== undefined ? { endOffsetBytes } : {}) });
+    return this.call("read_file_tail", { path, maxBytes, ...(endOffsetBytes !== undefined ? { endOffsetBytes } : {}), ...(minTurns !== undefined ? { minTurns } : {}) });
   }
 
   /** Saved-session scan served by the daemon's warmed indexer. */

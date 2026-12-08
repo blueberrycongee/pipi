@@ -55,3 +55,52 @@ test("backups precede the atomic Agy rewrite; clean reloads and other engines ar
     assert.equal((await fs.readdir(dir)).length, 2);
   }
 });
+
+test("a backdated duplicate of a non-first thinking/text pair inside a multi-block assistant turn is removed, not repositioned", () => {
+  const earlier = {
+    role: "assistant",
+    timestamp: 500,
+    stopReason: "stop",
+    content: [
+      { type: "thinking", thinking: "first plan" },
+      { type: "text", text: "first report" },
+      { type: "thinking", thinking: "middle plan" },
+      { type: "text", text: "middle report" },
+      { type: "thinking", thinking: "final plan" },
+      { type: "text", text: "final report" },
+    ],
+  };
+  const duplicate = {
+    role: "assistant",
+    timestamp: 520,
+    stopReason: "stop",
+    turnStart: true,
+    usage: { input: 0, output: 0, totalTokens: 0 },
+    content: [
+      { type: "thinking", thinking: "middle plan" },
+      { type: "text", text: "middle report" },
+    ],
+  };
+  const unique = {
+    role: "assistant",
+    timestamp: 530,
+    stopReason: "stop",
+    turnStart: true,
+    usage: { input: 0, output: 0, totalTokens: 0 },
+    content: [
+      { type: "thinking", thinking: "missing plan" },
+      { type: "text", text: "genuinely missing report" },
+    ],
+  };
+  const prefix = [text("user", "inspect", 100), earlier, text("user", "continue", 800_000)];
+  const deduped = analyzeCorruptedReconcileRuns([...prefix, duplicate]);
+  assert.equal(deduped.removedDuplicates, 1);
+  assert.equal(deduped.repositioned, 0);
+  assert.deepEqual(deduped.messages, prefix);
+
+  const preserved = analyzeCorruptedReconcileRuns([...prefix, duplicate, unique]);
+  assert.equal(preserved.removedDuplicates, 1);
+  assert.equal(preserved.repositioned, 1);
+  assert.ok(preserved.messages.some((message) => message.content?.some?.((block) => block?.type === "text" && block.text === "genuinely missing report")));
+  assert.equal(preserved.messages.filter((message) => message !== earlier && message.content?.some?.((block) => block?.type === "thinking" && block.thinking === "middle plan")).length, 0);
+});

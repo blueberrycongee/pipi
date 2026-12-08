@@ -1728,7 +1728,7 @@ async function runSingleTurn(promptText, images, turnEpoch, emitTurn) {
 }
 
 function insertTurnUser(content) {
-  liveTurnStream?.checkpoint({ keepOpenTools: true });
+  liveTurnStream?.checkpoint({ keepOpenTools: true, startNextTurn: false });
   const message = { role: "user", content, timestamp: Date.now() };
   messages.push(message);
   saveExternalSessionSoon();

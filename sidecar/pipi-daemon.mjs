@@ -7756,65 +7756,102 @@ async function externalizeTailMedia(block) {
 }
 
 /** Project complete media lines only; pagination offsets always describe the original bytes, never the projection. */
-async function tailPage(handle, headEnd, end, eof, maxBytes, seekTurn = false) {
-  let start = end - Math.min(maxBytes, Math.max(0, end - headEnd));
-  let buf = await readRange(handle, start, end);
-  const endOffsetBytes = start + buf.length;
-  const firstLf = buf.indexOf(10);
-  const startsAtLine = start <= headEnd || (await readRange(handle, start - 1, start))[0] === 10;
-  let lineStart = startsAtLine ? start : firstLf < 0 ? endOffsetBytes : start + firstLf + 1;
-  let expanded = false;
-  if (!startsAtLine && buf.length && (firstLf >= 0 || endOffsetBytes === eof)) {
-    const before = await previousLineStart(handle, start, headEnd);
-    const lineEnd = firstLf < 0 ? endOffsetBytes : start + firstLf;
-    if (seekTurn || lineEnd - before >= MAX_TAIL_BYTES) {
-      const missing = await readRange(handle, before, start);
-      if (missing.length !== start - before) throw new Error("transcript changed while paging");
-      buf = Buffer.concat([missing, buf]);
-      start = lineStart = before;
-      expanded = true;
-    }
-  }
-  const ranges = [];
-  let shortened = false;
-  for (let at = 0; at < buf.length;) {
-    const lf = buf.indexOf(10, at);
-    const next = lf < 0 ? buf.length : lf;
-    const bytes = buf.subarray(at, next);
-    let text = bytes.toString("utf8");
-    if (bytes.length >= LARGE_INLINE_BYTES && start + at >= lineStart && (lf >= 0 || endOffsetBytes === eof) &&
-        (text.includes('"data"') || text.includes('"blob"'))) {
-      let entry;
-      try { entry = JSON.parse(text); } catch (error) {
-        // A live writer may not have finished its last JSONL record.
-        if (lf >= 0) throw error;
-      }
-      if (entry && await externalizeTailMedia(entry)) {
-        text = JSON.stringify(entry);
-        shortened = true;
+async function tailPage(handle, headEnd, end, eof, maxBytes, seekTurn = false, minTurns = 1) {
+  async function readWindow(windowEnd, expandCut) {
+    let start = windowEnd - Math.min(maxBytes, Math.max(0, windowEnd - headEnd));
+    let buf = await readRange(handle, start, windowEnd);
+    const endOffsetBytes = start + buf.length;
+    const firstLf = buf.indexOf(10);
+    const startsAtLine = start <= headEnd || (await readRange(handle, start - 1, start))[0] === 10;
+    let lineStart = startsAtLine ? start : firstLf < 0 ? endOffsetBytes : start + firstLf + 1;
+    let expanded = false;
+    if (!startsAtLine && buf.length && (firstLf >= 0 || endOffsetBytes === eof)) {
+      const before = await previousLineStart(handle, start, headEnd);
+      const lineEnd = firstLf < 0 ? endOffsetBytes : start + firstLf;
+      if (expandCut || lineEnd - before >= MAX_TAIL_BYTES || (lineEnd - before > maxBytes && maxBytes >= LARGE_INLINE_BYTES)) {
+        const missing = await readRange(handle, before, start);
+        if (missing.length !== start - before) throw new Error("transcript changed while paging");
+        buf = Buffer.concat([missing, buf]);
+        start = lineStart = before;
+        expanded = true;
       }
     }
-    ranges.push({ text: lf < 0 ? text : text + "\n", bytes: bytes.length });
-    at = next + 1;
-  }
-  let prefix;
-  if ((expanded || seekTurn) && start > headEnd) {
+    const ranges = [];
+    let shortened = false;
+    let projectedBytes = 0;
+    let completeLines = 0;
+    for (let at = 0; at < buf.length;) {
+      const lf = buf.indexOf(10, at);
+      const next = lf < 0 ? buf.length : lf;
+      const bytes = buf.subarray(at, next);
+      let text = bytes.toString("utf8");
+      if (bytes.length >= LARGE_INLINE_BYTES && start + at >= lineStart && (lf >= 0 || endOffsetBytes === eof) &&
+          (text.includes('"data"') || text.includes('"blob"'))) {
+        let entry;
+        try { entry = JSON.parse(text); } catch {
+          // A malformed historical line (or a live writer mid-append) is not a
+          // paging failure; leave its bytes untouched and let the session parser
+          // tolerate it exactly like a full-file read does.
+        }
+        if (entry && await externalizeTailMedia(entry)) {
+          text = JSON.stringify(entry);
+          shortened = true;
+        }
+      }
+      if (lf >= 0) completeLines++;
+      const projected = lf < 0 ? text : text + "\n";
+      projectedBytes += Buffer.byteLength(projected, "utf8");
+      ranges.push({ text: projected, bytes: bytes.length });
+      at = next + 1;
+    }
     const messages = ranges.map(({ text }) => {
       if (!text.trim()) return undefined;
-      try { return JSON.parse(text).message; } catch (error) {
-        if (text.endsWith("\n")) throw error;
+      try { return JSON.parse(text).message; } catch {
+        return undefined;
       }
     });
-    if (!messages.some((_, i) => isCanonicalTurnBoundary(messages, i))) {
-      prefix = await tailPage(handle, headEnd, start, eof, maxBytes, true);
-    }
+    const boundaries = messages.reduce((count, _, i) => count + (isCanonicalTurnBoundary(messages, i) ? 1 : 0), 0);
+    return { ranges, shortened, start, lineStart, endOffsetBytes, expanded, projectedBytes, boundaries, completeLines };
   }
+
+  const chunks = [];
+  let cursor = end;
+  let projectedBytes = 0;
+  let boundaries = 0;
+  let completeLines = 0;
+  const needed = Math.max(1, minTurns);
+  for (;;) {
+    const chunk = await readWindow(cursor, chunks.length > 0 || seekTurn);
+    chunks.unshift(chunk);
+    projectedBytes += chunk.projectedBytes;
+    boundaries += chunk.boundaries;
+    completeLines += chunk.completeLines;
+    if (chunk.start <= headEnd) break;
+    if (!(chunk.expanded || seekTurn || minTurns > 1)) break;
+    if (boundaries >= needed) break;
+    // Never answer one RPC with an unbounded transcript: once a complete line is
+    // in hand, stop widening at the same 4 MiB projection ceiling used elsewhere.
+    if (projectedBytes >= MAX_TAIL_BYTES && completeLines > 0) break;
+    cursor = chunk.start;
+  }
+
+  // Chunk reads can overshoot the ceiling by up to one window. The newest suffix
+  // is authoritative, so discard older whole-line chunks until the projection is
+  // bounded while keeping at least the newest chunk intact.
+  while (projectedBytes > MAX_TAIL_BYTES && chunks.length > 1) {
+    const dropped = chunks.shift();
+    projectedBytes -= dropped.projectedBytes;
+    boundaries -= dropped.boundaries;
+    completeLines -= dropped.completeLines;
+  }
+
+  const first = chunks[0];
   return {
-    ranges: prefix ? prefix.ranges.concat(ranges) : ranges,
-    shortened: shortened || prefix?.shortened,
-    tailOffsetBytes: prefix?.tailOffsetBytes ?? start,
-    lineStartBytes: prefix?.lineStartBytes ?? lineStart,
-    endOffsetBytes,
+    ranges: chunks.flatMap((chunk) => chunk.ranges),
+    shortened: chunks.some((chunk) => chunk.shortened),
+    tailOffsetBytes: first.start,
+    lineStartBytes: first.lineStart,
+    endOffsetBytes: chunks.at(-1).endOffsetBytes,
   };
 }
 
@@ -7870,6 +7907,7 @@ async function controlOp(conn, msg) {
         return;
       }
       const maxBytes = Math.max(4096, Math.min(Number(msg.maxBytes) || 256 * 1024, MAX_TAIL_BYTES));
+      const minTurns = Math.max(1, Math.min(Number(msg.minTurns) || 1, 200));
       await flushExternalFile(file);
       // Concurrent reads: a `FileHandle` keeps every byte of a 256 KB–4 MB tail
       // off the event loop, so other sessions keep streaming while this one pages.
@@ -7897,7 +7935,7 @@ async function controlOp(conn, msg) {
         // `endOffsetBytes` reads a window that ends before the file does: how a
         // long conversation pages further back without re-reading its tail.
         const endOffset = Number.isFinite(msg.endOffsetBytes) ? Math.max(0, Math.min(msg.endOffsetBytes, stat.size)) : stat.size;
-        const page = await tailPage(handle, headEnd, endOffset, stat.size, maxBytes);
+        const page = await tailPage(handle, headEnd, endOffset, stat.size, maxBytes, minTurns > 1, minTurns);
         respond(conn, id, "read_file_tail", {
           headLine,
           tailText: page.ranges.map((line) => line.text).join(""),

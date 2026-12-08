@@ -144,6 +144,8 @@ test("parallel results follow the pending call, and a long tool completing acros
   await bridge.waitFor((r) => r.type === "agent_settled");
   const messages = (await bridge.send({ type: "get_messages" })).data.messages;
   assert.deepEqual(messages.map((m) => m.role), ["user", "assistant", "toolResult", "toolResult", "user", "toolResult", "assistant"]);
+  assert.equal(messages.at(-1).turnStart, undefined, "the post-form answer stays inside the steered turn");
+  assert.deepEqual((await bridge.send({ type: "get_messages", tailTurns: 1 })).data.messages.map((m) => m.role), ["user", "toolResult", "assistant"]);
   assert.deepEqual(messages.filter((m) => m.role === "toolResult").map((m) => m.toolCallId), ["wave-2", "wave-1", long.id]);
   assert.equal(messages[1].content.some((b) => b.background), false);
   assert.match(messages[4].content[0].text, /Mango/);

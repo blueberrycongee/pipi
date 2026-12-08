@@ -74,12 +74,12 @@ import type {
 } from "../pi/protocol";
 import { AttachReplay, readDisplayHistory } from "./attach-replay";
 import { DEFAULT_TAIL_TURNS, isCanonicalTurnBoundary, tailMessagesByTurns } from "../sidecar/session-heal-core.mjs";
-import { messageAnchorKey, olderCutoff, rememberTailHead, tailHeadOffset } from "../lib/tail-window";
+import { messageAnchorKey, olderCutoff, copyTailHead, rememberTailHead, tailHeadOffset } from "../lib/tail-window";
 import { applySessionEdits, parseSessionTailSnapshot, readSessionEdits, tailReadHeadEnd } from "../pi/session-file";
 import { type SessionSnapshot, type SessionSummary, sessionTitle } from "../pi/sessions";
 import { EMPTY_USAGE, type UsageStats } from "../pi/usage";
 import { killAllSidecars, piTooOldError, SidecarError } from "../pi/sidecar";
-import { type Row, pippiDeliveries, sameVisualRows, Transcript, withoutPreamble, withoutImageNotes } from "../pi/transcript";
+import { type Row, pippiDeliveries, sameVisualRow, sameVisualRows, Transcript, withoutPreamble, withoutImageNotes } from "../pi/transcript";
 import { displayRowIds } from "../pi/turns";
 import type { IconName } from "../ui/Icon";
 import { appForeground, enableLiveRowEntrance, markRowsSeen } from "../ui/motion";
@@ -900,6 +900,18 @@ function hasLiveRow(list: readonly Row[]): boolean {
 
 const TAIL_SNAPSHOT_BYTES = 256 * 1024;
 
+export function isPersonaSessionPath(path: string): boolean {
+  const normalized = path.replace(/\\/g, "/");
+  return /(?:^|\/)(?:pipi-)?external-sessions\/persona-[^/]+\/[^/]+\.pipi-agent\.jsonl$/.test(normalized);
+}
+
+export function isPersonaCwdPath(cwd: string | undefined): boolean {
+  if (!cwd) return false;
+  const normalized = cwd.replace(/\\/g, "/").replace(/\/+$/, "");
+  return /\/persona$/.test(normalized) || /\/personas\/[^/]+$/.test(normalized);
+}
+
+
 /**
  * Saved-file read for the first frame of a switch. Large files come through
  * the daemon's fixed-position tail read so the multi-megabyte head never enters
@@ -908,18 +920,22 @@ const TAIL_SNAPSHOT_BYTES = 256 * 1024;
 async function readSwitchSnapshot(
   path: string,
   keepBackgroundTools: boolean,
-  persona = false,
+  persona: boolean | undefined = undefined,
 ): Promise<SessionSnapshot | undefined> {
-  const stat = await fs.stat(path).catch(() => undefined);
-  if (stat && stat.size > TAIL_SNAPSHOT_BYTES) {
-    if (!daemonClient) return undefined;
+  const daemonTail = daemonClient && typeof daemonClient.readFileTail === "function" ? daemonClient : undefined;
+  if (daemonTail) {
     const [tail, edits] = await Promise.all([
-      daemonClient.readFileTail(path, TAIL_SNAPSHOT_BYTES),
-      persona ? readSessionEdits(path) : Promise.resolve([]),
+      daemonTail.readFileTail(path, TAIL_SNAPSHOT_BYTES, undefined, DEFAULT_TAIL_TURNS),
+      (persona ?? isPersonaSessionPath(path)) ? readSessionEdits(path) : Promise.resolve([]),
     ]);
-    const snap = parseSessionTailSnapshot(tail, { keepBackgroundTools });
-    return snap && persona ? { ...snap, messages: applySessionEdits(snap.messages, edits, true) } : snap;
+    const snap = parseSessionTailSnapshot(tail, { keepBackgroundTools, minTurns: DEFAULT_TAIL_TURNS });
+    const effectivePersona = persona ?? (isPersonaCwdPath(snap?.cwd) || isPersonaSessionPath(path));
+    if (!snap || !effectivePersona) return snap;
+    const overlaid = (persona ?? isPersonaSessionPath(path)) ? edits : await readSessionEdits(path);
+    return { ...snap, messages: applySessionEdits(snap.messages, overlaid, true) };
   }
+  const stat = await fs.stat(path).catch(() => undefined);
+  if (stat && stat.size > TAIL_SNAPSHOT_BYTES) return undefined;
   const snap = await backend().readSessionSnapshot(path, { keepBackgroundTools, persona });
   if (!snap) return undefined;
   const { messages, truncatedHead } = tailMessagesByTurns(snap.messages, DEFAULT_TAIL_TURNS);
@@ -1045,7 +1061,7 @@ async function headFor<T>(goal: Heading, work: () => Promise<T>): Promise<T> {
       if (prefetched) prefetchedSnapshots.delete(snapFile);
       const snapPromise = prefetched
         ? Promise.resolve(prefetched)
-        : readSwitchSnapshot(snapFile, Boolean(snapHeld?.loaded), Boolean(snapHeld?.persona));
+        : readSwitchSnapshot(snapFile, Boolean(snapHeld?.loaded), snapHeld ? Boolean(snapHeld.persona) : undefined);
       void snapPromise
         .then((snap) => {
           if (snapshotEpoch !== epoch || heading() !== target || ahead) return;
@@ -2024,6 +2040,60 @@ function anchorTailWindow(transcript: Transcript, messages: readonly AgentMessag
   if (messages.length) tailWindowAnchors.set(transcript, messageAnchorKey(messages[0]));
 }
 
+/** Longest overlap where the incoming canonical tail continues the rows already on screen. */
+function transcriptTailOverlap(beforeRows: readonly Row[], freshRows: readonly Row[]): { start: number; count: number } {
+  let best = { start: -1, count: 0 };
+  for (let start = beforeRows.length - 1; start >= 0; start--) {
+    let count = 0;
+    while (
+      start + count < beforeRows.length &&
+      count < freshRows.length &&
+      sameVisualRow(beforeRows[start + count], freshRows[count])
+    ) count++;
+    if (count > best.count) best = { start, count };
+    if (best.count >= freshRows.length && start === 0) break;
+  }
+  return best;
+}
+
+/**
+ * Keeps rows a user already hydrated upward when a narrower canonical tail lands.
+ * The overlap itself is rebuilt from the authoritative tail (so edits and new
+ * suffix rows reconcile), while the older prefix keeps its objects and paging cursor.
+ */
+export function historyWindowState(target: Transcript): { represented: number | undefined; anchor: string | undefined } {
+  return { represented: tailWindowMessageCounts.get(target), anchor: tailWindowAnchors.get(target) };
+}
+
+export function shouldKeepWorkingBaseline(
+  before: Transcript,
+  fresh: Transcript,
+  overlap: { start: number; count: number; preserved: boolean },
+  baseline: boolean,
+  working: boolean,
+): boolean {
+  const freshTailLen = fresh.rows().length - (overlap.preserved ? overlap.start : 0);
+  const beforeTailLen = before.rows().length - overlap.start;
+  return baseline && working && overlap.count > 0 && overlap.count === freshTailLen && freshTailLen < beforeTailLen;
+}
+
+export function preserveHydratedHistory(before: Transcript, fresh: Transcript): { start: number; count: number; preserved: boolean } {
+  const beforeRows = before.rows();
+  const freshRows = fresh.rows();
+  const overlap = transcriptTailOverlap(beforeRows, freshRows);
+  const enough = overlap.count >= 2 || (overlap.count === 1 && freshRows.length === 1);
+  if (!enough || overlap.start <= 0 || !fresh.earlierAvailable) return { ...overlap, preserved: false };
+  fresh.prependRows(beforeRows.slice(0, overlap.start));
+  fresh.earlierAvailable = before.earlierAvailable;
+  const represented = tailWindowMessageCounts.get(before);
+  if (represented !== undefined) tailWindowMessageCounts.set(fresh, represented);
+  const anchor = tailWindowAnchors.get(before);
+  if (anchor) tailWindowAnchors.set(fresh, anchor);
+  copyTailHead(before, fresh);
+  fresh.adopt(beforeRows);
+  return { ...overlap, preserved: true };
+}
+
 interface VisitedMeta {
   bytes: number;
   version: number;
@@ -2611,7 +2681,7 @@ export function activeTranscriptHasEarlier(): boolean {
   return transcript.earlierAvailable;
 }
 
-function setHistoryWindow(target: Transcript, messages: AgentMessage[], truncated?: boolean) {
+export function setHistoryWindow(target: Transcript, messages: AgentMessage[], truncated?: boolean) {
   target.earlierAvailable = truncated === true;
   if (truncated) {
     tailWindowMessageCounts.set(target, messages.length);
@@ -2781,6 +2851,8 @@ function confirmWarmHistory(watermark?: HistoryWatermark) {
   });
 }
 
+let lastLandedOverlapPreserved = false;
+
 function landHistory(messages: AgentMessage[], tailWindowOrBaseline: boolean | Transcript = false, watermark?: HistoryWatermark, explicitBaseline?: Transcript) {
   const tailWindow = tailWindowOrBaseline === true;
   const baseline = tailWindowOrBaseline instanceof Transcript ? tailWindowOrBaseline : explicitBaseline;
@@ -2817,6 +2889,8 @@ function landHistory(messages: AgentMessage[], tailWindowOrBaseline: boolean | T
     }
     if (file) dirtyVisitedFiles.delete(file);
     if (did) dirtyVisitedDaemons.delete(did);
+    const overlap = before ? preserveHydratedHistory(before, fresh) : { start: -1, count: 0, preserved: false };
+    lastLandedOverlapPreserved = overlap.preserved;
     if (
       messages.length === 0 &&
       transcript.rows().length === 0 &&
@@ -2833,13 +2907,11 @@ function landHistory(messages: AgentMessage[], tailWindowOrBaseline: boolean | T
     if (
       before && !before.hasUnconfirmedUser() && (!working || baseline) &&
       before.earlierAvailable === fresh.earlierAvailable &&
-      (!before.earlierAvailable || watermark) &&
-      (sameVisualRows(fresh.rows(), before.rows()) ||
-        (baseline && working && fresh.rows().length < before.rows().length &&
-          sameVisualRows(fresh.rows(), before.rows().slice(0, fresh.rows().length))))
+      (!before.earlierAvailable || Boolean(watermark) || Boolean(baseline)) &&
+      (sameVisualRows(fresh.rows(), before.rows()) || shouldKeepWorkingBaseline(before, fresh, overlap, baseline !== undefined, working))
     ) {
       tailHeadOffset(before, watermark);
-      if (tailWindow) setHistoryWindow(before, messages, true);
+      if (tailWindow && !overlap.preserved) setHistoryWindow(before, messages, true);
       if (shown) {
         // The stash is already the visible transcript, so there is nothing to
         // replace or flush — but the switch still lands here. Finish the leaving
@@ -2905,7 +2977,7 @@ function landSnapshot(file: string | undefined, daemonId: string | undefined, sn
     snapshotEpoch++;
     clearLeavingGrace();
     const held = (file ? daemonSessionByFile(file) : undefined) ?? (daemonId ? daemonSessionOfId(daemonId) : undefined);
-    const targetPersona = Boolean(held?.persona);
+    const targetPersona = held ? Boolean(held.persona) : isPersonaCwdPath(snap.cwd);
     const fresh = new Transcript(() => activeLanguage(), { persona: () => targetPersona });
     personaOf.set(fresh, targetPersona);
     adoptRememberedConversationKey(fresh, file, daemonId);
@@ -2965,14 +3037,15 @@ export async function reconcileOpenSessionSnapshot(): Promise<boolean> {
   const daemonId = openDaemonId();
   if (!file || heading()) return false;
   const epoch = snapshotEpoch;
-  const snap = await backend().readSessionSnapshot(file, { keepBackgroundTools: true, persona: isPersonaSession() }).catch(() => undefined);
+  const snap = await readSwitchSnapshot(file, true, currentDaemonSession() ? Boolean(currentDaemonSession()?.persona) : undefined).catch(() => undefined);
   if (!snap?.messages.length) return false;
   if (snapshotEpoch !== epoch || heading() || openDaemonId() !== daemonId) return false;
   if ((state()?.sessionFile ?? currentDaemonSession()?.file) !== file) return false;
   // `landHistory` only preserves newer in-progress rows when it can compare against the
   // warm transcript. The rows on screen are not in `visited` merely by being open, so
   // pass them as the baseline for this one reconciliation without changing sessions.
-  landHistory(snap.messages, transcript);
+  landHistory(snap.messages, snap.truncatedHead === true, undefined, transcript);
+  if (!lastLandedOverlapPreserved && tailHeadOffset(transcript) === undefined) rememberSnapshotHead(transcript, snap);
   return true;
 }
 
@@ -4847,6 +4920,7 @@ function revive(agentLabel: string, cutShort: boolean, lost: Extract<Phase, { na
             const fresh = new Transcript(() => activeLanguage(), { persona: () => (held ? Boolean(held.persona) : targetPersona) });
             fresh.load(history.messages, sessionWorking);
             setHistoryWindow(fresh, history.messages, history.truncatedHead);
+            preserveHydratedHistory(transcript, fresh);
             tailHeadOffset(transcript, history.historyWatermark);
             if (sessionWorking || next.sessionFile !== file || transcript.hasUnconfirmedUser() || fresh.earlierAvailable !== transcript.earlierAvailable || !sameVisualRows(fresh.rows(), transcript.rows())) {
               // The session opened again is the conversation on screen: the reader's folds stay on it.
@@ -5365,6 +5439,9 @@ async function refreshState() {
     runStartedAt.set(Date.now());
     running.set(true);
     if (activity().kind === "idle") activity.set({ kind: "thinking" });
+  }
+  if (next.historyWatermark && !ahead && pendingAttach?.client !== source) {
+    transcriptWatermarks.set(transcript, next.historyWatermark);
   }
   return next;
 }
@@ -7593,7 +7670,7 @@ async function openSessionFile(path: string, ownerAgentId?: string) {
     ownerAgentId ||
     (path.endsWith(".pipi-agent.jsonl") ? findKnownSessionSummary(path)?.agentId : "pi");
   if (!neededAgent && path.endsWith(".pipi-agent.jsonl")) {
-    const snap = await readSwitchSnapshot(path, Boolean(held?.loaded), Boolean(held?.persona))
+    const snap = await readSwitchSnapshot(path, Boolean(held?.loaded), Boolean(held?.persona) || isPersonaSessionPath(path))
       .catch(() => undefined);
     if (snap) prefetchedSnapshots.set(path, snap);
     neededAgent = snap?.agentId;

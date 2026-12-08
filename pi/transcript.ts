@@ -109,6 +109,36 @@ function canonicalJson(value: unknown): string {
   return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(",")}}`;
 }
 
+
+const MEMORY_VISUAL_CHARS = 64 * 1024;
+
+/** The external bridge keeps only the first 64 KiB of heavyweight strings in memory; disk keeps the whole line. For visual equality the retained prefix is the meaningful part. */
+function sameMemoryVisualString(a: string, b: string): boolean {
+  if (a === b) return true;
+  if (a.length <= MEMORY_VISUAL_CHARS || b.length <= MEMORY_VISUAL_CHARS) return false;
+  return a.slice(0, MEMORY_VISUAL_CHARS) === b.slice(0, MEMORY_VISUAL_CHARS);
+}
+
+function sameMemoryVisualJson(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a === "string" && typeof b === "string") return sameMemoryVisualString(a, b);
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!sameMemoryVisualJson(a[i], b[i])) return false;
+    return true;
+  }
+  const ao = a as Record<string, unknown>;
+  const bo = b as Record<string, unknown>;
+  const aKeys = Object.keys(ao).filter((k) => ao[k] !== undefined);
+  const bKeys = Object.keys(bo).filter((k) => bo[k] !== undefined);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const k of aKeys) {
+    if (!(k in bo) || bo[k] === undefined || !sameMemoryVisualJson(ao[k], bo[k])) return false;
+  }
+  return true;
+}
+
 function sameJsonValue(a: unknown, b: unknown): boolean {
   if (Object.is(a, b)) return true;
   if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
@@ -197,7 +227,7 @@ export function sameVisualRow(a: Row, b: Row): boolean {
     }
     case "thinking": {
       const bth = b as Extract<Row, { kind: "thinking" }>;
-      return a.text === bth.text && a.streaming === bth.streaming && a.redacted === bth.redacted;
+      return sameMemoryVisualString(a.text, bth.text) && a.streaming === bth.streaming && a.redacted === bth.redacted;
     }
     case "media": {
       const bm = b as Extract<Row, { kind: "media" }>;
@@ -216,13 +246,13 @@ export function sameVisualRow(a: Row, b: Row): boolean {
       return (
         a.name === btool.name &&
         a.status === btool.status &&
-        a.output === btool.output &&
+        sameMemoryVisualString(a.output, btool.output) &&
         a.images === btool.images &&
         (a.imageBlocks?.length ?? 0) === (btool.imageBlocks?.length ?? 0) &&
         (a.resources?.length ?? 0) === (btool.resources?.length ?? 0) &&
         Boolean(a.background) === Boolean(btool.background) &&
-        sameJsonValue(a.args, btool.args) &&
-        sameJsonValue(a.details, btool.details)
+        sameMemoryVisualJson(a.args, btool.args) &&
+        sameMemoryVisualJson(a.details, btool.details)
       );
     }
     case "bash": {
@@ -1465,6 +1495,21 @@ export class Transcript {
     this.#markDirty(0);
     this.version++;
     return addition.length;
+  }
+
+  /**
+   * Inserts already-materialized rows above the current rows without rebuilding
+   * either side. Used when a canonical tail lands under a transcript that had
+   * already been hydrated upward: the hydrated prefix keeps its exact objects.
+   */
+  prependRows(rows: readonly Row[]): number {
+    if (!rows.length) return 0;
+    this.#rows = rows.slice().concat(this.#rows);
+    this.#index.clear();
+    this.#rows.forEach((row, at) => this.#index.set(row.id, at));
+    this.#markDirty(0);
+    this.version++;
+    return rows.length;
   }
 
   /**

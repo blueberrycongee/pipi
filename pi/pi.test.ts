@@ -4997,3 +4997,94 @@ test("timestamps, time dividers, legacy unstamped omission, and duration thresho
   expect(codingTurns.map((turn) => turn.durationMs)).toEqual([6000, 2500]);
   expectProjectorMatches(multi.rows(), false, {}, { persona: false, lang: "en" });
 });
+
+test("memory-trimmed thinking, tool arguments, and tool details remain visually identical to their untrimmed disk rows", () => {
+  const limit = 64 * 1024;
+  const suffix = "-after-the-memory-limit";
+  const longThinking = `thinking-${"t".repeat(limit)}${suffix}`;
+  const longNewText = `new-text-${"n".repeat(limit)}${suffix}`;
+  const longDetails = `details-${"d".repeat(limit)}${suffix}`;
+  const trimText = (text: string) => `${text.slice(0, limit)}\n… [trimmed in memory; the complete output is in the session file]`;
+  const diskMessages = [
+    { role: "user", content: [{ type: "text", text: "go" }], timestamp: 1 },
+    {
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: longThinking },
+        { type: "toolCall", id: "edit-1", name: "edit", arguments: { path: "a.ts", newText: longNewText } },
+      ],
+      timestamp: 2,
+    },
+    {
+      role: "toolResult",
+      toolCallId: "edit-1",
+      toolName: "edit",
+      content: [{ type: "text", text: "ok" }],
+      details: { diff: longDetails, nested: { value: longDetails } },
+      timestamp: 3,
+    },
+  ] as never[];
+  const memoryMessages = JSON.parse(JSON.stringify(diskMessages)) as typeof diskMessages;
+  (memoryMessages[1] as any).content[0].thinking = trimText(longThinking);
+  (memoryMessages[1] as any).content[1].arguments.newText = trimText(longNewText);
+  (memoryMessages[2] as any).details.diff = trimText(longDetails);
+  (memoryMessages[2] as any).details.nested.value = trimText(longDetails);
+
+  const disk = new Transcript(() => "en");
+  disk.load(diskMessages as never);
+  const memory = new Transcript(() => "en");
+  memory.load(memoryMessages as never);
+  expect(sameVisualRows(memory.rows(), disk.rows())).toBe(true);
+});
+
+test("tail parsing honors Pi header leafId instead of a newer dead branch", async () => {
+  const { parseSessionTailSnapshot } = await import("./session-file");
+  const entry = (id: string, parentId: string | null, role: "user" | "assistant", text: string, timestamp: number) =>
+    JSON.stringify({ type: "message", id, parentId, timestamp, message: { role, content: [{ type: "text", text }], timestamp } });
+  const header = JSON.stringify({ type: "session", version: 3, id: "tree", leafId: "b1-a", timestamp: 1, cwd: "/repo" });
+  const lines = [
+    entry("root", null, "user", "root", 1),
+    entry("b1", "root", "user", "active question", 2),
+    entry("b1-a", "b1", "assistant", "active answer", 3),
+    entry("d1", "root", "user", "dead question", 4),
+    entry("d1-a", "d1", "assistant", "dead answer", 5),
+    entry("d2", "d1-a", "user", "dead followup", 6),
+    entry("d2-a", "d2", "assistant", "dead followup answer", 7),
+  ];
+  const tailText = `${lines.join("\n")}\n`;
+  const snap = parseSessionTailSnapshot({ tailText, headLine: header, tailOffsetBytes: Buffer.byteLength(`${header}\n`), totalBytes: Buffer.byteLength(`${header}\n${tailText}`) }, { minTurns: 2 })!;
+  const visible = snap.messages.flatMap((message) => Array.isArray((message as any).content) ? (message as any).content.filter((block: any) => block.type === "text").map((block: any) => block.text) : []);
+  expect(visible).toEqual(["active question", "active answer"]);
+  expect(visible).not.toContain("dead question");
+  expect(visible).not.toContain("dead followup answer");
+});
+
+test("tail parsing refuses replacement-character offsets and follows the newest active Pi tree leaf", async () => {
+  const { parseSessionTailSnapshot } = await import("./session-file");
+  const userAt = (id: string, parentId: string | null, text: string, timestamp: number) =>
+    JSON.stringify({ type: "message", id, parentId, timestamp, message: { role: "user", content: [{ type: "text", text }], timestamp } });
+  const assistantAt = (id: string, parentId: string | null, text: string, timestamp: number) =>
+    JSON.stringify({ type: "message", id, parentId, timestamp, message: { role: "assistant", content: [{ type: "text", text }], timestamp } });
+  const header = JSON.stringify({ type: "session", version: 3, id: "tree", timestamp: 1, cwd: "/repo" });
+  const lines = [
+    header,
+    userAt("root", null, "root", 1),
+    assistantAt("root-a", "root", "root answer", 2),
+    userAt("dead", "root-a", "dead branch", 3),
+    assistantAt("dead-a", "dead", "dead answer", 4),
+    userAt("active", "root-a", "active branch", 5),
+    assistantAt("active-a", "active", "active answer", 6),
+  ];
+  const raw = `${lines.join("\n")}\n`;
+  const tailText = lines.slice(2).join("\n") + "\n";
+  const snap = parseSessionTailSnapshot({ tailText, headLine: header, tailOffsetBytes: Buffer.byteLength(`${header}\n${lines[1]}\n`), totalBytes: Buffer.byteLength(raw) }, { minTurns: 2 })!;
+  const visible = snap.messages.flatMap((message) => Array.isArray((message as any).content) ? (message as any).content.filter((block: any) => block.type === "text").map((block: any) => block.text) : []);
+  expect(visible).toContain("active branch");
+  expect(visible).toContain("active answer");
+  expect(visible).not.toContain("dead branch");
+  expect(visible).not.toContain("dead answer");
+
+  const brokenHead = `\uFFFD${tailText.slice(1)}`;
+  const broken = parseSessionTailSnapshot({ tailText: brokenHead, headLine: header, tailOffsetBytes: 100, totalBytes: 100 + Buffer.byteLength(tailText) }, { minTurns: 2 })!;
+  expect(broken.headOffsetBytes).toBeUndefined();
+});

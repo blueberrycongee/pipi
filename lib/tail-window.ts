@@ -20,6 +20,14 @@ export function rememberTailHead(transcript: object, offset: number | undefined,
   headOffsets.set(transcript, { offset, file });
 }
 
+
+/** Copies a transcript's byte cursor, including the file revision used for invalidation. */
+export function copyTailHead(from: object, to: object): void {
+  const cursor = headOffsets.get(from);
+  if (!cursor) return;
+  headOffsets.set(to, { offset: cursor.offset, ...(cursor.file ? { file: { ...cursor.file } } : {}) });
+}
+
 /** The byte offset a transcript's shown tail begins at, when it was read from a file tail. */
 export function tailHeadOffset(transcript: object, file?: FileRevision): number | undefined {
   const cursor = headOffsets.get(transcript);
