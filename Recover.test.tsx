@@ -135,6 +135,7 @@ test("an agent that will not stay up is not started for ever: the screen says so
 test("an agent that cannot be started again says why, and offers a restart", async () => {
   const app = await launch("history", { "harness.dies": "400", "harness.starts": "1" });
   await app.waitFor(`text:${GONE}`, { timeout: 10000 });
+  await app.press("id:failure-technical-toggle");
   expect(app.texts()).toContain("spawn node ENOENT");
   expect(app.texts()).toContain("Restart Pi");
 });

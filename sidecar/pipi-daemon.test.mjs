@@ -7,7 +7,7 @@ import { removeTempDir, stopChildProcess, tempDir } from "../tests/node-temp.mjs
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { connectDaemon } from "./daemon-client.mjs";
-import { ControlWebSocketConnection, createWsFrameReader } from "./pipi-daemon.mjs";
+import { ControlWebSocketConnection, conversationStarted, createWsFrameReader } from "./pipi-daemon.mjs";
 
 /** A boot-time agent probe can still be writing its cache while a daemon test
  *  tears down; remove once it has settled instead of racing the child. */
@@ -6166,6 +6166,111 @@ test("P2-5: a control write that never reached the socket is not backpressure", 
   const open = new ControlWebSocketConnection(full);
   assert.equal(open.write("{\"type\":\"ping\"}\n"), false, "a full send buffer is still reported as backpressure");
   assert.equal(open.destroyed, false, "a socket that queued bytes is kept");
+});
+
+test("conversationStarted stops at the first bounded chunk when a message is early", (t) => {
+  const dir = tempDir("pipi-daemon-conversation-scan-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "session.jsonl");
+  fs.writeFileSync(
+    file,
+    [
+      JSON.stringify({ type: "session", id: "s_scan", timestamp: "2025-01-01T00:00:00.000Z" }),
+      '{"type"  :\t"message","message":{"role":"user","content":"hello"}}',
+      "x".repeat(3 * 1024 * 1024),
+      "",
+    ].join("\n"),
+  );
+
+  const originalOpen = fs.openSync;
+  const originalRead = fs.readSync;
+  const originalClose = fs.closeSync;
+  let targetFd;
+  let reads = 0;
+  let maxRead = 0;
+  let closes = 0;
+  fs.openSync = function (target, ...args) {
+    const fd = originalOpen.call(this, target, ...args);
+    if (target === file) targetFd = fd;
+    return fd;
+  };
+  fs.readSync = function (fd, buffer, offset, length, position, ...rest) {
+    if (fd === targetFd) {
+      reads++;
+      maxRead = Math.max(maxRead, length);
+    }
+    return originalRead.call(this, fd, buffer, offset, length, position, ...rest);
+  };
+  fs.closeSync = function (fd) {
+    if (fd === targetFd) closes++;
+    return originalClose.call(this, fd);
+  };
+  t.after(() => {
+    fs.openSync = originalOpen;
+    fs.readSync = originalRead;
+    fs.closeSync = originalClose;
+  });
+
+  assert.equal(conversationStarted(file), true);
+  assert.equal(reads, 1, "an early message must not read the multi-MB tail");
+  assert.ok(maxRead > 0 && maxRead <= 64 * 1024, `read window stayed bounded, got ${maxRead}`);
+  assert.equal(closes, 1, "the early return still closes the file descriptor");
+});
+
+test("conversationStarted scans false files in bounded chunks without leaking the descriptor", (t) => {
+  const dir = tempDir("pipi-daemon-conversation-empty-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "session.jsonl");
+  fs.writeFileSync(file, `${JSON.stringify({ type: "session", id: "s_empty", timestamp: "2025-01-01T00:00:00.000Z" })}\n${"x".repeat(160 * 1024)}`);
+
+  const originalOpen = fs.openSync;
+  const originalRead = fs.readSync;
+  const originalClose = fs.closeSync;
+  let targetFd;
+  let reads = 0;
+  let maxRead = 0;
+  let closes = 0;
+  fs.openSync = function (target, ...args) {
+    const fd = originalOpen.call(this, target, ...args);
+    if (target === file) targetFd = fd;
+    return fd;
+  };
+  fs.readSync = function (fd, buffer, offset, length, position, ...rest) {
+    if (fd === targetFd) {
+      reads++;
+      maxRead = Math.max(maxRead, length);
+    }
+    return originalRead.call(this, fd, buffer, offset, length, position, ...rest);
+  };
+  fs.closeSync = function (fd) {
+    if (fd === targetFd) closes++;
+    return originalClose.call(this, fd);
+  };
+  t.after(() => {
+    fs.openSync = originalOpen;
+    fs.readSync = originalRead;
+    fs.closeSync = originalClose;
+  });
+
+  assert.equal(conversationStarted(file), false);
+  assert.ok(reads > 1, "the false path does inspect the whole file");
+  assert.ok(maxRead <= 64 * 1024, `read window stayed bounded, got ${maxRead}`);
+  assert.equal(closes, 1, "the false path closes exactly once");
+});
+
+test("conversationStarted matches across chunk boundaries and split UTF-8 bytes", () => {
+  const dir = tempDir("pipi-daemon-conversation-boundary-");
+  const boundary = 32 * 1024;
+  for (let shift = 0; shift < 24; shift++) {
+    const file = path.join(dir, `boundary-${shift}.jsonl`);
+    fs.writeFileSync(file, `${"x".repeat(boundary - 12 + shift)}\n{"type":"message"}`);
+    assert.equal(conversationStarted(file), true, `marker split variant ${shift}`);
+  }
+
+  const unicode = path.join(dir, "unicode-boundary.jsonl");
+  fs.writeFileSync(unicode, `${"x".repeat(boundary - 2)}🚀\n{"type"\u00a0:\u00a0"message"}`);
+  assert.equal(conversationStarted(unicode), true, "an emoji split at the read boundary cannot break decoding");
+  fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test("INV-23: the out_batch capability is granted to full-control clients only", () => {

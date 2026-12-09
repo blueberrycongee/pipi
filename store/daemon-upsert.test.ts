@@ -2,6 +2,7 @@ import * as fs from "fs/promises";
 import { effect } from "nsh";
 import { expect, test } from "nsh/test";
 import { fakeBackend } from "../dev/fake-pi";
+import { isMobile } from "../lib/layout";
 import type { DaemonSession } from "../pi/daemon";
 import {
   activeDaemonSessionCount,
@@ -104,8 +105,12 @@ test("semantic equality never swallows nested, unread, or toast-carrying changes
   const held = daemonSessions().find((item) => item.id === session.id);
   expect(held?.unread).toBe(true);
   expect(held?.unreadCount).toBe(1);
-  expect(activeToasts().length).toBeGreaterThan(beforeToast);
-  expect(activeToasts().some((toast) => toast.text.includes(title))).toBe(true);
+  if (isMobile()) {
+    expect(activeToasts().length).toBe(beforeToast);
+  } else {
+    expect(activeToasts().length).toBeGreaterThan(beforeToast);
+    expect(activeToasts().some((toast) => toast.text.includes(title))).toBe(true);
+  }
 });
 
 test("refreshSessions coalesces bursts and trailing scans without going stale", async () => {

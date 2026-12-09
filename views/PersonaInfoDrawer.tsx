@@ -503,6 +503,10 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
   let dragMoved = false;
   let hoverTimer: ReturnType<typeof setTimeout> | undefined;
   let panActive = false;
+  let dragStartedAt = 0;
+  let lastMoveAt = 0;
+  let lastMoveDeltaX = 0;
+  let moveVelocityX = 0;
 
   const clearHover = () => {
     if (hoverTimer !== undefined) {
@@ -527,6 +531,12 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
 
   const updateDrag = (deltaX: number) => {
     if (!untracked(dragging)) return;
+    const now = Date.now();
+    const elapsed = Math.max(0.008, (now - (lastMoveAt || dragStartedAt || now)) / 1000);
+    const stepVelocity = (deltaX - lastMoveDeltaX) / elapsed;
+    moveVelocityX = moveVelocityX === 0 ? stepVelocity : moveVelocityX * 0.35 + stepVelocity * 0.65;
+    lastMoveAt = now;
+    lastMoveDeltaX = deltaX;
     lastDeltaX = deltaX;
     if (Math.abs(deltaX) >= 4) dragMoved = true;
     const raw = startWidth - deltaX;
@@ -557,7 +567,8 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
       setPersonaDrawerWidth(preDragWidth);
       return;
     }
-    if (raw < PERSONA_DRAWER_MIN_WIDTH + DRAWER_FLING_ZONE && velocityX > DRAWER_FLING_SPEED) {
+    const releaseVelocityX = velocityX || (Date.now() - lastMoveAt <= 120 ? moveVelocityX : 0);
+    if (raw < PERSONA_DRAWER_MIN_WIDTH + DRAWER_FLING_ZONE && releaseVelocityX > DRAWER_FLING_SPEED) {
       setPersonaDrawerWidth(preDragWidth);
       setPersonaDrawerOpen(false);
       return;
@@ -642,6 +653,10 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
           lastDeltaX = 0;
           dragMoved = false;
           panActive = false;
+          dragStartedAt = Date.now();
+          lastMoveAt = 0;
+          lastMoveDeltaX = 0;
+          moveVelocityX = 0;
           liveWidth.set(startWidth);
           dragging.set(true);
         }}

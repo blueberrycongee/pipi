@@ -35,6 +35,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 import { EventEmitter } from "node:events";
 import { fileURLToPath } from "node:url";
 import { childEnv, detachRemainder, detachSlice, detachString, freshLoginShellPath, resolveBinary, sidecarHandoffEnv, spawnBinary, pipiNodeExecutable } from "./env-paths.mjs";
@@ -2606,12 +2607,78 @@ function personaBlock(session) {
   ].join("\n");
 }
 
+const CONVERSATION_SCAN_BYTES = 32 * 1024;
+const REGEX_WHITESPACE = /\s/;
+
+/** Incremental equivalent of `/"type"\s*:\s*"message"/` over a UTF-8 stream. */
+function conversationMessageScanner() {
+  let state = 0;
+  const restart = (char) => (char === '"' ? 1 : 0);
+  return {
+    push(text) {
+      for (const char of text) {
+        if (state >= 1 && state <= 4) {
+          state = char === "type"[state - 1] ? state + 1 : restart(char);
+          continue;
+        }
+        if (state >= 8 && state <= 14) {
+          state = char === "message"[state - 8] ? state + 1 : restart(char);
+          continue;
+        }
+        switch (state) {
+          case 0:
+            state = restart(char);
+            break;
+          case 5:
+            state = char === '"' ? 6 : restart(char);
+            break;
+          case 6:
+            if (REGEX_WHITESPACE.test(char)) state = 6;
+            else state = char === ":" ? 7 : restart(char);
+            break;
+          case 7:
+            if (REGEX_WHITESPACE.test(char)) state = 7;
+            else state = char === '"' ? 8 : restart(char);
+            break;
+          case 15:
+            if (char === '"') return true;
+            state = restart(char);
+            break;
+        }
+      }
+      return false;
+    },
+  };
+}
+
 /** Whether a session file already holds a conversation (Pi names the file before it writes it). */
-function conversationStarted(file) {
+export function conversationStarted(file) {
+  if (!file) return false;
+  let fd;
   try {
-    return file ? /"type"\s*:\s*"message"/.test(fs.readFileSync(file, "utf8")) : false;
+    fd = fs.openSync(file, "r");
   } catch {
     return false;
+  }
+  try {
+    const decoder = new StringDecoder("utf8");
+    const scanner = conversationMessageScanner();
+    const chunk = Buffer.allocUnsafe(CONVERSATION_SCAN_BYTES);
+    let position = 0;
+    while (true) {
+      const bytesRead = fs.readSync(fd, chunk, 0, chunk.length, position);
+      if (!bytesRead) break;
+      const text = decoder.write(chunk.subarray(0, bytesRead));
+      position += bytesRead;
+      if (scanner.push(text)) return true;
+    }
+    return scanner.push(decoder.end());
+  } catch {
+    return false;
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {}
   }
 }
 

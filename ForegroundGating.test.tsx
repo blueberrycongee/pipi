@@ -176,7 +176,9 @@ test("the documents' disk watch pauses while the window is not in use and catche
   const mentions = (text: string) => app.texts().some((line) => line.includes(text));
 
   await app.waitFor("text:What are we building?");
-  await app.press("id:tab-0");
+  await app.press("id:session-pill");
+  await app.waitFor("id:session-pill-open-tabs");
+  await app.press("id:session-pill-tab-0");
   await app.waitFor("label:Document");
   await app.waitUntil(() => mentions("alpha seed"), { timeout: 5000 });
 
