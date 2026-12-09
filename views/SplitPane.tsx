@@ -1966,7 +1966,7 @@ export function SplitPane() {
               {target().kind === "doc" ? (
                 <DocEditor path={(target() as Extract<SplitTarget, { kind: "doc" }>).path} pane="split" />
               ) : target().kind === "group" ? (
-                <GroupChat groupId={(target() as Extract<SplitTarget, { kind: "group" }>).groupId} />
+                <GroupChat groupId={(target() as Extract<SplitTarget, { kind: "group" }>).groupId} pane="split" />
               ) : (
                 <If when={chat()}>{(c) => (proseBucket() !== undefined ? <SplitChatView chat={c()} proseBucket={proseBucket()!} /> : null)}</If>
               )}

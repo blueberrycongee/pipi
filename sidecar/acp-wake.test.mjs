@@ -696,3 +696,25 @@ test("Antigravity session/new sends run_workflow disabledTools _meta only on 1.4
     assert.equal("_meta" in req.params, false, `expected no _meta on Antigravity ${version}`);
   }
 });
+
+test("Antigravity trailing prose checkpoints immediately on usage_update even while session/prompt stays open", async (t) => {
+  const bridge = startBridge(t, { FAKE_ACP_WAKE_MS: "1200", PIPI_ACP_DEFERRED_FINALIZE_MS: "100" });
+  await bridge.prompt("background open-prompt");
+  // The pre-wake reply must flush as a completed assistant message immediately
+  // on `usage_update` — before the 1200ms background job settles `session/prompt`.
+  await bridge.waitFor(
+    () =>
+      bridge.records.some(
+        (r) =>
+          r.type === "message_end" &&
+          r.message?.role === "assistant" &&
+          r.message.content?.some((b) => b.type === "text" && b.text.includes("Running checks")),
+      ),
+    900,
+  );
+  assert.equal(bridge.records.filter((r) => r.type === "agent_settled").length, 0, "run remains open while background job runs");
+
+  await bridge.settles(1, 5000);
+  const [run] = runs(bridge.records);
+  assert.deepEqual(assistantTexts(run), ["Running checks, waiting on background job.", "Checks finished and fixed."]);
+});

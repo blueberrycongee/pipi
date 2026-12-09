@@ -1,4 +1,5 @@
 import { expect, test } from "nsh/test";
+import { language, setLanguage } from "./store/prefs";
 import { autoGroupName, filterOptions, MAX_GROUP_MEMBERS, primaryAction } from "./views/create-sheet-model";
 
 test("autoGroupName reads one name, two names, and a larger group", () => {
@@ -9,6 +10,15 @@ test("autoGroupName reads one name, two names, and a larger group", () => {
   expect(autoGroupName(["Pip", "Researcher", "Writer"])).toBe("Pip, Researcher and 1 more");
   expect(autoGroupName(["A", "B", "C", "D", "E"])).toBe("A, B and 3 more");
   expect(autoGroupName(["Pip", "  ", "Writer"])).toBe("Pip and Writer");
+
+  const prev = language();
+  setLanguage("zh");
+  try {
+    expect(autoGroupName(["Pip", "移动与多端"])).toBe("Pip 和 移动与多端");
+    expect(autoGroupName(["Pip", "移动与多端", "多语言工坊"])).toBe("Pip、移动与多端 及另外 1 人");
+  } finally {
+    setLanguage(prev);
+  }
 });
 
 test("autoGroupName never exceeds the daemon's 80-character group name", () => {

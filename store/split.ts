@@ -13,6 +13,7 @@ import {
   isPersonaFolder,
   lastProject,
   newSession,
+  onGroupCleanup,
   onPersonalAgentCleanup,
   onStoreTeardown,
   openGroupChat,
@@ -496,6 +497,11 @@ onPersonalAgentCleanup(({ sessionId, personaId, file }) => {
     target.ref === `daemon:${sessionId}` ||
     (file !== undefined && (target.file === file || target.ref === file));
   if (same) closeSplit();
+});
+
+onGroupCleanup((groupId) => {
+  const target = untracked(split)?.target;
+  if (target?.kind === "group" && target.groupId === groupId) closeSplit();
 });
 
 onStoreTeardown(() => {

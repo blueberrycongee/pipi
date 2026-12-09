@@ -1,4 +1,4 @@
-import { View } from "nsh";
+import { computed, View } from "nsh";
 import type { CoatId } from "../mascot/geometry";
 import { PersonaAvatar } from "./PersonaAvatar";
 
@@ -9,48 +9,71 @@ export interface GroupMemberRef {
 }
 
 export function GroupAvatar(props: { members: GroupMemberRef[]; size: number; testID?: string }) {
-  const { members, size } = props;
-  const count = members.length;
-  if (count === 0) {
-    return (
-      <View testID={props.testID} class="bg-muted" style={{ width: size, height: size, borderRadius: size * 0.28 }} />
-    );
-  }
-  if (count === 1) {
-    const m = members[0];
-    return <PersonaAvatar avatar={m?.avatar} coat={m?.coat} size={size} framed testID={props.testID} />;
-  }
-  const layout = computeLayout(count, size);
+  const members = computed(() => props.members);
+  const size = () => props.size;
+  const slots = computed(() => {
+    const list = members();
+    const s = size();
+    if (list.length <= 1) return [];
+    const layout = computeLayout(list.length, s);
+    return layout
+      .map((pos, i) => {
+        const member = list[i];
+        return member ? { key: `${i}:${member.personaId}:${pos.x}:${pos.y}:${pos.w}x${pos.h}`, member, pos } : null;
+      })
+      .filter((slot): slot is NonNullable<typeof slot> => slot !== null);
+  });
+
   return (
-    <View
-      testID={props.testID}
-      class="bg-muted"
-      style={{
-        width: size,
-        height: size,
-        borderRadius: size * 0.28,
-        overflow: "hidden",
-        position: "relative",
-      }}
-    >
-      {layout.map((pos, i) => {
-        const m = members[i];
-        if (!m) return null;
-        return (
-          <View
-            style={{
-              position: "absolute",
-              left: pos.x,
-              top: pos.y,
-              width: pos.w,
-              height: pos.h,
+    <If
+      when={members().length === 1}
+      else={
+        <View
+          testID={props.testID}
+          class="bg-muted"
+          style={{
+            width: size(),
+            height: size(),
+            borderRadius: size() * 0.28,
+            overflow: "hidden",
+            position: "relative",
+          }}
+        >
+          <Each of={slots()} key={(slot) => slot.key}>
+            {(slotRef) => {
+              const slot = slotRef();
+              return (
+                <View
+                  class="items-center justify-center"
+                  style={{
+                    position: "absolute",
+                    left: slot.pos.x,
+                    top: slot.pos.y,
+                    width: slot.pos.w,
+                    height: slot.pos.h,
+                  }}
+                >
+                  <PersonaAvatar
+                    avatar={() => slotRef().member.avatar}
+                    coat={() => slotRef().member.coat}
+                    size={Math.min(slot.pos.w, slot.pos.h)}
+                    framed
+                  />
+                </View>
+              );
             }}
-          >
-            <PersonaAvatar avatar={m.avatar} coat={m.coat} size={Math.min(pos.w, pos.h)} framed />
-          </View>
-        );
-      })}
-    </View>
+          </Each>
+        </View>
+      }
+    >
+      <PersonaAvatar
+        avatar={() => members()[0]?.avatar}
+        coat={() => members()[0]?.coat}
+        size={size()}
+        framed
+        testID={props.testID}
+      />
+    </If>
   );
 }
 

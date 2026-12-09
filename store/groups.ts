@@ -29,6 +29,15 @@ export function removeGroup(id: string): void {
   groupList.set(groupList().filter((g) => g.id !== id));
 }
 
+export function clearGroupUnread(groupId: string): void {
+  const current = groupList();
+  const idx = current.findIndex((g) => g.id === groupId);
+  if (idx < 0 || current[idx].unreadCount === 0) return;
+  const next = [...current];
+  next[idx] = { ...current[idx], unreadCount: 0 };
+  groupList.set(next);
+}
+
 export function appendGroupMessage(groupId: string, msg: GroupMessage): void {
   const current = groupList();
   const idx = current.findIndex((g) => g.id === groupId);

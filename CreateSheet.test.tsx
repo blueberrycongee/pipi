@@ -233,3 +233,57 @@ test("the panel fits a narrow window without clipping the list or the footer", a
   const scroll = app.layout("id:create-configure-scroll")!;
   expect(scroll.height).toBeGreaterThan(0);
 });
+
+test("group preview avatar updates reactively for 3+ members and long blurbs stay inside the row", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 920,
+    platform: "macos",
+    locale: "zh-CN",
+    storage: {
+      "harness.scenario": "welcome",
+      "pipi.prefs.v1": JSON.stringify({ language: "zh" }),
+      "harness.daemonSessions": JSON.stringify([
+        { ...personaSeed("default", "Pip", now - 80_000), description: "" },
+        {
+          ...personaSeed("mobile", "移动与多端", now - 70_000),
+          description: "专注负责 pipi 手机端 (iOS-first) 与多端云同步、跨设备连接体验、推送与离线队列",
+        },
+        {
+          ...personaSeed("i18n", "多语言工坊", now - 60_000),
+          description: "负责 pipi 多语言国际化 (i18n) 与首次引导 (Onboarding) 多语种体验优化与文案审核",
+        },
+      ]),
+    },
+  });
+
+  await app.waitFor("id:sidebar-create");
+  await app.press("id:sidebar-create");
+  await app.waitFor("id:create-sheet");
+
+  await app.press("id:create-option-agent-default");
+  await app.press("id:create-option-agent-mobile");
+  await app.waitFor("id:create-preview-group");
+  expect(await app.value("id:create-group-name")).toBe("Pip 和 移动与多端");
+
+  await app.press("id:create-option-agent-i18n");
+  expect(await app.value("id:create-group-name")).toBe("Pip、移动与多端 及另外 1 人");
+  expect(app.texts()).not.toContain("Pip、移动与多端 等 1 人");
+
+  // Long blurbs must stay inside the row without pushing the option wider than the sheet.
+  const sheet = app.layout("id:create-sheet")!;
+  const mobileRow = app.layout("id:create-option-agent-mobile")!;
+  const i18nRow = app.layout("id:create-option-agent-i18n")!;
+  expect(mobileRow.x + mobileRow.width).toBeLessThanOrEqual(sheet.x + sheet.width + 1);
+  expect(i18nRow.x + i18nRow.width).toBeLessThanOrEqual(sheet.x + sheet.width + 1);
+
+  // Editing the name and deselecting back down to 1 member via row click resets the custom name.
+  await app.clear("id:create-group-name");
+  await app.type("id:create-group-name", "自定义群名");
+  await app.press("id:create-option-agent-i18n");
+  await app.press("id:create-option-agent-mobile");
+  await app.waitUntil(() => app.count("id:create-group-name-row") === 0);
+  await app.press("id:create-option-agent-i18n");
+  await app.waitFor("id:create-group-name-row");
+  expect(await app.value("id:create-group-name")).toBe("Pip 和 多语言工坊");
+});

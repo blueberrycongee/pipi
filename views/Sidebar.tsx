@@ -97,7 +97,6 @@ import {
   saveDocAs,
 } from "../store/tabs";
 import { openSplit, splitTarget, type SplitTarget } from "../store/split";
-import { groups } from "../store/groups";
 import {
   archivedSessions,
   docRankOverrides,
@@ -129,9 +128,6 @@ import { animateNextLayout, appForeground, delayedFade, EASING, Presence, Reveal
 import { FOCUS_RING, HOVER_REVEAL, PRESS, WALLPAPER_FROST } from "../ui/styles";
 import { uiHeight, uiIconSize, uiRowHeight, uiType } from "../ui/typography";
 import { PersonaRunningAvatar } from "./PersonaAvatar";
-import { GroupAvatar } from "./GroupAvatar";
-import { openGroupChat } from "../store/app";
-import { openCreate } from "./create-sheet";
 import { PipRow } from "./PipRow";
 import {
   armMouseDrag,
@@ -156,7 +152,7 @@ export { notifySidebarPointerMove, notifySidebarPointerUp } from "./sidebar-drag
 /** A row inside an expanded workspace folder: a saved session. */
 type FolderItem = { id: string; session?: SessionSummary; child?: DaemonSession };
 
-type GroupId = "workspaces" | "recents" | "docs" | "groups" | "archived";
+type GroupId = "workspaces" | "recents" | "docs" | "archived";
 
 /** A row in 最近: a saved session, or a daemon session of a tree with no saved row to hang under. */
 export type RecentItem = { id: string; session?: SessionSummary; child?: DaemonSession; cwd?: string };
@@ -785,14 +781,13 @@ type SidebarFlatRow = {
     | "session"
     | "daemon"
     | "doc"
-    | "group-chat"
     | "workspaces-more"
     | "workspace-sessions-more"
     | "recents-more"
     | "docs-more"
     | "spacer";
   topPad: number;
-  scope?: "sidebar-workspaces" | "sidebar-recents" | "sidebar-docs" | "sidebar-archived" | "sidebar-groups";
+  scope?: "sidebar-workspaces" | "sidebar-recents" | "sidebar-docs" | "sidebar-archived";
   group?: GroupId;
   cwd?: string;
   first?: boolean;
@@ -801,7 +796,6 @@ type SidebarFlatRow = {
   session?: SessionSummary;
   child?: DaemonSession;
   note?: NoteSummary;
-  groupChat?: { id: string; name: string; unreadCount: number; memberPersonaIds: string[] };
   dragList?: string;
   dragId?: string;
   spacerHeight?: number;
@@ -1071,24 +1065,6 @@ const sidebarFlatRows = computed<SidebarFlatRow[]>(
       if (allDocs().length > DOCS_LIMIT) add({ id: "docs-more", kind: "docs-more", topPad: firstContent ? 6 : 0, scope: "sidebar-docs" });
     }
 
-    const groupList = groups();
-    if (groupList.length > 0) {
-      add({ id: "group:groups", kind: "group", topPad: 24, group: "groups" });
-      if (!isGroupCollapsed("groups")) {
-        let firstContent = true;
-        for (const g of groupList) {
-          add({
-            id: `group-chat:${g.id}`,
-            kind: "group-chat",
-            topPad: firstContent ? 6 : 0,
-            scope: "sidebar-groups",
-            groupChat: { id: g.id, name: g.name, unreadCount: g.unreadCount, memberPersonaIds: g.memberPersonaIds },
-          });
-          firstContent = false;
-        }
-      }
-    }
-
     if (archivedSessionItems().length > 0) {
       add({ id: "group:archived", kind: "group", topPad: 24, group: "archived" });
       if (!isGroupCollapsed("archived")) {
@@ -1333,7 +1309,6 @@ function SidebarGroupRow(props: { group: GroupId }) {
     if (group() === "workspaces") return projects().length + 1;
     if (group() === "recents") return allRecents().length + (hasRecentDraft() ? 1 + childTopologyOfOpen().length : 0);
     if (group() === "docs") return notes().length;
-    if (group() === "groups") return groups().length;
     return archivedSessionItems().length;
   });
   const action = computed(() => {
@@ -1349,16 +1324,6 @@ function SidebarGroupRow(props: { group: GroupId }) {
       };
     }
     if (group() === "recents") return { icon: "pencil" as const, label: tr("New session", "新会话"), shortcut: "mod+n", onPress: startNewSessionFromRecents };
-    if (group() === "groups") {
-      return {
-        icon: "plus" as const,
-        label: tr("New group", "新建群组"),
-        onPress: () => {
-          setGroupCollapsed("groups", false);
-          openCreate();
-        },
-      };
-    }
     if (group() === "docs") {
       return {
         icon: "plus" as const,
@@ -1375,7 +1340,7 @@ function SidebarGroupRow(props: { group: GroupId }) {
   return (
     <GroupHeading
       id={group()}
-      label={group() === "workspaces" ? tr("Workspaces", "工作区") : group() === "recents" ? tr("Recent", "最近") : group() === "docs" ? tr("Documents", "文档") : group() === "groups" ? tr("Groups", "群组") : tr("Archived", "已归档")}
+      label={group() === "workspaces" ? tr("Workspaces", "工作区") : group() === "recents" ? tr("Recent", "最近") : group() === "docs" ? tr("Documents", "文档") : tr("Archived", "已归档")}
       count={count()}
       action={action()}
       alwaysShowAction={group() === "docs" && notes().length === 0}
@@ -1425,8 +1390,6 @@ function SidebarFlatRowView(props: { row: SidebarFlatRow }) {
         return <SessionRow session={own().session!} cwd={own().cwd!} group={own().scope === "sidebar-recents" ? "recents" : own().scope === "sidebar-archived" ? "archived" : "workspaces"} indent={own().indent} />;
       case "doc":
         return <NoteRow note={own().note!} />;
-      case "group-chat":
-        return <GroupChatRow groupChat={own().groupChat!} />;
       case "workspaces-more":
         return (
           <BaseButton
@@ -2991,30 +2954,6 @@ function NoteRow(props: { note: NoteSummary }) {
         <Text class={sessionTitleClass(selected())}>{title()}</Text>
       </View>
     </DropRow>
-  );
-}
-
-function GroupChatRow(props: { groupChat: { id: string; name: string; unreadCount: number; memberPersonaIds: string[] } }) {
-  const selected = computed(() => currentView().name === "group" && (currentView() as any).groupId === props.groupChat.id);
-  const members = computed(() => props.groupChat.memberPersonaIds.map((pid) => ({ personaId: pid })));
-  return (
-    <View
-      role="button"
-      accessibilityState={{ selected: selected() }}
-      onPress={() => openGroupChat(props.groupChat.id)}
-      class={calm(sessionRowClass(false, false, false))}
-      testID={`sidebar-group-${props.groupChat.id}`}
-    >
-      <View class={ICON_SLOT}>
-        <GroupAvatar members={members()} size={18} />
-      </View>
-      <Text class={sessionTitleClass(selected())}>{props.groupChat.name}</Text>
-      {props.groupChat.unreadCount > 0 ? (
-        <View class="ml-auto min-w-[18px] h-[18px] rounded-full bg-brand items-center justify-center px-1">
-          <Text class="text-[10px] text-brand-foreground font-medium">{props.groupChat.unreadCount > 99 ? "99+" : String(props.groupChat.unreadCount)}</Text>
-        </View>
-      ) : null}
-    </View>
   );
 }
 

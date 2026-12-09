@@ -5088,3 +5088,57 @@ test("tail parsing refuses replacement-character offsets and follows the newest 
   const broken = parseSessionTailSnapshot({ tailText: brokenHead, headLine: header, tailOffsetBytes: 100, totalBytes: 100 + Buffer.byteLength(tailText) }, { minTurns: 2 })!;
   expect(broken.headOffsetBytes).toBeUndefined();
 });
+
+test("DaemonClient resolves group_create and group_update even when group_update is also a push event", async () => {
+  const written: string[] = [];
+  let pushStdout: (chunk: string) => void = () => undefined;
+  const pushedGroups: string[] = [];
+  const link: Transport = {
+    write: (text) => void written.push(text),
+    onStdout: (handler) => void (pushStdout = handler),
+    onStderr: () => undefined,
+    onExit: () => undefined,
+    end: () => undefined,
+    kill: () => undefined,
+  };
+  const connectPromise = DaemonClient.connect(link, {
+    onSession: () => undefined,
+    onGroupUpdate: (group) => pushedGroups.push(`${group.id}:${group.memberPersonaIds.length}`),
+  });
+  pushStdout(`${JSON.stringify({ type: "hello", pid: 9, sessions: [] })}\n`);
+  const daemon = await connectPromise;
+
+  const createdPromise = daemon.createGroup({ name: "Squad", memberPersonaIds: ["default", "researcher"], defaultPersonaId: "default" });
+  const createReq = JSON.parse(written.at(-1)!);
+  const group = {
+    id: "g_abc123",
+    name: "Squad",
+    memberPersonaIds: ["default", "researcher"],
+    defaultPersonaId: "default",
+    createdAt: 1,
+    updatedAt: 1,
+    unreadCount: 0,
+    messages: [],
+  };
+  pushStdout(
+    `${JSON.stringify({ type: "group_update", group })}\n` +
+      `${JSON.stringify({ id: createReq.id, type: "group_create", group })}\n`,
+  );
+  const created = await createdPromise;
+  expect(created.id).toBe("g_abc123");
+
+  const updatedPromise = daemon.updateGroup("g_abc123", { memberPersonaIds: ["default", "researcher", "writer"] });
+  const updateReq = JSON.parse(written.at(-1)!);
+  expect(updateReq.groupId).toBe("g_abc123");
+  expect(updateReq.id).not.toBe("g_abc123");
+  const updatedGroup = { ...group, memberPersonaIds: ["default", "researcher", "writer"], updatedAt: 2 };
+  pushStdout(
+    `${JSON.stringify({ type: "group_update", group: updatedGroup })}\n` +
+      `${JSON.stringify({ id: updateReq.id, type: "group_update", group: updatedGroup })}\n`,
+  );
+  const updated = await updatedPromise;
+  expect(updated.memberPersonaIds).toEqual(["default", "researcher", "writer"]);
+  expect(pushedGroups).toContain("g_abc123:2");
+  expect(pushedGroups).toContain("g_abc123:3");
+  daemon.close();
+});

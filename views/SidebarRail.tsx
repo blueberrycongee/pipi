@@ -5,19 +5,17 @@ import { effectiveTitleBarBottom } from "../lib/platform-chrome";
 import {
   currentView,
   ensurePersonalAgent,
+  groupIdFromBoardId,
   leaveSettings,
   listedPersonalAgentIds,
   openGroupChat,
-  personalAgents,
   pinnedPersonalAgentIds,
   showSettings,
 } from "../store/app";
-import { groups } from "../store/groups";
 import { sidebarOpen } from "../store/prefs";
 import { openDaemonSessionTab } from "../store/tabs";
 import { IconButton } from "../ui/Button";
-import { PRESS, WALLPAPER_FROST } from "../ui/styles";
-import { GroupAvatar, type GroupMemberRef } from "./GroupAvatar";
+import { WALLPAPER_FROST } from "../ui/styles";
 import { openCreate } from "./create-sheet";
 import { personaEntries, PersonaRailTile, type PersonaListEntry } from "./PipRow";
 import {
@@ -53,18 +51,6 @@ export function SidebarRail() {
     return ordered;
   });
   const settingsOpen = computed(() => currentView().name === "settings");
-  const groupEntries = computed(() => {
-    const agentMap = new Map(personalAgents().map((a) => [a.personaId, a]));
-    return groups().map((g) => ({
-      id: g.id,
-      name: g.name,
-      unreadCount: g.unreadCount,
-      members: g.memberPersonaIds.map((pid) => {
-        const a = agentMap.get(pid);
-        return { personaId: pid, avatar: a?.avatar, coat: a?.coat } as GroupMemberRef;
-      }),
-    }));
-  });
   const tileRefs = new Map<string, ViewRef>();
 
   const tileOrder = computed<string[]>(() => personas().map((p) => p.personaId));
@@ -118,6 +104,11 @@ export function SidebarRail() {
       return;
     }
     if (k === "Enter") {
+      const groupId = groupIdFromBoardId(id);
+      if (groupId) {
+        openGroupChat(groupId);
+        return;
+      }
       void ensurePersonalAgent(id).then((daemonId) => {
         if (daemonId) openDaemonSessionTab(daemonId, { newTab: false });
       });
@@ -164,28 +155,6 @@ export function SidebarRail() {
                 onKeyDown={(e) => handleTileKeyDown(id, e)}
                 canReorder={() => tileOrder().length > 1}
               />
-            );
-          }}
-        </Each>
-        <Each of={groupEntries()} key={(g) => g.id}>
-          {(entry) => {
-            const g = entry();
-            const isActive = currentView().name === "group" && (currentView() as any).groupId === g.id;
-            return (
-              <View
-                class={`flex-col items-center gap-0.5 rounded-xl px-1 py-1.5 cursor-pointer ${PRESS} ${isActive ? "bg-sidebar-accent" : "hover:bg-sidebar-accent/50"}`}
-                onPress={() => openGroupChat(g.id)}
-                accessibilityLabel={g.name}
-                testID={`rail-group-${g.id}`}
-              >
-                <GroupAvatar members={g.members} size={44} />
-                <Text class="text-[10px] text-muted-foreground text-center leading-tight truncate w-full">{g.name}</Text>
-                {g.unreadCount > 0 ? (
-                  <View class="absolute -top-0.5 -right-0.5 min-w-[16px] h-4 rounded-full bg-brand items-center justify-center px-1">
-                    <Text class="text-[9px] text-brand-foreground font-medium">{g.unreadCount > 99 ? "99+" : String(g.unreadCount)}</Text>
-                  </View>
-                ) : null}
-              </View>
             );
           }}
         </Each>

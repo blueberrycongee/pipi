@@ -40,6 +40,7 @@ import {
   isCurrentSessionArchived,
   isPaletteOpen,
   isPersonaSession,
+  groupIdFromBoardId,
   openGroupChat,
   openLocalFile,
   openWorkspace,
@@ -96,6 +97,7 @@ import { uiHeight, uiIconSize, uiType } from "../ui/typography";
 import { togglePersonaDrawerHere } from "./PersonaInfoDrawer";
 import { openCreate } from "./create-sheet";
 import { openPersonaPanel } from "./PersonaSettingsModal";
+import { GroupAvatar, type GroupMemberRef } from "./GroupAvatar";
 import { PersonaAvatar } from "./PersonaAvatar";
 
 interface Action extends CommandItem {
@@ -109,6 +111,10 @@ interface Action extends CommandItem {
     avatar?: string;
     coat: CoatId;
     working: boolean;
+    unread: boolean;
+  };
+  groupMark?: {
+    members: GroupMemberRef[];
     unread: boolean;
   };
 }
@@ -397,34 +403,49 @@ export function Palette() {
     }
     const contextIds = new Set(contextActions.map((action) => action.id));
 
-    const superAgentActions: Action[] = personalAgentIds().map((personaId): Action => {
-      const persona = personalAgents().find((held) => (held.personaId ?? "default") === personaId);
+    const groupByIdMap = new Map(groups().map((g) => [g.id, g] as const));
+    const personaByIdMap = new Map(personalAgents().map((held) => [held.personaId ?? "default", held] as const));
+    const superAgentActions: Action[] = personalAgentIds().flatMap((boardId): Action[] => {
+      const gid = groupIdFromBoardId(boardId);
+      if (gid) {
+        const group = groupByIdMap.get(gid);
+        if (!group) return [];
+        const members: GroupMemberRef[] = group.memberPersonaIds.map((pid) => {
+          const held = personaByIdMap.get(pid);
+          return { personaId: pid, avatar: held?.avatar, coat: held?.coat };
+        });
+        return [
+          {
+            id: `group:${group.id}`,
+            label: group.name,
+            group: tr("Super Agents", "Super Agents"),
+            keywords: [group.id, group.name, "group", "super agent", "群聊", "群组"],
+            icon: "agents",
+            checked: view.name === "group" && view.groupId === group.id,
+            groupMark: { members, unread: group.unreadCount > 0 },
+            run: () => openGroupChat(group.id),
+            split: () => openSplit({ kind: "group", groupId: group.id, title: group.name }, "right"),
+          },
+        ];
+      }
+      const persona = personaByIdMap.get(boardId);
       const title = persona ? daemonSessionTitle(persona) : "Pip";
       const working = daemonRunningOf(persona?.id);
       const unread = daemonUnreadCountOf(persona?.id) > 0;
-      return {
-        id: `super-agent:${personaId}`,
-        label: title,
-        group: tr("Super Agents", "Super Agents"),
-        keywords: [personaId, title, persona?.description ?? "", "super agent", "persona", "智能体", "屁屁设计师"],
-        icon: "agents",
-        checked: personaId === activePersonaId(),
-        personaMark: { avatar: persona?.avatar, coat: personaCoatOf(persona), working, unread },
-        run: () => openSuperAgent(personaId),
-        split: () => openSuperAgentSplit(personaId, persona, title),
-      };
+      return [
+        {
+          id: `super-agent:${boardId}`,
+          label: title,
+          group: tr("Super Agents", "Super Agents"),
+          keywords: [boardId, title, persona?.description ?? "", "super agent", "persona", "智能体", "屁屁设计师"],
+          icon: "agents",
+          checked: boardId === activePersonaId(),
+          personaMark: { avatar: persona?.avatar, coat: personaCoatOf(persona), working, unread },
+          run: () => openSuperAgent(boardId),
+          split: () => openSuperAgentSplit(boardId, persona, title),
+        },
+      ];
     });
-
-    const groupActions: Action[] = groups().slice(0, 20).map((group): Action => ({
-      id: `group:${group.id}`,
-      label: group.name,
-      group: tr("Groups", "群组"),
-      keywords: [group.id, group.name, "group", "群组"],
-      icon: "agents",
-      checked: view.name === "group" && view.groupId === group.id,
-      run: () => openGroupChat(group.id),
-      split: () => openSplit({ kind: "group", groupId: group.id, title: group.name }, "right"),
-    }));
 
     const lowerActions: Action[] = [
       { id: "new-tab", label: tr("New Tab", "新建标签页"), group: sessionGroup, keywords: ["new tab", "标签页"], shortcut: "mod+t", icon: "plus", run: () => void openNewSessionTab({ newTab: true }) },
@@ -743,7 +764,7 @@ export function Palette() {
         }),
     ];
     const lower = lowerActions.filter((action) => !contextIds.has(action.id));
-    const merged = applyPaletteMru([...contextActions, ...superAgentActions, ...groupActions, ...lower]);
+    const merged = applyPaletteMru([...contextActions, ...superAgentActions, ...lower]);
     const text = query().trim();
     if (!text) return merged;
     return [
@@ -818,6 +839,7 @@ export function Palette() {
         renderItem={(entry) => {
           const action = byId().get(entry.id);
           const mark = action?.personaMark;
+          const groupMark = action?.groupMark;
           return (
             <View class="flex-1 flex-row items-center gap-2.5">
               {mark ? (
@@ -827,6 +849,15 @@ export function Palette() {
                   </View>
                   {mark.working || mark.unread ? (
                     <View class={`absolute -bottom-0.5 -right-0.5 size-1.5 rounded-full ${mark.working ? "bg-success" : "bg-brand"}`} />
+                  ) : null}
+                </View>
+              ) : groupMark ? (
+                <View class="relative size-5 shrink-0 items-center justify-center">
+                  <View class="size-5 items-center justify-center overflow-hidden rounded-[5px]">
+                    <GroupAvatar members={groupMark.members} size={20} />
+                  </View>
+                  {groupMark.unread ? (
+                    <View class="absolute -bottom-0.5 -right-0.5 size-1.5 rounded-full bg-brand" />
                   ) : null}
                 </View>
               ) : (

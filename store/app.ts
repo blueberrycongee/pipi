@@ -52,7 +52,7 @@ import type { CoatId, Mood } from "../mascot/geometry";
 import { type Exit, PiClient, PiError, type Transport } from "../pi/client";
 import type { CredentialKind } from "../pi/credentials";
 import { DaemonClient, DaemonError, type DaemonSession, type PersonaImportInput, type PersonaPresetAdoptInput, type PersonaPresetAdoptResult } from "../pi/daemon";
-import { setGroupList, upsertGroup, removeGroup, appendGroupMessage, updateGroupActivity } from "./groups";
+import { groups, setGroupList, upsertGroup, removeGroup, clearGroupUnread, appendGroupMessage, updateGroupActivity } from "./groups";
 import type { PresetProbeResult } from "../lib/persona-presets";
 import type {
   Commands,
@@ -1259,11 +1259,39 @@ export function onPersonalAgentCleanup(listener: PersonalAgentCleanup): () => vo
   return () => personalAgentCleanups.delete(listener);
 }
 
-/** The pinned rows' persona ids, including the zero-configuration Pip even before its daemon session exists. */
+type GroupCleanup = (groupId: string) => void;
+const groupCleanups = new Set<GroupCleanup>();
+
+export function onGroupCleanup(listener: GroupCleanup): () => void {
+  groupCleanups.add(listener);
+  return () => groupCleanups.delete(listener);
+}
+
+function handleGroupRemoved(groupId: string) {
+  removeGroup(groupId);
+  const boardId = groupBoardId(groupId);
+  if (personaOrder().includes(boardId)) setPersonaOrder(personaOrder().filter((id) => id !== boardId));
+  if (storedPinnedPersonalAgentIds().includes(boardId)) {
+    setPinnedPersonalAgentIds(storedPinnedPersonalAgentIds().filter((id) => id !== boardId));
+  }
+  for (const cleanup of groupCleanups) cleanup(groupId);
+  const shown = view();
+  if (shown.name === "group" && shown.groupId === groupId) showChat();
+}
+
+/** Canonical sidebar/rail board id for a group chat so it shares pinning and ordering with Super Agents. */
+export const groupBoardId = (groupId: string) => `group:${groupId}`;
+/** Extracts the group id from a board id (`undefined` for single Super Agents). */
+export const groupIdFromBoardId = (id: string) => (id.startsWith("group:") ? id.slice("group:".length) : undefined);
+
+/** The pinned rows' persona & group ids, including the zero-configuration Pip even before its daemon session exists. */
 export const personalAgentIds = computed(
   () => {
     const entries: { personaId: string; createdAt?: number; id?: string }[] = naturalPersonalAgents().map((persona) => ({ personaId: persona.personaId ?? "default", createdAt: persona.createdAt, id: persona.id }));
     if (!entries.some((persona) => persona.personaId === "default")) entries.unshift({ personaId: "default" });
+    for (const g of groups()) {
+      entries.push({ personaId: groupBoardId(g.id), createdAt: g.createdAt, id: g.id });
+    }
     return orderPersonaEntries(entries).map((persona) => persona.personaId);
   },
   { equals: sameArrayRefs },
@@ -3704,7 +3732,7 @@ async function ensureDaemon(): Promise<DaemonClient | undefined> {
             const shown = view();
             if (shown.name === "group" && shown.groupId === groupId) void started.markGroupRead(groupId).catch(() => {});
           },
-          onGroupDeleted: (groupId) => removeGroup(groupId),
+          onGroupDeleted: (groupId) => handleGroupRemoved(groupId),
           onGroupActivity: (group) => updateGroupActivity(group),
           onWechatStatus: receiveWechatStatus,
           onExit: () => {
@@ -8165,7 +8193,11 @@ export function showDoc(docId: string) {
 
 export function openGroupChat(groupId: string) {
   const cur = view();
-  if (cur.name !== "group" || cur.groupId !== groupId) view.set({ name: "group", groupId });
+  batch(() => {
+    surfaceBeforeSettings.set(null);
+    if (cur.name !== "group" || cur.groupId !== groupId) view.set({ name: "group", groupId });
+  });
+  clearGroupUnread(groupId);
   void daemonClient?.markGroupRead(groupId).catch(() => {});
 }
 
@@ -8189,19 +8221,21 @@ export async function deleteGroupAction(groupId: string): Promise<boolean> {
   const daemon = await ensureDaemon();
   if (!daemon) return false;
   await daemon.deleteGroup(groupId);
-  removeGroup(groupId);
-  const shown = view();
-  if (shown.name === "group" && shown.groupId === groupId) showChat();
+  handleGroupRemoved(groupId);
   return true;
 }
 
-export async function sendGroupMessageAction(groupId: string, message: string, mentions?: string[]): Promise<void> {
+export async function sendGroupMessageAction(groupId: string, message: string, mentions?: string[], attachments?: string[]): Promise<void> {
   const daemon = await ensureDaemon();
   if (!daemon) throw new Error(tr("The session daemon is not available", "会话守护进程不可用"));
-  await daemon.sendGroupMessage(groupId, message, { mentions });
+  await daemon.sendGroupMessage(groupId, message, {
+    ...(mentions?.length ? { mentions } : {}),
+    ...(attachments?.length ? { attachments } : {}),
+  });
 }
 
 export async function markGroupReadAction(groupId: string): Promise<void> {
+  clearGroupUnread(groupId);
   const daemon = await ensureDaemon();
   if (!daemon) return;
   await daemon.markGroupRead(groupId);

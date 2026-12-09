@@ -69,7 +69,7 @@ function descriptionOf(entry: PersonaListEntry, own: DaemonSession | undefined):
 
 /** The Super Agents of the computer in hand, with what their own background sessions are doing folded in. */
 const localRows = computed<AgentRow[]>(() => {
-  return personaEntries().map((entry) => {
+  return personaEntries().filter((entry) => !entry.groupId).map((entry) => {
     const own = entry.id ? daemonSessionOfId(entry.id) : undefined;
     const ownStatus = entry.id ? daemonStatusOf(entry.id) : undefined;
     const ownUnread = entry.id ? daemonUnreadCountOf(entry.id) : 0;

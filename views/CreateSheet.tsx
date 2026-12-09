@@ -194,14 +194,14 @@ export function CreateSheet() {
     if (chips().length >= 2) {
       return {
         name: groupTitle() || autoGroupName(selectedNames()),
-        line: selectedNames().join(" · "),
+        line: "",
         meta: tf("{count} members", "{count} 位成员", { count: chips().length }),
         members: selected().map((row) => ({ personaId: row.personaId!, coat: row.coat, avatar: row.avatar })),
       };
     }
     if (chips().length === 1) {
-      const row = selected()[0]!;
-      return { name: row.name, line: row.blurb, coat: row.coat, avatar: row.avatar };
+      const row = selected()[0];
+      if (row) return { name: row.name, line: row.blurb, coat: row.coat, avatar: row.avatar };
     }
     const row = focusedRow();
     if (!row) {
@@ -231,7 +231,7 @@ export function CreateSheet() {
   const open = (row: Row) => {
     error.set("");
     if (row.kind === "agent") {
-      toggleChip(row.personaId!);
+      toggleMember(row);
       query.set("");
       clampFocus();
       return;
@@ -259,6 +259,8 @@ export function CreateSheet() {
       if (groupId) {
         close();
         openGroupChat(groupId);
+      } else {
+        error.set(tr("The session daemon is not available", "会话守护进程不可用"));
       }
     } catch (e) {
       error.set(e instanceof Error ? e.message : String(e));
@@ -379,7 +381,13 @@ export function CreateSheet() {
     if (state() === "browse") {
       if (key === "arrowdown") step(1);
       else if (key === "arrowup") step(-1);
-      else if (key === "backspace" && !query() && chips().length > 0) removeChip(chips()[chips().length - 1]!);
+      else if (key === "backspace" && !query() && chips().length > 0) {
+        removeChip(chips()[chips().length - 1]!);
+        if (chips().length < 2) {
+          groupNameTouched.set(false);
+          groupName.set("");
+        }
+      }
     }
   };
 
@@ -462,18 +470,20 @@ export function CreateSheet() {
         onMouseEnter={() => focus.set(row.id)}
         class={`${uiHeight(42)} w-full flex-row items-center gap-2.5 rounded-lg px-2.5 ${PRESS} ${FOCUS_RING} ${highlighted() ? "bg-accent" : "hover:bg-accent"} disabled:opacity-40`}
       >
-        <View class={`size-6 items-center justify-center overflow-hidden ${row.kind === "agent" ? "rounded-full" : "rounded-lg bg-sunken"}`}>
+        <View class={`size-6 shrink-0 items-center justify-center overflow-hidden ${row.kind === "agent" ? "rounded-full" : "rounded-lg bg-sunken"}`}>
           {row.kind === "blank" ? (
             <Icon name="plus" size={13} tone="subtle" />
           ) : (
             <PersonaAvatar avatar={row.avatar} coat={row.coat} size={26} still />
           )}
         </View>
-        <View class="min-w-0 flex-1 flex-row items-baseline gap-2">
-          <Text class={`shrink-0 ${uiType("base")} font-medium text-foreground`}>{row.name}</Text>
-          <Text class={`min-w-0 truncate ${uiType("xs")} text-muted-foreground`}>{row.blurb}</Text>
+        <View class="min-w-0 flex-1 flex-row items-baseline gap-2 overflow-hidden">
+          <Text class={`max-w-[60%] shrink-0 truncate ${uiType("base")} font-medium text-foreground`}>{row.name}</Text>
+          {row.blurb ? <Text class={`min-w-0 flex-1 truncate ${uiType("xs")} text-muted-foreground`}>{row.blurb}</Text> : null}
         </View>
-        {picked() ? <Icon name="check" size={13} tone="brand" /> : row.kind === "preset" && chips().length === 0 ? <Icon name="chevronRight" size={12} tone="subtle" /> : null}
+        <View class="shrink-0 items-center justify-center">
+          {picked() ? <Icon name="check" size={13} tone="brand" /> : row.kind === "preset" && chips().length === 0 ? <Icon name="chevronRight" size={12} tone="subtle" /> : null}
+        </View>
       </BaseButton>
     );
   };
@@ -633,7 +643,7 @@ export function CreateSheet() {
           {preview().name}
         </Text>
       ) : null}
-      <Text class={`max-w-52 text-center ${uiType("sm")} leading-relaxed text-muted-foreground`}>{preview().line}</Text>
+      {preview().line ? <Text class={`max-w-52 text-center ${uiType("sm")} leading-relaxed text-muted-foreground`}>{preview().line}</Text> : null}
       {preview().meta ? <Text class={`text-center ${uiType("xs")} text-subtle`}>{preview().meta}</Text> : null}
     </View>
   );

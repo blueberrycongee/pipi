@@ -385,6 +385,11 @@ export class DaemonClient {
       case "group_update": {
         const group = msg.group as GroupRecord;
         if (group) this.callbacks.onGroupUpdate?.(group);
+        if (typeof msg.id === "string" && this.pending.has(msg.id)) {
+          const w = this.pending.get(msg.id)!;
+          this.pending.delete(msg.id);
+          w.resolve(msg);
+        }
         return;
       }
       case "group_message": {
@@ -395,7 +400,7 @@ export class DaemonClient {
         return;
       }
       case "group_deleted": {
-        const groupId = String(msg.id);
+        const groupId = String(msg.groupId ?? msg.id);
         this.callbacks.onGroupDeleted?.(groupId);
         return;
       }
@@ -574,7 +579,7 @@ export class DaemonClient {
         }, timeoutMs);
       }
       try {
-        void Promise.resolve(this.transport.write(`${JSON.stringify({ id, type, ...payload })}\n`)).catch((error) => {
+        void Promise.resolve(this.transport.write(`${JSON.stringify({ ...payload, id, type })}\n`)).catch((error) => {
           this.pending.delete(id);
           this.pendingAttaches.delete(id);
           settle.reject(error instanceof Error ? error : new Error(String(error)));
@@ -941,8 +946,8 @@ export class DaemonClient {
     return (res as { groups: GroupRecord[] }).groups ?? [];
   }
 
-  async readGroup(id: string, limit?: number): Promise<GroupRecord> {
-    const res = await this.call("group_read", { id, limit });
+  async readGroup(groupId: string, limit?: number): Promise<GroupRecord> {
+    const res = await this.call("group_read", { groupId, limit });
     return (res as { group: GroupRecord }).group;
   }
 
@@ -951,22 +956,22 @@ export class DaemonClient {
     return (res as { group: GroupRecord }).group;
   }
 
-  async updateGroup(id: string, patch: { name?: string; memberPersonaIds?: string[]; defaultPersonaId?: string }): Promise<GroupRecord> {
-    const res = await this.call("group_update", { id, ...patch });
+  async updateGroup(groupId: string, patch: { name?: string; memberPersonaIds?: string[]; defaultPersonaId?: string }): Promise<GroupRecord> {
+    const res = await this.call("group_update", { groupId, ...patch });
     return (res as { group: GroupRecord }).group;
   }
 
-  async deleteGroup(id: string): Promise<void> {
-    await this.call("group_delete", { id });
+  async deleteGroup(groupId: string): Promise<void> {
+    await this.call("group_delete", { groupId });
   }
 
-  async sendGroupMessage(id: string, message: string, opts?: { mentions?: string[]; attachments?: unknown }): Promise<{ targetPersonaId: string }> {
-    const res = await this.call("group_send", { id, message, ...opts });
+  async sendGroupMessage(groupId: string, message: string, opts?: { mentions?: string[]; attachments?: unknown }): Promise<{ targetPersonaId: string }> {
+    const res = await this.call("group_send", { groupId, message, ...opts });
     return res as { targetPersonaId: string };
   }
 
-  async markGroupRead(id: string): Promise<void> {
-    await this.call("group_mark_read", { id });
+  async markGroupRead(groupId: string): Promise<void> {
+    await this.call("group_mark_read", { groupId });
   }
 
   /** Starts a detached-or-child session (the compare flow): its answer goes to the user. */

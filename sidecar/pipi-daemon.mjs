@@ -1134,7 +1134,7 @@ function broadcastSession(session, info, state) {
 }
 
 function broadcastGroupFrame(type, data) {
-  const text = JSON.stringify({ type, ...data });
+  const text = frameText({ type, ...data });
   for (const conn of controlClients) sendRaw(conn, text);
 }
 
@@ -8270,7 +8270,7 @@ async function controlOp(conn, msg) {
           if (g) broadcastGroupFrame("group_update", { group: g });
         }
         for (const gid of deleted) {
-          broadcastGroupFrame("group_deleted", { id: gid });
+          broadcastGroupFrame("group_deleted", { id: gid, groupId: gid });
         }
         respond(conn, id, "ok", {});
       } catch (error) {
@@ -8896,7 +8896,8 @@ async function controlOp(conn, msg) {
     }
     case "group_read": {
       try {
-        const group = getGroup(groupStore, msg.id);
+        const groupId = typeof msg.groupId === "string" ? msg.groupId : msg.id;
+        const group = getGroup(groupStore, groupId);
         if (!group) { respondError(conn, id, "group not found"); return; }
         const limit = Math.max(1, Math.min(Number(msg.limit) || 50, 200));
         const messages = group.messages.slice(-limit);
@@ -8924,9 +8925,10 @@ async function controlOp(conn, msg) {
     }
     case "group_update": {
       try {
+        const groupId = typeof msg.groupId === "string" ? msg.groupId : msg.id;
         const memberPersonaIds = msg.memberPersonaIds === undefined ? undefined : normalizeGroupPersonaIds(msg.memberPersonaIds);
         if (memberPersonaIds !== undefined) ensureGroupPersonasExist(memberPersonaIds);
-        const group = updateGroup(groupStore, msg.id, {
+        const group = updateGroup(groupStore, groupId, {
           name: msg.name,
           memberPersonaIds,
           defaultPersonaId: typeof msg.defaultPersonaId === "string" ? normalizePersonaId(msg.defaultPersonaId) : undefined,
@@ -8940,9 +8942,10 @@ async function controlOp(conn, msg) {
     }
     case "group_delete": {
       try {
-        deleteGroup(groupStore, msg.id);
-        clearGroupTurnsForGroup(msg.id);
-        broadcastGroupFrame("group_deleted", { id: msg.id });
+        const groupId = typeof msg.groupId === "string" ? msg.groupId : msg.id;
+        deleteGroup(groupStore, groupId);
+        clearGroupTurnsForGroup(groupId);
+        broadcastGroupFrame("group_deleted", { id: groupId, groupId });
         respond(conn, id, "ok", {});
       } catch (error) {
         respondError(conn, id, error instanceof Error ? error.message : String(error));
@@ -8951,7 +8954,8 @@ async function controlOp(conn, msg) {
     }
     case "group_send": {
       try {
-        const group = getGroup(groupStore, msg.id);
+        const groupId = typeof msg.groupId === "string" ? msg.groupId : msg.id;
+        const group = getGroup(groupStore, groupId);
         if (!group) { respondError(conn, id, "group not found"); return; }
         const body = typeof msg.message === "string" ? msg.message : "";
         if (!body.trim() && !Array.isArray(msg.attachments)) throw new Error("message is empty");
@@ -8981,8 +8985,9 @@ async function controlOp(conn, msg) {
     }
     case "group_mark_read": {
       try {
-        markGroupRead(groupStore, msg.id);
-        const group = getGroup(groupStore, msg.id);
+        const groupId = typeof msg.groupId === "string" ? msg.groupId : msg.id;
+        markGroupRead(groupStore, groupId);
+        const group = getGroup(groupStore, groupId);
         broadcastGroupFrame("group_activity", { group });
         respond(conn, id, "ok", {});
       } catch (error) {

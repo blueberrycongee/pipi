@@ -38,6 +38,7 @@ import {
   daemonSessionTitle,
   ensurePersonalAgent,
   focusComposer,
+  groupIdFromBoardId,
   personalAgentIds,
   personalAgents,
   personaCoatOf,
@@ -697,7 +698,7 @@ const draftDefaults = () => ({ cwd: workspacePath() || backend().home(), agent: 
 function OwnerPicker(props: { value: string; onChange: (personaId: string) => void }) {
   return (
     <View testID="automation-owner" class="flex-row flex-wrap gap-1.5">
-      <Each of={personalAgentIds()}>
+      <Each of={personalAgentIds().filter((id) => !groupIdFromBoardId(id))} key={(id) => id}>
         {(id) => {
           const selected = () => props.value === id();
           return (

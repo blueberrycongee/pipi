@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { connectDaemon } from "./daemon-client.mjs";
 import {
   appendMessage,
   createGroup,
@@ -181,4 +182,98 @@ test("recentMessages returns last N messages", () => {
   assert.equal(recent.length, 5);
   assert.equal(recent[0].text, "msg-10");
   assert.equal(recent[4].text, "msg-14");
+});
+
+test("daemon group_create, group_update, group_mark_read, and group_delete keep NDJSON framing intact", async (t) => {
+  const home = tmpHome();
+  const client = await connectDaemon({ home });
+  const pending = new Map();
+  const pushes = [];
+  let helloResolve;
+  const helloReady = new Promise((resolve) => (helloResolve = resolve));
+  let seq = 0;
+
+  client.onLine((msg) => {
+    if (msg.type === "hello") {
+      helloResolve(msg);
+      return;
+    }
+    if (msg.type === "group_update" || msg.type === "group_deleted" || msg.type === "group_activity") {
+      if (msg.type === "group_deleted" || !msg.id) pushes.push(msg);
+    }
+    if (msg.id && pending.has(msg.id)) {
+      const { resolve, reject } = pending.get(msg.id);
+      pending.delete(msg.id);
+      if (msg.type === "error") reject(new Error(msg.error || "daemon error"));
+      else resolve(msg);
+    }
+  });
+
+  const call = (type, args = {}) =>
+    new Promise((resolve, reject) => {
+      const id = `g_${++seq}`;
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`${type} timed out (likely broken NDJSON frame)`));
+      }, 4000);
+      pending.set(id, {
+        resolve: (val) => {
+          clearTimeout(timer);
+          resolve(val);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      });
+      client.send({ id, type, ...args });
+    });
+
+  t.after(async () => {
+    try { await call("shutdown_now"); } catch {}
+    client.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  await helloReady;
+
+  // Seed two personas so ensureGroupPersonasExist accepts them.
+  const p1 = await call("start_session", { input: { agentId: "pi", persona: true, personaId: "default", personaName: "Pip" } });
+  const p2 = await call("start_session", { input: { agentId: "pi", persona: true, personaId: "researcher", personaName: "Researcher" } });
+  const p3 = await call("start_session", { input: { agentId: "pi", persona: true, personaId: "writer", personaName: "Writer" } });
+  assert.ok(p1.session && p2.session && p3.session);
+
+  // Create group: broadcastGroupFrame("group_update") immediately precedes respond("group_create").
+  // Without a trailing newline in broadcastGroupFrame, both JSON objects concatenate and drop the RPC reply.
+  const created = await call("group_create", {
+    name: "Launch Squad",
+    memberPersonaIds: ["default", "researcher"],
+    defaultPersonaId: "default",
+  });
+  assert.equal(created.type, "group_create");
+  assert.equal(created.group.name, "Launch Squad");
+  assert.deepEqual(created.group.memberPersonaIds, ["default", "researcher"]);
+  assert.ok(pushes.some((p) => p.type === "group_update" && p.group?.id === created.group.id));
+
+  // Update group: both broadcast and RPC response use type "group_update", and groupId never collides with RPC id.
+  const updated = await call("group_update", {
+    groupId: created.group.id,
+    memberPersonaIds: ["default", "researcher", "writer"],
+  });
+  assert.equal(updated.type, "group_update");
+  assert.deepEqual(updated.group.memberPersonaIds, ["default", "researcher", "writer"]);
+
+  // Read group: groupId never collides with RPC id.
+  const read = await call("group_read", { groupId: created.group.id });
+  assert.equal(read.type, "group_read");
+  assert.equal(read.group.id, created.group.id);
+
+  // Mark read: broadcastGroupFrame("group_activity") precedes respond("ok").
+  const marked = await call("group_mark_read", { groupId: created.group.id });
+  assert.equal(marked.type, "ok");
+
+  // Delete group: broadcastGroupFrame("group_deleted") precedes respond("ok").
+  const deleted = await call("group_delete", { groupId: created.group.id });
+  assert.equal(deleted.type, "ok");
+  assert.ok(pushes.some((p) => p.type === "group_deleted" && p.id === created.group.id));
 });

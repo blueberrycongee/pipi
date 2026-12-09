@@ -238,8 +238,10 @@ export interface ComposerStore {
   send: (mode?: "steer" | "followUp") => Promise<unknown>;
   stop: () => Promise<unknown>;
   renderLeftPickers?: (dismissMenus: () => void) => JSX.Element;
-  renderPermissionPicker?: (dismissMenus: () => void) => JSX.Element;
+  renderPermissionPicker?: (dismissMenus: () => void) => JSX.Element | null;
   renderExtensionPrompt?: () => JSX.Element;
+  placeholder?: () => string;
+  disableDocMention?: boolean;
   replyTarget?: () => PipReplyTarget | undefined;
   clearReplyTarget?: () => void;
   inputTestID?: string;
@@ -578,7 +580,7 @@ function useDocMention(
   const selected = signal(0);
   const keyed = signal(0, { equals: false });
   const dismissedStart = signal<number | undefined>(undefined);
-  const input = computed(() => (s.isFocused() && !slashOpen() ? readDocMention(s.draft(), caretPos()) : undefined));
+  const input = computed(() => (!s.disableDocMention && s.isFocused() && !slashOpen() ? readDocMention(s.draft(), caretPos()) : undefined));
   const rows = computed<DocMentionRow[]>(() => {
     const asked = input();
     if (!asked || asked.start === dismissedStart()) return [];
@@ -1504,6 +1506,7 @@ export function Composer(props?: {
     if (s.docs().length) return tr("Say what to do with it, or just send", "说说要怎么处理，或直接发送");
     if (questionOpen()) return tr("Queue a follow-up…", "排队发送后续消息…");
     if (replyTarget()) return tr("Reply…", "回复…");
+    if (s.placeholder) return s.placeholder();
     const persona = personaName();
     if (persona) return tf("Message {persona}…", "给 {persona} 发消息…", {"persona": persona});
     if (s.running()) return tf("Steer {name}…", "引导 {name}…", {"name": name});

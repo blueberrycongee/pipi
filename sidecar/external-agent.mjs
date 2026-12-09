@@ -3215,6 +3215,7 @@ async function runCodexAppServerTurn(client, promptText, images, turnEpoch) {
     const aborted = abortRequested && !steerInterrupt;
     stream.finish(aborted ? "aborted" : "error", !aborted ? (err instanceof Error ? err.message : String(err)) : undefined);
   } finally {
+    clearAcpTrailingFlush(deferred);
     cancelAcpDialogs();
     if (codexActiveTurn === active) codexActiveTurn = undefined;
   }
@@ -3732,6 +3733,10 @@ const ACP_SUBAGENT_POLL_MS = Number(process.env.PIPI_ACP_SUBAGENT_POLL_MS) || 1_
 const ACP_SWARM_WATCH_POLL_MS = Number(process.env.PIPI_ACP_SWARM_WATCH_POLL_MS) || 30_000;
 // Quiet fallback for non-Antigravity post-settle wake turns.
 const ACP_WAKE_QUIET_MS = Number(process.env.PIPI_ACP_WAKE_QUIET_MS) || 6_000;
+// If Antigravity emits `usage_update` on trailing prose while `session/prompt` stays open
+// (e.g. a background task from an earlier turn/resume keeps the prompt alive), flush the
+// completed prose bubble promptly instead of hiding it behind `•••` until the next prompt.
+const ACP_TRAILING_TEXT_FLUSH_MS = Number(process.env.PIPI_ACP_TRAILING_TEXT_FLUSH_MS) || 1_500;
 const ACP_CONTENT_UPDATES = new Set(["user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "notice"]);
 const isFinalToolStatus = (status) => status === "completed" || status === "failed";
 
@@ -4681,6 +4686,25 @@ function acpWakeSleep(ms) {
   });
 }
 
+function clearAcpTrailingFlush(state = acpDeferred) {
+  if (!state?.trailingFlushTimer) return;
+  clearTimeout(state.trailingFlushTimer);
+  state.trailingFlushTimer = undefined;
+}
+
+function scheduleAcpTrailingFlush(state) {
+  clearAcpTrailingFlush(state);
+  if (!state || !isAntigravityAcp()) return;
+  const gen = state.generation;
+  state.trailingFlushTimer = setTimeout(() => {
+    state.trailingFlushTimer = undefined;
+    if (acpDeferred !== state || state.generation !== gen || sessionEpoch !== state.epoch || abortRequested) return;
+    if (state.replyOpen || !state.stream.hasTrailingText()) return;
+    state.stream.checkpoint({ keepOpenTools: true });
+  }, ACP_TRAILING_TEXT_FLUSH_MS);
+  state.trailingFlushTimer.unref?.();
+}
+
 function bumpAcpDeferred() {
   if (!acpDeferred) return;
   acpDeferred.generation += 1;
@@ -4882,6 +4906,7 @@ async function runAcpWakeTurn(epoch) {
     peerDeadMessage: undefined,
     bump: undefined,
     onSteer: undefined,
+    trailingFlushTimer: undefined,
   };
   acpWakeTurn = { epoch, stream };
   acpDeferred = deferred;
@@ -5581,9 +5606,13 @@ function handleAcpUpdate(u, params = undefined) {
   if (!replaying && !acpStream && !isStrayAskQuestionUpdate && !qoderSuppressedFrame && ACP_CONTENT_UPDATES.has(kind)) ensureAcpWakeTurn();
   if (kind === "user_message_chunk") {
     // agy echoes the prompt as it takes it: what came before the echo is a turn it ran while idle.
-    if (!replaying) acpStream?.split();
+    if (!replaying) {
+      clearAcpTrailingFlush();
+      acpStream?.split();
+    }
   } else if (kind === "agent_thought_chunk") {
     if (!replaying && !qoderSuppressedFrame) {
+      clearAcpTrailingFlush();
       acpStream?.thinkDelta(textOf(u.content));
       if (acpDeferred) {
         acpDeferred.swarmWaiting = false;
@@ -5593,6 +5622,7 @@ function handleAcpUpdate(u, params = undefined) {
     }
   } else if (kind === "agent_message_chunk") {
     if (!replaying && !qoderSuppressedFrame) {
+      clearAcpTrailingFlush();
       const contentList = Array.isArray(u.content) ? u.content : u.content ? [u.content] : [];
       let handledText = "";
       for (const item of contentList) {
@@ -5630,6 +5660,7 @@ function handleAcpUpdate(u, params = undefined) {
       });
     }
     if (!replaying && !qoderSuppressedFrame) {
+      clearAcpTrailingFlush();
       const toolLabel = canonicalPipiToolName(u.name) || canonicalPipiToolName(u.title) || acpInferenceToolName(u) || u.title || u.kind || "tool";
       acpStream?.toolStart(id, toolLabel, acpToolArgs(u), {
         kind: u.kind,
@@ -5676,6 +5707,7 @@ function handleAcpUpdate(u, params = undefined) {
       });
     }
     if (!replaying && !qoderSuppressedFrame) {
+      clearAcpTrailingFlush();
       acpStream?.toolMeta?.(id, {
         ...(u.kind !== undefined ? { kind: u.kind } : {}),
         ...(u.title !== undefined ? { title: u.title } : {}),
@@ -5740,11 +5772,17 @@ function handleAcpUpdate(u, params = undefined) {
     }
     if (acpDeferred && isAntigravityAcp()) {
       acpDeferred.replyOpen = false;
-      // When a reply finishes while another background tool is still running,
-      // checkpoint the reply now so it stays visible as a distinct answer when
-      // the later wake streams in the same run.
-      if (acpDeferred.promptSettled && acpDeferred.stream.hasTrailingText() && hasAcpDeferredWork(acpDeferred)) {
-        acpDeferred.stream.checkpoint({ keepOpenTools: true });
+      clearAcpTrailingFlush(acpDeferred);
+      // When a reply finishes while background work is still running — even if
+      // `agy` keeps `session/prompt` open (`!promptSettled`) — checkpoint the
+      // trailing prose immediately so Super Agent / IM bubbles appear right away
+      // instead of hiding behind `•••` until the next user message flushes them.
+      if (acpDeferred.stream.hasTrailingText()) {
+        if (hasAcpDeferredWork(acpDeferred)) {
+          acpDeferred.stream.checkpoint({ keepOpenTools: true });
+        } else if (!acpDeferred.promptSettled) {
+          scheduleAcpTrailingFlush(acpDeferred);
+        }
       }
       bumpAcpDeferred();
     }
@@ -6236,6 +6274,7 @@ async function runAcpTurn(bin, promptText, images = [], turnEpoch = sessionEpoch
     peerDeadMessage: undefined,
     bump: undefined,
     onSteer: undefined,
+    trailingFlushTimer: undefined,
   };
   acpDeferred = deferred;
   acpStream = stream;
@@ -6322,6 +6361,7 @@ async function runAcpTurn(bin, promptText, images = [], turnEpoch = sessionEpoch
       res = step.result;
       break;
     }
+    clearAcpTrailingFlush(deferred);
     deferred.onSteer = undefined;
     const stopReason = abortRequested ? "aborted" : ACP_STOP_REASONS[res?.stopReason] || "stop";
     stream.usageSummary(acpPromptPart(res?.usage));
@@ -6369,6 +6409,7 @@ async function runAcpTurn(bin, promptText, images = [], turnEpoch = sessionEpoch
     clearAcpBackground();
     stream.finish(aborted ? "aborted" : "error", !aborted ? (err instanceof Error ? err.message : String(err)) || acpStderrTail() : undefined);
   } finally {
+    clearAcpTrailingFlush(deferred);
     cancelAcpDialogs();
     if (acpDeferred === deferred) acpDeferred = undefined;
     if (acpStream === stream) acpStream = undefined;
