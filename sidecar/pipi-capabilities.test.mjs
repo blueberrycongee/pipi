@@ -44,7 +44,8 @@ test("buildMcpInstructions returns compact role-scoped instructions and omits wh
   }
 
   assert.ok(persona.includes("persona_create") && persona.includes("persona_update") && persona.includes("message_edit") && persona.includes("automations"));
-  assert.ok(!coding.includes("message_edit") && !coding.includes("persona_create"), "coding role does not advertise Super Agent-only tools");
+  assert.ok(persona.includes("SQL-first memory") && persona.includes("`list`") && persona.includes("remember") && persona.includes("forget"), "persona instructions teach SQL-first memory");
+  assert.ok(!coding.includes("message_edit") && !coding.includes("persona_create") && !coding.includes("SQL-first memory"), "coding role does not advertise Super Agent-only tools");
   assert.ok(external.includes("persona_create") && external.includes("automations") && !external.includes("message_edit"));
 });
 
@@ -58,6 +59,7 @@ test("single-source capability texts cover all native pipi media and document su
   assert.ok(PRESENT_FILES_DESCRIPTION.includes("raw file path"), "present_files discourages printing raw paths alone");
   assert.ok(PERSONA_MEDIA_GUIDANCE.includes("raw file path"), "persona media guidance discourages printing raw paths alone");
   assert.ok(CAPABILITIES_HELP.includes("persona_create") && CAPABILITIES_HELP.includes("automations") && CAPABILITIES_HELP.includes("attachments"));
+  assert.ok(CAPABILITIES_HELP.includes("SQL-first long-term memory") && CAPABILITIES_HELP.includes("`list` pages structured memories") && CAPABILITIES_HELP.includes("`forget` archives"), "capabilities guide documents the memory tool");
 });
 
 test("codexExecArgs injects developer_instructions before resume and stdin marker only when set", () => {

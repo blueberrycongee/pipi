@@ -120,11 +120,11 @@ test("an imported bot lands as a lazy Super Agent, and importing it twice is one
   const persona = fs.readFileSync(path.join(dir, "PERSONA.md"), "utf8");
   assert.ok(persona.startsWith("# Codex\n"));
   assert.match(persona, /Be genuinely helpful\./);
-  const memory = fs.readFileSync(path.join(dir, "MEMORY.md"), "utf8");
-  assert.equal(memory, IMPORT.memoryBody);
-  for (const file of ["PERSONA.md", "MEMORY.md"]) {
-    assert.equal(fs.statSync(path.join(dir, file)).mode & 0o777, 0o600, `${file} is owner-only`);
-  }
+  assert.equal(fs.existsSync(path.join(dir, "MEMORY.md")), false, "imports no longer materialize a MEMORY.md template");
+  assert.equal(fs.statSync(path.join(dir, "PERSONA.md")).mode & 0o777, 0o600, "PERSONA.md is owner-only");
+  const importedMemories = (await ctrl.call("tool", { name: "memory", args: { action: "list", personaId: "codex", query: "Timezone" } })).result;
+  assert.equal(importedMemories.total, 1);
+  assert.ok(importedMemories.memories[0]?.content.includes("Asia/Shanghai"), "memoryBody lands directly in memory.sqlite");
 
   const again = await ctrl.call("persona_import", { input: IMPORT });
   assert.equal(again.created, false, "the same bot is never two Super Agents");

@@ -634,6 +634,51 @@ test("Pip SMS bubbles display malformed strong emphasis edge whitespace as bold 
   expect(showsInChat(app, "final 验收")).toBe(true);
 });
 
+test("Pip SMS bubbles render issue-8 tables as cells in both exact and lazy-list forms", async () => {
+  const table = [
+    "| 模块 | 工作内容 | 产物 | 状态 |",
+    "| --- | --- | --- | --- |",
+    "| 网页 | 提取正文 | `web` | 待处理 |",
+    "| 表格 | 读取工作簿 | `sheet` | 待处理 |",
+  ].join("\n");
+  const exact = ["### 分工", "", "以下是本次任务的分工。", "", table].join("\n");
+  const lazyList = ["- 以下是本次任务的分工。", table].join("\n");
+  const app = await launch({
+    "harness.scenario": "history",
+    "harness.history": JSON.stringify([
+      { role: "user", content: "show markdown tables", timestamp: 1 },
+      { role: "assistant", content: [{ type: "text", text: exact }], provider: "test", model: "test", timestamp: 2, stopReason: "stop" },
+      { role: "assistant", content: [{ type: "text", text: lazyList }], provider: "test", model: "test", timestamp: 3, stopReason: "stop" },
+    ]),
+  });
+  await app.press("id:sidebar-pip");
+  await app.waitUntil(() => app.count("text:模块") >= 2 && app.count("text:sheet") >= 2);
+
+  // The regression rendered the header, delimiter and rows as one prose line
+  // carrying literal pipes. In a table the pipes and delimiter row have no text
+  // node at all; headers and cells are separate layout boxes.
+  const allText = app.texts().join("\n");
+  expect(allText).not.toContain("| --- |");
+  expect(allText).not.toContain("| 模块 |");
+  expect(app.count("text:模块")).toBe(2);
+  expect(app.count("text:工作内容")).toBe(2);
+  expect(app.count("text:网页")).toBe(2);
+  expect(app.count("text:web")).toBe(2);
+  expect(app.count("text:sheet")).toBe(2);
+
+  const firstHeader = app.layout("text:模块 >> nth=0")!;
+  const secondHeader = app.layout("text:工作内容 >> nth=0")!;
+  expect(Math.abs(firstHeader.y - secondHeader.y)).toBeLessThanOrEqual(1);
+  expect(secondHeader.x - firstHeader.x).toBeGreaterThanOrEqual(90);
+  expect(firstHeader.width).toBeGreaterThanOrEqual(70);
+
+  const lazyHeader = app.layout("text:模块 >> nth=1")!;
+  expect(lazyHeader.hidden).toBe(false);
+  expect(lazyHeader.clipped).toBe(false);
+  const inlineCode = app.spanStyle("text:web >> nth=0");
+  expect(inlineCode.fontFamily).toContain("monospace");
+});
+
 test("inline media cards stay inside their Pip bubbles in the main pane and a narrow split", async () => {
   const tmpDir = tempDir("pipi-pip-video");
   await fs.mkdir(tmpDir, { recursive: true });

@@ -53,7 +53,7 @@ export const READ_ONLY_CONTROL_OPS = new Set([
 
 const READ_ONLY_SESSION_TOOLS = new Set(["agents_list", "workspaces_list", "sessions_list", "session_read", "devices_list"]);
 const READ_ONLY_AUTOMATION_ACTIONS = new Set(["list", "events", "help"]);
-const READ_ONLY_MEMORY_ACTIONS = new Set(["schema", "sql", "search"]);
+const READ_ONLY_MEMORY_ACTIONS = new Set(["schema", "sql", "search", "list"]);
 // Everything else — including persona_create/persona_update — mutates state and therefore requires full control.
 
 /** The minimum scope one control operation needs. `msg` may be the whole frame so wrapper RPCs stay narrow. */

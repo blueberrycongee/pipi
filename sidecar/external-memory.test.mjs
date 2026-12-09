@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { tempDir } from "../tests/node-temp.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BRIDGE = path.join(__dirname, "external-agent.mjs");
+const HOST = path.join(__dirname, "external-bridge-host.mjs");
+const execFileAsync = promisify(execFile);
 
 function startBridge(t, home, binaryPath, extraConfig = {}, extraEnv = {}) {
   const env = { ...process.env, HOME: home, PIPI_HOME: path.join(home, ".pipi"), PI_CODING_AGENT_DIR: path.join(home, "agent"), ...extraEnv };
@@ -57,6 +60,85 @@ function startBridge(t, home, binaryPath, extraConfig = {}, extraEnv = {}) {
     throw new Error(`timed out waiting for record: ${JSON.stringify(records.map((r) => r.type))}`);
   };
   return { records, request, notify, waitFor };
+}
+
+async function rssBytes(pid) {
+  try {
+    const { stdout } = await execFileAsync("ps", ["-o", "rss=", "-p", String(pid)], { timeout: 1000 });
+    const kb = Number(stdout.trim());
+    return Number.isFinite(kb) && kb > 0 ? kb * 1024 : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function startRssMonitor(pid) {
+  const state = { peakBytes: 0, samples: 0, stopped: false };
+  const loop = (async () => {
+    while (!state.stopped) {
+      const bytes = await rssBytes(pid);
+      if (bytes) {
+        state.samples++;
+        state.peakBytes = Math.max(state.peakBytes, bytes);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+  })();
+  return {
+    state,
+    async stop() {
+      state.stopped = true;
+      await loop;
+      return state;
+    },
+  };
+}
+
+async function startHost(t, home) {
+  const env = { ...process.env, HOME: home, PIPI_HOME: path.join(home, ".pipi"), PI_CODING_AGENT_DIR: path.join(home, "agent") };
+  delete env.PI_CODING_AGENT_SESSION_DIR;
+  const child = spawn(process.execPath, [HOST], { cwd: home, env, stdio: ["pipe", "pipe", "ignore"] });
+  t.after(() => child.kill());
+  let buffer = "";
+  let seq = 0;
+  const waits = new Map();
+  const frames = [];
+  let openedResolve;
+  const opened = new Promise((resolve) => {
+    openedResolve = resolve;
+  });
+  child.stdout.on("data", (chunk) => {
+    buffer += chunk;
+    for (let at = buffer.indexOf("\n"); at >= 0; at = buffer.indexOf("\n")) {
+      const line = buffer.slice(0, at);
+      buffer = buffer.slice(at + 1);
+      let frame;
+      try {
+        frame = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      frames.push(frame);
+      if (frame.type === "opened") openedResolve(frame);
+      if (frame.type !== "out" || typeof frame.line !== "string") continue;
+      try {
+        const record = JSON.parse(frame.line);
+        if (record.type === "response" && waits.has(record.id)) {
+          waits.get(record.id)(record);
+          waits.delete(record.id);
+        }
+      } catch {}
+    }
+  });
+  child.stdin.write(`${JSON.stringify({ op: "open", sessionId: "mem-host-session", config: { cwd: home, agentId: "claude", driver: "claude", runtimeMode: "full-access" } })}\n`);
+  await opened;
+  const request = (type, args = {}) =>
+    new Promise((resolve) => {
+      const id = `h${++seq}`;
+      waits.set(id, resolve);
+      child.stdin.write(`${JSON.stringify({ op: "in", sessionId: "mem-host-session", line: JSON.stringify({ id, type, ...args }) })}\n`);
+    });
+  return { child, frames, request };
 }
 
 test("persisted oversized tool output and prompt images are trimmed only in memory, never rewritten back cropped", async (t) => {
@@ -226,4 +308,137 @@ process.stdin.on("data", (chunk) => {
   assert.ok(dialog.message.length <= 1200);
   bridge.notify({ type: "extension_ui_response", id: dialog.id, confirmed: true });
   await bridge.waitFor((r) => r.type === "agent_settled");
+});
+
+test("streamed session load preserves multibyte characters split at chunk boundaries, U+2028/U+2029, blank lines, and skips a torn tail", async (t) => {
+  const home = tempDir("pipi-external-boundary-");
+  const sessionFile = path.join(home, "boundary.pipi-agent.jsonl");
+  const now = Date.now();
+  const headerLine = JSON.stringify({
+    type: "pipi_external_session",
+    version: 2,
+    id: "boundary-session",
+    driver: "claude",
+    agentId: "claude",
+    cwd: home,
+    created: now,
+    modified: now,
+  });
+  const chunkBytes = 128 * 1024;
+  const crossingRecord = (baseBytes, char, tag) => {
+    const charBytes = Buffer.byteLength(char, "utf8");
+    const build = (filler) => {
+      const text = `${"f".repeat(filler)}${char}端点-${tag}\u2028中文\u2029🚀`;
+      const line = JSON.stringify({
+        type: "message",
+        message: { role: "user", content: [{ type: "text", text }], timestamp: now + filler },
+      });
+      return { line, text };
+    };
+    const probe = build(0);
+    const charIndex = probe.line.indexOf(char);
+    const prefixBytes = Buffer.byteLength(probe.line.slice(0, charIndex), "utf8");
+    const firstCrossingResidue = chunkBytes - (charBytes - 1);
+    const filler = (firstCrossingResidue - ((baseBytes + prefixBytes) % chunkBytes) + chunkBytes) % chunkBytes;
+    const built = build(filler);
+    const builtIndex = built.line.indexOf(char);
+    const residue = (baseBytes + Buffer.byteLength(built.line.slice(0, builtIndex), "utf8")) % chunkBytes;
+    assert.ok(residue >= firstCrossingResidue, `${tag} did not land on a chunk boundary`);
+    return { ...built, residue };
+  };
+
+  const firstBase = Buffer.byteLength(headerLine) + 1;
+  const first = crossingRecord(firstBase, "中", "cjk");
+  const secondBase = firstBase + Buffer.byteLength(first.line) + 1;
+  const second = crossingRecord(secondBase, "🚀", "emoji");
+  const tornTail = `{"type":"message","message":{"role":"user","content":[{"type":"text","text":"torn"}`;
+  fs.writeFileSync(sessionFile, `${headerLine}\n${first.line}\n\n${second.line}\n${tornTail}`, { mode: 0o600 });
+
+  const bridge = startBridge(t, home, undefined, { agentId: "claude", driver: "claude" });
+  const switched = await bridge.request("switch_session", { sessionPath: sessionFile });
+  assert.equal(switched.success, true);
+  const snapshot = await bridge.request("get_messages");
+  const users = snapshot.data.messages.filter((m) => m.role === "user");
+  assert.equal(users.length, 2, "blank lines and the torn tail must not become messages");
+  assert.equal(users[0].content[0].text, first.text);
+  assert.equal(users[1].content[0].text, second.text);
+  assert.ok(users[0].content[0].text.includes("\u2028"), "U+2028 stayed inside the record");
+  assert.ok(users[0].content[0].text.includes("\u2029"), "U+2029 stayed inside the record");
+  assert.equal(users[0].content[0].text.includes("\ufffd"), false, "split CJK bytes were corrupted");
+  assert.equal(users[1].content[0].text.includes("\ufffd"), false, "split emoji bytes were corrupted");
+});
+
+test("host cold-load of a synthetic large transcript keeps RSS bounded and streaming rewrite preserves original payloads", async (t) => {
+  const home = tempDir("pipi-external-large-load-");
+  const sessionFile = path.join(home, "large-cold-load.pipi-agent.jsonl");
+  const now = Date.now();
+  const payload = `P${"L".repeat(4 * 1024 * 1024)}`;
+  const targetBytes = 32 * 1024 * 1024;
+  const headerLine = JSON.stringify({
+    type: "pipi_external_session",
+    version: 2,
+    id: "large-cold-load",
+    driver: "claude",
+    agentId: "claude",
+    cwd: home,
+    created: now,
+    modified: now,
+  });
+  let written = Buffer.byteLength(headerLine) + 1;
+  let count = 0;
+  const fd = fs.openSync(sessionFile, "w", 0o600);
+  try {
+    fs.writeSync(fd, `${headerLine}\n`);
+    while (written < targetBytes) {
+      const line = JSON.stringify({
+        type: "message",
+        message: {
+          role: "toolResult",
+          toolCallId: `large-${count}`,
+          toolName: "read",
+          content: [{ type: "text", text: payload }],
+          isError: false,
+          timestamp: now + count,
+        },
+      });
+      fs.writeSync(fd, `${line}\n`);
+      written += Buffer.byteLength(line) + 1;
+      count++;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  assert.ok(count >= 7, `synthetic transcript too small (${count} lines)`);
+
+  const host = await startHost(t, home);
+  const baseline = await rssBytes(host.child.pid);
+  const monitor = startRssMonitor(host.child.pid);
+  const switched = await host.request("switch_session", { sessionPath: sessionFile });
+  assert.equal(switched.success, true);
+  const immediate = await rssBytes(host.child.pid);
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  const settled = await rssBytes(host.child.pid);
+  const sampled = await monitor.stop();
+  const peak = Math.max(sampled.peakBytes, immediate || 0, settled || 0);
+  if (baseline !== undefined && peak && settled !== undefined) {
+    const peakDelta = peak - baseline;
+    const settledDelta = settled - baseline;
+    assert.ok(peakDelta < 80 * 1024 * 1024, `cold-load peak RSS grew ${(peakDelta / 1024 / 1024).toFixed(1)} MB for a ${(written / 1024 / 1024).toFixed(1)} MB transcript`);
+    assert.ok(settledDelta < 64 * 1024 * 1024, `post-load live RSS grew ${(settledDelta / 1024 / 1024).toFixed(1)} MB for a ${(written / 1024 / 1024).toFixed(1)} MB transcript`);
+  }
+
+  const snapshot = await host.request("get_messages");
+  const tools = snapshot.data.messages.filter((m) => m.role === "toolResult");
+  assert.equal(tools.length, count);
+  for (const tool of tools) {
+    const text = tool.content?.find((b) => b.type === "text")?.text || "";
+    assert.ok(text.length < 70_000, `large tool output stayed untrimmed in memory (${text.length})`);
+    assert.match(text, /complete output is in the session file/);
+  }
+
+  const renamed = await host.request("set_session_name", { name: "large rewrite preserves payloads" });
+  assert.equal(renamed.success, true);
+  const rewritten = fs.readFileSync(sessionFile, "utf8");
+  assert.equal(rewritten.includes("large rewrite preserves payloads"), true, "new session name was not persisted");
+  assert.equal(rewritten.split(payload).length - 1, count, "streaming rewrite did not preserve every original large payload");
 });

@@ -577,11 +577,10 @@ test("delete is protected on the default persona and removes a confirmed custom 
   const eighthCoat = app.layout("id:persona-coat-shiba")!;
   expect(seventhCoat.y).toBe(firstCoat.y);
   expect(eighthCoat.y).toBeGreaterThan(firstCoat.y);
-  // The drawer behind the layer holds PERSONA.md and MEMORY.md, so the layer
+  // The drawer behind the layer holds PERSONA.md, so the layer
   // carries no footer of file doors — and no Save, no description.
   expect(app.count("id:persona-panel-footer")).toBe(0);
   expect(app.count("id:persona-open-persona-md")).toBe(0);
-  expect(app.count("id:persona-open-memory-md")).toBe(0);
   expect(app.count("id:persona-new-conversation")).toBe(0);
   expect(app.count("id:persona-name-save")).toBe(0);
   expect(app.count("id:persona-description")).toBe(0);

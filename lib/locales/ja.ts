@@ -1076,7 +1076,6 @@ export const messages: Record<string, string> = {
   "Open Automations": "オートメーションを開く",
   "Open Documents Folder": "ドキュメントフォルダを開く",
   "Open Link": "リンクを開く",
-  "Open MEMORY.md": "MEMORY.md を開く",
   "Open Markdown File…": "Markdown ファイルを開く…",
   "Open PERSONA.md": "PERSONA.md を開く",
   "Open Settings": "設定を開く",

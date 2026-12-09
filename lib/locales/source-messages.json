@@ -1,7 +1,7 @@
 {
   "generatedBy": "scripts/extract-i18n.mjs",
   "description": "Statically extracted English source messages and their Simplified Chinese baseline. Keys are exact English source strings; values are the existing zh translation.",
-  "count": 2112,
+  "count": 2111,
   "messages": {
     "  in {place}": "  于 {place}",
     " · selection": " · 选中的内容",
@@ -1235,7 +1235,6 @@
     "Open in Split": "在分屏中打开",
     "Open Link": "打开链接",
     "Open Markdown File…": "打开 Markdown 文件…",
-    "Open MEMORY.md": "打开 MEMORY.md",
     "Open PERSONA.md": "打开 PERSONA.md",
     "Open pipi on your computer → Settings → Devices to get a code or link.": "在电脑端 pipi「设置 → 设备」获取二维码或配对链接。",
     "Open pipi to compare the code and allow it.": "打开 pipi 核对验证码并允许。",

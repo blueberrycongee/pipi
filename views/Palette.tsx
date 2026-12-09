@@ -200,7 +200,7 @@ async function sendDocToPipOrCurrentSession(path: string) {
   if (await attachDocToCurrentComposer(path)) focusComposer();
 }
 
-function openActivePersonaFile(file: "PERSONA.md" | "MEMORY.md") {
+function openActivePersonaFile(file: "PERSONA.md") {
   const persona = activePersonaSession();
   if (!persona?.cwd) return;
   void openLocalFile(`${persona.cwd.replace(/\/$/, "")}/${file}`);
@@ -335,19 +335,10 @@ export function Palette() {
         id: "persona-open-persona-md",
         label: tr("Open PERSONA.md", "打开 PERSONA.md"),
         group: contextGroup,
-        keywords: ["persona", "memory", "identity", "super agent", "md", "打开", "记忆"],
+        keywords: ["persona", "identity", "super agent", "md", "打开"],
         icon: "file",
         disabled: !activePersonaSession()?.cwd,
         run: () => openActivePersonaFile("PERSONA.md"),
-      });
-      pin({
-        id: "persona-open-memory-md",
-        label: tr("Open MEMORY.md", "打开 MEMORY.md"),
-        group: contextGroup,
-        keywords: ["persona", "memory", "super agent", "md", "打开", "记忆"],
-        icon: "fileEdit",
-        disabled: !activePersonaSession()?.cwd,
-        run: () => openActivePersonaFile("MEMORY.md"),
       });
       pin({
         id: "persona-new-automation",

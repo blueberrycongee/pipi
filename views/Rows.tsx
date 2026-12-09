@@ -84,7 +84,7 @@ import { readingSize, FONT_SIZES } from "../store/prefs";
 import { MediaGallery, MediaStreamContext, mediaZoomOptions, openMediaZoom } from "./Media";
 import { PersonaCreatedCard } from "./PersonaCreatedCard";
 import { PipMessageAdornments, PipMessageHoverActions, PipQuotePreview, pipMenuNode, pipMessageNode, registerPipMenuNode, registerPipMessageNode, SurfaceActiveContext } from "./PipAdornments";
-import { BubbleTail, PipAvatarBadge, PipBubbleView, type PipPresenceScope } from "./PipPresence";
+import { BubbleTail, PipAvatarBadge, PipBubbleView, smsOutgoingRadius, useSmsOutgoingBubbleMotion, type PipPresenceScope } from "./PipPresence";
 import { beginMeasuredPipLongPressFocus } from "./pip-focus-measure";
 import { evictProseConversation, proseClasses, ProseBlock, proseVeilUntil, switchProseConversation, type PipBubbleRow, type ProseRow } from "./Prose";
 
@@ -845,15 +845,7 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
     void deliveryLift.stop();
   });
 
-  const smsEntrance = useSmsBubbleEntrance(
-    () => props.row.id,
-    () => "right",
-    {
-      enabled: isSms,
-      skip: () => isSms() && wasSmsBubbleThrown(props.row.id, props.presence?.throwSurface),
-      traceHidden: () => isSms() && isSmsBubbleFlying(props.row.id, props.presence?.throwSurface),
-    },
-  );
+  const smsEntrance = useSmsOutgoingBubbleMotion(() => props.row.id, props.presence?.throwSurface, isSms);
 
   const hostNode = signal<ViewRef | undefined>(undefined);
   effect(() => {
@@ -873,11 +865,7 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
 
   const smsBubbleRadius = () => {
     const slot = sms();
-    if (!slot) return "rounded-2xl rounded-br-md";
-    if (slot.first && slot.last) return "rounded-[18px] rounded-br-[5px]";
-    if (slot.first) return "rounded-[18px] rounded-br-[6px]";
-    if (slot.last) return "rounded-[18px] rounded-tr-[6px] rounded-br-[5px]";
-    return "rounded-[18px] rounded-r-[6px]";
+    return slot ? smsOutgoingRadius(slot.first, slot.last) : "rounded-2xl rounded-br-md";
   };
 
   const personaScope = () => `${activePersonaId() ?? "default"}:${currentDaemonSession()?.id ?? "unattached"}`;

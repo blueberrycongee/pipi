@@ -22,7 +22,7 @@ import { backend } from "../store/backend";
 import { groupById } from "../store/groups";
 import { closeSplit, focusedPane, isSplitOpen } from "../store/split";
 import { setSidebarOpen, sidebarOpen } from "../store/prefs";
-import { LayerActive } from "../ui/motion";
+import { enableLiveRowEntrance, LayerActive, seedRowsSeen } from "../ui/motion";
 import { IconButton } from "../ui/Button";
 import { Icon } from "../ui/Icon";
 import { POPUP, PLATFORM_GLASS_REGULAR, GLASS_ISLAND_SURFACE, GLASS_ISLAND_STYLE, GLASS_ISLAND_INTERACTIVE, GLASS_REGULAR, WALLPAPER_FROST, PRESS, FOCUS_RING } from "../ui/styles";
@@ -35,8 +35,12 @@ import { PersonaAvatar } from "./PersonaAvatar";
 import { MediaGallery } from "./Media";
 import { confirmDeleteGroup } from "./GroupDelete";
 import { openDaemonSessionTab } from "../store/tabs";
-import { BubbleTail } from "./PipPresence";
-import { allocateProseConversation, evictProseConversation, PipBubbleBlocks, pipBubbleRows } from "./Prose";
+import { SurfaceActiveContext } from "./PipAdornments";
+import { PipAvatarBadge, PipBubbleView, PipTypingBubbleHandoff, SmsOutgoingBubble, type PipPresenceScope } from "./PipPresence";
+import { PipThrowLayer } from "./PipThrowLayer";
+import { allocateProseConversation, evictProseConversation, pipBubbleRows } from "./Prose";
+import { pushWave, useBubbleLag } from "../ui/bubble-lag";
+import { createSmsThrowSurface, launchSmsThrow, noteThrowFootEnd, noteThrowScrollMetrics, resetSmsThrows, setThrowPaneSize, smsThrowNetDisplacement } from "../ui/pip-throw";
 
 const MENTION_RE = /@([^\s@]{1,48})/g;
 const GROUP_CLUSTER_MS = 5 * 60_000;
@@ -101,18 +105,6 @@ function sameCluster(a: GroupMessage | undefined, b: GroupMessage | undefined) {
   return aSender === bSender && Math.abs((validTimestamp(b.at) ?? 0) - (validTimestamp(a.at) ?? 0)) <= GROUP_CLUSTER_MS;
 }
 
-function incomingRadius(first: boolean, last: boolean) {
-  if (first && last) return "rounded-[18px] rounded-bl-[5px]";
-  if (first) return "rounded-[18px] rounded-bl-[6px]";
-  if (last) return "rounded-[18px] rounded-tl-[6px] rounded-bl-[5px]";
-  return "rounded-[18px] rounded-l-[6px]";
-}
-function userRadius(first: boolean, last: boolean) {
-  if (first && last) return "rounded-[18px] rounded-br-[5px]";
-  if (first) return "rounded-[18px] rounded-br-[6px]";
-  if (last) return "rounded-[18px] rounded-tr-[6px] rounded-br-[5px]";
-  return "rounded-[18px] rounded-r-[6px]";
-}
 
 function GlassCircle(props: { testID?: string; icon: "sidebar" | "info" | "x"; label: string; shortcut?: string; onPress: () => void }) {
   return (
@@ -136,7 +128,7 @@ function GroupHeaderIdentity(props: { groupId: string; isSplit?: boolean; onPres
   const focused = () => focusedPane() === "split";
   return (
     <View class="pointer-events-none absolute inset-x-0 z-40 items-center" style={{ top: paneTopInset() + 4 }}>
-      <View class="pointer-events-auto items-center" desktop={{ windowDrag: false }}>
+      <View class="pointer-events-auto items-center gap-1.5" desktop={{ windowDrag: false }}>
         <View class="size-[52px] items-center justify-center overflow-hidden">
           <GroupAvatar testID="group-avatar" members={memberRefs(groupMembers(group()))} size={52} />
         </View>
@@ -144,7 +136,7 @@ function GroupHeaderIdentity(props: { groupId: string; isSplit?: boolean; onPres
           testID="group-manage-button"
           role="button"
           accessibilityLabel={tr("Group info", "群聊信息")}
-          class={`-mt-1.5 h-[26px] flex-row items-center gap-1 rounded-full px-2.5 ${GLASS_ISLAND_SURFACE} ${PRESS} ${FOCUS_RING} ${GLASS_ISLAND_INTERACTIVE}`}
+          class={`h-[26px] flex-row items-center gap-1 rounded-full px-2.5 ${GLASS_ISLAND_SURFACE} ${PRESS} ${FOCUS_RING} ${GLASS_ISLAND_INTERACTIVE}`}
           style={glassDuringResize(GLASS_ISLAND_STYLE)}
           onPress={props.onPress}
         >
@@ -159,52 +151,27 @@ function GroupHeaderIdentity(props: { groupId: string; isSplit?: boolean; onPres
   );
 }
 
-function GroupTextBubble(props: {
+function GroupUserBubble(props: {
   message: GroupMessage;
-  first: boolean;
-  last: boolean;
-  prose: number;
+  first: () => boolean;
+  last: () => boolean;
+  throwSurface: ReturnType<typeof createSmsThrowSurface>;
 }) {
-  const msg = props.message;
-  if (msg.role === "user") {
-    const [outer, inner] = SMS_USER_BUBBLE_CAPS;
-    const radius = userRadius(props.first, props.last);
-    return (
-      <View class={`${outer} justify-end`}>
-        <View class={inner}>
-          <View class={`relative max-w-full ${radius} bg-brand px-3.5 py-[7px]`}>
-            <Text class={`${bubbleType()} ${bubbleLeading()} text-brand-foreground`}>{msg.text}</Text>
-            <If when={props.last}>
-              <BubbleTail side="right" tone="brand" />
-            </If>
-          </View>
-        </View>
-      </View>
-    );
-  }
-  const bubbles = pipBubbleRows({ id: msg.id, text: msg.text, at: msg.at }, props.prose);
+  const [outer, inner] = SMS_USER_BUBBLE_CAPS;
   return (
-    <View class="gap-[1.5px]">
-      <Each of={bubbles} key={(bubble) => bubble.id}>
-        {(bubbleRef) => {
-          const bubble = bubbleRef();
-          const first = props.first && bubble.first;
-          const last = props.last && bubble.last;
-          const [outer, inner] = pipBubbleCaps(bubble.wide);
-          return (
-            <View class={`${outer} justify-start`}>
-              <View class={inner}>
-                <View class={`relative max-w-full ${incomingRadius(first, last)} bg-sms-incoming px-3.5 py-[7px]`}>
-                  <PipBubbleBlocks row={bubble} />
-                  <If when={last}>
-                    <BubbleTail side="left" tone="sms-incoming" />
-                  </If>
-                </View>
-              </View>
-            </View>
-          );
-        }}
-      </Each>
+    <View class={`${outer} justify-end`}>
+      <View class={inner}>
+        <SmsOutgoingBubble
+          testID="group-user-bubble"
+          rowId={() => props.message.id}
+          first={props.first}
+          last={props.last}
+          surface={props.throwSurface}
+          selectable
+        >
+          <Text class={`${bubbleType()} ${bubbleLeading()} text-brand-foreground`}>{props.message.text}</Text>
+        </SmsOutgoingBubble>
+      </View>
     </View>
   );
 }
@@ -213,14 +180,22 @@ function GroupTimelineMessage(props: {
   message: GroupMessage;
   messages: () => readonly GroupMessage[];
   prose: number;
+  throwSurface: ReturnType<typeof createSmsThrowSurface>;
+  surfaceActive: () => boolean;
 }) {
   const msg = props.message;
-  const all = props.messages();
-  const index = all.findIndex((row) => row.id === msg.id);
-  const previous = index > 0 ? all[index - 1] : undefined;
-  const next = index >= 0 && index + 1 < all.length ? all[index + 1] : undefined;
-  const first = !sameCluster(previous, msg);
-  const last = !sameCluster(msg, next);
+  const index = computed(() => props.messages().findIndex((row) => row.id === msg.id));
+  const previous = computed(() => {
+    const at = index();
+    return at > 0 ? props.messages()[at - 1] : undefined;
+  });
+  const next = computed(() => {
+    const at = index();
+    const rows = props.messages();
+    return at >= 0 && at + 1 < rows.length ? rows[at + 1] : undefined;
+  });
+  const first = computed(() => !sameCluster(previous(), msg));
+  const last = computed(() => !sameCluster(msg, next()));
   const media = attachmentItems(msg);
   const sender = () => msg.senderName || msg.senderPersonaId || tr("Member", "成员");
   const openSender = () => {
@@ -231,55 +206,100 @@ function GroupTimelineMessage(props: {
   };
   const senderProfile = () => personaProfile(msg.senderPersonaId);
   const incoming = msg.role !== "user";
+  const lag = useBubbleLag(() => msg.id, props.throwSurface, props.surfaceActive);
+
+  const presence: PipPresenceScope = {
+    personaId: () => msg.senderPersonaId,
+    isPersona: () => true,
+    personaName: sender,
+    avatar: () => senderProfile()?.avatar,
+    coat: () => senderProfile()?.coat as never,
+    mood: () => "idle",
+    active: () => false,
+    hasRows: () => true,
+    interactive: () => false,
+    throwSurface: props.throwSurface,
+    onAvatarPress: openSender,
+    avatarAccessibilityLabel: () => tf("Open {name}", "打开{name}", { name: sender() }),
+  };
+
+  const bubbleRows = computed(() =>
+    pipBubbleRows({ id: msg.id, text: msg.text, at: msg.at }, props.prose).map((row) => ({
+      ...row,
+      first: row.first && first(),
+      last: row.last && last(),
+      pip: {
+        ...row.pip,
+        lead: row.pip.lead && first(),
+        tail: row.pip.tail && last(),
+      },
+    })),
+  );
+
   return (
-    <View testID={`group-message-${msg.id}`} class={`${first ? "pt-3.5" : "pt-[3px]"} ${incoming ? "" : "items-end"}`}>
+    <View
+      testID={`group-message-${msg.id}`}
+      class={`${first() ? "pt-3.5" : "pt-[3px]"} ${incoming ? "" : "items-end"}`}
+      style={{ transform: [{ translateY: lag }] }}
+    >
       <If when={media.length > 0}>
-        <View class={`${incoming ? "pl-7" : ""} pb-1.5`}>
+        <View class={`${incoming ? "pl-10" : ""} pb-1.5`}>
           <MediaGallery items={media} compact align={incoming ? "start" : "end"} />
         </View>
       </If>
       <If
         when={incoming}
-        else={<GroupTextBubble message={msg} first={first} last={last} prose={props.prose} />}
+        else={<GroupUserBubble message={msg} first={first} last={last} throwSurface={props.throwSurface} />}
       >
-        <View class="flex-row items-end">
-          <View class="w-7 shrink-0 items-start pb-0.5">
-            <If when={last}>
-              <View
-                role={msg.senderPersonaId ? "button" : undefined}
-                class={`size-6 items-center justify-center overflow-hidden rounded-full bg-sunken ${msg.senderPersonaId ? `${PRESS} ${FOCUS_RING}` : ""}`}
-                onPress={openSender}
-                accessibilityLabel={tf("Open {name}", "打开{name}", { name: sender() })}
-              >
-                <PersonaAvatar avatar={() => senderProfile()?.avatar} coat={() => senderProfile()?.coat as never} size={senderProfile()?.avatar ? 24 : 18} framed={Boolean(senderProfile()?.avatar)} />
+        <View class="min-w-0 flex-1 items-start">
+          <If when={first()}>
+            <Text class={`pb-[3px] pl-11 ${uiType("xs")} text-muted-foreground`}>{sender()}</Text>
+          </If>
+          <Each of={bubbleRows()} key={(row) => row.id}>
+            {(rowRef) => (
+              <View class="py-[1.5px]">
+                <PipBubbleView row={rowRef()} presence={presence} />
               </View>
-            </If>
-          </View>
-          <View class="min-w-0 flex-1 items-start">
-            <If when={first}>
-              <Text class={`pb-[3px] pl-1 ${uiType("xs")} text-muted-foreground`}>{sender()}</Text>
-            </If>
-            <GroupTextBubble message={msg} first={first} last={last} prose={props.prose} />
-          </View>
+            )}
+          </Each>
         </View>
       </If>
     </View>
   );
 }
 
-function GroupTypingRow(props: { groupId: string }) {
+function GroupTypingRow(props: { groupId: string; surfaceActive: () => boolean }) {
   const group = () => groupById(props.groupId);
   const responder = computed(() => personaProfile(group()?.respondingPersonaId));
+  const name = () => responder()?.title ?? group()?.respondingPersonaId ?? tr("Member", "成员");
+  const openResponder = () => {
+    const personaId = group()?.respondingPersonaId;
+    if (!personaId) return;
+    void ensurePersonalAgent(personaId).then((daemonId) => {
+      if (daemonId) openDaemonSessionTab(daemonId, { newTab: false });
+    });
+  };
+  const presence: PipPresenceScope = {
+    personaId: () => group()?.respondingPersonaId,
+    isPersona: () => true,
+    personaName: name,
+    avatar: () => responder()?.avatar,
+    coat: () => responder()?.coat as never,
+    mood: () => "idle",
+    active: props.surfaceActive,
+    hasRows: () => true,
+    interactive: () => false,
+    onAvatarPress: openResponder,
+    avatarAccessibilityLabel: () => tf("Open {name}", "打开{name}", { name: name() }),
+  };
   return (
-    <View testID="group-typing" class="flex-row items-end pt-[3px]" accessibilityLabel={tr("Typing", "正在输入")}>
-      <View class="w-7 shrink-0 items-start pb-0.5">
-        <View class="size-6 items-center justify-center overflow-hidden rounded-full bg-sunken">
-          <PersonaAvatar avatar={() => responder()?.avatar} coat={() => responder()?.coat as never} size={responder()?.avatar ? 24 : 18} framed={Boolean(responder()?.avatar)} />
-        </View>
+    <View testID="group-typing" class={`flex-row items-end gap-3 pt-[3px] ${group()?.respondingState === "queued" ? "opacity-70" : ""}`} accessibilityLabel={`${name()}: ${tr("Typing", "正在输入")}`}>
+      <View class="w-7 shrink-0 pb-0.5">
+        <PipAvatarBadge presence={presence} rowId={() => `group-typing:${props.groupId}`} />
       </View>
-      <View class={`relative max-w-full rounded-[17px] rounded-bl-[5px] bg-sms-incoming px-3 py-1.5 ${group()?.respondingState === "queued" ? "opacity-70" : ""}`}>
-        <Text class={`${bubbleType()} leading-none text-muted-foreground`}>•••</Text>
-        <BubbleTail side="left" tone="sms-incoming" />
+      <View class="min-w-0 flex-1 items-start">
+        <Text class={`pb-[3px] pl-1 ${uiType("xs")} text-muted-foreground`}>{name()}</Text>
+        <PipTypingBubbleHandoff show={() => true} />
       </View>
     </View>
   );
@@ -499,11 +519,19 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
   });
   const drawerOpen = signal(false);
   const paneWidth = signal(0);
+  const paneHeight = signal(0);
   const composerHeight = signal(0);
   const mentionIndex = signal(0);
   const error = signal("");
   const prose = allocateProseConversation();
-  cleanup(() => evictProseConversation(prose));
+  const throwSurface = createSmsThrowSurface(`group:${props.groupId}:${splitPane ? "split" : "primary"}`);
+  cleanup(() => {
+    evictProseConversation(prose);
+    resetSmsThrows(throwSurface);
+  });
+  seedRowsSeen(untracked(visibleMessages).flatMap((message) =>
+    message.role === "user" ? [message.id] : [message.id, ...pipBubbleRows({ id: message.id, text: message.text, at: message.at }, prose).map((row) => row.id)],
+  ));
   let scroller: ScrollRef | undefined;
   let composerInput: InputRef | undefined;
 
@@ -521,13 +549,34 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
   const contentWidth = computed(() => Math.max(0, paneWidth() - 48));
   const docked = computed(() => drawerOpen() && !splitPane && paneWidth() >= 820);
 
+  effect(() => {
+    setThrowPaneSize(paneWidth(), paneHeight(), throwSurface, 24);
+  });
+  effect(() => {
+    noteThrowFootEnd(composerHeight() + 12, throwSurface);
+  });
+
   const scrollEnd = (animated = true) => {
     queueMicrotask(() => scroller?.scrollToEnd({ animated }));
   };
+  let waveRows = untracked(visibleMessages);
   effect(() => {
-    void renderedMessages().length;
+    const rows = renderedMessages();
     void responding();
     void composerHeight();
+    untracked(() => {
+      if (surfaceVisible()) {
+        const known = new Set(waveRows.map((row) => row.id));
+        for (const message of rows) {
+          if (known.has(message.id)) continue;
+          const index = rows.findIndex((row) => row.id === message.id);
+          const above = rows.slice(Math.max(0, index - 25), index).map((row) => row.id).reverse();
+          const gap = message.role === "user" ? (smsThrowNetDisplacement(message.id, throwSurface) ?? 56) : 64;
+          pushWave(above, gap, throwSurface);
+        }
+      }
+      waveRows = rows;
+    });
     scrollEnd(true);
   });
 
@@ -561,8 +610,17 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
     error.set("");
     sending.set(true);
     const mentions = parseMentions(body, groupMembers(untracked(group)));
+    const before = new Set(untracked(visibleMessages).map((message) => message.id));
     try {
       await sendGroupMessageAction(props.groupId, body, mentions.length ? mentions : undefined, attachments.length ? attachments : undefined);
+      const after = untracked(visibleMessages);
+      const landed =
+        [...after].reverse().find((message) => !before.has(message.id) && message.role === "user" && message.text === body) ??
+        [...after].reverse().find((message) => message.role === "user" && message.text === body);
+      if (landed && body && attachments.length === 0) {
+        enableLiveRowEntrance();
+        launchSmsThrow(landed.id, body, { surface: throwSurface });
+      }
       clearComposer();
       scrollEnd(true);
     } catch (cause) {
@@ -611,6 +669,7 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
     inputLabel: tr("Message group", "给群聊发消息"),
     sendTestID: "group-send",
     autoFocus: true,
+    throwSurface,
   };
 
   const mentionQuery = computed(() => {
@@ -690,6 +749,17 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
     return rows;
   };
 
+  const smsSlotOf = (rowId: string) => {
+    const rows = renderedMessages();
+    const index = rows.findIndex((message) => message.id === rowId && message.role === "user");
+    if (index < 0) return undefined;
+    const message = rows[index];
+    return {
+      first: !sameCluster(index > 0 ? rows[index - 1] : undefined, message),
+      last: !sameCluster(message, index + 1 < rows.length ? rows[index + 1] : undefined),
+    };
+  };
+
   const transcript = (
     <Scroll
       ref={(node: ScrollRef | undefined) => {
@@ -697,6 +767,7 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
       }}
       testID="group-transcript"
       class="min-h-0 flex-1"
+      onScroll={(e) => noteThrowScrollMetrics(e.offset.y, e.contentSize.height, e.size.height, throwSurface)}
       contentClass="grow"
       contentStyle={{
         paddingTop: topVeilHeight(true) + paneTopInset(),
@@ -719,11 +790,11 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
               </View>
             );
           }
-          return <GroupTimelineMessage message={row.message} messages={renderedMessages} prose={prose} />;
+          return <GroupTimelineMessage message={row.message} messages={renderedMessages} prose={prose} throwSurface={throwSurface} surfaceActive={surfaceVisible} />;
         }}
       </Each>
       <If when={responding() && surfaceVisible()}>
-        <GroupTypingRow groupId={props.groupId} />
+        <GroupTypingRow groupId={props.groupId} surfaceActive={surfaceVisible} />
       </If>
       <View class="h-2" />
     </Scroll>
@@ -827,20 +898,26 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
 
   return (
     <LayerActive.Provider value={surfaceVisible}>
-    <View
-      testID="group-chat"
-      class={`flex-1 flex-row ${wallpaper() && WALLPAPER_FROST ? "bg-background/88 dark:bg-background/82" : "bg-background"}`}
-      onLayout={(e) => paneWidth.set(e.bounds.size.width)}
-      onContextMenu={(e) => openMenu(e.pagePosition)}
-    >
-      <View class="relative min-w-0 flex-1">
-        {transcript}
-        {header}
-        {composerLayer}
-        {overlayDrawer}
-      </View>
-      {dockedDrawer}
-    </View>
+      <SurfaceActiveContext.Provider value={{ key: prose, active: surfaceVisible }}>
+        <View
+          testID="group-chat"
+          class={`flex-1 flex-row ${wallpaper() && WALLPAPER_FROST ? "bg-background/88 dark:bg-background/82" : "bg-background"}`}
+          onLayout={(e) => {
+            paneWidth.set(e.bounds.size.width);
+            paneHeight.set(e.bounds.size.height);
+          }}
+          onContextMenu={(e) => openMenu(e.pagePosition)}
+        >
+          <View class="relative min-w-0 flex-1">
+            {transcript}
+            {header}
+            <PipThrowLayer surface={throwSurface} smsSlotOf={smsSlotOf} />
+            {composerLayer}
+            {overlayDrawer}
+          </View>
+          {dockedDrawer}
+        </View>
+      </SurfaceActiveContext.Provider>
     </LayerActive.Provider>
   );
 }

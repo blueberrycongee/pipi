@@ -3034,7 +3034,7 @@ test("connectDaemon upgrades a stale daemon even mid-run, brings sessions back i
   ui.close();
 });
 
-test("the personal agent: one per home, opens each fresh conversation with PERSONA.md and MEMORY.md, and survives a restart", async (t) => {
+test("the personal agent: one per home, opens each fresh conversation with PERSONA.md and pinned SQL memory, and survives a restart", async (t) => {
   const tmp = tempDir("pipi-daemon-persona-");
   const homeDir = path.join(tmp, "home");
   const personaDir = path.join(homeDir, "persona");
@@ -3065,8 +3065,7 @@ test("the personal agent: one per home, opens each fresh conversation with PERSO
   assert.equal(info.parentId, undefined);
   const persona = fs.readFileSync(path.join(personaDir, "PERSONA.md"), "utf8");
   assert.match(persona, /^# Pip$/m);
-  assert.ok(fs.existsSync(path.join(personaDir, "MEMORY.md")));
-  if (process.platform !== "win32") assert.equal(fs.statSync(path.join(personaDir, "MEMORY.md")).mode & 0o077, 0);
+  assert.equal(fs.existsSync(path.join(personaDir, "MEMORY.md")), false, "new Super Agent homes no longer materialize MEMORY.md");
 
   // Pi names its file before the conversation exists: that is still a fresh conversation.
   await ctrl.waitUntil(() => ctrl.sessions.get(id)?.file);
@@ -3077,7 +3076,9 @@ test("the personal agent: one per home, opens each fresh conversation with PERSO
   await ctrl.waitUntil(async () => (await lastAnswer(id)).endsWith("echo:hello"));
   const first = await lastAnswer(id);
   assert.ok(first.startsWith("echo:<pipi-persona"), "the first chat prompt opens with the persona block");
-  assert.ok(first.includes("<persona file=\"PERSONA.md\">") && first.includes("<memory-index file=\"MEMORY.md\""));
+  assert.ok(first.includes("<persona file=\"PERSONA.md\">"));
+  assert.equal(first.includes("<memory-index"), false, "persona openings no longer embed MEMORY.md");
+  assert.equal(first.includes("MEMORY.md"), false, "persona guidance no longer teaches MEMORY.md");
   assert.ok(first.endsWith("</pipi-persona>\n\necho:hello"), "the person's words follow the block unchanged");
   assert.ok(first.includes("narrow chat-message bubbles"), "the persona prompt names the chat-bubble medium");
   assert.ok(first.includes("Texts in a natural rhythm"), "PERSONA.md asks for 1–4 short bubbles with the conclusion first");
@@ -3099,7 +3100,8 @@ test("the personal agent: one per home, opens each fresh conversation with PERSO
   assert.equal(await lastAnswer(id), "echo:echo:again");
   await assert.rejects(ctrl.call("start_session", { input: { persona: true, agentId: "pi" } }), /already runs as/);
 
-  // A fresh conversation reads the files again: what the person renamed and what Pip noted.
+  // A fresh conversation reads PERSONA.md again. A residual legacy MEMORY.md is
+  // migrated silently into SQL memory, but never embedded in the opening.
   fs.writeFileSync(path.join(personaDir, "PERSONA.md"), "# Mochi\n\nMochi is calm.\n");
   const memory = `# Memory\n\n- Jiahe prefers Chinese.\n${"- filler line for the cap\n".repeat(1000)}- the newest line\n`;
   fs.writeFileSync(path.join(personaDir, "MEMORY.md"), memory);
@@ -3110,10 +3112,11 @@ test("the personal agent: one per home, opens each fresh conversation with PERSO
   await ctrl.waitUntil(() => ctrl.sessions.get(id)?.file);
   const saved = fs.readFileSync(ctrl.sessions.get(id).file, "utf8");
   assert.ok(saved.includes('name=\\"Mochi\\"') && saved.includes("You are Mochi.") && saved.includes("Mochi is calm."));
-  assert.ok(saved.includes("Jiahe prefers Chinese."));
-  assert.ok(saved.includes(`bytes=\\"${Buffer.byteLength(memory)}\\"`), "the index says how big the file is");
-  assert.ok(!saved.includes("the newest line"), "only the head of a long MEMORY.md is handed over");
-  assert.equal(fs.readFileSync(path.join(personaDir, "MEMORY.md"), "utf8"), memory, "the file itself is never cut");
+  assert.equal(saved.includes("<memory-index"), false, "legacy MEMORY.md is never handed over as an opening index");
+  assert.equal(saved.includes("Jiahe prefers Chinese."), false, "unpinned legacy memory stays in SQL rather than the prompt");
+  assert.equal(fs.readFileSync(path.join(personaDir, "MEMORY.md"), "utf8"), memory, "the legacy file itself is never cut");
+  const migrated = await ctrl.call("tool", { name: "memory", args: { action: "list", personaId: "default", query: "Jiahe prefers Chinese" } });
+  assert.equal(migrated.result.total, 1, "the residual MEMORY.md is imported into memory.sqlite");
 
   await ctrl.call("send", { sessionId: id, message: "spawn-child:PipDelegated:echo:done-for-pip" });
   await ctrl.waitUntil(async () => (await lastAnswer(id)).includes("<pipi-message") && (await lastAnswer(id)).includes("done-for-pip"));
@@ -3419,7 +3422,7 @@ test("multiple personal agents keep isolated folders, identities, avatars and de
   if (process.platform !== "win32") {
     assert.equal(fs.statSync(novaDir).mode & 0o777, 0o700);
     assert.equal(fs.statSync(path.join(novaDir, "PERSONA.md")).mode & 0o777, 0o600);
-    assert.equal(fs.statSync(path.join(novaDir, "MEMORY.md")).mode & 0o777, 0o600);
+    assert.equal(fs.existsSync(path.join(novaDir, "MEMORY.md")), false);
   }
   assert.match(fs.readFileSync(path.join(novaDir, "PERSONA.md"), "utf8"), /^# Nova$/m);
   assert.match(fs.readFileSync(path.join(novaDir, "PERSONA.md"), "utf8"), /careful researcher/);
@@ -4392,13 +4395,16 @@ test("Pip switches engines as a singleton and launch choices reach Devin before 
   assert.equal(result.speed, "standard");
   assert.match(JSON.stringify(result.prompt), /pipi-persona/);
   assert.match(JSON.stringify(result.prompt), /Keep this identity/);
-  assert.match(JSON.stringify(result.prompt), /Remember the exact tea/);
+  assert.equal(JSON.stringify(result.prompt).includes("Remember the exact tea"), false, "unpinned legacy memory stays out of the opening");
+  assert.equal(JSON.stringify(result.prompt).includes("<memory-index"), false);
   await new Promise((resolve) => setTimeout(resolve, 1700));
   const list = (await ctrl.call("list")).sessions;
   assert.equal(list.filter((s) => s.persona).length, 1);
   assert.ok(!list.some((s) => s.id === original.id));
   assert.equal(list.find((s) => s.id === delegated.id)?.parentId, pip.id);
   assert.equal(fs.readFileSync(path.join(personaDir, "MEMORY.md"), "utf8"), "Remember the exact tea.\n");
+  const migratedTea = await ctrl.call("tool", { name: "memory", args: { action: "list", personaId: "default", query: "exact tea" } });
+  assert.equal(migratedTea.result.total, 1, "the legacy tea note migrated into SQL memory");
   await assert.rejects(ctrl.call("start_session", { input: { persona: true, replacePersona: original.id, agentId: "pi" } }), /already runs as/);
   const ext = await ctrl.call("external_token");
   const response = await fetch(ext.url, {

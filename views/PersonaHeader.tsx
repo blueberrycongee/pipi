@@ -97,8 +97,8 @@ type PersonaHeaderSession = Pick<DaemonSession, "id" | "title" | "cwd" | "person
  * What a Super Agent's identity panel holds, wherever it stands: its face and
  * coat, its name and engine on the left, the engine's models on the right, and
  * deletion — one body for the split header's popover and the window's centered
- * `PersonaSettingsModal`. Only the popover carries the PERSONA.md and MEMORY.md
- * doors: in the window, the drawer behind the layer already holds them.
+ * `PersonaSettingsModal`. Only the popover carries the PERSONA.md
+ * door: in the window, the drawer behind the layer already holds it.
  *
  * `open` is the surface it stands in (a popover or the layer): the name field is
  * seeded once per opening, and a close applies the valid draft the field's own
@@ -195,7 +195,7 @@ export function PersonaPanelContent(props: {
     Math.max(420, windowSize().height - headerTop(props.topInset) - headerHeight() - 28);
   const narrowListMaxHeight = () => Math.max(88, Math.min(144, windowSize().height - 560));
 
-  const openPersonaFile = (file: "PERSONA.md" | "MEMORY.md") => {
+  const openPersonaFile = (file: "PERSONA.md") => {
     const current = persona();
     if (!current?.id) return;
     props.onRequestClose();
@@ -331,7 +331,6 @@ export function PersonaPanelContent(props: {
         <View testID="persona-panel-footer" class="h-11 shrink-0 flex-row items-center justify-between gap-2 border-t border-border/80 px-2.5">
           <Scroll horizontal class="min-w-0 flex-1" contentClass="flex-row items-center gap-1 pr-1">
             {footerAction("persona-open-persona-md", "file", "PERSONA.md", () => openPersonaFile("PERSONA.md"))}
-            {footerAction("persona-open-memory-md", "file", "MEMORY.md", () => openPersonaFile("MEMORY.md"))}
           </Scroll>
           <If when={deletable()}>{deleteButton()}</If>
         </View>

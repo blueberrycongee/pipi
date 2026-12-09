@@ -258,9 +258,14 @@ test("memory MCP tool, indexing, persona injection, scope rules, idle close, and
     return result?.structuredContent ?? JSON.parse(result?.content?.[0]?.text || "{}");
   };
 
-  const listed = (await mcp("tools/list")).body.result.tools.map((tool) => tool.name);
+  const toolList = (await mcp("tools/list")).body.result.tools;
+  const listed = toolList.map((tool) => tool.name);
   assert.ok(listed.includes("memory"), "tools/list exposes the unified memory tool");
   assert.equal(listed.filter((name) => name === "memory").length, 1, "memory is one consolidated tool, not a family of fragments");
+  const memoryTool = toolList.find((tool) => tool.name === "memory");
+  assert.ok(memoryTool.inputSchema.properties.action.enum.includes("list"), "memory action enum exposes list");
+  for (const key of ["pinnedOnly", "includeArchived", "offset"]) assert.ok(memoryTool.inputSchema.properties[key], `memory schema exposes ${key}`);
+  assert.equal(memoryTool.inputSchema.additionalProperties, false);
 
   // 1. schema + remember/search/sql/forget closed loop.
   const schema = await memory({ action: "schema" });
@@ -299,6 +304,25 @@ test("memory MCP tool, indexing, persona injection, scope rules, idle close, and
     pinned: true,
     tags: ["preference", "tea"],
   })).memory;
+
+  const initialList = await memory({ action: "list" });
+  assert.equal(initialList.personaId, "default");
+  assert.deepEqual(initialList.stats, {
+    activeMemories: 1,
+    pinnedMemories: 1,
+    archivedMemories: 1,
+    indexedSessions: 0,
+    indexedMessages: 0,
+  });
+  assert.equal(initialList.total, 1, "archived memories stay out of the default list");
+  assert.equal(initialList.memories[0]?.id, pinned.id);
+  assert.equal(initialList.memories[0]?.pinned, 1);
+  assert.ok(initialList.memories[0]?.created_at && initialList.memories[0]?.updated_at);
+  assert.equal((await memory({ action: "list", includeArchived: true })).total, 2);
+  assert.equal((await memory({ action: "list", pinnedOnly: true })).total, 1);
+  assert.equal((await memory({ action: "list", query: "茉莉花茶" })).memories[0]?.id, pinned.id);
+  assert.equal((await memory({ action: "list", query: "茉莉花茶", kind: "preference", scope: "persona", limit: 10, offset: 0 })).total, 1);
+  assert.equal((await memory({ action: "list", query: "不存在的关键词" })).total, 0);
 
   // 2. A completed coding session is indexed and searchable in both Chinese/English and SQL.
   const started = await ctrl.call("start_session", {
@@ -340,7 +364,10 @@ test("memory MCP tool, indexing, persona injection, scope rules, idle close, and
   const personaTranscript = fs.readFileSync(ctrl.sessions.get(personaId).file, "utf8");
   assert.ok(personaTranscript.includes("<pinned-memories"), "persona opening carries the pinned block");
   assert.ok(personaTranscript.includes("用户喜欢茉莉花茶"), "pinned content is injected");
-  assert.ok(personaTranscript.includes("call the memory tool"), "opening teaches the unified memory tool");
+  assert.ok(personaTranscript.includes("memory(action:") && personaTranscript.includes("remember"), "opening teaches SQL-first remember");
+  for (const action of ["schema", "list", "search", "sql", "forget"]) assert.ok(personaTranscript.includes(action), `opening mentions memory ${action}`);
+  assert.equal(personaTranscript.includes("<memory-index"), false, "the opening no longer injects the legacy memory file");
+  assert.equal(personaTranscript.includes("MEMORY.md"), false, "the opening no longer teaches or embeds MEMORY.md");
   const legacyRows = await memory({
     action: "sql",
     sql: "SELECT COUNT(*) AS count FROM memories WHERE id LIKE 'legacy_%' AND content LIKE '%legacy migration marker%'",
@@ -348,6 +375,18 @@ test("memory MCP tool, indexing, persona injection, scope rules, idle close, and
   assert.equal(legacyRows.rows[0].count, 1, "MEMORY.md imports exactly once");
   const pinnedBytes = Number(/<pinned-memories bytes=\\"(\d+)\\"/.exec(personaTranscript)?.[1] || 0);
   assert.ok(pinnedBytes > 0 && pinnedBytes <= 4096, `pinned injection stays within 4 KB (${pinnedBytes})`);
+
+  // A later external edit is noticed by signature and folds only the new lines into SQLite.
+  fs.appendFileSync(path.join(personaDir, "MEMORY.md"), "- legacy append marker: 晚上喝咖啡\n");
+  const appended = await memory({ action: "list", query: "legacy append marker" });
+  assert.equal(appended.total, 1, "memory list warms a changed legacy file before reading");
+  assert.ok(appended.memories[0]?.content.includes("晚上喝咖啡"));
+  const legacyAfterAppend = await memory({
+    action: "sql",
+    sql: "SELECT COUNT(*) AS count FROM memories WHERE id LIKE 'legacy_%' AND (content LIKE '%legacy migration marker%' OR content LIKE '%legacy append marker%')",
+  });
+  assert.equal(legacyAfterAppend.rows[0].count, 2, "the changed legacy file imports exactly one new row");
+  assert.equal((await memory({ action: "list", query: "legacy append marker" })).total, 1, "a second warmup stays idempotent");
 
   // 4. Group user and assistant messages are indexed under group_id.
   await ctrl.call("start_session", {
@@ -365,6 +404,10 @@ test("memory MCP tool, indexing, persona injection, scope rules, idle close, and
   });
   assert.ok(groupSql.rows.some((row) => row.role === "user"));
   assert.ok(groupSql.rows.length >= 1);
+  const indexedList = await memory({ action: "list", limit: 1 });
+  assert.ok(indexedList.stats.indexedSessions >= 2, `expected indexed sessions in stats, got ${indexedList.stats.indexedSessions}`);
+  assert.ok(indexedList.stats.indexedMessages >= 4, `expected indexed messages in stats, got ${indexedList.stats.indexedMessages}`);
+  assert.ok(indexedList.stats.activeMemories >= 3, "stats remain persona-visible memory counts, not message counts");
 
   // 5. Read-only control scope can query but cannot mutate memory.
   readOnly = await connectDaemon({ home, clientScope: "read-only" });
@@ -385,9 +428,10 @@ test("memory MCP tool, indexing, persona injection, scope rules, idle close, and
   };
   const roSchema = await roCall("tool", { name: "memory", args: { action: "schema" } });
   assert.ok(roSchema.result.ddl.includes("memories"));
-  for (const action of ["search", "sql"]) {
-    const args = action === "search" ? { action, query: "group-memory-anchor" } : { action, sql: "SELECT COUNT(*) AS count FROM memories" };
-    await roCall("tool", { name: "memory", args });
+  for (const action of ["search", "sql", "list"]) {
+    const args = action === "search" ? { action, query: "group-memory-anchor" } : action === "sql" ? { action, sql: "SELECT COUNT(*) AS count FROM memories" } : { action };
+    const response = await roCall("tool", { name: "memory", args });
+    if (action === "list") assert.ok(response.result.stats && Array.isArray(response.result.memories), "read-only memory list returns the UI contract");
   }
   await assert.rejects(
     roCall("tool", { name: "memory", args: { action: "remember", title: "denied", content: "denied" } }),
@@ -411,4 +455,93 @@ test("memory MCP tool, indexing, persona injection, scope rules, idle close, and
   assert.equal(await waitPidGone(daemonPid), true, "daemon did not exit gracefully");
   assert.equal(fs.existsSync(path.join(home, "memory.sqlite-wal")), false, "shutdown left a dirty WAL");
   assert.equal(fs.existsSync(path.join(home, "memory.sqlite-shm")), false, "shutdown left a dirty SHM");
+});
+
+test("persona_delete transactionally purges that persona's SQL memories, transcripts, and FTS rows only", async (t) => {
+  const tmp = tmpDir("pipi-memory-persona-delete-");
+  const home = path.join(tmp, "home");
+  const mockBin = writeMemoryMockAgent(tmp);
+  const ctrl = await openControl(home, {
+    HOME: tmp,
+    PIPI_DAEMON_POOL: "0",
+    PIPI_MEMORY_IDLE_CLOSE_MS: "120",
+  });
+  let daemonPid;
+  t.after(async () => {
+    try { ctrl.client.close(); } catch {}
+    try {
+      if (!daemonPid) daemonPid = JSON.parse(fs.readFileSync(path.join(home, "daemon.json"), "utf8")).pid;
+      if (processAlive(daemonPid)) process.kill(daemonPid, "SIGTERM");
+      await waitPidGone(daemonPid, 2500);
+    } catch {}
+    await removeTmp(tmp);
+  });
+
+  await configureMemoryAgent(ctrl, mockBin);
+  const memory = async (args) => (await ctrl.call("tool", { name: "memory", args })).result;
+
+  await memory({ action: "remember", title: "Default keepsake", content: "default keepsake remains after ghost deletion" });
+  await memory({ action: "remember", title: "Ghost memory", content: "ghostmemory42 must disappear", personaId: "ghost" });
+  const ghostStart = await ctrl.call("start_session", {
+    input: { agentId: "pi", persona: true, personaId: "ghost", personaName: "Ghost", message: "ghostanchor42 remember this persona transcript" },
+  });
+  const ghost = ghostStart.session;
+  await ctrl.waitUntil(() => ctrl.sessions.get(ghost.id)?.status === "idle");
+  await ctrl.waitUntil(() => ctrl.sessions.get(ghost.id)?.file);
+
+  // Search once as the persona so its completed transcript has been primed into SQL.
+  const beforeSearch = await memory({ action: "search", query: "ghostanchor42", personaId: "ghost" });
+  assert.ok(beforeSearch.results.some((hit) => hit.source === "message" && hit.session_id === ghost.id), JSON.stringify(beforeSearch.results));
+
+  // A group answer carries exact sender_persona_id ownership in SQL; it must
+  // disappear with the persona even though it is not part of the persona transcript.
+  const group = (await ctrl.call("group_create", { name: "Ghost Squad", memberPersonaIds: ["default", "ghost"], defaultPersonaId: "ghost" })).group;
+  await ctrl.call("group_send", { groupId: group.id, message: "ghostgroup42 please answer" });
+  await ctrl.waitUntil(async () => {
+    const rows = await memory({ action: "sql", sql: "SELECT COUNT(*) AS count FROM indexed_messages WHERE group_id = ? AND sender_persona_id = 'ghost'", params: [group.id] });
+    return rows.rows[0].count > 0;
+  }, 10000);
+
+  const before = await memory({
+    action: "sql",
+    sql: "SELECT (SELECT COUNT(*) FROM memories WHERE persona_id = 'ghost') AS memories, (SELECT COUNT(*) FROM indexed_sessions WHERE persona_id = 'ghost') AS sessions, (SELECT COUNT(*) FROM indexed_messages WHERE session_id = ?) AS messages, (SELECT COUNT(*) FROM indexed_messages WHERE sender_persona_id = 'ghost') AS sent, (SELECT COUNT(*) FROM memories_fts WHERE memories_fts MATCH 'ghostmemory42') AS memoryFts, (SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH 'ghostanchor42') AS messageFts",
+    params: [ghost.id],
+  });
+  assert.ok(before.rows[0].memories >= 1, "seed memory exists before delete");
+  assert.ok(before.rows[0].sessions >= 1, "persona transcript session is indexed before delete");
+  assert.ok(before.rows[0].messages >= 2, "persona transcript messages are indexed before delete");
+  assert.ok(before.rows[0].sent >= 1, "persona group replies are indexed before delete");
+  assert.ok(before.rows[0].memoryFts >= 1, "memory FTS sees the seed before delete");
+  assert.ok(before.rows[0].messageFts >= 1, "message FTS sees the transcript before delete");
+
+  const deleted = await ctrl.call("persona_delete", { sessionId: ghost.id });
+  assert.equal(deleted.type, "ok");
+  assert.equal(fs.existsSync(path.join(home, "personas", "ghost")), false);
+
+  const after = await memory({
+    action: "sql",
+    sql: "SELECT (SELECT COUNT(*) FROM memories WHERE persona_id = 'ghost') AS ghostMemories, (SELECT COUNT(*) FROM memories WHERE persona_id = 'default') AS defaultMemories, (SELECT COUNT(*) FROM indexed_sessions WHERE persona_id = 'ghost') AS ghostSessions, (SELECT COUNT(*) FROM indexed_messages WHERE session_id = ?) AS ghostMessages, (SELECT COUNT(*) FROM indexed_messages WHERE sender_persona_id = 'ghost') AS ghostSent, (SELECT COUNT(*) FROM memories_fts WHERE memories_fts MATCH 'ghostmemory42') AS memoryFts, (SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH 'ghostanchor42') AS messageFts",
+    params: [ghost.id],
+  });
+  assert.deepEqual(after.rows[0], {
+    ghostMemories: 0,
+    defaultMemories: 1,
+    ghostSessions: 0,
+    ghostMessages: 0,
+    ghostSent: 0,
+    memoryFts: 0,
+    messageFts: 0,
+  });
+  assert.equal((await memory({ action: "search", query: "ghostmemory42", includeMessages: true })).results.length, 0, "no ghost memory survives FTS search");
+
+  // Recreating the same persona id must open without resurrecting the deleted memory.
+  const recreated = (await ctrl.call("start_session", {
+    input: { agentId: "pi", persona: true, personaId: "ghost", personaName: "Ghost", message: "fresh opening" },
+  })).session;
+  await ctrl.waitUntil(() => ctrl.sessions.get(recreated.id)?.status === "idle");
+  await ctrl.waitUntil(() => ctrl.sessions.get(recreated.id)?.file);
+  const transcript = fs.readFileSync(ctrl.sessions.get(recreated.id).file, "utf8");
+  assert.equal(transcript.includes("ghostmemory42"), false, "recreated persona does not inherit ghost memories");
+
+  daemonPid = JSON.parse(fs.readFileSync(path.join(home, "daemon.json"), "utf8")).pid;
 });

@@ -299,3 +299,446 @@ test("resolveRouteTarget: unmentioned busy sticky/default yields to an idle memb
   assert.equal(resolveRouteTarget(store, group.id, undefined, availability).targetPersonaId, "b");
   assert.equal(resolveRouteTarget(store, group.id, ["a"], availability).targetPersonaId, "a");
 });
+
+function writeGroupMockAgent(dir) {
+  const controlDir = path.join(dir, "control");
+  fs.mkdirSync(controlDir, { recursive: true });
+  const scriptPath = path.join(dir, "group-mock-pi.mjs");
+  const code = `#!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
+
+if (process.argv[2] === "--version") {
+  process.stdout.write("1.8.0\\n");
+  process.exit(0);
+}
+const CONTROL_DIR = ${JSON.stringify(controlDir)};
+let seq = 0;
+let messages = [];
+const sessionFile = path.join(process.cwd(), "mock-transcript.jsonl");
+let streaming = false;
+let aborted = false;
+const queued = { steering: [], followUp: [] };
+const emit = (record) => process.stdout.write(JSON.stringify(record) + "\\n");
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+function saveMessages() {
+  fs.writeFileSync(sessionFile, messages.map((message) => JSON.stringify({ type: "message", message })).join("\\n") + (messages.length ? "\\n" : ""));
+}
+
+async function callMcp(name, args) {
+  const res = await fetch(process.env.PIPI_ORCHESTRATOR_URL, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: "Bearer " + process.env.PIPI_ORCHESTRATOR_TOKEN },
+    body: JSON.stringify({ jsonrpc: "2.0", id: ++seq, method: "tools/call", params: { name, arguments: args } }),
+  });
+  return res.json();
+}
+
+function token(prompt, name) {
+  const matches = [...prompt.matchAll(new RegExp("(?:^|\\\\s)" + name + ":([^\\\\s;]+)", "g"))];
+  return matches.at(-1)?.[1];
+}
+
+async function waitRelease(name) {
+  const file = path.join(CONTROL_DIR, name);
+  const deadline = Date.now() + 10000;
+  while (!aborted && Date.now() < deadline) {
+    if (fs.existsSync(file)) return;
+    await sleep(15);
+  }
+}
+
+async function oneTurn(prompt, images = []) {
+  const user = { role: "user", content: images.length ? [{ type: "text", text: prompt }, ...images] : prompt, timestamp: Date.now() };
+  messages.push(user);
+  saveMessages();
+  emit({ type: "turn_start" });
+  emit({ type: "message_start", message: user });
+  emit({ type: "message_end", message: user });
+  if (/\\bcrash\\b/.test(prompt)) {
+    setTimeout(() => process.exit(1), 40);
+    await new Promise(() => {});
+  }
+  let reply = "echo";
+  let didHandoff = false;
+  const marker = token(prompt, "reply");
+  if (marker) reply = marker;
+  const waitToken = token(prompt, "wait");
+  const handoffTarget = token(prompt, "handoff-to");
+  const hopZero = /<pipi-group\\b[^>]*\\shop="0"/.test(prompt);
+  if (handoffTarget && hopZero) {
+    didHandoff = true;
+    let handoffMessage = "reply:" + (marker || "handoff-answer") + (waitToken ? " wait:" + waitToken : "");
+    if (prompt.includes("nest-group")) {
+      handoffMessage = /<pipi-group\\b[\\s\\S]*<\\/pipi-group>/.exec(prompt)?.[0] || handoffMessage;
+    }
+    try {
+      const result = await callMcp("session_send", { personaId: handoffTarget, message: handoffMessage });
+      if (result?.error || result?.result?.isError) reply = "handoff-call-error";
+      else reply = "<pipi-noop/>";
+    } catch (error) {
+      reply = "handoff-threw:" + String(error?.message || error).slice(0, 80);
+    }
+  } else if (prompt.includes("nest-group")) {
+    reply = "group-tags:" + ((prompt.match(/<pipi-group\\b/g) || []).length);
+  }
+  if (waitToken && !didHandoff) await waitRelease(waitToken);
+  const asst = { role: "assistant", content: [{ type: "text", text: reply }], stopReason: aborted ? "aborted" : "stop", timestamp: Date.now() };
+  messages.push(asst);
+  saveMessages();
+  emit({ type: "message_start", message: asst });
+  emit({ type: "message_end", message: asst });
+  emit({ type: "turn_end" });
+}
+
+async function run(prompt, images = []) {
+  streaming = true;
+  aborted = false;
+  emit({ type: "agent_start" });
+  let next = { text: prompt, images };
+  while (next) {
+    await oneTurn(next.text, next.images || []);
+    if (aborted) break;
+    const text = queued.steering.shift() ?? queued.followUp.shift();
+    next = text === undefined ? undefined : { text, images: [] };
+    if (next) emit({ type: "queue_update", steering: [...queued.steering], followUp: [...queued.followUp] });
+  }
+  streaming = false;
+  emit({ type: "agent_end", willRetry: false });
+  emit({ type: "agent_settled", aborted });
+}
+
+function answer(cmd) {
+  if (cmd.type === "get_state") {
+    return { sessionId: "mock", sessionFile, isStreaming: streaming, isCompacting: false, messageCount: messages.length, pendingMessageCount: queued.steering.length + queued.followUp.length, thinkingLevel: "medium", steeringMode: "one-at-a-time", followUpMode: "one-at-a-time", autoCompactionEnabled: true, model: { id: "mock-1", name: "Mock 1", api: "mock", provider: "mock", reasoning: true, input: ["text", "image"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } } };
+  }
+  if (cmd.type === "get_messages") return { messages };
+  if (cmd.type === "get_entries") return { entries: messages.map((message, i) => ({ type: "message", id: String(i), parentId: i ? String(i - 1) : null, message })), leafId: messages.length ? String(messages.length - 1) : null };
+  if (cmd.type === "abort") {
+    aborted = streaming;
+    queued.steering.length = 0;
+    queued.followUp.length = 0;
+    emit({ type: "queue_update", steering: [], followUp: [] });
+    return {};
+  }
+  if (cmd.type === "clear_queue") {
+    const cleared = { steering: [...queued.steering], followUp: [...queued.followUp] };
+    queued.steering.length = 0;
+    queued.followUp.length = 0;
+    emit({ type: "queue_update", steering: [], followUp: [] });
+    return cleared;
+  }
+  if (cmd.type === "prompt" || cmd.type === "steer" || cmd.type === "follow_up") {
+    const text = String(cmd.message ?? "");
+    if (streaming) {
+      const steer = cmd.type === "steer" || cmd.streamingBehavior === "steer";
+      (steer ? queued.steering : queued.followUp).push(text);
+      emit({ type: "queue_update", steering: [...queued.steering], followUp: [...queued.followUp] });
+      return { disposition: "queued" };
+    }
+    void run(text, Array.isArray(cmd.images) ? cmd.images : []);
+    return { disposition: "started" };
+  }
+  return {};
+}
+
+let buffer = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  for (let at = buffer.indexOf("\\n"); at !== -1; at = buffer.indexOf("\\n")) {
+    const line = buffer.slice(0, at);
+    buffer = buffer.slice(at + 1);
+    if (!line.trim()) continue;
+    let cmd;
+    try { cmd = JSON.parse(line); } catch { continue; }
+    try {
+      emit({ id: cmd.id, type: "response", command: cmd.type, success: true, data: answer(cmd) });
+    } catch (error) {
+      emit({ id: cmd.id, type: "response", command: cmd.type, success: false, error: String(error?.message || error) });
+    }
+  }
+});
+process.stdin.on("end", () => process.exit(0));
+`;
+  fs.writeFileSync(scriptPath, code, { mode: 0o755 });
+  return {
+    mockBin: scriptPath,
+    release: (name) => fs.writeFileSync(path.join(controlDir, name), "release"),
+  };
+}
+
+async function openGroupControl(homeDir, envOverrides = {}) {
+  const saved = {};
+  const env = { PIPI_DAEMON_IDLE_EXIT_MS: "5000", PIPI_DAEMON_HOME_WATCHDOG_MS: "1000", PIPI_DAEMON_POOL: "0", ...envOverrides };
+  for (const [key, value] of Object.entries(env)) {
+    saved[key] = process.env[key];
+    process.env[key] = value;
+  }
+  let client;
+  try {
+    client = await connectDaemon({ home: homeDir });
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+  let seq = 0;
+  const pending = new Map();
+  const events = [];
+  const sessions = new Map();
+  let helloResolve;
+  const hello = new Promise((resolve) => (helloResolve = resolve));
+  client.onLine((msg) => {
+    events.push(msg);
+    if (msg.type === "hello") {
+      for (const session of msg.sessions || []) sessions.set(session.id, session);
+      helloResolve(msg);
+    } else if ((msg.type === "session" || msg.type === "attach_start") && msg.session && !msg.id) {
+      sessions.set(msg.session.id, msg.session);
+    } else if (msg.type === "session_removed" && msg.sessionId) {
+      sessions.delete(msg.sessionId);
+    }
+    if (msg.id && pending.has(msg.id)) {
+      const { resolve, reject } = pending.get(msg.id);
+      pending.delete(msg.id);
+      if (msg.type === "error") reject(new Error(msg.error || "daemon error"));
+      else resolve(msg);
+    }
+  });
+  await hello;
+  const call = (type, args = {}) => new Promise((resolve, reject) => {
+    const id = `gq_${++seq}`;
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      reject(new Error(`${type} timed out`));
+    }, 8000);
+    pending.set(id, {
+      resolve: (value) => { clearTimeout(timer); resolve(value); },
+      reject: (error) => { clearTimeout(timer); reject(error); },
+    });
+    client.send({ id, type, ...args });
+  });
+  const waitUntil = async (pred, timeoutMs = 10000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const value = await pred();
+      if (value) return value;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error("Timed out waiting for condition");
+  };
+  const readMessages = async (sessionId) => (await call("tool", { name: "session_read", args: { session: sessionId, verbose: true } })).result;
+  const readGroup = async (groupId) => (await call("group_read", { groupId, limit: 200 })).group;
+  const listSessions = async () => (await call("list")).sessions;
+  return { client, call, events, sessions, waitUntil, readMessages, readGroup, listSessions };
+}
+
+async function setupGroupDaemon(t, prefix) {
+  const tmp = tempDir(prefix);
+  const homeDir = path.join(tmp, "home");
+  const { mockBin, release } = writeGroupMockAgent(tmp);
+  const ctrl = await openGroupControl(homeDir, { HOME: tmp, PI_CODING_AGENT_DIR: path.join(tmp, "agent") });
+  t.after(async () => {
+    try { await ctrl.call("shutdown_now"); } catch {}
+    ctrl.client.close();
+    try {
+      const inst = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8"));
+      process.kill(inst.pid, "SIGTERM");
+    } catch {}
+  });
+  await ctrl.call("config", {
+    agents: [{ id: "pi", name: "Pi", driver: "pi", available: true, enabled: true, binaryPath: mockBin, models: [{ id: "mock-1", name: "Mock 1", provider: "mock", input: ["text"] }], supportedRuntimeModes: ["full-access"], supportsWorktree: false }],
+    overrides: { pi: { binaryPath: mockBin } },
+    allowAgentTools: true,
+    sendScope: "all",
+    maxDepth: 2,
+    maxRunning: 8,
+    worktreeDefault: false,
+    linger: true,
+  });
+  const startPersona = async (personaId, personaName) => {
+    const started = (await ctrl.call("start_session", { input: { persona: true, personaId, personaName, agentId: "pi" } })).session;
+    await ctrl.waitUntil(() => ctrl.sessions.get(started.id)?.loaded === true);
+    return started;
+  };
+  return { tmp, ctrl, release, startPersona };
+}
+
+function groupActivityEvents(ctrl, groupId) {
+  return ctrl.events.filter((event) => event.type === "group_activity" && event.group?.id === groupId);
+}
+
+function latestGroupActivity(ctrl, groupId) {
+  return groupActivityEvents(ctrl, groupId).at(-1)?.group;
+}
+
+function sessionText(message) {
+  if (typeof message?.text === "string") return message.text;
+  if (typeof message?.content === "string") return message.content;
+  if (Array.isArray(message?.content)) return message.content.filter((block) => block?.type === "text").map((block) => block.text || "").join("\n");
+  return "";
+}
+
+async function personaUnreadCounts(ctrl) {
+  const rows = await ctrl.listSessions();
+  return new Map(rows.filter((session) => session.persona).map((session) => [session.personaId || "default", session.unreadCount || 0]));
+}
+
+test("group handoff keeps the receiving member typing after the noop sender settles, with zero 1:1 unread", async (t) => {
+  const { ctrl, release, startPersona } = await setupGroupDaemon(t, "pipi-group-handoff-idle-");
+  const alpha = await startPersona("alpha", "Alpha");
+  const beta = await startPersona("beta", "Beta");
+  await startPersona("gamma", "Gamma");
+  const created = await ctrl.call("group_create", { name: "Handoff", memberPersonaIds: ["alpha", "beta", "gamma"], defaultPersonaId: "alpha" });
+  const groupId = created.group.id;
+  ctrl.events.length = 0;
+
+  await ctrl.call("group_send", { groupId, message: "handoff-to:beta reply:handoff-answer wait:handoff-release" });
+  await ctrl.waitUntil(() => latestGroupActivity(ctrl, groupId)?.respondingPersonaId === "beta" && latestGroupActivity(ctrl, groupId)?.respondingState === "working");
+  await ctrl.waitUntil(() => ctrl.sessions.get(alpha.id)?.status === "idle");
+  await new Promise((resolve) => setTimeout(resolve, 80));
+
+  const during = latestGroupActivity(ctrl, groupId);
+  assert.equal(during?.respondingPersonaId, "beta");
+  assert.equal(during?.respondingState, "working");
+  assert.deepEqual(during?.respondingPersonaIds, ["beta"]);
+
+  release("handoff-release");
+  await ctrl.waitUntil(async () => (await ctrl.readGroup(groupId)).messages.some((message) => message.role === "assistant" && message.text.includes("handoff-answer")));
+  const finished = await ctrl.readGroup(groupId);
+  const reply = finished.messages.find((message) => message.role === "assistant" && message.text.includes("handoff-answer"));
+  assert.equal(reply.senderPersonaId, "beta");
+  assert.equal(finished.respondingPersonaId, undefined);
+  const unread = await personaUnreadCounts(ctrl);
+  assert.equal(unread.get("alpha") || 0, 0);
+  assert.equal(unread.get("beta") || 0, 0);
+  assert.equal(ctrl.sessions.get(beta.id)?.unreadCount || 0, 0);
+});
+
+test("queued group handoff is upgraded to working when flushed behind another group turn", async (t) => {
+  const { ctrl, release, startPersona } = await setupGroupDaemon(t, "pipi-group-handoff-queued-");
+  await startPersona("alpha", "Alpha");
+  await startPersona("beta", "Beta");
+  await startPersona("gamma", "Gamma");
+  const busyGroup = (await ctrl.call("group_create", { name: "Busy", memberPersonaIds: ["beta", "gamma"], defaultPersonaId: "beta" })).group;
+  const mainGroup = (await ctrl.call("group_create", { name: "Main", memberPersonaIds: ["alpha", "beta", "gamma"], defaultPersonaId: "alpha" })).group;
+  ctrl.events.length = 0;
+
+  await ctrl.call("group_send", { groupId: busyGroup.id, message: "reply:busy-answer wait:busy-release" });
+  await ctrl.waitUntil(() => latestGroupActivity(ctrl, busyGroup.id)?.respondingPersonaId === "beta");
+  await ctrl.call("group_send", { groupId: mainGroup.id, message: "handoff-to:beta reply:main-answer wait:main-release" });
+  await ctrl.waitUntil(() => {
+    const activity = latestGroupActivity(ctrl, mainGroup.id);
+    return activity?.respondingPersonaId === "beta" && activity?.respondingState === "queued";
+  });
+
+  release("busy-release");
+  await ctrl.waitUntil(() => {
+    const activity = latestGroupActivity(ctrl, mainGroup.id);
+    return activity?.respondingPersonaId === "beta" && activity?.respondingState === "working";
+  });
+  release("main-release");
+  await ctrl.waitUntil(async () => (await ctrl.readGroup(mainGroup.id)).messages.some((message) => message.role === "assistant" && message.text.includes("main-answer")));
+  const main = await ctrl.readGroup(mainGroup.id);
+  assert.equal(main.messages.find((message) => message.role === "assistant" && message.text.includes("main-answer"))?.senderPersonaId, "beta");
+  assert.equal(main.respondingPersonaId, undefined);
+  const unread = await personaUnreadCounts(ctrl);
+  assert.equal(unread.get("alpha") || 0, 0);
+  assert.equal(unread.get("beta") || 0, 0);
+});
+
+test("parallel group routes keep later members typing when the first member settles", async (t) => {
+  const { ctrl, release, startPersona } = await setupGroupDaemon(t, "pipi-group-parallel-");
+  const alpha = await startPersona("alpha", "Alpha");
+  await startPersona("beta", "Beta");
+  await startPersona("gamma", "Gamma");
+  const alphaId = alpha.id;
+  const group = (await ctrl.call("group_create", { name: "Parallel", memberPersonaIds: ["alpha", "beta", "gamma"], defaultPersonaId: "alpha" })).group;
+  ctrl.events.length = 0;
+
+  await ctrl.call("group_send", { groupId: group.id, message: "reply:alpha-answer wait:alpha-release" });
+  await ctrl.waitUntil(() => ctrl.sessions.get(alphaId)?.status === "working");
+  await ctrl.call("group_send", { groupId: group.id, message: "reply:beta-answer wait:beta-release" });
+  await ctrl.waitUntil(async () => {
+    const read = await ctrl.readGroup(group.id);
+    return read.respondingPersonaIds?.includes("alpha") && read.respondingPersonaIds?.includes("beta");
+  });
+
+  release("alpha-release");
+  await ctrl.waitUntil(async () => {
+    const read = await ctrl.readGroup(group.id);
+    return read.respondingPersonaId === "beta" && !read.respondingPersonaIds?.includes("alpha");
+  });
+  const during = await ctrl.readGroup(group.id);
+  assert.equal(during.respondingState, "working");
+
+  release("beta-release");
+  await ctrl.waitUntil(async () => {
+    const read = await ctrl.readGroup(group.id);
+    return read.messages.some((message) => message.role === "assistant" && message.text.includes("alpha-answer")) && read.messages.some((message) => message.role === "assistant" && message.text.includes("beta-answer")) && !read.respondingPersonaId;
+  });
+  const unread = await personaUnreadCounts(ctrl);
+  assert.equal(unread.get("alpha") || 0, 0);
+  assert.equal(unread.get("beta") || 0, 0);
+});
+
+test("handoff strips an already wrapped pipi-group message instead of nesting it twice", async (t) => {
+  const { ctrl, startPersona } = await setupGroupDaemon(t, "pipi-group-nested-");
+  await startPersona("alpha", "Alpha");
+  await startPersona("beta", "Beta");
+  const group = (await ctrl.call("group_create", { name: "Nested", memberPersonaIds: ["alpha", "beta"], defaultPersonaId: "alpha" })).group;
+
+  await ctrl.call("group_send", { groupId: group.id, message: "handoff-to:beta nest-group" });
+  await ctrl.waitUntil(async () => (await ctrl.readGroup(group.id)).messages.some((message) => message.text.includes("group-tags:")));
+  const read = await ctrl.readGroup(group.id);
+  const reply = read.messages.find((message) => message.text.includes("group-tags:"));
+  assert.equal(reply.text, "group-tags:1");
+  assert.equal(reply.senderPersonaId, "beta");
+});
+
+test("a 1:1 steer sent during a group turn is deferred until the group reply lands", async (t) => {
+  const { ctrl, release, startPersona } = await setupGroupDaemon(t, "pipi-group-isolation-");
+  const alpha = await startPersona("alpha", "Alpha");
+  await startPersona("beta", "Beta");
+  const group = (await ctrl.call("group_create", { name: "Isolation", memberPersonaIds: ["alpha", "beta"], defaultPersonaId: "alpha" })).group;
+  ctrl.events.length = 0;
+
+  await ctrl.call("group_send", { groupId: group.id, message: "reply:group-answer wait:group-release" });
+  await ctrl.waitUntil(() => latestGroupActivity(ctrl, group.id)?.respondingPersonaId === "alpha");
+  ctrl.client.send({ type: "in", sessionId: alpha.id, line: JSON.stringify({ id: "u1", type: "steer", message: "reply:direct-answer" }) });
+  await ctrl.waitUntil(() => ctrl.events.some((event) => {
+    if (event.type !== "out" || event.sessionId !== alpha.id || typeof event.line !== "string") return false;
+    try {
+      const record = JSON.parse(event.line);
+      return record.id === "u1" && record.type === "response" && record.data?.disposition === "queued";
+    } catch {
+      return false;
+    }
+  }));
+
+  release("group-release");
+  await ctrl.waitUntil(async () => (await ctrl.readGroup(group.id)).messages.some((message) => message.text.includes("group-answer")));
+  await ctrl.waitUntil(async () => sessionText((await ctrl.readMessages(alpha.id)).messages?.at(-1)).includes("direct-answer") || (await ctrl.readMessages(alpha.id)).lastAnswer?.includes("direct-answer"));
+
+  const groupRead = await ctrl.readGroup(group.id);
+  assert.equal(groupRead.messages.some((message) => message.text.includes("group-answer")), true);
+  assert.equal(groupRead.messages.some((message) => message.text.includes("direct-answer")), false);
+  const rows = await ctrl.readMessages(alpha.id);
+  assert.equal((rows.messages || []).some((message) => sessionText(message).includes("direct-answer")), true);
+  const listed = await ctrl.listSessions();
+  assert.ok((listed.find((session) => session.id === alpha.id)?.unreadCount || 0) > 0);
+});
+
+test("force-stopping a member clears its zombie group typing state", async (t) => {
+  const { ctrl, startPersona } = await setupGroupDaemon(t, "pipi-group-zombie-");
+  const alpha = await startPersona("alpha", "Alpha");
+  await startPersona("beta", "Beta");
+  const group = (await ctrl.call("group_create", { name: "Zombie", memberPersonaIds: ["alpha", "beta"], defaultPersonaId: "alpha" })).group;
+
+  await ctrl.call("group_send", { groupId: group.id, message: "reply:zombie-answer wait:never-release" });
+  await ctrl.waitUntil(() => latestGroupActivity(ctrl, group.id)?.respondingPersonaId === "alpha");
+  await ctrl.call("stop", { sessionId: alpha.id, force: true });
+  await ctrl.waitUntil(async () => !(await ctrl.readGroup(group.id)).respondingPersonaId);
+});

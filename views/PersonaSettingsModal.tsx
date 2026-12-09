@@ -7,7 +7,7 @@ import { PersonaPanelContent } from "./PersonaHeader";
 /**
  * The Super Agent's identity panel, over the whole window (`PersonaInfoDrawer`'s
  * gear and engine row open it): its avatar, coat, name, engine and models, and
- * deletion. PERSONA.md and MEMORY.md stay with the drawer behind it.
+ * deletion. PERSONA.md stays with the drawer behind it.
  *
  * It is the window's own layer, not the chat's floating capsule's popover: on an
  * empty welcome the capsule is not on screen at all, and over a conversation the

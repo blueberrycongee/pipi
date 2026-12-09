@@ -11,6 +11,7 @@ import {
   importLegacyMemoryMd,
   indexGroupMessage,
   indexSessionTranscript,
+  listMemories,
   listPinnedMemories,
   memoryDbPath,
   openMemoryDb,
@@ -215,6 +216,7 @@ test("importLegacyMemoryMd imports useful MEMORY.md points once and skips boiler
     "",
     "## Preferences",
     "- 用户喜欢极简回答",
+    "- (empty)",
     "- Use `node:sqlite` for the memory layer",
     "",
     "## Decisions",
@@ -234,6 +236,81 @@ test("importLegacyMemoryMd imports useful MEMORY.md points once and skips boiler
   assert.equal(rows.some((row) => row.title.includes("not a memory bullet")), false);
   assert.equal(rows.every((row) => row.scope === "persona" && row.kind === "fact"), true);
   assert.ok(rows.some((row) => row.tags.includes("legacy")));
+
+  forgetMemory(db, first.ids[0]);
+  const afterArchive = importLegacyMemoryMd(db, "pip", markdown);
+  assert.equal(afterArchive.imported, 0);
+  assert.equal(afterArchive.skipped, 3);
+  assert.notEqual(db.prepare("SELECT archived_at FROM memories WHERE id = ?").get(first.ids[0]).archived_at, null, "archived legacy rows stay archived");
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM memories WHERE persona_id = 'pip'").get().count, 3, "reimport never duplicates or resurrects");
+});
+
+test("listMemories filters, sorts, paginates, escapes LIKE terms, and reports persona-visible stats", (t) => {
+  const { db } = openTestDb(t);
+  rememberMemory(db, { id: "global-pin", title: "Global red line", content: "Always protect user data.", scope: "global", kind: "preference", tags: "core safety", pinned: true });
+  rememberMemory(db, { id: "persona-shared", title: "Shared persona fact", content: "A fact shared by the global persona.", scope: "persona", personaId: "global", kind: "fact" });
+  rememberMemory(db, { id: "persona-own", title: "中文偏好", content: "用户喜欢茉莉花茶；100%_literal must stay literal.", scope: "persona", personaId: "pip", kind: "preference", tags: "tea 中文", pinned: true });
+  rememberMemory(db, { id: "project-own", title: "Project decision", content: "pipi uses node:sqlite.", scope: "project", project: "/repo/pipi", personaId: "pip", kind: "decision" });
+  rememberMemory(db, { id: "wildcard-decoy", title: "Wildcard decoy", content: "100Xyliteral must not match an escaped wildcard query.", scope: "persona", personaId: "pip", kind: "fact" });
+  rememberMemory(db, { id: "other-persona", title: "Other secret", content: "must not leak", scope: "persona", personaId: "other", kind: "fact" });
+  rememberMemory(db, { id: "project-other-persona", title: "Other project secret", content: "must not leak across personas", scope: "project", project: "/repo/pipi", personaId: "other", kind: "decision" });
+  rememberMemory(db, { id: "archived-own", title: "Old thread", content: "archived but visible in stats", scope: "persona", personaId: "pip", kind: "thread" });
+  forgetMemory(db, "archived-own");
+  for (const [id, stamp] of [
+    ["global-pin", 100],
+    ["project-own", 200],
+    ["persona-shared", 300],
+    ["persona-own", 400],
+    ["archived-own", 500],
+    ["wildcard-decoy", 600],
+  ]) {
+    db.prepare("UPDATE memories SET updated_at = ? WHERE id = ?").run(stamp, id);
+  }
+  db.prepare("INSERT INTO indexed_sessions (session_id) VALUES (?)").run("s-list-stats");
+  db.prepare("INSERT INTO indexed_messages (id, session_id, role, text, at) VALUES (?, ?, ?, ?, ?)").run("m-list-stats", "s-list-stats", "user", "stats fixture", 1);
+
+  const firstPage = listMemories(db, { personaId: "pip", limit: 2 });
+  assert.equal(firstPage.total, 5);
+  assert.deepEqual(firstPage.memories.map((row) => row.id), ["persona-own", "global-pin"], "pinned rows lead, newest first");
+  assert.deepEqual(firstPage.stats, { activeMemories: 5, pinnedMemories: 2, archivedMemories: 1, indexedSessions: 1, indexedMessages: 1 });
+  assert.deepEqual(
+    Object.keys(firstPage.memories[0]).sort(),
+    ["archived_at", "content", "created_at", "id", "kind", "persona_id", "pinned", "project", "scope", "source_session_id", "tags", "title", "updated_at"].sort(),
+    "list rows expose exactly the plain memory columns the UI needs",
+  );
+
+  const rest = listMemories(db, { personaId: "pip", limit: 10, offset: 2 });
+  assert.deepEqual(rest.memories.map((row) => row.id), ["wildcard-decoy", "persona-shared", "project-own"], "unpinned rows sort by updated_at desc after pinned rows");
+  assert.equal(rest.total, 5);
+  assert.equal(listMemories(db, { personaId: "pip", offset: 10_000 }).memories.length, 0);
+  assert.equal(listMemories(db, { personaId: "pip", limit: 0 }).memories.length, 1, "list limits clamp upward to one row");
+  assert.equal(listMemories(db, { personaId: "pip", limit: 999 }).memories.length, 5, "list limits clamp downward to the 500-row ceiling");
+  assert.deepEqual(listMemories(db, { personaId: "pip", limit: 2, offset: -4 }).memories.map((row) => row.id), firstPage.memories.map((row) => row.id), "negative offsets clamp to zero");
+
+  const archived = listMemories(db, { personaId: "pip", includeArchived: true, limit: 20 });
+  assert.equal(archived.total, 6);
+  assert.ok(archived.memories.some((row) => row.id === "archived-own" && row.archived_at !== null));
+  assert.equal(listMemories(db, { personaId: "pip" }).memories.some((row) => row.id === "archived-own"), false);
+
+  const pinned = listMemories(db, { personaId: "pip", pinnedOnly: true });
+  assert.deepEqual(pinned.memories.map((row) => row.id).sort(), ["global-pin", "persona-own"]);
+  assert.equal(pinned.total, 2);
+  assert.deepEqual(listMemories(db, { personaId: "pip", kind: "preference" }).memories.map((row) => row.id).sort(), ["global-pin", "persona-own"]);
+  assert.deepEqual(listMemories(db, { personaId: "pip", scope: "project" }).memories.map((row) => row.id), ["project-own"]);
+  assert.deepEqual(listMemories(db, { personaId: "pip", scope: "global" }).memories.map((row) => row.id), ["global-pin"]);
+
+  assert.deepEqual(listMemories(db, { personaId: "pip", query: "茉莉花茶" }).memories.map((row) => row.id), ["persona-own"]);
+  assert.deepEqual(listMemories(db, { personaId: "pip", query: "protect data" }).memories.map((row) => row.id), ["global-pin"]);
+  assert.deepEqual(listMemories(db, { personaId: "pip", query: "tea" }).memories.map((row) => row.id), ["persona-own"], "tags participate in keyword filtering");
+  const wildcard = listMemories(db, { personaId: "pip", query: "100%_literal" });
+  assert.deepEqual(wildcard.memories.map((row) => row.id), ["persona-own"], "LIKE wildcards are literal in list queries");
+  assert.equal(listMemories(db, { personaId: "pip", query: "茉莉花茶 no-such-term" }).total, 0, "multiple keywords are conjunctive");
+  assert.deepEqual(listMemories(db, { personaId: "pip", query: "no such memory" }).stats, firstPage.stats, "stats describe the visible memory range rather than the query result");
+
+  assert.equal(listMemories(db, { personaId: "other", query: "secret" }).total, 2, "the owning persona can list its own rows");
+  assert.equal(listMemories(db, { personaId: "pip", query: "secret" }).total, 0, "other personas' rows never leak into pip's list");
+  assert.throws(() => listMemories(db, { personaId: "pip", kind: "other" }), /kind must be one of/);
+  assert.throws(() => listMemories(db, { personaId: "pip", scope: "workspace" }), /scope must be one of/);
 });
 
 test("indexSessionTranscript skips unchanged files, incrementally indexes appends, strips envelopes and image bytes", async (t) => {

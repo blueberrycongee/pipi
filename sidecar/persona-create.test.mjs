@@ -228,7 +228,7 @@ test("persona_create is persona-only, validates inputs, dedupes disk+memory ids,
   assert.deepEqual(created.choice, { model: { provider: "mock", id: "mock-1" }, thinkingLevel: "high", modelConfigs: { speed: "fast", strict: true } });
   assert.ok(created.cwd.endsWith(path.join("personas", "nova")));
   assert.equal(fs.readFileSync(path.join(created.cwd, "PERSONA.md"), "utf8").startsWith("# Nova\n"), true);
-  assert.ok(fs.existsSync(path.join(created.cwd, "MEMORY.md")));
+  assert.equal(fs.existsSync(path.join(created.cwd, "MEMORY.md")), false, "new Super Agents do not get a MEMORY.md template");
 
   const second = (await ctrl.call("tool", { name: "persona_create", args: { name: "Nova", agent: "pi", coat: "ghost" } })).result;
   assert.equal(second.personaId, "nova-2");
@@ -428,6 +428,7 @@ test("persona_update is persona-scoped, updates identity and avatars end to end,
   fs.writeFileSync(localB, png);
 
   const personaDir = pip.cwd;
+  fs.writeFileSync(path.join(personaDir, "MEMORY.md"), "# Memory\n\n- legacy update-preservation probe\n", { mode: 0o600 });
   const memoryBefore = fs.readFileSync(path.join(personaDir, "MEMORY.md"), "utf8");
   const body = "# Mochi\n\nMochi is calm.\n";
   const firstResult = await callTool(pipToken, "persona_update", {

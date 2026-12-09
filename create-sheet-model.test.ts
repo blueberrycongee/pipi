@@ -7,7 +7,7 @@ test("autoGroupName reads one name, two names, and a larger group", () => {
   expect(autoGroupName(["  "])).toBe("");
   expect(autoGroupName(["Pip"])).toBe("Pip");
   expect(autoGroupName(["Pip", "Researcher"])).toBe("Pip and Researcher");
-  expect(autoGroupName(["Pip", "Researcher", "Writer"])).toBe("Pip, Researcher and 1 more");
+  expect(autoGroupName(["Pip", "Researcher", "Writer"])).toBe("Pip, Researcher, Writer");
   expect(autoGroupName(["A", "B", "C", "D", "E"])).toBe("A, B and 3 more");
   expect(autoGroupName(["Pip", "  ", "Writer"])).toBe("Pip and Writer");
 
@@ -15,7 +15,7 @@ test("autoGroupName reads one name, two names, and a larger group", () => {
   setLanguage("zh");
   try {
     expect(autoGroupName(["Pip", "移动与多端"])).toBe("Pip 和 移动与多端");
-    expect(autoGroupName(["Pip", "移动与多端", "多语言工坊"])).toBe("Pip、移动与多端 及另外 1 人");
+    expect(autoGroupName(["Pip", "移动与多端", "多语言工坊"])).toBe("Pip、移动与多端、多语言工坊");
   } finally {
     setLanguage(prev);
   }

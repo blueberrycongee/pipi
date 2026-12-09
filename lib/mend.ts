@@ -1137,6 +1137,199 @@ export function mendSettledStrongEmphasis(source: string): string {
   return out.join("");
 }
 
+
+interface TableLineCandidate {
+  columns: number;
+  indent: number;
+}
+
+function escapedAt(line: string, index: number): boolean {
+  let slashes = 0;
+  for (let i = index - 1; i >= 0 && line[i] === "\\"; i--) slashes++;
+  return slashes % 2 === 1;
+}
+
+/** Splits a possible table row on unescaped pipes, dropping the optional outer pipes. */
+function tableRowCells(line: string): string[] | null {
+  if (!line.includes("|")) return null;
+  const cells: string[] = [];
+  let start = 0;
+  let pipes = 0;
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] !== "|" || escapedAt(line, i)) continue;
+    cells.push(line.slice(start, i));
+    start = i + 1;
+    pipes++;
+  }
+  if (pipes === 0) return null;
+  cells.push(line.slice(start));
+  if (cells.length > 1 && cells[0].trim() === "") cells.shift();
+  if (cells.length > 1 && cells[cells.length - 1].trim() === "") cells.pop();
+  return cells.length > 0 ? cells : null;
+}
+
+function tableIndent(line: string): number | null {
+  let indent = 0;
+  while (indent < line.length && line[indent] === " ") indent++;
+  if (indent > 3 || line[indent] === "\t") return null;
+  return indent;
+}
+
+function tableHeaderCandidate(line: string): TableLineCandidate | null {
+  const indent = tableIndent(line);
+  if (indent === null) return null;
+  const body = line.slice(indent);
+  // Quoted or list-marker-prefixed tables already terminate their container's
+  // lazy paragraph when properly marked; only plain rows are candidates here.
+  if (body.startsWith(">") || /^[-+*][ \t]/.test(body) || /^\d{1,9}[.)][ \t]/.test(body)) return null;
+  const cells = tableRowCells(body.replace(/[ \t]+$/, ""));
+  if (!cells || cells.every((cell) => cell.trim() === "")) return null;
+  return { columns: cells.length, indent };
+}
+
+function tableDelimiterMatches(line: string, columns: number): boolean {
+  const indent = tableIndent(line);
+  if (indent === null) return false;
+  const body = line.slice(indent);
+  if (body.startsWith(">") || /^[-+*][ \t]/.test(body) || /^\d{1,9}[.)][ \t]/.test(body)) return false;
+  const cells = tableRowCells(body.replace(/[ \t]+$/, ""));
+  return cells !== null && cells.length === columns && cells.every((cell) => /^:?-+:?$/.test(cell.trim()));
+}
+
+function startsListLine(line: string): boolean {
+  return /^ {0,3}(?:[-+*]|\d{1,9}[.)])(?:[ \t]+\S)/.test(line);
+}
+
+function startsQuoteLine(line: string): boolean {
+  return /^ {0,3}>/.test(line);
+}
+
+function tableBoundaryFenceMarker(line: string): { ch: "`" | "~"; len: number; info: string } | null {
+  let indent = 0;
+  while (indent < line.length && indent < 3 && line[indent] === " ") indent++;
+  const ch = line[indent];
+  if (ch !== "`" && ch !== "~") return null;
+  let end = indent;
+  while (end < line.length && line[end] === ch) end++;
+  const len = end - indent;
+  if (len < 3) return null;
+  return { ch, len, info: line.slice(end) };
+}
+
+function foldBacktickRuns(openRuns: number[], line: string) {
+  if (!line.includes("`")) return;
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] === "\\") {
+      i++;
+      continue;
+    }
+    if (line[i] !== "`") continue;
+    let end = i + 1;
+    while (end < line.length && line[end] === "`") end++;
+    const len = end - i;
+    const at = openRuns.indexOf(len);
+    if (at === -1) openRuns.push(len);
+    else openRuns.splice(at, 1);
+    i = end - 1;
+  }
+}
+
+/**
+ * Settled/streaming display-only normalization for one strict GFM blind spot:
+ * a valid table header + delimiter written immediately after a list or quote
+ * paragraph is otherwise swallowed as that paragraph's lazy continuation, so
+ * the pipes render as prose. When — and only when — the next two lines are a
+ * confirmed pipe header and a legal delimiter row with the same column count,
+ * insert the blank line Markdown needs to end that lazy continuation. Fenced
+ * code, indented code (4+ spaces are never candidates), inline-code lines, and
+ * already-recognized table rows are left byte-for-byte alone.
+ */
+export function mendTableBlockBoundaries(source: string): string {
+  if (!source.includes("|") || !source.includes("\n")) return source;
+  // Cheap native prefilters: only a list/quote lazy continuation is ever
+  // rewritten, and every rewrite requires a delimiter-shaped line. Without
+  // both, the line scanner below cannot change anything.
+  if (!/^ {0,3}(?:[-+*][ \t]|\d{1,9}[.)][ \t]|>)/m.test(source)) return source;
+  if (!/(?:^|\n)[ \t]{0,3}\|?[ \t]*:?-+:?[ \t]*(?:\||\r?\n|$)/.test(source)) return source;
+
+  const lines = source.split(/(?<=\n)/);
+  const raws = lines.map((line) => line.replace(/\r?\n$/, ""));
+  const out: string[] = [];
+  let fence: { ch: "`" | "~"; len: number } | null = null;
+  let inListParagraph = false;
+  let inQuoteParagraph = false;
+  let inTable = false;
+  const openTicks: number[] = [];
+  let changed = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const raw = raws[i];
+    const blank = /^[ \t]*$/.test(raw) || /^ {0,3}>[ \t]*$/.test(raw);
+    const marker = tableBoundaryFenceMarker(raw);
+
+    if (fence) {
+      out.push(line);
+      if (marker && marker.ch === fence.ch && marker.len >= fence.len && /^[ \t]*$/.test(marker.info)) fence = null;
+      continue;
+    }
+    if (marker && (marker.ch !== "`" || !marker.info.includes("`"))) {
+      fence = { ch: marker.ch, len: marker.len };
+      out.push(line);
+      inListParagraph = false;
+      inQuoteParagraph = false;
+      inTable = false;
+      openTicks.length = 0;
+      continue;
+    }
+
+    if (blank) {
+      out.push(line);
+      inListParagraph = false;
+      inQuoteParagraph = false;
+      inTable = false;
+      openTicks.length = 0;
+      continue;
+    }
+
+    const candidate = tableHeaderCandidate(raw);
+    const delimiter = candidate && i + 1 < raws.length ? tableDelimiterMatches(raws[i + 1], candidate.columns) : false;
+    const lazyContainer = inListParagraph || inQuoteParagraph;
+    const insertBoundary = Boolean(candidate && delimiter && lazyContainer && !inTable && openTicks.length === 0);
+    if (insertBoundary) {
+      out.push(line.includes("\r\n") || lines[i - 1]?.includes("\r\n") ? "\r\n" : "\n");
+      changed = true;
+    }
+    out.push(line);
+
+    if (candidate && delimiter) {
+      inTable = true;
+    } else if (inTable) {
+      // Rows of a table keep it open; anything else ends it. A second header
+      // directly in those rows is not reclassified: that ambiguity is exactly
+      // where this display mender must stay conservative.
+      inTable = tableRowCells(raw.replace(/[ \t]+$/, "")) !== null;
+    }
+
+    if (startsQuoteLine(raw)) {
+      inQuoteParagraph = true;
+      inListParagraph = false;
+    } else if (startsListLine(raw)) {
+      inListParagraph = true;
+      inQuoteParagraph = false;
+      openTicks.length = 0;
+    } else if (/^ {0,3}#{1,6}(?:[ \t]+|$)/.test(raw)) {
+      inListParagraph = false;
+      inQuoteParagraph = false;
+      openTicks.length = 0;
+    }
+
+    if (!candidate || !delimiter) foldBacktickRuns(openTicks, raw);
+  }
+
+  return changed ? out.join("") : source;
+}
+
 /**
  * Mends a live-streaming markdown buffer for zero-jitter display parsing.
  * Scans fences cleanly and mends only the trailing non-fence block (`O(tail)` inline scan).
@@ -1145,12 +1338,13 @@ export function mendSettledStrongEmphasis(source: string): string {
 export function mendStreamingMarkdown(source: string, fences?: FenceScan): MendedMarkdown {
   if (!source) return { source, hasOpenFence: false };
 
+  const finish = (display: string) => escapeSingleTildes(mendTableBlockBoundaries(display), { streaming: true });
   const { openFence, afterLastClosedFence } = scanFences(source, fences);
   if (openFence) {
     const closer = openFence.fenceChar.repeat(openFence.fenceLen);
     const needsNewline = !source.endsWith("\n");
     return {
-      source: escapeSingleTildes(`${source}${needsNewline ? "\n" : ""}${closer}`, { streaming: true }),
+      source: finish(`${source}${needsNewline ? "\n" : ""}${closer}`),
       hasOpenFence: true,
     };
   }
@@ -1166,12 +1360,12 @@ export function mendStreamingMarkdown(source: string, fences?: FenceScan): Mende
   const splitAt = afterLastClosedFence + relSplit;
   const tail = splitAt > 0 ? source.slice(splitAt) : source;
   if (!tail || /^[ \t]*\|/.test(tail)) {
-    return { source: escapeSingleTildes(source, { streaming: true }), hasOpenFence: false };
+    return { source: finish(source), hasOpenFence: false };
   }
   const mendedTail = closeHangingInline(tail);
   const mended = mendedTail === tail ? source : splitAt > 0 ? source.slice(0, splitAt) + mendedTail : mendedTail;
   return {
-    source: escapeSingleTildes(mended, { streaming: true }),
+    source: finish(mended),
     hasOpenFence: false,
   };
 }

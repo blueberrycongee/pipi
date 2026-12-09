@@ -7,7 +7,7 @@ import { activeLanguage, tf, tr } from "../lib/i18n";
 import { chatStage, isTouchLayout, pipBubbleCaps } from "../lib/layout";
 import { glassDuringResize } from "../lib/resize";
 import { replyExcerpt } from "../lib/doc-wire";
-import { mendSettledStrongEmphasis } from "../lib/mend";
+import { mendSettledStrongEmphasis, mendTableBlockBoundaries } from "../lib/mend";
 import { pipAnchor } from "../lib/pip-anchors";
 import { createPipLongPress } from "../lib/pip-long-press";
 import { derivePipLiveStatus, formatElapsedCompact, type PipLiveStatus, type PipPhase, samePipLiveStatus } from "../lib/pip-status";
@@ -55,6 +55,7 @@ import {
   appForeground,
   EASING,
   isRowSeen,
+  LayerActive,
   popupHiddenStyle,
   popupLeavingStyle,
   popupStyle,
@@ -62,7 +63,7 @@ import {
   useSmsCompanionEntrance,
 } from "../ui/motion";
 import { traceMotion } from "../ui/motion-trace";
-import { activeThrowFlights, noteThrowWorkingFooterHeight, type SmsThrowSurface } from "../ui/pip-throw";
+import { activeThrowFlights, isSmsBubbleFlying, noteThrowWorkingFooterHeight, registerThrowBubbleNode, wasSmsBubbleThrown, type SmsThrowSurface } from "../ui/pip-throw";
 import { lazyAnimated } from "../ui/Reveal";
 import { FOCUS_RING, GLASS_REGULAR, HOVER_REVEAL, PRESS, PRESS_SCALE } from "../ui/styles";
 import { uiType } from "../ui/typography";
@@ -225,7 +226,7 @@ export function useEditHistoryReveal(rowId: () => string, open: () => boolean) {
 
 function PipEditHistoryVersion(props: { row: PipBubbleRow; version: MessageVersion; index: number }) {
   const content = computed(() => stripRunawayProtocolShell(props.version.content));
-  const doc = computed(() => TextView.parse(mendSettledStrongEmphasis(content()), { streaming: false }));
+  const doc = computed(() => TextView.parse(mendTableBlockBoundaries(mendSettledStrongEmphasis(content())), { streaming: false }));
   const historyRow = computed<PipBubbleRow>(() => ({
     ...props.row,
     id: `${props.row.id}#edit-${props.index}`,
@@ -275,6 +276,97 @@ export function BubbleTail(props: { side: "left" | "right"; tone: "sms-incoming"
       style={{ width: 11, height: 15 }}
     >
       <Canvas style={{ width: 11, height: 15 }} draw={draw} />
+    </View>
+  );
+}
+
+/** Cluster radii shared by every iMessage-style incoming bubble surface. */
+export function smsIncomingRadius(first: boolean, last: boolean) {
+  if (first && last) return "rounded-[18px] rounded-bl-[5px]";
+  if (first) return "rounded-[18px] rounded-bl-[6px]";
+  if (last) return "rounded-[18px] rounded-tl-[6px] rounded-bl-[5px]";
+  return "rounded-[18px] rounded-l-[6px]";
+}
+
+/** Cluster radii shared by every iMessage-style outgoing bubble surface. */
+export function smsOutgoingRadius(first: boolean, last: boolean) {
+  if (first && last) return "rounded-[18px] rounded-br-[5px]";
+  if (first) return "rounded-[18px] rounded-br-[6px]";
+  if (last) return "rounded-[18px] rounded-tr-[6px] rounded-br-[5px]";
+  return "rounded-[18px] rounded-r-[6px]";
+}
+
+/** The outgoing SMS pop-in exactly as the 1:1 surface drives it; Throw winners stay hidden for handoff. */
+export function useSmsOutgoingBubbleMotion(
+  rowId: () => string,
+  surface?: SmsThrowSurface,
+  enabled: () => boolean = () => true,
+) {
+  return useSmsBubbleEntrance(rowId, () => "right", {
+    enabled,
+    skip: () => enabled() && wasSmsBubbleThrown(rowId(), surface),
+    traceHidden: () => enabled() && isSmsBubbleFlying(rowId(), surface),
+  });
+}
+
+/** Shared outgoing SMS bubble shell: entrance, Throw handoff registration, radius and tail all live here. */
+export function SmsOutgoingBubble(props: {
+  rowId: () => string;
+  first: () => boolean;
+  last: () => boolean;
+  surface?: SmsThrowSurface;
+  enabled?: () => boolean;
+  testID?: string;
+  class?: string;
+  selectable?: boolean;
+  style?: ViewStyle;
+  onNode?: (node: ViewRef | undefined) => void;
+  onContextMenu?: (e: { pagePosition: { x: number; y: number } }) => void;
+  onLongPress?: () => void;
+  onPressDown?: (e?: unknown) => void;
+  onMouseMove?: (e?: unknown) => void;
+  onMouseLeave?: () => void;
+  onPressUp?: (e?: unknown) => void;
+  onPress?: () => void;
+  children: JSX.Element;
+}) {
+  const enabled = () => props.enabled?.() ?? true;
+  const entrance = useSmsOutgoingBubbleMotion(props.rowId, props.surface, enabled);
+  const node = signal<ViewRef | undefined>(undefined);
+  const surface = SurfaceActiveContext();
+  effect(() => {
+    if (!surface.active()) return;
+    const id = props.rowId();
+    const target = node();
+    if (!enabled() || !target) return;
+    const unregister = registerThrowBubbleNode(id, target, props.surface);
+    if (unregister) cleanup(unregister);
+  });
+  const flying = () => enabled() && isSmsBubbleFlying(props.rowId(), props.surface);
+  return (
+    <View
+      testID={props.testID}
+      ref={(ref: ViewRef | undefined) => {
+        node.set(ref);
+        props.onNode?.(ref);
+      }}
+      class={`relative max-w-full gap-1.5 ${smsOutgoingRadius(props.first(), props.last())} corner-squircle bg-brand px-3.5 py-[7px] ${props.class ?? ""}`}
+      style={{ ...entrance, opacity: flying() ? 0 : 1, ...(props.style ?? {}) }}
+      selectable={props.selectable}
+      onContextMenu={props.onContextMenu}
+      onLongPress={props.onLongPress}
+      onPressDown={props.onPressDown}
+      onMouseMove={props.onMouseMove}
+      onMouseLeave={props.onMouseLeave}
+      onPressUp={props.onPressUp}
+      onPress={props.onPress}
+    >
+      {props.children}
+      <If when={props.last()}>
+        <View testID="sms-outgoing-tail">
+          <BubbleTail side="right" tone="brand" />
+        </View>
+      </If>
     </View>
   );
 }
@@ -368,6 +460,9 @@ export interface PipPresenceScope {
   throwSurface?: SmsThrowSurface;
   /** Whether this surface's sent bubbles are still held by the burst window, before the run starts. */
   burstPending?: () => boolean;
+  /** Group surfaces reuse the same avatar shell while keeping membership navigation as their own action. */
+  onAvatarPress?: () => void;
+  avatarAccessibilityLabel?: () => string;
 }
 
 const scopedStatus = (scope: PipPresenceScope | undefined) => () => scope?.status?.() ?? pipLiveStatus();
@@ -575,6 +670,28 @@ export function PipAvatarBadge(props: {
   );
   const avatarSize = () => (props.active ? 19 : 18);
 
+  // A group reuses the avatar's exact shell and entrance, but membership navigation
+  // stays the group's own action instead of opening a one-persona status card.
+  if (props.presence?.onAvatarPress) {
+    return (
+      <View
+        role="button"
+        testID={props.testID ?? (avatarHidden() ? undefined : props.active ? "pip-active-avatar" : "pip-message-avatar")}
+        accessibilityLabel={props.presence.avatarAccessibilityLabel?.() ?? label()}
+        accessibilityState={{ busy: isBusy() }}
+        class={`shrink-0 flex-row items-center ${avatarHidden() ? "" : "gap-3.5"} rounded-full ${FOCUS_RING}`}
+        onPress={props.presence.onAvatarPress}
+      >
+        <If when={!avatarHidden()}>
+          <View class={`size-7 shrink-0 select-none items-center justify-center overflow-hidden rounded-full border-[0.5px] border-hairline bg-card/90 ${PRESS} ${PRESS_SCALE} hover:border-hairline-hover hover:bg-card`}>
+            <PersonaAvatar avatar={scopedAvatar(props.presence)} coat={scopedCoat(props.presence)} size={scopedAvatar(props.presence)() ? 28 : avatarSize()} mood={props.active ? scopedMood(props.presence)() : "idle"} still={!props.active} />
+          </View>
+        </If>
+        {props.children}
+      </View>
+    );
+  }
+
   return (
     <Popover
       open={open()}
@@ -616,9 +733,10 @@ export function PipAvatarBadge(props: {
   );
 }
 
-function TypingDots() {
+export function PipTypingDots() {
   const surface = SurfaceActiveContext();
-  const surfaceActive = surface.active;
+  const layerActive = LayerActive();
+  const surfaceActive = () => surface.active() && layerActive();
   const dots = [0, 1, 2].map(() => ({
     opacity: createAnimatedValue(0.36),
     scale: createAnimatedValue(0.88),
@@ -722,7 +840,7 @@ function TypingDots() {
   );
 }
 
-function TypingBubbleHandoff(props: { show: () => boolean; onMountedChange?: (mounted: boolean) => void }) {
+export function PipTypingBubbleHandoff(props: { show: () => boolean; onMountedChange?: (mounted: boolean) => void }) {
   const initiallyShown = untracked(props.show);
   const mounted = signal(initiallyShown);
   const opacity = createAnimatedValue(initiallyShown ? 1 : 0);
@@ -796,7 +914,7 @@ function TypingBubbleHandoff(props: { show: () => boolean; onMountedChange?: (mo
           transform: [{ translateX }, { translateY }, { scale }],
         }}
       >
-        <TypingDots />
+        <PipTypingDots />
       </View>
     </If>
   );
@@ -964,7 +1082,7 @@ export function PipWorkingFooter(props: { anchor?: (node: ViewRef | undefined) =
                   style={{ minWidth: typingBubbleMounted() ? 56 : 0 }}
                 >
                   <View class="absolute bottom-0 left-0">
-                    <TypingBubbleHandoff show={typing} onMountedChange={(mounted) => typingBubbleMounted.set(mounted)} />
+                    <PipTypingBubbleHandoff show={typing} onMountedChange={(mounted) => typingBubbleMounted.set(mounted)} />
                   </View>
                   <If when={!typing() && !handoffQuiet()}>
                     <Text testID="pip-waiting-label" class={`truncate ${uiType("xs")} text-muted-foreground`}>{label()}</Text>
@@ -1080,12 +1198,7 @@ export function PipBubbleView(props: {
     },
   );
 
-  const bubbleRadius = () => {
-    if (props.row.first && props.row.last) return "rounded-[18px] rounded-bl-[5px]";
-    if (props.row.first) return "rounded-[18px] rounded-bl-[6px]";
-    if (props.row.last) return "rounded-[18px] rounded-tl-[6px] rounded-bl-[5px]";
-    return "rounded-[18px] rounded-l-[6px]";
-  };
+  const bubbleRadius = () => smsIncomingRadius(props.row.first, props.row.last);
 
   const personaInteractive = () => props.presence?.interactive?.() ?? props.presence?.isPersona?.() ?? isPersonaSession();
   const personaScope = () => `${props.presence?.personaId?.() ?? activePersonaId() ?? "default"}:${props.presence?.daemonId?.() ?? currentDaemonSession()?.id ?? "unattached"}`;

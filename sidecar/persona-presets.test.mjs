@@ -171,7 +171,10 @@ test("persona_adopt_preset creates an ASCII persona, aligned targets, notes, and
 
   const dir = path.join(home, "personas", "repo-auditor");
   assert.ok(fs.readFileSync(path.join(dir, "PERSONA.md"), "utf8").includes("6 维清单"));
-  assert.ok(fs.readFileSync(path.join(dir, "MEMORY.md"), "utf8").includes("Known / Ignored"));
+  assert.equal(fs.existsSync(path.join(dir, "MEMORY.md")), false, "preset adoption leaves only PERSONA.md on disk");
+  const seededMemories = (await ctrl.call("tool", { name: "memory", args: { action: "list", personaId: "repo-auditor" } })).result;
+  assert.equal(seededMemories.total, 2, "the preset's initial memory body is imported into SQLite without placeholder rows");
+  assert.ok(seededMemories.memories.some((row) => row.content.includes("Bound workspace")), "preset mission memory lands in memory.sqlite");
   const manifest = JSON.parse(fs.readFileSync(path.join(dir, "persona.json"), "utf8"));
   assert.equal(manifest.presetId, "repo-auditor");
   assert.equal(manifest.runtimeMode, "auto-accept-edits");

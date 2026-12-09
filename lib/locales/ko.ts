@@ -1076,7 +1076,6 @@ export const messages: Record<string, string> = {
   "Open Automations": "자동화 열기",
   "Open Documents Folder": "문서 폴더 열기",
   "Open Link": "링크 열기",
-  "Open MEMORY.md": "MEMORY.md 열기",
   "Open Markdown File…": "Markdown 파일 열기…",
   "Open PERSONA.md": "PERSONA.md 열기",
   "Open Settings": "설정 열기",

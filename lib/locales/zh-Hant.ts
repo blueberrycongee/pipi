@@ -1076,7 +1076,6 @@ export const messages: Record<string, string> = {
   "Open Automations": "打開自動化",
   "Open Documents Folder": "開啟文件資料夾",
   "Open Link": "開啟連結",
-  "Open MEMORY.md": "打開 MEMORY.md",
   "Open Markdown File…": "開啟 Markdown 檔案…",
   "Open PERSONA.md": "打開 PERSONA.md",
   "Open Settings": "開啟設定",

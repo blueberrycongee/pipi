@@ -1,4 +1,4 @@
-import { tf } from "../lib/i18n";
+import { activeLanguage, tf } from "../lib/i18n";
 
 /** The daemon refuses a group longer than this; the panel stops adding rows here. */
 export const MAX_GROUP_MEMBERS = 32;
@@ -25,7 +25,9 @@ export function autoGroupName(names: readonly string[]): string {
   const name =
     clean.length === 2
       ? tf("{first} and {second}", "{first} 和 {second}", { first, second })
-      : tf("{first}, {second} and {count} more", "{first}、{second} 及另外 {count} 人", { first, second, count: clean.length - 2 });
+      : clean.length === 3
+        ? `${first}${activeLanguage() === "zh" ? "、" : ", "}${second}${activeLanguage() === "zh" ? "、" : ", "}${clean[2]}`
+        : tf("{first}, {second} and {count} more", "{first}、{second} 及另外 {count} 人", { first, second, count: clean.length - 2 });
   return name.slice(0, MAX_GROUP_NAME);
 }
 

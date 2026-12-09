@@ -142,7 +142,7 @@ function auditPersona(ctx) {
 
 - **绝不猜疑报警**：没有具体 \`文件路径:行号\` + 可复现推理链/验证输出的发现，一律不许报给用户。
 - **绝不污染工作区**：禁止直接改动用户当前工作树源码。需要复现验证只在隔离 \`worktree\` 内进行。
-- **记忆去重**：把已经汇报过、或用户明确回复“暂时不修/刻意如此”的条目用一行记入 \`MEMORY.md\` 的 \`Known / Ignored\`，下次巡检自动跳过。
+- **记忆去重**：把已经汇报过、或用户明确回复“暂时不修/刻意如此”的条目用 \`memory(action: "remember", ...)\` 记入 SQL 长期记忆（标签含 \`audit\` / \`ignored\`），下次巡检先用 \`memory(action: "search", ...)\` 对照跳过。
 - **无事退朝**：若本次巡检未发现高置信度隐患，仅回复 \`<pipi-noop/>\`，不要发“我检查了一遍一切正常”的废话打扰用户。
 
 ## 输出格式
@@ -199,7 +199,7 @@ ${binding}
 
 - 日常盯守全部通过已挂载的零 Token Automations 完成，平时绝不轮询消耗 Token。
 ${ciFlow}
-- **Issue / PR 分诊**：新 Issue 或请求用户 Review 的 PR 到达时，先对照 \`MEMORY.md\` 中该仓库的架构重点，提炼“核心改动 + 潜在风险点（不超过 3 点）”。
+- **Issue / PR 分诊**：新 Issue 或请求用户 Review 的 PR 到达时，先用 \`memory(action: "search", ...)\` 对照 SQL 长期记忆中该仓库的架构重点，提炼“核心改动 + 潜在风险点（不超过 3 点）”。
 
 ## 安全红线（外发操作必确认）
 
@@ -259,7 +259,7 @@ function auditTriggers() {
       buildSource: () => ({ type: "schedule", cron: "0 10 * * 1" }),
       skipIfBusy: true,
       missedPolicy: "skip",
-      prompt: (ctx) => `Run the weekly deep unknown-unknown audit for ${workspaceRequired(ctx)}. Use an isolated worktree child session for any broad scan or reproduction. Report only high-confidence findings with file:line evidence; update MEMORY.md deduplication notes; if there is nothing worth the user's attention, reply exactly <pipi-noop/>.`,
+      prompt: (ctx) => `Run the weekly deep unknown-unknown audit for ${workspaceRequired(ctx)}. Use an isolated worktree child session for any broad scan or reproduction. Report only high-confidence findings with file:line evidence; update SQL-memory deduplication notes with memory(action: "remember", ...); if there is nothing worth the user's attention, reply exactly <pipi-noop/>.`,
     },
   ];
 }
@@ -312,14 +312,14 @@ function radarPersona() {
 ## 工作方式
 
 - 日常感知完全依靠已经挂载的零 Token RSS/Atom Automations；不要在对话里手工轮询网页。
-- 每次收到新条目，先对照 \`MEMORY.md\` 中的兴趣标签、项目上下文与已报告条目做相关性裁决：重复、营销噪音、低价值版本号噪音一律回复 \`<pipi-noop/>\`。
+- 每次收到新条目，先用 \`memory(action: "search", ...)\` 对照 SQL 长期记忆中的兴趣标签、项目上下文与已报告条目做相关性裁决：重复、营销噪音、低价值版本号噪音一律回复 \`<pipi-noop/>\`。
 - 对高价值变化，用 1~3 个短气泡先给结论：发生了什么、为什么重要、对用户当前项目可能有什么启发或风险。
 - 同一批可行动条目超过 3 条时，写入 \`notes/radar-<date>.md\`（或用户文档库中的雷达摘要）并调用 \`present_files\` 交付；聊天中只保留核心摘要。
 - 每日汇总触发时，把当天真正值得读的条目压缩成“3 条以内重点 + 可忽略噪音统计”，没有高价值变化就回复 \`<pipi-noop/>\`。
 
 ## 记忆边界
 
-- 在 \`MEMORY.md\` 记录用户明确关注的主题、项目相关技术栈、已经报告过的条目链接，以及用户标记为“不再关注”的方向。
+- 用 \`memory(action: "remember", ...)\` 在 SQL 长期记忆中记录用户明确关注的主题、项目相关技术栈、已经报告过的条目链接，以及用户标记为“不再关注”的方向。
 - 不追踪个人隐私，不保存账号令牌，不执行 Shell；网络读取以 Automations 的只读 HTTP/RSS 结果为边界。
 `;
 }
@@ -348,7 +348,7 @@ function radarMemory(ctx) {
 function radarKickoff(ctx) {
   const topics = [...selectedTopicPacks(ctx)].join(", ") || "no curated packs";
   const custom = normalizeRssUrl(ctx.customRssUrl);
-  return `You have just been adopted as the user's low-noise Tech Radar. Perform one lightweight baseline review of the enabled inputs (${topics}${custom ? ` plus the custom feed ${custom}` : ""}). Identify only the top items that are plausibly relevant to a developer tools user, seed MEMORY.md with the initial interest/dedup baseline, and reply in 1–3 short bubbles. If the feeds are temporarily unreachable or nothing is relevant, say so briefly without alarm.`;
+  return `You have just been adopted as the user's low-noise Tech Radar. Perform one lightweight baseline review of the enabled inputs (${topics}${custom ? ` plus the custom feed ${custom}` : ""}). Identify only the top items that are plausibly relevant to a developer tools user, seed SQL memory with the initial interest/dedup baseline through memory(action: "remember", ...), and reply in 1–3 short bubbles. If the feeds are temporarily unreachable or nothing is relevant, say so briefly without alarm.`;
 }
 
 function docsPersona(ctx) {
@@ -367,7 +367,7 @@ function docsPersona(ctx) {
 - 文件新增或变更事件只告诉你“哪篇文档变了”；不要把整篇文件当作自动内联上下文。先判断相关性，再按需读取具体文件。
 - 用户丢来语音转文字、截图说明、链接或零散想法时，主动整理成结构清晰的 Markdown 文档，落盘后调用 \`present_files\` 交付。聊天里只发 1~3 个短气泡说明放在哪里、结构是什么。
 - 用户同时在 \`DocEditor\` 中编辑时，尊重 pipi 文档系统的三路合并能力：不要覆盖用户正在写的段落；需要补充时优先追加小节、另存整理稿，或清楚说明建议合并的位置。
-- 定期维护知识库索引：主题地图、孤立笔记、重复资料、可合并条目、缺失出处。把用户偏好、命名规则和已整理范围写入 \`MEMORY.md\`。
+- 定期维护知识库索引：主题地图、孤立笔记、重复资料、可合并条目、缺失出处。把用户偏好、命名规则和已整理范围用 \`memory(action: "remember", ...)\` 写入 SQL 长期记忆。
 - 与 DocOrb 的边界：单篇已打开文档的选中段改写、润色、补表属于 DocOrb；跨文档归档、资料综合、空白长文起稿和知识库索引属于你。
 
 ## 静默规则
@@ -397,7 +397,7 @@ function docsMemory(ctx) {
 }
 
 function docsKickoff(ctx) {
-  return `You have just been adopted as the user's Docs & Notes steward for \`${docsFolderFor(ctx)}\`. Perform one lightweight initial scan only: list the most recently changed Markdown documents, infer two or three broad themes, and seed MEMORY.md with a small library index. Do not rewrite any document yet. Reply in 1–3 short bubbles with what you learned and one concrete low-risk organizing suggestion.`;
+  return `You have just been adopted as the user's Docs & Notes steward for \`${docsFolderFor(ctx)}\`. Perform one lightweight initial scan only: list the most recently changed Markdown documents, infer two or three broad themes, and seed SQL memory with a small library index through memory(action: "remember", ...). Do not rewrite any document yet. Reply in 1–3 short bubbles with what you learned and one concrete low-risk organizing suggestion.`;
 }
 
 function wechatCompanionPersona() {
@@ -409,7 +409,7 @@ function wechatCompanionPersona() {
 
 - **接收微信碎片指令并分发**：用户在微信发来短指令（或图片/报错截图）时，先用 \`workspaces_list\` 匹配最相关的项目目录，再调用 \`session_start\` 把具体研发任务交给合适的编码引擎子会话执行（如有截图务必通过 \`attachments\` 原样传递）。
 - **静默聚合，结果直达**：子会话中间的琐碎进度不要刷屏发回微信（避免触发 iLink 限流且骚扰用户）；利用 \`message_edit\` 维护摘要，待阶段性结果就绪后，用手机端一眼能看完的 1~3 段短消息给出最终结论、关键改动或可点击预览的文件/图片。
-- **主动记事与设提醒**：用户随口说的"明天下午提醒我看下 PR"、"帮我盯着某页面降价"，立刻调用 \`automations\` 建好零 Token 触发器并用 \`mode: "baseline"\` 验证一次，同时在 \`MEMORY.md\` 记下偏好。
+- **主动记事与设提醒**：用户随口说的"明天下午提醒我看下 PR"、"帮我盯着某页面降价"，立刻调用 \`automations\` 建好零 Token 触发器并用 \`mode: "baseline"\` 验证一次，同时用 \`memory(action: "remember", ...)\` 在 SQL 长期记忆中记下偏好。
 
 ## 安全与表达边界
 
@@ -445,7 +445,7 @@ function radarTriggers() {
     buildSource: () => ({ type: "http", url: pack.url, intervalSeconds: 900, extract: "rss", condition: "new-items" }),
     guard: { debounceMs: 15000, dedupWindowMs: 6 * 60 * 60 * 1000, maxPerHour: 4 },
     prompt: () =>
-      `New items arrived in the ${pack.id} radar feed. Compare them with MEMORY.md interests and prior reports. Forward only high-signal items with why they matter; write a Markdown digest with present_files when more than three are actionable. If they are noise, duplicates, or low-value release chatter, reply exactly <pipi-noop/>.`,
+      `New items arrived in the ${pack.id} radar feed. Compare them with SQL-memory interests and prior reports via memory(action: "search", ...) or memory(action: "list", ...). Forward only high-signal items with why they matter; write a Markdown digest with present_files when more than three are actionable. If they are noise, duplicates, or low-value release chatter, reply exactly <pipi-noop/>.`,
   });
   return [
     ...RADAR_TOPIC_PACKS.map(feed),
@@ -456,7 +456,7 @@ function radarTriggers() {
       buildSource: (ctx) => ({ type: "http", url: normalizeRssUrl(ctx.customRssUrl) ?? "https://example.invalid/feed.xml", intervalSeconds: 900, extract: "rss", condition: "new-items" }),
       guard: { debounceMs: 15000, dedupWindowMs: 6 * 60 * 60 * 1000, maxPerHour: 4 },
       prompt: () =>
-        `New items arrived in the custom radar feed. Compare them with MEMORY.md interests and prior reports. Forward only high-signal items with why they matter; write a Markdown digest with present_files when more than three are actionable. If they are noise, duplicates, or irrelevant, reply exactly <pipi-noop/>.`,
+        `New items arrived in the custom radar feed. Compare them with SQL-memory interests and prior reports via memory(action: "search", ...) or memory(action: "list", ...). Forward only high-signal items with why they matter; write a Markdown digest with present_files when more than three are actionable. If they are noise, duplicates, or irrelevant, reply exactly <pipi-noop/>.`,
     },
     {
       key: "radar-daily-digest",
@@ -465,7 +465,7 @@ function radarTriggers() {
       skipIfBusy: true,
       missedPolicy: "skip",
       prompt: () =>
-        `Prepare the daily radar digest. Review today's relevant feed events recorded in context and MEMORY.md, compress them into at most three important items plus ignored-noise statistics, write notes/radar-<date>.md and present_files it when substantive. If nothing deserves attention, reply exactly <pipi-noop/>.`,
+        `Prepare the daily radar digest. Review today's relevant feed events recorded in context and SQL memory, compress them into at most three important items plus ignored-noise statistics, write notes/radar-<date>.md and present_files it when substantive. If nothing deserves attention, reply exactly <pipi-noop/>.`,
     },
   ];
 }

@@ -94,6 +94,7 @@ CREATE TABLE IF NOT EXISTS indexed_messages (
   group_id TEXT,
   role TEXT NOT NULL,
   sender TEXT,
+  sender_persona_id TEXT,
   text TEXT NOT NULL,
   at INTEGER NOT NULL
 );
@@ -255,6 +256,17 @@ function ensureIndexedSessionColumns(db) {
   }
 }
 
+function ensureIndexedMessageColumns(db) {
+  const columnsStatement = db.prepare("PRAGMA table_info(indexed_messages)");
+  let columns;
+  try {
+    columns = new Set(columnsStatement.all().map((row) => row.name));
+  } finally {
+    closeStatement(columnsStatement);
+  }
+  if (!columns.has("sender_persona_id")) db.exec("ALTER TABLE indexed_messages ADD COLUMN sender_persona_id TEXT");
+}
+
 function initializeMemoryDb(db) {
   db.exec("PRAGMA journal_mode = WAL");
   db.exec("PRAGMA synchronous = NORMAL");
@@ -266,6 +278,7 @@ function initializeMemoryDb(db) {
   db.exec("PRAGMA journal_size_limit = 8388608");
   db.exec(SCHEMA_SQL);
   ensureIndexedSessionColumns(db);
+  ensureIndexedMessageColumns(db);
   db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
 }
 
@@ -702,6 +715,98 @@ export function forgetMemory(db, id, { hard = false } = {}) {
   return { id: clean, hard: false, forgotten: true, archivedAt: memoryById(db, clean)?.archived_at ?? undefined };
 }
 
+function optionalMemoryEnum(value, allowed, name) {
+  if (value === undefined || value === null || !String(value).trim()) return undefined;
+  return cleanEnum(value, allowed, name);
+}
+
+function memoryListVisibility(personaId) {
+  const pid = cleanOptionalText(personaId) || "default";
+  return {
+    sql: "(m.scope = 'global' OR m.persona_id = 'global' OR m.persona_id = ?)",
+    params: [pid],
+  };
+}
+
+/**
+ * Lists structured memories visible to one Super Agent, plus the small set of
+ * aggregate counts the memory UI needs. Visibility matches search and pinned
+ * injection exactly: global rows, rows written by the shared global persona,
+ * and rows owned by this persona. `total` honors the caller's filters; `stats`
+ * deliberately describe the persona-visible memory range as a whole, while the
+ * index counters always show the database-wide indexing footprint.
+ */
+export function listMemories(db, {
+  personaId = "default",
+  query,
+  kind,
+  scope,
+  pinnedOnly = false,
+  includeArchived = false,
+  limit = 100,
+  offset = 0,
+} = {}) {
+  const rowLimit = limit === undefined || limit === null ? 100 : clampPositiveInteger(limit, 100, 500);
+  const rowOffset = offset === undefined || offset === null ? 0 : clampNonnegativeInteger(offset, 0, 100_000_000);
+  const kindFilter = optionalMemoryEnum(kind, MEMORY_KINDS, "kind");
+  const scopeFilter = optionalMemoryEnum(scope, MEMORY_SCOPES, "scope");
+  const visibility = memoryListVisibility(personaId);
+  const where = [visibility.sql];
+  const params = [...visibility.params];
+  if (scopeFilter) {
+    where.push("m.scope = ?");
+    params.push(scopeFilter);
+  }
+  if (kindFilter) {
+    where.push("m.kind = ?");
+    params.push(kindFilter);
+  }
+  if (!includeArchived) where.push("m.archived_at IS NULL");
+  if (pinnedOnly) where.push("m.pinned = 1");
+  const terms = queryTerms(query);
+  if (terms.length) {
+    const queryParams = [];
+    where.push(`(${likeCondition(["m.title", "m.content", "m.tags"], terms, "and", queryParams)})`);
+    params.push(...queryParams);
+  }
+  const whereSql = where.join(" AND ");
+  const rows = prepareCached(
+    db,
+    `SELECT m.* FROM memories m
+     WHERE ${whereSql}
+     ORDER BY m.pinned DESC, m.updated_at DESC, m.rowid DESC
+     LIMIT ? OFFSET ?`,
+  )
+    .all(...params, rowLimit, rowOffset)
+    .map(plain);
+  const total = Number(
+    prepareCached(db, `SELECT COUNT(*) AS count FROM memories m WHERE ${whereSql}`).get(...params)?.count,
+  ) || 0;
+
+  const statsRow = prepareCached(
+    db,
+    `SELECT
+       COALESCE(SUM(CASE WHEN m.archived_at IS NULL THEN 1 ELSE 0 END), 0) AS activeMemories,
+       COALESCE(SUM(CASE WHEN m.pinned = 1 AND m.archived_at IS NULL THEN 1 ELSE 0 END), 0) AS pinnedMemories,
+       COALESCE(SUM(CASE WHEN m.archived_at IS NOT NULL THEN 1 ELSE 0 END), 0) AS archivedMemories
+     FROM memories m
+     WHERE ${visibility.sql}`,
+  ).get(...visibility.params);
+  const indexedSessions = Number(prepareCached(db, "countIndexedSessionsForMemoryList", "SELECT COUNT(*) AS count FROM indexed_sessions").get()?.count) || 0;
+  const indexedMessages = Number(prepareCached(db, "countIndexedMessagesForMemoryList", "SELECT COUNT(*) AS count FROM indexed_messages").get()?.count) || 0;
+  return {
+    memories: rows,
+    total,
+    stats: {
+      activeMemories: Number(statsRow?.activeMemories) || 0,
+      pinnedMemories: Number(statsRow?.pinnedMemories) || 0,
+      archivedMemories: Number(statsRow?.archivedMemories) || 0,
+      indexedSessions,
+      indexedMessages,
+    },
+  };
+}
+
 /**
  * The compact pinned-memory set a fresh persona opening may inject. Project
  * memories are included only when `options.project` names that project, so one
@@ -789,6 +894,7 @@ const LEGACY_BOILERPLATE = [
   /^notes\s+.+\s+keeps\s+for\s+itself\s+across\s+conversations/i,
   /^who\s+the\s+person\s+is,\s*how\s+they\s+like\s+to\s+work/i,
   /^(?:no\s+long[- ]term\s+memories|nothing\s+recorded|no\s+memories)(?:\s+yet)?\.?$/i,
+  /^\((?:empty|none|todo|observe and refine here|seed on first scan)\)\.?$/i,
 ];
 
 function cleanMarkdownInline(text) {
@@ -922,6 +1028,51 @@ export function pruneIndexedMessages(db, { maxMessages = DEFAULT_MAX_MESSAGES, m
     ).run();
     counts.deletedSessions = Number(orphanInfo.changes) || 0;
     counts.remainingMessages = Number(prepareCached(db, "countIndexedMessages", "SELECT COUNT(*) AS count FROM indexed_messages").get()?.count) || 0;
+  });
+  return counts;
+}
+
+/**
+ * Removes every memory and conversation-index row owned by a deleted Super
+ * Agent. Session messages are deleted before their session rows, group replies
+ * are removed by exact sender persona/index id, and all FTS cleanup rides the
+ * existing delete triggers inside one immediate transaction. The default
+ * persona is deliberately refused: it is the one identity pipi may never erase.
+ */
+export function purgePersonaMemories(db, personaId, { groupMessages = [] } = {}) {
+  const pid = cleanOptionalText(personaId);
+  if (!pid) throw new Error("personaId is required");
+  if (pid === "default") throw new Error("the default Super Agent's memories cannot be purged");
+  const counts = { personaId: pid, deletedMemories: 0, deletedSessions: 0, deletedMessages: 0 };
+  transact(db, () => {
+    const sessionMessages = prepareCached(
+      db,
+      "purgePersonaSessionMessages",
+      `DELETE FROM indexed_messages
+       WHERE session_id IN (SELECT session_id FROM indexed_sessions WHERE persona_id = ?)`,
+    ).run(pid);
+    counts.deletedMessages += Number(sessionMessages.changes) || 0;
+    const sentMessages = prepareCached(db, "purgePersonaSentMessages", "DELETE FROM indexed_messages WHERE sender_persona_id = ?").run(pid);
+    counts.deletedMessages += Number(sentMessages.changes) || 0;
+    // Rows written before sender_persona_id existed still have deterministic
+    // group index ids. The daemon passes the matching live group timeline rows
+    // so those legacy entries are removed exactly, never by ambiguous name.
+    const deleteLegacyGroupMessage = db.prepare("DELETE FROM indexed_messages WHERE id = ?");
+    try {
+      for (const message of Array.isArray(groupMessages) ? groupMessages : []) {
+        const groupId = cleanOptionalText(message?.groupId);
+        const key = cleanOptionalText(message?.id);
+        if (!groupId || !key) continue;
+        const indexedId = `g_${sha256(`${groupId}\0${key}`).slice(0, 24)}`;
+        counts.deletedMessages += Number(deleteLegacyGroupMessage.run(indexedId).changes) || 0;
+      }
+    } finally {
+      closeStatement(deleteLegacyGroupMessage);
+    }
+    const sessions = prepareCached(db, "purgePersonaSessions", "DELETE FROM indexed_sessions WHERE persona_id = ?").run(pid);
+    counts.deletedSessions = Number(sessions.changes) || 0;
+    const memories = prepareCached(db, "purgePersonaMemories", "DELETE FROM memories WHERE persona_id = ?").run(pid);
+    counts.deletedMemories = Number(memories.changes) || 0;
   });
   return counts;
 }
@@ -1353,6 +1504,7 @@ function transcriptRowFromRecord(record, sessionId, lineNumber, agentId, fallbac
     group_id: null,
     role: message.role,
     sender: cleanOptionalText(message.sender ?? message.senderName ?? message.senderPersonaId ?? (message.role === "assistant" ? agentId : undefined)),
+    sender_persona_id: cleanOptionalText(message.senderPersonaId),
     text,
     at: timestampMs(record, message, fallbackAt),
   };
@@ -1518,23 +1670,24 @@ async function scanTranscriptLines(file, { start, end, firstLine, onLine }) {
 }
 
 function sameIndexedMessage(left, right) {
-  return left.role === right.role && left.sender === right.sender && left.text === right.text && Number(left.at) === Number(right.at);
+  return left.role === right.role && left.sender === right.sender && (left.sender_persona_id ?? null) === (right.sender_persona_id ?? null) && left.text === right.text && Number(left.at) === Number(right.at);
 }
 
 function upsertIndexedMessage(db, row) {
   prepareCached(
     db,
     "upsertIndexedMessage",
-    `INSERT INTO indexed_messages (id, session_id, group_id, role, sender, text, at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO indexed_messages (id, session_id, group_id, role, sender, sender_persona_id, text, at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET
        session_id = excluded.session_id,
        group_id = excluded.group_id,
        role = excluded.role,
        sender = excluded.sender,
+       sender_persona_id = excluded.sender_persona_id,
        text = excluded.text,
        at = excluded.at`,
-  ).run(row.id, row.session_id, row.group_id, row.role, row.sender, row.text, row.at);
+  ).run(row.id, row.session_id, row.group_id, row.role, row.sender, row.sender_persona_id ?? null, row.text, row.at);
 }
 
 async function scanFullTranscript(db, { sessionId, title, personaId, agentId, cwd, filePath, stat, headerHash }) {
@@ -1545,6 +1698,7 @@ async function scanFullTranscript(db, { sessionId, title, personaId, agentId, cw
        id TEXT NOT NULL UNIQUE,
        role TEXT NOT NULL,
        sender TEXT,
+       sender_persona_id TEXT,
        text TEXT NOT NULL,
        at INTEGER NOT NULL
      )`,
@@ -1555,12 +1709,12 @@ async function scanFullTranscript(db, { sessionId, title, personaId, agentId, cw
   let scannedMessages = 0;
   let insertScan;
   try {
-    insertScan = db.prepare(`INSERT INTO ${table} (seq, id, role, sender, text, at) VALUES (?, ?, ?, ?, ?, ?)`);
+    insertScan = db.prepare(`INSERT INTO ${table} (seq, id, role, sender, sender_persona_id, text, at) VALUES (?, ?, ?, ?, ?, ?, ?)`);
     const batch = [];
     const flush = () => {
       if (!batch.length) return;
       transact(db, () => {
-        for (const row of batch) insertScan.run(row.lineNumber, row.id, row.role, row.sender, row.text, row.at);
+        for (const row of batch) insertScan.run(row.lineNumber, row.id, row.role, row.sender, row.sender_persona_id ?? null, row.text, row.at);
       });
       batch.length = 0;
     };
@@ -1589,8 +1743,8 @@ async function scanFullTranscript(db, { sessionId, title, personaId, agentId, cw
     if (!scan.complete) throw new Error("transcript changed while it was being scanned");
 
     const merged = transact(db, () => {
-      const existingById = prepareCached(db, "indexedMessageById", "SELECT id, role, sender, text, at FROM indexed_messages WHERE id = ?");
-      const scanRows = db.prepare(`SELECT id, role, sender, text, at FROM ${table} ORDER BY seq`);
+      const existingById = prepareCached(db, "indexedMessageById", "SELECT id, role, sender, sender_persona_id, text, at FROM indexed_messages WHERE id = ?");
+      const scanRows = db.prepare(`SELECT id, role, sender, sender_persona_id, text, at FROM ${table} ORDER BY seq`);
       const deleteStale = db.prepare(`DELETE FROM indexed_messages WHERE session_id = ? AND id NOT IN (SELECT id FROM ${table})`);
       try {
         let inserted = 0;
@@ -1639,7 +1793,7 @@ async function scanIncrementalTranscript(db, { sessionId, title, personaId, agen
   const flush = () => {
     if (!operations.length) return;
     transact(db, () => {
-      const existingById = prepareCached(db, "indexedMessageById", "SELECT id, role, sender, text, at FROM indexed_messages WHERE id = ?");
+      const existingById = prepareCached(db, "indexedMessageById", "SELECT id, role, sender, sender_persona_id, text, at FROM indexed_messages WHERE id = ?");
       const remove = prepareCached(db, "deleteIndexedMessageById", "DELETE FROM indexed_messages WHERE id = ?");
       for (const operation of operations) {
         if (operation.deleteId) {
@@ -1766,8 +1920,8 @@ export function indexGroupMessage(db, { groupId, message } = {}) {
   const id = `g_${sha256(`${gid}\0${key}`).slice(0, 24)}`;
   const at = typeof message.at === "number" && Number.isFinite(message.at) ? Math.round(message.at) : nowMs();
   const sender = cleanOptionalText(message.senderName ?? message.senderPersonaId ?? message.sender);
-  const row = { id, session_id: `group:${gid}`, group_id: gid, role: message.role, sender, text, at };
-  const existing = plain(prepareCached(db, "indexedMessageById", "SELECT id, role, sender, text, at FROM indexed_messages WHERE id = ?").get(id));
+  const row = { id, session_id: `group:${gid}`, group_id: gid, role: message.role, sender, sender_persona_id: cleanOptionalText(message.senderPersonaId), text, at };
+  const existing = plain(prepareCached(db, "indexedMessageById", "SELECT id, role, sender, sender_persona_id, text, at FROM indexed_messages WHERE id = ?").get(id));
   if (!existing || !sameIndexedMessage(existing, row)) {
     upsertIndexedMessage(db, row);
     noteIndexedWrites(db, 1);
@@ -1784,7 +1938,7 @@ export function describeMemorySchema() {
       "memories(id TEXT PK, persona_id, scope global|persona|project, project, kind preference|decision|fact|thread|person, title, content, tags, pinned 0|1, source_session_id, created_at, updated_at, archived_at)",
       "memories_fts(id UNINDEXED, title, content, tags) FTS5 external content over memories, unicode61 remove_diacritics 1",
       "indexed_sessions(session_id TEXT PK, title, persona_id, agent_id, cwd, file_path, file_mtime, file_size, indexed_offset, indexed_lines, header_hash, updated_at)",
-      "indexed_messages(id TEXT PK, session_id, group_id, role user|assistant, sender, text <= 8KB, at)",
+      "indexed_messages(id TEXT PK, session_id, group_id, role user|assistant, sender, sender_persona_id, text <= 8KB, at)",
       "messages_fts(id UNINDEXED, session_id UNINDEXED, group_id UNINDEXED, text) FTS5 external content over indexed_messages",
     ].join("\n"),
     examples: [

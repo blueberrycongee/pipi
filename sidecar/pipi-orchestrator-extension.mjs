@@ -19,6 +19,7 @@ const jsonSchema = (schema) => schema;
 
 const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls", "agents_list", "workspaces_list", "sessions_list", "session_read", "devices_list", "present_files", "message_edit"]);
 const READ_ONLY_AUTOMATION_ACTIONS = new Set(["list", "events", "help"]);
+const READ_ONLY_MEMORY_ACTIONS = new Set(["schema", "sql", "search", "list"]);
 const FILE_CHANGE_TOOLS = new Set(["edit", "write"]);
 
 let currentRuntimeMode = process.env.PIPI_RUNTIME_MODE || "full-access";
@@ -67,6 +68,7 @@ export default async function pipiSessionExtension(pi) {
     if (currentRuntimeMode === "full-access") return;
     if (READ_ONLY_TOOLS.has(event.toolName)) return;
     if (event.toolName === "automations" && READ_ONLY_AUTOMATION_ACTIONS.has(event.input?.action)) return;
+    if (event.toolName === "memory" && READ_ONLY_MEMORY_ACTIONS.has(event.input?.action)) return;
     if (currentRuntimeMode === "auto-accept-edits" && FILE_CHANGE_TOOLS.has(event.toolName)) return;
     const approved = await ctx.ui.confirm(`Allow ${event.toolName}?`, toolInputSummary(event.input), { signal: ctx.signal });
     if (!approved) {
