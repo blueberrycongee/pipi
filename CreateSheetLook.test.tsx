@@ -1,6 +1,6 @@
 import { expect, open, test } from "nsh/test";
 
-// macOS visual acceptance for the unified create panel:
+// macOS visual acceptance for the unified create panel and WeChat pairing banner:
 //
 //   nsh test CreateSheetLook.test.tsx --target macos
 
@@ -9,13 +9,14 @@ type Scheme = "light" | "dark";
 async function shot(app: any, path: string) {
   try {
     await app.screenshot(path);
-  } catch {
+  } catch (error) {
+    if (!(error instanceof Error) || error.message !== "a screenshot needs a real platform, which draws the app: run the test with `--target`") throw error;
   }
 }
 
 const now = Date.now();
 
-const personaSeed = (personaId: string, title: string, description: string) => ({
+const personaSeed = (personaId: string, title: string, description: string, extra: Record<string, unknown> = {}) => ({
   id: `s_${personaId}`,
   title,
   titleLocked: true,
@@ -34,7 +35,10 @@ const personaSeed = (personaId: string, title: string, description: string) => (
   createdAt: now - 80_000,
   lastActive: now - 10_000,
   description,
+  ...extra,
 });
+
+const TEN_ENGINES = ["pi", "claude", "codex", "devin", "cursor", "opencode", "gemini", "copilot", "grok", "goose"];
 
 const launch = (colorScheme: Scheme) =>
   open("./Harness.tsx", {
@@ -46,53 +50,82 @@ const launch = (colorScheme: Scheme) =>
     clock: {},
     storage: {
       "harness.scenario": "multi",
+      "harness.agents": JSON.stringify(TEN_ENGINES),
       "harness.daemonSessions": JSON.stringify([
         personaSeed("default", "Pip", "主对话"),
         personaSeed("researcher", "研究员", "查资料，并逐条给出来源"),
-        personaSeed("writer", "文档助手", "把改动写成能读的说明"),
+        personaSeed("wechat", "微信助理", "通过微信收发消息", { presetId: "wechat-companion", coat: "shiba" }),
       ]),
       "pipi.prefs.v1": JSON.stringify({ appearance: colorScheme, language: "zh" }),
     },
   });
 
 for (const colorScheme of ["light", "dark"] as const) {
-  test(`the create panel in browse, group, blank and preset states ${colorScheme}`, async () => {
+  test(`Wave 6 create flow progressive disclosure & WeChat pairing banner ${colorScheme}`, async () => {
     const app = await launch(colorScheme);
     await app.waitFor("id:sidebar-personas");
+
+    // 1. WeChat companion conversation — State B (unlinked 42px compact bar)
+    await app.press("id:sidebar-persona-wechat");
+    await app.waitFor("id:wechat-connect-banner");
+    await app.wait(280);
+    await shot(app, `.nsh/shots/create-w6-6-wechat-banner-unlinked-${colorScheme}.png`);
+
+    // 2. WeChat companion conversation — State A (connected, pairing code floating banner)
+    await app.press("id:wechat-scan-connect");
+    await app.waitFor("id:persona-info-drawer");
+    await app.waitFor("id:wechat-pairing-banner", { timeout: 6000 });
+    // Close drawer so the banner sits cleanly over the full conversation stage.
+    await app.press("id:persona-drawer-close");
+    await app.waitUntil(() => app.count("id:persona-info-drawer") === 0);
+    await app.wait(320);
+    await shot(app, `.nsh/shots/create-w6-5-wechat-banner-pairing-${colorScheme}.png`);
+
+    // 3. CreateSheet — golden dimensions (780×560, 268px preview)
     await app.press("id:sidebar-create");
     await app.waitFor("id:create-option-blank");
-    await app.wait(320);
+    await app.wait(280);
     const panel = app.layout("id:create-sheet")!;
-    expect(Math.round(panel.width)).toBe(720);
-    expect(Math.round(panel.height)).toBe(548);
-    expect(Math.round(app.layout("id:create-preview")!.width)).toBe(264);
-    await shot(app, `.nsh/shots/create-panel-browse-${colorScheme}.png`);
+    expect(Math.round(panel.width)).toBe(780);
+    expect(Math.round(panel.height)).toBe(560);
+    expect(Math.round(app.layout("id:create-preview")!.width)).toBe(268);
 
-    await app.press("id:create-option-agent-default");
-    await app.press("id:create-option-agent-researcher");
-    await app.waitFor("id:create-group-name-row");
-    expect(await app.value("id:create-group-name")).toBe("Pip 和 研究员");
-    await app.wait(320);
-    await shot(app, `.nsh/shots/create-panel-group-${colorScheme}.png`);
-
-    await app.press("id:create-close");
-    await app.waitUntil(() => app.count("id:create-sheet-layer") === 0);
-    await app.press("id:sidebar-create");
-    await app.waitFor("id:create-option-blank");
+    // 4. Blank Super Agent configure main page (0-scroll 2-row summary card)
     await app.press("id:create-option-blank");
     await app.waitFor("id:persona-create-form");
     await app.type("id:persona-name-input", "暗坑猎手");
     await app.waitFor("id:create-preview-name");
-    expect(app.texts()).toContain("暗坑猎手");
-    await app.press("id:persona-create-coat-shiba");
-    await app.wait(320);
-    await shot(app, `.nsh/shots/create-panel-blank-${colorScheme}.png`);
+    await app.wait(280);
+    await shot(app, `.nsh/shots/create-w6-2-blank-main-${colorScheme}.png`);
 
+    // 5. Look sub-view (5-column large coat grid + live left preview sync)
+    await app.press("id:persona-look-row");
+    await app.waitFor("id:persona-look-subview");
+    await app.press("id:persona-create-coat-shiba");
+    await app.wait(280);
+    await shot(app, `.nsh/shots/create-w6-3-look-subview-${colorScheme}.png`);
+
+    // Back to main, then into Engine & model sub-view with 10 engines expanded + fixed bottom Effort
+    await app.press("id:create-submit");
+    await app.waitFor("id:persona-configure-main");
+    await app.press("id:persona-engine-row");
+    await app.waitFor("id:persona-engine-subview");
+    await app.waitFor("id:persona-engine-picker-toggle");
+    await app.press("id:persona-engine-picker-toggle");
+    await app.waitFor("id:persona-engine-picker-grid");
+    await app.wait(280);
+    await shot(app, `.nsh/shots/create-w6-4-engine-10-open-${colorScheme}.png`);
+
+    // 6. WeChat preset configure main page (post-scan connected green card)
     await app.press("id:create-back");
-    await app.waitFor("id:create-option-blank");
-    await app.press("id:create-option-preset-repo-auditor");
-    await app.waitFor("id:preset-workspace-input");
-    await app.wait(320);
-    await shot(app, `.nsh/shots/create-panel-preset-${colorScheme}.png`);
+    await app.waitFor("id:persona-configure-main");
+    await app.press("id:create-back");
+    await app.waitFor("id:create-option-preset-wechat-companion");
+    await app.press("id:create-option-preset-wechat-companion");
+    await app.waitFor("id:preset-wechat-qr-start");
+    await app.press("id:preset-wechat-qr-start");
+    await app.waitFor("id:preset-wechat-connected", { timeout: 6000 });
+    await app.wait(280);
+    await shot(app, `.nsh/shots/create-w6-1-wechat-main-${colorScheme}.png`);
   }, 180000);
 }

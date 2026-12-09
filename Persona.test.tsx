@@ -227,16 +227,27 @@ test("the creation panel picks a coat, preset, image and engine in one pass", as
   await app.press("id:sidebar-create");
   await app.waitFor("id:create-sheet");
   await app.press("id:create-option-blank");
-  await app.waitFor("id:persona-create-form");
+  await app.waitFor("id:persona-configure-main");
   expect(app.count("id:create-preview-avatar")).toBe(1);
-  expect(app.count("id:persona-create-coat-picker")).toBe(1);
-  expect(app.count("id:persona-engine-claude")).toBe(1);
+  expect(app.count("id:persona-create-coat-picker")).toBe(0);
+  expect(app.count("id:persona-engine-claude")).toBe(0);
+  expect(app.count("id:persona-look-row")).toBe(1);
+  expect(app.count("id:persona-engine-row")).toBe(1);
 
+  await app.press("id:persona-look-row");
+  await app.waitFor("id:persona-create-coat-picker");
   await app.press("id:persona-create-coat-shiba");
+  await app.press("id:persona-create-upload-image");
+  await app.press("id:create-submit");
+  await app.waitFor("id:persona-configure-main");
+
   await app.press("id:persona-preset-coding");
   expect(app.value("id:persona-description-input")).toBe("A pragmatic pair programmer who knows my projects.");
-  await app.press("id:persona-create-upload-image");
+  await app.press("id:persona-engine-row");
+  await app.waitFor("id:persona-model-list");
   await app.press("id:persona-engine-claude");
+  await app.press("id:create-submit");
+  await app.waitFor("id:persona-configure-main");
   await app.type("id:persona-name-input", "Nova");
   await app.press("id:create-submit");
   await app.waitUntil(() => app.count("id:persona-create-form") === 0);
@@ -1231,16 +1242,16 @@ test("Dynamic Island creation dialog handles folded summary, single engine, dire
   await app.press("id:sidebar-create");
   await app.waitFor("id:create-sheet");
   await app.press("id:create-option-blank");
-  await app.waitFor("id:persona-create-form");
+  await app.waitFor("id:persona-configure-main");
 
-  // 1. Folded by default (single wing) with compact summary line.
-  expect(app.count("id:persona-engine-island")).toBe(1);
-  expect(app.count("id:persona-engine-summary")).toBe(1);
+  // The compact main page exposes engine details only behind its summary row.
+  expect(app.count("id:persona-engine-island")).toBe(0);
+  expect(app.count("id:persona-engine-summary")).toBe(0);
   expect(app.count("id:persona-engine-wing")).toBe(0);
+  expect(app.count("id:persona-engine-row")).toBe(1);
   expect(app.count("id:create-preview-name")).toBe(1);
 
-  // 2. Clicking current engine (Pi) opens its inline panel with search and a vertical grouped list.
-  await app.press("id:persona-engine-pi");
+  await app.press("id:persona-engine-row");
   await app.waitFor("id:persona-model-list");
   expect(app.count("id:persona-model-search")).toBe(1);
   expect(app.count("id:persona-thinking-segmented")).toBe(1);
@@ -1251,16 +1262,10 @@ test("Dynamic Island creation dialog handles folded summary, single engine, dire
   await app.press("id:persona-model-search-clear");
   await app.waitFor("id:persona-model-gpt-5.1");
 
-  // Clicking the current engine again folds the panel back to the compact island.
-  await app.press("id:persona-engine-pi");
-  await app.waitUntil(() => app.count("id:persona-model-list") === 0);
-
   // 3. Clicking Devin (cold cloud engine) unfolds straight to quiet fallback hint — never skeleton, never blocks Create.
   await app.press("id:persona-engine-devin");
   await app.waitFor("id:persona-model-fallback");
   expect(app.count("id:persona-model-skeleton")).toBe(0);
-  await app.type("id:persona-name-input", "Cloudy");
-  expect(app.enabled("id:create-submit")).toBe(true);
 
   // 4. Clicking Antigravity (cold local engine) shows equal-height skeleton rows, then hydrates real rows via prewarm!
   await app.press("id:persona-engine-antigravity");
@@ -1290,6 +1295,8 @@ test("Dynamic Island creation dialog handles folded summary, single engine, dire
   await app.press("id:persona-thinking-high");
   await app.press("id:persona-config-speed-fast");
 
+  await app.press("id:create-submit");
+  await app.waitFor("id:persona-configure-main");
   await app.clear("id:persona-name-input");
   await app.type("id:persona-name-input", "Sora");
   await app.press("id:create-submit");
@@ -1313,7 +1320,7 @@ test("Dynamic Island creation dialog handles folded summary, single engine, dire
   });
 }, 120000);
 
-test("Dynamic Island stays visible and expandable even when only one engine is installed", async () => {
+test("the engine summary opens the shared panel even when only one engine is installed", async () => {
   const app = await launch({
     "harness.agents": JSON.stringify(["pi"]),
   });
@@ -1322,11 +1329,12 @@ test("Dynamic Island stays visible and expandable even when only one engine is i
   await app.press("id:sidebar-create");
   await app.waitFor("id:create-sheet");
   await app.press("id:create-option-blank");
-  await app.waitFor("id:persona-create-form");
-  expect(app.count("id:persona-engine-island")).toBe(1);
-  expect(app.count("id:persona-engine-pi")).toBe(1);
-  await app.press("id:persona-engine-summary");
+  await app.waitFor("id:persona-configure-main");
+  expect(app.count("id:persona-engine-island")).toBe(0);
+  expect(app.count("id:persona-engine-row")).toBe(1);
+  await app.press("id:persona-engine-row");
   await app.waitFor("id:persona-model-list");
+  expect(app.count("id:persona-engine-single")).toBe(1);
   expect(app.count("id:persona-model-claude-sonnet-4-5")).toBe(1);
 }, 120000);
 

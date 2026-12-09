@@ -95,9 +95,181 @@ test("browse lists the blank start, every preset, and the Super Agents already h
   expect(app.count("id:persona-create-form")).toBe(0);
   expect(app.count("id:persona-description-input")).toBe(0);
   expect(app.count("id:persona-preset-coding")).toBe(0);
-  await app.waitFor("id:preset-look-engine-toggle");
+  await app.waitFor("id:preset-summary-card");
+  expect(app.count("id:preset-look-row")).toBe(1);
+  expect(app.count("id:preset-engine-row")).toBe(1);
+  expect(app.count("id:preset-look-engine-toggle")).toBe(0);
   await app.press("id:create-back");
   await app.waitFor("id:create-option-blank");
+});
+
+
+test("the golden panel keeps the blank configure main page compact and zero-scroll", async () => {
+  const app = await launch();
+  await openSheet(app);
+
+  expect(Math.round(app.layout("id:create-sheet")!.width)).toBe(780);
+  expect(Math.round(app.layout("id:create-sheet")!.height)).toBe(560);
+  expect(Math.round(app.layout("id:create-preview")!.width)).toBe(268);
+
+  await app.press("id:create-option-blank");
+  await app.waitFor("id:persona-configure-main");
+  expect(app.count("id:create-configure-scroll")).toBe(0);
+  expect(app.count("id:persona-create-coat-picker")).toBe(0);
+  expect(app.count("id:persona-engine-island")).toBe(0);
+  expect(app.count("id:persona-look-row")).toBe(1);
+  expect(app.count("id:persona-engine-row")).toBe(1);
+  expect(Math.round(app.layout("id:persona-name-input")!.height)).toBe(36);
+  expect(Math.round(app.layout("id:persona-description-input")!.height)).toBe(36);
+  expect(app.texts()).not.toContain("Adopt");
+  expect(app.texts()).not.toContain("领养");
+});
+
+test("configure disclosure moves main to look to engine and back", async () => {
+  const app = await launch();
+  await openSheet(app);
+  await app.press("id:create-option-blank");
+  await app.waitFor("id:persona-configure-main");
+
+  await app.press("id:persona-look-row");
+  await app.waitFor("id:persona-create-coat-picker");
+  expect(app.count("id:persona-name-input")).toBe(0);
+  expect(app.texts()).toContain("Choose a look");
+  expect(app.texts()).toContain("Pick a cat or dog, or upload a custom avatar");
+  expect(app.texts()).toContain("Done");
+  await app.press("id:persona-create-coat-shiba");
+  expect(app.accessibility("id:persona-create-coat-shiba")?.selected).toBe(true);
+  await app.press("id:create-submit");
+  await app.waitFor("id:persona-configure-main");
+
+  await app.press("id:persona-engine-row");
+  await app.waitFor("id:persona-model-list");
+  expect(app.texts()).toContain("Engine and model");
+  expect(app.texts()).toContain("Choose the engine, default model, and thinking depth");
+  expect(app.count("id:persona-thinking-segmented")).toBe(1);
+  await app.press("id:create-submit");
+  await app.waitFor("id:persona-configure-main");
+});
+
+test("the Studio Mat shortcuts open look and engine directly", async () => {
+  const app = await launch();
+  await openSheet(app);
+  await app.press("id:create-option-blank");
+  await app.waitFor("id:persona-configure-main");
+
+  await app.press("id:create-preview-look-button");
+  await app.waitFor("id:persona-create-coat-picker");
+  await app.press("id:create-back");
+  await app.waitFor("id:persona-configure-main");
+
+  await app.press("id:create-preview-engine-summary");
+  await app.waitFor("id:persona-model-list");
+  await app.press("id:create-back");
+  await app.waitFor("id:persona-configure-main");
+  await app.press("id:create-back");
+  await app.waitFor("id:create-option-blank");
+});
+
+test("Escape backs out one disclosure level at a time", async () => {
+  const app = await launch();
+  await openSheet(app);
+  await app.press("id:create-option-blank");
+  await app.waitFor("id:persona-configure-main");
+  await app.press("id:persona-look-row");
+  await app.waitFor("id:persona-create-coat-picker");
+
+  await app.keyboard.press("escape");
+  await app.waitFor("id:persona-configure-main");
+  expect(app.count("id:create-sheet-layer")).toBe(1);
+  await app.keyboard.press("escape");
+  await app.waitFor("id:create-option-blank");
+  expect(app.count("id:create-sheet-layer")).toBe(1);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:create-sheet-layer") === 0);
+});
+
+test("ten engines stay inside customize engine and the picker returns to the model list", async () => {
+  const ids = ["pi", "claude", "codex", "devin", "cursor", "opencode", "gemini", "copilot", "amp", "antigravity"];
+  const app = await launch({ "harness.agents": JSON.stringify(ids) });
+  await openSheet(app);
+  await app.press("id:create-option-blank");
+  await app.waitFor("id:persona-configure-main");
+  await app.press("id:persona-engine-row");
+  await app.waitFor("id:persona-engine-picker-toggle");
+  expect(Math.round(app.layout("id:persona-engine-picker-toggle")!.height)).toBe(36);
+
+  await app.press("id:persona-engine-picker-toggle");
+  await app.waitFor("id:persona-engine-picker-grid");
+  const panel = app.layout("id:persona-engine-subview")!;
+  const grid = app.layout("id:persona-engine-picker-grid")!;
+  expect(grid.y + grid.height).toBeLessThanOrEqual(panel.y + panel.height + 1);
+  await app.type("id:persona-engine-search", "gemini");
+  await app.press("id:persona-engine-option-gemini");
+  await app.waitUntil(() => app.count("id:persona-engine-picker-grid") === 0);
+  expect(app.count("id:persona-thinking-segmented")).toBe(1);
+  expect(app.count("id:persona-model-skeleton") + app.count("id:persona-model-fallback") + app.count("id:persona-model-list")).toBeGreaterThan(0);
+  await app.press("id:create-submit");
+  await app.waitFor("id:persona-configure-main");
+});
+
+test("a cold engine keeps the chosen thinking level through creation", async () => {
+  const app = await launch({ "harness.agents": JSON.stringify(["pi", "antigravity"]) });
+  await openSheet(app);
+  await app.press("id:create-option-blank");
+  await app.waitFor("id:persona-configure-main");
+  await app.press("id:persona-engine-row");
+  await app.waitFor("id:persona-model-list");
+
+  await app.press("id:persona-engine-antigravity");
+  await app.waitFor("id:persona-model-skeleton");
+  await app.press("id:persona-thinking-high");
+  expect(app.accessibility("id:persona-thinking-high")?.selected).toBe(true);
+  await app.press("id:create-submit");
+  await app.waitFor("id:persona-configure-main");
+
+  await app.type("id:persona-name-input", "Nova");
+  await app.press("id:create-submit");
+  await app.waitUntil(() => app.count("id:persona-create-form") === 0);
+  await app.waitFor("text:Hey, I'm Nova.");
+  const stored = JSON.parse(app.storage()["pipi.prefs.v1"] ?? "{}");
+  expect(stored.personaSessionChoices?.nova?.agents?.antigravity?.thinkingLevel).toBe("high");
+});
+
+test("a preset keeps cold-engine effort in the adoption input", async () => {
+  const app = await launch({ "harness.agents": JSON.stringify(["pi", "antigravity"]) });
+  await openSheet(app);
+  await app.press("id:create-option-preset-tech-radar");
+  await app.waitFor("id:preset-configure-main");
+  await app.press("id:preset-engine-row");
+  await app.waitFor("id:preset-model-list");
+
+  await app.press("id:preset-engine-antigravity");
+  await app.waitFor("id:preset-model-skeleton");
+  await app.press("id:preset-thinking-high");
+  await app.press("id:create-submit");
+  await app.waitFor("id:preset-configure-main");
+  await app.press("id:create-submit");
+  await app.waitUntil(() => app.count("id:create-sheet-layer") === 0, { timeout: 8000 });
+
+  const adoptions = JSON.parse(app.storage()["harness.presetAdoptions"] ?? "[]");
+  expect(adoptions.length).toBe(1);
+  expect(adoptions[0].agentId).toBe("antigravity");
+  expect(adoptions[0].thinkingLevel).toBe("high");
+});
+
+test("the WeChat preset explains scanning before and after connection", async () => {
+  const app = await launch();
+  await openSheet(app);
+  await app.press("id:create-option-preset-wechat-companion");
+  await app.waitFor("id:preset-wechat-qr-start");
+  expect(app.texts()).toContain("Show WeChat QR code");
+  expect(app.texts()).toContain("You can also create first and scan later in the conversation");
+
+  await app.press("id:preset-wechat-qr-start");
+  await app.waitFor("text:Scan with WeChat on your phone");
+  await app.waitFor("id:preset-wechat-connected", { timeout: 6000 });
+  expect(app.texts()).toContain("Connected to WeChat");
+  expect(app.texts()).toContain("After you create it, copy the pairing code on the conversation page and send it to the WeChat bot.");
 });
 
 test("one person starts a chat, two make a group", async () => {
@@ -186,6 +358,8 @@ test("with no usable coding engine the configure view degrades with an explanati
   await app.waitFor("id:create-no-engine");
   expect(app.texts()).toContain("No coding engine is available. Install or sign in to one first.");
   await app.type("id:persona-name-input", "Nova");
+  await app.submit("id:persona-name-input");
+  expect(app.count("id:persona-create-form")).toBe(1);
   await app.waitUntil(() => app.enabled("id:create-submit") === false);
 });
 
@@ -306,13 +480,14 @@ test("the panel fits a narrow window without clipping the list or the footer", a
   await app.waitFor("id:create-sheet");
   const sheet = app.layout("id:create-sheet")!;
   expect(sheet.x).toBeGreaterThanOrEqual(0);
-  expect(sheet.width).toBeLessThanOrEqual(520);
+  expect(Math.round(sheet.width)).toBe(472);
+  expect(app.count("id:create-preview")).toBe(0);
   const submit = app.layout("id:create-submit")!;
   expect(submit.x + submit.width).toBeLessThanOrEqual(sheet.x + sheet.width + 1);
   await app.press("id:create-option-blank");
   await app.waitFor("id:persona-create-form");
-  const scroll = app.layout("id:create-configure-scroll")!;
-  expect(scroll.height).toBeGreaterThan(0);
+  const stage = app.layout("id:create-configure-stage")!;
+  expect(stage.height).toBeGreaterThan(0);
 });
 
 test("group preview avatar updates reactively for 3+ members and long blurbs stay inside the row", async () => {
@@ -348,8 +523,8 @@ test("group preview avatar updates reactively for 3+ members and long blurbs sta
   expect(await app.value("id:create-group-name")).toBe("Pip 和 移动与多端");
 
   await app.press("id:create-option-agent-i18n");
-  expect(await app.value("id:create-group-name")).toBe("Pip、移动与多端 及另外 1 人");
-  expect(app.texts()).not.toContain("Pip、移动与多端 等 1 人");
+  expect(await app.value("id:create-group-name")).toBe("Pip、移动与多端、多语言工坊");
+  expect(app.texts()).not.toContain("Pip、移动与多端 及另外 1 人");
 
   // Long blurbs must stay inside the row without pushing the option wider than the sheet.
   const sheet = app.layout("id:create-sheet")!;

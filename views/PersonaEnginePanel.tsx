@@ -40,6 +40,12 @@ const SEARCH_LIST_THRESHOLD = 8;
 const PREWARM_TIMEOUT_MS = 8_000;
 const DEFAULT_PI_LEVELS: ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh"];
 const DEFAULT_CLAUDE_LEVELS: ThinkingLevel[] = ["off", "low", "medium", "high"];
+const DEFAULT_COLD_EFFORT_LEVELS: ThinkingLevel[] = ["low", "medium", "high"];
+
+/** Engines whose cold catalogs may expose a temporary effort ladder until their real one arrives. */
+const COLD_EFFORT_AGENT_IDS = new Set(["codex", "antigravity", "gemini", "devin", "cursor"]);
+/** ACP harnesses explicitly documented as having no reasoning/effort control; empty until one is. */
+const COLD_NO_EFFORT_ACP_AGENT_IDS = new Set<string>([]);
 
 const SKELETON_ROWS = [
   { main: "62%", meta: 44 },
@@ -49,7 +55,7 @@ const SKELETON_ROWS = [
   { main: "56%", meta: 34 },
 ] as const;
 
-type Read<T> = T | (() => T);
+export type Read<T> = T | (() => T);
 const readProp = <T,>(value: Read<T> | undefined, fallback: T): T =>
   typeof value === "function" ? (value as () => T)() : value ?? fallback;
 const readOptional = <T,>(value: Read<T | undefined>): T | undefined =>
@@ -77,8 +83,7 @@ export function configChoices(config: SessionModelConfig): { value: string | boo
   return config.options ?? [];
 }
 
-/** Resolves valid thinking/effort levels for `(agent, model)` from real engine metadata only. */
-export function thinkingLevelsForSelection(
+function readyThinkingLevelsForSelection(
   agent: Pick<AgentHarnessStatus, "id" | "driver"> | undefined,
   model: Model | undefined,
   cachedLevels: readonly ThinkingLevel[],
@@ -107,6 +112,41 @@ export function thinkingLevelsForSelection(
     return [...new Set(["off", ...model.effortLevels])] as ThinkingLevel[];
   }
   return cachedLevels.length > 1 ? [...cachedLevels] : [];
+}
+
+function coldCatalogInfersEffort(agent: Pick<AgentHarnessStatus, "id" | "driver">): boolean {
+  if (agent.driver === "codex" || agent.driver === "cursor") return true;
+  if (COLD_EFFORT_AGENT_IDS.has(agent.id)) return true;
+  return agent.driver === "acp" && !COLD_NO_EFFORT_ACP_AGENT_IDS.has(agent.id);
+}
+
+/**
+ * Resolves effective thinking/effort levels for `(agent, model)`. Ready models use only real
+ * engine metadata; cold catalogs receive a truthful temporary ladder from cached levels or the
+ * engine family so the control is usable immediately, then reconciles when prewarm lands.
+ */
+export function effectiveThinkingLevelsForSelection(
+  agent: Pick<AgentHarnessStatus, "id" | "driver"> | undefined,
+  model: Model | undefined,
+  cachedLevels: readonly ThinkingLevel[],
+): ThinkingLevel[] {
+  if (!agent) return [];
+  const cold = !model || model.provider === "unknown" || (model.id === "default" && !model.reasoning);
+  if (!cold) return readyThinkingLevelsForSelection(agent, model, cachedLevels);
+  if (cachedLevels.length > 1) return [...cachedLevels];
+  if (agent.driver === "pi") return [...DEFAULT_PI_LEVELS];
+  if (agent.driver === "claude") return [...DEFAULT_CLAUDE_LEVELS];
+  if (coldCatalogInfersEffort(agent)) return [...DEFAULT_COLD_EFFORT_LEVELS];
+  return [];
+}
+
+/** Back-compatible name kept for existing callers; now includes the cold-catalog inference. */
+export function thinkingLevelsForSelection(
+  agent: Pick<AgentHarnessStatus, "id" | "driver"> | undefined,
+  model: Model | undefined,
+  cachedLevels: readonly ThinkingLevel[],
+): ThinkingLevel[] {
+  return effectiveThinkingLevelsForSelection(agent, model, cachedLevels);
 }
 
 /** Keeps the current thinking choice if valid on the next model; otherwise converges smoothly to a supported level. */
@@ -225,7 +265,7 @@ function SkeletonModelRows(props: { active: () => boolean; testIDPrefix: string 
 }
 
 /** One engine as a selectable pill: its logo and name, the picked one raised on a card. */
-function engineChip(tid: string, agent: AgentHarnessStatus, selected: () => boolean, onPress: () => void) {
+function engineChip(tid: string, agent: AgentHarnessStatus, selected: () => boolean, onPress: () => void, height = 26) {
   return (
     <BaseButton
       testID={`${tid}-engine-${agent.id}`}
@@ -233,13 +273,193 @@ function engineChip(tid: string, agent: AgentHarnessStatus, selected: () => bool
       selected={selected()}
       accessibilityLabel={agent.name}
       onPress={onPress}
-      class={`${uiHeight(26)} shrink-0 flex-row items-center gap-1.5 rounded-full border-[0.5px] px-2.5 ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} ${
+      class={`${uiHeight(height)} shrink-0 flex-row items-center gap-1.5 rounded-full border-[0.5px] px-2.5 ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} ${
         selected() ? "border-hairline-hover bg-card shadow-field dark:bg-card" : "border-transparent hover:bg-accent"
       }`}
     >
       <AgentLogo id={agent.id} size={13} />
       <Text class={`${uiType("xs")} ${selected() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{agent.name}</Text>
     </BaseButton>
+  );
+}
+
+export interface EngineSelectorBarProps {
+  /** Engines already filtered by the host to the ones the person may pick. */
+  agents: Read<AgentHarnessStatus[]>;
+  /** The engine currently being shown (browsing state, not necessarily the live session engine). */
+  agentId: Read<string>;
+  /** Direct engine pick for the 2–6 pill mode. */
+  onSelectAgent: (agentId: string) => void;
+  /** Controlled expansion state for the fixed single-row 7+ engine switcher. */
+  pickerOpen?: Read<boolean>;
+  /** Host toggle callback for the 7+ mode; the host owns where `EnginePickerGrid` is rendered. */
+  onTogglePicker?: () => void;
+  testIDPrefix?: string;
+}
+
+/**
+ * Adaptive engine selector that mathematically cannot overflow: one quiet badge for a single
+ * engine, direct wrap pills for a handful, and a constant-height picker button for large catalogs.
+ */
+export function EngineSelectorBar(props: EngineSelectorBarProps) {
+  const tid = props.testIDPrefix ?? "engine";
+  const agents = () => readProp(props.agents, [] as AgentHarnessStatus[]);
+  const count = () => agents().length;
+  const agentId = () => readProp(props.agentId, "");
+  const current = () => agents().find((agent) => agent.id === agentId()) ?? agents()[0];
+  const open = () => readProp(props.pickerOpen, false);
+
+  return (
+    <View testID={`${tid}-engine-selector`} class="w-full">
+      <If when={count() === 1}>
+        <View testID={`${tid}-engine-single`} class={`${uiHeight(32)} w-full flex-row items-center gap-1.5 px-1`}>
+          <AgentLogo id={current()?.id ?? ""} size={14} />
+          <Text class={`truncate ${uiType("sm")} font-medium text-foreground`}>{current()?.name ?? ""}</Text>
+        </View>
+      </If>
+
+      <If when={count() > 1 && count() <= 6}>
+        <View
+          testID={`${tid}-engine-pills`}
+          class="w-full flex-row flex-wrap items-center gap-1"
+        >
+          {agents().map((agent) => engineChip(tid, agent, () => agentId() === agent.id, () => props.onSelectAgent(agent.id), 28))}
+        </View>
+      </If>
+
+      <If when={count() >= 7}>
+        <BaseButton
+          testID={`${tid}-engine-picker-toggle`}
+          accessibilityLabel={tf("Choose engine ({count} available)", "选择引擎（共 {count} 个）", { count: count() })}
+          onPress={() => props.onTogglePicker?.()}
+          class={`${uiHeight(36)} w-full flex-row items-center gap-2 rounded-xl corner-squircle border-[0.5px] px-2.5 ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} ${
+            open() ? "border-hairline-hover bg-card shadow-field dark:bg-card" : "border-hairline bg-card/70 hover:bg-accent/70 dark:bg-card/45"
+          }`}
+        >
+          <AgentLogo id={current()?.id ?? ""} size={15} />
+          <Text class={`min-w-0 flex-1 truncate text-left ${uiType("sm")} font-medium text-foreground`}>{current()?.name ?? ""}</Text>
+          <View class="h-5 shrink-0 flex-row items-center gap-0.5 rounded-full bg-muted/70 px-2 dark:bg-muted/55">
+            <Text class={`${uiType("2xs")} text-muted-foreground`}>{tf("{count} engines", "共 {count} 个引擎", { count: count() })}</Text>
+            <Icon name={open() ? "chevronUp" : "chevronDown"} size={10} tone="subtle" />
+          </View>
+        </BaseButton>
+      </If>
+    </View>
+  );
+}
+
+export interface EnginePickerGridProps {
+  /** Engines shown in the expanded two-column grid. */
+  agents: Read<AgentHarnessStatus[]>;
+  /** The engine currently being shown; selecting another calls `onSelectAgent` exactly once. */
+  agentId: Read<string>;
+  /** Pick callback. The host controls navigation/collapse after receiving it. */
+  onSelectAgent: (agentId: string) => void;
+  /** Fill the host's flexible middle zone; leave false inside intrinsic popups. */
+  fillHeight?: Read<boolean>;
+  /** Optional maximum height for intrinsic surfaces. */
+  maxHeight?: Read<number | undefined>;
+  /** Mirrors search-focus transitions so hosts can suspend outside-click dismissal while typing. */
+  onInputFocusChange?: (focused: boolean) => void;
+  testIDPrefix?: string;
+}
+
+function rowsOf<T>(list: readonly T[], columns: number): T[][] {
+  const rows: T[][] = [];
+  for (let index = 0; index < list.length; index += columns) rows.push(list.slice(index, index + columns));
+  return rows;
+}
+
+/** Searchable two-column engine grid for the 7+ mode, scrollable inside the host's middle zone. */
+export function EnginePickerGrid(props: EnginePickerGridProps) {
+  const tid = props.testIDPrefix ?? "engine";
+  const query = signal("");
+  const agents = () => readProp(props.agents, [] as AgentHarnessStatus[]);
+  const agentId = () => readProp(props.agentId, "");
+  const fill = () => readProp(props.fillHeight, false);
+  const gridMaxHeight = () => readOptional(props.maxHeight);
+  const filtered = computed<AgentHarnessStatus[]>(() => {
+    const q = query().trim().toLowerCase();
+    if (!q) return agents();
+    return agents().filter((agent) =>
+      [agent.name, agent.id, agent.driver, agent.statusText, agent.description].some((text) => text.toLowerCase().includes(q)),
+    );
+  });
+  const rows = computed(() => rowsOf(filtered(), 2));
+
+  return (
+    <View
+      testID={`${tid}-engine-picker-grid`}
+      class={fill() ? "min-h-0 w-full flex-1 flex-col gap-2" : "w-full flex-col gap-2"}
+      style={gridMaxHeight() !== undefined ? { maxHeight: gridMaxHeight()! } : undefined}
+    >
+      <View class="w-full shrink-0 flex-row items-center gap-1.5 rounded-lg corner-squircle border-[0.5px] border-hairline bg-card/85 px-2.5 shadow-field dark:bg-card/70">
+        <Icon name="search" size={12} tone="subtle" />
+        <Input
+          testID={`${tid}-engine-search`}
+          value={query()}
+          placeholder={tr("Search engines", "搜索引擎")}
+          accessibilityLabel={tr("Search engines", "搜索引擎")}
+          autoFocus
+          onChange={({ value }) => query.set(value)}
+          onFocus={() => props.onInputFocusChange?.(true)}
+          onBlur={() => props.onInputFocusChange?.(false)}
+          class={`${uiHeight(28)} min-w-0 flex-1 ${uiType("xs")} text-foreground caret-brand placeholder:text-subtle`}
+        />
+        <If when={Boolean(query())}>
+          <BaseButton
+            testID={`${tid}-engine-search-clear`}
+            accessibilityLabel={tr("Clear search", "清空搜索")}
+            onPress={() => query.set("")}
+            class={`size-4 items-center justify-center rounded-full ${PRESS} hover:bg-accent`}
+          >
+            <Icon name="x" size={10} tone="subtle" />
+          </BaseButton>
+        </If>
+      </View>
+
+      <Scroll
+        testID={`${tid}-engine-grid-scroll`}
+        class={fill() || gridMaxHeight() !== undefined ? "min-h-0 w-full flex-1" : "max-h-64 w-full"}
+        contentClass="gap-1.5 pb-1"
+      >
+        <If when={filtered().length === 0}>
+          <View class="items-center px-4 py-8">
+            <Text testID={`${tid}-engine-grid-empty`} class={`text-center ${uiType("xs")} text-muted-foreground`}>
+              {tf("No engines match “{engineQuery}”.", "没有与“{engineQuery}”匹配的引擎。", { engineQuery: query() })}
+            </Text>
+          </View>
+        </If>
+        {rows().map((row) => (
+          <View class="w-full flex-row gap-1.5">
+            {row.map((agent) => {
+              const selected = () => agentId() === agent.id;
+              return (
+                <View class="min-w-0 flex-1">
+                  <BaseButton
+                    testID={`${tid}-engine-option-${agent.id}`}
+                    role="radio"
+                    selected={selected()}
+                    accessibilityLabel={agent.name}
+                    onPress={() => props.onSelectAgent(agent.id)}
+                    class={`${uiHeight(40)} w-full flex-row items-center gap-2 rounded-xl corner-squircle border-[0.5px] px-2.5 ${PRESS} ${FOCUS_RING} ${
+                      selected() ? "border-hairline-hover bg-card shadow-field dark:bg-card/95" : "border-transparent hover:bg-accent/80"
+                    }`}
+                  >
+                    <AgentLogo id={agent.id} size={16} />
+                    <Text class={`min-w-0 flex-1 truncate text-left ${uiType("sm")} ${selected() ? "font-medium text-foreground" : "text-foreground/85"}`}>
+                      {agent.name}
+                    </Text>
+                    <View class="w-4 shrink-0 items-center">{selected() ? <Icon name="check" size={13} tone="brand-text" /> : null}</View>
+                  </BaseButton>
+                </View>
+              );
+            })}
+            {row.length === 1 ? <View class="min-w-0 flex-1" /> : null}
+          </View>
+        ))}
+      </Scroll>
+    </View>
   );
 }
 
@@ -281,6 +501,7 @@ export function PersonaEnginePanel(props: {
 }) {
   const tid = props.testIDPrefix ?? "persona";
   const modelQuery = signal("");
+  const enginePickerOpen = signal(false);
   const timedOutAgents = signal<Record<string, boolean>>({});
   let probeTimer: ReturnType<typeof setTimeout> | undefined;
   const prewarmedAgents = new Set<string>();
@@ -299,6 +520,21 @@ export function PersonaEnginePanel(props: {
     if (coldCatalog()) return [];
     return readProp(props.modelConfigs, [] as SessionModelConfig[]).filter((cfg) => configChoices(cfg).length >= 2);
   };
+  const enginePickerActive = () => props.headerMode === "tabs" && agents().length >= 7 && enginePickerOpen();
+  const pickEngineFromGrid = (agentId: string) => {
+    props.onSelectEngine?.(agentId);
+    enginePickerOpen.set(false);
+  };
+  const retryCatalogProbe = () => {
+    const agentId = engine();
+    if (!agentId) return;
+    prewarmedAgents.delete(agentId);
+    timedOutAgents.update((prev) => {
+      const next = { ...prev };
+      delete next[agentId];
+      return next;
+    });
+  };
 
   let lastEngine: string | undefined;
   effect(() => {
@@ -310,7 +546,12 @@ export function PersonaEnginePanel(props: {
     if (id !== lastEngine) {
       lastEngine = id;
       modelQuery.set("");
+      enginePickerOpen.set(false);
     }
+  });
+
+  effect(() => {
+    if (!active()) enginePickerOpen.set(false);
   });
 
   // Cold-cache prewarm trigger for local engines while the panel is actually open.
@@ -344,7 +585,7 @@ export function PersonaEnginePanel(props: {
     if (coldCatalog()) return showSkeleton() ? "skeleton" : "fallback";
     return "list";
   };
-  const showSearch = () => !coldCatalog() && engineModels().length > SEARCH_LIST_THRESHOLD;
+  const showSearch = () => !enginePickerActive() && !coldCatalog() && engineModels().length > SEARCH_LIST_THRESHOLD;
 
   const filteredModels = computed<Model[]>(() => {
     const list = engineModels();
@@ -387,14 +628,14 @@ export function PersonaEnginePanel(props: {
 
   const engineTabs = () => (
     <View class="px-3 pb-2 pt-3">
-      <View
-        testID={`${tid}-engine-island`}
-        class="w-full overflow-hidden rounded-2xl corner-squircle border-[0.5px] border-hairline bg-muted/45 dark:bg-muted/32"
-      >
-        <Scroll horizontal class="w-full" contentClass="flex-row justify-start gap-1 px-2 pt-2 pb-2">
-          {agents().map((agent) => engineChip(tid, agent, () => engine() === agent.id, () => props.onSelectEngine?.(agent.id)))}
-        </Scroll>
-      </View>
+      <EngineSelectorBar
+        agents={agents}
+        agentId={engine}
+        onSelectAgent={(agentId) => props.onSelectEngine?.(agentId)}
+        pickerOpen={enginePickerOpen}
+        onTogglePicker={() => enginePickerOpen.set(!enginePickerOpen())}
+        testIDPrefix={tid}
+      />
     </View>
   );
 
@@ -433,6 +674,20 @@ export function PersonaEnginePanel(props: {
         </View>
       </If>
 
+      <If when={enginePickerActive()}>
+        <View class={stretches() ? "min-h-0 w-full flex-1 px-3 pb-2" : "w-full px-3 pb-2"}>
+          <EnginePickerGrid
+            agents={agents}
+            agentId={engine}
+            onSelectAgent={pickEngineFromGrid}
+            fillHeight={stretches}
+            maxHeight={() => (stretches() ? undefined : popupListHeight())}
+            onInputFocusChange={props.onInputFocusChange}
+            testIDPrefix={tid}
+          />
+        </View>
+      </If>
+
       <If when={showSearch()}>
         <View class="mx-3 mb-1.5 flex-row items-center gap-1.5 rounded-lg corner-squircle border-[0.5px] border-hairline bg-card/85 px-2.5 shadow-field dark:bg-card/70">
           <Icon name="search" size={12} tone="subtle" />
@@ -459,19 +714,32 @@ export function PersonaEnginePanel(props: {
         </View>
       </If>
 
-      <If when={modelMode() === "skeleton"}>
+      <If when={!enginePickerActive() && modelMode() === "skeleton"}>
         <View class={stretches() ? "min-h-0 flex-1 justify-start pt-0.5" : "w-full py-1"}>
           <SkeletonModelRows active={() => active() && showSkeleton()} testIDPrefix={tid} />
         </View>
       </If>
-      <If when={modelMode() === "fallback"}>
+      <If when={!enginePickerActive() && modelMode() === "fallback"}>
         <View class={stretches() ? "min-h-0 flex-1 items-center justify-center px-6" : "w-full px-4 py-4"}>
-          <Text testID={`${tid}-model-fallback`} class={`text-center ${uiType("xs")} leading-relaxed text-subtle`}>
-            {fallbackText()}
-          </Text>
+          <View class="items-center gap-2">
+            <Text testID={`${tid}-model-fallback`} class={`text-center ${uiType("xs")} leading-relaxed text-subtle`}>
+              {fallbackText()}
+            </Text>
+            <If when={coldCatalog() && canPrewarmCatalog(currentEngine()) && Boolean(timedOutAgents()[engine()])}>
+              <BaseButton
+                testID={`${tid}-model-reload`}
+                accessibilityLabel={tr("Reload", "重新读取")}
+                onPress={retryCatalogProbe}
+                class={`${uiHeight(24)} flex-row items-center gap-1 rounded-full border-[0.5px] border-hairline bg-card/75 px-2.5 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
+              >
+                <Icon name="refresh" size={10} tone="subtle" />
+                <Text class={`${uiType("2xs")} text-muted-foreground`}>{tr("Reload", "重新读取")}</Text>
+              </BaseButton>
+            </If>
+          </View>
         </View>
       </If>
-      <If when={modelMode() === "list"}>
+      <If when={!enginePickerActive() && modelMode() === "list"}>
         <Scroll
           testID={`${tid}-model-list`}
           class={stretches() ? "min-h-0 flex-1 w-full" : compact ? "max-h-52 w-full" : "w-full"}
@@ -518,11 +786,11 @@ export function PersonaEnginePanel(props: {
         </Scroll>
       </If>
 
-      <If when={(!coldCatalog() && availableThinking().length > 1) || visibleModelConfigs().length > 0}>
+      <If when={availableThinking().length > 1 || visibleModelConfigs().length > 0}>
         <View class="w-full shrink-0">
           <View class="mx-3 h-[0.5px] bg-border/80" />
           <View testID={`${tid}-model-controls`} class="w-full gap-2.5 px-4 pb-4 pt-3">
-            <If when={!coldCatalog() && availableThinking().length > 1}>
+            <If when={availableThinking().length > 1}>
               <View class="w-full gap-1.5">
                 <View class="flex-row items-center justify-between gap-2 px-0.5">
                   <View class="flex-row items-center gap-1.5">
@@ -683,13 +951,13 @@ export function createPersonaRun(props: { adapter: PersonaEngineAdapter; active?
     return cachedModelConfigsForAgent(agentId);
   };
 
-  const hydrateDraft = (agentId: string) => {
+  const hydrateDraft = (agentId: string, preserveThinking = false) => {
     const agent = agents().find((a) => a.id === agentId);
     const models = modelsFor(agentId);
     const pref = storedPersonaAgentChoice(personaId(), agentId);
     const model = pickInitialModel(models, pref?.model);
     const levels = thinkingLevelsForSelection(agent, model, levelsFor(agentId));
-    const thinking = reconcileThinkingLevel(undefined, levels, pref?.thinkingLevel);
+    const thinking = reconcileThinkingLevel(preserveThinking ? untracked(draftThinking) : undefined, levels, pref?.thinkingLevel);
     const configs = isPlaceholderCatalog(models) ? {} : pickInitialModelConfigs(configsFor(agentId), pref?.modelConfigs);
     draftModel.set(model);
     draftThinking.set(thinking);
@@ -717,7 +985,7 @@ export function createPersonaRun(props: { adapter: PersonaEngineAdapter; active?
     if (key === lastCatalogKey) return;
     const hadKey = lastCatalogKey;
     lastCatalogKey = key;
-    if (hadKey && !isPlaceholderCatalog(list) && !untracked(draftModel)) hydrateDraft(browsing());
+    if (hadKey && !isPlaceholderCatalog(list) && !untracked(draftModel)) hydrateDraft(browsing(), true);
   });
 
   let wasActive = untracked(() => readProp(props.active, true));

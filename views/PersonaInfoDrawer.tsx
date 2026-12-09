@@ -110,6 +110,19 @@ export function togglePersonaDrawerHere() {
   setPersonaDrawerOpen(!personaDrawerOpen());
 }
 
+const wechatQrLaunchTick = signal(0);
+let wechatQrLaunchPending = false;
+let wechatQrLaunchPersonaId = "";
+
+export function openPersonaDrawerForWechatQr(requestedPersonaId = activePersonaSession()?.personaId) {
+  const personaId = requestedPersonaId;
+  if (!personaId || !isPersonaSession() || currentView().name !== "chat") return;
+  wechatQrLaunchPending = true;
+  wechatQrLaunchPersonaId = personaId;
+  setPersonaDrawerOpen(true);
+  wechatQrLaunchTick.update((n) => n + 1);
+}
+
 /** One of the Super Agent's automations: a press opens it whole, the switch turns it on and off. */
 function DrawerRow(props: { trigger: Trigger }) {
   const t = () => props.trigger;
@@ -309,6 +322,18 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
       drawerQrError.set(error instanceof Error ? error.message : String(error));
     }
   };
+
+  let consumedWechatQrLaunchTick = 0;
+  effect(() => {
+    const tick = wechatQrLaunchTick();
+    if (!wechatQrLaunchPending || tick === consumedWechatQrLaunchTick || !personaDrawerVisible()) return;
+    consumedWechatQrLaunchTick = tick;
+    const requestedPersonaId = wechatQrLaunchPersonaId;
+    wechatQrLaunchPending = false;
+    wechatQrLaunchPersonaId = "";
+    if (requestedPersonaId !== personaId()) return;
+    if (wechatStatus().status !== "connected") void startDrawerQrLogin();
+  });
 
   const settle = (ms: number, then: () => void) => {
     const mineSeq = seq;
