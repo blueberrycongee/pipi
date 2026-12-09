@@ -11,6 +11,27 @@ Format guidelines for contributors and agents are defined in `AGENTS.md` (`## Re
 
 ### Fixed
 
+## v0.2.97 (2026-12-10)
+
+### New
+
+- **Direct WeChat pairing banner**: Newly created WeChat companions display a top pairing banner with a large pairing code, one-click copy, and quick QR reconnection, then hide automatically once linked.
+- **Progressive agent creation flow**: Creating a Super Agent now opens a calmer, spacious sheet with focused subviews for appearance and engine setup, a 5-column avatar picker, custom avatar upload, and live preview shortcuts.
+
+### Improved
+
+- **Always-available effort control & adaptive engine picker**: Reasoning effort stays visible and preserved even before an engine finishes loading its model list, paired with a quick retry action and an engine selector that stays tidy even when many engines are installed.
+- **Seamless chat history loading**: Scrolling up in long conversations now preloads earlier messages automatically without a manual button, keeping your reading position anchored and showing a retry button only if loading fails.
+- **Unified group chat motion & handoffs**: Group chats now share the same smooth bubble throw, settle inertia, and live typing indicator as 1:1 Super Agent chats, supporting multiple concurrent responders and reliable handoffs.
+- **Automatic background memory & lower memory footprint**: Long-term memory now works cleanly in the background with automatic cleanup when removing a Super Agent, and opening large conversations streams incrementally to avoid memory spikes.
+- **8-language wording polish**: Refined translations across Japanese, French, Spanish, German, and Traditional Chinese for natural phrasing and clean fit inside compact banners.
+
+### Fixed
+
+- **Markdown tables in Super Agent replies**: Fixed Markdown tables immediately following a list or paragraph rendering as plain text instead of formatted tables.
+- **Codex reply stability & session renames**: Fixed an issue that could append a blank error after a completed Codex reply, and fixed `/rename` reverting immediately after succeeding.
+- **Document shortcuts, onboarding stability & reply focus**: Fixed `⌘L` inside a document returning reliably to chat without closing your open document, eliminated vertical layout shift in onboarding when no coding agent is detected, and stabilized overflowing reply focus scrolling and message landing geometry.
+
 ## v0.2.96 (2026-12-09)
 
 ### New

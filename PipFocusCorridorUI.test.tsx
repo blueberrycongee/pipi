@@ -64,7 +64,10 @@ test("an overflowing reply focus locks to the corridor, starts scrolled at the r
   // The internal scroller is pre-anchored upward instead of starting at line one:
   // this is the zero-eye-travel handoff for a bubble whose top began offscreen.
   const firstAfter = app.layout(firstLine)!;
-  if (!(await realPlatform(app))) expect(firstBefore.y - firstAfter.y).toBeGreaterThan(120);
+  if (!(await realPlatform(app))) {
+    expect(Math.abs(firstBefore.y - firstAfter.y)).toBeLessThanOrEqual(1);
+    expect(scroll.y - firstAfter.y).toBeGreaterThan(120);
+  }
 
   await app.scroll("id:pip-reply-focus-scroll", -240);
   await app.wait(120);

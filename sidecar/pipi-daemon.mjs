@@ -23,7 +23,7 @@
 //      Processes found dead on replay mark their session `interrupted` and
 //      their initiator is told once it can be reached.
 //
-// `<home>/persona/` is the personal agent's home: its `PERSONA.md` and `MEMORY.md`.
+// `<home>/persona/` is the personal agent's home: its `PERSONA.md` identity. Long-term memory lives in SQL.
 // `<home>/daemon.json` holds { pid, controlPort, mcpPort, token, started }.
 // The control token guards the TCP channel; session tokens guard MCP calls.
 // All listeners bind 127.0.0.1 only.
@@ -186,7 +186,7 @@ const config = {
 
 const MEMORY_IDLE_CLOSE_MS = positiveEnvNumber("PIPI_MEMORY_IDLE_CLOSE_MS", 5 * 60_000);
 const MEMORY_PINNED_BYTES = 4096;
-const MEMORY_READ_ACTIONS = new Set(["schema", "sql", "search"]);
+const MEMORY_READ_ACTIONS = new Set(["schema", "sql", "search", "list"]);
 const MEMORY_ACTIONS = new Set([...MEMORY_READ_ACTIONS, "remember", "forget"]);
 
 let memoryModPromise;
@@ -200,7 +200,7 @@ let memoryQueuePending = 0;
 let memoryPinnedRevision = 0;
 const pinnedMemoryCache = new Map(); // personaId -> { revision, text, bytes, truncated }
 const personaMemoryWarming = new Map();
-const legacyMemoryImported = new Set();
+const legacyMemoryImportedSig = new Map(); // personaId -> `${mtimeMs}:${size}`, or "" when no legacy file exists
 const memorySessionIndexInFlight = new Set();
 
 function memoryDebug(text) {
@@ -290,13 +290,14 @@ async function closeMemoryDbIfIdle() {
   await closeMemoryDbNow();
 }
 
-function enqueueMemoryWork(label, work) {
+function enqueueMemoryWork(label, work, { strict = false } = {}) {
   memoryQueuePending++;
   const run = memoryQueue.catch(() => undefined).then(async () => {
     try {
       return await work();
     } catch (error) {
       memoryDebug(`${label} failed: ${error?.message || error}`);
+      if (strict) throw error;
       return undefined;
     } finally {
       memoryQueuePending--;
@@ -368,6 +369,34 @@ function queueGroupMemoryIndex(groupId, message) {
   );
 }
 
+function invalidatePersonaMemoryState(personaId) {
+  pinnedMemoryCache.delete(personaId);
+  legacyMemoryImportedSig.delete(personaId);
+  memoryPinnedRevision++;
+}
+
+/**
+ * Deletes a removed Super Agent's SQL memory after all already-enqueued index
+ * work, so an in-flight transcript scan cannot reinsert rows after the purge.
+ */
+async function purgePersonaMemoryStorage(personaId) {
+  invalidatePersonaMemoryState(personaId);
+  if (!memoryDb && !fs.existsSync(path.join(home, "memory.sqlite"))) {
+    return { personaId, skipped: true, deletedMemories: 0, deletedSessions: 0, deletedMessages: 0 };
+  }
+  const groupMessages = [];
+  for (const group of groupStore.groups ?? []) {
+    for (const message of group.messages ?? []) {
+      if (message.senderPersonaId === personaId && message.id) groupMessages.push({ groupId: group.id, id: message.id });
+    }
+  }
+  return enqueueMemoryWork(
+    `purge persona ${personaId}`,
+    () => withMemoryDb((db, mod) => mod.purgePersonaMemories(db, personaId, { groupMessages })),
+    { strict: true },
+  );
+}
+
 function memoryIndexCandidates(caller) {
   const chosen = [];
   const seen = new Set();
@@ -414,20 +443,37 @@ function cachePinnedMemories(db, mod, personaId) {
   return entry;
 }
 
+function legacyMemoryFileSignature(personaId) {
+  try {
+    const stat = fs.statSync(path.join(personaDirFor(personaId), "MEMORY.md"));
+    return stat.isFile() ? `${stat.mtimeMs}:${stat.size}` : "";
+  } catch {
+    return "";
+  }
+}
+
 async function warmPersonaMemory(rawPersonaId) {
   const personaId = normalizePersonaId(rawPersonaId);
   const cached = pinnedMemoryCache.get(personaId);
-  if (cached?.revision === memoryPinnedRevision && legacyMemoryImported.has(personaId)) return cached;
+  const diskSignature = legacyMemoryFileSignature(personaId);
+  if (cached?.revision === memoryPinnedRevision && legacyMemoryImportedSig.get(personaId) === diskSignature) return cached;
   if (personaMemoryWarming.has(personaId)) return personaMemoryWarming.get(personaId);
   const warming = (async () => {
     try {
-      return await withMemoryDb((db, mod) => {
-        const dir = personaDirFor(personaId);
-        const legacy = readPersonaFile("MEMORY.md", dir);
-        if (legacy.trim()) mod.importLegacyMemoryMd(db, personaId, legacy);
-        legacyMemoryImported.add(personaId);
-        return cachePinnedMemories(db, mod, personaId);
-      });
+      return await enqueueMemoryWork(`warm persona ${personaId}`, () =>
+        withMemoryDb((db, mod) => {
+          // Re-stat inside the serialized memory queue: an external editor may
+          // have replaced the legacy file while warmup was waiting behind an
+          // index scan. Content-hash import ids make every rerun idempotent.
+          const signature = legacyMemoryFileSignature(personaId);
+          if (legacyMemoryImportedSig.get(personaId) !== signature) {
+            const legacy = signature ? readPersonaFile("MEMORY.md", personaDirFor(personaId)) : "";
+            if (legacy.trim()) mod.importLegacyMemoryMd(db, personaId, legacy);
+            legacyMemoryImportedSig.set(personaId, signature);
+          }
+          return cachePinnedMemories(db, mod, personaId);
+        }),
+      );
     } catch (error) {
       memoryDebug(`warm persona ${personaId} failed: ${error?.message || error}`);
       return undefined;
@@ -439,6 +485,17 @@ async function warmPersonaMemory(rawPersonaId) {
   return warming;
 }
 
+/** Imports a preset/imported bot's initial memory document straight into SQL memory. */
+async function importPersonaMemoryBody(personaId, memoryBody) {
+  if (typeof memoryBody !== "string" || !memoryBody.trim()) return undefined;
+  const pid = normalizePersonaId(personaId);
+  return enqueueMemoryWork(
+    `import persona ${pid} memory`,
+    () => withMemoryDb((db, mod) => mod.importLegacyMemoryMd(db, pid, memoryBody)),
+    { strict: true },
+  );
+}
+
 function memoryToolPersonaProject(caller, args) {
   if (typeof args.project === "string" && args.project.trim()) return args.project.trim();
   return undefined;
@@ -446,10 +503,18 @@ function memoryToolPersonaProject(caller, args) {
 
 async function callMemoryTool(caller, args = {}) {
   const action = typeof args.action === "string" ? args.action.trim() : "";
-  if (!MEMORY_ACTIONS.has(action)) throw new Error('memory action must be one of "schema", "sql", "search", "remember", "forget"');
+  if (!MEMORY_ACTIONS.has(action)) throw new Error('memory action must be one of "schema", "sql", "search", "list", "remember", "forget"');
   const personaId = memoryPersonaIdForCaller(caller, args.personaId);
   if (action === "sql" || action === "search") await primeMemoryIndex(caller);
-  return withMemoryDb((db, mod) => {
+  // Opening the memory panel must first fold any newly edited legacy MEMORY.md
+  // into SQLite. This intentionally happens before enqueueing the list itself:
+  // warmPersonaMemory owns its own enqueueMemoryWork, and nesting the two would
+  // deadlock the serialized memory queue.
+  if (action === "list") await warmPersonaMemory(personaId);
+  // Mutations and reads share the same memory queue as transcript indexing and
+  // persona purges. Without that serialization a tool call that is still in
+  // withMemoryDb's async open phase can commit after persona_delete's purge.
+  return enqueueMemoryWork(`memory ${action}`, () => withMemoryDb((db, mod) => {
     switch (action) {
       case "schema":
         return { ...mod.describeMemorySchema(), personaId, database: mod.memoryDbPath(home) };
@@ -475,6 +540,20 @@ async function callMemoryTool(caller, args = {}) {
           personaId,
         };
       }
+      case "list":
+        return {
+          ...mod.listMemories(db, {
+            personaId,
+            query: args.query,
+            kind: args.kind,
+            scope: args.scope,
+            pinnedOnly: args.pinnedOnly === true,
+            includeArchived: args.includeArchived === true,
+            limit: args.limit,
+            offset: args.offset,
+          }),
+          personaId,
+        };
       case "remember": {
         const scope = typeof args.scope === "string" && args.scope.trim() ? args.scope.trim() : undefined;
         const optional = (key, value) => (value === undefined ? {} : { [key]: value });
@@ -504,7 +583,7 @@ async function callMemoryTool(caller, args = {}) {
       default:
         throw new Error(`unknown memory action "${action}"`);
     }
-  });
+  }), { strict: true });
 }
 
 // Personal Agent Mesh peers of this machine. This client is deliberately lazy:
@@ -1162,7 +1241,7 @@ function registrySnapshotLines() {
     // The next incremental append compares against the fields an update carries.
     sessionPushState(session).lastPersisted = snapshotSessionInfo(persistedSessionInfo(session));
     if (session.deliverQueue.length) {
-      lines.push(JSON.stringify({ type: "queue", to: session.id, items: session.deliverQueue }));
+      lines.push(JSON.stringify({ type: "queue", to: session.id, items: persistedDeliveryItems(session) }));
     }
   }
   return lines;
@@ -1337,18 +1416,30 @@ function persist(record) {
   }
 }
 
+function persistedDeliveryItems(session) {
+  return session.deliverQueue.map((item) => ({
+    text: item.text,
+    initiator: item.initiator,
+    ...(item.causes?.length ? { causes: item.causes } : {}),
+    ...(item.attachments ? { attachments: serializeAttachmentPlan(item.attachments) } : {}),
+    ...(item.imageSupport ? { imageSupport: item.imageSupport } : {}),
+    ...(item.images?.length
+      ? {
+          images: item.images.map((img) => {
+            const { data, ...rest } = img;
+            return img.cachePath ? rest : { ...rest, ...(data ? { data } : {}) };
+          }),
+        }
+      : {}),
+  }));
+}
+
 /** Queued deliveries are registry state too: a restart hands them over, it does not lose them. */
 function persistDeliveries(session) {
   persist({
     type: "queue",
     to: session.id,
-    items: session.deliverQueue.map((item) => ({
-      text: item.text,
-      initiator: item.initiator,
-      ...(item.causes?.length ? { causes: item.causes } : {}),
-      ...(item.attachments ? { attachments: serializeAttachmentPlan(item.attachments) } : {}),
-      ...(item.imageSupport ? { imageSupport: item.imageSupport } : {}),
-    })),
+    items: persistedDeliveryItems(session),
   });
 }
 
@@ -1510,6 +1601,16 @@ function buildGroupRosterContext(group, hopCount, body, label = "User message") 
   return `<pipi-group id="${xml(group.id)}" name="${xml(group.name)}" hop="${hopCount}">\nMembers: ${members} | Hop: ${hopCount}/${MAX_HOPS}${timeline}\n\n${instructions}${message}\n</pipi-group>`;
 }
 
+function stripOuterGroupContext(text) {
+  const source = String(text ?? "");
+  const trimmed = source.trim();
+  if (!trimmed.startsWith("<pipi-group") || !trimmed.endsWith("</pipi-group>")) return source;
+  const openEnd = trimmed.indexOf(">");
+  const closeStart = trimmed.lastIndexOf("</pipi-group>");
+  if (openEnd < 0 || closeStart <= openEnd) return source;
+  return trimmed.slice(openEnd + 1, closeStart).trim();
+}
+
 const GROUP_INITIATOR_PREFIX = "group:";
 const groupInitiator = (groupId) => `${GROUP_INITIATOR_PREFIX}${groupId}`;
 const groupInitiatorId = (initiator) =>
@@ -1517,11 +1618,31 @@ const groupInitiatorId = (initiator) =>
 const groupTurnKey = (sessionId, groupId) => `${sessionId}\0${groupId}`;
 const groupResponding = new Map();
 
+function prioritizedGroupResponders(group) {
+  const entries = groupResponding.get(group?.id);
+  if (!group || !entries?.size) return [];
+  const members = new Set(group.memberPersonaIds || []);
+  const responders = [];
+  for (const [personaId, entry] of entries) {
+    if (members.size && !members.has(personaId)) continue;
+    responders.push({ personaId, state: entry?.state === "queued" ? "queued" : "working", at: Number(entry?.at) || 0 });
+  }
+  const rank = { working: 0, queued: 1 };
+  responders.sort((a, b) => rank[a.state] - rank[b.state] || b.at - a.at);
+  return responders;
+}
+
 function groupActivityRecord(group) {
   if (!group) return group;
-  const responding = groupResponding.get(group.id);
-  if (!responding) return { ...group };
-  return { ...group, respondingPersonaId: responding.personaId, respondingState: responding.state };
+  const responders = prioritizedGroupResponders(group);
+  if (!responders.length) return { ...group };
+  const [best] = responders;
+  return {
+    ...group,
+    respondingPersonaId: best.personaId,
+    respondingState: best.state,
+    respondingPersonaIds: responders.map((entry) => entry.personaId),
+  };
 }
 
 function broadcastGroupActivity(group) {
@@ -1529,9 +1650,42 @@ function broadcastGroupActivity(group) {
 }
 
 function setGroupResponding(groupId, personaId, state) {
-  if (personaId) groupResponding.set(groupId, { personaId, state: state === "queued" ? "queued" : "working" });
-  else groupResponding.delete(groupId);
+  if (!personaId) return;
+  let members = groupResponding.get(groupId);
+  if (!members) {
+    members = new Map();
+    groupResponding.set(groupId, members);
+  }
+  members.set(personaId, { state: state === "queued" ? "queued" : "working", at: Date.now() });
   broadcastGroupActivity(getGroup(groupStore, groupId));
+}
+
+function clearGroupResponding(groupId, personaId, { broadcast = true } = {}) {
+  const members = groupResponding.get(groupId);
+  if (!members) return false;
+  let changed = false;
+  if (personaId) {
+    changed = members.delete(personaId);
+    if (members.size === 0) groupResponding.delete(groupId);
+  } else {
+    groupResponding.delete(groupId);
+    changed = true;
+  }
+  if (changed && broadcast) broadcastGroupActivity(getGroup(groupStore, groupId));
+  return changed;
+}
+
+function clearGroupRespondingForPersona(personaId, { broadcast = true } = {}) {
+  let changed = false;
+  for (const groupId of [...groupResponding.keys()]) {
+    changed = clearGroupResponding(groupId, personaId, { broadcast }) || changed;
+  }
+  return changed;
+}
+
+function clearGroupRespondingForSession(session, options) {
+  if (!session?.persona) return false;
+  return clearGroupRespondingForPersona(session.personaId || DEFAULT_PERSONA_ID, options);
 }
 
 function trackGroupTurn(session, groupId, personaId, hop) {
@@ -1552,6 +1706,13 @@ function activeGroupTurn(session) {
   return { groupId, personaId: session?.personaId || DEFAULT_PERSONA_ID, hop: 0, key };
 }
 
+function steeringContextMatches(session, initiator) {
+  const activeGroupId = groupInitiatorId(session?.initiator);
+  const incomingGroupId = groupInitiatorId(initiator);
+  if (!activeGroupId && !incomingGroupId) return true;
+  return Boolean(activeGroupId && incomingGroupId && activeGroupId === incomingGroupId);
+}
+
 function clearGroupTurnsForSession(sessionId) {
   for (const key of sessionToGroup.keys()) {
     if (key.startsWith(`${sessionId}\0`)) sessionToGroup.delete(key);
@@ -1567,6 +1728,22 @@ function clearGroupTurnsForGroup(groupId) {
 function clearGroupTurnsForPersona(personaId) {
   for (const [key, ctx] of [...sessionToGroup.entries()]) {
     if (ctx.personaId === personaId) sessionToGroup.delete(key);
+  }
+}
+
+function clearGroupTurnsForGroupPersona(groupId, personaId) {
+  for (const [key, ctx] of [...sessionToGroup.entries()]) {
+    if (ctx.groupId === groupId && ctx.personaId === personaId) sessionToGroup.delete(key);
+  }
+}
+
+function dropGroupDeliveries(groupId, sessionFilter) {
+  for (const session of sessions.values()) {
+    if (sessionFilter && !sessionFilter(session)) continue;
+    const kept = session.deliverQueue.filter((item) => groupInitiatorId(item.initiator) !== groupId);
+    if (kept.length === session.deliverQueue.length) continue;
+    session.deliverQueue.splice(0, session.deliverQueue.length, ...kept);
+    persistDeliveries(session);
   }
 }
 
@@ -1599,8 +1776,7 @@ function settleGroupTurn(session, answer, outcome = {}) {
   const ctx = activeGroupTurn(session);
   if (!ctx) return false;
   sessionToGroup.delete(ctx.key);
-  const responding = groupResponding.get(ctx.groupId);
-  if (responding?.personaId === ctx.personaId) groupResponding.delete(ctx.groupId);
+  clearGroupResponding(ctx.groupId, ctx.personaId, { broadcast: false });
   if (!outcome.failed && !outcome.aborted) {
     const text = String(answer || "").trim();
     if (text && !isNoopReply(text) && !silentEditReply(text)) {
@@ -2036,10 +2212,10 @@ function clampModeLine(session, line) {
 // ── Personal agent ───────────────────────────────────────────────────────────
 //
 // One session is the person's own agent: a named character that outlives any
-// one conversation. Its identity (`PERSONA.md`, the person's to edit) and its
-// notes (`MEMORY.md`, its own) live in `<home>/persona/`, its working
-// directory. A fresh conversation opens with both, read off disk at the first
-// prompt; a resumed one already carries them, so nothing is sent twice.
+// one conversation. Its identity (`PERSONA.md`, the person's to edit) lives in
+// `<home>/persona/`, its working directory; durable memory lives in SQLite. A
+// fresh conversation opens with the persona plus pinned memories; a resumed one
+// already carries them, so nothing is sent twice.
 
 const DEFAULT_PERSONA = `# Pip
 
@@ -2058,31 +2234,12 @@ Pip is this person's own agent in pipi: one steady colleague who stays with them
 - Hands coding work to the agent that suits it, in its own session, and follows it to the end.
 `;
 
-const DEFAULT_MEMORY = `# Memory
-
-Notes Pip keeps for itself across conversations: who the person is, how they like to work, standing decisions, and threads still open.
-`;
-
-/** How much of `MEMORY.md` a fresh conversation is handed; the file itself is never cut. */
-const MEMORY_INDEX_BYTES = 16 * 1024;
-
 function personaTemplate(name = "Pip", description = "") {
   const display = cleanPersonaName(name) || "Pip";
   let text = DEFAULT_PERSONA.replace(/^# Pip/m, `# ${display}`).replace(/\bPip\b/g, display);
   const brief = typeof description === "string" ? description.trim() : "";
   if (brief) text = text.replace(/^# .+?\n/m, (heading) => `${heading}\n${brief}\n`);
   return text;
-}
-
-function memoryTemplate(name = "Pip") {
-  return DEFAULT_MEMORY.replace(/\bPip\b/g, cleanPersonaName(name) || "Pip");
-}
-
-/** An imported memory document, kept as written: only normalized, never templated. */
-function normalizeMemoryBody(body) {
-  const text = String(body ?? "").replace(/\r\n/g, "\n").trim();
-  if (!text) return "";
-  return `${/^#\s+.+?$/m.test(text) ? text : `# Memory\n\n${text}`}\n`;
 }
 
 function normalizePersonaBody(body, name) {
@@ -2099,13 +2256,7 @@ function ensurePersonaDir(dir = PERSONA_DIR, options = {}) {
   } catch {}
   const name = options.name || "Pip";
   const personaBody = typeof options.personaBody === "string" && options.personaBody.trim() ? normalizePersonaBody(options.personaBody, name) : personaTemplate(name, options.description);
-  const memoryBody = typeof options.memoryBody === "string" && options.memoryBody.trim() ? normalizeMemoryBody(options.memoryBody) : undefined;
-  for (const [file, text] of [
-    ["PERSONA.md", personaBody],
-    // An imported bot's own memory is written once, never over: `wx` keeps the
-    // first import's entries when a later run meets the same folder.
-    ["MEMORY.md", memoryBody ?? memoryTemplate(name)],
-  ]) {
+  for (const [file, text] of [["PERSONA.md", personaBody]]) {
     const target = path.join(dir, file);
     try {
       fs.writeFileSync(target, text, { flag: "wx", mode: 0o600 });
@@ -2385,7 +2536,7 @@ function renamePersonaFile(dir, name) {
   return display;
 }
 
-/** Atomically replaces PERSONA.md; MEMORY.md is a separate file and is never touched here. */
+/** Atomically replaces PERSONA.md; long-term memory lives in SQL and is never touched here. */
 function writePersonaFileAtomic(dir, body) {
   if (typeof body !== "string" || !body.trim()) throw new Error("persona must be a non-empty Markdown document");
   const text = body.replace(/\r\n/g, "\n");
@@ -2567,15 +2718,12 @@ const TRIGGER_GUIDANCE = [
 function personaBlock(session) {
   const dir = session?.cwd || PERSONA_DIR;
   const persona = readPersonaFile("PERSONA.md", dir) || personaTemplate(session?.title || "Pip");
-  const memory = Buffer.from(readPersonaFile("MEMORY.md", dir));
-  let shown = memory.subarray(0, MEMORY_INDEX_BYTES).toString("utf8");
-  if (memory.length > MEMORY_INDEX_BYTES) shown = shown.slice(0, Math.max(shown.lastIndexOf("\n"), 0));
   const name = personaName(persona, session?.title || "Pip");
   const pinned = pinnedMemoryCache.get(normalizePersonaId(session?.personaId));
   return [
     `<pipi-persona name="${escapeAttr(name)}" dir="${escapeAttr(dir)}">`,
     `You are ${name}. PERSONA.md below says who you are; stay that character in every reply.`,
-    `Your working directory holds PERSONA.md and MEMORY.md, and both outlast this conversation. MEMORY.md is yours: before you finish a turn in which you learned something worth keeping (a preference, a decision, a person, an open thread), write it there as one short line, and delete what has gone stale. Keep it under ${MEMORY_INDEX_BYTES / 1024} KB. Change PERSONA.md only when the person asks. When you need past session/group context or durable structured memory, call the memory tool (schema/search/sql/remember/forget) and keep MEMORY.md short.`,
+    `Your working directory holds PERSONA.md, which outlasts this conversation. Change PERSONA.md only when the person asks. Long-term memory is SQL-first: when you learn something worth keeping (a preference, a decision, a fact, a person, or an open thread), call memory(action: "remember", ...). Use the memory tool's "schema", "list", "search", and "sql" actions to inspect or recall durable memory, and memory(action: "forget", ...) when entries go stale. Pin only high-frequency core preferences or red lines with pinned: true; pipi injects pinned memories automatically into future openings, capped at 4 KB total.`,
     "For coding work, start a session with a suitable agent (`agents_list`, `session_start`) and pass the project's directory as `cwd` (`workspaces_list` names the person's projects): your own directory holds only your notes. When a task belongs to no project, omit `cwd` and pipi places the child in its workspace-free Chat folder instead.",
     "When the person asks you to create a new Super Agent, call `persona_create` (check `agents_list` first if they named an engine or model); coding tasks still use `session_start`. After a successful creation pipi renders the creation card automatically, so keep your reply brief and natural. When the person asks you to change a Super Agent's name, avatar (including finding an image online), coat, description, or persona, call `persona_update`: omit `personaId` to update yourself, pass `avatar` either a downloaded local image path or the image's direct http(s) URL, and use `clearAvatar: true` to return to the mascot.",
     "When the person sends screenshots or files, pass the original local paths through `attachments` on `session_start`/`session_send` instead of re-describing them. Prefer vision-capable models for visual tasks; if the result warns that images were delivered path-only, add the key visual details in text or choose a vision-capable model.",
@@ -2589,10 +2737,6 @@ function personaBlock(session) {
     "<persona file=\"PERSONA.md\">",
     persona.trim(),
     "</persona>",
-    "",
-    `<memory-index file="MEMORY.md" bytes="${memory.length}" shown="${Buffer.byteLength(shown)}">`,
-    shown.trim(),
-    "</memory-index>",
     ...(pinned?.text?.trim()
       ? [
           "",
@@ -3086,7 +3230,7 @@ async function startProcess(session) {
       session.outBuf = "";
       session.errBuf = "";
       session.backgroundWatch = false;
-      session.pendingDialogs.clear();
+      clearPendingDialogs(session, { notify: true });
       session.pendingPrompts?.clear();
       session.pendingQueue = { steering: [], followUp: [] };
       session.activity = undefined;
@@ -3472,6 +3616,7 @@ function removeSessionRecord(session) {
   session.removed = true;
   dropPooled(session);
   clearGroupTurnsForSession(session.id);
+  clearGroupRespondingForSession(session);
   killProcess(session);
   if (session.file && sessionsByFile.get(session.file) === session.id) {
     sessionsByFile.delete(session.file);
@@ -3546,10 +3691,11 @@ function onSessionExit(session, code, signal, expected) {
   setStopping(session, false);
   dropPooled(session);
   clearGroupTurnsForSession(session.id);
+  clearGroupRespondingForSession(session);
   session.loaded = false;
   resetLiveReplay(session, false);
   session.tailRequests?.clear();
-  session.pendingDialogs.clear();
+  clearPendingDialogs(session, { notify: true });
   clearIdleSessionTurnBuffers(session);
   if (session.status === "working" || session.status === "blocked") {
     const why = session.lastError || `exited (${code ?? signal ?? "?"})`;
@@ -3969,7 +4115,7 @@ function observeRecord(session, record) {
       session.toolCallArgs ??= new Map();
       session.turnCountingActive = true;
       session.turnUnseenReply = false;
-      session.pendingDialogs.clear();
+      clearPendingDialogs(session, { notify: true });
       session.activity = "thinking";
       setStatus(session, "working");
       if (!session.file) void discoverFile(session);
@@ -4318,12 +4464,13 @@ function copyDialogOptions(options) {
       continue;
     }
     if (!option || typeof option !== "object") continue;
-    const value = typeof option.value === "string" ? option.value : undefined;
-    const label = typeof option.label === "string" ? option.label : undefined;
+    const value = typeof option.value === "string" ? option.value : typeof option.optionId === "string" ? option.optionId : undefined;
+    const label = typeof option.label === "string" ? option.label : typeof option.name === "string" ? option.name : undefined;
     if (!value && !label) continue;
     copied.push({
       ...(value !== undefined ? { value } : {}),
       ...(label !== undefined ? { label } : {}),
+      ...(typeof option.kind === "string" && option.kind ? { kind: option.kind } : {}),
       ...(typeof option.description === "string" && option.description ? { description: dialogText(option.description, 300) } : {}),
     });
   }
@@ -4338,10 +4485,14 @@ function normalizedDialogOptions(options) {
       continue;
     }
     if (!option || typeof option !== "object") continue;
-    const value = typeof option.value === "string" ? option.value : typeof option.label === "string" ? option.label : undefined;
+    const value =
+      typeof option.value === "string" ? option.value :
+      typeof option.optionId === "string" ? option.optionId :
+      typeof option.label === "string" ? option.label :
+      typeof option.name === "string" ? option.name : undefined;
     if (!value) continue;
-    const label = typeof option.label === "string" ? option.label : value;
-    out.push({ value, label, display: label && label !== value ? `${label} (${value})` : value });
+    const label = typeof option.label === "string" ? option.label : typeof option.name === "string" ? option.name : value;
+    out.push({ value, label, kind: typeof option.kind === "string" ? option.kind : undefined, display: label && label !== value ? `${label} (${value})` : value });
   }
   return out;
 }
@@ -4377,6 +4528,11 @@ function dialogIsPermission(record) {
   ) {
     return true;
   }
+  // ACP permission options carry machine-readable allow/reject kinds even
+  // when a harness presents them as a select rather than a confirm. Fixed
+  // choice questions use kind "other" (or no kind) and must stay questions.
+  const optionKinds = (Array.isArray(record?.options) ? record.options : []).map((option) => String(option?.kind ?? "").toLowerCase());
+  if (optionKinds.some((kind) => kind.startsWith("allow") || kind.startsWith("reject"))) return true;
   return record?.method === "confirm";
 }
 
@@ -4473,13 +4629,28 @@ function dialogOptionAnswer(options, answer) {
   throw new Error(`invalid select answer ${JSON.stringify(clip(answer, 120))}; expected one of: ${expected || "(no options)"}`);
 }
 
-function dialogBooleanAnswer(answer) {
+function dialogBooleanAnswer(answer, options = []) {
+  const booleanish = (text) => {
+    const normalized = String(text ?? "").trim().toLowerCase();
+    if (["yes", "true", "allow", "approve", "accept", "confirm", "ok"].includes(normalized)) return true;
+    if (["no", "false", "deny", "reject", "decline", "cancel", "refuse"].includes(normalized)) return false;
+    return undefined;
+  };
   if (typeof answer === "boolean") return answer;
-  if (typeof answer !== "string") throw new Error("confirm dialog answers must be a boolean or yes/true/allow/no/false/deny");
-  const normalized = answer.trim().toLowerCase();
-  if (["yes", "true", "allow"].includes(normalized)) return true;
-  if (["no", "false", "deny"].includes(normalized)) return false;
-  throw new Error("confirm dialog answers must be a boolean or yes/true/allow/no/false/deny");
+  if (typeof answer !== "string") throw new Error("confirm dialog answers must be a boolean or yes/true/allow/no/false/deny/reject");
+  const direct = booleanish(answer);
+  if (direct !== undefined) return direct;
+  const normalized = normalizedDialogOptions(options);
+  if (normalized.length) {
+    const picked = dialogOptionAnswer(normalized, answer);
+    const option = normalized.find((entry) => entry.value === picked);
+    const kind = String(option?.kind ?? "").toLowerCase();
+    if (kind.startsWith("allow")) return true;
+    if (kind.startsWith("reject")) return false;
+    const named = booleanish(option?.label) ?? booleanish(picked);
+    if (named !== undefined) return named;
+  }
+  throw new Error("confirm dialog answers must be a boolean or yes/true/allow/no/false/deny/reject");
 }
 
 function formFieldsOf(record) {
@@ -4556,7 +4727,7 @@ function dialogAnswerPayload(record, answer) {
     case "select":
       return { value: dialogOptionAnswer(normalizedDialogOptions(record.options), answer) };
     case "confirm":
-      return { confirmed: dialogBooleanAnswer(answer) };
+      return { confirmed: dialogBooleanAnswer(answer, record.options) };
     case "input":
     case "editor":
       if (typeof answer !== "string") throw new Error(`${record.method} dialog answers must be a string`);
@@ -4613,6 +4784,23 @@ function answerPendingDialogFromTool(caller, target, args, dialogId) {
   if (!writeLine(target, line)) throw new Error(`${target.title} is not loaded`);
   observeWrite(target, line, undefined);
   return { ok: true, resolved: true, dialogId, session: target.id };
+}
+
+/**
+ * Drops every pending dialog. When asked to notify, attached clients also get
+ * the bridge's ordinary dismissal frame for each card; simply clearing daemon
+ * state would otherwise leave a zombie prompt on screens that miss the exit or
+ * never see a synthesized cancellation response.
+ */
+function clearPendingDialogs(session, { notify = false } = {}) {
+  if (!session.pendingDialogs.size) return;
+  if (notify) {
+    for (const dialog of session.pendingDialogs.values()) {
+      const line = JSON.stringify({ type: "extension_ui_request", id: dialog.id, method: "dismiss" });
+      for (const conn of session.attached) send(conn, { type: "out", sessionId: session.id, line });
+    }
+  }
+  session.pendingDialogs.clear();
 }
 
 function removePendingDialog(session, id, writer, line) {
@@ -4693,20 +4881,22 @@ function observeWrite(session, line, writer) {
     if (typeof record.id === "string") session.pendingPrompts?.add(record.id);
     // A prompt written by an attached client (the UI) or the daemon itself.
     if (!String(record.id ?? "").startsWith(INTERNAL_PREFIX)) {
-      blockMessageEdit(session, record.message);
-      session.initiator = "user";
-      session.upstreamInitiator = "user";
-      session.turnAnswer = "";
-      session.lastPromptText = typeof record.message === "string" ? record.message : "";
-      // The person's own word starts a run no automation is behind.
-      session.turnTriggers = new Set();
-      session.turnEvents = [];
-      session.turnNoop = false;
-      session.turnProtocolSilent = false;
-      session.turnRawAnswer = "";
-      pairCounts.forEach((_, key) => {
-        if (key.endsWith(`->${session.id}`) || key.startsWith(`${session.id}->`)) pairCounts.delete(key);
-      });
+      if (!groupInitiatorId(session.initiator)) {
+        blockMessageEdit(session, record.message);
+        session.initiator = "user";
+        session.upstreamInitiator = "user";
+        session.turnAnswer = "";
+        session.lastPromptText = typeof record.message === "string" ? record.message : "";
+        // The person's own word starts a run no automation is behind.
+        session.turnTriggers = new Set();
+        session.turnEvents = [];
+        session.turnNoop = false;
+        session.turnProtocolSilent = false;
+        session.turnRawAnswer = "";
+        pairCounts.forEach((_, key) => {
+          if (key.endsWith(`->${session.id}`) || key.startsWith(`${session.id}->`)) pairCounts.delete(key);
+        });
+      }
     }
   }
 }
@@ -4756,7 +4946,7 @@ function forwardSettledWechatReply(session, answer, failed = false) {
 
 function onSettled(session, record) {
   setStopping(session, false);
-  session.pendingDialogs.clear();
+  clearPendingDialogs(session, { notify: true });
   session.pendingQueue = { steering: [], followUp: [] };
   const aborted = record.aborted === true || record.outcome === "aborted";
   const failed = !aborted && (session.turnFailed === true || record.outcome === "error" || Boolean(record.errorMessage));
@@ -4907,6 +5097,73 @@ function returnInitiatorFor(target, fromId) {
   return up;
 }
 
+function sessionHasGroupWork(session) {
+  if (!session) return false;
+  if (groupInitiatorId(session.initiator)) return true;
+  return session.deliverQueue.some((item) => groupInitiatorId(item.initiator) !== undefined);
+}
+
+function clientPromptRecord(line) {
+  let record;
+  try {
+    record = JSON.parse(line);
+  } catch {
+    return undefined;
+  }
+  if (!record || typeof record !== "object") return undefined;
+  if (record.type !== "prompt" && record.type !== "steer" && record.type !== "follow_up") return undefined;
+  if (String(record.id ?? "").startsWith(INTERNAL_PREFIX)) return undefined;
+  if (typeof record.message !== "string") return undefined;
+  return record;
+}
+
+async function cacheDeferredPromptImages(input) {
+  if (!Array.isArray(input) || !input.length) return undefined;
+  const images = [];
+  for (const entry of input.slice(0, MAX_ATTACHMENTS)) {
+    if (entry?.type !== "image" || typeof entry.data !== "string" || !entry.data) continue;
+    const mimeType = typeof entry.mimeType === "string" && entry.mimeType ? entry.mimeType : "image/png";
+    try {
+      const cached = await materializeMediaCache(entry.data, mimeType);
+      images.push({ type: "image", data: entry.data, mimeType, cachePath: cached.path });
+    } catch {
+      images.push({ type: "image", data: entry.data, mimeType });
+    }
+  }
+  return images.length ? images : undefined;
+}
+
+async function deferClientPromptBehindGroup(session, conn, line) {
+  const record = clientPromptRecord(line);
+  if (!record || !sessionHasGroupWork(session)) return false;
+  const images = await cacheDeferredPromptImages(record.images);
+  session.deliverQueue.push({
+    text: record.message,
+    initiator: "user",
+    ...(images ? { images } : {}),
+  });
+  persistDeliveries(session);
+  pairCounts.forEach((_, key) => {
+    if (key.endsWith(`->${session.id}`) || key.startsWith(`${session.id}->`)) pairCounts.delete(key);
+  });
+  if (typeof record.id === "string" && record.id) {
+    send(conn, {
+      type: "out",
+      sessionId: session.id,
+      line: JSON.stringify({
+        id: record.id,
+        type: "response",
+        command: record.type,
+        success: true,
+        data: { disposition: "queued" },
+      }),
+    });
+  }
+  if (session.loaded && session.status !== "working" && session.status !== "blocked") flushDeliveries(session);
+  else if (!session.loaded && session.status !== "working" && session.status !== "blocked") void revive(session);
+  return true;
+}
+
 /** Sends `from`'s finished answer back to the session (or marks unread for the user). */
 function deliverToInitiator(from, text, status, explicitTarget) {
   const targetId = explicitTarget ?? from.initiator;
@@ -5001,15 +5258,22 @@ function flushDeliveries(session) {
   }
   const explicit = [...batch].reverse().find((item) => item.initiator && item.initiator !== "user");
   const initiator = explicit ? explicit.initiator : batch[batch.length - 1].initiator;
-  const outgoingParts = batch.map((item) => composeMessageWithAttachments(item.text, item.attachments, item.imageSupport));
+  const outgoingParts = batch.map((item) => {
+    const composed = composeMessageWithAttachments(item.text, item.attachments, item.imageSupport);
+    return { text: composed.text, images: [...composed.images, ...deliveryWireImages(item)] };
+  });
   const text = outgoingParts.map((part) => part.text).join("\n\n");
   const images = outgoingParts.flatMap((part) => part.images);
   const causes = [...new Set(batch.flatMap((item) => item.causes ?? causesIn(item.text)))];
   if (!writePrompt(session, text, initiator, images, causes)) {
     // Restore — the exit's revive or a later delivery retries instead of losing it.
     session.deliverQueue.push(...batch, ...rest);
-  } else if (rest.length) {
-    session.deliverQueue.unshift(...rest);
+  } else {
+    const writtenGroupId = groupInitiatorId(initiator);
+    if (writtenGroupId && session.persona) {
+      setGroupResponding(writtenGroupId, session.personaId || DEFAULT_PERSONA_ID, "working");
+    }
+    if (rest.length) session.deliverQueue.unshift(...rest);
   }
   persistDeliveries(session);
 }
@@ -5691,7 +5955,7 @@ const SESSION_TOOLS = [
           description: "Optional mascot coat. A custom avatar still takes visual priority unless clearAvatar is true.",
         },
         description: { type: "string", description: "Short 1–2 sentence role summary shown in the interface. An empty string clears it." },
-        persona: { type: "string", description: "Complete replacement Markdown for PERSONA.md, written atomically; MEMORY.md is left untouched." },
+        persona: { type: "string", description: "Complete replacement Markdown for PERSONA.md, written atomically; SQL long-term memory is left untouched." },
       },
       additionalProperties: false,
     },
@@ -5722,26 +5986,29 @@ const SESSION_TOOLS = [
   },
   {
     name: "memory",
-    description: "SQL-first long-term memory and indexed conversation/group history. Use action schema to inspect the tables, search for hybrid semantic-ish lookup, sql for one bounded read-only SELECT/WITH/EXPLAIN query, remember to create/update a structured memory, and forget to archive or hard-delete one.",
+    description: "SQL-first long-term memory and indexed conversation/group history. Use schema to inspect the tables, list for paged structured memories plus stats, search for hybrid semantic-ish lookup, sql for one bounded read-only SELECT/WITH/EXPLAIN query, remember to create/update a structured memory, and forget to archive or hard-delete one.",
     inputSchema: {
       type: "object",
       properties: {
-        action: { type: "string", enum: ["schema", "sql", "search", "remember", "forget"], description: "What to do." },
-        query: { type: "string", description: "search: text to find across memories and indexed session/group messages." },
+        action: { type: "string", enum: ["schema", "sql", "search", "list", "remember", "forget"], description: "What to do." },
+        query: { type: "string", description: "search: text to find across memories and indexed session/group messages; list: keyword filter over memory title/content/tags." },
         sql: { type: "string", description: "sql: exactly one read-only SELECT, WITH, EXPLAIN, or PRAGMA table_info statement." },
         params: { type: "array", description: "sql: optional positional bind parameters (null, string, finite number, or boolean)." },
         id: { type: "string", description: "remember: existing memory id to update; forget: memory id to archive/delete." },
         title: { type: "string", description: "remember: short memory title." },
         content: { type: "string", description: "remember: memory body." },
-        kind: { type: "string", enum: ["preference", "decision", "fact", "thread", "person"], description: "remember: memory kind (default fact)." },
-        scope: { type: "string", enum: ["global", "persona", "project"], description: "remember: visibility scope (default persona)." },
+        kind: { type: "string", enum: ["preference", "decision", "fact", "thread", "person"], description: "remember: memory kind (default fact); list: optional kind filter." },
+        scope: { type: "string", enum: ["global", "persona", "project"], description: "remember: visibility scope (default persona); list: optional scope filter." },
         project: { type: "string", description: "Optional project path/key for project-scoped memories and searches." },
         tags: { type: "array", items: { type: "string" }, description: "remember: optional tags." },
         pinned: { type: "boolean", description: "remember: pin into future Super Agent openings (bounded to 4 KB total)." },
         hard: { type: "boolean", description: "forget: permanently delete instead of the default soft archive." },
         personaId: { type: "string", description: "Optional Super Agent id; defaults to the calling session's owning Super Agent, then default." },
-        limit: { type: "number", description: "search/sql row limit (bounded)." },
+        limit: { type: "number", description: "search/sql/list row limit (bounded; list defaults to 100, maximum 500)." },
         includeMessages: { type: "boolean", description: "search: include indexed session/group messages (default true)." },
+        pinnedOnly: { type: "boolean", description: "list: return only pinned memories." },
+        includeArchived: { type: "boolean", description: "list: include archived memories instead of only active rows." },
+        offset: { type: "number", description: "list: skip this many matching memories for pagination (default 0)." },
       },
       required: ["action"],
       additionalProperties: false,
@@ -6189,6 +6456,16 @@ function imageDataSync(img) {
 function attachmentWireImages(plan) {
   if (!plan?.images?.length) return [];
   return plan.images
+    .map((img) => {
+      const data = imageDataSync(img);
+      return data ? { type: "image", data, mimeType: img.mimeType } : undefined;
+    })
+    .filter(Boolean);
+}
+
+function deliveryWireImages(item) {
+  if (!Array.isArray(item?.images) || !item.images.length) return [];
+  return item.images
     .map((img) => {
       const data = imageDataSync(img);
       return data ? { type: "image", data, mimeType: img.mimeType } : undefined;
@@ -6960,7 +7237,7 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
         if (group && group.memberPersonaIds.includes(targetPersonaId)) {
           const nextHop = callerGroupCtx.hop + 1;
           if (nextHop > MAX_HOPS) throw new Error(`group handoff exceeded max hops (${MAX_HOPS})`);
-          args.message = buildGroupRosterContext(group, nextHop, args.message || "", "Handoff message");
+          args.message = buildGroupRosterContext(group, nextHop, stripOuterGroupContext(args.message || ""), "Handoff message");
           trackGroupTurn(target, group.id, targetPersonaId, nextHop);
           groupHandoff = group;
         }
@@ -6979,7 +7256,7 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
         ...(target.persona ? { persona: true, personaId: target.personaId || DEFAULT_PERSONA_ID } : {}),
         ...(awakened ? { awakened: true } : {}),
       };
-      if (args.steer && (target.status === "working" || target.status === "blocked")) {
+      if (args.steer && (target.status === "working" || target.status === "blocked") && steeringContextMatches(target, deliveryInitiator)) {
         const outgoing = composeMessageWithAttachments(text, attachments, imageSupport);
         const promptId = `${INTERNAL_PREFIX}p${++internalSeq}`;
         const sent = writeLine(
@@ -6996,9 +7273,11 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
         target.pendingPrompts?.add(promptId);
         // The steered turn answers to whoever steered it (or to its group timeline).
         target.initiator = deliveryInitiator;
+        if (groupHandoff) setGroupResponding(groupHandoff.id, targetPersonaId, "working");
         return { ...targetMeta, steered: true, ...receipt };
       }
       const delivery = deliverMessage(target, text, deliveryInitiator, attachments, imageSupport);
+      if (groupHandoff) setGroupResponding(groupHandoff.id, targetPersonaId, delivery === false ? "working" : "queued");
       return { ...targetMeta, queued: delivery !== false, delivery: delivery || "delivered", ...receipt };
     }
     case "session_start": {
@@ -7275,6 +7554,8 @@ function finishUnownedStop(target) {
   target.suppressStopDelivery = false;
   const initiator = target.initiator;
   target.initiator = undefined;
+  clearGroupTurnsForSession(target.id);
+  clearGroupRespondingForSession(target);
   setStopping(target, false);
   setStatus(target, "idle");
   if (!suppress && isSessionInitiator(initiator, target.id)) {
@@ -7287,8 +7568,10 @@ function hardStopTarget(target) {
   // before the kernel has reaped the process, and no stop report is routed from
   // this death to any initiator.
   target.initiator = undefined;
+  clearGroupTurnsForSession(target.id);
+  clearGroupRespondingForSession(target);
   target.suppressStopDelivery = true;
-  target.pendingDialogs.clear();
+  clearPendingDialogs(target, { notify: true });
   target.pendingQueue = { steering: [], followUp: [] };
   target.backgroundWatch = false;
   target.loaded = false;
@@ -7322,7 +7605,7 @@ async function stopTree(session, options = {}) {
       writeLine(target, line);
       for (const conn of target.attached) send(conn, { type: "out", sessionId: target.id, line });
     }
-    target.pendingDialogs.clear();
+    clearPendingDialogs(target, { notify: true });
     target.pendingQueue = { steering: [], followUp: [] };
     setStopping(target, true);
   }
@@ -7953,7 +8236,6 @@ async function personaAdoptPresetRpc(input = {}) {
       name: display,
       description,
       personaBody: artifacts.personaBody,
-      memoryBody: artifacts.memoryBody,
     });
     session = createSession({
       title: display,
@@ -8000,6 +8282,7 @@ async function personaAdoptPresetRpc(input = {}) {
     if (presetId === "wechat-companion") {
       await weixinChannel.bindPersona(personaId);
     }
+    await importPersonaMemoryBody(personaId, artifacts.memoryBody);
     return {
       session: sessionInfo(session),
       triggers: createdTriggerIds.map((triggerId) => triggerEngine.view(triggerEngine.find(triggerId), { secrets: false })),
@@ -8062,7 +8345,6 @@ async function personaImportRpc(input = {}) {
     name: display,
     description,
     personaBody: typeof input.personaBody === "string" ? input.personaBody : undefined,
-    memoryBody: typeof input.memoryBody === "string" ? input.memoryBody : undefined,
   });
   let avatar;
   if (typeof input.avatarPath === "string" && input.avatarPath.trim()) {
@@ -8099,6 +8381,7 @@ async function personaImportRpc(input = {}) {
     },
   });
   writePersonaManifest(session);
+  await importPersonaMemoryBody(personaId, typeof input.memoryBody === "string" ? input.memoryBody : undefined);
   return { session: sessionInfo(session), created: true };
 }
 
@@ -8988,6 +9271,7 @@ async function controlOp(conn, msg) {
       const session = sessions.get(msg.sessionId);
       if (session && typeof msg.line === "string") {
         const line = clampModeLine(session, msg.line);
+        if (await deferClientPromptBehindGroup(session, conn, line)) return;
         observeWrite(session, line, conn);
         writeLine(session, line);
       }
@@ -9145,15 +9429,19 @@ async function controlOp(conn, msg) {
         // Record removal is last: the durable `session_remove` only exists once
         // the folder it describes is really gone.
         removeSessionRecord(session);
+        await purgePersonaMemoryStorage(personaId);
         const wechat = await weixinChannel.getStatus();
         if (wechat.boundPersonaId === personaId) await weixinChannel.unbindPersona(personaId);
         clearGroupTurnsForPersona(personaId);
+        clearGroupRespondingForPersona(personaId);
         const { affected, deleted } = removePersonaFromAllGroups(groupStore, personaId);
         for (const gid of affected) {
           const g = getGroup(groupStore, gid);
-          if (g) broadcastGroupFrame("group_update", { group: g });
+          if (g) broadcastGroupFrame("group_update", { group: groupActivityRecord(g) });
         }
         for (const gid of deleted) {
+          clearGroupResponding(gid, undefined, { broadcast: false });
+          dropGroupDeliveries(gid);
           broadcastGroupFrame("group_deleted", { id: gid, groupId: gid });
         }
         respond(conn, id, "ok", {});
@@ -9802,7 +10090,7 @@ async function controlOp(conn, msg) {
           memberPersonaIds,
           defaultPersonaId: typeof msg.defaultPersonaId === "string" ? normalizePersonaId(msg.defaultPersonaId) : undefined,
         });
-        broadcastGroupFrame("group_update", { group });
+        broadcastGroupFrame("group_update", { group: groupActivityRecord(group) });
         respond(conn, id, "group_create", { group });
       } catch (error) {
         respondError(conn, id, error instanceof Error ? error.message : String(error));
@@ -9812,6 +10100,7 @@ async function controlOp(conn, msg) {
     case "group_update": {
       try {
         const groupId = typeof msg.groupId === "string" ? msg.groupId : msg.id;
+        const beforeMembers = new Set(getGroup(groupStore, groupId)?.memberPersonaIds || []);
         const memberPersonaIds = msg.memberPersonaIds === undefined ? undefined : normalizeGroupPersonaIds(msg.memberPersonaIds);
         if (memberPersonaIds !== undefined) ensureGroupPersonasExist(memberPersonaIds);
         const group = updateGroup(groupStore, groupId, {
@@ -9819,7 +10108,15 @@ async function controlOp(conn, msg) {
           memberPersonaIds,
           defaultPersonaId: typeof msg.defaultPersonaId === "string" ? normalizePersonaId(msg.defaultPersonaId) : undefined,
         });
-        broadcastGroupFrame("group_update", { group });
+        let cleared = false;
+        for (const personaId of beforeMembers) {
+          if (group.memberPersonaIds.includes(personaId)) continue;
+          clearGroupTurnsForGroupPersona(group.id, personaId);
+          cleared = clearGroupResponding(group.id, personaId, { broadcast: false }) || cleared;
+          dropGroupDeliveries(group.id, (session) => session.persona === true && (session.personaId || DEFAULT_PERSONA_ID) === personaId);
+        }
+        if (cleared) broadcastGroupActivity(group);
+        broadcastGroupFrame("group_update", { group: groupActivityRecord(group) });
         respond(conn, id, "group_update", { group });
       } catch (error) {
         respondError(conn, id, error instanceof Error ? error.message : String(error));
@@ -9831,6 +10128,8 @@ async function controlOp(conn, msg) {
         const groupId = typeof msg.groupId === "string" ? msg.groupId : msg.id;
         deleteGroup(groupStore, groupId);
         clearGroupTurnsForGroup(groupId);
+        clearGroupResponding(groupId, undefined, { broadcast: false });
+        dropGroupDeliveries(groupId);
         broadcastGroupFrame("group_deleted", { id: groupId, groupId });
         respond(conn, id, "ok", {});
       } catch (error) {
@@ -10346,7 +10645,7 @@ async function quarantineRegistry(raw) {
 
 // ── Super Agent manifest (`persona.json`) ──────────────────────────────────
 //
-// One non-secret JSON beside `PERSONA.md` and `MEMORY.md`: enough identity to
+// One non-secret JSON beside `PERSONA.md`: enough identity to
 // rebuild the registry record when `sessions.jsonl` (and its backup) are gone.
 // Never carries a bearer token.
 
@@ -10615,6 +10914,7 @@ async function loadRegistry() {
           ...(Array.isArray(item.causes) ? { causes: item.causes.map(String) } : {}),
           ...(item.attachments && typeof item.attachments === "object" ? { attachments: item.attachments } : {}),
           ...(item.imageSupport && typeof item.imageSupport === "object" ? { imageSupport: item.imageSupport } : {}),
+          ...(Array.isArray(item.images) ? { images: item.images.filter((img) => img && typeof img === "object") } : {}),
         }));
       }
     }
@@ -10840,7 +11140,7 @@ async function main() {
         };
         snapshotLines.push(JSON.stringify({ type: "session", info, launch: session.launch }));
         if (session.deliverQueue.length) {
-          snapshotLines.push(JSON.stringify({ type: "queue", to: session.id, items: session.deliverQueue }));
+          snapshotLines.push(JSON.stringify({ type: "queue", to: session.id, items: persistedDeliveryItems(session) }));
         }
         if (session.proc) {
           shutdownProcs.push(session.proc);

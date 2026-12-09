@@ -2704,13 +2704,41 @@ function sameHistoryWatermark(a: HistoryWatermark | undefined, b: HistoryWaterma
   );
 }
 
+/** Upward history paging of the transcript on screen. `error` is sticky until an explicit retry so passive scrolling never turns a transient disk failure into a request loop. */
+export type EarlierHistoryState = "idle" | "loading" | "error";
+const earlierHistoryStates = new WeakMap<Transcript, EarlierHistoryState>();
+const earlierHistoryRevision = signal(0);
+
+function noteEarlierHistoryChanged(target: Transcript) {
+  if (target === transcript) earlierHistoryRevision.update((n) => n + 1);
+}
+
+function setEarlierHistoryState(target: Transcript, state: EarlierHistoryState) {
+  const before = earlierHistoryStates.get(target) ?? "idle";
+  if (before === state) return;
+  if (state === "idle") earlierHistoryStates.delete(target);
+  else earlierHistoryStates.set(target, state);
+  noteEarlierHistoryChanged(target);
+}
+
+/** Reactive paging state of the active transcript; a different conversation never inherits its predecessor's loading/error face. */
+export function earlierHistoryState(): EarlierHistoryState {
+  conversation();
+  earlierHistoryRevision();
+  if (!transcript.earlierAvailable) return "idle";
+  return earlierHistoryStates.get(transcript) ?? "idle";
+}
+
 /** Whether the transcript on screen is a tail window with older file history still unread. */
 export function activeTranscriptHasEarlier(): boolean {
+  conversation();
+  earlierHistoryRevision();
   return transcript.earlierAvailable;
 }
 
 export function setHistoryWindow(target: Transcript, messages: AgentMessage[], truncated?: boolean) {
   target.earlierAvailable = truncated === true;
+  noteEarlierHistoryChanged(target);
   if (truncated) {
     tailWindowMessageCounts.set(target, messages.length);
     anchorTailWindow(target, messages);
@@ -2728,9 +2756,10 @@ let hydratingEarlier = false;
  * by user-turn boundaries and prepended without rebuilding the tail window;
  * the list's content-position maintenance keeps the viewport on the same row.
  */
-export async function hydrateEarlierRows(turnBatch = 20): Promise<boolean> {
+export async function hydrateEarlierRows(turnBatch = 20, options?: { manual?: boolean }): Promise<boolean> {
   if (hydratingEarlier || !transcript.earlierAvailable) return false;
   const target = transcript;
+  if (!options?.manual && (earlierHistoryStates.get(target) ?? "idle") === "error") return false;
   const epoch = snapshotEpoch;
   const represented = tailWindowMessageCounts.get(target);
   // A tail shown ahead owns the paging cursor; the previous daemon can still
@@ -2738,8 +2767,11 @@ export async function hydrateEarlierRows(turnBatch = 20): Promise<boolean> {
   const file = ahead?.transcript === target ? ahead.file : state()?.sessionFile ?? currentDaemonSession()?.file;
   if (represented === undefined || !file || !daemonClient) return false;
   hydratingEarlier = true;
+  setEarlierHistoryState(target, "loading");
+  let outcome: EarlierHistoryState = "idle";
   /** Publishes whatever was prepended; `grew` says whether rows were added. */
   const publish = (grew: boolean) => {
+    noteEarlierHistoryChanged(target);
     shownVersion = -1;
     markTranscriptSeen(true);
     batch(() => {
@@ -2836,12 +2868,18 @@ export async function hydrateEarlierRows(turnBatch = 20): Promise<boolean> {
     anchorTailWindow(target, batchMessages);
     if (start === 0) rememberSnapshotHead(target, snap);
     return publish(true);
-  } catch (error) {
-    toast("error", message(error));
+  } catch {
+    outcome = "error";
     return false;
   } finally {
     hydratingEarlier = false;
+    setEarlierHistoryState(target, outcome);
   }
+}
+
+/** The error row's explicit retry: the one path allowed to re-enter after a failed read. */
+export function retryEarlierRows(): Promise<boolean> {
+  return hydrateEarlierRows(20, { manual: true });
 }
 
 /**
@@ -7828,8 +7866,12 @@ export async function renameSession(name: string) {
   if (!next || next === before) return;
   state.update((s) => s && { ...s, sessionName: next });
   refreshSessions();
-  const done = await attempt(tr("Could not rename", "无法重命名"), () => request("set_session_name", { name: next }));
-  if (done === undefined) {
+  let renamed = false;
+  await attempt(tr("Could not rename", "无法重命名"), async () => {
+    await request("set_session_name", { name: next });
+    renamed = true;
+  });
+  if (!renamed) {
     state.update((s) => s && { ...s, sessionName: before });
     refreshSessions();
   }

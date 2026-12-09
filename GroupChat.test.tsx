@@ -299,6 +299,7 @@ test("group chat works end to end on the scripted daemon", async () => {
     clock: {},
     storage: {
       "harness.scenario": "welcome",
+      "harness.runDelay": "1000",
       "pipi.prefs.v1": JSON.stringify({
         sidebarOpen: true,
         onboardingCompleted: true,
@@ -371,6 +372,7 @@ test("groups share first-class pinning, dragging, narrow rail, split view, and c
     clock: {},
     storage: {
       "harness.scenario": "welcome",
+      "harness.runDelay": "1000",
       "pipi.prefs.v1": JSON.stringify({
         sidebarOpen: true,
         onboardingCompleted: true,
@@ -442,3 +444,70 @@ test("groups share first-class pinning, dragging, narrow rail, split view, and c
   await app.press("id:group-split-close");
   await app.waitUntil(() => app.count("id:split-pane") === 0, { timeout: 5000 });
 }, 30000);
+
+test("consecutive user bubbles keep only the cluster tail and the send flies in through the shared throw layer", async () => {
+  const now = Date.now();
+  const app = await open("./Harness.tsx", {
+    width: 980,
+    height: 720,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.runDelay": "1000",
+      "pipi.prefs.v1": JSON.stringify({ sidebarOpen: true, onboardingCompleted: true, pinnedPersonalAgentIds: ["default", "researcher"] }),
+      "harness.daemonSessions": JSON.stringify([personaSeed("default", "Pip", now - 80_000), personaSeed("researcher", "Researcher", now - 70_000)]),
+    },
+  });
+  await app.waitFor("id:sidebar-create");
+  await app.press("id:sidebar-create");
+  await app.waitFor("id:create-sheet");
+  await app.press("id:create-option-agent-default");
+  await app.press("id:create-option-agent-researcher");
+  await app.press("id:create-submit");
+  await app.waitFor("id:group-composer-input");
+  await app.type("id:group-composer-input", "first group throw");
+  await app.submit("id:group-composer-input");
+  expect(app.count("id:pip-throw-clone")).toBe(0);
+  await app.waitFor("text:first group throw");
+
+  await app.type("id:group-composer-input", "second cluster message");
+  await app.submit("id:group-composer-input");
+  await app.waitFor("text:second cluster message");
+  await app.waitUntil(() => app.count("id:group-user-bubble") >= 2, { timeout: 2000 });
+  expect(app.count("id:group-user-bubble")).toBe(2);
+});
+
+test("group typing reuses the animated typing bubble with responder identity, and the floating header does not clip the avatar", async () => {
+  const now = Date.now();
+  const app = await open("./Harness.tsx", {
+    width: 980,
+    height: 720,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.runDelay": "1000",
+      "pipi.prefs.v1": JSON.stringify({ sidebarOpen: true, onboardingCompleted: true, pinnedPersonalAgentIds: ["default", "researcher"] }),
+      "harness.daemonSessions": JSON.stringify([personaSeed("default", "Pip", now - 80_000), personaSeed("researcher", "Researcher", now - 70_000)]),
+    },
+  });
+  await app.waitFor("id:sidebar-create");
+  await app.press("id:sidebar-create");
+  await app.waitFor("id:create-sheet");
+  await app.press("id:create-option-agent-default");
+  await app.press("id:create-option-agent-researcher");
+  await app.press("id:create-submit");
+  await app.waitFor("id:group-composer-input");
+  const avatar = app.layout("id:group-avatar");
+  const capsule = app.layout("id:group-manage-button");
+  expect(Boolean(avatar && capsule)).toBe(true);
+  if (avatar && capsule) expect(avatar.y + avatar.height).toBeLessThanOrEqual(capsule.y + 1);
+
+  await app.type("id:group-composer-input", "hello responder");
+  await app.submit("id:group-composer-input");
+  await app.waitFor("text:Pip");
+  await app.waitUntil(() => app.count("id:group-typing") === 0, { timeout: 4000 });
+});

@@ -13,6 +13,8 @@ import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
+import v8 from "node:v8";
+import vm from "node:vm";
 import { formAnswerText, formContent, parseAcpForm } from "./acp-form.mjs";
 import {
   buildCodexServiceTierConfig,
@@ -143,6 +145,28 @@ export const AGENT_NAMES = {
   kilo: "Kilo Code",
   openhands: "OpenHands",
 };
+
+const SESSION_LOAD_CHUNK_BYTES = 128 * 1024;
+const SESSION_LOAD_GC_LINE_BYTES = 1024 * 1024;
+const SESSION_LOAD_GC_INTERVAL_BYTES = 4 * 1024 * 1024;
+
+let bulkLoadGcFn;
+function collectBulkLoadGarbage() {
+  try {
+    if (bulkLoadGcFn === undefined) {
+      if (typeof globalThis.gc === "function") {
+        bulkLoadGcFn = globalThis.gc;
+      } else {
+        v8.setFlagsFromString("--expose_gc");
+        const fn = vm.runInNewContext("gc");
+        bulkLoadGcFn = typeof fn === "function" ? fn : null;
+      }
+    }
+    if (bulkLoadGcFn) bulkLoadGcFn();
+  } catch {
+    bulkLoadGcFn = null;
+  }
+}
 
 export function createExternalAgentSession(config = {}, { emit: emitHookOption, onExit: onExitHook, onStderr: onStderrHook } = {}) {
   const emitHook = typeof emitHookOption === "function" ? emitHookOption : () => {};
@@ -1235,14 +1259,53 @@ function flushExternalSessionSync() {
   if (!appendInFlight?.writing) closeAppendHandleSync();
 }
 
-const SESSION_LOAD_CHUNK_BYTES = 256 * 1024;
+function createSessionJsonlLineAssembler() {
+  const decoder = new StringDecoder("utf8");
+  let parts = [];
+  let lineBytes = 0;
+  return {
+    push(source, start, end) {
+      if (end <= start) return;
+      lineBytes += end - start;
+      const decoded = decoder.write(source.subarray(start, end));
+      if (decoded) parts.push(decoded);
+    },
+    pendingBytes() {
+      return lineBytes;
+    },
+    take() {
+      const rest = decoder.end();
+      if (rest) parts.push(rest);
+      const line = parts.length <= 1 ? parts[0] || "" : parts.join("");
+      parts = [];
+      const bytes = lineBytes;
+      lineBytes = 0;
+      return { line, bytes };
+    },
+  };
+}
 
 async function readSessionJsonlStream(targetPath, onLine) {
   const fh = await fsp.open(targetPath, "r");
   const chunkBuf = Buffer.allocUnsafe(SESSION_LOAD_CHUNK_BYTES);
-  let carry = Buffer.alloc(0);
+  const assembler = createSessionJsonlLineAssembler();
   let totalBytes = 0;
   let headerBytes = -1;
+  let bytesSinceCollect = 0;
+  const emitLine = async (terminated) => {
+    let { line, bytes } = assembler.take();
+    if (headerBytes < 0) headerBytes = bytes + (terminated ? 1 : 0);
+    if (line.length) {
+      const pending = onLine(line, !terminated);
+      line = "";
+      await pending;
+      bytesSinceCollect += bytes;
+      if (bytes >= SESSION_LOAD_GC_LINE_BYTES || bytesSinceCollect >= SESSION_LOAD_GC_INTERVAL_BYTES) {
+        collectBulkLoadGarbage();
+        bytesSinceCollect = 0;
+      }
+    }
+  };
   try {
     let offset = 0;
     for (;;) {
@@ -1255,22 +1318,13 @@ async function readSessionJsonlStream(targetPath, onLine) {
       for (;;) {
         const nl = chunk.indexOf(0x0a, start);
         if (nl === -1) break;
-        const piece = chunk.subarray(start, nl);
-        const lineBuf = carry.length ? Buffer.concat([carry, piece]) : piece;
-        if (headerBytes < 0) headerBytes = lineBuf.length + 1;
-        carry = Buffer.alloc(0);
-        if (lineBuf.length) await onLine(lineBuf.toString("utf8"));
+        assembler.push(chunk, start, nl);
+        await emitLine(true);
         start = nl + 1;
       }
-      const tail = chunk.subarray(start);
-      if (tail.length) {
-        carry = carry.length ? Buffer.concat([carry, tail]) : Buffer.from(tail);
-      }
+      assembler.push(chunk, start, bytesRead);
     }
-    if (carry.length) {
-      if (headerBytes < 0) headerBytes = carry.length;
-      await onLine(carry.toString("utf8"));
-    }
+    if (assembler.pendingBytes() > 0) await emitLine(false);
   } finally {
     await fh.close().catch(() => undefined);
   }
@@ -1318,7 +1372,7 @@ async function writeSessionRewriteStreaming(targetFile, staging, header, rewrite
 function readFileLinesSync(targetPath, onLine) {
   const fd = fs.openSync(targetPath, "r");
   const chunkBuf = Buffer.allocUnsafe(SESSION_LOAD_CHUNK_BYTES);
-  let carry = Buffer.alloc(0);
+  const assembler = createSessionJsonlLineAssembler();
   try {
     let offset = 0;
     for (;;) {
@@ -1330,16 +1384,17 @@ function readFileLinesSync(targetPath, onLine) {
       for (;;) {
         const nl = chunk.indexOf(0x0a, start);
         if (nl === -1) break;
-        const piece = chunk.subarray(start, nl);
-        const lineBuf = carry.length ? Buffer.concat([carry, piece]) : piece;
-        carry = Buffer.alloc(0);
-        if (lineBuf.length) onLine(lineBuf.toString("utf8"));
+        assembler.push(chunk, start, nl);
+        const { line } = assembler.take();
+        if (line.length) onLine(line);
         start = nl + 1;
       }
-      const tail = chunk.subarray(start);
-      if (tail.length) carry = carry.length ? Buffer.concat([carry, tail]) : Buffer.from(tail);
+      assembler.push(chunk, start, bytesRead);
     }
-    if (carry.length) onLine(carry.toString("utf8"));
+    if (assembler.pendingBytes() > 0) {
+      const { line } = assembler.take();
+      if (line.length) onLine(line);
+    }
   } finally {
     fs.closeSync(fd);
   }
@@ -1380,8 +1435,15 @@ async function loadExternalSession(targetPath) {
   let loadedMessages = [];
   const loadedUsage = [];
   let header = undefined;
-  let { totalBytes, headerBytes } = await readSessionJsonlStream(targetPath, async (line) => {
-    const parsed = JSON.parse(line);
+  let { totalBytes, headerBytes } = await readSessionJsonlStream(targetPath, async (line, finalLine) => {
+    let parsed;
+    try {
+      parsed = JSON.parse(line);
+    } catch (error) {
+      if (!finalLine) throw error;
+      return;
+    }
+    line = "";
     if (parsed.type === "pipi_external_session") {
       header = parsed;
     } else if (parsed.type === "message" && parsed.message) {
@@ -3324,7 +3386,6 @@ async function runCodexAppServerTurn(client, promptText, images, turnEpoch) {
     const aborted = abortRequested && !steerInterrupt;
     stream.finish(aborted ? "aborted" : "error", !aborted ? (err instanceof Error ? err.message : String(err)) : undefined);
   } finally {
-    clearAcpTrailingFlush(deferred);
     cancelAcpDialogs();
     if (codexActiveTurn === active) codexActiveTurn = undefined;
   }
@@ -4572,13 +4633,87 @@ const AGY_PLANNER_RESPONSE_MARK = Buffer.from('"PLANNER_RESPONSE"');
 const AGY_USER_INPUT_MARK = Buffer.from('"USER_INPUT"');
 const AGY_TYPE_FIELD_MARK = Buffer.from('"type"');
 
+function createByteNeedleMatcher(needle) {
+  const fallback = new Uint16Array(needle.length);
+  for (let index = 1, length = 0; index < needle.length;) {
+    if (needle[index] === needle[length]) fallback[index++] = ++length;
+    else if (length) length = fallback[length - 1];
+    else fallback[index++] = 0;
+  }
+  let position = 0;
+  return {
+    push(byte) {
+      if (position === needle.length) return;
+      while (position > 0 && byte !== needle[position]) position = fallback[position - 1];
+      if (byte === needle[position]) position++;
+    },
+    found() {
+      return position === needle.length;
+    },
+    reset() {
+      position = 0;
+    },
+  };
+}
+
+function createByteNeedles(needles) {
+  const matchers = needles.map(createByteNeedleMatcher);
+  return {
+    push(source, start, end) {
+      for (let at = start; at < end; at++) for (const matcher of matchers) matcher.push(source[at]);
+    },
+    has(index) {
+      return matchers[index].found();
+    },
+    reset() {
+      for (const matcher of matchers) matcher.reset();
+    },
+  };
+}
+
+function createCopiedLineAssembler() {
+  let parts = [];
+  let length = 0;
+  const clear = () => {
+    parts = [];
+    length = 0;
+  };
+  const copyPiece = (source, start, end) => {
+    if (end <= start) return;
+    const piece = Buffer.allocUnsafe(end - start);
+    source.copy(piece, 0, start, end);
+    parts.push(piece);
+    length += piece.length;
+  };
+  return {
+    push: copyPiece,
+    length() {
+      return length;
+    },
+    clear,
+    take(source, start, end) {
+      if (length === 0) return source.subarray(start, end);
+      copyPiece(source, start, end);
+      const line = parts.length === 1 ? parts[0] : Buffer.concat(parts, length);
+      clear();
+      return line;
+    },
+    takeEnd() {
+      const line = parts.length === 1 ? parts[0] : Buffer.concat(parts, length);
+      clear();
+      return line;
+    },
+  };
+}
+
 function readAgyReconcileSteps(filePath) {
   const steps = [];
   let fd;
   try {
     fd = fs.openSync(filePath, "r");
     const chunkBuf = Buffer.allocUnsafe(AGY_RECONCILE_CHUNK_BYTES);
-    let carry = Buffer.alloc(0);
+    const needles = createByteNeedles([AGY_PLANNER_RESPONSE_MARK, AGY_USER_INPUT_MARK, AGY_TYPE_FIELD_MARK]);
+    const assembler = createCopiedLineAssembler();
     let skippingLine = false;
     let offset = 0;
 
@@ -4608,34 +4743,22 @@ function readAgyReconcileSteps(filePath) {
       for (;;) {
         const nl = chunk.indexOf(0x0a, start);
         if (nl === -1) break;
-        if (skippingLine) {
-          skippingLine = false;
-          carry = Buffer.alloc(0);
-        } else {
-          const piece = chunk.subarray(start, nl);
-          const lineBuf = carry.length ? Buffer.concat([carry, piece]) : piece;
-          carry = Buffer.alloc(0);
-          parseCandidate(lineBuf);
-        }
+        if (!skippingLine) parseCandidate(assembler.take(chunk, start, nl));
+        skippingLine = false;
+        needles.reset();
+        assembler.clear();
         start = nl + 1;
       }
-      const tail = chunk.subarray(start);
-      if (tail.length && !skippingLine) {
-        const nextCarry = carry.length ? Buffer.concat([carry, tail]) : Buffer.from(tail);
-        if (
-          nextCarry.length >= AGY_RECONCILE_CHUNK_BYTES &&
-          nextCarry.includes(AGY_TYPE_FIELD_MARK) &&
-          !nextCarry.includes(AGY_PLANNER_RESPONSE_MARK) &&
-          !nextCarry.includes(AGY_USER_INPUT_MARK)
-        ) {
-          carry = Buffer.alloc(0);
+      if (start < bytesRead && !skippingLine) {
+        needles.push(chunk, start, bytesRead);
+        assembler.push(chunk, start, bytesRead);
+        if (assembler.length() >= AGY_RECONCILE_CHUNK_BYTES && needles.has(2) && !needles.has(0) && !needles.has(1)) {
+          assembler.clear();
           skippingLine = true;
-        } else {
-          carry = nextCarry;
         }
       }
     }
-    if (!skippingLine && carry.length) parseCandidate(carry);
+    if (!skippingLine && assembler.length()) parseCandidate(assembler.takeEnd());
   } catch {
     return undefined;
   } finally {

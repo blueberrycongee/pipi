@@ -390,6 +390,12 @@ export function markRowsSeen(ids: Iterable<string>) {
   liveEntranceEnabled = true;
 }
 
+/** Adds one surface's already-settled rows without clearing another live surface's entrance memory. */
+export function seedRowsSeen(ids: Iterable<string>) {
+  for (const id of ids) noteRowSeen(id);
+  liveEntranceEnabled = true;
+}
+
 /** Diagnostic bound used by long-session memory tests. */
 export function seenRowCount(): number {
   return seenRowIds.size;

@@ -240,6 +240,16 @@ function closeTabOrWindow() {
   else void handleWindowClose();
 }
 
+/** ⌘L: jump back to chat and focus the composer; if the strip only holds documents, open a chat tab beside them instead of replacing the doc. */
+function focusMessage() {
+  if (currentView().name === "doc" && !openTabs().some((t) => t.kind === "chat")) {
+    void openNewSessionTab({ newTab: true });
+  } else {
+    showChat();
+  }
+  focusComposer();
+}
+
 /** The application menu: every command has a place in it, and its shortcut lives here. */
 let applicationMenuInstallCount = 0;
 /** Test/perf probe: how many times this process handed a newly built menu to the platform. */
@@ -407,8 +417,7 @@ function applicationMenu() {
           shortcut: "mod+l",
           onSelect: () => {
             ensureMainWindowVisible();
-            showChat();
-            focusComposer();
+            focusMessage();
           },
         },
         {
@@ -559,9 +568,12 @@ export function Shell() {
       "mod+shift+b": toggleSidebarHidden,
       "mod+\\": () => toggleSplitView("right"),
       "mod+u": () => void randomWallpaper(),
-      "mod+l": () => (showChat(), focusComposer()),
     });
   }
+  // Focus Message is an app command even from inside the document editor, whose
+  // own keymap otherwise takes ⌘L as a text-editing key. Unlike the other
+  // menued commands it must win before the focused editor on every platform.
+  keymap.bind("mod+l", focusMessage, { when: "always", overFocused: true });
   // Browser/editor-style direct tab positions. Desktop menu shortcuts cover
   // the app's menued commands; numbered tabs deliberately stay keymap-owned so
   // ⌘9 can mean “last tab” without nine visible menu items.

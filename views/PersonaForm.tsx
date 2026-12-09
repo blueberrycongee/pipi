@@ -11,6 +11,7 @@ import {
   cachedModelsForAgent,
   cachedThinkingLevelsForAgent,
   nextUnusedPersonaCoat,
+  prewarmAgentCatalog,
 } from "../store/app";
 import { backend } from "../store/backend";
 import { storedSessionChoice, type AgentSessionChoice } from "../store/prefs";
@@ -21,6 +22,8 @@ import { DURATION, EASING, Reveal } from "../ui/motion";
 import { FIELD_SURFACE, FOCUS_RING, PRESS, PRESS_SCALE } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { uiHeight, uiType } from "../ui/typography";
+import type { CreateConfigSubView } from "./create-sheet";
+import { CreateLookGrid, CreateSummaryCard } from "./CreateSubViews";
 import { dedupeModelLabel } from "./ModelPicker";
 import { PersonaAvatar } from "./PersonaAvatar";
 import { PersonaAvatarChoices } from "./PersonaAvatarChoices";
@@ -32,7 +35,7 @@ import {
   pickInitialModel,
   pickInitialModelConfigs,
   reconcileThinkingLevel,
-  thinkingLevelsForSelection,
+  effectiveThinkingLevelsForSelection,
 } from "./PersonaEnginePanel";
 export { reconcileThinkingLevel, thinkingLevelsForSelection } from "./PersonaEnginePanel";
 
@@ -125,6 +128,11 @@ export function PersonaForm(props: {
   testIDPrefix?: string;
   /** A single-column fit for a host pane that shows its own preview: no title, no avatar block, no unfolded wing. */
   embedded?: boolean;
+  /** Create-sheet-only progressive disclosure state; ignored by the dual-wing and mobile forms. */
+  configSubView?: () => CreateConfigSubView;
+  onConfigSubViewChange?: (view: CreateConfigSubView) => void;
+  /** Exact right-workspace width the create sheet grants the engine panel. */
+  enginePanelWidth?: () => number;
   requiresAgentTools?: boolean;
 }) {
   const name = signal("");
@@ -142,6 +150,14 @@ export function PersonaForm(props: {
   const isActive = () => props.active?.() ?? true;
   const busyNow = () => Boolean(props.busy?.());
   const tid = props.testIDPrefix ?? "persona";
+  const subView = (): CreateConfigSubView => props.configSubView?.() ?? "main";
+  const openSubView = (view: CreateConfigSubView) => props.onConfigSubViewChange?.(view);
+
+  effect(() => {
+    if (!props.embedded || subView() !== "engine") return;
+    const agentId = engine();
+    if (agentId) void prewarmAgentCatalog(agentId);
+  });
   const readInit = <T,>(v: T | (() => T | undefined) | undefined): T | undefined =>
     typeof v === "function" ? (v as () => T | undefined)() : v;
   const preferredChoice = (agentId: string): AgentSessionChoice | undefined =>
@@ -224,7 +240,7 @@ export function PersonaForm(props: {
   const engineModels = () => cachedModelsForAgent(engine());
   const coldCatalog = () => isPlaceholderCatalog(engineModels());
   const availableThinking = () =>
-    thinkingLevelsForSelection(currentEngine(), selectedModel(), cachedThinkingLevelsForAgent(engine()));
+    effectiveThinkingLevelsForSelection(currentEngine(), selectedModel(), cachedThinkingLevelsForAgent(engine()));
   const visibleModelConfigs = () => {
     if (coldCatalog()) return [];
     return cachedModelConfigsForAgent(engine()).filter((cfg) => configChoices(cfg).length >= 2);
@@ -246,7 +262,7 @@ export function PersonaForm(props: {
     const cachedConfigs = cachedModelConfigsForAgent(agentId);
     const pref = preferredChoice(agentId);
     const model = pickInitialModel(models, pref?.model);
-    const levels = thinkingLevelsForSelection(agent, model, cachedLevels);
+    const levels = effectiveThinkingLevelsForSelection(agent, model, cachedLevels);
     const thinking = reconcileThinkingLevel(undefined, levels, pref?.thinkingLevel);
     const configs = isPlaceholderCatalog(models) ? {} : pickInitialModelConfigs(cachedConfigs, pref?.modelConfigs);
     batch(() => {
@@ -354,7 +370,7 @@ export function PersonaForm(props: {
       const current = selectedModel();
       const validCurrent = current && models.find((m) => modelKey(m) === modelKey(current));
       const nextModel = validCurrent ?? pickInitialModel(models, pref?.model);
-      const levels = thinkingLevelsForSelection(agent, nextModel, cachedLevels);
+      const levels = effectiveThinkingLevelsForSelection(agent, nextModel, cachedLevels);
       const nextThinking = reconcileThinkingLevel(selectedThinking(), levels, pref?.thinkingLevel);
       const prevConfigs = selectedConfigs();
       const defaults = pickInitialModelConfigs(cachedConfigs, pref?.modelConfigs);
@@ -406,19 +422,24 @@ export function PersonaForm(props: {
     if (!coatTouched()) coat.set(nextUnusedPersonaCoat(preset.id));
   };
 
+  const chooseEngine = (agentId: string) => {
+    if (engine() === agentId) return;
+    engine.set(agentId);
+    hydrateForEngine(agentId);
+  };
+
   const pressEngine = (agentId: string) => {
     if (engine() === agentId) {
       expanded.set(!expanded());
       return;
     }
-    engine.set(agentId);
-    hydrateForEngine(agentId);
+    chooseEngine(agentId);
     expanded.set(true);
   };
 
   const chooseModel = (model: Model) => {
     const agent = currentEngine();
-    const levels = thinkingLevelsForSelection(agent, model, cachedThinkingLevelsForAgent(engine()));
+    const levels = effectiveThinkingLevelsForSelection(agent, model, cachedThinkingLevelsForAgent(engine()));
     const nextThinking = reconcileThinkingLevel(selectedThinking(), levels, preferredChoice(engine())?.thinkingLevel);
     batch(() => {
       selectedModel.set(model);
@@ -451,7 +472,7 @@ export function PersonaForm(props: {
     const model = selectedModel();
     const hasRealModel = Boolean(model && !coldCatalog() && model.provider !== "unknown");
     const levels = availableThinking();
-    const thinking = hasRealModel && levels.length > 1 ? selectedThinking() : undefined;
+    const thinking = levels.length > 1 ? selectedThinking() : undefined;
     const configs = hasRealModel && visibleModelConfigs().length > 0 ? selectedConfigs() : undefined;
     return {
       name: name(),
@@ -478,11 +499,11 @@ export function PersonaForm(props: {
   const chevronRotate = chevronProgress.interpolate({ inputRange: [0, 1], outputRange: ["0deg", "180deg"] });
 
   return (
-    <View testID={`${tid}-create-duo`} class="flex-row items-stretch">
+    <View testID={`${tid}-create-duo`} class={props.embedded ? "min-h-0 flex-1 flex-row items-stretch" : "flex-row items-stretch"}>
       {/* Left Wing: Original compact creation panel — height never jumps on horizontal unfold */}
       <View
         testID={`${tid}-create-form`}
-        class={props.embedded ? "items-stretch" : "items-center p-5"}
+        class={props.embedded ? "min-h-0 flex-1 items-stretch" : "items-center p-5"}
         style={{ width: leftPaneWidth() }}
         onLayout={(e) => {
           const h = Math.round(e.bounds.size.height);
@@ -493,29 +514,137 @@ export function PersonaForm(props: {
           <Text class={`${uiType("base")} font-medium text-foreground`}>{tr("New Super Agent", "新建 Super Agent")}</Text>
         </If>
 
+        <If when={props.embedded}>
+          <If when={subView() === "main"}>
+            <View testID={`${tid}-configure-main`} class="w-full gap-2.5">
+              <Input
+                autoFocus={props.autoFocus ?? true}
+                value={name()}
+                placeholder={tr("Name", "名字")}
+                accessibilityLabel={tr("Super Agent name", "Super Agent 名称")}
+                testID={`${tid}-name-input`}
+                onChange={({ value }) => name.set(value)}
+                onSubmit={requestSubmit}
+                onFocus={() => props.onInputFocusChange?.(true)}
+                onBlur={() => props.onInputFocusChange?.(false)}
+                class={`${uiHeight(36)} w-full rounded-lg corner-squircle px-3 ${uiType("base")} font-medium text-foreground caret-brand placeholder:text-subtle ${FIELD_SURFACE}`}
+              />
+              <View class="w-full gap-1.5">
+                <Input
+                  value={description()}
+                  placeholder={tr("Role or personality (optional)", "角色或性格（可选）")}
+                  accessibilityLabel={tr("Super Agent description", "Super Agent 描述")}
+                  testID={`${tid}-description-input`}
+                  onChange={({ value }) => description.set(value)}
+                  onSubmit={requestSubmit}
+                  onFocus={() => props.onInputFocusChange?.(true)}
+                  onBlur={() => props.onInputFocusChange?.(false)}
+                  class={`${uiHeight(36)} w-full rounded-lg corner-squircle px-3 ${uiType("base")} text-foreground caret-brand placeholder:text-subtle ${FIELD_SURFACE}`}
+                />
+                <View testID={`${tid}-preset-quick-picks`} class="w-full flex-row flex-wrap gap-1.5">
+                  {PRESETS.map((preset) => {
+                    const selected = () => description() === preset.description();
+                    return (
+                      <BaseButton
+                        testID={`${tid}-preset-${preset.id}`}
+                        onPress={() => choosePreset(preset)}
+                        class={`${uiHeight(24)} shrink-0 flex-row items-center justify-center rounded-full border-[0.5px] px-2.5 ${PRESS} ${FOCUS_RING} ${
+                          selected() ? "border-hairline-hover bg-accent" : "border-hairline hover:bg-accent"
+                        }`}
+                      >
+                        <Text class={`${uiType("xs")} ${selected() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{preset.label()}</Text>
+                      </BaseButton>
+                    );
+                  })}
+                </View>
+              </View>
+              <CreateSummaryCard
+                testIDPrefix={tid}
+                coat={coat}
+                image={image}
+                engineId={() => currentEngine()?.id ?? engine()}
+                engineName={() => currentEngine()?.name ?? ""}
+                modelSummary={summaryText}
+                engineAvailable={() => engines().length > 0}
+                onOpenLook={() => openSubView("look")}
+                onOpenEngine={() => openSubView("engine")}
+              />
+            </View>
+          </If>
+
+          <If when={subView() === "look"}>
+            <View testID={`${tid}-look-subview`} class="min-h-0 flex-1 flex-col">
+              <CreateLookGrid
+                testID={`${tid}-create-coat-picker`}
+                testIDPrefix={tid}
+                coatTestID={(id) => `${tid}-create-coat-${id}`}
+                imageTestID={`${tid}-create-upload-image`}
+                coat={coat}
+                image={image}
+                allowUpload
+                onChooseCoat={(id) => {
+                  coat.set(id);
+                  coatTouched.set(true);
+                  image.set(undefined);
+                }}
+                onChooseImage={() => void pickImage()}
+                onClearImage={() => image.set(undefined)}
+              />
+            </View>
+          </If>
+
+          <If when={subView() === "engine"}>
+            <View testID={`${tid}-engine-subview`} class="min-h-0 flex-1 flex-col">
+              <PersonaEnginePanel
+                headerMode="tabs"
+                fillHeight={true}
+                panelWidth={() => props.enginePanelWidth?.() ?? 472}
+                active={() => isActive() && subView() === "engine"}
+                agents={engines}
+                agentId={engine}
+                models={engineModels}
+                selectedModel={selectedModel}
+                thinkingLevels={availableThinking}
+                selectedThinking={selectedThinking}
+                modelConfigs={() => cachedModelConfigsForAgent(engine())}
+                selectedConfigs={selectedConfigs}
+                onSelectEngine={chooseEngine}
+                onSelectModel={chooseModel}
+                onSelectThinking={(level) => selectedThinking.set(level)}
+                onSelectConfig={chooseConfig}
+                onInputFocusChange={props.onInputFocusChange}
+                testIDPrefix={tid}
+              />
+            </View>
+          </If>
+        </If>
+
         <If when={!props.embedded}>
           <View class={`${props.hideTitle ? "" : "mt-3"} size-18 items-center justify-center overflow-hidden rounded-full border-[0.5px] border-hairline bg-card shadow-raised`}>
             <PersonaAvatar avatar={() => image()} coat={() => coat()} size={52} mood="happy" testID={`${tid}-create-avatar-preview`} />
           </View>
         </If>
 
-        <View class={props.embedded ? "" : "mt-3"}>
-          <PersonaAvatarChoices
-            testID={`${tid}-create-coat-picker`}
-            coatTestID={(id) => `${tid}-create-coat-${id}`}
-            imageTestID={`${tid}-create-upload-image`}
-            tile="md"
-            coat={coat}
-            image={image}
-            onChooseCoat={(id) => {
-              coat.set(id);
-              coatTouched.set(true);
-              image.set(undefined);
-            }}
-            onChooseImage={() => void pickImage()}
-          />
-        </View>
+        <If when={!props.embedded}>
+          <View class="mt-3">
+            <PersonaAvatarChoices
+              testID={`${tid}-create-coat-picker`}
+              coatTestID={(id) => `${tid}-create-coat-${id}`}
+              imageTestID={`${tid}-create-upload-image`}
+              tile="md"
+              coat={coat}
+              image={image}
+              onChooseCoat={(id) => {
+                coat.set(id);
+                coatTouched.set(true);
+                image.set(undefined);
+              }}
+              onChooseImage={() => void pickImage()}
+            />
+          </View>
+        </If>
 
+        <If when={!props.embedded}>
         <Input
           autoFocus={props.autoFocus ?? true}
           value={name()}
@@ -528,7 +657,9 @@ export function PersonaForm(props: {
           onBlur={() => props.onInputFocusChange?.(false)}
           class={`${uiHeight(32)} ${props.embedded ? "mt-1" : "mt-4"} w-full rounded-lg corner-squircle px-3 ${props.embedded ? "" : "text-center"} ${uiType("base")} font-medium text-foreground caret-brand placeholder:text-subtle ${FIELD_SURFACE}`}
         />
+        </If>
 
+        <If when={!props.embedded}>
         <Scroll horizontal class="mt-2.5 w-full" contentClass="flex-row justify-center gap-1.5 px-1">
           {PRESETS.map((preset) => {
             const selected = () => description() === preset.description();
@@ -545,7 +676,9 @@ export function PersonaForm(props: {
             );
           })}
         </Scroll>
+        </If>
 
+        <If when={!props.embedded}>
         <Input
           value={description()}
           placeholder={tr("Role or personality (optional)", "角色或性格（可选）")}
@@ -557,8 +690,9 @@ export function PersonaForm(props: {
           onBlur={() => props.onInputFocusChange?.(false)}
           class={`${uiHeight(32)} mt-2.5 w-full rounded-lg corner-squircle px-3 ${uiType("base")} text-foreground caret-brand placeholder:text-subtle ${FIELD_SURFACE}`}
         />
+        </If>
 
-        {engines().length >= 1 ? (
+        {!props.embedded && engines().length >= 1 ? (
           <View
             testID={`${tid}-engine-island`}
             class={`mt-2.5 w-full overflow-hidden rounded-2xl corner-squircle border-[0.5px] transition-colors duration-200 ease-out-quint ${

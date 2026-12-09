@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { tempDir } from "../tests/node-temp.mjs";
 import { connectDaemon } from "./daemon-client.mjs";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const FAKE_ACP_SCRIPT = fileURLToPath(new URL("../dev/fake-acp.mjs", import.meta.url));
 
 function writeMockAgent(dir) {
   const scriptPath = path.join(dir, "dialog-mock-pi.mjs");
@@ -150,6 +152,29 @@ async function runSingleTurn(promptText) {
     finishTurn("permission:" + JSON.stringify({ confirmed: answer.confirmed, cancelled: answer.cancelled === true }));
     return;
   }
+  if (cmd.startsWith("block-acp-select:")) {
+    const id = "dlg_acp_select_" + (++seq);
+    emit({
+      type: "extension_ui_request",
+      id,
+      method: "select",
+      title: cmd.slice("block-acp-select:".length) || "ACP choice",
+      options: [
+        { optionId: "allow_once_id", name: "Allow once", kind: "allow_once" },
+        { optionId: "reject_once_id", name: "Reject once", kind: "reject_once" },
+      ],
+    });
+    const answer = await waitDialog(id);
+    finishTurn("acp-select:" + JSON.stringify({ value: answer.value, cancelled: answer.cancelled === true }));
+    return;
+  }
+  if (cmd.startsWith("block-crash")) {
+    const id = "dlg_crash_" + (++seq);
+    fs.writeFileSync(path.join(SESSION_DIR, "crash-pid-" + process.pid), String(process.pid));
+    emit({ type: "extension_ui_request", id, method: "confirm", title: "Crash while waiting" });
+    await new Promise(() => {});
+    return;
+  }
   finishTurn("echo:" + visibleText(promptText).slice(0, 500));
 }
 
@@ -212,6 +237,18 @@ process.stdin.on("data", (chunk) => {
   return scriptPath;
 }
 
+function writeFakeAcpLauncher(dir, { agy = false } = {}) {
+  const launcher = path.join(dir, agy ? "fake-acp-agy.mjs" : "fake-acp-dsh.mjs");
+  const logFile = path.join(dir, agy ? "fake-acp-agy-log.jsonl" : "fake-acp-dsh-log.jsonl");
+  const code = `#!/usr/bin/env node
+${agy ? 'process.env.FAKE_ACP_AGY = "1";' : 'delete process.env.FAKE_ACP_AGY;'}
+process.env.FAKE_ACP_LOG = ${JSON.stringify(logFile)};
+await import(${JSON.stringify(pathToFileURL(FAKE_ACP_SCRIPT).href)});
+`;
+  fs.writeFileSync(launcher, code, { mode: 0o755 });
+  return launcher;
+}
+
 async function openControl(homeDir, envOverrides = {}) {
   const saved = {};
   const testEnv = { PIPI_DAEMON_IDLE_EXIT_MS: "5000", PIPI_DAEMON_HOME_WATCHDOG_MS: "1000", PIPI_DAEMON_POOL: "0", ...envOverrides };
@@ -272,7 +309,7 @@ async function openControl(homeDir, envOverrides = {}) {
   return { client, call, events, sessions, waitUntil };
 }
 
-async function configure(ctrl, mockBin) {
+async function configure(ctrl, mockBin, acpBin) {
   await ctrl.call("config", {
     agents: [
       {
@@ -283,6 +320,17 @@ async function configure(ctrl, mockBin) {
         enabled: true,
         binaryPath: mockBin,
         models: [{ id: "mock-1", name: "Mock", provider: "mock", input: ["text"] }],
+        supportedRuntimeModes: ["approval-required", "auto-accept-edits", "full-access"],
+        supportsWorktree: false,
+      },
+      {
+        id: "fake-acp",
+        name: "Fake ACP",
+        driver: "acp",
+        available: true,
+        enabled: true,
+        customAgent: { id: "fake-acp", name: "Fake ACP", command: process.execPath, args: [acpBin] },
+        models: [{ id: "default", name: "Fake ACP Default", provider: "fake-acp", input: ["text"] }],
         supportedRuntimeModes: ["approval-required", "auto-accept-edits", "full-access"],
         supportsWorktree: false,
       },
@@ -298,13 +346,14 @@ async function configure(ctrl, mockBin) {
   });
 }
 
-async function setup(t, parentMode = "full-access") {
+async function setup(t, parentMode = "full-access", { agy = false } = {}) {
   const tmp = tempDir("pipi-dialog-escalation-");
   const homeDir = path.join(tmp, "home");
   const workDir = path.join(tmp, "work");
   fs.mkdirSync(workDir, { recursive: true });
   const mockBin = writeMockAgent(tmp);
-  const ctrl = await openControl(homeDir, { HOME: tmp });
+  const acpBin = writeFakeAcpLauncher(tmp, { agy });
+  const ctrl = await openControl(homeDir, { HOME: tmp, PIPI_ISOLATED_EXTERNAL_BRIDGE: "1" });
   t.after(async () => {
     ctrl.client.close();
     try {
@@ -312,25 +361,26 @@ async function setup(t, parentMode = "full-access") {
       process.kill(instance.pid, "SIGTERM");
     } catch {}
   });
-  await configure(ctrl, mockBin);
+  await configure(ctrl, mockBin, acpBin);
   const started = await ctrl.call("start_session", { input: { title: "Parent", agentId: "pi", cwd: workDir, runtimeMode: parentMode } });
   const parent = started.session;
   await ctrl.waitUntil(() => ctrl.sessions.get(parent.id)?.loaded === true && ctrl.sessions.get(parent.id)?.status === "idle", 10_000, "parent to load");
   return { tmp, homeDir, workDir, ctrl, parent };
 }
 
-async function startLoadedSession(h, title, parentId) {
+async function startLoadedSession(h, title, parentId, agentId = "pi", runtimeMode) {
   const started = await h.ctrl.call("start_session", {
-    input: { title, agentId: "pi", cwd: h.workDir, ...(parentId ? { parentId } : {}) },
+    input: { title, agentId, cwd: h.workDir, ...(parentId ? { parentId } : {}), ...(runtimeMode ? { runtimeMode } : {}) },
   });
   const session = started.session;
   await h.ctrl.waitUntil(() => h.ctrl.sessions.get(session.id)?.loaded === true, 10_000, `${title} to load`);
   return session;
 }
 
-async function startChild(h, title = "Child") {
-  const child = await startLoadedSession(h, title, h.parent.id);
-  await h.ctrl.call("attach", { session: { id: child.id, cwd: h.workDir, agentId: "pi", driver: "pi" } });
+async function startChild(h, title = "Child", { agentId = "pi", runtimeMode } = {}) {
+  const child = await startLoadedSession(h, title, h.parent.id, agentId, runtimeMode);
+  const driver = agentId === "pi" ? "pi" : "acp";
+  await h.ctrl.call("attach", { session: { id: child.id, cwd: h.workDir, agentId, driver } });
   return child;
 }
 
@@ -556,4 +606,146 @@ test("approval-required parents cannot approve sensitive permission dialogs; the
   answerHuman(h, child.id, { id: dialog.id, confirmed: true });
   await waitIdle(h, child.id);
   assert.match((await h.ctrl.call("tool", { name: "session_read", args: { session: child.id } })).result.lastAnswer, /"confirmed":true/);
+});
+
+test("raw ACP-shaped allow/reject options stay readable, classify as permission, and answer by name, optionId, or index", async (t) => {
+  const h = await setup(t);
+  const child = await startChild(h);
+  const dialog = await promptDialog(h, child, "block-acp-select:Approve this command?");
+
+  assert.equal(dialog.method, "select");
+  assert.equal(dialog.kind, "permission");
+  assert.equal(dialog.requiresUserApproval, false);
+  assert.deepEqual(dialog.options.map((option) => [option.value, option.label, option.kind]), [
+    ["allow_once_id", "Allow once", "allow_once"],
+    ["reject_once_id", "Reject once", "reject_once"],
+  ]);
+  const notification = await waitParentNotification(h, h.parent.id, dialog.id);
+  assert.equal(notification.includes("[object Object]"), false);
+  assert.match(notification, /Allow once/);
+  assert.match(notification, /reject_once_id/);
+
+  const answered = await mcpTool(h, h.parent.id, "session_send", { session: child.id, dialogId: dialog.id, answer: "2" });
+  assert.equal(answered.structured.resolved, true);
+  await waitIdle(h, child.id);
+  assert.match((await h.ctrl.call("tool", { name: "session_read", args: { session: child.id } })).result.lastAnswer, /"value":"reject_once_id"/);
+});
+
+test("a real ACP permission request round-trips through parent escalation and answerback", async (t) => {
+  const h = await setup(t, "full-access");
+  const child = await startChild(h, "ACP permission child", { agentId: "fake-acp", runtimeMode: "approval-required" });
+
+  const dialog = await promptDialog(h, child, "please run ls for me");
+  assert.equal(dialog.method, "confirm");
+  assert.equal(dialog.kind, "permission");
+  assert.equal(dialog.requiresUserApproval, false);
+  assert.match(dialog.message, /ls -la/);
+  const notification = await waitParentNotification(h, h.parent.id, dialog.id);
+  assert.equal(notification.includes("[object Object]"), false);
+
+  const answered = await mcpTool(h, h.parent.id, "session_send", { session: child.id, dialogId: dialog.id, answer: "allow" });
+  assert.deepEqual(answered.structured, { ok: true, resolved: true, dialogId: dialog.id, session: child.id });
+  await waitIdle(h, child.id);
+  const read = (await h.ctrl.call("tool", { name: "session_read", args: { session: child.id } })).result;
+  assert.equal(read.status, "idle");
+  assert.match(read.lastAnswer, /bash finished/i);
+  assert.ok(
+    h.ctrl.events.some((event) => event.type === "out" && event.sessionId === child.id && event.line?.includes('"extension_ui_response"') && event.line.includes('"confirmed":true')),
+    "the parent answer is written in the exact extension_ui_response shape a GUI click produces",
+  );
+});
+
+test("approval-required parents cannot approve a real ACP permission but can reject it", async (t) => {
+  const h = await setup(t, "approval-required");
+  const child = await startChild(h, "ACP approval child", { agentId: "fake-acp", runtimeMode: "approval-required" });
+
+  const dialog = await promptDialog(h, child, "please run ls for me");
+  const parentView = await mcpTool(h, h.parent.id, "session_read", { session: child.id });
+  assert.equal(parentView.structured.pendingDialogs[0].requiresUserApproval, true);
+
+  const approved = await mcpTool(h, h.parent.id, "session_send", { session: child.id, dialogId: dialog.id, answer: "allow" });
+  assert.equal(approved.isError, true);
+  assert.match(approved.text, /sensitive permission|user must approve/);
+  assert.equal((await mcpTool(h, h.parent.id, "session_read", { session: child.id })).structured.pendingDialogs[0].id, dialog.id);
+
+  const rejected = await mcpTool(h, h.parent.id, "session_send", { session: child.id, dialogId: dialog.id, answer: "reject" });
+  assert.equal(rejected.structured.resolved, true);
+  await waitIdle(h, child.id);
+  assert.match((await h.ctrl.call("tool", { name: "session_read", args: { session: child.id } })).result.lastAnswer, /declined the action/i);
+});
+
+test("a real Antigravity-style ACP fixed-choice question is readable and answers by label, optionId, and index", async (t) => {
+  const h = await setup(t, "full-access", { agy: true });
+  const child = await startChild(h, "ACP question child", { agentId: "fake-acp", runtimeMode: "full-access" });
+
+  const askOnce = async (answer, expected) => {
+    const dialog = await promptDialog(h, child, "ask me");
+    assert.equal(dialog.method, "form");
+    assert.equal(dialog.kind, "question");
+    assert.equal(dialog.requiresUserApproval, false);
+    assert.deepEqual(dialog.fields[0].options.map((option) => [option.value, option.label]), [
+      ["opt_a", "Option A"],
+      ["opt_b", "Option B"],
+    ]);
+    const notification = await waitParentNotification(h, h.parent.id, dialog.id);
+    assert.equal(notification.includes("[object Object]"), false);
+    assert.match(notification, /Option A/);
+    assert.match(notification, /opt_b/);
+
+    const answered = await mcpTool(h, h.parent.id, "session_send", { session: child.id, dialogId: dialog.id, answer });
+    assert.equal(answered.structured.resolved, true);
+    await waitIdle(h, child.id);
+    assert.match((await h.ctrl.call("tool", { name: "session_read", args: { session: child.id } })).result.lastAnswer, new RegExp(`You picked ${expected}`));
+    assert.ok(
+      h.ctrl.events.some((event) => event.type === "out" && event.sessionId === child.id && event.line?.includes('"extension_ui_response"') && event.line.includes(`"answer":"${expected}"`)),
+      `GUI-shaped form response for ${expected}`,
+    );
+  };
+
+  await askOnce("Option B", "opt_b");
+  await askOnce("opt_a", "opt_a");
+  await askOnce("2", "opt_b");
+});
+
+test("graceful and force session_stop retire blocked dialogs and dismiss attached UI cards", async (t) => {
+  const h = await setup(t);
+  const child = await startChild(h);
+
+  const first = await promptDialog(h, child, "block-select:Choose color|Red|Blue");
+  h.ctrl.events.length = 0;
+  const stopped = await mcpTool(h, h.parent.id, "session_stop", { session: child.id });
+  assert.equal(stopped.structured.stopped, true);
+  await waitIdle(h, child.id);
+  assert.equal((await h.ctrl.call("tool", { name: "session_read", args: { session: child.id } })).result.pendingDialogs, undefined);
+  assert.ok(h.ctrl.events.some((event) => event.type === "out" && event.sessionId === child.id && event.line?.includes('"extension_ui_response"') && event.line.includes(first.id) && event.line.includes('"cancelled":true')), "graceful stop synthesizes the cancellation answer");
+  assert.ok(h.ctrl.events.some((event) => event.type === "out" && event.sessionId === child.id && event.line?.includes('"extension_ui_request"') && event.line.includes(first.id) && event.line.includes('"method":"dismiss"')), "graceful stop dismisses attached cards");
+
+  const second = await promptDialog(h, child, "block-select:Choose again|Red|Blue");
+  h.ctrl.events.length = 0;
+  const forced = await mcpTool(h, h.parent.id, "session_stop", { session: child.id, force: true });
+  assert.equal(forced.structured.stopped, true);
+  await waitIdle(h, child.id);
+  assert.equal((await h.ctrl.call("tool", { name: "session_read", args: { session: child.id } })).result.pendingDialogs, undefined);
+  assert.ok(h.ctrl.events.some((event) => event.type === "out" && event.sessionId === child.id && event.line?.includes('"extension_ui_request"') && event.line.includes(second.id) && event.line.includes('"method":"dismiss"')), "force stop also dismisses attached cards");
+});
+
+test("a child process crashing while blocked clears the dialog instead of wedging in blocked state", async (t) => {
+  const h = await setup(t);
+  const child = await startChild(h);
+  const dialog = await promptDialog(h, child, "block-crash");
+  h.ctrl.events.length = 0;
+  const crashFile = await h.ctrl.waitUntil(() => {
+    const dir = path.join(h.tmp, "sessions");
+    return fs.existsSync(dir) ? fs.readdirSync(dir).find((name) => name.startsWith("crash-pid-")) : undefined;
+  }, 10_000, "crash helper pid file");
+  process.kill(Number(crashFile.slice("crash-pid-".length)), "SIGKILL");
+
+  await h.ctrl.waitUntil(() => {
+    const current = h.ctrl.sessions.get(child.id);
+    return current && current.status !== "blocked" && current.loaded === false;
+  }, 10_000, "crashed child to leave blocked state");
+  const current = h.ctrl.sessions.get(child.id);
+  assert.notEqual(current.status, "blocked");
+  assert.equal((await h.ctrl.call("tool", { name: "session_read", args: { session: child.id } })).result.pendingDialogs, undefined);
+  await h.ctrl.waitUntil(() => h.ctrl.events.some((event) => event.type === "out" && event.sessionId === child.id && event.line?.includes(dialog.id) && event.line.includes('"method":"dismiss"')), 10_000, "crash dialog dismissal");
 });

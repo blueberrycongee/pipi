@@ -774,10 +774,22 @@ export function Onboarding() {
                   {detectionSummary()}
                 </Text>
               </View>
-              <BaseButton testID="onboarding-rescan" disabled={probing()} onPress={() => void rescanAgents()} class={`h-7 flex-row items-center gap-1.5 rounded-full px-2 ${PRESS} ${FOCUS_RING} hover:bg-accent`}>
-                <Icon name="refresh" size={12} tone="muted-foreground" />
-                <Text class={`${uiType("xs")} text-muted-foreground`}>{tr("Check again", "重新检测")}</Text>
-              </BaseButton>
+              <View class="shrink-0 flex-row items-center gap-1.5">
+                <If when={!probing() && installedCount() === 0 && !!missing}>
+                  <BaseButton
+                    testID="onboarding-copy-install"
+                    onPress={() => missing && copyInstallCommand(missing)}
+                    class={`h-7 flex-row items-center justify-center gap-1.5 rounded-full bg-secondary px-2.5 ${PRESS} ${FOCUS_RING} hover:bg-secondary/80`}
+                  >
+                    <Icon name="copy" size={12} tone="muted-foreground" />
+                    <Text class={`${uiType("xs")} text-secondary-foreground`}>{tr("Copy install command", "复制安装命令")}</Text>
+                  </BaseButton>
+                </If>
+                <BaseButton testID="onboarding-rescan" disabled={probing()} onPress={() => void rescanAgents()} class={`h-7 flex-row items-center gap-1.5 rounded-full px-2 ${PRESS} ${FOCUS_RING} hover:bg-accent`}>
+                  <Icon name="refresh" size={12} tone="muted-foreground" />
+                  <Text class={`${uiType("xs")} text-muted-foreground`}>{tr("Check again", "重新检测")}</Text>
+                </BaseButton>
+              </View>
             </View>
             <View class="w-full gap-2">
               {chunkRows(agentTiles(), 3).map((row) => (
@@ -789,26 +801,16 @@ export function Onboarding() {
                 </View>
               ))}
             </View>
-            <View testID="onboarding-agent-status" class="min-h-5 items-center justify-center gap-2">
+            <View testID="onboarding-agent-status" class="h-5 flex-row items-center justify-center gap-2 overflow-hidden">
               <If when={!!copiedInstallAgent()}>
-                <Text testID="onboarding-install-help" class={`max-w-120 text-center ${uiType("xs")} text-brand-text`}>
+                <Text testID="onboarding-install-help" class={`max-w-full truncate text-center ${uiType("xs")} text-brand-text`}>
                   {tr("Paste it in your terminal, finish setup, then check again.", "在终端中粘贴并完成安装，再回来重新检测。")}
                 </Text>
               </If>
-              <If when={!probing() && installedCount() === 0 && !!missing}>
-                <View class="items-center gap-2">
-                  <Text class={`text-center ${uiType("sm")} text-muted-foreground`}>
-                    {tr("No coding agent found yet. Install one now, or continue and set it up later.", "还没有检测到编码智能体。可以现在安装，也可以稍后再设置。")}
-                  </Text>
-                  <BaseButton
-                    testID="onboarding-copy-install"
-                    onPress={() => missing && copyInstallCommand(missing)}
-                    class={`${uiHeight(28)} flex-row items-center justify-center gap-1.5 rounded-full bg-secondary px-3 ${PRESS} ${FOCUS_RING} hover:bg-secondary/80`}
-                  >
-                    <Icon name="copy" size={13} tone="muted-foreground" />
-                    <Text class={`${uiType("sm")} text-secondary-foreground`}>{tr("Copy install command", "复制安装命令")}</Text>
-                  </BaseButton>
-                </View>
+              <If when={!copiedInstallAgent() && !probing() && installedCount() === 0 && !!missing}>
+                <Text class={`max-w-full truncate text-center ${uiType("sm")} text-muted-foreground`}>
+                  {tr("No coding agent found yet. Install one now, or continue and set it up later.", "还没有检测到编码智能体。可以现在安装，也可以稍后再设置。")}
+                </Text>
               </If>
             </View>
           </View>

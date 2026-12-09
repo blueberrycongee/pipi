@@ -62,12 +62,14 @@ import {
   retryFailedMessage,
   takeQueued,
   transcriptRows,
-  hydrateEarlierRows,
+  earlierHistoryState,
+  retryEarlierRows,
   workspacePath,
 } from "../store/app";
 import { backend } from "../store/backend";
 import { docTabTitle, titleLine } from "../store/docs";
 import { openDocIfThere } from "../store/tabs";
+import { DotMatrixSpinner } from "../ui/DotMatrixSpinner";
 import { openPipMessageMenu, pipFocusCoveredId, pipMessageMenu } from "../store/pip-interactions";
 import { IconButton } from "../ui/Button";
 import { Icon, type IconName } from "../ui/Icon";
@@ -84,7 +86,7 @@ import { readingSize, FONT_SIZES } from "../store/prefs";
 import { MediaGallery, MediaStreamContext, mediaZoomOptions, openMediaZoom } from "./Media";
 import { PersonaCreatedCard } from "./PersonaCreatedCard";
 import { PipMessageAdornments, PipMessageHoverActions, PipQuotePreview, pipMenuNode, pipMessageNode, registerPipMenuNode, registerPipMessageNode, SurfaceActiveContext } from "./PipAdornments";
-import { BubbleTail, PipAvatarBadge, PipBubbleView, type PipPresenceScope } from "./PipPresence";
+import { BubbleTail, PipAvatarBadge, PipBubbleView, smsOutgoingRadius, useSmsOutgoingBubbleMotion, type PipPresenceScope } from "./PipPresence";
 import { beginMeasuredPipLongPressFocus } from "./pip-focus-measure";
 import { evictProseConversation, proseClasses, ProseBlock, proseVeilUntil, switchProseConversation, type PipBubbleRow, type ProseRow } from "./Prose";
 
@@ -845,15 +847,7 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
     void deliveryLift.stop();
   });
 
-  const smsEntrance = useSmsBubbleEntrance(
-    () => props.row.id,
-    () => "right",
-    {
-      enabled: isSms,
-      skip: () => isSms() && wasSmsBubbleThrown(props.row.id, props.presence?.throwSurface),
-      traceHidden: () => isSms() && isSmsBubbleFlying(props.row.id, props.presence?.throwSurface),
-    },
-  );
+  const smsEntrance = useSmsOutgoingBubbleMotion(() => props.row.id, props.presence?.throwSurface, isSms);
 
   const hostNode = signal<ViewRef | undefined>(undefined);
   effect(() => {
@@ -873,11 +867,7 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
 
   const smsBubbleRadius = () => {
     const slot = sms();
-    if (!slot) return "rounded-2xl rounded-br-md";
-    if (slot.first && slot.last) return "rounded-[18px] rounded-br-[5px]";
-    if (slot.first) return "rounded-[18px] rounded-br-[6px]";
-    if (slot.last) return "rounded-[18px] rounded-tr-[6px] rounded-br-[5px]";
-    return "rounded-[18px] rounded-r-[6px]";
+    return slot ? smsOutgoingRadius(slot.first, slot.last) : "rounded-2xl rounded-br-md";
   };
 
   const personaScope = () => `${activePersonaId() ?? "default"}:${currentDaemonSession()?.id ?? "unattached"}`;
@@ -2270,14 +2260,26 @@ function TimeDividerView(props: { row: TimeDividerRow }) {
 function EarlierRow() {
   return (
     <View class="items-center">
-      <View
-        role="button"
-        onPress={() => void hydrateEarlierRows()}
-        accessibilityLabel={tr("Load earlier messages", "加载更早的消息")}
-        class={`rounded-full border-[0.5px] border-hairline bg-secondary px-3 py-1.5 ${PRESS} ${FOCUS_RING}`}
-      >
-        <Text class={`${uiType("xs")} text-muted-foreground`}>{tr("Load earlier messages", "加载更早的消息")}</Text>
-      </View>
+      <If when={earlierHistoryState() === "loading"}>
+        <View
+          testID="earlier-history-loading"
+          accessibilityLabel={tr("Loading earlier messages", "正在加载更早的消息")}
+          class="items-center justify-center py-1.5"
+        >
+          <DotMatrixSpinner size={11} />
+        </View>
+      </If>
+      <If when={earlierHistoryState() === "error"}>
+        <View
+          testID="earlier-history-retry"
+          role="button"
+          onPress={() => void retryEarlierRows()}
+          accessibilityLabel={tr("Couldn't load earlier messages · Retry", "无法加载更早的消息 · 重试")}
+          class={`my-1 rounded-full px-2.5 py-1 ${PRESS} ${FOCUS_RING} hover:bg-secondary`}
+        >
+          <Text class={`${uiType("xs")} text-muted-foreground`}>{tr("Couldn't load earlier messages · Retry", "无法加载更早的消息 · 重试")}</Text>
+        </View>
+      </If>
     </View>
   );
 }
@@ -2306,7 +2308,7 @@ const SPACING: Record<ChatRow["kind"], string> = {
   delivery: "py-3",
   "delivery-group": "py-3",
   event: "py-3",
-  earlier: "py-3",
+  earlier: "py-0",
 };
 
 const ALWAYS_ACTIVE = () => true;

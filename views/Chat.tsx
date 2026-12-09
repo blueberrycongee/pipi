@@ -78,6 +78,7 @@ import {
   transcriptReconcileTick,
   transcriptRows,
   activeTranscriptHasEarlier,
+  earlierHistoryState,
   hydrateEarlierRows,
   waitingCount,
   wallpaper,
@@ -122,6 +123,7 @@ import { PersonaAvatar } from "./PersonaAvatar";
 import { PersonaHeader, personaHeaderClearance, personaRunSummary } from "./PersonaHeader";
 import { PersonaQuestionBubble } from "./PersonaQuestion";
 import { defaultPersonaEngineAdapter, PersonaRunPanel } from "./PersonaEnginePanel";
+import { WeChatPairingBanner } from "./WeChatPairingBanner";
 import { pipLiveStatus, PipWorkingFooter, type PipPresenceScope } from "./PipPresence";
 import { PipThrowLayer } from "./PipThrowLayer";
 import { cachedProseRows, pipBubbleRows, proseRows } from "./Prose";
@@ -1635,7 +1637,7 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
     // rows around it.
     const stabilized = stable(merged);
     const lastRowId = merged.at(-1)?.id;
-    const rows = expand(stabilized, lastRowId, isPersonaSession(), activeTranscriptHasEarlier() ? { kind: "earlier", id: `earlier:${key}` } : undefined);
+    const rows = expand(stabilized, lastRowId, isPersonaSession(), activeTranscriptHasEarlier() ? { kind: "earlier", id: `earlier:${key}:${earlierHistoryState()}` } : undefined);
     const visibleRows = rows;
     // The rows a turn's fold shows, in order (commentary is a row per block, each the turn's its reply is).
     setProcessTurns(trackProcessRows(visibleRows, processOf, key));
@@ -1678,11 +1680,14 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
     return false;
   });
 
-  // Near the top of a tail-first transcript, pull the next older turn batch in.
-  effect(() => {
-    const top = topRow();
-    if (top >= 0 && top < 8 && activeTranscriptHasEarlier()) void hydrateEarlierRows();
-  });
+  // The list itself reports an approach to its start one viewport before the
+  // wall (and again after each prepended page that leaves the reader there).
+  // Row-index effects fire only after the sentinel is already visible, so the
+  // gesture never has to hit row zero for history to arrive.
+  const loadEarlierAtStart = () => {
+    if (!activeTranscriptHasEarlier() || earlierHistoryState() !== "idle") return;
+    void hydrateEarlierRows();
+  };
 
   // Streaming growth, folds, and version edits resize rows without firing scroll events.
   effect(() => {
@@ -3273,6 +3278,10 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
                           onScroll={(e) => {
                             if (untracked(isActive)) onScroll(e);
                           }}
+                          onLoadMoreAtStart={() => {
+                            if (untracked(isActive)) loadEarlierAtStart();
+                          }}
+                          loadMoreAtStartThreshold={1}
                           scrollValue={surface.scrollFeed}
                           scrollEventThrottle={16}
                           keyboardDismissMode={platform.desktop ? undefined : "interactive"}
@@ -3428,6 +3437,9 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
           onHoverChange={(on) => personaHeaderHovered.set(on)}
           drawer
         />
+      </If>
+      <If when={visualPersona() && (visualScreen() === "welcome" || visualScreen() === "transcript")}>
+        <WeChatPairingBanner persona={visualPersonaSession} topInset={props?.topInset} />
       </If>
       {/* The composer's column: the spacers over and under it are where it stands (`hero`). */}
       <View

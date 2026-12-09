@@ -166,6 +166,18 @@ test("INV-19 · read-only tables name only tools the daemon exposes, and only ac
   for (const tool of surface.readOnly) assert.ok(extensionReadOnly.has(tool), `the extension would gate ${tool}, which the daemon marks read-only`);
   // The read-only automation actions are a subset of what the daemon accepts.
   for (const action of setLiteral(extension, "READ_ONLY_AUTOMATION_ACTIONS")) assert.ok(surface.automationActions.includes(action), `unknown read-only action: ${action}`);
+  // Memory reads are action-scoped too: the control channel and the Pi approval
+  // gate may only bypass writes for actions the daemon itself classifies as reads.
+  const daemonMemoryReads = setLiteral(daemon, "MEMORY_READ_ACTIONS");
+  assert.deepEqual(daemonMemoryReads, ["schema", "sql", "search", "list"]);
+  for (const [file, source] of [
+    ["pipi-orchestrator-extension.mjs", extension],
+    ["remote-scope.mjs", scope],
+  ]) {
+    const actions = setLiteral(source, "READ_ONLY_MEMORY_ACTIONS");
+    assert.ok(actions.length > 0, `${file} READ_ONLY_MEMORY_ACTIONS could not be read`);
+    for (const action of actions) assert.ok(daemonMemoryReads.includes(action), `${file} allows unknown/write memory action: ${action}`);
+  }
   // The control-channel scope table and the extension agree on the daemon's reads.
   const fromScope = setLiteral(scope, "READ_ONLY_SESSION_TOOLS").filter((tool) => !piFileTools.has(tool));
   assert.deepEqual(fromScope.sort(), ["agents_list", "devices_list", "session_read", "sessions_list", "workspaces_list"]);
@@ -243,4 +255,11 @@ test("INV-23 · the read-only control table and requiredControlScope cannot drif
   for (const name of ["session_send", "session_start", "session_stop", "message_edit", "persona_create", "persona_update", "present_files", "event_emit", "unknown_tool"]) {
     assert.equal(requiredControlScope({ type: "tool", name }), CLIENT_SCOPE_FULL_CONTROL, `${name} mutates state and needs full control`);
   }
+  for (const action of ["schema", "sql", "search", "list"]) {
+    assert.equal(requiredControlScope({ type: "tool", name: "memory", args: { action } }), CLIENT_SCOPE_READ_ONLY, `memory ${action} is read-only`);
+  }
+  for (const action of ["remember", "forget"]) {
+    assert.equal(requiredControlScope({ type: "tool", name: "memory", args: { action } }), CLIENT_SCOPE_FULL_CONTROL, `memory ${action} mutates state`);
+  }
+  assert.equal(requiredControlScope({ type: "tool", name: "memory" }), CLIENT_SCOPE_FULL_CONTROL, "memory without a known read action fails closed");
 });

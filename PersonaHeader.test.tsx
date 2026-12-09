@@ -97,6 +97,9 @@ test("a press on Pip's identity opens its drawer — only Pip's automations, eac
   expect(app.count("id:persona-drawer-automation-t_hook >> text:When a webhook fires")).toBe(1);
   expect(app.count("id:persona-drawer-automation-t_night >> text:Paused")).toBe(1);
   expect(app.count("id:persona-drawer-empty")).toBe(0);
+  expect(app.count("id:persona-drawer-engine")).toBe(1);
+  expect(app.count("id:persona-drawer-persona-md")).toBe(1);
+  expect(app.count("id:persona-drawer-memory-md")).toBe(0);
   // Docked: the chat narrows beside it rather than sitting under it.
   const drawer = app.layout("id:persona-info-drawer")!;
   const composer = app.layout("id:composer-input")!;

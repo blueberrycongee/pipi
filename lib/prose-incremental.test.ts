@@ -39,6 +39,8 @@ const FIXTURES: Record<string, string> = {
   mixedLists: big((i) => `- a ${i}\n- b\n\n  continued ${para(i)}\n\n1. one\n2. two\n\n`),
   indentFence: big((i) => `   \`\`\`\n  code ${i}\n\n   \`\`\`\n\n${para(i)}\n\n`),
   tableLoose: big((i) => `| h |\n|---|\n| ${i} |\n| ${para(i)} |\n\n`),
+  lazyTables: big((i) => `- intro ${i}\n| a | b |\n|---|---|\n| ${i} | x |\n\n`),
+  lazyQuoteTables: big((i) => `> intro ${i}\n| a | b |\n|---|---|\n| ${i} | x |\n\n`),
 };
 
 /** Heading anchors number against earlier headings, so a tail parsed alone restarts the count. */

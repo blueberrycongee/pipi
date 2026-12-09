@@ -88,7 +88,7 @@ test("Super Agent and group lifecycle visual walkthrough", async () => {
   await app.press("id:create-option-agent-mobile");
   await app.press("id:create-option-agent-i18n");
   await app.waitFor("id:create-group-name-row");
-  expect(await app.value("id:create-group-name")).toBe("Pip、移动与多端 及另外 1 人");
+  expect(await app.value("id:create-group-name")).toBe("Pip、移动与多端、多语言工坊");
   await app.wait(320);
   await app.screenshot(".nsh/shots/lifecycle-2-create-group.png");
 
@@ -96,10 +96,10 @@ test("Super Agent and group lifecycle visual walkthrough", async () => {
   // Drag it up into the pinned Super Agent grid right next to Pip to prove first-class grid + avatar parity.
   await app.press("id:create-submit");
   await app.waitFor("id:group-chat");
-  await app.waitFor("id:sidebar-persona-list >> text:Pip、移动与多端 及另外 1 人");
+  await app.waitFor("id:sidebar-persona-list >> text:Pip、移动与多端、多语言工坊");
   const pipTile = app.layout("id:sidebar-persona-grid >> id:sidebar-pip")!;
-  const groupRow = app.layout("id:sidebar-persona-list >> text:Pip、移动与多端 及另外 1 人")!;
-  await app.drag("id:sidebar-persona-list >> text:Pip、移动与多端 及另外 1 人", {
+  const groupRow = app.layout("id:sidebar-persona-list >> text:Pip、移动与多端、多语言工坊")!;
+  await app.drag("id:sidebar-persona-list >> text:Pip、移动与多端、多语言工坊", {
     x: Math.round(pipTile.x + pipTile.width - (groupRow.x + groupRow.width / 2)),
     y: Math.round(pipTile.y + pipTile.height / 2 - (groupRow.y + groupRow.height / 2)),
   });

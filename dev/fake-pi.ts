@@ -2801,7 +2801,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
             group.respondingState = undefined;
             pushGroupMessage(group, reply);
             pushGroupActivity(group);
-          }, 20);
+          }, options.runDelay || 20);
           return { targetPersonaId };
         },
         async markGroupRead(id: string) {

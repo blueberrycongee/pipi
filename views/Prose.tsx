@@ -23,7 +23,7 @@ import type { TextViewBlock, TextViewDocument, TextViewImage, TextViewInline, Te
 import { tr } from "../lib/i18n";
 import { CHAT_PROSE_MEASURE } from "../lib/layout";
 import { extractBlockMedia, resolveMediaTarget, type MediaItem } from "../lib/media";
-import { escapeSingleTildes, type FenceScan, freshFenceScan, mendSettledStrongEmphasis, mendStreamingMarkdown, PENDING_LINK_URL } from "../lib/mend";
+import { escapeSingleTildes, type FenceScan, freshFenceScan, mendSettledStrongEmphasis, mendStreamingMarkdown, mendTableBlockBoundaries, PENDING_LINK_URL } from "../lib/mend";
 import { groupPipMessageBlocks } from "../lib/pip-bubbles";
 import { clearPacers, evictPacerRows, pacedStreamText } from "../lib/stream-pacer";
 import { markHorizontalScrollTouch } from "../lib/layout";
@@ -1106,7 +1106,7 @@ function parseSettledMarkdown(source: string): SettledMarkdownParse {
     settledMarkdownParses.set(source, hit);
     return hit;
   }
-  const doc = TextView.parse(escapeSingleTildes(source), { streaming: false });
+  const doc = TextView.parse(escapeSingleTildes(mendTableBlockBoundaries(source)), { streaming: false });
   const entry: SettledMarkdownParse = {
     blocks: doc.blocks,
     ...(doc.footnotes ? { footnotes: doc.footnotes } : {}),
@@ -1450,7 +1450,7 @@ export function proseRows(row: { id: string; text: string; streaming: boolean; p
     if (!scan || text.length - from <= 1200 || (heldAt !== undefined && text.length - heldAt <= 1200)) return;
     const nextBoundary = findIncrementalBoundary(text, scan);
     if (nextBoundary <= from) return;
-    const settled = TextView.parse(escapeSingleTildes(text.slice(from, nextBoundary)), { streaming: false }).blocks;
+    const settled = TextView.parse(escapeSingleTildes(mendTableBlockBoundaries(text.slice(from, nextBoundary))), { streaming: false }).blocks;
     const rest = TextView.parse(mendStreamingMarkdown(text.slice(nextBoundary)).source, { streaming: true }).blocks;
     if (!splitAgrees(settled, rest, live)) {
       heldAt = text.length;

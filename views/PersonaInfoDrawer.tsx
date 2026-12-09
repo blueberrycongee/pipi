@@ -110,6 +110,19 @@ export function togglePersonaDrawerHere() {
   setPersonaDrawerOpen(!personaDrawerOpen());
 }
 
+const wechatQrLaunchTick = signal(0);
+let wechatQrLaunchPending = false;
+let wechatQrLaunchPersonaId = "";
+
+export function openPersonaDrawerForWechatQr(requestedPersonaId = activePersonaSession()?.personaId) {
+  const personaId = requestedPersonaId;
+  if (!personaId || !isPersonaSession() || currentView().name !== "chat") return;
+  wechatQrLaunchPending = true;
+  wechatQrLaunchPersonaId = personaId;
+  setPersonaDrawerOpen(true);
+  wechatQrLaunchTick.update((n) => n + 1);
+}
+
 /** One of the Super Agent's automations: a press opens it whole, the switch turns it on and off. */
 function DrawerRow(props: { trigger: Trigger }) {
   const t = () => props.trigger;
@@ -309,6 +322,18 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
       drawerQrError.set(error instanceof Error ? error.message : String(error));
     }
   };
+
+  let consumedWechatQrLaunchTick = 0;
+  effect(() => {
+    const tick = wechatQrLaunchTick();
+    if (!wechatQrLaunchPending || tick === consumedWechatQrLaunchTick || !personaDrawerVisible()) return;
+    consumedWechatQrLaunchTick = tick;
+    const requestedPersonaId = wechatQrLaunchPersonaId;
+    wechatQrLaunchPending = false;
+    wechatQrLaunchPersonaId = "";
+    if (requestedPersonaId !== personaId()) return;
+    if (wechatStatus().status !== "connected") void startDrawerQrLogin();
+  });
 
   const settle = (ms: number, then: () => void) => {
     const mineSeq = seq;
@@ -592,7 +617,7 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
       { label: tf("Ask {name} in Chat", "在对话中让 {name} 创建", { name: info().name }), onSelect: askInChat },
       { label: tr("Set One Up by Hand…", "手动新建…"), onSelect: () => openAutomationCreate({ personaId: personaId() }) },
     ]);
-  const openFile = (file: "PERSONA.md" | "MEMORY.md") => {
+  const openFile = (file: "PERSONA.md") => {
     const cwd = persona()?.cwd;
     if (cwd) void openLocalFile(`${cwd.replace(/\/$/, "")}/${file}`);
   };
@@ -857,7 +882,6 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
         <View class="gap-0.5 border-t border-border/60 pt-3">
           <LinkRow testID="persona-drawer-engine" icon="gear" label={tr("Engine", "运行引擎")} detail={runSummary()} onPress={openPersonaPanel} />
           <LinkRow testID="persona-drawer-persona-md" icon="file" label={tr("Persona & rules", "人设与行为")} detail="PERSONA.md" onPress={() => openFile("PERSONA.md")} />
-          <LinkRow testID="persona-drawer-memory-md" icon="file" label={tr("Memory", "长期记忆")} detail="MEMORY.md" onPress={() => openFile("MEMORY.md")} />
         </View>
       </Scroll>
     </LayerActive.Provider>

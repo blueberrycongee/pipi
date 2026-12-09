@@ -23,7 +23,7 @@ test("an inline code span keeps one logical box while the veil cuts it for color
 });
 
 test("inline code stays on the integer document and bubble line grids", async () => {
-  const app = await open("./dev/ProseInlineStage.tsx", { width: 500, height: 240 });
+  const app = await open("./dev/ProseInlineStage.tsx", { width: 500, height: 240, platform: "macos" });
   await app.waitUntil(() => {
     const sizes = measured(app);
     return sizes?.settled !== undefined && sizes.bubbleSettled !== undefined && sizes.bubbleVeiled !== undefined;

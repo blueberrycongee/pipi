@@ -3,14 +3,14 @@ import { expect, open, test } from "nsh/test";
 // Typing-aware burst coalescing in Pip: bubbles enter immediately, while the
 // engine receives one joined prompt once the burst settles.
 
-const launch = () =>
+const launch = (storage: Record<string, string> = {}) =>
   open("./Harness.tsx", {
     width: 1180,
     height: 1000,
     platform: "macos",
     locale: "en-US",
-    clock: {},
-    storage: { "harness.scenario": "stream", "harness.promptLog": "1" },
+    ...(storage["harness.then"] ? {} : { clock: {} }),
+    storage: { "harness.scenario": "stream", "harness.promptLog": "1", ...storage },
   });
 
 const prompts = (app: Awaited<ReturnType<typeof launch>>): string[] => JSON.parse(app.storage()["harness.prompts"] ?? "[]");
@@ -110,21 +110,17 @@ test("ordinary coding sessions still dispatch immediately", async () => {
 });
 
 test("a rapid burst while Pip works becomes one steer, not one interruption per line", async () => {
-  const app = await launch();
+  const send = 1500;
+  const app = await launch({
+    "harness.then": `${send}:send:make a plan in steps;${send + 1800}:send:also check tests;${send + 1920}:send:and keep it small`,
+  });
   await app.waitFor("text:What are we building?");
   await app.press("id:sidebar-pip");
   await app.waitFor("text:Hey, I'm Pip.");
 
-  await app.type("label:Message", "make a plan in steps");
-  await app.submit("label:Message");
   await app.waitUntil(() => prompts(app).length === 1, { timeout: 5000 });
   await app.waitFor("id:pip-active-avatar");
-
-  await app.type("label:Message", "also check tests");
-  await app.submit("label:Message");
-  await app.wait(120);
-  await app.type("label:Message", "and keep it small");
-  await app.submit("label:Message");
+  await app.waitUntil(() => count(app, "and keep it small") === 1, { timeout: 5000 });
   expect(count(app, "also check tests")).toBe(1);
   expect(count(app, "and keep it small")).toBe(1);
   expect(prompts(app).length).toBe(1);
@@ -139,21 +135,17 @@ test("a rapid burst while Pip works becomes one steer, not one interruption per 
 });
 
 test("Stop before a mid-run burst settles cancels it and returns its text to the composer", async () => {
-  const app = await launch();
+  const send = 1500;
+  const app = await launch({
+    "harness.then": `${send}:send:make a plan in steps;${send + 1800}:send:wait, one more thing;${send + 1900}:send:actually stop first`,
+  });
   await app.waitFor("text:What are we building?");
   await app.press("id:sidebar-pip");
   await app.waitFor("text:Hey, I'm Pip.");
 
-  await app.type("label:Message", "make a plan in steps");
-  await app.submit("label:Message");
   await app.waitUntil(() => prompts(app).length === 1, { timeout: 5000 });
   await app.waitFor("id:pip-active-avatar");
-
-  await app.type("label:Message", "wait, one more thing");
-  await app.submit("label:Message");
-  await app.wait(100);
-  await app.type("label:Message", "actually stop first");
-  await app.submit("label:Message");
+  await app.waitUntil(() => count(app, "actually stop first") === 1, { timeout: 5000 });
   expect(count(app, "wait, one more thing")).toBe(1);
   expect(count(app, "actually stop first")).toBe(1);
 

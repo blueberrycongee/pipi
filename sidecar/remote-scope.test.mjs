@@ -48,6 +48,13 @@ test("read-only allows only genuinely read-only session tools through the tool w
     assert.equal(controlOpAllowed(CLIENT_SCOPE_READ_ONLY, { type: "tool", name: "automations", args: { action } }), false, `automations ${action}`);
   }
   assert.equal(controlOpAllowed(CLIENT_SCOPE_READ_ONLY, { type: "tool", name: "automations" }), false, "automations without a known read action");
+  for (const action of ["schema", "sql", "search", "list"]) {
+    assert.equal(controlOpAllowed(CLIENT_SCOPE_READ_ONLY, { type: "tool", name: "memory", args: { action } }), true, `memory ${action}`);
+  }
+  for (const action of ["remember", "forget"]) {
+    assert.equal(controlOpAllowed(CLIENT_SCOPE_READ_ONLY, { type: "tool", name: "memory", args: { action } }), false, `memory ${action}`);
+  }
+  assert.equal(controlOpAllowed(CLIENT_SCOPE_READ_ONLY, { type: "tool", name: "memory" }), false, "memory without a known read action");
   for (const name of ["session_send", "session_start", "session_stop", "message_edit", "persona_create", "persona_update", "present_files", "trigger_create", "trigger_update", "trigger_delete", "trigger_test", "event_emit", "unknown_tool"]) {
     assert.equal(controlOpAllowed(CLIENT_SCOPE_READ_ONLY, { type: "tool", name }), false, name);
   }

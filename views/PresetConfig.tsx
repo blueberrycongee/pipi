@@ -1,9 +1,8 @@
-import { batch, cleanup, effect, Scroll, signal, Text, untracked, View } from "nsh";
+import { batch, cleanup, effect, signal, Text, untracked, View } from "nsh";
 import { Button as BaseButton, Input } from "nsh/base";
 import { thinkingText, tr } from "../lib/i18n";
 import { normalizeGitHubRepo, normalizeRssUrl, type PresetDefinition, type PresetProbeResult } from "../lib/persona-presets";
-import { COAT_IDS, type CoatId } from "../mascot/geometry";
-import { coatName as coatLabel } from "./persona-coat";
+import type { CoatId } from "../mascot/geometry";
 import type { PersonaPresetAdoptInput } from "../pi/daemon";
 import type { Model, ThinkingLevel } from "../pi/protocol";
 import {
@@ -15,21 +14,21 @@ import {
   hasProbedAgents,
   lastProject,
   pollWechatQr,
+  prewarmAgentCatalog,
   probePersonalAgentPreset,
   startWechatQr,
 } from "../store/app";
 import { backend } from "../store/backend";
 import { notesDir } from "../store/docs";
 import { storedSessionChoice } from "../store/prefs";
-import { AgentLogo } from "../ui/AgentLogo";
 import { Icon } from "../ui/Icon";
-import { Reveal } from "../ui/motion";
 import { QrCode } from "../ui/QrCode";
-import { FIELD_SURFACE, FOCUS_RING, PRESS, PRESS_SCALE } from "../ui/styles";
+import { FIELD_SURFACE, FOCUS_RING, PRESS } from "../ui/styles";
 import { uiHeight, uiType } from "../ui/typography";
 import { dedupeModelLabel } from "./ModelPicker";
+import type { CreateConfigSubView } from "./create-sheet";
+import { CreateLookGrid, CreateSummaryCard } from "./CreateSubViews";
 import type { PersonaFormValue } from "./PersonaForm";
-import { PersonaAvatar } from "./PersonaAvatar";
 import {
   configChoices,
   isPlaceholderCatalog,
@@ -38,7 +37,7 @@ import {
   pickInitialModel,
   pickInitialModelConfigs,
   reconcileThinkingLevel,
-  thinkingLevelsForSelection,
+  effectiveThinkingLevelsForSelection,
 } from "./PersonaEnginePanel";
 
 /** Everything the panel's footer needs to create one preset Super Agent. */
@@ -87,15 +86,27 @@ export function PresetConfig(props: {
   onPlan: (plan: PresetPlan) => void;
   /** Enter inside the single-line name field means the same thing as the footer. */
   onSubmit?: () => void;
+  /** Create sheet progressive disclosure state. */
+  configSubView?: () => CreateConfigSubView;
+  onConfigSubViewChange?: (view: CreateConfigSubView) => void;
+  /** Exact right-workspace width the create sheet grants the engine panel. */
+  enginePanelWidth?: () => number;
 }) {
   const preset = props.preset;
+  const subView = (): CreateConfigSubView => props.configSubView?.() ?? "main";
+  const openSubView = (view: CreateConfigSubView) => props.onConfigSubViewChange?.(view);
   const name = signal(preset.shortName());
   const coat = signal<CoatId>(preset.preferredCoat);
   const engine = signal(activeAgentId());
-  const lookEngineOpen = signal(false);
   const selectedModel = signal<Model | undefined>(undefined);
   const selectedThinking = signal<ThinkingLevel | undefined>(undefined);
   const selectedConfigs = signal<Record<string, string | boolean>>({});
+
+  effect(() => {
+    if (subView() !== "engine") return;
+    const agentId = engine();
+    if (agentId) void prewarmAgentCatalog(agentId);
+  });
 
   const workspace = signal(lastProject() ?? "");
   const githubRepo = signal("");
@@ -117,7 +128,7 @@ export function PresetConfig(props: {
   const currentEngine = () => engines().find((agent) => agent.id === engine()) ?? engines()[0];
   const engineModels = () => cachedModelsForAgent(engine());
   const coldCatalog = () => isPlaceholderCatalog(engineModels());
-  const availableThinking = () => thinkingLevelsForSelection(currentEngine(), selectedModel(), cachedThinkingLevelsForAgent(engine()));
+  const availableThinking = () => effectiveThinkingLevelsForSelection(currentEngine(), selectedModel(), cachedThinkingLevelsForAgent(engine()));
   const visibleModelConfigs = () => {
     if (coldCatalog()) return [];
     return cachedModelConfigsForAgent(engine()).filter((cfg) => configChoices(cfg).length >= 2);
@@ -130,7 +141,7 @@ export function PresetConfig(props: {
     const cachedConfigs = cachedModelConfigsForAgent(agentId);
     const pref = storedSessionChoice(agentId);
     const model = pickInitialModel(models, pref?.model);
-    const levels = thinkingLevelsForSelection(agent, model, cachedLevels);
+    const levels = effectiveThinkingLevelsForSelection(agent, model, cachedLevels);
     const thinking = reconcileThinkingLevel(undefined, levels, pref?.thinkingLevel);
     const configs = isPlaceholderCatalog(models) ? {} : pickInitialModelConfigs(cachedConfigs, pref?.modelConfigs);
     batch(() => {
@@ -172,7 +183,7 @@ export function PresetConfig(props: {
       const current = selectedModel();
       const validCurrent = current && models.find((m) => modelKey(m) === modelKey(current));
       const nextModel = validCurrent ?? pickInitialModel(models, pref?.model);
-      const levels = thinkingLevelsForSelection(agent, nextModel, cachedLevels);
+      const levels = effectiveThinkingLevelsForSelection(agent, nextModel, cachedLevels);
       const nextThinking = reconcileThinkingLevel(selectedThinking(), levels, pref?.thinkingLevel);
       const prevConfigs = selectedConfigs();
       const defaults = pickInitialModelConfigs(cachedConfigs, pref?.modelConfigs);
@@ -200,7 +211,7 @@ export function PresetConfig(props: {
 
   const chooseModel = (model: Model) => {
     const agent = currentEngine();
-    const levels = thinkingLevelsForSelection(agent, model, cachedThinkingLevelsForAgent(engine()));
+    const levels = effectiveThinkingLevelsForSelection(agent, model, cachedThinkingLevelsForAgent(engine()));
     const nextThinking = reconcileThinkingLevel(selectedThinking(), levels, storedSessionChoice(engine())?.thinkingLevel);
     batch(() => {
       selectedModel.set(model);
@@ -350,7 +361,7 @@ export function PresetConfig(props: {
     const model = selectedModel();
     const hasRealModel = Boolean(model && !coldCatalog() && model.provider !== "unknown");
     const levels = availableThinking();
-    const thinking = hasRealModel && levels.length > 1 ? selectedThinking() : undefined;
+    const thinking = levels.length > 1 ? selectedThinking() : undefined;
     const configs = hasRealModel && visibleModelConfigs().length > 0 ? selectedConfigs() : undefined;
     return {
       name: name(),
@@ -398,8 +409,6 @@ export function PresetConfig(props: {
     if (canCreate()) props.onSubmit?.();
   };
 
-  const coatName = () => coatLabel(coat());
-
   const folderRow = (
     value: () => string,
     setValue: (value: string) => void,
@@ -438,219 +447,196 @@ export function PresetConfig(props: {
   );
 
   return (
-    <View testID="preset-config" class="gap-3">
-      <View class="gap-1.5">
-        <Input
-          autoFocus
-          value={name()}
-          placeholder={tr("Name", "名字")}
-          accessibilityLabel={tr("Super Agent name", "Super Agent 名称")}
-          testID="preset-name-input"
-          onChange={({ value }) => name.set(value)}
-          onSubmit={submitIfReady}
-          class={`${uiHeight(32)} w-full rounded-lg corner-squircle px-3 ${uiType("base")} font-medium text-foreground caret-brand placeholder:text-subtle ${FIELD_SURFACE}`}
-        />
-      </View>
-
-      {preset.id === "github-steward" ? (
-        <View class="gap-1">
-          <Text class={`${uiType("xs")} font-medium text-muted-foreground`}>{tr("GitHub repository", "GitHub 仓库")}</Text>
+    <View testID="preset-config" class={subView() === "main" ? "gap-2.5" : "min-h-0 flex-1 flex-col"}>
+      <If when={subView() === "main"}>
+        <View testID="preset-configure-main" class="w-full gap-2.5">
           <Input
-            value={githubRepo()}
-            placeholder="owner/repo"
-            accessibilityLabel={tr("GitHub repository", "GitHub 仓库")}
-            testID="preset-github-repo-input"
-            onChange={({ value }) => githubRepo.set(value)}
+            autoFocus
+            value={name()}
+            placeholder={tr("Name", "名字")}
+            accessibilityLabel={tr("Super Agent name", "Super Agent 名称")}
+            testID="preset-name-input"
+            onChange={({ value }) => name.set(value)}
             onSubmit={submitIfReady}
-            class={`${uiHeight(30)} rounded-lg corner-squircle px-2.5 ${uiType("sm")} text-foreground caret-brand placeholder:text-subtle ${FIELD_SURFACE}`}
+            class={`${uiHeight(36)} w-full rounded-lg corner-squircle px-3 ${uiType("base")} font-medium text-foreground caret-brand placeholder:text-subtle ${FIELD_SURFACE}`}
           />
-        </View>
-      ) : null}
 
-      {usesWorkspace(preset)
-        ? folderRow(
-            workspace,
-            (value) => workspace.set(value),
-            () => void pickWorkspace(),
-            "preset-workspace",
-            preset.id === "github-steward" ? tr("Workspace (optional)", "工作目录（可选）") : tr("Workspace", "工作目录"),
-            "/path/to/repo",
-            scheduleProbe,
-          )
-        : null}
-
-      {preset.id === "docs-notes" ? (
-        <View class="gap-1">
-          <View class="flex-row items-center justify-between gap-2">
-            <Text class={`${uiType("xs")} font-medium text-muted-foreground`}>{tr("Docs folder", "文档目录")}</Text>
-            <BaseButton testID="preset-docs-folder-default" onPress={() => docsFolder.set(notesDir())} class={`rounded-full px-1.5 py-0.5 ${PRESS} ${FOCUS_RING} hover:bg-accent`}>
-              <Text class={`${uiType("2xs")} text-subtle`}>{tr("Use pipi docs", "使用 pipi 文档目录")}</Text>
-            </BaseButton>
-          </View>
-          {folderRow(docsFolder, (value) => docsFolder.set(value), () => void pickDocsFolder(), "preset-docs-folder", undefined, notesDir(), undefined, tr("Docs folder", "文档目录"))}
-        </View>
-      ) : null}
-
-      {preset.id === "tech-radar" ? (
-        <View class="gap-1.5">
-          <Text class={`${uiType("xs")} font-medium text-muted-foreground`}>{tr("Radar topics", "情报主题")}</Text>
-          <View class="flex-row flex-wrap gap-1.5">
-            {(preset.topicPacks ?? []).map((pack) => {
-              const enabled = () => topicEnabled(pack.id);
-              return (
-                <BaseButton
-                  testID={`preset-topic-${pack.id}`}
-                  role="checkbox"
-                  selected={enabled()}
-                  onPress={() => toggleTopic(pack.id)}
-                  class={`${uiHeight(26)} flex-row items-center gap-1 rounded-full border-[0.5px] px-2 ${PRESS} ${FOCUS_RING} ${
-                    enabled() ? "border-primary/45 bg-brand-soft/40" : "border-hairline bg-card hover:bg-accent"
-                  }`}
-                >
-                  <Icon name={enabled() ? "check" : "minus"} size={10} tone={enabled() ? "brand" : "subtle"} />
-                  <Text class={`${uiType("xs")} ${enabled() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{pack.title()}</Text>
-                </BaseButton>
-              );
-            })}
-          </View>
-          <Input
-            value={customRssUrl()}
-            placeholder="https://example.com/feed.xml"
-            accessibilityLabel={tr("Custom RSS feed", "自定义 RSS 订阅源")}
-            testID="preset-custom-rss-input"
-            onChange={({ value }) => customRssUrl.set(value)}
-            onSubmit={submitIfReady}
-            class={`${uiHeight(30)} rounded-lg corner-squircle px-2.5 ${uiType("sm")} text-foreground caret-brand placeholder:text-subtle ${FIELD_SURFACE}`}
-          />
-          {customRssUrl().trim() && !normalizeRssUrl(customRssUrl()) ? (
-            <Text class={`${uiType("xs")} text-warning`}>{tr("Enter a valid http(s) RSS or Atom URL.", "请输入有效的 http(s) RSS 或 Atom URL。")}</Text>
+          {preset.id === "github-steward" ? (
+            <View class="gap-1">
+              <Text class={`${uiType("xs")} font-medium text-muted-foreground`}>{tr("GitHub repository", "GitHub 仓库")}</Text>
+              <Input
+                value={githubRepo()}
+                placeholder="owner/repo"
+                accessibilityLabel={tr("GitHub repository", "GitHub 仓库")}
+                testID="preset-github-repo-input"
+                onChange={({ value }) => githubRepo.set(value)}
+                onSubmit={submitIfReady}
+                class={`${uiHeight(30)} rounded-lg corner-squircle px-2.5 ${uiType("sm")} text-foreground caret-brand placeholder:text-subtle ${FIELD_SURFACE}`}
+              />
+            </View>
           ) : null}
-        </View>
-      ) : null}
 
-      {preset.id === "wechat-companion" ? (
-        <View class="gap-1.5">
-          <Text class={`${uiType("xs")} font-medium text-muted-foreground`}>{tr("WeChat connection", "微信连接")}</Text>
-          {qrStatus() === "connected" ? (
-            <View class="flex-row items-center gap-2 rounded-lg border-[0.5px] border-success/30 bg-success/5 px-3 py-2">
-              <Icon name="check" size={14} tone="success" />
-              <Text class={`${uiType("xs")} font-medium text-success`}>{tr("Connected to WeChat", "已连接微信")}</Text>
-            </View>
-          ) : qrUrl() ? (
-            <View class="items-center gap-2 rounded-lg border-[0.5px] border-hairline bg-card p-3">
-              <QrCode value={qrUrl()} size={160} label={tr("WeChat QR code", "微信二维码")} />
-              <Text class={`${uiType("xs")} text-muted-foreground`}>{tr("Scan with WeChat", "请用手机微信扫一扫")}</Text>
-            </View>
-          ) : (
-            <BaseButton
-              testID="preset-wechat-qr-start"
-              onPress={() => void startQrLogin()}
-              class={`${uiHeight(36)} w-full flex-row items-center justify-center gap-1.5 rounded-lg border-[0.5px] border-hairline bg-card ${PRESS} ${FOCUS_RING} hover:bg-accent`}
-            >
-              <Icon name="qr" size={15} tone="muted-foreground" />
-              <Text class={`${uiType("xs")} text-muted-foreground`}>{tr("Show QR code", "显示二维码")}</Text>
-            </BaseButton>
-          )}
-        </View>
-      ) : null}
+          {usesWorkspace(preset)
+            ? folderRow(
+                workspace,
+                (value) => workspace.set(value),
+                () => void pickWorkspace(),
+                "preset-workspace",
+                preset.id === "github-steward" ? tr("Workspace (optional)", "工作目录（可选）") : tr("Workspace", "工作目录"),
+                "/path/to/repo",
+                scheduleProbe,
+              )
+            : null}
 
-      {qrNotice() ? <Text class={`${uiType("xs")} text-warning`}>{qrNotice()}</Text> : null}
-
-      <If when={noOrchestrationEngine()}>
-        <View testID="preset-no-orchestration-engine" class="flex-row items-start gap-1.5 rounded-lg border-[0.5px] border-warning/30 bg-warning/5 px-2.5 py-2">
-          <Icon name="info" size={12} tone="warning" class="mt-0.5" />
-          <Text class={`min-w-0 flex-1 ${uiType("xs")} leading-relaxed text-muted-foreground`}>
-            {tr("No engine with agent-tool orchestration is available. Enable Pi, Claude Code, Codex, or an ACP agent first.", "没有支持智能体工具编排的引擎。请先启用 Pi、Claude Code、Codex 或任一 ACP 智能体。")}
-          </Text>
-        </View>
-      </If>
-
-      {engines().length >= 1 ? (
-        <View class="overflow-hidden rounded-xl corner-squircle border-[0.5px] border-hairline bg-card/70">
-          <BaseButton
-            testID="preset-look-engine-toggle"
-            accessibilityLabel={lookEngineOpen() ? tr("Collapse look and engine", "收起外观与引擎") : tr("Expand look and engine", "展开外观与引擎")}
-            onPress={() => lookEngineOpen.set(!lookEngineOpen())}
-            class={`${uiHeight(36)} w-full flex-row items-center gap-2 px-2.5 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
-          >
-            <View class="size-6 shrink-0 items-center justify-center overflow-hidden rounded-full bg-sunken">
-              <PersonaAvatar coat={coat()} size={20} still />
+          {preset.id === "docs-notes" ? (
+            <View class="gap-1">
+              <View class="flex-row items-center justify-between gap-2">
+                <Text class={`${uiType("xs")} font-medium text-muted-foreground`}>{tr("Docs folder", "文档目录")}</Text>
+                <BaseButton testID="preset-docs-folder-default" onPress={() => docsFolder.set(notesDir())} class={`rounded-full px-1.5 py-0.5 ${PRESS} ${FOCUS_RING} hover:bg-accent`}>
+                  <Text class={`${uiType("2xs")} text-subtle`}>{tr("Use pipi docs", "使用 pipi 文档目录")}</Text>
+                </BaseButton>
+              </View>
+              {folderRow(docsFolder, (value) => docsFolder.set(value), () => void pickDocsFolder(), "preset-docs-folder", undefined, notesDir(), undefined, tr("Docs folder", "文档目录"))}
             </View>
-            <Text class={`shrink-0 ${uiType("xs")} font-medium text-foreground`}>{tr("Look & engine", "外观与引擎")}</Text>
-            <View class="min-w-0 flex-1 flex-row items-center justify-end gap-1">
-              <Text class={`truncate ${uiType("xs")} text-muted-foreground`}>{`${coatName()} · ${currentEngine()?.name ?? ""} · ${modelSummary()}`}</Text>
-              <Icon name={lookEngineOpen() ? "chevronDown" : "chevronRight"} size={11} tone="subtle" />
-            </View>
-          </BaseButton>
-          <Reveal open={lookEngineOpen()} offset={-4}>
-            <View class="gap-2.5 border-t-[0.5px] border-hairline px-2.5 py-2.5">
-              <View testID="preset-coat-picker" class="flex-row flex-wrap gap-1">
-                {COAT_IDS.map((id) => {
-                  const selected = () => coat() === id;
-                  const label = () => coatLabel(id);
+          ) : null}
+
+          {preset.id === "tech-radar" ? (
+            <View class="gap-1.5">
+              <Text class={`${uiType("xs")} font-medium text-muted-foreground`}>{tr("Radar topics", "情报主题")}</Text>
+              <View class="flex-row flex-wrap gap-1.5">
+                {(preset.topicPacks ?? []).map((pack) => {
+                  const enabled = () => topicEnabled(pack.id);
                   return (
                     <BaseButton
-                      testID={`preset-coat-${id}`}
-                      role="radio"
-                      selected={selected()}
-                      accessibilityLabel={label()}
-                      onPress={() => coat.set(id)}
-                      class={`size-8 items-center justify-center rounded-xl corner-squircle border ${PRESS} ${FOCUS_RING} ${
-                        selected() ? "border-hairline-hover bg-card shadow-raised" : "border-transparent hover:bg-accent"
+                      testID={`preset-topic-${pack.id}`}
+                      role="checkbox"
+                      selected={enabled()}
+                      onPress={() => toggleTopic(pack.id)}
+                      class={`${uiHeight(26)} flex-row items-center gap-1 rounded-full border-[0.5px] px-2 ${PRESS} ${FOCUS_RING} ${
+                        enabled() ? "border-primary/45 bg-brand-soft/40" : "border-hairline bg-card hover:bg-accent"
                       }`}
                     >
-                      <PersonaAvatar size={23} coat={id} mood={selected() ? "happy" : "idle"} still={!selected()} accessibilityLabel={label()} />
+                      <Icon name={enabled() ? "check" : "minus"} size={10} tone={enabled() ? "brand" : "subtle"} />
+                      <Text class={`${uiType("xs")} ${enabled() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{pack.title()}</Text>
                     </BaseButton>
                   );
                 })}
               </View>
-              <Scroll horizontal class="w-full" contentClass="flex-row gap-1 pb-1">
-                {engines().map((agent) => {
-                  const selected = () => engine() === agent.id;
-                  return (
-                    <BaseButton
-                      testID={`preset-engine-${agent.id}`}
-                      role="radio"
-                      selected={selected()}
-                      accessibilityLabel={agent.name}
-                      onPress={() => chooseEngine(agent.id)}
-                      class={`${uiHeight(26)} shrink-0 flex-row items-center gap-1.5 rounded-full border-[0.5px] px-2.5 ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} ${
-                        selected() ? "border-hairline-hover bg-card shadow-field dark:bg-card" : "border-transparent hover:bg-accent"
-                      }`}
-                    >
-                      <AgentLogo id={agent.id} size={13} />
-                      <Text class={`${uiType("xs")} ${selected() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{agent.name}</Text>
-                    </BaseButton>
-                  );
-                })}
-              </Scroll>
-              <PersonaEnginePanel
-                headerMode="compact"
-                active={() => lookEngineOpen()}
-                agents={engines}
-                agentId={engine}
-                models={engineModels}
-                selectedModel={selectedModel}
-                thinkingLevels={availableThinking}
-                selectedThinking={selectedThinking}
-                modelConfigs={() => cachedModelConfigsForAgent(engine())}
-                selectedConfigs={selectedConfigs}
-                onSelectModel={chooseModel}
-                onSelectThinking={(level) => selectedThinking.set(level)}
-                onSelectConfig={chooseConfig}
-                testIDPrefix="preset"
+              <Input
+                value={customRssUrl()}
+                placeholder="https://example.com/feed.xml"
+                accessibilityLabel={tr("Custom RSS feed", "自定义 RSS 订阅源")}
+                testID="preset-custom-rss-input"
+                onChange={({ value }) => customRssUrl.set(value)}
+                onSubmit={submitIfReady}
+                class={`${uiHeight(30)} rounded-lg corner-squircle px-2.5 ${uiType("sm")} text-foreground caret-brand placeholder:text-subtle ${FIELD_SURFACE}`}
               />
+              {customRssUrl().trim() && !normalizeRssUrl(customRssUrl()) ? (
+                <Text class={`${uiType("xs")} text-warning`}>{tr("Enter a valid http(s) RSS or Atom URL.", "请输入有效的 http(s) RSS 或 Atom URL。")}</Text>
+              ) : null}
             </View>
-          </Reveal>
-        </View>
-      ) : null}
+          ) : null}
 
-      {blockingHint(preset, probe()) ? (
-        <View class="flex-row items-start gap-1.5">
-          <Icon name="info" size={12} tone="warning" class="mt-0.5" />
-          <Text class={`${uiType("xs")} leading-relaxed text-muted-foreground`}>{blockingHint(preset, probe())}</Text>
+          {preset.id === "wechat-companion" ? (
+            <View class="gap-1.5">
+              <Text class={`${uiType("xs")} font-medium text-muted-foreground`}>{tr("WeChat connection", "微信连接")}</Text>
+              {qrStatus() === "connected" ? (
+                <View testID="preset-wechat-connected" class="gap-1 rounded-xl corner-squircle border-[0.5px] border-success/30 bg-success/8 px-3 py-2.5">
+                  <View class="flex-row items-center gap-1.5">
+                    <Icon name="check" size={13} tone="success" />
+                    <Text class={`${uiType("xs")} font-medium text-success`}>{tr("Connected to WeChat", "已连接微信")}</Text>
+                  </View>
+                  <Text class={`${uiType("2xs")} leading-relaxed text-muted-foreground`}>
+                    {tr("After you create it, copy the pairing code on the conversation page and send it to the WeChat bot.", "点击下方「创建」后，在对话页直接复制配对码发给微信机器人即可。")}
+                  </Text>
+                </View>
+              ) : qrUrl() ? (
+                <View class="items-center gap-2 rounded-xl corner-squircle border-[0.5px] border-hairline bg-card p-3">
+                  <QrCode value={qrUrl()} size={160} label={tr("WeChat QR code", "微信二维码")} />
+                  <Text class={`${uiType("xs")} text-muted-foreground`}>{tr("Scan with WeChat on your phone", "用手机微信扫一扫")}</Text>
+                </View>
+              ) : (
+                <View class="gap-1">
+                  <BaseButton
+                    testID="preset-wechat-qr-start"
+                    onPress={() => void startQrLogin()}
+                    class={`${uiHeight(34)} w-full flex-row items-center justify-center gap-1.5 rounded-lg border-[0.5px] border-hairline bg-card ${PRESS} ${FOCUS_RING} hover:bg-accent`}
+                  >
+                    <Icon name="qr" size={14} tone="muted-foreground" />
+                    <Text class={`${uiType("xs")} text-muted-foreground`}>{tr("Show WeChat QR code", "显示微信二维码")}</Text>
+                  </BaseButton>
+                  <Text class={`${uiType("2xs")} text-subtle`}>{tr("You can also create first and scan later in the conversation", "也可先创建，进入对话后再扫码")}</Text>
+                </View>
+              )}
+            </View>
+          ) : null}
+
+          {qrNotice() ? <Text class={`${uiType("xs")} text-warning`}>{qrNotice()}</Text> : null}
+
+          <If when={noOrchestrationEngine()}>
+            <View testID="preset-no-orchestration-engine" class="flex-row items-start gap-1.5 rounded-lg border-[0.5px] border-warning/30 bg-warning/5 px-2.5 py-2">
+              <Icon name="info" size={12} tone="warning" class="mt-0.5" />
+              <Text class={`min-w-0 flex-1 ${uiType("xs")} leading-relaxed text-muted-foreground`}>
+                {tr("No engine with agent-tool orchestration is available. Enable Pi, Claude Code, Codex, or an ACP agent first.", "没有支持智能体工具编排的引擎。请先启用 Pi、Claude Code、Codex 或任一 ACP 智能体。")}
+              </Text>
+            </View>
+          </If>
+
+          <CreateSummaryCard
+            testIDPrefix="preset"
+            coat={coat}
+            engineId={() => currentEngine()?.id ?? engine()}
+            engineName={() => currentEngine()?.name ?? ""}
+            modelSummary={modelSummary}
+            engineAvailable={() => engines().length > 0}
+            onOpenLook={() => openSubView("look")}
+            onOpenEngine={() => openSubView("engine")}
+          />
+
+          {blockingHint(preset, probe()) ? (
+            <View class="flex-row items-start gap-1.5">
+              <Icon name="info" size={12} tone="warning" class="mt-0.5" />
+              <Text class={`${uiType("xs")} leading-relaxed text-muted-foreground`}>{blockingHint(preset, probe())}</Text>
+            </View>
+          ) : null}
         </View>
-      ) : null}
+      </If>
+
+      <If when={subView() === "look"}>
+        <View testID="preset-look-subview" class="min-h-0 flex-1 flex-col">
+          <CreateLookGrid
+            testID="preset-coat-picker"
+            testIDPrefix="preset"
+            coatTestID={(id) => `preset-coat-${id}`}
+            coat={coat}
+            onChooseCoat={(id) => coat.set(id)}
+          />
+        </View>
+      </If>
+
+      <If when={subView() === "engine"}>
+        <View testID="preset-engine-subview" class="min-h-0 flex-1 flex-col">
+          <PersonaEnginePanel
+            headerMode="tabs"
+            fillHeight={true}
+            panelWidth={() => props.enginePanelWidth?.() ?? 472}
+            active={() => subView() === "engine"}
+            agents={engines}
+            agentId={engine}
+            models={engineModels}
+            selectedModel={selectedModel}
+            thinkingLevels={availableThinking}
+            selectedThinking={selectedThinking}
+            modelConfigs={() => cachedModelConfigsForAgent(engine())}
+            selectedConfigs={selectedConfigs}
+            onSelectEngine={chooseEngine}
+            onSelectModel={chooseModel}
+            onSelectThinking={(level) => selectedThinking.set(level)}
+            onSelectConfig={chooseConfig}
+            testIDPrefix="preset"
+          />
+        </View>
+      </If>
     </View>
   );
 }

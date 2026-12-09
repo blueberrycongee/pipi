@@ -1,12 +1,14 @@
 import { cleanup, computed, effect, keymap, platform, Scroll, signal, Text, View, windowSize } from "nsh";
 import { Button as BaseButton, Input } from "nsh/base";
-import { tr, tf } from "../lib/i18n";
+import { thinkingText, tr, tf } from "../lib/i18n";
 import { visiblePersonaPresets, type PresetId, type PresetDefinition } from "../lib/persona-presets";
 import type { CoatId } from "../mascot/geometry";
 import type { PersonaPresetAdoptInput } from "../pi/daemon";
 import {
   adoptPersonalAgentPreset,
+  activeAgentId,
   availableAgents,
+  cachedModelsForAgent,
   createGroupAction,
   createPersonalAgent,
   ensurePersonalAgent,
@@ -29,6 +31,7 @@ import {
 } from "../store/bot-import";
 import { revealGroupChat } from "../store/split";
 import { openDaemonSessionTab } from "../store/tabs";
+import { AgentLogo } from "../ui/AgentLogo";
 import { Icon } from "../ui/Icon";
 import { FloatingLayer } from "../ui/motion";
 import { FOCUS_RING, PRESS } from "../ui/styles";
@@ -40,6 +43,7 @@ import {
   choosePreset,
   closeCreate,
   createChips,
+  createConfigSubView,
   createDraft,
   createQuery,
   createSheetOpen,
@@ -50,6 +54,7 @@ import {
 } from "./create-sheet";
 import { autoGroupName, filterOptions, MAX_GROUP_MEMBERS, primaryAction, type CreateRow } from "./create-sheet-model";
 import { GroupAvatar, type GroupMemberRef } from "./GroupAvatar";
+import { dedupeModelLabel } from "./ModelPicker";
 import { PersonaAvatar } from "./PersonaAvatar";
 import { PersonaForm, type PersonaFormValue } from "./PersonaForm";
 import { PresetConfig, type PresetPlan } from "./PresetConfig";
@@ -63,9 +68,9 @@ interface Row extends CreateRow {
   avatar?: string;
 }
 
-const PANEL_W = 720;
-const PANEL_H = 548;
-const PREVIEW_W = 264;
+const PANEL_W = 780;
+const PANEL_H = 560;
+const PREVIEW_W = 268;
 const BLANK_SATELLITE_COATS: CoatId[] = ["shiba", "black", "border", "calico"];
 
 const caretColor = "text-foreground caret-brand";
@@ -144,6 +149,23 @@ export function CreateSheet() {
   const groupTitle = () => (groupNameTouched() ? groupName() : autoGroupName(selectedNames()));
   const action = computed(() => primaryAction(chips()));
 
+  const draftEngine = () => {
+    const wanted = blankValue()?.agentId ?? activeAgentId();
+    return availableAgents().find((agent) => agent.id === wanted) ?? availableAgents().find((agent) => agent.available === true && agent.enabled !== false);
+  };
+
+  const draftEngineSummary = () => {
+    const agent = draftEngine();
+    if (!agent) return tr("No engine available", "没有可用引擎");
+    const value = blankValue();
+    const parts = [agent.name];
+    const ref = value?.model;
+    const model = ref ? cachedModelsForAgent(agent.id).find((candidate) => candidate.provider === ref.provider && candidate.id === ref.id) : undefined;
+    parts.push(ref ? (model ? dedupeModelLabel(model.name || model.id, agent.name) : ref.id) : tr("Default model", "默认模型"));
+    if (value?.thinkingLevel) parts.push(thinkingText(value.thinkingLevel).label);
+    return parts.join(" · ");
+  };
+
   const typedName = () => query().trim();
   const typedRow = computed<Row | undefined>(() => {
     const name = typedName();
@@ -191,7 +213,6 @@ export function CreateSheet() {
         line: (value?.description ?? preset?.tagline() ?? "").trim() || tr("Pick a look and an engine.", "挑一个形象和引擎。"),
         coat: value?.coat ?? preset?.preferredCoat ?? "ginger",
         ...(value?.image ? { avatar: value.image } : {}),
-        meta: preset ? tr("Prompts and settings are pre-filled", "已预置提示词与设置") : tr("Blank start", "空白起点"),
       };
     }
     if (chips().length >= 2) {
@@ -227,6 +248,11 @@ export function CreateSheet() {
   };
 
   const back = () => {
+    if (state() === "configure" && createConfigSubView() !== "main") {
+      createConfigSubView.set("main");
+      error.set("");
+      return;
+    }
     backToBrowse();
     error.set("");
     blankValue.set(undefined);
@@ -331,6 +357,10 @@ export function CreateSheet() {
       return;
     }
     if (state() === "configure") {
+      if (createConfigSubView() !== "main") {
+        createConfigSubView.set("main");
+        return;
+      }
       if (draft()?.kind === "preset") void adoptPreset();
       else void createBlank();
       return;
@@ -348,7 +378,7 @@ export function CreateSheet() {
       const count = selectedImportBots().length;
       return count > 0 ? tf("Import {count}", "导入 {count} 个", { count }) : tr("Import", "导入");
     }
-    if (state() === "configure") return tr("Create", "创建");
+    if (state() === "configure") return createConfigSubView() === "main" ? tr("Create", "创建") : tr("Done", "完成");
     if (action() === "chat") return tr("Start chat", "开始聊天");
     if (action() === "group") return tr("Create group", "创建群聊");
     return tr("Continue", "继续");
@@ -359,6 +389,7 @@ export function CreateSheet() {
     if (busy()) return false;
     if (state() === "import") return !importing() && selectedImportBots().length > 0;
     if (state() === "configure") {
+      if (createConfigSubView() !== "main") return true;
       if (!enginesProbed() || !hasUsableEngine()) return false;
       return draft()?.kind === "preset" ? Boolean(presetPlan()?.ready) : Boolean(blankValue()?.name.trim());
     }
@@ -583,8 +614,13 @@ export function CreateSheet() {
           active={() => true}
           initialName={draft()?.name ?? ""}
           busy={busy}
+          configSubView={createConfigSubView}
+          onConfigSubViewChange={(view) => createConfigSubView.set(view)}
+          enginePanelWidth={rightContentWidth}
           onChange={(value) => blankValue.set(value)}
-          onSubmit={() => void createBlank()}
+          onSubmit={() => {
+            if (primaryEnabled()) void createBlank();
+          }}
           testIDPrefix="persona"
         />
       );
@@ -593,6 +629,9 @@ export function CreateSheet() {
       <PresetConfig
         preset={preset}
         busy={busy}
+        configSubView={createConfigSubView}
+        onConfigSubViewChange={(view) => createConfigSubView.set(view)}
+        enginePanelWidth={rightContentWidth}
         onFormValue={(value) => blankValue.set(value)}
         onPlan={(plan) => presetPlan.set(plan)}
         onSubmit={() => void adoptPreset()}
@@ -632,9 +671,11 @@ export function CreateSheet() {
     </View>
   );
 
-  const width = () => Math.min(PANEL_W, Math.max(320, windowSize().width - 32));
-  const height = () => Math.min(PANEL_H, Math.max(360, windowSize().height - 32));
-  const previewWidth = () => (windowSize().width < 760 ? 200 : PREVIEW_W);
+  const width = () => Math.min(PANEL_W, Math.max(320, windowSize().width - 48));
+  const height = () => Math.min(PANEL_H, Math.max(360, windowSize().height - 48));
+  const previewVisible = () => windowSize().width >= 620;
+  const previewWidth = () => (windowSize().width < 760 ? 220 : PREVIEW_W);
+  const rightContentWidth = () => Math.max(240, Math.min(496, width() - (previewVisible() ? previewWidth() : 0) - 16));
 
   const previewPane = () => {
     const blankCluster = () => state() === "browse" && chips().length === 0 && focusedRow()?.id === "blank" && !preview().members;
@@ -646,7 +687,7 @@ export function CreateSheet() {
     ] as const;
     return (
       <View testID="create-preview" class="p-3" style={{ width: previewWidth() }}>
-        <View class="min-h-0 flex-1 items-center justify-center gap-3.5 rounded-2xl corner-squircle border-[0.5px] border-hairline/70 bg-sunken px-4 py-5 dark:bg-sunken/80">
+        <View class={`relative min-h-0 flex-1 items-center justify-center gap-3.5 rounded-2xl corner-squircle border-[0.5px] border-hairline/70 bg-sunken px-4 dark:bg-sunken/80 ${state() === "configure" ? "pb-12 pt-5" : "py-5"}`}>
           <View class="relative size-[108px] items-center justify-center overflow-hidden rounded-[30px] corner-squircle border-[0.5px] border-hairline bg-card shadow-raised">
             <If
               when={!blankCluster()}
@@ -677,6 +718,18 @@ export function CreateSheet() {
                 />
               </If>
             </If>
+            <If when={state() === "configure"}>
+              <BaseButton
+                testID="create-preview-look-button"
+                accessibilityLabel={tr("Change look", "更换外观")}
+                onPress={() => createConfigSubView.set("look")}
+                class={`group absolute inset-0 z-10 rounded-[30px] ${PRESS} ${FOCUS_RING}`}
+              >
+                <View class="absolute inset-x-2 bottom-1.5 h-5 items-center justify-center rounded-full bg-popover/88 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
+                  <Text class={`${uiType("xs")} text-muted-foreground`}>{tr("Change look", "更换外观")}</Text>
+                </View>
+              </BaseButton>
+            </If>
           </View>
           {preview().name ? (
             <Text testID="create-preview-name" class={`text-center ${preview().name.length > 10 ? uiType("lg") : uiType("xl")} font-semibold text-foreground`}>
@@ -685,6 +738,19 @@ export function CreateSheet() {
           ) : null}
           {preview().line ? <Text class={`max-w-52 text-center ${uiType("sm")} leading-relaxed text-muted-foreground`}>{preview().line}</Text> : null}
           {preview().meta ? <Text class={`text-center ${uiType("xs")} text-subtle`}>{preview().meta}</Text> : null}
+          <If when={state() === "configure"}>
+            <BaseButton
+              testID="create-preview-engine-summary"
+              disabled={!hasUsableEngine()}
+              accessibilityLabel={tr("Customize engine and model", "选择引擎与模型")}
+              onPress={() => createConfigSubView.set("engine")}
+              class={`absolute inset-x-3 bottom-3 ${uiHeight(28)} flex-row items-center gap-1.5 rounded-full border-[0.5px] border-hairline bg-card/75 px-2.5 ${PRESS} ${FOCUS_RING} hover:bg-accent/70 disabled:opacity-45`}
+            >
+              <AgentLogo id={draftEngine()?.id ?? ""} size={12} />
+              <Text class={`min-w-0 flex-1 truncate text-left ${uiType("xs")} text-muted-foreground`}>{draftEngineSummary()}</Text>
+              <Icon name="chevronRight" size={10} tone="subtle" />
+            </BaseButton>
+          </If>
         </View>
       </View>
     );
@@ -708,7 +774,7 @@ export function CreateSheet() {
             </If>
             <View class="min-w-0 flex-1">
               <Text class={`${uiType("xl")} font-semibold text-foreground`}>
-                {state() === "browse" ? tr("What would you like to create?", "想创建什么？") : state() === "import" ? tr("Bring your bots along", "发现你电脑上的已有 Bot") : tr("New Super Agent", "新建 Super Agent")}
+                {sheetTitle()}
               </Text>
               <Text class={`mt-0.5 ${uiType("xs")} leading-relaxed text-muted-foreground`}>{subtitle()}</Text>
             </View>
@@ -734,19 +800,19 @@ export function CreateSheet() {
             </View>
           </If>
           <If when={state() === "configure"}>
-            <Scroll testID="create-configure-scroll" class="min-h-0 flex-1" contentClass="gap-3 px-5 py-2">
-              <If when={enginesProbed() && !hasUsableEngine()}>
-                <Text testID="create-no-engine" class={`${uiType("sm")} leading-relaxed text-muted-foreground`}>
+            <View testID="create-configure-stage" class={`min-h-0 flex-1 pb-2 pt-1 ${createConfigSubView() === "engine" ? "px-2" : "px-5"}`}>
+              <If when={createConfigSubView() === "main" && enginesProbed() && !hasUsableEngine()}>
+                <Text testID="create-no-engine" class={`mb-2 ${uiType("sm")} leading-relaxed text-muted-foreground`}>
                   {tr("No coding engine is available. Install or sign in to one first.", "没有可用的编码引擎。请先安装或登录一个引擎。")}
                 </Text>
               </If>
-              <If when={!enginesProbed()}>
-                <Text testID="create-engine-probe" class={`${uiType("sm")} leading-relaxed text-muted-foreground`}>
+              <If when={createConfigSubView() === "main" && !enginesProbed()}>
+                <Text testID="create-engine-probe" class={`mb-2 ${uiType("sm")} leading-relaxed text-muted-foreground`}>
                   {tr("Checking which coding engines are available…", "正在检查可用的编码引擎…")}
                 </Text>
               </If>
               {configureContent()}
-            </Scroll>
+            </View>
           </If>
           <If when={state() === "import"}>{importView()}</If>
 
@@ -793,12 +859,23 @@ export function CreateSheet() {
   );
 }
 
+function sheetTitle(): string {
+  const state = createSheetView();
+  if (state === "browse") return tr("What would you like to create?", "想创建什么？");
+  if (state === "import") return tr("Bring your bots along", "发现你电脑上的已有 Bot");
+  if (createConfigSubView() === "look") return tr("Choose a look", "选择外观");
+  if (createConfigSubView() === "engine") return tr("Engine and model", "引擎与模型");
+  return tr("New Super Agent", "新建 Super Agent");
+}
+
 function subtitle(): string {
   const state = createSheetView();
   if (state === "import") {
     return tr("They join as Super Agents of their own. Your Pip stays exactly as it is.", "它们会作为新的 Super Agent 加入侧边栏，你的默认 Pip 保持不变。");
   }
   if (state === "configure") {
+    if (createConfigSubView() === "look") return tr("Pick a cat or dog, or upload a custom avatar", "挑一只猫狗形象，或上传自定义头像");
+    if (createConfigSubView() === "engine") return tr("Choose the engine, default model, and thinking depth", "选择运行引擎、默认模型与思考深度");
     return createDraft()?.kind === "preset"
       ? tr("Prompts and settings are pre-filled. Change anything.", "已预置提示词与设置，可再改。")
       : tr("Name it, pick a look.", "给它起个名字，选个形象。");

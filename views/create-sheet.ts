@@ -5,6 +5,9 @@ import { MAX_GROUP_MEMBERS } from "./create-sheet-model";
 /** Where the one panel stands: the browse list, one draft being configured, or the bots this Mac already has. */
 export type CreateSheetView = "browse" | "configure" | "import";
 
+/** The configure step's second-level disclosure surface: summary, look picker, or engine picker. */
+export type CreateConfigSubView = "main" | "look" | "engine";
+
 /** What the configure view is building; its name arrives live from the form. */
 export interface CreateDraft {
   kind: "blank" | "preset";
@@ -20,6 +23,8 @@ export const createSheetView = signal<CreateSheetView>("browse");
 export const createChips = signal<string[]>([]);
 export const createQuery = signal("");
 export const createDraft = signal<CreateDraft | undefined>(undefined);
+/** Which configure sub-view is visible; leaving configure always folds it back to the summary. */
+export const createConfigSubView = signal<CreateConfigSubView>("main");
 
 export function openCreate(options: { presetId?: PresetId; name?: string; view?: CreateSheetView; chips?: string[] } = {}) {
   const initialChips = Array.isArray(options.chips)
@@ -27,6 +32,7 @@ export function openCreate(options: { presetId?: PresetId; name?: string; view?:
     : [];
   createChips.set(initialChips);
   createQuery.set("");
+  createConfigSubView.set("main");
   if (options.presetId) {
     choosePreset(options.presetId);
     return;
@@ -41,29 +47,34 @@ export function openCreate(options: { presetId?: PresetId; name?: string; view?:
 }
 
 export function chooseBlank(name: string) {
+  createConfigSubView.set("main");
   createDraft.set({ kind: "blank", name });
   createSheetView.set("configure");
   createSheetOpen.set(true);
 }
 
 export function choosePreset(presetId: PresetId) {
+  createConfigSubView.set("main");
   createDraft.set({ kind: "preset", presetId, name: "" });
   createSheetView.set("configure");
   createSheetOpen.set(true);
 }
 
 export function showImport() {
+  createConfigSubView.set("main");
   createSheetView.set("import");
   createSheetOpen.set(true);
 }
 
 export function backToBrowse() {
+  createConfigSubView.set("main");
   createDraft.set(undefined);
   createSheetView.set("browse");
 }
 
 export function closeCreate() {
   createSheetOpen.set(false);
+  createConfigSubView.set("main");
   createSheetView.set("browse");
   createChips.set([]);
   createQuery.set("");
