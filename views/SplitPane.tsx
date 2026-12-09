@@ -280,6 +280,8 @@ function SplitDragGhost(props: { drag: () => SplitDragState; exiting: () => bool
     >
       {d.target.kind === "doc" ? (
         <Icon name="file" size={13} tone="foreground" class="shrink-0" />
+      ) : d.target.kind === "group" ? (
+        <Icon name="agents" size={13} tone="foreground" class="shrink-0" />
       ) : d.agentId ? (
         <AgentLogo id={d.agentId} size={13} tone="foreground" />
       ) : (

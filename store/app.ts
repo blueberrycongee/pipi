@@ -3702,17 +3702,27 @@ effect(() => {
 async function ensureDaemon(): Promise<DaemonClient | undefined> {
   if (daemonClient) return daemonClient;
   if (!daemonStarting) {
-    daemonStarting = (async () => {
+    let starting!: Promise<DaemonClient | undefined>;
+    starting = (async () => {
+      const owningBackend = backend();
       try {
         daemonHydrated = false;
-        const connect = backend().connectDaemon;
+        const connect = owningBackend.connectDaemon;
         if (!connect) return undefined;
+        const current = () => backend() === owningBackend;
         const started = await connect({
-          onSession: upsertDaemonSession,
-          onSessions: upsertDaemonSessions,
+          onSession: (session) => {
+            if (current()) upsertDaemonSession(session);
+          },
+          onSessions: (sessions) => {
+            if (current()) upsertDaemonSessions(sessions);
+          },
           deferCompactHydrate: true,
-          onSessionRemoved: removeDaemonSessionLocal,
+          onSessionRemoved: (sessionId) => {
+            if (current()) removeDaemonSessionLocal(sessionId);
+          },
           onCatalog: (agentId, catalog) => {
+            if (!current()) return;
             if (catalog.models?.length) cacheAgentModels(agentId, catalog.models);
             if (catalog.thinkingLevels?.length) cacheAgentThinkingLevels(agentId, catalog.thinkingLevels);
             if (Array.isArray(catalog.modelConfigs)) cacheAgentModelConfigs(agentId, catalog.modelConfigs);
@@ -3724,18 +3734,30 @@ async function ensureDaemon(): Promise<DaemonClient | undefined> {
               });
             }
           },
-          onTriggers: receiveTriggers,
-          onGroupUpdate: (group) => upsertGroup(group),
+          onTriggers: (triggers) => {
+            if (current()) receiveTriggers(triggers);
+          },
+          onGroupUpdate: (group) => {
+            if (current()) upsertGroup(group);
+          },
           onGroupMessage: (groupId, message, group) => {
+            if (!current()) return;
             appendGroupMessage(groupId, message);
             if (group) updateGroupActivity(group);
             const shown = view();
             if (shown.name === "group" && shown.groupId === groupId) void started.markGroupRead(groupId).catch(() => {});
           },
-          onGroupDeleted: (groupId) => handleGroupRemoved(groupId),
-          onGroupActivity: (group) => updateGroupActivity(group),
-          onWechatStatus: receiveWechatStatus,
+          onGroupDeleted: (groupId) => {
+            if (current()) handleGroupRemoved(groupId);
+          },
+          onGroupActivity: (group) => {
+            if (current()) updateGroupActivity(group);
+          },
+          onWechatStatus: (status) => {
+            if (current()) receiveWechatStatus(status);
+          },
           onExit: () => {
+            if (!current()) return;
             if (daemonClient === started) {
               daemonClient = undefined;
               clearCompactHydration();
@@ -3748,6 +3770,10 @@ async function ensureDaemon(): Promise<DaemonClient | undefined> {
             localStoppingIds.set([]);
           },
         });
+        if (backend() !== owningBackend) {
+          started.close();
+          return undefined;
+        }
         daemonClient = started;
         daemonHydrated = true;
         scheduleCompactHydration(started);
@@ -3758,17 +3784,20 @@ async function ensureDaemon(): Promise<DaemonClient | undefined> {
         void started.listGroups().then((groups) => setGroupList(groups)).catch(() => {});
         return started;
       } catch (error) {
-        toast(
-          "warning",
-          isMobile()
-            ? humanizeMobileError(error, tr("The session daemon could not start", "会话守护进程启动失败"))
-            : `${tr("The session daemon could not start", "会话守护进程启动失败")}: ${message(error)}`,
-        );
+        if (backend() === owningBackend) {
+          toast(
+            "warning",
+            isMobile()
+              ? humanizeMobileError(error, tr("The session daemon could not start", "会话守护进程启动失败"))
+              : `${tr("The session daemon could not start", "会话守护进程启动失败")}: ${message(error)}`,
+          );
+        }
         return undefined;
       } finally {
-        daemonStarting = undefined;
+        if (daemonStarting === starting) daemonStarting = undefined;
       }
     })();
+    daemonStarting = starting;
   }
   return daemonStarting;
 }
@@ -4308,6 +4337,8 @@ function teardownStore() {
   unlistenWorkspaces?.();
   unlistenWorkspaces = undefined;
   agentsProbed = false;
+  if (warmEditorsTimer !== undefined) clearTimeout(warmEditorsTimer);
+  warmEditorsTimer = undefined;
   if (flushFrame !== undefined) cancelAnimationFrame(flushFrame);
   flushFrame = undefined;
   clearLeavingGrace();
@@ -4388,6 +4419,8 @@ export function shutdownStore() {
 
 // ── Boot & Harness Lifecycle ────────────────────────────────────────────────
 
+let warmEditorsTimer: ReturnType<typeof setTimeout> | undefined;
+
 /** Starts pipi, probes installed coding agents, and launches the preferred agent harness. */
 export async function boot() {
   markBoot("boot:start");
@@ -4415,7 +4448,12 @@ export async function boot() {
   await start(lastProject(), undefined, resolvedPreferredAgentId(), undefined, undefined, false, recentWorkspaces().length === 0);
   // Editor discovery is useful for file cards, not for first paint: let the
   // conversation land, then probe during boot idle.
-  setTimeout(() => void warmEditors(), 3000);
+  const owningBackend = backend();
+  if (warmEditorsTimer !== undefined) clearTimeout(warmEditorsTimer);
+  warmEditorsTimer = setTimeout(() => {
+    warmEditorsTimer = undefined;
+    if (backend() === owningBackend) void warmEditors();
+  }, 3000);
   startAppUpdateChecks();
 }
 
@@ -4460,15 +4498,18 @@ function healUnavailableAgentAfterProbe(found: readonly AgentHarnessStatus[]) {
 }
 
 export async function refreshAgents() {
-  const probe = backend().probeAgents;
+  const owningBackend = backend();
+  const probe = owningBackend.probeAgents;
   if (!probe) return;
   const run = (async () => {
     try {
-      if (backend().connectDaemon) await ensureDaemon();
+      if (owningBackend.connectDaemon) await ensureDaemon();
+      if (backend() !== owningBackend) return;
       const found = await probe({
         overrides: storedAgentOverrides(),
         customAgents: storedCustomAgents(),
       });
+      if (backend() !== owningBackend) return;
       if (found.length) {
         agentsProbed = true;
         agentsProbedSignal.set(true);
@@ -4477,7 +4518,7 @@ export async function refreshAgents() {
         healUnavailableAgentAfterProbe(found);
       }
     } catch (error) {
-      if (phase().name !== "failed" && !isMobile()) {
+      if (backend() === owningBackend && phase().name !== "failed" && !isMobile()) {
         toast("warning", `${tr("Could not scan coding agents", "无法扫描已安装的编码智能体")}: ${message(error)}`);
       }
     }

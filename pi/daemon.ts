@@ -33,6 +33,9 @@ export interface GroupRecord {
   updatedAt: number;
   unreadCount: number;
   messages: GroupMessage[];
+  /** Runtime-only member currently composing the group's reply, when one is. */
+  respondingPersonaId?: string;
+  respondingState?: "working" | "queued";
 }
 
 /** Cached engine catalog shared across fresh sessions and windows by the session daemon. */

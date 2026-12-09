@@ -2772,15 +2772,17 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
           fakeGroups.splice(index, 1);
           daemonCallbacks?.onGroupDeleted?.(id);
         },
-        async sendGroupMessage(id: string, text: string, opts?: { mentions?: string[] }) {
+        async sendGroupMessage(id: string, text: string, opts?: { mentions?: string[]; attachments?: string[] }) {
           const group = requireFakeGroup(id);
           const body = String(text || "");
           if (!body.trim()) throw new Error("message is empty");
           const targetPersonaId = routeFakeGroup(group, opts?.mentions);
           const target = fakePersonaOf(targetPersonaId);
           if (!target) throw new Error(`no such Super Agent "${targetPersonaId}"`);
-          const userMessage = appendFakeGroupMessage(group, { role: "user", text: body, mentions: opts?.mentions });
+          const userMessage = appendFakeGroupMessage(group, { role: "user", text: body, mentions: opts?.mentions, attachments: opts?.attachments });
           pushGroupMessage(group, userMessage);
+          group.respondingPersonaId = targetPersonaId;
+          group.respondingState = "working";
           pushGroupActivity(group);
           const replyText = `${target.title} here — I received “${body.length > 140 ? `${body.slice(0, 140)}…` : body}”.`;
           setTimeout(() => {
@@ -2795,6 +2797,8 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
             group.lastActiveAt = Date.now();
             group.unreadCount += 1;
             group.updatedAt = Date.now();
+            group.respondingPersonaId = undefined;
+            group.respondingState = undefined;
             pushGroupMessage(group, reply);
             pushGroupActivity(group);
           }, 20);

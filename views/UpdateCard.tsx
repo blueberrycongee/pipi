@@ -469,7 +469,7 @@ export function UpdateCard() {
       open={appUpdateVisible()}
       onClose={dismissAppUpdate}
       closeLabel={tr("Dismiss", "关闭")}
-      panelClass="overflow-hidden rounded-[22px]"
+      panelClass="overflow-hidden rounded-[22px] corner-squircle"
       testID="update-card-layer"
     >
       <View
@@ -491,7 +491,7 @@ export function UpdateCard() {
         </View>
 
         <If when={notes()}>
-          <View class="mx-5 min-h-0 shrink overflow-hidden rounded-xl corner-squircle border-[0.5px] border-hairline bg-sunken/70">
+          <View class="mx-5 min-h-0 shrink overflow-hidden rounded-xl corner-squircle border-[0.5px] border-hairline bg-sunken/85 dark:bg-sunken/65">
             <Scroll testID="update-card-notes-scroll" class="min-h-0 shrink" contentClass="px-4 py-3.5">
               <TextView markdown={notes()} selectable links="open" codeBlockScrollbar={false} tableScrollbar={false} classes={notesClasses()} />
             </Scroll>
@@ -524,7 +524,7 @@ export function UpdateCard() {
             <Button label={secondaryLabel()} variant="ghost" size="sm" onPress={dismissAppUpdate} />
             <View style={[{ transformOrigin: "center bottom" }, bump.style]}>
               <If when={action()?.disabled}>
-                <Button testID="update-card-action" label={action()!.label} variant="primary" size="sm" class="w-28" disabled onPress={() => {}} />
+                <Button testID="update-card-action" label={action()!.label} variant="primary" size="sm" class="min-w-28 px-3.5" disabled onPress={() => {}} />
               </If>
               <If when={action()?.run}>
                 <Button
@@ -533,7 +533,7 @@ export function UpdateCard() {
                   icon={action()!.icon}
                   variant="primary"
                   size="sm"
-                  class="w-28"
+                  class="min-w-28 px-3.5"
                   onPress={() => action()?.run?.()}
                 />
               </If>

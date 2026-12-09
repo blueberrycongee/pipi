@@ -1,193 +1,589 @@
-import { computed, effect, platform, Scroll, signal, Text, untracked, View } from "nsh";
-import { Button as BaseButton, Input } from "nsh/base";
-import { tf, tr } from "../lib/i18n";
-import { chatStage } from "../lib/layout";
-import type { FileAttachment } from "../lib/media";
-import { currentView, ensurePersonalAgent, markGroupReadAction, personalAgents, sendGroupMessageAction, updateGroupAction } from "../store/app";
+import { cleanup, computed, effect, keymap, platform, Scroll, signal, Text, untracked, View } from "nsh";
+import type { InputRef, PressEvent, ScrollRef, ViewRef } from "nsh";
+import { Input } from "nsh/base";
+import { Menu, type MenuItem } from "nsh/desktop";
+import { activeLanguage, tf, tr } from "../lib/i18n";
+import { paneTopInset, pipBubbleCaps, SMS_USER_BUBBLE_CAPS, topVeilHeight } from "../lib/layout";
+import { basename, conversationTime, isSameLocalDay, validTimestamp } from "../lib/format";
+import { resolveMediaTarget, type FileAttachment, type MediaItem } from "../lib/media";
+import { glassDuringResize } from "../lib/resize";
+import type { DaemonSession, GroupMessage, GroupRecord } from "../pi/daemon";
+import {
+  currentView,
+  deleteGroupAction,
+  ensurePersonalAgent,
+  markGroupReadAction,
+  personalAgents,
+  sendGroupMessageAction,
+  updateGroupAction,
+  wallpaper,
+} from "../store/app";
 import { backend } from "../store/backend";
 import { groupById } from "../store/groups";
+import { closeSplit, focusedPane, isSplitOpen } from "../store/split";
 import { setSidebarOpen, sidebarOpen } from "../store/prefs";
-import { closeSplit, focusedPane, isSplitOpen, splitTarget } from "../store/split";
-import { openDaemonSessionTab } from "../store/tabs";
+import { LayerActive } from "../ui/motion";
+import { IconButton } from "../ui/Button";
 import { Icon } from "../ui/Icon";
-import { FIELD_SURFACE, FOCUS_RING, PRESS, PRESS_SCALE } from "../ui/styles";
-import { uiHeight, uiType } from "../ui/typography";
+import { POPUP, PLATFORM_GLASS_REGULAR, GLASS_ISLAND_SURFACE, GLASS_ISLAND_STYLE, GLASS_ISLAND_INTERACTIVE, GLASS_REGULAR, WALLPAPER_FROST, PRESS, FOCUS_RING } from "../ui/styles";
+import { uiHeight, uiType, bubbleType, bubbleLeading } from "../ui/typography";
+import { tip } from "../ui/Tip";
+import { HeaderBand } from "./Wallpaper";
 import { Composer, type ComposerStore } from "./Composer";
-import type { GroupMemberRef } from "./GroupAvatar";
-import { GroupAvatar } from "./GroupAvatar";
-import { confirmDeleteGroup } from "./GroupDelete";
+import { GroupAvatar, type GroupMemberRef } from "./GroupAvatar";
 import { PersonaAvatar } from "./PersonaAvatar";
+import { MediaGallery } from "./Media";
+import { confirmDeleteGroup } from "./GroupDelete";
+import { openDaemonSessionTab } from "../store/tabs";
+import { BubbleTail } from "./PipPresence";
+import { allocateProseConversation, evictProseConversation, PipBubbleBlocks, pipBubbleRows } from "./Prose";
 
-export function GroupChat(props: { groupId: string; pane?: "primary" | "split" }) {
-  const pane = props.pane ?? "primary";
-  const isSplit = pane === "split";
-  const group = computed(() => groupById(props.groupId));
-  const composerText = signal("");
-  const composerFiles = signal<FileAttachment[]>([]);
-  const focusTick = signal(0);
-  const mentionQuery = signal<string | undefined>(undefined);
-  const sending = signal(false);
-  const drawerOpen = signal(false);
-  const addPickerOpen = signal(false);
+const MENTION_RE = /@([^\s@]{1,48})/g;
+const GROUP_CLUSTER_MS = 5 * 60_000;
+
+type PersonaLike = DaemonSession & { personaId: string };
+type GroupMemberLike = Pick<DaemonSession, "title" | "avatar" | "coat"> & { personaId: string };
+
+function personaList(): PersonaLike[] {
+  return personalAgents().map((agent) => ({ ...agent, personaId: agent.personaId ?? "default" }));
+}
+function groupMembers(group: GroupRecord | undefined): GroupMemberLike[] {
+  if (!group) return [];
+  const byId = new Map(personaList().map((agent) => [agent.personaId, agent] as const));
+  return group.memberPersonaIds.map((id) => byId.get(id)).filter((agent): agent is PersonaLike => Boolean(agent));
+}
+function groupAddableMembers(group: GroupRecord | undefined): GroupMemberLike[] {
+  const current = new Set(group?.memberPersonaIds ?? []);
+  return personaList().filter((agent) => !current.has(agent.personaId));
+}
+function personaProfile(personaId: string | undefined): GroupMemberLike | undefined {
+  if (!personaId) return undefined;
+  return personaList().find((agent) => agent.personaId === personaId);
+}
+
+function parseMentions(text: string, members: GroupMemberLike[]): string[] {
+  const hits = new Set<string>();
+  for (const match of text.matchAll(MENTION_RE)) {
+    const query = (match[1] ?? "").toLowerCase();
+    const exact = members.find((member) => member.title.toLowerCase() === query || member.personaId.toLowerCase() === query);
+    if (exact) hits.add(exact.personaId);
+  }
+  return [...hits];
+}
+
+function memberRefs(members: GroupMemberLike[] | undefined): GroupMemberRef[] {
+  return (members ?? []).map((member) => ({ personaId: member.personaId, avatar: member.avatar, coat: member.coat as GroupMemberRef["coat"] }));
+}
+
+function attachmentItems(message: GroupMessage): MediaItem[] {
+  if (!Array.isArray(message.attachments)) return [];
+  return message.attachments.flatMap((raw, index) => {
+    if (typeof raw !== "string" || !raw.trim()) return [];
+    const resolved = resolveMediaTarget(raw, undefined, backend().home());
+    return [{
+      id: `${message.id}:attachment:${index}`,
+      kind: resolved?.kind ?? "file",
+      title: resolved?.title ?? basename(raw),
+      path: resolved?.path,
+      src: resolved?.src,
+      remoteUrl: resolved?.remoteUrl,
+      mimeType: resolved?.mimeType,
+      data: resolved?.data,
+      isMarkdown: resolved?.isMarkdown,
+    }];
+  });
+}
+
+function sameCluster(a: GroupMessage | undefined, b: GroupMessage | undefined) {
+  if (!a || !b) return false;
+  const aSender = a.role === "user" ? "user" : a.senderPersonaId || a.senderName || "assistant";
+  const bSender = b.role === "user" ? "user" : b.senderPersonaId || b.senderName || "assistant";
+  return aSender === bSender && Math.abs((validTimestamp(b.at) ?? 0) - (validTimestamp(a.at) ?? 0)) <= GROUP_CLUSTER_MS;
+}
+
+function incomingRadius(first: boolean, last: boolean) {
+  if (first && last) return "rounded-[18px] rounded-bl-[5px]";
+  if (first) return "rounded-[18px] rounded-bl-[6px]";
+  if (last) return "rounded-[18px] rounded-tl-[6px] rounded-bl-[5px]";
+  return "rounded-[18px] rounded-l-[6px]";
+}
+function userRadius(first: boolean, last: boolean) {
+  if (first && last) return "rounded-[18px] rounded-br-[5px]";
+  if (first) return "rounded-[18px] rounded-br-[6px]";
+  if (last) return "rounded-[18px] rounded-tr-[6px] rounded-br-[5px]";
+  return "rounded-[18px] rounded-r-[6px]";
+}
+
+function GlassCircle(props: { testID?: string; icon: "sidebar" | "info" | "x"; label: string; shortcut?: string; onPress: () => void }) {
+  return (
+    <View
+      testID={props.testID}
+      role="button"
+      accessibilityLabel={props.label}
+      desktop={{ windowDrag: false }}
+      class={`pointer-events-auto size-9 items-center justify-center overflow-hidden rounded-full ${GLASS_ISLAND_SURFACE} ${PRESS} ${FOCUS_RING} ${GLASS_ISLAND_INTERACTIVE}`}
+      style={glassDuringResize(GLASS_ISLAND_STYLE)}
+      tooltip={tip(props.label, props.shortcut, "bottom")}
+      onPress={props.onPress}
+    >
+      <Icon name={props.icon} size={props.icon === "sidebar" ? 17 : 16} tone="foreground" />
+    </View>
+  );
+}
+
+function GroupHeaderIdentity(props: { groupId: string; isSplit?: boolean; onPress: () => void }) {
+  const group = () => groupById(props.groupId);
+  const focused = () => focusedPane() === "split";
+  return (
+    <View class="pointer-events-none absolute inset-x-0 z-40 items-center" style={{ top: paneTopInset() + 4 }}>
+      <View class="pointer-events-auto items-center" desktop={{ windowDrag: false }}>
+        <View class="size-[52px] items-center justify-center overflow-hidden">
+          <GroupAvatar testID="group-avatar" members={memberRefs(groupMembers(group()))} size={52} />
+        </View>
+        <View
+          testID="group-manage-button"
+          role="button"
+          accessibilityLabel={tr("Group info", "群聊信息")}
+          class={`-mt-1.5 h-[26px] flex-row items-center gap-1 rounded-full px-2.5 ${GLASS_ISLAND_SURFACE} ${PRESS} ${FOCUS_RING} ${GLASS_ISLAND_INTERACTIVE}`}
+          style={glassDuringResize(GLASS_ISLAND_STYLE)}
+          onPress={props.onPress}
+        >
+          <If when={props.isSplit && focused()}>
+            <View testID="group-split-focus-dot" class="size-1.5 rounded-full bg-brand" />
+          </If>
+          <Text testID="group-title" class={`max-w-56 truncate ${uiType("sm")} font-medium text-foreground`}>{group()?.name ?? tr("Group", "群聊")}</Text>
+          <Icon name="chevronRight" size={10} tone="muted-foreground" />
+        </View>
+      </View>
+    </View>
+  );
+}
+
+function GroupTextBubble(props: {
+  message: GroupMessage;
+  first: boolean;
+  last: boolean;
+  prose: number;
+}) {
+  const msg = props.message;
+  if (msg.role === "user") {
+    const [outer, inner] = SMS_USER_BUBBLE_CAPS;
+    const radius = userRadius(props.first, props.last);
+    return (
+      <View class={`${outer} justify-end`}>
+        <View class={inner}>
+          <View class={`relative max-w-full ${radius} bg-brand px-3.5 py-[7px]`}>
+            <Text class={`${bubbleType()} ${bubbleLeading()} text-brand-foreground`}>{msg.text}</Text>
+            <If when={props.last}>
+              <BubbleTail side="right" tone="brand" />
+            </If>
+          </View>
+        </View>
+      </View>
+    );
+  }
+  const bubbles = pipBubbleRows({ id: msg.id, text: msg.text, at: msg.at }, props.prose);
+  return (
+    <View class="gap-[1.5px]">
+      <Each of={bubbles} key={(bubble) => bubble.id}>
+        {(bubbleRef) => {
+          const bubble = bubbleRef();
+          const first = props.first && bubble.first;
+          const last = props.last && bubble.last;
+          const [outer, inner] = pipBubbleCaps(bubble.wide);
+          return (
+            <View class={`${outer} justify-start`}>
+              <View class={inner}>
+                <View class={`relative max-w-full ${incomingRadius(first, last)} bg-sms-incoming px-3.5 py-[7px]`}>
+                  <PipBubbleBlocks row={bubble} />
+                  <If when={last}>
+                    <BubbleTail side="left" tone="sms-incoming" />
+                  </If>
+                </View>
+              </View>
+            </View>
+          );
+        }}
+      </Each>
+    </View>
+  );
+}
+
+function GroupTimelineMessage(props: {
+  message: GroupMessage;
+  messages: () => readonly GroupMessage[];
+  prose: number;
+}) {
+  const msg = props.message;
+  const all = props.messages();
+  const index = all.findIndex((row) => row.id === msg.id);
+  const previous = index > 0 ? all[index - 1] : undefined;
+  const next = index >= 0 && index + 1 < all.length ? all[index + 1] : undefined;
+  const first = !sameCluster(previous, msg);
+  const last = !sameCluster(msg, next);
+  const media = attachmentItems(msg);
+  const sender = () => msg.senderName || msg.senderPersonaId || tr("Member", "成员");
+  const openSender = () => {
+    if (!msg.senderPersonaId) return;
+    void ensurePersonalAgent(msg.senderPersonaId).then((daemonId) => {
+      if (daemonId) openDaemonSessionTab(daemonId, { newTab: false });
+    });
+  };
+  const senderProfile = () => personaProfile(msg.senderPersonaId);
+  const incoming = msg.role !== "user";
+  return (
+    <View testID={`group-message-${msg.id}`} class={`${first ? "pt-3.5" : "pt-[3px]"} ${incoming ? "" : "items-end"}`}>
+      <If when={media.length > 0}>
+        <View class={`${incoming ? "pl-7" : ""} pb-1.5`}>
+          <MediaGallery items={media} compact align={incoming ? "start" : "end"} />
+        </View>
+      </If>
+      <If
+        when={incoming}
+        else={<GroupTextBubble message={msg} first={first} last={last} prose={props.prose} />}
+      >
+        <View class="flex-row items-end">
+          <View class="w-7 shrink-0 items-start pb-0.5">
+            <If when={last}>
+              <View
+                role={msg.senderPersonaId ? "button" : undefined}
+                class={`size-6 items-center justify-center overflow-hidden rounded-full bg-sunken ${msg.senderPersonaId ? `${PRESS} ${FOCUS_RING}` : ""}`}
+                onPress={openSender}
+                accessibilityLabel={tf("Open {name}", "打开{name}", { name: sender() })}
+              >
+                <PersonaAvatar avatar={() => senderProfile()?.avatar} coat={() => senderProfile()?.coat as never} size={senderProfile()?.avatar ? 24 : 18} framed={Boolean(senderProfile()?.avatar)} />
+              </View>
+            </If>
+          </View>
+          <View class="min-w-0 flex-1 items-start">
+            <If when={first}>
+              <Text class={`pb-[3px] pl-1 ${uiType("xs")} text-muted-foreground`}>{sender()}</Text>
+            </If>
+            <GroupTextBubble message={msg} first={first} last={last} prose={props.prose} />
+          </View>
+        </View>
+      </If>
+    </View>
+  );
+}
+
+function GroupTypingRow(props: { groupId: string }) {
+  const group = () => groupById(props.groupId);
+  const responder = computed(() => personaProfile(group()?.respondingPersonaId));
+  return (
+    <View testID="group-typing" class="flex-row items-end pt-[3px]" accessibilityLabel={tr("Typing", "正在输入")}>
+      <View class="w-7 shrink-0 items-start pb-0.5">
+        <View class="size-6 items-center justify-center overflow-hidden rounded-full bg-sunken">
+          <PersonaAvatar avatar={() => responder()?.avatar} coat={() => responder()?.coat as never} size={responder()?.avatar ? 24 : 18} framed={Boolean(responder()?.avatar)} />
+        </View>
+      </View>
+      <View class={`relative max-w-full rounded-[17px] rounded-bl-[5px] bg-sms-incoming px-3 py-1.5 ${group()?.respondingState === "queued" ? "opacity-70" : ""}`}>
+        <Text class={`${bubbleType()} leading-none text-muted-foreground`}>•••</Text>
+        <BubbleTail side="left" tone="sms-incoming" />
+      </View>
+    </View>
+  );
+}
+
+function GroupDrawerContent(props: { groupId: string; close: () => void }) {
+  const group = () => groupById(props.groupId);
+  const agents = computed(() => groupMembers(group()));
+  const defaultPersonaId = computed(() => group()?.defaultPersonaId ?? group()?.memberPersonaIds[0] ?? "");
+  const addCandidates = computed(() => groupAddableMembers(group()));
+  const draft = signal(group()?.name ?? "");
+  const adding = signal(false);
   const removeMode = signal(false);
-  const draftName = signal("");
-  const busyMembers = signal(false);
-  const memberError = signal<string | undefined>(undefined);
+  const mutating = signal<string | undefined>(undefined);
+  const error = signal("");
+  const nameInput = signal<InputRef | undefined>(undefined);
 
-  // Reset transient drawer/composer state when switching between groups.
-  let lastGroupId = untracked(() => props.groupId);
   effect(() => {
-    const id = props.groupId;
-    if (id !== lastGroupId) {
-      lastGroupId = id;
-      drawerOpen.set(false);
-      addPickerOpen.set(false);
-      removeMode.set(false);
-      composerText.set("");
-      composerFiles.set([]);
-      mentionQuery.set(undefined);
-      memberError.set(undefined);
+    if (agents().length <= 2 && removeMode()) removeMode.set(false);
+  });
+
+  const commitRename = async () => {
+    const next = untracked(draft).trim();
+    const current = untracked(group)?.name ?? "";
+    error.set("");
+    if (!next) {
+      draft.set(current);
+      return;
     }
-  });
+    if (next === current) return;
+    const ok = await updateGroupAction(props.groupId, { name: next });
+    if (!ok) {
+      draft.set(current);
+      error.set(tr("Could not rename the group", "无法重命名群聊"));
+    }
+  };
 
-  // Keep draftName in sync when the group name updates externally.
-  effect(() => {
-    const name = group()?.name ?? "";
-    if (!drawerOpen()) draftName.set(name);
-  });
+  const mutateMembers = async (label: string, mutate: (ids: string[]) => string[]) => {
+    const currentGroup = untracked(group);
+    if (!currentGroup) return;
+    error.set("");
+    mutating.set(label);
+    const next = mutate([...currentGroup.memberPersonaIds]);
+    if (!next.length) {
+      mutating.set(undefined);
+      error.set(tr("A group needs at least one member", "群聊至少需要一名成员"));
+      return;
+    }
+    const nextDefault = next.includes(untracked(defaultPersonaId)) ? untracked(defaultPersonaId) : next[0];
+    const ok = await updateGroupAction(props.groupId, { memberPersonaIds: next, defaultPersonaId: nextDefault });
+    mutating.set(undefined);
+    if (!ok) error.set(tr("Could not update the group", "无法更新群聊"));
+  };
 
-  const agents = computed(() =>
-    personalAgents().map((a) => ({
-      ...a,
-      personaId: a.personaId ?? "default",
-    })),
+  return (
+    <View testID="group-member-manager" class="min-h-0 flex-1 flex-col">
+      <View class="flex-row items-center justify-between px-3 pb-1 pt-2">
+        <Text class={`pl-2.5 ${uiType("sm")} font-semibold text-foreground`}>{tr("Group info", "群聊信息")}</Text>
+        <IconButton testID="group-drawer-close" icon="x" size="sm" label={tr("Close Panel", "关闭面板")} shortcut="mod+shift+i" onPress={props.close} />
+      </View>
+      <Scroll class="min-h-0 flex-1" contentClass="gap-5 px-3 pb-6">
+        <View class="items-center gap-2 pt-1">
+          <GroupAvatar members={memberRefs(groupMembers(group()))} size={64} />
+          <Text class={`max-w-full truncate ${uiType("lg")} font-semibold text-foreground`}>{group()?.name}</Text>
+          <Text class={`${uiType("xs")} text-subtle`}>{tf("{count} members", "{count} 名成员", { count: agents().length })}</Text>
+        </View>
+        <View class="gap-1">
+          <Text class={`pl-2.5 ${uiType("xs")} font-medium text-subtle`}>{tr("Group name", "群聊名称")}</Text>
+          <Input
+            ref={(node: InputRef | undefined) => nameInput.set(node)}
+            testID="group-rename-input"
+            value={draft()}
+            placeholder={tr("Group name", "群聊名称")}
+            class={`${uiHeight(34)} rounded-md corner-squircle border-[0.5px] border-hairline bg-card px-2.5 ${uiType("sm")} text-foreground`}
+            onChange={(e) => draft.set(e.value)}
+            onSubmit={() => void commitRename()}
+            onBlur={() => void commitRename()}
+          />
+          <If when={error()}>
+            <Text testID="group-error-text" class={`px-1 ${uiType("xs")} text-destructive`}>{error()}</Text>
+          </If>
+        </View>
+        <View class="gap-2">
+          <Text class={`pl-2.5 ${uiType("xs")} font-medium text-subtle`}>{tr("Members", "成员")}</Text>
+          <View class="flex-row flex-wrap gap-x-1.5 gap-y-3 px-1">
+            <Each of={agents()} key={(member) => member.personaId}>
+              {(memberRef) => {
+                const member = memberRef();
+                return (
+                  <View testID={`group-member-${member.personaId}`} class="w-[52px] items-center gap-1">
+                    <View class="relative size-10">
+                      <View
+                        testID={`group-open-persona-${member.personaId}`}
+                        role="button"
+                        onPress={() => {
+                          if (removeMode()) return;
+                          void ensurePersonalAgent(member.personaId).then((daemonId) => {
+                            if (daemonId) openDaemonSessionTab(daemonId, { newTab: false });
+                          });
+                        }}
+                        class={`size-10 items-center justify-center overflow-hidden rounded-full bg-sunken ${PRESS} ${FOCUS_RING}`}
+                      >
+                        <PersonaAvatar avatar={() => member.avatar} coat={() => member.coat as never} size={member.avatar ? 40 : 30} framed={Boolean(member.avatar)} />
+                      </View>
+                      <If when={removeMode() && agents().length > 2}>
+                        <View
+                          role="button"
+                          testID={`group-member-remove-${member.personaId}`}
+                          accessibilityLabel={tf("Remove {name}", "移除 {name}", { name: member.title })}
+                          class={`absolute -right-1 -top-1 size-4 items-center justify-center rounded-full bg-destructive ${PRESS} ${FOCUS_RING}`}
+                          onPress={() => void mutateMembers(`remove:${member.personaId}`, (ids) => ids.filter((id) => id !== member.personaId))}
+                        >
+                          <Icon name="x" size={9} tone="brand-foreground" />
+                        </View>
+                      </If>
+                    </View>
+                    <Text class={`max-w-full truncate text-center ${uiType("xs")} text-muted-foreground`}>{member.title}</Text>
+                  </View>
+                );
+              }}
+            </Each>
+            <If when={addCandidates().length > 0}>
+              <View class="w-[52px] items-center gap-1">
+                <View
+                  testID="group-member-add"
+                  role="button"
+                  class={`size-10 items-center justify-center rounded-full border-[0.5px] border-dashed border-hairline bg-sunken ${PRESS} ${FOCUS_RING} hover:bg-accent`}
+                  onPress={() => {
+                    removeMode.set(false);
+                    adding.update((on) => !on);
+                  }}
+                  accessibilityLabel={tr("Add member", "添加成员")}
+                >
+                  <Icon name="plus" size={15} tone="muted-foreground" />
+                </View>
+                <Text class={`${uiType("xs")} text-muted-foreground`}>{tr("Add", "添加")}</Text>
+              </View>
+            </If>
+            <If when={agents().length > 2}>
+              <View class="w-[52px] items-center gap-1">
+                <View
+                  testID="group-remove-mode-button"
+                  role="button"
+                  class={`size-10 items-center justify-center rounded-full border-[0.5px] border-dashed ${removeMode() ? "border-destructive/45 bg-destructive/10" : "border-hairline bg-sunken hover:bg-accent"} ${PRESS} ${FOCUS_RING}`}
+                  onPress={() => {
+                    adding.set(false);
+                    removeMode.update((on) => !on);
+                  }}
+                  accessibilityLabel={removeMode() ? tr("Done", "完成") : tr("Remove", "移除")}
+                >
+                  <Icon name="minus" size={15} tone={removeMode() ? "destructive" : "muted-foreground"} />
+                </View>
+                <Text class={`${uiType("xs")} ${removeMode() ? "text-destructive" : "text-muted-foreground"}`}>
+                  {removeMode() ? tr("Done", "完成") : tr("Remove", "移除")}
+                </Text>
+              </View>
+            </If>
+          </View>
+          <If when={adding() && addCandidates().length > 0}>
+            <View testID="group-member-add-list" class="gap-1 rounded-lg corner-squircle border-[0.5px] border-hairline bg-card p-1">
+              <Each of={addCandidates()} key={(persona) => persona.personaId}>
+                {(personaRef) => {
+                  const persona = personaRef();
+                  return (
+                    <View
+                      testID={`group-member-add-${persona.personaId}`}
+                      role="button"
+                      class={`flex-row items-center gap-2 rounded-md corner-squircle px-2 py-1.5 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
+                      onPress={() => {
+                        adding.set(false);
+                        void mutateMembers(`add:${persona.personaId}`, (ids) => [...ids, persona.personaId]);
+                      }}
+                    >
+                      <PersonaAvatar avatar={() => persona.avatar} coat={() => persona.coat as never} size={persona.avatar ? 22 : 17} framed={Boolean(persona.avatar)} />
+                      <Text class={`${uiType("sm")} text-foreground`}>{persona.title}</Text>
+                    </View>
+                  );
+                }}
+              </Each>
+            </View>
+          </If>
+        </View>
+      </Scroll>
+      <View class="shrink-0 border-t-[0.5px] border-hairline px-3 py-2.5">
+        <View
+          testID="group-disband-button"
+          role="button"
+          class={`h-9 flex-row items-center justify-center rounded-lg corner-squircle ${PRESS} ${FOCUS_RING} hover:bg-destructive/10`}
+          onPress={() => {
+            const current = untracked(group);
+            if (!current) return;
+            void confirmDeleteGroup(current.id, current.name).then((deleted) => {
+              if (deleted) props.close();
+            });
+          }}
+        >
+          <Text class={`${uiType("sm")} font-medium text-destructive`}>{tr("Delete Group", "删除群聊")}</Text>
+        </View>
+      </View>
+    </View>
   );
-  const memberAgents = computed(() => {
-    const g = group();
-    if (!g) return [];
-    const agentMap = new Map(agents().map((a) => [a.personaId, a] as const));
-    return g.memberPersonaIds.map((id: string) => agentMap.get(id)).filter((a): a is NonNullable<typeof a> => Boolean(a));
+}
+
+export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; isSplit?: boolean }) {
+  const splitPane = props.isSplit ?? props.pane === "split";
+  const group = () => groupById(props.groupId);
+  const visibleMessages = computed(() => (group()?.messages ?? []).filter((message) => message.role === "user" || message.role === "assistant"));
+  const surfaceVisible = () =>
+    currentView().name !== "settings" &&
+    (splitPane || (currentView().name === "group" && (currentView() as { groupId?: string }).groupId === props.groupId));
+  let frozenMessages = untracked(visibleMessages);
+  const renderedMessages = computed(() => {
+    const live = visibleMessages();
+    if (!surfaceVisible()) return frozenMessages;
+    frozenMessages = live;
+    return live;
   });
-  const addableAgents = computed(() => {
-    const currentIds = new Set(group()?.memberPersonaIds ?? []);
-    return agents().filter((a) => !currentIds.has(a.personaId));
-  });
-  const memberRefs = computed<GroupMemberRef[]>(() =>
-    memberAgents().map((a) => ({ personaId: a.personaId, avatar: a.avatar, coat: a.coat })),
-  );
-  const visibleMessages = computed(() =>
-    (group()?.messages ?? []).filter((msg) => {
-      const text = msg.text.trim();
-      return text.length > 0 && text !== "<pipi-noop/>" && !text.startsWith("[Group:");
-    }),
-  );
+  const drawerOpen = signal(false);
+  const paneWidth = signal(0);
+  const composerHeight = signal(0);
+  const mentionIndex = signal(0);
+  const error = signal("");
+  const prose = allocateProseConversation();
+  cleanup(() => evictProseConversation(prose));
+  let scroller: ScrollRef | undefined;
+  let composerInput: InputRef | undefined;
 
   effect(() => {
     const current = group();
     if (current && current.unreadCount > 0) void markGroupReadAction(props.groupId).catch(() => {});
   });
 
-  // Exit remove mode automatically once down to 2 members.
+  const sendError = computed(() => {
+    void group();
+    void renderedMessages();
+    return error();
+  });
+  const responding = computed(() => Boolean(group()?.respondingPersonaId));
+  const contentWidth = computed(() => Math.max(0, paneWidth() - 48));
+  const docked = computed(() => drawerOpen() && !splitPane && paneWidth() >= 820);
+
+  const scrollEnd = (animated = true) => {
+    queueMicrotask(() => scroller?.scrollToEnd({ animated }));
+  };
   effect(() => {
-    if ((group()?.memberPersonaIds.length ?? 0) <= 2 && removeMode()) {
-      removeMode.set(false);
-    }
+    void renderedMessages().length;
+    void responding();
+    void composerHeight();
+    scrollEnd(true);
   });
 
-  const mentionMembers = computed(() => {
-    const q = mentionQuery();
-    if (q === undefined) return [];
-    const lower = q.toLowerCase();
-    return memberAgents().filter((a) => a.title.toLowerCase().includes(lower) || a.personaId.includes(lower));
-  });
-
-  const openMemberChat = (personaId: string) => {
-    void ensurePersonalAgent(personaId).then((daemonId) => {
-      if (daemonId) openDaemonSessionTab(daemonId, { newTab: false });
-    });
+  const composerText = signal("");
+  const composerFiles = signal<FileAttachment[]>([]);
+  const focusTick = signal(0);
+  const sending = signal(false);
+  const removeFileAttachmentLocal = (path: string) => composerFiles.update((list) => list.filter((file) => file.path !== path));
+  const attachLocalPathLocal = async (filePath: string): Promise<boolean> => {
+    const clean = filePath.trim();
+    if (!clean) return false;
+    const name = clean.split(/[\\/]/).pop() || clean;
+    composerFiles.update((list) => (list.some((file) => file.path === clean) ? list : [...list, { path: clean, name, kind: "file" }]));
+    return true;
+  };
+  const pickFile = async () => {
+    const picked = await backend().pickFile?.(tr("Attach file", "添加文件")).catch(() => undefined);
+    if (picked) await attachLocalPathLocal(picked);
+  };
+  const clearComposer = () => {
+    composerText.set("");
+    composerFiles.set([]);
   };
 
-  const handleSend = async () => {
-    const text = composerText().trim();
+  const doSend = async (text: string) => {
+    const body = text.trim();
     const files = composerFiles();
-    if ((!text && files.length === 0) || sending()) return;
+    const attachments = files.map((file) => file.path);
+    if (!body && !attachments.length) return;
+    if (sending()) return;
+    error.set("");
     sending.set(true);
-    const mentions = parseMentions(text, memberAgents());
-    const attachmentPaths = files.map((f) => f.path).filter(Boolean);
+    const mentions = parseMentions(body, groupMembers(untracked(group)));
     try {
-      await sendGroupMessageAction(
-        props.groupId,
-        text,
-        mentions.length > 0 ? mentions : undefined,
-        attachmentPaths.length > 0 ? attachmentPaths : undefined,
-      );
-      composerText.set("");
-      composerFiles.set([]);
-      mentionQuery.set(undefined);
+      await sendGroupMessageAction(props.groupId, body, mentions.length ? mentions : undefined, attachments.length ? attachments : undefined);
+      clearComposer();
+      scrollEnd(true);
+    } catch (cause) {
+      error.set(cause instanceof Error ? cause.message : String(cause));
     } finally {
       sending.set(false);
     }
   };
-
-  const attachLocalPath = async (filePath: string): Promise<boolean> => {
-    const clean = filePath.trim();
-    if (!clean) return false;
-    const name = clean.split(/[\\/]/).pop() || clean;
-    composerFiles.update((prev) => (prev.some((f) => f.path === clean) ? prev : [...prev, { path: clean, name, kind: "file" }]));
-    return true;
-  };
-
-  const pickFile = async () => {
-    const pick = backend().pickFile;
-    if (!pick) return;
-    try {
-      const picked = await pick(tr("Attach file", "添加文件"));
-      if (picked) await attachLocalPath(picked);
-    } catch {}
-  };
-
-  const handleComposerInput = (text: string) => {
-    composerText.set(text);
-    const at = text.lastIndexOf("@");
-    if (at >= 0) {
-      const tail = text.slice(at + 1);
-      if (!/[\n\r]/.test(tail) && tail.length <= 32) mentionQuery.set(tail);
-      else mentionQuery.set(undefined);
-    } else mentionQuery.set(undefined);
-  };
-
-  const insertMention = (personaId: string) => {
-    const agent = memberAgents().find((m) => m.personaId === personaId);
-    if (!agent) return;
-    const text = composerText();
-    const at = text.lastIndexOf("@");
-    composerText.set(`${at >= 0 ? text.slice(0, at) : text}@${agent.title} `);
-    mentionQuery.set(undefined);
-    focusTick.update((n) => n + 1);
-  };
+  const handleSend = async () => doSend(composerText());
 
   const composerStore: ComposerStore = {
-    isActive: () => {
-      if (isSplit) {
-        const target = splitTarget();
-        return target?.kind === "group" && target.groupId === props.groupId;
-      }
-      return currentView().name === "group" && (currentView() as any).groupId === props.groupId;
-    },
-    isFocused: () => {
-      const active = isSplit
-        ? splitTarget()?.kind === "group" && (splitTarget() as any).groupId === props.groupId
-        : currentView().name === "group" && (currentView() as any).groupId === props.groupId;
-      return active && (!isSplitOpen() || focusedPane() === pane);
-    },
+    isActive: surfaceVisible,
+    isFocused: surfaceVisible,
     draft: composerText,
-    setDraft: handleComposerInput,
+    setDraft: (value) => composerText.set(value),
     attachments: () => [],
     addAttachment: () => undefined,
     removeAttachment: () => undefined,
     files: composerFiles,
-    attachLocalPath,
-    removeFileAttachment: (path) => composerFiles.update((prev) => prev.filter((f) => f.path !== path)),
+    attachLocalPath: attachLocalPathLocal,
+    removeFileAttachment: removeFileAttachmentLocal,
     pickFile,
     docs: () => [],
     attachDocPath: async () => undefined,
@@ -200,10 +596,10 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split" }
     hasModel: () => true,
     visionSupported: () => false,
     running: sending,
-    working: () => false,
+    working: responding,
     agentName: () => group()?.name ?? "",
     personaName: () => group()?.name,
-    placeholder: () => tr("Message group", "给群组发消息"),
+    placeholder: () => tr("Message group", "给群聊发消息"),
     disableDocMention: true,
     slashCommands: () => [],
     pendingDialog: () => undefined,
@@ -212,415 +608,239 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split" }
     send: handleSend,
     stop: async () => undefined,
     inputTestID: "group-composer-input",
-    inputLabel: tr("Message group", "给群组发消息"),
+    inputLabel: tr("Message group", "给群聊发消息"),
     sendTestID: "group-send",
     autoFocus: true,
   };
 
-  const toggleDrawer = () => {
-    if (drawerOpen()) {
-      drawerOpen.set(false);
-      addPickerOpen.set(false);
-      removeMode.set(false);
-      return;
-    }
-    draftName.set(group()?.name ?? "");
-    addPickerOpen.set(false);
-    removeMode.set(false);
-    memberError.set(undefined);
-    drawerOpen.set(true);
+  const mentionQuery = computed(() => {
+    const match = composerText().match(/@([^\s@]*)$/);
+    return match ? (match[1] ?? "") : null;
+  });
+  const mentionCandidates = computed(() => {
+    const query = mentionQuery();
+    if (query === null) return [];
+    const lower = query.toLowerCase();
+    return groupMembers(group()).filter((member) => !lower || member.title.toLowerCase().includes(lower) || member.personaId.toLowerCase().includes(lower)).slice(0, 6);
+  });
+  const mentionOpen = computed(() => mentionQuery() !== null && mentionCandidates().length > 0);
+  effect(() => {
+    if (!mentionOpen()) mentionIndex.set(0);
+    else if (mentionIndex() >= mentionCandidates().length) mentionIndex.set(0);
+  });
+  const insertMention = (personaId: string) => {
+    const member = groupMembers(untracked(group)).find((candidate) => candidate.personaId === personaId);
+    if (!member) return;
+    composerText.update((text) => text.replace(/@([^\s@]*)$/, `@${member.title} `));
+    composerInput?.focus();
+  };
+  effect(() => {
+    if (!mentionOpen()) return;
+    cleanup(keymap.bind("escape", () => composerInput?.focus(), { when: "always" }));
+  });
+
+  const toggleDrawer = () => drawerOpen.set(!untracked(drawerOpen));
+  effect(() => {
+    cleanup(keymap.bind("mod+shift+i", toggleDrawer));
+  });
+  effect(() => {
+    if (!drawerOpen() || docked()) return;
+    cleanup(keymap.bind("escape", () => drawerOpen.set(false), { when: "always" }));
+  });
+  cleanup(() => composerText.set(""));
+
+  const openMenu = (position: { x: number; y: number }) => {
+    const current = untracked(group);
+    if (!current) return;
+    const items: MenuItem[] = [
+      {
+        label: tr("Rename…", "重命名…"),
+        onSelect: () => {
+          drawerOpen.set(true);
+          queueMicrotask(() => composerInput?.focus());
+        },
+      },
+      { type: "separator" },
+      {
+        label: tr("Delete Group…", "删除群聊…"),
+        destructive: true,
+        onSelect: () => {
+          void confirmDeleteGroup(current.id, current.name).then((confirmed) => {
+            if (confirmed) void deleteGroupAction(current.id);
+          });
+        },
+      },
+    ];
+    void Menu.popup(items, position);
   };
 
-  const addMember = async (personaId: string) => {
-    const current = group();
-    if (!current || busyMembers() || current.memberPersonaIds.includes(personaId)) return;
-    busyMembers.set(true);
-    memberError.set(undefined);
-    try {
-      await updateGroupAction(current.id, { memberPersonaIds: [...current.memberPersonaIds, personaId] });
-      if (addableAgents().length === 0) addPickerOpen.set(false);
-    } catch (error) {
-      memberError.set(error instanceof Error ? error.message : String(error));
-    } finally {
-      busyMembers.set(false);
-    }
-  };
-
-  const removeMember = async (personaId: string) => {
-    const current = group();
-    if (!current || busyMembers() || current.memberPersonaIds.length <= 2) return;
-    const next = current.memberPersonaIds.filter((id) => id !== personaId);
-    if (next.length < 2) return;
-    busyMembers.set(true);
-    memberError.set(undefined);
-    try {
-      await updateGroupAction(current.id, { memberPersonaIds: next });
-    } catch (error) {
-      memberError.set(error instanceof Error ? error.message : String(error));
-    } finally {
-      busyMembers.set(false);
-    }
-  };
-
-  const nameDirty = () => {
-    const trimmed = draftName().trim();
-    return trimmed.length > 0 && trimmed !== (group()?.name ?? "");
-  };
-
-  const saveName = async () => {
-    const current = group();
-    const trimmed = draftName().trim();
-    if (!current || !trimmed || trimmed === current.name || busyMembers()) return;
-    busyMembers.set(true);
-    memberError.set(undefined);
-    try {
-      await updateGroupAction(current.id, { name: trimmed });
-    } catch (error) {
-      memberError.set(error instanceof Error ? error.message : String(error));
-    } finally {
-      busyMembers.set(false);
-    }
-  };
-
-  const disbandGroup = async () => {
-    const current = group();
-    if (!current || busyMembers()) return;
-    busyMembers.set(true);
-    try {
-      const deleted = await confirmDeleteGroup(current.id, current.name);
-      if (deleted) drawerOpen.set(false);
-    } finally {
-      busyMembers.set(false);
-    }
-  };
-
-  const headerLeadingPad = () => (!isSplit && platform.os === "macos" && !sidebarOpen() ? "pl-20 pr-4" : "px-5");
-  const headerTitle = () => {
-    const g = group();
-    if (!g) return "";
-    return `${g.name} (${g.memberPersonaIds.length})`;
-  };
-
-  return (
-    <If
-      when={Boolean(group())}
-      else={
-        <View class="flex-1 items-center justify-center bg-background" testID="group-chat-missing">
-          <Text class={`${uiType("sm")} text-muted-foreground`}>{tr("Group not found", "未找到群组")}</Text>
-        </View>
+  const messageRows = () => {
+    const rows: Array<{ type: "time"; id: string; at: number } | { type: "message"; id: string; message: GroupMessage }> = [];
+    let previous: GroupMessage | undefined;
+    for (const message of renderedMessages()) {
+      const at = validTimestamp(message.at) ?? Date.now();
+      const priorAt = previous ? validTimestamp(previous.at) : undefined;
+      const sameDay = priorAt !== undefined && isSameLocalDay(priorAt, at);
+      if (!previous || at - (priorAt ?? 0) >= GROUP_CLUSTER_MS || !sameDay) {
+        rows.push({ type: "time", id: `time:${message.id}`, at });
       }
+      rows.push({ type: "message", id: message.id, message });
+      previous = message;
+    }
+    return rows;
+  };
+
+  const transcript = (
+    <Scroll
+      ref={(node: ScrollRef | undefined) => {
+        scroller = node;
+      }}
+      testID="group-transcript"
+      class="min-h-0 flex-1"
+      contentClass="grow"
+      contentStyle={{
+        paddingTop: topVeilHeight(true) + paneTopInset(),
+        paddingBottom: Math.max(96, composerHeight() + 28),
+        paddingHorizontal: 24,
+      }}
     >
-      <View class="flex-1 flex-row bg-background" testID="group-chat">
-        <View class="min-w-0 flex-1">
-          <View
-            desktop={{ windowDrag: true }}
-            class={`h-[52px] shrink-0 flex-row items-center gap-2.5 border-b-[0.5px] border-hairline ${headerLeadingPad()}`}
-            testID="group-chat-header"
-          >
-            <If when={!isSplit && !sidebarOpen()}>
-              <View desktop={{ windowDrag: false }} class="shrink-0">
-                <BaseButton
-                  testID="group-sidebar-open"
-                  onPress={() => setSidebarOpen(true)}
-                  accessibilityLabel={tr("Show sidebar", "显示侧边栏")}
-                  class={`size-8 items-center justify-center rounded-full ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:bg-accent`}
-                >
-                  <Icon name="sidebar" size={16} tone="muted-foreground" />
-                </BaseButton>
+      <Each of={messageRows()} key={(row) => row.id}>
+        {(rowRef) => {
+          const row = rowRef();
+          if (row.type === "time") {
+            const now = Date.now();
+            const lang = activeLanguage();
+            const idx = messageRows().findIndex((candidate) => candidate.id === row.id);
+            const priorTime = idx > 0 ? messageRows().slice(0, idx).reverse().find((candidate) => candidate.type === "time") : undefined;
+            const sameDayOmit = priorTime?.type === "time" && isSameLocalDay(priorTime.at, row.at);
+            return (
+              <View class="items-center pb-2 pt-4">
+                <Text class={`text-center ${uiType("xs")} font-medium text-subtle`}>{conversationTime(row.at, now, lang, sameDayOmit)}</Text>
               </View>
-            </If>
-            <View class="shrink-0">
-              <GroupAvatar members={memberRefs()} size={28} testID="group-chat-avatar" />
-            </View>
-            <Text class={`min-w-0 flex-1 truncate ${uiType("base")} font-semibold text-foreground`}>
-              {headerTitle()}
-            </Text>
-            <View desktop={{ windowDrag: false }} class="shrink-0 flex-row items-center gap-1">
-              <BaseButton
-                testID="group-manage-button"
-                onPress={toggleDrawer}
-                accessibilityLabel={tr("Group info", "群聊信息")}
-                class={`size-8 items-center justify-center rounded-full ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} ${drawerOpen() ? "bg-accent" : "hover:bg-accent"}`}
-              >
-                <Icon name="info" size={16} tone={drawerOpen() ? "brand-text" : "muted-foreground"} />
-              </BaseButton>
-              <If when={isSplit}>
-                <BaseButton
-                  testID="group-split-close"
-                  onPress={closeSplit}
-                  accessibilityLabel={tr("Close split", "关闭分屏")}
-                  class={`size-8 items-center justify-center rounded-full ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:bg-accent`}
-                >
-                  <Icon name="x" size={16} tone="muted-foreground" />
-                </BaseButton>
-              </If>
-            </View>
-          </View>
+            );
+          }
+          return <GroupTimelineMessage message={row.message} messages={renderedMessages} prose={prose} />;
+        }}
+      </Each>
+      <If when={responding() && surfaceVisible()}>
+        <GroupTypingRow groupId={props.groupId} />
+      </If>
+      <View class="h-2" />
+    </Scroll>
+  );
 
-          <Scroll class="min-h-0 flex-1" testID="group-chat-timeline" contentClass="grow px-5 py-5">
-            <If when={visibleMessages().length > 0}>
-              <View class="mx-auto w-full max-w-[740px] gap-2.5">
-                <Each of={visibleMessages()} key={(msg) => msg.id}>
-                  {(msgRef) => {
-                    const msg = msgRef();
-                    const isUser = msg.role === "user";
-                    const agent = memberAgents().find((a) => a.personaId === msg.senderPersonaId);
-                    return (
-                      <View testID={`group-message-${msg.id}`} class={`flex-row items-end gap-2 ${isUser ? "flex-row-reverse" : ""}`}>
-                        {!isUser ? (
-                          <BaseButton
-                            onPress={msg.senderPersonaId ? () => openMemberChat(msg.senderPersonaId!) : undefined}
-                            class={`shrink-0 overflow-hidden rounded-full ${PRESS}`}
-                          >
-                            <PersonaAvatar
-                              avatar={agent?.avatar}
-                              coat={agent?.coat}
-                              size={28}
-                              framed
-                              testID={`group-message-avatar-${msg.senderPersonaId ?? "unknown"}`}
-                            />
-                          </BaseButton>
-                        ) : null}
-                        <View class={`max-w-[72%] gap-0.5 ${isUser ? "items-end" : "items-start"}`}>
-                          {!isUser && msg.senderName ? (
-                            <BaseButton
-                              onPress={msg.senderPersonaId ? () => openMemberChat(msg.senderPersonaId!) : undefined}
-                              class={`px-1 ${PRESS}`}
-                            >
-                              <Text class={`${uiType("xs")} text-muted-foreground`}>{msg.senderName}</Text>
-                            </BaseButton>
-                          ) : null}
-                          <View class={`rounded-[18px] px-3.5 py-2 ${isUser ? "bg-brand" : "border-[0.5px] border-hairline bg-card"}`}>
-                            <Text class={`${uiType("base")} leading-[20px] ${isUser ? "text-brand-foreground" : "text-foreground"}`}>
-                              {msg.text}
-                            </Text>
-                          </View>
-                        </View>
-                      </View>
-                    );
-                  }}
-                </Each>
-              </View>
-            </If>
-          </Scroll>
-
-          <View class="shrink-0" testID="group-chat-composer">
-            <If when={mentionQuery() !== undefined && mentionMembers().length > 0}>
-              <View class="px-6">
-                <View
-                  class={`${chatStage(true)} mb-2 gap-0.5 rounded-xl corner-squircle border-[0.5px] border-hairline bg-card p-1`}
-                  testID="group-mention-popover"
-                >
-                  <Each of={mentionMembers()} key={(agent) => agent.personaId}>
-                    {(agentRef) => {
-                      const agent = agentRef();
-                      return (
-                        <BaseButton
-                          testID={`group-mention-${agent.personaId}`}
-                          class={`flex-row items-center gap-2 rounded-lg px-2 py-1.5 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
-                          onPress={() => insertMention(agent.personaId)}
-                        >
-                          <View class="size-5 shrink-0 overflow-hidden rounded-full">
-                            <PersonaAvatar avatar={agent.avatar} coat={agent.coat} size={20} still />
-                          </View>
-                          <Text class={`shrink-0 ${uiType("sm")} font-medium text-foreground`}>{agent.title}</Text>
-                        </BaseButton>
-                      );
-                    }}
-                  </Each>
-                </View>
-              </View>
-            </If>
-            <Composer store={composerStore} personaName={() => group()?.name} />
-          </View>
+  const header = (
+    <View testID="group-top-chrome" desktop={{ windowDrag: true }} class="pointer-events-none absolute inset-x-0 top-0 z-40" style={{ height: topVeilHeight(true) + paneTopInset() }}>
+      <HeaderBand show={Boolean(wallpaper())} height={topVeilHeight(true) + paneTopInset()} />
+      <GroupHeaderIdentity groupId={props.groupId} isSplit={splitPane} onPress={toggleDrawer} />
+      <View class="absolute inset-x-0 top-0 flex-row items-start justify-between px-4" style={{ paddingTop: paneTopInset() + 4 }}>
+        <View class="w-20 items-start">
+          <If when={!splitPane && !sidebarOpen()}>
+            <GlassCircle testID="group-sidebar-open" icon="sidebar" label={tr("Show Sidebar", "显示侧边栏")} shortcut="mod+b" onPress={() => setSidebarOpen(true)} />
+          </If>
         </View>
+        <View class="flex-row items-center gap-2">
+          <GlassCircle testID="group-info-button" icon="info" label={tr("Group info", "群聊信息")} shortcut="mod+shift+i" onPress={toggleDrawer} />
+          <If when={splitPane}>
+            <GlassCircle testID="group-split-close" icon="x" label={tr("Close Split", "关闭分屏")} onPress={() => closeSplit()} />
+          </If>
+        </View>
+      </View>
+    </View>
+  );
 
-        <If when={drawerOpen()}>
-          <View
-            testID="group-member-manager"
-            class="w-[268px] shrink-0 flex-col border-l-[0.5px] border-hairline bg-sidebar/55"
-          >
-            <View desktop={{ windowDrag: true }} class="h-[52px] shrink-0 flex-row items-center justify-between px-4">
-              <Text class={`${uiType("sm")} font-semibold text-foreground`}>{tr("Group info", "群聊信息")}</Text>
-              <View desktop={{ windowDrag: false }}>
-                <BaseButton
-                  testID="group-drawer-close"
-                  onPress={toggleDrawer}
-                  accessibilityLabel={tr("Close", "关闭")}
-                  class={`size-6 items-center justify-center rounded-md ${PRESS} ${FOCUS_RING} hover:bg-accent`}
-                >
-                  <Icon name="x" size={12} tone="muted-foreground" />
-                </BaseButton>
-              </View>
-            </View>
-
-            <Scroll class="min-h-0 flex-1" contentClass="gap-5 px-4 pb-5 pt-1">
-              <View class="gap-2.5">
-                <View class="flex-row flex-wrap gap-x-2 gap-y-3">
-                  <Each of={memberAgents()} key={(agent) => agent.personaId}>
-                    {(agentRef) => {
-                      const agent = agentRef();
-                      const pid = agent.personaId;
-                      return (
-                        <View class="relative w-[52px] items-center gap-1">
-                          <BaseButton
-                            testID={`group-open-persona-${pid}`}
-                            onPress={() => {
-                              if (removeMode()) void removeMember(pid);
-                              else openMemberChat(pid);
-                            }}
-                            accessibilityLabel={
-                              removeMode()
-                                ? tf("Remove {persona}", "移除 {persona}", { persona: agent.title })
-                                : tf("Message {persona}…", "给 {persona} 发消息…", { persona: agent.title })
-                            }
-                            class={`size-10 items-center justify-center overflow-hidden rounded-full bg-sunken ${PRESS} ${PRESS_SCALE} ${FOCUS_RING}`}
-                          >
-                            <PersonaAvatar avatar={agent.avatar} coat={agent.coat} size={40} still />
-                          </BaseButton>
-                          <If when={removeMode()}>
-                            <BaseButton
-                              testID={`group-member-remove-${pid}`}
-                              disabled={busyMembers()}
-                              onPress={() => void removeMember(pid)}
-                              accessibilityLabel={tf("Remove {persona}", "移除 {persona}", { persona: agent.title })}
-                              class={`absolute right-0.5 top-0 size-4 items-center justify-center rounded-full bg-destructive ${PRESS} disabled:opacity-40`}
-                            >
-                              <Icon name="x" size={9} tone="brand-foreground" />
-                            </BaseButton>
-                          </If>
-                          <Text class={`w-full truncate text-center ${uiType("2xs")} text-muted-foreground`}>{agent.title}</Text>
-                        </View>
-                      );
-                    }}
-                  </Each>
-
-                  <If when={addableAgents().length > 0}>
-                    <View class="w-[52px] items-center gap-1">
-                      <BaseButton
-                        testID="group-add-member-button"
-                        onPress={() => {
-                          removeMode.set(false);
-                          addPickerOpen.set(!addPickerOpen());
-                        }}
-                        accessibilityLabel={tr("Add members", "添加成员")}
-                        class={`size-10 items-center justify-center rounded-full border-[1px] border-hairline-hover ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} ${addPickerOpen() ? "bg-accent" : "hover:bg-accent/60"}`}
-                        style={{ borderStyle: "dashed" }}
-                      >
-                        <Icon name="plus" size={16} tone="muted-foreground" />
-                      </BaseButton>
-                      <Text class={`w-full truncate text-center ${uiType("2xs")} text-subtle`}>{tr("Add", "添加")}</Text>
-                    </View>
-                  </If>
-
-                  <If when={memberAgents().length > 2}>
-                    <View class="w-[52px] items-center gap-1">
-                      <BaseButton
-                        testID="group-remove-mode-button"
-                        onPress={() => {
-                          addPickerOpen.set(false);
-                          removeMode.set(!removeMode());
-                        }}
-                        accessibilityLabel={tr("Remove", "移除")}
-                        class={`size-10 items-center justify-center rounded-full border-[1px] ${removeMode() ? "border-destructive/60 bg-destructive/10" : "border-hairline-hover hover:bg-accent/60"} ${PRESS} ${PRESS_SCALE} ${FOCUS_RING}`}
-                        style={{ borderStyle: "dashed" }}
-                      >
-                        <Icon name="minus" size={16} tone={removeMode() ? "destructive" : "muted-foreground"} />
-                      </BaseButton>
-                      <Text class={`w-full truncate text-center ${uiType("2xs")} ${removeMode() ? "text-destructive" : "text-subtle"}`}>
-                        {removeMode() ? tr("Done", "完成") : tr("Remove", "移除")}
-                      </Text>
-                    </View>
-                  </If>
-                </View>
-
-                <If when={addPickerOpen() && addableAgents().length > 0}>
-                  <View
-                    testID="group-add-picker"
-                    class="gap-0.5 rounded-xl corner-squircle border-[0.5px] border-hairline bg-card p-1"
-                  >
-                    <Each of={addableAgents()} key={(agent) => agent.personaId}>
-                      {(agentRef) => {
-                        const agent = agentRef();
-                        return (
-                          <BaseButton
-                            testID={`group-member-toggle-${agent.personaId}`}
-                            disabled={busyMembers()}
-                            onPress={() => void addMember(agent.personaId)}
-                            accessibilityLabel={agent.title}
-                            class={`${uiHeight(32)} flex-row items-center gap-2 rounded-lg px-2 ${PRESS} ${FOCUS_RING} hover:bg-accent disabled:opacity-40`}
-                          >
-                            <View class="size-5 shrink-0 overflow-hidden rounded-full">
-                              <PersonaAvatar avatar={agent.avatar} coat={agent.coat} size={20} still />
-                            </View>
-                            <Text class={`min-w-0 flex-1 truncate ${uiType("sm")} text-foreground`}>{agent.title}</Text>
-                            <Icon name="plus" size={12} tone="subtle" />
-                          </BaseButton>
-                        );
-                      }}
-                    </Each>
-                  </View>
-                </If>
-              </View>
-
-              <View class="gap-1.5 border-t-[0.5px] border-hairline pt-4">
-                <Text class={`${uiType("xs")} text-subtle`}>{tr("Group name", "群组名称")}</Text>
-                <View class="flex-row items-center gap-1.5">
-                  <Input
-                    testID="group-rename-input"
-                    value={draftName()}
-                    onChange={({ value }) => {
-                      draftName.set(value);
-                      memberError.set(undefined);
-                    }}
-                    onSubmit={() => void saveName()}
-                    onBlur={() => {
-                      if (nameDirty()) void saveName();
-                    }}
-                    autoCorrect={false}
-                    autoCapitalize="none"
-                    accessibilityLabel={tr("Group name", "群组名称")}
-                    class={`min-w-0 flex-1 rounded-lg corner-squircle px-2.5 ${FIELD_SURFACE} ${FOCUS_RING} ${uiHeight(30)} ${uiType("sm")} text-foreground caret-brand`}
-                  />
-                  <If when={nameDirty()}>
-                    <BaseButton
-                      testID="group-save-members"
-                      disabled={busyMembers()}
-                      onPress={() => void saveName()}
-                      accessibilityLabel={tr("Save", "保存")}
-                      class={`${uiHeight(30)} shrink-0 items-center justify-center rounded-lg corner-squircle bg-primary px-2.5 ${PRESS} ${FOCUS_RING} hover:bg-primary/90 disabled:opacity-40`}
-                    >
-                      <Text class={`${uiType("xs")} font-medium text-primary-foreground`}>{tr("Save", "保存")}</Text>
-                    </BaseButton>
-                  </If>
-                </View>
-              </View>
-
-              {memberError() ? <Text class={`${uiType("xs")} text-destructive`}>{memberError()}</Text> : null}
-            </Scroll>
-
-            <View class="shrink-0 border-t-[0.5px] border-hairline p-3">
-              <BaseButton
-                testID="group-disband-button"
-                disabled={busyMembers()}
-                onPress={() => void disbandGroup()}
-                accessibilityLabel={tr("Disband group", "解散群组")}
-                class={`${uiHeight(32)} w-full items-center justify-center rounded-lg ${PRESS} ${FOCUS_RING} hover:bg-destructive/10 disabled:opacity-40`}
+  const mentionPopup = (
+    <If when={mentionOpen()}>
+      <View class={`absolute bottom-full left-2 right-2 z-30 mb-2 overflow-hidden rounded-xl corner-squircle ${POPUP}`} style={glassDuringResize(PLATFORM_GLASS_REGULAR)}>
+        <Each of={mentionCandidates()} key={(member) => member.personaId}>
+          {(memberRef, index) => {
+            const member = memberRef();
+            const selected = () => mentionIndex() === index();
+            return (
+              <View
+                testID={`group-mention-${member.personaId}`}
+                role="button"
+                class={`flex-row items-center gap-2 px-3 py-2 ${PRESS} ${selected() ? "bg-accent" : "hover:bg-accent/60"}`}
+                onPress={() => insertMention(member.personaId)}
               >
-                <Text class={`${uiType("sm")} text-destructive`}>{tr("Disband group", "解散群组")}</Text>
-              </BaseButton>
-            </View>
-          </View>
-        </If>
+                <PersonaAvatar avatar={() => member.avatar} coat={() => member.coat as never} size={member.avatar ? 22 : 17} framed={Boolean(member.avatar)} />
+                <Text class={`${uiType("sm")} text-foreground`}>{member.title}</Text>
+                <Text class={`${uiType("xs")} text-subtle`}>@{member.personaId}</Text>
+              </View>
+            );
+          }}
+        </Each>
       </View>
     </If>
   );
-}
 
-function parseMentions(text: string, members: ReadonlyArray<{ personaId: string; title: string }>): string[] {
-  const mentions: string[] = [];
-  for (const member of members) {
-    if (text.includes(`@${member.title}`) || text.includes(`@${member.personaId}`)) mentions.push(member.personaId);
-  }
-  return mentions;
+  const composerLayer = (
+    <View class="pointer-events-none absolute inset-x-0 bottom-0 z-30">
+      <View class="relative px-0 pb-3">
+        {mentionPopup}
+        <View
+          class="pointer-events-auto relative"
+          onLayout={(e) => composerHeight.set(e.bounds.size.height + 12)}
+          onKeyDown={(e) => {
+            if (!mentionOpen()) return;
+            const count = untracked(mentionCandidates).length;
+            if (!count) return;
+            if (e.key === "ArrowDown") mentionIndex.update((index) => (index + 1) % count);
+            else if (e.key === "ArrowUp") mentionIndex.update((index) => (index - 1 + count) % count);
+            else if (e.key === "Enter" || e.key === "Tab") insertMention(untracked(mentionCandidates)[untracked(mentionIndex)]?.personaId ?? "");
+            else if (e.key === "Escape") composerText.update((text) => text.replace(/@([^\s@]*)$/, ""));
+          }}
+        >
+          <Composer store={composerStore} edgePadding={splitPane ? "px-5" : "px-6"} />
+          <If when={sendError()}>
+            <View class={`${splitPane ? "px-5" : "px-6"} pt-1.5`}>
+              <Text testID="group-send-error" class={`${uiType("xs")} text-destructive`}>{sendError()}</Text>
+            </View>
+          </If>
+        </View>
+      </View>
+    </View>
+  );
+
+  const drawerBody = () => <GroupDrawerContent groupId={props.groupId} close={() => drawerOpen.set(false)} />;
+  const dockedDrawer = (
+    <If when={docked()}>
+      <View testID="group-info-drawer-docked" class="h-full w-[272px] shrink-0 border-l border-border bg-background">
+        {drawerBody()}
+      </View>
+    </If>
+  );
+  const overlayDrawer = (
+    <If when={drawerOpen() && !docked()}>
+      <View class="absolute inset-0 z-50">
+        <View testID="group-drawer-backdrop" class="absolute inset-0" onPress={() => drawerOpen.set(false)} />
+        <View
+          testID="group-info-drawer"
+          class="absolute bottom-0 right-0 top-0 w-[272px] border-l-[0.5px] border-hairline bg-popover/56 shadow-popover dark:bg-popover/54"
+          style={{ paddingTop: paneTopInset(), ...(glassDuringResize(GLASS_REGULAR) ?? {}) }}
+        >
+          {drawerBody()}
+        </View>
+      </View>
+    </If>
+  );
+
+  return (
+    <LayerActive.Provider value={surfaceVisible}>
+    <View
+      testID="group-chat"
+      class={`flex-1 flex-row ${wallpaper() && WALLPAPER_FROST ? "bg-background/88 dark:bg-background/82" : "bg-background"}`}
+      onLayout={(e) => paneWidth.set(e.bounds.size.width)}
+      onContextMenu={(e) => openMenu(e.pagePosition)}
+    >
+      <View class="relative min-w-0 flex-1">
+        {transcript}
+        {header}
+        {composerLayer}
+        {overlayDrawer}
+      </View>
+      {dockedDrawer}
+    </View>
+    </LayerActive.Provider>
+  );
 }

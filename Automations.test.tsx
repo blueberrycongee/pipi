@@ -326,7 +326,7 @@ test("what the daemon lists is shown as it stands in the drawer: only the Super 
   await app.press("id:persona-drawer-resume");
   await app.waitUntil(() => app.count("id:persona-drawer-resume") === 0);
   await app.waitUntil(() => rowSays(app, "t_hook", "When a webhook fires"));
-  expect(rowSays(app, "t_feed", "Error")).toBe(true);
+  expect(rowSays(app, "t_feed", "HTTP 503")).toBe(true);
 
   // A failing feed says why in its detail.
   await app.press("label:Blog feed");

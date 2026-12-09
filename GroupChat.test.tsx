@@ -338,15 +338,17 @@ test("group chat works end to end on the scripted daemon", async () => {
   await app.waitFor("id:group-member-manager");
   await app.clear("id:group-rename-input");
   await app.type("id:group-rename-input", "Core Squad");
-  await app.press("id:group-save-members");
-  await app.waitFor("text:Core Squad (2)");
-  await app.press("id:group-add-member-button");
-  await app.waitFor("id:group-add-picker");
-  await app.press("id:group-member-toggle-writer");
-  await app.waitFor("text:Core Squad (3)");
+  await app.submit("id:group-rename-input");
+  await app.waitFor("text:Core Squad");
+  expect(app.count("text:Core Squad (2)")).toBe(0);
+  await app.press("id:group-member-add");
+  await app.waitFor("id:group-member-add-list");
+  await app.press("id:group-member-add-writer");
+  await app.waitFor("id:group-remove-mode-button");
   await app.press("id:group-remove-mode-button");
+  await app.waitFor("id:group-member-remove-writer");
   await app.press("id:group-member-remove-writer");
-  await app.waitFor("text:Core Squad (2)");
+  await app.waitFor("text:Core Squad");
 
   await app.waitFor("id:group-disband-button");
   await app.press("id:group-open-persona-researcher");

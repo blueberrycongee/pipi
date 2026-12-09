@@ -6,10 +6,11 @@ import type { CoatId } from "../mascot/geometry";
 import type { PersonaPresetAdoptInput } from "../pi/daemon";
 import {
   adoptPersonalAgentPreset,
+  availableAgents,
   createGroupAction,
   createPersonalAgent,
   ensurePersonalAgent,
-  openGroupChat,
+  hasProbedAgents,
   personalAgents,
   sendPersonalAgentPresetKickoff,
   setPersonalAgentAvatar,
@@ -26,10 +27,11 @@ import {
   importedBotIds,
   unimportedBots,
 } from "../store/bot-import";
+import { revealGroupChat } from "../store/split";
 import { openDaemonSessionTab } from "../store/tabs";
 import { Icon } from "../ui/Icon";
 import { FloatingLayer } from "../ui/motion";
-import { FIELD_SURFACE, FOCUS_RING, PRESS } from "../ui/styles";
+import { FOCUS_RING, PRESS } from "../ui/styles";
 import { uiHeight, uiType } from "../ui/typography";
 import { BotImportEmpty, BotImportList } from "./BotImportList";
 import {
@@ -64,6 +66,7 @@ interface Row extends CreateRow {
 const PANEL_W = 720;
 const PANEL_H = 548;
 const PREVIEW_W = 264;
+const BLANK_SATELLITE_COATS: CoatId[] = ["shiba", "black", "border", "calico"];
 
 const caretColor = "text-foreground caret-brand";
 
@@ -223,9 +226,16 @@ export function CreateSheet() {
     importing.set(false);
   };
 
+  const back = () => {
+    backToBrowse();
+    error.set("");
+    blankValue.set(undefined);
+    presetPlan.set(undefined);
+  };
+
   const escape = () => {
     if (state() === "browse") close();
-    else backToBrowse();
+    else back();
   };
 
   const open = (row: Row) => {
@@ -258,7 +268,7 @@ export function CreateSheet() {
       const groupId = await createGroupAction(name, ids, ids[0]!);
       if (groupId) {
         close();
-        openGroupChat(groupId);
+        revealGroupChat(groupId);
       } else {
         error.set(tr("The session daemon is not available", "会话守护进程不可用"));
       }
@@ -316,6 +326,10 @@ export function CreateSheet() {
   };
 
   const submit = () => {
+    if (state() === "import") {
+      void runImport();
+      return;
+    }
     if (state() === "configure") {
       if (draft()?.kind === "preset") void adoptPreset();
       else void createBlank();
@@ -330,14 +344,22 @@ export function CreateSheet() {
   };
 
   const primaryLabel = () => {
+    if (state() === "import") {
+      const count = selectedImportBots().length;
+      return count > 0 ? tf("Import {count}", "导入 {count} 个", { count }) : tr("Import", "导入");
+    }
     if (state() === "configure") return tr("Create", "创建");
     if (action() === "chat") return tr("Start chat", "开始聊天");
-    if (action() === "group") return tr("Create group", "创建群组");
+    if (action() === "group") return tr("Create group", "创建群聊");
     return tr("Continue", "继续");
   };
+  const enginesProbed = () => hasProbedAgents();
+  const hasUsableEngine = () => availableAgents().some((agent) => agent.available === true && agent.enabled !== false);
   const primaryEnabled = () => {
     if (busy()) return false;
+    if (state() === "import") return !importing() && selectedImportBots().length > 0;
     if (state() === "configure") {
+      if (!enginesProbed() || !hasUsableEngine()) return false;
       return draft()?.kind === "preset" ? Boolean(presetPlan()?.ready) : Boolean(blankValue()?.name.trim());
     }
     if (action() === "group") return Boolean(groupTitle().trim());
@@ -376,6 +398,34 @@ export function CreateSheet() {
     }
   };
 
+  const selectedImportBots = () => {
+    const chosen = new Set(importSelection());
+    return unimportedBots().filter((bot) => chosen.has(bot.key));
+  };
+
+  const runImport = async () => {
+    if (importing() || busy()) return;
+    const chosen = selectedImportBots();
+    if (!chosen.length) {
+      back();
+      return;
+    }
+    importing.set(true);
+    try {
+      const { imported } = await importDiscoveredBots(chosen);
+      if (!imported.length) return;
+      const keys = new Set(imported.map((bot) => `${bot.source}:${bot.sourceId}`));
+      const landed = personalAgents().find((persona) => {
+        const origin = persona.importedFrom;
+        return origin ? keys.has(`${origin.source}:${origin.sourceId}`) : false;
+      });
+      close();
+      if (landed) openDaemonSessionTab(landed.id);
+    } finally {
+      importing.set(false);
+    }
+  };
+
   const onKeyDown = (e: { key: string }) => {
     const key = e.key.toLowerCase();
     if (state() === "browse") {
@@ -392,10 +442,10 @@ export function CreateSheet() {
   };
 
   const recipientField = () => (
-    <View class={`mx-5 rounded-lg corner-squircle px-1.5 py-1 ${FIELD_SURFACE} ${FOCUS_RING}`}>
+    <View class="px-3 py-2">
       <View class="flex-row flex-wrap items-center gap-1" onKeyDown={onKeyDown}>
         <View class="items-center justify-center px-1">
-          <Icon name="agents" size={14} tone="subtle" />
+          <Icon name={chips().length > 0 ? "agents" : "search"} size={14} tone="subtle" />
         </View>
         {chips().map((id) => {
           const row = agents().find((candidate) => candidate.personaId === id);
@@ -423,8 +473,11 @@ export function CreateSheet() {
             focus.set("__first");
           }}
           onSubmit={() => {
-            const typed = typedRow();
-            const row = typed ?? focusedRow();
+            if (chips().length >= 1 && !query().trim()) {
+              submit();
+              return;
+            }
+            const row = focusedRow();
             if (row) open(row);
           }}
           autoCorrect={false}
@@ -436,12 +489,12 @@ export function CreateSheet() {
   );
 
   const groupNameRow = () => (
-    <View testID="create-group-name-row" class="mx-5 mt-2 flex-row items-center gap-2">
-      <Text class={`${uiType("xs")} shrink-0 text-subtle`}>{tr("Group name", "群组名称")}</Text>
+    <View testID="create-group-name-row" class="flex-row items-center gap-2 px-3 pb-2 pt-1">
+      <Text class={`${uiType("xs")} shrink-0 text-subtle`}>{tr("Group name", "群聊名称")}</Text>
       <Input
         testID="create-group-name"
         value={groupTitle()}
-        accessibilityLabel={tr("Group name", "群组名称")}
+        accessibilityLabel={tr("Group name", "群聊名称")}
         onChange={({ value }) => {
           groupNameTouched.set(true);
           groupName.set(value);
@@ -449,7 +502,7 @@ export function CreateSheet() {
         onSubmit={() => void createGroup()}
         autoCorrect={false}
         autoCapitalize="none"
-        class={`min-w-0 flex-1 border-b-[0.5px] border-hairline ${uiHeight(26)} px-1 ${uiType("sm")} ${caretColor}`}
+        class={`min-w-0 flex-1 ${uiHeight(26)} px-1 ${uiType("sm")} ${caretColor}`}
       />
     </View>
   );
@@ -468,13 +521,13 @@ export function CreateSheet() {
         accessibilityLabel={row.name}
         onPress={() => open(row)}
         onMouseEnter={() => focus.set(row.id)}
-        class={`${uiHeight(42)} w-full flex-row items-center gap-2.5 rounded-lg px-2.5 ${PRESS} ${FOCUS_RING} ${highlighted() ? "bg-accent" : "hover:bg-accent"} disabled:opacity-40`}
+        class={`${uiHeight(36)} w-full flex-row items-center gap-2.5 rounded-lg px-2.5 ${PRESS} ${FOCUS_RING} ${highlighted() ? "bg-accent" : "hover:bg-accent"} disabled:opacity-40`}
       >
         <View class={`size-6 shrink-0 items-center justify-center overflow-hidden ${row.kind === "agent" ? "rounded-full" : "rounded-lg bg-sunken"}`}>
           {row.kind === "blank" ? (
             <Icon name="plus" size={13} tone="subtle" />
           ) : (
-            <PersonaAvatar avatar={row.avatar} coat={row.coat} size={26} still />
+            <PersonaAvatar avatar={row.avatar} coat={row.coat} size={22} still />
           )}
         </View>
         <View class="min-w-0 flex-1 flex-row items-baseline gap-2 overflow-hidden">
@@ -492,9 +545,11 @@ export function CreateSheet() {
     const list = visibleRows();
     const showBlankGroup = chips().length === 0;
     return (
-      <Scroll testID="create-list" class="min-h-0 flex-1" contentClass="gap-0.5 px-3 py-2">
+      <Scroll testID="create-list" class="min-h-0 flex-1" contentClass="gap-0.5 px-2 py-1.5">
         <If when={showBlankGroup}>
-          <Text class={`px-2.5 pb-1 pt-1.5 ${uiType("xs")} text-subtle`}>{typedRow() ? tr("New", "新建") : tr("Start blank", "从零开始")}</Text>
+          <If when={Boolean(typedRow())}>
+            <Text class={`px-2.5 pb-1 pt-1.5 ${uiType("xs")} text-subtle`}>{tr("New", "新建")}</Text>
+          </If>
           {rowLabel(list[0]!)}
           <If when={filtered().presets.length > 0}>
             <Text class={`px-2.5 pb-1 pt-1.5 ${uiType("xs")} text-subtle`}>{tr("Presets", "预设")}</Text>
@@ -502,7 +557,7 @@ export function CreateSheet() {
               {(row) => rowLabel(row())}
             </Each>
           </If>
-          <Text class={`px-2.5 pb-1 pt-1.5 ${uiType("xs")} text-subtle`}>{tr("Super Agent", "Super Agent")}</Text>
+          <Text class={`px-2.5 pb-1 pt-1.5 ${uiType("xs")} text-subtle`}>{tr("Super Agents · pick 2+ for a group", "已有 Super Agent · 选 2 位以上即建群")}</Text>
         </If>
         <If when={!showBlankGroup}>
           <Text class={`px-2.5 pb-1 pt-1.5 ${uiType("xs")} text-subtle`}>{tr("Add members", "添加成员")}</Text>
@@ -540,116 +595,103 @@ export function CreateSheet() {
         busy={busy}
         onFormValue={(value) => blankValue.set(value)}
         onPlan={(plan) => presetPlan.set(plan)}
+        onSubmit={() => void adoptPreset()}
       />
     );
   };
 
-  const importView = () => {
-    const selectedBots = () => {
-      const chosen = new Set(importSelection());
-      return unimportedBots().filter((bot) => chosen.has(bot.key));
-    };
-    const runImport = async () => {
-      if (importing() || busy()) return;
-      const chosen = selectedBots();
-      if (!chosen.length) {
-        backToBrowse();
-        return;
-      }
-      importing.set(true);
-      try {
-        const { imported } = await importDiscoveredBots(chosen);
-        if (!imported.length) return;
-        const keys = new Set(imported.map((bot) => `${bot.source}:${bot.sourceId}`));
-        const landed = personalAgents().find((persona) => {
-          const origin = persona.importedFrom;
-          return origin ? keys.has(`${origin.source}:${origin.sourceId}`) : false;
-        });
-        close();
-        if (landed) openDaemonSessionTab(landed.id);
-      } finally {
-        importing.set(false);
-      }
-    };
-    return (
-      <View testID="persona-import-form" class="min-h-0 flex-1 gap-3 px-5 py-3">
-        <If
-          when={discoveredBots().length > 0}
-          else={
-            <If
-              when={!botsScanned()}
-              else={<BotImportEmpty onBack={backToBrowse} testIDPrefix="persona-import" />}
-            >
-              <View class="items-center gap-1.5 rounded-xl corner-squircle border-[0.5px] border-hairline bg-sunken px-5 py-6">
-                <Text class={`${uiType("xs")} text-subtle`}>
-                  {platform.os === "macos" ? tr("Looking around this Mac…", "正在查看这台电脑…") : tr("Looking around this computer…", "正在查看这台电脑…")}
-                </Text>
-              </View>
-            </If>
-          }
-        >
-          <BotImportList
-            bots={discoveredBots}
-            imported={importedBotIds}
-            selected={importSelection}
-            onSelectionChange={(keys) => importSelection.set(keys)}
-            scanning={botsScanning}
-            scanned={botsScanned}
-            coats={() => coatsForBots(discoveredBots())}
-            testIDPrefix="persona-import"
-            variant="dialog"
-          />
-        </If>
-        <View class="flex-row items-center justify-between gap-2">
-          <BaseButton
-            testID="persona-import-create-by-hand"
-            onPress={() => chooseBlank("")}
-            class={`${uiHeight(28)} flex-row items-center gap-1 rounded-full px-2 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
+  const importView = () => (
+    <View testID="persona-import-form" class="min-h-0 flex-1 gap-3 px-5 py-3">
+      <If
+        when={discoveredBots().length > 0}
+        else={
+          <If
+            when={!botsScanned()}
+            else={<BotImportEmpty testIDPrefix="persona-import" />}
           >
-            <Icon name="arrowLeft" size={13} tone="muted-foreground" />
-            <Text class={`${uiType("sm")} text-muted-foreground`}>{tr("Create one by hand", "手动新建")}</Text>
-          </BaseButton>
-          <BaseButton
-            testID="persona-import-submit"
-            disabled={importing() || selectedBots().length === 0}
-            onPress={() => void runImport()}
-            class={`${uiHeight(28)} flex-row items-center gap-1.5 rounded-md corner-squircle bg-primary px-3 ${PRESS} ${FOCUS_RING} disabled:opacity-40 hover:bg-primary/90`}
-          >
-            <Text class={`${uiType("sm")} font-medium text-primary-foreground`}>
-              {selectedBots().length > 0 ? tf("Import {count}", "导入 {count} 个", { count: selectedBots().length }) : tr("Import", "导入")}
-            </Text>
-          </BaseButton>
-        </View>
-      </View>
-    );
-  };
+            <View class="items-center gap-1.5 rounded-xl corner-squircle border-[0.5px] border-hairline bg-sunken px-5 py-6">
+              <Text class={`${uiType("xs")} text-subtle`}>
+                {platform.os === "macos" ? tr("Looking around this Mac…", "正在查看这台电脑…") : tr("Looking around this computer…", "正在查看这台电脑…")}
+              </Text>
+            </View>
+          </If>
+        }
+      >
+        <BotImportList
+          bots={discoveredBots}
+          imported={importedBotIds}
+          selected={importSelection}
+          onSelectionChange={(keys) => importSelection.set(keys)}
+          scanning={botsScanning}
+          scanned={botsScanned}
+          coats={() => coatsForBots(discoveredBots())}
+          testIDPrefix="persona-import"
+          variant="dialog"
+        />
+      </If>
+    </View>
+  );
 
   const width = () => Math.min(PANEL_W, Math.max(320, windowSize().width - 32));
   const height = () => Math.min(PANEL_H, Math.max(360, windowSize().height - 32));
   const previewWidth = () => (windowSize().width < 760 ? 200 : PREVIEW_W);
 
-  const previewPane = () => (
-    <View testID="create-preview" class="items-center justify-center gap-3.5 bg-sunken px-5 py-7" style={{ width: previewWidth() }}>
-      <View class="size-28 items-center justify-center overflow-hidden rounded-[30px]">
-        <If
-          when={!preview().members}
-          else={<GroupAvatar members={preview().members ?? []} size={112} testID="create-preview-group" />}
-        >
-          <PersonaAvatar avatar={preview().avatar} coat={preview().coat} size={112} mood="happy" testID="create-preview-avatar" />
-        </If>
+  const previewPane = () => {
+    const blankCluster = () => state() === "browse" && chips().length === 0 && focusedRow()?.id === "blank" && !preview().members;
+    const satellitePositions = [
+      { left: 8, top: 8 },
+      { right: 8, top: 8 },
+      { left: 8, bottom: 8 },
+      { right: 8, bottom: 8 },
+    ] as const;
+    return (
+      <View testID="create-preview" class="p-3" style={{ width: previewWidth() }}>
+        <View class="min-h-0 flex-1 items-center justify-center gap-3.5 rounded-2xl corner-squircle border-[0.5px] border-hairline/70 bg-sunken px-4 py-5 dark:bg-sunken/80">
+          <View class="relative size-[108px] items-center justify-center overflow-hidden rounded-[30px] corner-squircle border-[0.5px] border-hairline bg-card shadow-raised">
+            <If
+              when={!blankCluster()}
+              else={
+                <View testID="create-preview-blank-cluster" class="absolute inset-0">
+                  {BLANK_SATELLITE_COATS.map((coat, index) => (
+                    <View class="absolute size-7 items-center justify-center" style={satellitePositions[index]}>
+                      <PersonaAvatar coat={coat} size={23} still />
+                    </View>
+                  ))}
+                  <View class="absolute inset-0 items-center justify-center">
+                    <PersonaAvatar coat={preview().coat} size={54} mood="happy" testID="create-preview-avatar" />
+                  </View>
+                </View>
+              }
+            >
+              <If
+                when={!preview().members}
+                else={<GroupAvatar members={preview().members ?? []} size={92} testID="create-preview-group" />}
+              >
+                <PersonaAvatar
+                  avatar={preview().avatar}
+                  coat={preview().coat}
+                  size={preview().avatar ? 108 : 78}
+                  mood="happy"
+                  framed={Boolean(preview().avatar)}
+                  testID="create-preview-avatar"
+                />
+              </If>
+            </If>
+          </View>
+          {preview().name ? (
+            <Text testID="create-preview-name" class={`text-center ${preview().name.length > 10 ? uiType("lg") : uiType("xl")} font-semibold text-foreground`}>
+              {preview().name}
+            </Text>
+          ) : null}
+          {preview().line ? <Text class={`max-w-52 text-center ${uiType("sm")} leading-relaxed text-muted-foreground`}>{preview().line}</Text> : null}
+          {preview().meta ? <Text class={`text-center ${uiType("xs")} text-subtle`}>{preview().meta}</Text> : null}
+        </View>
       </View>
-      {preview().name ? (
-        <Text testID="create-preview-name" class={`text-center ${uiType("xl")} font-semibold text-foreground`}>
-          {preview().name}
-        </Text>
-      ) : null}
-      {preview().line ? <Text class={`max-w-52 text-center ${uiType("sm")} leading-relaxed text-muted-foreground`}>{preview().line}</Text> : null}
-      {preview().meta ? <Text class={`text-center ${uiType("xs")} text-subtle`}>{preview().meta}</Text> : null}
-    </View>
-  );
+    );
+  };
 
   return (
-    <FloatingLayer open={createSheetOpen()} onClose={close} onEscape={escape} closeLabel={tr("Close", "关闭")} panelClass="max-h-full max-w-full" testID="create-sheet-layer">
+    <FloatingLayer open={createSheetOpen()} onClose={close} onEscape={escape} closeLabel={tr("Close", "关闭")} panelClass="max-h-full max-w-full rounded-[22px] corner-squircle" testID="create-sheet-layer">
       <View testID="create-sheet" class="flex-row items-stretch" style={{ width: width(), height: height() }}>
         <If when={windowSize().width >= 620}>{previewPane()}</If>
         <View class="min-w-0 flex-1 flex-col">
@@ -657,7 +699,7 @@ export function CreateSheet() {
             <If when={state() !== "browse"}>
               <BaseButton
                 testID="create-back"
-                onPress={backToBrowse}
+                onPress={back}
                 accessibilityLabel={tr("Back", "返回")}
                 class={`size-6 items-center justify-center rounded-md ${PRESS} ${FOCUS_RING} hover:bg-accent`}
               >
@@ -665,8 +707,8 @@ export function CreateSheet() {
               </BaseButton>
             </If>
             <View class="min-w-0 flex-1">
-              <Text class={`text-[16px] font-semibold text-foreground`}>
-                {state() === "browse" ? tr("New", "新建") : state() === "import" ? tr("Bring your bots along", "发现你电脑上的已有 Bot") : tr("New Super Agent", "新建 Super Agent")}
+              <Text class={`${uiType("xl")} font-semibold text-foreground`}>
+                {state() === "browse" ? tr("What would you like to create?", "想创建什么？") : state() === "import" ? tr("Bring your bots along", "发现你电脑上的已有 Bot") : tr("New Super Agent", "新建 Super Agent")}
               </Text>
               <Text class={`mt-0.5 ${uiType("xs")} leading-relaxed text-muted-foreground`}>{subtitle()}</Text>
             </View>
@@ -681,12 +723,28 @@ export function CreateSheet() {
           </View>
 
           <If when={state() === "browse"}>
-            {recipientField()}
-            <If when={chips().length >= 2}>{groupNameRow()}</If>
-            {browseList()}
+            <View class="mx-5 mb-3 min-h-0 flex-1 overflow-hidden rounded-xl corner-squircle border-[0.5px] border-hairline bg-card/85">
+              {recipientField()}
+              <If when={chips().length >= 2}>
+                <View class="mx-3 h-[0.5px] bg-hairline" />
+                {groupNameRow()}
+              </If>
+              <View class="h-[0.5px] bg-hairline" />
+              {browseList()}
+            </View>
           </If>
           <If when={state() === "configure"}>
             <Scroll testID="create-configure-scroll" class="min-h-0 flex-1" contentClass="gap-3 px-5 py-2">
+              <If when={enginesProbed() && !hasUsableEngine()}>
+                <Text testID="create-no-engine" class={`${uiType("sm")} leading-relaxed text-muted-foreground`}>
+                  {tr("No coding engine is available. Install or sign in to one first.", "没有可用的编码引擎。请先安装或登录一个引擎。")}
+                </Text>
+              </If>
+              <If when={!enginesProbed()}>
+                <Text testID="create-engine-probe" class={`${uiType("sm")} leading-relaxed text-muted-foreground`}>
+                  {tr("Checking which coding engines are available…", "正在检查可用的编码引擎…")}
+                </Text>
+              </If>
               {configureContent()}
             </Scroll>
           </If>
@@ -706,17 +764,27 @@ export function CreateSheet() {
                 </Text>
               </BaseButton>
             </If>
+            <If when={state() === "import"}>
+              <BaseButton
+                testID="persona-import-create-by-hand"
+                onPress={() => chooseBlank("")}
+                class={`${uiHeight(30)} flex-row items-center gap-1.5 rounded-full px-3 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
+              >
+                <Icon name="plus" size={12} tone="muted-foreground" />
+                <Text class={`${uiType("sm")} text-muted-foreground`}>{tr("Start blank", "从零开始")}</Text>
+              </BaseButton>
+            </If>
             <If when={chips().length >= MAX_GROUP_MEMBERS}>
-              <Text class={`${uiType("xs")} text-subtle`}>{tf("A group holds {count} people at most", "群组最多 {count} 人", { count: MAX_GROUP_MEMBERS })}</Text>
+              <Text class={`${uiType("xs")} text-subtle`}>{tf("A group holds {count} people at most", "群聊最多 {count} 人", { count: MAX_GROUP_MEMBERS })}</Text>
             </If>
             <View class="flex-1" />
             <BaseButton
-              testID="create-submit"
+              testID={state() === "import" ? "persona-import-submit" : "create-submit"}
               disabled={!primaryEnabled()}
               onPress={submit}
-              class={`${uiHeight(30)} flex-row items-center gap-1.5 rounded-md corner-squircle bg-primary px-3 ${PRESS} ${FOCUS_RING} disabled:opacity-40 hover:bg-primary/90`}
+              class={`${uiHeight(34)} flex-row items-center gap-1.5 rounded-full bg-foreground px-5 ${PRESS} ${FOCUS_RING} disabled:opacity-40 hover:bg-foreground/90`}
             >
-              <Text class={`${uiType("sm")} font-medium text-primary-foreground`}>{primaryLabel()}</Text>
+              <Text class={`${uiType("sm")} font-medium text-background`}>{primaryLabel()}</Text>
             </BaseButton>
           </View>
         </View>
@@ -736,6 +804,6 @@ function subtitle(): string {
       : tr("Name it, pick a look.", "给它起个名字，选个形象。");
   }
   return createChips().length > 0
-    ? tr("Tap names to add. Two or more make a group.", "点名字添加成员，两人以上即成群组。")
+    ? tr("Tap names to add. Two or more make a group.", "点名字添加成员，两人以上即成群聊。")
     : tr("Start from a preset, or name a Super Agent you have.", "选一个预设，或点名已有的 Super Agent。");
 }

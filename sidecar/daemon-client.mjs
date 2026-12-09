@@ -25,6 +25,7 @@ const FINGERPRINT_FILES = [
   "pipi-daemon.mjs",
   "pipi-capabilities.mjs",
   "preview-text.mjs",
+  "memory-db.mjs",
   "mobile-beta.mjs",
   "daemon-client.mjs",
   "daemon-link.mjs",

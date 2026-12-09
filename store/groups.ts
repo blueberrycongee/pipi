@@ -60,6 +60,15 @@ export function updateGroupActivity(record: GroupRecord): void {
   const existing = next[idx];
   const incoming = record.messages ?? [];
   const messages = incoming.length >= existing.messages.length ? incoming : existing.messages;
-  next[idx] = { ...existing, unreadCount: record.unreadCount, lastActivePersonaId: record.lastActivePersonaId, lastActiveAt: record.lastActiveAt, updatedAt: record.updatedAt, messages };
+  next[idx] = {
+    ...existing,
+    unreadCount: record.unreadCount,
+    lastActivePersonaId: record.lastActivePersonaId,
+    lastActiveAt: record.lastActiveAt,
+    updatedAt: record.updatedAt,
+    respondingPersonaId: record.respondingPersonaId,
+    respondingState: record.respondingState,
+    messages,
+  };
   groupList.set(next);
 }

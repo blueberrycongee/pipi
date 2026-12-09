@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { removeTempDir, tempDir } from "../tests/node-temp.mjs";
 import { createWeixinChannel } from "./weixin-ilink.mjs";
 
-const tmpHome = () => fs.mkdtempSync(path.join(os.tmpdir(), "pipi-weixin-test-"));
+const tmpHome = () => tempDir("pipi-weixin-test-");
 const json = (body, init = {}) => new Response(JSON.stringify(body), { status: init.status ?? 200, headers: { "content-type": "application/json", ...(init.headers || {}) } });
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -362,10 +362,91 @@ test("outbound media uses getuploadurl, AES-128-ECB CDN upload, and official fil
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
 
+
+test("a failed delivery is retried without duplicating the successful prefix or acking the cursor early", async () => {
+  const home = tmpHome();
+  writeState(home, { pairedPeers: ["peer-1"] });
+  const calls = [];
+  const delivered = [];
+  let badFailures = 0;
+  const c = createWeixinChannel({
+    home,
+    baseUrl: "https://ilink.test",
+    cdnUrl: "https://cdn.test/c2c",
+    fetch: fakeFetch(calls, ({ url }) => {
+      if (url.pathname === "/ilink/bot/getupdates") {
+        return json({
+          ret: 0,
+          get_updates_buf: "cursor-1",
+          msgs: [
+            { message_id: "good", from_user_id: "peer-1", message_type: 1, context_token: "ctx", item_list: [{ type: 1, text_item: { text: "good" } }] },
+            { message_id: "bad", from_user_id: "peer-1", message_type: 1, context_token: "ctx", item_list: [{ type: 1, text_item: { text: "bad" } }] },
+          ],
+        });
+      }
+      return json({ ret: 0 });
+    }),
+    deliver: async (message) => {
+      if (message.text === "bad" && badFailures++ === 0) throw new Error("temporary delivery failure");
+      delivered.push(message);
+    },
+    onStatusChange: () => {},
+  });
+  try {
+    await c.loadState();
+    c.startPolling();
+    for (let i = 0; i < 260 && delivered.length < 2; i++) await wait(25);
+    for (let i = 0; i < 20 && !calls.some((x) => x.url.pathname === "/ilink/bot/getupdates" && x.body.get_updates_buf === "cursor-1"); i++) await wait(25);
+    c.stopPolling();
+    assert.deepEqual(delivered.map((message) => message.text), ["good", "bad"]);
+    assert.equal(delivered.filter((message) => message.text === "good").length, 1);
+    const cursors = calls.filter((x) => x.url.pathname === "/ilink/bot/getupdates").map((x) => x.body.get_updates_buf);
+    assert.ok(cursors.length >= 2);
+    assert.equal(cursors[0], "cursor-0");
+    assert.ok(cursors.slice(1).includes("cursor-0"), "the failed batch must be retried with the previous cursor");
+    const state = JSON.parse(fs.readFileSync(path.join(home, "channels", "weixin.json"), "utf8"));
+    assert.equal(state.getUpdatesBuf, "cursor-1");
+    assert.ok(state.seenMessages["bot-1:peer-1:good"]);
+    assert.ok(state.seenMessages["bot-1:peer-1:bad"]);
+
+    const replayed = [];
+    const restarted = channel(home, [], ({ url }) => url.pathname === "/ilink/bot/getupdates"
+      ? json({ ret: 0, get_updates_buf: "cursor-1", msgs: [{ message_id: "good", from_user_id: "peer-1", message_type: 1, context_token: "ctx", item_list: [{ type: 1, text_item: { text: "good" } }] }] })
+      : json({ ret: 0 }), replayed);
+    await restarted.loadState();
+    restarted.startPolling();
+    await wait(120);
+    restarted.stopPolling();
+    assert.equal(replayed.length, 0);
+    await restarted.disconnect();
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+}, 10000);
+
+test("long outbound text chunks never split a surrogate pair", async () => {
+  const home = tmpHome();
+  writeState(home, { pairedPeers: ["peer-1"], contextTokens: { "bot-1:peer-1": "ctx-1" } });
+  const calls = [];
+  const c = channel(home, calls, ({ url }) => url.pathname === "/ilink/bot/getconfig" ? json({ ret: 0, typing_ticket: "ticket" }) : json({ ret: 0 }));
+  try {
+    await c.loadState();
+    const text = `${"a".repeat(1999)}🔥${"b".repeat(100)}`;
+    await c.getOutboundHook().sendReply("peer-1", text);
+    const chunks = calls.filter((x) => x.url.pathname === "/ilink/bot/sendmessage").map((x) => x.body.msg.item_list[0].text_item.text);
+    assert.ok(chunks.length > 1);
+    assert.equal(chunks.join(""), text);
+    for (const chunk of chunks) {
+      assert.ok(chunk.length <= 2000);
+      const tail = chunk.charCodeAt(chunk.length - 1);
+      assert.ok(!(tail >= 0xd800 && tail <= 0xdbff), "chunk must not end in a lone high surrogate");
+    }
+    await c.disconnect();
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
 test("daemon end-to-end routes inbound WeChat turn completion back to the same peer", async (t) => {
   const { createServer } = await import("node:http");
   const { connectDaemon } = await import("./daemon-client.mjs");
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-weixin-daemon-"));
+  const tmp = tempDir("pipi-weixin-daemon-");
   const home = path.join(tmp, "home");
   const work = path.join(tmp, "work");
   fs.mkdirSync(work, { recursive: true });
@@ -418,13 +499,21 @@ let buf="";process.stdin.setEncoding("utf8");process.stdin.on("data",chunk=>{buf
 }});\n`, { mode: 0o755 });
 
   const oldBase = process.env.PIPI_WEIXIN_BASE_URL;
+  const oldIdle = process.env.PIPI_DAEMON_IDLE_EXIT_MS;
+  const oldWatchdog = process.env.PIPI_DAEMON_HOME_WATCHDOG_MS;
   process.env.PIPI_WEIXIN_BASE_URL = ilinkUrl;
+  process.env.PIPI_DAEMON_IDLE_EXIT_MS = "5000";
+  process.env.PIPI_DAEMON_HOME_WATCHDOG_MS = "1000";
   let client;
   try {
     client = await connectDaemon({ home });
   } finally {
     if (oldBase === undefined) delete process.env.PIPI_WEIXIN_BASE_URL;
     else process.env.PIPI_WEIXIN_BASE_URL = oldBase;
+    if (oldIdle === undefined) delete process.env.PIPI_DAEMON_IDLE_EXIT_MS;
+    else process.env.PIPI_DAEMON_IDLE_EXIT_MS = oldIdle;
+    if (oldWatchdog === undefined) delete process.env.PIPI_DAEMON_HOME_WATCHDOG_MS;
+    else process.env.PIPI_DAEMON_HOME_WATCHDOG_MS = oldWatchdog;
   }
   const events = [];
   const pending = new Map();
@@ -472,6 +561,11 @@ let buf="";process.stdin.setEncoding("utf8");process.stdin.on("data",chunk=>{buf
     assert.equal(sent.msg.message_type, 2);
     assert.equal(sent.msg.message_state, 2);
 
+    await assert.rejects(call("wechat_bind_persona", { personaId: "missing-persona" }), /no such Super Agent/);
+    await call("persona_delete", { sessionId: adopted.session.id });
+    const afterDelete = await call("wechat_status");
+    assert.ok(!afterDelete.boundPersonaId);
+
     const readOnly = await connectDaemon({ home, kind: "probe", clientScope: "read-only" });
     try {
       const rdPending = new Map();
@@ -516,14 +610,6 @@ let buf="";process.stdin.setEncoding("utf8");process.stdin.on("data",chunk=>{buf
       process.kill(instance.pid, "SIGTERM");
     } catch {}
     await new Promise((resolve) => ilink.close(resolve));
-    for (let attempt = 0; attempt < 30; attempt++) {
-      try {
-        fs.rmSync(tmp, { recursive: true, force: true });
-        break;
-      } catch (error) {
-        if (attempt === 29 || (error.code !== "ENOTEMPTY" && error.code !== "EBUSY")) throw error;
-        await wait(50);
-      }
-    }
+    await removeTempDir(tmp);
   }
 });

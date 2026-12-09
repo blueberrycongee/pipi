@@ -728,7 +728,7 @@ function UserDeliveryRetry(props: { row: DisplayUserRow }) {
       accessibilityLabel={state() === "failed" ? tr("Retry message", "重发消息") : undefined}
       tooltip={state() === "failed" ? tip(`${reason()} · ${tr("Click to retry", "点击重发")}`) : undefined}
       onPress={state() === "failed" ? () => void retryFailedMessage(props.row.id) : undefined}
-      class={`absolute -left-[30px] top-1/2 size-[22px] -translate-y-1/2 select-none items-center justify-center transition-transform duration-120 ease-out motion-reduce:transition-none ${
+      class={`absolute -left-[30px] top-1/2 z-30 size-[22px] -translate-y-1/2 select-none items-center justify-center transition-transform duration-120 ease-out motion-reduce:transition-none ${
         state() === "failed" ? "hover:scale-[1.08] active:scale-[0.90]" : ""
       } ${active() ? "" : "pointer-events-none"}`}
     >
@@ -1050,7 +1050,9 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
                 onPress={onBubblePress}
               >
                 {isPersonaSession() && isSms() ? <PipMessageAdornments scope={personaScope()} target={messageTarget()} side="right" /> : null}
-                {platform.desktop && isPersonaSession() && isSms() ? <PipMessageHoverActions side="right" onPress={openPersonaActions} /> : null}
+                <If when={platform.desktop && isPersonaSession() && isSms() && props.row.deliveryState !== "failed" && props.row.deliveryState !== "retrying"}>
+                  <PipMessageHoverActions side="right" onPress={openPersonaActions} />
+                </If>
                 {isSms() ? <UserDeliveryRetry row={props.row} /> : null}
                 <If when={sms()?.last}>
                   <BubbleTail side="right" tone="brand" />

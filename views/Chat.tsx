@@ -32,6 +32,7 @@ import {
   composerDraft,
   composerFiles,
   conversationKey,
+  copyText,
   currentActivity,
   currentDaemonSession,
   daemonSessionOfId,
@@ -93,7 +94,7 @@ import { Button } from "../ui/Button";
 import { GlassPill } from "../ui/Glass";
 import { Icon } from "../ui/Icon";
 import { MobileSheet } from "../ui/MobileSheet";
-import { DURATION, EASING, enterStagger, keepLast, markRowsSeen, popupHiddenStyle, popupLeavingStyle, popupStyle, PATIENCE_MS, Presence, SPRING } from "../ui/motion";
+import { DURATION, EASING, enterStagger, keepLast, LayerActive, markRowsSeen, popupHiddenStyle, popupLeavingStyle, popupStyle, PATIENCE_MS, Presence, SPRING } from "../ui/motion";
 import { motionTraceOn, traceMotion } from "../ui/motion-trace";
 import { pushWave } from "../ui/bubble-lag";
 import {
@@ -150,6 +151,7 @@ import { DisplayProjector, displayRowIds, displayRowsChangeIndex, stableDisplayR
 import { resolveAnchor } from "../lib/pip-anchors";
 import { structuralRowMaterializer } from "../lib/structural-rows";
 import { pipReplyLocate, resetPipInteractionChrome } from "../store/pip-interactions";
+import { Reveal } from "../ui/Reveal";
 import { MobileBubbleSheetLayer } from "../mobile/BubbleSheet";
 import { PipLongPressFocusLayer, PipMessageMenuLayer, PipReplyFocusLayer } from "./PipMessageLayers";
 import { SurfaceActiveContext } from "./PipAdornments";
@@ -825,6 +827,13 @@ function Waiting(props: { show: boolean; around?: boolean }) {
 }
 
 export function Failure(props: { title: string; detail: string }) {
+  const technicalOpen = signal(false);
+  const copied = signal(false);
+  const copyDetail = () => {
+    void copyText(props.detail);
+    copied.set(true);
+    setTimeout(() => copied.set(false), 1600);
+  };
   const agent = () => activeAgent();
   const agentName = () => agent().name;
   const notInstalled = () => isAgentNotInstalledFailure(agent(), props.detail, hasProbedAgents());
@@ -860,8 +869,32 @@ export function Failure(props: { title: string; detail: string }) {
 
   return (
     <Stage title={headingTitle} detail={subtitle} wrapDetail size={80}>
-      <View class="max-h-48 w-full max-w-130 overflow-hidden rounded-lg corner-squircle border border-border bg-sunken p-3" selectable>
-        <Text class={`font-mono ${uiType("xs")} leading-relaxed text-muted-foreground`}>{props.detail}</Text>
+      <View class="w-full max-w-130 items-center gap-2">
+        <View class="flex-row items-center gap-2">
+          <Button
+            testID="failure-technical-toggle"
+            label={technicalOpen() ? tr("Hide technical details", "隐藏技术详情") : tr("View technical details", "查看技术详情")}
+            stableLabels={[tr("View technical details", "查看技术详情"), tr("Hide technical details", "隐藏技术详情")]}
+            variant="ghost"
+            size="sm"
+            icon={technicalOpen() ? "chevronDown" : "chevronRight"}
+            onPress={() => technicalOpen.set(!technicalOpen())}
+          />
+          <Button
+            testID="failure-copy-detail"
+            label={copied() ? tr("Copied", "已复制") : tr("Copy details", "复制详情")}
+            stableLabels={[tr("Copy details", "复制详情"), tr("Copied", "已复制")]}
+            variant="ghost"
+            size="sm"
+            icon="copy"
+            onPress={copyDetail}
+          />
+        </View>
+        <Reveal open={technicalOpen()}>
+          <View class="max-h-48 w-full overflow-hidden rounded-lg corner-squircle border border-border bg-sunken p-3" selectable>
+            <Text class={`font-mono ${uiType("xs")} leading-relaxed text-muted-foreground`}>{props.detail}</Text>
+          </View>
+        </Reveal>
       </View>
       <View class="items-center gap-3">
         <View class="flex-row flex-wrap justify-center gap-2">
@@ -1366,7 +1399,7 @@ function conversationDisplay() {
 }
 
 /** The main pane: the conversation, or what stands in for it, over the composer. */
-export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => void; onVoice?: () => void; voiceActive?: () => boolean; topInset?: number }) {
+export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => void; onVoice?: () => void; voiceActive?: () => boolean; topInset?: number; visible?: () => boolean }) {
   let list: ListRef | undefined;
   const surfaceMap = new Map<number, KeepAliveSurface>();
   const displays = new Map<number, ReturnType<typeof conversationDisplay>>();
@@ -1404,6 +1437,7 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
     clearTimeout(followRestoreTimer);
     followRestoreTimer = undefined;
     if (untracked(followSuppressed)) followSuppressed.set(false);
+    cancelEndGlide();
   };
   // Keep the small-step position maintainer out of the whole animated end
   // glide, not just its first commit frame; each fresh insertion re-arms the
@@ -2264,28 +2298,136 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
     cancelAnimationFrame(keyboardRetryFrame);
   });
 
-  // A discrete tail insertion in a persona conversation is one native motion:
+  // A discrete tail insertion in a persona conversation is one motion:
   // hold back `maintainVisibleContentPosition` for the insertion commit (its
-  // small-step path is an unanimated jump), then let the platform's animated
-  // end scroll carry the new row. The pin follows later measurements, so the
-  // row's real height never snaps the column either.
-  // Coalesce the send cue and the row-diff pass when both name the same
-  // insertion in one JS turn, but never dedupe across later commits: an edit
-  // or a second concurrent insertion under the same row still needs its own
-  // end-pin. Once the command is issued, the list's pin retargets itself as
-  // measurements arrive; the pin — not `maintainVisibleContentPosition`'s
-  // small-step path — carries the insertion smoothly.
+  // small-step path is an unanimated jump), measure the end where that commit
+  // laid it out, then move there over the next frames. A command issued before
+  // the measurement has no real distance yet, while the core intentionally
+  // jumps small steps even with `animated` — both read as the same snap in a
+  // burst. Driving only this short, discrete glide keeps streaming and large
+  // jumps on the platform's own scroll physics.
   let glideInTurn = false;
+  let glideMeasureEpoch = 0;
+  let glideMeasureFrame: number | undefined;
+  let endGlideFrame: number | undefined;
+  let endGlide:
+    | {
+        list: ListRef;
+        key: number;
+        from: number;
+        to: number;
+        y: number;
+        startedAt: number;
+        duration: number;
+      }
+    | undefined;
+
+  const endGlidePosition = (glide: NonNullable<typeof endGlide>, now = Date.now()) => {
+    const progress = Math.min(1, Math.max(0, (now - glide.startedAt) / glide.duration));
+    const eased = 1 - Math.pow(1 - progress, 3);
+    return glide.from + (glide.to - glide.from) * eased;
+  };
+
+  const cancelEndGlide = () => {
+    glideMeasureEpoch++;
+    if (glideMeasureFrame !== undefined) cancelAnimationFrame(glideMeasureFrame);
+    if (endGlideFrame !== undefined) cancelAnimationFrame(endGlideFrame);
+    glideMeasureFrame = undefined;
+    endGlideFrame = undefined;
+    endGlide = undefined;
+  };
+  cleanup(cancelEndGlide);
+
+  const stepEndGlide = () => {
+    endGlideFrame = undefined;
+    const glide = endGlide;
+    if (!glide) return;
+    if (
+      list !== glide.list ||
+      listKey !== glide.key ||
+      !listReady ||
+      !untracked(bottomFollowing) ||
+      isDragging ||
+      Date.now() - inputAt <= INPUT_WINDOW_MS
+    ) {
+      endGlide = undefined;
+      return;
+    }
+    const now = Date.now();
+    const progress = Math.min(1, Math.max(0, (now - glide.startedAt) / glide.duration));
+    const eased = 1 - Math.pow(1 - progress, 3);
+    const y = glide.from + (glide.to - glide.from) * eased;
+    glide.y = y;
+    glide.list.scrollTo({ y, animated: false });
+    if (progress < 1) {
+      endGlideFrame = requestAnimationFrame(stepEndGlide);
+      return;
+    }
+    const finished = glide;
+    endGlide = undefined;
+    // The pin this replaces retargets as rows measure. Do the same once at
+    // the glide's end: an estimated cell caught up during the motion leaves a
+    // few points of end still below the frame, and those points are the burst's
+    // missing travel rather than a snap to absorb.
+    remeasureEndGlide(finished.list, finished.key);
+  };
+
+  const beginEndGlide = (targetList: ListRef, key: number, gap: number) => {
+    if (gap <= 1) return;
+    suppressFollowForGlide();
+    const now = Date.now();
+    const continuing = endGlide && endGlide.list === targetList && endGlide.key === key ? endGlidePosition(endGlide, now) : undefined;
+    const from = continuing ?? lastY;
+    if (from === undefined) {
+      targetList.scrollToEnd({ animated: true });
+      return;
+    }
+    if (endGlideFrame !== undefined) cancelAnimationFrame(endGlideFrame);
+    endGlideFrame = undefined;
+    const distance = Math.max(0, gap);
+    endGlide = {
+      list: targetList,
+      key,
+      from,
+      to: from + distance,
+      y: from,
+      startedAt: now,
+      duration: Math.min(320, Math.max(190, 170 + distance * 1.8)),
+    };
+    endGlideFrame = requestAnimationFrame(stepEndGlide);
+  };
+
   const glideEndIntoPlace = () => {
     const targetList = list;
-    if (!targetList || listKey !== untracked(conversationKey) || !listReady || reduceMotion()) return;
+    const key = untracked(conversationKey);
+    if (!targetList || listKey !== key || !listReady || reduceMotion()) return;
     suppressFollowForGlide();
     if (glideInTurn) return;
     glideInTurn = true;
     queueMicrotask(() => {
       glideInTurn = false;
     });
-    targetList.scrollToEnd({ animated: true });
+    measureEndGlideGap(targetList, key, ++glideMeasureEpoch);
+  };
+
+  const measureEndGlideGap = (targetList: ListRef, key: number, epoch: number) => {
+    if (glideMeasureFrame !== undefined) cancelAnimationFrame(glideMeasureFrame);
+    glideMeasureFrame = requestAnimationFrame(() => {
+      glideMeasureFrame = undefined;
+      void Promise.all([targetList.measure(), ending?.measure()]).then(([frame, end]) => {
+        if (epoch !== glideMeasureEpoch) return;
+        if (list !== targetList || listKey !== key || !listReady) return;
+        if (!untracked(bottomFollowing) || isDragging || Date.now() - inputAt <= INPUT_WINDOW_MS) return;
+        if (!frame || !end || frame.bounds.size.height <= 0) return;
+        const pad = untracked(foot).end;
+        const visualGap = end.pagePosition.y + end.bounds.size.height + pad - (frame.pagePosition.y + frame.bounds.size.height);
+        beginEndGlide(targetList, key, visualGap);
+      });
+    });
+  };
+
+  const remeasureEndGlide = (targetList: ListRef, key: number) => {
+    measureEndGlideGap(targetList, key, ++glideMeasureEpoch);
   };
 
   // A persona question arriving at a followed tail glides into view like a new bubble;
@@ -2970,6 +3112,8 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
     });
   });
 
+  const primaryVisible = () => (props?.visible?.() ?? true) && currentView().name === "chat";
+
   const smsSlotOf = (rowId: string) => {
     const rows = displayRows();
     for (let i = rows.length - 1; i >= 0; i--) {
@@ -2988,6 +3132,7 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
   };
 
   return (
+    <LayerActive.Provider value={primaryVisible}>
     <View
       class="relative flex-1"
       onFileDrop={(e) => onDroppedFiles(e.uris)}
@@ -3023,7 +3168,7 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
                 {(key) => {
                   const currentKey = untracked(key);
                   const surface = surfaceMap.get(currentKey)!;
-                  const isActive = () => screen() === "transcript" && conversationKey() === currentKey;
+                  const isActive = () => primaryVisible() && screen() === "transcript" && conversationKey() === currentKey;
                   const isPresented = () => visualScreen() === "transcript" && presentedSurfaceKey() === currentKey;
                   const isPreparing = () => isActive() && !surface.settled();
                   const live = () => isPresented() || isPreparing();
@@ -3368,5 +3513,6 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
         <View class="pointer-events-none absolute size-0" />
       </If>
     </View>
+    </LayerActive.Provider>
   );
 }

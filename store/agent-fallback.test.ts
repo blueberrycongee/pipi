@@ -19,6 +19,7 @@ import {
   openSession,
   rankAvailableAgents,
   refreshAgents,
+  hasProbedAgents,
   resolveFallbackAgent,
   shutdownStore,
   sidecarPhase,
@@ -318,5 +319,31 @@ test("reopening a saved Pi session stays on failure card with one-click switch, 
   const personaSessionId = await ensurePersonalAgent("default");
   expect(personaSessionId).toBeTruthy();
 
+  shutdownStore();
+});
+
+test("an agent probe that resolves after a computer switch is discarded instead of contaminating the new host", async () => {
+  shutdownStore();
+  let releaseProbe!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseProbe = resolve;
+  });
+  const firstBase = fakeBackend({ sessions: [] });
+  useBackend({
+    ...firstBase,
+    connectDaemon: undefined,
+    async probeAgents() {
+      await gate;
+      return [makeAgent("wave2late", { available: true, statusText: "Signed in", category: "acp" })];
+    },
+  });
+
+  const pending = refreshAgents();
+  useBackend(fakeBackend({ sessions: [] }));
+  releaseProbe();
+  await pending;
+
+  expect(hasProbedAgents()).toBe(false);
+  expect(availableAgents().some((agent) => agent.id === "wave2late")).toBe(false);
   shutdownStore();
 });

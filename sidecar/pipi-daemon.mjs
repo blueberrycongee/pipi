@@ -56,6 +56,7 @@ import { buildPresetArtifacts, githubRepoFromRemoteUrl, normalizeGitHubRepo, nor
 import { createWeixinChannel } from "./weixin-ilink.mjs";
 import { createTriggerEngine, DEFAULT_SPAWN_MODE, isNoopReply, proxiedFetch, resolvePersonaTarget, WEBHOOK_BODY_LIMIT } from "./triggers.mjs";
 import { appendEdit, backgroundDelivery, editableMessage, editedMessage, editSnapshot, messageText, readEdits, silentEditReply } from "./message-edits.mjs";
+import { formContent } from "./acp-form.mjs";
 import { SyncLog, SYNC_LOG_CAPACITY as DEFAULT_SYNC_LOG_CAPACITY } from "./sync-log.mjs";
 import { CLIENT_SCOPE_FULL_CONTROL, CLIENT_SCOPE_READ_ONLY, controlOpAllowed, controlScopeErrorMessage, parseClientScope } from "./remote-scope.mjs";
 import { mobileBetaDataDirForDaemonHome, mobileBetaEnvOverride, readMobileBeta } from "./mobile-beta.mjs";
@@ -175,6 +176,335 @@ const config = {
   sessionChoices: {}, // per-agent last model/thinking choice, pre-applied onto fresh/standby sessions
   autoRetry: undefined,
 };
+
+// ── SQL-first memory (lazy, serialized, idle-released) ───────────────────────
+//
+// `node:sqlite` is still experimental in Node 22, so even the module import is
+// deferred until memory is first used. One daemon-home handle serves all tools
+// and indexing; a short idle timer checkpoints and closes it again.
+
+const MEMORY_IDLE_CLOSE_MS = positiveEnvNumber("PIPI_MEMORY_IDLE_CLOSE_MS", 5 * 60_000);
+const MEMORY_PINNED_BYTES = 4096;
+const MEMORY_READ_ACTIONS = new Set(["schema", "sql", "search"]);
+const MEMORY_ACTIONS = new Set([...MEMORY_READ_ACTIONS, "remember", "forget"]);
+
+let memoryModPromise;
+let memoryDb;
+let memoryDbOpening;
+let memoryDbClosing;
+let memoryIdleTimer;
+let memoryActiveUses = 0;
+let memoryQueue = Promise.resolve();
+let memoryQueuePending = 0;
+let memoryPinnedRevision = 0;
+const pinnedMemoryCache = new Map(); // personaId -> { revision, text, bytes, truncated }
+const personaMemoryWarming = new Map();
+const legacyMemoryImported = new Set();
+const memorySessionIndexInFlight = new Set();
+
+function memoryDebug(text) {
+  if (process.env.PIPI_MEMORY_DEBUG === "1") fs.writeSync(2, `pipi-daemon[memory] ${text}\n`);
+}
+
+function loadMemoryMod() {
+  return (memoryModPromise ??= import("./memory-db.mjs"));
+}
+
+function scheduleMemoryIdleClose() {
+  if (!memoryDb || !Number.isFinite(MEMORY_IDLE_CLOSE_MS) || MEMORY_IDLE_CLOSE_MS <= 0) return;
+  if (memoryIdleTimer) clearTimeout(memoryIdleTimer);
+  memoryIdleTimer = setTimeout(() => {
+    memoryIdleTimer = undefined;
+    void closeMemoryDbIfIdle();
+  }, MEMORY_IDLE_CLOSE_MS);
+  memoryIdleTimer.unref?.();
+}
+
+function touchMemoryUse() {
+  if (memoryDb) scheduleMemoryIdleClose();
+}
+
+async function memoryDbHandle() {
+  if (memoryDbClosing) await memoryDbClosing.catch(() => undefined);
+  if (memoryDb) {
+    touchMemoryUse();
+    return memoryDb;
+  }
+  memoryDbOpening ??= (async () => {
+    const mod = await loadMemoryMod();
+    const db = mod.openMemoryDb(home);
+    memoryDb = db;
+    touchMemoryUse();
+    return db;
+  })().finally(() => {
+    memoryDbOpening = undefined;
+  });
+  return memoryDbOpening;
+}
+
+async function withMemoryDb(work) {
+  const mod = await loadMemoryMod();
+  const db = await memoryDbHandle();
+  memoryActiveUses++;
+  touchMemoryUse();
+  try {
+    return await work(db, mod);
+  } finally {
+    memoryActiveUses--;
+    touchMemoryUse();
+  }
+}
+
+async function closeMemoryDbNow() {
+  if (memoryDbClosing) return memoryDbClosing;
+  memoryDbClosing = (async () => {
+    if (memoryDbOpening) await memoryDbOpening.catch(() => undefined);
+    const db = memoryDb;
+    memoryDb = undefined;
+    if (!db) return;
+    const mod = await loadMemoryMod();
+    try {
+      mod.checkpointMemoryDb(db);
+    } catch (error) {
+      memoryDebug(`checkpoint failed: ${error?.message || error}`);
+    }
+    try {
+      if (typeof mod.closeMemoryDb === "function") mod.closeMemoryDb(db);
+      else db.close();
+    } catch (error) {
+      memoryDebug(`close failed: ${error?.message || error}`);
+    }
+  })().finally(() => {
+    memoryDbClosing = undefined;
+  });
+  return memoryDbClosing;
+}
+
+async function closeMemoryDbIfIdle() {
+  if (!memoryDb) return;
+  if (memoryDbOpening || memoryActiveUses > 0 || memoryQueuePending > 0) {
+    touchMemoryUse();
+    return;
+  }
+  await closeMemoryDbNow();
+}
+
+function enqueueMemoryWork(label, work) {
+  memoryQueuePending++;
+  const run = memoryQueue.catch(() => undefined).then(async () => {
+    try {
+      return await work();
+    } catch (error) {
+      memoryDebug(`${label} failed: ${error?.message || error}`);
+      return undefined;
+    } finally {
+      memoryQueuePending--;
+    }
+  });
+  memoryQueue = run.catch(() => undefined);
+  return run;
+}
+
+async function shutdownMemoryStorage() {
+  if (memoryIdleTimer) {
+    clearTimeout(memoryIdleTimer);
+    memoryIdleTimer = undefined;
+  }
+  // Drain what is already small and ordered, but never let a large transcript
+  // scan hold process exit hostage; a truncated scan is simply reindexed later.
+  await Promise.race([memoryQueue.catch(() => undefined), new Promise((resolve) => setTimeout(resolve, 800))]);
+  try {
+    await closeMemoryDbNow();
+  } catch (error) {
+    memoryDebug(`shutdown close failed: ${error?.message || error}`);
+  }
+}
+
+function memoryPersonaIdForSession(session) {
+  if (!session) return DEFAULT_PERSONA_ID;
+  if (session.persona) return normalizePersonaId(session.personaId);
+  const root = rootOf(session);
+  if (root?.persona) return normalizePersonaId(root.personaId);
+  return DEFAULT_PERSONA_ID;
+}
+
+function memoryPersonaIdForCaller(caller, explicit) {
+  if (typeof explicit === "string" && explicit.trim()) return normalizePersonaId(explicit);
+  return memoryPersonaIdForSession(caller);
+}
+
+function memorySessionSnapshot(session) {
+  return {
+    sessionId: session.id,
+    title: session.title,
+    personaId: memoryPersonaIdForSession(session),
+    agentId: session.agentId,
+    cwd: session.cwd,
+    filePath: session.file,
+  };
+}
+
+function queueSessionMemoryIndex(session) {
+  const enqueueForSession = () => {
+    if (!session?.file || session.removed) return;
+    if (memorySessionIndexInFlight.has(session.id)) return;
+    memorySessionIndexInFlight.add(session.id);
+    const snapshot = memorySessionSnapshot(session);
+    enqueueMemoryWork(`index session ${session.id}`, () =>
+      withMemoryDb((db, mod) => mod.indexSessionTranscript(db, snapshot)),
+    ).finally(() => {
+      memorySessionIndexInFlight.delete(session.id);
+    });
+  };
+  if (session?.file) enqueueForSession();
+  else if (session?.discoveringFile) void session.discoveringFile.then(enqueueForSession);
+}
+
+function queueGroupMemoryIndex(groupId, message) {
+  if (!groupId || !message) return;
+  enqueueMemoryWork(`index group ${groupId}`, () =>
+    withMemoryDb((db, mod) => mod.indexGroupMessage(db, { groupId, message })),
+  );
+}
+
+function memoryIndexCandidates(caller) {
+  const chosen = [];
+  const seen = new Set();
+  const add = (session) => {
+    if (!session?.file || session.removed || session.pooled || seen.has(session.id)) return;
+    seen.add(session.id);
+    chosen.push(session);
+  };
+  add(caller);
+  const recent = [...sessions.values()]
+    .filter((session) => session.file && !session.removed && !session.pooled)
+    .sort((a, b) => (b.lastActive || 0) - (a.lastActive || 0));
+  for (const session of recent) {
+    if (chosen.length >= (caller?.file ? 6 : 5)) break;
+    add(session);
+  }
+  return chosen;
+}
+
+async function primeMemoryIndex(caller) {
+  const candidates = memoryIndexCandidates(caller);
+  if (!candidates.length) return;
+  await enqueueMemoryWork("prime memory index", async () => {
+    for (const session of candidates) {
+      try {
+        const snapshot = memorySessionSnapshot(session);
+        await withMemoryDb((db, mod) => mod.indexSessionTranscript(db, snapshot));
+      } catch (error) {
+        memoryDebug(`index ${session.id} failed: ${error?.message || error}`);
+      }
+    }
+  });
+}
+
+function cachePinnedMemories(db, mod, personaId) {
+  const pinned = mod.listPinnedMemories(db, personaId, { maxBytes: MEMORY_PINNED_BYTES });
+  const entry = {
+    revision: memoryPinnedRevision,
+    text: pinned.text,
+    bytes: pinned.bytes,
+    truncated: pinned.truncated === true,
+  };
+  pinnedMemoryCache.set(personaId, entry);
+  return entry;
+}
+
+async function warmPersonaMemory(rawPersonaId) {
+  const personaId = normalizePersonaId(rawPersonaId);
+  const cached = pinnedMemoryCache.get(personaId);
+  if (cached?.revision === memoryPinnedRevision && legacyMemoryImported.has(personaId)) return cached;
+  if (personaMemoryWarming.has(personaId)) return personaMemoryWarming.get(personaId);
+  const warming = (async () => {
+    try {
+      return await withMemoryDb((db, mod) => {
+        const dir = personaDirFor(personaId);
+        const legacy = readPersonaFile("MEMORY.md", dir);
+        if (legacy.trim()) mod.importLegacyMemoryMd(db, personaId, legacy);
+        legacyMemoryImported.add(personaId);
+        return cachePinnedMemories(db, mod, personaId);
+      });
+    } catch (error) {
+      memoryDebug(`warm persona ${personaId} failed: ${error?.message || error}`);
+      return undefined;
+    }
+  })().finally(() => {
+    if (personaMemoryWarming.get(personaId) === warming) personaMemoryWarming.delete(personaId);
+  });
+  personaMemoryWarming.set(personaId, warming);
+  return warming;
+}
+
+function memoryToolPersonaProject(caller, args) {
+  if (typeof args.project === "string" && args.project.trim()) return args.project.trim();
+  return undefined;
+}
+
+async function callMemoryTool(caller, args = {}) {
+  const action = typeof args.action === "string" ? args.action.trim() : "";
+  if (!MEMORY_ACTIONS.has(action)) throw new Error('memory action must be one of "schema", "sql", "search", "remember", "forget"');
+  const personaId = memoryPersonaIdForCaller(caller, args.personaId);
+  if (action === "sql" || action === "search") await primeMemoryIndex(caller);
+  return withMemoryDb((db, mod) => {
+    switch (action) {
+      case "schema":
+        return { ...mod.describeMemorySchema(), personaId, database: mod.memoryDbPath(home) };
+      case "sql": {
+        if (typeof args.sql !== "string" || !args.sql.trim()) throw new Error("memory sql requires a non-empty sql string");
+        return {
+          ...mod.queryMemorySql(db, args.sql, {
+            params: args.params,
+            maxRows: Number.isFinite(Number(args.limit)) ? Number(args.limit) : undefined,
+          }),
+          personaId,
+        };
+      }
+      case "search": {
+        if (typeof args.query !== "string" || !args.query.trim()) throw new Error("memory search requires a non-empty query");
+        return {
+          ...mod.searchMemory(db, args.query, {
+            personaId,
+            project: memoryToolPersonaProject(caller, args),
+            limit: args.limit,
+            includeMessages: args.includeMessages !== false,
+          }),
+          personaId,
+        };
+      }
+      case "remember": {
+        const scope = typeof args.scope === "string" && args.scope.trim() ? args.scope.trim() : undefined;
+        const optional = (key, value) => (value === undefined ? {} : { [key]: value });
+        const memory = mod.rememberMemory(db, {
+          ...(typeof args.id === "string" && args.id.trim() ? { id: args.id.trim() } : {}),
+          title: args.title,
+          content: args.content,
+          ...optional("kind", args.kind),
+          ...optional("scope", scope),
+          ...optional("project", memoryToolPersonaProject(caller, args) ?? (scope === "project" ? caller?.cwd : undefined)),
+          ...optional("tags", args.tags),
+          ...optional("pinned", args.pinned),
+          personaId,
+          sourceSessionId: caller?.id,
+        });
+        memoryPinnedRevision++;
+        cachePinnedMemories(db, mod, personaId);
+        return { memory, personaId };
+      }
+      case "forget": {
+        if (typeof args.id !== "string" || !args.id.trim()) throw new Error("memory forget requires id");
+        const result = mod.forgetMemory(db, args.id.trim(), { hard: args.hard === true });
+        memoryPinnedRevision++;
+        cachePinnedMemories(db, mod, personaId);
+        return { ...result, personaId };
+      }
+      default:
+        throw new Error(`unknown memory action "${action}"`);
+    }
+  });
+}
 
 // Personal Agent Mesh peers of this machine. This client is deliberately lazy:
 // the fail-closed desktop default neither imports mesh code nor starts its poll.
@@ -413,13 +743,35 @@ const now = () => Date.now();
 const clip = (text, at = 600) => (text.length > at ? `${detachString(text.slice(0, at))}…` : text);
 const LAST_PREVIEW_MAX_CHARS = 120;
 
+function strictSilentProtocolReply(raw) {
+  if (typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (isNoopReply(trimmed)) return true;
+  const lines = trimmed.split(/\r?\n/);
+  if (lines.some((line) => /^ {0,3}(?:`{3,}|~{3,})/.test(line))) return false;
+  let marker = false;
+  for (const line of lines) {
+    const rawLine = line.trim();
+    if (!rawLine) continue;
+    const unwrapped = rawLine.replace(/^`+/, "").replace(/`+$/, "").trim();
+    if (!unwrapped || !/^(?:\[edited\]|<no-reply\s*\/>|<pipi-noop\s*\/>)$/i.test(unwrapped)) return false;
+    marker = true;
+  }
+  return marker;
+}
+
 /** Extracts a short, safe, human-readable reply preview (never protocol envelopes or silent acks). */
 function safeLastPreview(raw, maxChars = LAST_PREVIEW_MAX_CHARS) {
   if (typeof raw !== "string" || !raw.trim()) return "";
-  if (silentEditReply(raw)) return "";
+  if (strictSilentProtocolReply(raw) || silentEditReply(raw)) return "";
   const cleaned = clipPreviewMarkdown(raw, maxChars);
-  if (!cleaned || silentEditReply(cleaned)) return "";
+  if (!cleaned || strictSilentProtocolReply(cleaned) || silentEditReply(cleaned)) return "";
   return raw.length >= 4096 ? detachString(cleaned) : cleaned;
+}
+
+function isRootPersonaSession(session) {
+  return session?.persona === true && !session.parentId;
 }
 
 function isDescendant(session, ancestorId) {
@@ -1138,7 +1490,7 @@ function broadcastGroupFrame(type, data) {
   for (const conn of controlClients) sendRaw(conn, text);
 }
 
-function buildGroupRosterContext(group, hopCount) {
+function buildGroupRosterContext(group, hopCount, body, label = "User message") {
   const members = group.memberPersonaIds.map((pid) => {
     const s = [...sessions.values()].find((sess) => sess.persona && (sess.personaId || DEFAULT_PERSONA_ID) === pid);
     const name = s?.title || pid;
@@ -1152,7 +1504,9 @@ function buildGroupRosterContext(group, hopCount) {
         return `  ${sender}: ${m.text.slice(0, 200)}`;
       }).join("\n")
     : "";
-  return `[Group: ${group.name} (id: ${group.id}) | Members: ${members} | Hop: ${hopCount}/${MAX_HOPS}]${timeline}\n\nReply naturally if this belongs to your role. If another member is clearly better suited and Hop < ${MAX_HOPS}, hand off silently via session_send to that member with the group context and Hop + 1, then reply <pipi-noop/> so the group timeline stays clean.`;
+  const instructions = `Reply naturally if this belongs to your role. If another member is clearly better suited and Hop < ${MAX_HOPS}, hand off silently via session_send to that member with the group context and Hop + 1, then reply <pipi-noop/> so the group timeline stays clean.`;
+  const message = typeof body === "string" ? `\n\n${label}:\n${body}` : "";
+  return `<pipi-group id="${xml(group.id)}" name="${xml(group.name)}" hop="${hopCount}">\nMembers: ${members} | Hop: ${hopCount}/${MAX_HOPS}${timeline}\n\n${instructions}${message}\n</pipi-group>`;
 }
 
 const GROUP_INITIATOR_PREFIX = "group:";
@@ -1160,6 +1514,24 @@ const groupInitiator = (groupId) => `${GROUP_INITIATOR_PREFIX}${groupId}`;
 const groupInitiatorId = (initiator) =>
   typeof initiator === "string" && initiator.startsWith(GROUP_INITIATOR_PREFIX) ? initiator.slice(GROUP_INITIATOR_PREFIX.length) : undefined;
 const groupTurnKey = (sessionId, groupId) => `${sessionId}\0${groupId}`;
+const groupResponding = new Map();
+
+function groupActivityRecord(group) {
+  if (!group) return group;
+  const responding = groupResponding.get(group.id);
+  if (!responding) return { ...group };
+  return { ...group, respondingPersonaId: responding.personaId, respondingState: responding.state };
+}
+
+function broadcastGroupActivity(group) {
+  if (group) broadcastGroupFrame("group_activity", { group: groupActivityRecord(group) });
+}
+
+function setGroupResponding(groupId, personaId, state) {
+  if (personaId) groupResponding.set(groupId, { personaId, state: state === "queued" ? "queued" : "working" });
+  else groupResponding.delete(groupId);
+  broadcastGroupActivity(getGroup(groupStore, groupId));
+}
 
 function trackGroupTurn(session, groupId, personaId, hop) {
   sessionToGroup.set(groupTurnKey(session.id, groupId), { groupId, personaId, hop });
@@ -1170,7 +1542,13 @@ function activeGroupTurn(session) {
   if (!groupId) return undefined;
   const key = groupTurnKey(session.id, groupId);
   const ctx = sessionToGroup.get(key);
-  return ctx ? { ...ctx, key } : undefined;
+  if (ctx) return { ...ctx, key };
+  // `sessionToGroup` is runtime routing metadata, not the authority for whether
+  // this prompt belongs to a group: the prompt's initiator is. After a daemon
+  // restart (or when queued group prompts outlive the remembered turn), still
+  // settle the reply into the group instead of dropping it or leaking it into
+  // the member's 1:1 conversation.
+  return { groupId, personaId: session?.personaId || DEFAULT_PERSONA_ID, hop: 0, key };
 }
 
 function clearGroupTurnsForSession(sessionId) {
@@ -1208,7 +1586,10 @@ function ensureGroupPersonasExist(memberPersonaIds) {
 function publishGroupMessage(groupId, input) {
   const message = appendGroupStoreMessage(groupStore, groupId, input);
   const group = getGroup(groupStore, groupId);
-  if (message && group) broadcastGroupFrame("group_message", { groupId, message, group });
+  if (message && group) {
+    broadcastGroupFrame("group_message", { groupId, message, group: groupActivityRecord(group) });
+    queueGroupMemoryIndex(groupId, message);
+  }
   return { message, group };
 }
 
@@ -1217,6 +1598,8 @@ function settleGroupTurn(session, answer, outcome = {}) {
   const ctx = activeGroupTurn(session);
   if (!ctx) return false;
   sessionToGroup.delete(ctx.key);
+  const responding = groupResponding.get(ctx.groupId);
+  if (responding?.personaId === ctx.personaId) groupResponding.delete(ctx.groupId);
   if (!outcome.failed && !outcome.aborted) {
     const text = String(answer || "").trim();
     if (text && !isNoopReply(text) && !silentEditReply(text)) {
@@ -1229,10 +1612,9 @@ function settleGroupTurn(session, answer, outcome = {}) {
       });
       updateLastActive(groupStore, ctx.groupId, ctx.personaId);
       incrementGroupUnread(groupStore, ctx.groupId);
-      const group = getGroup(groupStore, ctx.groupId);
-      if (group) broadcastGroupFrame("group_activity", { group });
     }
   }
+  broadcastGroupActivity(getGroup(groupStore, ctx.groupId));
   return true;
 }
 
@@ -1297,6 +1679,7 @@ function buildSession(spec) {
   const parent = spec.parentId ? sessions.get(spec.parentId) : undefined;
   const rawMode = isRuntimeMode(spec.runtimeMode) ? spec.runtimeMode : parent?.runtimeMode || "full-access";
   const runtimeMode = parent ? minMode(minMode(ancestorCeiling({ parentId: parent.id }), parent.runtimeMode), rawMode) : rawMode;
+  const initialInitiator = spec.initiator ?? (parent ? parent.id : "user");
   const session = {
     id: `s_${(++seq).toString(36)}${crypto.randomBytes(3).toString("hex")}`,
     token: newToken(),
@@ -1310,8 +1693,8 @@ function buildSession(spec) {
     agentName: spec.agentName || spec.agentId || "Pi",
     driver: spec.driver || (spec.agentId === "pi" || !spec.agentId ? "pi" : spec.agentId),
     parentId: parent?.id,
-    initiator: spec.initiator ?? (parent ? parent.id : "user"),
-    upstreamInitiator: spec.initiator ?? (parent ? parent.id : "user"),
+    initiator: initialInitiator,
+    upstreamInitiator: spec.persona === true && !parent ? "user" : initialInitiator,
     runtimeMode,
     worktree: spec.worktree,
     persona: spec.persona === true || undefined,
@@ -2187,10 +2570,11 @@ function personaBlock(session) {
   let shown = memory.subarray(0, MEMORY_INDEX_BYTES).toString("utf8");
   if (memory.length > MEMORY_INDEX_BYTES) shown = shown.slice(0, Math.max(shown.lastIndexOf("\n"), 0));
   const name = personaName(persona, session?.title || "Pip");
+  const pinned = pinnedMemoryCache.get(normalizePersonaId(session?.personaId));
   return [
     `<pipi-persona name="${escapeAttr(name)}" dir="${escapeAttr(dir)}">`,
     `You are ${name}. PERSONA.md below says who you are; stay that character in every reply.`,
-    `Your working directory holds PERSONA.md and MEMORY.md, and both outlast this conversation. MEMORY.md is yours: before you finish a turn in which you learned something worth keeping (a preference, a decision, a person, an open thread), write it there as one short line, and delete what has gone stale. Keep it under ${MEMORY_INDEX_BYTES / 1024} KB. Change PERSONA.md only when the person asks.`,
+    `Your working directory holds PERSONA.md and MEMORY.md, and both outlast this conversation. MEMORY.md is yours: before you finish a turn in which you learned something worth keeping (a preference, a decision, a person, an open thread), write it there as one short line, and delete what has gone stale. Keep it under ${MEMORY_INDEX_BYTES / 1024} KB. Change PERSONA.md only when the person asks. When you need past session/group context or durable structured memory, call the memory tool (schema/search/sql/remember/forget) and keep MEMORY.md short.`,
     "For coding work, start a session with a suitable agent (`agents_list`, `session_start`) and pass the project's directory as `cwd` (`workspaces_list` names the person's projects): your own directory holds only your notes. When a task belongs to no project, omit `cwd` and pipi places the child in its workspace-free Chat folder instead.",
     "When the person asks you to create a new Super Agent, call `persona_create` (check `agents_list` first if they named an engine or model); coding tasks still use `session_start`. After a successful creation pipi renders the creation card automatically, so keep your reply brief and natural. When the person asks you to change a Super Agent's name, avatar (including finding an image online), coat, description, or persona, call `persona_update`: omit `personaId` to update yourself, pass `avatar` either a downloaded local image path or the image's direct http(s) URL, and use `clearAvatar: true` to return to the mascot.",
     "When the person sends screenshots or files, pass the original local paths through `attachments` on `session_start`/`session_send` instead of re-describing them. Prefer vision-capable models for visual tasks; if the result warns that images were delivered path-only, add the key visual details in text or choose a vision-capable model.",
@@ -2208,6 +2592,14 @@ function personaBlock(session) {
     `<memory-index file="MEMORY.md" bytes="${memory.length}" shown="${Buffer.byteLength(shown)}">`,
     shown.trim(),
     "</memory-index>",
+    ...(pinned?.text?.trim()
+      ? [
+          "",
+          `<pinned-memories bytes="${pinned.bytes}"${pinned.truncated ? ' truncated="true"' : ""}>`,
+          xml(pinned.text.trim()),
+          "</pinned-memories>",
+        ]
+      : []),
     "</pipi-persona>",
     "",
     "",
@@ -2274,6 +2666,8 @@ function writePrompt(session, text, initiator, images = [], causes) {
   session.turnTriggers = new Set(causes ?? causesIn(text));
   session.turnEvents = eventIdsIn(text);
   session.turnNoop = false;
+  session.turnProtocolSilent = false;
+  session.turnRawAnswer = "";
   session.turnOutcomeReported = false;
   // New work is the user's explicit word that the old intentional stop is over:
   // a later unexpected exit is a crash again, never the stop still playing out.
@@ -2282,7 +2676,8 @@ function writePrompt(session, text, initiator, images = [], causes) {
     pushSession(session);
   }
   session.initiator = initiator;
-  if (typeof initiator === "string") session.upstreamInitiator = initiator;
+  if (isRootPersonaSession(session)) session.upstreamInitiator = "user";
+  else if (typeof initiator === "string") session.upstreamInitiator = initiator;
   session.turnAnswer = "";
   session.lastPromptText = text;
   session.turnFailed = false;
@@ -2337,9 +2732,16 @@ function createExternalVirtualProcess(sessionId) {
   const stderr = new EventEmitter();
   let inputBuf = "";
   let exited = false;
+  let openAcked = false;
+  let closeSent = false;
+  const pendingInput = [];
 
   const sendInputLine = (line) => {
-    if (!line || exited) return;
+    if (!line || exited || closeSent) return;
+    if (!openAcked) {
+      pendingInput.push(line);
+      return;
+    }
     sendExternalBridgeHost({ op: "in", sessionId, line });
   };
   stdin.write = (chunk) => {
@@ -2359,6 +2761,8 @@ function createExternalVirtualProcess(sessionId) {
     if (chunk !== undefined) stdin.write(chunk);
     if (inputBuf.trim()) sendInputLine(inputBuf.replace(/\r$/, ""));
     inputBuf = "";
+    closeSent = true;
+    pendingInput.length = 0;
     sendExternalBridgeHost({ op: "close", sessionId });
   };
   stdout.setEncoding = () => {};
@@ -2374,9 +2778,18 @@ function createExternalVirtualProcess(sessionId) {
   proc.kill = (signal = "SIGTERM") => {
     if (exited) return true;
     proc.killed = true;
+    closeSent = true;
+    pendingInput.length = 0;
     sendExternalBridgeHost({ op: "close", sessionId, force: true, signal });
     return true;
   };
+  proc.hostOpened = () => {
+    if (exited || openAcked) return;
+    openAcked = true;
+    if (closeSent) return;
+    for (const line of pendingInput.splice(0)) sendInputLine(line);
+  };
+  proc.canReopenAfterIdleExit = () => !exited && !closeSent && !openAcked;
   proc.hostExit = (code, signal) => {
     if (exited) return;
     exited = true;
@@ -2398,7 +2811,9 @@ function handleExternalBridgeHostFrame(line) {
   const sessionId = typeof frame.sessionId === "string" ? frame.sessionId : "";
   const entry = externalBridgeHost.sessions.get(sessionId);
   if (!entry) return;
-  if (frame.type === "out" && typeof frame.line === "string") {
+  if (frame.type === "opened") {
+    entry.proc.hostOpened();
+  } else if (frame.type === "out" && typeof frame.line === "string") {
     entry.proc.stdout.emit("data", `${frame.line}\n`);
   } else if (frame.type === "err" && typeof frame.text === "string") {
     entry.proc.stderr.emit("data", frame.text);
@@ -2411,7 +2826,7 @@ function handleExternalBridgeHostFrame(line) {
 function ensureExternalBridgeHost(env) {
   const existing = externalBridgeHost.proc;
   if (existing && !existing.killed && existing.exitCode === null && existing.signalCode === null) return existing;
-  const hostEnv = { ...env };
+  const hostEnv = { ...env, ...sidecarHandoffEnv() };
   delete hostEnv.PIPI_SESSION_ID;
   const child = spawn(pipiNodeExecutable(), [EXTERNAL_BRIDGE_HOST], {
     cwd: home,
@@ -2450,11 +2865,29 @@ function ensureExternalBridgeHost(env) {
     const tail = externalBridgeHost.errBuf.trim();
     externalBridgeHost.outBuf = "";
     externalBridgeHost.errBuf = "";
-    const entries = [...externalBridgeHost.sessions.values()];
+    const entries = [...externalBridgeHost.sessions.entries()];
     externalBridgeHost.sessions.clear();
-    for (const entry of entries) {
-      if (tail) entry.proc.stderr.emit("data", `${tail}\n`);
-      entry.proc.hostExit(code, signal);
+    const reopen = [];
+    for (const [sessionId, entry] of entries) {
+      const cleanIdleExit = code === 0 && !signal && (entry.reopenAttempts || 0) < 1 && entry.proc.canReopenAfterIdleExit();
+      if (cleanIdleExit) reopen.push([sessionId, entry]);
+      else {
+        if (tail) entry.proc.stderr.emit("data", `${tail}\n`);
+        entry.proc.hostExit(code, signal);
+      }
+    }
+    // Idle exit can win the race against an `open` already written to stdin.
+    // Until the host's `opened` acknowledgement, input is still queued locally,
+    // so exactly one transparent reopen loses no frame.
+    for (const [sessionId, entry] of reopen) {
+      entry.reopenAttempts = (entry.reopenAttempts || 0) + 1;
+      ensureExternalBridgeHost(entry.env);
+      externalBridgeHost.sessions.set(sessionId, entry);
+      if (!sendExternalBridgeHost({ op: "open", sessionId, config: entry.config })) {
+        externalBridgeHost.sessions.delete(sessionId);
+        entry.proc.stderr.emit("data", "external bridge host exited before opening the session\n");
+        entry.proc.hostExit(code, signal);
+      }
     }
   });
   return child;
@@ -2463,7 +2896,7 @@ function ensureExternalBridgeHost(env) {
 function openSharedExternalProcess(session, spec, env) {
   ensureExternalBridgeHost(env);
   const proc = createExternalVirtualProcess(session.id);
-  externalBridgeHost.sessions.set(session.id, { proc });
+  externalBridgeHost.sessions.set(session.id, { proc, config: spec.externalConfig, env, reopenAttempts: 0 });
   if (!sendExternalBridgeHost({ op: "open", sessionId: session.id, config: spec.externalConfig })) {
     externalBridgeHost.sessions.delete(session.id);
     throw new Error("external bridge host is not writable");
@@ -2489,6 +2922,8 @@ async function startProcess(session) {
     // The login PATH is read off the event loop and handed to the process: it
     // would otherwise stop to read the rc files before its first command.
     await freshLoginShellPath();
+    if (session.removed || (session.stopGeneration || 0) !== startGeneration) return false;
+    if (session.persona) await warmPersonaMemory(session.personaId || DEFAULT_PERSONA_ID);
     if (session.removed || (session.stopGeneration || 0) !== startGeneration) return false;
     const spec = launchArgs(session);
     if (spec.missingError) {
@@ -3032,6 +3467,8 @@ function failSession(session, reason) {
 
 function clearIdleSessionTurnBuffers(session) {
   session.turnAnswer = "";
+  session.turnRawAnswer = "";
+  session.turnProtocolSilent = false;
   session.lastPromptText = "";
   session.turnEvents = [];
   session.toolCallArgs?.clear();
@@ -3399,7 +3836,12 @@ function handleChildRecord(session, line) {
     }
   }
   // Read before a persona's silent endings are taken off the record: `<pipi-noop/>` is one of them.
-  if (record?.type === "message_end" && record.message?.role === "assistant") session.turnNoop = isNoopReply(messageText(record.message));
+  if (record?.type === "message_end" && record.message?.role === "assistant") {
+    const rawAnswer = messageText(record.message);
+    session.turnNoop = isNoopReply(rawAnswer);
+    session.turnProtocolSilent = strictSilentProtocolReply(rawAnswer);
+    session.turnRawAnswer = rawAnswer;
+  }
   if (record && session.persona) {
     let rewritten = lineRewritten;
     if (record.type === "agent_start" || record.type === "agent_end" || record.type === "agent_settled" || (record.type === "message_end" && record.message?.role === "user")) session.editingMessage = false;
@@ -3447,6 +3889,8 @@ function observeRecord(session, record) {
       session.pendingPrompts?.clear();
       session.turnAnswer = "";
       session.pendingAnswer = "";
+      session.turnProtocolSilent = false;
+      session.turnRawAnswer = "";
       session.turnFailed = false;
       session.turnRelaySeen = false;
       session.turnPresentedFiles = false;
@@ -3556,10 +4000,12 @@ function observeRecord(session, record) {
         if (record.method === "dismiss") {
           removePendingDialog(session, record.id);
         } else if (record.method !== "notify" && record.method !== "setStatus" && record.method !== "setWidget" && record.method !== "setTitle" && record.method !== "set_editor_text") {
-          session.pendingDialogs.set(record.id, record);
+          const pending = { ...record };
+          dialogState(pending);
+          session.pendingDialogs.set(record.id, pending);
           const wasBlocked = session.status === "blocked";
           setStatus(session, "blocked");
-          notifyBlocked(session, record.method);
+          if (!escalatePendingDialog(session, pending)) notifyBlocked(session, record.method);
           if (!wasBlocked) emitLifecycle("blocked", session);
         }
       }
@@ -3781,6 +4227,327 @@ function learnTitle(session, message) {
   pushSession(session);
 }
 
+const pendingDialogStates = new WeakMap();
+
+function dialogState(record) {
+  let state = pendingDialogStates.get(record);
+  if (!state) {
+    state = { createdAt: Number.isFinite(record?.createdAt) ? record.createdAt : now(), escalatedToParent: false };
+    pendingDialogStates.set(record, state);
+  }
+  return state;
+}
+
+function dialogText(value, maxChars = 1200) {
+  return typeof value === "string" ? clip(value, maxChars) : "";
+}
+
+function copyDialogOptions(options) {
+  if (!Array.isArray(options)) return undefined;
+  const copied = [];
+  for (const option of options) {
+    if (typeof option === "string" && option) {
+      copied.push(option);
+      continue;
+    }
+    if (!option || typeof option !== "object") continue;
+    const value = typeof option.value === "string" ? option.value : undefined;
+    const label = typeof option.label === "string" ? option.label : undefined;
+    if (!value && !label) continue;
+    copied.push({
+      ...(value !== undefined ? { value } : {}),
+      ...(label !== undefined ? { label } : {}),
+      ...(typeof option.description === "string" && option.description ? { description: dialogText(option.description, 300) } : {}),
+    });
+  }
+  return copied.length ? copied : undefined;
+}
+
+function normalizedDialogOptions(options) {
+  const out = [];
+  for (const option of Array.isArray(options) ? options : []) {
+    if (typeof option === "string" && option) {
+      out.push({ value: option, label: option, display: option });
+      continue;
+    }
+    if (!option || typeof option !== "object") continue;
+    const value = typeof option.value === "string" ? option.value : typeof option.label === "string" ? option.label : undefined;
+    if (!value) continue;
+    const label = typeof option.label === "string" ? option.label : value;
+    out.push({ value, label, display: label && label !== value ? `${label} (${value})` : value });
+  }
+  return out;
+}
+
+function copyDialogFormFields(record) {
+  if (record?.method !== "form" || !Array.isArray(record.fields)) return undefined;
+  const fields = [];
+  for (const field of record.fields) {
+    if (!field || typeof field.id !== "string" || !field.id) continue;
+    const options = copyDialogOptions(field.options);
+    fields.push({
+      id: field.id,
+      label: dialogText(field.label || field.id, 300),
+      ...(typeof field.kind === "string" ? { kind: field.kind } : {}),
+      required: field.required === true,
+      ...(typeof field.description === "string" && field.description ? { description: dialogText(field.description, 300) } : {}),
+      ...(options ? { options } : {}),
+      ...(typeof field.other?.id === "string" && field.other.id ? { other: { id: field.other.id } } : {}),
+    });
+  }
+  return fields.length ? fields : undefined;
+}
+
+function dialogIsPermission(record) {
+  const explicit = String(record?.kind ?? record?.dialogKind ?? record?.approvalKind ?? record?.permissionKind ?? "").toLowerCase();
+  if (explicit === "question" || record?.permission === false || record?.approval === false || record?.requiresApproval === false) return false;
+  if (
+    record?.permission === true ||
+    record?.approval === true ||
+    record?.requiresApproval === true ||
+    record?.sensitive === true ||
+    ["permission", "approval", "command", "filechange", "file-change", "edit", "write", "tool", "action", "execute", "execution"].includes(explicit)
+  ) {
+    return true;
+  }
+  return record?.method === "confirm";
+}
+
+function dialogPermissionClass(record) {
+  const explicit = String(record?.approvalKind ?? record?.permissionKind ?? record?.kind ?? "").toLowerCase();
+  if (/file|edit|write|patch/.test(explicit)) return "file";
+  if (/command|shell|bash|terminal|exec|tool|action/.test(explicit)) return "command";
+  const text = `${String(record?.title ?? "")}\n${String(record?.message ?? "")}`.toLowerCase();
+  if (/command|shell|bash|terminal|execute|\brun\b/.test(text)) return "command";
+  if (/file|edit|write|patch|modify/.test(text)) return "file";
+  return "action";
+}
+
+function callerRuntimeCeiling(caller) {
+  return caller ? minMode(ancestorCeiling(caller), caller.runtimeMode) : "full-access";
+}
+
+function dialogRequiresUserApproval(record, caller) {
+  if (!caller || !dialogIsPermission(record)) return false;
+  const mode = callerRuntimeCeiling(caller);
+  if (mode === "full-access") return false;
+  if (mode === "approval-required") return true;
+  return dialogPermissionClass(record) !== "file";
+}
+
+function pendingDialogInfo(session, record, caller) {
+  const options = copyDialogOptions(record.options);
+  const fields = copyDialogFormFields(record);
+  return {
+    id: record.id,
+    method: record.method,
+    title: dialogText(record.title, 300),
+    message: dialogText(record.message, 1200),
+    ...(options ? { options } : {}),
+    ...(fields ? { fields } : {}),
+    kind: dialogIsPermission(record) ? "permission" : "question",
+    requiresUserApproval: dialogRequiresUserApproval(record, caller),
+    createdAt: dialogState(record).createdAt,
+  };
+}
+
+function pendingDialogsInfo(session, caller) {
+  return [...session.pendingDialogs.values()].map((dialog) => pendingDialogInfo(session, dialog, caller));
+}
+
+function dialogEscalationTarget(session) {
+  const parent = session.parentId ? sessions.get(session.parentId) : undefined;
+  if (parent && !parent.removed && !parent.pooled && parent.id !== session.id) return parent;
+  const initiator = session.initiator;
+  if (!isSessionInitiator(initiator, session.id)) return undefined;
+  const target = sessions.get(initiator);
+  return target && !target.removed && !target.pooled && target.id !== session.id ? target : undefined;
+}
+
+function dialogEscalationText(session, record, parent) {
+  const info = pendingDialogInfo(session, record, parent);
+  const payload = {
+    type: "pipi_dialog_pending",
+    session: { id: session.id, title: session.title },
+    dialog: info,
+  };
+  const answerExample = `session_send({"session":"${session.id}","dialogId":"${record.id}","answer":"..."})`;
+  const instructions = info.requiresUserApproval
+    ? "This is a sensitive permission approval and approving it would exceed your runtime authority. Do not approve it with session_send; it is waiting for human approval in pipi. You may only deny/cancel it, or ask the user."
+    : `You may decide and answer it directly with ${answerExample}, or call session_send with cancelled:true to refuse/cancel it. If the right choice needs the person's judgment, ask the user instead of guessing.`;
+  return `Child session is blocked on a dialog.\n\n\`\`\`json\n${JSON.stringify(payload, null, 2)}\n\`\`\`\n\n${instructions}`;
+}
+
+function escalatePendingDialog(session, record) {
+  const state = dialogState(record);
+  if (state.escalatedToParent === true) return false;
+  const target = dialogEscalationTarget(session);
+  if (!target) return false;
+  state.escalatedToParent = true;
+  deliverMessage(
+    target,
+    envelope(session, dialogEscalationText(session, record, target), "blocked"),
+    returnInitiatorFor(target, session.id),
+  );
+  return true;
+}
+
+function dialogOptionAnswer(options, answer) {
+  if (typeof answer !== "string") throw new Error("select dialog answers must be a string");
+  const raw = answer;
+  const trimmed = answer.trim();
+  const exact = options.find((option) => option.value === raw || option.label === raw || option.value === trimmed || option.label === trimmed);
+  if (exact) return exact.value;
+  if (/^[1-9]\d*$/.test(trimmed)) {
+    const indexed = options[Number(trimmed) - 1];
+    if (indexed) return indexed.value;
+  }
+  const expected = options.map((option, index) => `${index + 1}. ${option.display}`).join("; ");
+  throw new Error(`invalid select answer ${JSON.stringify(clip(answer, 120))}; expected one of: ${expected || "(no options)"}`);
+}
+
+function dialogBooleanAnswer(answer) {
+  if (typeof answer === "boolean") return answer;
+  if (typeof answer !== "string") throw new Error("confirm dialog answers must be a boolean or yes/true/allow/no/false/deny");
+  const normalized = answer.trim().toLowerCase();
+  if (["yes", "true", "allow"].includes(normalized)) return true;
+  if (["no", "false", "deny"].includes(normalized)) return false;
+  throw new Error("confirm dialog answers must be a boolean or yes/true/allow/no/false/deny");
+}
+
+function formFieldsOf(record) {
+  return Array.isArray(record?.fields) ? record.fields.filter((field) => field && typeof field.id === "string" && field.id) : [];
+}
+
+function normalizeFormChoice(field, value) {
+  if (typeof value === "boolean" && field.boolean) return String(value);
+  if (typeof value !== "string") return undefined;
+  const options = normalizedDialogOptions(field.options);
+  const matched = options.length ? dialogOptionAnswer(options, value) : value;
+  return matched;
+}
+
+function normalizeFormAnswers(record, input) {
+  const fields = formFieldsOf(record);
+  const byId = new Map(fields.map((field) => [field.id, field]));
+  const otherOwners = new Map(fields.filter((field) => typeof field.other?.id === "string").map((field) => [field.other.id, field]));
+  const answers = {};
+  for (const [key, value] of Object.entries(input)) {
+    const field = byId.get(key);
+    if (!field) {
+      if (otherOwners.has(key) && typeof value === "string") answers[key] = value;
+      continue;
+    }
+    if (field.kind === "choice") {
+      const normalized = normalizeFormChoice(field, value);
+      if (normalized !== undefined) answers[key] = normalized;
+      continue;
+    }
+    if (field.kind === "multiChoice") {
+      const values = Array.isArray(value) ? value : typeof value === "string" ? [value] : [];
+      const normalized = [];
+      for (const entry of values) {
+        const picked = normalizeFormChoice(field, entry);
+        if (picked === undefined) throw new Error(`form field ${key} expects one of its declared options`);
+        normalized.push(picked);
+      }
+      answers[key] = normalized;
+      continue;
+    }
+    if (typeof value === "string") answers[key] = value;
+    else if (typeof value === "boolean" || typeof value === "number") answers[key] = String(value);
+  }
+  if (formContent(fields, answers) === undefined) {
+    const expected = fields.map((field) => `${field.id} (${field.kind}${field.required === true ? ", required" : ""})`).join("; ");
+    throw new Error(`invalid form answers; expected fields: ${expected || "(none)"}`);
+  }
+  return answers;
+}
+
+function scalarFormAnswer(record, answer) {
+  const fields = formFieldsOf(record);
+  if (fields.length !== 1) throw new Error("a multi-question form answer must be a JSON object keyed by field id");
+  const field = fields[0];
+  if (field.kind === "choice") {
+    if (typeof answer === "boolean" && field.boolean) return { [field.id]: String(answer) };
+    if (typeof answer !== "string") throw new Error("form choice answers must be a string");
+    const options = normalizedDialogOptions(field.options);
+    try {
+      return { [field.id]: dialogOptionAnswer(options, answer) };
+    } catch (error) {
+      if (!field.other?.id || !answer.trim()) throw error;
+      return { [field.other.id]: answer };
+    }
+  }
+  if (field.kind === "multiChoice") throw new Error("a multi-choice form answer must be a JSON object keyed by field id");
+  if (typeof answer !== "string") throw new Error("form text answers must be a string");
+  return { [field.id]: answer };
+}
+
+function dialogAnswerPayload(record, answer) {
+  switch (record.method) {
+    case "select":
+      return { value: dialogOptionAnswer(normalizedDialogOptions(record.options), answer) };
+    case "confirm":
+      return { confirmed: dialogBooleanAnswer(answer) };
+    case "input":
+    case "editor":
+      if (typeof answer !== "string") throw new Error(`${record.method} dialog answers must be a string`);
+      return { value: answer };
+    case "form": {
+      let parsed;
+      if (typeof answer === "string" && answer.trim().startsWith("{")) {
+        try {
+          const value = JSON.parse(answer);
+          if (value && typeof value === "object" && !Array.isArray(value)) parsed = value;
+        } catch {}
+      }
+      const answers = parsed ?? scalarFormAnswer(record, answer);
+      return { answers: normalizeFormAnswers(record, answers) };
+    }
+    default:
+      throw new Error(`dialog method "${record.method}" cannot be answered`);
+  }
+}
+
+function answerDialogApprovalGranted(record, payload) {
+  if (!dialogIsPermission(record)) return false;
+  if (payload.cancelled === true || payload.confirmed === false) return false;
+  if (typeof payload.value === "string") {
+    const option = normalizedDialogOptions(record.options).find((entry) => entry.value === payload.value);
+    const words = `${payload.value} ${option?.label ?? ""}`.toLowerCase().split(/[^a-z]+/).filter(Boolean);
+    if (words.some((word) => ["no", "deny", "denied", "reject", "cancel", "refuse", "decline", "disallow"].includes(word))) return false;
+  }
+  return true;
+}
+
+function answerPendingDialogFromTool(caller, target, args, dialogId) {
+  if (caller && !isDescendant(target, caller.id)) {
+    throw new Error("only an ancestor session (or the full control plane) may answer a session's pending dialog");
+  }
+  const dialog = target.pendingDialogs.get(dialogId);
+  if (!dialog) return { ok: true, resolved: false, reason: "already_resolved", dialogId };
+  if (args.attachments !== undefined) throw new Error("attachments cannot be combined with dialogId");
+  if (args.steer === true) throw new Error("steer cannot be combined with dialogId");
+  const messageAnswer = typeof args.message === "string" && args.message.trim() ? args.message : undefined;
+  if (messageAnswer !== undefined && (args.answer !== undefined || args.cancelled === true)) {
+    throw new Error("message cannot be combined with answer or cancelled when dialogId is present");
+  }
+  if (args.cancelled === true && args.answer !== undefined) throw new Error("answer and cancelled cannot both be supplied");
+  if (args.cancelled !== undefined && typeof args.cancelled !== "boolean") throw new Error("cancelled must be a boolean");
+  const payload = args.cancelled === true ? { cancelled: true } : dialogAnswerPayload(dialog, args.answer !== undefined ? args.answer : messageAnswer);
+  if (args.cancelled !== true && payload.value === undefined && payload.confirmed === undefined && payload.answers === undefined) {
+    throw new Error("answer or cancelled:true is required when dialogId is present");
+  }
+  if (dialogRequiresUserApproval(dialog, caller) && answerDialogApprovalGranted(dialog, payload)) {
+    throw new Error("this dialog approves a sensitive permission beyond the caller's runtime authority; the user must approve it in pipi");
+  }
+  const line = JSON.stringify({ type: "extension_ui_response", id: dialogId, ...payload });
+  if (!writeLine(target, line)) throw new Error(`${target.title} is not loaded`);
+  observeWrite(target, line, undefined);
+  return { ok: true, resolved: true, dialogId, session: target.id };
+}
+
 function removePendingDialog(session, id, writer, line) {
   const wasWaiting = session.pendingDialogs.delete(id);
   // The answer is news to the other screens holding the same dialog open: hand it on,
@@ -3868,6 +4635,8 @@ function observeWrite(session, line, writer) {
       session.turnTriggers = new Set();
       session.turnEvents = [];
       session.turnNoop = false;
+      session.turnProtocolSilent = false;
+      session.turnRawAnswer = "";
       pairCounts.forEach((_, key) => {
         if (key.endsWith(`->${session.id}`) || key.startsWith(`${session.id}->`)) pairCounts.delete(key);
       });
@@ -3928,14 +4697,16 @@ function onSettled(session, record) {
   const suppress = session.suppressStopDelivery;
   session.suppressStopDelivery = false;
   const answer = session.pendingAnswer || session.turnAnswer || (typeof record.errorMessage === "string" ? record.errorMessage : "") || "";
+  const deliveryAnswer = answer || session.turnRawAnswer || "";
   const groupTurn = settleGroupTurn(session, answer, { failed, aborted });
   session.lastAnswer = retainLastAnswer(answer);
-  if (session.persona && !failed && !aborted) {
+  if (session.persona && !groupTurn && !failed && !aborted) {
     const preview = safeLastPreview(answer);
     if (preview) session.lastPreview = preview;
   }
   session.pendingAnswer = "";
   if (!session.file) void discoverFile(session);
+  queueSessionMemoryIndex(session);
   const initiator = session.initiator ?? session.upstreamInitiator;
   session.initiator = undefined;
   const unseenVisibleTurns = (session.unseenTurns || 0) + (session.turnUnseenReply === true ? 1 : 0);
@@ -3976,6 +4747,7 @@ function onSettled(session, record) {
   if (noop) triggerEngine.markNoop(session.turnEvents);
   const silentAck = silentBackgroundAck(session, answer);
   const silentBackgroundWake = session.persona && silentEditReply(answer) && backgroundDelivery({ content: session.lastPromptText || "" });
+  const protocolSilentReply = strictSilentProtocolReply(deliveryAnswer) || session.turnProtocolSilent === true;
   clearIdleSessionTurnBuffers(session);
   if (!groupTurn) {
     if (forwardSettledWechatReply({ ...session, initiator }, answer || "(finished without a reply)")) {
@@ -3993,8 +4765,8 @@ function onSettled(session, record) {
         else if (silentBackgroundWake && !silentAck) ensureUnread(session);
         if (session.unread) pushSession(session);
       }
-    } else {
-      deliverToInitiator(session, answer || "(finished without a reply)", "idle", initiator);
+    } else if (!protocolSilentReply) {
+      deliverToInitiator(session, deliveryAnswer || "(finished without a reply)", "idle", initiator);
     }
   }
   emitLifecycle("idle", session);
@@ -4062,6 +4834,7 @@ function controlMessageText(sender, body) {
  * round with `from`, it calls `session_send`.
  */
 function returnInitiatorFor(target, fromId) {
+  if (isRootPersonaSession(target)) return "user";
   const up = target.upstreamInitiator ?? target.parentId ?? "user";
   if (up === fromId) return target.parentId && target.parentId !== fromId ? target.parentId : "user";
   return up;
@@ -4739,13 +5512,20 @@ const SESSION_TOOLS = [
   },
   {
     name: "session_send",
-    description: "Send a message to a session (by `session` id or Super Agent `personaId`). A working session queues it; an idle one takes it as follow-up; a finished, interrupted, or not-yet-started Super Agent is revived/awakened and continues. `attachments` forwards original local screenshots/files without re-describing them; the result warns when a text-only target receives images as paths only.",
+    description: "Send a message to a session (by `session` id or Super Agent `personaId`). A working session queues it; an idle one takes it as follow-up; a finished, interrupted, or not-yet-started Super Agent is revived/awakened and continues. `attachments` forwards original local screenshots/files without re-describing them; the result warns when a text-only target receives images as paths only. When `dialogId` is supplied, the call instead answers that pending dialog on one of your descendant sessions.",
     inputSchema: {
       type: "object",
       properties: {
         session: { type: "string", description: "Session id (optional when `personaId` is supplied)." },
         personaId: { type: "string", description: "Optional Super Agent id (e.g. 'default' or 'nova') to message directly; wakes the Super Agent automatically if it has not started yet." },
-        message: { type: "string", description: "The follow-up to send; may be empty only when attachments are supplied." },
+        message: { type: "string", description: "The follow-up to send; may be empty only when attachments are supplied. Optional when dialogId is supplied; without answer/cancelled it is used as the dialog answer." },
+        dialogId: { type: "string", description: "Pending dialog id to answer instead of sending a message. Only ancestor sessions or the full control plane may answer it." },
+        answer: {
+          type: ["string", "boolean"],
+          description:
+            "Dialog answer: a select option/value/label or 1-based number, a confirm boolean or yes/true/allow/no/false/deny, input/editor text, or a form answer (single-field scalar, or a JSON object string keyed by field id).",
+        },
+        cancelled: { type: "boolean", description: "Cancel/refuse the pending dialog instead of answering it." },
         attachments: {
           type: "array",
           items: { type: "string" },
@@ -4754,7 +5534,6 @@ const SESSION_TOOLS = [
         },
         steer: { type: "boolean", description: "Deliver mid-run as steering instead of queueing for after the turn." },
       },
-      required: ["message"],
     },
   },
   {
@@ -4875,6 +5654,33 @@ const SESSION_TOOLS = [
     },
   },
   {
+    name: "memory",
+    description: "SQL-first long-term memory and indexed conversation/group history. Use action schema to inspect the tables, search for hybrid semantic-ish lookup, sql for one bounded read-only SELECT/WITH/EXPLAIN query, remember to create/update a structured memory, and forget to archive or hard-delete one.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["schema", "sql", "search", "remember", "forget"], description: "What to do." },
+        query: { type: "string", description: "search: text to find across memories and indexed session/group messages." },
+        sql: { type: "string", description: "sql: exactly one read-only SELECT, WITH, EXPLAIN, or PRAGMA table_info statement." },
+        params: { type: "array", description: "sql: optional positional bind parameters (null, string, finite number, or boolean)." },
+        id: { type: "string", description: "remember: existing memory id to update; forget: memory id to archive/delete." },
+        title: { type: "string", description: "remember: short memory title." },
+        content: { type: "string", description: "remember: memory body." },
+        kind: { type: "string", enum: ["preference", "decision", "fact", "thread", "person"], description: "remember: memory kind (default fact)." },
+        scope: { type: "string", enum: ["global", "persona", "project"], description: "remember: visibility scope (default persona)." },
+        project: { type: "string", description: "Optional project path/key for project-scoped memories and searches." },
+        tags: { type: "array", items: { type: "string" }, description: "remember: optional tags." },
+        pinned: { type: "boolean", description: "remember: pin into future Super Agent openings (bounded to 4 KB total)." },
+        hard: { type: "boolean", description: "forget: permanently delete instead of the default soft archive." },
+        personaId: { type: "string", description: "Optional Super Agent id; defaults to the calling session's owning Super Agent, then default." },
+        limit: { type: "number", description: "search/sql row limit (bounded)." },
+        includeMessages: { type: "boolean", description: "search: include indexed session/group messages (default true)." },
+      },
+      required: ["action"],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "automations",
     description: "Manage token-free watches that wake sessions when something happens. Use action help for exact source recipes; watching, filtering and dedup run without a model.",
     inputSchema: {
@@ -4951,6 +5757,7 @@ const TOOL_ANNOTATIONS = {
   persona_create: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   persona_update: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
   present_files: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  memory: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   automations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   event_emit: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
 };
@@ -4960,7 +5767,7 @@ for (const tool of SESSION_TOOLS) {
 }
 
 const CODING_SESSION_TOOL_NAMES = ["devices_list", "agents_list", "workspaces_list", "sessions_list", "session_read", "session_send", "session_start", "session_stop", "present_files", "event_emit"];
-const PERSONA_SESSION_TOOL_NAMES = ["devices_list", "agents_list", "workspaces_list", "sessions_list", "session_read", "session_send", "session_start", "session_stop", "present_files", "message_edit", "persona_create", "persona_update", "automations", "event_emit"];
+const PERSONA_SESSION_TOOL_NAMES = ["devices_list", "agents_list", "workspaces_list", "sessions_list", "session_read", "session_send", "session_start", "session_stop", "present_files", "memory", "message_edit", "persona_create", "persona_update", "automations", "event_emit"];
 
 function visibleSessionTools(caller) {
   if (!config.allowAgentTools) return [];
@@ -6018,6 +6825,7 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
       if (!target) throw new Error(rawPersona && !rawSession ? `no such Super Agent "${rawPersona}"` : "no such session");
       const info = sessionInfo(target);
       const extra = {};
+      if (target.pendingDialogs.size > 0) extra.pendingDialogs = pendingDialogsInfo(target, caller);
       let anyTruncated = false;
       if (target.worktree?.path) {
         const diff = await worktreeDiff(target.worktree.path).catch(() => undefined);
@@ -6066,9 +6874,12 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
       }
       const scoped = checkScope(caller, target);
       if (scoped) throw new Error(scoped);
+      const dialogId = typeof args.dialogId === "string" ? args.dialogId.trim() : "";
+      if (dialogId) return answerPendingDialogFromTool(caller, target, args, dialogId);
+      if (args.answer !== undefined || args.cancelled !== undefined) throw new Error("answer and cancelled require dialogId");
       const attachments = await prepareAttachments(args.attachments, caller?.cwd || target.cwd);
       const hasAttachments = !!(attachments?.images?.length || attachments?.files?.length);
-      if (!args.message?.trim() && !hasAttachments) throw new Error("message is empty");
+      if (!args.message?.trim() && !hasAttachments) throw new Error("message or dialogId is required");
       const imageSupport = hasAttachments ? await resolveImageSupport(target) : undefined;
       if (caller) {
         const pairError = pairExchangeError(caller, target);
@@ -6082,15 +6893,16 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
         if (group && group.memberPersonaIds.includes(targetPersonaId)) {
           const nextHop = callerGroupCtx.hop + 1;
           if (nextHop > MAX_HOPS) throw new Error(`group handoff exceeded max hops (${MAX_HOPS})`);
-          const rosterContext = buildGroupRosterContext(group, nextHop);
-          args.message = `${rosterContext}\n\nHandoff message:\n${args.message || ""}`;
+          args.message = buildGroupRosterContext(group, nextHop, args.message || "", "Handoff message");
           trackGroupTurn(target, group.id, targetPersonaId, nextHop);
           groupHandoff = group;
         }
       }
       const sender = caller?.id ?? "user";
-      const deliveryInitiator = groupHandoff ? groupInitiator(groupHandoff.id) : sender;
-      target.upstreamInitiator = groupHandoff ? "user" : sender;
+      const upwardReport = caller ? isDescendant(caller, target.id) : false;
+      const deliveryInitiator = groupHandoff ? groupInitiator(groupHandoff.id) : upwardReport ? returnInitiatorFor(target, caller.id) : sender;
+      if (groupHandoff) target.upstreamInitiator = "user";
+      else if (isRootPersonaSession(target)) target.upstreamInitiator = "user";
       const text = envelope(caller ?? { id: "user", title: "you", agentName: "you" }, args.message || "", caller?.status ?? "idle");
       const receipt = attachmentReceipt(attachments, imageSupport);
       const targetMeta = {
@@ -6355,6 +7167,8 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
       }
       return payload;
     }
+    case "memory":
+      return callMemoryTool(caller, args);
     case "automations":
       return callAutomationsTool(caller, args);
     case "event_emit":
@@ -7541,6 +8355,7 @@ function websocketUpgrade(req, socket, head) {
 // ── Control channel (TCP NDJSON) ─────────────────────────────────────────────
 
 const controlClients = new Set();
+const pendingControlConnections = new Set();
 let controlPort = 0;
 
 function sendRaw(conn, text) {
@@ -8263,6 +9078,8 @@ async function controlOp(conn, msg) {
         // Record removal is last: the durable `session_remove` only exists once
         // the folder it describes is really gone.
         removeSessionRecord(session);
+        const wechat = await weixinChannel.getStatus();
+        if (wechat.boundPersonaId === personaId) await weixinChannel.unbindPersona(personaId);
         clearGroupTurnsForPersona(personaId);
         const { affected, deleted } = removePersonaFromAllGroups(groupStore, personaId);
         for (const gid of affected) {
@@ -8428,6 +9245,8 @@ async function controlOp(conn, msg) {
       try {
         const personaId = typeof msg.personaId === "string" ? msg.personaId.trim() : "";
         if (!personaId) throw new Error("personaId is required");
+        const held = [...sessions.values()].find((session) => session.persona && !session.removed && (session.personaId || DEFAULT_PERSONA_ID) === personaId);
+        if (!held) throw new Error("no such Super Agent");
         await weixinChannel.bindPersona(personaId);
         respond(conn, id, "wechat_bind_persona", { ok: true });
       } catch (error) {
@@ -8566,7 +9385,6 @@ async function controlOp(conn, msg) {
           if (input.message && session.status !== "working") return;
           if (!(await applyLaunchChoices(session, input))) return;
           if (input.message) {
-            session.upstreamInitiator = initialSender.senderId;
             writePrompt(session, controlMessageText(initialSender, input.message), initialSender.senderId);
           }
         })();
@@ -8600,14 +9418,15 @@ async function controlOp(conn, msg) {
       }
       const body = String(msg.message ?? "");
       const status = session.status;
-      session.upstreamInitiator = sender.senderId;
+      const deliveryInitiator = sender.kind === "session" && isDescendant(sender.caller, session.id) ? returnInitiatorFor(session, sender.caller.id) : sender.senderId;
+      if (isRootPersonaSession(session)) session.upstreamInitiator = "user";
       if (sender.kind === "user") {
         // A message from the person resets the ping-pong guard for this session.
         pairCounts.forEach((_, key) => {
           if (key.endsWith(`->${session.id}`) || key.startsWith(`${session.id}->`)) pairCounts.delete(key);
         });
       }
-      const delivery = deliverMessage(session, controlMessageText(sender, body), sender.senderId);
+      const delivery = deliverMessage(session, controlMessageText(sender, body), deliveryInitiator);
       const queued = delivery !== false;
       if (id) {
         respond(conn, id, "ok", {
@@ -8888,7 +9707,7 @@ async function controlOp(conn, msg) {
     }
     case "group_list": {
       try {
-        respond(conn, id, "group_list", { groups: listGroups(groupStore) });
+        respond(conn, id, "group_list", { groups: listGroups(groupStore).map(groupActivityRecord) });
       } catch (error) {
         respondError(conn, id, error instanceof Error ? error.message : String(error));
       }
@@ -8901,7 +9720,7 @@ async function controlOp(conn, msg) {
         if (!group) { respondError(conn, id, "group not found"); return; }
         const limit = Math.max(1, Math.min(Number(msg.limit) || 50, 200));
         const messages = group.messages.slice(-limit);
-        respond(conn, id, "group_read", { group: { ...group, messages } });
+        respond(conn, id, "group_read", { group: { ...groupActivityRecord(group), messages } });
       } catch (error) {
         respondError(conn, id, error instanceof Error ? error.message : String(error));
       }
@@ -8960,12 +9779,15 @@ async function controlOp(conn, msg) {
         const body = typeof msg.message === "string" ? msg.message : "";
         if (!body.trim() && !Array.isArray(msg.attachments)) throw new Error("message is empty");
         const mentions = Array.isArray(msg.mentions) ? normalizeGroupPersonaIds(msg.mentions) : undefined;
-        const { targetPersonaId } = resolveRouteTarget(groupStore, group.id, mentions);
+        const personaStatus = (personaId) => personaSessionFor(personaId)?.status;
+        const { targetPersonaId } = resolveRouteTarget(groupStore, group.id, mentions, {
+          isBusy: (personaId) => personaStatus(personaId) === "working" || personaStatus(personaId) === "blocked",
+          isIdle: (personaId) => !personaStatus(personaId) || personaStatus(personaId) === "idle",
+        });
         const resolved = ensurePersonaSession(targetPersonaId, { runtimeMode: "full-access" });
         const target = resolved.session;
         const attachments = await prepareAttachments(msg.attachments, target.cwd || home);
-        const rosterContext = buildGroupRosterContext(group, 0);
-        const enrichedText = `${rosterContext}\n\nUser message:\n${body}`;
+        const enrichedText = buildGroupRosterContext(group, 0, body);
         trackGroupTurn(target, group.id, targetPersonaId, 0);
         publishGroupMessage(group.id, {
           role: "user",
@@ -8975,8 +9797,7 @@ async function controlOp(conn, msg) {
           at: Date.now(),
         });
         const delivery = deliverMessage(target, enrichedText, groupInitiator(group.id), attachments, undefined);
-        const updated = getGroup(groupStore, group.id);
-        broadcastGroupFrame("group_activity", { group: updated });
+        setGroupResponding(group.id, targetPersonaId, delivery === false ? "working" : "queued");
         respond(conn, id, "group_send", { delivered: delivery === false, delivery: delivery || "delivered", targetPersonaId });
       } catch (error) {
         respondError(conn, id, error instanceof Error ? error.message : String(error));
@@ -8988,7 +9809,7 @@ async function controlOp(conn, msg) {
         const groupId = typeof msg.groupId === "string" ? msg.groupId : msg.id;
         markGroupRead(groupStore, groupId);
         const group = getGroup(groupStore, groupId);
-        broadcastGroupFrame("group_activity", { group });
+        broadcastGroupActivity(group);
         respond(conn, id, "ok", {});
       } catch (error) {
         respondError(conn, id, error instanceof Error ? error.message : String(error));
@@ -9051,7 +9872,7 @@ function checkWindowlessExit() {
     return;
   }
   // An enabled trigger is work the daemon owes with no window open: it stays up to watch.
-  if (controlClients.size > 0 || config.linger || triggerEngine.active()) {
+  if (controlClients.size + pendingControlConnections.size > 0 || config.linger || triggerEngine.active()) {
     clearWindowlessTimer();
     return;
   }
@@ -9063,7 +9884,7 @@ function checkWindowlessExit() {
     windowlessTimer = setTimeout(() => {
       windowlessTimer = undefined;
       if (checkDaemonHomeWatchdog()) return;
-      if (controlClients.size === 0 && !config.linger && !triggerEngine.active() && !hasInFlightWork()) {
+      if (controlClients.size + pendingControlConnections.size === 0 && !config.linger && !triggerEngine.active() && !hasInFlightWork()) {
         shutdownDaemon();
       }
     }, WINDOWLESS_EXIT_MS);
@@ -9086,6 +9907,7 @@ function compactHelloSessions() {
 }
 
 async function controlConnection(conn) {
+  pendingControlConnections.add(conn);
   conn.setEncoding("utf8");
   let buf = "";
   let greeted = false;
@@ -9134,6 +9956,7 @@ async function controlConnection(conn) {
         // with `capabilities`); every other client keeps the plain `out` frames.
         // Read-only clients fail closed, exactly as `capabilities` does (INV-23).
         conn.outBatch = clientScope === CLIENT_SCOPE_FULL_CONTROL && msg.outBatch === true;
+        pendingControlConnections.delete(conn);
         controlClients.add(conn);
         checkWindowlessExit();
         const compact = conn.kind === "ui" && conn.compactHello;
@@ -9185,6 +10008,7 @@ async function controlConnection(conn) {
       if (idx >= 0) entry.session.waiters.splice(idx, 1);
     }
     conn.waiters?.clear();
+    pendingControlConnections.delete(conn);
     controlClients.delete(conn);
     checkWindowlessExit();
   };
@@ -9730,7 +10554,10 @@ async function loadRegistry() {
   }
   // Registries written before numeric badges carry only `unread`; one unread
   // legacy notice hydrates as count 1, while explicit numeric state wins.
-  for (const session of sessions.values()) syncUnreadState(session);
+  for (const session of sessions.values()) {
+    if (isRootPersonaSession(session)) session.upstreamInitiator = "user";
+    syncUnreadState(session);
+  }
   // A `session_update` could still carry a null/string clock from an old build.
   const registryNow = now();
   for (const session of sessions.values()) {
@@ -9972,6 +10799,7 @@ async function main() {
       } catch {}
       await reapShutdownProcesses(shutdownProcs);
       shutdownExternalBridgeHost();
+      await shutdownMemoryStorage();
       try {
         fs.rmSync(INSTANCE_FILE, { force: true });
       } catch {}

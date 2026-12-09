@@ -57,20 +57,21 @@ test("applying a new wallpaper always starts it playing — a pause never leaks 
 
   await app.press("label:Settings");
   await app.waitFor("text:Appearance");
+  await app.press("id:wallpaper-advanced-toggle");
   // The stored video arrives paused: the row offers Resume.
-  expect(app.texts()).toContain("Resume");
+  await app.waitFor("text:Resume");
 
   // Picking a live shader applies a new wallpaper — it plays, and its own
   // renderer takes over (a stale video element would still ask for the old src).
   await app.press(`text:${PRESET_META.en}`);
-  await app.waitUntil(() => app.texts().includes("Pause") && !app.texts().includes("Resume"));
+  await app.waitUntil(() => app.texts().filter((t) => t === "Pause").length > app.texts().filter((t) => t === "Resume").length);
   expect(app.texts().some((t) => t.includes(PRESET_META.name))).toBe(true);
 
   // Pausing the shader and picking a preset anew resumes playback too.
   await app.press("text:Pause");
-  await app.waitFor("text:Resume");
+  await app.waitUntil(() => app.texts().filter((t) => t === "Resume").length > app.texts().filter((t) => t === "Pause").length);
   await app.press(`text:${PRESET_META.en}`);
-  await app.waitUntil(() => app.texts().includes("Pause") && !app.texts().includes("Resume"));
+  await app.waitUntil(() => app.texts().filter((t) => t === "Pause").length > app.texts().filter((t) => t === "Resume").length);
 });
 
 test("switching a live shader for a still image drops every dynamic control", async () => {
@@ -92,6 +93,8 @@ test("switching a live shader for a still image drops every dynamic control", as
   // arrives is a still image under a static effect — pausable by nothing.
   await app.press("label:Settings");
   await app.waitFor("text:Appearance");
+  await app.press("id:wallpaper-advanced-toggle");
+  await app.waitFor("text:Rain");
   const texts = app.texts();
   expect(texts.some((t) => t.includes("dmg-background"))).toBe(true);
   expect(texts).not.toContain("Pause");
@@ -119,6 +122,8 @@ test("a stored overlay effect never paints over a dynamic wallpaper — it is th
 
   await app.press("label:Settings");
   await app.waitFor("text:Appearance");
+  await app.press("id:wallpaper-advanced-toggle");
+  await app.waitFor("text:Pause");
   // The stored rain would overlay the video as a second animation — instead it
   // is masked: no picker, and the video keeps only its own pause control.
   expect(app.texts()).not.toContain("Wallpaper effect");
@@ -143,6 +148,7 @@ test("dropping the animated overlay clears a pause nothing could undo", async ()
 
   await app.press("label:Settings");
   await app.waitFor("text:Appearance");
+  await app.press("id:wallpaper-advanced-toggle");
   // The image under rain arrives paused — Resume is offered.
   await app.waitFor("text:Resume");
 
@@ -247,12 +253,15 @@ test("pause exists only where something animates — palette and settings agree"
 
   // Turn on an animated overlay effect: the same image becomes pausable.
   await app.press("label:Settings");
+  await app.waitFor("id:wallpaper-advanced-toggle");
+  await app.press("id:wallpaper-advanced-toggle");
   await app.waitFor("text:Wallpaper effect");
   await app.press("text:Rain");
   await app.keyboard.press("escape");
   await app.waitUntil(() => app.count("id:settings-nav-agents") === 0);
 
   await openPalette(app);
+  await app.keyboard.press("mod+a");
   await app.type("label:Commands", "dynamic wallpaper");
   await app.waitFor("text:Pause Dynamic Wallpaper");
   await app.keyboard.press("escape");

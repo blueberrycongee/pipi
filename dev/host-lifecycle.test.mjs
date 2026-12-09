@@ -15,14 +15,14 @@ import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { clientConnect, createPacketQueue, fromBase64Url, parsePairingLink, PROTOCOL_VERSION, ReliableSession } from "../sidecar/remote-protocol.mjs";
 import { sidecarFingerprint } from "../sidecar/daemon-client.mjs";
-import { tempDir } from "../tests/node-temp.mjs";
+import { stopChildProcess, tempDir } from "../tests/node-temp.mjs";
 import { startCloudServer } from "./cloud-test-server.mjs";
 import { freePort } from "./test-net.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const children = [];
-after(() => {
-  for (const child of children) child.kill();
+after(async () => {
+  for (const child of [...children].reverse()) await stopChildProcess(child);
 });
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -97,7 +97,7 @@ function jsonChild(script, args, env) {
   };
 }
 
-async function startHost({ dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-remote-")), env = {} } = {}) {
+async function startHost({ dataDir = tempDir("pipi-remote-"), env = {} } = {}) {
   const port = await freePort();
   const host = jsonChild("sidecar/remote-host.mjs", [JSON.stringify({ dataDir, port, name: "Test Mac" })], {
     PIPI_REMOTE_TEST_CODE: CODE,
@@ -295,7 +295,7 @@ test("failures carry a reason a device can switch on", async () => {
 });
 
 test("two hosts on one data dir share the pairings file: a device paired on either gets in, a revoked one on neither", async () => {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-shared-"));
+  const dataDir = tempDir("pipi-shared-");
   const a = await startHost({ dataDir });
   const b = await startHost({ dataDir });
   assert.equal(a.hostId, b.hostId, "one computer, one host id");
@@ -333,7 +333,7 @@ test("two hosts on one data dir share the pairings file: a device paired on eith
 
 test("test_drop cuts the relay too: the link remakes after the blackout and the session carries on", async () => {
   const cloud = await startCloudServer({
-    dataDir: fs.mkdtempSync(path.join(os.tmpdir(), "pipi-cloud-")),
+    dataDir: tempDir("pipi-cloud-"),
     env: { PIPI_CLOUD_TEST_CODE: "424242" },
   });
   children.push(cloud.child);
@@ -376,7 +376,7 @@ test("test_drop cuts the relay too: the link remakes after the blackout and the 
 });
 
 test("the host decides what an agent is, not the device — and a device can unpair itself", async () => {
-  const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-agentdir-"));
+  const agentDir = tempDir("pipi-agentdir-");
   const host = await startHost({ env: { PI_CODING_AGENT_DIR: agentDir } });
   host.send({ type: "configure", workspaces: [os.tmpdir()], defaultAgentId: "pi" });
   host.send({ type: "pairing_start" });
@@ -422,7 +422,7 @@ test("the host decides what an agent is, not the device — and a device can unp
 
 test("daemon-link: a trailing line without its newline still reaches the daemon; its going away is an error exit", async () => {
   // A stand-in daemon the link connects to: it only needs the instance file's port and token.
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-daemon-home-"));
+  const home = tempDir("pipi-daemon-home-");
   const server = net.createServer();
   const lines = [];
   let sock;

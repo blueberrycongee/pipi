@@ -8,11 +8,11 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { connectDaemon } from "../sidecar/daemon-client.mjs";
+import { stopChildProcess, tempDir } from "../tests/node-temp.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const FAKE_AGENT = path.join(root, "dev/fake-rpc-agent.mjs");
@@ -23,7 +23,19 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** A control connection to the daemon: `call`, raw `send`, what it heard, and `waitUntil`. */
 async function openControl(home, kind = "ui") {
-  const client = await connectDaemon({ home, kind });
+  const savedIdle = process.env.PIPI_DAEMON_IDLE_EXIT_MS;
+  const savedWatchdog = process.env.PIPI_DAEMON_HOME_WATCHDOG_MS;
+  process.env.PIPI_DAEMON_IDLE_EXIT_MS = "5000";
+  process.env.PIPI_DAEMON_HOME_WATCHDOG_MS = "1000";
+  let client;
+  try {
+    client = await connectDaemon({ home, kind });
+  } finally {
+    if (savedIdle === undefined) delete process.env.PIPI_DAEMON_IDLE_EXIT_MS;
+    else process.env.PIPI_DAEMON_IDLE_EXIT_MS = savedIdle;
+    if (savedWatchdog === undefined) delete process.env.PIPI_DAEMON_HOME_WATCHDOG_MS;
+    else process.env.PIPI_DAEMON_HOME_WATCHDOG_MS = savedWatchdog;
+  }
   let seq = 0;
   const pending = new Map();
   const events = [];
@@ -71,8 +83,8 @@ async function openControl(home, kind = "ui") {
 }
 
 test("a device link may not hold the computer's own authority, and drives only sessions it attached", async (t) => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-device-daemon-"));
-  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-device-work-"));
+  const home = tempDir("pipi-device-daemon-");
+  const cwd = tempDir("pipi-device-work-");
   const ui = await openControl(home);
   const device = await openControl(home, "device");
   t.after(() => {
@@ -127,8 +139,8 @@ test("a device link may not hold the computer's own authority, and drives only s
 });
 
 test("a dialog answered on one screen is told to the others", async (t) => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-dialog-daemon-"));
-  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-dialog-work-"));
+  const home = tempDir("pipi-dialog-daemon-");
+  const cwd = tempDir("pipi-dialog-work-");
   const ui = await openControl(home);
   const device = await openControl(home, "device");
   t.after(() => {
@@ -162,8 +174,8 @@ test("a dialog answered on one screen is told to the others", async (t) => {
 });
 
 test("a device's roster fills in while the computer is away, and never names a binary", async (t) => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-device-roster-"));
-  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-device-roster-work-"));
+  const home = tempDir("pipi-device-roster-");
+  const cwd = tempDir("pipi-device-roster-work-");
   const device = await openControl(home, "device");
   t.after(() => {
     device.client.close();
@@ -198,9 +210,11 @@ test("a device's roster fills in while the computer is away, and never names a b
 
 
 test("the link's --kind device names the pipe for the daemon", async (t) => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-link-kind-"));
+  const home = tempDir("pipi-link-kind-");
   const link = spawn(process.execPath, [path.join(root, "sidecar/daemon-link.mjs"), "--home", home, "--kind", "device"], { stdio: ["pipe", "pipe", "inherit"] });
-  t.after(() => link.kill());
+  t.after(async () => {
+    await stopChildProcess(link);
+  });
   try {
     const inst = JSON.parse(fs.readFileSync(path.join(home, "daemon.json"), "utf8"));
     t.after(() => {

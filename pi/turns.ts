@@ -1070,6 +1070,28 @@ const isTurnRow = (row: Row): row is TurnRow =>
   row.kind === "persona-card" ||
   row.kind === "automation-receipt";
 
+const noopReplyText = (text: string) => /^`*\s*<pipi-noop\s*\/?>\s*`*$/i.test(text.trim());
+const emptyDeliveryShell = (row: Row) => row.kind === "delivery" && !row.text.trim() && !(row.attachments?.length);
+
+function hasVisibleReplyAfter(rows: readonly Row[], index: number): boolean {
+  for (let at = index + 1; at < rows.length; at++) {
+    const row = rows[at];
+    if (!isTurnRow(row)) break;
+    if (row.kind === "text" && row.text.trim() && !noopReplyText(row.text)) return true;
+    if (row.kind === "media" && row.items.length > 0) return true;
+    if (row.kind === "persona-card" || row.kind === "automation-receipt") return true;
+  }
+  return false;
+}
+
+const hideEmptyDeliveryShell = (rows: readonly Row[], index: number) => emptyDeliveryShell(rows[index]) && !hasVisibleReplyAfter(rows, index);
+
+function emptyDeliveryWakeBefore(rows: readonly Row[], index: number): boolean {
+  let at = index - 1;
+  while (at >= 0 && isTurnRow(rows[at])) at--;
+  return at >= 0 && emptyDeliveryShell(rows[at]);
+}
+
 type MediaSurfaceSource = "direct" | "tool" | "auto";
 type PersonaCardSurfaceSource = "direct" | "tool";
 type AutomationReceiptSurfaceSource = "direct" | "tool";
@@ -1198,6 +1220,42 @@ function aggregateDeliveryRows(rows: readonly DisplayRow[]): DisplayRow[] {
   return out;
 }
 
+
+/** True for the machine envelope that carries a group message into a member session. */
+export function isGroupTurnPrompt(text: string | undefined): boolean {
+  const body = String(text ?? "").trimStart();
+  return body.startsWith("<pipi-group ") || body.startsWith("<pipi-group>") || /^\[Group: [^\n]+ \(id: g_[^)]+\) \| Members: /.test(body);
+}
+
+/**
+ * Group turns are orchestration input to a member, not 1:1 conversation. In a
+ * Super Agent's own timeline they vanish whole: the prompt bubble and every
+ * reply/step it caused until the member's next non-group user message.
+ */
+export function filterGroupTurnRows(rows: readonly Row[], persona = false): readonly Row[] {
+  if (!persona) return rows;
+  let hiding = false;
+  let changed = false;
+  const out: Row[] = [];
+  for (const row of rows) {
+    if (row.kind === "user") {
+      hiding = isGroupTurnPrompt(row.text);
+      if (hiding) {
+        changed = true;
+        continue;
+      }
+      out.push(row);
+      continue;
+    }
+    if (hiding) {
+      changed = true;
+      continue;
+    }
+    out.push(row);
+  }
+  return changed ? out : rows;
+}
+
 /**
  * Projects the transcript's flat rows into the rows the chat shows.
  *
@@ -1211,9 +1269,10 @@ export function buildDisplayRows(
   /** Filled with the turn each shown process row belongs to, by row id, when given. */
   processOf?: Map<string, string>,
   context?: { cwd?: string; home?: string; persona?: boolean; lang?: Lang },
-  projection?: { initialHushed?: boolean; skipPostprocess?: boolean },
+  projection?: { initialHushed?: boolean; skipPostprocess?: boolean; protocolWake?: boolean },
 ): DisplayRow[] {
   const persona = context?.persona === true;
+  if (persona) rows = filterGroupTurnRows(rows, true);
   const lang: Lang = context?.lang ?? "en";
   const out: DisplayRow[] = [];
   /**
@@ -1235,15 +1294,18 @@ export function buildDisplayRows(
   }
   /** The reader folded the work the next turn carries on. */
   let hushed = projection?.initialHushed === true;
+  let deliveryWake = projection?.protocolWake === true;
   let i = 0;
   while (i < rows.length) {
     const row = rows[i];
     if (!isTurnRow(row)) {
-      out.push(row);
+      if (!hideEmptyDeliveryShell(rows, i)) out.push(row);
+      deliveryWake = row.kind === "delivery" || row.kind === "event";
       i++;
       continue;
     }
 
+    const protocolWake = deliveryWake;
     const first = row;
     const process: DisplayRow[] = [];
     const answer: DisplayTextRow[] = [];
@@ -1255,6 +1317,8 @@ export function buildDisplayRows(
     const turnSteps: ProcessStep[] = [];
     let steps: ProcessStep[] = [];
     let backgroundStep: ToolRow | undefined;
+    let hiddenNoopRows = 0;
+    let hiddenNoopFinal = false;
     let totalTurnMs = first.turnMs;
     let tailClosed = first.turnMs !== undefined;
     let endTs = validTimestamp(first.at);
@@ -1271,7 +1335,7 @@ export function buildDisplayRows(
       // A promptless wake (`turnStart`) opens its own visual turn once the preceding
       // turn has answered; consecutive unanswered slices belong to one continuous wake.
       if (cur !== first && cur.turnStart) {
-        if (answer.length > 0) break;
+        if (answer.length > 0 || hiddenNoopFinal) break;
         if (cur.turnMs !== undefined) {
           totalTurnMs = (totalTurnMs ?? 0) + cur.turnMs;
           tailClosed = true;
@@ -1371,6 +1435,11 @@ export function buildDisplayRows(
       // Prose with nothing to read yet (a provider's placeholder) takes no row and breaks no run of steps.
       if (!cur.text.trim()) continue;
       flushSteps();
+      if (protocolWake && noopReplyText(cur.text)) {
+        hiddenNoopRows++;
+        if (cur.final) hiddenNoopFinal = true;
+        continue;
+      }
       if (!cur.streaming) personaTimeline.push({ kind: "text", row: cur });
       if (cur.final) answer.push(cur);
       else process.push(cur);
@@ -1440,7 +1509,7 @@ export function buildDisplayRows(
       surfacedAutomationReceiptsByCandidate.set(candidate, candidate.row);
     }
 
-    const answered = answer.length > 0;
+    const answered = answer.length > 0 || hiddenNoopFinal;
     const startTs = validTimestamp(first.t0);
     // The turn the run is on: the last one, with no answer yet, and not closed. A run that
     // stopped or failed closed its turn (`turnMs`): the next run is not that turn going on,
@@ -1453,6 +1522,7 @@ export function buildDisplayRows(
       durationMs = endTs - startTs;
     }
 
+    if (hiddenNoopRows > 0 && answer.length === 0 && process.length === 0 && surfacedMedia.length === 0 && surfacedPersonaCards.length === 0 && surfacedAutomationReceipts.length === 0) continue;
     if (persona) {
       // Pip (personal agent) uses non-streaming IM delivery: thinking, tool calls
       // and half-written prose stay off the main stream and surface through the
@@ -1728,16 +1798,18 @@ function finishDisplayRows(out: DisplayRow[], persona: boolean, sessionRunning: 
 
 type ProjectionUnit =
   | { kind: "raw"; row: Row; start: number; end: number }
-  | { kind: "turn"; rows: TurnRow[]; start: number; end: number };
+  | { kind: "turn"; rows: TurnRow[]; start: number; end: number; protocolWake: boolean };
 
 const isAnswerTextRow = (row: TurnRow) => row.kind === "text" && row.final === true && row.text.trim().length > 0;
 
 function projectionUnits(rows: readonly Row[]): ProjectionUnit[] {
   const units: ProjectionUnit[] = [];
+  let deliveryWake = false;
   let i = 0;
   while (i < rows.length) {
     if (!isTurnRow(rows[i])) {
       units.push({ kind: "raw", row: rows[i], start: i, end: i + 1 });
+      deliveryWake = rows[i].kind === "delivery" || rows[i].kind === "event";
       i++;
       continue;
     }
@@ -1751,7 +1823,7 @@ function projectionUnits(rows: readonly Row[]): ProjectionUnit[] {
       if (isAnswerTextRow(cur)) answered = true;
       i++;
     }
-    units.push({ kind: "turn", rows: slice, start, end: i });
+    units.push({ kind: "turn", rows: slice, start, end: i, protocolWake: deliveryWake });
   }
   return units;
 }
@@ -1765,13 +1837,13 @@ function turnTailClosed(rows: readonly TurnRow[]): boolean {
   return closed;
 }
 
-function turnHasDetails(rows: readonly TurnRow[], persona: boolean): boolean {
+function turnHasDetails(rows: readonly TurnRow[], persona: boolean, protocolWake = false): boolean {
   for (const row of rows) {
     if (row.kind === "tool" || row.kind === "thinking") {
       if (!isUnnamedCall(row)) return true;
       continue;
     }
-    if (row.kind === "text" && row.text.trim() && !row.final && (!persona || row.streaming)) return true;
+    if (row.kind === "text" && row.text.trim() && !row.final && (!persona || row.streaming) && !(protocolWake && noopReplyText(row.text))) return true;
   }
   return false;
 }
@@ -1804,6 +1876,7 @@ type CachedProjectionUnit =
       keepMounted: boolean | undefined;
       defaultOpen: boolean | undefined;
       open: boolean;
+      protocolWake: boolean;
       processEntries: [string, string][];
       firstOutputId?: string;
     };
@@ -1892,6 +1965,7 @@ export class DisplayProjector {
     // re-project that turn alone, like an in-place change does.
     const grown = rows.length > cache.rowRefs.length;
 
+    if (emptyDeliveryWakeBefore(rows, tail.start)) return undefined;
     let firstDiff = rows.length;
     if (rows === cache.rowRefs && hint?.version !== undefined && cache.mutationVersion === hint.version) {
       // Versions are local to a Transcript. A disk snapshot and the agent's
@@ -1928,7 +2002,7 @@ export class DisplayProjector {
         shapes: unit.rows.map(projectionRowShape),
         answered: unit.rows.some(isAnswerTextRow),
         tailClosed: turnTailClosed(unit.rows),
-        hasDetails: turnHasDetails(unit.rows, persona),
+        hasDetails: turnHasDetails(unit.rows, persona, tail.protocolWake),
       };
     } else if (firstDiff < rows.length) {
       if (tail.end - tail.start !== rows.length - tail.start) return undefined;
@@ -2036,6 +2110,7 @@ export class DisplayProjector {
     const rebuiltTail = buildDisplayRows(grownTail ? grownTail.rows : rows.slice(tail.start, tail.end), state.runningInput, replayFolds, localProcessOf, context, {
       initialHushed: state.hushedIn,
       skipPostprocess: true,
+      protocolWake: tail.protocolWake,
     });
     if (rebuiltTail.length === 0) return undefined;
     if (cache.tailOutputStart > 0 && cache.finalRows[cache.tailOutputStart - 1]?.kind === "time") {
@@ -2103,6 +2178,7 @@ export class DisplayProjector {
     hint?: ProjectionHint,
   ): DisplayRow[] {
     const persona = context?.persona === true;
+    if (persona) rows = filterGroupTurnRows(rows, true);
     const contextPart = contextKey(context);
     const rowHint = rowsMutationHint(rows);
     const projectionHint: ProjectionHint | undefined = hint || rowHint
@@ -2138,7 +2214,7 @@ export class DisplayProjector {
     for (const unit of units) {
       if (unit.kind === "raw") {
         cachedUnits.push({ kind: "raw", start: unit.start, end: unit.end });
-        out.push(unit.row as DisplayRow);
+        if (!hideEmptyDeliveryShell(rows, unit.start)) out.push(unit.row as DisplayRow);
         continue;
       }
 
@@ -2149,7 +2225,7 @@ export class DisplayProjector {
       const runningInput = sessionRunning && onlyQueuedUsersFrom![unit.end];
       const running = runningInput && !answered && !tailClosed;
       const working = running && !hushed;
-      const hasDetails = turnHasDetails(unit.rows, persona);
+      const hasDetails = turnHasDetails(unit.rows, persona, unit.protocolWake);
       const chosen = folds.chosen?.(turnId);
       const defaultOpen = persona || chosen !== undefined ? undefined : folds.byDefault ? folds.byDefault(turnId, working, hasDetails) : working;
       const open = persona ? (chosen ?? false) : (chosen ?? defaultOpen ?? working);
@@ -2165,6 +2241,7 @@ export class DisplayProjector {
         boolKey(said),
         boolKey(keepMounted),
         boolKey(defaultOpen),
+        boolKey(unit.protocolWake),
       ].join("\u0001");
       active.add(key);
 
@@ -2180,6 +2257,7 @@ export class DisplayProjector {
         const built = buildDisplayRows(unit.rows, runningInput, replayFolds, localProcessOf, context, {
           initialHushed: hushed,
           skipPostprocess: true,
+          protocolWake: unit.protocolWake,
         });
         projected = { rows: built, processEntries: Array.from(localProcessOf.entries()) };
         this.#turns.set(key, projected);
@@ -2201,6 +2279,7 @@ export class DisplayProjector {
         keepMounted,
         defaultOpen,
         open,
+        protocolWake: unit.protocolWake,
         processEntries: projected.processEntries,
         firstOutputId: projected.rows[0]?.id,
       });

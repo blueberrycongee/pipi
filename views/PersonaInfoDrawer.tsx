@@ -116,7 +116,11 @@ function DrawerRow(props: { trigger: Trigger }) {
   const state = () => standing(t(), automationsPaused());
   const off = () => state() === "paused" || state() === "completed";
   const line = () => {
-    if (state() === "error" || state() === "stopped") return { text: tr("Error", "出错"), tone: "text-destructive" };
+    if (state() === "error" || state() === "stopped") {
+      const detail = t().lastEvent?.reason ?? t().sourceError ?? t().disabledReason;
+      const text = detail ? (detail.length > 44 ? `${detail.slice(0, 44)}…` : detail) : tr("Error · tap for details", "出错 · 点击查看详情");
+      return { text, tone: "text-destructive" };
+    }
     if (state() === "paused") return { text: t().enabled ? tr("Paused (all)", "全局已暂停") : tr("Paused", "已暂停"), tone: "text-subtle" };
     if (state() === "completed") return { text: tr("Completed", "已完成"), tone: "text-subtle" };
     return { text: runsSummary(t(), backend().home()), tone: "text-muted-foreground" };
@@ -812,10 +816,10 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
                       testID="persona-drawer-wechat-scan"
                       accessibilityLabel={tr("Scan QR code", "扫描二维码")}
                       onPress={() => void startDrawerQrLogin()}
-                      class={`${uiHeight(28)} flex-1 flex-row items-center justify-center gap-1.5 rounded-lg corner-squircle px-2.5 ${PRESS} ${FOCUS_RING} bg-brand hover:bg-brand/90`}
+                      class={`${uiHeight(28)} flex-1 flex-row items-center justify-center gap-1.5 rounded-full bg-foreground px-2.5 ${PRESS} ${FOCUS_RING} hover:bg-foreground/90`}
                     >
-                      <Icon name="qr" size={13} class="text-brand-foreground" />
-                      <Text class={`${uiType("xs")} font-medium text-brand-foreground`}>{tr("Scan QR", "扫码")}</Text>
+                      <Icon name="qr" size={13} tone="brand-foreground" />
+                      <Text class={`${uiType("xs")} font-medium text-background`}>{tr("Scan QR", "扫码")}</Text>
                     </BaseButton>
                   </If>
                   <If when={status.status === "connected"}>
@@ -837,8 +841,8 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
 
         <View class="gap-0.5 border-t border-border/60 pt-3">
           <LinkRow testID="persona-drawer-engine" icon="gear" label={tr("Engine", "运行引擎")} detail={runSummary()} onPress={openPersonaPanel} />
-          <LinkRow testID="persona-drawer-persona-md" icon="file" label="PERSONA.md" onPress={() => openFile("PERSONA.md")} />
-          <LinkRow testID="persona-drawer-memory-md" icon="file" label="MEMORY.md" onPress={() => openFile("MEMORY.md")} />
+          <LinkRow testID="persona-drawer-persona-md" icon="file" label={tr("Persona & rules", "人设与行为")} detail="PERSONA.md" onPress={() => openFile("PERSONA.md")} />
+          <LinkRow testID="persona-drawer-memory-md" icon="file" label={tr("Memory", "长期记忆")} detail="MEMORY.md" onPress={() => openFile("MEMORY.md")} />
         </View>
       </Scroll>
     </LayerActive.Provider>

@@ -275,7 +275,7 @@ export function SwipeDrawer(props: {
       } else if (vx < -CLOSE_FLICK_VELOCITY && delta <= -CLOSE_FLICK_MIN_DX) {
         nextOpen = false;
       } else {
-        const projected = liveProgress + (vx / w) * 0.16;
+        const projected = liveProgress + (Math.abs(delta) >= FAST_FLICK_MIN_DX ? (vx / w) * 0.16 : 0);
         nextOpen = projected >= (wasOpen ? 0.62 : 0.38);
       }
 
@@ -311,7 +311,7 @@ export function SwipeDrawer(props: {
   return (
     <View
       class="relative min-w-0 flex-1 overflow-hidden"
-      panActivation={activeEnabled() ? { activeOffsetX: 10, failOffsetY: 12 } : undefined}
+      panActivation={activeEnabled() ? { activeOffsetX: 10, failOffsetY: 12, ...(props.open() ? {} : { direction: "right" as const }) } : undefined}
       {...(activeEnabled() ? pan.panHandlers : undefined)}
     >
       {/* Main pane: glides right in 1:1 lockstep with the drawer while active, untouched at rest on desktop. */}

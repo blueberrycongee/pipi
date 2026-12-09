@@ -125,6 +125,7 @@ export function PersonaForm(props: {
   testIDPrefix?: string;
   /** A single-column fit for a host pane that shows its own preview: no title, no avatar block, no unfolded wing. */
   embedded?: boolean;
+  requiresAgentTools?: boolean;
 }) {
   const name = signal("");
   const description = signal("");
@@ -215,7 +216,10 @@ export function PersonaForm(props: {
     }
   };
 
-  const engines = () => availableAgents().filter((agent) => agent.available);
+  const engines = () =>
+    availableAgents().filter(
+      (agent) => agent.available && agent.enabled !== false && (!props.requiresAgentTools || (agent.driver !== "opencode" && agent.driver !== "cursor")),
+    );
   const currentEngine = () => engines().find((agent) => agent.id === engine()) ?? engines()[0];
   const engineModels = () => cachedModelsForAgent(engine());
   const coldCatalog = () => isPlaceholderCatalog(engineModels());
@@ -368,6 +372,14 @@ export function PersonaForm(props: {
         if (JSON.stringify(mergedConfigs) !== JSON.stringify(prevConfigs)) selectedConfigs.set(mergedConfigs);
       });
     });
+  });
+
+  effect(() => {
+    const list = engines();
+    if (!list.length || list.some((agent) => agent.id === engine())) return;
+    const next = list.find((agent) => agent.id === activeAgentId()) ?? list[0];
+    engine.set(next.id);
+    hydrateForEngine(next.id);
   });
 
   cleanup(() => {

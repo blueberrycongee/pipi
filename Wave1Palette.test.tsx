@@ -53,3 +53,63 @@ test("⌘↵ opens the highlighted Super Agent directly in the split pane", asyn
   await app.waitFor("id:split-pane");
   expect(await app.count("id:split-pane")).toBe(1);
 });
+
+
+test("⌘K regular-open dedupes a group already shown in the split pane", async () => {
+  const created = Date.now();
+  const persona = (personaId: string, title: string) => ({
+    id: `s_${personaId}`,
+    title,
+    titleLocked: true,
+    persona: true,
+    personaId,
+    cwd: `/Users/pip/.pipi/personas/${personaId}`,
+    agentId: "pi",
+    agentName: "Pi",
+    driver: "pi",
+    runtimeMode: "full-access",
+    status: "idle",
+    unread: false,
+    loaded: true,
+    depth: 0,
+    createdAt: created,
+    lastActive: created,
+  });
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 820,
+    platform: "macos",
+    locale: "en-US",
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.daemonSessions": JSON.stringify([persona("default", "Pip"), persona("researcher", "Researcher")]),
+      "harness.groups": JSON.stringify([
+        {
+          id: "g_research",
+          name: "Research Crew",
+          memberPersonaIds: ["default", "researcher"],
+          defaultPersonaId: "default",
+          createdAt: created,
+          updatedAt: created,
+          unreadCount: 0,
+          messages: [],
+        },
+      ]),
+    },
+  });
+  await app.waitFor("text:What are we building?");
+  await app.keyboard.press("mod+k");
+  await app.type("label:Commands", "Research Crew");
+  await app.waitFor("text:Research Crew");
+  await app.keyboard.press("mod+enter");
+  await app.waitFor("id:split-pane >> id:group-chat");
+  expect(app.count("id:group-chat")).toBe(1);
+
+  await app.keyboard.press("mod+k");
+  await app.type("label:Commands", "Research Crew");
+  await app.waitFor("text:Research Crew");
+  await app.keyboard.press("enter");
+  await app.waitUntil(() => app.count("text:↑↓ Navigate · ↵ Open · ⌘↵ Split · Esc Close") === 0);
+  expect(app.count("id:split-pane")).toBe(1);
+  expect(app.count("id:group-chat")).toBe(1);
+});

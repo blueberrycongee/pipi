@@ -39,6 +39,7 @@ function emptyState() {
     pairing: null,
     contextTokens: {},
     getUpdatesBuf: "",
+    seenMessages: {},
     status: "unlinked",
     updatedAt: null,
   };
@@ -255,6 +256,7 @@ export function createWeixinChannel(options = {}) {
         pairing: normalizePairing(parsed.pairing) ?? (typeof parsed.pairingCode === "string" ? normalizePairing({ code: parsed.pairingCode, expiresAt: now() + PAIRING_CODE_TTL_MS, rotation: 1 }) : null),
         contextTokens: parsed.contextTokens && typeof parsed.contextTokens === "object" && !Array.isArray(parsed.contextTokens) ? { ...parsed.contextTokens } : {},
         getUpdatesBuf: typeof parsed.getUpdatesBuf === "string" ? parsed.getUpdatesBuf : "",
+        seenMessages: parsed.seenMessages && typeof parsed.seenMessages === "object" && !Array.isArray(parsed.seenMessages) ? { ...parsed.seenMessages } : {},
       };
     } catch {
       state = emptyState();
@@ -370,9 +372,29 @@ export function createWeixinChannel(options = {}) {
     return { status: "connected", accountId: state.accountId };
   }
 
+  function dedupKeyFor(message, messageId) {
+    return `${state.accountId || "unknown"}:${message?.from_user_id || ""}:${messageId}`;
+  }
+
   function cleanDedup() {
     const cutoff = now() - DEDUP_TTL_MS;
     for (const [key, timestamp] of dedupMap) if (timestamp < cutoff) dedupMap.delete(key);
+    const seen = state.seenMessages && typeof state.seenMessages === "object" ? state.seenMessages : {};
+    for (const [key, timestamp] of Object.entries(seen)) if (!Number.isFinite(timestamp) || timestamp < cutoff) delete seen[key];
+    const keys = Object.keys(seen);
+    for (const key of keys.slice(0, Math.max(0, keys.length - 1000))) delete seen[key];
+    state.seenMessages = seen;
+  }
+
+  function messageSeen(key) {
+    return dedupMap.has(key) || Number.isFinite(state.seenMessages?.[key]);
+  }
+
+  function markMessageSeen(key) {
+    const at = now();
+    dedupMap.set(key, at);
+    state.seenMessages = { ...(state.seenMessages || {}), [key]: at };
+    cleanDedup();
   }
 
   function contextKey(peerId, accountId = state.accountId) {
@@ -453,17 +475,25 @@ export function createWeixinChannel(options = {}) {
   async function handleInboundMessage(message, generation) {
     const messageId = String(message.message_id ?? message.client_id ?? message.seq ?? "");
     if (!messageId) return;
-    if (dedupMap.has(messageId)) return;
-    dedupMap.set(messageId, now());
-    cleanDedup();
+    const dedupKey = dedupKeyFor(message, messageId);
+    if (messageSeen(dedupKey)) return;
     if (generation !== pollingGeneration || !polling) return;
-    if (message.message_type === MESSAGE_TYPE_BOT) return;
+
+    if (message.message_type === MESSAGE_TYPE_BOT) {
+      markMessageSeen(dedupKey);
+      return;
+    }
     const fromPeerId = message.from_user_id;
-    if (!fromPeerId || fromPeerId === state.accountId) return;
+    if (!fromPeerId || fromPeerId === state.accountId) {
+      markMessageSeen(dedupKey);
+      return;
+    }
     rememberContextToken(fromPeerId, message.context_token);
     const text = textFromItems(message.item_list);
     if (!state.pairedPeers.includes(fromPeerId)) {
       await handlePairing(message, fromPeerId, text);
+      markMessageSeen(dedupKey);
+      await persistMutableState();
       return;
     }
     const attachments = [];
@@ -476,7 +506,11 @@ export function createWeixinChannel(options = {}) {
       }
     }
     if (generation !== pollingGeneration || !polling) return;
-    if (!text && attachments.length === 0) return;
+    if (!text && attachments.length === 0) {
+      markMessageSeen(dedupKey);
+      await persistMutableState();
+      return;
+    }
     await deliver({
       text: text || "(media)",
       attachments: attachments.length > 0 ? attachments : undefined,
@@ -484,6 +518,8 @@ export function createWeixinChannel(options = {}) {
       peerId: fromPeerId,
       fromLabel: `WeChat (${fromPeerId})`,
     });
+    markMessageSeen(dedupKey);
+    await persistMutableState();
   }
 
   function expiredResponse(result) {
@@ -523,14 +559,12 @@ export function createWeixinChannel(options = {}) {
         throw new Error(`iLink poll error: ret=${result.ret ?? "none"} errcode=${result.errcode ?? "none"} ${result.errmsg || ""}`.trim());
       }
       backoffMs = 1000;
-      if (typeof result.get_updates_buf === "string" && result.get_updates_buf && result.get_updates_buf !== state.getUpdatesBuf) {
-        state.getUpdatesBuf = result.get_updates_buf;
-        await saveState();
-      }
+      const nextCursor = typeof result.get_updates_buf === "string" && result.get_updates_buf ? result.get_updates_buf : "";
       for (const message of Array.isArray(result.msgs) ? result.msgs : []) {
         if (generation !== pollingGeneration || !polling) return;
         await handleInboundMessage(message, generation);
       }
+      if (nextCursor && nextCursor !== state.getUpdatesBuf) state.getUpdatesBuf = nextCursor;
       await persistMutableState();
       if (polling && generation === pollingGeneration) schedulePoll(generation, 0);
     } catch (error) {
@@ -630,6 +664,11 @@ export function createWeixinChannel(options = {}) {
     while (rest.length > maxLen) {
       let cut = Math.max(rest.lastIndexOf("\n\n", maxLen), rest.lastIndexOf("\n", maxLen), rest.lastIndexOf(" ", maxLen));
       if (cut < maxLen * 0.5) cut = maxLen;
+      if (cut > 0 && cut < rest.length) {
+        const before = rest.charCodeAt(cut - 1);
+        const after = rest.charCodeAt(cut);
+        if (before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff) cut -= 1;
+      }
       chunks.push(rest.slice(0, cut));
       rest = rest.slice(cut).trimStart();
     }
@@ -734,6 +773,17 @@ export function createWeixinChannel(options = {}) {
     onStatusChange?.(await getStatus());
   }
 
+  async function unbindPersona(personaId) {
+    await ensureLoaded();
+    if (personaId && state.boundPersonaId !== personaId) return false;
+    if (!state.boundPersonaId) return false;
+    state.boundPersonaId = null;
+    stopPolling();
+    await saveState();
+    onStatusChange?.(await getStatus());
+    return true;
+  }
+
   async function getStatus() {
     await ensureLoaded();
     if (state.status !== "unlinked") await ensurePairingCode();
@@ -758,5 +808,5 @@ export function createWeixinChannel(options = {}) {
     stopPolling();
   }
 
-  return { startQrLogin, pollQrStatus, startPolling, stopPolling, disconnect, resetPairing, bindPersona, getStatus, getOutboundHook, loadState, shutdown };
+  return { startQrLogin, pollQrStatus, startPolling, stopPolling, disconnect, resetPairing, bindPersona, unbindPersona, getStatus, getOutboundHook, loadState, shutdown };
 }

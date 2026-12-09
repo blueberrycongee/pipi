@@ -1,79 +1,33 @@
 {
   "name": "pipi",
   "id": "dev.pipi.app",
-  "version": "0.2.96-nightly.4",
-  "build": 84,
+  "version": "0.2.96-nightly.5",
+  "build": 85,
   "icon": "icon.png",
   "theme": "theme.json",
-  "schemes": [
-    "pipi"
-  ],
+  "schemes": ["pipi"],
   "updater": {
     "github": "blueberrycongee/pipi",
     "publicKey": "bMbqkaiZD7RL+XXYkvbuorCpNaFXhty/Gc34McqlLb8=",
-    "packages": {
-      "roots": [
-        "T8JaNelsAvchdI4CzQCHQMyCdGrA1vAh1GG72aMne/M="
-      ]
-    }
+    "packages": { "roots": ["T8JaNelsAvchdI4CzQCHQMyCdGrA1vAh1GG72aMne/M="] }
   },
   "window": {
     "title": "pipi",
-    "defaultSize": {
-      "width": 1180,
-      "height": 780
-    },
-    "titleBar": {
-      "style": "hidden",
-      "height": 44,
-      "controlsOffset": {
-        "x": 16,
-        "y": 22.5
-      }
-    }
+    "defaultSize": { "width": 1180, "height": 780 },
+    "titleBar": { "style": "hidden", "height": 44, "controlsOffset": { "x": 16, "y": 22.5 } }
   },
   "tailwind": {
     "fontSize": {
-      "2xs": [
-        10,
-        1.4
-      ],
-      "xs": [
-        11,
-        1.45
-      ],
-      "sm": [
-        12,
-        1.5
-      ],
-      "base": [
-        13,
-        1.54
-      ],
-      "md": [
-        14,
-        1.57
-      ],
-      "lg": [
-        15,
-        1.47
-      ],
-      "xl": [
-        17,
-        1.41
-      ],
-      "2xl": [
-        20,
-        1.3
-      ],
-      "3xl": [
-        26,
-        1.23
-      ],
-      "display": [
-        52,
-        1.06
-      ]
+      "2xs": [10, 1.4],
+      "xs": [11, 1.45],
+      "sm": [12, 1.5],
+      "base": [13, 1.54],
+      "md": [14, 1.57],
+      "lg": [15, 1.47],
+      "xl": [17, 1.41],
+      "2xl": [20, 1.3],
+      "3xl": [26, 1.23],
+      "display": [52, 1.06]
     },
     "shadow": {
       "popover": "0 0 0 0.5px rgb(0 0 0 / 0.12), 0 12px 36px -8px rgb(0 0 0 / 0.22), 0 3px 10px -2px rgb(0 0 0 / 0.1)",
@@ -94,50 +48,21 @@
       "glass-dark": "0 1px 2px rgb(0 0 0 / 0.40), 0 8px 20px -8px rgb(0 0 0 / 0.50)"
     },
     "ease": {
-      "out-quint": [
-        0.22,
-        1,
-        0.36,
-        1
-      ],
-      "smooth-out": [
-        0.22,
-        1,
-        0.36,
-        1
-      ],
-      "spring-out": [
-        0.34,
-        1.22,
-        0.64,
-        1
-      ],
-      "standard": [
-        0.2,
-        0,
-        0,
-        1
-      ]
+      "out-quint": [0.22, 1, 0.36, 1],
+      "smooth-out": [0.22, 1, 0.36, 1],
+      "spring-out": [0.34, 1.22, 0.64, 1],
+      "standard": [0.2, 0, 0, 1]
     }
   },
   "capabilities": {
     "network": {
-      "hosts": [
-        "*"
-      ],
+      "hosts": ["*"],
       "http": [
         {
           "host": "127.0.0.1",
-          "schemes": [
-            "http",
-            "ws"
-          ],
-          "methods": [
-            "GET"
-          ],
-          "paths": [
-            "/control"
-          ]
+          "schemes": ["http", "ws"],
+          "methods": ["GET"],
+          "paths": ["/control"]
         }
       ]
     },
@@ -146,238 +71,61 @@
     "statusBar": true,
     "process": {
       "execute": [
-        "node",
-        "node.exe",
-        "sh",
-        "git",
-        "git.exe",
-        "where",
-        "where.exe",
-        "cmd",
-        "cmd.exe",
-        "powershell",
-        "powershell.exe",
-        "pwsh",
-        "pwsh.exe",
-        "zenity",
-        "kdialog",
-        "pi",
-        "claude",
-        "codex",
-        "devin",
-        "opencode",
-        "cursor-agent",
-        "gemini",
-        "copilot",
-        "grok",
-        "goose",
-        "kimi",
-        "qwen",
-        "mcode",
-        "mcode-tools",
-        "minimax-code",
-        "dsh",
-        "agy_acp_server",
-        "agy",
-        "hermes",
-        "kiro-cli",
-        "kiro",
-        "droid",
-        "amp",
-        "amp-acp",
-        "qodercli",
-        "qoder",
-        "cline",
-        "muse",
-        "muse-acp",
-        "fx",
-        "omp",
-        "vibe-acp",
-        "auggie",
-        "junie",
-        "kilo",
-        "kilocode",
-        "openhands",
-        "npx",
-        "uvx",
-        "uv",
-        "bun",
-        "osascript",
-        "chmod"
+        "node", "node.exe", "sh",
+        "git", "git.exe",
+        "where", "where.exe", "cmd", "cmd.exe",
+        "powershell", "powershell.exe", "pwsh", "pwsh.exe",
+        "zenity", "kdialog",
+        "pi", "claude", "codex", "devin", "opencode", "cursor-agent",
+        "gemini", "copilot", "grok", "goose", "kimi", "qwen", "mcode", "mcode-tools", "minimax-code", "dsh",
+        "agy_acp_server", "agy", "hermes", "kiro-cli", "kiro", "droid", "amp", "amp-acp", "qodercli", "qoder",
+        "cline", "muse", "muse-acp", "fx", "omp", "vibe-acp", "auggie", "junie", "kilo", "kilocode", "openhands",
+        "npx", "uvx", "uv", "bun", "osascript", "chmod"
       ],
       "env": [
-        "PATH",
-        "HOME",
-        "TMPDIR",
-        "LANG",
-        "LC_ALL",
-        "USERPROFILE",
-        "APPDATA",
-        "LOCALAPPDATA",
-        "HOMEDRIVE",
-        "HOMEPATH",
-        "COMSPEC",
-        "PATHEXT",
-        "SYSTEMROOT",
-        "SystemRoot",
-        "WINDIR",
-        "SYSTEMDRIVE",
-        "TEMP",
-        "TMP",
-        "ProgramFiles",
-        "ProgramFiles(x86)",
-        "ProgramData",
-        "NVM_HOME",
-        "NVM_SYMLINK",
-        "VOLTA_HOME",
-        "FNM_DIR",
-        "MISE_DATA_DIR",
-        "MISE_CONFIG_DIR",
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-        "XDG_CACHE_HOME",
-        "XDG_RUNTIME_DIR",
-        "DISPLAY",
-        "WAYLAND_DISPLAY",
-        "DBUS_SESSION_BUS_ADDRESS",
-        "SNAP",
-        "PI_CODING_AGENT_DIR",
-        "PI_CODING_AGENT_SESSION_DIR",
-        "PI_OFFLINE",
-        "CLAUDE_CONFIG_DIR",
-        "CLAUDE_CODE_OAUTH_TOKEN",
-        "CODEX_HOME",
-        "CODEX_API_KEY",
-        "ANTIGRAVITY_CLI_HOME",
-        "CURSOR_API_KEY",
-        "DEVIN_API_KEY",
-        "DASHSCOPE_API_KEY",
-        "FACTORY_API_KEY",
-        "AMP_API_KEY",
-        "QODER_PERSONAL_ACCESS_TOKEN",
-        "QODER_CONFIG_DIR",
-        "CLINE_API_KEY",
-        "CLINE_DIR",
-        "CLINE_DATA_DIR",
-        "MUSE_EXPERIMENTAL_ACP",
-        "PI_CONFIG_DIR",
-        "VIBE_HOME",
-        "AUGMENT_SESSION_AUTH",
-        "AUGMENT_API_TOKEN",
-        "AUGMENT_DISABLE_AUTO_UPDATE",
-        "JUNIE_API_KEY",
-        "JUNIE_HOME",
-        "KILO_API_KEY",
-        "KILOCODE_API_KEY",
-        "LLM_API_KEY",
-        "GOOGLE_API_KEY",
-        "GOOSE_PROVIDER",
-        "GOOSE_MODEL",
-        "GITHUB_TOKEN",
-        "GH_TOKEN",
-        "PIPI_ORCHESTRATOR_URL",
-        "PIPI_ORCHESTRATOR_TOKEN",
-        "PIPI_RUNTIME_MODE",
-        "PIPI_AGENT_ID",
-        "PIPI_IS_SUBAGENT",
-        "PIPI_CLOUD_URL",
-        "PIPI_CLOUD_URLS",
-        "PIPI_MOBILE_BETA",
-        "PIPI_MOBILE_TEST",
-        "PIPI_DAEMON_IDLE_EXIT_MS",
-        "PIPI_DAEMON_POOL",
-        "PIPI_DAEMON_POOL_TTL_MS",
-        "PIPI_DAEMON_POOL_LIMIT",
-        "PIPI_ACP_TURN_STALL_MS",
-        "PIPI_ACP_TURN_SILENCE_MS",
-        "PIPI_ACP_TURN_PROBE_MS",
-        "ANTHROPIC_API_KEY",
-        "ANTHROPIC_OAUTH_TOKEN",
-        "ANTHROPIC_AUTH_TOKEN",
-        "ANT_LING_API_KEY",
-        "OPENAI_API_KEY",
-        "DEEPSEEK_API_KEY",
-        "NVIDIA_API_KEY",
-        "GEMINI_API_KEY",
-        "COPILOT_GITHUB_TOKEN",
-        "MISTRAL_API_KEY",
-        "GROQ_API_KEY",
-        "CEREBRAS_API_KEY",
-        "XAI_API_KEY",
-        "OPENROUTER_API_KEY",
-        "AI_GATEWAY_API_KEY",
-        "ZAI_API_KEY",
-        "ZAI_CODING_CN_API_KEY",
-        "OPENCODE_API_KEY",
-        "RADIUS_API_KEY",
-        "TYPESAFE_API_KEY",
-        "HF_TOKEN",
-        "FIREWORKS_API_KEY",
-        "TOGETHER_API_KEY",
-        "BASETEN_API_KEY",
-        "KIMI_API_KEY",
-        "KIMI_CODE_HOME",
-        "KIMI_SHELL_PATH",
-        "META_API_KEY",
-        "MINIMAX_API_KEY",
-        "MINIMAX_CN_API_KEY",
-        "MINIMAX_DATA_DIR",
-        "MAVIS_DATA_DIR",
-        "MCODE_PROVIDER_API_KEY",
-        "MOONSHOT_API_KEY",
-        "QWEN_TOKEN_PLAN_API_KEY",
-        "QWEN_TOKEN_PLAN_CN_API_KEY",
-        "XIAOMI_API_KEY",
-        "XIAOMI_TOKEN_PLAN_CN_API_KEY",
-        "XIAOMI_TOKEN_PLAN_AMS_API_KEY",
-        "XIAOMI_TOKEN_PLAN_SGP_API_KEY",
-        "AZURE_OPENAI_API_KEY",
-        "AZURE_OPENAI_BASE_URL",
-        "AZURE_OPENAI_RESOURCE_NAME",
-        "AZURE_OPENAI_DEPLOYMENT_NAME_MAP",
-        "AZURE_OPENAI_API_VERSION",
-        "AWS_PROFILE",
-        "AWS_ACCESS_KEY_ID",
-        "AWS_SECRET_ACCESS_KEY",
-        "AWS_SESSION_TOKEN",
-        "AWS_BEARER_TOKEN_BEDROCK",
-        "AWS_REGION",
-        "AWS_DEFAULT_REGION",
-        "CLOUDFLARE_API_KEY",
-        "CLOUDFLARE_ACCOUNT_ID",
-        "CLOUDFLARE_GATEWAY_ID",
-        "GOOGLE_CLOUD_API_KEY",
-        "GOOGLE_CLOUD_PROJECT",
-        "GCLOUD_PROJECT",
-        "GOOGLE_CLOUD_LOCATION",
+        "PATH", "HOME", "TMPDIR", "LANG", "LC_ALL",
+        "USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOMEDRIVE", "HOMEPATH",
+        "COMSPEC", "PATHEXT", "SYSTEMROOT", "SystemRoot", "WINDIR", "SYSTEMDRIVE",
+        "TEMP", "TMP", "ProgramFiles", "ProgramFiles(x86)", "ProgramData",
+        "NVM_HOME", "NVM_SYMLINK", "VOLTA_HOME", "FNM_DIR", "MISE_DATA_DIR", "MISE_CONFIG_DIR",
+        "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR",
+        "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "SNAP",
+        "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR", "PI_OFFLINE",
+        "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_HOME", "CODEX_API_KEY", "ANTIGRAVITY_CLI_HOME", "CURSOR_API_KEY",
+        "DEVIN_API_KEY", "DASHSCOPE_API_KEY", "FACTORY_API_KEY", "AMP_API_KEY", "QODER_PERSONAL_ACCESS_TOKEN", "QODER_CONFIG_DIR",
+        "CLINE_API_KEY", "CLINE_DIR", "CLINE_DATA_DIR", "MUSE_EXPERIMENTAL_ACP", "PI_CONFIG_DIR", "VIBE_HOME",
+        "AUGMENT_SESSION_AUTH", "AUGMENT_API_TOKEN", "AUGMENT_DISABLE_AUTO_UPDATE",
+        "JUNIE_API_KEY", "JUNIE_HOME", "KILO_API_KEY", "KILOCODE_API_KEY", "LLM_API_KEY",
+        "GOOGLE_API_KEY", "GOOSE_PROVIDER", "GOOSE_MODEL",
+        "GITHUB_TOKEN", "GH_TOKEN",
+        "PIPI_ORCHESTRATOR_URL", "PIPI_ORCHESTRATOR_TOKEN", "PIPI_RUNTIME_MODE",
+        "PIPI_AGENT_ID", "PIPI_IS_SUBAGENT", "PIPI_CLOUD_URL", "PIPI_CLOUD_URLS",
+        "PIPI_MOBILE_BETA", "PIPI_MOBILE_TEST",
+        "PIPI_DAEMON_IDLE_EXIT_MS", "PIPI_DAEMON_POOL", "PIPI_DAEMON_POOL_TTL_MS", "PIPI_DAEMON_POOL_LIMIT",
+        "PIPI_ACP_TURN_STALL_MS", "PIPI_ACP_TURN_SILENCE_MS", "PIPI_ACP_TURN_PROBE_MS",
+        "ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN", "ANT_LING_API_KEY",
+        "OPENAI_API_KEY", "DEEPSEEK_API_KEY", "NVIDIA_API_KEY", "GEMINI_API_KEY", "COPILOT_GITHUB_TOKEN",
+        "MISTRAL_API_KEY", "GROQ_API_KEY", "CEREBRAS_API_KEY", "XAI_API_KEY", "OPENROUTER_API_KEY",
+        "AI_GATEWAY_API_KEY", "ZAI_API_KEY", "ZAI_CODING_CN_API_KEY", "OPENCODE_API_KEY", "RADIUS_API_KEY",
+        "TYPESAFE_API_KEY", "HF_TOKEN", "FIREWORKS_API_KEY", "TOGETHER_API_KEY", "BASETEN_API_KEY",
+        "KIMI_API_KEY", "KIMI_CODE_HOME", "KIMI_SHELL_PATH", "META_API_KEY", "MINIMAX_API_KEY", "MINIMAX_CN_API_KEY", "MINIMAX_DATA_DIR", "MAVIS_DATA_DIR", "MCODE_PROVIDER_API_KEY", "MOONSHOT_API_KEY",
+        "QWEN_TOKEN_PLAN_API_KEY", "QWEN_TOKEN_PLAN_CN_API_KEY", "XIAOMI_API_KEY",
+        "XIAOMI_TOKEN_PLAN_CN_API_KEY", "XIAOMI_TOKEN_PLAN_AMS_API_KEY", "XIAOMI_TOKEN_PLAN_SGP_API_KEY",
+        "AZURE_OPENAI_API_KEY", "AZURE_OPENAI_BASE_URL", "AZURE_OPENAI_RESOURCE_NAME",
+        "AZURE_OPENAI_DEPLOYMENT_NAME_MAP", "AZURE_OPENAI_API_VERSION",
+        "AWS_PROFILE", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+        "AWS_BEARER_TOKEN_BEDROCK", "AWS_REGION", "AWS_DEFAULT_REGION",
+        "CLOUDFLARE_API_KEY", "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_GATEWAY_ID",
+        "GOOGLE_CLOUD_API_KEY", "GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION",
         "GOOGLE_APPLICATION_CREDENTIALS",
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "NO_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-        "no_proxy",
-        "SHELL",
-        "USER",
-        "USERNAME",
-        "LOGNAME",
-        "TERM"
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+        "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+        "SHELL", "USER", "USERNAME", "LOGNAME", "TERM"
       ]
     },
     "fs": {
-      "read": [
-        "${homeDir}",
-        "${pluginDir}",
-        "${dataDir}",
-        "/"
-      ],
-      "write": [
-        "${homeDir}",
-        "${dataDir}",
-        "/"
-      ]
+      "read": ["${homeDir}", "${pluginDir}", "${dataDir}", "/"],
+      "write": ["${homeDir}", "${dataDir}", "/"]
     },
     "picker": true,
     "notifications": true,
@@ -385,34 +133,16 @@
     "clipboard": true,
     "audio": true,
     "share": true,
-    "openUrl": {
-      "schemes": [
-        "https",
-        "http",
-        "mailto",
-        "tailscale"
-      ]
-    }
+    "openUrl": { "schemes": ["https", "http", "mailto", "tailscale"] }
   },
   "dependencies": {
-    "nsh-extra": {
-      "version": "^0.8",
-      "features": [
-        "push",
-        "speech"
-      ]
-    }
+    "nsh-extra": { "version": "^0.9", "features": ["push", "speech"] }
   },
   "ios": {
     "infoPlist": {
       "NSLocalNetworkUsageDescription": "pipi connects to your computer on this network to run your coding agents.",
-      "NSBonjourServices": [
-        "_pipi._tcp",
-        "_http._tcp"
-      ],
-      "LSApplicationQueriesSchemes": [
-        "tailscale"
-      ],
+      "NSBonjourServices": ["_pipi._tcp", "_http._tcp"],
+      "LSApplicationQueriesSchemes": ["tailscale"],
       "NSPhotoLibraryUsageDescription": "pipi lets you attach photos to a coding session only when you choose them.",
       "NSCameraUsageDescription": "pipi uses the camera only when you choose to scan a pairing code or attach a photo.",
       "NSMicrophoneUsageDescription": "pipi uses the microphone only if you choose voice input for a message.",
@@ -447,15 +177,11 @@
       "NSPrivacyAccessedAPITypes": [
         {
           "NSPrivacyAccessedAPIType": "NSPrivacyAccessedAPICategoryUserDefaults",
-          "NSPrivacyAccessedAPITypeReasons": [
-            "CA92.1"
-          ]
+          "NSPrivacyAccessedAPITypeReasons": ["CA92.1"]
         },
         {
           "NSPrivacyAccessedAPIType": "NSPrivacyAccessedAPICategoryFileTimestamp",
-          "NSPrivacyAccessedAPITypeReasons": [
-            "C617.1"
-          ]
+          "NSPrivacyAccessedAPITypeReasons": ["C617.1"]
         }
       ],
       "NSPrivacyCollectedDataTypes": [],
@@ -463,23 +189,17 @@
       "NSPrivacyTrackingDomains": []
     },
     "entitlements": {
-      "com.apple.security.application-groups": [
-        "group.dev.pipi.app"
-      ]
+      "com.apple.security.application-groups": ["group.dev.pipi.app"]
     },
     "extensions": [
       {
         "path": "ios/build/NotificationServiceExtension.appex",
         "simulatorPath": "ios/build/NotificationServiceExtension.simulator.appex",
         "entitlements": {
-          "com.apple.security.application-groups": [
-            "group.dev.pipi.app"
-          ]
+          "com.apple.security.application-groups": ["group.dev.pipi.app"]
         }
       }
     ]
   },
-  "android": {
-    "usesCleartextTraffic": true
-  }
+  "android": { "usesCleartextTraffic": true }
 }

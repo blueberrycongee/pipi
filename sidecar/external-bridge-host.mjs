@@ -3,8 +3,8 @@
 // pipi-daemon speaks one NDJSON envelope per LF-terminated line over stdin/stdout:
 //   daemon → host: {op:"open",sessionId,config} | {op:"in",sessionId,line}
 //                  | {op:"close",sessionId,force?} | {op:"shutdown"}
-//   host → daemon: {type:"out",sessionId,line} | {type:"err",sessionId,text}
-//                  | {type:"exit",sessionId,code,signal}
+//   host → daemon: {type:"opened",sessionId} | {type:"out",sessionId,line}
+//                  | {type:"err",sessionId,text} | {type:"exit",sessionId,code,signal}
 //
 // Each `open` creates an isolated in-memory external-agent session. Keeping those
 // adapters here — rather than inside pipi-daemon — preserves the control plane's
@@ -13,14 +13,28 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { detachRemainder } from "./env-paths.mjs";
 import { createExternalAgentSession } from "./external-agent.mjs";
 
-const IDLE_MS = Number(process.env.PIPI_EXTERNAL_HOST_IDLE_MS) > 0 ? Number(process.env.PIPI_EXTERNAL_HOST_IDLE_MS) : 30_000;
+function idleExitMs() {
+  const primary = process.env.PIPI_BRIDGE_IDLE_EXIT_MS;
+  const legacy = process.env.PIPI_EXTERNAL_HOST_IDLE_MS;
+  const raw = primary !== undefined && primary !== "" ? primary : legacy;
+  if (raw !== undefined && raw !== "") {
+    const value = Number(raw);
+    if (Number.isFinite(value) && value >= 0) return Math.floor(value);
+  }
+  return 5 * 60_000;
+}
 const sessions = new Map();
 const sessionContext = new AsyncLocalStorage();
 let idleTimer;
 let shuttingDown = false;
+let inFlight = 0;
 
 function write(record) {
   process.stdout.write(`${JSON.stringify(record)}\n`);
+}
+
+function writeOutFrame(sessionId, line) {
+  process.stdout.write(`{"type":"out","sessionId":${JSON.stringify(sessionId)},"line":${JSON.stringify(line)}}\n`);
 }
 
 function hostError(text) {
@@ -39,13 +53,17 @@ function sendExit(entry, code, signal) {
   write({ type: "exit", sessionId: entry.id, code: code ?? null, signal: signal ?? null });
 }
 
+function cancelIdleTimer() {
+  if (!idleTimer) return;
+  clearTimeout(idleTimer);
+  idleTimer = undefined;
+}
+
 function armIdleTimer() {
-  if (idleTimer) {
-    clearTimeout(idleTimer);
-    idleTimer = undefined;
-  }
-  if (shuttingDown || sessions.size > 0) return;
-  idleTimer = setTimeout(() => shutdown(0), IDLE_MS);
+  cancelIdleTimer();
+  const idleMs = idleExitMs();
+  if (shuttingDown || idleMs === 0 || sessions.size > 0 || inFlight > 0) return;
+  idleTimer = setTimeout(() => shutdown(0), idleMs);
   idleTimer.unref?.();
 }
 
@@ -73,7 +91,7 @@ function openSession(sessionId, config) {
     sessionContext.run(sessionId, () => {
       entry.session = createExternalAgentSession(config && typeof config === "object" ? config : {}, {
         emit(record) {
-          write({ type: "out", sessionId, line: JSON.stringify(record) });
+          writeOutFrame(sessionId, JSON.stringify(record));
         },
         onStderr(text) {
           write({ type: "err", sessionId, text: String(text) });
@@ -87,6 +105,7 @@ function openSession(sessionId, config) {
     closeSession(sessionId, { force: true, error });
     return;
   }
+  write({ type: "opened", sessionId });
   armIdleTimer();
 }
 
@@ -116,6 +135,17 @@ function shutdown(code = 0) {
 
 function handleRecord(record) {
   if (!record || typeof record !== "object") return;
+  cancelIdleTimer();
+  inFlight++;
+  try {
+    handleRecordInFlight(record);
+  } finally {
+    inFlight--;
+    armIdleTimer();
+  }
+}
+
+function handleRecordInFlight(record) {
   const sessionId = typeof record.sessionId === "string" ? record.sessionId : "";
   switch (record.op) {
     case "open":

@@ -7,7 +7,7 @@ import { deleteGroupAction, toast } from "../store/app";
  * its 1:1 conversation, and its memory intact — only the group thread is removed.
  */
 export async function confirmDeleteGroup(groupId: string, name: string): Promise<boolean> {
-  const cleanName = name.trim() || tr("this group", "此群组");
+  const cleanName = name.trim() || tr("this group", "这个群聊");
   const { action } = await AlertDialog.show({
     title: tf("Disband “{name}”?", "解散「{name}」？", { name: cleanName }),
     description: tr(
@@ -16,7 +16,7 @@ export async function confirmDeleteGroup(groupId: string, name: string): Promise
     ),
     actions: [
       { label: tr("Cancel", "取消"), role: "cancel", id: "cancel" },
-      { label: tr("Disband group", "解散群组"), role: "destructive", id: "delete" },
+      { label: tr("Disband group", "解散群聊"), role: "destructive", id: "delete" },
     ],
   });
   if (action !== "delete") return false;

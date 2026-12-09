@@ -41,7 +41,6 @@ import {
   isPaletteOpen,
   isPersonaSession,
   groupIdFromBoardId,
-  openGroupChat,
   openLocalFile,
   openWorkspace,
   personalAgentIds,
@@ -87,7 +86,7 @@ import {
   pickDocTab,
   saveDocAs,
 } from "../store/tabs";
-import { openSplit, toggleSplitView } from "../store/split";
+import { openSplit, revealGroupChat, toggleSplitView } from "../store/split";
 import { groups } from "../store/groups";
 import { Icon, type IconName } from "../ui/Icon";
 import { FloatingLayer } from "../ui/motion";
@@ -423,7 +422,7 @@ export function Palette() {
             icon: "agents",
             checked: view.name === "group" && view.groupId === group.id,
             groupMark: { members, unread: group.unreadCount > 0 },
-            run: () => openGroupChat(group.id),
+            run: () => revealGroupChat(group.id),
             split: () => openSplit({ kind: "group", groupId: group.id, title: group.name }, "right"),
           },
         ];

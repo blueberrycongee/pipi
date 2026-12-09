@@ -275,18 +275,16 @@ export function isTabInSplit(tab: OpenTab): boolean {
  *   so the dragged surface itself still opens in the requested split.
  */
 export function openSplit(target: SplitTarget, side: SplitSide = "right") {
-  let effective = target;
+  const effective = target;
   if (isPrimarySurface(target)) {
     const active = untracked(activeTabId);
     const others = untracked(openTabs).filter((t) => tabId(t) !== active);
     if (others.length > 0) {
       selectTab(others[0]);
-    } else if (target.kind === "chat") {
+    } else {
       // The dragged surface itself is the split's content. With no neighbour
       // tab to land on, the primary pane starts a fresh session instead.
       void newSession();
-    } else {
-      effective = newChatSplitTarget(undefined);
     }
   }
   if (effective.kind === "doc") ensureDoc(effective.path);
@@ -315,6 +313,15 @@ export function toggleSplitView(side: SplitSide = "right") {
 /** Opens a brand-new chat in the split pane explicitly. */
 export function openNewChatSplit(side: SplitSide = "right", cwd?: string) {
   openSplit(newChatSplitTarget(cwd), side);
+}
+
+export function revealGroupChat(groupId: string) {
+  const cur = untracked(split);
+  if (cur?.target.kind === "group" && cur.target.groupId === groupId) {
+    focused.set("split");
+    return;
+  }
+  openGroupChat(groupId);
 }
 
 /** Closes the split pane without stopping any running daemon session. */

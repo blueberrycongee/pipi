@@ -419,3 +419,93 @@ test("one malformed session is isolated inside the host, siblings continue, and 
     });
   });
 });
+
+
+test("an open during the idle countdown cancels host exit and carries an opened acknowledgement", async (t) => {
+  const tmp = tempDir("pipi-host-idle-cancel-");
+  const cwd = path.join(tmp, "work");
+  fs.mkdirSync(cwd, { recursive: true });
+  const host = spawn(process.execPath, [path.join(__dirname, "external-bridge-host.mjs")], {
+    env: { ...process.env, PIPI_BRIDGE_IDLE_EXIT_MS: "220", PIPI_EXTERNAL_HOST_IDLE_MS: "", PI_CODING_AGENT_DIR: path.join(tmp, "agent"), HOME: tmp },
+    stdio: ["pipe", "pipe", "ignore"],
+  });
+  t.after(() => {
+    try {
+      host.kill("SIGKILL");
+    } catch {}
+  });
+  t.after(() => removeTmp(tmp));
+  let exited = false;
+  host.once("exit", () => {
+    exited = true;
+  });
+  const frames = [];
+  let outBuf = "";
+  host.stdout.setEncoding("utf8");
+  host.stdout.on("data", (chunk) => {
+    outBuf += chunk;
+    for (let at = outBuf.indexOf("\n"); at >= 0; at = outBuf.indexOf("\n")) {
+      const line = outBuf.slice(0, at);
+      outBuf = outBuf.slice(at + 1);
+      if (line.trim()) frames.push(JSON.parse(line));
+    }
+  });
+  const send = (frame) => host.stdin.write(`${JSON.stringify(frame)}\n`);
+
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  send({
+    op: "open",
+    sessionId: "late",
+    config: {
+      cwd,
+      agentId: "fake",
+      driver: "acp",
+      runtimeMode: "full-access",
+      customAgent: { id: "fake", name: "Fake", command: process.execPath, args: [FAKE_ACP] },
+    },
+  });
+  const deadline = Date.now() + 3000;
+  while (!frames.some((frame) => frame.type === "opened" && frame.sessionId === "late") && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+  assert.ok(frames.some((frame) => frame.type === "opened" && frame.sessionId === "late"), "host never acknowledged the open");
+  await new Promise((resolve) => setTimeout(resolve, 260));
+  assert.equal(exited, false, "the old idle timer fired after a new session cancelled it");
+
+  send({ op: "close", sessionId: "late" });
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("host did not idle out after its last session closed")), 3000);
+    host.once("exit", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+});
+
+test("the daemon transparently relaunches an idle-exited shared host for the next external turn", async (t) => {
+  const tmp = tempDir("pipi-host-relaunch-");
+  const home = path.join(tmp, "home");
+  const cwd = path.join(tmp, "work");
+  fs.mkdirSync(cwd, { recursive: true });
+  const mockPi = writeMockPi(tmp);
+  const ctrl = await openControl(t, home, {
+    HOME: tmp,
+    PI_CODING_AGENT_DIR: path.join(tmp, "agent"),
+    PIPI_BRIDGE_IDLE_EXIT_MS: "150",
+    PIPI_DAEMON_POOL_LIMIT: "0",
+  });
+  t.after(() => removeTmp(tmp));
+  await configureAgents(ctrl, mockPi);
+
+  const external = (await ctrl.call("attach", { session: fakeSessionSpec(cwd) })).session;
+  await ctrl.waitUntil(async () => (await hostRows(ctrl.daemonPid())).length === 1, 5000, "initial shared host");
+  await ctrl.call("kill", { sessionId: external.id });
+  await ctrl.waitUntil(() => ctrl.sessions.get(external.id)?.loaded === false, 5000, "external session unload");
+  await ctrl.waitUntil(async () => (await hostRows(ctrl.daemonPid())).length === 0, 5000, "empty shared host to idle out");
+
+  await ctrl.call("send", { sessionId: external.id, message: "echo after idle relaunch" });
+  await ctrl.waitUntil(async () => (await hostRows(ctrl.daemonPid())).length === 1, 6000, "relaunched shared host");
+  await ctrl.waitUntil(() => settledEvents(ctrl, external.id) >= 1, 9000, "turn after idle host relaunch");
+  const read = await ctrl.call("tool", { name: "session_read", args: { session: external.id, verbose: true } });
+  assert.equal(JSON.stringify(read.result.messages ?? []).includes("after idle relaunch"), true, "first post-relaunch message was lost");
+});

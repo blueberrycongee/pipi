@@ -76,7 +76,11 @@ test("browse lists the blank start, every preset, and the Super Agents already h
   await app.waitFor("id:create-option-agent-researcher");
   expect(app.texts()).toContain("Bug Hunter");
   expect(app.texts()).toContain("Watches code changes");
+  expect(app.texts()).toContain("What would you like to create?");
+  expect(app.texts()).toContain("Super Agents · pick 2+ for a group");
   expect(app.texts().every((text) => !/adopt|领养/i.test(text))).toBe(true);
+  await app.waitFor("id:create-preview-blank-cluster");
+  expect(Math.round(app.layout("id:create-option-blank")!.height)).toBe(36);
 
   // Hovering a preset previews it without adding anybody to the line.
   await app.hover("id:create-option-preset-tech-radar");
@@ -85,9 +89,13 @@ test("browse lists the blank start, every preset, and the Super Agents already h
 
   // Picking a preset opens the same panel's form, pre-filled with that preset.
   await app.press("id:create-option-preset-tech-radar");
-  await app.waitFor("id:persona-create-form");
-  expect(await app.value("id:persona-name-input")).toBe("Tech Radar");
+  await app.waitFor("id:preset-config");
+  expect(await app.value("id:preset-name-input")).toBe("Tech Radar");
   await app.waitFor("id:preset-topic-ai-engineering");
+  expect(app.count("id:persona-create-form")).toBe(0);
+  expect(app.count("id:persona-description-input")).toBe(0);
+  expect(app.count("id:persona-preset-coding")).toBe(0);
+  await app.waitFor("id:preset-look-engine-toggle");
   await app.press("id:create-back");
   await app.waitFor("id:create-option-blank");
 });
@@ -120,6 +128,76 @@ test("one person starts a chat, two make a group", async () => {
   await app.waitFor("id:create-group-name-row");
   await app.press("id:create-submit");
   await app.waitFor("id:group-chat");
+});
+
+
+test("Enter with members on the line and an empty query submits instead of moving another row", async () => {
+  const app = await launch();
+  await openSheet(app);
+
+  await app.press("id:create-option-agent-researcher");
+  await app.waitFor("id:create-chip-researcher");
+  await app.submit("id:create-recipient-input");
+  await app.waitFor("text:Hey, I'm Researcher.");
+
+  await app.press("id:sidebar-create");
+  await app.waitFor("id:create-sheet");
+  await app.press("id:create-option-agent-default");
+  await app.press("id:create-option-agent-researcher");
+  await app.waitFor("id:create-group-name-row");
+  await app.submit("id:create-recipient-input");
+  await app.waitFor("id:group-chat");
+});
+
+test("Enter with a non-empty query still picks the matching row before group submission", async () => {
+  const app = await launch();
+  await openSheet(app);
+
+  await app.press("id:create-option-agent-default");
+  await app.waitFor("id:create-chip-default");
+  await app.type("id:create-recipient-input", "research");
+  await app.keyboard.press("enter");
+  await app.waitFor("id:create-chip-researcher");
+  expect(app.count("id:create-sheet")).toBe(1);
+
+  await app.submit("id:create-recipient-input");
+  await app.waitFor("id:group-chat");
+});
+
+test("returning from a preset fully resets the configure draft before a blank start", async () => {
+  const app = await launch();
+  await openSheet(app);
+  await app.press("id:create-option-preset-tech-radar");
+  await app.waitFor("id:preset-config");
+  await app.waitUntil(() => app.enabled("id:create-submit") === true);
+  await app.press("id:create-back");
+  await app.waitFor("id:create-option-blank");
+  await app.press("id:create-option-blank");
+  await app.waitFor("id:persona-create-form");
+  expect(await app.value("id:persona-name-input")).toBe("");
+  await app.waitUntil(() => app.enabled("id:create-submit") === false);
+});
+
+test("with no usable coding engine the configure view degrades with an explanation and cannot submit", async () => {
+  const app = await launch({ "harness.agents": "[]" });
+  await openSheet(app);
+  await app.press("id:create-option-blank");
+  await app.waitFor("id:persona-create-form");
+  await app.waitFor("id:create-no-engine");
+  expect(app.texts()).toContain("No coding engine is available. Install or sign in to one first.");
+  await app.type("id:persona-name-input", "Nova");
+  await app.waitUntil(() => app.enabled("id:create-submit") === false);
+});
+
+
+test("a preset cannot silently adopt an engine that cannot use agent tools", async () => {
+  const app = await launch({ "harness.agents": JSON.stringify(["opencode"]) });
+  await openSheet(app);
+  await app.press("id:create-option-preset-repo-auditor");
+  await app.waitFor("id:preset-workspace-input");
+  await app.waitUntil(() => app.count("id:preset-engine-opencode") === 0);
+  await app.waitFor("id:preset-no-orchestration-engine");
+  await app.waitUntil(() => app.enabled("id:create-submit") === false);
 });
 
 test("a typed name becomes the name of the new Super Agent", async () => {
@@ -204,6 +282,9 @@ test("the bots this Mac already has import through the same panel", async () => 
   await app.press("id:create-import");
   await app.waitFor("id:persona-import-form");
   await app.waitFor("id:persona-import-hermes-default");
+  expect(app.count("id:persona-import-submit")).toBe(1);
+  expect(app.count("id:persona-import-create-by-hand")).toBe(1);
+  expect(app.count("id:create-submit")).toBe(0);
   await app.press("id:persona-import-submit");
   await app.waitUntil(() => app.count("id:persona-import-form") === 0, { timeout: 8000 });
   await app.waitFor("text:Hermes Agent");

@@ -206,7 +206,7 @@ export function removePersonaFromAllGroups(store, personaId) {
   return { affected, deleted: toDelete };
 }
 
-export function resolveRouteTarget(store, groupId, mentions) {
+export function resolveRouteTarget(store, groupId, mentions, availability) {
   const group = getGroup(store, groupId);
   if (!group) throw new Error(`group ${groupId} not found`);
   const members = new Set(group.memberPersonaIds);
@@ -214,12 +214,21 @@ export function resolveRouteTarget(store, groupId, mentions) {
     const first = mentions.find((m) => members.has(m));
     if (first) return { targetPersonaId: first, hop: 0 };
   }
+  let targetPersonaId;
   if (group.lastActivePersonaId && members.has(group.lastActivePersonaId)) {
     if (group.lastActiveAt && Date.now() - group.lastActiveAt <= STICKY_WINDOW_MS) {
-      return { targetPersonaId: group.lastActivePersonaId, hop: 0 };
+      targetPersonaId = group.lastActivePersonaId;
     }
   }
-  return { targetPersonaId: group.defaultPersonaId || group.memberPersonaIds[0], hop: 0 };
+  targetPersonaId ||= group.defaultPersonaId || group.memberPersonaIds[0];
+  // An unaddressed group message should not wait behind one member's unrelated
+  // long-running 1:1 task when another member can answer now. Explicit @mentions
+  // already returned above and always stay strict.
+  if (targetPersonaId && availability?.isBusy?.(targetPersonaId)) {
+    const idle = group.memberPersonaIds.find((id) => id !== targetPersonaId && availability?.isIdle?.(id));
+    if (idle) targetPersonaId = idle;
+  }
+  return { targetPersonaId, hop: 0 };
 }
 
 export function updateLastActive(store, groupId, personaId) {

@@ -13,7 +13,6 @@ import {
   groupIdFromBoardId,
   isRunning,
   listedPersonalAgentIds,
-  openGroupChat,
   pendingSession,
   personaCoatOf,
   personalAgentIds,
@@ -25,7 +24,7 @@ import {
   updateGroupAction,
 } from "../store/app";
 import { openDaemonSessionTab } from "../store/tabs";
-import { endSplitDrag, openSplit, splitDrag, splitTarget, type SplitTarget } from "../store/split";
+import { endSplitDrag, openSplit, revealGroupChat, splitDrag, splitTarget, type SplitTarget } from "../store/split";
 import { IconButton } from "../ui/Button";
 import { EASING } from "../ui/motion";
 import { incomingPersonaIds, landingPersonaIds, registerPersonaBirthRow } from "../ui/persona-birth";
@@ -242,7 +241,7 @@ function personaEntrySelected(entry: PersonaListEntry) {
 
 /** Whether the entry's session or its attached conversation is at work. */
 function personaEntryWorking(entry: PersonaListEntry) {
-  if (entry.groupId) return false;
+  if (entry.groupId) return Boolean(groups().find((group) => group.id === entry.groupId)?.respondingPersonaId);
   if (personaEntryOpen(entry) && isRunning()) return true;
   const status = daemonStatusOf(entry.id);
   return status === "working" || status === "blocked";
@@ -342,7 +341,7 @@ function usePersona(persona: () => PersonaListEntry) {
     clearRowDragPress();
     const groupId = persona().groupId;
     if (groupId) {
-      openGroupChat(groupId);
+      revealGroupChat(groupId);
       return;
     }
     void openPersonalAgent(id, newTab);
@@ -363,7 +362,7 @@ function usePersona(persona: () => PersonaListEntry) {
         { label: tr("Rename…", "重命名…"), onSelect: beginEdit },
         { type: "separator" },
         {
-          label: tr("Disband Group…", "解散群组…"),
+          label: tr("Disband Group…", "解散群聊…"),
           onSelect: () => void confirmDeleteGroup(gid, title()),
         },
       ];
@@ -386,7 +385,7 @@ function usePersona(persona: () => PersonaListEntry) {
       pinned()
         ? { label: tr("Remove from Grid", "移出置顶宫格"), onSelect: () => boardAct(id, () => unpinPersonalAgent(id)) }
         : { label: tr("Pin to Grid", "置顶到宫格"), onSelect: () => boardAct(id, () => pinPersonalAgent(id)) },
-      { label: tr("New Group With…", "拉入新群组…"), onSelect: () => openCreate({ chips: [current.personaId] }) },
+      { label: tr("New Group With…", "拉入新群聊…"), onSelect: () => openCreate({ chips: [current.personaId] }) },
       { label: tr("Rename…", "重命名…"), onSelect: beginEdit },
       ...(deletable
         ? [
@@ -599,7 +598,7 @@ function PersonaTile(props: { persona: () => PersonaListEntry }) {
               />
             }
           >
-            <GroupAvatar members={entry().groupMembers ?? []} size={26} />
+            <GroupAvatar members={entry().groupMembers ?? []} size={24} />
           </If>
         </View>
       </View>
@@ -625,7 +624,7 @@ function PersonaTile(props: { persona: () => PersonaListEntry }) {
               when={Boolean(entry().groupId)}
               else={<PersonaAvatar avatar={() => entry().avatar} coat={() => personaCoatOf(entry())} size={16} still />}
             >
-              <GroupAvatar members={entry().groupMembers ?? []} size={20} />
+              <GroupAvatar members={entry().groupMembers ?? []} size={18} />
             </If>
           </View>
           <RenameField persona={persona} />
@@ -768,7 +767,7 @@ function PersonaRowItem(props: { persona: () => PersonaListEntry }) {
             when={Boolean(persona().groupId)}
             else={<PersonaAvatar avatar={() => persona().avatar} coat={() => personaCoatOf(persona())} size={16} mood={working() ? "work" : "idle"} still={!working()} />}
           >
-            <GroupAvatar members={persona().groupMembers ?? []} size={20} />
+            <GroupAvatar members={persona().groupMembers ?? []} size={18} />
           </If>
         </View>
         {editing() ? (
@@ -801,7 +800,7 @@ function PersonaRowItem(props: { persona: () => PersonaListEntry }) {
         <IconButton
           icon="more"
           size="sm"
-          label={groupId ? tr("Group actions", "群组操作") : tr("Super Agent actions", "Super Agent 操作")}
+          label={groupId ? tr("Group actions", "群聊操作") : tr("Super Agent actions", "Super Agent 操作")}
           testID={groupId ? `sidebar-group-actions-${groupId}` : id === "default" ? "sidebar-pip-actions" : `sidebar-persona-actions-${id}`}
           tipPlacement="right"
           tooltip={menuOpen() ? false : undefined}
@@ -1122,7 +1121,7 @@ export function PersonaRailTile(props: {
               />
             }
           >
-            <GroupAvatar members={entry().groupMembers ?? []} size={44} />
+            <GroupAvatar members={entry().groupMembers ?? []} size={44} onPrimary={persona.selected()} />
           </If>
         </View>
         {persona.editing() ? (
@@ -1189,20 +1188,18 @@ export function PipRow() {
 
   return (
     <View testID="sidebar-personas" class="shrink-0 px-2 pb-1" style={{ zIndex: boardPreview() === null ? undefined : 30 }}>
-      <View class={`relative ${uiHeight(24)} flex-row items-center pl-2.5 pr-8`}>
-        <Text class={`shrink-0 truncate ${uiType("sm")} text-subtle`}>{tr("Super Agents", "Super Agent")}</Text>
-        <View class="absolute right-1 top-1/2 -translate-y-1/2">
-          <IconButton
-            icon="plus"
-            size="sm"
-            label={tr("New", "新建")}
-            testID="sidebar-create"
-            tipPlacement="right"
-            onPress={() => {
-              openCreate();
-            }}
-          />
-        </View>
+      <View class={`${uiHeight(24)} flex-row items-center justify-between gap-1 pl-2.5 pr-1`}>
+        <Text class={`min-w-0 flex-1 truncate ${uiType("sm")} text-subtle`}>{tr("Super Agents", "Super Agent")}</Text>
+        <IconButton
+          icon="plus"
+          size="sm"
+          label={tr("New", "新建")}
+          testID="sidebar-create"
+          tipPlacement="right"
+          onPress={() => {
+            openCreate();
+          }}
+        />
       </View>
       <View ref={(ref: ViewRef | undefined) => registerBoard(ref)} class="relative" onLayout={(e) => setBoardWidth(e.bounds.size.width)}>
         <View ref={(ref: ViewRef | undefined) => (spacer = ref)} style={{ height: boardGridBox() }} />

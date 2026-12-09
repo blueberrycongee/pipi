@@ -139,6 +139,20 @@ function idle(sessionId, u) {
 }
 
 function backgroundTurn(sessionId, text) {
+  if (/open-prompt-quiet/i.test(text)) {
+    // Models agy holding `session/prompt` open WITHOUT any bridge-tracked background
+    // tool (e.g. inherited background task or slow prompt return) after emitting
+    // completed prose + `usage_update`.
+    update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "First reply while prompt stays open." } });
+    update(sessionId, { sessionUpdate: "usage_update", used: 9000, size: 1048576 });
+    return new Promise((resolve) => {
+      setTimeout(() => {
+        update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Second reply before end_turn." } });
+        update(sessionId, { sessionUpdate: "usage_update", used: 9500, size: 1048576 });
+        resolve("end_turn");
+      }, WAKE_MS);
+    });
+  }
   if (/open-prompt/i.test(text)) {
     // Models agy >= 1.5.26 holding `session/prompt` open while a background
     // command runs and still emitting `agent_message_chunk` + `usage_update`

@@ -196,12 +196,10 @@ test("Usage shows what each agent reported: a cost only where one was named, no 
   expect(texts.some((text) => text.endsWith(" · $4.31"))).toBe(true);
   expect(texts.some((text) => text.endsWith(" · $3.11"))).toBe(true);
   expect(texts.some((text) => text.includes("$0.00"))).toBe(false);
-  expect(texts.some((text) => text.includes("tokens came with no cost from their agent"))).toBe(true);
-  // The session count is the row's value; its messages and tool calls read in full below the title.
-  expect(texts).toContain("760 messages · 1904 tool calls");
   expect(texts).toContain("31");
+  expect(texts).toContain("760 msgs · 1.9k tools");
   // Kimi reported nothing: named once below the list, with no row of its own.
-  expect(texts.filter((text) => text.includes("Kimi"))).toEqual(["Not counted: 2 sessions from Kimi Code. The agent reported no usage for them, or they were saved before pipi recorded it."]);
+  expect(texts.filter((text) => text.includes("Kimi"))).toEqual(["No usage reported: Kimi Code (2 sessions)"]);
 });
 
 test("Settings keeps the same sections whichever agent is active; Pi's providers sit under Agents", async () => {
@@ -222,7 +220,7 @@ test("Settings keeps the same sections whichever agent is active; Pi's providers
   expect(app.texts()).toContain("Steering messages");
   await app.press("id:settings-back");
   await app.waitFor("text:Coding Agent Harnesses");
-  await app.press("label:Settings");
+  await app.keyboard.press("escape");
   await app.waitUntil(() => app.count("id:settings-nav-agents") === 0);
 
   // On another agent: the same sections, and Pi's keys still there to manage.
@@ -292,7 +290,8 @@ test("restores the last picks on the fresh session of a relaunch", async () => {
 test("says so when Pi cannot start, and offers a restart", async () => {
   const app = await launch("failed");
   await app.waitFor("text:Pi could not start");
-  expect(app.texts()).toContain("spawn node ENOENT");
+  await app.press("text:View technical details");
+  await app.waitUntil(() => app.texts().includes("spawn node ENOENT"));
   expect(app.texts()).toContain("Restart Pi");
 });
 
@@ -551,7 +550,8 @@ test("configures external coding agents and adds a custom ACP agent in Settings"
   await app.waitFor("text:Coding Agent Harnesses");
   expect(app.texts()).toContain("Claude Code");
   expect(app.texts()).toContain("Codex");
-  expect(app.texts()).toContain("Devin");
+  await app.press("id:agents-show-supported");
+  await app.waitUntil(() => app.texts().includes("Devin"));
 
   await app.press("text:Add ACP Agent");
   await app.type("label:Agent name", "Custom ACP");

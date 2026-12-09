@@ -866,7 +866,7 @@ test("an attached Pip hidden behind Settings counts a settling reply, then readi
   await app.waitUntil(() => app.count("id:sidebar-pip-unread >> text:1") === 1, { timeout: 12_000 });
 
   // Returning to the visible conversation reads it both optimistically and in the daemon.
-  await app.press("label:Settings");
+  await app.keyboard.press("escape");
   await app.waitUntil(() => app.count("id:settings-nav-general") === 0);
   await app.waitUntil(() => app.count("id:sidebar-pip-unread") === 0);
 });

@@ -8,18 +8,57 @@ export interface GroupMemberRef {
   coat?: CoatId;
 }
 
-export function GroupAvatar(props: { members: GroupMemberRef[]; size: number; testID?: string }) {
+type Tile = { x: number; y: number; size: number };
+
+/** WeChat/Apple-style equal-square grid inside a squircle group avatar. */
+function gridMetrics(count: number, size: number) {
+  // At the rail's 44pt size this lands on the designer's even 3.5–4pt outer
+  // margin and 2pt gutter; smaller list icons stay crisp rather than padding-heavy.
+  const pad = size <= 22 ? 1.5 : size >= 40 ? 3.5 : Math.max(2, Math.round(size * 0.08));
+  const gap = size <= 22 ? 1 : size >= 40 ? 2 : Math.max(1.5, Math.round(size * 0.05));
+  const inner = size - pad * 2;
+  const tile = (inner - gap) / 2;
+  return { pad, gap, tile };
+}
+
+function computeLayout(count: number, size: number): Tile[] {
+  if (count < 2) return [];
+  const { pad, gap, tile } = gridMetrics(count, size);
+  if (count === 2) {
+    const y = pad + (size - pad * 2 - tile) / 2;
+    return [
+      { x: pad, y, size: tile },
+      { x: pad + tile + gap, y, size: tile },
+    ];
+  }
+  if (count === 3) {
+    const topX = pad + (tile + gap) / 2;
+    const bottomY = pad + tile + gap;
+    return [
+      { x: topX, y: pad, size: tile },
+      { x: pad, y: bottomY, size: tile },
+      { x: pad + tile + gap, y: bottomY, size: tile },
+    ];
+  }
+  return [
+    { x: pad, y: pad, size: tile },
+    { x: pad + tile + gap, y: pad, size: tile },
+    { x: pad, y: pad + tile + gap, size: tile },
+    { x: pad + tile + gap, y: pad + tile + gap, size: tile },
+  ];
+}
+
+export function GroupAvatar(props: { members: GroupMemberRef[]; size: number; testID?: string; onPrimary?: boolean }) {
   const members = computed(() => props.members);
   const size = () => props.size;
   const slots = computed(() => {
     const list = members();
     const s = size();
     if (list.length <= 1) return [];
-    const layout = computeLayout(list.length, s);
-    return layout
+    return computeLayout(Math.min(list.length, 4), s)
       .map((pos, i) => {
         const member = list[i];
-        return member ? { key: `${i}:${member.personaId}:${pos.x}:${pos.y}:${pos.w}x${pos.h}`, member, pos } : null;
+        return member ? { key: `${i}:${member.personaId}`, member, pos } : null;
       })
       .filter((slot): slot is NonNullable<typeof slot> => slot !== null);
   });
@@ -30,34 +69,34 @@ export function GroupAvatar(props: { members: GroupMemberRef[]; size: number; te
       else={
         <View
           testID={props.testID}
-          class="bg-muted"
+          class={`corner-squircle border-[0.5px] ${props.onPrimary ? "border-white/25 bg-card/95" : "border-hairline bg-sunken dark:bg-card/85"}`}
           style={{
             width: size(),
             height: size(),
-            borderRadius: size() * 0.28,
+            borderRadius: Math.max(4, Math.round(size() * 0.24)),
             overflow: "hidden",
             position: "relative",
           }}
         >
           <Each of={slots()} key={(slot) => slot.key}>
             {(slotRef) => {
-              const slot = slotRef();
               return (
                 <View
-                  class="items-center justify-center"
+                  class="items-center justify-center overflow-hidden bg-card/72 dark:bg-background/35"
                   style={{
                     position: "absolute",
-                    left: slot.pos.x,
-                    top: slot.pos.y,
-                    width: slot.pos.w,
-                    height: slot.pos.h,
+                    left: slotRef().pos.x,
+                    top: slotRef().pos.y,
+                    width: slotRef().pos.size,
+                    height: slotRef().pos.size,
+                    borderRadius: Math.max(2, Math.round(slotRef().pos.size * 0.24)),
                   }}
                 >
                   <PersonaAvatar
                     avatar={() => slotRef().member.avatar}
                     coat={() => slotRef().member.coat}
-                    size={Math.min(slot.pos.w, slot.pos.h)}
-                    framed
+                    size={slotRef().member.avatar ? slotRef().pos.size : Math.max(1, Math.round(slotRef().pos.size * 0.84))}
+                    framed={Boolean(slotRef().member.avatar)}
                   />
                 </View>
               );
@@ -75,29 +114,4 @@ export function GroupAvatar(props: { members: GroupMemberRef[]; size: number; te
       />
     </If>
   );
-}
-
-function computeLayout(count: number, totalSize: number) {
-  const gap = Math.max(1, Math.floor(totalSize * 0.04));
-  const positions: Array<{ x: number; y: number; w: number; h: number }> = [];
-  if (count === 2) {
-    const w = Math.floor((totalSize - gap) / 2);
-    positions.push({ x: 0, y: 0, w, h: totalSize });
-    positions.push({ x: w + gap, y: 0, w, h: totalSize });
-  } else if (count === 3) {
-    const topH = Math.floor(totalSize * 0.55);
-    const botH = totalSize - topH - gap;
-    const halfW = Math.floor((totalSize - gap) / 2);
-    positions.push({ x: 0, y: 0, w: totalSize, h: topH });
-    positions.push({ x: 0, y: topH + gap, w: halfW, h: botH });
-    positions.push({ x: halfW + gap, y: topH + gap, w: halfW, h: botH });
-  } else {
-    const halfW = Math.floor((totalSize - gap) / 2);
-    const halfH = Math.floor((totalSize - gap) / 2);
-    positions.push({ x: 0, y: 0, w: halfW, h: halfH });
-    positions.push({ x: halfW + gap, y: 0, w: halfW, h: halfH });
-    positions.push({ x: 0, y: halfH + gap, w: halfW, h: halfH });
-    positions.push({ x: halfW + gap, y: halfH + gap, w: halfW, h: halfH });
-  }
-  return positions;
 }

@@ -8,11 +8,11 @@ import {
   groupIdFromBoardId,
   leaveSettings,
   listedPersonalAgentIds,
-  openGroupChat,
   pinnedPersonalAgentIds,
   showSettings,
 } from "../store/app";
 import { sidebarOpen } from "../store/prefs";
+import { revealGroupChat } from "../store/split";
 import { openDaemonSessionTab } from "../store/tabs";
 import { IconButton } from "../ui/Button";
 import { WALLPAPER_FROST } from "../ui/styles";
@@ -106,7 +106,7 @@ export function SidebarRail() {
     if (k === "Enter") {
       const groupId = groupIdFromBoardId(id);
       if (groupId) {
-        openGroupChat(groupId);
+        revealGroupChat(groupId);
         return;
       }
       void ensurePersonalAgent(id).then((daemonId) => {
@@ -161,7 +161,7 @@ export function SidebarRail() {
       </Scroll>
 
       {/* Quiet footer: centered `+` (the one create surface) and `gear` (Settings) */}
-      <View testID="sidebar-rail-footer" class="shrink-0 flex-row items-center justify-center gap-2 border-t border-sidebar-border px-2 py-2">
+      <View testID="sidebar-rail-footer" class="shrink-0 flex-row items-center justify-center gap-3 border-t border-sidebar-border px-2 py-2">
         <IconButton
           testID="sidebar-rail-add"
           icon="plus"

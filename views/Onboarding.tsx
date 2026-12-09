@@ -14,9 +14,10 @@ import {
   wallpaperPresetUniforms,
   type WallpaperPreset,
 } from "../lib/wallpaper";
-import { COAT_IDS, COATS, type CoatId } from "../mascot/geometry";
+import { COAT_IDS, type CoatId } from "../mascot/geometry";
 import { Pip } from "../mascot/Pip";
 import type { Mood } from "../mascot/Pip";
+import { coatName } from "./persona-coat";
 import {
   adoptPersonalAgentPreset,
   availableAgents,
@@ -540,7 +541,7 @@ export function Onboarding() {
 
   const coatTile = (id: CoatId) => {
     const selected = () => pipCoat() === id;
-    const label = () => tr(COATS[id].name.en, COATS[id].name.zh);
+    const label = () => coatName(id);
     return (
       <BaseButton
         testID={`onboarding-coat-${id}`}
@@ -610,7 +611,7 @@ export function Onboarding() {
       <View testID="onboarding-look-preview" class="mt-5 flex-row items-center gap-4 rounded-2xl corner-squircle border-[0.5px] border-hairline bg-card/80 py-2 pl-3 pr-5 shadow-sheet dark:shadow-sheet-dark">
         <Pip size={64} coat={pipCoat()} mood="idle" still={reduceMotion()} />
         <View class="gap-1">
-          <Text testID="onboarding-look-caption" class={`${uiType("sm")} text-muted-foreground`}>{tr(COATS[pipCoat()].name.en, COATS[pipCoat()].name.zh)}</Text>
+          <Text testID="onboarding-look-caption" class={`${uiType("sm")} text-muted-foreground`}>{coatName(pipCoat())}</Text>
         </View>
       </View>
       <Card class="mt-5">

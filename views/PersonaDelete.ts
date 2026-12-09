@@ -33,7 +33,7 @@ export function personaDeleteGroupImpact(sessionId: string): string {
   }
   return tf(
     "It will also be removed from {leave}.",
-    "它还将退出群组 {leave}。",
+    "它还将退出群聊 {leave}。",
     { leave: willLeave.join(sep) },
   );
 }

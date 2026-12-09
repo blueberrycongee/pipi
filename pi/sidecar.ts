@@ -33,6 +33,7 @@ import listSessionsAsset from "../sidecar/list-sessions.mjs?url";
 import listSessionsCoreAsset from "../sidecar/list-sessions-core.mjs?url";
 import localPathAsset from "../sidecar/local-path.mjs?url";
 import mediaCacheAsset from "../sidecar/media-cache.mjs?url";
+import memoryDbAsset from "../sidecar/memory-db.mjs?url";
 import messageEditsAsset from "../sidecar/message-edits.mjs?url";
 import messageEditsCoreAsset from "../sidecar/message-edits-core.mjs?url";
 import meshClientAsset from "../sidecar/mesh-client.mjs?url";
@@ -91,6 +92,7 @@ export const SIDECAR_ASSETS: Record<string, string> = {
   "list-sessions-core.mjs": listSessionsCoreAsset,
   "local-path.mjs": localPathAsset,
   "media-cache.mjs": mediaCacheAsset,
+  "memory-db.mjs": memoryDbAsset,
   "message-edits.mjs": messageEditsAsset,
   "message-edits-core.mjs": messageEditsCoreAsset,
   "mesh-client.mjs": meshClientAsset,
@@ -527,6 +529,7 @@ export const SIDECAR_FINGERPRINT_FILES = [
   "pipi-daemon.mjs",
   "pipi-capabilities.mjs",
   "preview-text.mjs",
+  "memory-db.mjs",
   "mobile-beta.mjs",
   "daemon-client.mjs",
   "daemon-link.mjs",

@@ -3,7 +3,7 @@ import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { tempDir } from "../tests/node-temp.mjs";
+import { removeTempDir, stopChildProcess, tempDir } from "../tests/node-temp.mjs";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { connectDaemon } from "./daemon-client.mjs";
@@ -12,16 +12,7 @@ import { ControlWebSocketConnection, createWsFrameReader } from "./pipi-daemon.m
 /** A boot-time agent probe can still be writing its cache while a daemon test
  *  tears down; remove once it has settled instead of racing the child. */
 const removeTmp = async (dir) => {
-  for (let attempt = 0; attempt < 40; attempt++) {
-    try {
-      fs.rmSync(dir, { recursive: true, force: true });
-      return;
-    } catch (error) {
-      if (error.code !== "ENOTEMPTY" && error.code !== "EBUSY") throw error;
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
-  }
-  fs.rmSync(dir, { recursive: true, force: true });
+  await removeTempDir(dir);
 };
 
 const execFileAsync = promisify(execFile);
@@ -157,6 +148,10 @@ async function runSingleTurn(promptText, promptImages = []) {
   emit({ type: "message_end", message: userMsg });
 
   let cmdText = promptText;
+  if (cmdText.startsWith("<pipi-persona") && cmdText.includes("</pipi-persona>")) {
+    const endTag = cmdText.indexOf("</pipi-persona>");
+    cmdText = cmdText.slice(endTag + "</pipi-persona>".length).trim();
+  }
   if (cmdText.startsWith("<pipi-message") && cmdText.includes("</pipi-message>")) {
     const gt = cmdText.indexOf(">");
     const endTag = cmdText.lastIndexOf("</pipi-message>");
@@ -411,7 +406,23 @@ async function runSingleTurn(promptText, promptImages = []) {
   }
 
   let reply = \`echo:\${promptText}\`;
-  if (cmdText === "no-reply") {
+  if (cmdText === "report-correction-to-parent") {
+    const fromMatch = /from="([^"]+)"/.exec(promptText);
+    if (fromMatch) await callMcp("session_send", { session: fromMatch[1], message: "correction" });
+    reply = "correction-sent";
+  } else if (cmdText === "correction") {
+    reply = "收到，任务结束";
+  } else if (cmdText === "peer-report") {
+    reply = "peer-completion";
+  } else if (cmdText === "reply-noop") {
+    reply = "<pipi-noop/>";
+  } else if (cmdText === "reply-noop-mention") {
+    reply = "Fixed <pipi-noop/> rendering";
+  } else if (cmdText === "reply-noop-leading-noise") {
+    reply = "<pipi-noop/> trailing explanation";
+  } else if (cmdText === "empty-reply") {
+    reply = "";
+  } else if (cmdText === "no-reply") {
     reply = "<no-reply/>";
   } else if (cmdText === "edit-fail-silent") {
     const editRes = await callMcp("message_edit", { content: "should not land" });
@@ -443,12 +454,12 @@ async function runSingleTurn(promptText, promptImages = []) {
       hasProxyHandoff: Boolean(process.env.PIPI_SYSTEM_PROXY),
       runtimeMode,
     });
-  } else if (promptText.startsWith("spawn-child-mode:")) {
-    const [, title, mode, ...rest] = promptText.split(":");
+  } else if (cmdText.startsWith("spawn-child-mode:")) {
+    const [, title, mode, ...rest] = cmdText.split(":");
     const mcpRes = await callMcp("session_start", { agent: "pi", title, runtimeMode: mode, message: rest.join(":"), worktree: false });
     reply = JSON.stringify({ isError: Boolean(mcpRes?.result?.isError), text: mcpRes?.result?.content?.[0]?.text || "" });
-  } else if (promptText.startsWith("spawn-child:")) {
-    const [, title, ...rest] = promptText.split(":");
+  } else if (cmdText.startsWith("spawn-child:")) {
+    const [, title, ...rest] = cmdText.split(":");
     const mcpRes = await callMcp("session_start", { agent: "pi", title, message: rest.join(":"), worktree: false });
     reply = mcpRes?.result?.content?.[0]?.text || JSON.stringify(mcpRes);
   } else if (cmdText === "silent-background") {
@@ -670,21 +681,22 @@ process.stdin.on("data", (chunk) => {
 /** Opens a request/event helper around `connectDaemon`. */
 async function openControl(homeDir, envOverrides) {
   const savedEnv = {};
-  if (envOverrides) {
-    for (const [k, v] of Object.entries(envOverrides)) {
-      savedEnv[k] = process.env[k];
-      process.env[k] = v;
-    }
+  const testEnv = {
+    PIPI_DAEMON_IDLE_EXIT_MS: "5000",
+    PIPI_DAEMON_HOME_WATCHDOG_MS: "1000",
+    ...(envOverrides ?? {}),
+  };
+  for (const [k, v] of Object.entries(testEnv)) {
+    savedEnv[k] = process.env[k];
+    process.env[k] = v;
   }
   let client;
   try {
     client = await connectDaemon({ home: homeDir });
   } finally {
-    if (envOverrides) {
-      for (const [k, v] of Object.entries(savedEnv)) {
-        if (v === undefined) delete process.env[k];
-        else process.env[k] = v;
-      }
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
     }
   }
   let reqSeq = 0;
@@ -1121,7 +1133,7 @@ test("1, 2 & 9: daemon owns sessions across detach/reattach, replays blocked dia
   assert.equal(toolsRes.status, 200);
   const toolsJson = await toolsRes.json();
   const names = toolsJson.result.tools.map((tool) => tool.name);
-  assert.deepEqual(names, ["devices_list", "agents_list", "workspaces_list", "sessions_list", "session_read", "session_send", "session_start", "session_stop", "present_files", "persona_create", "persona_update", "automations", "event_emit"]);
+  assert.deepEqual(names, ["devices_list", "agents_list", "workspaces_list", "sessions_list", "session_read", "session_send", "session_start", "session_stop", "present_files", "memory", "persona_create", "persona_update", "automations", "event_emit"]);
   const automationTool = toolsJson.result.tools.find((tool) => tool.name === "automations");
   assert.ok(automationTool, "full-power external clients see the consolidated automations tool");
   for (const property of ["skipIfBusy", "resetState", "missedPolicy", "source", "target"]) assert.ok(automationTool.inputSchema.properties[property], `automations schema exposes ${property}`);
@@ -1143,7 +1155,7 @@ test("1, 2 & 9: daemon owns sessions across detach/reattach, replays blocked dia
   const personaToken = await ctrl1.waitUntil(() => tokenFor(personaStart.session.id));
   const personaTools = (await mcp("tools/list", {}, personaToken)).body.result.tools;
   const personaNames = personaTools.map((tool) => tool.name);
-  assert.deepEqual(personaNames, ["devices_list", "agents_list", "workspaces_list", "sessions_list", "session_read", "session_send", "session_start", "session_stop", "present_files", "message_edit", "persona_create", "persona_update", "automations", "event_emit"]);
+  assert.deepEqual(personaNames, ["devices_list", "agents_list", "workspaces_list", "sessions_list", "session_read", "session_send", "session_start", "session_stop", "present_files", "memory", "message_edit", "persona_create", "persona_update", "automations", "event_emit"]);
   const editTool = personaTools.find((tool) => tool.name === "message_edit");
   assert.ok(editTool.description.includes("short visible handoff when child-session work is relayed onward"), "message_edit teaches relay progress edits");
   assert.ok(editTool.description.includes("protocol ending, never ordinary chat content"), "message_edit fences off <no-reply/> as protocol");
@@ -1306,7 +1318,8 @@ test("1, 2 & 9: daemon owns sessions across detach/reattach, replays blocked dia
     delete process.env.PIPI_ORCHESTRATOR_URL;
     delete process.env.PIPI_ORCHESTRATOR_TOKEN;
   }
-  assert.equal(registeredTools.length, 13);
+  assert.equal(registeredTools.length, 14);
+  assert.ok(registeredTools.some((tool) => tool.name === "memory"), "the extension mirrors the daemon's unified memory tool");
   assert.ok(registeredTools.some((tool) => tool.name === "automations"), "the extension mirrors the daemon's consolidated automation tool");
   assert.ok(registeredTools.some((tool) => tool.name === "devices_list"), "the extension mirrors mesh device discovery");
   assert.ok(!registeredTools.some((tool) => /^triggers?_/.test(tool.name) || tool.name === "events_recent"), "legacy trigger tools stay hidden");
@@ -1827,7 +1840,9 @@ test("external-agent bridge saves sessionFile up front and drains queued steerin
     env,
     stdio: ["pipe", "pipe", "ignore"],
   });
-  t.after(() => child.kill());
+  t.after(async () => {
+    await stopChildProcess(child);
+  });
 
   const records = [];
   const waits = new Map();
@@ -2429,6 +2444,107 @@ test("a mid-run crash delivers what was queued, and session_send says queued hon
   await ctrl.waitUntil(async () => (await ctrl.readMessages(idleOne.id)).lastAnswer?.includes("to-the-living"));
 });
 
+test("a descendant's session_send report is one-way upward and never poisons a root Super Agent's upstream", async (t) => {
+  const tmp = tempDir("pipi-daemon-upward-report-");
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const mockBin = writeMockAgent(tmp);
+  const ctrl = await openControl(homeDir, { HOME: tmp });
+  t.after(async () => {
+    ctrl.client.close();
+    try {
+      process.kill(JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid, "SIGTERM");
+    } catch {}
+  });
+  await configureMockAgents(ctrl, mockBin);
+
+  const parent = (await ctrl.call("start_session", { input: { persona: true, personaId: "parent", personaName: "Parent", agentId: "pi" } })).session;
+  await ctrl.waitUntil(() => ctrl.sessions.get(parent.id)?.loaded === true);
+  await ctrl.call("send", { sessionId: parent.id, message: "spawn-child:CorrectionChild:report-correction-to-parent" });
+  const child = await ctrl.waitUntil(() => [...ctrl.sessions.values()].find((session) => session.title === "CorrectionChild"));
+  const assistantTurns = (rows) => (rows.messages || []).filter((message) => message.role === "assistant");
+  await ctrl.waitUntil(async () => assistantTurns(await ctrl.readMessages(parent.id)).some((message) => String(message.text || "").includes("收到，任务结束")));
+  await ctrl.waitUntil(async () => assistantTurns(await ctrl.readMessages(parent.id)).some((message) => String(message.text || "").includes("correction-sent")));
+
+  let parentRows = await ctrl.readMessages(parent.id);
+  assert.equal(parentRows.upstreamInitiator, "user", "a root Super Agent's upstream stays the user after a child report");
+  await sleep(350);
+  const childAfter = await ctrl.readMessages(child.id);
+  assert.equal(assistantTurns(childAfter).length, 1, "the parent's acknowledgement is not bounced back into the finished child");
+  assert.ok(!assistantTurns(childAfter).some((message) => String(message.text || "").includes("收到，任务结束")));
+
+  await ctrl.call("send", { sessionId: parent.id, message: "later-user-turn" });
+  await ctrl.waitUntil(async () => (await ctrl.readMessages(parent.id)).lastAnswer?.includes("later-user-turn"));
+  parentRows = await ctrl.readMessages(parent.id);
+  assert.equal(parentRows.upstreamInitiator, "user");
+  await sleep(250);
+  assert.equal(assistantTurns(await ctrl.readMessages(child.id)).length, 1, "later parent turns stay out of the finished child");
+});
+
+test("peer Super Agents return one answer once, strict noop stays silent, mentions deliver, and empty child answers still finish", async (t) => {
+  const tmp = tempDir("pipi-daemon-routing-boundaries-");
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const mockBin = writeMockAgent(tmp);
+  const ctrl = await openControl(homeDir, { HOME: tmp });
+  t.after(async () => {
+    ctrl.client.close();
+    try {
+      process.kill(JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid, "SIGTERM");
+    } catch {}
+  });
+  await configureMockAgents(ctrl, mockBin);
+
+  const startPersona = async (personaId, personaName) => {
+    const started = (await ctrl.call("start_session", { input: { persona: true, personaId, personaName, agentId: "pi" } })).session;
+    await ctrl.waitUntil(() => ctrl.sessions.get(started.id)?.loaded === true);
+    return started;
+  };
+  const assistantTurns = (rows) => (rows.messages || []).filter((message) => message.role === "assistant");
+  const sendMcpSessionSend = async (from, target, message) => {
+    const command = `mcp:session_send:${JSON.stringify({ session: target.id, message })}`;
+    await ctrl.call("send", { sessionId: from.id, message: command });
+    await ctrl.waitUntil(() => ctrl.sessions.get(from.id)?.status === "idle");
+  };
+
+  const peerA = await startPersona("peer-a", "Peer A");
+  const peerB = await startPersona("peer-b", "Peer B");
+  await sendMcpSessionSend(peerA, peerB, "peer-report");
+  await ctrl.waitUntil(async () => assistantTurns(await ctrl.readMessages(peerA.id)).some((message) => String(message.text || "").includes("peer-completion")));
+  assert.equal((await ctrl.readMessages(peerB.id)).upstreamInitiator, "user", "a peer delivery does not overwrite the root Super Agent's upstream");
+  const peerAAssistantCount = assistantTurns(await ctrl.readMessages(peerA.id)).length;
+  await sleep(350);
+  assert.equal(assistantTurns(await ctrl.readMessages(peerA.id)).length, peerAAssistantCount, "the peer answer is delivered once, not as a ping-pong loop");
+  assert.equal(assistantTurns(await ctrl.readMessages(peerB.id)).length, 1, "the answering peer is not re-woken by its own report");
+
+  await ctrl.call("send", { sessionId: peerB.id, message: "peer-follow-up" });
+  await ctrl.waitUntil(async () => (await ctrl.readMessages(peerB.id)).lastAnswer?.includes("peer-follow-up"));
+  await sleep(250);
+  assert.equal(assistantTurns(await ctrl.readMessages(peerA.id)).length, peerAAssistantCount, "a later user-facing peer turn is not reported back to the first peer");
+  assert.equal((await ctrl.readMessages(peerB.id)).upstreamInitiator, "user");
+
+  const quietA = await startPersona("quiet-a", "Quiet A");
+  const quietB = await startPersona("quiet-b", "Quiet B");
+  await sendMcpSessionSend(quietA, quietB, "reply-noop");
+  await ctrl.waitUntil(() => ctrl.sessions.get(quietB.id)?.status === "idle");
+  await sleep(350);
+  const quietRows = await ctrl.readMessages(quietA.id);
+  assert.equal(assistantTurns(quietRows).length, 1, "an exactly standalone <pipi-noop/> answer is not delivered back");
+
+  await sendMcpSessionSend(quietA, quietB, "reply-noop-mention");
+  await ctrl.waitUntil(async () => assistantTurns(await ctrl.readMessages(quietA.id)).some((message) => String(message.text || "").includes("Fixed <pipi-noop/> rendering")), 10_000);
+
+  await sendMcpSessionSend(quietA, quietB, "reply-noop-leading-noise");
+  await ctrl.waitUntil(async () => assistantTurns(await ctrl.readMessages(quietA.id)).some((message) => String(message.text || "").includes("<pipi-noop/> trailing explanation")), 10_000);
+
+  const parent = (await ctrl.call("start_session", { input: { title: "EmptyParent", agentId: "pi", cwd: workDir } })).session;
+  await ctrl.waitUntil(() => ctrl.sessions.get(parent.id)?.loaded === true);
+  await ctrl.call("send", { sessionId: parent.id, message: "spawn-child:EmptyChild:empty-reply" });
+  await ctrl.waitUntil(async () => assistantTurns(await ctrl.readMessages(parent.id)).some((message) => String(message.text || "").includes("(finished without a reply)")), 10_000);
+});
+
 test("a fresh attach adopts the standby the last attach warmed — invisibly, and only within its TTL", async (t) => {
   const tmp = tempDir("pipi-daemon-pool-");
   const homeDir = path.join(tmp, "home");
@@ -2744,7 +2860,9 @@ test("a daemon started with no clients exits headlessly instead of lingering", a
   const homeDir = path.join(tmp, "home");
   const env = { ...process.env, HOME: tmp, PIPI_DAEMON_POOL: "0", PIPI_DAEMON_IDLE_EXIT_MS: "250", PIPI_DAEMON_HOME_WATCHDOG_MS: "1000" };
   const child = spawn(process.execPath, [DAEMON_SCRIPT, "--home", homeDir], { env, stdio: "ignore" });
-  t.after(() => child.kill("SIGTERM"));
+  t.after(async () => {
+    await stopChildProcess(child);
+  });
   const done = childExitCode(child, 4000);
   await waitForDaemonInstance(homeDir);
   assert.equal(await done, 0, "the daemon exits on the idle clock even when no client ever arrived");
@@ -2755,7 +2873,9 @@ test("a headless CLI daemon exits after its last control client disconnects", as
   const homeDir = path.join(tmp, "home");
   const env = { ...process.env, HOME: tmp, PIPI_DAEMON_POOL: "0", PIPI_DAEMON_IDLE_EXIT_MS: "250", PIPI_DAEMON_HOME_WATCHDOG_MS: "1000" };
   const child = spawn(process.execPath, [DAEMON_SCRIPT, "--home", homeDir], { env, stdio: "ignore" });
-  t.after(() => child.kill("SIGTERM"));
+  t.after(async () => {
+    await stopChildProcess(child);
+  });
   const done = childExitCode(child, 5000);
   await waitForDaemonInstance(homeDir);
 
@@ -2770,7 +2890,9 @@ test("a daemon exits when its home directory disappears underneath it", async (t
   const homeDir = path.join(tmp, "home");
   const env = { ...process.env, HOME: tmp, PIPI_DAEMON_POOL: "0", PIPI_DAEMON_IDLE_EXIT_MS: "10000", PIPI_DAEMON_HOME_WATCHDOG_MS: "100" };
   const child = spawn(process.execPath, [DAEMON_SCRIPT, "--home", homeDir], { env, stdio: "ignore" });
-  t.after(() => child.kill("SIGTERM"));
+  t.after(async () => {
+    await stopChildProcess(child);
+  });
   const done = childExitCode(child, 4000);
   await waitForDaemonInstance(homeDir);
 
@@ -2818,10 +2940,8 @@ test("connectDaemon upgrades a stale daemon even mid-run, brings sessions back i
   // 1. Start a daemon with a stale fingerprint (simulating an older app install).
   const staleEnv = { ...process.env, HOME: tmp, PIPI_DAEMON_POOL: "0", PIPI_DAEMON_FINGERPRINT: "stale-v0-2-21" };
   const staleChild = spawn(process.execPath, [DAEMON_SCRIPT, "--home", homeDir], { env: staleEnv, stdio: "ignore" });
-  t.after(() => {
-    try {
-      staleChild.kill("SIGTERM");
-    } catch {}
+  t.after(async () => {
+    await stopChildProcess(staleChild);
     try {
       const info = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8"));
       if (info?.pid) process.kill(info.pid, "SIGTERM");

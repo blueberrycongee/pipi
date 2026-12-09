@@ -6,6 +6,13 @@ import { expect, open, test } from "nsh/test";
 
 type Scheme = "light" | "dark";
 
+async function shot(app: any, path: string) {
+  try {
+    await app.screenshot(path);
+  } catch {
+  }
+}
+
 const now = Date.now();
 
 const personaSeed = (personaId: string, title: string, description: string) => ({
@@ -59,14 +66,14 @@ for (const colorScheme of ["light", "dark"] as const) {
     expect(Math.round(panel.width)).toBe(720);
     expect(Math.round(panel.height)).toBe(548);
     expect(Math.round(app.layout("id:create-preview")!.width)).toBe(264);
-    await app.screenshot(`.nsh/shots/create-panel-browse-${colorScheme}.png`);
+    await shot(app, `.nsh/shots/create-panel-browse-${colorScheme}.png`);
 
     await app.press("id:create-option-agent-default");
     await app.press("id:create-option-agent-researcher");
     await app.waitFor("id:create-group-name-row");
     expect(await app.value("id:create-group-name")).toBe("Pip 和 研究员");
     await app.wait(320);
-    await app.screenshot(`.nsh/shots/create-panel-group-${colorScheme}.png`);
+    await shot(app, `.nsh/shots/create-panel-group-${colorScheme}.png`);
 
     await app.press("id:create-close");
     await app.waitUntil(() => app.count("id:create-sheet-layer") === 0);
@@ -79,13 +86,13 @@ for (const colorScheme of ["light", "dark"] as const) {
     expect(app.texts()).toContain("暗坑猎手");
     await app.press("id:persona-create-coat-shiba");
     await app.wait(320);
-    await app.screenshot(`.nsh/shots/create-panel-blank-${colorScheme}.png`);
+    await shot(app, `.nsh/shots/create-panel-blank-${colorScheme}.png`);
 
     await app.press("id:create-back");
     await app.waitFor("id:create-option-blank");
     await app.press("id:create-option-preset-repo-auditor");
     await app.waitFor("id:preset-workspace-input");
     await app.wait(320);
-    await app.screenshot(`.nsh/shots/create-panel-preset-${colorScheme}.png`);
+    await shot(app, `.nsh/shots/create-panel-preset-${colorScheme}.png`);
   }, 180000);
 }

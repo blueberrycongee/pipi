@@ -468,10 +468,91 @@ function recordUsageEntry(usage, kind) {
 // Bridge dialog id → the agent's outstanding JSON-RPC request and its response encoder.
 const pendingUiRequests = new Map();
 
+const MEMORY_WIRE_PAYLOAD_CHARS = 256 * 1024;
+
+function capWireValue(value, budget, depth = 0, key = "") {
+  if (typeof value === "string") {
+    if ((key === "data" || key === "blob") && value.length <= 8 * 1024 * 1024) return value;
+    if (value.length <= budget.remaining) {
+      budget.remaining -= value.length;
+      return value;
+    }
+    const room = Math.max(0, budget.remaining);
+    budget.remaining = 0;
+    if (key === "data" || key === "blob") return `[${value.length} characters omitted from the live stream; complete payload is in the session file]`;
+    if (!room) return "… [truncated in live stream; complete payload is in the session file]";
+    return `${detachString(value.slice(0, Math.max(0, room - 96)))}\n… [truncated in live stream; complete payload is in the session file]`;
+  }
+  if (!value || typeof value !== "object" || depth >= 12) return value;
+  if (Array.isArray(value)) {
+    let out;
+    for (let index = 0; index < value.length; index++) {
+      let child = value[index];
+      if (budget.remaining <= 0) child = "… [truncated in live stream; complete payload is in the session file]";
+      else {
+        const capped = capWireValue(child, budget, depth + 1);
+        if (budget.remaining <= 0 && index + 1 < value.length) {
+          child = capped;
+          if (!out) out = value.slice(0, index);
+          out.push(child, "… [truncated in live stream; complete payload is in the session file]");
+          break;
+        }
+        child = capped;
+      }
+      if (child !== value[index] && !out) out = value.slice(0, index);
+      if (out) out.push(child);
+    }
+    return out ?? value;
+  }
+  let out;
+  for (const [childKey, child] of Object.entries(value)) {
+    let capped = child;
+    if (budget.remaining <= 0) capped = undefined;
+    else capped = capWireValue(child, budget, depth + 1, childKey);
+    if (capped !== child && !out) out = { ...value };
+    if (out) {
+      if (capped === undefined) delete out[childKey];
+      else out[childKey] = capped;
+    }
+  }
+  if (out && budget.remaining <= 0) out.truncated = true;
+  return out ?? value;
+}
+
+function capWirePayload(value) {
+  return capWireValue(value, { remaining: MEMORY_WIRE_PAYLOAD_CHARS });
+}
+
+function capWireMessage(message) {
+  if (!message || typeof message !== "object") return message;
+  return {
+    ...message,
+    ...(message.content !== undefined ? { content: capWirePayload(message.content) } : {}),
+    ...(message.details !== undefined ? { details: capWirePayload(message.details) } : {}),
+  };
+}
+
+function capWireRecord(record) {
+  switch (record?.type) {
+    case "message_end":
+      return { ...record, message: capWireMessage(record.message) };
+    case "message_update":
+      return { ...record, assistantMessageEvent: capWirePayload(record.assistantMessageEvent) };
+    case "tool_execution_start":
+      return { ...record, args: capWirePayload(record.args) };
+    case "tool_execution_update":
+      return { ...record, partialResult: capWirePayload(record.partialResult) };
+    case "tool_execution_end":
+      return { ...record, result: capWirePayload(record.result) };
+    default:
+      return record;
+  }
+}
+
 function emit(record) {
   if (closed) return;
   try {
-    emitHook(record);
+    emitHook(capWireRecord(record));
   } catch (error) {
     reportStderr(`external-agent emit failed: ${error instanceof Error ? error.message : String(error)}\n`);
   }
@@ -616,10 +697,9 @@ function markMessagesDirty() {
 }
 let saveChain = Promise.resolve(); // saves never overlap
 let reportedSessionFile;
-let diskLines = []; // transient cache hydrated on demand only for full rewrites carrying memory-trimmed messages
 let appendHandle; // reused O_APPEND handle while the file is only growing
 let appendInFlight; // {file, fromMessages, fromUsage, messages, usage, bytes, writing, cancelled, adopted}
-let rewriteInFlight; // a full fsp.writeFile owns the file until it settles
+let rewriteInFlight; // a staged full rewrite owns the file until it settles
 let saveSoonTimer; // one trailing coalescing timer for streaming saves
 const SAVE_SOON_MS = 180;
 const HEADER_PAD_BYTES = 4096;
@@ -832,58 +912,6 @@ async function appendSessionChunk(chunk, targetFile = sessionFile, range = appen
   }
 }
 
-/** The transcript's message lines, re-read only when an older file left no cache. */
-async function hydrateDiskLines() {
-  if (!sessionFile) return;
-  const raw = await fsp.readFile(sessionFile, "utf8").catch(() => "");
-  const lines = [];
-  for (const line of raw.split("\n")) {
-    if (!line) continue;
-    try {
-      if (JSON.parse(line)?.type === "message") lines.push(line);
-    } catch {}
-  }
-  diskLines = lines;
-}
-
-function hydrateDiskLinesSync() {
-  if (!sessionFile) return;
-  try {
-    const raw = fs.readFileSync(sessionFile, "utf8");
-    const lines = [];
-    for (const line of raw.split("\n")) {
-      if (!line) continue;
-      try {
-        if (JSON.parse(line)?.type === "message") lines.push(line);
-      } catch {}
-    }
-    diskLines = lines;
-  } catch {}
-}
-
-function hasTrimmedFlushedMessage(flushedCount) {
-  for (let index = 0; index < flushedCount; index++) {
-    if (memoryTrimmedMessages.has(messages[index])) return true;
-  }
-  return false;
-}
-
-/** Message lines for a full rewrite, preserving the exact disk representation of payloads already trimmed from memory. */
-async function messageLinesForRewrite() {
-  const flushedCount = Math.min(flushed?.messages ?? 0, messages.length);
-  if (flushedCount && sessionFile && hasTrimmedFlushedMessage(flushedCount) && diskLines.length < flushedCount) {
-    await hydrateDiskLines();
-  }
-  try {
-    return messages.map((message, index) => {
-      if (index < flushedCount && memoryTrimmedMessages.has(message) && diskLines[index]) return diskLines[index];
-      return JSON.stringify({ type: "message", message });
-    });
-  } finally {
-    diskLines = [];
-  }
-}
-
 function cancelSaveSoon() {
   if (!saveSoonTimer) return;
   clearTimeout(saveSoonTimer);
@@ -959,13 +987,6 @@ function sessionHeader() {
     created: messages[0]?.timestamp || Date.now(),
     modified: Date.now(),
   };
-}
-
-function rewriteBody(header, messageLines) {
-  const block = paddedHeader(header);
-  const usageLines = sessionUsageEntries.map((entry) => JSON.stringify(entry));
-  const lines = [...messageLines, ...usageLines];
-  return { block, messageLines, body: `${block.text}${lines.length ? `${lines.join("\n")}\n` : ""}` };
 }
 
 async function writeSessionState(volatile, file = sessionFile) {
@@ -1068,21 +1089,18 @@ async function saveExternalSessionNow() {
       flushed.key = key;
     } else {
       const dirtyGen = messagesDirtyGen;
-      const messageLines = await messageLinesForRewrite();
-      if (stale()) return;
-      // The rewrite may have yielded while reading trimmed disk lines. Count exactly
-      // the slice serialized below, never a pre-await length that the live arrays have since outgrown.
-      const msgCount = messageLines.length;
-      const usageCount = sessionUsageEntries.length;
-      const { block, body } = rewriteBody(header, messageLines);
+      const rewriteMessages = messages.slice();
+      const rewriteUsage = sessionUsageEntries.slice();
+      const flushedCount = Math.min(flushed?.messages ?? 0, rewriteMessages.length);
       await closeAppendHandle();
       if (stale()) return;
       const rewrite = { file: targetFile, adopted: false };
       const staging = `${targetFile}.tmp-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
       rewriteInFlight = rewrite;
       let renamed = false;
+      let written;
       try {
-        await fsp.writeFile(staging, body, { mode: 0o600 });
+        written = await writeSessionRewriteStreaming(targetFile, staging, header, rewriteMessages, rewriteUsage, flushedCount);
         try {
           await fsp.chmod(staging, 0o600);
         } catch {}
@@ -1096,9 +1114,8 @@ async function saveExternalSessionNow() {
         if (!renamed) await fsp.unlink(staging).catch(() => undefined);
         if (rewriteInFlight === rewrite) rewriteInFlight = undefined;
       }
-      if (!renamed || rewrite.adopted || stale()) return;
-      flushed = { key, messages: msgCount, usage: usageCount, bytes: Buffer.byteLength(body), headerBytes: block.size };
-      diskLines = [];
+      if (!renamed || rewrite.adopted || stale() || !written) return;
+      flushed = { key, messages: rewriteMessages.length, usage: rewriteUsage.length, bytes: written.bytes, headerBytes: written.block.size };
       if (messagesDirtyGen === dirtyGen) messagesDirty = false;
     }
   }
@@ -1196,28 +1213,18 @@ function flushExternalSessionSync() {
     } else {
       // The handle must not be live across a truncating rewrite.
       closeAppendHandleSync();
-      const flushedCount = Math.min(flushed?.messages ?? 0, messages.length);
-      if (flushedCount && hasTrimmedFlushedMessage(flushedCount) && diskLines.length < flushedCount) hydrateDiskLinesSync();
-      let messageLines;
-      try {
-        messageLines = messages.map((message, index) => {
-          if (index < flushedCount && memoryTrimmedMessages.has(message) && diskLines[index]) return diskLines[index];
-          return JSON.stringify({ type: "message", message });
-        });
-      } finally {
-        diskLines = [];
-      }
-      const { block, body } = rewriteBody(header, messageLines);
+      const rewriteMessages = messages.slice();
+      const rewriteUsage = sessionUsageEntries.slice();
+      const flushedCount = Math.min(flushed?.messages ?? 0, rewriteMessages.length);
       // Stage and rename: an in-flight append/rewrite holds the old inode, so
       // its late bytes can never land on top of this newer full body.
       const staging = `${sessionFile}.tmp.${process.pid}`;
-      fs.writeFileSync(staging, body, { mode: 0o600 });
+      const written = writeSessionRewriteStreamingSync(sessionFile, staging, header, rewriteMessages, rewriteUsage, flushedCount);
       try {
         fs.chmodSync(staging, 0o600);
       } catch {}
       fs.renameSync(staging, sessionFile);
-      flushed = { key, messages: messages.length, usage: sessionUsageEntries.length, bytes: Buffer.byteLength(body), headerBytes: block.size };
-      diskLines = [];
+      flushed = { key, messages: rewriteMessages.length, usage: rewriteUsage.length, bytes: written.bytes, headerBytes: written.block.size };
       messagesDirty = false;
       if (pending) pending.adopted = true;
       if (cachedRewrite) cachedRewrite.adopted = true;
@@ -1252,7 +1259,7 @@ async function readSessionJsonlStream(targetPath, onLine) {
         const lineBuf = carry.length ? Buffer.concat([carry, piece]) : piece;
         if (headerBytes < 0) headerBytes = lineBuf.length + 1;
         carry = Buffer.alloc(0);
-        if (lineBuf.length) onLine(lineBuf.toString("utf8"));
+        if (lineBuf.length) await onLine(lineBuf.toString("utf8"));
         start = nl + 1;
       }
       const tail = chunk.subarray(start);
@@ -1262,12 +1269,109 @@ async function readSessionJsonlStream(targetPath, onLine) {
     }
     if (carry.length) {
       if (headerBytes < 0) headerBytes = carry.length;
-      onLine(carry.toString("utf8"));
+      await onLine(carry.toString("utf8"));
     }
   } finally {
     await fh.close().catch(() => undefined);
   }
   return { totalBytes, headerBytes: headerBytes < 0 ? 0 : headerBytes };
+}
+
+function serializedMessageLine(message) {
+  return JSON.stringify({ type: "message", message });
+}
+
+function rewriteMessageLine(line, message, index, flushedCount) {
+  return index < flushedCount && memoryTrimmedMessages.has(message) && line ? line : serializedMessageLine(message);
+}
+
+async function writeSessionRewriteStreaming(targetFile, staging, header, rewriteMessages, rewriteUsage, flushedCount) {
+  const block = paddedHeader(header);
+  const out = await fsp.open(staging, "w", 0o600);
+  const writeLine = async (line) => {
+    await out.write(line);
+    await out.write("\n");
+  };
+  try {
+    await out.write(block.text);
+    let messageIndex = 0;
+    const needsDiskLines = rewriteMessages.slice(0, flushedCount).some((message) => memoryTrimmedMessages.has(message));
+    if (needsDiskLines) {
+      await readSessionJsonlStream(targetFile, async (line) => {
+        if (!line.startsWith('{"type":"message"')) return;
+        const index = messageIndex++;
+        if (index >= rewriteMessages.length) return;
+        await writeLine(rewriteMessageLine(line, rewriteMessages[index], index, flushedCount));
+      });
+    }
+    for (; messageIndex < rewriteMessages.length; messageIndex++) {
+      await writeLine(serializedMessageLine(rewriteMessages[messageIndex]));
+    }
+    for (const entry of rewriteUsage) await writeLine(JSON.stringify(entry));
+  } finally {
+    await out.close().catch(() => undefined);
+  }
+  const stat = await fsp.stat(staging);
+  return { block, bytes: stat.size };
+}
+
+function readFileLinesSync(targetPath, onLine) {
+  const fd = fs.openSync(targetPath, "r");
+  const chunkBuf = Buffer.allocUnsafe(SESSION_LOAD_CHUNK_BYTES);
+  let carry = Buffer.alloc(0);
+  try {
+    let offset = 0;
+    for (;;) {
+      const bytesRead = fs.readSync(fd, chunkBuf, 0, chunkBuf.length, offset);
+      if (bytesRead <= 0) break;
+      offset += bytesRead;
+      const chunk = chunkBuf.subarray(0, bytesRead);
+      let start = 0;
+      for (;;) {
+        const nl = chunk.indexOf(0x0a, start);
+        if (nl === -1) break;
+        const piece = chunk.subarray(start, nl);
+        const lineBuf = carry.length ? Buffer.concat([carry, piece]) : piece;
+        carry = Buffer.alloc(0);
+        if (lineBuf.length) onLine(lineBuf.toString("utf8"));
+        start = nl + 1;
+      }
+      const tail = chunk.subarray(start);
+      if (tail.length) carry = carry.length ? Buffer.concat([carry, tail]) : Buffer.from(tail);
+    }
+    if (carry.length) onLine(carry.toString("utf8"));
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function writeSessionRewriteStreamingSync(targetFile, staging, header, rewriteMessages, rewriteUsage, flushedCount) {
+  const block = paddedHeader(header);
+  const out = fs.openSync(staging, "w", 0o600);
+  const writeLine = (line) => {
+    fs.writeSync(out, line);
+    fs.writeSync(out, "\n");
+  };
+  try {
+    fs.writeSync(out, block.text);
+    let messageIndex = 0;
+    const needsDiskLines = rewriteMessages.slice(0, flushedCount).some((message) => memoryTrimmedMessages.has(message));
+    if (needsDiskLines) {
+      readFileLinesSync(targetFile, (line) => {
+        if (!line.startsWith('{"type":"message"')) return;
+        const index = messageIndex++;
+        if (index >= rewriteMessages.length) return;
+        writeLine(rewriteMessageLine(line, rewriteMessages[index], index, flushedCount));
+      });
+    }
+    for (; messageIndex < rewriteMessages.length; messageIndex++) writeLine(serializedMessageLine(rewriteMessages[messageIndex]));
+    for (const entry of rewriteUsage) writeLine(JSON.stringify(entry));
+  } finally {
+    try {
+      fs.closeSync(out);
+    } catch {}
+  }
+  return { block, bytes: fs.statSync(staging).size };
 }
 
 async function loadExternalSession(targetPath) {
@@ -1276,11 +1380,12 @@ async function loadExternalSession(targetPath) {
   let loadedMessages = [];
   const loadedUsage = [];
   let header = undefined;
-  let { totalBytes, headerBytes } = await readSessionJsonlStream(targetPath, (line) => {
+  let { totalBytes, headerBytes } = await readSessionJsonlStream(targetPath, async (line) => {
     const parsed = JSON.parse(line);
     if (parsed.type === "pipi_external_session") {
       header = parsed;
     } else if (parsed.type === "message" && parsed.message) {
+      await trimMessageForMemory(parsed.message);
       loadedMessages.push(parsed.message);
     } else if (parsed.type === "usage" && parsed.usage) {
       loadedUsage.push(parsed);
@@ -1329,7 +1434,6 @@ async function loadExternalSession(targetPath) {
   for (const m of loadedMessages) if (m.role === "assistant") addInto(sessionUsage, fromUsage(m.usage));
   for (const entry of loadedUsage) addInto(sessionUsage, fromUsage(entry.usage));
   sessionUsageEntries = loadedUsage;
-  diskLines = [];
   // The volatile header fields live in the state file once the session has
   // been saved incrementally; it wins over the (older) header copy.
   let savedState;
@@ -1736,6 +1840,11 @@ function insertTurnUser(content) {
   emit({ type: "message_end", message });
 }
 
+function appendMemoryBoundedText(current, delta, limit = MEMORY_TOOL_OUTPUT_CHARS) {
+  const next = current + delta;
+  return next.length > limit ? detachString(next.slice(-limit)) : next;
+}
+
 function makeTurnStreamHelper(turnEpoch = sessionEpoch, { turnStart = false } = {}) {
   const emitTurn = (record) => {
     if (sessionEpoch === turnEpoch) emit(record);
@@ -1904,7 +2013,7 @@ function makeTurnStreamHelper(turnEpoch = sessionEpoch, { turnStart = false } = 
         emitTurn({ type: "message_update", usage: zeroUsage, assistantMessageEvent: { type: "thinking_start", contentIndex: thinkIdx } });
       }
       thinkBuf += delta;
-      trailingThoughts += delta;
+      trailingThoughts = appendMemoryBoundedText(trailingThoughts, delta, 16 * 1024);
       emitTurn({ type: "message_update", usage: zeroUsage, assistantMessageEvent: { type: "thinking_delta", contentIndex: thinkIdx, delta } });
     },
     textDelta(delta) {
@@ -1918,7 +2027,7 @@ function makeTurnStreamHelper(turnEpoch = sessionEpoch, { turnStart = false } = 
         emitTurn({ type: "message_update", usage: zeroUsage, assistantMessageEvent: { type: "text_start", contentIndex: textIdx } });
       }
       textBuf += delta;
-      saidText += delta;
+      saidText = appendMemoryBoundedText(saidText, delta);
       trailingThoughts = "";
       emitTurn({ type: "message_update", usage: zeroUsage, assistantMessageEvent: { type: "text_delta", contentIndex: textIdx, delta } });
     },
@@ -3995,7 +4104,7 @@ function pollQoderTranscript() {
   let at = qoderAcp.carry.indexOf("\n");
   while (at >= 0) {
     const line = qoderAcp.carry.slice(0, at).replace(/\r$/, "");
-    qoderAcp.carry = qoderAcp.carry.slice(at + 1);
+    qoderAcp.carry = detachRemainder(qoderAcp.carry, at + 1);
     if (line.trim()) qoderProcessTranscriptLine(line);
     at = qoderAcp.carry.indexOf("\n");
   }
@@ -5628,7 +5737,7 @@ function handleAcpUpdate(u, params = undefined) {
       for (const item of contentList) {
         const text = typeof item === "string" ? item : typeof item?.text === "string" ? item.text : "";
         if (text) {
-          handledText += text;
+          handledText = appendMemoryBoundedText(handledText, text, 16 * 1024);
           const retry = parseAcpRetryNotice(text);
           if (retry) acpStream?.retry(retry.attempt, retry.maxAttempts, retry.errorMessage);
           else acpStream?.textDelta(text);
@@ -5773,6 +5882,9 @@ function handleAcpUpdate(u, params = undefined) {
     if (acpDeferred && isAntigravityAcp()) {
       acpDeferred.replyOpen = false;
       clearAcpTrailingFlush(acpDeferred);
+      // Bump generation FIRST so a scheduled trailing-text flush timer captures
+      // the post-usage_update generation instead of being invalidated immediately.
+      bumpAcpDeferred();
       // When a reply finishes while background work is still running — even if
       // `agy` keeps `session/prompt` open (`!promptSettled`) — checkpoint the
       // trailing prose immediately so Super Agent / IM bubbles appear right away
@@ -5784,7 +5896,6 @@ function handleAcpUpdate(u, params = undefined) {
           scheduleAcpTrailingFlush(acpDeferred);
         }
       }
-      bumpAcpDeferred();
     }
   } else if (kind === "notice") {
     if (!replaying) {
@@ -6735,8 +6846,7 @@ async function handleCommand(cmd) {
         flushed = undefined;
         flushedState = undefined;
         messagesDirty = false;
-        diskLines = [];
-        cancelSaveSoon();
+          cancelSaveSoon();
         void closeAppendHandle();
         resetSessionUsage();
       });
@@ -6753,8 +6863,7 @@ async function handleCommand(cmd) {
         flushed = undefined;
         flushedState = undefined;
         messagesDirty = false;
-        diskLines = [];
-        cancelSaveSoon();
+          cancelSaveSoon();
         void closeAppendHandle();
         // The clone starts a fresh native thread: the engine's context is the
         // next prompt alone, so the last fill no longer stands for it.
@@ -6861,23 +6970,31 @@ async function handleCommand(cmd) {
       return await new Promise((resolve) => {
         const sh = shellForCommand(String(cmd.command || ""));
         const child = spawnBinary(sh.file, sh.args, { cwd, env: childEnv() });
+        const limit = MEMORY_TOOL_OUTPUT_CHARS;
         let out = "";
+        let truncated = false;
         child.stdout.setEncoding("utf8");
         child.stderr.setEncoding("utf8");
         const push = (d) => {
-          out += d;
-          emit({ type: "bash_execution_update", id: cmd.id, delta: d });
+          const text = String(d);
+          const room = Math.max(0, limit - out.length);
+          const kept = room ? text.slice(0, room) : "";
+          if (kept) {
+            out += kept;
+            emit({ type: "bash_execution_update", id: cmd.id, delta: kept });
+          }
+          if (kept.length < text.length) truncated = true;
         };
         child.stdout.on("data", push);
         child.stderr.on("data", push);
         // A shell that could not start (the folder is gone, no shell on PATH) is the command's answer, not the bridge's end.
         child.on("error", (err) => {
-          resolve({ output: `${out}${err.message}\n`, exitCode: 127, cancelled: false, truncated: false });
+          resolve({ output: `${out}${err.message}\n`, exitCode: 127, cancelled: false, truncated });
         });
         child.on("close", (code) => {
-          const bashMsg = { role: "bashExecution", command: String(cmd.command || ""), output: out, exitCode: code ?? 0, cancelled: false, truncated: false, timestamp: Date.now() };
+          const bashMsg = { role: "bashExecution", command: String(cmd.command || ""), output: out, exitCode: code ?? 0, cancelled: false, truncated, timestamp: Date.now() };
           if (!cmd.excludeFromContext) messages.push(bashMsg);
-          resolve({ output: out, exitCode: code ?? 0, cancelled: false, truncated: false });
+          resolve({ output: out, exitCode: code ?? 0, cancelled: false, truncated });
         });
       });
     }
@@ -7061,6 +7178,21 @@ function close({ force = false } = {}) {
   } catch (error) {
     reportStderr(`external-agent shutdown failed: ${error instanceof Error ? error.message : String(error)}\n`);
   }
+  clearAcpTrailingFlush();
+  clearQoderReleaseTimer();
+  stopQoderTranscriptPoll();
+  cancelAcpDialogs(false);
+  qoderAcp.agents.clear();
+  qoderAcp.carry = "";
+  qoderAcp.decoder = undefined;
+  acpRecentTools.clear();
+  acpBackgroundTools.clear();
+  acpOutBuf = "";
+  acpErrBuf = "";
+  queuedSteering = [];
+  queuedFollowUp = [];
+  messages = [];
+  sessionUsageEntries = [];
   notifyExit(force ? null : 0, force ? "SIGKILL" : null);
   return true;
 }

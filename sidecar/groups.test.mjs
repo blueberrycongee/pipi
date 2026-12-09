@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { tempDir } from "../tests/node-temp.mjs";
 import { connectDaemon } from "./daemon-client.mjs";
 import {
   appendMessage,
@@ -22,7 +22,7 @@ import {
 } from "./groups.mjs";
 
 function tmpHome() {
-  return fs.mkdtempSync(path.join(os.tmpdir(), "pipi-groups-test-"));
+  return tempDir("pipi-groups-test-");
 }
 
 test("loadGroups returns empty array when no file exists", () => {
@@ -186,7 +186,19 @@ test("recentMessages returns last N messages", () => {
 
 test("daemon group_create, group_update, group_mark_read, and group_delete keep NDJSON framing intact", async (t) => {
   const home = tmpHome();
-  const client = await connectDaemon({ home });
+  const savedIdle = process.env.PIPI_DAEMON_IDLE_EXIT_MS;
+  const savedWatchdog = process.env.PIPI_DAEMON_HOME_WATCHDOG_MS;
+  process.env.PIPI_DAEMON_IDLE_EXIT_MS = "5000";
+  process.env.PIPI_DAEMON_HOME_WATCHDOG_MS = "1000";
+  let client;
+  try {
+    client = await connectDaemon({ home });
+  } finally {
+    if (savedIdle === undefined) delete process.env.PIPI_DAEMON_IDLE_EXIT_MS;
+    else process.env.PIPI_DAEMON_IDLE_EXIT_MS = savedIdle;
+    if (savedWatchdog === undefined) delete process.env.PIPI_DAEMON_HOME_WATCHDOG_MS;
+    else process.env.PIPI_DAEMON_HOME_WATCHDOG_MS = savedWatchdog;
+  }
   const pending = new Map();
   const pushes = [];
   let helloResolve;
@@ -232,7 +244,6 @@ test("daemon group_create, group_update, group_mark_read, and group_delete keep 
   t.after(async () => {
     try { await call("shutdown_now"); } catch {}
     client.close();
-    fs.rmSync(home, { recursive: true, force: true });
   });
 
   await helloReady;
@@ -276,4 +287,15 @@ test("daemon group_create, group_update, group_mark_read, and group_delete keep 
   const deleted = await call("group_delete", { groupId: created.group.id });
   assert.equal(deleted.type, "ok");
   assert.ok(pushes.some((p) => p.type === "group_deleted" && p.id === created.group.id));
+});
+
+test("resolveRouteTarget: unmentioned busy sticky/default yields to an idle member, mentions stay strict", () => {
+  const store = loadGroups(tmpHome());
+  const group = createGroup(store, { name: "T", memberPersonaIds: ["a", "b", "c"], defaultPersonaId: "a" });
+  const availability = {
+    isBusy: (id) => id === "a",
+    isIdle: (id) => id !== "a",
+  };
+  assert.equal(resolveRouteTarget(store, group.id, undefined, availability).targetPersonaId, "b");
+  assert.equal(resolveRouteTarget(store, group.id, ["a"], availability).targetPersonaId, "a");
 });

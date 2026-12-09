@@ -67,6 +67,11 @@ test("Settings switches sections and subpages without remounting or leaking hidd
   // Switching to Agents allows filtering by search and by Segmented filter (native Tabs).
   await app.press("id:settings-nav-agents");
   await app.waitFor("text:Coding Agent Harnesses");
+  // The quiet default is local readiness: unsupported catalog engines stay
+  // behind one disclosure until search or the person asks for them.
+  expect(app.texts()).not.toContain("Qoder CLI");
+  await app.press("id:agents-show-supported");
+  await app.waitFor("text:Qoder CLI");
   await app.type("label:Search coding agents", "claude");
   expect(app.texts()).toContain("Claude Code");
   expect(app.texts()).not.toContain("Codex");
@@ -127,6 +132,10 @@ test("About offers the repository link and leaves coat selection to General", as
   });
   await app.waitFor("text:What are we building?");
   await app.press("label:Settings");
+  expect(app.texts()).not.toContain("Cats");
+  await app.press("id:pip-coat-toggle");
+  await app.waitFor("text:Cats");
+  await app.press("id:pip-coat-toggle");
   await app.press("id:settings-nav-about");
   await app.waitFor("text:pipi on GitHub");
   expect(app.texts()).toContain("Open Link");
@@ -211,11 +220,11 @@ test("Shortcuts lists the app's keys as platform caps", async () => {
   await app.waitFor("text:Complete the highlighted command");
 
   const texts = app.texts();
-  for (const row of ["New session", "Compare agents", "Stop", "Send", "Queue a follow-up", "Slash commands", "Command palette", "Super Agent Panel", "Escape"]) {
+  for (const row of ["New session", "Compare agents", "Stop", "Send", "Queue a follow-up", "Slash commands", "Command palette", "Super Agent Panel", "Switch to tab 1–9", "Reopen closed tab", "Toggle split view", "Toggle the bottom panel", "Toggle sidebar width", "Escape"]) {
     expect(texts).toContain(row);
   }
   // On macOS a `keymap.label` cap renders with ⌘; literal caps stay literal.
-  for (const cap of ["⌘N", "⇧⌘O", "⌘.", "⌘↩", "/", "!", "!!", "⌘K", "⌘,", "⇧⌘I"]) {
+  for (const cap of ["⌘N", "⇧⌘O", "⌘.", "⌘↩", "/", "!", "!!", "⌘K", "⌘1", "⌘9", "⇧⌘T", "⌘\\", "⇧⌘B", "⌘B", "⌘,", "⇧⌘I"]) {
     expect(texts).toContain(cap);
   }
 });
@@ -300,6 +309,9 @@ test("dynamic wallpaper entry points show in Settings and Command Palette, and s
 
   await app.press("label:Settings");
   await app.waitFor("text:Appearance");
+  expect(app.texts()).not.toContain("Interactive wallpaper");
+  await app.press("id:wallpaper-advanced-toggle");
+  await app.waitFor("text:Interactive wallpaper");
   const settingsTexts = app.texts();
   // A stored live shader wallpaper loads as itself — not normalized away.
   expect(settingsTexts).toContain("Live wallpaper presets");
@@ -317,9 +329,10 @@ test("dynamic wallpaper entry points show in Settings and Command Palette, and s
   await app.waitUntil(() => app.count("id:settings-nav-agents") === 0);
 
   await app.keyboard.press("mod+k");
-  await app.waitFor("text:Random Wallpaper");
-  // The list draws the rows in view: asked for by name, the wallpaper's are among them wherever they stand in it.
+  // Ask for the feature by name: the palette's unfiltered viewport can start
+  // lower in its virtualized rows, while the command itself must answer its keywords.
   await app.type("label:Commands", "wallpaper");
+  await app.waitFor("text:Random Wallpaper");
   await app.waitUntil(() => app.texts().some((t) => t.includes("Live Wallpaper")));
   const paletteTexts = app.texts();
   expect(paletteTexts.some((t) => t.includes("Live Wallpaper"))).toBe(true);
@@ -345,6 +358,9 @@ test("dynamic wallpaper entry points show in Settings and Command Palette, and s
   });
   await staticApp.waitFor("text:What are we building?");
   await staticApp.press("label:Settings");
+  await staticApp.waitFor("text:Wallpaper");
+  expect(staticApp.texts()).not.toContain("Wallpaper effect");
+  await staticApp.press("id:wallpaper-advanced-toggle");
   await staticApp.waitFor("text:Wallpaper effect");
   const staticTexts = staticApp.texts();
   expect(staticTexts).toContain("Replace");

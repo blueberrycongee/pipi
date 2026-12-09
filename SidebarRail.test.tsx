@@ -218,6 +218,8 @@ test("clicking Super Agent tiles switches active conversation, and footer + / ge
   await app.waitFor("id:persona-create-form");
   await app.keyboard.press("escape");
   await app.waitUntil(() => app.count("id:persona-create-form") === 0);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:create-sheet") === 0);
 
   // Footer `gear` opens Settings.
   await app.press("id:sidebar-rail-settings");

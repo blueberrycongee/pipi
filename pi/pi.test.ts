@@ -4356,6 +4356,72 @@ function expectProjectorMatches(
   return { full, incremental, projector };
 }
 
+test("pipi-message-triggered standalone noop replies hide in coding sessions while mentions and user discussion stay visible", () => {
+  const delivery = (id: string, text: string): Row => ({ kind: "delivery", id, from: "s_child", fromTitle: "Child", agent: "Pi", status: "idle", text });
+  const answer = (id: string, text: string): Row => ({ kind: "text", id, text, streaming: false, final: true, t0: 1_000, at: 6_000, turnMs: 5_000, turnStart: true });
+
+  const silentRows: Row[] = [delivery("d-noop", "please check"), answer("a-noop", "<pipi-noop/>")];
+  const silent = buildDisplayRows(silentRows, false);
+  expect(silent.map((row) => row.kind)).toEqual(["delivery"]);
+  expect(silent.some((row) => row.kind === "text")).toBe(false);
+  expect(silent.some((row) => row.kind === "turn")).toBe(false);
+  expectProjectorMatches(silentRows, false);
+
+  const mentionRows: Row[] = [delivery("d-mention", "please check"), answer("a-mention", "Updated <pipi-noop/> filter")];
+  const mention = buildDisplayRows(mentionRows, false);
+  expect(mention.some((row) => row.kind === "text" && row.text === "Updated <pipi-noop/> filter")).toBe(true);
+  expectProjectorMatches(mentionRows, false);
+
+  const directRows: Row[] = [
+    { kind: "user", id: "u-noop", text: "<pipi-noop/>", images: 0 },
+    answer("a-direct-noop", "<pipi-noop/>"),
+  ];
+  const direct = buildDisplayRows(directRows, false);
+  expect(direct.some((row) => row.kind === "user" && row.text === "<pipi-noop/>")).toBe(true);
+  expect(direct.some((row) => row.kind === "text" && row.text === "<pipi-noop/>")).toBe(true);
+  expectProjectorMatches(directRows, false);
+
+  const continuedRows: Row[] = [
+    delivery("d-continued", "please check"),
+    answer("a-continued-noop", "<pipi-noop/>"),
+    { kind: "thinking", id: "th-continued", text: "looking again", streaming: false, redacted: false, turnStart: true },
+    { kind: "text", id: "a-continued-reply", text: "found it", streaming: false, final: true },
+  ];
+  const continued = buildDisplayRows(continuedRows, false);
+  expect(continued.some((row) => row.kind === "text" && row.text === "<pipi-noop/>")).toBe(false);
+  expect(continued.some((row) => row.kind === "text" && row.text === "found it")).toBe(true);
+  expectProjectorMatches(continuedRows, false);
+});
+
+test("empty pipi-message receipt shells stay hidden until a substantive reply gives them context", () => {
+  const emptyDelivery: Row = { kind: "delivery", id: "d-empty", from: "s_child", fromTitle: "Child", agent: "Pi", status: "idle", text: "" };
+  const noop: Row = { kind: "text", id: "a-empty-noop", text: "<pipi-noop/>", streaming: false, final: true, t0: 1_000, at: 6_000, turnMs: 5_000, turnStart: true };
+  const reply: Row = { kind: "text", id: "a-empty-reply", text: "done", streaming: false, final: true, t0: 1_000, at: 6_000, turnMs: 5_000, turnStart: true };
+
+  expect(buildDisplayRows([emptyDelivery], false)).toEqual([]);
+  const silentRows: Row[] = [emptyDelivery, noop];
+  expect(buildDisplayRows(silentRows, false)).toEqual([]);
+  expectProjectorMatches(silentRows, false);
+
+  const answeredRows: Row[] = [emptyDelivery, reply];
+  const answered = buildDisplayRows(answeredRows, false);
+  expect(answered.some((row) => row.kind === "delivery" && row.id === "d-empty")).toBe(true);
+  expect(answered.some((row) => row.kind === "text" && row.text === "done")).toBe(true);
+  expectProjectorMatches(answeredRows, false);
+
+  const attachmentShell: Row = { ...emptyDelivery, id: "d-attachment", attachments: [{ type: "image", data: "abc", mimeType: "image/png" } as never] };
+  expect(buildDisplayRows([attachmentShell], false).some((row) => row.kind === "delivery")).toBe(true);
+});
+
+test("DisplayProjector stays identical to full projection as a pipi-message turn grows and settles", () => {
+  const delivery: Row = { kind: "delivery", id: "d-growing", from: "s_child", fromTitle: "Child", agent: "Pi", status: "idle", text: "please inspect" };
+  const streaming: Row = { kind: "text", id: "a-growing", text: "Updated", streaming: true, t0: 1_000, turnStart: true };
+  const settled: Row = { ...streaming, text: "Updated <pipi-noop/> filter", streaming: false, final: true, at: 6_000, turnMs: 5_000 };
+  const projector = new DisplayProjector();
+  const frames = [[delivery], [delivery, streaming], [delivery, settled]] as Row[][];
+  frames.forEach((rows, index) => expectProjectorMatches(rows, index < frames.length - 1, {}, undefined, projector));
+});
+
 test("extractDiffStats caches unified diff, explicit counts, and old/new text by immutable tool row", () => {
   const unified: Row = {
     kind: "tool",
@@ -5141,4 +5207,37 @@ test("DaemonClient resolves group_create and group_update even when group_update
   expect(pushedGroups).toContain("g_abc123:2");
   expect(pushedGroups).toContain("g_abc123:3");
   daemon.close();
+});
+
+test("group turns are hidden whole from persona timelines in both envelope formats", () => {
+  const formats = [
+    '<pipi-group id="g_abc" name="Core Squad" hop="0">\nMembers: Pip(default)\n\nUser message:\nhello group\n</pipi-group>',
+    '[Group: Core Squad (id: g_abc) | Members: Pip(default) | Hop: 0/2]\n\nUser message:\nhello group',
+  ];
+  for (const [index, prompt] of formats.entries()) {
+    const t = new Transcript(() => "en");
+    t.load([
+      asked("before", 1),
+      answer("before answer", 2),
+      asked(prompt, 3),
+      answer("group answer", 4),
+      asked("after", 5),
+      answer("after answer", 6),
+    ]);
+    const context = { persona: true, lang: "en" as const };
+    for (const rows of [
+      buildDisplayRows(t.rows(), false, {}, undefined, context),
+      new DisplayProjector().project(t.rows(), false, {}, undefined, context),
+    ]) {
+      const shown = JSON.stringify(rows);
+      expect(shown).toContain("before");
+      expect(shown).toContain("before answer");
+      expect(shown).toContain("after");
+      expect(shown).toContain("after answer");
+      expect(shown).not.toContain("hello group");
+      expect(shown).not.toContain("group answer");
+      expect(shown).not.toContain("pipi-group");
+      expect(shown).not.toContain("[Group:");
+    }
+  }
 });
