@@ -1,6 +1,6 @@
 {
   "name": "pipi",
-  "version": "0.2.95",
+  "version": "0.2.96",
   "private": true,
   "description": "A native desktop control surface for coding agents, built with Native Shell (nsh)",
   "type": "module",
@@ -12,7 +12,7 @@
     "i18n:extract": "node scripts/extract-i18n.mjs",
     "i18n:check": "node scripts/extract-i18n.mjs --check",
     "dev:fresh": "node scripts/dev-fresh.mjs",
-    "check:invariants": "node scripts/check-agent-invariants.mjs && node --test sidecar/sidecar-assets.test.mjs sidecar/daemon-client-fingerprint.test.mjs sidecar/arch-invariants.test.mjs scripts/check-agent-invariants.test.mjs && nsh test pi/sidecar.test.ts && nsh test ui/motion.test.ts && nsh test lib/i18n-coverage.test.ts && nsh test tests/arch-invariants.test.ts",
+    "check:invariants": "node scripts/check-agent-invariants.mjs && node --test sidecar/sidecar-assets.test.mjs sidecar/daemon-client-fingerprint.test.mjs sidecar/arch-invariants.test.mjs scripts/check-agent-invariants.test.mjs scripts/release-workflow.test.mjs && nsh test pi/sidecar.test.ts && nsh test ui/motion.test.ts && nsh test lib/i18n-coverage.test.ts && nsh test tests/arch-invariants.test.ts",
     "package:ios": "nsh package . --target ios",
     "preflight:ios": "node scripts/ios-testflight-preflight.mjs --allow-custom-scheme-only --unsigned",
     "test:ios-preflight": "node --test scripts/ios-testflight-preflight.test.mjs",
@@ -20,6 +20,7 @@
     "package:android": "nsh package . --target android",
     "cloud": "node cloud/server.mjs",
     "test:remote": "node --test dev/remote.test.mjs dev/qr.test.mjs dev/proto-session.test.mjs dev/catchup-silent.test.mjs dev/cloud-server.test.mjs dev/host-lifecycle.test.mjs dev/host-daemon-device.test.mjs dev/tailscale.test.mjs dev/push-e2ee.test.mjs dev/cloud-worker.test.mjs dev/multi-region.test.mjs dev/keychain-push-client.test.mjs dev/mobile-diff.test.mjs dev/remote-media.test.mjs dev/mobile-stage4b.test.mjs dev/persona-avatar-remote.test.mjs && node --test dev/headless-daemon.test.mjs && node --test dev/mobile-beta-gate.test.mjs && node --test dev/mesh-mcp.test.mjs && node --test dev/multi-host-pool.test.mjs && node --test dev/delegated-trust.test.mjs && node --test dev/account-superagent-mesh.test.mjs && node --test dev/ssh-onboard.test.mjs",
-    "test:mobile": "node dev/run-mobile-tests.mjs"
+    "test:mobile": "node dev/run-mobile-tests.mjs",
+    "extract-i18n": "node scripts/extract-i18n.mjs"
   }
 }

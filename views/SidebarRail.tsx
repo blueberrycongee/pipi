@@ -1,20 +1,22 @@
-import { cleanup, computed, effect, keymap, Scroll, untracked, View } from "nsh";
+import { cleanup, computed, effect, keymap, Scroll, Text, untracked, View } from "nsh";
 import type { KeyEvent, ScrollRef, ViewRef } from "nsh";
 import { tr } from "../lib/i18n";
 import { effectiveTitleBarBottom } from "../lib/platform-chrome";
 import {
   currentView,
   ensurePersonalAgent,
+  groupIdFromBoardId,
   leaveSettings,
   listedPersonalAgentIds,
   pinnedPersonalAgentIds,
   showSettings,
 } from "../store/app";
 import { sidebarOpen } from "../store/prefs";
+import { revealGroupChat } from "../store/split";
 import { openDaemonSessionTab } from "../store/tabs";
 import { IconButton } from "../ui/Button";
 import { WALLPAPER_FROST } from "../ui/styles";
-import { openPersonaCreate } from "./PersonaCreateDialog";
+import { openCreate } from "./create-sheet";
 import { personaEntries, PersonaRailTile, type PersonaListEntry } from "./PipRow";
 import {
   railScrollChanged,
@@ -102,6 +104,11 @@ export function SidebarRail() {
       return;
     }
     if (k === "Enter") {
+      const groupId = groupIdFromBoardId(id);
+      if (groupId) {
+        revealGroupChat(groupId);
+        return;
+      }
       void ensurePersonalAgent(id).then((daemonId) => {
         if (daemonId) openDaemonSessionTab(daemonId, { newTab: false });
       });
@@ -153,14 +160,14 @@ export function SidebarRail() {
         </Each>
       </Scroll>
 
-      {/* Quiet footer: centered `+` (New Super Agent) and `gear` (Settings) */}
-      <View testID="sidebar-rail-footer" class="shrink-0 flex-row items-center justify-center gap-2 border-t border-sidebar-border px-2 py-2">
+      {/* Quiet footer: centered `+` (the one create surface) and `gear` (Settings) */}
+      <View testID="sidebar-rail-footer" class="shrink-0 flex-row items-center justify-center gap-3 border-t border-sidebar-border px-2 py-2">
         <IconButton
           testID="sidebar-rail-add"
           icon="plus"
-          label={tr("New Super Agent", "新建 Super Agent")}
+          label={tr("New", "新建")}
           tipPlacement="top"
-          onPress={() => openPersonaCreate()}
+          onPress={() => openCreate()}
           class="hover:bg-sidebar-accent active:bg-sidebar-accent"
         />
         <IconButton

@@ -65,6 +65,19 @@ const PERSONA_RESEARCHER = {
 const personaStorage = () => ({ "harness.daemonSessions": JSON.stringify([PERSONA_RESEARCHER]) });
 
 
+
+test("splitting the only active surface keeps that surface in the split while primary starts fresh", async () => {
+  const app = await launch();
+  await app.waitFor("text:What are we building?");
+  await app.press(row(REFACTOR));
+  await app.waitFor("label:Refactor the transcript reducer");
+  await app.rightClick(row(REFACTOR));
+  await app.chooseMenuItem("Split Right");
+  await app.waitFor("id:split-pane");
+  await app.waitFor(`id:split-pane >> text:${REFACTOR}`);
+  expect(app.count("id:split-pane >> text:What are we building?")).toBe(0);
+});
+
 test("dragging a sidebar session into the right drop zone opens a live split chat", async () => {
   const app = await launch();
   await app.waitFor("text:What are we building?");

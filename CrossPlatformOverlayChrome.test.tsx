@@ -193,19 +193,21 @@ test("Harness Windows: SidebarRail top strip is 51pt, SwipeDrawer skips 44pt top
   expect(railBar.height).toBe(51);
   expect(pipTile.y).toBeGreaterThanOrEqual(51);
 
-  // Non-macOS copy uses "this computer" instead of "this Mac" in Palette & PersonaCreateDialog.
+  // Non-macOS copy uses "this computer" instead of "this Mac" in Palette & the create sheet.
   await app.keyboard.press("mod+k");
   await app.type("label:Commands", "Import Super Agents");
   await app.waitFor("text:Import Super Agents from this computer");
   expect(app.texts()).not.toContain("Import Super Agents from this Mac");
   await app.press("text:Import Super Agents from this computer");
-  await app.waitFor("id:persona-create-layer");
+  await app.waitFor("id:create-sheet-layer");
   await app.press("id:persona-import-create-by-hand");
-  await app.waitFor("id:persona-create-import");
+  await app.waitFor("id:persona-create-form");
+  await app.keyboard.press("escape");
+  await app.waitFor("id:create-import");
   expect(app.texts()).toContain("Import from this computer…");
   expect(app.texts()).not.toContain("Import from this Mac…");
   await app.keyboard.press("escape");
-  await app.waitUntil(() => app.count("id:persona-create-layer") === 0);
+  await app.waitUntil(() => app.count("id:create-sheet-layer") === 0);
 
   // Compact narrow window (<700pt): SwipeDrawer does not mount a 44pt blank top spacer on Windows.
   await app.setViewport(680, 700);

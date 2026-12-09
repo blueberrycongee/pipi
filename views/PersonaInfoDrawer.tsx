@@ -10,14 +10,20 @@ import type { Trigger } from "../pi/triggers";
 import {
   activePersonaSession,
   currentView,
+  disconnectWechat,
   focusComposer,
   isCompareOpen,
   isPaletteOpen,
   isPersonaSession,
   isRunning,
   openLocalFile,
+  resetWechatPairing,
   setDraft,
+  startWechatQr,
+  pollWechatQr,
+  bindWechatPersona,
   underlyingView,
+  wechatStatus,
 } from "../store/app";
 import { backend } from "../store/backend";
 import { isSplitOpen } from "../store/split";
@@ -31,6 +37,7 @@ import {
   setPersonaDrawerWidth,
 } from "../store/prefs";
 import { IconButton } from "../ui/Button";
+import { QrCode } from "../ui/QrCode";
 import { Switch } from "../ui/Controls";
 import { Icon, type IconName } from "../ui/Icon";
 import { animateLayoutPass, EASING, keepLast, LayerActive, type LayoutPassConfig } from "../ui/motion";
@@ -109,7 +116,11 @@ function DrawerRow(props: { trigger: Trigger }) {
   const state = () => standing(t(), automationsPaused());
   const off = () => state() === "paused" || state() === "completed";
   const line = () => {
-    if (state() === "error" || state() === "stopped") return { text: tr("Error", "出错"), tone: "text-destructive" };
+    if (state() === "error" || state() === "stopped") {
+      const detail = t().lastEvent?.reason ?? t().sourceError ?? t().disabledReason;
+      const text = detail ? (detail.length > 44 ? `${detail.slice(0, 44)}…` : detail) : tr("Error · tap for details", "出错 · 点击查看详情");
+      return { text, tone: "text-destructive" };
+    }
     if (state() === "paused") return { text: t().enabled ? tr("Paused (all)", "全局已暂停") : tr("Paused", "已暂停"), tone: "text-subtle" };
     if (state() === "completed") return { text: tr("Completed", "已完成"), tone: "text-subtle" };
     return { text: runsSummary(t(), backend().home()), tone: "text-muted-foreground" };
@@ -219,6 +230,85 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
     drawerAnim = null;
   };
   cleanup(halt);
+
+  const drawerQrUrl = signal("");
+  const drawerQrStatus = signal<"idle" | "waiting" | "connected" | "expired" | "error">("idle");
+  const drawerQrError = signal("");
+  let drawerQrToken = "";
+  let drawerQrPersonaId = "";
+  let drawerQrTimer: ReturnType<typeof setTimeout> | undefined;
+  let drawerQrGeneration = 0;
+  const clearDrawerQrTimer = () => {
+    if (drawerQrTimer) clearTimeout(drawerQrTimer);
+    drawerQrTimer = undefined;
+  };
+  cleanup(() => {
+    drawerQrGeneration += 1;
+    clearDrawerQrTimer();
+  });
+  const cancelDrawerQr = () => {
+    drawerQrGeneration += 1;
+    clearDrawerQrTimer();
+    drawerQrToken = "";
+    drawerQrUrl.set("");
+    if (drawerQrStatus() === "waiting") drawerQrStatus.set("idle");
+  };
+  effect(() => {
+    if (!personaDrawerVisible() || wechatStatus().status === "connected") cancelDrawerQr();
+  });
+
+  const pollDrawerQr = async (generation: number) => {
+    if (!drawerQrToken || generation !== drawerQrGeneration) return;
+    try {
+      const result = await pollWechatQr(drawerQrToken);
+      if (generation !== drawerQrGeneration) return;
+      if (result.status === "connected") {
+        drawerQrStatus.set("connected");
+        await bindWechatPersona(drawerQrPersonaId || personaId());
+        drawerQrUrl.set("");
+        drawerQrToken = "";
+        return;
+      }
+      if (result.status === "expired") {
+        drawerQrStatus.set("expired");
+        drawerQrUrl.set("");
+        drawerQrToken = "";
+        return;
+      }
+    } catch (error) {
+      if (generation !== drawerQrGeneration) return;
+      const message = error instanceof Error ? error.message : String(error);
+      drawerQrError.set(message);
+      if (/no active QR login session/i.test(message)) {
+        drawerQrStatus.set("error");
+        drawerQrUrl.set("");
+        drawerQrToken = "";
+        return;
+      }
+    }
+    drawerQrTimer = setTimeout(() => void pollDrawerQr(generation), 2000);
+  };
+
+  const startDrawerQrLogin = async () => {
+    drawerQrGeneration += 1;
+    const generation = drawerQrGeneration;
+    clearDrawerQrTimer();
+    drawerQrError.set("");
+    drawerQrStatus.set("waiting");
+    drawerQrUrl.set("");
+    try {
+      const result = await startWechatQr();
+      if (generation !== drawerQrGeneration) return;
+      drawerQrUrl.set(result.qrUrl);
+      drawerQrToken = result.qrToken;
+      drawerQrPersonaId = personaId();
+      void pollDrawerQr(generation);
+    } catch (error) {
+      if (generation !== drawerQrGeneration) return;
+      drawerQrStatus.set("error");
+      drawerQrError.set(error instanceof Error ? error.message : String(error));
+    }
+  };
 
   const settle = (ms: number, then: () => void) => {
     const mineSeq = seq;
@@ -413,6 +503,10 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
   let dragMoved = false;
   let hoverTimer: ReturnType<typeof setTimeout> | undefined;
   let panActive = false;
+  let dragStartedAt = 0;
+  let lastMoveAt = 0;
+  let lastMoveDeltaX = 0;
+  let moveVelocityX = 0;
 
   const clearHover = () => {
     if (hoverTimer !== undefined) {
@@ -437,6 +531,12 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
 
   const updateDrag = (deltaX: number) => {
     if (!untracked(dragging)) return;
+    const now = Date.now();
+    const elapsed = Math.max(0.008, (now - (lastMoveAt || dragStartedAt || now)) / 1000);
+    const stepVelocity = (deltaX - lastMoveDeltaX) / elapsed;
+    moveVelocityX = moveVelocityX === 0 ? stepVelocity : moveVelocityX * 0.35 + stepVelocity * 0.65;
+    lastMoveAt = now;
+    lastMoveDeltaX = deltaX;
     lastDeltaX = deltaX;
     if (Math.abs(deltaX) >= 4) dragMoved = true;
     const raw = startWidth - deltaX;
@@ -467,7 +567,8 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
       setPersonaDrawerWidth(preDragWidth);
       return;
     }
-    if (raw < PERSONA_DRAWER_MIN_WIDTH + DRAWER_FLING_ZONE && velocityX > DRAWER_FLING_SPEED) {
+    const releaseVelocityX = velocityX || (Date.now() - lastMoveAt <= 120 ? moveVelocityX : 0);
+    if (raw < PERSONA_DRAWER_MIN_WIDTH + DRAWER_FLING_ZONE && releaseVelocityX > DRAWER_FLING_SPEED) {
       setPersonaDrawerWidth(preDragWidth);
       setPersonaDrawerOpen(false);
       return;
@@ -552,6 +653,10 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
           lastDeltaX = 0;
           dragMoved = false;
           panActive = false;
+          dragStartedAt = Date.now();
+          lastMoveAt = 0;
+          lastMoveDeltaX = 0;
+          moveVelocityX = 0;
           liveWidth.set(startWidth);
           dragging.set(true);
         }}
@@ -669,10 +774,90 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
           </If>
         </View>
 
+        <If when={info().presetId === "wechat-companion"}>
+          {(() => {
+            const status = wechatStatus();
+            const statusPill = () => {
+              if (status.status === "connected") return { text: tr("Connected", "已连接"), tone: "text-success bg-success/10" };
+              if (status.status === "expired") return { text: tr("Session expired", "会话已过期"), tone: "text-warning bg-warning/10" };
+              return { text: tr("Unlinked", "未连接"), tone: "text-subtle bg-muted" };
+            };
+            const pill = statusPill();
+            return (
+              <View class="gap-2 rounded-xl corner-squircle border-[0.5px] border-hairline p-3">
+                <View class="flex-row items-center justify-between">
+                  <Text class={`${uiType("xs")} font-medium text-subtle`}>{tr("WeChat", "微信")}</Text>
+                  <View class={`rounded-full px-2 py-0.5 ${pill.tone}`}>
+                    <Text class={`${uiType("2xs")} font-medium`}>{pill.text}</Text>
+                  </View>
+                </View>
+                <If when={status.status === "connected"}>
+                  <View class="gap-1.5">
+                    <If when={status.pairingCode}>
+                      <View class="flex-row items-center gap-2">
+                        <Text class={`${uiType("xs")} text-muted-foreground`}>{tr("Pairing code", "配对码")}</Text>
+                        <Text class={`font-mono ${uiType("sm")} text-foreground`}>{status.pairingCode}</Text>
+                        <IconButton
+                          testID="persona-drawer-wechat-reset-pairing"
+                          icon="refresh"
+                          size="sm"
+                          label={tr("Reset pairing code", "重置配对码")}
+                          onPress={() => void resetWechatPairing()}
+                        />
+                      </View>
+                    </If>
+                    <If when={status.pairedCount !== undefined}>
+                      <Text class={`${uiType("xs")} text-muted-foreground`}>
+                        {tf("{count} paired account", "{count} 个已配对账户", { count: status.pairedCount ?? 0 })}
+                      </Text>
+                    </If>
+                  </View>
+                </If>
+                <If when={drawerQrUrl() && drawerQrStatus() === "waiting"}>
+                  <View class="items-center gap-2 py-1">
+                    <QrCode value={drawerQrUrl()} size={168} label={tr("WeChat login QR code", "微信登录二维码")} />
+                    <Text class={`${uiType("2xs")} text-muted-foreground`}>{tr("Scan with WeChat to connect", "用微信扫码连接")}</Text>
+                  </View>
+                </If>
+                <If when={drawerQrStatus() === "expired"}>
+                  <Text class={`${uiType("xs")} text-warning`}>{tr("QR code expired. Scan again.", "二维码已过期，请重新扫码。")}</Text>
+                </If>
+                <If when={drawerQrError()}>
+                  <Text class={`${uiType("xs")} text-destructive`}>{drawerQrError()}</Text>
+                </If>
+                <View class="flex-row gap-2">
+                  <If when={status.status !== "connected"}>
+                    <BaseButton
+                      testID="persona-drawer-wechat-scan"
+                      accessibilityLabel={tr("Scan QR code", "扫描二维码")}
+                      onPress={() => void startDrawerQrLogin()}
+                      class={`${uiHeight(28)} flex-1 flex-row items-center justify-center gap-1.5 rounded-full bg-foreground px-2.5 ${PRESS} ${FOCUS_RING} hover:bg-foreground/90`}
+                    >
+                      <Icon name="qr" size={13} tone="brand-foreground" />
+                      <Text class={`${uiType("xs")} font-medium text-background`}>{tr("Scan QR", "扫码")}</Text>
+                    </BaseButton>
+                  </If>
+                  <If when={status.status === "connected"}>
+                    <BaseButton
+                      testID="persona-drawer-wechat-disconnect"
+                      accessibilityLabel={tr("Disconnect", "断开连接")}
+                      onPress={() => void disconnectWechat()}
+                      class={`${uiHeight(28)} flex-1 flex-row items-center justify-center gap-1.5 rounded-lg corner-squircle px-2.5 ${PRESS} ${FOCUS_RING} hover:bg-destructive/10`}
+                    >
+                      <Icon name="x" size={13} tone="destructive" />
+                      <Text class={`${uiType("xs")} font-medium text-destructive`}>{tr("Disconnect", "断开")}</Text>
+                    </BaseButton>
+                  </If>
+                </View>
+              </View>
+            );
+          })()}
+        </If>
+
         <View class="gap-0.5 border-t border-border/60 pt-3">
           <LinkRow testID="persona-drawer-engine" icon="gear" label={tr("Engine", "运行引擎")} detail={runSummary()} onPress={openPersonaPanel} />
-          <LinkRow testID="persona-drawer-persona-md" icon="file" label="PERSONA.md" onPress={() => openFile("PERSONA.md")} />
-          <LinkRow testID="persona-drawer-memory-md" icon="file" label="MEMORY.md" onPress={() => openFile("MEMORY.md")} />
+          <LinkRow testID="persona-drawer-persona-md" icon="file" label={tr("Persona & rules", "人设与行为")} detail="PERSONA.md" onPress={() => openFile("PERSONA.md")} />
+          <LinkRow testID="persona-drawer-memory-md" icon="file" label={tr("Memory", "长期记忆")} detail="MEMORY.md" onPress={() => openFile("MEMORY.md")} />
         </View>
       </Scroll>
     </LayerActive.Provider>

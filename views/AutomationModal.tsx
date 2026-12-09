@@ -38,6 +38,7 @@ import {
   daemonSessionTitle,
   ensurePersonalAgent,
   focusComposer,
+  groupIdFromBoardId,
   personalAgentIds,
   personalAgents,
   personaCoatOf,
@@ -100,6 +101,7 @@ export function personaOf(personaId: string | undefined) {
     avatar: entry?.avatar,
     coat: personaCoatOf(entry ?? { personaId: id }),
     sessionId: entry?.id,
+    presetId: entry?.presetId,
   };
 }
 
@@ -151,17 +153,8 @@ export async function draftForPersona(personaId: string, text: string) {
 
 // ── What is done to a trigger ─────────────────────────────────────────────────
 
-export async function confirmDeleteAutomation(trigger: Trigger): Promise<boolean> {
-  const { action } = await AlertDialog.show({
-    title: tr("Delete this automation?", "删除此自动化？"),
-    description: tf("“{name}” will stop listening. Sessions it started are kept.", "「{name}」将停止监听，它开启过的会话会保留。", { name: trigger.name }),
-    actions: [
-      { label: tr("Cancel", "取消"), role: "cancel", id: "cancel" },
-      { label: tr("Delete", "删除"), role: "destructive", id: "delete" },
-    ],
-  });
-  if (action !== "delete") return false;
-  await deleteAutomation(trigger.id);
+export function confirmDeleteAutomation(trigger: Trigger): boolean {
+  deleteAutomation(trigger.id);
   return true;
 }
 
@@ -437,7 +430,7 @@ function SourceBlock(props: { trigger: Trigger }) {
             <Text class={`min-w-0 flex-1 ${uiType("xs")} text-subtle`}>
               {t().watch?.checkedAt ? tf("Last checked {when}", "上次检查：{when}", { when: ago(t().watch!.checkedAt!, Date.now()) }) : tr("Not checked yet", "尚未检查")}
             </Text>
-            <Button testID="automation-check" icon="refresh" size="sm" variant="ghost" label={tr("Check now", "立即检查")} disabled={isTestingAutomation(t().id)} onPress={() => void testAutomation(t().id, "baseline")} />
+            <Button testID="automation-check" icon="refresh" size="sm" variant="ghost" label={tr("Check now", "立即检查")} disabled={isTestingAutomation(t().id)} class={isTestingAutomation(t().id) ? "animate-pulse" : ""} onPress={() => void testAutomation(t().id, "baseline")} />
           </View>
           <If when={baselineSummary(t())}>
             {(baseline) => (
@@ -552,7 +545,7 @@ function Detail(props: { trigger: Trigger }) {
           size="lg"
           label={tr("Delete", "删除")}
           onPress={() => {
-            void confirmDeleteAutomation(t()).then((deleted) => deleted && closeAutomationModal());
+            if (confirmDeleteAutomation(t())) closeAutomationModal();
           }}
         />
         <View class="flex-1" />
@@ -705,7 +698,7 @@ const draftDefaults = () => ({ cwd: workspacePath() || backend().home(), agent: 
 function OwnerPicker(props: { value: string; onChange: (personaId: string) => void }) {
   return (
     <View testID="automation-owner" class="flex-row flex-wrap gap-1.5">
-      <Each of={personalAgentIds()}>
+      <Each of={personalAgentIds().filter((id) => !groupIdFromBoardId(id))} key={(id) => id}>
         {(id) => {
           const selected = () => props.value === id();
           return (

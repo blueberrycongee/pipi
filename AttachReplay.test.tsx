@@ -189,3 +189,115 @@ test("primary pane replays exact post-history events for pending, settled, and w
   rows = await waitForRows("warm post-watermark reply");
   expect(rows.includes("warm wake")).toBe(true);
 }, 120000);
+
+test("switching back after a long replay lost structural records never re-appends old assistant replies", async () => {
+  const now = Date.now();
+  const base = fakeBackend({
+    daemonSessions: ["s_long", "s_away"].map((id) => daemonSeed(id, `/sessions/${id}.pipi-agent.jsonl`, id, now)),
+  });
+  const text = "x".repeat(1024 * 1024 + 1);
+  const baseline = [user("first question", 1), assistant("first answer", 2), user("long question", 3)];
+  let attaches = 0;
+  const connect = base.connectDaemon!;
+  base.connectDaemon = async (callbacks) => {
+    const daemon = await connect(callbacks);
+    const attach = daemon.attach.bind(daemon);
+    daemon.attach = async (spec) => {
+      const result = await attach(spec);
+      if (result.session.id !== "s_long") return result;
+      const returning = ++attaches > 1;
+      const listen = result.transport.onStdout.bind(result.transport);
+      result.transport.onStdout = (handler) => listen((chunk) => {
+        for (const line of chunk.trimEnd().split("\n")) {
+          const record = JSON.parse(line);
+          if (record.command !== "get_messages" || record.type !== "response") {
+            handler(`${line}\n`);
+            continue;
+          }
+          record.data.messages = returning ? [...baseline, pendingAssistant(text, 4)] : baseline;
+          const retained = returning ? [startAssistant(2), endMessage(baseline[1]), startAssistant(4)] : [];
+          handler(wire([...retained, record, ...(returning ? [endMessage(assistant("long answer finished", 4))] : [])]));
+        }
+      });
+      return { ...result, liveReplayOverflowed: returning };
+    };
+    return daemon;
+  };
+  useBackend(base);
+  await boot();
+  openDaemonSession("s_long");
+  await waitForRows("long question");
+  openDaemonSession("s_away");
+  await waitForRows("Here is the plan.");
+  openDaemonSession("s_long");
+  await waitForRows("long answer finished");
+  const conversation = transcriptRows().flatMap((r) => r.kind === "user" || r.kind === "text" ? [r.text] : []);
+  expect(conversation).toEqual(["first question", "first answer", "long question", "long answer finished"]);
+}, 120000);
+
+test("agent_settled refreshes the transcript watermark so the next switch back stays warm", async () => {
+  const now = Date.now();
+  const base = fakeBackend({
+    daemonSessions: [
+      daemonSeed("s_settled", "/sessions/settled.pipi-agent.jsonl", "Settled", now),
+      daemonSeed("s_elsewhere", "/sessions/elsewhere.pipi-agent.jsonl", "Elsewhere", now),
+    ],
+    historyWatermark: true,
+    startDelay: 0,
+    snapshotDelay: 0,
+  });
+  const baseline = [user("settled question", 400), assistant("settled answer", 401)];
+  const post = [
+    startMessage(user("wake while away", 402)),
+    endMessage(user("wake while away", 402)),
+    startAssistant(403),
+    delta("settled post-turn reply"),
+    endMessage(assistant("settled post-turn reply", 403)),
+    { type: "agent_settled", aborted: false },
+  ];
+  let attaches = 0;
+  let historyResponses = 0;
+  const connect = base.connectDaemon!;
+  base.connectDaemon = async (callbacks) => {
+    const daemon = await connect(callbacks);
+    const attach = daemon.attach.bind(daemon);
+    daemon.attach = async (spec) => {
+      const result = await attach(spec);
+      if (result.session.id !== "s_settled") return result;
+      const attachNumber = ++attaches;
+      const listen = result.transport.onStdout.bind(result.transport);
+      result.transport.onStdout = (handler) => listen((chunk) => {
+        let rewritten = "";
+        for (const line of chunk.split("\n")) {
+          if (!line) continue;
+          let record: { type?: string; command?: string; data?: { messages?: AgentMessage[]; historyWatermark?: unknown } } | undefined;
+          try { record = JSON.parse(line) as typeof record; } catch {}
+          if (attachNumber === 1 && record?.type === "response" && record.command === "get_messages" && record.data) {
+            historyResponses++;
+            delete record.data.historyWatermark;
+            record.data.messages = baseline;
+            rewritten += `${JSON.stringify(record)}\n${wire(post)}`;
+            continue;
+          }
+          if (record?.type === "response" && record.command === "get_messages") historyResponses++;
+          rewritten += `${line}\n`;
+        }
+        handler(rewritten);
+      });
+      return result;
+    };
+    return daemon;
+  };
+
+  useBackend(base);
+  await boot();
+  openDaemonSession("s_settled");
+  await waitForRows("settled post-turn reply");
+  openDaemonSession("s_elsewhere");
+  await waitForRows("Here is the plan.");
+  const before = historyResponses;
+  openDaemonSession("s_settled");
+  await waitForRows("settled post-turn reply");
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  expect(historyResponses).toBe(before);
+}, 120000);

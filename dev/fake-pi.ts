@@ -5,10 +5,11 @@ import { splitDocMessage, titleWords } from "../lib/doc-wire";
 import type { DiscoveredBot } from "../lib/bot-import";
 import type { EditorInfo } from "../lib/editors";
 import type { Exit, Transport } from "../pi/client";
-import type { AgentCatalog, DaemonAttachSpec, DaemonCallbacks, DaemonClient, DaemonSession, PersonaImportInput } from "../pi/daemon";
+import type { AgentCatalog, DaemonAttachSpec, DaemonCallbacks, DaemonClient, DaemonSession, GroupMessage, GroupRecord, PersonaImportInput, PersonaPresetAdoptInput } from "../pi/daemon";
+import { RADAR_TOPIC_PACKS, SOURCE_FILE_EXTENSIONS, visiblePersonaPresets, type PresetProbeResult } from "../lib/persona-presets";
 import type { AgentMessage, ExtensionUiForm, HistoryWatermark, ImageContent, Model, SessionModelConfig, SessionState } from "../pi/protocol";
 import type { SessionSummary } from "../pi/sessions";
-import type { Trigger, TriggerEvent, TriggerInput, TriggersSnapshot, TriggerTestMode, TriggerTestResult } from "../pi/triggers";
+import type { Trigger, TriggerEvent, TriggerInput, TriggersSnapshot, TriggerSource, TriggerTestMode, TriggerTestResult } from "../pi/triggers";
 import type { UsageSlice, UsageStats } from "../pi/usage";
 import type { Backend } from "../store/backend";
 
@@ -65,6 +66,14 @@ export interface FakeOptions {
   botScanDelay?: number;
   /** Bot keys (`${source}:${sourceId}`) whose import fails, as a note that vanished mid-import does. */
   botImportFailIds?: string[];
+  /** Scripted preset dependency probe facts (`gh` defaults installed/authenticated; a workspace named like a repo defaults to git). */
+  presetProbe?: Partial<PresetProbeResult>;
+  /** Preset ids whose adoption fails, as a partial automation write does. */
+  presetAdoptFailIds?: string[];
+  /** Records each adoption RPC for UI regression tests. */
+  onPresetAdopt?: (input: PersonaPresetAdoptInput) => void;
+  /** Makes the labelled kickoff send fail after adoption succeeds. */
+  presetKickoffFail?: boolean;
   /** Told each time a file is opened outside the app: by which editor (`"system"` for the system's handler), and all opens so far. */
   onOpened?: (opens: { editor: string; path: string }[]) => void;
   /** The app's data folder (notes live in its `docs/`): a real, writable one for the tests that save. */
@@ -100,6 +109,8 @@ export interface FakeOptions {
   probeDelay?: number;
   /** Seeded per-agent daemon catalogs pushed on `connectDaemon` (models, thinkingLevels, modelConfigs). */
   catalogs?: Record<string, AgentCatalog>;
+  /** Groups the scripted daemon already holds, for headless group-chat tests. */
+  groups?: GroupRecord[];
   /** Delayed catalogs pushed when `daemon.prewarm()` is requested for an agent (simulates cold-cache local probe). */
   prewarmCatalogs?: Record<string, { delayMs?: number; catalog: AgentCatalog }>;
   /** With remote access on, a phone of the account asks to be let in as the daemon starts. */
@@ -1718,6 +1729,41 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
     pushDaemon(session);
     return true;
   };
+
+  // The daemon's group store in miniature: canonical records, targeted routing,
+  // and a scripted settled reply from the member the route chose.
+  let fakeGroupSeq = 0;
+  let fakeGroupMessageSeq = 0;
+  const cloneGroup = (group: GroupRecord): GroupRecord => JSON.parse(JSON.stringify(group)) as GroupRecord;
+  const fakeGroups: GroupRecord[] = (options.groups ?? []).map((group) => cloneGroup(group));
+  const fakeGroupById = (id: string) => fakeGroups.find((group) => group.id === id);
+  const pushGroupActivity = (group: GroupRecord) => daemonCallbacks?.onGroupActivity?.(cloneGroup(group));
+  const pushGroupMessage = (group: GroupRecord, message: GroupMessage) => daemonCallbacks?.onGroupMessage?.(group.id, { ...message }, cloneGroup(group));
+  const appendFakeGroupMessage = (group: GroupRecord, input: Omit<GroupMessage, "id" | "at"> & { at?: number }): GroupMessage => {
+    const message: GroupMessage = { ...input, id: `gm_${++fakeGroupMessageSeq}`, at: input.at ?? Date.now() };
+    group.messages = [...group.messages, message].slice(-200);
+    group.updatedAt = Date.now();
+    return message;
+  };
+  const fakePersonaOf = (personaId: string) => [...daemonSessions.values()].find((known) => known.persona && (known.personaId ?? "default") === personaId);
+  const routeFakeGroup = (group: GroupRecord, mentions?: string[]) => {
+    const members = new Set(group.memberPersonaIds);
+    const mentioned = mentions?.find((id) => members.has(id));
+    if (mentioned) return mentioned;
+    if (group.lastActivePersonaId && members.has(group.lastActivePersonaId) && group.lastActiveAt && Date.now() - group.lastActiveAt <= 10 * 60_000) return group.lastActivePersonaId;
+    return group.defaultPersonaId || group.memberPersonaIds[0];
+  };
+  const requireFakeGroup = (id: string) => {
+    const group = fakeGroupById(id);
+    if (!group) throw new Error("group not found");
+    return group;
+  };
+  const cleanFakeMemberIds = (ids: string[]) => {
+    if (!Array.isArray(ids)) throw new Error("a group needs at least 2 members");
+    const clean = [...new Set(ids.map((id) => String(id).trim()).filter(Boolean))];
+    if (clean.length < 2) throw new Error("a group needs at least 2 members");
+    return clean;
+  };
   const fakeSessionUnseen = (s: FakeDaemonSession) => !s.viewers || s.viewing === false;
   const bumpFakeUnread = (s: FakeDaemonSession, count = 1) => {
     s.unreadCount = Math.max(0, Math.floor(s.unreadCount ?? (s.unread ? 1 : 0))) + Math.max(1, Math.floor(count));
@@ -2047,6 +2093,10 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
     async connectDaemon(callbacks: DaemonCallbacks): Promise<DaemonClient> {
       daemonCallbacks = callbacks;
       const legacy = legacyPersonaDaemon;
+      let fakeWechat = { status: "unlinked" as "unlinked" | "connected" | "expired", pairingCode: undefined as string | undefined, pairedCount: 0, boundPersonaId: undefined as string | undefined };
+      let fakeWechatQrActive = false;
+      let fakeWechatQrPolls = 0;
+      const pushWechat = () => callbacks.onWechatStatus?.({ ...fakeWechat });
       const client = {
         session(id?: string) {
           const s = id ? daemonSessions.get(id) : undefined;
@@ -2318,6 +2368,185 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
           if (options.botScanDelay) await new Promise<void>((resolve) => setTimeout(resolve, options.botScanDelay));
           return options.discoveredBots ?? [];
         },
+        async presetProbe(input: { presetId?: string; workspace?: string } = {}) {
+          const base: PresetProbeResult = {
+            ...(input.presetId ? { presetId: input.presetId } : {}),
+            ...(input.workspace ? { workspace: input.workspace } : {}),
+            git: {
+              installed: true,
+              ...(input.workspace ? { isRepository: true, root: input.workspace, remoteUrl: "git@github.com:blueberrycongee/pipi.git", repo: "blueberrycongee/pipi" } : {}),
+            },
+            gh: { installed: true, authenticated: true, account: "pip", host: "github.com" },
+            agents: [{ id: "pi", name: "Pi", driver: "pi", available: true, supportsTools: true }],
+            wechat: { status: "unlinked" },
+            flags: { groupBeta: false },
+          };
+          const override = options.presetProbe ?? {};
+          const git = { ...base.git, ...(override.git ?? {}) };
+          if (git.isRepository === false) {
+            delete git.root;
+            delete git.remoteUrl;
+            delete git.repo;
+          }
+          return {
+            ...base,
+            ...override,
+            git,
+            gh: { ...base.gh, ...(override.gh ?? {}) },
+            agents: override.agents ?? base.agents,
+            wechat: override.wechat ?? base.wechat,
+            flags: { groupBeta: false },
+          } satisfies PresetProbeResult;
+        },
+        async adoptPersonaPreset(input: PersonaPresetAdoptInput) {
+          if (!visiblePersonaPresets().some((preset) => preset.id === input.presetId)) throw new Error(`unknown or unavailable preset "${input.presetId}"`);
+          if ((options.presetAdoptFailIds ?? []).includes(input.presetId)) throw new Error("preset adoption failed");
+          options.onPresetAdopt?.(input);
+          const root = input.presetId;
+          const taken = new Set([...daemonSessions.values()].filter((known) => known.persona).map((known) => known.personaId ?? "default"));
+          let personaId: string = root;
+          for (let n = 2; taken.has(personaId); n++) personaId = `${root}-${n}`.slice(0, 48);
+          const agentId = input.agentId || "pi";
+          const runtimeMode: RuntimeMode = input.runtimeMode ?? (input.presetId === "tech-radar" ? "approval-required" : "auto-accept-edits");
+          const s: FakeDaemonSession = {
+            id: `s_fake_${++daemonSeq}`,
+            title: input.name || input.presetId,
+            titleLocked: true,
+            persona: true,
+            personaId,
+            ...(input.coat ? { coat: input.coat as FakeDaemonSession["coat"] } : {}),
+            ...(input.description ? { description: input.description } : {}),
+            presetId: input.presetId,
+            rosterCapability: "fake preset capability",
+            cwd: fakePersonaDir(personaId),
+            agentId,
+            agentName: agentNameOf(agentId),
+            driver: driverOf(agentId),
+            initiator: "user",
+            runtimeMode,
+            status: "idle",
+            unread: false,
+            unreadCount: 0,
+            loaded: false,
+            depth: 0,
+            createdAt: Date.now(),
+            lastActive: Date.now(),
+          };
+          daemonSessions.set(s.id, s);
+          pushDaemon(s);
+          const workspace = input.config.workspace;
+          const probe = await (this as { presetProbe: (input: { presetId?: string; workspace?: string }) => Promise<PresetProbeResult> }).presetProbe({ presetId: input.presetId, ...(workspace ? { workspace } : {}) });
+          const ghReady = probe.gh.installed && probe.gh.authenticated;
+          const repo = input.config.githubRepo ?? probe.git.repo ?? "owner/repo";
+          const docsFolder = input.config.docsFolder ?? `${dataDir}/docs`;
+          const selectedPacks = new Set(input.config.topicPacks ?? RADAR_TOPIC_PACKS.map((pack) => pack.id));
+          const specs: Array<{ key: string; name: string; source: TriggerSource; prompt: string }> =
+            input.presetId === "repo-auditor"
+              ? [
+                  {
+                    key: "workspace-change-watch",
+                    name: "Watch workspace changes",
+                    source: probe.git.isRepository
+                      ? { type: "command", command: "git rev-parse HEAD", cwd: workspace, intervalSeconds: 120, mode: "on-change" }
+                      : { type: "fs", path: workspace ?? "/tmp/workspace", recursive: true, extensions: [...SOURCE_FILE_EXTENSIONS], events: ["add", "change"] },
+                    prompt: "workspace changed",
+                  },
+                  { key: "weekly-deep-audit", name: "Weekly deep audit", source: { type: "schedule", cron: "0 10 * * 1" }, prompt: "weekly audit" },
+                ]
+              : input.presetId === "github-steward"
+                ? [
+                    {
+                      key: "failed-ci-watch",
+                      name: ghReady ? "Watch failed CI runs" : "Watch repository releases",
+                      source: ghReady
+                        ? { type: "command", command: `gh run list --repo ${repo} --status failure --limit 5 --json databaseId,headBranch,displayTitle,url`, intervalSeconds: 180, mode: "on-change" }
+                        : { type: "http", url: `https://github.com/${repo}/releases.atom`, intervalSeconds: 300, extract: "rss", condition: "new-items" },
+                      prompt: "ci changed",
+                    },
+                    ...(ghReady
+                      ? [{
+                          key: "review-requested-watch",
+                          name: "Watch review requests",
+                          source: { type: "command" as const, command: `gh search prs --repo ${repo} --review-requested=@me --state=open --json number,title,url`, intervalSeconds: 240, mode: "on-change" as const },
+                          prompt: "reviews changed",
+                        }]
+                      : []),
+                  ]
+                : input.presetId === "tech-radar"
+                  ? [
+                      ...RADAR_TOPIC_PACKS.filter((pack) => selectedPacks.has(pack.id)).map((pack) => ({
+                        key: `radar-${pack.id}-watch`,
+                        name: pack.title(),
+                        source: { type: "http" as const, url: pack.url, intervalSeconds: 900, extract: "rss" as const, condition: "new-items" as const },
+                        prompt: "radar feed changed",
+                      })),
+                      ...(input.config.customRssUrl
+                        ? [{
+                            key: "radar-custom-feed-watch",
+                            name: "Watch custom feed",
+                            source: { type: "http" as const, url: input.config.customRssUrl, intervalSeconds: 900, extract: "rss" as const, condition: "new-items" as const },
+                            prompt: "custom radar feed changed",
+                          }]
+                        : []),
+                      { key: "radar-daily-digest", name: "Daily radar digest", source: { type: "schedule" as const, cron: "0 18 * * *" }, prompt: "daily radar digest" },
+                    ]
+                  : [
+                      {
+                        key: "docs-change-watch",
+                        name: "Watch Markdown notes",
+                        source: { type: "fs", path: docsFolder, recursive: true, extensions: ["md"], events: ["add", "change"] },
+                        prompt: "docs changed",
+                      },
+                    ];
+          const wanted = input.selectedTriggerKeys ? new Set(input.selectedTriggerKeys) : undefined;
+          const triggers = specs.filter((spec) => !wanted || wanted.has(spec.key)).map((spec) =>
+            createFakeTrigger({
+              name: `${s.title}: ${input.triggerTitles?.[spec.key]?.trim() || spec.name}`,
+              source: spec.source,
+              prompt: spec.prompt,
+              target: { type: "persona", personaId, agent: agentId, runtimeMode },
+              enabled: true,
+            }),
+          );
+          return { session: daemonInfo(s), triggers, kickoffPrompt: `Preset kickoff for ${input.presetId}`, probe };
+        },
+        async wechatStatus() {
+          return { ...fakeWechat };
+        },
+        async wechatQrStart() {
+          fakeWechatQrActive = true;
+          fakeWechatQrPolls = 0;
+          return { qrUrl: "https://weixin.example.test/qr", qrToken: "fake-qr" };
+        },
+        async wechatQrPoll(qrToken: string) {
+          if (!fakeWechatQrActive || qrToken !== "fake-qr") throw new Error("no active QR login session");
+          fakeWechatQrPolls += 1;
+          if (fakeWechatQrPolls < 2) return { status: "waiting" as const };
+          fakeWechatQrActive = false;
+          fakeWechat = { ...fakeWechat, status: "connected", pairingCode: "654321" };
+          pushWechat();
+          return { status: "connected" as const, accountId: "fake-wechat-bot" };
+        },
+        async wechatDisconnect() {
+          fakeWechatQrActive = false;
+          fakeWechat = { status: "unlinked", pairingCode: undefined, pairedCount: 0, boundPersonaId: undefined };
+          pushWechat();
+          return { ok: true };
+        },
+        async wechatPairReset() {
+          fakeWechat.pairingCode = "123456";
+          pushWechat();
+          return { pairingCode: fakeWechat.pairingCode, expiresAt: Date.now() + 600_000, rotation: 2 };
+        },
+        async wechatBindPersona(personaId: string) {
+          fakeWechat.boundPersonaId = personaId;
+          pushWechat();
+          return { ok: true };
+        },
+        async send() {
+          if (options.presetKickoffFail) throw new Error("kickoff send failed");
+          return { queued: true };
+        },
         async importPersona(input: PersonaImportInput) {
           const key = `${input.source}:${input.sourceId}`;
           // The scripted failure: this one bot's write fails, the others still land.
@@ -2487,6 +2716,100 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
         async installCli() {
           return "/Users/pip/.local/bin/pipix";
         },
+        async listGroups() {
+          return fakeGroups.map(cloneGroup);
+        },
+        async readGroup(id: string, limit = 50) {
+          const group = requireFakeGroup(id);
+          return { ...cloneGroup(group), messages: group.messages.slice(-Math.max(1, Math.min(limit, 200))).map((m) => ({ ...m })) };
+        },
+        async createGroup(input: { name: string; memberPersonaIds: string[]; defaultPersonaId?: string }) {
+          const memberPersonaIds = cleanFakeMemberIds(input.memberPersonaIds);
+          for (const personaId of memberPersonaIds) {
+            if (!fakePersonaOf(personaId)) throw new Error(`no such Super Agent "${personaId}"`);
+          }
+          const now = Date.now();
+          const group: GroupRecord = {
+            id: `g_fake_${++fakeGroupSeq}`,
+            name: input.name.replace(/\s+/g, " ").trim(),
+            memberPersonaIds,
+            defaultPersonaId: input.defaultPersonaId && memberPersonaIds.includes(input.defaultPersonaId) ? input.defaultPersonaId : memberPersonaIds[0],
+            createdAt: now,
+            updatedAt: now,
+            unreadCount: 0,
+            messages: [],
+          };
+          if (!group.name) throw new Error("group name is required");
+          fakeGroups.push(group);
+          daemonCallbacks?.onGroupUpdate?.(cloneGroup(group));
+          return cloneGroup(group);
+        },
+        async updateGroup(id: string, patch: { name?: string; memberPersonaIds?: string[]; defaultPersonaId?: string }) {
+          const group = requireFakeGroup(id);
+          if (patch.name !== undefined) {
+            const name = patch.name.replace(/\s+/g, " ").trim();
+            if (!name) throw new Error("group name is required");
+            group.name = name;
+          }
+          if (patch.memberPersonaIds !== undefined) {
+            group.memberPersonaIds = cleanFakeMemberIds(patch.memberPersonaIds);
+            for (const personaId of group.memberPersonaIds) {
+              if (!fakePersonaOf(personaId)) throw new Error(`no such Super Agent "${personaId}"`);
+            }
+            if (!group.memberPersonaIds.includes(group.defaultPersonaId)) group.defaultPersonaId = group.memberPersonaIds[0];
+          }
+          if (patch.defaultPersonaId !== undefined) {
+            if (!group.memberPersonaIds.includes(patch.defaultPersonaId)) throw new Error("defaultPersonaId must be a member");
+            group.defaultPersonaId = patch.defaultPersonaId;
+          }
+          group.updatedAt = Date.now();
+          daemonCallbacks?.onGroupUpdate?.(cloneGroup(group));
+          return cloneGroup(group);
+        },
+        async deleteGroup(id: string) {
+          const index = fakeGroups.findIndex((group) => group.id === id);
+          if (index < 0) throw new Error("group not found");
+          fakeGroups.splice(index, 1);
+          daemonCallbacks?.onGroupDeleted?.(id);
+        },
+        async sendGroupMessage(id: string, text: string, opts?: { mentions?: string[]; attachments?: string[] }) {
+          const group = requireFakeGroup(id);
+          const body = String(text || "");
+          if (!body.trim()) throw new Error("message is empty");
+          const targetPersonaId = routeFakeGroup(group, opts?.mentions);
+          const target = fakePersonaOf(targetPersonaId);
+          if (!target) throw new Error(`no such Super Agent "${targetPersonaId}"`);
+          const userMessage = appendFakeGroupMessage(group, { role: "user", text: body, mentions: opts?.mentions, attachments: opts?.attachments });
+          pushGroupMessage(group, userMessage);
+          group.respondingPersonaId = targetPersonaId;
+          group.respondingState = "working";
+          pushGroupActivity(group);
+          const replyText = `${target.title} here — I received “${body.length > 140 ? `${body.slice(0, 140)}…` : body}”.`;
+          setTimeout(() => {
+            if (!fakeGroupById(group.id)) return;
+            const reply = appendFakeGroupMessage(group, {
+              role: "assistant",
+              senderPersonaId: targetPersonaId,
+              senderName: target.title,
+              text: replyText,
+            });
+            group.lastActivePersonaId = targetPersonaId;
+            group.lastActiveAt = Date.now();
+            group.unreadCount += 1;
+            group.updatedAt = Date.now();
+            group.respondingPersonaId = undefined;
+            group.respondingState = undefined;
+            pushGroupMessage(group, reply);
+            pushGroupActivity(group);
+          }, 20);
+          return { targetPersonaId };
+        },
+        async markGroupRead(id: string) {
+          const group = requireFakeGroup(id);
+          group.unreadCount = 0;
+          group.updatedAt = Date.now();
+          pushGroupActivity(group);
+        },
         close() {},
       };
       for (const s of daemonSessions.values()) {
@@ -2498,6 +2821,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
         }
       }
       pushTriggers();
+      pushWechat();
       return client as unknown as DaemonClient;
     },
     listSessions: async (cwd) => byWorkspace[cwd] ?? sessions,

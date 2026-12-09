@@ -203,3 +203,169 @@ test("a page beginning exactly on a line start keeps that line", async (t) => {
   assert.deepEqual(shown.map(keyOf), messages.slice(0, shown.length).map(keyOf), "pages join without a gap or a repeat, back to Line 1");
   assert.equal(keyOf(shown[0]), keyOf(messages[0]), "the file's very first message is the last page's first one");
 });
+
+test("paging past consecutive multi-megabyte images uses original UTF-8 offsets and cache-backed media", async (t) => {
+  const tmp = tempDir("pipi-tail-giant-");
+  const homeDir = path.join(tmp, "home");
+  const file = path.join(tmp, "media.pipi-agent.jsonl");
+  const header = JSON.stringify({ type: "pipi_external_session", version: 2, driver: "acp", id: "media", cwd: tmp });
+  const image = Buffer.alloc(4 * 1024 * 1024, 0xfe);
+  const base64 = image.toString("base64");
+  const disk = [header];
+  const starts = new Map();
+  const originalLengths = new Map();
+  let bytes = Buffer.byteLength(header) + 1;
+  const add = (role, content) => {
+    const timestamp = disk.length;
+    const raw = JSON.stringify({ type: "message", message: { role, timestamp, content } });
+    starts.set(timestamp, bytes);
+    originalLengths.set(timestamp, Buffer.byteLength(raw));
+    bytes += Buffer.byteLength(raw) + 1;
+    disk.push(raw);
+  };
+  for (let turn = 0; turn < 18; turn++) {
+    add("user", `第 ${turn} 轮`);
+    if (turn === 3 || turn === 4) {
+      add("assistant", [{ type: "image", mimeType: "image/png", data: base64 }]);
+    } else {
+      add("assistant", [{ type: "text", text: `答 ${turn}` }]);
+    }
+  }
+  fs.writeFileSync(file, disk.join("\n") + "\n");
+  const { client, call } = await openDaemon(homeDir);
+  t.after(() => {
+    client.close();
+    try { process.kill(JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid, "SIGTERM"); } catch {}
+  });
+
+  let head;
+  const shown = [];
+  do {
+    const { read, snap } = await readPage(call, file, head, { maxBytes: 256 * 1024, minTurns: 4 });
+    assert.equal(read.endOffsetBytes, head ?? bytes, "projecting media never reads past the page cut");
+    assert.equal(read.mtimeMs, fs.statSync(file).mtimeMs);
+    assert.ok(Buffer.byteLength(read.tailText) < 256 * 1024, "inline media does not cross the client boundary");
+    if (read.lineBytes) {
+      const rows = read.tailText.trimEnd().split("\n").map((row) => JSON.parse(row).message);
+      assert.deepEqual(read.lineBytes, rows.map((m) => originalLengths.get(m.timestamp)));
+      for (const row of rows) {
+        const media = row.content?.[0];
+        if (media?.type !== "image") continue;
+        assert.equal(media.data, undefined);
+        assert.deepEqual(fs.readFileSync(media.cachePath), image);
+      }
+    }
+    assert.ok(snap?.messages.length);
+    if (snap.truncatedHead) assert.equal(snap.headOffsetBytes, starts.get(snap.messages[0].timestamp));
+    shown.unshift(...snap.messages.map((m) => m.timestamp));
+    assert.ok(snap.headOffsetBytes < (head ?? bytes));
+    head = snap.headOffsetBytes;
+  } while (head);
+  assert.deepEqual(shown, [...starts.keys()]);
+});
+
+test("a sub-4MB final media line is externalized whole and a bounded 12-turn tail matches the canonical turn window", async (t) => {
+  const tmp = tempDir("pipi-tail-sub4mb-");
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const file = path.join(workDir, "media-tail.pipi-agent.jsonl");
+  const head = { type: "session", version: 1, id: "media-tail", timestamp: "2026-01-01T00:00:00.000Z", cwd: workDir };
+  const entries = [JSON.stringify(head)];
+  const messages = [];
+  for (let turn = 0; turn < 13; turn++) {
+    const user = { role: "user", content: [{ type: "text", text: `turn ${turn} question ${"context ".repeat(40)}` }], timestamp: turn * 10 + 1, turnStart: true };
+    const assistant = { role: "assistant", content: [{ type: "text", text: `turn ${turn} answer ${"detail ".repeat(80)}` }], stopReason: "stop", timestamp: turn * 10 + 2 };
+    messages.push(user, assistant);
+    entries.push(JSON.stringify({ type: "message", id: `u${turn}`, parentId: turn ? `a${turn - 1}` : null, message: user }));
+    entries.push(JSON.stringify({ type: "message", id: `a${turn}`, parentId: `u${turn}`, message: assistant }));
+  }
+  const png = Buffer.alloc(Math.floor(3.59 * 1024 * 1024 / 4) * 3, 0x61).toString("base64");
+  const screenshot = { role: "user", content: [{ type: "text", text: "final screenshot" }, { type: "image", data: png, mimeType: "image/png" }], timestamp: 10_000, turnStart: true };
+  messages.push(screenshot);
+  const finalLine = JSON.stringify({ type: "message", id: "shot", parentId: "a12", message: screenshot });
+  entries.push(finalLine);
+  const rawLines = entries.map((line) => `${line}\n`);
+  fs.writeFileSync(file, rawLines.join(""));
+  assert.ok(Buffer.byteLength(finalLine) > 256 * 1024 && Buffer.byteLength(finalLine) < 4 * 1024 * 1024, "the fixture is the live sub-4MB shape");
+
+  const { client, call } = await openDaemon(homeDir);
+  t.after(() => {
+    client.close();
+    try {
+      const inst = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8"));
+      process.kill(inst.pid, "SIGTERM");
+    } catch {}
+  });
+
+  const read = await call("read_file_tail", { path: file, maxBytes: 256 * 1024, minTurns: 12 });
+  assert.ok(read.tailText.length > 0, "the tail is never empty merely because its final media line exceeds the byte window");
+  assert.ok(!read.tailText.includes(png.slice(0, 4096)), "inline image bytes are externalized");
+  assert.ok(Array.isArray(read.lineBytes), "projected lines carry their original byte lengths");
+  const finalIndex = read.lineBytes.length - 1;
+  assert.equal(read.lineBytes[finalIndex], Buffer.byteLength(finalLine), "the projected media line keeps its exact original lineBytes");
+  assert.ok(Buffer.byteLength(read.tailText) < 1024 * 1024, "the IPC payload stays bounded");
+
+  const snap = parseSessionTailSnapshot(read, { minTurns: 12, keepBackgroundTools: true });
+  assert.ok(snap?.messages.length, "the bounded disk tail parses");
+  const canonical = messages.slice(4, 26).concat([screenshot]);
+  const keyLoose = (message) => `${message.role}:${message.timestamp}:${String(message.content?.[0]?.text ?? "")}`;
+  assert.deepEqual(snap.messages.map(keyLoose), canonical.map(keyLoose), "the bounded disk tail is the get_messages(tailTurns:12) turn window");
+});
+
+test("bounded multi-turn tail reads cap projected IPC bytes instead of expanding without limit", async (t) => {
+  const tmp = tempDir("pipi-tail-cap-");
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const file = path.join(workDir, "large.jsonl");
+  const head = { type: "session", version: 3, id: "large", timestamp: 1, cwd: workDir };
+  const lines = [JSON.stringify(head)];
+  const filler = "x".repeat(880 * 1024);
+  for (let turn = 0; turn < 15; turn++) {
+    lines.push(JSON.stringify({ type: "message", id: `u${turn}`, parentId: turn ? `a${turn - 1}` : null, message: { role: "user", content: [{ type: "text", text: `turn ${turn}` }], timestamp: turn * 10 } }));
+    lines.push(JSON.stringify({ type: "message", id: `a${turn}`, parentId: `u${turn}`, message: { role: "assistant", content: [{ type: "text", text: filler }], stopReason: "stop", timestamp: turn * 10 + 1 } }));
+  }
+  fs.writeFileSync(file, `${lines.join("\n")}\n`);
+  assert.ok(fs.statSync(file).size > 10 * 1024 * 1024, "the fixture exceeds ten megabytes");
+
+  const { client, call } = await openDaemon(homeDir);
+  t.after(() => {
+    client.close();
+    try {
+      const inst = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8"));
+      process.kill(inst.pid, "SIGTERM");
+    } catch {}
+  });
+  const read = await call("read_file_tail", { path: file, maxBytes: 256 * 1024, minTurns: 12 });
+  assert.ok(Buffer.byteLength(read.tailText, "utf8") <= 4 * 1024 * 1024, `projected IPC payload stayed bounded (${Buffer.byteLength(read.tailText, "utf8")})`);
+  assert.ok(read.tailText.length > 0);
+});
+
+test("a malformed historical JSONL line does not crash a bounded multi-turn tail read", async (t) => {
+  const tmp = tempDir("pipi-tail-corrupt-");
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const file = path.join(workDir, "corrupt.jsonl");
+  const head = { type: "session", version: 3, id: "corrupt", timestamp: 1, cwd: workDir };
+  const lines = [JSON.stringify(head)];
+  for (let turn = 0; turn < 20; turn++) {
+    lines.push(JSON.stringify({ type: "message", id: `u${turn}`, parentId: turn ? `a${turn - 1}` : null, message: { role: "user", content: [{ type: "text", text: `turn ${turn} ${"padding".repeat(2600)}` }], timestamp: turn * 10 } }));
+    lines.push(JSON.stringify({ type: "message", id: `a${turn}`, parentId: `u${turn}`, message: { role: "assistant", content: [{ type: "text", text: "ok" }], stopReason: "stop", timestamp: turn * 10 + 1 } }));
+    if (turn === 12) lines.push('{"type":"message","id":"torn","parentId":"a12","message":');
+  }
+  fs.writeFileSync(file, `${lines.join("\n")}\n`);
+  assert.ok(fs.statSync(file).size > 256 * 1024, "the malformed line lies in a file larger than one switch read");
+
+  const { client, call } = await openDaemon(homeDir);
+  t.after(() => {
+    client.close();
+    try {
+      const inst = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8"));
+      process.kill(inst.pid, "SIGTERM");
+    } catch {}
+  });
+  const read = await call("read_file_tail", { path: file, maxBytes: 256 * 1024, minTurns: 12 });
+  assert.ok(read.tailText.includes("turn 19"), "the newest valid history still came back");
+});

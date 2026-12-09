@@ -32,7 +32,7 @@ export type TriggerSource =
   | { type: "session"; events?: SessionEventKind[]; agentId?: string; cwd?: string; personaId?: string; parentId?: string };
 
 export type TriggerTarget =
-  | { type: "persona"; personaId?: string; agent?: string }
+  | { type: "persona"; personaId?: string; agent?: string; runtimeMode?: RuntimeMode }
   | { type: "session"; sessionId: string }
   | { type: "spawn"; agent: string; cwd: string; title?: string; worktree?: boolean; model?: string; thinking?: string; runtimeMode?: RuntimeMode };
 

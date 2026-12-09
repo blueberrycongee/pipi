@@ -67,6 +67,7 @@ import { codeType, readingType, uiHeight, uiRowHeight, uiType } from "../ui/typo
 import { FOLLOW_THRESHOLD, footOf, HORIZON_GAP, INPUT_WINDOW_MS, RELEASE_SETTLE_MS, ScrollToBottomPill, type ScrollMode, UPWARD_GUARD_MS } from "./chat-scroll";
 import { Composer, type ComposerStore } from "./Composer";
 import { DocEditor } from "./DocEditor";
+import { GroupChat } from "./GroupChat";
 import { isKnownMissingPath, MediaStreamContext } from "./Media";
 import { allocateProseConversation, evictProseConversation, pipBubbleRows, ProseBlock, proseRows, type ProseRow } from "./Prose";
 import { TranscriptRow, type ChatRow } from "./Rows";
@@ -279,6 +280,8 @@ function SplitDragGhost(props: { drag: () => SplitDragState; exiting: () => bool
     >
       {d.target.kind === "doc" ? (
         <Icon name="file" size={13} tone="foreground" class="shrink-0" />
+      ) : d.target.kind === "group" ? (
+        <Icon name="agents" size={13} tone="foreground" class="shrink-0" />
       ) : d.agentId ? (
         <AgentLogo id={d.agentId} size={13} tone="foreground" />
       ) : (
@@ -1251,7 +1254,7 @@ function SplitChatView(props: { chat: SplitChatController; proseBucket: number }
     lastY = y;
     lastDistance = distance;
     lastMax = max;
-    distanceFromEnd.set(distance);
+    if (Math.round(distance) !== Math.round(untracked(distanceFromEnd))) distanceFromEnd.set(distance);
     if (untracked(scrollMode) === "horizon") checkHorizon();
 
     if (endSettlePasses > 0) {
@@ -1964,6 +1967,8 @@ export function SplitPane() {
             <View class="relative min-h-0 flex-1">
               {target().kind === "doc" ? (
                 <DocEditor path={(target() as Extract<SplitTarget, { kind: "doc" }>).path} pane="split" />
+              ) : target().kind === "group" ? (
+                <GroupChat groupId={(target() as Extract<SplitTarget, { kind: "group" }>).groupId} pane="split" />
               ) : (
                 <If when={chat()}>{(c) => (proseBucket() !== undefined ? <SplitChatView chat={c()} proseBucket={proseBucket()!} /> : null)}</If>
               )}

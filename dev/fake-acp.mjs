@@ -139,6 +139,37 @@ function idle(sessionId, u) {
 }
 
 function backgroundTurn(sessionId, text) {
+  if (/open-prompt-quiet/i.test(text)) {
+    // Models agy holding `session/prompt` open WITHOUT any bridge-tracked background
+    // tool (e.g. inherited background task or slow prompt return) after emitting
+    // completed prose + `usage_update`.
+    update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "First reply while prompt stays open." } });
+    update(sessionId, { sessionUpdate: "usage_update", used: 9000, size: 1048576 });
+    return new Promise((resolve) => {
+      setTimeout(() => {
+        update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Second reply before end_turn." } });
+        update(sessionId, { sessionUpdate: "usage_update", used: 9500, size: 1048576 });
+        resolve("end_turn");
+      }, WAKE_MS);
+    });
+  }
+  if (/open-prompt/i.test(text)) {
+    // Models agy >= 1.5.26 holding `session/prompt` open while a background
+    // command runs and still emitting `agent_message_chunk` + `usage_update`
+    // for completed prose before the background command finishes.
+    const job1 = `bg_${seq++}`;
+    update(sessionId, { sessionUpdate: "tool_call", toolCallId: job1, title: "job 1", kind: "execute", status: "in_progress", rawInput: { CommandLine: "job 1", WaitMsBeforeAsync: 5000 } });
+    update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Running checks, waiting on background job." } });
+    update(sessionId, { sessionUpdate: "usage_update", used: 9000, size: 1048576 });
+    return new Promise((resolve) => {
+      setTimeout(() => {
+        update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: job1, status: "completed", content: [{ type: "content", content: { type: "text", text: "job 1 done" } }] });
+        update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Checks finished and fixed." } });
+        update(sessionId, { sessionUpdate: "usage_update", used: 9500, size: 1048576 });
+        resolve("end_turn");
+      }, WAKE_MS);
+    });
+  }
   if (/ask-chat/i.test(text)) {
     const job1 = `bg_${seq++}`;
     const askId = `call_ask_${seq++}`;
@@ -473,6 +504,12 @@ async function runTurn(sessionId, text) {
     return "end_turn";
   }
   if (AGY && /ask form/i.test(text)) {
+    if (/ordered wave/i.test(text)) {
+      const ids = ["wave-1", "wave-2"];
+      update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Checking both." } });
+      for (const id of ids) update(sessionId, { sessionUpdate: "tool_call", toolCallId: id, title: "bash", kind: "execute", status: "in_progress" });
+      for (const id of ids.reverse()) update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: id, status: "completed" });
+    }
     const toolCallId = `call_${seq++}`;
     update(sessionId, { sessionUpdate: "tool_call", toolCallId, title: "Run ask_question", kind: "other", status: "in_progress" });
     const id = clientReqId++;

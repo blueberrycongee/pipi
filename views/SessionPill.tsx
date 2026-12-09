@@ -759,7 +759,7 @@ export function SessionPill(props: {
         <If when={!isSplit && !renaming && tabCount() > 1}>
           <View
             testID="session-pill-tab-count"
-            class="shrink-0 flex-row items-center gap-1 rounded-full bg-muted/75 px-1.5 py-0.5"
+            class="pointer-events-none absolute opacity-0 shrink-0 flex-row items-center gap-1 rounded-full bg-muted/75 px-1.5 py-0.5"
           >
             <Text class={`${uiType("2xs")} font-medium tabular-nums text-muted-foreground`}>{tabCount()}</Text>
             <If when={otherTabWorking()}>

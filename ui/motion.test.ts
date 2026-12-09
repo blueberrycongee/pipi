@@ -200,6 +200,55 @@ test("an indicator that never showed holds no native node, and its first show en
   await wait(200);
 });
 
+test("a hidden indicator catches up without allocating or replaying its transition", async () => {
+  const shown = signal(false);
+  const visible = signal(false);
+  const nodes = () => _lazyAnimatedAllocationsForProbe("presence");
+  const before = nodes();
+  const motion = presenceMotion(shown, { visible });
+
+  shown.set(true);
+  await wait(16);
+  expect(motion.mounted()).toBe(false);
+  expect(nodes()).toBe(before);
+
+  visible.set(true);
+  await wait(16);
+  expect(motion.mounted()).toBe(true);
+  expect(nodes()).toBe(before + 2);
+
+  visible.set(false);
+  shown.set(false);
+  await wait(16);
+  expect(motion.mounted()).toBe(false);
+  expect(nodes()).toBe(before + 2);
+
+  visible.set(true);
+  await wait(16);
+  expect(motion.mounted()).toBe(false);
+  expect(nodes()).toBe(before + 2);
+});
+
+test("status words changing on a hidden surface snap once and allocate no glide channels", async () => {
+  const words = signal("Thinking");
+  const active = signal(false);
+  const nodes = () => _lazyAnimatedAllocationsForProbe("rolling-text");
+  const before = nodes();
+
+  RollingText({ text: words, active, class: "truncate text-muted-foreground" });
+  words.set("Reading file.ts");
+  await wait(16);
+  expect(nodes()).toBe(before);
+
+  active.set(true);
+  await wait(16);
+  expect(nodes()).toBe(before);
+
+  words.set("Writing the answer");
+  await wait(16);
+  expect(nodes()).toBe(before + 2);
+});
+
 test("a settled status word keeps no glide channels; discrete mode allocates 2 and paced mode allocates 4", async () => {
   const words = signal("Thinking");
   const rowId = signal("row-a");

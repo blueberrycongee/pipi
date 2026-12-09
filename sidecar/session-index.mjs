@@ -62,13 +62,14 @@ const MESSAGE_PREFIX = Buffer.from('{"type":"message"');
 const TYPE_MARKER = Buffer.from('"type"');
 const SESSION_INFO_MARKER = Buffer.from('"session_info"');
 const MESSAGE_MARKER = Buffer.from('"message"');
-const MESSAGE_LINE_PREFIX = Buffer.from('\n{"type":"message"');
-const SESSION_INFO_LINE = Buffer.from('\n{"type":"session_info"');
+const SESSION_INFO_PREFIX = Buffer.from('{"type":"session_info"');
+const LIST_HEAD_BYTES = 64 * 1024;
 const TIMESTAMP_MARKER = Buffer.from('"timestamp"');
 const ROLE_USER_MARKER = Buffer.from('"role":"user"');
 
-const clip = (text) => (text.length > 240 ? `${detachString(text.slice(0, 240))}…` : text);
+const clip = (text) => detachString(text.length > 240 ? `${text.slice(0, 240)}…` : text);
 const clipTo = (text, at) => (text.length > at ? `${detachString(text.slice(0, at))}…` : text);
+const clipDetached = (text, at) => detachString(text.length > at ? `${text.slice(0, at)}…` : text);
 
 export function indexPath() {
   return path.join(pipiStateDir(), "pipi-session-index.json");
@@ -247,14 +248,12 @@ function hashBytes(bytes) {
 }
 
 /** Byte-boundary facts an append-only rescan needs; anything missing or mismatched means a full scan. */
-function stampScan(entry, raw, stat) {
-  const firstBreak = raw.indexOf(0x0a);
-  const header = firstBreak < 0 ? raw : raw.subarray(0, firstBreak);
+function stampScan(entry, scan, stat) {
   entry.scanFormat = SCAN_FORMAT;
-  entry.scannedSize = raw.length;
-  entry.scanLineEnd = raw.length === 0 || raw[raw.length - 1] === 0x0a;
-  entry.headerBytes = header.length;
-  entry.headerHash = hashBytes(header);
+  entry.scannedSize = scan.bytes;
+  entry.scanLineEnd = scan.bytes === 0 || scan.lastByte === 0x0a;
+  entry.headerBytes = scan.headerBytes;
+  entry.headerHash = scan.headerHash;
   entry.dev = stat.dev;
   entry.ino = stat.ino;
 }
@@ -364,7 +363,7 @@ function foldRecord(entry, record, isPi, unread) {
   // last-message time (`modified` — not the file's mtime, which non-message
   // rewrites also advance).
   if (isPi) {
-    if (record.type === "session_info" && record.name) entry.name = record.name;
+    if (record.type === "session_info" && record.name) entry.name = detachString(record.name);
     if (record.type === "message") {
       entry.messageCount++;
       if (!entry.firstMessage && record.message?.role === "user") {
@@ -482,7 +481,7 @@ function titleScanText(message) {
 function clippedTitle(text) {
   const title = typeof text === "string" ? clipTo(titleWords(text).replace(/\s+/g, " ").trim(), 48) : "";
   if (!title) return undefined;
-  return typeof text === "string" && text.length >= 4096 ? detachString(title) : title;
+  return detachString(title);
 }
 
 function newReadIndex() {
@@ -510,7 +509,7 @@ function foldReadIndex(index, record, offset, length, state) {
     const text = userTextOf(message.content);
     const cleaned = typeof text === "string" ? titleWords(text) : undefined;
     if (typeof cleaned === "string" && cleaned.trim()) {
-      index.summary = clipTo(cleaned, 120);
+      index.summary = clipDetached(cleaned, 120);
       index.summaryFound = true;
     }
   }
@@ -544,16 +543,166 @@ function foldReadIndex(index, record, offset, length, state) {
   }
 }
 
-/** LF-only line cursor over a byte buffer (INV-13): a line ends at 0x0a, nowhere else. */
-function* byteLines(bytes) {
-  let offset = 0;
-  while (offset < bytes.length) {
-    const newline = bytes.indexOf(0x0a, offset);
-    const end = newline < 0 ? bytes.length : newline;
-    yield { buf: bytes.subarray(offset, end), offset };
-    if (newline < 0) break;
-    offset = newline + 1;
+// Transcript scans use one fixed window per file. Lines contained in that window
+// are exposed as zero-copy subviews valid only until their callback returns; a
+// line crossing the window is assembled into its own bounded line allocation.
+const STREAM_SCAN_CHUNK_BYTES = 128 * 1024;
+
+/**
+ * LF-only streaming line cursor over an open file (INV-13): a line ends at
+ * 0x0a, nowhere else, and byte offsets are absolute positions in the file.
+ * Returns `undefined` when a read fails; callback errors propagate unchanged.
+ */
+async function streamJsonlLines(handle, { start = 0, end = Number.POSITIVE_INFINITY, onLine } = {}) {
+  const first = Math.max(0, Number(start) || 0);
+  const limit = Number.isFinite(end) ? Math.max(first, end) : Number.POSITIVE_INFINITY;
+  const chunk = Buffer.allocUnsafe(STREAM_SCAN_CHUNK_BYTES);
+  let position = first;
+  let lineStart = first;
+  let bytes = 0;
+  let lastByte;
+  let parts = [];
+  let partsLength = 0;
+
+  const copyPiece = (source, from, to) => {
+    const length = to - from;
+    if (length <= 0) return;
+    const piece = Buffer.allocUnsafe(length);
+    source.copy(piece, 0, from, to);
+    parts.push(piece);
+    partsLength += length;
+  };
+
+  const takeLine = (source, from, to) => {
+    if (partsLength === 0) return source.subarray(from, to);
+    copyPiece(source, from, to);
+    const line = parts.length === 1 ? parts[0] : Buffer.concat(parts, partsLength);
+    parts = [];
+    partsLength = 0;
+    return line;
+  };
+
+  while (position < limit) {
+    const wanted = Math.min(chunk.length, limit - position);
+    let bytesRead = 0;
+    try {
+      ({ bytesRead } = await handle.read(chunk, 0, wanted, position));
+    } catch {
+      return undefined;
+    }
+    if (!bytesRead) break;
+    const base = position;
+    position += bytesRead;
+    bytes += bytesRead;
+    lastByte = chunk[bytesRead - 1];
+    let cursor = 0;
+    while (cursor < bytesRead) {
+      const newline = chunk.indexOf(0x0a, cursor);
+      if (newline < 0 || newline >= bytesRead) break;
+      const buf = takeLine(chunk, cursor, newline);
+      const offset = lineStart;
+      lineStart = base + newline + 1;
+      cursor = newline + 1;
+      await onLine({ buf, offset });
+    }
+    if (cursor < bytesRead) copyPiece(chunk, cursor, bytesRead);
   }
+  if (partsLength > 0) {
+    const buf = parts.length === 1 ? parts[0] : Buffer.concat(parts, partsLength);
+    await onLine({ buf, offset: lineStart });
+  }
+  return { bytes, lastByte, endPosition: position };
+}
+
+/**
+ * Backward LF-only line cursor over a byte range.  It exists for the sparse
+ * "last valid record" lookups that used to be reverse byte searches over a
+ * whole-file buffer: candidates are still materialized one line at a time,
+ * while the fixed read window moves backward.  `onLine` may return true to stop.
+ */
+async function streamJsonlLinesReverse(handle, { start = 0, end = 0, onLine } = {}) {
+  const first = Math.max(0, Number(start) || 0);
+  const limit = Math.max(first, Number(end) || 0);
+  if (limit <= first) return { bytes: 0, stopped: false };
+  const chunk = Buffer.allocUnsafe(STREAM_SCAN_CHUNK_BYTES);
+  let parts = [];
+  let partsLength = 0;
+
+  const prependPiece = (source, from, to) => {
+    const length = to - from;
+    if (length <= 0) return;
+    const piece = Buffer.allocUnsafe(length);
+    source.copy(piece, 0, from, to);
+    parts.unshift(piece);
+    partsLength += length;
+  };
+
+  const takeParts = () => {
+    const line = parts.length === 1 ? parts[0] : Buffer.concat(parts, partsLength);
+    parts = [];
+    partsLength = 0;
+    return line;
+  };
+
+  const takeFollowingLine = (source, from, to) => {
+    if (partsLength === 0) return source.subarray(from, to);
+    const length = to - from;
+    if (!length) return takeParts();
+    const head = Buffer.allocUnsafe(length);
+    source.copy(head, 0, from, to);
+    const line = Buffer.concat([head, ...parts], length + partsLength);
+    parts = [];
+    partsLength = 0;
+    return line;
+  };
+
+  let rangeEnd = limit;
+  while (rangeEnd > first) {
+    const size = Math.min(chunk.length, rangeEnd - first);
+    const readPosition = rangeEnd - size;
+    let filled = 0;
+    try {
+      while (filled < size) {
+        const { bytesRead } = await handle.read(chunk, filled, size - filled, readPosition + filled);
+        if (!bytesRead) break;
+        filled += bytesRead;
+      }
+    } catch {
+      return undefined;
+    }
+    if (filled !== size) return undefined;
+
+    let segmentEnd = size;
+    let cursor = size - 1;
+    while (cursor >= 0) {
+      const newline = chunk.lastIndexOf(0x0a, cursor);
+      if (newline < 0) break;
+      const from = newline + 1;
+      const lineAtEof = readPosition + newline === limit - 1 && from === segmentEnd && partsLength === 0;
+      if (!lineAtEof) {
+        const buf = takeFollowingLine(chunk, from, segmentEnd);
+        if ((await onLine({ buf, offset: readPosition + from })) === true) return { bytes: limit - first, stopped: true };
+      }
+      segmentEnd = newline;
+      cursor = newline - 1;
+    }
+    if (segmentEnd > 0) prependPiece(chunk, 0, segmentEnd);
+    rangeEnd = readPosition;
+  }
+
+  const buf = partsLength ? takeParts() : Buffer.alloc(0);
+  if ((await onLine({ buf, offset: first })) === true) return { bytes: limit - first, stopped: true };
+  return { bytes: limit - first, stopped: false };
+}
+
+function newScanFacts() {
+  return { lines: 0, headerBytes: 0, headerHash: hashBytes(Buffer.alloc(0)) };
+}
+
+function noteScanLine(facts, buf) {
+  if (facts.lines++ !== 0) return;
+  facts.headerBytes = buf.length;
+  facts.headerHash = hashBytes(buf);
 }
 
 /**
@@ -563,68 +712,83 @@ function* byteLines(bytes) {
  * at all (not cached — a transient failure re-tries next run).
  */
 export async function scanSessionFile(full, stat) {
-  let bytes;
-  try {
-    bytes = await fsp.readFile(full);
-  } catch {
-    return undefined;
-  }
   const entry = blankEntry();
   entry.size = stat.size;
   entry.mtimeMs = stat.mtimeMs;
-  stampScan(entry, bytes, stat);
   entry.scan = "full";
-  const readIndex = bytes.length >= READ_INDEX_MIN_BYTES ? newReadIndex() : undefined;
-  const readState = { userAt: undefined };
+  const facts = newScanFacts();
   let header;
   let headerSeen = false;
+  let headerInvalid = false;
   let isPi = false;
   let isExternal = false;
   let unread = false;
   let nonEmpty = 0;
-  for (const { buf, offset } of byteLines(bytes)) {
-    if (!buf.length) continue;
-    nonEmpty++;
-    if (!headerSeen) {
-      headerSeen = true;
-      try {
-        header = JSON.parse(buf.toString("utf8"));
-      } catch {
-        return entry;
-      }
-      isPi = header?.type === "session";
-      isExternal = header?.type === "pipi_external_session";
-      if (!isPi && !isExternal) return entry;
-      entry.kind = isPi ? "pi" : "external";
-      entry.agent = isPi ? "pi" : header.agentId || header.driver || undefined;
-      entry.id = header.id || path.basename(full, ".jsonl").replace(/\.pipi-agent$/, "");
-      // Before version 2 an external session's messages carried a running total, not their own usage.
-      unread = isExternal && (typeof header.version === "number" ? header.version : 1) < 2;
-      entry.scanUsageUnread = unread;
-      if (isPi) {
-        entry.created = Date.parse(header.timestamp || "") || stat.birthtimeMs || Date.now();
-        entry.modified = Date.parse(header.timestamp || "") || 0;
-        entry.firstMessage = "";
-      } else {
-        entry.created = header.created || Date.now();
-        entry.modified = 0;
-        entry.name = header.name;
-        entry.firstMessage = clip(titleWords(String(header.firstMessage ?? "")));
-      }
-      continue;
-    }
-    let record;
-    try {
-      record = JSON.parse(buf.toString("utf8"));
-    } catch {
-      continue;
-    }
-    foldRecord(entry, record, isPi, unread);
-    if (readIndex) foldReadIndex(readIndex, record, offset, buf.length, readState);
+  // Fold the ring regardless of size and publish it only when the scanned byte
+  // count crosses the threshold: the old whole-file reader decided from the
+  // bytes it actually read, not from the earlier stat snapshot.
+  const readIndex = newReadIndex();
+  const readState = { userAt: undefined };
+  const handle = await fsp.open(full, "r").catch(() => undefined);
+  if (!handle) return undefined;
+  let scanned;
+  try {
+    scanned = await streamJsonlLines(handle, {
+      onLine: ({ buf, offset }) => {
+        noteScanLine(facts, buf);
+        if (!buf.length) return;
+        nonEmpty++;
+        if (!headerSeen) {
+          headerSeen = true;
+          try {
+            header = JSON.parse(buf.toString("utf8"));
+          } catch {
+            headerInvalid = true;
+            return;
+          }
+          isPi = header?.type === "session";
+          isExternal = header?.type === "pipi_external_session";
+          if (!isPi && !isExternal) {
+            headerInvalid = true;
+            return;
+          }
+          entry.kind = isPi ? "pi" : "external";
+          entry.agent = isPi ? "pi" : header.agentId || header.driver || undefined;
+          entry.id = header.id || path.basename(full, ".jsonl").replace(/\.pipi-agent$/, "");
+          // Before version 2 an external session's messages carried a running total, not their own usage.
+          unread = isExternal && (typeof header.version === "number" ? header.version : 1) < 2;
+          entry.scanUsageUnread = unread;
+          if (isPi) {
+            entry.created = Date.parse(header.timestamp || "") || stat.birthtimeMs || Date.now();
+            entry.modified = Date.parse(header.timestamp || "") || 0;
+            entry.firstMessage = "";
+          } else {
+            entry.created = header.created || Date.now();
+            entry.modified = 0;
+            entry.name = detachString(header.name);
+            entry.firstMessage = clip(titleWords(String(header.firstMessage ?? "")));
+          }
+          return;
+        }
+        if (headerInvalid) return;
+        let record;
+        try {
+          record = JSON.parse(buf.toString("utf8"));
+        } catch {
+          return;
+        }
+        foldRecord(entry, record, isPi, unread);
+        foldReadIndex(readIndex, record, offset, buf.length, readState);
+      },
+    });
+    if (!scanned) return undefined;
+    stampScan(entry, { ...scanned, headerBytes: facts.headerBytes, headerHash: facts.headerHash }, stat);
+  } finally {
+    await handle.close().catch(() => undefined);
   }
-  if (!headerSeen || (!isPi && !isExternal)) return entry;
-  if (readIndex) {
-    readIndex.scannedSize = bytes.length;
+  if (!headerSeen || headerInvalid) return entry;
+  if (scanned.bytes >= READ_INDEX_MIN_BYTES) {
+    readIndex.scannedSize = scanned.bytes;
     entry.readIndex = readIndex;
   }
   if (isExternal) entry.messageCount = Math.max(0, nonEmpty - 1);
@@ -682,34 +846,27 @@ async function scanAppendedSessionFile(full, stat, prior) {
     if (hashBytes(headerProbe.subarray(0, prior.headerBytes)) !== prior.headerHash) return undefined;
 
     const tailLength = stat.size - prior.scannedSize;
-    const tail = await readBytesAt(handle, tailLength, prior.scannedSize);
-    if (!tail || tail.length === 0 || tail[tail.length - 1] !== 0x0a) return undefined;
+    const finalByte = await readBytesAt(handle, 1, stat.size - 1);
+    if (!finalByte || finalByte[0] !== 0x0a) return undefined;
 
     const isPi = prior.kind === "pi";
     const entry = cloneEntry(prior);
     const fallbackModified = entry.modified;
     entry.modified = Number.isFinite(prior.scanModified) ? prior.scanModified : 0;
     const readState = { userAt: unpackStamp(readIndex?.lastUserAt) };
-    let local = 0;
     let appendedLines = 0;
-    while (local < tail.length) {
-      const newline = tail.indexOf(0x0a, local);
-      const end = newline < 0 ? tail.length : newline;
-      const buf = tail.subarray(local, end);
-      if (buf.length) {
-        let record;
-        try {
-          record = JSON.parse(buf.toString("utf8"));
-        } catch {
-          return undefined;
-        }
+    const scanned = await streamJsonlLines(handle, {
+      start: prior.scannedSize,
+      end: stat.size,
+      onLine: ({ buf, offset }) => {
+        if (!buf.length) return;
+        const record = JSON.parse(buf.toString("utf8"));
         appendedLines++;
         foldRecord(entry, record, isPi, prior.scanUsageUnread === true);
-        if (readIndex) foldReadIndex(readIndex, record, prior.scannedSize + local, buf.length, readState);
-      }
-      if (newline < 0) break;
-      local = newline + 1;
-    }
+        if (readIndex) foldReadIndex(readIndex, record, offset, buf.length, readState);
+      },
+    });
+    if (!scanned || scanned.bytes !== tailLength) return undefined;
     if (!isPi) entry.messageCount = Math.max(0, Number(entry.messageCount) || 0) + appendedLines;
 
     entry.size = stat.size;
@@ -787,153 +944,159 @@ function endsWithObject(buf) {
  * the title `scanFileTitle` would read from the opening user message.
  */
 export async function scanSessionListFile(full, stat) {
-  let bytes;
-  try {
-    bytes = await fsp.readFile(full);
-  } catch {
-    return undefined;
-  }
   const entry = blankEntry();
   entry.size = stat.size;
   entry.mtimeMs = stat.mtimeMs;
-  stampScan(entry, bytes, stat);
   entry.scan = "light";
-
-  const firstBreak = bytes.indexOf(0x0a);
-  const headerEnd = firstBreak < 0 ? bytes.length : firstBreak;
+  const facts = newScanFacts();
   let header;
+  let headerSeen = false;
+  let headerInvalid = false;
+  let isPi = false;
+  let isExternal = false;
+  let nonEmpty = 0;
+  let physicalLine = 0;
+  let count = 0;
+  let lastMessageSeen = false;
+  let lastPiTimestamp;
+  let lastExternalTimestamp;
+  const handle = await fsp.open(full, "r").catch(() => undefined);
+  if (!handle) return undefined;
+  let scanned;
   try {
-    header = JSON.parse(bytes.subarray(0, headerEnd).toString("utf8"));
-  } catch {
-    return entry;
-  }
-  const isPi = header?.type === "session";
-  const isExternal = header?.type === "pipi_external_session";
-  if (!isPi && !isExternal) return entry;
+    scanned = await streamJsonlLines(handle, {
+      onLine: ({ buf, offset }) => {
+        const lineIndex = physicalLine++;
+        noteScanLine(facts, buf);
+        if (lineIndex === 0) {
+          headerSeen = true;
+          if (buf.length) nonEmpty++;
+          try {
+            header = JSON.parse(buf.toString("utf8"));
+          } catch {
+            headerInvalid = true;
+            return;
+          }
+          isPi = header?.type === "session";
+          isExternal = header?.type === "pipi_external_session";
+          if (!isPi && !isExternal) {
+            headerInvalid = true;
+            return;
+          }
 
-  entry.kind = isPi ? "pi" : "external";
-  entry.agent = isPi ? "pi" : header.agentId || header.driver || undefined;
-  entry.id = header.id || path.basename(full, ".jsonl").replace(/\.pipi-agent$/, "");
-  const unread = isExternal && (typeof header.version === "number" ? header.version : 1) < 2;
-  entry.scanUsageUnread = unread;
-  if (isPi) {
-    entry.created = Date.parse(header.timestamp || "") || stat.birthtimeMs || Date.now();
-    entry.modified = Date.parse(header.timestamp || "") || 0;
-    entry.firstMessage = "";
-  } else {
-    entry.created = header.created || Date.now();
-    entry.modified = 0;
-    entry.name = header.name;
-    entry.firstMessage = clip(titleWords(String(header.firstMessage ?? "")));
-  }
+          entry.kind = isPi ? "pi" : "external";
+          entry.agent = isPi ? "pi" : header.agentId || header.driver || undefined;
+          entry.id = header.id || path.basename(full, ".jsonl").replace(/\.pipi-agent$/, "");
+          const unread = isExternal && (typeof header.version === "number" ? header.version : 1) < 2;
+          entry.scanUsageUnread = unread;
+          if (isPi) {
+            entry.created = Date.parse(header.timestamp || "") || stat.birthtimeMs || Date.now();
+            entry.modified = Date.parse(header.timestamp || "") || 0;
+            entry.firstMessage = "";
+          } else {
+            entry.created = header.created || Date.now();
+            entry.modified = 0;
+            entry.name = detachString(header.name);
+            entry.firstMessage = clip(titleWords(String(header.firstMessage ?? "")));
+          }
+          return;
+        }
+        if (!buf.length) return;
+        nonEmpty++;
+        if (headerInvalid) return;
 
-  // The opening user message lives in the first 64 KB; a first turn beyond it
-  // is the one shape where the exact answer is the whole-file fold.
-  const headEnd = Math.min(bytes.length, 64 * 1024);
-  let lineStart = firstBreak < 0 ? bytes.length : firstBreak + 1;
-  while (lineStart < headEnd) {
-    const newline = bytes.indexOf(0x0a, lineStart);
-    const lineEnd = newline < 0 ? bytes.length : newline;
-    const buf = bytes.subarray(lineStart, lineEnd);
-    if (isPi && buf.length && (entry.firstMessage === "" || entry.titleFirstMessage === undefined)) {
-      if (buf.indexOf(ROLE_USER_MARKER) >= 0) {
-        let record;
-        try {
-          record = JSON.parse(buf.toString("utf8"));
-        } catch {}
-        if (record?.type === "message" && record.message?.role === "user") {
-          if (!entry.firstMessage) entry.firstMessage = clip(messageText(record.message));
-          if (entry.titleFirstMessage === undefined) {
-            const title = clippedTitle(titleScanText(record.message));
-            if (title) entry.titleFirstMessage = title;
+        // The opening user message lives in the first 64 KB; a first turn beyond it
+        // is the one shape where the exact answer is the whole-file fold.  A line
+        // counts when it starts inside the window, however long the line itself is.
+        if (isPi && offset < LIST_HEAD_BYTES && (entry.firstMessage === "" || entry.titleFirstMessage === undefined)) {
+          if (buf.indexOf(ROLE_USER_MARKER) >= 0) {
+            let record;
+            try {
+              record = JSON.parse(buf.toString("utf8"));
+            } catch {}
+            if (record?.type === "message" && record.message?.role === "user") {
+              if (!entry.firstMessage) entry.firstMessage = clip(messageText(record.message));
+              if (entry.titleFirstMessage === undefined) {
+                const title = clippedTitle(titleScanText(record.message));
+                if (title) entry.titleFirstMessage = title;
+              }
+            }
           }
         }
-      }
-    }
-    if (newline < 0) break;
-    lineStart = newline + 1;
-  }
-  if (isPi && (!entry.firstMessage || entry.titleFirstMessage === undefined) && bytes.length > headEnd) {
-    const exact = await scanSessionFile(full, stat);
-    if (!exact) return entry;
-    exact.scan = "light";
-    return exact;
-  }
 
-  // The last rename is found from the end, wherever it sits in the file.
-  if (isPi) {
-    let searchEnd = bytes.length;
-    while (searchEnd >= 0) {
-      const at = bytes.lastIndexOf(SESSION_INFO_LINE, searchEnd);
-      if (at < 0) break;
-      const start = at + 1;
-      const newline = bytes.indexOf(0x0a, start);
-      const end = newline < 0 ? bytes.length : newline;
-      try {
-        const record = JSON.parse(bytes.subarray(start, end).toString("utf8"));
-        if (record?.type === "session_info" && record.name) {
-          entry.name = record.name;
-          break;
+        // One byte-line pass counts the canonical Pi record lines; the trailing
+        // `}` check keeps a torn/corrupt last record out of the count, exactly
+        // like JSON.parse, while malformed object-looking rows keep the old count.
+        if (buf.indexOf(MESSAGE_PREFIX) === 0) {
+          if (endsWithObject(buf)) count++;
+          else {
+            try {
+              if (JSON.parse(buf.toString("utf8"))?.type === "message") count++;
+            } catch {}
+          }
         }
-      } catch {}
-      // `lastIndexOf` is inclusive: search strictly before this match next.
-      searchEnd = at - 1;
-    }
-  }
+      },
+    });
+    if (!scanned) return undefined;
+    stampScan(entry, { ...scanned, headerBytes: facts.headerBytes, headerHash: facts.headerHash }, stat);
+    if (!headerSeen || headerInvalid) return entry;
 
-  // One byte pass counts the canonical Pi record lines; the trailing `}` check
-  // keeps a torn/corrupt last record out of the count, exactly like JSON.parse.
-  let count = 0;
-  let at = 0;
-  while ((at = bytes.indexOf(MESSAGE_LINE_PREFIX, at)) !== -1) {
-    const start = at + 1;
-    const newline = bytes.indexOf(0x0a, start);
-    const end = newline < 0 ? bytes.length : newline;
-    if (endsWithObject(bytes.subarray(start, end))) count++;
-    else {
-      try {
-        if (JSON.parse(bytes.subarray(start, end).toString("utf8"))?.type === "message") count++;
-      } catch {}
+    if (isPi && (!entry.firstMessage || entry.titleFirstMessage === undefined) && scanned.bytes > LIST_HEAD_BYTES) {
+      const exact = await scanSessionFile(full, stat);
+      if (!exact) return entry;
+      exact.scan = "light";
+      return exact;
     }
-    at += MESSAGE_LINE_PREFIX.length;
+
+    // The two sparse EOF lookups remain reverse scans: only candidate lines are
+    // parsed, never every message in a multi-megabyte listing pass.
+    let needRename = isPi;
+    let needMessage = true;
+    const reversed = await streamJsonlLinesReverse(handle, {
+      end: scanned.bytes,
+      onLine: ({ buf }) => {
+        if (needRename && buf.indexOf(SESSION_INFO_PREFIX) === 0) {
+          try {
+            const record = JSON.parse(buf.toString("utf8"));
+            if (record?.type === "session_info" && record.name) {
+              entry.name = detachString(record.name);
+              needRename = false;
+            }
+          } catch {}
+        }
+        if (needMessage && buf.indexOf(MESSAGE_PREFIX) === 0) {
+          try {
+            const record = JSON.parse(buf.toString("utf8"));
+            if (record?.type === "message") {
+              lastMessageSeen = true;
+              lastPiTimestamp = record.timestamp;
+              lastExternalTimestamp = record.message?.timestamp;
+              needMessage = false;
+            }
+          } catch {}
+        }
+        return needRename || needMessage ? undefined : true;
+      },
+    });
+    if (!reversed) return undefined;
+  } finally {
+    await handle.close().catch(() => undefined);
   }
 
   let modified = entry.modified;
-  let searchEnd = bytes.length;
-  while (searchEnd >= 0) {
-    const at = bytes.lastIndexOf(MESSAGE_LINE_PREFIX, searchEnd);
-    if (at < 0) break;
-    const start = at + 1;
-    const newline = bytes.indexOf(0x0a, start);
-    const end = newline < 0 ? bytes.length : newline;
-    try {
-      const record = JSON.parse(bytes.subarray(start, end).toString("utf8"));
-      if (record?.type === "message") {
-        if (isPi) {
-          const stamp = Date.parse(record.timestamp || "");
-          if (stamp > modified) modified = stamp;
-        } else {
-          const stamp = record.message?.timestamp;
-          if (typeof stamp === "number" && stamp > modified) modified = stamp;
-        }
-        break;
-      }
-    } catch {}
-    searchEnd = at - 1;
+  if (lastMessageSeen) {
+    if (isPi) {
+      const stamp = Date.parse(lastPiTimestamp || "");
+      if (stamp > modified) modified = stamp;
+    } else {
+      const stamp = lastExternalTimestamp;
+      if (typeof stamp === "number" && stamp > modified) modified = stamp;
+    }
   }
 
   if (isPi) entry.messageCount = count;
   else {
     // External counts every non-header line, usage records included.
-    let nonEmpty = 0;
-    let pos = 0;
-    while (pos <= bytes.length) {
-      const newline = bytes.indexOf(0x0a, pos);
-      const end = newline < 0 ? bytes.length : newline;
-      if (end > pos) nonEmpty++;
-      if (newline < 0) break;
-      pos = newline + 1;
-    }
     entry.messageCount = Math.max(0, nonEmpty - 1);
   }
   entry.scanModified = modified;
@@ -1514,7 +1677,7 @@ async function displayedRecord(message, record, edits, persona, attachments) {
     const text = assistantTextOf(edited.content) ?? "";
     const found = attachments ? await attachments(edited) : [];
     if (text.trim() || found.length) {
-      return { role: "assistant", text: clipTo(text, 4000), ...(found.length ? { attachments: found } : {}) };
+      return { role: "assistant", text: clipDetached(text, 4000), ...(found.length ? { attachments: found } : {}) };
     }
     return undefined;
   }
@@ -1522,7 +1685,7 @@ async function displayedRecord(message, record, edits, persona, attachments) {
     const text = userTextOf(edited.content);
     const found = attachments ? await attachments(edited) : [];
     if ((typeof text === "string" && text.trim() && !text.startsWith("<pipi-message")) || found.length) {
-      return { role: "user", text: clipTo(typeof text === "string" ? text : "", 1000), ...(found.length ? { attachments: found } : {}) };
+      return { role: "user", text: clipDetached(typeof text === "string" ? text : "", 1000), ...(found.length ? { attachments: found } : {}) };
     }
   }
   return undefined;
@@ -1601,63 +1764,66 @@ export async function readSessionFromIndex(file, entry, options = {}) {
  * hold one from an indexed page.
  */
 export async function readSessionFileFull(file, options = {}) {
-  let bytes;
-  try {
-    bytes = await fsp.readFile(file ?? "");
-  } catch {
-    return undefined;
-  }
   const page = options.page === true;
   const limit = Math.max(1, Math.floor(Number(options.limit) || 20));
   const persona = options.persona === true;
   const attachments = options.attachments;
-  const edits = readEdits(file);
   let answer;
-  let firstUser;
+  let summary;
   let count = 0;
   let previousUser;
   const collected = [];
-  for (const { buf, offset } of byteLines(bytes)) {
-    if (!buf.length) continue;
-    let record;
-    try {
-      record = JSON.parse(buf.toString("utf8"));
-    } catch {
-      continue;
-    }
-    if (record?.type !== "message") continue;
-    count++;
-    if (record.message?.role === "user") previousUser = record.message;
-    const message = editSnapshot([previousUser, record.message], edits, persona)[1];
-    if (message?.role === "user" && !firstUser) {
-      const text = userTextOf(message.content);
-      const cleaned = typeof text === "string" ? titleWords(text) : text;
-      if (typeof cleaned === "string" && cleaned.trim()) firstUser = cleaned;
-    }
-    if (message?.role === "assistant" && Array.isArray(message.content)) {
-      const text = assistantTextOf(message.content) ?? "";
-      const found = page && attachments ? await attachments(message) : [];
-      if (text.trim() || found.length) {
-        if (text.trim()) answer = text;
-        if (page) {
-          collected.push({
-            entry: { role: "assistant", text: clipTo(text, 4000), ...(found.length ? { attachments: found } : {}) },
-            o: offset,
-          });
+  const handle = await openForRead(file);
+  if (!handle) return undefined;
+  try {
+    const edits = readEdits(file);
+    const scanned = await streamJsonlLines(handle, {
+      onLine: async ({ buf, offset }) => {
+        if (!buf.length) return;
+        let record;
+        try {
+          record = JSON.parse(buf.toString("utf8"));
+        } catch {
+          return;
         }
-      }
-    } else if (page && message?.role === "user") {
-      const text = userTextOf(message.content);
-      const found = attachments ? await attachments(message) : [];
-      if ((typeof text === "string" && text.trim() && !text.startsWith("<pipi-message")) || found.length) {
-        collected.push({
-          entry: { role: "user", text: clipTo(typeof text === "string" ? text : "", 1000), ...(found.length ? { attachments: found } : {}) },
-          o: offset,
-        });
-      }
-    }
+        if (record?.type !== "message") return;
+        count++;
+        if (record.message?.role === "user") previousUser = record.message;
+        const message = editSnapshot([previousUser, record.message], edits, persona)[1];
+        if (message?.role === "user" && summary === undefined) {
+          const text = userTextOf(message.content);
+          const cleaned = typeof text === "string" ? titleWords(text) : text;
+          if (typeof cleaned === "string" && cleaned.trim()) summary = clipDetached(cleaned, 120);
+        }
+        if (message?.role === "assistant" && Array.isArray(message.content)) {
+          const text = assistantTextOf(message.content) ?? "";
+          const found = page && attachments ? await attachments(message) : [];
+          if (text.trim() || found.length) {
+            if (text.trim()) answer = text;
+            if (page) {
+              collected.push({
+                entry: { role: "assistant", text: clipDetached(text, 4000), ...(found.length ? { attachments: found } : {}) },
+                o: offset,
+              });
+            }
+          }
+        } else if (page && message?.role === "user") {
+          const text = userTextOf(message.content);
+          const found = attachments ? await attachments(message) : [];
+          if ((typeof text === "string" && text.trim() && !text.startsWith("<pipi-message")) || found.length) {
+            collected.push({
+              entry: { role: "user", text: clipDetached(typeof text === "string" ? text : "", 1000), ...(found.length ? { attachments: found } : {}) },
+              o: offset,
+            });
+          }
+        }
+      },
+    });
+    if (!scanned) return undefined;
+  } finally {
+    await handle.close().catch(() => undefined);
   }
-  if (!page) return { answer, summary: clipTo(firstUser ?? "", 120), count };
+  if (!page) return { answer, summary: summary ?? "", count };
   let end = collected.length;
   if (typeof options.before === "number" && Number.isFinite(options.before)) end = Math.min(Math.max(0, Math.floor(options.before)), end);
   else if (Number.isFinite(options.beforeOffset)) end = collected.findIndex((item) => item.o >= options.beforeOffset);
@@ -1665,5 +1831,5 @@ export async function readSessionFileFull(file, options = {}) {
   const start = Math.max(0, end - limit);
   const messages = collected.slice(start, end).map((item) => item.entry);
   const nextCursor = start > 0 ? (Number.isFinite(options.beforeOffset) ? encodeOffset(collected[start].o) : start) : undefined;
-  return { answer, summary: clipTo(firstUser ?? "", 120), count, messages, nextCursor };
+  return { answer, summary: summary ?? "", count, messages, nextCursor };
 }

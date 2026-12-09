@@ -192,11 +192,13 @@ test("creating personal agents keeps each in the top persona area and their work
   expect(app.count("id:sidebar-workspaces >> text:Survey parser options")).toBe(1);
 
   // The creation affordance opens a compact form; a name and optional role become a new persona.
-  await app.press("id:sidebar-persona-add");
+  await app.press("id:sidebar-create");
+  await app.waitFor("id:create-sheet");
+  await app.press("id:create-option-blank");
   await app.waitFor("id:persona-create-form");
   await app.type("id:persona-name-input", "Nova");
   await app.type("id:persona-description-input", "A careful researcher");
-  await app.press("id:persona-create-submit");
+  await app.press("id:create-submit");
   await app.waitUntil(() => app.count("id:persona-create-form") === 0);
   await app.waitFor("id:persona-welcome-avatar");
   expect(app.count("id:persona-header")).toBe(0);
@@ -222,9 +224,11 @@ test("the creation panel picks a coat, preset, image and engine in one pass", as
   const app = await launch({ "harness.pickedImage": wallpaperPicture.url });
   await app.waitFor("text:What are we building?");
 
-  await app.press("id:sidebar-persona-add");
+  await app.press("id:sidebar-create");
+  await app.waitFor("id:create-sheet");
+  await app.press("id:create-option-blank");
   await app.waitFor("id:persona-create-form");
-  expect(app.count("id:persona-create-avatar-preview")).toBe(1);
+  expect(app.count("id:create-preview-avatar")).toBe(1);
   expect(app.count("id:persona-create-coat-picker")).toBe(1);
   expect(app.count("id:persona-engine-claude")).toBe(1);
 
@@ -234,7 +238,7 @@ test("the creation panel picks a coat, preset, image and engine in one pass", as
   await app.press("id:persona-create-upload-image");
   await app.press("id:persona-engine-claude");
   await app.type("id:persona-name-input", "Nova");
-  await app.press("id:persona-create-submit");
+  await app.press("id:create-submit");
   await app.waitUntil(() => app.count("id:persona-create-form") === 0);
 
   // The empty stage already wears the uploaded photograph and the concise role line;
@@ -253,10 +257,12 @@ test("the unified persona panel renames and puts a custom avatar on every person
   const app = await launch({ "harness.scenario": "stream", "harness.pickedImage": wallpaperPicture.url });
   await app.waitFor("text:What are we building?");
 
-  await app.press("id:sidebar-persona-add");
+  await app.press("id:sidebar-create");
+  await app.waitFor("id:create-sheet");
+  await app.press("id:create-option-blank");
   await app.waitFor("id:persona-create-form");
   await app.type("id:persona-name-input", "Nova");
-  await app.press("id:persona-create-submit");
+  await app.press("id:create-submit");
   await app.waitUntil(() => app.count("id:persona-create-form") === 0);
   await openPersonaConversation(app);
   await app.waitUntil(() => app.count("id:persona-header >> text:Nova") > 0);
@@ -466,10 +472,12 @@ test("engine choices are remembered independently for each personal agent", asyn
   await app.waitFor("text:What are we building?");
 
   // Create a second persona, then switch only it to Claude Code.
-  await app.press("id:sidebar-persona-add");
+  await app.press("id:sidebar-create");
+  await app.waitFor("id:create-sheet");
+  await app.press("id:create-option-blank");
   await app.waitFor("id:persona-create-form");
   await app.type("id:persona-name-input", "Nova");
-  await app.press("id:persona-create-submit");
+  await app.press("id:create-submit");
   await app.waitUntil(() => app.count("id:persona-create-form") === 0);
   await openPersonaConversation(app);
   await chooseRun(app, "engine", "Claude Code");
@@ -504,10 +512,12 @@ test("model and thinking choices drift independently per personal agent", async 
 
   // A new persona begins in its own preference scope, then drifts independently:
   // Nova's DeepSeek pick never rewrites Pip's GPT/High.
-  await app.press("id:sidebar-persona-add");
+  await app.press("id:sidebar-create");
+  await app.waitFor("id:create-sheet");
+  await app.press("id:create-option-blank");
   await app.waitFor("id:persona-create-form");
   await app.type("id:persona-name-input", "Nova");
-  await app.press("id:persona-create-submit");
+  await app.press("id:create-submit");
   await app.waitUntil(() => app.count("id:persona-create-form") === 0);
   await openPersonaConversation(app);
   await openRuns(app);
@@ -603,10 +613,12 @@ test("delete is protected on the default persona and removes a confirmed custom 
 
   // A custom persona can be deleted only through the confirmation dialog; its row
   // and header leave while the protected default Pip remains.
-  await app.press("id:sidebar-persona-add");
+  await app.press("id:sidebar-create");
+  await app.waitFor("id:create-sheet");
+  await app.press("id:create-option-blank");
   await app.waitFor("id:persona-create-form");
   await app.type("id:persona-name-input", "Nova");
-  await app.press("id:persona-create-submit");
+  await app.press("id:create-submit");
   await app.waitUntil(() => app.count("id:persona-create-form") === 0);
   await openPersonaConversation(app);
   expect(app.count("id:sidebar-persona-nova")).toBe(1);
@@ -714,10 +726,12 @@ test("a persona the daemon already holds is adopted instead of started again", a
 
   // Creating a persona whose id the daemon already holds adopts it too —
   // the toast this used to raise was "Nova 启动失败: the personal agent already runs as s_nova".
-  await app.press("id:sidebar-persona-add");
+  await app.press("id:sidebar-create");
+  await app.waitFor("id:create-sheet");
+  await app.press("id:create-option-blank");
   await app.waitFor("id:persona-create-form");
   await app.type("id:persona-name-input", "Nova");
-  await app.press("id:persona-create-submit");
+  await app.press("id:create-submit");
   await app.waitUntil(() => app.count("id:persona-create-form") === 0);
   await app.waitUntil(() => app.count("id:sidebar-persona-nova") === 1);
   await openPersonaConversation(app);
@@ -752,11 +766,13 @@ test("a custom persona start upgrades a deferred stale daemon instead of collidi
   });
   await app.waitFor("text:What are we building?");
 
-  await app.press("id:sidebar-persona-add");
+  await app.press("id:sidebar-create");
+  await app.waitFor("id:create-sheet");
+  await app.press("id:create-option-blank");
   await app.waitFor("id:persona-create-form");
   await app.type("id:persona-name-input", "nsh");
   await app.type("id:persona-description-input", "Native shell helper");
-  await app.press("id:persona-create-submit");
+  await app.press("id:create-submit");
   await app.waitUntil(() => app.count("id:persona-create-form") === 0);
   await app.waitUntil(() => app.count("id:sidebar-persona-nsh") === 1);
 
@@ -850,7 +866,7 @@ test("an attached Pip hidden behind Settings counts a settling reply, then readi
   await app.waitUntil(() => app.count("id:sidebar-pip-unread >> text:1") === 1, { timeout: 12_000 });
 
   // Returning to the visible conversation reads it both optimistically and in the daemon.
-  await app.press("label:Settings");
+  await app.keyboard.press("escape");
   await app.waitUntil(() => app.count("id:settings-nav-general") === 0);
   await app.waitUntil(() => app.count("id:sidebar-pip-unread") === 0);
 });
@@ -937,7 +953,7 @@ test("personal agent rows show numeric unread badges while coding sessions keep 
   const cappedBadge = app.layout("id:sidebar-persona-researcher-unread")!;
   const legacyBadge = app.layout("id:sidebar-persona-legacy-unread")!;
   const axis = (() => {
-    const plus = app.layout("id:sidebar-persona-add")!;
+    const plus = app.layout("id:sidebar-create")!;
     return plus.x + plus.width;
   })();
   expect(Math.round(pipBadge.height)).toBe(18);
@@ -1022,7 +1038,7 @@ test("the unread capsule shares the section's trailing axis and swaps with the r
 
   const badgeBefore = app.layout("id:sidebar-pip-unread")!;
   const rowBefore = app.layout("id:sidebar-pip")!;
-  const plus = app.layout("id:sidebar-persona-add")!;
+  const plus = app.layout("id:sidebar-create")!;
   const axis = plus.x + plus.width;
   expect(Math.abs(badgeBefore.x + badgeBefore.width - axis)).toBeLessThanOrEqual(1);
   expect(app.viewStyle("id:sidebar-pip-actions")?.effectiveOpacity).toBe(0);
@@ -1213,19 +1229,21 @@ test("Dynamic Island creation dialog handles folded summary, single engine, dire
   });
   await app.waitFor("text:What are we building?");
 
-  await app.press("id:sidebar-persona-add");
+  await app.press("id:sidebar-create");
+  await app.waitFor("id:create-sheet");
+  await app.press("id:create-option-blank");
   await app.waitFor("id:persona-create-form");
 
   // 1. Folded by default (single wing) with compact summary line.
   expect(app.count("id:persona-engine-island")).toBe(1);
   expect(app.count("id:persona-engine-summary")).toBe(1);
   expect(app.count("id:persona-engine-wing")).toBe(0);
+  expect(app.count("id:create-preview-name")).toBe(1);
 
-  // 2. Clicking current engine (Pi) unfolds the right wing horizontally with inline search + vertical grouped list.
+  // 2. Clicking current engine (Pi) opens its inline panel with search and a vertical grouped list.
   await app.press("id:persona-engine-pi");
-  await app.waitFor("id:persona-engine-wing");
+  await app.waitFor("id:persona-model-list");
   expect(app.count("id:persona-model-search")).toBe(1);
-  expect(app.count("id:persona-model-list")).toBe(1);
   expect(app.count("id:persona-thinking-segmented")).toBe(1);
 
   // Inline search filters the model list live without any secondary popover.
@@ -1234,16 +1252,16 @@ test("Dynamic Island creation dialog handles folded summary, single engine, dire
   await app.press("id:persona-model-search-clear");
   await app.waitFor("id:persona-model-gpt-5.1");
 
-  // Clicking the wing close button (or current engine again) smoothly folds back to single-wing mode.
-  await app.press("id:persona-wing-close");
-  await app.waitUntil(() => app.count("id:persona-engine-wing") === 0);
+  // Clicking the current engine again folds the panel back to the compact island.
+  await app.press("id:persona-engine-pi");
+  await app.waitUntil(() => app.count("id:persona-model-list") === 0);
 
   // 3. Clicking Devin (cold cloud engine) unfolds straight to quiet fallback hint — never skeleton, never blocks Create.
   await app.press("id:persona-engine-devin");
   await app.waitFor("id:persona-model-fallback");
   expect(app.count("id:persona-model-skeleton")).toBe(0);
   await app.type("id:persona-name-input", "Cloudy");
-  expect(app.enabled("id:persona-create-submit")).toBe(true);
+  expect(app.enabled("id:create-submit")).toBe(true);
 
   // 4. Clicking Antigravity (cold local engine) shows equal-height skeleton rows, then hydrates real rows via prewarm!
   await app.press("id:persona-engine-antigravity");
@@ -1275,7 +1293,7 @@ test("Dynamic Island creation dialog handles folded summary, single engine, dire
 
   await app.clear("id:persona-name-input");
   await app.type("id:persona-name-input", "Sora");
-  await app.press("id:persona-create-submit");
+  await app.press("id:create-submit");
   await app.waitUntil(() => app.count("id:persona-create-form") === 0);
   await app.waitFor("text:Hey, I'm Sora.");
 
@@ -1302,7 +1320,9 @@ test("Dynamic Island stays visible and expandable even when only one engine is i
   });
   await app.waitFor("text:What are we building?");
 
-  await app.press("id:sidebar-persona-add");
+  await app.press("id:sidebar-create");
+  await app.waitFor("id:create-sheet");
+  await app.press("id:create-option-blank");
   await app.waitFor("id:persona-create-form");
   expect(app.count("id:persona-engine-island")).toBe(1);
   expect(app.count("id:persona-engine-pi")).toBe(1);

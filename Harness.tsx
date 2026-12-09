@@ -214,6 +214,7 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
   if ((await Storage.getItem("harness.acpRegistryCalls")) === "1") {
     setInterval(() => void Storage.setItem("harness.acpRegistryCallsCount", String(fakeAcpRegistryHarness.calls)), 20);
   }
+  const presetAdoptions: unknown[] = [];
   const scriptedBackend = fakeBackend({
       accessRequest: remote === "request",
       noModels: scenario === "connect",
@@ -234,6 +235,13 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
       acpRegistry: JSON.parse((await Storage.getItem("harness.acpRegistry")) ?? "null") ?? undefined,
       botScanDelay: Number((await Storage.getItem("harness.botScanDelay")) ?? 0) || undefined,
       botImportFailIds: JSON.parse((await Storage.getItem("harness.botImportFailIds")) ?? "null") ?? undefined,
+      presetProbe: JSON.parse((await Storage.getItem("harness.presetProbe")) ?? "null") ?? undefined,
+      presetAdoptFailIds: JSON.parse((await Storage.getItem("harness.presetAdoptFailIds")) ?? "null") ?? undefined,
+      presetKickoffFail: Boolean(await Storage.getItem("harness.presetKickoffFail")),
+      onPresetAdopt: (input) => {
+        presetAdoptions.push(input);
+        void Storage.setItem("harness.presetAdoptions", JSON.stringify(presetAdoptions));
+      },
       onOpened: (opens) => void Storage.setItem("harness.opened", JSON.stringify(opens)),
       pickedSaveFile: (await Storage.getItem("harness.pickedSaveFile")) ?? undefined,
       dataDir: (await Storage.getItem("harness.dataDir")) ?? undefined,
@@ -252,6 +260,7 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
       availableAgentIds: JSON.parse((await Storage.getItem("harness.agents")) ?? "null") ?? undefined,
       probeDelay: Number((await Storage.getItem("harness.probeDelay")) ?? 0) || undefined,
       catalogs: JSON.parse((await Storage.getItem("harness.catalogs")) ?? "null") ?? undefined,
+      groups: JSON.parse((await Storage.getItem("harness.groups")) ?? "null") ?? undefined,
       prewarmCatalogs: JSON.parse((await Storage.getItem("harness.prewarmCatalogs")) ?? "null") ?? undefined,
       update: JSON.parse((await Storage.getItem("harness.update")) ?? "null") ?? undefined,
       musicPlaying: music === null ? undefined : music === "1",

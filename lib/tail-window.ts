@@ -11,17 +11,31 @@ import type { AgentMessage } from "../pi/protocol";
  * would page into ground the new rows already show: the same messages, read
  * again and prepended twice.
  */
-const headOffsets = new WeakMap<object, number>();
+type FileRevision = { size: number; mtimeMs?: number };
+const headOffsets = new WeakMap<object, { offset: number; file?: FileRevision }>();
 
 /** Records where a transcript's shown tail begins, in bytes into its file. */
-export function rememberTailHead(transcript: object, offset: number | undefined): void {
+export function rememberTailHead(transcript: object, offset: number | undefined, file?: FileRevision): void {
   if (offset === undefined || !Number.isFinite(offset) || offset < 0) return;
-  headOffsets.set(transcript, offset);
+  headOffsets.set(transcript, { offset, file });
+}
+
+
+/** Copies a transcript's byte cursor, including the file revision used for invalidation. */
+export function copyTailHead(from: object, to: object): void {
+  const cursor = headOffsets.get(from);
+  if (!cursor) return;
+  headOffsets.set(to, { offset: cursor.offset, ...(cursor.file ? { file: { ...cursor.file } } : {}) });
 }
 
 /** The byte offset a transcript's shown tail begins at, when it was read from a file tail. */
-export function tailHeadOffset(transcript: object): number | undefined {
-  return headOffsets.get(transcript);
+export function tailHeadOffset(transcript: object, file?: FileRevision): number | undefined {
+  const cursor = headOffsets.get(transcript);
+  if (cursor && file && (cursor.file?.size !== file.size || cursor.file.mtimeMs !== file.mtimeMs)) {
+    headOffsets.delete(transcript);
+    return undefined;
+  }
+  return cursor?.offset;
 }
 
 /**

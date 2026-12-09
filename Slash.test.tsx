@@ -78,7 +78,7 @@ test("pipi's commands run in the app and are never sent to the agent", async () 
   await app.submit(MESSAGE);
   await app.waitFor("id:settings-nav-agents");
   expect(draft(app)).toBe("");
-  await app.press("label:Settings");
+  await app.keyboard.press("escape");
   await app.waitUntil(() => app.count("id:settings-nav-agents") === 0);
 
   await app.type(MESSAGE, "/model");
@@ -254,7 +254,7 @@ test("Enter during IME composition does not confirm or send; ending composition 
   await app.type(MESSAGE, "/settings");
   await app.waitFor(MENU);
   await app.compose(MESSAGE, "she");
-  await app.press("text:/settings");
+  await app.press("label:Commands >> text:/settings");
   expect(draft(app)).toBe("/settings ");
   await closed(app);
   await app.keyboard.press("mod+enter");

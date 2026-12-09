@@ -102,6 +102,8 @@ test("the embedded dual-wing form reports the full selection and finishing persi
   // Identity: name, preset description, coat, avatar image.
   await app.clear("id:onboarding-name-input");
   await app.type("id:onboarding-name-input", "Nova");
+  // Text-field focus reports through onInputFocusChange.
+  expect(app.storage()["stage.focused"]).toBe("1");
   await app.press("id:onboarding-preset-coding");
   expect(await app.value("id:onboarding-description-input")).toBe(
     "A pragmatic pair programmer who knows my projects.",
@@ -135,9 +137,6 @@ test("the embedded dual-wing form reports the full selection and finishing persi
     );
   });
 
-  // Text-field focus reports through onInputFocusChange.
-  expect(app.storage()["stage.focused"]).toBe("1");
-
   // The optional workspace row: pick shows the basename chip, clear removes it.
   await app.press("id:onboarding-workspace-choose");
   await app.waitFor("text:pipi-step-workspace");
@@ -159,6 +158,7 @@ test("the embedded dual-wing form reports the full selection and finishing persi
   // Finish: the persona session starts and every pick lands in its own scope.
   await app.press("id:stage-finish");
   await app.waitUntil(() => app.texts().some((t: string) => t.startsWith("started:s_fake_")), { timeout: 10_000 });
+  await app.waitUntil(() => stored(app, "pipi.prefs.v1")?.personaSessionChoices?.default?.agents?.claude?.model?.id === "claude-sonnet-4-6");
   const prefs = stored(app, "pipi.prefs.v1");
   expect(prefs.personaSessionChoices?.default?.agentId).toBe("claude");
   expect(prefs.personaSessionChoices?.default?.agents?.claude?.model).toEqual({
@@ -242,6 +242,7 @@ test("a persona the daemon already holds is adopted and synced, never restarted"
   await app.type("id:onboarding-name-input", "Nova");
   await app.press("id:stage-finish");
   await app.waitUntil(() => app.texts().some((t: string) => t === "started:s_pip"), { timeout: 10_000 });
+  await app.waitUntil(() => stored(app, "pipi.prefs.v1")?.personaSessionChoices?.default?.agents?.claude?.model?.id === "claude-sonnet-4-6");
 
   const prefs = stored(app, "pipi.prefs.v1");
   // The held session's engine is the daemon's truth; the picked engine's own

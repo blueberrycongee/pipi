@@ -6,6 +6,7 @@ import type { AcpDistribution, AcpRegistryEntry, AcpRegistryResult, AgentHarness
 import manifest from "../nsh.json";
 import { editorPreferenceChoices, openLabel, type EditorChoice } from "../lib/editors";
 import { basename, compactNumber, compactPath, formatInteger, money, relativeTime, tildePath } from "../lib/format";
+import { undoableAction } from "../lib/undoable";
 import { activeLanguage, formatAgentMeta, getLangMeta, queueModeLabel, runtimeModeText, SUPPORTED_LANGUAGES, tr, tf, tp } from "../lib/i18n";
 import { compactLayout } from "../lib/layout";
 import { nonMacTitleBarHeight } from "../lib/platform-chrome";
@@ -25,6 +26,7 @@ import {
 } from "../lib/wallpaper";
 import { COAT_IDS, COATS } from "../mascot/geometry";
 import { Pip } from "../mascot/Pip";
+import { coatName as coatLabel } from "./persona-coat";
 import { LanguageSelect } from "../ui/LanguageSelect";
 import { agentDir } from "../pi/credentials";
 import type { QueueMode } from "../pi/protocol";
@@ -69,6 +71,7 @@ import {
   sessionDisplayTitle,
   sessionState,
   sessionsReady,
+  setSessionDeletionPending,
   type SettingsSection,
   setAutoCompaction,
   setAutoRetry,
@@ -140,12 +143,6 @@ import {
   pipListeningCompanion,
   preferredRuntimeMode,
   runInBackground,
-  SESSION_TREE_DEPTHS,
-  SESSION_TREE_MAX,
-  sessionTreeDepth,
-  sessionTreeMax,
-  type SessionTreeDepth,
-  type SessionTreeMax,
   setAgentSendScope,
   setAgentSessionTools,
   setAppearance,
@@ -153,8 +150,6 @@ import {
   setPipListeningCompanion,
   setPreferredRuntimeMode,
   setRunInBackground,
-  setSessionTreeDepth,
-  setSessionTreeMax,
   setWorktreeIsolationDefault,
   storedAgentOverrides,
   storedCustomAgents,
@@ -916,6 +911,7 @@ function AgentsPage(props: { focus?: string }) {
   });
   const filter = signal<AgentFilter>("all");
   const query = signal("");
+  const showingAllEngines = signal(false);
   const addingCustom = signal(false);
   const browsingRegistry = signal(false);
   const customId = signal<string | undefined>(undefined);
@@ -936,7 +932,7 @@ function AgentsPage(props: { focus?: string }) {
       ...all.filter((a) => a.id === "pi" || a.available || a.isCustom),
       ...all.filter((a) => a.id !== "pi" && !a.available && !a.isCustom),
     ];
-    return sorted.filter((a) => {
+    const matched = sorted.filter((a) => {
       if (f === "ready" && !a.available) return false;
       if (f === "acp" && a.protocol !== "acp" && a.driver !== "acp") return false;
       if (!q) return true;
@@ -947,6 +943,12 @@ function AgentsPage(props: { focus?: string }) {
         (a.envVar ?? "").toLowerCase().includes(q)
       );
     });
+    if (q || f !== "all" || showingAllEngines()) return matched;
+    return matched.filter((a) => a.id === "pi" || a.available || a.isCustom);
+  });
+  const hiddenEngineCount = computed(() => {
+    if (query().trim() || filter() !== "all" || showingAllEngines()) return 0;
+    return availableAgents().filter((a) => a.id !== "pi" && !a.available && !a.isCustom).length;
   });
 
   const readyCount = computed(() => availableAgents().filter((a) => a.available).length);
@@ -1045,6 +1047,19 @@ function AgentsPage(props: { focus?: string }) {
             </View>
           )}
         </Each>
+        <If when={hiddenEngineCount() > 0}>
+          <Rule />
+          <BaseButton
+            testID="agents-show-supported"
+            onPress={() => showingAllEngines.set(true)}
+            class={`${uiMinHeight(38)} flex-row items-center justify-between gap-3 py-2 ${PRESS} ${FOCUS_RING}`}
+          >
+            <Text class={`${uiType("sm")} text-muted-foreground`}>
+              {tf("View {count} other supported engines", "查看其他 {count} 个支持引擎", { count: hiddenEngineCount() })}
+            </Text>
+            <Icon name="chevronRight" size={12} tone="subtle" />
+          </BaseButton>
+        </If>
         <If when={filteredAgents().length === 0}>
           <View class="items-center py-6">
             <Text class={`${uiType("sm")} text-subtle`}>{tr("No matching agent harnesses.", "没有匹配的智能体引擎。")}</Text>
@@ -1140,14 +1155,12 @@ function AgentsPage(props: { focus?: string }) {
 
 // ── Sessions ────────────────────────────────────────────────────────────
 
-const SESSION_DEPTH_VALUES: readonly SessionTreeDepth[] = [...SESSION_TREE_DEPTHS];
-const SESSION_MAX_VALUES: readonly SessionTreeMax[] = [...SESSION_TREE_MAX];
-
 /** How sessions run and how agents collaborate inside them — every row maps to a rule the session daemon enforces. */
 function SessionsPage() {
   const cliInstalled = signal<string | undefined>(undefined);
   const cliInstalling = signal(false);
   const mcpCopied = signal(false);
+  const developerOpen = signal(false);
 
   const installCli = async () => {
     cliInstalling.set(true);
@@ -1217,42 +1230,26 @@ function SessionsPage() {
         >
           <Switch label={tr("Let agents drive sessions", "允许智能体操作会话")} checked={agentSessionTools()} onChange={setAgentSessionTools} />
         </SettingRow>
-        <Rule />
-        <SettingRow
-          title={tr("Can message", "可以发消息给")}
-          description={tr("Which sessions an agent may send to.", "智能体可以发消息给哪些会话。")}
-        >
-          <Segmented
-            label={tr("Can message", "可以发消息给")}
-            value={agentSendScope()}
-            options={[
-              { value: "children" as const, label: tr("Its own sessions", "自己开的会话") },
-              { value: "all" as const, label: tr("All sessions", "所有会话") },
-            ]}
-            onChange={setAgentSendScope}
-          />
-        </SettingRow>
-        <Rule />
-        <SettingRow title={tr("Child session depth", "子会话层数")} description={tr("How deep agent-started sessions may nest.", "智能体开出的会话最多嵌套几层。")}>
-          <Segmented
-            label={tr("Child session depth", "子会话层数")}
-            value={String(sessionTreeDepth())}
-            options={SESSION_DEPTH_VALUES.map((d) => ({ value: String(d), label: String(d) }))}
-            onChange={(v) => setSessionTreeDepth(Number(v) as SessionTreeDepth)}
-          />
-        </SettingRow>
-        <Rule />
-        <SettingRow
-          title={tr("Running per tree", "每棵树同时运行的会话")}
-          description={tr("Concurrent sessions in one tree.", "一棵会话树同时运行的会话数。")}
-        >
-          <Segmented
-            label={tr("Running per tree", "同时运行数")}
-            value={String(sessionTreeMax())}
-            options={SESSION_MAX_VALUES.map((m) => ({ value: String(m), label: String(m) }))}
-            onChange={(v) => setSessionTreeMax(Number(v) as SessionTreeMax)}
-          />
-        </SettingRow>
+        <Reveal open={agentSessionTools()}>
+          <View>
+            <Rule />
+            <SettingRow
+              title={tr("Can message", "可以发消息给")}
+              description={tr("Which sessions an agent may send to.", "智能体可以发消息给哪些会话。")}
+            >
+              <Segmented
+                label={tr("Can message", "可以发消息给")}
+                value={agentSendScope()}
+                options={[
+                  { value: "children" as const, label: tr("Its own sessions", "自己开的会话") },
+                  { value: "all" as const, label: tr("All sessions", "所有会话") },
+                ]}
+                onChange={setAgentSendScope}
+              />
+            </SettingRow>
+          </View>
+        </Reveal>
+
       </SettingGroup>
 
       <SettingGroup title={tr("Background", "后台")}>
@@ -1297,38 +1294,56 @@ function SessionsPage() {
         </If>
         <Rule />
         <SettingRow
-          title={tr("Command line tool", "命令行工具")}
-          description={
-            cliInstalled()
-              ? tf("Installed at {cliInstalled}", "已安装到 {cliInstalled}", {"cliInstalled": cliInstalled() ?? ""})
-              : tr("Install the `pipi` command — drive sessions from scripts and other agents.", "安装 `pipi` 命令——从脚本和其他智能体驱动会话。")
-          }
+          title={tr("Developer options", "开发者选项")}
+          description={tr("Command-line and MCP integration for scripts and external agents.", "面向脚本与外部智能体的命令行和 MCP 集成。")}
         >
           <Button
-            testID="cli-install"
-            label={cliInstalling() ? tr("Installing…", "安装中…") : cliInstalled() ? tr("Installed", "已安装") : tr("Install", "安装")}
-            stableLabels={[tr("Install", "安装"), tr("Installing…", "安装中…"), tr("Installed", "已安装")]}
+            testID="sessions-developer-toggle"
+            label={developerOpen() ? tr("Collapse", "收起") : tr("Show", "查看")}
+            stableLabels={[tr("Show", "查看"), tr("Collapse", "收起")]}
             variant="secondary"
             size="sm"
-            disabled={cliInstalling() || !!cliInstalled()}
-            onPress={() => void installCli()}
+            onPress={() => developerOpen.set(!developerOpen())}
           />
         </SettingRow>
-        <Rule />
-        <SettingRow
-          title={tr("Use in other apps", "在其他应用里使用")}
-          description={tr("Copy the MCP config for agents not started by pipi.", "复制一段 MCP 配置，给不是 pipi 启动的智能体用。")}
-        >
-          <Button
-            testID="mcp-copy-config"
-            label={mcpCopied() ? tr("Copied", "已复制") : tr("Copy config", "复制配置")}
-            stableLabels={[tr("Copy config", "复制配置"), tr("Copied", "已复制")]}
-            variant="secondary"
-            size="sm"
-            icon="copy"
-            onPress={copyMcp}
-          />
-        </SettingRow>
+        <Reveal open={developerOpen()}>
+          <View>
+            <Rule />
+            <SettingRow
+              title={tr("Command line tool", "命令行工具")}
+              description={
+                cliInstalled()
+                  ? tf("Installed at {cliInstalled}", "已安装到 {cliInstalled}", {"cliInstalled": cliInstalled() ?? ""})
+                  : tr("Install the `pipi` command — drive sessions from scripts and other agents.", "安装 `pipi` 命令——从脚本和其他智能体驱动会话。")
+              }
+            >
+              <Button
+                testID="cli-install"
+                label={cliInstalling() ? tr("Installing…", "安装中…") : cliInstalled() ? tr("Installed", "已安装") : tr("Install", "安装")}
+                stableLabels={[tr("Install", "安装"), tr("Installing…", "安装中…"), tr("Installed", "已安装")]}
+                variant="secondary"
+                size="sm"
+                disabled={cliInstalling() || !!cliInstalled()}
+                onPress={() => void installCli()}
+              />
+            </SettingRow>
+            <Rule />
+            <SettingRow
+              title={tr("Use in other apps", "在其他应用里使用")}
+              description={tr("Copy the MCP config for agents not started by pipi.", "复制一段 MCP 配置，给不是 pipi 启动的智能体用。")}
+            >
+              <Button
+                testID="mcp-copy-config"
+                label={mcpCopied() ? tr("Copied", "已复制") : tr("Copy config", "复制配置")}
+                stableLabels={[tr("Copy config", "复制配置"), tr("Copied", "已复制")]}
+                variant="secondary"
+                size="sm"
+                icon="copy"
+                onPress={copyMcp}
+              />
+            </SettingRow>
+          </View>
+        </Reveal>
       </SettingGroup>
     </Page>
   );
@@ -1509,16 +1524,34 @@ function FontSizeRow(props: { role: FontRole; title: string; description: string
 
 /** App-wide preferences only: the model, thinking and run knobs belong to a session and its harness. */
 function General() {
+  const coatsOpen = signal(false);
+  const wallpaperAdvancedOpen = signal(false);
   return (
     <Page title={tr("General", "常规")}>
       <SettingGroup title="pipi">
-        <View class="gap-3 px-3 py-3">
+        <SettingRow
+          title={tr("Pip appearance", "Pip 形象")}
+          description={coatLabel(pipCoat())}
+        >
+          <View class="flex-row items-center gap-2">
+            <Pip size={32} coat={pipCoat()} mood="happy" still={coatsOpen()} />
+            <Button
+              testID="pip-coat-toggle"
+              label={coatsOpen() ? tr("Done", "完成") : tr("Change", "更换")}
+              stableLabels={[tr("Change", "更换"), tr("Done", "完成")]}
+              size="sm"
+              onPress={() => coatsOpen.set(!coatsOpen())}
+            />
+          </View>
+        </SettingRow>
+        <Reveal open={coatsOpen()}>
+          <View class="gap-3 px-3 py-3">
           {(["cat", "dog"] as const).map((species) => (
             <View class="gap-1">
               <Text class={`px-1 ${uiType("2xs")} text-subtle`}>{species === "cat" ? tr("Cats", "猫") : tr("Dogs", "狗")}</Text>
               <View class={`flex-row flex-wrap ${platform.os === "linux" ? "gap-x-1.5 gap-y-2" : "gap-2"}`}>
                 {COAT_IDS.filter((id) => COATS[id].species === species).map((id) => {
-                  const name = () => tr(COATS[id].name.en, COATS[id].name.zh);
+                  const name = () => coatLabel(id);
                   const chosen = () => pipCoat() === id;
                   return (
                     <BaseButton
@@ -1536,7 +1569,8 @@ function General() {
               </View>
             </View>
           ))}
-        </View>
+          </View>
+        </Reveal>
         <If when={platform.os === "macos"}>
           <Rule />
           <SettingRow
@@ -1624,24 +1658,6 @@ function General() {
                       paused
                     />
                   </BaseButton>
-                  <If when={DYNAMIC_WALLPAPER_ENABLED && isPausableWallpaper(wp(), wallpaperEffect())}>
-                    <Button
-                      testID="wallpaper-pause-toggle"
-                      label={wallpaperPaused() ? tr("Resume", "继续") : tr("Pause", "暂停")}
-                      stableLabels={[tr("Pause", "暂停"), tr("Resume", "继续")]}
-                      size="sm"
-                      onPress={toggleWallpaperPaused}
-                    />
-                  </If>
-                  <If when={DYNAMIC_WALLPAPER_ENABLED && wp().kind === "video"}>
-                    <Button
-                      testID="wallpaper-mute-toggle"
-                      label={wallpaperMuted() ? tr("Unmute", "开启声音") : tr("Mute", "静音")}
-                      stableLabels={[tr("Mute", "静音"), tr("Unmute", "开启声音")]}
-                      size="sm"
-                      onPress={toggleWallpaperMuted}
-                    />
-                  </If>
                   <Button
                     label={tr("Adjust", "调整")}
                     size="sm"
@@ -1726,8 +1742,54 @@ function General() {
             </If>
           </View>
         </SettingRow>
-        <Reveal open={Boolean(wallpaper())}>
+        <If when={Boolean(wallpaper())}>
           <View>
+            <Rule />
+            <SettingRow
+              title={tr("Advanced wallpaper tuning", "壁纸高级调优")}
+              description={tr("Playback, shader effects, interaction and power saving.", "播放、着色器效果、交互与省电选项。")}
+            >
+              <Button
+                testID="wallpaper-advanced-toggle"
+                label={wallpaperAdvancedOpen() ? tr("Collapse", "收起") : tr("Show", "查看")}
+                stableLabels={[tr("Show", "查看"), tr("Collapse", "收起")]}
+                variant="secondary"
+                size="sm"
+                onPress={() => wallpaperAdvancedOpen.set(!wallpaperAdvancedOpen())}
+              />
+            </SettingRow>
+          </View>
+        </If>
+        <Reveal open={Boolean(wallpaper()) && wallpaperAdvancedOpen()}>
+          <View>
+            <If when={DYNAMIC_WALLPAPER_ENABLED && wallpaper() && isPausableWallpaper(wallpaper()!, wallpaperEffect())}>
+              <View>
+                <Rule />
+                <SettingRow
+                  title={tr("Wallpaper playback", "壁纸播放")}
+                  description={tr("Pause motion and sound without changing the wallpaper.", "暂停动态与声音，不更换当前壁纸。")}
+                >
+                  <View class="flex-row items-center gap-2">
+                    <Button
+                      testID="wallpaper-pause-toggle"
+                      label={wallpaperPaused() ? tr("Resume", "继续") : tr("Pause", "暂停")}
+                      stableLabels={[tr("Pause", "暂停"), tr("Resume", "继续")]}
+                      size="sm"
+                      onPress={toggleWallpaperPaused}
+                    />
+                    <If when={wallpaper()?.kind === "video"}>
+                      <Button
+                        testID="wallpaper-mute-toggle"
+                        label={wallpaperMuted() ? tr("Unmute", "开启声音") : tr("Mute", "静音")}
+                        stableLabels={[tr("Mute", "静音"), tr("Unmute", "开启声音")]}
+                        size="sm"
+                        onPress={toggleWallpaperMuted}
+                      />
+                    </If>
+                  </View>
+                </SettingRow>
+              </View>
+            </If>
             {/* An effect is a shader pass over a still image: a video or live
                 shader already animates by itself, so the picker is theirs. */}
             <If when={Boolean(wallpaper()) && !isDynamicWallpaperConfig(wallpaper())}>
@@ -2070,19 +2132,19 @@ function ArchivePage() {
 
   const noMatches = () => allItems().length > 0 && groups().length === 0;
 
-  const confirmDeleteOne = async (session: SessionSummary, cwd: string) => {
-    const title = sessionDisplayTitle(session, tr("New session", "新会话"));
-    const { action } = await AlertDialog.show({
-      title: tr("Delete this archived session?", "删除此归档会话？"),
-      description: tf("“{title}” will be permanently removed from this device. This cannot be undone.", "「{title}」将从此设备永久删除，此操作无法撤销。", {"title": title}),
-      actions: [
-        { label: tr("Cancel", "取消"), role: "cancel", id: "cancel" },
-        { label: tr("Delete", "删除"), role: "destructive", id: "delete" },
-      ],
+  const confirmDeleteOne = (session: SessionSummary, cwd: string) => {
+    const path = session.path;
+    const pending = (hidden: boolean) => setSessionDeletionPending(path, hidden);
+    undoableAction({
+      label: tr("Deleted archived session", "已删除归档会话"),
+      applyOptimistic: () => pending(true),
+      undo: () => pending(false),
+      commit: async () => {
+        pending(false);
+        await removeSession(path, cwd, { throwOnError: true });
+      },
+      onCommitError: (error) => `${tr("Could not delete the session", "无法删除会话")}: ${error instanceof Error ? error.message : String(error)}`,
     });
-    if (action === "delete") {
-      await removeSession(session.path, cwd);
-    }
   };
 
   const confirmDeleteAll = async () => {
@@ -2284,7 +2346,7 @@ function ArchivePage() {
           estimatedItemSize={48}
           keyExtractor={(row) => row.key}
         >
-          {(row) => <ArchiveListRowView row={row} deletingAll={deletingAll} onDelete={(s, cwd) => void confirmDeleteOne(s, cwd)} />}
+          {(row) => <ArchiveListRowView row={row} deletingAll={deletingAll} onDelete={(s, cwd) => confirmDeleteOne(s, cwd)} />}
         </List>
       </If>
     </View>
@@ -2297,7 +2359,7 @@ function ArchivePage() {
 function Stat(props: { label: string; value: string; detail?: string; tooltip?: string }) {
   return (
     <View
-      class="min-w-0 flex-1 gap-1 rounded-xl corner-squircle bg-muted/50 px-4 pb-3.5 pt-3"
+      class="min-w-0 flex-1 gap-1 rounded-xl corner-squircle border-[0.5px] border-hairline/70 bg-muted/50 px-4 pb-3.5 pt-3"
       tooltip={props.tooltip ? tip(props.tooltip, undefined, "top") : undefined}
     >
       <Text class={`${uiType("sm")} text-muted-foreground`}>{props.label}</Text>
@@ -2525,10 +2587,23 @@ function Usage() {
         </View>
       </If>
       <If when={usageReady() && empty()}>
-        <View class="gap-1 py-2">
-          <Text class={`${uiType("base")} text-foreground`}>
-            {timeframe() === "all" ? tr("No usage reported yet", "还没有上报的用量") : tr("No activity in this period", "该时段暂无用量记录")}
-          </Text>
+        <View class="items-center py-2">
+          <View class="w-full max-w-160">
+            <SettingGroup>
+              <View class="items-center gap-1 py-10">
+                <View class="mb-2 size-11 items-center justify-center rounded-full bg-accent">
+                  <Icon name="clock" size={20} tone="muted-foreground" />
+                </View>
+                <Text class={`${uiType("base")} font-medium text-foreground`}>
+                  {timeframe() === "all" ? tr("No usage reported yet", "还没有上报的用量") : tr("No activity in this period", "该时段暂无用量记录")}
+                </Text>
+                <Text class={`text-center ${uiType("sm")} text-muted-foreground`}>
+                  {tr("Run a session, then scan saved history to build the usage picture.", "运行会话后，重新扫描本地历史即可生成用量统计。")}
+                </Text>
+                <Button class="mt-3" label={tr("Re-scan", "重新扫描")} icon="refresh" size="sm" onPress={() => void refreshUsageStats()} />
+              </View>
+            </SettingGroup>
+          </View>
         </View>
       </If>
       <If when={!empty()}>
@@ -2782,11 +2857,28 @@ function ShortcutsPage() {
           }
         />
         <Rule />
+        <ShortcutRow
+          title={tr("Switch to tab 1–9", "切换到第 1–9 个标签页")}
+          caps={
+            <>
+              <Kbd keys="mod+1" />
+              <Kbd text="–" />
+              <Kbd keys="mod+9" />
+            </>
+          }
+        />
+        <Rule />
+        <ShortcutRow title={tr("Reopen closed tab", "重新打开关闭的标签页")} caps={<Kbd keys="mod+shift+t" />} />
+        <Rule />
+        <ShortcutRow title={tr("Toggle split view", "切换分屏")} caps={<Kbd keys="mod+\" />} />
+        <Rule />
+        <ShortcutRow title={tr("Toggle the bottom panel", "切换底部面板")} caps={<Kbd keys="mod+shift+b" />} />
+        <Rule />
         <ShortcutRow title={tr("Settings", "设置")} caps={<Kbd keys="mod+," />} />
         <Rule />
         <ShortcutRow title={tr("Super Agent Panel", "Super Agent 面板")} caps={<Kbd keys="mod+shift+i" />} />
         <Rule />
-        <ShortcutRow title={tr("Show or hide the sidebar", "显示或隐藏侧边栏")} caps={<Kbd keys="mod+b" />} />
+        <ShortcutRow title={tr("Toggle sidebar width", "切换侧边栏（宽 / 窄）")} caps={<Kbd keys="mod+b" />} />
         <Rule />
         <ShortcutRow title={tr("Random wallpaper", "随机切换壁纸")} caps={<Kbd keys="mod+u" />} />
         <Rule />
@@ -2979,7 +3071,7 @@ function About() {
 /** Who these settings belong to: pipi in its chosen coat, standing over its name. Opens General, where the coat is picked. */
 function SettingsIdentity() {
   const layerActive = LayerActive();
-  const coatName = () => tr(COATS[pipCoat()].name.en, COATS[pipCoat()].name.zh);
+  const coatName = () => coatLabel(pipCoat());
   return (
     <BaseButton
       testID="settings-identity"

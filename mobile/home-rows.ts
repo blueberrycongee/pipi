@@ -1,4 +1,8 @@
+import { TextView } from "nsh/base";
+import type { TextViewBlock, TextViewInline } from "nsh/base";
 import { tf, tr } from "../lib/i18n";
+import { closeHangingInline } from "../lib/mend";
+import { previewMarkdownSource, stripUnclosedPreviewInlineMarkers } from "../sidecar/preview-text.mjs";
 
 /**
  * The home list is one row per Super Agent, never one per conversation: the
@@ -34,6 +38,109 @@ export interface AgentRowSummary {
   hostName?: string;
 }
 
+export interface PreviewMarkdownSpan {
+  text: string;
+  bold?: boolean;
+  italic?: boolean;
+  code?: boolean;
+  strike?: boolean;
+}
+
+type PreviewSpanFlags = Pick<PreviewMarkdownSpan, "bold" | "italic" | "code" | "strike">;
+
+function pushPreviewSpan(out: PreviewMarkdownSpan[], text: string, flags: PreviewSpanFlags = {}) {
+  if (!text) return;
+  const last = out.at(-1);
+  if (last && last.bold === flags.bold && last.italic === flags.italic && last.code === flags.code && last.strike === flags.strike) {
+    last.text += text;
+    return;
+  }
+  out.push({
+    text,
+    ...(flags.bold ? { bold: true } : {}),
+    ...(flags.italic ? { italic: true } : {}),
+    ...(flags.code ? { code: true } : {}),
+    ...(flags.strike ? { strike: true } : {}),
+  });
+}
+
+function collectPreviewInlines(content: readonly TextViewInline[], flags: PreviewSpanFlags, out: PreviewMarkdownSpan[], imageFallback: string) {
+  for (const node of content) {
+    switch (node.type) {
+      case "text":
+        pushPreviewSpan(out, node.text, flags);
+        break;
+      case "strong":
+        collectPreviewInlines(node.content, { ...flags, bold: true }, out, imageFallback);
+        break;
+      case "emphasis":
+        collectPreviewInlines(node.content, { ...flags, italic: true }, out, imageFallback);
+        break;
+      case "strikethrough":
+        collectPreviewInlines(node.content, { ...flags, strike: true }, out, imageFallback);
+        break;
+      case "code":
+        pushPreviewSpan(out, node.code, { ...flags, code: true });
+        break;
+      case "keyboard":
+        pushPreviewSpan(out, node.text, { ...flags, code: true });
+        break;
+      case "image":
+        pushPreviewSpan(out, node.alt || node.title || imageFallback, flags);
+        break;
+      case "break":
+        pushPreviewSpan(out, " ", flags);
+        break;
+      case "math":
+        pushPreviewSpan(out, node.tex, flags);
+        break;
+      case "link":
+        collectPreviewInlines(node.content, flags, out, imageFallback);
+        break;
+      default:
+        if ("content" in node && node.content) collectPreviewInlines(node.content, flags, out, imageFallback);
+        else if ("text" in node && typeof node.text === "string") pushPreviewSpan(out, node.text, flags);
+        break;
+    }
+  }
+}
+
+function collectPreviewBlocks(blocks: readonly TextViewBlock[], out: PreviewMarkdownSpan[], imageFallback: string) {
+  for (const block of blocks) {
+    if (block.type === "paragraph" || block.type === "heading") collectPreviewInlines(block.content, {}, out, imageFallback);
+    else if (block.type === "codeBlock") pushPreviewSpan(out, block.code, { code: true });
+    else if (block.type === "blockquote") collectPreviewBlocks(block.children, out, imageFallback);
+    else if (block.type === "list") {
+      for (const item of block.items) collectPreviewBlocks(item.children, out, imageFallback);
+    } else if (block.type === "table") {
+      for (const cell of block.head) collectPreviewInlines(cell.content, {}, out, imageFallback);
+      for (const row of block.rows ?? []) for (const cell of row) collectPreviewInlines(cell.content, {}, out, imageFallback);
+    }
+  }
+}
+
+/** Parses the row's quiet preview line into inline runs; block scaffolding and link destinations never survive it. */
+export function parsePreviewMarkdown(text: string): PreviewMarkdownSpan[] {
+  const imageFallback = tr("[Image]", "[图片]");
+  const source = previewMarkdownSource(text, { imageFallback });
+  if (!source) return [];
+  const mended = closeHangingInline(source);
+  const safe = stripUnclosedPreviewInlineMarkers(mended).trim();
+  if (!safe) return [];
+  const out: PreviewMarkdownSpan[] = [];
+  collectPreviewBlocks(TextView.parse(safe, { streaming: false }).blocks, out, imageFallback);
+  return out;
+}
+
+/** What assistive technology reads for a preview: its words only, never Markdown punctuation or link paths. */
+export function plainPreviewText(text: string): string {
+  return parsePreviewMarkdown(text)
+    .map((span) => span.text)
+    .join("")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 /** The row's display precedence when several states are true at once; never its position in the list. */
 export function agentKind(row: AgentRowSummary): AgentKind {
   if (row.blocked) return "blocked";
@@ -58,7 +165,10 @@ export function orderAgents<T extends AgentRowSummary>(rows: readonly T[]): T[] 
 }
 
 /** The single line under a Super Agent's name. */
-export function agentSubtitle(row: AgentRowSummary, options: { multiHost?: boolean } = {}): { text: string; emphasis: SubtitleEmphasis } {
+export function agentSubtitle(
+  row: AgentRowSummary,
+  options: { multiHost?: boolean } = {},
+): { text: string; emphasis: SubtitleEmphasis; previewText?: string; hostSuffix?: string } {
   const kind = agentKind(row);
   if (kind === "blocked") return { text: tr("Waiting for your confirmation", "等你确认"), emphasis: "warning" };
   if (kind === "failed") return { text: tr("Needs attention", "执行遇到问题"), emphasis: "destructive" };
@@ -78,7 +188,7 @@ export function agentSubtitle(row: AgentRowSummary, options: { multiHost?: boole
   const preview = row.preview?.trim();
   const base = preview || tr("Ready for your next task", "随时可以分派任务");
   const place = options.multiHost && row.remote && row.hostName ? ` · ${row.hostName}` : "";
-  return { text: `${base}${place}`, emphasis: "muted" };
+  return { text: `${base}${place}`, emphasis: "muted", previewText: base, hostSuffix: place || undefined };
 }
 
 /** Whether the row asks the reader for something (it carries a count or a mark). */

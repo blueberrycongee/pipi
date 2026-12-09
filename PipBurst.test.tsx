@@ -157,7 +157,12 @@ test("a burst of three sends under a full conversation glides the column — no 
     expect(scroll[i]).toBeGreaterThanOrEqual(scroll[i - 1] - 0.5);
     expect((scroll[i] - scroll[i - 1]) / frameScale(scrollSeries[i].t - scrollSeries[i - 1].t)).toBeLessThan(12);
   }
-  expect(scroll[scroll.length - 1] - scroll[0]).toBeGreaterThan(100);
+  // Three current single-line bubbles are 34pt laid-out rows (receipt
+  // seats fold into the cluster), so the real end travel is ~98pt, not the old
+  // ~104pt of 36pt rows. This lower bound only proves the list truly glided
+  // forward by about three bubbles; every per-frame and lag ceiling above is
+  // the strict motion contract.
+  expect(scroll[scroll.length - 1] - scroll[0]).toBeGreaterThan(90);
   // The springy lag: the rows above each arrival trail the glide, a few points at most, and come home.
   const lags = samples.filter((s) => s.v.lag !== undefined).map((s) => s.v.lag);
   const most = Math.max(...lags);

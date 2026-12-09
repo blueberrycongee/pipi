@@ -1,3 +1,4 @@
+import { platform } from "nsh";
 import { expect, test } from "nsh/test";
 import { FONT_SIZES, resetFontSizes, setFontSize } from "../store/prefs";
 import {
@@ -75,23 +76,35 @@ test("reading body line height is explicit integer points and follows the readin
   }
 });
 
-test("bubble typography uses the compact integer 14pt/20px chat grid across the reading scale", () => {
+test("bubble typography uses the platform's compact integer chat grid across the reading scale", () => {
   resetFontSizes();
-  expect(bubbleLineHeight()).toBe(20);
-  expect(bubbleLeading()).toBe("leading-[20px]");
-  expect(bubbleType()).toBe("text-md leading-[20px]");
+  const desktop = platform.desktop;
+  expect(bubbleLineHeight()).toBe(desktop ? 20 : 22);
+  expect(bubbleLeading()).toBe(desktop ? "leading-[20px]" : "leading-[22px]");
+  expect(bubbleType()).toBe(desktop ? "text-md leading-[20px]" : "text-[16px]/[22px]");
   expect(inlineCodeSize()).toBe(12);
 
-  const expected: Record<number, { bubble: number; reading: number; code: number }> = {
-    12: { bubble: 17, reading: 20, code: 10 },
-    13: { bubble: 19, reading: 21, code: 11 },
-    14: { bubble: 20, reading: 23, code: 12 },
-    15: { bubble: 21, reading: 24, code: 13 },
-    16: { bubble: 23, reading: 26, code: 14 },
-    18: { bubble: 26, reading: 29, code: 15 },
-    20: { bubble: 29, reading: 33, code: 17 },
-    22: { bubble: 31, reading: 36, code: 19 },
-  };
+  const expected: Record<number, { bubble: number; reading: number; code: number }> = desktop
+    ? {
+        12: { bubble: 17, reading: 20, code: 10 },
+        13: { bubble: 19, reading: 21, code: 11 },
+        14: { bubble: 20, reading: 23, code: 12 },
+        15: { bubble: 21, reading: 24, code: 13 },
+        16: { bubble: 23, reading: 26, code: 14 },
+        18: { bubble: 26, reading: 29, code: 15 },
+        20: { bubble: 29, reading: 33, code: 17 },
+        22: { bubble: 31, reading: 36, code: 19 },
+      }
+    : {
+        12: { bubble: 19, reading: 20, code: 10 },
+        13: { bubble: 21, reading: 21, code: 11 },
+        14: { bubble: 22, reading: 23, code: 12 },
+        15: { bubble: 23, reading: 24, code: 13 },
+        16: { bubble: 25, reading: 26, code: 14 },
+        18: { bubble: 29, reading: 29, code: 15 },
+        20: { bubble: 32, reading: 33, code: 17 },
+        22: { bubble: 34, reading: 36, code: 19 },
+      };
   try {
     for (const [size, want] of Object.entries(expected).map(([size, want]) => [Number(size), want] as const)) {
       setFontSize("reading", size);
@@ -101,7 +114,7 @@ test("bubble typography uses the compact integer 14pt/20px chat grid across the 
       expect(Number.isInteger(bubbleLineHeight())).toBe(true);
       expect(Number.isInteger(readingLineHeight())).toBe(true);
     }
-    expect(bubbleType()).toBe("text-[22px]/[1.57] leading-[31px]");
+    expect(bubbleType()).toBe(desktop ? "text-[22px]/[1.57] leading-[31px]" : "text-[25px]/[34px]");
   } finally {
     resetFontSizes();
   }

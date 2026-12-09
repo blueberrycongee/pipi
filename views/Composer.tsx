@@ -109,7 +109,8 @@ export const COMPOSER_CARET_WIDTH = 1.5;
 /** Caret cadence: one full visible/hidden turn every 1.06s, as the platform caret. */
 export const COMPOSER_CARET_BLINK_MS = 530;
 /** The host caret stays on phones (touch caret drag/selection); only the desktop message bar replaces it. */
-export const composerUsesNativeCaret = (desktop: boolean, messageBar: boolean) => (desktop ? !messageBar : true);
+export const composerUsesNativeCaret = (desktop: boolean, messageBar: boolean, hasCaretBounds: boolean) =>
+  desktop ? (!messageBar || !hasCaretBounds) : true;
 /** The loop the caret blinks on: two states, one turn per `COMPOSER_CARET_BLINK_MS`
  * pair, and only two frames a second asked of the compositor. */
 export const COMPOSER_CARET_BLINK = {
@@ -237,8 +238,10 @@ export interface ComposerStore {
   send: (mode?: "steer" | "followUp") => Promise<unknown>;
   stop: () => Promise<unknown>;
   renderLeftPickers?: (dismissMenus: () => void) => JSX.Element;
-  renderPermissionPicker?: (dismissMenus: () => void) => JSX.Element;
+  renderPermissionPicker?: (dismissMenus: () => void) => JSX.Element | null;
   renderExtensionPrompt?: () => JSX.Element;
+  placeholder?: () => string;
+  disableDocMention?: boolean;
   replyTarget?: () => PipReplyTarget | undefined;
   clearReplyTarget?: () => void;
   inputTestID?: string;
@@ -577,7 +580,7 @@ function useDocMention(
   const selected = signal(0);
   const keyed = signal(0, { equals: false });
   const dismissedStart = signal<number | undefined>(undefined);
-  const input = computed(() => (s.isFocused() && !slashOpen() ? readDocMention(s.draft(), caretPos()) : undefined));
+  const input = computed(() => (!s.disableDocMention && s.isFocused() && !slashOpen() ? readDocMention(s.draft(), caretPos()) : undefined));
   const rows = computed<DocMentionRow[]>(() => {
     const asked = input();
     if (!asked || asked.start === dismissedStart()) return [];
@@ -1503,6 +1506,7 @@ export function Composer(props?: {
     if (s.docs().length) return tr("Say what to do with it, or just send", "说说要怎么处理，或直接发送");
     if (questionOpen()) return tr("Queue a follow-up…", "排队发送后续消息…");
     if (replyTarget()) return tr("Reply…", "回复…");
+    if (s.placeholder) return s.placeholder();
     const persona = personaName();
     if (persona) return tf("Message {persona}…", "给 {persona} 发消息…", {"persona": persona});
     if (s.running()) return tf("Steer {name}…", "引导 {name}…", {"name": name});
@@ -1865,7 +1869,7 @@ export function Composer(props?: {
         autoCorrect={!platform.desktop && !commandLike()}
         disabled={s.failed()}
         accessibilityLabel={s.inputLabel ?? tr("Message", "消息")}
-        caret={composerUsesNativeCaret(platform.desktop, messageBar())}
+        caret={composerUsesNativeCaret(platform.desktop, messageBar(), caretBounds() !== undefined)}
         class={`${mobileRow ? "ml-3.5 mr-11" : messageBar() ? "mr-8 pl-0.5" : compactLayout() ? "mx-3.5 mt-3" : "ml-4 mr-9 mt-4"} ${composerInputType()} text-foreground caret-brand`}
         style={{ height: inputFrameHeight(), ...(messageBar() && platform.desktop ? { paddingTop: inputVerticalPadding(), paddingBottom: inputVerticalPadding() } : {}) }}
       />

@@ -50,9 +50,9 @@ const launch = (storage: Record<string, string> = {}) =>
 /** Opens the creation dialog and switches it to the import view. */
 async function openImport(app: any) {
   await app.waitFor("text:What are we building?");
-  await app.press("id:sidebar-persona-add");
-  await app.waitFor("id:persona-create-form");
-  await app.press("id:persona-create-import");
+  await app.press("id:sidebar-create");
+  await app.waitFor("id:create-sheet");
+  await app.press("id:create-import");
   await app.waitFor("id:persona-import-form");
 }
 
@@ -71,9 +71,9 @@ test("the creation dialog imports the bots on this Mac, and a second visit shows
   await app.waitFor("text:Hermes Agent");
   await app.waitFor("text:Pip");
 
-  await app.press("id:sidebar-persona-add");
-  await app.waitFor("id:persona-create-form");
-  await app.press("id:persona-create-import");
+  await app.press("id:sidebar-create");
+  await app.waitFor("id:create-sheet");
+  await app.press("id:create-import");
   await app.waitFor("id:persona-import-form");
   await app.waitUntil(() => app.texts().filter((text) => text === "Imported").length === 2);
   // Nothing is selectable any more: both toggles are disabled and the button
@@ -96,9 +96,9 @@ test("one failing bot is one quiet toast; the others still land and the failed o
   await app.waitUntil(() => app.count("id:persona-import-form") === 0);
 
   // The failure rolled nothing back: Codex is imported, Hermes is not.
-  await app.press("id:sidebar-persona-add");
-  await app.waitFor("id:persona-create-form");
-  await app.press("id:persona-create-import");
+  await app.press("id:sidebar-create");
+  await app.waitFor("id:create-sheet");
+  await app.press("id:create-import");
   await app.waitFor("id:persona-import-form");
   await app.waitUntil(() => app.texts().filter((text) => text === "Imported").length === 1);
   // The bot that failed is the one still offerable, ticked by default.

@@ -1,11 +1,12 @@
 import { Text, View } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import { tr } from "../lib/i18n";
-import { COAT_IDS, COATS, type CoatId } from "../mascot/geometry";
+import { COAT_IDS, type CoatId } from "../mascot/geometry";
 import { Icon } from "../ui/Icon";
 import { FOCUS_RING, PRESS } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { uiHeight, uiType } from "../ui/typography";
+import { coatName } from "./persona-coat";
 import { PersonaAvatar } from "./PersonaAvatar";
 
 const COLUMNS = 7;
@@ -42,7 +43,7 @@ export function PersonaAvatarChoices(props: {
       <View testID={props.testID} class="flex-row flex-wrap gap-1" style={{ width: gridWidth, padding: INSET }}>
         {COAT_IDS.map((id) => {
           const selected = () => !hasImage() && props.coat() === id;
-          const label = () => tr(COATS[id].name.en, COATS[id].name.zh);
+          const label = () => coatName(id);
           return (
             <BaseButton
               testID={props.coatTestID(id)}

@@ -192,10 +192,12 @@ test("a new personal agent appends after the saved order, and the next drop prun
   await app.waitFor("id:sidebar-persona-researcher");
   expect(personaRowOrder(app)).toEqual(["Writer", "Pip", "Researcher"]);
 
-  await app.press("id:sidebar-persona-add");
+  await app.press("id:sidebar-create");
+  await app.waitFor("id:create-sheet");
+  await app.press("id:create-option-blank");
   await app.waitFor("id:persona-create-form");
   await app.type("id:persona-name-input", "Nova");
-  await app.press("id:persona-create-submit");
+  await app.press("id:create-submit");
   await app.waitFor("id:sidebar-persona-nova");
   expect(personaRowOrder(app)).toEqual(["Writer", "Pip", "Researcher", "Nova"]);
 
@@ -211,10 +213,12 @@ test("a row that began as the only personal agent becomes draggable when a secon
   await app.waitFor("id:sidebar-pip");
   expect(app.count("text:Super Agents")).toBe(1);
 
-  await app.press("id:sidebar-persona-add");
+  await app.press("id:sidebar-create");
+  await app.waitFor("id:create-sheet");
+  await app.press("id:create-option-blank");
   await app.waitFor("id:persona-create-form");
   await app.type("id:persona-name-input", "Nova");
-  await app.press("id:persona-create-submit");
+  await app.press("id:create-submit");
   await app.waitFor("id:sidebar-persona-nova");
   expect(app.count("text:Super Agents")).toBe(1);
   expect(personaRowOrder(app)).toEqual(["Pip", "Nova"]);
@@ -234,20 +238,20 @@ test("a single personal agent has nowhere to go, and the fixed section add butto
   const app = await launch("welcome", { pinnedPersonalAgentIds: [] });
   await app.waitFor("id:sidebar-pip");
   expect(app.count("text:Super Agents")).toBe(1);
-  expect(app.count("id:sidebar-persona-add")).toBe(1);
-  expect(app.viewStyle("id:sidebar-persona-add")?.effectiveOpacity).toBe(1);
+  expect(app.count("id:sidebar-create")).toBe(1);
+  expect(app.viewStyle("id:sidebar-create")?.effectiveOpacity).toBe(1);
   await app.hover("id:sidebar-pip");
-  expect(app.viewStyle("id:sidebar-persona-add")?.effectiveOpacity).toBe(1);
+  expect(app.viewStyle("id:sidebar-create")?.effectiveOpacity).toBe(1);
 
   await app.drag("id:sidebar-pip", { x: 30, y: 50 });
   expect(app.count("id:sidebar-drag-lift")).toBe(0);
   expect(app.count("id:sidebar-drop-line")).toBe(0);
   expect(storedPersonaOrder(app) ?? []).toEqual([]);
-  expect(app.count("id:sidebar-persona-add")).toBe(1);
+  expect(app.count("id:sidebar-create")).toBe(1);
 
   await app.press("id:sidebar-pip");
   await app.waitFor("text:Hey, I'm Pip.");
-  expect(app.count("id:sidebar-persona-add")).toBe(1);
+  expect(app.count("id:sidebar-create")).toBe(1);
 });
 
 test("dragging a recent row reorders Recent; a tap still opens the session", async () => {

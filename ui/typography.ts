@@ -115,8 +115,23 @@ export function readingLeading(token: FontToken = "md"): string {
   return `leading-[${readingLineHeight(token)}px]`;
 }
 
-/** Chat bubble line height in integer points (`20px` at the 14pt default). */
+/**
+ * Chat-bubble reading typography on phones: starts at a comfortable 16pt/22px
+ * instead of the desktop's denser 14pt/20px bubble size, while user type
+ * settings keep scaling the whole ladder.
+ */
+function mobileBubbleMetrics(token: FontToken = "md"): { size: number; leading: number } {
+  const mobileBodyBoost = 16 / scale.md[0];
+  const ratio = (readingSize() / FONT_SIZES.reading.default) * mobileBodyBoost;
+  const [points] = scale[token];
+  const size = Math.max(9, Math.round(points * ratio));
+  const leading = Math.max(Math.ceil(size * 1.25), Math.round(size * (22 / 16)));
+  return { size, leading };
+}
+
+/** Chat bubble line height in integer points (`20px` at 14pt desktop default; `22px` at 16pt mobile default). */
 export function bubbleLineHeight(token: FontToken = "md"): number {
+  if (!platform.desktop) return mobileBubbleMetrics(token).leading;
   return Math.round(readingFontSize(token) * 1.43);
 }
 
@@ -125,14 +140,31 @@ export function bubbleLeading(token: FontToken = "md"): string {
   return `leading-[${bubbleLineHeight(token)}px]`;
 }
 
-/** Reading type locked to the compact integer chat-bubble line grid. */
+/** Reading type locked to the compact integer chat-bubble line grid (`14/20` desktop, `16/22` mobile). */
 export function bubbleType(token: FontToken = "md"): string {
+  if (!platform.desktop) {
+    const { size, leading } = mobileBubbleMetrics(token);
+    return `text-[${size}px]/[${leading}px]`;
+  }
   return `${readingType(token)} ${bubbleLeading(token)}`;
 }
 
 /** Inline code size in integer points (`12pt` at the 14pt reading default). */
 export function inlineCodeSize(token: FontToken = "md"): number {
   return Math.max(10, Math.round(readingFontSize(token) * 0.86));
+}
+
+/** Alias used by mobile touch bubble surfaces & tests. */
+export function bubbleReadingType(token: FontToken = "md"): string {
+  return platform.desktop ? readingType(token) : bubbleType(token);
+}
+
+export function bubbleReadingLineHeight(token: FontToken = "md"): number {
+  return platform.desktop ? readingLineHeight(token) : bubbleLineHeight(token);
+}
+
+export function bubbleReadingLeading(token: FontToken = "md"): string {
+  return platform.desktop ? readingLeading(token) : bubbleLeading(token);
 }
 
 export function codeType(): string {

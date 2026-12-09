@@ -13,8 +13,10 @@ import {
   isPersonaFolder,
   lastProject,
   newSession,
+  onGroupCleanup,
   onPersonalAgentCleanup,
   onStoreTeardown,
+  openGroupChat,
   personalAgents,
   sessionState,
   setDraft,
@@ -67,6 +69,11 @@ export type SplitTarget =
   | {
       kind: "doc";
       path: string;
+    }
+  | {
+      kind: "group";
+      groupId: string;
+      title?: string;
     };
 
 export interface SplitPaneState {
@@ -158,7 +165,9 @@ export function setSplitLiveSession(reader: SplitLiveSessionReader | undefined) 
 }
 
 export function splitTargetKey(target: SplitTarget): string {
-  return target.kind === "doc" ? `doc:${target.path}` : `chat:${target.file || target.ref}`;
+  if (target.kind === "doc") return `doc:${target.path}`;
+  if (target.kind === "group") return `group:${target.groupId}`;
+  return `chat:${target.file || target.ref}`;
 }
 
 export function focusPane(pane: FocusedPane) {
@@ -188,6 +197,7 @@ export function refreshWorkspaceBounds(): Promise<WorkspaceBounds | null> {
 function isPrimarySurface(target: SplitTarget): boolean {
   const v = untracked(currentView);
   if (target.kind === "doc") return v.name === "doc" && v.docId === target.path;
+  if (target.kind === "group") return v.name === "group" && v.groupId === target.groupId;
   if (v.name !== "chat") return false;
   const activeFile = untracked(sessionState)?.sessionFile ?? untracked(currentDaemonSession)?.file;
   const activeDaemon = untracked(currentDaemonId);
@@ -236,6 +246,7 @@ export function isTabInSplit(tab: OpenTab): boolean {
   const cur = split();
   if (!cur) return false;
   if (cur.target.kind === "doc") return tab.kind === "doc" && tab.ref === cur.target.path;
+  if (cur.target.kind === "group") return false;
   if (tab.kind !== "chat" || isDraftRef(tab.ref)) return false;
   const live = liveSession();
   const liveMatches = live !== undefined && live.key === (cur.target.file || cur.target.ref);
@@ -264,18 +275,16 @@ export function isTabInSplit(tab: OpenTab): boolean {
  *   so the dragged surface itself still opens in the requested split.
  */
 export function openSplit(target: SplitTarget, side: SplitSide = "right") {
-  let effective = target;
+  const effective = target;
   if (isPrimarySurface(target)) {
     const active = untracked(activeTabId);
     const others = untracked(openTabs).filter((t) => tabId(t) !== active);
     if (others.length > 0) {
       selectTab(others[0]);
-    } else if (target.kind === "chat") {
+    } else {
       // The dragged surface itself is the split's content. With no neighbour
       // tab to land on, the primary pane starts a fresh session instead.
       void newSession();
-    } else {
-      effective = newChatSplitTarget(undefined);
     }
   }
   if (effective.kind === "doc") ensureDoc(effective.path);
@@ -306,6 +315,15 @@ export function openNewChatSplit(side: SplitSide = "right", cwd?: string) {
   openSplit(newChatSplitTarget(cwd), side);
 }
 
+export function revealGroupChat(groupId: string) {
+  const cur = untracked(split);
+  if (cur?.target.kind === "group" && cur.target.groupId === groupId) {
+    focused.set("split");
+    return;
+  }
+  openGroupChat(groupId);
+}
+
 /** Closes the split pane without stopping any running daemon session. */
 export function closeSplit() {
   if (!untracked(split)) return;
@@ -334,6 +352,11 @@ export function promoteSplitToPrimary(liveRef?: SplitPromoteRef) {
   if (target.kind === "doc") {
     closeSplit();
     openDocTab(target.path, { newTab: true });
+    return;
+  }
+  if (target.kind === "group") {
+    closeSplit();
+    openGroupChat(target.groupId);
     return;
   }
   const live = untracked(liveSession);
@@ -481,6 +504,11 @@ onPersonalAgentCleanup(({ sessionId, personaId, file }) => {
     target.ref === `daemon:${sessionId}` ||
     (file !== undefined && (target.file === file || target.ref === file));
   if (same) closeSplit();
+});
+
+onGroupCleanup((groupId) => {
+  const target = untracked(split)?.target;
+  if (target?.kind === "group" && target.groupId === groupId) closeSplit();
 });
 
 onStoreTeardown(() => {

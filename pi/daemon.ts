@@ -1,6 +1,7 @@
 import { batch } from "nsh";
 import type { AcpRegistryResult, AgentHarnessStatus, CustomAgentConfig, RuntimeMode, WorktreeInfo } from "../agents/types";
 import type { SessionSummary } from "./sessions";
+import type { SessionTailRead } from "./session-file";
 import type { EditorInfo } from "../lib/editors";
 import type { DiscoveredBot, PersonaImportOrigin } from "../lib/bot-import";
 import type { CoatId } from "../mascot/geometry";
@@ -8,6 +9,34 @@ import type { Exit, Transport } from "./client";
 import { createLineSplitter } from "./jsonl";
 import type { Model, SessionModelConfig, SlashCommand, ThinkingLevel } from "./protocol";
 import type { Trigger, TriggerEvent, TriggerInput, TriggersSnapshot, TriggerTestMode, TriggerTestResult } from "./triggers";
+import type { PresetId, PresetProbeResult } from "../lib/persona-presets";
+
+export interface GroupMessage {
+  id: string;
+  role: "user" | "assistant";
+  senderPersonaId?: string;
+  senderName?: string;
+  text: string;
+  attachments?: unknown;
+  at: number;
+  mentions?: string[];
+}
+
+export interface GroupRecord {
+  id: string;
+  name: string;
+  memberPersonaIds: string[];
+  defaultPersonaId: string;
+  lastActivePersonaId?: string;
+  lastActiveAt?: number;
+  createdAt: number;
+  updatedAt: number;
+  unreadCount: number;
+  messages: GroupMessage[];
+  /** Runtime-only member currently composing the group's reply, when one is. */
+  respondingPersonaId?: string;
+  respondingState?: "working" | "queued";
+}
 
 /** Cached engine catalog shared across fresh sessions and windows by the session daemon. */
 export interface AgentCatalog {
@@ -54,6 +83,10 @@ export interface DaemonSession {
   createdBy?: string;
   /** The external bot this Super Agent was imported from, when one was: the server-side dedupe key. */
   importedFrom?: PersonaImportOrigin;
+  /** The built-in preset this persona was adopted from, when one was. */
+  presetId?: string;
+  /** Capability boundary persisted for a future Group roster; not user-facing Group UI in Phase 1. */
+  rosterCapability?: string;
   /** The automation that started this session, when an event did. */
   triggerId?: string;
   runtimeMode: RuntimeMode;
@@ -114,6 +147,12 @@ export interface DaemonCallbacks {
   onCatalog?(agentId: string, catalog: AgentCatalog): void;
   /** The automations and their recent events: on connect, then whenever either changes. */
   onTriggers?(snapshot: TriggersSnapshot): void;
+  onGroupUpdate?(group: GroupRecord): void;
+  onGroupMessage?(groupId: string, message: GroupMessage, group: GroupRecord): void;
+  onGroupDeleted?(groupId: string): void;
+  onGroupActivity?(group: GroupRecord): void;
+  /** WeChat channel status: on connect, then whenever it changes. */
+  onWechatStatus?(status: import("../lib/persona-presets").WechatStatus): void;
   onExit?(): void;
   /** When true, compact hello defers `hydrateCompactHello()` until the caller triggers it after first paint. */
   deferCompactHydrate?: boolean;
@@ -129,6 +168,22 @@ const triggersSnapshot = (value: unknown): TriggersSnapshot | undefined => {
     ...(typeof from.webhookPortError === "string" ? { webhookPortError: from.webhookPortError } : {}),
     triggers: from.triggers,
     events: Array.isArray(from.events) ? from.events : [],
+  };
+};
+
+const wechatStatusSnapshot = (value: unknown): import("../lib/persona-presets").WechatStatus | undefined => {
+  if (!value || typeof value !== "object") return undefined;
+  const from = value as Record<string, unknown>;
+  const status = from.status;
+  if (status !== "unlinked" && status !== "connected" && status !== "expired") return undefined;
+  return {
+    status,
+    ...(typeof from.accountId === "string" ? { accountId: from.accountId } : {}),
+    ...(typeof from.boundPersonaId === "string" ? { boundPersonaId: from.boundPersonaId } : {}),
+    ...(typeof from.pairingCode === "string" ? { pairingCode: from.pairingCode } : {}),
+    ...(typeof from.pairingExpiresAt === "number" ? { pairingExpiresAt: from.pairingExpiresAt } : {}),
+    ...(typeof from.pairingRotation === "number" ? { pairingRotation: from.pairingRotation } : {}),
+    ...(typeof from.pairedCount === "number" ? { pairedCount: from.pairedCount } : {}),
   };
 };
 
@@ -255,6 +310,7 @@ export class DaemonClient {
         this.compactHello = msg.compact === true;
         this.sessions = new Map(list.map((s) => [s.id, s]));
         const triggers = triggersSnapshot(msg.triggers);
+        const wechat = wechatStatusSnapshot(msg.wechat);
         batch(() => {
           if (this.callbacks.onSessions) {
             this.callbacks.onSessions(list, { hydrate: true });
@@ -262,6 +318,7 @@ export class DaemonClient {
             for (const session of list) this.callbacks.onSession(session);
           }
           if (triggers) this.callbacks.onTriggers?.(triggers);
+          if (wechat) this.callbacks.onWechatStatus?.(wechat);
           if (catalogs) {
             for (const [agentId, catalog] of Object.entries(catalogs)) {
               if (agentId && catalog) this.callbacks.onCatalog?.(agentId, catalog);
@@ -286,6 +343,16 @@ export class DaemonClient {
           const w = this.pending.get(msg.id)!;
           this.pending.delete(msg.id);
           w.resolve(snapshot ?? msg);
+        }
+        return;
+      }
+      case "wechat_status": {
+        const status = wechatStatusSnapshot(msg);
+        if (status) this.callbacks.onWechatStatus?.(status);
+        if (typeof msg.id === "string" && this.pending.has(msg.id)) {
+          const w = this.pending.get(msg.id)!;
+          this.pending.delete(msg.id);
+          w.resolve(status ?? msg);
         }
         return;
       }
@@ -316,6 +383,33 @@ export class DaemonClient {
         const sessionId = String(msg.sessionId);
         this.sessions.delete(sessionId);
         this.callbacks.onSessionRemoved?.(sessionId);
+        return;
+      }
+      case "group_update": {
+        const group = msg.group as GroupRecord;
+        if (group) this.callbacks.onGroupUpdate?.(group);
+        if (typeof msg.id === "string" && this.pending.has(msg.id)) {
+          const w = this.pending.get(msg.id)!;
+          this.pending.delete(msg.id);
+          w.resolve(msg);
+        }
+        return;
+      }
+      case "group_message": {
+        const groupId = String(msg.groupId);
+        const message = msg.message as GroupMessage;
+        const group = msg.group as GroupRecord;
+        if (groupId && message) this.callbacks.onGroupMessage?.(groupId, message, group);
+        return;
+      }
+      case "group_deleted": {
+        const groupId = String(msg.groupId ?? msg.id);
+        this.callbacks.onGroupDeleted?.(groupId);
+        return;
+      }
+      case "group_activity": {
+        const group = msg.group as GroupRecord;
+        if (group) this.callbacks.onGroupActivity?.(group);
         return;
       }
       case "out": {
@@ -399,7 +493,7 @@ export class DaemonClient {
               this.streams.set(session.id, set);
             }
             set.add(stream);
-            w.resolve({ session, stream });
+            w.resolve({ session, stream, liveReplayOverflowed: msg.liveReplayOverflowed === true });
           } else {
             w.resolve(msg);
           }
@@ -488,7 +582,7 @@ export class DaemonClient {
         }, timeoutMs);
       }
       try {
-        void Promise.resolve(this.transport.write(`${JSON.stringify({ id, type, ...payload })}\n`)).catch((error) => {
+        void Promise.resolve(this.transport.write(`${JSON.stringify({ ...payload, id, type })}\n`)).catch((error) => {
           this.pending.delete(id);
           this.pendingAttaches.delete(id);
           settle.reject(error instanceof Error ? error : new Error(String(error)));
@@ -570,8 +664,9 @@ export class DaemonClient {
     path: string,
     maxBytes = 256 * 1024,
     endOffsetBytes?: number,
-  ): Promise<{ headLine: string; tailText: string; tailOffsetBytes: number; totalBytes: number; endOffsetBytes?: number; headEndBytes?: number; lineStartBytes?: number }> {
-    return this.call("read_file_tail", { path, maxBytes, ...(endOffsetBytes !== undefined ? { endOffsetBytes } : {}) });
+    minTurns?: number,
+  ): Promise<SessionTailRead & { endOffsetBytes?: number }> {
+    return this.call("read_file_tail", { path, maxBytes, ...(endOffsetBytes !== undefined ? { endOffsetBytes } : {}), ...(minTurns !== undefined ? { minTurns } : {}) });
   }
 
   /** Saved-session scan served by the daemon's warmed indexer. */
@@ -627,6 +722,52 @@ export class DaemonClient {
     return { session: res.session, created: res.created === true };
   }
 
+  /** Read-only dependency facts for one preset card; never includes credential material. */
+  async presetProbe(input: { presetId?: PresetId; workspace?: string } = {}): Promise<PresetProbeResult> {
+    const res = await this.call<{ probe: PresetProbeResult }>("preset_probe", { input });
+    return res.probe;
+  }
+
+  /** Atomically writes the preset persona, its registry record, and its starter automations. */
+  async adoptPersonaPreset(input: PersonaPresetAdoptInput): Promise<PersonaPresetAdoptResult> {
+    return this.call<PersonaPresetAdoptResult>("persona_adopt_preset", { input });
+  }
+
+  /** Redacted WeChat channel status (no token). */
+  async wechatStatus(): Promise<import("../lib/persona-presets").WechatStatus> {
+    return this.call("wechat_status");
+  }
+
+  /** Starts a new QR login flow; returns the QR URL and token for polling. */
+  async wechatQrStart(): Promise<{ qrUrl: string; qrToken: string }> {
+    return this.call("wechat_qr_start");
+  }
+
+  /** Polls the QR scan status; returns "waiting" or "connected". */
+  async wechatQrPoll(qrToken: string): Promise<{ status: "waiting" | "connected" | "expired"; accountId?: string; scanned?: boolean }> {
+    return this.call("wechat_qr_poll", { qrToken });
+  }
+
+  /** Disconnects the WeChat channel and clears all state. */
+  async wechatDisconnect(): Promise<{ ok: boolean }> {
+    return this.call("wechat_disconnect");
+  }
+
+  /** Resets the pairing code for a new pairing attempt. */
+  async wechatPairReset(): Promise<{ pairingCode: string; expiresAt?: number; rotation?: number }> {
+    return this.call("wechat_pair_reset");
+  }
+
+  /** Binds the WeChat channel to a specific persona session. */
+  async wechatBindPersona(personaId: string): Promise<{ ok: boolean }> {
+    return this.call("wechat_bind_persona", { personaId });
+  }
+
+  /** Sends a control-plane message with optional non-user attribution (`fromLabel` produces a pipi-message envelope). */
+  async send(sessionId: string, message: string, options: { fromLabel?: string } = {}): Promise<{ queued?: boolean; delivery?: string | false }> {
+    return this.call("send", { sessionId, message, ...(options.fromLabel ? { fromLabel: options.fromLabel } : {}) });
+  }
+
   /** Git worktree state served by the daemon process. */
   async worktreeStatus(cwd: string): Promise<{ isGitRepo: boolean; root?: string; branch?: string; headCommit?: string; dirty?: boolean; worktrees?: WorktreeInfo[] }> {
     const res = await this.call<{ status: { isGitRepo: boolean; root?: string; branch?: string; headCommit?: string; dirty?: boolean; worktrees?: WorktreeInfo[] } }>("worktree_status", { cwd });
@@ -643,10 +784,10 @@ export class DaemonClient {
    * live when it is already loaded — and returns the virtual transport to
    * drive it with plus the session record.
    */
-  async attach(spec: DaemonAttachSpec): Promise<{ transport: VirtualTransport; session: DaemonSession }> {
-    let attached: { session: DaemonSession; stream: VirtualStream };
+  async attach(spec: DaemonAttachSpec) {
+    let attached: { session: DaemonSession; stream: VirtualStream; liveReplayOverflowed: boolean };
     try {
-      attached = await this.call<{ session: DaemonSession; stream: VirtualStream }>("attach", { session: spec }, true);
+      attached = await this.call<typeof attached>("attach", { session: spec }, true);
     } finally {
       if (spec.attachTag) this.attachStarts.delete(spec.attachTag);
     }
@@ -747,7 +888,7 @@ export class DaemonClient {
       end: detachStream,
       kill: detachStream,
     };
-    return { transport: virtual, session };
+    return { transport: virtual, session, liveReplayOverflowed: attached.liveReplayOverflowed };
   }
 
   /** Ends the session's process (the record survives; the next attach revives it). */
@@ -801,6 +942,39 @@ export class DaemonClient {
   /** Deletes a custom personal agent, its registry record, and its folder after the UI's confirmation. */
   async deletePersona(sessionId: string): Promise<void> {
     await this.call("persona_delete", { sessionId });
+  }
+
+  async listGroups(): Promise<GroupRecord[]> {
+    const res = await this.call("group_list", {});
+    return (res as { groups: GroupRecord[] }).groups ?? [];
+  }
+
+  async readGroup(groupId: string, limit?: number): Promise<GroupRecord> {
+    const res = await this.call("group_read", { groupId, limit });
+    return (res as { group: GroupRecord }).group;
+  }
+
+  async createGroup(input: { name: string; memberPersonaIds: string[]; defaultPersonaId?: string }): Promise<GroupRecord> {
+    const res = await this.call("group_create", input);
+    return (res as { group: GroupRecord }).group;
+  }
+
+  async updateGroup(groupId: string, patch: { name?: string; memberPersonaIds?: string[]; defaultPersonaId?: string }): Promise<GroupRecord> {
+    const res = await this.call("group_update", { groupId, ...patch });
+    return (res as { group: GroupRecord }).group;
+  }
+
+  async deleteGroup(groupId: string): Promise<void> {
+    await this.call("group_delete", { groupId });
+  }
+
+  async sendGroupMessage(groupId: string, message: string, opts?: { mentions?: string[]; attachments?: unknown }): Promise<{ targetPersonaId: string }> {
+    const res = await this.call("group_send", { groupId, message, ...opts });
+    return res as { targetPersonaId: string };
+  }
+
+  async markGroupRead(groupId: string): Promise<void> {
+    await this.call("group_mark_read", { groupId });
   }
 
   /** Starts a detached-or-child session (the compare flow): its answer goes to the user. */
@@ -937,4 +1111,39 @@ export interface PersonaImportInput {
   model?: { provider: string; id: string };
   thinkingLevel?: ThinkingLevel;
   modelConfigs?: Record<string, string | boolean>;
+}
+
+
+export interface PersonaPresetAdoptInput {
+  presetId: PresetId;
+  name?: string;
+  description?: string;
+  coat?: string;
+  agentId?: string;
+  model?: { provider: string; id: string };
+  thinkingLevel?: ThinkingLevel;
+  thinking?: ThinkingLevel;
+  modelConfigs?: Record<string, string | boolean>;
+  runtimeMode?: RuntimeMode;
+  config: {
+    /** Required for repo-auditor, optional local context for github-steward, and omitted entirely by the zero-dependency presets. */
+    workspace?: string;
+    githubRepo?: string;
+    /** Custom Markdown library; omitted means pipi's built-in `<dataDir>/docs`. */
+    docsFolder?: string;
+    /** Curated radar topic-pack ids; omitted means every curated pack. */
+    topicPacks?: string[];
+    customRssUrl?: string;
+    wechatQr?: boolean;
+  };
+  selectedTriggerKeys?: string[];
+  /** Optional UI-localized display names keyed by starter trigger key; blank or unknown entries fall back to daemon copy. */
+  triggerTitles?: Record<string, string>;
+}
+
+export interface PersonaPresetAdoptResult {
+  session: DaemonSession;
+  triggers: Trigger[];
+  kickoffPrompt: string;
+  probe: PresetProbeResult;
 }

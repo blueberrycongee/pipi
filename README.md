@@ -1,7 +1,7 @@
 <div align="center">
   <img src="icon.png" width="92" height="92" alt="pipi">
   <h1>pipi</h1>
-  <p><strong>为编码智能体打造的原生桌面控制台</strong></p>
+  <p><strong>把你电脑里的所有 AI Agent，装进一个像 iMessage 一样顺手的原生桌面。</strong></p>
   <p>
     <strong>简体中文</strong> ·
     <a href="README.en.md">English</a> ·
@@ -11,7 +11,7 @@
     <a href="README.fr.md">Français</a> ·
     <a href="README.de.md">Deutsch</a> ·
     <a href="README.es.md">Español</a> ·
-    <a href="https://github.com/blueberrycongee/pipi/releases">下载安装包</a>
+    <a href="https://github.com/blueberrycongee/pipi/releases">下载</a>
   </p>
   <p>
     <a href="https://github.com/blueberrycongee/pipi/releases">
@@ -22,88 +22,78 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/promo/chat-zh-dark.png">
-  <img alt="pipi 主界面：一个已完成的限流器修复会话，侧边栏列着多个编码智能体的最近会话" src="assets/promo/chat-zh.png">
+  <img alt="pipi 主界面" src="assets/promo/chat-zh.png">
 </picture>
 
-pipi 是一款用 [nsh](https://nsh.dev) 写的跨平台原生桌面应用（不用 Electron）。它把你电脑上已经装好的编码智能体收进同一个窗口：扩展、登录态、订阅、API 密钥和会话历史都原样接上；终端里能用的，打开 pipi 就能接着用。
+不用 Electron。pipi 用 [nsh](https://nsh.dev) 写成，打开即用——你终端里已经装好、登好的 Claude Code、Codex、Devin、Cursor、Gemini CLI、Pi……全都会自动认出来，订阅、API Key、扩展和历史记录原样接上。
 
-> pipi 仍在早期。它最初是作者拿来认真试用 nsh 的项目；现在目标已经是一个真正可用的桌面应用，但粗糙和不稳定仍然会有。
+> pipi 还在快速迭代。最初只是拿来认真折腾 nsh 的副项目，现在已经是每天都在用的主力工具，但粗糙和小脾气依然会有。
 
-## 一个窗口，所有智能体
+---
 
-pipi 会自动发现本机已安装的智能体：当前内置支持 **20 种**，也可以添加任何 ACP 兼容命令。完整清单见下文。
+## 像聊天一样，同时指挥一整排 Agent
 
-- **并行而不互相打断。** 切换会话不会掐断正在跑的任务；后台进度、等待审批和未读答案，在侧边栏就能看到。
-- **同一任务，几家一起做。** `⌘⇧O` 把同一个任务同时交给多个智能体，各自开会话、各自作答，方便你并排比较。
-- **交接不必复制粘贴。** 一段对话可以带着精简后的上下文交给另一个智能体继续；活太大时，也可以委派子会话并行完成。
-- **边界仍然清楚。** 子会话权限永远不会超过父会话；需要隔离时，并行会话可以进入各自的 Git worktree 分支。
+切到窄边视图，左边是一排常驻的 **Super Agent**，右边是干净的 iMessage 气泡。
 
-## Pip 和更多 Super Agent
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/promo/compact-rail-zh-dark.png">
+  <img alt="pipi 窄边视图：左侧常驻一排 Super Agent，右侧 iMessage 式气泡对话" src="assets/promo/compact-rail-zh.png">
+</picture>
 
-Pip 是默认的 Super Agent，钉在侧边栏顶部。它不是每次任务都重新认识你的助手，而是一位长期同事：`PERSONA.md` 写着它是谁（你可以改），`MEMORY.md` 是它跨会话保留的笔记。
-
-你还可以创建更多 Super Agent。每一位都有自己的文件夹、名字、头像和外观，也可以单独选择引擎、模型、thinking 强度和模型配置。Pip 这只小幽灵一共有 **14 款猫狗外观**：7 款猫，7 款狗。
-
-对话是 iMessage 式气泡：回答按自然的节奏分成几段；前一段说得不好，它可以就地修订，每个版本都留底。真正长或结构化的结果不会硬塞进气泡——`present_files` 能把 Markdown 报告、图片、视频、音频、PDF 和其他交付文件直接展在对话里，`.md` 会打开成 pipi 的原生文档标签页。
-
-遇到编码工作，Super Agent 会把子任务交给合适的智能体去做；会话卡片实时显示进度，点进去就能督战。
+它们不是用完就丢的一次性窗口，而是真的「长期同事」：
+* 每个 Super Agent 都有自己的名字、头像、文件夹、模型配置，以及跨会话记住事情的 `PERSONA.md` 和 `MEMORY.md`（还有 **14 款猫狗小幽灵** 可以换）。
+* **聊完直接交活**：遇到写代码、查资料、跑脚本，Super Agent 会自己把子任务派给合适的编码 Agent，卡片实时滚进度，点进去就能督战。
+* **真并行，不打架**：切走会话不会掐断任务；按 `⌘⇧O` 还能把同一件事同时甩给好几家 Agent 赛马，并排看谁写得更好；需要隔离时各自进独立的 Git worktree。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/promo/pip-zh-dark.png">
-  <img alt="Pip 对话：iMessage 式气泡、已编辑标记、内联图表和两张委派会话卡片" src="assets/promo/pip-zh.png">
+  <img alt="Pip 对话：气泡、内联文件与委派会话卡片" src="assets/promo/pip-zh.png">
 </picture>
 
-## 「帮我盯着 xx」
+---
 
-在任意对话里直接说：「帮我盯着这个页面，降价了告诉我。」Super Agent 会把这句话整理成一条自动化，并在回复上方留下一行「已创建自动化 ⚡ 名称」，点一下就能查看、暂停、编辑或删除。某个 Super Agent 名下的全部自动化都在它的面板里：点对话顶部的头像和名字（或按 ⇧⌘I）打开，可以逐条开关，也可以用 + 手动新建。
+## 「帮我盯着 xx」——没动静时，0 Token
 
-可选的事件源有七类：
+在对话里随口说一句：「帮我盯着这个页面，降价了告诉我」或者「这个脚本报错了叫我」。
 
-- `http`：网页、JSON API、RSS/Atom、价格或 GitHub release 盯守
-- `fs`：文件或文件夹变化
-- Standard Webhooks：给外部服务推送的签名本机地址
-- `pipi emit`：脚本和外部工具都能使用的主题总线
-- `command`：定时运行脚本，按输出差异、非空输出或退出码触发
-- `schedule`：cron 表达式，或一次性定时
-- `session`：其他会话完成、失败或等待审批
+Super Agent 会直接帮你建好一条自动化，盯网页、盯 GitHub Release、盯本地文件变化、盯定时命令、盯其他会话跑完。**所有轮询、过滤和去重都在本地完成，没触发时一分钱 Token 都不花**，真有事了再叫醒 Agent 来找你。
 
-轮询、抽取、过滤、去重、防抖、冷却和限流都在唤醒智能体之前完成，所以**盯守本身零 token**；真的有事后，事件才会带着你的要求进入会话。`once` 表示盯到即停；没什么值得打扰时，`<pipi-noop/>` 会让这次检查安静收场。
+---
 
-## 文档、分屏和日常手感
+## 一些做得很认真、用起来很爽的小东西
 
-- **Markdown 文档是第一类公民。** 文档就是真实文件，保存在透明、可配置的本地文件夹里；可以在会话里 `@` 进来，也可以从文档显式发给某个会话。智能体或其他编辑器改过的内容会先合入打开中的文档，不会悄悄覆盖你还没读到的改动。
-- **DocOrb 就在文档旁边。** 圈选一段文字或直接提问，它可以就地替换、插入和重写；用的是你单独选择的引擎、模型、thinking 和权限。改动会高亮，能一键撤回，也能随时转入完整对话。
-- **分屏不用想象布局。** 把标签或侧边栏里的会话拖向左右落区，就能把 Super Agent、编码会话和 Markdown 文档两两并排；宽度可拖，左右可换。
-- **界面说八种语言。** 首次启动就会询问语言：English、简体中文、繁體中文、日本語、한국어、Français、Deutsch、Español；之后也可以在设置里跟随系统或单独选择。
-- **小东西也都认真做了。** 命令面板（`⌘K` / `Ctrl+K`）、斜杠命令、图片粘贴、会话归档、按各引擎实际上报统计的用量、可调字号，以及从静态图片到视频、Wallpaper Engine `project.json`、实时着色器的壁纸系统。
+* **Markdown 文档即真实文件**：报告和长结果直接展成原生文档标签页，不会硬塞进窄气泡里。旁边自带 **DocOrb**，圈选一段文字就能就地改写、一键撤回。
+* **拖一下就分屏**：把任意会话或文档拖到左右两边，一边和 Super Agent 聊天，一边看代码或改文档。
+* **壁纸有点好玩**：支持静态图、视频、实时着色器，甚至直接吃 Wallpaper Engine 的 `project.json`。
+* **八种语言**：中 / 英 / 繁 / 日 / 韩 / 法 / 德 / 西，开箱即用。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/promo/settings-zh-dark.png">
-  <img alt="pipi 设置面板：外观、语言、壁纸和 14 款猫狗外观" src="assets/promo/settings-zh.png">
+  <img alt="pipi 设置面板：外观、壁纸与 14 款猫狗外观" src="assets/promo/settings-zh.png">
 </picture>
+
+---
 
 ## 下载
 
-前往 [GitHub Releases](https://github.com/blueberrycongee/pipi/releases) 下载：
+直接去 [GitHub Releases](https://github.com/blueberrycongee/pipi/releases) 下对应安装包：
 
-| 平台 | 安装包 | 要求 |
-| --- | --- | --- |
-| **macOS** (Apple Silicon) | `pipi-*-mac-arm64.dmg` | macOS 14+，已签名公证 |
-| **Windows** (x64) | `pipi-*-windows-x64*.zip` / `setup.exe` | Windows 10 (1809)+；当前安装包未签名，首次运行如遇 SmartScreen 请确认运行 |
-| **Linux** (x64) | `pipi-*-linux-x64.tar.gz` | GTK 4.14+（Ubuntu 24.04 及以上） |
+* **macOS (Apple Silicon)**：`pipi-*-mac-arm64.dmg`（macOS 14+）
+* **Windows (x64)**：`pipi-*-windows-x64*.zip` / `setup.exe`
+* **Linux (x64)**：`pipi-*-linux-x64.tar.gz`（GTK 4.14+）
 
-> pipi 是纯桌面应用。使用前请安装至少一个受支持的编码智能体并完成登录（或在 **设置** 中配置 API 密钥）；各智能体自己的运行时要求仍以官方说明为准。对于 JavaScript CLI，pipi 自带一个私有的 Node 22 LTS 作为最后的兜底宿主，但不会抢在你自己的 Node 或智能体前面。
+> 使用前电脑里至少装好一个你常用的编码 Agent 并登录即可。
 
-## 支持的编码智能体
+---
 
-**内置（20 种）：**
+## 支持的智能体（内置 20 种 + 任意 ACP）
 
 Pi · Claude Code · Codex · Devin · Cursor · OpenCode · Gemini CLI · GitHub Copilot · Grok · Goose · Kimi Code · Qwen Code · MiniMax Code · Qoder CLI · DeepSeek Harness · Antigravity · Hermes · Kiro · Factory Droid · Amp
 
-**自定义：** 任何 ACP 兼容命令（本地二进制、`npx` 或 `uvx`）。
+以及任何 ACP 兼容命令（本地二进制、`npx`、`uvx`）。
+
+---
 
 ## 反馈
 
-欢迎通过 [Issues](https://github.com/blueberrycongee/pipi/issues) 提交 Bug 与建议。开发者请见 [AGENTS.md](AGENTS.md)。
-
-pipi 由 nsh 驱动，也站在这些智能体 CLI 与 ACP 生态的肩膀上。
+遇到 Bug 或有好点子，欢迎直接提 [Issue](https://github.com/blueberrycongee/pipi/issues)（带上截图最快）。开发者指南见 [AGENTS.md](AGENTS.md)。

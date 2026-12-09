@@ -24,6 +24,8 @@ const DAEMON = path.join(__dirname, "pipi-daemon.mjs");
 const FINGERPRINT_FILES = [
   "pipi-daemon.mjs",
   "pipi-capabilities.mjs",
+  "preview-text.mjs",
+  "memory-db.mjs",
   "mobile-beta.mjs",
   "daemon-client.mjs",
   "daemon-link.mjs",
@@ -37,10 +39,13 @@ const FINGERPRINT_FILES = [
   "mesh-client.mjs",
   "triggers.mjs",
   "external-agent.mjs",
+  "session-heal.mjs",
+  "session-heal-core.mjs",
   "codex-app-server.mjs",
   "external-bridge-host.mjs",
   "launch-pi.mjs",
   "pipi-orchestrator-extension.mjs",
+  "persona-presets.mjs",
   "pipi-mcp-stdio.mjs",
   "acp-form.mjs",
   "acp-registry.mjs",
@@ -59,6 +64,8 @@ const FINGERPRINT_FILES = [
   "workspace-path.mjs",
   "worktree.mjs",
   "media-cache.mjs",
+  "groups.mjs",
+  "weixin-ilink.mjs",
 ];
 
 /**

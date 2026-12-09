@@ -55,7 +55,8 @@ test("the phone's screens", async () => {
     await app.waitFor("label:Message", { timeout: 20_000 });
     await shot(app, `welcome-${scheme}`);
     await app.type("label:Message", "a long answer please");
-    await app.submit("label:Message");
+    await app.waitFor("id:composer-send", { timeout: 10_000 });
+    await app.press("id:composer-send");
     await app.wait(700);
     await shot(app, `running-${scheme}`);
     await app.waitFor("text:Finished in under 1 second", { timeout: 20_000 }).catch(() => app.wait(3000));
@@ -123,7 +124,8 @@ async function leaveChat(app: App) {
 }
 async function say(app: App, words: string) {
   await app.type("label:Message", words);
-  await app.submit("label:Message");
+  await app.waitFor("id:composer-send", { timeout: 10_000 });
+  await app.press("id:composer-send");
 }
 async function switchTo(app: App, name: string) {
   await app.press("id:home-settings");

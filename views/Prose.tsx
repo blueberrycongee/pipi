@@ -1492,6 +1492,8 @@ export function proseRows(row: { id: string; text: string; streaming: boolean; p
   const prevChunks = before?.rows[before.rows.length - 1]?.chunks;
   const chunks = advanceDocVeil(row.id, blocks, row.streaming, startIndex, prevChunks);
 
+  const prevShapeCount = before?.shapes?.length ?? 0;
+  const prevBlockCount = before?.blocks?.length ?? 0;
   const shapes = row.streaming ? new Array<string>(blocks.length) : undefined;
   const rows: ProseRow[] = new Array(blocks.length);
 
@@ -1506,7 +1508,12 @@ export function proseRows(row: { id: string; text: string; streaming: boolean; p
   for (let index = startIndex; index < blocks.length; index++) {
     const block = blocks[index];
     const tail = row.streaming && index === blocks.length - 1;
-    const shape = JSON.stringify(block);
+    // During streaming only the last block grows between deltas; when the block
+    // count is unchanged the non-tail shapes are carried forward verbatim,
+    // avoiding one JSON.stringify per interior block per delta.
+    const shape = (!tail && blocks.length === prevBlockCount && before?.shapes?.[index])
+      ? before.shapes[index]
+      : JSON.stringify(block);
     if (shapes) shapes[index] = shape;
     const old = before?.rows[index];
     const pip: PipRowSlot | undefined = row.pip

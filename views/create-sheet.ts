@@ -1,0 +1,81 @@
+import { signal } from "nsh";
+import type { PresetId } from "../lib/persona-presets";
+import { MAX_GROUP_MEMBERS } from "./create-sheet-model";
+
+/** Where the one panel stands: the browse list, one draft being configured, or the bots this Mac already has. */
+export type CreateSheetView = "browse" | "configure" | "import";
+
+/** What the configure view is building; its name arrives live from the form. */
+export interface CreateDraft {
+  kind: "blank" | "preset";
+  presetId?: PresetId;
+  /** A name the user typed into the `To:` field before there was a row for it. */
+  name: string;
+}
+
+/** The one open flag every entry (sidebar `+`, rail `+`, group section `+`, ⌘N, palette) writes. */
+export const createSheetOpen = signal(false);
+export const createSheetView = signal<CreateSheetView>("browse");
+/** The people on the line — the only thing that decides whether the footer makes a chat or a group. */
+export const createChips = signal<string[]>([]);
+export const createQuery = signal("");
+export const createDraft = signal<CreateDraft | undefined>(undefined);
+
+export function openCreate(options: { presetId?: PresetId; name?: string; view?: CreateSheetView; chips?: string[] } = {}) {
+  const initialChips = Array.isArray(options.chips)
+    ? [...new Set(options.chips.filter(Boolean))].slice(0, MAX_GROUP_MEMBERS)
+    : [];
+  createChips.set(initialChips);
+  createQuery.set("");
+  if (options.presetId) {
+    choosePreset(options.presetId);
+    return;
+  }
+  if (options.view === "configure") {
+    chooseBlank(options.name ?? "");
+    return;
+  }
+  createDraft.set(undefined);
+  createSheetView.set(options.view ?? "browse");
+  createSheetOpen.set(true);
+}
+
+export function chooseBlank(name: string) {
+  createDraft.set({ kind: "blank", name });
+  createSheetView.set("configure");
+  createSheetOpen.set(true);
+}
+
+export function choosePreset(presetId: PresetId) {
+  createDraft.set({ kind: "preset", presetId, name: "" });
+  createSheetView.set("configure");
+  createSheetOpen.set(true);
+}
+
+export function showImport() {
+  createSheetView.set("import");
+  createSheetOpen.set(true);
+}
+
+export function backToBrowse() {
+  createDraft.set(undefined);
+  createSheetView.set("browse");
+}
+
+export function closeCreate() {
+  createSheetOpen.set(false);
+  createSheetView.set("browse");
+  createChips.set([]);
+  createQuery.set("");
+  createDraft.set(undefined);
+}
+
+export function toggleChip(personaId: string) {
+  createChips.update((current) =>
+    current.includes(personaId) ? current.filter((id) => id !== personaId) : current.length >= MAX_GROUP_MEMBERS ? current : [...current, personaId],
+  );
+}
+
+export function removeChip(personaId: string) {
+  createChips.update((current) => current.filter((id) => id !== personaId));
+}

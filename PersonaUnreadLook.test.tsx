@@ -61,7 +61,7 @@ for (const colorScheme of ["light", "dark"] as const) {
     const app = await launch(colorScheme, [personaSeed("s_pip", "default", "Pip", 12)]);
     await app.waitFor("id:sidebar-pip-unread >> text:12");
     const badge = app.layout("id:sidebar-pip-unread")!;
-    const plus = app.layout("id:sidebar-persona-add")!;
+    const plus = app.layout("id:sidebar-create")!;
     const axis = plus.x + plus.width;
     expect(Math.abs(badge.x + badge.width - axis)).toBeLessThanOrEqual(1);
     await app.screenshot(`.nsh/shots/persona-unread-axis-${colorScheme}.png`);

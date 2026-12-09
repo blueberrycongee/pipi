@@ -4,6 +4,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { tempDir } from "../tests/node-temp.mjs";
 import {
   createTriggerEngine,
   filterMiss,
@@ -71,7 +72,7 @@ function manualClock(start = new Date(2026, 2, 2, 8, 0, 0).getTime()) {
 }
 
 function setup(t, extra = {}) {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-triggers-test-"));
+  const home = tempDir("pipi-triggers-test-");
   const clock = manualClock();
   const fired = [];
   const watchers = [];

@@ -25,12 +25,15 @@ import editorsAsset from "../sidecar/editors.mjs?url";
 import envPathsAsset from "../sidecar/env-paths.mjs?url";
 import errorEchoAsset from "../sidecar/error-echo.mjs?url";
 import externalAgentAsset from "../sidecar/external-agent.mjs?url";
+import sessionHealAsset from "../sidecar/session-heal.mjs?url";
+import sessionHealCoreAsset from "../sidecar/session-heal-core.mjs?url";
 import externalBridgeHostAsset from "../sidecar/external-bridge-host.mjs?url";
 import launchPiAsset from "../sidecar/launch-pi.mjs?url";
 import listSessionsAsset from "../sidecar/list-sessions.mjs?url";
 import listSessionsCoreAsset from "../sidecar/list-sessions-core.mjs?url";
 import localPathAsset from "../sidecar/local-path.mjs?url";
 import mediaCacheAsset from "../sidecar/media-cache.mjs?url";
+import memoryDbAsset from "../sidecar/memory-db.mjs?url";
 import messageEditsAsset from "../sidecar/message-edits.mjs?url";
 import messageEditsCoreAsset from "../sidecar/message-edits-core.mjs?url";
 import meshClientAsset from "../sidecar/mesh-client.mjs?url";
@@ -40,6 +43,8 @@ import pipiCliAsset from "../sidecar/pipi-cli.mjs?url";
 import pipiDaemonAsset from "../sidecar/pipi-daemon.mjs?url";
 import pipiMcpStdioAsset from "../sidecar/pipi-mcp-stdio.mjs?url";
 import pipiOrchestratorExtensionAsset from "../sidecar/pipi-orchestrator-extension.mjs?url";
+import personaPresetsAsset from "../sidecar/persona-presets.mjs?url";
+import previewTextAsset from "../sidecar/preview-text.mjs?url";
 import pricingAsset from "../sidecar/pricing.mjs?url";
 import probeAgentsAsset from "../sidecar/probe-agents.mjs?url";
 import probeAgentsCoreAsset from "../sidecar/probe-agents-core.mjs?url";
@@ -54,12 +59,14 @@ import tailscaleAsset from "../sidecar/tailscale.mjs?url";
 import sessionIndexAsset from "../sidecar/session-index.mjs?url";
 import syncLogAsset from "../sidecar/sync-log.mjs?url";
 import gitDiffAsset from "../sidecar/git-diff.mjs?url";
+import groupsAsset from "../sidecar/groups.mjs?url";
 import triggersAsset from "../sidecar/triggers.mjs?url";
 import usageStatsAsset from "../sidecar/usage-stats.mjs?url";
 import workspacePathAsset from "../sidecar/workspace-path.mjs?url";
 import worktreePathAsset from "../sidecar/worktree-path.mjs?url";
 import worktreeAsset from "../sidecar/worktree.mjs?url";
 import worktreeCoreAsset from "../sidecar/worktree-core.mjs?url";
+import weixinIlinkAsset from "../sidecar/weixin-ilink.mjs?url";
 import wsAsset from "../sidecar/ws.mjs?url";
 
 /** Every helper a sidecar tree needs, by file name, as the running bundle's `asset:/` URL. */
@@ -77,12 +84,15 @@ export const SIDECAR_ASSETS: Record<string, string> = {
   "env-paths.mjs": envPathsAsset,
   "error-echo.mjs": errorEchoAsset,
   "external-agent.mjs": externalAgentAsset,
+  "session-heal.mjs": sessionHealAsset,
+  "session-heal-core.mjs": sessionHealCoreAsset,
   "external-bridge-host.mjs": externalBridgeHostAsset,
   "launch-pi.mjs": launchPiAsset,
   "list-sessions.mjs": listSessionsAsset,
   "list-sessions-core.mjs": listSessionsCoreAsset,
   "local-path.mjs": localPathAsset,
   "media-cache.mjs": mediaCacheAsset,
+  "memory-db.mjs": memoryDbAsset,
   "message-edits.mjs": messageEditsAsset,
   "message-edits-core.mjs": messageEditsCoreAsset,
   "mesh-client.mjs": meshClientAsset,
@@ -92,6 +102,8 @@ export const SIDECAR_ASSETS: Record<string, string> = {
   "pipi-daemon.mjs": pipiDaemonAsset,
   "pipi-mcp-stdio.mjs": pipiMcpStdioAsset,
   "pipi-orchestrator-extension.mjs": pipiOrchestratorExtensionAsset,
+  "persona-presets.mjs": personaPresetsAsset,
+  "preview-text.mjs": previewTextAsset,
   "pricing.mjs": pricingAsset,
   "probe-agents.mjs": probeAgentsAsset,
   "probe-agents-core.mjs": probeAgentsCoreAsset,
@@ -105,6 +117,7 @@ export const SIDECAR_ASSETS: Record<string, string> = {
   "session-index.mjs": sessionIndexAsset,
   "sync-log.mjs": syncLogAsset,
   "git-diff.mjs": gitDiffAsset,
+  "groups.mjs": groupsAsset,
   "tailscale.mjs": tailscaleAsset,
   "triggers.mjs": triggersAsset,
   "usage-stats.mjs": usageStatsAsset,
@@ -112,6 +125,7 @@ export const SIDECAR_ASSETS: Record<string, string> = {
   "worktree-path.mjs": worktreePathAsset,
   "worktree.mjs": worktreeAsset,
   "worktree-core.mjs": worktreeCoreAsset,
+  "weixin-ilink.mjs": weixinIlinkAsset,
   "ws.mjs": wsAsset,
 };
 
@@ -514,6 +528,8 @@ export async function daemonHome(dataDir: string): Promise<string> {
 export const SIDECAR_FINGERPRINT_FILES = [
   "pipi-daemon.mjs",
   "pipi-capabilities.mjs",
+  "preview-text.mjs",
+  "memory-db.mjs",
   "mobile-beta.mjs",
   "daemon-client.mjs",
   "daemon-link.mjs",
@@ -527,10 +543,13 @@ export const SIDECAR_FINGERPRINT_FILES = [
   "mesh-client.mjs",
   "triggers.mjs",
   "external-agent.mjs",
+  "session-heal.mjs",
+  "session-heal-core.mjs",
   "codex-app-server.mjs",
   "external-bridge-host.mjs",
   "launch-pi.mjs",
   "pipi-orchestrator-extension.mjs",
+  "persona-presets.mjs",
   "pipi-mcp-stdio.mjs",
   "acp-form.mjs",
   "acp-registry.mjs",
@@ -549,6 +568,8 @@ export const SIDECAR_FINGERPRINT_FILES = [
   "workspace-path.mjs",
   "worktree.mjs",
   "media-cache.mjs",
+  "groups.mjs",
+  "weixin-ilink.mjs",
 ];
 
 let cachedFingerprintDir: string | undefined;

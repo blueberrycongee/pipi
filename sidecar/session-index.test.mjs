@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { tempDir } from "../tests/node-temp.mjs";
-import { indexPath, indexDeltaPath, indexEntry, loadIndex, saveIndex, scanSessionFile, scanSessionListFile, titleWords } from "./session-index.mjs";
+import { indexPath, indexDeltaPath, indexEntry, loadIndex, readSessionFileFull, saveIndex, scanSessionFile, scanSessionListFile, titleWords } from "./session-index.mjs";
 
 const writePiSession = (firstText) => {
   const dir = tempDir("pipi-session-index-");
@@ -331,6 +331,120 @@ test("the light listing strips `.pipi-agent` from a filename id and clips titles
   assert.ok(listed?.titleFirstMessage, "the title is present");
   assert.equal([...listed.titleFirstMessage].length, 49, "clipped to 48 characters plus the ellipsis");
   assert.ok(listed.titleFirstMessage.endsWith("…"));
+});
+
+const streamingPiHeader = { type: "session", id: "s_stream", timestamp: "2025-01-01T00:00:00.000Z" };
+const streamingUser = {
+  type: "message",
+  timestamp: "2025-01-01T00:00:01.000Z",
+  message: { role: "user", content: "opening prompt", timestamp: 1 },
+};
+const streamingAssistant = (text) => ({
+  type: "message",
+  timestamp: "2025-01-01T00:00:02.000Z",
+  message: { role: "assistant", content: [{ type: "text", text }], stopReason: "stop", timestamp: 2 },
+});
+
+const writeBoundaryTranscript = (file, mark, markByteOffset) => {
+  const placeholder = "PIPI_STREAM_PADDING";
+  const template = JSON.stringify(streamingAssistant(placeholder));
+  const beforeRows = `${JSON.stringify(streamingPiHeader)}\n${JSON.stringify(streamingUser)}\n`;
+  const placeholderAt = template.indexOf(placeholder);
+  const textStart = Buffer.byteLength(beforeRows + template.slice(0, placeholderAt), "utf8");
+  const padding = markByteOffset - textStart;
+  assert.ok(padding >= 0, "the fixture can place its multibyte marker exactly");
+  const text = `${"x".repeat(padding)}${mark}${"中🚀".repeat(20_000)}`;
+  const row = template.replace(placeholder, () => text);
+  fs.writeFileSync(file, `${beforeRows}${row}\n`);
+  return text;
+};
+
+test("streaming scan keeps Chinese and emoji exactly on chunk boundaries intact", async () => {
+  const boundary = 128 * 1024;
+  for (const [name, mark, at] of [
+    ["split-emoji", "🚀", boundary - 1],
+    ["split-cjk", "中", boundary],
+  ]) {
+    const dir = tempDir(`pipi-session-index-${name}-`);
+    const file = path.join(dir, "session.jsonl");
+    const expected = writeBoundaryTranscript(file, mark, at);
+    const stat = fs.statSync(file);
+    const entry = await scanSessionFile(file, stat);
+    assert.equal(entry?.messageCount, 2, `${name} parsed both message records`);
+    assert.ok(entry?.readIndex, `${name} is large enough to carry byte offsets`);
+    const listed = await scanSessionListFile(file, stat);
+    assert.equal(listed?.messageCount, 2, `${name} light scan parsed both records`);
+    const read = await readSessionFileFull(file, {});
+    assert.equal(read?.answer, expected, `${name} preserved the split multibyte bytes exactly`);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("streaming scan handles one super-long line and keeps U+2028/U+2029 inside the record", async () => {
+  const dir = tempDir("pipi-session-index-long-line-");
+  const file = path.join(dir, "session.jsonl");
+  const answer = `start\u2028中文\u2029🚀${"中🚀x".repeat(60_000)}end`;
+  const rows = [streamingPiHeader, streamingUser, streamingAssistant(answer)];
+  // No trailing LF: the final huge record is also the truncated-tail boundary case.
+  fs.writeFileSync(file, rows.map((row) => JSON.stringify(row)).join("\n"));
+  const stat = fs.statSync(file);
+  assert.ok(stat.size > 3 * 128 * 1024, "the single answer crosses several read windows");
+
+  const entry = await scanSessionFile(file, stat);
+  assert.equal(entry?.scanLineEnd, false);
+  assert.equal(entry?.scannedSize, stat.size);
+  assert.equal(entry?.messageCount, 2);
+  const read = await readSessionFileFull(file, {});
+  assert.equal(read?.answer, answer);
+  assert.ok(read?.answer.includes("\u2028"), "U+2028 stayed inside the LF-only JSONL record");
+  assert.ok(read?.answer.includes("\u2029"), "U+2029 stayed inside the LF-only JSONL record");
+  assert.equal(read?.count, 2);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("large transcript scans use bounded reads and never the whole-file readFile path", async (t) => {
+  const dir = tempDir("pipi-session-index-streaming-large-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "session.jsonl");
+  const rows = [streamingPiHeader, streamingUser];
+  for (let index = 0; index < 160; index++) rows.push(streamingAssistant(`answer ${index} ${"y".repeat(8192)}`));
+  writeLines(file, rows);
+  assert.ok(fs.statSync(file).size > 1024 * 1024, "the regression fixture spans many chunks");
+
+  const originalReadFile = fs.promises.readFile;
+  const originalOpen = fs.promises.open;
+  let wholeFileReads = 0;
+  let maxRead = 0;
+  fs.promises.readFile = async function (target, ...args) {
+    if (String(target) === file) wholeFileReads++;
+    return originalReadFile.call(this, target, ...args);
+  };
+  fs.promises.open = async function (target, ...args) {
+    const handle = await originalOpen.call(this, target, ...args);
+    if (String(target) !== file) return handle;
+    const read = handle.read.bind(handle);
+    handle.read = async (buffer, offset, length, position) => {
+      maxRead = Math.max(maxRead, length);
+      return read(buffer, offset, length, position);
+    };
+    return handle;
+  };
+  t.after(() => {
+    fs.promises.readFile = originalReadFile;
+    fs.promises.open = originalOpen;
+  });
+
+  const stat = fs.statSync(file);
+  const entry = await scanSessionFile(file, stat);
+  assert.equal(entry?.scannedSize, stat.size);
+  assert.ok(entry?.readIndex, "the multi-megabyte transcript still receives its ring");
+  const listed = await scanSessionListFile(file, stat);
+  assert.equal(listed?.messageCount, entry?.messageCount);
+  const read = await readSessionFileFull(file, {});
+  assert.equal(read?.count, rows.length - 1);
+  assert.ok(read?.answer.startsWith("answer 159 "));
+  assert.equal(wholeFileReads, 0, "no transcript path fell back to fsp.readFile");
+  assert.ok(maxRead > 0 && maxRead <= 256 * 1024, `each read stayed in the bounded window, got ${maxRead}`);
 });
 
 async function withAgentDir(t, prefix) {

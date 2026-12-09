@@ -12,7 +12,7 @@ import { computed } from "nsh";
 import { expect, test } from "nsh/test";
 import { clearPacers } from "./lib/stream-pacer";
 import type { Row } from "./pi/transcript";
-import { DisplayProjector, stableDisplayRows, type DisplayRow } from "./pi/turns";
+import { DisplayProjector, displayRowsChangeIndex, stableDisplayRows, type DisplayRow } from "./pi/turns";
 import { chatRowsExpansion } from "./views/Chat";
 import { clearProseState } from "./views/Prose";
 
@@ -45,6 +45,20 @@ test("equal local versions on different transcript snapshots do not confirm cach
   const project = (text: string) => projector.project([textRow("r", text, false) as Row], false, {}, undefined, { persona: true }, { version: 1 });
   project("old answer");
   expect(project("authoritative answer").some((row) => row.kind === "text" && row.text === "authoritative answer")).toBe(true);
+});
+
+test("a tail rewrite hint from a different input cannot preserve the previous conversation's prefix", () => {
+  const expand = chatRowsExpansion();
+  const a = stableDisplayRows();
+  const b = stableDisplayRows();
+  const prompt = (id: string): DisplayRow => ({ kind: "user", id, text: id, images: 0 });
+  const aRows = [prompt("first A"), prompt("second A")];
+  const bRows = [prompt("first B"), prompt("second B")];
+  expand(a(aRows), undefined, true);
+  expand(b(bRows), undefined, true);
+  const changed = a([...aRows, prompt("third A")]);
+  expect(displayRowsChangeIndex(changed)).toBeGreaterThan(0);
+  expect(expand(changed, undefined, true).map((row) => row.id)).toEqual(["first A", "second A", "third A"]);
 });
 
 /** The visible plain text across the expanded prose rows' blocks. */

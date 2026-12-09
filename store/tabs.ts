@@ -103,6 +103,21 @@ export const isDraftRef = (ref: string) => ref === "" || ref.startsWith(DRAFT_RE
 const tabs = signal<OpenTab[]>([]);
 export const openTabs = () => tabs();
 
+/** Most recently closed strip surfaces, newest first; bounded like a browser's reopen history. */
+const CLOSED_TAB_LIMIT = 10;
+const closedTabs = signal<OpenTab[]>([]);
+export const closedTabStack = () => closedTabs();
+
+/** Pure stack step, exported for deterministic coverage of its bound and dedupe. */
+export function closedTabStackWithTab(stack: readonly OpenTab[], tab: OpenTab, limit = CLOSED_TAB_LIMIT): OpenTab[] {
+  const id = tabId(tab);
+  return [{ ...tab }, ...stack.filter((held) => tabId(held) !== id)].slice(0, limit);
+}
+
+function rememberClosedTab(tab: OpenTab) {
+  closedTabs.update((stack) => closedTabStackWithTab(stack, tab));
+}
+
 /** Which draft tab is active when the chat view shows an unstarted new session. */
 const activeDraftRef = signal<string | undefined>(undefined);
 /** The draft tabs that hold a chat, so coming back to one starts it in the chat folder again. */
@@ -557,6 +572,53 @@ export function cycleTab(delta: number) {
   selectTab(next);
 }
 
+/**
+ * Activates a tab by its browser-style number: `0` is ⌘1 … `7` is ⌘8, while
+ * `8` (⌘9) always means the last tab when the strip holds more than nine.
+ */
+/** Pure browser-style shortcut position: ⌘9 (`8`) is the last tab, never merely a missing ninth ordinal. */
+export function tabIndexForShortcut(index: number, count: number): number | undefined {
+  if (count <= 0) return undefined;
+  const at = index === 8 ? count - 1 : index;
+  return at >= 0 && at < count ? at : undefined;
+}
+
+export function selectTabAtIndex(index: number) {
+  const list = tabs();
+  const at = tabIndexForShortcut(index, list.length);
+  const tab = at === undefined ? undefined : list[at];
+  if (tab) selectTab(tab);
+}
+
+/** Reopens the most recently closed surface as its own tab; false when the bounded stack is empty. */
+export function reopenClosedTab(): boolean {
+  const stack = closedTabs();
+  if (!stack.length) return false;
+  const [tab, ...rest] = stack;
+  closedTabs.set(rest);
+  if (tab.kind === "doc") {
+    openDocTab(tab.ref, { newTab: true });
+    return true;
+  }
+  if (isDraftRef(tab.ref)) {
+    openNewSessionTab({ newTab: true });
+    return true;
+  }
+  const daemonId = daemonRefId(tab.ref);
+  if (daemonId && daemonSessionOfId(daemonId)) {
+    openDaemonSessionTab(daemonId, { newTab: true });
+    return true;
+  }
+  const file = daemonId ? (tab.file ?? daemonSessionOfId(daemonId)?.file) : tab.ref;
+  if (file) {
+    const held = daemonSessionByFile(file);
+    if (held) openDaemonSessionTab(held.id, { newTab: true });
+    else void openSessionTab(file, undefined, { newTab: true });
+    return true;
+  }
+  return reopenClosedTab();
+}
+
 /** Moves the tab to `index` in the strip's final order (a drag's drop slot). */
 export function moveTab(id: string, index: number) {
   const list = tabs();
@@ -581,6 +643,7 @@ export function closeTab(id: string) {
   if (index < 0) return;
   const tab = list[index];
   const wasActive = activeTabId() === id;
+  rememberClosedTab(tab);
   const next = list.filter((t) => tabId(t) !== id);
   batch(() => {
     tabs.set(next);

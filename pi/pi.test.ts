@@ -858,6 +858,35 @@ test("unanswered turnStart continuation slices coalesce into one summarized turn
   expect(describeToolsSummary(turns[1].summaryTools!, "zh")).toBe("已更新 a.ts，已运行 git");
 });
 
+test("deferred continuation fragments that end on prose still coalesce into the turn they continue", () => {
+  const deferred = (id: string, text: string, at: number) =>
+    ({
+      role: "assistant",
+      turnStart: true,
+      content: [
+        { type: "text", text },
+        { type: "toolCall", id, name: "read", arguments: {} },
+      ],
+      stopReason: "deferred",
+      timestamp: at,
+    }) as never;
+  const t = new Transcript();
+  t.load([
+    asked("measure end to end", 1000),
+    deferred("w1", "Exploring the dev environment.", 3000),
+    called("w1", 4000),
+    deferred("w2", "Data collected; writing the report.", 5000),
+    called("w2", 6000),
+    { role: "assistant", turnStart: true, content: [{ type: "text", text: "Done." }], stopReason: "stop", timestamp: 8000 } as never,
+  ]);
+
+  const prose = t.rows().filter((row) => row.kind === "text");
+  expect(prose.map((row) => row.final)).toEqual([false, false, true]);
+  const turns = turnsOf(buildDisplayRows(t.rows(), false));
+  expect(turns).toHaveLength(1);
+  expect(turns[0].durationMs).toBe(2000);
+});
+
 test("a conversation loaded again keeps its rows' ids, so what is kept by row finds them", () => {
   // As it streamed: the rows the reader folded and unfolded.
   const live = new Transcript();
@@ -2179,6 +2208,7 @@ test("a mid-turn assistant message_start between send and echo commits the bubbl
   t.apply({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "wake" } } as never);
   t.apply({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "wake" }], stopReason: "stop", timestamp: 10 } as never });
   expect(t.hasStagedUser()).toBe(false);
+  expect(t.hasUnconfirmedUser()).toBe(true);
   expect(t.rows().map((r) => ({ kind: r.kind, id: r.id }))).toEqual([
     { kind: "user", id: stagedId },
     { kind: "text", id: t.rows()[1].id },
@@ -2187,6 +2217,7 @@ test("a mid-turn assistant message_start between send and echo commits the bubbl
   // The echo confirms the already-placed row: same object, same id, no twin —
   // a second row would mount a second bubble and replay the send's entrance.
   t.apply({ type: "message_start", message: { role: "user", content: "say hi", timestamp: 20 } as never });
+  expect(t.hasUnconfirmedUser()).toBe(false);
   const userRows = t.rows().filter((r) => r.kind === "user");
   expect(userRows).toHaveLength(1);
   expect(userRows[0]).toBe(stagedRow);
@@ -2216,10 +2247,65 @@ test("a promoted bubble the replacement already echoes is not carried twice", ()
   t.stageUser("say hi", 0);
   t.apply({ type: "message_start", message: { role: "assistant", content: [] } as never });
 
+  const echoAt = Date.now() + 1;
   const next = new Transcript();
-  next.load([{ role: "user", content: "say hi", timestamp: 20 } as never]);
-  t.carryStagedTo(next);
+  next.load([{ role: "user", content: "say hi", timestamp: echoAt } as never]);
+  t.carryStagedTo(next, echoAt);
   expect(next.rows().filter((r) => r.kind === "user")).toHaveLength(1);
+});
+
+test("unanchored history outside a local send's open time window cannot acknowledge it", () => {
+  const t = new Transcript(undefined, { persona: () => true });
+  const waiting = t.stageUser("继续");
+  const sentAt = (t.rows()[0] as Extract<Row, { kind: "user" }>).at!;
+  t.load([sentAt - 60_000, sentAt, sentAt + 60_000].map((timestamp) => ({ role: "user", content: "继续", timestamp })));
+  expect(t.rows()).toHaveLength(4);
+  expect(t.rows().at(-1)).toMatchObject({ id: waiting, deliveryState: "failed" });
+});
+
+for (const operation of ["load", "carry"] as const) {
+  test(`${operation} only confirms as many identical sends as the persisted tail actually added`, () => {
+    const t = new Transcript(undefined, { persona: () => true });
+    const now = Date.now();
+    const send = (timestamp: number) => ({ role: "user" as const, content: "继续", timestamp });
+    const earlier = send(now - 60_000);
+    const original = send(now - 10_000);
+    t.load([original]);
+    const originalId = t.rows()[0].id;
+    const first = t.stageUser("继续");
+    t.commitStagedUsers();
+    const waiting = t.stageUser("继续")!;
+    t.setDeliveryPayload(waiting, { text: "继续", wire: "继续", images: [], mode: "steer", ids: [waiting] });
+
+    const next = operation === "load" ? t : new Transcript();
+    next.load([earlier, original, send(now - 1_000)]);
+    if (operation === "carry") t.carryStagedTo(next);
+    const users = next.rows().filter((row) => row.kind === "user");
+    expect(users).toHaveLength(4);
+    expect(new Set(users.map((row) => row.id)).size).toBe(4);
+    expect(users[0].at).toBe(earlier.timestamp);
+    expect(users[1].at).toBe(original.timestamp);
+    expect(users.at(-1)).toMatchObject({ id: waiting, text: "继续", deliveryPayload: { ids: [waiting] } });
+    if (operation === "load") expect(users.at(-1)?.deliveryState).toBe("failed");
+    else {
+      expect(users.slice(1).map((row) => row.id)).toEqual([originalId, first, waiting]);
+      expect(next.hasStagedId(waiting)).toBe(true);
+    }
+  });
+}
+
+test("a same-millisecond snapshot counts each identical wire occurrence once", () => {
+  const t = new Transcript();
+  const msg = { role: "user" as const, content: "继续", timestamp: Date.now() };
+  t.load([msg]);
+  t.stageUser("继续");
+  const waiting = t.stageUser("继续")!;
+  const next = new Transcript();
+  next.load([msg, msg]);
+  t.carryStagedTo(next);
+  expect(next.rows()).toHaveLength(3);
+  expect(new Set(next.rows().map((row) => row.id)).size).toBe(3);
+  expect(next.rows().at(-1)?.id).toBe(waiting);
 });
 
 test("a reloaded trailing user message absorbs its exact replay echo but never a same-text resend", () => {
@@ -2341,6 +2427,28 @@ test("two identical queued messages: dequeuing the first must not doom the still
   expect(t.dropDeadline()).toBeGreaterThan(Date.now());
   t.apply({ type: "message_start", message: { role: "user", content: "继续", timestamp: 11 } } as never);
   expect(t.rows().filter((r) => r.kind === "user" && (r as { text?: string }).text === "继续").length).toBe(2);
+});
+
+test("a pending native tool snapshot resumes partial argument JSON beside a completed result", () => {
+  const t = new Transcript();
+  const done = { type: "toolCall" as const, id: "first", name: "read", arguments: { path: "a" } };
+  const pending = { type: "toolCall" as const, id: "second", name: "read", arguments: {}, partialJson: '{"path":"src/' };
+  t.load([
+    { role: "assistant", stopReason: "pending", content: [done, pending] } as never,
+    { role: "toolResult", toolCallId: done.id, toolName: done.name, content: [{ type: "text", text: "ok" }], isError: false, timestamp: Date.now() },
+  ]);
+  expect(t.rows()).toMatchObject([
+    { id: "first", status: "done", output: "ok" },
+    { id: "second", status: "call", args: { path: "src/" }, incompleteArg: "path" },
+  ]);
+  t.apply({ type: "message_update", assistantMessageEvent: { type: "toolcall_delta", contentIndex: 1, delta: 'main.ts"}' } } as never);
+  expect(t.rows()[1]).toMatchObject({ id: "second", status: "call", args: { path: "src/main.ts" } });
+  expect("incompleteArg" in t.rows()[1]).toBe(false);
+  t.apply({ type: "message_end", message: { role: "assistant", stopReason: "toolUse", content: [done, { ...pending, arguments: { path: "src/main.ts" } }] } } as never);
+  expect(t.rows()).toMatchObject([
+    { id: "first", status: "done", output: "ok" },
+    { id: "second", status: "queued", args: { path: "src/main.ts" } },
+  ]);
 });
 
 test("a pending assistant message in get_messages rebuilds the live stream so deltas keep their rows", () => {
@@ -2963,6 +3071,24 @@ test("a persona quote reply keeps its metadata but never shows its wire prefix, 
   expect(reloaded.rows()).toHaveLength(1);
   expect(reloaded.rows()[0]).toMatchObject({ kind: "user", text: "visible reply words", images: 0, reply });
   expect(reloaded.rows().map((row) => ("text" in row ? row.text : "")).join("")).not.toContain("pipi-reply");
+});
+
+test("Pip only auto-surfaces tool images, video and audio, but keeps explicitly delivered documents", () => {
+  const done = { kind: "tool", status: "done", args: {}, output: "", images: 0 } as const;
+  const rows: Row[] = [
+    { kind: "user", id: "u", text: "Show the result", images: 0 },
+    { ...done, id: "cmd", name: "bash", resources: ["output.txt", "shot.png", "clip.mp4", "voice.mp3", "raw.zip", "other.bin"].map(
+      (name) => ({ type: "resource", uri: `file:///repo/${name}` }),
+    ) },
+    { ...done, id: "present", name: "present_files", args: { files: ["report.txt"] } },
+    { kind: "media", id: "direct", items: [{ kind: "document", id: "d", title: "Notes", path: "/repo/notes.txt" }] },
+  ];
+  const visible = buildDisplayRows(rows, false, {}, undefined, { persona: true, cwd: "/repo" });
+  expect(visible.filter((row) => row.kind === "media").map((row) => row.items.map((item) => [item.kind, item.path]))).toEqual([
+    [["image", "/repo/shot.png"], ["video", "/repo/clip.mp4"], ["audio", "/repo/voice.mp3"]],
+    [["document", "/repo/report.txt"]],
+    [["document", "/repo/notes.txt"]],
+  ]);
 });
 
 test("Antigravity ACP Run mcp_pipi_present_files and renamed pipiMedia results surface outside folded turns", () => {
@@ -4230,6 +4356,72 @@ function expectProjectorMatches(
   return { full, incremental, projector };
 }
 
+test("pipi-message-triggered standalone noop replies hide in coding sessions while mentions and user discussion stay visible", () => {
+  const delivery = (id: string, text: string): Row => ({ kind: "delivery", id, from: "s_child", fromTitle: "Child", agent: "Pi", status: "idle", text });
+  const answer = (id: string, text: string): Row => ({ kind: "text", id, text, streaming: false, final: true, t0: 1_000, at: 6_000, turnMs: 5_000, turnStart: true });
+
+  const silentRows: Row[] = [delivery("d-noop", "please check"), answer("a-noop", "<pipi-noop/>")];
+  const silent = buildDisplayRows(silentRows, false);
+  expect(silent.map((row) => row.kind)).toEqual(["delivery"]);
+  expect(silent.some((row) => row.kind === "text")).toBe(false);
+  expect(silent.some((row) => row.kind === "turn")).toBe(false);
+  expectProjectorMatches(silentRows, false);
+
+  const mentionRows: Row[] = [delivery("d-mention", "please check"), answer("a-mention", "Updated <pipi-noop/> filter")];
+  const mention = buildDisplayRows(mentionRows, false);
+  expect(mention.some((row) => row.kind === "text" && row.text === "Updated <pipi-noop/> filter")).toBe(true);
+  expectProjectorMatches(mentionRows, false);
+
+  const directRows: Row[] = [
+    { kind: "user", id: "u-noop", text: "<pipi-noop/>", images: 0 },
+    answer("a-direct-noop", "<pipi-noop/>"),
+  ];
+  const direct = buildDisplayRows(directRows, false);
+  expect(direct.some((row) => row.kind === "user" && row.text === "<pipi-noop/>")).toBe(true);
+  expect(direct.some((row) => row.kind === "text" && row.text === "<pipi-noop/>")).toBe(true);
+  expectProjectorMatches(directRows, false);
+
+  const continuedRows: Row[] = [
+    delivery("d-continued", "please check"),
+    answer("a-continued-noop", "<pipi-noop/>"),
+    { kind: "thinking", id: "th-continued", text: "looking again", streaming: false, redacted: false, turnStart: true },
+    { kind: "text", id: "a-continued-reply", text: "found it", streaming: false, final: true },
+  ];
+  const continued = buildDisplayRows(continuedRows, false);
+  expect(continued.some((row) => row.kind === "text" && row.text === "<pipi-noop/>")).toBe(false);
+  expect(continued.some((row) => row.kind === "text" && row.text === "found it")).toBe(true);
+  expectProjectorMatches(continuedRows, false);
+});
+
+test("empty pipi-message receipt shells stay hidden until a substantive reply gives them context", () => {
+  const emptyDelivery: Row = { kind: "delivery", id: "d-empty", from: "s_child", fromTitle: "Child", agent: "Pi", status: "idle", text: "" };
+  const noop: Row = { kind: "text", id: "a-empty-noop", text: "<pipi-noop/>", streaming: false, final: true, t0: 1_000, at: 6_000, turnMs: 5_000, turnStart: true };
+  const reply: Row = { kind: "text", id: "a-empty-reply", text: "done", streaming: false, final: true, t0: 1_000, at: 6_000, turnMs: 5_000, turnStart: true };
+
+  expect(buildDisplayRows([emptyDelivery], false)).toEqual([]);
+  const silentRows: Row[] = [emptyDelivery, noop];
+  expect(buildDisplayRows(silentRows, false)).toEqual([]);
+  expectProjectorMatches(silentRows, false);
+
+  const answeredRows: Row[] = [emptyDelivery, reply];
+  const answered = buildDisplayRows(answeredRows, false);
+  expect(answered.some((row) => row.kind === "delivery" && row.id === "d-empty")).toBe(true);
+  expect(answered.some((row) => row.kind === "text" && row.text === "done")).toBe(true);
+  expectProjectorMatches(answeredRows, false);
+
+  const attachmentShell: Row = { ...emptyDelivery, id: "d-attachment", attachments: [{ type: "image", data: "abc", mimeType: "image/png" } as never] };
+  expect(buildDisplayRows([attachmentShell], false).some((row) => row.kind === "delivery")).toBe(true);
+});
+
+test("DisplayProjector stays identical to full projection as a pipi-message turn grows and settles", () => {
+  const delivery: Row = { kind: "delivery", id: "d-growing", from: "s_child", fromTitle: "Child", agent: "Pi", status: "idle", text: "please inspect" };
+  const streaming: Row = { kind: "text", id: "a-growing", text: "Updated", streaming: true, t0: 1_000, turnStart: true };
+  const settled: Row = { ...streaming, text: "Updated <pipi-noop/> filter", streaming: false, final: true, at: 6_000, turnMs: 5_000 };
+  const projector = new DisplayProjector();
+  const frames = [[delivery], [delivery, streaming], [delivery, settled]] as Row[][];
+  frames.forEach((rows, index) => expectProjectorMatches(rows, index < frames.length - 1, {}, undefined, projector));
+});
+
 test("extractDiffStats caches unified diff, explicit counts, and old/new text by immutable tool row", () => {
   const unified: Row = {
     kind: "tool",
@@ -4870,4 +5062,182 @@ test("timestamps, time dividers, legacy unstamped omission, and duration thresho
   const codingTurns = codingDisplay.filter((r): r is TurnHeaderRow => r.kind === "turn");
   expect(codingTurns.map((turn) => turn.durationMs)).toEqual([6000, 2500]);
   expectProjectorMatches(multi.rows(), false, {}, { persona: false, lang: "en" });
+});
+
+test("memory-trimmed thinking, tool arguments, and tool details remain visually identical to their untrimmed disk rows", () => {
+  const limit = 64 * 1024;
+  const suffix = "-after-the-memory-limit";
+  const longThinking = `thinking-${"t".repeat(limit)}${suffix}`;
+  const longNewText = `new-text-${"n".repeat(limit)}${suffix}`;
+  const longDetails = `details-${"d".repeat(limit)}${suffix}`;
+  const trimText = (text: string) => `${text.slice(0, limit)}\n… [trimmed in memory; the complete output is in the session file]`;
+  const diskMessages = [
+    { role: "user", content: [{ type: "text", text: "go" }], timestamp: 1 },
+    {
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: longThinking },
+        { type: "toolCall", id: "edit-1", name: "edit", arguments: { path: "a.ts", newText: longNewText } },
+      ],
+      timestamp: 2,
+    },
+    {
+      role: "toolResult",
+      toolCallId: "edit-1",
+      toolName: "edit",
+      content: [{ type: "text", text: "ok" }],
+      details: { diff: longDetails, nested: { value: longDetails } },
+      timestamp: 3,
+    },
+  ] as never[];
+  const memoryMessages = JSON.parse(JSON.stringify(diskMessages)) as typeof diskMessages;
+  (memoryMessages[1] as any).content[0].thinking = trimText(longThinking);
+  (memoryMessages[1] as any).content[1].arguments.newText = trimText(longNewText);
+  (memoryMessages[2] as any).details.diff = trimText(longDetails);
+  (memoryMessages[2] as any).details.nested.value = trimText(longDetails);
+
+  const disk = new Transcript(() => "en");
+  disk.load(diskMessages as never);
+  const memory = new Transcript(() => "en");
+  memory.load(memoryMessages as never);
+  expect(sameVisualRows(memory.rows(), disk.rows())).toBe(true);
+});
+
+test("tail parsing honors Pi header leafId instead of a newer dead branch", async () => {
+  const { parseSessionTailSnapshot } = await import("./session-file");
+  const entry = (id: string, parentId: string | null, role: "user" | "assistant", text: string, timestamp: number) =>
+    JSON.stringify({ type: "message", id, parentId, timestamp, message: { role, content: [{ type: "text", text }], timestamp } });
+  const header = JSON.stringify({ type: "session", version: 3, id: "tree", leafId: "b1-a", timestamp: 1, cwd: "/repo" });
+  const lines = [
+    entry("root", null, "user", "root", 1),
+    entry("b1", "root", "user", "active question", 2),
+    entry("b1-a", "b1", "assistant", "active answer", 3),
+    entry("d1", "root", "user", "dead question", 4),
+    entry("d1-a", "d1", "assistant", "dead answer", 5),
+    entry("d2", "d1-a", "user", "dead followup", 6),
+    entry("d2-a", "d2", "assistant", "dead followup answer", 7),
+  ];
+  const tailText = `${lines.join("\n")}\n`;
+  const snap = parseSessionTailSnapshot({ tailText, headLine: header, tailOffsetBytes: Buffer.byteLength(`${header}\n`), totalBytes: Buffer.byteLength(`${header}\n${tailText}`) }, { minTurns: 2 })!;
+  const visible = snap.messages.flatMap((message) => Array.isArray((message as any).content) ? (message as any).content.filter((block: any) => block.type === "text").map((block: any) => block.text) : []);
+  expect(visible).toEqual(["active question", "active answer"]);
+  expect(visible).not.toContain("dead question");
+  expect(visible).not.toContain("dead followup answer");
+});
+
+test("tail parsing refuses replacement-character offsets and follows the newest active Pi tree leaf", async () => {
+  const { parseSessionTailSnapshot } = await import("./session-file");
+  const userAt = (id: string, parentId: string | null, text: string, timestamp: number) =>
+    JSON.stringify({ type: "message", id, parentId, timestamp, message: { role: "user", content: [{ type: "text", text }], timestamp } });
+  const assistantAt = (id: string, parentId: string | null, text: string, timestamp: number) =>
+    JSON.stringify({ type: "message", id, parentId, timestamp, message: { role: "assistant", content: [{ type: "text", text }], timestamp } });
+  const header = JSON.stringify({ type: "session", version: 3, id: "tree", timestamp: 1, cwd: "/repo" });
+  const lines = [
+    header,
+    userAt("root", null, "root", 1),
+    assistantAt("root-a", "root", "root answer", 2),
+    userAt("dead", "root-a", "dead branch", 3),
+    assistantAt("dead-a", "dead", "dead answer", 4),
+    userAt("active", "root-a", "active branch", 5),
+    assistantAt("active-a", "active", "active answer", 6),
+  ];
+  const raw = `${lines.join("\n")}\n`;
+  const tailText = lines.slice(2).join("\n") + "\n";
+  const snap = parseSessionTailSnapshot({ tailText, headLine: header, tailOffsetBytes: Buffer.byteLength(`${header}\n${lines[1]}\n`), totalBytes: Buffer.byteLength(raw) }, { minTurns: 2 })!;
+  const visible = snap.messages.flatMap((message) => Array.isArray((message as any).content) ? (message as any).content.filter((block: any) => block.type === "text").map((block: any) => block.text) : []);
+  expect(visible).toContain("active branch");
+  expect(visible).toContain("active answer");
+  expect(visible).not.toContain("dead branch");
+  expect(visible).not.toContain("dead answer");
+
+  const brokenHead = `\uFFFD${tailText.slice(1)}`;
+  const broken = parseSessionTailSnapshot({ tailText: brokenHead, headLine: header, tailOffsetBytes: 100, totalBytes: 100 + Buffer.byteLength(tailText) }, { minTurns: 2 })!;
+  expect(broken.headOffsetBytes).toBeUndefined();
+});
+
+test("DaemonClient resolves group_create and group_update even when group_update is also a push event", async () => {
+  const written: string[] = [];
+  let pushStdout: (chunk: string) => void = () => undefined;
+  const pushedGroups: string[] = [];
+  const link: Transport = {
+    write: (text) => void written.push(text),
+    onStdout: (handler) => void (pushStdout = handler),
+    onStderr: () => undefined,
+    onExit: () => undefined,
+    end: () => undefined,
+    kill: () => undefined,
+  };
+  const connectPromise = DaemonClient.connect(link, {
+    onSession: () => undefined,
+    onGroupUpdate: (group) => pushedGroups.push(`${group.id}:${group.memberPersonaIds.length}`),
+  });
+  pushStdout(`${JSON.stringify({ type: "hello", pid: 9, sessions: [] })}\n`);
+  const daemon = await connectPromise;
+
+  const createdPromise = daemon.createGroup({ name: "Squad", memberPersonaIds: ["default", "researcher"], defaultPersonaId: "default" });
+  const createReq = JSON.parse(written.at(-1)!);
+  const group = {
+    id: "g_abc123",
+    name: "Squad",
+    memberPersonaIds: ["default", "researcher"],
+    defaultPersonaId: "default",
+    createdAt: 1,
+    updatedAt: 1,
+    unreadCount: 0,
+    messages: [],
+  };
+  pushStdout(
+    `${JSON.stringify({ type: "group_update", group })}\n` +
+      `${JSON.stringify({ id: createReq.id, type: "group_create", group })}\n`,
+  );
+  const created = await createdPromise;
+  expect(created.id).toBe("g_abc123");
+
+  const updatedPromise = daemon.updateGroup("g_abc123", { memberPersonaIds: ["default", "researcher", "writer"] });
+  const updateReq = JSON.parse(written.at(-1)!);
+  expect(updateReq.groupId).toBe("g_abc123");
+  expect(updateReq.id).not.toBe("g_abc123");
+  const updatedGroup = { ...group, memberPersonaIds: ["default", "researcher", "writer"], updatedAt: 2 };
+  pushStdout(
+    `${JSON.stringify({ type: "group_update", group: updatedGroup })}\n` +
+      `${JSON.stringify({ id: updateReq.id, type: "group_update", group: updatedGroup })}\n`,
+  );
+  const updated = await updatedPromise;
+  expect(updated.memberPersonaIds).toEqual(["default", "researcher", "writer"]);
+  expect(pushedGroups).toContain("g_abc123:2");
+  expect(pushedGroups).toContain("g_abc123:3");
+  daemon.close();
+});
+
+test("group turns are hidden whole from persona timelines in both envelope formats", () => {
+  const formats = [
+    '<pipi-group id="g_abc" name="Core Squad" hop="0">\nMembers: Pip(default)\n\nUser message:\nhello group\n</pipi-group>',
+    '[Group: Core Squad (id: g_abc) | Members: Pip(default) | Hop: 0/2]\n\nUser message:\nhello group',
+  ];
+  for (const [index, prompt] of formats.entries()) {
+    const t = new Transcript(() => "en");
+    t.load([
+      asked("before", 1),
+      answer("before answer", 2),
+      asked(prompt, 3),
+      answer("group answer", 4),
+      asked("after", 5),
+      answer("after answer", 6),
+    ]);
+    const context = { persona: true, lang: "en" as const };
+    for (const rows of [
+      buildDisplayRows(t.rows(), false, {}, undefined, context),
+      new DisplayProjector().project(t.rows(), false, {}, undefined, context),
+    ]) {
+      const shown = JSON.stringify(rows);
+      expect(shown).toContain("before");
+      expect(shown).toContain("before answer");
+      expect(shown).toContain("after");
+      expect(shown).toContain("after answer");
+      expect(shown).not.toContain("hello group");
+      expect(shown).not.toContain("group answer");
+      expect(shown).not.toContain("pipi-group");
+      expect(shown).not.toContain("[Group:");
+    }
+  }
 });

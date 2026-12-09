@@ -2,60 +2,47 @@ import { safeArea, Text, View } from "nsh";
 import type { JSX, ViewStyle } from "nsh";
 import { cappedFontScale } from "../lib/layout";
 
-/** The title row of the phone's one root page: one line of large type and what is done from it. */
-export const ROOT_HEADER_HEIGHT = 56;
+/** The floating action row of the phone's one root page: clear space, compact title only after scrolling. */
+export const ROOT_HEADER_HEIGHT = 48;
 
-/** Scaled root title row height so large Dynamic Type never collides with content below. */
-export const rootHeaderTitleHeight = () => Math.round(ROOT_HEADER_HEIGHT * cappedFontScale(1.75));
+/** Scaled root action-row height so large Dynamic Type never collides with content below. */
+export const rootHeaderTitleHeight = () => Math.round(ROOT_HEADER_HEIGHT * cappedFontScale(1.35));
 
-// A bar is not a pane of Liquid Glass: over a whole edge the material draws its own rim and
-// shadow, a slab laid on the page. A floating head is the system's bar blur over the page's own
-// color, so rows pass under it and it never stands apart from the page it names.
-const HEADER_BAR = "border-b-[0.5px] border-hairline bg-background/80 dark:bg-background/76";
-const HEADER_BLUR: ViewStyle = { backdropFilter: "blur(28px) saturate(180%)" };
-const HEADER_MATERIAL_IOS = { backdropMaterial: "chrome" as const };
-
-/** A root page's header height, safe area included. */
+/** A root page's floating header height, safe area included. */
 export const rootHeaderHeight = () => safeArea().top + rootHeaderTitleHeight();
 
 /**
- * The Super Agent list's head: the page's name in large type, one quiet line
- * under it only when the page has something to say (a connection that is not
- * healthy), and the page's own two actions at the right. `floating` lays it,
- * translucent, over the page's scroll, whose content starts under it by
- * `rootHeaderHeight`; a head over nothing is the page itself.
+ * The Super Agent list's floating head: no bar, fill, or bottom rule — only a
+ * centered compact title once the scrolled large title is gone, and the page's
+ * own glass actions at the right.
  */
 export function RootHeader(props: {
   title: string;
   subtitle?: JSX.Element;
   trailing?: JSX.Element;
   floating?: boolean;
+  compact?: boolean;
   testID?: string;
 }) {
   return (
     <View
       testID={props.testID}
-      ios={props.floating ? HEADER_MATERIAL_IOS : undefined}
-      class={props.floating ? `absolute inset-x-0 top-0 z-10 ${HEADER_BAR}` : "shrink-0 bg-background"}
+      class={props.floating ? "absolute inset-x-0 top-0 z-10" : "shrink-0"}
       style={{
-        ...(props.floating ? HEADER_BLUR : undefined),
-        paddingTop: safeArea().top,
+        paddingTop: safeArea().top + 4,
         paddingLeft: safeArea().left,
         paddingRight: safeArea().right,
       }}
     >
-      <View class="flex-row items-center gap-3 py-1.5 pl-5 pr-4" style={{ minHeight: rootHeaderTitleHeight() }}>
-        <View class="min-w-0 flex-1 justify-center gap-0.5">
+      <View class="relative h-11 flex-row items-center justify-end pl-5 pr-4">
+        <View class="pointer-events-none absolute inset-x-0 top-0 h-11 items-center justify-center">
           <Text
-            class="line-clamp-2 text-2xl font-semibold tracking-tight text-foreground"
-            maxFontSizeMultiplier={1.75}
-            adjustsFontSizeToFit
-            minimumFontScale={0.8}
+            class={`line-clamp-1 text-[17px] font-semibold text-foreground transition-opacity duration-200 ease-out-quint motion-reduce:transition-none ${props.compact ? "opacity-100" : "opacity-0"}`}
+            maxFontSizeMultiplier={1.35}
             role="header"
           >
             {props.title}
           </Text>
-          {props.subtitle}
         </View>
         {props.trailing}
       </View>

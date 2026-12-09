@@ -11,6 +11,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import { formAnswerText, formContent, parseAcpForm } from "./acp-form.mjs";
 import {
@@ -51,6 +52,8 @@ import {
 } from "./agent-usage.mjs";
 import { agentAuthEnv, childEnv, detachRemainder, detachSlice, detachString, ensureDir, externalSessionsDir, killProcessTree, resolveAgentApiKey, resolveBinary, resolveMcpStdioCommand, shellForCommand, spawnBinary, pipiNodeExecutable } from "./env-paths.mjs";
 import { materializeMediaCache, mediaCacheDirFor } from "./media-cache.mjs";
+import { readEdits } from "./message-edits.mjs";
+import { assistantTextKeys, corruptedReconcileIndexes, healExternalSessionFile, isCanonicalTurnBoundary, tailMessagesByTurns } from "./session-heal.mjs";
 import { titleWords } from "./session-index.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -67,11 +70,7 @@ export function tailMessagesAtTurnBoundary(messages, tailMessages) {
   if (!Array.isArray(messages)) return { messages: [] };
   if (limit === undefined || messages.length <= limit) return { messages };
   let start = messages.length - limit;
-  while (start > 0) {
-    const message = messages[start];
-    if (message && (message.role === "user" || message.turnStart === true)) break;
-    start--;
-  }
+  while (start > 0 && !isCanonicalTurnBoundary(messages, start)) start--;
   if (start <= 0) return { messages };
   return { messages: messages.slice(start), truncatedHead: true };
 }
@@ -469,10 +468,91 @@ function recordUsageEntry(usage, kind) {
 // Bridge dialog id → the agent's outstanding JSON-RPC request and its response encoder.
 const pendingUiRequests = new Map();
 
+const MEMORY_WIRE_PAYLOAD_CHARS = 256 * 1024;
+
+function capWireValue(value, budget, depth = 0, key = "") {
+  if (typeof value === "string") {
+    if ((key === "data" || key === "blob") && value.length <= 8 * 1024 * 1024) return value;
+    if (value.length <= budget.remaining) {
+      budget.remaining -= value.length;
+      return value;
+    }
+    const room = Math.max(0, budget.remaining);
+    budget.remaining = 0;
+    if (key === "data" || key === "blob") return `[${value.length} characters omitted from the live stream; complete payload is in the session file]`;
+    if (!room) return "… [truncated in live stream; complete payload is in the session file]";
+    return `${detachString(value.slice(0, Math.max(0, room - 96)))}\n… [truncated in live stream; complete payload is in the session file]`;
+  }
+  if (!value || typeof value !== "object" || depth >= 12) return value;
+  if (Array.isArray(value)) {
+    let out;
+    for (let index = 0; index < value.length; index++) {
+      let child = value[index];
+      if (budget.remaining <= 0) child = "… [truncated in live stream; complete payload is in the session file]";
+      else {
+        const capped = capWireValue(child, budget, depth + 1);
+        if (budget.remaining <= 0 && index + 1 < value.length) {
+          child = capped;
+          if (!out) out = value.slice(0, index);
+          out.push(child, "… [truncated in live stream; complete payload is in the session file]");
+          break;
+        }
+        child = capped;
+      }
+      if (child !== value[index] && !out) out = value.slice(0, index);
+      if (out) out.push(child);
+    }
+    return out ?? value;
+  }
+  let out;
+  for (const [childKey, child] of Object.entries(value)) {
+    let capped = child;
+    if (budget.remaining <= 0) capped = undefined;
+    else capped = capWireValue(child, budget, depth + 1, childKey);
+    if (capped !== child && !out) out = { ...value };
+    if (out) {
+      if (capped === undefined) delete out[childKey];
+      else out[childKey] = capped;
+    }
+  }
+  if (out && budget.remaining <= 0) out.truncated = true;
+  return out ?? value;
+}
+
+function capWirePayload(value) {
+  return capWireValue(value, { remaining: MEMORY_WIRE_PAYLOAD_CHARS });
+}
+
+function capWireMessage(message) {
+  if (!message || typeof message !== "object") return message;
+  return {
+    ...message,
+    ...(message.content !== undefined ? { content: capWirePayload(message.content) } : {}),
+    ...(message.details !== undefined ? { details: capWirePayload(message.details) } : {}),
+  };
+}
+
+function capWireRecord(record) {
+  switch (record?.type) {
+    case "message_end":
+      return { ...record, message: capWireMessage(record.message) };
+    case "message_update":
+      return { ...record, assistantMessageEvent: capWirePayload(record.assistantMessageEvent) };
+    case "tool_execution_start":
+      return { ...record, args: capWirePayload(record.args) };
+    case "tool_execution_update":
+      return { ...record, partialResult: capWirePayload(record.partialResult) };
+    case "tool_execution_end":
+      return { ...record, result: capWirePayload(record.result) };
+    default:
+      return record;
+  }
+}
+
 function emit(record) {
   if (closed) return;
   try {
-    emitHook(record);
+    emitHook(capWireRecord(record));
   } catch (error) {
     reportStderr(`external-agent emit failed: ${error instanceof Error ? error.message : String(error)}\n`);
   }
@@ -617,10 +697,9 @@ function markMessagesDirty() {
 }
 let saveChain = Promise.resolve(); // saves never overlap
 let reportedSessionFile;
-let diskLines = []; // transient cache hydrated on demand only for full rewrites carrying memory-trimmed messages
 let appendHandle; // reused O_APPEND handle while the file is only growing
 let appendInFlight; // {file, fromMessages, fromUsage, messages, usage, bytes, writing, cancelled, adopted}
-let rewriteInFlight; // a full fsp.writeFile owns the file until it settles
+let rewriteInFlight; // a staged full rewrite owns the file until it settles
 let saveSoonTimer; // one trailing coalescing timer for streaming saves
 const SAVE_SOON_MS = 180;
 const HEADER_PAD_BYTES = 4096;
@@ -833,58 +912,6 @@ async function appendSessionChunk(chunk, targetFile = sessionFile, range = appen
   }
 }
 
-/** The transcript's message lines, re-read only when an older file left no cache. */
-async function hydrateDiskLines() {
-  if (!sessionFile) return;
-  const raw = await fsp.readFile(sessionFile, "utf8").catch(() => "");
-  const lines = [];
-  for (const line of raw.split("\n")) {
-    if (!line) continue;
-    try {
-      if (JSON.parse(line)?.type === "message") lines.push(line);
-    } catch {}
-  }
-  diskLines = lines;
-}
-
-function hydrateDiskLinesSync() {
-  if (!sessionFile) return;
-  try {
-    const raw = fs.readFileSync(sessionFile, "utf8");
-    const lines = [];
-    for (const line of raw.split("\n")) {
-      if (!line) continue;
-      try {
-        if (JSON.parse(line)?.type === "message") lines.push(line);
-      } catch {}
-    }
-    diskLines = lines;
-  } catch {}
-}
-
-function hasTrimmedFlushedMessage(flushedCount) {
-  for (let index = 0; index < flushedCount; index++) {
-    if (memoryTrimmedMessages.has(messages[index])) return true;
-  }
-  return false;
-}
-
-/** Message lines for a full rewrite, preserving the exact disk representation of payloads already trimmed from memory. */
-async function messageLinesForRewrite() {
-  const flushedCount = Math.min(flushed?.messages ?? 0, messages.length);
-  if (flushedCount && sessionFile && hasTrimmedFlushedMessage(flushedCount) && diskLines.length < flushedCount) {
-    await hydrateDiskLines();
-  }
-  try {
-    return messages.map((message, index) => {
-      if (index < flushedCount && memoryTrimmedMessages.has(message) && diskLines[index]) return diskLines[index];
-      return JSON.stringify({ type: "message", message });
-    });
-  } finally {
-    diskLines = [];
-  }
-}
-
 function cancelSaveSoon() {
   if (!saveSoonTimer) return;
   clearTimeout(saveSoonTimer);
@@ -960,13 +987,6 @@ function sessionHeader() {
     created: messages[0]?.timestamp || Date.now(),
     modified: Date.now(),
   };
-}
-
-function rewriteBody(header, messageLines) {
-  const block = paddedHeader(header);
-  const usageLines = sessionUsageEntries.map((entry) => JSON.stringify(entry));
-  const lines = [...messageLines, ...usageLines];
-  return { block, messageLines, body: `${block.text}${lines.length ? `${lines.join("\n")}\n` : ""}` };
 }
 
 async function writeSessionState(volatile, file = sessionFile) {
@@ -1069,21 +1089,18 @@ async function saveExternalSessionNow() {
       flushed.key = key;
     } else {
       const dirtyGen = messagesDirtyGen;
-      const messageLines = await messageLinesForRewrite();
-      if (stale()) return;
-      // The rewrite may have yielded while reading trimmed disk lines. Count exactly
-      // the slice serialized below, never a pre-await length that the live arrays have since outgrown.
-      const msgCount = messageLines.length;
-      const usageCount = sessionUsageEntries.length;
-      const { block, body } = rewriteBody(header, messageLines);
+      const rewriteMessages = messages.slice();
+      const rewriteUsage = sessionUsageEntries.slice();
+      const flushedCount = Math.min(flushed?.messages ?? 0, rewriteMessages.length);
       await closeAppendHandle();
       if (stale()) return;
       const rewrite = { file: targetFile, adopted: false };
       const staging = `${targetFile}.tmp-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
       rewriteInFlight = rewrite;
       let renamed = false;
+      let written;
       try {
-        await fsp.writeFile(staging, body, { mode: 0o600 });
+        written = await writeSessionRewriteStreaming(targetFile, staging, header, rewriteMessages, rewriteUsage, flushedCount);
         try {
           await fsp.chmod(staging, 0o600);
         } catch {}
@@ -1097,9 +1114,8 @@ async function saveExternalSessionNow() {
         if (!renamed) await fsp.unlink(staging).catch(() => undefined);
         if (rewriteInFlight === rewrite) rewriteInFlight = undefined;
       }
-      if (!renamed || rewrite.adopted || stale()) return;
-      flushed = { key, messages: msgCount, usage: usageCount, bytes: Buffer.byteLength(body), headerBytes: block.size };
-      diskLines = [];
+      if (!renamed || rewrite.adopted || stale() || !written) return;
+      flushed = { key, messages: rewriteMessages.length, usage: rewriteUsage.length, bytes: written.bytes, headerBytes: written.block.size };
       if (messagesDirtyGen === dirtyGen) messagesDirty = false;
     }
   }
@@ -1197,28 +1213,18 @@ function flushExternalSessionSync() {
     } else {
       // The handle must not be live across a truncating rewrite.
       closeAppendHandleSync();
-      const flushedCount = Math.min(flushed?.messages ?? 0, messages.length);
-      if (flushedCount && hasTrimmedFlushedMessage(flushedCount) && diskLines.length < flushedCount) hydrateDiskLinesSync();
-      let messageLines;
-      try {
-        messageLines = messages.map((message, index) => {
-          if (index < flushedCount && memoryTrimmedMessages.has(message) && diskLines[index]) return diskLines[index];
-          return JSON.stringify({ type: "message", message });
-        });
-      } finally {
-        diskLines = [];
-      }
-      const { block, body } = rewriteBody(header, messageLines);
+      const rewriteMessages = messages.slice();
+      const rewriteUsage = sessionUsageEntries.slice();
+      const flushedCount = Math.min(flushed?.messages ?? 0, rewriteMessages.length);
       // Stage and rename: an in-flight append/rewrite holds the old inode, so
       // its late bytes can never land on top of this newer full body.
       const staging = `${sessionFile}.tmp.${process.pid}`;
-      fs.writeFileSync(staging, body, { mode: 0o600 });
+      const written = writeSessionRewriteStreamingSync(sessionFile, staging, header, rewriteMessages, rewriteUsage, flushedCount);
       try {
         fs.chmodSync(staging, 0o600);
       } catch {}
       fs.renameSync(staging, sessionFile);
-      flushed = { key, messages: messages.length, usage: sessionUsageEntries.length, bytes: Buffer.byteLength(body), headerBytes: block.size };
-      diskLines = [];
+      flushed = { key, messages: rewriteMessages.length, usage: rewriteUsage.length, bytes: written.bytes, headerBytes: written.block.size };
       messagesDirty = false;
       if (pending) pending.adopted = true;
       if (cachedRewrite) cachedRewrite.adopted = true;
@@ -1253,7 +1259,7 @@ async function readSessionJsonlStream(targetPath, onLine) {
         const lineBuf = carry.length ? Buffer.concat([carry, piece]) : piece;
         if (headerBytes < 0) headerBytes = lineBuf.length + 1;
         carry = Buffer.alloc(0);
-        if (lineBuf.length) onLine(lineBuf.toString("utf8"));
+        if (lineBuf.length) await onLine(lineBuf.toString("utf8"));
         start = nl + 1;
       }
       const tail = chunk.subarray(start);
@@ -1263,7 +1269,7 @@ async function readSessionJsonlStream(targetPath, onLine) {
     }
     if (carry.length) {
       if (headerBytes < 0) headerBytes = carry.length;
-      onLine(carry.toString("utf8"));
+      await onLine(carry.toString("utf8"));
     }
   } finally {
     await fh.close().catch(() => undefined);
@@ -1271,17 +1277,115 @@ async function readSessionJsonlStream(targetPath, onLine) {
   return { totalBytes, headerBytes: headerBytes < 0 ? 0 : headerBytes };
 }
 
+function serializedMessageLine(message) {
+  return JSON.stringify({ type: "message", message });
+}
+
+function rewriteMessageLine(line, message, index, flushedCount) {
+  return index < flushedCount && memoryTrimmedMessages.has(message) && line ? line : serializedMessageLine(message);
+}
+
+async function writeSessionRewriteStreaming(targetFile, staging, header, rewriteMessages, rewriteUsage, flushedCount) {
+  const block = paddedHeader(header);
+  const out = await fsp.open(staging, "w", 0o600);
+  const writeLine = async (line) => {
+    await out.write(line);
+    await out.write("\n");
+  };
+  try {
+    await out.write(block.text);
+    let messageIndex = 0;
+    const needsDiskLines = rewriteMessages.slice(0, flushedCount).some((message) => memoryTrimmedMessages.has(message));
+    if (needsDiskLines) {
+      await readSessionJsonlStream(targetFile, async (line) => {
+        if (!line.startsWith('{"type":"message"')) return;
+        const index = messageIndex++;
+        if (index >= rewriteMessages.length) return;
+        await writeLine(rewriteMessageLine(line, rewriteMessages[index], index, flushedCount));
+      });
+    }
+    for (; messageIndex < rewriteMessages.length; messageIndex++) {
+      await writeLine(serializedMessageLine(rewriteMessages[messageIndex]));
+    }
+    for (const entry of rewriteUsage) await writeLine(JSON.stringify(entry));
+  } finally {
+    await out.close().catch(() => undefined);
+  }
+  const stat = await fsp.stat(staging);
+  return { block, bytes: stat.size };
+}
+
+function readFileLinesSync(targetPath, onLine) {
+  const fd = fs.openSync(targetPath, "r");
+  const chunkBuf = Buffer.allocUnsafe(SESSION_LOAD_CHUNK_BYTES);
+  let carry = Buffer.alloc(0);
+  try {
+    let offset = 0;
+    for (;;) {
+      const bytesRead = fs.readSync(fd, chunkBuf, 0, chunkBuf.length, offset);
+      if (bytesRead <= 0) break;
+      offset += bytesRead;
+      const chunk = chunkBuf.subarray(0, bytesRead);
+      let start = 0;
+      for (;;) {
+        const nl = chunk.indexOf(0x0a, start);
+        if (nl === -1) break;
+        const piece = chunk.subarray(start, nl);
+        const lineBuf = carry.length ? Buffer.concat([carry, piece]) : piece;
+        carry = Buffer.alloc(0);
+        if (lineBuf.length) onLine(lineBuf.toString("utf8"));
+        start = nl + 1;
+      }
+      const tail = chunk.subarray(start);
+      if (tail.length) carry = carry.length ? Buffer.concat([carry, tail]) : Buffer.from(tail);
+    }
+    if (carry.length) onLine(carry.toString("utf8"));
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function writeSessionRewriteStreamingSync(targetFile, staging, header, rewriteMessages, rewriteUsage, flushedCount) {
+  const block = paddedHeader(header);
+  const out = fs.openSync(staging, "w", 0o600);
+  const writeLine = (line) => {
+    fs.writeSync(out, line);
+    fs.writeSync(out, "\n");
+  };
+  try {
+    fs.writeSync(out, block.text);
+    let messageIndex = 0;
+    const needsDiskLines = rewriteMessages.slice(0, flushedCount).some((message) => memoryTrimmedMessages.has(message));
+    if (needsDiskLines) {
+      readFileLinesSync(targetFile, (line) => {
+        if (!line.startsWith('{"type":"message"')) return;
+        const index = messageIndex++;
+        if (index >= rewriteMessages.length) return;
+        writeLine(rewriteMessageLine(line, rewriteMessages[index], index, flushedCount));
+      });
+    }
+    for (; messageIndex < rewriteMessages.length; messageIndex++) writeLine(serializedMessageLine(rewriteMessages[messageIndex]));
+    for (const entry of rewriteUsage) writeLine(JSON.stringify(entry));
+  } finally {
+    try {
+      fs.closeSync(out);
+    } catch {}
+  }
+  return { block, bytes: fs.statSync(staging).size };
+}
+
 async function loadExternalSession(targetPath) {
   cancelSaveSoon();
   await closeAppendHandle();
-  const loadedMessages = [];
+  let loadedMessages = [];
   const loadedUsage = [];
   let header = undefined;
-  const { totalBytes, headerBytes } = await readSessionJsonlStream(targetPath, (line) => {
+  let { totalBytes, headerBytes } = await readSessionJsonlStream(targetPath, async (line) => {
     const parsed = JSON.parse(line);
     if (parsed.type === "pipi_external_session") {
       header = parsed;
     } else if (parsed.type === "message" && parsed.message) {
+      await trimMessageForMemory(parsed.message);
       loadedMessages.push(parsed.message);
     } else if (parsed.type === "usage" && parsed.usage) {
       loadedUsage.push(parsed);
@@ -1290,6 +1394,14 @@ async function loadExternalSession(targetPath) {
       header = { id: parsed.id, name: undefined, nativeThreadId: undefined };
     }
   });
+  if (header?.agentId === "antigravity" && corruptedReconcileIndexes(loadedMessages).size) {
+    const healed = await healExternalSessionFile(targetPath, { agentId: header.agentId });
+    if (healed.wrote) {
+      loadedMessages = healed.messages;
+      totalBytes = healed.bytes;
+    }
+  }
+  const diskMessageCount = loadedMessages.length;
   sessionFile = targetPath;
   sessionId = header?.id || path.basename(targetPath, ".jsonl");
   sessionName = header?.name;
@@ -1322,7 +1434,6 @@ async function loadExternalSession(targetPath) {
   for (const m of loadedMessages) if (m.role === "assistant") addInto(sessionUsage, fromUsage(m.usage));
   for (const entry of loadedUsage) addInto(sessionUsage, fromUsage(entry.usage));
   sessionUsageEntries = loadedUsage;
-  diskLines = [];
   // The volatile header fields live in the state file once the session has
   // been saved incrementally; it wins over the (older) header copy.
   let savedState;
@@ -1346,7 +1457,7 @@ async function loadExternalSession(targetPath) {
   messagesDirty = false;
   if (clearStaleBackgroundTools(loadedMessages)) markMessagesDirty();
   if (isAntigravityAcp() && nativeThreadId) {
-    if (reconcileAgyTranscript(loadedMessages, nativeThreadId)) markMessagesDirty();
+    reconcileAgyTranscript(loadedMessages, nativeThreadId, readEdits(targetPath));
   }
   messages = loadedMessages;
   // The file already holds what was loaded: appends continue from there, and
@@ -1354,13 +1465,13 @@ async function loadExternalSession(targetPath) {
   // back to a rewrite.
   flushed = {
     key: stableHeaderKey(header || {}),
-    messages: loadedMessages.length,
+    messages: diskMessageCount,
     usage: loadedUsage.length,
     bytes: totalBytes,
     headerBytes,
   };
-  if (messagesDirty && sessionFile) {
-    await saveExternalSession().catch(() => undefined);
+  if (messagesDirty || loadedMessages.length !== diskMessageCount) {
+    await saveExternalSession();
   } else if (loadedMessages.length) {
     scheduleTrimPersistedMessages(loadedMessages.length);
   }
@@ -1720,6 +1831,20 @@ async function runSingleTurn(promptText, images, turnEpoch, emitTurn) {
   return "done";
 }
 
+function insertTurnUser(content) {
+  liveTurnStream?.checkpoint({ keepOpenTools: true, startNextTurn: false });
+  const message = { role: "user", content, timestamp: Date.now() };
+  messages.push(message);
+  saveExternalSessionSoon();
+  emit({ type: "message_start", message });
+  emit({ type: "message_end", message });
+}
+
+function appendMemoryBoundedText(current, delta, limit = MEMORY_TOOL_OUTPUT_CHARS) {
+  const next = current + delta;
+  return next.length > limit ? detachString(next.slice(-limit)) : next;
+}
+
 function makeTurnStreamHelper(turnEpoch = sessionEpoch, { turnStart = false } = {}) {
   const emitTurn = (record) => {
     if (sessionEpoch === turnEpoch) emit(record);
@@ -1735,6 +1860,15 @@ function makeTurnStreamHelper(turnEpoch = sessionEpoch, { turnStart = false } = 
   /** Each closed block's contentIndex — close order is not start order. */
   const blockIdx = [];
   const openTools = new Map();
+  const unpersistedToolCalls = new Set();
+  const pendingResults = [];
+  const commitAssistant = (assistant) => {
+    messages.push(assistant);
+    unpersistedToolCalls.clear();
+    for (const result of pendingResults) messages.push(result);
+    pendingResults.length = 0;
+    addInto(sessionUsage, fromUsage(assistant.usage));
+  };
   // What the engine reported for this turn: stamped on the turn's last
   // assistant message, the way Pi stamps each of its own.
   const usageParts = [];
@@ -1778,19 +1912,23 @@ function makeTurnStreamHelper(turnEpoch = sessionEpoch, { turnStart = false } = 
   const closeThink = () => {
     if (thinkIdx === undefined) return;
     const idx = thinkIdx;
+    const content = thinkBuf;
     thinkIdx = undefined;
-    blocks.push({ type: "thinking", thinking: thinkBuf });
+    thinkBuf = "";
+    blocks.push({ type: "thinking", thinking: content });
     blockIdx.push(idx);
-    emitTurn({ type: "message_update", usage: zeroUsage, assistantMessageEvent: { type: "thinking_end", contentIndex: idx, content: thinkBuf } });
+    emitTurn({ type: "message_update", usage: zeroUsage, assistantMessageEvent: { type: "thinking_end", contentIndex: idx, content } });
   };
 
   const closeText = () => {
     if (textIdx === undefined) return;
     const idx = textIdx;
+    const content = textBuf;
     textIdx = undefined;
-    blocks.push({ type: "text", text: textBuf });
+    textBuf = "";
+    blocks.push({ type: "text", text: content });
     blockIdx.push(idx);
-    emitTurn({ type: "message_update", usage: zeroUsage, assistantMessageEvent: { type: "text_end", contentIndex: idx, content: textBuf } });
+    emitTurn({ type: "message_update", usage: zeroUsage, assistantMessageEvent: { type: "text_end", contentIndex: idx, content } });
   };
 
   const api = {
@@ -1810,8 +1948,8 @@ function makeTurnStreamHelper(turnEpoch = sessionEpoch, { turnStart = false } = 
      * index they opened at, not appended. The still-open block is marked
      * `streaming`, a call still running `background`.
      */
-    pending() {
-      if (sessionEpoch !== turnEpoch || !msgOpen || finished) return undefined;
+    snapshotMessages() {
+      if (sessionEpoch !== turnEpoch || !msgOpen || finished) return messages;
       const content = new Array(nextIdx);
       for (let i = 0; i < blocks.length; i++) {
         const b = blocks[i];
@@ -1819,8 +1957,8 @@ function makeTurnStreamHelper(turnEpoch = sessionEpoch, { turnStart = false } = 
       }
       if (thinkIdx !== undefined) content[thinkIdx] = { type: "thinking", thinking: thinkBuf, streaming: true };
       if (textIdx !== undefined) content[textIdx] = { type: "text", text: textBuf, streaming: true };
-      if (!content.length || content.some((b) => !b)) return undefined;
-      return {
+      if (!content.length || content.some((b) => !b)) return messages;
+      const pending = {
         role: "assistant",
         content,
         provider: currentModel.provider,
@@ -1830,6 +1968,7 @@ function makeTurnStreamHelper(turnEpoch = sessionEpoch, { turnStart = false } = 
         ...(startTurn ? { turnStart: true } : {}),
         timestamp: Date.now(),
       };
+      return [...messages, pending, ...pendingResults];
     },
     /** Tokens or cost the engine reported for this turn. After the answer, it is the session's all the same. */
     usage(part) {
@@ -1874,7 +2013,7 @@ function makeTurnStreamHelper(turnEpoch = sessionEpoch, { turnStart = false } = 
         emitTurn({ type: "message_update", usage: zeroUsage, assistantMessageEvent: { type: "thinking_start", contentIndex: thinkIdx } });
       }
       thinkBuf += delta;
-      trailingThoughts += delta;
+      trailingThoughts = appendMemoryBoundedText(trailingThoughts, delta, 16 * 1024);
       emitTurn({ type: "message_update", usage: zeroUsage, assistantMessageEvent: { type: "thinking_delta", contentIndex: thinkIdx, delta } });
     },
     textDelta(delta) {
@@ -1888,7 +2027,7 @@ function makeTurnStreamHelper(turnEpoch = sessionEpoch, { turnStart = false } = 
         emitTurn({ type: "message_update", usage: zeroUsage, assistantMessageEvent: { type: "text_start", contentIndex: textIdx } });
       }
       textBuf += delta;
-      saidText += delta;
+      saidText = appendMemoryBoundedText(saidText, delta);
       trailingThoughts = "";
       emitTurn({ type: "message_update", usage: zeroUsage, assistantMessageEvent: { type: "text_delta", contentIndex: textIdx, delta } });
     },
@@ -1908,6 +2047,7 @@ function makeTurnStreamHelper(turnEpoch = sessionEpoch, { turnStart = false } = 
       blocks.push(tc);
       blockIdx.push(idx);
       calledTools.add(id);
+      unpersistedToolCalls.add(id);
       openTools.set(id, {
         name,
         block: tc,
@@ -1997,8 +2137,12 @@ function makeTurnStreamHelper(turnEpoch = sessionEpoch, { turnStart = false } = 
         timestamp: Date.now(),
       };
       if (sessionEpoch === turnEpoch) {
-        clearStaleBackgroundTools(messages, id);
-        messages.push(toolMsg);
+        if (unpersistedToolCalls.has(id)) pendingResults.push(toolMsg);
+        else {
+          clearStaleBackgroundTools(messages, id);
+          messages.push(toolMsg);
+          saveExternalSessionSoon();
+        }
       }
       const result = { content, ...(details !== undefined ? { details } : {}) };
       emitTurn({ type: "tool_execution_end", toolCallId: id, toolName: name, result, isError: !!isError, durationMs });
@@ -2025,7 +2169,7 @@ function makeTurnStreamHelper(turnEpoch = sessionEpoch, { turnStart = false } = 
      * the turn or dropping open background tools — so a pre-wake reply stays
      * visible and distinct when background wakes follow in the same run.
      */
-    checkpoint({ keepOpenTools = true, startNextTurn = true } = {}) {
+    checkpoint({ keepOpenTools = true, startNextTurn = true, deferred = false } = {}) {
       if (!msgOpen) {
         if (startNextTurn) startTurn = true;
         return false;
@@ -2042,13 +2186,12 @@ function makeTurnStreamHelper(turnEpoch = sessionEpoch, { turnStart = false } = 
         provider: currentModel.provider,
         model: currentModel.id,
         usage,
-        stopReason: "stop",
+        stopReason: deferred ? "deferred" : "stop",
         ...(startTurn ? { turnStart: true } : {}),
         timestamp: Date.now(),
       };
       if (sessionEpoch === turnEpoch) {
-        messages.push(assistantMsg);
-        addInto(sessionUsage, fromUsage(usage));
+        commitAssistant(assistantMsg);
         saveExternalSessionSoon();
       }
       emitTurn({ type: "message_end", message: assistantMsg });
@@ -2114,10 +2257,7 @@ function makeTurnStreamHelper(turnEpoch = sessionEpoch, { turnStart = false } = 
           ...(startTurn ? { turnStart: true } : {}),
           timestamp: Date.now(),
         };
-        if (counted) {
-          messages.push(assistantMsg);
-          addInto(sessionUsage, fromUsage(usage));
-        }
+        if (counted) commitAssistant(assistantMsg);
         emitTurn({ type: "message_end", message: assistantMsg });
       } else if (counted) {
         recordUsageEntry(usage, "turn");
@@ -2135,7 +2275,7 @@ function spawnJsonlProcess(bin, args, extraEnv, onLine, stdinPayload) {
     const child = spawnBinary(bin, args, {
       cwd,
       env: agentRuntimeEnv(extraEnv),
-      stdio: ["pipe", "pipe", "pipe"],
+      stdio: [stdinPayload === undefined ? "ignore" : "pipe", "pipe", "pipe"],
       detached: process.platform !== "win32",
     });
     guardStdin(child);
@@ -2444,6 +2584,11 @@ async function runClaudeTurn(bin, promptText, images = [], turnEpoch = sessionEp
   const samples = new Map(); // message id → usage, should the run end without a `result`
   const { code, stderr } = await spawnJsonlProcess(bin, args, {}, (rec) => {
     if (sessionEpoch === turnEpoch && typeof rec.session_id === "string" && rec.session_id) nativeThreadId = rec.session_id;
+    // Claude labels Task/Agent sidechain records with parent_tool_use_id. They
+    // carry no stream ordering against the parent response, so rendering them
+    // here interleaves parallel subagents into the parent bubble; the parent
+    // receives their final results through its own tool_result instead.
+    if (rec.parent_tool_use_id && (rec.type === "stream_event" || rec.type === "assistant" || rec.type === "user")) return;
     if (rec.type === "stream_event" && rec.event?.type === "content_block_delta") {
       const delta = rec.event.delta;
       if (delta?.type === "text_delta" && delta.text) stream.textDelta(delta.text);
@@ -2666,10 +2811,7 @@ function handleCodexServerRequest(msg) {
         const response = formatCodexUserInputResponse(fields, answer);
         if (!answer?.cancelled && !answer?.declined) {
           const said = formAnswerText(fields, answer?.answers);
-          if (said) {
-            messages.push({ role: "user", content: [{ type: "text", text: said }], timestamp: Date.now() });
-            saveExternalSessionSoon();
-          }
+          if (said) insertTurnUser([{ type: "text", text: said }]);
         }
         return response;
       },
@@ -2683,6 +2825,16 @@ function handleCodexNotification(msg) {
   const method = String(msg?.method || "");
   const params = msg?.params && typeof msg.params === "object" ? msg.params : {};
   const active = codexActiveTurn;
+
+  // app-server notifications are not necessarily scoped to the turn this bridge
+  // is awaiting (stale resumed threads and child/subagent work share the same
+  // JSON-RPC connection). Never let a foreign thread/turn stream text into — or
+  // worse, complete — the active user turn.
+  if (active) {
+    if (typeof params.threadId === "string" && params.threadId && params.threadId !== active.threadId) return;
+    const notificationTurnId = typeof params.turnId === "string" && params.turnId ? params.turnId : typeof params.turn?.id === "string" && params.turn.id ? params.turn.id : undefined;
+    if (active.turnId && notificationTurnId && notificationTurnId !== active.turnId) return;
+  }
 
   if (method === "thread/tokenUsage/updated") {
     const parsed = parseCodexTokenUsage(params);
@@ -3121,14 +3273,10 @@ async function runCodexAppServerTurn(client, promptText, images, turnEpoch) {
             input: buildCodexTurnInput(next.text, steerImagePaths),
           },
           15_000,
+          () => {
+            if (sessionEpoch === turnEpoch) insertTurnUser([{ type: "text", text: next.text }, ...next.images]);
+          },
         );
-        const steerMsg = { role: "user", content: [{ type: "text", text: next.text }, ...next.images], timestamp: Date.now() };
-        if (sessionEpoch === turnEpoch) {
-          messages.push(steerMsg);
-          saveExternalSessionSoon();
-          emit({ type: "message_start", message: steerMsg });
-          emit({ type: "message_end", message: steerMsg });
-        }
         return true;
       } catch {
         queuedSteering.unshift(next);
@@ -3176,6 +3324,7 @@ async function runCodexAppServerTurn(client, promptText, images, turnEpoch) {
     const aborted = abortRequested && !steerInterrupt;
     stream.finish(aborted ? "aborted" : "error", !aborted ? (err instanceof Error ? err.message : String(err)) : undefined);
   } finally {
+    clearAcpTrailingFlush(deferred);
     cancelAcpDialogs();
     if (codexActiveTurn === active) codexActiveTurn = undefined;
   }
@@ -3192,7 +3341,7 @@ async function runCodexExecTurn(bin, promptText, images = [], turnEpoch = sessio
     thinkingLevel,
     thinkingLevelSet,
     supportedEfforts: currentModel?.effortLevels,
-    serviceTier: serviceTier === null ? "default" : serviceTier,
+    serviceTier,
     runtimeMode,
     mcpArgs: mcp.args,
     developerInstructions: hasPipiMcp() ? EXTERNAL_ORCHESTRATION_PROMPT : undefined,
@@ -3329,27 +3478,57 @@ async function runOpenCodeTurn(bin, promptText, turnEpoch = sessionEpoch) {
   stream.finish(abortRequested ? "aborted" : code === 0 ? "stop" : "error", code !== 0 && !abortRequested ? stderr || `OpenCode exited with code ${code}` : undefined);
 }
 
+function cursorNestedToolCall(rec) {
+  const container = rec?.tool_call && typeof rec.tool_call === "object" ? rec.tool_call : undefined;
+  if (!container) return { name: rec?.name, input: rec?.args, output: rec?.output };
+  const key = Object.keys(container).find((name) => /ToolCall$/i.test(name) && container[name] && typeof container[name] === "object");
+  const payload = key ? container[key] : container;
+  const kind = key ? key.replace(/ToolCall$/i, "").replace(/_/g, "-").toLowerCase() : undefined;
+  const names = { shell: "bash", read: "read", edit: "edit", write: "write", glob: "glob", grep: "grep", ls: "ls" };
+  const input = payload.args || payload.input || payload.arguments || payload;
+  return {
+    name: rec?.name || payload.name || names[kind] || kind || "tool",
+    input: input && typeof input === "object" ? input : rec?.args || {},
+    output: payload.output ?? payload.result ?? payload.stdout ?? payload.text ?? rec?.output,
+  };
+}
+
 async function runCursorTurn(bin, promptText, turnEpoch = sessionEpoch) {
   const args = ["-p", "--output-format", "stream-json"];
   if (currentModel?.id && currentModel.id !== "default") args.push("--model", currentModel.id);
   if (runtimeMode === "full-access") args.push("-f");
+  if (nativeThreadId) args.push("--resume", nativeThreadId);
   if (Array.isArray(config.extraArgs)) args.push(...config.extraArgs);
   args.push(promptText);
 
   const stream = makeTurnStreamHelper(turnEpoch);
+  let resultError;
   const { code, stderr } = await spawnJsonlProcess(bin, args, {}, (rec) => {
+    if (sessionEpoch === turnEpoch && typeof (rec.session_id ?? rec.sessionId) === "string" && (rec.session_id ?? rec.sessionId)) {
+      nativeThreadId = rec.session_id ?? rec.sessionId;
+    }
     if (rec.type === "assistant" && rec.message?.content) {
       for (const b of rec.message.content) {
         if (b.type === "text" && b.text) stream.textDelta(b.text);
+        else if (b.type === "thinking" && b.thinking) stream.thinkDelta(b.thinking);
       }
+    } else if (rec.type === "thinking") {
+      const thinking = typeof rec.thinking === "string" ? rec.thinking : typeof rec.text === "string" ? rec.text : "";
+      if (thinking) stream.thinkDelta(thinking);
     } else if (rec.type === "tool_call" && rec.call_id) {
-      if (rec.subtype === "started") stream.toolStart(rec.call_id, rec.name || "tool", rec.args || {});
-      else if (rec.subtype === "completed") stream.toolEnd(rec.call_id, rec.output || "", !!rec.is_error);
+      const tool = cursorNestedToolCall(rec);
+      if (rec.subtype === "started") stream.toolStart(rec.call_id, tool.name || "tool", tool.input || {});
+      else if (rec.subtype === "completed") stream.toolEnd(rec.call_id, tool.output ?? "", !!rec.is_error);
     } else if (rec.type === "result") {
       stream.usage(cursorResultPart(rec));
+      if (rec.is_error) resultError = String(rec.result || rec.error || "Cursor agent failed");
+      else if (typeof rec.result === "string" && rec.result && !stream.hasBlocks && !stream.textBuf) stream.textDelta(rec.result);
     }
   });
-  stream.finish(abortRequested ? "aborted" : code === 0 ? "stop" : "error", code !== 0 && !abortRequested ? stderr || `Cursor agent exited with code ${code}` : undefined);
+  stream.finish(
+    abortRequested ? "aborted" : resultError || code !== 0 ? "error" : "stop",
+    !abortRequested && (resultError || code !== 0) ? resultError || stderr || `Cursor agent exited with code ${code}` : undefined,
+  );
 }
 
 function resolveAcpArgs(bin) {
@@ -3478,6 +3657,12 @@ function extractAcpToolResult(content, rawOutput) {
       : undefined;
   const blocks = [];
   const parts = [];
+  const stepNotes = [];
+  const pushMedia = (item) => {
+    const media = normalizeMediaBlock(item);
+    if (agyStepOutput(media)) stepNotes.push(media.text || media.uri);
+    else if (media) blocks.push(media);
+  };
   const pushItem = (item) => {
     if (!item || typeof item !== "object") return;
     if (item.type === "text" && typeof item.text === "string") {
@@ -3496,8 +3681,7 @@ function extractAcpToolResult(content, rawOutput) {
       parts.push(`${header}\n${body}`);
       return;
     }
-    const media = normalizeMediaBlock(item);
-    if (media) blocks.push(media);
+    pushMedia(item);
   };
 
   if (typeof content === "string" && content) parts.push(content);
@@ -3507,14 +3691,11 @@ function extractAcpToolResult(content, rawOutput) {
   if (rawOutput && typeof rawOutput === "object" && Array.isArray(rawOutput.content)) {
     for (const item of rawOutput.content) {
       if (item?.type === "text" && typeof item.text === "string" && parts.length === 0) parts.push(item.text);
-      else {
-        const media = normalizeMediaBlock(item);
-        if (media) blocks.push(media);
-      }
+      else pushMedia(item);
     }
   }
 
-  let text = parts.join("\n\n");
+  let text = parts.concat(stepNotes).join("\n\n");
   if (!text && blocks.length === 0) {
     if (typeof rawOutput === "string") text = rawOutput;
     else if (rawOutput && typeof rawOutput === "object") text = JSON.stringify(rawOutput, null, 2);
@@ -3540,7 +3721,7 @@ let acpLoadSession = false;
 let acpRpcId = 1;
 const acpPending = new Map(); // rpc id → {resolve, reject}
 let acpStream = undefined; // stream helper of the in-flight prompt
-/** The turn stream accumulating right now, on any driver: its `pending()` is what `get_messages` adds so a (re)attached client sees the in-flight message. */
+/** The turn stream whose snapshot extends the committed transcript. */
 let liveTurnStream = undefined;
 let acpOutBuf = "";
 let acpErrBuf = "";
@@ -3550,10 +3731,12 @@ let acpErrBuf = "";
 let acpLastOutAt = 0;
 // Negotiated capabilities & catalogs, filled from initialize/session responses:
 let acpSpecModels = false; // agent advertised `models.availableModels` (ACP spec)
+let acpSpecModelCurrent = undefined; // session.models.currentModelId last advertised by the peer
 let acpModelConfigId = undefined; // configOptions select carrying the model list (Devin dialect)
 let acpModeConfigId = undefined; // configOptions select carrying modes
 let acpModes = undefined; // {currentModeId, availableModes}
 let acpSessionCaps = undefined; // agentCapabilities.sessionCapabilities ({resume, list, close})
+let acpLoadingSessionId = undefined; // native thread whose load/resume replay is in flight
 let acpModelValues = undefined; // `${provider}/${modelId}` → opaque config-option value
 let acpModelConfigCurrent = undefined; // last-known currentValue of the model select
 let acpEffortConfig = undefined; // advertised `reasoning_effort`/`thought_level` select {id, values, hasProviderDefault, currentValue}
@@ -3659,7 +3842,11 @@ const ACP_SUBAGENT_POLL_MS = Number(process.env.PIPI_ACP_SUBAGENT_POLL_MS) || 1_
 const ACP_SWARM_WATCH_POLL_MS = Number(process.env.PIPI_ACP_SWARM_WATCH_POLL_MS) || 30_000;
 // Quiet fallback for non-Antigravity post-settle wake turns.
 const ACP_WAKE_QUIET_MS = Number(process.env.PIPI_ACP_WAKE_QUIET_MS) || 6_000;
-const ACP_CONTENT_UPDATES = new Set(["user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"]);
+// If Antigravity emits `usage_update` on trailing prose while `session/prompt` stays open
+// (e.g. a background task from an earlier turn/resume keeps the prompt alive), flush the
+// completed prose bubble promptly instead of hiding it behind `•••` until the next prompt.
+const ACP_TRAILING_TEXT_FLUSH_MS = Number(process.env.PIPI_ACP_TRAILING_TEXT_FLUSH_MS) || 1_500;
+const ACP_CONTENT_UPDATES = new Set(["user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "notice"]);
 const isFinalToolStatus = (status) => status === "completed" || status === "failed";
 
 const ANTIGRAVITY_SCHEDULE_TITLES = new Set(["Run schedule", "Running schedule"]);
@@ -3692,6 +3879,295 @@ function cmpSemver(a, b) {
 
 function isAntigravityAcp() {
   return driver === "acp" && (agentId === "antigravity" || /antigravity/i.test(String(acpAgentInfo?.name || "")));
+}
+
+function isQoderAcp() {
+  const info = `${acpAgentInfo?.name || ""} ${acpAgentInfo?.title || ""}`;
+  return driver === "acp" && (agentId === "qoder" || /qoder/i.test(info));
+}
+
+// Qoder 1.1.x forwards sidechain subagent deltas on the parent session with no
+// `agentId`, `parentToolCallId`, or message id. Once parallel subagents run,
+// those frames byte-interleave with the parent's own deltas, so the wire stream
+// is unrecoverable. While an async Qoder `Agent` is active the bridge therefore
+// treats unmarked text/thought/tool frames as contaminated and projects the
+// parent transcript (`~/.qoder/projects/<cwd-slug>/<session>.jsonl`) instead;
+// that transcript records sidechains separately and keeps parent blocks intact.
+const QODER_TRANSCRIPT_POLL_MS = Number(process.env.PIPI_QODER_TRANSCRIPT_POLL_MS) || 100;
+const QODER_RELEASE_GRACE_MS = Number(process.env.PIPI_QODER_RELEASE_GRACE_MS) || 250;
+const QODER_TRANSCRIPT_BUCKET_LIMIT = 200;
+const qoderAcp = {
+  sessionId: undefined,
+  transcriptPath: undefined,
+  offset: 0,
+  carry: "",
+  decoder: undefined,
+  agents: new Map(), // parent Agent toolCallId → {agentId, outputFile, notified}
+  containment: false,
+  projectionArmed: false,
+  projectedAfterAll: false,
+  projectedGroup: undefined,
+  pollTimer: undefined,
+  releaseTimer: undefined,
+};
+
+function qoderPathHash(value) {
+  let hash = 5381;
+  for (let i = 0; i < value.length; i++) hash = (hash * 33) ^ value.charCodeAt(i);
+  return Math.abs(hash).toString(36);
+}
+
+function qoderProjectBucket(root) {
+  try {
+    root = fs.realpathSync(root);
+  } catch {}
+  const slug = String(root || "").replace(/[^a-zA-Z0-9]/g, "-");
+  if (slug.length <= QODER_TRANSCRIPT_BUCKET_LIMIT) return slug;
+  return `${slug.slice(0, QODER_TRANSCRIPT_BUCKET_LIMIT)}-${qoderPathHash(String(root || ""))}`;
+}
+
+function qoderConfigDir() {
+  if (process.env.QODER_CONFIG_DIR) return path.resolve(process.env.QODER_CONFIG_DIR);
+  return path.join(process.env.QODER_CLI_HOME || os.homedir(), ".qoder");
+}
+
+function qoderTranscriptPath(root, sessionId) {
+  return path.join(qoderConfigDir(), "projects", qoderProjectBucket(root), `${sessionId}.jsonl`);
+}
+
+function qoderTranscriptSize(file) {
+  try {
+    const stat = fs.statSync(file);
+    return stat.isFile() ? stat.size : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function clearQoderReleaseTimer() {
+  if (qoderAcp.releaseTimer) clearTimeout(qoderAcp.releaseTimer);
+  qoderAcp.releaseTimer = undefined;
+}
+
+function stopQoderTranscriptPoll() {
+  if (qoderAcp.pollTimer) clearInterval(qoderAcp.pollTimer);
+  qoderAcp.pollTimer = undefined;
+}
+
+function resetQoderAcpState() {
+  clearQoderReleaseTimer();
+  stopQoderTranscriptPoll();
+  qoderAcp.agents.clear();
+  qoderAcp.containment = false;
+  qoderAcp.projectionArmed = false;
+  qoderAcp.projectedAfterAll = false;
+  qoderAcp.projectedGroup = undefined;
+  qoderAcp.carry = "";
+  qoderAcp.decoder = undefined;
+}
+
+function primeQoderAcpTranscript(acpId) {
+  if (!isQoderAcp() || !acpId || qoderAcp.containment || qoderAcp.agents.size > 0) return;
+  qoderAcp.sessionId = acpId;
+  qoderAcp.transcriptPath = qoderTranscriptPath(cwd, acpId);
+  qoderAcp.offset = qoderTranscriptSize(qoderAcp.transcriptPath);
+  qoderAcp.carry = "";
+  qoderAcp.decoder = new StringDecoder("utf8");
+  qoderAcp.projectionArmed = false;
+  qoderAcp.projectedAfterAll = false;
+  qoderAcp.projectedGroup = undefined;
+}
+
+function qoderContentText(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.map((item) => (typeof item === "string" ? item : typeof item?.text === "string" ? item.text : "")).join("");
+}
+
+function qoderAllAgentsNotified() {
+  return qoderAcp.agents.size > 0 && [...qoderAcp.agents.values()].every((agent) => agent.notified === true);
+}
+
+function qoderWireContainment() {
+  return isQoderAcp() && qoderAcp.containment;
+}
+
+function qoderEmitProjected(kind, text) {
+  if (!text) return false;
+  if (!acpStream) ensureAcpWakeTurn();
+  const stream = acpStream;
+  if (!stream) return false;
+  if (kind === "thinking") stream.thinkDelta(text);
+  else stream.textDelta(text);
+  if (acpDeferred) {
+    acpDeferred.replyOpen = true;
+    bumpAcpDeferred();
+  }
+  return true;
+}
+
+function qoderNoteTaskNotification(record) {
+  if (record?.type !== "user" || record.isMeta !== true) return;
+  const text = qoderContentText(record.message?.content);
+  if (!text.includes("<task-notification>")) return;
+  const toolUseId = /<tool-use-id>([^<]+)<\/tool-use-id>/.exec(text)?.[1]?.trim();
+  if (!toolUseId) return;
+  const agent = qoderAcp.agents.get(toolUseId);
+  if (agent) agent.notified = true;
+}
+
+function qoderProcessTranscriptLine(line) {
+  let record;
+  try {
+    record = JSON.parse(line);
+  } catch {
+    return;
+  }
+  qoderNoteTaskNotification(record);
+  if (record?.type !== "assistant" || record.isSidechain === true || record.agentId) return;
+  const content = record.message?.content;
+  const blocks = Array.isArray(content) ? content : [];
+  if (!qoderAcp.projectionArmed) {
+    if (blocks.some((block) => block?.type === "tool_use" && qoderAcp.agents.has(String(block.id)))) {
+      qoderAcp.projectionArmed = true;
+    }
+    return;
+  }
+  const responseGroup = record.responseGroupId || record.requestTokenAnchor || record.uuid;
+  const hasProjectable = blocks.some((block) => block?.type === "thinking" || block?.type === "text");
+  if (hasProjectable && qoderAcp.projectedGroup && responseGroup !== qoderAcp.projectedGroup && acpStream?.hasTrailingText()) {
+    acpStream.checkpoint({ keepOpenTools: true, startNextTurn: false, deferred: true });
+  }
+  let emitted = false;
+  for (const block of blocks) {
+    if (block?.type === "thinking" && typeof block.thinking === "string") {
+      emitted = qoderEmitProjected("thinking", block.thinking) || emitted;
+    } else if (block?.type === "text" && typeof block.text === "string") {
+      emitted = qoderEmitProjected("text", block.text) || emitted;
+    }
+  }
+  if (emitted) qoderAcp.projectedGroup = responseGroup;
+  if (emitted && qoderAllAgentsNotified()) qoderAcp.projectedAfterAll = true;
+}
+
+function scheduleQoderReleaseWhenClean() {
+  if (!qoderAcp.containment || !qoderAcp.projectedAfterAll || !qoderAllAgentsNotified() || qoderAcp.releaseTimer) return;
+  qoderAcp.releaseTimer = setTimeout(() => {
+    qoderAcp.releaseTimer = undefined;
+    if (!qoderAcp.projectedAfterAll || !qoderAllAgentsNotified()) return;
+    qoderAcp.containment = false;
+    qoderAcp.agents.clear();
+    stopQoderTranscriptPoll();
+    if (acpDeferred) bumpAcpDeferred();
+    syncBackgroundWatch();
+  }, QODER_RELEASE_GRACE_MS);
+  qoderAcp.releaseTimer.unref?.();
+}
+
+function pollQoderTranscript() {
+  if (!qoderAcp.containment || !qoderAcp.transcriptPath) {
+    stopQoderTranscriptPoll();
+    return;
+  }
+  let stat;
+  try {
+    stat = fs.statSync(qoderAcp.transcriptPath);
+    if (!stat.isFile()) return;
+  } catch {
+    return;
+  }
+  if (stat.size < qoderAcp.offset) {
+    qoderAcp.offset = 0;
+    qoderAcp.carry = "";
+    qoderAcp.decoder = new StringDecoder("utf8");
+  }
+  if (stat.size === qoderAcp.offset) return;
+  const length = Math.min(stat.size - qoderAcp.offset, 1024 * 1024);
+  const buffer = Buffer.allocUnsafe(length);
+  let fd;
+  try {
+    fd = fs.openSync(qoderAcp.transcriptPath, "r");
+    const bytesRead = fs.readSync(fd, buffer, 0, length, qoderAcp.offset);
+    if (bytesRead <= 0) return;
+    qoderAcp.offset += bytesRead;
+    if (!qoderAcp.decoder) qoderAcp.decoder = new StringDecoder("utf8");
+    qoderAcp.carry += qoderAcp.decoder.write(buffer.subarray(0, bytesRead));
+  } catch {
+    return;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+  }
+  let at = qoderAcp.carry.indexOf("\n");
+  while (at >= 0) {
+    const line = qoderAcp.carry.slice(0, at).replace(/\r$/, "");
+    qoderAcp.carry = detachRemainder(qoderAcp.carry, at + 1);
+    if (line.trim()) qoderProcessTranscriptLine(line);
+    at = qoderAcp.carry.indexOf("\n");
+  }
+  scheduleQoderReleaseWhenClean();
+}
+
+function ensureQoderTranscriptPoll() {
+  if (qoderAcp.pollTimer || !qoderAcp.containment) return;
+  qoderAcp.pollTimer = setInterval(pollQoderTranscript, QODER_TRANSCRIPT_POLL_MS);
+  qoderAcp.pollTimer.unref?.();
+  pollQoderTranscript();
+}
+
+function isQoderAgentTool(u) {
+  return (
+    u?._meta?.qoder?.toolName === "Agent" ||
+    u?.name === "Agent" ||
+    u?.title === "Agent" ||
+    typeof u?.rawInput?.subagent_type === "string"
+  );
+}
+
+function qoderNoteAgentTool(id, u) {
+  if (!isQoderAcp() || !isQoderAgentTool(u)) return;
+  if (!qoderAcp.agents.has(id)) qoderAcp.agents.set(id, { notified: false });
+  clearQoderReleaseTimer();
+  qoderAcp.projectedAfterAll = false;
+  qoderAcp.containment = true;
+  ensureQoderTranscriptPoll();
+  syncBackgroundWatch();
+}
+
+function qoderToolResultText(u) {
+  const parts = [];
+  for (const item of Array.isArray(u?.content) ? u.content : []) {
+    if (typeof item?.text === "string") parts.push(item.text);
+    else if (typeof item?.content?.text === "string") parts.push(item.content.text);
+  }
+  if (typeof u?.rawOutput === "string") parts.push(u.rawOutput);
+  return parts.join("\n");
+}
+
+function qoderNoteAgentToolUpdate(id, u) {
+  if (!isQoderAcp() || !qoderAcp.agents.has(id) || !isFinalToolStatus(u?.status)) return;
+  if (u.status === "failed") {
+    qoderAcp.agents.delete(id);
+    return;
+  }
+  const result = qoderToolResultText(u);
+  const asyncLaunch = /Async agent launched successfully|working in the background/i.test(result);
+  const agent = qoderAcp.agents.get(id);
+  if (!asyncLaunch) {
+    qoderAcp.agents.delete(id);
+    if (qoderAcp.agents.size === 0) qoderAcp.containment = false;
+    return;
+  }
+  agent.agentId = /(?:^|\n)agentId:\s*([^\s]+)/.exec(result)?.[1];
+  agent.outputFile = /(?:^|\n)output_file:\s*(\S+)/.exec(result)?.[1];
+}
+
+function qoderSuppressesToolFrame(id, u) {
+  if (!qoderWireContainment()) return false;
+  return !qoderAcp.agents.has(id) && !isQoderAgentTool(u);
 }
 
 /** `agy acp` >= 1.5.0 treats a `session/prompt` sent mid-turn as a steer without killing subagents/commands. */
@@ -3761,15 +4237,46 @@ function isAntigravitySwarmTool(u) {
   return u._meta?.is_mcp_tool_call !== true;
 }
 
-function agyHomeRoot() {
-  const raw = process.env.ANTIGRAVITY_CLI_HOME
+function agyCliHomePath() {
+  return process.env.ANTIGRAVITY_CLI_HOME
     ? path.resolve(process.env.ANTIGRAVITY_CLI_HOME)
     : path.join(os.homedir(), ".gemini", "antigravity-cli");
+}
+
+function agyHomeRoot(raw = agyCliHomePath()) {
   try {
     return fs.realpathSync(raw);
   } catch {
     return undefined;
   }
+}
+
+function agyStepOutput(media) {
+  if (!isAntigravityAcp() || media?.type !== "resource" || !media.uri.startsWith("file:")) return;
+  let file;
+  try {
+    file = fileURLToPath(media.uri);
+  } catch {
+    return;
+  }
+  for (const root of [agyCliHomePath(), path.join(os.homedir(), ".gemini", "antigravity")]) {
+    const segments = path.relative(root, file).split(path.sep);
+    const [brain, id, generated, steps, n, name] = segments;
+    if (segments.length === 6 && brain === "brain" && AGY_NATIVE_ID.test(id) && generated === ".system_generated" && steps === "steps" && /^\d+$/.test(n) && name === "output.txt") {
+      return { root, segments };
+    }
+  }
+}
+
+function agyReadStepOutput({ root, segments }, uri) {
+  const managedRoot = agyHomeRoot(root);
+  const file = managedRoot && agyManagedPathSync(managedRoot, segments, "file");
+  if (file && file.info.size <= AGY_MAX_STEP_BYTES) {
+    try {
+      return fs.readFileSync(file.path, { encoding: "utf8", flag: fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) });
+    } catch {}
+  }
+  return `Unable to display Antigravity step output: ${uri}`;
 }
 
 /** Verifies every path segment below `root` exists, has the expected type, and is not a symlink. */
@@ -4141,68 +4648,67 @@ function readAgyReconcileSteps(filePath) {
   return steps;
 }
 
-function reconcileAgyTranscript(loadedMessages, acpId) {
-  if (!Array.isArray(loadedMessages) || loadedMessages.length === 0) return false;
-  if (!acpId || !AGY_NATIVE_ID.test(acpId)) return false;
+function reconcileAgyTranscript(loadedMessages, acpId, edits) {
+  if (!loadedMessages.length || !AGY_NATIVE_ID.test(acpId)) return;
   const root = agyHomeRoot();
-  if (!root) return false;
+  if (!root) return;
   const full = agyManagedPathSync(root, ["brain", acpId, ".system_generated", "logs", "transcript_full.jsonl"], "file");
   const compact = full ? undefined : agyManagedPathSync(root, ["brain", acpId, ".system_generated", "logs", "transcript.jsonl"], "file");
   const file = full || compact;
-  if (!file || file.info.size <= 0 || file.info.size > AGY_MAX_RECONCILE_BYTES) return false;
+  if (!file || file.info.size <= 0 || file.info.size > AGY_MAX_RECONCILE_BYTES) return;
 
   const steps = readAgyReconcileSteps(file.path);
-  if (!steps || !steps.length) return false;
+  if (!steps?.length) return;
 
   const existingAssistantTexts = new Set();
-  let lastAssistantText = "";
-  let lastUserText = "";
-  let lastSavedAt = 0;
+  let anchor;
+  let anchorTexts;
+  let lastSavedAt = -Infinity;
   for (const m of loadedMessages) {
-    if (typeof m?.timestamp === "number" && m.timestamp > lastSavedAt) lastSavedAt = m.timestamp;
-    const text = messagePlainText(m);
-    if (!text) continue;
+    if (Number.isFinite(m.timestamp)) lastSavedAt = Math.max(lastSavedAt, m.timestamp);
     if (m.role === "assistant") {
-      existingAssistantTexts.add(text);
-      lastAssistantText = text;
+      const keys = assistantTextKeys(m);
+      for (const key of keys) existingAssistantTexts.add(key);
+      if (keys.length) {
+        anchor = m;
+        anchorTexts = keys;
+      }
     } else if (m.role === "user") {
-      lastUserText = text;
+      anchor = m;
+      anchorTexts = [messagePlainText(m)];
     }
+  }
+  if (!Number.isFinite(anchor?.timestamp)) return;
+  for (const { original, content } of edits) {
+    if (typeof original === "string") existingAssistantTexts.add(original.trim());
+    if (typeof content === "string") existingAssistantTexts.add(content.trim());
   }
 
   let anchorIdx = -1;
-  if (lastAssistantText) {
-    for (let i = steps.length - 1; i >= 0; i--) {
-      const s = steps[i];
-      if (s.type === "PLANNER_RESPONSE" && typeof s.content === "string" && s.content.trim() === lastAssistantText) {
-        anchorIdx = i;
-        break;
-      }
+  let distance = Infinity;
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const step = steps[i];
+    if (step.type !== (anchor.role === "user" ? "USER_INPUT" : "PLANNER_RESPONSE")) continue;
+    if (typeof step.content !== "string") continue;
+    const text = anchor.role === "user" ? extractAgyUserRequest(step.content) : step.content.trim();
+    const gap = Math.abs(Date.parse(step.created_at) - anchor.timestamp);
+    if (text && anchorTexts.includes(text) && gap <= 120_000 && gap < distance) {
+      anchorIdx = i;
+      distance = gap;
     }
   }
-  if (anchorIdx === -1 && lastUserText) {
-    for (let i = steps.length - 1; i >= 0; i--) {
-      const s = steps[i];
-      if (s.type === "USER_INPUT" && extractAgyUserRequest(s.content) === lastUserText) {
-        anchorIdx = i;
-        break;
-      }
-    }
-  }
+  if (anchorIdx === -1) return;
 
-  const lastMsg = loadedMessages[loadedMessages.length - 1];
-  const minAfterAbort = lastMsg?.role === "assistant" && lastMsg.stopReason === "aborted" ? Number(lastMsg.timestamp || 0) : 0;
-  const requireTimestampAfter = anchorIdx === -1 ? lastSavedAt : minAfterAbort;
-
-  let added = false;
+  const before = loadedMessages.length;
   for (let i = anchorIdx + 1; i < steps.length; i++) {
     const s = steps[i];
+    if (s.type === "USER_INPUT") break;
     if (s.type !== "PLANNER_RESPONSE" || s.status !== "DONE") continue;
     if (typeof s.content !== "string") continue;
     const text = s.content.trim();
     if (!text || existingAssistantTexts.has(text)) continue;
     const stepMs = typeof s.created_at === "string" ? Date.parse(s.created_at) : NaN;
-    if (requireTimestampAfter > 0 && (!Number.isFinite(stepMs) || stepMs <= requireTimestampAfter)) continue;
+    if (!Number.isFinite(stepMs) || stepMs <= lastSavedAt || stepMs < loadedMessages.at(-1).timestamp) continue;
     const content = [];
     if (typeof s.thinking === "string" && s.thinking.trim()) {
       content.push({ type: "thinking", thinking: s.thinking });
@@ -4215,13 +4721,11 @@ function reconcileAgyTranscript(loadedMessages, acpId) {
       model: currentModel.id,
       usage: zeroUsage,
       stopReason: "stop",
-      turnStart: true,
-      timestamp: Number.isFinite(stepMs) ? stepMs : Date.now(),
+      ...(loadedMessages.length === before && loadedMessages.at(-1).role !== "user" ? { turnStart: true } : {}),
+      timestamp: stepMs,
     });
     existingAssistantTexts.add(text);
-    added = true;
   }
-  return added;
 }
 
 /**
@@ -4291,6 +4795,25 @@ function acpWakeSleep(ms) {
   });
 }
 
+function clearAcpTrailingFlush(state = acpDeferred) {
+  if (!state?.trailingFlushTimer) return;
+  clearTimeout(state.trailingFlushTimer);
+  state.trailingFlushTimer = undefined;
+}
+
+function scheduleAcpTrailingFlush(state) {
+  clearAcpTrailingFlush(state);
+  if (!state || !isAntigravityAcp()) return;
+  const gen = state.generation;
+  state.trailingFlushTimer = setTimeout(() => {
+    state.trailingFlushTimer = undefined;
+    if (acpDeferred !== state || state.generation !== gen || sessionEpoch !== state.epoch || abortRequested) return;
+    if (state.replyOpen || !state.stream.hasTrailingText()) return;
+    state.stream.checkpoint({ keepOpenTools: true });
+  }, ACP_TRAILING_TEXT_FLUSH_MS);
+  state.trailingFlushTimer.unref?.();
+}
+
 function bumpAcpDeferred() {
   if (!acpDeferred) return;
   acpDeferred.generation += 1;
@@ -4334,6 +4857,7 @@ function hasAcpDeferredWork(state) {
   if (isAntigravityAcp() && state.subagentIds.size > 0 && agyChildrenAtWork(state.acpId, [...state.subagentIds]).length > 0) {
     return true;
   }
+  if (qoderWireContainment()) return true;
   return false;
 }
 
@@ -4361,6 +4885,10 @@ async function waitAcpDeferred(state) {
     }
     if (isAntigravityAcp() && state.subagentIds.size > 0 && agyChildrenAtWork(state.acpId, [...state.subagentIds]).length > 0) {
       await acpDeferredSleep(ACP_SUBAGENT_POLL_MS, state);
+      continue;
+    }
+    if (qoderWireContainment()) {
+      await acpDeferredSleep(Math.max(ACP_SUBAGENT_POLL_MS, QODER_TRANSCRIPT_POLL_MS), state);
       continue;
     }
     const agy = isAntigravityAcp();
@@ -4424,7 +4952,7 @@ function syncBackgroundWatch() {
     acpSwarmWatchTimer.unref?.();
   }
   if (!config.pipiSessionId && !process.env.PIPI_SESSION_ID) return;
-  const active = Boolean(acpWakeTurn || acpDeferred?.promptSettled || acpBackgroundTools.size > 0 || swarmIdleActive);
+  const active = Boolean(acpWakeTurn || acpDeferred?.promptSettled || acpBackgroundTools.size > 0 || swarmIdleActive || qoderWireContainment());
   if (active === reportedBackgroundWatch) return;
   reportedBackgroundWatch = active;
   emit({ type: "pipi_background_watch", active });
@@ -4487,6 +5015,7 @@ async function runAcpWakeTurn(epoch) {
     peerDeadMessage: undefined,
     bump: undefined,
     onSteer: undefined,
+    trailingFlushTimer: undefined,
   };
   acpWakeTurn = { epoch, stream };
   acpDeferred = deferred;
@@ -4872,7 +5401,14 @@ function adoptConfigOptions(options) {
   syncAcpThinkingFromEngine();
   if (!modelOpt) emit({ type: "models_changed" });
   emitCatalogSnapshot();
-  const modeOpt = options.find((o) => o && o.category === "mode" && Array.isArray(o.options) && o.options.length);
+  const modeOpts = options.filter((o) => o && o.category === "mode" && Array.isArray(o.options) && o.options.length);
+  const preferred = new Set(Object.values(ACP_MODE_PREFERENCE).flat());
+  const modeScore = (opt) => {
+    if (acpSelectChoices(opt).some((choice) => preferred.has(String(choice?.value ?? "")))) return 3;
+    if (opt.id === "permission" || opt.id === "mode") return 2;
+    return 1;
+  };
+  const modeOpt = modeOpts.reduce((best, opt) => (!best || modeScore(opt) > modeScore(best) ? opt : best), undefined);
   if (modeOpt) {
     acpModeConfigId = modeOpt.id || "mode";
     acpModes = {
@@ -4891,6 +5427,7 @@ function adoptSessionInfo(sess) {
   const specList = Array.isArray(sess.models?.availableModels) ? sess.models.availableModels : Array.isArray(sess.models) ? sess.models : [];
   if (specList.length && !acpModelConfigId) {
     acpSpecModels = true;
+    acpSpecModelCurrent = sess.models?.currentModelId === undefined || sess.models?.currentModelId === null ? undefined : String(sess.models.currentModelId);
     adoptModels(specList, sess.models?.currentModelId);
   }
 }
@@ -4912,7 +5449,10 @@ async function pushAcpModel() {
       await pushAcpEffort();
     }
   } else if (acpSpecModels) {
-    await acpRequest("session/set_model", { sessionId: acpSessionId, modelId: currentModel.id }, 10_000);
+    if (currentModel.id !== acpSpecModelCurrent) {
+      await acpRequest("session/set_model", { sessionId: acpSessionId, modelId: currentModel.id }, 10_000);
+      acpSpecModelCurrent = currentModel.id;
+    }
   }
 }
 
@@ -4968,8 +5508,8 @@ async function pushAcpModelConfig(configId, value) {
 // than prompting): leave the engine's own mode and rely on pipi's permission
 // interception for whatever the agent does request.
 const ACP_MODE_PREFERENCE = {
-  "full-access": ["bypass", "full-access", "yolo", "bypassPermissions", "bypass_permissions", "auto"],
-  "auto-accept-edits": ["accept-edits", "acceptEdits", "accept_edits", "auto-edit", "auto-accept-edits", "smart"],
+  "full-access": ["bypass", "full-access", "yolo", "bypassPermissions", "bypass_permissions", "autopilot", "agent", "auto"],
+  "auto-accept-edits": ["accept-edits", "acceptEdits", "accept_edits", "autoEdit", "auto-edit", "auto-accept-edits", "smart"],
   "approval-required": ["approval-required", "default", "prompt", "manual"],
 };
 
@@ -5038,10 +5578,7 @@ function handleAcpElicitation(msg) {
     // The reply rides the elicitation response, off the wire: keep the person's
     // own bubble in history too, or a reopening client loses what they said.
     const said = formAnswerText(fields, answer.answers);
-    if (said) {
-      messages.push({ role: "user", content: [{ type: "text", text: said }], timestamp: Date.now() });
-      saveExternalSessionSoon();
-    }
+    if (said) insertTurnUser([{ type: "text", text: said }]);
     return { action: "accept", content };
   });
 }
@@ -5096,10 +5633,7 @@ function handleAcpPermission(msg) {
       const chosen = opts.find((o) => String(o.optionId) === picked) || opts.find((o) => String(o.name || o.optionId) === picked);
       if (chosen) {
         const said = formAnswerText([field], { answer: String(chosen.optionId) });
-        if (said) {
-          messages.push({ role: "user", content: [{ type: "text", text: said }], timestamp: Date.now() });
-          saveExternalSessionSoon();
-        }
+        if (said) insertTurnUser([{ type: "text", text: said }]);
       }
       return acpPermissionResult(chosen);
     });
@@ -5158,6 +5692,14 @@ function handleAcpUpdate(u, params = undefined) {
   const isReplay = acpAttaching || params?._meta?.isReplay === true || u?._meta?.isReplay === true;
   if (!isReplay) acpLastEventAt = Date.now();
   const replaying = isReplay && ACP_CONTENT_UPDATES.has(kind);
+  const qoderFrameId = u.toolCallId !== undefined ? String(u.toolCallId) : "";
+  if (!replaying && isQoderAcp()) {
+    if (kind === "tool_call") qoderNoteAgentTool(qoderFrameId, u);
+    else if (kind === "tool_call_update") qoderNoteAgentToolUpdate(qoderFrameId, u);
+  }
+  const qoderSuppressedFrame =
+    qoderWireContainment() &&
+    (kind === "agent_message_chunk" || kind === "agent_thought_chunk" || ((kind === "tool_call" || kind === "tool_call_update") && qoderSuppressesToolFrame(qoderFrameId, u)));
   // A stray post-settle `tool_call_update` for `ask_question` (when agy fell back
   // to asking in chat and later marks the call failed/closed) is not an autonomous
   // wake reply — opening a wake turn for it would hold Pip running for 2 minutes.
@@ -5170,12 +5712,16 @@ function handleAcpUpdate(u, params = undefined) {
     isAntigravityAskQuestion({ ...acpRecentTools.get(String(u.toolCallId)), ...u });
   // Content while no turn is open is the agent working on its own (agy wakes a
   // finished daemon/timer and streams it): open a wake turn for it.
-  if (!replaying && !acpStream && !isStrayAskQuestionUpdate && ACP_CONTENT_UPDATES.has(kind)) ensureAcpWakeTurn();
+  if (!replaying && !acpStream && !isStrayAskQuestionUpdate && !qoderSuppressedFrame && ACP_CONTENT_UPDATES.has(kind)) ensureAcpWakeTurn();
   if (kind === "user_message_chunk") {
     // agy echoes the prompt as it takes it: what came before the echo is a turn it ran while idle.
-    if (!replaying) acpStream?.split();
-  } else if (kind === "agent_thought_chunk") {
     if (!replaying) {
+      clearAcpTrailingFlush();
+      acpStream?.split();
+    }
+  } else if (kind === "agent_thought_chunk") {
+    if (!replaying && !qoderSuppressedFrame) {
+      clearAcpTrailingFlush();
       acpStream?.thinkDelta(textOf(u.content));
       if (acpDeferred) {
         acpDeferred.swarmWaiting = false;
@@ -5184,20 +5730,23 @@ function handleAcpUpdate(u, params = undefined) {
       }
     }
   } else if (kind === "agent_message_chunk") {
-    if (!replaying) {
+    if (!replaying && !qoderSuppressedFrame) {
+      clearAcpTrailingFlush();
       const contentList = Array.isArray(u.content) ? u.content : u.content ? [u.content] : [];
       let handledText = "";
       for (const item of contentList) {
         const text = typeof item === "string" ? item : typeof item?.text === "string" ? item.text : "";
         if (text) {
-          handledText += text;
+          handledText = appendMemoryBoundedText(handledText, text, 16 * 1024);
           const retry = parseAcpRetryNotice(text);
           if (retry) acpStream?.retry(retry.attempt, retry.maxAttempts, retry.errorMessage);
           else acpStream?.textDelta(text);
           continue;
         }
         const media = normalizeMediaBlock(item);
-        if (media) acpStream?.mediaBlock?.(media);
+        const step = agyStepOutput(media);
+        if (step) acpStream?.textDelta(media.text || agyReadStepOutput(step, media.uri));
+        else if (media) acpStream?.mediaBlock?.(media);
       }
       if (acpDeferred) {
         const retry = handledText ? parseAcpRetryNotice(handledText) : undefined;
@@ -5219,7 +5768,8 @@ function handleAcpUpdate(u, params = undefined) {
         rawInput: compactAcpRecentRawInput(u.rawInput),
       });
     }
-    if (!replaying) {
+    if (!replaying && !qoderSuppressedFrame) {
+      clearAcpTrailingFlush();
       const toolLabel = canonicalPipiToolName(u.name) || canonicalPipiToolName(u.title) || acpInferenceToolName(u) || u.title || u.kind || "tool";
       acpStream?.toolStart(id, toolLabel, acpToolArgs(u), {
         kind: u.kind,
@@ -5265,7 +5815,8 @@ function handleAcpUpdate(u, params = undefined) {
         rawInput: u.rawInput !== undefined ? compactAcpRecentRawInput(u.rawInput) : known.rawInput,
       });
     }
-    if (!replaying) {
+    if (!replaying && !qoderSuppressedFrame) {
+      clearAcpTrailingFlush();
       acpStream?.toolMeta?.(id, {
         ...(u.kind !== undefined ? { kind: u.kind } : {}),
         ...(u.title !== undefined ? { title: u.title } : {}),
@@ -5314,9 +5865,10 @@ function handleAcpUpdate(u, params = undefined) {
     acpUsage = { used: Number(u.used ?? 0), size: Number(u.size ?? 0) };
     // The session's running cost: what it grew by since the last reading. A session
     // resumed with nothing to measure against only sets the mark for the next one.
-    const known = usageBaseline?.thread === acpSessionId ? usageBaseline : undefined;
+    const usageThread = acpSessionId || acpLoadingSessionId;
+    const known = usageBaseline?.thread === usageThread ? usageBaseline : undefined;
     const cost = acpCostPart(u.cost, known);
-    if (cost) usageBaseline = { thread: acpSessionId, ...cost.total };
+    if (cost) usageBaseline = { thread: usageThread, ...cost.total };
     if (isReplay) {
       // A replay's usage is history, not new spend: refresh the marks, record nothing.
       return;
@@ -5329,13 +5881,33 @@ function handleAcpUpdate(u, params = undefined) {
     }
     if (acpDeferred && isAntigravityAcp()) {
       acpDeferred.replyOpen = false;
-      // When a reply finishes while another background tool is still running,
-      // checkpoint the reply now so it stays visible as a distinct answer when
-      // the later wake streams in the same run.
-      if (acpDeferred.promptSettled && acpDeferred.stream.hasTrailingText() && hasAcpDeferredWork(acpDeferred)) {
-        acpDeferred.stream.checkpoint({ keepOpenTools: true });
-      }
+      clearAcpTrailingFlush(acpDeferred);
+      // Bump generation FIRST so a scheduled trailing-text flush timer captures
+      // the post-usage_update generation instead of being invalidated immediately.
       bumpAcpDeferred();
+      // When a reply finishes while background work is still running — even if
+      // `agy` keeps `session/prompt` open (`!promptSettled`) — checkpoint the
+      // trailing prose immediately so Super Agent / IM bubbles appear right away
+      // instead of hiding behind `•••` until the next user message flushes them.
+      if (acpDeferred.stream.hasTrailingText()) {
+        if (hasAcpDeferredWork(acpDeferred)) {
+          acpDeferred.stream.checkpoint({ keepOpenTools: true });
+        } else if (!acpDeferred.promptSettled) {
+          scheduleAcpTrailingFlush(acpDeferred);
+        }
+      }
+    }
+  } else if (kind === "notice") {
+    if (!replaying) {
+      const notice = u.notice && typeof u.notice === "object" ? u.notice : u;
+      const message = typeof notice.message === "string" ? notice.message : typeof notice.text === "string" ? notice.text : typeof notice.content?.text === "string" ? notice.content.text : "";
+      const title = typeof notice.title === "string" ? notice.title : "";
+      const text = title && message && !message.startsWith(title) ? `${title}: ${message}` : message || title;
+      if (text) acpStream?.textDelta(text);
+      if (acpDeferred) {
+        acpDeferred.replyOpen = true;
+        bumpAcpDeferred();
+      }
     }
   } else if (kind === "config_option_update") {
     adoptConfigOptions(u.configOptions);
@@ -5551,6 +6123,7 @@ function ensureAcpInitialized(bin) {
               terminal: false,
               session: { notices: {}, configOptions: { boolean: {} } },
               elicitation,
+              ...(agentId === "copilot" ? { _meta: { "github.com/copilot": { interactive: true } } } : {}),
             },
             clientInfo,
           },
@@ -5571,6 +6144,7 @@ function ensureAcpInitialized(bin) {
       acpModelConfigId = undefined;
       acpModeConfigId = undefined;
       acpSpecModels = false;
+      acpSpecModelCurrent = undefined;
       acpReset = true;
     })().finally(() => {
       acpInitPromise = undefined;
@@ -5592,7 +6166,7 @@ async function negotiateAcpRound(bin, epoch) {
     // Antigravity is the exception: closing tears the session down server-side
     // (background tasks, resumability), and its sessions end with the process.
     const agy = /antigravity/i.test(String(acpAgentInfo?.name || ""));
-    if (acpReset && acpSessionId && acpSessionCaps?.close !== undefined && !agy) {
+    if (acpReset && acpSessionId && Boolean(acpSessionCaps?.close) && !agy) {
       await acpRequest("session/close", { sessionId: acpSessionId }, 5_000).catch(() => undefined);
       acpSessionId = undefined;
     }
@@ -5604,7 +6178,9 @@ async function negotiateAcpRound(bin, epoch) {
     acpModelConfigId = undefined;
     acpModeConfigId = undefined;
     acpSpecModels = false;
+    acpSpecModelCurrent = undefined;
     acpRecentTools.clear();
+    resetQoderAcpState();
     clearAcpBackground();
     const mcpServers = acpMcpServers();
     const stale = () => sessionEpoch !== epoch;
@@ -5615,14 +6191,19 @@ async function negotiateAcpRound(bin, epoch) {
         // newer agents; the older `loadSession`/`session/load` draft for Devin & co.
         // A replayed conversation during attach is history, not live traffic.
         acpAttaching = true;
+        acpLoadingSessionId = nativeThreadId;
         try {
-          if (acpSessionCaps?.resume !== undefined) {
+          if (Boolean(acpSessionCaps?.resume)) {
             sess = await acpRequest("session/resume", { sessionId: nativeThreadId, cwd, mcpServers }, 30_000).catch(() => undefined);
-          } else if (acpLoadSession) {
+          }
+          // Several Pydantic ACP servers advertise `resume: null` but implement
+          // the older load draft; a failed resume must degrade there, never to a blank session/new.
+          if (!sess && acpLoadSession) {
             sess = await acpRequest("session/load", { sessionId: nativeThreadId, cwd, mcpServers }, 30_000).catch(() => undefined);
           }
         } finally {
           acpAttaching = false;
+          acpLoadingSessionId = undefined;
         }
       }
       let begun = false;
@@ -5668,15 +6249,6 @@ async function negotiateAcpRound(bin, epoch) {
         currentModel = availableModels.find((m) => m.id === restoredModel.id && m.provider === restoredModel.provider) ?? currentModel;
       }
       if (!begun && isAntigravityAcp()) {
-        const beforeCount = messages.length;
-        if (reconcileAgyTranscript(messages, acpSessionId)) {
-          markMessagesDirty();
-          for (const addedMsg of messages.slice(beforeCount)) {
-            emit({ type: "message_start", message: { ...addedMsg, stopReason: "pending" } });
-            emit({ type: "message_end", message: addedMsg });
-          }
-          if (sessionFile) await saveExternalSession().catch(() => undefined);
-        }
         const swarm = agySwarmWorkerStatus(acpSessionId);
         if (swarm && swarm.activeWorkers > 0) {
           acpSwarmActive = true;
@@ -5796,6 +6368,7 @@ async function runAcpTurn(bin, promptText, images = [], turnEpoch = sessionEpoch
     if (sessionEpoch === turnEpoch) emit(record);
   };
   const stream = makeTurnStreamHelper(turnEpoch);
+  primeQoderAcpTranscript(acpId);
   const deferred = {
     epoch: turnEpoch,
     acpId,
@@ -5812,6 +6385,7 @@ async function runAcpTurn(bin, promptText, images = [], turnEpoch = sessionEpoch
     peerDeadMessage: undefined,
     bump: undefined,
     onSteer: undefined,
+    trailingFlushTimer: undefined,
   };
   acpDeferred = deferred;
   acpStream = stream;
@@ -5863,18 +6437,7 @@ async function runAcpTurn(bin, promptText, images = [], turnEpoch = sessionEpoch
           },
           () => undefined,
         );
-        stream.checkpoint({ keepOpenTools: true, startNextTurn: true });
-        const steerUserMsg = {
-          role: "user",
-          content: [{ type: "text", text: nextSteer.text }, ...nextSteer.images],
-          timestamp: Date.now(),
-        };
-        if (sessionEpoch === turnEpoch) {
-          messages.push(steerUserMsg);
-          saveExternalSessionSoon();
-        }
-        emitTurn({ type: "message_start", message: steerUserMsg });
-        emitTurn({ type: "message_end", message: steerUserMsg });
+        if (sessionEpoch === turnEpoch) insertTurnUser([{ type: "text", text: nextSteer.text }, ...nextSteer.images]);
         activeSeq = ++deferred.promptSeq;
         deferred.swarmWaiting = false;
         deferred.swarmWaitToolId = undefined;
@@ -5909,15 +6472,16 @@ async function runAcpTurn(bin, promptText, images = [], turnEpoch = sessionEpoch
       res = step.result;
       break;
     }
+    clearAcpTrailingFlush(deferred);
     deferred.onSteer = undefined;
     const stopReason = abortRequested ? "aborted" : ACP_STOP_REASONS[res?.stopReason] || "stop";
     stream.usageSummary(acpPromptPart(res?.usage));
 
-    // Antigravity returns `end_turn` while background commands, scheduled wakes,
-    // detached subagents, or unread inbox wakes are still pending. Hold the turn
-    // open until they finish and their follow-up replies settle.
+    // Antigravity and Qoder can return `end_turn` while background commands,
+    // detached subagents, or unread wakes are still pending. Hold the turn open
+    // until they finish and their follow-up replies settle.
     const agy = isAntigravityAcp();
-    if (!abortRequested && stopReason === "stop" && (agy || pendingUiRequests.size > 0)) {
+    if (!abortRequested && stopReason === "stop" && (agy || pendingUiRequests.size > 0 || qoderWireContainment())) {
       deferred.promptSettled = true;
       const deferredWork = hasAcpDeferredWork(deferred);
       const pendingReply = agy && !deferredWork && agyHasPendingReply(acpId);
@@ -5956,6 +6520,7 @@ async function runAcpTurn(bin, promptText, images = [], turnEpoch = sessionEpoch
     clearAcpBackground();
     stream.finish(aborted ? "aborted" : "error", !aborted ? (err instanceof Error ? err.message : String(err)) || acpStderrTail() : undefined);
   } finally {
+    clearAcpTrailingFlush(deferred);
     cancelAcpDialogs();
     if (acpDeferred === deferred) acpDeferred = undefined;
     if (acpStream === stream) acpStream = undefined;
@@ -6174,12 +6739,8 @@ async function handleCommand(cmd) {
       return { ready: true, modelsCount: availableModels.length };
     }
     case "get_messages": {
-      // The in-flight turn's message so far: a reattached client rebuilds its
-      // live rows from it instead of losing them to a history that holds a
-      // turn's tool results ahead of the one message calling them.
-      const pending = liveTurnStream?.pending();
-      const all = pending ? [...messages, pending] : messages;
-      return tailMessagesAtTurnBoundary(all, cmd.tailMessages);
+      const all = liveTurnStream?.snapshotMessages() ?? messages;
+      return cmd.tailTurns !== undefined ? tailMessagesByTurns(all, cmd.tailTurns) : tailMessagesAtTurnBoundary(all, cmd.tailMessages);
     }
     case "get_commands":
       return { commands: agentCommands };
@@ -6285,8 +6846,7 @@ async function handleCommand(cmd) {
         flushed = undefined;
         flushedState = undefined;
         messagesDirty = false;
-        diskLines = [];
-        cancelSaveSoon();
+          cancelSaveSoon();
         void closeAppendHandle();
         resetSessionUsage();
       });
@@ -6303,8 +6863,7 @@ async function handleCommand(cmd) {
         flushed = undefined;
         flushedState = undefined;
         messagesDirty = false;
-        diskLines = [];
-        cancelSaveSoon();
+          cancelSaveSoon();
         void closeAppendHandle();
         // The clone starts a fresh native thread: the engine's context is the
         // next prompt alone, so the last fill no longer stands for it.
@@ -6411,23 +6970,31 @@ async function handleCommand(cmd) {
       return await new Promise((resolve) => {
         const sh = shellForCommand(String(cmd.command || ""));
         const child = spawnBinary(sh.file, sh.args, { cwd, env: childEnv() });
+        const limit = MEMORY_TOOL_OUTPUT_CHARS;
         let out = "";
+        let truncated = false;
         child.stdout.setEncoding("utf8");
         child.stderr.setEncoding("utf8");
         const push = (d) => {
-          out += d;
-          emit({ type: "bash_execution_update", id: cmd.id, delta: d });
+          const text = String(d);
+          const room = Math.max(0, limit - out.length);
+          const kept = room ? text.slice(0, room) : "";
+          if (kept) {
+            out += kept;
+            emit({ type: "bash_execution_update", id: cmd.id, delta: kept });
+          }
+          if (kept.length < text.length) truncated = true;
         };
         child.stdout.on("data", push);
         child.stderr.on("data", push);
         // A shell that could not start (the folder is gone, no shell on PATH) is the command's answer, not the bridge's end.
         child.on("error", (err) => {
-          resolve({ output: `${out}${err.message}\n`, exitCode: 127, cancelled: false, truncated: false });
+          resolve({ output: `${out}${err.message}\n`, exitCode: 127, cancelled: false, truncated });
         });
         child.on("close", (code) => {
-          const bashMsg = { role: "bashExecution", command: String(cmd.command || ""), output: out, exitCode: code ?? 0, cancelled: false, truncated: false, timestamp: Date.now() };
+          const bashMsg = { role: "bashExecution", command: String(cmd.command || ""), output: out, exitCode: code ?? 0, cancelled: false, truncated, timestamp: Date.now() };
           if (!cmd.excludeFromContext) messages.push(bashMsg);
-          resolve({ output: out, exitCode: code ?? 0, cancelled: false, truncated: false });
+          resolve({ output: out, exitCode: code ?? 0, cancelled: false, truncated });
         });
       });
     }
@@ -6602,6 +7169,7 @@ function notifyExit(code, signal) {
 function close({ force = false } = {}) {
   if (closed) return false;
   closed = true;
+  liveTurnStream?.finish("aborted");
   try {
     flushExternalSessionSync();
   } catch {}
@@ -6610,6 +7178,21 @@ function close({ force = false } = {}) {
   } catch (error) {
     reportStderr(`external-agent shutdown failed: ${error instanceof Error ? error.message : String(error)}\n`);
   }
+  clearAcpTrailingFlush();
+  clearQoderReleaseTimer();
+  stopQoderTranscriptPoll();
+  cancelAcpDialogs(false);
+  qoderAcp.agents.clear();
+  qoderAcp.carry = "";
+  qoderAcp.decoder = undefined;
+  acpRecentTools.clear();
+  acpBackgroundTools.clear();
+  acpOutBuf = "";
+  acpErrBuf = "";
+  queuedSteering = [];
+  queuedFollowUp = [];
+  messages = [];
+  sessionUsageEntries = [];
   notifyExit(force ? null : 0, force ? "SIGKILL" : null);
   return true;
 }

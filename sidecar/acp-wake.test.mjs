@@ -31,7 +31,7 @@ const FAST_TIMINGS = {
   PIPI_ACP_WAKE_QUIET_MS: "500",
 };
 
-function startBridge(t, fakeEnv = {}) {
+function startBridge(t, fakeEnv = {}, fakePath = FAKE_ACP) {
   const home = tempDir("pipi-acp-wake-");
   const agyHome = path.join(home, "agy-home");
   fs.mkdirSync(agyHome, { recursive: true });
@@ -41,7 +41,7 @@ function startBridge(t, fakeEnv = {}) {
     agentId: "fake-agy",
     driver: "acp",
     runtimeMode: "full-access",
-    customAgent: { id: "fake-agy", name: "Fake agy", command: process.execPath, args: [FAKE_ACP] },
+    customAgent: { id: "fake-agy", name: "Fake agy", command: process.execPath, args: [fakePath] },
   };
   const env = {
     ...process.env,
@@ -695,4 +695,115 @@ test("Antigravity session/new sends run_workflow disabledTools _meta only on 1.4
     assert.ok(req, `expected session/new for ${version}`);
     assert.equal("_meta" in req.params, false, `expected no _meta on Antigravity ${version}`);
   }
+});
+
+test("Antigravity trailing prose checkpoints immediately on usage_update even while session/prompt stays open", async (t) => {
+  const bridge = startBridge(t, { FAKE_ACP_WAKE_MS: "1200", PIPI_ACP_DEFERRED_FINALIZE_MS: "100" });
+  await bridge.prompt("background open-prompt");
+  // The pre-wake reply must flush as a completed assistant message immediately
+  // on `usage_update` — before the 1200ms background job settles `session/prompt`.
+  await bridge.waitFor(
+    () =>
+      bridge.records.some(
+        (r) =>
+          r.type === "message_end" &&
+          r.message?.role === "assistant" &&
+          r.message.content?.some((b) => b.type === "text" && b.text.includes("Running checks")),
+      ),
+    900,
+  );
+  assert.equal(bridge.records.filter((r) => r.type === "agent_settled").length, 0, "run remains open while background job runs");
+
+  await bridge.settles(1, 5000);
+  const [run] = runs(bridge.records);
+  assert.deepEqual(assistantTexts(run), ["Running checks, waiting on background job.", "Checks finished and fixed."]);
+});
+
+test("Antigravity trailing-text fallback timer flushes completed prose even without bridge-tracked background tools", async (t) => {
+  const bridge = startBridge(t, {
+    FAKE_ACP_WAKE_MS: "1200",
+    PIPI_ACP_TRAILING_TEXT_FLUSH_MS: "150",
+    PIPI_ACP_DEFERRED_FINALIZE_MS: "100",
+  });
+  await bridge.prompt("background open-prompt-quiet");
+  // Even when `hasAcpDeferredWork` is false, the 150ms fallback timer must survive
+  // `bumpAcpDeferred()` and flush the completed prose before the 1200ms prompt resolves.
+  await bridge.waitFor(
+    () =>
+      bridge.records.some(
+        (r) =>
+          r.type === "message_end" &&
+          r.message?.role === "assistant" &&
+          r.message.content?.some((b) => b.type === "text" && b.text.includes("First reply while prompt stays open.")),
+      ),
+    900,
+  );
+  assert.equal(bridge.records.filter((r) => r.type === "agent_settled").length, 0, "run stays open until session/prompt resolves");
+
+  await bridge.settles(1, 5000);
+  const [run] = runs(bridge.records);
+  assert.deepEqual(assistantTexts(run), ["First reply while prompt stays open.", "Second reply before end_turn."]);
+});
+
+
+test("oversized ACP payloads are trimmed from live memory after every round while full disk history survives a rewrite", async (t) => {
+  const home = tempDir("pipi-acp-memory-");
+  const fake = path.join(home, "large-acp.mjs");
+  const big = "Z".repeat(110_000);
+  fs.writeFileSync(
+    fake,
+    `const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");
+const big = "Z".repeat(110000);
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buf += chunk;
+  for (let at = buf.indexOf("\\n"); at >= 0; at = buf.indexOf("\\n")) {
+    const line = buf.slice(0, at);
+    buf = buf.slice(at + 1);
+    if (!line.trim()) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: {} }, agentInfo: { name: "large-acp", version: "1" } } });
+    } else if (msg.method === "session/new") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s1", models: { currentModelId: "m1", availableModels: [{ modelId: "m1", name: "M1" }] } } });
+    } else if (msg.method === "session/prompt") {
+      const id = "tool-" + msg.id;
+      const update = (u) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s1", update: u } });
+      update({ sessionUpdate: "tool_call", toolCallId: id, title: "write_file", kind: "write", status: "in_progress", rawInput: { path: "big.txt", content: big } });
+      update({ sessionUpdate: "tool_call_update", toolCallId: id, status: "completed", content: [{ type: "content", content: { type: "text", text: big } }] });
+      update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done" } });
+      update({ sessionUpdate: "usage_update", used: 1000, size: 2000 });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    } else if (msg.id !== undefined) {
+      send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    }
+  }
+});
+`,
+    { mode: 0o755 },
+  );
+  const bridge = startBridge(t, {}, fake);
+  const imageData = "I".repeat(90_000);
+  for (let round = 0; round < 3; round++) {
+    await bridge.send({ type: "prompt", message: `big round ${round}`, ...(round === 0 ? { images: [{ type: "image", data: imageData, mimeType: "image/png" }] } : {}) });
+    await bridge.settles(round + 1, 8000);
+  }
+  await new Promise((resolve) => setTimeout(resolve, 150));
+
+  const snapshot = await bridge.send({ type: "get_messages" });
+  const wire = JSON.stringify(snapshot.data.messages);
+  assert.equal(wire.includes(big), false, "a full oversized payload stayed referenced by live history");
+  assert.equal((wire.match(/trimmed in memory/g) || []).length >= 3, true, "large tool inputs/outputs were not bounded in memory");
+  const image = snapshot.data.messages.find((m) => m.role === "user")?.content?.find((b) => b.type === "image");
+  assert.equal(image?.data, undefined, "oversized prompt image stayed inline in memory");
+  assert.ok(image?.cachePath && fs.existsSync(image.cachePath), "trimmed prompt image lost its cache file");
+
+  const file = bridge.records.find((r) => r.type === "pipi_session_file")?.file;
+  assert.ok(file, "bridge did not report its session file");
+  assert.equal(fs.readFileSync(file, "utf8").includes(big), true, "full tool payload missing from disk before rewrite");
+  await bridge.send({ type: "set_session_name", name: "memory rewrite" });
+  const rewritten = fs.readFileSync(file, "utf8");
+  assert.equal(rewritten.includes(big), true, "streaming rewrite dropped the full oversized tool payload");
+  assert.equal(rewritten.includes(imageData), true, "streaming rewrite dropped the full image payload");
 });

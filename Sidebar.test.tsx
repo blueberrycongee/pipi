@@ -1710,6 +1710,54 @@ test("a list folded short of its window comes back to its real top", async () =>
   expect(firstRow!.y).toBeLessThanOrEqual(listBox.y + 2);
 });
 
+test("remounting the sidebar after a deep scroll starts at its real top", async () => {
+  const { dir, files } = noteFiles(120);
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.dataDir": dir,
+      "harness.files": JSON.stringify(files),
+      "pipi.prefs.v1": JSON.stringify({
+        workspaces: ["/Users/pip/code/ws-1"],
+        activeWorkspace: "/Users/pip/code/ws-1",
+        collapsedGroups: ["archived"],
+        sidebarOpen: true,
+        sidebarRail: false,
+      }),
+    },
+  });
+  await app.waitFor("text:What are we building?");
+  const list = "label:Workspaces and sessions";
+  await app.press("id:sidebar-docs-more");
+  await app.waitUntil(() => windowMetrics(app).flatRows > 100);
+  await app.scroll(list, 100_000);
+  await app.waitUntil(() => windowMetrics(app).topSpacer > 500);
+  expect(windowMetrics(app).windowStart).toBeGreaterThan(20);
+
+  // Collapsing to the rail replaces `<Sidebar />` with `<SidebarRail />`; the
+  // tree that comes back mounts a fresh native list at y = 0.
+  await app.keyboard.press("mod+b");
+  await app.waitFor("id:sidebar-rail");
+  await app.keyboard.press("mod+b");
+  await app.waitUntil(() => app.count("id:sidebar-rail") === 0);
+  await app.waitFor("id:sidebar-workspaces-heading-label");
+  await app.wait(120);
+
+  const remounted = windowMetrics(app);
+  expect(remounted.windowStart).toBe(0);
+  expect(remounted.topSpacer).toBe(0);
+  const listBox = app.layout(list)!;
+  const workspaces = app.layout("id:sidebar-workspaces-heading-label");
+  expect(workspaces).not.toBeNull();
+  expect(workspaces!.y).toBeLessThan(listBox.y + 30);
+  expect(app.count("id:sidebar-workspaces >> text:Look around and tell me what this project is")).toBe(1);
+});
+
 test("a tall window's list covers its own screen", async () => {
   const { dir, files } = noteFiles(120);
   const app = await open("./Harness.tsx", {

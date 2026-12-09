@@ -245,8 +245,16 @@ export const CODING_USER_BUBBLE_CAPS = caps("max-w-[70%]", "max-w-[580px]");
 export const SPLIT_USER_BUBBLE_CAPS = caps("max-w-[82%]", "max-w-[580px]");
 const PIP_TEXT_CAPS = caps("max-w-[62.5%]", "max-w-[720px]");
 const PIP_WIDE_CAPS = caps("max-w-[80%]", "max-w-[960px]");
+const MOBILE_USER_TEXT_CAPS = caps("max-w-[82%]", "max-w-[720px]");
+const MOBILE_USER_WIDE_CAPS = caps("max-w-[90%]", "max-w-[720px]");
+const PIP_MOBILE_TEXT_CAPS = caps("max-w-[82%]", "max-w-[720px]");
+const PIP_MOBILE_WIDE_CAPS = caps("max-w-[90%]", "max-w-[960px]");
+export const mobileUserBubbleCaps = (wide: boolean) => (wide ? MOBILE_USER_WIDE_CAPS : MOBILE_USER_TEXT_CAPS);
 /** Pip's bubble, past its 40pt avatar slot: text to 62.5%/720pt, code, tables and media to 80%/960pt. */
-export const pipBubbleCaps = (wide: boolean) => (wide ? PIP_WIDE_CAPS : PIP_TEXT_CAPS);
+export const pipBubbleCaps = (wide: boolean, desktop = platform.desktop) => {
+  if (!desktop) return wide ? PIP_MOBILE_WIDE_CAPS : PIP_MOBILE_TEXT_CAPS;
+  return wide ? PIP_WIDE_CAPS : PIP_TEXT_CAPS;
+};
 
 /** The stage's width on a pane `paneWidth` wide with `horizontalPadding` each side. */
 export const chatStageWidth = (paneWidth: number, horizontalPadding: number, sms = false) => {
@@ -255,7 +263,7 @@ export const chatStageWidth = (paneWidth: number, horizontalPadding: number, sms
 };
 
 /** The widest a sent SMS bubble stands on a stage `stageWidth` wide: `SMS_USER_BUBBLE_CAPS`, as a number. */
-export const smsUserBubbleMaxWidth = (stageWidth: number) => Math.min(stageWidth * 0.625, 720);
+export const smsUserBubbleMaxWidth = (stageWidth: number, desktop = platform.desktop) => Math.min(stageWidth * (desktop ? 0.625 : 0.82), 720);
 
 /**
  * Gesture coordination between horizontal scroll views (code blocks, tables,

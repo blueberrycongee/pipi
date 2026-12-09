@@ -5,6 +5,7 @@ import { Menu, type MenuItem } from "nsh/desktop";
 import { SHEET_INSET, titleBarArea } from "../lib/layout";
 import { effectiveTitleBarBottom } from "../lib/platform-chrome";
 import { basename } from "../lib/format";
+import { undoableAction } from "../lib/undoable";
 import { isEphemeralWorkspacePath } from "../lib/workspace-path";
 import { tp, tr, tf } from "../lib/i18n";
 import { hapticLight, hapticSelection, isTouchLayout } from "../lib/layout";
@@ -61,6 +62,8 @@ import {
   projectCwdOf,
   removeDaemonSession,
   removeSession,
+  setDaemonDeletionPending,
+  setSessionDeletionPending,
   savedSessions,
   sessionDisplayTitle,
   sessionsReady,
@@ -97,6 +100,8 @@ import { openSplit, splitTarget, type SplitTarget } from "../store/split";
 import {
   archivedSessions,
   docRankOverrides,
+  ensureWorkspaceListed,
+  forgetWorkspace,
   isGroupCollapsed,
   isSessionArchived,
   isWorkspaceCollapsed,
@@ -104,6 +109,7 @@ import {
   recentWorkspaces,
   reorderWorkspaces,
   sessionRankOverrides,
+  setActiveWorkspaceOnly,
   setDocRankOverrides,
   setGroupCollapsed,
   setRecentRankOverrides,
@@ -1246,6 +1252,14 @@ function setSidebarWindow(start: number) {
   if (start !== untracked(sidebarWindowStart)) sidebarWindowStart.set(start);
 }
 
+/** A newly mounted native list starts at y = 0; no virtual window state may survive from the tree it replaced. */
+function resetSidebarWindowState() {
+  sidebarScrollOffset = 0;
+  cachedTopSpacer = undefined;
+  cachedBottomSpacer = undefined;
+  setSidebarWindow(0);
+}
+
 function updateSidebarWindow(offsetY: number) {
   sidebarScrollOffset = offsetY;
   setSidebarWindow(sidebarWindowStartFor(sidebarFlatLayout(), offsetY));
@@ -1579,20 +1593,20 @@ function projectRunningMark(
   return { personaDriven: owners.length > 0 && !user, persona: owners.length === 1 && !user ? owners[0] : undefined };
 }
 
-async function confirmDelete(session: SessionSummary, cwd: string) {
-  const name = titleOf(session);
-  const { action } = await AlertDialog.show({
-    title: tr("Delete this session?", "删除此会话？"),
-    description: tf("“{name}” will be removed from this device. This cannot be undone.", "“{name}”将从此设备移除，该操作无法撤销。", {"name": name}),
-    actions: [
-      { label: tr("Cancel", "取消"), role: "cancel", id: "cancel" },
-      { label: tr("Delete", "删除"), role: "destructive", id: "delete" },
-    ],
+function confirmDelete(session: SessionSummary, cwd: string) {
+  animateSidebarList();
+  const path = session.path;
+  const pending = (hidden: boolean) => setSessionDeletionPending(path, hidden);
+  undoableAction({
+    label: tr("Deleted session", "已删除会话"),
+    applyOptimistic: () => pending(true),
+    undo: () => pending(false),
+    commit: async () => {
+      pending(false);
+      await removeSession(path, cwd, { throwOnError: true });
+    },
+    onCommitError: (error) => `${tr("Could not delete the session", "无法删除会话")}: ${error instanceof Error ? error.message : String(error)}`,
   });
-  if (action === "delete") {
-    animateSidebarList();
-    await removeSession(session.path, cwd);
-  }
 }
 
 async function confirmDeleteDaemon(session: DaemonSession) {
@@ -1609,6 +1623,29 @@ async function confirmDeleteDaemon(session: DaemonSession) {
     animateSidebarList();
     await removeDaemonSession(session.id);
   }
+}
+
+/** Removes a workspace from the curated list at once, while the processes and the active session stay untouched until the undo window closes. */
+function removeWorkspaceUndoable(cwd: string) {
+  const before = recentWorkspaces();
+  const index = before.indexOf(cwd);
+  if (index < 0) return;
+  const wasActive = openFolderPath() === cwd;
+  const wasCollapsed = isWorkspaceCollapsed(cwd);
+  undoableAction({
+    label: tr("Removed workspace", "已移除工作区"),
+    applyOptimistic: () => forgetWorkspace(cwd),
+    undo: () => {
+      ensureWorkspaceListed(cwd);
+      const current = recentWorkspaces().filter((path) => path !== cwd);
+      current.splice(Math.min(index, current.length), 0, cwd);
+      reorderWorkspaces(current);
+      setWorkspaceCollapsed(cwd, wasCollapsed);
+      if (wasActive) setActiveWorkspaceOnly(cwd);
+    },
+    commit: () => closeWorkspace(cwd),
+    onCommitError: (error) => `${tr("Could not remove the workspace", "无法移除工作区")}: ${error instanceof Error ? error.message : String(error)}`,
+  });
 }
 
 async function renameFrom(session: SessionSummary, cwd: string) {
@@ -1920,7 +1957,7 @@ function ProjectRow(props: { cwd: string; first: boolean; allProjects: readonly 
               disabled: !canRemove(),
               onSelect: () => {
                 animateSidebarList();
-                void closeWorkspace(props.cwd);
+                removeWorkspaceUndoable(props.cwd);
               },
             },
           ],
@@ -2922,6 +2959,9 @@ function NoteRow(props: { note: NoteSummary }) {
 
 /** The scrollable tree: 工作区's project folders, 最近's sessions, 文档's Markdown notes, and 已归档's tucked-away sessions. */
 function SidebarTree() {
+  resetSidebarWindowState();
+  cleanup(() => resetSidebarWindowState());
+
   // Opening a session past a workspace's visible batches reveals through the batch holding it — and keeps it there.
   // Tracks topology-tier `folderUnits(...)` (never 150ms volatile daemon cells), so async workspace loads and newly
   // inserted sessions pushing the active session past batch 1 expand batches automatically at zero steady-state cost.

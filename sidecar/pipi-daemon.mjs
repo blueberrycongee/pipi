@@ -35,6 +35,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 import { EventEmitter } from "node:events";
 import { fileURLToPath } from "node:url";
 import { childEnv, detachRemainder, detachSlice, detachString, freshLoginShellPath, resolveBinary, sidecarHandoffEnv, spawnBinary, pipiNodeExecutable } from "./env-paths.mjs";
@@ -45,18 +46,39 @@ import { pipiProjectListPath, pipiWorktreeBaseCwd } from "./worktree-path.mjs";
 import { isEphemeralWorkspacePath, normalizeWorkspaceDir, workspaceListPath } from "./workspace-path.mjs";
 import { daemonHome, sidecarFingerprint } from "./daemon-client.mjs";
 import { cursorOffset, indexEntry, loadIndex, readIndexedAnswer, readSessionFileFull, readSessionFromIndex, saveIndex, titleWords } from "./session-index.mjs";
+import { isCanonicalTurnBoundary, tailMessagesByTurns } from "./session-heal-core.mjs";
 import { listSessionsForCwds } from "./list-sessions-core.mjs";
 import { probeAgents, versionFor } from "./probe-agents-core.mjs";
 import { loadAcpRegistry } from "./acp-registry.mjs";
 import { cachedDiffWorktree, evictWorktreeDiffCache, isGitRepository as probeIsGitRepository, worktreeStatus as probeWorktreeStatus } from "./worktree-core.mjs";
 import { probeEditors } from "./editors.mjs";
 import { discoverBots } from "./discover-bots.mjs";
+import { buildPresetArtifacts, githubRepoFromRemoteUrl, normalizeGitHubRepo, normalizeRssUrl, presetDefinition, PRESET_IDS, RADAR_TOPIC_PACKS } from "./persona-presets.mjs";
+import { createWeixinChannel } from "./weixin-ilink.mjs";
 import { createTriggerEngine, DEFAULT_SPAWN_MODE, isNoopReply, proxiedFetch, resolvePersonaTarget, WEBHOOK_BODY_LIMIT } from "./triggers.mjs";
 import { appendEdit, backgroundDelivery, editableMessage, editedMessage, editSnapshot, messageText, readEdits, silentEditReply } from "./message-edits.mjs";
+import { formContent } from "./acp-form.mjs";
 import { SyncLog, SYNC_LOG_CAPACITY as DEFAULT_SYNC_LOG_CAPACITY } from "./sync-log.mjs";
-import { CLIENT_SCOPE_FULL_CONTROL, controlOpAllowed, controlScopeErrorMessage, parseClientScope } from "./remote-scope.mjs";
+import { CLIENT_SCOPE_FULL_CONTROL, CLIENT_SCOPE_READ_ONLY, controlOpAllowed, controlScopeErrorMessage, parseClientScope } from "./remote-scope.mjs";
 import { mobileBetaDataDirForDaemonHome, mobileBetaEnvOverride, readMobileBeta } from "./mobile-beta.mjs";
 import { buildMcpInstructions, CAPABILITIES_HELP, PERSONA_MEDIA_GUIDANCE, PRESENT_FILES_DESCRIPTION } from "./pipi-capabilities.mjs";
+import { clipPreviewMarkdown } from "./preview-text.mjs";
+import {
+  appendMessage as appendGroupStoreMessage,
+  createGroup,
+  deleteGroup,
+  getGroup,
+  incrementUnread as incrementGroupUnread,
+  listGroups,
+  loadGroups,
+  markGroupRead,
+  recentMessages,
+  removePersonaFromAllGroups,
+  resolveRouteTarget,
+  updateGroup,
+  updateLastActive,
+  MAX_HOPS,
+} from "./groups.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DAEMON_FINGERPRINT = sidecarFingerprint(__dirname);
@@ -88,6 +110,8 @@ const ACP_REGISTRY_CACHE_FILE = path.join(home, "acp-registry-cache.json");
 const PERSONA_DIR = path.join(home, "persona");
 const PERSONAS_ROOT = path.join(home, "personas");
 const DEFAULT_PERSONA_ID = "default";
+const groupStore = loadGroups(home);
+const sessionToGroup = new Map();
 // The app's workspace-free Chat folder: `<dataDir>/chat` in an installed or
 // development app, and `<home>/chat` for a standalone daemon home that is its
 // own data root. Super Agent children without a project land here, never in
@@ -153,6 +177,335 @@ const config = {
   sessionChoices: {}, // per-agent last model/thinking choice, pre-applied onto fresh/standby sessions
   autoRetry: undefined,
 };
+
+// ── SQL-first memory (lazy, serialized, idle-released) ───────────────────────
+//
+// `node:sqlite` is still experimental in Node 22, so even the module import is
+// deferred until memory is first used. One daemon-home handle serves all tools
+// and indexing; a short idle timer checkpoints and closes it again.
+
+const MEMORY_IDLE_CLOSE_MS = positiveEnvNumber("PIPI_MEMORY_IDLE_CLOSE_MS", 5 * 60_000);
+const MEMORY_PINNED_BYTES = 4096;
+const MEMORY_READ_ACTIONS = new Set(["schema", "sql", "search"]);
+const MEMORY_ACTIONS = new Set([...MEMORY_READ_ACTIONS, "remember", "forget"]);
+
+let memoryModPromise;
+let memoryDb;
+let memoryDbOpening;
+let memoryDbClosing;
+let memoryIdleTimer;
+let memoryActiveUses = 0;
+let memoryQueue = Promise.resolve();
+let memoryQueuePending = 0;
+let memoryPinnedRevision = 0;
+const pinnedMemoryCache = new Map(); // personaId -> { revision, text, bytes, truncated }
+const personaMemoryWarming = new Map();
+const legacyMemoryImported = new Set();
+const memorySessionIndexInFlight = new Set();
+
+function memoryDebug(text) {
+  if (process.env.PIPI_MEMORY_DEBUG === "1") fs.writeSync(2, `pipi-daemon[memory] ${text}\n`);
+}
+
+function loadMemoryMod() {
+  return (memoryModPromise ??= import("./memory-db.mjs"));
+}
+
+function scheduleMemoryIdleClose() {
+  if (!memoryDb || !Number.isFinite(MEMORY_IDLE_CLOSE_MS) || MEMORY_IDLE_CLOSE_MS <= 0) return;
+  if (memoryIdleTimer) clearTimeout(memoryIdleTimer);
+  memoryIdleTimer = setTimeout(() => {
+    memoryIdleTimer = undefined;
+    void closeMemoryDbIfIdle();
+  }, MEMORY_IDLE_CLOSE_MS);
+  memoryIdleTimer.unref?.();
+}
+
+function touchMemoryUse() {
+  if (memoryDb) scheduleMemoryIdleClose();
+}
+
+async function memoryDbHandle() {
+  if (memoryDbClosing) await memoryDbClosing.catch(() => undefined);
+  if (memoryDb) {
+    touchMemoryUse();
+    return memoryDb;
+  }
+  memoryDbOpening ??= (async () => {
+    const mod = await loadMemoryMod();
+    const db = mod.openMemoryDb(home);
+    memoryDb = db;
+    touchMemoryUse();
+    return db;
+  })().finally(() => {
+    memoryDbOpening = undefined;
+  });
+  return memoryDbOpening;
+}
+
+async function withMemoryDb(work) {
+  const mod = await loadMemoryMod();
+  const db = await memoryDbHandle();
+  memoryActiveUses++;
+  touchMemoryUse();
+  try {
+    return await work(db, mod);
+  } finally {
+    memoryActiveUses--;
+    touchMemoryUse();
+  }
+}
+
+async function closeMemoryDbNow() {
+  if (memoryDbClosing) return memoryDbClosing;
+  memoryDbClosing = (async () => {
+    if (memoryDbOpening) await memoryDbOpening.catch(() => undefined);
+    const db = memoryDb;
+    memoryDb = undefined;
+    if (!db) return;
+    const mod = await loadMemoryMod();
+    try {
+      mod.checkpointMemoryDb(db);
+    } catch (error) {
+      memoryDebug(`checkpoint failed: ${error?.message || error}`);
+    }
+    try {
+      if (typeof mod.closeMemoryDb === "function") mod.closeMemoryDb(db);
+      else db.close();
+    } catch (error) {
+      memoryDebug(`close failed: ${error?.message || error}`);
+    }
+  })().finally(() => {
+    memoryDbClosing = undefined;
+  });
+  return memoryDbClosing;
+}
+
+async function closeMemoryDbIfIdle() {
+  if (!memoryDb) return;
+  if (memoryDbOpening || memoryActiveUses > 0 || memoryQueuePending > 0) {
+    touchMemoryUse();
+    return;
+  }
+  await closeMemoryDbNow();
+}
+
+function enqueueMemoryWork(label, work) {
+  memoryQueuePending++;
+  const run = memoryQueue.catch(() => undefined).then(async () => {
+    try {
+      return await work();
+    } catch (error) {
+      memoryDebug(`${label} failed: ${error?.message || error}`);
+      return undefined;
+    } finally {
+      memoryQueuePending--;
+    }
+  });
+  memoryQueue = run.catch(() => undefined);
+  return run;
+}
+
+async function shutdownMemoryStorage() {
+  if (memoryIdleTimer) {
+    clearTimeout(memoryIdleTimer);
+    memoryIdleTimer = undefined;
+  }
+  // Drain what is already small and ordered, but never let a large transcript
+  // scan hold process exit hostage; a truncated scan is simply reindexed later.
+  await Promise.race([memoryQueue.catch(() => undefined), new Promise((resolve) => setTimeout(resolve, 800))]);
+  try {
+    await closeMemoryDbNow();
+  } catch (error) {
+    memoryDebug(`shutdown close failed: ${error?.message || error}`);
+  }
+}
+
+function memoryPersonaIdForSession(session) {
+  if (!session) return DEFAULT_PERSONA_ID;
+  if (session.persona) return normalizePersonaId(session.personaId);
+  const root = rootOf(session);
+  if (root?.persona) return normalizePersonaId(root.personaId);
+  return DEFAULT_PERSONA_ID;
+}
+
+function memoryPersonaIdForCaller(caller, explicit) {
+  if (typeof explicit === "string" && explicit.trim()) return normalizePersonaId(explicit);
+  return memoryPersonaIdForSession(caller);
+}
+
+function memorySessionSnapshot(session) {
+  return {
+    sessionId: session.id,
+    title: session.title,
+    personaId: memoryPersonaIdForSession(session),
+    agentId: session.agentId,
+    cwd: session.cwd,
+    filePath: session.file,
+  };
+}
+
+function queueSessionMemoryIndex(session) {
+  const enqueueForSession = () => {
+    if (!session?.file || session.removed) return;
+    if (memorySessionIndexInFlight.has(session.id)) return;
+    memorySessionIndexInFlight.add(session.id);
+    const snapshot = memorySessionSnapshot(session);
+    enqueueMemoryWork(`index session ${session.id}`, () =>
+      withMemoryDb((db, mod) => mod.indexSessionTranscript(db, snapshot)),
+    ).finally(() => {
+      memorySessionIndexInFlight.delete(session.id);
+    });
+  };
+  if (session?.file) enqueueForSession();
+  else if (session?.discoveringFile) void session.discoveringFile.then(enqueueForSession);
+}
+
+function queueGroupMemoryIndex(groupId, message) {
+  if (!groupId || !message) return;
+  enqueueMemoryWork(`index group ${groupId}`, () =>
+    withMemoryDb((db, mod) => mod.indexGroupMessage(db, { groupId, message })),
+  );
+}
+
+function memoryIndexCandidates(caller) {
+  const chosen = [];
+  const seen = new Set();
+  const add = (session) => {
+    if (!session?.file || session.removed || session.pooled || seen.has(session.id)) return;
+    seen.add(session.id);
+    chosen.push(session);
+  };
+  add(caller);
+  const recent = [...sessions.values()]
+    .filter((session) => session.file && !session.removed && !session.pooled)
+    .sort((a, b) => (b.lastActive || 0) - (a.lastActive || 0));
+  for (const session of recent) {
+    if (chosen.length >= (caller?.file ? 6 : 5)) break;
+    add(session);
+  }
+  return chosen;
+}
+
+async function primeMemoryIndex(caller) {
+  const candidates = memoryIndexCandidates(caller);
+  if (!candidates.length) return;
+  await enqueueMemoryWork("prime memory index", async () => {
+    for (const session of candidates) {
+      try {
+        const snapshot = memorySessionSnapshot(session);
+        await withMemoryDb((db, mod) => mod.indexSessionTranscript(db, snapshot));
+      } catch (error) {
+        memoryDebug(`index ${session.id} failed: ${error?.message || error}`);
+      }
+    }
+  });
+}
+
+function cachePinnedMemories(db, mod, personaId) {
+  const pinned = mod.listPinnedMemories(db, personaId, { maxBytes: MEMORY_PINNED_BYTES });
+  const entry = {
+    revision: memoryPinnedRevision,
+    text: pinned.text,
+    bytes: pinned.bytes,
+    truncated: pinned.truncated === true,
+  };
+  pinnedMemoryCache.set(personaId, entry);
+  return entry;
+}
+
+async function warmPersonaMemory(rawPersonaId) {
+  const personaId = normalizePersonaId(rawPersonaId);
+  const cached = pinnedMemoryCache.get(personaId);
+  if (cached?.revision === memoryPinnedRevision && legacyMemoryImported.has(personaId)) return cached;
+  if (personaMemoryWarming.has(personaId)) return personaMemoryWarming.get(personaId);
+  const warming = (async () => {
+    try {
+      return await withMemoryDb((db, mod) => {
+        const dir = personaDirFor(personaId);
+        const legacy = readPersonaFile("MEMORY.md", dir);
+        if (legacy.trim()) mod.importLegacyMemoryMd(db, personaId, legacy);
+        legacyMemoryImported.add(personaId);
+        return cachePinnedMemories(db, mod, personaId);
+      });
+    } catch (error) {
+      memoryDebug(`warm persona ${personaId} failed: ${error?.message || error}`);
+      return undefined;
+    }
+  })().finally(() => {
+    if (personaMemoryWarming.get(personaId) === warming) personaMemoryWarming.delete(personaId);
+  });
+  personaMemoryWarming.set(personaId, warming);
+  return warming;
+}
+
+function memoryToolPersonaProject(caller, args) {
+  if (typeof args.project === "string" && args.project.trim()) return args.project.trim();
+  return undefined;
+}
+
+async function callMemoryTool(caller, args = {}) {
+  const action = typeof args.action === "string" ? args.action.trim() : "";
+  if (!MEMORY_ACTIONS.has(action)) throw new Error('memory action must be one of "schema", "sql", "search", "remember", "forget"');
+  const personaId = memoryPersonaIdForCaller(caller, args.personaId);
+  if (action === "sql" || action === "search") await primeMemoryIndex(caller);
+  return withMemoryDb((db, mod) => {
+    switch (action) {
+      case "schema":
+        return { ...mod.describeMemorySchema(), personaId, database: mod.memoryDbPath(home) };
+      case "sql": {
+        if (typeof args.sql !== "string" || !args.sql.trim()) throw new Error("memory sql requires a non-empty sql string");
+        return {
+          ...mod.queryMemorySql(db, args.sql, {
+            params: args.params,
+            maxRows: Number.isFinite(Number(args.limit)) ? Number(args.limit) : undefined,
+          }),
+          personaId,
+        };
+      }
+      case "search": {
+        if (typeof args.query !== "string" || !args.query.trim()) throw new Error("memory search requires a non-empty query");
+        return {
+          ...mod.searchMemory(db, args.query, {
+            personaId,
+            project: memoryToolPersonaProject(caller, args),
+            limit: args.limit,
+            includeMessages: args.includeMessages !== false,
+          }),
+          personaId,
+        };
+      }
+      case "remember": {
+        const scope = typeof args.scope === "string" && args.scope.trim() ? args.scope.trim() : undefined;
+        const optional = (key, value) => (value === undefined ? {} : { [key]: value });
+        const memory = mod.rememberMemory(db, {
+          ...(typeof args.id === "string" && args.id.trim() ? { id: args.id.trim() } : {}),
+          title: args.title,
+          content: args.content,
+          ...optional("kind", args.kind),
+          ...optional("scope", scope),
+          ...optional("project", memoryToolPersonaProject(caller, args) ?? (scope === "project" ? caller?.cwd : undefined)),
+          ...optional("tags", args.tags),
+          ...optional("pinned", args.pinned),
+          personaId,
+          sourceSessionId: caller?.id,
+        });
+        memoryPinnedRevision++;
+        cachePinnedMemories(db, mod, personaId);
+        return { memory, personaId };
+      }
+      case "forget": {
+        if (typeof args.id !== "string" || !args.id.trim()) throw new Error("memory forget requires id");
+        const result = mod.forgetMemory(db, args.id.trim(), { hard: args.hard === true });
+        memoryPinnedRevision++;
+        cachePinnedMemories(db, mod, personaId);
+        return { ...result, personaId };
+      }
+      default:
+        throw new Error(`unknown memory action "${action}"`);
+    }
+  });
+}
 
 // Personal Agent Mesh peers of this machine. This client is deliberately lazy:
 // the fail-closed desktop default neither imports mesh code nor starts its poll.
@@ -391,20 +744,35 @@ const now = () => Date.now();
 const clip = (text, at = 600) => (text.length > at ? `${detachString(text.slice(0, at))}…` : text);
 const LAST_PREVIEW_MAX_CHARS = 120;
 
+function strictSilentProtocolReply(raw) {
+  if (typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (isNoopReply(trimmed)) return true;
+  const lines = trimmed.split(/\r?\n/);
+  if (lines.some((line) => /^ {0,3}(?:`{3,}|~{3,})/.test(line))) return false;
+  let marker = false;
+  for (const line of lines) {
+    const rawLine = line.trim();
+    if (!rawLine) continue;
+    const unwrapped = rawLine.replace(/^`+/, "").replace(/`+$/, "").trim();
+    if (!unwrapped || !/^(?:\[edited\]|<no-reply\s*\/>|<pipi-noop\s*\/>)$/i.test(unwrapped)) return false;
+    marker = true;
+  }
+  return marker;
+}
+
 /** Extracts a short, safe, human-readable reply preview (never protocol envelopes or silent acks). */
 function safeLastPreview(raw, maxChars = LAST_PREVIEW_MAX_CHARS) {
   if (typeof raw !== "string" || !raw.trim()) return "";
-  if (silentEditReply(raw)) return "";
-  const cleaned = raw
-    .replace(/<pipi-(?:persona|message|event)\b[^>]*>[\s\S]*?<\/pipi-(?:persona|message|event)>/gi, " ")
-    .replace(/<(?:no-reply|pipi-noop)\s*\/>/gi, " ")
-    .replace(/```[^\n]*\n?([\s\S]*?)```/g, " $1 ")
-    .replace(/^\s{0,3}#{1,6}\s+/gm, "")
-    .replace(/\s+/g, " ")
-    .trim();
-  if (!cleaned || silentEditReply(cleaned)) return "";
-  if (cleaned.length > maxChars) return `${detachString(cleaned.slice(0, Math.max(1, maxChars - 1)).trimEnd())}…`;
+  if (strictSilentProtocolReply(raw) || silentEditReply(raw)) return "";
+  const cleaned = clipPreviewMarkdown(raw, maxChars);
+  if (!cleaned || strictSilentProtocolReply(cleaned) || silentEditReply(cleaned)) return "";
   return raw.length >= 4096 ? detachString(cleaned) : cleaned;
+}
+
+function isRootPersonaSession(session) {
+  return session?.persona === true && !session.parentId;
 }
 
 function isDescendant(session, ancestorId) {
@@ -553,6 +921,8 @@ function sessionInfo(session) {
           ...(session.initialChoice && typeof session.initialChoice === "object" ? { choice: session.initialChoice } : {}),
           ...(session.createdBy ? { createdBy: session.createdBy } : {}),
           ...(session.importedFrom && typeof session.importedFrom === "object" ? { importedFrom: session.importedFrom } : {}),
+          ...(typeof session.presetId === "string" && session.presetId ? { presetId: session.presetId } : {}),
+          ...(typeof session.rosterCapability === "string" && session.rosterCapability ? { rosterCapability: session.rosterCapability } : {}),
         }
       : {}),
     status: session.status,
@@ -1116,6 +1486,139 @@ function broadcastSession(session, info, state) {
   state.lastBroadcast = snapshotSessionInfo(info);
 }
 
+function broadcastGroupFrame(type, data) {
+  const text = frameText({ type, ...data });
+  for (const conn of controlClients) sendRaw(conn, text);
+}
+
+function buildGroupRosterContext(group, hopCount, body, label = "User message") {
+  const members = group.memberPersonaIds.map((pid) => {
+    const s = [...sessions.values()].find((sess) => sess.persona && (sess.personaId || DEFAULT_PERSONA_ID) === pid);
+    const name = s?.title || pid;
+    const cap = s?.rosterCapability || "general assistant";
+    return `${name}(${pid}: ${cap})`;
+  }).join(", ");
+  const recent = recentMessages(groupStore, group.id, 8);
+  const timeline = recent.length > 0
+    ? "\nRecent messages:\n" + recent.map((m) => {
+        const sender = m.role === "user" ? "User" : (m.senderName || m.senderPersonaId || "Agent");
+        return `  ${sender}: ${m.text.slice(0, 200)}`;
+      }).join("\n")
+    : "";
+  const instructions = `Reply naturally if this belongs to your role. If another member is clearly better suited and Hop < ${MAX_HOPS}, hand off silently via session_send to that member with the group context and Hop + 1, then reply <pipi-noop/> so the group timeline stays clean.`;
+  const message = typeof body === "string" ? `\n\n${label}:\n${body}` : "";
+  return `<pipi-group id="${xml(group.id)}" name="${xml(group.name)}" hop="${hopCount}">\nMembers: ${members} | Hop: ${hopCount}/${MAX_HOPS}${timeline}\n\n${instructions}${message}\n</pipi-group>`;
+}
+
+const GROUP_INITIATOR_PREFIX = "group:";
+const groupInitiator = (groupId) => `${GROUP_INITIATOR_PREFIX}${groupId}`;
+const groupInitiatorId = (initiator) =>
+  typeof initiator === "string" && initiator.startsWith(GROUP_INITIATOR_PREFIX) ? initiator.slice(GROUP_INITIATOR_PREFIX.length) : undefined;
+const groupTurnKey = (sessionId, groupId) => `${sessionId}\0${groupId}`;
+const groupResponding = new Map();
+
+function groupActivityRecord(group) {
+  if (!group) return group;
+  const responding = groupResponding.get(group.id);
+  if (!responding) return { ...group };
+  return { ...group, respondingPersonaId: responding.personaId, respondingState: responding.state };
+}
+
+function broadcastGroupActivity(group) {
+  if (group) broadcastGroupFrame("group_activity", { group: groupActivityRecord(group) });
+}
+
+function setGroupResponding(groupId, personaId, state) {
+  if (personaId) groupResponding.set(groupId, { personaId, state: state === "queued" ? "queued" : "working" });
+  else groupResponding.delete(groupId);
+  broadcastGroupActivity(getGroup(groupStore, groupId));
+}
+
+function trackGroupTurn(session, groupId, personaId, hop) {
+  sessionToGroup.set(groupTurnKey(session.id, groupId), { groupId, personaId, hop });
+}
+
+function activeGroupTurn(session) {
+  const groupId = groupInitiatorId(session?.initiator);
+  if (!groupId) return undefined;
+  const key = groupTurnKey(session.id, groupId);
+  const ctx = sessionToGroup.get(key);
+  if (ctx) return { ...ctx, key };
+  // `sessionToGroup` is runtime routing metadata, not the authority for whether
+  // this prompt belongs to a group: the prompt's initiator is. After a daemon
+  // restart (or when queued group prompts outlive the remembered turn), still
+  // settle the reply into the group instead of dropping it or leaking it into
+  // the member's 1:1 conversation.
+  return { groupId, personaId: session?.personaId || DEFAULT_PERSONA_ID, hop: 0, key };
+}
+
+function clearGroupTurnsForSession(sessionId) {
+  for (const key of sessionToGroup.keys()) {
+    if (key.startsWith(`${sessionId}\0`)) sessionToGroup.delete(key);
+  }
+}
+
+function clearGroupTurnsForGroup(groupId) {
+  for (const key of sessionToGroup.keys()) {
+    if (key.endsWith(`\0${groupId}`)) sessionToGroup.delete(key);
+  }
+}
+
+function clearGroupTurnsForPersona(personaId) {
+  for (const [key, ctx] of [...sessionToGroup.entries()]) {
+    if (ctx.personaId === personaId) sessionToGroup.delete(key);
+  }
+}
+
+function normalizeGroupPersonaIds(input) {
+  if (!Array.isArray(input)) return input;
+  return input.map((id) => normalizePersonaId(id));
+}
+
+function ensureGroupPersonasExist(memberPersonaIds) {
+  const missing = (Array.isArray(memberPersonaIds) ? memberPersonaIds : []).filter((raw) => {
+    const personaId = normalizePersonaId(raw);
+    if (personaId === DEFAULT_PERSONA_ID) return false;
+    return !personaSessionFor(personaId) && !fs.existsSync(personaDirFor(personaId));
+  });
+  if (missing.length) throw new Error(`no such Super Agent "${missing[0]}"`);
+}
+
+function publishGroupMessage(groupId, input) {
+  const message = appendGroupStoreMessage(groupStore, groupId, input);
+  const group = getGroup(groupStore, groupId);
+  if (message && group) {
+    broadcastGroupFrame("group_message", { groupId, message, group: groupActivityRecord(group) });
+    queueGroupMemoryIndex(groupId, message);
+  }
+  return { message, group };
+}
+
+/** Ends the group turn owning this session's active prompt. Returns true when ordinary 1:1 delivery must stay silent. */
+function settleGroupTurn(session, answer, outcome = {}) {
+  const ctx = activeGroupTurn(session);
+  if (!ctx) return false;
+  sessionToGroup.delete(ctx.key);
+  const responding = groupResponding.get(ctx.groupId);
+  if (responding?.personaId === ctx.personaId) groupResponding.delete(ctx.groupId);
+  if (!outcome.failed && !outcome.aborted) {
+    const text = String(answer || "").trim();
+    if (text && !isNoopReply(text) && !silentEditReply(text)) {
+      publishGroupMessage(ctx.groupId, {
+        role: "assistant",
+        senderPersonaId: ctx.personaId,
+        senderName: session.title || ctx.personaId,
+        text,
+        at: Date.now(),
+      });
+      updateLastActive(groupStore, ctx.groupId, ctx.personaId);
+      incrementGroupUnread(groupStore, ctx.groupId);
+    }
+  }
+  broadcastGroupActivity(getGroup(groupStore, ctx.groupId));
+  return true;
+}
+
 function clearMetadataPush(state) {
   if (!state.metadataTimer) return;
   clearTimeout(state.metadataTimer);
@@ -1177,6 +1680,7 @@ function buildSession(spec) {
   const parent = spec.parentId ? sessions.get(spec.parentId) : undefined;
   const rawMode = isRuntimeMode(spec.runtimeMode) ? spec.runtimeMode : parent?.runtimeMode || "full-access";
   const runtimeMode = parent ? minMode(minMode(ancestorCeiling({ parentId: parent.id }), parent.runtimeMode), rawMode) : rawMode;
+  const initialInitiator = spec.initiator ?? (parent ? parent.id : "user");
   const session = {
     id: `s_${(++seq).toString(36)}${crypto.randomBytes(3).toString("hex")}`,
     token: newToken(),
@@ -1190,8 +1694,8 @@ function buildSession(spec) {
     agentName: spec.agentName || spec.agentId || "Pi",
     driver: spec.driver || (spec.agentId === "pi" || !spec.agentId ? "pi" : spec.agentId),
     parentId: parent?.id,
-    initiator: spec.initiator ?? (parent ? parent.id : "user"),
-    upstreamInitiator: spec.initiator ?? (parent ? parent.id : "user"),
+    initiator: initialInitiator,
+    upstreamInitiator: spec.persona === true && !parent ? "user" : initialInitiator,
     runtimeMode,
     worktree: spec.worktree,
     persona: spec.persona === true || undefined,
@@ -1215,6 +1719,8 @@ function buildSession(spec) {
     },
     initialChoice: spec.initialChoice,
     createdBy: spec.createdBy,
+    presetId: spec.persona === true ? spec.presetId : undefined,
+    rosterCapability: spec.persona === true ? spec.rosterCapability : undefined,
     importedFrom: spec.persona === true ? spec.importedFrom : undefined,
     triggerId: spec.triggerId,
     triggerOrigins: new Set(spec.triggerOrigins ?? []),
@@ -2065,10 +2571,11 @@ function personaBlock(session) {
   let shown = memory.subarray(0, MEMORY_INDEX_BYTES).toString("utf8");
   if (memory.length > MEMORY_INDEX_BYTES) shown = shown.slice(0, Math.max(shown.lastIndexOf("\n"), 0));
   const name = personaName(persona, session?.title || "Pip");
+  const pinned = pinnedMemoryCache.get(normalizePersonaId(session?.personaId));
   return [
     `<pipi-persona name="${escapeAttr(name)}" dir="${escapeAttr(dir)}">`,
     `You are ${name}. PERSONA.md below says who you are; stay that character in every reply.`,
-    `Your working directory holds PERSONA.md and MEMORY.md, and both outlast this conversation. MEMORY.md is yours: before you finish a turn in which you learned something worth keeping (a preference, a decision, a person, an open thread), write it there as one short line, and delete what has gone stale. Keep it under ${MEMORY_INDEX_BYTES / 1024} KB. Change PERSONA.md only when the person asks.`,
+    `Your working directory holds PERSONA.md and MEMORY.md, and both outlast this conversation. MEMORY.md is yours: before you finish a turn in which you learned something worth keeping (a preference, a decision, a person, an open thread), write it there as one short line, and delete what has gone stale. Keep it under ${MEMORY_INDEX_BYTES / 1024} KB. Change PERSONA.md only when the person asks. When you need past session/group context or durable structured memory, call the memory tool (schema/search/sql/remember/forget) and keep MEMORY.md short.`,
     "For coding work, start a session with a suitable agent (`agents_list`, `session_start`) and pass the project's directory as `cwd` (`workspaces_list` names the person's projects): your own directory holds only your notes. When a task belongs to no project, omit `cwd` and pipi places the child in its workspace-free Chat folder instead.",
     "When the person asks you to create a new Super Agent, call `persona_create` (check `agents_list` first if they named an engine or model); coding tasks still use `session_start`. After a successful creation pipi renders the creation card automatically, so keep your reply brief and natural. When the person asks you to change a Super Agent's name, avatar (including finding an image online), coat, description, or persona, call `persona_update`: omit `personaId` to update yourself, pass `avatar` either a downloaded local image path or the image's direct http(s) URL, and use `clearAvatar: true` to return to the mascot.",
     "When the person sends screenshots or files, pass the original local paths through `attachments` on `session_start`/`session_send` instead of re-describing them. Prefer vision-capable models for visual tasks; if the result warns that images were delivered path-only, add the key visual details in text or choose a vision-capable model.",
@@ -2086,18 +2593,92 @@ function personaBlock(session) {
     `<memory-index file="MEMORY.md" bytes="${memory.length}" shown="${Buffer.byteLength(shown)}">`,
     shown.trim(),
     "</memory-index>",
+    ...(pinned?.text?.trim()
+      ? [
+          "",
+          `<pinned-memories bytes="${pinned.bytes}"${pinned.truncated ? ' truncated="true"' : ""}>`,
+          xml(pinned.text.trim()),
+          "</pinned-memories>",
+        ]
+      : []),
     "</pipi-persona>",
     "",
     "",
   ].join("\n");
 }
 
+const CONVERSATION_SCAN_BYTES = 32 * 1024;
+const REGEX_WHITESPACE = /\s/;
+
+/** Incremental equivalent of `/"type"\s*:\s*"message"/` over a UTF-8 stream. */
+function conversationMessageScanner() {
+  let state = 0;
+  const restart = (char) => (char === '"' ? 1 : 0);
+  return {
+    push(text) {
+      for (const char of text) {
+        if (state >= 1 && state <= 4) {
+          state = char === "type"[state - 1] ? state + 1 : restart(char);
+          continue;
+        }
+        if (state >= 8 && state <= 14) {
+          state = char === "message"[state - 8] ? state + 1 : restart(char);
+          continue;
+        }
+        switch (state) {
+          case 0:
+            state = restart(char);
+            break;
+          case 5:
+            state = char === '"' ? 6 : restart(char);
+            break;
+          case 6:
+            if (REGEX_WHITESPACE.test(char)) state = 6;
+            else state = char === ":" ? 7 : restart(char);
+            break;
+          case 7:
+            if (REGEX_WHITESPACE.test(char)) state = 7;
+            else state = char === '"' ? 8 : restart(char);
+            break;
+          case 15:
+            if (char === '"') return true;
+            state = restart(char);
+            break;
+        }
+      }
+      return false;
+    },
+  };
+}
+
 /** Whether a session file already holds a conversation (Pi names the file before it writes it). */
-function conversationStarted(file) {
+export function conversationStarted(file) {
+  if (!file) return false;
+  let fd;
   try {
-    return file ? /"type"\s*:\s*"message"/.test(fs.readFileSync(file, "utf8")) : false;
+    fd = fs.openSync(file, "r");
   } catch {
     return false;
+  }
+  try {
+    const decoder = new StringDecoder("utf8");
+    const scanner = conversationMessageScanner();
+    const chunk = Buffer.allocUnsafe(CONVERSATION_SCAN_BYTES);
+    let position = 0;
+    while (true) {
+      const bytesRead = fs.readSync(fd, chunk, 0, chunk.length, position);
+      if (!bytesRead) break;
+      const text = decoder.write(chunk.subarray(0, bytesRead));
+      position += bytesRead;
+      if (scanner.push(text)) return true;
+    }
+    return scanner.push(decoder.end());
+  } catch {
+    return false;
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {}
   }
 }
 
@@ -2152,6 +2733,8 @@ function writePrompt(session, text, initiator, images = [], causes) {
   session.turnTriggers = new Set(causes ?? causesIn(text));
   session.turnEvents = eventIdsIn(text);
   session.turnNoop = false;
+  session.turnProtocolSilent = false;
+  session.turnRawAnswer = "";
   session.turnOutcomeReported = false;
   // New work is the user's explicit word that the old intentional stop is over:
   // a later unexpected exit is a crash again, never the stop still playing out.
@@ -2160,21 +2743,27 @@ function writePrompt(session, text, initiator, images = [], causes) {
     pushSession(session);
   }
   session.initiator = initiator;
+  if (isRootPersonaSession(session)) session.upstreamInitiator = "user";
+  else if (typeof initiator === "string") session.upstreamInitiator = initiator;
   session.turnAnswer = "";
   session.lastPromptText = text;
   session.turnFailed = false;
   session.turnRelaySeen = false;
   session.turnPresentedFiles = false;
+  const promptId = `${INTERNAL_PREFIX}p${++internalSeq}`;
   const sent = writeLine(
     session,
     JSON.stringify({
-      id: `${INTERNAL_PREFIX}p${++internalSeq}`,
+      id: promptId,
       type: "prompt",
       message: text,
       ...(Array.isArray(images) && images.length ? { images } : {}),
     }),
   );
-  if (sent) setStatus(session, "working");
+  if (sent) {
+    session.pendingPrompts?.add(promptId);
+    setStatus(session, "working");
+  }
   return sent;
 }
 
@@ -2210,9 +2799,16 @@ function createExternalVirtualProcess(sessionId) {
   const stderr = new EventEmitter();
   let inputBuf = "";
   let exited = false;
+  let openAcked = false;
+  let closeSent = false;
+  const pendingInput = [];
 
   const sendInputLine = (line) => {
-    if (!line || exited) return;
+    if (!line || exited || closeSent) return;
+    if (!openAcked) {
+      pendingInput.push(line);
+      return;
+    }
     sendExternalBridgeHost({ op: "in", sessionId, line });
   };
   stdin.write = (chunk) => {
@@ -2232,6 +2828,8 @@ function createExternalVirtualProcess(sessionId) {
     if (chunk !== undefined) stdin.write(chunk);
     if (inputBuf.trim()) sendInputLine(inputBuf.replace(/\r$/, ""));
     inputBuf = "";
+    closeSent = true;
+    pendingInput.length = 0;
     sendExternalBridgeHost({ op: "close", sessionId });
   };
   stdout.setEncoding = () => {};
@@ -2247,9 +2845,18 @@ function createExternalVirtualProcess(sessionId) {
   proc.kill = (signal = "SIGTERM") => {
     if (exited) return true;
     proc.killed = true;
+    closeSent = true;
+    pendingInput.length = 0;
     sendExternalBridgeHost({ op: "close", sessionId, force: true, signal });
     return true;
   };
+  proc.hostOpened = () => {
+    if (exited || openAcked) return;
+    openAcked = true;
+    if (closeSent) return;
+    for (const line of pendingInput.splice(0)) sendInputLine(line);
+  };
+  proc.canReopenAfterIdleExit = () => !exited && !closeSent && !openAcked;
   proc.hostExit = (code, signal) => {
     if (exited) return;
     exited = true;
@@ -2271,7 +2878,9 @@ function handleExternalBridgeHostFrame(line) {
   const sessionId = typeof frame.sessionId === "string" ? frame.sessionId : "";
   const entry = externalBridgeHost.sessions.get(sessionId);
   if (!entry) return;
-  if (frame.type === "out" && typeof frame.line === "string") {
+  if (frame.type === "opened") {
+    entry.proc.hostOpened();
+  } else if (frame.type === "out" && typeof frame.line === "string") {
     entry.proc.stdout.emit("data", `${frame.line}\n`);
   } else if (frame.type === "err" && typeof frame.text === "string") {
     entry.proc.stderr.emit("data", frame.text);
@@ -2284,7 +2893,7 @@ function handleExternalBridgeHostFrame(line) {
 function ensureExternalBridgeHost(env) {
   const existing = externalBridgeHost.proc;
   if (existing && !existing.killed && existing.exitCode === null && existing.signalCode === null) return existing;
-  const hostEnv = { ...env };
+  const hostEnv = { ...env, ...sidecarHandoffEnv() };
   delete hostEnv.PIPI_SESSION_ID;
   const child = spawn(pipiNodeExecutable(), [EXTERNAL_BRIDGE_HOST], {
     cwd: home,
@@ -2323,11 +2932,29 @@ function ensureExternalBridgeHost(env) {
     const tail = externalBridgeHost.errBuf.trim();
     externalBridgeHost.outBuf = "";
     externalBridgeHost.errBuf = "";
-    const entries = [...externalBridgeHost.sessions.values()];
+    const entries = [...externalBridgeHost.sessions.entries()];
     externalBridgeHost.sessions.clear();
-    for (const entry of entries) {
-      if (tail) entry.proc.stderr.emit("data", `${tail}\n`);
-      entry.proc.hostExit(code, signal);
+    const reopen = [];
+    for (const [sessionId, entry] of entries) {
+      const cleanIdleExit = code === 0 && !signal && (entry.reopenAttempts || 0) < 1 && entry.proc.canReopenAfterIdleExit();
+      if (cleanIdleExit) reopen.push([sessionId, entry]);
+      else {
+        if (tail) entry.proc.stderr.emit("data", `${tail}\n`);
+        entry.proc.hostExit(code, signal);
+      }
+    }
+    // Idle exit can win the race against an `open` already written to stdin.
+    // Until the host's `opened` acknowledgement, input is still queued locally,
+    // so exactly one transparent reopen loses no frame.
+    for (const [sessionId, entry] of reopen) {
+      entry.reopenAttempts = (entry.reopenAttempts || 0) + 1;
+      ensureExternalBridgeHost(entry.env);
+      externalBridgeHost.sessions.set(sessionId, entry);
+      if (!sendExternalBridgeHost({ op: "open", sessionId, config: entry.config })) {
+        externalBridgeHost.sessions.delete(sessionId);
+        entry.proc.stderr.emit("data", "external bridge host exited before opening the session\n");
+        entry.proc.hostExit(code, signal);
+      }
     }
   });
   return child;
@@ -2336,7 +2963,7 @@ function ensureExternalBridgeHost(env) {
 function openSharedExternalProcess(session, spec, env) {
   ensureExternalBridgeHost(env);
   const proc = createExternalVirtualProcess(session.id);
-  externalBridgeHost.sessions.set(session.id, { proc });
+  externalBridgeHost.sessions.set(session.id, { proc, config: spec.externalConfig, env, reopenAttempts: 0 });
   if (!sendExternalBridgeHost({ op: "open", sessionId: session.id, config: spec.externalConfig })) {
     externalBridgeHost.sessions.delete(session.id);
     throw new Error("external bridge host is not writable");
@@ -2362,6 +2989,8 @@ async function startProcess(session) {
     // The login PATH is read off the event loop and handed to the process: it
     // would otherwise stop to read the rc files before its first command.
     await freshLoginShellPath();
+    if (session.removed || (session.stopGeneration || 0) !== startGeneration) return false;
+    if (session.persona) await warmPersonaMemory(session.personaId || DEFAULT_PERSONA_ID);
     if (session.removed || (session.stopGeneration || 0) !== startGeneration) return false;
     const spec = launchArgs(session);
     if (spec.missingError) {
@@ -2460,9 +3089,6 @@ async function startProcess(session) {
       session.pendingDialogs.clear();
       session.pendingPrompts?.clear();
       session.pendingQueue = { steering: [], followUp: [] };
-      session.liveReplay = [];
-      session.liveReplayBytes = 0;
-      session.liveReplayActive = false;
       session.activity = undefined;
       const expected = session.exitExpected;
       session.exitExpected = false;
@@ -2546,11 +3172,6 @@ function signalProcessTree(proc, signal) {
       proc.kill(signal);
     } catch {}
   }
-  // `process.kill(-pid)` does not mark Node's child handle as signalled, and a
-  // revive must never mistake this dying front for a process it can reuse.
-  try {
-    proc.kill(signal);
-  } catch {}
 }
 
 function killProcessTreeHard(proc) {
@@ -2850,6 +3471,7 @@ function removeSessionRecord(session) {
   if (!session || !sessions.has(session.id)) return false;
   session.removed = true;
   dropPooled(session);
+  clearGroupTurnsForSession(session.id);
   killProcess(session);
   if (session.file && sessionsByFile.get(session.file) === session.id) {
     sessionsByFile.delete(session.file);
@@ -2912,6 +3534,8 @@ function failSession(session, reason) {
 
 function clearIdleSessionTurnBuffers(session) {
   session.turnAnswer = "";
+  session.turnRawAnswer = "";
+  session.turnProtocolSilent = false;
   session.lastPromptText = "";
   session.turnEvents = [];
   session.toolCallArgs?.clear();
@@ -2921,10 +3545,10 @@ function onSessionExit(session, code, signal, expected) {
   if (session.removed) return;
   setStopping(session, false);
   dropPooled(session);
+  clearGroupTurnsForSession(session.id);
   session.loaded = false;
-  session.liveReplay = [];
-  session.liveReplayBytes = 0;
-  session.liveReplayActive = false;
+  resetLiveReplay(session, false);
+  session.tailRequests?.clear();
   session.pendingDialogs.clear();
   clearIdleSessionTurnBuffers(session);
   if (session.status === "working" || session.status === "blocked") {
@@ -2983,6 +3607,47 @@ function liveReplayKind(record) {
   return "other";
 }
 
+function resetLiveReplay(session, active) {
+  session.liveReplay = [];
+  session.liveReplayBytes = 0;
+  session.liveReplayActive = active;
+  session.liveReplayOverflowed = false;
+  session.piPending = undefined;
+}
+
+/** Pi's RPC sends deltas, not the engine's partial message. Keep just the open assistant at the history-response cut. */
+function updatePiPending(pending, record) {
+  const event = record.assistantMessageEvent;
+  const at = event.contentIndex;
+  const blocks = pending.content;
+  if (record.usage) pending.usage = record.usage;
+  switch (event.type) {
+    case "text_start":
+    case "text_delta":
+      blocks[at] = { type: "text", text: (blocks[at]?.text ?? "") + (event.delta ?? ""), streaming: true };
+      break;
+    case "text_end":
+      blocks[at] = { type: "text", text: event.content };
+      break;
+    case "thinking_start":
+    case "thinking_delta":
+      blocks[at] = { type: "thinking", thinking: (blocks[at]?.thinking ?? "") + (event.delta ?? ""), streaming: true };
+      break;
+    case "thinking_end":
+      blocks[at] = { type: "thinking", thinking: event.content };
+      break;
+    case "toolcall_start":
+      blocks[at] = { type: "toolCall", id: event.id, name: event.toolName, arguments: {}, partialJson: "" };
+      break;
+    case "toolcall_delta":
+      blocks[at].partialJson += event.delta;
+      break;
+    case "toolcall_end":
+      blocks[at] = event.toolCall;
+      break;
+  }
+}
+
 function liveReplayPush(session, line, bytes, kind, pinned = false) {
   session.liveReplay.push({ line: detachString(line), bytes, kind, pinned });
   session.liveReplayBytes += bytes;
@@ -3003,6 +3668,7 @@ function liveReplayMakeRoom(session, needed, includeStructural) {
     for (const entry of session.liveReplay) {
       if (freed < needed && !entry.pinned && entry.kind === pass) {
         freed += entry.bytes;
+        if (entry.kind === "structural") session.liveReplayOverflowed = true;
         continue;
       }
       kept.push(entry);
@@ -3017,21 +3683,28 @@ function liveReplayMakeRoom(session, needed, includeStructural) {
 function rememberLiveRecord(session, line, record) {
   if (!record || typeof record.type !== "string" || record.type === "response" || record.type === "queue_update" || record.type === "extension_ui_request") return;
   const pinned = record.type === "agent_start";
-  if (pinned) {
-    session.liveReplay = [];
-    session.liveReplayBytes = 0;
-    session.liveReplayActive = true;
-  }
+  if (pinned) resetLiveReplay(session, true);
   if (record.type === "agent_settled") {
-    session.liveReplay = [];
-    session.liveReplayBytes = 0;
-    session.liveReplayActive = false;
+    resetLiveReplay(session, false);
     return;
   }
   if (!session.liveReplayActive) return;
-  const bytes = Buffer.byteLength(line) + 1;
-  if (bytes > LIVE_REPLAY_BYTES) return;
+  if (session.driver === "pi") {
+    if (record.type === "message_start" && record.message?.role === "assistant") {
+      session.piPending = { ...record.message, content: record.message.content.slice(), stopReason: "pending" };
+    } else if (record.type === "message_update" && session.piPending) {
+      updatePiPending(session.piPending, record);
+      return;
+    } else if (record.type === "message_end" && record.message?.role === "assistant") {
+      session.piPending = undefined;
+    }
+  }
   const kind = liveReplayKind(record);
+  const bytes = Buffer.byteLength(line) + 1;
+  if (bytes > LIVE_REPLAY_BYTES) {
+    if (kind === "structural") session.liveReplayOverflowed = true;
+    return;
+  }
   if (kind === "stream") {
     // Once over budget, deltas are droppable rather than fatal: final message
     // records carry their full contents, so replay never falls off the old 1 MB cliff.
@@ -3041,7 +3714,10 @@ function rememberLiveRecord(session, line, record) {
   const overflow = session.liveReplayBytes + bytes - LIVE_REPLAY_BYTES;
   if (overflow > 0) {
     const includeStructural = kind === "structural";
-    if (!liveReplayMakeRoom(session, overflow, includeStructural)) return;
+    if (!liveReplayMakeRoom(session, overflow, includeStructural)) {
+      if (includeStructural) session.liveReplayOverflowed = true;
+      return;
+    }
   }
   liveReplayPush(session, line, bytes, kind, pinned);
 }
@@ -3090,22 +3766,11 @@ function piActiveBranch(entries, leafId) {
  * actually left out — metadata entries alone (model/thinking changes) must
  * never make the chat offer to load earlier history that is already there.
  */
-function slicePiEntriesTail(entries, tailMessages, leafId) {
-  if (!Array.isArray(entries) || !Number.isFinite(tailMessages) || tailMessages <= 0) return { entries, truncated: false };
-  const branch = piActiveBranch(entries, leafId);
-  const messageIndexes = [];
-  for (let at = 0; at < branch.length; at++) {
-    if (branch[at]?.type === "message") messageIndexes.push(at);
-  }
-  if (messageIndexes.length <= tailMessages) return { entries: branch.slice(), truncated: false };
-  let start = messageIndexes[messageIndexes.length - tailMessages];
-  // Begin at a user turn: never cut a tool round in half.
-  while (start > 0 && !(branch[start]?.type === "message" && branch[start]?.message?.role === "user")) start--;
-  const sliced = branch.slice(start).map((entry) => entry && typeof entry === "object" ? { ...entry } : entry);
-  if (sliced[0] && typeof sliced[0] === "object" && "parentId" in sliced[0]) sliced[0].parentId = null;
-  // A single turn larger than the window walks back to the file's top: nothing
-  // was left out, so the chat must not offer to load history that is all there.
-  return { entries: sliced, truncated: start > messageIndexes[0] };
+function tailStart(messages, request) {
+  if (request.tailTurns !== undefined) return tailMessagesByTurns(messages, request.tailTurns).startIndex;
+  let i = Math.max(0, messages.length - request.tailMessages);
+  while (i > 0 && !isCanonicalTurnBoundary(messages, i)) i--;
+  return i;
 }
 
 function historyWatermark(session, messageCount) {
@@ -3145,6 +3810,9 @@ function handleChildRecord(session, line) {
   } catch {
     record = undefined;
   }
+  if (record?.type === "response" && typeof record.id === "string") {
+    session.pendingPrompts?.delete(record.id);
+  }
   if (record && typeof record.id === "string" && record.id.startsWith(INTERNAL_PREFIX) && record.type === "response") {
     const pending = session.internalPending?.get(record.id);
     if (pending) {
@@ -3152,11 +3820,16 @@ function handleChildRecord(session, line) {
       clearTimeout(pending.timer);
       if (record.success === false && pending.reject) pending.reject(new Error(record.error || "agent command failed"));
       else pending.resolve(record.success === false ? undefined : record.data ?? null);
+    } else if (record.id.startsWith(`${INTERNAL_PREFIX}p`) && (record.success === false || record.data?.disposition === "handled")) {
+      // Internal daemon deliveries (including extension slash commands) are
+      // acknowledged without an agent run. Rejections and handled dispositions
+      // must release the optimistic working state instead of wedging it forever.
+      if (!session.turnCountingActive && session.status === "working") {
+        setStatus(session, record.success === false ? "failed" : "idle");
+        resolveWaiters(session);
+      }
     }
     return; // daemon-internal chatter never reaches clients
-  }
-  if (record?.type === "response" && typeof record.id === "string") {
-    session.pendingPrompts?.delete(record.id);
   }
   if (record?.type === "pipi_session_file") {
     if (typeof record.file === "string" && record.file) setFile(session, record.file);
@@ -3181,60 +3854,63 @@ function handleChildRecord(session, line) {
       updateCatalog(session.agentId, { commands: record.data.commands });
     }
   }
-  if (record?.type === "response" && record.success !== false && record.data && typeof record.data === "object" &&
-      (record.command === "get_state" || record.command === "get_messages" || record.command === "get_entries")) {
-    if (record.command === "get_state" && Number.isFinite(record.data.messageCount)) session.reportedMessageCount = record.data.messageCount;
-    const count = session.reportedMessageCount ?? (Array.isArray(record.data.messages) ? record.data.messages.length : record.data.messageCount);
-    const watermark = historyWatermark(session, count);
-    if (watermark && !record.data.historyWatermark) {
-      record.data = { ...record.data, historyWatermark: watermark };
-      // The line is rewritten below together with any tail/persona rewrite.
-    }
-  }
   let lineRewritten = false;
-  if (record?.type === "response" && typeof record.id === "string" && record.data && typeof record.data === "object") {
-    const tailMessages = session.tailRequests?.get(record.id);
-    if (tailMessages !== undefined) {
-      session.tailRequests.delete(record.id);
-      if (record.command === "get_messages" && Array.isArray(record.data.messages)) {
-        const all = record.data.messages;
-        if (all.length > tailMessages) {
-          // The same rule the external bridge cuts its own tail by
-          // (`tailMessagesAtTurnBoundary`): walk back from the count to the
-          // prompt that opens a turn, so a turn with many tool calls is never
-          // handed over in halves. A bridge that already cut there may answer
-          // with more messages than asked for to keep one turn whole — this
-          // walk then simply keeps that turn rather than slicing it off.
-          let start = all.length - tailMessages;
-          while (start > 0) {
-            const message = all[start];
-            if (message && typeof message === "object" && (message.role === "user" || message.turnStart === true)) break;
-            start--;
-          }
-          // `start <= 0`: the whole window is one turn (or begins at the file's
-          // top) — keeping it whole beats cutting a turn in half.
-          if (start > 0) {
-            record.data = { ...record.data, messages: all.slice(start), truncatedHead: true };
-            lineRewritten = true;
-          }
+  if (record?.type === "response" && (record.command === "get_state" || record.command === "get_messages" || record.command === "get_entries")) {
+    const request = session.tailRequests?.get(record.id);
+    session.tailRequests?.delete(record.id);
+    const data = record.data;
+    if (record.success !== false && data) {
+      let count = data.messageCount;
+      if (record.command === "get_messages" && Array.isArray(data.messages)) {
+        count = data.totalMessages ?? (!data.truncatedHead ? data.messages.length : undefined);
+        if (session.piPending) {
+          data.messages.push(session.piPending);
+          lineRewritten = true;
         }
-      } else if (record.command === "get_entries" && Array.isArray(record.data.entries)) {
-        const all = record.data.entries;
-        if (all.length > tailMessages) {
-          // The active branch is the one `leafId` names: a `/tree` switch leaves
-          // older branches after it in the file, and following the last entry
-          // would show a conversation the user left.
-          const sliced = slicePiEntriesTail(all, tailMessages, record.data.leafId);
-          record.data = { ...record.data, entries: sliced.entries, ...(sliced.truncated ? { truncatedHead: true } : {}) };
+        const start = request ? tailStart(data.messages, request) : 0;
+        if (start) {
+          data.messages = data.messages.slice(start);
+          data.truncatedHead = true;
+          lineRewritten = true;
+        }
+      } else if (record.command === "get_entries" && Array.isArray(data.entries)) {
+        const branch = piActiveBranch(data.entries, data.leafId);
+        const msgEntries = branch.filter((entry) => entry?.type === "message");
+        count = msgEntries.length;
+        if (session.piPending) {
+          data.pending = session.piPending;
+          lineRewritten = true;
+        }
+        if (request) {
+          const messages = msgEntries.map((entry) => entry.message);
+          if (data.pending) messages.push(data.pending);
+          const first = tailStart(messages, request);
+          data.entries = first ? branch.slice(msgEntries[first] ? branch.indexOf(msgEntries[first]) : branch.length) : branch;
+          if (first) {
+            data.truncatedHead = true;
+            if (data.entries.length) data.entries[0] = { ...data.entries[0], parentId: null };
+          }
+          lineRewritten = true;
+        }
+      }
+      if (!data.historyWatermark && Number.isFinite(count)) {
+        const watermark = historyWatermark(session, count);
+        if (watermark) {
+          data.historyWatermark = watermark;
           lineRewritten = true;
         }
       }
     }
   }
   // Read before a persona's silent endings are taken off the record: `<pipi-noop/>` is one of them.
-  if (record?.type === "message_end" && record.message?.role === "assistant") session.turnNoop = isNoopReply(messageText(record.message));
+  if (record?.type === "message_end" && record.message?.role === "assistant") {
+    const rawAnswer = messageText(record.message);
+    session.turnNoop = isNoopReply(rawAnswer);
+    session.turnProtocolSilent = strictSilentProtocolReply(rawAnswer);
+    session.turnRawAnswer = rawAnswer;
+  }
   if (record && session.persona) {
-    let rewritten = lineRewritten || Boolean(record.data?.historyWatermark);
+    let rewritten = lineRewritten;
     if (record.type === "agent_start" || record.type === "agent_end" || record.type === "agent_settled" || (record.type === "message_end" && record.message?.role === "user")) session.editingMessage = false;
     if (record.type === "message_end" && record.message?.role === "assistant") {
       if (session.editingMessage) {
@@ -3260,7 +3936,7 @@ function handleChildRecord(session, line) {
     }
     if (rewritten) line = JSON.stringify(record);
   }
-  if ((lineRewritten || (record?.type === "response" && record.data?.historyWatermark)) && !(record && session.persona)) line = JSON.stringify(record);
+  if (lineRewritten && !session.persona) line = JSON.stringify(record);
   const syncEvent = record ? emitOutputSync(session, record, line) : undefined;
   if (record) {
     observeRecord(session, record);
@@ -3280,6 +3956,8 @@ function observeRecord(session, record) {
       session.pendingPrompts?.clear();
       session.turnAnswer = "";
       session.pendingAnswer = "";
+      session.turnProtocolSilent = false;
+      session.turnRawAnswer = "";
       session.turnFailed = false;
       session.turnRelaySeen = false;
       session.turnPresentedFiles = false;
@@ -3389,10 +4067,12 @@ function observeRecord(session, record) {
         if (record.method === "dismiss") {
           removePendingDialog(session, record.id);
         } else if (record.method !== "notify" && record.method !== "setStatus" && record.method !== "setWidget" && record.method !== "setTitle" && record.method !== "set_editor_text") {
-          session.pendingDialogs.set(record.id, record);
+          const pending = { ...record };
+          dialogState(pending);
+          session.pendingDialogs.set(record.id, pending);
           const wasBlocked = session.status === "blocked";
           setStatus(session, "blocked");
-          notifyBlocked(session, record.method);
+          if (!escalatePendingDialog(session, pending)) notifyBlocked(session, record.method);
           if (!wasBlocked) emitLifecycle("blocked", session);
         }
       }
@@ -3614,6 +4294,327 @@ function learnTitle(session, message) {
   pushSession(session);
 }
 
+const pendingDialogStates = new WeakMap();
+
+function dialogState(record) {
+  let state = pendingDialogStates.get(record);
+  if (!state) {
+    state = { createdAt: Number.isFinite(record?.createdAt) ? record.createdAt : now(), escalatedToParent: false };
+    pendingDialogStates.set(record, state);
+  }
+  return state;
+}
+
+function dialogText(value, maxChars = 1200) {
+  return typeof value === "string" ? clip(value, maxChars) : "";
+}
+
+function copyDialogOptions(options) {
+  if (!Array.isArray(options)) return undefined;
+  const copied = [];
+  for (const option of options) {
+    if (typeof option === "string" && option) {
+      copied.push(option);
+      continue;
+    }
+    if (!option || typeof option !== "object") continue;
+    const value = typeof option.value === "string" ? option.value : undefined;
+    const label = typeof option.label === "string" ? option.label : undefined;
+    if (!value && !label) continue;
+    copied.push({
+      ...(value !== undefined ? { value } : {}),
+      ...(label !== undefined ? { label } : {}),
+      ...(typeof option.description === "string" && option.description ? { description: dialogText(option.description, 300) } : {}),
+    });
+  }
+  return copied.length ? copied : undefined;
+}
+
+function normalizedDialogOptions(options) {
+  const out = [];
+  for (const option of Array.isArray(options) ? options : []) {
+    if (typeof option === "string" && option) {
+      out.push({ value: option, label: option, display: option });
+      continue;
+    }
+    if (!option || typeof option !== "object") continue;
+    const value = typeof option.value === "string" ? option.value : typeof option.label === "string" ? option.label : undefined;
+    if (!value) continue;
+    const label = typeof option.label === "string" ? option.label : value;
+    out.push({ value, label, display: label && label !== value ? `${label} (${value})` : value });
+  }
+  return out;
+}
+
+function copyDialogFormFields(record) {
+  if (record?.method !== "form" || !Array.isArray(record.fields)) return undefined;
+  const fields = [];
+  for (const field of record.fields) {
+    if (!field || typeof field.id !== "string" || !field.id) continue;
+    const options = copyDialogOptions(field.options);
+    fields.push({
+      id: field.id,
+      label: dialogText(field.label || field.id, 300),
+      ...(typeof field.kind === "string" ? { kind: field.kind } : {}),
+      required: field.required === true,
+      ...(typeof field.description === "string" && field.description ? { description: dialogText(field.description, 300) } : {}),
+      ...(options ? { options } : {}),
+      ...(typeof field.other?.id === "string" && field.other.id ? { other: { id: field.other.id } } : {}),
+    });
+  }
+  return fields.length ? fields : undefined;
+}
+
+function dialogIsPermission(record) {
+  const explicit = String(record?.kind ?? record?.dialogKind ?? record?.approvalKind ?? record?.permissionKind ?? "").toLowerCase();
+  if (explicit === "question" || record?.permission === false || record?.approval === false || record?.requiresApproval === false) return false;
+  if (
+    record?.permission === true ||
+    record?.approval === true ||
+    record?.requiresApproval === true ||
+    record?.sensitive === true ||
+    ["permission", "approval", "command", "filechange", "file-change", "edit", "write", "tool", "action", "execute", "execution"].includes(explicit)
+  ) {
+    return true;
+  }
+  return record?.method === "confirm";
+}
+
+function dialogPermissionClass(record) {
+  const explicit = String(record?.approvalKind ?? record?.permissionKind ?? record?.kind ?? "").toLowerCase();
+  if (/file|edit|write|patch/.test(explicit)) return "file";
+  if (/command|shell|bash|terminal|exec|tool|action/.test(explicit)) return "command";
+  const text = `${String(record?.title ?? "")}\n${String(record?.message ?? "")}`.toLowerCase();
+  if (/command|shell|bash|terminal|execute|\brun\b/.test(text)) return "command";
+  if (/file|edit|write|patch|modify/.test(text)) return "file";
+  return "action";
+}
+
+function callerRuntimeCeiling(caller) {
+  return caller ? minMode(ancestorCeiling(caller), caller.runtimeMode) : "full-access";
+}
+
+function dialogRequiresUserApproval(record, caller) {
+  if (!caller || !dialogIsPermission(record)) return false;
+  const mode = callerRuntimeCeiling(caller);
+  if (mode === "full-access") return false;
+  if (mode === "approval-required") return true;
+  return dialogPermissionClass(record) !== "file";
+}
+
+function pendingDialogInfo(session, record, caller) {
+  const options = copyDialogOptions(record.options);
+  const fields = copyDialogFormFields(record);
+  return {
+    id: record.id,
+    method: record.method,
+    title: dialogText(record.title, 300),
+    message: dialogText(record.message, 1200),
+    ...(options ? { options } : {}),
+    ...(fields ? { fields } : {}),
+    kind: dialogIsPermission(record) ? "permission" : "question",
+    requiresUserApproval: dialogRequiresUserApproval(record, caller),
+    createdAt: dialogState(record).createdAt,
+  };
+}
+
+function pendingDialogsInfo(session, caller) {
+  return [...session.pendingDialogs.values()].map((dialog) => pendingDialogInfo(session, dialog, caller));
+}
+
+function dialogEscalationTarget(session) {
+  const parent = session.parentId ? sessions.get(session.parentId) : undefined;
+  if (parent && !parent.removed && !parent.pooled && parent.id !== session.id) return parent;
+  const initiator = session.initiator;
+  if (!isSessionInitiator(initiator, session.id)) return undefined;
+  const target = sessions.get(initiator);
+  return target && !target.removed && !target.pooled && target.id !== session.id ? target : undefined;
+}
+
+function dialogEscalationText(session, record, parent) {
+  const info = pendingDialogInfo(session, record, parent);
+  const payload = {
+    type: "pipi_dialog_pending",
+    session: { id: session.id, title: session.title },
+    dialog: info,
+  };
+  const answerExample = `session_send({"session":"${session.id}","dialogId":"${record.id}","answer":"..."})`;
+  const instructions = info.requiresUserApproval
+    ? "This is a sensitive permission approval and approving it would exceed your runtime authority. Do not approve it with session_send; it is waiting for human approval in pipi. You may only deny/cancel it, or ask the user."
+    : `You may decide and answer it directly with ${answerExample}, or call session_send with cancelled:true to refuse/cancel it. If the right choice needs the person's judgment, ask the user instead of guessing.`;
+  return `Child session is blocked on a dialog.\n\n\`\`\`json\n${JSON.stringify(payload, null, 2)}\n\`\`\`\n\n${instructions}`;
+}
+
+function escalatePendingDialog(session, record) {
+  const state = dialogState(record);
+  if (state.escalatedToParent === true) return false;
+  const target = dialogEscalationTarget(session);
+  if (!target) return false;
+  state.escalatedToParent = true;
+  deliverMessage(
+    target,
+    envelope(session, dialogEscalationText(session, record, target), "blocked"),
+    returnInitiatorFor(target, session.id),
+  );
+  return true;
+}
+
+function dialogOptionAnswer(options, answer) {
+  if (typeof answer !== "string") throw new Error("select dialog answers must be a string");
+  const raw = answer;
+  const trimmed = answer.trim();
+  const exact = options.find((option) => option.value === raw || option.label === raw || option.value === trimmed || option.label === trimmed);
+  if (exact) return exact.value;
+  if (/^[1-9]\d*$/.test(trimmed)) {
+    const indexed = options[Number(trimmed) - 1];
+    if (indexed) return indexed.value;
+  }
+  const expected = options.map((option, index) => `${index + 1}. ${option.display}`).join("; ");
+  throw new Error(`invalid select answer ${JSON.stringify(clip(answer, 120))}; expected one of: ${expected || "(no options)"}`);
+}
+
+function dialogBooleanAnswer(answer) {
+  if (typeof answer === "boolean") return answer;
+  if (typeof answer !== "string") throw new Error("confirm dialog answers must be a boolean or yes/true/allow/no/false/deny");
+  const normalized = answer.trim().toLowerCase();
+  if (["yes", "true", "allow"].includes(normalized)) return true;
+  if (["no", "false", "deny"].includes(normalized)) return false;
+  throw new Error("confirm dialog answers must be a boolean or yes/true/allow/no/false/deny");
+}
+
+function formFieldsOf(record) {
+  return Array.isArray(record?.fields) ? record.fields.filter((field) => field && typeof field.id === "string" && field.id) : [];
+}
+
+function normalizeFormChoice(field, value) {
+  if (typeof value === "boolean" && field.boolean) return String(value);
+  if (typeof value !== "string") return undefined;
+  const options = normalizedDialogOptions(field.options);
+  const matched = options.length ? dialogOptionAnswer(options, value) : value;
+  return matched;
+}
+
+function normalizeFormAnswers(record, input) {
+  const fields = formFieldsOf(record);
+  const byId = new Map(fields.map((field) => [field.id, field]));
+  const otherOwners = new Map(fields.filter((field) => typeof field.other?.id === "string").map((field) => [field.other.id, field]));
+  const answers = {};
+  for (const [key, value] of Object.entries(input)) {
+    const field = byId.get(key);
+    if (!field) {
+      if (otherOwners.has(key) && typeof value === "string") answers[key] = value;
+      continue;
+    }
+    if (field.kind === "choice") {
+      const normalized = normalizeFormChoice(field, value);
+      if (normalized !== undefined) answers[key] = normalized;
+      continue;
+    }
+    if (field.kind === "multiChoice") {
+      const values = Array.isArray(value) ? value : typeof value === "string" ? [value] : [];
+      const normalized = [];
+      for (const entry of values) {
+        const picked = normalizeFormChoice(field, entry);
+        if (picked === undefined) throw new Error(`form field ${key} expects one of its declared options`);
+        normalized.push(picked);
+      }
+      answers[key] = normalized;
+      continue;
+    }
+    if (typeof value === "string") answers[key] = value;
+    else if (typeof value === "boolean" || typeof value === "number") answers[key] = String(value);
+  }
+  if (formContent(fields, answers) === undefined) {
+    const expected = fields.map((field) => `${field.id} (${field.kind}${field.required === true ? ", required" : ""})`).join("; ");
+    throw new Error(`invalid form answers; expected fields: ${expected || "(none)"}`);
+  }
+  return answers;
+}
+
+function scalarFormAnswer(record, answer) {
+  const fields = formFieldsOf(record);
+  if (fields.length !== 1) throw new Error("a multi-question form answer must be a JSON object keyed by field id");
+  const field = fields[0];
+  if (field.kind === "choice") {
+    if (typeof answer === "boolean" && field.boolean) return { [field.id]: String(answer) };
+    if (typeof answer !== "string") throw new Error("form choice answers must be a string");
+    const options = normalizedDialogOptions(field.options);
+    try {
+      return { [field.id]: dialogOptionAnswer(options, answer) };
+    } catch (error) {
+      if (!field.other?.id || !answer.trim()) throw error;
+      return { [field.other.id]: answer };
+    }
+  }
+  if (field.kind === "multiChoice") throw new Error("a multi-choice form answer must be a JSON object keyed by field id");
+  if (typeof answer !== "string") throw new Error("form text answers must be a string");
+  return { [field.id]: answer };
+}
+
+function dialogAnswerPayload(record, answer) {
+  switch (record.method) {
+    case "select":
+      return { value: dialogOptionAnswer(normalizedDialogOptions(record.options), answer) };
+    case "confirm":
+      return { confirmed: dialogBooleanAnswer(answer) };
+    case "input":
+    case "editor":
+      if (typeof answer !== "string") throw new Error(`${record.method} dialog answers must be a string`);
+      return { value: answer };
+    case "form": {
+      let parsed;
+      if (typeof answer === "string" && answer.trim().startsWith("{")) {
+        try {
+          const value = JSON.parse(answer);
+          if (value && typeof value === "object" && !Array.isArray(value)) parsed = value;
+        } catch {}
+      }
+      const answers = parsed ?? scalarFormAnswer(record, answer);
+      return { answers: normalizeFormAnswers(record, answers) };
+    }
+    default:
+      throw new Error(`dialog method "${record.method}" cannot be answered`);
+  }
+}
+
+function answerDialogApprovalGranted(record, payload) {
+  if (!dialogIsPermission(record)) return false;
+  if (payload.cancelled === true || payload.confirmed === false) return false;
+  if (typeof payload.value === "string") {
+    const option = normalizedDialogOptions(record.options).find((entry) => entry.value === payload.value);
+    const words = `${payload.value} ${option?.label ?? ""}`.toLowerCase().split(/[^a-z]+/).filter(Boolean);
+    if (words.some((word) => ["no", "deny", "denied", "reject", "cancel", "refuse", "decline", "disallow"].includes(word))) return false;
+  }
+  return true;
+}
+
+function answerPendingDialogFromTool(caller, target, args, dialogId) {
+  if (caller && !isDescendant(target, caller.id)) {
+    throw new Error("only an ancestor session (or the full control plane) may answer a session's pending dialog");
+  }
+  const dialog = target.pendingDialogs.get(dialogId);
+  if (!dialog) return { ok: true, resolved: false, reason: "already_resolved", dialogId };
+  if (args.attachments !== undefined) throw new Error("attachments cannot be combined with dialogId");
+  if (args.steer === true) throw new Error("steer cannot be combined with dialogId");
+  const messageAnswer = typeof args.message === "string" && args.message.trim() ? args.message : undefined;
+  if (messageAnswer !== undefined && (args.answer !== undefined || args.cancelled === true)) {
+    throw new Error("message cannot be combined with answer or cancelled when dialogId is present");
+  }
+  if (args.cancelled === true && args.answer !== undefined) throw new Error("answer and cancelled cannot both be supplied");
+  if (args.cancelled !== undefined && typeof args.cancelled !== "boolean") throw new Error("cancelled must be a boolean");
+  const payload = args.cancelled === true ? { cancelled: true } : dialogAnswerPayload(dialog, args.answer !== undefined ? args.answer : messageAnswer);
+  if (args.cancelled !== true && payload.value === undefined && payload.confirmed === undefined && payload.answers === undefined) {
+    throw new Error("answer or cancelled:true is required when dialogId is present");
+  }
+  if (dialogRequiresUserApproval(dialog, caller) && answerDialogApprovalGranted(dialog, payload)) {
+    throw new Error("this dialog approves a sensitive permission beyond the caller's runtime authority; the user must approve it in pipi");
+  }
+  const line = JSON.stringify({ type: "extension_ui_response", id: dialogId, ...payload });
+  if (!writeLine(target, line)) throw new Error(`${target.title} is not loaded`);
+  observeWrite(target, line, undefined);
+  return { ok: true, resolved: true, dialogId, session: target.id };
+}
+
 function removePendingDialog(session, id, writer, line) {
   const wasWaiting = session.pendingDialogs.delete(id);
   // The answer is news to the other screens holding the same dialog open: hand it on,
@@ -3638,16 +4639,18 @@ function observeWrite(session, line, writer) {
   // `lastActive` is the agent's own activity — a client polling `get_state` or
   // a daemon bookkeeping write must not pass for it. Only records coming out
   // of the process (observeRecord) move it.
-  if ((record.type === "get_messages" || record.type === "get_entries") && typeof record.id === "string" && Number.isFinite(record.tailMessages)) {
+  if (session.driver === "pi" && (record.type === "get_messages" || record.type === "get_entries") && typeof record.id === "string" && (Number.isFinite(record.tailTurns) || Number.isFinite(record.tailMessages))) {
     session.tailRequests ??= new Map();
-    session.tailRequests.set(record.id, Math.max(1, Math.floor(record.tailMessages)));
-    if (session.tailRequests.size > 32) session.tailRequests.delete(session.tailRequests.keys().next().value);
+    session.tailRequests.set(record.id, Number.isFinite(record.tailTurns)
+      ? { tailTurns: Math.max(1, Math.floor(record.tailTurns)) }
+      : { tailMessages: Math.max(1, Math.floor(record.tailMessages)) });
   }
   if (record.type === "extension_ui_response" && typeof record.id === "string") {
     removePendingDialog(session, record.id, writer, line);
     return;
   }
   if (SWITCHES_CONVERSATION.has(record.type) || record.type === "clone") {
+    resetLiveReplay(session, false);
     session.editRevision = (session.editRevision || 0) + 1;
     session.editingMessage = false;
     session.editBlocked = false;
@@ -3699,6 +4702,8 @@ function observeWrite(session, line, writer) {
       session.turnTriggers = new Set();
       session.turnEvents = [];
       session.turnNoop = false;
+      session.turnProtocolSilent = false;
+      session.turnRawAnswer = "";
       pairCounts.forEach((_, key) => {
         if (key.endsWith(`->${session.id}`) || key.startsWith(`${session.id}->`)) pairCounts.delete(key);
       });
@@ -3722,6 +4727,33 @@ function silentBackgroundAck(session, answer) {
   return !session.turnRelaySeen;
 }
 
+function wechatPeerFromInitiator(initiator) {
+  if (typeof initiator !== "string" || !initiator.startsWith("wechat:")) return undefined;
+  const peer = initiator.slice("wechat:".length);
+  return peer || undefined;
+}
+
+function sanitizedWechatReply(answer) {
+  const text = String(answer ?? "").trim();
+  if (!text || isNoopReply(text) || silentEditReply(text)) return "";
+  if (text.startsWith("<pipi-message") || text.startsWith("<USER_REQUEST>") || text.startsWith("<pipi-event")) return "";
+  return text;
+}
+
+function forwardSettledWechatReply(session, answer, failed = false) {
+  const peerId = wechatPeerFromInitiator(session.initiator);
+  if (!peerId) return false;
+  const hook = weixinChannel.getOutboundHook();
+  if (!hook || hook.personaId !== (session.personaId || DEFAULT_PERSONA_ID)) return true;
+  const text = sanitizedWechatReply(answer);
+  if (text) {
+    void hook.sendReply(peerId, failed ? `The pipi task failed: ${text}` : text).catch((error) => {
+      console.error("weixin-ilink: outbound reply failed", error);
+    });
+  }
+  return true;
+}
+
 function onSettled(session, record) {
   setStopping(session, false);
   session.pendingDialogs.clear();
@@ -3732,13 +4764,16 @@ function onSettled(session, record) {
   const suppress = session.suppressStopDelivery;
   session.suppressStopDelivery = false;
   const answer = session.pendingAnswer || session.turnAnswer || (typeof record.errorMessage === "string" ? record.errorMessage : "") || "";
+  const deliveryAnswer = answer || session.turnRawAnswer || "";
+  const groupTurn = settleGroupTurn(session, answer, { failed, aborted });
   session.lastAnswer = retainLastAnswer(answer);
-  if (session.persona && !failed && !aborted) {
+  if (session.persona && !groupTurn && !failed && !aborted) {
     const preview = safeLastPreview(answer);
     if (preview) session.lastPreview = preview;
   }
   session.pendingAnswer = "";
   if (!session.file) void discoverFile(session);
+  queueSessionMemoryIndex(session);
   const initiator = session.initiator ?? session.upstreamInitiator;
   session.initiator = undefined;
   const unseenVisibleTurns = (session.unseenTurns || 0) + (session.turnUnseenReply === true ? 1 : 0);
@@ -3747,7 +4782,7 @@ function onSettled(session, record) {
   if (aborted) {
     setStatus(session, "idle");
     // A run stopped on purpose tells the session that asked for it — unless that ancestor was stopped too.
-    if (!suppress && isSessionInitiator(initiator, session.id)) {
+    if (!groupTurn && !suppress && !wechatPeerFromInitiator(initiator) && isSessionInitiator(initiator, session.id)) {
       deliverToInitiator(session, `${session.title} (${session.agentName}) was stopped.`, "failed", initiator);
     }
     clearIdleSessionTurnBuffers(session);
@@ -3757,13 +4792,15 @@ function onSettled(session, record) {
   if (failed) {
     reportTriggerTurnOutcome(session, { failed: true, reason: record.errorMessage || answer || "the woken turn failed" });
     setStatus(session, "failed");
-    if (!isSessionInitiator(initiator, session.id)) {
-      if (initiator !== session.id && sessionUnseen(session)) {
-        ensureUnread(session);
-        pushSession(session);
+    if (!groupTurn && !forwardSettledWechatReply({ ...session, initiator }, answer || `${session.title} (${session.agentName}) failed.`, true)) {
+      if (!isSessionInitiator(initiator, session.id)) {
+        if (initiator !== session.id && sessionUnseen(session)) {
+          ensureUnread(session);
+          pushSession(session);
+        }
+      } else {
+        deliverToInitiator(session, answer || `${session.title} (${session.agentName}) failed.`, "failed", initiator);
       }
-    } else {
-      deliverToInitiator(session, answer || `${session.title} (${session.agentName}) failed.`, "failed", initiator);
     }
     clearIdleSessionTurnBuffers(session);
     emitLifecycle("failed", session);
@@ -3777,22 +4814,27 @@ function onSettled(session, record) {
   if (noop) triggerEngine.markNoop(session.turnEvents);
   const silentAck = silentBackgroundAck(session, answer);
   const silentBackgroundWake = session.persona && silentEditReply(answer) && backgroundDelivery({ content: session.lastPromptText || "" });
+  const protocolSilentReply = strictSilentProtocolReply(deliveryAnswer) || session.turnProtocolSilent === true;
   clearIdleSessionTurnBuffers(session);
-  if (!isSessionInitiator(initiator, session.id)) {
-    if (initiator !== session.id && sessionUnseen(session) && !noop) {
-      // Personal agents count visible conversational turns. A silent edit-only
-      // turn never inflates the count beyond the edit notice itself, and a pure
-      // protocol-only background acknowledgement has no visible turn to count.
-      // A non-pure silent wake (a relay or user-facing file delivery) still has
-      // an orchestration surface; ensure one notice without double-counting the
-      // edit that already raised it.
-      if (!session.persona) incrementUnread(session, turnsCompleted);
-      else if (unseenVisibleTurns > 0) incrementUnread(session, unseenVisibleTurns);
-      else if (silentBackgroundWake && !silentAck) ensureUnread(session);
-      if (session.unread) pushSession(session);
+  if (!groupTurn) {
+    if (forwardSettledWechatReply({ ...session, initiator }, answer || "(finished without a reply)")) {
+      // A WeChat-originated turn belongs to the phone conversation, not the desktop unread pile.
+    } else if (!isSessionInitiator(initiator, session.id)) {
+      if (initiator !== session.id && sessionUnseen(session) && !noop) {
+        // Personal agents count visible conversational turns. A silent edit-only
+        // turn never inflates the count beyond the edit notice itself, and a pure
+        // protocol-only background acknowledgement has no visible turn to count.
+        // A non-pure silent wake (a relay or user-facing file delivery) still has
+        // an orchestration surface; ensure one notice without double-counting the
+        // edit that already raised it.
+        if (!session.persona) incrementUnread(session, turnsCompleted);
+        else if (unseenVisibleTurns > 0) incrementUnread(session, unseenVisibleTurns);
+        else if (silentBackgroundWake && !silentAck) ensureUnread(session);
+        if (session.unread) pushSession(session);
+      }
+    } else if (!protocolSilentReply) {
+      deliverToInitiator(session, deliveryAnswer || "(finished without a reply)", "idle", initiator);
     }
-  } else {
-    deliverToInitiator(session, answer || "(finished without a reply)", "idle", initiator);
   }
   emitLifecycle("idle", session);
   flushDeliveries(session);
@@ -3859,6 +4901,7 @@ function controlMessageText(sender, body) {
  * round with `from`, it calls `session_send`.
  */
 function returnInitiatorFor(target, fromId) {
+  if (isRootPersonaSession(target)) return "user";
   const up = target.upstreamInitiator ?? target.parentId ?? "user";
   if (up === fromId) return target.parentId && target.parentId !== fromId ? target.parentId : "user";
   return up;
@@ -3941,15 +4984,32 @@ function flushDeliveries(session) {
   if (!session.loaded || session.status === "working" || session.status === "blocked") return;
   if (!session.deliverQueue.length) return;
   const queue = session.deliverQueue.splice(0);
-  const explicit = [...queue].reverse().find((item) => item.initiator && item.initiator !== "user");
-  const initiator = explicit ? explicit.initiator : queue[queue.length - 1].initiator;
-  const outgoingParts = queue.map((item) => composeMessageWithAttachments(item.text, item.attachments, item.imageSupport));
+  // Group turns carry their own routing context and timeline. Never blend one
+  // into an unrelated queued prompt: the merged answer could not be attributed
+  // honestly. Flush the ordered non-group prefix, or one group turn at a time.
+  let batch = queue;
+  let rest = [];
+  const firstGroup = queue.findIndex((item) => groupInitiatorId(item.initiator) !== undefined);
+  if (firstGroup === 0) {
+    const initiator = queue[0].initiator;
+    const end = queue.findIndex((item) => item.initiator !== initiator);
+    batch = end < 0 ? queue : queue.slice(0, end);
+    rest = end < 0 ? [] : queue.slice(end);
+  } else if (firstGroup > 0) {
+    batch = queue.slice(0, firstGroup);
+    rest = queue.slice(firstGroup);
+  }
+  const explicit = [...batch].reverse().find((item) => item.initiator && item.initiator !== "user");
+  const initiator = explicit ? explicit.initiator : batch[batch.length - 1].initiator;
+  const outgoingParts = batch.map((item) => composeMessageWithAttachments(item.text, item.attachments, item.imageSupport));
   const text = outgoingParts.map((part) => part.text).join("\n\n");
   const images = outgoingParts.flatMap((part) => part.images);
-  const causes = [...new Set(queue.flatMap((item) => item.causes ?? causesIn(item.text)))];
+  const causes = [...new Set(batch.flatMap((item) => item.causes ?? causesIn(item.text)))];
   if (!writePrompt(session, text, initiator, images, causes)) {
     // Restore — the exit's revive or a later delivery retries instead of losing it.
-    session.deliverQueue.push(...queue);
+    session.deliverQueue.push(...batch, ...rest);
+  } else if (rest.length) {
+    session.deliverQueue.unshift(...rest);
   }
   persistDeliveries(session);
 }
@@ -4192,7 +5252,7 @@ function startPersonaForEvent(trigger, personaId) {
     driver: agent.driver,
     cwd: dir,
     initiator: "user",
-    runtimeMode: eventMode(trigger, DEFAULT_SPAWN_MODE, agent),
+    runtimeMode: eventMode(trigger, trigger.target?.runtimeMode ?? DEFAULT_SPAWN_MODE, agent),
     binaryPath: agent.binaryPath ?? config.overrides?.[agent.id]?.binaryPath,
     extraArgs: agent.extraArgs ?? config.overrides?.[agent.id]?.extraArgs,
     customAgent: agent.customAgent ?? config.customAgents?.find((c) => c.id === agent.id),
@@ -4294,6 +5354,65 @@ const triggerEngine = createTriggerEngine({
   webhookUrls,
   onChange: onTriggersChanged,
 });
+
+
+function wechatAttachmentPlan(attachments) {
+  if (!Array.isArray(attachments) || attachments.length === 0) return undefined;
+  const plan = { images: [], files: [] };
+  for (const item of attachments) {
+    if (!item || typeof item.path !== "string" || !item.path) continue;
+    let bytes;
+    try {
+      bytes = fs.statSync(item.path).size;
+    } catch {}
+    const wire = {
+      path: item.path,
+      ...(typeof item.name === "string" && item.name ? { name: item.name } : {}),
+      ...(typeof item.mimeType === "string" && item.mimeType ? { mimeType: item.mimeType } : {}),
+      ...(typeof bytes === "number" ? { bytes } : {}),
+    };
+    if (String(item.mimeType || "").startsWith("image/")) plan.images.push({ ...wire, kind: "image" });
+    else plan.files.push({ ...wire, kind: "file" });
+  }
+  return plan.images.length || plan.files.length ? plan : undefined;
+}
+
+let wechatStatusCache = { status: "unlinked" };
+
+function scopedWechatStatus(status, conn) {
+  const scoped = { ...(status || {}) };
+  if (conn?.clientScope === CLIENT_SCOPE_READ_ONLY) {
+    delete scoped.pairingCode;
+    delete scoped.pairingExpiresAt;
+    delete scoped.pairingRotation;
+  }
+  return scoped;
+}
+
+function broadcastWechatStatus(status) {
+  wechatStatusCache = status || { status: "unlinked" };
+  for (const conn of controlClients) send(conn, { type: "wechat_status", ...scopedWechatStatus(wechatStatusCache, conn) });
+}
+
+const weixinChannel = createWeixinChannel({
+  home,
+  baseUrl: process.env.PIPI_WEIXIN_BASE_URL || undefined,
+  cdnUrl: process.env.PIPI_WEIXIN_CDN_URL || undefined,
+  deliver: async (message) => {
+    const target = [...sessions.values()].find(
+      (s) => s.persona && (s.personaId || DEFAULT_PERSONA_ID) === message.personaId,
+    );
+    if (!target || typeof message.peerId !== "string" || !message.peerId) return;
+    const attachments = wechatAttachmentPlan(message.attachments);
+    const imageSupport = attachments?.images?.length ? await resolveImageSupport(target) : undefined;
+    await deliverMessage(target, message.text, `wechat:${message.peerId}`, attachments, imageSupport);
+  },
+  onStatusChange: (status) => broadcastWechatStatus(status),
+});
+weixinChannel.loadState().then(async () => {
+  broadcastWechatStatus(await weixinChannel.getStatus());
+  if (weixinChannel.getOutboundHook()) weixinChannel.startPolling();
+}).catch(() => {});
 
 /** What a caller may ask of a trigger: an agent never grants one more than it holds itself. */
 function triggerInput(caller, args, previous) {
@@ -4460,13 +5579,20 @@ const SESSION_TOOLS = [
   },
   {
     name: "session_send",
-    description: "Send a message to a session (by `session` id or Super Agent `personaId`). A working session queues it; an idle one takes it as follow-up; a finished, interrupted, or not-yet-started Super Agent is revived/awakened and continues. `attachments` forwards original local screenshots/files without re-describing them; the result warns when a text-only target receives images as paths only.",
+    description: "Send a message to a session (by `session` id or Super Agent `personaId`). A working session queues it; an idle one takes it as follow-up; a finished, interrupted, or not-yet-started Super Agent is revived/awakened and continues. `attachments` forwards original local screenshots/files without re-describing them; the result warns when a text-only target receives images as paths only. When `dialogId` is supplied, the call instead answers that pending dialog on one of your descendant sessions.",
     inputSchema: {
       type: "object",
       properties: {
         session: { type: "string", description: "Session id (optional when `personaId` is supplied)." },
         personaId: { type: "string", description: "Optional Super Agent id (e.g. 'default' or 'nova') to message directly; wakes the Super Agent automatically if it has not started yet." },
-        message: { type: "string", description: "The follow-up to send; may be empty only when attachments are supplied." },
+        message: { type: "string", description: "The follow-up to send; may be empty only when attachments are supplied. Optional when dialogId is supplied; without answer/cancelled it is used as the dialog answer." },
+        dialogId: { type: "string", description: "Pending dialog id to answer instead of sending a message. Only ancestor sessions or the full control plane may answer it." },
+        answer: {
+          type: ["string", "boolean"],
+          description:
+            "Dialog answer: a select option/value/label or 1-based number, a confirm boolean or yes/true/allow/no/false/deny, input/editor text, or a form answer (single-field scalar, or a JSON object string keyed by field id).",
+        },
+        cancelled: { type: "boolean", description: "Cancel/refuse the pending dialog instead of answering it." },
         attachments: {
           type: "array",
           items: { type: "string" },
@@ -4475,7 +5601,6 @@ const SESSION_TOOLS = [
         },
         steer: { type: "boolean", description: "Deliver mid-run as steering instead of queueing for after the turn." },
       },
-      required: ["message"],
     },
   },
   {
@@ -4596,6 +5721,33 @@ const SESSION_TOOLS = [
     },
   },
   {
+    name: "memory",
+    description: "SQL-first long-term memory and indexed conversation/group history. Use action schema to inspect the tables, search for hybrid semantic-ish lookup, sql for one bounded read-only SELECT/WITH/EXPLAIN query, remember to create/update a structured memory, and forget to archive or hard-delete one.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["schema", "sql", "search", "remember", "forget"], description: "What to do." },
+        query: { type: "string", description: "search: text to find across memories and indexed session/group messages." },
+        sql: { type: "string", description: "sql: exactly one read-only SELECT, WITH, EXPLAIN, or PRAGMA table_info statement." },
+        params: { type: "array", description: "sql: optional positional bind parameters (null, string, finite number, or boolean)." },
+        id: { type: "string", description: "remember: existing memory id to update; forget: memory id to archive/delete." },
+        title: { type: "string", description: "remember: short memory title." },
+        content: { type: "string", description: "remember: memory body." },
+        kind: { type: "string", enum: ["preference", "decision", "fact", "thread", "person"], description: "remember: memory kind (default fact)." },
+        scope: { type: "string", enum: ["global", "persona", "project"], description: "remember: visibility scope (default persona)." },
+        project: { type: "string", description: "Optional project path/key for project-scoped memories and searches." },
+        tags: { type: "array", items: { type: "string" }, description: "remember: optional tags." },
+        pinned: { type: "boolean", description: "remember: pin into future Super Agent openings (bounded to 4 KB total)." },
+        hard: { type: "boolean", description: "forget: permanently delete instead of the default soft archive." },
+        personaId: { type: "string", description: "Optional Super Agent id; defaults to the calling session's owning Super Agent, then default." },
+        limit: { type: "number", description: "search/sql row limit (bounded)." },
+        includeMessages: { type: "boolean", description: "search: include indexed session/group messages (default true)." },
+      },
+      required: ["action"],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "automations",
     description: "Manage token-free watches that wake sessions when something happens. Use action help for exact source recipes; watching, filtering and dedup run without a model.",
     inputSchema: {
@@ -4672,6 +5824,7 @@ const TOOL_ANNOTATIONS = {
   persona_create: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   persona_update: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
   present_files: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  memory: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   automations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   event_emit: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
 };
@@ -4681,7 +5834,7 @@ for (const tool of SESSION_TOOLS) {
 }
 
 const CODING_SESSION_TOOL_NAMES = ["devices_list", "agents_list", "workspaces_list", "sessions_list", "session_read", "session_send", "session_start", "session_stop", "present_files", "event_emit"];
-const PERSONA_SESSION_TOOL_NAMES = ["devices_list", "agents_list", "workspaces_list", "sessions_list", "session_read", "session_send", "session_start", "session_stop", "present_files", "message_edit", "persona_create", "persona_update", "automations", "event_emit"];
+const PERSONA_SESSION_TOOL_NAMES = ["devices_list", "agents_list", "workspaces_list", "sessions_list", "session_read", "session_send", "session_start", "session_stop", "present_files", "memory", "message_edit", "persona_create", "persona_update", "automations", "event_emit"];
 
 function visibleSessionTools(caller) {
   if (!config.allowAgentTools) return [];
@@ -4852,7 +6005,7 @@ const IMAGE_ATTACHMENT_MIME = new Map([
   [".webp", "image/webp"],
   [".gif", "image/gif"],
 ]);
-const IMAGE_TRANSPORT_DRIVERS = new Set(["pi", "claude", "acp"]);
+const IMAGE_TRANSPORT_DRIVERS = new Set(["pi", "claude", "acp", "codex"]);
 
 const materializeMediaCache = (data, mimeType) => materializeCachedMedia(MEDIA_CACHE_DIR, data, mimeType);
 
@@ -5129,6 +6282,15 @@ function checkScope(caller, target) {
   if (!target) return "no such session";
   if (!caller) return undefined; // user/external authority sees everything
   if (caller.id === target.id) return undefined;
+  // A member answering inside a group may hand off to another member persona.
+  // The exemption is deliberately narrower than `sendScope: all`: it never
+  // reaches ordinary user sessions or personas outside that one roster.
+  const groupCtx = activeGroupTurn(caller);
+  if (groupCtx && target.persona === true) {
+    const group = getGroup(groupStore, groupCtx.groupId);
+    const targetPersonaId = target.personaId || DEFAULT_PERSONA_ID;
+    if (group?.memberPersonaIds.includes(targetPersonaId)) return undefined;
+  }
   if (config.sendScope === "children" && !isDescendant(target, caller.id)) {
     return `session_send is limited to sessions you started (sendScope: children)`;
   }
@@ -5236,6 +6398,18 @@ function choosePersonaCoat(preference, explicit) {
   return ASSIGNABLE_PERSONA_COATS[personaHash(`every-coat:${key}`) % ASSIGNABLE_PERSONA_COATS.length] || "ginger";
 }
 
+function preferredUnusedPersonaCoat(preferred, fallbackPreference) {
+  if (!PERSONA_COATS.includes(preferred)) return choosePersonaCoat(fallbackPreference);
+  const used = new Set([...sessions.values()].filter((s) => s.persona).map(resolvedPersonaCoat));
+  if (!used.has(preferred)) return preferred;
+  const start = Math.max(0, ASSIGNABLE_PERSONA_COATS.indexOf(preferred));
+  for (let index = 0; index < ASSIGNABLE_PERSONA_COATS.length; index++) {
+    const coat = ASSIGNABLE_PERSONA_COATS[(start + index) % ASSIGNABLE_PERSONA_COATS.length];
+    if (!used.has(coat)) return coat;
+  }
+  return choosePersonaCoat(fallbackPreference);
+}
+
 function freshPersonaId(display) {
   const base = display.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^[-.]+|[-.]+$/g, "").slice(0, 32) || "persona";
   const root = base === "pip" || base === "default" ? "persona" : base;
@@ -5272,9 +6446,10 @@ function normalizePersonaChoice(agent, args) {
   const choice = {};
   const model = normalizePersonaModel(agent, args.model);
   if (model) choice.model = model;
-  if (args.thinking !== undefined) {
-    const thinking = String(args.thinking || "").trim();
-    if (!PERSONA_THINKING_LEVELS.has(thinking)) throw new Error(`unknown thinking level "${args.thinking}"`);
+  const rawThinking = args.thinking ?? args.thinkingLevel;
+  if (rawThinking !== undefined) {
+    const thinking = String(rawThinking || "").trim();
+    if (!PERSONA_THINKING_LEVELS.has(thinking)) throw new Error(`unknown thinking level "${rawThinking}"`);
     choice.thinkingLevel = thinking;
   }
   if (args.modelConfigs !== undefined) {
@@ -5316,6 +6491,8 @@ function personaSummaryFields(session, info) {
     personaId: info.personaId,
     ...(info.coat ? { coat: info.coat } : {}),
     ...(info.description ? { description: info.description } : {}),
+    ...(typeof session.presetId === "string" && session.presetId ? { presetId: session.presetId } : {}),
+    ...(typeof session.rosterCapability === "string" && session.rosterCapability ? { rosterCapability: session.rosterCapability } : {}),
     hasAvatar: Boolean(info.avatar),
     ...(info.lastPreview ? { lastPreview: info.lastPreview } : {}),
     activeSubtasks: sub.activeSubtasks,
@@ -5369,6 +6546,8 @@ function ensurePersonaSession(rawPersonaId, options = {}) {
     runtimeMode: fitAgentModes(options.runtimeMode ?? "full-access", agent.supportedRuntimeModes),
     initialChoice: manifest?.choice && typeof manifest.choice === "object" ? manifest.choice : undefined,
     importedFrom: manifest?.importedFrom && typeof manifest.importedFrom === "object" ? manifest.importedFrom : undefined,
+    presetId: typeof manifest?.presetId === "string" && PRESET_IDS.includes(manifest.presetId) ? manifest.presetId : undefined,
+    rosterCapability: typeof manifest?.rosterCapability === "string" ? manifest.rosterCapability : undefined,
     binaryPath: agent.binaryPath ?? config.overrides?.[agent.id]?.binaryPath,
     extraArgs: agent.extraArgs ?? config.overrides?.[agent.id]?.extraArgs,
     customAgent: agent.customAgent ?? config.customAgents?.find((c) => c.id === agent.id),
@@ -5713,6 +6892,7 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
       if (!target) throw new Error(rawPersona && !rawSession ? `no such Super Agent "${rawPersona}"` : "no such session");
       const info = sessionInfo(target);
       const extra = {};
+      if (target.pendingDialogs.size > 0) extra.pendingDialogs = pendingDialogsInfo(target, caller);
       let anyTruncated = false;
       if (target.worktree?.path) {
         const diff = await worktreeDiff(target.worktree.path).catch(() => undefined);
@@ -5761,16 +6941,35 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
       }
       const scoped = checkScope(caller, target);
       if (scoped) throw new Error(scoped);
+      const dialogId = typeof args.dialogId === "string" ? args.dialogId.trim() : "";
+      if (dialogId) return answerPendingDialogFromTool(caller, target, args, dialogId);
+      if (args.answer !== undefined || args.cancelled !== undefined) throw new Error("answer and cancelled require dialogId");
       const attachments = await prepareAttachments(args.attachments, caller?.cwd || target.cwd);
       const hasAttachments = !!(attachments?.images?.length || attachments?.files?.length);
-      if (!args.message?.trim() && !hasAttachments) throw new Error("message is empty");
+      if (!args.message?.trim() && !hasAttachments) throw new Error("message or dialogId is required");
       const imageSupport = hasAttachments ? await resolveImageSupport(target) : undefined;
       if (caller) {
         const pairError = pairExchangeError(caller, target);
         if (pairError) throw new Error(pairError);
       }
+      const callerGroupCtx = caller ? activeGroupTurn(caller) : undefined;
+      const targetPersonaId = target.persona === true ? target.personaId || DEFAULT_PERSONA_ID : undefined;
+      let groupHandoff;
+      if (callerGroupCtx && targetPersonaId) {
+        const group = getGroup(groupStore, callerGroupCtx.groupId);
+        if (group && group.memberPersonaIds.includes(targetPersonaId)) {
+          const nextHop = callerGroupCtx.hop + 1;
+          if (nextHop > MAX_HOPS) throw new Error(`group handoff exceeded max hops (${MAX_HOPS})`);
+          args.message = buildGroupRosterContext(group, nextHop, args.message || "", "Handoff message");
+          trackGroupTurn(target, group.id, targetPersonaId, nextHop);
+          groupHandoff = group;
+        }
+      }
       const sender = caller?.id ?? "user";
-      target.upstreamInitiator = sender;
+      const upwardReport = caller ? isDescendant(caller, target.id) : false;
+      const deliveryInitiator = groupHandoff ? groupInitiator(groupHandoff.id) : upwardReport ? returnInitiatorFor(target, caller.id) : sender;
+      if (groupHandoff) target.upstreamInitiator = "user";
+      else if (isRootPersonaSession(target)) target.upstreamInitiator = "user";
       const text = envelope(caller ?? { id: "user", title: "you", agentName: "you" }, args.message || "", caller?.status ?? "idle");
       const receipt = attachmentReceipt(attachments, imageSupport);
       const targetMeta = {
@@ -5782,10 +6981,11 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
       };
       if (args.steer && (target.status === "working" || target.status === "blocked")) {
         const outgoing = composeMessageWithAttachments(text, attachments, imageSupport);
+        const promptId = `${INTERNAL_PREFIX}p${++internalSeq}`;
         const sent = writeLine(
           target,
           JSON.stringify({
-            id: `${INTERNAL_PREFIX}p${++internalSeq}`,
+            id: promptId,
             type: "prompt",
             message: outgoing.text,
             streamingBehavior: "steer",
@@ -5793,11 +6993,12 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
           }),
         );
         if (!sent) throw new Error(`${target.title} is not loaded`);
-        // The steered turn answers to whoever steered it.
-        target.initiator = sender;
+        target.pendingPrompts?.add(promptId);
+        // The steered turn answers to whoever steered it (or to its group timeline).
+        target.initiator = deliveryInitiator;
         return { ...targetMeta, steered: true, ...receipt };
       }
-      const delivery = deliverMessage(target, text, sender, attachments, imageSupport);
+      const delivery = deliverMessage(target, text, deliveryInitiator, attachments, imageSupport);
       return { ...targetMeta, queued: delivery !== false, delivery: delivery || "delivered", ...receipt };
     }
     case "session_start": {
@@ -6033,6 +7234,8 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
       }
       return payload;
     }
+    case "memory":
+      return callMemoryTool(caller, args);
     case "automations":
       return callAutomationsTool(caller, args);
     case "event_emit":
@@ -6535,6 +7738,292 @@ async function discoverBotsRpc(refresh = false) {
   return bots;
 }
 
+function probeCommand(binary, args, { cwd, timeoutMs = 900 } = {}) {
+  const resolved = resolveBinary(binary);
+  if (!resolved) return Promise.resolve({ installed: false });
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawnBinary(resolved, args, {
+        cwd,
+        env: childEnv(),
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
+    } catch (error) {
+      resolve({ installed: true, error: error instanceof Error ? error.message : String(error) });
+      return;
+    }
+    let stdout = "";
+    let stderr = "";
+    let done = false;
+    const finish = (result) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve({ installed: true, stdout, stderr, ...result });
+    };
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {}
+      finish({ timedOut: true, error: "probe timed out" });
+    }, timeoutMs);
+    timer.unref?.();
+    child.stdout?.on("data", (chunk) => {
+      if (stdout.length < 32 * 1024) stdout += chunk.toString("utf8");
+    });
+    child.stderr?.on("data", (chunk) => {
+      if (stderr.length < 32 * 1024) stderr += chunk.toString("utf8");
+    });
+    child.on("error", (error) => finish({ error: error.message }));
+    child.on("close", (code) => finish({ exitCode: code ?? -1 }));
+  });
+}
+
+function parseGhAuthStatus(output) {
+  const match = /Logged in to\s+([^\s]+)\s+account\s+([^\s(]+)/i.exec(output);
+  const authenticated = /Logged in to/i.test(output) && !/not logged/i.test(output);
+  return { authenticated, ...(match ? { host: match[1], account: match[2] } : {}) };
+}
+
+const redactGitRemoteUrl = (value) => String(value ?? "").replace(/^([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^/@\s]+@/, "$1");
+
+/**
+ * Read-only dependency facts for a preset card. Every command is parallel and
+ * individually bounded well under the RPC's 1.5s budget; no credential file is
+ * opened and `gh` is only asked for its non-secret auth status.
+ */
+async function presetProbeRpc(input = {}, conn = undefined) {
+  const workspaceRaw = typeof input.workspace === "string" ? input.workspace.trim() : "";
+  let workspace;
+  if (workspaceRaw) {
+    try {
+      workspace = normalizeLocalPathInput(workspaceRaw);
+    } catch {
+      workspace = path.resolve(workspaceRaw);
+    }
+  }
+  const workspaceExists = workspace ? fs.existsSync(workspace) && fs.statSync(workspace).isDirectory() : false;
+  const ghCommand = probeCommand("gh", ["auth", "status"], { timeoutMs: 900 });
+  const gitBinary = resolveBinary("git");
+  const gitInside = gitBinary && workspaceExists ? probeCommand("git", ["rev-parse", "--is-inside-work-tree", "--show-toplevel"], { cwd: workspace, timeoutMs: 650 }) : Promise.resolve(undefined);
+  const gh = await ghCommand;
+  const ghOutput = `${gh.stdout ?? ""}\n${gh.stderr ?? ""}`;
+  const ghAuth = gh.installed ? parseGhAuthStatus(ghOutput) : { authenticated: false };
+  const gitBase = { installed: Boolean(gitBinary) };
+  let git = { ...gitBase };
+  const inside = await gitInside;
+  if (inside) {
+    const lines = String(inside.stdout ?? "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    const isRepository = inside.exitCode === 0 && lines[0] === "true";
+    git = {
+      ...git,
+      isRepository,
+      ...(isRepository && lines[1] ? { root: lines[1] } : {}),
+      ...(inside.error && !isRepository ? { error: inside.error } : {}),
+    };
+    if (isRepository) {
+      const remote = await probeCommand("git", ["remote", "get-url", "origin"], { cwd: workspace, timeoutMs: 500 });
+      const remoteUrl = remote.exitCode === 0 ? String(remote.stdout ?? "").trim() : "";
+      const repo = githubRepoFromRemoteUrl(remoteUrl);
+      if (remoteUrl) git.remoteUrl = redactGitRemoteUrl(remoteUrl);
+      if (repo) git.repo = repo;
+    }
+  } else if (workspaceRaw) {
+    git.isRepository = false;
+    if (!workspaceExists) git.error = "workspace does not exist";
+  }
+  const agents = config.agents
+    .filter((agent) => agent && typeof agent.id === "string")
+    .map((agent) => ({
+      id: agent.id,
+      name: agent.name || agent.id,
+      driver: agent.driver || agent.id,
+      available: agentUsable(agent),
+      supportsTools: supportsTools(agent.driver),
+    }));
+  return {
+    ...(typeof input.presetId === "string" && input.presetId ? { presetId: input.presetId } : {}),
+    ...(workspace ? { workspace } : {}),
+    git,
+    gh: {
+      installed: gh.installed === true,
+      authenticated: ghAuth.authenticated === true,
+      ...(ghAuth.account ? { account: ghAuth.account } : {}),
+      ...(ghAuth.host ? { host: ghAuth.host } : {}),
+      ...(gh.error && !ghAuth.authenticated ? { error: gh.error } : {}),
+    },
+    agents,
+    wechat: scopedWechatStatus(await weixinChannel.getStatus(), conn),
+    flags: { groupBeta: false },
+  };
+}
+
+/**
+ * Atomically adopts one built-in preset: persona notes, one lazy registry
+ * record, and starter automations that can only ever wake that exact persona on
+ * the adopted engine/mode. Partial failure removes everything it created.
+ */
+async function personaAdoptPresetRpc(input = {}) {
+  const presetId = typeof input.presetId === "string" ? input.presetId.trim() : "";
+  const preset = presetDefinition(presetId);
+  if (!preset) throw new Error(`unknown or unavailable preset "${presetId}"`);
+  const configInput = input.config && typeof input.config === "object" && !Array.isArray(input.config) ? input.config : {};
+  const workspaceRaw = typeof configInput.workspace === "string" ? configInput.workspace.trim() : "";
+  const needsWorkspace = presetId === "repo-auditor";
+  if (needsWorkspace && !workspaceRaw) throw new Error("workspace is required");
+  let workspace;
+  if (workspaceRaw) {
+    try {
+      workspace = normalizeLocalPathInput(workspaceRaw);
+    } catch {
+      workspace = path.resolve(workspaceRaw);
+    }
+    const stat = fs.existsSync(workspace) ? fs.statSync(workspace) : undefined;
+    if (!stat?.isDirectory()) throw new Error(`the workspace ${workspace} does not exist`);
+  }
+  const probe = await presetProbeRpc({ presetId, ...(workspace ? { workspace } : {}) });
+  const rawRepo = typeof configInput.githubRepo === "string" ? configInput.githubRepo.trim() : "";
+  const explicitRepo = normalizeGitHubRepo(rawRepo);
+  if (rawRepo && !explicitRepo) throw new Error("choose a GitHub repository (owner/repo)");
+  const githubRepo = explicitRepo ?? normalizeGitHubRepo(probe.git.repo);
+  if (presetId === "github-steward" && !githubRepo) throw new Error("choose a GitHub repository (owner/repo)");
+
+  let docsFolder;
+  if (presetId === "docs-notes") {
+    // Standalone daemon homes are their own data root; installed/development
+    // daemon homes sit one level below the app's real data directory.
+    const defaultDocsFolder = path.join(mobileBetaDataDirForDaemonHome(home), "docs");
+    const rawDocsFolder = typeof configInput.docsFolder === "string" ? configInput.docsFolder.trim() : "";
+    if (rawDocsFolder) {
+      try {
+        docsFolder = normalizeLocalPathInput(rawDocsFolder);
+      } catch {
+        docsFolder = path.resolve(rawDocsFolder);
+      }
+      // The gallery seeds the built-in library as a concrete path. That is still
+      // the default, so first-run adoption creates it instead of demanding a
+      // folder that the docs surface itself would have created lazily.
+      if (path.resolve(docsFolder) === path.resolve(defaultDocsFolder)) fs.mkdirSync(docsFolder, { recursive: true });
+      const stat = fs.existsSync(docsFolder) ? fs.statSync(docsFolder) : undefined;
+      if (!stat?.isDirectory()) throw new Error(`the docs folder ${docsFolder} does not exist`);
+    } else {
+      docsFolder = defaultDocsFolder;
+      fs.mkdirSync(docsFolder, { recursive: true });
+    }
+  }
+
+  let topicPacks;
+  let customRssUrl;
+  if (presetId === "tech-radar") {
+    const validPacks = new Set(RADAR_TOPIC_PACKS.map((pack) => pack.id));
+    topicPacks = Array.isArray(configInput.topicPacks) ? [...new Set(configInput.topicPacks.filter((key) => typeof key === "string" && validPacks.has(key)))] : RADAR_TOPIC_PACKS.map((pack) => pack.id);
+    const rawFeed = typeof configInput.customRssUrl === "string" ? configInput.customRssUrl.trim() : "";
+    customRssUrl = normalizeRssUrl(rawFeed);
+    if (rawFeed && !customRssUrl) throw new Error("choose a valid http(s) RSS or Atom feed URL");
+    if (!topicPacks.length && !customRssUrl) throw new Error("choose at least one radar feed");
+  }
+
+  const context = { workspace, githubRepo, docsFolder, topicPacks, customRssUrl, probe };
+  const artifacts = buildPresetArtifacts(presetId, context);
+
+  const roster = config.agents.filter((agent) => agentUsable(agent) && supportsTools(agent.driver));
+  const wantedAgent = typeof input.agentId === "string" && input.agentId.trim() ? input.agentId.trim() : undefined;
+  const agent = wantedAgent ? roster.find((candidate) => candidate.id === wantedAgent) : roster[0];
+  if (!agent) throw new Error(wantedAgent ? `agent "${wantedAgent}" is not available` : "no tool-capable agent is available");
+  let choice;
+  try {
+    const choiceInput = { ...input };
+    if (choiceInput.thinking === undefined && preset.recommendedThinking) choiceInput.thinking = preset.recommendedThinking;
+    choice = normalizePersonaChoice(agent, choiceInput);
+  } catch {
+    choice = undefined;
+  }
+  const requestedMode = typeof input.runtimeMode === "string" && isRuntimeMode(input.runtimeMode) ? input.runtimeMode : preset.recommendedRuntimeMode;
+  const runtimeMode = fitAgentModes(requestedMode, agent.supportedRuntimeModes);
+  const display = cleanPersonaName(input.name) || presetId;
+  const description = typeof input.description === "string" && input.description.trim() ? input.description.trim().slice(0, 300) : undefined;
+  const personaId = freshPersonaId(presetId);
+  const personaDir = personaDirFor(personaId);
+  const createdTriggerIds = [];
+  let session;
+  try {
+    ensurePersonaDir(personaDir, {
+      name: display,
+      description,
+      personaBody: artifacts.personaBody,
+      memoryBody: artifacts.memoryBody,
+    });
+    session = createSession({
+      title: display,
+      titleLocked: true,
+      persona: true,
+      personaId,
+      coat: input.coat !== undefined ? choosePersonaCoat(personaId, input.coat) : preferredUnusedPersonaCoat(preset.preferredCoat, personaId),
+      description,
+      agentId: agent.id,
+      agentName: agent.name,
+      driver: agent.driver,
+      cwd: personaDir,
+      initiator: "user",
+      upstreamInitiator: "user",
+      runtimeMode,
+      initialChoice: choice,
+      presetId,
+      rosterCapability: artifacts.rosterCapability,
+      binaryPath: agent.binaryPath ?? config.overrides?.[agent.id]?.binaryPath,
+      extraArgs: agent.extraArgs ?? config.overrides?.[agent.id]?.extraArgs,
+      customAgent: agent.customAgent ?? config.customAgents?.find((candidate) => candidate.id === agent.id),
+    });
+    writePersonaManifest(session);
+    const selected = Array.isArray(input.selectedTriggerKeys)
+      ? new Set(input.selectedTriggerKeys.filter((key) => typeof key === "string"))
+      : undefined;
+    const triggerTitles = input.triggerTitles && typeof input.triggerTitles === "object" && !Array.isArray(input.triggerTitles) ? input.triggerTitles : {};
+    for (const starter of artifacts.triggers) {
+      if (selected && !selected.has(starter.key)) continue;
+      const localizedTitle = typeof triggerTitles[starter.key] === "string" ? triggerTitles[starter.key].trim() : "";
+      const starterName = localizedTitle ? localizedTitle.slice(0, 120) : starter.name;
+      const created = triggerEngine.create({
+        name: `${display}: ${starterName}`,
+        source: starter.source,
+        prompt: starter.prompt,
+        target: { type: "persona", personaId, agent: agent.id, runtimeMode },
+        ...(starter.guard ? { guard: starter.guard } : {}),
+        ...(starter.skipIfBusy !== undefined ? { skipIfBusy: starter.skipIfBusy } : {}),
+        ...(starter.missedPolicy ? { missedPolicy: starter.missedPolicy } : {}),
+        enabled: true,
+      });
+      createdTriggerIds.push(created.id);
+    }
+    if (presetId === "wechat-companion") {
+      await weixinChannel.bindPersona(personaId);
+    }
+    return {
+      session: sessionInfo(session),
+      triggers: createdTriggerIds.map((triggerId) => triggerEngine.view(triggerEngine.find(triggerId), { secrets: false })),
+      kickoffPrompt: artifacts.kickoffPrompt,
+      probe,
+    };
+  } catch (error) {
+    for (const triggerId of createdTriggerIds.splice(0)) {
+      try {
+        triggerEngine.remove(triggerId);
+      } catch {}
+    }
+    if (session) {
+      try {
+        removeSessionRecord(session);
+      } catch {}
+    }
+    try {
+      if (isPersonaDir(personaDir) && personaDir !== PERSONA_DIR) fs.rmSync(personaDir, { recursive: true, force: true });
+    } catch {}
+    throw error;
+  }
+}
+
 /**
  * Imports one external bot as a new Super Agent: notes on disk, a lazy registry
  * record (`loaded: false`, nothing spawned), and `importedFrom` for idempotency.
@@ -6933,6 +8422,7 @@ function websocketUpgrade(req, socket, head) {
 // ── Control channel (TCP NDJSON) ─────────────────────────────────────────────
 
 const controlClients = new Set();
+const pendingControlConnections = new Set();
 let controlPort = 0;
 
 function sendRaw(conn, text) {
@@ -7103,6 +8593,150 @@ async function readFull(handle, buffer, length, position) {
   return total;
 }
 
+const MAX_TAIL_BYTES = 4 * 1024 * 1024;
+const LARGE_INLINE_BYTES = 64 * 1024;
+
+async function readRange(handle, start, end) {
+  const buf = Buffer.allocUnsafe(end - start);
+  const got = await readFull(handle, buf, buf.length, start);
+  return buf.subarray(0, got);
+}
+
+async function previousLineStart(handle, start, floor) {
+  while (start > floor) {
+    const before = Math.max(floor, start - 64 * 1024);
+    const buf = await readRange(handle, before, start);
+    const lf = buf.lastIndexOf(10);
+    if (lf !== -1) return before + lf + 1;
+    start = before;
+  }
+  return floor;
+}
+
+async function externalizeTailMedia(block) {
+  if (!block || typeof block !== "object") return false;
+  let changed = false;
+  const mime = block.mimeType ?? block.media_type;
+  if (mime || block.type === "base64") {
+    for (const key of ["data", "blob"]) {
+      if (typeof block[key] !== "string" || block[key].length < LARGE_INLINE_BYTES) continue;
+      const cached = await materializeMediaCache(block[key], mime);
+      if (block.type === "audio" || block.type === "resource") {
+        block.type = "resource";
+        block.uri = cached.path;
+      } else {
+        block.cachePath = cached.path;
+      }
+      delete block[key];
+      changed = true;
+    }
+  }
+  for (const child of Object.values(block)) {
+    if (child && typeof child === "object" && await externalizeTailMedia(child)) changed = true;
+  }
+  return changed;
+}
+
+/** Project complete media lines only; pagination offsets always describe the original bytes, never the projection. */
+async function tailPage(handle, headEnd, end, eof, maxBytes, seekTurn = false, minTurns = 1) {
+  async function readWindow(windowEnd, expandCut) {
+    let start = windowEnd - Math.min(maxBytes, Math.max(0, windowEnd - headEnd));
+    let buf = await readRange(handle, start, windowEnd);
+    const endOffsetBytes = start + buf.length;
+    const firstLf = buf.indexOf(10);
+    const startsAtLine = start <= headEnd || (await readRange(handle, start - 1, start))[0] === 10;
+    let lineStart = startsAtLine ? start : firstLf < 0 ? endOffsetBytes : start + firstLf + 1;
+    let expanded = false;
+    if (!startsAtLine && buf.length && (firstLf >= 0 || endOffsetBytes === eof)) {
+      const before = await previousLineStart(handle, start, headEnd);
+      const lineEnd = firstLf < 0 ? endOffsetBytes : start + firstLf;
+      if (expandCut || lineEnd - before >= MAX_TAIL_BYTES || (lineEnd - before > maxBytes && maxBytes >= LARGE_INLINE_BYTES)) {
+        const missing = await readRange(handle, before, start);
+        if (missing.length !== start - before) throw new Error("transcript changed while paging");
+        buf = Buffer.concat([missing, buf]);
+        start = lineStart = before;
+        expanded = true;
+      }
+    }
+    const ranges = [];
+    let shortened = false;
+    let projectedBytes = 0;
+    let completeLines = 0;
+    for (let at = 0; at < buf.length;) {
+      const lf = buf.indexOf(10, at);
+      const next = lf < 0 ? buf.length : lf;
+      const bytes = buf.subarray(at, next);
+      let text = bytes.toString("utf8");
+      if (bytes.length >= LARGE_INLINE_BYTES && start + at >= lineStart && (lf >= 0 || endOffsetBytes === eof) &&
+          (text.includes('"data"') || text.includes('"blob"'))) {
+        let entry;
+        try { entry = JSON.parse(text); } catch {
+          // A malformed historical line (or a live writer mid-append) is not a
+          // paging failure; leave its bytes untouched and let the session parser
+          // tolerate it exactly like a full-file read does.
+        }
+        if (entry && await externalizeTailMedia(entry)) {
+          text = JSON.stringify(entry);
+          shortened = true;
+        }
+      }
+      if (lf >= 0) completeLines++;
+      const projected = lf < 0 ? text : text + "\n";
+      projectedBytes += Buffer.byteLength(projected, "utf8");
+      ranges.push({ text: projected, bytes: bytes.length });
+      at = next + 1;
+    }
+    const messages = ranges.map(({ text }) => {
+      if (!text.trim()) return undefined;
+      try { return JSON.parse(text).message; } catch {
+        return undefined;
+      }
+    });
+    const boundaries = messages.reduce((count, _, i) => count + (isCanonicalTurnBoundary(messages, i) ? 1 : 0), 0);
+    return { ranges, shortened, start, lineStart, endOffsetBytes, expanded, projectedBytes, boundaries, completeLines };
+  }
+
+  const chunks = [];
+  let cursor = end;
+  let projectedBytes = 0;
+  let boundaries = 0;
+  let completeLines = 0;
+  const needed = Math.max(1, minTurns);
+  for (;;) {
+    const chunk = await readWindow(cursor, chunks.length > 0 || seekTurn);
+    chunks.unshift(chunk);
+    projectedBytes += chunk.projectedBytes;
+    boundaries += chunk.boundaries;
+    completeLines += chunk.completeLines;
+    if (chunk.start <= headEnd) break;
+    if (!(chunk.expanded || seekTurn || minTurns > 1)) break;
+    if (boundaries >= needed) break;
+    // Never answer one RPC with an unbounded transcript: once a complete line is
+    // in hand, stop widening at the same 4 MiB projection ceiling used elsewhere.
+    if (projectedBytes >= MAX_TAIL_BYTES && completeLines > 0) break;
+    cursor = chunk.start;
+  }
+
+  // Chunk reads can overshoot the ceiling by up to one window. The newest suffix
+  // is authoritative, so discard older whole-line chunks until the projection is
+  // bounded while keeping at least the newest chunk intact.
+  while (projectedBytes > MAX_TAIL_BYTES && chunks.length > 1) {
+    const dropped = chunks.shift();
+    projectedBytes -= dropped.projectedBytes;
+    boundaries -= dropped.boundaries;
+    completeLines -= dropped.completeLines;
+  }
+
+  const first = chunks[0];
+  return {
+    ranges: chunks.flatMap((chunk) => chunk.ranges),
+    shortened: chunks.some((chunk) => chunk.shortened),
+    tailOffsetBytes: first.start,
+    lineStartBytes: first.lineStart,
+    endOffsetBytes: chunks.at(-1).endOffsetBytes,
+  };
+}
+
 /**
  * Opens a transcript for the tail read. `PIPI_TEST_TAIL_READ_CHUNK` wraps the
  * handle so every `pread` answers at most that many bytes — what a network or
@@ -7154,7 +8788,8 @@ async function controlOp(conn, msg) {
         respondError(conn, id, "not a session file");
         return;
       }
-      const maxBytes = Math.max(4096, Math.min(Number(msg.maxBytes) || 256 * 1024, 4 * 1024 * 1024));
+      const maxBytes = Math.max(4096, Math.min(Number(msg.maxBytes) || 256 * 1024, MAX_TAIL_BYTES));
+      const minTurns = Math.max(1, Math.min(Number(msg.minTurns) || 1, 200));
       await flushExternalFile(file);
       // Concurrent reads: a `FileHandle` keeps every byte of a 256 KB–4 MB tail
       // off the event loop, so other sessions keep streaming while this one pages.
@@ -7174,7 +8809,7 @@ async function controlOp(conn, msg) {
         const headRaw = headBuf.toString("utf8", 0, headBytes);
         const headNl = headRaw.indexOf("\n");
         if (headNl < 0) {
-          respond(conn, id, "read_file_tail", { headLine: headRaw, tailText: "", tailOffsetBytes: stat.size, totalBytes: stat.size, headEndBytes: stat.size, lineStartBytes: stat.size });
+          respond(conn, id, "read_file_tail", { headLine: headRaw, tailText: "", tailOffsetBytes: stat.size, totalBytes: stat.size, mtimeMs: stat.mtimeMs, headEndBytes: stat.size, lineStartBytes: stat.size });
           return;
         }
         const headLine = headRaw.slice(0, headNl);
@@ -7182,38 +8817,17 @@ async function controlOp(conn, msg) {
         // `endOffsetBytes` reads a window that ends before the file does: how a
         // long conversation pages further back without re-reading its tail.
         const endOffset = Number.isFinite(msg.endOffsetBytes) ? Math.max(0, Math.min(msg.endOffsetBytes, stat.size)) : stat.size;
-        const tailBytes = Math.min(maxBytes, Math.max(0, endOffset - headEnd));
-        const tailOffsetBytes = endOffset - tailBytes;
-        const tailBuf = Buffer.allocUnsafe(tailBytes);
-        const read = tailBytes ? await readFull(handle, tailBuf, tailBytes, tailOffsetBytes) : 0;
-        // Where this window really ends: the file may have been rewritten shorter
-        // since the stat, and reporting the stale end would page past a hole the
-        // client can never see.
-        const actualEndOffset = tailOffsetBytes + read;
-        // Where the window's first whole line begins. A window cut at an
-        // arbitrary byte holds one partial line first, and only this side knows
-        // its exact length: the client pages backward from `lineStartBytes`, so
-        // a line the window cut is never counted twice nor lost.
-        let startsAtLine = tailOffsetBytes === 0 || tailOffsetBytes === headEnd;
-        if (!startsAtLine && tailOffsetBytes > 0) {
-          const probe = Buffer.allocUnsafe(1);
-          const seen = (await handle.read(probe, 0, 1, tailOffsetBytes - 1)).bytesRead;
-          startsAtLine = seen === 1 && probe[0] === 0x0a;
-        }
-        const firstNl = read > 0 ? tailBuf.subarray(0, read).indexOf(0x0a) : -1;
-        const lineStartBytes = startsAtLine
-          ? tailOffsetBytes
-          : firstNl >= 0
-            ? tailOffsetBytes + firstNl + 1
-            : actualEndOffset;
+        const page = await tailPage(handle, headEnd, endOffset, stat.size, maxBytes, minTurns > 1, minTurns);
         respond(conn, id, "read_file_tail", {
           headLine,
-          tailText: tailBuf.toString("utf8", 0, read),
-          tailOffsetBytes,
+          tailText: page.ranges.map((line) => line.text).join(""),
+          tailOffsetBytes: page.tailOffsetBytes,
           totalBytes: stat.size,
-          endOffsetBytes: actualEndOffset,
+          mtimeMs: stat.mtimeMs,
+          endOffsetBytes: page.endOffsetBytes,
           headEndBytes: headEnd,
-          lineStartBytes,
+          lineStartBytes: page.lineStartBytes,
+          ...(page.shortened ? { lineBytes: page.ranges.map((line) => line.bytes) } : {}),
         });
       } catch (error) {
         respondError(conn, id, error instanceof Error ? error.message : String(error));
@@ -7328,7 +8942,7 @@ async function controlOp(conn, msg) {
         conn.viewingSessions.add(session.id);
         markTurnOutputSeen(session);
       }
-      respond(conn, id, "attached", { session: sessionInfo(session) });
+      respond(conn, id, "attached", { session: sessionInfo(session), ...(session.liveReplayOverflowed ? { liveReplayOverflowed: true } : {}) });
       // A session with real content is the best guess for the next fresh one. An untouched
       // blank draft stays cold until the person actually uses it or moves conversations.
       if (!isBlankDraftSession(session)) warmPoolSoon(spec);
@@ -7531,6 +9145,17 @@ async function controlOp(conn, msg) {
         // Record removal is last: the durable `session_remove` only exists once
         // the folder it describes is really gone.
         removeSessionRecord(session);
+        const wechat = await weixinChannel.getStatus();
+        if (wechat.boundPersonaId === personaId) await weixinChannel.unbindPersona(personaId);
+        clearGroupTurnsForPersona(personaId);
+        const { affected, deleted } = removePersonaFromAllGroups(groupStore, personaId);
+        for (const gid of affected) {
+          const g = getGroup(groupStore, gid);
+          if (g) broadcastGroupFrame("group_update", { group: g });
+        }
+        for (const gid of deleted) {
+          broadcastGroupFrame("group_deleted", { id: gid, groupId: gid });
+        }
         respond(conn, id, "ok", {});
       } catch (error) {
         respondError(conn, id, error.message);
@@ -7573,6 +9198,7 @@ async function controlOp(conn, msg) {
       if (session && isRuntimeMode(msg.mode)) {
         session.runtimeMode = minMode(ancestorCeiling(session), msg.mode);
         persist({ type: "session_update", id: session.id, info: { runtimeMode: session.runtimeMode } });
+        if (session.persona) writePersonaManifest(session);
         pushSession(session);
         // Propagate ceiling downward if any descendant now sits above its parent.
         for (const desc of descendantsOf(session)) {
@@ -7617,6 +9243,82 @@ async function controlOp(conn, msg) {
     case "discover_bots": {
       const bots = await discoverBotsRpc(msg.refresh === true);
       respond(conn, id, "discovered_bots", { bots });
+      return;
+    }
+    case "preset_probe": {
+      try {
+        const probe = await presetProbeRpc(msg.input && typeof msg.input === "object" ? msg.input : msg, conn);
+        respond(conn, id, "preset_probe", { probe });
+      } catch (error) {
+        respondError(conn, id, error.message);
+      }
+      return;
+    }
+    case "persona_adopt_preset": {
+      try {
+        const result = await personaAdoptPresetRpc(msg.input && typeof msg.input === "object" ? msg.input : {});
+        respond(conn, id, "persona_adopt_preset", result);
+      } catch (error) {
+        respondError(conn, id, error.message);
+      }
+      return;
+    }
+    case "wechat_status": {
+      try {
+        const status = await weixinChannel.getStatus();
+        respond(conn, id, "wechat_status", scopedWechatStatus(status, conn));
+      } catch (error) {
+        respondError(conn, id, error.message);
+      }
+      return;
+    }
+    case "wechat_qr_start": {
+      try {
+        const result = await weixinChannel.startQrLogin();
+        respond(conn, id, "wechat_qr_start", result);
+      } catch (error) {
+        respondError(conn, id, error.message);
+      }
+      return;
+    }
+    case "wechat_qr_poll": {
+      try {
+        const result = await weixinChannel.pollQrStatus(typeof msg.qrToken === "string" ? msg.qrToken : "");
+        respond(conn, id, "wechat_qr_poll", result);
+      } catch (error) {
+        respondError(conn, id, error.message);
+      }
+      return;
+    }
+    case "wechat_disconnect": {
+      try {
+        await weixinChannel.disconnect();
+        respond(conn, id, "wechat_disconnect", { ok: true });
+      } catch (error) {
+        respondError(conn, id, error.message);
+      }
+      return;
+    }
+    case "wechat_pair_reset": {
+      try {
+        const result = await weixinChannel.resetPairing();
+        respond(conn, id, "wechat_pair_reset", result);
+      } catch (error) {
+        respondError(conn, id, error.message);
+      }
+      return;
+    }
+    case "wechat_bind_persona": {
+      try {
+        const personaId = typeof msg.personaId === "string" ? msg.personaId.trim() : "";
+        if (!personaId) throw new Error("personaId is required");
+        const held = [...sessions.values()].find((session) => session.persona && !session.removed && (session.personaId || DEFAULT_PERSONA_ID) === personaId);
+        if (!held) throw new Error("no such Super Agent");
+        await weixinChannel.bindPersona(personaId);
+        respond(conn, id, "wechat_bind_persona", { ok: true });
+      } catch (error) {
+        respondError(conn, id, error.message);
+      }
       return;
     }
     case "persona_import": {
@@ -7750,7 +9452,6 @@ async function controlOp(conn, msg) {
           if (input.message && session.status !== "working") return;
           if (!(await applyLaunchChoices(session, input))) return;
           if (input.message) {
-            session.upstreamInitiator = initialSender.senderId;
             writePrompt(session, controlMessageText(initialSender, input.message), initialSender.senderId);
           }
         })();
@@ -7784,14 +9485,15 @@ async function controlOp(conn, msg) {
       }
       const body = String(msg.message ?? "");
       const status = session.status;
-      session.upstreamInitiator = sender.senderId;
+      const deliveryInitiator = sender.kind === "session" && isDescendant(sender.caller, session.id) ? returnInitiatorFor(session, sender.caller.id) : sender.senderId;
+      if (isRootPersonaSession(session)) session.upstreamInitiator = "user";
       if (sender.kind === "user") {
         // A message from the person resets the ping-pong guard for this session.
         pairCounts.forEach((_, key) => {
           if (key.endsWith(`->${session.id}`) || key.startsWith(`${session.id}->`)) pairCounts.delete(key);
         });
       }
-      const delivery = deliverMessage(session, controlMessageText(sender, body), sender.senderId);
+      const delivery = deliverMessage(session, controlMessageText(sender, body), deliveryInitiator);
       const queued = delivery !== false;
       if (id) {
         respond(conn, id, "ok", {
@@ -8070,6 +9772,117 @@ async function controlOp(conn, msg) {
       setTimeout(() => shutdownDaemon(), 25).unref?.();
       return;
     }
+    case "group_list": {
+      try {
+        respond(conn, id, "group_list", { groups: listGroups(groupStore).map(groupActivityRecord) });
+      } catch (error) {
+        respondError(conn, id, error instanceof Error ? error.message : String(error));
+      }
+      return;
+    }
+    case "group_read": {
+      try {
+        const groupId = typeof msg.groupId === "string" ? msg.groupId : msg.id;
+        const group = getGroup(groupStore, groupId);
+        if (!group) { respondError(conn, id, "group not found"); return; }
+        const limit = Math.max(1, Math.min(Number(msg.limit) || 50, 200));
+        const messages = group.messages.slice(-limit);
+        respond(conn, id, "group_read", { group: { ...groupActivityRecord(group), messages } });
+      } catch (error) {
+        respondError(conn, id, error instanceof Error ? error.message : String(error));
+      }
+      return;
+    }
+    case "group_create": {
+      try {
+        const memberPersonaIds = normalizeGroupPersonaIds(msg.memberPersonaIds);
+        ensureGroupPersonasExist(memberPersonaIds);
+        const group = createGroup(groupStore, {
+          name: msg.name,
+          memberPersonaIds,
+          defaultPersonaId: typeof msg.defaultPersonaId === "string" ? normalizePersonaId(msg.defaultPersonaId) : undefined,
+        });
+        broadcastGroupFrame("group_update", { group });
+        respond(conn, id, "group_create", { group });
+      } catch (error) {
+        respondError(conn, id, error instanceof Error ? error.message : String(error));
+      }
+      return;
+    }
+    case "group_update": {
+      try {
+        const groupId = typeof msg.groupId === "string" ? msg.groupId : msg.id;
+        const memberPersonaIds = msg.memberPersonaIds === undefined ? undefined : normalizeGroupPersonaIds(msg.memberPersonaIds);
+        if (memberPersonaIds !== undefined) ensureGroupPersonasExist(memberPersonaIds);
+        const group = updateGroup(groupStore, groupId, {
+          name: msg.name,
+          memberPersonaIds,
+          defaultPersonaId: typeof msg.defaultPersonaId === "string" ? normalizePersonaId(msg.defaultPersonaId) : undefined,
+        });
+        broadcastGroupFrame("group_update", { group });
+        respond(conn, id, "group_update", { group });
+      } catch (error) {
+        respondError(conn, id, error instanceof Error ? error.message : String(error));
+      }
+      return;
+    }
+    case "group_delete": {
+      try {
+        const groupId = typeof msg.groupId === "string" ? msg.groupId : msg.id;
+        deleteGroup(groupStore, groupId);
+        clearGroupTurnsForGroup(groupId);
+        broadcastGroupFrame("group_deleted", { id: groupId, groupId });
+        respond(conn, id, "ok", {});
+      } catch (error) {
+        respondError(conn, id, error instanceof Error ? error.message : String(error));
+      }
+      return;
+    }
+    case "group_send": {
+      try {
+        const groupId = typeof msg.groupId === "string" ? msg.groupId : msg.id;
+        const group = getGroup(groupStore, groupId);
+        if (!group) { respondError(conn, id, "group not found"); return; }
+        const body = typeof msg.message === "string" ? msg.message : "";
+        if (!body.trim() && !Array.isArray(msg.attachments)) throw new Error("message is empty");
+        const mentions = Array.isArray(msg.mentions) ? normalizeGroupPersonaIds(msg.mentions) : undefined;
+        const personaStatus = (personaId) => personaSessionFor(personaId)?.status;
+        const { targetPersonaId } = resolveRouteTarget(groupStore, group.id, mentions, {
+          isBusy: (personaId) => personaStatus(personaId) === "working" || personaStatus(personaId) === "blocked",
+          isIdle: (personaId) => !personaStatus(personaId) || personaStatus(personaId) === "idle",
+        });
+        const resolved = ensurePersonaSession(targetPersonaId, { runtimeMode: "full-access" });
+        const target = resolved.session;
+        const attachments = await prepareAttachments(msg.attachments, target.cwd || home);
+        const enrichedText = buildGroupRosterContext(group, 0, body);
+        trackGroupTurn(target, group.id, targetPersonaId, 0);
+        publishGroupMessage(group.id, {
+          role: "user",
+          text: body,
+          attachments: msg.attachments,
+          mentions,
+          at: Date.now(),
+        });
+        const delivery = deliverMessage(target, enrichedText, groupInitiator(group.id), attachments, undefined);
+        setGroupResponding(group.id, targetPersonaId, delivery === false ? "working" : "queued");
+        respond(conn, id, "group_send", { delivered: delivery === false, delivery: delivery || "delivered", targetPersonaId });
+      } catch (error) {
+        respondError(conn, id, error instanceof Error ? error.message : String(error));
+      }
+      return;
+    }
+    case "group_mark_read": {
+      try {
+        const groupId = typeof msg.groupId === "string" ? msg.groupId : msg.id;
+        markGroupRead(groupStore, groupId);
+        const group = getGroup(groupStore, groupId);
+        broadcastGroupActivity(group);
+        respond(conn, id, "ok", {});
+      } catch (error) {
+        respondError(conn, id, error instanceof Error ? error.message : String(error));
+      }
+      return;
+    }
     default:
       if (id) respondError(conn, id, `unknown op "${msg.type}"`);
   }
@@ -8126,7 +9939,7 @@ function checkWindowlessExit() {
     return;
   }
   // An enabled trigger is work the daemon owes with no window open: it stays up to watch.
-  if (controlClients.size > 0 || config.linger || triggerEngine.active()) {
+  if (controlClients.size + pendingControlConnections.size > 0 || config.linger || triggerEngine.active()) {
     clearWindowlessTimer();
     return;
   }
@@ -8138,7 +9951,7 @@ function checkWindowlessExit() {
     windowlessTimer = setTimeout(() => {
       windowlessTimer = undefined;
       if (checkDaemonHomeWatchdog()) return;
-      if (controlClients.size === 0 && !config.linger && !triggerEngine.active() && !hasInFlightWork()) {
+      if (controlClients.size + pendingControlConnections.size === 0 && !config.linger && !triggerEngine.active() && !hasInFlightWork()) {
         shutdownDaemon();
       }
     }, WINDOWLESS_EXIT_MS);
@@ -8161,6 +9974,7 @@ function compactHelloSessions() {
 }
 
 async function controlConnection(conn) {
+  pendingControlConnections.add(conn);
   conn.setEncoding("utf8");
   let buf = "";
   let greeted = false;
@@ -8209,6 +10023,7 @@ async function controlConnection(conn) {
         // with `capabilities`); every other client keeps the plain `out` frames.
         // Read-only clients fail closed, exactly as `capabilities` does (INV-23).
         conn.outBatch = clientScope === CLIENT_SCOPE_FULL_CONTROL && msg.outBatch === true;
+        pendingControlConnections.delete(conn);
         controlClients.add(conn);
         checkWindowlessExit();
         const compact = conn.kind === "ui" && conn.compactHello;
@@ -8221,6 +10036,7 @@ async function controlConnection(conn) {
           clientScope,
           sync: { epoch: syncLog.epoch, cursor: syncLog.cursor(), capacity: syncLog.capacity },
           triggers: triggersSnapshot(conn),
+          wechat: scopedWechatStatus(wechatStatusCache, conn),
         });
         continue;
       }
@@ -8259,6 +10075,7 @@ async function controlConnection(conn) {
       if (idx >= 0) entry.session.waiters.splice(idx, 1);
     }
     conn.waiters?.clear();
+    pendingControlConnections.delete(conn);
     controlClients.delete(conn);
     checkWindowlessExit();
   };
@@ -8313,6 +10130,13 @@ async function mcpCaller(req) {
   if (!token) return { error: "missing bearer token" };
   for (const session of sessions.values()) {
     if (session.token === token) return { session };
+  }
+  // Pooled standbys boot their harness before allocation. Their token is not a
+  // session yet, but MCP handshake/discovery must succeed or Pi/ACP drop every
+  // pipi tool during prewarm; mutating tool calls stay rejected below until an
+  // attach adopts the standby into `sessions`.
+  for (const entry of pool.values()) {
+    if (entry?.session?.token === token) return { session: entry.session, pooled: true };
   }
   const external = await externalToken();
   if (token === external.token) return { external: true };
@@ -8443,6 +10267,7 @@ async function mcpHandle(req, res) {
           },
         });
       } else if (msg.method === "tools/call") {
+        if (caller.pooled) throw new Error("pooled standby session is not allocated yet");
         const name = msg.params?.name;
         const owner = caller.session ?? undefined;
         const relayTool = ORCHESTRATION_ACTION_TOOLS.has(name);
@@ -8554,8 +10379,11 @@ function writePersonaManifest(session) {
     agentName: session.agentName,
     driver: session.driver,
     ...(choice && typeof choice === "object" ? { choice } : {}),
+    ...(isRuntimeMode(session.runtimeMode) ? { runtimeMode: session.runtimeMode } : {}),
     ...(session.file ? { file: session.file } : {}),
     importedFrom: session.importedFrom ?? null,
+    ...(typeof session.presetId === "string" && PRESET_IDS.includes(session.presetId) ? { presetId: session.presetId } : {}),
+    ...(typeof session.rosterCapability === "string" && session.rosterCapability ? { rosterCapability: session.rosterCapability } : {}),
     createdAt: session.createdAt,
   };
   const target = personaManifestPath(dir);
@@ -8649,7 +10477,10 @@ async function rediscoverPersonasFromDisk() {
       initiator: "user",
       upstreamInitiator: "user",
       initialChoice: manifest?.choice && typeof manifest.choice === "object" ? manifest.choice : undefined,
+      ...(typeof manifest?.runtimeMode === "string" && isRuntimeMode(manifest.runtimeMode) ? { runtimeMode: manifest.runtimeMode } : {}),
       importedFrom: manifest?.importedFrom && typeof manifest.importedFrom === "object" ? manifest.importedFrom : undefined,
+      presetId: typeof manifest?.presetId === "string" && PRESET_IDS.includes(manifest.presetId) ? manifest.presetId : undefined,
+      rosterCapability: typeof manifest?.rosterCapability === "string" ? manifest.rosterCapability : undefined,
     });
     writePersonaManifest(session);
     fs.writeSync(2, `pipi-daemon: recovered Super Agent "${session.title}" (${personaId}) from ${dir}\n`);
@@ -8790,7 +10621,10 @@ async function loadRegistry() {
   }
   // Registries written before numeric badges carry only `unread`; one unread
   // legacy notice hydrates as count 1, while explicit numeric state wins.
-  for (const session of sessions.values()) syncUnreadState(session);
+  for (const session of sessions.values()) {
+    if (isRootPersonaSession(session)) session.upstreamInitiator = "user";
+    syncUnreadState(session);
+  }
   // A `session_update` could still carry a null/string clock from an old build.
   const registryNow = now();
   for (const session of sessions.values()) {
@@ -8981,6 +10815,7 @@ async function main() {
     // Close the append queue before process-exit hooks can add more records;
     // then compact only after every already queued or in-flight write has landed.
     persistClosed = true;
+    weixinChannel.shutdown();
     triggerEngine.stop();
     stopWebhookServer();
     void (async () => {
@@ -9031,6 +10866,7 @@ async function main() {
       } catch {}
       await reapShutdownProcesses(shutdownProcs);
       shutdownExternalBridgeHost();
+      await shutdownMemoryStorage();
       try {
         fs.rmSync(INSTANCE_FILE, { force: true });
       } catch {}

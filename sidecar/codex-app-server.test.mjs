@@ -395,12 +395,13 @@ process.stdin.on("data", (chunk) => {
       })();
     } else if (msg.method === "turn/steer") {
       const steerText = (msg.params.input || []).filter((i) => i.type === "text").map((i) => i.text).join("\\n");
-      send({ jsonrpc: "2.0", id: msg.id, result: { turnId: msg.params.expectedTurnId } });
+      const ack = { jsonrpc: "2.0", id: msg.id, result: { turnId: msg.params.expectedTurnId } };
       if (activeTurn && activeTurn.turnId === msg.params.expectedTurnId) {
         const { threadId, turnId } = activeTurn;
-        send({ jsonrpc: "2.0", method: "item/agentMessage/delta", params: { threadId, turnId, itemId: "a_steer", delta: " steered:" + steerText } });
+        const delta = { jsonrpc: "2.0", method: "item/agentMessage/delta", params: { threadId, turnId, itemId: "a_steer", delta: " steered:" + steerText } };
+        process.stdout.write(JSON.stringify(ack) + "\\n" + JSON.stringify(delta) + "\\n");
         finishTurn(turnId, threadId, "completed");
-      }
+      } else send(ack);
     } else if (msg.method === "turn/interrupt") {
       send({ jsonrpc: "2.0", id: msg.id, result: {} });
       if (activeTurn && activeTurn.turnId === msg.params.turnId) {
@@ -911,8 +912,15 @@ test("Codex app-server: mid-turn turn/steer, turn/interrupt (abort), and thread/
   );
   await bridge.ok("steer", { message: "pivot to plan B" });
   await bridge.waitUntil(() => bridge.records.filter((r) => r.type === "agent_settled").length >= 1, "steered turn settled");
-  const assistant1 = bridge.records.find((r) => r.type === "message_end" && r.message?.role === "assistant");
-  assert.equal(assistant1?.message?.content?.[0]?.text, "working... steered:pivot to plan B");
+  const steered = bridge.records.filter((r) => r.type === "message_end").map((r) => r.message);
+  assert.deepEqual(steered.map((m) => [m.role, m.content[0].text]), [
+    ["user", "[hold-for-steer]"], ["assistant", "working..."],
+    ["user", "pivot to plan B"], ["assistant", " steered:pivot to plan B"],
+  ]);
+  const { sessionFile } = await bridge.ok("get_state");
+  const disk = fs.readFileSync(sessionFile, "utf8").trimEnd().split("\n").map((line) => JSON.parse(line))
+    .filter((row) => row.type === "message").map((row) => row.message);
+  assert.deepEqual(disk, steered);
 
   // 2. Mid-turn abort via turn/interrupt
   await bridge.ok("prompt", { message: "[hold-for-steer]" });
@@ -922,7 +930,7 @@ test("Codex app-server: mid-turn turn/steer, turn/interrupt (abort), and thread/
   );
   await bridge.ok("abort");
   await bridge.waitUntil(() => bridge.records.filter((r) => r.type === "agent_settled").length >= 2, "aborted turn settled");
-  const assistant2 = bridge.records.filter((r) => r.type === "message_end" && r.message?.role === "assistant")[1];
+  const assistant2 = bridge.records.filter((r) => r.type === "message_end" && r.message?.role === "assistant").at(-1);
   assert.equal(assistant2?.message?.stopReason, "aborted");
 
   // 3. Persist session file, switch to new session, switch back -> calls thread/resume with saved threadId!

@@ -1,7 +1,7 @@
 import { cleanup, computed, effect, reduceMotion, signal, Text, untracked, View } from "nsh";
 import type { ViewStyle } from "nsh";
-import { EASING } from "./motion";
-import { lazyAnimated } from "./Reveal";
+import { appForeground, EASING } from "./motion";
+import { LayerActive, lazyAnimated } from "./Reveal";
 
 /**
  * Status words that change in place — "Thinking" morphing into "Reading
@@ -41,6 +41,7 @@ export function RollingText(props: {
   settled?: () => boolean;
   /** Whether more steps may still join this group (holds settled summaries briefly to avoid ping-pong). */
   holdSettle?: () => boolean;
+  active?: () => boolean;
   class?: string;
   style?: ViewStyle;
 }) {
@@ -77,6 +78,7 @@ export function RollingText(props: {
   const inY = lazyAnimated(() => 0, "rolling-text");
   const outOpacity = lazyAnimated(() => 0, "rolling-text");
   const outY = lazyAnimated(() => 0, "rolling-text");
+  const layerActive = LayerActive();
   const channels = () => ({ inOpacity: inOpacity.get(), inY: inY.get(), outOpacity: outOpacity.get(), outY: outY.get() });
   /** Resets only channels that were already allocated, never creating outgoing nodes in discrete mode. */
   const resetChannels = () => {
@@ -203,8 +205,14 @@ export function RollingText(props: {
     const reduced = reduceMotion();
     const isSettled = props.pace ? (props.settled?.() ?? false) : false;
     const hold = props.pace ? (props.holdSettle?.() ?? false) : false;
+    const foreground = appForeground();
+    const visible = layerActive() && (props.active?.() ?? true);
     untracked(() => {
       const now = Date.now();
+      if (!foreground || !visible) {
+        snap(next, now);
+        return;
+      }
       if (bound !== trackedId) {
         trackedId = bound;
         snap(next, now);

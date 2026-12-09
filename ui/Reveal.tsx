@@ -1,4 +1,4 @@
-import { batch, cleanup, computed, context, createAnimatedValue, effect, Overlay, platform, reduceMotion, signal, untracked, View } from "nsh";
+import { batch, cleanup, computed, context, createAnimatedValue, effect, lifecycle, Overlay, platform, reduceMotion, signal, untracked, View } from "nsh";
 import type { AnimatedValue, JSX, ViewStyle } from "nsh";
 import { Button as BaseButton, Collapsible } from "nsh/base";
 import { nonMacTitleBarTopPadding } from "../lib/platform-chrome";
@@ -165,7 +165,7 @@ export function lazyAnimated(initial: () => number, label = "animated"): LazyAni
  */
 export function presenceMotion(
   show: () => boolean,
-  options: { duration?: () => number | undefined; scaleFrom?: () => number | undefined } = {},
+  options: { duration?: () => number | undefined; scaleFrom?: () => number | undefined; visible?: () => boolean } = {},
 ) {
   const enterMs = () => options.duration?.() ?? DURATION.fast;
   const exitMs = () => Math.round(enterMs() * 0.8);
@@ -175,11 +175,61 @@ export function presenceMotion(
   const opacity = lazyAnimated(() => (initiallyShown ? 1 : 0), "presence");
   const scale = lazyAnimated(() => (initiallyShown ? 1 : fromScale()), "presence");
   let wasShown = initiallyShown;
+  let needsCatchup = false;
   let seq = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   effect(() => {
     const now = show();
+    const awake = (options.visible?.() ?? true) && lifecycle() === "active";
+    if (!awake) {
+      seq += 1;
+      clearTimeout(timer);
+      timer = undefined;
+      if (now !== wasShown || untracked(mounted) || opacity.peek() || scale.peek()) needsCatchup = true;
+      wasShown = now;
+      const o = opacity.peek();
+      const sc = scale.peek();
+      if (o) {
+        void o.stop();
+        o.set(now ? 1 : 0);
+      }
+      if (sc) {
+        void sc.stop();
+        sc.set(now ? 1 : untracked(fromScale));
+      }
+      if (!now) mounted.set(false);
+      return;
+    }
+    if (needsCatchup) {
+      needsCatchup = false;
+      seq += 1;
+      clearTimeout(timer);
+      timer = undefined;
+      if (now) {
+        const o = opacity.get();
+        const sc = scale.get();
+        void o.stop();
+        void sc.stop();
+        o.set(1);
+        sc.set(1);
+        mounted.set(true);
+      } else {
+        const o = opacity.peek();
+        const sc = scale.peek();
+        if (o) {
+          void o.stop();
+          o.set(0);
+        }
+        if (sc) {
+          void sc.stop();
+          sc.set(untracked(fromScale));
+        }
+        mounted.set(false);
+      }
+      wasShown = now;
+      return;
+    }
     if (now === wasShown) return;
     wasShown = now;
     const mySeq = ++seq;
@@ -236,7 +286,8 @@ export function Presence(props: {
   accessibilityLabel?: string;
   children: JSX.Element;
 }) {
-  const motion = presenceMotion(() => props.show, { duration: () => props.duration, scaleFrom: () => props.scaleFrom });
+  const layerActive = LayerActive();
+  const motion = presenceMotion(() => props.show, { duration: () => props.duration, scaleFrom: () => props.scaleFrom, visible: layerActive });
 
   return (
     <If when={motion.mounted()}>
@@ -382,6 +433,8 @@ export function FloatingLayer(props: {
   frameStyle?: ViewStyle;
   panelClass?: string;
   testID?: string;
+  /** Keyboard/cancel dismissal; defaults to `onClose` so scrim clicks can keep different semantics. */
+  onEscape?: () => void;
   /** Called once a close transition has fully unmounted the layer. */
   onExit?: () => void;
   children: JSX.Element;
@@ -507,7 +560,7 @@ export function FloatingLayer(props: {
       >
         <View class={`pointer-events-none absolute inset-0 ${SCRIM}`} style={{ opacity: scrimOpacity }} />
         <If when={props.open}>
-          <Overlay onCancel={props.onClose} class="pointer-events-none" />
+          <Overlay onCancel={props.onEscape ?? props.onClose} class="pointer-events-none" />
           <BaseButton
             testID={props.testID ? `${props.testID}-scrim` : undefined}
             onPress={props.onClose}

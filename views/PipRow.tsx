@@ -10,6 +10,7 @@ import {
   daemonStatusOf,
   daemonUnreadCountOf,
   ensurePersonalAgent,
+  groupIdFromBoardId,
   isRunning,
   listedPersonalAgentIds,
   pendingSession,
@@ -20,9 +21,10 @@ import {
   pinnedPersonalAgentIds,
   renamePersonalAgent,
   unpinPersonalAgent,
+  updateGroupAction,
 } from "../store/app";
 import { openDaemonSessionTab } from "../store/tabs";
-import { endSplitDrag, openSplit, splitDrag, splitTarget, type SplitTarget } from "../store/split";
+import { endSplitDrag, openSplit, revealGroupChat, splitDrag, splitTarget, type SplitTarget } from "../store/split";
 import { IconButton } from "../ui/Button";
 import { EASING } from "../ui/motion";
 import { incomingPersonaIds, landingPersonaIds, registerPersonaBirthRow } from "../ui/persona-birth";
@@ -33,7 +35,11 @@ import { Presence, Reveal, keepLast } from "../ui/Reveal";
 import { PersonaAvatar } from "./PersonaAvatar";
 import { isMobile } from "../lib/layout";
 import { openPersonaNotes } from "../store/persona-notes";
-import { openPersonaCreate } from "./PersonaCreateDialog";
+import { groups } from "../store/groups";
+import type { GroupRecord } from "../pi/daemon";
+import { openCreate } from "./create-sheet";
+import { GroupAvatar, type GroupMemberRef } from "./GroupAvatar";
+import { confirmDeleteGroup } from "./GroupDelete";
 import { confirmDeletePersonalAgent } from "./PersonaDelete";
 import {
   BOARD_LAYOUT_SPRING,
@@ -110,9 +116,18 @@ export type PersonaListEntry = {
   coat?: string;
   cwd?: string;
   agentId?: string;
+  groupId?: string;
+  groupMembers?: GroupMemberRef[];
+  groupUnreadCount?: number;
 };
 
 const DEFAULT_PIP_ENTRY: PersonaListEntry = { personaId: "default", title: "Pip" };
+const sameGroupMembers = (a?: readonly GroupMemberRef[], b?: readonly GroupMemberRef[]) =>
+  a === b ||
+  (a !== undefined &&
+    b !== undefined &&
+    a.length === b.length &&
+    a.every((m, i) => m.personaId === b[i].personaId && m.avatar === b[i].avatar && m.coat === b[i].coat));
 const samePersonaEntry = (a: PersonaListEntry, b: PersonaListEntry) =>
   a.personaId === b.personaId &&
   a.title === b.title &&
@@ -121,25 +136,51 @@ const samePersonaEntry = (a: PersonaListEntry, b: PersonaListEntry) =>
   a.avatar === b.avatar &&
   a.coat === b.coat &&
   a.cwd === b.cwd &&
-  a.agentId === b.agentId;
+  a.agentId === b.agentId &&
+  a.groupId === b.groupId &&
+  a.groupUnreadCount === b.groupUnreadCount &&
+  sameGroupMembers(a.groupMembers, b.groupMembers);
 
 const samePersonaEntries = (a: readonly PersonaListEntry[], b: readonly PersonaListEntry[]) =>
   a === b || (a.length === b.length && a.every((entry, i) => entry === b[i]));
 
 let prevPersonaEntries = new Map<string, PersonaListEntry>();
 
-/** The default Pip exists even before its daemon session has ever been started. */
+/** The default Pip exists even before its daemon session has ever been started; groups join the same board. */
 const personaEntryMap = computed<Map<string, PersonaListEntry>>(() => {
   const sessions = new Map<string, DaemonSession>();
   for (const persona of personalAgents()) {
     sessions.set(persona.personaId ?? "default", persona);
   }
+  const groupMap = new Map<string, GroupRecord>();
+  for (const g of groups()) {
+    groupMap.set(g.id, g);
+  }
   const byId = new Map<string, PersonaListEntry>();
-  for (const personaId of personalAgentIds()) {
-    const existing = sessions.get(personaId);
+  for (const boardId of personalAgentIds()) {
+    const groupId = groupIdFromBoardId(boardId);
+    if (groupId) {
+      const g = groupMap.get(groupId);
+      if (!g) continue;
+      const members: GroupMemberRef[] = g.memberPersonaIds.map((pid) => {
+        const member = sessions.get(pid);
+        return { personaId: pid, avatar: member?.avatar, coat: member?.coat };
+      });
+      const next: PersonaListEntry = {
+        personaId: boardId,
+        title: g.name,
+        groupId: g.id,
+        groupMembers: members,
+        groupUnreadCount: g.unreadCount,
+      };
+      const prev = prevPersonaEntries.get(boardId);
+      byId.set(boardId, prev && samePersonaEntry(prev, next) ? prev : next);
+      continue;
+    }
+    const existing = sessions.get(boardId);
     if (existing) {
       const next: PersonaListEntry = {
-        personaId,
+        personaId: boardId,
         title: existing.title,
         id: existing.id,
         file: existing.file,
@@ -148,10 +189,10 @@ const personaEntryMap = computed<Map<string, PersonaListEntry>>(() => {
         cwd: existing.cwd,
         agentId: existing.agentId,
       };
-      const prev = prevPersonaEntries.get(personaId);
-      byId.set(personaId, prev && samePersonaEntry(prev, next) ? prev : next);
-    } else if (personaId === "default") {
-      byId.set(personaId, DEFAULT_PIP_ENTRY);
+      const prev = prevPersonaEntries.get(boardId);
+      byId.set(boardId, prev && samePersonaEntry(prev, next) ? prev : next);
+    } else if (boardId === "default") {
+      byId.set(boardId, DEFAULT_PIP_ENTRY);
     }
   }
   prevPersonaEntries = byId;
@@ -194,11 +235,13 @@ function personaEntryOpen(entry: PersonaListEntry) {
 
 /** The resting selected state a tile wears in the conversation view. */
 function personaEntrySelected(entry: PersonaListEntry) {
+  if (entry.groupId) return currentView().name === "group" && (currentView() as any).groupId === entry.groupId;
   return personaEntryOpen(entry) && currentView().name === "chat";
 }
 
 /** Whether the entry's session or its attached conversation is at work. */
 function personaEntryWorking(entry: PersonaListEntry) {
+  if (entry.groupId) return Boolean(groups().find((group) => group.id === entry.groupId)?.respondingPersonaId);
   if (personaEntryOpen(entry) && isRunning()) return true;
   const status = daemonStatusOf(entry.id);
   return status === "working" || status === "blocked";
@@ -220,14 +263,17 @@ function usePersona(persona: () => PersonaListEntry) {
   const open = () => personaEntryOpen(persona());
   const selected = () => personaEntrySelected(persona());
   const working = () => personaEntryWorking(persona());
-  const unreadCount = () => daemonUnreadCountOf(persona().id);
+  const unreadCount = () => (persona().groupId ? (persona().groupUnreadCount ?? 0) : daemonUnreadCountOf(persona().id));
   const splitViewing = () => {
-    const daemonId = persona().id;
+    const current = persona();
     const target = splitTarget();
-    if (!daemonId || target?.kind !== "chat" || currentView().name === "settings") return false;
-    return target.daemonId === daemonId || Boolean(target.file && persona().file && target.file === persona().file);
+    if (currentView().name === "settings") return false;
+    if (current.groupId) return target?.kind === "group" && target.groupId === current.groupId;
+    const daemonId = current.id;
+    if (!daemonId || target?.kind !== "chat") return false;
+    return target.daemonId === daemonId || Boolean(target.file && current.file && target.file === current.file);
   };
-  const viewing = () => (open() && currentView().name === "chat") || splitViewing();
+  const viewing = () => (persona().groupId ? selected() : open() && currentView().name === "chat") || splitViewing();
   const showUnread = () => unreadCount() > 0 && !viewing();
   const heldBadgeCount = keepLast(() => {
     const count = unreadCount();
@@ -255,6 +301,11 @@ function usePersona(persona: () => PersonaListEntry) {
     const next = name().replace(/\s+/g, " ").trim();
     editing.set(false);
     if (!next || next === title()) return;
+    const groupId = persona().groupId;
+    if (groupId) {
+      void updateGroupAction(groupId, { name: next });
+      return;
+    }
     void (async () => {
       const daemonId = persona().id ?? (await ensurePersonalAgent(id));
       if (daemonId) await renamePersonalAgent(daemonId, next);
@@ -266,6 +317,14 @@ function usePersona(persona: () => PersonaListEntry) {
   });
   const splitInfo = (): SplitDragInfo => {
     const current = persona();
+    if (current.groupId) {
+      const target: Extract<SplitTarget, { kind: "group" }> = {
+        kind: "group",
+        groupId: current.groupId,
+        title: title(),
+      };
+      return { target, title: title() };
+    }
     const target: Extract<SplitTarget, { kind: "chat" }> = {
       kind: "chat",
       ref: current.file ?? (current.id ? `daemon:${current.id}` : `persona:${current.personaId}`),
@@ -280,11 +339,34 @@ function usePersona(persona: () => PersonaListEntry) {
   };
   const openRow = (newTab: boolean) => {
     clearRowDragPress();
+    const groupId = persona().groupId;
+    if (groupId) {
+      revealGroupChat(groupId);
+      return;
+    }
     void openPersonalAgent(id, newTab);
   };
   const menuItems = (): MenuItem[] => {
     const current = persona();
     const target = splitInfo().target;
+    if (current.groupId) {
+      const gid = current.groupId;
+      return [
+        { label: tr("Open", "打开"), onSelect: () => openRow(false) },
+        { label: tr("Split Right", "向右分屏"), onSelect: () => openSplit(target, "right") },
+        { label: tr("Split Left", "向左分屏"), onSelect: () => openSplit(target, "left") },
+        { type: "separator" },
+        pinned()
+          ? { label: tr("Remove from Grid", "移出置顶宫格"), onSelect: () => boardAct(id, () => unpinPersonalAgent(id)) }
+          : { label: tr("Pin to Grid", "置顶到宫格"), onSelect: () => boardAct(id, () => pinPersonalAgent(id)) },
+        { label: tr("Rename…", "重命名…"), onSelect: beginEdit },
+        { type: "separator" },
+        {
+          label: tr("Disband Group…", "解散群聊…"),
+          onSelect: () => void confirmDeleteGroup(gid, title()),
+        },
+      ];
+    }
     const deletable = current.personaId !== "default";
     return [
       { label: tr("Open", "打开"), onSelect: () => openRow(false) },
@@ -303,6 +385,7 @@ function usePersona(persona: () => PersonaListEntry) {
       pinned()
         ? { label: tr("Remove from Grid", "移出置顶宫格"), onSelect: () => boardAct(id, () => unpinPersonalAgent(id)) }
         : { label: tr("Pin to Grid", "置顶到宫格"), onSelect: () => boardAct(id, () => pinPersonalAgent(id)) },
+      { label: tr("New Group With…", "拉入新群聊…"), onSelect: () => openCreate({ chips: [current.personaId] }) },
       { label: tr("Rename…", "重命名…"), onSelect: beginEdit },
       ...(deletable
         ? [
@@ -445,7 +528,8 @@ function PersonaTile(props: { persona: () => PersonaListEntry }) {
     ]
       .filter(Boolean)
       .join(" · ");
-  const testID = id === "default" ? "sidebar-pip" : `sidebar-persona-${id}`;
+  const groupId = untracked(() => entry().groupId);
+  const testID = groupId ? `sidebar-group-${groupId}` : id === "default" ? "sidebar-pip" : `sidebar-persona-${id}`;
   return (
     <View
       class={`absolute ${pointerResting() ? "" : "group"}`}
@@ -501,14 +585,21 @@ function PersonaTile(props: { persona: () => PersonaListEntry }) {
           ref={(node: ViewRef | undefined) => anchor.set(node)}
           class="pointer-events-none absolute h-8 w-9 opacity-0"
         />
-        <View class="size-7 items-center justify-center overflow-hidden rounded-full">
-          <PersonaAvatar
-            avatar={() => entry().avatar}
-            coat={() => personaCoatOf(entry())}
-            size={24}
-            mood={persona.working() ? "work" : "idle"}
-            still
-          />
+        <View class={`size-7 items-center justify-center overflow-hidden ${entry().groupId ? "rounded-[7px]" : "rounded-full"}`}>
+          <If
+            when={Boolean(entry().groupId)}
+            else={
+              <PersonaAvatar
+                avatar={() => entry().avatar}
+                coat={() => personaCoatOf(entry())}
+                size={24}
+                mood={persona.working() ? "work" : "idle"}
+                still
+              />
+            }
+          >
+            <GroupAvatar members={entry().groupMembers ?? []} size={24} />
+          </If>
         </View>
       </View>
       <View class="pointer-events-none absolute right-1 top-1 flex-row items-center justify-end">
@@ -528,8 +619,13 @@ function PersonaTile(props: { persona: () => PersonaListEntry }) {
           class="absolute top-0 flex-row items-center gap-1.5 rounded-xl corner-squircle border-[0.5px] border-hairline bg-card pl-2.5 pr-2 shadow-sidebar-row dark:shadow-sidebar-row-dark"
           style={{ left: -rect().x, width: boardWidth(), height: rect().height }}
         >
-          <View class="size-5 shrink-0 items-center justify-center overflow-hidden rounded-full">
-            <PersonaAvatar avatar={() => entry().avatar} coat={() => personaCoatOf(entry())} size={16} still />
+          <View class={`size-5 shrink-0 items-center justify-center overflow-hidden ${entry().groupId ? "rounded-[5px]" : "rounded-full"}`}>
+            <If
+              when={Boolean(entry().groupId)}
+              else={<PersonaAvatar avatar={() => entry().avatar} coat={() => personaCoatOf(entry())} size={16} still />}
+            >
+              <GroupAvatar members={entry().groupMembers ?? []} size={18} />
+            </If>
           </View>
           <RenameField persona={persona} />
         </View>
@@ -649,7 +745,8 @@ function PersonaRowItem(props: { persona: () => PersonaListEntry }) {
     );
   };
   const rowPadding = () => (editing() || showUnread() ? "pr-10" : "pr-2.5");
-  const testID = id === "default" ? "sidebar-pip" : `sidebar-persona-${id}`;
+  const groupId = untracked(() => persona().groupId);
+  const testID = groupId ? `sidebar-group-${groupId}` : id === "default" ? "sidebar-pip" : `sidebar-persona-${id}`;
   const row = (
     <View class="group relative flex-1">
       <View
@@ -665,8 +762,13 @@ function PersonaRowItem(props: { persona: () => PersonaListEntry }) {
           selected() ? "border-hairline bg-card shadow-sidebar-row dark:shadow-sidebar-row-dark" : "border-transparent"
         } ${birthLanding() ? "bg-brand-soft" : ""}`}
       >
-        <View class="size-5 shrink-0 items-center justify-center overflow-hidden rounded-full" style={{ transform: [{ scale: avatarBirthScale }] }}>
-          <PersonaAvatar avatar={() => persona().avatar} coat={() => personaCoatOf(persona())} size={16} mood={working() ? "work" : "idle"} still={!working()} />
+        <View class={`size-5 shrink-0 items-center justify-center overflow-hidden ${persona().groupId ? "rounded-[5px]" : "rounded-full"}`} style={{ transform: [{ scale: avatarBirthScale }] }}>
+          <If
+            when={Boolean(persona().groupId)}
+            else={<PersonaAvatar avatar={() => persona().avatar} coat={() => personaCoatOf(persona())} size={16} mood={working() ? "work" : "idle"} still={!working()} />}
+          >
+            <GroupAvatar members={persona().groupMembers ?? []} size={18} />
+          </If>
         </View>
         {editing() ? (
           <RenameField persona={shared} />
@@ -698,8 +800,8 @@ function PersonaRowItem(props: { persona: () => PersonaListEntry }) {
         <IconButton
           icon="more"
           size="sm"
-          label={tr("Super Agent actions", "Super Agent 操作")}
-          testID={id === "default" ? "sidebar-pip-actions" : `sidebar-persona-actions-${id}`}
+          label={groupId ? tr("Group actions", "群聊操作") : tr("Super Agent actions", "Super Agent 操作")}
+          testID={groupId ? `sidebar-group-actions-${groupId}` : id === "default" ? "sidebar-pip-actions" : `sidebar-persona-actions-${id}`}
           tipPlacement="right"
           tooltip={menuOpen() ? false : undefined}
           hitSlop={{ top: 2, bottom: 2 }}
@@ -765,7 +867,12 @@ function BoardPreview() {
             <View class="absolute inset-0 rounded-md corner-squircle bg-sidebar-accent shadow-raised" style={{ opacity: previewLift }} />
             <View class={`${uiHeight(32)} flex-row items-center gap-1.5 border-[0.5px] border-transparent pl-2.5 pr-2.5`}>
               <View class="size-5 shrink-0 items-center justify-center overflow-hidden rounded-full">
-                <PersonaAvatar avatar={() => persona().avatar} coat={() => personaCoatOf(persona())} size={16} still />
+                <If
+                  when={Boolean(persona().groupId)}
+                  else={<PersonaAvatar avatar={() => persona().avatar} coat={() => personaCoatOf(persona())} size={16} still />}
+                >
+                  <GroupAvatar members={persona().groupMembers ?? []} size={18} />
+                </If>
               </View>
               <Text class={`min-w-0 flex-1 truncate ${uiType("base")} text-sidebar-foreground`}>{persona().title || "Pip"}</Text>
             </View>
@@ -791,14 +898,21 @@ function BoardPreview() {
               }`}
             />
             <View class="absolute inset-0 rounded-xl corner-squircle bg-sidebar-accent shadow-raised" style={{ opacity: previewLift }} />
-            <View class="size-7 items-center justify-center overflow-hidden rounded-full">
-              <PersonaAvatar
-                avatar={() => persona().avatar}
-                coat={() => personaCoatOf(persona())}
-                size={24}
-                mood={personaEntryWorking(persona()) ? "work" : "idle"}
-                still={!personaEntryWorking(persona())}
-              />
+            <View class={`size-7 items-center justify-center overflow-hidden ${persona().groupId ? "rounded-[7px]" : "rounded-full"}`}>
+              <If
+                when={Boolean(persona().groupId)}
+                else={
+                  <PersonaAvatar
+                    avatar={() => persona().avatar}
+                    coat={() => personaCoatOf(persona())}
+                    size={24}
+                    mood={personaEntryWorking(persona()) ? "work" : "idle"}
+                    still={!personaEntryWorking(persona())}
+                  />
+                }
+              >
+                <GroupAvatar members={persona().groupMembers ?? []} size={26} />
+              </If>
             </View>
           </View>
         </View>
@@ -887,7 +1001,8 @@ export function PersonaRailTile(props: {
     };
   };
 
-  const testID = id === "default" ? "sidebar-rail-pip" : `sidebar-rail-persona-${id}`;
+  const groupId = untracked(() => entry().groupId);
+  const testID = groupId ? `rail-group-${groupId}` : id === "default" ? "sidebar-rail-pip" : `sidebar-rail-persona-${id}`;
   return (
     <View
       ref={(node: ViewRef | undefined) => {
@@ -988,25 +1103,40 @@ export function PersonaRailTile(props: {
         />
         <View
           testID={`${testID}-avatar`}
-          class={`size-11 shrink-0 items-center justify-center overflow-hidden rounded-full ${
-            entry().avatar ? "" : persona.selected() ? "bg-card/90" : "bg-sidebar-accent/55"
+          class={`size-11 shrink-0 items-center justify-center overflow-hidden ${
+            entry().groupId
+              ? "rounded-[12px]"
+              : `rounded-full ${entry().avatar ? "" : persona.selected() ? "bg-card/90" : "bg-sidebar-accent/55"}`
           }`}
         >
-          <PersonaAvatar
-            avatar={() => entry().avatar}
-            coat={() => personaCoatOf(entry())}
-            size={entry().avatar ? 44 : 36}
-            mood={persona.working() ? "work" : "idle"}
-            still
-          />
+          <If
+            when={Boolean(entry().groupId)}
+            else={
+              <PersonaAvatar
+                avatar={() => entry().avatar}
+                coat={() => personaCoatOf(entry())}
+                size={entry().avatar ? 44 : 36}
+                mood={persona.working() ? "work" : "idle"}
+                still
+              />
+            }
+          >
+            <GroupAvatar members={entry().groupMembers ?? []} size={44} onPrimary={persona.selected()} />
+          </If>
         </View>
-        <Text
-          class={`max-w-full truncate text-center ${uiType("xs")} font-medium ${
-            persona.selected() ? "text-primary-foreground" : "text-muted-foreground group-hover:text-sidebar-foreground"
-          }`}
-        >
-          {persona.title()}
-        </Text>
+        {persona.editing() ? (
+          <View class="w-full rounded bg-card px-1">
+            <RenameField persona={persona} />
+          </View>
+        ) : (
+          <Text
+            class={`max-w-full truncate text-center ${uiType("xs")} font-medium ${
+              persona.selected() ? "text-primary-foreground" : "text-muted-foreground group-hover:text-sidebar-foreground"
+            }`}
+          >
+            {persona.title()}
+          </Text>
+        )}
       </View>
       <View class="pointer-events-none absolute right-1.5 top-1.5 flex-row items-center justify-end">
         <Presence
@@ -1058,20 +1188,18 @@ export function PipRow() {
 
   return (
     <View testID="sidebar-personas" class="shrink-0 px-2 pb-1" style={{ zIndex: boardPreview() === null ? undefined : 30 }}>
-      <View class={`relative ${uiHeight(24)} flex-row items-center pl-2.5 pr-8`}>
-        <Text class={`shrink-0 truncate ${uiType("sm")} text-subtle`}>{tr("Super Agents", "Super Agent")}</Text>
-        <View class="absolute right-1 top-1/2 -translate-y-1/2">
-          <IconButton
-            icon="plus"
-            size="sm"
-            label={tr("New Super Agent", "新建 Super Agent")}
-            testID="sidebar-persona-add"
-            tipPlacement="right"
-            onPress={() => {
-              openPersonaCreate();
-            }}
-          />
-        </View>
+      <View class={`${uiHeight(24)} flex-row items-center justify-between gap-1 pl-2.5 pr-1`}>
+        <Text class={`min-w-0 flex-1 truncate ${uiType("sm")} text-subtle`}>{tr("Super Agents", "Super Agent")}</Text>
+        <IconButton
+          icon="plus"
+          size="sm"
+          label={tr("New", "新建")}
+          testID="sidebar-create"
+          tipPlacement="right"
+          onPress={() => {
+            openCreate();
+          }}
+        />
       </View>
       <View ref={(ref: ViewRef | undefined) => registerBoard(ref)} class="relative" onLayout={(e) => setBoardWidth(e.bounds.size.width)}>
         <View ref={(ref: ViewRef | undefined) => (spacer = ref)} style={{ height: boardGridBox() }} />

@@ -12,6 +12,7 @@ import { pipAnchor } from "../lib/pip-anchors";
 import { createPipLongPress } from "../lib/pip-long-press";
 import { derivePipLiveStatus, formatElapsedCompact, type PipLiveStatus, type PipPhase, samePipLiveStatus } from "../lib/pip-status";
 import { Pip } from "../mascot/Pip";
+import { openMobileBubbleSheet } from "../mobile/BubbleSheet";
 import type { CoatId, Mood } from "../mascot/geometry";
 import {
   type PipTurnMeta,
@@ -1134,8 +1135,12 @@ export function PipBubbleView(props: {
       openPersonaMenu(x, y, { x: m.pagePosition.x, y: m.pagePosition.y, width: m.bounds.size.width, height: m.bounds.size.height }, tapbackOnly);
     }).catch(() => openPersonaMenu(x, y, undefined, tapbackOnly));
   };
+  const openMobileActions = () => {
+    if (platform.desktop || !personaInteractive()) return;
+    openMobileBubbleSheet(messageSnapshot());
+  };
   const tapbackPress = createPipLongPress(() => {
-    if (!personaInteractive()) return;
+    if (!platform.desktop || !personaInteractive()) return;
     void beginMeasuredPipLongPressFocus(messageSnapshot());
   });
   cleanup(() => tapbackPress.dispose());
@@ -1159,6 +1164,10 @@ export function PipBubbleView(props: {
 
   const contextMenu = (e: { pagePosition: { x: number; y: number } }) => {
     if (personaInteractive()) {
+      if (!platform.desktop) {
+        openMobileActions();
+        return;
+      }
       openPersonaMenuAtNode(e.pagePosition.x, e.pagePosition.y, pipMessageNode(props.row.id) ?? bubbleNode());
       return;
     }
@@ -1177,7 +1186,7 @@ export function PipBubbleView(props: {
   /** Text to 62.5%/720pt; code, tables and media to 80%/960pt on desktop — a wider share on touch. */
   const caps = () => {
     const wide = props.row.wide || Boolean(props.row.mediaOnly);
-    if (!isTouchLayout()) return pipBubbleCaps(wide);
+    if (!isTouchLayout() || !platform.desktop) return pipBubbleCaps(wide);
     return [`flex-row ${wide ? "max-w-[92%]" : "max-w-[86%]"}`, "shrink max-w-full"] as const;
   };
   const tapbackHighlighted = () => pipMessageMenu()?.tapbackOnly === true && pipMessageMenu()?.displayId === props.row.id;
@@ -1403,7 +1412,7 @@ export function PipBubbleView(props: {
    * message-actions button. It is absolute so the transcript carries no footer row's height.
    */
   const copyReplyAction = () => {
-    if (!props.row.pip.tail || !props.row.fullText || !props.renderCopy) return null;
+    if (!platform.desktop || !props.row.pip.tail || !props.row.fullText || !props.renderCopy) return null;
     return (
       <View class="absolute -right-16 bottom-0 top-0 z-30 w-8 flex-row items-center justify-start" style={{ pointerEvents: "box-none" }}>
         {props.renderCopy(`${props.row.id}#reply`, props.row.fullText, `transition-opacity duration-150 motion-reduce:transition-none ${HOVER_REVEAL}`)}
@@ -1486,16 +1495,17 @@ export function PipBubbleView(props: {
                 onMouseEnter={() => { if (editVersions().length > 1) enterEditHistoryBridge(historyKey()); }}
                 onMouseLeave={leaveBubble}
                 onContextMenu={contextMenu}
-                onPressDown={tapbackPress.down}
-                onMouseMove={tapbackPress.move}
-                onPressUp={tapbackPress.up}
+                onLongPress={platform.desktop ? undefined : openMobileActions}
+                onPressDown={platform.desktop ? tapbackPress.down : undefined}
+                onMouseMove={platform.desktop ? tapbackPress.move : undefined}
+                onPressUp={platform.desktop ? tapbackPress.up : undefined}
                 onPress={onBubblePress}
                 onLayout={(e) => measureEditBubble(e.bounds.size.width)}
                 style={{ ...entrance, visibility: pipFocusCoveredId() === props.row.id ? "hidden" : "visible" }}
                 class={`relative ${caps()[1]} ${bubbleRadius()} corner-squircle bg-sms-incoming ${bubblePad()} ${tapbackHighlighted() ? "shadow-sm" : ""}`}
               >
                 {personaInteractive() ? <PipMessageAdornments scope={personaScope()} target={messageTarget()} side="left" /> : null}
-                {personaInteractive() ? <PipMessageHoverActions side="left" onPress={openPersonaActions} /> : null}
+                {platform.desktop && personaInteractive() ? <PipMessageHoverActions side="left" onPress={openPersonaActions} /> : null}
                 {copyReplyAction()}
                 <If when={props.row.pip.tail}>
                   <BubbleTail side="left" tone="sms-incoming" />
@@ -1505,9 +1515,9 @@ export function PipBubbleView(props: {
               </View>
             }
           >
-            <View testID={surfaceActive() ? "pip-sms-bubble" : undefined} ref={(node: ViewRef | undefined) => bubbleNode.set(node)} onLayout={(e) => measureEditBubble(e.bounds.size.width)} style={{ ...entrance, visibility: pipFocusCoveredId() === props.row.id ? "hidden" : "visible" }} class={`relative ${caps()[1]} ${tapbackHighlighted() ? "shadow-sm" : ""}`} onMouseEnter={() => { if (editVersions().length > 1) enterEditHistoryBridge(historyKey()); }} onMouseLeave={leaveBubble} onContextMenu={contextMenu} onPressDown={tapbackPress.down} onMouseMove={tapbackPress.move} onPressUp={tapbackPress.up} onPress={onBubblePress}>
+            <View testID={surfaceActive() ? "pip-sms-bubble" : undefined} ref={(node: ViewRef | undefined) => bubbleNode.set(node)} onLayout={(e) => measureEditBubble(e.bounds.size.width)} style={{ ...entrance, visibility: pipFocusCoveredId() === props.row.id ? "hidden" : "visible" }} class={`relative ${caps()[1]} ${tapbackHighlighted() ? "shadow-sm" : ""}`} onMouseEnter={() => { if (editVersions().length > 1) enterEditHistoryBridge(historyKey()); }} onMouseLeave={leaveBubble} onContextMenu={contextMenu} onLongPress={platform.desktop ? undefined : openMobileActions} onPressDown={platform.desktop ? tapbackPress.down : undefined} onMouseMove={platform.desktop ? tapbackPress.move : undefined} onPressUp={platform.desktop ? tapbackPress.up : undefined} onPress={onBubblePress}>
               {personaInteractive() ? <PipMessageAdornments scope={personaScope()} target={messageTarget()} side="left" /> : null}
-              {personaInteractive() ? <PipMessageHoverActions side="left" onPress={openPersonaActions} /> : null}
+              {platform.desktop && personaInteractive() ? <PipMessageHoverActions side="left" onPress={openPersonaActions} /> : null}
               {copyReplyAction()}
               <PipBubbleBlocks row={props.row} style={editInkStyle()} />
               {editOverlays()}

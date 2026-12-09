@@ -6,7 +6,7 @@ import { sourceIcon } from "../lib/automation";
 import type { AutomationReceipt } from "../lib/automation-receipt";
 import { automationOf, automationsReady, openAutomationDetail, openAutomationLink } from "../store/triggers";
 import { clip, clockTime, conversationTime, validTimestamp } from "../lib/format";
-import { CHAT_PROSE_MEASURE, chatStage, CODING_USER_BUBBLE_CAPS, SMS_USER_BUBBLE_CAPS } from "../lib/layout";
+import { CHAT_PROSE_MEASURE, chatStage, CODING_USER_BUBBLE_CAPS, mobileUserBubbleCaps, SMS_USER_BUBBLE_CAPS } from "../lib/layout";
 import { activeLanguage, tr, tf, tp } from "../lib/i18n";
 import { type DocPart, replyExcerpt, splitDocMessage } from "../lib/doc-wire";
 import { edgeFadeMask } from "../lib/scroll-mask";
@@ -45,6 +45,7 @@ import {
   type TurnHeaderRow,
 } from "../pi/turns";
 import { Pip } from "../mascot/Pip";
+import { openMobileBubbleSheet } from "../mobile/BubbleSheet";
 import {
   conversationKey,
   copyMessage,
@@ -727,7 +728,7 @@ function UserDeliveryRetry(props: { row: DisplayUserRow }) {
       accessibilityLabel={state() === "failed" ? tr("Retry message", "重发消息") : undefined}
       tooltip={state() === "failed" ? tip(`${reason()} · ${tr("Click to retry", "点击重发")}`) : undefined}
       onPress={state() === "failed" ? () => void retryFailedMessage(props.row.id) : undefined}
-      class={`absolute -left-[30px] top-1/2 size-[22px] -translate-y-1/2 select-none items-center justify-center transition-transform duration-120 ease-out motion-reduce:transition-none ${
+      class={`absolute -left-[30px] top-1/2 z-30 size-[22px] -translate-y-1/2 select-none items-center justify-center transition-transform duration-120 ease-out motion-reduce:transition-none ${
         state() === "failed" ? "hover:scale-[1.08] active:scale-[0.90]" : ""
       } ${active() ? "" : "pointer-events-none"}`}
     >
@@ -945,8 +946,12 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
     }).catch(() => openPersonaMenu(x, y, undefined, tapbackOnly));
   };
   const tapbackHighlighted = () => pipMessageMenu()?.tapbackOnly === true && pipMessageMenu()?.displayId === props.row.id;
+  const openMobileActions = () => {
+    if (platform.desktop || !isPersonaSession() || !isSms()) return;
+    openMobileBubbleSheet(messageSnapshot());
+  };
   const tapbackPress = createPipLongPress(() => {
-    if (!isPersonaSession() || !isSms()) return;
+    if (!platform.desktop || !isPersonaSession() || !isSms()) return;
     void beginMeasuredPipLongPressFocus(messageSnapshot());
   });
   cleanup(() => tapbackPress.dispose());
@@ -966,6 +971,10 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
 
   const contextMenu = (e: { pagePosition: { x: number; y: number } }) => {
     if (isPersonaSession() && isSms()) {
+      if (!platform.desktop) {
+        openMobileActions();
+        return;
+      }
       openPersonaMenuAtNode(e.pagePosition.x, e.pagePosition.y, pipMenuNode(props.row.id) ?? pipMessageNode(props.row.id) ?? bubbleNode() ?? mediaNode() ?? clusterNode() ?? hostNode());
       return;
     }
@@ -984,7 +993,10 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
     );
   };
 
-  const caps = () => (isSms() ? SMS_USER_BUBBLE_CAPS : CODING_USER_BUBBLE_CAPS);
+  const caps = () => {
+    if (!platform.desktop) return mobileUserBubbleCaps(hasImages() || fileMedia().length > 0);
+    return isSms() ? SMS_USER_BUBBLE_CAPS : CODING_USER_BUBBLE_CAPS;
+  };
   const textType = () => (isSms() ? bubbleType() : `${readingType()} ${bubbleLeading()}`);
 
   return (
@@ -1001,9 +1013,9 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
             style={{ visibility: pipFocusCoveredId() === props.row.id ? "hidden" : "visible" }}
           >
             <If when={!hasBubble() && (hasImages() || fileMedia().length > 0)}>
-              <View ref={(node: ViewRef | undefined) => mediaNode.set(node)} class={`relative max-w-full ${tapbackHighlighted() ? "shadow-sm" : ""}`} onContextMenu={contextMenu} onPressDown={tapbackPress.down} onMouseMove={tapbackPress.move} onMouseLeave={tapbackPress.cancel} onPressUp={tapbackPress.up} onPress={onBubblePress}>
+              <View ref={(node: ViewRef | undefined) => mediaNode.set(node)} class={`relative max-w-full ${tapbackHighlighted() ? "shadow-sm" : ""}`} onContextMenu={contextMenu} onLongPress={platform.desktop ? undefined : openMobileActions} onPressDown={platform.desktop ? tapbackPress.down : undefined} onMouseMove={platform.desktop ? tapbackPress.move : undefined} onMouseLeave={platform.desktop ? tapbackPress.cancel : undefined} onPressUp={platform.desktop ? tapbackPress.up : undefined} onPress={onBubblePress}>
                 {isPersonaSession() && isSms() ? <PipMessageAdornments scope={personaScope()} target={messageTarget()} side="right" /> : null}
-                {isPersonaSession() && isSms() ? <PipMessageHoverActions side="right" onPress={openPersonaActions} /> : null}
+                {platform.desktop && isPersonaSession() && isSms() ? <PipMessageHoverActions side="right" onPress={openPersonaActions} /> : null}
                 <View class="items-end gap-1.5">
                   <If when={hasImages()}>
                     <UserImages rowId={props.row.id} images={imageBlocks()} missing={missingImages()} onContextMenu={contextMenu} />
@@ -1030,14 +1042,17 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
                 style={isSms() ? { opacity: flying() ? 0 : 1 } : undefined}
                 selectable
                 onContextMenu={contextMenu}
-                onPressDown={tapbackPress.down}
-                onMouseMove={tapbackPress.move}
-                onMouseLeave={tapbackPress.cancel}
-                onPressUp={tapbackPress.up}
+                onLongPress={platform.desktop ? undefined : openMobileActions}
+                onPressDown={platform.desktop ? tapbackPress.down : undefined}
+                onMouseMove={platform.desktop ? tapbackPress.move : undefined}
+                onMouseLeave={platform.desktop ? tapbackPress.cancel : undefined}
+                onPressUp={platform.desktop ? tapbackPress.up : undefined}
                 onPress={onBubblePress}
               >
                 {isPersonaSession() && isSms() ? <PipMessageAdornments scope={personaScope()} target={messageTarget()} side="right" /> : null}
-                {isPersonaSession() && isSms() ? <PipMessageHoverActions side="right" onPress={openPersonaActions} /> : null}
+                <If when={platform.desktop && isPersonaSession() && isSms() && props.row.deliveryState !== "failed" && props.row.deliveryState !== "retrying"}>
+                  <PipMessageHoverActions side="right" onPress={openPersonaActions} />
+                </If>
                 {isSms() ? <UserDeliveryRetry row={props.row} /> : null}
                 <If when={sms()?.last}>
                   <BubbleTail side="right" tone="brand" />
@@ -1149,7 +1164,7 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
                 onPress={() => recallQueuedRow(props.row, false)}
               />
             </If>
-            <If when={props.row.text}>
+            <If when={platform.desktop && Boolean(props.row.text)}>
               <CopyButton
                 id={props.row.id}
                 text={props.row.text}
@@ -1634,8 +1649,18 @@ function ActivityView(props: { row: ActivityRow; maxHeight: number }) {
   let detailsY = 0;
   let detailsViewHeight = 0;
   let detailsContentHeight = 0;
+  let lastQY = -1;
+  let lastQViewH = -1;
+  let lastQContentH = -1;
   const syncDetailsMask = () => {
-    const next = edgeFadeMask(detailsViewHeight, detailsY, detailsContentHeight - detailsViewHeight - detailsY);
+    const qY = Math.round(detailsY);
+    const qViewH = Math.round(detailsViewHeight);
+    const qContentH = Math.round(detailsContentHeight);
+    if (qY === lastQY && qViewH === lastQViewH && qContentH === lastQContentH) return;
+    lastQY = qY;
+    lastQViewH = qViewH;
+    lastQContentH = qContentH;
+    const next = edgeFadeMask(qViewH, qY, qContentH - qViewH - qY);
     if (next !== untracked(detailsMask)) detailsMask.set(next);
   };
   const detailsScrolled = (e: ScrollEvent) => {
@@ -1939,12 +1964,16 @@ type DeliveryItem = Extract<Row, { kind: "delivery" }>;
 function DeliveryRow(props: { row: DeliveryItem }) {
   const getStream = MediaStreamContext();
   const open = () => isOpen(props.row.id, false);
-  const label = () =>
-    props.row.status === "blocked"
+  const sourceSession = () => (props.row.from === "external" ? undefined : daemonSessionOfId(props.row.from));
+  const presetSetup = () => props.row.fromTitle === "Preset setup" || props.row.fromTitle === "预设初始化";
+  const label = () => {
+    if (presetSetup() && !sourceSession()) return tr("Preset setup", "预设初始化");
+    return props.row.status === "blocked"
       ? tf("{fromTitle} is waiting on you", "「{fromTitle}」在等待你确认", {"fromTitle": props.row.fromTitle})
       : props.row.status === "failed"
         ? tf("{fromTitle} stopped", "「{fromTitle}」已停止", {"fromTitle": props.row.fromTitle})
         : tf("Answer from {fromTitle}", "「{fromTitle}」的回答", {"fromTitle": props.row.fromTitle});
+  };
   const media = () => {
     const items = [
       ...extractDeliveryMedia(props.row.text, workspacePath(), backend().home(), props.row.id),
@@ -2013,12 +2042,14 @@ function DeliveryRow(props: { row: DeliveryItem }) {
         <If when={props.row.status === "blocked"}>
           <View class="size-1.5 rounded-full bg-warning" />
         </If>
-        <IconButton
-          icon="external"
-          size="sm"
-          label={tf("Open {fromTitle}", "打开「{fromTitle}」", {"fromTitle": props.row.fromTitle})}
-          onPress={() => openDaemonSession(props.row.from)}
-        />
+        <If when={Boolean(sourceSession())}>
+          <IconButton
+            icon="external"
+            size="sm"
+            label={tf("Open {fromTitle}", "打开「{fromTitle}」", {"fromTitle": props.row.fromTitle})}
+            onPress={() => openDaemonSession(props.row.from)}
+          />
+        </If>
       </View>
     </Collapsible>
   );

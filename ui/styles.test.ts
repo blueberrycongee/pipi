@@ -6,7 +6,11 @@ import {
   GLASS_ISLAND_SURFACE,
   glassIslandStyleFor,
   glassIslandSurfaceFor,
+  isIos26OrNewer,
   isMacos26OrNewer,
+  liquidGlassIosFor,
+  liquidGlassStyleFor,
+  liquidGlassSurfaceFor,
 } from "./styles";
 
 // Pure macOS 26 Liquid Glass island recipes and version gating across all four
@@ -77,4 +81,32 @@ test("GLASS_ISLAND constants match the current platform helpers", () => {
   expect(GLASS_ISLAND_SURFACE).toBe(glassIslandSurfaceFor());
   expect(GLASS_ISLAND_STYLE).toEqual(glassIslandStyleFor());
   expect(GLASS_ISLAND_INTERACTIVE).toBe("hover:bg-foreground/4 active:bg-foreground/8");
+});
+
+test("iOS 26 Liquid Glass uses uncovered native clear glass, while older iOS keeps material fallback", () => {
+  expect(isIos26OrNewer("ios", "26")).toBe(true);
+  expect(isIos26OrNewer("ios", "26.1")).toBe(true);
+  expect(isIos26OrNewer("ios", "27.0.1")).toBe(true);
+  expect(isIos26OrNewer("ios", "18.4")).toBe(false);
+  expect(isIos26OrNewer("macos", "26.1")).toBe(false);
+
+  for (const version of ["26", "27.0.1"]) {
+    const surface = liquidGlassSurfaceFor("ios", version);
+    expect(surface).toBe("shadow-glass dark:shadow-glass-dark");
+    expect(surface.includes("bg-")).toBe(false);
+    expect(surface.includes("border")).toBe(false);
+    expect(surface.includes("corner-squircle")).toBe(false);
+    expect(liquidGlassStyleFor("ios", version)).toEqual(GLASS_CLEAR);
+    expect(liquidGlassIosFor("ios", version)).toBe(undefined);
+  }
+
+  expect(liquidGlassSurfaceFor("ios", "18.4")).toBe("border-[0.5px] border-hairline bg-card/28 shadow-raised dark:bg-card/24");
+  expect(liquidGlassStyleFor("ios", "18.4").glassEffect).toBe(undefined);
+  expect(liquidGlassStyleFor("ios", "18.4").backdropFilter).toBe("blur(24px) saturate(180%)");
+  expect(liquidGlassIosFor("ios", "18.4")).toEqual({ backdropMaterial: "regular" });
+
+  expect(liquidGlassSurfaceFor("android", "15")).toBe("border-[0.5px] border-hairline-hover bg-card/84 shadow-raised dark:bg-card/80");
+  expect(liquidGlassSurfaceFor("windows", "11")).toBe("border-[0.5px] border-hairline bg-card/65 shadow-raised dark:bg-card/58");
+  expect(liquidGlassStyleFor("android", "15").glassEffect).toBe("regular");
+  expect(liquidGlassIosFor("android", "15")).toBe(undefined);
 });

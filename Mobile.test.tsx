@@ -59,6 +59,12 @@ async function pairByHand(app: App) {
   await intoChat(app);
 }
 
+/** Return is the phone's newline key; sending is always the capsule's explicit send button. */
+async function sendComposer(app: App) {
+  await app.waitFor("id:composer-send", { timeout: 10_000 });
+  await app.press("id:composer-send");
+}
+
 /**
  * Whether the computer side is up (`dev/run-mobile-tests.mjs` started it), found out once by pairing with it;
  * and its id, which a pairing link names.
@@ -92,7 +98,7 @@ computerTest("pairs with a code typed by hand, then drives the computer's agent 
   await app.waitFor("id:setup-pair");
   await pairByHand(app);
   await app.type("label:Message", "hello from the phone");
-  await app.submit("label:Message");
+  await sendComposer(app);
   await replied(app, "hello from the phone");
 
   // Back on the list there is one row — Pip — and no computer name under the title while the link is healthy.
@@ -162,7 +168,7 @@ headlessComputerTest("a scanned pairing code opens the app and connects; the nex
   await again.setLifecycle("background");
   await again.setLifecycle("active");
   await again.type("label:Message", "still there?");
-  await again.submit("label:Message");
+  await sendComposer(again);
   await replied(again, "still there?");
 
   // Disconnecting goes back to the computers, where this one is listed.
@@ -196,7 +202,7 @@ test.skip("a network drop is a quiet state that fixes itself; nothing is lost", 
   const app = await launch();
   await pairByHand(app);
   await app.type("label:Message", "a slow answer please");
-  await app.submit("label:Message");
+  await sendComposer(app);
 
   // Cut the network between the phone and the computer.
   await control("/drop?ms=3000");
@@ -218,7 +224,7 @@ computerTest("attaches an image and the agent sees it", async () => {
   await app.waitFor("id:composer-image");
 
   // Sending it: the agent reports what it received (with dynamic bytes and hash, so substring check).
-  await app.submit("label:Message");
+  await sendComposer(app);
   await app.waitUntil(() => app.texts().some((t) => t.startsWith("You sent 1 image")), { timeout: 30_000 });
 }, 45_000);
 
@@ -227,7 +233,7 @@ computerTest("approves a shell command the agent asks to run", async () => {
   await pairByHand(app);
 
   await app.type("label:Message", "approve");
-  await app.submit("label:Message");
+  await sendComposer(app);
   await app.waitFor("text:Allow shell command?", { timeout: 25_000 });
   await app.press("text:Allow");
   await app.waitUntil(() => app.texts().some((t) => t.includes("12 of 12")), { timeout: 25_000 });
@@ -238,7 +244,7 @@ computerTest("delegates to a sub-agent session and reports its answer", async ()
   await pairByHand(app);
 
   await app.type("label:Message", "delegate");
-  await app.submit("label:Message");
+  await sendComposer(app);
   await app.waitUntil(() => app.texts().some((t) => t.includes("Started a helper session")), { timeout: 50_000 });
 }, 70_000);
 
@@ -259,7 +265,7 @@ computerTest("a Super Agent's conversation keeps only floating glass — back an
   expect(!app.shows("id:chat-title"), "a Super Agent says who it is itself; the bar adds no title");
 
   await app.type("label:Message", "hello gestures");
-  await app.submit("label:Message");
+  await sendComposer(app);
   await replied(app, "hello gestures");
 
   // Back to the list: the Super Agent is a row there, and a press pushes its conversation again as it was left.
@@ -278,7 +284,7 @@ nativeComputerTest("a background helper failure stays out of the back button and
   // "delegate failure" starts a session under this one and makes that helper fail
   // deterministically: coding subtasks stay out of the IM back button and banners.
   await app.type("label:Message", "delegate failure");
-  await app.submit("label:Message");
+  await sendComposer(app);
   await app.waitUntil(() => app.texts().some((t) => t.includes("Started a helper session")), { timeout: 50_000 });
   expect(!app.shows("id:sessions-failed"), "back button never shows a failure mark for coding subtasks");
   expect(!app.shows("id:attention-banner"), "no failure banner interrupts the conversation");
@@ -310,7 +316,7 @@ computerTest("mobile ergonomics: bottom-docked composer, a Super Agent message b
   expect(!app.shows("id:composer-send"), "empty bubble hides the embedded send button");
   await app.type("label:Message", "Please check the build");
   await app.waitFor("id:composer-send");
-  await app.submit("label:Message");
+  await sendComposer(app);
   await replied(app, "Please check the build");
 
   // A vertical drag reads the conversation; it never leaves it.
@@ -319,10 +325,17 @@ computerTest("mobile ergonomics: bottom-docked composer, a Super Agent message b
   expect(app.shows("id:mobile-chat-pane") && app.shows("id:chat-back"), "a vertical drag stays in the conversation");
 
   expect(!app.texts().includes("Claude Sonnet 4.5"), "a Super Agent keeps its own model; the bar offers no model chip");
+  let attachmentSheet: { title?: string | null; buttons?: string[]; sheet?: boolean } | undefined;
+  app.onDialog((dialog) => {
+    attachmentSheet = { buttons: dialog.buttons, sheet: dialog.sheet };
+    return null;
+  });
   await app.press("id:composer-add");
-  await app.waitFor("id:attach-image");
-  expect(!app.shows("id:composer-option-model"), "a Super Agent keeps its own model in the options sheet too");
-  await app.press("label:Close");
+  await app.waitUntil(() => attachmentSheet !== undefined, { timeout: 10_000 });
+  expect(attachmentSheet?.sheet === true, "the plus button uses a compact native action sheet");
+  expect(JSON.stringify(attachmentSheet?.buttons) === JSON.stringify(["Photo Library", "Choose File", "Cancel"]), "the plus sheet carries only photo/file/cancel");
+  expect(!app.shows("id:composer-option-model"), "a Super Agent keeps its own model out of the compact attachment sheet");
+  expect(!app.shows("id:composer-options-sheet"), "the options drawer never opens from the plus button");
 
   // Settings exposes the reading text size, and no code size at all.
   await leaveChat(app);

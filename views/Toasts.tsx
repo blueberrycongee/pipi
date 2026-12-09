@@ -1,8 +1,9 @@
-import { cleanup, createAnimatedValue, createMotion, effect, PanResponder, platform, reduceMotion, signal, Text, untracked, View } from "nsh";
+import { cleanup, createAnimatedValue, createMotion, effect, keymap, PanResponder, platform, reduceMotion, signal, Text, untracked, View } from "nsh";
 import { compactLayout, hapticLight, topBarHeight } from "../lib/layout";
 import { effectiveTitleBarBottom } from "../lib/platform-chrome";
 import { Button as BaseButton } from "nsh/base";
 import { tr } from "../lib/i18n";
+import { flushUndoableActions, hasPendingUndoableAction, undoLatestPending } from "../lib/undoable";
 import { activeToasts, dismissToast, pauseToast, resumeToast, type Toast } from "../store/app";
 import { IconButton } from "../ui/Button";
 import { Icon, type IconName, type Tone } from "../ui/Icon";
@@ -82,8 +83,8 @@ function ToastCard(props: { toast: Toast; leaving: boolean }) {
               <BaseButton
                 onPress={() => {
                   const fn = act().onPress;
-                  dismissToast(props.toast.id);
                   fn();
+                  dismissToast(props.toast.id);
                 }}
                 class={`${uiHeight(24)} shrink-0 flex-row items-center rounded-md corner-squircle bg-secondary px-2 ${PRESS} ${FOCUS_RING} hover:bg-secondary/80 active:bg-secondary/70`}
               >
@@ -102,6 +103,11 @@ function ToastCard(props: { toast: Toast; leaving: boolean }) {
 export function Toasts() {
   const shown = signal<{ toast: Toast; leaving: boolean }[]>([]);
   const timers = new Map<number, ReturnType<typeof setTimeout>>();
+
+  effect(() => {
+    if (!hasPendingUndoableAction()) return;
+    cleanup(keymap.bind("mod+z", () => undoLatestPending(), { when: "notEditing" }));
+  });
 
   effect(() => {
     const live = activeToasts();
@@ -151,6 +157,7 @@ export function Toasts() {
   cleanup(() => {
     for (const timer of timers.values()) clearTimeout(timer);
     timers.clear();
+    void flushUndoableActions();
   });
 
   return (

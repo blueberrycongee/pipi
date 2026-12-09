@@ -83,6 +83,62 @@ const messageLines = (file) =>
     .filter(Boolean)
     .filter((line) => JSON.parse(line)?.type === "message");
 
+test("Agy backfills only the anchored suffix: newer, edit-aware, and bounded by the next user", async (t) => {
+  const bridge = startSession(t, { agentId: "antigravity", driver: "acp" });
+  const original = process.env.ANTIGRAVITY_CLI_HOME;
+  process.env.ANTIGRAVITY_CLI_HOME = bridge.dir;
+  t.after(() => {
+    if (original === undefined) delete process.env.ANTIGRAVITY_CLI_HOME;
+    else process.env.ANTIGRAVITY_CLI_HOME = original;
+  });
+  const now = Date.now();
+  const text = (value) => ({ type: "text", text: value });
+  const step = (type, content, at) => ({ type, content, status: "DONE", created_at: new Date(at).toISOString() });
+  const nativeThreadId = "native-wake";
+  const header = { type: "pipi_external_session", version: 2, id: "current", driver: "acp", agentId: "antigravity", nativeThreadId, cwd: bridge.dir };
+  const logs = path.join(bridge.dir, "brain", nativeThreadId, ".system_generated", "logs");
+  fs.mkdirSync(logs, { recursive: true });
+  const file = path.join(bridge.dir, "current.pipi-agent.jsonl");
+  const write = (messages, steps) => {
+    fs.writeFileSync(file, `${[header, ...messages.map((message) => ({ type: "message", message }))].map((row) => JSON.stringify(row)).join("\n")}\n`);
+    fs.writeFileSync(path.join(logs, "transcript_full.jsonl"), steps.map((s) => JSON.stringify(s)).join("\n"));
+  };
+  let seq = 0;
+  const rpc = async (type, params) => {
+    const id = `req${++seq}`;
+    bridge.send({ id, type, ...params });
+    const reply = await bridge.waitRecord((r) => r.type === "response" && r.id === id);
+    assert.equal(reply.success, true, reply.error);
+    return reply.data;
+  };
+  const load = async () => {
+    await rpc("switch_session", { sessionPath: file });
+    return (await rpc("get_messages")).messages;
+  };
+  const user = { role: "user", content: [text("继续")], timestamp: now };
+  write([user], [
+    step("USER_INPUT", "继续", now - 8 * 3600_000), step("PLANNER_RESPONSE", "old answer", now + 100),
+  ]);
+  assert.deepEqual(await load(), [user], "equal text from hours ago cannot anchor even a newer answer");
+  await rpc("new_session");
+
+  const assistant = { role: "assistant", content: [text("first"), text("second")], stopReason: "stop", timestamp: now + 10 };
+  write([user, assistant], [
+    step("USER_INPUT", "继续", now), step("PLANNER_RESPONSE", "second", now + 10),
+    step("PLANNER_RESPONSE", "backdated", now + 5), step("PLANNER_RESPONSE", "first", now + 11),
+    step("PLANNER_RESPONSE", "edited away", now + 12), step("PLANNER_RESPONSE", "wake", now + 13),
+    step("USER_INPUT", "继续", now + 14), step("PLANNER_RESPONSE", "unseen turn", now + 15),
+  ]);
+  fs.writeFileSync(`${file}.pipi-edits.jsonl`, JSON.stringify({ type: "message_edit", key: "old", original: "edited away", content: "", at: now }));
+  const first = await load();
+  assert.deepEqual(first.slice(0, 2), [user, assistant]);
+  assert.deepEqual(first.slice(2).map((m) => m.content), [[text("wake")]]);
+  assert.equal(first[2].turnStart, true);
+  assert.deepEqual(messageLines(file).map((line) => JSON.parse(line).message), first);
+  await rpc("new_session");
+  assert.deepEqual(await load(), first, "a second load must not replay the same suffix");
+});
+
 test("P1-5: changeSession flushes a pending coalesced save before new_session replaces messages", async (t) => {
   const bridge = startSession(t);
   present(bridge, 1);

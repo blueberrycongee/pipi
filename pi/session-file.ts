@@ -1,5 +1,6 @@
 import fs from "fs/promises";
 import { editSnapshot, parseEdits } from "../sidecar/message-edits-core.mjs";
+import { DEFAULT_TAIL_TURNS, isCanonicalTurnBoundary, sanitizeCorruptedReconcileRuns } from "../sidecar/session-heal-core.mjs";
 import type {
   AgentMessage,
   AssistantMessage,
@@ -37,6 +38,7 @@ export interface SessionSnapshot {
   truncatedHead?: boolean;
   headOffsetBytes?: number;
   totalBytes?: number;
+  mtimeMs?: number;
 }
 
 export interface SessionTailRead {
@@ -45,10 +47,12 @@ export interface SessionTailRead {
   /** Byte offset in the whole file at which `tailText` begins. */
   tailOffsetBytes: number;
   totalBytes: number;
+  mtimeMs?: number;
   /** Byte offset at which the file's first message line begins (right after the header line). Older daemons omit it; `tailReadHeadEnd` derives it then. */
   headEndBytes?: number;
   /** Byte offset at which the window's first whole line begins: below it is the one partial line the window cut. */
   lineStartBytes?: number;
+  lineBytes?: number[];
 }
 
 export interface SessionSnapshotOptions {
@@ -140,6 +144,7 @@ function parseExternalSnapshot(lines: Record<string, unknown>[], options?: Sessi
         }
       : undefined;
 
+  const messages = agentId === "antigravity" ? sanitizeCorruptedReconcileRuns(rawMessages) : rawMessages;
   return {
     kind: "external",
     id: typeof header.id === "string" ? header.id : undefined,
@@ -150,7 +155,7 @@ function parseExternalSnapshot(lines: Record<string, unknown>[], options?: Sessi
     model,
     thinkingLevel: asThinkingLevel(header.thinkingLevel),
     context,
-    messages: options?.keepBackgroundTools ? rawMessages : stripStaleBackgroundFlags(rawMessages),
+    messages: options?.keepBackgroundTools ? messages : stripStaleBackgroundFlags(messages),
   };
 }
 
@@ -189,7 +194,8 @@ function activeBranch(entries: PiTreeEntry[], leafId?: string | null): PiTreeEnt
   if (hasTreeIds && entries.length > 0) {
     const reversed: PiTreeEntry[] = [];
     const seen = new Set<string>();
-    const fallbackLeaf = [...entries].reverse().find((entry) => typeof entry.id === "string" && entry.id);
+    const fileOrderLeaf = [...entries].reverse().find((entry) => typeof entry.id === "string" && entry.id);
+    const fallbackLeaf = fileOrderLeaf;
     let cur: PiTreeEntry | undefined = leafId === undefined ? fallbackLeaf : (byId.get(leafId) ?? fallbackLeaf);
     while (cur) {
       if (typeof cur.id === "string") {
@@ -208,9 +214,7 @@ function activeBranch(entries: PiTreeEntry[], leafId?: string | null): PiTreeEnt
   return pathEntries;
 }
 
-function parsePiSnapshot(lines: Record<string, unknown>[]): SessionSnapshot {
-  const header = lines[0];
-  const entries = lines.slice(1) as PiTreeEntry[];
+function piActiveLeafId(header: Record<string, unknown>, entries: readonly PiTreeEntry[]): string | null | undefined {
   let activeLeaf: string | null | undefined;
   if (typeof header.leafId === "string" && header.leafId) activeLeaf = header.leafId;
   else if (header.leafId === null) activeLeaf = null;
@@ -219,7 +223,13 @@ function parsePiSnapshot(lines: Record<string, unknown>[]): SessionSnapshot {
     if (typeof rawLeaf === "string" && rawLeaf) activeLeaf = rawLeaf;
     else if (rawLeaf === null) activeLeaf = null;
   }
-  const pathEntries = activeBranch(entries, activeLeaf);
+  return activeLeaf;
+}
+
+function parsePiSnapshot(lines: Record<string, unknown>[]): SessionSnapshot {
+  const header = lines[0];
+  const entries = lines.slice(1) as PiTreeEntry[];
+  const pathEntries = activeBranch(entries, piActiveLeafId(header, entries));
   let name: string | undefined;
   for (const entry of entries) {
     if (entry.type === "session_info" && typeof entry.name === "string" && entry.name) name = entry.name;
@@ -387,12 +397,6 @@ function parseJsonObject(line: string): Record<string, unknown> | undefined {
   return undefined;
 }
 
-function parsedEntryIsTurnBoundary(entry: Record<string, unknown>): boolean {
-  if (entry.type !== "message" || !entry.message || typeof entry.message !== "object") return false;
-  const msg = entry.message as { role?: unknown; turnStart?: unknown };
-  return msg.role === "user" || msg.turnStart === true;
-}
-
 /**
  * Where the file's first message line begins: the daemon's own figure, or —
  * for a read that predates it — the header line's UTF-8 length plus its LF.
@@ -416,17 +420,19 @@ export function parseSessionTailSnapshot(
   read: SessionTailRead,
   options?: SessionSnapshotOptions & { minTurns?: number },
 ): SessionSnapshot | undefined {
-  const minTurns = Math.max(1, options?.minTurns ?? 12);
+  const minTurns = Math.max(1, options?.minTurns ?? DEFAULT_TAIL_TURNS);
   const headEndBytes = tailReadHeadEnd(read);
   const split = read.tailText.split("\n");
   // The window's first whole line: the daemon says exactly where it starts; the
   // fallback counts the cut fragment (`utf8Length` of what was decoded, plus
   // its LF), which is exact whenever the cut fell on a character boundary.
   let firstLineBytes = read.tailOffsetBytes;
+  let lineOffsetsReliable = true;
   if (Number.isFinite(read.lineStartBytes) && (read.lineStartBytes as number) >= read.tailOffsetBytes) {
     firstLineBytes = read.lineStartBytes as number;
   } else if (read.tailOffsetBytes > 0) {
-    firstLineBytes = read.tailOffsetBytes + utf8Length(`${split[0] ?? ""}\n`);
+    if ((split[0] ?? "").includes("\uFFFD")) lineOffsetsReliable = false;
+    else firstLineBytes = read.tailOffsetBytes + utf8Length(`${split[0] ?? ""}\n`);
   }
   const partialHead = firstLineBytes > read.tailOffsetBytes;
   // The window opens on the file's own first message line (right after its
@@ -438,21 +444,35 @@ export function parseSessionTailSnapshot(
   // boundary; a line the writer has not finished yet stays as it is (the parser
   // tolerates it) rather than costing the newest message of a live file.
   if (split.at(-1) === "") split.pop();
-  const lines: { text: string; offset: number; obj?: Record<string, unknown> }[] = [];
-  for (const text of split) {
+  const lines: { offset: number; obj?: Record<string, unknown> }[] = [];
+  for (let i = 0; i < split.length; i++) {
+    const text = split[i];
     const at = lineOffset;
-    lineOffset += utf8Length(text) + 1;
-    if (text) lines.push({ text, offset: at });
+    lineOffset += (read.lineBytes?.[i + (partialHead ? 1 : 0)] ?? utf8Length(text)) + 1;
+    if (text) lines.push({ obj: parseJsonObject(text), offset: at });
   }
   if (!lines.length) return undefined;
+
+  const headerObj = parseJsonObject(read.headLine);
+  if (!headerObj) return undefined;
+
+  // Pi files are trees, and a `/tree` branch can append dead entries after the
+  // active leaf. Resolve the active branch before counting turns; otherwise a
+  // dead branch at EOF would consume the whole tail window.
+  let windowLines = lines;
+  if (headerObj.type === "session") {
+    const entries = lines.map(({ obj }) => obj).filter((obj): obj is PiTreeEntry => Boolean(obj));
+    const branch = new Set(activeBranch(entries, piActiveLeafId(headerObj, entries)));
+    windowLines = lines.filter(({ obj }) => obj && branch.has(obj as PiTreeEntry));
+    if (!windowLines.length) return undefined;
+  }
 
   let start = 0;
   let turns = 0;
   let earliestBoundary = -1;
-  for (let at = lines.length - 1; at >= 0; at--) {
-    const obj = parseJsonObject(lines[at].text);
-    lines[at].obj = obj;
-    if (!obj || !parsedEntryIsTurnBoundary(obj)) continue;
+  const messages = windowLines.map(({ obj }) => obj?.type === "message" ? obj.message : undefined);
+  for (let at = windowLines.length - 1; at >= 0; at--) {
+    if (!isCanonicalTurnBoundary(messages, at)) continue;
     turns++;
     // The scan runs downward, so the last boundary it meets is the earliest one.
     earliestBoundary = at;
@@ -470,18 +490,14 @@ export function parseSessionTailSnapshot(
     else if (earliestBoundary < 0) return undefined;
     else start = earliestBoundary;
   }
-  // The file's first message line is in hand: nothing older is left to load.
+  // The file's first active-branch entry is in hand: nothing older is left to load.
   const reachedStart = opensFile && start === 0;
-  const headerObj = parseJsonObject(read.headLine);
-  if (!headerObj) return undefined;
   const parsed: Record<string, unknown>[] = [headerObj];
-  // Pi files are trees. A positioned tail normally cuts away the first kept
-  // entry's parent, which would make activeBranch() stop before the visible
-  // leaf. Re-root that boundary entry — and only it: a line that keeps its own
-  // `parentId: null` (the file's first message) is already a root, and re-rooting
-  // the line after it would drop that first message instead.
-  for (let i = start; i < lines.length; i++) {
-    const obj = lines[i].obj;
+  // A positioned tail normally cuts away the first kept entry's parent. Re-root
+  // that boundary entry — and only it: a line that keeps its own `parentId: null`
+  // is already a root, and re-rooting the line after it would drop the first message.
+  for (let i = start; i < windowLines.length; i++) {
+    const obj = windowLines[i].obj;
     if (!obj) continue;
     if (i === start && typeof obj.parentId === "string" && obj.parentId) {
       parsed.push({ ...obj, parentId: null });
@@ -494,8 +510,9 @@ export function parseSessionTailSnapshot(
   return {
     ...snap,
     truncatedHead: !reachedStart,
-    headOffsetBytes: reachedStart ? 0 : lines[start].offset,
+    headOffsetBytes: reachedStart ? 0 : lineOffsetsReliable ? windowLines[start].offset : undefined,
     totalBytes: read.totalBytes,
+    mtimeMs: read.mtimeMs,
   };
 }
 

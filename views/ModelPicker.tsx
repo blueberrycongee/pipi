@@ -97,6 +97,17 @@ export function ModelList(props: { onChosen: () => void; touch?: boolean; class?
 }
 
 
+const THINKING_LEVEL_ORDER: Record<string, number> = {
+  off: 0,
+  none: 0,
+  minimal: 1,
+  low: 2,
+  medium: 3,
+  high: 4,
+  xhigh: 5,
+  max: 6,
+};
+
 /** Effective thinking levels for the composer: trusts live engine levels, falling back to model-advertised `effortLevels`. */
 export function effectiveThinkingLevels(
   reported: readonly ThinkingLevel[],
@@ -104,10 +115,13 @@ export function effectiveThinkingLevels(
   preferModel = false,
 ): ThinkingLevel[] {
   const advertised = model?.effortLevels?.filter((value): value is ThinkingLevel => typeof value === "string" && value.length > 0);
-  if (preferModel && advertised && advertised.length > 1) return [...new Set(advertised)];
-  if (reported.length > 1) return [...reported];
-  if (advertised && advertised.length > 1) return [...new Set(advertised)];
-  return [...reported];
+  const pick = () => {
+    if (preferModel && advertised && advertised.length > 1) return [...new Set(advertised)];
+    if (reported.length > 1) return [...reported];
+    if (advertised && advertised.length > 1) return [...new Set(advertised)];
+    return [...reported];
+  };
+  return pick().sort((a, b) => (THINKING_LEVEL_ORDER[a] ?? 99) - (THINKING_LEVEL_ORDER[b] ?? 99));
 }
 
 function activeComposerThinkingLevels(): ThinkingLevel[] {
