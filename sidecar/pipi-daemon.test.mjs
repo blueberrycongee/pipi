@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import net from "node:net";
 import test from "node:test";
 import { removeTempDir, stopChildProcess, tempDir } from "../tests/node-temp.mjs";
 import { fileURLToPath } from "node:url";
@@ -3745,6 +3746,60 @@ test("an unclean daemon restart raises one unread notice for an interrupted user
   assert.equal(after.sessions.get(id)?.status, "interrupted");
   assert.equal(after.sessions.get(id)?.unreadCount, 1);
   assert.equal(after.sessions.get(id)?.unread, true);
+});
+
+test("importing the daemon module as a library never starts channel or mesh networking", async (t) => {
+  const tmp = tempDir("pipi-daemon-import-purity-");
+  const homeDir = path.join(tmp, "home");
+  fs.mkdirSync(path.join(homeDir, "channels"), { recursive: true });
+  fs.writeFileSync(path.join(homeDir, "channels", "weixin.json"), JSON.stringify({
+    version: 1,
+    accountId: "bot-1",
+    userId: "owner-1",
+    token: "bot-token",
+    baseUrl: null,
+    boundPersonaId: "default",
+    pairedPeers: ["peer-1"],
+    pairing: { code: "654321", createdAt: 1, expiresAt: Date.now() + 60_000, failedAttempts: 0, lockedUntil: 0, rotation: 1 },
+    contextTokens: { "bot-1:peer-1": "ctx" },
+    getUpdatesBuf: "cursor-0",
+    status: "connected",
+    updatedAt: 1,
+  }), { mode: 0o600 });
+
+  const sockets = new Set();
+  const hanging = net.createServer((socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+  await new Promise((resolve) => hanging.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    for (const socket of sockets) socket.destroy();
+    hanging.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const child = spawn(process.execPath, ["--input-type=module", "-e", 'await import("./sidecar/pipi-daemon.mjs");'], {
+    cwd: path.join(__dirname, ".."),
+    env: {
+      ...process.env,
+      PIPI_HOME: homeDir,
+      PIPI_WEIXIN_BASE_URL: `http://127.0.0.1:${hanging.address().port}`,
+      PIPI_MOBILE_BETA: "1",
+      HTTP_PROXY: "",
+      HTTPS_PROXY: "",
+      http_proxy: "",
+      https_proxy: "",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  t.after(() => stopChildProcess(child));
+  const exited = await Promise.race([
+    new Promise((resolve) => child.once("exit", () => resolve(true))),
+    new Promise((resolve) => setTimeout(() => resolve(false), 900)),
+  ]);
+  assert.equal(exited, true, "a module import must exit cleanly instead of owning channel/mesh network handles");
+  assert.equal(sockets.size, 0, "a module import must not open the channel's long-poll socket");
 });
 
 test("legacy registry unread booleans hydrate as numeric counts", async (t) => {

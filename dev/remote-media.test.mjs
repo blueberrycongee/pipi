@@ -267,6 +267,10 @@ test("the remote-host media RPC serves workspace files to a read-only device and
   assert.equal((await device.call("media.stat", { path: note })).exists, true);
   assert.equal((await device.call("media.read", { path: note, encoding: "utf8" })).data.includes("Weekend plan"), true);
   assert.equal((await device.call("media.read", { path: image, encoding: "base64" })).data, PNG_1X1);
+  const cachedImage = path.join(dataDir, "media-cache", "cached-external-image.png");
+  fs.mkdirSync(path.dirname(cachedImage), { recursive: true });
+  fs.writeFileSync(cachedImage, Buffer.from(PNG_1X1, "base64"));
+  assert.equal((await device.call("media.read", { path: cachedImage, encoding: "base64" })).data, PNG_1X1);
 
   host.send({ type: "set_device_scope", deviceId: device.credentials.deviceId, scope: "read-only" });
   await host.next("devices", (event) => event.devices.some((entry) => entry.id === device.credentials.deviceId && entry.scope === "read-only"));

@@ -604,8 +604,8 @@ test("a prompt image keeps a readable cache file when the bridge lets its bytes 
   // after the save, so its bytes come from the cache file once memory let go.
   assert.ok(prompts[0].some((item) => item.type === "image" && item.data === data));
 
-  // The session file still holds the payload whole, so the snapshot read on the
-  // way into the session draws the very same row.
+  // New writes do not duplicate the payload into the JSONL: the row names the
+  // same cache file, while legacy inline rows remain readable untouched.
   const state = await bridge.request("get_state");
   const lines = fs
     .readFileSync(state.data.sessionFile, "utf8")
@@ -613,5 +613,8 @@ test("a prompt image keeps a readable cache file when the bridge lets its bytes 
     .filter(Boolean)
     .map((line) => JSON.parse(line));
   const diskUser = lines.find((line) => line.type === "message" && line.message?.role === "user")?.message;
-  assert.equal(diskUser.content.find((item) => item.type === "image").data, data);
+  const diskImage = diskUser.content.find((item) => item.type === "image");
+  assert.equal(diskImage.data, undefined);
+  assert.equal(diskImage.cachePath, block.cachePath);
+  assert.equal(fs.readFileSync(diskImage.cachePath).toString("base64"), data);
 });

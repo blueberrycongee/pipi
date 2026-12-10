@@ -363,7 +363,7 @@ export function SmsOutgoingBubble(props: {
     >
       {props.children}
       <If when={props.last()}>
-        <View testID="sms-outgoing-tail">
+        <View testID="sms-outgoing-tail" class="pointer-events-none absolute inset-0">
           <BubbleTail side="right" tone="brand" />
         </View>
       </If>

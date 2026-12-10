@@ -57,6 +57,8 @@ test("a button whose label flips in place keeps its exact frame", async () => {
   });
   await app.waitFor("text:What are we building?");
   await app.press("label:Settings");
+  await app.waitFor("id:wallpaper-advanced-toggle");
+  await app.press("id:wallpaper-advanced-toggle");
   await app.waitFor("id:wallpaper-pause-toggle");
 
   const before = app.layout("id:wallpaper-pause-toggle");
@@ -95,6 +97,7 @@ test("the onboarding agent probe never moves the permission controls", async () 
     height: 780,
     platform: "macos",
     locale: "en-US",
+    clock: {},
     storage: {
       "harness.scenario": "welcome",
       "harness.onboarding": "true",
@@ -106,7 +109,7 @@ test("the onboarding agent probe never moves the permission controls", async () 
   await app.press("id:onboarding-continue");
   await app.press("id:onboarding-continue");
   await app.waitFor("id:onboarding-mode-segmented");
-  expect(app.count("text:Checking your PATH…")).toBe(1);
+  await app.waitFor("text:Checking your PATH…");
 
   const before = app.layout("id:onboarding-mode-segmented");
   await app.waitFor("text:No coding agent found yet. Install one now, or continue and set it up later.", { timeout: 5000 });
@@ -186,7 +189,7 @@ test("the update action keeps one frame through download, ready, and install", a
     platform: "macos",
     locale: "en-US",
     storage: {
-      "harness.update": JSON.stringify({ version: "0.3.0", notes: "Stability fixes.", bytes: 6000, rate: 1 }),
+      "harness.update": JSON.stringify({ version: "0.3.0", notes: "Stability fixes.", bytes: 3000, rate: 1 }),
     },
   });
   await app.waitFor("text:What are we building?");

@@ -46,6 +46,7 @@ async function waitPidGone(pid, timeoutMs = 5000) {
 function writeMemoryMockAgent(dir) {
   const script = path.join(dir, "memory-mock-pi.mjs");
   const sessionDir = path.join(dir, "agent-sessions");
+  const commandLog = path.join(dir, "get-messages-log.jsonl");
   fs.mkdirSync(sessionDir, { recursive: true });
   const code = `#!/usr/bin/env node
 import fs from "node:fs";
@@ -55,6 +56,7 @@ if (process.argv[2] === "--version") {
   process.exit(0);
 }
 const SESSION_DIR = ${JSON.stringify(sessionDir)};
+const COMMAND_LOG = ${JSON.stringify(commandLog)};
 const sessionFile = path.join(SESSION_DIR, \`sess-\${process.pid}-\${Date.now()}.jsonl\`);
 let messages = [];
 let seq = 0;
@@ -67,6 +69,14 @@ function emit(record) {
 function textOf(content) {
   return Array.isArray(content) ? content.filter((b) => b?.type === "text").map((b) => b.text).join("\\n") : String(content || "");
 }
+async function callMcp(name, args) {
+  const res = await fetch(process.env.PIPI_ORCHESTRATOR_URL, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: "Bearer " + process.env.PIPI_ORCHESTRATOR_TOKEN },
+    body: JSON.stringify({ jsonrpc: "2.0", id: "mock_" + Math.random(), method: "tools/call", params: { name, arguments: args } }),
+  });
+  return res.json();
+}
 async function turn(prompt) {
   const user = { role: "user", content: [{ type: "text", text: String(prompt || "") }], timestamp: Date.now() };
   messages.push(user);
@@ -75,8 +85,15 @@ async function turn(prompt) {
   emit({ type: "turn_start" });
   emit({ type: "message_start", message: user });
   emit({ type: "message_end", message: user });
-  const clean = textOf(user.content).replace(/^<pipi-persona\\b[^>]*>[\\s\\S]*?<\\/pipi-persona>\\s*/, "");
-  const reply = { role: "assistant", content: [{ type: "text", text: \`memory mock reply: \${clean.slice(-240)}\` }], stopReason: "stop", timestamp: Date.now() + 1 };
+  let clean = textOf(user.content).replace(/^<pipi-persona\\b[^>]*>[\\s\\S]*?<\\/pipi-persona>\\s*/, "");
+  const wrapped = /^<pipi-message\\b[^>]*>([\\s\\S]*?)<\\/pipi-message>\\s*$/.exec(clean);
+  if (wrapped) clean = wrapped[1].trim();
+  let replyText = \`memory mock reply: \${clean.slice(-240)}\`;
+  if (clean.startsWith("edit-memory-mock:")) {
+    const editResult = await callMcp("message_edit", { content: "edited by memory mock" });
+    replyText = editResult?.result?.isError ? "memory mock edit failed" : "<no-reply/>";
+  }
+  const reply = { role: "assistant", content: [{ type: "text", text: replyText }], stopReason: "stop", timestamp: Date.now() + 1 };
   messages.push(reply);
   save();
   emit({ type: "message_start", message: reply });
@@ -100,6 +117,7 @@ process.stdin.on("data", (chunk) => {
     if (cmd.type === "get_state") {
       emit({ id: cmd.id, type: "response", command: "get_state", success: true, data: { sessionId: path.basename(sessionFile, ".jsonl"), sessionFile, isStreaming: false, messageCount: messages.length } });
     } else if (cmd.type === "get_messages") {
+      try { fs.appendFileSync(COMMAND_LOG, JSON.stringify({ tailTurns: Object.hasOwn(cmd, "tailTurns") ? cmd.tailTurns : null }) + "\\n"); } catch {}
       emit({ id: cmd.id, type: "response", command: "get_messages", success: true, data: { messages } });
     } else if (cmd.type === "prompt" || cmd.type === "steer" || cmd.type === "follow_up") {
       emit({ id: cmd.id, type: "response", command: cmd.type, success: true, data: { disposition: "started" } });
@@ -263,7 +281,7 @@ test("memory MCP tool, indexing, persona injection, scope rules, idle close, and
   assert.ok(listed.includes("memory"), "tools/list exposes the unified memory tool");
   assert.equal(listed.filter((name) => name === "memory").length, 1, "memory is one consolidated tool, not a family of fragments");
   const memoryTool = toolList.find((tool) => tool.name === "memory");
-  assert.ok(memoryTool.inputSchema.properties.action.enum.includes("list"), "memory action enum exposes list");
+  for (const action of ["list", "remember", "forget", "compact"]) assert.ok(memoryTool.inputSchema.properties.action.enum.includes(action), `memory action enum exposes ${action}`);
   for (const key of ["pinnedOnly", "includeArchived", "offset"]) assert.ok(memoryTool.inputSchema.properties[key], `memory schema exposes ${key}`);
   assert.equal(memoryTool.inputSchema.additionalProperties, false);
 
@@ -311,6 +329,8 @@ test("memory MCP tool, indexing, persona injection, scope rules, idle close, and
     activeMemories: 1,
     pinnedMemories: 1,
     archivedMemories: 1,
+    pinnedBytes: 98,
+    pinnedBudgetBytes: 4096,
     indexedSessions: 0,
     indexedMessages: 0,
   });
@@ -351,7 +371,58 @@ test("memory MCP tool, indexing, persona injection, scope rules, idle close, and
   assert.equal(callerMemory.persona_id, "default");
   assert.equal(callerMemory.source_session_id, ordinaryId);
 
-  // 3. Legacy MEMORY.md migrates once and pinned memory is injected into the persona opening.
+  // 3. Project pins enter openings; partial remember/restore, dedupe metadata, compact, and memory_changed stay on the control surface.
+  const projectPinned = (await memory({
+    action: "remember",
+    title: "项目级置顶决策",
+    content: "项目级置顶记忆必须进入新开场。",
+    kind: "decision",
+    scope: "project",
+    project: work,
+    pinned: true,
+  })).memory;
+  ctrl.events.length = 0;
+  const repinned = (await memory({ action: "remember", id: projectPinned.id, pinned: true })).memory;
+  assert.equal(repinned.title, "项目级置顶决策", "partial pin preserves title/content");
+  assert.equal(repinned.content, "项目级置顶记忆必须进入新开场。");
+  assert.equal(repinned.kind, "decision");
+  const rememberEvent = await ctrl.waitUntil(() => ctrl.events.find((event) => event.type === "memory_changed" && event.personaId === "default"), 2500);
+  assert.equal(rememberEvent.reason, "remember");
+  assert.equal(typeof rememberEvent.revision, "number");
+  assert.equal(rememberEvent.memories, undefined, "memory_changed carries no memory payload");
+  assert.equal(rememberEvent.memory, undefined);
+
+  await memory({ action: "forget", id: projectPinned.id });
+  const restored = (await memory({ action: "remember", id: projectPinned.id })).memory;
+  assert.equal(restored.archived_at, null, "bare id remember restores a soft archive");
+  assert.equal(restored.pinned, 1, "restore preserves the pin bit");
+
+  const dedupeBase = (await memory({ action: "remember", title: "Tea duplicate", content: "same tea memory", pinned: true })).memory;
+  const deduped = await memory({ action: "remember", title: "Tea duplicate", content: "same tea memory, merged", tags: ["tea"] });
+  assert.equal(deduped.deduped, true);
+  assert.equal(deduped.replacedId, dedupeBase.id);
+  assert.equal(deduped.memory.pinned, 1, "daemon-level dedupe merge preserves pins");
+  const compactBase = (await memory({ action: "remember", title: "Compact duplicate", content: "compact duplicate body", dedupe: false })).memory;
+  const compactCopy = (await memory({ action: "remember", title: "Compact duplicate", content: "compact duplicate body", dedupe: false })).memory;
+  ctrl.events.length = 0;
+  const compacted = await memory({ action: "compact" });
+  assert.ok(compacted.archivedCount >= 1, JSON.stringify(compacted));
+  assert.ok(compacted.archivedIds.includes(compactCopy.id) || compacted.archivedIds.includes(compactBase.id), "compact archives one unpinned duplicate");
+  assert.equal(compacted.archivedIds.includes(dedupeBase.id), false, "compact never archives the pinned row");
+  const compactEvent = await ctrl.waitUntil(() => ctrl.events.find((event) => event.type === "memory_changed" && event.personaId === "default"), 2500);
+  assert.equal(compactEvent.reason, "compact");
+  const compactRows = await memory({ action: "sql", sql: "SELECT archived_at FROM memories WHERE id IN (?, ?)", params: [compactBase.id, compactCopy.id] });
+  assert.equal(compactRows.rows.length, 2, "compact only soft-archives; rows remain queryable");
+  const forgetProbe = (await memory({ action: "remember", title: "Forget broadcast probe", content: "soft archive broadcast probe" })).memory;
+  ctrl.events.length = 0;
+  const forgotten = await memory({ action: "forget", id: forgetProbe.id });
+  assert.equal(forgotten.forgotten, true);
+  assert.equal(forgotten.hard, false, "forget defaults to soft archive");
+  assert.ok(forgotten.archivedAt, "soft archive returns archivedAt");
+  const forgetEvent = await ctrl.waitUntil(() => ctrl.events.find((event) => event.type === "memory_changed" && event.personaId === "default"), 2500);
+  assert.equal(forgetEvent.reason, "forget");
+
+  // 4. Legacy MEMORY.md migrates once and pinned memory is injected into the persona opening.
   const personaDir = path.join(home, "persona");
   fs.mkdirSync(personaDir, { recursive: true, mode: 0o700 });
   fs.writeFileSync(path.join(personaDir, "MEMORY.md"), "# Memory\n\n- legacy migration marker: 喜欢手写笔记\n", { mode: 0o600 });
@@ -364,6 +435,7 @@ test("memory MCP tool, indexing, persona injection, scope rules, idle close, and
   const personaTranscript = fs.readFileSync(ctrl.sessions.get(personaId).file, "utf8");
   assert.ok(personaTranscript.includes("<pinned-memories"), "persona opening carries the pinned block");
   assert.ok(personaTranscript.includes("用户喜欢茉莉花茶"), "pinned content is injected");
+  assert.ok(personaTranscript.includes("项目级置顶记忆必须进入新开场"), "project-scoped pinned content is injected even when the opening has no explicit project key");
   assert.ok(personaTranscript.includes("memory(action:") && personaTranscript.includes("remember"), "opening teaches SQL-first remember");
   for (const action of ["schema", "list", "search", "sql", "forget"]) assert.ok(personaTranscript.includes(action), `opening mentions memory ${action}`);
   assert.equal(personaTranscript.includes("<memory-index"), false, "the opening no longer injects the legacy memory file");
@@ -441,6 +513,10 @@ test("memory MCP tool, indexing, persona injection, scope rules, idle close, and
     roCall("tool", { name: "memory", args: { action: "forget", id: pinned.id } }),
     /requires full-control/,
   );
+  await assert.rejects(
+    roCall("tool", { name: "memory", args: { action: "compact" } }),
+    /requires full-control/,
+  );
 
   // 6. Idle maintenance checkpoints/closes; a later query transparently reopens.
   await ctrl.waitUntil(() => !fs.existsSync(path.join(home, "memory.sqlite-wal")) && !fs.existsSync(path.join(home, "memory.sqlite-shm")), 5000);
@@ -455,6 +531,48 @@ test("memory MCP tool, indexing, persona injection, scope rules, idle close, and
   assert.equal(await waitPidGone(daemonPid), true, "daemon did not exit gracefully");
   assert.equal(fs.existsSync(path.join(home, "memory.sqlite-wal")), false, "shutdown left a dirty WAL");
   assert.equal(fs.existsSync(path.join(home, "memory.sqlite-shm")), false, "shutdown left a dirty SHM");
+});
+
+
+test("message_edit asks Pi for only the two-turn tail before falling back", async (t) => {
+  const tmp = tmpDir("pipi-memory-message-edit-tail-");
+  const home = path.join(tmp, "home");
+  const mockBin = writeMemoryMockAgent(tmp);
+  const ctrl = await openControl(home, { HOME: tmp, PIPI_DAEMON_POOL: "0", PIPI_MEMORY_IDLE_CLOSE_MS: "120" });
+  let daemonPid;
+  t.after(async () => {
+    try { ctrl.client.close(); } catch {}
+    try {
+      if (!daemonPid) daemonPid = JSON.parse(fs.readFileSync(path.join(home, "daemon.json"), "utf8")).pid;
+      if (processAlive(daemonPid)) process.kill(daemonPid, "SIGTERM");
+      await waitPidGone(daemonPid, 2500);
+    } catch {}
+    await removeTmp(tmp);
+  });
+  await configureMemoryAgent(ctrl, mockBin);
+
+  const started = await ctrl.call("start_session", {
+    input: { agentId: "pi", persona: true, personaId: "editor", personaName: "Editor", message: "initial editable answer" },
+  });
+  const session = started.session;
+  await ctrl.waitUntil(() => ctrl.sessions.get(session.id)?.status === "idle");
+  await ctrl.waitUntil(() => ctrl.sessions.get(session.id)?.file);
+  const file = ctrl.sessions.get(session.id).file;
+  const editFile = `${file}.pipi-edits.jsonl`;
+
+  await ctrl.call("send", {
+    sessionId: session.id,
+    message: '<pipi-message from="s_worker" title="Worker" agent="Pi" status="idle">edit-memory-mock:rewrite</pipi-message>',
+  });
+  await ctrl.waitUntil(() => fs.existsSync(editFile) && fs.readFileSync(editFile, "utf8").includes("edited by memory mock"), 5000);
+  await ctrl.waitUntil(() => ctrl.sessions.get(session.id)?.status === "idle", 5000);
+
+  const logPath = path.join(tmp, "get-messages-log.jsonl");
+  const requests = fs.readFileSync(logPath, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  assert.ok(requests.length >= 1, "message_edit actually fetched messages");
+  assert.deepEqual([...new Set(requests.map((request) => request.tailTurns))], [2], "the hot path asks only for the latest two turns; no full-history serialization");
+
+  daemonPid = JSON.parse(fs.readFileSync(path.join(home, "daemon.json"), "utf8")).pid;
 });
 
 test("persona_delete transactionally purges that persona's SQL memories, transcripts, and FTS rows only", async (t) => {
@@ -514,9 +632,13 @@ test("persona_delete transactionally purges that persona's SQL memories, transcr
   assert.ok(before.rows[0].memoryFts >= 1, "memory FTS sees the seed before delete");
   assert.ok(before.rows[0].messageFts >= 1, "message FTS sees the transcript before delete");
 
+  ctrl.events.length = 0;
   const deleted = await ctrl.call("persona_delete", { sessionId: ghost.id });
   assert.equal(deleted.type, "ok");
   assert.equal(fs.existsSync(path.join(home, "personas", "ghost")), false);
+  const purgeEvent = await ctrl.waitUntil(() => ctrl.events.find((event) => event.type === "memory_changed" && event.personaId === "ghost"), 2500);
+  assert.equal(purgeEvent.reason, "purge");
+  assert.equal(typeof purgeEvent.revision, "number");
 
   const after = await memory({
     action: "sql",

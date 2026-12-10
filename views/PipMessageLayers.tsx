@@ -681,6 +681,10 @@ export function PipMessageFocusLayer(props: { mode: "reply" | "longPress"; track
   let measureDirty = false;
   let geometryKey = "";
   let scrollAnchorKey = "";
+  let shiftOffset = 0;
+  let shiftRun = 0;
+  let shiftNaturalY: number | undefined;
+  let shiftRawY: number | undefined;
 
   const currentTarget = () => shown() ?? config.target();
 
@@ -742,7 +746,23 @@ export function PipMessageFocusLayer(props: { mode: "reply" | "longPress"; track
     });
   };
 
+  const runShiftTo = (total: number) => {
+    const mine = ++shiftRun;
+    if (reduceMotion()) {
+      shiftOffset = 0;
+      shift.setOffset(0);
+      shift.set(total);
+      return;
+    }
+    void shift.spring(total - shiftOffset, FOCUS_SPRING).then(({ finished }) => {
+      if (!finished || mine !== shiftRun || !shiftOffset) return;
+      shift.flattenOffset();
+      shiftOffset = 0;
+    });
+  };
+
   const stopMotion = () => {
+    shiftRun++;
     void frost.stop();
     void lift.stop();
     void shift.stop();
@@ -763,19 +783,62 @@ export function PipMessageFocusLayer(props: { mode: "reply" | "longPress"; track
     tapbackWidth.set(undefined);
     geometryKey = "";
     scrollAnchorKey = "";
+    shiftOffset = 0;
+    shiftNaturalY = undefined;
+    shiftRawY = undefined;
+    shift.setOffset(0);
+    shift.set(0);
   };
 
   const driveGeometry = (next: PipFocusCorridorGeometry) => {
-    const key = `${next.deltaY.toFixed(2)}:${next.liftScale.toFixed(3)}`;
-    if (key === geometryKey) return;
+    if (!next.overflowing) {
+      const key = `direct:${next.deltaY.toFixed(2)}:${next.liftScale.toFixed(3)}`;
+      if (key === geometryKey) return;
+      geometryKey = key;
+      shiftOffset = 0;
+      shiftNaturalY = undefined;
+      shiftRawY = undefined;
+      shift.setOffset(0);
+      if (reduceMotion()) {
+        shift.set(next.deltaY);
+        scale.set(next.liftScale);
+        lift.set(1);
+        return;
+      }
+      void shift.spring(next.deltaY, FOCUS_SPRING);
+      void scale.spring(next.liftScale, FOCUS_SPRING);
+      void lift.spring(1, FOCUS_SPRING);
+      return;
+    }
+    const rawY = frame()?.y ?? next.targetY - next.deltaY;
+    const key = `flip:${next.targetY.toFixed(2)}:${rawY.toFixed(2)}:${next.liftScale.toFixed(3)}`;
+    const first = shiftNaturalY === undefined || shiftRawY === undefined;
+    if (!first && key === geometryKey) return;
+    const targetMoved = first ? 0 : next.targetY - (shiftNaturalY ?? next.targetY);
+    const rawMoved = first ? 0 : rawY - (shiftRawY ?? rawY);
+    const inheritedMoved = Math.abs(targetMoved - rawMoved) <= 0.5 ? targetMoved : 0;
+    const retargetMoved = targetMoved - inheritedMoved;
     geometryKey = key;
+    shiftNaturalY = next.targetY;
+    shiftRawY = rawY;
     if (reduceMotion()) {
-      shift.set(next.deltaY);
+      shiftOffset = 0;
+      shift.setOffset(0);
+      shift.set(0);
       scale.set(next.liftScale);
       lift.set(1);
       return;
     }
-    void shift.spring(next.deltaY, FOCUS_SPRING);
+    if (first) {
+      shift.set(0);
+      shiftOffset = -next.deltaY;
+      shift.setOffset(shiftOffset);
+      runShiftTo(0);
+    } else if (Math.abs(retargetMoved) > 0.5) {
+      shiftOffset -= retargetMoved;
+      shift.setOffset(shiftOffset);
+      runShiftTo(0);
+    }
     void scale.spring(next.liftScale, FOCUS_SPRING);
     void lift.spring(1, FOCUS_SPRING);
   };
@@ -822,6 +885,11 @@ export function PipMessageFocusLayer(props: { mode: "reply" | "longPress"; track
         tapbackWidth.set(undefined);
         geometryKey = "";
         scrollAnchorKey = "";
+        shiftOffset = 0;
+        shiftNaturalY = undefined;
+        shiftRawY = undefined;
+        shift.setOffset(0);
+        shift.set(0);
         departOpacity.set(1);
         requestMeasure(target);
         stopMotion();
@@ -832,7 +900,6 @@ export function PipMessageFocusLayer(props: { mode: "reply" | "longPress"; track
           if (!alreadyMounted) {
             frost.set(0);
             lift.set(0);
-            shift.set(0);
             scale.set(1);
           }
           void frost.timing(1, { duration: FOCUS_FROST_MS, easing: EASING.entrance });
@@ -946,7 +1013,7 @@ export function PipMessageFocusLayer(props: { mode: "reply" | "longPress"; track
     return {
       position: "absolute" as const,
       left: 0,
-      top: box.y,
+      top: next?.overflowing ? next.targetY : box.y,
       width: box.paneWidth,
       height: next?.overflowing ? next.targetHeight : undefined,
       zIndex: 2,

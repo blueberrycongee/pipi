@@ -118,6 +118,84 @@ export interface WorkspaceHealth {
   staleSessionIds: string[];
 }
 
+export type MemoryScope = "persona" | "global" | "project";
+
+/** One durable Super Agent memory row, in the daemon database's snake_case shape. */
+export interface MemoryRecord {
+  id: string;
+  persona_id: string;
+  scope: MemoryScope | (string & {});
+  project?: string;
+  kind: string;
+  title: string;
+  content: string;
+  tags?: string;
+  pinned: number | boolean;
+  source_session_id?: string;
+  created_at: number;
+  updated_at: number;
+  archived_at?: number | null;
+}
+
+/** The list call's aggregate facts, normalized to the compact names the UI reads. */
+export interface MemoryStats {
+  active: number;
+  pinned: number;
+  archived: number;
+  pinnedBytes: number;
+  pinnedBudgetBytes: number;
+}
+
+export interface MemoryListInput {
+  personaId?: string;
+  query?: string;
+  pinnedOnly?: boolean;
+  scope?: MemoryScope;
+  limit?: number;
+  offset?: number;
+}
+
+export interface MemoryListResult {
+  memories: MemoryRecord[];
+  total: number;
+  stats: MemoryStats;
+  personaId: string;
+}
+
+export interface MemoryRememberInput {
+  id?: string;
+  personaId?: string;
+  content?: string;
+  title?: string;
+  kind?: string;
+  scope?: MemoryScope;
+  project?: string;
+  pinned?: boolean;
+}
+
+export interface MemoryRememberResult {
+  memory: MemoryRecord;
+  personaId: string;
+  deduped?: boolean;
+  replacedId?: string;
+  similar?: unknown[];
+}
+
+export interface MemoryForgetResult {
+  id: string;
+  hard: boolean;
+  forgotten: boolean;
+  archivedAt?: number;
+  personaId?: string;
+}
+
+/** The daemon's lightweight memory-write broadcast. */
+export interface MemoryChangedEvent {
+  personaId: string;
+  revision: number;
+  reason: string;
+}
+
 export interface DaemonAttachSpec {
   id?: string;
   /** Client-owned correlation for the daemon's early attach_start push while the process is still starting. */
@@ -153,6 +231,8 @@ export interface DaemonCallbacks {
   onGroupActivity?(group: GroupRecord): void;
   /** WeChat channel status: on connect, then whenever it changes. */
   onWechatStatus?(status: import("../lib/persona-presets").WechatStatus): void;
+  /** A Super Agent memory write landed: on every control client, lightly debounced by the daemon. */
+  onMemoryChanged?(event: MemoryChangedEvent): void;
   onExit?(): void;
   /** When true, compact hello defers `hydrateCompactHello()` until the caller triggers it after first paint. */
   deferCompactHydrate?: boolean;
@@ -184,6 +264,17 @@ const wechatStatusSnapshot = (value: unknown): import("../lib/persona-presets").
     ...(typeof from.pairingExpiresAt === "number" ? { pairingExpiresAt: from.pairingExpiresAt } : {}),
     ...(typeof from.pairingRotation === "number" ? { pairingRotation: from.pairingRotation } : {}),
     ...(typeof from.pairedCount === "number" ? { pairedCount: from.pairedCount } : {}),
+  };
+};
+
+const memoryChangedSnapshot = (value: unknown): MemoryChangedEvent | undefined => {
+  if (!value || typeof value !== "object") return undefined;
+  const from = value as Record<string, unknown>;
+  if (typeof from.personaId !== "string" || !from.personaId) return undefined;
+  return {
+    personaId: from.personaId,
+    revision: typeof from.revision === "number" ? from.revision : 0,
+    reason: typeof from.reason === "string" ? from.reason : "update",
   };
 };
 
@@ -354,6 +445,11 @@ export class DaemonClient {
           this.pending.delete(msg.id);
           w.resolve(status ?? msg);
         }
+        return;
+      }
+      case "memory_changed": {
+        const event = memoryChangedSnapshot(msg);
+        if (event) this.callbacks.onMemoryChanged?.(event);
         return;
       }
       case "attach_start": {
@@ -1040,6 +1136,60 @@ export class DaemonClient {
   /** Full control: retires settled temp/missing records (never a live run, never a Super Agent, never a transcript). */
   async pruneStale(options: { sessionIds?: string[]; pruneTemp?: boolean; pruneMissing?: boolean } = {}): Promise<{ removedSessions: number }> {
     return this.call<{ removedSessions: number }>("prune_stale", options);
+  }
+
+  // ── Super Agent memory ────────────────────────────────────────────────────
+
+  /** Calls the daemon's existing `memory` tool over the control channel; no parallel RPC surface. */
+  private async memoryTool<T>(args: Record<string, unknown>): Promise<T> {
+    const res = await this.call<{ result?: T }>("tool", { name: "memory", args });
+    return (res && typeof res === "object" && "result" in res ? res.result : res) as T;
+  }
+
+  /** Lists active memories and their aggregate facts, newest first with pinned rows ahead. */
+  async memoryList(input: MemoryListInput): Promise<MemoryListResult> {
+    const res = await this.memoryTool<MemoryListResult & { stats?: Partial<MemoryStats> & Record<string, unknown> }>({ action: "list", ...input });
+    const raw = (res.stats ?? {}) as Record<string, unknown>;
+    const count = (key: string, legacy: string) => {
+      const value = raw[key] ?? raw[legacy];
+      return typeof value === "number" && Number.isFinite(value) ? value : 0;
+    };
+    return {
+      memories: Array.isArray(res.memories) ? res.memories : [],
+      total: typeof res.total === "number" ? res.total : (Array.isArray(res.memories) ? res.memories.length : 0),
+      stats: {
+        active: count("active", "activeMemories"),
+        pinned: count("pinned", "pinnedMemories"),
+        archived: count("archived", "archivedMemories"),
+        pinnedBytes: count("pinnedBytes", "pinnedBytes"),
+        pinnedBudgetBytes: count("pinnedBudgetBytes", "pinnedBudgetBytes") || 4096,
+      },
+      personaId: typeof res.personaId === "string" ? res.personaId : (input.personaId ?? "default"),
+    };
+  }
+
+  /** Creates or updates a memory; an id-only write restores a soft-archived row. */
+  async memoryRemember(input: MemoryRememberInput): Promise<MemoryRememberResult> {
+    // The schema requires a title on a brand-new row; a one-line memory names itself by its first line.
+    const title = !input.id && input.title === undefined && typeof input.content === "string" ? input.content.split("\n")[0].trim().slice(0, 80) : undefined;
+    return this.memoryTool<MemoryRememberResult>({ action: "remember", ...input, ...(title ? { title } : {}) });
+  }
+
+  /** One-pin toggle, preserving the row's title, body, owner and provenance server-side. */
+  async memorySetPinned(id: string, personaId: string | undefined, pinned: boolean): Promise<MemoryRememberResult> {
+    void personaId;
+    return this.memoryRemember({ id, pinned });
+  }
+
+  /** Soft-archives a memory so its undo window can restore it in place. */
+  async memoryForget(id: string, personaId: string | undefined): Promise<MemoryForgetResult> {
+    return this.memoryTool<MemoryForgetResult>({ action: "forget", id, personaId, hard: false });
+  }
+
+  /** Restores a soft-archived memory; the daemon clears `archived_at` on an id-only write without changing its owner. */
+  async memoryRestore(id: string, personaId: string | undefined): Promise<MemoryRememberResult> {
+    void personaId;
+    return this.memoryRemember({ id });
   }
 
   // ── Automations ────────────────────────────────────────────────────────────

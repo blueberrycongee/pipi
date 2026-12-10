@@ -530,20 +530,15 @@ test("large persona file tail snapshot and hydrateEarlierRows both preserve .pip
 
 test("outgoing idle surface never flashes Stop during snapPending when switching to a persona with working children", async () => {
   const now = Date.now();
-  const app = await open("./Harness.tsx", {
-    width: 1180,
-    height: 780,
-    platform: "macos",
-    locale: "en-US",
-    clock: {},
-    storage: {
-      "harness.scenario": "welcome",
-      "harness.distinct": "1",
-      "harness.startDelay": "1200",
-      "harness.snapshotDelay": "120",
-      "pipi.prefs.v1": "{}",
-      "harness.then": "1500:/sessions/one.jsonl@/Users/pip/.pipi/personas/researcher;6000:/sessions/two.jsonl@/Users/pip/.pipi/persona",
-      "harness.daemonSessions": JSON.stringify([
+  const pipFile = "/sessions/pip-switch.pipi-agent.jsonl";
+  const researcherFile = "/sessions/researcher-switch.pipi-agent.jsonl";
+  useBackend(
+    fakeBackend({
+      sessions: [
+        { path: pipFile, id: "pip-switch", name: "Pip check", firstMessage: "Pip check", messageCount: 2, created: now - 60_000, modified: now - 60_000, agentId: "pi" },
+        { path: researcherFile, id: "researcher-switch", name: "Researcher check", firstMessage: "Researcher check", messageCount: 2, created: now - 30_000, modified: now - 30_000, agentId: "pi" },
+      ],
+      daemonSessions: [
         {
           id: "s_researcher",
           title: "Researcher",
@@ -551,7 +546,7 @@ test("outgoing idle surface never flashes Stop during snapPending when switching
           persona: true,
           personaId: "researcher",
           cwd: "/Users/pip/.pipi/personas/researcher",
-          file: "/sessions/one.jsonl",
+          file: researcherFile,
           agentId: "pi",
           agentName: "Pi",
           driver: "pi",
@@ -570,7 +565,7 @@ test("outgoing idle surface never flashes Stop during snapPending when switching
           persona: true,
           personaId: "default",
           cwd: "/Users/pip/.pipi/persona",
-          file: "/sessions/two.jsonl",
+          file: pipFile,
           agentId: "pi",
           agentName: "Pi",
           driver: "pi",
@@ -588,9 +583,9 @@ test("outgoing idle surface never flashes Stop during snapPending when switching
           titleLocked: true,
           parentId: "s_pip",
           cwd: "/Users/pip/code/pipi",
-          agentId: "claude",
-          agentName: "Claude Code",
-          driver: "claude",
+          agentId: "pi",
+          agentName: "Pi",
+          driver: "pi",
           runtimeMode: "full-access",
           status: "working",
           unread: false,
@@ -599,46 +594,46 @@ test("outgoing idle surface never flashes Stop during snapPending when switching
           createdAt: now - 30_000,
           lastActive: now - 1_000,
         },
-      ]),
-    },
-  });
-
-  // Wait until Researcher lands at rest (well before t=6000ms switch to Pip).
-  await app.waitUntil(
-    () => app.count("label:Conversation >> text:Look around and tell me what this project is") > 0 && !app.shows("label:Stop"),
-    { timeout: 5000 },
+      ],
+      distinctHistories: true,
+      startDelay: 800,
+      snapshotDelay: 400,
+    }),
   );
+  await boot();
 
-  // Step 16ms across the 6000ms switch to Pip (120ms snapPending grace window while outgoing Researcher composer holds).
-  let holdingFrames = 0;
-  let flashedStopAt: string | undefined;
-  let pipLanded = false;
-  for (let step = 0; step < 320; step++) {
-    await app.wait(16);
-    const holdingResearcherComposer =
-      app.count("label:Conversation >> text:Look around and tell me what this project is") > 0 &&
-      app.shows("text:Message Researcher…");
-    const showsPip = app.count("label:Conversation >> text:Refactor the transcript reducer") > 0;
-    const headingToPip = app.shows("id:tab-0 >> text:Pip");
-    if (holdingResearcherComposer && !showsPip && headingToPip) {
-      holdingFrames++;
-      if ((app.shows("label:Stop") || app.shows("label:Conversation >> text:Waiting on 1 session")) && !flashedStopAt) {
-        flashedStopAt = `step=${step} stop=${app.shows("label:Stop")} waiting=${app.shows("label:Conversation >> text:Waiting on 1 session")} waking=${app.shows("text:Waking Pi…")}`;
-      }
+  const waitFor = async (condition: () => boolean, timeout = 4000) => {
+    const started = Date.now();
+    while (!condition()) {
+      if (Date.now() - started > timeout) throw new Error("condition timeout");
+      await new Promise((resolve) => setTimeout(resolve, 10));
     }
-    if (showsPip) {
-      pipLanded = true;
-      break;
+  };
+
+  openDaemonSession("s_researcher");
+  await waitFor(() => transcriptRows().some((row) => row.kind === "user" && row.text.includes("Researcher check")));
+  expect(canStop()).toBe(false);
+
+  openDaemonSession("s_pip");
+  await waitFor(() => isSnapshotPending(), 500);
+  let heldFrames = 0;
+  let flashedStop = false;
+  for (let frame = 0; frame < 30 && isSnapshotPending(); frame++) {
+    heldFrames++;
+    if (!transcriptRows().some((row) => row.kind === "user" && row.text.includes("Researcher check"))) {
+      throw new Error("outgoing Researcher surface disappeared during snapPending");
     }
+    if (canStop()) flashedStop = true;
+    await new Promise((resolve) => setTimeout(resolve, 10));
   }
 
-  expect(holdingFrames).toBeGreaterThanOrEqual(5);
-  expect(flashedStopAt).toBeUndefined();
-  expect(pipLanded).toBe(true);
-  await app.waitUntil(() => app.shows("label:Stop"), { timeout: 3000 });
-}, 120000);
+  expect(heldFrames).toBeGreaterThanOrEqual(5);
+  expect(flashedStop).toBe(false);
+  await waitFor(() => transcriptRows().some((row) => row.kind === "user" && row.text.includes("Pip check")));
+  expect(canStop()).toBe(true);
+}, 30000);
 
-test("in-place sidebar session switch keeps active tab pill at opacity 1 without blinking out", async () => {
+test("in-place sidebar session switch keeps the SessionPill mounted and fully visible", async () => {
   const app = await open("./Harness.tsx", {
     width: 1180,
     height: 780,
@@ -649,28 +644,41 @@ test("in-place sidebar session switch keeps active tab pill at opacity 1 without
       "harness.scenario": "welcome",
       "harness.distinct": "1",
       "pipi.prefs.v1": "{}",
-      "harness.then": "1500:/sessions/two.jsonl;2500:/sessions/four.jsonl",
-      "harness.trace": "0:4000",
-      "harness.traceFilter": "^tab-drag:",
+      "harness.then": "1500:/sessions/two.jsonl;6000:/sessions/four.jsonl",
     },
   });
 
-  await app.waitUntil(() => app.shows("id:tab-0 >> text:Refactor the transcript reducer"), { timeout: 5000 });
-  expect(app.count("id:tab-1")).toBe(0);
+  await app.waitUntil(() => app.accessibility("id:session-pill")?.label === "Refactor the transcript reducer", { timeout: 5000 });
+  const before = app.layout("id:session-pill")!;
+  expect(before).toBeTruthy();
+  const centerBefore = before.x + before.width / 2;
 
-  // Also test that opening a genuinely new tab via '+' still animates `born` from 0 -> 1.
-  await app.waitUntil(() => app.shows("id:tab-0 >> text:Release notes for 0.1"), { timeout: 5000 });
-  await app.press("id:tab-new");
-  await app.waitFor("id:tab-1");
+  // Sample through the scripted in-place replacement. TopChrome owns one persistent
+  // SessionPill now: it may retitle and resize around its center, but it must
+  // neither unmount, blink, nor move its center or vertical position.
+  let missing = 0;
+  let dimmed = 0;
+  let moved = 0;
+  let landed = false;
+  for (let step = 0; step < 320; step++) {
+    await app.wait(16);
+    const box = app.layout("id:session-pill");
+    if (!box) {
+      missing++;
+      continue;
+    }
+    const opacity = app.viewStyle("id:session-pill")?.opacity;
+    if (opacity !== undefined && opacity < 0.99) dimmed++;
+    if (Math.abs(box.x + box.width / 2 - centerBefore) > 1 || Math.abs(box.y - before.y) > 1) moved++;
+    if (app.accessibility("id:session-pill")?.label === "Release notes for 0.1") {
+      landed = true;
+      break;
+    }
+  }
 
-  await app.waitUntil(() => Boolean(app.storage()["harness.traceOut"]), { timeout: 10000 });
-  const samples = JSON.parse(app.storage()["harness.traceOut"]) as { t: number; id: string; v: Record<string, number> }[];
-  const replaced = samples.filter((s) => s.id === "tab-drag:chat:/sessions/four.jsonl" && s.v.born !== undefined);
-  expect(replaced.length).toBeGreaterThan(0);
-  expect(Math.min(...replaced.map((s) => s.v.born))).toBeGreaterThanOrEqual(0.99);
-
-  const appended = samples.filter((s) => (s.id === "tab-drag:chat:" || s.id.startsWith("tab-drag:chat:draft:")) && s.v.born !== undefined);
-  expect(appended.length).toBeGreaterThan(0);
-  expect(Math.min(...appended.map((s) => s.v.born))).toBeLessThan(0.5);
-  expect(appended.at(-1)?.v.born).toBeGreaterThanOrEqual(0.99);
+  expect(missing).toBe(0);
+  expect(dimmed).toBe(0);
+  expect(moved).toBe(0);
+  expect(landed).toBe(true);
+  expect(app.count("id:session-pill")).toBe(1);
 }, 120000);

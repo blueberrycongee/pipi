@@ -1,4 +1,4 @@
-import { expect, open, test } from "nsh/test";
+import { expect, open, test, type App } from "nsh/test";
 import { signal } from "nsh";
 import { GroupAvatar } from "./views/GroupAvatar";
 import { closeCreate, createSheetOpen } from "./views/create-sheet";
@@ -289,6 +289,62 @@ const personaSeed = (personaId: string, title: string, createdAt: number) => ({
   lastActive: createdAt,
 });
 
+const groupSeed = (id: string, name: string, createdAt: number, messages: GroupMessage[] = []): GroupRecord => ({
+  id,
+  name,
+  memberPersonaIds: ["default", "researcher"],
+  defaultPersonaId: "default",
+  createdAt,
+  updatedAt: createdAt,
+  unreadCount: 0,
+  messages,
+});
+
+const groupHistoryMessages = (count: number, now: number): GroupMessage[] =>
+  Array.from({ length: count }, (_, index) => {
+    const assistant = index % 2 === 1;
+    const researcher = index % 4 === 3;
+    return {
+      id: `history-${index}`,
+      role: assistant ? ("assistant" as const) : ("user" as const),
+      ...(assistant ? { senderPersonaId: researcher ? "researcher" : "default", senderName: researcher ? "Researcher" : "Pip" } : {}),
+      text: `History message ${index} ${"with enough surrounding context to wrap ".repeat(3)}`,
+      at: now - (count - index) * 45_000,
+    };
+  });
+
+const launchSeededGroup = (group: GroupRecord, storage: Record<string, string> = {}) => {
+  const now = Date.now();
+  return open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.runDelay": "1000",
+      "pipi.prefs.v1": JSON.stringify({
+        sidebarOpen: true,
+        onboardingCompleted: true,
+        pinnedPersonalAgentIds: ["default", "researcher", `group:${group.id}`],
+      }),
+      "harness.daemonSessions": JSON.stringify([
+        personaSeed("default", "Pip", now - 80_000),
+        personaSeed("researcher", "Researcher", now - 70_000),
+      ]),
+      "harness.groups": JSON.stringify([group]),
+      ...storage,
+    },
+  });
+};
+
+const openSeededGroup = async (app: App, groupId: string) => {
+  await app.waitFor(`id:sidebar-group-${groupId}`);
+  await app.press(`id:sidebar-group-${groupId}`);
+  await app.waitFor("id:group-chat");
+};
+
 test("group chat works end to end on the scripted daemon", async () => {
   const now = Date.now();
   const app = await open("./Harness.tsx", {
@@ -511,3 +567,76 @@ test("group typing reuses the animated typing bubble with responder identity, an
   await app.waitFor("text:Pip");
   await app.waitUntil(() => app.count("id:group-typing") === 0, { timeout: 4000 });
 });
+
+test("group transcript holds history while a reply lands, and the jump pill returns to latest", async () => {
+  const now = Date.now();
+  const group = groupSeed("g_scroll", "Scroll Room", now - 90_000, groupHistoryMessages(36, now - 20_000));
+  const app = await launchSeededGroup(group, { "harness.runDelay": "1200" });
+  await openSeededGroup(app, group.id);
+  await app.waitFor("id:group-composer-input");
+
+  await app.type("id:group-composer-input", "hold this reply");
+  await app.submit("id:group-composer-input");
+  await app.waitFor("text:hold this reply");
+  await app.wait(250);
+
+  await app.scroll("id:group-transcript", -700);
+  await app.waitFor("label:Scroll to bottom", { timeout: 2500 });
+  await app.waitFor("text:Pip here — I received “hold this reply”.", { timeout: 5000 });
+  for (let i = 0; i < 3; i++) {
+    await app.wait(300);
+    expect(app.shows("label:Scroll to bottom")).toBe(true);
+  }
+
+  await app.press("label:Scroll to bottom");
+  await app.waitUntil(() => !app.shows("label:Scroll to bottom"), { timeout: 3000 });
+}, 30000);
+
+test("@mention completion and context-menu rename focus the right input", async () => {
+  const now = Date.now();
+  const group = groupSeed("g_focus", "Focus Group", now - 80_000);
+  const app = await launchSeededGroup(group);
+  await openSeededGroup(app, group.id);
+  await app.waitFor("id:group-composer-input");
+
+  await app.type("id:group-composer-input", "@Res");
+  await app.waitFor("id:group-mention-researcher");
+  await app.press("id:group-mention-researcher");
+  expect(app.value("id:group-composer-input")).toBe("@Researcher ");
+  await app.keyboard.press("a");
+  await app.waitUntil(() => app.value("id:group-composer-input") === "@Researcher a", { timeout: 2000 });
+
+  await app.rightClick("id:group-chat");
+  await app.chooseMenuItem("Rename…");
+  await app.waitFor("id:group-rename-input");
+  const before = app.value("id:group-rename-input") ?? "";
+  expect(before).toBe("Focus Group");
+  await app.keyboard.press("a");
+  await app.waitUntil(() => (app.value("id:group-rename-input") ?? "") !== before, { timeout: 2000 });
+}, 30000);
+
+test("group top chrome shares the primary 12px grid, reveals its hover bar, and opens split view", async () => {
+  const now = Date.now();
+  const group = groupSeed("g_chrome", "Chrome Group", now - 80_000);
+  const app = await launchSeededGroup(group);
+  await openSeededGroup(app, group.id);
+  await app.waitFor("id:group-split-toggle");
+
+  const groupSplit = app.layout("id:group-split-toggle")!;
+  const primarySplit = app.layout("id:top-chrome-split")!;
+  expect(Boolean(groupSplit && primarySplit)).toBe(true);
+  expect(Math.abs(groupSplit.x + groupSplit.width - (primarySplit.x + primarySplit.width))).toBeLessThanOrEqual(1);
+  expect(Math.abs(groupSplit.y + groupSplit.height / 2 - (primarySplit.y + primarySplit.height / 2))).toBeLessThanOrEqual(1);
+
+  await app.keyboard.press("mod+shift+b");
+  await app.waitFor("id:group-sidebar-open");
+  const groupSidebar = app.layout("id:group-sidebar-open")!;
+  expect(groupSidebar.x).toBe(12);
+
+  await app.hover("id:group-top-chrome-strip");
+  await app.waitFor("id:group-top-chrome-hover-bar-active");
+  expect(app.layout("id:group-top-chrome-hover-bar-active")!.height).toBe(51);
+
+  await app.press("id:group-split-toggle");
+  await app.waitFor("id:split-pane");
+}, 30000);

@@ -2236,7 +2236,7 @@ async function diffFolderAllowed(folder) {
 }
 
 async function remoteMediaRoots() {
-  const roots = [...new Set([app.activeWorkspace, ...(Array.isArray(app.workspaces) ? app.workspaces : [])].filter((entry) => typeof entry === "string" && entry))];
+  const roots = [path.join(dataDir, "media-cache"), ...new Set([app.activeWorkspace, ...(Array.isArray(app.workspaces) ? app.workspaces : [])].filter((entry) => typeof entry === "string" && entry))];
   try {
     const reply = await daemonControlCall("list", {}, 3_000);
     for (const sessionInfo of Array.isArray(reply.sessions) ? reply.sessions : []) {

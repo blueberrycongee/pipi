@@ -44,6 +44,7 @@
 // `harness.throwScrollSkew` (pt) skews the first throw slot read's scroll offset, as a real machine's
 // `measure()`/scroll-feed phase lag at peak bottom-follow velocity does.
 // `harness.triggers` (JSON of a `TriggersSnapshot`, any part) seeds the automations the daemon runs and its event ledger.
+// `harness.memories` (JSON memory rows, missing fields filled) seeds the scripted Super Agent memory store.
 // `harness.floatingLayers` (JSON: `{ mounts, entrances }`) counts the layers built so far and those that
 // mounted already open (`LazyMount`'s first open) and entered from the hidden pose.
 // `harness.update` (JSON of FakeOptions.update) has the update checker find a new version: the card, its
@@ -61,6 +62,7 @@ import { setListeningTimingForTest } from "./store/music";
 import { setPrefsPersistDebounceForTest } from "./store/prefs";
 import { bootEvents, boot, newSession, openSession, send, setBootProbeEnabled, setDraft, showSettings, type SettingsSection } from "./store/app";
 import { backend as machine, useBackend } from "./store/backend";
+import { resetMemoryStoreForTest } from "./store/memory";
 import { setMobileBetaUnlockedForTests } from "./store/mobile-beta";
 import { loadRemoteAccess } from "./store/remote-access";
 import { closeTab, docWatchProbe, openDocTab, openTabs, selectTab, tabId } from "./store/tabs";
@@ -215,6 +217,7 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
     setInterval(() => void Storage.setItem("harness.acpRegistryCallsCount", String(fakeAcpRegistryHarness.calls)), 20);
   }
   const presetAdoptions: unknown[] = [];
+  resetMemoryStoreForTest();
   const scriptedBackend = fakeBackend({
       accessRequest: remote === "request",
       noModels: scenario === "connect",
@@ -227,6 +230,7 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
       unannouncedDaemonSessions: JSON.parse((await Storage.getItem("harness.unannouncedDaemonSessions")) ?? "null") ?? undefined,
       legacyPersonaDaemon: Boolean(await Storage.getItem("harness.legacyPersonaDaemon")),
       triggers: JSON.parse((await Storage.getItem("harness.triggers")) ?? "null") ?? undefined,
+      memories: JSON.parse((await Storage.getItem("harness.memories")) ?? "null") ?? undefined,
       pickedFolder: (await Storage.getItem("harness.pickedFolder")) ?? "/Users/pip/code/new-app",
       pickedImage: (await Storage.getItem("harness.pickedImage")) ?? undefined,
       pickedFile: (await Storage.getItem("harness.pickedFile")) ?? undefined,

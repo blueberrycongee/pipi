@@ -231,16 +231,52 @@ test("full rewrites stage atomically and preserve concurrent reader/append order
   const originalBody = `${JSON.stringify({ type: "pipi_external_session", version: 2, id: "loaded", driver: "test", cwd: bridge.dir })}\n${JSON.stringify({ type: "message", message: backgroundAssistant })}\n`;
   fs.writeFileSync(loadedFile, originalBody, { mode: 0o600 });
 
+  const originalOpen = fs.promises.open;
   const originalWriteFile = fs.promises.writeFile;
   const originalRename = fs.promises.rename;
-  const writeTargets = [];
+  const writeFileTargets = [];
+  const openedWrites = [];
+  const stagingWrites = [];
+  const renamesToTarget = [];
   let renameSawStableTarget = false;
+  const writeFlag = (flag) => typeof flag === "string" && /^(?:w|a)/.test(flag);
+  fs.promises.open = async (target, flag, ...args) => {
+    const handle = await originalOpen.call(fs.promises, target, flag, ...args);
+    const targetText = String(target);
+    if (writeFlag(flag)) {
+      openedWrites.push({ target: targetText, flag });
+      if (targetText.startsWith(`${loadedFile}.tmp-`)) {
+        const entry = { target: targetText, writeCalls: 0, writeFileCalls: 0, bytes: 0, closed: false };
+        stagingWrites.push(entry);
+        const originalHandleWrite = handle.write.bind(handle);
+        const originalHandleWriteFile = handle.writeFile.bind(handle);
+        const originalHandleClose = handle.close.bind(handle);
+        handle.write = async (...writeArgs) => {
+          entry.writeCalls += 1;
+          const chunk = writeArgs[0];
+          entry.bytes += typeof chunk === "string" ? Buffer.byteLength(chunk) : Buffer.isBuffer(chunk) ? chunk.length : 0;
+          return originalHandleWrite(...writeArgs);
+        };
+        handle.writeFile = async (...writeFileArgs) => {
+          entry.writeFileCalls += 1;
+          return originalHandleWriteFile(...writeFileArgs);
+        };
+        handle.close = async (...closeArgs) => {
+          entry.closed = true;
+          return originalHandleClose(...closeArgs);
+        };
+      }
+    }
+    return handle;
+  };
   fs.promises.writeFile = async (target, ...args) => {
-    writeTargets.push(String(target));
+    writeFileTargets.push(String(target));
     return originalWriteFile.call(fs.promises, target, ...args);
   };
   fs.promises.rename = async (from, to) => {
-    if (String(to) === loadedFile) {
+    const rename = { from: String(from), to: String(to) };
+    if (rename.to === loadedFile) {
+      renamesToTarget.push(rename);
       // Until the rename itself, a concurrent reader still sees the complete old
       // generation — never an O_TRUNC empty or partially written target file.
       for (let i = 0; i < 3; i++) {
@@ -252,6 +288,7 @@ test("full rewrites stage atomically and preserve concurrent reader/append order
     return originalRename.call(fs.promises, from, to);
   };
   t.after(() => {
+    fs.promises.open = originalOpen;
     fs.promises.writeFile = originalWriteFile;
     fs.promises.rename = originalRename;
   });
@@ -260,8 +297,20 @@ test("full rewrites stage atomically and preserve concurrent reader/append order
   await bridge.waitRecord((record) => record.type === "response" && record.id === "switch-rewrite" && record.success === true);
 
   assert.equal(renameSawStableTarget, true, "rewrite completed through rename");
-  assert.equal(writeTargets.includes(loadedFile), false, `rewrite never writes the target directly: ${writeTargets.join(",")}`);
-  assert.ok(writeTargets.some((target) => target.startsWith(`${loadedFile}.tmp-`)), "rewrite uses a unique same-directory staging file");
+  assert.equal(writeFileTargets.includes(loadedFile), false, `rewrite never writes the target directly: ${writeFileTargets.join(",")}`);
+  assert.equal(openedWrites.some((write) => write.target === loadedFile && write.flag.startsWith("w")), false, "rewrite never truncates the target in place");
+  assert.equal(writeFileTargets.some((target) => target.startsWith(`${loadedFile}.tmp-`)), false, "streaming rewrite does not whole-write its staging file through fs.writeFile");
+  assert.equal(renamesToTarget.length, 1, "rewrite renames exactly one staging file into place");
+  const stagedFrom = renamesToTarget[0]?.from || "";
+  assert.ok(stagedFrom.startsWith(`${loadedFile}.tmp-`), `rename source is a unique same-directory staging file: ${stagedFrom}`);
+  assert.ok(stagedFrom.length > `${loadedFile}.tmp-`.length, "the staging file name carries a unique suffix");
+  assert.equal(path.dirname(stagedFrom), path.dirname(loadedFile));
+  const stagedWrites = stagingWrites.filter((entry) => entry.target === stagedFrom);
+  assert.equal(stagedWrites.length, 1, "the renamed staging file is the unique streaming open target");
+  assert.ok(stagedWrites[0].writeCalls > 0, "the staging file is written through the streaming FileHandle write path");
+  assert.equal(stagedWrites[0].writeFileCalls, 0, "the staging file is not written through FileHandle.writeFile");
+  assert.equal(stagedWrites[0].closed, true, "the staging handle closes before rename completes");
+  assert.ok(stagedWrites[0].bytes > 0, "the streaming writer emits non-zero content");
   const rewritten = fs.readFileSync(loadedFile, "utf8");
   assert.equal(rewritten.includes('"background":true'), false, "the in-place stale-background mutation is serialized exactly once");
 

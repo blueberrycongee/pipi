@@ -21,6 +21,18 @@ import {
   updateLastActive,
 } from "./groups.mjs";
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function processAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function tmpHome() {
   return tempDir("pipi-groups-test-");
 }
@@ -539,14 +551,22 @@ async function setupGroupDaemon(t, prefix) {
   const tmp = tempDir(prefix);
   const homeDir = path.join(tmp, "home");
   const { mockBin, release } = writeGroupMockAgent(tmp);
-  const ctrl = await openGroupControl(homeDir, { HOME: tmp, PI_CODING_AGENT_DIR: path.join(tmp, "agent") });
+  const ctrl = await openGroupControl(homeDir, { HOME: tmp, PI_CODING_AGENT_DIR: path.join(tmp, "agent"), PIPI_DAEMON_LINGER: "0" });
   t.after(async () => {
-    try { await ctrl.call("shutdown_now"); } catch {}
+    let shutdownFailed = false;
+    try { await ctrl.call("shutdown_now"); } catch { shutdownFailed = true; }
     ctrl.client.close();
+    let pid;
     try {
       const inst = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8"));
-      process.kill(inst.pid, "SIGTERM");
+      pid = inst.pid;
+      process.kill(pid, "SIGTERM");
     } catch {}
+    const gracefulDeadline = Date.now() + 1500;
+    while (processAlive(pid) && Date.now() < gracefulDeadline) await sleep(25);
+    if ((shutdownFailed || processAlive(pid)) && Number.isInteger(pid)) {
+      try { process.kill(pid, "SIGKILL"); } catch {}
+    }
   });
   await ctrl.call("config", {
     agents: [{ id: "pi", name: "Pi", driver: "pi", available: true, enabled: true, binaryPath: mockBin, models: [{ id: "mock-1", name: "Mock 1", provider: "mock", input: ["text"] }], supportedRuntimeModes: ["full-access"], supportsWorktree: false }],

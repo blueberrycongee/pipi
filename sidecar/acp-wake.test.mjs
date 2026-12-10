@@ -805,5 +805,6 @@ process.stdin.on("data", (chunk) => {
   await bridge.send({ type: "set_session_name", name: "memory rewrite" });
   const rewritten = fs.readFileSync(file, "utf8");
   assert.equal(rewritten.includes(big), true, "streaming rewrite dropped the full oversized tool payload");
-  assert.equal(rewritten.includes(imageData), true, "streaming rewrite dropped the full image payload");
+  assert.equal(rewritten.includes(imageData), false, "streaming rewrite resurrected an inline copy of the new image");
+  assert.equal(rewritten.includes(image.cachePath), true, "streaming rewrite dropped the image cachePath");
 });

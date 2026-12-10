@@ -138,3 +138,98 @@ test("properly nested list and quote tables keep their container structure", () 
   expect(tableInBlocks(blocksOf(nestedList))).toBeDefined();
   expect(tableInBlocks(blocksOf(nestedQuote))).toBeDefined();
 });
+
+test("correctly nested list tables are not rewritten or made loose", () => {
+  const cases = [
+    `- 分工\n  ${TABLE.replace(/\n/g, "\n  ")}`,
+    `1. 分工\n   ${TABLE.replace(/\n/g, "\n   ")}`,
+    `123) 分工\n     ${TABLE.replace(/\n/g, "\n     ")}`,
+    `- 外层\n  - 内层\n    ${TABLE.replace(/\n/g, "\n    ")}`,
+  ];
+  for (const markdown of cases) {
+    expect(mendTableBlockBoundaries(markdown)).toBe(markdown);
+    const root = blocksOf(markdown)[0];
+    expect(root.type).toBe("list");
+    if (root.type === "list") expect(root.loose).toBe(false);
+    expect(tableInBlocks(blocksOf(markdown))).toBeDefined();
+  }
+});
+
+test("an unindented table after a loose list continuation paragraph is still lifted out", () => {
+  const markdown = `- intro\n\n  continuation\n${TABLE}`;
+  expect(mendTableBlockBoundaries(markdown)).toBe(`- intro\n\n  continuation\n\n${TABLE}`);
+  expect(tablesOf(markdown)[0]).toBeDefined();
+});
+
+test("table-shaped text inside deeply nested tilde and backtick fences is never rewritten", () => {
+  const nestedTilde = `- x\n    ~~~md\n  ${TABLE.replace(/\n/g, "\n  ")}\n    ~~~`;
+  const nestedFourBackticks = `- x\n    \`\`\`\`md\n    text \`\`\`\` still code\n  ${TABLE.replace(/\n/g, "\n  ")}\n    \`\`\`\``;
+  for (const markdown of [nestedTilde, nestedFourBackticks]) {
+    expect(mendTableBlockBoundaries(markdown)).toBe(markdown);
+    expect(tableInBlocks(blocksOf(markdown))).toBeUndefined();
+  }
+});
+
+test("table-shaped text inside real indented code is never rewritten", () => {
+  const topLevel = `para\n\n    ${TABLE.replace(/\n/g, "\n    ")}`;
+  const insideList = `- x\n\n      ${TABLE.replace(/\n/g, "\n      ")}`;
+  for (const markdown of [topLevel, insideList]) {
+    expect(mendTableBlockBoundaries(markdown)).toBe(markdown);
+    expect(tableInBlocks(blocksOf(markdown))).toBeUndefined();
+  }
+  expect(blocksOf(topLevel)[1].type).toBe("codeBlock");
+});
+
+test("unicode, emoji, full-width pipes and escaped pipes keep exact table structure", () => {
+  const unicodeTable = "| 模块🚀 | 中文｜全角 | 状态 |\n| --- | --- | --- |\n| 网页😀 | 完成✅ | `a\\|b` |";
+  const markdown = `- 分工\n${unicodeTable}`;
+  expect(mendTableBlockBoundaries(markdown)).toBe(`- 分工\n\n${unicodeTable}`);
+  const table = tablesOf(markdown)[0];
+  expect(table.head.length).toBe(3);
+  expect(table.rows?.[0][2].content[0]).toMatchObject({ type: "code", code: "a|b" });
+});
+
+test("escaped pipes in links and inline code count as cell content, not separators", () => {
+  const pipeTable = "| [a\\|b](https://e.com/a%7Cb) | `x\\|y` |\n| --- | --- |\n| 1 | 2 |";
+  const markdown = `- 分工\n${pipeTable}`;
+  expect(mendTableBlockBoundaries(markdown)).toBe(`- 分工\n\n${pipeTable}`);
+  const table = tablesOf(markdown)[0];
+  expect(table.head.length).toBe(2);
+});
+
+test("streaming table frames never lose a valid table once its delimiter has become valid", () => {
+  const unicodeTable = "| 模块🚀 | 状态 |\n| --- | --- |\n| 网页 | 完成✅ |";
+  for (const full of [`- intro\n${unicodeTable}`, `> intro\n${unicodeTable}`, `- intro\n  ${unicodeTable.replace(/\n/g, "\n  ")}`]) {
+    let sawTable = false;
+    for (let len = 1; len <= full.length; len++) {
+      const partial = full.slice(0, len);
+      const table = tablesOf(partial, true)[0] !== undefined || tableInBlocks(blocksOf(partial, true)) !== undefined;
+      if (sawTable) expect(table).toBe(true);
+      sawTable ||= table;
+    }
+    expect(sawTable).toBe(true);
+  }
+});
+
+test("table-shaped text inside raw HTML blocks is never rewritten", () => {
+  for (const markdown of [
+    `- x\n<div>\n${TABLE}\n</div>`,
+    `- x\n<!--\n${TABLE}\n-->`,
+    `- x\n<pre>\n${TABLE}\n</pre>`,
+  ]) {
+    expect(mendTableBlockBoundaries(markdown)).toBe(markdown);
+  }
+});
+
+test("an under-indented quote-marked table inside a quoted list is lifted out of the lazy continuation", () => {
+  const table = "> | a | b |\n> | --- | --- |\n> | 1 | 2 |";
+  const markdown = `> - 分工\n${table}`;
+  expect(mendTableBlockBoundaries(markdown)).toBe(`> - 分工\n\n${table}`);
+  expect(tableInBlocks(blocksOf(markdown))).toBeDefined();
+});
+
+test("a wide ordered list's under-indented table is normalized just enough to render", () => {
+  const markdown = "123) 分工\n    | a | b |\n    | --- | --- |\n    | 1 | 2 |";
+  expect(mendTableBlockBoundaries(markdown)).toBe("123) 分工\n\n   | a | b |\n   | --- | --- |\n   | 1 | 2 |");
+  expect(tablesOf(markdown)[0]).toBeDefined();
+});

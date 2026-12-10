@@ -258,8 +258,9 @@ test("INV-23 · the read-only control table and requiredControlScope cannot drif
   for (const action of ["schema", "sql", "search", "list"]) {
     assert.equal(requiredControlScope({ type: "tool", name: "memory", args: { action } }), CLIENT_SCOPE_READ_ONLY, `memory ${action} is read-only`);
   }
-  for (const action of ["remember", "forget"]) {
+  for (const action of ["remember", "forget", "compact"]) {
     assert.equal(requiredControlScope({ type: "tool", name: "memory", args: { action } }), CLIENT_SCOPE_FULL_CONTROL, `memory ${action} mutates state`);
   }
+  assert.equal(setLiteral(read("remote-scope.mjs"), "READ_ONLY_MEMORY_ACTIONS").includes("compact"), false, "memory compact is a write and must never become read-only");
   assert.equal(requiredControlScope({ type: "tool", name: "memory" }), CLIENT_SCOPE_FULL_CONTROL, "memory without a known read action fails closed");
 });

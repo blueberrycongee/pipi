@@ -82,6 +82,7 @@ import {
   hydrateEarlierRows,
   waitingCount,
   wallpaper,
+  wechatStatus,
   workspacePath,
   currentView,
 } from "../store/app";
@@ -123,7 +124,7 @@ import { PersonaAvatar } from "./PersonaAvatar";
 import { PersonaHeader, personaHeaderClearance, personaRunSummary } from "./PersonaHeader";
 import { PersonaQuestionBubble } from "./PersonaQuestion";
 import { defaultPersonaEngineAdapter, PersonaRunPanel } from "./PersonaEnginePanel";
-import { WeChatPairingBanner } from "./WeChatPairingBanner";
+import { WeChatPairingBanner, weChatPairingBannerClearance } from "./WeChatPairingBanner";
 import { pipLiveStatus, PipWorkingFooter, type PipPresenceScope } from "./PipPresence";
 import { PipThrowLayer } from "./PipThrowLayer";
 import { cachedProseRows, pipBubbleRows, proseRows } from "./Prose";
@@ -3319,9 +3320,10 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
                           contentStyle={{
                             paddingLeft: platform.desktop ? 24 : Math.max(24, safeArea().left),
                             paddingRight: platform.desktop ? 24 : Math.max(24, safeArea().right),
-                            paddingTop: platform.desktop
+                            paddingTop: (platform.desktop
                               ? topVeilHeight(surface.persona) + (props?.topInset ?? 0)
-                              : topBarHeight() + (props?.topInset ?? 0) + (surface.persona ? personaHeaderClearance() : wallpaper() && !HEADER_BAND ? TRANSCRIPT_HEAD_FADE : 12),
+                              : topBarHeight() + (props?.topInset ?? 0) + (surface.persona ? personaHeaderClearance() : wallpaper() && !HEADER_BAND ? TRANSCRIPT_HEAD_FADE : 12)) +
+                              weChatPairingBannerClearance(wechatStatus(), surface.persona && isActive() && visualPersonaSession()?.presetId === "wechat-companion"),
                             paddingBottom: isActive() ? foot().end : surface.lastFootEnd,
                           }}
                           accessibilityLabel={isPresented() ? tr("Conversation", "对话") : undefined}

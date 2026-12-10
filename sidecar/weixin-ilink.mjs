@@ -175,6 +175,8 @@ export function createWeixinChannel(options = {}) {
     onStatusChange,
     baseUrl = DEFAULT_BASE_URL,
     cdnUrl = DEFAULT_CDN_URL,
+    mediaDownloadTimeoutMs = 30_000,
+    mediaUploadTimeoutMs = 30_000,
   } = options;
   if (!home) throw new Error("weixin-ilink: home directory is required");
   if (!deliver) throw new Error("weixin-ilink: deliver callback is required");
@@ -423,9 +425,15 @@ export function createWeixinChannel(options = {}) {
     const media = spec?.media;
     const url = cdnDownloadUrl(media);
     if (!url) throw new Error("media has no downloadable URL");
-    const response = await fetchImpl(url);
-    if (!response.ok) throw new Error(`CDN download failed: HTTP ${response.status}`);
-    let data = Buffer.from(await response.arrayBuffer());
+    const timed = timeoutSignal(mediaDownloadTimeoutMs, pollAbort?.signal);
+    let data;
+    try {
+      const response = await fetchImpl(url, { signal: timed.signal });
+      if (!response.ok) throw new Error(`CDN download failed: HTTP ${response.status}`);
+      data = Buffer.from(await response.arrayBuffer());
+    } finally {
+      timed.cleanup();
+    }
     const key = parseAesKey(item.type === ITEM_IMAGE && item.image_item?.aeskey ? item.image_item.aeskey : media?.aes_key);
     if (key) data = decryptAes128Ecb(data, key);
     const mimeType = mimeForMedia(item);
@@ -716,7 +724,13 @@ export function createWeixinChannel(options = {}) {
     let url = typeof upload.upload_full_url === "string" && upload.upload_full_url ? upload.upload_full_url : "";
     if (!url && upload.upload_param) url = `${cdnUrl.replace(/\/$/, "")}/upload?encrypted_query_param=${encodeURIComponent(upload.upload_param)}&filekey=${encodeURIComponent(filekey)}`;
     if (!url) throw new Error("iLink getuploadurl returned no upload URL");
-    const response = await fetchImpl(url, { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: new Uint8Array(ciphertext) });
+    const timed = timeoutSignal(mediaUploadTimeoutMs);
+    let response;
+    try {
+      response = await fetchImpl(url, { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: new Uint8Array(ciphertext), signal: timed.signal });
+    } finally {
+      timed.cleanup();
+    }
     if (response.status !== 200) throw new Error(`CDN upload failed: HTTP ${response.status}`);
     const downloadParam = response.headers.get("x-encrypted-param");
     if (!downloadParam) throw new Error("CDN upload response missing x-encrypted-param");

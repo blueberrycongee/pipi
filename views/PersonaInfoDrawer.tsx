@@ -3,7 +3,7 @@ import type { ContextMenuEvent } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import { Menu } from "nsh/desktop";
 import { runsSummary, sourceIcon, standing, triggersForPersona } from "../lib/automation";
-import { tf, tr } from "../lib/i18n";
+import { tf, tp, tr } from "../lib/i18n";
 import { effectiveTitleBarBottom } from "../lib/layout";
 import { glassDuringResize } from "../lib/resize";
 import type { Trigger } from "../pi/triggers";
@@ -17,6 +17,7 @@ import {
   isPersonaSession,
   isRunning,
   openLocalFile,
+  openPersonaMemory,
   resetWechatPairing,
   setDraft,
   startWechatQr,
@@ -26,6 +27,7 @@ import {
   wechatStatus,
 } from "../store/app";
 import { backend } from "../store/backend";
+import { ensureMemorySummary, memorySummaries } from "../store/memory";
 import { isSplitOpen } from "../store/split";
 import { automations, automationsPaused, isAutomationModalOpen, openAutomationCreate, openAutomationDetail, personaDrawerOpen, setAutomationEnabled, setAutomationsPaused, setPersonaDrawerOpen } from "../store/triggers";
 import {
@@ -196,12 +198,25 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
   const mine = computed(() => triggersForPersona(automations(), personaId()));
   const runSummary = computed(() => personaRunSummary());
   const docked = () => !isSplitOpen() && props.primaryWidth() >= DOCK_MIN_WIDTH;
+  const memoryDetail = () => {
+    const summary = memorySummaries()[personaId()];
+    if (!summary) return "";
+    if (summary.active === 0) return tr("Empty", "暂无");
+    if (summary.pinned > 0) return tf("{count} · {pinned} pinned", "{count} 条 · {pinned} 置顶", { count: summary.active, pinned: summary.pinned });
+    return tp(summary.active, "{count} item", "{count} items", "{count} 条");
+  };
 
   effect(() => {
     const over = personaDrawerVisible() && !docked() && currentView().name === "chat";
     untracked(() => overlaid.set(over));
   });
   cleanup(() => overlaid.set(false));
+
+  // The memory row's count is a lazy read: only while the drawer itself is open.
+  effect(() => {
+    if (!personaDrawerVisible()) return;
+    void ensureMemorySummary(personaId());
+  });
 
   // Its controls take keys only while it is the thing in front: never under Settings or a window-wide layer.
   const drawerInteractive = () =>
@@ -858,7 +873,7 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
                       onPress={() => void startDrawerQrLogin()}
                       class={`${uiHeight(28)} flex-1 flex-row items-center justify-center gap-1.5 rounded-full bg-foreground px-2.5 ${PRESS} ${FOCUS_RING} hover:bg-foreground/90`}
                     >
-                      <Icon name="qr" size={13} tone="brand-foreground" />
+                      <Icon name="qr" size={13} tone="background" />
                       <Text class={`${uiType("xs")} font-medium text-background`}>{tr("Scan QR", "扫码")}</Text>
                     </BaseButton>
                   </If>
@@ -881,7 +896,8 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
 
         <View class="gap-0.5 border-t border-border/60 pt-3">
           <LinkRow testID="persona-drawer-engine" icon="gear" label={tr("Engine", "运行引擎")} detail={runSummary()} onPress={openPersonaPanel} />
-          <LinkRow testID="persona-drawer-persona-md" icon="file" label={tr("Persona & rules", "人设与行为")} detail="PERSONA.md" onPress={() => openFile("PERSONA.md")} />
+          <LinkRow testID="persona-drawer-persona-md" icon="file" label={tr("Persona & rules", "人设与规则")} onPress={() => openFile("PERSONA.md")} />
+          <LinkRow testID="persona-drawer-memory" icon="sparkle" label={tr("Memory", "记忆")} detail={memoryDetail()} onPress={() => openPersonaMemory(personaId())} />
         </View>
       </Scroll>
     </LayerActive.Provider>

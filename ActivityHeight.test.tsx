@@ -1,4 +1,5 @@
 import { expect, open, test } from "nsh/test";
+import { paneTopInset, TITLE_BAR_HEIGHT } from "./lib/layout";
 
 // Use real history and the conversation List: its activity must remain one bounded
 // row even when a command opens, without hiding the last step behind a clip.
@@ -30,7 +31,7 @@ for (const count of [2, 109]) {
     expect(box.height).toBeGreaterThan(48);
     if (count === 2) expect(box.height).toBeLessThan(80);
     else {
-      const readableHeight = app.layout("id:composer-docked")!.y - app.layout("label:Conversation")!.y - 44;
+      const readableHeight = app.layout("id:composer-docked")!.y - app.layout("label:Conversation")!.y - (TITLE_BAR_HEIGHT + paneTopInset());
       expect(box.height).toBeGreaterThan(Math.min(320, readableHeight / 2) - 4);
       expect(box.height).toBeLessThanOrEqual(Math.min(320, readableHeight / 2));
     }

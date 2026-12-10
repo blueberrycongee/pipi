@@ -5,7 +5,23 @@ import { splitDocMessage, titleWords } from "../lib/doc-wire";
 import type { DiscoveredBot } from "../lib/bot-import";
 import type { EditorInfo } from "../lib/editors";
 import type { Exit, Transport } from "../pi/client";
-import type { AgentCatalog, DaemonAttachSpec, DaemonCallbacks, DaemonClient, DaemonSession, GroupMessage, GroupRecord, PersonaImportInput, PersonaPresetAdoptInput } from "../pi/daemon";
+import type {
+  AgentCatalog,
+  DaemonAttachSpec,
+  DaemonCallbacks,
+  DaemonClient,
+  DaemonSession,
+  GroupMessage,
+  GroupRecord,
+  MemoryForgetResult,
+  MemoryListInput,
+  MemoryListResult,
+  MemoryRecord,
+  MemoryRememberInput,
+  MemoryRememberResult,
+  PersonaImportInput,
+  PersonaPresetAdoptInput,
+} from "../pi/daemon";
 import { RADAR_TOPIC_PACKS, SOURCE_FILE_EXTENSIONS, visiblePersonaPresets, type PresetProbeResult } from "../lib/persona-presets";
 import type { AgentMessage, ExtensionUiForm, HistoryWatermark, ImageContent, Model, SessionModelConfig, SessionState } from "../pi/protocol";
 import type { SessionSummary } from "../pi/sessions";
@@ -48,6 +64,8 @@ export interface FakeOptions {
   legacyPersonaDaemon?: boolean;
   /** The automations the daemon already runs, and the events its ledger holds (`pausedAll`, `webhookPort` too). */
   triggers?: Partial<TriggersSnapshot>;
+  /** Durable Super Agent memory rows seeded before connect; missing row fields take the daemon's defaults. */
+  memories?: Array<Partial<MemoryRecord> & { id: string; content: string }>;
   /** Folder path returned when `pickFolder` is called. */
   pickedFolder?: string;
   /** Image path returned when `pickImage` is called. */
@@ -1716,6 +1734,175 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
     return { eventId: event.id, outcome, ...(event.reason ? { reason: event.reason } : {}), ...(targetSessionId ? { sessionId: targetSessionId } : {}) };
   };
 
+  // The daemon memory store in miniature: same visibility, ordering, soft archive,
+  // pin budget arithmetic, and lightweight change pushes, all answered in memory.
+  const cloneMemory = (row: MemoryRecord): MemoryRecord => JSON.parse(JSON.stringify(row)) as MemoryRecord;
+  const memoryRows: MemoryRecord[] = (options.memories ?? []).map((seed, index) => {
+    const at = Date.now() - index * 1000;
+    const scope = seed.scope ?? "persona";
+    return {
+      id: seed.id,
+      persona_id: seed.persona_id ?? (scope === "global" ? "global" : "default"),
+      scope,
+      ...(seed.project ? { project: seed.project } : {}),
+      kind: seed.kind ?? "fact",
+      title: seed.title ?? seed.content.split("\n")[0].slice(0, 80),
+      content: seed.content,
+      tags: seed.tags ?? "",
+      pinned: seed.pinned === true || Number(seed.pinned) === 1 ? 1 : 0,
+      ...(seed.source_session_id ? { source_session_id: seed.source_session_id } : {}),
+      created_at: seed.created_at ?? at,
+      updated_at: seed.updated_at ?? at,
+      archived_at: seed.archived_at ?? null,
+    };
+  });
+  let memorySeq = 0;
+  let memoryRevision = 0;
+  const normalizeMemoryPersona = (personaId?: string) => personaId || "default";
+  const memoryPinned = (row: MemoryRecord) => row.pinned === true || Number(row.pinned) === 1;
+  const memoryActive = (row: MemoryRecord) => !row.archived_at;
+  const memoryVisible = (row: MemoryRecord, personaId: string) => row.scope === "global" || row.persona_id === "global" || row.persona_id === personaId;
+  const memoryByteLength = (text: string) => {
+    try {
+      return new TextEncoder().encode(text).length;
+    } catch {
+      return text.length;
+    }
+  };
+  const memoryUtf8Slice = (text: string, maxBytes: number) => {
+    let out = "";
+    let used = 0;
+    for (const char of text) {
+      const size = memoryByteLength(char);
+      if (used + size > maxBytes) break;
+      out += char;
+      used += size;
+    }
+    return out;
+  };
+  const memoryPinnedBytes = (rows: MemoryRecord[]) => {
+    let bytes = 0;
+    let lines = 0;
+    const ordered = [...rows].sort((a, b) => b.updated_at - a.updated_at).slice(0, 31);
+    for (const row of ordered) {
+      if (lines >= 30) break;
+      const title = String(row.title ?? "").replace(/\s+/g, " ").trim();
+      const content = String(row.content ?? "").replace(/\s+/g, " ").trim();
+      const place = row.scope === "project" && row.project ? ` (${row.project})` : "";
+      const separator = lines ? 1 : 0;
+      const available = 4096 - bytes - separator;
+      if (available <= 0) break;
+      const prefix = `- [${row.kind}] ${title}${title && content ? ": " : ""}`;
+      const fixedBytes = memoryByteLength(prefix) + memoryByteLength(place);
+      const line = fixedBytes >= available
+        ? memoryUtf8Slice(`${prefix}${place}`, available)
+        : `${prefix}${memoryUtf8Slice(content, available - fixedBytes)}${place}`;
+      bytes += separator + memoryByteLength(line);
+      lines += 1;
+    }
+    return bytes;
+  };
+  const memoryStatsFor = (personaId: string) => {
+    const visible = memoryRows.filter((row) => memoryVisible(row, personaId));
+    const active = visible.filter(memoryActive);
+    const pinnedRows = active.filter(memoryPinned);
+    return {
+      active: active.length,
+      pinned: pinnedRows.length,
+      archived: visible.length - active.length,
+      pinnedBytes: memoryPinnedBytes(pinnedRows),
+      pinnedBudgetBytes: 4096,
+    };
+  };
+  const pushMemoryChanged = (personaId: string, reason: string) => {
+    memoryRevision += 1;
+    daemonCallbacks?.onMemoryChanged?.({ personaId, revision: memoryRevision, reason });
+  };
+  const listFakeMemories = (input: MemoryListInput): MemoryListResult => {
+    const personaId = normalizeMemoryPersona(input.personaId);
+    const query = input.query?.trim().toLowerCase() ?? "";
+    let rows = memoryRows.filter((row) => memoryVisible(row, personaId) && memoryActive(row));
+    if (input.scope) rows = rows.filter((row) => row.scope === input.scope);
+    if (input.pinnedOnly) rows = rows.filter(memoryPinned);
+    if (query) rows = rows.filter((row) => `${row.title}\n${row.content}\n${row.tags ?? ""}`.toLowerCase().includes(query));
+    rows = [...rows].sort((a, b) => Number(memoryPinned(b)) - Number(memoryPinned(a)) || b.updated_at - a.updated_at);
+    const total = rows.length;
+    const offset = Math.max(0, input.offset ?? 0);
+    const limit = Math.max(1, input.limit ?? 100);
+    return {
+      memories: rows.slice(offset, offset + limit).map(cloneMemory),
+      total,
+      stats: memoryStatsFor(personaId),
+      personaId,
+    };
+  };
+  const rememberFakeMemory = (input: MemoryRememberInput): MemoryRememberResult => {
+    const now = Date.now();
+    let row: MemoryRecord;
+    if (input.id) {
+      const existing = memoryRows.find((candidate) => candidate.id === input.id);
+      if (!existing) throw new Error(`No memory ${input.id}`);
+      row = existing;
+      if (input.title !== undefined) row.title = input.title.trim() || row.title;
+      if (input.content !== undefined) row.content = input.content.trim() || row.content;
+      if (input.kind !== undefined) row.kind = input.kind;
+      if (input.scope !== undefined) row.scope = input.scope;
+      if (input.project !== undefined) row.project = input.project;
+      if (input.pinned !== undefined) row.pinned = input.pinned ? 1 : 0;
+      row.archived_at = null;
+      row.updated_at = now;
+    } else {
+      const content = input.content?.trim() ?? "";
+      if (!content) throw new Error("memory remember requires content");
+      const scope = input.scope ?? "persona";
+      row = {
+        id: `mem_fake_${++memorySeq}`,
+        persona_id: normalizeMemoryPersona(input.personaId ?? (scope === "global" ? "global" : "default")),
+        scope,
+        ...(input.project ? { project: input.project } : {}),
+        kind: input.kind ?? "fact",
+        title: input.title?.trim() || content.split("\n")[0].slice(0, 80),
+        content,
+        tags: "",
+        pinned: input.pinned ? 1 : 0,
+        created_at: now,
+        updated_at: now,
+        archived_at: null,
+      };
+      memoryRows.push(row);
+    }
+    const personaId = normalizeMemoryPersona(row.persona_id);
+    pushMemoryChanged(personaId, "remember");
+    return { memory: cloneMemory(row), personaId };
+  };
+  const forgetFakeMemory = (id: string, personaInput?: string): MemoryForgetResult => {
+    const row = memoryRows.find((candidate) => candidate.id === id);
+    const personaId = normalizeMemoryPersona(personaInput ?? row?.persona_id);
+    if (!row || row.archived_at) return { id, hard: false, forgotten: false, personaId };
+    const at = Date.now();
+    row.archived_at = at;
+    row.updated_at = at;
+    pushMemoryChanged(personaId, "forget");
+    return { id, hard: false, forgotten: true, archivedAt: at, personaId };
+  };
+  const memoryApi = {
+    async memoryList(input: MemoryListInput) {
+      return listFakeMemories(input);
+    },
+    async memoryRemember(input: MemoryRememberInput) {
+      return rememberFakeMemory(input);
+    },
+    async memorySetPinned(id: string, personaId: string | undefined, pinned: boolean) {
+      return rememberFakeMemory({ id, personaId, pinned });
+    },
+    async memoryForget(id: string, personaId: string | undefined) {
+      return forgetFakeMemory(id, personaId);
+    },
+    async memoryRestore(id: string, personaId: string | undefined) {
+      return rememberFakeMemory({ id, personaId });
+    },
+  };
+
   const daemonInfo = (s: FakeDaemonSession): DaemonSession => {
     const { inner: _inner, viewers: _viewers, custom: _custom, pendingQueue: _pendingQueue, promptPending: _promptPending, pendingDialogs: _pendingDialogs, liveReplay: _liveReplay, liveReplayActive: _liveReplayActive, viewing: _viewing, turnUnseenReply: _turnUnseenReply, unseenTurns: _unseenTurns, turnsCompleted: _turnsCompleted, turnCountingActive: _turnCountingActive, toolCallArgs: _toolCallArgs, unannounced: _unannounced, ...rest } = s;
     return { ...rest };
@@ -2679,6 +2866,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
           }
           return { removedSessions };
         },
+        ...memoryApi,
         async listTriggers() {
           return triggersSnapshot();
         },
@@ -2824,6 +3012,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
       pushWechat();
       return client as unknown as DaemonClient;
     },
+    ...memoryApi,
     listSessions: async (cwd) => byWorkspace[cwd] ?? sessions,
     async listWorkspaceSessions(cwds) {
       return Object.fromEntries(cwds.map((cwd) => [cwd, byWorkspace[cwd] ?? sessions]));

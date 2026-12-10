@@ -148,6 +148,8 @@ export interface SmsThrowFlight {
   measureAttempts: number;
   /** The first slot read can race bottom-follow; the confirming read happens mid-flight once scrolling is quiet, while the arc can still absorb it. */
   measureConfirmed: boolean;
+  /** A confirming read that crossed the bridge while the scroll feed was still moving can bend the arc, but cannot verify handoff. */
+  unstableConfirm: boolean;
   /** A row landed or grew above this flight's slot after a measurement already started: its scroll-invariant Y is not trustworthy until measured again. */
   targetShifted: boolean;
   /** The measurement now crossing the bridge may predate that insertion, so one more read is owed after it returns. */
@@ -668,14 +670,8 @@ function measureFlightTarget(state: SmsThrowSurfaceState, flight: SmsThrowFlight
       flight.measuringTarget = false;
       if (flight.cancelled || flight.finished) return;
       const scrollY = liveScrollY + skew;
-      if (confirming && stationary && scrollMetrics.lastEventAt !== scrollEventAt) {
-        // The list moved while this read crossed the bridge: discard it and
-        // take the next quiet read.
-        flight.measureConfirmed = false;
-        flight.verifiedTarget = undefined;
-        if (mode === "confirm") scheduleConfirmMeasure(state, flight);
-        return;
-      }
+      const scrollReadStable = Math.abs(liveScrollY - scrollMetrics.offset) <= SCROLL_OFFSET_EPS_PT;
+      const unstableConfirm = confirming && (!scrollAtRest(state) || !scrollReadStable || scrollMetrics.lastEventAt !== scrollEventAt);
       if (!rootBox || !bubbleBox || bubbleBox.bounds.size.width <= 0) {
         // Row not laid out yet — one retry next frame, never a per-frame loop.
         if (!confirming && !flight.hasMeasuredTarget && flight.measureAttempts < 2) scheduleTargetMeasure(state, flight);
@@ -711,14 +707,16 @@ function measureFlightTarget(state: SmsThrowSurfaceState, flight: SmsThrowFlight
       // Once it is still, the measured bottom itself is the only truthful
       // target — including a sub-point off-bottom rest.
       const targetY = confirming && stationary ? measuredBottom : flight.invariantY - scrollMetrics.maxOffset;
-      if (confirming) {
+      if (confirming && !unstableConfirm) {
         const now = Date.now();
         flight.verifiedTarget = { x: targetX, y: targetY, invariantY: flight.invariantY, width: flight.targetWidth, height: flight.targetHeight, at: now };
         flight.measureConfirmed = true;
         flight.confirmAt = now - flight.startedAt;
+      } else if (unstableConfirm) {
+        flight.unstableConfirm = true;
       }
       retargetFlight(state, flight, targetX, targetY, !confirming && (firstMeasure || wasShifted), "measure");
-      if (!flight.measureConfirmed) scheduleConfirmMeasure(state, flight);
+      if (!flight.measureConfirmed && !flight.unstableConfirm) scheduleConfirmMeasure(state, flight);
     })
     .catch(() => {
       flight.measuringTarget = false;
@@ -839,12 +837,12 @@ function settleFlight(state: SmsThrowSurfaceState, flight: SmsThrowFlight) {
         return;
       }
       const handoffTargetY = flight.hasMeasuredTarget ? flight.invariantY - liveOffset : flight.targetY;
-      const offBottom = scrollMetrics.maxOffset - liveOffset;
-      if (flight.hasMeasuredTarget && offBottom > SCROLL_OFFSET_EPS_PT && Math.abs(flight.targetY - handoffTargetY) > MEASURE_RETARGET_EPS_PT) {
+      if (liveOffset > scrollMetrics.maxOffset) scrollMetrics.maxOffset = liveOffset;
+      if (flight.hasMeasuredTarget && Math.abs(flight.targetY - handoffTargetY) > MEASURE_RETARGET_EPS_PT) {
         retargetFlight(state, flight, flight.targetX, handoffTargetY, false, "handoff");
         return;
       }
-      if (flight.hasMeasuredTarget && offBottom > SCROLL_OFFSET_EPS_PT) flight.targetY = handoffTargetY;
+      if (flight.hasMeasuredTarget) flight.targetY = handoffTargetY;
       const positionErrorPt = Math.hypot(x - flight.targetX, y - flight.targetY);
       const scaleSpan = Math.max(flight.targetWidth || flight.estimatedWidth, flight.targetHeight || flight.estimatedHeight, 100);
       const scaleErrorPt = Math.abs(scale - 1) * scaleSpan;
@@ -1125,6 +1123,7 @@ export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: bo
     measureScheduled: false,
     measureAttempts: 0,
     measureConfirmed: false,
+    unstableConfirm: false,
     targetShifted: false,
     remeasureAfterInflight: false,
     springSeq: 0,

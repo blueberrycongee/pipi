@@ -19,6 +19,7 @@ import {
   isCurrentSessionArchived,
   isCompareOpen,
   isPaletteOpen,
+  isPersonaMemoryOpen,
   isRenaming,
   canStop,
   isStopping,
@@ -76,6 +77,7 @@ import { LazyMount } from "../ui/motion";
 import { isZoomOpen, ZoomLayer } from "../ui/Zoom";
 import { CompareDialog } from "./AgentPicker";
 import { AutomationModal } from "./AutomationModal";
+import { PersonaMemoryModal } from "./PersonaMemoryModal";
 import { isPersonaPanelOpen, PersonaSettingsModal } from "./PersonaSettingsModal";
 import { Onboarding } from "./Onboarding";
 import { Chat } from "./Chat";
@@ -118,14 +120,14 @@ export { sidebarGlassProbe };
 const toggleSettings = () => (currentView().name === "settings" ? leaveSettings() : showSettings());
 
 setEditHistoryEscapeBlocker(() => Boolean(
-  splitDrag() || appUpdateVisible() || isOnboardingOpen() || isPaletteOpen() || isCompareOpen() || isZoomOpen() || isWallpaperAdjustOpen() || isAutomationModalOpen() || isPersonaPanelOpen() || pendingDialog() || isRenaming() || currentView().name === "settings" || pipMessageMenu() || pipReplyTarget() || pipLongPressTarget(),
+  splitDrag() || appUpdateVisible() || isOnboardingOpen() || isPaletteOpen() || isCompareOpen() || isZoomOpen() || isWallpaperAdjustOpen() || isAutomationModalOpen() || isPersonaPanelOpen() || isPersonaMemoryOpen() || pendingDialog() || isRenaming() || currentView().name === "settings" || pipMessageMenu() || pipReplyTarget() || pipLongPressTarget(),
 ));
 
 /** Escape leaves what is on top: a dialog or inline prompt closes itself; then settings or sub-agent inspection; then the run stops. */
 function escape() {
   if (appUpdateVisible() || isOnboardingOpen()) return;
   if (splitDrag()) return cancelSplitDrag();
-  if (isPaletteOpen() || isCompareOpen() || isZoomOpen() || isWallpaperAdjustOpen() || isAutomationModalOpen() || isPersonaPanelOpen()) return;
+  if (isPaletteOpen() || isCompareOpen() || isZoomOpen() || isWallpaperAdjustOpen() || isAutomationModalOpen() || isPersonaPanelOpen() || isPersonaMemoryOpen()) return;
   if (pendingDialog()) {
     if (hasInlinePrompt()) cancelPendingDialog();
     return;
@@ -238,6 +240,16 @@ function closeTabOrWindow() {
   const id = activeTabId();
   if (id && openTabs().length > 1) void closeTab(id);
   else void handleWindowClose();
+}
+
+/** ⌘L: jump back to chat and focus the composer; if the strip only holds documents, open a chat tab beside them instead of replacing the doc. */
+function focusMessage() {
+  if (currentView().name === "doc" && !openTabs().some((t) => t.kind === "chat")) {
+    void openNewSessionTab({ newTab: true });
+  } else {
+    showChat();
+  }
+  focusComposer();
 }
 
 /** The application menu: every command has a place in it, and its shortcut lives here. */
@@ -407,8 +419,7 @@ function applicationMenu() {
           shortcut: "mod+l",
           onSelect: () => {
             ensureMainWindowVisible();
-            showChat();
-            focusComposer();
+            focusMessage();
           },
         },
         {
@@ -559,9 +570,12 @@ export function Shell() {
       "mod+shift+b": toggleSidebarHidden,
       "mod+\\": () => toggleSplitView("right"),
       "mod+u": () => void randomWallpaper(),
-      "mod+l": () => (showChat(), focusComposer()),
     });
   }
+  // Focus Message is an app command even from inside the document editor, whose
+  // own keymap otherwise takes ⌘L as a text-editing key. Unlike the other
+  // menued commands it must win before the focused editor on every platform.
+  keymap.bind("mod+l", focusMessage, { when: "always", overFocused: true });
   // Browser/editor-style direct tab positions. Desktop menu shortcuts cover
   // the app's menued commands; numbered tabs deliberately stay keymap-owned so
   // ⌘9 can mean “last tab” without nine visible menu items.
@@ -683,6 +697,9 @@ export function Shell() {
       </LazyMount>
       <LazyMount when={isPersonaPanelOpen()}>
         <PersonaSettingsModal />
+      </LazyMount>
+      <LazyMount when={isPersonaMemoryOpen()}>
+        <PersonaMemoryModal />
       </LazyMount>
       <LazyMount when={isWallpaperAdjustOpen()}>
         <WallpaperAdjustDialog />

@@ -3,7 +3,7 @@ import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { tempDir } from "../tests/node-temp.mjs";
 
@@ -141,7 +141,7 @@ async function startHost(t, home) {
   return { child, frames, request };
 }
 
-test("persisted oversized tool output and prompt images are trimmed only in memory, never rewritten back cropped", async (t) => {
+test("persisted oversized tool output survives rewrites while new prompt images persist as cachePath only", async (t) => {
   const home = tempDir("pipi-external-memory-");
   const bin = path.join(home, "mock-claude-memory.mjs");
   fs.writeFileSync(
@@ -166,7 +166,11 @@ console.log(JSON.stringify({ type: "result", is_error: false }));
   assert.ok(file, "bridge did not report its session file");
   const before = fs.readFileSync(file, "utf8");
   assert.equal(before.includes("x".repeat(70_000)), true, "full tool output missing before rewrite");
-  assert.equal(before.includes(imageData), true, "full image payload missing before rewrite");
+  assert.equal(before.includes(imageData), false, "new image payload was duplicated into the JSONL");
+  const diskImage = before.split("\n").filter(Boolean).map((line) => JSON.parse(line)).find((line) => line.type === "message" && line.message?.role === "user")?.message?.content?.find((block) => block.type === "image");
+  assert.equal(diskImage?.data, undefined);
+  assert.ok(typeof diskImage?.cachePath === "string" && fs.existsSync(diskImage.cachePath), "new image persisted a readable cache file");
+  assert.equal(fs.readFileSync(diskImage.cachePath).toString("base64"), imageData);
 
   const snapshot = await bridge.request("get_messages");
   const tool = snapshot.data.messages.find((m) => m.role === "toolResult");
@@ -180,7 +184,8 @@ console.log(JSON.stringify({ type: "result", is_error: false }));
   await bridge.request("set_session_name", { name: "rewritten header" });
   const rewritten = fs.readFileSync(file, "utf8");
   assert.equal(rewritten.includes("x".repeat(70_000)), true, "structural rewrite lost the full tool output");
-  assert.equal(rewritten.includes(imageData), true, "structural rewrite lost the full image payload");
+  assert.equal(rewritten.includes(imageData), false, "structural rewrite resurrected inline image payload");
+  assert.equal(rewritten.includes(diskImage.cachePath), true, "structural rewrite lost the image cachePath");
 });
 
 test("switch_session trims loaded transcript in memory without keeping diskLines, and full rewrite re-hydrates original payloads intact", async (t) => {
@@ -423,6 +428,7 @@ test("host cold-load of a synthetic large transcript keeps RSS bounded and strea
   if (baseline !== undefined && peak && settled !== undefined) {
     const peakDelta = peak - baseline;
     const settledDelta = settled - baseline;
+    console.log(`[host-rss] baseline=${(baseline / 1024 / 1024).toFixed(1)} MiB peak=${(peak / 1024 / 1024).toFixed(1)} MiB settled=${(settled / 1024 / 1024).toFixed(1)} MiB settledDelta=${(settledDelta / 1024 / 1024).toFixed(1)} MiB`);
     assert.ok(peakDelta < 80 * 1024 * 1024, `cold-load peak RSS grew ${(peakDelta / 1024 / 1024).toFixed(1)} MB for a ${(written / 1024 / 1024).toFixed(1)} MB transcript`);
     assert.ok(settledDelta < 64 * 1024 * 1024, `post-load live RSS grew ${(settledDelta / 1024 / 1024).toFixed(1)} MB for a ${(written / 1024 / 1024).toFixed(1)} MB transcript`);
   }
@@ -441,4 +447,123 @@ test("host cold-load of a synthetic large transcript keeps RSS bounded and strea
   const rewritten = fs.readFileSync(sessionFile, "utf8");
   assert.equal(rewritten.includes("large rewrite preserves payloads"), true, "new session name was not persisted");
   assert.equal(rewritten.split(payload).length - 1, count, "streaming rewrite did not preserve every original large payload");
+});
+
+
+test("bounded cold-load memory benchmark: 5,000 messages retain under 15% of the unbounded heap and rewrite loses no rows", async (t) => {
+  const home = tempDir("pipi-external-window-bench-");
+  const source = path.join(home, "large-5000.pipi-agent.jsonl");
+  const now = Date.now();
+  const fd = fs.openSync(source, "w", 0o600);
+  try {
+    fs.writeSync(fd, `${JSON.stringify({ type: "pipi_external_session", version: 2, id: "window-bench", driver: "test", agentId: "test", cwd: home, created: now, modified: now })}\n`);
+    const payload = "x".repeat(4096);
+    for (let index = 0; index < 5000; index++) {
+      const assistant = index % 2 === 1;
+      const message = {
+        role: assistant ? "assistant" : "user",
+        content: [{ type: "text", text: `${index}-${payload}` }],
+        timestamp: now + index,
+        ...(assistant ? { usage: { input: 0, output: 0, totalTokens: 0, cost: 0 }, stopReason: "stop" } : {}),
+      };
+      fs.writeSync(fd, `${JSON.stringify({ type: "message", message })}\n`);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+
+  const runner = path.join(home, "window-bench.mjs");
+  fs.writeFileSync(
+    runner,
+    `import fs from "node:fs";
+import { createExternalAgentSession } from ${JSON.stringify(pathToFileURL(BRIDGE).href)};
+const [sessionFile, mode] = process.argv.slice(2);
+const extra = mode === "unbounded" ? { memoryWindowMessages: 0 } : {};
+globalThis.gc(); globalThis.gc();
+const before = process.memoryUsage().heapUsed;
+const waits = new Map();
+let seq = 0;
+const session = createExternalAgentSession(
+  { cwd: ${JSON.stringify(home)}, agentId: "test", driver: "test", runtimeMode: "full-access", ...extra },
+  { emit(record) { if (record.type === "response" && waits.has(record.id)) { waits.get(record.id)(record); waits.delete(record.id); } } },
+);
+const request = (type, args = {}) => new Promise((resolve) => {
+  const id = "bench" + ++seq;
+  waits.set(id, resolve);
+  session.handleLine(JSON.stringify({ id, type, ...args }));
+});
+const switched = await request("switch_session", { sessionPath: sessionFile });
+if (!switched.success) throw new Error(switched.error);
+globalThis.gc(); globalThis.gc();
+const after = process.memoryUsage().heapUsed;
+const stats = (await request("get_session_stats")).data;
+const all = (await request("get_messages")).data.messages.length;
+const renamed = await request("set_session_name", { name: "rewrite-" + mode });
+if (!renamed.success) throw new Error(renamed.error);
+const diskMessages = fs.readFileSync(sessionFile, "utf8").split("\\n").filter((line) => line.startsWith('{"type":"message"')).length;
+console.log(JSON.stringify({ before, after, retained: after - before, total: stats.totalMessages, all, diskMessages }));
+session.close();
+`,
+  );
+
+  async function measure(mode) {
+    const copy = path.join(home, `${mode}.pipi-agent.jsonl`);
+    fs.copyFileSync(source, copy);
+    const { stdout } = await execFileAsync(process.execPath, ["--expose-gc", runner, copy, mode], { timeout: 20_000, maxBuffer: 1024 * 1024 });
+    return JSON.parse(stdout.trim().split("\n").at(-1));
+  }
+  const unbounded = await measure("unbounded");
+  const bounded = await measure("bounded");
+  const reduction = (unbounded.retained - bounded.retained) / unbounded.retained;
+  console.log(`[window-bench] unbounded=${(unbounded.retained / 1024 / 1024).toFixed(2)} MiB bounded=${(bounded.retained / 1024 / 1024).toFixed(2)} MiB reduction=${(reduction * 100).toFixed(2)}%`);
+  assert.equal(unbounded.total, 5000);
+  assert.equal(bounded.total, 5000);
+  assert.equal(unbounded.all, 5000);
+  assert.equal(bounded.all, 5000);
+  assert.equal(unbounded.diskMessages, 5000);
+  assert.equal(bounded.diskMessages, 5000);
+  assert.ok(reduction >= 0.85, `bounded tail retained only ${(reduction * 100).toFixed(2)}% less heap than the unbounded baseline`);
+}, { timeout: 45_000 });
+
+test("a 1 MiB prompt screenshot adds under 4 KiB to JSONL and reloads through its readable cachePath", async (t) => {
+  const home = tempDir("pipi-external-image-jsonl-");
+  const bridge = startBridge(t, home, undefined, { agentId: "test", driver: "test" });
+  bridge.notify({ type: "present_media", payload: { items: [{ path: path.join(home, "seed.png"), name: "seed.png" }] } });
+  await bridge.waitFor((r) => r.type === "message_end" && r.message?.role === "assistant");
+  const seeded = await bridge.request("flush");
+  assert.equal(seeded.success, true);
+  const file = bridge.records.find((r) => r.type === "pipi_session_file")?.file;
+  assert.ok(file, "bridge did not report its session file");
+  const beforeBytes = fs.statSync(file).size;
+
+  const imageBytes = Buffer.alloc(1024 * 1024, 0x41);
+  const imageData = imageBytes.toString("base64");
+  void bridge.request("prompt", { message: "screenshot turn", images: [{ type: "image", data: imageData, mimeType: "image/png" }] });
+  await bridge.waitFor((r) => r.type === "agent_settled");
+  const flushed = await bridge.request("flush");
+  assert.equal(flushed.success, true);
+  const delta = fs.statSync(file).size - beforeBytes;
+  console.log(`[image-jsonl] delta=${delta} bytes for a 1 MiB screenshot`);
+  assert.ok(delta < 4096, `JSONL grew ${delta} bytes for a 1 MiB screenshot`);
+
+  const diskUser = fs
+    .readFileSync(file, "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line))
+    .filter((line) => line.type === "message" && line.message?.role === "user")
+    .at(-1)?.message;
+  const diskImage = diskUser?.content?.find((block) => block.type === "image");
+  assert.equal(diskImage?.data, undefined);
+  assert.ok(typeof diskImage?.cachePath === "string", "new screenshot was not materialized to cachePath");
+  assert.deepEqual(fs.readFileSync(diskImage.cachePath), imageBytes);
+
+  const cold = startBridge(t, home, undefined, { agentId: "test", driver: "test" });
+  const switched = await cold.request("switch_session", { sessionPath: file });
+  assert.equal(switched.success, true);
+  const history = await cold.request("get_messages");
+  const loadedImage = history.data.messages.filter((m) => m.role === "user").at(-1)?.content?.find((block) => block.type === "image");
+  assert.equal(loadedImage?.data, undefined);
+  assert.equal(loadedImage?.cachePath, diskImage.cachePath);
+  assert.deepEqual(fs.readFileSync(loadedImage.cachePath), imageBytes);
 });

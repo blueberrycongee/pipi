@@ -81,7 +81,7 @@ test("'/' lists blocks; the arrows move and Enter picks — every time", async (
   await app.type(EDITOR, "Plan");
   await app.waitUntil(() => said(app, "Plan"));
   expect(said(app, "/")).toBe(false);
-  expect(app.spanStyle("id:doc-editor >> text:Plan").fontWeight).toBeGreaterThanOrEqual(600);
+  expect(app.spanStyle("id:doc-editor >> text:Plan >> nth=0").fontWeight).toBeGreaterThanOrEqual(600);
 
   await app.keyboard.press("enter");
   await app.type(EDITOR, "/");
@@ -551,7 +551,7 @@ test("selection bubble defers during rapid sweeps, updates marks in place, and o
   // Toggling a mark from the bubble applies immediately and keeps the bubble open without flickering.
   await app.press("label:Bold");
   expect(app.count("id:doc-bubble-add")).toBe(1);
-  expect(app.spanStyle("id:doc-editor >> text:sweep").fontWeight).toBeGreaterThanOrEqual(600);
+  expect(app.spanStyle("id:doc-editor >> text:sweep >> nth=0").fontWeight).toBeGreaterThanOrEqual(600);
 
   // Collapsing clears immediately, and clicking the orb mid-sweep reads the live selection synchronously before settle.
   await app.keyboard.press("right");
@@ -613,6 +613,7 @@ test("a draft expanded with ⌘E remembers its exact origin session and returns 
   expect(app.count("id:composer-to-doc")).toBe(0);
   await app.keyboard.press("mod+e");
   await app.waitFor(EDITOR);
+  await app.keyboard.press("mod+down");
   await app.waitUntil(() => mentions(app, "A brief."));
   await app.waitFor("id:doc-return-origin");
   expect(mentions(app, "Refactor the transcript reducer")).toBe(true);
@@ -730,7 +731,7 @@ test("a file holding what the editor cannot keep is shown, not rewritten", async
   await app.waitFor(EDITOR);
   await app.waitUntil(() => mentions(app, "Read-only"));
   await app.keyboard.press("mod+down");
-  await app.type(EDITOR, " typed");
+  for (const key of [..." typed"].map((ch) => (ch === " " ? "space" : ch))) await app.keyboard.press(key);
   await app.wait(1200);
   expect(mentions(app, "Text. typed")).toBe(false);
 });

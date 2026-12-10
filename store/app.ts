@@ -98,6 +98,7 @@ import {
 } from "./visited-cache";
 import { resetEditors, warmEditors } from "./editors";
 import { startAppUpdateChecks, stopAppUpdateChecks } from "./update";
+import { receiveMemoryChanged } from "./memory";
 import { receiveTriggers } from "./triggers";
 import {
   addCustomAgentPref,
@@ -336,6 +337,8 @@ const sendAnchor = signal<{ rowId: string; queued?: boolean } | undefined>(undef
 const landed = signal(0);
 const paletteOpen = signal(false);
 const compareOpen = signal(false);
+/** The Super Agent whose memory layer is open; `undefined` means the layer is closed. */
+const personaMemoryPersona = signal<string | undefined>(undefined);
 const renaming = signal(false);
 const busy = signal(false);
 /** Where a session change under way is heading: a saved file, or no file for a fresh draft. */
@@ -752,6 +755,8 @@ export const scrollToEndTick = () => scrollToEnd();
 export const sendAnchorTick = () => sendAnchor();
 export const isPaletteOpen = () => paletteOpen();
 export const isCompareOpen = () => compareOpen();
+export const isPersonaMemoryOpen = () => personaMemoryPersona() !== undefined;
+export const personaMemoryPersonaId = () => personaMemoryPersona() ?? "default";
 export const isRenaming = () => renaming();
 /** A session change (new, switch, restart) is under way: the chat waits rather than showing a half-loaded session. */
 export const isSwitching = () => busy() || heading() !== undefined;
@@ -3794,6 +3799,9 @@ async function ensureDaemon(): Promise<DaemonClient | undefined> {
           onWechatStatus: (status) => {
             if (current()) receiveWechatStatus(status);
           },
+          onMemoryChanged: (event) => {
+            if (current()) receiveMemoryChanged(event);
+          },
           onExit: () => {
             if (!current()) return;
             if (daemonClient === started) {
@@ -5395,6 +5403,15 @@ export async function chooseWorkspace() {
 
 export function setCompareOpen(open: boolean) {
   compareOpen.set(open);
+}
+
+/** Opens the window-level memory layer for one Super Agent. */
+export function openPersonaMemory(personaId = "default") {
+  personaMemoryPersona.set(personaId || "default");
+}
+
+export function closePersonaMemory() {
+  personaMemoryPersona.set(undefined);
 }
 
 /**
@@ -7866,8 +7883,12 @@ export async function renameSession(name: string) {
   if (!next || next === before) return;
   state.update((s) => s && { ...s, sessionName: next });
   refreshSessions();
-  const done = await attempt(tr("Could not rename", "无法重命名"), () => request("set_session_name", { name: next }));
-  if (done === undefined) {
+  let renamed = false;
+  await attempt(tr("Could not rename", "无法重命名"), async () => {
+    await request("set_session_name", { name: next });
+    renamed = true;
+  });
+  if (!renamed) {
     state.update((s) => s && { ...s, sessionName: before });
     refreshSessions();
   }
