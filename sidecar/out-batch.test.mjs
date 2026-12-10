@@ -463,9 +463,10 @@ test("out_batch coalesces a session's deltas for an advertising client and never
   // The 6 ms trailing window of the final delta may still be open.
   await sleep(150);
 
+  const broadcastLines = (lines) => lines.filter((line) => JSON.parse(line).type !== "response");
   const plainLines = plain.lines();
   const batchedLines = batched.lines();
-  assert.deepEqual(batchedLines, plainLines, "the coalesced stream carries the identical records, in order");
+  assert.deepEqual(batchedLines, broadcastLines(plainLines), "the coalesced stream carries the identical broadcast records, in order");
 
   assert.equal(updatesIn(plainLines).length, deltas, "a client without the capability sees every delta as its own out frame");
   assert.equal(updatesIn(batchedLines).length, deltas, "coalescing loses no delta");
@@ -510,7 +511,7 @@ test("out_batch coalesces a session's deltas for an advertising client and never
   const soloPlain = batched.frames.filter((record) => record.msg.type === "out" && carriesUpdate(record));
   assert.equal(soloBatches.length, 0, "a single-line window is not wrapped in a batch");
   assert.equal(soloPlain.length, 1, "the lone delta arrived as a plain out frame");
-  assert.deepEqual(batched.lines(), plain.lines(), "both clients still agree line for line");
+  assert.deepEqual(batched.lines(), broadcastLines(plain.lines()), "both clients still agree line for line on broadcast records");
 });
 
 test("out_batch is a strict FIFO ordering barrier under socket backpressure (P0-1)", async (t) => {

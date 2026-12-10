@@ -267,6 +267,7 @@ const system: Backend = {
           token: instance.token,
           kind: "ui",
           compactHello: true,
+          frameChunk: true,
           fingerprint: expectedFingerprint,
         });
       } catch (error) {

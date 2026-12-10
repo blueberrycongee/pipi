@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { connectDaemon } from "./daemon-client.mjs";
 import { CAPABILITIES_VERSION } from "./pipi-capabilities.mjs";
-import { ControlWebSocketConnection, conversationStarted, createWsFrameReader } from "./pipi-daemon.mjs";
+import { applySnapshotByteBudget, ControlWebSocketConnection, conversationStarted, createWsFrameReader, splitFrameChunkBounds } from "./pipi-daemon.mjs";
 
 /** A boot-time agent probe can still be writing its cache while a daemon test
  *  tears down; remove once it has settled instead of racing the child. */
@@ -1549,7 +1549,7 @@ test("3, 4 & 5: <pipi-message> auto-delivery, ping-pong limit + user reset, 5 ru
   ctrl.client.send({
     type: "in",
     sessionId: child.id,
-    line: JSON.stringify({ id: "m2", type: "prompt", message: "/mock-handled" }),
+    line: JSON.stringify({ id: "m2", type: "prompt", message: "/pipi-runtime-mode full-access" }),
   });
   await ctrl.waitUntil(() => ctrl.events.some((e) => e.type === "out" && e.sessionId === child.id && e.line.includes("agent_settled")));
   const clampedRead = await ctrl.readMessages(child.id, 4);
@@ -6885,4 +6885,307 @@ test("colliding client request ids are rewritten and responses return only to th
   const promptIds = readCommandLog(commandLog).filter((cmd) => cmd.type === "prompt" && (cmd.message === "/mock-handled" || cmd.message === "queued user words")).map((cmd) => cmd.id);
   assert.equal(new Set(promptIds).size, 2);
   assert.ok(promptIds.every((id) => id !== "c7"), `engine ids must occupy the daemon-wide namespace: ${promptIds.join(",")}`);
+});
+
+test("routed get_entries and get_messages honor tailTurns with colliding client ids across streams", async (t) => {
+  const tmp = tempDir("pipi-daemon-routed-tail-");
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const entries = [];
+  const messages = [];
+  for (let turn = 0; turn < 16; turn++) {
+    const u = { role: "user", content: [{ type: "text", text: `turn-${turn}-user` }], timestamp: turn * 10 + 1 };
+    const a = { role: "assistant", content: [{ type: "text", text: `turn-${turn}-answer` }], stopReason: "stop", timestamp: turn * 10 + 2 };
+    messages.push(u, a);
+    entries.push({ type: "message", id: `u${turn}`, parentId: turn ? `a${turn - 1}` : null, message: u });
+    entries.push({ type: "message", id: `a${turn}`, parentId: `u${turn}`, message: a });
+  }
+  const file = path.join(workDir, "routed-tail.jsonl");
+  fs.writeFileSync(file, `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`);
+  const mockBin = writeMockAgent(tmp, { entries, leafId: "a15" });
+  const ctrl = await openControl(homeDir, { HOME: tmp, PIPI_DAEMON_POOL: "0" });
+  t.after(async () => {
+    ctrl.client.close();
+    try {
+      const inst = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8"));
+      process.kill(inst.pid, "SIGTERM");
+    } catch {}
+    await removeTmp(tmp);
+  });
+  await configureMockAgents(ctrl, mockBin);
+  const attached = await ctrl.call("attach", {
+    session: { cwd: workDir, agentId: "pi", agentName: "Pi", driver: "pi", runtimeMode: "full-access", file },
+  });
+  const sid = attached.session.id;
+  ctrl.events.length = 0;
+
+  // Two streams both use client id "c2" — routeClientCommand rewrites both to unique r_* ids,
+  // yet tailRequests must still match by rawRecordId before record.id is restored to "c2".
+  ctrl.client.send({ type: "in", sessionId: sid, streamId: "view-a", line: JSON.stringify({ id: "c2", type: "get_entries", tailTurns: 2 }) });
+  ctrl.client.send({ type: "in", sessionId: sid, streamId: "view-b", line: JSON.stringify({ id: "c2", type: "get_messages", tailTurns: 1 }) });
+
+  const responses = await ctrl.waitUntil(() => {
+    const rows = ctrl.events
+      .filter((event) => event.type === "out" && event.sessionId === sid)
+      .map((event) => {
+        try {
+          return { attachId: event.attachId, record: JSON.parse(event.line) };
+        } catch {
+          return undefined;
+        }
+      })
+      .filter((row) => row?.record?.type === "response" && row.record.id === "c2");
+    return rows.length >= 2 ? rows : undefined;
+  });
+
+  const entriesRes = responses.find((row) => row.record.command === "get_entries");
+  const messagesRes = responses.find((row) => row.record.command === "get_messages");
+  assert.equal(entriesRes?.attachId, "view-a");
+  assert.equal(entriesRes?.record.data.truncatedHead, true);
+  assert.deepEqual(entriesRes?.record.data.entries.map((entry) => entry.id), ["u14", "a14", "u15", "a15"]);
+  assert.equal(entriesRes?.record.data.entries[0].parentId, null);
+  assert.equal(entriesRes?.record.data.historyWatermark?.messageCount, 32);
+
+  assert.equal(messagesRes?.attachId, "view-b");
+  assert.equal(messagesRes?.record.data.truncatedHead, true);
+  assert.equal(messagesRes?.record.data.messages.length, 2);
+  assert.equal(messagesRes?.record.data.messages[0].content[0].text, "turn-15-user");
+  assert.equal(messagesRes?.record.data.historyWatermark?.messageCount, 32);
+});
+
+test("applySnapshotByteBudget externalizes inline media, shrinks old turns, and trims giant single-turn payloads", async (t) => {
+  const tmp = tempDir("pipi-snapshot-budget-");
+  const cacheDir = path.join(tmp, "media-cache");
+  t.after(() => removeTmp(tmp));
+
+  // Case 1: Oversized inline base64 images are materialized to cachePath so turns stay intact.
+  const imgBytes = Buffer.alloc(48 * 1024, 0x42);
+  const imgData = {
+    messages: [
+      { role: "user", content: [{ type: "text", text: "turn 0" }, { type: "image", mimeType: "image/png", data: imgBytes.toString("base64") }], timestamp: 1 },
+      { role: "assistant", content: [{ type: "text", text: "seen 0" }], stopReason: "stop", timestamp: 2 },
+      { role: "user", content: [{ type: "text", text: "turn 1" }, { type: "image", mimeType: "image/png", data: imgBytes.toString("base64") }], timestamp: 3 },
+      { role: "assistant", content: [{ type: "text", text: "seen 1" }], stopReason: "stop", timestamp: 4 },
+    ],
+  };
+  assert.equal(applySnapshotByteBudget("get_messages", imgData, { maxBytes: 16 * 1024, mediaCacheDir: cacheDir }), true);
+  assert.equal(imgData.messages.length, 4, "externalizing images keeps all turns without dropping history");
+  assert.equal(imgData.truncatedHead, undefined);
+  assert.equal(imgData.messages[0].content[1].data, undefined);
+  assert.ok(fs.existsSync(imgData.messages[0].content[1].cachePath));
+  assert.deepEqual(fs.readFileSync(imgData.messages[0].content[1].cachePath), imgBytes);
+  assert.ok(Buffer.byteLength(JSON.stringify(imgData), "utf8") <= 16 * 1024);
+
+  // Case 2: Multi-turn text over budget drops oldest turns and marks truncatedHead.
+  const entries = [];
+  for (let turn = 0; turn < 8; turn++) {
+    entries.push({ type: "message", id: `u${turn}`, parentId: turn ? `a${turn - 1}` : null, message: { role: "user", content: [{ type: "text", text: `q${turn} ${"a".repeat(3000)}` }], timestamp: turn * 10 + 1 } });
+    entries.push({ type: "message", id: `a${turn}`, parentId: `u${turn}`, message: { role: "assistant", content: [{ type: "text", text: `r${turn} ${"b".repeat(3000)}` }], stopReason: "stop", timestamp: turn * 10 + 2 } });
+  }
+  const entryData = { entries, leafId: "a7" };
+  assert.equal(applySnapshotByteBudget("get_entries", entryData, { maxBytes: 18 * 1024, mediaCacheDir: cacheDir }), true);
+  assert.equal(entryData.truncatedHead, true);
+  assert.ok(entryData.entries.length >= 2 && entryData.entries.length < entries.length);
+  assert.equal(entryData.entries[0].parentId, null);
+  assert.equal(entryData.entries.at(-1).id, "a7");
+  assert.ok(Buffer.byteLength(JSON.stringify(entryData), "utf8") <= 18 * 1024);
+
+  // Case 3: Single turn with a massive toolResult is clipped safely to stay within budget.
+  const singleTurn = {
+    messages: [
+      { role: "user", content: [{ type: "text", text: "inspect huge file" }], timestamp: 1 },
+      { role: "toolResult", toolCallId: "tc1", toolName: "read", content: [{ type: "text", text: "L".repeat(200_000) }], isError: false, timestamp: 2 },
+      { role: "assistant", content: [{ type: "text", text: "summary done" }], stopReason: "stop", timestamp: 3 },
+    ],
+  };
+  assert.equal(applySnapshotByteBudget("get_messages", singleTurn, { maxBytes: 12 * 1024, mediaCacheDir: cacheDir }), true);
+  assert.ok(Buffer.byteLength(JSON.stringify(singleTurn), "utf8") <= 12 * 1024);
+  assert.equal(singleTurn.messages.at(-1).content[0].text, "summary done");
+  const trimmedTool = singleTurn.messages.find((m) => m.role === "toolResult");
+  assert.ok(trimmedTool?.content?.[0]?.text.includes("… [truncated]"), "oversized toolResult receives truncation marker");
+});
+
+test("daemon get_entries enforces PIPI_DAEMON_SNAPSHOT_MAX_BYTES end-to-end while keeping historyWatermark exact", async (t) => {
+  const tmp = tempDir("pipi-daemon-budget-e2e-");
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const entries = [];
+  for (let turn = 0; turn < 12; turn++) {
+    entries.push({ type: "message", id: `u${turn}`, parentId: turn ? `a${turn - 1}` : null, message: { role: "user", content: [{ type: "text", text: `turn-${turn} ${"x".repeat(6000)}` }], timestamp: turn * 10 + 1 } });
+    entries.push({ type: "message", id: `a${turn}`, parentId: `u${turn}`, message: { role: "assistant", content: [{ type: "text", text: `ans-${turn} ${"y".repeat(6000)}` }], stopReason: "stop", timestamp: turn * 10 + 2 } });
+  }
+  const file = path.join(workDir, "budget.jsonl");
+  fs.writeFileSync(file, `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`);
+  const mockBin = writeMockAgent(tmp, { entries, leafId: "a11" });
+  const ctrl = await openControl(homeDir, { HOME: tmp, PIPI_DAEMON_POOL: "0", PIPI_DAEMON_SNAPSHOT_MAX_BYTES: String(40 * 1024) });
+  t.after(async () => {
+    ctrl.client.close();
+    try {
+      const inst = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8"));
+      process.kill(inst.pid, "SIGTERM");
+    } catch {}
+    await removeTmp(tmp);
+  });
+  await configureMockAgents(ctrl, mockBin);
+  const attached = await ctrl.call("attach", {
+    session: { cwd: workDir, agentId: "pi", agentName: "Pi", driver: "pi", runtimeMode: "full-access", file },
+  });
+  const sid = attached.session.id;
+  ctrl.events.length = 0;
+
+  ctrl.client.send({ type: "in", sessionId: sid, streamId: "view-budget", line: JSON.stringify({ id: "c2", type: "get_entries", tailTurns: 12 }) });
+  const out = await ctrl.waitUntil(() => ctrl.events.find((e) => e.type === "out" && e.sessionId === sid && e.line?.includes('"id":"c2"')));
+  assert.ok(Buffer.byteLength(out.line, "utf8") <= 40 * 1024, `response line must stay within byte budget (got ${Buffer.byteLength(out.line, "utf8")})`);
+  const record = JSON.parse(out.line);
+  assert.equal(record.data.truncatedHead, true);
+  assert.equal(record.data.entries.at(-1).id, "a11");
+  assert.equal(record.data.entries[0].parentId, null);
+  assert.equal(record.data.historyWatermark?.messageCount, 24, "full branch count is preserved for watermark cache");
+});
+
+test("/control WebSocket frameChunk splits > 8 MiB frames under 2 MiB and reassembles losslessly while keeping legacy clients compatible", async (t) => {
+  // Direct boundary check: quotes, backslashes, control chars, CJK, and 4-byte emoji right on boundaries.
+  const tricky = `{"a":"${'🚀中"\\\u0007'.repeat(600)}"}`;
+  const trickyBounds = splitFrameChunkBounds(tricky, 1024);
+  assert.ok(trickyBounds.length > 4);
+  let rebuilt = "";
+  for (let i = 0; i < trickyBounds.length; i++) {
+    const [s, e] = trickyBounds[i];
+    const part = tricky.slice(s, e);
+    const wire = `${JSON.stringify({ type: "frame_chunk", id: "fc_1", index: i, total: trickyBounds.length, data: part })}\n`;
+    assert.ok(Buffer.byteLength(wire, "utf8") <= 1024, `chunk ${i} exceeded wire budget: ${Buffer.byteLength(wire, "utf8")}`);
+    rebuilt += part;
+  }
+  assert.equal(rebuilt, tricky, "splitFrameChunkBounds never drops characters or splits surrogate pairs");
+
+  // End-to-end over real loopback WebSocket with a > 9.5 MiB payload.
+  const tmp = tempDir("pipi-daemon-frame-chunk-");
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const giantBody = `${"🚀中文Line\"".repeat(700_000)}TAIL_OK`;
+  assert.ok(Buffer.byteLength(giantBody, "utf8") > 9 * 1024 * 1024, "fixture payload exceeds nsh's 8 MiB WebSocket frame limit");
+  const entries = [
+    { type: "message", id: "u0", parentId: null, message: { role: "user", content: [{ type: "text", text: "load giant" }], timestamp: 1 } },
+    { type: "message", id: "a0", parentId: "u0", message: { role: "assistant", content: [{ type: "text", text: giantBody }], stopReason: "stop", timestamp: 2 } },
+  ];
+  const mockBin = writeMockAgent(tmp, { entries, leafId: "a0" });
+  // Raise snapshot byte budget above payload size so Defense 3 (frame_chunk) carries the full > 9 MiB frame.
+  const ctrl = await openControl(homeDir, {
+    HOME: tmp,
+    PIPI_DAEMON_POOL: "0",
+    PIPI_DAEMON_SNAPSHOT_MAX_BYTES: String(24 * 1024 * 1024),
+  });
+  t.after(async () => {
+    ctrl.client.close();
+    try {
+      const inst = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8"));
+      process.kill(inst.pid, "SIGTERM");
+    } catch {}
+    await removeTmp(tmp);
+  });
+  await configureMockAgents(ctrl, mockBin);
+  const instance = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8"));
+  const wsUrl = `ws://127.0.0.1:${instance.httpPort ?? instance.mcpPort}/control`;
+
+  const openWs = async (frameChunk) => {
+    const ws = new WebSocket(wsUrl);
+    const rawFrameBytes = [];
+    const records = [];
+    let chunkFramesSeen = 0;
+    const inflight = new Map();
+    let wsClosed = false;
+    let buf = "";
+    const ingest = (msg) => {
+      if (msg.type === "frame_chunk") {
+        chunkFramesSeen++;
+        let entry = inflight.get(msg.id);
+        if (!entry) {
+          entry = { parts: new Array(msg.total), received: 0, total: msg.total };
+          inflight.set(msg.id, entry);
+        }
+        if (entry.parts[msg.index] === undefined) entry.received++;
+        entry.parts[msg.index] = msg.data;
+        if (entry.received === entry.total) {
+          inflight.delete(msg.id);
+          ingest(JSON.parse(entry.parts.join("")));
+        }
+        return;
+      }
+      records.push(msg);
+    };
+    ws.onmessage = (event) => {
+      if (typeof event.data !== "string") return;
+      rawFrameBytes.push(Buffer.byteLength(event.data, "utf8"));
+      buf += event.data;
+      let pos = 0;
+      for (;;) {
+        const at = buf.indexOf("\n", pos);
+        if (at === -1) break;
+        const line = buf.slice(pos, at);
+        pos = at + 1;
+        if (line) ingest(JSON.parse(line));
+      }
+      if (pos > 0) buf = buf.slice(pos);
+    };
+    ws.onclose = () => {
+      wsClosed = true;
+    };
+    await new Promise((resolve, reject) => {
+      ws.onopen = resolve;
+      ws.onerror = () => reject(new Error("ws open failed"));
+    });
+    ws.send(`${JSON.stringify({ type: "auth", token: instance.token, kind: "ui", ...(frameChunk ? { frameChunk: true } : {}) })}\n`);
+    await ctrl.waitUntil(() => records.some((r) => r.type === "hello"));
+    return {
+      ws,
+      records,
+      rawFrameBytes,
+      chunkFramesSeen: () => chunkFramesSeen,
+      closed: () => wsClosed,
+      send: (rec) => ws.send(`${JSON.stringify(rec)}\n`),
+    };
+  };
+
+  const chunkedWs = await openWs(true);
+  const legacyWs = await openWs(false);
+  t.after(() => {
+    try { chunkedWs.ws.close(); } catch {}
+    try { legacyWs.ws.close(); } catch {}
+  });
+
+  chunkedWs.send({ id: "att-1", type: "attach", session: { cwd: workDir, agentId: "pi", agentName: "Pi", driver: "pi", runtimeMode: "full-access" } });
+  const attached = await ctrl.waitUntil(() => chunkedWs.records.find((r) => r.id === "att-1" && r.type === "attached"));
+  const sid = attached.session.id;
+
+  legacyWs.send({ id: "att-2", type: "attach", session: { id: sid, cwd: workDir, agentId: "pi", agentName: "Pi", driver: "pi", runtimeMode: "full-access" } });
+  await ctrl.waitUntil(() => legacyWs.records.find((r) => r.id === "att-2" && r.type === "attached"));
+
+  // Request the > 9.5 MiB snapshot on the chunk-capable WebSocket.
+  chunkedWs.send({ type: "in", sessionId: sid, streamId: "att-1", line: JSON.stringify({ id: "c_big", type: "get_entries" }) });
+  const giantOut = await ctrl.waitUntil(
+    () => chunkedWs.records.find((r) => r.type === "out" && r.sessionId === sid && typeof r.line === "string" && r.line.includes('"id":"c_big"')),
+    15_000,
+  );
+  const parsedBig = JSON.parse(giantOut.line);
+  assert.equal(parsedBig.data.entries[1].message.content[0].text, giantBody, "chunked WebSocket reassembles > 9 MiB payload byte-for-byte");
+  assert.ok(chunkedWs.chunkFramesSeen() >= 5, `expected multiple frame_chunk frames, got ${chunkedWs.chunkFramesSeen()}`);
+  const maxWireBytes = Math.max(...chunkedWs.rawFrameBytes);
+  assert.ok(maxWireBytes <= 2 * 1024 * 1024, `every raw WebSocket frame must stay <= 2 MiB (max was ${maxWireBytes})`);
+  assert.equal(chunkedWs.closed(), false, "WebSocket stays healthy after > 9 MiB chunked transfer");
+
+  // Follow-up command on the same WebSocket proves the connection remained healthy.
+  chunkedWs.send({ type: "in", sessionId: sid, streamId: "att-1", line: JSON.stringify({ id: "c_after", type: "get_state" }) });
+  await ctrl.waitUntil(() => chunkedWs.records.find((r) => r.type === "out" && r.sessionId === sid && r.line?.includes('"id":"c_after"')));
+
+  // Legacy client without `frameChunk` receives unchunked frames (backward compatibility).
+  legacyWs.send({ type: "in", sessionId: sid, streamId: "att-2", line: JSON.stringify({ id: "c_legacy", type: "get_entries" }) });
+  const legacyOut = await ctrl.waitUntil(
+    () => legacyWs.records.find((r) => r.type === "out" && r.sessionId === sid && typeof r.line === "string" && r.line.includes('"id":"c_legacy"')),
+    15_000,
+  );
+  assert.equal(legacyWs.chunkFramesSeen(), 0, "legacy client without frameChunk never receives frame_chunk frames");
+  assert.equal(JSON.parse(legacyOut.line).data.entries[1].message.content[0].text, giantBody);
 });

@@ -340,6 +340,7 @@ export class DaemonClient {
   private streams = new Map<string, Set<VirtualStream>>();
   private sessions = new Map<string, DaemonSession>();
   private attachStarts = new Map<string, DaemonSession>();
+  private frameChunks = new Map<string, { parts: string[]; received: number; total: number }>();
   private sessionControlOps: Array<{ type: "update"; session: DaemonSession } | { type: "remove"; sessionId: string }> = [];
   private sessionControlFlushQueued = false;
   private staleDaemon = false;
@@ -363,16 +364,17 @@ export class DaemonClient {
       } catch {}
     });
     transport.onStdout((chunk) => splitter.push(chunk));
-    // Ask the daemon for coalesced `out_batch` and `sessions_updated` frames:
-    // one frame and one parse per stream/control-plane window instead of one per
-    // delta. A daemon that predates the capabilities ignores the frame and keeps
-    // sending the plain lines the same splitter already reads.
-    client.notify("capabilities", { outBatch: true, sessionsBatch: true });
+    // Ask the daemon for coalesced `out_batch`, `sessions_updated`, and
+    // transparent `frame_chunk` frames for payloads above the safe WebSocket
+    // frame threshold. A daemon that predates the capabilities ignores the
+    // frame and keeps sending the plain lines the same splitter already reads.
+    client.notify("capabilities", { outBatch: true, sessionsBatch: true, frameChunk: true });
     transport.onStderr((chunk) => {
       client.lastError = (client.lastError + chunk).slice(-4000);
     });
     transport.onExit((exit) => {
       client.flushSessionControlOps();
+      client.frameChunks.clear();
       const streamExit: Exit = client.restartExpected ? { ...exit, expected: true } : exit;
       for (const [, w] of client.pending) w.reject(new Error("daemon link stopped"));
       client.pending.clear();
@@ -451,6 +453,39 @@ export class DaemonClient {
 
   private onRecord(msg: Record<string, unknown>) {
     switch (msg.type) {
+      case "frame_chunk": {
+        const id = typeof msg.id === "string" ? msg.id : "";
+        const index = typeof msg.index === "number" && Number.isInteger(msg.index) ? msg.index : -1;
+        const total = typeof msg.total === "number" && Number.isInteger(msg.total) ? msg.total : 0;
+        const data = typeof msg.data === "string" ? msg.data : undefined;
+        if (!id || total < 1 || total > 1024 || index < 0 || index >= total || data === undefined) return;
+        let entry = this.frameChunks.get(id);
+        if (!entry) {
+          if (this.frameChunks.size >= 32) {
+            const oldest = this.frameChunks.keys().next().value;
+            if (oldest !== undefined) this.frameChunks.delete(oldest);
+          }
+          entry = { parts: new Array<string>(total), received: 0, total };
+          this.frameChunks.set(id, entry);
+        }
+        if (entry.total !== total) {
+          this.frameChunks.delete(id);
+          return;
+        }
+        if (entry.parts[index] === undefined) entry.received++;
+        entry.parts[index] = data;
+        if (entry.received < entry.total) return;
+        this.frameChunks.delete(id);
+        const assembled = entry.parts.join("");
+        entry.parts.length = 0;
+        try {
+          const parsed = JSON.parse(assembled) as Record<string, unknown>;
+          if (parsed && typeof parsed === "object" && parsed.type !== "frame_chunk") {
+            this.onRecord(parsed);
+          }
+        } catch {}
+        return;
+      }
       case "link": {
         if (msg.staleDaemon === true) this.staleDaemon = true;
         return;

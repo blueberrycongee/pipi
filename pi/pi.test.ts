@@ -1719,7 +1719,7 @@ test("DaemonClient advertises outBatch, and a coalesced out_batch reaches a stre
   const connectPromise = DaemonClient.connect(link, { onSession: () => undefined });
   // The capability is a notification, written before the daemon's hello is read:
   // a daemon that predates it ignores an op-less frame.
-  expect(JSON.parse(written[0])).toEqual({ type: "capabilities", outBatch: true, sessionsBatch: true });
+  expect(JSON.parse(written[0])).toEqual({ type: "capabilities", outBatch: true, sessionsBatch: true, frameChunk: true });
   pushStdout(`${JSON.stringify({ type: "hello", pid: 42, sessions: [] })}\n`);
   const daemon = await connectPromise;
 
@@ -1786,6 +1786,89 @@ test("DaemonClient advertises outBatch, and a coalesced out_batch reaches a stre
   const ended = events.at(-1) as { type: string; message?: { content?: Array<{ text?: string }> } };
   expect(ended.type).toBe("message_end");
   expect(ended.message?.content?.[0]?.text).toBe("go\u2028on\u2029now");
+
+  client.close();
+});
+
+test("DaemonClient transparently reassembles chunked frame_chunk payloads including > 8 MiB records and surrogate pairs", async () => {
+  const written: string[] = [];
+  let pushStdout: (chunk: string) => void = () => undefined;
+  const link: Transport = {
+    write: (text) => void written.push(text),
+    onStdout: (handler) => void (pushStdout = handler),
+    onStderr: () => undefined,
+    onExit: () => undefined,
+    end: () => undefined,
+    kill: () => undefined,
+  };
+
+  const connectPromise = DaemonClient.connect(link, { onSession: () => undefined });
+  // Even a chunked `hello` frame reassembles cleanly before connect resolves.
+  const helloRaw = JSON.stringify({ type: "hello", pid: 77, sessions: [] });
+  const helloMid = Math.floor(helloRaw.length / 2);
+  pushStdout(`${JSON.stringify({ type: "frame_chunk", id: "fc_h", index: 0, total: 2, data: helloRaw.slice(0, helloMid) })}\n`);
+  pushStdout(`${JSON.stringify({ type: "frame_chunk", id: "fc_h", index: 1, total: 2, data: helloRaw.slice(helloMid) })}\n`);
+  const daemon = await connectPromise;
+
+  const session = {
+    id: "s_big",
+    title: "Giant history",
+    cwd: "/repo",
+    agentId: "pi",
+    agentName: "Pi",
+    driver: "pi",
+    runtimeMode: "full-access" as const,
+    status: "idle" as const,
+    unread: false,
+    loaded: true,
+    depth: 0,
+    createdAt: 1,
+    lastActive: 2,
+  };
+  const attachPromise = daemon.attach({ id: "s_big", cwd: "/repo", agentId: "pi" });
+  const attachReq = JSON.parse(written.at(-1)!);
+  pushStdout(`${JSON.stringify({ id: attachReq.id, type: "attached", session })}\n`);
+  const attached = await attachPromise;
+
+  const client = new PiClient(attached.transport, {
+    onEvent: () => undefined,
+    onUiRequest: () => undefined,
+    onExit: () => undefined,
+  });
+  const pending = client.request("get_messages");
+  const bigText = `${"🚀中文Payload\"".repeat(600_000)}END`;
+  const innerLine = JSON.stringify({
+    id: "c1",
+    type: "response",
+    command: "get_messages",
+    success: true,
+    data: {
+      messages: [{ role: "assistant", content: [{ type: "text", text: bigText }], stopReason: "stop", timestamp: 10 }],
+    },
+  });
+  const outerRaw = JSON.stringify({ type: "out", sessionId: "s_big", attachId: attachReq.id, line: innerLine });
+  expect(outerRaw.length).toBeGreaterThan(8 * 1024 * 1024);
+
+  // Split into 1 MiB character slices (never splitting a surrogate pair) and deliver out of order.
+  const slices: string[] = [];
+  for (let pos = 0; pos < outerRaw.length; ) {
+    let end = Math.min(outerRaw.length, pos + 1024 * 1024);
+    if (end < outerRaw.length) {
+      const code = outerRaw.charCodeAt(end - 1);
+      if (code >= 0xd800 && code <= 0xdbff) end--;
+    }
+    slices.push(outerRaw.slice(pos, end));
+    pos = end;
+  }
+  expect(slices.length).toBeGreaterThanOrEqual(8);
+  const order = [...slices.keys()].reverse();
+  for (const index of order) {
+    pushStdout(`${JSON.stringify({ type: "frame_chunk", id: "fc_big", index, total: slices.length, data: slices[index] })}\n`);
+  }
+
+  const res = await pending;
+  expect(res.messages).toHaveLength(1);
+  expect((res.messages[0] as { content?: Array<{ text?: string }> }).content?.[0]?.text).toBe(bigText);
 
   client.close();
 });

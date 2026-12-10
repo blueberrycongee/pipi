@@ -11,6 +11,17 @@ Format guidelines for contributors and agents are defined in `AGENTS.md` (`## Re
 
 ### Fixed
 
+## v0.3.3 (2026-12-11)
+
+### Improved
+
+- **Byte-budgeted history snapshots**: Opening long-running conversations now adapts snapshot size automatically — externalizing large inline screenshots to local media cache, trimming older turns when recent messages are heavy, and safely bounding oversized tool outputs so chats open smoothly.
+- **Chunked control transport**: Large control payloads now stream transparently in bounded chunks instead of relying on a single frame, keeping the multiplexed desktop control connection resilient even on multi-megabyte responses.
+
+### Fixed
+
+- **Large Personal Agent sessions failing to open**: Fixed a command-routing mismatch that bypassed tail history cropping and sent full multi-megabyte transcripts in one frame, which exceeded the native WebSocket frame limit and caused Pi sessions with large histories to disconnect with "Pi exited / unable to start".
+
 ## v0.3.2 (2026-12-11)
 
 ### New

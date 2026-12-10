@@ -41,7 +41,7 @@ import { fileURLToPath } from "node:url";
 import { childEnv, detachRemainder, detachSlice, detachString, freshLoginShellPath, resolveBinary, sidecarHandoffEnv, spawnBinary, pipiNodeExecutable } from "./env-paths.mjs";
 import { installPipiCli } from "./cli-install.mjs";
 import { normalizeLocalPathInput } from "./local-path.mjs";
-import { createFileFactsCache, materializeMediaCache as materializeCachedMedia, mediaCacheDirFor } from "./media-cache.mjs";
+import { createFileFactsCache, materializeMediaCache as materializeCachedMedia, materializeMediaCacheSync as materializeCachedMediaSync, mediaCacheDirFor } from "./media-cache.mjs";
 import { pipiProjectListPath, pipiWorktreeBaseCwd } from "./worktree-path.mjs";
 import { isEphemeralWorkspacePath, normalizeWorkspaceDir, workspaceListPath } from "./workspace-path.mjs";
 import { daemonHome, sidecarFingerprint } from "./daemon-client.mjs";
@@ -3494,6 +3494,7 @@ async function startProcess(session) {
       clearPendingDialogs(session, { notify: true });
       session.pendingPrompts?.clear();
       session.commandRoutes?.clear();
+      session.tailRequests?.clear();
       session.pendingQueue = { steering: [], followUp: [] };
       session.activity = undefined;
       const expected = session.exitExpected;
@@ -3964,6 +3965,8 @@ function onSessionExit(session, code, signal, expected) {
   session.loaded = false;
   resetLiveReplay(session, false);
   session.tailRequests?.clear();
+  session.commandRoutes?.clear();
+  session.pendingPrompts?.clear();
   clearPendingDialogs(session, { notify: true });
   clearIdleSessionTurnBuffers(session);
   if (session.status === "working" || session.status === "blocked") {
@@ -4192,6 +4195,299 @@ function tailStart(messages, request) {
   return i;
 }
 
+const SNAPSHOT_MAX_BYTES = Math.max(4096, Number(process.env.PIPI_DAEMON_SNAPSHOT_MAX_BYTES) || 4 * 1024 * 1024);
+const SNAPSHOT_PROTECTED_KEYS = new Set([
+  "id",
+  "parentId",
+  "leafId",
+  "toolCallId",
+  "role",
+  "type",
+  "name",
+  "toolName",
+  "mimeType",
+  "media_type",
+  "cachePath",
+  "path",
+  "uri",
+  "file",
+  "stopReason",
+  "provider",
+  "model",
+  "api",
+]);
+
+function externalizeSnapshotMediaSync(node, minInlineChars, mediaCacheDir = MEDIA_CACHE_DIR) {
+  if (!node || typeof node !== "object") return false;
+  if (Array.isArray(node)) {
+    let changed = false;
+    for (let i = 0; i < node.length; i++) {
+      if (externalizeSnapshotMediaSync(node[i], minInlineChars, mediaCacheDir)) changed = true;
+    }
+    return changed;
+  }
+  let changed = false;
+  const mime = node.mimeType ?? node.media_type;
+  if (mime || node.type === "base64" || node.type === "image" || node.type === "audio") {
+    for (const key of ["data", "blob"]) {
+      if (typeof node[key] !== "string" || node[key].length < minInlineChars) continue;
+      try {
+        const cached = materializeCachedMediaSync(mediaCacheDir, node[key], mime);
+        if (node.type === "audio" || node.type === "resource") {
+          node.type = "resource";
+          node.uri = cached.path;
+        } else {
+          node.cachePath = cached.path;
+        }
+        delete node[key];
+      } catch {
+        delete node[key];
+        if (node.type === "image" || node.type === "audio" || node.type === "base64") {
+          node.type = "text";
+          node.text = "[inline media omitted for display]";
+        } else {
+          node.omitted = true;
+        }
+      }
+      changed = true;
+    }
+  }
+  for (const child of Object.values(node)) {
+    if (child && typeof child === "object" && externalizeSnapshotMediaSync(child, minInlineChars, mediaCacheDir)) changed = true;
+  }
+  return changed;
+}
+
+function trimSnapshotStrings(node, maxStringBytes) {
+  if (!node || typeof node !== "object") return false;
+  if (Array.isArray(node)) {
+    let changed = false;
+    for (let i = 0; i < node.length; i++) {
+      const value = node[i];
+      if (typeof value === "string") {
+        if (Buffer.byteLength(value, "utf8") > maxStringBytes) {
+          node[i] = truncateUtf8(value, maxStringBytes).text;
+          changed = true;
+        }
+      } else if (value && typeof value === "object") {
+        if (trimSnapshotStrings(value, maxStringBytes)) changed = true;
+      }
+    }
+    return changed;
+  }
+  let changed = false;
+  for (const [key, value] of Object.entries(node)) {
+    if (typeof value === "string") {
+      if (SNAPSHOT_PROTECTED_KEYS.has(key)) continue;
+      if (Buffer.byteLength(value, "utf8") > maxStringBytes) {
+        node[key] = truncateUtf8(value, maxStringBytes).text;
+        changed = true;
+      }
+    } else if (value && typeof value === "object") {
+      if (trimSnapshotStrings(value, maxStringBytes)) changed = true;
+    }
+  }
+  return changed;
+}
+
+function snapshotTurnStarts(isMessages, items) {
+  if (!items.length) return [];
+  if (isMessages) {
+    const starts = [];
+    for (let i = 0; i < items.length; i++) {
+      if (isCanonicalTurnBoundary(items, i)) starts.push(i);
+    }
+    if (!starts.length || starts[0] !== 0) starts.unshift(0);
+    return starts;
+  }
+  const msgIndices = [];
+  const messages = [];
+  for (let i = 0; i < items.length; i++) {
+    if (items[i]?.type === "message") {
+      msgIndices.push(i);
+      messages.push(items[i].message);
+    }
+  }
+  const starts = [];
+  for (let m = 0; m < messages.length; m++) {
+    if (isCanonicalTurnBoundary(messages, m)) starts.push(msgIndices[m]);
+  }
+  if (!starts.length) return [0];
+  if (starts[0] !== 0) starts[0] = 0;
+  return starts;
+}
+
+/**
+ * Enforces an adaptive byte budget on `get_messages` / `get_entries` snapshots
+ * so even recent turns packed with screenshots, huge diffs, or giant tool
+ * outputs never blow up transport framing or UI first-paint memory.
+ */
+export function applySnapshotByteBudget(command, data, { maxBytes = SNAPSHOT_MAX_BYTES, mediaCacheDir = MEDIA_CACHE_DIR } = {}) {
+  if (!data || typeof data !== "object") return false;
+  const isMessages = command === "get_messages" && Array.isArray(data.messages);
+  const isEntries = command === "get_entries" && Array.isArray(data.entries);
+  if (!isMessages && !isEntries) return false;
+
+  const wrapperReserve = Math.min(1024, Math.floor(maxBytes / 4));
+  const budget = Math.max(1024, maxBytes - wrapperReserve);
+
+  const pendingBytesOf = (pending) => (pending ? Buffer.byteLength(JSON.stringify(pending), "utf8") + 32 : 0);
+  let pendingBytes = isEntries ? pendingBytesOf(data.pending) : 0;
+  let items = isMessages ? data.messages : data.entries;
+  let itemBytes = items.map((item) => Buffer.byteLength(JSON.stringify(item), "utf8") + 1);
+  let totalBytes = pendingBytes + itemBytes.reduce((sum, n) => sum + n, 0);
+  if (totalBytes <= budget) return false;
+
+  let changed = false;
+
+  // For `get_entries` without a prior tail slice, project to the active branch
+  // first so dead branches never crowd out active conversation history.
+  if (isEntries) {
+    const branch = piActiveBranch(data.entries, data.leafId);
+    if (branch.length !== data.entries.length) {
+      data.entries = branch;
+      items = branch;
+      itemBytes = items.map((item) => Buffer.byteLength(JSON.stringify(item), "utf8") + 1);
+      totalBytes = pendingBytes + itemBytes.reduce((sum, n) => sum + n, 0);
+      changed = true;
+      if (totalBytes <= budget) return true;
+    }
+  }
+
+  // Detach any shared in-flight pending message before mutating in place.
+  if (isEntries && data.pending) {
+    data.pending = JSON.parse(JSON.stringify(data.pending));
+  } else if (isMessages && items.length && items[items.length - 1]?.stopReason === "pending") {
+    items[items.length - 1] = JSON.parse(JSON.stringify(items[items.length - 1]));
+  }
+
+  // Pass 1: Externalize large inline base64 media to media-cache (`cachePath`)
+  // so multi-megabyte images stay renderable without blowing the snapshot budget.
+  const mediaThreshold = Math.min(LARGE_INLINE_BYTES, Math.max(1024, Math.floor(budget / 8)));
+  for (let i = 0; i < items.length; i++) {
+    if (itemBytes[i] < mediaThreshold) continue;
+    if (externalizeSnapshotMediaSync(items[i], mediaThreshold, mediaCacheDir)) {
+      const nextSize = Buffer.byteLength(JSON.stringify(items[i]), "utf8") + 1;
+      totalBytes -= itemBytes[i] - nextSize;
+      itemBytes[i] = nextSize;
+      changed = true;
+    }
+  }
+  if (isEntries && data.pending && pendingBytes >= mediaThreshold) {
+    if (externalizeSnapshotMediaSync(data.pending, mediaThreshold, mediaCacheDir)) {
+      const nextPending = pendingBytesOf(data.pending);
+      totalBytes -= pendingBytes - nextPending;
+      pendingBytes = nextPending;
+      changed = true;
+    }
+  }
+  if (totalBytes <= budget) return changed;
+
+  // Pass 2: Shrink from the oldest retained turn while keeping at least the newest 1 turn.
+  const turnStarts = snapshotTurnStarts(isMessages, items);
+  if (turnStarts.length > 1) {
+    let cursor = 0;
+    let droppedBytes = 0;
+    while (totalBytes - droppedBytes > budget && cursor + 1 < turnStarts.length) {
+      const from = turnStarts[cursor];
+      const to = turnStarts[cursor + 1];
+      for (let i = from; i < to; i++) droppedBytes += itemBytes[i];
+      cursor++;
+    }
+    if (cursor > 0) {
+      const keepFrom = turnStarts[cursor];
+      items = items.slice(keepFrom);
+      itemBytes = itemBytes.slice(keepFrom);
+      totalBytes -= droppedBytes;
+      if (isMessages) {
+        data.messages = items;
+      } else {
+        data.entries = items;
+        if (data.entries.length) data.entries[0] = { ...data.entries[0], parentId: null };
+      }
+      data.truncatedHead = true;
+      changed = true;
+    }
+  }
+  if (totalBytes <= budget) return changed;
+
+  // Pass 3: Even the newest single turn exceeds budget.
+  // 3a: Externalize/strip any remaining inline media blobs.
+  for (let i = 0; i < items.length; i++) {
+    if (externalizeSnapshotMediaSync(items[i], 256, mediaCacheDir)) {
+      const nextSize = Buffer.byteLength(JSON.stringify(items[i]), "utf8") + 1;
+      totalBytes -= itemBytes[i] - nextSize;
+      itemBytes[i] = nextSize;
+      changed = true;
+    }
+  }
+  if (isEntries && data.pending && externalizeSnapshotMediaSync(data.pending, 256, mediaCacheDir)) {
+    const nextPending = pendingBytesOf(data.pending);
+    totalBytes -= pendingBytes - nextPending;
+    pendingBytes = nextPending;
+    changed = true;
+  }
+  if (totalBytes <= budget) return changed;
+
+  // 3b: Progressively clip oversized strings (tool results, huge diffs, long text).
+  const countForSplit = Math.max(1, items.length + (isEntries && data.pending ? 1 : 0));
+  let stringCap = Math.max(256, Math.floor(budget / Math.max(2, Math.min(countForSplit, 8))));
+  for (let pass = 0; pass < 6 && totalBytes > budget; pass++) {
+    for (let i = 0; i < items.length; i++) {
+      if (itemBytes[i] <= stringCap) continue;
+      if (trimSnapshotStrings(items[i], stringCap)) {
+        const nextSize = Buffer.byteLength(JSON.stringify(items[i]), "utf8") + 1;
+        totalBytes -= itemBytes[i] - nextSize;
+        itemBytes[i] = nextSize;
+        changed = true;
+      }
+    }
+    if (isEntries && data.pending && pendingBytes > stringCap) {
+      if (trimSnapshotStrings(data.pending, stringCap)) {
+        const nextPending = pendingBytesOf(data.pending);
+        totalBytes -= pendingBytes - nextPending;
+        pendingBytes = nextPending;
+        changed = true;
+      }
+    }
+    if (totalBytes <= budget) break;
+    stringCap = Math.max(128, Math.floor(stringCap / 2));
+  }
+
+  // 3c: If one giant turn contains hundreds of intermediate tool items that still
+  // exceed budget after string capping, drop the oldest items while keeping at least the newest.
+  if (totalBytes > budget && items.length > 1) {
+    let drop = 0;
+    while (totalBytes > budget && drop + 1 < items.length) {
+      totalBytes -= itemBytes[drop];
+      drop++;
+    }
+    if (drop > 0) {
+      items = items.slice(drop);
+      itemBytes = itemBytes.slice(drop);
+      if (isMessages) {
+        data.messages = items;
+      } else {
+        data.entries = items;
+        if (data.entries.length) data.entries[0] = { ...data.entries[0], parentId: null };
+      }
+      data.truncatedHead = true;
+      changed = true;
+    }
+  }
+
+  // 3d: Final guard on the last retained item(s).
+  if (totalBytes > budget) {
+    const finalCap = Math.max(128, Math.floor(budget / 4));
+    for (let i = 0; i < items.length; i++) {
+      if (trimSnapshotStrings(items[i], finalCap)) changed = true;
+    }
+    if (isEntries && data.pending && trimSnapshotStrings(data.pending, finalCap)) changed = true;
+  }
+
+  return changed;
+}
+
 function historyWatermark(session, messageCount) {
   if (!session.file) return undefined;
   try {
@@ -4229,24 +4525,26 @@ function handleChildRecord(session, line) {
   } catch {
     record = undefined;
   }
-  if (record?.type === "response" && typeof record.id === "string") {
-    session.pendingPrompts?.delete(record.id);
+  const rawRecordId = record && typeof record.id === "string" ? record.id : undefined;
+  if (record?.type === "response" && rawRecordId) {
+    session.pendingPrompts?.delete(rawRecordId);
   }
-  const commandRoute = record && typeof record.id === "string" ? session.commandRoutes?.get(record.id) : undefined;
+  let lineRewritten = false;
+  const commandRoute = rawRecordId ? session.commandRoutes?.get(rawRecordId) : undefined;
   const routedCommandRecord = commandRoute && (record.type === "response" || record.type === "bash_execution_update");
   if (routedCommandRecord) {
-    if (record.type === "response") session.commandRoutes.delete(record.id);
+    if (record.type === "response") session.commandRoutes.delete(rawRecordId);
     record.id = commandRoute.originalId;
-    line = JSON.stringify(record);
+    lineRewritten = true;
   }
-  if (record && typeof record.id === "string" && record.id.startsWith(INTERNAL_PREFIX) && record.type === "response") {
-    const pending = session.internalPending?.get(record.id);
+  if (record && rawRecordId && rawRecordId.startsWith(INTERNAL_PREFIX) && record.type === "response") {
+    const pending = session.internalPending?.get(rawRecordId);
     if (pending) {
-      session.internalPending.delete(record.id);
+      session.internalPending.delete(rawRecordId);
       clearTimeout(pending.timer);
       if (record.success === false && pending.reject) pending.reject(new Error(record.error || "agent command failed"));
       else pending.resolve(record.success === false ? undefined : record.data ?? null);
-    } else if (record.id.startsWith(`${INTERNAL_PREFIX}p`) && (record.success === false || record.data?.disposition === "handled")) {
+    } else if (rawRecordId.startsWith(`${INTERNAL_PREFIX}p`) && (record.success === false || record.data?.disposition === "handled")) {
       // Internal daemon deliveries (including extension slash commands) are
       // acknowledged without an agent run. Rejections and handled dispositions
       // must release the optimistic working state instead of wedging it forever.
@@ -4303,10 +4601,9 @@ function handleChildRecord(session, line) {
       updateCatalog(session.agentId, { commands: record.data.commands });
     }
   }
-  let lineRewritten = false;
+  const tailRequest = record?.type === "response" && rawRecordId ? session.tailRequests?.get(rawRecordId) : undefined;
+  if (record?.type === "response" && rawRecordId) session.tailRequests?.delete(rawRecordId);
   if (record?.type === "response" && (record.command === "get_state" || record.command === "get_messages" || record.command === "get_entries")) {
-    const request = session.tailRequests?.get(record.id);
-    session.tailRequests?.delete(record.id);
     const data = record.data;
     if (record.success !== false && data) {
       let count = data.messageCount;
@@ -4316,7 +4613,7 @@ function handleChildRecord(session, line) {
           data.messages.push(session.piPending);
           lineRewritten = true;
         }
-        const start = request ? tailStart(data.messages, request) : 0;
+        const start = tailRequest ? tailStart(data.messages, tailRequest) : 0;
         if (start) {
           data.messages = data.messages.slice(start);
           data.truncatedHead = true;
@@ -4330,10 +4627,10 @@ function handleChildRecord(session, line) {
           data.pending = session.piPending;
           lineRewritten = true;
         }
-        if (request) {
+        if (tailRequest) {
           const messages = msgEntries.map((entry) => entry.message);
           if (data.pending) messages.push(data.pending);
-          const first = tailStart(messages, request);
+          const first = tailStart(messages, tailRequest);
           data.entries = first ? branch.slice(msgEntries[first] ? branch.indexOf(msgEntries[first]) : branch.length) : branch;
           if (first) {
             data.truncatedHead = true;
@@ -4359,18 +4656,17 @@ function handleChildRecord(session, line) {
     session.turnRawAnswer = rawAnswer;
   }
   if (record && session.persona) {
-    let rewritten = lineRewritten;
     if (record.type === "agent_start" || record.type === "agent_end" || record.type === "agent_settled" || (record.type === "message_end" && record.message?.role === "user")) session.editingMessage = false;
     if (record.type === "message_end" && record.message?.role === "assistant") {
       if (session.editingMessage) {
         record.message = { ...record.message, content: record.message.content.map((block) => block.type === "text" && silentEditReply(block.text) ? { ...block, text: "" } : block) };
       }
       record.message = { ...editedMessage(record.message, readEdits(session.file)), ...(session.editingMessage ? { silentEdit: true } : {}) };
-      rewritten = true;
+      lineRewritten = true;
     }
     if (record.type === "response" && record.command === "get_messages" && Array.isArray(record.data?.messages)) {
       record.data.messages = editSnapshot(record.data.messages, readEdits(session.file));
-      rewritten = true;
+      lineRewritten = true;
     }
     if (record.type === "response" && record.command === "get_entries" && Array.isArray(record.data?.entries)) {
       const edits = readEdits(session.file);
@@ -4380,12 +4676,14 @@ function handleChildRecord(session, line) {
         const overlaid = editSnapshot(msgEntries.map((entry) => entry.message), edits);
         const byEntry = new Map(msgEntries.map((entry, index) => [entry, { ...entry, message: overlaid[index] }]));
         record.data = { ...record.data, entries: record.data.entries.map((entry) => byEntry.get(entry) ?? entry) };
-        rewritten = true;
+        lineRewritten = true;
       }
     }
-    if (rewritten) line = JSON.stringify(record);
   }
-  if (lineRewritten && !session.persona) line = JSON.stringify(record);
+  if (record?.type === "response" && record.success !== false && (record.command === "get_messages" || record.command === "get_entries") && record.data) {
+    if (applySnapshotByteBudget(record.command, record.data)) lineRewritten = true;
+  }
+  if (lineRewritten) line = JSON.stringify(record);
   const syncEvent = record ? emitOutputSync(session, record, line) : undefined;
   if (record) {
     observeRecord(session, record);
@@ -4397,7 +4695,7 @@ function handleChildRecord(session, line) {
   const delta = !routedCommandRecord && OUT_BATCH_DELTA_TYPES.has(record?.type);
   const meta = syncEvent ? { epoch: syncEvent.epoch, seq: syncEvent.seq, eventId: syncEvent.id } : undefined;
   if (routedCommandRecord) {
-    if (!commandRoute.conn.destroyed) deliverOutLine(commandRoute.conn, session.id, line, { delta, meta, text: outText });
+    if (!commandRoute.detached && !commandRoute.conn.destroyed) deliverOutLine(commandRoute.conn, session.id, line, { delta, meta, text: outText });
   } else {
     for (const conn of session.attached) deliverOutLine(conn, session.id, line, { delta, meta, text: outText });
   }
@@ -5487,6 +5785,16 @@ function routeClientCommand(session, conn, streamId, line) {
   if (record.id.startsWith(INTERNAL_PREFIX)) return line;
   const routedId = `r_${++clientCommandRouteSeq}`;
   session.commandRoutes ??= new Map();
+  if (session.commandRoutes.size > 512) {
+    for (const [staleId, route] of session.commandRoutes) {
+      if (route.detached || route.conn.destroyed) {
+        session.commandRoutes.delete(staleId);
+        session.tailRequests?.delete(staleId);
+        session.pendingPrompts?.delete(staleId);
+      }
+      if (session.commandRoutes.size <= 512) break;
+    }
+  }
   session.commandRoutes.set(routedId, { conn, streamId, originalId: record.id });
   record.id = routedId;
   return JSON.stringify(record);
@@ -5508,7 +5816,7 @@ async function cacheDeferredPromptImages(input) {
   return images.length ? images : undefined;
 }
 
-async function deferClientPromptBehindGroup(session, conn, line) {
+async function deferClientPromptBehindGroup(session, conn, line, streamId) {
   const record = clientPromptRecord(line);
   if (!record || !sessionHasGroupWork(session)) return false;
   const images = await cacheDeferredPromptImages(record.images);
@@ -5525,6 +5833,7 @@ async function deferClientPromptBehindGroup(session, conn, line) {
     send(conn, {
       type: "out",
       sessionId: session.id,
+      ...(streamId ? { attachId: streamId } : {}),
       line: JSON.stringify({
         id: record.id,
         type: "response",
@@ -9168,6 +9477,95 @@ const controlClients = new Set();
 const pendingControlConnections = new Set();
 let controlPort = 0;
 
+// ── Transparent `/control` frame chunking (`frameChunk`) ────────────────────
+//
+// Native WebSocket clients (such as nsh's 8 MiB hard per-message ceiling) drop
+// the entire multiplexed `/control` connection if any single outbound frame
+// crosses the limit. A client that advertises `frameChunk: true` in its hello
+// or `capabilities` frame receives oversized outbound lines split into bounded
+// `frame_chunk` frames and reassembles them transparently before dispatch.
+const FRAME_CHUNK_BYTES = Math.max(1024, Number(process.env.PIPI_DAEMON_FRAME_CHUNK_BYTES) || 2 * 1024 * 1024);
+let frameChunkSeq = 0;
+
+/**
+ * Splits `payload` into `[start, end]` slice bounds whose JSON-encoded
+ * `frame_chunk` wire frames each fit strictly within `maxFrameBytes` UTF-8
+ * bytes, never splitting a UTF-16 surrogate pair and allocating no intermediate
+ * substring copies.
+ */
+export function splitFrameChunkBounds(payload, maxFrameBytes = FRAME_CHUNK_BYTES) {
+  const dataBudget = Math.max(256, maxFrameBytes - 160);
+  const bounds = [];
+  const len = payload.length;
+  let start = 0;
+  let chunkBytes = 0;
+  for (let i = 0; i < len;) {
+    const code = payload.charCodeAt(i);
+    let step = 1;
+    let bytes;
+    if (code < 0x80) {
+      if (code === 0x22 || code === 0x5c || code === 0x08 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d) {
+        bytes = 2;
+      } else if (code < 0x20) {
+        bytes = 6;
+      } else {
+        bytes = 1;
+      }
+    } else if (code < 0x800) {
+      bytes = 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 < len) {
+        const next = payload.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          step = 2;
+          bytes = 4;
+        } else {
+          bytes = 6;
+        }
+      } else {
+        bytes = 6;
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      bytes = 6;
+    } else {
+      bytes = 3;
+    }
+    if (chunkBytes > 0 && chunkBytes + bytes > dataBudget) {
+      bounds.push([start, i]);
+      start = i;
+      chunkBytes = 0;
+    }
+    chunkBytes += bytes;
+    i += step;
+  }
+  if (start < len || bounds.length === 0) bounds.push([start, len]);
+  return bounds;
+}
+
+function shouldChunkFrame(text, maxFrameBytes = FRAME_CHUNK_BYTES) {
+  if (typeof text !== "string") return false;
+  if (text.length * 3 <= maxFrameBytes) return false;
+  return Buffer.byteLength(text, "utf8") > maxFrameBytes;
+}
+
+function writeChunkedFrame(conn, text, maxFrameBytes = FRAME_CHUNK_BYTES) {
+  const endTrim = text.endsWith("\r\n") ? text.length - 2 : text.endsWith("\n") ? text.length - 1 : text.length;
+  const payload = endTrim === text.length ? text : text.slice(0, endTrim);
+  const bounds = splitFrameChunkBounds(payload, maxFrameBytes);
+  const id = `fc_${++frameChunkSeq}`;
+  const total = bounds.length;
+  for (let index = 0; index < total; index++) {
+    if (conn.destroyed) return;
+    const [start, end] = bounds[index];
+    const chunkText = `${JSON.stringify({ type: "frame_chunk", id, index, total, data: payload.slice(start, end) })}\n`;
+    try {
+      if (conn.write(chunkText) === false) conn.outBackpressured = true;
+    } catch {
+      return;
+    }
+  }
+}
+
 function sendRaw(conn, text) {
   if (conn.destroyed) return;
   // Ordering: anything coalesced for this client is older than the frame about
@@ -9175,6 +9573,10 @@ function sendRaw(conn, text) {
   // own FIFO queue would carry the newer frame first and hand the client
   // `message_end` before the deltas it ends.
   if (!conn.flushingOut && conn.outBatches?.size) flushAllOutBatches(conn, { force: true });
+  if (conn.frameChunk && shouldChunkFrame(text, FRAME_CHUNK_BYTES)) {
+    writeChunkedFrame(conn, text, FRAME_CHUNK_BYTES);
+    return;
+  }
   try {
     if (conn.write(text) === false) conn.outBackpressured = true;
   } catch {}
@@ -9519,12 +9921,13 @@ async function controlOp(conn, msg) {
   }
   switch (msg.type) {
     case "capabilities": {
-      // A connection-local upgrade: the client says it can read coalesced `out`
-      // and control-plane session frames. Answered only when asked (a
-      // notification has no `id`).
+      // A connection-local upgrade: the client says it can read coalesced `out`,
+      // control-plane session frames, and chunked large frames. Answered only
+      // when asked (a notification has no `id`).
       if (msg.outBatch !== undefined) conn.outBatch = msg.outBatch === true;
       if (msg.sessionsBatch !== undefined) conn.sessionsBatch = msg.sessionsBatch === true;
-      if (id) send(conn, { id, type: "capabilities", outBatch: conn.outBatch === true, sessionsBatch: conn.sessionsBatch === true });
+      if (msg.frameChunk !== undefined) conn.frameChunk = msg.frameChunk === true;
+      if (id) send(conn, { id, type: "capabilities", outBatch: conn.outBatch === true, sessionsBatch: conn.sessionsBatch === true, frameChunk: conn.frameChunk === true });
       return;
     }
     case "read_file_tail": {
@@ -9723,6 +10126,11 @@ async function controlOp(conn, msg) {
         conn.attachedSessions.delete(session.id);
         conn.viewingSessions?.delete(session.id);
         conn.viewingPrefs?.delete(session.id);
+        if (session.commandRoutes?.size) {
+          for (const route of session.commandRoutes.values()) {
+            if (route.conn === conn) route.detached = true;
+          }
+        }
         send(conn, { type: "detached", sessionId: session.id });
         reapEmptyDraft(session);
       }
@@ -9732,9 +10140,10 @@ async function controlOp(conn, msg) {
     case "in": {
       const session = sessions.get(msg.sessionId);
       if (session && typeof msg.line === "string") {
+        const streamId = typeof msg.streamId === "string" ? msg.streamId : undefined;
         const clientLine = clampModeLine(session, msg.line);
-        if (await deferClientPromptBehindGroup(session, conn, clientLine)) return;
-        const line = routeClientCommand(session, conn, typeof msg.streamId === "string" ? msg.streamId : undefined, clientLine);
+        if (await deferClientPromptBehindGroup(session, conn, clientLine, streamId)) return;
+        const line = routeClientCommand(session, conn, streamId, clientLine);
         observeWrite(session, line, conn);
         writeLine(session, line);
       }
@@ -10839,6 +11248,7 @@ async function controlConnection(conn) {
         // as `capabilities` does (INV-23).
         conn.outBatch = clientScope === CLIENT_SCOPE_FULL_CONTROL && msg.outBatch === true;
         conn.sessionsBatch = clientScope === CLIENT_SCOPE_FULL_CONTROL && msg.sessionsBatch === true;
+        conn.frameChunk = msg.frameChunk === true;
         pendingControlConnections.delete(conn);
         controlClients.add(conn);
         checkWindowlessExit();

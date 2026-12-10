@@ -215,3 +215,47 @@ export async function materializeMediaCache(dir, data, mimeType) {
   const base64 = raw.startsWith("data:") ? raw.slice(raw.indexOf(",") + 1) : raw;
   return materializeMediaCacheBuffer(dir, Buffer.from(base64, "base64"), mimeType);
 }
+
+/**
+ * Synchronous counterpart of `materializeMediaCacheBuffer` for hot-path snapshot
+ * byte-budget trimming inside `handleChildRecord`. Only invoked when a response
+ * already exceeds the byte budget and carries inline base64 media.
+ */
+export function materializeMediaCacheBufferSync(dir, bytes, mimeType, fileName) {
+  if (!Buffer.isBuffer(bytes)) bytes = Buffer.from(bytes ?? []);
+  if (!bytes.length) throw new Error("attachment image is empty");
+  const sha256 = crypto.createHash("sha256").update(bytes).digest("hex");
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try { fs.chmodSync(dir, 0o700); } catch {}
+  let extension = mediaExtensionForMime(mimeType);
+  if (extension === "bin") {
+    const original = safeOriginalExtension(fileName);
+    if (original) extension = original;
+  }
+  const file = path.join(dir, `${sha256}.${extension}`);
+  try {
+    const st = fs.statSync(file);
+    if (st.isFile() && st.size === bytes.length) return { path: file, bytes: bytes.length, sha256 };
+  } catch {}
+  const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  fs.writeFileSync(tmp, bytes, { mode: 0o600 });
+  try { fs.chmodSync(tmp, 0o600); } catch {}
+  try {
+    fs.renameSync(tmp, file);
+  } catch {
+    try { fs.unlinkSync(tmp); } catch {}
+    try {
+      const st = fs.statSync(file);
+      if (st.isFile() && st.size === bytes.length) return { path: file, bytes: bytes.length, sha256 };
+    } catch {}
+    throw new Error(`could not materialize media cache file: ${file}`);
+  }
+  try { fs.chmodSync(file, 0o600); } catch {}
+  return { path: file, bytes: bytes.length, sha256 };
+}
+
+export function materializeMediaCacheSync(dir, data, mimeType) {
+  const raw = String(data || "");
+  const base64 = raw.startsWith("data:") ? raw.slice(raw.indexOf(",") + 1) : raw;
+  return materializeMediaCacheBufferSync(dir, Buffer.from(base64, "base64"), mimeType);
+}
