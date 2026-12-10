@@ -82,6 +82,7 @@ const ICONS = {
   },
   swap: { stroke: "M3 5.5h10M10.5 3L13 5.5L10.5 8M13 10.5H3M5.5 8L3 10.5L5.5 13" },
   sparkle: { stroke: "M7 3l1.2 3.3L11.5 7.5 8.2 8.7 7 12 5.8 8.7 2.5 7.5l3.3-1.2zM12.25 2.5v2.5M11 3.75h2.5M12.5 11v2M11.5 12h2" },
+  pin: { stroke: "M10 2.75L13.25 6M12.25 5L8.75 8.5l.75 2.5-1.25 1.25L3.75 7.75 5 6.5l2.5.75L11 3.75M6 10L2.5 13.5" },
   bolt: { stroke: "M8.75 2L4 9h3.5L7 14l4.75-7H8.25z" },
   chip: { stroke: "M5 5h6v6H5zM7 2.5V5M9 2.5V5M7 11v2.5M9 11v2.5M2.5 7H5M2.5 9H5M11 7h2.5M11 9h2.5" },
   key: { stroke: "M5.75 10.5a2.75 2.75 0 1 1 0-5.5 2.75 2.75 0 0 1 0 5.5zM8.5 7.75h5.25M11.75 7.75V10" },
@@ -134,7 +135,7 @@ export type IconName = keyof typeof ICONS;
 /** The theme colors an icon takes: a role, never a literal. */
 export type Tone = Extract<
   keyof Tokens,
-  "foreground" | "muted-foreground" | "subtle" | "brand" | "brand-text" | "brand-foreground" | "destructive" | "success" | "warning"
+  "foreground" | "background" | "muted-foreground" | "subtle" | "brand" | "brand-text" | "brand-foreground" | "destructive" | "success" | "warning"
 >;
 
 const paths = new Map<string, Path2D>();

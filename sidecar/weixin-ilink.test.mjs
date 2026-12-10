@@ -331,6 +331,88 @@ test("stopPolling aborts the in-flight long poll", async () => {
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
 
+test("CDN media download and upload are bounded by abortable timeouts", async () => {
+  const downloadHome = tmpHome();
+  writeState(downloadHome, { pairedPeers: ["peer-1"], contextTokens: { "bot-1:peer-1": "ctx-media" } });
+  let downloadAborted = false;
+  let updates = 0;
+  const downloadChannel = createWeixinChannel({
+    home: downloadHome,
+    baseUrl: "https://ilink.test",
+    cdnUrl: "https://cdn.test/c2c",
+    mediaDownloadTimeoutMs: 25,
+    fetch: fakeFetch([], ({ url, init }) => {
+      if (url.hostname === "cdn.test") {
+        return new Promise((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => {
+            downloadAborted = true;
+            const error = new Error("aborted");
+            error.name = "AbortError";
+            reject(error);
+          }, { once: true });
+        });
+      }
+      if (url.pathname === "/ilink/bot/getupdates") {
+        updates += 1;
+        return json({
+          ret: 0,
+          get_updates_buf: "cursor-1",
+          msgs: updates === 1 ? [{ message_id: "img-1", from_user_id: "peer-1", message_type: 1, context_token: "ctx-media", item_list: [{ type: 2, image_item: { media: { encrypt_query_param: "encrypted" } } }] }] : [],
+        });
+      }
+      return json({ ret: 0 });
+    }),
+    deliver: async () => {},
+    onStatusChange: () => {},
+  });
+  try {
+    await downloadChannel.loadState();
+    downloadChannel.startPolling();
+    for (let i = 0; i < 100 && !downloadAborted; i++) await wait(10);
+    assert.equal(downloadAborted, true, "a stuck CDN download must be aborted by its timeout");
+    downloadChannel.stopPolling();
+    await downloadChannel.disconnect();
+  } finally { fs.rmSync(downloadHome, { recursive: true, force: true }); }
+
+  const uploadHome = tmpHome();
+  writeState(uploadHome, { pairedPeers: ["peer-1"], contextTokens: { "bot-1:peer-1": "ctx-media" } });
+  const mediaPath = path.join(uploadHome, "report.txt");
+  fs.writeFileSync(mediaPath, "report-body");
+  let uploadAborted = false;
+  const uploadChannel = createWeixinChannel({
+    home: uploadHome,
+    baseUrl: "https://ilink.test",
+    cdnUrl: "https://cdn.test/c2c",
+    mediaUploadTimeoutMs: 25,
+    fetch: fakeFetch([], ({ url, init }) => {
+      if (url.pathname === "/ilink/bot/getconfig") return json({ ret: 0, typing_ticket: "ticket" });
+      if (url.pathname === "/ilink/bot/getuploadurl") return json({ ret: 0, upload_full_url: "https://cdn.test/upload-full" });
+      if (String(url) === "https://cdn.test/upload-full") {
+        return new Promise((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => {
+            uploadAborted = true;
+            const error = new Error("aborted");
+            error.name = "AbortError";
+            reject(error);
+          }, { once: true });
+        });
+      }
+      return json({ ret: 0 });
+    }),
+    deliver: async () => {},
+    onStatusChange: () => {},
+  });
+  try {
+    await uploadChannel.loadState();
+    await assert.rejects(
+      uploadChannel.getOutboundHook().sendMedia("peer-1", { path: mediaPath, mimeType: "text/plain", name: "report.txt" }),
+      /aborted/,
+    );
+    assert.equal(uploadAborted, true, "a stuck CDN upload must be aborted by its timeout");
+    await uploadChannel.disconnect();
+  } finally { fs.rmSync(uploadHome, { recursive: true, force: true }); }
+}, 5000);
+
 test("outbound media uses getuploadurl, AES-128-ECB CDN upload, and official file item shape", async () => {
   const home = tmpHome();
   writeState(home, { pairedPeers: ["peer-1"], contextTokens: { "bot-1:peer-1": "ctx-media" } });

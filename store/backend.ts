@@ -29,7 +29,15 @@ import { parsePmsetAudioAssertions, type SystemAudioProbeResult } from "../lib/a
 import { setWorkspaceHomeProvider } from "../lib/workspace-path";
 import { tr } from "../lib/i18n";
 import { type CredentialKind, removeCredential, saveApiKey, storedCredentials } from "../pi/credentials";
-import { DaemonClient, type DaemonCallbacks } from "../pi/daemon";
+import {
+  DaemonClient,
+  type DaemonCallbacks,
+  type MemoryForgetResult,
+  type MemoryListInput,
+  type MemoryListResult,
+  type MemoryRememberInput,
+  type MemoryRememberResult,
+} from "../pi/daemon";
 import { DaemonWebSocketTransport } from "../pi/daemon-websocket";
 import {
   deleteSession,
@@ -76,6 +84,16 @@ export interface Backend {
   probeAgents?(options?: { overrides?: Record<string, AgentOverride>; customAgents?: CustomAgentConfig[] }): Promise<AgentHarnessStatus[]>;
   /** Connects to the session daemon directly over loopback WebSocket, starting it through the one-shot ensure helper when absent or stale. */
   connectDaemon?(callbacks: DaemonCallbacks): Promise<DaemonClient>;
+  /** Super Agent memory reads through the daemon's existing `memory` tool. */
+  memoryList?(input: MemoryListInput): Promise<MemoryListResult>;
+  /** Creates or updates a memory; an id-only write restores a soft-archived row. */
+  memoryRemember?(input: MemoryRememberInput): Promise<MemoryRememberResult>;
+  /** Toggles the pinned bit server-side without rewriting title or body. */
+  memorySetPinned?(id: string, personaId: string | undefined, pinned: boolean): Promise<MemoryRememberResult>;
+  /** Soft-archives a memory so Undo can restore it. */
+  memoryForget?(id: string, personaId: string | undefined): Promise<MemoryForgetResult>;
+  /** Restores a soft-archived memory. */
+  memoryRestore?(id: string, personaId: string | undefined): Promise<MemoryRememberResult>;
   worktreeStatus?(cwd: string): Promise<{ isGitRepo: boolean; root?: string; branch?: string; headCommit?: string; dirty?: boolean; worktrees?: WorktreeInfo[] }>;
   /** Byte-capped read-only working-copy or commit diff for mobile review. */
   gitDiff?(cwd: string, options?: GitDiffOptions): Promise<GitDiffResult>;
@@ -274,6 +292,26 @@ const system: Backend = {
     });
     activeDaemonClient = client;
     return client;
+  },
+  async memoryList(input) {
+    if (!activeDaemonClient) throw new Error("session daemon is not connected");
+    return activeDaemonClient.memoryList(input);
+  },
+  async memoryRemember(input) {
+    if (!activeDaemonClient) throw new Error("session daemon is not connected");
+    return activeDaemonClient.memoryRemember(input);
+  },
+  async memorySetPinned(id, personaId, pinned) {
+    if (!activeDaemonClient) throw new Error("session daemon is not connected");
+    return activeDaemonClient.memorySetPinned(id, personaId, pinned);
+  },
+  async memoryForget(id, personaId) {
+    if (!activeDaemonClient) throw new Error("session daemon is not connected");
+    return activeDaemonClient.memoryForget(id, personaId);
+  },
+  async memoryRestore(id, personaId) {
+    if (!activeDaemonClient) throw new Error("session daemon is not connected");
+    return activeDaemonClient.memoryRestore(id, personaId);
   },
   async worktreeStatus(cwd) {
     if (activeDaemonClient) {

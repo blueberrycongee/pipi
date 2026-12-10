@@ -19,6 +19,7 @@ import {
   isCurrentSessionArchived,
   isCompareOpen,
   isPaletteOpen,
+  isPersonaMemoryOpen,
   isRenaming,
   canStop,
   isStopping,
@@ -76,6 +77,7 @@ import { LazyMount } from "../ui/motion";
 import { isZoomOpen, ZoomLayer } from "../ui/Zoom";
 import { CompareDialog } from "./AgentPicker";
 import { AutomationModal } from "./AutomationModal";
+import { PersonaMemoryModal } from "./PersonaMemoryModal";
 import { isPersonaPanelOpen, PersonaSettingsModal } from "./PersonaSettingsModal";
 import { Onboarding } from "./Onboarding";
 import { Chat } from "./Chat";
@@ -118,14 +120,14 @@ export { sidebarGlassProbe };
 const toggleSettings = () => (currentView().name === "settings" ? leaveSettings() : showSettings());
 
 setEditHistoryEscapeBlocker(() => Boolean(
-  splitDrag() || appUpdateVisible() || isOnboardingOpen() || isPaletteOpen() || isCompareOpen() || isZoomOpen() || isWallpaperAdjustOpen() || isAutomationModalOpen() || isPersonaPanelOpen() || pendingDialog() || isRenaming() || currentView().name === "settings" || pipMessageMenu() || pipReplyTarget() || pipLongPressTarget(),
+  splitDrag() || appUpdateVisible() || isOnboardingOpen() || isPaletteOpen() || isCompareOpen() || isZoomOpen() || isWallpaperAdjustOpen() || isAutomationModalOpen() || isPersonaPanelOpen() || isPersonaMemoryOpen() || pendingDialog() || isRenaming() || currentView().name === "settings" || pipMessageMenu() || pipReplyTarget() || pipLongPressTarget(),
 ));
 
 /** Escape leaves what is on top: a dialog or inline prompt closes itself; then settings or sub-agent inspection; then the run stops. */
 function escape() {
   if (appUpdateVisible() || isOnboardingOpen()) return;
   if (splitDrag()) return cancelSplitDrag();
-  if (isPaletteOpen() || isCompareOpen() || isZoomOpen() || isWallpaperAdjustOpen() || isAutomationModalOpen() || isPersonaPanelOpen()) return;
+  if (isPaletteOpen() || isCompareOpen() || isZoomOpen() || isWallpaperAdjustOpen() || isAutomationModalOpen() || isPersonaPanelOpen() || isPersonaMemoryOpen()) return;
   if (pendingDialog()) {
     if (hasInlinePrompt()) cancelPendingDialog();
     return;
@@ -695,6 +697,9 @@ export function Shell() {
       </LazyMount>
       <LazyMount when={isPersonaPanelOpen()}>
         <PersonaSettingsModal />
+      </LazyMount>
+      <LazyMount when={isPersonaMemoryOpen()}>
+        <PersonaMemoryModal />
       </LazyMount>
       <LazyMount when={isWallpaperAdjustOpen()}>
         <WallpaperAdjustDialog />

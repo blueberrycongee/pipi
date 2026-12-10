@@ -1,4 +1,4 @@
-import { Clipboard, cleanup, computed, createAnimatedValue, effect, keymap, List, openUrl, platform, reduceMotion, signal, Text, untracked, View } from "nsh";
+import { Clipboard, cleanup, computed, createAnimatedValue, effect, keymap, List, platform, reduceMotion, signal, Text, untracked, View } from "nsh";
 import type { ContextMenuEvent, JSX, MouseEvent, PressEvent, ScrollRef } from "nsh";
 import { AlertDialog, Button as BaseButton, Collapsible } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
@@ -46,6 +46,7 @@ import {
   isChatFolder,
   isDaemonTaskSession,
   isDraftAhead,
+  isPaletteOpen,
   isPersonaDrivenSession,
   isPersonaFolder,
   isRunning,
@@ -63,6 +64,7 @@ import {
   removeDaemonSession,
   removeSession,
   setDaemonDeletionPending,
+  setPaletteOpen,
   setSessionDeletionPending,
   savedSessions,
   sessionDisplayTitle,
@@ -161,7 +163,6 @@ export type RecentItem = { id: string; session?: SessionSummary; child?: DaemonS
 const RECENT_LIMIT = 100;
 /** How many documents 文档 lists before its footer offers to show the rest. */
 const DOCS_LIMIT = 10;
-const REPO_URL = "https://github.com/blueberrycongee/pipi";
 /** Optimistically closes the mobile drawer on tap so remote session loads run behind its close animation. */
 let onMobileSelect: (() => void) | undefined;
 /** The phone's 工作区 page shows the folder tree alone: the people, the recent
@@ -3228,9 +3229,10 @@ export function Sidebar(props?: { inDrawer?: boolean; folders?: boolean; bottomI
                   class="hover:bg-sidebar-accent active:bg-sidebar-accent selected:bg-sidebar-accent"
                 />
                 <IconButton
-                  icon="github"
-                  onPress={() => void openUrl(REPO_URL)}
-                  label={tr("pipi on GitHub", "GitHub 上的 pipi")}
+                  icon="search"
+                  onPress={() => setPaletteOpen(!isPaletteOpen())}
+                  label={tr("Command palette", "命令面板")}
+                  shortcut="mod+k"
                   tipPlacement="top"
                   class="hover:bg-sidebar-accent active:bg-sidebar-accent"
                 />

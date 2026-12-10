@@ -22,6 +22,14 @@ export function weChatPairingBannerMode(status: WechatStatus, isWechatCompanion:
   return undefined;
 }
 
+/** Extra top clearance so the first transcript message rests cleanly below the floating pairing banner. */
+export function weChatPairingBannerClearance(status: WechatStatus, isWechatCompanion: boolean): number {
+  const mode = weChatPairingBannerMode(status, isWechatCompanion);
+  if (mode === "pairing") return 96;
+  if (mode === "connect") return 60;
+  return 0;
+}
+
 const bannerGlass = () => (platform.os === "linux" ? undefined : glassDuringResize(GLASS_REGULAR));
 
 export function WeChatPairingBanner(props: {

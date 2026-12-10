@@ -17,7 +17,7 @@ import path from "node:path";
 const MESSAGE_TEXT_BYTES = 8 * 1024;
 const DEFAULT_SQL_ROWS = 200;
 const DEFAULT_SQL_BYTES = 32 * 1024;
-const DEFAULT_PINNED_BYTES = 3072;
+const DEFAULT_PINNED_BYTES = 4096;
 const DEFAULT_PINNED_LIMIT = 30;
 const DEFAULT_SEARCH_LIMIT = 20;
 const MEMORY_ID_BYTES = 12;
@@ -645,6 +645,32 @@ function cleanTags(value) {
   return out.join(" ");
 }
 
+/** Normalizes project memory keys as local paths: empty values become null,
+ * relative keys resolve against the process cwd, and trailing separators never
+ * split one project into two memory buckets. */
+function normalizeProjectKey(value) {
+  const clean = cleanOptionalText(value);
+  if (!clean) return null;
+  let normalized;
+  try {
+    normalized = path.isAbsolute(clean) ? path.normalize(clean) : path.resolve(clean);
+  } catch {
+    normalized = clean;
+  }
+  if (normalized.length > 1) normalized = normalized.replace(/[\/]+$/, "") || normalized;
+  return normalized || null;
+}
+
+function projectLookupValues(project) {
+  const raw = cleanOptionalText(project);
+  if (!raw) return [];
+  return [...new Set([raw, normalizeProjectKey(raw)].filter(Boolean))];
+}
+
+function sameProjectKey(left, right) {
+  return normalizeProjectKey(left) === normalizeProjectKey(right);
+}
+
 function inputValue(input, existing, camel, snake, fallback) {
   if (hasOwn(input, camel)) return input[camel];
   if (hasOwn(input, snake)) return input[snake];
@@ -656,12 +682,7 @@ function memoryById(db, id) {
   return plain(prepareCached(db, "memoryById", "SELECT rowid, * FROM memories WHERE id = ?").get(id));
 }
 
-/**
- * Creates a memory, or updates the row with `input.id` when it already exists.
- * Omitted fields are preserved on update; pass `null` for `project` or
- * `sourceSessionId` to clear them.
- */
-export function rememberMemory(db, input = {}) {
+function preparedMemory(db, input = {}) {
   const idInput = typeof input.id === "string" && input.id.trim() ? input.id.trim() : undefined;
   const id = idInput || `mem_${crypto.randomBytes(MEMORY_ID_BYTES).toString("hex")}`;
   const existing = idInput ? memoryById(db, id) : undefined;
@@ -671,12 +692,22 @@ export function rememberMemory(db, input = {}) {
   const personaId = cleanOptionalText(inputValue(input, existing, "personaId", "persona_id", personaFallback)) || personaFallback;
   const title = cleanRequiredText(inputValue(input, existing, "title", "title", undefined), "memory title");
   const content = cleanRequiredText(inputValue(input, existing, "content", "content", undefined), "memory content");
-  const project = cleanOptionalText(inputValue(input, existing, "project", "project", null));
+  const project = normalizeProjectKey(inputValue(input, existing, "project", "project", null));
   const sourceSessionId = cleanOptionalText(inputValue(input, existing, "sourceSessionId", "source_session_id", null));
   const tags = cleanTags(inputValue(input, existing, "tags", "tags", ""));
   const pinnedRaw = inputValue(input, existing, "pinned", "pinned", 0);
   const pinned = pinnedRaw === true || Number(pinnedRaw) === 1 ? 1 : 0;
+  return {
+    idInput,
+    id,
+    existing,
+    fields: { personaId, scope, project, kind, title, content, tags, pinned, sourceSessionId },
+  };
+}
+
+function writePreparedMemory(db, prepared) {
   const now = nowMs();
+  const { id, existing, fields } = prepared;
   if (existing) {
     prepareCached(
       db,
@@ -685,7 +716,7 @@ export function rememberMemory(db, input = {}) {
        SET persona_id = ?, scope = ?, project = ?, kind = ?, title = ?, content = ?, tags = ?, pinned = ?,
            source_session_id = ?, updated_at = ?, archived_at = NULL
        WHERE id = ?`,
-    ).run(personaId, scope, project, kind, title, content, tags, pinned, sourceSessionId, now, id);
+    ).run(fields.personaId, fields.scope, fields.project, fields.kind, fields.title, fields.content, fields.tags, fields.pinned, fields.sourceSessionId, now, id);
   } else {
     prepareCached(
       db,
@@ -693,11 +724,235 @@ export function rememberMemory(db, input = {}) {
       `INSERT INTO memories
        (id, persona_id, scope, project, kind, title, content, tags, pinned, source_session_id, created_at, updated_at, archived_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
-    ).run(id, personaId, scope, project, kind, title, content, tags, pinned, sourceSessionId, now, now);
+    ).run(id, fields.personaId, fields.scope, fields.project, fields.kind, fields.title, fields.content, fields.tags, fields.pinned, fields.sourceSessionId, now, now);
   }
   const row = memoryById(db, id);
   delete row.rowid;
   return row;
+}
+
+function normalizeDedupeText(text) {
+  return String(text ?? "").toLowerCase().replace(/\s+/g, " ").trim();
+}
+
+function similarityUnits(text) {
+  const units = new Set();
+  const source = String(text ?? "").slice(0, 8192);
+  for (const match of source.matchAll(/[\p{L}\p{N}_]+/gu)) {
+    for (const part of splitMixedToken(match[0])) {
+      const lower = part.text.toLowerCase();
+      if (!part.cjk) {
+        units.add(`w:${lower}`);
+        continue;
+      }
+      const chars = [...lower];
+      if (chars.length <= 2) {
+        units.add(`c:${lower}`);
+        continue;
+      }
+      for (let index = 0; index < chars.length - 1; index++) units.add(`c:${chars[index]}${chars[index + 1]}`);
+    }
+  }
+  return units;
+}
+
+function jaccardSimilarity(left, right) {
+  if (!left.size || !right.size) return 0;
+  let intersection = 0;
+  for (const item of left) if (right.has(item)) intersection++;
+  return intersection / (left.size + right.size - intersection);
+}
+
+function memorySimilarity(row, fields) {
+  const titleScore = jaccardSimilarity(similarityUnits(row.title), similarityUnits(fields.title));
+  const rowBody = `${row.content ?? ""}\n${row.tags ?? ""}`;
+  const inputBody = `${fields.content ?? ""}\n${fields.tags ?? ""}`;
+  const bodyScore = jaccardSimilarity(similarityUnits(rowBody), similarityUnits(inputBody));
+  const combinedScore = jaccardSimilarity(similarityUnits(`${row.title ?? ""}\n${rowBody}`), similarityUnits(`${fields.title ?? ""}\n${inputBody}`));
+  return Math.max(titleScore, bodyScore, combinedScore);
+}
+
+function mergeTagStrings(existing, incoming) {
+  return cleanTags(`${existing ?? ""} ${incoming ?? ""}`);
+}
+
+function activeMemoriesForDedupe(db, fields) {
+  const rows = prepareCached(
+    db,
+    "activeMemoriesForDedupe",
+    `SELECT rowid, * FROM memories
+     WHERE persona_id = ? AND scope = ? AND archived_at IS NULL
+     ORDER BY updated_at DESC
+     LIMIT 500`,
+  )
+    .all(fields.personaId, fields.scope)
+    .map(plain);
+  return rows.filter((row) => sameProjectKey(row.project, fields.project));
+}
+
+function findDuplicateMemory(db, fields) {
+  let duplicate;
+  let duplicateScore = 0;
+  const similar = [];
+  const inputTitle = normalizeDedupeText(fields.title);
+  for (const row of activeMemoriesForDedupe(db, fields)) {
+    const score = memorySimilarity(row, fields);
+    const sameTitle = normalizeDedupeText(row.title) === inputTitle;
+    if (sameTitle || score >= 0.85) {
+      const rank = sameTitle ? 1 : score;
+      if (!duplicate || rank > duplicateScore) {
+        duplicate = row;
+        duplicateScore = rank;
+      }
+    } else if (score >= 0.6) {
+      similar.push({ id: row.id, title: row.title, score: Math.round(score * 1000) / 1000 });
+    }
+  }
+  similar.sort((a, b) => b.score - a.score);
+  return { duplicate, similar: similar.slice(0, 5) };
+}
+
+/** Backwards-compatible row-shaped write result. The non-enumerable `memory`
+ * property gives callers the explicit v2 envelope without duplicating the row
+ * in JSON or breaking existing callers that read `result.id` directly. */
+function memoryWriteResult(row, meta = {}) {
+  const result = { ...row, ...meta };
+  Object.defineProperty(result, "memory", { value: { ...row }, enumerable: false, configurable: true, writable: true });
+  return result;
+}
+
+/**
+ * Creates a memory, or updates the row with `input.id` when it already exists.
+ * Omitted fields are preserved on update; pass `null` for `project` or
+ * `sourceSessionId` to clear them. Updates always clear `archived_at`, so an
+ * id-only write is also the lightweight undo/restore path.
+ *
+ * Without an explicit id, active rows in the same `(persona_id, scope,
+ * project)` bucket receive a sub-millisecond lexical duplicate check. Exact
+ * normalized titles and similarities at or above 0.85 merge in place (pinned
+ * is OR-preserved and tags are unioned); similarities from 0.60 to 0.85 are
+ * returned as non-blocking `similar` hints. `dedupe: false` opts out.
+ */
+export function rememberMemory(db, input = {}) {
+  const prepared = preparedMemory(db, input);
+  if (!prepared.idInput && !prepared.existing && input.dedupe !== false) {
+    const { duplicate, similar } = findDuplicateMemory(db, prepared.fields);
+    if (duplicate) {
+      const merged = preparedMemory(db, {
+        ...input,
+        id: duplicate.id,
+        tags: mergeTagStrings(duplicate.tags, prepared.fields.tags),
+        pinned: duplicate.pinned === 1 || prepared.fields.pinned === 1 ? 1 : 0,
+      });
+      const row = writePreparedMemory(db, merged);
+      return memoryWriteResult(row, { deduped: true, replacedId: duplicate.id });
+    }
+    const row = writePreparedMemory(db, prepared);
+    return memoryWriteResult(row, similar.length ? { similar } : {});
+  }
+  return memoryWriteResult(writePreparedMemory(db, prepared));
+}
+
+/**
+ * Soft-archives near-duplicate active memories without ever touching pinned
+ * rows or hard-deleting anything. Rows are clustered inside each
+ * `(persona_id, scope, project)` bucket when their normalized titles share a
+ * 64-character prefix and one body contains the other, or when their weighted
+ * word/character Jaccard similarity is at least 0.80. The newest row wins;
+ * length and row order break ties. Optional persona/scope/project filters keep
+ * control-surface compactions scoped to the memory range the caller is viewing.
+ */
+export function compactMemories(db, { personaId, scope, project } = {}) {
+  const pid = cleanOptionalText(personaId);
+  const scopeFilter = optionalMemoryEnum(scope, MEMORY_SCOPES, "scope");
+  const projectFilter = project === undefined || project === null ? undefined : normalizeProjectKey(project);
+  const where = ["archived_at IS NULL"];
+  const params = [];
+  if (pid) {
+    where.push("persona_id = ?");
+    params.push(pid);
+  }
+  if (scopeFilter) {
+    where.push("scope = ?");
+    params.push(scopeFilter);
+  }
+  const rows = prepareCached(
+    db,
+    `SELECT rowid, * FROM memories
+     WHERE ${where.join(" AND ")}
+     ORDER BY updated_at DESC, rowid DESC`,
+  )
+    .all(...params)
+    .map(plain)
+    .filter((row) => projectFilter === undefined || sameProjectKey(row.project, projectFilter));
+
+  const buckets = new Map();
+  for (const row of rows) {
+    const key = `${row.persona_id}\0${row.scope}\0${normalizeProjectKey(row.project) ?? ""}`;
+    if (!buckets.has(key)) buckets.set(key, []);
+    buckets.get(key).push(row);
+  }
+
+  const duplicatePair = (left, right) => {
+    const leftTitle = normalizeDedupeText(left.title);
+    const rightTitle = normalizeDedupeText(right.title);
+    const titlePrefix = leftTitle && rightTitle && (
+      leftTitle.slice(0, 64) === rightTitle.slice(0, 64) ||
+      (leftTitle.length >= 12 && rightTitle.startsWith(leftTitle)) ||
+      (rightTitle.length >= 12 && leftTitle.startsWith(rightTitle))
+    );
+    const leftBody = normalizeDedupeText(left.content);
+    const rightBody = normalizeDedupeText(right.content);
+    const shortest = Math.min(leftBody.length, rightBody.length);
+    const contained = shortest > 0 && (leftBody.includes(rightBody) || rightBody.includes(leftBody));
+    const score = memorySimilarity(left, {
+      title: right.title,
+      content: right.content,
+      tags: right.tags,
+    });
+    return score >= 0.8 || (titlePrefix && contained);
+  };
+
+  const archiveIds = [];
+  let keptCount = 0;
+  for (const bucket of buckets.values()) {
+    const clusters = [];
+    for (const row of bucket) {
+      let cluster = clusters.find((candidate) => candidate.rows.some((existing) => duplicatePair(existing, row)));
+      if (!cluster) {
+        cluster = { rows: [] };
+        clusters.push(cluster);
+      }
+      cluster.rows.push(row);
+    }
+    for (const cluster of clusters) {
+      if (cluster.rows.length < 2) continue;
+      const pinnedRows = cluster.rows.filter((row) => Number(row.pinned) === 1);
+      const keepers = pinnedRows.length
+        ? pinnedRows
+        : [[...cluster.rows].sort((a, b) =>
+            (Number(b.updated_at) || 0) - (Number(a.updated_at) || 0) ||
+            String(b.content ?? "").length - String(a.content ?? "").length ||
+            (Number(b.rowid) || 0) - (Number(a.rowid) || 0)
+          )[0]];
+      const keeperIds = new Set(keepers.map((row) => row.id));
+      keptCount += keepers.length;
+      for (const row of cluster.rows) if (!keeperIds.has(row.id) && Number(row.pinned) !== 1) archiveIds.push(row.id);
+    }
+  }
+
+  if (archiveIds.length) {
+    const stamp = nowMs();
+    transact(db, () => {
+      const archive = db.prepare("UPDATE memories SET archived_at = ?, updated_at = ? WHERE id = ? AND pinned = 0 AND archived_at IS NULL");
+      try {
+        for (const id of archiveIds) archive.run(stamp, stamp, id);
+      } finally {
+        closeStatement(archive);
+      }
+    });
+  }
+  return { archivedCount: archiveIds.length, archivedIds: archiveIds, keptCount };
 }
 
 /** Soft-archives a memory by default, or hard-deletes it with `{ hard: true }`. */
@@ -794,6 +1049,7 @@ export function listMemories(db, {
   ).get(...visibility.params);
   const indexedSessions = Number(prepareCached(db, "countIndexedSessionsForMemoryList", "SELECT COUNT(*) AS count FROM indexed_sessions").get()?.count) || 0;
   const indexedMessages = Number(prepareCached(db, "countIndexedMessagesForMemoryList", "SELECT COUNT(*) AS count FROM indexed_messages").get()?.count) || 0;
+  const pinnedInjection = listPinnedMemories(db, personaId, { maxBytes: DEFAULT_PINNED_BYTES });
   return {
     memories: rows,
     total,
@@ -801,6 +1057,8 @@ export function listMemories(db, {
       activeMemories: Number(statsRow?.activeMemories) || 0,
       pinnedMemories: Number(statsRow?.pinnedMemories) || 0,
       archivedMemories: Number(statsRow?.archivedMemories) || 0,
+      pinnedBytes: pinnedInjection.bytes,
+      pinnedBudgetBytes: DEFAULT_PINNED_BYTES,
       indexedSessions,
       indexedMessages,
     },
@@ -809,18 +1067,20 @@ export function listMemories(db, {
 
 /**
  * The compact pinned-memory set a fresh persona opening may inject. Project
- * memories are included only when `options.project` names that project, so one
- * repository's pinned decisions never leak into an unrelated opening.
+ * memories explicitly pinned by this persona are eligible even when the opening
+ * has no single project filter; when `options.project` is supplied, raw and
+ * normalized path spellings both match. Rows owned by other personas stay closed.
  */
 export function listPinnedMemories(db, personaId, { maxBytes = DEFAULT_PINNED_BYTES, limit = DEFAULT_PINNED_LIMIT, project } = {}) {
   const pid = cleanOptionalText(personaId) || "default";
   const rowLimit = clampPositiveInteger(limit, DEFAULT_PINNED_LIMIT, 500);
   const byteLimit = clampPositiveInteger(maxBytes, DEFAULT_PINNED_BYTES, 1024 * 1024);
   const params = [pid, pid];
-  let projectSql = "AND 0";
-  if (project !== undefined && project !== null && String(project).trim()) {
-    projectSql = "AND project = ?";
-    params.push(String(project).trim());
+  let projectSql = "";
+  const projectValues = projectLookupValues(project);
+  if (projectValues.length) {
+    projectSql = `AND project IN (${projectValues.map(() => "?").join(", ")})`;
+    params.push(...projectValues);
   }
   const pinnedSql = `SELECT * FROM memories
        WHERE pinned = 1 AND archived_at IS NULL
@@ -1095,18 +1355,119 @@ function noteIndexedWrites(db, writes) {
 // ── Full-text search ────────────────────────────────────────────────────────
 
 const CJK_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]/u;
+const CJK_SINGLE_STOPWORDS = new Set(["的", "了", "和", "与", "在", "是", "我", "你", "他", "她", "它", "们", "个", "之", "或", "及", "也", "都", "就", "不", "很", "还"]);
+const zhWordSegmenter = typeof Intl.Segmenter === "function" ? new Intl.Segmenter("zh", { granularity: "word" }) : undefined;
+
+/** Splits one unicode61-ish token at Han/Kana/Hangul boundaries so mixed text
+ * such as `SQLite记忆` can use FTS for the Latin half and substring retrieval
+ * for the CJK half. */
+function splitMixedToken(token) {
+  const parts = [];
+  let current = "";
+  let currentCjk;
+  for (const char of String(token ?? "")) {
+    const cjk = CJK_RE.test(char);
+    if (current && cjk !== currentCjk) {
+      parts.push({ text: current, cjk: currentCjk });
+      current = "";
+    }
+    if (!current) currentCjk = cjk;
+    current += char;
+  }
+  if (current) parts.push({ text: current, cjk: currentCjk === true });
+  return parts;
+}
+
+function cjkBigrams(text) {
+  const chars = [...String(text ?? "")];
+  if (chars.length <= 2) return chars.length ? [chars.join("")] : [];
+  const out = [];
+  for (let index = 0; index < chars.length - 1; index++) out.push(`${chars[index]}${chars[index + 1]}`);
+  return out;
+}
+
+/** ICU's zh word segmenter sometimes emits adjacent one-character words
+ * (`置|顶`). Folding each such run back into a short compound keeps those
+ * meaningful compounds searchable while isolated grammatical single characters
+ * are still filtered as stopwords. */
+function mergeSingleCjkSegments(words) {
+  const out = [];
+  let singles = "";
+  const flush = () => {
+    const chars = [...singles];
+    if (!chars.length) return;
+    if (chars.length <= 3) out.push(singles);
+    else for (let index = 0; index < chars.length - 1 && out.length < 16; index++) out.push(`${chars[index]}${chars[index + 1]}`);
+    singles = "";
+  };
+  for (const word of words) {
+    if ([...word].length === 1) {
+      singles += word;
+      continue;
+    }
+    flush();
+    out.push(word);
+  }
+  flush();
+  return out;
+}
+
+function segmentCjkRun(run) {
+  const text = String(run ?? "").slice(0, 96);
+  const charCount = [...text].length;
+  if (!text) return { terms: [], fallback: false };
+  if (charCount < 4) return { terms: [text], fallback: false };
+  let words = [];
+  if (zhWordSegmenter) {
+    try {
+      words = mergeSingleCjkSegments([...zhWordSegmenter.segment(text)].map((piece) => String(piece.segment ?? "").trim()))
+        .filter((word) => /^[\p{L}\p{N}_]+$/u.test(word))
+        .filter((word) => [...word].length > 1 || !CJK_SINGLE_STOPWORDS.has(word));
+    } catch {
+      words = [];
+    }
+  }
+  const deduped = [...new Set(words)].slice(0, 12);
+  if (deduped.length) return { terms: deduped, fallback: false };
+  return { terms: cjkBigrams(text).slice(0, 12), fallback: true };
+}
+
+/** The retrieval query model: Latin tokens are individual Boolean clauses;
+ * each continuous CJK run is one clause whose ICU words (or fallback bigrams)
+ * contribute coverage, while the complete run remains an exact-match boost. */
+function analyzeQuery(query) {
+  const clauses = [];
+  const exactPhrases = [];
+  const terms = [];
+  const seenTerms = new Set();
+  const addTerm = (term) => {
+    const clean = String(term ?? "").slice(0, 96);
+    const key = clean.toLowerCase();
+    if (!clean || seenTerms.has(key)) return;
+    seenTerms.add(key);
+    terms.push(clean);
+  };
+  for (const match of String(query ?? "").matchAll(/[\p{L}\p{N}_]+/gu)) {
+    for (const part of splitMixedToken(match[0])) {
+      if (clauses.length >= 12) break;
+      if (part.cjk) {
+        const segmented = segmentCjkRun(part.text);
+        if (!segmented.terms.length) continue;
+        clauses.push({ type: "cjk", exact: part.text, terms: segmented.terms, fallback: segmented.fallback });
+        exactPhrases.push(part.text);
+        for (const term of segmented.terms) addTerm(term);
+      } else {
+        clauses.push({ type: "latin", exact: part.text, terms: [part.text], fallback: false });
+        addTerm(part.text);
+      }
+    }
+    if (clauses.length >= 12) break;
+  }
+  return { clauses, exactPhrases, terms: terms.slice(0, 24) };
+}
 
 function queryTerms(query) {
-  const seen = new Set();
-  const terms = [];
-  for (const match of String(query ?? "").matchAll(/[\p{L}\p{N}_]+/gu)) {
-    const raw = match[0].slice(0, 96);
-    const key = raw.toLowerCase();
-    if (!raw || seen.has(key)) continue;
-    seen.add(key);
-    terms.push(raw);
-  }
-  return terms.slice(0, 24);
+  return analyzeQuery(query).terms;
 }
 
 const isCjkTerm = (term) => CJK_RE.test(term);
@@ -1127,6 +1488,13 @@ function likeCondition(fields, terms, mode, params) {
     .join(mode === "and" ? " AND " : " OR ");
 }
 
+function projectFilterSql(column, project, where, params) {
+  const values = projectLookupValues(project);
+  if (!values.length) return;
+  where.push(`${column} IN (${values.map(() => "?").join(", ")})`);
+  params.push(...values);
+}
+
 function memoryWhere({ personaId, project }) {
   const where = ["m.archived_at IS NULL"];
   const params = [];
@@ -1134,10 +1502,7 @@ function memoryWhere({ personaId, project }) {
     where.push("(m.scope = 'global' OR m.persona_id = 'global' OR m.persona_id = ?)");
     params.push(String(personaId));
   }
-  if (project) {
-    where.push("m.project = ?");
-    params.push(String(project));
-  }
+  projectFilterSql("m.project", project, where, params);
   return { sql: where.join(" AND "), params };
 }
 
@@ -1148,15 +1513,12 @@ function messageWhere({ personaId, project }) {
     where.push("(s.persona_id = ? OR im.sender = ? OR im.group_id IS NOT NULL)");
     params.push(String(personaId), String(personaId));
   }
-  if (project) {
-    where.push("s.cwd = ?");
-    params.push(String(project));
-  }
+  projectFilterSql("s.cwd", project, where, params);
   return { sql: where.join(" AND "), params };
 }
 
-function memoryFtsCandidates(db, terms, mode, filters, limit) {
-  if (!terms.length) return new Map();
+function memoryFtsCandidates(db, terms, filters, limit) {
+  if (!terms.length) return [];
   const where = memoryWhere(filters);
   const sql = `SELECT m.rowid AS memory_rowid, m.*, bm25(memories_fts, 0.0, 8.0, 3.0, 2.0) AS rank,
               snippet(memories_fts, 2, '', '', '…', 24) AS fts_snippet
@@ -1165,30 +1527,28 @@ function memoryFtsCandidates(db, terms, mode, filters, limit) {
        WHERE memories_fts MATCH ? AND ${where.sql}
        ORDER BY rank ASC, m.updated_at DESC
        LIMIT ?`;
-  const rows = prepareCached(db, sql)
-    .all(ftsQuery(terms, mode), ...where.params, limit)
+  return prepareCached(db, sql)
+    .all(ftsQuery(terms, "or"), ...where.params, limit)
     .map(plain);
-  return new Map(rows.map((row) => [row.id, row]));
 }
 
-function memoryLikeCandidates(db, terms, mode, filters, limit) {
-  if (!terms.length) return new Map();
+function memoryLikeCandidates(db, terms, filters, limit) {
+  if (!terms.length) return [];
   const where = memoryWhere(filters);
   const params = [];
-  const condition = likeCondition(["m.title", "m.content", "m.tags"], terms, mode, params);
+  const condition = likeCondition(["m.title", "m.content", "m.tags"], terms, "or", params);
   const sql = `SELECT m.rowid AS memory_rowid, m.*, 0.0 AS rank, NULL AS fts_snippet
        FROM memories m
        WHERE ${where.sql} AND (${condition})
        ORDER BY m.updated_at DESC
        LIMIT ?`;
-  const rows = prepareCached(db, sql)
+  return prepareCached(db, sql)
     .all(...where.params, ...params, limit)
     .map(plain);
-  return new Map(rows.map((row) => [row.id, row]));
 }
 
-function messageFtsCandidates(db, terms, mode, filters, limit) {
-  if (!terms.length) return new Map();
+function messageFtsCandidates(db, terms, filters, limit) {
+  if (!terms.length) return [];
   const where = messageWhere(filters);
   const sql = `SELECT im.rowid AS message_rowid, im.*, s.title AS session_title, s.persona_id, s.agent_id, s.cwd,
               bm25(messages_fts, 0.0, 0.0, 0.0, 1.0) AS rank,
@@ -1199,17 +1559,16 @@ function messageFtsCandidates(db, terms, mode, filters, limit) {
        WHERE messages_fts MATCH ? AND ${where.sql}
        ORDER BY rank ASC, im.at DESC
        LIMIT ?`;
-  const rows = prepareCached(db, sql)
-    .all(ftsQuery(terms, mode), ...where.params, limit)
+  return prepareCached(db, sql)
+    .all(ftsQuery(terms, "or"), ...where.params, limit)
     .map(plain);
-  return new Map(rows.map((row) => [row.id, row]));
 }
 
-function messageLikeCandidates(db, terms, mode, filters, limit) {
-  if (!terms.length) return new Map();
+function messageLikeCandidates(db, terms, filters, limit) {
+  if (!terms.length) return [];
   const where = messageWhere(filters);
   const params = [];
-  const condition = likeCondition(["im.text"], terms, mode, params);
+  const condition = likeCondition(["im.text"], terms, "or", params);
   const sql = `SELECT im.indexed_rowid AS message_rowid, im.*, s.title AS session_title, s.persona_id, s.agent_id, s.cwd,
               0.0 AS rank, NULL AS fts_snippet
        FROM (
@@ -1221,53 +1580,76 @@ function messageLikeCandidates(db, terms, mode, filters, limit) {
        WHERE ${where.sql} AND (${condition})
        ORDER BY im.at DESC
        LIMIT ?`;
-  const rows = prepareCached(db, sql)
+  return prepareCached(db, sql)
     .all(...where.params, ...params, limit)
     .map(plain);
-  return new Map(rows.map((row) => [row.id, row]));
 }
 
-function combineCandidateGroups(groups, mode) {
-  if (!groups.length) return new Map();
-  if (mode === "or") {
-    const out = new Map();
-    for (const group of groups) {
-      for (const [id, row] of group) {
-        const prior = out.get(id);
-        out.set(id, prior ? { ...row, rank: Math.min(Number(prior.rank) || 0, Number(row.rank) || 0), fts_snippet: prior.fts_snippet || row.fts_snippet } : row);
+/** Reciprocal-rank fusion keeps FTS BM25 and bounded LIKE candidate lists on
+ * one scale without pretending their raw scores share units. */
+function mergeCandidateGroups(groups) {
+  const merged = new Map();
+  for (const rows of groups) {
+    rows.forEach((row, index) => {
+      const rrf = 1 / (60 + index);
+      const prior = merged.get(row.id);
+      if (!prior) {
+        merged.set(row.id, { ...row, rrf });
+        return;
       }
-    }
-    return out;
+      prior.rrf += rrf;
+      prior.fts_snippet ||= row.fts_snippet;
+      if ((Number(row.rank) || 0) < (Number(prior.rank) || 0)) prior.rank = row.rank;
+    });
   }
-  let keys = [...groups[0].keys()];
-  for (const group of groups.slice(1)) keys = keys.filter((key) => group.has(key));
-  const out = new Map();
-  for (const key of keys) {
-    let merged;
-    for (const group of groups) {
-      const row = group.get(key);
-      if (!row) continue;
-      if (!merged) merged = { ...row };
-      else {
-        merged.rank = (Number(merged.rank) || 0) + (Number(row.rank) || 0);
-        merged.fts_snippet ||= row.fts_snippet;
-      }
-    }
-    if (merged) out.set(key, merged);
-  }
-  return out;
+  return [...merged.values()];
 }
 
-function lexicalRank(row, terms, titleField, bodyField) {
-  let rank = Number(row.rank) || 0;
-  const title = String(row[titleField] ?? "").toLowerCase();
-  const body = String(row[bodyField] ?? "").toLowerCase();
-  for (const term of terms) {
-    const needle = term.toLowerCase();
-    if (title.includes(needle)) rank -= 0.02;
-    if (body.includes(needle)) rank -= 0.004;
+function clauseCoverage(clause, haystack) {
+  if (!clause?.terms?.length) return 0;
+  if (haystack.includes(clause.exact.toLowerCase())) return 1;
+  let present = 0;
+  for (const term of clause.terms) if (haystack.includes(term.toLowerCase())) present++;
+  return present / clause.terms.length;
+}
+
+function clauseStrict(clause, coverage) {
+  if (clause.type === "latin") return coverage === 1;
+  if (clause.fallback) return coverage >= 0.5;
+  return coverage >= 0.999;
+}
+
+function evaluateRetrievalText(title, body, analysis) {
+  const titleText = String(title ?? "").toLowerCase();
+  const bodyText = String(body ?? "").toLowerCase();
+  const haystack = `${titleText}\n${bodyText}`;
+  let weightTotal = 0;
+  let coverageTotal = 0;
+  let strict = true;
+  let exactBoost = 0;
+  let fieldBoost = 0;
+  for (const clause of analysis.clauses) {
+    const coverage = clauseCoverage(clause, haystack);
+    const weight = clause.type === "cjk" ? Math.min(4, Math.max(1, clause.terms.length)) : 1;
+    weightTotal += weight;
+    coverageTotal += coverage * weight;
+    if (!clauseStrict(clause, coverage)) strict = false;
+    const exact = clause.exact.toLowerCase();
+    if (exact && titleText.includes(exact)) exactBoost += clause.type === "cjk" ? 0.18 : 0.08;
+    else if (exact && bodyText.includes(exact)) exactBoost += clause.type === "cjk" ? 0.1 : 0.04;
+    for (const term of clause.terms.slice(0, 8)) {
+      const needle = term.toLowerCase();
+      if (!needle) continue;
+      if (titleText.includes(needle)) fieldBoost += 0.035;
+      else if (bodyText.includes(needle)) fieldBoost += 0.012;
+    }
   }
-  return rank;
+  return {
+    coverage: weightTotal ? coverageTotal / weightTotal : 0,
+    strict,
+    exactBoost: Math.min(0.36, exactBoost),
+    fieldBoost: Math.min(0.24, fieldBoost),
+  };
 }
 
 function makeSnippet(text, terms, radius = 160) {
@@ -1285,86 +1667,117 @@ function makeSnippet(text, terms, radius = 160) {
   return `${start ? "…" : ""}${detachSlice(clean, start, end)}${end < clean.length ? "…" : ""}`;
 }
 
-function memoryHit(row, terms) {
-  const snippet = String(row.fts_snippet || "").replace(/\s+/g, " ").trim() || makeSnippet(row.content || row.title, terms);
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function recencyDecay(source, at, pinned, now) {
+  if (source === "memory" && Number(pinned) === 1) return 1;
+  const stamp = Number(at);
+  const ageDays = Number.isFinite(stamp) ? Math.max(0, (now - stamp) / DAY_MS) : 0;
+  const halfLifeDays = source === "memory" ? 60 : 14;
+  const decay = Math.exp(-Math.LN2 * ageDays / halfLifeDays);
+  return source === "memory" ? Math.max(0.35, decay) : decay;
+}
+
+function retrievalScore(row, evaluation, source, now) {
+  const rrfScore = Math.min(0.6, (Number(row.rrf) || 0) * 24);
+  const lexical = evaluation.coverage * 0.9 + evaluation.exactBoost + evaluation.fieldBoost + rrfScore;
+  const pinned = source === "memory" && Number(row.pinned) === 1;
+  const kindPrior = source === "memory" && (row.kind === "decision" || row.kind === "preference") ? 0.08 : 0;
+  const prior = (source === "memory" ? 0.35 : 0) + (pinned ? 0.25 : 0) + kindPrior;
+  const score = (lexical + prior) * recencyDecay(source, source === "memory" ? row.updated_at : row.at, row.pinned, now);
+  return score;
+}
+
+function memoryHit(row, analysis, now) {
+  const evaluation = evaluateRetrievalText(row.title, `${row.content ?? ""}\n${row.tags ?? ""}`, analysis);
+  const score = retrievalScore(row, evaluation, "memory", now);
+  const snippet = String(row.fts_snippet || "").replace(/\s+/g, " ").trim() || makeSnippet(row.content || row.title, analysis.terms);
   return {
-    source: "memory",
-    id: row.id,
-    persona_id: row.persona_id,
-    scope: row.scope,
-    project: row.project,
-    kind: row.kind,
-    title: row.title,
-    tags: row.tags,
-    pinned: row.pinned,
-    at: row.updated_at,
-    session_id: null,
-    session_title: null,
-    snippet,
-    rank: lexicalRank(row, terms, "title", "content"),
+    strict: evaluation.strict,
+    hit: {
+      source: "memory",
+      id: row.id,
+      persona_id: row.persona_id,
+      scope: row.scope,
+      project: row.project,
+      kind: row.kind,
+      title: row.title,
+      tags: row.tags,
+      pinned: row.pinned,
+      at: row.updated_at,
+      session_id: null,
+      session_title: null,
+      snippet,
+      rank: score,
+      score,
+    },
   };
 }
 
-function messageHit(row, terms) {
-  const snippet = String(row.fts_snippet || "").replace(/\s+/g, " ").trim() || makeSnippet(row.text, terms);
+function messageHit(row, analysis, now) {
+  const evaluation = evaluateRetrievalText(`${row.sender ?? ""}\n${row.session_title ?? ""}`, row.text, analysis);
+  const score = retrievalScore(row, evaluation, "message", now);
+  const snippet = String(row.fts_snippet || "").replace(/\s+/g, " ").trim() || makeSnippet(row.text, analysis.terms);
   return {
-    source: "message",
-    id: row.id,
-    session_id: row.session_id,
-    group_id: row.group_id,
-    role: row.role,
-    sender: row.sender,
-    persona_id: row.persona_id ?? null,
-    project: row.cwd ?? null,
-    at: row.at,
-    session_title: row.session_title ?? (row.group_id ? `Group ${row.group_id}` : null),
-    snippet,
-    rank: lexicalRank(row, terms, "sender", "text"),
+    strict: evaluation.strict,
+    hit: {
+      source: "message",
+      id: row.id,
+      session_id: row.session_id,
+      group_id: row.group_id,
+      role: row.role,
+      sender: row.sender,
+      persona_id: row.persona_id ?? null,
+      project: row.cwd ?? null,
+      at: row.at,
+      session_title: row.session_title ?? (row.group_id ? `Group ${row.group_id}` : null),
+      snippet,
+      rank: score,
+      score,
+    },
   };
 }
 
 /**
  * Searches structured memories and indexed messages in one ranked result list.
- * Terms are extracted rather than interpolated into FTS syntax, so punctuation
- * and code symbols can never become a MATCH injection. Latin/code terms use
- * FTS5; CJK terms additionally use escaped substring matching because
- * unicode61 indexes contiguous Han text as one token. An empty AND result is
- * retried as a safe OR degradation.
+ * Mixed Latin/CJK queries are split at script boundaries; CJK runs use
+ * zero-dependency Intl.Segmenter word segmentation with a bigram fallback.
+ * Candidate scores are fused by reciprocal rank, then receive explicit source,
+ * pinned/kind priors and exponential recency decay. `score`/`rank` are both
+ * higher-is-better in this v2 ordering. A zero-hit strict interpretation
+ * degrades to OR as before.
  */
 export function searchMemory(db, query, { personaId, project, limit = DEFAULT_SEARCH_LIMIT, includeMessages = true } = {}) {
-  const terms = queryTerms(query);
+  const analysis = analyzeQuery(query);
   const rowLimit = clampPositiveInteger(limit, DEFAULT_SEARCH_LIMIT, 200);
-  if (!terms.length) return { query: String(query ?? ""), results: [], rowCount: 0, mode: "and" };
-  const latinTerms = terms.filter((term) => !isCjkTerm(term));
-  const cjkTerms = terms.filter(isCjkTerm);
+  if (!analysis.terms.length) return { query: String(query ?? ""), results: [], rowCount: 0, mode: "and" };
+  const latinTerms = analysis.terms.filter((term) => !isCjkTerm(term));
+  const cjkTerms = analysis.terms.filter(isCjkTerm);
   const filters = { personaId, project };
   const withMessages = includeMessages !== false;
   const candidateLimit = Math.min(500, Math.max(50, rowLimit * 5));
-  const run = (mode) => {
-    const memoryGroups = [];
-    const messageGroups = [];
-    if (latinTerms.length) {
-      memoryGroups.push(memoryFtsCandidates(db, latinTerms, mode, filters, candidateLimit));
-      if (withMessages) messageGroups.push(messageFtsCandidates(db, latinTerms, mode, filters, candidateLimit));
-    }
-    if (cjkTerms.length) {
-      memoryGroups.push(memoryLikeCandidates(db, cjkTerms, mode, filters, candidateLimit));
-      if (withMessages) messageGroups.push(messageLikeCandidates(db, cjkTerms, mode, filters, candidateLimit));
-    }
-    const memoryCombined = combineCandidateGroups(memoryGroups, mode);
-    const messageCombined = combineCandidateGroups(messageGroups, mode);
-    return [...memoryCombined.values()].map((row) => memoryHit(row, terms)).concat(
-      [...messageCombined.values()].map((row) => messageHit(row, terms)),
-    );
-  };
+  const memoryRows = mergeCandidateGroups([
+    memoryFtsCandidates(db, latinTerms, filters, candidateLimit),
+    memoryLikeCandidates(db, cjkTerms, filters, candidateLimit),
+  ]);
+  const messageRows = withMessages
+    ? mergeCandidateGroups([
+        messageFtsCandidates(db, latinTerms, filters, candidateLimit),
+        messageLikeCandidates(db, cjkTerms, filters, candidateLimit),
+      ])
+    : [];
+  const now = nowMs();
+  const evaluated = memoryRows.map((row) => memoryHit(row, analysis, now)).concat(messageRows.map((row) => messageHit(row, analysis, now)));
   let mode = "and";
-  let results = run(mode);
-  if (!results.length && terms.length > 1) {
+  let chosen = evaluated.filter((entry) => entry.strict);
+  if (!chosen.length && analysis.terms.length > 1) {
     mode = "or";
-    results = run(mode);
+    chosen = evaluated;
   }
-  results.sort((a, b) => (a.rank - b.rank) || (b.at - a.at));
-  results = results.slice(0, rowLimit);
+  const results = chosen
+    .map((entry) => entry.hit)
+    .sort((a, b) => (b.score - a.score) || (b.at - a.at) || String(a.id).localeCompare(String(b.id)))
+    .slice(0, rowLimit);
   return { query: String(query ?? ""), results, rowCount: results.length, mode };
 }
 

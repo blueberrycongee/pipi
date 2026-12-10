@@ -77,6 +77,26 @@ export function tailMessagesAtTurnBoundary(messages, tailMessages) {
   return { messages: messages.slice(start), truncatedHead: true };
 }
 
+/** `tailMessagesByTurns` plus whether the array itself contained the requested number of whole turns. */
+function tailMessagesByTurnsCovered(messages, tailTurns = 12) {
+  const wanted = Math.max(1, Math.floor(tailTurns));
+  let turns = 0;
+  let startIndex = 0;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (isCanonicalTurnBoundary(messages, i) && ++turns === wanted) {
+      startIndex = i;
+      break;
+    }
+  }
+  return {
+    messages: startIndex ? messages.slice(startIndex) : messages,
+    startIndex,
+    truncatedHead: startIndex > 0,
+    totalMessages: messages.length,
+    covered: turns >= wanted,
+  };
+}
+
 export const BUILTIN_ACP_PRESETS = {
   devin: { binary: "devin", args: ["acp"], envVar: "DEVIN_API_KEY" },
   gemini: { binary: "gemini", args: ["--experimental-acp"], envVar: "GEMINI_API_KEY" },
@@ -444,6 +464,17 @@ let sessionName = undefined;
 let sessionFile = undefined;
 let nativeThreadId = undefined; // Claude session_id / Codex thread_id / ACP sessionId
 let messages = [];
+// Logical transcript indexes count every message ever appended. `messages` is
+// only the persisted tail window: logical index N lives at `messages[N -
+// droppedHeadCount]` once the head has been dropped.
+let droppedHeadCount = 0;
+let messageCounts = { userMessages: 0, assistantMessages: 0, toolCalls: 0, toolResults: 0, totalMessages: 0 };
+let sessionFirstMessage = undefined;
+let sessionCreatedAt = undefined;
+// The logical index at which the currently open turn started. That suffix is
+// never dropped: background results may still mutate its tool blocks, and a
+// reattaching client must see the whole live turn.
+let activeMemoryTurn = undefined; // {epoch, index}
 let isStreaming = false;
 let turnPromise = undefined;
 let activeSubTurn = undefined;
@@ -480,6 +511,63 @@ function resetSessionUsage() {
   contextTokens = undefined;
   contextWindow = undefined;
   acpUsage = undefined;
+}
+
+function totalMessageCount() {
+  return droppedHeadCount + messages.length;
+}
+
+function blankMessageCounts() {
+  return { userMessages: 0, assistantMessages: 0, toolCalls: 0, toolResults: 0, totalMessages: 0 };
+}
+
+function titleTextOf(message) {
+  const content = message?.content;
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.find((block) => block?.type === "text" && typeof block.text === "string")?.text || "";
+}
+
+function accountSessionMessage(message) {
+  messageCounts.totalMessages++;
+  if (message?.role === "user") {
+    messageCounts.userMessages++;
+    if (sessionFirstMessage === undefined) sessionFirstMessage = detachSlice(titleWords(titleTextOf(message)), 0, 240);
+  } else if (message?.role === "assistant") {
+    messageCounts.assistantMessages++;
+    if (Array.isArray(message.content)) {
+      for (const block of message.content) if (block?.type === "toolCall") messageCounts.toolCalls++;
+    }
+  } else if (message?.role === "toolResult") {
+    messageCounts.toolResults++;
+  }
+  if (sessionCreatedAt === undefined && message?.timestamp !== undefined) sessionCreatedAt = message.timestamp;
+}
+
+function resetMessageAccounting(list = []) {
+  messageCounts = blankMessageCounts();
+  sessionFirstMessage = undefined;
+  sessionCreatedAt = undefined;
+  for (const message of list) accountSessionMessage(message);
+}
+
+/** Append is the single mutation point for the logical transcript tail. */
+function appendSessionMessage(message) {
+  messages.push(message);
+  accountSessionMessage(message);
+  return message;
+}
+
+function beginMemoryTurn(epoch, index = totalMessageCount()) {
+  if (!activeMemoryTurn || activeMemoryTurn.epoch !== epoch) {
+    activeMemoryTurn = { epoch, index };
+    return;
+  }
+  activeMemoryTurn.index = Math.min(activeMemoryTurn.index, index);
+}
+
+function endMemoryTurn(epoch) {
+  if (activeMemoryTurn?.epoch === epoch) activeMemoryTurn = undefined;
 }
 
 /** Usage that belongs to no message: kept as a Pi `usage` entry in the session file. */
@@ -728,8 +816,15 @@ let saveSoonTimer; // one trailing coalescing timer for streaming saves
 const SAVE_SOON_MS = 180;
 const HEADER_PAD_BYTES = 4096;
 
-const MEMORY_TOOL_OUTPUT_CHARS = 64 * 1024;
+const MEMORY_TOOL_OUTPUT_CHARS = 16 * 1024;
 const MEMORY_MEDIA_DATA_CHARS = 64 * 1024;
+// 140 sits inside the required 120–160 live-view window. Tests may install a
+// private override to measure the unbounded baseline; production config never
+// documents or exposes it.
+const configuredMemoryWindow = Number(config.memoryWindowMessages);
+const MEMORY_MESSAGE_WINDOW_MESSAGES = Number.isFinite(configuredMemoryWindow)
+  ? Math.max(0, Math.min(1000, Math.floor(configuredMemoryWindow)))
+  : 140;
 const memoryTrimmedMessages = new WeakSet();
 
 function trimMemoryText(text, limit = MEMORY_TOOL_OUTPUT_CHARS) {
@@ -792,38 +887,64 @@ async function cacheInlineImage(data, mimeType) {
  * handing the app an empty image block that draws a `1 image` pill in place of
  * the thumbnail the switch's first frame had.
  */
-async function trimMediaDataForMemory(block) {
+async function materializeImageBlockData(block, { force = false } = {}) {
   if (!block || typeof block !== "object") return false;
   let changed = false;
-  const inline = (data, mimeType, stamp) => {
-    if (typeof data !== "string" || data.length <= MEMORY_MEDIA_DATA_CHARS) return Promise.resolve(false);
-    return cacheInlineImage(data, mimeType).then((cachePath) => {
-      if (!cachePath) return false;
-      stamp(cachePath);
-      return true;
-    });
+  const inline = async (data, mimeType, stamp) => {
+    if (typeof data !== "string" || (!force && data.length <= MEMORY_MEDIA_DATA_CHARS)) return false;
+    const cachePath = await cacheInlineImage(data, mimeType);
+    if (!cachePath) return false;
+    stamp(cachePath);
+    return true;
   };
   if (block.type === "image" && typeof block.data === "string") {
-    const trimmed = await inline(block.data, block.mimeType, (cachePath) => {
+    if (await inline(block.data, block.mimeType, (cachePath) => {
       block.cachePath = cachePath;
       delete block.data;
-    });
-    if (trimmed) changed = true;
-  } else if (block.type === "audio" && typeof block.data === "string" && block.data.length > MEMORY_MEDIA_DATA_CHARS) {
+    })) changed = true;
+  }
+  if (block.type === "image" && block.source && typeof block.source === "object" && typeof block.source.data === "string") {
+    if (await inline(block.source.data, block.source.media_type, (cachePath) => {
+      block.cachePath = cachePath;
+      delete block.source.data;
+    })) changed = true;
+  }
+  return changed;
+}
+
+/**
+ * Materializes every inline image before a newly written JSONL line is
+ * serialized. The line then names a content-addressed cache file instead of
+ * duplicating the image bytes into the transcript; if the cache write fails,
+ * the inline payload stays as the correctness fallback.
+ */
+async function materializeMessageMediaForPersistence(message) {
+  if (!message || typeof message !== "object" || !Array.isArray(message.content)) return false;
+  let changed = false;
+  for (const block of message.content) {
+    if (await materializeImageBlockData(block, { force: true })) changed = true;
+  }
+  return changed;
+}
+
+/**
+ * Lets an image block's bytes leave memory — but only by giving the block the
+ * cache file that stands for them (`cachePath`). A history read after the
+ * trim then still finds the picture to draw (`imageBlocksOf` in
+ * `pi/transcript.ts` keeps a block by its data or by its path), instead of
+ * handing the app an empty image block that draws a `1 image` pill in place of
+ * the thumbnail the switch's first frame had.
+ */
+async function trimMediaDataForMemory(block) {
+  if (!block || typeof block !== "object") return false;
+  let changed = await materializeImageBlockData(block);
+  if (block.type === "audio" && typeof block.data === "string" && block.data.length > MEMORY_MEDIA_DATA_CHARS) {
     delete block.data;
     changed = true;
   }
-  if (block.source && typeof block.source === "object" && typeof block.source.data === "string") {
-    if (block.type === "image") {
-      const trimmed = await inline(block.source.data, block.source.media_type, (cachePath) => {
-        block.cachePath = cachePath;
-        delete block.source.data;
-      });
-      if (trimmed) changed = true;
-    } else if (block.source.data.length > MEMORY_MEDIA_DATA_CHARS) {
-      delete block.source.data;
-      changed = true;
-    }
+  if (block.source && typeof block.source === "object" && typeof block.source.data === "string" && block.type !== "image" && block.source.data.length > MEMORY_MEDIA_DATA_CHARS) {
+    delete block.source.data;
+    changed = true;
   }
   if (block.resource && typeof block.resource === "object") {
     if (typeof block.resource.data === "string" && block.resource.data.length > MEMORY_MEDIA_DATA_CHARS) {
@@ -882,20 +1003,94 @@ async function trimMessageForMemory(message) {
   return changed;
 }
 
-function scheduleTrimPersistedMessages(upto) {
-  const count = Math.min(Math.max(0, upto || 0), messages.length);
+function scheduleTrimPersistedMessages(uptoLogical) {
+  const endLogical = Math.min(Math.max(0, uptoLogical || 0), totalMessageCount());
+  const count = Math.max(0, endLogical - droppedHeadCount);
   if (!count) return;
   const candidates = [];
-  for (let index = 0; index < count; index++) candidates.push([index, messages[index]]);
+  for (let logical = droppedHeadCount; logical < endLogical; logical++) {
+    candidates.push([logical, messages[logical - droppedHeadCount]]);
+  }
   const timer = setTimeout(() => {
     // One message at a time: an image's cache file is written before its bytes leave memory.
     void (async () => {
-      for (const [index, message] of candidates) {
-        if (messages[index] === message) await trimMessageForMemory(message);
+      for (const [logical, message] of candidates) {
+        const memoryIndex = logical - droppedHeadCount;
+        if (memoryIndex >= 0 && messages[memoryIndex] === message) await trimMessageForMemory(message);
       }
     })().catch(() => undefined);
   }, 0);
   timer.unref?.();
+}
+
+function turnBoundaryBeforeOrAt(list, index) {
+  let start = Math.max(0, Math.min(index, list.length - 1));
+  while (start > 0 && !isCanonicalTurnBoundary(list, start)) start--;
+  return start;
+}
+
+function turnBoundaryAtOrAfter(list, index) {
+  let start = Math.max(0, index);
+  while (start < list.length && !isCanonicalTurnBoundary(list, start)) start++;
+  return start;
+}
+
+/** Earliest in-memory turn that must stay whole because it can still change or stream. */
+function protectedMemoryTurnPosition(list) {
+  let protect;
+  if (activeMemoryTurn) {
+    const position = activeMemoryTurn.index - droppedHeadCount;
+    if (position < 0) return -1;
+    if (position < list.length) protect = turnBoundaryBeforeOrAt(list, position);
+  }
+  for (let index = 0; index < list.length; index++) {
+    const message = list[index];
+    if (message?.role !== "assistant" || !Array.isArray(message.content)) continue;
+    if (!message.content.some((block) => block?.type === "toolCall" && block.background)) continue;
+    const turnStart = turnBoundaryBeforeOrAt(list, index);
+    protect = protect === undefined ? turnStart : Math.min(protect, turnStart);
+    break;
+  }
+  return protect;
+}
+
+/**
+ * Chooses a turn-boundary split at or after the ideal tail-window start. If
+ * the live/background turn begins inside that tail, the split moves backward:
+ * dropping any part of that turn would strand a mutable `background` block or
+ * make a reattached client reconstruct a partial turn.
+ */
+function memoryWindowStart(list) {
+  if (!MEMORY_MESSAGE_WINDOW_MESSAGES || list.length <= MEMORY_MESSAGE_WINDOW_MESSAGES) return 0;
+  const target = list.length - MEMORY_MESSAGE_WINDOW_MESSAGES;
+  let start = turnBoundaryAtOrAfter(list, target);
+  if (start >= list.length) {
+    const before = turnBoundaryBeforeOrAt(list, target);
+    start = before > 0 || isCanonicalTurnBoundary(list, 0) ? before : target;
+  }
+  const protect = protectedMemoryTurnPosition(list);
+  if (protect !== undefined) {
+    if (protect < 0) return 0;
+    if (start > protect) start = turnBoundaryBeforeOrAt(list, protect);
+  }
+  return start;
+}
+
+/**
+ * Drops only rows whose logical indexes are already present in the session
+ * file. The file stays authoritative; the in-memory array is a bounded live
+ * tail over it. Returns the number of rows forgotten by memory.
+ */
+function dropPersistedMemoryHead() {
+  if (!MEMORY_MESSAGE_WINDOW_MESSAGES || !flushed) return 0;
+  const persistedMemoryCount = Math.max(0, Math.min(messages.length, flushed.messages - droppedHeadCount));
+  if (persistedMemoryCount <= MEMORY_MESSAGE_WINDOW_MESSAGES) return 0;
+  let start = memoryWindowStart(messages);
+  if (start > persistedMemoryCount) start = turnBoundaryBeforeOrAt(messages, persistedMemoryCount);
+  if (start <= 0 || start > persistedMemoryCount) return 0;
+  messages = messages.slice(start);
+  droppedHeadCount += start;
+  return start;
 }
 
 function closeAppendHandle() {
@@ -986,13 +1181,6 @@ function paddedHeader(header, minimum = HEADER_PAD_BYTES) {
 }
 
 function sessionHeader() {
-  const firstUser = messages.find((m) => m.role === "user");
-  const firstText =
-    typeof firstUser?.content === "string"
-      ? firstUser.content
-      : Array.isArray(firstUser?.content)
-        ? firstUser.content.find((b) => b.type === "text")?.text || ""
-        : "";
   return {
     type: "pipi_external_session",
     version: 2,
@@ -1002,13 +1190,13 @@ function sessionHeader() {
     nativeThreadId,
     cwd,
     name: sessionName,
-    firstMessage: detachSlice(titleWords(firstText), 0, 240),
+    firstMessage: sessionFirstMessage ?? "",
     model: currentModel,
     thinkingLevel,
     ...(driver === "codex" && codexServiceTier !== undefined ? { modelConfigs: { [CODEX_SERVICE_TIER_CONFIG_ID]: codexServiceTier } } : {}),
     usageBaseline,
     context: { tokens: acpUsage?.used ?? contextTokens, window: acpUsage?.size || contextWindow },
-    created: messages[0]?.timestamp || Date.now(),
+    created: (sessionCreatedAt ?? messages[0]?.timestamp) || Date.now(),
     modified: Date.now(),
   };
 }
@@ -1026,7 +1214,7 @@ async function writeSessionState(volatile, file = sessionFile) {
 }
 
 async function saveExternalSessionNow() {
-  if (closed || messages.length === 0) return;
+  if (closed || totalMessageCount() === 0) return;
   const dir = externalSessionsDir(cwd);
   if (!sessionFile) {
     sessionFile = path.join(dir, `${sessionId}.pipi-agent.jsonl`);
@@ -1044,8 +1232,10 @@ async function saveExternalSessionNow() {
     const baseMessages = flushed.messages;
     const baseUsage = flushed.usage;
     const baseBytes = flushed.bytes;
-    const newMsgs = messages.slice(baseMessages);
+    const newMsgs = messages.slice(Math.max(0, baseMessages - droppedHeadCount));
     const newUsage = sessionUsageEntries.slice(baseUsage);
+    for (const message of newMsgs) await materializeMessageMediaForPersistence(message);
+    if (stale()) return;
     const messageLines = newMsgs.map((m) => JSON.stringify({ type: "message", message: m }));
     const tail = [...messageLines, ...newUsage.map((entry) => JSON.stringify(entry))];
     if (tail.length) {
@@ -1093,7 +1283,7 @@ async function saveExternalSessionNow() {
       !messagesDirty &&
       stat &&
       stat.size === flushed.bytes &&
-      flushed.messages === messages.length &&
+      flushed.messages === totalMessageCount() &&
       flushed.usage === sessionUsageEntries.length &&
       Number.isSafeInteger(flushed.headerBytes) &&
       flushed.headerBytes > 0 &&
@@ -1115,7 +1305,13 @@ async function saveExternalSessionNow() {
       const dirtyGen = messagesDirtyGen;
       const rewriteMessages = messages.slice();
       const rewriteUsage = sessionUsageEntries.slice();
-      const flushedCount = Math.min(flushed?.messages ?? 0, rewriteMessages.length);
+      const rewriteDroppedHead = droppedHeadCount;
+      const rewriteTotal = rewriteDroppedHead + rewriteMessages.length;
+      const flushedCount = Math.min(flushed?.messages ?? 0, rewriteTotal);
+      for (const message of rewriteMessages.slice(Math.max(0, flushedCount - rewriteDroppedHead))) {
+        await materializeMessageMediaForPersistence(message);
+      }
+      if (stale()) return;
       await closeAppendHandle();
       if (stale()) return;
       const rewrite = { file: targetFile, adopted: false };
@@ -1124,7 +1320,7 @@ async function saveExternalSessionNow() {
       let renamed = false;
       let written;
       try {
-        written = await writeSessionRewriteStreaming(targetFile, staging, header, rewriteMessages, rewriteUsage, flushedCount);
+        written = await writeSessionRewriteStreaming(targetFile, staging, header, rewriteMessages, rewriteUsage, flushedCount, rewriteDroppedHead);
         try {
           await fsp.chmod(staging, 0o600);
         } catch {}
@@ -1139,7 +1335,7 @@ async function saveExternalSessionNow() {
         if (rewriteInFlight === rewrite) rewriteInFlight = undefined;
       }
       if (!renamed || rewrite.adopted || stale() || !written) return;
-      flushed = { key, messages: rewriteMessages.length, usage: rewriteUsage.length, bytes: written.bytes, headerBytes: written.block.size };
+      flushed = { key, messages: rewriteTotal, usage: rewriteUsage.length, bytes: written.bytes, headerBytes: written.block.size };
       if (messagesDirtyGen === dirtyGen) messagesDirty = false;
     }
   }
@@ -1147,6 +1343,8 @@ async function saveExternalSessionNow() {
   await writeSessionState({ usageBaseline, context: header.context, modified: header.modified }, targetFile);
   if (stale()) return;
   scheduleTrimPersistedMessages(flushed?.messages ?? 0);
+  const dropped = dropPersistedMemoryHead();
+  if (dropped >= 256) collectBulkLoadGarbage();
   if (reportedSessionFile !== targetFile) {
     reportedSessionFile = targetFile;
     emit({ type: "pipi_session_file", file: targetFile });
@@ -1160,7 +1358,7 @@ async function saveExternalSessionNow() {
  */
 function flushExternalSessionSync() {
   cancelSaveSoon();
-  if (messages.length === 0) return;
+  if (totalMessageCount() === 0) return;
   try {
     const dir = externalSessionsDir(cwd);
     const header = sessionHeader();
@@ -1200,7 +1398,7 @@ function flushExternalSessionSync() {
     if (
       flushed &&
       !messagesDirty &&
-      flushed.messages === messages.length &&
+      flushed.messages === totalMessageCount() &&
       flushed.usage === sessionUsageEntries.length &&
       flushed.key === key &&
       !pending?.writing
@@ -1218,7 +1416,7 @@ function flushExternalSessionSync() {
       Boolean(flushed) &&
       (Boolean(pending?.writing) || (!messagesDirty && stat && stat.size === baseBytes && flushed.key === key));
     if (appendable) {
-      const newMsgs = messages.slice(baseMessages);
+      const newMsgs = messages.slice(Math.max(0, baseMessages - droppedHeadCount));
       const newUsage = sessionUsageEntries.slice(baseUsage);
       const messageLines = newMsgs.map((m) => JSON.stringify({ type: "message", message: m }));
       const tail = [...messageLines, ...newUsage.map((entry) => JSON.stringify(entry))];
@@ -1239,16 +1437,18 @@ function flushExternalSessionSync() {
       closeAppendHandleSync();
       const rewriteMessages = messages.slice();
       const rewriteUsage = sessionUsageEntries.slice();
-      const flushedCount = Math.min(flushed?.messages ?? 0, rewriteMessages.length);
+      const rewriteDroppedHead = droppedHeadCount;
+      const rewriteTotal = rewriteDroppedHead + rewriteMessages.length;
+      const flushedCount = Math.min(flushed?.messages ?? 0, rewriteTotal);
       // Stage and rename: an in-flight append/rewrite holds the old inode, so
       // its late bytes can never land on top of this newer full body.
       const staging = `${sessionFile}.tmp.${process.pid}`;
-      const written = writeSessionRewriteStreamingSync(sessionFile, staging, header, rewriteMessages, rewriteUsage, flushedCount);
+      const written = writeSessionRewriteStreamingSync(sessionFile, staging, header, rewriteMessages, rewriteUsage, flushedCount, rewriteDroppedHead);
       try {
         fs.chmodSync(staging, 0o600);
       } catch {}
       fs.renameSync(staging, sessionFile);
-      flushed = { key, messages: rewriteMessages.length, usage: rewriteUsage.length, bytes: written.bytes, headerBytes: written.block.size };
+      flushed = { key, messages: rewriteTotal, usage: rewriteUsage.length, bytes: written.bytes, headerBytes: written.block.size };
       messagesDirty = false;
       if (pending) pending.adopted = true;
       if (cachedRewrite) cachedRewrite.adopted = true;
@@ -1339,8 +1539,9 @@ function rewriteMessageLine(line, message, index, flushedCount) {
   return index < flushedCount && memoryTrimmedMessages.has(message) && line ? line : serializedMessageLine(message);
 }
 
-async function writeSessionRewriteStreaming(targetFile, staging, header, rewriteMessages, rewriteUsage, flushedCount) {
+async function writeSessionRewriteStreaming(targetFile, staging, header, rewriteMessages, rewriteUsage, flushedCount, droppedHead = 0) {
   const block = paddedHeader(header);
+  const rewriteTotal = droppedHead + rewriteMessages.length;
   const out = await fsp.open(staging, "w", 0o600);
   const writeLine = async (line) => {
     await out.write(line);
@@ -1348,18 +1549,27 @@ async function writeSessionRewriteStreaming(targetFile, staging, header, rewrite
   };
   try {
     await out.write(block.text);
-    let messageIndex = 0;
-    const needsDiskLines = rewriteMessages.slice(0, flushedCount).some((message) => memoryTrimmedMessages.has(message));
+    let diskMessages = 0;
+    const memoryFlushedCount = Math.max(0, Math.min(rewriteMessages.length, flushedCount - droppedHead));
+    const needsDiskLines = droppedHead > 0 || rewriteMessages.slice(0, memoryFlushedCount).some((message) => memoryTrimmedMessages.has(message));
     if (needsDiskLines) {
       await readSessionJsonlStream(targetFile, async (line) => {
         if (!line.startsWith('{"type":"message"')) return;
-        const index = messageIndex++;
-        if (index >= rewriteMessages.length) return;
-        await writeLine(rewriteMessageLine(line, rewriteMessages[index], index, flushedCount));
+        const index = diskMessages++;
+        if (index < droppedHead) {
+          // Memory no longer owns these rows. Copy their authoritative bytes
+          // exactly instead of serializing a cropped live-view copy back.
+          await writeLine(line);
+          return;
+        }
+        const memoryIndex = index - droppedHead;
+        if (memoryIndex >= rewriteMessages.length) return;
+        await writeLine(rewriteMessageLine(line, rewriteMessages[memoryIndex], index, flushedCount));
       });
     }
-    for (; messageIndex < rewriteMessages.length; messageIndex++) {
-      await writeLine(serializedMessageLine(rewriteMessages[messageIndex]));
+    if (diskMessages < droppedHead) throw new Error(`session rewrite would drop ${droppedHead - diskMessages} persisted messages`);
+    for (let logical = Math.max(diskMessages, droppedHead); logical < rewriteTotal; logical++) {
+      await writeLine(serializedMessageLine(rewriteMessages[logical - droppedHead]));
     }
     for (const entry of rewriteUsage) await writeLine(JSON.stringify(entry));
   } finally {
@@ -1400,8 +1610,9 @@ function readFileLinesSync(targetPath, onLine) {
   }
 }
 
-function writeSessionRewriteStreamingSync(targetFile, staging, header, rewriteMessages, rewriteUsage, flushedCount) {
+function writeSessionRewriteStreamingSync(targetFile, staging, header, rewriteMessages, rewriteUsage, flushedCount, droppedHead = 0) {
   const block = paddedHeader(header);
+  const rewriteTotal = droppedHead + rewriteMessages.length;
   const out = fs.openSync(staging, "w", 0o600);
   const writeLine = (line) => {
     fs.writeSync(out, line);
@@ -1409,17 +1620,26 @@ function writeSessionRewriteStreamingSync(targetFile, staging, header, rewriteMe
   };
   try {
     fs.writeSync(out, block.text);
-    let messageIndex = 0;
-    const needsDiskLines = rewriteMessages.slice(0, flushedCount).some((message) => memoryTrimmedMessages.has(message));
+    let diskMessages = 0;
+    const memoryFlushedCount = Math.max(0, Math.min(rewriteMessages.length, flushedCount - droppedHead));
+    const needsDiskLines = droppedHead > 0 || rewriteMessages.slice(0, memoryFlushedCount).some((message) => memoryTrimmedMessages.has(message));
     if (needsDiskLines) {
       readFileLinesSync(targetFile, (line) => {
         if (!line.startsWith('{"type":"message"')) return;
-        const index = messageIndex++;
-        if (index >= rewriteMessages.length) return;
-        writeLine(rewriteMessageLine(line, rewriteMessages[index], index, flushedCount));
+        const index = diskMessages++;
+        if (index < droppedHead) {
+          writeLine(line);
+          return;
+        }
+        const memoryIndex = index - droppedHead;
+        if (memoryIndex >= rewriteMessages.length) return;
+        writeLine(rewriteMessageLine(line, rewriteMessages[memoryIndex], index, flushedCount));
       });
     }
-    for (; messageIndex < rewriteMessages.length; messageIndex++) writeLine(serializedMessageLine(rewriteMessages[messageIndex]));
+    if (diskMessages < droppedHead) throw new Error(`session rewrite would drop ${droppedHead - diskMessages} persisted messages`);
+    for (let logical = Math.max(diskMessages, droppedHead); logical < rewriteTotal; logical++) {
+      writeLine(serializedMessageLine(rewriteMessages[logical - droppedHead]));
+    }
     for (const entry of rewriteUsage) writeLine(JSON.stringify(entry));
   } finally {
     try {
@@ -1427,6 +1647,36 @@ function writeSessionRewriteStreamingSync(targetFile, staging, header, rewriteMe
     } catch {}
   }
   return { block, bytes: fs.statSync(staging).size };
+}
+
+/** Reads the first `count` persisted message rows without hydrating usage rows or the header. */
+async function readPersistedMessageHead(file, count, { trim = false } = {}) {
+  const out = [];
+  if (!file || count <= 0) return out;
+  await readSessionJsonlStream(file, async (line) => {
+    if (out.length >= count || !line.startsWith('{"type":"message"')) return;
+    try {
+      const parsed = JSON.parse(line);
+      if (parsed?.type !== "message" || !parsed.message) return;
+      if (trim) await trimMessageForMemory(parsed.message);
+      out.push(parsed.message);
+    } catch {}
+  });
+  return out;
+}
+
+/** Rare full-fidelity rehydration for clone: every persisted row comes back from disk, so memory trimming can never crop the clone. */
+async function rehydratePersistedMessages() {
+  const persisted = Math.min(flushed?.messages ?? 0, totalMessageCount());
+  if (!persisted) {
+    droppedHeadCount = 0;
+    return;
+  }
+  const disk = await readPersistedMessageHead(sessionFile, persisted);
+  if (disk.length !== persisted) throw new Error(`session file only yielded ${disk.length} of ${persisted} persisted messages`);
+  const suffix = messages.slice(Math.max(0, persisted - droppedHeadCount));
+  messages = [...disk, ...suffix];
+  droppedHeadCount = 0;
 }
 
 async function loadExternalSession(targetPath) {
@@ -1521,6 +1771,11 @@ async function loadExternalSession(targetPath) {
   if (isAntigravityAcp() && nativeThreadId) {
     reconcileAgyTranscript(loadedMessages, nativeThreadId, readEdits(targetPath));
   }
+  droppedHeadCount = 0;
+  activeMemoryTurn = undefined;
+  resetMessageAccounting(loadedMessages);
+  if (typeof header?.firstMessage === "string") sessionFirstMessage = header.firstMessage;
+  if (header?.created !== undefined) sessionCreatedAt = header.created;
   messages = loadedMessages;
   // The file already holds what was loaded: appends continue from there, and
   // the next structural header difference (a Pi header, a driver switch) falls
@@ -1535,7 +1790,9 @@ async function loadExternalSession(targetPath) {
   if (messagesDirty || loadedMessages.length !== diskMessageCount) {
     await saveExternalSession();
   } else if (loadedMessages.length) {
-    scheduleTrimPersistedMessages(loadedMessages.length);
+    const dropped = dropPersistedMemoryHead();
+    if (dropped >= 256) collectBulkLoadGarbage();
+    scheduleTrimPersistedMessages(flushed?.messages ?? loadedMessages.length);
   }
 }
 
@@ -1822,7 +2079,8 @@ async function runSingleTurn(promptText, images, turnEpoch, emitTurn) {
   }
 
   const userMsg = { role: "user", content: [{ type: "text", text: promptText }, ...images], timestamp: Date.now() };
-  messages.push(userMsg);
+  beginMemoryTurn(turnEpoch);
+  appendSessionMessage(userMsg);
   // Assign `sessionFile` and write the session file BEFORE emitting `agent_start` / `message_end`,
   // so `get_state` and session scans immediately see `sessionFile` even if the user switches right away.
   if (sessionEpoch === turnEpoch) await saveExternalSession().catch(() => undefined);
@@ -1846,7 +2104,8 @@ async function runSingleTurn(promptText, images, turnEpoch, emitTurn) {
       errorMessage: errText,
       timestamp: Date.now(),
     };
-    if (sessionEpoch === turnEpoch) messages.push(errMsg);
+    if (sessionEpoch === turnEpoch) appendSessionMessage(errMsg);
+    endMemoryTurn(turnEpoch);
     if (sessionEpoch === turnEpoch) await saveExternalSession().catch(() => undefined);
     emitTurn({ type: "message_start", message: { ...errMsg, stopReason: "pending" } });
     emitTurn({ type: "message_end", message: errMsg });
@@ -1881,13 +2140,14 @@ async function runSingleTurn(promptText, images, turnEpoch, emitTurn) {
         errorMessage: err instanceof Error ? err.message : String(err),
         timestamp: Date.now(),
       };
-      if (sessionEpoch === turnEpoch) messages.push(errMsg);
+      if (sessionEpoch === turnEpoch) appendSessionMessage(errMsg);
       emitTurn({ type: "message_start", message: { ...errMsg, stopReason: "pending" } });
       emitTurn({ type: "message_end", message: errMsg });
     }
     emitTurn({ type: "turn_end" });
   }
 
+  endMemoryTurn(turnEpoch);
   if (sessionEpoch === turnEpoch) await saveExternalSession().catch(() => undefined);
   emitTurn({ type: "agent_end", willRetry: false });
   return "done";
@@ -1895,8 +2155,9 @@ async function runSingleTurn(promptText, images, turnEpoch, emitTurn) {
 
 function insertTurnUser(content) {
   liveTurnStream?.checkpoint({ keepOpenTools: true, startNextTurn: false });
+  if (!activeMemoryTurn) beginMemoryTurn(sessionEpoch);
   const message = { role: "user", content, timestamp: Date.now() };
-  messages.push(message);
+  appendSessionMessage(message);
   saveExternalSessionSoon();
   emit({ type: "message_start", message });
   emit({ type: "message_end", message });
@@ -1908,6 +2169,7 @@ function appendMemoryBoundedText(current, delta, limit = MEMORY_TOOL_OUTPUT_CHAR
 }
 
 function makeTurnStreamHelper(turnEpoch = sessionEpoch, { turnStart = false } = {}) {
+  if (turnStart) beginMemoryTurn(turnEpoch);
   const emitTurn = (record) => {
     if (sessionEpoch === turnEpoch) emit(record);
   };
@@ -1925,9 +2187,9 @@ function makeTurnStreamHelper(turnEpoch = sessionEpoch, { turnStart = false } = 
   const unpersistedToolCalls = new Set();
   const pendingResults = [];
   const commitAssistant = (assistant) => {
-    messages.push(assistant);
+    appendSessionMessage(assistant);
     unpersistedToolCalls.clear();
-    for (const result of pendingResults) messages.push(result);
+    for (const result of pendingResults) appendSessionMessage(result);
     pendingResults.length = 0;
     addInto(sessionUsage, fromUsage(assistant.usage));
   };
@@ -2202,7 +2464,7 @@ function makeTurnStreamHelper(turnEpoch = sessionEpoch, { turnStart = false } = 
         if (unpersistedToolCalls.has(id)) pendingResults.push(toolMsg);
         else {
           clearStaleBackgroundTools(messages, id);
-          messages.push(toolMsg);
+          appendSessionMessage(toolMsg);
           saveExternalSessionSoon();
         }
       }
@@ -2325,6 +2587,7 @@ function makeTurnStreamHelper(turnEpoch = sessionEpoch, { turnStart = false } = 
         recordUsageEntry(usage, "turn");
       }
       startTurn = false;
+      endMemoryTurn(turnEpoch);
       emitTurn({ type: "turn_end" });
     },
   };
@@ -6773,6 +7036,22 @@ async function changeSession(apply) {
   }
 }
 
+function memoryTailMeta(result, tailLength) {
+  return {
+    ...result,
+    startIndex: (result.startIndex || 0) + droppedHeadCount,
+    truncatedHead: droppedHeadCount > 0 || result.truncatedHead === true,
+    totalMessages: tailLength + droppedHeadCount,
+  };
+}
+
+async function logicalMessagesSnapshot() {
+  const tail = liveTurnStream?.snapshotMessages() ?? messages;
+  if (!droppedHeadCount) return tail;
+  const head = await readPersistedMessageHead(sessionFile, droppedHeadCount, { trim: true });
+  return [...head, ...tail];
+}
+
 async function handleCommand(cmd) {
   switch (cmd.type) {
     case "get_state":
@@ -6787,7 +7066,7 @@ async function handleCommand(cmd) {
         sessionId,
         sessionName,
         autoCompactionEnabled,
-        messageCount: messages.length,
+        messageCount: totalMessageCount(),
         pendingMessageCount: queuedSteering.length + queuedFollowUp.length,
         modelConfigs: sessionModelConfigs,
         ...(driver === "acp" ? { promptCapabilities: { image: acpPromptImage === true } } : {}),
@@ -6862,15 +7141,29 @@ async function handleCommand(cmd) {
       return { ready: true, modelsCount: availableModels.length };
     }
     case "get_messages": {
-      const all = liveTurnStream?.snapshotMessages() ?? messages;
-      return cmd.tailTurns !== undefined ? tailMessagesByTurns(all, cmd.tailTurns) : tailMessagesAtTurnBoundary(all, cmd.tailMessages);
+      const tail = liveTurnStream?.snapshotMessages() ?? messages;
+      if (cmd.tailTurns !== undefined) {
+        if (!droppedHeadCount) return tailMessagesByTurns(tail, cmd.tailTurns);
+        const local = tailMessagesByTurnsCovered(tail, cmd.tailTurns);
+        const startsOnBoundary = local.startIndex > 0 || (tail.length > 0 && isCanonicalTurnBoundary(tail, 0));
+        if (local.covered && startsOnBoundary) return memoryTailMeta(local, tail.length);
+        const all = await logicalMessagesSnapshot();
+        return tailMessagesByTurns(all, cmd.tailTurns);
+      }
+      if (cmd.tailMessages === undefined) return { messages: await logicalMessagesSnapshot() };
+      const local = tailMessagesAtTurnBoundary(tail, cmd.tailMessages);
+      if (!droppedHeadCount) return local;
+      const requested = Math.max(1, Math.floor(cmd.tailMessages));
+      const localStart = tail.length - local.messages.length;
+      const startsOnBoundary = localStart > 0 || (tail.length > 0 && isCanonicalTurnBoundary(tail, 0));
+      if (requested < tail.length && startsOnBoundary) {
+        return memoryTailMeta({ ...local, startIndex: tail.length - local.messages.length }, tail.length);
+      }
+      return tailMessagesAtTurnBoundary(await logicalMessagesSnapshot(), cmd.tailMessages);
     }
     case "get_commands":
       return { commands: agentCommands };
     case "get_session_stats": {
-      const userCount = messages.filter((m) => m.role === "user").length;
-      const assistantCount = messages.filter((m) => m.role === "assistant").length;
-      const toolResults = messages.filter((m) => m.role === "toolResult").length;
       // What is in context is what the engine said the last request held — never
       // the session's running total, which only grows. An engine that says
       // neither (Codex) gets no figure rather than a wrong one.
@@ -6883,11 +7176,11 @@ async function handleCommand(cmd) {
       return {
         sessionFile,
         sessionId,
-        userMessages: userCount,
-        assistantMessages: assistantCount,
-        toolCalls: toolResults,
-        toolResults,
-        totalMessages: messages.length,
+        userMessages: messageCounts.userMessages,
+        assistantMessages: messageCounts.assistantMessages,
+        toolCalls: messageCounts.toolCalls,
+        toolResults: messageCounts.toolResults,
+        totalMessages: messageCounts.totalMessages,
         tokens: { input: sessionUsage.input, output: sessionUsage.output, cacheRead: sessionUsage.cacheRead, cacheWrite: sessionUsage.cacheWrite, total },
         cost: sessionUsage.cost,
         // Tokens without a cost: the engine names none, so there is none to show.
@@ -6962,6 +7255,9 @@ async function handleCommand(cmd) {
     case "new_session":
       await changeSession(async () => {
         messages = [];
+        droppedHeadCount = 0;
+        activeMemoryTurn = undefined;
+        resetMessageAccounting([]);
         sessionId = crypto.randomUUID();
         sessionFile = undefined;
         sessionName = undefined;
@@ -6980,6 +7276,8 @@ async function handleCommand(cmd) {
       return { cancelled: false };
     case "clone":
       await changeSession(async () => {
+        await rehydratePersistedMessages();
+        activeMemoryTurn = undefined;
         sessionId = crypto.randomUUID();
         sessionFile = undefined;
         nativeThreadId = undefined;
@@ -7078,14 +7376,23 @@ async function handleCommand(cmd) {
       if (driver === "acp") void pushAcpMode();
       return { mode: runtimeMode };
     case "get_last_assistant_text": {
-      for (let i = messages.length - 1; i >= 0; i--) {
-        if (messages[i].role === "assistant" && Array.isArray(messages[i].content)) {
-          const text = messages[i].content
-            .filter((b) => b.type === "text")
-            .map((b) => b.text)
-            .join("\n");
-          if (text) return { text };
+      const findLastText = (list) => {
+        for (let i = list.length - 1; i >= 0; i--) {
+          if (list[i].role === "assistant" && Array.isArray(list[i].content)) {
+            const text = list[i].content
+              .filter((b) => b.type === "text")
+              .map((b) => b.text)
+              .join("\n");
+            if (text) return text;
+          }
         }
+        return undefined;
+      };
+      const memoryText = findLastText(messages);
+      if (memoryText) return { text: memoryText };
+      if (droppedHeadCount) {
+        const diskText = findLastText(await logicalMessagesSnapshot());
+        if (diskText) return { text: diskText };
       }
       return { text: null };
     }
@@ -7116,7 +7423,7 @@ async function handleCommand(cmd) {
         });
         child.on("close", (code) => {
           const bashMsg = { role: "bashExecution", command: String(cmd.command || ""), output: out, exitCode: code ?? 0, cancelled: false, truncated, timestamp: Date.now() };
-          if (!cmd.excludeFromContext) messages.push(bashMsg);
+          if (!cmd.excludeFromContext) appendSessionMessage(bashMsg);
           resolve({ output: out, exitCode: code ?? 0, cancelled: false, truncated });
         });
       });
@@ -7158,7 +7465,7 @@ function injectDaemonMediaBlock(block) {
     turnStart: true,
     timestamp: Date.now(),
   };
-  messages.push(assistantMsg);
+  appendSessionMessage(assistantMsg);
   saveExternalSessionSoon();
   emit({ type: "message_start", message: { ...assistantMsg, content: [], stopReason: "pending" } });
   emit({ type: "message_update", usage: zeroUsage, assistantMessageEvent: { type: "media_block", contentIndex: 0, block } });

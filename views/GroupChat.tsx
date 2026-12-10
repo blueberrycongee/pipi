@@ -1,12 +1,13 @@
-import { cleanup, computed, effect, keymap, platform, Scroll, signal, Text, untracked, View } from "nsh";
-import type { InputRef, PressEvent, ScrollRef, ViewRef } from "nsh";
+import { cleanup, computed, effect, keymap, Scroll, signal, Text, untracked, View, type Signal } from "nsh";
+import type { InputRef, ScrollEvent, ScrollRef } from "nsh";
 import { Input } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 import { activeLanguage, tf, tr } from "../lib/i18n";
-import { paneTopInset, pipBubbleCaps, SMS_USER_BUBBLE_CAPS, topVeilHeight } from "../lib/layout";
+import { compactLayout, paneTopInset, pipBubbleCaps, SMS_USER_BUBBLE_CAPS, TITLE_BAR_HEIGHT, titleBarArea, titleBarRightPadding, topVeilHeight } from "../lib/layout";
 import { basename, conversationTime, isSameLocalDay, validTimestamp } from "../lib/format";
 import { resolveMediaTarget, type FileAttachment, type MediaItem } from "../lib/media";
 import { glassDuringResize } from "../lib/resize";
+import { transcriptMask } from "../lib/scroll-mask";
 import type { DaemonSession, GroupMessage, GroupRecord } from "../pi/daemon";
 import {
   currentView,
@@ -20,15 +21,16 @@ import {
 } from "../store/app";
 import { backend } from "../store/backend";
 import { groupById } from "../store/groups";
-import { closeSplit, focusedPane, isSplitOpen } from "../store/split";
+import { closeSplit, focusedPane, isSplitOpen, splitSide, toggleSplitView } from "../store/split";
 import { setSidebarOpen, sidebarOpen } from "../store/prefs";
 import { enableLiveRowEntrance, LayerActive, seedRowsSeen } from "../ui/motion";
 import { IconButton } from "../ui/Button";
-import { Icon } from "../ui/Icon";
-import { POPUP, PLATFORM_GLASS_REGULAR, GLASS_ISLAND_SURFACE, GLASS_ISLAND_STYLE, GLASS_ISLAND_INTERACTIVE, GLASS_REGULAR, WALLPAPER_FROST, PRESS, FOCUS_RING } from "../ui/styles";
+import { Icon, type IconName } from "../ui/Icon";
+import { POPUP, PLATFORM_GLASS_REGULAR, GLASS_ISLAND_SURFACE, GLASS_ISLAND_STYLE, GLASS_ISLAND_INTERACTIVE, GLASS_REGULAR, WALLPAPER_FROST, PRESS, PRESS_SCALE, FOCUS_RING } from "../ui/styles";
 import { uiHeight, uiType, bubbleType, bubbleLeading } from "../ui/typography";
 import { tip } from "../ui/Tip";
-import { HeaderBand } from "./Wallpaper";
+import { HEADER_BAND, HeaderBand } from "./Wallpaper";
+import { footOf, ScrollToBottomPill } from "./chat-scroll";
 import { Composer, type ComposerStore } from "./Composer";
 import { GroupAvatar, type GroupMemberRef } from "./GroupAvatar";
 import { PersonaAvatar } from "./PersonaAvatar";
@@ -106,29 +108,34 @@ function sameCluster(a: GroupMessage | undefined, b: GroupMessage | undefined) {
 }
 
 
-function GlassCircle(props: { testID?: string; icon: "sidebar" | "info" | "x"; label: string; shortcut?: string; onPress: () => void }) {
+function GlassCircle(props: { testID?: string; icon: IconName; label: string; shortcut?: string; active?: boolean; onPress: () => void }) {
   return (
     <View
       testID={props.testID}
       role="button"
       accessibilityLabel={props.label}
       desktop={{ windowDrag: false }}
-      class={`pointer-events-auto size-9 items-center justify-center overflow-hidden rounded-full ${GLASS_ISLAND_SURFACE} ${PRESS} ${FOCUS_RING} ${GLASS_ISLAND_INTERACTIVE}`}
+      class={`pointer-events-auto size-9 items-center justify-center overflow-hidden rounded-full ${GLASS_ISLAND_SURFACE} ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} ${GLASS_ISLAND_INTERACTIVE}`}
       style={glassDuringResize(GLASS_ISLAND_STYLE)}
       tooltip={tip(props.label, props.shortcut, "bottom")}
       onPress={props.onPress}
     >
-      <Icon name={props.icon} size={props.icon === "sidebar" ? 17 : 16} tone="foreground" />
+      <Icon name={props.icon} size={18} tone={props.active ? "brand-text" : "foreground"} />
     </View>
   );
 }
 
-function GroupHeaderIdentity(props: { groupId: string; isSplit?: boolean; onPress: () => void }) {
+function GroupHeaderIdentity(props: { groupId: string; isSplit?: boolean; onPress: () => void; onHoverChange?: (hovered: boolean) => void }) {
   const group = () => groupById(props.groupId);
   const focused = () => focusedPane() === "split";
   return (
     <View class="pointer-events-none absolute inset-x-0 z-40 items-center" style={{ top: paneTopInset() + 4 }}>
-      <View class="pointer-events-auto items-center gap-1.5" desktop={{ windowDrag: false }}>
+      <View
+        class="pointer-events-auto items-center gap-1.5"
+        desktop={{ windowDrag: false }}
+        onMouseEnter={() => props.onHoverChange?.(true)}
+        onMouseLeave={() => props.onHoverChange?.(false)}
+      >
         <View class="size-[52px] items-center justify-center overflow-hidden">
           <GroupAvatar testID="group-avatar" members={memberRefs(groupMembers(group()))} size={52} />
         </View>
@@ -160,7 +167,7 @@ function GroupUserBubble(props: {
   const [outer, inner] = SMS_USER_BUBBLE_CAPS;
   return (
     <View class={`${outer} justify-end`}>
-      <View class={inner}>
+      <View class={`${inner} items-end`}>
         <SmsOutgoingBubble
           testID="group-user-bubble"
           rowId={() => props.message.id}
@@ -169,7 +176,9 @@ function GroupUserBubble(props: {
           surface={props.throwSurface}
           selectable
         >
-          <Text class={`${bubbleType()} ${bubbleLeading()} text-brand-foreground`}>{props.message.text}</Text>
+          <View>
+            <Text class={`${bubbleType()} text-brand-foreground`}>{props.message.text}</Text>
+          </View>
         </SmsOutgoingBubble>
       </View>
     </View>
@@ -305,7 +314,7 @@ function GroupTypingRow(props: { groupId: string; surfaceActive: () => boolean }
   );
 }
 
-function GroupDrawerContent(props: { groupId: string; close: () => void }) {
+function GroupDrawerContent(props: { groupId: string; close: () => void; renameFocusTick: Signal<number> }) {
   const group = () => groupById(props.groupId);
   const agents = computed(() => groupMembers(group()));
   const defaultPersonaId = computed(() => group()?.defaultPersonaId ?? group()?.memberPersonaIds[0] ?? "");
@@ -319,6 +328,16 @@ function GroupDrawerContent(props: { groupId: string; close: () => void }) {
 
   effect(() => {
     if (agents().length <= 2 && removeMode()) removeMode.set(false);
+  });
+
+  effect(() => {
+    const tick = props.renameFocusTick();
+    if (!tick) return;
+    const timer = setTimeout(() => {
+      nameInput()?.focus();
+      if (props.renameFocusTick() === tick) props.renameFocusTick.set(0);
+    }, 0);
+    cleanup(() => clearTimeout(timer));
   });
 
   const commitRename = async () => {
@@ -523,6 +542,9 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
   const composerHeight = signal(0);
   const mentionIndex = signal(0);
   const error = signal("");
+  const nearBottom = signal(true);
+  const distanceFromEnd = signal(0);
+  const renameFocusTick = signal(0);
   const prose = allocateProseConversation();
   const throwSurface = createSmsThrowSurface(`group:${props.groupId}:${splitPane ? "split" : "primary"}`);
   cleanup(() => {
@@ -533,7 +555,7 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
     message.role === "user" ? [message.id] : [message.id, ...pipBubbleRows({ id: message.id, text: message.text, at: message.at }, prose).map((row) => row.id)],
   ));
   let scroller: ScrollRef | undefined;
-  let composerInput: InputRef | undefined;
+  let followAfterSend = false;
 
   effect(() => {
     const current = group();
@@ -548,6 +570,8 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
   const responding = computed(() => Boolean(group()?.respondingPersonaId));
   const contentWidth = computed(() => Math.max(0, paneWidth() - 48));
   const docked = computed(() => drawerOpen() && !splitPane && paneWidth() >= 820);
+  const foot = computed(() => footOf(composerHeight(), true), { equals: (a, b) => a.end === b.end && a.edge === b.edge });
+  const transcriptMaskImage = computed(() => transcriptMask(paneHeight(), topVeilHeight(true), foot().edge, !HEADER_BAND));
 
   effect(() => {
     setThrowPaneSize(paneWidth(), paneHeight(), throwSurface, 24);
@@ -577,7 +601,9 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
       }
       waveRows = rows;
     });
-    scrollEnd(true);
+    const shouldFollow = untracked(nearBottom) || followAfterSend;
+    followAfterSend = false;
+    if (shouldFollow) scrollEnd(true);
   });
 
   const composerText = signal("");
@@ -609,6 +635,7 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
     if (sending()) return;
     error.set("");
     sending.set(true);
+    followAfterSend = true;
     const mentions = parseMentions(body, groupMembers(untracked(group)));
     const before = new Set(untracked(visibleMessages).map((message) => message.id));
     try {
@@ -624,6 +651,7 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
       clearComposer();
       scrollEnd(true);
     } catch (cause) {
+      followAfterSend = false;
       error.set(cause instanceof Error ? cause.message : String(cause));
     } finally {
       sending.set(false);
@@ -691,11 +719,11 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
     const member = groupMembers(untracked(group)).find((candidate) => candidate.personaId === personaId);
     if (!member) return;
     composerText.update((text) => text.replace(/@([^\s@]*)$/, `@${member.title} `));
-    composerInput?.focus();
+    composerStore.requestFocus();
   };
   effect(() => {
     if (!mentionOpen()) return;
-    cleanup(keymap.bind("escape", () => composerInput?.focus(), { when: "always" }));
+    cleanup(keymap.bind("escape", () => composerStore.requestFocus(), { when: "always" }));
   });
 
   const toggleDrawer = () => drawerOpen.set(!untracked(drawerOpen));
@@ -716,7 +744,7 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
         label: tr("Rename…", "重命名…"),
         onSelect: () => {
           drawerOpen.set(true);
-          queueMicrotask(() => composerInput?.focus());
+          renameFocusTick.update((tick) => tick + 1);
         },
       },
       { type: "separator" },
@@ -767,7 +795,14 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
       }}
       testID="group-transcript"
       class="min-h-0 flex-1"
-      onScroll={(e) => noteThrowScrollMetrics(e.offset.y, e.contentSize.height, e.size.height, throwSurface)}
+      style={{ maskImage: transcriptMaskImage() }}
+      scrollEventThrottle={16}
+      onScroll={(e: ScrollEvent) => {
+        noteThrowScrollMetrics(e.offset.y, e.contentSize.height, e.size.height, throwSurface);
+        const distance = Math.max(0, e.contentSize.height - (e.offset.y + e.size.height));
+        distanceFromEnd.set(distance);
+        nearBottom.set(distance <= 80);
+      }}
       contentClass="grow"
       contentStyle={{
         paddingTop: topVeilHeight(true) + paneTopInset(),
@@ -800,29 +835,88 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
     </Scroll>
   );
 
+  const isLeftmostPane = computed(() => {
+    if (!isSplitOpen()) return !splitPane;
+    return splitSide() === "left" ? splitPane : !splitPane;
+  });
+  const isRightmostPane = computed(() => {
+    if (!isSplitOpen()) return !splitPane;
+    return splitSide() === "right" ? splitPane : !splitPane;
+  });
+  const leftInset = computed(() => {
+    if (!isLeftmostPane()) return 12;
+    if (!sidebarOpen() || compactLayout()) {
+      const lights = titleBarArea().left;
+      return lights ? lights + 12 : 12;
+    }
+    return 12;
+  });
+  const rightInset = computed(() => (isRightmostPane() ? titleBarRightPadding(titleBarArea().right, 12, 0) : 12));
+  const stripHovered = signal(false);
+  const identityHovered = signal(false);
+  const chromeHovered = computed(() => stripHovered() || identityHovered());
+  const framedByHeaderBand = computed(() => HEADER_BAND && Boolean(wallpaper()));
+  const hoverBarSurface = computed(() => {
+    if (!wallpaper()) return "bg-background/72 dark:bg-background/68";
+    return WALLPAPER_FROST ? "bg-background/52 dark:bg-background/46" : "bg-background";
+  });
+
   const header = (
     <View testID="group-top-chrome" desktop={{ windowDrag: true }} class="pointer-events-none absolute inset-x-0 top-0 z-40" style={{ height: topVeilHeight(true) + paneTopInset() }}>
+      <If when={!framedByHeaderBand()}>
+        <View
+          testID={chromeHovered() ? "group-top-chrome-hover-bar-active" : "group-top-chrome-hover-bar"}
+          class={`pointer-events-none absolute inset-x-0 top-0 border-b-[0.5px] border-hairline transition-opacity duration-180 ease-out-quint motion-reduce:transition-none ${hoverBarSurface()}`}
+          style={{
+            height: TITLE_BAR_HEIGHT + paneTopInset(),
+            opacity: chromeHovered() ? 1 : 0,
+            ...(wallpaper() && WALLPAPER_FROST ? glassDuringResize(GLASS_REGULAR) : undefined),
+          }}
+        />
+      </If>
       <HeaderBand show={Boolean(wallpaper())} height={topVeilHeight(true) + paneTopInset()} />
-      <GroupHeaderIdentity groupId={props.groupId} isSplit={splitPane} onPress={toggleDrawer} />
-      <View class="absolute inset-x-0 top-0 flex-row items-start justify-between px-4" style={{ paddingTop: paneTopInset() + 4 }}>
-        <View class="w-20 items-start">
-          <If when={!splitPane && !sidebarOpen()}>
-            <GlassCircle testID="group-sidebar-open" icon="sidebar" label={tr("Show Sidebar", "显示侧边栏")} shortcut="mod+b" onPress={() => setSidebarOpen(true)} />
-          </If>
-        </View>
-        <View class="flex-row items-center gap-2">
-          <GlassCircle testID="group-info-button" icon="info" label={tr("Group info", "群聊信息")} shortcut="mod+shift+i" onPress={toggleDrawer} />
-          <If when={splitPane}>
-            <GlassCircle testID="group-split-close" icon="x" label={tr("Close Split", "关闭分屏")} onPress={() => closeSplit()} />
-          </If>
+      <View
+        testID="group-top-chrome-strip"
+        desktop={{ windowDrag: true }}
+        class="pointer-events-auto absolute inset-x-0 top-0"
+        style={{ height: TITLE_BAR_HEIGHT + paneTopInset() }}
+        onMouseEnter={() => stripHovered.set(true)}
+        onMouseLeave={() => stripHovered.set(false)}
+      >
+        <View
+          class="absolute inset-x-0 top-0 flex-row items-start justify-between"
+          style={{ paddingTop: paneTopInset() + 4, paddingLeft: leftInset(), paddingRight: rightInset() }}
+        >
+          <View class="w-20 items-start">
+            <If when={!splitPane && isLeftmostPane() && !sidebarOpen()}>
+              <GlassCircle testID="group-sidebar-open" icon="sidebar" label={tr("Show Sidebar", "显示侧边栏")} shortcut="mod+b" onPress={() => setSidebarOpen(true)} />
+            </If>
+          </View>
+          <View class="flex-row items-center gap-2">
+            <If when={!splitPane}>
+              <GlassCircle
+                testID="group-split-toggle"
+                icon="split"
+                label={isSplitOpen() ? tr("Close Split View", "关闭分屏") : tr("Split View", "分屏对话")}
+                shortcut={"mod+\\"}
+                active={isSplitOpen()}
+                onPress={() => toggleSplitView("right")}
+              />
+            </If>
+            <GlassCircle testID="group-info-button" icon="info" label={tr("Group info", "群聊信息")} shortcut="mod+shift+i" active={drawerOpen()} onPress={toggleDrawer} />
+            <If when={splitPane}>
+              <GlassCircle testID="group-split-close" icon="x" label={tr("Close Split", "关闭分屏")} onPress={() => closeSplit()} />
+            </If>
+          </View>
         </View>
       </View>
+      <GroupHeaderIdentity groupId={props.groupId} isSplit={splitPane} onPress={toggleDrawer} onHoverChange={(hovered) => identityHovered.set(hovered)} />
     </View>
   );
 
   const mentionPopup = (
     <If when={mentionOpen()}>
-      <View class={`absolute bottom-full left-2 right-2 z-30 mb-2 overflow-hidden rounded-xl corner-squircle ${POPUP}`} style={glassDuringResize(PLATFORM_GLASS_REGULAR)}>
+      <View class={`pointer-events-auto absolute bottom-full left-2 right-2 z-30 mb-2 overflow-hidden rounded-xl corner-squircle ${POPUP}`} style={glassDuringResize(PLATFORM_GLASS_REGULAR)}>
         <Each of={mentionCandidates()} key={(member) => member.personaId}>
           {(memberRef, index) => {
             const member = memberRef();
@@ -873,7 +967,7 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
     </View>
   );
 
-  const drawerBody = () => <GroupDrawerContent groupId={props.groupId} close={() => drawerOpen.set(false)} />;
+  const drawerBody = () => <GroupDrawerContent groupId={props.groupId} close={() => drawerOpen.set(false)} renameFocusTick={renameFocusTick} />;
   const dockedDrawer = (
     <If when={docked()}>
       <View testID="group-info-drawer-docked" class="h-full w-[272px] shrink-0 border-l border-border bg-background">
@@ -910,6 +1004,14 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
         >
           <View class="relative min-w-0 flex-1">
             {transcript}
+            <ScrollToBottomPill
+              visible={renderedMessages().length > 0 && distanceFromEnd() > 200}
+              bottom={foot().end}
+              onPress={() => {
+                nearBottom.set(true);
+                scrollEnd(true);
+              }}
+            />
             {header}
             <PipThrowLayer surface={throwSurface} smsSlotOf={smsSlotOf} />
             {composerLayer}

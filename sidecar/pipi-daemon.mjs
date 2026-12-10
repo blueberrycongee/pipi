@@ -187,7 +187,7 @@ const config = {
 const MEMORY_IDLE_CLOSE_MS = positiveEnvNumber("PIPI_MEMORY_IDLE_CLOSE_MS", 5 * 60_000);
 const MEMORY_PINNED_BYTES = 4096;
 const MEMORY_READ_ACTIONS = new Set(["schema", "sql", "search", "list"]);
-const MEMORY_ACTIONS = new Set([...MEMORY_READ_ACTIONS, "remember", "forget"]);
+const MEMORY_ACTIONS = new Set([...MEMORY_READ_ACTIONS, "remember", "forget", "compact"]);
 
 let memoryModPromise;
 let memoryDb;
@@ -375,6 +375,30 @@ function invalidatePersonaMemoryState(personaId) {
   memoryPinnedRevision++;
 }
 
+let memoryChangedTimer;
+const pendingMemoryChanges = new Map(); // personaId -> reason; one lightweight frame per persona after 40 ms
+
+function scheduleMemoryChanged(personaId, reason) {
+  const pid = normalizePersonaId(personaId);
+  pendingMemoryChanges.set(pid, typeof reason === "string" && reason ? reason : "update");
+  if (memoryChangedTimer) return;
+  memoryChangedTimer = setTimeout(() => {
+    memoryChangedTimer = undefined;
+    const changes = [...pendingMemoryChanges.entries()];
+    pendingMemoryChanges.clear();
+    for (const [changedPersonaId, changeReason] of changes) {
+      const text = frameText({ type: "memory_changed", personaId: changedPersonaId, revision: memoryPinnedRevision, reason: changeReason });
+      for (const conn of controlClients) sendRaw(conn, text);
+    }
+  }, 40);
+  memoryChangedTimer.unref?.();
+}
+
+function memoryMutationCommitted(personaId, reason) {
+  memoryPinnedRevision++;
+  scheduleMemoryChanged(personaId, reason);
+}
+
 /**
  * Deletes a removed Super Agent's SQL memory after all already-enqueued index
  * work, so an in-flight transcript scan cannot reinsert rows after the purge.
@@ -390,11 +414,13 @@ async function purgePersonaMemoryStorage(personaId) {
       if (message.senderPersonaId === personaId && message.id) groupMessages.push({ groupId: group.id, id: message.id });
     }
   }
-  return enqueueMemoryWork(
+  const result = await enqueueMemoryWork(
     `purge persona ${personaId}`,
     () => withMemoryDb((db, mod) => mod.purgePersonaMemories(db, personaId, { groupMessages })),
     { strict: true },
   );
+  if (!result?.skipped) scheduleMemoryChanged(personaId, "purge");
+  return result;
 }
 
 function memoryIndexCandidates(caller) {
@@ -497,13 +523,13 @@ async function importPersonaMemoryBody(personaId, memoryBody) {
 }
 
 function memoryToolPersonaProject(caller, args) {
-  if (typeof args.project === "string" && args.project.trim()) return args.project.trim();
+  if (typeof args.project === "string" && args.project.trim()) return normalizeLocalPathInput(args.project, caller?.cwd);
   return undefined;
 }
 
 async function callMemoryTool(caller, args = {}) {
   const action = typeof args.action === "string" ? args.action.trim() : "";
-  if (!MEMORY_ACTIONS.has(action)) throw new Error('memory action must be one of "schema", "sql", "search", "list", "remember", "forget"');
+  if (!MEMORY_ACTIONS.has(action)) throw new Error('memory action must be one of "schema", "sql", "search", "list", "remember", "forget", "compact"');
   const personaId = memoryPersonaIdForCaller(caller, args.personaId);
   if (action === "sql" || action === "search") await primeMemoryIndex(caller);
   // Opening the memory panel must first fold any newly edited legacy MEMORY.md
@@ -557,26 +583,42 @@ async function callMemoryTool(caller, args = {}) {
       case "remember": {
         const scope = typeof args.scope === "string" && args.scope.trim() ? args.scope.trim() : undefined;
         const optional = (key, value) => (value === undefined ? {} : { [key]: value });
-        const memory = mod.rememberMemory(db, {
-          ...(typeof args.id === "string" && args.id.trim() ? { id: args.id.trim() } : {}),
-          title: args.title,
-          content: args.content,
+        const updating = typeof args.id === "string" && args.id.trim();
+        const project = memoryToolPersonaProject(caller, args) ?? (scope === "project" ? normalizeLocalPathInput(caller?.cwd) : undefined);
+        const write = mod.rememberMemory(db, {
+          ...(updating ? { id: args.id.trim() } : {}),
+          ...optional("title", args.title),
+          ...optional("content", args.content),
           ...optional("kind", args.kind),
           ...optional("scope", scope),
-          ...optional("project", memoryToolPersonaProject(caller, args) ?? (scope === "project" ? caller?.cwd : undefined)),
+          ...optional("project", project),
           ...optional("tags", args.tags),
           ...optional("pinned", args.pinned),
-          personaId,
-          sourceSessionId: caller?.id,
+          ...optional("dedupe", args.dedupe),
+          // A partial update/restore must not silently transfer ownership or
+          // overwrite the original provenance merely because the caller is the
+          // one pressing undo/pin in the control surface.
+          ...(updating && typeof args.personaId !== "string" ? {} : { personaId }),
+          ...(updating ? {} : { sourceSessionId: caller?.id }),
         });
-        memoryPinnedRevision++;
-        cachePinnedMemories(db, mod, personaId);
-        return { memory, personaId };
+        const memory = write.memory ?? write;
+        const ownerPersonaId = normalizePersonaId(memory.persona_id ?? personaId);
+        memoryMutationCommitted(ownerPersonaId, "remember");
+        cachePinnedMemories(db, mod, ownerPersonaId);
+        const result = { memory, personaId: ownerPersonaId };
+        for (const key of ["deduped", "replacedId", "similar"]) if (write[key] !== undefined) result[key] = write[key];
+        return result;
       }
       case "forget": {
         if (typeof args.id !== "string" || !args.id.trim()) throw new Error("memory forget requires id");
         const result = mod.forgetMemory(db, args.id.trim(), { hard: args.hard === true });
-        memoryPinnedRevision++;
+        memoryMutationCommitted(personaId, "forget");
+        cachePinnedMemories(db, mod, personaId);
+        return { ...result, personaId };
+      }
+      case "compact": {
+        const result = mod.compactMemories(db, { personaId });
+        memoryMutationCommitted(personaId, "compact");
         cachePinnedMemories(db, mod, personaId);
         return { ...result, personaId };
       }
@@ -631,7 +673,9 @@ function setMobileBetaGate(enabled) {
   else stopMeshClient();
 }
 
-if (config.mobileBeta) void ensureMeshClient().catch(() => undefined);
+// Mobile mesh startup is part of daemon boot (`main`), never module import:
+// tests and tools import this file for protocol helpers and must not acquire
+// network peers merely by loading it.
 
 // ── Shared Catalog Cache (cross-process & persisted on disk) ─────────────────
 //
@@ -5658,25 +5702,37 @@ function broadcastWechatStatus(status) {
   for (const conn of controlClients) send(conn, { type: "wechat_status", ...scopedWechatStatus(wechatStatusCache, conn) });
 }
 
-const weixinChannel = createWeixinChannel({
-  home,
-  baseUrl: process.env.PIPI_WEIXIN_BASE_URL || undefined,
-  cdnUrl: process.env.PIPI_WEIXIN_CDN_URL || undefined,
-  deliver: async (message) => {
-    const target = [...sessions.values()].find(
-      (s) => s.persona && (s.personaId || DEFAULT_PERSONA_ID) === message.personaId,
-    );
-    if (!target || typeof message.peerId !== "string" || !message.peerId) return;
-    const attachments = wechatAttachmentPlan(message.attachments);
-    const imageSupport = attachments?.images?.length ? await resolveImageSupport(target) : undefined;
-    await deliverMessage(target, message.text, `wechat:${message.peerId}`, attachments, imageSupport);
-  },
-  onStatusChange: (status) => broadcastWechatStatus(status),
-});
-weixinChannel.loadState().then(async () => {
-  broadcastWechatStatus(await weixinChannel.getStatus());
-  if (weixinChannel.getOutboundHook()) weixinChannel.startPolling();
-}).catch(() => {});
+let weixinChannel;
+
+/**
+ * Starts the channel only when the daemon itself boots. This module is also
+ * imported as a library for its WebSocket helpers; construction at module
+ * scope would otherwise read the operator's real channel state and open its
+ * long poll inside innocent importer processes.
+ */
+function initializeWeixinChannel() {
+  if (weixinChannel) return weixinChannel;
+  weixinChannel = createWeixinChannel({
+    home,
+    baseUrl: process.env.PIPI_WEIXIN_BASE_URL || undefined,
+    cdnUrl: process.env.PIPI_WEIXIN_CDN_URL || undefined,
+    deliver: async (message) => {
+      const target = [...sessions.values()].find(
+        (s) => s.persona && (s.personaId || DEFAULT_PERSONA_ID) === message.personaId,
+      );
+      if (!target || typeof message.peerId !== "string" || !message.peerId) return;
+      const attachments = wechatAttachmentPlan(message.attachments);
+      const imageSupport = attachments?.images?.length ? await resolveImageSupport(target) : undefined;
+      await deliverMessage(target, message.text, `wechat:${message.peerId}`, attachments, imageSupport);
+    },
+    onStatusChange: (status) => broadcastWechatStatus(status),
+  });
+  weixinChannel.loadState().then(async () => {
+    broadcastWechatStatus(await weixinChannel.getStatus());
+    if (weixinChannel.getOutboundHook()) weixinChannel.startPolling();
+  }).catch(() => {});
+  return weixinChannel;
+}
 
 /** What a caller may ask of a trigger: an agent never grants one more than it holds itself. */
 function triggerInput(caller, args, previous) {
@@ -5986,11 +6042,11 @@ const SESSION_TOOLS = [
   },
   {
     name: "memory",
-    description: "SQL-first long-term memory and indexed conversation/group history. Use schema to inspect the tables, list for paged structured memories plus stats, search for hybrid semantic-ish lookup, sql for one bounded read-only SELECT/WITH/EXPLAIN query, remember to create/update a structured memory, and forget to archive or hard-delete one.",
+    description: "SQL-first long-term memory and indexed conversation/group history. Use schema to inspect the tables, list for paged structured memories plus stats, search for hybrid semantic-ish lookup, sql for one bounded read-only SELECT/WITH/EXPLAIN query, remember to create/update a structured memory (id-only restores; id+pinned only toggles pinning), compact to soft-archive duplicate active rows without touching pinned rows, and forget to archive or hard-delete one.",
     inputSchema: {
       type: "object",
       properties: {
-        action: { type: "string", enum: ["schema", "sql", "search", "list", "remember", "forget"], description: "What to do." },
+        action: { type: "string", enum: ["schema", "sql", "search", "list", "remember", "forget", "compact"], description: "What to do." },
         query: { type: "string", description: "search: text to find across memories and indexed session/group messages; list: keyword filter over memory title/content/tags." },
         sql: { type: "string", description: "sql: exactly one read-only SELECT, WITH, EXPLAIN, or PRAGMA table_info statement." },
         params: { type: "array", description: "sql: optional positional bind parameters (null, string, finite number, or boolean)." },
@@ -6002,6 +6058,7 @@ const SESSION_TOOLS = [
         project: { type: "string", description: "Optional project path/key for project-scoped memories and searches." },
         tags: { type: "array", items: { type: "string" }, description: "remember: optional tags." },
         pinned: { type: "boolean", description: "remember: pin into future Super Agent openings (bounded to 4 KB total)." },
+        dedupe: { type: "boolean", description: "remember: set false to force a new row instead of merging high-confidence duplicates (default true)." },
         hard: { type: "boolean", description: "forget: permanently delete instead of the default soft archive." },
         personaId: { type: "string", description: "Optional Super Agent id; defaults to the calling session's owning Super Agent, then default." },
         limit: { type: "number", description: "search/sql/list row limit (bounded; list defaults to 100, maximum 500)." },
@@ -7394,8 +7451,15 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
       if (!caller.file || caller.editBlocked) throw new Error("No completed reply to the latest user message yet; send a new reply instead");
       const file = caller.file;
       const revision = caller.editRevision;
-      const snapshot = await daemonCommand(caller, "get_messages", {});
-      const message = editableMessage(snapshot?.messages || []);
+      let snapshot = await daemonCommand(caller, "get_messages", { tailTurns: 2 });
+      let message = editableMessage(snapshot?.messages || []);
+      if (!message && !(snapshot?.messages || []).some((item) => item.role === "user" && !backgroundDelivery(item))) {
+        const expanded = await daemonCommand(caller, "get_messages", { tailTurns: 8 });
+        if ((expanded?.messages?.length || 0) > (snapshot?.messages?.length || 0)) {
+          snapshot = expanded;
+          message = editableMessage(snapshot?.messages || []);
+        }
+      }
       if (!message || caller.file !== file || caller.editRevision !== revision || caller.editBlocked) throw new Error("No editable assistant message after the latest user message; send a new reply instead");
       const latest = snapshot.messages.at(-1);
       const entry = appendEdit(file, message, args.content, Date.now(), Math.max(latest?.timestamp || 0, message.timestamp + 1), snapshot.messages.findLast((item) => item.role === "user")?.timestamp);
@@ -11058,6 +11122,8 @@ async function main() {
   void freshLoginShellPath();
   await fsp.mkdir(home, { recursive: true });
   await loadRegistry();
+  initializeWeixinChannel();
+  if (config.mobileBeta) void ensureMeshClient().catch(() => undefined);
 
   const control = net.createServer((conn) => void controlConnection(conn));
   await new Promise((resolve, reject) => {

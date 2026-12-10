@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import {
   checkpointMemoryDb,
+  compactMemories,
   describeMemorySchema,
   detachString,
   forgetMemory,
@@ -190,7 +191,8 @@ test("listPinnedMemories returns compact injectable text within byte and row cap
   rememberMemory(db, { id: "global-pin", title: "Global preference", content: "Answer briefly.", scope: "global", pinned: 1 });
   rememberMemory(db, { id: "persona-pin", title: "Persona fact", content: "The user likes SQLite.", personaId: "pip", pinned: 1 });
   rememberMemory(db, { id: "project-pin", title: "Project decision", content: "pipi uses node:sqlite.", personaId: "pip", scope: "project", project: "/repo/pipi", kind: "decision", pinned: 1 });
-  rememberMemory(db, { id: "other-project", title: "Other decision", content: "must not leak", personaId: "pip", scope: "project", project: "/repo/other", pinned: 1 });
+  rememberMemory(db, { id: "other-project", title: "Other decision", content: "same-owner other project", personaId: "pip", scope: "project", project: "/repo/other", pinned: 1 });
+  rememberMemory(db, { id: "other-persona-project", title: "Other persona decision", content: "must not leak", personaId: "other", scope: "project", project: "/repo/pipi", pinned: 1 });
   rememberMemory(db, { id: "unpinned", title: "Unpinned", content: "not shown", personaId: "pip", pinned: 0 });
 
   const pinned = listPinnedMemories(db, "pip", { project: "/repo/pipi" });
@@ -200,11 +202,163 @@ test("listPinnedMemories returns compact injectable text within byte and row cap
   assert.match(pinned.text, /\[decision\] Project decision/);
   assert.doesNotMatch(pinned.text, /must not leak|not shown/);
 
+  const opening = listPinnedMemories(db, "pip");
+  assert.deepEqual(opening.memories.map((row) => row.id).sort(), ["global-pin", "other-project", "persona-pin", "project-pin"], "a projectless opening receives this persona's own explicitly pinned project memories");
+  assert.equal(opening.memories.some((row) => row.id === "other-persona-project"), false, "another persona's project pin never leaks");
+  assert.equal(listPinnedMemories(db, "other").memories.some((row) => row.id === "project-pin"), false, "another persona never receives pip's project pin");
+  assert.deepEqual(listPinnedMemories(db, "pip", { project: "/repo/pipi/" }).memories.map((row) => row.id).sort(), pinned.memories.map((row) => row.id).sort(), "trailing slashes are equivalent in project filters");
+
   const capped = listPinnedMemories(db, "pip", { project: "/repo/pipi", maxBytes: 72, limit: 2 });
   assert.ok(capped.bytes <= 72);
   assert.ok(capped.rowCount <= 2);
   assert.equal(capped.truncated, true);
   assert.equal(Buffer.byteLength(capped.text, "utf8"), capped.bytes);
+});
+
+test("searchMemory recalls compound Chinese across title/body and applies pinned, kind, source and recency weights", async (t) => {
+  const { home, db } = openTestDb(t);
+  const now = Date.now();
+  rememberMemory(db, {
+    id: "compound-target",
+    title: "记忆架构升级方案",
+    content: "置顶预算、混合检索和结构化记忆由这里统一约束。",
+    personaId: "pip",
+    scope: "project",
+    project: "/repo/pipi",
+    kind: "decision",
+    pinned: true,
+    dedupe: false,
+  });
+  rememberMemory(db, {
+    id: "compound-fresh-fact",
+    title: "普通笔记",
+    content: "置顶 记忆 架构 这些词散落在一条普通事实里。",
+    personaId: "pip",
+    kind: "fact",
+    dedupe: false,
+  });
+  db.prepare("UPDATE memories SET updated_at = ? WHERE id = ?").run(now - 120 * 24 * 60 * 60 * 1000, "compound-target");
+  db.prepare("UPDATE memories SET updated_at = ? WHERE id = ?").run(now, "compound-fresh-fact");
+
+  const compound = searchMemory(db, "置顶记忆架构", { personaId: "pip", includeMessages: false });
+  assert.equal(compound.mode, "and");
+  assert.equal(compound.results[0]?.id, "compound-target", JSON.stringify(compound.results));
+  assert.ok(compound.results.some((hit) => hit.id === "compound-fresh-fact"), "segmented compound terms can live in different fields");
+  assert.ok(compound.results[0].score > compound.results[1]?.score, "scores sort high-to-low");
+  assert.equal(compound.results[0].rank, compound.results[0].score);
+
+  const mixed = rememberMemory(db, {
+    id: "mixed-script",
+    title: "SQLite记忆边界",
+    content: "SQLite记忆 应该拆成 Latin 与中文两段检索。",
+    personaId: "pip",
+    dedupe: false,
+  });
+  assert.equal(searchMemory(db, "SQLite记忆", { personaId: "pip", includeMessages: false }).results[0]?.id, mixed.id);
+
+  rememberMemory(db, { id: "fresh-same", title: "decay probe", content: "same decay anchor", personaId: "pip", dedupe: false });
+  rememberMemory(db, { id: "old-same", title: "decay probe", content: "same decay anchor", personaId: "pip", dedupe: false });
+  db.prepare("UPDATE memories SET updated_at = ? WHERE id = ?").run(now, "fresh-same");
+  db.prepare("UPDATE memories SET updated_at = ? WHERE id = ?").run(now - 120 * 24 * 60 * 60 * 1000, "old-same");
+  const decay = searchMemory(db, "decay anchor", { personaId: "pip", includeMessages: false }).results.filter((hit) => ["fresh-same", "old-same"].includes(hit.id));
+  assert.deepEqual(decay.map((hit) => hit.id), ["fresh-same", "old-same"], "unpinned memories decay with age");
+
+  const file = path.join(home, "weights.jsonl");
+  writeLines(file, [
+    { type: "message", message: { role: "user", content: "source-weight-anchor", timestamp: now - 1000 } },
+    { type: "message", message: { role: "assistant", content: "source-weight-anchor", timestamp: now } },
+  ]);
+  await indexSessionTranscript(db, { sessionId: "weights", personaId: "pip", cwd: "/repo/pipi", filePath: file });
+  rememberMemory(db, { id: "source-memory", title: "source-weight-anchor", content: "source-weight-anchor", personaId: "pip", dedupe: false });
+  const weighted = searchMemory(db, "source-weight-anchor", { personaId: "pip" }).results;
+  assert.equal(weighted[0]?.id, "source-memory", "a same-aged structured memory outranks raw message流水");
+});
+
+test("rememberMemory normalizes project keys, supports partial pin/restore updates, and lightweight dedupe", (t) => {
+  const { db } = openTestDb(t);
+  const created = rememberMemory(db, {
+    title: "Project path",
+    content: "Path normalization probe",
+    scope: "project",
+    project: "/repo/pipi/",
+    personaId: "pip",
+    kind: "decision",
+    tags: ["path"],
+  });
+  assert.equal(created.project, "/repo/pipi");
+  assert.equal(rememberMemory(db, { title: "Empty project", content: "empty", project: "   ", dedupe: false }).project, null);
+
+  const pinOnly = rememberMemory(db, { id: created.id, pinned: true });
+  assert.equal(pinOnly.title, "Project path");
+  assert.equal(pinOnly.content, "Path normalization probe");
+  assert.equal(pinOnly.kind, "decision");
+  assert.equal(pinOnly.scope, "project");
+  assert.equal(pinOnly.pinned, 1);
+  const unpinOnly = rememberMemory(db, { id: created.id, pinned: false });
+  assert.equal(unpinOnly.pinned, 0);
+  forgetMemory(db, created.id);
+  assert.notEqual(db.prepare("SELECT archived_at FROM memories WHERE id = ?").get(created.id).archived_at, null);
+  const restored = rememberMemory(db, { id: created.id });
+  assert.equal(restored.archived_at, null);
+  assert.equal(restored.title, "Project path");
+  assert.equal(restored.pinned, 0);
+
+  const original = rememberMemory(db, {
+    title: "Tea preference",
+    content: "User likes jasmine tea",
+    personaId: "pip",
+    tags: ["tea"],
+    pinned: true,
+    dedupe: false,
+  });
+  const merged = rememberMemory(db, {
+    title: "  tea   preference ",
+    content: "User likes jasmine tea after meals",
+    personaId: "pip",
+    tags: ["drink"],
+  });
+  assert.equal(merged.id, original.id);
+  assert.equal(merged.memory.id, original.id);
+  assert.equal(merged.deduped, true);
+  assert.equal(merged.replacedId, original.id);
+  assert.equal(merged.pinned, 1, "dedupe merge never clears an existing pin");
+  assert.equal(merged.tags, "tea drink");
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM memories WHERE persona_id = 'pip' AND title LIKE '%preference%'").get().count, 1);
+
+  rememberMemory(db, { id: "similar-base", title: "alpha beta gamma", content: "one two three four", personaId: "pip", dedupe: false });
+  const hinted = rememberMemory(db, { title: "alpha beta delta", content: "one two three five", personaId: "pip" });
+  assert.notEqual(hinted.id, "similar-base");
+  assert.equal(hinted.deduped, undefined);
+  assert.equal(hinted.similar?.[0]?.id, "similar-base");
+  assert.ok(hinted.similar[0].score >= 0.6 && hinted.similar[0].score < 0.85);
+  const forced = rememberMemory(db, { title: "Tea preference", content: "User likes jasmine tea", personaId: "pip", dedupe: false });
+  assert.notEqual(forced.id, original.id);
+  assert.equal(forced.deduped, undefined);
+});
+
+test("compactMemories soft-archives duplicate active rows, keeps newest representatives, and never touches pinned rows", (t) => {
+  const { db } = openTestDb(t);
+  const base = { personaId: "pip", scope: "project", project: "/repo/pipi" };
+  rememberMemory(db, { id: "dup-old", title: "Release milestone", content: "shared release body", ...base, dedupe: false });
+  rememberMemory(db, { id: "dup-new", title: "Release milestone", content: "shared release body with the newest details", ...base, dedupe: false });
+  rememberMemory(db, { id: "dup-pinned", title: "Pinned invariant", content: "pinned shared invariant", ...base, pinned: true, dedupe: false });
+  rememberMemory(db, { id: "dup-unpinned", title: "Pinned invariant", content: "pinned shared invariant", ...base, dedupe: false });
+  rememberMemory(db, { id: "other-persona-dup-a", title: "Release milestone", content: "shared release body", personaId: "other", scope: "project", project: "/repo/pipi", dedupe: false });
+  rememberMemory(db, { id: "unique", title: "Unique", content: "different body", ...base, dedupe: false });
+  db.prepare("UPDATE memories SET updated_at = 100 WHERE id = 'dup-old'").run();
+  db.prepare("UPDATE memories SET updated_at = 200 WHERE id = 'dup-new'").run();
+
+  const result = compactMemories(db, { personaId: "pip" });
+  assert.deepEqual([...result.archivedIds].sort(), ["dup-old", "dup-unpinned"]);
+  assert.equal(result.archivedCount, 2);
+  assert.equal(result.keptCount, 2);
+  const rows = Object.fromEntries(db.prepare("SELECT id, archived_at, pinned FROM memories").all().map((row) => [row.id, row]));
+  assert.equal(rows["dup-new"].archived_at, null);
+  assert.equal(rows["dup-pinned"].archived_at, null, "pinned duplicates are immune");
+  assert.notEqual(rows["dup-old"].archived_at, null, "older duplicate is only soft-archived");
+  assert.notEqual(rows["dup-unpinned"].archived_at, null, "unpinned duplicate of a pinned row is archived");
+  assert.equal(rows["other-persona-dup-a"].archived_at, null, "persona-scoped compact does not touch another persona");
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM memories").get().count, 6, "compact never hard-deletes");
 });
 
 test("importLegacyMemoryMd imports useful MEMORY.md points once and skips boilerplate", (t) => {
@@ -272,7 +426,7 @@ test("listMemories filters, sorts, paginates, escapes LIKE terms, and reports pe
   const firstPage = listMemories(db, { personaId: "pip", limit: 2 });
   assert.equal(firstPage.total, 5);
   assert.deepEqual(firstPage.memories.map((row) => row.id), ["persona-own", "global-pin"], "pinned rows lead, newest first");
-  assert.deepEqual(firstPage.stats, { activeMemories: 5, pinnedMemories: 2, archivedMemories: 1, indexedSessions: 1, indexedMessages: 1 });
+  assert.deepEqual(firstPage.stats, { activeMemories: 5, pinnedMemories: 2, archivedMemories: 1, pinnedBytes: 145, pinnedBudgetBytes: 4096, indexedSessions: 1, indexedMessages: 1 });
   assert.deepEqual(
     Object.keys(firstPage.memories[0]).sort(),
     ["archived_at", "content", "created_at", "id", "kind", "persona_id", "pinned", "project", "scope", "source_session_id", "tags", "title", "updated_at"].sort(),
