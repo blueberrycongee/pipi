@@ -64,16 +64,16 @@ test("Super Agent and group lifecycle visual walkthrough", async () => {
 
   // Flow 1: Add a new Super Agent
   await app.press("id:sidebar-create");
-  await app.waitFor("id:create-option-blank");
-  await app.press("id:create-option-blank");
+  await app.waitFor("id:create-menu-agent");
+  await app.press("id:create-menu-agent");
   await app.waitFor("id:persona-create-form");
   await app.type("id:persona-name-input", "发布管家");
   await app.type("id:persona-description-input", "负责发版检查、CI 巡检与发布说明整理");
-  await app.press("id:persona-look-row");
-  await app.waitFor("id:persona-look-subview");
+  await app.press("id:persona-avatar-trigger");
+  await app.waitFor("id:persona-create-coat-picker");
   await app.press("id:persona-create-coat-shiba");
-  await app.press("id:create-submit");
-  await app.waitFor("id:persona-configure-main");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:persona-create-coat-picker") === 0);
   await app.wait(320);
   await app.screenshot(".nsh/shots/lifecycle-1-add-super-agent.png");
 
@@ -87,12 +87,14 @@ test("Super Agent and group lifecycle visual walkthrough", async () => {
 
   // Flow 2: Create a 3-member group
   await app.press("id:sidebar-create");
-  await app.waitFor("id:create-sheet");
+  await app.waitFor("id:create-menu-group");
+  await app.press("id:create-menu-group");
+  await app.waitFor("id:create-group-view");
   await app.press("id:create-option-agent-default");
   await app.press("id:create-option-agent-mobile");
   await app.press("id:create-option-agent-i18n");
   await app.waitFor("id:create-group-name-row");
-  expect(await app.value("id:create-group-name")).toBe("Pip、移动与多端、多语言工坊");
+  expect(app.texts()).toContain("Pip、移动与多端、多语言工坊");
   await app.wait(320);
   await app.screenshot(".nsh/shots/lifecycle-2-create-group.png");
 

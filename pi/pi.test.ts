@@ -2020,6 +2020,12 @@ test("DaemonClient routes attach-scoped replay only to the attaching stream whil
   expect(firstEvents.map((event) => event.type)).toEqual(["message_update"]);
   expect(secondEvents.map((event) => event.type)).toEqual(["agent_start", "message_start", "message_end", "message_update"]);
 
+  const before = written.length;
+  first.transport.write(`${JSON.stringify({ id: "c9", type: "get_state" })}\n`);
+  second.transport.write(`${JSON.stringify({ id: "c9", type: "get_state" })}\n`);
+  expect(JSON.parse(written[before])).toMatchObject({ type: "in", sessionId: "s1", streamId: firstReq.id });
+  expect(JSON.parse(written[before + 1])).toMatchObject({ type: "in", sessionId: "s1", streamId: secondReq.id });
+
   firstClient.close();
   secondClient.close();
 });

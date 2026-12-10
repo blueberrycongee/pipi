@@ -2040,6 +2040,7 @@ function buildSession(spec) {
     internalPending: new Map(),
     pendingDialogs: new Map(),
     pendingPrompts: new Set(),
+    commandRoutes: new Map(),
     pendingQueue: { steering: [], followUp: [] },
     liveReplay: [],
     liveReplayBytes: 0,
@@ -3492,6 +3493,7 @@ async function startProcess(session) {
       session.backgroundWatch = false;
       clearPendingDialogs(session, { notify: true });
       session.pendingPrompts?.clear();
+      session.commandRoutes?.clear();
       session.pendingQueue = { steering: [], followUp: [] };
       session.activity = undefined;
       const expected = session.exitExpected;
@@ -4230,6 +4232,13 @@ function handleChildRecord(session, line) {
   if (record?.type === "response" && typeof record.id === "string") {
     session.pendingPrompts?.delete(record.id);
   }
+  const commandRoute = record && typeof record.id === "string" ? session.commandRoutes?.get(record.id) : undefined;
+  const routedCommandRecord = commandRoute && (record.type === "response" || record.type === "bash_execution_update");
+  if (routedCommandRecord) {
+    if (record.type === "response") session.commandRoutes.delete(record.id);
+    record.id = commandRoute.originalId;
+    line = JSON.stringify(record);
+  }
   if (record && typeof record.id === "string" && record.id.startsWith(INTERNAL_PREFIX) && record.type === "response") {
     const pending = session.internalPending?.get(record.id);
     if (pending) {
@@ -4382,11 +4391,16 @@ function handleChildRecord(session, line) {
     observeRecord(session, record);
     rememberLiveRecord(session, line, record);
   }
-  const outFrame = annotateSync({ type: "out", sessionId: session.id, line }, syncEvent);
+  const scopedAttach = routedCommandRecord ? commandRoute.streamId : undefined;
+  const outFrame = annotateSync({ type: "out", sessionId: session.id, line, ...(scopedAttach ? { attachId: scopedAttach } : {}) }, syncEvent);
   const outText = frameText(outFrame);
-  const delta = OUT_BATCH_DELTA_TYPES.has(record?.type);
+  const delta = !routedCommandRecord && OUT_BATCH_DELTA_TYPES.has(record?.type);
   const meta = syncEvent ? { epoch: syncEvent.epoch, seq: syncEvent.seq, eventId: syncEvent.id } : undefined;
-  for (const conn of session.attached) deliverOutLine(conn, session.id, line, { delta, meta, text: outText });
+  if (routedCommandRecord) {
+    if (!commandRoute.conn.destroyed) deliverOutLine(commandRoute.conn, session.id, line, { delta, meta, text: outText });
+  } else {
+    for (const conn of session.attached) deliverOutLine(conn, session.id, line, { delta, meta, text: outText });
+  }
 }
 
 function observeRecord(session, record) {
@@ -5452,6 +5466,30 @@ function clientPromptRecord(line) {
   if (String(record.id ?? "").startsWith(INTERNAL_PREFIX)) return undefined;
   if (typeof record.message !== "string") return undefined;
   return record;
+}
+
+/**
+ * Every attached view's PiClient numbers its commands from c1. The daemon owes
+ * the engine one collision-free id namespace, and each response the one stream
+ * that asked for it; `streamId` is the attach-scoped id DaemonClient already
+ * uses for replay routing. Extension dialog answers are not commands: their id
+ * names the dialog and must pass through unchanged.
+ */
+let clientCommandRouteSeq = 0;
+function routeClientCommand(session, conn, streamId, line) {
+  let record;
+  try {
+    record = JSON.parse(line);
+  } catch {
+    return line;
+  }
+  if (!record || typeof record !== "object" || record.type === "extension_ui_response" || typeof record.id !== "string" || !record.id) return line;
+  if (record.id.startsWith(INTERNAL_PREFIX)) return line;
+  const routedId = `r_${++clientCommandRouteSeq}`;
+  session.commandRoutes ??= new Map();
+  session.commandRoutes.set(routedId, { conn, streamId, originalId: record.id });
+  record.id = routedId;
+  return JSON.stringify(record);
 }
 
 async function cacheDeferredPromptImages(input) {
@@ -9694,8 +9732,9 @@ async function controlOp(conn, msg) {
     case "in": {
       const session = sessions.get(msg.sessionId);
       if (session && typeof msg.line === "string") {
-        const line = clampModeLine(session, msg.line);
-        if (await deferClientPromptBehindGroup(session, conn, line)) return;
+        const clientLine = clampModeLine(session, msg.line);
+        if (await deferClientPromptBehindGroup(session, conn, clientLine)) return;
+        const line = routeClientCommand(session, conn, typeof msg.streamId === "string" ? msg.streamId : undefined, clientLine);
         observeWrite(session, line, conn);
         writeLine(session, line);
       }
@@ -11331,6 +11370,7 @@ async function loadRegistry() {
           internalPending: new Map(),
           pendingDialogs: new Map(),
           pendingPrompts: new Set(),
+          commandRoutes: new Map(),
           pendingQueue: { steering: [], followUp: [] },
           deliverQueue: [],
           lastAnswer: "",

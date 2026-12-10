@@ -7,10 +7,10 @@ import { clampPan, clampZoom, maxZoom, sampleBezier, stepZoom, toggleZoom, wheel
 import { glassDuringResize } from "../lib/resize";
 import { IconButton } from "../ui/Button";
 import { Icon } from "../ui/Icon";
-import { FOCUS_RING, GLASS_CONTROL_SURFACE, GLASS_PILL_SURFACE, PLATFORM_GLASS_CLEAR, PLATFORM_GLASS_REGULAR, PRESS, PRESS_SCALE } from "../ui/styles";
+import { FOCUS_RING, GLASS_PILL_SURFACE, PLATFORM_GLASS_CLEAR, PRESS, PRESS_SCALE } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { uiType } from "../ui/typography";
-import { zoomStageTopPadding } from "../ui/Zoom";
+import { LIGHTBOX_HUD_INTERACTIVE, LIGHTBOX_HUD_SURFACE, setZoomStagePanning, zoomStageSafeY } from "../ui/Zoom";
 
 /**
  * The zoom layer's image viewer: either a fixed-box viewport (for standalone
@@ -53,12 +53,10 @@ export interface ZoomGalleryEntry {
   title?: string;
 }
 
-function estimateStageSize(hasGallery: boolean): ImageDimensions {
+function estimateStageSize(): ImageDimensions {
   const win = untracked(windowSize);
-  const w = Math.max(320, (win.width || 1120) - 24);
-  const topPad = zoomStageTopPadding();
-  const footerH = hasGallery ? 56 : 44;
-  const h = Math.max(240, (win.height || 820) - topPad - 12 - 44 - footerH);
+  const w = Math.max(320, win.width || 1120);
+  const h = Math.max(240, win.height || 820);
   return { width: w, height: h };
 }
 
@@ -81,7 +79,7 @@ export function ZoomImage(props: {
 }) {
   const isStage = () => props.box === undefined;
   const hasGallery = () => (props.gallery?.length ?? 0) > 1;
-  const stageSize = signal<ImageDimensions>(estimateStageSize(untracked(hasGallery)));
+  const stageSize = signal<ImageDimensions>(estimateStageSize());
   /** What the picture itself said on load, for when no metadata knew it. */
   const measured = signal<ImageDimensions | undefined>(undefined);
   const measurementHidden = signal(false);
@@ -91,9 +89,10 @@ export function ZoomImage(props: {
   const contentBox = (): ImageDimensions => {
     if (props.box) return props.box;
     const s = stageSize();
-    // Reserve clean side gutters for circular prev/next buttons so controls never cover the fitted photo.
-    const padX = platform.desktop ? (hasGallery() ? 120 : 36) : 16;
-    const padY = 28;
+    // Reserve uniform symmetric gutters around the fitted photo so both single-image
+    // and multi-image lightboxes lock strictly to (windowW/2, windowH/2).
+    const padX = platform.desktop ? (hasGallery() ? 144 : 64) : 16;
+    const padY = platform.desktop ? zoomStageSafeY() * 2 : hasGallery() ? 112 : 88;
     const maxWidth = Math.max(160, Math.floor(s.width - padX));
     const maxHeight = Math.max(120, Math.floor(s.height - padY));
     return fitImageBox(natural(), {
@@ -105,6 +104,14 @@ export function ZoomImage(props: {
   };
 
   const viewBox = (): ImageDimensions => props.box ?? stageSize();
+  const fitOrigin = () => {
+    const c = contentBox();
+    const v = viewBox();
+    return {
+      x: Math.max(0, (v.width - c.width) / 2),
+      y: Math.max(0, (v.height - c.height) / 2),
+    };
+  };
 
   const naturalScale = () => {
     const n = natural();
@@ -118,10 +125,11 @@ export function ZoomImage(props: {
   };
   const maxZ = () => maxZoom(naturalScale());
 
+  const initialFit = untracked(fitOrigin);
   const initialPose = clampPan({ z: 1, tx: 0, ty: 0 }, untracked(contentBox), untracked(viewBox));
   const zv = createAnimatedValue(initialPose.z);
-  const txv = createAnimatedValue(initialPose.tx);
-  const tyv = createAnimatedValue(initialPose.ty);
+  const txv = createAnimatedValue(initialPose.tx - initialFit.x);
+  const tyv = createAnimatedValue(initialPose.ty - initialFit.y);
   const imageOpacity = createAnimatedValue(1);
   /** The zoom as it stands — the target while a transition is flying. */
   let z = initialPose.z;
@@ -130,6 +138,9 @@ export function ZoomImage(props: {
   const percent = signal(zoomPercent(1, untracked(fitScale)));
   const zoomed = signal(false);
   const panning = signal(false);
+
+  const deltaX = (absTx: number) => absTx - untracked(fitOrigin).x;
+  const deltaY = (absTy: number) => absTy - untracked(fitOrigin).y;
 
   function readout() {
     percent.set(zoomPercent(z, untracked(fitScale)));
@@ -157,8 +168,8 @@ export function ZoomImage(props: {
     tx = txNow;
     ty = tyNow;
     zv.set(z);
-    txv.set(tx);
-    tyv.set(ty);
+    txv.set(deltaX(tx));
+    tyv.set(deltaY(ty));
   }
 
   /** Lands the zoom at `next`: at once for a gesture, in a short settle for buttons, keys and double presses. */
@@ -169,20 +180,22 @@ export function ZoomImage(props: {
     z = next.z;
     tx = next.tx;
     ty = next.ty;
+    const targetDx = deltaX(tx);
+    const targetDy = deltaY(ty);
     if (animated && !untracked(reduceMotion)) {
       const mine = (anim = { z0, tx0, ty0, at: Date.now() });
       void Promise.all([
         zv.timing(z, { duration: ZOOM_MS, easing: ZOOM_EASE }),
-        txv.timing(tx, { duration: ZOOM_MS, easing: ZOOM_EASE }),
-        tyv.timing(ty, { duration: ZOOM_MS, easing: ZOOM_EASE }),
+        txv.timing(targetDx, { duration: ZOOM_MS, easing: ZOOM_EASE }),
+        tyv.timing(targetDy, { duration: ZOOM_MS, easing: ZOOM_EASE }),
       ]).then(() => {
         if (anim === mine) anim = undefined;
       });
     } else {
       anim = undefined;
       zv.set(z);
-      txv.set(tx);
-      tyv.set(ty);
+      txv.set(targetDx);
+      tyv.set(targetDy);
     }
     readout();
   }
@@ -240,14 +253,15 @@ export function ZoomImage(props: {
       interrupt();
       drag = undefined;
       panning.set(false);
+      if (isStage()) setZoomStagePanning(false);
       measured.set(undefined);
       const nextPose = clampPan({ z: 1, tx: 0, ty: 0 }, contentBox(), viewBox());
       z = nextPose.z;
       tx = nextPose.tx;
       ty = nextPose.ty;
       zv.set(z);
-      txv.set(tx);
-      tyv.set(ty);
+      txv.set(deltaX(tx));
+      tyv.set(deltaY(ty));
       readout();
       void imageOpacity.stop();
       waitingForNatural = true;
@@ -274,10 +288,10 @@ export function ZoomImage(props: {
         z = clamped.z;
         tx = clamped.tx;
         ty = clamped.ty;
-        zv.set(z);
-        txv.set(tx);
-        tyv.set(ty);
       }
+      zv.set(z);
+      txv.set(tx - fitOrigin().x);
+      tyv.set(ty - fitOrigin().y);
       readout();
       if (waitingForNatural && hasNatural) {
         waitingForNatural = false;
@@ -310,8 +324,8 @@ export function ZoomImage(props: {
     const next = clampPan({ z, tx: tx1, ty: ty1 }, untracked(contentBox), untracked(viewBox));
     tx = next.tx;
     ty = next.ty;
-    txv.set(tx);
-    tyv.set(ty);
+    txv.set(deltaX(tx));
+    tyv.set(deltaY(ty));
   }
 
   function moveDrag(x: number, y: number) {
@@ -322,6 +336,7 @@ export function ZoomImage(props: {
     if (!drag.moved) {
       drag.moved = true;
       panning.set(true);
+      if (isStage()) setZoomStagePanning(true);
     }
     panTo(drag.tx + dx, drag.ty + dy);
   }
@@ -331,14 +346,21 @@ export function ZoomImage(props: {
     if (drag.moved) {
       lastDragEndAt = Date.now();
       panning.set(false);
+      if (isStage()) setZoomStagePanning(false);
     }
     drag = undefined;
+  }
+
+  function isInsideImage(x: number, y: number): boolean {
+    const c = untracked(contentBox);
+    return x >= tx && x <= tx + c.width * z && y >= ty && y <= ty + c.height * z;
   }
 
   let touchActive = false;
 
   function onTouchStart(e: GestureResponderEvent) {
     touchActive = true;
+    if (isStage() && z <= 1.001 && !isInsideImage(e.locationX, e.locationY)) return;
     interrupt();
     drag = { x: e.locationX, y: e.locationY, tx, ty, moved: false };
   }
@@ -357,6 +379,11 @@ export function ZoomImage(props: {
     const now = Date.now();
     if (now - lastDragEndAt < DRAG_TAIL_MS) {
       lastPressAt = 0;
+      return;
+    }
+    if (isStage() && !isInsideImage(e.position.x, e.position.y)) {
+      lastPressAt = 0;
+      props.onClose?.();
       return;
     }
     const near = Math.abs(e.position.x - lastPressX) < DOUBLE_PT && Math.abs(e.position.y - lastPressY) < DOUBLE_PT;
@@ -424,6 +451,7 @@ export function ZoomImage(props: {
   });
 
   cleanup(() => {
+    if (isStage()) setZoomStagePanning(false);
     void zv.stop();
     void txv.stop();
     void tyv.stop();
@@ -431,7 +459,54 @@ export function ZoomImage(props: {
   });
 
   const cursor = () => (panning() ? "grabbing" : zoomed() ? "grab" : "zoom-in");
+  const stageViewportCursor = () => (panning() ? "grabbing" : zoomed() ? "grab" : "default");
   const atMaxZoom = () => percent() >= zoomPercent(maxZ(), fitScale());
+  const compactGalleryHud = () => stageSize().width < 680;
+  const filmstripWidth = () => {
+    const count = props.gallery?.length ?? 0;
+    const contentW = count * 44 + Math.max(0, count - 1) * 6 + 12;
+    const sideReserve = compactGalleryHud() ? 88 : 152;
+    const maxStripW = Math.max(100, Math.floor(stageSize().width - sideReserve * 2));
+    return Math.min(contentW, maxStripW);
+  };
+
+  const stageZoomPill = (compact = false) => (
+    <View class={`h-9 flex-row items-center gap-0.5 rounded-full px-1 ${LIGHTBOX_HUD_SURFACE}`} testID="zoom-controls">
+      <If when={!compact}>
+        <IconButton
+          icon="minus"
+          size="sm"
+          tone="lightbox-ink"
+          class={`rounded-full ${LIGHTBOX_HUD_INTERACTIVE}`}
+          label={tr("Zoom out", "缩小")}
+          tipPlacement="top"
+          disabled={!zoomed()}
+          onPress={() => stepBy(-1)}
+        />
+      </If>
+      <BaseButton
+        onPress={resetToFit}
+        disabled={!zoomed()}
+        accessibilityLabel={tr("Reset zoom", "重置缩放")}
+        tooltip={zoomed() ? tip(tr("Reset zoom", "重置缩放"), "0", "top") : undefined}
+        class={`h-7 min-w-[44px] items-center justify-center rounded-full px-1.5 ${PRESS} ${PRESS_SCALE} ${LIGHTBOX_HUD_INTERACTIVE} disabled:opacity-75`}
+      >
+        <Text class={`text-center ${uiType("xs")} font-medium tabular-nums text-lightbox-ink`}>{`${percent()}%`}</Text>
+      </BaseButton>
+      <If when={!compact}>
+        <IconButton
+          icon="plus"
+          size="sm"
+          tone="lightbox-ink"
+          class={`rounded-full ${LIGHTBOX_HUD_INTERACTIVE}`}
+          label={tr("Zoom in", "放大")}
+          tipPlacement="top"
+          disabled={atMaxZoom()}
+          onPress={() => stepBy(1)}
+        />
+      </If>
+    </View>
+  );
 
   const zoomPill = (surfaceClass: string, surfaceStyle?: ViewStyle) => (
     <View class={`flex-row items-center gap-0.5 rounded-full px-1 py-0.5 ${surfaceClass}`} style={surfaceStyle} testID="zoom-controls">
@@ -527,179 +602,210 @@ export function ZoomImage(props: {
   // ── Full-Stage Lightbox Mode ──────────────────────────────────────────────
 
   return (
-    <View class="min-h-0 size-full">
+    <View
+      class="relative min-h-0 size-full"
+      onLayout={(e) => {
+        const w = Math.round(e.bounds.size.width);
+        const h = Math.round(e.bounds.size.height);
+        if (w > 0 && h > 0) {
+          const cur = untracked(stageSize);
+          if (cur.width !== w || cur.height !== h) stageSize.set({ width: w, height: h });
+        }
+      }}
+    >
       <View
-        class="relative min-h-0 w-full flex-1 bg-sunken/55"
-        onLayout={(e) => {
-          const w = Math.round(e.bounds.size.width);
-          const h = Math.round(e.bounds.size.height);
-          if (w > 0 && h > 0) {
-            const cur = untracked(stageSize);
-            if (cur.width !== w || cur.height !== h) stageSize.set({ width: w, height: h });
-          }
+        ref={(r) => {
+          viewportRef = r;
+        }}
+        testID="zoom-image-viewport"
+        focusable
+        captureKeys={["Escape", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"]}
+        accessibilityLabel={props.title ?? tr("Image preview", "图片预览")}
+        class="size-full overflow-hidden"
+        style={{ cursor: stageViewportCursor() }}
+        onWheel={onWheel}
+        onPinch={onPinch}
+        onPress={onPress}
+        onPressDown={(e) => {
+          if (touchActive) return;
+          if (z <= 1.001 && !isInsideImage(e.position.x, e.position.y)) return;
+          interrupt();
+          drag = { x: e.position.x, y: e.position.y, tx, ty, moved: false };
+        }}
+        onMouseUp={endDrag}
+        onMouseLeave={endDrag}
+        onMouseMove={(e) => {
+          if (!drag) return;
+          if (e.pressedButton !== "left") return endDrag();
+          moveDrag(e.position.x, e.position.y);
+        }}
+        onTouchStart={onTouchStart}
+        onTouchMove={onTouchMove}
+        onTouchEnd={onTouchEnd}
+        onTouchCancel={onTouchEnd}
+        onKeyDown={onKeyDown}
+        onFocus={() => {
+          focused = true;
+        }}
+        onBlur={() => {
+          focused = false;
         }}
       >
         <View
-          ref={(r) => {
-            viewportRef = r;
-          }}
-          testID="zoom-image-viewport"
-          focusable
-          captureKeys={["Escape", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"]}
-          accessibilityLabel={props.title ?? tr("Image preview", "图片预览")}
-          class="size-full overflow-hidden"
-          style={{ cursor: cursor() }}
-          onWheel={onWheel}
-          onPinch={onPinch}
-          onPress={onPress}
-          onPressDown={(e) => {
-            if (touchActive) return;
-            interrupt();
-            drag = { x: e.position.x, y: e.position.y, tx, ty, moved: false };
-          }}
-          onMouseUp={endDrag}
-          onMouseLeave={endDrag}
-          onMouseMove={(e) => {
-            if (!drag) return;
-            if (e.pressedButton !== "left") return endDrag();
-            moveDrag(e.position.x, e.position.y);
-          }}
-          onTouchStart={onTouchStart}
-          onTouchMove={onTouchMove}
-          onTouchEnd={onTouchEnd}
-          onTouchCancel={onTouchEnd}
-          onKeyDown={onKeyDown}
-          onFocus={() => {
-            focused = true;
-          }}
-          onBlur={() => {
-            focused = false;
+          testID="zoom-image-frame"
+          class="overflow-hidden rounded-lg corner-squircle border-[0.5px] border-lightbox-border shadow-popover"
+          style={{
+            position: "absolute",
+            left: fitOrigin().x,
+            top: fitOrigin().y,
+            width: contentBox().width,
+            height: contentBox().height,
+            cursor: cursor(),
+            transformOrigin: "top left",
+            scale: zv,
+            translate: [txv, tyv],
+            opacity: measurementHidden() ? 0 : imageOpacity,
           }}
         >
-          <View
-            testID="zoom-image-frame"
-            class="overflow-hidden rounded-lg corner-squircle border-[0.5px] border-hairline-hover bg-card/30 shadow-sm"
-            style={{
-              width: contentBox().width,
-              height: contentBox().height,
-              transformOrigin: "top left",
-              scale: zv,
-              translate: [txv, tyv],
-              opacity: measurementHidden() ? 0 : imageOpacity,
-            }}
+          <If
+            when={Boolean(props.src)}
+            else={
+              <View class="size-full items-center justify-center bg-lightbox-hud">
+                <Icon name="image" size={28} tone="lightbox-ink-muted" />
+                <Text class={`mt-2 ${uiType("sm")} text-lightbox-ink-muted`}>{tr("Loading image…", "正在载入图片…")}</Text>
+              </View>
+            }
           >
-            <If
-              when={Boolean(props.src)}
-              else={
-                <View class="size-full items-center justify-center bg-secondary/25">
-                  <Icon name="image" size={28} tone="muted-foreground" />
-                  <Text class={`mt-2 ${uiType("sm")} text-muted-foreground`}>{tr("Loading image…", "正在载入图片…")}</Text>
-                </View>
-              }
-            >
-              <Image
-                src={props.src}
-                style={{ width: contentBox().width, height: contentBox().height, objectFit: "contain" }}
-                accessibilityLabel={props.title}
-                onLoad={(e) => {
-                  if (e.size.width > 0 && e.size.height > 0) {
-                    const dims = { width: e.size.width, height: e.size.height };
-                    measured.set(dims);
-                    props.onMeasureNatural?.(dims);
-                  }
-                }}
-                onError={() => {
-                  if (!waitingForNatural) return;
-                  waitingForNatural = false;
-                  measurementHidden.set(false);
-                  imageOpacity.set(1);
-                }}
-              />
-            </If>
-          </View>
+            <Image
+              src={props.src}
+              style={{ width: contentBox().width, height: contentBox().height, objectFit: "contain" }}
+              accessibilityLabel={props.title}
+              onLoad={(e) => {
+                if (e.size.width > 0 && e.size.height > 0) {
+                  const dims = { width: e.size.width, height: e.size.height };
+                  measured.set(dims);
+                  props.onMeasureNatural?.(dims);
+                }
+              }}
+              onError={() => {
+                if (!waitingForNatural) return;
+                waitingForNatural = false;
+                measurementHidden.set(false);
+                imageOpacity.set(1);
+              }}
+            />
+          </If>
         </View>
-
-        <If when={hasGallery()}>
-          <View class="pointer-events-none absolute inset-y-0 left-3 justify-center">
-            <BaseButton
-              testID="zoom-prev"
-              disabled={!props.canPrev}
-              onPress={() => {
-                props.onPrev?.();
-                focusViewport();
-              }}
-              accessibilityLabel={tr("Previous image", "上一张图片")}
-              tooltip={props.canPrev ? tip(tr("Previous", "上一张"), "ArrowLeft", "right") : undefined}
-              class={`pointer-events-auto size-9 items-center justify-center rounded-full ${GLASS_CONTROL_SURFACE} disabled:opacity-25 ${PRESS} ${PRESS_SCALE} ${FOCUS_RING}`}
-              style={glassDuringResize(PLATFORM_GLASS_CLEAR)}
-            >
-              <Icon name="chevronLeft" size={16} tone="foreground" />
-            </BaseButton>
-          </View>
-          <View class="pointer-events-none absolute inset-y-0 right-3 justify-center">
-            <BaseButton
-              testID="zoom-next"
-              disabled={!props.canNext}
-              onPress={() => {
-                props.onNext?.();
-                focusViewport();
-              }}
-              accessibilityLabel={tr("Next image", "下一张图片")}
-              tooltip={props.canNext ? tip(tr("Next", "下一张"), "ArrowRight", "left") : undefined}
-              class={`pointer-events-auto size-9 items-center justify-center rounded-full ${GLASS_CONTROL_SURFACE} disabled:opacity-25 ${PRESS} ${PRESS_SCALE} ${FOCUS_RING}`}
-              style={glassDuringResize(PLATFORM_GLASS_CLEAR)}
-            >
-              <Icon name="chevronRight" size={16} tone="foreground" />
-            </BaseButton>
-          </View>
-        </If>
       </View>
+
+      <If when={hasGallery()}>
+        <View
+          testID="zoom-prev-wrap"
+          class={`pointer-events-none absolute inset-y-0 left-4 z-10 justify-center ${PRESS} ${
+            zoomed() || panning() ? "opacity-0" : "opacity-100"
+          }`}
+        >
+          <BaseButton
+            testID="zoom-prev"
+            disabled={!props.canPrev || zoomed() || panning()}
+            onPress={() => {
+              props.onPrev?.();
+              focusViewport();
+            }}
+            accessibilityLabel={tr("Previous image", "上一张图片")}
+            tooltip={props.canPrev && !zoomed() && !panning() ? tip(tr("Previous", "上一张"), "ArrowLeft", "right") : undefined}
+            class={`${zoomed() || panning() ? "pointer-events-none" : "pointer-events-auto"} size-9 items-center justify-center rounded-full ${LIGHTBOX_HUD_SURFACE} ${LIGHTBOX_HUD_INTERACTIVE} disabled:opacity-25 ${PRESS} ${PRESS_SCALE} ${FOCUS_RING}`}
+          >
+            <Icon name="chevronLeft" size={16} tone="lightbox-ink" />
+          </BaseButton>
+        </View>
+        <View
+          testID="zoom-next-wrap"
+          class={`pointer-events-none absolute inset-y-0 right-4 z-10 justify-center ${PRESS} ${
+            zoomed() || panning() ? "opacity-0" : "opacity-100"
+          }`}
+        >
+          <BaseButton
+            testID="zoom-next"
+            disabled={!props.canNext || zoomed() || panning()}
+            onPress={() => {
+              props.onNext?.();
+              focusViewport();
+            }}
+            accessibilityLabel={tr("Next image", "下一张图片")}
+            tooltip={props.canNext && !zoomed() && !panning() ? tip(tr("Next", "下一张"), "ArrowRight", "left") : undefined}
+            class={`${zoomed() || panning() ? "pointer-events-none" : "pointer-events-auto"} size-9 items-center justify-center rounded-full ${LIGHTBOX_HUD_SURFACE} ${LIGHTBOX_HUD_INTERACTIVE} disabled:opacity-25 ${PRESS} ${PRESS_SCALE} ${FOCUS_RING}`}
+          >
+            <Icon name="chevronRight" size={16} tone="lightbox-ink" />
+          </BaseButton>
+        </View>
+      </If>
 
       <If
         when={hasGallery()}
         else={
-          <View class="h-11 shrink-0 flex-row items-center justify-center border-t-[0.5px] border-hairline px-3.5">
-            {zoomPill(GLASS_CONTROL_SURFACE, glassDuringResize(PLATFORM_GLASS_REGULAR))}
+          <View
+            class={`pointer-events-none absolute inset-x-0 bottom-4 z-10 items-center ${PRESS} ${
+              panning() ? "opacity-0" : "opacity-100"
+            }`}
+          >
+            <View class={panning() ? "pointer-events-none" : "pointer-events-auto"}>{stageZoomPill(false)}</View>
           </View>
         }
       >
-        <View class="h-14 shrink-0 flex-row items-center gap-3 border-t-[0.5px] border-hairline px-3.5">
-          <Scroll horizontal class="min-w-0 flex-1" contentClass="flex-row items-center gap-1.5 py-2">
-            <Each of={props.gallery ?? []} key={(item) => item.id}>
-              {(item, i) => {
-                const active = () => i() === props.activeIndex;
-                return (
-                  <BaseButton
-                    testID="zoom-thumb"
-                    onPress={() => {
-                      props.onSelectIndex?.(i());
-                      focusViewport();
-                    }}
-                    accessibilityLabel={item().title || tf("Image {i}", "第 {i} 张图片", {"i": i() + 1})}
-                    tooltip={!active() && item().title && item().title !== "image" ? tip(item().title!, undefined, "top") : undefined}
-                    class={`relative h-9 w-12 shrink-0 overflow-hidden rounded-md corner-squircle bg-sunken ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} ${
-                      active() ? "opacity-100 ring-2 ring-foreground/70" : "border-[0.5px] border-hairline opacity-55 hover:opacity-90"
-                    }`}
-                  >
-                    {(() => {
-                      const entry = item();
-                      const raw = entry.src;
-                      const near = Math.abs(i() - (props.activeIndex ?? 0)) <= 1;
-                      const src = typeof raw === "string" ? raw : near ? raw() : undefined;
-                      return src ? (
-                        <Image src={src} class="size-full" style={{ objectFit: "cover" }} accessibilityElementsHidden />
-                      ) : (
-                        <View class="size-full items-center justify-center">
-                          <Icon name="image" size={13} tone="muted-foreground" />
-                        </View>
-                      );
-                    })()}
-                  </BaseButton>
-                );
-              }}
-            </Each>
-          </Scroll>
-          <View class="shrink-0">{zoomPill(GLASS_CONTROL_SURFACE, glassDuringResize(PLATFORM_GLASS_REGULAR))}</View>
+        <View
+          class={`pointer-events-none absolute inset-x-0 bottom-4 z-10 items-center ${PRESS} ${
+            panning() ? "opacity-0" : "opacity-100"
+          }`}
+        >
+          <View
+            testID="zoom-filmstrip"
+            class={`${panning() ? "pointer-events-none" : "pointer-events-auto"} h-11 overflow-hidden rounded-xl corner-squircle ${LIGHTBOX_HUD_SURFACE}`}
+            style={{ width: filmstripWidth() }}
+          >
+            <Scroll horizontal class="size-full" contentClass="flex-row items-center gap-1.5 px-1.5 py-1.5">
+              <Each of={props.gallery ?? []} key={(item) => item.id}>
+                {(item, i) => {
+                  const active = () => i() === props.activeIndex;
+                  return (
+                    <BaseButton
+                      testID="zoom-thumb"
+                      onPress={() => {
+                        props.onSelectIndex?.(i());
+                        focusViewport();
+                      }}
+                      accessibilityLabel={item().title || tf("Image {i}", "第 {i} 张图片", { i: i() + 1 })}
+                      tooltip={!active() && item().title && item().title !== "image" ? tip(item().title!, undefined, "top") : undefined}
+                      class={`relative h-8 w-11 shrink-0 overflow-hidden rounded-md corner-squircle bg-lightbox-hud ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} ${
+                        active() ? "opacity-100 ring-2 ring-lightbox-ink" : "border-[0.5px] border-lightbox-border opacity-55 hover:opacity-90"
+                      }`}
+                    >
+                      {(() => {
+                        const entry = item();
+                        const raw = entry.src;
+                        const near = Math.abs(i() - (props.activeIndex ?? 0)) <= 4;
+                        const src = typeof raw === "string" ? raw : near ? raw() : undefined;
+                        return src ? (
+                          <Image src={src} class="size-full" style={{ objectFit: "cover" }} accessibilityElementsHidden />
+                        ) : (
+                          <View class="size-full items-center justify-center">
+                            <Icon name="image" size={13} tone="lightbox-ink-muted" />
+                          </View>
+                        );
+                      })()}
+                    </BaseButton>
+                  );
+                }}
+              </Each>
+            </Scroll>
+          </View>
+        </View>
+        <View
+          class={`pointer-events-none absolute bottom-5 right-4 z-10 ${PRESS} ${
+            panning() ? "opacity-0" : "opacity-100"
+          }`}
+        >
+          <View class={panning() ? "pointer-events-none" : "pointer-events-auto"}>{stageZoomPill(compactGalleryHud())}</View>
         </View>
       </If>
     </View>

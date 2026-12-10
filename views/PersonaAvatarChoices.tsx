@@ -24,19 +24,19 @@ const TILES = {
  */
 export function PersonaAvatarChoices(props: {
   coat: () => CoatId;
-  image: () => string | undefined;
+  image?: () => string | undefined;
   onChooseCoat: (id: CoatId) => void;
-  onChooseImage: () => void;
+  onChooseImage?: () => void;
   testID: string;
   coatTestID: (id: CoatId) => string;
-  imageTestID: string;
+  imageTestID?: string;
   tile?: keyof typeof TILES;
   /** Omit the card's own border/fill when hosted inside a `Popover` that owns the outer frame. */
   frameless?: boolean;
 }) {
   const tile = TILES[props.tile ?? "sm"];
   const gridWidth = COLUMNS * tile.box + (COLUMNS - 1) * GAP + INSET * 2;
-  const hasImage = () => Boolean(props.image());
+  const hasImage = () => Boolean(props.image?.());
 
   return (
     <View
@@ -64,27 +64,31 @@ export function PersonaAvatarChoices(props: {
           );
         })}
       </View>
-      <View class="mx-2.5 h-[0.5px] bg-border/80" />
-      <BaseButton
-        testID={props.imageTestID}
-        role="radio"
-        selected={hasImage()}
-        accessibilityLabel={hasImage() ? tr("Change Image…", "更换图片…") : tr("Use your own image…", "使用自己的图片…")}
-        onPress={props.onChooseImage}
-        class={`${uiHeight(36)} flex-row items-center gap-2 px-2.5 ${PRESS} ${FOCUS_RING} hover:bg-accent active:bg-accent`}
-      >
-        <View
-          class={`size-6 items-center justify-center overflow-hidden rounded-full ${
-            hasImage() ? "border-[0.5px] border-hairline bg-card" : "border border-dashed border-hairline-hover"
-          }`}
-        >
-          {hasImage() ? <PersonaAvatar avatar={props.image} size={24} framed /> : <Icon name="plus" size={11} tone="muted-foreground" />}
-        </View>
-        <Text class={`flex-1 ${uiType("xs")} ${hasImage() ? "font-medium text-foreground" : "text-muted-foreground"}`}>
-          {hasImage() ? tr("Your image", "自己的图片") : tr("Use your own image…", "使用自己的图片…")}
-        </Text>
-        {hasImage() ? <Text class={`${uiType("xs")} text-subtle`}>{tr("Change…", "更换…")}</Text> : null}
-      </BaseButton>
+      <If when={Boolean(props.onChooseImage)}>
+        <>
+          <View class="mx-2.5 h-[0.5px] bg-border/80" />
+          <BaseButton
+            testID={props.imageTestID}
+            role="radio"
+            selected={hasImage()}
+            accessibilityLabel={hasImage() ? tr("Change Image…", "更换图片…") : tr("Use your own image…", "使用自己的图片…")}
+            onPress={() => props.onChooseImage?.()}
+            class={`${uiHeight(36)} flex-row items-center gap-2 px-2.5 ${PRESS} ${FOCUS_RING} hover:bg-accent active:bg-accent`}
+          >
+            <View
+              class={`size-6 items-center justify-center overflow-hidden rounded-full ${
+                hasImage() ? "border-[0.5px] border-hairline bg-card" : "border border-dashed border-hairline-hover"
+              }`}
+            >
+              {hasImage() ? <PersonaAvatar avatar={props.image} size={24} framed /> : <Icon name="plus" size={11} tone="muted-foreground" />}
+            </View>
+            <Text class={`flex-1 ${uiType("xs")} ${hasImage() ? "font-medium text-foreground" : "text-muted-foreground"}`}>
+              {hasImage() ? tr("Your image", "自己的图片") : tr("Use your own image…", "使用自己的图片…")}
+            </Text>
+            {hasImage() ? <Text class={`${uiType("xs")} text-subtle`}>{tr("Change…", "更换…")}</Text> : null}
+          </BaseButton>
+        </>
+      </If>
     </View>
   );
 }

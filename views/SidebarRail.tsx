@@ -18,7 +18,7 @@ import { openDaemonSessionTab } from "../store/tabs";
 import { activeAutomationCount, openAutomations } from "../store/triggers";
 import { IconButton } from "../ui/Button";
 import { WALLPAPER_FROST } from "../ui/styles";
-import { openCreate } from "./create-sheet";
+import { CreateMenuPopover } from "./CreateMenuPopover";
 import { personaEntries, PersonaRailTile, type PersonaListEntry } from "./PipRow";
 import {
   railScrollChanged,
@@ -163,16 +163,16 @@ export function SidebarRail() {
         </Each>
       </Scroll>
 
-      {/* Quiet footer: centered `+` (New), `bolt` (Automations) and `gear` (Settings) */}
+      {/* Quiet footer: centered `+` (New menu), `bolt` (Automations) and `gear` (Settings) */}
       <View testID="sidebar-rail-footer" class="shrink-0 flex-row items-center justify-center gap-1 border-t border-sidebar-border px-1.5 py-2">
-        <IconButton
+        <CreateMenuPopover
           testID="sidebar-rail-add"
-          icon="plus"
-          size="sm"
-          label={tr("New", "新建")}
+          placement="top"
+          align="start"
+          offset={8}
+          margin={8}
           tipPlacement="top"
-          onPress={() => openCreate()}
-          class="hover:bg-sidebar-accent active:bg-sidebar-accent"
+          buttonClass="hover:bg-sidebar-accent active:bg-sidebar-accent"
         />
         <IconButton
           testID="sidebar-rail-automations"

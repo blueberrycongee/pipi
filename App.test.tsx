@@ -611,23 +611,27 @@ test("answers an Antigravity form in place, stepping cleanly while preserving th
   await app.submit("label:Message");
   await app.waitFor("id:question-form");
   await app.waitFor("text:Which fruit should we use for the recipe?");
-  // A normal coding session floats the question card above the intact three-island bar.
+  // A normal coding session takes over the bottom dock cleanly in place without stacking the three-island bar underneath.
   expect(app.count("id:composer-docked >> id:question-form")).toBe(1);
   expect(app.count("id:composer-question-card")).toBe(1);
-  expect(app.count("id:composer-message-bar")).toBe(1);
+  expect(app.count("id:composer-message-bar")).toBe(0);
   expect(app.count("label:Conversation >> id:question-form")).toBe(0);
   expect(app.count("id:persona-question-bubble")).toBe(0);
   const questionCard = app.layout("id:composer-question-card")!;
-  const messageBar = app.layout("id:composer-message-bar")!;
-  expect(questionCard.y + questionCard.height).toBeLessThanOrEqual(messageBar.y + 1);
+  expect(questionCard.width).toBeLessThanOrEqual(680.5);
   // Boilerplate count-only message is suppressed and step 2 stays hidden until step 1 advances.
   expect(app.texts()).not.toContain("The agent has 2 questions.");
   expect(app.texts()).not.toContain("Which toppings do you want?");
 
-  // The three-island bar stays live beneath the card: draft text can be typed to queue directly without hiding the card.
+  // Stepping out to queue a separate draft preserves it intact when returning to answer.
+  await app.press("id:question-to-draft");
+  await app.waitFor("label:Message");
+  await app.waitFor("id:composer-form-resume");
   await app.type("label:Message", "a separate chat draft");
   await app.waitFor("label:Queue");
-  expect(app.shows("id:question-form")).toBe(true);
+  await app.press("id:question-resume");
+  await app.waitFor("id:question-form");
+  expect(app.count("id:composer-message-bar")).toBe(0);
 
   // "Other…" stays folded until chosen, then expands inline and submits into step 2.
   await app.press("text:Other…");

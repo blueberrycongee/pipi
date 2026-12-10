@@ -1,7 +1,7 @@
 import { expect, open, test } from "nsh/test";
 import personaAvatarFixture from "./dev/persona-avatar-fixture.png";
 
-// macOS visual acceptance for the unified create panel and WeChat pairing banner:
+// macOS visual acceptance for the refactored IM creation flow and WeChat pairing banner:
 //
 //   nsh test CreateSheetLook.test.tsx --target macos
 
@@ -71,7 +71,7 @@ const launch = (colorScheme: Scheme) =>
   });
 
 for (const colorScheme of ["light", "dark"] as const) {
-  test(`Wave 6 create flow progressive disclosure & WeChat pairing banner ${colorScheme}`, async () => {
+  test(`IM create flow (menu, compact 480px agent & group modals) and WeChat pairing banner ${colorScheme}`, async () => {
     const app = await launch(colorScheme);
     await app.waitFor("id:sidebar-personas");
 
@@ -85,67 +85,63 @@ for (const colorScheme of ["light", "dark"] as const) {
     await app.press("id:wechat-scan-connect");
     await app.waitFor("id:agent-space");
     await app.waitFor("id:wechat-pairing-banner", { timeout: 6000 });
-    // Close Agent Space so the banner sits cleanly over the conversation stage.
     await app.press("id:agent-space-back");
     await app.waitUntil(() => app.count("id:agent-space") === 0);
     await app.wait(320);
     await shot(app, `.nsh/shots/create-w6-5-wechat-banner-pairing-${colorScheme}.png`);
 
-    // 3. CreateSheet — golden dimensions (816×760, 300px preview) + long list alignment check
+    // 3. Lightweight `+` split menu popover
     await app.press("id:sidebar-create");
-    await app.waitFor("id:create-option-blank");
-    await app.waitFor("id:create-option-agent-default");
-    await app.wait(280);
-    const panel = app.layout("id:create-sheet")!;
-    const layer = app.layout("id:create-sheet-layer")!;
-    expect(Math.round(panel.width)).toBe(816);
-    expect(Math.round(panel.height)).toBe(Math.round(layer.height) - 100);
-    expect(Math.round(app.layout("id:create-preview")!.width)).toBe(300);
-    // Every visible list row keeps its full 36pt height (no flex compression inside Scroll).
-    expect(Math.round(app.layout("id:create-option-blank")!.height)).toBe(36);
-    expect(Math.round(app.layout("id:create-option-preset-repo-auditor")!.height)).toBe(36);
-    expect(Math.round(app.layout("id:create-option-agent-default")!.height)).toBe(36);
-    expect(Math.round(app.layout("id:create-option-agent-desktop-craft")!.height)).toBe(36);
-    expect(app.layout("id:create-option-agent-default")!.y).toBeGreaterThan(
-      app.layout("id:create-option-preset-wechat-companion")!.y + app.layout("id:create-option-preset-wechat-companion")!.height,
-    );
-    await shot(app, `.nsh/shots/create-w6-0-browse-list-${colorScheme}.png`);
+    await app.waitFor("id:create-menu");
+    await app.wait(260);
+    if (colorScheme === "light") await shot(app, "/tmp/create-menu.png");
+    await shot(app, `.nsh/shots/create-menu-${colorScheme}.png`);
 
-    // 4. Blank Super Agent configure main page (0-scroll 2-row summary card, no role preset pills)
-    await app.press("id:create-option-blank");
+    // 4. Compact 480px New Super Agent modal (top 32px template strip, 56px avatar, 1 engine row, single × exit)
+    await app.press("id:create-menu-agent");
     await app.waitFor("id:persona-create-form");
-    expect(app.count("id:persona-preset-quick-picks")).toBe(0);
-    await app.type("id:persona-name-input", "暗坑猎手");
-    await app.waitFor("id:create-preview-name");
+    expect(app.count("id:create-back")).toBe(0);
+    expect(app.count("id:create-close")).toBe(1);
+    expect(app.count("id:create-preview")).toBe(0);
+    expect(Math.round(app.layout("id:create-sheet-layer-panel")!.width)).toBe(480);
+    expect(Math.round(app.layout("id:create-stage-header")!.height)).toBe(48);
+    expect(Math.round(app.layout("id:create-template-strip")!.height)).toBe(32);
+    await app.type("id:persona-name-input", "发布管家");
+    await app.type("id:persona-description-input", "负责发版巡检、CI 状态追踪与更新日志整理");
     await app.wait(280);
-    await shot(app, `.nsh/shots/create-w6-2-blank-main-${colorScheme}.png`);
+    if (colorScheme === "light") await shot(app, "/tmp/create-agent-clean.png");
+    await shot(app, `.nsh/shots/create-agent-clean-${colorScheme}.png`);
 
-    // 5. Look sub-view (5-column large coat grid + live left preview sync)
-    await app.press("id:persona-look-row");
-    await app.waitFor("id:persona-look-subview");
-    await app.press("id:persona-create-coat-shiba");
-    await app.wait(280);
-    await shot(app, `.nsh/shots/create-w6-3-look-subview-${colorScheme}.png`);
-
-    // Back to main, then into Engine & model sub-view with 10 engines in the left icon rail + fixed bottom Effort
-    await app.press("id:create-submit");
-    await app.waitFor("id:persona-configure-main");
-    await app.press("id:persona-engine-row");
-    await app.waitFor("id:persona-engine-subview");
+    // 5. Engine & Model 48px icon-rail popover with 10 engines
+    await app.press("id:persona-engine-trigger");
     await app.waitFor("id:persona-engine-rail");
     await app.wait(280);
-    await shot(app, `.nsh/shots/create-w6-4-engine-10-open-${colorScheme}.png`);
+    await shot(app, `.nsh/shots/create-engine-popover-${colorScheme}.png`);
+    await app.keyboard.press("escape");
+    await app.waitUntil(() => app.count("id:persona-engine-panel") === 0);
 
-    // 6. WeChat preset configure main page (post-scan connected green card)
-    await app.press("id:create-back");
-    await app.waitFor("id:persona-configure-main");
-    await app.press("id:create-back");
-    await app.waitFor("id:create-option-preset-wechat-companion");
-    await app.press("id:create-option-preset-wechat-companion");
+    // 6. In-place WeChat preset tab
+    await app.press("id:create-template-wechat-companion");
     await app.waitFor("id:preset-wechat-qr-start");
     await app.press("id:preset-wechat-qr-start");
     await app.waitFor("id:preset-wechat-connected", { timeout: 6000 });
     await app.wait(280);
-    await shot(app, `.nsh/shots/create-w6-1-wechat-main-${colorScheme}.png`);
+    await shot(app, `.nsh/shots/create-preset-wechat-${colorScheme}.png`);
+
+    // Close modal, then open New Group modal and select 2 members
+    await app.press("id:create-close");
+    await app.waitUntil(() => app.count("id:create-sheet-layer") === 0);
+    await app.press("id:sidebar-create");
+    await app.waitFor("id:create-menu-group");
+    await app.press("id:create-menu-group");
+    await app.waitFor("id:create-group-view");
+    expect(Math.round(app.layout("id:create-sheet-layer-panel")!.width)).toBe(480);
+    expect(Math.round(app.layout("id:create-option-agent-default")!.height)).toBe(44);
+    await app.press("id:create-option-agent-desktop-craft");
+    await app.press("id:create-option-agent-designer");
+    await app.waitFor("id:create-group-name-row");
+    await app.wait(280);
+    if (colorScheme === "light") await shot(app, "/tmp/create-group-clean.png");
+    await shot(app, `.nsh/shots/create-group-clean-${colorScheme}.png`);
   }, 180000);
 }

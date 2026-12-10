@@ -11,7 +11,6 @@ import {
   cachedModelsForAgent,
   cachedThinkingLevelsForAgent,
   nextUnusedPersonaCoat,
-  prewarmAgentCatalog,
 } from "../store/app";
 import { backend } from "../store/backend";
 import { storedSessionChoice, type AgentSessionChoice } from "../store/prefs";
@@ -20,10 +19,7 @@ import { Button } from "../ui/Button";
 import { Icon } from "../ui/Icon";
 import { DURATION, EASING, Reveal } from "../ui/motion";
 import { FIELD_SURFACE, FOCUS_RING, PRESS, PRESS_SCALE } from "../ui/styles";
-import { tip } from "../ui/Tip";
 import { uiHeight, uiType } from "../ui/typography";
-import type { CreateConfigSubView } from "./create-sheet";
-import { CreateLookGrid, CreateSummaryCard } from "./CreateSubViews";
 import { dedupeModelLabel } from "./ModelPicker";
 import { PersonaAvatar } from "./PersonaAvatar";
 import { PersonaAvatarChoices } from "./PersonaAvatarChoices";
@@ -68,12 +64,11 @@ export interface PersonaFormValue {
  * The Duo-style dual-wing persona form — one compact creation panel that
  * unfolds horizontally into a balanced engine/model inspector.
  *
- * Shared by the unified create panel's configure view (`embedded`: no title,
- * no avatar block, no second wing — the panel's own preview shows the look),
- * `OnboardingPersonaStep` (embedded: `hideTitle` + `hideFooter`,
+ * Shared by `OnboardingPersonaStep` (`hideTitle` + `hideFooter`,
  * `leftFooterSlot` for its workspace row, `onInputFocusChange` to suppress
- * onboarding's Enter/Space page-advance while a field is focused), and any
- * host reading the live `PersonaFormValue` through `onChange`/`onSubmit`.
+ * onboarding's Enter/Space page-advance while a field is focused),
+ * `mobile/PersonaCreateSheet`, and any host reading the live `PersonaFormValue`
+ * through `onChange`/`onSubmit`.
  *
  * The unfolded pair is `LEFT_WING_W + RIGHT_WING_W = 720pt` wide — an embedder
  * must not clamp the row to a 640pt column; a `max-w-192`/`max-w-full` outer
@@ -115,13 +110,6 @@ export function PersonaForm(props: {
   submitLabel?: string;
   /** testID prefix — `"persona"` reproduces the creation dialog's historical ids. */
   testIDPrefix?: string;
-  /** A single-column fit for a host pane that shows its own preview: no title, no avatar block, no unfolded wing. */
-  embedded?: boolean;
-  /** Create-sheet-only progressive disclosure state; ignored by the dual-wing and mobile forms. */
-  configSubView?: () => CreateConfigSubView;
-  onConfigSubViewChange?: (view: CreateConfigSubView) => void;
-  /** Exact right-workspace width the create sheet grants the engine panel. */
-  enginePanelWidth?: () => number;
   requiresAgentTools?: boolean;
 }) {
   const name = signal("");
@@ -138,14 +126,6 @@ export function PersonaForm(props: {
   const isActive = () => props.active?.() ?? true;
   const busyNow = () => Boolean(props.busy?.());
   const tid = props.testIDPrefix ?? "persona";
-  const subView = (): CreateConfigSubView => props.configSubView?.() ?? "main";
-  const openSubView = (view: CreateConfigSubView) => props.onConfigSubViewChange?.(view);
-
-  effect(() => {
-    if (!props.embedded || subView() !== "engine") return;
-    const agentId = engine();
-    if (agentId) void prewarmAgentCatalog(agentId);
-  });
   const readInit = <T,>(v: T | (() => T | undefined) | undefined): T | undefined =>
     typeof v === "function" ? (v as () => T | undefined)() : v;
   const preferredChoice = (agentId: string): AgentSessionChoice | undefined =>
@@ -236,8 +216,7 @@ export function PersonaForm(props: {
 
   // A phone's sheet is the window's width and the form fills it: a desktop layer's margins there would leave it off-centre.
   const leftWidth = () => (platform.desktop ? Math.min(LEFT_WING_W, Math.max(280, windowSize().width - LAYER_MARGIN_X)) : windowSize().width);
-  const leftPaneWidth = () => (props.embedded ? "100%" : leftWidth());
-  const canUnfoldSide = () => !props.embedded && windowSize().width >= LEFT_WING_W + MIN_RIGHT_WING_W + LAYER_MARGIN_X + 1;
+  const canUnfoldSide = () => windowSize().width >= LEFT_WING_W + MIN_RIGHT_WING_W + LAYER_MARGIN_X + 1;
   const rightWingWidth = () =>
     Math.min(RIGHT_WING_W, Math.max(MIN_RIGHT_WING_W, windowSize().width - leftWidth() - LAYER_MARGIN_X - 1));
   const wingClipWidth = () => Math.round((rightWingWidth() + 1) * wingMorph() * 10) / 10;
@@ -480,132 +459,41 @@ export function PersonaForm(props: {
   const chevronRotate = chevronProgress.interpolate({ inputRange: [0, 1], outputRange: ["0deg", "180deg"] });
 
   return (
-    <View testID={`${tid}-create-duo`} class={props.embedded ? "min-h-0 flex-1 flex-row items-stretch" : "flex-row items-stretch"}>
+    <View testID={`${tid}-create-duo`} class="flex-row items-stretch">
       {/* Left Wing: Original compact creation panel — height never jumps on horizontal unfold */}
       <View
         testID={`${tid}-create-form`}
-        class={props.embedded ? "min-h-0 flex-1 items-stretch" : "items-center p-5"}
-        style={{ width: leftPaneWidth() }}
+        class="items-center p-5"
+        style={{ width: leftWidth() }}
         onLayout={(e) => {
           const h = Math.round(e.bounds.size.height);
           if (h > 0 && h !== untracked(leftHeight)) leftHeight.set(h);
         }}
       >
-        <If when={!props.hideTitle && !props.embedded}>
+        <If when={!props.hideTitle}>
           <Text class={`${uiType("base")} font-medium text-foreground`}>{tr("New Super Agent", "新建 Super Agent")}</Text>
         </If>
 
-        <If when={props.embedded}>
-          <If when={subView() === "main"}>
-            <View testID={`${tid}-configure-main`} class="w-full gap-2.5">
-              <Input
-                autoFocus={props.autoFocus ?? true}
-                value={name()}
-                placeholder={tr("Name", "名字")}
-                accessibilityLabel={tr("Super Agent name", "Super Agent 名称")}
-                testID={`${tid}-name-input`}
-                onChange={({ value }) => name.set(value)}
-                onSubmit={requestSubmit}
-                onFocus={() => props.onInputFocusChange?.(true)}
-                onBlur={() => props.onInputFocusChange?.(false)}
-                class={`${uiHeight(36)} w-full rounded-lg corner-squircle px-3 ${uiType("base")} font-medium text-foreground caret-brand placeholder:text-subtle ${FIELD_SURFACE}`}
-              />
-              <Input
-                value={description()}
-                placeholder={tr("Role or personality (optional)", "角色或性格（可选）")}
-                accessibilityLabel={tr("Super Agent description", "Super Agent 描述")}
-                testID={`${tid}-description-input`}
-                onChange={({ value }) => description.set(value)}
-                onSubmit={requestSubmit}
-                onFocus={() => props.onInputFocusChange?.(true)}
-                onBlur={() => props.onInputFocusChange?.(false)}
-                class={`${uiHeight(36)} w-full rounded-lg corner-squircle px-3 ${uiType("base")} text-foreground caret-brand placeholder:text-subtle ${FIELD_SURFACE}`}
-              />
-              <CreateSummaryCard
-                testIDPrefix={tid}
-                coat={coat}
-                image={image}
-                engineId={() => currentEngine()?.id ?? engine()}
-                engineName={() => currentEngine()?.name ?? ""}
-                modelSummary={summaryText}
-                engineAvailable={() => engines().length > 0}
-                onOpenLook={() => openSubView("look")}
-                onOpenEngine={() => openSubView("engine")}
-              />
-            </View>
-          </If>
+        <View class={`${props.hideTitle ? "" : "mt-3"} size-18 items-center justify-center overflow-hidden rounded-full border-[0.5px] border-hairline bg-card shadow-raised`}>
+          <PersonaAvatar avatar={() => image()} coat={() => coat()} size={52} mood="happy" testID={`${tid}-create-avatar-preview`} />
+        </View>
 
-          <If when={subView() === "look"}>
-            <View testID={`${tid}-look-subview`} class="min-h-0 flex-1 flex-col">
-              <CreateLookGrid
-                testID={`${tid}-create-coat-picker`}
-                testIDPrefix={tid}
-                coatTestID={(id) => `${tid}-create-coat-${id}`}
-                imageTestID={`${tid}-create-upload-image`}
-                coat={coat}
-                image={image}
-                allowUpload
-                onChooseCoat={(id) => {
-                  coat.set(id);
-                  image.set(undefined);
-                }}
-                onChooseImage={() => void pickImage()}
-                onClearImage={() => image.set(undefined)}
-              />
-            </View>
-          </If>
+        <View class="mt-3">
+          <PersonaAvatarChoices
+            testID={`${tid}-create-coat-picker`}
+            coatTestID={(id) => `${tid}-create-coat-${id}`}
+            imageTestID={`${tid}-create-upload-image`}
+            tile="md"
+            coat={coat}
+            image={image}
+            onChooseCoat={(id) => {
+              coat.set(id);
+              image.set(undefined);
+            }}
+            onChooseImage={() => void pickImage()}
+          />
+        </View>
 
-          <If when={subView() === "engine"}>
-            <View testID={`${tid}-engine-subview`} class="min-h-0 flex-1 flex-col">
-              <PersonaEnginePanel
-                headerMode="tabs"
-                fillHeight={true}
-                panelWidth={() => props.enginePanelWidth?.() ?? 472}
-                active={() => isActive() && subView() === "engine"}
-                agents={engines}
-                agentId={engine}
-                models={engineModels}
-                selectedModel={selectedModel}
-                thinkingLevels={availableThinking}
-                selectedThinking={selectedThinking}
-                modelConfigs={() => cachedModelConfigsForAgent(engine())}
-                selectedConfigs={selectedConfigs}
-                onSelectEngine={chooseEngine}
-                onSelectModel={chooseModel}
-                onSelectThinking={(level) => selectedThinking.set(level)}
-                onSelectConfig={chooseConfig}
-                onInputFocusChange={props.onInputFocusChange}
-                testIDPrefix={tid}
-              />
-            </View>
-          </If>
-        </If>
-
-        <If when={!props.embedded}>
-          <View class={`${props.hideTitle ? "" : "mt-3"} size-18 items-center justify-center overflow-hidden rounded-full border-[0.5px] border-hairline bg-card shadow-raised`}>
-            <PersonaAvatar avatar={() => image()} coat={() => coat()} size={52} mood="happy" testID={`${tid}-create-avatar-preview`} />
-          </View>
-        </If>
-
-        <If when={!props.embedded}>
-          <View class="mt-3">
-            <PersonaAvatarChoices
-              testID={`${tid}-create-coat-picker`}
-              coatTestID={(id) => `${tid}-create-coat-${id}`}
-              imageTestID={`${tid}-create-upload-image`}
-              tile="md"
-              coat={coat}
-              image={image}
-              onChooseCoat={(id) => {
-                coat.set(id);
-                image.set(undefined);
-              }}
-              onChooseImage={() => void pickImage()}
-            />
-          </View>
-        </If>
-
-        <If when={!props.embedded}>
         <Input
           autoFocus={props.autoFocus ?? true}
           value={name()}
@@ -616,11 +504,9 @@ export function PersonaForm(props: {
           onSubmit={requestSubmit}
           onFocus={() => props.onInputFocusChange?.(true)}
           onBlur={() => props.onInputFocusChange?.(false)}
-          class={`${uiHeight(32)} ${props.embedded ? "mt-1" : "mt-4"} w-full rounded-lg corner-squircle px-3 ${props.embedded ? "" : "text-center"} ${uiType("base")} font-medium text-foreground caret-brand placeholder:text-subtle ${FIELD_SURFACE}`}
+          class={`${uiHeight(32)} mt-4 w-full rounded-lg corner-squircle px-3 text-center ${uiType("base")} font-medium text-foreground caret-brand placeholder:text-subtle ${FIELD_SURFACE}`}
         />
-        </If>
 
-        <If when={!props.embedded}>
         <Input
           value={description()}
           placeholder={tr("Role or personality (optional)", "角色或性格（可选）")}
@@ -632,9 +518,8 @@ export function PersonaForm(props: {
           onBlur={() => props.onInputFocusChange?.(false)}
           class={`${uiHeight(32)} mt-2.5 w-full rounded-lg corner-squircle px-3 ${uiType("base")} text-foreground caret-brand placeholder:text-subtle ${FIELD_SURFACE}`}
         />
-        </If>
 
-        {!props.embedded && engines().length >= 1 ? (
+        {engines().length >= 1 ? (
           <View
             testID={`${tid}-engine-island`}
             class={`mt-2.5 w-full overflow-hidden rounded-2xl corner-squircle border-[0.5px] transition-colors duration-200 ease-out-quint ${
@@ -710,7 +595,7 @@ export function PersonaForm(props: {
           <View class="mt-2.5 w-full">{props.leftFooterSlot}</View>
         </If>
 
-        <If when={!props.hideFooter && !props.embedded}>
+        <If when={!props.hideFooter}>
           <View class="mt-4 w-full flex-row items-center justify-end gap-2">
             <If when={Boolean(props.footerStartSlot)}>
               <View class="mr-auto">{props.footerStartSlot}</View>

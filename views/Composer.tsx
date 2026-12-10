@@ -1434,14 +1434,22 @@ export function Composer(props?: {
     }
   });
 
+  /** When the user temporarily steps out of a question card to queue a chat message. */
+  const composeDuringForm = signal<string | undefined>(undefined);
   const formDialog = () => {
     const dialog = s.pendingDialog();
     return dialog?.method === "form" && s.isActive() ? dialog : undefined;
   };
   const formInStream = () => Boolean(formDialog()) && (s.formInStream?.() ?? false);
-  /** Coding sessions present `QuestionForm` as a floating card above the intact three-island bar instead of eating it. */
-  const showFloatingForm = () => Boolean(formDialog()) && !formInStream();
-  const shownFloatingForm = keepLast(() => (showFloatingForm() ? formDialog() : undefined));
+  /** Coding sessions let `QuestionForm` take over the bottom dock in place until the user explicitly steps out to queue a draft. */
+  const showFormTakeover = () => Boolean(formDialog()) && !formInStream() && composeDuringForm() !== formDialog()?.id;
+  const showFormResume = () => Boolean(formDialog()) && !formInStream() && composeDuringForm() === formDialog()?.id;
+  const shownFormResume = keepLast(() => (showFormResume() ? formDialog() : undefined));
+
+  effect(() => {
+    const id = formDialog()?.id;
+    if (!id && untracked(composeDuringForm)) composeDuringForm.set(undefined);
+  });
 
   const replyTarget = () => s.replyTarget?.();
 
@@ -1455,8 +1463,16 @@ export function Composer(props?: {
 
   effect(() => {
     s.focusTick();
-    if (s.isActive() && s.isFocused()) input?.focus();
-    else if (!s.isActive()) input?.blur();
+    // The keyboard is the composer's only while this surface is active & focused
+    // and no question card currently owns the bottom dock.
+    if (s.isActive() && s.isFocused() && !showFormTakeover()) input?.focus();
+    else if (!s.isActive() || showFormTakeover()) input?.blur();
+  });
+
+  // Escape while temporarily drafting a queued message returns to the waiting question card.
+  effect(() => {
+    if (!showFormResume() || !s.isFocused()) return;
+    cleanup(keymap.bind("escape", () => composeDuringForm.set(undefined), { when: "always" }));
   });
 
   const questionOpen = () => s.pendingDialog()?.method === "form";
@@ -2090,32 +2106,45 @@ export function Composer(props?: {
         class={`pointer-events-auto relative ${chatStage(isPersonaBar())}`}
       >
         {s.renderExtensionPrompt ? s.renderExtensionPrompt() : <ExtensionPrompt />}
-        <Reveal open={showFloatingForm()} offset={6}>
-          <If when={shownFloatingForm()}>
+        <Presence show={showFormResume()} scaleFrom={0.98}>
+          <If when={shownFormResume()}>
             {(dialog) => (
               <View
-                testID="composer-question-card"
-                class="mb-2 overflow-hidden rounded-[20px] corner-squircle border-[0.5px] border-hairline bg-card/96 px-4 pb-3 pt-3.5 shadow-popover dark:bg-popover/92"
-                style={platform.os === "linux" ? undefined : glassDuringResize(GLASS_REGULAR)}
+                testID="composer-form-resume"
+                class="mx-auto mb-2.5 w-full max-w-[680px] flex-row items-center justify-between gap-2 rounded-2xl corner-squircle border-[0.5px] border-hairline bg-card px-3.5 py-2 shadow-field dark:bg-card/95 dark:shadow-field-dark"
               >
-                <QuestionForm
-                  request={dialog()}
-                  onAnswer={s.answerDialog}
-                  shortcuts={s.isFocused()}
-                />
+                <View class="min-w-0 flex-1 flex-row items-center gap-2">
+                  <Icon name="message" size={14} tone="brand-text" />
+                  <Text class={`truncate ${uiType("sm")} text-muted-foreground`}>
+                    {dialog().fields.length > 1
+                      ? tf("{agent} is waiting on {fields} questions", "{agent} 正在等待回答 {fields} 个问题", { agent: dialog().agent, fields: dialog().fields.length })
+                      : tf("{agent} is waiting for your answer", "{agent} 正在等待你的回答", { agent: dialog().agent })}
+                  </Text>
+                </View>
+                <BaseButton
+                  testID="question-resume"
+                  onPress={() => composeDuringForm.set(undefined)}
+                  class={`${uiHeight(24)} shrink-0 flex-row items-center gap-1 rounded-md corner-squircle bg-brand-soft px-2 ${uiType("xs")} font-medium text-brand-text ${PRESS} ${FOCUS_RING} hover:bg-brand/15`}
+                >
+                  <Text>{tr("Answer", "返回回答")}</Text>
+                </BaseButton>
               </View>
             )}
           </If>
-        </Reveal>
+        </Presence>
         <SlashMenu menu={slash} agentName={s.agentName} onChoose={completeSlash} anchor={column()} width={columnWidth()} />
         <DocMentionMenu menu={docMention} onChoose={chooseDocMention} anchor={column()} width={columnWidth()} />
-        <AttachmentTray store={s} />
-        <View>
-          <ExtensionLines store={s} below={false} />
-          <View
-            testID={desktopUnified() ? "composer-message-bar-islands" : undefined}
-            class={desktopUnified() ? "flex-row items-end gap-2" : undefined}
-          >
+        <If
+          when={showFormTakeover() ? formDialog() : undefined}
+          else={
+            <>
+              <AttachmentTray store={s} />
+              <View>
+                <ExtensionLines store={s} below={false} />
+                <View
+                  testID={desktopUnified() ? "composer-message-bar-islands" : undefined}
+                  class={desktopUnified() ? "flex-row items-end gap-2" : undefined}
+                >
             <If when={desktopUnified()}>
               {renderDesktopAttach()}
             </If>
@@ -2285,6 +2314,41 @@ export function Composer(props?: {
           </View>
           <ExtensionLines store={s} below />
         </View>
+            </>
+          }
+        >
+          {(dialog) => (
+            <View
+              testID="composer-question-card"
+              class="mx-auto w-full max-w-[680px] rounded-[20px] corner-squircle border-[0.5px] border-hairline bg-card px-4 pb-3 pt-3.5 shadow-raised dark:bg-card/95"
+              style={enter("fadeInUp")}
+            >
+              <QuestionForm
+                request={dialog()}
+                onAnswer={s.answerDialog}
+                shortcuts={s.isFocused()}
+                footerLeft={
+                  <BaseButton
+                    testID="question-to-draft"
+                    onPress={() => {
+                      composeDuringForm.set(dialog().id);
+                      queueMicrotask(() => input?.focus());
+                    }}
+                    class={`-ml-2 ${uiHeight(24)} flex-row items-center gap-1.5 rounded-md corner-squircle px-2 text-subtle ${PRESS} ${FOCUS_RING} hover:bg-accent hover:text-foreground`}
+                  >
+                    <Icon name="queue" size={12} tone="subtle" />
+                    <Text class={`${uiType("xs")}`}>
+                      {s.draft().trim() ? tr("Draft", "草稿") : tr("Queue message", "排队消息")}
+                    </Text>
+                    <If when={s.draft().trim()}>
+                      <View class="size-1.5 rounded-full bg-brand" />
+                    </If>
+                  </BaseButton>
+                }
+              />
+            </View>
+          )}
+        </If>
         <If when={mobileRow}>
           <MobileComposerOptions
             page={inputOptions()}

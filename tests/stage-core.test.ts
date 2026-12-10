@@ -81,8 +81,8 @@ test("overlay-to-overlay navigation never overwrites the original return target"
   expect(currentView()).toEqual({ name: "doc", docId: "/tmp/stage-return.md" });
   expect(isStageView()).toBe(false);
 
-  openCreateStage({ view: "configure", nameDraft: "Scout", chips: ["nova"], intent: "group" });
-  expect(currentView()).toEqual({ name: "create", view: "configure", nameDraft: "Scout", chips: ["nova"], intent: "group" });
+  openCreateStage({ view: "group", nameDraft: "Scout", chips: ["nova"], intent: "group" });
+  expect(currentView()).toEqual({ name: "create", view: "group", nameDraft: "Scout", chips: ["nova"], intent: "group" });
   expect(underlyingView()).toEqual({ name: "doc", docId: "/tmp/stage-return.md" });
 
   leaveStage();

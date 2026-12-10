@@ -197,10 +197,10 @@ test("creating personal agents keeps each in the top persona area and their work
   // Work a persona started is a normal project row at the same level as user work.
   expect(app.count("id:sidebar-workspaces >> text:Survey parser options")).toBe(1);
 
-  // The creation affordance opens a compact form; a name and optional role become a new persona.
+  // The creation affordance opens the split menu popover; picking New Super Agent goes straight to the compact form.
   await app.press("id:sidebar-create");
-  await app.waitFor("id:create-sheet");
-  await app.press("id:create-option-blank");
+  await app.waitFor("id:create-menu-agent");
+  await app.press("id:create-menu-agent");
   await app.waitFor("id:persona-create-form");
   await app.type("label:Super Agent name", "Nova");
   await app.type("id:persona-description-input", "A careful researcher");
@@ -231,31 +231,30 @@ test("the creation panel picks a coat, preset, image and engine in one pass", as
   await app.waitFor("text:What are we building?");
 
   await app.press("id:sidebar-create");
-  await app.waitFor("id:create-sheet");
-  await app.press("id:create-option-blank");
-  await app.waitFor("id:persona-configure-main");
-  expect(app.count("id:create-preview-avatar")).toBe(1);
+  await app.waitFor("id:create-menu-agent");
+  await app.press("id:create-menu-agent");
+  await app.waitFor("id:persona-create-form");
+  expect(app.count("id:persona-avatar-preview")).toBe(1);
   expect(app.count("id:persona-create-coat-picker")).toBe(0);
   expect(app.count("id:persona-engine-claude")).toBe(0);
-  expect(app.count("id:persona-look-row")).toBe(1);
-  expect(app.count("id:persona-engine-row")).toBe(1);
+  expect(app.count("id:persona-avatar-trigger")).toBe(1);
+  expect(app.count("id:persona-engine-trigger")).toBe(1);
 
-  await app.press("id:persona-look-row");
+  await app.press("id:persona-avatar-trigger");
   await app.waitFor("id:persona-create-coat-picker");
   await app.press("id:persona-create-coat-shiba");
   await app.press("id:persona-create-upload-image");
-  await app.press("id:create-submit");
-  await app.waitFor("id:persona-configure-main");
+  await app.waitUntil(() => app.count("id:persona-create-coat-picker") === 0);
 
   expect(app.count("id:persona-preset-quick-picks")).toBe(0);
   expect(app.count("id:persona-preset-coding")).toBe(0);
   await app.type("id:persona-description-input", "A pragmatic pair programmer who knows my projects.");
   expect(app.value("id:persona-description-input")).toBe("A pragmatic pair programmer who knows my projects.");
-  await app.press("id:persona-engine-row");
+  await app.press("id:persona-engine-trigger");
   await app.waitFor("id:persona-model-list");
   await app.press("id:persona-engine-claude");
-  await app.press("id:create-submit");
-  await app.waitFor("id:persona-configure-main");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:persona-engine-panel") === 0);
   await app.type("label:Super Agent name", "Nova");
   await app.press("id:create-submit");
   await app.waitUntil(() => app.count("id:persona-create-form") === 0);
@@ -277,8 +276,8 @@ test("Agent Space settings renames a persona and puts a custom avatar on every p
   await app.waitFor("text:What are we building?");
 
   await app.press("id:sidebar-create");
-  await app.waitFor("id:create-sheet");
-  await app.press("id:create-option-blank");
+  await app.waitFor("id:create-menu-agent");
+  await app.press("id:create-menu-agent");
   await app.waitFor("id:persona-create-form");
   await app.type("label:Super Agent name", "Nova");
   await app.press("id:create-submit");
@@ -458,8 +457,8 @@ test("engine choices are remembered independently for each personal agent", asyn
 
   // Create a second persona, then switch only it to Claude Code.
   await app.press("id:sidebar-create");
-  await app.waitFor("id:create-sheet");
-  await app.press("id:create-option-blank");
+  await app.waitFor("id:create-menu-agent");
+  await app.press("id:create-menu-agent");
   await app.waitFor("id:persona-create-form");
   await app.type("label:Super Agent name", "Nova");
   await app.press("id:create-submit");
@@ -498,8 +497,8 @@ test("model and thinking choices drift independently per personal agent", async 
   // A new persona begins in its own preference scope, then drifts independently:
   // Nova's DeepSeek pick never rewrites Pip's GPT/High.
   await app.press("id:sidebar-create");
-  await app.waitFor("id:create-sheet");
-  await app.press("id:create-option-blank");
+  await app.waitFor("id:create-menu-agent");
+  await app.press("id:create-menu-agent");
   await app.waitFor("id:persona-create-form");
   await app.type("label:Super Agent name", "Nova");
   await app.press("id:create-submit");
@@ -570,8 +569,8 @@ test("delete is protected on the default persona and removes a confirmed custom 
   // A custom persona can be deleted only through the confirmation dialog; its row
   // and header leave while the protected default Pip remains.
   await app.press("id:sidebar-create");
-  await app.waitFor("id:create-sheet");
-  await app.press("id:create-option-blank");
+  await app.waitFor("id:create-menu-agent");
+  await app.press("id:create-menu-agent");
   await app.waitFor("id:persona-create-form");
   await app.type("label:Super Agent name", "Nova");
   await app.press("id:create-submit");
@@ -683,8 +682,8 @@ test("a persona the daemon already holds is adopted instead of started again", a
   // Creating a persona whose id the daemon already holds adopts it too —
   // the toast this used to raise was "Nova 启动失败: the personal agent already runs as s_nova".
   await app.press("id:sidebar-create");
-  await app.waitFor("id:create-sheet");
-  await app.press("id:create-option-blank");
+  await app.waitFor("id:create-menu-agent");
+  await app.press("id:create-menu-agent");
   await app.waitFor("id:persona-create-form");
   await app.type("label:Super Agent name", "Nova");
   await app.press("id:create-submit");
@@ -723,8 +722,8 @@ test("a custom persona start upgrades a deferred stale daemon instead of collidi
   await app.waitFor("text:What are we building?");
 
   await app.press("id:sidebar-create");
-  await app.waitFor("id:create-sheet");
-  await app.press("id:create-option-blank");
+  await app.waitFor("id:create-menu-agent");
+  await app.press("id:create-menu-agent");
   await app.waitFor("id:persona-create-form");
   await app.type("label:Super Agent name", "nsh");
   await app.type("id:persona-description-input", "Native shell helper");
@@ -1187,18 +1186,17 @@ test("Dynamic Island creation dialog handles folded summary, single engine, dire
   await app.waitFor("text:What are we building?");
 
   await app.press("id:sidebar-create");
-  await app.waitFor("id:create-sheet");
-  await app.press("id:create-option-blank");
-  await app.waitFor("id:persona-configure-main");
+  await app.waitFor("id:create-menu-agent");
+  await app.press("id:create-menu-agent");
+  await app.waitFor("id:persona-create-form");
 
-  // The compact main page exposes engine details only behind its summary row.
+  // The compact modal exposes engine details behind a single SettingGroup capsule row.
   expect(app.count("id:persona-engine-island")).toBe(0);
   expect(app.count("id:persona-engine-summary")).toBe(0);
   expect(app.count("id:persona-engine-wing")).toBe(0);
-  expect(app.count("id:persona-engine-row")).toBe(1);
-  expect(app.count("id:create-preview-name")).toBe(1);
+  expect(app.count("id:persona-engine-trigger")).toBe(1);
 
-  await app.press("id:persona-engine-row");
+  await app.press("id:persona-engine-trigger");
   await app.waitFor("id:persona-model-list");
   expect(app.count("id:persona-model-search")).toBe(1);
   expect(app.count("id:persona-thinking-segmented")).toBe(1);
@@ -1242,8 +1240,8 @@ test("Dynamic Island creation dialog handles folded summary, single engine, dire
   await app.press("id:persona-thinking-high");
   await app.press("id:persona-config-speed-fast");
 
-  await app.press("id:create-submit");
-  await app.waitFor("id:persona-configure-main");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:persona-engine-panel") === 0);
   await app.clear("label:Super Agent name");
   await app.type("label:Super Agent name", "Sora");
   await app.press("id:create-submit");
@@ -1274,12 +1272,12 @@ test("the engine summary opens the shared panel even when only one engine is ins
   await app.waitFor("text:What are we building?");
 
   await app.press("id:sidebar-create");
-  await app.waitFor("id:create-sheet");
-  await app.press("id:create-option-blank");
-  await app.waitFor("id:persona-configure-main");
+  await app.waitFor("id:create-menu-agent");
+  await app.press("id:create-menu-agent");
+  await app.waitFor("id:persona-create-form");
   expect(app.count("id:persona-engine-island")).toBe(0);
-  expect(app.count("id:persona-engine-row")).toBe(1);
-  await app.press("id:persona-engine-row");
+  expect(app.count("id:persona-engine-trigger")).toBe(1);
+  await app.press("id:persona-engine-trigger");
   await app.waitFor("id:persona-model-list");
   expect(app.count("id:persona-engine-single")).toBe(1);
   expect(app.count("id:persona-model-claude-sonnet-4-5")).toBe(1);

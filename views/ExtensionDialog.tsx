@@ -1,16 +1,15 @@
-import { effect, keyboardFrame, platform, Scroll, signal, Text, View, type ViewStyle } from "nsh";
+import { effect, keyboardFrame, platform, Scroll, signal, Text, View } from "nsh";
 import { Button as BaseButton, Input } from "nsh/base";
 import { clip, compactPath } from "../lib/format";
 import { tr, tf } from "../lib/i18n";
 import { compactLayout, hapticLight, hapticNotification, hapticSelection, markHorizontalScrollTouch } from "../lib/layout";
-import { glassDuringResize } from "../lib/resize";
 import { answerDialog, cancelPendingDialog, currentView, isPersonaSession, pendingDialog, pendingDialogCount } from "../store/app";
 import { Button } from "../ui/Button";
 import { TextField } from "../ui/Controls";
 import { Icon, type IconName } from "../ui/Icon";
 import { MobileSheet } from "../ui/MobileSheet";
-import { FloatingLayer, keepLast, Reveal } from "../ui/motion";
-import { FIELD_SURFACE, FOCUS_RING, GLASS_REGULAR, PRESS } from "../ui/styles";
+import { FloatingLayer, keepLast, Presence } from "../ui/motion";
+import { FIELD_SURFACE, FOCUS_RING, PRESS } from "../ui/styles";
 import { uiMinHeight, uiType } from "../ui/typography";
 import { QuestionForm } from "./QuestionForm";
 
@@ -271,14 +270,6 @@ export function hasInlinePrompt() {
   return !!dialog && currentView().name === "chat" && dialog.method !== "editor" && dialog.method !== "form";
 }
 
-/** Native macOS 26 Liquid Glass for the floating prompt card above Composer, frosted blur on Windows, no platform blur on Linux. */
-const PROMPT_GLASS: ViewStyle | undefined =
-  platform.os === "macos"
-    ? GLASS_REGULAR
-    : platform.os === "windows"
-      ? { backdropFilter: GLASS_REGULAR.backdropFilter }
-      : undefined;
-
 const DIALOG_PANEL_TINT = platform.os === "macos" ? "bg-popover/48 dark:bg-popover/46" : "";
 
 /**
@@ -310,14 +301,13 @@ export function ExtensionPrompt() {
   };
 
   return (
-    <Reveal open={hasInlinePrompt()} offset={6}>
+    <Presence show={hasInlinePrompt()} scaleFrom={0.98}>
       <If when={shownDialog()}>
         <View
           role="region"
           accessibilityLabel={tr("Confirmation prompt", "确认提示")}
           testID="extension-prompt"
-          class="mx-4 mb-2 gap-2.5 overflow-hidden rounded-2xl corner-squircle border-[0.5px] border-hairline bg-card/96 shadow-popover dark:bg-popover/92 p-3.5"
-          style={glassDuringResize(PROMPT_GLASS)}
+          class="mx-auto mb-2.5 w-full max-w-[680px] gap-2.5 rounded-2xl corner-squircle border-[0.5px] border-hairline bg-card p-3.5 shadow-raised dark:bg-card/95"
         >
         <If when={of("confirm")}>
           {(dialog) => {
@@ -472,7 +462,7 @@ export function ExtensionPrompt() {
         </If>
         </View>
       </If>
-    </Reveal>
+    </Presence>
   );
 }
 

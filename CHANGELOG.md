@@ -11,6 +11,18 @@ Format guidelines for contributors and agents are defined in `AGENTS.md` (`## Re
 
 ### Fixed
 
+## v0.3.1 (2026-12-11)
+
+### Improved
+
+- **Native IM creation flow**: Clicking `+` now opens a clean split menu for creating a Super Agent or starting a group chat — New Super Agent opens a focused centered sheet with top templates, and New Group uses a standard searchable member checklist instead of mixing both flows together.
+- **Centered cinema image lightbox**: Redesigned media preview into a full-window dark cinema backdrop that geometrically centers images across the entire window with a single clean bottom bar for single or multi-image galleries.
+- **Cleaner interactive question dock**: Interactive agent questions now take over the bottom dock cleanly with zero clipped dark shadow seams, while keeping a quiet option to queue a follow-up message.
+
+### Fixed
+
+- **False delivery failures on queued messages**: Fixed a command-response routing collision across attached sessions that could falsely flag a queued message with a red retry icon while an agent was busy before flipping it to Read moments later.
+
 ## v0.3.0 (2026-12-10)
 
 ### New

@@ -494,7 +494,7 @@ export function Palette() {
         icon: "plus",
         run: () => {
           setPaletteOpen(false);
-          openCreate({ view: "configure" });
+          openCreate({ view: "agent" });
         },
       },
       {
@@ -505,7 +505,7 @@ export function Palette() {
         icon: "agents",
         run: () => {
           setPaletteOpen(false);
-          openCreate({ intent: "group" });
+          openCreate({ view: "group" });
         },
       },
       {

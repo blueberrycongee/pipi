@@ -187,7 +187,7 @@ test("rail tiles stay quiet on hover while their labels and the footer's icon-on
 
   await app.hover("id:sidebar-rail-add");
   await app.wait(800);
-  await app.waitFor("text:New");
+  await app.waitFor("text:New Super Agent or Group");
   await app.hover("id:sidebar-rail-automations");
   await app.wait(800);
   await app.waitFor("text:Automations");
@@ -216,15 +216,13 @@ test("clicking Super Agent tiles switches active conversation, and footer + / ge
   await app.press("id:sidebar-rail-persona-researcher");
   await app.waitFor("text:Hey, I'm Researcher.");
 
-  // Footer `+` opens the New Super Agent creation form.
+  // Footer `+` opens the lightweight create menu popover, routing directly to New Super Agent.
   await app.press("id:sidebar-rail-add");
-  await app.waitFor("id:create-sheet");
-  await app.press("id:create-option-blank");
+  await app.waitFor("id:create-menu");
+  await app.press("id:create-menu-agent");
   await app.waitFor("id:persona-create-form");
   await app.keyboard.press("escape");
-  await app.waitUntil(() => app.count("id:persona-create-form") === 0);
-  await app.keyboard.press("escape");
-  await app.waitUntil(() => app.count("id:create-sheet") === 0);
+  await app.waitUntil(() => app.count("id:create-sheet-layer") === 0);
 
   // Footer `bolt` opens the global Automations watchboard.
   await app.press("id:sidebar-rail-automations");

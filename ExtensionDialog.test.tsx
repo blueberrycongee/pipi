@@ -69,8 +69,8 @@ test("the inline permission prompt floats clear of the composer as a closed roun
   await app.waitUntil(() => {
     const prompt = app.layout("id:extension-prompt");
     const bar = app.layout("id:composer-message-bar");
-    // `mb-2` leaves 8pt clear separation above the unified three-island capsule.
-    return !!prompt && !!bar && Math.abs(bar.y - (prompt.y + prompt.height) - 8) <= 1;
+    // `mb-2.5` leaves 10pt clear separation above the unified three-island capsule.
+    return !!prompt && !!bar && Math.abs(bar.y - (prompt.y + prompt.height) - 10) <= 1 && prompt.width <= 680.5;
   }, { timeout: 10_000 });
 
   await app.press("id:extension-prompt >> text:Allow");
@@ -79,8 +79,10 @@ test("the inline permission prompt floats clear of the composer as a closed roun
   const source = await extensionDialogSource();
   expect(source).toContain('memory: "sparkle"');
   expect(source).toContain('session_send: "message"');
-  expect(source).toContain("mx-4 mb-2");
-  expect(source).toContain("rounded-2xl corner-squircle border-[0.5px] border-hairline bg-card/96 shadow-popover dark:bg-popover/92");
+  expect(source).toContain("mx-auto mb-2.5 w-full max-w-[680px]");
+  expect(source).toContain("rounded-2xl corner-squircle border-[0.5px] border-hairline bg-card p-3.5 shadow-raised dark:bg-card/95");
+  expect(source).not.toContain("shadow-popover");
+  expect(source).not.toContain("GLASS_REGULAR");
   expect(source).not.toContain("mx-4 -mb-2");
   expect(source).not.toContain("rounded-t-2xl");
   expect(source).not.toContain("border-b-0");

@@ -5,59 +5,11 @@ import { formOptionLabel } from "../lib/form-answers";
 import { tr, tf } from "../lib/i18n";
 import type { ExtensionUiAnswer, ExtensionUiForm, FormField, FormValue, FormValues } from "../pi/protocol";
 import { formContent, meaningfulFormMessage } from "../sidecar/acp-form.mjs";
-import { AgentLogo, type AgentLogoId } from "../ui/AgentLogo";
 import { Button, IconButton } from "../ui/Button";
 import { TextField } from "../ui/Controls";
 import { Icon } from "../ui/Icon";
 import { FOCUS_RING, PRESS } from "../ui/styles";
 import { uiMinHeight, uiType } from "../ui/typography";
-
-const AGENT_LOGO_PATTERNS: readonly [RegExp, AgentLogoId][] = [
-  [/antigravity|\bagy\b/i, "antigravity"],
-  [/claude/i, "claude"],
-  [/codex|openai/i, "codex"],
-  [/devin/i, "devin"],
-  [/opencode/i, "opencode"],
-  [/cursor/i, "cursor"],
-  [/gemini/i, "gemini"],
-  [/copilot/i, "copilot"],
-  [/grok/i, "grok"],
-  [/goose/i, "goose"],
-  [/kimi/i, "kimi"],
-  [/qwen/i, "qwen"],
-  [/minimax|\bmcode\b/i, "minimax"],
-  [/qoder/i, "qoder"],
-  [/deepseek|\bdsh\b/i, "dsh"],
-  [/hermes/i, "hermes"],
-  [/kiro/i, "kiro"],
-  [/droid|factory/i, "droid"],
-  [/\bamp\b/i, "amp"],
-  [/cline/i, "cline"],
-  [/muse/i, "muse"],
-  [/\bfx\b/i, "fx"],
-  [/oh my pi|\bomp\b/i, "omp"],
-  [/vibe/i, "vibe"],
-  [/auggie|augment/i, "auggie"],
-  [/junie/i, "junie"],
-  [/kilo/i, "kilo"],
-  [/openhands/i, "openhands"],
-  [/^pi$/i, "pi"],
-];
-
-function resolveAgentLogo(agent: string): AgentLogoId | undefined {
-  const clean = agent.trim();
-  if (!clean) return undefined;
-  return AGENT_LOGO_PATTERNS.find(([pattern]) => pattern.test(clean))?.[1];
-}
-
-function AgentMark(props: { agent: string }) {
-  const logo = () => resolveAgentLogo(props.agent);
-  return (
-    <If when={logo()} else={<Icon name="message" size={14} tone="brand-text" />}>
-      {(id) => <AgentLogo id={id()} size={14} />}
-    </If>
-  );
-}
 
 /**
  * Stepped, keyboard-first question surface for agent elicitations.
@@ -367,9 +319,6 @@ export function QuestionForm(props: {
   const nextLabel = () => tr("Next", "下一题");
   const submitLabel = () => (props.persona ? tr("Submit", "提交") : tr("Reply", "回复"));
   const actionLabels = () => [nextLabel(), submitLabel()];
-  const showAgent = () => !props.persona && Boolean(props.request.agent.trim());
-  const showContextMeta = () => showAgent() || Boolean(headerSub());
-
   return (
     <View testID="question-form" class={`min-w-0 w-full ${props.compact ? "gap-2.5" : "gap-3"}`}>
       {/* The active question owns the first row; stepped progress rides at its right. */}
@@ -385,32 +334,7 @@ export function QuestionForm(props: {
               </If>
             </View>
             <If when={total() > 1}>
-              <View testID="question-pager" class="shrink-0 flex-row items-center gap-1.5">
-                <View class="flex-row items-center gap-1 pr-0.5">
-                  <Each of={props.request.fields} key={(field) => field.id}>
-                    {(field, idx) => {
-                      const active = () => idx() === stepIndex();
-                      const done = () => fieldAnswered(field());
-                      return (
-                        <BaseButton
-                          onPress={() => setStep(idx())}
-                          accessibilityLabel={tf("Question {idx} of {total}", "第 {idx} 题，共 {total} 题", {"idx": idx() + 1, "total": total()})}
-                          class={`h-3 items-center justify-center rounded-full px-0.5 ${FOCUS_RING}`}
-                        >
-                          <View
-                            class={`h-1.5 rounded-full transition-all duration-150 ${
-                              active()
-                                ? "w-4 bg-brand"
-                                : done()
-                                  ? "w-1.5 bg-foreground/50"
-                                  : "w-1.5 bg-muted-foreground/25"
-                            }`}
-                          />
-                        </BaseButton>
-                      );
-                    }}
-                  </Each>
-                </View>
+              <View testID="question-pager" class="shrink-0 flex-row items-center gap-1">
                 <IconButton
                   icon="chevronLeft"
                   size="sm"
@@ -434,19 +358,11 @@ export function QuestionForm(props: {
         )}
       </If>
 
-      {/* Engine identity and form-level context stay secondary under the question. */}
-      <If when={showContextMeta() || intro()}>
+      {/* Form-level context stays quiet and only renders when it adds detail beyond the active question. */}
+      <If when={headerSub() || intro()}>
         <View testID="question-context" class="gap-1">
-          <If when={showContextMeta()}>
-            <View class="min-w-0 flex-row items-center gap-1.5">
-              <If when={showAgent()}>
-                <AgentMark agent={props.request.agent} />
-                <Text class={`shrink-0 ${uiType("xs")} font-medium text-muted-foreground`}>{props.request.agent}</Text>
-              </If>
-              <If when={headerSub()}>
-                <Text class={`min-w-0 flex-1 truncate ${uiType("xs")} text-subtle`}>{`${showAgent() ? "· " : ""}${headerSub()}`}</Text>
-              </If>
-            </View>
+          <If when={headerSub()}>
+            <Text class={`min-w-0 truncate ${uiType("xs")} text-subtle`}>{headerSub()}</Text>
           </If>
           <If when={intro()}>
             <Text class={`${uiType("xs")} leading-relaxed text-muted-foreground`}>{intro()}</Text>

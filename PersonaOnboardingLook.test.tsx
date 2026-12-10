@@ -79,16 +79,16 @@ for (const colorScheme of ["light", "dark"] as const) {
     const app = await launch(colorScheme);
     await app.waitFor("id:sidebar-create");
     await app.press("id:sidebar-create");
-    await app.waitFor("id:create-sheet");
-    await app.press("id:create-option-blank");
+    await app.waitFor("id:create-menu-agent");
+    await app.press("id:create-menu-agent");
     await app.waitFor("id:persona-create-form");
     await app.type("id:persona-name-input", "Nova");
     expect(app.count("id:persona-preset-research")).toBe(0);
     await app.type("id:persona-description-input", "A careful researcher.");
     await shot(app, `.nsh/shots/persona-create-panel-${colorScheme}.png`);
-    expect(app.count("id:create-preview-avatar")).toBe(1);
+    expect(app.count("id:persona-avatar-preview")).toBe(1);
     expect(app.count("id:persona-create-coat-picker")).toBe(0);
-    await app.press("id:persona-look-row");
+    await app.press("id:persona-avatar-trigger");
     await app.waitFor("id:persona-create-coat-picker");
   }, 120000);
 

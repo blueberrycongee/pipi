@@ -313,3 +313,107 @@ test("leaving the viewport releases a pan drag outside it", async () => {
   await app.press("id:zoom-image-viewport", { position: { x: 60, y: 60 } });
   await app.waitFor("text:100%");
 }, 30000);
+
+test("the stage lightbox centers single and gallery photos strictly at window center and dismisses only outside the image", async () => {
+  const W = 1180;
+  const H = 780;
+  const photo1 = solidPngDataUri(1600, 1000, 56, 122, 210);
+  const photo2 = solidPngDataUri(900, 1200, 214, 112, 64);
+
+  // 1. Single-photo lightbox: centered strictly at (W/2, H/2) without colliding with top/bottom HUD.
+  const single = await open("./Harness.tsx", {
+    width: W,
+    height: H,
+    platform: "macos",
+    locale: "en-US",
+    colorScheme: "light",
+    reducedMotion: true,
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.reply": `![Hero](${photo1})`,
+    },
+  });
+  await single.waitFor("text:What are we building?");
+  await single.type("label:Message", "show one");
+  await single.submit("label:Message");
+  await single.waitUntil(() => single.count("id:media-image-card") === 1);
+  await single.press("label:Hero");
+  await single.waitFor("id:zoom-image-frame");
+
+  const singleVp = single.layout("id:zoom-image-viewport")!;
+  expect(singleVp.x).toBe(0);
+  expect(singleVp.y).toBe(0);
+  expect(singleVp.width).toBe(W);
+  expect(singleVp.height).toBe(H);
+
+  const singleFrame = single.layout("id:zoom-image-frame")!;
+  const singleCenterX = singleFrame.x + singleFrame.width / 2;
+  const singleCenterY = singleFrame.y + singleFrame.height / 2;
+  expect(Math.abs(singleCenterX - W / 2)).toBeLessThanOrEqual(2);
+  expect(Math.abs(singleCenterY - H / 2)).toBeLessThanOrEqual(2);
+
+  const topbar = single.layout("id:zoom-stage-topbar")!;
+  const bottomPill = single.layout("id:zoom-controls")!;
+  expect(topbar.height).toBe(51);
+  expect(singleFrame.y).toBeGreaterThanOrEqual(topbar.y + topbar.height);
+  expect(singleFrame.y + singleFrame.height).toBeLessThanOrEqual(bottomPill.y);
+
+  // Clicking inside the image must NOT close the lightbox; double-clicking toggles 100% zoom.
+  const fitPct = zoomPercentText(single);
+  await single.press("id:zoom-image-viewport", { position: { x: W / 2, y: H / 2 } });
+  await single.wait(60);
+  expect(single.count("id:zoom-image-frame")).toBe(1);
+  await single.press("id:zoom-image-viewport", { position: { x: W / 2, y: H / 2 } });
+  await single.waitUntil(() => zoomPercentText(single) > fitPct);
+
+  // Reset back to fit and click empty dark scrim outside the image rect to close.
+  await single.press("label:Reset zoom");
+  await single.waitUntil(() => zoomPercentText(single) === fitPct);
+  await single.press("id:zoom-image-viewport", { position: { x: 20, y: H / 2 } });
+  await single.waitUntil(() => single.count("id:zoom-image-frame") === 0);
+
+  // 2. Multi-image gallery lightbox: identical winH/2 centering (no stacked footer shift) + aligned bottom-right zoom pill.
+  const gallery = await open("./Harness.tsx", {
+    width: W,
+    height: H,
+    platform: "macos",
+    locale: "en-US",
+    colorScheme: "dark",
+    reducedMotion: true,
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.reply": `![Landscape](${photo1}) ![Portrait](${photo2})`,
+    },
+  });
+  await gallery.waitFor("text:What are we building?");
+  await gallery.type("label:Message", "show gallery");
+  await gallery.submit("label:Message");
+  await gallery.waitUntil(() => gallery.count("id:media-image-card") === 2);
+  await gallery.press("label:Landscape");
+  await gallery.waitFor("id:zoom-image-frame");
+  await gallery.waitFor("text:1 / 2");
+
+  const galleryFrame = gallery.layout("id:zoom-image-frame")!;
+  expect(Math.abs(galleryFrame.x + galleryFrame.width / 2 - W / 2)).toBeLessThanOrEqual(2);
+  expect(Math.abs(galleryFrame.y + galleryFrame.height / 2 - H / 2)).toBeLessThanOrEqual(2);
+
+  const filmstrip = gallery.layout("id:zoom-filmstrip")!;
+  const galleryZoom = gallery.layout("id:zoom-controls")!;
+  expect(galleryFrame.y + galleryFrame.height).toBeLessThanOrEqual(filmstrip.y);
+  // Filmstrip (bottom 16, h 44) and bottom-right zoom pill (bottom 20, h 36) share the exact vertical centerline.
+  expect(Math.abs(filmstrip.y + filmstrip.height / 2 - (galleryZoom.y + galleryZoom.height / 2))).toBeLessThanOrEqual(1);
+  // Zooming in hides left/right gallery chevrons so they never block the magnified photo.
+  expect(gallery.viewStyle("id:zoom-next-wrap")?.opacity).toBe(1);
+  await gallery.press("label:Zoom in");
+  await gallery.waitUntil(() => gallery.viewStyle("id:zoom-next-wrap")?.opacity === 0);
+  await gallery.press("label:Reset zoom");
+  await gallery.waitUntil(() => gallery.viewStyle("id:zoom-next-wrap")?.opacity === 1);
+
+  // Narrow window (< 680px): gallery zoom capsule folds down to percentage reset only.
+  await gallery.setViewport(620, 700);
+  await gallery.waitUntil(() => gallery.count("label:Zoom in") === 0);
+  expect(gallery.count("label:Reset zoom")).toBe(1);
+
+  await gallery.keyboard.press("escape");
+  await gallery.waitUntil(() => gallery.count("id:zoom-image-frame") === 0);
+}, 60000);

@@ -3,30 +3,22 @@ import type { PresetId } from "../lib/persona-presets";
 import { currentView, leaveStage, openCreateStage } from "../store/app";
 import { MAX_GROUP_MEMBERS } from "./create-sheet-model";
 
-/** Where the one panel stands: the browse list, one draft being configured, or the bots this Mac already has. */
-export type CreateSheetView = "browse" | "configure" | "import";
+/** The three top-level creation flows: New Super Agent (with inline template strip), New Group, or Import. */
+export type CreateSheetView = "agent" | "group" | "import";
 
-/** The configure step's second-level disclosure surface: summary, look picker, or engine picker. */
-export type CreateConfigSubView = "main" | "look" | "engine";
-
-/** What the configure view is building; its name arrives live from the form. */
+/** What the New Super Agent view is building: blank or one of the built-in presets selected in place. */
 export interface CreateDraft {
   kind: "blank" | "preset";
   presetId?: PresetId;
-  /** A name the user typed into the `To:` field before there was a row for it. */
   name: string;
 }
 
-/** The one open flag every entry (sidebar `+`, rail `+`, group section `+`, ⌘N, palette) writes. */
+/** Shared state written by every creation entry (sidebar `+` menu, rail `+` menu, ⌘K palette, context menu, mobile `+`). */
 export const createSheetOpen = signal(false);
-export const createSheetView = signal<CreateSheetView>("browse");
-/** The people on the line — the only thing that decides whether the footer makes a chat or a group. */
+export const createSheetView = signal<CreateSheetView>("agent");
+/** Selected Super Agent personaIds for the group creation checklist. */
 export const createChips = signal<string[]>([]);
-export const createQuery = signal("");
 export const createDraft = signal<CreateDraft | undefined>(undefined);
-export const createSheetIntent = signal<"group" | undefined>(undefined);
-/** Which configure sub-view is visible; leaving configure always folds it back to the summary. */
-export const createConfigSubView = signal<CreateConfigSubView>("main");
 
 function syncCreateStage() {
   if (!platform.desktop || !createSheetOpen()) return;
@@ -34,40 +26,45 @@ function syncCreateStage() {
   openCreateStage({
     view: createSheetView(),
     ...(draft?.kind === "preset" && draft.presetId ? { presetId: draft.presetId } : {}),
-    ...(draft?.kind === "blank" ? { nameDraft: draft.name } : {}),
-    chips: createChips(),
-    ...(createSheetIntent() ? { intent: createSheetIntent() } : {}),
+    ...(draft?.kind === "blank" && draft.name ? { nameDraft: draft.name } : {}),
+    ...(createChips().length ? { chips: createChips() } : {}),
   });
 }
 
-export function openCreate(options: { presetId?: PresetId; name?: string; view?: CreateSheetView; chips?: string[]; intent?: "group" } = {}) {
-  createSheetIntent.set(options.intent);
+export function openCreate(options: {
+  view?: CreateSheetView;
+  presetId?: PresetId;
+  name?: string;
+  chips?: string[];
+  intent?: "group";
+} = {}) {
   const initialChips = Array.isArray(options.chips)
     ? [...new Set(options.chips.filter(Boolean))].slice(0, MAX_GROUP_MEMBERS)
     : [];
   createChips.set(initialChips);
-  createQuery.set("");
-  createConfigSubView.set("main");
   if (options.presetId) {
     choosePreset(options.presetId);
     return;
   }
-  if (options.view === "configure") {
-    chooseBlank(options.name ?? "");
-    return;
+  const view: CreateSheetView =
+    options.intent === "group" || initialChips.length > 0
+      ? "group"
+      : (options.view ?? "agent");
+  if (view === "agent") {
+    createDraft.set({ kind: "blank", name: options.name ?? "" });
+  } else {
+    createDraft.set(undefined);
   }
-  createDraft.set(undefined);
-  createSheetView.set(options.view ?? "browse");
+  createSheetView.set(view);
   batch(() => {
     createSheetOpen.set(true);
     syncCreateStage();
   });
 }
 
-export function chooseBlank(name: string) {
-  createConfigSubView.set("main");
+export function chooseBlank(name = "") {
   createDraft.set({ kind: "blank", name });
-  createSheetView.set("configure");
+  createSheetView.set("agent");
   batch(() => {
     createSheetOpen.set(true);
     syncCreateStage();
@@ -75,9 +72,19 @@ export function chooseBlank(name: string) {
 }
 
 export function choosePreset(presetId: PresetId) {
-  createConfigSubView.set("main");
   createDraft.set({ kind: "preset", presetId, name: "" });
-  createSheetView.set("configure");
+  createSheetView.set("agent");
+  batch(() => {
+    createSheetOpen.set(true);
+    syncCreateStage();
+  });
+}
+
+export function showGroup(chips: string[] = []) {
+  const initialChips = [...new Set(chips.filter(Boolean))].slice(0, MAX_GROUP_MEMBERS);
+  createChips.set(initialChips);
+  createDraft.set(undefined);
+  createSheetView.set("group");
   batch(() => {
     createSheetOpen.set(true);
     syncCreateStage();
@@ -85,7 +92,7 @@ export function choosePreset(presetId: PresetId) {
 }
 
 export function showImport() {
-  createConfigSubView.set("main");
+  createDraft.set(undefined);
   createSheetView.set("import");
   batch(() => {
     createSheetOpen.set(true);
@@ -93,21 +100,11 @@ export function showImport() {
   });
 }
 
-export function backToBrowse() {
-  createConfigSubView.set("main");
-  createDraft.set(undefined);
-  createSheetView.set("browse");
-  syncCreateStage();
-}
-
 export function closeCreate() {
   createSheetOpen.set(false);
-  createConfigSubView.set("main");
-  createSheetView.set("browse");
+  createSheetView.set("agent");
   createChips.set([]);
-  createQuery.set("");
   createDraft.set(undefined);
-  createSheetIntent.set(undefined);
   if (platform.desktop && currentView().name === "create") leaveStage();
 }
 

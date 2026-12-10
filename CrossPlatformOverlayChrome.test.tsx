@@ -69,14 +69,15 @@ test("FloatingLayer, ZoomLayer, Toasts, and SidebarRail respect Windows 44pt/138
   await app.keyboard.press("escape");
   await app.waitUntil(() => app.count("id:fixture-floating-panel") === 0);
 
-  // ZoomLayer stage clears 44pt top and places its close button near the right edge (no 136pt dead void).
+  // ZoomLayer stage fills the full window, clears 44pt top for its floating HUD, and places its close button near the right edge.
   await app.press("id:open-zoom-stage");
   await app.waitFor("id:zoom-stage-body");
   const stagePanel = app.layout("id:zoom-stage-body")!;
   const closeStage = app.layout("label:Close preview >> nth=1")!;
   expect(closeStage.y).toBeGreaterThanOrEqual(44);
   expect(1280 - 12 - (closeStage.x + closeStage.width)).toBeLessThanOrEqual(24);
-  expect(stagePanel.y).toBeGreaterThan(44);
+  expect(stagePanel.y).toBe(0);
+  expect(stagePanel.height).toBe(653);
   await app.press("label:Close preview >> nth=1");
   await app.waitUntil(() => app.count("id:zoom-stage-body") === 0);
 
@@ -171,7 +172,7 @@ test("Linux SSD (0,0,0) reclaims dead top space in FloatingLayer and ZoomLayer",
   await app.press("id:open-zoom-stage");
   await app.waitFor("id:zoom-stage-body");
   const closeStage = app.layout("label:Close preview >> nth=1")!;
-  expect(closeStage.y).toBe(22);
+  expect(closeStage.y).toBe(15);
 });
 
 test("Harness Windows: SidebarRail top strip is 51pt, SwipeDrawer skips 44pt top waste, and non-macOS copy says this computer", async () => {
@@ -193,7 +194,7 @@ test("Harness Windows: SidebarRail top strip is 51pt, SwipeDrawer skips 44pt top
   expect(railBar.height).toBe(51);
   expect(pipTile.y).toBeGreaterThanOrEqual(51);
 
-  // Non-macOS copy uses "this computer" instead of "this Mac" in Palette & the create sheet.
+  // Non-macOS copy uses "this computer" instead of "this Mac" in Palette & the create menu/sheet.
   await app.keyboard.press("mod+k");
   await app.type("label:Commands", "Import Super Agents");
   await app.waitFor("text:Import Super Agents from this computer");
@@ -203,11 +204,13 @@ test("Harness Windows: SidebarRail top strip is 51pt, SwipeDrawer skips 44pt top
   await app.press("id:persona-import-create-by-hand");
   await app.waitFor("id:persona-create-form");
   await app.keyboard.press("escape");
-  await app.waitFor("id:create-import");
+  await app.waitUntil(() => app.count("id:create-sheet-layer") === 0);
+  await app.press("id:sidebar-rail-add");
+  await app.waitFor("id:create-menu-import");
   expect(app.texts()).toContain("Import from this computer…");
   expect(app.texts()).not.toContain("Import from this Mac…");
   await app.keyboard.press("escape");
-  await app.waitUntil(() => app.count("id:create-sheet-layer") === 0);
+  await app.waitUntil(() => app.count("id:create-menu") === 0);
 
   // Compact narrow window (<700pt): SwipeDrawer does not mount a 44pt blank top spacer on Windows.
   await app.setViewport(680, 700);

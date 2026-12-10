@@ -117,14 +117,14 @@ export { sidebarGlassProbe };
 const toggleSettings = () => (currentView().name === "settings" ? leaveSettings() : showSettings());
 
 setEditHistoryEscapeBlocker(() => Boolean(
-  splitDrag() || appUpdateVisible() || isOnboardingOpen() || isPaletteOpen() || isCompareOpen() || isZoomOpen() || isWallpaperAdjustOpen() || pendingDialog() || isRenaming() || isStageView() || pipMessageMenu() || pipReplyTarget() || pipLongPressTarget(),
+  splitDrag() || appUpdateVisible() || isOnboardingOpen() || isPaletteOpen() || isCompareOpen() || createSheetOpen() || isZoomOpen() || isWallpaperAdjustOpen() || pendingDialog() || isRenaming() || isStageView() || pipMessageMenu() || pipReplyTarget() || pipLongPressTarget(),
 ));
 
 /** Escape leaves what is on top: a dialog or inline prompt closes itself; then settings or sub-agent inspection; then the run stops. */
 function escape() {
   if (appUpdateVisible() || isOnboardingOpen()) return;
   if (splitDrag()) return cancelSplitDrag();
-  if (isPaletteOpen() || isCompareOpen() || isZoomOpen() || isWallpaperAdjustOpen()) return;
+  if (isPaletteOpen() || isCompareOpen() || createSheetOpen() || isZoomOpen() || isWallpaperAdjustOpen()) return;
   if (pendingDialog()) {
     if (hasInlinePrompt()) cancelPendingDialog();
     return;
@@ -678,9 +678,6 @@ export function Shell() {
         <LazyMount when={currentView().name === "automations"}>
           <AutomationsStage />
         </LazyMount>
-        <LazyMount when={createSheetOpen() || currentView().name === "create"}>
-          <CreateSheet />
-        </LazyMount>
         <LazyMount when={isCompareOpen()}>
           <CompareDialog />
         </LazyMount>
@@ -688,6 +685,9 @@ export function Shell() {
         <SplitDropOverlay />
       </SidebarSplit>
       <PersonaBirthLayer />
+      <LazyMount when={createSheetOpen() || currentView().name === "create"}>
+        <CreateSheet />
+      </LazyMount>
       <LazyMount when={isPaletteOpen()}>
         <Palette />
       </LazyMount>

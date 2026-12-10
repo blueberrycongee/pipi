@@ -135,7 +135,18 @@ export type IconName = keyof typeof ICONS;
 /** The theme colors an icon takes: a role, never a literal. */
 export type Tone = Extract<
   keyof Tokens,
-  "foreground" | "background" | "muted-foreground" | "subtle" | "brand" | "brand-text" | "brand-foreground" | "destructive" | "success" | "warning"
+  | "foreground"
+  | "background"
+  | "muted-foreground"
+  | "subtle"
+  | "brand"
+  | "brand-text"
+  | "brand-foreground"
+  | "destructive"
+  | "success"
+  | "warning"
+  | "lightbox-ink"
+  | "lightbox-ink-muted"
 >;
 
 const paths = new Map<string, Path2D>();

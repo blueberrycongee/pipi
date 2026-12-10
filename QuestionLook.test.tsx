@@ -1,5 +1,5 @@
-// The agent's stepped question card floating above the intact three-island bar:
-// single-question focus, folded "Other…" option, and clear progress across steps.
+// The agent's stepped question card taking over the bottom dock in place:
+// single-question focus, folded "Other…" option, clean centered width, and clear progress across steps.
 //
 //   nsh test QuestionLook.test.tsx --target macos   # writes .nsh/shots/question-*.png
 import { expect, open, test } from "nsh/test";
@@ -31,10 +31,17 @@ test("the stepped question card", async () => {
     await app.waitFor("id:question-form");
     await app.waitFor("text:Which fruit should we use for the recipe?");
     const card = app.layout("id:composer-question-card")!;
-    const bar = app.layout("id:composer-message-bar")!;
+    const column = app.layout("id:composer-column")!;
     expect(card).toBeTruthy();
-    expect(bar).toBeTruthy();
-    expect(card.y + card.height).toBeLessThanOrEqual(bar.y + 1);
+    expect(column).toBeTruthy();
+    expect(card.width).toBeLessThanOrEqual(680.5);
+    // Centered horizontally within the composer column.
+    const leftGap = card.x - column.x;
+    const rightGap = column.x + column.width - (card.x + card.width);
+    expect(Math.abs(leftGap - rightGap)).toBeLessThanOrEqual(1);
+    // Bottom dock is taken over cleanly without stacking the three-island bar beneath it.
+    expect(app.count("id:composer-message-bar")).toBe(0);
+    expect(app.count("id:question-to-draft")).toBe(1);
     await shot(app, `.nsh/shots/question-${scheme}.png`);
 
     // Expanding "Other…" inline on step 1

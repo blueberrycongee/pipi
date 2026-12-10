@@ -30,7 +30,7 @@ import { EASING } from "../ui/motion";
 import { FOCUS_RING, GLASS_CLEAR, GLASS_CONTROL_SURFACE, GLASS_PILL_SURFACE, GLASS_REGULAR, GLASS_SURFACE_WASH, HOVER_REVEAL, PRESS, PRESS_SCALE, surfaceForOs } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { uiType } from "../ui/typography";
-import { closeZoom, isZoomOpen, openZoom, zoomStageTopPadding } from "../ui/Zoom";
+import { closeZoom, isZoomOpen, LIGHTBOX_HUD_INTERACTIVE, openZoom, zoomStageSafeY } from "../ui/Zoom";
 import { EditorSplitButton, editorMenuItems } from "./EditorOpen";
 import { ZoomImage, type ZoomGalleryEntry } from "./ZoomImage";
 
@@ -205,10 +205,12 @@ export function mediaZoomOptions(scope: MediaStreamScope | undefined, siblings?:
 function ZoomActions(props: { item: MediaItem }) {
   return (
     <If when={props.item.path || props.item.remoteUrl}>
-      <View class="flex-row items-center gap-1">
+      <View class="flex-row items-center gap-0.5">
         <IconButton
           icon="external"
           size="sm"
+          tone="lightbox-ink"
+          class={`size-7 rounded-full ${LIGHTBOX_HUD_INTERACTIVE}`}
           label={tr("Open", "打开")}
           onPress={() => openMediaItem(props.item)}
         />
@@ -217,11 +219,14 @@ function ZoomActions(props: { item: MediaItem }) {
             <IconButton
               icon="folder"
               size="sm"
+              tone="lightbox-ink"
+              class={`size-7 rounded-full ${LIGHTBOX_HUD_INTERACTIVE}`}
               label={revealLabel()}
               onPress={() => void revealLocalFile(p())}
             />
           )}
         </If>
+        <View class="mx-0.5 h-3.5 w-px bg-lightbox-border" />
       </View>
     </If>
   );
@@ -231,17 +236,17 @@ function ZoomVideoPlayer(props: { src: string; title: string; startAt?: number; 
   const paused = signal(false);
   const dims = signal<ImageDimensions | undefined>(props.natural);
   const win = untracked(windowSize);
-  const topPad = zoomStageTopPadding();
   const stage = signal<ImageDimensions>({
-    width: Math.max(360, (win.width || 1120) - 24),
-    height: Math.max(240, (win.height || 820) - topPad - 12 - 44),
+    width: Math.max(360, win.width || 1120),
+    height: Math.max(240, win.height || 820),
   });
   let videoRef: VideoRef | undefined;
   let sought = false;
   const box = () => {
     const s = stage();
-    const maxWidth = Math.max(320, Math.floor(s.width - 36));
-    const maxHeight = Math.max(200, Math.floor(s.height - 28));
+    const safeY = zoomStageSafeY();
+    const maxWidth = Math.max(320, Math.floor(s.width - 64));
+    const maxHeight = Math.max(200, Math.floor(s.height - safeY * 2));
     return fitImageBox(dims(), {
       maxWidth,
       maxHeight,
@@ -254,14 +259,23 @@ function ZoomVideoPlayer(props: { src: string; title: string; startAt?: number; 
 
   return (
     <View
-      class="size-full items-center justify-center bg-sunken/55"
+      class="size-full items-center justify-center"
+      onPress={(e) => {
+        const s = untracked(stage);
+        const b = untracked(box);
+        const left = (s.width - b.width) / 2;
+        const top = (s.height - b.height) / 2;
+        if (e.position.x < left || e.position.x > left + b.width || e.position.y < top || e.position.y > top + b.height) {
+          closeZoom();
+        }
+      }}
       onLayout={(e) => {
         const w = Math.round(e.bounds.size.width);
         const h = Math.round(e.bounds.size.height);
         if (w > 0 && h > 0) stage.set({ width: w, height: h });
       }}
     >
-      <View class="overflow-hidden rounded-xl corner-squircle border-[0.5px] border-hairline-hover bg-sunken shadow-sm" style={{ width: box().width, height: box().height }}>
+      <View class="overflow-hidden rounded-xl corner-squircle border-[0.5px] border-lightbox-border shadow-popover" style={{ width: box().width, height: box().height }}>
         <Video
           ref={(r) => {
             videoRef = r;

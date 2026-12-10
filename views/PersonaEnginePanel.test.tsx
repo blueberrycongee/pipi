@@ -37,11 +37,11 @@ const launch = (storage: Record<string, string> = {}) =>
 
 async function openBlankCreate(app: any) {
   await app.press("id:sidebar-create");
-  await app.waitFor("id:create-sheet");
-  await app.press("id:create-option-blank");
-  await app.waitFor("id:persona-configure-main");
-  await app.press("id:persona-engine-row");
-  await app.waitFor("id:persona-engine-subview");
+  await app.waitFor("id:create-menu-agent");
+  await app.press("id:create-menu-agent");
+  await app.waitFor("id:persona-create-form");
+  await app.press("id:persona-engine-trigger");
+  await app.waitFor("id:persona-engine-panel");
 }
 
 async function openWelcomeRunPanel(app: any) {

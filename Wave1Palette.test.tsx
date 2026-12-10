@@ -250,7 +250,7 @@ test("group context opens the info drawer and the group in split", async () => {
   await app.waitFor("id:split-pane >> id:group-chat");
 });
 
-test("creation commands open blank configure and group intent with agents first", async () => {
+test("creation commands open New Super Agent and New Group modals directly", async () => {
   const created = Date.now();
   const app = await launch({
     "harness.daemonSessions": JSON.stringify([personaSeed("default", "Pip", created), personaSeed("researcher", "Researcher", created + 1)]),
@@ -261,7 +261,8 @@ test("creation commands open blank configure and group intent with agents first"
   await app.type("label:Commands", "New Super Agent");
   await app.waitFor("id:palette-row-new-super-agent");
   await app.keyboard.press("enter");
-  await app.waitFor("id:persona-configure-main");
+  await app.waitFor("id:create-agent-view");
+  await app.waitFor("id:persona-create-form");
   await app.press("id:create-close");
   await app.waitUntil(() => app.count("id:create-sheet-layer") === 0);
 
@@ -269,14 +270,15 @@ test("creation commands open blank configure and group intent with agents first"
   await app.type("label:Commands", "New Group Chat");
   await app.waitFor("id:palette-row-new-group-chat");
   await app.keyboard.press("enter");
-  await app.waitFor("id:create-sheet");
-  const agent = app.layout("id:create-option-agent-default")!;
-  const blank = app.layout("id:create-option-blank")!;
-  expect(agent.y).toBeLessThan(blank.y);
+  await app.waitFor("id:create-group-view");
+  await app.waitFor("id:create-option-agent-default");
+  await app.waitFor("id:create-option-agent-researcher");
 
   await app.press("id:create-close");
   await app.waitUntil(() => app.count("id:create-sheet-layer") === 0);
   await app.press("id:sidebar-create");
-  await app.waitFor("id:create-sheet");
-  expect(app.layout("id:create-option-blank")!.y).toBeLessThan(app.layout("id:create-option-agent-default")!.y);
+  await app.waitFor("id:create-menu");
+  expect(app.count("id:create-menu-agent")).toBe(1);
+  expect(app.count("id:create-menu-group")).toBe(1);
+  expect(app.count("id:create-menu-import")).toBe(1);
 });

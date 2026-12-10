@@ -145,6 +145,7 @@ function recordCommand(cmd) {
       JSON.stringify({
         session: process.env.PIPI_SESSION_ID || "",
         pid: process.pid,
+        id: cmd.id,
         type: cmd.type,
         provider: cmd.provider,
         modelId: cmd.modelId,
@@ -736,6 +737,10 @@ process.stdin.on("data", (chunk) => {
     }
     if (cmd.type === "prompt" || cmd.type === "steer" || cmd.type === "follow_up") {
       const msg = String(cmd.message ?? "");
+      if (msg === "/mock-handled") {
+        emit({ id: cmd.id, type: "response", command: cmd.type, success: true, data: { disposition: "handled" } });
+        continue;
+      }
       if (!isStreaming && msg.includes("reject:")) {
         emit({ id: cmd.id, type: "response", command: cmd.type, success: false, error: msg.split("reject:", 2)[1] || "prompt rejected" });
         continue;
@@ -1544,7 +1549,7 @@ test("3, 4 & 5: <pipi-message> auto-delivery, ping-pong limit + user reset, 5 ru
   ctrl.client.send({
     type: "in",
     sessionId: child.id,
-    line: JSON.stringify({ id: "m2", type: "prompt", message: "/pipi-runtime-mode full-access" }),
+    line: JSON.stringify({ id: "m2", type: "prompt", message: "/mock-handled" }),
   });
   await ctrl.waitUntil(() => ctrl.events.some((e) => e.type === "out" && e.sessionId === child.id && e.line.includes("agent_settled")));
   const clampedRead = await ctrl.readMessages(child.id, 4);
@@ -6831,4 +6836,53 @@ test("Super Agent capabilitiesVersion triggers one-time <pipi-capabilities-updat
   await ctrl.call("send", { sessionId: id, message: "echo:after-upgrade-2" });
   await ctrl.waitUntil(async () => (await ctrl.readMessages(id)).lastAnswer === "echo:echo:after-upgrade-2");
   assert.equal((await ctrl.readMessages(id)).lastAnswer.includes("<pipi-capabilities-update"), false, "no repeated upgrade injection");
+});
+
+test("colliding client request ids are rewritten and responses return only to their originating stream", async (t) => {
+  const tmp = tempDir("pipi-daemon-command-routes-");
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const commandLog = path.join(tmp, "commands.jsonl");
+  const mockBin = writeMockAgent(tmp, { commandLog });
+  const ctrl = await openControl(homeDir, { HOME: tmp, PIPI_DAEMON_POOL: "0" });
+  t.after(async () => {
+    ctrl.client.close();
+    try {
+      const inst = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8"));
+      process.kill(inst.pid, "SIGTERM");
+    } catch {}
+    await removeTmp(tmp);
+  });
+  await configureMockAgents(ctrl, mockBin);
+  const { session } = await ctrl.call("start_session", { input: { title: "Route collision", agentId: "pi", cwd: workDir, message: "slow:600:busy" } });
+  await ctrl.call("attach", { session: { id: session.id, cwd: workDir, agentId: "pi", driver: "pi" } });
+  await ctrl.waitUntil(() => ctrl.sessions.get(session.id)?.status === "working");
+
+  ctrl.client.send({ type: "in", sessionId: session.id, streamId: "view-a", line: JSON.stringify({ id: "c7", type: "prompt", message: "/mock-handled" }) });
+  ctrl.client.send({ type: "in", sessionId: session.id, streamId: "view-b", line: JSON.stringify({ id: "c7", type: "prompt", message: "queued user words", streamingBehavior: "followUp" }) });
+
+  const routedResponses = await ctrl.waitUntil(() => {
+    const rows = ctrl.events
+      .filter((event) => event.type === "out" && event.sessionId === session.id)
+      .map((event) => {
+        try {
+          return { attachId: event.attachId, record: JSON.parse(event.line) };
+        } catch {
+          return undefined;
+        }
+      })
+      .filter((row) => row?.record?.type === "response" && row.record.command === "prompt" && row.record.id === "c7");
+    return rows.length >= 2 ? rows : undefined;
+  });
+
+  assert.equal(routedResponses.length, 2);
+  const handled = routedResponses.find((row) => row.record.data?.disposition === "handled");
+  const queued = routedResponses.find((row) => row.record.data?.disposition === "queued");
+  assert.equal(handled?.attachId, "view-a");
+  assert.equal(queued?.attachId, "view-b");
+
+  const promptIds = readCommandLog(commandLog).filter((cmd) => cmd.type === "prompt" && (cmd.message === "/mock-handled" || cmd.message === "queued user words")).map((cmd) => cmd.id);
+  assert.equal(new Set(promptIds).size, 2);
+  assert.ok(promptIds.every((id) => id !== "c7"), `engine ids must occupy the daemon-wide namespace: ${promptIds.join(",")}`);
 });

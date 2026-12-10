@@ -1014,7 +1014,7 @@ export class DaemonClient {
           if (at === -1) break;
           const line = writeBuf.slice(pos, at).replace(/\r$/, "");
           pos = at + 1;
-          if (line) client.notify("in", { sessionId: session.id, line });
+          if (line) client.notify("in", { sessionId: session.id, line, ...(stream.attachId ? { streamId: stream.attachId } : {}) });
         }
         if (pos > 0) writeBuf = writeBuf.slice(pos);
       },

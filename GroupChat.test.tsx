@@ -371,11 +371,12 @@ test("group chat works end to end on the scripted daemon", async () => {
 
   await app.waitFor("id:sidebar-create");
   await app.press("id:sidebar-create");
-  await app.waitFor("id:create-sheet");
+  await app.waitFor("id:create-menu-group");
+  await app.press("id:create-menu-group");
+  await app.waitFor("id:create-group-view");
   await app.press("id:create-option-agent-default");
   await app.press("id:create-option-agent-researcher");
   await app.waitFor("id:create-group-name");
-  await app.clear("id:create-group-name");
   await app.type("id:create-group-name", "Launch Room");
   await app.press("id:create-submit");
   await app.waitFor("id:group-chat");
@@ -444,10 +445,12 @@ test("groups share first-class pinning, dragging, narrow rail, split view, and c
 
   await app.waitFor("id:sidebar-create");
   await app.press("id:sidebar-create");
-  await app.waitFor("id:create-sheet");
+  await app.waitFor("id:create-menu-group");
+  await app.press("id:create-menu-group");
+  await app.waitFor("id:create-group-view");
   await app.press("id:create-option-agent-default");
   await app.press("id:create-option-agent-researcher");
-  await app.clear("id:create-group-name");
+  await app.waitFor("id:create-group-name");
   await app.type("id:create-group-name", "Design Sync");
   await app.press("id:create-submit");
   await app.waitFor("id:group-chat");
@@ -518,7 +521,9 @@ test("consecutive user bubbles keep only the cluster tail and the send flies in 
   });
   await app.waitFor("id:sidebar-create");
   await app.press("id:sidebar-create");
-  await app.waitFor("id:create-sheet");
+  await app.waitFor("id:create-menu-group");
+  await app.press("id:create-menu-group");
+  await app.waitFor("id:create-group-view");
   await app.press("id:create-option-agent-default");
   await app.press("id:create-option-agent-researcher");
   await app.press("id:create-submit");
@@ -552,7 +557,9 @@ test("group typing reuses the animated typing bubble with responder identity, an
   });
   await app.waitFor("id:sidebar-create");
   await app.press("id:sidebar-create");
-  await app.waitFor("id:create-sheet");
+  await app.waitFor("id:create-menu-group");
+  await app.press("id:create-menu-group");
+  await app.waitFor("id:create-group-view");
   await app.press("id:create-option-agent-default");
   await app.press("id:create-option-agent-researcher");
   await app.press("id:create-submit");

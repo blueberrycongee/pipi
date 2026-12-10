@@ -41,6 +41,7 @@ import { openPersonaNotes } from "../store/persona-notes";
 import { groups } from "../store/groups";
 import type { GroupRecord } from "../pi/daemon";
 import { openCreate } from "./create-sheet";
+import { CreateMenuPopover } from "./CreateMenuPopover";
 import { GroupAvatar, type GroupMemberRef } from "./GroupAvatar";
 import { confirmDeleteGroup } from "./GroupDelete";
 import { confirmDeletePersonalAgent } from "./PersonaDelete";
@@ -398,7 +399,7 @@ function usePersona(persona: () => PersonaListEntry) {
       pinned()
         ? { label: tr("Remove from Grid", "移出置顶宫格"), onSelect: () => boardAct(id, () => unpinPersonalAgent(id)) }
         : { label: tr("Pin to Grid", "置顶到宫格"), onSelect: () => boardAct(id, () => pinPersonalAgent(id)) },
-      { label: tr("New Group With…", "拉入新群聊…"), onSelect: () => openCreate({ chips: [current.personaId] }) },
+      { label: tr("New Group With…", "拉入新群聊…"), onSelect: () => openCreate({ view: "group", chips: [current.personaId] }) },
       { label: tr("Rename…", "重命名…"), onSelect: beginEdit },
       ...(deletable
         ? [
@@ -1203,16 +1204,7 @@ export function PipRow() {
     <View testID="sidebar-personas" class="shrink-0 px-2 pb-1" style={{ zIndex: boardPreview() === null ? undefined : 30 }}>
       <View class={`${uiHeight(24)} flex-row items-center justify-between gap-1 pl-2.5 pr-1`}>
         <Text class={`min-w-0 flex-1 truncate ${uiType("sm")} text-subtle`}>{tr("Super Agents", "Super Agent")}</Text>
-        <IconButton
-          icon="plus"
-          size="sm"
-          label={tr("New", "新建")}
-          testID="sidebar-create"
-          tipPlacement="right"
-          onPress={() => {
-            openCreate();
-          }}
-        />
+        <CreateMenuPopover testID="sidebar-create" placement="bottom" align="end" offset={6} tipPlacement="right" />
       </View>
       <View ref={(ref: ViewRef | undefined) => registerBoard(ref)} class="relative" onLayout={(e) => setBoardWidth(e.bounds.size.width)}>
         <View ref={(ref: ViewRef | undefined) => (spacer = ref)} style={{ height: boardGridBox() }} />

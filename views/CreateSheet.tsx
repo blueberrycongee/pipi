@@ -1,27 +1,29 @@
-import { cleanup, computed, effect, keymap, Overlay, platform, Scroll, signal, Text, View, windowSize } from "nsh";
-import { Button as BaseButton, Input } from "nsh/base";
-import { thinkingText, tr, tf } from "../lib/i18n";
-import { compactLayout, paneTopInset, titleBarArea } from "../lib/layout";
-import { glassDuringResize } from "../lib/resize";
-import { visiblePersonaPresets, type PresetId, type PresetDefinition } from "../lib/persona-presets";
+import { batch, cleanup, computed, effect, keymap, platform, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
+import type { InputRef } from "nsh";
+import { Button as BaseButton, Input, Popover } from "nsh/base";
+import { thinkingText, tf, tr } from "../lib/i18n";
+import { visiblePersonaPresets, type PresetDefinition, type PresetId } from "../lib/persona-presets";
 import type { CoatId } from "../mascot/geometry";
-import type { PersonaPresetAdoptInput } from "../pi/daemon";
+import type { Model, ThinkingLevel } from "../pi/protocol";
 import {
-  adoptPersonalAgentPreset,
   activeAgentId,
+  adoptPersonalAgentPreset,
   availableAgents,
+  cachedModelConfigsForAgent,
   cachedModelsForAgent,
+  cachedThinkingLevelsForAgent,
   createGroupAction,
   createPersonalAgent,
   currentView,
-  ensurePersonalAgent,
   hasProbedAgents,
+  nextUnusedPersonaCoat,
   personalAgents,
+  prewarmAgentCatalog,
   sendPersonalAgentPresetKickoff,
   setPersonalAgentAvatar,
   toast,
-  wallpaper,
 } from "../store/app";
+import { backend } from "../store/backend";
 import {
   botsScanned,
   botsScanning,
@@ -33,315 +35,565 @@ import {
   importedBotIds,
   unimportedBots,
 } from "../store/bot-import";
-import { sidebarOpen } from "../store/prefs";
+import { pipCoat, storedSessionChoice } from "../store/prefs";
 import { revealGroupChat } from "../store/split";
 import { openDaemonSessionTab } from "../store/tabs";
 import { AgentLogo } from "../ui/AgentLogo";
+import { Button } from "../ui/Button";
+import { SettingGroup, SettingRow, TextField } from "../ui/Controls";
 import { Icon } from "../ui/Icon";
-import { InkTag } from "../ui/InkTag";
-import { LayerActive } from "../ui/motion";
-import { StudioMat } from "../ui/StudioMat";
-import { stageCanvasClass, stageCanvasStyle } from "../ui/StageSurface";
-import { FOCUS_RING, PRESS, WALLPAPER_FROST } from "../ui/styles";
+import { FloatingLayer, popupHiddenStyle, popupLeavingStyle, popupStyle, Reveal } from "../ui/motion";
+import { FOCUS_RING, GLASS_SURFACE_WASH, POPUP, PRESS, PRESS_SCALE, surfaceForOs } from "../ui/styles";
 import { uiHeight, uiType } from "../ui/typography";
 import { BotImportEmpty, BotImportList } from "./BotImportList";
 import {
-  backToBrowse,
   chooseBlank,
   choosePreset,
   closeCreate,
   createChips,
-  createConfigSubView,
   createDraft,
-  createQuery,
-  createSheetIntent,
   createSheetOpen,
   createSheetView,
   removeChip,
-  showImport,
   toggleChip,
 } from "./create-sheet";
-import { autoGroupName, filterOptions, MAX_GROUP_MEMBERS, primaryAction, type CreateRow } from "./create-sheet-model";
+import { autoGroupName, canCreateGroup, filterAgents, MAX_GROUP_MEMBERS, type CreateRow } from "./create-sheet-model";
 import { GroupAvatar, type GroupMemberRef } from "./GroupAvatar";
-import { dedupeModelLabel } from "./ModelPicker";
 import { PersonaAvatar } from "./PersonaAvatar";
-import { PersonaForm, type PersonaFormValue } from "./PersonaForm";
+import { PersonaAvatarChoices } from "./PersonaAvatarChoices";
+import {
+  compactModelLabel,
+  configChoices,
+  effectiveThinkingLevelsForSelection,
+  isPlaceholderCatalog,
+  modelKey,
+  PersonaEnginePanel,
+  pickInitialModel,
+  pickInitialModelConfigs,
+  reconcileThinkingLevel,
+} from "./PersonaEnginePanel";
+import { type PersonaFormValue } from "./PersonaForm";
 import { PresetConfig, type PresetPlan } from "./PresetConfig";
 
-/** One list row: the blank start, a preset, or an existing Super Agent. */
-interface Row extends CreateRow {
-  kind: "blank" | "preset" | "agent";
-  presetId?: PresetId;
-  personaId?: string;
+interface AgentRow extends CreateRow {
+  personaId: string;
   coat?: CoatId;
   avatar?: string;
 }
 
-const PREVIEW_W = 300;
-const STAGE_FROST = { backdropFilter: "blur(36px) saturate(160%)" } as const;
-const BLANK_SATELLITE_COATS: CoatId[] = ["shiba", "black", "border", "calico"];
-
-const caretColor = "text-foreground caret-brand";
-
-/** The panel's own preview: who is on the line, or the draft as it is being typed. */
-interface Preview {
-  name: string;
-  line: string;
-  meta?: string;
-  coat?: CoatId;
-  avatar?: string;
-  members?: GroupMemberRef[];
-  presetId?: PresetId;
-}
-
-function agentRows(): Row[] {
-  return personalAgents().map((agent) => {
+function agentRows(): AgentRow[] {
+  const seen = new Set<string>();
+  const rows: AgentRow[] = [];
+  for (const agent of personalAgents()) {
     const personaId = agent.personaId ?? "default";
-    return {
+    if (seen.has(personaId)) continue;
+    seen.add(personaId);
+    rows.push({
       id: personaId,
-      kind: "agent" as const,
+      personaId,
       name: agent.title,
       blurb: agent.description ?? "",
-      personaId,
       ...(agent.coat ? { coat: agent.coat } : {}),
       ...(agent.avatar ? { avatar: agent.avatar } : {}),
-    };
-  });
-}
-
-function presetRows(): Row[] {
-  return visiblePersonaPresets().map((preset) => ({
-    id: preset.id,
-    kind: "preset" as const,
-    name: preset.shortName(),
-    blurb: preset.blurb(),
-    presetId: preset.id,
-    coat: preset.preferredCoat,
-  }));
+    });
+  }
+  if (!seen.has("default")) {
+    rows.unshift({
+      id: "default",
+      personaId: "default",
+      name: "Pip",
+      blurb: "",
+      coat: pipCoat(),
+    });
+  }
+  return rows;
 }
 
 function presetById(id: PresetId | undefined): PresetDefinition | undefined {
   return visiblePersonaPresets().find((preset) => preset.id === id);
 }
 
-function presetKindLabel(id: PresetId): string {
-  switch (id) {
-    case "repo-auditor":
-      return tr("Code", "编码");
-    case "github-steward":
-      return "GitHub";
-    case "tech-radar":
-      return tr("Radar", "情报");
-    case "docs-notes":
-      return tr("Writing", "写作");
-    case "wechat-companion":
-      return tr("WeChat", "微信");
-  }
+/**
+ * Blank Super Agent creation form inside the compact 480px modal:
+ * 56px clickable circular avatar + 2-row full-width Name / Description header,
+ * plus a single Engine & Model capsule row that opens the 48px icon-rail popover.
+ */
+function BlankAgentBody(props: {
+  open: () => boolean;
+  initialName: () => string;
+  onChange: (value: PersonaFormValue) => void;
+  onSubmit: () => void;
+}) {
+  const name = signal(untracked(props.initialName));
+  const description = signal("");
+  const coat = signal<CoatId>(nextUnusedPersonaCoat());
+  const image = signal<string | undefined>(undefined);
+  const avatarHovered = signal(false);
+  const avatarPopoverOpen = signal(false);
+  const enginePopoverOpen = signal(false);
+  const engine = signal(activeAgentId());
+  const selectedModel = signal<Model | undefined>(undefined);
+  const selectedThinking = signal<ThinkingLevel | undefined>(undefined);
+  const selectedConfigs = signal<Record<string, string | boolean>>({});
+  let engineSeeded = false;
+  let wasOpen = untracked(props.open);
+
+  const engines = () => availableAgents().filter((agent) => agent.available && agent.enabled !== false);
+  const currentEngine = () => engines().find((agent) => agent.id === engine()) ?? engines()[0];
+  const engineModels = () => cachedModelsForAgent(engine());
+  const coldCatalog = () => isPlaceholderCatalog(engineModels());
+  const availableThinking = () =>
+    effectiveThinkingLevelsForSelection(currentEngine(), selectedModel(), cachedThinkingLevelsForAgent(engine()));
+  const visibleModelConfigs = () => {
+    if (coldCatalog()) return [];
+    return cachedModelConfigsForAgent(engine()).filter((cfg) => configChoices(cfg).length >= 2);
+  };
+
+  const hydrateForEngine = (agentId: string) => {
+    const agent = engines().find((a) => a.id === agentId);
+    const models = cachedModelsForAgent(agentId);
+    const cachedLevels = cachedThinkingLevelsForAgent(agentId);
+    const cachedConfigs = cachedModelConfigsForAgent(agentId);
+    const pref = storedSessionChoice(agentId);
+    const model = pickInitialModel(models, pref?.model);
+    const levels = effectiveThinkingLevelsForSelection(agent, model, cachedLevels);
+    const thinking = reconcileThinkingLevel(undefined, levels, pref?.thinkingLevel);
+    const configs = isPlaceholderCatalog(models) ? {} : pickInitialModelConfigs(cachedConfigs, pref?.modelConfigs);
+    batch(() => {
+      selectedModel.set(model);
+      selectedThinking.set(thinking);
+      selectedConfigs.set(configs);
+    });
+  };
+
+  effect(() => {
+    const isOpen = props.open();
+    if (!isOpen) {
+      avatarPopoverOpen.set(false);
+      enginePopoverOpen.set(false);
+    } else if (!wasOpen) {
+      const list = engines();
+      const requested = activeAgentId();
+      const initialEngine = list.some((agent) => agent.id === requested) ? requested : (list[0]?.id ?? requested);
+      batch(() => {
+        name.set(untracked(props.initialName));
+        description.set("");
+        coat.set(nextUnusedPersonaCoat());
+        image.set(undefined);
+        engine.set(initialEngine);
+      });
+      hydrateForEngine(initialEngine);
+    }
+    wasOpen = isOpen;
+  });
+
+  effect(() => {
+    const list = engines();
+    if (!list.length) return;
+    const requested = activeAgentId();
+    if (!engineSeeded) {
+      engineSeeded = true;
+      const initial = list.some((agent) => agent.id === requested) ? requested : list[0]!.id;
+      if (engine() !== initial) engine.set(initial);
+      hydrateForEngine(initial);
+      return;
+    }
+    if (!list.some((agent) => agent.id === engine())) {
+      const next = list.find((agent) => agent.id === requested) ?? list[0]!;
+      engine.set(next.id);
+      hydrateForEngine(next.id);
+    }
+  });
+
+  effect(() => {
+    if (!enginePopoverOpen()) return;
+    const agentId = engine();
+    if (agentId) void prewarmAgentCatalog(agentId);
+  });
+
+  effect(() => {
+    const agentId = engine();
+    const agent = engines().find((a) => a.id === agentId);
+    const models = cachedModelsForAgent(agentId);
+    const cachedLevels = cachedThinkingLevelsForAgent(agentId);
+    const cachedConfigs = cachedModelConfigsForAgent(agentId);
+    if (isPlaceholderCatalog(models)) return;
+    untracked(() => {
+      const pref = storedSessionChoice(agentId);
+      const current = selectedModel();
+      const validCurrent = current && models.find((m) => modelKey(m) === modelKey(current));
+      const nextModel = validCurrent ?? pickInitialModel(models, pref?.model);
+      const levels = effectiveThinkingLevelsForSelection(agent, nextModel, cachedLevels);
+      const nextThinking = reconcileThinkingLevel(selectedThinking(), levels, pref?.thinkingLevel);
+      const prevConfigs = selectedConfigs();
+      const defaults = pickInitialModelConfigs(cachedConfigs, pref?.modelConfigs);
+      const mergedConfigs: Record<string, string | boolean> = {};
+      for (const cfg of cachedConfigs) {
+        const choices = configChoices(cfg);
+        if (choices.length < 2) continue;
+        const held = prevConfigs[cfg.id];
+        if (held !== undefined && choices.some((c) => c.value === held)) mergedConfigs[cfg.id] = held;
+        else if (defaults[cfg.id] !== undefined) mergedConfigs[cfg.id] = defaults[cfg.id]!;
+      }
+      batch(() => {
+        if (!validCurrent || validCurrent !== current) selectedModel.set(nextModel);
+        if (nextThinking !== selectedThinking()) selectedThinking.set(nextThinking);
+        if (JSON.stringify(mergedConfigs) !== JSON.stringify(prevConfigs)) selectedConfigs.set(mergedConfigs);
+      });
+    });
+  });
+
+  const chooseEngine = (agentId: string) => {
+    if (engine() === agentId) return;
+    engine.set(agentId);
+    hydrateForEngine(agentId);
+  };
+
+  const chooseModel = (model: Model) => {
+    const agent = currentEngine();
+    const levels = effectiveThinkingLevelsForSelection(agent, model, cachedThinkingLevelsForAgent(engine()));
+    const nextThinking = reconcileThinkingLevel(selectedThinking(), levels, storedSessionChoice(engine())?.thinkingLevel);
+    batch(() => {
+      selectedModel.set(model);
+      selectedThinking.set(nextThinking);
+    });
+  };
+
+  const chooseConfig = (configId: string, value: string | boolean) => {
+    selectedConfigs.update((prev) => ({ ...prev, [configId]: value }));
+  };
+
+  const pickImage = async () => {
+    try {
+      const picked = backend().pickImage
+        ? await backend().pickImage!(tr("Choose avatar", "选择头像"))
+        : await backend().pickFile?.(tr("Choose avatar", "选择头像"), ["png", "jpg", "jpeg", "webp", "gif"]);
+      if (picked) {
+        image.set(picked);
+        avatarPopoverOpen.set(false);
+      }
+    } catch {
+      // Cancelled or unavailable system file picker simply keeps the current look.
+    }
+  };
+
+  const capsuleSummary = () => {
+    const agent = currentEngine();
+    if (!agent) return tr("No engine available", "没有可用引擎");
+    const model = selectedModel();
+    const parts: string[] = [];
+    if (model && !coldCatalog() && model.provider !== "unknown") {
+      parts.push(compactModelLabel(model.name || model.id, agent.name));
+    } else {
+      parts.push(tr("Default model", "默认模型"));
+    }
+    const levels = availableThinking();
+    const thinking = selectedThinking();
+    if (levels.length > 1 && thinking && thinking !== "off") parts.push(thinkingText(thinking).label);
+    for (const cfg of visibleModelConfigs()) {
+      const val = selectedConfigs()[cfg.id] ?? cfg.currentValue;
+      const choice = configChoices(cfg).find((c) => c.value === val);
+      if (choice?.name) parts.push(choice.name);
+    }
+    return parts.join(" · ");
+  };
+
+  const currentValue = (): PersonaFormValue => {
+    const model = selectedModel();
+    const hasRealModel = Boolean(model && !coldCatalog() && model.provider !== "unknown");
+    const levels = availableThinking();
+    const thinking = levels.length > 1 ? selectedThinking() : undefined;
+    const configs = hasRealModel && visibleModelConfigs().length > 0 ? selectedConfigs() : undefined;
+    return {
+      name: name(),
+      description: description(),
+      coat: coat(),
+      image: image(),
+      agentId: engine(),
+      ...(hasRealModel && model ? { model: { provider: model.provider, id: model.id } } : {}),
+      ...(thinking ? { thinkingLevel: thinking } : {}),
+      ...(configs && Object.keys(configs).length ? { modelConfigs: configs } : {}),
+    };
+  };
+
+  effect(() => {
+    props.onChange(currentValue());
+  });
+
+  const enginesProbed = () => hasProbedAgents();
+  const hasUsableEngine = () => engines().length > 0;
+
+  return (
+    <View testID="persona-create-form" class="w-full gap-4">
+      {/* Compact IM contact identity header: 56px avatar + 2-row full-width inputs */}
+      <View testID="persona-identity-header" class="flex-row items-center gap-3.5">
+        <Popover
+          open={avatarPopoverOpen()}
+          onOpenChange={(event) => avatarPopoverOpen.set(event.open)}
+          placement="bottom"
+          align="start"
+          offset={6}
+          margin={12}
+          closeOnEscape
+          closeOnPressOutside
+          popupClass={`overflow-hidden ${POPUP}`}
+          popupStyle={popupStyle("bottom", "start")}
+          popupStartingStyle={popupHiddenStyle("bottom", "start")}
+          popupEndingStyle={popupLeavingStyle("bottom", "start")}
+          trigger={
+            <BaseButton
+              testID="persona-avatar-trigger"
+              accessibilityLabel={tr("Choose avatar", "选择头像")}
+              onMouseEnter={() => avatarHovered.set(true)}
+              onMouseLeave={() => avatarHovered.set(false)}
+              class={`group relative size-14 shrink-0 items-center justify-center rounded-full border-[0.5px] border-hairline bg-card shadow-raised ${PRESS} ${FOCUS_RING} hover:border-hairline-hover`}
+            >
+              <View class="size-full items-center justify-center overflow-hidden rounded-full">
+                <PersonaAvatar
+                  avatar={() => image()}
+                  coat={() => coat()}
+                  mood={avatarHovered() ? "happy" : "idle"}
+                  size={image() ? 56 : 42}
+                  testID="persona-avatar-preview"
+                />
+              </View>
+              <View
+                class={`pointer-events-none absolute -bottom-0.5 -right-0.5 size-5 items-center justify-center rounded-full border-[0.5px] border-hairline bg-card shadow-sm transition-opacity duration-150 ${
+                  avatarPopoverOpen() ? "opacity-100" : "opacity-0 group-hover:opacity-100"
+                }`}
+              >
+                <Icon name="pencil" size={10} tone="muted-foreground" />
+              </View>
+            </BaseButton>
+          }
+        >
+          <PersonaAvatarChoices
+            frameless
+            testID="persona-create-coat-picker"
+            coatTestID={(id) => `persona-create-coat-${id}`}
+            imageTestID="persona-create-upload-image"
+            coat={coat}
+            image={image}
+            onChooseCoat={(id) => {
+              coat.set(id);
+              image.set(undefined);
+            }}
+            onChooseImage={() => void pickImage()}
+            tile="md"
+          />
+        </Popover>
+
+        <View class="min-w-0 flex-1 gap-2">
+          <TextField
+            testID="persona-name-input"
+            autoFocus
+            value={name()}
+            onChange={(value) => name.set(value)}
+            onSubmit={props.onSubmit}
+            placeholder={tr("Name", "名字")}
+            label={tr("Super Agent name", "Super Agent 名称")}
+            class="w-full"
+            inputClass="h-9 font-medium"
+          />
+          <TextField
+            testID="persona-description-input"
+            value={description()}
+            onChange={(value) => description.set(value)}
+            onSubmit={props.onSubmit}
+            placeholder={tr("Role or personality (optional)", "角色或简介（可选）")}
+            label={tr("Super Agent description", "Super Agent 描述")}
+            class="w-full"
+            inputClass="h-8 text-sm"
+          />
+        </View>
+      </View>
+
+      <If when={enginesProbed() && !hasUsableEngine()}>
+        <Text testID="create-no-engine" class={`${uiType("sm")} leading-relaxed text-muted-foreground`}>
+          {tr("No coding engine is available. Install or sign in to one first.", "没有可用的编码引擎。请先安装或登录一个引擎。")}
+        </Text>
+      </If>
+      <If when={!enginesProbed()}>
+        <Text testID="create-engine-probe" class={`${uiType("sm")} leading-relaxed text-muted-foreground`}>
+          {tr("Checking which coding engines are available…", "正在检查可用的编码引擎…")}
+        </Text>
+      </If>
+
+      {/* Single Engine & Model row opening the 48px icon-rail popover */}
+      <SettingGroup testID="persona-engine-group">
+        <SettingRow title={tr("Engine & Model", "运行引擎与模型")}>
+          <Popover
+            open={enginePopoverOpen()}
+            onOpenChange={(event) => enginePopoverOpen.set(event.open)}
+            placement="bottom"
+            align="end"
+            offset={6}
+            margin={12}
+            closeOnEscape
+            closeOnPressOutside
+            popupClass={`overflow-hidden ${POPUP}`}
+            popupStyle={popupStyle("bottom", "end")}
+            popupStartingStyle={popupHiddenStyle("bottom", "end")}
+            popupEndingStyle={popupLeavingStyle("bottom", "end")}
+            trigger={
+              <BaseButton
+                testID="persona-engine-trigger"
+                disabled={!hasUsableEngine()}
+                accessibilityLabel={`${tr("Engine & Model", "运行引擎与模型")}: ${currentEngine()?.name ?? ""} · ${capsuleSummary()}`}
+                class={`${uiHeight(30)} max-w-[240px] shrink-0 flex-row items-center gap-1.5 rounded-md corner-squircle border-[0.5px] border-hairline bg-input px-2.5 ${PRESS} ${FOCUS_RING} hover:border-hairline-hover disabled:opacity-45`}
+              >
+                <AgentLogo id={currentEngine()?.id ?? engine()} size={14} />
+                <Text testID="persona-engine-summary-text" class={`min-w-0 shrink truncate ${uiType("sm")} font-medium text-foreground`}>
+                  {capsuleSummary()}
+                </Text>
+                <Icon name="chevronDown" size={12} tone="muted-foreground" />
+              </BaseButton>
+            }
+          >
+            <PersonaEnginePanel
+              headerMode="tabs"
+              active={() => enginePopoverOpen()}
+              agents={engines}
+              agentId={engine}
+              models={engineModels}
+              selectedModel={selectedModel}
+              thinkingLevels={availableThinking}
+              selectedThinking={selectedThinking}
+              modelConfigs={() => cachedModelConfigsForAgent(engine())}
+              selectedConfigs={selectedConfigs}
+              onSelectEngine={chooseEngine}
+              onSelectModel={chooseModel}
+              onSelectThinking={(level) => selectedThinking.set(level)}
+              onSelectConfig={chooseConfig}
+              panelWidth={() => (engines().length >= 2 ? 396 : 348)}
+              listMaxHeight={() => 280}
+              testIDPrefix="persona"
+            />
+          </Popover>
+        </SettingRow>
+      </SettingGroup>
+    </View>
+  );
 }
 
 /**
- * The one creation surface: a preview on the left and a `To:` line on the
- * right. Adding one Super Agent starts a chat, adding two makes a group, and a
- * preset or blank start opens a small form on the same surface.
+ * Centered FloatingLayer modal hosting the three clear creation flows:
+ * - New Super Agent (`480px`): top 32px template strip (Blank + presets in place),
+ *   compact 56px avatar + Name/Description header, single Engine & Model row,
+ *   and right-aligned Cancel / Create footer.
+ * - New Group (`480px`): combined token/search bar with `N / 32` counter, 44px
+ *   contact rows with right 18px circular checkmarks, on-demand live GroupAvatar
+ *   + placeholder-driven group name bar, and `Create group (N)` footer.
+ * - Import (`520px`): discovered local bots grid with clean import footer.
  */
 export function CreateSheet() {
   const state = createSheetView;
   const chips = createChips;
-  const query = createQuery;
   const draft = createDraft;
 
-  const focus = signal("blank");
+  const groupQuery = signal("");
   const groupName = signal("");
-  const groupNameTouched = signal(false);
+  const searchFocused = signal(false);
+  let searchInputRef: InputRef | undefined;
   const busy = signal(false);
   const error = signal("");
   const blankValue = signal<PersonaFormValue | undefined>(undefined);
   const presetPlan = signal<PresetPlan | undefined>(undefined);
-  const presetting = computed(() => presetById(draft()?.presetId));
-
   const importSelection = signal<string[]>([]);
   const importing = signal(false);
-  const rightPaneWidth = signal(0);
 
-  const presets = computed(() => presetRows());
+  const presets = computed(() => visiblePersonaPresets());
+  const selectedPresetId = computed<PresetId | undefined>(() =>
+    draft()?.kind === "preset" ? draft()?.presetId : undefined,
+  );
+  const activePreset = computed(() => presetById(selectedPresetId()));
+
   const agents = computed(() => agentRows());
-  const filtered = computed(() => filterOptions(query(), presets(), agents()));
+  const filteredAgents = computed(() => filterAgents(groupQuery(), agents()));
   const selected = computed(() => {
-    const byId = new Map(agents().map((row) => [row.personaId!, row] as const));
-    return chips().map((id) => byId.get(id)).filter((row): row is Row => Boolean(row));
+    const byId = new Map(agents().map((row) => [row.personaId, row] as const));
+    return chips().map((id) => byId.get(id)).filter((row): row is AgentRow => Boolean(row));
   });
   const selectedNames = computed(() => selected().map((row) => row.name));
-  const groupTitle = () => (groupNameTouched() ? groupName() : autoGroupName(selectedNames()));
-  const action = computed(() => primaryAction(chips()));
-
-  const draftEngine = () => {
-    const wanted = blankValue()?.agentId ?? activeAgentId();
-    return availableAgents().find((agent) => agent.id === wanted) ?? availableAgents().find((agent) => agent.available === true && agent.enabled !== false);
-  };
-
-  const draftEngineSummary = () => {
-    const agent = draftEngine();
-    if (!agent) return tr("No engine available", "没有可用引擎");
-    const value = blankValue();
-    const parts = [agent.name];
-    const ref = value?.model;
-    const model = ref ? cachedModelsForAgent(agent.id).find((candidate) => candidate.provider === ref.provider && candidate.id === ref.id) : undefined;
-    parts.push(ref ? (model ? dedupeModelLabel(model.name || model.id, agent.name) : ref.id) : tr("Default model", "默认模型"));
-    if (value?.thinkingLevel) parts.push(thinkingText(value.thinkingLevel).label);
-    return parts.join(" · ");
-  };
-
-  const typedName = () => query().trim();
-  const typedRow = computed<Row | undefined>(() => {
-    const name = typedName();
-    if (!name) return undefined;
-    const collision = [...presets(), ...agents()].some((row) => row.name.toLowerCase() === name.toLowerCase());
-    return collision ? undefined : { id: "__typed", kind: "blank", name, blurb: tr("New Super Agent", "新建 Super Agent") };
-  });
-
-  const groupIntent = () => createSheetIntent() === "group";
-  const startRow = computed<Row>(() =>
-    typedRow() ?? { id: "blank", kind: "blank", name: tr("Blank Super Agent", "空白 Super Agent"), blurb: tr("Start from scratch", "从零开始") },
+  const selectedMembers = computed<GroupMemberRef[]>(() =>
+    selected().map((row) => ({ personaId: row.personaId, coat: row.coat, avatar: row.avatar })),
   );
-  const creationRows = computed<Row[]>(() => (chips().length === 0 ? [startRow(), ...filtered().presets] : []));
-  const visibleRows = computed(() => {
-    const creations = creationRows();
-    const agentList = filtered().agents;
-    return groupIntent() ? [...agentList, ...creations] : [...creations, ...agentList];
-  });
-  const focusedRow = computed(() => {
-    const list = visibleRows();
-    return list.find((row) => row.id === focus()) ?? list[0];
-  });
 
-  const clampFocus = () => {
-    const list = visibleRows();
-    if (!list.some((row) => row.id === focus())) focus.set(list[0]?.id ?? "blank");
-  };
-
-  const step = (delta: number) => {
-    const list = visibleRows();
-    if (!list.length) return;
-    const index = Math.max(0, list.findIndex((row) => row.id === focus()));
-    const next = (index + delta + list.length) % list.length;
-    focus.set(list[next]!.id);
-  };
-
-  const preview = computed<Preview>(() => {
-    if (state() === "configure") {
-      const preset = presetting();
-      const value = blankValue();
-      const name = (value?.name ?? draft()?.name ?? preset?.shortName() ?? "").trim();
-      return {
-        name: name || tr("Untitled", "未命名"),
-        line: (value?.description ?? preset?.tagline() ?? "").trim() || tr("Pick a look and an engine.", "挑一个形象和引擎。"),
-        coat: value?.coat ?? preset?.preferredCoat ?? "ginger",
-        ...(value?.image ? { avatar: value.image } : {}),
-        ...(preset ? { presetId: preset.id } : {}),
-      };
-    }
-    if (chips().length >= 2) {
-      return {
-        name: groupTitle() || autoGroupName(selectedNames()),
-        line: "",
-        meta: tf("{count} members", "{count} 位成员", { count: chips().length }),
-        members: selected().map((row) => ({ personaId: row.personaId!, coat: row.coat, avatar: row.avatar })),
-      };
-    }
-    if (chips().length === 1) {
-      const row = selected()[0];
-      if (row) return { name: row.name, line: row.blurb, coat: row.coat, avatar: row.avatar };
-    }
-    const row = focusedRow();
-    if (!row) {
-      return { name: "", line: tr("Start blank or from a preset, or name a Super Agent you have.", "先从空白或预设开始，也可以直接点名已有的 Super Agent。") };
-    }
-    return {
-      name: row.name,
-      line: row.blurb,
-      coat: row.coat,
-      avatar: row.avatar,
-      ...(row.kind === "preset" && row.presetId ? { presetId: row.presetId } : {}),
-    };
-  });
-
-
-  // Desktop routing owns the stage's open lifetime: a direct `openCreateStage`
-  // hydrates this sheet, while clicking any sidebar destination closes the sheet
-  // state as the router leaves `create` (without overwriting the return target).
+  // Desktop stage router stays in sync when a route opens `create` directly.
   effect(() => {
     if (!platform.desktop) return;
     const route = currentView();
     if (route.name === "create") {
       if (createSheetOpen()) return;
-      createSheetIntent.set(route.intent);
-      createChips.set(route.chips ? [...route.chips] : []);
-      createQuery.set("");
-      createConfigSubView.set("main");
-      if (route.presetId) createDraft.set({ kind: "preset", presetId: route.presetId, name: "" });
-      else if (route.view === "configure") createDraft.set({ kind: "blank", name: route.nameDraft ?? "" });
-      else createDraft.set(undefined);
-      createSheetView.set(route.view ?? (route.presetId || route.view === "configure" ? "configure" : "browse"));
+      const initialChips = route.chips ? [...route.chips] : [];
+      createChips.set(initialChips);
+      if (route.presetId) {
+        createDraft.set({ kind: "preset", presetId: route.presetId, name: "" });
+        createSheetView.set("agent");
+      } else if (route.intent === "group" || route.view === "group" || initialChips.length > 0) {
+        createDraft.set(undefined);
+        createSheetView.set("group");
+      } else if (route.view === "import") {
+        createDraft.set(undefined);
+        createSheetView.set("import");
+      } else {
+        createDraft.set({ kind: "blank", name: route.nameDraft ?? "" });
+        createSheetView.set("agent");
+      }
       createSheetOpen.set(true);
       return;
     }
     if (createSheetOpen()) closeCreate();
   });
 
-  const close = () => {
-    closeCreate();
+  const resetLocalState = () => {
     busy.set(false);
     error.set("");
     blankValue.set(undefined);
     presetPlan.set(undefined);
-    focus.set("blank");
+    groupQuery.set("");
     groupName.set("");
-    groupNameTouched.set(false);
     importSelection.set([]);
     importing.set(false);
   };
 
-  const back = () => {
-    if (state() === "configure" && createConfigSubView() !== "main") {
-      createConfigSubView.set("main");
-      error.set("");
-      return;
-    }
-    backToBrowse();
+  const close = () => {
+    closeCreate();
+    resetLocalState();
+  };
+
+  const selectTemplate = (presetId: PresetId | undefined) => {
     error.set("");
+    if (presetId === selectedPresetId()) return;
     blankValue.set(undefined);
     presetPlan.set(undefined);
+    if (presetId) choosePreset(presetId);
+    else chooseBlank("");
   };
 
-  const escape = () => {
-    if (state() === "browse") close();
-    else back();
+  const toggleMember = (row: AgentRow) => {
+    if (chips().length >= MAX_GROUP_MEMBERS && !chips().includes(row.personaId)) return;
+    toggleChip(row.personaId);
+    if (chips().length < 2) groupName.set("");
+    searchInputRef?.focus();
   };
 
-  const open = (row: Row) => {
-    error.set("");
-    if (row.kind === "agent") {
-      toggleMember(row);
-      query.set("");
-      clampFocus();
+  const onTokenSubmit = () => {
+    if (groupQuery().trim()) {
+      const first = filteredAgents()[0];
+      if (first) {
+        toggleMember(first);
+        groupQuery.set("");
+      }
       return;
     }
-    if (row.kind === "preset") choosePreset(row.presetId!);
-    else chooseBlank(row.id === "__typed" ? row.name : "");
-  };
-
-  const startChat = async () => {
-    const row = selected()[0];
-    if (!row?.personaId) return;
-    close();
-    const id = await ensurePersonalAgent(row.personaId);
-    if (id) openDaemonSessionTab(id);
+    if (chips().length >= 2) void createGroup();
   };
 
   const createGroup = async () => {
     if (busy() || chips().length < 2) return;
     const ids = chips();
-    const name = groupTitle().trim() || autoGroupName(selectedNames());
+    const name = groupName().trim() || autoGroupName(selectedNames());
     busy.set(true);
     error.set("");
     try {
@@ -405,84 +657,6 @@ export function CreateSheet() {
     }
   };
 
-  const submit = () => {
-    if (state() === "import") {
-      void runImport();
-      return;
-    }
-    if (state() === "configure") {
-      if (createConfigSubView() !== "main") {
-        createConfigSubView.set("main");
-        return;
-      }
-      if (draft()?.kind === "preset") void adoptPreset();
-      else void createBlank();
-      return;
-    }
-    if (action() === "chat") void startChat();
-    else if (action() === "group") void createGroup();
-    else {
-      const row = focusedRow();
-      if (row) open(row);
-    }
-  };
-
-  const primaryLabel = () => {
-    if (state() === "import") {
-      const count = selectedImportBots().length;
-      return count > 0 ? tf("Import {count}", "导入 {count} 个", { count }) : tr("Import", "导入");
-    }
-    if (state() === "configure") return createConfigSubView() === "main" ? tr("Create", "创建") : tr("Done", "完成");
-    if (action() === "chat") return tr("Start chat", "开始聊天");
-    if (action() === "group") return tr("Create group", "创建群聊");
-    return tr("Continue", "继续");
-  };
-  const enginesProbed = () => hasProbedAgents();
-  const hasUsableEngine = () => availableAgents().some((agent) => agent.available === true && agent.enabled !== false);
-  const primaryEnabled = () => {
-    if (busy()) return false;
-    if (state() === "import") return !importing() && selectedImportBots().length > 0;
-    if (state() === "configure") {
-      if (createConfigSubView() !== "main") return true;
-      if (!enginesProbed() || !hasUsableEngine()) return false;
-      return draft()?.kind === "preset" ? Boolean(presetPlan()?.ready) : Boolean(blankValue()?.name.trim());
-    }
-    if (action() === "group") return Boolean(groupTitle().trim());
-    return Boolean(focusedRow());
-  };
-
-  effect(() => {
-    if (!createSheetOpen()) return;
-    cleanup(keymap.bind("mod+enter", submit, { when: "always" }));
-  });
-
-  // The import view owns its scan: every arrival starts a fresh one and its own quiet defaults.
-  let importScanned = false;
-  effect(() => {
-    if (state() !== "import" || !createSheetOpen()) {
-      importScanned = false;
-      return;
-    }
-    if (importScanned) return;
-    importScanned = true;
-    importSelection.set([]);
-    void discoverBots({ refresh: true }).then((found) => {
-      const stillThere = found.filter((bot) => !importedBotIds().has(bot.key));
-      if (stillThere.length) importSelection.set(defaultSelectionFor(stillThere));
-    });
-  });
-
-  const toggleMember = (row: Row) => {
-    if (chips().length >= MAX_GROUP_MEMBERS && !chips().includes(row.personaId!)) return;
-    toggleChip(row.personaId!);
-    if (chips().length >= 2) {
-      if (!groupNameTouched()) groupName.set(autoGroupName(selectedNames()));
-    } else {
-      groupNameTouched.set(false);
-      groupName.set("");
-    }
-  };
-
   const selectedImportBots = () => {
     const chosen = new Set(importSelection());
     return unimportedBots().filter((bot) => chosen.has(bot.key));
@@ -491,10 +665,7 @@ export function CreateSheet() {
   const runImport = async () => {
     if (importing() || busy()) return;
     const chosen = selectedImportBots();
-    if (!chosen.length) {
-      back();
-      return;
-    }
+    if (!chosen.length) return;
     importing.set(true);
     try {
       const { imported } = await importDiscoveredBots(chosen);
@@ -511,515 +682,462 @@ export function CreateSheet() {
     }
   };
 
-  const onKeyDown = (e: { key: string }) => {
-    const key = e.key.toLowerCase();
-    if (state() === "browse") {
-      if (key === "arrowdown") step(1);
-      else if (key === "arrowup") step(-1);
-      else if (key === "backspace" && !query() && chips().length > 0) {
-        removeChip(chips()[chips().length - 1]!);
-        if (chips().length < 2) {
-          groupNameTouched.set(false);
-          groupName.set("");
-        }
-      }
-    }
+  const enginesProbed = () => hasProbedAgents();
+  const hasUsableEngine = () => availableAgents().some((agent) => agent.available === true && agent.enabled !== false);
+
+  const primaryEnabled = () => {
+    if (busy()) return false;
+    if (state() === "import") return !importing() && selectedImportBots().length > 0;
+    if (state() === "group") return chips().length >= 2;
+    if (!enginesProbed() || !hasUsableEngine()) return false;
+    return activePreset() ? Boolean(presetPlan()?.ready) : Boolean(blankValue()?.name.trim());
   };
 
-  const recipientField = () => (
-    <View class="px-3 py-2">
-      <View class="flex-row flex-wrap items-center gap-1" onKeyDown={onKeyDown}>
-        <View class="items-center justify-center px-1">
-          <Icon name={chips().length > 0 ? "agents" : "search"} size={14} tone="subtle" />
+  const submit = () => {
+    if (!primaryEnabled()) return;
+    if (state() === "import") {
+      void runImport();
+      return;
+    }
+    if (state() === "group") {
+      void createGroup();
+      return;
+    }
+    if (activePreset()) void adoptPreset();
+    else void createBlank();
+  };
+
+  effect(() => {
+    if (!createSheetOpen()) return;
+    cleanup(keymap.bind("mod+enter", submit, { when: "always" }));
+  });
+
+  // Backspace removes the last selected chip only when the token search input is focused and empty.
+  effect(() => {
+    if (!createSheetOpen() || state() !== "group" || !searchFocused() || groupQuery().length > 0 || chips().length === 0) return;
+    cleanup(
+      keymap.bind(
+        "backspace",
+        () => {
+          if (groupQuery().length > 0 || chips().length === 0) return;
+          removeChip(chips()[chips().length - 1]!);
+          if (chips().length < 2) groupName.set("");
+        },
+        { when: "always", overFocused: true },
+      ),
+    );
+  });
+
+  // Reset per-view transient state whenever the view switches while open.
+  let lastView = untracked(state);
+  effect(() => {
+    const next = state();
+    if (next === lastView) return;
+    lastView = next;
+    untracked(() => {
+      error.set("");
+      if (next !== "group") {
+        groupQuery.set("");
+        groupName.set("");
+      }
+      if (next !== "agent") {
+        blankValue.set(undefined);
+        presetPlan.set(undefined);
+      }
+    });
+  });
+
+  // The import view owns its scan: every arrival starts a fresh one with quiet defaults.
+  let importScanned = false;
+  effect(() => {
+    if (state() !== "import" || !createSheetOpen()) {
+      importScanned = false;
+      return;
+    }
+    if (importScanned) return;
+    importScanned = true;
+    importSelection.set([]);
+    void discoverBots({ refresh: true }).then((found) => {
+      const stillThere = found.filter((bot) => !importedBotIds().has(bot.key));
+      if (stillThere.length) importSelection.set(defaultSelectionFor(stillThere));
+    });
+  });
+
+  const modalTitle = () => {
+    if (state() === "group") return tr("New Group", "发起群聊");
+    if (state() === "import") return platform.os === "macos" ? tr("Import from this Mac", "从本机导入") : tr("Import from this computer", "从本机导入");
+    return tr("New Super Agent", "新建 Super Agent");
+  };
+
+  const panelClass = () =>
+    state() === "import"
+      ? `w-full max-w-[520px] max-h-[80%] rounded-2xl ${surfaceForOs(GLASS_SURFACE_WASH.panel)}`
+      : `w-full max-w-[480px] max-h-[82%] rounded-2xl ${surfaceForOs(GLASS_SURFACE_WASH.panel)}`;
+
+  const agentBodyMaxHeight = () => Math.max(220, Math.round(windowSize().height * 0.82) - 148);
+  const groupListMaxHeight = () => Math.max(176, Math.min(320, Math.round(windowSize().height * 0.82) - 248));
+  const importBodyMaxHeight = () => Math.max(200, Math.round(windowSize().height * 0.8) - 116);
+
+  return (
+    <FloatingLayer
+      testID="create-sheet-layer"
+      open={createSheetOpen()}
+      onClose={close}
+      closeLabel={tr("Close", "关闭")}
+      panelClass={panelClass()}
+    >
+      <View testID="create-sheet" class="w-full flex-col overflow-hidden">
+        {/* Clean 48px single-exit header: quiet title on the left, single × on the right */}
+        <View testID="create-stage-header" class="h-12 shrink-0 flex-row items-center justify-between gap-2 border-b-[0.5px] border-hairline px-4">
+          <Text role="header" class={`min-w-0 flex-1 truncate ${uiType("md")} font-semibold text-foreground`}>
+            {modalTitle()}
+          </Text>
+          <BaseButton
+            testID="create-close"
+            onPress={close}
+            accessibilityLabel={tr("Close", "关闭")}
+            class={`size-7 shrink-0 items-center justify-center rounded-full ${PRESS} ${FOCUS_RING} hover:bg-accent`}
+          >
+            <Icon name="x" size={13} tone="muted-foreground" />
+          </BaseButton>
         </View>
-        {chips().map((id) => {
-          const row = agents().find((candidate) => candidate.personaId === id);
-          if (!row) return null;
-          return (
-            <View testID={`create-chip-${id}`} class="flex-row items-center gap-1 rounded-full bg-accent py-0.5 pl-1 pr-1.5">
-              <View class="size-[18px] overflow-hidden rounded-full">
-                <PersonaAvatar avatar={row.avatar} coat={row.coat} size={18} still />
+
+        {/* ── View 1: New Super Agent (with top 32px in-place template strip) ── */}
+        <If when={state() === "agent"}>
+          <View testID="create-agent-view" class="w-full flex-col">
+            <Scroll
+              testID="create-template-strip"
+              horizontal
+              scrollbar={false}
+              class="h-8 w-full shrink-0 border-b-[0.5px] border-hairline/70"
+              contentClass="flex-row items-center gap-1 px-3.5 py-1"
+            >
+              <BaseButton
+                testID="create-template-blank"
+                role="tab"
+                selected={selectedPresetId() === undefined}
+                accessibilityLabel={tr("Blank", "空白")}
+                onPress={() => selectTemplate(undefined)}
+                class={`h-6 shrink-0 flex-row items-center rounded-full border-[0.5px] px-2.5 transition-colors duration-150 ${FOCUS_RING} ${
+                  selectedPresetId() === undefined
+                    ? "border-hairline-hover bg-card shadow-field"
+                    : "border-transparent hover:bg-accent/70"
+                }`}
+              >
+                <Text class={`${uiType("xs")} font-medium ${selectedPresetId() === undefined ? "text-foreground" : "text-muted-foreground"}`}>
+                  {tr("Blank", "空白")}
+                </Text>
+              </BaseButton>
+              <Each of={presets()} key={(preset) => preset.id}>
+                {(preset) => {
+                  const id = () => preset().id;
+                  const active = () => selectedPresetId() === id();
+                  return (
+                    <BaseButton
+                      testID={`create-template-${id()}`}
+                      role="tab"
+                      selected={active()}
+                      accessibilityLabel={preset().shortName()}
+                      onPress={() => selectTemplate(id())}
+                      class={`h-6 shrink-0 flex-row items-center rounded-full border-[0.5px] px-2.5 transition-colors duration-150 ${FOCUS_RING} ${
+                        active()
+                          ? "border-hairline-hover bg-card shadow-field"
+                          : "border-transparent hover:bg-accent/70"
+                      }`}
+                    >
+                      <Text class={`${uiType("xs")} font-medium ${active() ? "text-foreground" : "text-muted-foreground"}`}>
+                        {preset().shortName()}
+                      </Text>
+                    </BaseButton>
+                  );
+                }}
+              </Each>
+            </Scroll>
+
+            <Scroll class="w-full" style={{ maxHeight: agentBodyMaxHeight() }}>
+              <View class="w-full px-5 py-4">
+                <If
+                  when={!activePreset()}
+                  else={
+                    <Each of={activePreset() ? [activePreset()!] : []} key={(preset) => preset.id}>
+                      {(preset) => (
+                        <PresetConfig
+                          preset={preset()}
+                          busy={busy}
+                          onPlan={(plan) => presetPlan.set(plan)}
+                          onSubmit={submit}
+                        />
+                      )}
+                    </Each>
+                  }
+                >
+                  <BlankAgentBody
+                    open={createSheetOpen}
+                    initialName={() => (draft()?.kind === "blank" ? (draft()?.name ?? "") : "")}
+                    onChange={(value) => blankValue.set(value)}
+                    onSubmit={submit}
+                  />
+                </If>
               </View>
-              <Text class={`max-w-[140px] truncate ${uiType("xs")} text-foreground`}>{row.name}</Text>
-              <BaseButton testID={`create-chip-remove-${id}`} onPress={() => toggleMember(row)} accessibilityLabel={tr("Remove", "移除")} class={`size-4 items-center justify-center rounded-full ${PRESS} ${FOCUS_RING} hover:bg-accent`}>
-                <Icon name="x" size={9} tone="subtle" />
+            </Scroll>
+
+            {error() ? <Text class={`px-5 pb-2 ${uiType("xs")} text-destructive`}>{error()}</Text> : null}
+
+            <View testID="create-agent-footer" class="shrink-0 flex-row items-center justify-end gap-2 border-t-[0.5px] border-hairline px-4 py-3">
+              <Button size="md" variant="ghost" testID="create-cancel" label={tr("Cancel", "取消")} onPress={close} />
+              <BaseButton
+                testID="create-submit"
+                disabled={!primaryEnabled()}
+                onPress={submit}
+                class={`${uiHeight(32)} shrink-0 flex-row items-center justify-center rounded-full bg-primary px-4 ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:bg-primary/90 active:bg-primary/80 disabled:opacity-40`}
+              >
+                <Text class={`${uiType("sm")} font-medium text-primary-foreground`}>{tr("Create", "创建")}</Text>
               </BaseButton>
             </View>
-          );
-        })}
-        <Input
-          testID="create-recipient-input"
-          autoFocus
-          value={query()}
-          placeholder={
-            chips().length
-              ? tr("Add another", "再加一位…")
-              : groupIntent()
-                ? tr("Pick 2+ members to start a group…", "选择 2 位以上成员创建群聊…")
-                : tr("Name or search", "输入名字，或搜索")
-          }
-          accessibilityLabel={tr("To", "参与者")}
-          onChange={({ value }) => {
-            query.set(value);
-            focus.set("__first");
-          }}
-          onSubmit={() => {
-            if (chips().length >= 1 && !query().trim()) {
-              submit();
-              return;
-            }
-            const row = focusedRow();
-            if (row) open(row);
-          }}
-          autoCorrect={false}
-          autoCapitalize="none"
-          class={`min-w-24 flex-1 ${uiHeight(28)} px-1 ${uiType("sm")} ${caretColor} placeholder:text-subtle`}
-        />
-      </View>
-    </View>
-  );
-
-  const groupNameRow = () => (
-    <View testID="create-group-name-row" class="flex-row items-center gap-2 px-3 pb-2 pt-1">
-      <Text class={`${uiType("xs")} shrink-0 text-subtle`}>{tr("Group name", "群聊名称")}</Text>
-      <Input
-        testID="create-group-name"
-        value={groupTitle()}
-        accessibilityLabel={tr("Group name", "群聊名称")}
-        onChange={({ value }) => {
-          groupNameTouched.set(true);
-          groupName.set(value);
-        }}
-        onSubmit={() => void createGroup()}
-        autoCorrect={false}
-        autoCapitalize="none"
-        class={`min-w-0 flex-1 ${uiHeight(26)} px-1 ${uiType("sm")} ${caretColor}`}
-      />
-    </View>
-  );
-
-  const rowLabel = (row: Row) => {
-    const testID = row.kind === "preset" ? `create-option-preset-${row.presetId}` : row.kind === "agent" ? `create-option-agent-${row.personaId}` : "create-option-blank";
-    const picked = () => row.kind === "agent" && chips().includes(row.personaId!);
-    const maxed = () => chips().length >= MAX_GROUP_MEMBERS && !picked();
-    const highlighted = () => focusedRow()?.id === row.id;
-    return (
-      <BaseButton
-        testID={testID}
-        disabled={maxed()}
-        role="option"
-        selected={highlighted()}
-        accessibilityLabel={row.name}
-        onPress={() => open(row)}
-        onMouseEnter={() => focus.set(row.id)}
-        class={`${uiHeight(36)} w-full shrink-0 flex-row items-center gap-2.5 rounded-lg px-2.5 ${PRESS} ${FOCUS_RING} ${highlighted() ? "bg-accent" : "hover:bg-accent"} disabled:opacity-40`}
-      >
-        <View class={`size-6 shrink-0 items-center justify-center overflow-hidden ${row.kind === "agent" ? "rounded-full" : "rounded-lg bg-sunken"}`}>
-          {row.kind === "blank" ? (
-            <Icon name="plus" size={13} tone="subtle" />
-          ) : (
-            <PersonaAvatar avatar={row.avatar} coat={row.coat} size={22} still />
-          )}
-        </View>
-        <View class="min-w-0 flex-1 flex-row items-center gap-2 overflow-hidden">
-          <Text class={`max-w-[60%] shrink-0 truncate ${uiType("base")} font-medium text-foreground`}>{row.name}</Text>
-          {row.blurb ? <Text class={`min-w-0 flex-1 truncate ${uiType("xs")} text-muted-foreground`}>{row.blurb}</Text> : null}
-        </View>
-        <View class="shrink-0 items-center justify-center">
-          {picked() ? <Icon name="check" size={13} tone="brand" /> : row.kind === "preset" && chips().length === 0 ? <Icon name="chevronRight" size={12} tone="subtle" /> : null}
-        </View>
-      </BaseButton>
-    );
-  };
-
-  const browseList = () => {
-    const showBlankGroup = chips().length === 0;
-    const creationSection = () => (
-      <>
-        <If when={Boolean(typedRow())}>
-          <Text class={`shrink-0 px-2.5 pb-1 pt-1.5 ${uiType("xs")} text-subtle`}>{tr("New", "新建")}</Text>
+          </View>
         </If>
-        {rowLabel(startRow())}
-        <If when={filtered().presets.length > 0}>
-          <Text class={`shrink-0 px-2.5 pb-1 pt-1.5 ${uiType("xs")} text-subtle`}>{tr("Presets", "预设")}</Text>
-          <Each of={filtered().presets} key={(row) => row.id}>
-            {(row) => rowLabel(row())}
-          </Each>
-        </If>
-      </>
-    );
-    const agentsSection = () => (
-      <>
-        <Each of={filtered().agents} key={(row) => row.id}>
-          {(row) => rowLabel(row())}
-        </Each>
-        {showBlankGroup ? null : (
-          <If when={filtered().agents.length === 0}>
-            <Text class={`shrink-0 px-2.5 py-5 ${uiType("sm")} text-subtle`}>{tr("No matching Super Agent.", "没有匹配的 Super Agent。")}</Text>
-          </If>
-        )}
-      </>
-    );
-    const membersHeader = () => (
-      <Text class={`shrink-0 px-2.5 pb-1 pt-1.5 ${uiType("xs")} text-subtle`}>
-        {showBlankGroup ? tr("Super Agents · pick 2+ for a group", "已有 Super Agent · 选 2 位以上即建群") : tr("Add members", "添加成员")}
-      </Text>
-    );
-    return (
-      <Scroll testID="create-list" class="min-h-0 flex-1" contentClass="gap-0.5 px-2 py-1.5">
-        {groupIntent() ? (
-          <>
-            {membersHeader()}
-            {agentsSection()}
-            {showBlankGroup ? creationSection() : null}
-          </>
-        ) : (
-          <>
-            {showBlankGroup ? creationSection() : null}
-            {membersHeader()}
-            {agentsSection()}
-          </>
-        )}
-      </Scroll>
-    );
-  };
 
-  const configureContent = () => {
-    const preset = presetting();
-    if (!preset) {
-      return (
-        <PersonaForm
-          embedded
-          active={() => true}
-          initialName={draft()?.name ?? ""}
-          busy={busy}
-          configSubView={createConfigSubView}
-          onConfigSubViewChange={(view) => createConfigSubView.set(view)}
-          enginePanelWidth={rightContentWidth}
-          onChange={(value) => blankValue.set(value)}
-          onSubmit={() => {
-            if (primaryEnabled()) void createBlank();
-          }}
-          testIDPrefix="persona"
-        />
-      );
-    }
-    return (
-      <PresetConfig
-        preset={preset}
-        busy={busy}
-        configSubView={createConfigSubView}
-        onConfigSubViewChange={(view) => createConfigSubView.set(view)}
-        enginePanelWidth={rightContentWidth}
-        onFormValue={(value) => blankValue.set(value)}
-        onPlan={(plan) => presetPlan.set(plan)}
-        onSubmit={() => void adoptPreset()}
-      />
-    );
-  };
-
-  const importView = () => (
-    <View testID="persona-import-form" class="min-h-0 flex-1 gap-3 px-5 py-3">
-      <If
-        when={discoveredBots().length > 0}
-        else={
-          <If
-            when={!botsScanned()}
-            else={<BotImportEmpty testIDPrefix="persona-import" />}
-          >
-            <View class="items-center gap-1.5 rounded-xl corner-squircle border-[0.5px] border-hairline bg-sunken px-5 py-6">
-              <Text class={`${uiType("xs")} text-subtle`}>
-                {platform.os === "macos" ? tr("Looking around this Mac…", "正在查看这台电脑…") : tr("Looking around this computer…", "正在查看这台电脑…")}
-              </Text>
-            </View>
-          </If>
-        }
-      >
-        <BotImportList
-          bots={discoveredBots}
-          imported={importedBotIds}
-          selected={importSelection}
-          onSelectionChange={(keys) => importSelection.set(keys)}
-          scanning={botsScanning}
-          scanned={botsScanned}
-          coats={() => coatsForBots(discoveredBots())}
-          testIDPrefix="persona-import"
-          variant="dialog"
-        />
-      </If>
-    </View>
-  );
-
-  const previewVisible = () => windowSize().width >= 700;
-  const previewWidth = () => PREVIEW_W;
-  const rightContentWidth = () => Math.max(240, (rightPaneWidth() || 512) - 16);
-  const stageLeftInset = () => {
-    if (!sidebarOpen() || compactLayout()) {
-      const lights = titleBarArea().left;
-      return lights ? lights + 12 : 12;
-    }
-    return 12;
-  };
-  const stageSurfaceClass = stageCanvasClass;
-  const stageFrostStyle = stageCanvasStyle;
-
-  const previewPane = () => {
-    const blankCluster = () => state() === "browse" && chips().length === 0 && focusedRow()?.id === "blank" && !preview().members;
-    const satellitePositions = [
-      { left: 8, top: 8 },
-      { right: 8, top: 8 },
-      { left: 8, bottom: 8 },
-      { right: 8, bottom: 8 },
-    ] as const;
-    return (
-      <View testID="create-preview" class="p-3" style={{ width: previewWidth() }}>
-        <View class={`relative min-h-0 flex-1 items-center justify-center gap-3.5 overflow-hidden rounded-2xl corner-squircle border-[0.5px] border-hairline/70 bg-sunken px-4 dark:bg-sunken/80 ${state() === "configure" ? "pb-12 pt-5" : "py-5"}`}>
-          <StudioMat testID="create-preview-studio-mat" />
-          <View class="relative size-[108px] items-center justify-center overflow-hidden rounded-[30px] corner-squircle border-[0.5px] border-hairline bg-card shadow-raised">
+        {/* ── View 2: New Group (WeChat / Telegram checklist) ── */}
+        <If when={state() === "group"}>
+          <View testID="create-group-view" class="w-full flex-col">
             <If
-              when={!blankCluster()}
+              when={canCreateGroup(agents().length)}
               else={
-                <View testID="create-preview-blank-cluster" class="absolute inset-0">
-                  {BLANK_SATELLITE_COATS.map((coat, index) => (
-                    <View class="absolute size-7 items-center justify-center" style={satellitePositions[index]}>
-                      <PersonaAvatar coat={coat} size={23} still />
-                    </View>
-                  ))}
-                  <View class="absolute inset-0 items-center justify-center">
-                    <PersonaAvatar coat={preview().coat} size={54} mood="happy" testID="create-preview-avatar" />
+                <View testID="create-group-empty" class="w-full items-center gap-3 px-6 py-10">
+                  <View class="size-11 items-center justify-center rounded-full bg-muted/70">
+                    <Icon name="agents" size={20} tone="subtle" />
                   </View>
+                  <Text class={`text-center ${uiType("sm")} text-muted-foreground`}>
+                    {tr("A group chat needs at least 2 Super Agents.", "群聊需要至少 2 位 Super Agent。")}
+                  </Text>
+                  <Button
+                    size="md"
+                    variant="primary"
+                    testID="create-group-empty-new-agent"
+                    label={tr("Create a Super Agent", "新建一位 Super Agent")}
+                    onPress={() => chooseBlank("")}
+                  />
                 </View>
               }
             >
-              <If
-                when={!preview().members}
-                else={<GroupAvatar members={preview().members ?? []} size={92} testID="create-preview-group" />}
-              >
-                <PersonaAvatar
-                  avatar={preview().avatar}
-                  coat={preview().coat}
-                  size={preview().avatar ? 108 : 78}
-                  mood="happy"
-                  framed={Boolean(preview().avatar)}
-                  testID="create-preview-avatar"
-                />
-              </If>
-            </If>
-            <If when={state() === "configure"}>
-              <BaseButton
-                testID="create-preview-look-button"
-                accessibilityLabel={tr("Change look", "更换外观")}
-                onPress={() => createConfigSubView.set("look")}
-                class={`group absolute inset-0 z-10 rounded-[30px] ${PRESS} ${FOCUS_RING}`}
-              >
-                <View class="absolute inset-x-2 bottom-1.5 h-5 items-center justify-center rounded-full bg-popover/88 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
-                  <Text class={`${uiType("xs")} text-muted-foreground`}>{tr("Change look", "更换外观")}</Text>
-                </View>
-              </BaseButton>
-            </If>
-          </View>
-          {preview().name ? (
-            <Text testID="create-preview-name" class={`text-center ${preview().name.length > 10 ? uiType("lg") : uiType("xl")} font-semibold text-foreground`}>
-              {preview().name}
-            </Text>
-          ) : null}
-          {preview().presetId ? (
-            <View class="items-center">
-              <InkTag testID="create-preview-preset-kind" label={presetKindLabel(preview().presetId!)} />
-            </View>
-          ) : null}
-          {preview().line ? <Text class={`max-w-52 text-center ${uiType("sm")} leading-relaxed text-muted-foreground`}>{preview().line}</Text> : null}
-          {preview().meta ? <Text class={`text-center ${uiType("xs")} text-subtle`}>{preview().meta}</Text> : null}
-          <If when={state() === "configure"}>
-            <BaseButton
-              testID="create-preview-engine-summary"
-              disabled={!hasUsableEngine()}
-              accessibilityLabel={tr("Customize engine and model", "选择引擎与模型")}
-              onPress={() => createConfigSubView.set("engine")}
-              class={`absolute inset-x-3 bottom-3 ${uiHeight(28)} flex-row items-center gap-1.5 rounded-full border-[0.5px] border-hairline bg-card/75 px-2.5 ${PRESS} ${FOCUS_RING} hover:bg-accent/70 disabled:opacity-45`}
-            >
-              <AgentLogo id={draftEngine()?.id ?? ""} size={12} />
-              <Text class={`min-w-0 flex-1 truncate text-left ${uiType("xs")} text-muted-foreground`}>{draftEngineSummary()}</Text>
-              <Icon name="chevronRight" size={10} tone="subtle" />
-            </BaseButton>
-          </If>
-        </View>
-      </View>
-    );
-  };
-
-  const layerActive = () => createSheetOpen();
-  const stageBack = () => {
-    if (state() === "browse") close();
-    else back();
-  };
-  const bodyTitle = () => {
-    if (state() === "browse") return tr("What would you like to create?", "想创建什么？");
-    if (state() === "import") return tr("Bring your bots along", "发现你电脑上的已有 Bot");
-    return "";
-  };
-
-  return (
-    <LayerActive.Provider value={layerActive}>
-      <View
-        testID="create-sheet-layer"
-        class={`absolute inset-0 z-20 flex-col ${stageSurfaceClass()}`}
-        style={{
-          ...(stageFrostStyle() ?? {}),
-          ...(createSheetOpen() ? {} : { display: "none" as const }),
-        }}
-      >
-        <If when={createSheetOpen()}>
-          <Overlay onCancel={escape} class="pointer-events-none" />
-        </If>
-        <View
-          testID="create-stage-header"
-          desktop={{ windowDrag: true }}
-          class="h-[52px] shrink-0 flex-row items-center gap-2 border-b-[0.5px] border-hairline pr-3"
-          style={{ paddingTop: paneTopInset(), paddingLeft: stageLeftInset() }}
-        >
-          <View desktop={{ windowDrag: false }} class="shrink-0">
-            <BaseButton
-              testID="create-back"
-              onPress={stageBack}
-              accessibilityLabel={tr("Back", "返回")}
-              class={`${uiHeight(30)} flex-row items-center gap-1.5 rounded-full px-2.5 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
-            >
-              <Icon name="arrowLeft" size={13} tone="muted-foreground" />
-              <Text class={`${uiType("sm")} font-medium text-foreground`}>{tr("Back", "返回")}</Text>
-            </BaseButton>
-          </View>
-          <View class="min-w-0 flex-1">
-            <Text role="header" class={`truncate ${uiType("lg")} font-semibold text-foreground`}>
-              {sheetTitle()}
-            </Text>
-          </View>
-          <View desktop={{ windowDrag: false }} class="shrink-0">
-            <BaseButton
-              testID="create-close"
-              onPress={close}
-              accessibilityLabel={tr("Close", "关闭")}
-              class={`size-7 items-center justify-center rounded-full ${PRESS} ${FOCUS_RING} hover:bg-accent`}
-            >
-              <Icon name="x" size={12} tone="muted-foreground" />
-            </BaseButton>
-          </View>
-        </View>
-
-        <View testID="create-stage-body" class="max-w-[880px] w-full flex-1 min-h-0 mx-auto px-8 py-6">
-          <View testID="create-sheet" class="min-h-0 flex-1 flex-row items-stretch gap-4">
-            <If when={previewVisible()}>{previewPane()}</If>
-            <View
-              class="min-w-0 flex-1 flex-col"
-              onLayout={(e) => {
-                const width = Math.round(e.bounds.size.width);
-                if (width > 0 && width !== rightPaneWidth()) rightPaneWidth.set(width);
-              }}
-            >
-              <View class="px-5 pb-3 pt-1">
-                <If when={state() === "browse" || state() === "import"}>
-                  <Text class={`${uiType("xl")} font-semibold text-foreground`}>{bodyTitle()}</Text>
-                </If>
-                <Text class={`mt-0.5 ${uiType("xs")} leading-relaxed text-muted-foreground`}>{subtitle()}</Text>
+              {/* Combined Token + Search bar (min-h 40px, up to 2 rows scroll, right N / 32 counter) */}
+              <View class="shrink-0 flex-row items-center gap-2 border-b-[0.5px] border-hairline px-3.5 py-2">
+                <Icon name="search" size={14} tone="subtle" class="shrink-0" />
+                <Scroll class="min-w-0 flex-1 max-h-[60px]" scrollbar={false}>
+                  <View testID="create-group-token-bar" class="min-h-[26px] flex-row flex-wrap items-center gap-1.5">
+                    <Each of={selected()} key={(row) => row.personaId}>
+                      {(row) => (
+                        <View
+                          testID={`create-chip-${row().personaId}`}
+                          class="h-[26px] shrink-0 flex-row items-center gap-1 rounded-full border-[0.5px] border-hairline bg-card py-0.5 pl-1 pr-1.5 shadow-field"
+                        >
+                          <View class="size-[18px] shrink-0 items-center justify-center overflow-hidden rounded-full bg-sunken">
+                            <PersonaAvatar avatar={row().avatar} coat={row().coat} size={row().avatar ? 18 : 15} still />
+                          </View>
+                          <Text class={`max-w-[110px] truncate ${uiType("xs")} font-medium text-foreground`}>{row().name}</Text>
+                          <BaseButton
+                            testID={`create-chip-remove-${row().personaId}`}
+                            onPress={() => toggleMember(row())}
+                            accessibilityLabel={tr("Remove", "移除")}
+                            class={`size-4 items-center justify-center rounded-full ${PRESS} ${FOCUS_RING} hover:bg-accent`}
+                          >
+                            <Icon name="x" size={9} tone="subtle" />
+                          </BaseButton>
+                        </View>
+                      )}
+                    </Each>
+                    <View class="relative min-w-[96px] flex-1 justify-center">
+                      <Input
+                        ref={(el) => {
+                          searchInputRef = el ?? undefined;
+                        }}
+                        testID="create-group-search"
+                        autoFocus
+                        value={groupQuery()}
+                        accessibilityLabel={tr("Search Super Agents", "搜索 Super Agent")}
+                        onChange={({ value }) => groupQuery.set(value)}
+                        onFocus={() => searchFocused.set(true)}
+                        onBlur={() => searchFocused.set(false)}
+                        onSubmit={onTokenSubmit}
+                        scrollbar={false}
+                        autoCorrect={false}
+                        autoCapitalize="none"
+                        class={`h-[26px] w-full px-1 ${uiType("sm")} text-foreground caret-brand`}
+                      />
+                      <If when={groupQuery().length === 0}>
+                        <View class="pointer-events-none absolute inset-y-0 left-1 right-1 justify-center">
+                          <Text class={`truncate ${uiType("sm")} text-subtle`}>
+                            {chips().length > 0
+                              ? tr("Add another…", "再添加一位…")
+                              : tr("Search Super Agents…", "搜索 Super Agent…")}
+                          </Text>
+                        </View>
+                      </If>
+                    </View>
+                  </View>
+                </Scroll>
+                <Text testID="create-group-counter" class={`shrink-0 ${uiType("2xs")} tabular-nums text-subtle`}>
+                  {`${chips().length} / ${MAX_GROUP_MEMBERS}`}
+                </Text>
               </View>
 
-              <If when={state() === "browse"}>
-                <View class="mx-5 mb-3 min-h-0 flex-1 overflow-hidden rounded-xl corner-squircle border-[0.5px] border-hairline bg-card/85">
-                  {recipientField()}
-                  <If when={chips().length >= 2}>
-                    <View class="mx-3 h-[0.5px] bg-hairline" />
-                    {groupNameRow()}
-                  </If>
-                  <View class="h-[0.5px] bg-hairline" />
-                  {browseList()}
-                </View>
-              </If>
-              <If when={state() === "configure"}>
-                <View testID="create-configure-stage" class={`min-h-0 flex-1 pb-2 pt-1 ${createConfigSubView() === "engine" ? "px-2" : "px-5"}`}>
-                  <If when={createConfigSubView() === "main" && enginesProbed() && !hasUsableEngine()}>
-                    <Text testID="create-no-engine" class={`mb-2 ${uiType("sm")} leading-relaxed text-muted-foreground`}>
-                      {tr("No coding engine is available. Install or sign in to one first.", "没有可用的编码引擎。请先安装或登录一个引擎。")}
-                    </Text>
-                  </If>
-                  <If when={createConfigSubView() === "main" && !enginesProbed()}>
-                    <Text testID="create-engine-probe" class={`mb-2 ${uiType("sm")} leading-relaxed text-muted-foreground`}>
-                      {tr("Checking which coding engines are available…", "正在检查可用的编码引擎…")}
-                    </Text>
-                  </If>
-                  {configureContent()}
-                </View>
-              </If>
-              <If when={state() === "import"}>{importView()}</If>
+              {/* Contact checklist: 44px rows with 32px avatar + Name/Blurb + right 18px circular checkbox */}
+              <Scroll testID="create-list" class="w-full" style={{ maxHeight: groupListMaxHeight() }} contentClass="px-2 py-1.5">
+                <If when={filteredAgents().length === 0}>
+                  <Text class={`py-8 text-center ${uiType("sm")} text-subtle`}>
+                    {tr("No matching Super Agent.", "没有匹配的 Super Agent。")}
+                  </Text>
+                </If>
+                <Each of={filteredAgents()} key={(row) => row.personaId}>
+                  {(row) => {
+                    const picked = () => chips().includes(row().personaId);
+                    const maxed = () => chips().length >= MAX_GROUP_MEMBERS && !picked();
+                    return (
+                      <BaseButton
+                        testID={`create-option-agent-${row().personaId}`}
+                        disabled={maxed()}
+                        role="checkbox"
+                        selected={picked()}
+                        accessibilityLabel={row().name}
+                        onPress={() => toggleMember(row())}
+                        class={`h-[44px] w-full shrink-0 flex-row items-center gap-3 rounded-lg corner-squircle px-2.5 ${PRESS} ${FOCUS_RING} hover:bg-accent/70 disabled:opacity-40`}
+                      >
+                        <View class="size-8 shrink-0 items-center justify-center overflow-hidden rounded-full border-[0.5px] border-hairline bg-card">
+                          <PersonaAvatar avatar={row().avatar} coat={row().coat} size={row().avatar ? 32 : 24} still />
+                        </View>
+                        <View class="min-w-0 flex-1 gap-px">
+                          <Text class={`truncate ${uiType("base")} font-medium text-foreground`}>{row().name}</Text>
+                          <If when={Boolean(row().blurb)}>
+                            <Text class={`truncate ${uiType("xs")} text-muted-foreground`}>{row().blurb}</Text>
+                          </If>
+                        </View>
+                        <View
+                          testID={`create-option-check-${row().personaId}`}
+                          class={`size-[18px] shrink-0 items-center justify-center rounded-full border transition-colors duration-150 ${
+                            picked() ? "border-primary bg-primary" : "border-hairline-hover bg-card/80"
+                          }`}
+                        >
+                          <If when={picked()}>
+                            <Icon name="check" size={10} tone="brand-foreground" />
+                          </If>
+                        </View>
+                      </BaseButton>
+                    );
+                  }}
+                </Each>
+              </Scroll>
 
-              {error() ? <Text class={`px-5 pb-1 ${uiType("xs")} text-destructive`}>{error()}</Text> : null}
-              <View class="flex-row items-center gap-2.5 border-t-[0.5px] border-hairline px-5 pt-2.5">
-                <If when={state() === "browse" && chips().length === 0}>
+              {/* On-demand group name row: 32px live GroupAvatar + placeholder-driven name input */}
+              <Reveal open={chips().length >= 2} offset={-4}>
+                <View testID="create-group-name-row" class="flex-row items-center gap-2.5 border-t-[0.5px] border-hairline px-4 py-2.5">
+                  <View class="size-8 shrink-0 items-center justify-center overflow-hidden rounded-[8px]">
+                    <GroupAvatar members={selectedMembers()} size={32} testID="create-preview-group" />
+                  </View>
+                  <TextField
+                    testID="create-group-name"
+                    value={groupName()}
+                    onChange={(value) => groupName.set(value)}
+                    onSubmit={submit}
+                    placeholder={autoGroupName(selectedNames())}
+                    label={tr("Group name", "群聊名称")}
+                    class="min-w-0 flex-1"
+                  />
+                </View>
+              </Reveal>
+
+              {error() ? <Text class={`px-4 pb-2 ${uiType("xs")} text-destructive`}>{error()}</Text> : null}
+
+              <View testID="create-group-footer" class="shrink-0 flex-row items-center justify-between gap-3 border-t-[0.5px] border-hairline px-4 py-3">
+                <If when={chips().length < 2} else={<View />}>
+                  <Text testID="create-group-hint" class={`min-w-0 flex-1 truncate ${uiType("xs")} text-subtle`}>
+                    {tr("Select at least 2 members", "至少选择 2 位成员")}
+                  </Text>
+                </If>
+                <View class="shrink-0 flex-row items-center gap-2">
+                  <Button size="md" variant="ghost" testID="create-cancel" label={tr("Cancel", "取消")} onPress={close} />
                   <BaseButton
-                    testID="create-import"
-                    onPress={showImport}
-                    class={`${uiHeight(24)} flex-row items-center gap-1 rounded-md px-1.5 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
+                    testID="create-submit"
+                    disabled={!primaryEnabled()}
+                    onPress={submit}
+                    class={`${uiHeight(32)} shrink-0 flex-row items-center justify-center rounded-full bg-primary px-4 ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:bg-primary/90 active:bg-primary/80 disabled:opacity-40`}
                   >
-                    <Icon name="sparkle" size={12} tone="subtle" />
-                    <Text class={`${uiType("sm")} text-muted-foreground`}>
-                      {platform.os === "macos" ? tr("Import from this Mac…", "从本机导入…") : tr("Import from this computer…", "从本机导入…")}
+                    <Text class={`${uiType("sm")} font-medium text-primary-foreground`}>
+                      {chips().length >= 2
+                        ? tf("Create group ({count})", "创建群聊 ({count})", { count: chips().length })
+                        : tr("Create group", "创建群聊")}
                     </Text>
                   </BaseButton>
+                </View>
+              </View>
+            </If>
+          </View>
+        </If>
+
+        {/* ── View 3: Import from this Mac / computer ── */}
+        <If when={state() === "import"}>
+          <View testID="create-import-view" class="w-full flex-col">
+            <Scroll class="w-full" style={{ maxHeight: importBodyMaxHeight() }}>
+              <View testID="persona-import-form" class="w-full gap-3 px-5 py-4">
+                <Text class={`${uiType("xs")} leading-relaxed text-muted-foreground`}>
+                  {tr("They join as Super Agents of their own. Your Pip stays exactly as it is.", "它们会作为新的 Super Agent 加入侧边栏，你的默认 Pip 保持不变。")}
+                </Text>
+                <If
+                  when={discoveredBots().length > 0}
+                  else={
+                    <If when={!botsScanned()} else={<BotImportEmpty testIDPrefix="persona-import" />}>
+                      <View class="items-center gap-1.5 rounded-xl corner-squircle border-[0.5px] border-hairline bg-sunken px-5 py-6">
+                        <Text class={`${uiType("xs")} text-subtle`}>
+                          {platform.os === "macos" ? tr("Looking around this Mac…", "正在查看这台电脑…") : tr("Looking around this computer…", "正在查看这台电脑…")}
+                        </Text>
+                      </View>
+                    </If>
+                  }
+                >
+                  <BotImportList
+                    bots={discoveredBots}
+                    imported={importedBotIds}
+                    selected={importSelection}
+                    onSelectionChange={(keys) => importSelection.set(keys)}
+                    scanning={botsScanning}
+                    scanned={botsScanned}
+                    coats={() => coatsForBots(discoveredBots())}
+                    testIDPrefix="persona-import"
+                    variant="dialog"
+                  />
                 </If>
-                <If when={state() === "import"}>
-                  <BaseButton
-                    testID="persona-import-create-by-hand"
-                    onPress={() => chooseBlank("")}
-                    class={`${uiHeight(30)} flex-row items-center gap-1.5 rounded-full px-3 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
-                  >
-                    <Icon name="plus" size={12} tone="muted-foreground" />
-                    <Text class={`${uiType("sm")} text-muted-foreground`}>{tr("Start blank", "从零开始")}</Text>
-                  </BaseButton>
-                </If>
-                <If when={chips().length >= MAX_GROUP_MEMBERS}>
-                  <Text class={`${uiType("xs")} text-subtle`}>{tf("A group holds {count} people at most", "群聊最多 {count} 人", { count: MAX_GROUP_MEMBERS })}</Text>
-                </If>
-                <View class="flex-1" />
+              </View>
+            </Scroll>
+
+            {error() ? <Text class={`px-5 pb-2 ${uiType("xs")} text-destructive`}>{error()}</Text> : null}
+
+            <View testID="create-import-footer" class="shrink-0 flex-row items-center justify-between gap-2 border-t-[0.5px] border-hairline px-4 py-3">
+              <BaseButton
+                testID="persona-import-create-by-hand"
+                onPress={() => chooseBlank("")}
+                class={`${uiHeight(30)} flex-row items-center gap-1.5 rounded-full px-3 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
+              >
+                <Icon name="plus" size={12} tone="muted-foreground" />
+                <Text class={`${uiType("sm")} text-muted-foreground`}>{tr("Start blank", "从零开始")}</Text>
+              </BaseButton>
+              <View class="shrink-0 flex-row items-center gap-2">
+                <Button size="md" variant="ghost" testID="create-cancel" label={tr("Cancel", "取消")} onPress={close} />
                 <BaseButton
-                  testID={state() === "import" ? "persona-import-submit" : "create-submit"}
+                  testID="persona-import-submit"
                   disabled={!primaryEnabled()}
                   onPress={submit}
-                  class={`${uiHeight(34)} flex-row items-center gap-1.5 rounded-full bg-foreground px-5 ${PRESS} ${FOCUS_RING} disabled:opacity-40 hover:bg-foreground/90`}
+                  class={`${uiHeight(32)} shrink-0 flex-row items-center justify-center rounded-full bg-primary px-4 ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:bg-primary/90 active:bg-primary/80 disabled:opacity-40`}
                 >
-                  <Text class={`${uiType("sm")} font-medium text-background`}>{primaryLabel()}</Text>
+                  <Text class={`${uiType("sm")} font-medium text-primary-foreground`}>
+                    {selectedImportBots().length > 0
+                      ? tf("Import {count}", "导入 {count} 个", { count: selectedImportBots().length })
+                      : tr("Import", "导入")}
+                  </Text>
                 </BaseButton>
               </View>
             </View>
           </View>
-        </View>
+        </If>
       </View>
-    </LayerActive.Provider>
+    </FloatingLayer>
   );
-}
-
-function sheetTitle(): string {
-  const state = createSheetView();
-  if (state === "browse") return tr("New", "新建");
-  if (state === "import") return platform.os === "macos" ? tr("Import from this Mac", "从本机导入") : tr("Import from this computer", "从本机导入");
-  if (createConfigSubView() === "look") return tr("Choose a look", "选择外观");
-  if (createConfigSubView() === "engine") return tr("Engine and model", "引擎与模型");
-  const preset = presetById(createDraft()?.presetId);
-  if (preset) return preset.shortName();
-  return tr("Configure Super Agent", "配置 Super Agent");
-}
-
-function subtitle(): string {
-  const state = createSheetView();
-  if (state === "import") {
-    return tr("They join as Super Agents of their own. Your Pip stays exactly as it is.", "它们会作为新的 Super Agent 加入侧边栏，你的默认 Pip 保持不变。");
-  }
-  if (state === "configure") {
-    if (createConfigSubView() === "look") return tr("Pick a cat or dog, or upload a custom avatar", "挑一只猫狗形象，或上传自定义头像");
-    if (createConfigSubView() === "engine") return tr("Choose the engine, default model, and thinking depth", "选择运行引擎、默认模型与思考深度");
-    return createDraft()?.kind === "preset"
-      ? tr("Prompts and settings are pre-filled. Change anything.", "已预置提示词与设置，可再改。")
-      : tr("Name it, pick a look.", "给它起个名字，选个形象。");
-  }
-  return createChips().length > 0
-    ? tr("Tap names to add. Two or more make a group.", "点名字添加成员，两人以上即成群聊。")
-    : tr("Start from a preset, or name a Super Agent you have.", "选一个预设，或点名已有的 Super Agent。");
 }

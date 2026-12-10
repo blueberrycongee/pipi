@@ -1,6 +1,7 @@
 import { expect, test } from "nsh/test";
 import { language, setLanguage } from "./store/prefs";
-import { autoGroupName, filterOptions, MAX_GROUP_MEMBERS, primaryAction } from "./views/create-sheet-model";
+import { closeCreate, createChips, createSheetOpen, createSheetView, openCreate } from "./views/create-sheet";
+import { autoGroupName, canCreateGroup, filterAgents, MAX_GROUP_MEMBERS } from "./views/create-sheet-model";
 
 test("autoGroupName reads one name, two names, and a larger group", () => {
   expect(autoGroupName([])).toBe("");
@@ -28,27 +29,39 @@ test("autoGroupName never exceeds the daemon's 80-character group name", () => {
   expect(autoGroupName([long]).length).toBe(80);
 });
 
-test("filterOptions matches names and blurbs, and keeps everything for an empty query", () => {
-  const presets = [
-    { id: "repo-auditor", name: "Bug Hunter", blurb: "Watches code changes" },
-    { id: "tech-radar", name: "Tech Radar", blurb: "Daily tech signal" },
-  ];
+test("filterAgents matches names and blurbs, and keeps everything for an empty query", () => {
   const agents = [
     { id: "default", name: "Pip", blurb: "" },
     { id: "researcher", name: "Researcher", blurb: "Finds sources" },
+    { id: "designer", name: "Designer", blurb: "Visual craft" },
   ];
 
-  expect(filterOptions("", presets, agents)).toEqual({ presets, agents });
-  expect(filterOptions("  ", presets, agents).presets.length).toBe(2);
-  expect(filterOptions("radar", presets, agents).presets.map((row) => row.id)).toEqual(["tech-radar"]);
-  expect(filterOptions("code", presets, agents).presets.map((row) => row.id)).toEqual(["repo-auditor"]);
-  expect(filterOptions("SOURCES", presets, agents).agents.map((row) => row.id)).toEqual(["researcher"]);
-  expect(filterOptions("nothing", presets, agents)).toEqual({ presets: [], agents: [] });
+  expect(filterAgents("", agents)).toEqual(agents);
+  expect(filterAgents("  ", agents).length).toBe(3);
+  expect(filterAgents("SOURCES", agents).map((row) => row.id)).toEqual(["researcher"]);
+  expect(filterAgents("design", agents).map((row) => row.id)).toEqual(["designer"]);
+  expect(filterAgents("nothing", agents)).toEqual([]);
 });
 
-test("primaryAction is decided by the number of chips alone", () => {
-  expect(primaryAction([])).toBe("continue");
-  expect(primaryAction(["pip"])).toBe("chat");
-  expect(primaryAction(["pip", "researcher"])).toBe("group");
-  expect(primaryAction(new Array(MAX_GROUP_MEMBERS).fill("id"))).toBe("group");
+test("canCreateGroup requires at least two Super Agents", () => {
+  expect(canCreateGroup(0)).toBe(false);
+  expect(canCreateGroup(1)).toBe(false);
+  expect(canCreateGroup(2)).toBe(true);
+  expect(canCreateGroup(MAX_GROUP_MEMBERS)).toBe(true);
+});
+
+test("openCreate routes group intent and pre-selected chips straight to the group modal", () => {
+  openCreate({ chips: ["researcher"] });
+  expect(createSheetOpen()).toBe(true);
+  expect(createSheetView()).toBe("group");
+  expect(createChips()).toEqual(["researcher"]);
+
+  openCreate({ intent: "group" });
+  expect(createSheetView()).toBe("group");
+  expect(createChips()).toEqual([]);
+
+  openCreate();
+  expect(createSheetView()).toBe("agent");
+  closeCreate();
+  expect(createSheetOpen()).toBe(false);
 });

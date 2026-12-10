@@ -1,5 +1,5 @@
 import { effect, platform, signal, Text, untracked, View } from "nsh";
-import type { InputRef, JSX } from "nsh";
+import type { InputRef, JSX, KeyEvent } from "nsh";
 import { Button as BaseButton, Input, Switch as BaseSwitch, Tab, Tabs } from "nsh/base";
 import { isAccessibilityTextSize, isTouchLayout } from "../lib/layout";
 import { LayerActive } from "./Reveal";
@@ -110,7 +110,9 @@ export function TextField(props: {
   autoFocus?: boolean;
   onSubmit?: () => void;
   onBlur?: () => void;
+  onKeyDown?: (e: KeyEvent) => void;
   label: string;
+  testID?: string;
   ref?: (input: InputRef) => void;
   /** Classes for the wrapper: the field's footprint in the layout (`flex-1`, `w-full`, …). */
   class?: string;
@@ -136,9 +138,11 @@ export function TextField(props: {
           inputRef = el ?? undefined;
           if (el) props.ref?.(el);
         }}
+        testID={props.testID}
         value={props.value}
         onChange={({ value }) => props.onChange(value)}
         onSubmit={props.onSubmit}
+        onKeyDown={props.onKeyDown}
         onFocus={() => focused.set(true)}
         onBlur={() => {
           focused.set(false);

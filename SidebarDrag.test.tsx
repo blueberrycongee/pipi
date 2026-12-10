@@ -193,8 +193,8 @@ test("a new personal agent appends after the saved order, and the next drop prun
   expect(personaRowOrder(app)).toEqual(["Writer", "Pip", "Researcher"]);
 
   await app.press("id:sidebar-create");
-  await app.waitFor("id:create-sheet");
-  await app.press("id:create-option-blank");
+  await app.waitFor("id:create-menu-agent");
+  await app.press("id:create-menu-agent");
   await app.waitFor("id:persona-create-form");
   await app.type("id:persona-name-input", "Nova");
   await app.press("id:create-submit");
@@ -214,8 +214,8 @@ test("a row that began as the only personal agent becomes draggable when a secon
   expect(app.count("text:Super Agents")).toBe(1);
 
   await app.press("id:sidebar-create");
-  await app.waitFor("id:create-sheet");
-  await app.press("id:create-option-blank");
+  await app.waitFor("id:create-menu-agent");
+  await app.press("id:create-menu-agent");
   await app.waitFor("id:persona-create-form");
   await app.type("id:persona-name-input", "Nova");
   await app.press("id:create-submit");
