@@ -819,6 +819,7 @@ function PersonaRowItem(props: { persona: () => PersonaListEntry }) {
           tipPlacement="right"
           tooltip={menuOpen() ? false : undefined}
           hitSlop={{ top: 2, bottom: 2 }}
+          class={isMobile() ? undefined : "size-6 rounded-md corner-squircle"}
           onPress={openActions}
         />
       </View>
@@ -1204,7 +1205,14 @@ export function PipRow() {
     <View testID="sidebar-personas" class="shrink-0 px-2 pb-1" style={{ zIndex: boardPreview() === null ? undefined : 30 }}>
       <View class={`${uiHeight(24)} flex-row items-center justify-between gap-1 pl-2.5 pr-1`}>
         <Text class={`min-w-0 flex-1 truncate ${uiType("sm")} text-subtle`}>{tr("Super Agents", "Super Agent")}</Text>
-        <CreateMenuPopover testID="sidebar-create" placement="bottom" align="end" offset={6} tipPlacement="right" />
+        <CreateMenuPopover
+          testID="sidebar-create"
+          placement="bottom"
+          align="end"
+          offset={6}
+          tipPlacement="right"
+          buttonClass={isMobile() ? undefined : "size-6 rounded-md corner-squircle"}
+        />
       </View>
       <View ref={(ref: ViewRef | undefined) => registerBoard(ref)} class="relative" onLayout={(e) => setBoardWidth(e.bounds.size.width)}>
         <View ref={(ref: ViewRef | undefined) => (spacer = ref)} style={{ height: boardGridBox() }} />

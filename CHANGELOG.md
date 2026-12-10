@@ -11,6 +11,21 @@ Format guidelines for contributors and agents are defined in `AGENTS.md` (`## Re
 
 ### Fixed
 
+## v0.3.2 (2026-12-11)
+
+### New
+
+- **Conversational WeChat pairing**: Replaced the top WeChat pairing banner with native in-chat bubbles — connect, scan QR inline, copy the 6-digit pairing code in one click, and confirm linking right inside the conversation without extra banners or wasted opening messages.
+
+### Improved
+
+- **Cleaner Super Agent welcome stage**: Removed the duplicate engine pill beneath the welcome composer and fixed localized Super Agent welcome titles in split panes.
+
+### Fixed
+
+- **WeChat image uploads & downloads behind proxies**: Fixed encrypted binary media uploads corrupting or failing with large-argument errors when running behind an HTTP proxy, and raised proxied media download bounds to match the full attachment size limit.
+- **Narrow desktop sidebar polish**: Fixed narrow-window drawer group headings expanding to touch height and overlapping the row beneath them, and prevented clicking a session inside the narrow drawer from accidentally triggering a split-pane drag.
+
 ## v0.3.1 (2026-12-11)
 
 ### Improved

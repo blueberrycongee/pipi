@@ -4335,6 +4335,7 @@ export async function adoptPersonalAgentPreset(input: PersonaPresetAdoptInput): 
  * never as an unattributed user-typed bubble.
  */
 export async function sendPersonalAgentPresetKickoff(sessionId: string, kickoffPrompt: string): Promise<void> {
+  if (!kickoffPrompt.trim()) return;
   const daemon = await ensureDaemon();
   if (!daemon) return;
   await daemon.send(sessionId, kickoffPrompt, { fromLabel: tr("Preset setup", "预设初始化") });
@@ -4342,10 +4343,24 @@ export async function sendPersonalAgentPresetKickoff(sessionId: string, kickoffP
 
 type WechatStatus = import("../lib/persona-presets").WechatStatus;
 const wechatStatusSignal = signal<WechatStatus>({ status: "unlinked" });
+type WechatStatusObserver = (prev: WechatStatus, next: WechatStatus) => void;
+const wechatStatusObservers = new Set<WechatStatusObserver>();
+
+/** Subscribes to daemon WeChat status transitions (prev → next). */
+export function onWechatStatusChange(observer: WechatStatusObserver): () => void {
+  wechatStatusObservers.add(observer);
+  return () => {
+    wechatStatusObservers.delete(observer);
+  };
+}
 
 /** The daemon's push: the current WeChat channel status. */
 export function receiveWechatStatus(status: WechatStatus) {
-  wechatStatusSignal.set(status);
+  const prev = untracked(wechatStatusSignal);
+  batch(() => {
+    wechatStatusSignal.set(status);
+    for (const observer of wechatStatusObservers) observer(prev, status);
+  });
 }
 
 /** Redacted WeChat channel status for the UI. */

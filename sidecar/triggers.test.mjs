@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -1097,6 +1098,105 @@ const httpTrigger = (url, source = {}, extra = {}) => ({
 const page = (words, footer = "") => `<!doctype html><html><head><title>Shop</title><style>p{color:red}</style>
 <script>window.session = "${Math.random()}";</script></head>
 <body><h1>Blue Widget</h1><p>${words}</p><script>track("${Math.random()}")</script><footer>${footer}</footer></body></html>`;
+
+const sha256Hex = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex");
+
+function closeHttpServer(server) {
+  return new Promise((resolve) => {
+    server.close(() => resolve());
+    server.closeAllConnections?.();
+  });
+}
+
+async function startProxiedLoopback(t, handler) {
+  const target = http.createServer(handler);
+  await new Promise((resolve) => target.listen(0, "127.0.0.1", resolve));
+  const proxy = http.createServer((req, res) => {
+    let targetUrl;
+    try {
+      targetUrl = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
+    } catch {
+      res.writeHead(400).end();
+      return;
+    }
+    const headers = { ...req.headers, host: targetUrl.host };
+    delete headers["proxy-connection"];
+    const upstream = http.request({
+      hostname: targetUrl.hostname,
+      port: targetUrl.port,
+      path: `${targetUrl.pathname}${targetUrl.search}`,
+      method: req.method,
+      headers,
+    }, (upstreamResponse) => {
+      res.writeHead(upstreamResponse.statusCode ?? 502, upstreamResponse.headers);
+      upstreamResponse.pipe(res);
+    });
+    upstream.once("error", () => {
+      if (!res.headersSent) res.writeHead(502);
+      res.end();
+    });
+    req.pipe(upstream);
+  });
+  await new Promise((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    await closeHttpServer(proxy);
+    await closeHttpServer(target);
+  });
+  return {
+    proxyUrl: `http://127.0.0.1:${proxy.address().port}`,
+    targetOrigin: `http://127.0.0.1:${target.address().port}`,
+  };
+}
+
+test("proxied POST sends large binary Uint8Array bodies byte-for-byte through an HTTP proxy", async (t) => {
+  const received = [];
+  const { proxyUrl, targetOrigin } = await startProxiedLoopback(t, (req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      if (req.method !== "POST" || req.url !== "/upload") {
+        res.writeHead(404).end();
+        return;
+      }
+      received.push(Buffer.concat(chunks));
+      res.writeHead(200, { "content-type": "text/plain" }).end("ok");
+    });
+  });
+  const payload = new Uint8Array(1024 * 1024 + 12_345);
+  for (let i = 0; i < payload.length; i++) payload[i] = (i * 31 + Math.floor(i / 251)) & 0xff;
+  const response = await proxiedFetch({ http_proxy: proxyUrl, HTTP_PROXY: proxyUrl, no_proxy: "", NO_PROXY: "" })(`${targetOrigin}/upload`, {
+    method: "POST",
+    headers: { "content-type": "application/octet-stream" },
+    body: payload,
+  });
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), "ok");
+  assert.equal(received.length, 1);
+  assert.equal(received[0].length, payload.byteLength);
+  assert.equal(sha256Hex(received[0]), sha256Hex(Buffer.from(payload)));
+});
+
+test("proxied response byte limit is configurable without changing the default bound", async (t) => {
+  const payload = Buffer.alloc(HTTP_BODY_LIMIT + 64 * 1024);
+  for (let i = 0; i < payload.length; i++) payload[i] = (i * 17 + Math.floor(i / 127)) & 0xff;
+  const { proxyUrl, targetOrigin } = await startProxiedLoopback(t, (req, res) => {
+    if (req.url !== "/binary") {
+      res.writeHead(404).end();
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/octet-stream", "content-length": payload.length }).end(payload);
+  });
+  const env = { http_proxy: proxyUrl, HTTP_PROXY: proxyUrl, no_proxy: "", NO_PROXY: "" };
+  const boundedResponse = await proxiedFetch(env)(`${targetOrigin}/binary`);
+  const bounded = Buffer.from(await boundedResponse.arrayBuffer());
+  assert.equal(bounded.length, HTTP_BODY_LIMIT);
+  assert.equal(sha256Hex(bounded), sha256Hex(payload.subarray(0, HTTP_BODY_LIMIT)));
+
+  const expandedResponse = await proxiedFetch(env, { maxBodyBytes: HTTP_BODY_LIMIT + 128 * 1024 })(`${targetOrigin}/binary`);
+  const expanded = Buffer.from(await expandedResponse.arrayBuffer());
+  assert.equal(expanded.length, payload.length);
+  assert.equal(sha256Hex(expanded), sha256Hex(payload));
+});
 
 test("http watches use an environment HTTP proxy and surface the real network cause", async (t) => {
   const seen = [];

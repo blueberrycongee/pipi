@@ -188,7 +188,7 @@ test("Super Agent context offers Persona & rules and opens Memory", async () => 
   });
   await app.waitFor("id:sidebar-pip");
   await app.press("id:sidebar-pip");
-  await app.waitUntil(() => app.count("id:persona-header") + app.count("id:persona-welcome-engine") > 0, { timeout: 10_000 });
+  await app.waitUntil(() => app.count("id:persona-header") + app.count("id:persona-welcome-avatar") > 0, { timeout: 10_000 });
 
   await app.keyboard.press("mod+k");
   await app.waitFor("text:↑↓ Navigate · ↵ Open · ⌘↵ Split · Esc Close");

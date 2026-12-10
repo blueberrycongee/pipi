@@ -305,7 +305,7 @@ test("PersonaHeader stays centered when clear and shifts into the same safe span
     });
     await app.press("id:sidebar-persona-longpersona");
     await app.waitFor("id:composer-input");
-    if (app.count("id:persona-welcome-engine")) {
+    if (app.count("id:persona-welcome-avatar")) {
       await app.type("id:composer-input", "Hello");
       await app.submit("id:composer-input");
     }
@@ -349,7 +349,7 @@ test("split PersonaHeader clears its control capsule and OS captions on Windows 
     });
     await app.press("id:sidebar-pip");
     await app.waitFor("id:composer-input");
-    if (app.count("id:persona-welcome-engine")) {
+    if (app.count("id:persona-welcome-avatar")) {
       await app.type("id:composer-input", "Hello");
       await app.submit("id:composer-input");
     }

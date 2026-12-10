@@ -3,6 +3,7 @@ import {
   cleanup,
   createAnimatedValue,
   effect,
+  platform,
   reduceMotion,
   signal,
   untracked,
@@ -10,6 +11,7 @@ import {
 } from "nsh";
 import type { AnimatedValue, ContextMenuEvent, GestureResponderEvent, JSX, MouseEvent, ScrollRef, ViewRef } from "nsh";
 import { Haptics, isAvailable as hapticsAvailable } from "nsh/mobile";
+import { compactLayout } from "../lib/layout";
 import { endSplitDrag, isPointInWorkspace, moveSplitDrag, splitDrag, startSplitDrag, type SplitTarget } from "../store/split";
 import { traceMotion } from "../ui/motion-trace";
 import { registerTooltipSuppressor } from "../ui/Tip";
@@ -387,8 +389,27 @@ export function clearRowDragPress() {
   disarmMouseDrag();
 }
 
+/**
+ * Sidebar-to-split drag handoff is only valid when the desktop sidebar sits
+ * beside the workspace. In `compactLayout()` (narrow desktop drawer or phone),
+ * the drawer floats over the full-window workspace bounds, so every pointer
+ * inside the drawer lies within `workspaceBounds`.
+ */
+function canSidebarHandoffToSplit(): boolean {
+  return platform.desktop && !untracked(compactLayout);
+}
+
+/** True once the pointer has travelled past `DRAG_ARM_DISTANCE` from `(originX, originY)`. */
+function exceededDragArmDistance(originX: number, originY: number, x: number, y: number): boolean {
+  if (!Number.isFinite(originX) || !Number.isFinite(originY) || !Number.isFinite(x) || !Number.isFinite(y)) {
+    return false;
+  }
+  return Math.max(Math.abs(x - originX), Math.abs(y - originY)) > DRAG_ARM_DISTANCE;
+}
+
 /** Hands an active or armed sidebar row drag off to the workspace's split drop overlay. */
 function handoffSidebarToSplit(split: SplitDragInfo, x: number, y: number) {
+  if (!canSidebarHandoffToSplit()) return;
   disarmMouseDrag();
   if (rowDrag()) {
     zoneHandoff = true;
@@ -421,7 +442,7 @@ export function notifySidebarPointerMove(x: number, y: number, pressed: boolean)
   }
   const active = rowDrag();
   if (active) {
-    if (active.split && isPointInWorkspace(x, y) && canHandoffZoneSplit(active.list, x, y)) {
+    if (canSidebarHandoffToSplit() && active.split && isPointInWorkspace(x, y) && canHandoffZoneSplit(active.list, x, y)) {
       handoffSidebarToSplit(active.split, x, y);
     } else if (activeZone) {
       lastPointerX = x;
@@ -441,8 +462,18 @@ export function notifySidebarPointerMove(x: number, y: number, pressed: boolean)
     return;
   }
   const arm = mouseArm;
-  if (arm?.spec.split && isPointInWorkspace(x, y) && canHandoffZoneSplit(arm.spec.list, x, y)) {
-    handoffSidebarToSplit(arm.spec.split, x, y);
+  if (arm) {
+    if (!Number.isFinite(arm.x)) arm.x = x;
+    if (!Number.isFinite(arm.y)) arm.y = y;
+    if (
+      canSidebarHandoffToSplit() &&
+      arm.spec.split &&
+      exceededDragArmDistance(arm.x, arm.y, x, y) &&
+      isPointInWorkspace(x, y) &&
+      canHandoffZoneSplit(arm.spec.list, x, y)
+    ) {
+      handoffSidebarToSplit(arm.spec.split, x, y);
+    }
   }
 }
 
@@ -968,21 +999,32 @@ export function sidebarDragMove(e: MouseEvent) {
   if (e.pressedButton === "left") {
     const arm = mouseArm;
     if (!rowDrag() && arm) {
-      if (arm.spec.split && isPointInWorkspace(e.pagePosition.x, e.pagePosition.y) && canHandoffZoneSplit(arm.spec.list, e.pagePosition.x, e.pagePosition.y)) {
+      if (!Number.isFinite(arm.x)) arm.x = e.pagePosition.x;
+      if (!Number.isFinite(arm.y)) arm.y = e.pagePosition.y;
+      if (
+        canSidebarHandoffToSplit() &&
+        arm.spec.split &&
+        exceededDragArmDistance(arm.x, arm.y, e.pagePosition.x, e.pagePosition.y) &&
+        isPointInWorkspace(e.pagePosition.x, e.pagePosition.y) &&
+        canHandoffZoneSplit(arm.spec.list, e.pagePosition.x, e.pagePosition.y)
+      ) {
         handoffSidebarToSplit(arm.spec.split, e.pagePosition.x, e.pagePosition.y);
         return;
       }
       if (arm.spec.list !== "__split__") {
-        if (!Number.isFinite(arm.x)) arm.x = e.pagePosition.x;
         // A zone's rows may sit side by side: sideways travel lifts one as well.
         const sideways = zoneDrags.has(arm.spec.list) ? Math.abs(e.pagePosition.x - arm.x) : 0;
-        if (!Number.isFinite(arm.y)) arm.y = e.pagePosition.y;
-        else if (Math.max(sideways, Math.abs(e.pagePosition.y - arm.y)) > DRAG_ARM_DISTANCE) void beginDrag(arm.spec, "pointer");
+        if (Math.max(sideways, Math.abs(e.pagePosition.y - arm.y)) > DRAG_ARM_DISTANCE) void beginDrag(arm.spec, "pointer");
       }
     }
     const active = rowDrag();
     if (active) {
-      if (active.split && isPointInWorkspace(e.pagePosition.x, e.pagePosition.y) && canHandoffZoneSplit(active.list, e.pagePosition.x, e.pagePosition.y)) {
+      if (
+        canSidebarHandoffToSplit() &&
+        active.split &&
+        isPointInWorkspace(e.pagePosition.x, e.pagePosition.y) &&
+        canHandoffZoneSplit(active.list, e.pagePosition.x, e.pagePosition.y)
+      ) {
         handoffSidebarToSplit(active.split, e.pagePosition.x, e.pagePosition.y);
         return;
       }
@@ -1024,8 +1066,12 @@ export function startZonePanDrag(spec: DragSpec) {
  */
 export function zoneDragTouches(spec: () => DragSpec, options?: { isPanActive?: () => boolean }) {
   const owner = {};
+  let touchStartX = Number.NaN;
+  let touchStartY = Number.NaN;
   cleanup(() => {
     if (touchOwner === owner) touchOwner = null;
+    touchStartX = Number.NaN;
+    touchStartY = Number.NaN;
   });
   const mine = () => {
     const active = rowDrag();
@@ -1034,6 +1080,8 @@ export function zoneDragTouches(spec: () => DragSpec, options?: { isPanActive?: 
   };
   const end = (commit: boolean) => {
     if (touchOwner === owner) touchOwner = null;
+    touchStartX = Number.NaN;
+    touchStartY = Number.NaN;
     if (options?.isPanActive?.()) return;
     if (splitDrag()) endSplitDrag(commit);
     else if (mine()) finishDrag(commit);
@@ -1042,6 +1090,8 @@ export function zoneDragTouches(spec: () => DragSpec, options?: { isPanActive?: 
   return {
     onTouchStart: (e: GestureResponderEvent) => {
       touchOwner = owner;
+      touchStartX = e.pageX;
+      touchStartY = e.pageY;
       lastPointerX = e.pageX;
       lastPointerY = e.pageY;
     },
@@ -1053,7 +1103,10 @@ export function zoneDragTouches(spec: () => DragSpec, options?: { isPanActive?: 
         return;
       }
       const own = spec();
-      if (own.split && isPointInWorkspace(e.pageX, e.pageY) && canHandoffZoneSplit(own.list, e.pageX, e.pageY)) {
+      if (!Number.isFinite(touchStartX)) touchStartX = e.pageX;
+      if (!Number.isFinite(touchStartY)) touchStartY = e.pageY;
+      const dragged = mine() || exceededDragArmDistance(touchStartX, touchStartY, e.pageX, e.pageY);
+      if (canSidebarHandoffToSplit() && dragged && own.split && isPointInWorkspace(e.pageX, e.pageY) && canHandoffZoneSplit(own.list, e.pageX, e.pageY)) {
         handoffSidebarToSplit(own.split, e.pageX, e.pageY);
         return;
       }
@@ -1123,12 +1176,18 @@ export function _createDropRowTouchHandlers(opts: {
   split?: () => SplitDragInfo | undefined;
   isPanActive: () => boolean;
 }) {
+  let touchStartX = Number.NaN;
+  let touchStartY = Number.NaN;
   return {
     dispose: () => {
       if (touchOwner === opts.owner) touchOwner = null;
+      touchStartX = Number.NaN;
+      touchStartY = Number.NaN;
     },
     onTouchStart: (e: GestureResponderEvent) => {
       touchOwner = opts.owner;
+      touchStartX = e.pageX;
+      touchStartY = e.pageY;
       lastPointerX = e.pageX;
       lastPointerY = e.pageY;
     },
@@ -1139,13 +1198,17 @@ export function _createDropRowTouchHandlers(opts: {
         moveSplitDrag(e.pageX, e.pageY);
         return;
       }
+      const d = rowDrag();
+      const mine = Boolean(d && d.list === opts.list() && d.id === opts.id());
+      if (!Number.isFinite(touchStartX)) touchStartX = e.pageX;
+      if (!Number.isFinite(touchStartY)) touchStartY = e.pageY;
       const splitInfo = opts.split?.();
-      if (splitInfo && isPointInWorkspace(e.pageX, e.pageY)) {
+      const dragged = mine || exceededDragArmDistance(touchStartX, touchStartY, e.pageX, e.pageY);
+      if (canSidebarHandoffToSplit() && dragged && splitInfo && isPointInWorkspace(e.pageX, e.pageY)) {
         handoffSidebarToSplit(splitInfo, e.pageX, e.pageY);
         return;
       }
-      const d = rowDrag();
-      if (!d || d.list !== opts.list() || d.id !== opts.id()) return;
+      if (!mine) return;
       if (opts.isPanActive()) dragVia = "pan";
       if (pointerEscapedViewport(e.pageY)) {
         finishDrag(false);
@@ -1157,6 +1220,8 @@ export function _createDropRowTouchHandlers(opts: {
     },
     onTouchEnd: () => {
       if (touchOwner === opts.owner) touchOwner = null;
+      touchStartX = Number.NaN;
+      touchStartY = Number.NaN;
       if (splitDrag()) {
         endSplitDrag(true);
         return;
@@ -1166,6 +1231,8 @@ export function _createDropRowTouchHandlers(opts: {
     },
     onTouchCancel: () => {
       if (touchOwner === opts.owner) touchOwner = null;
+      touchStartX = Number.NaN;
+      touchStartY = Number.NaN;
       if (splitDrag()) {
         endSplitDrag(false);
         return;

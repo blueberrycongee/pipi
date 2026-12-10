@@ -34,7 +34,6 @@ import { confirmDeletePersonalAgent } from "./PersonaDelete";
 import {
   createPersonaRun,
   defaultPersonaEngineAdapter,
-  personaAdapterRunSummary,
   PersonaRunPanel,
   type PersonaEngineAdapter,
 } from "./PersonaEnginePanel";
@@ -75,11 +74,6 @@ function probePersonaCapsuleStyle(style: ViewStyle): ViewStyle {
   personaCapsuleGlassProbe.glassEffect = style.glassEffect ?? "";
   personaCapsuleGlassProbe.backdropFilter = style.backdropFilter ?? "";
   return style;
-}
-
-/** Compact summary of the active personal agent's engine, model, thinking depth, and model configs. */
-export function personaRunSummary(): string {
-  return personaAdapterRunSummary(defaultPersonaEngineAdapter());
 }
 
 const PANEL_EDGE_MARGIN = 24;

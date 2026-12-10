@@ -21,10 +21,13 @@ import {
   daemonSessionOfId,
   hasProbedAgents,
   isAgentNotInstalledFailure,
+  personalAgents,
   placeLabel,
   rankAvailableAgents,
   wallpaper,
+  wechatStatus,
 } from "../store/app";
+import { healWechatPersonaBinding } from "../store/wechat-qr";
 import { backend } from "../store/backend";
 import { storedPersonaAgentChoice, storedSessionChoice } from "../store/prefs";
 import {
@@ -73,9 +76,10 @@ import { TranscriptRow, type ChatRow } from "./Rows";
 import { PersonaHeader } from "./PersonaHeader";
 import { PersonaQuestionBubble } from "./PersonaQuestion";
 import { PersonaAvatar } from "./PersonaAvatar";
-import { personaAdapterRunSummary, PersonaRunPanel, type PersonaEngineAdapter } from "./PersonaEnginePanel";
+import { type PersonaEngineAdapter } from "./PersonaEnginePanel";
 import { PipWorkingFooter, type PipPresenceScope } from "./PipPresence";
 import { PipThrowLayer } from "./PipThrowLayer";
+import { WeChatPairingBubble, weChatBubbleMode } from "./WeChatPairingBubble";
 import { HEADER_BAND, HeaderBand } from "./Wallpaper";
 import { TopChrome, type SplitChromeMeta } from "./TopChrome";
 import {
@@ -795,55 +799,6 @@ function splitPersonaEngineAdapter(chat: () => SplitChatController): PersonaEngi
   };
 }
 
-function SplitPersonaWelcomeEngine(props: { chat: SplitChatController; adapter: PersonaEngineAdapter }) {
-  const open = signal(false);
-  return (
-    <Popover
-      open={open()}
-      onOpenChange={(e) => open.set(e.open)}
-      placement="bottom"
-      align="center"
-      offset={8}
-      margin={12}
-      closeOnEscape
-      closeOnPressOutside
-      popupClass={`overflow-hidden ${POPUP}`}
-      popupStyle={popupStyle("bottom", "center")}
-      popupStartingStyle={popupHiddenStyle("bottom", "center")}
-      popupEndingStyle={popupLeavingStyle("bottom", "center")}
-      trigger={
-        <BaseButton
-          testID="split-persona-welcome-engine"
-          accessibilityLabel={tr("Engine, model and thinking settings", "引擎、模型与思考深度")}
-          class={`${uiHeight(26)} max-w-100 flex-row items-center gap-1.5 rounded-full pl-2.5 pr-2 ${PRESS} ${FOCUS_RING} ${
-            wallpaper() && platform.os === "macos"
-              ? `border-[0.5px] border-hairline shadow-field dark:shadow-field-dark ${
-                  open()
-                    ? "border-hairline-hover bg-popover/58 dark:bg-popover/56"
-                    : "bg-popover/46 hover:border-hairline-hover hover:bg-popover/58 dark:bg-popover/44 dark:hover:bg-popover/56"
-                }`
-              : open()
-                ? "bg-accent"
-                : "hover:bg-accent active:bg-accent"
-          }`}
-          style={wallpaper() && platform.os === "macos" ? glassDuringResize(GLASS_REGULAR) : undefined}
-        >
-          <AgentLogo id={props.chat.agentId()} size={12} tone="subtle" />
-          <Text class={`min-w-0 shrink truncate ${uiType("xs")} text-muted-foreground`}>{personaAdapterRunSummary(props.adapter)}</Text>
-          <Icon name="chevronDown" size={11} tone="subtle" />
-        </BaseButton>
-      }
-    >
-      <PersonaRunPanel
-        testIDPrefix="split-persona-run"
-        adapter={props.adapter}
-        active={() => open()}
-        onClose={() => open.set(false)}
-      />
-    </Popover>
-  );
-}
-
 // ── Live split chat view ────────────────────────────────────────────────────
 
 const SPLIT_PANE_THROW_KEY = "pane";
@@ -1256,7 +1211,21 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
   const persona = () => c().isPersona();
   // The window's one listening Pip, when this pane has the focus and Settings is not over it.
   const splitListening = () => focusedPane() === "split" && currentView().name !== "settings";
-  const personaRecord = () => (persona() ? daemonSessionOfId(c().daemonId()) : undefined);
+  const personaRecord = () => {
+    if (!persona()) return undefined;
+    const byId = daemonSessionOfId(c().daemonId());
+    if (byId) return byId;
+    const pid = c().personaId();
+    return pid ? personalAgents().find((item) => (item.personaId ?? "default") === pid) : undefined;
+  };
+  const splitWechatPersona = () => {
+    const session = personaRecord();
+    return session?.presetId === "wechat-companion" ? session : undefined;
+  };
+  effect(() => {
+    const wp = splitWechatPersona();
+    if (wp && isSplitOpen()) healWechatPersonaBinding(wp.personaId);
+  });
   effect(() => {
     noteThrowFootEnd(foot().end, throwSurface);
   });
@@ -1420,8 +1389,19 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
   })();
   const listRows = computed<SplitListRow[]>(() => (persona() ? personaRows() : expandPlain(c().rows(), props.proseBucket())));
   const hasRows = () => listRows().length > 0;
-  const loadingExisting = () => !hasRows() && c().loading() && !c().error();
-  const readingChrome = () => hasRows() || loadingExisting();
+  const showWechatBubble = () => weChatBubbleMode(wechatStatus(), splitWechatPersona(), listRows().length) !== undefined;
+  const showTranscript = () => hasRows() || showWechatBubble();
+  const loadingExisting = () => !showTranscript() && c().loading() && !c().error();
+  const readingChrome = () => showTranscript() || loadingExisting();
+  const onWechatFooterGrow = () => {
+    queueMicrotask(() => {
+      if (!untracked(bottomFollowing) || isDragging) return;
+      inputAt = 0;
+      lastUpwardInputAt = 0;
+      if (reduceMotion()) scheduleEndSettle(2);
+      else glideEndIntoPlace();
+    });
+  };
   const smsSlotOf = (rowId: string) => {
     const rows = listRows();
     for (let i = rows.length - 1; i >= 0; i--) {
@@ -1510,7 +1490,7 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
       }}
     >
       <If
-        when={hasRows()}
+        when={showTranscript()}
         else={
           <If
             when={loadingExisting()}
@@ -1523,11 +1503,15 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
                 </If>
                 <View class="items-center gap-1">
                   <Text class={`text-center ${uiType("lg")} font-semibold tracking-tight text-foreground`}>
-                    {persona() ? `Hey, I'm ${c().personaName()}.` : tr("Split chat", "分屏对话")}
+                    {persona()
+                      ? tf("Hey, I'm {personaDisplayName}.", "嗨，我是 {personaDisplayName}", { personaDisplayName: c().personaName() })
+                      : tr("Split chat", "分屏对话")}
                   </Text>
-                  <Text class={`text-center ${uiType("xs")} text-subtle`}>
-                    {persona() ? (c().personaDescription() ?? `${c().agentName()} · ${placeLabel(c().cwd())}`) : `${c().agentName()} · ${placeLabel(c().cwd())}`}
-                  </Text>
+                  <If when={!persona() || Boolean(c().personaDescription()?.trim())}>
+                    <Text class={`text-center ${uiType("xs")} text-subtle`}>
+                      {persona() ? c().personaDescription() : `${c().agentName()} · ${placeLabel(c().cwd())}`}
+                    </Text>
+                  </If>
                 </View>
                 <If when={c().error()}>
                   {(err) => {
@@ -1557,9 +1541,6 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
                       </View>
                     );
                   }}
-                </If>
-                <If when={persona()}>
-                  <SplitPersonaWelcomeEngine chat={c()} adapter={engineAdapter} />
                 </If>
               </View>
             }
@@ -1618,6 +1599,18 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
                   }}
                   footer={
                     <View class="w-full">
+                      <If when={splitWechatPersona()}>
+                        {(wp) => (
+                          <WeChatPairingBubble
+                            persona={wp}
+                            presence={presence}
+                            active={() => isSplitOpen()}
+                            rowCount={() => listRows().length}
+                            availableWidth={personaPanelWidth}
+                            onHeightChange={onWechatFooterGrow}
+                          />
+                        )}
+                      </If>
                       <If when={streamForm()}>
                         {(dialog) => <PersonaQuestionBubble request={dialog()} onAnswer={(id, ans) => c().answerDialog(id, ans)} presence={presence} shortcuts={focusedPane() === "split"} />}
                       </If>
@@ -1678,7 +1671,7 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
       </If>
 
       <ScrollToBottomPill
-        visible={hasRows() && !bottomFollowing() && distanceFromEnd() > FOLLOW_THRESHOLD}
+        visible={showTranscript() && !bottomFollowing() && distanceFromEnd() > FOLLOW_THRESHOLD}
         bottom={foot().end}
         onPress={() => {
           jumpToLatest();

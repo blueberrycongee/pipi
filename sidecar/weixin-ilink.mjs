@@ -309,7 +309,6 @@ function outboundMediaKind(media, mimeType) {
 export function createWeixinChannel(options = {}) {
   const {
     home,
-    fetch: fetchImpl = proxiedFetch(process.env),
     now = () => Date.now(),
     deliver,
     onStatusChange,
@@ -326,6 +325,8 @@ export function createWeixinChannel(options = {}) {
   if (!home) throw new Error("weixin-ilink: home directory is required");
   if (!deliver) throw new Error("weixin-ilink: deliver callback is required");
 
+  const mediaByteLimit = Number.isFinite(maxMediaBytes) && maxMediaBytes > 0 ? Math.floor(maxMediaBytes) : MAX_MEDIA_BYTES;
+  const fetchImpl = options.fetch ?? proxiedFetch(process.env, { maxBodyBytes: mediaByteLimit + 65_536 });
   const channelsDir = path.join(home, "channels");
   const stateFile = path.join(channelsDir, "weixin.json");
   const mediaCacheDir = mediaCacheDirFor(home);
@@ -337,7 +338,6 @@ export function createWeixinChannel(options = {}) {
   const pairingHintAt = new Map();
   const configCache = new Map();
   const peerSendQueues = new Map();
-  const mediaByteLimit = Number.isFinite(maxMediaBytes) && maxMediaBytes > 0 ? Math.floor(maxMediaBytes) : MAX_MEDIA_BYTES;
   let polling = false;
   let pollingGeneration = 0;
   let pollAbort = null;
@@ -1029,7 +1029,8 @@ export function createWeixinChannel(options = {}) {
           timed.cleanup();
         }
         if (response.status !== 200) {
-          const error = new Error(`CDN upload failed: HTTP ${response.status}`);
+          const detail = response.headers.get("x-error-message");
+          const error = new Error(`CDN upload failed: HTTP ${response.status}${detail ? `: ${detail}` : ""}`);
           error.status = response.status;
           throw error;
         }

@@ -314,9 +314,11 @@ export function Onboarding() {
         ...(preset.id === "tech-radar" ? { topicPacks: preset.topicPacks?.map((pack) => pack.id) ?? [] } : {}),
       },
     });
-    void sendPersonalAgentPresetKickoff(result.session.id, result.kickoffPrompt).catch(() => {
-      toast("warning", tr("The preset was created, but its first run could not start.", "预设已创建，但首次启动失败。"));
-    });
+    if (result.kickoffPrompt?.trim()) {
+      void sendPersonalAgentPresetKickoff(result.session.id, result.kickoffPrompt).catch(() => {
+        toast("warning", tr("The preset was created, but its first run could not start.", "预设已创建，但首次启动失败。"));
+      });
+    }
   };
 
   const adoptStarterPresets = (chosen: readonly PresetDefinition[], picked: PersonaFormValue | undefined) => {

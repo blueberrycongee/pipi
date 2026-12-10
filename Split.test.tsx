@@ -543,32 +543,33 @@ test("a split personal agent uses its own engine panel without touching the prim
   await app.drop();
   await app.waitFor("id:split-pane");
   await app.waitFor("id:split-pane >> text:Hey, I'm Pip.");
-  await app.waitFor("id:split-persona-welcome-engine");
+  await app.waitFor("id:split-composer-engine");
+  expect(app.count("id:split-persona-welcome-engine")).toBe(0);
   expect(app.accessibility("id:composer-engine")?.label).toContain("Pi");
 
   // Same-engine picks in the split apply immediately and stay pane-local.
-  await app.press("id:split-persona-welcome-engine");
-  await app.waitFor("id:split-persona-run-engine-panel");
-  await app.press("id:split-persona-run-model-gpt-5.1");
-  await app.waitUntil(() => app.count("id:split-persona-welcome-engine >> text:Pi · GPT-5.1 · Medium") === 1);
-  await app.press("id:split-persona-run-thinking-high");
-  await app.waitUntil(() => app.count("id:split-persona-welcome-engine >> text:Pi · GPT-5.1 · High") === 1);
+  await app.press("id:split-composer-engine");
+  await app.waitFor("id:split-composer-run-engine-panel");
+  await app.press("id:split-composer-run-model-gpt-5.1");
+  await app.waitUntil(() => app.accessibility("id:split-composer-engine")?.label === "Pi · GPT-5.1 · Medium");
+  await app.press("id:split-composer-run-thinking-high");
+  await app.waitUntil(() => app.accessibility("id:split-composer-engine")?.label === "Pi · GPT-5.1 · High");
   expect(app.accessibility("id:composer-engine")?.label).toContain("Pi");
 
   // A cross-engine preview can still be cancelled with zero side effects.
-  await app.press("id:split-persona-run-engine-claude");
-  await app.waitFor("id:split-persona-run-apply");
+  await app.press("id:split-composer-run-engine-claude");
+  await app.waitFor("id:split-composer-run-apply");
   await app.keyboard.press("escape");
-  await app.waitUntil(() => app.count("id:split-persona-run-engine-panel") === 0, { timeout: 1500 }).catch(() => undefined);
-  expect(app.count("id:split-persona-welcome-engine >> text:Pi · GPT-5.1 · High")).toBe(1);
+  await app.waitUntil(() => app.count("id:split-composer-run-engine-panel") === 0, { timeout: 1500 }).catch(() => undefined);
+  expect(app.accessibility("id:split-composer-engine")?.label).toBe("Pi · GPT-5.1 · High");
 
   // Applying the preview is the split pane's own atomic engine switch.
-  await app.press("id:split-persona-welcome-engine");
-  await app.waitFor("id:split-persona-run-engine-panel");
-  await app.press("id:split-persona-run-engine-claude");
-  await app.waitFor("id:split-persona-run-apply");
-  await app.press("id:split-persona-run-apply");
-  await app.waitUntil(() => app.count("id:split-persona-welcome-engine >> text:Claude Code · Default") === 1, { timeout: 5000 });
+  await app.press("id:split-composer-engine");
+  await app.waitFor("id:split-composer-run-engine-panel");
+  await app.press("id:split-composer-run-engine-claude");
+  await app.waitFor("id:split-composer-run-apply");
+  await app.press("id:split-composer-run-apply");
+  await app.waitUntil(() => app.accessibility("id:split-composer-engine")?.label === "Claude Code · Default", { timeout: 5000 });
   expect(app.accessibility("id:composer-engine")?.label).toContain("Pi");
 
   // Once the split conversation exists, the same unified header panel opens inside

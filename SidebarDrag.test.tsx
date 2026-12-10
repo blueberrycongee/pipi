@@ -20,7 +20,9 @@ import {
   registerSidebarDragScroll,
   rowDrag,
   sidebarDragMove,
+  zoneDragTouches,
 } from "./views/sidebar-drag";
+import { cancelSplitDrag, setWorkspaceBounds, splitDrag } from "./store/split";
 
 afterAll(removeTempDirs);
 
@@ -1388,4 +1390,117 @@ test("nested recent-child gap travels with its parent row instead of poisoning s
     registerDropList(list, null);
     registerSidebarDragScroll(null);
   }
+});
+
+test("compact drawer layout never hands off armed or active sidebar drags to splitDrag() even over full-window workspaceBounds", async () => {
+  const list = "unit-compact-no-split";
+  const frames = [
+    { id: "S1", top: 100, height: 28 },
+    { id: "S2", top: 128, height: 28 },
+  ];
+  const split = { target: { kind: "chat" as const, ref: "S1", file: "/tmp/s1.jsonl" }, title: "Session 1" };
+  // In compactLayout() (< 700pt), workspaceBounds spans the full window underneath the overlay drawer.
+  setWorkspaceBounds({ left: 0, top: 0, width: 620, height: 780 });
+  registerSidebarDragScroll(fakeMeasureRef(100, 600) as unknown as ScrollRef);
+  registerDropList(list, fakeMeasureRef(100, 56));
+  configureSidebarDrag({
+    orderedIds: () => ["S1", "S2"],
+    writeOrder: () => {},
+    framesForList: () => frames,
+  });
+
+  const touchOwner = {};
+  const touch = _createDropRowTouchHandlers({
+    list: () => list,
+    id: () => "S1",
+    owner: touchOwner,
+    split: () => split,
+    isPanActive: () => false,
+  });
+  let zoneTouches: ReturnType<typeof zoneDragTouches> | undefined;
+  const unmount = mount(() => {
+    zoneTouches = zoneDragTouches(() => ({ list: "personas", id: "default", split }));
+    return (
+      <>
+        <DropRow list={list} id="S1" split={() => split} />
+        <DropRow list={list} id="S2" />
+      </>
+    );
+  });
+
+  try {
+    // 1) Mouse press + slight 2px–8px jitter (sidebarDragMove & notifySidebarPointerMove): splitDrag() stays null.
+    armMouseDrag({ list, id: "S1", split }, 214, 120);
+    for (const [dx, dy] of [
+      [2, 0],
+      [4, 2],
+      [8, 0],
+      [120, 0],
+    ]) {
+      sidebarDragMove(fakeMouseEvent(120 + dx, 214 + dy));
+      expect(splitDrag()).toBeNull();
+      notifySidebarPointerMove(120 + dx, 214 + dy, true);
+      expect(splitDrag()).toBeNull();
+    }
+    endMouseDrag();
+    expect(splitDrag()).toBeNull();
+    expect(rowDrag()).toBeNull();
+
+    // 2) Active vertical reorder drag inside compact drawer: still never hands off to splitDrag().
+    armMouseDrag({ list, id: "S1", split }, 214, 120);
+    sidebarDragMove(fakeMouseEvent(120, 232));
+    await flushAsync();
+    expect(rowDrag()?.id).toBe("S1");
+    expect(splitDrag()).toBeNull();
+    notifySidebarPointerMove(260, 232, true);
+    expect(splitDrag()).toBeNull();
+    finishDrag(false);
+    await waitForSettleIdle();
+    expect(splitDrag()).toBeNull();
+    expectAllRowsAtRest(list);
+
+    // 3) DropRow touch & zoneDragTouches moves inside compact drawer: splitDrag() stays null.
+    touch.onTouchStart({ pageX: 120, pageY: 214 } as unknown as GestureResponderEvent);
+    touch.onTouchMove({ pageX: 124, pageY: 214 } as unknown as GestureResponderEvent);
+    expect(splitDrag()).toBeNull();
+    touch.onTouchMove({ pageX: 260, pageY: 214 } as unknown as GestureResponderEvent);
+    expect(splitDrag()).toBeNull();
+    touch.onTouchEnd();
+    expect(splitDrag()).toBeNull();
+
+    zoneTouches!.onTouchStart({ pageX: 120, pageY: 80 } as unknown as GestureResponderEvent);
+    zoneTouches!.onTouchMove({ pageX: 124, pageY: 80 } as unknown as GestureResponderEvent);
+    expect(splitDrag()).toBeNull();
+    zoneTouches!.onTouchMove({ pageX: 260, pageY: 80 } as unknown as GestureResponderEvent);
+    expect(splitDrag()).toBeNull();
+    zoneTouches!.onTouchEnd();
+    expect(splitDrag()).toBeNull();
+  } finally {
+    touch.dispose();
+    cancelSplitDrag();
+    cancelSidebarDrag();
+    unmount();
+    setWorkspaceBounds(null);
+    registerDropList(list, null);
+    registerSidebarDragScroll(null);
+  }
+});
+
+test("wide desktop sidebar requires exceeding DRAG_ARM_DISTANCE before handing off to split drag", async () => {
+  const app = await launch("welcome");
+  await app.waitFor("text:What are we building?");
+  const target = "id:sidebar-recents >> text:Release notes for 0.1";
+  await app.waitFor(target);
+
+  // Small 2px–5px jitter (<= DRAG_ARM_DISTANCE = 6) never hijacks a normal click into split drag.
+  await app.dragAndHold(target, { x: 4, y: 2 });
+  expect(app.count("id:split-drop-overlay")).toBe(0);
+  expect(app.count("id:split-pane")).toBe(0);
+  await app.drop();
+  expect(app.count("id:split-pane")).toBe(0);
+
+  // A normal click right after opens the session cleanly.
+  await app.press(target);
+  await app.waitFor("label:Release notes for 0.1");
+  expect(app.count("id:split-pane")).toBe(0);
 });

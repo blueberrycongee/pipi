@@ -8,7 +8,7 @@ import { basename } from "../lib/format";
 import { undoableAction } from "../lib/undoable";
 import { isEphemeralWorkspacePath } from "../lib/workspace-path";
 import { tp, tr, tf } from "../lib/i18n";
-import { hapticLight, hapticSelection, isTouchLayout } from "../lib/layout";
+import { compactLayout, hapticLight, hapticSelection, isMobile, isTouchLayout } from "../lib/layout";
 import { Pip } from "../mascot/Pip";
 import type { DaemonSession } from "../pi/daemon";
 import type { SessionSummary } from "../pi/sessions";
@@ -122,6 +122,7 @@ import {
   setSidebarOpen,
   setWorkspaceCollapsed,
   sidebarOpen,
+  sidebarShown,
   toggleGroupCollapsed,
   toggleWorkspaceCollapsed,
 } from "../store/prefs";
@@ -174,7 +175,7 @@ const foldersOnly = signal(false);
 /** What the list leaves free at its end for chrome that floats over it (the phone's tab bar). */
 const footInset = signal(0);
 function closeMobileDrawer() {
-  if (!platform.desktop) setSidebarOpen(false);
+  if (!platform.desktop || compactLayout()) setSidebarOpen(false);
   onMobileSelect?.();
 }
 const ICON_SLOT = "size-5 shrink-0 items-center justify-center";
@@ -805,8 +806,9 @@ type SidebarFlatRow = {
   spacerHeight?: number;
 };
 
+const groupRowIsTouch = isMobile;
 const sidebarRowHeight = (kind: SidebarFlatRow["kind"]) => {
-  if (kind === "group") return uiRowHeight(24);
+  if (kind === "group") return groupRowIsTouch() ? 44 : uiRowHeight(24);
   if (kind === "workspaces-more" || kind === "workspace-sessions-more") return uiRowHeight(26);
   return uiRowHeight(28);
 };
@@ -1760,6 +1762,7 @@ function startNewSessionFromRecents(newTab = false) {
 }
 
 function startNewChat(newTab = false) {
+  closeMobileDrawer();
   const cwd = chatFolder();
   if (isWorkspaceCollapsed(cwd)) {
     setGroupCollapsed("recents", false);
@@ -1800,7 +1803,7 @@ function GroupHeading(props: {
   onContextMenu?: (e: ContextMenuEvent) => void;
 }) {
   const collapsed = computed(() => isGroupCollapsed(props.id));
-  const touch = () => isTouchLayout();
+  const touch = groupRowIsTouch;
   const actionReveal = () =>
     props.alwaysShowAction
       ? "opacity-55 hover:opacity-100 group-hover:opacity-100 focus-within:opacity-100"
@@ -1808,6 +1811,7 @@ function GroupHeading(props: {
   return (
     <View class={hoverGroup()} onContextMenu={props.onContextMenu}>
       <BaseButton
+        testID={`sidebar-${props.id}-heading`}
         onPress={() => {
           if (props.count > 0) toggleGroupCollapsed(props.id);
           else props.action?.onPress();
@@ -1851,7 +1855,7 @@ function GroupHeading(props: {
             tipPlacement="right"
             hitSlop={touch() ? 4 : undefined}
             onPress={() => action().onPress()}
-            class={`absolute right-1 ${touch() ? "top-1" : `transition-opacity ${actionReveal()}`}`}
+            class={`absolute right-1 ${touch() ? "top-1" : `size-6 rounded-md corner-squircle transition-opacity ${actionReveal()}`}`}
             style={touch() ? undefined : { top: groupActionTop() }}
           />
         )}
@@ -2040,7 +2044,7 @@ function ProjectRow(props: { cwd: string; first: boolean; allProjects: readonly 
           hitSlop={{ top: 2, bottom: 2 }}
           disabled={missing()}
           onPress={() => startNewSessionIn(props.cwd)}
-          class={`absolute right-1 transition-opacity ${inert(HOVER_REVEAL)}`}
+          class={`absolute right-1 ${isMobile() ? "" : "size-6 rounded-md corner-squircle "}transition-opacity ${inert(HOVER_REVEAL)}`}
           style={{ top: rowTrailingTop() }}
         />
       </DropRow>
@@ -2206,7 +2210,7 @@ function ChatWorkspaceRow(props: { first: boolean }) {
           tipPlacement="right"
           hitSlop={{ top: 2, bottom: 2 }}
           onPress={() => startNewChat()}
-          class={`absolute right-1 transition-opacity ${inert(HOVER_REVEAL)}`}
+          class={`absolute right-1 ${isMobile() ? "" : "size-6 rounded-md corner-squircle "}transition-opacity ${inert(HOVER_REVEAL)}`}
           style={{ top: rowTrailingTop() }}
         />
       </View>
@@ -2493,7 +2497,7 @@ function SessionRow(props: { session: SessionSummary; cwd: string; group: GroupI
           if (archived()) unarchiveSession(path());
           else void archiveSession(path(), props.cwd);
         }}
-        class={`absolute ${keepCue() ? "right-7" : "right-1"} transition-opacity ${inert(HOVER_REVEAL)}`}
+        class={`absolute ${keepCue() ? "right-7" : "right-1"} ${isMobile() ? "" : "size-6 rounded-md corner-squircle "}transition-opacity ${inert(HOVER_REVEAL)}`}
         style={{ top: rowTrailingTop() }}
       />
     </>
@@ -2651,7 +2655,7 @@ function DaemonSessionRow(props: { session: DaemonSession; group: GroupId; neste
             animateSidebarList();
             void archiveDaemonSession(session().id);
           }}
-          class={`absolute ${working() ? "right-7" : "right-1"} transition-opacity ${inert(HOVER_REVEAL)}`}
+          class={`absolute ${working() ? "right-7" : "right-1"} ${isMobile() ? "" : "size-6 rounded-md corner-squircle "}transition-opacity ${inert(HOVER_REVEAL)}`}
           style={{ top: rowTrailingTop() }}
         />
       </If>
@@ -2914,6 +2918,7 @@ function NoteRow(props: { note: NoteSummary }) {
   };
   const openRow = (newTab: boolean) => {
     clearRowDragPress();
+    closeMobileDrawer();
     openDocTab(props.note.path, { newTab });
   };
   return (
@@ -3119,7 +3124,7 @@ export function Sidebar(props?: { inDrawer?: boolean; folders?: boolean; bottomI
   const settingsOpen = computed(() => currentView().name === "settings");
   const automationsOpen = computed(() => currentView().name === "automations");
   effect(() => {
-    if (!sidebarOpen()) cancelSidebarDrag();
+    if (!sidebarShown()) cancelSidebarDrag();
   });
   cleanup(() => cancelSidebarDrag());
   effect(() => {

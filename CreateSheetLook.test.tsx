@@ -1,7 +1,7 @@
 import { expect, open, test } from "nsh/test";
 import personaAvatarFixture from "./dev/persona-avatar-fixture.png";
 
-// macOS visual acceptance for the refactored IM creation flow and WeChat pairing banner:
+// macOS visual acceptance for the refactored IM creation flow and conversational WeChat pairing bubble:
 //
 //   nsh test CreateSheetLook.test.tsx --target macos
 
@@ -71,24 +71,26 @@ const launch = (colorScheme: Scheme) =>
   });
 
 for (const colorScheme of ["light", "dark"] as const) {
-  test(`IM create flow (menu, compact 480px agent & group modals) and WeChat pairing banner ${colorScheme}`, async () => {
+  test(`IM create flow (menu, compact 480px agent & group modals) and WeChat pairing bubble ${colorScheme}`, async () => {
     const app = await launch(colorScheme);
     await app.waitFor("id:sidebar-personas");
 
-    // 1. WeChat companion conversation — State B (unlinked 42px compact bar)
+    // 1. WeChat companion conversation — unlinked conversational bubble straight into transcript
     await app.press("id:sidebar-persona-wechat");
-    await app.waitFor("id:wechat-connect-banner");
+    await app.waitFor("id:wechat-connect-bubble");
+    await app.waitFor("id:persona-header");
+    expect(app.count("id:composer-docked")).toBe(1);
+    expect(app.count("id:persona-welcome-avatar")).toBe(0);
     await app.wait(280);
-    await shot(app, `.nsh/shots/create-w6-6-wechat-banner-unlinked-${colorScheme}.png`);
+    await shot(app, `.nsh/shots/create-w6-6-wechat-bubble-unlinked-${colorScheme}.png`);
 
-    // 2. WeChat companion conversation — State A (connected, pairing code floating banner)
+    // 2. WeChat companion conversation — inline QR expansion, then connected pairing code bubble cluster
     await app.press("id:wechat-scan-connect");
-    await app.waitFor("id:agent-space");
-    await app.waitFor("id:wechat-pairing-banner", { timeout: 6000 });
-    await app.press("id:agent-space-back");
-    await app.waitUntil(() => app.count("id:agent-space") === 0);
+    await app.waitFor("id:wechat-qr-bubble");
+    expect(app.count("id:agent-space")).toBe(0);
+    await app.waitFor("id:wechat-pairing-bubble", { timeout: 6000 });
     await app.wait(320);
-    await shot(app, `.nsh/shots/create-w6-5-wechat-banner-pairing-${colorScheme}.png`);
+    await shot(app, `.nsh/shots/create-w6-5-wechat-bubble-pairing-${colorScheme}.png`);
 
     // 3. Lightweight `+` split menu popover
     await app.press("id:sidebar-create");

@@ -41,7 +41,7 @@ const weight = (app: any, selector: string) => (app.count(selector) ? app.spanSt
 
 /** Send from the welcome stage only if the persona has no conversation yet. */
 async function openPersonaConversation(app: any) {
-  if (app.count("id:persona-welcome-engine")) {
+  if (app.count("id:persona-welcome-avatar")) {
     await app.type("id:composer-input", "Hello");
     await app.submit("id:composer-input");
   }
@@ -1332,42 +1332,44 @@ test("empty personal agent welcome exposes the shared engine panel before the fi
 
   await app.press("id:sidebar-pip");
   await app.waitFor("text:Hey, I'm Pip.");
-  await app.waitFor("id:persona-welcome-engine");
+  await app.waitFor("id:composer-engine");
+  expect(app.count("id:persona-welcome-engine")).toBe(0);
   expect(app.count("id:persona-header")).toBe(0);
-  expect(app.count("id:persona-welcome-engine >> text:Pi · Claude Sonnet 4.5 · Medium")).toBe(1);
+  expect(app.accessibility("id:composer-engine")?.label).toBe("Pi · Claude Sonnet 4.5 · Medium");
 
   // Same-engine model and thinking picks apply immediately while the panel stays open.
-  await app.press("id:persona-welcome-engine");
-  await app.waitFor("id:persona-run-engine-panel");
-  expect(runValue(app, "engine", "persona-run")).toBe("Pi");
-  expect(runValue(app, "model", "persona-run")).toBe("Claude Sonnet 4.5");
-  expect(runValue(app, "thinking", "persona-run")).toBe("Medium");
-  await app.press("id:persona-run-model-gpt-5.1");
-  await app.waitUntil(() => app.count("id:persona-welcome-engine >> text:Pi · GPT-5.1 · Medium") === 1);
-  expect(app.count("id:persona-run-engine-panel")).toBe(1);
+  await app.press("id:composer-engine");
+  await app.waitFor("id:composer-run-engine-panel");
+  expect(runValue(app, "engine", "composer-run")).toBe("Pi");
+  expect(runValue(app, "model", "composer-run")).toBe("Claude Sonnet 4.5");
+  expect(runValue(app, "thinking", "composer-run")).toBe("Medium");
+  await app.press("id:composer-run-model-gpt-5.1");
+  await app.waitUntil(() => app.accessibility("id:composer-engine")?.label === "Pi · GPT-5.1 · Medium");
+  expect(app.count("id:composer-run-engine-panel")).toBe(1);
 
-  await app.press("id:persona-run-thinking-high");
-  await app.waitUntil(() => app.count("id:persona-welcome-engine >> text:Pi · GPT-5.1 · High") === 1);
-  await app.press("id:persona-run-thinking-off");
-  await app.waitUntil(() => app.count("id:persona-welcome-engine >> text:Pi · GPT-5.1") === 1);
+  await app.press("id:composer-run-thinking-high");
+  await app.waitUntil(() => app.accessibility("id:composer-engine")?.label === "Pi · GPT-5.1 · High");
+  await app.press("id:composer-run-thinking-off");
+  await app.waitUntil(() => app.accessibility("id:composer-engine")?.label === "Pi · GPT-5.1");
 
   // Browsing Claude is only a draft: the atomic commit happens from the bottom bar.
-  await app.press("id:persona-run-engine-claude");
-  await app.waitFor("id:persona-run-apply");
-  await app.press("id:persona-run-model-claude-opus-4-6");
-  await app.press("id:persona-run-thinking-medium");
-  await app.press("id:persona-run-apply");
-  await app.waitUntil(() => app.count("id:persona-welcome-engine >> text:Claude Code · Claude Opus 4.6 · Medium · Standard") === 1);
+  await app.press("id:composer-run-engine-claude");
+  await app.waitFor("id:composer-run-apply");
+  await app.press("id:composer-run-model-claude-opus-4-6");
+  await app.press("id:composer-run-thinking-medium");
+  await app.press("id:composer-run-apply");
+  await app.waitUntil(() => app.accessibility("id:composer-engine")?.label === "Claude Code · Claude Opus 4.6 · Medium · Standard");
   expect(app.count("id:persona-header")).toBe(0);
 
-  await app.press("id:persona-welcome-engine");
-  await app.waitFor("id:persona-run-config-speed-fast");
-  await app.press("id:persona-run-config-speed-fast");
-  await app.waitUntil(() => app.count("id:persona-welcome-engine >> text:Claude Code · Claude Opus 4.6 · Medium · Fast") === 1);
+  await app.press("id:composer-engine");
+  await app.waitFor("id:composer-run-config-speed-fast");
+  await app.press("id:composer-run-config-speed-fast");
+  await app.waitUntil(() => app.accessibility("id:composer-engine")?.label === "Claude Code · Claude Opus 4.6 · Medium · Fast");
 
   // Sending the first message hands identity to PersonaHeader with the chosen run config intact.
   await openPersonaConversation(app);
-  await app.waitUntil(() => app.count("id:persona-welcome-engine") === 0);
+  await app.waitUntil(() => app.count("id:persona-welcome-avatar") === 0);
+  expect(app.count("id:persona-welcome-engine")).toBe(0);
   await openIdentity(app);
   await app.waitFor("id:agent-settings-config-speed");
   expect(app.count("id:agent-settings-engine >> text:Claude Code")).toBe(1);

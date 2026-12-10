@@ -47,7 +47,7 @@ async function openPip(app: Awaited<ReturnType<typeof open>>) {
   await app.waitFor("id:sidebar-pip");
   await app.press("id:sidebar-pip");
   await app.waitFor("id:composer-input");
-  if (app.count("id:persona-welcome-engine")) {
+  if (app.count("id:persona-welcome-avatar")) {
     await app.type("id:composer-input", "Hello");
     await app.submit("id:composer-input");
   }

@@ -434,7 +434,7 @@ function wechatCompanionMemory() {
 }
 
 function wechatCompanionKickoff() {
-  return `You have just been adopted as the user's WeChat Companion. Check the WeChat channel status: if connected and paired, confirm readiness in 1 short bubble and suggest the user send a test message from WeChat. If not yet connected, say so plainly and remind the user to scan the QR code from the Super Agent drawer. Do not perform any other work yet.`;
+  return "";
 }
 
 function radarTriggers() {

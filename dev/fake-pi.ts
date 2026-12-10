@@ -2286,17 +2286,43 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
       const fakeWechatBindCalls: string[] = [];
       let fakeWechatQrActive = false;
       let fakeWechatQrPolls = 0;
+      let fakeWechatQrPollCount = 0;
+      let fakeWechatQrScript: string[] | undefined;
+      let fakeWechatPairAfterMs = 0;
+      let fakeWechatPairTimer: ReturnType<typeof setTimeout> | undefined;
       try {
         const seeded = JSON.parse((await Storage.getItem("harness.wechat")) ?? "null") as Partial<typeof fakeWechat> | null;
         if (seeded && typeof seeded === "object") fakeWechat = { ...fakeWechat, ...seeded };
       } catch {}
+      try {
+        const script = JSON.parse((await Storage.getItem("harness.wechatQrScript")) ?? "null") as unknown;
+        if (Array.isArray(script)) fakeWechatQrScript = script.map(String);
+      } catch {}
+      try {
+        const ms = Number(await Storage.getItem("harness.wechatPairAfterMs"));
+        if (Number.isFinite(ms) && ms > 0) fakeWechatPairAfterMs = ms;
+      } catch {}
       const mirrorWechatProbe = () => {
-        void Storage.setItem("harness.wechatProbe", JSON.stringify({ status: { ...fakeWechat }, bindCalls: [...fakeWechatBindCalls] }));
+        void Storage.setItem(
+          "harness.wechatProbe",
+          JSON.stringify({ status: { ...fakeWechat }, bindCalls: [...fakeWechatBindCalls], pollCalls: fakeWechatQrPollCount }),
+        );
       };
       const pushWechat = () => {
         mirrorWechatProbe();
         callbacks.onWechatStatus?.({ ...fakeWechat });
       };
+      const scheduleAutoPair = () => {
+        if (!fakeWechatPairAfterMs) return;
+        clearTimeout(fakeWechatPairTimer);
+        fakeWechatPairTimer = setTimeout(() => {
+          if (fakeWechat.status === "connected" && (fakeWechat.pairedCount ?? 0) === 0) {
+            fakeWechat = { ...fakeWechat, pairedCount: 1 };
+            pushWechat();
+          }
+        }, fakeWechatPairAfterMs);
+      };
+      if (fakeWechat.status === "connected" && (fakeWechat.pairedCount ?? 0) === 0) scheduleAutoPair();
       const client = {
         session(id?: string) {
           const s = id ? daemonSessions.get(id) : undefined;
@@ -2708,7 +2734,12 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
               enabled: true,
             }),
           );
-          return { session: daemonInfo(s), triggers, kickoffPrompt: `Preset kickoff for ${input.presetId}`, probe };
+          return {
+            session: daemonInfo(s),
+            triggers,
+            kickoffPrompt: input.presetId === "wechat-companion" ? "" : `Preset kickoff for ${input.presetId}`,
+            probe,
+          };
         },
         async wechatStatus() {
           return { ...fakeWechat };
@@ -2721,13 +2752,31 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
         async wechatQrPoll(qrToken: string) {
           if (!fakeWechatQrActive || qrToken !== "fake-qr") throw new Error("no active QR login session");
           fakeWechatQrPolls += 1;
-          if (fakeWechatQrPolls < 2) return { status: "waiting" as const };
+          fakeWechatQrPollCount += 1;
+          mirrorWechatProbe();
+          if (fakeWechatQrScript) {
+            const step = fakeWechatQrScript[Math.min(fakeWechatQrPolls - 1, fakeWechatQrScript.length - 1)] ?? "waiting";
+            if (step === "waiting") return { status: "waiting" as const };
+            if (step === "scanned") return { status: "waiting" as const, scanned: true };
+            if (step === "expired") {
+              fakeWechatQrActive = false;
+              return { status: "expired" as const };
+            }
+            if (step === "error") {
+              fakeWechatQrActive = false;
+              throw new Error("iLink: no active QR login session");
+            }
+          } else if (fakeWechatQrPolls < 2) {
+            return { status: "waiting" as const };
+          }
           fakeWechatQrActive = false;
           fakeWechat = { ...fakeWechat, status: "connected", accountId: "fake-wechat-bot", pairingCode: "654321" };
           pushWechat();
+          if ((fakeWechat.pairedCount ?? 0) === 0) scheduleAutoPair();
           return { status: "connected" as const, accountId: "fake-wechat-bot" };
         },
         async wechatDisconnect() {
+          clearTimeout(fakeWechatPairTimer);
           fakeWechatQrActive = false;
           fakeWechat = { status: "unlinked", pairingCode: undefined, pairedCount: 0, boundPersonaId: undefined, accountId: undefined };
           pushWechat();

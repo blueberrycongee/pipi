@@ -101,7 +101,7 @@ for (const colorScheme of ["light", "dark"] as const) {
     });
     await app.waitFor("id:sidebar-persona-nova");
     await app.press("id:sidebar-persona-nova");
-    await app.waitFor("id:persona-welcome-engine");
+    await app.waitFor("id:persona-welcome-avatar");
     expect(app.count("id:persona-starter-capsules")).toBe(0);
     await app.type("id:composer-input", "Hello");
     await app.submit("id:composer-input");

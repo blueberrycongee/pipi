@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import test from "node:test";
 import { removeTempDir, tempDir } from "../tests/node-temp.mjs";
@@ -51,6 +52,60 @@ function channel(home, calls, handler, delivered = [], extraOptions = {}) {
     onStatusChange: () => {},
     ...extraOptions,
   });
+}
+
+async function readHttpBody(req) {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  return Buffer.concat(chunks);
+}
+
+function closeHttpServer(server) {
+  return new Promise((resolve) => {
+    server.close(() => resolve());
+    server.closeAllConnections?.();
+  });
+}
+
+async function startHttpServer(t, handler) {
+  const server = http.createServer(handler);
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => closeHttpServer(server));
+  return `http://127.0.0.1:${server.address().port}`;
+}
+
+async function startHttpProxy(t) {
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    seen.push({ method: req.method, url: String(req.url || "") });
+    let targetUrl;
+    try {
+      targetUrl = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
+    } catch {
+      res.writeHead(400).end();
+      return;
+    }
+    const headers = { ...req.headers, host: targetUrl.host };
+    delete headers["proxy-connection"];
+    const upstream = http.request({
+      hostname: targetUrl.hostname,
+      port: targetUrl.port,
+      path: `${targetUrl.pathname}${targetUrl.search}`,
+      method: req.method,
+      headers,
+    }, (upstreamResponse) => {
+      res.writeHead(upstreamResponse.statusCode ?? 502, upstreamResponse.headers);
+      upstreamResponse.pipe(res);
+    });
+    upstream.once("error", () => {
+      if (!res.headersSent) res.writeHead(502);
+      res.end();
+    });
+    req.pipe(upstream);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => closeHttpServer(server));
+  return { url: `http://127.0.0.1:${server.address().port}`, seen };
 }
 
 test("official QR login wire shape persists bot token owner-only", async () => {
@@ -717,6 +772,84 @@ test("outbound media uses getuploadurl, AES-128-ECB CDN upload, and official fil
 });
 
 
+test("sendTurn through proxiedFetch and a local HTTP proxy uploads intact PNG ciphertext as image_item", async (t) => {
+  const home = tmpHome();
+  writeState(home, { pairedPeers: ["peer-1"], contextTokens: { "bot-1:peer-1": "ctx-media" } });
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
+  const mediaPath = path.join(home, "pixel.png");
+  fs.writeFileSync(mediaPath, png);
+
+  const cdnBodies = [];
+  const cdnOrigin = await startHttpServer(t, async (req, res) => {
+    if (req.method !== "POST" || req.url !== "/upload-full") {
+      res.writeHead(404).end();
+      return;
+    }
+    cdnBodies.push(await readHttpBody(req));
+    res.writeHead(200, { "x-encrypted-param": "download-param" }).end();
+  });
+  const ilinkRequests = [];
+  const ilinkOrigin = await startHttpServer(t, async (req, res) => {
+    const raw = await readHttpBody(req);
+    const body = raw.length ? JSON.parse(raw.toString("utf8")) : {};
+    ilinkRequests.push({ url: req.url, body });
+    const reply = (payload) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(payload));
+    if (req.url === "/ilink/bot/getconfig") return reply({ ret: 0, typing_ticket: "ticket" });
+    if (req.url === "/ilink/bot/getuploadurl") return reply({ ret: 0, upload_full_url: `${cdnOrigin}/upload-full` });
+    if (req.url === "/ilink/bot/sendtyping") return reply({ ret: 0 });
+    if (req.url === "/ilink/bot/sendmessage") return reply({ ret: 0, message_id: `out-${ilinkRequests.length}` });
+    return reply({ ret: 0 });
+  });
+  const proxy = await startHttpProxy(t);
+
+  const proxyEnvKeys = ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"];
+  const savedEnv = new Map(proxyEnvKeys.map((key) => [key, process.env[key]]));
+  for (const key of proxyEnvKeys.filter((name) => name.toLowerCase().includes("proxy") && !name.toLowerCase().startsWith("no_"))) process.env[key] = proxy.url;
+  process.env.NO_PROXY = "";
+  process.env.no_proxy = "";
+  let c;
+  try {
+    c = createWeixinChannel({
+      home,
+      baseUrl: ilinkOrigin,
+      cdnUrl: `${cdnOrigin}/c2c`,
+      deliver: async () => {},
+      onStatusChange: () => {},
+    });
+    await c.loadState();
+    await c.getOutboundHook().sendTurn("peer-1", {
+      media: [{ path: mediaPath, mimeType: "image/png", name: "pixel.png" }],
+    });
+
+    assert.ok(proxy.seen.some((request) => request.method === "POST" && request.url.includes("/upload-full")), "the CDN upload went through the local HTTP proxy");
+    assert.equal(cdnBodies.length, 1);
+    const uploadRequest = ilinkRequests.find((request) => request.url === "/ilink/bot/getuploadurl");
+    assert.ok(uploadRequest);
+    assert.equal(uploadRequest.body.media_type, 1);
+    const aeskey = Buffer.from(uploadRequest.body.aeskey, "hex");
+    assert.equal(aeskey.length, 16);
+    const decipher = crypto.createDecipheriv("aes-128-ecb", aeskey, null);
+    const decrypted = Buffer.concat([decipher.update(cdnBodies[0]), decipher.final()]);
+    assert.deepEqual(decrypted, png);
+
+    const sends = ilinkRequests.filter((request) => request.url === "/ilink/bot/sendmessage");
+    assert.equal(sends.length, 1);
+    const item = sends[0].body.msg.item_list[0];
+    assert.equal(item.type, 2);
+    assert.ok(item.image_item);
+    assert.equal(item.image_item.media.encrypt_query_param, "download-param");
+    await c.disconnect();
+    c = undefined;
+  } finally {
+    if (c) await c.disconnect().catch(() => undefined);
+    for (const [key, value] of savedEnv) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("CDN upload retries transient failures but never permanent 4xx", async () => {
   for (const scenario of ["server-error", "rate-limited", "client-error"]) {
     const home = tmpHome();
@@ -732,7 +865,7 @@ test("CDN upload retries transient failures but never permanent 4xx", async () =
         cdnPosts += 1;
         if (scenario === "server-error" && cdnPosts === 1) return new Response("", { status: 503 });
         if (scenario === "rate-limited" && cdnPosts === 1) return new Response("", { status: 429 });
-        if (scenario === "client-error") return new Response("", { status: 400 });
+        if (scenario === "client-error") return new Response("", { status: 400, headers: { "x-error-message": "bad ciphertext" } });
         return new Response("", { status: 200, headers: { "x-encrypted-param": "download-param" } });
       }
       return json({ ret: 0 });
@@ -745,7 +878,7 @@ test("CDN upload retries transient failures but never permanent 4xx", async () =
         const send = calls.filter((x) => x.url.pathname === "/ilink/bot/sendmessage").at(-1);
         assert.equal(send.body.msg.item_list[0].file_item.media.encrypt_query_param, "download-param");
       } else {
-        await assert.rejects(c.getOutboundHook().sendMedia("peer-1", { path: mediaPath, mimeType: "text/plain", name: "report.txt" }), /HTTP 400/);
+        await assert.rejects(c.getOutboundHook().sendMedia("peer-1", { path: mediaPath, mimeType: "text/plain", name: "report.txt" }), /HTTP 400: bad ciphertext/);
         assert.equal(cdnPosts, 1, "a permanent CDN 4xx is never retried");
       }
       await c.disconnect();

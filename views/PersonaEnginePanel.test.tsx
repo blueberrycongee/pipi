@@ -46,9 +46,9 @@ async function openBlankCreate(app: any) {
 
 async function openWelcomeRunPanel(app: any) {
   await app.press("id:sidebar-pip");
-  await app.waitFor("id:persona-welcome-engine");
-  await app.press("id:persona-welcome-engine");
-  await app.waitFor("id:persona-run-engine-panel");
+  await app.waitFor("id:composer-engine");
+  await app.press("id:composer-engine");
+  await app.waitFor("id:composer-run-engine-panel");
 }
 
 test("effectiveThinkingLevelsForSelection infers cold ladders without overriding real metadata", () => {
@@ -157,12 +157,12 @@ test("tabs mode hides the left rail and shows the single-engine header when N is
   await app.waitFor("text:What are we building?");
   await openWelcomeRunPanel(app);
 
-  await app.waitFor("id:persona-run-engine-single");
-  expect(app.count("id:persona-run-engine-rail")).toBe(0);
-  expect(app.count("id:persona-run-engine-header >> text:Pi")).toBe(1);
-  expect(app.count("id:persona-run-current-engine")).toBe(0);
-  expect(app.count("id:persona-run-apply")).toBe(0);
-  expect(Math.round(app.layout("id:persona-run-engine-panel")!.width)).toBe(300);
+  await app.waitFor("id:composer-run-engine-single");
+  expect(app.count("id:composer-run-engine-rail")).toBe(0);
+  expect(app.count("id:composer-run-engine-header >> text:Pi")).toBe(1);
+  expect(app.count("id:composer-run-current-engine")).toBe(0);
+  expect(app.count("id:composer-run-apply")).toBe(0);
+  expect(Math.round(app.layout("id:composer-run-engine-panel")!.width)).toBe(300);
 });
 
 test("tabs mode renders a 48px icon-only left rail, headerless right pane, and constant-height footer when N is 4", async () => {
@@ -170,38 +170,38 @@ test("tabs mode renders a 48px icon-only left rail, headerless right pane, and c
   await app.waitFor("text:What are we building?");
   await openWelcomeRunPanel(app);
 
-  await app.waitFor("id:persona-run-engine-rail");
-  expect(app.count("id:persona-run-engine-single")).toBe(0);
-  expect(app.count("id:persona-run-engine-header")).toBe(0);
+  await app.waitFor("id:composer-run-engine-rail");
+  expect(app.count("id:composer-run-engine-single")).toBe(0);
+  expect(app.count("id:composer-run-engine-header")).toBe(0);
 
-  const panel = app.layout("id:persona-run-engine-panel")!;
-  const rail = app.layout("id:persona-run-engine-rail")!;
-  const list = app.layout("id:persona-run-model-list")!;
-  const controls = app.layout("id:persona-run-model-controls")!;
-  const currentBtn = app.layout("id:persona-run-current-engine")!;
+  const panel = app.layout("id:composer-run-engine-panel")!;
+  const rail = app.layout("id:composer-run-engine-rail")!;
+  const list = app.layout("id:composer-run-model-list")!;
+  const controls = app.layout("id:composer-run-model-controls")!;
+  const currentBtn = app.layout("id:composer-run-current-engine")!;
 
   expect(Math.round(panel.width)).toBe(368);
   expect(Math.round(rail.width)).toBe(48);
   expect(Math.abs(rail.height - panel.height)).toBeLessThanOrEqual(1);
   expect(list.x).toBeGreaterThanOrEqual(rail.x + rail.width - 1);
   expect(controls.x).toBeGreaterThanOrEqual(rail.x + rail.width - 1);
-  expect(app.count("id:persona-run-current-engine >> text:Using Pi")).toBe(1);
-  expect(app.count("id:persona-run-apply")).toBe(0);
+  expect(app.count("id:composer-run-current-engine >> text:Using Pi")).toBe(1);
+  expect(app.count("id:composer-run-apply")).toBe(0);
 
   for (const id of ["pi", "claude", "codex", "devin"]) {
-    expect(app.count(`id:persona-run-engine-${id}`)).toBe(1);
-    const btn = app.layout(`id:persona-run-engine-${id}`)!;
+    expect(app.count(`id:composer-run-engine-${id}`)).toBe(1);
+    const btn = app.layout(`id:composer-run-engine-${id}`)!;
     expect(Math.round(btn.width)).toBe(36);
     expect(Math.round(btn.height)).toBe(36);
   }
-  expect(app.accessibility("id:persona-run-engine-pi")?.selected).toBe(true);
+  expect(app.accessibility("id:composer-run-engine-pi")?.selected).toBe(true);
 
-  await app.press("id:persona-run-engine-claude");
-  await app.waitUntil(() => app.accessibility("id:persona-run-engine-claude")?.selected === true);
-  expect(app.count("id:persona-run-current-engine")).toBe(0);
-  expect(app.count("id:persona-run-apply")).toBe(1);
-  expect(app.count("id:persona-run-apply >> text:Switch to Claude Code")).toBe(1);
-  expect(Math.round(app.layout("id:persona-run-apply")!.height)).toBe(Math.round(currentBtn.height));
+  await app.press("id:composer-run-engine-claude");
+  await app.waitUntil(() => app.accessibility("id:composer-run-engine-claude")?.selected === true);
+  expect(app.count("id:composer-run-current-engine")).toBe(0);
+  expect(app.count("id:composer-run-apply")).toBe(1);
+  expect(app.count("id:composer-run-apply >> text:Switch to Claude Code")).toBe(1);
+  expect(Math.round(app.layout("id:composer-run-apply")!.height)).toBe(Math.round(currentBtn.height));
 });
 
 test("tabs mode keeps the 48px rail bounded and directly clickable without overflow when N is 10", async () => {
@@ -210,20 +210,20 @@ test("tabs mode keeps the 48px rail bounded and directly clickable without overf
   await app.waitFor("text:What are we building?");
   await openWelcomeRunPanel(app);
 
-  await app.waitFor("id:persona-run-engine-rail");
-  expect(app.count("id:persona-run-engine-single")).toBe(0);
-  expect(app.count("id:persona-run-engine-header")).toBe(0);
+  await app.waitFor("id:composer-run-engine-rail");
+  expect(app.count("id:composer-run-engine-single")).toBe(0);
+  expect(app.count("id:composer-run-engine-header")).toBe(0);
 
-  const panel = app.layout("id:persona-run-engine-panel")!;
-  const rail = app.layout("id:persona-run-engine-rail")!;
-  const controls = app.layout("id:persona-run-model-controls")!;
+  const panel = app.layout("id:composer-run-engine-panel")!;
+  const rail = app.layout("id:composer-run-engine-rail")!;
+  const controls = app.layout("id:composer-run-model-controls")!;
   expect(Math.round(rail.width)).toBe(48);
   expect(Math.abs(rail.height - panel.height)).toBeLessThanOrEqual(1);
   expect(controls.y + controls.height).toBeLessThanOrEqual(panel.y + panel.height + 1);
-  for (const id of ids) expect(app.count(`id:persona-run-engine-${id}`)).toBe(1);
+  for (const id of ids) expect(app.count(`id:composer-run-engine-${id}`)).toBe(1);
 
-  await app.press("id:persona-run-engine-gemini");
-  await app.waitUntil(() => app.accessibility("id:persona-run-engine-gemini")?.selected === true);
-  expect(app.count("id:persona-run-apply >> text:Switch to Gemini CLI")).toBe(1);
-  expect(Math.round(app.layout("id:persona-run-engine-rail")!.width)).toBe(48);
+  await app.press("id:composer-run-engine-gemini");
+  await app.waitUntil(() => app.accessibility("id:composer-run-engine-gemini")?.selected === true);
+  expect(app.count("id:composer-run-apply >> text:Switch to Gemini CLI")).toBe(1);
+  expect(Math.round(app.layout("id:composer-run-engine-rail")!.width)).toBe(48);
 }, 30000);

@@ -13,14 +13,13 @@ import {
   cachedThinkingLevelsForAgent,
   hasProbedAgents,
   lastProject,
-  pollWechatQr,
   prewarmAgentCatalog,
   probePersonalAgentPreset,
-  startWechatQr,
 } from "../store/app";
 import { backend } from "../store/backend";
 import { notesDir } from "../store/docs";
 import { storedSessionChoice } from "../store/prefs";
+import { nextQrOwnerId, startQr, stopQr, wechatQrState } from "../store/wechat-qr";
 import { AgentLogo } from "../ui/AgentLogo";
 import { SettingGroup, SettingRow, TextField } from "../ui/Controls";
 import { Icon } from "../ui/Icon";
@@ -108,15 +107,27 @@ export function PresetConfig(props: {
   const customRssUrl = signal("");
   const topicPacks = signal<string[]>(preset.topicPacks?.map((pack) => pack.id) ?? []);
   const probe = signal<PresetProbeResult | undefined>(undefined);
-  const qrUrl = signal("");
-  const qrToken = signal("");
-  const qrStatus = signal<"idle" | "waiting" | "connected">("idle");
-  const qrNotice = signal("");
+  const qrOwnerId = nextQrOwnerId("preset-config");
+  const qrConnected = signal(false);
   let probeSeq = 0;
   let probeTimer: ReturnType<typeof setTimeout> | undefined;
-  let qrPollTimer: ReturnType<typeof setTimeout> | undefined;
-  let qrPollGeneration = 0;
   let engineSeeded = false;
+
+  const ownQr = () => {
+    const state = wechatQrState();
+    return state.ownerId === qrOwnerId && state.phase !== "idle" ? state : undefined;
+  };
+  const qrNotice = () => {
+    const phase = ownQr()?.phase;
+    if (phase === "expired") return tr("QR code expired. Start again.", "二维码已过期，请重新开始。");
+    if (phase === "error") {
+      return tr(
+        "WeChat QR login could not start. Check the session daemon and try again.",
+        "无法启动微信扫码登录。请检查会话守护进程后重试。",
+      );
+    }
+    return "";
+  };
 
   const engines = () => availableAgents().filter(canOrchestrate);
   const currentEngine = () => engines().find((agent) => agent.id === engine()) ?? engines()[0];
@@ -284,59 +295,12 @@ export function PresetConfig(props: {
     topicPacks.set(topicEnabled(id) ? topicPacks().filter((pack) => pack !== id) : [...topicPacks(), id]);
   };
 
-  const clearQrTimers = () => {
-    if (qrPollTimer) {
-      clearTimeout(qrPollTimer);
-      qrPollTimer = undefined;
-    }
-  };
-
-  const pollQrLoop = async (generation: number) => {
-    const token = qrToken();
-    if (!token || qrStatus() === "connected" || generation !== qrPollGeneration) return;
-    try {
-      const result = await pollWechatQr(token);
-      if (generation !== qrPollGeneration) return;
-      if (result.status === "connected") {
-        qrStatus.set("connected");
-        return;
-      }
-      if (result.status === "expired") {
-        qrStatus.set("idle");
-        qrUrl.set("");
-        qrNotice.set(tr("QR code expired. Start again.", "二维码已过期，请重新开始。"));
-        return;
-      }
-    } catch {
-      // A QR poll that cannot reach the daemon simply waits for the next tick.
-    }
-    qrPollTimer = setTimeout(() => void pollQrLoop(generation), 2000);
-  };
-
-  const startQrLogin = async () => {
-    qrPollGeneration += 1;
-    const generation = qrPollGeneration;
-    clearQrTimers();
-    try {
-      const result = await startWechatQr();
-      if (generation !== qrPollGeneration) return;
-      qrUrl.set(result.qrUrl);
-      qrToken.set(result.qrToken);
-      qrStatus.set("waiting");
-      qrNotice.set("");
-      void pollQrLoop(generation);
-    } catch {
-      if (generation !== qrPollGeneration) return;
-      qrStatus.set("idle");
-      qrUrl.set("");
-      qrToken.set("");
-      qrNotice.set(tr("WeChat QR login could not start. Check the session daemon and try again.", "无法启动微信扫码登录。请检查会话守护进程后重试。"));
-    }
+  const startQrLogin = () => {
+    void startQr(undefined, qrOwnerId, { onConnected: () => qrConnected.set(true) });
   };
 
   cleanup(() => {
-    qrPollGeneration += 1;
-    clearQrTimers();
+    stopQr(qrOwnerId);
     if (probeTimer) clearTimeout(probeTimer);
     probeSeq += 1;
   });
@@ -579,7 +543,7 @@ export function PresetConfig(props: {
         {preset.id === "wechat-companion" ? (
           <View class="gap-1.5">
             <Text class={`${uiType("xs")} font-medium text-muted-foreground`}>{tr("WeChat connection", "微信连接")}</Text>
-            {qrStatus() === "connected" ? (
+            {qrConnected() ? (
               <View testID="preset-wechat-connected" class="gap-1 rounded-xl corner-squircle border-[0.5px] border-success/30 bg-success/8 px-3 py-2.5">
                 <View class="flex-row items-center gap-1.5">
                   <Icon name="check" size={13} tone="success" />
@@ -589,16 +553,23 @@ export function PresetConfig(props: {
                   {tr("After you create it, copy the pairing code on the conversation page and send it to the WeChat bot.", "点击下方「创建」后，在对话页直接复制配对码发给微信机器人即可。")}
                 </Text>
               </View>
-            ) : qrUrl() ? (
+            ) : ownQr()?.qrUrl && (ownQr()?.phase === "waiting" || ownQr()?.phase === "scanned") ? (
               <View class="items-center gap-2 rounded-xl corner-squircle border-[0.5px] border-hairline bg-card p-3">
-                <QrCode value={qrUrl()} size={160} label={tr("WeChat QR code", "微信二维码")} />
-                <Text class={`${uiType("xs")} text-muted-foreground`}>{tr("Scan with WeChat on your phone", "用手机微信扫一扫")}</Text>
+                <QrCode value={ownQr()?.qrUrl ?? ""} size={160} label={tr("WeChat QR code", "微信二维码")} />
+                {ownQr()?.phase === "scanned" ? (
+                  <View class="flex-row items-center gap-1.5">
+                    <Icon name="check" size={12} tone="success" />
+                    <Text class={`${uiType("xs")} font-medium text-success`}>{tr("Scanned — confirm on your phone", "已扫码，请在手机微信上确认")}</Text>
+                  </View>
+                ) : (
+                  <Text class={`${uiType("xs")} text-muted-foreground`}>{tr("Scan with WeChat on your phone", "用手机微信扫一扫")}</Text>
+                )}
               </View>
             ) : (
               <View class="gap-1">
                 <BaseButton
                   testID="preset-wechat-qr-start"
-                  onPress={() => void startQrLogin()}
+                  onPress={startQrLogin}
                   class={`${uiHeight(34)} w-full flex-row items-center justify-center gap-1.5 rounded-lg border-[0.5px] border-hairline bg-card ${PRESS} ${FOCUS_RING} hover:bg-accent`}
                 >
                   <Icon name="qr" size={14} tone="muted-foreground" />

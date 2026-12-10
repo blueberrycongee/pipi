@@ -105,6 +105,7 @@ test("GitHub remotes parse only as owner/repo, in HTTPS and SSH spellings", () =
 test("preset artifact builders never emit empty filesystem watch paths", () => {
   assert.throws(() => buildPresetArtifacts("repo-auditor", { workspace: "", probe: { git: { installed: false }, gh: { installed: false, authenticated: false } } }), /workspace is required/);
   assert.throws(() => buildPresetArtifacts("docs-notes", { docsFolder: "" }), /docs folder is required/);
+  assert.equal(buildPresetArtifacts("wechat-companion", {}).kickoffPrompt, "");
 });
 
 test("preset_probe reports git/GitHub dependency facts without credential material", async (t) => {

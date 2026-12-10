@@ -1195,43 +1195,84 @@ async function readFileBounded(file, limit) {
   }
 }
 
-function curlProxiedRequest(target, init, proxy) {
+function requestBodyBuffer(body) {
+  if (body === undefined || body === null) return undefined;
+  if (Buffer.isBuffer(body)) return body;
+  if (body instanceof ArrayBuffer) return Buffer.from(body);
+  if (ArrayBuffer.isView(body)) return Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+  return Buffer.from(String(body), "utf8");
+}
+
+function curlProxiedRequest(target, init, proxy, maxBodyBytes = HTTP_BODY_LIMIT) {
   return new Promise((resolve, reject) => {
     const id = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
     const bodyFile = path.join(os.tmpdir(), `pipi-curl-${id}.body`);
     const headerFile = path.join(os.tmpdir(), `pipi-curl-${id}.headers`);
+    const reqBodyBuffer = requestBodyBuffer(init.body);
+    const reqBodyFile = reqBodyBuffer === undefined ? undefined : path.join(os.tmpdir(), `pipi-curl-${id}.req`);
     const args = ["-sS", "--compressed", "-L", "--max-redirs", "5", "--proxy", proxy.href, "-D", headerFile, "-o", bodyFile, "-w", "%{http_code}", "-X", String(init.method ?? "GET").toUpperCase()];
     for (const [name, value] of Object.entries(flattenHeaders(init.headers))) args.push("-H", `${name}: ${value}`);
-    if (init.body !== undefined) args.push("--data-binary", String(init.body));
+    if (reqBodyFile) args.push("--data-binary", `@${reqBodyFile}`);
     args.push(target.href);
-    const child = spawn("curl", args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
-    let statusText = "", errText = "";
-    const onAbort = () => child.kill("SIGKILL");
-    if (init.signal?.aborted) onAbort(); else init.signal?.addEventListener?.("abort", onAbort, { once: true });
-    child.stdout.on("data", c => statusText += c);
-    child.stderr.on("data", c => errText += c);
-    child.once("error", reject);
-    child.once("close", async (code) => {
+    let child;
+    let settled = false;
+    const abortError = () => Object.assign(new Error("the request was aborted"), { name: "AbortError" });
+    const onAbort = () => child?.kill("SIGKILL");
+    const settle = (fn, value) => {
+      if (settled) return;
+      settled = true;
       init.signal?.removeEventListener?.("abort", onAbort);
+      if (reqBodyFile) fs.rmSync(reqBodyFile, { force: true });
+      fn(value);
+    };
+    const start = () => {
+      if (settled) return;
+      if (init.signal?.aborted) {
+        settle(reject, abortError());
+        return;
+      }
       try {
-        if (init.signal?.aborted) throw Object.assign(new Error("the request was aborted"), { name: "AbortError" });
-        if (code !== 0) throw new Error(errText.trim() || `curl exited ${code}`);
-        const rawHeaders = await fsp.readFile(headerFile, "utf8").catch(() => "");
-        const last = rawHeaders.trim().split(/\r?\n\r?\n/).filter(Boolean).at(-1) ?? "";
-        const headers = {};
-        for (const line of last.split(/\r?\n/).slice(1)) {
-          const at = line.indexOf(":"); if (at > 0) headers[line.slice(0, at).trim().toLowerCase()] = line.slice(at + 1).trim();
-        }
-        const body = await readFileBounded(bodyFile, HTTP_BODY_LIMIT);
-        resolve(bufferedResponse(Number(statusText) || 0, headers, body));
-      } catch (error) { reject(error); }
-      finally { fs.rmSync(bodyFile, { force: true }); fs.rmSync(headerFile, { force: true }); }
-    });
+        child = spawn("curl", args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+      } catch (error) {
+        settle(reject, error);
+        return;
+      }
+      let statusText = "", errText = "";
+      child.stdout.on("data", c => statusText += c);
+      child.stderr.on("data", c => errText += c);
+      child.once("error", (error) => settle(reject, error));
+      child.once("close", async (code) => {
+        try {
+          if (init.signal?.aborted) throw abortError();
+          if (code !== 0) throw new Error(errText.trim() || `curl exited ${code}`);
+          const rawHeaders = await fsp.readFile(headerFile, "utf8").catch(() => "");
+          const last = rawHeaders.trim().split(/\r?\n\r?\n/).filter(Boolean).at(-1) ?? "";
+          const headers = {};
+          for (const line of last.split(/\r?\n/).slice(1)) {
+            const at = line.indexOf(":"); if (at > 0) headers[line.slice(0, at).trim().toLowerCase()] = line.slice(at + 1).trim();
+          }
+          const body = await readFileBounded(bodyFile, maxBodyBytes);
+          settle(resolve, bufferedResponse(Number(statusText) || 0, headers, body));
+        } catch (error) { settle(reject, error); }
+        finally { fs.rmSync(bodyFile, { force: true }); fs.rmSync(headerFile, { force: true }); }
+      });
+    };
+    const writeRequestBody = async () => {
+      await fsp.writeFile(reqBodyFile, reqBodyBuffer, { mode: 0o600, flag: "wx" });
+      await fsp.chmod(reqBodyFile, 0o600);
+    };
+    if (init.signal?.aborted) {
+      settle(reject, abortError());
+      return;
+    }
+    init.signal?.addEventListener?.("abort", onAbort, { once: true });
+    if (reqBodyBuffer !== undefined) writeRequestBody().then(start, (error) => settle(reject, error));
+    else start();
   });
 }
 
-function proxiedRequestOnce(target, init, proxy, redirectsLeft, follow) {
-  return curlProxiedRequest(target, init, proxy);
+function proxiedRequestOnce(target, init, proxy, redirectsLeft, follow, maxBodyBytes = HTTP_BODY_LIMIT) {
+  return curlProxiedRequest(target, init, proxy, maxBodyBytes);
   const method = String(init.method ?? "GET").toUpperCase();
   const body = init.body === undefined ? undefined : String(init.body);
   const headers = flattenHeaders(init.headers);
@@ -1320,7 +1361,7 @@ function proxiedRequestOnce(target, init, proxy, redirectsLeft, follow) {
   });
 }
 
-export function proxiedFetch(env) {
+export function proxiedFetch(env, { maxBodyBytes = HTTP_BODY_LIMIT } = {}) {
   const followOnce = (target, init, redirectsLeft) => {
     const proxy = proxyForUrl(target, env);
     if (!proxy) return globalThis.fetch(target, init);
@@ -1328,7 +1369,7 @@ export function proxiedFetch(env) {
       const statusRedirect = [301, 302, 303].includes(init._pipiStatus) ? init : init;
       void statusRedirect;
       return followOnce(nextTarget, init, left);
-    });
+    }, maxBodyBytes);
   };
   return (input, init = {}) => followOnce(new URL(input), { ...init }, 5);
 }

@@ -7,27 +7,24 @@ import type { ThinkingLevel } from "../pi/protocol";
 import {
   activePersonaSession,
   availableAgents,
-  bindWechatPersona,
   cachedModelConfigsForAgent,
   cachedModelsForAgent,
   cachedThinkingLevelsForAgent,
   copyText,
   disconnectWechat,
-  openAgentSpace,
   personalAgents,
   personaCoatOf,
-  pollWechatQr,
   renamePersonalAgent,
   resetPersonalAgentAvatar,
   resetWechatPairing,
   setPersonalAgentAvatar,
   setPersonalAgentCoat,
-  startWechatQr,
   toast,
   wechatStatus,
 } from "../store/app";
 import { backend } from "../store/backend";
 import { storedPersonaAgentChoice } from "../store/prefs";
+import { healWechatPersonaBinding, nextQrOwnerId, startQr, stopQr, wechatQrState } from "../store/wechat-qr";
 import {
   automations,
   automationsPaused,
@@ -60,155 +57,38 @@ import {
   thinkingLevelsForSelection,
 } from "./PersonaEnginePanel";
 
-const wechatBindingJobs = new Map<string, Promise<void>>();
-
-export function bindWechatPersonaDeduped(personaId: string): Promise<void> {
-  const status = wechatStatus();
-  if (status.boundPersonaId === personaId) return Promise.resolve();
-  const key = `${status.accountId ?? "unknown"}:${personaId}`;
-  const existing = wechatBindingJobs.get(key);
-  if (existing) return existing;
-  const job = bindWechatPersona(personaId);
-  wechatBindingJobs.set(key, job);
-  const forget = () => {
-    if (wechatBindingJobs.get(key) === job) wechatBindingJobs.delete(key);
-  };
-  void job.then(forget, forget);
-  return job;
-}
-
-
-const wechatQrLaunchTick = signal(0);
-let wechatQrLaunchPending = false;
-let wechatQrLaunchPersonaId = "";
-
-/** Opens the WeChat companion's details and asks the channel card to begin QR login once visible. */
-export function openAgentSpaceForWechatQr(personaId: string) {
-  wechatQrLaunchPending = true;
-  wechatQrLaunchPersonaId = personaId;
-  openAgentSpace(personaId);
-  wechatQrLaunchTick.update((n) => n + 1);
-}
-
 function WechatChannel(props: { personaId: () => string; active: () => boolean }) {
-  const qrUrl = signal("");
-  const qrStatus = signal<"idle" | "waiting" | "connected" | "expired" | "error">("idle");
-  const qrError = signal("");
+  const ownerId = nextQrOwnerId("agent-settings-wechat");
   const copied = signal(false);
-  let qrToken = "";
-  let qrPersonaId = "";
-  let qrTimer: ReturnType<typeof setTimeout> | undefined;
-  let qrGeneration = 0;
   let copyTimer: ReturnType<typeof setTimeout> | undefined;
 
-  const clearQrTimer = () => {
-    if (qrTimer) clearTimeout(qrTimer);
-    qrTimer = undefined;
+  const ownQr = () => {
+    const state = wechatQrState();
+    return state.ownerId === ownerId && state.phase !== "idle" ? state : undefined;
   };
+
   cleanup(() => {
-    qrGeneration += 1;
-    clearQrTimer();
+    stopQr(ownerId);
     clearTimeout(copyTimer);
   });
-  const clearQrPresentation = () => {
-    clearQrTimer();
-    qrUrl.set("");
-    if (qrStatus() === "waiting") qrStatus.set("idle");
-  };
-  const cancelQr = () => {
-    qrGeneration += 1;
-    clearQrPresentation();
-    qrToken = "";
-    qrPersonaId = "";
-  };
 
   effect(() => {
-    if (!props.active()) {
-      cancelQr();
-      return;
+    const active = props.active();
+    const pid = props.personaId();
+    const state = wechatQrState();
+    if (!active || (state.ownerId === ownerId && state.personaId && state.personaId !== pid)) {
+      stopQr(ownerId);
     }
-    if (wechatStatus().status === "connected") clearQrPresentation();
   });
-  effect(() => {
-    if (qrToken && qrPersonaId && props.personaId() !== qrPersonaId) cancelQr();
-  });
+
   effect(() => {
     if (!props.active()) return;
-    const personaId = props.personaId();
-    const status = wechatStatus();
-    if (status.status === "connected" && !status.boundPersonaId) void bindWechatPersonaDeduped(personaId).catch(() => undefined);
+    healWechatPersonaBinding(props.personaId());
   });
 
-  const pollQr = async (generation: number) => {
-    if (!qrToken || generation !== qrGeneration) return;
-    const targetPersonaId = qrPersonaId || props.personaId();
-    try {
-      const result = await pollWechatQr(qrToken);
-      if (generation !== qrGeneration) return;
-      if (result.status === "connected") {
-        if (targetPersonaId !== props.personaId()) return;
-        qrStatus.set("connected");
-        await bindWechatPersonaDeduped(targetPersonaId);
-        qrUrl.set("");
-        qrToken = "";
-        qrPersonaId = "";
-        return;
-      }
-      if (result.status === "expired") {
-        qrStatus.set("expired");
-        qrUrl.set("");
-        qrToken = "";
-        qrPersonaId = "";
-        return;
-      }
-    } catch (error) {
-      if (generation !== qrGeneration) return;
-      const message = error instanceof Error ? error.message : String(error);
-      qrError.set(message);
-      if (/no active QR login session/i.test(message)) {
-        qrStatus.set("error");
-        qrUrl.set("");
-        qrToken = "";
-        qrPersonaId = "";
-        return;
-      }
-    }
-    if (wechatStatus().status === "connected") return;
-    qrTimer = setTimeout(() => void pollQr(generation), 2000);
+  const startQrLogin = () => {
+    void startQr(props.personaId(), ownerId, { active: props.active });
   };
-
-  const startQrLogin = async () => {
-    qrGeneration += 1;
-    const generation = qrGeneration;
-    clearQrTimer();
-    qrError.set("");
-    qrStatus.set("waiting");
-    qrUrl.set("");
-    try {
-      const result = await startWechatQr();
-      if (generation !== qrGeneration) return;
-      qrUrl.set(result.qrUrl);
-      qrToken = result.qrToken;
-      qrPersonaId = props.personaId();
-      void pollQr(generation);
-    } catch (error) {
-      if (generation !== qrGeneration) return;
-      qrStatus.set("error");
-      qrError.set(error instanceof Error ? error.message : String(error));
-    }
-  };
-
-  let consumedWechatQrLaunchTick = 0;
-  effect(() => {
-    const tick = wechatQrLaunchTick();
-    if (!wechatQrLaunchPending || tick === consumedWechatQrLaunchTick || !props.active()) return;
-    consumedWechatQrLaunchTick = tick;
-    const requestedPersonaId = wechatQrLaunchPersonaId;
-    wechatQrLaunchPending = false;
-    wechatQrLaunchPersonaId = "";
-    if (requestedPersonaId !== props.personaId()) return;
-    if (wechatStatus().status !== "connected") void startQrLogin();
-  });
 
   const copyPairingCode = async (code: string) => {
     await copyText(code);
@@ -270,24 +150,32 @@ function WechatChannel(props: { personaId: () => string; active: () => boolean }
             </If>
           </View>
         </If>
-        <If when={qrUrl() && qrStatus() === "waiting"}>
+        <If when={Boolean(ownQr()?.qrUrl) && (ownQr()?.phase === "waiting" || ownQr()?.phase === "scanned")}>
           <View class="items-center gap-2 py-1">
-            <QrCode value={qrUrl()} size={180} label={tr("WeChat login QR code", "微信登录二维码")} />
-            <Text class={`${uiType("xs")} text-muted-foreground`}>{tr("Scan with WeChat to connect", "用微信扫码连接")}</Text>
+            <QrCode value={ownQr()?.qrUrl ?? ""} size={180} label={tr("WeChat login QR code", "微信登录二维码")} />
+            <If
+              when={ownQr()?.phase === "scanned"}
+              else={<Text class={`${uiType("xs")} text-muted-foreground`}>{tr("Scan with WeChat to connect", "用微信扫码连接")}</Text>}
+            >
+              <View class="flex-row items-center gap-1.5">
+                <Icon name="check" size={12} tone="success" />
+                <Text class={`${uiType("xs")} font-medium text-success`}>{tr("Scanned — confirm on your phone", "已扫码，请在手机微信上确认")}</Text>
+              </View>
+            </If>
           </View>
         </If>
-        <If when={qrStatus() === "expired"}>
+        <If when={ownQr()?.phase === "expired"}>
           <Text class={`${uiType("sm")} text-warning`}>{tr("QR code expired. Scan again.", "二维码已过期，请重新扫码。")}</Text>
         </If>
-        <If when={qrError()}>
-          <Text class={`${uiType("sm")} text-destructive`}>{qrError()}</Text>
+        <If when={ownQr()?.phase === "error" && Boolean(ownQr()?.error)}>
+          <Text class={`${uiType("sm")} text-destructive`}>{ownQr()?.error ?? ""}</Text>
         </If>
         <View class="flex-row gap-2">
           <If when={wechatStatus().status !== "connected"}>
             <BaseButton
               testID="agent-settings-wechat-scan"
               accessibilityLabel={tr("Scan QR code to connect", "扫码连接")}
-              onPress={() => void startQrLogin()}
+              onPress={startQrLogin}
               class={`${uiHeight(30)} flex-row items-center justify-center gap-1.5 rounded-full bg-foreground px-3.5 ${PRESS} ${FOCUS_RING} hover:bg-foreground/90`}
             >
               <Icon name="qr" size={13} tone="background" />

@@ -140,11 +140,11 @@ import { uiHeight, uiMinHeight, uiType } from "../ui/typography";
 import { Composer } from "./Composer";
 import { hasFormTakeover, hasInlinePrompt } from "./ExtensionDialog";
 import { isKnownMissingPath, MediaStreamContext } from "./Media";
+import { healWechatPersonaBinding } from "../store/wechat-qr";
 import { PersonaAvatar } from "./PersonaAvatar";
-import { PersonaHeader, personaHeaderClearance, personaRunSummary } from "./PersonaHeader";
+import { PersonaHeader, personaHeaderClearance } from "./PersonaHeader";
 import { PersonaQuestionBubble } from "./PersonaQuestion";
-import { defaultPersonaEngineAdapter, PersonaRunPanel } from "./PersonaEnginePanel";
-import { WeChatPairingBanner, weChatPairingBannerClearance } from "./WeChatPairingBanner";
+import { WeChatPairingBubble, weChatBubbleMode } from "./WeChatPairingBubble";
 import { pipLiveStatus, PipWorkingFooter, type PipPresenceScope } from "./PipPresence";
 import { PipThrowLayer } from "./PipThrowLayer";
 import { cachedProseRows, pipBubbleRows, proseRows } from "./Prose";
@@ -669,51 +669,6 @@ function WorkspaceMobileSheet() {
   );
 }
 
-/** Quiet engine / model / thinking selector on an empty persona's welcome stage, matching `WelcomeProject`'s visual grammar. */
-function PersonaWelcomeEngine() {
-  const open = signal(false);
-
-  return (
-    <Popover
-      open={open()}
-      onOpenChange={(e) => open.set(e.open)}
-      placement="bottom"
-      align="center"
-      offset={8}
-      margin={12}
-      closeOnEscape
-      closeOnPressOutside
-      popupClass={`overflow-hidden ${POPUP}`}
-      popupStyle={popupStyle("bottom", "center")}
-      popupStartingStyle={popupHiddenStyle("bottom", "center")}
-      popupEndingStyle={popupLeavingStyle("bottom", "center")}
-      trigger={
-        <BaseButton
-          testID="persona-welcome-engine"
-          accessibilityLabel={tr("Engine, model and thinking settings", "引擎、模型与思考深度")}
-          class={`${uiHeight(26)} max-w-100 flex-row items-center gap-1.5 rounded-full ${PRESS} ${FOCUS_RING} ${
-            wallpaper()
-              ? `${FLOATING_CAPSULE_SURFACE} pl-2.5 pr-2 ${open() ? FLOATING_CAPSULE_ACTIVE_TINT : ""}`
-              : `pl-2.5 pr-2 ${open() ? "bg-accent" : "hover:bg-accent active:bg-accent"}`
-          }`}
-          style={wallpaper() ? floatingGlass() : undefined}
-        >
-          <AgentLogo id={activeAgent().id} size={12} tone="subtle" />
-          <Text class={`min-w-0 shrink truncate ${uiType("xs")} text-muted-foreground`}>{personaRunSummary()}</Text>
-          <Icon name="chevronDown" size={11} tone="subtle" />
-        </BaseButton>
-      }
-    >
-      <PersonaRunPanel
-        testIDPrefix="persona-run"
-        adapter={defaultPersonaEngineAdapter()}
-        active={() => open()}
-        onClose={() => open.set(false)}
-      />
-    </Popover>
-  );
-}
-
 /**
  * The centered hero stage shared across `"starting"` and `"welcome"` so Pip and
  * the stage wrapper stay mounted when the CLI finishes waking up instead of
@@ -773,12 +728,6 @@ function HeroStage(props: {
         <View class={props.mode() === "welcome" ? "items-center" : "pointer-events-none h-0 overflow-hidden opacity-0"}>
           <WelcomeProject onActiveChange={(on) => pickerActive.set(on)} />
         </View>
-      </If>
-      <If when={props.mode() === "welcome" && isPersona()}>
-        <PersonaWelcomeEngine />
-        <If when={pipLiveStatus().active}>
-          <Text class={`text-center ${uiType("xs")} text-muted-foreground`}>{pipLiveStatus().headline}</Text>
-        </If>
       </If>
       <If when={props.mode() === "starting" && slow()}>
         <Text class={`max-w-110 text-center ${uiType("xs")} text-subtle`}>
@@ -1635,6 +1584,14 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
   });
   cleanup(() => setHorizonPrompt(undefined, () => {}));
 
+  effect(() => {
+    const persona = activePersonaSession();
+    if (persona?.presetId === "wechat-companion") healWechatPersonaBinding(persona.personaId);
+  });
+
+  const activeWechatSetup = computed(
+    () => weChatBubbleMode(wechatStatus(), activePersonaSession(), transcriptRows().length) !== undefined,
+  );
   let held: Screen = "starting";
   const screen = computed<Screen>(() => {
     const phase = sidecarPhase().name;
@@ -1645,7 +1602,9 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
     if (isDraftAhead()) return (held = "welcome");
     if (phase === "starting" || isSwitching() || !sessionState()) return (held = transcriptRows().length ? "transcript" : "starting");
     if (transcriptRows().length || isRunning()) return (held = "transcript");
-    return (held = hasModel() ? "welcome" : "connect");
+    if (!hasModel()) return (held = "connect");
+    if (activeWechatSetup()) return (held = "transcript");
+    return (held = "welcome");
   });
   /** What the pane has committed to present while a cold target settles underneath it. */
   const initialVisualScreen = untracked(screen);
@@ -1698,7 +1657,7 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
   const heroLayout = computed(() => platform.desktop && !compactLayout());
   /**
    * Single atomic Presentation Commit driving the entire stage:
-   * `HeaderBand`, `PaneVeil`, `TopChrome`, `PersonaHeader`, `WeChatPairingBanner`,
+   * `HeaderBand`, `PaneVeil`, `TopChrome`, `PersonaHeader`,
    * transcript presentation, `Waiting`, and `Composer`.
    */
   const presentation = computed(
@@ -3409,6 +3368,20 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
                     if (!surface.persona || !isActive()) return undefined;
                     return personaStreamForm();
                   };
+                  const surfaceWechatPersona = () => {
+                    if (!surface.persona) return undefined;
+                    const session = resolveSurfacePersonaSession(surface);
+                    return session?.presetId === "wechat-companion" ? session : undefined;
+                  };
+                  const onWechatFooterGrow = () => {
+                    queueMicrotask(() => {
+                      if (!untracked(isActive) || !untracked(bottomFollowing) || isDragging) return;
+                      inputAt = 0;
+                      lastUpwardInputAt = 0;
+                      if (reduceMotion()) scheduleEndSettle(2);
+                      else glideEndIntoPlace();
+                    });
+                  };
                   let mountedList: ListRef | undefined;
                   let mountedEnding: ViewRef | undefined;
                   if (motionTraceOn()) traceMotion(() => "list", { scroll: surface.scrollFeed });
@@ -3547,15 +3520,25 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
                           contentStyle={{
                             paddingLeft: platform.desktop ? 24 : Math.max(24, safeArea().left),
                             paddingRight: platform.desktop ? 24 : Math.max(24, safeArea().right),
-                            paddingTop: (platform.desktop
+                            paddingTop: platform.desktop
                               ? topVeilHeight(surface.persona) + (props?.topInset ?? 0)
-                              : topBarHeight() + (props?.topInset ?? 0) + (surface.persona ? personaHeaderClearance() : wallpaper() && !HEADER_BAND ? TRANSCRIPT_HEAD_FADE : 12)) +
-                              weChatPairingBannerClearance(wechatStatus(), surface.persona && daemonSessionOfId(surface.daemonId())?.presetId === "wechat-companion"),
+                              : topBarHeight() + (props?.topInset ?? 0) + (surface.persona ? personaHeaderClearance() : wallpaper() && !HEADER_BAND ? TRANSCRIPT_HEAD_FADE : 12),
                             paddingBottom: isActive() ? foot().end : surface.lastFootEnd,
                           }}
                           accessibilityLabel={isPresented() ? tr("Conversation", "对话") : undefined}
                           footer={
                             <View class="w-full">
+                              <If when={surfaceWechatPersona()}>
+                                {(wp) => (
+                                  <WeChatPairingBubble
+                                    persona={wp}
+                                    presence={surface.presence}
+                                    active={surfaceLayerActive}
+                                    rowCount={() => (isActive() ? transcriptRows().length : surface.frozenRows.length)}
+                                    onHeightChange={onWechatFooterGrow}
+                                  />
+                                )}
+                              </If>
                               <If when={streamForm()}>
                                 {(dialog) => <PersonaQuestionBubble request={dialog()} onAnswer={answerDialog} presence={surface.presence} shortcuts={isActive() && focusedPane() === "primary"} />}
                               </If>
@@ -3675,9 +3658,6 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
           onHoverChange={(on) => personaHeaderHovered.set(on)}
           drawer
         />
-      </If>
-      <If when={visualPersona() && (presentation().stage === "welcome" || presentation().readingShell)}>
-        <WeChatPairingBanner persona={visualPersonaSession} topInset={props?.topInset} />
       </If>
       {/* The composer's column: the spacers over and under it are where it stands (`hero`). */}
       <View

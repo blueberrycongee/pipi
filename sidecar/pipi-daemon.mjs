@@ -2585,7 +2585,7 @@ function validateAvatarContentType(header, format) {
   if (!accepted?.has(mime)) throw new Error(`the avatar URL returned ${mime || "an unknown content type"}, not the ${format.mime} image its bytes contain`);
 }
 
-const avatarFetch = proxiedFetch(process.env);
+const avatarFetch = proxiedFetch(process.env, { maxBodyBytes: MAX_AVATAR_BYTES + 65_536 });
 
 function networkErrorDetail(error) {
   const top = error?.message || String(error);
