@@ -23,10 +23,12 @@ export const createSheetView = signal<CreateSheetView>("browse");
 export const createChips = signal<string[]>([]);
 export const createQuery = signal("");
 export const createDraft = signal<CreateDraft | undefined>(undefined);
+export const createSheetIntent = signal<"group" | undefined>(undefined);
 /** Which configure sub-view is visible; leaving configure always folds it back to the summary. */
 export const createConfigSubView = signal<CreateConfigSubView>("main");
 
-export function openCreate(options: { presetId?: PresetId; name?: string; view?: CreateSheetView; chips?: string[] } = {}) {
+export function openCreate(options: { presetId?: PresetId; name?: string; view?: CreateSheetView; chips?: string[]; intent?: "group" } = {}) {
+  createSheetIntent.set(options.intent);
   const initialChips = Array.isArray(options.chips)
     ? [...new Set(options.chips.filter(Boolean))].slice(0, MAX_GROUP_MEMBERS)
     : [];
@@ -79,6 +81,7 @@ export function closeCreate() {
   createChips.set([]);
   createQuery.set("");
   createDraft.set(undefined);
+  createSheetIntent.set(undefined);
 }
 
 export function toggleChip(personaId: string) {

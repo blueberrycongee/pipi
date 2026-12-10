@@ -808,7 +808,7 @@ function Editor(props: { draft: TriggerDraft; saving: boolean; onChange: (draft:
         <If when={d().target === "persona"}>
           <View class="flex-row items-center gap-2 rounded-xl corner-squircle bg-muted/50 py-1.5 pl-3 pr-1.5">
             <Text class={`min-w-0 flex-1 ${uiType("xs")} text-muted-foreground`}>
-              {editing() ? tf("Rather not by hand? Ask {name} to change it", "不想手动调？直接让 {name} 帮你改", { name: owner().name }) : tf("Easier: tell {name} in a sentence", "更推荐直接和 {name} 说一句让 TA 建", { name: owner().name })}
+              {editing() ? tf("Rather not by hand? Ask {name} to change it", "不想手动调？直接让 {name} 帮你改", { name: owner().name }) : tf("Easier: tell {name} in a sentence", "也可以直接和 {name} 对话创建", { name: owner().name })}
             </Text>
             <BaseButton testID="automation-to-chat" onPress={toChat} class={`${uiHeight(24)} shrink-0 flex-row items-center gap-1 rounded-md corner-squircle px-2 ${PRESS} ${FOCUS_RING} hover:bg-accent`}>
               <Text class={`${uiType("xs")} font-medium text-foreground`}>{tr("Go to Chat", "去对话")}</Text>
@@ -1090,7 +1090,7 @@ function Editor(props: { draft: TriggerDraft; saving: boolean; onChange: (draft:
         </View>
       </Scroll>
 
-      <View class="flex-row items-center justify-end gap-2 px-6 pb-5 pt-3">
+      <View class="flex-row items-center justify-end gap-2 border-t-[0.5px] border-hairline px-6 pb-5 pt-3">
         <If when={props.onBack}>
           {(back) => <Button testID="automation-back" icon="chevronLeft" label={tr("Back", "返回")} variant="ghost" size="lg" onPress={back()} />}
         </If>

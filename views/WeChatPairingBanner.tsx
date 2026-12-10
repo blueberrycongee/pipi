@@ -10,7 +10,7 @@ import { Icon } from "../ui/Icon";
 import { keepLast, Presence } from "../ui/motion";
 import { FOCUS_RING, GLASS_REGULAR, PRESS } from "../ui/styles";
 import { uiIconSize, uiType } from "../ui/typography";
-import { openPersonaDrawerForWechatQr } from "./PersonaInfoDrawer";
+import { healWechatPersonaBinding, openPersonaDrawerForWechatQr } from "./PersonaInfoDrawer";
 
 export type WeChatPairingBannerMode = "pairing" | "connect";
 
@@ -39,6 +39,12 @@ export function WeChatPairingBanner(props: {
   const persona = () => (props.persona ? props.persona() : activePersonaSession());
   const liveMode = () => weChatPairingBannerMode(wechatStatus(), persona()?.presetId === "wechat-companion");
   const shownMode = keepLast(liveMode);
+
+  effect(() => {
+    const current = persona();
+    if (current?.presetId !== "wechat-companion") return;
+    healWechatPersonaBinding(current.personaId);
+  });
 
   let wasAwaitingPairing = untracked(() => liveMode() === "pairing");
   let lastPairedCount = untracked(() => wechatStatus().pairedCount ?? 0);

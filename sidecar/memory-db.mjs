@@ -1569,15 +1569,16 @@ function messageLikeCandidates(db, terms, filters, limit) {
   const where = messageWhere(filters);
   const params = [];
   const condition = likeCondition(["im.text"], terms, "or", params);
-  const sql = `SELECT im.indexed_rowid AS message_rowid, im.*, s.title AS session_title, s.persona_id, s.agent_id, s.cwd,
-              0.0 AS rank, NULL AS fts_snippet
+  const sql = `SELECT im.indexed_rowid AS message_rowid, im.*, 0.0 AS rank, NULL AS fts_snippet
        FROM (
-         SELECT rowid AS indexed_rowid, * FROM indexed_messages
-         ORDER BY at DESC
+         SELECT im.rowid AS indexed_rowid, im.*, s.title AS session_title, s.persona_id, s.agent_id, s.cwd
+         FROM indexed_messages im
+         LEFT JOIN indexed_sessions s ON s.session_id = im.session_id
+         WHERE ${where.sql}
+         ORDER BY im.at DESC
          LIMIT ${MESSAGE_LIKE_SCAN_LIMIT}
        ) im
-       LEFT JOIN indexed_sessions s ON s.session_id = im.session_id
-       WHERE ${where.sql} AND (${condition})
+       WHERE ${condition}
        ORDER BY im.at DESC
        LIMIT ?`;
   return prepareCached(db, sql)

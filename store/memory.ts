@@ -21,6 +21,7 @@ export interface MemoryBrowserState {
   filter: MemoryFilter;
   loading: boolean;
   loaded: boolean;
+  stale: boolean;
   error: string;
 }
 
@@ -34,6 +35,7 @@ const emptyBrowser = (personaId: string): MemoryBrowserState => ({
   filter: "all",
   loading: false,
   loaded: false,
+  stale: false,
   error: "",
 });
 
@@ -42,9 +44,15 @@ export const memorySummaries = signal<Record<string, MemorySummary>>({});
 /** The memory layer's one browser state; opening it for another Super Agent resets it. */
 export const memoryBrowser = signal<MemoryBrowserState>(emptyBrowser("default"));
 
+const memoryModalOpen = signal(false);
 const summaryRequests = new Map<string, Promise<void>>();
 let browserRequest = 0;
+let browserInvalidation = 0;
 let searchTimer: ReturnType<typeof setTimeout> | undefined;
+
+export function setMemoryModalOpen(open: boolean): void {
+  memoryModalOpen.set(open === true);
+}
 
 export const memoryIsPinned = (memory: MemoryRecord) => memory.pinned === true || Number(memory.pinned) === 1;
 export const memoryTitle = (memory: MemoryRecord) => memory.title.trim() || memory.content.split("\n")[0].trim() || tr("Untitled memory", "未命名记忆");
@@ -97,6 +105,7 @@ async function loadMemoryBrowser(): Promise<void> {
   const before = memoryBrowser();
   const personaId = before.personaId;
   const request = ++browserRequest;
+  const invalidationAtStart = browserInvalidation;
   memoryBrowser.set({ ...before, loading: true, error: "" });
   const list = backend().memoryList;
   if (!list) {
@@ -119,6 +128,7 @@ async function loadMemoryBrowser(): Promise<void> {
       stats: result.stats,
       loading: false,
       loaded: true,
+      stale: browserInvalidation !== invalidationAtStart,
       error: "",
     });
     rememberSummary(personaId, result);
@@ -274,10 +284,15 @@ export async function addMemory(content: string, pinned: boolean): Promise<Memor
 /** The daemon's lightweight write broadcast: an invalidation signal, not a per-persona sequence. */
 export function receiveMemoryChanged(event: MemoryChangedEvent): void {
   const personaId = event.personaId || "default";
+  browserInvalidation += 1;
   void ensureMemorySummary(personaId, { force: true });
   // A global row is visible in every persona, so already-loaded summaries invalidate together.
   for (const cached of Object.keys(memorySummaries())) {
     if (cached !== personaId) void ensureMemorySummary(cached, { force: true });
+  }
+  if (!memoryModalOpen()) {
+    memoryBrowser.set({ ...memoryBrowser(), stale: true });
+    return;
   }
   if (memoryBrowser().loaded) refreshMemoryBrowser();
 }
@@ -286,6 +301,8 @@ export function receiveMemoryChanged(event: MemoryChangedEvent): void {
 export function resetMemoryStoreForTest(): void {
   clearTimeout(searchTimer);
   browserRequest += 1;
+  browserInvalidation = 0;
+  memoryModalOpen.set(false);
   memorySummaries.set({});
   memoryBrowser.set(emptyBrowser("default"));
 }

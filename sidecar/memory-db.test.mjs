@@ -719,6 +719,29 @@ test("CJK message fallback searches only the bounded recent-message window", (t)
   assert.equal(result.results.some((hit) => hit.id === "cjk-new"), true, "the bounded fallback still finds recent CJK text");
 });
 
+test("CJK message fallback gives each persona its own bounded recent-message window", (t) => {
+  const { db } = openTestDb(t);
+  const insertSession = db.prepare("INSERT INTO indexed_sessions (session_id, persona_id, cwd) VALUES (?, ?, ?)");
+  insertSession.run("s-cjk-rare", "rare", "/repo/pipi");
+  insertSession.run("s-cjk-frequent", "frequent", "/repo/pipi");
+  const insert = db.prepare("INSERT INTO indexed_messages (id, session_id, role, text, at) VALUES (?, ?, 'user', ?, ?)");
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    insert.run("cjk-rare-old", "s-cjk-rare", "低频角色埋下的茉莉花茶线索", 1);
+    for (let index = 0; index < 5001; index++) insert.run(`cjk-frequent-${index}`, "s-cjk-frequent", `高频噪声 ${index}`, 10 + index);
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+
+  const result = searchMemory(db, "茉莉花茶", { personaId: "rare" });
+  const hit = result.results.find((row) => row.id === "cjk-rare-old");
+  assert.ok(hit, "the frequent persona's 5,001 newer messages must not starve the rare persona's older CJK recall");
+  assert.equal(hit.session_id, "s-cjk-rare");
+  assert.equal(hit.persona_id, "rare");
+});
+
 test("queryMemorySql allows read-only SQL and rejects writes, attaches and multi-statements", (t) => {
   const { db } = openTestDb(t);
   rememberMemory(db, { id: "sql-1", title: "SQL memory", content: "select delete drop are just words here" });

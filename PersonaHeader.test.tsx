@@ -44,13 +44,13 @@ const TRIGGERS = [
   trigger({ id: "t_other", name: "arXiv feed", target: { type: "persona", personaId: "researcher" }, source: { type: "schedule", everyMinutes: 60 } }),
 ];
 
-const launch = (extra: Record<string, string> = {}) => {
+const launch = (extra: Record<string, string> = {}, locale = "en-US") => {
   const now = Date.now();
   return open("./Harness.tsx", {
     width: 1180,
     height: 860,
     platform: "macos",
-    locale: "en-US",
+    locale,
     storage: {
       "harness.scenario": "welcome",
       "pipi.prefs.v1": "{}",
@@ -347,6 +347,105 @@ test("on an empty welcome the drawer's engine row and gear open the Super Agent'
   await app.keyboard.press("escape");
   await app.waitUntil(() => app.count("id:persona-panel") === 0);
 });
+
+test("settings keeps the close button level with a single-engine badge", async () => {
+  const app = await launch({ "harness.agents": JSON.stringify(["pi"]) });
+  await app.waitFor("id:sidebar-pip");
+  await app.press("id:sidebar-pip");
+  await app.waitFor("text:Hey, I'm Pip.");
+  await app.keyboard.press("mod+shift+i");
+  await app.waitFor("id:persona-info-drawer-docked");
+  await app.press("id:persona-drawer-settings");
+  await app.waitFor("id:persona-settings-modal");
+  await app.waitFor("id:persona-run-engine-single");
+
+  const badge = app.layout("id:persona-run-engine-single")!;
+  const close = app.layout("id:persona-panel-close")!;
+  const host = app.layout("id:persona-engine-panel-host")!;
+  expect(app.count("id:persona-run-engine-pills")).toBe(0);
+  expect(app.count("id:persona-run-engine-picker-toggle")).toBe(0);
+  expect(Math.round(badge.height)).toBe(32);
+  expect(Math.abs(close.y + close.height / 2 - (badge.y + badge.height / 2))).toBeLessThanOrEqual(1);
+  expect(badge.x + badge.width).toBeLessThan(close.x);
+  expect(close.x + close.width).toBeLessThanOrEqual(host.x + host.width + 1);
+
+  await app.press("id:persona-panel-close");
+  await app.waitUntil(() => app.count("id:persona-settings-modal") === 0);
+}, 30000);
+
+test("settings with ten engines keeps the identity wing pure and the 7+ engine picker inside the right wing", async () => {
+  const ids = ["pi", "claude", "codex", "devin", "cursor", "opencode", "gemini", "copilot", "grok", "goose"];
+  const app = await launch({ "harness.agents": JSON.stringify(ids) });
+  await app.waitFor("id:sidebar-persona-researcher");
+  await app.press("id:sidebar-persona-researcher");
+  await app.waitFor("text:Hey, I'm Researcher.");
+  await app.keyboard.press("mod+shift+i");
+  await app.waitFor("id:persona-info-drawer-docked");
+  await app.press("id:persona-drawer-settings");
+  await app.waitFor("id:persona-settings-modal");
+  await app.waitFor("id:persona-run-engine-picker-toggle");
+
+  const box = (id: string) => app.layout(`id:${id}`)!;
+  const bottom = (id: string) => box(id).y + box(id).height;
+  const panel = box("persona-panel");
+  const layer = box("persona-settings-modal");
+  const identity = box("persona-avatar-picker");
+  const host = box("persona-engine-panel-host");
+  const toggle = box("persona-run-engine-picker-toggle");
+  const close = box("persona-panel-close");
+  expect(panel.width).toBe(661);
+  expect(identity.width).toBe(320);
+  expect(host.width).toBe(340);
+  expect(app.count("id:persona-engine-picker")).toBe(0);
+  expect(app.count("id:persona-run-engine-chips")).toBe(0);
+  expect(app.count("id:persona-avatar-picker >> id:persona-run-engine-selector")).toBe(0);
+  expect(app.count("id:persona-avatar-picker >> id:persona-run-engine-pi")).toBe(0);
+  expect(app.count("id:persona-run-engine-single")).toBe(0);
+  expect(app.count("id:persona-run-engine-pills")).toBe(0);
+  expect(app.count("id:persona-engine-panel-host >> id:persona-run-engine-picker-toggle")).toBe(1);
+  expect(Math.round(toggle.height)).toBe(36);
+  expect(Math.abs(close.y + close.height / 2 - (toggle.y + toggle.height / 2))).toBeLessThanOrEqual(1);
+  expect(toggle.x + toggle.width).toBeLessThan(close.x);
+  expect(close.x + close.width).toBeLessThanOrEqual(host.x + host.width + 1);
+  expect(bottom("persona-panel")).toBeLessThanOrEqual(layer.y + layer.height + 1);
+  expect(bottom("persona-engine-panel-host")).toBeLessThanOrEqual(bottom("persona-panel") + 1);
+  expect(bottom("persona-delete-button")).toBeLessThanOrEqual(bottom("persona-panel") + 1);
+  expect(Math.abs(bottom("persona-delete-button") - (bottom("persona-avatar-picker") - 16))).toBeLessThanOrEqual(2);
+
+  await app.press("id:persona-run-engine-picker-toggle");
+  await app.waitFor("id:persona-run-engine-picker-grid");
+  for (const id of ids) expect(app.count(`id:persona-run-engine-option-${id}`)).toBe(1);
+  const grid = box("persona-run-engine-picker-grid");
+  const controls = box("persona-run-model-controls");
+  expect(grid.y + grid.height).toBeLessThanOrEqual(controls.y + 1);
+  expect(controls.y + controls.height).toBeLessThanOrEqual(bottom("persona-engine-panel-host") + 1);
+  expect(bottom("persona-engine-panel-host")).toBeLessThanOrEqual(bottom("persona-panel") + 1);
+
+  await app.press("id:persona-panel-close");
+  await app.waitUntil(() => app.count("id:persona-settings-modal") === 0);
+}, 30000);
+
+test("the split persona popover footer carries the shared rules and memory doors", async () => {
+  const app = await launch({ "harness.scenario": "stream" }, "zh-Hans-CN");
+  await app.waitFor("id:sidebar-pip");
+  await app.dragAndHold("id:sidebar-pip", { x: 820, y: 160 });
+  await app.waitFor("id:split-drop-right");
+  await app.drop();
+  await app.waitFor("id:split-pane");
+  await app.waitFor("id:split-composer-input");
+  await app.type("id:split-composer-input", "hello split persona");
+  await app.press("id:split-send");
+  await app.waitFor("id:split-pane >> id:persona-header-capsule", { timeout: 10_000 });
+
+  await app.press("id:split-pane >> id:persona-header-capsule");
+  await app.waitFor("id:persona-panel-footer");
+  expect(app.count("id:persona-open-persona-md >> text:人设与规则")).toBe(1);
+  expect(app.count("id:persona-open-memory >> text:记忆")).toBe(1);
+
+  await app.press("id:persona-open-memory");
+  await app.waitFor("id:persona-memory-modal", { timeout: 10_000 });
+  expect(app.count("id:persona-panel")).toBe(0);
+}, 30000);
 
 const settingsOpen = (app: Launched) => app.count("id:settings-nav-agents") > 0;
 

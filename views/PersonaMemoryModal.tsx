@@ -12,6 +12,7 @@ import {
   memoryTitle,
   prepareMemoryBrowser,
   setMemoryFilter,
+  setMemoryModalOpen,
   setMemoryQuery,
   toggleMemoryPinned,
   type MemoryFilter,
@@ -71,6 +72,7 @@ function MemoryCard(props: { memory: MemoryRecord }) {
   const memory = () => props.memory;
   const pinned = () => memoryIsPinned(memory());
   const title = () => memoryTitle(memory());
+  const bodyText = () => memory().content.trim();
   const updatedAt = () => memory().updated_at || memory().created_at || Date.now();
   const projectPath = () => (memory().scope === "project" ? memory().project : undefined);
   const pinLabel = () => (pinned() ? tr("Unpin memory", "取消置顶记忆") : tr("Pin memory", "置顶记忆"));
@@ -114,7 +116,9 @@ function MemoryCard(props: { memory: MemoryRecord }) {
           />
         </View>
       </View>
-      <Text class={`mt-1 ${uiType("xs")} leading-relaxed text-muted-foreground ${expanded() ? "" : "line-clamp-3"}`}>{memory().content}</Text>
+      <If when={bodyText().length > 0 && bodyText() !== title()}>
+        <Text class={`mt-1 ${uiType("xs")} leading-relaxed text-muted-foreground ${expanded() ? "" : "line-clamp-3"}`}>{bodyText()}</Text>
+      </If>
       <View class="mt-1.5 flex-row items-center gap-1.5">
         <Text class={`${uiType("2xs")} text-subtle`}>{memoryAge(updatedAt())}</Text>
         <If when={projectPath()}>
@@ -138,7 +142,9 @@ export function PersonaMemoryModal() {
   const state = memoryBrowser;
 
   effect(() => {
-    if (!isPersonaMemoryOpen()) return;
+    const open = isPersonaMemoryOpen();
+    setMemoryModalOpen(open);
+    if (!open) return;
     const personaId = personaMemoryPersonaId();
     untracked(() => {
       shownPersonaId.set(personaId);

@@ -47,6 +47,13 @@ import { createSmsThrowSurface, launchSmsThrow, noteThrowFootEnd, noteThrowScrol
 const MENTION_RE = /@([^\s@]{1,48})/g;
 const GROUP_CLUSTER_MS = 5 * 60_000;
 
+export const groupDrawerOpen = signal(false);
+
+export function toggleGroupDrawerHere() {
+  if (currentView().name !== "group") return;
+  groupDrawerOpen.set(!untracked(groupDrawerOpen));
+}
+
 type PersonaLike = DaemonSession & { personaId: string };
 type GroupMemberLike = Pick<DaemonSession, "title" | "avatar" | "coat"> & { personaId: string };
 
@@ -536,7 +543,8 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
     frozenMessages = live;
     return live;
   });
-  const drawerOpen = signal(false);
+  const splitDrawerOpen = signal(false);
+  const drawerOpen = splitPane ? splitDrawerOpen : groupDrawerOpen;
   const paneWidth = signal(0);
   const paneHeight = signal(0);
   const composerHeight = signal(0);
@@ -726,7 +734,10 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
     cleanup(keymap.bind("escape", () => composerStore.requestFocus(), { when: "always" }));
   });
 
-  const toggleDrawer = () => drawerOpen.set(!untracked(drawerOpen));
+  const toggleDrawer = () => {
+    if (splitPane) drawerOpen.set(!untracked(drawerOpen));
+    else toggleGroupDrawerHere();
+  };
   effect(() => {
     cleanup(keymap.bind("mod+shift+i", toggleDrawer));
   });
@@ -734,7 +745,10 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
     if (!drawerOpen() || docked()) return;
     cleanup(keymap.bind("escape", () => drawerOpen.set(false), { when: "always" }));
   });
-  cleanup(() => composerText.set(""));
+  cleanup(() => {
+    composerText.set("");
+    if (!splitPane) groupDrawerOpen.set(false);
+  });
 
   const openMenu = (position: { x: number; y: number }) => {
     const current = untracked(group);

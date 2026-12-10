@@ -75,11 +75,11 @@ test("Automations has no tab, no sidebar row and no shortcut of its own: nothing
   // Nothing of the layer or the drawer exists until first asked for.
   expect(app.count("id:automation-modal")).toBe(0);
   expect(app.count("id:persona-info-drawer")).toBe(0);
-  // The sidebar's top is New session alone; its footer has Settings and the intentional GitHub link.
+  // The sidebar's top is New session alone; its footer has Settings and the quiet Command palette button.
   expect(app.count("id:sidebar-automations")).toBe(0);
   expect(app.count("id:sidebar-new-session")).toBe(1);
   expect(app.count("label:Settings")).toBe(1);
-  expect(app.count("label:pipi on GitHub")).toBe(1);
+  expect(app.count("label:Command palette")).toBe(1);
   // A single restored tab has no count badge.
   expect(app.count("id:session-pill")).toBe(1);
   expect(app.count("id:session-pill-tab-count")).toBe(0);

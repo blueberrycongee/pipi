@@ -22,6 +22,7 @@ const TOOL_ICONS: Record<string, IconName> = {
   grep: "search",
   find: "search",
   ls: "folder",
+  memory: "sparkle",
   agents_list: "agents",
   sessions_list: "agents",
   session_start: "agents",
@@ -270,20 +271,13 @@ export function hasInlinePrompt() {
   return !!dialog && currentView().name === "chat" && dialog.method !== "editor" && dialog.method !== "form";
 }
 
-/** Native macOS 26 Liquid Glass for the floating prompt tray above Composer, frosted blur on Windows, solid on Linux. */
+/** Native macOS 26 Liquid Glass for the floating prompt card above Composer, frosted blur on Windows, no platform blur on Linux. */
 const PROMPT_GLASS: ViewStyle | undefined =
   platform.os === "macos"
     ? GLASS_REGULAR
     : platform.os === "windows"
       ? { backdropFilter: GLASS_REGULAR.backdropFilter }
       : undefined;
-
-const PROMPT_SURFACE =
-  platform.os === "linux"
-    ? "bg-card"
-    : platform.os === "macos"
-      ? "bg-card/48 dark:bg-card/46"
-      : "bg-card/82 dark:bg-card/76";
 
 const DIALOG_PANEL_TINT = platform.os === "macos" ? "bg-popover/48 dark:bg-popover/46" : "";
 
@@ -321,7 +315,8 @@ export function ExtensionPrompt() {
         <View
           role="region"
           accessibilityLabel={tr("Confirmation prompt", "确认提示")}
-          class={`mx-4 -mb-2 gap-2.5 overflow-hidden rounded-t-2xl corner-squircle border-[0.5px] border-b-0 border-hairline ${PROMPT_SURFACE} p-3.5`}
+          testID="extension-prompt"
+          class="mx-4 mb-2 gap-2.5 overflow-hidden rounded-2xl corner-squircle border-[0.5px] border-hairline bg-card/96 shadow-popover dark:bg-popover/92 p-3.5"
           style={glassDuringResize(PROMPT_GLASS)}
         >
         <If when={of("confirm")}>
@@ -506,6 +501,11 @@ export function ExtensionDialog() {
     const dialog = pendingDialog();
     return dialog?.method === method ? (dialog as Extract<typeof dialog, { method: M }>) : undefined;
   };
+  const queueCount = () => (
+    <If when={pendingDialogCount() > 1}>
+      <Text class={`shrink-0 tabular-nums ${uiType("xs")} text-subtle`}>{`1 / ${pendingDialogCount()}`}</Text>
+    </If>
+  );
   const modalContent = (touch: boolean) => (
     <View class="gap-4">
       <If when={of("confirm")}>
@@ -515,9 +515,10 @@ export function ExtensionDialog() {
             <View class="gap-4">
               <View class="flex-row items-center gap-2">
                 <Icon name={info().icon} tone={info().isPermission ? "brand-text" : "muted-foreground"} />
-                <Text class={`flex-1 ${touch ? "text-lg" : uiType("lg")} font-semibold text-foreground`} role="header">
+                <Text class={`min-w-0 flex-1 ${touch ? "text-lg" : uiType("lg")} font-semibold text-foreground`} role="header">
                   {info().heading}
                 </Text>
+                {queueCount()}
               </View>
               <ConfirmBody detail={info().detail} />
               <View class={`flex-row gap-2 ${touch ? "" : "justify-end"}`}>
@@ -548,23 +549,28 @@ export function ExtensionDialog() {
       <If when={of("select")}>
         {(dialog) => (
           <View class="gap-3">
-            <Text class={`${touch ? "text-lg" : uiType("lg")} font-semibold text-foreground`} role="header">
-              {dialog().title}
-            </Text>
-            <View class="-mx-2 gap-0.5">
-              <Each of={dialog().options} key="index">
-                {(option) => (
-                  <BaseButton
-                    onPress={() => {
-                      hapticSelection();
-                      answerDialog(dialog().id, { value: option() });
-                    }}
-                    class={`${touch ? "min-h-12 rounded-xl px-3 py-2.5" : `${uiMinHeight(32)} rounded-md px-2 py-1.5`} flex-row items-center corner-squircle ${PRESS} hover:bg-accent focus:bg-accent active:bg-accent`}
-                  >
-                    <Text class={`${touch ? "text-md" : uiType("base")} text-foreground`}>{option()}</Text>
-                  </BaseButton>
-                )}
-              </Each>
+            <View class="flex-row items-center gap-2">
+              <Text class={`min-w-0 flex-1 ${touch ? "text-lg" : uiType("lg")} font-semibold text-foreground`} role="header">
+                {dialog().title}
+              </Text>
+              {queueCount()}
+            </View>
+            <View testID="extension-dialog-options" class="-mx-2">
+              <Scroll class="max-h-72" contentClass="gap-1.5">
+                <Each of={dialog().options} key="index">
+                  {(option) => (
+                    <BaseButton
+                      onPress={() => {
+                        hapticSelection();
+                        answerDialog(dialog().id, { value: option() });
+                      }}
+                      class={`${touch ? "min-h-12 rounded-xl px-3 py-2.5" : `${uiMinHeight(32)} rounded-md px-2 py-1.5`} flex-row items-center corner-squircle ${PRESS} hover:bg-accent focus:bg-accent active:bg-accent`}
+                    >
+                      <Text class={`${touch ? "text-md" : uiType("base")} text-foreground`}>{option()}</Text>
+                    </BaseButton>
+                  )}
+                </Each>
+              </Scroll>
             </View>
           </View>
         )}
@@ -572,9 +578,12 @@ export function ExtensionDialog() {
       <If when={of("input")}>
         {(dialog) => (
           <View class="gap-4">
-            <Text class={`${touch ? "text-lg" : uiType("lg")} font-semibold text-foreground`} role="header">
-              {dialog().title}
-            </Text>
+            <View class="flex-row items-center gap-2">
+              <Text class={`min-w-0 flex-1 ${touch ? "text-lg" : uiType("lg")} font-semibold text-foreground`} role="header">
+                {dialog().title}
+              </Text>
+              {queueCount()}
+            </View>
             <TextField value={text()} onChange={(value) => text.set(value)} onSubmit={submit} placeholder={dialog().placeholder} label={dialog().title} autoFocus={!touch} />
             <View class={`flex-row gap-2 ${touch ? "" : "justify-end"}`}>
               <Button label={tr("Cancel", "取消")} size="lg" onPress={cancelPendingDialog} class={touch ? "flex-1" : undefined} />
@@ -586,9 +595,12 @@ export function ExtensionDialog() {
       <If when={of("editor")}>
         {(dialog) => (
           <View class="gap-4">
-            <Text class={`${touch ? "text-lg" : uiType("lg")} font-semibold text-foreground`} role="header">
-              {dialog().title}
-            </Text>
+            <View class="flex-row items-center gap-2">
+              <Text class={`min-w-0 flex-1 ${touch ? "text-lg" : uiType("lg")} font-semibold text-foreground`} role="header">
+                {dialog().title}
+              </Text>
+              {queueCount()}
+            </View>
             <Input
               multiline
               autoFocus={!touch}
@@ -628,94 +640,16 @@ export function ExtensionDialog() {
   }
 
   return (
-    <FloatingLayer open={modalOpen()} onClose={cancelPendingDialog} closeLabel={tr("Close", "关闭")} panelClass={`w-full max-w-110 ${DIALOG_PANEL_TINT}`}>
+    <FloatingLayer
+      open={modalOpen()}
+      onClose={cancelPendingDialog}
+      closeLabel={tr("Close", "关闭")}
+      panelClass={`w-full max-w-110 ${DIALOG_PANEL_TINT}`}
+      testID="extension-dialog"
+    >
       <View class="gap-4 p-5">
-        <If when={of("form")}>
-          {(dialog) => <QuestionForm request={dialog()} onAnswer={answerDialog} />}
-        </If>
-        <If when={of("confirm")}>
-          {(dialog) => {
-            const info = () => describeConfirm(dialog().title, dialog().message);
-            return (
-              <View class="gap-4">
-                <View class="flex-row items-center gap-2">
-                  <Icon name={info().icon} tone={info().isPermission ? "brand-text" : "muted-foreground"} />
-                  <Text class={`flex-1 ${uiType("lg")} font-semibold text-foreground`} role="header">
-                    {info().heading}
-                  </Text>
-                </View>
-                <ConfirmBody detail={info().detail} />
-                <View class="flex-row justify-end gap-2">
-                  <Button
-                    label={info().isPermission ? tr("Deny", "拒绝") : tr("Cancel", "取消")}
-                    size="lg"
-                    onPress={() => answerDialog(dialog().id, { confirmed: false })}
-                  />
-                  <Button
-                    label={info().isPermission ? tr("Allow", "允许") : tr("Confirm", "确认")}
-                    variant="primary"
-                    size="lg"
-                    onPress={() => answerDialog(dialog().id, { confirmed: true })}
-                  />
-                </View>
-              </View>
-            );
-          }}
-        </If>
-        <If when={of("select")}>
-          {(dialog) => (
-            <View class="gap-3">
-              <Text class={`${uiType("lg")} font-semibold text-foreground`} role="header">
-                {dialog().title}
-              </Text>
-              <View class="-mx-2 gap-0.5">
-                <Each of={dialog().options} key="index">
-                  {(option) => (
-                    <BaseButton onPress={() => answerDialog(dialog().id, { value: option() })} class={`${uiMinHeight(32)} flex-row items-center rounded-md corner-squircle px-2 py-1.5 ${PRESS} hover:bg-accent focus:bg-accent active:bg-accent`}>
-                      <Text class={`${uiType("base")} text-foreground`}>{option()}</Text>
-                    </BaseButton>
-                  )}
-                </Each>
-              </View>
-            </View>
-          )}
-        </If>
-        <If when={of("input")}>
-          {(dialog) => (
-            <View class="gap-4">
-              <Text class={`${uiType("lg")} font-semibold text-foreground`} role="header">
-                {dialog().title}
-              </Text>
-              <TextField value={text()} onChange={(value) => text.set(value)} onSubmit={submit} placeholder={dialog().placeholder} label={dialog().title} autoFocus />
-              <View class="flex-row justify-end gap-2">
-                <Button label={tr("Cancel", "取消")} size="lg" onPress={cancelPendingDialog} />
-                <Button label={tr("Submit", "提交")} variant="primary" size="lg" onPress={submit} />
-              </View>
-            </View>
-          )}
-        </If>
-        <If when={of("editor")}>
-          {(dialog) => (
-            <View class="gap-4">
-              <Text class={`${uiType("lg")} font-semibold text-foreground`} role="header">
-                {dialog().title}
-              </Text>
-              <Input
-                multiline
-                autoFocus
-                scrollbar={false}
-                value={text()}
-                onChange={({ value }) => text.set(value)}
-                accessibilityLabel={dialog().title}
-                class={`h-56 rounded-lg corner-squircle p-2.5 font-mono ${uiType("sm")} text-foreground caret-brand ${FIELD_SURFACE}`}
-              />
-              <View class="flex-row justify-end gap-2">
-                <Button label={tr("Cancel", "取消")} size="lg" onPress={cancelPendingDialog} />
-                <Button label={tr("Save", "保存")} variant="primary" size="lg" onPress={submit} />
-              </View>
-            </View>
-          )}
-        </If>
+        <If when={of("form")}>{(dialog) => <QuestionForm request={dialog()} onAnswer={answerDialog} />}</If>
+        {modalContent(false)}
       </View>
     </FloatingLayer>
   );

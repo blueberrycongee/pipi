@@ -1,4 +1,4 @@
-import { computed, keymap, platform, signal, Text, View } from "nsh";
+import { cleanup, computed, effect, keymap, platform, signal, Text, View } from "nsh";
 import { Command, type CommandItem } from "nsh/base";
 import { runtimeModeRank } from "../agents/catalog";
 import type { RuntimeMode } from "../agents/types";
@@ -42,6 +42,7 @@ import {
   isPersonaSession,
   groupIdFromBoardId,
   openLocalFile,
+  openPersonaMemory,
   openWorkspace,
   personalAgentIds,
   personalAgents,
@@ -97,6 +98,7 @@ import { togglePersonaDrawerHere } from "./PersonaInfoDrawer";
 import { openCreate } from "./create-sheet";
 import { openPersonaPanel } from "./PersonaSettingsModal";
 import { GroupAvatar, type GroupMemberRef } from "./GroupAvatar";
+import { groupDrawerOpen, toggleGroupDrawerHere } from "./GroupChat";
 import { PersonaAvatar } from "./PersonaAvatar";
 
 interface Action extends CommandItem {
@@ -327,18 +329,26 @@ export function Palette() {
         group: contextGroup,
         keywords: ["super agent", "panel", "drawer", "info", "automations", "persona", "面板", "信息", "自动化"],
         shortcut: "mod+shift+i",
-        icon: "bolt",
+        icon: "info",
         checked: personaDrawerOpen(),
         run: togglePersonaDrawerHere,
       });
       pin({
         id: "persona-open-persona-md",
-        label: tr("Open PERSONA.md", "打开 PERSONA.md"),
+        label: tr("Persona & rules", "人设与规则"),
         group: contextGroup,
-        keywords: ["persona", "identity", "super agent", "md", "打开"],
+        keywords: ["persona", "identity", "super agent", "md", "PERSONA.md", "打开", "人设", "规则"],
         icon: "file",
         disabled: !activePersonaSession()?.cwd,
         run: () => openActivePersonaFile("PERSONA.md"),
+      });
+      pin({
+        id: "persona-memory",
+        label: tr("Memory", "记忆"),
+        group: contextGroup,
+        keywords: ["memory", "memories", "remember", "pin", "记忆", "置顶"],
+        icon: "sparkle",
+        run: () => openPersonaMemory(personaId),
       });
       pin({
         id: "persona-new-automation",
@@ -356,6 +366,30 @@ export function Palette() {
         icon: "chip",
         run: openPersonaPanel,
       });
+    } else if (view.name === "group") {
+      const groupId = view.groupId;
+      const group = groups().find((candidate) => candidate.id === groupId);
+      if (group) {
+        pin({
+          id: "group-drawer",
+          label: tr("Group Info", "群聊信息"),
+          group: contextGroup,
+          keywords: ["group", "info", "panel", "drawer", "members", "群聊", "信息", "成员"],
+          shortcut: "mod+shift+i",
+          icon: "info",
+          checked: groupDrawerOpen(),
+          run: toggleGroupDrawerHere,
+        });
+        pin({
+          id: "group-open-split",
+          label: tr("Open in Split", "在分屏中打开"),
+          group: contextGroup,
+          keywords: ["open", "split", "group", "打开", "分屏", "群聊"],
+          shortcut: "mod+enter",
+          icon: "splitRight",
+          run: () => openSplit({ kind: "group", groupId, title: group.name }, "right"),
+        });
+      }
     } else if (view.name === "chat" && !isPersonaSession() && gitWorkspaceInfo().isGitRepo) {
       pin({
         id: "worktree-new",
@@ -408,7 +442,7 @@ export function Palette() {
           {
             id: `group:${group.id}`,
             label: group.name,
-            group: tr("Super Agents", "Super Agents"),
+            group: tr("Super Agents", "Super Agent"),
             keywords: [group.id, group.name, "group", "super agent", "群聊", "群组"],
             icon: "agents",
             checked: view.name === "group" && view.groupId === group.id,
@@ -426,8 +460,8 @@ export function Palette() {
         {
           id: `super-agent:${boardId}`,
           label: title,
-          group: tr("Super Agents", "Super Agents"),
-          keywords: [boardId, title, persona?.description ?? "", "super agent", "persona", "智能体", "屁屁设计师"],
+          group: tr("Super Agents", "Super Agent"),
+          keywords: [boardId, title, persona?.description ?? "", "super agent", "persona", "智能体"],
           icon: "agents",
           checked: boardId === activePersonaId(),
           personaMark: { avatar: persona?.avatar, coat: personaCoatOf(persona), working, unread },
@@ -486,7 +520,7 @@ export function Palette() {
         icon: "plus",
         run: () => {
           setPaletteOpen(false);
-          openCreate();
+          openCreate({ view: "configure" });
         },
       },
       {
@@ -497,7 +531,7 @@ export function Palette() {
         icon: "agents",
         run: () => {
           setPaletteOpen(false);
-          openCreate();
+          openCreate({ intent: "group" });
         },
       },
       {
@@ -591,11 +625,11 @@ export function Palette() {
         ? [
             {
               id: "persona-drawer",
-              label: tr("Super Agent Panel", "Super Agent 面板"),
+              label: tr("Info Panel", "信息面板"),
               group: agentsGroup,
-              keywords: ["super agent", "panel", "drawer", "automations", "persona", "面板", "自动化", "智能体"],
+              keywords: ["super agent", "panel", "drawer", "info", "automations", "persona", "面板", "信息", "自动化", "智能体"],
               shortcut: "mod+shift+i",
-              icon: "bolt" as const,
+              icon: "info" as const,
               checked: personaDrawerOpen(),
               run: togglePersonaDrawerHere,
             },
@@ -627,9 +661,9 @@ export function Palette() {
           run: () => void openWorkspace(cwd),
         };
       }),
-      { id: "theme-light", label: tr("Theme: Light", "主题：浅色"), group: appearanceGroup, keywords: ["theme", "light", "appearance", "主题", "浅色"], icon: "image", checked: appearance() === "light", run: () => setAppearance("light") },
-      { id: "theme-dark", label: tr("Theme: Dark", "主题：深色"), group: appearanceGroup, keywords: ["theme", "dark", "appearance", "主题", "深色"], icon: "image", checked: appearance() === "dark", run: () => setAppearance("dark") },
-      { id: "theme-system", label: tr("Theme: System", "主题：跟随系统"), group: appearanceGroup, keywords: ["theme", "system", "appearance", "主题", "系统"], icon: "image", checked: appearance() === "system", run: () => setAppearance("system") },
+      { id: "theme-light", label: tr("Theme: Light", "主题：浅色"), group: appearanceGroup, keywords: ["theme", "light", "appearance", "主题", "浅色"], icon: "sliders", checked: appearance() === "light", run: () => setAppearance("light") },
+      { id: "theme-dark", label: tr("Theme: Dark", "主题：深色"), group: appearanceGroup, keywords: ["theme", "dark", "appearance", "主题", "深色"], icon: "sliders", checked: appearance() === "dark", run: () => setAppearance("dark") },
+      { id: "theme-system", label: tr("Theme: System", "主题：跟随系统"), group: appearanceGroup, keywords: ["theme", "system", "appearance", "主题", "系统"], icon: "sliders", checked: appearance() === "system", run: () => setAppearance("system") },
       { id: "font-increase", label: tr("Font Size: Increase", "字号：增大"), group: appearanceGroup, keywords: ["font", "size", "increase", "larger", "字号", "增大"], icon: "plus", run: () => adjustFontSizes(1) },
       { id: "font-decrease", label: tr("Font Size: Decrease", "字号：减小"), group: appearanceGroup, keywords: ["font", "size", "decrease", "smaller", "字号", "减小"], icon: "minus", run: () => adjustFontSizes(-1) },
       { id: "font-reset", label: tr("Font Size: Reset", "字号：重置"), group: appearanceGroup, keywords: ["font", "size", "reset", "default", "字号", "重置"], icon: "refresh", run: resetFontSizes },
@@ -639,7 +673,7 @@ export function Palette() {
           label: tf("Thinking: {label}", "思考深度：{label}", {"label": thinkingText(level).label}),
           group: tr("Thinking", "思考深度"),
           keywords: ["thinking", level],
-          icon: "bolt",
+          icon: "thinking",
           checked: level === sessionState()?.thinkingLevel,
           run: () => void chooseThinkingLevel(level),
         }),
@@ -780,7 +814,11 @@ export function Palette() {
     ];
   });
   const byId = computed(() => new Map(actions().map((action) => [action.id, action])));
-  const close = () => setPaletteOpen(false);
+  const close = () => {
+    setPaletteOpen(false);
+    query.set("");
+    highlighted.set(null);
+  };
   const execute = (action: Action | undefined, inSplit = false) => {
     if (!action || action.disabled) return;
     close();
@@ -792,7 +830,15 @@ export function Palette() {
     const id = highlighted() ?? actions().find((action) => !action.disabled)?.id;
     execute(id ? byId().get(id) : undefined, true);
   };
-  keymap.bind("mod+enter", openHighlightedInSplit, { when: "always" });
+  effect(() => {
+    if (!isPaletteOpen()) return;
+    cleanup(keymap.bind("mod+enter", openHighlightedInSplit, { when: "always" }));
+  });
+  effect(() => {
+    if (isPaletteOpen()) return;
+    query.set("");
+    highlighted.set(null);
+  });
 
   return (
     <FloatingLayer
@@ -831,7 +877,7 @@ export function Palette() {
           const mark = action?.personaMark;
           const groupMark = action?.groupMark;
           return (
-            <View class="flex-1 flex-row items-center gap-2.5">
+            <View testID={`palette-row-${entry.id.replace(/[^A-Za-z0-9_-]/g, "-")}`} class="flex-1 flex-row items-center gap-2.5">
               {mark ? (
                 <View class="relative size-5 shrink-0 items-center justify-center">
                   <View class="size-5 items-center justify-center overflow-hidden rounded-full">
@@ -855,7 +901,7 @@ export function Palette() {
               )}
               <Text class={`flex-1 truncate ${uiType("base")} text-foreground`}>{entry.label}</Text>
               {entry.checked ? <Icon name="check" size={14} tone="brand-text" /> : null}
-              {action?.split ? <Text class={`${uiType("xs")} text-subtle`}>⌘↵</Text> : entry.shortcutLabel ? <Text class={`${uiType("xs")} text-subtle`}>{entry.shortcutLabel}</Text> : null}
+              {action?.split && highlighted() === entry.id ? <Text class={`${uiType("xs")} text-subtle`}>⌘↵</Text> : entry.shortcutLabel ? <Text class={`${uiType("xs")} text-subtle`}>{entry.shortcutLabel}</Text> : null}
             </View>
           );
         }}

@@ -46,6 +46,7 @@ import {
   createConfigSubView,
   createDraft,
   createQuery,
+  createSheetIntent,
   createSheetOpen,
   createSheetView,
   removeChip,
@@ -174,16 +175,15 @@ export function CreateSheet() {
     return collision ? undefined : { id: "__typed", kind: "blank", name, blurb: tr("New Super Agent", "新建 Super Agent") };
   });
 
+  const groupIntent = () => createSheetIntent() === "group";
+  const startRow = computed<Row>(() =>
+    typedRow() ?? { id: "blank", kind: "blank", name: tr("Blank Super Agent", "空白 Super Agent"), blurb: tr("Start from scratch", "从零开始") },
+  );
+  const creationRows = computed<Row[]>(() => (chips().length === 0 ? [startRow(), ...filtered().presets] : []));
   const visibleRows = computed(() => {
-    const list: Row[] = [];
-    if (chips().length === 0) {
-      const typed = typedRow();
-      if (typed) list.push(typed);
-      else list.push({ id: "blank", kind: "blank", name: tr("Blank Super Agent", "空白 Super Agent"), blurb: tr("Start from scratch", "从零开始") });
-      list.push(...filtered().presets);
-    }
-    list.push(...filtered().agents);
-    return list;
+    const creations = creationRows();
+    const agentList = filtered().agents;
+    return groupIntent() ? [...agentList, ...creations] : [...creations, ...agentList];
   });
   const focusedRow = computed(() => {
     const list = visibleRows();
@@ -497,7 +497,13 @@ export function CreateSheet() {
           testID="create-recipient-input"
           autoFocus
           value={query()}
-          placeholder={chips().length ? tr("Add another", "再加一位…") : tr("Name or search", "输入名字，或搜索")}
+          placeholder={
+            chips().length
+              ? tr("Add another", "再加一位…")
+              : groupIntent()
+                ? tr("Pick 2+ members to start a group…", "选择 2 位以上成员创建群聊…")
+                : tr("Name or search", "输入名字，或搜索")
+          }
           accessibilityLabel={tr("To", "参与者")}
           onChange={({ value }) => {
             query.set(value);
@@ -573,26 +579,23 @@ export function CreateSheet() {
   };
 
   const browseList = () => {
-    const list = visibleRows();
     const showBlankGroup = chips().length === 0;
-    return (
-      <Scroll testID="create-list" class="min-h-0 flex-1" contentClass="gap-0.5 px-2 py-1.5">
-        <If when={showBlankGroup}>
-          <If when={Boolean(typedRow())}>
-            <Text class={`px-2.5 pb-1 pt-1.5 ${uiType("xs")} text-subtle`}>{tr("New", "新建")}</Text>
-          </If>
-          {rowLabel(list[0]!)}
-          <If when={filtered().presets.length > 0}>
-            <Text class={`px-2.5 pb-1 pt-1.5 ${uiType("xs")} text-subtle`}>{tr("Presets", "预设")}</Text>
-            <Each of={filtered().presets} key={(row) => row.id}>
-              {(row) => rowLabel(row())}
-            </Each>
-          </If>
-          <Text class={`px-2.5 pb-1 pt-1.5 ${uiType("xs")} text-subtle`}>{tr("Super Agents · pick 2+ for a group", "已有 Super Agent · 选 2 位以上即建群")}</Text>
+    const creationSection = () => (
+      <>
+        <If when={Boolean(typedRow())}>
+          <Text class={`px-2.5 pb-1 pt-1.5 ${uiType("xs")} text-subtle`}>{tr("New", "新建")}</Text>
         </If>
-        <If when={!showBlankGroup}>
-          <Text class={`px-2.5 pb-1 pt-1.5 ${uiType("xs")} text-subtle`}>{tr("Add members", "添加成员")}</Text>
+        {rowLabel(startRow())}
+        <If when={filtered().presets.length > 0}>
+          <Text class={`px-2.5 pb-1 pt-1.5 ${uiType("xs")} text-subtle`}>{tr("Presets", "预设")}</Text>
+          <Each of={filtered().presets} key={(row) => row.id}>
+            {(row) => rowLabel(row())}
+          </Each>
         </If>
+      </>
+    );
+    const agentsSection = () => (
+      <>
         <Each of={filtered().agents} key={(row) => row.id}>
           {(row) => rowLabel(row())}
         </Each>
@@ -600,6 +603,28 @@ export function CreateSheet() {
           <If when={filtered().agents.length === 0}>
             <Text class={`px-2.5 py-5 ${uiType("sm")} text-subtle`}>{tr("No matching Super Agent.", "没有匹配的 Super Agent。")}</Text>
           </If>
+        )}
+      </>
+    );
+    const membersHeader = () => (
+      <Text class={`px-2.5 pb-1 pt-1.5 ${uiType("xs")} text-subtle`}>
+        {showBlankGroup ? tr("Super Agents · pick 2+ for a group", "已有 Super Agent · 选 2 位以上即建群") : tr("Add members", "添加成员")}
+      </Text>
+    );
+    return (
+      <Scroll testID="create-list" class="min-h-0 flex-1" contentClass="gap-0.5 px-2 py-1.5">
+        {groupIntent() ? (
+          <>
+            {membersHeader()}
+            {agentsSection()}
+            {showBlankGroup ? creationSection() : null}
+          </>
+        ) : (
+          <>
+            {showBlankGroup ? creationSection() : null}
+            {membersHeader()}
+            {agentsSection()}
+          </>
         )}
       </Scroll>
     );

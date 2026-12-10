@@ -5,6 +5,16 @@
 //   nsh test PersonaMemoryModal.test.tsx
 import { readFile } from "fs/promises";
 import { expect, open, test } from "nsh/test";
+import type { MemoryListInput, MemoryRecord } from "./pi/daemon";
+import { backend, useBackend, type Backend } from "./store/backend";
+import {
+  memoryBrowser,
+  memorySummaries,
+  prepareMemoryBrowser,
+  receiveMemoryChanged,
+  resetMemoryStoreForTest,
+  setMemoryModalOpen,
+} from "./store/memory";
 
 type Launched = Awaited<ReturnType<typeof open>>;
 
@@ -78,6 +88,14 @@ async function openMemoryLayer(app: Launched) {
   await app.waitFor("id:persona-memory-modal", { timeout: 10_000 });
 }
 
+async function waitForMemoryStore(predicate: () => boolean, timeoutMs = 2_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error("timed out waiting for the memory store");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
 test("the drawer's Memory row lazily loads its count and opens the responsive 560×520 memory layer", async () => {
   const now = Date.now();
   const app = await launch([
@@ -148,9 +166,75 @@ test("an empty memory layer stays quiet, and the inline add card saves a pinned 
 
   await app.waitUntil(() => app.count("id:persona-memory-add-card") === 0, { timeout: 10_000 });
   await app.waitFor("text:Remember that Ada prefers concise answers.", { timeout: 10_000 });
+  expect(app.count("text:Remember that Ada prefers concise answers.")).toBe(1);
   expect(app.count("id:persona-memory-empty")).toBe(0);
   expect(app.count("text:1 item")).toBe(1);
   expect(app.count("id:persona-memory-budget")).toBe(1);
+});
+
+test("a stored one-line memory renders its sentence only once", async () => {
+  const now = Date.now();
+  const repeated = "Ada prefers concise answers.";
+  const app = await launch([
+    memory("m_single", repeated, repeated, now - 10_000),
+    memory("m_split", "Tea preference", "Ada likes jasmine tea.", now - 20_000),
+  ]);
+  await app.waitFor("text:What are we building?");
+  await openPip(app);
+  await openMemoryLayer(app);
+
+  await app.waitFor("id:persona-memory-item-m_single", { timeout: 10_000 });
+  expect(app.count(`text:${repeated}`)).toBe(1);
+  expect(app.count("text:Tea preference")).toBe(1);
+  expect(app.count("text:Ada likes jasmine tea.")).toBe(1);
+  expect(app.layout("id:persona-memory-item-m_single")!.height).toBeLessThan(app.layout("id:persona-memory-item-m_split")!.height);
+});
+
+test("a closed memory layer defers the full browser refresh until reopening", async () => {
+  resetMemoryStoreForTest();
+  const now = Date.now();
+  const rows = [memory("m_before", "Before close", "A fact already shown.", now - 10_000) as unknown as MemoryRecord];
+  const listInputs: MemoryListInput[] = [];
+  const previousBackend = backend();
+  useBackend({
+    memoryList: async (input: MemoryListInput) => {
+      listInputs.push({ ...input });
+      const active = rows.filter((row) => !row.archived_at && (row.persona_id === "global" || row.scope === "global" || row.persona_id === (input.personaId || "default")));
+      const limit = Math.max(1, input.limit ?? 100);
+      return {
+        memories: active.slice(0, limit).map((row) => ({ ...row })),
+        total: active.length,
+        stats: { active: active.length, pinned: 0, archived: 0, pinnedBytes: 0, pinnedBudgetBytes: 4096 },
+        personaId: input.personaId || "default",
+      };
+    },
+  } as unknown as Backend);
+
+  try {
+    setMemoryModalOpen(true);
+    prepareMemoryBrowser("default");
+    await waitForMemoryStore(() => memoryBrowser().loaded);
+    expect(listInputs.filter((input) => input.limit === 200).length).toBe(1);
+    await waitForMemoryStore(() => memorySummaries().default?.active === 1);
+
+    rows.push(memory("m_after", "After close", "A fact written while closed.", now) as unknown as MemoryRecord);
+    setMemoryModalOpen(false);
+    receiveMemoryChanged({ personaId: "default", revision: 2, reason: "remember" });
+    await waitForMemoryStore(() => memorySummaries().default?.active === 2);
+
+    expect(listInputs.filter((input) => input.limit === 200).length).toBe(1);
+    expect(memoryBrowser().stale).toBe(true);
+    expect(memoryBrowser().items.some((row) => row.id === "m_after")).toBe(false);
+
+    setMemoryModalOpen(true);
+    prepareMemoryBrowser("default");
+    await waitForMemoryStore(() => memoryBrowser().items.some((row) => row.id === "m_after"));
+    expect(listInputs.filter((input) => input.limit === 200).length).toBe(2);
+    expect(memoryBrowser().stale).toBe(false);
+  } finally {
+    resetMemoryStoreForTest();
+    useBackend(previousBackend);
+  }
 });
 
 test("four memories reveal search plus the three quiet scope segments", async () => {

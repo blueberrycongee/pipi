@@ -12,6 +12,7 @@ import {
   daemonSessionOfId,
   personaCoatOf,
   openLocalFile,
+  openPersonaMemory,
   renamePersonalAgent,
   resetPersonalAgentAvatar,
   setPersonalAgentAvatar,
@@ -36,7 +37,6 @@ import {
   createPersonaRun,
   defaultPersonaEngineAdapter,
   personaAdapterRunSummary,
-  PersonaEngineChips,
   PersonaRunPanel,
   type PersonaEngineAdapter,
 } from "./PersonaEnginePanel";
@@ -82,21 +82,20 @@ export function personaRunSummary(): string {
 }
 
 const PANEL_EDGE_MARGIN = 24;
-const PANEL_MAX_WIDTH = 620;
 const PANEL_NARROW_MAX_WIDTH = 380;
-const DUO_MIN_WIDTH = 272 + 248 + 1;
-const DUO_LEFT_MAX = 320;
-const DUO_LEFT_MIN = 272;
-const DUO_RIGHT_TARGET = 300;
 const PANEL_DIVIDER = 1;
+const DUO_LEFT_WIDTH = 320;
+const DUO_RIGHT_WIDTH = 340;
+const PANEL_MAX_WIDTH = DUO_LEFT_WIDTH + PANEL_DIVIDER + DUO_RIGHT_WIDTH;
+const DUO_MIN_WIDTH = PANEL_MAX_WIDTH;
 
 type PersonaHeaderSession = Pick<DaemonSession, "id" | "title" | "cwd" | "persona" | "personaId" | "avatar" | "coat" | "description"> &
   Partial<Pick<DaemonSession, "status" | "starting" | "stopping">>;
 
 /**
  * What a Super Agent's identity panel holds, wherever it stands: its face and
- * coat, its name and engine on the left, the engine's models on the right, and
- * deletion — one body for the split header's popover and the window's centered
+ * coat, its name on the left, the running engine and its models on the right,
+ * and deletion — one body for the split header's popover and the window's centered
  * `PersonaSettingsModal`. Only the popover carries the PERSONA.md
  * door: in the window, the drawer behind the layer already holds it.
  *
@@ -124,7 +123,7 @@ export function PersonaPanelContent(props: {
   const title = () => persona()?.title || "Pip";
   const engineAdapter = () => (props.engineAdapter === undefined ? defaultPersonaEngineAdapter() : props.engineAdapter);
   const engineTestIDPrefix = props.engineTestIDPrefix ?? "persona-run";
-  // The engine chips on the left and the model wing on the right browse one engine together.
+  // The adaptive engine strip and the model wing on the right browse one engine together.
   const initialAdapter = untracked(engineAdapter);
   const run = initialAdapter ? createPersonaRun({ adapter: initialAdapter, active: () => props.open(), onClose: props.onRequestClose }) : undefined;
   const personaId = () => persona()?.personaId ?? "default";
@@ -186,14 +185,12 @@ export function PersonaPanelContent(props: {
   const hasEnginePanel = () => Boolean(engineAdapter());
   const duo = () => hasEnginePanel() && availablePanelWidth() >= DUO_MIN_WIDTH;
   const panelWidth = () => Math.min(duo() ? PANEL_MAX_WIDTH : PANEL_NARROW_MAX_WIDTH, availablePanelWidth());
-  const leftWidth = () => {
-    if (!duo()) return panelWidth();
-    return Math.min(DUO_LEFT_MAX, Math.max(DUO_LEFT_MIN, panelWidth() - DUO_RIGHT_TARGET - PANEL_DIVIDER));
-  };
-  const engineWidth = () => (duo() ? panelWidth() - leftWidth() - PANEL_DIVIDER : panelWidth());
+  const leftWidth = () => (duo() ? DUO_LEFT_WIDTH : panelWidth());
+  const engineWidth = () => (duo() ? DUO_RIGHT_WIDTH : panelWidth());
   const panelMaxHeight = () =>
     Math.max(420, windowSize().height - headerTop(props.topInset) - headerHeight() - 28);
   const narrowListMaxHeight = () => Math.max(88, Math.min(144, windowSize().height - 560));
+  const runPanelHeight = () => Math.min(panelMaxHeight(), Math.min(480, Math.max(leftHeight(), 420)));
 
   const openPersonaFile = (file: "PERSONA.md") => {
     const current = persona();
@@ -237,7 +234,7 @@ export function PersonaPanelContent(props: {
   const renderIdentityWing = () => (
     <View
       testID="persona-avatar-picker"
-      class="relative self-start items-center p-4"
+      class={`relative items-center p-4 ${duo() ? "self-stretch" : "self-start"}`}
       style={{ width: leftWidth() }}
       onLayout={(e) => {
         const h = Math.round(e.bounds.size.height);
@@ -274,13 +271,6 @@ export function PersonaPanelContent(props: {
         class={`mt-3 ${uiHeight(32)} w-full rounded-lg corner-squircle px-3 text-center ${uiType("base")} font-medium text-foreground caret-brand placeholder:text-subtle ${FIELD_SURFACE}`}
       />
 
-      <If when={Boolean(run)}>
-        <View testID="persona-engine-picker" class="mt-4 w-full gap-2">
-          <Text class={`text-center ${uiType("2xs")} font-medium text-subtle`}>{tr("Engine", "运行引擎")}</Text>
-          <PersonaEngineChips run={run!} testIDPrefix={engineTestIDPrefix} />
-        </View>
-      </If>
-
       <If when={props.inModal && deletable()}>
         <View class={`${duo() ? "mt-auto pt-4" : "mt-4"} w-full items-center`}>{deleteButton()}</View>
       </If>
@@ -295,7 +285,7 @@ export function PersonaPanelContent(props: {
         testIDPrefix={engineTestIDPrefix}
         adapter={adapter}
         run={run}
-        headerMode="title"
+        headerMode="tabs"
         fillHeight={duo}
         headerAccessory={props.inModal && duo() ? closeButton() : undefined}
         active={() => props.open()}
@@ -320,7 +310,7 @@ export function PersonaPanelContent(props: {
           <View
             testID="persona-engine-panel-host"
             class={`shrink-0 ${duo() ? "flex-col" : ""} bg-muted/28 dark:bg-muted/22`}
-            style={{ width: engineWidth(), ...(duo() && leftHeight() > 0 ? { height: leftHeight() } : {}) }}
+            style={{ width: engineWidth(), ...(duo() ? { height: runPanelHeight() } : {}) }}
           >
             {renderRunPanel()}
           </View>
@@ -330,7 +320,11 @@ export function PersonaPanelContent(props: {
       <If when={!props.inModal}>
         <View testID="persona-panel-footer" class="h-11 shrink-0 flex-row items-center justify-between gap-2 border-t border-border/80 px-2.5">
           <Scroll horizontal class="min-w-0 flex-1" contentClass="flex-row items-center gap-1 pr-1">
-            {footerAction("persona-open-persona-md", "file", "PERSONA.md", () => openPersonaFile("PERSONA.md"))}
+            {footerAction("persona-open-persona-md", "file", tr("Persona & rules", "人设与规则"), () => openPersonaFile("PERSONA.md"))}
+            {footerAction("persona-open-memory", "sparkle", tr("Memory", "记忆"), () => {
+              props.onRequestClose();
+              openPersonaMemory(personaId());
+            })}
           </Scroll>
           <If when={deletable()}>{deleteButton()}</If>
         </View>

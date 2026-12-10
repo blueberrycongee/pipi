@@ -11,6 +11,26 @@ Format guidelines for contributors and agents are defined in `AGENTS.md` (`## Re
 
 ### Fixed
 
+## v0.2.98 (2026-12-10)
+
+### New
+
+- **Visible, reversible Super Agent memory**: Open a Super Agent's `(i)` drawer to see its saved memory count at a glance and launch a calm memory window to browse, search, filter (All / Pinned / Global), add new notes inline, pin or unpin important items with a 4 KB budget meter, and forget memories with one-click Undo.
+
+### Improved
+
+- **Smarter Chinese & mixed-language memory recall**: Upgraded memory search for Chinese compound terms and mixed Chinese/English queries, with relevance and recency ranking, automatic project-level pinned memory recall, write-time deduplication, and safe compaction of duplicate historical notes.
+- **Dramatically lower memory & disk usage**: Long conversations and multi-agent sessions now use over 40% less memory overall while preserving complete history on disk; images sent in conversations are cached cleanly outside conversation logs to keep history files compact, and streaming replies do less redundant work per frame.
+- **Group chat reading & top bar parity**: Scrolling back in group chats now holds your reading position instead of jumping to the bottom on new replies, with a Jump-to-Latest pill and soft top fade; the top toolbar matches 1:1 chat alignment and adds a quick split-view toggle.
+- **Quieter sidebar footer**: Replaced the permanent external link in the sidebar footer with a quiet Command Palette (`⌘K`) shortcut.
+- **8-language wording & grammar polish**: Fixed mistranslations of "Memory" across Traditional Chinese, Japanese, German, and Korean, refined singular/plural counts, and polished labels and status badges across all 8 languages.
+
+### Fixed
+
+- **Group chat mentions, rename focus & bubble edges**: Fixed clicking items inside the `@mention` picker, restored focus reliably after inserting a mention or starting an inline rename, and fixed trailing punctuation clipping slightly on outgoing group chat bubbles.
+- **WeChat pairing banner & media reliability**: Prevented the WeChat pairing banner from overlapping the first chat bubble, fixed the dark-mode QR scan button icon contrast, and added clean timeouts to WeChat media transfers so stalled uploads or downloads never hang replies.
+- **Markdown streaming & table edge cases**: Hardened Markdown table detection and streaming formatting inside nested lists, blockquotes, and fenced or indented code blocks.
+
 ## v0.2.97 (2026-12-10)
 
 ### New

@@ -26,6 +26,67 @@ const ITEM_VIDEO = 5;
 const MESSAGE_TYPE_BOT = 2;
 const MESSAGE_STATE_FINISH = 2;
 const UPLOAD_MEDIA_TYPE = { image: 1, video: 2, file: 3, voice: 4 };
+const DEFAULT_LONG_POLL_TIMEOUT_MS = 35_000;
+const MAX_CONSECUTIVE_FAILURES = 3;
+const POLL_BACKOFF_DELAY_MS = 30_000;
+const POLL_RETRY_DELAY_MS = 2_000;
+const CONFIG_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const CONFIG_CACHE_INITIAL_RETRY_MS = 2_000;
+const CONFIG_CACHE_MAX_RETRY_MS = 60 * 60 * 1000;
+const LOSSLESS_ID_FIELDS = new Set(["message_id", "msg_id", "svr_id"]);
+
+/**
+ * Quote uint64 message identifiers before JSON.parse sees them. This scanner
+ * only rewrites actual object properties, never matching text inside JSON strings.
+ */
+function parseWeixinApiJson(rawText) {
+  let output = "";
+  let index = 0;
+  while (index < rawText.length) {
+    if (rawText[index] !== '"') {
+      output += rawText[index++];
+      continue;
+    }
+
+    const stringStart = index;
+    index++;
+    let escaped = false;
+    while (index < rawText.length) {
+      const char = rawText[index++];
+      if (escaped) escaped = false;
+      else if (char === "\\") escaped = true;
+      else if (char === '"') break;
+    }
+    const stringToken = rawText.slice(stringStart, index);
+    output += stringToken;
+
+    let cursor = index;
+    while (/\s/.test(rawText[cursor] ?? "")) cursor++;
+    if (rawText[cursor] !== ":") continue;
+
+    let key;
+    try {
+      key = JSON.parse(stringToken);
+    } catch {
+      continue;
+    }
+    if (typeof key !== "string" || !LOSSLESS_ID_FIELDS.has(key)) continue;
+
+    output += rawText.slice(index, cursor + 1);
+    cursor++;
+    while (/\s/.test(rawText[cursor] ?? "")) output += rawText[cursor++];
+    const numberStart = cursor;
+    if (rawText[cursor] === "-") cursor++;
+    while (/\d/.test(rawText[cursor] ?? "")) cursor++;
+    if (cursor > numberStart && !(cursor === numberStart + 1 && rawText[numberStart] === "-")) {
+      output += `"${rawText.slice(numberStart, cursor)}"`;
+      index = cursor;
+    } else {
+      index = numberStart;
+    }
+  }
+  return JSON.parse(output);
+}
 
 function emptyState() {
   return {
@@ -177,6 +238,9 @@ export function createWeixinChannel(options = {}) {
     cdnUrl = DEFAULT_CDN_URL,
     mediaDownloadTimeoutMs = 30_000,
     mediaUploadTimeoutMs = 30_000,
+    longPollTimeoutMs: initialLongPollTimeoutMs = DEFAULT_LONG_POLL_TIMEOUT_MS,
+    pollRetryDelayMs = POLL_RETRY_DELAY_MS,
+    pollBackoffDelayMs = POLL_BACKOFF_DELAY_MS,
   } = options;
   if (!home) throw new Error("weixin-ilink: home directory is required");
   if (!deliver) throw new Error("weixin-ilink: deliver callback is required");
@@ -190,12 +254,14 @@ export function createWeixinChannel(options = {}) {
   let writeQueue = Promise.resolve();
   const dedupMap = new Map();
   const pairingHintAt = new Map();
-  const typingTickets = new Map();
+  const configCache = new Map();
   let polling = false;
   let pollingGeneration = 0;
   let pollAbort = null;
-  let backoffMs = 1000;
+  let nextLongPollTimeoutMs = initialLongPollTimeoutMs;
+  let consecutivePollFailures = 0;
   let qrLoginState = null;
+  let stateLoadError = null;
 
   async function ensureChannelsDir() {
     await fsp.mkdir(channelsDir, { recursive: true, mode: 0o700 });
@@ -227,6 +293,7 @@ export function createWeixinChannel(options = {}) {
   }
 
   async function saveState() {
+    if (stateLoadError) return;
     state.updatedAt = now();
     const generation = lifecycleGeneration;
     const body = JSON.stringify(state, null, 2);
@@ -260,10 +327,18 @@ export function createWeixinChannel(options = {}) {
         getUpdatesBuf: typeof parsed.getUpdatesBuf === "string" ? parsed.getUpdatesBuf : "",
         seenMessages: parsed.seenMessages && typeof parsed.seenMessages === "object" && !Array.isArray(parsed.seenMessages) ? { ...parsed.seenMessages } : {},
       };
-    } catch {
-      state = emptyState();
+      stateLoadError = null;
+      loaded = true;
+    } catch (error) {
+      if (error?.code === "ENOENT") {
+        state = emptyState();
+        stateLoadError = null;
+        loaded = true;
+      } else {
+        stateLoadError = { name: error instanceof Error ? error.name : "Error", code: typeof error?.code === "string" ? error.code : undefined };
+        console.warn("weixin-ilink: channel state could not be loaded; existing state file left untouched", stateLoadError);
+      }
     }
-    loaded = true;
   }
 
   async function ensureLoaded() {
@@ -289,8 +364,8 @@ export function createWeixinChannel(options = {}) {
     }
   }
 
-  async function apiRequest(endpoint, { method = "POST", body, token, timeoutMs = 15_000, signal, business = false } = {}) {
-    const base = state.baseUrl || baseUrl;
+  async function apiRequest(endpoint, { method = "POST", body, token, timeoutMs = 15_000, signal, business = false, baseOverride } = {}) {
+    const base = baseOverride || state.baseUrl || baseUrl;
     const url = `${base.replace(/\/$/, "")}/${endpoint.replace(/^\//, "")}`;
     const timed = timeoutSignal(timeoutMs, signal);
     const headers = {
@@ -312,7 +387,7 @@ export function createWeixinChannel(options = {}) {
       });
       if (!response.ok) throw new Error(`iLink ${endpoint.split("?")[0]}: HTTP ${response.status}`);
       const text = await response.text();
-      return text ? JSON.parse(text) : {};
+      return text ? parseWeixinApiJson(text) : {};
     } finally {
       timed.cleanup();
     }
@@ -331,9 +406,9 @@ export function createWeixinChannel(options = {}) {
 
   async function startQrLogin() {
     await ensureLoaded();
-    const result = await apiRequest(`ilink/bot/get_bot_qrcode?bot_type=${encodeURIComponent("3")}`, { method: "GET", timeoutMs: 15_000 });
+    const result = await apiRequest(`ilink/bot/get_bot_qrcode?bot_type=${encodeURIComponent("3")}`, { method: "GET", timeoutMs: 15_000, baseOverride: baseUrl });
     if (typeof result.qrcode !== "string" || typeof result.qrcode_img_content !== "string") throw new Error("iLink QR response missing qrcode or qrcode_img_content");
-    qrLoginState = { qrToken: result.qrcode, qrUrl: result.qrcode_img_content, startedAt: now() };
+    qrLoginState = { qrToken: result.qrcode, qrUrl: result.qrcode_img_content, startedAt: now(), currentBaseUrl: baseUrl };
     return { qrUrl: result.qrcode_img_content, qrToken: result.qrcode };
   }
 
@@ -346,12 +421,22 @@ export function createWeixinChannel(options = {}) {
     }
     let result;
     try {
-      result = await apiRequest(`ilink/bot/get_qrcode_status?qrcode=${encodeURIComponent(qrToken)}`, { method: "GET", timeoutMs: 35_000 });
-    } catch (error) {
-      if (isAbort(error)) return { status: "waiting" };
-      throw error;
+      result = await apiRequest(`ilink/bot/get_qrcode_status?qrcode=${encodeURIComponent(qrToken)}`, { method: "GET", timeoutMs: 35_000, baseOverride: qrLoginState.currentBaseUrl });
+    } catch {
+      // Client-side long-poll timeouts and transient gateway/network errors are normal QR waiting states.
+      return { status: "waiting" };
     }
     if (result.status === "wait" || result.status === "scaned") return { status: "waiting", scanned: result.status === "scaned" };
+    if (result.status === "scaned_but_redirect") {
+      const host = typeof result.redirect_host === "string" ? result.redirect_host.trim() : "";
+      if (host) qrLoginState.currentBaseUrl = /^https?:\/\//i.test(host) ? host.replace(/\/$/, "") : `https://${host}`;
+      return { status: "waiting", scanned: true };
+    }
+    if (result.status === "binded_redirect") {
+      qrLoginState = null;
+      if (state.token && state.status === "connected") return { status: "connected", accountId: state.accountId, alreadyConnected: true };
+      return { status: "expired" };
+    }
     if (result.status === "expired") {
       qrLoginState = null;
       return { status: "expired" };
@@ -361,12 +446,14 @@ export function createWeixinChannel(options = {}) {
     state.accountId = result.ilink_bot_id;
     state.userId = typeof result.ilink_user_id === "string" ? result.ilink_user_id : null;
     state.token = result.bot_token;
-    state.baseUrl = typeof result.baseurl === "string" && result.baseurl ? result.baseurl : baseUrl;
+    state.baseUrl = typeof result.baseurl === "string" && result.baseurl ? result.baseurl : qrLoginState.currentBaseUrl || baseUrl;
     state.status = "connected";
     state.contextTokens = {};
     state.getUpdatesBuf = "";
-    typingTickets.clear();
+    configCache.clear();
     rotatePairingCode();
+    stateLoadError = null;
+    loaded = true;
     await saveState();
     qrLoginState = null;
     if (state.boundPersonaId) startPolling();
@@ -531,42 +618,65 @@ export function createWeixinChannel(options = {}) {
   }
 
   function expiredResponse(result) {
-    if (result?.ret === -14 || result?.errcode === -14) return true;
-    const code = result?.ret ?? result?.errcode;
-    return code === -2 && /unknown error|prepare failed/i.test(String(result?.errmsg || ""));
+    return result?.ret === -14 || result?.errcode === -14;
   }
 
-  async function markExpired() {
+  async function markExpired(reason = {}) {
     state.status = "expired";
     state.contextTokens = {};
     state.getUpdatesBuf = "";
-    typingTickets.clear();
+    configCache.clear();
+    console.warn("weixin-ilink: channel expired", {
+      status: state.status,
+      reason: typeof reason.reason === "string" ? reason.reason : "stale_token",
+      ret: typeof reason.ret === "number" ? reason.ret : undefined,
+      errcode: typeof reason.errcode === "number" ? reason.errcode : undefined,
+    });
     await saveState();
     stopPolling();
     onStatusChange?.(await getStatus());
+  }
+
+  async function getUpdates(controller) {
+    const cursor = state.getUpdatesBuf || "";
+    try {
+      return await businessPost("ilink/bot/getupdates", { get_updates_buf: cursor }, { timeoutMs: nextLongPollTimeoutMs, signal: controller?.signal });
+    } catch (error) {
+      // A client-side long-poll timeout is an empty successful poll. An external
+      // stop takes the same path here, then the generation/polling checks below exit.
+      if (isAbort(error)) return { ret: 0, msgs: [], get_updates_buf: cursor };
+      throw error;
+    }
+  }
+
+  function registerPollFailure() {
+    consecutivePollFailures += 1;
+    if (consecutivePollFailures >= MAX_CONSECUTIVE_FAILURES) {
+      consecutivePollFailures = 0;
+      return pollBackoffDelayMs;
+    }
+    return pollRetryDelayMs;
   }
 
   async function pollOnce(generation) {
     if (!state.token || !polling || generation !== pollingGeneration) return;
     const controller = pollAbort;
     try {
-      const result = await businessPost("ilink/bot/getupdates", { get_updates_buf: state.getUpdatesBuf || "" }, { timeoutMs: 40_000, signal: controller?.signal });
+      const result = await getUpdates(controller);
       if (generation !== pollingGeneration || !polling) return;
+      if (Number.isFinite(result.longpolling_timeout_ms) && result.longpolling_timeout_ms > 0) nextLongPollTimeoutMs = result.longpolling_timeout_ms;
       if (expiredResponse(result)) {
-        await markExpired();
+        await markExpired({ reason: "stale_token", ret: result.ret, errcode: result.errcode });
         return;
       }
       const apiError = (typeof result.ret === "number" && result.ret !== 0) || (typeof result.errcode === "number" && result.errcode !== 0);
       if (apiError) {
-        if (result.ret === -2 || result.errcode === -2) {
-          backoffMs = Math.min(backoffMs * 2, 60_000);
-          await abortableSleep(backoffMs, controller?.signal);
-          if (polling && generation === pollingGeneration) void pollOnce(generation);
-          return;
-        }
-        throw new Error(`iLink poll error: ret=${result.ret ?? "none"} errcode=${result.errcode ?? "none"} ${result.errmsg || ""}`.trim());
+        const delay = registerPollFailure();
+        console.error(`weixin-ilink: poll failed ret=${result.ret ?? "none"} errcode=${result.errcode ?? "none"}; retrying in ${delay}ms`);
+        schedulePoll(generation, delay);
+        return;
       }
-      backoffMs = 1000;
+      consecutivePollFailures = 0;
       const nextCursor = typeof result.get_updates_buf === "string" && result.get_updates_buf ? result.get_updates_buf : "";
       for (const message of Array.isArray(result.msgs) ? result.msgs : []) {
         if (generation !== pollingGeneration || !polling) return;
@@ -576,10 +686,11 @@ export function createWeixinChannel(options = {}) {
       await persistMutableState();
       if (polling && generation === pollingGeneration) schedulePoll(generation, 0);
     } catch (error) {
-      if (!polling || generation !== pollingGeneration || isAbort(error)) return;
+      if (!polling || generation !== pollingGeneration) return;
+      if (isAbort(error) && controller?.signal.aborted) return;
+      const delay = registerPollFailure();
       console.error("weixin-ilink: poll failed", error);
-      backoffMs = Math.min(backoffMs * 2, 60_000);
-      schedulePoll(generation, backoffMs);
+      schedulePoll(generation, delay);
     }
   }
 
@@ -597,7 +708,7 @@ export function createWeixinChannel(options = {}) {
     polling = true;
     pollingGeneration += 1;
     pollAbort = new AbortController();
-    backoffMs = 1000;
+    consecutivePollFailures = 0;
     void pollOnce(pollingGeneration);
   }
 
@@ -609,28 +720,48 @@ export function createWeixinChannel(options = {}) {
   }
 
   async function getConfig(peerId) {
-    const cached = typingTickets.get(peerId);
-    if (cached && cached.expiresAt > now()) return cached.ticket;
-    const result = await businessPost("ilink/bot/getconfig", { ilink_user_id: peerId, context_token: contextTokenFor(peerId) }, { timeoutMs: 10_000 });
-    if (expiredResponse(result)) {
-      await markExpired();
-      throw new Error("iLink session expired");
+    const at = now();
+    const entry = configCache.get(peerId);
+    if (entry && at < entry.nextFetchAt) return entry.ticket;
+    let fetchOk = false;
+    try {
+      const result = await businessPost("ilink/bot/getconfig", { ilink_user_id: peerId, context_token: contextTokenFor(peerId) }, { timeoutMs: 10_000 });
+      if (result.ret === 0) {
+        configCache.set(peerId, {
+          ticket: typeof result.typing_ticket === "string" ? result.typing_ticket : "",
+          everSucceeded: true,
+          nextFetchAt: at + Math.random() * CONFIG_CACHE_TTL_MS,
+          retryDelayMs: CONFIG_CACHE_INITIAL_RETRY_MS,
+        });
+        fetchOk = true;
+      }
+    } catch {
+      // Typing metadata is best-effort; transient getConfig failures use cache/backoff silently.
     }
-    if ((typeof result.ret === "number" && result.ret !== 0) || (typeof result.errcode === "number" && result.errcode !== 0)) throw new Error(`iLink getconfig failed: ${result.errmsg || result.ret || result.errcode}`);
-    if (typeof result.typing_ticket !== "string" || !result.typing_ticket) throw new Error("iLink getconfig missing typing_ticket");
-    typingTickets.set(peerId, { ticket: result.typing_ticket, expiresAt: now() + 23 * 60 * 60 * 1000 });
-    return result.typing_ticket;
+    if (!fetchOk) {
+      const previousDelay = entry?.retryDelayMs ?? CONFIG_CACHE_INITIAL_RETRY_MS;
+      const nextDelay = Math.min(previousDelay * 2, CONFIG_CACHE_MAX_RETRY_MS);
+      if (entry) {
+        entry.nextFetchAt = at + nextDelay;
+        entry.retryDelayMs = nextDelay;
+      } else {
+        configCache.set(peerId, {
+          ticket: "",
+          everSucceeded: false,
+          nextFetchAt: at + CONFIG_CACHE_INITIAL_RETRY_MS,
+          retryDelayMs: CONFIG_CACHE_INITIAL_RETRY_MS,
+        });
+      }
+    }
+    return configCache.get(peerId)?.ticket ?? "";
   }
 
   async function sendTyping(peerId, action) {
     if (!state.token || state.status !== "connected") return;
     try {
       const ticket = await getConfig(peerId);
+      if (!ticket) return;
       const result = await businessPost("ilink/bot/sendtyping", { ilink_user_id: peerId, typing_ticket: ticket, status: action }, { timeoutMs: 10_000 });
-      if (expiredResponse(result)) {
-        await markExpired();
-        throw new Error("iLink session expired");
-      }
       if ((typeof result.ret === "number" && result.ret !== 0) || (typeof result.errcode === "number" && result.errcode !== 0)) throw new Error(`iLink sendtyping failed: ${result.errmsg || result.ret || result.errcode}`);
     } catch (error) {
       if (action === TYPING_START) console.error("weixin-ilink: sendtyping failed", error);
@@ -658,7 +789,7 @@ export function createWeixinChannel(options = {}) {
       },
     });
     if (expiredResponse(result)) {
-      await markExpired();
+      await markExpired({ reason: "stale_token", ret: result.ret, errcode: result.errcode });
       throw new Error("iLink session expired");
     }
     if ((typeof result.ret === "number" && result.ret !== 0) || (typeof result.errcode === "number" && result.errcode !== 0)) throw new Error(`iLink sendmessage failed: ${result.errmsg || result.ret || result.errcode}`);
@@ -716,7 +847,7 @@ export function createWeixinChannel(options = {}) {
       aeskey: aeskey.toString("hex"),
     });
     if (expiredResponse(upload)) {
-      await markExpired();
+      await markExpired({ reason: "stale_token", ret: upload.ret, errcode: upload.errcode });
       throw new Error("iLink session expired");
     }
     if ((typeof upload.ret === "number" && upload.ret !== 0) || (typeof upload.errcode === "number" && upload.errcode !== 0)) throw new Error(`iLink getuploadurl failed: ${upload.errmsg || upload.ret || upload.errcode}`);
@@ -759,13 +890,15 @@ export function createWeixinChannel(options = {}) {
   async function disconnect() {
     stopPolling();
     lifecycleGeneration += 1;
+    console.warn("weixin-ilink: channel disconnected", { status: "unlinked", reason: "disconnect" });
     state = emptyState();
     loaded = true;
+    stateLoadError = null;
     try {
       await fsp.unlink(stateFile);
     } catch {}
     dedupMap.clear();
-    typingTickets.clear();
+    configCache.clear();
     pairingHintAt.clear();
     qrLoginState = null;
     onStatusChange?.(await getStatus());

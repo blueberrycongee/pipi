@@ -125,6 +125,29 @@ export function openPersonaDrawerForWechatQr(requestedPersonaId = activePersonaS
   wechatQrLaunchTick.update((n) => n + 1);
 }
 
+const wechatBindingJobs = new Map<string, Promise<void>>();
+
+function bindWechatPersonaDeduped(personaId: string): Promise<void> {
+  const status = wechatStatus();
+  if (status.boundPersonaId === personaId) return Promise.resolve();
+  const key = `${status.accountId ?? "unknown"}:${personaId}`;
+  const existing = wechatBindingJobs.get(key);
+  if (existing) return existing;
+  const job = bindWechatPersona(personaId);
+  wechatBindingJobs.set(key, job);
+  const forget = () => {
+    if (wechatBindingJobs.get(key) === job) wechatBindingJobs.delete(key);
+  };
+  void job.then(forget, forget);
+  return job;
+}
+
+export function healWechatPersonaBinding(personaId: string | undefined) {
+  const status = wechatStatus();
+  if (!personaId || status.status !== "connected" || status.boundPersonaId) return;
+  void bindWechatPersonaDeduped(personaId).catch(() => undefined);
+}
+
 /** One of the Super Agent's automations: a press opens it whole, the switch turns it on and off. */
 function DrawerRow(props: { trigger: Trigger }) {
   const t = () => props.trigger;
@@ -274,33 +297,52 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
     drawerQrGeneration += 1;
     clearDrawerQrTimer();
   });
-  const cancelDrawerQr = () => {
-    drawerQrGeneration += 1;
+  const clearDrawerQrPresentation = () => {
     clearDrawerQrTimer();
-    drawerQrToken = "";
     drawerQrUrl.set("");
     if (drawerQrStatus() === "waiting") drawerQrStatus.set("idle");
   };
+  const cancelDrawerQr = () => {
+    drawerQrGeneration += 1;
+    clearDrawerQrPresentation();
+    drawerQrToken = "";
+    drawerQrPersonaId = "";
+  };
   effect(() => {
-    if (!personaDrawerVisible() || wechatStatus().status === "connected") cancelDrawerQr();
+    if (!personaDrawerVisible()) {
+      cancelDrawerQr();
+      return;
+    }
+    if (wechatStatus().status === "connected") clearDrawerQrPresentation();
+  });
+  effect(() => {
+    if (drawerQrToken && drawerQrPersonaId && personaId() !== drawerQrPersonaId) cancelDrawerQr();
+  });
+  effect(() => {
+    if (!personaDrawerVisible() || info().presetId !== "wechat-companion") return;
+    healWechatPersonaBinding(personaId());
   });
 
   const pollDrawerQr = async (generation: number) => {
     if (!drawerQrToken || generation !== drawerQrGeneration) return;
+    const targetPersonaId = drawerQrPersonaId || personaId();
     try {
       const result = await pollWechatQr(drawerQrToken);
       if (generation !== drawerQrGeneration) return;
       if (result.status === "connected") {
+        if (targetPersonaId !== personaId()) return;
         drawerQrStatus.set("connected");
-        await bindWechatPersona(drawerQrPersonaId || personaId());
+        await bindWechatPersonaDeduped(targetPersonaId);
         drawerQrUrl.set("");
         drawerQrToken = "";
+        drawerQrPersonaId = "";
         return;
       }
       if (result.status === "expired") {
         drawerQrStatus.set("expired");
         drawerQrUrl.set("");
         drawerQrToken = "";
+        drawerQrPersonaId = "";
         return;
       }
     } catch (error) {
@@ -311,9 +353,11 @@ export function PersonaInfoDrawer(props: { primaryWidth: () => number }) {
         drawerQrStatus.set("error");
         drawerQrUrl.set("");
         drawerQrToken = "";
+        drawerQrPersonaId = "";
         return;
       }
     }
+    if (wechatStatus().status === "connected") return;
     drawerQrTimer = setTimeout(() => void pollDrawerQr(generation), 2000);
   };
 

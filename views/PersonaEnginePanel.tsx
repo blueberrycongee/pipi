@@ -29,7 +29,7 @@ import { Icon } from "../ui/Icon";
 import { appForeground, Reveal } from "../ui/motion";
 import { FOCUS_RING, PRESS, PRESS_SCALE } from "../ui/styles";
 import { tip } from "../ui/Tip";
-import { uiHeight, uiType } from "../ui/typography";
+import { uiHeight, uiRowHeight, uiType } from "../ui/typography";
 import { dedupeModelLabel } from "./ModelPicker";
 
 /** Cloud-hosted ACP engines whose prewarm intentionally stops at `initialize` to avoid remote billing. */
@@ -491,7 +491,7 @@ export function PersonaEnginePanel(props: {
   onCollapse?: () => void;
   onInputFocusChange?: (focused: boolean) => void;
   footerSlot?: JSX.Element;
-  /** `title` only: what stands at the end of the engine's title row (a layer's close button). */
+  /** `title` or `tabs`: what stands at the end of the engine's top row (a layer's close button). */
   headerAccessory?: JSX.Element;
   /** Host-controlled exact width for anchored dual-wing panels; omitted keeps the popup's window-derived measure. */
   panelWidth?: Read<number | undefined>;
@@ -627,15 +627,25 @@ export function PersonaEnginePanel(props: {
     tr("Starts with the default model. Switch anytime from the top menu.", "默认模型启动，创建后可在顶部菜单切换");
 
   const engineTabs = () => (
-    <View class="px-3 pb-2 pt-3">
-      <EngineSelectorBar
-        agents={agents}
-        agentId={engine}
-        onSelectAgent={(agentId) => props.onSelectEngine?.(agentId)}
-        pickerOpen={enginePickerOpen}
-        onTogglePicker={() => enginePickerOpen.set(!enginePickerOpen())}
-        testIDPrefix={tid}
-      />
+    <View class="flex-row items-start gap-1.5 px-3 pb-2 pt-3">
+      <View class="min-w-0 flex-1">
+        <EngineSelectorBar
+          agents={agents}
+          agentId={engine}
+          onSelectAgent={(agentId) => props.onSelectEngine?.(agentId)}
+          pickerOpen={enginePickerOpen}
+          onTogglePicker={() => enginePickerOpen.set(!enginePickerOpen())}
+          testIDPrefix={tid}
+        />
+      </View>
+      <If when={Boolean(props.headerAccessory)}>
+        <View
+          class="shrink-0 items-center justify-center"
+          style={{ height: uiRowHeight(agents().length >= 7 ? 36 : agents().length === 1 ? 32 : 28) }}
+        >
+          {props.headerAccessory}
+        </View>
+      </If>
     </View>
   );
 

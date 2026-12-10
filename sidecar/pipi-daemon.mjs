@@ -5704,6 +5704,15 @@ function broadcastWechatStatus(status) {
 
 let weixinChannel;
 
+function uniqueWechatCompanionPersonaId() {
+  const companions = new Set();
+  for (const session of sessions.values()) {
+    if (!session.persona || session.removed || session.presetId !== "wechat-companion") continue;
+    companions.add(session.personaId || DEFAULT_PERSONA_ID);
+  }
+  return companions.size === 1 ? [...companions][0] : null;
+}
+
 /**
  * Starts the channel only when the daemon itself boots. This module is also
  * imported as a library for its WebSocket helpers; construction at module
@@ -5728,7 +5737,15 @@ function initializeWeixinChannel() {
     onStatusChange: (status) => broadcastWechatStatus(status),
   });
   weixinChannel.loadState().then(async () => {
-    broadcastWechatStatus(await weixinChannel.getStatus());
+    let status = await weixinChannel.getStatus();
+    if (status.status === "connected" && !status.boundPersonaId) {
+      const personaId = uniqueWechatCompanionPersonaId();
+      if (personaId) {
+        await weixinChannel.bindPersona(personaId);
+        status = await weixinChannel.getStatus();
+      }
+    }
+    broadcastWechatStatus(status);
     if (weixinChannel.getOutboundHook()) weixinChannel.startPolling();
   }).catch(() => {});
   return weixinChannel;
@@ -9636,7 +9653,22 @@ async function controlOp(conn, msg) {
     case "wechat_qr_poll": {
       try {
         const result = await weixinChannel.pollQrStatus(typeof msg.qrToken === "string" ? msg.qrToken : "");
-        respond(conn, id, "wechat_qr_poll", result);
+        const payload = { ...result };
+        if (result.status === "connected") {
+          let status = await weixinChannel.getStatus();
+          if (status.status === "connected" && !status.boundPersonaId) {
+            const rawPersonaId = typeof msg.personaId === "string" ? msg.personaId.trim() : "";
+            const requestedPersonaId = rawPersonaId ? normalizePersonaId(rawPersonaId) : "";
+            const targetPersonaId = (requestedPersonaId && personaSessionFor(requestedPersonaId) ? requestedPersonaId : "") || uniqueWechatCompanionPersonaId();
+            if (targetPersonaId) {
+              await weixinChannel.bindPersona(targetPersonaId);
+              status = await weixinChannel.getStatus();
+            }
+          }
+          if (status.boundPersonaId) payload.boundPersonaId = status.boundPersonaId;
+          if (status.accountId) payload.accountId = status.accountId;
+        }
+        respond(conn, id, "wechat_qr_poll", payload);
       } catch (error) {
         respondError(conn, id, error.message);
       }

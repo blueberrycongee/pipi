@@ -581,8 +581,9 @@ test("delete is protected on the default persona and removes a confirmed custom 
   await openPersonaConversation(app);
   await openIdentity(app);
   await app.waitFor("id:persona-panel");
-  expect(app.layout("id:persona-panel")?.width).toBe(620);
-  expect(app.layout("id:persona-engine-panel-host")?.width).toBe(300);
+  expect(app.layout("id:persona-panel")?.width).toBe(609);
+  expect(app.layout("id:persona-avatar-picker")?.width).toBe(268);
+  expect(app.layout("id:persona-engine-panel-host")?.width).toBe(340);
   const firstCoat = app.layout("id:persona-coat-ghost")!;
   const seventhCoat = app.layout("id:persona-coat-siamese")!;
   const eighthCoat = app.layout("id:persona-coat-shiba")!;
@@ -596,18 +597,28 @@ test("delete is protected on the default persona and removes a confirmed custom 
   expect(app.count("id:persona-name-save")).toBe(0);
   expect(app.count("id:persona-description")).toBe(0);
   expect(app.count("id:persona-delete-button")).toBe(0);
-  // Every engine stands in the left wing at once, wrapped, the running one picked;
-  // the right wing heads its models with that engine's name instead of a tab strip.
+  // The identity wing is pure identity now; the right wing owns the adaptive
+  // engine pills, with the close control beside their first row rather than over them.
   expect(app.count("id:persona-run-engine-island")).toBe(0);
+  expect(app.count("id:persona-engine-picker")).toBe(0);
+  expect(app.count("id:persona-run-engine-chips")).toBe(0);
   const wing = app.layout("id:persona-avatar-picker")!;
+  const host = app.layout("id:persona-engine-panel-host")!;
   for (const id of ENGINES) {
-    expect(app.count(`id:persona-avatar-picker >> id:persona-run-engine-${id}`)).toBe(1);
+    expect(app.count(`id:persona-avatar-picker >> id:persona-run-engine-${id}`)).toBe(0);
+    expect(app.count(`id:persona-engine-panel-host >> id:persona-run-engine-${id}`)).toBe(1);
     const chip = app.layout(`id:persona-run-engine-${id}`)!;
-    expect(chip.x).toBeGreaterThanOrEqual(wing.x);
-    expect(chip.x + chip.width).toBeLessThanOrEqual(wing.x + wing.width);
+    expect(chip.x).toBeGreaterThanOrEqual(host.x);
+    expect(chip.x + chip.width).toBeLessThanOrEqual(host.x + host.width);
   }
+  expect(wing.width).toBe(268);
   expect(app.accessibility("id:persona-run-engine-pi")?.selected).toBe(true);
-  expect(app.count("id:persona-run-engine-title >> text:Pi")).toBe(1);
+  expect(app.count("id:persona-run-engine-pills")).toBe(1);
+  expect(app.count("id:persona-run-engine-title")).toBe(0);
+  const close = app.layout("id:persona-panel-close")!;
+  const firstChip = app.layout("id:persona-run-engine-pi")!;
+  expect(Math.abs(close.y + close.height / 2 - (firstChip.y + firstChip.height / 2))).toBeLessThanOrEqual(1);
+  expect(close.x + close.width).toBeLessThanOrEqual(host.x + host.width + 1);
   expect(app.count("id:persona-run-model-list")).toBe(1);
   // Its own close button puts it away.
   await app.press("id:persona-panel-close");
